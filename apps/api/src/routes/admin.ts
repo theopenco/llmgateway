@@ -6564,6 +6564,7 @@ const contentFilterSettingsResponseSchema = z
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
 		csamScoreThreshold: z.number(),
+		preserveFlaggedPayloads: z.boolean(),
 		providers: z.array(
 			z.object({
 				id: z.string(),
@@ -6634,6 +6635,7 @@ admin.openapi(getContentFilterSettingsRoute, async (c) => {
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
+		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
 		providers: listContentFilterProviders(settings),
 	});
 });
@@ -6661,6 +6663,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
+		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
 		providers: listContentFilterProviders(settings),
 	});
 });

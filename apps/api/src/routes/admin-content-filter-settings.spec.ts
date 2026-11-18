@@ -107,6 +107,7 @@ describe("admin content filter settings", () => {
 			moderateEmbeddings: false,
 			blockGroups: null,
 			csamScoreThreshold: 0.01,
+			preserveFlaggedPayloads: true,
 		});
 	});
 
