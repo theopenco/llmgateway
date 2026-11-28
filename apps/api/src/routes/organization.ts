@@ -14,11 +14,16 @@ import {
 } from "@/lib/organization-deletion.js";
 import { providerCompliancePolicySchema } from "@/lib/provider-compliance-policy.js";
 import {
+	getNetPaidTopUps,
+	REFERRAL_MIN_NET_TOP_UPS_USD,
+} from "@/lib/referral-eligibility.js";
+import {
 	computeSelfRefundEligibility,
 	executeSelfRefund,
 	hasRefundAction,
 	refundFeedbackBodySchema,
 } from "@/lib/self-refund.js";
+import { assertSsoDomainsUnclaimed } from "@/lib/sso-domains.js";
 import {
 	getUserProjectIds,
 	getAdminOrganizationIds,
@@ -893,6 +898,7 @@ organization.openapi(updateOrganization, async (c) => {
 						"Invalid or disallowed domain. Use a corporate domain like acme.com (consumer email domains are not allowed).",
 				});
 			}
+			await assertSsoDomainsUnclaimed([normalized], id);
 			normalizedSsoDomain = normalized;
 		}
 	}
@@ -1783,6 +1789,9 @@ const getReferralStats = createRoute({
 				"application/json": {
 					schema: z.object({
 						referredCount: z.number(),
+						netPaidTopUps: z.string(),
+						minNetTopUps: z.number(),
+						eligible: z.boolean(),
 					}),
 				},
 			},
@@ -1808,16 +1817,22 @@ organization.openapi(getReferralStats, async (c) => {
 		});
 	}
 
-	const referrals = await db.query.referral.findMany({
-		where: {
-			referrerOrganizationId: {
-				eq: id,
+	const [referrals, netPaidTopUps] = await Promise.all([
+		db.query.referral.findMany({
+			where: {
+				referrerOrganizationId: {
+					eq: id,
+				},
 			},
-		},
-	});
+		}),
+		getNetPaidTopUps(id),
+	]);
 
 	return c.json({
 		referredCount: referrals.length,
+		netPaidTopUps: netPaidTopUps.toFixed(2),
+		minNetTopUps: REFERRAL_MIN_NET_TOP_UPS_USD,
+		eligible: netPaidTopUps.greaterThanOrEqualTo(REFERRAL_MIN_NET_TOP_UPS_USD),
 	});
 });
 
