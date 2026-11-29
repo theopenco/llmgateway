@@ -1,0 +1,290 @@
+import { db, sql } from "@llmgateway/db";
+
+export const GROWTH_METRICS = [
+	"signups",
+	"activatedOrgs",
+	"payingOrgs",
+	"revenue",
+	"enterpriseLeads",
+	"referrals",
+	"outreachSent",
+	"outreachReplies",
+] as const;
+export type GrowthMetric = (typeof GROWTH_METRICS)[number];
+
+export type DailySeries = Record<GrowthMetric, Map<string, number>>;
+
+export const DAY_MS = 86_400_000;
+export const WEEK_MS = 7 * DAY_MS;
+const BASELINE_DAYS = 28;
+
+// Every completed row of these types is money received.
+export const GROWTH_REVENUE_TYPES = [
+	"credit_topup",
+	"credit_manual_payment",
+	"enterprise_license_fee",
+	"subscription_start",
+	"dev_plan_start",
+	"dev_plan_upgrade",
+	"dev_plan_renewal",
+	"dev_plan_reset_pass",
+	"chat_plan_start",
+	"chat_plan_upgrade",
+	"chat_plan_renewal",
+] as const;
+
+export interface GrowthGoal {
+	// The baseline is the 28 days before this instant, so the target stays put
+	// while growth happens.
+	baselineEnd: string;
+	multiplier: number;
+	deadline: string | null;
+}
+
+/** `date` moved by a number of days (negative goes back). */
+export function shiftDays(date: Date, days: number): Date {
+	const offset = days * DAY_MS;
+	return new Date(date.getTime() + offset);
+}
+
+export function startOfUtcDay(date: Date): Date {
+	return new Date(
+		Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
+	);
+}
+
+// Monday 00:00 UTC of the week holding `date`.
+export function startOfUtcWeek(date: Date): Date {
+	const day = startOfUtcDay(date);
+	const sinceMonday = (day.getUTCDay() + 6) % 7;
+	return shiftDays(day, -sinceMonday);
+}
+
+export function dayKey(date: Date): string {
+	return date.toISOString().slice(0, 10);
+}
+
+export function emptySeries(): DailySeries {
+	return Object.fromEntries(
+		GROWTH_METRICS.map((metric) => [metric, new Map<string, number>()]),
+	) as DailySeries;
+}
+
+// Sum of whole UTC days in [from, to).
+export function sumDays(
+	series: Map<string, number>,
+	from: Date,
+	to: Date,
+): number {
+	let total = 0;
+	for (
+		let day = startOfUtcDay(from).getTime();
+		day < to.getTime();
+		day += DAY_MS
+	) {
+		total += series.get(dayKey(new Date(day))) ?? 0;
+	}
+	return total;
+}
+
+export type WeeklyRow = { weekStart: string } & Record<GrowthMetric, number>;
+
+export function weeklyRows(
+	series: DailySeries,
+	now: Date,
+	weeks: number,
+): WeeklyRow[] {
+	const currentWeek = startOfUtcWeek(now);
+	const rows: WeeklyRow[] = [];
+	for (let index = weeks - 1; index >= 0; index--) {
+		const start = shiftDays(currentWeek, -7 * index);
+		const end = new Date(start.getTime() + WEEK_MS);
+		const row = { weekStart: dayKey(start) } as WeeklyRow;
+		for (const metric of GROWTH_METRICS) {
+			row[metric] = round(sumDays(series[metric], start, end));
+		}
+		rows.push(row);
+	}
+	return rows;
+}
+
+export interface MetricKpi {
+	metric: GrowthMetric;
+	last7d: number;
+	previous7d: number;
+	baselineWeekly: number;
+	targetWeekly: number;
+	// last7d as a share of the weekly target, 0-100+.
+	progressPct: number;
+}
+
+export function computeKpis(
+	series: DailySeries,
+	goal: GrowthGoal,
+	now: Date,
+): MetricKpi[] {
+	const today = startOfUtcDay(now);
+	const tomorrow = new Date(today.getTime() + DAY_MS);
+	const weekAgo = new Date(tomorrow.getTime() - WEEK_MS);
+	const twoWeeksAgo = new Date(weekAgo.getTime() - WEEK_MS);
+	const baselineEnd = startOfUtcDay(new Date(goal.baselineEnd));
+	const baselineStart = shiftDays(baselineEnd, -BASELINE_DAYS);
+	return GROWTH_METRICS.map((metric) => {
+		const last7d = sumDays(series[metric], weekAgo, tomorrow);
+		const baselineWeekly =
+			(sumDays(series[metric], baselineStart, baselineEnd) / BASELINE_DAYS) * 7;
+		const targetWeekly = baselineWeekly * goal.multiplier;
+		return {
+			metric,
+			last7d: round(last7d),
+			previous7d: round(sumDays(series[metric], twoWeeksAgo, weekAgo)),
+			baselineWeekly: round(baselineWeekly),
+			targetWeekly: round(targetWeekly),
+			progressPct:
+				targetWeekly > 0 ? Math.round((last7d / targetWeekly) * 100) : 0,
+		};
+	});
+}
+
+export function defaultGoal(now: Date): GrowthGoal {
+	return {
+		baselineEnd: startOfUtcDay(now).toISOString(),
+		multiplier: 10,
+		deadline: null,
+	};
+}
+
+export function parseGoal(value: string | null | undefined): GrowthGoal | null {
+	if (!value) {
+		return null;
+	}
+	try {
+		const parsed = JSON.parse(value) as Partial<GrowthGoal>;
+		if (
+			typeof parsed.baselineEnd !== "string" ||
+			Number.isNaN(Date.parse(parsed.baselineEnd)) ||
+			typeof parsed.multiplier !== "number" ||
+			parsed.multiplier <= 0
+		) {
+			return null;
+		}
+		return {
+			baselineEnd: parsed.baselineEnd,
+			multiplier: parsed.multiplier,
+			deadline:
+				typeof parsed.deadline === "string" &&
+				!Number.isNaN(Date.parse(parsed.deadline))
+					? parsed.deadline
+					: null,
+		};
+	} catch {
+		return null;
+	}
+}
+
+function round(value: number): number {
+	return Math.round(value * 100) / 100;
+}
+
+interface DayRow extends Record<string, unknown> {
+	day: string;
+	value: string | number;
+}
+
+async function daily(
+	query: ReturnType<typeof sql>,
+): Promise<Map<string, number>> {
+	const { rows } = await db.execute<DayRow>(query);
+	return new Map(rows.map((row) => [row.day, Number(row.value)]));
+}
+
+const dayExpr = (column: string) =>
+	sql.raw(`to_char(date_trunc('day', ${column}), 'YYYY-MM-DD')`);
+
+/** Daily counts for every growth metric from `from` (inclusive) to now. */
+export async function loadDailySeries(from: Date): Promise<DailySeries> {
+	const revenueTypes = sql.join(
+		GROWTH_REVENUE_TYPES.map((type) => sql`${type}`),
+		sql`, `,
+	);
+	const [
+		signups,
+		activatedOrgs,
+		payingOrgs,
+		revenue,
+		enterpriseLeads,
+		referrals,
+		outreachSent,
+		outreachReplies,
+	] = await Promise.all([
+		daily(sql`
+			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
+			FROM "user" WHERE created_at >= ${from} GROUP BY 1`),
+		// Organizations that sent a request within a week of being created,
+		// read from the hourly aggregates rather than the log table.
+		daily(sql`
+			SELECT ${dayExpr("o.created_at")} AS day, count(*) AS value
+			FROM organization o
+			WHERE o.created_at >= ${from}
+				AND EXISTS (
+					SELECT 1 FROM project p
+					JOIN project_hourly_stats s ON s.project_id = p.id
+					WHERE p.organization_id = o.id
+						AND s.hour_timestamp >= date_trunc('hour', o.created_at)
+						AND s.hour_timestamp < o.created_at + interval '7 days'
+						AND s.request_count > 0
+				)
+			GROUP BY 1`),
+		// Day each organization first paid.
+		daily(sql`
+			SELECT ${dayExpr("first_paid")} AS day, count(*) AS value
+			FROM (
+				SELECT organization_id, min(created_at) AS first_paid
+				FROM transaction
+				WHERE status = 'completed' AND amount > 0 AND type IN (${revenueTypes})
+				GROUP BY organization_id
+			) firsts
+			WHERE first_paid >= ${from} GROUP BY 1`),
+		daily(sql`
+			SELECT ${dayExpr("created_at")} AS day, coalesce(sum(amount), 0) AS value
+			FROM transaction
+			WHERE status = 'completed' AND type IN (${revenueTypes}) AND created_at >= ${from}
+			GROUP BY 1`),
+		daily(sql`
+			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
+			FROM enterprise_contact_submission
+			WHERE spam_filter_status = 'delivered' AND created_at >= ${from}
+			GROUP BY 1`),
+		daily(sql`
+			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
+			FROM referral WHERE created_at >= ${from} GROUP BY 1`),
+		daily(sql`
+			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
+			FROM growth_touch WHERE kind = 'sent' AND created_at >= ${from} GROUP BY 1`),
+		daily(sql`
+			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
+			FROM growth_touch WHERE kind = 'reply' AND created_at >= ${from} GROUP BY 1`),
+	]);
+	return {
+		signups,
+		activatedOrgs,
+		payingOrgs,
+		revenue,
+		enterpriseLeads,
+		referrals,
+		outreachSent,
+		outreachReplies,
+	};
+}
+
+export interface SignupMix {
+	kind: "default" | "chat" | "devpass";
+	count: number;
+}
+
+export async function loadSignupMix(from: Date): Promise<SignupMix[]> {
+	const { rows } = await db.execute<{ kind: SignupMix["kind"]; count: string }>(
+		sql`SELECT kind, count(*) AS count FROM organization WHERE created_at >= ${from} GROUP BY kind`,
+	);
+	return rows.map((row) => ({ kind: row.kind, count: Number(row.count) }));
+}

@@ -1,0 +1,70 @@
+import { describe, expect, it } from "vitest";
+
+import {
+	gmailComposeUrl,
+	parseProspectCsv,
+	renderTemplate,
+	trackedLink,
+	unfilledVariables,
+} from "./growth";
+
+describe("renderTemplate", () => {
+	it("fills known variables and leaves empty ones visible", () => {
+		const text = renderTemplate(
+			"Hi {{firstName}}, about {{ company }} and {{name}}",
+			{
+				firstName: "Ada",
+				company: "Acme",
+				name: "  ",
+			},
+		);
+		expect(text).toBe("Hi Ada, about Acme and {{name}}");
+		expect(unfilledVariables(text)).toEqual(["name"]);
+	});
+});
+
+describe("trackedLink", () => {
+	it("tags outreach links for attribution", () => {
+		expect(trackedLink("newsletter", "newsletter", "/models")).toBe(
+			"https://llmgateway.io/models?utm_source=newsletter&utm_medium=outreach&utm_campaign=newsletter",
+		);
+	});
+});
+
+describe("gmailComposeUrl", () => {
+	it("encodes the draft", () => {
+		const url = new URL(
+			gmailComposeUrl("a@b.co", "hi there", "line 1\nline 2"),
+		);
+		expect(url.searchParams.get("su")).toBe("hi there");
+		expect(url.searchParams.get("body")).toBe("line 1\nline 2");
+		expect(url.searchParams.get("to")).toBe("a@b.co");
+	});
+});
+
+describe("parseProspectCsv", () => {
+	it("maps common export headers, quotes and bad values", () => {
+		const { rows, dropped } = parseProspectCsv(
+			[
+				"Company,Full Name,Email,Website,Subscribers,Notes",
+				'"Acme, Inc",Ada Lovelace,ADA@acme.io,acme.io,"12,500","Saw their ""AI"" launch"',
+				",,bob@globex.com,,not-a-number,",
+				",,,,,",
+				"Initech,,not-an-email,https://initech.com,,",
+			].join("\n"),
+		);
+		expect(dropped).toBe(1);
+		expect(rows).toEqual([
+			{
+				name: "Acme, Inc",
+				contactName: "Ada Lovelace",
+				contactEmail: "ada@acme.io",
+				url: "https://acme.io/",
+				audienceSize: 12500,
+				notes: 'Saw their "AI" launch',
+			},
+			{ name: "globex.com", contactEmail: "bob@globex.com" },
+			{ name: "Initech", url: "https://initech.com/" },
+		]);
+	});
+});

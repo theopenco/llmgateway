@@ -69,6 +69,7 @@ const STAFF_HIDDEN_ROUTES: RegExp[] = [
 	/^\/sdk$/,
 	/^\/provider-credentials\/spend$/,
 	/^\/airside\/payouts(\/.*)?$/,
+	/^\/growth\/overview$/,
 ];
 
 // Response keys stripped for support. `routingAdjustment` is derived

@@ -1310,6 +1310,134 @@ export const crmIntegration = snakeCase.table(
 	],
 );
 
+export const GROWTH_CHANNELS = [
+	"cold_email",
+	"newsletter",
+	"directory",
+	"podcast",
+	"community",
+	"partnership",
+	"influencer",
+] as const;
+export type GrowthChannel = (typeof GROWTH_CHANNELS)[number];
+
+export const GROWTH_PROSPECT_STATUSES = [
+	"new",
+	"contacted",
+	"replied",
+	"negotiating",
+	"won",
+	"lost",
+	"unresponsive",
+] as const;
+export type GrowthProspectStatus = (typeof GROWTH_PROSPECT_STATUSES)[number];
+
+export const GROWTH_TOUCH_KINDS = ["sent", "reply", "note", "status"] as const;
+export type GrowthTouchKind = (typeof GROWTH_TOUCH_KINDS)[number];
+
+export interface GrowthSequenceStep {
+	// Days to wait after the previous touch before this step is due.
+	delayDays: number;
+	subject: string;
+	body: string;
+}
+
+// Outbound growth: a campaign is one outreach motion (an enterprise cold
+// email sequence, a newsletter sponsorship push, a directory sweep) with the
+// email steps it sends; prospects are the companies, newsletters, directories
+// or communities it targets; touches log every send, reply and status change.
+export const growthCampaign = snakeCase.table("growth_campaign", {
+	id: text().primaryKey().notNull().$defaultFn(shortid),
+	createdAt: timestamp().notNull().defaultNow(),
+	updatedAt: timestamp()
+		.notNull()
+		.defaultNow()
+		.$onUpdate(() => new Date()),
+	name: text().notNull(),
+	channel: text({ enum: GROWTH_CHANNELS }).notNull(),
+	status: text({ enum: ["active", "paused", "done"] })
+		.notNull()
+		.default("active"),
+	goal: text(),
+	ownerEmail: text(),
+	// utm_campaign appended to links sent in this campaign, for attribution.
+	utmCampaign: text(),
+	sequence: json().$type<GrowthSequenceStep[]>().notNull().default([]),
+	// Set for campaigns created from a built-in playbook, so loading it again
+	// reuses the campaign instead of creating a duplicate.
+	playbookKey: text().unique(),
+});
+
+export const growthProspect = snakeCase.table(
+	"growth_prospect",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		campaignId: text().references(() => growthCampaign.id, {
+			onDelete: "set null",
+		}),
+		channel: text({ enum: GROWTH_CHANNELS }).notNull(),
+		name: text().notNull(),
+		url: text(),
+		category: text(),
+		contactName: text(),
+		contactEmail: text(),
+		// Subscribers, members or followers, as reported by the target.
+		audienceSize: integer(),
+		status: text({ enum: GROWTH_PROSPECT_STATUSES }).notNull().default("new"),
+		priority: text({ enum: ["low", "medium", "high"] })
+			.notNull()
+			.default("medium"),
+		// Sequence steps already sent.
+		sequenceStep: integer().notNull().default(0),
+		lastContactedAt: timestamp(),
+		nextFollowUpAt: timestamp(),
+		repliedAt: timestamp(),
+		wonAt: timestamp(),
+		// Listing or sponsorship price in USD, when the target charges.
+		cost: decimal(),
+		ownerEmail: text(),
+		notes: text(),
+		// Enterprise CRM account this prospect was promoted to.
+		crmAccountId: text(),
+		// Stable key for playbook targets, so loading a playbook twice never
+		// duplicates them.
+		externalKey: text().unique(),
+	},
+	(table) => [
+		index("growth_prospect_status_idx").on(table.channel, table.status),
+		index("growth_prospect_follow_up_idx")
+			.on(table.nextFollowUpAt)
+			.where(sql`next_follow_up_at IS NOT NULL`),
+		index("growth_prospect_campaign_id_idx").on(table.campaignId),
+	],
+);
+
+export const growthTouch = snakeCase.table(
+	"growth_touch",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		prospectId: text()
+			.notNull()
+			.references(() => growthProspect.id, { onDelete: "cascade" }),
+		kind: text({ enum: GROWTH_TOUCH_KINDS }).notNull(),
+		// Sequence step number for sends (1-based).
+		step: integer(),
+		subject: text(),
+		body: text(),
+		authorEmail: text(),
+	},
+	(table) => [
+		index("growth_touch_prospect_id_idx").on(table.prospectId, table.createdAt),
+		index("growth_touch_created_at_idx").on(table.createdAt),
+	],
+);
+
 export const providerListingRequest = snakeCase.table(
 	"provider_listing_request",
 	{

@@ -1,0 +1,545 @@
+"use client";
+
+import { useQueryClient } from "@tanstack/react-query";
+import { format, parseISO } from "date-fns";
+import {
+	Building2,
+	Copy,
+	ExternalLink,
+	Mail,
+	MessageSquareReply,
+	Send,
+	StickyNote,
+	Trash2,
+} from "lucide-react";
+import Link from "next/link";
+import { useState } from "react";
+import { toast } from "sonner";
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+	Sheet,
+	SheetContent,
+	SheetDescription,
+	SheetHeader,
+	SheetTitle,
+} from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
+import { useUser } from "@/hooks/useUser";
+import { useApi } from "@/lib/fetch-client";
+import {
+	channelLabel,
+	firstNameOf,
+	gmailComposeUrl,
+	type GrowthProspectDetail,
+	type GrowthStatus,
+	renderTemplate,
+	STATUSES,
+	trackedLink,
+	unfilledVariables,
+} from "@/lib/growth";
+
+import { StatusPill } from "./growth-status-pill";
+
+const selectClass =
+	"h-9 w-full rounded-md border border-border bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
+
+const TOUCH_LABEL: Record<string, string> = {
+	sent: "Sent",
+	reply: "Reply",
+	note: "Note",
+	status: "Status",
+};
+
+function useInvalidate() {
+	const queryClient = useQueryClient();
+	return async () => {
+		await Promise.all([
+			queryClient.invalidateQueries({
+				queryKey: ["get", "/admin/growth/prospects"],
+			}),
+			queryClient.invalidateQueries({
+				queryKey: ["get", "/admin/growth/prospects/{id}"],
+			}),
+			queryClient.invalidateQueries({
+				queryKey: ["get", "/admin/growth/campaigns"],
+			}),
+		]);
+	};
+}
+
+function Composer({ detail }: { detail: GrowthProspectDetail }) {
+	const { prospect, campaign } = detail;
+	const $api = useApi();
+	const invalidate = useInvalidate();
+	const { user } = useUser();
+	const [personalization, setPersonalization] = useState("");
+	const [sender, setSender] = useState(user?.name ?? "");
+	const sequence = campaign?.sequence ?? [];
+	const step = sequence[prospect.sequenceStep];
+	const context = {
+		firstName: firstNameOf(prospect.contactName),
+		company: prospect.name,
+		name: prospect.name,
+		personalization,
+		link: trackedLink(prospect.channel, campaign?.utmCampaign ?? null),
+		sender: sender || user?.name || null,
+	};
+	const subject = step ? renderTemplate(step.subject, context) : "";
+	const body = step ? renderTemplate(step.body, context) : "";
+	const missing = unfilledVariables(`${subject}\n${body}`);
+	const send = $api.useMutation(
+		"post",
+		"/admin/growth/prospects/{id}/touches",
+		{
+			meta: { errorMessage: "Could not log the email" },
+			onSuccess: async () => {
+				await invalidate();
+				setPersonalization("");
+				toast.success("Logged. Next follow-up scheduled.");
+			},
+		},
+	);
+	const markSent = () =>
+		send.mutate({
+			params: { path: { id: prospect.id } },
+			body: { kind: "sent", subject: subject || null, body: body || null },
+		});
+
+	if (!step) {
+		return (
+			<div className="flex flex-col gap-2 rounded-lg border border-border/60 p-3 text-sm">
+				<p className="text-muted-foreground">
+					{sequence.length > 0
+						? `All ${sequence.length} steps of this sequence are sent.`
+						: "No email sequence for this target. Log outreach you did elsewhere (a form, a DM, a post)."}
+				</p>
+				<Button
+					size="sm"
+					variant="outline"
+					className="self-start"
+					disabled={send.isPending}
+					onClick={markSent}
+				>
+					<Send className="mr-1.5 h-4 w-4" /> Log outreach
+				</Button>
+			</div>
+		);
+	}
+
+	return (
+		<div className="flex flex-col gap-3 rounded-lg border border-border/60 p-3">
+			<div className="flex items-center justify-between">
+				<p className="text-sm font-medium">
+					Step {prospect.sequenceStep + 1} of {sequence.length}
+				</p>
+				<span className="text-xs text-muted-foreground">{campaign?.name}</span>
+			</div>
+			<div className="grid gap-1.5">
+				<Label htmlFor="gp-personal" className="text-xs">
+					Personal first line
+				</Label>
+				<Textarea
+					id="gp-personal"
+					rows={2}
+					placeholder="Something specific: a launch, a post, a job opening, a recent issue they wrote"
+					value={personalization}
+					onChange={(event) => setPersonalization(event.target.value)}
+				/>
+			</div>
+			<div className="grid gap-1.5">
+				<Label htmlFor="gp-sender" className="text-xs">
+					Signed as
+				</Label>
+				<Input
+					id="gp-sender"
+					value={sender}
+					onChange={(event) => setSender(event.target.value)}
+				/>
+			</div>
+			<div className="rounded-md bg-muted/60 p-3 text-sm">
+				<p className="mb-2 font-medium">{subject}</p>
+				<p className="whitespace-pre-wrap text-muted-foreground">{body}</p>
+			</div>
+			{missing.length > 0 ? (
+				<p className="text-xs text-amber-700 dark:text-amber-400">
+					Fill in before sending: {missing.join(", ")}
+				</p>
+			) : null}
+			<div className="flex flex-wrap gap-2">
+				<Button
+					size="sm"
+					variant="outline"
+					onClick={async () => {
+						await navigator.clipboard.writeText(
+							`Subject: ${subject}\n\n${body}`,
+						);
+						toast.success("Email copied");
+					}}
+				>
+					<Copy className="mr-1.5 h-4 w-4" /> Copy
+				</Button>
+				{prospect.contactEmail ? (
+					<Button size="sm" variant="outline" asChild>
+						<a
+							href={gmailComposeUrl(prospect.contactEmail, subject, body)}
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							<Mail className="mr-1.5 h-4 w-4" /> Open in Gmail
+						</a>
+					</Button>
+				) : null}
+				<Button size="sm" disabled={send.isPending} onClick={markSent}>
+					<Send className="mr-1.5 h-4 w-4" /> Mark as sent
+				</Button>
+			</div>
+		</div>
+	);
+}
+
+function Details({ detail }: { detail: GrowthProspectDetail }) {
+	const { prospect } = detail;
+	const $api = useApi();
+	const invalidate = useInvalidate();
+	const [form, setForm] = useState({
+		contactName: prospect.contactName ?? "",
+		contactEmail: prospect.contactEmail ?? "",
+		url: prospect.url ?? "",
+		audienceSize: prospect.audienceSize?.toString() ?? "",
+		cost: prospect.cost?.toString() ?? "",
+		notes: prospect.notes ?? "",
+		nextFollowUpAt: prospect.nextFollowUpAt?.slice(0, 10) ?? "",
+	});
+	const update = $api.useMutation("patch", "/admin/growth/prospects/{id}", {
+		meta: { errorMessage: "Could not save" },
+		onSuccess: async () => {
+			await invalidate();
+			toast.success("Saved");
+		},
+	});
+	const field = (key: keyof typeof form) => ({
+		value: form[key],
+		onChange: (event: { target: { value: string } }) =>
+			setForm((current) => ({ ...current, [key]: event.target.value })),
+	});
+	return (
+		<div className="grid gap-3 sm:grid-cols-2">
+			<div className="grid gap-1.5">
+				<Label className="text-xs">Contact name</Label>
+				<Input {...field("contactName")} />
+			</div>
+			<div className="grid gap-1.5">
+				<Label className="text-xs">Contact email</Label>
+				<Input type="email" {...field("contactEmail")} />
+			</div>
+			<div className="grid gap-1.5 sm:col-span-2">
+				<Label className="text-xs">Website</Label>
+				<Input {...field("url")} />
+			</div>
+			<div className="grid gap-1.5">
+				<Label className="text-xs">Audience</Label>
+				<Input type="number" min={0} {...field("audienceSize")} />
+			</div>
+			<div className="grid gap-1.5">
+				<Label className="text-xs">Price (USD)</Label>
+				<Input type="number" min={0} {...field("cost")} />
+			</div>
+			<div className="grid gap-1.5">
+				<Label className="text-xs">Next follow-up</Label>
+				<Input type="date" {...field("nextFollowUpAt")} />
+			</div>
+			<div className="grid gap-1.5 sm:col-span-2">
+				<Label className="text-xs">Notes</Label>
+				<Textarea rows={3} {...field("notes")} />
+			</div>
+			<Button
+				size="sm"
+				variant="outline"
+				className="self-start"
+				disabled={update.isPending}
+				onClick={() =>
+					update.mutate({
+						params: { path: { id: prospect.id } },
+						body: {
+							contactName: form.contactName.trim() || null,
+							contactEmail: form.contactEmail.trim() || null,
+							url: form.url.trim() || null,
+							audienceSize: form.audienceSize
+								? Number(form.audienceSize)
+								: null,
+							cost: form.cost ? Number(form.cost) : null,
+							notes: form.notes.trim() || null,
+							nextFollowUpAt: form.nextFollowUpAt
+								? new Date(`${form.nextFollowUpAt}T09:00:00Z`).toISOString()
+								: null,
+						},
+					})
+				}
+			>
+				Save details
+			</Button>
+		</div>
+	);
+}
+
+function SheetBody({
+	detail,
+	onClose,
+}: {
+	detail: GrowthProspectDetail;
+	onClose: () => void;
+}) {
+	const { prospect, touches } = detail;
+	const $api = useApi();
+	const invalidate = useInvalidate();
+	const [note, setNote] = useState("");
+	const update = $api.useMutation("patch", "/admin/growth/prospects/{id}", {
+		meta: { errorMessage: "Could not update status" },
+		onSuccess: invalidate,
+	});
+	const touch = $api.useMutation(
+		"post",
+		"/admin/growth/prospects/{id}/touches",
+		{
+			meta: { errorMessage: "Could not log it" },
+			onSuccess: async () => {
+				await invalidate();
+				setNote("");
+			},
+		},
+	);
+	const promote = $api.useMutation(
+		"post",
+		"/admin/growth/prospects/{id}/promote",
+		{
+			meta: { errorMessage: "Could not add to the CRM" },
+			onSuccess: async () => {
+				await invalidate();
+				toast.success("Added to the enterprise CRM");
+			},
+		},
+	);
+	const remove = $api.useMutation("delete", "/admin/growth/prospects/{id}", {
+		meta: { errorMessage: "Could not delete" },
+		onSuccess: async () => {
+			await invalidate();
+			onClose();
+		},
+	});
+	const path = { params: { path: { id: prospect.id } } };
+
+	return (
+		<div className="flex flex-col gap-5 px-4 pb-8">
+			<div className="grid gap-3 sm:grid-cols-2">
+				<div className="grid gap-1.5">
+					<Label className="text-xs">Status</Label>
+					<select
+						className={selectClass}
+						value={prospect.status}
+						onChange={(event) =>
+							update.mutate({
+								...path,
+								body: { status: event.target.value as GrowthStatus },
+							})
+						}
+					>
+						{STATUSES.map((option) => (
+							<option key={option.value} value={option.value}>
+								{option.label}
+							</option>
+						))}
+					</select>
+				</div>
+				<div className="grid gap-1.5">
+					<Label className="text-xs">Priority</Label>
+					<select
+						className={selectClass}
+						value={prospect.priority}
+						onChange={(event) =>
+							update.mutate({
+								...path,
+								body: {
+									priority: event.target.value as "low" | "medium" | "high",
+								},
+							})
+						}
+					>
+						<option value="high">High</option>
+						<option value="medium">Medium</option>
+						<option value="low">Low</option>
+					</select>
+				</div>
+			</div>
+
+			<section className="flex flex-col gap-2">
+				<h3 className="text-sm font-semibold">Next email</h3>
+				<Composer
+					key={`${prospect.id}-${prospect.sequenceStep}`}
+					detail={detail}
+				/>
+				<div className="flex flex-wrap gap-2">
+					<Button
+						size="sm"
+						variant="outline"
+						disabled={touch.isPending}
+						onClick={() => touch.mutate({ ...path, body: { kind: "reply" } })}
+					>
+						<MessageSquareReply className="mr-1.5 h-4 w-4" /> They replied
+					</Button>
+					{prospect.crmAccountId ? (
+						<Button size="sm" variant="outline" asChild>
+							<Link href={`/crm/${encodeURIComponent(prospect.crmAccountId)}`}>
+								<Building2 className="mr-1.5 h-4 w-4" /> Open in CRM
+							</Link>
+						</Button>
+					) : (
+						<Button
+							size="sm"
+							variant="outline"
+							disabled={promote.isPending}
+							onClick={() => promote.mutate(path)}
+						>
+							<Building2 className="mr-1.5 h-4 w-4" /> Add to enterprise CRM
+						</Button>
+					)}
+				</div>
+			</section>
+
+			<section className="flex flex-col gap-2">
+				<h3 className="text-sm font-semibold">Details</h3>
+				<Details key={prospect.id} detail={detail} />
+			</section>
+
+			<section className="flex flex-col gap-2">
+				<h3 className="text-sm font-semibold">History</h3>
+				<div className="flex gap-2">
+					<Input
+						placeholder="Add a note"
+						value={note}
+						onChange={(event) => setNote(event.target.value)}
+					/>
+					<Button
+						size="sm"
+						variant="outline"
+						disabled={!note.trim() || touch.isPending}
+						onClick={() =>
+							touch.mutate({
+								...path,
+								body: { kind: "note", body: note.trim() },
+							})
+						}
+					>
+						<StickyNote className="h-4 w-4" />
+					</Button>
+				</div>
+				{touches.length === 0 ? (
+					<p className="text-xs text-muted-foreground">Nothing logged yet.</p>
+				) : (
+					<ol className="flex flex-col gap-2 border-l border-border pl-4">
+						{touches.map((item) => (
+							<li key={item.id} className="text-sm">
+								<p className="flex items-baseline justify-between gap-2">
+									<span className="font-medium">
+										{TOUCH_LABEL[item.kind]}
+										{item.step ? ` · step ${item.step}` : ""}
+										{item.subject ? ` · ${item.subject}` : ""}
+									</span>
+									<span className="shrink-0 text-xs text-muted-foreground">
+										{format(parseISO(item.createdAt), "MMM d, HH:mm")}
+									</span>
+								</p>
+								{item.kind === "note" && item.body ? (
+									<p className="whitespace-pre-wrap text-muted-foreground">
+										{item.body}
+									</p>
+								) : null}
+								{item.authorEmail ? (
+									<p className="text-xs text-muted-foreground">
+										{item.authorEmail}
+									</p>
+								) : null}
+							</li>
+						))}
+					</ol>
+				)}
+			</section>
+
+			<Button
+				size="sm"
+				variant="ghost"
+				className="self-start text-rose-600"
+				disabled={remove.isPending}
+				onClick={() => {
+					if (window.confirm(`Delete ${prospect.name} and its history?`)) {
+						remove.mutate(path);
+					}
+				}}
+			>
+				<Trash2 className="mr-1.5 h-4 w-4" /> Delete target
+			</Button>
+		</div>
+	);
+}
+
+export function GrowthProspectSheet({
+	prospectId,
+	onClose,
+}: {
+	prospectId: string | null;
+	onClose: () => void;
+}) {
+	const $api = useApi();
+	const detail = $api.useQuery(
+		"get",
+		"/admin/growth/prospects/{id}",
+		{ params: { path: { id: prospectId ?? "" } } },
+		{ enabled: !!prospectId },
+	);
+	const prospect = detail.data?.prospect;
+	return (
+		<Sheet open={!!prospectId} onOpenChange={(open) => !open && onClose()}>
+			<SheetContent className="w-full overflow-y-auto sm:max-w-xl">
+				<SheetHeader>
+					<SheetTitle className="flex items-center gap-2 pr-6">
+						<span className="truncate">{prospect?.name ?? "Loading…"}</span>
+						{prospect?.url ? (
+							<a
+								href={prospect.url}
+								target="_blank"
+								rel="noopener noreferrer"
+								className="text-muted-foreground hover:text-foreground"
+							>
+								<ExternalLink className="h-4 w-4" />
+							</a>
+						) : null}
+					</SheetTitle>
+					<SheetDescription asChild>
+						<div className="flex items-center gap-2">
+							{prospect ? (
+								<>
+									<StatusPill status={prospect.status} />
+									<span>{channelLabel(prospect.channel, true)}</span>
+									{prospect.category ? (
+										<span>· {prospect.category}</span>
+									) : null}
+								</>
+							) : null}
+						</div>
+					</SheetDescription>
+				</SheetHeader>
+				{detail.data && detail.data.prospect.id === prospectId ? (
+					<SheetBody detail={detail.data} onClose={onClose} />
+				) : (
+					<div className="flex flex-col gap-3 px-4">
+						<Skeleton className="h-10" />
+						<Skeleton className="h-48" />
+					</div>
+				)}
+			</SheetContent>
+		</Sheet>
+	);
+}
