@@ -337,9 +337,13 @@ function Details({ detail }: { detail: GrowthProspectDetail }) {
 		notes: prospect.notes ?? "",
 		nextFollowUpAt: prospect.nextFollowUpAt?.slice(0, 10) ?? "",
 	});
+	// A send moves the follow-up after this form opened; only a date the user
+	// picked overwrites it.
+	const [followUpEdited, setFollowUpEdited] = useState(false);
 	const update = $api.useMutation("patch", "/admin/growth/prospects/{id}", {
 		meta: { errorMessage: "Could not save" },
 		onSuccess: async () => {
+			setFollowUpEdited(false);
 			await invalidate();
 			toast.success("Saved");
 		},
@@ -373,7 +377,21 @@ function Details({ detail }: { detail: GrowthProspectDetail }) {
 			</div>
 			<div className="grid gap-1.5">
 				<Label className="text-xs">Next follow-up</Label>
-				<Input type="date" {...field("nextFollowUpAt")} />
+				<Input
+					type="date"
+					value={
+						followUpEdited
+							? form.nextFollowUpAt
+							: (prospect.nextFollowUpAt?.slice(0, 10) ?? "")
+					}
+					onChange={(event) => {
+						setFollowUpEdited(true);
+						setForm((current) => ({
+							...current,
+							nextFollowUpAt: event.target.value,
+						}));
+					}}
+				/>
 			</div>
 			<div className="grid gap-1.5 sm:col-span-2">
 				<Label className="text-xs">Notes</Label>
@@ -396,9 +414,15 @@ function Details({ detail }: { detail: GrowthProspectDetail }) {
 								: null,
 							cost: form.cost ? Number(form.cost) : null,
 							notes: form.notes.trim() || null,
-							nextFollowUpAt: form.nextFollowUpAt
-								? new Date(`${form.nextFollowUpAt}T09:00:00Z`).toISOString()
-								: null,
+							...(followUpEdited
+								? {
+										nextFollowUpAt: form.nextFollowUpAt
+											? new Date(
+													`${form.nextFollowUpAt}T09:00:00Z`,
+												).toISOString()
+											: null,
+									}
+								: {}),
 						},
 					})
 				}

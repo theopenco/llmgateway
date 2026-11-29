@@ -1417,6 +1417,14 @@ export const growthProspect = snakeCase.table(
 			.on(table.nextFollowUpAt)
 			.where(sql`next_follow_up_at IS NOT NULL`),
 		index("growth_prospect_campaign_id_idx").on(table.campaignId),
+		// One prospect per contact email in a campaign, and among prospects
+		// without one; rows without an email are never duplicates.
+		uniqueIndex("growth_prospect_campaign_email_idx")
+			.on(table.campaignId, table.contactEmail)
+			.where(sql`campaign_id IS NOT NULL AND contact_email IS NOT NULL`),
+		uniqueIndex("growth_prospect_unassigned_email_idx")
+			.on(table.contactEmail)
+			.where(sql`campaign_id IS NULL AND contact_email IS NOT NULL`),
 	],
 );
 
@@ -1437,6 +1445,9 @@ export const growthTouch = snakeCase.table(
 		// Resend email id for sends delivered through Resend, so delivery
 		// events (bounces, complaints) map back to the prospect.
 		messageId: text(),
+		// Svix id of the Resend webhook delivery that recorded this touch, so a
+		// retried delivery is recorded once.
+		eventId: text(),
 	},
 	(table) => [
 		index("growth_touch_prospect_id_idx").on(table.prospectId, table.createdAt),
@@ -1444,7 +1455,38 @@ export const growthTouch = snakeCase.table(
 		uniqueIndex("growth_touch_message_id_idx")
 			.on(table.messageId)
 			.where(sql`message_id IS NOT NULL`),
+		uniqueIndex("growth_touch_event_id_idx")
+			.on(table.eventId)
+			.where(sql`event_id IS NOT NULL`),
 	],
+);
+
+export const GROWTH_SEND_MODES = ["live", "dry_run", "manual"] as const;
+export type GrowthSendMode = (typeof GROWTH_SEND_MODES)[number];
+
+// Every outreach email: "live" through Resend, "dry_run" recorded without
+// mailing, "manual" sent by hand and logged. It outlives its prospect, so the
+// daily send cap and send totals stay right after a prospect is deleted. A
+// live row is written before Resend is called and holds a slot under the
+// daily cap; messageId is set once Resend accepts the email.
+export const growthSend = snakeCase.table(
+	"growth_send",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		prospectId: text().references(() => growthProspect.id, {
+			onDelete: "set null",
+		}),
+		campaignId: text().references(() => growthCampaign.id, {
+			onDelete: "set null",
+		}),
+		mode: text({ enum: GROWTH_SEND_MODES }).notNull(),
+		step: integer(),
+		// Resend idempotency key of a live send: one row per prospect step.
+		idempotencyKey: text().unique(),
+		messageId: text(),
+	},
+	(table) => [index("growth_send_created_at_idx").on(table.createdAt)],
 );
 
 export const providerListingRequest = snakeCase.table(

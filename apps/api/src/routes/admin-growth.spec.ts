@@ -470,6 +470,328 @@ describe("admin growth routes", () => {
 			expect(after.prospect.status).toBe("unsubscribed");
 			expect((await send(created.id)).status).toBe(409);
 		});
+
+		const jsonHeaders = { "Content-Type": "application/json" };
+		const live = (limit = "50") => {
+			vi.stubEnv("GROWTH_RESEND_API_KEY", "re_test");
+			vi.stubEnv("GROWTH_FROM_EMAIL", "Ismail <ismail@hello.llmgateway.dev>");
+			vi.stubEnv("GROWTH_DAILY_SEND_LIMIT", limit);
+		};
+		const outreachSent = async () => {
+			const overview = await json<{
+				metrics: { metric: string; last7d: number }[];
+			}>(await call(cookie, "/growth/overview?weeks=4"));
+			return overview.metrics.find((m) => m.metric === "outreachSent")?.last7d;
+		};
+
+		it("lets only one of two concurrent sends take the last slot", async () => {
+			live("1");
+			let calls = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => {
+					calls++;
+					await new Promise((resolve) => setTimeout(resolve, 50));
+					return new Response(JSON.stringify({ id: `email_${calls}` }), {
+						headers: jsonHeaders,
+					});
+				}),
+			);
+			const first = await prospect();
+			const second = await prospect("vp@globex.dev");
+			const statuses = (
+				await Promise.all([send(first.id), send(second.id)])
+			).map((res) => res.status);
+			expect(statuses.sort()).toEqual([200, 429]);
+			expect(calls).toBe(1);
+		});
+
+		it("holds the slot after an unclear failure and retries the same step once", async () => {
+			live("1");
+			const responses = [
+				new Response(
+					JSON.stringify({
+						name: "internal_server_error",
+						message: "upstream",
+					}),
+					{ status: 500, headers: jsonHeaders },
+				),
+				new Response(JSON.stringify({ id: "email_retry" }), {
+					headers: jsonHeaders,
+				}),
+			];
+			const keys: (string | null)[] = [];
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (_url: string, init: RequestInit) => {
+					keys.push(new Headers(init.headers).get("Idempotency-Key"));
+					return responses.shift()!;
+				}),
+			);
+			const created = await prospect();
+			const failed = await send(created.id);
+			expect(failed.status).toBe(502);
+			expect(((await failed.json()) as { message: string }).message).toMatch(
+				/Send again to retry/,
+			);
+			expect(
+				await json<{ sentToday: number }>(await call(cookie, "/growth/mail")),
+			).toMatchObject({ sentToday: 1 });
+
+			const retried = await json<{ messageId: string; prospect: Prospect }>(
+				await send(created.id),
+			);
+			expect(retried).toMatchObject({
+				messageId: "email_retry",
+				prospect: { sequenceStep: 1 },
+			});
+			expect(keys).toEqual([
+				`growth-${created.id}-step-1`,
+				`growth-${created.id}-step-1`,
+			]);
+			expect(await db.select().from(tables.growthSend)).toEqual([
+				expect.objectContaining({
+					mode: "live",
+					prospectId: created.id,
+					messageId: "email_retry",
+				}),
+			]);
+		});
+
+		it("records an email accepted while the target replied or unsubscribed", async () => {
+			live();
+			const replied = await prospect();
+			const unsubscribed = await prospect("vp@globex.dev");
+			let during: () => Promise<unknown> = async () => undefined;
+			let calls = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => {
+					calls++;
+					await during();
+					return new Response(JSON.stringify({ id: `email_mid_${calls}` }), {
+						headers: jsonHeaders,
+					});
+				}),
+			);
+
+			during = async () =>
+				await call(cookie, `/growth/prospects/${replied.id}/touches`, {
+					method: "POST",
+					body: { kind: "reply" },
+				});
+			const afterReply = await json<{ prospect: Prospect }>(
+				await send(replied.id),
+			);
+			expect(afterReply.prospect).toMatchObject({
+				status: "replied",
+				sequenceStep: 1,
+				nextFollowUpAt: null,
+			});
+
+			during = async () =>
+				await db
+					.update(tables.growthProspect)
+					.set({ status: "unsubscribed", nextFollowUpAt: null })
+					.where(eq(tables.growthProspect.id, unsubscribed.id));
+			const afterUnsubscribe = await json<{ prospect: Prospect }>(
+				await send(unsubscribed.id),
+			);
+			expect(afterUnsubscribe.prospect).toMatchObject({
+				status: "unsubscribed",
+				sequenceStep: 1,
+				nextFollowUpAt: null,
+			});
+			const detail = await json<{
+				touches: { kind: string; messageId: string | null }[];
+			}>(await call(cookie, `/growth/prospects/${unsubscribed.id}`));
+			expect(detail.touches).toContainEqual(
+				expect.objectContaining({ kind: "sent", messageId: "email_mid_2" }),
+			);
+			expect(await outreachSent()).toBe(2);
+		});
+
+		it("keeps the daily cap and the send total after a prospect is deleted", async () => {
+			live("1");
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(
+					async () =>
+						new Response(JSON.stringify({ id: "email_gone" }), {
+							headers: jsonHeaders,
+						}),
+				),
+			);
+			const deleted = await prospect();
+			expect((await send(deleted.id)).status).toBe(200);
+			await json(
+				await call(cookie, `/growth/prospects/${deleted.id}`, {
+					method: "DELETE",
+				}),
+			);
+			expect(
+				await json<{ sentToday: number }>(await call(cookie, "/growth/mail")),
+			).toMatchObject({ sentToday: 1 });
+			const other = await prospect("vp@globex.dev");
+			expect((await send(other.id)).status).toBe(429);
+			expect(await outreachSent()).toBe(1);
+		});
+
+		it("leaves dry runs out of Emails sent but counts manual sends", async () => {
+			vi.stubEnv("GROWTH_RESEND_API_KEY", "");
+			const created = await prospect();
+			expect((await send(created.id)).status).toBe(200);
+			expect(await outreachSent()).toBe(0);
+			await json(
+				await call(cookie, `/growth/prospects/${created.id}/touches`, {
+					method: "POST",
+					body: { kind: "sent", subject: "by hand" },
+				}),
+			);
+			expect(await outreachSent()).toBe(1);
+		});
+	});
+
+	it("pages through every prospect", async () => {
+		await db.insert(tables.growthProspect).values(
+			Array.from({ length: 205 }, (_, index) => ({
+				channel: "directory" as const,
+				name: `Directory ${index}`,
+			})),
+		);
+		const first = await json<{
+			prospects: { id: string }[];
+			total: number;
+			nextOffset: number | null;
+		}>(await call(cookie, "/growth/prospects"));
+		expect(first).toMatchObject({ total: 205, nextOffset: 200 });
+		expect(first.prospects).toHaveLength(200);
+		const second = await json<{
+			prospects: { id: string }[];
+			nextOffset: number | null;
+		}>(await call(cookie, "/growth/prospects?offset=200"));
+		expect(second.nextOffset).toBeNull();
+		const ids = new Set(
+			[...first.prospects, ...second.prospects].map((row) => row.id),
+		);
+		expect(ids.size).toBe(205);
+	});
+
+	it("skips duplicate emails per campaign, also across concurrent imports", async () => {
+		const { campaignId } = await json<{ campaignId: string }>(
+			await call(cookie, "/growth/playbooks/enterprise-cold-email/load", {
+				method: "POST",
+			}),
+		);
+		const importRows = async (campaign: string | null) =>
+			await json<{ added: number; skipped: number }>(
+				await call(cookie, "/growth/prospects/import", {
+					method: "POST",
+					body: {
+						campaignId: campaign,
+						channel: "cold_email",
+						rows: [{ name: "Acme", contactEmail: "cto@acme.io" }],
+					},
+				}),
+			);
+		const concurrent = await Promise.all([
+			importRows(campaignId),
+			importRows(campaignId),
+		]);
+		expect(concurrent.map((result) => result.added).sort()).toEqual([0, 1]);
+		// Unassigned targets are their own scope.
+		expect(await importRows(null)).toEqual({ added: 1, skipped: 0 });
+		expect(await importRows(null)).toEqual({ added: 0, skipped: 1 });
+		const duplicate = await call(cookie, "/growth/prospects", {
+			method: "POST",
+			body: {
+				campaignId,
+				channel: "cold_email",
+				name: "Acme again",
+				contactEmail: "CTO@acme.io",
+			},
+		});
+		expect(duplicate.status).toBe(409);
+	});
+
+	it("keeps closed targets out of the follow-up queue", async () => {
+		const created = await json<Prospect>(
+			await call(cookie, "/growth/prospects", {
+				method: "POST",
+				body: { channel: "newsletter", name: "TLDR" },
+			}),
+		);
+		const patch = async (body: unknown) =>
+			await call(cookie, `/growth/prospects/${created.id}`, {
+				method: "PATCH",
+				body,
+			});
+		const date = shiftDays(new Date(), 3).toISOString();
+		expect((await patch({ status: "lost" })).status).toBe(200);
+		expect((await patch({ nextFollowUpAt: date })).status).toBe(400);
+		const reopened = await json<Prospect>(
+			await patch({ status: "contacted", nextFollowUpAt: date }),
+		);
+		expect(reopened).toMatchObject({
+			status: "contacted",
+			nextFollowUpAt: date,
+		});
+	});
+
+	it("never reopens an unsubscribed target when a touch is logged", async () => {
+		const created = await json<Prospect>(
+			await call(cookie, "/growth/prospects", {
+				method: "POST",
+				body: { channel: "cold_email", name: "Acme" },
+			}),
+		);
+		// As the webhook leaves it, after the sheet loaded the prospect.
+		await db
+			.update(tables.growthProspect)
+			.set({ status: "unsubscribed" })
+			.where(eq(tables.growthProspect.id, created.id));
+		for (const kind of ["sent", "reply"]) {
+			const row = await json<Prospect>(
+				await call(cookie, `/growth/prospects/${created.id}/touches`, {
+					method: "POST",
+					body: { kind },
+				}),
+			);
+			expect(row, kind).toMatchObject({
+				status: "unsubscribed",
+				nextFollowUpAt: null,
+			});
+		}
+	});
+
+	it("keeps a saved target fixed when past days change", async () => {
+		const baseline = async () => {
+			const overview = await json<{
+				metrics: { metric: string; baselineWeekly: number }[];
+			}>(await call(cookie, "/growth/overview?weeks=4"));
+			return overview.metrics.find((m) => m.metric === "outreachSent")
+				?.baselineWeekly;
+		};
+		const putGoal = async (body: Record<string, unknown>) =>
+			await json(
+				await call(cookie, "/growth/goal", {
+					method: "PUT",
+					body: { multiplier: 10, deadline: null, ...body },
+				}),
+			);
+		await putGoal({});
+		// Four sends land inside the saved baseline after it was measured.
+		await db.insert(tables.growthSend).values(
+			Array.from({ length: 4 }, () => ({
+				mode: "manual" as const,
+				createdAt: shiftDays(new Date(), -10),
+			})),
+		);
+		expect(await baseline()).toBe(0);
+		await putGoal({ multiplier: 5 });
+		expect(await baseline()).toBe(0);
+		await putGoal({ resetBaseline: true });
+		expect(await baseline()).toBe(1);
 	});
 
 	it("skips duplicate contacts on import", async () => {
@@ -562,11 +884,18 @@ describe("admin growth routes", () => {
 		);
 	});
 
-	it("hides the revenue overview from support but not the outreach tools", async () => {
+	it("hides every growth route from support", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "";
 		process.env.ADMIN_SUPPORT_EMAILS = "admin@example.com";
-		expect((await call(cookie, "/growth/overview")).status).toBe(403);
-		expect((await call(cookie, "/growth/prospects")).status).toBe(200);
+		for (const path of [
+			"/growth/overview",
+			"/growth/prospects",
+			"/growth/campaigns",
+			"/growth/traffic",
+			"/growth/mail",
+		]) {
+			expect((await call(cookie, path)).status, path).toBe(403);
+		}
 		expect(
 			(
 				await call(cookie, "/growth/prospects", {

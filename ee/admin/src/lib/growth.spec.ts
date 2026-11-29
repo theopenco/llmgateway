@@ -38,6 +38,13 @@ describe("renderTemplate", () => {
 		expect(text).toBe("Hi Ada, about Acme and {{name}}");
 		expect(unfilledVariables(text)).toEqual(["name"]);
 	});
+
+	it("leaves inherited property names as placeholders", () => {
+		const template = "{{constructor}} {{toString}} {{__proto__}} {{firstName}}";
+		expect(renderTemplate(template, { firstName: "Ada" })).toBe(
+			"{{constructor}} {{toString}} {{__proto__}} Ada",
+		);
+	});
 });
 
 describe("trackedLink", () => {
@@ -82,6 +89,21 @@ describe("parseProspectCsv", () => {
 			},
 			{ name: "globex.com", contactEmail: "bob@globex.com" },
 			{ name: "Initech", url: "https://initech.com/" },
+		]);
+	});
+
+	it("keeps quoted newlines inside one record", () => {
+		const { rows, dropped } = parseProspectCsv(
+			'company,email,notes\r\n\r\nAcme,ada@acme.io,"first line\r\nsecond ""line"""\nGlobex,bob@globex.com,\n',
+		);
+		expect(dropped).toBe(0);
+		expect(rows).toEqual([
+			{
+				name: "Acme",
+				contactEmail: "ada@acme.io",
+				notes: 'first line\r\nsecond "line"',
+			},
+			{ name: "Globex", contactEmail: "bob@globex.com" },
 		]);
 	});
 });

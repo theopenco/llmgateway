@@ -33,10 +33,12 @@ publicGrowthResend.post("/", async (c) => {
 		return c.json({ message: "Outreach webhook is not configured." }, 503);
 	}
 	const body = await c.req.text();
+	const eventId = c.req.header("svix-id");
 	if (
+		!eventId ||
 		!verifyResendWebhook({
 			secret,
-			id: c.req.header("svix-id"),
+			id: eventId,
 			timestamp: c.req.header("svix-timestamp"),
 			signature: c.req.header("svix-signature"),
 			body,
@@ -88,28 +90,38 @@ publicGrowthResend.post("/", async (c) => {
 			? "Marked as spam by the recipient."
 			: `${event.data?.bounce?.type ?? "Bounce"}: ${event.data?.bounce?.message ?? "no reason given"}`;
 
-	// Svix retries deliver the same event again; record it once.
+	// A second hard event for an already closed prospect changes nothing.
 	if (hard && prospect.status === next) {
 		return c.json({ received: true });
 	}
-	await db.transaction(async (tx) => {
-		if (hard) {
+	// Svix retries deliver the same event again with the same id; the unique
+	// event id records it once, with its status change.
+	const recorded = await db.transaction(async (tx) => {
+		const [touch] = await tx
+			.insert(tables.growthTouch)
+			.values({
+				prospectId: prospect.id,
+				kind: hard ? "status" : "note",
+				subject: hard ? `${prospect.status} → ${next}` : "Soft bounce",
+				body: detail,
+				authorEmail: "resend",
+				eventId,
+			})
+			.onConflictDoNothing()
+			.returning({ id: tables.growthTouch.id });
+		if (touch && hard) {
 			await tx
 				.update(tables.growthProspect)
 				.set({ status: next, nextFollowUpAt: null })
 				.where(eq(tables.growthProspect.id, prospect.id));
 		}
-		await tx.insert(tables.growthTouch).values({
+		return !!touch;
+	});
+	if (recorded) {
+		logger.info("Outreach delivery event recorded", {
+			type: event.type,
 			prospectId: prospect.id,
-			kind: hard ? "status" : "note",
-			subject: hard ? `${prospect.status} → ${next}` : "Soft bounce",
-			body: detail,
-			authorEmail: "resend",
 		});
-	});
-	logger.info("Outreach delivery event recorded", {
-		type: event.type,
-		prospectId: prospect.id,
-	});
+	}
 	return c.json({ received: true });
 });

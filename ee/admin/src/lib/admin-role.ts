@@ -4,8 +4,9 @@
  */
 export type AdminRole = "admin" | "support" | "viewer";
 
-// Financial pages unavailable to support.
-const STAFF_HIDDEN_PAGES = ["/", "/global-stats", "/sdk"];
+// Pages unavailable to support: financials, and growth with its revenue and
+// prospect contact details.
+const STAFF_HIDDEN_PAGES = ["/", "/global-stats", "/sdk", "/growth"];
 
 export function isStaffHiddenPage(pathname: string): boolean {
 	return STAFF_HIDDEN_PAGES.some((page) =>

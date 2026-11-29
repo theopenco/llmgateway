@@ -44,6 +44,7 @@ export async function deleteAll() {
 	for (let attempt = 1; ; attempt++) {
 		try {
 			await db.delete(tables.log);
+			await db.delete(tables.growthSend);
 			await db.delete(tables.growthTouch);
 			await db.delete(tables.growthProspect);
 			await db.delete(tables.growthCampaign);

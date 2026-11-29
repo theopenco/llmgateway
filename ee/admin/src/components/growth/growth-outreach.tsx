@@ -144,9 +144,11 @@ function AddProspectDialog({
 						<select
 							className={selectClass}
 							value={channel}
-							onChange={(event) =>
-								setChannel(event.target.value as GrowthChannel)
-							}
+							onChange={(event) => {
+								setChannel(event.target.value as GrowthChannel);
+								// Campaigns belong to one channel.
+								setCampaignId("");
+							}}
 						>
 							{CHANNELS.map((option) => (
 								<option key={option.value} value={option.value}>
@@ -275,9 +277,11 @@ function ImportDialog({
 					<select
 						className={selectClass}
 						value={channel}
-						onChange={(event) =>
-							setChannel(event.target.value as GrowthChannel)
-						}
+						onChange={(event) => {
+							setChannel(event.target.value as GrowthChannel);
+							// Campaigns belong to one channel.
+							setCampaignId("");
+						}}
 					>
 						{CHANNELS.map((option) => (
 							<option key={option.value} value={option.value}>
@@ -346,21 +350,42 @@ export function GrowthOutreachView() {
 	const [addOpen, setAddOpen] = useState(false);
 	const [importOpen, setImportOpen] = useState(false);
 
-	const prospects = $api.useQuery("get", "/admin/growth/prospects", {
-		params: {
-			query: {
-				channel: channel || undefined,
-				status: status || undefined,
-				due: due ? "true" : undefined,
-				search: query || undefined,
+	const prospects = $api.useInfiniteQuery(
+		"get",
+		"/admin/growth/prospects",
+		{
+			params: {
+				query: {
+					channel: channel || undefined,
+					status: status || undefined,
+					due: due ? "true" : undefined,
+					search: query || undefined,
+				},
 			},
 		},
-	});
+		{
+			initialPageParam: 0,
+			pageParamName: "offset",
+			getNextPageParam: (lastPage) => lastPage?.nextOffset ?? undefined,
+		},
+	);
 	const campaigns = $api.useQuery("get", "/admin/growth/campaigns");
 	const campaignList = campaigns.data?.campaigns ?? [];
 	const campaignName = new Map(campaignList.map((c) => [c.id, c.name]));
-	const data = prospects.data;
-	const rows = data?.prospects ?? [];
+	// Counts are the same on every page; the first one carries them.
+	const data = prospects.data?.pages[0];
+	const rows = useMemo(() => {
+		const seen = new Set<string>();
+		return (prospects.data?.pages ?? [])
+			.flatMap((page) => page.prospects)
+			.filter((row) => {
+				if (seen.has(row.id)) {
+					return false;
+				}
+				seen.add(row.id);
+				return true;
+			});
+	}, [prospects.data]);
 	const openIndex = rows.findIndex((row) => row.id === openId);
 	// The next target in the current list that can still be emailed.
 	const nextId =
@@ -417,7 +442,7 @@ export function GrowthOutreachView() {
 				)}
 			</div>
 
-			{data && data.dueNow > 0 ? (
+			{data && (data.dueNow > 0 || due) ? (
 				<button
 					type="button"
 					onClick={() => setDue((value) => !value)}
@@ -430,7 +455,9 @@ export function GrowthOutreachView() {
 				>
 					<span className="flex items-center gap-2 font-medium">
 						<AlarmClock className="h-4 w-4 text-rose-600" />
-						{data.dueNow} follow-up{data.dueNow === 1 ? "" : "s"} due
+						{data.dueNow === 0
+							? "No follow-ups due"
+							: `${data.dueNow} follow-up${data.dueNow === 1 ? "" : "s"} due`}
 					</span>
 					<span className="text-xs text-muted-foreground">
 						{due ? "Show all" : "Show only due"}
@@ -520,7 +547,7 @@ export function GrowthOutreachView() {
 									/>
 								</td>
 							</tr>
-						) : data.prospects.length === 0 ? (
+						) : rows.length === 0 ? (
 							<tr>
 								<td
 									colSpan={8}
@@ -531,7 +558,7 @@ export function GrowthOutreachView() {
 								</td>
 							</tr>
 						) : (
-							data.prospects.map((row) => (
+							rows.map((row) => (
 								<tr
 									key={row.id}
 									onClick={() => setOpenId(row.id)}
@@ -539,7 +566,16 @@ export function GrowthOutreachView() {
 								>
 									<td className="max-w-[280px] px-4 py-2.5">
 										<div className="flex items-center gap-1.5">
-											<span className="truncate font-medium">{row.name}</span>
+											<button
+												type="button"
+												onClick={(event) => {
+													event.stopPropagation();
+													setOpenId(row.id);
+												}}
+												className="truncate rounded-sm text-left font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+											>
+												{row.name}
+											</button>
 											{row.url ? (
 												<a
 													href={row.url}
@@ -598,6 +634,24 @@ export function GrowthOutreachView() {
 					</tbody>
 				</table>
 			</div>
+			{data && rows.length > 0 ? (
+				<div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+					<span className="tabular-nums">
+						Showing {rows.length.toLocaleString()} of{" "}
+						{data.total.toLocaleString()}
+					</span>
+					{prospects.hasNextPage ? (
+						<Button
+							variant="outline"
+							size="sm"
+							disabled={prospects.isFetchingNextPage}
+							onClick={() => void prospects.fetchNextPage()}
+						>
+							{prospects.isFetchingNextPage ? "Loading…" : "Load more"}
+						</Button>
+					) : null}
+				</div>
+			) : null}
 
 			<AddProspectDialog
 				key={`add-${String(addOpen)}`}

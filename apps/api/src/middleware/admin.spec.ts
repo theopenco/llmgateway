@@ -185,6 +185,13 @@ describe("isAdminRequestAllowed", () => {
 			"/chat-plans/usage",
 			"/sdk",
 			"/provider-credentials/spend",
+			"/growth",
+			"/growth/overview",
+			"/growth/prospects",
+			"/growth/prospects/p1",
+			"/growth/campaigns",
+			"/growth/traffic",
+			"/growth/mail",
 		]) {
 			expect(isAdminRequestAllowed("support", "GET", path), path).toBe(false);
 		}

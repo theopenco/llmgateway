@@ -39,6 +39,10 @@ export interface GrowthGoal {
 	baselineEnd: string;
 	multiplier: number;
 	deadline: string | null;
+	// Weekly baselines measured when the goal was saved. Activations and
+	// deleted prospects can change past days later, so a saved target never
+	// moves unless the baseline is reset.
+	baseline?: Partial<Record<GrowthMetric, number>>;
 }
 
 /** `date` moved by a number of days (negative goes back). */
@@ -132,6 +136,7 @@ export function computeKpis(
 	return GROWTH_METRICS.map((metric) => {
 		const last7d = sumDays(series[metric], weekAgo, tomorrow);
 		const baselineWeekly =
+			goal.baseline?.[metric] ??
 			(sumDays(series[metric], baselineStart, baselineEnd) / BASELINE_DAYS) * 7;
 		const targetWeekly = baselineWeekly * goal.multiplier;
 		return {
@@ -144,6 +149,21 @@ export function computeKpis(
 				targetWeekly > 0 ? Math.round((last7d / targetWeekly) * 100) : 0,
 		};
 	});
+}
+
+/** Weekly baselines to store with a goal, from a series covering them. */
+export function measureBaseline(
+	series: DailySeries,
+	baselineEnd: string,
+): Partial<Record<GrowthMetric, number>> {
+	const end = startOfUtcDay(new Date(baselineEnd));
+	const start = shiftDays(end, -BASELINE_DAYS);
+	return Object.fromEntries(
+		GROWTH_METRICS.map((metric) => [
+			metric,
+			(sumDays(series[metric], start, end) / BASELINE_DAYS) * 7,
+		]),
+	);
 }
 
 export function defaultGoal(now: Date): GrowthGoal {
@@ -168,6 +188,14 @@ export function parseGoal(value: string | null | undefined): GrowthGoal | null {
 		) {
 			return null;
 		}
+		const baseline = Object.fromEntries(
+			GROWTH_METRICS.flatMap((metric) => {
+				const value: unknown = parsed.baseline?.[metric];
+				return typeof value === "number" && Number.isFinite(value)
+					? [[metric, value]]
+					: [];
+			}),
+		) as Partial<Record<GrowthMetric, number>>;
 		return {
 			baselineEnd: parsed.baselineEnd,
 			multiplier: parsed.multiplier,
@@ -176,6 +204,7 @@ export function parseGoal(value: string | null | undefined): GrowthGoal | null {
 				!Number.isNaN(Date.parse(parsed.deadline))
 					? parsed.deadline
 					: null,
+			...(Object.keys(baseline).length > 0 ? { baseline } : {}),
 		};
 	} catch {
 		return null;
@@ -223,7 +252,8 @@ export async function loadDailySeries(from: Date): Promise<DailySeries> {
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
 			FROM "user" WHERE created_at >= ${since} GROUP BY 1`),
 		// Organizations that sent a request within a week of being created,
-		// read from the hourly aggregates rather than the log table.
+		// read from the hourly aggregates rather than the log table, so the
+		// cutoff is to the hour: the hour holding day 7 counts in full.
 		daily(sql`
 			SELECT ${dayExpr("o.created_at")} AS day, count(*) AS value
 			FROM organization o
@@ -264,9 +294,14 @@ export async function loadDailySeries(from: Date): Promise<DailySeries> {
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
 			FROM referral WHERE created_at >= ${since} GROUP BY 1`),
+		// Emails that went out: accepted by Resend, or sent by hand. Dry runs
+		// and live sends Resend never accepted are left out.
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
-			FROM growth_touch WHERE kind = 'sent' AND created_at >= ${since} GROUP BY 1`),
+			FROM growth_send
+			WHERE (mode = 'manual' OR (mode = 'live' AND message_id IS NOT NULL))
+				AND created_at >= ${since}
+			GROUP BY 1`),
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
 			FROM growth_touch WHERE kind = 'reply' AND created_at >= ${since} GROUP BY 1`),

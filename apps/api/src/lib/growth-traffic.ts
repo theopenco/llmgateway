@@ -1,8 +1,21 @@
 import { logger } from "@llmgateway/logger";
 
+import {
+	dayKey,
+	shiftDays,
+	startOfUtcWeek,
+	WEEK_MS,
+} from "./growth-metrics.js";
+
 export interface TrafficReport {
 	configured: boolean;
 	error: string | null;
+	// Every UTC week (Monday) in the window, oldest first, including weeks
+	// without traffic.
+	weeks: string[];
+	// Average weekly unique visitors over the whole weeks in the 28 days
+	// before the goal's baseline was locked; null when no week fits.
+	baselineWeekly: number | null;
 	weekly: {
 		weekStart: string;
 		host: string;
@@ -18,11 +31,7 @@ export interface TrafficReport {
 	}[];
 }
 
-const EMPTY: Omit<TrafficReport, "configured" | "error"> = {
-	weekly: [],
-	referrers: [],
-	campaigns: [],
-};
+const EMPTY = { weekly: [], referrers: [], campaigns: [] };
 
 interface PosthogConfig {
 	host: string;
@@ -85,19 +94,54 @@ const num = (value: unknown) => Number(value) || 0;
  * the 10x traffic goal. Needs POSTHOG_PERSONAL_API_KEY (query:read) and
  * POSTHOG_PROJECT_ID; without them the report says it is not configured.
  */
-export async function loadTrafficReport(weeks: number): Promise<TrafficReport> {
+export async function loadTrafficReport(options: {
+	weeks: number;
+	now: Date;
+	baselineEnd: Date;
+}): Promise<TrafficReport> {
+	const windowStart = shiftDays(
+		startOfUtcWeek(options.now),
+		-7 * (options.weeks - 1),
+	);
+	const weeks = Array.from({ length: options.weeks }, (_, index) =>
+		dayKey(shiftDays(windowStart, 7 * index)),
+	);
+	const baselineFrom = shiftDays(options.baselineEnd, -28);
+	let firstBaselineWeek = startOfUtcWeek(baselineFrom);
+	if (firstBaselineWeek < baselineFrom) {
+		firstBaselineWeek = shiftDays(firstBaselineWeek, 7);
+	}
+	const baselineWeeks = new Set<string>();
+	for (
+		let start = firstBaselineWeek;
+		start.getTime() + WEEK_MS <= options.baselineEnd.getTime();
+		start = shiftDays(start, 7)
+	) {
+		baselineWeeks.add(dayKey(start));
+	}
 	const config = posthogConfig();
 	if (!config) {
-		return { configured: false, error: null, ...EMPTY };
+		return {
+			configured: false,
+			error: null,
+			weeks,
+			baselineWeekly: null,
+			...EMPTY,
+		};
 	}
+	// The window and the baseline weeks, which can be far older than the window.
+	const from = new Date(
+		Math.min(windowStart.getTime(), firstBaselineWeek.getTime()),
+	);
+	const fromLiteral = from.toISOString().slice(0, 19).replace("T", " ");
 	try {
 		const [weekly, referrers, campaigns] = await Promise.all([
 			hogql(
 				config,
-				`SELECT toStartOfWeek(timestamp, 1) AS week, properties.$host AS host, count() AS pageviews, count(DISTINCT person_id) AS visitors
+				`SELECT toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1) AS week, properties.$host AS host, count() AS pageviews, count(DISTINCT person_id) AS visitors
 				FROM events
-				WHERE {filters} AND event = '$pageview' AND timestamp >= toStartOfWeek(now(), 1) - INTERVAL ${weeks - 1} WEEK
-				GROUP BY week, host ORDER BY week LIMIT 5000`,
+				WHERE {filters} AND event = '$pageview' AND timestamp >= toDateTime('${fromLiteral}', 'UTC')
+				GROUP BY week, host ORDER BY week LIMIT 10000`,
 			),
 			hogql(
 				config,
@@ -118,15 +162,22 @@ export async function loadTrafficReport(weeks: number): Promise<TrafficReport> {
 				GROUP BY source, campaign ORDER BY visitors DESC LIMIT 25`,
 			),
 		]);
+		const rows = weekly.map(([week, host, pageviews, visitors]) => ({
+			weekStart: str(week).slice(0, 10),
+			host: str(host) || "(unknown)",
+			pageviews: num(pageviews),
+			visitors: num(visitors),
+		}));
+		const baselineVisitors = rows
+			.filter((row) => baselineWeeks.has(row.weekStart))
+			.reduce((total, row) => total + row.visitors, 0);
 		return {
 			configured: true,
 			error: null,
-			weekly: weekly.map(([week, host, pageviews, visitors]) => ({
-				weekStart: str(week).slice(0, 10),
-				host: str(host) || "(unknown)",
-				pageviews: num(pageviews),
-				visitors: num(visitors),
-			})),
+			weeks,
+			baselineWeekly:
+				baselineWeeks.size > 0 ? baselineVisitors / baselineWeeks.size : null,
+			weekly: rows.filter((row) => row.weekStart >= weeks[0]!),
 			referrers: referrers.map(([domain, visitors]) => ({
 				domain: str(domain) || "$direct",
 				visitors: num(visitors),
@@ -145,6 +196,8 @@ export async function loadTrafficReport(weeks: number): Promise<TrafficReport> {
 		return {
 			configured: true,
 			error: "PostHog did not answer; check the API key and project id.",
+			weeks,
+			baselineWeekly: null,
 			...EMPTY,
 		};
 	}

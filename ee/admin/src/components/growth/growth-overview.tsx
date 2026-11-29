@@ -327,7 +327,11 @@ function TrafficPanel({
 			const index = top.indexOf(host);
 			return index === -1 ? "other" : `site${index}`;
 		};
-		const byWeek = new Map<string, Record<string, number | string>>();
+		// Every calendar week, so the last two columns are this week and the
+		// last full week even when a week had no traffic.
+		const byWeek = new Map<string, Record<string, number | string>>(
+			(data?.weeks ?? []).map((week) => [week, { week }]),
+		);
 		for (const row of data?.weekly ?? []) {
 			const key = keyOf(row.host);
 			const entry = byWeek.get(row.weekStart) ?? { week: row.weekStart };
@@ -402,19 +406,9 @@ POSTHOG_API_HOST=https://us.posthog.com   # or https://eu.posthog.com`}
 	const previous = rows.at(-2);
 	const sum = (row?: Record<string, number | string>) =>
 		row ? hosts.reduce((total, host) => total + Number(row[host] ?? 0), 0) : 0;
-	const baselineEnd = goal ? parseISO(goal.baselineEnd).getTime() : 0;
-	const baselineRows = rows.filter((row) => {
-		const start = parseISO(String(row.week)).getTime();
-		const week = 7 * 86_400_000;
-		const fourWeeks = 4 * week;
-		// Whole weeks inside the 28 days before the baseline was locked.
-		return start + week <= baselineEnd && start >= baselineEnd - fourWeeks;
-	});
-	const baselineWeekly = baselineRows.length
-		? baselineRows.reduce((total, row) => total + sum(row), 0) /
-			baselineRows.length
-		: 0;
-	const targetWeekly = goal ? baselineWeekly * goal.multiplier : 0;
+	// Measured by the API over the weeks before the baseline was locked,
+	// which can be older than the weeks on the chart.
+	const targetWeekly = goal ? (data.baselineWeekly ?? 0) * goal.multiplier : 0;
 	const lastFull = sum(previous);
 	return (
 		<div className="grid gap-4 lg:grid-cols-[2fr_1fr]">

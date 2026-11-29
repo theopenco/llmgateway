@@ -86,9 +86,30 @@ export class OutreachSendError extends Error {
 	public constructor(
 		message: string,
 		public readonly status: 400 | 502 | 503,
+		// "unknown" when Resend may have accepted the email anyway: a timeout,
+		// a network failure or a server error.
+		public readonly delivered: "no" | "unknown" = "no",
 	) {
 		super(message);
 	}
+}
+
+// Resend answered and refused (validation, quota, idempotency conflicts):
+// nothing was sent. Server and network errors leave it unknown.
+function isDefiniteRejection(
+	error: { name?: string; statusCode?: number | null } | null,
+): boolean {
+	if (!error) {
+		return false;
+	}
+	if (typeof error.statusCode === "number") {
+		return error.statusCode < 500;
+	}
+	return (
+		!!error.name &&
+		error.name !== "application_error" &&
+		error.name !== "internal_server_error"
+	);
 }
 
 export async function sendOutreachEmail(
@@ -135,15 +156,23 @@ export async function sendOutreachEmail(
 		new Promise<never>((_, reject) =>
 			setTimeout(
 				() =>
-					reject(new OutreachSendError("Resend did not respond in time.", 502)),
+					reject(
+						new OutreachSendError(
+							"Resend did not respond in time.",
+							502,
+							"unknown",
+						),
+					),
 				SEND_TIMEOUT_MS,
 			).unref(),
 		),
 	]);
 	if (error || !data) {
+		const rejected = isDefiniteRejection(error);
 		throw new OutreachSendError(
 			`Resend rejected the email: ${error?.message ?? "no message id returned"}`,
 			502,
+			rejected ? "no" : "unknown",
 		);
 	}
 	return { mode: "live", messageId: data.id };

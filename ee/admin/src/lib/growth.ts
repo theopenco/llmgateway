@@ -183,8 +183,11 @@ export function renderTemplate(
 	context: TemplateContext,
 ): string {
 	return template.replace(/\{\{\s*(\w+)\s*\}\}/g, (match, key: string) => {
-		const value = context[key as keyof TemplateContext];
-		return value?.trim() ? value.trim() : match;
+		if (!Object.hasOwn(context, key)) {
+			return match;
+		}
+		const value: unknown = context[key as keyof TemplateContext];
+		return typeof value === "string" && value.trim() ? value.trim() : match;
 	});
 }
 
@@ -261,14 +264,25 @@ const HEADER_ALIASES: Record<string, keyof ImportRow> = {
 	personalization: "notes",
 };
 
-function splitCsvLine(line: string): string[] {
-	const cells: string[] = [];
+// CSV records: quoted cells may hold commas, newlines and "" escapes.
+function parseCsvRecords(text: string): string[][] {
+	const records: string[][] = [];
+	let cells: string[] = [];
 	let cell = "";
 	let quoted = false;
-	for (let index = 0; index < line.length; index++) {
-		const char = line[index];
+	const endRecord = () => {
+		cells.push(cell);
+		// A blank line is no record; a row of empty cells is one.
+		if (cells.length > 1 || cells[0]!.trim()) {
+			records.push(cells.map((value) => value.trim()));
+		}
+		cells = [];
+		cell = "";
+	};
+	for (let index = 0; index < text.length; index++) {
+		const char = text[index];
 		if (quoted) {
-			if (char === '"' && line[index + 1] === '"') {
+			if (char === '"' && text[index + 1] === '"') {
 				cell += '"';
 				index++;
 			} else if (char === '"') {
@@ -281,12 +295,17 @@ function splitCsvLine(line: string): string[] {
 		} else if (char === ",") {
 			cells.push(cell);
 			cell = "";
+		} else if (char === "\n" || char === "\r") {
+			if (char === "\r" && text[index + 1] === "\n") {
+				index++;
+			}
+			endRecord();
 		} else {
 			cell += char;
 		}
 	}
-	cells.push(cell);
-	return cells.map((value) => value.trim());
+	endRecord();
+	return records;
 }
 
 function normalizeUrl(value: string): string | undefined {
@@ -310,17 +329,16 @@ export function parseProspectCsv(text: string): {
 	rows: ImportRow[];
 	dropped: number;
 } {
-	const lines = text.split(/\r?\n/).filter((line) => line.trim());
-	if (lines.length < 2) {
+	const records = parseCsvRecords(text);
+	if (records.length < 2) {
 		return { rows: [], dropped: 0 };
 	}
-	const headers = splitCsvLine(lines[0]!).map(
+	const headers = records[0]!.map(
 		(header) => HEADER_ALIASES[header.toLowerCase().replace(/[\s-]+/g, "_")],
 	);
 	const rows: ImportRow[] = [];
 	let dropped = 0;
-	for (const line of lines.slice(1)) {
-		const cells = splitCsvLine(line);
+	for (const cells of records.slice(1)) {
 		const row: Partial<ImportRow> = {};
 		headers.forEach((key, index) => {
 			const value = cells[index] ?? "";

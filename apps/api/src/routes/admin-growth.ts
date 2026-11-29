@@ -17,6 +17,7 @@ import {
 	type GrowthGoal,
 	loadDailySeries,
 	loadSignupMix,
+	measureBaseline,
 	parseGoal,
 	shiftDays,
 	startOfUtcDay,
@@ -40,11 +41,10 @@ import {
 	type GrowthSequenceStep,
 	gte,
 	ilike,
-	inArray,
 	isEmailSuppressed,
 	isNotNull,
+	isNull,
 	lte,
-	notInArray,
 	or,
 	sql,
 	tables,
@@ -64,6 +64,10 @@ adminGrowth.use("/*", adminMiddleware);
 
 const GOAL_SETTING_ID = "growth_goal";
 const DEFAULT_FOLLOW_UP_DAYS = 4;
+const PROSPECT_PAGE_SIZE = 200;
+// Serialises live-send reservations, so two sends cannot both take the last
+// slot under the daily cap.
+const SEND_CAP_LOCK = 0x67726f77;
 
 const channelSchema = z.enum(GROWTH_CHANNELS);
 const statusSchema = z.enum(GROWTH_PROSPECT_STATUSES);
@@ -203,6 +207,14 @@ function isReplied(row: { status: string; repliedAt: Date | null }): boolean {
 	);
 }
 
+function publicGoal(goal: GrowthGoal): z.infer<typeof goalSchema> {
+	return {
+		baselineEnd: goal.baselineEnd,
+		multiplier: goal.multiplier,
+		deadline: goal.deadline,
+	};
+}
+
 async function readGoal(
 	now: Date,
 ): Promise<{ goal: GrowthGoal; saved: boolean }> {
@@ -316,7 +328,7 @@ adminGrowth.openapi(overview, async (c) => {
 		};
 	});
 	return c.json({
-		goal,
+		goal: publicGoal(goal),
 		goalSaved: saved,
 		metrics: computeKpis(series, goal, now),
 		weekly: weeklyRows(series, now, weeks),
@@ -354,13 +366,24 @@ adminGrowth.openapi(updateGoal, async (c) => {
 	const body = c.req.valid("json");
 	const now = new Date();
 	const { goal, saved } = await readGoal(now);
+	const keep = saved && !body.resetBaseline;
+	const baselineEnd = keep ? goal.baselineEnd : defaultGoal(now).baselineEnd;
+	// Measured once when the baseline is set; a multiplier or deadline edit
+	// reuses it.
+	const baseline =
+		keep && goal.baseline
+			? goal.baseline
+			: measureBaseline(
+					await loadDailySeries(
+						shiftDays(startOfUtcDay(new Date(baselineEnd)), -28),
+					),
+					baselineEnd,
+				);
 	const next: GrowthGoal = {
-		baselineEnd:
-			body.resetBaseline || !saved
-				? defaultGoal(now).baselineEnd
-				: goal.baselineEnd,
+		baselineEnd,
 		multiplier: body.multiplier,
 		deadline: body.deadline ? new Date(body.deadline).toISOString() : null,
+		baseline,
 	};
 	await db
 		.insert(tables.systemSetting)
@@ -369,7 +392,7 @@ adminGrowth.openapi(updateGoal, async (c) => {
 			target: tables.systemSetting.id,
 			set: { value: JSON.stringify(next), enabled: true },
 		});
-	return c.json(next);
+	return c.json(publicGoal(next));
 });
 
 const traffic = createRoute({
@@ -388,6 +411,8 @@ const traffic = createRoute({
 						.object({
 							configured: z.boolean(),
 							error: z.string().nullable(),
+							weeks: z.array(z.string()),
+							baselineWeekly: z.number().nullable(),
 							weekly: z.array(
 								z.object({
 									weekStart: z.string(),
@@ -418,7 +443,15 @@ const traffic = createRoute({
 
 adminGrowth.openapi(traffic, async (c) => {
 	const { weeks } = c.req.valid("query");
-	return c.json(await loadTrafficReport(weeks));
+	const now = new Date();
+	const { goal } = await readGoal(now);
+	return c.json(
+		await loadTrafficReport({
+			weeks,
+			now,
+			baselineEnd: startOfUtcDay(new Date(goal.baselineEnd)),
+		}),
+	);
 });
 
 // --------------------------------------------------------------- campaigns
@@ -707,6 +740,7 @@ const listProspects = createRoute({
 			campaignId: z.string().optional(),
 			search: z.string().optional(),
 			due: z.enum(["true", "false"]).optional(),
+			offset: z.coerce.number().int().min(0).default(0),
 		}),
 	},
 	responses: {
@@ -716,6 +750,10 @@ const listProspects = createRoute({
 					schema: z
 						.object({
 							prospects: z.array(prospectSchema),
+							// Prospects matching every filter, across all pages.
+							total: z.number(),
+							// Pass as `offset` for the next page; null on the last one.
+							nextOffset: z.number().nullable(),
 							statusCounts: z.record(z.string(), z.number()),
 							dueNow: z.number(),
 						})
@@ -752,17 +790,21 @@ adminGrowth.openapi(listProspects, async (c) => {
 			? lte(tables.growthProspect.nextFollowUpAt, now)
 			: undefined,
 	);
-	const [rows, counts, due] = await Promise.all([
+	const [rows, matching, counts, due] = await Promise.all([
 		db
 			.select()
 			.from(tables.growthProspect)
 			.where(filters)
+			// The id makes the order total, so pages never overlap or skip rows.
 			.orderBy(
 				asc(sql`${tables.growthProspect.nextFollowUpAt} IS NULL`),
 				asc(tables.growthProspect.nextFollowUpAt),
 				desc(tables.growthProspect.createdAt),
+				asc(tables.growthProspect.id),
 			)
-			.limit(1000),
+			.limit(PROSPECT_PAGE_SIZE + 1)
+			.offset(query.offset),
+		db.select({ n: count() }).from(tables.growthProspect).where(filters),
 		db
 			.select({ status: tables.growthProspect.status, n: count() })
 			.from(tables.growthProspect)
@@ -773,8 +815,11 @@ adminGrowth.openapi(listProspects, async (c) => {
 			.from(tables.growthProspect)
 			.where(and(scope, lte(tables.growthProspect.nextFollowUpAt, now))),
 	]);
+	const more = rows.length > PROSPECT_PAGE_SIZE;
 	return c.json({
-		prospects: rows.map(serializeProspect),
+		prospects: rows.slice(0, PROSPECT_PAGE_SIZE).map(serializeProspect),
+		total: matching[0]?.n ?? 0,
+		nextOffset: more ? query.offset + PROSPECT_PAGE_SIZE : null,
 		statusCounts: Object.fromEntries(counts.map((row) => [row.status, row.n])),
 		dueNow: due[0]?.n ?? 0,
 	});
@@ -793,6 +838,29 @@ const createProspect = createRoute({
 		},
 	},
 });
+
+const PROSPECT_EMAIL_INDEXES = new Set([
+	"growth_prospect_campaign_email_idx",
+	"growth_prospect_unassigned_email_idx",
+]);
+
+function rethrowDuplicateEmail(error: unknown): never {
+	const cause = error instanceof Error && error.cause ? error.cause : error;
+	if (
+		typeof cause === "object" &&
+		cause !== null &&
+		"code" in cause &&
+		cause.code === "23505" &&
+		"constraint" in cause &&
+		typeof cause.constraint === "string" &&
+		PROSPECT_EMAIL_INDEXES.has(cause.constraint)
+	) {
+		throw new HTTPException(409, {
+			message: "A target with this contact email is already in this campaign.",
+		});
+	}
+	throw error;
+}
 
 function prospectValues(body: z.infer<typeof prospectInputSchema>) {
 	return {
@@ -818,7 +886,8 @@ adminGrowth.openapi(createProspect, async (c) => {
 			...prospectValues(body),
 			ownerEmail: c.get("user")?.email ?? null,
 		})
-		.returning();
+		.returning()
+		.catch(rethrowDuplicateEmail);
 	return c.json(serializeProspect(row!));
 });
 
@@ -860,51 +929,37 @@ const importProspects = createRoute({
 
 adminGrowth.openapi(importProspects, async (c) => {
 	const body = c.req.valid("json");
-	const emails = body.rows
-		.map((row) => row.contactEmail?.toLowerCase())
-		.filter((email): email is string => !!email);
-	const existing =
-		emails.length === 0
-			? []
-			: await db
-					.select({ email: tables.growthProspect.contactEmail })
-					.from(tables.growthProspect)
-					.where(
-						and(
-							inArray(tables.growthProspect.contactEmail, emails),
-							body.campaignId
-								? eq(tables.growthProspect.campaignId, body.campaignId)
-								: undefined,
-						),
-					);
-	const seen = new Set(existing.map((row) => row.email));
-	const fresh = body.rows.filter((row) => {
+	const ownerEmail = c.get("user")?.email ?? null;
+	const seen = new Set<string>();
+	const values = body.rows.flatMap((row) => {
 		const email = row.contactEmail?.toLowerCase();
-		if (!email) {
-			return true;
+		if (email) {
+			if (seen.has(email)) {
+				return [];
+			}
+			seen.add(email);
 		}
-		if (seen.has(email)) {
-			return false;
-		}
-		seen.add(email);
-		return true;
-	});
-	if (fresh.length > 0) {
-		const ownerEmail = c.get("user")?.email ?? null;
-		await db.insert(tables.growthProspect).values(
-			fresh.map((row) => ({
+		return [
+			{
 				...prospectValues({
 					...row,
 					channel: body.channel,
 					campaignId: body.campaignId,
 				}),
 				ownerEmail,
-			})),
-		);
-	}
+			},
+		];
+	});
+	// The unique email indexes skip contacts already in the campaign (or, with
+	// no campaign, among unassigned targets), also when two imports overlap.
+	const inserted = await db
+		.insert(tables.growthProspect)
+		.values(values)
+		.onConflictDoNothing()
+		.returning({ id: tables.growthProspect.id });
 	return c.json({
-		added: fresh.length,
-		skipped: body.rows.length - fresh.length,
+		added: inserted.length,
+		skipped: body.rows.length - inserted.length,
 	});
 });
 
@@ -1002,6 +1057,12 @@ adminGrowth.openapi(updateProspect, async (c) => {
 	const now = new Date();
 	const statusChanged =
 		body.status !== undefined && body.status !== current.status;
+	const status = statusChanged ? body.status! : current.status;
+	if (body.nextFollowUpAt && isClosed(status)) {
+		throw new HTTPException(400, {
+			message: `This target is ${status}; reopen it before scheduling a follow-up.`,
+		});
+	}
 	const closing =
 		body.status !== undefined &&
 		(isClosed(body.status) || body.status === "unresponsive");
@@ -1034,22 +1095,24 @@ adminGrowth.openapi(updateProspect, async (c) => {
 		...(statusChanged && body.status === "won" ? { wonAt: now } : {}),
 		...(statusChanged && closing ? { nextFollowUpAt: null } : {}),
 	};
-	const row = await db.transaction(async (tx) => {
-		const [updated] = await tx
-			.update(tables.growthProspect)
-			.set(set)
-			.where(eq(tables.growthProspect.id, id))
-			.returning();
-		if (statusChanged) {
-			await tx.insert(tables.growthTouch).values({
-				prospectId: id,
-				kind: "status",
-				subject: `${current.status} → ${body.status}`,
-				authorEmail: c.get("user")?.email ?? null,
-			});
-		}
-		return updated!;
-	});
+	const row = await db
+		.transaction(async (tx) => {
+			const [updated] = await tx
+				.update(tables.growthProspect)
+				.set(set)
+				.where(eq(tables.growthProspect.id, id))
+				.returning();
+			if (statusChanged) {
+				await tx.insert(tables.growthTouch).values({
+					prospectId: id,
+					kind: "status",
+					subject: `${current.status} → ${body.status}`,
+					authorEmail: c.get("user")?.email ?? null,
+				});
+			}
+			return updated!;
+		})
+		.catch(rethrowDuplicateEmail);
 	return c.json(serializeProspect(row));
 });
 
@@ -1145,28 +1208,37 @@ const logTouch = createRoute({
 adminGrowth.openapi(logTouch, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
-	const prospect = await loadProspect(id);
 	const now = new Date();
-	const campaign = prospect.campaignId
-		? await db.query.growthCampaign.findFirst({
-				where: { id: { eq: prospect.campaignId } },
-			})
-		: undefined;
-	let set: Partial<typeof tables.growthProspect.$inferInsert> = {};
-	let step: number | null = null;
-	if (body.kind === "sent") {
-		step = prospect.sequenceStep + 1;
-		set = sentUpdate(prospect, campaign?.sequence ?? [], now);
-	} else if (body.kind === "reply") {
-		set = {
-			repliedAt: prospect.repliedAt ?? now,
-			status: ["new", "contacted", "unresponsive"].includes(prospect.status)
-				? "replied"
-				: prospect.status,
-			nextFollowUpAt: null,
-		};
-	}
 	const row = await db.transaction(async (tx) => {
+		// The locked row, not an earlier read: a bounce, unsubscribe or send
+		// recorded meanwhile must survive this touch.
+		const [current] = await tx
+			.select()
+			.from(tables.growthProspect)
+			.where(eq(tables.growthProspect.id, id))
+			.for("update");
+		if (!current) {
+			throw new HTTPException(404, { message: "Prospect not found" });
+		}
+		let set: Partial<typeof tables.growthProspect.$inferInsert> = {};
+		let step: number | null = null;
+		if (body.kind === "sent") {
+			const campaign = current.campaignId
+				? await tx.query.growthCampaign.findFirst({
+						where: { id: { eq: current.campaignId } },
+					})
+				: undefined;
+			step = current.sequenceStep + 1;
+			set = sentUpdate(current, campaign?.sequence ?? [], now);
+		} else if (body.kind === "reply") {
+			set = {
+				repliedAt: current.repliedAt ?? now,
+				status: ["new", "contacted", "unresponsive"].includes(current.status)
+					? "replied"
+					: current.status,
+				nextFollowUpAt: null,
+			};
+		}
 		await tx.insert(tables.growthTouch).values({
 			prospectId: id,
 			kind: body.kind,
@@ -1175,8 +1247,16 @@ adminGrowth.openapi(logTouch, async (c) => {
 			body: body.body ?? null,
 			authorEmail: c.get("user")?.email ?? null,
 		});
+		if (body.kind === "sent") {
+			await tx.insert(tables.growthSend).values({
+				prospectId: id,
+				campaignId: current.campaignId,
+				mode: "manual",
+				step,
+			});
+		}
 		if (Object.keys(set).length === 0) {
-			return prospect;
+			return current;
 		}
 		const [updated] = await tx
 			.update(tables.growthProspect)
@@ -1214,18 +1294,73 @@ const mailConfig = createRoute({
 	},
 });
 
+function liveSendsSince(now: Date) {
+	return and(
+		eq(tables.growthSend.mode, "live"),
+		gte(tables.growthSend.createdAt, startOfUtcDay(now)),
+	);
+}
+
+/** Live sends today, including reserved ones Resend has not answered yet. */
 async function liveSendsToday(now: Date): Promise<number> {
 	const [row] = await db
 		.select({ n: count() })
-		.from(tables.growthTouch)
-		.where(
-			and(
-				eq(tables.growthTouch.kind, "sent"),
-				isNotNull(tables.growthTouch.messageId),
-				gte(tables.growthTouch.createdAt, startOfUtcDay(now)),
-			),
-		);
+		.from(tables.growthSend)
+		.where(liveSendsSince(now));
 	return row?.n ?? 0;
+}
+
+interface SendReservation {
+	id: string;
+	// False when an earlier attempt for this step holds the slot.
+	owner: boolean;
+	messageId: string | null;
+}
+
+/**
+ * Takes a slot under the daily cap before Resend is called. A retry of a step
+ * whose earlier attempt timed out reuses that attempt's slot and key.
+ */
+async function reserveLiveSend(
+	prospect: ProspectRow,
+	step: number,
+	idempotencyKey: string,
+	dailyLimit: number,
+	now: Date,
+): Promise<SendReservation> {
+	return await db.transaction(async (tx) => {
+		await tx.execute(sql`SELECT pg_advisory_xact_lock(${SEND_CAP_LOCK})`);
+		const existing = await tx.query.growthSend.findFirst({
+			where: { idempotencyKey: { eq: idempotencyKey } },
+		});
+		if (existing) {
+			return {
+				id: existing.id,
+				owner: false,
+				messageId: existing.messageId,
+			};
+		}
+		const [used] = await tx
+			.select({ n: count() })
+			.from(tables.growthSend)
+			.where(liveSendsSince(now));
+		if ((used?.n ?? 0) >= dailyLimit) {
+			throw new HTTPException(429, {
+				message: `Today's limit of ${dailyLimit} outreach emails is reached.`,
+			});
+		}
+		const [row] = await tx
+			.insert(tables.growthSend)
+			.values({
+				prospectId: prospect.id,
+				campaignId: prospect.campaignId,
+				mode: "live",
+				step,
+				idempotencyKey,
+			})
+			.returning({ id: tables.growthSend.id });
+		return { id: row!.id, owner: true, messageId: null };
+	});
 }
 
 adminGrowth.openapi(mailConfig, async (c) => {
@@ -1316,15 +1451,22 @@ adminGrowth.openapi(sendEmail, async (c) => {
 		});
 	}
 	const config = growthMailConfig();
-	if (
-		config.mode === "live" &&
-		(await liveSendsToday(now)) >= config.dailyLimit
-	) {
-		throw new HTTPException(429, {
-			message: `Today's limit of ${config.dailyLimit} outreach emails is reached.`,
-		});
-	}
 	const step = prospect.sequenceStep + 1;
+	// Same key for the same step, so a double click or a retry mails once.
+	const idempotencyKey = `growth-${id}-step-${step}`;
+	const reservation =
+		config.mode === "live" && !config.problem
+			? await reserveLiveSend(
+					prospect,
+					step,
+					idempotencyKey,
+					config.dailyLimit,
+					now,
+				)
+			: null;
+	if (reservation?.messageId) {
+		throw new HTTPException(409, { message: "This step was already sent." });
+	}
 	let sent: Awaited<ReturnType<typeof sendOutreachEmail>>;
 	try {
 		sent = await sendOutreachEmail({
@@ -1333,52 +1475,100 @@ adminGrowth.openapi(sendEmail, async (c) => {
 			text: body.body,
 			replyTo: user?.email ?? "contact@llmgateway.io",
 			prospectId: id,
-			idempotencyKey: `growth-${id}-step-${step}`,
+			idempotencyKey,
 		});
 	} catch (error) {
+		const delivered =
+			error instanceof OutreachSendError ? error.delivered : "unknown";
+		// A definite rejection frees the slot. When Resend may have taken the
+		// email, the slot stays taken and a retry reuses it with the same key.
+		if (reservation?.owner && delivered === "no") {
+			await db
+				.delete(tables.growthSend)
+				.where(
+					and(
+						eq(tables.growthSend.id, reservation.id),
+						isNull(tables.growthSend.messageId),
+					),
+				);
+		}
 		if (error instanceof OutreachSendError) {
-			throw new HTTPException(error.status, { message: error.message });
+			throw new HTTPException(error.status, {
+				message:
+					delivered === "unknown"
+						? `${error.message} Send again to retry; this step still goes out only once.`
+						: error.message,
+			});
 		}
 		throw error;
 	}
-	const campaign = prospect.campaignId
-		? await db.query.growthCampaign.findFirst({
-				where: { id: { eq: prospect.campaignId } },
-			})
-		: undefined;
 	const record = async () =>
 		await db.transaction(async (tx) => {
-			// Only one of two concurrent sends for the same step advances it;
-			// Resend's idempotency key already kept the email to one copy. A
-			// bounce or unsubscribe that closed the target mid-send is kept.
+			// Every accepted email stays on the ledger, whatever happened to the
+			// prospect meanwhile.
+			if (sent.mode === "live") {
+				await tx
+					.insert(tables.growthSend)
+					.values({
+						prospectId: id,
+						campaignId: prospect.campaignId,
+						mode: "live",
+						step,
+						idempotencyKey,
+						messageId: sent.messageId,
+					})
+					.onConflictDoUpdate({
+						target: tables.growthSend.idempotencyKey,
+						set: { messageId: sent.messageId },
+					});
+			}
+			const [current] = await tx
+				.select()
+				.from(tables.growthProspect)
+				.where(eq(tables.growthProspect.id, id))
+				.for("update");
+			// Deleted meanwhile, or a concurrent request already recorded this
+			// step (Resend's key kept it to one email).
+			if (!current || current.sequenceStep !== prospect.sequenceStep) {
+				return { row: current ?? null, recorded: false };
+			}
+			if (sent.mode === "dry_run") {
+				await tx.insert(tables.growthSend).values({
+					prospectId: id,
+					campaignId: current.campaignId,
+					mode: "dry_run",
+					step,
+				});
+			}
+			await tx
+				.insert(tables.growthTouch)
+				.values({
+					prospectId: id,
+					kind: "sent",
+					step,
+					subject: body.subject,
+					body: body.body,
+					authorEmail: user?.email ?? null,
+					messageId: sent.messageId,
+				})
+				.onConflictDoNothing();
+			const campaign = current.campaignId
+				? await tx.query.growthCampaign.findFirst({
+						where: { id: { eq: current.campaignId } },
+					})
+				: undefined;
+			// From the locked row: a reply, bounce or unsubscribe recorded during
+			// the send keeps its status and its cleared follow-up.
 			const [updated] = await tx
 				.update(tables.growthProspect)
-				.set(sentUpdate(prospect, campaign?.sequence ?? [], now))
-				.where(
-					and(
-						eq(tables.growthProspect.id, id),
-						eq(tables.growthProspect.sequenceStep, prospect.sequenceStep),
-						notInArray(tables.growthProspect.status, [...CLOSED_STATUSES]),
-					),
-				)
+				.set(sentUpdate(current, campaign?.sequence ?? [], now))
+				.where(eq(tables.growthProspect.id, id))
 				.returning();
-			if (!updated) {
-				return null;
-			}
-			await tx.insert(tables.growthTouch).values({
-				prospectId: id,
-				kind: "sent",
-				step,
-				subject: body.subject,
-				body: body.body,
-				authorEmail: user?.email ?? null,
-				messageId: sent.messageId,
-			});
-			return updated;
+			return { row: updated!, recorded: true };
 		});
-	let row: Awaited<ReturnType<typeof record>>;
+	let result: Awaited<ReturnType<typeof record>>;
 	try {
-		row = await record();
+		result = await record();
 	} catch (error) {
 		// The email is out; keep its id so the send can be traced and the
 		// webhook still matches events through the prospect tag.
@@ -1389,14 +1579,19 @@ adminGrowth.openapi(sendEmail, async (c) => {
 		});
 		throw error;
 	}
-	if (!row) {
+	if (!result.row) {
 		throw new HTTPException(409, {
 			message:
-				"This step was already sent, or the target was closed meanwhile.",
+				sent.mode === "live"
+					? "The email went out, but the target was deleted meanwhile."
+					: "The target was deleted meanwhile.",
 		});
 	}
+	if (!result.recorded) {
+		throw new HTTPException(409, { message: "This step was already sent." });
+	}
 	return c.json({
-		prospect: serializeProspect(row),
+		prospect: serializeProspect(result.row),
 		mode: sent.mode,
 		messageId: sent.messageId,
 	});

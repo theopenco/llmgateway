@@ -9,9 +9,12 @@ import { db, isEmailSuppressed, tables } from "@llmgateway/db";
 
 const secretBytes = Buffer.from("growth-webhook-secret");
 
-function post(event: unknown, signed = true) {
+function post(
+	event: unknown,
+	signed = true,
+	id = `msg_${crypto.randomUUID()}`,
+) {
 	const body = JSON.stringify(event);
-	const id = "msg_test";
 	const timestamp = String(Math.floor(Date.now() / 1000));
 	const signature = createHmac("sha256", secretBytes)
 		.update(`${id}.${timestamp}.${body}`)
@@ -115,12 +118,33 @@ describe("Resend outreach webhook", () => {
 				bounce: { type: "Permanent", message: "gone" },
 			},
 		};
-		await post(event);
-		await post(event);
+		await post(event, true, "msg_hard");
+		await post(event, true, "msg_hard");
 		const touches = await db.query.growthTouch.findMany({
 			where: { prospectId: { eq: prospect.id }, kind: { eq: "status" } },
 		});
 		expect(touches).toHaveLength(1);
+	});
+
+	it("records a retried soft bounce once and distinct ones apart", async () => {
+		const prospect = await prospectWithSend("email_soft_twice", "cto@acme.io");
+		const event = {
+			type: "email.bounced",
+			data: {
+				email_id: "email_soft_twice",
+				bounce: { type: "Transient", message: "Mailbox full" },
+			},
+		};
+		for (const id of ["msg_soft_1", "msg_soft_1", "msg_soft_2"]) {
+			expect((await post(event, true, id)).status).toBe(200);
+		}
+		const notes = await db.query.growthTouch.findMany({
+			where: { prospectId: { eq: prospect.id }, kind: { eq: "note" } },
+		});
+		expect(notes.map((note) => note.eventId).sort()).toEqual([
+			"msg_soft_1",
+			"msg_soft_2",
+		]);
 	});
 
 	it("matches an unrecorded send through the prospect tag", async () => {
