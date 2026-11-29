@@ -134,6 +134,19 @@ export function formatMetric(metric: GrowthMetric, value: number): string {
 	return metric === "revenue" ? usd.format(value) : compact.format(value);
 }
 
+/**
+ * The API's error envelope carries the HTTP status; only a 403 means the role
+ * may not see the resource, every other failure is a real error.
+ */
+export function isForbidden(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		"status" in error &&
+		(error as { status: unknown }).status === 403
+	);
+}
+
 export function formatAudience(value: number | null): string {
 	return value === null ? "—" : compact.format(value);
 }

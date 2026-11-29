@@ -2,11 +2,28 @@ import { describe, expect, it } from "vitest";
 
 import {
 	gmailComposeUrl,
+	isForbidden,
 	parseProspectCsv,
 	renderTemplate,
 	trackedLink,
 	unfilledVariables,
 } from "./growth";
+
+describe("isForbidden", () => {
+	it("is true only for a 403 error envelope", () => {
+		expect(isForbidden({ error: true, status: 403, message: "nope" })).toBe(
+			true,
+		);
+		expect(isForbidden({ error: true, status: 500, message: "boom" })).toBe(
+			false,
+		);
+		expect(isForbidden({ success: false, error: { name: "ZodError" } })).toBe(
+			false,
+		);
+		expect(isForbidden(new TypeError("Failed to fetch"))).toBe(false);
+		expect(isForbidden(undefined)).toBe(false);
+	});
+});
 
 describe("renderTemplate", () => {
 	it("fills known variables and leaves empty ones visible", () => {

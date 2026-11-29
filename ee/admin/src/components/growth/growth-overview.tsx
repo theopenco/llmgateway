@@ -42,10 +42,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 import {
 	channelLabel,
 	formatMetric,
+	isForbidden,
 	type GrowthMetric,
 	type GrowthOverview,
 	type GrowthTraffic,
@@ -562,12 +564,32 @@ export function GrowthOverviewView() {
 			}
 		>
 			{overview.isError ? (
-				<div className="rounded-lg border border-border/60 bg-card p-6 text-sm">
-					Your role cannot see revenue metrics.{" "}
-					<Link href="/growth/outreach" className="underline">
-						Open outreach
-					</Link>
-				</div>
+				isForbidden(overview.error) ? (
+					<div className="rounded-lg border border-border/60 bg-card p-6 text-sm">
+						Your role cannot see revenue metrics.{" "}
+						<Link href="/growth/outreach" className="underline">
+							Open outreach
+						</Link>
+					</div>
+				) : (
+					<div
+						role="alert"
+						className="flex flex-col items-start gap-3 rounded-lg border border-rose-500/40 bg-rose-500/5 p-6 text-sm"
+					>
+						<p className="font-medium">Growth metrics failed to load</p>
+						<p className="text-muted-foreground">
+							{apiErrorMessage(overview.error, "Could not load growth metrics")}
+						</p>
+						<Button
+							size="sm"
+							variant="outline"
+							disabled={overview.isFetching}
+							onClick={() => void overview.refetch()}
+						>
+							Retry
+						</Button>
+					</div>
+				)
 			) : !data ? (
 				<div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
 					{Array.from({ length: 8 }).map((_, index) => (
