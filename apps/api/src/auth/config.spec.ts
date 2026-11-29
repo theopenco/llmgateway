@@ -4,6 +4,7 @@ import { posthog } from "@/posthog.js";
 import { setBlockedSignupCountries } from "@/utils/country-blocking.js";
 
 import { db, eq, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { randomInt } from "@llmgateway/shared/random";
 
 import {
@@ -100,6 +101,23 @@ describe("isClientAuthError", () => {
 		expect(isClientAuthError("Invalid origin: https://evil.example")).toBe(
 			false,
 		);
+		for (const origin of [
+			"https://playground.llmgateway.io.evil",
+			"https://code.llmgateway.io:8443",
+			"https://code.llmgateway.io/",
+			"http://code.llmgateway.io",
+		]) {
+			expect(isClientAuthError(`Invalid origin: ${origin}`)).toBe(false);
+		}
+	});
+
+	test("matches retired first-party origins", () => {
+		expect(
+			isClientAuthError("Invalid origin: https://playground.llmgateway.io"),
+		).toBe(true);
+		expect(
+			isClientAuthError("Invalid origin: https://code.llmgateway.io"),
+		).toBe(true);
 	});
 
 	test("keeps state cookie mismatches at error severity", () => {
@@ -117,6 +135,40 @@ describe("isClientAuthError", () => {
 		expect(
 			isClientAuthError("Failed to send verification email signup_disabled"),
 		).toBe(false);
+	});
+});
+
+describe("Better Auth origin rejections", () => {
+	// Better Auth skips its origin check under NODE_ENV=test, so drive the
+	// configured logger with the line it emits.
+	function logInvalidOrigin(origin: string) {
+		const error = vi.spyOn(logger, "error");
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			apiAuth.options.logger?.log?.("error", `Invalid origin: ${origin}`);
+			const messages = (spy: typeof error) =>
+				spy.mock.calls.map(([message]) => message);
+			return { errors: messages(error), warnings: messages(warn) };
+		} finally {
+			error.mockRestore();
+			warn.mockRestore();
+		}
+	}
+
+	test("logs a retired first-party origin as a warning", () => {
+		expect(logInvalidOrigin("https://playground.llmgateway.io")).toEqual({
+			errors: [],
+			warnings: [
+				"[Better Auth] Invalid origin: https://playground.llmgateway.io",
+			],
+		});
+	});
+
+	test("logs any other untrusted origin as an error", () => {
+		expect(logInvalidOrigin("https://evil.example")).toEqual({
+			errors: ["[Better Auth] Invalid origin: https://evil.example"],
+			warnings: [],
+		});
 	});
 });
 
