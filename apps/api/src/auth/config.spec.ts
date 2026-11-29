@@ -101,11 +101,14 @@ describe("isClientAuthError", () => {
 		expect(isClientAuthError("Invalid origin: https://evil.example")).toBe(
 			false,
 		);
-		expect(
-			isClientAuthError(
-				"Invalid origin: https://playground.llmgateway.io.evil",
-			),
-		).toBe(false);
+		for (const origin of [
+			"https://playground.llmgateway.io.evil",
+			"https://code.llmgateway.io:8443",
+			"https://code.llmgateway.io/",
+			"http://code.llmgateway.io",
+		]) {
+			expect(isClientAuthError(`Invalid origin: ${origin}`)).toBe(false);
+		}
 	});
 
 	test("matches retired first-party origins", () => {
