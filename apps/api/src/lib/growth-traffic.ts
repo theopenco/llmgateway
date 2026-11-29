@@ -58,7 +58,14 @@ async function hogql(
 				Authorization: `Bearer ${config.apiKey}`,
 				"Content-Type": "application/json",
 			},
-			body: JSON.stringify({ query: { kind: "HogQLQuery", query } }),
+			// {filters} drops the project's test accounts and spam referrers.
+			body: JSON.stringify({
+				query: {
+					kind: "HogQLQuery",
+					query,
+					filters: { filterTestAccounts: true },
+				},
+			}),
 			redirect: "error",
 			signal: AbortSignal.timeout(20_000),
 		},
@@ -89,14 +96,14 @@ export async function loadTrafficReport(weeks: number): Promise<TrafficReport> {
 				config,
 				`SELECT toStartOfWeek(timestamp, 1) AS week, properties.$host AS host, count() AS pageviews, count(DISTINCT person_id) AS visitors
 				FROM events
-				WHERE event = '$pageview' AND timestamp >= toStartOfWeek(now(), 1) - INTERVAL ${weeks - 1} WEEK
+				WHERE {filters} AND event = '$pageview' AND timestamp >= toStartOfWeek(now(), 1) - INTERVAL ${weeks - 1} WEEK
 				GROUP BY week, host ORDER BY week LIMIT 5000`,
 			),
 			hogql(
 				config,
 				`SELECT properties.$referring_domain AS domain, count(DISTINCT person_id) AS visitors
 				FROM events
-				WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 DAY
+				WHERE {filters} AND event = '$pageview' AND timestamp >= now() - INTERVAL 30 DAY
 				GROUP BY domain ORDER BY visitors DESC LIMIT 15`,
 			),
 			hogql(
@@ -105,7 +112,7 @@ export async function loadTrafficReport(weeks: number): Promise<TrafficReport> {
 					count(DISTINCT if(event = '$pageview', person_id, NULL)) AS visitors,
 					count(DISTINCT if(event = 'account_created', person_id, NULL)) AS signups
 				FROM events
-				WHERE timestamp >= now() - INTERVAL 30 DAY
+				WHERE {filters} AND timestamp >= now() - INTERVAL 30 DAY
 					AND event IN ('$pageview', 'account_created')
 					AND person.properties.$initial_utm_source IS NOT NULL
 				GROUP BY source, campaign ORDER BY visitors DESC LIMIT 25`,

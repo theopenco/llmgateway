@@ -25,6 +25,8 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
 	ChartContainer,
+	ChartLegend,
+	ChartLegendContent,
 	ChartTooltip,
 	ChartTooltipContent,
 } from "@/components/ui/chart";
@@ -299,9 +301,11 @@ function WeeklyChart({
 function TrafficPanel({
 	data,
 	isLoading,
+	goal,
 }: {
 	data?: GrowthTraffic;
 	isLoading: boolean;
+	goal?: GrowthOverview["goal"];
 }) {
 	const { rows, hosts, config } = useMemo(() => {
 		const totals = new Map<string, number>();
@@ -373,6 +377,20 @@ POSTHOG_API_HOST=https://us.posthog.com   # or https://eu.posthog.com`}
 	const previous = rows.at(-2);
 	const sum = (row?: Record<string, number | string>) =>
 		row ? hosts.reduce((total, host) => total + Number(row[host] ?? 0), 0) : 0;
+	const baselineEnd = goal ? parseISO(goal.baselineEnd).getTime() : 0;
+	const baselineRows = rows.filter((row) => {
+		const start = parseISO(String(row.week)).getTime();
+		const week = 7 * 86_400_000;
+		const fourWeeks = 4 * week;
+		// Whole weeks inside the 28 days before the baseline was locked.
+		return start + week <= baselineEnd && start >= baselineEnd - fourWeeks;
+	});
+	const baselineWeekly = baselineRows.length
+		? baselineRows.reduce((total, row) => total + sum(row), 0) /
+			baselineRows.length
+		: 0;
+	const targetWeekly = goal ? baselineWeekly * goal.multiplier : 0;
+	const lastFull = sum(previous);
 	return (
 		<div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
 			<div className="rounded-lg border border-border/60 bg-card p-4">
@@ -380,15 +398,23 @@ POSTHOG_API_HOST=https://us.posthog.com   # or https://eu.posthog.com`}
 					<span className="text-sm font-medium">
 						Weekly unique visitors by site
 					</span>
-					<span className="flex items-center gap-2 text-sm tabular-nums">
-						{sum(latest).toLocaleString()} this week
-						<Delta current={sum(latest)} previous={sum(previous)} />
+					<span className="flex flex-col items-end gap-0.5 text-right text-sm tabular-nums">
+						<span className="flex items-center gap-2">
+							{lastFull.toLocaleString()} last full week
+							<Delta current={lastFull} previous={sum(rows.at(-3))} />
+						</span>
+						<span className="text-xs text-muted-foreground">
+							{sum(latest).toLocaleString()} so far this week
+							{targetWeekly > 0
+								? ` · ${goal?.multiplier}x target ${Math.round(targetWeekly).toLocaleString()}/wk (${Math.round((lastFull / targetWeekly) * 100)}%)`
+								: ""}
+						</span>
 					</span>
 				</div>
 				<ChartContainer
 					id="growth-traffic"
 					config={config}
-					className="h-[240px] w-full"
+					className="h-[300px] w-full"
 				>
 					<BarChart data={rows}>
 						<CartesianGrid vertical={false} strokeDasharray="3 3" />
@@ -401,6 +427,11 @@ POSTHOG_API_HOST=https://us.posthog.com   # or https://eu.posthog.com`}
 							}
 						/>
 						<ChartTooltip content={<ChartTooltipContent />} />
+						<ChartLegend
+							content={
+								<ChartLegendContent className="flex-wrap gap-x-4 gap-y-1" />
+							}
+						/>
 						{hosts.map((host) => (
 							<Bar
 								key={host}
@@ -599,7 +630,11 @@ export function GrowthOverviewView() {
 						<h2 className="flex items-center gap-2 text-lg font-semibold">
 							<TrendingUp className="h-4 w-4" /> Traffic
 						</h2>
-						<TrafficPanel data={traffic.data} isLoading={traffic.isLoading} />
+						<TrafficPanel
+							data={traffic.data}
+							isLoading={traffic.isLoading}
+							goal={data.goal}
+						/>
 					</section>
 					<section className="grid gap-4 lg:grid-cols-[2fr_1fr]">
 						<div className="rounded-lg border border-border/60 bg-card">
