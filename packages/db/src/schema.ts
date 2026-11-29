@@ -1329,6 +1329,9 @@ export const GROWTH_PROSPECT_STATUSES = [
 	"won",
 	"lost",
 	"unresponsive",
+	// Set from Resend events and unsubscribes; sends to these are refused.
+	"bounced",
+	"unsubscribed",
 ] as const;
 export type GrowthProspectStatus = (typeof GROWTH_PROSPECT_STATUSES)[number];
 
@@ -1431,10 +1434,16 @@ export const growthTouch = snakeCase.table(
 		subject: text(),
 		body: text(),
 		authorEmail: text(),
+		// Resend email id for sends delivered through Resend, so delivery
+		// events (bounces, complaints) map back to the prospect.
+		messageId: text(),
 	},
 	(table) => [
 		index("growth_touch_prospect_id_idx").on(table.prospectId, table.createdAt),
 		index("growth_touch_created_at_idx").on(table.createdAt),
+		uniqueIndex("growth_touch_message_id_idx")
+			.on(table.messageId)
+			.where(sql`message_id IS NOT NULL`),
 	],
 );
 

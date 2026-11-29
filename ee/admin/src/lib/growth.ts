@@ -73,6 +73,16 @@ export const STATUSES: { value: GrowthStatus; label: string; tone: string }[] =
 			label: "No reply",
 			tone: "bg-muted text-muted-foreground",
 		},
+		{
+			value: "bounced",
+			label: "Bounced",
+			tone: "bg-rose-500/10 text-rose-700 dark:text-rose-300",
+		},
+		{
+			value: "unsubscribed",
+			label: "Unsubscribed",
+			tone: "bg-rose-500/10 text-rose-700 dark:text-rose-300",
+		},
 	];
 
 export function statusMeta(status: GrowthStatus) {

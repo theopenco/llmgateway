@@ -4,6 +4,12 @@ import { z } from "zod";
 
 import { corporateDomain } from "@/lib/crm.js";
 import {
+	growthMailConfig,
+	OUTREACH_EMAIL_CATEGORY,
+	OutreachSendError,
+	sendOutreachEmail,
+} from "@/lib/growth-mail.js";
+import {
 	computeKpis,
 	DAY_MS,
 	defaultGoal,
@@ -13,6 +19,7 @@ import {
 	loadSignupMix,
 	parseGoal,
 	shiftDays,
+	startOfUtcDay,
 	startOfUtcWeek,
 	weeklyRows,
 } from "@/lib/growth-metrics.js";
@@ -31,8 +38,10 @@ import {
 	GROWTH_CHANNELS,
 	GROWTH_PROSPECT_STATUSES,
 	type GrowthSequenceStep,
+	gte,
 	ilike,
 	inArray,
+	isEmailSuppressed,
 	isNotNull,
 	lte,
 	or,
@@ -117,6 +126,7 @@ const prospectSchema = z.object({
 
 const touchSchema = z.object({
 	id: z.string(),
+	messageId: z.string().nullable(),
 	kind: z.enum(["sent", "reply", "note", "status"]),
 	step: z.number().nullable(),
 	subject: z.string().nullable(),
@@ -173,6 +183,12 @@ function serializeProspect(row: ProspectRow): z.infer<typeof prospectSchema> {
 }
 
 const REPLIED_STATUSES = ["replied", "negotiating", "won"] as const;
+// No more emails go to these, by hand or through Resend.
+const CLOSED_STATUSES = ["won", "lost", "bounced", "unsubscribed"] as const;
+
+function isClosed(status: string): boolean {
+	return (CLOSED_STATUSES as readonly string[]).includes(status);
+}
 
 function isContacted(row: { status: string; sequenceStep: number }): boolean {
 	return row.status !== "new" || row.sequenceStep > 0;
@@ -941,6 +957,7 @@ adminGrowth.openapi(getProspect, async (c) => {
 		prospect: serializeProspect(prospect),
 		touches: touches.map((touch) => ({
 			id: touch.id,
+			messageId: touch.messageId,
 			kind: touch.kind,
 			step: touch.step,
 			subject: touch.subject,
@@ -984,9 +1001,8 @@ adminGrowth.openapi(updateProspect, async (c) => {
 	const statusChanged =
 		body.status !== undefined && body.status !== current.status;
 	const closing =
-		body.status === "won" ||
-		body.status === "lost" ||
-		body.status === "unresponsive";
+		body.status !== undefined &&
+		(isClosed(body.status) || body.status === "unresponsive");
 	const set: Partial<typeof tables.growthProspect.$inferInsert> = {
 		...(body.campaignId !== undefined ? { campaignId: body.campaignId } : {}),
 		...(body.channel ? { channel: body.channel } : {}),
@@ -1059,6 +1075,29 @@ adminGrowth.openapi(deleteProspect, async (c) => {
 	return c.json({ success: true });
 });
 
+/** Prospect fields after a send: the step, contact time, status and follow-up. */
+function sentUpdate(
+	prospect: ProspectRow,
+	sequence: GrowthSequenceStep[],
+	now: Date,
+): Partial<typeof tables.growthProspect.$inferInsert> {
+	const step = prospect.sequenceStep + 1;
+	return {
+		sequenceStep: step,
+		lastContactedAt: now,
+		// A send re-opens a prospect that went quiet; closed ones stay closed.
+		status:
+			prospect.status === "new" || prospect.status === "unresponsive"
+				? "contacted"
+				: prospect.status,
+		nextFollowUpAt:
+			(REPLIED_STATUSES as readonly string[]).includes(prospect.status) ||
+			isClosed(prospect.status)
+				? null
+				: nextFollowUp(sequence, step, now),
+	};
+}
+
 export function nextFollowUp(
 	sequence: GrowthSequenceStep[],
 	stepsSent: number,
@@ -1115,20 +1154,7 @@ adminGrowth.openapi(logTouch, async (c) => {
 	let step: number | null = null;
 	if (body.kind === "sent") {
 		step = prospect.sequenceStep + 1;
-		set = {
-			sequenceStep: step,
-			lastContactedAt: now,
-			// A send re-opens a prospect that went quiet; won and lost stay closed.
-			status:
-				prospect.status === "new" || prospect.status === "unresponsive"
-					? "contacted"
-					: prospect.status,
-			nextFollowUpAt: (
-				[...REPLIED_STATUSES, "lost"] as readonly string[]
-			).includes(prospect.status)
-				? null
-				: nextFollowUp(campaign?.sequence ?? [], step, now),
-		};
+		set = sentUpdate(prospect, campaign?.sequence ?? [], now);
 	} else if (body.kind === "reply") {
 		set = {
 			repliedAt: prospect.repliedAt ?? now,
@@ -1158,6 +1184,196 @@ adminGrowth.openapi(logTouch, async (c) => {
 		return updated!;
 	});
 	return c.json(serializeProspect(row));
+});
+
+// ------------------------------------------------------------ sending
+
+const mailConfig = createRoute({
+	method: "get",
+	path: "/growth/mail",
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z
+						.object({
+							mode: z.enum(["live", "dry_run"]),
+							from: z.string().nullable(),
+							replyTo: z.string().nullable(),
+							dailyLimit: z.number(),
+							sentToday: z.number(),
+							problem: z.string().nullable(),
+						})
+						.openapi({}),
+				},
+			},
+			description: "How outreach email is sent, and today's usage.",
+		},
+	},
+});
+
+async function liveSendsToday(now: Date): Promise<number> {
+	const [row] = await db
+		.select({ n: count() })
+		.from(tables.growthTouch)
+		.where(
+			and(
+				eq(tables.growthTouch.kind, "sent"),
+				isNotNull(tables.growthTouch.messageId),
+				gte(tables.growthTouch.createdAt, startOfUtcDay(now)),
+			),
+		);
+	return row?.n ?? 0;
+}
+
+adminGrowth.openapi(mailConfig, async (c) => {
+	const config = growthMailConfig();
+	return c.json({
+		...config,
+		replyTo: config.replyTo ?? c.get("user")?.email ?? null,
+		sentToday: await liveSendsToday(new Date()),
+	});
+});
+
+const sendEmail = createRoute({
+	method: "post",
+	path: "/growth/prospects/{id}/send",
+	request: {
+		params: idParam,
+		body: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						subject: z.string().trim().min(1).max(200),
+						body: z.string().trim().min(1).max(10_000),
+					}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z
+						.object({
+							prospect: prospectSchema,
+							mode: z.enum(["live", "dry_run"]),
+							messageId: z.string().nullable(),
+						})
+						.openapi({}),
+				},
+			},
+			description:
+				"Email sent through Resend (or recorded in dry-run mode) and the sequence advanced.",
+		},
+	},
+});
+
+adminGrowth.openapi(sendEmail, async (c) => {
+	const { id } = c.req.valid("param");
+	const body = c.req.valid("json");
+	const user = c.get("user");
+	const prospect = await loadProspect(id);
+	const now = new Date();
+	if (!prospect.contactEmail) {
+		throw new HTTPException(400, { message: "Add a contact email first." });
+	}
+	if (isClosed(prospect.status)) {
+		throw new HTTPException(409, {
+			message: `This target is ${prospect.status}; no more emails go to it.`,
+		});
+	}
+	const unfilled = /\{\{\s*\w+\s*\}\}/.exec(`${body.subject}\n${body.body}`);
+	if (unfilled) {
+		throw new HTTPException(400, {
+			message: `Fill in ${unfilled[0]} before sending.`,
+		});
+	}
+	if (await isEmailSuppressed(prospect.contactEmail, OUTREACH_EMAIL_CATEGORY)) {
+		await db.transaction(async (tx) => {
+			await tx
+				.update(tables.growthProspect)
+				.set({ status: "unsubscribed", nextFollowUpAt: null })
+				.where(eq(tables.growthProspect.id, id));
+			await tx.insert(tables.growthTouch).values({
+				prospectId: id,
+				kind: "status",
+				subject: `${prospect.status} → unsubscribed`,
+				body: "The address is on the unsubscribe list.",
+				authorEmail: user?.email ?? null,
+			});
+		});
+		throw new HTTPException(409, {
+			message: "This address unsubscribed; it was marked unsubscribed.",
+		});
+	}
+	const config = growthMailConfig();
+	if (
+		config.mode === "live" &&
+		(await liveSendsToday(now)) >= config.dailyLimit
+	) {
+		throw new HTTPException(429, {
+			message: `Today's limit of ${config.dailyLimit} outreach emails is reached.`,
+		});
+	}
+	const step = prospect.sequenceStep + 1;
+	let sent: Awaited<ReturnType<typeof sendOutreachEmail>>;
+	try {
+		sent = await sendOutreachEmail({
+			to: prospect.contactEmail,
+			subject: body.subject,
+			text: body.body,
+			replyTo: user?.email ?? "contact@llmgateway.io",
+			prospectId: id,
+			idempotencyKey: `growth-${id}-step-${step}`,
+		});
+	} catch (error) {
+		if (error instanceof OutreachSendError) {
+			throw new HTTPException(error.status, { message: error.message });
+		}
+		throw error;
+	}
+	const campaign = prospect.campaignId
+		? await db.query.growthCampaign.findFirst({
+				where: { id: { eq: prospect.campaignId } },
+			})
+		: undefined;
+	const row = await db.transaction(async (tx) => {
+		// Only one of two concurrent sends for the same step advances it;
+		// Resend's idempotency key already kept the email to one copy.
+		const [updated] = await tx
+			.update(tables.growthProspect)
+			.set(sentUpdate(prospect, campaign?.sequence ?? [], now))
+			.where(
+				and(
+					eq(tables.growthProspect.id, id),
+					eq(tables.growthProspect.sequenceStep, prospect.sequenceStep),
+				),
+			)
+			.returning();
+		if (!updated) {
+			return null;
+		}
+		await tx.insert(tables.growthTouch).values({
+			prospectId: id,
+			kind: "sent",
+			step,
+			subject: body.subject,
+			body: body.body,
+			authorEmail: user?.email ?? null,
+			messageId: sent.messageId,
+		});
+		return updated;
+	});
+	if (!row) {
+		throw new HTTPException(409, { message: "This step was already sent." });
+	}
+	return c.json({
+		prospect: serializeProspect(row),
+		mode: sent.mode,
+		messageId: sent.messageId,
+	});
 });
 
 const promoteProspect = createRoute({

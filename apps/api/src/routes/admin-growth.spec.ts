@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
 import {
@@ -296,6 +296,139 @@ describe("admin growth routes", () => {
 		);
 		expect(closed.status).toBe("lost");
 		expect(closed.nextFollowUpAt).toBeNull();
+	});
+
+	describe("sending through Resend", () => {
+		async function prospect(email = "cto@acme.io") {
+			const { campaignId } = await json<{ campaignId: string }>(
+				await call(cookie, "/growth/playbooks/enterprise-cold-email/load", {
+					method: "POST",
+				}),
+			);
+			return await json<Prospect>(
+				await call(cookie, "/growth/prospects", {
+					method: "POST",
+					body: {
+						campaignId,
+						channel: "cold_email",
+						name: "Acme",
+						contactName: "Ada Lovelace",
+						contactEmail: email,
+					},
+				}),
+			);
+		}
+		const send = async (id: string, subject = "model provider sprawl") =>
+			await call(cookie, `/growth/prospects/${id}/send`, {
+				method: "POST",
+				body: { subject, body: "Hi Ada,\n\nShort note.\n\nIsmail" },
+			});
+
+		afterEach(() => {
+			vi.unstubAllEnvs();
+			vi.unstubAllGlobals();
+		});
+
+		it("records a dry-run send and advances the sequence without mailing", async () => {
+			vi.stubEnv("GROWTH_RESEND_API_KEY", "");
+			const fetchMock = vi.fn();
+			vi.stubGlobal("fetch", fetchMock);
+			const created = await prospect();
+			const result = await json<{
+				mode: string;
+				messageId: string | null;
+				prospect: Prospect;
+			}>(await send(created.id));
+			expect(result.mode).toBe("dry_run");
+			expect(result.messageId).toBeNull();
+			expect(result.prospect).toMatchObject({
+				status: "contacted",
+				sequenceStep: 1,
+			});
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("sends through Resend with an unsubscribe link, once per step and within the daily cap", async () => {
+			vi.stubEnv("GROWTH_RESEND_API_KEY", "re_test");
+			vi.stubEnv("GROWTH_FROM_EMAIL", "Ismail <ismail@hello.llmgateway.dev>");
+			vi.stubEnv("GROWTH_DAILY_SEND_LIMIT", "1");
+			const requests: {
+				url: string;
+				headers: Headers;
+				body: Record<string, unknown>;
+			}[] = [];
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (url: string, init: RequestInit) => {
+					requests.push({
+						url,
+						headers: new Headers(init.headers),
+						body: JSON.parse(String(init.body)),
+					});
+					return new Response(JSON.stringify({ id: "email_123" }), {
+						headers: { "Content-Type": "application/json" },
+					});
+				}),
+			);
+			const created = await prospect();
+			const result = await json<{ mode: string; messageId: string }>(
+				await send(created.id),
+			);
+			expect(result).toMatchObject({ mode: "live", messageId: "email_123" });
+			expect(requests).toHaveLength(1);
+			const [request] = requests;
+			expect(request!.url).toBe("https://api.resend.com/emails");
+			expect(request!.headers.get("Idempotency-Key")).toBe(
+				`growth-${created.id}-step-1`,
+			);
+			expect(request!.body).toMatchObject({
+				from: "Ismail <ismail@hello.llmgateway.dev>",
+				to: ["cto@acme.io"],
+				reply_to: "admin@example.com",
+				subject: "model provider sprawl",
+			});
+			expect(String(request!.body.text)).toMatch(
+				/unsubscribe here: http\S+token=/,
+			);
+			expect(
+				(request!.body.headers as Record<string, string>)["List-Unsubscribe"],
+			).toContain("/public/unsubscribe?token=");
+
+			const detail = await json<{
+				touches: { kind: string; messageId: string | null }[];
+			}>(await call(cookie, `/growth/prospects/${created.id}`));
+			expect(detail.touches[0]).toMatchObject({
+				kind: "sent",
+				messageId: "email_123",
+			});
+
+			const mail = await json<{ sentToday: number; dailyLimit: number }>(
+				await call(cookie, "/growth/mail"),
+			);
+			expect(mail).toMatchObject({ sentToday: 1, dailyLimit: 1 });
+			const other = await prospect("vp@globex.dev");
+			expect((await send(other.id)).status).toBe(429);
+			expect(requests).toHaveLength(1);
+		});
+
+		it("refuses unfilled variables, unsubscribed addresses and closed targets", async () => {
+			vi.stubEnv("GROWTH_RESEND_API_KEY", "");
+			const created = await prospect();
+			const unfilled = await send(created.id, "hi {{firstName}}");
+			expect(unfilled.status).toBe(400);
+
+			await db.insert(tables.emailUnsubscribe).values({
+				email: "cto@acme.io",
+				category: "marketing",
+				source: "one_click",
+			});
+			expect((await send(created.id)).status).toBe(409);
+			const after = await json<{ prospect: Prospect }>(
+				await call(cookie, `/growth/prospects/${created.id}`),
+			);
+			expect(after.prospect.status).toBe("unsubscribed");
+			expect((await send(created.id)).status).toBe(409);
+		});
 	});
 
 	it("skips duplicate contacts on import", async () => {

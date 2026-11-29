@@ -94,7 +94,7 @@ function withTimeout<T>(
 	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function isReservedEmailAddress(email: string): boolean {
+export function isReservedEmailAddress(email: string): boolean {
 	const separatorIndex = email.lastIndexOf("@");
 	if (separatorIndex === -1) {
 		return false;

@@ -360,6 +360,19 @@ export function GrowthOutreachView() {
 	const campaignList = campaigns.data?.campaigns ?? [];
 	const campaignName = new Map(campaignList.map((c) => [c.id, c.name]));
 	const data = prospects.data;
+	const rows = data?.prospects ?? [];
+	const openIndex = rows.findIndex((row) => row.id === openId);
+	// The next target in the current list that can still be emailed.
+	const nextId =
+		openIndex === -1
+			? null
+			: (rows
+					.slice(openIndex + 1)
+					.find(
+						(row) =>
+							row.contactEmail &&
+							!["won", "lost", "bounced", "unsubscribed"].includes(row.status),
+					)?.id ?? null);
 	const total = Object.values(data?.statusCounts ?? {}).reduce(
 		(sum, n) => sum + n,
 		0,
@@ -603,6 +616,7 @@ export function GrowthOutreachView() {
 			<GrowthProspectSheet
 				prospectId={openId}
 				onClose={() => setOpenId(null)}
+				onNext={nextId ? () => setOpenId(nextId) : undefined}
 			/>
 		</GrowthShell>
 	);

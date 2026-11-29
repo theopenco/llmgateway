@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "75f01909-bf34-411c-967f-333af8df3b02",
+  "id": "e4d4fce6-3339-458a-9530-f885e9859550",
   "prevIds": [
     "1ee24511-d365-4a39-97c4-903bd2323e7a",
     "867379af-0919-4aa6-8dbd-2da3d7287185"
@@ -167,6 +167,26 @@
         "n|tbl|public.growth_touch",
         "n|sch|public",
         "n|col|public.growth_touch.created_at"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_touch",
+        "growth_touch_message_id_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_touch_message_id_idx",
+        "n|idx|public.growth_touch_message_id_idx",
+        "e|idx|public.growth_touch_message_id_idx",
+        "n|rel|public.growth_touch_message_id_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_touch",
+        "n|sch|public",
+        "n|col|public.growth_touch.message_id"
       ]
     },
     {
@@ -920,6 +940,22 @@
       "op": "create",
       "row": {
         "schema": "public",
+        "table": "growth_touch",
+        "name": "message_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
         "table": "growth_prospect",
         "name": "growth_prospect_status_idx",
         "nameExplicit": true,
@@ -1044,6 +1080,30 @@
         ],
         "isUnique": false,
         "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "growth_touch_message_id_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "message_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "message_id IS NOT NULL",
         "with": "",
         "method": "btree",
         "concurrently": false,

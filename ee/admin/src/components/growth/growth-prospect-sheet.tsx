@@ -13,7 +13,7 @@ import {
 	Trash2,
 } from "lucide-react";
 import Link from "next/link";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -72,13 +72,27 @@ function useInvalidate() {
 	};
 }
 
-function Composer({ detail }: { detail: GrowthProspectDetail }) {
+const CLOSED_STATUSES = new Set(["won", "lost", "bounced", "unsubscribed"]);
+
+function Composer({
+	detail,
+	onNext,
+}: {
+	detail: GrowthProspectDetail;
+	onNext?: () => void;
+}) {
 	const { prospect, campaign } = detail;
 	const $api = useApi();
 	const invalidate = useInvalidate();
 	const { user } = useUser();
+	const mail = $api.useQuery("get", "/admin/growth/mail");
 	const [personalization, setPersonalization] = useState("");
 	const [sender, setSender] = useState(user?.name ?? "");
+	const [draft, setDraft] = useState<{ subject: string; body: string } | null>(
+		null,
+	);
+	const [confirming, setConfirming] = useState<"send" | "next" | null>(null);
+	const openNextAfterSend = useRef(false);
 	const sequence = campaign?.sequence ?? [];
 	const step = sequence[prospect.sequenceStep];
 	const context = {
@@ -89,26 +103,69 @@ function Composer({ detail }: { detail: GrowthProspectDetail }) {
 		link: trackedLink(prospect.channel, campaign?.utmCampaign ?? null),
 		sender: sender || user?.name || null,
 	};
-	const subject = step ? renderTemplate(step.subject, context) : "";
-	const body = step ? renderTemplate(step.body, context) : "";
+	const subject =
+		draft?.subject ?? (step ? renderTemplate(step.subject, context) : "");
+	const body = draft?.body ?? (step ? renderTemplate(step.body, context) : "");
 	const missing = unfilledVariables(`${subject}\n${body}`);
-	const send = $api.useMutation(
-		"post",
-		"/admin/growth/prospects/{id}/touches",
-		{
-			meta: { errorMessage: "Could not log the email" },
-			onSuccess: async () => {
-				await invalidate();
-				setPersonalization("");
-				toast.success("Logged. Next follow-up scheduled.");
-			},
+	const config = mail.data;
+	const limitReached =
+		config?.mode === "live" && config.sentToday >= config.dailyLimit;
+	const sendBlocker = !prospect.contactEmail
+		? "Add a contact email to send."
+		: CLOSED_STATUSES.has(prospect.status)
+			? `This target is ${prospect.status}.`
+			: missing.length > 0
+				? `Fill in before sending: ${missing.join(", ")}`
+				: config?.problem
+					? config.problem
+					: limitReached
+						? `Today's limit of ${config?.dailyLimit} emails is reached.`
+						: null;
+	const log = $api.useMutation("post", "/admin/growth/prospects/{id}/touches", {
+		meta: { errorMessage: "Could not log the email" },
+		onSuccess: async () => {
+			await invalidate();
+			setPersonalization("");
+			setDraft(null);
+			toast.success("Logged. Next follow-up scheduled.");
 		},
-	);
+	});
+	const send = $api.useMutation("post", "/admin/growth/prospects/{id}/send", {
+		meta: { errorMessage: "Could not send the email" },
+		onSuccess: async (result) => {
+			await Promise.all([invalidate(), mail.refetch()]);
+			setPersonalization("");
+			setDraft(null);
+			toast.success(
+				result.mode === "live"
+					? `Sent to ${prospect.contactEmail}. Next follow-up scheduled.`
+					: "Dry run: recorded as sent, no email went out.",
+			);
+			if (openNextAfterSend.current) {
+				onNext?.();
+			}
+		},
+	});
 	const markSent = () =>
-		send.mutate({
+		log.mutate({
 			params: { path: { id: prospect.id } },
 			body: { kind: "sent", subject: subject || null, body: body || null },
 		});
+	const sendNow = (next: boolean) => {
+		if (confirming !== (next ? "next" : "send")) {
+			setConfirming(next ? "next" : "send");
+			window.setTimeout(() => setConfirming(null), 5000);
+			return;
+		}
+		setConfirming(null);
+		openNextAfterSend.current = next;
+		send.mutate({
+			params: { path: { id: prospect.id } },
+			body: { subject, body },
+		});
+	};
+	const sendLabel =
+		config?.mode === "dry_run" ? "Send (dry run)" : "Send via Resend";
 
 	if (!step) {
 		return (
@@ -122,7 +179,7 @@ function Composer({ detail }: { detail: GrowthProspectDetail }) {
 					size="sm"
 					variant="outline"
 					className="self-start"
-					disabled={send.isPending}
+					disabled={log.isPending}
 					onClick={markSent}
 				>
 					<Send className="mr-1.5 h-4 w-4" /> Log outreach
@@ -148,6 +205,7 @@ function Composer({ detail }: { detail: GrowthProspectDetail }) {
 					rows={2}
 					placeholder="Something specific: a launch, a post, a job opening, a recent issue they wrote"
 					value={personalization}
+					disabled={draft !== null}
 					onChange={(event) => setPersonalization(event.target.value)}
 				/>
 			</div>
@@ -158,19 +216,78 @@ function Composer({ detail }: { detail: GrowthProspectDetail }) {
 				<Input
 					id="gp-sender"
 					value={sender}
+					disabled={draft !== null}
 					onChange={(event) => setSender(event.target.value)}
 				/>
 			</div>
-			<div className="rounded-md bg-muted/60 p-3 text-sm">
-				<p className="mb-2 font-medium">{subject}</p>
-				<p className="whitespace-pre-wrap text-muted-foreground">{body}</p>
+			<div className="grid gap-1.5">
+				<div className="flex items-center justify-between">
+					<Label htmlFor="gp-subject" className="text-xs">
+						Email
+					</Label>
+					{draft ? (
+						<button
+							type="button"
+							className="text-xs underline"
+							onClick={() => setDraft(null)}
+						>
+							Reset to template
+						</button>
+					) : null}
+				</div>
+				<Input
+					id="gp-subject"
+					aria-label="Subject"
+					value={subject}
+					onChange={(event) => setDraft({ subject: event.target.value, body })}
+				/>
+				<Textarea
+					aria-label="Body"
+					rows={12}
+					value={body}
+					onChange={(event) => setDraft({ subject, body: event.target.value })}
+				/>
+				<p className="text-[11px] text-muted-foreground">
+					An unsubscribe link and our postal address are added below the
+					signature when sent.
+				</p>
 			</div>
-			{missing.length > 0 ? (
+			{config ? (
+				<p className="text-xs text-muted-foreground">
+					{config.mode === "live"
+						? `From ${config.from} · replies to ${config.replyTo ?? "you"} · ${config.sentToday}/${config.dailyLimit} sent today`
+						: "Dry run: GROWTH_RESEND_API_KEY is not set, so sends are recorded but no email goes out."}
+				</p>
+			) : null}
+			{sendBlocker ? (
 				<p className="text-xs text-amber-700 dark:text-amber-400">
-					Fill in before sending: {missing.join(", ")}
+					{sendBlocker}
 				</p>
 			) : null}
 			<div className="flex flex-wrap gap-2">
+				<Button
+					size="sm"
+					variant={confirming === "send" ? "destructive" : "default"}
+					disabled={!!sendBlocker || send.isPending || !config}
+					onClick={() => sendNow(false)}
+				>
+					<Send className="mr-1.5 h-4 w-4" />
+					{confirming === "send"
+						? `Confirm: send to ${prospect.contactEmail}`
+						: sendLabel}
+				</Button>
+				{onNext ? (
+					<Button
+						size="sm"
+						variant={confirming === "next" ? "destructive" : "outline"}
+						disabled={!!sendBlocker || send.isPending || !config}
+						onClick={() => sendNow(true)}
+					>
+						{confirming === "next"
+							? "Confirm: send & open next"
+							: "Send & next"}
+					</Button>
+				) : null}
 				<Button
 					size="sm"
 					variant="outline"
@@ -194,8 +311,13 @@ function Composer({ detail }: { detail: GrowthProspectDetail }) {
 						</a>
 					</Button>
 				) : null}
-				<Button size="sm" disabled={send.isPending} onClick={markSent}>
-					<Send className="mr-1.5 h-4 w-4" /> Mark as sent
+				<Button
+					size="sm"
+					variant="ghost"
+					disabled={log.isPending}
+					onClick={markSent}
+				>
+					Mark as sent elsewhere
 				</Button>
 			</div>
 		</div>
@@ -290,9 +412,11 @@ function Details({ detail }: { detail: GrowthProspectDetail }) {
 function SheetBody({
 	detail,
 	onClose,
+	onNext,
 }: {
 	detail: GrowthProspectDetail;
 	onClose: () => void;
+	onNext?: () => void;
 }) {
 	const { prospect, touches } = detail;
 	const $api = useApi();
@@ -381,6 +505,7 @@ function SheetBody({
 				<Composer
 					key={`${prospect.id}-${prospect.sequenceStep}`}
 					detail={detail}
+					onNext={onNext}
 				/>
 				<div className="flex flex-wrap gap-2">
 					<Button
@@ -446,6 +571,7 @@ function SheetBody({
 								<p className="flex items-baseline justify-between gap-2">
 									<span className="font-medium">
 										{TOUCH_LABEL[item.kind]}
+										{item.messageId ? " via Resend" : ""}
 										{item.step ? ` · step ${item.step}` : ""}
 										{item.subject ? ` · ${item.subject}` : ""}
 									</span>
@@ -489,9 +615,11 @@ function SheetBody({
 export function GrowthProspectSheet({
 	prospectId,
 	onClose,
+	onNext,
 }: {
 	prospectId: string | null;
 	onClose: () => void;
+	onNext?: () => void;
 }) {
 	const $api = useApi();
 	const detail = $api.useQuery(
@@ -542,7 +670,7 @@ export function GrowthProspectSheet({
 						/>
 					</div>
 				) : detail.data && detail.data.prospect.id === prospectId ? (
-					<SheetBody detail={detail.data} onClose={onClose} />
+					<SheetBody detail={detail.data} onClose={onClose} onNext={onNext} />
 				) : (
 					<div className="flex flex-col gap-3 px-4">
 						<Skeleton className="h-10" />
