@@ -339,6 +339,7 @@ describe("dev-plan PAYG top-up", () => {
 		vi.clearAllMocks();
 		token = await createTestUser();
 		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_payg",
 			default_payment_method: "pm_from_subscription",
 		});
 		stripeMock.customers.retrieve.mockResolvedValue({
@@ -347,6 +348,7 @@ describe("dev-plan PAYG top-up", () => {
 		});
 		// Domestic card by default, so no international fee applies.
 		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_payg",
 			card: { country: "US" },
 		});
 		stripeMock.paymentIntents.create.mockImplementation(
@@ -455,9 +457,66 @@ describe("dev-plan PAYG top-up", () => {
 		expect(params.payment_method).toBe("pm_from_customer");
 	});
 
+	it("charges a card on the subscription's other Stripe customer under that customer", async () => {
+		await insertOrg();
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_payg_duplicate",
+			default_payment_method: "pm_from_subscription",
+		});
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_payg_duplicate",
+			card: { country: "US" },
+		});
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).toBe(200);
+		const params = stripeMock.paymentIntents.create.mock.calls[0][0];
+		expect(params.customer).toBe("cus_payg_duplicate");
+		expect(params.payment_method).toBe("pm_from_subscription");
+		expect(params.metadata.organizationId).toBe(ORG_ID);
+	});
+
+	it("skips a subscription card that its customer no longer owns", async () => {
+		await insertOrg();
+		stripeMock.paymentMethods.retrieve.mockImplementation(
+			async (id: string) => ({
+				customer: id === "pm_from_customer" ? "cus_payg" : null,
+				card: { country: "US" },
+			}),
+		);
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).toBe(200);
+		const params = stripeMock.paymentIntents.create.mock.calls[0][0];
+		expect(params.customer).toBe("cus_payg");
+		expect(params.payment_method).toBe("pm_from_customer");
+	});
+
+	it("rejects with 400 when no saved card belongs to a usable customer", async () => {
+		await insertOrg();
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_unrelated",
+			card: { country: "US" },
+		});
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).toBe(400);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+	});
+
 	it("adds the international card fee when the card is non-US", async () => {
 		await insertOrg();
 		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_payg",
 			card: { country: "DE" },
 		});
 
