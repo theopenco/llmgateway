@@ -145,6 +145,10 @@ function Composer({
 				onNext?.();
 			}
 		},
+		// A refused send may mean the target moved on; show where it is now.
+		onError: async () => {
+			await Promise.all([invalidate(), mail.refetch()]);
+		},
 	});
 	const markSent = () =>
 		log.mutate({
@@ -161,7 +165,7 @@ function Composer({
 		openNextAfterSend.current = next;
 		send.mutate({
 			params: { path: { id: prospect.id } },
-			body: { subject, body },
+			body: { subject, body, step: prospect.sequenceStep + 1 },
 		});
 	};
 	const sendLabel =

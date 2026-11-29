@@ -1333,22 +1333,33 @@ async function reserveLiveSend(
 		const existing = await tx.query.growthSend.findFirst({
 			where: { idempotencyKey: { eq: idempotencyKey } },
 		});
+		const refuseOverCap = async () => {
+			const [used] = await tx
+				.select({ n: count() })
+				.from(tables.growthSend)
+				.where(liveSendsSince(now));
+			if ((used?.n ?? 0) >= dailyLimit) {
+				throw new HTTPException(429, {
+					message: `Today's limit of ${dailyLimit} outreach emails is reached.`,
+				});
+			}
+		};
 		if (existing) {
+			// A retry on a later day counts against that day's cap.
+			if (!existing.messageId && existing.createdAt < startOfUtcDay(now)) {
+				await refuseOverCap();
+				await tx
+					.update(tables.growthSend)
+					.set({ createdAt: now })
+					.where(eq(tables.growthSend.id, existing.id));
+			}
 			return {
 				id: existing.id,
 				owner: false,
 				messageId: existing.messageId,
 			};
 		}
-		const [used] = await tx
-			.select({ n: count() })
-			.from(tables.growthSend)
-			.where(liveSendsSince(now));
-		if ((used?.n ?? 0) >= dailyLimit) {
-			throw new HTTPException(429, {
-				message: `Today's limit of ${dailyLimit} outreach emails is reached.`,
-			});
-		}
+		await refuseOverCap();
 		const [row] = await tx
 			.insert(tables.growthSend)
 			.values({
@@ -1388,6 +1399,9 @@ const sendEmail = createRoute({
 							.max(200)
 							.regex(/^[^\r\n]*$/, "The subject must be one line"),
 						body: z.string().trim().min(1).max(10_000),
+						// The step the sender saw, so a stale panel cannot send one
+						// step's copy as the next step.
+						step: z.number().int().min(1),
 					}),
 				},
 			},
@@ -1424,6 +1438,11 @@ adminGrowth.openapi(sendEmail, async (c) => {
 	if (isClosed(prospect.status)) {
 		throw new HTTPException(409, {
 			message: `This target is ${prospect.status}; no more emails go to it.`,
+		});
+	}
+	if (body.step !== prospect.sequenceStep + 1) {
+		throw new HTTPException(409, {
+			message: "This target changed since you opened it. Reload and try again.",
 		});
 	}
 	const unfilled = /\{\{\s*\w+\s*\}\}/.exec(`${body.subject}\n${body.body}`);
@@ -1504,13 +1523,20 @@ adminGrowth.openapi(sendEmail, async (c) => {
 	}
 	const record = async () =>
 		await db.transaction(async (tx) => {
+			// The prospect is locked before the ledger row, the same order a
+			// prospect delete takes them in, so the two cannot deadlock.
+			const [current] = await tx
+				.select()
+				.from(tables.growthProspect)
+				.where(eq(tables.growthProspect.id, id))
+				.for("update");
 			// Every accepted email stays on the ledger, whatever happened to the
 			// prospect meanwhile.
 			if (sent.mode === "live") {
 				await tx
 					.insert(tables.growthSend)
 					.values({
-						prospectId: id,
+						prospectId: current ? id : null,
 						campaignId: prospect.campaignId,
 						mode: "live",
 						step,
@@ -1522,11 +1548,6 @@ adminGrowth.openapi(sendEmail, async (c) => {
 						set: { messageId: sent.messageId },
 					});
 			}
-			const [current] = await tx
-				.select()
-				.from(tables.growthProspect)
-				.where(eq(tables.growthProspect.id, id))
-				.for("update");
 			// Deleted meanwhile, or a concurrent request already recorded this
 			// step (Resend's key kept it to one email).
 			if (!current || current.sequenceStep !== prospect.sequenceStep) {

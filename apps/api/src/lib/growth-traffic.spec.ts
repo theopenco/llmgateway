@@ -63,7 +63,7 @@ describe("loadTrafficReport", () => {
 		}
 		// The weekly query reaches back to the baseline, far before the window.
 		expect(bodies[0]!.query.query).toContain(
-			"timestamp >= toDateTime('2026-07-06 00:00:00', 'UTC')",
+			"(timestamp >= toDateTime('2026-09-07 00:00:00', 'UTC') OR (timestamp >= toDateTime('2026-07-06 00:00:00', 'UTC') AND timestamp < toDateTime('2026-08-03 00:00:00', 'UTC')))",
 		);
 		expect(report).toEqual({
 			configured: true,

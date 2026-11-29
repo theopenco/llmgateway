@@ -94,12 +94,21 @@ export class OutreachSendError extends Error {
 	}
 }
 
-// Resend answered and refused (validation, quota, idempotency conflicts):
-// nothing was sent. Server and network errors leave it unknown.
-function isDefiniteRejection(
+// Resend answered and refused (validation, quota): nothing was sent. Server
+// and network errors, and idempotency conflicts, leave it unknown.
+export function isDefiniteRejection(
 	error: { name?: string; statusCode?: number | null } | null,
 ): boolean {
 	if (!error) {
+		return false;
+	}
+	// A conflict on the idempotency key means another attempt with the same
+	// key exists or is in flight; it may have been delivered.
+	if (
+		error.statusCode === 409 ||
+		error.name === "concurrent_idempotent_requests" ||
+		error.name === "invalid_idempotent_request"
+	) {
 		return false;
 	}
 	if (typeof error.statusCode === "number") {

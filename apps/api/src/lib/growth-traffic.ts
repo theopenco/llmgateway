@@ -129,18 +129,17 @@ export async function loadTrafficReport(options: {
 			...EMPTY,
 		};
 	}
-	// The window and the baseline weeks, which can be far older than the window.
-	const from = new Date(
-		Math.min(windowStart.getTime(), firstBaselineWeek.getTime()),
-	);
-	const fromLiteral = from.toISOString().slice(0, 19).replace("T", " ");
+	// The window, plus the baseline weeks, which can be far older than it.
+	const literal = (date: Date) =>
+		`toDateTime('${date.toISOString().slice(0, 19).replace("T", " ")}', 'UTC')`;
+	const range = `(timestamp >= ${literal(windowStart)} OR (timestamp >= ${literal(firstBaselineWeek)} AND timestamp < ${literal(options.baselineEnd)}))`;
 	try {
 		const [weekly, referrers, campaigns] = await Promise.all([
 			hogql(
 				config,
 				`SELECT toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1) AS week, properties.$host AS host, count() AS pageviews, count(DISTINCT person_id) AS visitors
 				FROM events
-				WHERE {filters} AND event = '$pageview' AND timestamp >= toDateTime('${fromLiteral}', 'UTC')
+				WHERE {filters} AND event = '$pageview' AND ${range}
 				GROUP BY week, host ORDER BY week LIMIT 10000`,
 			),
 			hogql(

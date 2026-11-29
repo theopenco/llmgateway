@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	growthMailConfig,
+	isDefiniteRejection,
 	outreachFooter,
 	verifyResendWebhook,
 } from "./growth-mail.js";
@@ -42,6 +43,37 @@ describe("growthMailConfig", () => {
 			problem: null,
 			dailyLimit: 20,
 		});
+	});
+});
+
+describe("isDefiniteRejection", () => {
+	it("frees the slot only when Resend surely sent nothing", () => {
+		expect(
+			isDefiniteRejection({ name: "validation_error", statusCode: 422 }),
+		).toBe(true);
+		expect(isDefiniteRejection({ name: "validation_error" })).toBe(true);
+		expect(
+			isDefiniteRejection({ name: "rate_limit_exceeded", statusCode: 429 }),
+		).toBe(true);
+	});
+
+	it("leaves server, network and idempotency errors unknown", () => {
+		expect(
+			isDefiniteRejection({ name: "internal_server_error", statusCode: 500 }),
+		).toBe(false);
+		expect(
+			isDefiniteRejection({ name: "application_error", statusCode: null }),
+		).toBe(false);
+		expect(
+			isDefiniteRejection({
+				name: "concurrent_idempotent_requests",
+				statusCode: 409,
+			}),
+		).toBe(false);
+		expect(isDefiniteRejection({ name: "invalid_idempotent_request" })).toBe(
+			false,
+		);
+		expect(isDefiniteRejection(null)).toBe(false);
 	});
 });
 

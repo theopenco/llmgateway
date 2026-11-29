@@ -318,10 +318,14 @@ describe("admin growth routes", () => {
 				}),
 			);
 		}
-		const send = async (id: string, subject = "model provider sprawl") =>
+		const send = async (
+			id: string,
+			subject = "model provider sprawl",
+			step = 1,
+		) =>
 			await call(cookie, `/growth/prospects/${id}/send`, {
 				method: "POST",
-				body: { subject, body: "Hi Ada,\n\nShort note.\n\nIsmail" },
+				body: { subject, body: "Hi Ada,\n\nShort note.\n\nIsmail", step },
 			});
 
 		afterEach(() => {
@@ -433,6 +437,10 @@ describe("admin growth routes", () => {
 			expect(((await rejected.json()) as { message: string }).message).toMatch(
 				/Domain not verified/,
 			);
+			// A definite rejection frees the slot it reserved.
+			expect(
+				await json<{ sentToday: number }>(await call(cookie, "/growth/mail")),
+			).toMatchObject({ sentToday: 0 });
 			vi.stubEnv("GROWTH_FROM_EMAIL", "Ismail <ismail@mail.llmgateway.io>");
 			expect((await send(created.id)).status).toBe(503);
 			const detail = await json<{ prospect: Prospect; touches: unknown[] }>(
@@ -637,6 +645,60 @@ describe("admin growth routes", () => {
 			expect(await outreachSent()).toBe(1);
 		});
 
+		it("sends one email when the same step is sent twice at once", async () => {
+			live();
+			const keys: (string | null)[] = [];
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (_url: string, init: RequestInit) => {
+					keys.push(new Headers(init.headers).get("Idempotency-Key"));
+					await new Promise((resolve) => setTimeout(resolve, 30));
+					// Resend answers a repeated key with the original email.
+					return new Response(JSON.stringify({ id: "email_once" }), {
+						headers: jsonHeaders,
+					});
+				}),
+			);
+			const created = await prospect();
+			const statuses = (
+				await Promise.all([send(created.id), send(created.id)])
+			).map((res) => res.status);
+			expect(statuses.sort()).toEqual([200, 409]);
+			expect(new Set(keys)).toEqual(new Set([`growth-${created.id}-step-1`]));
+			const detail = await json<{ prospect: Prospect; touches: unknown[] }>(
+				await call(cookie, `/growth/prospects/${created.id}`),
+			);
+			expect(detail.prospect.sequenceStep).toBe(1);
+			expect(detail.touches).toHaveLength(1);
+			expect(await db.select().from(tables.growthSend)).toHaveLength(1);
+		});
+
+		it("refuses a step that already went out or a stale panel", async () => {
+			live();
+			const fetchMock = vi.fn(
+				async () =>
+					new Response(JSON.stringify({ id: "email_first" }), {
+						headers: jsonHeaders,
+					}),
+			);
+			vi.stubGlobal("fetch", fetchMock);
+			const created = await prospect();
+			expect((await send(created.id)).status).toBe(200);
+			// A panel opened before that send still shows step 1.
+			expect((await send(created.id)).status).toBe(409);
+			// Step 1 is on the ledger even if the prospect's step is set back.
+			await db
+				.update(tables.growthProspect)
+				.set({ sequenceStep: 0 })
+				.where(eq(tables.growthProspect.id, created.id));
+			const again = await send(created.id);
+			expect(again.status).toBe(409);
+			expect(((await again.json()) as { message: string }).message).toBe(
+				"This step was already sent.",
+			);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		});
+
 		it("leaves dry runs out of Emails sent but counts manual sends", async () => {
 			vi.stubEnv("GROWTH_RESEND_API_KEY", "");
 			const created = await prospect();
@@ -712,6 +774,33 @@ describe("admin growth routes", () => {
 			},
 		});
 		expect(duplicate.status).toBe(409);
+	});
+
+	it("refuses to give a target the email of another in its campaign", async () => {
+		const { campaignId } = await json<{ campaignId: string }>(
+			await call(cookie, "/growth/playbooks/enterprise-cold-email/load", {
+				method: "POST",
+			}),
+		);
+		const create = async (contactEmail: string) =>
+			await json<Prospect>(
+				await call(cookie, "/growth/prospects", {
+					method: "POST",
+					body: {
+						campaignId,
+						channel: "cold_email",
+						name: "Acme",
+						contactEmail,
+					},
+				}),
+			);
+		await create("cto@acme.io");
+		const other = await create("vp@acme.io");
+		const res = await call(cookie, `/growth/prospects/${other.id}`, {
+			method: "PATCH",
+			body: { contactEmail: "cto@acme.io" },
+		});
+		expect(res.status).toBe(409);
 	});
 
 	it("keeps closed targets out of the follow-up queue", async () => {
