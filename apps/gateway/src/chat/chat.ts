@@ -13,6 +13,7 @@ import {
 	reportTrackedKeySuccess,
 } from "@/lib/api-key-health.js";
 import {
+	assertApiKeyNotExpired,
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
@@ -371,7 +372,10 @@ import {
 	webSearchAnnotations,
 	webSearchLogFields,
 } from "./tools/internal-web-search.js";
-import { isModelTrulyFree } from "./tools/is-model-truly-free.js";
+import {
+	isModelTrulyFree,
+	isZeroCostModel,
+} from "./tools/is-model-truly-free.js";
 import { mapFinishReasonToOpenai } from "./tools/map-finish-reason-to-openai.js";
 import {
 	getAudioFormatsFromMessages,
@@ -2784,12 +2788,12 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	// User-level limits take priority: enforce the per-member budget (set on the
-	// Teams page; fails open on read errors) before the per-key usage limits, so a
-	// member who is over budget is denied even if the key itself is within limits.
 	await assertMemberProjectAccess(apiKey, project.organizationId);
-	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
-	assertApiKeyWithinUsageLimits(apiKey);
+	// Only the key's own expiry is enforced here: routing has not picked a model
+	// yet, and the spend limits must not refuse a model that costs nothing. The
+	// per-member budget and the per-key usage limits run after `finalModelInfo`
+	// is known, with the routed mapping's cost (see below).
+	assertApiKeyNotExpired(apiKey);
 
 	// End-user sessions always bill via wallet credits through llmgateway's own
 	// provider keys — never the developer's BYO keys.
@@ -7027,6 +7031,19 @@ chat.openapi(completions, async (c) => {
 			applyAirsidePricingMapping(airsideMapping);
 		}
 	}
+
+	// A request that can never cost money - a catalog model priced at zero
+	// everywhere it can be served, including its fallbacks, or a custom provider
+	// with no price - never adds to the key's usage or the member's spend, so
+	// the limits must not reject it. This runs after routing because only then
+	// is the served provider known; the key's own expiry was enforced above.
+	const zeroCostRoute =
+		finalModelInfo !== undefined && isZeroCostModel(finalModelInfo);
+	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId, {
+		free: zeroCostRoute,
+	});
+	assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute });
+
 	// Set when the mapping declares how its endpoint takes web search. Such a
 	// search is billed only on evidence in the response, never inferred.
 	const usedWebSearchFormat = () => getUsedProviderMapping()?.webSearchFormat;

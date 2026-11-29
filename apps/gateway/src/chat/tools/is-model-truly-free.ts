@@ -19,3 +19,37 @@ export function isModelTrulyFree(modelInfo: ModelDefinition): boolean {
 		return hasRequestPrice || hasPerSecondPrice || hasPerImagePrice;
 	});
 }
+
+function charges(provider: ModelDefinition["providers"][number]): boolean {
+	const above = (value: unknown) =>
+		value !== undefined && value !== null && Number(value) > 0;
+	return (
+		above(provider.inputPrice) ||
+		above(provider.outputPrice) ||
+		above(provider.requestPrice) ||
+		Object.values(provider.perSecondPrice ?? {}).some(above) ||
+		Object.values(provider.perImagePrice ?? {}).some(above)
+	);
+}
+
+/**
+ * Checks if a request can never cost money: every provider that could serve it
+ * (the routed one and any fallback) prices input, output and every per-request,
+ * per-image and per-second unit at zero.
+ *
+ * This is the question the usage limits ask, so it cannot lean on the `free`
+ * flag alone: a catalog entry flagged free may still charge per image, and a
+ * zero-priced provider may have a paid fallback behind it.
+ */
+export function isZeroCostModel(modelInfo: ModelDefinition): boolean {
+	if (modelInfo.providers.length === 0) {
+		return false;
+	}
+	const now = Date.now();
+	return !modelInfo.providers.some(
+		(provider) =>
+			(!provider.deactivatedAt ||
+				new Date(provider.deactivatedAt).getTime() > now) &&
+			charges(provider),
+	);
+}
