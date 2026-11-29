@@ -203,6 +203,8 @@ const dayExpr = (column: string) =>
 
 /** Daily counts for every growth metric from `from` (inclusive) to now. */
 export async function loadDailySeries(from: Date): Promise<DailySeries> {
+	// pg serialises a Date in the host's time zone; timestamps are stored in UTC.
+	const since = sql`${from.toISOString()}::timestamp`;
 	const revenueTypes = sql.join(
 		GROWTH_REVENUE_TYPES.map((type) => sql`${type}`),
 		sql`, `,
@@ -219,13 +221,13 @@ export async function loadDailySeries(from: Date): Promise<DailySeries> {
 	] = await Promise.all([
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
-			FROM "user" WHERE created_at >= ${from} GROUP BY 1`),
+			FROM "user" WHERE created_at >= ${since} GROUP BY 1`),
 		// Organizations that sent a request within a week of being created,
 		// read from the hourly aggregates rather than the log table.
 		daily(sql`
 			SELECT ${dayExpr("o.created_at")} AS day, count(*) AS value
 			FROM organization o
-			WHERE o.created_at >= ${from}
+			WHERE o.created_at >= ${since}
 				AND EXISTS (
 					SELECT 1 FROM project p
 					JOIN project_hourly_stats s ON s.project_id = p.id
@@ -235,35 +237,39 @@ export async function loadDailySeries(from: Date): Promise<DailySeries> {
 						AND s.request_count > 0
 				)
 			GROUP BY 1`),
-		// Day each organization first paid.
+		// Organizations whose first payment ever falls in the window.
 		daily(sql`
-			SELECT ${dayExpr("first_paid")} AS day, count(*) AS value
-			FROM (
-				SELECT organization_id, min(created_at) AS first_paid
-				FROM transaction
-				WHERE status = 'completed' AND amount > 0 AND type IN (${revenueTypes})
-				GROUP BY organization_id
-			) firsts
-			WHERE first_paid >= ${from} GROUP BY 1`),
+			SELECT ${dayExpr("t.created_at")} AS day, count(DISTINCT t.organization_id) AS value
+			FROM transaction t
+			WHERE t.status = 'completed' AND t.amount > 0 AND t.type IN (${revenueTypes})
+				AND t.created_at >= ${since}
+				AND NOT EXISTS (
+					SELECT 1 FROM transaction earlier
+					WHERE earlier.organization_id = t.organization_id
+						AND earlier.status = 'completed' AND earlier.amount > 0
+						AND earlier.type IN (${revenueTypes})
+						AND earlier.created_at < t.created_at
+				)
+			GROUP BY 1`),
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, coalesce(sum(amount), 0) AS value
 			FROM transaction
-			WHERE status = 'completed' AND type IN (${revenueTypes}) AND created_at >= ${from}
+			WHERE status = 'completed' AND type IN (${revenueTypes}) AND created_at >= ${since}
 			GROUP BY 1`),
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
 			FROM enterprise_contact_submission
-			WHERE spam_filter_status = 'delivered' AND created_at >= ${from}
+			WHERE spam_filter_status = 'delivered' AND created_at >= ${since}
 			GROUP BY 1`),
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
-			FROM referral WHERE created_at >= ${from} GROUP BY 1`),
+			FROM referral WHERE created_at >= ${since} GROUP BY 1`),
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
-			FROM growth_touch WHERE kind = 'sent' AND created_at >= ${from} GROUP BY 1`),
+			FROM growth_touch WHERE kind = 'sent' AND created_at >= ${since} GROUP BY 1`),
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
-			FROM growth_touch WHERE kind = 'reply' AND created_at >= ${from} GROUP BY 1`),
+			FROM growth_touch WHERE kind = 'reply' AND created_at >= ${since} GROUP BY 1`),
 	]);
 	return {
 		signups,
@@ -284,7 +290,7 @@ export interface SignupMix {
 
 export async function loadSignupMix(from: Date): Promise<SignupMix[]> {
 	const { rows } = await db.execute<{ kind: SignupMix["kind"]; count: string }>(
-		sql`SELECT kind, count(*) AS count FROM organization WHERE created_at >= ${from} GROUP BY kind`,
+		sql`SELECT kind, count(*) AS count FROM organization WHERE created_at >= ${from.toISOString()}::timestamp GROUP BY kind`,
 	);
 	return rows.map((row) => ({ kind: row.kind, count: Number(row.count) }));
 }

@@ -90,7 +90,7 @@ export async function loadTrafficReport(weeks: number): Promise<TrafficReport> {
 				`SELECT toStartOfWeek(timestamp, 1) AS week, properties.$host AS host, count() AS pageviews, count(DISTINCT person_id) AS visitors
 				FROM events
 				WHERE event = '$pageview' AND timestamp >= toStartOfWeek(now(), 1) - INTERVAL ${weeks - 1} WEEK
-				GROUP BY week, host ORDER BY week`,
+				GROUP BY week, host ORDER BY week LIMIT 5000`,
 			),
 			hogql(
 				config,
@@ -101,11 +101,13 @@ export async function loadTrafficReport(weeks: number): Promise<TrafficReport> {
 			),
 			hogql(
 				config,
-				`SELECT properties.utm_source AS source, properties.utm_campaign AS campaign,
-					count(DISTINCT person_id) AS visitors,
+				`SELECT person.properties.$initial_utm_source AS source, person.properties.$initial_utm_campaign AS campaign,
+					count(DISTINCT if(event = '$pageview', person_id, NULL)) AS visitors,
 					count(DISTINCT if(event = 'account_created', person_id, NULL)) AS signups
 				FROM events
-				WHERE timestamp >= now() - INTERVAL 30 DAY AND properties.utm_source IS NOT NULL
+				WHERE timestamp >= now() - INTERVAL 30 DAY
+					AND event IN ('$pageview', 'account_created')
+					AND person.properties.$initial_utm_source IS NOT NULL
 				GROUP BY source, campaign ORDER BY visitors DESC LIMIT 25`,
 			),
 		]);

@@ -1118,10 +1118,14 @@ adminGrowth.openapi(logTouch, async (c) => {
 		set = {
 			sequenceStep: step,
 			lastContactedAt: now,
-			status: prospect.status === "new" ? "contacted" : prospect.status,
-			nextFollowUpAt: (REPLIED_STATUSES as readonly string[]).includes(
-				prospect.status,
-			)
+			// A send re-opens a prospect that went quiet; won and lost stay closed.
+			status:
+				prospect.status === "new" || prospect.status === "unresponsive"
+					? "contacted"
+					: prospect.status,
+			nextFollowUpAt: (
+				[...REPLIED_STATUSES, "lost"] as readonly string[]
+			).includes(prospect.status)
 				? null
 				: nextFollowUp(campaign?.sequence ?? [], step, now),
 		};
@@ -1172,12 +1176,18 @@ const promoteProspect = createRoute({
 	},
 });
 
-function hostname(url: string | null): string | null {
+// A company's own site only: a URL with a path (a subreddit, a GitHub org,
+// a listing page) belongs to another company's domain.
+function companyHost(url: string | null): string | null {
 	if (!url) {
 		return null;
 	}
 	try {
-		return new URL(url).hostname.replace(/^www\./, "").toLowerCase();
+		const parsed = new URL(url);
+		if (parsed.pathname !== "/" && parsed.pathname !== "") {
+			return null;
+		}
+		return parsed.hostname.replace(/^www\./, "").toLowerCase();
 	} catch {
 		return null;
 	}
@@ -1187,10 +1197,11 @@ adminGrowth.openapi(promoteProspect, async (c) => {
 	const { id } = c.req.valid("param");
 	const prospect = await loadProspect(id);
 	const domain =
-		corporateDomain(prospect.contactEmail) ?? hostname(prospect.url);
+		corporateDomain(prospect.contactEmail) ?? companyHost(prospect.url);
 	if (!domain) {
 		throw new HTTPException(400, {
-			message: "Add a company website or work email before promoting.",
+			message:
+				"Add a work email or the company's homepage URL before promoting.",
 		});
 	}
 	const ownerEmail = prospect.ownerEmail ?? c.get("user")?.email ?? null;

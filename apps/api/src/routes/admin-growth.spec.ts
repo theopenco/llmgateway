@@ -237,6 +237,67 @@ describe("admin growth routes", () => {
 		expect(contact?.email).toBe("cto@acme.io");
 	});
 
+	it("never promotes a shared host such as a subreddit into the CRM", async () => {
+		const created = await json<Prospect>(
+			await call(cookie, "/growth/prospects", {
+				method: "POST",
+				body: {
+					channel: "community",
+					name: "r/LocalLLaMA",
+					url: "https://www.reddit.com/r/LocalLLaMA/",
+				},
+			}),
+		);
+		const res = await call(cookie, `/growth/prospects/${created.id}/promote`, {
+			method: "POST",
+		});
+		expect(res.status).toBe(400);
+		expect(
+			await db.query.crmAccount.findFirst({
+				where: { id: { eq: "reddit.com" } },
+			}),
+		).toBeUndefined();
+	});
+
+	it("re-opens a quiet prospect on a new send but keeps lost ones closed", async () => {
+		const create = async (name: string) =>
+			await json<Prospect>(
+				await call(cookie, "/growth/prospects", {
+					method: "POST",
+					body: { channel: "newsletter", name },
+				}),
+			);
+		const quiet = await create("Quiet");
+		const lost = await create("Lost");
+		for (const [row, status] of [
+			[quiet, "unresponsive"],
+			[lost, "lost"],
+		] as const) {
+			await json(
+				await call(cookie, `/growth/prospects/${row.id}`, {
+					method: "PATCH",
+					body: { status },
+				}),
+			);
+		}
+		const reopened = await json<Prospect>(
+			await call(cookie, `/growth/prospects/${quiet.id}/touches`, {
+				method: "POST",
+				body: { kind: "sent" },
+			}),
+		);
+		expect(reopened.status).toBe("contacted");
+		expect(reopened.nextFollowUpAt).not.toBeNull();
+		const closed = await json<Prospect>(
+			await call(cookie, `/growth/prospects/${lost.id}/touches`, {
+				method: "POST",
+				body: { kind: "sent" },
+			}),
+		);
+		expect(closed.status).toBe("lost");
+		expect(closed.nextFollowUpAt).toBeNull();
+	});
+
 	it("skips duplicate contacts on import", async () => {
 		const body = {
 			campaignId: null,
