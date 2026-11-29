@@ -405,13 +405,14 @@ async function recordAutoTopUpFailure(org: {
 }
 
 // DevPass orgs have no payment_method table rows; their card lives on the
-// Stripe subscription (or the customer default). Mirrors the resolution in
-// the /dev-plans/topup route so auto-reload charges the same card.
-async function resolveDevPassStripePaymentMethodId(org: {
+// Stripe subscription (or the customer default). Like /dev-plans/topup, a
+// subscription card is charged under the customer the subscription renews
+// against, which can be an older duplicate customer of the org.
+async function resolveDevPassStripePaymentMethod(org: {
 	id: string;
 	devPlanStripeSubscriptionId: string | null;
 	stripeCustomerId: string | null;
-}): Promise<string | null> {
+}): Promise<{ paymentMethodId: string; customerId: string | null } | null> {
 	if (org.devPlanStripeSubscriptionId) {
 		try {
 			const subscription = await getStripe().subscriptions.retrieve(
@@ -419,8 +420,11 @@ async function resolveDevPassStripePaymentMethodId(org: {
 			);
 			const pm = subscription.default_payment_method;
 			const id = typeof pm === "string" ? pm : (pm?.id ?? null);
+			const customer = subscription.customer;
+			const customerId =
+				typeof customer === "string" ? customer : (customer?.id ?? null);
 			if (id) {
-				return id;
+				return { paymentMethodId: id, customerId };
 			}
 		} catch (err) {
 			logger.warn(
@@ -436,7 +440,10 @@ async function resolveDevPassStripePaymentMethodId(org: {
 			);
 			if (!customer.deleted) {
 				const pm = customer.invoice_settings?.default_payment_method;
-				return typeof pm === "string" ? pm : (pm?.id ?? null);
+				const id = typeof pm === "string" ? pm : (pm?.id ?? null);
+				return id
+					? { paymentMethodId: id, customerId: org.stripeCustomerId }
+					: null;
 			}
 		} catch (err) {
 			logger.warn(
@@ -648,9 +655,13 @@ export async function processAutoTopUp(): Promise<void> {
 				// it — the same card the manual /dev-plans/topup route charges.
 				let stripePaymentMethodId =
 					defaultPaymentMethod?.stripePaymentMethodId ?? null;
+				let chargeCustomerId = org.stripeCustomerId;
 				if (!stripePaymentMethodId && org.kind === "devpass") {
-					stripePaymentMethodId =
-						await resolveDevPassStripePaymentMethodId(org);
+					const devPassPaymentMethod =
+						await resolveDevPassStripePaymentMethod(org);
+					stripePaymentMethodId = devPassPaymentMethod?.paymentMethodId ?? null;
+					chargeCustomerId =
+						devPassPaymentMethod?.customerId ?? org.stripeCustomerId;
 				}
 
 				if (!stripePaymentMethodId) {
@@ -696,9 +707,9 @@ export async function processAutoTopUp(): Promise<void> {
 					// is attached to; a mismatch (e.g. from a historical duplicate
 					// Stripe customer) would be rejected on every attempt, so track
 					// the failure for backoff/auto-disable instead of charging.
-					if (paymentMethodCustomer !== org.stripeCustomerId) {
+					if (!chargeCustomerId || paymentMethodCustomer !== chargeCustomerId) {
 						logger.error(
-							`Default payment method ${stripePaymentMethodId} for organization ${org.id} is attached to Stripe customer ${paymentMethodCustomer}, but the organization's Stripe customer is ${org.stripeCustomerId}; skipping auto top-up`,
+							`Default payment method ${stripePaymentMethodId} for organization ${org.id} is attached to Stripe customer ${paymentMethodCustomer}, but the expected Stripe customer is ${chargeCustomerId}; skipping auto top-up`,
 						);
 						await recordAutoTopUpFailure(org);
 						continue;
@@ -803,7 +814,7 @@ export async function processAutoTopUp(): Promise<void> {
 						currency: "usd",
 						description: `Auto top-up for ${topUpAmount} USD (total: ${feeBreakdown.totalAmount} including fees)`,
 						payment_method: stripePaymentMethodId,
-						customer: org.stripeCustomerId!,
+						customer: chargeCustomerId,
 						confirm: true,
 						off_session: true,
 						metadata: {
