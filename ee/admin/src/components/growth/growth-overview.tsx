@@ -42,7 +42,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 import {
 	channelLabel,
@@ -56,7 +55,7 @@ import {
 } from "@/lib/growth";
 import { cn } from "@/lib/utils";
 
-import { GrowthShell } from "./growth-shell";
+import { GrowthLoadError, GrowthShell } from "./growth-shell";
 
 import type { ChartConfig } from "@/components/ui/chart";
 
@@ -303,10 +302,16 @@ function WeeklyChart({
 function TrafficPanel({
 	data,
 	isLoading,
+	error,
+	retrying,
+	onRetry,
 	goal,
 }: {
 	data?: GrowthTraffic;
 	isLoading: boolean;
+	error: unknown;
+	retrying: boolean;
+	onRetry: () => void;
 	goal?: GrowthOverview["goal"];
 }) {
 	const { rows, hosts, config } = useMemo(() => {
@@ -354,7 +359,18 @@ function TrafficPanel({
 	if (isLoading) {
 		return <Skeleton className="h-[320px] w-full" />;
 	}
-	if (!data?.configured) {
+	// A failed request is an error, not a missing PostHog setup.
+	if (!data) {
+		return (
+			<GrowthLoadError
+				title="Traffic failed to load"
+				error={error}
+				retrying={retrying}
+				onRetry={onRetry}
+			/>
+		);
+	}
+	if (!data.configured) {
 		return (
 			<div className="flex flex-col gap-3 rounded-lg border border-dashed border-border p-6">
 				<div className="flex items-center gap-2 font-medium">
@@ -373,7 +389,14 @@ POSTHOG_API_HOST=https://us.posthog.com   # or https://eu.posthog.com`}
 		);
 	}
 	if (data.error) {
-		return <p className="text-sm text-rose-600">{data.error}</p>;
+		return (
+			<GrowthLoadError
+				title="Traffic failed to load"
+				error={data.error}
+				retrying={retrying}
+				onRetry={onRetry}
+			/>
+		);
 	}
 	const latest = rows.at(-1);
 	const previous = rows.at(-2);
@@ -572,23 +595,12 @@ export function GrowthOverviewView() {
 						</Link>
 					</div>
 				) : (
-					<div
-						role="alert"
-						className="flex flex-col items-start gap-3 rounded-lg border border-rose-500/40 bg-rose-500/5 p-6 text-sm"
-					>
-						<p className="font-medium">Growth metrics failed to load</p>
-						<p className="text-muted-foreground">
-							{apiErrorMessage(overview.error, "Could not load growth metrics")}
-						</p>
-						<Button
-							size="sm"
-							variant="outline"
-							disabled={overview.isFetching}
-							onClick={() => void overview.refetch()}
-						>
-							Retry
-						</Button>
-					</div>
+					<GrowthLoadError
+						title="Growth metrics failed to load"
+						error={overview.error}
+						retrying={overview.isFetching}
+						onRetry={() => void overview.refetch()}
+					/>
 				)
 			) : !data ? (
 				<div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -655,6 +667,9 @@ export function GrowthOverviewView() {
 						<TrafficPanel
 							data={traffic.data}
 							isLoading={traffic.isLoading}
+							error={traffic.error}
+							retrying={traffic.isFetching}
+							onRetry={() => void traffic.refetch()}
 							goal={data.goal}
 						/>
 					</section>

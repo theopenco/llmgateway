@@ -42,6 +42,7 @@ import {
 	unfilledVariables,
 } from "@/lib/growth";
 
+import { GrowthLoadError } from "./growth-shell";
 import { StatusPill } from "./growth-status-pill";
 
 const selectClass =
@@ -531,7 +532,16 @@ export function GrowthProspectSheet({
 						</div>
 					</SheetDescription>
 				</SheetHeader>
-				{detail.data && detail.data.prospect.id === prospectId ? (
+				{detail.isError ? (
+					<div className="px-4">
+						<GrowthLoadError
+							title="This target failed to load"
+							error={detail.error}
+							retrying={detail.isFetching}
+							onRetry={() => void detail.refetch()}
+						/>
+					</div>
+				) : detail.data && detail.data.prospect.id === prospectId ? (
 					<SheetBody detail={detail.data} onClose={onClose} />
 				) : (
 					<div className="flex flex-col gap-3 px-4">

@@ -34,7 +34,7 @@ import {
 import { cn } from "@/lib/utils";
 
 import { GrowthProspectSheet } from "./growth-prospect-sheet";
-import { GrowthShell } from "./growth-shell";
+import { GrowthLoadError, GrowthShell } from "./growth-shell";
 import { StatusPill } from "./growth-status-pill";
 
 const selectClass =
@@ -496,7 +496,18 @@ export function GrowthOutreachView() {
 									</td>
 								</tr>
 							))
-						) : !data || data.prospects.length === 0 ? (
+						) : prospects.isError || !data ? (
+							<tr>
+								<td colSpan={8} className="p-4">
+									<GrowthLoadError
+										title="Targets failed to load"
+										error={prospects.error}
+										retrying={prospects.isFetching}
+										onRetry={() => void prospects.refetch()}
+									/>
+								</td>
+							</tr>
+						) : data.prospects.length === 0 ? (
 							<tr>
 								<td
 									colSpan={8}

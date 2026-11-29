@@ -36,7 +36,7 @@ import {
 } from "@/lib/growth";
 import { cn } from "@/lib/utils";
 
-import { GrowthShell } from "./growth-shell";
+import { GrowthLoadError, GrowthShell } from "./growth-shell";
 
 type Step = GrowthCampaign["sequence"][number];
 
@@ -390,7 +390,8 @@ function CampaignRow({
 
 export function GrowthCampaignsView() {
 	const $api = useApi();
-	const { data, isLoading } = $api.useQuery("get", "/admin/growth/campaigns");
+	const campaignsQuery = $api.useQuery("get", "/admin/growth/campaigns");
+	const { data, isLoading } = campaignsQuery;
 	const [editing, setEditing] = useState<GrowthCampaign | null>(null);
 	const [editorOpen, setEditorOpen] = useState(false);
 	const openEditor = (campaign: GrowthCampaign | null) => {
@@ -409,7 +410,14 @@ export function GrowthCampaignsView() {
 		>
 			<section className="flex flex-col gap-3">
 				<h2 className="text-lg font-semibold">Playbooks</h2>
-				{isLoading || !data ? (
+				{campaignsQuery.isError ? (
+					<GrowthLoadError
+						title="Campaigns failed to load"
+						error={campaignsQuery.error}
+						retrying={campaignsQuery.isFetching}
+						onRetry={() => void campaignsQuery.refetch()}
+					/>
+				) : isLoading || !data ? (
 					<div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
 						{Array.from({ length: 6 }).map((_, index) => (
 							<Skeleton key={index} className="h-[180px]" />
@@ -444,7 +452,18 @@ export function GrowthCampaignsView() {
 							</tr>
 						</thead>
 						<tbody>
-							{!data || data.campaigns.length === 0 ? (
+							{!data ? (
+								<tr>
+									<td
+										colSpan={8}
+										className="px-4 py-10 text-center text-muted-foreground"
+									>
+										{campaignsQuery.isError
+											? "See the error above."
+											: "Loading…"}
+									</td>
+								</tr>
+							) : data.campaigns.length === 0 ? (
 								<tr>
 									<td
 										colSpan={8}

@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
+import { Button } from "@/components/ui/button";
+import { apiErrorMessage } from "@/lib/api-error";
 import { cn } from "@/lib/utils";
 
 import type { ReactNode } from "react";
@@ -65,6 +67,39 @@ export function GrowthShell({
 				</nav>
 			</header>
 			{children}
+		</div>
+	);
+}
+
+/** A request that failed: the API's reason and a retry, never an empty state. */
+export function GrowthLoadError({
+	title,
+	error,
+	onRetry,
+	retrying,
+	className,
+}: {
+	title: string;
+	error: unknown;
+	onRetry: () => void;
+	retrying: boolean;
+	className?: string;
+}) {
+	return (
+		<div
+			role="alert"
+			className={cn(
+				"flex flex-col items-start gap-3 rounded-lg border border-rose-500/40 bg-rose-500/5 p-6 text-left text-sm",
+				className,
+			)}
+		>
+			<p className="font-medium">{title}</p>
+			<p className="text-muted-foreground">
+				{apiErrorMessage(error, "The request failed")}
+			</p>
+			<Button size="sm" variant="outline" disabled={retrying} onClick={onRetry}>
+				Retry
+			</Button>
 		</div>
 	);
 }
