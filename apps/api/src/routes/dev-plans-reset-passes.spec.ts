@@ -31,6 +31,9 @@ const stripeMock = vi.hoisted(() => ({
 		create: vi.fn(),
 		retrieve: vi.fn(),
 	},
+	paymentMethods: {
+		retrieve: vi.fn(),
+	},
 	refunds: {
 		list: vi.fn(),
 	},
@@ -420,11 +423,16 @@ describe("reset pass purchase", () => {
 		token = await createTestUser();
 
 		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass",
 			default_payment_method: "pm_from_subscription",
 		});
 		stripeMock.customers.retrieve.mockResolvedValue({
 			deleted: false,
 			invoice_settings: { default_payment_method: "pm_from_customer" },
+		});
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass",
+			card: { country: "US" },
 		});
 		stripeMock.paymentIntents.create.mockImplementation(
 			async (params: { amount: number; metadata: Record<string, string> }) => ({
@@ -490,6 +498,24 @@ describe("reset pass purchase", () => {
 		const res = await purchaseRequest(token);
 		expect(res.status).toBe(200);
 		expect((await getOrg()).devPlanResetPassesPro).toBe(1);
+	});
+
+	it("charges a subscription card under the subscription's duplicate customer", async () => {
+		await insertOrg();
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			default_payment_method: "pm_from_subscription",
+		});
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			card: { country: "US" },
+		});
+
+		const res = await purchaseRequest(token);
+		expect(res.status).toBe(200);
+		const params = stripeMock.paymentIntents.create.mock.calls[0][0];
+		expect(params.customer).toBe("cus_reset_pass_duplicate");
+		expect(params.payment_method).toBe("pm_from_subscription");
 	});
 
 	it("rejects purchase when no payment method is on file", async () => {
