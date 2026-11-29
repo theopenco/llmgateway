@@ -22,6 +22,7 @@ interface ResendEvent {
 	data?: {
 		email_id?: string;
 		to?: string[];
+		tags?: Record<string, string>;
 		bounce?: { type?: string; message?: string };
 	};
 }
@@ -54,19 +55,27 @@ publicGrowthResend.post("/", async (c) => {
 	const touch = await db.query.growthTouch.findFirst({
 		where: { messageId: { eq: messageId } },
 	});
-	if (!touch) {
+	// Every outreach email carries its prospect as a tag, so an email whose
+	// send was never recorded still maps back.
+	const prospectId = touch?.prospectId ?? event.data?.tags?.prospect;
+	if (!prospectId) {
 		return c.json({ received: true });
 	}
 	const prospect = await db.query.growthProspect.findFirst({
-		where: { id: { eq: touch.prospectId } },
+		where: { id: { eq: prospectId } },
 	});
 	if (!prospect) {
 		return c.json({ received: true });
 	}
 
 	if (event.type === "email.complained") {
-		const address = prospect.contactEmail ?? event.data?.to?.[0];
-		if (address) {
+		// The address the email went to, and the contact if it was edited since.
+		const addresses = new Set(
+			[...(event.data?.to ?? []), prospect.contactEmail].filter(
+				(address): address is string => !!address,
+			),
+		);
+		for (const address of addresses) {
 			await suppressEmailCategory(address, OUTREACH_EMAIL_CATEGORY, "admin");
 		}
 	}
@@ -79,8 +88,12 @@ publicGrowthResend.post("/", async (c) => {
 			? "Marked as spam by the recipient."
 			: `${event.data?.bounce?.type ?? "Bounce"}: ${event.data?.bounce?.message ?? "no reason given"}`;
 
+	// Svix retries deliver the same event again; record it once.
+	if (hard && prospect.status === next) {
+		return c.json({ received: true });
+	}
 	await db.transaction(async (tx) => {
-		if (hard && prospect.status !== next) {
+		if (hard) {
 			await tx
 				.update(tables.growthProspect)
 				.set({ status: next, nextFollowUpAt: null })

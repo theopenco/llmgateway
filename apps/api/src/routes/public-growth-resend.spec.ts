@@ -106,6 +106,45 @@ describe("Resend outreach webhook", () => {
 		expect(row?.nextFollowUpAt).not.toBeNull();
 	});
 
+	it("records a repeated delivery of the same bounce once", async () => {
+		const prospect = await prospectWithSend("email_twice", "cto@acme.io");
+		const event = {
+			type: "email.bounced",
+			data: {
+				email_id: "email_twice",
+				bounce: { type: "Permanent", message: "gone" },
+			},
+		};
+		await post(event);
+		await post(event);
+		const touches = await db.query.growthTouch.findMany({
+			where: { prospectId: { eq: prospect.id }, kind: { eq: "status" } },
+		});
+		expect(touches).toHaveLength(1);
+	});
+
+	it("matches an unrecorded send through the prospect tag", async () => {
+		const [prospect] = await db
+			.insert(tables.growthProspect)
+			.values({
+				channel: "cold_email",
+				name: "Globex",
+				contactEmail: "vp@globex.dev",
+				status: "contacted",
+			})
+			.returning();
+		await post({
+			type: "email.complained",
+			data: {
+				email_id: "email_unrecorded",
+				to: ["vp@globex.dev"],
+				tags: { prospect: prospect!.id },
+			},
+		});
+		expect((await reload(prospect!.id))?.status).toBe("unsubscribed");
+		expect(await isEmailSuppressed("vp@globex.dev", "marketing")).toBe(true);
+	});
+
 	it("unsubscribes the address on a spam complaint", async () => {
 		const prospect = await prospectWithSend("email_spam", "cto@acme.io");
 		await post({ type: "email.complained", data: { email_id: "email_spam" } });

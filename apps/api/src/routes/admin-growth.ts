@@ -44,10 +44,12 @@ import {
 	isEmailSuppressed,
 	isNotNull,
 	lte,
+	notInArray,
 	or,
 	sql,
 	tables,
 } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -1244,7 +1246,12 @@ const sendEmail = createRoute({
 			content: {
 				"application/json": {
 					schema: z.object({
-						subject: z.string().trim().min(1).max(200),
+						subject: z
+							.string()
+							.trim()
+							.min(1)
+							.max(200)
+							.regex(/^[^\r\n]*$/, "The subject must be one line"),
 						body: z.string().trim().min(1).max(10_000),
 					}),
 				},
@@ -1339,35 +1346,54 @@ adminGrowth.openapi(sendEmail, async (c) => {
 				where: { id: { eq: prospect.campaignId } },
 			})
 		: undefined;
-	const row = await db.transaction(async (tx) => {
-		// Only one of two concurrent sends for the same step advances it;
-		// Resend's idempotency key already kept the email to one copy.
-		const [updated] = await tx
-			.update(tables.growthProspect)
-			.set(sentUpdate(prospect, campaign?.sequence ?? [], now))
-			.where(
-				and(
-					eq(tables.growthProspect.id, id),
-					eq(tables.growthProspect.sequenceStep, prospect.sequenceStep),
-				),
-			)
-			.returning();
-		if (!updated) {
-			return null;
-		}
-		await tx.insert(tables.growthTouch).values({
-			prospectId: id,
-			kind: "sent",
-			step,
-			subject: body.subject,
-			body: body.body,
-			authorEmail: user?.email ?? null,
-			messageId: sent.messageId,
+	const record = async () =>
+		await db.transaction(async (tx) => {
+			// Only one of two concurrent sends for the same step advances it;
+			// Resend's idempotency key already kept the email to one copy. A
+			// bounce or unsubscribe that closed the target mid-send is kept.
+			const [updated] = await tx
+				.update(tables.growthProspect)
+				.set(sentUpdate(prospect, campaign?.sequence ?? [], now))
+				.where(
+					and(
+						eq(tables.growthProspect.id, id),
+						eq(tables.growthProspect.sequenceStep, prospect.sequenceStep),
+						notInArray(tables.growthProspect.status, [...CLOSED_STATUSES]),
+					),
+				)
+				.returning();
+			if (!updated) {
+				return null;
+			}
+			await tx.insert(tables.growthTouch).values({
+				prospectId: id,
+				kind: "sent",
+				step,
+				subject: body.subject,
+				body: body.body,
+				authorEmail: user?.email ?? null,
+				messageId: sent.messageId,
+			});
+			return updated;
 		});
-		return updated;
-	});
+	let row: Awaited<ReturnType<typeof record>>;
+	try {
+		row = await record();
+	} catch (error) {
+		// The email is out; keep its id so the send can be traced and the
+		// webhook still matches events through the prospect tag.
+		logger.error("Outreach email sent but not recorded", {
+			prospectId: id,
+			messageId: sent.messageId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		throw error;
+	}
 	if (!row) {
-		throw new HTTPException(409, { message: "This step was already sent." });
+		throw new HTTPException(409, {
+			message:
+				"This step was already sent, or the target was closed meanwhile.",
+		});
 	}
 	return c.json({
 		prospect: serializeProspect(row),

@@ -348,7 +348,7 @@ describe("admin growth routes", () => {
 			expect(fetchMock).not.toHaveBeenCalled();
 		});
 
-		it("sends through Resend with an unsubscribe link, once per step and within the daily cap", async () => {
+		it("sends through Resend with an unsubscribe link and stops at the daily cap", async () => {
 			vi.stubEnv("GROWTH_RESEND_API_KEY", "re_test");
 			vi.stubEnv("GROWTH_FROM_EMAIL", "Ismail <ismail@hello.llmgateway.dev>");
 			vi.stubEnv("GROWTH_DAILY_SEND_LIMIT", "1");
@@ -409,6 +409,47 @@ describe("admin growth routes", () => {
 			const other = await prospect("vp@globex.dev");
 			expect((await send(other.id)).status).toBe(429);
 			expect(requests).toHaveLength(1);
+		});
+
+		it("keeps the step when Resend rejects the email or sending is misconfigured", async () => {
+			vi.stubEnv("GROWTH_RESEND_API_KEY", "re_test");
+			vi.stubEnv("GROWTH_FROM_EMAIL", "Ismail <ismail@hello.llmgateway.dev>");
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(
+					async () =>
+						new Response(
+							JSON.stringify({
+								name: "validation_error",
+								message: "Domain not verified",
+							}),
+							{ status: 422, headers: { "Content-Type": "application/json" } },
+						),
+				),
+			);
+			const created = await prospect();
+			const rejected = await send(created.id);
+			expect(rejected.status).toBe(502);
+			expect(((await rejected.json()) as { message: string }).message).toMatch(
+				/Domain not verified/,
+			);
+			vi.stubEnv("GROWTH_FROM_EMAIL", "Ismail <ismail@mail.llmgateway.io>");
+			expect((await send(created.id)).status).toBe(503);
+			const detail = await json<{ prospect: Prospect; touches: unknown[] }>(
+				await call(cookie, `/growth/prospects/${created.id}`),
+			);
+			expect(detail.prospect).toMatchObject({ status: "new", sequenceStep: 0 });
+			expect(detail.touches).toHaveLength(0);
+		});
+
+		it("refuses reserved test addresses and multi-line subjects", async () => {
+			vi.stubEnv("GROWTH_RESEND_API_KEY", "");
+			const reserved = await prospect("someone@acme.example");
+			expect((await send(reserved.id)).status).toBe(400);
+			const created = await prospect("cfo@acme.io");
+			expect((await send(created.id, "hello\r\nBcc: x@evil.dev")).status).toBe(
+				400,
+			);
 		});
 
 		it("refuses unfilled variables, unsubscribed addresses and closed targets", async () => {
