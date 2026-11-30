@@ -3,7 +3,8 @@ import Link from "next/link";
 import { Button } from "@/lib/components/button";
 
 import { providers as providerDefinitions } from "@llmgateway/models";
-import { CarrierMark, getProviderIcon } from "@llmgateway/shared/components";
+import { CarrierMark } from "@llmgateway/shared/carrier-mark";
+import { getProviderIcon } from "@llmgateway/shared/components";
 
 import type { ProviderTabBranding } from "./provider-tab-branding";
 
