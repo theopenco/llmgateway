@@ -3772,37 +3772,46 @@ async function createDevPassCharge(
 	// a retry of the same purchase reaches the same Stripe request even if the
 	// default card changed meanwhile (Stripe then refuses the changed details
 	// instead of charging twice under the other key).
+	// The first request of a purchase claims its mode atomically; concurrent
+	// and later requests use the claimed one.
 	const modeKey = `devpass_charge_mode:${idempotencyKey}`;
-	const remember = async (mode: "on" | "off") => {
-		try {
-			await redisClient.set(
-				modeKey,
-				mode,
-				"EX",
-				DEVPASS_CHARGE_MODE_TTL_SECONDS,
-			);
-		} catch {
-			// Without Redis a retry decides from the current card again.
-		}
-	};
-	let remembered: string | null = null;
+	const wanted = needsCardholder ? "on" : "off";
+	let mode: string = wanted;
 	try {
-		remembered = await redisClient.get(modeKey);
+		const claimed = await redisClient.set(
+			modeKey,
+			wanted,
+			"EX",
+			DEVPASS_CHARGE_MODE_TTL_SECONDS,
+			"NX",
+		);
+		if (claimed !== "OK") {
+			mode = (await redisClient.get(modeKey)) ?? wanted;
+		}
 	} catch {
-		remembered = null;
+		// Without Redis a retry decides from the current card again.
 	}
-	if (remembered === "on" || (remembered === null && needsCardholder)) {
-		await remember("on");
+	if (mode === "on") {
 		return await create(true);
 	}
-	await remember("off");
 	try {
 		return await create(false);
 	} catch (err) {
 		if ((err as { code?: string })?.code !== "authentication_required") {
 			throw err;
 		}
-		await remember("on");
+		// Every request of this purchase gets the same answer for the
+		// off-session key, so they all move on-session together.
+		try {
+			await redisClient.set(
+				modeKey,
+				"on",
+				"EX",
+				DEVPASS_CHARGE_MODE_TTL_SECONDS,
+			);
+		} catch {
+			// The off-session key replays the same refusal on a retry anyway.
+		}
 		return await create(true);
 	}
 }
