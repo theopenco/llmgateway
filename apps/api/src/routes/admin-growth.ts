@@ -31,7 +31,6 @@ import { createRoute } from "@/utils/create-route.js";
 
 import {
 	and,
-	asc,
 	count,
 	db,
 	desc,
@@ -746,6 +745,39 @@ adminGrowth.openapi(loadPlaybook, async (c) => {
 
 // --------------------------------------------------------------- prospects
 
+// Follow-ups due first (soonest first), then the newest; the id makes the
+// order total. Created-at is negated as epoch seconds, so the whole key sorts
+// ascending and pages can resume after a row with a single comparison.
+const PROSPECT_SORT_KEY = sql`(${tables.growthProspect.nextFollowUpAt} IS NULL, coalesce(${tables.growthProspect.nextFollowUpAt}, 'infinity'::timestamp), -extract(epoch from ${tables.growthProspect.createdAt}), ${tables.growthProspect.id})`;
+
+// The sort key of a row as Postgres renders it, so no precision is lost.
+async function prospectCursor(id: string): Promise<string | null> {
+	const [row] = await db
+		.select({
+			key: sql<string>`concat_ws('|', (${tables.growthProspect.nextFollowUpAt} IS NULL)::text, coalesce(${tables.growthProspect.nextFollowUpAt}, 'infinity'::timestamp)::text, (-extract(epoch from ${tables.growthProspect.createdAt}))::text, ${tables.growthProspect.id})`,
+		})
+		.from(tables.growthProspect)
+		.where(eq(tables.growthProspect.id, id));
+	return row ? Buffer.from(row.key).toString("base64url") : null;
+}
+
+function parseProspectCursor(
+	cursor: string,
+): [boolean, string, string, string] {
+	const parts = Buffer.from(cursor, "base64url").toString("utf8").split("|");
+	const [noFollowUp, followUp, created, id] = parts;
+	if (
+		parts.length !== 4 ||
+		(noFollowUp !== "true" && noFollowUp !== "false") ||
+		!followUp ||
+		!/^-?\d+(\.\d+)?$/.test(created ?? "") ||
+		!id
+	) {
+		throw new HTTPException(400, { message: "Invalid cursor" });
+	}
+	return [noFollowUp === "true", followUp, created!, id];
+}
+
 const listProspects = createRoute({
 	method: "get",
 	path: "/growth/prospects",
@@ -756,7 +788,8 @@ const listProspects = createRoute({
 			campaignId: z.string().optional(),
 			search: z.string().optional(),
 			due: z.enum(["true", "false"]).optional(),
-			offset: z.coerce.number().int().min(0).default(0),
+			// nextCursor from the previous page.
+			cursor: z.string().optional(),
 		}),
 	},
 	responses: {
@@ -768,8 +801,8 @@ const listProspects = createRoute({
 							prospects: z.array(prospectSchema),
 							// Prospects matching every filter, across all pages.
 							total: z.number(),
-							// Pass as `offset` for the next page; null on the last one.
-							nextOffset: z.number().nullable(),
+							// Pass as `cursor` for the next page; null on the last one.
+							nextCursor: z.string().nullable(),
 							statusCounts: z.record(z.string(), z.number()),
 							dueNow: z.number(),
 						})
@@ -799,6 +832,7 @@ adminGrowth.openapi(listProspects, async (c) => {
 				)
 			: undefined,
 	);
+	const after = query.cursor ? parseProspectCursor(query.cursor) : null;
 	const filters = and(
 		scope,
 		query.status ? eq(tables.growthProspect.status, query.status) : undefined,
@@ -810,16 +844,18 @@ adminGrowth.openapi(listProspects, async (c) => {
 		db
 			.select()
 			.from(tables.growthProspect)
-			.where(filters)
-			// The id makes the order total, so pages never overlap or skip rows.
-			.orderBy(
-				asc(sql`${tables.growthProspect.nextFollowUpAt} IS NULL`),
-				asc(tables.growthProspect.nextFollowUpAt),
-				desc(tables.growthProspect.createdAt),
-				asc(tables.growthProspect.id),
+			.where(
+				and(
+					filters,
+					// Rows after the previous page's last one, by value: a row that
+					// moves between requests never shifts the others out of a page.
+					after
+						? sql`${PROSPECT_SORT_KEY} > (${after[0]}::boolean, ${after[1]}::timestamp, ${after[2]}::numeric, ${after[3]})`
+						: undefined,
+				),
 			)
-			.limit(PROSPECT_PAGE_SIZE + 1)
-			.offset(query.offset),
+			.orderBy(sql`${PROSPECT_SORT_KEY}`)
+			.limit(PROSPECT_PAGE_SIZE + 1),
 		db.select({ n: count() }).from(tables.growthProspect).where(filters),
 		db
 			.select({ status: tables.growthProspect.status, n: count() })
@@ -831,11 +867,12 @@ adminGrowth.openapi(listProspects, async (c) => {
 			.from(tables.growthProspect)
 			.where(and(scope, lte(tables.growthProspect.nextFollowUpAt, now))),
 	]);
-	const more = rows.length > PROSPECT_PAGE_SIZE;
+	const page = rows.slice(0, PROSPECT_PAGE_SIZE);
+	const last = rows.length > PROSPECT_PAGE_SIZE ? page.at(-1) : undefined;
 	return c.json({
-		prospects: rows.slice(0, PROSPECT_PAGE_SIZE).map(serializeProspect),
+		prospects: page.map(serializeProspect),
 		total: matching[0]?.n ?? 0,
-		nextOffset: more ? query.offset + PROSPECT_PAGE_SIZE : null,
+		nextCursor: last ? await prospectCursor(last.id) : null,
 		statusCounts: Object.fromEntries(counts.map((row) => [row.status, row.n])),
 		dueNow: due[0]?.n ?? 0,
 	});

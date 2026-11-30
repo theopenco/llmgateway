@@ -364,9 +364,9 @@ export function GrowthOutreachView() {
 			},
 		},
 		{
-			initialPageParam: 0,
-			pageParamName: "offset",
-			getNextPageParam: (lastPage) => lastPage?.nextOffset ?? undefined,
+			initialPageParam: "",
+			pageParamName: "cursor",
+			getNextPageParam: (lastPage) => lastPage?.nextCursor ?? undefined,
 		},
 	);
 	const campaigns = $api.useQuery("get", "/admin/growth/campaigns");

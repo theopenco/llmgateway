@@ -829,22 +829,35 @@ describe("admin growth routes", () => {
 				name: `Directory ${index}`,
 			})),
 		);
-		const first = await json<{
+		interface Page {
 			prospects: { id: string }[];
 			total: number;
-			nextOffset: number | null;
-		}>(await call(cookie, "/growth/prospects"));
-		expect(first).toMatchObject({ total: 205, nextOffset: 200 });
+			nextCursor: string | null;
+		}
+		const first = await json<Page>(await call(cookie, "/growth/prospects"));
+		expect(first.total).toBe(205);
 		expect(first.prospects).toHaveLength(200);
-		const second = await json<{
-			prospects: { id: string }[];
-			nextOffset: number | null;
-		}>(await call(cookie, "/growth/prospects?offset=200"));
-		expect(second.nextOffset).toBeNull();
+		// The first target drops to the end of the list before page two loads.
+		await db
+			.update(tables.growthProspect)
+			.set({ createdAt: new Date("2020-01-01T00:00:00Z") })
+			.where(eq(tables.growthProspect.id, first.prospects[0]!.id));
+		const second = await json<Page>(
+			await call(
+				cookie,
+				`/growth/prospects?cursor=${encodeURIComponent(first.nextCursor!)}`,
+			),
+		);
+		expect(second.nextCursor).toBeNull();
+		// Nothing was skipped; the moved target shows up again, at the end.
+		expect(second.prospects).toHaveLength(6);
 		const ids = new Set(
 			[...first.prospects, ...second.prospects].map((row) => row.id),
 		);
 		expect(ids.size).toBe(205);
+		expect((await call(cookie, "/growth/prospects?cursor=bm9wZQ")).status).toBe(
+			400,
+		);
 	});
 
 	it("skips duplicate emails per campaign, also across concurrent imports", async () => {
