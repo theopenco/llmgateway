@@ -32,6 +32,7 @@ import {
 	Wallet,
 	Zap,
 	Stamp,
+	TrendingUp,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -90,6 +91,7 @@ const navItems: NavItem[] = [
 		icon: Building2,
 		match: "prefix",
 	},
+	{ href: "/growth", label: "Growth", icon: TrendingUp, match: "prefix" },
 	{ href: "/crm", label: "Enterprise CRM", icon: Handshake, match: "prefix" },
 	{ href: "/devpass", label: "DevPass", icon: Sparkles, match: "prefix" },
 	{
