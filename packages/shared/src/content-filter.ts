@@ -142,6 +142,11 @@ export const contentFilterSettingsSchema = z.object({
 	// Enterprise orgs are excluded unless this is also on: their agreements
 	// promise metadata-only logging.
 	preserveFlaggedPayloadsEnterprise: z.boolean().default(false),
+	// Groups whose flagged requests are preserved; zero data retention narrows
+	// them to `csam`.
+	preserveFlaggedGroups: z
+		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+		.default(["csam", "sexual"]),
 });
 
 export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;

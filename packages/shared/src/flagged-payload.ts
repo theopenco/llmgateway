@@ -1,14 +1,5 @@
 import type { ContentFilterBlockGroup } from "./content-filter.js";
 
-/**
- * Content filter groups whose flagged requests keep their raw payload in
- * `content_filter_flagged_payload` for trust & safety review and NCMEC reports.
- */
-export const FLAGGED_PAYLOAD_GROUPS = [
-	"csam",
-	"sexual",
-] as const satisfies readonly ContentFilterBlockGroup[];
-
 /** Groups still preserved while a zero-data-retention policy is active. */
 export const FLAGGED_PAYLOAD_ZDR_GROUPS = [
 	"csam",

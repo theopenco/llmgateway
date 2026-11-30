@@ -109,6 +109,7 @@ describe("admin content filter settings", () => {
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
+			preserveFlaggedGroups: ["csam", "sexual"],
 		});
 	});
 

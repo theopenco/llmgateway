@@ -57,8 +57,9 @@ export interface TieredContentFilterPlan {
 	blockGroups: ContentFilterBlockGroup[] | null;
 	/** `sexual/minors` score that matches `csam` at every level. */
 	csamScoreThreshold: number;
-	/** Whether a `csam` or `sexual` flag keeps an encrypted copy of the payload. */
+	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
 	preserveFlaggedPayloads: boolean;
+	preserveFlaggedGroups: ContentFilterBlockGroup[];
 }
 
 export interface TieredContentFilterEvaluation {
@@ -220,6 +221,9 @@ export async function resolveTieredContentFilterPlan(
 				DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedPayloads) &&
 			(organization.plan !== "enterprise" ||
 				settings.preserveFlaggedPayloadsEnterprise === true),
+		preserveFlaggedGroups: settings.preserveFlaggedGroups ?? [
+			...DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedGroups,
+		],
 	};
 }
 

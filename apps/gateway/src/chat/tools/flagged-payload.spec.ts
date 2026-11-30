@@ -30,6 +30,7 @@ const plan: TieredContentFilterPlan = {
 	blockGroups: ["csam", "sexual"],
 	csamScoreThreshold: 0.01,
 	preserveFlaggedPayloads: true,
+	preserveFlaggedGroups: ["csam", "sexual"],
 };
 
 function evaluation(
@@ -66,7 +67,10 @@ describe("getPreservedFlaggedGroups", () => {
 		).toEqual(["csam", "sexual"]);
 		expect(
 			getPreservedFlaggedGroups(
-				{ preserveFlaggedPayloads: true },
+				{
+					preserveFlaggedPayloads: true,
+					preserveFlaggedGroups: ["csam", "sexual"],
+				},
 				evaluation({ action: "logged", matchedGroups: ["sexual"] }),
 				false,
 			),
@@ -90,9 +94,33 @@ describe("getPreservedFlaggedGroups", () => {
 		).toEqual([]);
 		expect(
 			getPreservedFlaggedGroups(
-				{ preserveFlaggedPayloads: false },
+				{
+					preserveFlaggedPayloads: false,
+					preserveFlaggedGroups: ["csam", "sexual"],
+				},
 				evaluation(),
 				false,
+			),
+		).toEqual([]);
+	});
+
+	test("keeps the configured groups, such as cyber abuse", () => {
+		const cyberToo = {
+			...plan,
+			preserveFlaggedGroups: ["csam" as const, "cyber" as const],
+		};
+		expect(
+			getPreservedFlaggedGroups(
+				cyberToo,
+				evaluation({ matchedGroups: ["sexual", "cyber"] }),
+				false,
+			),
+		).toEqual(["cyber"]);
+		expect(
+			getPreservedFlaggedGroups(
+				cyberToo,
+				evaluation({ matchedGroups: ["cyber"] }),
+				true,
 			),
 		).toEqual([]);
 	});

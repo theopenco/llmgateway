@@ -495,8 +495,9 @@ export default function TermsPage() {
 				per-tool insights. Request payloads and responses are not retained on
 				DevPass, except for stateful Responses API requests, which are stored
 				for up to 30 days so response chaining works, and requests our content
-				filter flags for child sexual exploitation or sexual content, which may
-				be preserved as described in Section&nbsp;6 of the Base Terms.
+				filter flags for abuse, such as child sexual exploitation, sexual
+				content, or cyber abuse, which may be preserved as described in
+				Section&nbsp;6 of the Base Terms.
 			</p>
 			<hr />
 			<h2>6. Contact</h2>

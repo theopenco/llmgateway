@@ -6566,6 +6566,7 @@ const contentFilterSettingsResponseSchema = z
 		csamScoreThreshold: z.number(),
 		preserveFlaggedPayloads: z.boolean(),
 		preserveFlaggedPayloadsEnterprise: z.boolean(),
+		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		providers: z.array(
 			z.object({
 				id: z.string(),
@@ -6606,6 +6607,9 @@ const updateContentFilterSettingsRoute = createRoute({
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
+						preserveFlaggedGroups: z
+							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+							.optional(),
 					}),
 				},
 			},
@@ -6640,6 +6644,7 @@ admin.openapi(getContentFilterSettingsRoute, async (c) => {
 		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
 		preserveFlaggedPayloadsEnterprise:
 			settings.preserveFlaggedPayloadsEnterprise,
+		preserveFlaggedGroups: settings.preserveFlaggedGroups,
 		providers: listContentFilterProviders(settings),
 	});
 });
@@ -6655,6 +6660,8 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,
+		preserveFlaggedGroups:
+			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
 	});
 	return c.json({
 		enabled: settings.enabled,
@@ -6673,6 +6680,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
 		preserveFlaggedPayloadsEnterprise:
 			settings.preserveFlaggedPayloadsEnterprise,
+		preserveFlaggedGroups: settings.preserveFlaggedGroups,
 		providers: listContentFilterProviders(settings),
 	});
 });

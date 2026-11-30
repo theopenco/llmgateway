@@ -114,10 +114,11 @@ export default function PrivacyPage() {
 			</p>
 			<p>
 				<strong>Exception — flagged content.</strong> As described in the Base
-				Policy, requests our content filter flags for child sexual exploitation
-				or sexual content may be kept as an encrypted copy, readable only by
-				authorized staff with full administrative access, for up to 90 days, or
-				one year after a report to NCMEC.
+				Policy, requests our content filter flags for abuse, such as child
+				sexual exploitation, sexual content, or cyber abuse, may be kept as an
+				encrypted copy, readable only by authorized staff with full
+				administrative access, generally for 90 days, or one year after a report
+				to NCMEC.
 			</p>
 			<h3>c. Cookies and Local Storage</h3>
 			<p>

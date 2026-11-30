@@ -114,6 +114,7 @@ describe("resolveTieredContentFilterPlan", () => {
 			blockGroups: null,
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
+			preserveFlaggedGroups: ["csam", "sexual"],
 		});
 	});
 
@@ -502,6 +503,7 @@ describe("buildGatewayContentFilterEvaluation", () => {
 		blockGroups: null,
 		csamScoreThreshold: 0.01,
 		preserveFlaggedPayloads: true,
+		preserveFlaggedGroups: ["csam" as const, "sexual" as const],
 	};
 	const violation = {
 		violation: true,

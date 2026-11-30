@@ -5,7 +5,6 @@ import { trackPendingWork } from "@/lib/pending-work.js";
 import { db, shortid, tables } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
-	FLAGGED_PAYLOAD_GROUPS,
 	FLAGGED_PAYLOAD_ZDR_GROUPS,
 	getFlaggedPayloadExpiry,
 	MAX_FLAGGED_PAYLOAD_BYTES,
@@ -131,13 +130,16 @@ const MAX_URL_LENGTH = 2048;
 const PAYLOAD_ENVELOPE_BYTES = 256;
 
 /**
- * Groups of a deciding verdict whose payload is preserved: `csam` and `sexual`
- * matches, or only `csam` under zero data retention, where adult content is no
+ * Groups of a deciding verdict whose payload is preserved: the configured
+ * groups, narrowed to `csam` under zero data retention, the only
  * legal-preservation case. Blocked or not; the plan already excludes
  * Enterprise organizations.
  */
 export function getPreservedFlaggedGroups(
-	plan: Pick<TieredContentFilterPlan, "preserveFlaggedPayloads">,
+	plan: Pick<
+		TieredContentFilterPlan,
+		"preserveFlaggedPayloads" | "preserveFlaggedGroups"
+	>,
 	evaluation: Pick<
 		GatewayContentFilterEvaluation,
 		"violation" | "matchedGroups"
@@ -148,8 +150,12 @@ export function getPreservedFlaggedGroups(
 		return [];
 	}
 	const preserved: readonly ContentFilterBlockGroup[] = zeroDataRetention
-		? FLAGGED_PAYLOAD_ZDR_GROUPS
-		: FLAGGED_PAYLOAD_GROUPS;
+		? plan.preserveFlaggedGroups.filter((group) =>
+				(
+					FLAGGED_PAYLOAD_ZDR_GROUPS as readonly ContentFilterBlockGroup[]
+				).includes(group),
+			)
+		: plan.preserveFlaggedGroups;
 	return (evaluation.matchedGroups ?? []).filter((group) =>
 		preserved.includes(group),
 	);

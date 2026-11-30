@@ -53,10 +53,11 @@ const privacyCards: SummaryCard[] = [
 				Enterprise organizations can optionally turn on full request retention
 				under{" "}
 				<span className="text-foreground font-medium">Settings → Policies</span>
-				. Requests our content filter flags for child safety or sexual content
-				are kept encrypted for up to 90 days, or one year after a report to
-				NCMEC, except on Enterprise unless your agreement allows it. Apparent
-				child sexual abuse material is reported to NCMEC.
+				. Requests our content filter flags for abuse, such as child safety,
+				sexual content or cyber abuse, are kept encrypted, generally for 90
+				days, or one year after a report to NCMEC, except on Enterprise unless
+				your agreement allows it. Apparent child sexual abuse material is
+				reported to NCMEC.
 			</>
 		),
 	},
