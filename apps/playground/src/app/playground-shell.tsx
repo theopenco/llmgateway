@@ -100,8 +100,8 @@ export async function renderPlaygroundShell({
 
 	// /orgs, the chat-plan status, and the orgId-scoped projects list are
 	// mutually independent (the projects fetch only happens with an orgId, the
-	// plan check only without one), so resolve them in one round trip. Only the
-	// chat-org fetch below must stay sequenced after the plan-redirect check.
+	// plan check only without one), so resolve them in one round trip, next to
+	// the chat-org fetch already in flight.
 	const [initialOrganizationsData, chatPlanStatusData, eagerProjectsData] =
 		await Promise.all([
 			fetchServerData("GET", "/orgs"),

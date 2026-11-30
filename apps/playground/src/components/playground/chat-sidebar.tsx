@@ -452,8 +452,13 @@ export const ChatSidebar = function ChatSidebar({
 	const resolvedOrgId = selectedOrganization?.id ?? organization?.id;
 
 	// Use real chat data from API, scoped to the resolved organization context.
-	const { data: chatsData, isLoading: isChatsLoading } =
-		useChats(resolvedOrgId);
+	// Waiting for that context keeps members to one scoped request and spares
+	// signed-out visitors a request that can only return 401. A member whose
+	// org context could not be resolved still gets their unscoped history.
+	const { data: chatsData, isLoading: isChatsLoading } = useChats(
+		resolvedOrgId,
+		{ enabled: !!resolvedOrgId || (!isOrgLoading && !!user) },
+	);
 	const deleteChat = useDeleteChat();
 	const updateChat = useUpdateChat();
 
