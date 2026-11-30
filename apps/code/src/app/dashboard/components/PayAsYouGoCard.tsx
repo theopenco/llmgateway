@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
+import { loadStripeInstance } from "@/lib/stripe";
 
 import {
 	AUTO_TOP_UP_DEFAULT_AMOUNT,
@@ -45,12 +46,14 @@ export default function PayAsYouGoCard({
 }: PayAsYouGoCardProps) {
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const { posthogKey } = useAppConfig();
+	const { posthogKey, stripePublishableKey } = useAppConfig();
 	const posthog = usePostHog();
 
 	const [selectedAmount, setSelectedAmount] = useState<number>(25);
 	const [customAmount, setCustomAmount] = useState<string>("");
 	const [autoReloadOpen, setAutoReloadOpen] = useState(false);
+	// The bank's authentication challenge is open for the current top-up.
+	const [authenticating, setAuthenticating] = useState(false);
 	const [reloadThreshold, setReloadThreshold] = useState<string>(
 		autoTopUpThreshold ?? String(AUTO_TOP_UP_DEFAULT_THRESHOLD),
 	);
@@ -115,10 +118,53 @@ export default function PayAsYouGoCard({
 		if (!amountValid) {
 			return;
 		}
+		// Start loading Stripe.js now so it is ready if the bank asks the
+		// cardholder to authenticate (3DS, India-issued cards).
+		const stripePromise = loadStripeInstance(stripePublishableKey);
 		try {
 			const result = await topUpMutation.mutateAsync({
 				body: { amount, purchaseId: purchaseIdRef.current },
 			});
+			if (result.status === "requires_action") {
+				setAuthenticating(true);
+				try {
+					const stripe = await stripePromise;
+					if (!stripe) {
+						throw new Error(
+							"Stripe is not ready. Please refresh and try again.",
+						);
+					}
+					const confirmation = await stripe.confirmCardPayment(
+						result.clientSecret,
+					);
+					// A retried challenge can report an error for an intent that
+					// already went through; that purchase is paid.
+					if (
+						confirmation.error &&
+						confirmation.error.payment_intent?.status !== "succeeded"
+					) {
+						// Only an intent Stripe reports back as unpaid is a definite
+						// failure, so the next click starts a new attempt. Without one
+						// (a dropped connection) the outcome is unknown, and a retry
+						// with the same attempt reports what happened.
+						const failed = ["requires_payment_method", "canceled"].includes(
+							confirmation.error.payment_intent?.status ?? "",
+						);
+						if (failed) {
+							rotatePurchaseId();
+						}
+						toast.error("Top-up failed", {
+							description: failed
+								? (confirmation.error.message ??
+									"Your bank did not confirm the payment. Try again.")
+								: "We couldn't confirm the payment. Retry; a retry will not charge you twice.",
+						});
+						return;
+					}
+				} finally {
+					setAuthenticating(false);
+				}
+			}
 			// The charge is confirmed, so the next click is a new attempt.
 			// Rotate before the client-side follow-ups so a hiccup in them
 			// can't leave a spent key behind.
@@ -342,10 +388,12 @@ export default function PayAsYouGoCard({
 								<Button
 									size="sm"
 									onClick={handleTopUp}
-									disabled={!amountValid || topUpMutation.isPending}
+									disabled={
+										!amountValid || topUpMutation.isPending || authenticating
+									}
 									data-testid="payg-topup"
 								>
-									{topUpMutation.isPending ? (
+									{topUpMutation.isPending || authenticating ? (
 										<Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
 									) : null}
 									{amountValid

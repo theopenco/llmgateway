@@ -18,7 +18,9 @@ import {
 	AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
+import { loadStripeInstance } from "@/lib/stripe";
 
 import {
 	DEV_PLAN_RESET_PASS_PURCHASE_MAX_CYCLE_USAGE,
@@ -154,6 +156,9 @@ export default function ResetPassCard({
 }: ResetPassCardProps) {
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const { stripePublishableKey } = useAppConfig();
+	// The bank's authentication challenge is open for the current purchase.
+	const [authenticating, setAuthenticating] = useState(false);
 	const [stampOverlay, setStampOverlay] = useState<
 		{ kind: "redeemed" } | { kind: "purchased"; amount: number } | null
 	>(null);
@@ -218,7 +223,49 @@ export default function ResetPassCard({
 		"post",
 		"/dev-plans/reset-pass/purchase",
 		{
-			onSuccess: async (data) => {
+			onSuccess: async (data, variables) => {
+				if (data.status === "requires_action") {
+					// The bank wants the cardholder to authenticate (3DS, India-issued
+					// cards). Once confirmed, the same purchase id collects the pass.
+					setAuthenticating(true);
+					try {
+						const stripe = await loadStripeInstance(stripePublishableKey);
+						if (!stripe) {
+							toast.error("Stripe is not ready. Please refresh and try again.");
+							return;
+						}
+						const confirmation = await stripe.confirmCardPayment(
+							data.clientSecret,
+						);
+						// A retried challenge can report an error for an intent that
+						// already went through; that purchase is paid.
+						if (
+							confirmation.error &&
+							confirmation.error.payment_intent?.status !== "succeeded"
+						) {
+							// Only an intent Stripe reports back as unpaid is a definite
+							// failure. Without one (a dropped connection) the purchase
+							// stays pending, so a retry reports what happened.
+							const failed = ["requires_payment_method", "canceled"].includes(
+								confirmation.error.payment_intent?.status ?? "",
+							);
+							if (failed) {
+								rememberPendingPurchase(null);
+							}
+							toast.error(
+								failed
+									? (confirmation.error.message ??
+											"Your bank did not confirm the payment. Try again.")
+									: "We couldn't confirm the payment. Retry your last purchase; you won't be charged twice.",
+							);
+							return;
+						}
+					} finally {
+						setAuthenticating(false);
+					}
+					purchaseMutation.mutate(variables);
+					return;
+				}
 				rememberPendingPurchase(null);
 				setStampOverlay({ kind: "purchased", amount: data.amount });
 				setTimeout(() => setStampOverlay(null), 2200);
@@ -422,9 +469,9 @@ export default function ResetPassCard({
 									<Button
 										size="sm"
 										variant={available === 0 ? "default" : "outline"}
-										disabled={purchaseMutation.isPending}
+										disabled={purchaseMutation.isPending || authenticating}
 									>
-										{purchaseMutation.isPending ? (
+										{purchaseMutation.isPending || authenticating ? (
 											<Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
 										) : null}
 										{pendingPurchaseId

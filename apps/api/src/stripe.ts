@@ -4,6 +4,10 @@ import { HTTPException } from "hono/http-exception";
 import Stripe from "stripe";
 import { z } from "zod";
 
+import {
+	DEVPASS_CHARGE_MODE,
+	releaseDevPassTopUpGate,
+} from "@/lib/devpass-charge.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
@@ -3411,6 +3415,34 @@ export async function handlePaymentIntentFailed(
 			paymentIntentId: paymentIntent.id,
 		});
 		return;
+	}
+
+	// A DevPass purchase whose off-session attempt needs the cardholder goes
+	// on-session right away (createDevPassCharge in routes/dev-plans.ts), so
+	// this attempt is no failed payment: no dunning, no failure count.
+	if (
+		metadata?.chargeMode === DEVPASS_CHARGE_MODE.offSession &&
+		paymentIntent.last_payment_error?.code === "authentication_required"
+	) {
+		logger.info("DevPass off-session attempt needs authentication", {
+			paymentIntentId: paymentIntent.id,
+		});
+		return;
+	}
+
+	// The cardholder failed the bank's challenge on a DevPass top-up: free the
+	// velocity reservation the attempt held, so the next try is not refused.
+	if (
+		metadata?.chargeMode === DEVPASS_CHARGE_MODE.onSession &&
+		metadata.organizationId &&
+		metadata.purchaseId &&
+		metadata.baseAmount
+	) {
+		await releaseDevPassTopUpGate(
+			metadata.organizationId,
+			metadata.purchaseId,
+			Number(metadata.baseAmount),
+		);
 	}
 
 	const result = await resolveOrganizationFromStripeEvent({
