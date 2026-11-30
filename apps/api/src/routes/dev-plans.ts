@@ -3808,35 +3808,109 @@ async function resolveDevPassChargeTarget(
 	return target;
 }
 
-// Finds the PaymentIntent a Reset Pass purchase attempt created, if any.
-// Listing is strongly consistent (unlike search); every page is read so an
-// old attempt is still found.
+// Finds the PaymentIntent a Reset Pass purchase attempt created under any of
+// the given customers, if any. Listing is strongly consistent (unlike search);
+// every page is read so an old attempt is still found.
 async function findResetPassPaymentIntent(
-	stripeCustomerId: string,
+	customerIds: string[],
 	organizationId: string,
 	purchaseId: string,
 ): Promise<Stripe.PaymentIntent | null> {
-	let startingAfter: string | undefined;
-	for (;;) {
-		const page = await getStripe().paymentIntents.list({
-			customer: stripeCustomerId,
-			limit: 100,
-			...(startingAfter && { starting_after: startingAfter }),
-		});
-		const match = page.data.find(
-			(intent) =>
-				intent.metadata?.kind === "dev_plan_reset_pass" &&
-				intent.metadata.organizationId === organizationId &&
-				intent.metadata.purchaseId === purchaseId,
+	for (const customerId of new Set(customerIds)) {
+		let startingAfter: string | undefined;
+		for (;;) {
+			const page = await getStripe().paymentIntents.list({
+				customer: customerId,
+				limit: 100,
+				...(startingAfter && { starting_after: startingAfter }),
+			});
+			const match = page.data.find(
+				(intent) =>
+					intent.metadata?.kind === "dev_plan_reset_pass" &&
+					intent.metadata.organizationId === organizationId &&
+					intent.metadata.purchaseId === purchaseId,
+			);
+			if (match) {
+				return match;
+			}
+			const last = page.data.at(-1);
+			if (!page.has_more || !last) {
+				break;
+			}
+			startingAfter = last.id;
+		}
+	}
+	return null;
+}
+
+// The customers a Reset Pass can be charged under (resolveDevPassChargeTarget):
+// the org's own and the one its DevPass subscription renews against.
+async function resetPassCustomerIds(personalOrg: {
+	id: string;
+	stripeCustomerId: string | null;
+	devPlanStripeSubscriptionId: string | null;
+}): Promise<string[]> {
+	const customerIds = personalOrg.stripeCustomerId
+		? [personalOrg.stripeCustomerId]
+		: [];
+	if (personalOrg.devPlanStripeSubscriptionId) {
+		try {
+			const subscription = await getStripe().subscriptions.retrieve(
+				personalOrg.devPlanStripeSubscriptionId,
+			);
+			const subscriptionCustomerId = getStripeId(subscription.customer);
+			if (subscriptionCustomerId) {
+				customerIds.push(subscriptionCustomerId);
+			}
+		} catch (err) {
+			// The charge then falls back to the org customer too; an attempt
+			// left on another customer fails Stripe's key check instead.
+			logger.warn("Could not read subscription customer for Reset Pass", {
+				organizationId: personalOrg.id,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+	}
+	return [...new Set(customerIds)];
+}
+
+// Stripe forgets idempotency keys after 24 hours. An attempt older than this
+// that left no PaymentIntent is never re-sent: Stripe could still reconcile
+// the original, and a request with the expired key would charge again.
+const RESET_PASS_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
+const RESET_PASS_ATTEMPT_TTL_SECONDS = 30 * 24 * 60 * 60;
+const RESET_PASS_ATTEMPT_EXPIRED_MESSAGE =
+	"This purchase attempt is more than a day old and no charge was found for it, so it can't be retried safely. Start a new purchase; if you were charged for this one, contact support.";
+
+function resetPassAttemptKey(organizationId: string, purchaseId: string) {
+	return `dev-plan-reset-pass:attempt:${organizationId}:${purchaseId}`;
+}
+
+// When the server first saw a purchase attempt.
+async function resetPassAttemptStartedAt(
+	organizationId: string,
+	purchaseId: string,
+): Promise<number> {
+	const now = Date.now();
+	const key = resetPassAttemptKey(organizationId, purchaseId);
+	try {
+		await redisClient.set(
+			key,
+			String(now),
+			"EX",
+			RESET_PASS_ATTEMPT_TTL_SECONDS,
+			"NX",
 		);
-		if (match) {
-			return match;
-		}
-		const last = page.data.at(-1);
-		if (!page.has_more || !last) {
-			return null;
-		}
-		startingAfter = last.id;
+		const startedAt = Number(await redisClient.get(key));
+		return Number.isFinite(startedAt) && startedAt > 0 ? startedAt : now;
+	} catch (err) {
+		// Without Redis the attempt counts as new; Stripe's own key window
+		// still covers retries within 24 hours.
+		logger.warn("Could not read Reset Pass attempt start", {
+			organizationId,
+			error: err instanceof Error ? err.message : String(err),
+		});
+		return now;
 	}
 }
 
@@ -3844,6 +3918,7 @@ async function chargeResetPass(
 	personalOrg: NonNullable<Awaited<ReturnType<typeof findPersonalOrg>>>,
 	user: { id: string; email: string },
 	purchaseId: string,
+	lookupCustomerIds: string[],
 ): Promise<Stripe.PaymentIntent> {
 	if (personalOrg.devPlan === "none") {
 		throw new HTTPException(400, {
@@ -3934,7 +4009,7 @@ async function chargeResetPass(
 			throw err;
 		}
 		const original = await findResetPassPaymentIntent(
-			stripeCustomerId,
+			[customerId, stripeCustomerId, ...lookupCustomerIds],
 			personalOrg.id,
 			purchaseId,
 		);
@@ -4017,14 +4092,32 @@ devPlans.openapi(purchaseResetPass, async (c) => {
 	// A retry of an attempt that already reached Stripe reports that attempt's
 	// outcome, even if the plan or usage changed since; the gates and charge
 	// parameters in chargeResetPass apply only to a new charge.
-	const paymentIntent =
-		(personalOrg.stripeCustomerId
-			? await findResetPassPaymentIntent(
-					personalOrg.stripeCustomerId,
-					personalOrg.id,
-					purchaseId,
-				)
-			: null) ?? (await chargeResetPass(personalOrg, user, purchaseId));
+	const lookupCustomerIds = await resetPassCustomerIds(personalOrg);
+	let paymentIntent = await findResetPassPaymentIntent(
+		lookupCustomerIds,
+		personalOrg.id,
+		purchaseId,
+	);
+	if (!paymentIntent) {
+		const startedAt = await resetPassAttemptStartedAt(
+			personalOrg.id,
+			purchaseId,
+		);
+		if (Date.now() - startedAt >= RESET_PASS_RETRY_WINDOW_MS) {
+			logger.warn("Refused to retry an expired Reset Pass attempt", {
+				organizationId: personalOrg.id,
+			});
+			throw new HTTPException(409, {
+				message: RESET_PASS_ATTEMPT_EXPIRED_MESSAGE,
+			});
+		}
+		paymentIntent = await chargeResetPass(
+			personalOrg,
+			user,
+			purchaseId,
+			lookupCustomerIds,
+		);
+	}
 
 	if (paymentIntent.status === "processing") {
 		throw new HTTPException(409, {

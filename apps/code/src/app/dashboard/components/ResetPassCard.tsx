@@ -41,20 +41,42 @@ interface ResetPassCardProps {
 
 const PENDING_PURCHASE_STORAGE_KEY = "llmgateway-reset-pass-pending-purchase";
 
+// The server refuses to retry an attempt older than this (Stripe forgets
+// idempotency keys after 24 hours); past it, a refusal ends the attempt.
+const PENDING_PURCHASE_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
+
+interface PendingPurchase {
+	id: string;
+	startedAt: number;
+}
+
 // Storage access throws when the browser blocks site data; the pending
-// attempt then lives only as long as the page.
-function readPendingPurchase(key: string): string | null {
+// attempt then lives only as long as the page. An unreadable entry counts
+// as no attempt.
+function readPendingPurchase(key: string): PendingPurchase | null {
 	try {
-		return window.localStorage.getItem(key);
+		const raw = window.localStorage.getItem(key);
+		const parsed: unknown = raw ? JSON.parse(raw) : null;
+		if (
+			typeof parsed === "object" &&
+			parsed !== null &&
+			"id" in parsed &&
+			typeof parsed.id === "string" &&
+			"startedAt" in parsed &&
+			typeof parsed.startedAt === "number"
+		) {
+			return { id: parsed.id, startedAt: parsed.startedAt };
+		}
+		return null;
 	} catch {
 		return null;
 	}
 }
 
-function writePendingPurchase(key: string, id: string | null) {
+function writePendingPurchase(key: string, pending: PendingPurchase | null) {
 	try {
-		if (id) {
-			window.localStorage.setItem(key, id);
+		if (pending) {
+			window.localStorage.setItem(key, JSON.stringify(pending));
 		} else {
 			window.localStorage.removeItem(key);
 		}
@@ -137,12 +159,12 @@ export default function ResetPassCard({
 	>(null);
 	// A purchase attempt whose outcome is not known yet. It is kept (across
 	// reloads too) until the server reports success or a definite "not
-	// charged" (402); retrying with it makes the server report the original
-	// charge instead of creating another.
+	// charged" (402), or refuses an expired attempt; retrying with it makes
+	// the server report the original charge instead of creating another.
 	const pendingPurchaseKey = `${PENDING_PURCHASE_STORAGE_KEY}:${organizationId ?? "personal"}`;
-	const [pendingPurchaseId, setPendingPurchaseId] = useState<string | null>(
-		null,
-	);
+	const [pendingPurchase, setPendingPurchase] =
+		useState<PendingPurchase | null>(null);
+	const pendingPurchaseId = pendingPurchase?.id ?? null;
 	const reduceMotion = useReducedMotion();
 
 	const available = includedRemaining + purchased;
@@ -169,12 +191,12 @@ export default function ResetPassCard({
 		});
 
 	useEffect(() => {
-		setPendingPurchaseId(readPendingPurchase(pendingPurchaseKey));
+		setPendingPurchase(readPendingPurchase(pendingPurchaseKey));
 	}, [pendingPurchaseKey]);
 
-	const rememberPendingPurchase = (id: string | null) => {
-		setPendingPurchaseId(id);
-		writePendingPurchase(pendingPurchaseKey, id);
+	const rememberPendingPurchase = (pending: PendingPurchase | null) => {
+		setPendingPurchase(pending);
+		writePendingPurchase(pendingPurchaseKey, pending);
 	};
 
 	const redeemMutation = api.useMutation(
@@ -203,7 +225,13 @@ export default function ResetPassCard({
 				await invalidateStatus();
 			},
 			onError: (error) => {
-				if ((error as { status?: number })?.status === 402) {
+				const status = (error as { status?: number })?.status;
+				const pending = readPendingPurchase(pendingPurchaseKey);
+				const expired =
+					status === 409 &&
+					pending !== null &&
+					Date.now() - pending.startedAt >= PENDING_PURCHASE_RETRY_WINDOW_MS;
+				if (status === 402 || expired) {
 					rememberPendingPurchase(null);
 				}
 				toast.error(
@@ -427,10 +455,14 @@ export default function ResetPassCard({
 										<AlertDialogCancel>Not now</AlertDialogCancel>
 										<AlertDialogAction
 											onClick={() => {
-												const purchaseId =
-													pendingPurchaseId ?? crypto.randomUUID();
-												rememberPendingPurchase(purchaseId);
-												purchaseMutation.mutate({ body: { purchaseId } });
+												const pending = pendingPurchase ?? {
+													id: crypto.randomUUID(),
+													startedAt: Date.now(),
+												};
+												rememberPendingPurchase(pending);
+												purchaseMutation.mutate({
+													body: { purchaseId: pending.id },
+												});
 											}}
 										>
 											Charge ${price}

@@ -218,8 +218,9 @@ function assertCustomRuleSupported(
 	}
 	if (config.type === "blocked_terms" && config.matchType === "regex") {
 		const flags = config.caseSensitive ? "g" : "gi";
+		// Blank terms never match, as in the engine and assertRegexPatternsSafe.
 		const invalidTerm = config.terms.find(
-			(term) => compileUserRegex(term, flags) === null,
+			(term) => term.trim() && compileUserRegex(term, flags) === null,
 		);
 		if (invalidTerm !== undefined) {
 			throw new HTTPException(400, {

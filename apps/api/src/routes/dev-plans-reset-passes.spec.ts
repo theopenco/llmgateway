@@ -8,6 +8,7 @@ import {
 } from "@/stripe.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
 import {
 	DEV_PLAN_INCLUDED_RESET_PASSES,
@@ -72,6 +73,7 @@ const attemptMetadata = {
 // a partially-used week (e.g. $5) is always strictly below the limit.
 const WEEK_AGO_MS = 8 * 24 * 60 * 60 * 1000;
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 interface OrgOverrides {
 	devPlan?: "none" | "lite" | "pro" | "max";
@@ -142,6 +144,10 @@ function purchaseRequest(
 		},
 		body: JSON.stringify({ purchaseId }),
 	});
+}
+
+function attemptKey(purchaseId: string) {
+	return `dev-plan-reset-pass:attempt:${ORG_ID}:${purchaseId}`;
 }
 
 function paymentIntentFixture(
@@ -451,6 +457,10 @@ describe("reset pass purchase", () => {
 			}),
 		);
 		stripeMock.paymentIntents.list.mockResolvedValue({ data: [] });
+		const attemptKeys = await redisClient.keys(attemptKey("*"));
+		if (attemptKeys.length) {
+			await redisClient.del(...attemptKeys);
+		}
 	});
 
 	afterEach(async () => {
@@ -854,6 +864,100 @@ describe("reset pass purchase", () => {
 		expect(res.status).toBe(409);
 		expect((await res.json()).message).toContain("couldn't confirm");
 		expect((await getOrg()).devPlanResetPassesPro).toBe(0);
+	});
+
+	it("finds a retried charge under the subscription's duplicate customer", async () => {
+		await insertOrg();
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			default_payment_method: "pm_from_subscription",
+		});
+		stripeMock.paymentIntents.list.mockImplementation(
+			async ({ customer }: { customer: string }) => ({
+				data:
+					customer === "cus_reset_pass_duplicate"
+						? [paymentIntentFixture({ id: "pi_on_duplicate" })]
+						: [],
+			}),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		expect(stripeMock.paymentIntents.list).toHaveBeenCalledWith(
+			expect.objectContaining({ customer: "cus_reset_pass_duplicate" }),
+		);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+		const txs = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txs).toHaveLength(1);
+		expect(txs[0].stripePaymentIntentId).toBe("pi_on_duplicate");
+	});
+
+	it("recovers a cached Stripe 500 under the duplicate customer", async () => {
+		await insertOrg();
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			default_payment_method: "pm_from_subscription",
+		});
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			card: { country: "US" },
+		});
+		stripeMock.paymentIntents.create.mockRejectedValueOnce(
+			Object.assign(new Error("An unknown error occurred"), {
+				type: "StripeAPIError",
+				statusCode: 500,
+			}),
+		);
+		// Stripe created the intent behind the 500; it is listed only once the
+		// charge was attempted.
+		stripeMock.paymentIntents.list.mockImplementation(
+			async ({ customer }: { customer: string }) => ({
+				data:
+					customer === "cus_reset_pass_duplicate" &&
+					stripeMock.paymentIntents.create.mock.calls.length > 0
+						? [paymentIntentFixture({ id: "pi_duplicate_behind_500" })]
+						: [],
+			}),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		expect(stripeMock.paymentIntents.create.mock.calls[0][0].customer).toBe(
+			"cus_reset_pass_duplicate",
+		);
+		expect((await getOrg()).devPlanResetPassesPro).toBe(1);
+	});
+
+	it("refuses to retry an attempt older than Stripe's key window", async () => {
+		await insertOrg();
+		await redisClient.set(
+			attemptKey(PURCHASE_ID),
+			String(Date.now() - ONE_DAY_MS),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("more than a day old");
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+		expect((await getOrg()).devPlanResetPassesPro).toBe(0);
+	});
+
+	it("still reports the charge of an attempt older than the key window", async () => {
+		await insertOrg();
+		await redisClient.set(
+			attemptKey(PURCHASE_ID),
+			String(Date.now() - ONE_DAY_MS),
+		);
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [paymentIntentFixture({ id: "pi_old_attempt" })],
+		});
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+		expect((await getOrg()).devPlanResetPassesPro).toBe(1);
 	});
 
 	it("keeps the outcome unknown when Stripe is unreachable", async () => {

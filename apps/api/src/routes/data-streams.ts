@@ -24,6 +24,7 @@ import {
 	tables,
 	type InferSelectModel,
 } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
@@ -484,7 +485,12 @@ dataStreams.openapi(testStreamRoute, async (c) => {
 			existing.id,
 			existing.organizationId,
 		);
-	} catch {
+	} catch (error) {
+		logger.warn("Data stream secret could not be decrypted", {
+			dataStreamId: existing.id,
+			organizationId: existing.organizationId,
+			error: error instanceof Error ? error.message : String(error),
+		});
 		return c.json({
 			success: false,
 			error:
