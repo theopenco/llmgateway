@@ -8,6 +8,10 @@ const apiBackendUrl =
  * generated API client; revalidated often enough that switching the banner off
  * takes effect within seconds, without a backend read per page view.
  */
+// Last-known-good banner: a timeout or outage keeps the banner this process
+// last saw (incident banners matter most while the backend is struggling).
+let lastBanner: SystemBanner | null = null;
+
 export async function fetchSystemBanner(): Promise<SystemBanner | null> {
 	try {
 		const response = await fetch(`${apiBackendUrl}/public/banner`, {
@@ -17,15 +21,16 @@ export async function fetchSystemBanner(): Promise<SystemBanner | null> {
 			signal: AbortSignal.timeout(1500),
 		});
 		if (!response.ok) {
-			return null;
+			return lastBanner;
 		}
 		const body = (await response.json()) as { banner: SystemBanner | null };
-		return body.banner;
+		lastBanner = body.banner;
+		return lastBanner;
 	} catch (error) {
 		// Every page renders this: a backend outage must not blank the docs,
 		// which is exactly when an incident banner would be configured.
 		// eslint-disable-next-line no-console -- the docs app has no logger
 		console.error("Failed to load the announcement banner:", error);
-		return null;
+		return lastBanner;
 	}
 }
