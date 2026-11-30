@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { loadTrafficReport } from "./growth-traffic.js";
+import { loadTrafficReport, measureTrafficBaseline } from "./growth-traffic.js";
 
 const window = {
 	weeks: 12,
@@ -114,6 +114,52 @@ describe("loadTrafficReport", () => {
 				{ source: "newsletter", campaign: "(none)", visitors: 13, signups: 2 },
 			],
 		});
+	});
+
+	it("uses the baseline saved with the goal instead of measuring it", async () => {
+		vi.stubEnv("POSTHOG_PERSONAL_API_KEY", "phx_test");
+		vi.stubEnv("POSTHOG_PROJECT_ID", "42");
+		const queries: string[] = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: string, init: RequestInit) => {
+				queries.push(JSON.parse(String(init.body)).query.query);
+				return new Response(JSON.stringify({ results: [] }));
+			}),
+		);
+		const report = await loadTrafficReport({ ...window, savedBaseline: 1234 });
+		expect(report.baselineWeekly).toBe(1234);
+		expect(queries.some((query) => query.includes("2026-07-06"))).toBe(false);
+	});
+
+	it("measures the baseline to store with a goal", async () => {
+		vi.stubEnv("POSTHOG_PERSONAL_API_KEY", "phx_test");
+		vi.stubEnv("POSTHOG_PROJECT_ID", "42");
+		const queries: string[] = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: string, init: RequestInit) => {
+				queries.push(JSON.parse(String(init.body)).query.query);
+				return new Response(
+					JSON.stringify({
+						results: [
+							["2026-07-06", 10],
+							["2026-07-20", 30],
+						],
+					}),
+				);
+			}),
+		);
+		// Four whole weeks; the two without traffic count as zero.
+		expect(await measureTrafficBaseline(window.baselineEnd)).toBe(10);
+		expect(queries[0]).toContain(
+			"timestamp >= toDateTime('2026-07-06 00:00:00', 'UTC') AND timestamp < toDateTime('2026-08-03 00:00:00', 'UTC')",
+		);
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response("nope", { status: 500 })),
+		);
+		expect(await measureTrafficBaseline(window.baselineEnd)).toBeNull();
 	});
 
 	it("degrades to an error message when PostHog fails", async () => {

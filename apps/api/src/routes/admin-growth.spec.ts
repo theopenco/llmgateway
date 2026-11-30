@@ -40,6 +40,7 @@ async function json<T>(res: Response): Promise<T> {
 
 interface Prospect {
 	id: string;
+	campaignId: string | null;
 	status: string;
 	sequenceStep: number;
 	nextFollowUpAt: string | null;
@@ -384,7 +385,7 @@ describe("admin growth routes", () => {
 			const [request] = requests;
 			expect(request!.url).toBe("https://api.resend.com/emails");
 			expect(request!.headers.get("Idempotency-Key")).toBe(
-				`growth-${created.id}-step-1`,
+				`growth-${created.id}-${created.campaignId}-step-1`,
 			);
 			expect(request!.body).toMatchObject({
 				from: "Ismail <ismail@hello.llmgateway.dev>",
@@ -561,8 +562,8 @@ describe("admin growth routes", () => {
 				prospect: { sequenceStep: 1 },
 			});
 			expect(keys).toEqual([
-				`growth-${created.id}-step-1`,
-				`growth-${created.id}-step-1`,
+				`growth-${created.id}-${created.campaignId}-step-1`,
+				`growth-${created.id}-${created.campaignId}-step-1`,
 			]);
 			expect(await db.select().from(tables.growthSend)).toEqual([
 				expect.objectContaining({
@@ -671,7 +672,9 @@ describe("admin growth routes", () => {
 				await Promise.all([send(created.id), send(created.id)])
 			).map((res) => res.status);
 			expect(statuses.sort()).toEqual([200, 409]);
-			expect(new Set(keys)).toEqual(new Set([`growth-${created.id}-step-1`]));
+			expect(new Set(keys)).toEqual(
+				new Set([`growth-${created.id}-${created.campaignId}-step-1`]),
+			);
 			const detail = await json<{ prospect: Prospect; touches: unknown[] }>(
 				await call(cookie, `/growth/prospects/${created.id}`),
 			);
@@ -721,7 +724,7 @@ describe("admin growth routes", () => {
 				prospectId: created.id,
 				mode: "live",
 				step: 1,
-				idempotencyKey: `growth-${created.id}-step-1`,
+				idempotencyKey: `growth-${created.id}-${created.campaignId}-step-1`,
 				createdAt: old,
 				attemptedAt: old,
 			});
@@ -760,7 +763,7 @@ describe("admin growth routes", () => {
 						prospectId: created.id,
 						mode: "live",
 						step: 1,
-						idempotencyKey: `growth-${created.id}-step-1`,
+						idempotencyKey: `growth-${created.id}-${created.campaignId}-step-1`,
 						createdAt: yesterday,
 						attemptedAt: yesterday,
 					},
@@ -811,6 +814,19 @@ describe("admin growth routes", () => {
 				expect.objectContaining({ kind: "sent", messageId: "email_moved" }),
 			);
 			expect(await outreachSent()).toBe(1);
+			// The new campaign's first step is its own email, not a duplicate.
+			const keys: (string | null)[] = [];
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (_url: string, init: RequestInit) => {
+					keys.push(new Headers(init.headers).get("Idempotency-Key"));
+					return new Response(JSON.stringify({ id: "email_new_campaign" }), {
+						headers: jsonHeaders,
+					});
+				}),
+			);
+			expect((await send(created.id)).status).toBe(200);
+			expect(keys).toEqual([`growth-${created.id}-${other!.id}-step-1`]);
 		});
 
 		it("leaves dry runs out of Emails sent but counts manual sends", async () => {
@@ -861,9 +877,13 @@ describe("admin growth routes", () => {
 			[...first.prospects, ...second.prospects].map((row) => row.id),
 		);
 		expect(ids.size).toBe(205);
-		expect((await call(cookie, "/growth/prospects?cursor=bm9wZQ")).status).toBe(
-			400,
-		);
+		for (const bad of ["nope", "false|not-a-date|-1.5|x"]) {
+			const cursor = Buffer.from(bad).toString("base64url");
+			expect(
+				(await call(cookie, `/growth/prospects?cursor=${cursor}`)).status,
+				bad,
+			).toBe(400);
+		}
 	});
 
 	it("skips duplicate emails per campaign, also across concurrent imports", async () => {

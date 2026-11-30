@@ -25,7 +25,10 @@ import {
 	weeklyRows,
 } from "@/lib/growth-metrics.js";
 import { findPlaybook, GROWTH_PLAYBOOKS } from "@/lib/growth-playbooks.js";
-import { loadTrafficReport } from "@/lib/growth-traffic.js";
+import {
+	loadTrafficReport,
+	measureTrafficBaseline,
+} from "@/lib/growth-traffic.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
@@ -369,13 +372,27 @@ const updateGoal = createRoute({
 adminGrowth.openapi(updateGoal, async (c) => {
 	const body = c.req.valid("json");
 	const now = new Date();
+	const freshEnd = defaultGoal(now).baselineEnd;
+	// PostHog is read before the transaction, so no connection or lock is
+	// held while it answers. Only a new baseline, or one saved without
+	// traffic, needs it.
+	const before = await readGoal(now);
+	const measureTraffic =
+		!before.saved ||
+		body.resetBaseline ||
+		typeof before.goal.trafficBaseline !== "number";
+	const trafficEnd =
+		before.saved && !body.resetBaseline ? before.goal.baselineEnd : freshEnd;
+	const measuredTraffic = measureTraffic
+		? await measureTrafficBaseline(new Date(trafficEnd))
+		: null;
 	// One save at a time: an edit must not write back a baseline that a reset
 	// replaced while it ran.
 	const next = await db.transaction(async (tx) => {
 		await tx.execute(sql`SELECT pg_advisory_xact_lock(${GOAL_LOCK})`);
 		const { goal, saved } = await readGoal(now, tx);
 		const keep = saved && !body.resetBaseline;
-		const baselineEnd = keep ? goal.baselineEnd : defaultGoal(now).baselineEnd;
+		const baselineEnd = keep ? goal.baselineEnd : freshEnd;
 		// Measured once when the baseline is set; a multiplier or deadline edit
 		// reuses it.
 		const baseline =
@@ -384,14 +401,22 @@ adminGrowth.openapi(updateGoal, async (c) => {
 				: measureBaseline(
 						await loadDailySeries(
 							shiftDays(startOfUtcDay(new Date(baselineEnd)), -28),
+							tx,
 						),
 						baselineEnd,
 					);
+		const trafficBaseline =
+			keep && typeof goal.trafficBaseline === "number"
+				? goal.trafficBaseline
+				: baselineEnd === trafficEnd
+					? measuredTraffic
+					: null;
 		const value: GrowthGoal = {
 			baselineEnd,
 			multiplier: body.multiplier,
 			deadline: body.deadline ? new Date(body.deadline).toISOString() : null,
 			baseline,
+			trafficBaseline,
 		};
 		await tx
 			.insert(tables.systemSetting)
@@ -459,12 +484,17 @@ const traffic = createRoute({
 adminGrowth.openapi(traffic, async (c) => {
 	const { weeks } = c.req.valid("query");
 	const now = new Date();
-	const { goal } = await readGoal(now);
+	const { goal, saved } = await readGoal(now);
 	return c.json(
 		await loadTrafficReport({
 			weeks,
 			now,
 			baselineEnd: startOfUtcDay(new Date(goal.baselineEnd)),
+			// Stored with the goal, so late PostHog data cannot move the target.
+			savedBaseline:
+				saved && typeof goal.trafficBaseline === "number"
+					? goal.trafficBaseline
+					: undefined,
 		}),
 	);
 });
@@ -751,15 +781,7 @@ adminGrowth.openapi(loadPlaybook, async (c) => {
 const PROSPECT_SORT_KEY = sql`(${tables.growthProspect.nextFollowUpAt} IS NULL, coalesce(${tables.growthProspect.nextFollowUpAt}, 'infinity'::timestamp), -extract(epoch from ${tables.growthProspect.createdAt}), ${tables.growthProspect.id})`;
 
 // The sort key of a row as Postgres renders it, so no precision is lost.
-async function prospectCursor(id: string): Promise<string | null> {
-	const [row] = await db
-		.select({
-			key: sql<string>`concat_ws('|', (${tables.growthProspect.nextFollowUpAt} IS NULL)::text, coalesce(${tables.growthProspect.nextFollowUpAt}, 'infinity'::timestamp)::text, (-extract(epoch from ${tables.growthProspect.createdAt}))::text, ${tables.growthProspect.id})`,
-		})
-		.from(tables.growthProspect)
-		.where(eq(tables.growthProspect.id, id));
-	return row ? Buffer.from(row.key).toString("base64url") : null;
-}
+const PROSPECT_CURSOR_KEY = sql<string>`concat_ws('|', (${tables.growthProspect.nextFollowUpAt} IS NULL)::text, coalesce(${tables.growthProspect.nextFollowUpAt}, 'infinity'::timestamp)::text, (-extract(epoch from ${tables.growthProspect.createdAt}))::text, ${tables.growthProspect.id})`;
 
 function parseProspectCursor(
 	cursor: string,
@@ -769,13 +791,15 @@ function parseProspectCursor(
 	if (
 		parts.length !== 4 ||
 		(noFollowUp !== "true" && noFollowUp !== "false") ||
-		!followUp ||
+		!/^(infinity|\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?)$/.test(
+			followUp ?? "",
+		) ||
 		!/^-?\d+(\.\d+)?$/.test(created ?? "") ||
 		!id
 	) {
 		throw new HTTPException(400, { message: "Invalid cursor" });
 	}
-	return [noFollowUp === "true", followUp, created!, id];
+	return [noFollowUp === "true", followUp!, created!, id];
 }
 
 const listProspects = createRoute({
@@ -842,7 +866,7 @@ adminGrowth.openapi(listProspects, async (c) => {
 	);
 	const [rows, matching, counts, due] = await Promise.all([
 		db
-			.select()
+			.select({ prospect: tables.growthProspect, key: PROSPECT_CURSOR_KEY })
 			.from(tables.growthProspect)
 			.where(
 				and(
@@ -868,11 +892,13 @@ adminGrowth.openapi(listProspects, async (c) => {
 			.where(and(scope, lte(tables.growthProspect.nextFollowUpAt, now))),
 	]);
 	const page = rows.slice(0, PROSPECT_PAGE_SIZE);
+	// The key read with the page, so a later edit or delete of that row
+	// cannot move or lose the cursor.
 	const last = rows.length > PROSPECT_PAGE_SIZE ? page.at(-1) : undefined;
 	return c.json({
-		prospects: page.map(serializeProspect),
+		prospects: page.map((row) => serializeProspect(row.prospect)),
 		total: matching[0]?.n ?? 0,
-		nextCursor: last ? await prospectCursor(last.id) : null,
+		nextCursor: last ? Buffer.from(last.key).toString("base64url") : null,
 		statusCounts: Object.fromEntries(counts.map((row) => [row.status, row.n])),
 		dueNow: due[0]?.n ?? 0,
 	});
@@ -1068,7 +1094,7 @@ adminGrowth.openapi(getProspect, async (c) => {
 		db.query.growthSend.findFirst({
 			where: {
 				idempotencyKey: {
-					eq: `growth-${id}-step-${prospect.sequenceStep + 1}`,
+					eq: sendKey(prospect, prospect.sequenceStep + 1),
 				},
 				messageId: { isNull: true },
 				attemptedAt: { gte: startOfUtcDay(new Date()) },
@@ -1389,6 +1415,15 @@ async function liveSendsToday(now: Date): Promise<number> {
 	return row?.n ?? 0;
 }
 
+// One Resend idempotency key per prospect, campaign and step: a double click
+// or a retry mails once, and a move to another campaign starts fresh keys.
+function sendKey(
+	prospect: Pick<ProspectRow, "id" | "campaignId">,
+	step: number,
+): string {
+	return `growth-${prospect.id}-${prospect.campaignId ?? "none"}-step-${step}`;
+}
+
 interface SendReservation {
 	id: string;
 	// False when an earlier attempt for this step holds the slot.
@@ -1570,7 +1605,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 	const config = growthMailConfig();
 	const step = prospect.sequenceStep + 1;
 	// Same key for the same step, so a double click or a retry mails once.
-	const idempotencyKey = `growth-${id}-step-${step}`;
+	const idempotencyKey = sendKey(prospect, step);
 	const reservation =
 		config.mode === "live" && !config.problem
 			? await reserveLiveSend(
@@ -1642,9 +1677,11 @@ adminGrowth.openapi(sendEmail, async (c) => {
 						idempotencyKey,
 						messageId: sent.messageId,
 					})
+					// attemptedAt stays as reserved: a later retry may have moved it
+					// to a newer day, and this request's time must not undo that.
 					.onConflictDoUpdate({
 						target: tables.growthSend.idempotencyKey,
-						set: { messageId: sent.messageId, attemptedAt: now },
+						set: { messageId: sent.messageId },
 					});
 			}
 			// Deleted meanwhile, or a concurrent request already recorded this

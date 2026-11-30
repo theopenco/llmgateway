@@ -92,6 +92,67 @@ async function hogql(
 const str = (value: unknown) => (typeof value === "string" ? value : "");
 const num = (value: unknown) => Number(value) || 0;
 
+const literal = (date: Date) =>
+	`toDateTime('${date.toISOString().slice(0, 19).replace("T", " ")}', 'UTC')`;
+const WEEK_EXPR = "toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1)";
+
+// Whole UTC weeks inside the 28 days before the baseline was locked.
+function baselineWeeksBefore(baselineEnd: Date): {
+	firstBaselineWeek: Date;
+	baselineWeeks: Set<string>;
+} {
+	const baselineFrom = shiftDays(baselineEnd, -28);
+	let firstBaselineWeek = startOfUtcWeek(baselineFrom);
+	if (firstBaselineWeek < baselineFrom) {
+		firstBaselineWeek = shiftDays(firstBaselineWeek, 7);
+	}
+	const baselineWeeks = new Set<string>();
+	for (
+		let start = firstBaselineWeek;
+		start.getTime() + WEEK_MS <= baselineEnd.getTime();
+		start = shiftDays(start, 7)
+	) {
+		baselineWeeks.add(dayKey(start));
+	}
+	return { firstBaselineWeek, baselineWeeks };
+}
+
+/**
+ * Average weekly unique visitors across sites before `baselineEnd`, to store
+ * with the goal. Null when PostHog is not configured or does not answer; the
+ * traffic panel then measures it live until the next goal save.
+ */
+export async function measureTrafficBaseline(
+	baselineEnd: Date,
+): Promise<number | null> {
+	const config = posthogConfig();
+	const { firstBaselineWeek, baselineWeeks } = baselineWeeksBefore(baselineEnd);
+	if (!config || baselineWeeks.size === 0) {
+		return null;
+	}
+	try {
+		const rows = await hogql(
+			config,
+			`SELECT ${WEEK_EXPR} AS week, count(DISTINCT person_id) AS visitors
+			FROM events
+			WHERE {filters} AND event = '$pageview' AND timestamp >= ${literal(firstBaselineWeek)} AND timestamp < ${literal(baselineEnd)}
+			GROUP BY week ORDER BY week LIMIT 100`,
+		);
+		let total = 0;
+		for (const [start, visitors] of rows) {
+			if (baselineWeeks.has(str(start).slice(0, 10))) {
+				total += num(visitors);
+			}
+		}
+		return total / baselineWeeks.size;
+	} catch (error) {
+		logger.warn("Growth traffic baseline failed", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return null;
+	}
+}
+
 /**
  * Pageviews, unique visitors, referrers and UTM campaigns from PostHog, for
  * the 10x traffic goal. Needs POSTHOG_PERSONAL_API_KEY (query:read) and
@@ -101,6 +162,9 @@ export async function loadTrafficReport(options: {
 	weeks: number;
 	now: Date;
 	baselineEnd: Date;
+	// Measured when the goal was saved; when set, the baseline is not
+	// measured again.
+	savedBaseline?: number;
 }): Promise<TrafficReport> {
 	const windowStart = shiftDays(
 		startOfUtcWeek(options.now),
@@ -109,19 +173,9 @@ export async function loadTrafficReport(options: {
 	const weeks = Array.from({ length: options.weeks }, (_, index) =>
 		dayKey(shiftDays(windowStart, 7 * index)),
 	);
-	const baselineFrom = shiftDays(options.baselineEnd, -28);
-	let firstBaselineWeek = startOfUtcWeek(baselineFrom);
-	if (firstBaselineWeek < baselineFrom) {
-		firstBaselineWeek = shiftDays(firstBaselineWeek, 7);
-	}
-	const baselineWeeks = new Set<string>();
-	for (
-		let start = firstBaselineWeek;
-		start.getTime() + WEEK_MS <= options.baselineEnd.getTime();
-		start = shiftDays(start, 7)
-	) {
-		baselineWeeks.add(dayKey(start));
-	}
+	const { firstBaselineWeek, baselineWeeks } = baselineWeeksBefore(
+		options.baselineEnd,
+	);
 	const config = posthogConfig();
 	if (!config) {
 		return {
@@ -134,22 +188,22 @@ export async function loadTrafficReport(options: {
 		};
 	}
 	// The window, plus the baseline weeks, which can be far older than it.
-	const literal = (date: Date) =>
-		`toDateTime('${date.toISOString().slice(0, 19).replace("T", " ")}', 'UTC')`;
-	const range = `(timestamp >= ${literal(windowStart)} OR (timestamp >= ${literal(firstBaselineWeek)} AND timestamp < ${literal(options.baselineEnd)}))`;
+	const range =
+		options.savedBaseline === undefined
+			? `(timestamp >= ${literal(windowStart)} OR (timestamp >= ${literal(firstBaselineWeek)} AND timestamp < ${literal(options.baselineEnd)}))`
+			: `timestamp >= ${literal(windowStart)}`;
 	try {
-		const week = "toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1)";
 		const [weekly, totals, referrers, campaigns] = await Promise.all([
 			hogql(
 				config,
-				`SELECT ${week} AS week, properties.$host AS host, count() AS pageviews, count(DISTINCT person_id) AS visitors
+				`SELECT ${WEEK_EXPR} AS week, properties.$host AS host, count() AS pageviews, count(DISTINCT person_id) AS visitors
 				FROM events
 				WHERE {filters} AND event = '$pageview' AND timestamp >= ${literal(windowStart)}
 				GROUP BY week, host ORDER BY week LIMIT 5000`,
 			),
 			hogql(
 				config,
-				`SELECT ${week} AS week, count(DISTINCT person_id) AS visitors
+				`SELECT ${WEEK_EXPR} AS week, count(DISTINCT person_id) AS visitors
 				FROM events
 				WHERE {filters} AND event = '$pageview' AND ${range}
 				GROUP BY week ORDER BY week LIMIT 500`,
@@ -189,7 +243,8 @@ export async function loadTrafficReport(options: {
 			weeks,
 			weeklyVisitors: weeks.map((start) => visitorsByWeek.get(start) ?? 0),
 			baselineWeekly:
-				baselineWeeks.size > 0 ? baselineVisitors / baselineWeeks.size : null,
+				options.savedBaseline ??
+				(baselineWeeks.size > 0 ? baselineVisitors / baselineWeeks.size : null),
 			weekly: weekly.map(([start, host, pageviews, visitors]) => ({
 				weekStart: str(start).slice(0, 10),
 				host: str(host) || "(unknown)",

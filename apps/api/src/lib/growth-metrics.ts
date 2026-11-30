@@ -43,6 +43,9 @@ export interface GrowthGoal {
 	// deleted prospects can change past days later, so a saved target never
 	// moves unless the baseline is reset.
 	baseline?: Partial<Record<GrowthMetric, number>>;
+	// Weekly unique visitors measured the same way; null when PostHog could
+	// not be read at save time, and the panel measures it live meanwhile.
+	trafficBaseline?: number | null;
 }
 
 /** `date` moved by a number of days (negative goes back). */
@@ -205,6 +208,10 @@ export function parseGoal(value: string | null | undefined): GrowthGoal | null {
 					? parsed.deadline
 					: null,
 			...(Object.keys(baseline).length > 0 ? { baseline } : {}),
+			...(typeof parsed.trafficBaseline === "number" &&
+			Number.isFinite(parsed.trafficBaseline)
+				? { trafficBaseline: parsed.trafficBaseline }
+				: {}),
 		};
 	} catch {
 		return null;
@@ -220,10 +227,13 @@ interface DayRow extends Record<string, unknown> {
 	value: string | number;
 }
 
+type Executor = Pick<typeof db, "execute">;
+
 async function daily(
+	executor: Executor,
 	query: ReturnType<typeof sql>,
 ): Promise<Map<string, number>> {
-	const { rows } = await db.execute<DayRow>(query);
+	const { rows } = await executor.execute<DayRow>(query);
 	return new Map(rows.map((row) => [row.day, Number(row.value)]));
 }
 
@@ -231,7 +241,12 @@ const dayExpr = (column: string) =>
 	sql.raw(`to_char(date_trunc('day', ${column}), 'YYYY-MM-DD')`);
 
 /** Daily counts for every growth metric from `from` (inclusive) to now. */
-export async function loadDailySeries(from: Date): Promise<DailySeries> {
+export async function loadDailySeries(
+	from: Date,
+	// A transaction holding a connection passes itself, so it never waits on
+	// a second one from the pool.
+	executor: Executor = db,
+): Promise<DailySeries> {
 	// pg serialises a Date in the host's time zone; timestamps are stored in UTC.
 	const since = sql`${from.toISOString()}::timestamp`;
 	const revenueTypes = sql.join(
@@ -248,13 +263,18 @@ export async function loadDailySeries(from: Date): Promise<DailySeries> {
 		outreachSent,
 		outreachReplies,
 	] = await Promise.all([
-		daily(sql`
+		daily(
+			executor,
+			sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
-			FROM "user" WHERE created_at >= ${since} GROUP BY 1`),
+			FROM "user" WHERE created_at >= ${since} GROUP BY 1`,
+		),
 		// Organizations that sent a request within a week of being created,
 		// read from the hourly aggregates rather than the log table, so the
 		// cutoff is to the hour: the hour holding day 7 counts in full.
-		daily(sql`
+		daily(
+			executor,
+			sql`
 			SELECT ${dayExpr("o.created_at")} AS day, count(*) AS value
 			FROM organization o
 			WHERE o.created_at >= ${since}
@@ -266,9 +286,12 @@ export async function loadDailySeries(from: Date): Promise<DailySeries> {
 						AND s.hour_timestamp < o.created_at + interval '7 days'
 						AND s.request_count > 0
 				)
-			GROUP BY 1`),
+			GROUP BY 1`,
+		),
 		// Organizations whose first payment ever falls in the window.
-		daily(sql`
+		daily(
+			executor,
+			sql`
 			SELECT ${dayExpr("t.created_at")} AS day, count(DISTINCT t.organization_id) AS value
 			FROM transaction t
 			WHERE t.status = 'completed' AND t.amount > 0 AND t.type IN (${revenueTypes})
@@ -280,32 +303,48 @@ export async function loadDailySeries(from: Date): Promise<DailySeries> {
 						AND earlier.type IN (${revenueTypes})
 						AND earlier.created_at < t.created_at
 				)
-			GROUP BY 1`),
-		daily(sql`
+			GROUP BY 1`,
+		),
+		daily(
+			executor,
+			sql`
 			SELECT ${dayExpr("created_at")} AS day, coalesce(sum(amount), 0) AS value
 			FROM transaction
 			WHERE status = 'completed' AND type IN (${revenueTypes}) AND created_at >= ${since}
-			GROUP BY 1`),
-		daily(sql`
+			GROUP BY 1`,
+		),
+		daily(
+			executor,
+			sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
 			FROM enterprise_contact_submission
 			WHERE spam_filter_status = 'delivered' AND created_at >= ${since}
-			GROUP BY 1`),
-		daily(sql`
+			GROUP BY 1`,
+		),
+		daily(
+			executor,
+			sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
-			FROM referral WHERE created_at >= ${since} GROUP BY 1`),
+			FROM referral WHERE created_at >= ${since} GROUP BY 1`,
+		),
 		// Emails that went out, on the day of the attempt Resend accepted (or
 		// the day they were sent by hand). Dry runs and live sends Resend never
 		// accepted are left out.
-		daily(sql`
+		daily(
+			executor,
+			sql`
 			SELECT ${dayExpr("attempted_at")} AS day, count(*) AS value
 			FROM growth_send
 			WHERE (mode = 'manual' OR (mode = 'live' AND message_id IS NOT NULL))
 				AND attempted_at >= ${since}
-			GROUP BY 1`),
-		daily(sql`
+			GROUP BY 1`,
+		),
+		daily(
+			executor,
+			sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
-			FROM growth_touch WHERE kind = 'reply' AND created_at >= ${since} GROUP BY 1`),
+			FROM growth_touch WHERE kind = 'reply' AND created_at >= ${since} GROUP BY 1`,
+		),
 	]);
 	return {
 		signups,
