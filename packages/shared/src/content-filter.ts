@@ -139,6 +139,9 @@ export const contentFilterSettingsSchema = z.object({
 	// Whether requests the deciding classifier flags for `csam` or `sexual`
 	// keep an encrypted copy of their payload for trust & safety review.
 	preserveFlaggedPayloads: z.boolean().default(true),
+	// Enterprise orgs are excluded unless this is also on: their agreements
+	// promise metadata-only logging.
+	preserveFlaggedPayloadsEnterprise: z.boolean().default(false),
 });
 
 export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;

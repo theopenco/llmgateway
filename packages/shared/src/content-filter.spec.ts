@@ -26,6 +26,7 @@ describe("parseContentFilterSettings", () => {
 			blockGroups: null,
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
+			preserveFlaggedPayloadsEnterprise: false,
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
 			DEFAULT_CONTENT_FILTER_SETTINGS,
@@ -58,6 +59,7 @@ describe("parseContentFilterSettings", () => {
 			blockGroups: null,
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
+			preserveFlaggedPayloadsEnterprise: false,
 		});
 	});
 

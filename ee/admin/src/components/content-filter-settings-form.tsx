@@ -76,6 +76,7 @@ interface ContentFilterSettingsFormProps {
 		blockGroups: BlockGroup[] | null;
 		csamScoreThreshold: number;
 		preserveFlaggedPayloads: boolean;
+		preserveFlaggedPayloadsEnterprise: boolean;
 		providers: ContentFilterProvider[];
 	};
 }
@@ -125,6 +126,9 @@ export function ContentFilterSettingsForm({
 	);
 	const [preserveFlaggedPayloads, setPreserveFlaggedPayloads] = useState(
 		settings.preserveFlaggedPayloads,
+	);
+	const [preserveEnterprise, setPreserveEnterprise] = useState(
+		settings.preserveFlaggedPayloadsEnterprise,
 	);
 	const [providerIds, setProviderIds] = useState<string[]>(() =>
 		settings.providers.filter((p) => p.enabled).map((p) => p.id),
@@ -221,6 +225,8 @@ export function ContentFilterSettingsForm({
 					blockGroups: limitGroups ? blockGroups : null,
 					csamScoreThreshold,
 					preserveFlaggedPayloads,
+					preserveFlaggedPayloadsEnterprise:
+						preserveFlaggedPayloads && preserveEnterprise,
 					providerIds,
 				},
 			},
@@ -409,13 +415,34 @@ export function ContentFilterSettingsForm({
 					</Label>
 					<p className="text-xs text-muted-foreground">
 						Keeps an encrypted copy of requests the deciding classifier flags
-						for child safety or sexual content, for every organization and
-						whether or not they are blocked, for 90 days (one year after an
-						NCMEC report). Only child safety is kept under zero data retention.{" "}
+						for child safety or sexual content, whether or not they are blocked,
+						for 90 days (one year after an NCMEC report). Only child safety is
+						kept under zero data retention.{" "}
 						<Link href="/content-filter/flagged-payloads" className="underline">
 							Review flagged payloads
 						</Link>
 						.
+					</p>
+				</div>
+			</div>
+
+			<div className="flex items-center gap-3">
+				<Switch
+					id="content-filter-preserve-enterprise"
+					checked={preserveFlaggedPayloads && preserveEnterprise}
+					disabled={pending || readOnly || !preserveFlaggedPayloads}
+					onCheckedChange={(checked) => {
+						setSaved(false);
+						setPreserveEnterprise(checked);
+					}}
+				/>
+				<div className="space-y-0.5">
+					<Label htmlFor="content-filter-preserve-enterprise">
+						Also preserve for enterprise organizations
+					</Label>
+					<p className="text-xs text-muted-foreground">
+						Enterprise organizations are excluded unless this is on as well.
+						Turn it on only where their agreement permits it.
 					</p>
 				</div>
 			</div>

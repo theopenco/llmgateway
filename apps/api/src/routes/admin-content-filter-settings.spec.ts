@@ -108,6 +108,7 @@ describe("admin content filter settings", () => {
 			blockGroups: null,
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
+			preserveFlaggedPayloadsEnterprise: false,
 		});
 	});
 

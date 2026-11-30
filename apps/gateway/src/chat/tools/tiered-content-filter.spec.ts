@@ -117,6 +117,35 @@ describe("resolveTieredContentFilterPlan", () => {
 		});
 	});
 
+	test("preserves flagged payloads for enterprise orgs only when that is on too", async () => {
+		const enterprise = org({ plan: "enterprise" });
+		expect(
+			await resolveTieredContentFilterPlan(enterprise, "openai", {
+				...enabledSettings,
+				enforceEnterprise: true,
+			}),
+		).toMatchObject({ preserveFlaggedPayloads: false });
+		expect(
+			await resolveTieredContentFilterPlan(enterprise, "openai", {
+				...enabledSettings,
+				preserveFlaggedPayloadsEnterprise: true,
+			}),
+		).toMatchObject({ preserveFlaggedPayloads: true });
+		expect(
+			await resolveTieredContentFilterPlan(enterprise, "openai", {
+				...enabledSettings,
+				preserveFlaggedPayloads: false,
+				preserveFlaggedPayloadsEnterprise: true,
+			}),
+		).toMatchObject({ preserveFlaggedPayloads: false });
+		expect(
+			await resolveTieredContentFilterPlan(org(), "openai", {
+				...enabledSettings,
+				preserveFlaggedPayloads: false,
+			}),
+		).toMatchObject({ preserveFlaggedPayloads: false });
+	});
+
 	test("enforces when enabled globally, except for enterprise and log-only orgs", async () => {
 		const enforcing = { ...enabledSettings, enforce: true };
 		expect(

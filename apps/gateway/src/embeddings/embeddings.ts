@@ -1086,6 +1086,11 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 			signal: c.req.raw.signal,
 			imagesAllowed: classifierAllowed("openai"),
 			classifierAllowed,
+			origin: {
+				endpoint: "embeddings",
+				model: modelDefId,
+				zeroDataRetention: compliancePolicy?.zeroDataRetention === true,
+			},
 		});
 		tieredContentFilter = started.outcome;
 		pendingTieredContentFilter = started.pending;

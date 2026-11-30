@@ -214,10 +214,12 @@ export async function resolveTieredContentFilterPlan(
 		csamScoreThreshold:
 			settings.csamScoreThreshold ??
 			DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold,
-		// Optional: settings cached by the previous release lack this field.
+		// Optional: settings cached by the previous release lack these fields.
 		preserveFlaggedPayloads:
-			settings.preserveFlaggedPayloads ??
-			DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedPayloads,
+			(settings.preserveFlaggedPayloads ??
+				DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedPayloads) &&
+			(organization.plan !== "enterprise" ||
+				settings.preserveFlaggedPayloadsEnterprise === true),
 	};
 }
 

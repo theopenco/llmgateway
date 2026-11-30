@@ -104,7 +104,8 @@ function describeRemoteUrl(url: string): { url?: string; urlSha256: string } {
 	};
 }
 
-export type FlaggedPayloadEndpoint = "chat" | "speech" | "videos";
+export type FlaggedPayloadEndpoint =
+	"chat" | "speech" | "videos" | "embeddings";
 
 /** Where the filtered request came from; recorded with a preserved payload. */
 export interface FlaggedPayloadOrigin {
@@ -121,7 +122,8 @@ const PAYLOAD_ENVELOPE_BYTES = 256;
 /**
  * Groups of a deciding verdict whose payload is preserved: `csam` and `sexual`
  * matches, or only `csam` under zero data retention, where adult content is no
- * legal-preservation case. Blocked or not, every organization kind.
+ * legal-preservation case. Blocked or not; the plan already excludes
+ * Enterprise organizations.
  */
 export function getPreservedFlaggedGroups(
 	plan: Pick<TieredContentFilterPlan, "preserveFlaggedPayloads">,

@@ -25,6 +25,7 @@ const plan: TieredContentFilterPlan = {
 	classifier: "openai",
 	shadowClassifiers: [],
 	internalScope: "full",
+	openaiScope: "latest_turn",
 	moderateImages: true,
 	blockGroups: ["csam", "sexual"],
 	csamScoreThreshold: 0.01,
