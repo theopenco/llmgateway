@@ -125,6 +125,7 @@ export const minimaxModels = [
 				// away into invalid JSON or nonsense values.
 				jsonOutput: false,
 				supportsDeveloperRole: false,
+				deactivatedAt: new Date("2026-11-30"),
 			},
 			{
 				providerId: "together-ai",
