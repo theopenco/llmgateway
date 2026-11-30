@@ -396,8 +396,7 @@ export function DemoTopBar({
 			{!isOrgView(view) && <ProjectSwitcher />}
 			<div className="ml-auto flex items-center gap-2">
 				<div className="hidden w-[160px] @lg/demo:block @xl/demo:w-[200px]">
-					{/* The landing navbar owns the global ⌘K hotkey. */}
-					<ModelSearch hotkey={false} />
+					<ModelSearch />
 				</div>
 				<ChangelogNotifications />
 				<UsageNotifications />
