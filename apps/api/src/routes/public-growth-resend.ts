@@ -54,6 +54,13 @@ publicGrowthResend.post("/", async (c) => {
 	) {
 		return c.json({ received: true });
 	}
+	// A complaint unsubscribes the address it went to even when its prospect
+	// is gone, so a later import cannot email it again.
+	if (event.type === "email.complained") {
+		for (const address of new Set(event.data?.to ?? [])) {
+			await suppressEmailCategory(address, OUTREACH_EMAIL_CATEGORY, "admin");
+		}
+	}
 	const touch = await db.query.growthTouch.findFirst({
 		where: { messageId: { eq: messageId } },
 	});
@@ -70,16 +77,17 @@ publicGrowthResend.post("/", async (c) => {
 		return c.json({ received: true });
 	}
 
-	if (event.type === "email.complained") {
-		// The address the email went to, and the contact if it was edited since.
-		const addresses = new Set(
-			[...(event.data?.to ?? []), prospect.contactEmail].filter(
-				(address): address is string => !!address,
-			),
+	// The contact too, if it was edited since the email went out.
+	if (
+		event.type === "email.complained" &&
+		prospect.contactEmail &&
+		!(event.data?.to ?? []).includes(prospect.contactEmail)
+	) {
+		await suppressEmailCategory(
+			prospect.contactEmail,
+			OUTREACH_EMAIL_CATEGORY,
+			"admin",
 		);
-		for (const address of addresses) {
-			await suppressEmailCategory(address, OUTREACH_EMAIL_CATEGORY, "admin");
-		}
 	}
 	const hard =
 		event.type === "email.complained" ||

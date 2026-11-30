@@ -169,6 +169,15 @@ describe("Resend outreach webhook", () => {
 		expect(await isEmailSuppressed("vp@globex.dev", "marketing")).toBe(true);
 	});
 
+	it("unsubscribes a complaining address whose prospect was deleted", async () => {
+		const res = await post({
+			type: "email.complained",
+			data: { email_id: "email_orphan", to: ["gone@acme.io"] },
+		});
+		expect(res.status).toBe(200);
+		expect(await isEmailSuppressed("gone@acme.io", "marketing")).toBe(true);
+	});
+
 	it("unsubscribes the address on a spam complaint", async () => {
 		const prospect = await prospectWithSend("email_spam", "cto@acme.io");
 		await post({ type: "email.complained", data: { email_id: "email_spam" } });

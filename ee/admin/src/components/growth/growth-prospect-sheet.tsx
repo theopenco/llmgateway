@@ -170,6 +170,10 @@ function Composer({
 	};
 	const sendLabel =
 		config?.mode === "dry_run" ? "Send (dry run)" : "Send via Resend";
+	// The API refused to retry an unresolved attempt older than a day; only
+	// the admin can tell whether it went out.
+	const staleAttempt =
+		(send.error as { status?: number } | null)?.status === 428;
 
 	if (!step) {
 		return (
@@ -267,6 +271,32 @@ function Composer({
 				<p className="text-xs text-amber-700 dark:text-amber-400">
 					{sendBlocker}
 				</p>
+			) : null}
+			{staleAttempt ? (
+				<div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs">
+					<span className="min-w-0 flex-1">
+						An earlier attempt at this step, over a day ago, may have gone out.
+						Check the Resend logs before sending it again.
+					</span>
+					<Button
+						size="sm"
+						variant="destructive"
+						disabled={send.isPending}
+						onClick={() =>
+							send.mutate({
+								params: { path: { id: prospect.id } },
+								body: {
+									subject,
+									body,
+									step: prospect.sequenceStep + 1,
+									force: true,
+								},
+							})
+						}
+					>
+						Send anyway
+					</Button>
+				</div>
 			) : null}
 			<div className="flex flex-wrap gap-2">
 				<Button
@@ -383,6 +413,8 @@ function Details({ detail }: { detail: GrowthProspectDetail }) {
 				<Label className="text-xs">Next follow-up</Label>
 				<Input
 					type="date"
+					// An edit made while a save is in flight would be dropped.
+					disabled={update.isPending}
 					value={
 						followUpEdited
 							? form.nextFollowUpAt

@@ -157,9 +157,15 @@ function GoalDialog({
 	const save = $api.useMutation("put", "/admin/growth/goal", {
 		meta: { errorMessage: "Could not save the goal" },
 		onSuccess: async () => {
-			await queryClient.invalidateQueries({
-				queryKey: ["get", "/admin/growth/overview"],
-			});
+			// The traffic target is measured from the saved baseline too.
+			await Promise.all([
+				queryClient.invalidateQueries({
+					queryKey: ["get", "/admin/growth/overview"],
+				}),
+				queryClient.invalidateQueries({
+					queryKey: ["get", "/admin/growth/traffic"],
+				}),
+			]);
 			toast.success("Goal saved");
 			onOpenChange(false);
 		},
@@ -402,14 +408,12 @@ POSTHOG_API_HOST=https://us.posthog.com   # or https://eu.posthog.com`}
 			/>
 		);
 	}
-	const latest = rows.at(-1);
-	const previous = rows.at(-2);
-	const sum = (row?: Record<string, number | string>) =>
-		row ? hosts.reduce((total, host) => total + Number(row[host] ?? 0), 0) : 0;
-	// Measured by the API over the weeks before the baseline was locked,
-	// which can be older than the weeks on the chart.
+	// Unique across sites, so a person on two sites counts once, like the
+	// baseline the API measured over the weeks before it was locked.
+	const thisWeek = data.weeklyVisitors.at(-1) ?? 0;
+	const lastFull = data.weeklyVisitors.at(-2) ?? 0;
+	const weekBefore = data.weeklyVisitors.at(-3) ?? 0;
 	const targetWeekly = goal ? (data.baselineWeekly ?? 0) * goal.multiplier : 0;
-	const lastFull = sum(previous);
 	return (
 		<div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
 			<div className="rounded-lg border border-border/60 bg-card p-4">
@@ -420,10 +424,10 @@ POSTHOG_API_HOST=https://us.posthog.com   # or https://eu.posthog.com`}
 					<span className="flex flex-col items-end gap-0.5 text-right text-sm tabular-nums">
 						<span className="flex items-center gap-2">
 							{lastFull.toLocaleString()} last full week
-							<Delta current={lastFull} previous={sum(rows.at(-3))} />
+							<Delta current={lastFull} previous={weekBefore} />
 						</span>
 						<span className="text-xs text-muted-foreground">
-							{sum(latest).toLocaleString()} so far this week
+							{thisWeek.toLocaleString()} so far this week
 							{targetWeekly > 0
 								? ` · ${goal?.multiplier}x target ${Math.round(targetWeekly).toLocaleString()}/wk (${Math.round((lastFull / targetWeekly) * 100)}%)`
 								: ""}

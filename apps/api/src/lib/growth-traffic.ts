@@ -13,8 +13,11 @@ export interface TrafficReport {
 	// Every UTC week (Monday) in the window, oldest first, including weeks
 	// without traffic.
 	weeks: string[];
-	// Average weekly unique visitors over the whole weeks in the 28 days
-	// before the goal's baseline was locked; null when no week fits.
+	// Unique visitors across every site, per week of `weeks`: a person who
+	// visits two sites counts once.
+	weeklyVisitors: number[];
+	// Average of the same over the whole weeks in the 28 days before the
+	// goal's baseline was locked; null when no week fits.
 	baselineWeekly: number | null;
 	weekly: {
 		weekStart: string;
@@ -125,6 +128,7 @@ export async function loadTrafficReport(options: {
 			configured: false,
 			error: null,
 			weeks,
+			weeklyVisitors: weeks.map(() => 0),
 			baselineWeekly: null,
 			...EMPTY,
 		};
@@ -134,13 +138,21 @@ export async function loadTrafficReport(options: {
 		`toDateTime('${date.toISOString().slice(0, 19).replace("T", " ")}', 'UTC')`;
 	const range = `(timestamp >= ${literal(windowStart)} OR (timestamp >= ${literal(firstBaselineWeek)} AND timestamp < ${literal(options.baselineEnd)}))`;
 	try {
-		const [weekly, referrers, campaigns] = await Promise.all([
+		const week = "toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1)";
+		const [weekly, totals, referrers, campaigns] = await Promise.all([
 			hogql(
 				config,
-				`SELECT toStartOfWeek(toTimeZone(timestamp, 'UTC'), 1) AS week, properties.$host AS host, count() AS pageviews, count(DISTINCT person_id) AS visitors
+				`SELECT ${week} AS week, properties.$host AS host, count() AS pageviews, count(DISTINCT person_id) AS visitors
+				FROM events
+				WHERE {filters} AND event = '$pageview' AND timestamp >= ${literal(windowStart)}
+				GROUP BY week, host ORDER BY week LIMIT 5000`,
+			),
+			hogql(
+				config,
+				`SELECT ${week} AS week, count(DISTINCT person_id) AS visitors
 				FROM events
 				WHERE {filters} AND event = '$pageview' AND ${range}
-				GROUP BY week, host ORDER BY week LIMIT 10000`,
+				GROUP BY week ORDER BY week LIMIT 500`,
 			),
 			hogql(
 				config,
@@ -161,22 +173,29 @@ export async function loadTrafficReport(options: {
 				GROUP BY source, campaign ORDER BY visitors DESC LIMIT 25`,
 			),
 		]);
-		const rows = weekly.map(([week, host, pageviews, visitors]) => ({
-			weekStart: str(week).slice(0, 10),
-			host: str(host) || "(unknown)",
-			pageviews: num(pageviews),
-			visitors: num(visitors),
-		}));
-		const baselineVisitors = rows
-			.filter((row) => baselineWeeks.has(row.weekStart))
-			.reduce((total, row) => total + row.visitors, 0);
+		const visitorsByWeek = new Map(
+			totals.map(([start, visitors]) => [
+				str(start).slice(0, 10),
+				num(visitors),
+			]),
+		);
+		let baselineVisitors = 0;
+		for (const start of baselineWeeks) {
+			baselineVisitors += visitorsByWeek.get(start) ?? 0;
+		}
 		return {
 			configured: true,
 			error: null,
 			weeks,
+			weeklyVisitors: weeks.map((start) => visitorsByWeek.get(start) ?? 0),
 			baselineWeekly:
 				baselineWeeks.size > 0 ? baselineVisitors / baselineWeeks.size : null,
-			weekly: rows.filter((row) => row.weekStart >= weeks[0]!),
+			weekly: weekly.map(([start, host, pageviews, visitors]) => ({
+				weekStart: str(start).slice(0, 10),
+				host: str(host) || "(unknown)",
+				pageviews: num(pageviews),
+				visitors: num(visitors),
+			})),
 			referrers: referrers.map(([domain, visitors]) => ({
 				domain: str(domain) || "$direct",
 				visitors: num(visitors),
@@ -196,6 +215,7 @@ export async function loadTrafficReport(options: {
 			configured: true,
 			error: "PostHog did not answer; check the API key and project id.",
 			weeks,
+			weeklyVisitors: weeks.map(() => 0),
 			baselineWeekly: null,
 			...EMPTY,
 		};

@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "f7a4eb47-a511-457c-bd19-3de721ad417e",
+  "id": "ea8afb76-87a7-428a-8144-9ed6c00f8e04",
   "prevIds": [
     "1ee24511-d365-4a39-97c4-903bd2323e7a",
     "867379af-0919-4aa6-8dbd-2da3d7287185"
@@ -195,18 +195,18 @@
         "index",
         "public",
         "growth_send",
-        "growth_send_created_at_idx"
+        "growth_send_attempted_at_idx"
       ],
       "writes": [
-        "s|idx|public.growth_send_created_at_idx",
-        "n|idx|public.growth_send_created_at_idx",
-        "e|idx|public.growth_send_created_at_idx",
-        "n|rel|public.growth_send_created_at_idx"
+        "s|idx|public.growth_send_attempted_at_idx",
+        "n|idx|public.growth_send_attempted_at_idx",
+        "e|idx|public.growth_send_attempted_at_idx",
+        "n|rel|public.growth_send_attempted_at_idx"
       ],
       "reads": [
         "n|tbl|public.growth_send",
         "n|sch|public",
-        "n|col|public.growth_send.created_at"
+        "n|col|public.growth_send.attempted_at"
       ]
     },
     {
@@ -1033,6 +1033,22 @@
       "row": {
         "schema": "public",
         "table": "growth_send",
+        "name": "attempted_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
         "name": "mode",
         "type": "text",
         "typeSchema": null,
@@ -1391,11 +1407,11 @@
       "row": {
         "schema": "public",
         "table": "growth_send",
-        "name": "growth_send_created_at_idx",
+        "name": "growth_send_attempted_at_idx",
         "nameExplicit": true,
         "columns": [
           {
-            "value": "created_at",
+            "value": "attempted_at",
             "isExpression": false,
             "asc": true,
             "nullsFirst": false,

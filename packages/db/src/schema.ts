@@ -1468,7 +1468,8 @@ export type GrowthSendMode = (typeof GROWTH_SEND_MODES)[number];
 // mailing, "manual" sent by hand and logged. It outlives its prospect, so the
 // daily send cap and send totals stay right after a prospect is deleted. A
 // live row is written before Resend is called and holds a slot under the
-// daily cap; messageId is set once Resend accepts the email.
+// daily cap; messageId is set once Resend accepts the email. createdAt is the
+// first attempt; attemptedAt the latest, which the cap and totals count by.
 export const growthSend = snakeCase.table(
 	"growth_send",
 	{
@@ -1480,13 +1481,14 @@ export const growthSend = snakeCase.table(
 		campaignId: text().references(() => growthCampaign.id, {
 			onDelete: "set null",
 		}),
+		attemptedAt: timestamp().notNull().defaultNow(),
 		mode: text({ enum: GROWTH_SEND_MODES }).notNull(),
 		step: integer(),
 		// Resend idempotency key of a live send: one row per prospect step.
 		idempotencyKey: text().unique(),
 		messageId: text(),
 	},
-	(table) => [index("growth_send_created_at_idx").on(table.createdAt)],
+	(table) => [index("growth_send_attempted_at_idx").on(table.attemptedAt)],
 );
 
 export const providerListingRequest = snakeCase.table(

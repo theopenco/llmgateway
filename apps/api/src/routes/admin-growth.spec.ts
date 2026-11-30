@@ -6,6 +6,7 @@ import {
 	dayKey,
 	emptySeries,
 	shiftDays,
+	startOfUtcDay,
 	startOfUtcWeek,
 	weeklyRows,
 } from "@/lib/growth-metrics.js";
@@ -699,6 +700,113 @@ describe("admin growth routes", () => {
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 		});
 
+		it("asks before retrying an unresolved attempt older than a day", async () => {
+			live();
+			const fetchMock = vi.fn(
+				async () =>
+					new Response(JSON.stringify({ id: "email_forced" }), {
+						headers: jsonHeaders,
+					}),
+			);
+			vi.stubGlobal("fetch", fetchMock);
+			const created = await prospect();
+			const old = shiftDays(new Date(), -2);
+			await db.insert(tables.growthSend).values({
+				prospectId: created.id,
+				mode: "live",
+				step: 1,
+				idempotencyKey: `growth-${created.id}-step-1`,
+				createdAt: old,
+				attemptedAt: old,
+			});
+			const refused = await send(created.id);
+			expect(refused.status).toBe(428);
+			expect(fetchMock).not.toHaveBeenCalled();
+			const forced = await call(
+				cookie,
+				`/growth/prospects/${created.id}/send`,
+				{
+					method: "POST",
+					body: { subject: "hello", body: "Hi Ada", step: 1, force: true },
+				},
+			);
+			expect(forced.status).toBe(200);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(await db.select().from(tables.growthSend)).toEqual([
+				expect.objectContaining({ messageId: "email_forced" }),
+			]);
+		});
+
+		it("counts a retry from yesterday against today's cap", async () => {
+			const today = startOfUtcDay(new Date());
+			vi.useFakeTimers({ toFake: ["Date"] });
+			const tenHours = 10 * 3_600_000;
+			vi.setSystemTime(new Date(today.getTime() + tenHours));
+			try {
+				live("1");
+				const fetchMock = vi.fn();
+				vi.stubGlobal("fetch", fetchMock);
+				const created = await prospect();
+				const fourHours = 4 * 3_600_000;
+				const yesterday = new Date(today.getTime() - fourHours);
+				await db.insert(tables.growthSend).values([
+					{
+						prospectId: created.id,
+						mode: "live",
+						step: 1,
+						idempotencyKey: `growth-${created.id}-step-1`,
+						createdAt: yesterday,
+						attemptedAt: yesterday,
+					},
+					{
+						mode: "live",
+						messageId: "email_today",
+						createdAt: today,
+						attemptedAt: today,
+					},
+				]);
+				expect((await send(created.id)).status).toBe(429);
+				expect(fetchMock).not.toHaveBeenCalled();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("does not advance a sequence the target left during the send", async () => {
+			live();
+			const created = await prospect();
+			const [other] = await db
+				.insert(tables.growthCampaign)
+				.values({ name: "Other", channel: "cold_email" })
+				.returning();
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => {
+					await call(cookie, `/growth/prospects/${created.id}`, {
+						method: "PATCH",
+						body: { campaignId: other!.id },
+					});
+					return new Response(JSON.stringify({ id: "email_moved" }), {
+						headers: jsonHeaders,
+					});
+				}),
+			);
+			const res = await send(created.id);
+			expect(res.status).toBe(409);
+			expect(((await res.json()) as { message: string }).message).toMatch(
+				/moved to another campaign/,
+			);
+			const detail = await json<{
+				prospect: Prospect;
+				touches: { kind: string; messageId: string | null }[];
+			}>(await call(cookie, `/growth/prospects/${created.id}`));
+			expect(detail.prospect.sequenceStep).toBe(0);
+			expect(detail.touches).toContainEqual(
+				expect.objectContaining({ kind: "sent", messageId: "email_moved" }),
+			);
+			expect(await outreachSent()).toBe(1);
+		});
+
 		it("leaves dry runs out of Emails sent but counts manual sends", async () => {
 			vi.stubEnv("GROWTH_RESEND_API_KEY", "");
 			const created = await prospect();
@@ -874,6 +982,7 @@ describe("admin growth routes", () => {
 			Array.from({ length: 4 }, () => ({
 				mode: "manual" as const,
 				createdAt: shiftDays(new Date(), -10),
+				attemptedAt: shiftDays(new Date(), -10),
 			})),
 		);
 		expect(await baseline()).toBe(0);

@@ -43,6 +43,7 @@ CREATE TABLE "growth_send" (
 	"created_at" timestamp DEFAULT now() NOT NULL,
 	"prospect_id" text,
 	"campaign_id" text,
+	"attempted_at" timestamp DEFAULT now() NOT NULL,
 	"mode" text NOT NULL,
 	"step" integer,
 	"idempotency_key" text UNIQUE,
@@ -67,7 +68,7 @@ CREATE INDEX "growth_prospect_follow_up_idx" ON "growth_prospect" ("next_follow_
 CREATE INDEX "growth_prospect_campaign_id_idx" ON "growth_prospect" ("campaign_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "growth_prospect_campaign_email_idx" ON "growth_prospect" ("campaign_id","contact_email") WHERE campaign_id IS NOT NULL AND contact_email IS NOT NULL;--> statement-breakpoint
 CREATE UNIQUE INDEX "growth_prospect_unassigned_email_idx" ON "growth_prospect" ("contact_email") WHERE campaign_id IS NULL AND contact_email IS NOT NULL;--> statement-breakpoint
-CREATE INDEX "growth_send_created_at_idx" ON "growth_send" ("created_at");--> statement-breakpoint
+CREATE INDEX "growth_send_attempted_at_idx" ON "growth_send" ("attempted_at");--> statement-breakpoint
 CREATE INDEX "growth_touch_prospect_id_idx" ON "growth_touch" ("prospect_id","created_at");--> statement-breakpoint
 CREATE INDEX "growth_touch_created_at_idx" ON "growth_touch" ("created_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "growth_touch_message_id_idx" ON "growth_touch" ("message_id") WHERE message_id IS NOT NULL;--> statement-breakpoint

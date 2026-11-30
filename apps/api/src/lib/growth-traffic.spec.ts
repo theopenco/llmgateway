@@ -43,26 +43,36 @@ describe("loadTrafficReport", () => {
 				const body = JSON.parse(String(init.body));
 				bodies.push(body);
 				const query: string = body.query.query;
-				const results = query.includes("toStartOfWeek")
+				const results = query.includes("$host")
 					? [
-							["2026-07-06T00:00:00Z", "llmgateway.io", 30, 10],
-							["2026-07-13T00:00:00Z", null, 20, 6],
-							["2026-11-16T00:00:00Z", null, 10, 4],
+							["2026-11-16T00:00:00Z", "llmgateway.io", 8, 3],
+							["2026-11-16T00:00:00Z", null, 2, 2],
 						]
-					: query.includes("referring_domain")
-						? [[null, 7]]
-						: [["newsletter", null, 13, 2]];
+					: query.includes("toStartOfWeek")
+						? [
+								["2026-07-06", 10],
+								["2026-07-13", 6],
+								// Someone on both sites counts once.
+								["2026-11-16", 4],
+							]
+						: query.includes("referring_domain")
+							? [[null, 7]]
+							: [["newsletter", null, 13, 2]];
 				return new Response(JSON.stringify({ results }));
 			}),
 		);
 		const report = await loadTrafficReport(window);
-		expect(bodies).toHaveLength(3);
+		expect(bodies).toHaveLength(4);
 		for (const body of bodies) {
 			expect(body.query.filters).toEqual({ filterTestAccounts: true });
 			expect(body.query.query).toContain("{filters}");
 		}
-		// The weekly query reaches back to the baseline, far before the window.
+		// Sites are charted for the window; unique visitors also cover the
+		// baseline weeks, far before it.
 		expect(bodies[0]!.query.query).toContain(
+			"timestamp >= toDateTime('2026-09-07 00:00:00', 'UTC')",
+		);
+		expect(bodies[1]!.query.query).toContain(
 			"(timestamp >= toDateTime('2026-09-07 00:00:00', 'UTC') OR (timestamp >= toDateTime('2026-07-06 00:00:00', 'UTC') AND timestamp < toDateTime('2026-08-03 00:00:00', 'UTC')))",
 		);
 		expect(report).toEqual({
@@ -82,15 +92,21 @@ describe("loadTrafficReport", () => {
 				"2026-11-16",
 				"2026-11-23",
 			],
+			weeklyVisitors: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0],
 			// (10 + 6) visitors over the four baseline weeks.
 			baselineWeekly: 4,
-			// Baseline weeks outside the window are not charted.
 			weekly: [
 				{
 					weekStart: "2026-11-16",
+					host: "llmgateway.io",
+					pageviews: 8,
+					visitors: 3,
+				},
+				{
+					weekStart: "2026-11-16",
 					host: "(unknown)",
-					pageviews: 10,
-					visitors: 4,
+					pageviews: 2,
+					visitors: 2,
 				},
 			],
 			referrers: [{ domain: "$direct", visitors: 7 }],

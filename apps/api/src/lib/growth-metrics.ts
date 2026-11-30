@@ -294,13 +294,14 @@ export async function loadDailySeries(from: Date): Promise<DailySeries> {
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
 			FROM referral WHERE created_at >= ${since} GROUP BY 1`),
-		// Emails that went out: accepted by Resend, or sent by hand. Dry runs
-		// and live sends Resend never accepted are left out.
+		// Emails that went out, on the day of the attempt Resend accepted (or
+		// the day they were sent by hand). Dry runs and live sends Resend never
+		// accepted are left out.
 		daily(sql`
-			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
+			SELECT ${dayExpr("attempted_at")} AS day, count(*) AS value
 			FROM growth_send
 			WHERE (mode = 'manual' OR (mode = 'live' AND message_id IS NOT NULL))
-				AND created_at >= ${since}
+				AND attempted_at >= ${since}
 			GROUP BY 1`),
 		daily(sql`
 			SELECT ${dayExpr("created_at")} AS day, count(*) AS value
