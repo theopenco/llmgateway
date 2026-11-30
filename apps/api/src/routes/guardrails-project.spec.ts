@@ -272,6 +272,22 @@ describe("project guardrails API", () => {
 		});
 		expect(blockedTerms.status).toBe(400);
 
+		// Blank terms never match, so they do not fail the regex check.
+		const blankTerms = await authed("/guardrails/rules/test-org-id", {
+			method: "POST",
+			body: JSON.stringify({
+				name: "Blocked regex terms with blanks",
+				type: "blocked_terms",
+				config: {
+					type: "blocked_terms",
+					terms: ["", "   ", "secret-\\d+"],
+					matchType: "regex",
+					caseSensitive: false,
+				},
+			}),
+		});
+		expect(blankTerms.status).toBe(200);
+
 		const card = await authed("/guardrails/rules/test-org-id", {
 			method: "POST",
 			body: JSON.stringify(regexRule("(?:\\d{4}[- ]?){3}\\d{4}")),
