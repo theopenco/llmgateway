@@ -15,9 +15,9 @@ import {
 	ConversationScrollButton,
 	VirtualScrollContext,
 } from "@/components/ai-elements/conversation";
+import { Response } from "@/components/ai-elements/lazy-response";
 import { Loader } from "@/components/ai-elements/loader";
 import { Message, MessageContent } from "@/components/ai-elements/message";
-import { Response } from "@/components/ai-elements/response";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";

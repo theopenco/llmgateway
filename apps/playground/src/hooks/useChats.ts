@@ -37,9 +37,19 @@ export interface ChatMessage {
 export function useChats(organizationId?: string) {
 	const api = useApi();
 
-	return api.useQuery("get", "/chats", {
-		params: { query: organizationId ? { organizationId } : {} },
-	});
+	return api.useQuery(
+		"get",
+		"/chats",
+		{
+			params: { query: organizationId ? { organizationId } : {} },
+		},
+		{
+			// Chat history is always org-scoped (the dedicated Chat org backs the
+			// personal context). Firing before the org resolves double-fetches for
+			// members and sends a guaranteed-401 request for signed-out visitors.
+			enabled: !!organizationId,
+		},
+	);
 }
 
 export function useDataChat(chatId: string) {
