@@ -3931,6 +3931,11 @@ export const aggregationProgress = snakeCase.table(
 	(t) => [
 		uniqueIndex().on(t.job, t.bucketTimestamp),
 		index().on(t.bucketTimestamp),
+		// Prefix LIKE lookups (airside verification keys) cannot use the
+		// collation-aware unique index.
+		index("aggregation_progress_job_pattern_index").on(
+			t.job.op("text_pattern_ops"),
+		),
 	],
 );
 
