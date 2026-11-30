@@ -15,7 +15,10 @@ import {
 	ConversationScrollButton,
 	VirtualScrollContext,
 } from "@/components/ai-elements/conversation";
-import { Response } from "@/components/ai-elements/lazy-response";
+import {
+	Response,
+	preloadResponse,
+} from "@/components/ai-elements/lazy-response";
 import { Loader } from "@/components/ai-elements/loader";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -93,6 +96,10 @@ export const GroupChatUI = ({
 	const scrollToEnd = useCallback(() => {
 		virtualizerRef.current.scrollToEnd();
 	}, []);
+
+	// Warm the lazily loaded markdown stack after hydration so the first
+	// assistant message renders without waiting for its chunk.
+	useEffect(() => preloadResponse(), []);
 
 	useEffect(() => {
 		if (messages.length > 0 && wasAtEndRef.current) {
