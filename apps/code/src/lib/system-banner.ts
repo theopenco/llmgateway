@@ -17,6 +17,9 @@ export async function fetchSystemBanner(): Promise<SystemBanner | null> {
 	try {
 		const { data } = await client.GET("/public/banner", {
 			next: { revalidate: 30 },
+			// The root layout awaits this before streaming any HTML: a stalled
+			// backend must not hold every page until the socket times out.
+			signal: AbortSignal.timeout(1500),
 		});
 		return data?.banner ?? null;
 	} catch (error) {
