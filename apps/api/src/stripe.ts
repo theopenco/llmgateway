@@ -1043,6 +1043,20 @@ export async function finalizeDevPlanSetupSession(
 
 	const stripeCustomerId = await ensureStripeCustomer(organizationId);
 
+	// A setup session activates one subscription. Once that plan ends the org's
+	// devPlan columns are cleared, so only the subscription's own status tells a
+	// replayed session from a fresh one.
+	const existingSubscription = await findDevPlanSubscriptionForSetupSession(
+		stripeCustomerId,
+		sessionId,
+	);
+	if (
+		existingSubscription?.status === "canceled" ||
+		existingSubscription?.status === "incomplete_expired"
+	) {
+		return { status: "invalid_session", reason: "subscription_ended" };
+	}
+
 	await getStripe().customers.update(stripeCustomerId, {
 		invoice_settings: { default_payment_method: paymentMethod.id },
 	});
@@ -1069,10 +1083,6 @@ export async function finalizeDevPlanSetupSession(
 	// writer has filled in devPlanStripeSubscriptionId yet — the loser then
 	// reports already_processed so it doesn't double-insert the transaction
 	// row or re-send notifications.
-	const existingSubscription = await findDevPlanSubscriptionForSetupSession(
-		stripeCustomerId,
-		sessionId,
-	);
 	const stripeIdempotencyKey = `devpass-sub:${organizationId}:${sessionId}`;
 	const subscription =
 		existingSubscription ??
