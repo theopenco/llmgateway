@@ -638,6 +638,26 @@ describe("dev-plan PAYG top-up", () => {
 		expect((await res.json()).message).toContain("Update your payment method");
 	});
 
+	it("does not answer a key still in use as a refused card", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.create.mockRejectedValue(
+			Object.assign(
+				new Error("There is currently another in-progress request."),
+				{
+					type: "StripeInvalidRequestError",
+					code: "idempotency_key_in_use",
+					statusCode: 409,
+				},
+			),
+		);
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).not.toBe(402);
+	});
+
 	it("surfaces a declined card as 402", async () => {
 		await insertOrg();
 		stripeMock.paymentIntents.create.mockRejectedValue(

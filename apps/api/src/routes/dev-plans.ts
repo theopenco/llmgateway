@@ -17,6 +17,11 @@ import {
 	refineCancellationComments,
 } from "@/lib/dev-plan-cancellation.js";
 import { devPlanInvoiceLine } from "@/lib/dev-plan-invoice-line.js";
+import {
+	DEVPASS_CHARGE_MODE,
+	devPassTopUpGateGrossUsd,
+	devPassTopUpGateKey,
+} from "@/lib/devpass-charge.js";
 import { voidPendingCycleRenewalInvoices } from "@/lib/pending-renewal.js";
 import {
 	renewalPaymentResultSchema,
@@ -3749,6 +3754,14 @@ async function createDevPassCharge(
 				...(onSession
 					? { payment_method_types: ["card"] }
 					: { off_session: true }),
+				// Lets the failure webhook tell a probe that goes on-session next
+				// from a charge that really failed.
+				metadata: {
+					...params.metadata,
+					chargeMode: onSession
+						? DEVPASS_CHARGE_MODE.onSession
+						: DEVPASS_CHARGE_MODE.offSession,
+				},
 			},
 			{
 				idempotencyKey: onSession
@@ -3864,6 +3877,14 @@ async function findResetPassPaymentIntent(
 	organizationId: string,
 	purchaseId: string,
 ): Promise<Stripe.PaymentIntent | null> {
+	// One attempt can leave two intents (an off-session one that needed the
+	// cardholder, then the on-session one), so the most advanced one wins.
+	const order = ["succeeded", "processing", "requires_action"];
+	const rank = (intent: Stripe.PaymentIntent) => {
+		const index = order.indexOf(intent.status);
+		return index === -1 ? order.length : index;
+	};
+	let best: Stripe.PaymentIntent | null = null;
 	for (const customerId of new Set(customerIds)) {
 		let startingAfter: string | undefined;
 		for (;;) {
@@ -3872,14 +3893,18 @@ async function findResetPassPaymentIntent(
 				limit: 100,
 				...(startingAfter && { starting_after: startingAfter }),
 			});
-			const match = page.data.find(
-				(intent) =>
+			for (const intent of page.data) {
+				if (
 					intent.metadata?.kind === "dev_plan_reset_pass" &&
 					intent.metadata.organizationId === organizationId &&
-					intent.metadata.purchaseId === purchaseId,
-			);
-			if (match) {
-				return match;
+					intent.metadata.purchaseId === purchaseId &&
+					(!best || rank(intent) < rank(best))
+				) {
+					best = intent;
+				}
+			}
+			if (best?.status === "succeeded") {
+				return best;
 			}
 			const last = page.data.at(-1);
 			if (!page.has_more || !last) {
@@ -3888,7 +3913,7 @@ async function findResetPassPaymentIntent(
 			startingAfter = last.id;
 		}
 	}
-	return null;
+	return best;
 }
 
 // The customers a Reset Pass can be charged under (resolveDevPassChargeTarget):
@@ -4052,7 +4077,8 @@ async function chargeResetPass(
 		// a detached card): no money moved, and the member can act on it.
 		if (
 			!idempotencyMismatch &&
-			stripeErr?.type === "StripeInvalidRequestError"
+			stripeErr?.type === "StripeInvalidRequestError" &&
+			stripeErr.statusCode === 400
 		) {
 			logger.error(
 				"Reset Pass charge refused by Stripe",
@@ -4352,10 +4378,7 @@ devPlans.openapi(topUpCredits, async (c) => {
 	// DevPass PAYG top-ups land in organization.credits like dashboard top-ups,
 	// so they get the same tier-based velocity gate — before any Stripe
 	// interaction, reserving the worst-case (international-fee) gross.
-	const gateGrossUsd = calculateFees({
-		amount,
-		isInternational: true,
-	}).totalAmount;
+	const gateGrossUsd = devPassTopUpGateGrossUsd(amount);
 
 	// Client retries reuse the same purchaseId, and the Stripe idempotency key
 	// below collapses them into ONE PaymentIntent — so the gate and its
@@ -4364,7 +4387,7 @@ devPlans.openapi(topUpCredits, async (c) => {
 	// NX marker makes the gate idempotent; retries skip it (the original
 	// attempt's reservation still covers the amount). On failure the marker is
 	// cleared with the reservation so a fresh retry re-gates.
-	const gateMarkerKey = `topup_velocity:devpass_gate:${personalOrg.id}:${purchaseId}`;
+	const gateMarkerKey = devPassTopUpGateKey(personalOrg.id, purchaseId);
 	let firstGateAttempt = true;
 	try {
 		firstGateAttempt =
@@ -4434,6 +4457,9 @@ devPlans.openapi(topUpCredits, async (c) => {
 					isInternational: isInternational.toString(),
 					userEmail: user.email,
 					userId: user.id,
+					// Frees the velocity reservation if the cardholder fails the
+					// bank's challenge (handlePaymentIntentFailed).
+					purchaseId,
 				},
 			},
 			`dev-plan-topup:${personalOrg.id}:${purchaseId}`,
@@ -4442,7 +4468,11 @@ devPlans.openapi(topUpCredits, async (c) => {
 	} catch (err) {
 		// The charge did not go through — free the velocity reservation.
 		await releaseGate();
-		const stripeErr = err as { type?: string; code?: string };
+		const stripeErr = err as {
+			type?: string;
+			code?: string;
+			statusCode?: number;
+		};
 		const cardErrorMessage = getStripeCardErrorMessage(err);
 		if (cardErrorMessage || stripeErr?.code === "card_declined") {
 			logger.warn("DevPass credit top-up declined", { code: stripeErr.code });
@@ -4463,8 +4493,13 @@ devPlans.openapi(topUpCredits, async (c) => {
 			});
 		}
 		// Stripe refused the request itself (a card it can't charge this way,
-		// a detached card): no money moved, and the member can act on it.
-		if (stripeErr?.type === "StripeInvalidRequestError") {
+		// a detached card): no money moved, and the member can act on it. A
+		// 409 (the key is still in use) is no refusal, so it is not answered
+		// as one.
+		if (
+			stripeErr?.type === "StripeInvalidRequestError" &&
+			stripeErr.statusCode === 400
+		) {
 			logger.error(
 				"DevPass credit top-up refused by Stripe",
 				err instanceof Error ? err : new Error(String(err)),

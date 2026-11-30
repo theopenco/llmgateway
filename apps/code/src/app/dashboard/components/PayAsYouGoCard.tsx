@@ -137,7 +137,12 @@ export default function PayAsYouGoCard({
 					const confirmation = await stripe.confirmCardPayment(
 						result.clientSecret,
 					);
-					if (confirmation.error) {
+					// A retried challenge can report an error for an intent that
+					// already went through; that purchase is paid.
+					if (
+						confirmation.error &&
+						confirmation.error.payment_intent?.status !== "succeeded"
+					) {
 						// The bank declined or the challenge was closed: nothing was
 						// charged, so the next click starts a new attempt.
 						rotatePurchaseId();

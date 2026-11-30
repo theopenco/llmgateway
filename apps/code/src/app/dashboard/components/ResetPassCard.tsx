@@ -237,7 +237,12 @@ export default function ResetPassCard({
 						const confirmation = await stripe.confirmCardPayment(
 							data.clientSecret,
 						);
-						if (confirmation.error) {
+						// A retried challenge can report an error for an intent that
+						// already went through; that purchase is paid.
+						if (
+							confirmation.error &&
+							confirmation.error.payment_intent?.status !== "succeeded"
+						) {
 							// Nothing was charged; the next purchase is a new attempt.
 							rememberPendingPurchase(null);
 							toast.error(

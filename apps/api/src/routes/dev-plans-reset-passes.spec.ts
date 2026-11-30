@@ -590,6 +590,45 @@ describe("reset pass purchase", () => {
 		expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1);
 	});
 
+	it("reports the on-session intent of an attempt that also left a failed off-session one", async () => {
+		await insertOrg();
+		const purchaseId = "attempt-two-intents";
+		const metadata = {
+			kind: "dev_plan_reset_pass",
+			organizationId: ORG_ID,
+			devPlan: "pro",
+			purchaseId,
+		};
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [
+				{
+					id: "pi_off_session_failed",
+					status: "requires_payment_method",
+					amount: PRO_PASS_CENTS,
+					amount_received: 0,
+					customer: "cus_reset_pass",
+					metadata,
+				},
+				{
+					id: "pi_on_session_paid",
+					status: "succeeded",
+					amount: PRO_PASS_CENTS,
+					amount_received: PRO_PASS_CENTS,
+					customer: "cus_reset_pass",
+					metadata,
+				},
+			],
+		});
+
+		const res = await purchaseRequest(token, purchaseId);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			status: "succeeded",
+			devPlanResetPasses: 1,
+		});
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+	});
+
 	it("charges a subscription card under the subscription's duplicate customer", async () => {
 		await insertOrg();
 		stripeMock.subscriptions.retrieve.mockResolvedValue({
