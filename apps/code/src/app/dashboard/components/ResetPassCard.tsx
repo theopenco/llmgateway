@@ -18,7 +18,9 @@ import {
 	AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
+import { loadStripeInstance } from "@/lib/stripe";
 
 import {
 	DEV_PLAN_RESET_PASS_PURCHASE_MAX_CYCLE_USAGE,
@@ -154,6 +156,9 @@ export default function ResetPassCard({
 }: ResetPassCardProps) {
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const { stripePublishableKey } = useAppConfig();
+	// The bank's authentication challenge is open for the current purchase.
+	const [authenticating, setAuthenticating] = useState(false);
 	const [stampOverlay, setStampOverlay] = useState<
 		{ kind: "redeemed" } | { kind: "purchased"; amount: number } | null
 	>(null);
@@ -218,7 +223,35 @@ export default function ResetPassCard({
 		"post",
 		"/dev-plans/reset-pass/purchase",
 		{
-			onSuccess: async (data) => {
+			onSuccess: async (data, variables) => {
+				if (data.status === "requires_action") {
+					// The bank wants the cardholder to authenticate (3DS, India-issued
+					// cards). Once confirmed, the same purchase id collects the pass.
+					setAuthenticating(true);
+					try {
+						const stripe = await loadStripeInstance(stripePublishableKey);
+						if (!stripe) {
+							toast.error("Stripe is not ready. Please refresh and try again.");
+							return;
+						}
+						const confirmation = await stripe.confirmCardPayment(
+							data.clientSecret,
+						);
+						if (confirmation.error) {
+							// Nothing was charged; the next purchase is a new attempt.
+							rememberPendingPurchase(null);
+							toast.error(
+								confirmation.error.message ??
+									"Your bank did not confirm the payment. Try again.",
+							);
+							return;
+						}
+					} finally {
+						setAuthenticating(false);
+					}
+					purchaseMutation.mutate(variables);
+					return;
+				}
 				rememberPendingPurchase(null);
 				setStampOverlay({ kind: "purchased", amount: data.amount });
 				setTimeout(() => setStampOverlay(null), 2200);
@@ -422,9 +455,9 @@ export default function ResetPassCard({
 									<Button
 										size="sm"
 										variant={available === 0 ? "default" : "outline"}
-										disabled={purchaseMutation.isPending}
+										disabled={purchaseMutation.isPending || authenticating}
 									>
-										{purchaseMutation.isPending ? (
+										{purchaseMutation.isPending || authenticating ? (
 											<Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
 										) : null}
 										{pendingPurchaseId

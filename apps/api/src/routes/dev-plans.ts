@@ -3720,6 +3720,53 @@ interface DevPassChargeTarget {
 	customerId: string;
 	paymentMethodId: string;
 	isInternational: boolean;
+	// India-issued: RBI rules require an e-mandate for off-session card
+	// payments, which a DevPass card does not carry, so Stripe refuses them.
+	needsCardholder: boolean;
+}
+
+/**
+ * Charges a DevPass card for a purchase the member just confirmed in the
+ * dashboard. It runs off-session first, so the card's earlier authentication
+ * lets Stripe skip a challenge. When the card needs its holder anyway (an
+ * India-issued card, or a bank that asks for authentication), it runs
+ * on-session instead: Stripe then returns `requires_action`, and the
+ * dashboard completes the challenge with Stripe.js.
+ */
+async function createDevPassCharge(
+	params: Omit<
+		Stripe.PaymentIntentCreateParams,
+		"confirm" | "off_session" | "payment_method_types"
+	>,
+	idempotencyKey: string,
+	needsCardholder: boolean,
+): Promise<Stripe.PaymentIntent> {
+	const create = async (onSession: boolean) =>
+		await getStripe().paymentIntents.create(
+			{
+				...params,
+				confirm: true,
+				...(onSession
+					? { payment_method_types: ["card"] }
+					: { off_session: true }),
+			},
+			{
+				idempotencyKey: onSession
+					? `${idempotencyKey}:on-session`
+					: idempotencyKey,
+			},
+		);
+	if (needsCardholder) {
+		return await create(true);
+	}
+	try {
+		return await create(false);
+	} catch (err) {
+		if ((err as { code?: string })?.code !== "authentication_required") {
+			throw err;
+		}
+		return await create(true);
+	}
 }
 
 // Resolves the card for off-session DevPass charges and the Stripe customer
@@ -3763,6 +3810,7 @@ async function resolveDevPassChargeTarget(
 			customerId: ownerId,
 			paymentMethodId,
 			isInternational: Boolean(country) && country !== "US",
+			needsCardholder: country === "IN",
 		};
 	};
 
@@ -3946,23 +3994,19 @@ async function chargeResetPass(
 	const tier = personalOrg.devPlan;
 	const price = DEV_PLAN_RESET_PASS_PRICES[tier];
 	const stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
-	const { customerId, paymentMethodId } = await resolveDevPassChargeTarget(
-		personalOrg,
-		stripeCustomerId,
-	);
+	const { customerId, paymentMethodId, needsCardholder } =
+		await resolveDevPassChargeTarget(personalOrg, stripeCustomerId);
 
 	// `kind` (not `baseAmount`) in the metadata keeps this PaymentIntent out
 	// of handlePaymentIntentSucceeded's credit top-up path and routes it to
 	// the Reset Pass fulfilment recovery branch instead.
 	try {
-		return await getStripe().paymentIntents.create(
+		return await createDevPassCharge(
 			{
 				amount: Math.round(price * 100),
 				currency: "usd",
 				customer: customerId,
 				payment_method: paymentMethodId,
-				off_session: true,
-				confirm: true,
 				description: `DevPass Reset Pass (${tier.toUpperCase()})`,
 				metadata: {
 					organizationId: personalOrg.id,
@@ -3973,9 +4017,8 @@ async function chargeResetPass(
 					userId: user.id,
 				},
 			},
-			{
-				idempotencyKey: `dev-plan-reset-pass:${personalOrg.id}:${purchaseId}`,
-			},
+			`dev-plan-reset-pass:${personalOrg.id}:${purchaseId}`,
+			needsCardholder,
 		);
 	} catch (err) {
 		// Stripe raises StripeCardError when the saved card can't be charged
@@ -4005,6 +4048,22 @@ async function chargeResetPass(
 			stripeErr?.type === "StripeIdempotencyError" ||
 			stripeErr?.code === "idempotency_error";
 		const stripeServerError = (stripeErr?.statusCode ?? 0) >= 500;
+		// Stripe refused the request itself (a card it can't charge this way,
+		// a detached card): no money moved, and the member can act on it.
+		if (
+			!idempotencyMismatch &&
+			stripeErr?.type === "StripeInvalidRequestError"
+		) {
+			logger.error(
+				"Reset Pass charge refused by Stripe",
+				err instanceof Error ? err : new Error(String(err)),
+				{ organizationId: personalOrg.id, code: stripeErr.code },
+			);
+			throw new HTTPException(402, {
+				message:
+					"Your card can't be charged for this pass. Update your payment method on the billing page and try again.",
+			});
+		}
 		if (!idempotencyMismatch && !stripeServerError) {
 			throw err;
 		}
@@ -4052,12 +4111,24 @@ const purchaseResetPass = createRoute({
 		200: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						success: z.boolean(),
-						// Purchased passes now redeemable on the current tier.
-						devPlanResetPasses: z.number(),
-						amount: z.number(),
-					}),
+					schema: z.union([
+						z.object({
+							success: z.literal(true),
+							status: z.literal("succeeded"),
+							// Purchased passes now redeemable on the current tier.
+							devPlanResetPasses: z.number(),
+							amount: z.number(),
+						}),
+						// The bank wants the cardholder to authenticate: confirm with
+						// Stripe.js, then repeat the request with the same purchaseId
+						// to collect the pass.
+						z.object({
+							success: z.literal(false),
+							status: z.literal("requires_action"),
+							clientSecret: z.string(),
+							amount: z.number(),
+						}),
+					]),
 				},
 			},
 			description: "Reset Pass purchased successfully",
@@ -4126,6 +4197,18 @@ devPlans.openapi(purchaseResetPass, async (c) => {
 		});
 	}
 
+	if (
+		paymentIntent.status === "requires_action" &&
+		paymentIntent.client_secret
+	) {
+		return c.json({
+			success: false as const,
+			status: "requires_action" as const,
+			clientSecret: paymentIntent.client_secret,
+			amount: new Decimal(paymentIntent.amount).div(100).toNumber(),
+		});
+	}
+
 	if (paymentIntent.status !== "succeeded") {
 		throw new HTTPException(402, {
 			message:
@@ -4160,7 +4243,8 @@ devPlans.openapi(purchaseResetPass, async (c) => {
 	});
 
 	return c.json({
-		success: true,
+		success: true as const,
+		status: "succeeded" as const,
 		devPlanResetPasses:
 			updatedOrg && updatedOrg.devPlan !== "none"
 				? getPurchasedResetPasses(updatedOrg, updatedOrg.devPlan)
@@ -4207,14 +4291,26 @@ const topUpCredits = createRoute({
 		200: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						success: z.boolean(),
-						// Total charged including fees.
-						totalAmount: z.number(),
-					}),
+					schema: z.union([
+						z.object({
+							success: z.literal(true),
+							status: z.literal("succeeded"),
+							// Total charged including fees.
+							totalAmount: z.number(),
+						}),
+						// The bank wants the cardholder to authenticate (3DS, or an
+						// India-issued card): confirm with Stripe.js, then the
+						// payment_intent.succeeded webhook credits the balance.
+						z.object({
+							success: z.literal(false),
+							status: z.literal("requires_action"),
+							clientSecret: z.string(),
+							totalAmount: z.number(),
+						}),
+					]),
 				},
 			},
-			description: "Credits topped up successfully",
+			description: "Credits topped up, or authentication required",
 		},
 	},
 });
@@ -4310,7 +4406,8 @@ devPlans.openapi(topUpCredits, async (c) => {
 		await releaseGate();
 		throw err;
 	}
-	const { customerId, paymentMethodId, isInternational } = chargeTarget;
+	const { customerId, paymentMethodId, isInternational, needsCardholder } =
+		chargeTarget;
 	const feeBreakdown = calculateFees({ amount, isInternational });
 
 	// `baseAmount` in the metadata routes this PaymentIntent through
@@ -4322,14 +4419,12 @@ devPlans.openapi(topUpCredits, async (c) => {
 	// collapsed charge is only credited once.
 	let paymentIntent: Stripe.PaymentIntent;
 	try {
-		paymentIntent = await getStripe().paymentIntents.create(
+		paymentIntent = await createDevPassCharge(
 			{
 				amount: Math.round(feeBreakdown.totalAmount * 100),
 				currency: "usd",
 				customer: customerId,
 				payment_method: paymentMethodId,
-				off_session: true,
-				confirm: true,
 				description: `Credit purchase for ${amount} USD (including fees)`,
 				metadata: {
 					organizationId: personalOrg.id,
@@ -4341,7 +4436,8 @@ devPlans.openapi(topUpCredits, async (c) => {
 					userId: user.id,
 				},
 			},
-			{ idempotencyKey: `dev-plan-topup:${personalOrg.id}:${purchaseId}` },
+			`dev-plan-topup:${personalOrg.id}:${purchaseId}`,
+			needsCardholder,
 		);
 	} catch (err) {
 		// The charge did not go through — free the velocity reservation.
@@ -4366,7 +4462,34 @@ devPlans.openapi(topUpCredits, async (c) => {
 					"This purchase attempt was already submitted with different details. Start a new attempt and try again.",
 			});
 		}
+		// Stripe refused the request itself (a card it can't charge this way,
+		// a detached card): no money moved, and the member can act on it.
+		if (stripeErr?.type === "StripeInvalidRequestError") {
+			logger.error(
+				"DevPass credit top-up refused by Stripe",
+				err instanceof Error ? err : new Error(String(err)),
+				{ organizationId: personalOrg.id, code: stripeErr.code },
+			);
+			throw new HTTPException(402, {
+				message:
+					"Your card can't be charged for this top-up. Update your payment method on the billing page and try again.",
+			});
+		}
 		throw err;
+	}
+
+	if (
+		paymentIntent.status === "requires_action" &&
+		paymentIntent.client_secret
+	) {
+		// The reservation stays: the charge can still succeed once the member
+		// authenticates, and the webhook credits it then.
+		return c.json({
+			success: false as const,
+			status: "requires_action" as const,
+			clientSecret: paymentIntent.client_secret,
+			totalAmount: feeBreakdown.totalAmount,
+		});
 	}
 
 	if (paymentIntent.status !== "succeeded") {
@@ -4389,7 +4512,8 @@ devPlans.openapi(topUpCredits, async (c) => {
 	});
 
 	return c.json({
-		success: true,
+		success: true as const,
+		status: "succeeded" as const,
 		totalAmount: feeBreakdown.totalAmount,
 	});
 });

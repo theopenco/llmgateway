@@ -518,6 +518,78 @@ describe("reset pass purchase", () => {
 		expect((await getOrg()).devPlanResetPassesPro).toBe(1);
 	});
 
+	it("charges an India-issued card on-session, then grants the pass once it is authenticated", async () => {
+		await insertOrg();
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass",
+			card: { country: "IN" },
+		});
+		stripeMock.paymentIntents.create.mockImplementation(
+			async (params: {
+				amount: number;
+				off_session?: boolean;
+				metadata: Record<string, string>;
+			}) => {
+				if (params.off_session) {
+					throw Object.assign(
+						new Error(
+							"You must provide a mandate for off-session card payments made with cards issued in India.",
+						),
+						{ type: "StripeInvalidRequestError", statusCode: 400 },
+					);
+				}
+				return {
+					id: "pi_reset_on_session",
+					status: "requires_action",
+					client_secret: "pi_reset_on_session_secret",
+					amount: params.amount,
+					amount_received: 0,
+					metadata: params.metadata,
+				};
+			},
+		);
+
+		const purchaseId = "attempt-india-1";
+		const first = await purchaseRequest(token, purchaseId);
+		expect(first.status).toBe(200);
+		expect(await first.json()).toEqual({
+			success: false,
+			status: "requires_action",
+			clientSecret: "pi_reset_on_session_secret",
+			amount: DEV_PLAN_RESET_PASS_PRICES.pro,
+		});
+		const [params, options] = stripeMock.paymentIntents.create.mock.calls[0];
+		expect(params.off_session).toBeUndefined();
+		expect(params.payment_method_types).toEqual(["card"]);
+		expect(options.idempotencyKey).toBe(
+			`dev-plan-reset-pass:${ORG_ID}:${purchaseId}:on-session`,
+		);
+		expect((await getOrg()).devPlanResetPassesPro).toBe(0);
+
+		// The member passed the bank's challenge; the dashboard repeats the
+		// purchase with the same id and collects the pass.
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [
+				{
+					id: "pi_reset_on_session",
+					status: "succeeded",
+					amount: PRO_PASS_CENTS,
+					amount_received: PRO_PASS_CENTS,
+					customer: "cus_reset_pass",
+					metadata: params.metadata,
+				},
+			],
+		});
+		const second = await purchaseRequest(token, purchaseId);
+		expect(second.status).toBe(200);
+		expect(await second.json()).toMatchObject({
+			success: true,
+			status: "succeeded",
+			devPlanResetPasses: 1,
+		});
+		expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1);
+	});
+
 	it("charges a subscription card under the subscription's duplicate customer", async () => {
 		await insertOrg();
 		stripeMock.subscriptions.retrieve.mockResolvedValue({
@@ -588,6 +660,7 @@ describe("reset pass purchase", () => {
 		const body = await res.json();
 		expect(body).toEqual({
 			success: true,
+			status: "succeeded",
 			devPlanResetPasses: 1,
 			amount: DEV_PLAN_RESET_PASS_PRICES.pro,
 		});
