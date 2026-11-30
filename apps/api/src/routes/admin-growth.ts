@@ -67,10 +67,9 @@ adminGrowth.use("/*", adminMiddleware);
 const GOAL_SETTING_ID = "growth_goal";
 const DEFAULT_FOLLOW_UP_DAYS = 4;
 const PROSPECT_PAGE_SIZE = 200;
-// Serialises live-send reservations, so two sends cannot both take the last
-// slot under the daily cap.
-const SEND_CAP_LOCK = 0x67726f77;
-const GOAL_LOCK = 0x676f616c;
+// Its row is locked while a live send is reserved, so two sends cannot both
+// take the last slot under the daily cap.
+const SEND_CAP_SETTING_ID = "growth_send_cap";
 // Resend keeps an idempotency key for 24 hours. An unresolved attempt older
 // than this is not retried blindly: the same key could deliver a second copy.
 const REPLAY_WINDOW_MS = 23 * 60 * 60 * 1000;
@@ -219,6 +218,24 @@ function publicGoal(goal: GrowthGoal): z.infer<typeof goalSchema> {
 		multiplier: goal.multiplier,
 		deadline: goal.deadline,
 	};
+}
+
+type GrowthTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Holds the setting's row lock until the transaction ends, creating an empty
+ * row first so the first writer has one to lock.
+ */
+async function lockSetting(tx: GrowthTx, id: string): Promise<void> {
+	await tx
+		.insert(tables.systemSetting)
+		.values({ id, enabled: false })
+		.onConflictDoNothing();
+	await tx
+		.select({ id: tables.systemSetting.id })
+		.from(tables.systemSetting)
+		.where(eq(tables.systemSetting.id, id))
+		.for("update");
 }
 
 async function readGoal(
@@ -389,7 +406,7 @@ adminGrowth.openapi(updateGoal, async (c) => {
 	// One save at a time: an edit must not write back a baseline that a reset
 	// replaced while it ran.
 	const next = await db.transaction(async (tx) => {
-		await tx.execute(sql`SELECT pg_advisory_xact_lock(${GOAL_LOCK})`);
+		await lockSetting(tx, GOAL_SETTING_ID);
 		const { goal, saved } = await readGoal(now, tx);
 		const keep = saved && !body.resetBaseline;
 		const baselineEnd = keep ? goal.baselineEnd : freshEnd;
@@ -1445,7 +1462,7 @@ async function reserveLiveSend(
 	force: boolean,
 ): Promise<SendReservation> {
 	return await db.transaction(async (tx) => {
-		await tx.execute(sql`SELECT pg_advisory_xact_lock(${SEND_CAP_LOCK})`);
+		await lockSetting(tx, SEND_CAP_SETTING_ID);
 		const existing = await tx.query.growthSend.findFirst({
 			where: { idempotencyKey: { eq: idempotencyKey } },
 		});
