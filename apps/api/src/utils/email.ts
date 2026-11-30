@@ -459,7 +459,7 @@ export function generateDevPlanDuplicateCardEmailHtml(
 	organizationName: string,
 ): string {
 	const escapedOrgName = escapeHtml(organizationName);
-	const codeUrl = process.env.CODE_URL ?? "https://code.llmgateway.io";
+	const codeUrl = process.env.CODE_URL ?? "https://devpass.llmgateway.io";
 	const dashboardUrl = `${codeUrl}/dashboard`;
 
 	return `
@@ -529,7 +529,7 @@ export function generateDevPlanDuplicateCardEmailHtml(
 export function generateDevPlanCancellationFeedbackEmailHtml(
 	recipientEmail: string,
 ): string {
-	const codeUrl = process.env.CODE_URL ?? "https://code.llmgateway.io";
+	const codeUrl = process.env.CODE_URL ?? "https://devpass.llmgateway.io";
 	const feedbackUrl = `${codeUrl}/dashboard/feedback/dev-plan-cancellation`;
 
 	return `

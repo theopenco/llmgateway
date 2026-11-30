@@ -439,6 +439,54 @@ describe("worker", () => {
 			);
 		});
 
+		test("charges a devpass card under the subscription's duplicate customer", async () => {
+			await db.insert(tables.user).values({
+				id: "devpass-dup-user",
+				email: "devpass-dup@example.com",
+			});
+			await db.insert(tables.organization).values({
+				id: "org-devpass-dup",
+				name: "DevPass Duplicate Customer",
+				billingEmail: "billing@example.com",
+				kind: "devpass",
+				devPlan: "pro",
+				devPlanPaygEnabled: true,
+				devPlanStripeSubscriptionId: "sub_devpass_dup",
+				credits: "2",
+				autoTopUpEnabled: true,
+				autoTopUpThreshold: "10",
+				autoTopUpAmount: "25",
+				stripeCustomerId: "cus_devpass_org",
+			});
+			await db.insert(tables.userOrganization).values({
+				userId: "devpass-dup-user",
+				organizationId: "org-devpass-dup",
+				role: "owner",
+			});
+
+			stripeMock.subscriptions.retrieve.mockResolvedValue({
+				customer: "cus_devpass_duplicate",
+				default_payment_method: "pm_devpass_dup",
+			});
+			stripeMock.paymentMethods.retrieve.mockResolvedValue({
+				customer: "cus_devpass_duplicate",
+				card: { country: "US" },
+			});
+			stripeMock.paymentIntents.create.mockResolvedValue({
+				id: "pi_devpass_dup_topup",
+				status: "succeeded",
+			});
+
+			await processAutoTopUp();
+
+			const params = stripeMock.paymentIntents.create.mock.calls
+				.map(([call]) => call)
+				.find((call) => call.metadata.organizationId === "org-devpass-dup");
+			expect(params.payment_method).toBe("pm_devpass_dup");
+			expect(params.customer).toBe("cus_devpass_duplicate");
+			expect(params.metadata.organizationId).toBe("org-devpass-dup");
+		});
+
 		test("never requests 3DS, whatever the platform setting says", async () => {
 			vi.clearAllMocks();
 			// Both levers on at once: the admin dashboard row and the env

@@ -415,6 +415,27 @@ describe("dev plan renewal recovery after a card update", () => {
 		expect((await getOutstandingInvoice()).status).toBe(500);
 	});
 
+	it("attaches the new card to the subscription's duplicate customer", async () => {
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			id: SUBSCRIPTION_ID,
+			customer: "cus_dev_plan_duplicate",
+		});
+		const response = await updateCard();
+		expect(response.status).toBe(200);
+		expect(stripeMock.paymentMethods.attach).toHaveBeenCalledWith(
+			"pm_new_card",
+			{ customer: "cus_dev_plan_duplicate" },
+		);
+		expect(stripeMock.customers.update).toHaveBeenCalledWith(
+			"cus_dev_plan_duplicate",
+			{ invoice_settings: { default_payment_method: "pm_new_card" } },
+		);
+		expect(stripeMock.subscriptions.update).toHaveBeenCalledWith(
+			SUBSCRIPTION_ID,
+			{ default_payment_method: "pm_new_card" },
+		);
+	});
+
 	it("immediately pays the failed renewal with the saved card", async () => {
 		const response = await updateCard();
 		expect(response.status).toBe(200);
