@@ -14,9 +14,11 @@ import {
 	eq,
 	isNotNull,
 	isNull,
+	sql,
 	tables,
 	type SQL,
 } from "@llmgateway/db";
+import { CONTENT_FILTER_BLOCK_GROUPS } from "@llmgateway/shared";
 import { getReportedFlaggedPayloadExpiry } from "@llmgateway/shared/flagged-payload";
 import { decryptFlaggedPayload } from "@llmgateway/shared/flagged-payload-crypto";
 
@@ -166,6 +168,7 @@ const listFlaggedPayloads = createRoute({
 		query: z.object({
 			organizationId: z.string().optional(),
 			reported: z.enum(["true", "false"]).optional(),
+			group: z.enum(CONTENT_FILTER_BLOCK_GROUPS).optional(),
 			limit: z.coerce.number().int().min(1).max(100).default(50).optional(),
 			offset: z.coerce.number().int().min(0).default(0).optional(),
 		}),
@@ -202,6 +205,11 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 	} else if (query.reported === "false") {
 		conditions.push(isNull(payload.reportedAt));
 	}
+	if (query.group) {
+		conditions.push(
+			sql`${payload.matchedGroups} @> ${JSON.stringify([query.group])}::jsonb`,
+		);
+	}
 	const where = conditions.length > 0 ? and(...conditions) : undefined;
 
 	await logPlatformAuditEvent({
@@ -215,6 +223,7 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 				limit,
 				offset,
 				...(query.reported ? { reported: query.reported } : {}),
+				...(query.group ? { group: query.group } : {}),
 			},
 		},
 	});

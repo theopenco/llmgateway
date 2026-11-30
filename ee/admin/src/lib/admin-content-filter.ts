@@ -55,6 +55,7 @@ export async function getContentFilterErrors(
 export async function getFlaggedPayloads(query: {
 	organizationId?: string;
 	reported?: "true" | "false";
+	group?: "csam" | "sexual" | "cyber";
 	limit: number;
 	offset: number;
 }) {

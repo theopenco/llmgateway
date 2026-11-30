@@ -25,6 +25,20 @@ import { getFlaggedPayloads } from "@/lib/admin-content-filter";
 const PAGE_SIZE = 50;
 
 type ReportedFilter = "true" | "false" | undefined;
+type GroupFilter = "csam" | "sexual" | "cyber" | undefined;
+
+const GROUP_LABELS = [
+	[undefined, "All categories"],
+	["csam", "Child safety"],
+	["sexual", "Sexual"],
+	["cyber", "Cyber abuse"],
+] as const;
+
+function parseGroup(value: string | undefined): GroupFilter {
+	return value === "csam" || value === "sexual" || value === "cyber"
+		? value
+		: undefined;
+}
 
 function parseReported(value: string | undefined): ReportedFilter {
 	return value === "true" || value === "false" ? value : undefined;
@@ -39,6 +53,7 @@ function pageHref(
 	orgId: string | undefined,
 	reported: ReportedFilter,
 	page: number,
+	group?: GroupFilter,
 ): string {
 	const params = new URLSearchParams();
 	if (orgId) {
@@ -46,6 +61,9 @@ function pageHref(
 	}
 	if (reported) {
 		params.set("reported", reported);
+	}
+	if (group) {
+		params.set("group", group);
 	}
 	if (page > 1) {
 		params.set("page", String(page));
@@ -61,15 +79,22 @@ function formatDate(value: string | null): string {
 export default async function FlaggedPayloadsPage({
 	searchParams,
 }: {
-	searchParams?: Promise<{ orgId?: string; reported?: string; page?: string }>;
+	searchParams?: Promise<{
+		orgId?: string;
+		reported?: string;
+		group?: string;
+		page?: string;
+	}>;
 }) {
 	const params = await searchParams;
 	const orgId = params?.orgId?.trim() || undefined;
 	const reported = parseReported(params?.reported);
+	const group = parseGroup(params?.group);
 	const page = parsePage(params?.page);
 	const { data, status } = await getFlaggedPayloads({
 		organizationId: orgId,
 		reported,
+		group,
 		limit: PAGE_SIZE,
 		offset: (page - 1) * PAGE_SIZE,
 	});
@@ -92,9 +117,9 @@ export default async function FlaggedPayloadsPage({
 							Flagged payloads
 						</h1>
 						<p className="text-sm text-muted-foreground">
-							Requests the content filter flagged for child safety or sexual
-							content, kept encrypted for 90 days, or one year after an NCMEC
-							report. Every access is audit-logged.
+							Requests the content filter flagged in a preserved category, kept
+							encrypted for 90 days, or one year after an NCMEC report. Every
+							access is audit-logged.
 						</p>
 					</div>
 				</div>
@@ -116,7 +141,7 @@ export default async function FlaggedPayloadsPage({
 									<>
 										Organization <span className="font-mono">{orgId}</span>{" "}
 										<Link
-											href={pageHref(undefined, reported, 1)}
+											href={pageHref(undefined, reported, 1, group)}
 											className="underline"
 										>
 											(show all)
@@ -141,10 +166,22 @@ export default async function FlaggedPayloadsPage({
 									size="sm"
 									variant={reported === value ? "default" : "outline"}
 								>
-									<Link href={pageHref(orgId, value, 1)}>{label}</Link>
+									<Link href={pageHref(orgId, value, 1, group)}>{label}</Link>
 								</Button>
 							))}
 						</div>
+					</div>
+					<div className="flex flex-wrap items-center gap-1">
+						{GROUP_LABELS.map(([value, label]) => (
+							<Button
+								key={label}
+								asChild
+								size="sm"
+								variant={group === value ? "default" : "outline"}
+							>
+								<Link href={pageHref(orgId, reported, 1, value)}>{label}</Link>
+							</Button>
+						))}
 					</div>
 				</CardHeader>
 				<CardContent>
@@ -230,14 +267,16 @@ export default async function FlaggedPayloadsPage({
 							<div className="flex gap-2">
 								{page > 1 ? (
 									<Button asChild size="sm" variant="outline">
-										<Link href={pageHref(orgId, reported, page - 1)}>
+										<Link href={pageHref(orgId, reported, page - 1, group)}>
 											Previous
 										</Link>
 									</Button>
 								) : null}
 								{page < lastPage ? (
 									<Button asChild size="sm" variant="outline">
-										<Link href={pageHref(orgId, reported, page + 1)}>Next</Link>
+										<Link href={pageHref(orgId, reported, page + 1, group)}>
+											Next
+										</Link>
 									</Button>
 								) : null}
 							</div>

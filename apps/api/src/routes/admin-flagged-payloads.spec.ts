@@ -115,6 +115,14 @@ describe("admin flagged payloads", () => {
 		});
 	});
 
+	test("filters by preserved category", async () => {
+		const csam = await (await request(`${BASE}?group=csam`)).json();
+		expect(csam.total).toBe(1);
+		const cyber = await (await request(`${BASE}?group=cyber`)).json();
+		expect(cyber.total).toBe(0);
+		expect(JSON.stringify(await platformAudit())).toContain('"group":"cyber"');
+	});
+
 	test("decrypts on view and records the view first", async () => {
 		const res = await request(`${BASE}/${ROW_ID}`);
 		expect(res.status).toBe(200);
