@@ -48,7 +48,7 @@ import {
 	rememberDevPlanCardFingerprint,
 	rememberDevPlanCardFingerprints,
 } from "@/utils/dev-plan-card-fingerprints.js";
-import { getDevPlanPriceId } from "@/utils/dev-plan-prices.js";
+import { requireDevPlanPriceId } from "@/utils/dev-plan-prices.js";
 import { LEGACY_DEV_PLAN_TX_TYPES } from "@/utils/devpass-filter.js";
 import {
 	buildInvoiceDataForTransaction,
@@ -109,7 +109,7 @@ import {
 } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
-import { getStripe, isInternationalPaymentMethod } from "./payments.js";
+import { getStripe } from "./payments.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type {
@@ -521,13 +521,9 @@ devPlans.openapi(subscribe, async (c) => {
 		}
 	}
 
-	const priceId = getDevPlanPriceId(tier, cycle);
-	if (!priceId) {
-		throw new HTTPException(500, {
-			message: `STRIPE_DEV_PLAN_${tier.toUpperCase()}_PRICE_ID environment variable is not set`,
-		});
-	}
+	const priceId = requireDevPlanPriceId(tier, cycle);
 
+	let session;
 	try {
 		const stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
 
@@ -549,7 +545,7 @@ devPlans.openapi(subscribe, async (c) => {
 				? { devPlanPaygEnabled: String(paygEnabled) }
 				: {}),
 		};
-		const session = await getStripe().checkout.sessions.create({
+		session = await getStripe().checkout.sessions.create({
 			customer: stripeCustomerId,
 			mode: "setup",
 			payment_method_types: ["card"],
@@ -559,37 +555,37 @@ devPlans.openapi(subscribe, async (c) => {
 			metadata: checkoutMetadata,
 			setup_intent_data: { metadata: checkoutMetadata },
 		});
-
-		if (!session.url) {
-			throw new HTTPException(500, {
-				message: "Failed to generate checkout URL",
-			});
-		}
-
-		await logAuditEvent({
-			organizationId: personalOrg.id,
-			userId: user.id,
-			action: "dev_plan.subscribe",
-			resourceType: "dev_plan",
-			metadata: {
-				tier,
-				cycle,
-				paygEnabled: paygEnabled === true,
-			},
-		});
-
-		return c.json({
-			checkoutUrl: session.url,
-		});
 	} catch (error) {
 		logger.error(
 			"Stripe checkout session error for dev plan",
 			error instanceof Error ? error : new Error(String(error)),
 		);
 		throw new HTTPException(500, {
-			message: `Failed to create checkout session: ${error}`,
+			message: "Failed to create checkout session",
 		});
 	}
+
+	if (!session.url) {
+		throw new HTTPException(500, {
+			message: "Failed to generate checkout URL",
+		});
+	}
+
+	await logAuditEvent({
+		organizationId: personalOrg.id,
+		userId: user.id,
+		action: "dev_plan.subscribe",
+		resourceType: "dev_plan",
+		metadata: {
+			tier,
+			cycle,
+			paygEnabled: paygEnabled === true,
+		},
+	});
+
+	return c.json({
+		checkoutUrl: session.url,
+	});
 });
 
 // Finalize a dev plan setup session — called by the dashboard after the user
@@ -1148,14 +1144,7 @@ devPlans.openapi(changeTierPreview, async (c) => {
 	let newCreditsLimit = currentCreditsLimit;
 	let rolloverCredits = 0;
 	if (isUpgrade) {
-		const newPriceId = getDevPlanPriceId(newTier, existingCycle);
-		if (!newPriceId) {
-			const envSuffix =
-				existingCycle === "annual" ? "_ANNUAL_PRICE_ID" : "_PRICE_ID";
-			throw new HTTPException(500, {
-				message: `STRIPE_DEV_PLAN_${newTier.toUpperCase()}${envSuffix} environment variable is not set`,
-			});
-		}
+		const newPriceId = requireDevPlanPriceId(newTier, existingCycle);
 		amountDueCents = await getDevPlanFullPriceCents(newPriceId);
 		({ rolloverCredits, newCreditsLimit } = getDevPlanUpgradeCredits(
 			newTier,
@@ -1269,14 +1258,7 @@ devPlans.openapi(changeTier, async (c) => {
 	// Preserve the subscriber's existing billing cadence so an annual
 	// subscriber doesn't silently get switched to monthly when changing tier.
 	const existingCycle: DevPlanCycle = personalOrg.devPlanCycle;
-	const newPriceId = getDevPlanPriceId(newTier, existingCycle);
-	if (!newPriceId) {
-		const envSuffix =
-			existingCycle === "annual" ? "_ANNUAL_PRICE_ID" : "_PRICE_ID";
-		throw new HTTPException(500, {
-			message: `STRIPE_DEV_PLAN_${newTier.toUpperCase()}${envSuffix} environment variable is not set`,
-		});
-	}
+	const newPriceId = requireDevPlanPriceId(newTier, existingCycle);
 
 	const isUpgrade = DEV_PLAN_PRICES[newTier] > DEV_PLAN_PRICES[currentTier];
 	// An upgrade applies immediately unless the user opted to schedule it for
@@ -1815,14 +1797,7 @@ devPlans.openapi(cancelDowngrade, async (c) => {
 
 	const currentTier: DevPlanTier = personalOrg.devPlan;
 	const existingCycle: DevPlanCycle = personalOrg.devPlanCycle;
-	const currentTierPriceId = getDevPlanPriceId(currentTier, existingCycle);
-	if (!currentTierPriceId) {
-		const envSuffix =
-			existingCycle === "annual" ? "_ANNUAL_PRICE_ID" : "_PRICE_ID";
-		throw new HTTPException(500, {
-			message: `STRIPE_DEV_PLAN_${currentTier.toUpperCase()}${envSuffix} environment variable is not set`,
-		});
-	}
+	const currentTierPriceId = requireDevPlanPriceId(currentTier, existingCycle);
 
 	try {
 		const subscription = await getStripe().subscriptions.retrieve(
@@ -3551,6 +3526,31 @@ devPlans.openapi(removePaymentMethod, async (c) => {
 	return c.json({ success: true });
 });
 
+// The Stripe customer the DevPass subscription renews against: the org's
+// customer, or an older duplicate customer of the org for some subscriptions.
+// A new card must be attached to this customer to become the subscription's
+// default.
+async function resolveDevPassBillingCustomerId(
+	personalOrg: { id: string; devPlanStripeSubscriptionId: string | null },
+	stripeCustomerId: string,
+): Promise<string> {
+	if (!personalOrg.devPlanStripeSubscriptionId) {
+		return stripeCustomerId;
+	}
+	try {
+		const subscription = await getStripe().subscriptions.retrieve(
+			personalOrg.devPlanStripeSubscriptionId,
+		);
+		return getStripeId(subscription.customer) ?? stripeCustomerId;
+	} catch (err) {
+		logger.warn("Could not read DevPass subscription customer", {
+			organizationId: personalOrg.id,
+			error: err instanceof Error ? err.message : String(err),
+		});
+		return stripeCustomerId;
+	}
+}
+
 // Create a SetupIntent to collect a new card for the DevPass subscription. The
 // card is confirmed client-side via Stripe Elements, then attached to the
 // subscription through /dev-plans/update-payment-method.
@@ -3595,7 +3595,10 @@ devPlans.openapi(createSetupIntent, async (c) => {
 		});
 	}
 
-	const stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
+	const stripeCustomerId = await resolveDevPassBillingCustomerId(
+		personalOrg,
+		await ensureStripeCustomer(personalOrg.id),
+	);
 
 	const setupIntent = await getStripe().setupIntents.create({
 		customer: stripeCustomerId,
@@ -3697,7 +3700,10 @@ devPlans.openapi(updatePaymentMethod, async (c) => {
 		});
 	}
 
-	const stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
+	const stripeCustomerId = await resolveDevPassBillingCustomerId(
+		personalOrg,
+		await ensureStripeCustomer(personalOrg.id),
+	);
 
 	const paymentMethod =
 		await getStripe().paymentMethods.retrieve(paymentMethodId);
@@ -3799,41 +3805,96 @@ devPlans.openapi(updatePaymentMethod, async (c) => {
 	);
 });
 
-// Resolves the card on file for off-session DevPass charges: the
-// subscription's default first, falling back to the customer's default.
+interface DevPassChargeTarget {
+	customerId: string;
+	paymentMethodId: string;
+	isInternational: boolean;
+}
+
+// Resolves the card for off-session DevPass charges and the Stripe customer
+// that owns it: the subscription's default first, then the org customer's
+// default. A subscription can live on an older duplicate customer of the org,
+// and Stripe rejects a card charged under any customer but its own, so the
+// charge goes to the customer the subscription already renews against.
 // DevPass subscriptions are card-only, so this is always a card.
-async function resolveDevPassPaymentMethodId(
-	personalOrg: { devPlanStripeSubscriptionId: string | null },
+async function resolveDevPassChargeTarget(
+	personalOrg: { id: string; devPlanStripeSubscriptionId: string | null },
 	stripeCustomerId: string,
-): Promise<string> {
-	let paymentMethodId: string | null = null;
+): Promise<DevPassChargeTarget> {
+	const stripe = getStripe();
+	const toTarget = async (
+		candidate: string | Stripe.PaymentMethod | null | undefined,
+		allowedCustomerId: string,
+	): Promise<DevPassChargeTarget | null> => {
+		if (!candidate) {
+			return null;
+		}
+		const paymentMethod =
+			typeof candidate === "string"
+				? await stripe.paymentMethods.retrieve(candidate)
+				: candidate;
+		const paymentMethodId = paymentMethod.id ?? getStripeId(candidate);
+		if (!paymentMethodId) {
+			return null;
+		}
+		const ownerId = getStripeId(paymentMethod.customer);
+		if (ownerId !== allowedCustomerId) {
+			return null;
+		}
+		if (ownerId !== stripeCustomerId) {
+			logger.warn("DevPass card belongs to another Stripe customer", {
+				organizationId: personalOrg.id,
+				paymentMethodId,
+			});
+		}
+		const country = paymentMethod.card?.country;
+		return {
+			customerId: ownerId,
+			paymentMethodId,
+			isInternational: Boolean(country) && country !== "US",
+		};
+	};
+
 	if (personalOrg.devPlanStripeSubscriptionId) {
+		let subscription: Stripe.Subscription | null = null;
 		try {
-			const subscription = await getStripe().subscriptions.retrieve(
+			subscription = await stripe.subscriptions.retrieve(
 				personalOrg.devPlanStripeSubscriptionId,
+				{ expand: ["default_payment_method"] },
 			);
-			paymentMethodId = getStripeId(subscription.default_payment_method);
 		} catch (err) {
 			logger.warn("Could not read subscription payment method", {
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
-	}
-	if (!paymentMethodId) {
-		const customer = await getStripe().customers.retrieve(stripeCustomerId);
-		if (!customer.deleted) {
-			paymentMethodId = getStripeId(
-				customer.invoice_settings?.default_payment_method,
-			);
+		const subscriptionCustomerId = getStripeId(subscription?.customer);
+		const target = subscriptionCustomerId
+			? await toTarget(
+					subscription?.default_payment_method,
+					subscriptionCustomerId,
+				)
+			: null;
+		if (target) {
+			return target;
 		}
 	}
-	if (!paymentMethodId) {
+
+	const customer = await stripe.customers.retrieve(stripeCustomerId, {
+		expand: ["invoice_settings.default_payment_method"],
+	});
+	const target = customer.deleted
+		? null
+		: await toTarget(
+				customer.invoice_settings?.default_payment_method,
+				stripeCustomerId,
+			);
+	if (!target) {
 		throw new HTTPException(400, {
 			message:
 				"No saved payment method found. Update your payment method on the billing page and try again.",
 		});
 	}
-	return paymentMethodId;
+	return target;
 }
 
 // Buy a Reset Pass — charges the saved payment method directly (the dashboard
@@ -3910,7 +3971,7 @@ devPlans.openapi(purchaseResetPass, async (c) => {
 	const tier = personalOrg.devPlan;
 	const price = DEV_PLAN_RESET_PASS_PRICES[tier];
 	const stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
-	const paymentMethodId = await resolveDevPassPaymentMethodId(
+	const { customerId, paymentMethodId } = await resolveDevPassChargeTarget(
 		personalOrg,
 		stripeCustomerId,
 	);
@@ -3923,7 +3984,7 @@ devPlans.openapi(purchaseResetPass, async (c) => {
 		paymentIntent = await getStripe().paymentIntents.create({
 			amount: Math.round(price * 100),
 			currency: "usd",
-			customer: stripeCustomerId,
+			customer: customerId,
 			payment_method: paymentMethodId,
 			off_session: true,
 			confirm: true,
@@ -4121,20 +4182,17 @@ devPlans.openapi(topUpCredits, async (c) => {
 	};
 
 	// A failure before the charge means no money moved — free the reservation.
-	let stripeCustomerId: string;
-	let paymentMethodId: string;
-	let isInternational: boolean;
+	let chargeTarget: DevPassChargeTarget;
 	try {
-		stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
-		paymentMethodId = await resolveDevPassPaymentMethodId(
+		chargeTarget = await resolveDevPassChargeTarget(
 			personalOrg,
-			stripeCustomerId,
+			await ensureStripeCustomer(personalOrg.id),
 		);
-		isInternational = await isInternationalPaymentMethod(paymentMethodId);
 	} catch (err) {
 		await releaseGate();
 		throw err;
 	}
+	const { customerId, paymentMethodId, isInternational } = chargeTarget;
 	const feeBreakdown = calculateFees({ amount, isInternational });
 
 	// `baseAmount` in the metadata routes this PaymentIntent through
@@ -4150,7 +4208,7 @@ devPlans.openapi(topUpCredits, async (c) => {
 			{
 				amount: Math.round(feeBreakdown.totalAmount * 100),
 				currency: "usd",
-				customer: stripeCustomerId,
+				customer: customerId,
 				payment_method: paymentMethodId,
 				off_session: true,
 				confirm: true,
