@@ -17,10 +17,10 @@ const GITHUB_REQUEST_INIT = {
 
 export async function fetchGitHubStars(repo: string): Promise<number | null> {
 	try {
-		const res = await fetch(
-			`https://api.github.com/repos/${repo}`,
-			GITHUB_REQUEST_INIT,
-		);
+		const res = await fetch(`https://api.github.com/repos/${repo}`, {
+			...GITHUB_REQUEST_INIT,
+			signal: AbortSignal.timeout(3000),
+		});
 
 		if (!res.ok) {
 			console.warn(
@@ -43,7 +43,7 @@ export async function fetchGitHubContributors(
 	try {
 		const res = await fetch(
 			`https://api.github.com/repos/${repo}/contributors?per_page=100`,
-			GITHUB_REQUEST_INIT,
+			{ ...GITHUB_REQUEST_INIT, signal: AbortSignal.timeout(3000) },
 		);
 
 		if (!res.ok) {

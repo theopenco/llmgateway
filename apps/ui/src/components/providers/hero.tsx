@@ -24,9 +24,9 @@ import {
 	providers as providerDefinitions,
 	type ProviderId,
 } from "@llmgateway/models";
+import { CarrierMark } from "@llmgateway/shared/carrier-mark";
 import {
 	AirworthyStamp,
-	CarrierMark,
 	providerLogoUrls,
 	type ApiAirsideCertification,
 	type ApiAirsideProfile,

@@ -115,7 +115,10 @@ export default function EnterprisePage() {
 			<PricingEnterprise />
 			<CommittedUse location="enterprise_committed_use" />
 			<InfrastructureAsCodeEnterprise />
-			<OpenSourceEnterprise />
+			{/* Below the fold: the GitHub stats must not block the page stream. */}
+			<Suspense fallback={null}>
+				<OpenSourceEnterprise />
+			</Suspense>
 			<ProcurementEnterprise />
 			<ContactFormEnterprise />
 			<Footer />

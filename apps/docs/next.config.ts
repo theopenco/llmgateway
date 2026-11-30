@@ -21,11 +21,13 @@ const nextConfig: NextConfig = {
 	productionBrowserSourceMaps: true,
 	reactCompiler: true,
 	transpilePackages: ["shiki"],
-	// lib/source.ts imports the full lucide-react icon barrel; transform it
-	// to direct imports so the whole icon set stays out of the bundles.
+	// lib/source.ts imports the full lucide-react icon barrel, and
+	// lib/custom-icons.tsx the @llmgateway/shared/components barrel (42
+	// modules); transform both to direct imports so the unused modules stay
+	// out of the bundles.
 	experimental: {
 		agentUpgrade: "latest",
-		optimizePackageImports: ["lucide-react"],
+		optimizePackageImports: ["lucide-react", "@llmgateway/shared/components"],
 	},
 
 	rewrites() {
