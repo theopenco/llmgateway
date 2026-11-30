@@ -89,7 +89,7 @@ const termsCards: SummaryCard[] = [
 				your dashboard. Requests and responses aren&rsquo;t retained, except
 				stateful Responses API requests, kept up to 30 days, and requests our
 				content filter flags for child safety or sexual content, kept encrypted
-				for up to 90 days or longer if the law requires.
+				for up to 90 days, or one year after a report to NCMEC.
 			</>
 		),
 	},
@@ -128,8 +128,8 @@ const privacyCards: SummaryCard[] = [
 				the request. Your prompts and the model&rsquo;s responses aren&rsquo;t
 				retained, and there is no setting to turn payload storage on. Requests
 				our content filter flags for child safety or sexual content are the
-				exception: they are kept encrypted for up to 90 days, longer if the law
-				requires.
+				exception: they are kept encrypted for up to 90 days, or one year after
+				a report to NCMEC.
 			</>
 		),
 	},

@@ -54,8 +54,9 @@ const privacyCards: SummaryCard[] = [
 				under{" "}
 				<span className="text-foreground font-medium">Settings → Policies</span>
 				. Requests our content filter flags for child safety or sexual content
-				are kept encrypted for up to 90 days, longer if the law requires, and
-				apparent child sexual abuse material is reported to NCMEC.
+				are kept encrypted for up to 90 days, or one year after a report to
+				NCMEC, except on Enterprise unless your agreement allows it. Apparent
+				child sexual abuse material is reported to NCMEC.
 			</>
 		),
 	},
