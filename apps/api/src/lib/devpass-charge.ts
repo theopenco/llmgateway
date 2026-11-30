@@ -14,6 +14,9 @@ export const DEVPASS_CHARGE_MODE = {
 	onSession: "devpass_on_session",
 } as const;
 
+// Stripe keeps idempotency keys for 24 hours.
+export const DEVPASS_CHARGE_MODE_TTL_SECONDS = 24 * 60 * 60;
+
 /** Marks that a top-up purchase attempt passed the velocity gate once. */
 export function devPassTopUpGateKey(
 	organizationId: string,

@@ -457,7 +457,10 @@ describe("reset pass purchase", () => {
 			}),
 		);
 		stripeMock.paymentIntents.list.mockResolvedValue({ data: [] });
-		const attemptKeys = await redisClient.keys(attemptKey("*"));
+		const attemptKeys = [
+			...(await redisClient.keys(attemptKey("*"))),
+			...(await redisClient.keys("devpass_charge_mode:*")),
+		];
 		if (attemptKeys.length) {
 			await redisClient.del(...attemptKeys);
 		}
@@ -587,6 +590,35 @@ describe("reset pass purchase", () => {
 			status: "succeeded",
 			devPlanResetPasses: 1,
 		});
+		expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1);
+	});
+
+	it("charges on-session when the attempt only left an off-session probe", async () => {
+		await insertOrg();
+		const purchaseId = "attempt-probe-only";
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [
+				{
+					id: "pi_probe",
+					status: "requires_payment_method",
+					amount: PRO_PASS_CENTS,
+					amount_received: 0,
+					customer: "cus_reset_pass",
+					last_payment_error: { code: "authentication_required" },
+					metadata: {
+						kind: "dev_plan_reset_pass",
+						organizationId: ORG_ID,
+						devPlan: "pro",
+						purchaseId,
+						chargeMode: "devpass_off_session",
+					},
+				},
+			],
+		});
+
+		const res = await purchaseRequest(token, purchaseId);
+		// The probe is no outcome: the purchase is charged, not refused as 402.
+		expect(res.status).toBe(200);
 		expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1);
 	});
 

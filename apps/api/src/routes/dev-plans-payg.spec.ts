@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, isCachingEnabled, tables } from "@llmgateway/db";
 
 const stripeMock = vi.hoisted(() => ({
@@ -338,6 +339,11 @@ describe("dev-plan PAYG top-up", () => {
 	beforeEach(async () => {
 		vi.clearAllMocks();
 		token = await createTestUser();
+		// Each test's purchase starts fresh, as a new attempt id would.
+		const modeKeys = await redisClient.keys("devpass_charge_mode:*");
+		if (modeKeys.length) {
+			await redisClient.del(...modeKeys);
+		}
 		stripeMock.subscriptions.retrieve.mockResolvedValue({
 			customer: "cus_payg",
 			default_payment_method: "pm_from_subscription",
@@ -636,6 +642,32 @@ describe("dev-plan PAYG top-up", () => {
 		);
 		expect(res.status).toBe(402);
 		expect((await res.json()).message).toContain("Update your payment method");
+	});
+
+	it("keeps a retried purchase on the Stripe request it started, even after a card change", async () => {
+		await insertOrg();
+		const purchaseId = `attempt-card-change-${crypto.randomUUID()}`;
+		const first = await topUpRequest({ amount: 25, purchaseId }, token);
+		expect(first.status).toBe(200);
+
+		// The response was lost; meanwhile the default card became an
+		// India-issued one.
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_payg",
+			card: { country: "IN" },
+		});
+		const retry = await topUpRequest({ amount: 25, purchaseId }, token);
+		expect(retry.status).toBe(200);
+
+		const keys = stripeMock.paymentIntents.create.mock.calls.map(
+			([, options]) => options.idempotencyKey,
+		);
+		// Same key both times, so Stripe replays the first charge (or refuses
+		// changed details) instead of charging again under a second key.
+		expect(keys).toEqual([
+			`dev-plan-topup:${ORG_ID}:${purchaseId}`,
+			`dev-plan-topup:${ORG_ID}:${purchaseId}`,
+		]);
 	});
 
 	it("does not answer a key still in use as a refused card", async () => {

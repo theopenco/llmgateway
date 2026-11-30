@@ -243,11 +243,20 @@ export default function ResetPassCard({
 							confirmation.error &&
 							confirmation.error.payment_intent?.status !== "succeeded"
 						) {
-							// Nothing was charged; the next purchase is a new attempt.
-							rememberPendingPurchase(null);
+							// Only an intent Stripe reports back as unpaid is a definite
+							// failure. Without one (a dropped connection) the purchase
+							// stays pending, so a retry reports what happened.
+							const failed = ["requires_payment_method", "canceled"].includes(
+								confirmation.error.payment_intent?.status ?? "",
+							);
+							if (failed) {
+								rememberPendingPurchase(null);
+							}
 							toast.error(
-								confirmation.error.message ??
-									"Your bank did not confirm the payment. Try again.",
+								failed
+									? (confirmation.error.message ??
+											"Your bank did not confirm the payment. Try again.")
+									: "We couldn't confirm the payment. Retry your last purchase; you won't be charged twice.",
 							);
 							return;
 						}

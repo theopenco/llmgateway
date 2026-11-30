@@ -19,8 +19,10 @@ import {
 import { devPlanInvoiceLine } from "@/lib/dev-plan-invoice-line.js";
 import {
 	DEVPASS_CHARGE_MODE,
+	DEVPASS_CHARGE_MODE_TTL_SECONDS,
 	devPassTopUpGateGrossUsd,
 	devPassTopUpGateKey,
+	releaseDevPassTopUpGate,
 } from "@/lib/devpass-charge.js";
 import { voidPendingCycleRenewalInvoices } from "@/lib/pending-renewal.js";
 import {
@@ -35,10 +37,7 @@ import {
 } from "@/lib/self-refund.js";
 import { getStripeCardErrorMessage } from "@/lib/stripe-card-error.js";
 import { forcedDevPlanThreeDSecureOptions } from "@/lib/three-d-secure.js";
-import {
-	assertTopUpVelocityAllowed,
-	releaseTopUpReservation,
-} from "@/lib/topup-velocity.js";
+import { assertTopUpVelocityAllowed } from "@/lib/topup-velocity.js";
 import { posthog } from "@/posthog.js";
 import {
 	ensureStripeCustomer,
@@ -3769,17 +3768,53 @@ async function createDevPassCharge(
 					: idempotencyKey,
 			},
 		);
-	if (needsCardholder) {
+	// The mode an attempt took is kept for as long as Stripe keeps its keys, so
+	// a retry of the same purchase reaches the same Stripe request even if the
+	// default card changed meanwhile (Stripe then refuses the changed details
+	// instead of charging twice under the other key).
+	const modeKey = `devpass_charge_mode:${idempotencyKey}`;
+	const remember = async (mode: "on" | "off") => {
+		try {
+			await redisClient.set(
+				modeKey,
+				mode,
+				"EX",
+				DEVPASS_CHARGE_MODE_TTL_SECONDS,
+			);
+		} catch {
+			// Without Redis a retry decides from the current card again.
+		}
+	};
+	let remembered: string | null = null;
+	try {
+		remembered = await redisClient.get(modeKey);
+	} catch {
+		remembered = null;
+	}
+	if (remembered === "on" || (remembered === null && needsCardholder)) {
+		await remember("on");
 		return await create(true);
 	}
+	await remember("off");
 	try {
 		return await create(false);
 	} catch (err) {
 		if ((err as { code?: string })?.code !== "authentication_required") {
 			throw err;
 		}
+		await remember("on");
 		return await create(true);
 	}
+}
+
+// An off-session attempt that needed the cardholder: the purchase went on to
+// an on-session intent, so this one is no outcome of its own.
+function isDevPassProbe(intent: Stripe.PaymentIntent): boolean {
+	return (
+		intent.metadata?.chargeMode === DEVPASS_CHARGE_MODE.offSession &&
+		intent.status === "requires_payment_method" &&
+		intent.last_payment_error?.code === "authentication_required"
+	);
 }
 
 // Resolves the card for off-session DevPass charges and the Stripe customer
@@ -3878,7 +3913,8 @@ async function findResetPassPaymentIntent(
 	purchaseId: string,
 ): Promise<Stripe.PaymentIntent | null> {
 	// One attempt can leave two intents (an off-session one that needed the
-	// cardholder, then the on-session one), so the most advanced one wins.
+	// cardholder, then the on-session one). The first is skipped, and the most
+	// advanced of the rest wins.
 	const order = ["succeeded", "processing", "requires_action"];
 	const rank = (intent: Stripe.PaymentIntent) => {
 		const index = order.indexOf(intent.status);
@@ -3898,6 +3934,7 @@ async function findResetPassPaymentIntent(
 					intent.metadata?.kind === "dev_plan_reset_pass" &&
 					intent.metadata.organizationId === organizationId &&
 					intent.metadata.purchaseId === purchaseId &&
+					!isDevPassProbe(intent) &&
 					(!best || rank(intent) < rank(best))
 				) {
 					best = intent;
@@ -4406,16 +4443,13 @@ devPlans.openapi(topUpCredits, async (c) => {
 	if (firstGateAttempt) {
 		await assertTopUpVelocityAllowed(personalOrg, gateGrossUsd, { user });
 	}
+	// Whoever clears the marker releases the reservation (this route or the
+	// payment-failure webhook), so it is never released twice.
 	const releaseGate = async () => {
 		if (!firstGateAttempt) {
 			return;
 		}
-		await releaseTopUpReservation(personalOrg.id, gateGrossUsd);
-		try {
-			await redisClient.del(gateMarkerKey);
-		} catch {
-			// Marker expires with its TTL; a stuck marker only skips re-gating.
-		}
+		await releaseDevPassTopUpGate(personalOrg.id, purchaseId, amount);
 	};
 
 	// A failure before the charge means no money moved — free the reservation.

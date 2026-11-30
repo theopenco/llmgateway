@@ -143,13 +143,21 @@ export default function PayAsYouGoCard({
 						confirmation.error &&
 						confirmation.error.payment_intent?.status !== "succeeded"
 					) {
-						// The bank declined or the challenge was closed: nothing was
-						// charged, so the next click starts a new attempt.
-						rotatePurchaseId();
+						// Only an intent Stripe reports back as unpaid is a definite
+						// failure, so the next click starts a new attempt. Without one
+						// (a dropped connection) the outcome is unknown, and a retry
+						// with the same attempt reports what happened.
+						const failed = ["requires_payment_method", "canceled"].includes(
+							confirmation.error.payment_intent?.status ?? "",
+						);
+						if (failed) {
+							rotatePurchaseId();
+						}
 						toast.error("Top-up failed", {
-							description:
-								confirmation.error.message ??
-								"Your bank did not confirm the payment. Try again.",
+							description: failed
+								? (confirmation.error.message ??
+									"Your bank did not confirm the payment. Try again.")
+								: "We couldn't confirm the payment. Retry; a retry will not charge you twice.",
 						});
 						return;
 					}
