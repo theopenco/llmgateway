@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { useUser } from "@/hooks/useUser";
@@ -79,15 +80,48 @@ const THRESHOLDS = [50, 60, 70, 80, 90, 95, 100];
 export default function NotificationsPage() {
 	const api = useApi();
 	const { user } = useUser();
+	const queryClient = useQueryClient();
 	const preferences = api.useQuery("get", "/notifications/preferences", {});
+	const queryKey = api.queryOptions(
+		"get",
+		"/notifications/preferences",
+		{},
+	).queryKey;
 	const save = api.useMutation("put", "/notifications/preferences", {
-		onSuccess: () => {
-			void preferences.refetch();
-			toast.success("Notification preference saved");
+		onMutate: async ({ body }) => {
+			await queryClient.cancelQueries({ queryKey });
+			// A null field keeps the saved value, so only apply set ones.
+			const changes = Object.fromEntries(
+				Object.entries(body).filter(([, value]) => value !== null),
+			);
+			queryClient.setQueryData<NonNullable<typeof preferences.data>>(
+				queryKey,
+				(data) =>
+					data && {
+						...data,
+						preferences: data.preferences.map((preference) =>
+							preference.category === body.category
+								? { ...preference, ...changes }
+								: preference,
+						),
+					},
+			);
 		},
+		onSuccess: () => toast.success("Notification preference saved"),
+		// The settled refetch restores the saved value.
 		onError: () => toast.error("Could not save your notification preference"),
+		onSettled: () => {
+			// Refetch once the last in-flight save settles, so it can't
+			// overwrite a newer optimistic value.
+			if (
+				queryClient.isMutating({
+					mutationKey: ["put", "/notifications/preferences"],
+				}) === 1
+			) {
+				void queryClient.invalidateQueries({ queryKey });
+			}
+		},
 	});
-	const busy = save.isPending || preferences.isFetching;
 
 	return (
 		<div className="flex flex-col">
@@ -142,7 +176,6 @@ export default function NotificationsPage() {
 																aria-label="Budget alert threshold"
 																className="bg-background rounded-md border px-2 py-1"
 																value={preference.budgetThreshold}
-																disabled={busy}
 																onChange={(e) =>
 																	save.mutate({
 																		body: {
@@ -172,7 +205,6 @@ export default function NotificationsPage() {
 																		preference.issueErrorRatePercent,
 																	issueUsageHours: preference.issueUsageHours,
 																}}
-																disabled={busy}
 																onSave={(value) =>
 																	save.mutate({
 																		// Send only the edited setting; null keeps the saved one.
@@ -192,7 +224,6 @@ export default function NotificationsPage() {
 															key={preference.modelIds?.join(",")}
 															scope={preference.modelScope}
 															modelIds={preference.modelIds ?? []}
-															disabled={busy}
 															onSave={(value) =>
 																save.mutate({
 																	body: { ...preference, ...value },
@@ -213,7 +244,6 @@ export default function NotificationsPage() {
 														<Switch
 															aria-label={`${copy.title} in-app`}
 															checked={preference.inApp}
-															disabled={busy}
 															onCheckedChange={(inApp) =>
 																save.mutate({ body: { ...preference, inApp } })
 															}
@@ -224,7 +254,7 @@ export default function NotificationsPage() {
 													<Switch
 														aria-label={`${copy.title} email`}
 														checked={preference.email}
-														disabled={busy || !user?.emailVerified}
+														disabled={!user?.emailVerified}
 														onCheckedChange={(email) =>
 															save.mutate({ body: { ...preference, email } })
 														}
