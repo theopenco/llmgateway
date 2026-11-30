@@ -70,6 +70,11 @@
 			"import": "./dist/components/system-banner.js",
 			"default": "./dist/components/system-banner.js"
 		},
+		"./system-banner-loader": {
+			"types": "./dist/system-banner-loader.d.ts",
+			"import": "./dist/system-banner-loader.js",
+			"default": "./dist/system-banner-loader.js"
+		},
 		"./json-ld": {
 			"types": "./dist/components/json-ld.d.ts",
 			"import": "./dist/components/json-ld.js",

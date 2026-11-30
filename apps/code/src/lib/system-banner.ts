@@ -1,38 +1,31 @@
 import createFetchClient from "openapi-fetch";
 
+import { createSystemBannerLoader } from "@llmgateway/shared/system-banner-loader";
+
 import { getConfig } from "./config-server";
 
 import type { paths } from "./api/v1";
-import type { SystemBanner } from "@llmgateway/shared";
 
 /**
  * Admin-toggled announcement banner. Revalidated often enough that switching
  * it off takes effect within seconds, without a backend read per page view.
+ * The root layout awaits this before streaming any HTML, so the loader bounds
+ * the wait and keeps the last banner through a slow or failing backend, which
+ * is exactly when an incident banner would be configured.
  */
-// Last-known-good banner: a timeout or outage keeps the banner this process
-// last saw (incident banners matter most while the backend is struggling).
-let lastBanner: SystemBanner | null = null;
-
-export async function fetchSystemBanner(): Promise<SystemBanner | null> {
-	const client = createFetchClient<paths>({
-		baseUrl: getConfig().apiBackendUrl,
-	});
-
-	try {
+export const fetchSystemBanner = createSystemBannerLoader(
+	async (signal) => {
+		const client = createFetchClient<paths>({
+			baseUrl: getConfig().apiBackendUrl,
+		});
 		const { data } = await client.GET("/public/banner", {
 			next: { revalidate: 30 },
-			// The root layout awaits this before streaming any HTML: a stalled
-			// backend must not hold every page until the socket times out.
-			signal: AbortSignal.timeout(1500),
+			signal,
 		});
-		if (data) {
-			lastBanner = data.banner ?? null;
-		}
-		return lastBanner;
-	} catch (error) {
-		// Every page renders this: a backend outage must not blank the site,
-		// which is exactly when an incident banner would be configured.
-		console.error("Failed to load the announcement banner:", error);
-		return lastBanner;
-	}
-}
+		return data ? (data.banner ?? null) : undefined;
+	},
+	{
+		onError: (error) =>
+			console.error("Failed to load the announcement banner:", error),
+	},
+);
