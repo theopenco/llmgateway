@@ -77,7 +77,7 @@ export default function TermsPage() {
 			<p>
 				<strong>Effective Date:</strong> April 26, 2026
 				<br />
-				<strong>Last Updated:</strong> November 18, 2026
+				<strong>Last Updated:</strong> November 30, 2026
 			</p>
 			<LegalSummary variant="terms" />
 			<p>

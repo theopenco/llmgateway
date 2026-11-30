@@ -1,15 +1,15 @@
 ---
 id: "3"
 slug: "sub-processors"
-date: "2026-11-18"
+date: "2026-11-30"
 title: "Sub-processors"
 description: "The complete, versioned list of sub-processors LLM Gateway uses to provide the Service, what each one processes, where it is located, and how we notify customers before the list changes."
 ---
 
 # Sub-processor List
 
-**Version:** 2026-11-18  
-**Last Updated:** November 18, 2026
+**Version:** 2026-11-30  
+**Last Updated:** November 30, 2026
 
 This page is the authoritative list of the sub-processors LLM Gateway engages to provide the Service. It is referenced by our [Privacy Policy](/legal/privacy) and by the Data Processing Addendum (DPA) we enter into with Enterprise customers.
 

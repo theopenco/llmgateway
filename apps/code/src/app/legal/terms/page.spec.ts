@@ -10,7 +10,7 @@ import type { ComponentType } from "react";
 // constants. Changing any of these values changes a legal document: update
 // the terms (and their "Last Updated" date), the comparison content in
 // src/content/comparisons, and this spec together.
-const PINNED_LAST_UPDATED = "November 10, 2026";
+const PINNED_LAST_UPDATED = "November 30, 2026";
 const PINNED_ROWS: Record<string, string[]> = {
 	"Standard monthly allowance (provider-rate usage)": ["$58", "$158", "$358"],
 	"Maximum carry-over at renewal (50%)": ["$29", "$79", "$179"],
