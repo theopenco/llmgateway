@@ -76,7 +76,8 @@ not role.
 With `preserveFlaggedPayloads` on, a deciding verdict matching `csam` or `sexual` (only `csam` under ZDR; Enterprise
 orgs only with `preserveFlaggedPayloadsEnterprise`, since their agreements
 promise metadata-only logging) stores
-an encrypted copy of the request in `content_filter_flagged_payload`, never in
+an encrypted, media-hashed copy of the request (capped at 1 MiB, oldest messages
+dropped first) in `content_filter_flagged_payload`, never in
 `log`, detached from the request (`chat/tools/flagged-payload.ts`). Every
 `startTieredContentFilter` caller passes an `origin`. Only full-access admins
 read the table, through `/admin/content-filter/flagged-payloads`, and each
