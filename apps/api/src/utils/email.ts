@@ -19,6 +19,11 @@ import {
 
 import type { EmailCategory } from "@llmgateway/shared/email-unsubscribe";
 
+/** Email headers cannot contain line breaks; user-supplied names may. */
+function sanitizeEmailSubject(subject: string): string {
+	return subject.replace(/\s+/g, " ").trim();
+}
+
 export interface TransactionalEmailOptions {
 	to: string;
 	subject: string;
@@ -104,7 +109,7 @@ function isReservedEmailAddress(email: string): boolean {
 
 export async function sendTransactionalEmail({
 	to,
-	subject,
+	subject: rawSubject,
 	html,
 	text,
 	attachments,
@@ -114,6 +119,7 @@ export async function sendTransactionalEmail({
 	timeoutMs,
 	category = "transactional",
 }: TransactionalEmailOptions): Promise<void> {
+	const subject = sanitizeEmailSubject(rawSubject);
 	if (process.env.NODE_ENV === "production" && isReservedEmailAddress(to)) {
 		logger.info("Skipping transactional email to reserved domain", {
 			to,
