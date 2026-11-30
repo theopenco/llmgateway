@@ -54,6 +54,10 @@ export interface FlaggedPayloadImage {
 
 export interface FlaggedPayloadBinary {
 	type: "audio" | "file";
+	/** Remote URL without credentials, query or fragment. */
+	url?: string;
+	/** SHA-256 of the full remote URL as sent. */
+	urlSha256?: string;
 	sha256?: string;
 	mimeType?: string;
 	bytes?: number;

@@ -73,7 +73,7 @@ for them. Their verdicts land in the evaluation's `shadows` and in the hourly
 stats under role `shadow`. Compare classifiers by grouping on `classifier`,
 not role.
 
-A deciding verdict matching `csam` or `sexual` (only `csam` under ZDR; Enterprise
+With `preserveFlaggedPayloads` on, a deciding verdict matching `csam` or `sexual` (only `csam` under ZDR; Enterprise
 orgs only with `preserveFlaggedPayloadsEnterprise`, since their agreements
 promise metadata-only logging) stores
 an encrypted copy of the request in `content_filter_flagged_payload`, never in

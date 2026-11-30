@@ -291,6 +291,40 @@ describe("buildFlaggedPayload", () => {
 		]);
 	});
 
+	test("strips credentials from URL media sources in tool payloads", () => {
+		const signed = "https://user:pw@example.com/a.png?sig=token#frag";
+		const result = buildFlaggedPayload([
+			{
+				role: "tool",
+				tool_call_id: "call-5",
+				content: JSON.stringify({
+					shot: { type: "image", source: { type: "url", url: signed } },
+					doc: {
+						type: "document",
+						source: { type: "url", url: "https://example.com/d.pdf?k=1" },
+					},
+				}),
+			},
+		]);
+		expect(result.json.includes("sig=token")).toBe(false);
+		expect(result.json.includes("user:pw")).toBe(false);
+		const payload = JSON.parse(result.json) as FlaggedPayload;
+		expect(JSON.parse(payload.messages[0].content as string)).toEqual({
+			shot: {
+				type: "image",
+				url: "https://example.com/a.png",
+				urlSha256: createHash("sha256").update(signed).digest("hex"),
+			},
+			doc: {
+				type: "file",
+				url: "https://example.com/d.pdf",
+				urlSha256: createHash("sha256")
+					.update("https://example.com/d.pdf?k=1")
+					.digest("hex"),
+			},
+		});
+	});
+
 	test("never keeps inline media from odd schemes or tool text", () => {
 		const result = buildFlaggedPayload([
 			{

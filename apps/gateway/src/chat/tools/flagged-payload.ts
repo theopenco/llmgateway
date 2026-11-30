@@ -28,7 +28,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * Media blocks nested in tool payloads, recognised by shape whatever their
- * size: OpenAI `image_url` / `input_audio` parts and Anthropic base64 sources.
+ * size: OpenAI `image_url` / `input_audio` parts and Anthropic base64 or URL
+ * sources.
  */
 function describeMediaBlock(
 	value: Record<string, unknown>,
@@ -53,6 +54,16 @@ function describeMediaBlock(
 				? { mimeType: value.source.media_type }
 				: {}),
 			...describeBase64(value.source.data),
+		};
+	}
+	if (
+		isRecord(value.source) &&
+		value.source.type === "url" &&
+		typeof value.source.url === "string"
+	) {
+		return {
+			type: value.type === "image" ? "image" : "file",
+			...describeRemoteUrl(value.source.url),
 		};
 	}
 	return null;
