@@ -218,8 +218,15 @@ const projectSchema = z.object({
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable(),
 });
 
+// Names land in email subjects and headers, so control characters are refused.
+const organizationNameSchema = z
+	.string()
+	.min(1)
+	.max(255)
+	.regex(/^\P{Cc}*$/u, "Name cannot contain control characters");
+
 const createOrganizationSchema = z.object({
-	name: z.string().min(1).max(255),
+	name: organizationNameSchema,
 });
 
 // Logos are stored inline as small base64 data URLs (no object storage).
@@ -231,7 +238,7 @@ const LOGO_DATA_URL_REGEX =
 	/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
 
 const updateOrganizationSchema = z.object({
-	name: z.string().min(1).max(255).optional(),
+	name: organizationNameSchema.optional(),
 	logo: z
 		.string()
 		.max(LOGO_MAX_CHARS)
