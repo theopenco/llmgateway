@@ -1,6 +1,10 @@
 "use client";
 
-import { useQueryClient } from "@tanstack/react-query";
+import {
+	useMutation,
+	useMutationState,
+	useQueryClient,
+} from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { useUser } from "@/hooks/useUser";
@@ -12,11 +16,12 @@ import {
 } from "@/lib/components/card";
 import { Skeleton } from "@/lib/components/skeleton";
 import { Switch } from "@/lib/components/switch";
-import { useApi } from "@/lib/fetch-client";
+import { useApi, useFetchClient } from "@/lib/fetch-client";
 
 import { PriceChangeScope } from "./price-change-scope";
 import { ProviderIssueSettings } from "./provider-issue-settings";
 
+import type { paths } from "@/lib/api/v1";
 import type { EmailCategory } from "@llmgateway/shared/email-unsubscribe";
 
 const DESCRIPTIONS: Record<
@@ -77,6 +82,23 @@ const DESCRIPTIONS: Record<
 
 const THRESHOLDS = [50, 60, 70, 80, 90, 95, 100];
 
+type Data =
+	paths["/notifications/preferences"]["get"]["responses"][200]["content"]["application/json"];
+type Preference = Data["preferences"][number];
+interface Change {
+	category: Preference["category"];
+	changes: Partial<Omit<Preference, "category">>;
+}
+
+// Null fields keep the saved value, so they never overwrite one.
+function applyChange(preference: Preference, change: Change): Preference {
+	if (preference.category !== change.category) {
+		return preference;
+	}
+	const set = Object.entries(change.changes).filter(([, v]) => v !== null);
+	return { ...preference, ...Object.fromEntries(set) };
+}
+
 export default function NotificationsPage() {
 	const api = useApi();
 	const { user } = useUser();
@@ -87,41 +109,56 @@ export default function NotificationsPage() {
 		"/notifications/preferences",
 		{},
 	).queryKey;
-	const save = api.useMutation("put", "/notifications/preferences", {
-		onMutate: async ({ body }) => {
+	const fetchClient = useFetchClient();
+	const mutationKey = ["put", "/notifications/preferences"];
+	const save = useMutation({
+		mutationKey,
+		// Saves run in order, each on top of the last confirmed row, so a failed
+		// or reordered save never persists another save's value.
+		scope: { id: "notification-preferences" },
+		mutationFn: async ({ category, changes }: Change) => {
+			const saved = queryClient
+				.getQueryData<Data>(queryKey)
+				?.preferences.find((p) => p.category === category);
+			if (!saved) {
+				throw new Error("Notification preferences are not loaded");
+			}
+			const { error } = await fetchClient.PUT("/notifications/preferences", {
+				body: { ...saved, ...changes },
+			});
+			if (error) {
+				throw new Error("Could not save notification preference");
+			}
+		},
+		onSuccess: async (_data, change) => {
+			// A refetch that started before this save commits would undo it.
 			await queryClient.cancelQueries({ queryKey });
-			// A null field keeps the saved value, so only apply set ones.
-			const changes = Object.fromEntries(
-				Object.entries(body).filter(([, value]) => value !== null),
-			);
-			queryClient.setQueryData<NonNullable<typeof preferences.data>>(
+			queryClient.setQueryData<Data>(
 				queryKey,
 				(data) =>
 					data && {
 						...data,
-						preferences: data.preferences.map((preference) =>
-							preference.category === body.category
-								? { ...preference, ...changes }
-								: preference,
-						),
+						preferences: data.preferences.map((p) => applyChange(p, change)),
 					},
 			);
+			toast.success("Notification preference saved");
 		},
-		onSuccess: () => toast.success("Notification preference saved"),
-		// The settled refetch restores the saved value.
 		onError: () => toast.error("Could not save your notification preference"),
 		onSettled: () => {
-			// Refetch once the last in-flight save settles, so it can't
-			// overwrite a newer optimistic value.
-			if (
-				queryClient.isMutating({
-					mutationKey: ["put", "/notifications/preferences"],
-				}) === 1
-			) {
+			// Reconcile with the server once the last queued save settles.
+			if (queryClient.isMutating({ mutationKey }) === 1) {
 				void queryClient.invalidateQueries({ queryKey });
 			}
 		},
 	});
+	// Show queued saves on top of the confirmed rows; a failed one drops out.
+	const pending = useMutationState({
+		filters: { mutationKey, status: "pending" },
+		select: (mutation) => mutation.state.variables as Change,
+	});
+	const shown = preferences.data?.preferences.map((preference) =>
+		pending.reduce(applyChange, preference),
+	);
 
 	return (
 		<div className="flex flex-col">
@@ -153,7 +190,7 @@ export default function NotificationsPage() {
 										<span>In-app</span>
 										<span>Email</span>
 									</div>
-									{preferences.data?.preferences.map((preference) => {
+									{shown?.map((preference) => {
 										const copy = DESCRIPTIONS[preference.category];
 										// A bundle older than the API has no copy for new categories.
 										if (!copy) {
@@ -178,8 +215,8 @@ export default function NotificationsPage() {
 																value={preference.budgetThreshold}
 																onChange={(e) =>
 																	save.mutate({
-																		body: {
-																			...preference,
+																		category: preference.category,
+																		changes: {
 																			budgetThreshold: Number(e.target.value),
 																		},
 																	})
@@ -207,9 +244,9 @@ export default function NotificationsPage() {
 																}}
 																onSave={(value) =>
 																	save.mutate({
+																		category: preference.category,
 																		// Send only the edited setting; null keeps the saved one.
-																		body: {
-																			...preference,
+																		changes: {
 																			issueWindowMinutes: null,
 																			issueErrorRatePercent: null,
 																			issueUsageHours: null,
@@ -221,12 +258,12 @@ export default function NotificationsPage() {
 														)}
 													{preference.modelScope && (
 														<PriceChangeScope
-															key={preference.modelIds?.join(",")}
 															scope={preference.modelScope}
 															modelIds={preference.modelIds ?? []}
 															onSave={(value) =>
 																save.mutate({
-																	body: { ...preference, ...value },
+																	category: preference.category,
+																	changes: value,
 																})
 															}
 														/>
@@ -245,7 +282,10 @@ export default function NotificationsPage() {
 															aria-label={`${copy.title} in-app`}
 															checked={preference.inApp}
 															onCheckedChange={(inApp) =>
-																save.mutate({ body: { ...preference, inApp } })
+																save.mutate({
+																	category: preference.category,
+																	changes: { inApp },
+																})
 															}
 														/>
 													)}
@@ -256,7 +296,10 @@ export default function NotificationsPage() {
 														checked={preference.email}
 														disabled={!user?.emailVerified}
 														onCheckedChange={(email) =>
-															save.mutate({ body: { ...preference, email } })
+															save.mutate({
+																category: preference.category,
+																changes: { email },
+															})
 														}
 													/>
 												</div>
