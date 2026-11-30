@@ -108,8 +108,11 @@ function Composer({
 	const body = draft?.body ?? (step ? renderTemplate(step.body, context) : "");
 	const missing = unfilledVariables(`${subject}\n${body}`);
 	const config = mail.data;
+	// A retry of an unresolved attempt reuses the slot it already holds.
 	const limitReached =
-		config?.mode === "live" && config.sentToday >= config.dailyLimit;
+		config?.mode === "live" &&
+		config.sentToday >= config.dailyLimit &&
+		!detail.pendingSend;
 	const sendBlocker = !prospect.contactEmail
 		? "Add a contact email to send."
 		: CLOSED_STATUSES.has(prospect.status)

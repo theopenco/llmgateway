@@ -546,6 +546,12 @@ describe("admin growth routes", () => {
 			expect(
 				await json<{ sentToday: number }>(await call(cookie, "/growth/mail")),
 			).toMatchObject({ sentToday: 1 });
+			// The panel keeps the retry open although the cap is reached.
+			expect(
+				await json<{ pendingSend: boolean }>(
+					await call(cookie, `/growth/prospects/${created.id}`),
+				),
+			).toMatchObject({ pendingSend: true });
 
 			const retried = await json<{ messageId: string; prospect: Prospect }>(
 				await send(created.id),

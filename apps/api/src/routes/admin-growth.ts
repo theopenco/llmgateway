@@ -1029,6 +1029,9 @@ const getProspect = createRoute({
 							prospect: prospectSchema,
 							touches: z.array(touchSchema),
 							campaign: campaignSchema.nullable(),
+							// An unresolved live attempt at the next step holds today's
+							// slot, so a retry goes through even at the daily cap.
+							pendingSend: z.boolean(),
 						})
 						.openapi({}),
 				},
@@ -1051,7 +1054,7 @@ async function loadProspect(id: string): Promise<ProspectRow> {
 adminGrowth.openapi(getProspect, async (c) => {
 	const { id } = c.req.valid("param");
 	const prospect = await loadProspect(id);
-	const [touches, campaign] = await Promise.all([
+	const [touches, campaign, pending] = await Promise.all([
 		db
 			.select()
 			.from(tables.growthTouch)
@@ -1062,9 +1065,19 @@ adminGrowth.openapi(getProspect, async (c) => {
 					where: { id: { eq: prospect.campaignId } },
 				})
 			: undefined,
+		db.query.growthSend.findFirst({
+			where: {
+				idempotencyKey: {
+					eq: `growth-${id}-step-${prospect.sequenceStep + 1}`,
+				},
+				messageId: { isNull: true },
+				attemptedAt: { gte: startOfUtcDay(new Date()) },
+			},
+		}),
 	]);
 	return c.json({
 		prospect: serializeProspect(prospect),
+		pendingSend: !!pending,
 		touches: touches.map((touch) => ({
 			id: touch.id,
 			messageId: touch.messageId,
