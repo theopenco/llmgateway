@@ -5,7 +5,7 @@ import { createTestUser, deleteAll } from "@/testing.js";
 
 import { orgRequestActivityKey } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import { db, eq, tables } from "@llmgateway/db";
+import { cdb, db, eq, organizationCacheTag, tables } from "@llmgateway/db";
 
 import type * as PaymentsModule from "@/routes/payments.js";
 
@@ -116,6 +116,28 @@ describe("DELETE /orgs/{id}", () => {
 		expect(json.message).toContain("contact support");
 		expect((await getOrg())?.status).toBe("active");
 		expect(stripeMock.subscriptions.cancel).not.toHaveBeenCalled();
+	});
+
+	it("evicts the cached organization row the gateway authorizes from", async () => {
+		await seedOrg({ credits: "1.00" });
+		const readCached = async () =>
+			(
+				await cdb
+					.select()
+					.from(tables.organization)
+					.where(eq(tables.organization.id, ORG_ID))
+					.limit(1)
+					.$withCache({
+						tag: organizationCacheTag(ORG_ID),
+						autoInvalidate: true,
+					})
+			)[0];
+		expect((await readCached())?.status).toBe("active");
+
+		const res = await deleteOrg(token);
+		expect(res.status).toBe(200);
+
+		expect((await readCached())?.status).toBe("deleted");
 	});
 
 	it("allows an organization holding less than $5 in credits", async () => {

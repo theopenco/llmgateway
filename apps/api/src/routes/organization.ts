@@ -73,6 +73,7 @@ import {
 	tables,
 	projectHourlyStats,
 	getEffectiveProviders,
+	invalidateOrganizationsCache,
 } from "@llmgateway/db";
 import {
 	GATEWAY_WEB_SEARCH_ENGINE_IDS,
@@ -1386,6 +1387,10 @@ organization.openapi(deleteOrganization, async (c) => {
 				"The organization changed while it was being deleted. Refresh and try again.",
 		});
 	}
+
+	// The write above bypasses the query cache; evict the gateway's cached org
+	// row so deletion takes effect on the next request.
+	await invalidateOrganizationsCache([id]);
 
 	await logAuditEvent({
 		organizationId: id,
