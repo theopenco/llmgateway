@@ -1477,6 +1477,27 @@ export function parseProviderResponse(
 						}
 					}
 				}
+				// Every page the search read (include:["web_search_call.action.sources"]),
+				// beyond the ones cited inline.
+				const citedUrls = new Set(
+					annotations.map((annotation) => annotation.url_citation.url),
+				);
+				for (const call of webSearchCalls) {
+					for (const source of call.action?.sources ?? []) {
+						if (
+							source?.type !== "url" ||
+							typeof source.url !== "string" ||
+							citedUrls.has(source.url)
+						) {
+							continue;
+						}
+						citedUrls.add(source.url);
+						annotations.push({
+							type: "url_citation",
+							url_citation: { url: source.url },
+						});
+					}
+				}
 			} else {
 				// Standard OpenAI chat completions format. The log row only
 				// stores a single content/reasoning string, so for n > 1 we
@@ -1613,13 +1634,14 @@ export function parseProviderResponse(
 					webSearchCount = 1; // Search models bill per request, not per citation
 				}
 
-				// For ZAI, extract web search info if present
-				// ZAI includes web_search content in the response
+				// ZAI returns the sources (requested with search_result) in a
+				// top-level `web_search` array. A request runs one billed search,
+				// however many sources it returns.
 				if (usedProvider === "zai") {
 					const webSearchResults =
-						json.choices?.[0]?.message?.web_search ?? null;
+						json.web_search ?? json.choices?.[0]?.message?.web_search ?? null;
 					if (webSearchResults && Array.isArray(webSearchResults)) {
-						webSearchCount = webSearchResults.length;
+						webSearchCount = 1;
 						for (const result of webSearchResults) {
 							annotations.push({
 								type: "url_citation",

@@ -394,6 +394,51 @@ describe("Open Responses compliance: streaming response shape", () => {
 		expect(msg.content[0].annotations).toEqual([]);
 	});
 
+	it("keeps citations that arrive before the answer text", () => {
+		const state = createStreamingState("claude-sonnet-4-6", "resp_stream_cite");
+		const citation = {
+			type: "url_citation",
+			url_citation: { url: "https://example.com/a", title: "A" },
+		};
+		const early = processStreamChunk(
+			{ choices: [{ delta: { annotations: [citation] } }] },
+			state,
+		);
+		expect(early).toEqual([]);
+
+		const deltaEvents = processStreamChunk(
+			{ choices: [{ delta: { content: "Hello" } }] },
+			state,
+		);
+		const added = deltaEvents.filter(
+			(e) => e.event === "response.output_text.annotation.added",
+		);
+		expect(added).toHaveLength(1);
+		expect(JSON.parse(added[0].data).annotation).toMatchObject({
+			type: "url_citation",
+			url: "https://example.com/a",
+			title: "A",
+		});
+
+		processStreamChunk(
+			{
+				choices: [{ delta: {}, finish_reason: "stop" }],
+				usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+			},
+			state,
+		);
+		const completed = JSON.parse(
+			createCompletionEvents(state).find(
+				(e) => e.event === "response.completed",
+			)!.data,
+		);
+		expectValid(completed.response, "response.completed (early citation)");
+		const msg = completed.response.output.find(
+			(o: Record<string, unknown>) => o.type === "message",
+		);
+		expect(msg.content[0].annotations).toHaveLength(1);
+	});
+
 	it("response.created fills function tool strict with null when omitted", () => {
 		const state = createStreamingState("gpt-4o-mini", "resp_stream_tools", {
 			tools: [{ type: "function", name: "get_weather" }],

@@ -50,6 +50,10 @@ interface StreamingState {
 	// Gemini signature entries received while no message item is open. They
 	// attach to the next message item, or to a carrier item at completion.
 	pendingGoogleDetails?: Array<Record<string, unknown>>;
+	// Citations received before any message item exists (Anthropic and
+	// Perplexity send search results ahead of the answer). They attach to the
+	// next message item.
+	pendingAnnotations?: Record<string, unknown>[];
 	messageId: string;
 	reasoningId: string;
 	fullReasoning: string[];
@@ -511,12 +515,13 @@ export function processStreamChunk(
 				...(state.pendingGoogleDetails
 					? { reasoningDetails: state.pendingGoogleDetails }
 					: {}),
-				annotations: [],
+				annotations: state.pendingAnnotations ?? [],
 			};
 			state.messageItems.push(current);
 			state.pendingNewMessage = false;
 			state.pendingMessagePhase = undefined;
 			state.pendingGoogleDetails = undefined;
+			state.pendingAnnotations = undefined;
 			events.push(
 				emitEvent(state, "response.output_item.added", {
 					type: "response.output_item.added",
@@ -544,6 +549,22 @@ export function processStreamChunk(
 					part: { type: "output_text", text: "", annotations: [] },
 				}),
 			);
+			// Annotations stored before the content part opened go out now.
+			for (const [
+				annotationIndex,
+				annotation,
+			] of current.annotations.entries()) {
+				events.push(
+					emitEvent(state, "response.output_text.annotation.added", {
+						type: "response.output_text.annotation.added",
+						item_id: current.id,
+						output_index: current.outputIndex,
+						content_index: 0,
+						annotation_index: annotationIndex,
+						annotation,
+					}),
+				);
+			}
 		}
 
 		current.parts.push(delta.content);
@@ -559,10 +580,16 @@ export function processStreamChunk(
 	}
 
 	// Handle annotations delta (url citations from native web search); they
-	// attach to the message item currently receiving content.
+	// attach to the message item currently receiving content, or wait for the
+	// first one.
 	if (delta.annotations?.length) {
 		const current = state.messageItems[state.messageItems.length - 1];
-		if (current) {
+		if (!current) {
+			state.pendingAnnotations = [
+				...(state.pendingAnnotations ?? []),
+				...normalizeAnnotationsToResponses(delta.annotations),
+			];
+		} else {
 			for (const annotation of normalizeAnnotationsToResponses(
 				delta.annotations,
 			)) {

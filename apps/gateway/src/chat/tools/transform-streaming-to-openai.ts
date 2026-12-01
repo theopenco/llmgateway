@@ -1224,6 +1224,22 @@ export function transformStreamingToOpenai(
 								},
 							}),
 						);
+						// OpenAI lists every page a search read on the finished call
+						// (include:["web_search_call.action.sources"]).
+						if (
+							data.type === "response.output_item.done" &&
+							doneItem?.type === "web_search_call" &&
+							Array.isArray(doneItem.action?.sources)
+						) {
+							for (const source of doneItem.action.sources) {
+								if (source?.type === "url" && typeof source.url === "string") {
+									searchAnnotations.push({
+										type: "url_citation",
+										url_citation: { url: source.url },
+									});
+								}
+							}
+						}
 						const encryptedReasoning =
 							data.type === "response.output_item.done" &&
 							doneItem?.type === "reasoning" &&
@@ -1872,6 +1888,35 @@ export function transformStreamingToOpenai(
 				usedModel,
 				supportsReasoning,
 			);
+
+			// ZAI sends its search sources in a top-level `web_search` array.
+			if (usedProvider === "zai" && Array.isArray(data.web_search)) {
+				const zaiAnnotations: Annotation[] = data.web_search
+					.filter(
+						(result: { link?: unknown }) => typeof result?.link === "string",
+					)
+					.map((result: { link: string; title?: string }) => ({
+						type: "url_citation",
+						url_citation: { url: result.link, title: result.title },
+					}));
+				if (zaiAnnotations.length > 0) {
+					transformedData ??= {
+						id: data.id ?? `chatcmpl-${Date.now()}`,
+						object: "chat.completion.chunk",
+						created: data.created ?? Math.floor(Date.now() / 1000),
+						model: usedModel,
+						choices: [],
+						usage: null,
+					};
+					if (!transformedData.choices?.[0]) {
+						transformedData.choices = [
+							{ index: 0, delta: { role: "assistant" }, finish_reason: null },
+						];
+					}
+					const delta = (transformedData.choices[0].delta ??= {});
+					delta.annotations = [...(delta.annotations ?? []), ...zaiAnnotations];
+				}
+			}
 
 			if (
 				usedProvider === "novita" &&

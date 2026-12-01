@@ -55,6 +55,44 @@ describe("parseProviderResponse", () => {
 			expect(result.content).toBe("Current news summary.");
 			expect(result.webSearchCount).toBe(1);
 		});
+
+		it("reads the top-level web_search sources as one search", () => {
+			const json = {
+				choices: [
+					{
+						message: { role: "assistant", content: "Answer [ref_1]." },
+						finish_reason: "stop",
+					},
+				],
+				web_search: [
+					{ title: "A", link: "https://example.com/a", refer: "ref_1" },
+					{ title: "B", link: "https://example.com/b", refer: "ref_2" },
+				],
+				usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+			};
+
+			const result = parseProviderResponse(
+				"zai",
+				"glm-5.2",
+				json,
+				[],
+				true,
+				false,
+				true,
+			);
+
+			expect(result.webSearchCount).toBe(1);
+			expect(result.annotations).toEqual([
+				{
+					type: "url_citation",
+					url_citation: { url: "https://example.com/a", title: "A" },
+				},
+				{
+					type: "url_citation",
+					url_citation: { url: "https://example.com/b", title: "B" },
+				},
+			]);
+		});
 	});
 
 	describe("tencent hy image generation", () => {
@@ -358,6 +396,101 @@ describe("parseProviderResponse", () => {
 			expect(result.reasoningContent).toBe("search first");
 			// The empty search is not billed upstream.
 			expect(result.webSearchCount).toBe(2);
+		});
+
+		it("adds every web_search_call source after the inline citations", () => {
+			const json = {
+				id: "resp_ws",
+				status: "completed",
+				output: [
+					{
+						type: "web_search_call",
+						status: "completed",
+						action: {
+							type: "search",
+							query: "q",
+							sources: [
+								{ type: "url", url: "https://example.com/cited" },
+								{ type: "url", url: "https://example.com/read" },
+								{ type: "api", name: "oai-sports" },
+							],
+						},
+					},
+					{
+						type: "message",
+						id: "msg_1",
+						role: "assistant",
+						content: [
+							{
+								type: "output_text",
+								text: "answer",
+								annotations: [
+									{
+										type: "url_citation",
+										url: "https://example.com/cited",
+										title: "Cited",
+										start_index: 0,
+										end_index: 6,
+									},
+								],
+							},
+						],
+					},
+				],
+				usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+			};
+
+			const result = parseProviderResponse("openai", "gpt-5", json);
+
+			expect(result.webSearchCount).toBe(1);
+			expect(result.annotations).toEqual([
+				{
+					type: "url_citation",
+					url_citation: {
+						url: "https://example.com/cited",
+						title: "Cited",
+						start_index: 0,
+						end_index: 6,
+					},
+				},
+				{
+					type: "url_citation",
+					url_citation: { url: "https://example.com/read" },
+				},
+			]);
+		});
+
+		it("keeps web_search_call sources on a response without a message", () => {
+			const json = {
+				id: "resp_ws_tool",
+				status: "completed",
+				output: [
+					{
+						type: "web_search_call",
+						status: "completed",
+						action: {
+							type: "search",
+							sources: [{ type: "url", url: "https://example.com/read" }],
+						},
+					},
+					{
+						type: "function_call",
+						call_id: "call_1",
+						name: "lookup",
+						arguments: "{}",
+					},
+				],
+				usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+			};
+
+			const result = parseProviderResponse("openai", "gpt-5", json);
+
+			expect(result.annotations).toEqual([
+				{
+					type: "url_citation",
+					url_citation: { url: "https://example.com/read" },
+				},
+			]);
 		});
 
 		it("leaves reasoningDetails null when reasoning items carry no encrypted content", () => {

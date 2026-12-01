@@ -1336,3 +1336,56 @@ describe("perplexity agent api streaming", () => {
 		]);
 	});
 });
+
+describe("web search sources", () => {
+	it("emits the sources of a finished OpenAI web_search_call", () => {
+		const result = transformStreamingToOpenai(
+			"openai",
+			"openai/gpt-5",
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: {
+					type: "web_search_call",
+					status: "completed",
+					action: {
+						type: "search",
+						sources: [
+							{ type: "url", url: "https://example.com/a" },
+							{ type: "api", name: "oai-sports" },
+						],
+					},
+				},
+			},
+			[],
+		);
+
+		expect(result.choices[0].delta.annotations).toEqual([
+			{ type: "url_citation", url_citation: { url: "https://example.com/a" } },
+		]);
+	});
+
+	it("emits ZAI's top-level web_search results", () => {
+		const result = transformStreamingToOpenai(
+			"zai",
+			"zai/glm-5",
+			{
+				id: "chunk-1",
+				object: "chat.completion.chunk",
+				created: 1234567890,
+				model: "glm-5",
+				choices: [{ index: 0, delta: { content: "hi" }, finish_reason: null }],
+				web_search: [{ title: "A", link: "https://example.com/a" }],
+			},
+			[],
+		);
+
+		expect(result.choices[0].delta.content).toBe("hi");
+		expect(result.choices[0].delta.annotations).toEqual([
+			{
+				type: "url_citation",
+				url_citation: { url: "https://example.com/a", title: "A" },
+			},
+		]);
+	});
+});
