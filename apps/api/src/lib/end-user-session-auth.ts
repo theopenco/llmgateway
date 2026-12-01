@@ -14,6 +14,8 @@ import type { Context, Next } from "hono";
  */
 export interface AuthenticatedSession {
 	sessionId: string;
+	/** Stored hash of the presented token; refresh rotates only this token. */
+	tokenHash: string;
 	walletId: string;
 	endCustomerId: string;
 	projectId: string;
@@ -140,6 +142,7 @@ export async function endUserSessionAuth(c: Context, next: Next) {
 
 	c.set("endUserSession", {
 		sessionId: session.id,
+		tokenHash: session.tokenHash,
 		walletId: session.wallet.id,
 		endCustomerId: session.wallet.endCustomerId,
 		projectId: session.wallet.projectId,
