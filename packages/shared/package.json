@@ -11,6 +11,11 @@
 			"import": "./dist/account-block.js",
 			"default": "./dist/account-block.js"
 		},
+		"./auth-redirect": {
+			"types": "./dist/auth-redirect.d.ts",
+			"import": "./dist/auth-redirect.js",
+			"default": "./dist/auth-redirect.js"
+		},
 		"./image-generation-config": {
 			"types": "./dist/image-generation-config.d.ts",
 			"import": "./dist/image-generation-config.js",

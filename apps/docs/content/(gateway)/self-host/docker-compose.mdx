@@ -28,6 +28,8 @@ cp .env.unified.example .env
 docker compose -f docker-compose.unified.yml up -d
 ```
 
+The bundled PostgreSQL and Redis listen only inside the container and are not published on the host. Reach them with `docker compose -f docker-compose.unified.yml exec llmgateway psql -h /var/run/postgresql -U postgres -d llmgateway` or `docker compose -f docker-compose.unified.yml exec llmgateway redis-cli`.
+
 ## Option B: Separate services
 
 Run each service in its own container for the most flexibility:
