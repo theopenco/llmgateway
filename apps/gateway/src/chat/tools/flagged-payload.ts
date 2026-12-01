@@ -312,11 +312,14 @@ function describeMessage(message: BaseMessage): FlaggedPayloadMessage {
 	};
 }
 
-function countImages(messages: FlaggedPayloadMessage[]): number {
+/** Images in the request as sent, including messages dropped to fit the cap. */
+function countImages(messages: BaseMessage[]): number {
 	let count = 0;
 	for (const message of messages) {
-		if (typeof message.content !== "string") {
-			count += message.content.filter((part) => part.type === "image").length;
+		if (Array.isArray(message.content)) {
+			count += message.content.filter(
+				(part) => part.type === "image_url" || part.type === "image",
+			).length;
 		}
 	}
 	return count;
@@ -375,7 +378,7 @@ export function buildFlaggedPayload(
 		json,
 		bytes: Buffer.byteLength(json),
 		truncated,
-		imageCount: countImages(payload.messages),
+		imageCount: countImages(messages),
 	};
 }
 
@@ -413,6 +416,8 @@ export async function storeFlaggedPayload(
 		matchedGroups: options.groups,
 		matchedCategories: evaluation.matchedCategories ?? [],
 		categoryScores: evaluation.categoryScores ?? {},
+		matchedInputTypes: evaluation.matchedInputTypes ?? null,
+		categoryInputTypes: evaluation.categoryInputTypes ?? null,
 		payloadCiphertext: encryptFlaggedPayload(
 			payload.json,
 			id,

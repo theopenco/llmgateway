@@ -397,6 +397,26 @@ describe("buildFlaggedPayload", () => {
 		expect(payload.messages[2].content).toBe("plain tool text");
 	});
 
+	test("counts images in messages dropped to fit the cap", () => {
+		const result = buildFlaggedPayload(
+			[
+				{
+					role: "user",
+					content: [
+						{
+							type: "image_url",
+							image_url: { url: "https://example.com/a.png" },
+						},
+					],
+				},
+				{ role: "user", content: "b".repeat(900) },
+			],
+			1000,
+		);
+		expect(JSON.parse(result.json).droppedMessages).toBe(1);
+		expect(result.imageCount).toBe(1);
+	});
+
 	test("drops the oldest messages first to fit the cap", () => {
 		const messages: BaseMessage[] = [
 			{ role: "user", content: "a".repeat(600) },
@@ -434,7 +454,11 @@ describe("storeFlaggedPayload", () => {
 		const now = new Date("2026-11-01T00:00:00Z");
 		const id = await storeFlaggedPayload({
 			plan,
-			evaluation: evaluation({ action: "logged" }),
+			evaluation: evaluation({
+				action: "logged",
+				matchedInputTypes: ["image"],
+				categoryInputTypes: { "sexual/minors": ["image"] },
+			}),
 			messages: [{ role: "user", content: "the flagged prompt" }],
 			context: {
 				requestId: "req-flagged",
@@ -455,6 +479,8 @@ describe("storeFlaggedPayload", () => {
 			model: "gpt-4o",
 			action: "logged",
 			matchedGroups: ["csam"],
+			matchedInputTypes: ["image"],
+			categoryInputTypes: { "sexual/minors": ["image"] },
 			expiresAt: new Date("2027-01-30T00:00:00Z"),
 			reportedAt: null,
 		});

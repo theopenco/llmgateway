@@ -4959,6 +4959,10 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		matchedGroups: jsonb().$type<string[]>().notNull(),
 		matchedCategories: jsonb().$type<string[]>().notNull(),
 		categoryScores: jsonb().$type<Record<string, number>>().notNull(),
+		// Inputs ("text", "image") whose moderation matched, overall and per
+		// matched category; null on rows written before they were recorded.
+		matchedInputTypes: jsonb().$type<("text" | "image")[]>(),
+		categoryInputTypes: jsonb().$type<Record<string, ("text" | "image")[]>>(),
 		// AES-256-GCM over the FlaggedPayload JSON; see flagged-payload-crypto.
 		payloadCiphertext: text().notNull(),
 		payloadBytes: integer().notNull(),

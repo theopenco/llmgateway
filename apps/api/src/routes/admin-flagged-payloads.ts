@@ -67,6 +67,11 @@ const flaggedPayloadSchema = z.object({
 	matchedGroups: z.array(z.string()),
 	matchedCategories: z.array(z.string()),
 	categoryScores: z.record(z.string(), z.number()),
+	// Null on rows flagged before the inputs were recorded.
+	matchedInputTypes: z.array(z.enum(["text", "image"])).nullable(),
+	categoryInputTypes: z
+		.record(z.string(), z.array(z.enum(["text", "image"])))
+		.nullable(),
 	payloadBytes: z.number(),
 	payloadTruncated: z.boolean(),
 	imageCount: z.number(),
@@ -125,6 +130,8 @@ const metadataColumns = {
 	matchedGroups: payload.matchedGroups,
 	matchedCategories: payload.matchedCategories,
 	categoryScores: payload.categoryScores,
+	matchedInputTypes: payload.matchedInputTypes,
+	categoryInputTypes: payload.categoryInputTypes,
 	payloadBytes: payload.payloadBytes,
 	payloadTruncated: payload.payloadTruncated,
 	imageCount: payload.imageCount,

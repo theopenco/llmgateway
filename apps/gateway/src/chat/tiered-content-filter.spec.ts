@@ -191,6 +191,8 @@ describe("tiered gateway content filter", () => {
 			matchedCategories: ["violence"],
 			matchedGroups: [],
 			categoryScores: { violence: 0.95, hate: 0.1 },
+			matchedInputTypes: ["text"],
+			categoryInputTypes: { violence: ["text"] },
 			moderationFailed: false,
 			durationMs: expect.any(Number),
 		});
