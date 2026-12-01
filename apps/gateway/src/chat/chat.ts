@@ -7038,7 +7038,8 @@ chat.openapi(completions, async (c) => {
 	// the limits must not reject it. This runs after routing because only then
 	// is the served provider known; the key's own expiry was enforced above.
 	const zeroCostRoute =
-		finalModelInfo !== undefined && isZeroCostModel(finalModelInfo);
+		finalModelInfo !== undefined &&
+		isZeroCostModel(finalModelInfo, getUsedProviderMapping());
 	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId, {
 		free: zeroCostRoute,
 	});

@@ -41,15 +41,27 @@ function charges(provider: ModelDefinition["providers"][number]): boolean {
  * flag alone: a catalog entry flagged free may still charge per image, and a
  * zero-priced provider may have a paid fallback behind it.
  */
-export function isZeroCostModel(modelInfo: ModelDefinition): boolean {
-	if (modelInfo.providers.length === 0) {
+export function isZeroCostModel(
+	modelInfo: ModelDefinition,
+	served?: ModelDefinition["providers"][number],
+): boolean {
+	const now = Date.now();
+	// The mapping the request is dispatched to always counts, even if the
+	// catalog retired it while routing ran: it can still charge. The others
+	// count when they could still be selected, as a fallback would be.
+	const isServed = (provider: ModelDefinition["providers"][number]) =>
+		served !== undefined &&
+		(provider === served ||
+			(provider.providerId === served.providerId &&
+				provider.region === served.region));
+	const candidates = modelInfo.providers.filter(
+		(provider) =>
+			isServed(provider) ||
+			!provider.deactivatedAt ||
+			new Date(provider.deactivatedAt).getTime() > now,
+	);
+	if (candidates.length === 0) {
 		return false;
 	}
-	const now = Date.now();
-	return !modelInfo.providers.some(
-		(provider) =>
-			(!provider.deactivatedAt ||
-				new Date(provider.deactivatedAt).getTime() > now) &&
-			charges(provider),
-	);
+	return !candidates.some(charges);
 }

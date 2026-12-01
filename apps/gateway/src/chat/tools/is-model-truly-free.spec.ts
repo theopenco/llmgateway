@@ -77,6 +77,20 @@ describe("isZeroCostModel", () => {
 		).toBe(true);
 	});
 
+	it("keeps the limits on a paid mapping that retires while routing runs", () => {
+		const paid = provider({
+			inputPrice: "0.1e-6",
+			outputPrice: "0.4e-6",
+			deactivatedAt: new Date("2026-06-28"),
+		});
+		const modelDef = model({ providers: [provider(), paid] });
+
+		// Nobody selects it any more, so the route is free...
+		expect(isZeroCostModel(modelDef)).toBe(true);
+		// ...but this request is already dispatched to it, and it charges.
+		expect(isZeroCostModel(modelDef, paid)).toBe(false);
+	});
+
 	it("refuses a model with no provider", () => {
 		expect(isZeroCostModel(model({ providers: [] }))).toBe(false);
 	});
