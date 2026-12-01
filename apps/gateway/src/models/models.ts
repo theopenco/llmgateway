@@ -15,7 +15,6 @@ import {
 import { getEffectiveProviders, loadDiscountResolver } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
-	expandAllProviderRegions,
 	expandProviderRegions,
 	getModelLevelLimits,
 	getProviderDefinition,
@@ -534,6 +533,9 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 							(p) => p.id === provider.providerId,
 						);
 						const discount = discountOf(model)(provider);
+						// Same rule as the model-level view, so a pinned entry never
+						// advertises a cap above its window or ignores its regions.
+						const limits = getModelLevelLimits([provider], currentDate);
 						const name = `${model.name ?? model.id} (${providerDef?.name ?? provider.providerId})`;
 
 						const inputModalities: (
@@ -589,8 +591,8 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 								hasPricing(provider) ? provider : undefined,
 								discount,
 							),
-							context_length: provider.contextSize,
-							max_output: provider.maxOutput,
+							context_length: limits.contextLength,
+							max_output: limits.maxOutput,
 							per_request_limits: getPerRequestLimits(model),
 							supported_parameters: getSupportedParametersFromModel({
 								...model,
@@ -656,10 +658,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 				currentDate,
 				modelDiscountOf,
 			);
-			const modelLimits = getModelLevelLimits(
-				expandAllProviderRegions(model.providers as ProviderModelMapping[]),
-				currentDate,
-			);
+			const modelLimits = getModelLevelLimits(model.providers, currentDate);
 
 			const entry = {
 				id: model.id,

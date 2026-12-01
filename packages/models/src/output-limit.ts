@@ -6,6 +6,9 @@ type OutputLimitedMapping = Pick<
 	"maxOutput" | "contextSize" | "deactivatedAt"
 >;
 
+type ModelLevelMapping = OutputLimitedMapping &
+	Partial<Pick<ProviderModelMapping, "regions">>;
+
 function isActive(mapping: OutputLimitedMapping, now: Date): boolean {
 	return !mapping.deactivatedAt || new Date(mapping.deactivatedAt) > now;
 }
@@ -100,13 +103,16 @@ export function boundListedMaxOutput(
  * offers it; the per-provider entries show which mappings are smaller.
  */
 export function getModelLevelLimits(
-	mappings: readonly OutputLimitedMapping[],
+	mappings: readonly ModelLevelMapping[],
 	now: Date = new Date(),
 ): { contextLength: number | undefined; maxOutput: number | undefined } {
-	const active = mappings.filter((mapping) => isActive(mapping, now));
+	// Regions can override a mapping's window or cap, so every regional
+	// deployment counts on its own.
+	const expanded = expandAllProviderRegions(mappings as ProviderModelMapping[]);
+	const active = expanded.filter((mapping) => isActive(mapping, now));
 	// A fully deactivated model listed with include_deactivated keeps the
 	// window it was served with; it has no servable output cap.
-	const windows = (active.length > 0 ? active : mappings)
+	const windows = (active.length > 0 ? active : expanded)
 		.map((mapping) => mapping.contextSize)
 		.filter((size): size is number => size !== undefined && size > 0);
 	return {

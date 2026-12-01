@@ -127,6 +127,18 @@ describe("getModelLevelLimits", () => {
 		);
 	});
 
+	it("counts a region's own window and cap", () => {
+		expect(
+			getModelLevelLimits([
+				mapping(32_768, 8_192, {
+					regions: [
+						{ id: "cn-beijing", contextSize: 131_072, maxOutput: 16_384 },
+					],
+				}),
+			]),
+		).toEqual({ contextLength: 131_072, maxOutput: 16_384 });
+	});
+
 	it("omits limits no mapping declares", () => {
 		expect(getModelLevelLimits([mapping(undefined, undefined)])).toEqual({
 			contextLength: undefined,
