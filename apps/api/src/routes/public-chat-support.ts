@@ -336,22 +336,31 @@ async function safeRedisSetConversation(
 	}
 }
 
-// Resolves the active (non-archived) conversation for a client. Archived
-// conversations are intentionally treated as gone so the visitor starts fresh.
+function conversationCacheKey(userId: string, clientId: string): string {
+	return `chat_support_conv:${userId}:${clientId}`;
+}
+
+// Resolves the signed-in user's active (non-archived) conversation for a
+// client. The clientId is browser-held, so it only selects among the user's
+// own conversations. Archived conversations are intentionally treated as gone
+// so the visitor starts fresh.
 async function findActiveConversationId(
+	userId: string,
 	clientId: string,
 ): Promise<string | null> {
-	const redisKey = `chat_support_conv:${clientId}`;
+	const redisKey = conversationCacheKey(userId, clientId);
 	const t = tables.chatSupportConversation;
 
 	const cachedId = await safeRedisGet(redisKey);
 	if (cachedId) {
 		const rows = await db
-			.select({ id: t.id, archivedAt: t.archivedAt })
+			.select({ id: t.id })
 			.from(t)
-			.where(eq(t.id, cachedId))
+			.where(
+				and(eq(t.id, cachedId), eq(t.userId, userId), isNull(t.archivedAt)),
+			)
 			.limit(1);
-		if (rows[0] && !rows[0].archivedAt) {
+		if (rows[0]) {
 			return cachedId;
 		}
 	}
@@ -359,7 +368,9 @@ async function findActiveConversationId(
 	const rows = await db
 		.select({ id: t.id })
 		.from(t)
-		.where(and(eq(t.clientId, clientId), isNull(t.archivedAt)))
+		.where(
+			and(eq(t.clientId, clientId), eq(t.userId, userId), isNull(t.archivedAt)),
+		)
 		.orderBy(desc(t.createdAt))
 		.limit(1);
 
@@ -371,6 +382,7 @@ async function findActiveConversationId(
 }
 
 async function createNewConversation(
+	userId: string,
 	clientId: string,
 	ipAddress: string,
 	userAgent: string | undefined,
@@ -380,25 +392,34 @@ async function createNewConversation(
 	const t = tables.chatSupportConversation;
 	const [conv] = await db
 		.insert(t)
-		.values({ clientId, ipAddress, userAgent, name, email, messageCount: 0 })
+		.values({
+			userId,
+			clientId,
+			ipAddress,
+			userAgent,
+			name,
+			email,
+			messageCount: 0,
+		})
 		.returning({ id: t.id });
 	const conversationId = conv!.id;
 
 	await safeRedisSetConversation(
-		`chat_support_conv:${clientId}`,
+		conversationCacheKey(userId, clientId),
 		conversationId,
 	);
 	return conversationId;
 }
 
 async function getOrCreateConversation(
+	userId: string,
 	clientId: string,
 	ipAddress: string,
 	userAgent: string | undefined,
 	name: string | undefined,
 	email: string | undefined,
 ): Promise<string> {
-	const existingId = await findActiveConversationId(clientId);
+	const existingId = await findActiveConversationId(userId, clientId);
 	if (existingId) {
 		if (name || email) {
 			const t = tables.chatSupportConversation;
@@ -414,6 +435,7 @@ async function getOrCreateConversation(
 	}
 
 	return await createNewConversation(
+		userId,
 		clientId,
 		ipAddress,
 		userAgent,
@@ -668,6 +690,7 @@ publicChatSupport.post("/", async (c) => {
 	diagnostics.stage = "conversation";
 	const userAgent = c.req.header("User-Agent");
 	const conversationId = await getOrCreateConversation(
+		c.get("user")!.id,
 		clientId,
 		ipAddress,
 		userAgent,
@@ -907,7 +930,10 @@ publicChatSupport.get("/conversation", async (c) => {
 		return c.json({ error: "Missing or invalid clientId" }, 400);
 	}
 
-	const conversationId = await findActiveConversationId(clientId);
+	const conversationId = await findActiveConversationId(
+		c.get("user")!.id,
+		clientId,
+	);
 	if (!conversationId) {
 		return c.json({
 			conversationId: null,
@@ -991,7 +1017,10 @@ publicChatSupport.post("/reaction", async (c) => {
 		return c.json({ error: "Invalid reaction" }, 400);
 	}
 
-	const conversationId = await findActiveConversationId(clientId);
+	const conversationId = await findActiveConversationId(
+		c.get("user")!.id,
+		clientId,
+	);
 	if (!conversationId) {
 		return c.json({ error: "Conversation not found" }, 404);
 	}
@@ -1045,7 +1074,10 @@ publicChatSupport.post("/resolve", async (c) => {
 		return c.json({ error: "Rating must be an integer between 0 and 5" }, 400);
 	}
 
-	const conversationId = await findActiveConversationId(clientId);
+	const conversationId = await findActiveConversationId(
+		c.get("user")!.id,
+		clientId,
+	);
 	if (!conversationId) {
 		return c.json({ error: "Conversation not found" }, 404);
 	}
@@ -1110,6 +1142,7 @@ publicChatSupport.post("/escalate", async (c) => {
 	const { name, email } = c.get("user")!;
 
 	const conversationId = await getOrCreateConversation(
+		c.get("user")!.id,
 		clientId,
 		ipAddress,
 		c.req.header("User-Agent"),
