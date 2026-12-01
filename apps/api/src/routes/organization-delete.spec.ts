@@ -1,11 +1,26 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+	vi,
+} from "vitest";
 
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { orgRequestActivityKey } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import { cdb, db, eq, organizationCacheTag, tables } from "@llmgateway/db";
+import {
+	cdb,
+	db,
+	eq,
+	invalidateOrganizationsCache,
+	organizationCacheTag,
+	tables,
+} from "@llmgateway/db";
 
 import type * as PaymentsModule from "@/routes/payments.js";
 
@@ -119,6 +134,9 @@ describe("DELETE /orgs/{id}", () => {
 	});
 
 	it("evicts the cached organization row the gateway authorizes from", async () => {
+		// The cached row outlives deleteAll() in Redis; start and end clean.
+		await invalidateOrganizationsCache([ORG_ID]);
+		onTestFinished(() => invalidateOrganizationsCache([ORG_ID]));
 		await seedOrg({ credits: "1.00" });
 		const readCached = async () =>
 			(

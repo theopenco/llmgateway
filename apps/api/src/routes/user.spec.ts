@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 
 import { redisClient } from "@/auth/config.js";
@@ -183,7 +185,8 @@ describe("user account deletion", () => {
 			name: "Project",
 			organizationId: "deleted-user-org",
 		});
-		const stored = hashApiKeyForStorage("deleted-user-token");
+		// Fresh per run: the cached lookup outlives deleteAll() in Redis.
+		const stored = hashApiKeyForStorage(`deleted-user-token-${randomUUID()}`);
 		await db.insert(tables.apiKey).values({
 			id: "deleted-user-key",
 			...stored,
