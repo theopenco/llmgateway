@@ -88,6 +88,14 @@ export default async function FlaggedPayloadPage({
 		return <FlaggedPayloadAccessDenied status={status} />;
 	}
 	const { item, payload } = data;
+	// Strict mode can flag a category on OpenAI's own bit below the score
+	// threshold; it then has a source but is not in matchedCategories.
+	const matched = [
+		...item.matchedCategories,
+		...Object.keys(item.categoryInputTypes ?? {}).filter(
+			(category) => !item.matchedCategories.includes(category),
+		),
+	];
 	const scores = Object.entries(item.categoryScores)
 		.filter(([, score]) => score >= 0.01)
 		.sort(([, a], [, b]) => b - a);
@@ -175,10 +183,10 @@ export default async function FlaggedPayloadPage({
 						) : null}
 					</div>
 					<div>{describeImageCount(item.imageCount)}</div>
-					{item.matchedCategories.length > 0 ? (
+					{matched.length > 0 ? (
 						<div className="flex flex-wrap items-center gap-1 sm:col-span-2">
 							<span className="text-xs text-muted-foreground">Matched</span>
-							{item.matchedCategories.map((category) => {
+							{matched.map((category) => {
 								const sources = item.categoryInputTypes?.[category];
 								return (
 									<Badge key={category} variant="outline">

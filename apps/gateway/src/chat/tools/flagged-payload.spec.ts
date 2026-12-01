@@ -397,6 +397,26 @@ describe("buildFlaggedPayload", () => {
 		expect(payload.messages[2].content).toBe("plain tool text");
 	});
 
+	test("counts images in messages dropped to fit the cap", () => {
+		const result = buildFlaggedPayload(
+			[
+				{
+					role: "user",
+					content: [
+						{
+							type: "image_url",
+							image_url: { url: "https://example.com/a.png" },
+						},
+					],
+				},
+				{ role: "user", content: "b".repeat(900) },
+			],
+			1000,
+		);
+		expect(JSON.parse(result.json).droppedMessages).toBe(1);
+		expect(result.imageCount).toBe(1);
+	});
+
 	test("drops the oldest messages first to fit the cap", () => {
 		const messages: BaseMessage[] = [
 			{ role: "user", content: "a".repeat(600) },
