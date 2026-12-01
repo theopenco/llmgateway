@@ -388,6 +388,7 @@ import {
 	isUpstreamTermination,
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
+import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
 import { convertAwsEventStreamToSSE } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
@@ -9881,7 +9882,9 @@ chat.openapi(completions, async (c) => {
 									delta: {
 										role: "assistant",
 										content: "",
-										annotations: webSearchAnnotations(internalWebSearch.search),
+										annotations: toOpenAiAnnotations(
+											webSearchAnnotations(internalWebSearch.search),
+										),
 									},
 									finish_reason: null,
 								},

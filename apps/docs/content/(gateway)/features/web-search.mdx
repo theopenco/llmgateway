@@ -100,8 +100,12 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 				"annotations": [
 					{
 						"type": "url_citation",
-						"url": "https://weather.com/...",
-						"title": "San Francisco Weather"
+						"url_citation": {
+							"url": "https://weather.com/...",
+							"title": "San Francisco Weather",
+							"start_index": 0,
+							"end_index": 78
+						}
 					}
 				]
 			},
@@ -333,36 +337,83 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ## Citations and Sources
 
-Web search responses include citations to show where information was sourced from. These appear in the `annotations` field of the message:
+Citations use OpenAI's format on every provider. In chat completions they are
+`url_citation` entries in the message's `annotations`, streamed as
+`delta.annotations`:
 
 ```json
 {
 	"annotations": [
 		{
 			"type": "url_citation",
-			"url": "https://example.com/article",
-			"title": "Article Title",
-			"start_index": 0,
-			"end_index": 50,
-			"date": "2026-09-16",
-			"last_updated": "2026-09-17"
+			"url_citation": {
+				"url": "https://example.com/article",
+				"title": "Article Title",
+				"start_index": 0,
+				"end_index": 50,
+				"date": "2026-09-16",
+				"last_updated": "2026-09-17"
+			}
 		}
 	]
 }
 ```
 
+`start_index` and `end_index` mark the cited span of the text; a source the
+provider returns without a position has both set to `0`.
+
 <Callout type="info">
-	Citation format may vary slightly between providers, but LLM Gateway
-	normalizes them into a consistent structure. `date` and `last_updated` are
-	only present when the provider reports them for that source.
+	`date` and `last_updated` are only present when the provider reports them for
+	that source.
 </Callout>
 
-Annotations list every page the search read when the provider reports it, not
-only the sources cited inline; those entries have no `start_index` or
-`end_index`. The Responses API returns the same sources as `url_citation`
-annotations on the output text, streamed as
-`response.output_text.annotation.added` events. A few providers report that a
-search ran but not which pages it read; their responses carry no annotations.
+The Responses API (`/v1/responses`) puts the same fields directly on each
+annotation of the `output_text`, streamed as
+`response.output_text.annotation.added` events, and adds a `web_search_call`
+output item for the search. To get every page the search read, request
+`include: ["web_search_call.action.sources"]`:
+
+```json
+{
+	"output": [
+		{
+			"type": "web_search_call",
+			"id": "ws_abc123",
+			"status": "completed",
+			"action": {
+				"type": "search",
+				"query": "",
+				"sources": [{ "type": "url", "url": "https://example.com/article" }]
+			}
+		},
+		{
+			"type": "message",
+			"role": "assistant",
+			"content": [
+				{
+					"type": "output_text",
+					"text": "...",
+					"annotations": [
+						{
+							"type": "url_citation",
+							"url": "https://example.com/article",
+							"title": "Article Title",
+							"start_index": 0,
+							"end_index": 50
+						}
+					]
+				}
+			]
+		}
+	]
+}
+```
+
+`action.query` is always empty; the search queries are not passed through.
+Streaming emits `response.web_search_call.in_progress`, `.searching` and
+`.completed` around the item. A few providers report that a search ran but
+not which pages it read; their responses carry no citations and no
+`web_search_call` item.
 
 Search-grounded models that return their sources as a set rather than as inline
 citations also include a top-level `search_results` array alongside `choices`,

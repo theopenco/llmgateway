@@ -2,10 +2,12 @@ import { isGoogleReasoningDetail } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 
 import {
+	buildWebSearchCallItem,
 	normalizeAnnotationsToResponses,
 	normalizeEchoedTools,
 	resolveReasoningContext,
 	stripEncryptedReasoningContent,
+	webSearchSourceUrls,
 } from "./convert-chat-to-responses.js";
 import { toResponsesToolCallItem } from "./tool-registry.js";
 
@@ -54,6 +56,16 @@ interface StreamingState {
 	// Perplexity send search results ahead of the answer). They attach to the
 	// next message item.
 	pendingAnnotations?: Record<string, unknown>[];
+	// Source URLs of the citations seen so far, and the web_search_call item
+	// reporting them. The item opens when citations arrive before the answer
+	// and closes when the next item starts; citations that only arrive with or
+	// after the answer get it at completion.
+	webSearchUrls: string[];
+	webSearchCall?: {
+		id: string;
+		outputIndex: number;
+		item?: Record<string, unknown>;
+	};
 	messageId: string;
 	reasoningId: string;
 	fullReasoning: string[];
@@ -124,6 +136,7 @@ export function createStreamingState(
 		createdAt: Math.floor(Date.now() / 1000),
 		outputItemIndex: 0,
 		messageItems: [],
+		webSearchUrls: [],
 		messageId: `msg_${shortid(24)}`,
 		reasoningId: `rs_${shortid(24)}`,
 		fullReasoning: [],
@@ -411,6 +424,7 @@ export function processStreamChunk(
 		// If reasoning was streamed without an encrypted payload, announce and
 		// close its item before tool-call items claim the next output indexes.
 		flushPendingReasoningItem(state, events);
+		closeWebSearchCall(state, events);
 
 		for (const tc of delta.tool_calls) {
 			const existing = state.toolCalls.get(tc.index);
@@ -496,6 +510,7 @@ export function processStreamChunk(
 		if (!current) {
 			// If reasoning was streamed, announce and close its item first
 			flushPendingReasoningItem(state, events);
+			closeWebSearchCall(state, events);
 
 			current = {
 				// Keep the pre-generated id for the first message item so it is
@@ -584,6 +599,19 @@ export function processStreamChunk(
 	// first one.
 	if (delta.annotations?.length) {
 		const current = state.messageItems[state.messageItems.length - 1];
+		if (!state.webSearchCall?.item) {
+			state.webSearchUrls = [
+				...new Set([
+					...state.webSearchUrls,
+					...webSearchSourceUrls(
+						normalizeAnnotationsToResponses(delta.annotations),
+					),
+				]),
+			];
+		}
+		if (!current && state.toolCalls.size === 0) {
+			openWebSearchCall(state, events);
+		}
 		if (!current) {
 			state.pendingAnnotations = [
 				...(state.pendingAnnotations ?? []),
@@ -617,6 +645,68 @@ export function processStreamChunk(
 	}
 
 	return events;
+}
+
+/**
+ * Announce the web_search_call item and report the search as running, as
+ * OpenAI does before its results arrive.
+ */
+function openWebSearchCall(state: StreamingState, events: SSEEvent[]): void {
+	if (state.webSearchCall || state.webSearchUrls.length === 0) {
+		return;
+	}
+	flushPendingReasoningItem(state, events);
+	const call = {
+		id: `ws_${shortid(24)}`,
+		outputIndex: state.outputItemIndex++,
+	};
+	state.webSearchCall = call;
+	events.push(
+		emitEvent(state, "response.output_item.added", {
+			type: "response.output_item.added",
+			output_index: call.outputIndex,
+			item: { type: "web_search_call", id: call.id, status: "in_progress" },
+		}),
+	);
+	for (const type of [
+		"response.web_search_call.in_progress",
+		"response.web_search_call.searching",
+	]) {
+		events.push(
+			emitEvent(state, type, {
+				type,
+				item_id: call.id,
+				output_index: call.outputIndex,
+			}),
+		);
+	}
+}
+
+/** Complete the open web_search_call item with the sources seen so far. */
+function closeWebSearchCall(state: StreamingState, events: SSEEvent[]): void {
+	const call = state.webSearchCall;
+	if (!call || call.item) {
+		return;
+	}
+	call.item = buildWebSearchCallItem(
+		call.id,
+		state.webSearchUrls,
+		state.request,
+	);
+	events.push(
+		emitEvent(state, "response.web_search_call.completed", {
+			type: "response.web_search_call.completed",
+			item_id: call.id,
+			output_index: call.outputIndex,
+		}),
+	);
+	events.push(
+		emitEvent(state, "response.output_item.done", {
+			type: "response.output_item.done",
+			output_index: call.outputIndex,
+			item: call.item,
+		}),
+	);
 }
 
 /**
@@ -731,6 +821,19 @@ export function buildFinalOutputItems(
 		});
 	});
 
+	if (state.webSearchCall) {
+		indexed.push({
+			index: state.webSearchCall.outputIndex,
+			item:
+				state.webSearchCall.item ??
+				buildWebSearchCallItem(
+					state.webSearchCall.id,
+					state.webSearchUrls,
+					state.request,
+				),
+		});
+	}
+
 	for (const tc of state.toolCalls.values()) {
 		indexed.push({
 			index: tc.outputIndex,
@@ -787,6 +890,9 @@ export function createCompletionEvents(
 	// content/tool items) never triggered a flush; announce the item now so
 	// its done event below has a matching added.
 	flushPendingReasoningItem(state, events);
+	// Citations that came with or after the answer report their search here.
+	openWebSearchCall(state, events);
+	closeWebSearchCall(state, events);
 	const carrier = flushPendingGoogleDetails(state);
 	if (carrier) {
 		events.push(
