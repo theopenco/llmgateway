@@ -1167,6 +1167,32 @@ describe("transformStreamingToOpenai", () => {
 		expect(error).not.toHaveBeenCalled();
 	});
 
+	it("does not double-count Gemini thoughts already included in candidates when tool use is present", () => {
+		const result = transformStreamingToOpenai(
+			"google-ai-studio",
+			"gemini-2.5-flash",
+			{
+				usageMetadata: {
+					promptTokenCount: 100,
+					candidatesTokenCount: 150,
+					thoughtsTokenCount: 50,
+					toolUsePromptTokenCount: 25,
+					totalTokenCount: 275,
+				},
+				modelVersion: "gemini-2.5-flash",
+				responseId: "resp_thoughts_tool",
+			},
+			[],
+		);
+
+		expect(result?.usage).toMatchObject({
+			prompt_tokens: 100,
+			completion_tokens: 150,
+			total_tokens: 275,
+			reasoning_tokens: 50,
+		});
+	});
+
 	it("logs error for Google chunk with no candidates and no usage", () => {
 		warn.mockClear();
 		error.mockClear();

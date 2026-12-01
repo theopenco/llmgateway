@@ -686,6 +686,10 @@ export function transformStreamingToOpenai(
 
 				const reasoningTokenCount = usageMetadata.thoughtsTokenCount ?? 0;
 
+				// Tool-use prompt tokens sit in totalTokenCount, not in candidates.
+				const toolUsePromptTokenCount =
+					usageMetadata.toolUsePromptTokenCount ?? 0;
+
 				// Adjust for inconsistent Google API behavior where
 				// candidatesTokenCount may already include thoughtsTokenCount
 				const adjustedCandidates = adjustGoogleCandidateTokens(
@@ -693,13 +697,11 @@ export function transformStreamingToOpenai(
 					reasoningTokenCount,
 					promptTokenCount,
 					usageMetadata.totalTokenCount,
+					toolUsePromptTokenCount,
 				);
 
 				// completionTokenCount includes reasoning for correct totals
 				const completionTokenCount = adjustedCandidates + reasoningTokenCount;
-
-				const toolUsePromptTokenCount =
-					usageMetadata.toolUsePromptTokenCount ?? 0;
 
 				// Extract cached tokens from Google's implicit caching
 				const cachedContentTokenCount =
