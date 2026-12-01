@@ -370,7 +370,7 @@ provider returns without a position has both set to `0`.
 The Responses API (`/v1/responses`) puts the same fields directly on each
 annotation of the `output_text`, streamed as
 `response.output_text.annotation.added` events, and adds a `web_search_call`
-output item for the search. To get every page the search read, request
+output item per search. To list the pages each search read, request
 `include: ["web_search_call.action.sources"]`:
 
 ```json

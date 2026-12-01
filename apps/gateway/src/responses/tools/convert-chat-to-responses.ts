@@ -309,7 +309,11 @@ export function normalizeAnnotationsToResponses(
 
 export const WEB_SEARCH_SOURCES_INCLUDE = "web_search_call.action.sources";
 
-/** Unique URLs of the `url_citation` annotations, in order. */
+/**
+ * Unique URLs of the `url_citation` annotations, in order. OpenAI appends
+ * utm_source=openai to the URLs it cites inline but not to its sources, so it
+ * is dropped to match them.
+ */
 export function webSearchSourceUrls(
 	annotations: Array<Record<string, unknown>>,
 ): string[] {
@@ -319,10 +323,22 @@ export function webSearchSourceUrls(
 			annotation.type === "url_citation" &&
 			typeof annotation.url === "string"
 		) {
-			urls.add(annotation.url);
+			urls.add(withoutOpenAiUtm(annotation.url));
 		}
 	}
 	return [...urls];
+}
+
+function withoutOpenAiUtm(url: string): string {
+	if (!url.includes("utm_source=openai") || !URL.canParse(url)) {
+		return url;
+	}
+	const parsed = new URL(url);
+	if (parsed.searchParams.get("utm_source") !== "openai") {
+		return url;
+	}
+	parsed.searchParams.delete("utm_source");
+	return parsed.toString();
 }
 
 /**

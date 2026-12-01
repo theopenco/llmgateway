@@ -106,6 +106,13 @@ const reasoningOutputItemSchema = z
 	})
 	.passthrough();
 
+const VALIDATED_ITEM_TYPES = new Set([
+	"message",
+	"function_call",
+	"reasoning",
+	"web_search_call",
+]);
+
 const webSearchCallOutputItemSchema = z
 	.object({
 		type: z.literal("web_search_call"),
@@ -131,8 +138,8 @@ const outputItemSchema = z.union([
 	z
 		.object({ type: z.string() })
 		.passthrough()
-		.refine((v) => v.type !== "web_search_call", {
-			message: "web_search_call items must match webSearchCallOutputItemSchema",
+		.refine((v) => !VALIDATED_ITEM_TYPES.has(v.type), {
+			message: "validated item types must match their own schema",
 		}),
 ]);
 
@@ -272,6 +279,25 @@ describe("Open Responses compliance: non-streaming response shape", () => {
 
 		const plain = convertChatResponseToResponses(chat, "gpt-4o-mini");
 		expectValid(plain, "web search response");
+		const { title: _title, ...untitled } = (
+			plain.output[1]!.content as Array<{
+				annotations: Array<Record<string, unknown>>;
+			}>
+		)[0]!.annotations[0]!;
+		expect(
+			responseResourceSchema.safeParse({
+				...plain,
+				output: [
+					plain.output[0],
+					{
+						...plain.output[1],
+						content: [
+							{ type: "output_text", text: "Hello!", annotations: [untitled] },
+						],
+					},
+				],
+			}).success,
+		).toBe(false);
 		expect(plain.output.map((o) => o.type)).toEqual([
 			"web_search_call",
 			"message",
@@ -303,6 +329,38 @@ describe("Open Responses compliance: non-streaming response shape", () => {
 			undefined,
 			{ include: ["web_search_call.action.sources"] },
 		);
+		const utm = convertChatResponseToResponses(
+			{
+				...chat,
+				choices: [
+					{
+						...chat.choices[0]!,
+						message: {
+							...chat.choices[0]!.message,
+							annotations: [
+								{
+									type: "url_citation",
+									url_citation: {
+										url: "https://example.com/read?utm_source=openai",
+										title: "Read",
+										start_index: 0,
+										end_index: 5,
+									},
+								},
+								...chat.choices[0]!.message.annotations,
+							],
+						},
+					},
+				],
+			},
+			"gpt-4o-mini",
+			undefined,
+			{ include: ["web_search_call.action.sources"] },
+		);
+		expect(
+			(utm.output[0]!.action as { sources: unknown[] }).sources,
+		).toHaveLength(2);
+
 		expect(withSources.output[0]!.action).toEqual({
 			type: "search",
 			query: "",
@@ -570,6 +628,47 @@ describe("Open Responses compliance: streaming response shape", () => {
 			action: { type: "search", query: "" },
 		});
 		expect(completed.response.output[0].action).not.toHaveProperty("sources");
+	});
+
+	it("reports sources first seen after the answer starts in a second item", () => {
+		const state = createStreamingState(
+			"claude-sonnet-4-6",
+			"resp_two_searches",
+			{
+				include: ["web_search_call.action.sources"],
+			},
+		);
+		const cite = (url: string) => ({
+			choices: [
+				{
+					delta: {
+						annotations: [{ type: "url_citation", url_citation: { url } }],
+					},
+				},
+			],
+		});
+		processStreamChunk(cite("https://example.com/a"), state);
+		processStreamChunk({ choices: [{ delta: { content: "Hello" } }] }, state);
+		processStreamChunk(cite("https://example.com/a"), state);
+		processStreamChunk(cite("https://example.com/b"), state);
+
+		const completed = JSON.parse(
+			createCompletionEvents(state).find(
+				(e) => e.event === "response.completed",
+			)!.data,
+		);
+		expectValid(completed.response, "response.completed (two searches)");
+		const searches = completed.response.output.filter(
+			(o: { type: string }) => o.type === "web_search_call",
+		);
+		expect(
+			searches.map((o: { action: { sources: Array<{ url: string }> } }) =>
+				o.action.sources.map((source) => source.url),
+			),
+		).toEqual([["https://example.com/a"], ["https://example.com/b"]]);
+		expect(
+			completed.response.output.map((o: { type: string }) => o.type),
+		).toEqual(["web_search_call", "message", "web_search_call"]);
 	});
 
 	it("reports a search whose citations arrive after the text at completion", () => {

@@ -56,16 +56,17 @@ interface StreamingState {
 	// Perplexity send search results ahead of the answer). They attach to the
 	// next message item.
 	pendingAnnotations?: Record<string, unknown>[];
-	// Source URLs of the citations seen so far, and the web_search_call item
-	// reporting them. The item opens when citations arrive before the answer
-	// and closes when the next item starts; citations that only arrive with or
-	// after the answer get it at completion.
+	// web_search_call items reporting the citations' source URLs. One opens
+	// when citations arrive before the answer and closes when the next item
+	// starts. Sources first seen after that (a later search, or citations that
+	// only come with the answer) get their own item at completion.
+	webSearchUrlsSeen: Set<string>;
 	webSearchUrls: string[];
-	webSearchCall?: {
+	webSearchCalls: Array<{
 		id: string;
 		outputIndex: number;
 		item?: Record<string, unknown>;
-	};
+	}>;
 	messageId: string;
 	reasoningId: string;
 	fullReasoning: string[];
@@ -136,7 +137,9 @@ export function createStreamingState(
 		createdAt: Math.floor(Date.now() / 1000),
 		outputItemIndex: 0,
 		messageItems: [],
+		webSearchUrlsSeen: new Set(),
 		webSearchUrls: [],
+		webSearchCalls: [],
 		messageId: `msg_${shortid(24)}`,
 		reasoningId: `rs_${shortid(24)}`,
 		fullReasoning: [],
@@ -599,15 +602,13 @@ export function processStreamChunk(
 	// first one.
 	if (delta.annotations?.length) {
 		const current = state.messageItems[state.messageItems.length - 1];
-		if (!state.webSearchCall?.item) {
-			state.webSearchUrls = [
-				...new Set([
-					...state.webSearchUrls,
-					...webSearchSourceUrls(
-						normalizeAnnotationsToResponses(delta.annotations),
-					),
-				]),
-			];
+		for (const url of webSearchSourceUrls(
+			normalizeAnnotationsToResponses(delta.annotations),
+		)) {
+			if (!state.webSearchUrlsSeen.has(url)) {
+				state.webSearchUrlsSeen.add(url);
+				state.webSearchUrls.push(url);
+			}
 		}
 		if (!current && state.toolCalls.size === 0) {
 			openWebSearchCall(state, events);
@@ -652,7 +653,8 @@ export function processStreamChunk(
  * OpenAI does before its results arrive.
  */
 function openWebSearchCall(state: StreamingState, events: SSEEvent[]): void {
-	if (state.webSearchCall || state.webSearchUrls.length === 0) {
+	const last = state.webSearchCalls[state.webSearchCalls.length - 1];
+	if ((last && !last.item) || state.webSearchUrls.length === 0) {
 		return;
 	}
 	flushPendingReasoningItem(state, events);
@@ -660,7 +662,7 @@ function openWebSearchCall(state: StreamingState, events: SSEEvent[]): void {
 		id: `ws_${shortid(24)}`,
 		outputIndex: state.outputItemIndex++,
 	};
-	state.webSearchCall = call;
+	state.webSearchCalls.push(call);
 	events.push(
 		emitEvent(state, "response.output_item.added", {
 			type: "response.output_item.added",
@@ -682,9 +684,9 @@ function openWebSearchCall(state: StreamingState, events: SSEEvent[]): void {
 	}
 }
 
-/** Complete the open web_search_call item with the sources seen so far. */
+/** Complete the open web_search_call item with the sources not yet reported. */
 function closeWebSearchCall(state: StreamingState, events: SSEEvent[]): void {
-	const call = state.webSearchCall;
+	const call = state.webSearchCalls[state.webSearchCalls.length - 1];
 	if (!call || call.item) {
 		return;
 	}
@@ -693,6 +695,7 @@ function closeWebSearchCall(state: StreamingState, events: SSEEvent[]): void {
 		state.webSearchUrls,
 		state.request,
 	);
+	state.webSearchUrls = [];
 	events.push(
 		emitEvent(state, "response.web_search_call.completed", {
 			type: "response.web_search_call.completed",
@@ -821,16 +824,12 @@ export function buildFinalOutputItems(
 		});
 	});
 
-	if (state.webSearchCall) {
+	for (const call of state.webSearchCalls) {
 		indexed.push({
-			index: state.webSearchCall.outputIndex,
+			index: call.outputIndex,
 			item:
-				state.webSearchCall.item ??
-				buildWebSearchCallItem(
-					state.webSearchCall.id,
-					state.webSearchUrls,
-					state.request,
-				),
+				call.item ??
+				buildWebSearchCallItem(call.id, state.webSearchUrls, state.request),
 		});
 	}
 
