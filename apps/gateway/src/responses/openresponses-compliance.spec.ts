@@ -6,7 +6,10 @@ import {
 	convertChatResponseToCompaction,
 	normalizeOutputItem,
 } from "./tools/convert-chat-to-compaction.js";
-import { convertChatResponseToResponses } from "./tools/convert-chat-to-responses.js";
+import {
+	convertChatResponseToResponses,
+	webSearchSourceUrls,
+} from "./tools/convert-chat-to-responses.js";
 import {
 	createCompletionEvents,
 	createResponseCreatedEvent,
@@ -241,6 +244,25 @@ describe("Open Responses compliance: non-streaming response shape", () => {
 		],
 		usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
 	};
+
+	it.each([
+		["https://e.com/a?utm_source=openai", "https://e.com/a"],
+		["https://e.com/a?utm_source=openai&t=~x", "https://e.com/a?t=~x"],
+		["https://e.com/a?t=~x&utm_source=openai", "https://e.com/a?t=~x"],
+		[
+			"https://e.com/a?t=1&utm_source=openai&u=2#f",
+			"https://e.com/a?t=1&u=2#f",
+		],
+		["https://e.com/a?utm_source=openai#f", "https://e.com/a#f"],
+		[
+			"https://e.com/a?utm_source=openaix",
+			"https://e.com/a?utm_source=openaix",
+		],
+	])("matches %s to the source %s", (cited, source) => {
+		expect(webSearchSourceUrls([{ type: "url_citation", url: cited }])).toEqual(
+			[source],
+		);
+	});
 
 	it("emits all required ResponseResource fields with no echo request", () => {
 		const out = convertChatResponseToResponses(baseChat, "gpt-4o-mini");

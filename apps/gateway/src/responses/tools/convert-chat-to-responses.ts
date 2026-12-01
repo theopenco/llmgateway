@@ -329,16 +329,12 @@ export function webSearchSourceUrls(
 	return [...urls];
 }
 
+// Edits the string rather than the parsed URL so the rest of the query keeps
+// its encoding.
 function withoutOpenAiUtm(url: string): string {
-	if (!url.includes("utm_source=openai") || !URL.canParse(url)) {
-		return url;
-	}
-	const parsed = new URL(url);
-	if (parsed.searchParams.get("utm_source") !== "openai") {
-		return url;
-	}
-	parsed.searchParams.delete("utm_source");
-	return parsed.toString();
+	return url.replace(/([?&])utm_source=openai(&|#|$)/, (_, separator, end) =>
+		end === "&" ? separator : end,
+	);
 }
 
 /**
