@@ -40,6 +40,7 @@ import { isAllowedOrigin, parseAllowedOrigins } from "@/middleware/cors.js";
 import { parseDataUrl } from "@llmgateway/actions";
 import { logger, toError } from "@llmgateway/logger";
 import {
+	getModelLevelLimits,
 	models as modelsList,
 	type ModelDefinition,
 	type ProviderModelMapping,
@@ -370,9 +371,7 @@ function createMcpServer(
 							input: `$${inputPrice}/1M tokens`,
 							output: `$${outputPrice}/1M tokens`,
 						},
-						context_length:
-							Math.max(...model.providers.map((p) => p.contextSize ?? 0)) ??
-							undefined,
+						context_length: getModelLevelLimits(model.providers).contextLength,
 						free: model.free ?? false,
 					};
 				});

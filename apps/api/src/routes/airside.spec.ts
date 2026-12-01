@@ -23,6 +23,7 @@ import {
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
+	getReferenceMaxOutput,
 	models as catalogueModels,
 	REASONING_EFFORTS,
 	type ModelDefinition,
@@ -2040,6 +2041,44 @@ describe("airside provider portal", () => {
 			json(cookie, { contextSize: 200_000 }, "PATCH"),
 		);
 		expect(shrunk.status).toBe(400);
+	});
+
+	it("rejects a listing max output above its window or the model's output cap", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const modelName = "deepseek-v4.1-flash";
+		const contextSize = getReferenceContextSize(modelName)!;
+		const reference = getReferenceMaxOutput(modelName)!;
+		expect(reference).toBeLessThan(contextSize);
+
+		for (const [maxOutput, wording] of [
+			[contextSize + 1, "exceeds the"],
+			[contextSize, "generates elsewhere"],
+		] as const) {
+			const rejected = await createModel(cookie, company.id, {
+				modelName,
+				contextSize,
+				maxOutput,
+			});
+			expect(rejected.status).toBe(400);
+			expect(await rejected.text()).toContain(wording);
+		}
+
+		const created = await createModel(cookie, company.id, {
+			modelName,
+			contextSize,
+			maxOutput: reference,
+		});
+		expect(created.status, await created.clone().text()).toBe(201);
+		const { model } = await created.json();
+		const raised = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { maxOutput: contextSize }, "PATCH"),
+		);
+		expect(raised.status).toBe(400);
 	});
 
 	it("warns reviewers about a pending listing far below the reference window", async () => {
