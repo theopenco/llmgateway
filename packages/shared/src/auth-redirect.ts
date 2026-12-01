@@ -10,18 +10,21 @@ export function getSafeAuthRedirect(
 	target: string | null | undefined,
 	fallback: string,
 ): string {
+	// A backslash only matters before the query or fragment, where the parser
+	// reads it as a path separator.
+	const path = target?.split(/[?#]/, 1)[0];
 	if (
 		!target?.startsWith("/") ||
 		target.startsWith("//") ||
-		target.includes("\\")
+		path?.includes("\\")
 	) {
 		return fallback;
 	}
 	try {
 		const url = new URL(target, validationOrigin);
-		const path = `${url.pathname}${url.search}${url.hash}`;
-		return url.origin === validationOrigin && !path.startsWith("//")
-			? path
+		const resolved = `${url.pathname}${url.search}${url.hash}`;
+		return url.origin === validationOrigin && !resolved.startsWith("//")
+			? resolved
 			: fallback;
 	} catch {
 		return fallback;

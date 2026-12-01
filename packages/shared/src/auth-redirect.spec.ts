@@ -22,10 +22,12 @@ describe("getSafeAuthRedirect", () => {
 		expect(getSafeAuthRedirect(target, "/home")).toBe("/home");
 	});
 
-	test.each(["/", "/dashboard?tab=keys#new", "/share/abc?fork=1"])(
-		"keeps a same-origin path: %s",
-		(target) => {
-			expect(getSafeAuthRedirect(target, "/home")).toBe(target);
-		},
-	);
+	test.each([
+		"/",
+		"/dashboard?tab=keys#new",
+		"/share/abc?fork=1",
+		"/dashboard?next=a\\b",
+	])("keeps a same-origin path: %s", (target) => {
+		expect(getSafeAuthRedirect(target, "/home")).toBe(target);
+	});
 });
