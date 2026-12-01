@@ -14,6 +14,7 @@ import type {
 	GatewayContentFilterEvaluation,
 	InferSelectModel,
 	tables,
+	ContentFilterInputType,
 } from "@llmgateway/db";
 import type {
 	ContentFilterBlockGroup,
@@ -68,6 +69,9 @@ export interface TieredContentFilterEvaluation {
 	matchedCategories: string[];
 	matchedGroups: ContentFilterBlockGroup[];
 	categoryScores: Record<string, number>;
+	/** Inputs whose results matched, overall and per matched category. */
+	matchedInputTypes?: ContentFilterInputType[];
+	categoryInputTypes?: Record<string, ContentFilterInputType[]>;
 }
 
 const CSAM_CATEGORY = "sexual/minors";
@@ -243,6 +247,8 @@ export function evaluateTieredContentFilter(
 	const categoryScores: Record<string, number> = {};
 	const matched = new Set<string>();
 	const groups = new Set<ContentFilterBlockGroup>();
+	const inputTypes = new Set<ContentFilterInputType>();
+	const categoryInputTypes: Record<string, ContentFilterInputType[]> = {};
 	let flagged = false;
 	let resultViolation = false;
 
@@ -278,6 +284,19 @@ export function evaluateTieredContentFilter(
 			continue;
 		}
 		resultViolation = true;
+		const flaggedCategories = strictFlag
+			? Object.entries(result.categories ?? {})
+					.filter(([, value]) => value === true)
+					.map(([category]) => category)
+			: [];
+		const inputType = result.input_type ?? "text";
+		inputTypes.add(inputType);
+		for (const category of new Set([...resultMatched, ...flaggedCategories])) {
+			const types = (categoryInputTypes[category] ??= []);
+			if (!types.includes(inputType)) {
+				types.push(inputType);
+			}
+		}
 		// The internal classifier's tags all fire together on a block; only
 		// its rules name what triggered it, so a block without one has no group.
 		if (result.rules) {
@@ -286,11 +305,6 @@ export function evaluateTieredContentFilter(
 			}
 			continue;
 		}
-		const flaggedCategories = strictFlag
-			? Object.entries(result.categories ?? {})
-					.filter(([, value]) => value === true)
-					.map(([category]) => category)
-			: [];
 		for (const category of [...resultMatched, ...flaggedCategories]) {
 			addGroup(getContentFilterCategoryGroup(category));
 		}
@@ -302,6 +316,9 @@ export function evaluateTieredContentFilter(
 		matchedCategories: [...matched],
 		matchedGroups: [...groups],
 		categoryScores,
+		...(resultViolation
+			? { matchedInputTypes: [...inputTypes], categoryInputTypes }
+			: {}),
 	};
 }
 
@@ -391,6 +408,12 @@ export function buildGatewayContentFilterEvaluation(
 		matchedCategories: evaluation.matchedCategories,
 		matchedGroups: evaluation.matchedGroups,
 		categoryScores: evaluation.categoryScores,
+		...(evaluation.violation && evaluation.matchedInputTypes
+			? {
+					matchedInputTypes: evaluation.matchedInputTypes,
+					categoryInputTypes: evaluation.categoryInputTypes ?? {},
+				}
+			: {}),
 		moderationFailed,
 		durationMs,
 		...breakdownFields(breakdown),

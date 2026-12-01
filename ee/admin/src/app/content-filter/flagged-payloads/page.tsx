@@ -21,6 +21,10 @@ import {
 	TableRow,
 } from "@/components/ui/table";
 import { getFlaggedPayloads } from "@/lib/admin-content-filter";
+import {
+	describeFlagSource,
+	describeImageCount,
+} from "@/lib/flagged-payload-source";
 
 const PAGE_SIZE = 50;
 
@@ -194,6 +198,7 @@ export default async function FlaggedPayloadsPage({
 									<TableHead>Flagged</TableHead>
 									<TableHead>Organization</TableHead>
 									<TableHead>Groups</TableHead>
+									<TableHead>Source</TableHead>
 									<TableHead>Action</TableHead>
 									<TableHead>Endpoint</TableHead>
 									<TableHead>Model</TableHead>
@@ -229,6 +234,12 @@ export default async function FlaggedPayloadsPage({
 														{group}
 													</Badge>
 												))}
+											</div>
+										</TableCell>
+										<TableCell className="whitespace-nowrap text-xs">
+											{describeFlagSource(item.matchedInputTypes)}
+											<div className="text-muted-foreground">
+												{describeImageCount(item.imageCount)}
 											</div>
 										</TableCell>
 										<TableCell>{item.action}</TableCell>

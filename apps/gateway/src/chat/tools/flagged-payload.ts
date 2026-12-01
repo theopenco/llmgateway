@@ -413,6 +413,8 @@ export async function storeFlaggedPayload(
 		matchedGroups: options.groups,
 		matchedCategories: evaluation.matchedCategories ?? [],
 		categoryScores: evaluation.categoryScores ?? {},
+		matchedInputTypes: evaluation.matchedInputTypes ?? null,
+		categoryInputTypes: evaluation.categoryInputTypes ?? null,
 		payloadCiphertext: encryptFlaggedPayload(
 			payload.json,
 			id,

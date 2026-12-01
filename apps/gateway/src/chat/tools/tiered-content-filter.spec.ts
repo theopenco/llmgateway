@@ -331,6 +331,34 @@ describe("evaluateTieredContentFilter", () => {
 		delete process.env.LLM_CONTENT_FILTER_TIER_LENIENT_SCORE_THRESHOLD;
 	});
 
+	test("records which input matched, overall and per category", () => {
+		const evaluation = evaluateTieredContentFilter(
+			[
+				{
+					flagged: false,
+					category_scores: { sexual: 0.95, "sexual/minors": 0.001 },
+				},
+				{
+					flagged: false,
+					category_scores: { sexual: 0.2, "sexual/minors": 0.1 },
+					input_type: "image",
+				},
+				{
+					flagged: false,
+					category_scores: { violence: 0.1 },
+					input_type: "image",
+				},
+			],
+			"lenient",
+			0.01,
+		);
+		expect(evaluation.matchedInputTypes).toEqual(["text", "image"]);
+		expect(evaluation.categoryInputTypes).toEqual({
+			sexual: ["text"],
+			"sexual/minors": ["image"],
+		});
+	});
+
 	test("strict flags on the moderation flag alone", () => {
 		expect(
 			evaluateTieredContentFilter(
@@ -343,6 +371,8 @@ describe("evaluateTieredContentFilter", () => {
 			matchedCategories: [],
 			matchedGroups: [],
 			categoryScores: { violence: 0.2 },
+			matchedInputTypes: ["text"],
+			categoryInputTypes: {},
 		});
 	});
 
@@ -357,6 +387,8 @@ describe("evaluateTieredContentFilter", () => {
 			matchedCategories: ["violence", "harassment"],
 			matchedGroups: [],
 			categoryScores: { violence: 0.6, hate: 0.1, harassment: 0.55 },
+			matchedInputTypes: ["text"],
+			categoryInputTypes: { violence: ["text"], harassment: ["text"] },
 		});
 		expect(evaluateTieredContentFilter(results, "lenient")).toMatchObject({
 			violation: false,

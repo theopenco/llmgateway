@@ -434,7 +434,11 @@ describe("storeFlaggedPayload", () => {
 		const now = new Date("2026-11-01T00:00:00Z");
 		const id = await storeFlaggedPayload({
 			plan,
-			evaluation: evaluation({ action: "logged" }),
+			evaluation: evaluation({
+				action: "logged",
+				matchedInputTypes: ["image"],
+				categoryInputTypes: { "sexual/minors": ["image"] },
+			}),
 			messages: [{ role: "user", content: "the flagged prompt" }],
 			context: {
 				requestId: "req-flagged",
@@ -455,6 +459,8 @@ describe("storeFlaggedPayload", () => {
 			model: "gpt-4o",
 			action: "logged",
 			matchedGroups: ["csam"],
+			matchedInputTypes: ["image"],
+			categoryInputTypes: { "sexual/minors": ["image"] },
 			expiresAt: new Date("2027-01-30T00:00:00Z"),
 			reportedAt: null,
 		});

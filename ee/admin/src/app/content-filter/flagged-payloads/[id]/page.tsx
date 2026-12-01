@@ -14,6 +14,10 @@ import {
 	CardTitle,
 } from "@/components/ui/card";
 import { getFlaggedPayload } from "@/lib/admin-content-filter";
+import {
+	describeFlagSource,
+	describeImageCount,
+} from "@/lib/flagged-payload-source";
 
 type Detail = NonNullable<
 	Awaited<ReturnType<typeof getFlaggedPayload>>["data"]
@@ -158,6 +162,33 @@ export default async function FlaggedPayloadPage({
 							</Badge>
 						))}
 					</div>
+					<div>
+						Flagged from:{" "}
+						<span className="font-medium">
+							{describeFlagSource(item.matchedInputTypes)}
+						</span>
+						{item.matchedInputTypes === null ? (
+							<span className="text-xs text-muted-foreground">
+								{" "}
+								(flagged before the source was recorded)
+							</span>
+						) : null}
+					</div>
+					<div>{describeImageCount(item.imageCount)}</div>
+					{item.matchedCategories.length > 0 ? (
+						<div className="flex flex-wrap items-center gap-1 sm:col-span-2">
+							<span className="text-xs text-muted-foreground">Matched</span>
+							{item.matchedCategories.map((category) => {
+								const sources = item.categoryInputTypes?.[category];
+								return (
+									<Badge key={category} variant="outline">
+										{category}
+										{sources?.length ? ` · ${sources.join(" + ")}` : ""}
+									</Badge>
+								);
+							})}
+						</div>
+					) : null}
 					<div className="text-xs text-muted-foreground">
 						{scores
 							.map(([category, score]) => `${category} ${score.toFixed(3)}`)
