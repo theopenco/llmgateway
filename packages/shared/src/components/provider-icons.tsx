@@ -1492,6 +1492,7 @@ export const ModelFamilyIcons: Record<
 	React.FC<React.SVGProps<SVGSVGElement>>
 > = {
 	alibaba: AlibabaIcon,
+	amazon: AWSBedrockIcon,
 	anthropic: AnthropicIcon,
 	atlascloud: AtlasCloudIcon,
 	"black-forest-labs": BlackForestLabsIcon,
