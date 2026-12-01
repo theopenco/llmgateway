@@ -16,6 +16,7 @@ import { getEffectiveProviders, loadDiscountResolver } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
 	expandProviderRegions,
+	getModelLevelLimits,
 	getProviderDefinition,
 	getVirtualAliasName,
 	models as modelsList,
@@ -532,6 +533,9 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 							(p) => p.id === provider.providerId,
 						);
 						const discount = discountOf(model)(provider);
+						// Same rule as the model-level view, so a pinned entry never
+						// advertises a cap above its window or ignores its regions.
+						const limits = getModelLevelLimits([provider], currentDate);
 						const name = `${model.name ?? model.id} (${providerDef?.name ?? provider.providerId})`;
 
 						const inputModalities: (
@@ -587,8 +591,8 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 								hasPricing(provider) ? provider : undefined,
 								discount,
 							),
-							context_length: provider.contextSize,
-							max_output: provider.maxOutput,
+							context_length: limits.contextLength,
+							max_output: limits.maxOutput,
 							per_request_limits: getPerRequestLimits(model),
 							supported_parameters: getSupportedParametersFromModel({
 								...model,
@@ -654,6 +658,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 				currentDate,
 				modelDiscountOf,
 			);
+			const modelLimits = getModelLevelLimits(model.providers, currentDate);
 
 			const entry = {
 				id: model.id,
@@ -682,11 +687,8 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 					pricingProvider,
 					pricingProvider ? modelDiscountOf(pricingProvider) : undefined,
 				),
-				// Use context length from model definition (take the largest from all providers)
-				context_length:
-					Math.max(...model.providers.map((p) => p.contextSize ?? 0)) ??
-					undefined,
-				max_output: getModelLevelMaxOutput(model.providers, currentDate),
+				context_length: modelLimits.contextLength,
+				max_output: modelLimits.maxOutput,
 				per_request_limits: getPerRequestLimits(model),
 				// Get supported parameters from model definitions with fallback to defaults
 				supported_parameters: getSupportedParametersFromModel(model),
@@ -875,24 +877,6 @@ function getModelLevelDate(dates: (Date | undefined)[]): string | undefined {
 	return (dates as Date[])
 		.reduce((latest, d) => (d.getTime() > latest.getTime() ? d : latest))
 		.toISOString();
-}
-
-// The public max_tokens bound for a model. Requests are validated against the
-// maxOutput of whichever provider mapping ends up serving them, so advertise the
-// minimum across mappings that declare one — the largest value guaranteed to be
-// accepted regardless of routing. Mappings without a declared limit accept any
-// max_tokens and therefore do not constrain the bound. Deactivated mappings can
-// no longer serve requests, so they don't constrain it either; deprecated
-// mappings remain routable and keep enforcing their limit, so they stay in.
-function getModelLevelMaxOutput(
-	mappings: ProviderModelMapping[],
-	currentDate: Date,
-): number | undefined {
-	const limits = mappings
-		.filter((p) => !(p.deactivatedAt && currentDate > p.deactivatedAt))
-		.map((p) => p.maxOutput)
-		.filter((limit): limit is number => limit !== undefined);
-	return limits.length > 0 ? Math.min(...limits) : undefined;
 }
 
 // Whether a provider mapping carries any pricing information at all.

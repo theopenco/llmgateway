@@ -16,7 +16,10 @@ import {
 	smokeTestListing,
 	fileVerifiedProviderKey,
 } from "@/lib/airside-carrier-keys.js";
-import { assertListingContextSize } from "@/lib/airside-context-size.js";
+import {
+	assertListingContextSize,
+	assertListingMaxOutput,
+} from "@/lib/airside-context-size.js";
 import {
 	assertDecisionMetadataEdit,
 	assertDecisionPricing,
@@ -3199,6 +3202,7 @@ airside.openapi(createModel, async (c) => {
 		body.providerId,
 		body.contextSize,
 	);
+	assertListingMaxOutput(body.modelName, body.maxOutput, body.contextSize);
 	const verification = await db.query.providerModelVerification.findFirst({
 		where: { id: { eq: body.verificationId } },
 	});
@@ -3568,10 +3572,17 @@ airside.openapi(updateModel, async (c) => {
 	// Any edit must leave the listing with an acceptable window, so listings
 	// filed before the check get fixed the next time they change.
 	if (Object.keys(updates).length > 0) {
+		const contextSize =
+			"contextSize" in updates ? updates.contextSize : model.contextSize;
 		await assertListingContextSize(
 			model.modelName,
 			model.providerId,
-			"contextSize" in updates ? updates.contextSize : model.contextSize,
+			contextSize,
+		);
+		assertListingMaxOutput(
+			model.modelName,
+			"maxOutput" in updates ? updates.maxOutput : model.maxOutput,
+			contextSize,
 		);
 	}
 	// Claiming more than the listing does — a new capability, a higher
