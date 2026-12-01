@@ -460,6 +460,39 @@ describe("parseProviderResponse", () => {
 			]);
 		});
 
+		it("keeps web_search_call sources on a response without a message", () => {
+			const json = {
+				id: "resp_ws_tool",
+				status: "completed",
+				output: [
+					{
+						type: "web_search_call",
+						status: "completed",
+						action: {
+							type: "search",
+							sources: [{ type: "url", url: "https://example.com/read" }],
+						},
+					},
+					{
+						type: "function_call",
+						call_id: "call_1",
+						name: "lookup",
+						arguments: "{}",
+					},
+				],
+				usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+			};
+
+			const result = parseProviderResponse("openai", "gpt-5", json);
+
+			expect(result.annotations).toEqual([
+				{
+					type: "url_citation",
+					url_citation: { url: "https://example.com/read" },
+				},
+			]);
+		});
+
 		it("leaves reasoningDetails null when reasoning items carry no encrypted content", () => {
 			const json = {
 				id: "resp_123",

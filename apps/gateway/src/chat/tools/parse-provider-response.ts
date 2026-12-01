@@ -1476,26 +1476,26 @@ export function parseProviderResponse(
 							}
 						}
 					}
-					// Every page the search read (include:["web_search_call.action.sources"]),
-					// beyond the ones cited inline.
-					const citedUrls = new Set(
-						annotations.map((annotation) => annotation.url_citation.url),
-					);
-					for (const call of webSearchCalls) {
-						for (const source of call.action?.sources ?? []) {
-							if (
-								source?.type !== "url" ||
-								typeof source.url !== "string" ||
-								citedUrls.has(source.url)
-							) {
-								continue;
-							}
-							citedUrls.add(source.url);
-							annotations.push({
-								type: "url_citation",
-								url_citation: { url: source.url },
-							});
+				}
+				// Every page the search read (include:["web_search_call.action.sources"]),
+				// beyond the ones cited inline.
+				const citedUrls = new Set(
+					annotations.map((annotation) => annotation.url_citation.url),
+				);
+				for (const call of webSearchCalls) {
+					for (const source of call.action?.sources ?? []) {
+						if (
+							source?.type !== "url" ||
+							typeof source.url !== "string" ||
+							citedUrls.has(source.url)
+						) {
+							continue;
 						}
+						citedUrls.add(source.url);
+						annotations.push({
+							type: "url_citation",
+							url_citation: { url: source.url },
+						});
 					}
 				}
 			} else {
