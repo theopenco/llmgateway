@@ -3390,6 +3390,15 @@ export async function prepareRequestBody(
 						webSearch.external_web_access = false;
 					}
 					responsesBody.tools.push(webSearch);
+					// Without this OpenAI returns only the sources the answer cites
+					// inline; with it, every page the search read. Azure and Mantle
+					// are unverified, so they keep the default.
+					if (usedProvider === "openai") {
+						responsesBody.include = [
+							...(responsesBody.include ?? []),
+							"web_search_call.action.sources",
+						];
+					}
 					// The Responses API takes the same directive the gateway accepts,
 					// so a forced search is forwarded rather than translated. Verified
 					// live: "What is 2+2?" produces no web_search_call without it and
@@ -3651,6 +3660,8 @@ export async function prepareRequestBody(
 					web_search: {
 						enable: true,
 						search_engine: "search-prime",
+						// Returns the sources in a top-level `web_search` array.
+						search_result: true,
 					},
 				});
 			}
