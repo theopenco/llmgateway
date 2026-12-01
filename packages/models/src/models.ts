@@ -1,4 +1,5 @@
 import { alibabaModels } from "./models/alibaba.js";
+import { amazonModels } from "./models/amazon.js";
 import { anthropicModels } from "./models/anthropic.js";
 import { atlascloudModels } from "./models/atlascloud.js";
 import { atriaModels } from "./models/atria.js";
@@ -1139,4 +1140,5 @@ export const models = [
 	...stepfunModels,
 	...ibmModels,
 	...reflectionModels,
+	...amazonModels,
 ] as const satisfies ModelDefinition[];
