@@ -32,7 +32,7 @@ export const ENTERPRISE_FEATURE_DETAILS: Readonly<
 	},
 	audit_logs: {
 		label: "Audit logs",
-		description: "Audit log and security events",
+		description: "Audit log of organization actions",
 	},
 	analytics: {
 		label: "Advanced analytics",
@@ -40,7 +40,7 @@ export const ENTERPRISE_FEATURE_DETAILS: Readonly<
 	},
 	guardrails: {
 		label: "Guardrails",
-		description: "Content guardrails on gateway requests",
+		description: "Content guardrails and security events",
 	},
 	compliance: {
 		label: "Provider compliance",

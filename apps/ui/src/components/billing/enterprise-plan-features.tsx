@@ -10,16 +10,19 @@ import {
 
 import type { Organization } from "@/lib/types";
 
-// Tied to the enterprise plan itself; not toggled per feature.
-const ENTERPRISE_PLAN_LIMITS = [
-	"Dedicated support & SLA",
-	"Volume pricing",
-	"Enterprise rate limits",
-	"Up to 100 seats",
-	"Up to 250 projects",
-	"Up to 500 API keys",
-	"Exempt from spend caps",
-];
+// Tied to the enterprise plan itself; not toggled per feature. Seat, project
+// and API-key counts show the org's admin override when one is set.
+function enterprisePlanLimits(organization: Organization): string[] {
+	return [
+		"Dedicated support & SLA",
+		"Volume pricing",
+		"Enterprise rate limits",
+		`Up to ${organization.seats ?? 100} seats`,
+		`Up to ${organization.projectLimit ?? 250} projects`,
+		`Up to ${organization.apiKeyLimit ?? 500} API keys`,
+		"Exempt from spend caps",
+	];
+}
 
 export function EnterprisePlanFeatures({
 	organization,
@@ -67,7 +70,7 @@ export function EnterprisePlanFeatures({
 			<div className="space-y-2 border-t pt-4">
 				<h5 className="text-sm font-medium">Always included</h5>
 				<ul className="grid grid-cols-1 gap-2 text-sm md:grid-cols-2">
-					{ENTERPRISE_PLAN_LIMITS.map((limit) => (
+					{enterprisePlanLimits(organization).map((limit) => (
 						<li key={limit} className="flex items-center gap-2">
 							<Check aria-hidden className="size-4 shrink-0 text-green-600" />
 							{limit}

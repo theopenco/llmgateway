@@ -267,7 +267,7 @@ export const ORGANIZATION_NAVIGATION: readonly {
 		href: "org/security-events",
 		label: "Security Events",
 		icon: AnimatedShieldAlert,
-		enterpriseFeature: "audit_logs",
+		enterpriseFeature: "guardrails",
 	},
 	{
 		href: "org/data-streams",

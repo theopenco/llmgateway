@@ -93,7 +93,7 @@ export function SecurityEventsClient() {
 	const [statsDays, setStatsDays] = useState<string>("7");
 
 	const canViewEvents =
-		hasEnterpriseFeature(selectedOrganization, "audit_logs") &&
+		hasEnterpriseFeature(selectedOrganization, "guardrails") &&
 		isOrganizationAdmin(currentUserRole);
 
 	const fetchStats = useCallback(async () => {
@@ -191,7 +191,7 @@ export function SecurityEventsClient() {
 		}
 	}, [canViewEvents, fetchStats]);
 
-	if (!hasEnterpriseFeature(selectedOrganization, "audit_logs")) {
+	if (!hasEnterpriseFeature(selectedOrganization, "guardrails")) {
 		return <ContactSalesCard />;
 	}
 
