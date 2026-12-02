@@ -187,6 +187,10 @@ export function AirsidePayoutsClient() {
 		);
 	}
 
+	// Both fields must parse, or the saved adjustment could differ from the
+	// amount shown.
+	const adjustmentValid =
+		USD_AMOUNT.test(adjustment.trim()) && USD_AMOUNT.test(payoutTarget.trim());
 	const statements = (query.data?.statements ?? []).filter(
 		(statement) => status !== "unpaid" || statement.status !== "paid",
 	);
@@ -441,8 +445,17 @@ export function AirsidePayoutsClient() {
 								}}
 							/>
 							{adjusting ? (
-								<p className="text-muted-foreground text-xs">
+								<p
+									className={
+										USD_AMOUNT.test(payoutTarget.trim())
+											? "text-muted-foreground text-xs"
+											: "text-destructive text-xs"
+									}
+								>
 									Computed from traffic: {usd(baseAmount(adjusting).toFixed(2))}
+									{USD_AMOUNT.test(payoutTarget.trim())
+										? null
+										: " · Enter a USD amount like 1482.98"}
 								</p>
 							) : null}
 						</div>
@@ -475,7 +488,7 @@ export function AirsidePayoutsClient() {
 					</div>
 					<DialogFooter>
 						<Button
-							disabled={pending}
+							disabled={pending || !adjustmentValid}
 							onClick={() =>
 								adjusting &&
 								adjust.mutate({
