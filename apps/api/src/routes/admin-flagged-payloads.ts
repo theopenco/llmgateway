@@ -193,19 +193,6 @@ const listFlaggedPayloads = createRoute({
 						total: z.number(),
 						limit: z.number(),
 						offset: z.number(),
-						// Counts under every filter except provider and model.
-						facets: z.object({
-							providers: z.array(
-								z.object({ provider: z.string(), count: z.number() }),
-							),
-							mappings: z.array(
-								z.object({
-									provider: z.string(),
-									model: z.string().nullable(),
-									count: z.number(),
-								}),
-							),
-						}),
 					}),
 				},
 			},
@@ -234,7 +221,6 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 			sql`${payload.matchedGroups} @> ${JSON.stringify([query.group])}::jsonb`,
 		);
 	}
-	const facetWhere = conditions.length > 0 ? and(...conditions) : undefined;
 	if (query.provider) {
 		conditions.push(eq(payload.provider, query.provider));
 	}
@@ -261,8 +247,7 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 		},
 	});
 
-	const mappingCount = count();
-	const [[totalRow], rows, mappings] = await Promise.all([
+	const [[totalRow], rows] = await Promise.all([
 		db.select({ total: count() }).from(payload).where(where),
 		db
 			.select(metadataColumns)
@@ -275,35 +260,13 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 			.orderBy(desc(payload.createdAt), desc(payload.id))
 			.limit(limit)
 			.offset(offset),
-		db
-			.select({
-				provider: payload.provider,
-				model: payload.model,
-				count: mappingCount,
-			})
-			.from(payload)
-			.where(facetWhere)
-			.groupBy(payload.provider, payload.model)
-			.orderBy(desc(mappingCount), payload.provider, payload.model),
 	]);
-
-	const providerCounts = new Map<string, number>();
-	for (const mapping of mappings) {
-		providerCounts.set(
-			mapping.provider,
-			(providerCounts.get(mapping.provider) ?? 0) + mapping.count,
-		);
-	}
-	const providers = [...providerCounts]
-		.map(([provider, count]) => ({ provider, count }))
-		.sort((a, b) => b.count - a.count || a.provider.localeCompare(b.provider));
 
 	return c.json({
 		items: rows.map(serialize),
 		total: totalRow?.total ?? 0,
 		limit,
 		offset,
-		facets: { providers, mappings },
 	});
 });
 
