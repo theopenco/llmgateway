@@ -375,8 +375,34 @@ describe("Airside payout statements", () => {
 					providerId: CARRIER,
 					name: "Payout Spec Carrier",
 					liveSince: "2026-08-15T00:00:00.000Z",
+					billingMode: "payout",
 				},
 			]);
+		});
+
+		test("backfills a postpaid carrier before its claim went live", async () => {
+			await db
+				.update(tables.providerClaim)
+				.set({ billingMode: "postpaid" })
+				.where(eq(tables.providerClaim.providerId, CARRIER));
+			await db.insert(tables.globalModelStats).values(
+				statsRow("model-a", "2026-07-20T00:00:00Z", {
+					cost: 30,
+					fee: 6,
+					requests: 3,
+				}),
+			);
+
+			const created = await call("/admin/airside/payouts/backfill", "POST", {
+				providerId: CARRIER,
+				month: "2026-07",
+			});
+			expect(created.status).toBe(201);
+			expect((await created.json()).statement).toMatchObject({
+				grossAmount: "30.00",
+				gatewayFeeAmount: "0.00",
+				payoutAmount: "30.00",
+			});
 		});
 
 		test("carrier downloads a per-model CSV of its statement only", async () => {

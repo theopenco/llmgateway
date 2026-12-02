@@ -590,7 +590,12 @@ export function AirsidePayoutsClient() {
 								id="payout-backfill-month"
 								type="month"
 								value={backfillMonth}
-								min={selectedCarrier?.liveSince.slice(0, 7)}
+								// Postpaid usage can predate the claim.
+								min={
+									selectedCarrier?.billingMode === "postpaid"
+										? undefined
+										: selectedCarrier?.liveSince.slice(0, 7)
+								}
 								max={lastClosedMonth}
 								onChange={(event) => setBackfillMonth(event.target.value)}
 							/>
