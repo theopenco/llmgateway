@@ -1,6 +1,7 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
+import { Decimal } from "decimal.js";
 import { Loader2 } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
@@ -49,7 +50,7 @@ import { useApi } from "@/lib/fetch-client";
 import {
 	AIRSIDE_PAYOUT_STATUS_LABELS,
 	AIRSIDE_PAYOUT_STATUSES,
-	type AirsidePayoutStatus,
+	airsidePayoutAmount,
 	isAirsidePayoutSettled,
 } from "@llmgateway/shared/airside-billing";
 
@@ -58,11 +59,22 @@ import type { paths } from "@/lib/api/v1";
 type Statement =
 	paths["/admin/airside/payouts"]["get"]["responses"]["200"]["content"]["application/json"]["statements"][number];
 
+// "unpaid" (the default) hides paid statements: preview and approved only.
+const STATUS_FILTERS = ["unpaid", "all", ...AIRSIDE_PAYOUT_STATUSES] as const;
+type StatusFilter = (typeof STATUS_FILTERS)[number];
+
 const STATUS_VARIANT = {
 	draft: "outline",
 	approved: "secondary",
 	paid: "default",
 } as const;
+
+const USD_AMOUNT = /^-?\d{1,9}(\.\d{1,2})?$/;
+
+/** Gross minus gateway fee: what is owed before any adjustment. */
+function baseAmount(statement: Statement): Decimal {
+	return airsidePayoutAmount({ ...statement, adjustmentAmount: 0 });
+}
 
 function usd(value: string): string {
 	return new Intl.NumberFormat("en-US", {
@@ -94,10 +106,13 @@ export function AirsidePayoutsClient() {
 	const queryClient = useQueryClient();
 	const role = useAdminRole();
 	const isAdmin = canWrite(role);
-	const [status, setStatus] = useState<AirsidePayoutStatus | "all">("all");
+	const [status, setStatus] = useState<StatusFilter>("unpaid");
 	const [adjusting, setAdjusting] = useState<Statement | null>(null);
 	const [adjustment, setAdjustment] = useState("0");
 	const [adjustmentNote, setAdjustmentNote] = useState("");
+	// The adjusted payout, kept in sync with the adjustment so an admin can
+	// enter a carrier's invoiced amount and record the difference.
+	const [payoutTarget, setPayoutTarget] = useState("");
 	const [paying, setPaying] = useState<Statement | null>(null);
 	const [reference, setReference] = useState("");
 	const [backfilling, setBackfilling] = useState(false);
@@ -107,7 +122,11 @@ export function AirsidePayoutsClient() {
 	const query = $api.useQuery(
 		"get",
 		"/admin/airside/payouts",
-		{ params: { query: status === "all" ? {} : { status } } },
+		{
+			params: {
+				query: status === "all" || status === "unpaid" ? {} : { status },
+			},
+		},
 		{ enabled: canReadFinancials(role) },
 	);
 
@@ -168,7 +187,9 @@ export function AirsidePayoutsClient() {
 		);
 	}
 
-	const statements = query.data?.statements ?? [];
+	const statements = (query.data?.statements ?? []).filter(
+		(statement) => status !== "unpaid" || statement.status !== "paid",
+	);
 	const carriers = query.data?.carriers ?? [];
 	const selectedCarrier = carriers.find(
 		(carrier) => carrier.providerId === backfillCarrier,
@@ -186,9 +207,9 @@ export function AirsidePayoutsClient() {
 				<div>
 					<h1 className="text-2xl font-semibold">Airside Payouts</h1>
 					<p className="text-muted-foreground text-sm">
-						Monthly statements of payout-mode carriers. The worker opens last
-						month&apos;s preview on the 1st and refreshes it hourly until you
-						approve it. Wire the payout, then mark it paid.
+						Monthly statements of postpaid and payout carriers. The worker opens
+						last month&apos;s preview on the 1st and refreshes it hourly until
+						you approve it. Wire the payout, then mark it paid.
 					</p>
 				</div>
 				<div className="flex gap-1">
@@ -206,14 +227,18 @@ export function AirsidePayoutsClient() {
 							Backfill month
 						</Button>
 					) : null}
-					{(["all", ...AIRSIDE_PAYOUT_STATUSES] as const).map((value) => (
+					{STATUS_FILTERS.map((value) => (
 						<Button
 							key={value}
 							size="sm"
 							variant={status === value ? "default" : "outline"}
 							onClick={() => setStatus(value)}
 						>
-							{value === "all" ? "All" : AIRSIDE_PAYOUT_STATUS_LABELS[value]}
+							{value === "unpaid"
+								? "Unpaid"
+								: value === "all"
+									? "All"
+									: AIRSIDE_PAYOUT_STATUS_LABELS[value]}
 						</Button>
 					))}
 				</div>
@@ -319,6 +344,7 @@ export function AirsidePayoutsClient() {
 															onClick={() => {
 																setAdjusting(statement);
 																setAdjustment(statement.adjustmentAmount);
+																setPayoutTarget(statement.payoutAmount);
 																setAdjustmentNote(
 																	statement.adjustmentNote ?? "",
 																);
@@ -390,17 +416,51 @@ export function AirsidePayoutsClient() {
 						<DialogTitle>Adjust statement</DialogTitle>
 						<DialogDescription>
 							A signed USD amount added to billed traffic minus the gateway fee.
-							The carrier sees the note.
+							To pay a carrier&apos;s invoice, enter its total as the amount to
+							pay; the difference is recorded as the adjustment. The carrier
+							sees the note.
 						</DialogDescription>
 					</DialogHeader>
 					<div className="space-y-3">
+						<div className="space-y-1">
+							<Label htmlFor="payout-target">Amount to pay (USD)</Label>
+							<Input
+								id="payout-target"
+								inputMode="decimal"
+								value={payoutTarget}
+								onChange={(event) => {
+									const value = event.target.value;
+									setPayoutTarget(value);
+									if (adjusting && USD_AMOUNT.test(value.trim())) {
+										setAdjustment(
+											new Decimal(value.trim())
+												.minus(baseAmount(adjusting))
+												.toFixed(2),
+										);
+									}
+								}}
+							/>
+							{adjusting ? (
+								<p className="text-muted-foreground text-xs">
+									Computed from traffic: {usd(baseAmount(adjusting).toFixed(2))}
+								</p>
+							) : null}
+						</div>
 						<div className="space-y-1">
 							<Label htmlFor="payout-adjustment">Adjustment (USD)</Label>
 							<Input
 								id="payout-adjustment"
 								inputMode="decimal"
 								value={adjustment}
-								onChange={(event) => setAdjustment(event.target.value)}
+								onChange={(event) => {
+									const value = event.target.value;
+									setAdjustment(value);
+									if (adjusting && USD_AMOUNT.test(value.trim())) {
+										setPayoutTarget(
+											baseAmount(adjusting).plus(value.trim()).toFixed(2),
+										);
+									}
+								}}
 							/>
 						</div>
 						<div className="space-y-1">
@@ -497,7 +557,7 @@ export function AirsidePayoutsClient() {
 								onValueChange={setBackfillCarrier}
 							>
 								<SelectTrigger id="payout-backfill-carrier" className="w-full">
-									<SelectValue placeholder="No payout-mode carriers" />
+									<SelectValue placeholder="No postpaid or payout carriers" />
 								</SelectTrigger>
 								<SelectContent>
 									{carriers.map((carrier) => (
