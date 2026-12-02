@@ -56,6 +56,8 @@ export async function getFlaggedPayloads(query: {
 	organizationId?: string;
 	reported?: "true" | "false";
 	group?: "csam" | "sexual" | "cyber";
+	provider?: string;
+	model?: string;
 	limit: number;
 	offset: number;
 }) {

@@ -123,6 +123,27 @@ describe("admin flagged payloads", () => {
 		expect(JSON.stringify(await platformAudit())).toContain('"group":"cyber"');
 	});
 
+	test("filters by provider and model and returns mapping facets", async () => {
+		const all = await (await request(BASE)).json();
+		expect(all.items[0].organizationBillingEmail).toBe("flagged@test.example");
+		expect(all.facets).toEqual({
+			providers: [{ provider: "openai", count: 1 }],
+			mappings: [{ provider: "openai", model: "gpt-4o", count: 1 }],
+		});
+
+		const match = await (
+			await request(`${BASE}?provider=openai&model=gpt-4o`)
+		).json();
+		expect(match.total).toBe(1);
+		const miss = await (await request(`${BASE}?provider=anthropic`)).json();
+		expect(miss.total).toBe(0);
+		// Facets ignore the provider and model filters.
+		expect(miss.facets.providers).toEqual([{ provider: "openai", count: 1 }]);
+		expect(JSON.stringify(await platformAudit())).toContain(
+			'"provider":"anthropic"',
+		);
+	});
+
 	test("decrypts on view and records the view first", async () => {
 		const res = await request(`${BASE}/${ROW_ID}`);
 		expect(res.status).toBe(200);
