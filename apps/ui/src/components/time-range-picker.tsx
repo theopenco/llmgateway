@@ -87,7 +87,9 @@ export function TimeRangePicker({
 							>
 								<p className="text-xs font-medium">Extended analytics</p>
 								<p className="text-xs text-muted-foreground">
-									Available on Enterprise or self-hosted
+									{selectedOrganization?.enterpriseAccess === true
+										? "Not included in your Enterprise plan"
+										: "Available on Enterprise or self-hosted"}
 								</p>
 							</TooltipContent>
 						</Tooltip>

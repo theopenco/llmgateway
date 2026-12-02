@@ -1238,7 +1238,14 @@ The LLM Gateway Team`.trim();
 							where: { userId: { eq: userId } },
 							columns: { providerId: true },
 						});
-						const providerIds = linkedAccounts.map((a) => a.providerId);
+						// Per-provider callback paths name the provider that signed the
+						// user in; bind to it so another linked connection's org cannot
+						// stand in for the SSO feature check.
+						const callbackProviderId: unknown = ctx.params?.providerId;
+						const providerIds =
+							typeof callbackProviderId === "string"
+								? [callbackProviderId]
+								: linkedAccounts.map((a) => a.providerId);
 						const provider = providerIds.length
 							? await db.query.ssoProvider.findFirst({
 									where: { providerId: { in: providerIds } },

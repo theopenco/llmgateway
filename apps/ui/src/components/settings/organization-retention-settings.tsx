@@ -113,6 +113,22 @@ export function OrganizationRetentionSettings() {
 							</span>
 						</AlertDescription>
 					</Alert>
+				) : selectedOrganization.enterpriseAccess === true && !isEnterprise ? (
+					<Alert>
+						<AlertDescription>
+							<strong>
+								Retain All Data is not included in your Enterprise plan.
+							</strong>
+							{` `}
+							{selectedOrganization.retentionLevel === "retain"
+								? "This organization switches to Metadata Only automatically. "
+								: ""}
+							<ContactSalesLink className="font-semibold underline hover:no-underline">
+								Contact us
+							</ContactSalesLink>
+							{` `}to add it.
+						</AlertDescription>
+					</Alert>
 				) : retainLocked ? (
 					<Alert>
 						<AlertDescription>

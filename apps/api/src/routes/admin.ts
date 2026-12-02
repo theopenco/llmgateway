@@ -9911,13 +9911,6 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		});
 	}
 
-	const nextEnterpriseFeatures =
-		enterpriseFeatures !== undefined
-			? normalizeEnterpriseFeatures(enterpriseFeatures)
-			: plan === "enterprise" && org.plan !== "enterprise"
-				? [...ENTERPRISE_FEATURES]
-				: undefined;
-
 	const expiresAt = planExpiresAt ? new Date(planExpiresAt) : null;
 	const startedAt = planStartedAt ? new Date(planStartedAt) : null;
 	const trialStartsAt = trialStartDate ? new Date(trialStartDate) : null;
@@ -9956,6 +9949,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		});
 	}
 
+	let nextEnterpriseFeatures: string[] | undefined;
 	// Locks the row and returns it as this save found it, so the audit diff stays
 	// exact when two admins save the same organization at once.
 	const updateOrganization = async (
@@ -9966,6 +9960,14 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 			.from(tables.organization)
 			.where(eq(tables.organization.id, orgId))
 			.for("update");
+		// Promotion without a list grants every current feature; decided on the
+		// locked row so a concurrent promotion's list is kept.
+		nextEnterpriseFeatures =
+			enterpriseFeatures !== undefined
+				? normalizeEnterpriseFeatures(enterpriseFeatures)
+				: plan === "enterprise" && (locked ?? org).plan !== "enterprise"
+					? [...ENTERPRISE_FEATURES]
+					: undefined;
 		await tx
 			.update(tables.organization)
 			.set({
@@ -10001,6 +10003,8 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		}
 		throw error;
 	}
+	// The gateway caches the org row; drop it so plan and feature changes apply.
+	await invalidateOrganizationsCache([orgId]);
 
 	// Only fields that actually changed; omitted (undefined) fields are untouched.
 	const changes: Record<string, { old: unknown; new: unknown }> = {};
@@ -10092,7 +10096,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate: trialStartsAt?.toISOString() ?? null,
 		trialEndDate: trialEndsAt?.toISOString() ?? null,
-		enterpriseFeatures: nextEnterpriseFeatures ?? org.enterpriseFeatures,
+		enterpriseFeatures: nextEnterpriseFeatures ?? previous.enterpriseFeatures,
 	});
 });
 

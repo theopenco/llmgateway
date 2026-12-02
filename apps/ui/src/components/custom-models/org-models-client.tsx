@@ -138,10 +138,10 @@ export function OrgModelsClient({
 		[customModelsData, selectedOrganization?.id],
 	);
 
-	// Mirrors the gateway's getActiveCompliancePolicy: enterprise orgs with an
-	// explicitly enabled policy only.
+	// Mirrors the gateway's getActiveCompliancePolicy, which enforces any
+	// explicitly enabled policy.
 	const activePolicy: ProviderCompliancePolicy | undefined =
-		isEnterprise && selectedOrganization?.providerCompliancePolicy?.enabled
+		selectedOrganization?.providerCompliancePolicy?.enabled
 			? selectedOrganization.providerCompliancePolicy
 			: undefined;
 
