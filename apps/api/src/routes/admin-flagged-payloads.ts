@@ -55,6 +55,7 @@ const flaggedPayloadSchema = z.object({
 	requestId: z.string(),
 	organizationId: z.string(),
 	organizationName: z.string().nullable(),
+	organizationBillingEmail: z.string().nullable(),
 	projectId: z.string(),
 	apiKeyId: z.string(),
 	endpoint: z.string(),
@@ -118,6 +119,7 @@ const metadataColumns = {
 	requestId: payload.requestId,
 	organizationId: payload.organizationId,
 	organizationName: tables.organization.name,
+	organizationBillingEmail: tables.organization.billingEmail,
 	projectId: payload.projectId,
 	apiKeyId: payload.apiKeyId,
 	endpoint: payload.endpoint,
@@ -176,6 +178,8 @@ const listFlaggedPayloads = createRoute({
 			organizationId: z.string().optional(),
 			reported: z.enum(["true", "false"]).optional(),
 			group: z.enum(CONTENT_FILTER_BLOCK_GROUPS).optional(),
+			provider: z.string().trim().min(1).optional(),
+			model: z.string().trim().min(1).optional(),
 			limit: z.coerce.number().int().min(1).max(100).default(50).optional(),
 			offset: z.coerce.number().int().min(0).default(0).optional(),
 		}),
@@ -189,6 +193,19 @@ const listFlaggedPayloads = createRoute({
 						total: z.number(),
 						limit: z.number(),
 						offset: z.number(),
+						// Counts under every filter except provider and model.
+						facets: z.object({
+							providers: z.array(
+								z.object({ provider: z.string(), count: z.number() }),
+							),
+							mappings: z.array(
+								z.object({
+									provider: z.string(),
+									model: z.string().nullable(),
+									count: z.number(),
+								}),
+							),
+						}),
 					}),
 				},
 			},
@@ -217,6 +234,13 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 			sql`${payload.matchedGroups} @> ${JSON.stringify([query.group])}::jsonb`,
 		);
 	}
+	const facetWhere = conditions.length > 0 ? and(...conditions) : undefined;
+	if (query.provider) {
+		conditions.push(eq(payload.provider, query.provider));
+	}
+	if (query.model) {
+		conditions.push(eq(payload.model, query.model));
+	}
 	const where = conditions.length > 0 ? and(...conditions) : undefined;
 
 	await logPlatformAuditEvent({
@@ -231,11 +255,14 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 				offset,
 				...(query.reported ? { reported: query.reported } : {}),
 				...(query.group ? { group: query.group } : {}),
+				...(query.provider ? { provider: query.provider } : {}),
+				...(query.model ? { model: query.model } : {}),
 			},
 		},
 	});
 
-	const [[totalRow], rows] = await Promise.all([
+	const mappingCount = count();
+	const [[totalRow], rows, mappings] = await Promise.all([
 		db.select({ total: count() }).from(payload).where(where),
 		db
 			.select(metadataColumns)
@@ -248,13 +275,35 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 			.orderBy(desc(payload.createdAt), desc(payload.id))
 			.limit(limit)
 			.offset(offset),
+		db
+			.select({
+				provider: payload.provider,
+				model: payload.model,
+				count: mappingCount,
+			})
+			.from(payload)
+			.where(facetWhere)
+			.groupBy(payload.provider, payload.model)
+			.orderBy(desc(mappingCount), payload.provider, payload.model),
 	]);
+
+	const providerCounts = new Map<string, number>();
+	for (const mapping of mappings) {
+		providerCounts.set(
+			mapping.provider,
+			(providerCounts.get(mapping.provider) ?? 0) + mapping.count,
+		);
+	}
+	const providers = [...providerCounts]
+		.map(([provider, count]) => ({ provider, count }))
+		.sort((a, b) => b.count - a.count || a.provider.localeCompare(b.provider));
 
 	return c.json({
 		items: rows.map(serialize),
 		total: totalRow?.total ?? 0,
 		limit,
 		offset,
+		facets: { providers, mappings },
 	});
 });
 
