@@ -59,13 +59,18 @@ fails. Which providers support it changes over time; the check below prints the
 current status of each provider's default endpoint.
 
 The setting is not limited to provider requests. In the gateway and the worker
-it applies to every outgoing HTTPS connection:
+it applies to every outgoing HTTPS request made with `fetch`, and to the
+gateway's realtime WebSocket connections:
 
 - provider requests, including realtime sessions, custom providers, your own
   provider base URLs, and the worker's polling of long-running jobs
 - downloads of image, document and video URLs sent in requests
 - webhook and data stream deliveries to your endpoints
-- any other HTTPS service those processes call, such as analytics
+- other services those processes reach with `fetch`, such as analytics
+
+It does not cover clients that open their own connections instead of using
+`fetch`: the worker's Stripe client, which sends billing data and no prompts,
+and the Redis and Postgres connections described below.
 
 Check the hosts you depend on before turning it on. The API service does not
 send prompts to providers and keeps the default behavior for its own requests,

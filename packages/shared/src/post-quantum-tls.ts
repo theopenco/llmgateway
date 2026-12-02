@@ -25,7 +25,9 @@ export function postQuantumOnlyTls(): {
 
 /**
  * For processes without a dispatcher of their own: makes every `fetch` in the
- * process post-quantum only when the flag is set. Returns the installed Agent.
+ * process post-quantum only when the flag is set. Clients that open their own
+ * sockets (Stripe's SDK, Redis, Postgres) are not affected. Returns the
+ * installed Agent.
  */
 export function installPostQuantumOnlyDispatcher(): Agent | null {
 	if (!isPostQuantumOnlyTlsEnabled()) {
