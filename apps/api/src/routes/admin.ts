@@ -9972,44 +9972,47 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		throw error;
 	}
 
+	// Only fields that actually changed; omitted (undefined) fields are untouched.
+	const changes: Record<string, { old: unknown; new: unknown }> = {};
+	const recordChange = (field: string, previous: unknown, next: unknown) => {
+		if (next !== undefined && previous !== next) {
+			changes[field] = { old: previous, new: next };
+		}
+	};
+	const toIso = (date: Date | null) => date?.toISOString() ?? null;
+	recordChange("name", org.name, name);
+	recordChange("plan", org.plan, plan);
+	recordChange("seats", org.seats, seats);
+	recordChange("apiKeyLimit", org.apiKeyLimit, apiKeyLimit);
+	recordChange("projectLimit", org.projectLimit, projectLimit);
+	recordChange("trustTierOverride", org.trustTierOverride, trustTierOverride);
+	recordChange(
+		"contentFilterTierOverride",
+		org.contentFilterTierOverride,
+		contentFilterTierOverride,
+	);
+	recordChange(
+		"contentFilterLogOnly",
+		org.contentFilterLogOnly,
+		contentFilterLogOnly,
+	);
+	recordChange("planStartedAt", toIso(org.planStartedAt), toIso(startedAt));
+	recordChange("planExpiresAt", toIso(org.planExpiresAt), toIso(expiresAt));
+	recordChange("isTrialActive", org.isTrialActive, isTrialActive);
+	recordChange(
+		"trialStartDate",
+		toIso(org.trialStartDate),
+		toIso(trialStartsAt),
+	);
+	recordChange("trialEndDate", toIso(org.trialEndDate), toIso(trialEndsAt));
+
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
 		action: "organization.manage",
 		resourceType: "organization",
 		resourceId: orgId,
-		metadata: {
-			previousName: org.name,
-			newName: name,
-			previousPlan: org.plan,
-			newPlan: plan,
-			previousSeats: org.seats,
-			newSeats: seats,
-			previousApiKeyLimit: org.apiKeyLimit,
-			newApiKeyLimit: apiKeyLimit,
-			previousProjectLimit: org.projectLimit,
-			previousTrustTierOverride: org.trustTierOverride,
-			newTrustTierOverride:
-				trustTierOverride === undefined
-					? org.trustTierOverride
-					: trustTierOverride,
-			previousContentFilterTierOverride: org.contentFilterTierOverride,
-			newContentFilterTierOverride:
-				contentFilterTierOverride === undefined
-					? org.contentFilterTierOverride
-					: contentFilterTierOverride,
-			previousContentFilterLogOnly: org.contentFilterLogOnly,
-			newContentFilterLogOnly: contentFilterLogOnly ?? org.contentFilterLogOnly,
-			newProjectLimit: projectLimit,
-			previousPlanExpiresAt: org.planExpiresAt?.toISOString() ?? null,
-			newPlanExpiresAt: expiresAt?.toISOString() ?? null,
-			previousPlanStartedAt: org.planStartedAt?.toISOString() ?? null,
-			newPlanStartedAt: startedAt?.toISOString() ?? null,
-			previousIsTrialActive: org.isTrialActive,
-			newIsTrialActive: isTrialActive,
-			previousTrialEndDate: org.trialEndDate?.toISOString() ?? null,
-			newTrialEndDate: trialEndsAt?.toISOString() ?? null,
-		},
+		metadata: { resourceName: name, changes },
 	});
 
 	return c.json({
