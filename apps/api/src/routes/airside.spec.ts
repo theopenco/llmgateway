@@ -479,12 +479,15 @@ describe("airside provider portal", () => {
 		};
 		const oss = data.models.find((model) => model.id === "gpt-oss-20b");
 		expect(oss?.family).toBe("openai");
+		const groqOss = catalogueModels
+			.find((model) => model.id === "gpt-oss-20b")
+			?.providers.find((provider) => provider.providerId === "groq");
 		expect(oss?.prices).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
 					providerId: "groq",
-					inputPrice: "0.1e-6",
-					outputPrice: "0.5e-6",
+					inputPrice: groqOss?.inputPrice,
+					outputPrice: groqOss?.outputPrice,
 				}),
 			]),
 		);

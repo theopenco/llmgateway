@@ -179,6 +179,7 @@ async function payoutClaims(providerId?: string) {
 			createdAt: true,
 			reviewedAt: true,
 			revokedAt: true,
+			billingMode: true,
 		},
 	});
 	return claims.sort(
@@ -258,7 +259,8 @@ adminAirsidePayouts.openapi(backfillPayout, async (c) => {
 			message: "Only a month that has already ended can be backfilled.",
 		});
 	}
-	const claim = (await payoutClaims(providerId)).find((candidate) =>
+	const claims = await payoutClaims(providerId);
+	const claim = claims.find((candidate) =>
 		isPayoutClaimLiveDuring(candidate, periodStart, periodEnd),
 	);
 	if (!claim) {
@@ -270,6 +272,9 @@ adminAirsidePayouts.openapi(backfillPayout, async (c) => {
 		providerId,
 		periodStart,
 		periodEnd,
+		// The carrier's current mode (active claim first), as the worker's
+		// hourly refresh uses.
+		claims[0].billingMode,
 	);
 	const [row] = await db
 		.insert(statement)
