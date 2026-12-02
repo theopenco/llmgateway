@@ -46,6 +46,7 @@ import {
 } from "@/components/ui/table";
 import { TabsContent, TabsList } from "@/components/ui/tabs";
 import { canRefund, canWrite } from "@/lib/admin-role";
+import { transactionPaymentMethodLabel } from "@/lib/enterprise-deals";
 import { getSessionAdminRole } from "@/lib/get-admin-role";
 import { KEY_STATUS_DEFAULT, parseKeyStatus } from "@/lib/key-status";
 import {
@@ -845,8 +846,17 @@ export default async function OrganizationPage({
 															{transaction.status}
 														</Badge>
 													</TableCell>
-													<TableCell className="max-w-[180px] truncate font-mono text-xs text-muted-foreground">
-														{transaction.externalReference ?? "—"}
+													<TableCell className="max-w-[180px] text-xs text-muted-foreground">
+														<div className="truncate font-mono">
+															{transaction.externalReference ?? "—"}
+														</div>
+														{transaction.paymentMethod ? (
+															<div className="truncate">
+																{transactionPaymentMethodLabel(
+																	transaction.paymentMethod,
+																)}
+															</div>
+														) : null}
 													</TableCell>
 													<TableCell className="max-w-[200px] truncate text-muted-foreground">
 														{transaction.description ?? "—"}

@@ -9388,6 +9388,12 @@ const enterpriseDealBodySchema = z.object({
 	comment: z.string().trim().max(2000).optional(),
 });
 
+// `card` deals are recorded by the Stripe invoice webhook, never by hand, but
+// editing one (e.g. fixing its comment) must be able to keep that channel.
+const enterpriseDealUpdateBodySchema = enterpriseDealBodySchema.extend({
+	paymentMethod: z.enum([...enterprisePaymentMethods, "card"]),
+});
+
 function parseEnterpriseTransactionDate(transactionDate?: string) {
 	return transactionDate
 		? new Date(`${transactionDate}T00:00:00.000Z`)
@@ -9493,7 +9499,7 @@ const updateEnterpriseDealRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: enterpriseDealBodySchema,
+					schema: enterpriseDealUpdateBodySchema,
 				},
 			},
 		},

@@ -14,6 +14,7 @@ import {
 	checkAndReserveTopUp,
 	releaseTopUpReservation,
 } from "@llmgateway/actions";
+import { logAuditEvent } from "@llmgateway/audit";
 import {
 	and,
 	db,
@@ -39,6 +40,10 @@ import {
 } from "@llmgateway/shared";
 
 import { devPlanInvoiceLine } from "./lib/dev-plan-invoice-line.js";
+import {
+	ENTERPRISE_LICENSE_FEE_PRODUCT_METADATA_KEY,
+	ENTERPRISE_LICENSE_FEE_TYPE,
+} from "./lib/enterprise-license-fee.js";
 import { computeReferralBonus } from "./lib/referral-bonus.js";
 import { clawBackReferralEarnings } from "./lib/referral-eligibility.js";
 import { posthog } from "./posthog.js";
@@ -3886,6 +3891,30 @@ export async function handleChargeRefunded(
 	}
 
 	if (!originalTransaction) {
+		// Enterprise license fees charged by Stripe invoice granted no credits,
+		// so a refund has nothing to claw back. Their revenue row is left for
+		// an admin to adjust (Edit enterprise deal).
+		const enterpriseFee = await db.query.transaction.findFirst({
+			where: {
+				type: { eq: "enterprise_license_fee" },
+				stripePaymentIntentId: { eq: payment_intent as string },
+			},
+			columns: { id: true, organizationId: true, amount: true },
+		});
+		if (enterpriseFee) {
+			logger.warn(
+				"Refund on a Stripe-paid enterprise license fee; no credits changed, adjust the enterprise deal in admin if needed",
+				{
+					transactionId: enterpriseFee.id,
+					organizationId: enterpriseFee.organizationId,
+					amount: enterpriseFee.amount,
+					amountRefunded: charge.amount_refunded / 100,
+					paymentIntentId: payment_intent as string,
+				},
+			);
+			return;
+		}
+
 		logger.error(
 			`Original transaction not found for payment intent: ${payment_intent}${
 				invoiceId ? ` (invoice: ${invoiceId})` : ""
@@ -4283,6 +4312,235 @@ const PAYMENT_FAILURE_STATUSES: Stripe.Subscription.Status[] = [
 	"incomplete_expired",
 ];
 
+function getInvoiceLineProductId(line: Stripe.InvoiceLineItem): string | null {
+	const product: unknown = line.pricing?.price_details?.product;
+	if (typeof product === "string") {
+		return product;
+	}
+	if (product && typeof product === "object" && "id" in product) {
+		const { id } = product as { id?: unknown };
+		return typeof id === "string" ? id : null;
+	}
+	return null;
+}
+
+/**
+ * Returns the matched product (null when only the invoice metadata matched)
+ * for an enterprise license fee invoice, or `null` when the invoice is not one.
+ */
+async function matchEnterpriseLicenseFeeInvoice(
+	invoice: Stripe.Invoice,
+): Promise<{ productId: string | null } | null> {
+	const productIds = [
+		...new Set(
+			(invoice.lines?.data ?? [])
+				.map(getInvoiceLineProductId)
+				.filter((id): id is string => id !== null),
+		),
+	];
+
+	if (invoice.metadata?.type === ENTERPRISE_LICENSE_FEE_TYPE) {
+		return { productId: productIds[0] ?? null };
+	}
+
+	for (const productId of productIds) {
+		const product = await getStripe().products.retrieve(productId);
+		if (
+			product.metadata?.[ENTERPRISE_LICENSE_FEE_PRODUCT_METADATA_KEY] ===
+			ENTERPRISE_LICENSE_FEE_TYPE
+		) {
+			return { productId };
+		}
+	}
+
+	return null;
+}
+
+async function resolvePaymentMethodType(
+	paymentIntent: Stripe.PaymentIntent,
+): Promise<string | null> {
+	const paymentMethod = paymentIntent.payment_method;
+	if (!paymentMethod) {
+		return null;
+	}
+	if (typeof paymentMethod !== "string") {
+		return paymentMethod.type;
+	}
+	try {
+		const retrieved = await getStripe().paymentMethods.retrieve(paymentMethod);
+		return retrieved.type;
+	} catch (error) {
+		logger.warn("Could not resolve payment method type for enterprise fee", {
+			paymentIntentId: paymentIntent.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return null;
+	}
+}
+
+function describeEnterpriseLicenseFeeInvoice(invoice: Stripe.Invoice): string {
+	if (invoice.description?.trim()) {
+		return invoice.description.trim();
+	}
+	const lineDescriptions = (invoice.lines?.data ?? [])
+		.map((line) => line.description?.trim())
+		.filter((description): description is string => Boolean(description));
+	if (lineDescriptions.length > 0) {
+		return lineDescriptions.join("; ");
+	}
+	return "Enterprise license fee (Stripe invoice)";
+}
+
+/**
+ * Books a paid one-off enterprise license fee invoice as an
+ * `enterprise_license_fee` transaction: revenue only, never credits or plan
+ * changes. Both `invoice.paid` and `invoice.payment_succeeded` land here; the
+ * unique `stripeInvoiceId` index keeps it to one row per invoice.
+ */
+async function handleEnterpriseLicenseFeeInvoicePaid(
+	invoice: Stripe.Invoice,
+): Promise<void> {
+	const match = invoice.id
+		? await matchEnterpriseLicenseFeeInvoice(invoice)
+		: null;
+	if (!invoice.id || !match) {
+		logger.info("Not a subscription invoice, skipping");
+		return;
+	}
+
+	const existing = await db.query.transaction.findFirst({
+		where: { stripeInvoiceId: { eq: invoice.id } },
+		columns: { id: true, type: true },
+	});
+	if (existing) {
+		logger.info(
+			`Enterprise license fee invoice ${invoice.id} already recorded as transaction ${existing.id} (type=${existing.type})`,
+		);
+		return;
+	}
+
+	if (invoice.status !== "paid" || invoice.amount_paid <= 0) {
+		logger.warn("Skipping enterprise license fee invoice without a payment", {
+			invoiceId: invoice.id,
+			status: invoice.status,
+			amountPaid: invoice.amount_paid,
+		});
+		return;
+	}
+
+	const customerId =
+		typeof invoice.customer === "string"
+			? invoice.customer
+			: (invoice.customer?.id ?? undefined);
+	const result = await resolveOrganizationFromStripeEvent({
+		metadata: invoice.metadata as { organizationId?: string } | undefined,
+		customer: customerId,
+		lines: invoice.lines,
+	});
+	if (!result) {
+		logger.error(
+			"Organization not found for paid enterprise license fee invoice",
+			new Error("Unresolved enterprise license fee invoice"),
+			{ invoiceId: invoice.id, customerId },
+		);
+		return;
+	}
+	const { organizationId } = result;
+
+	// Only money that settled through Stripe is booked here. An invoice marked
+	// paid out of band has no PaymentIntent; record it from the admin instead.
+	const paymentIntent = await getPaymentIntentFromInvoicePayments(invoice);
+	if (!paymentIntent) {
+		logger.warn(
+			"Enterprise license fee invoice has no Stripe payment (paid out of band?); record it manually in admin",
+			{ invoiceId: invoice.id, organizationId },
+		);
+		return;
+	}
+	const paymentMethodType = await resolvePaymentMethodType(paymentIntent);
+	const paymentMethod =
+		paymentMethodType && paymentMethodType !== "card" ? "other" : "card";
+
+	const amount = stripeAmountToDecimal(invoice.amount_paid).toString();
+	const currency = invoice.currency.toUpperCase();
+	const paidAt = invoice.status_transitions?.paid_at;
+	const externalReference = invoice.number ?? invoice.id;
+	const description = describeEnterpriseLicenseFeeInvoice(invoice);
+
+	const [fee] = await db
+		.insert(tables.transaction)
+		.values({
+			organizationId,
+			type: "enterprise_license_fee",
+			createdAt: paidAt ? new Date(paidAt * 1000) : new Date(),
+			amount,
+			creditAmount: null,
+			currency,
+			status: "completed",
+			stripeInvoiceId: invoice.id,
+			stripePaymentIntentId: paymentIntent.id,
+			description,
+			paymentMethod,
+			externalReference,
+		})
+		.onConflictDoNothing()
+		.returning({ id: tables.transaction.id });
+
+	if (!fee) {
+		logger.info(
+			`Enterprise license fee invoice ${invoice.id} was recorded concurrently, skipping`,
+		);
+		return;
+	}
+
+	logger.info("Recorded Stripe-paid enterprise license fee", {
+		organizationId,
+		transactionId: fee.id,
+		invoiceId: invoice.id,
+		amount,
+		currency,
+	});
+
+	// audit_log.userId is required, so a webhook-recorded fee is attributed to
+	// the organization owner and flagged as a system action.
+	const owner = await db.query.userOrganization.findFirst({
+		where: {
+			organizationId: { eq: organizationId },
+			role: { eq: "owner" },
+		},
+		columns: { userId: true },
+	});
+	if (!owner) {
+		logger.warn("No owner to attribute enterprise license fee audit event", {
+			organizationId,
+			transactionId: fee.id,
+		});
+		return;
+	}
+	await logAuditEvent({
+		organizationId,
+		userId: owner.userId,
+		action: "enterprise_license_fee.create",
+		resourceType: "transaction",
+		resourceId: fee.id,
+		metadata: {
+			source: "stripe_webhook",
+			actorType: "system",
+			amount: Number(amount),
+			currency,
+			paymentMethod,
+			paymentMethodType,
+			externalReference,
+			comment: description,
+			stripeInvoiceId: invoice.id,
+			stripeInvoiceNumber: invoice.number,
+			stripeCustomerId: customerId,
+			stripeProductId: match.productId,
+			stripePaymentIntentId: paymentIntent.id,
+		},
+	});
+}
+
 export async function handleInvoicePaymentSucceeded(event: {
 	data: { object: Stripe.Invoice };
 }) {
@@ -4314,8 +4572,10 @@ export async function handleInvoicePaymentSucceeded(event: {
 	);
 
 	if (!subscriptionId) {
-		logger.info("Not a subscription invoice, skipping");
-		return; // Not a subscription invoice
+		// One-off invoices: only enterprise license fees charged from the Stripe
+		// Dashboard are recorded; anything else is ignored as before.
+		await handleEnterpriseLicenseFeeInvoicePaid(invoice);
+		return;
 	}
 
 	const result = await resolveOrganizationFromStripeEvent({
