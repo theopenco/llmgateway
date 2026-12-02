@@ -26,6 +26,7 @@ description: Build and change LLM Gateway Next.js frontends — apps/ui, apps/pl
 ## Bundle size
 
 - In a server component or other server-only module, import from a `@llmgateway/shared/<module>` subpath (`carrier-mark`, `system-banner-loader`, …) when one exists. A server-side import through the `@llmgateway/shared` or `@llmgateway/shared/components` barrel can register every client component in the barrel for that route, and the route then ships all of them.
+- To see what a route ships, add `--analyze` to the app's `next build` (Turbopack apps; `apps/docs` builds with webpack). The report lands in `.next/diagnostics/analyze`.
 
 ## Display
 
