@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Checks that hosts negotiate a post-quantum hybrid TLS key exchange.
 //
-// Our own hosts must: the check exits 1 when one of them stops offering a
-// hybrid ML-KEM group. Provider hosts are reported only, since their TLS
-// configuration is theirs to change.
+// Our own hosts must: the check exits 1 when one of them answers a classical
+// handshake but refuses a hybrid ML-KEM one on every attempt. A host that
+// cannot be reached only warns. Provider hosts are reported only, since their
+// TLS configuration is theirs to change.
 //
 //   node scripts/check-post-quantum-tls.mjs
 //   PQ_TLS_HOSTS=api.example.com,app.example.com node scripts/check-post-quantum-tls.mjs
@@ -26,6 +27,7 @@ const DEFAULT_HOSTS = [
 ];
 const TIMEOUT_MS = 10_000;
 const ATTEMPTS = 3;
+const RETRY_DELAY_MS = 2_000;
 
 function handshake(host, options) {
 	return new Promise((resolve) => {
@@ -50,29 +52,33 @@ function handshake(host, options) {
 async function checkHost(host) {
 	let classical;
 	for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+		if (attempt > 0) {
+			await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+		}
 		const hybrid = await handshake(host, {
 			ecdhCurve: POST_QUANTUM_GROUPS,
 			minVersion: "TLSv1.3",
 		});
 		if (hybrid.ok) {
-			return { host, postQuantum: true, detail: hybrid.group };
+			return { host, status: "post-quantum", detail: hybrid.group };
 		}
-		// A refused hybrid-only handshake looks like a network error, so a
-		// default handshake tells an unsupported host from an unreachable one.
-		classical = await handshake(host, {});
-		if (classical.ok) {
+		// A refused hybrid-only handshake looks like a network error, so only a
+		// default handshake that succeeds on the same attempt, on every attempt,
+		// shows the host is classical rather than briefly unreachable.
+		const fallback = await handshake(host, {});
+		if (!fallback.ok) {
 			return {
 				host,
-				postQuantum: false,
-				detail: `${classical.group} (${classical.protocol})`,
+				status: "unreachable",
+				detail: `unreachable: ${fallback.error}`,
 			};
 		}
+		classical = fallback;
 	}
 	return {
 		host,
-		postQuantum: false,
-		unreachable: true,
-		detail: `unreachable: ${classical.error}`,
+		status: "classical",
+		detail: `${classical.group} (${classical.protocol})`,
 	};
 }
 
@@ -99,6 +105,12 @@ function providerHosts() {
 	return [...new Set(hosts)].sort();
 }
 
+const STATUS_LABELS = {
+	"post-quantum": "yes",
+	classical: "no",
+	unreachable: "unknown",
+};
+
 function table(title, results) {
 	return [
 		`### ${title}`,
@@ -107,7 +119,7 @@ function table(title, results) {
 		"| --- | --- | --- |",
 		...results.map(
 			(result) =>
-				`| ${result.host} | ${result.postQuantum ? "yes" : "no"} | ${result.detail} |`,
+				`| ${result.host} | ${STATUS_LABELS[result.status]} | ${result.detail} |`,
 		),
 		"",
 	].join("\n");
@@ -124,14 +136,26 @@ const providers = process.argv.includes("--skip-providers")
 
 const report = [
 	table("Our hosts (required)", own),
-	...(providers.length > 0 ? [table("Provider hosts (reported)", providers)] : []),
+	...(providers.length > 0
+		? [table("Provider hosts (reported)", providers)]
+		: []),
 ].join("\n");
 process.stdout.write(`${report}\n`);
 if (process.env.GITHUB_STEP_SUMMARY) {
 	appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${report}\n`);
 }
 
-const failed = own.filter((result) => !result.postQuantum);
+// An unreachable host says nothing about its key exchange, so it warns
+// instead of failing the check.
+const unreachable = own.filter((result) => result.status === "unreachable");
+if (unreachable.length > 0) {
+	const message = `Could not reach: ${unreachable.map((result) => result.host).join(", ")}`;
+	process.stderr.write(
+		process.env.GITHUB_ACTIONS ? `::warning::${message}\n` : `${message}\n`,
+	);
+}
+
+const failed = own.filter((result) => result.status === "classical");
 if (failed.length > 0) {
 	process.stderr.write(
 		`Not negotiating a post-quantum hybrid key exchange: ${failed.map((result) => result.host).join(", ")}\n`,

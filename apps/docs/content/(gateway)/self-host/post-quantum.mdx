@@ -37,14 +37,14 @@ an older Node.js loses it.
 ## Refuse providers without it
 
 By default a provider without a post-quantum key exchange is still reached over
-a classical one. To offer providers only hybrid ML-KEM key exchanges, set this on
-the gateway:
+a classical one. To offer only hybrid ML-KEM key exchanges, set this on the
+gateway and the worker:
 
 ```bash
 UPSTREAM_TLS_POST_QUANTUM_ONLY=true
 ```
 
-With the Helm chart:
+With the Helm chart, which passes it to every service:
 
 ```yaml
 gateway:
@@ -52,15 +52,24 @@ gateway:
     upstreamTlsPostQuantumOnly: true
 ```
 
-The TLS handshake with any other provider then fails like a network error, and
-[routing](/features/routing) falls back to a provider that supports it. A request
-pinned to such a provider, or sent with `x-no-fallback: true`, fails. The setting
-also applies to realtime sessions, custom providers and your own provider base
-URLs. It covers connections made by the gateway service; the worker's polling of
-long-running video jobs keeps the default behavior.
+The TLS handshake with a provider that lacks one then fails like a network
+error, and [routing](/features/routing) falls back to a provider that supports
+it. A request pinned to such a provider, or sent with `x-no-fallback: true`,
+fails. Which providers support it changes over time; the check below prints the
+current status of each provider's default endpoint.
 
-Which providers support it changes over time; the check below prints the current
-status of each provider's default endpoint.
+The setting is not limited to provider requests. In the gateway and the worker
+it applies to every outgoing HTTPS connection:
+
+- provider requests, including realtime sessions, custom providers, your own
+  provider base URLs, and the worker's polling of long-running jobs
+- downloads of image, document and video URLs sent in requests
+- webhook and data stream deliveries to your endpoints
+- any other HTTPS service those processes call, such as analytics
+
+Check the hosts you depend on before turning it on. The API service does not
+send prompts to providers and keeps the default behavior for its own requests,
+except for the URLs it fetches on a user's behalf.
 
 ## Check your hosts
 
