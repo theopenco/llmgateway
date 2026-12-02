@@ -89,3 +89,24 @@ export function normalizeEnterpriseFeatures(
 	}
 	return ENTERPRISE_FEATURES.filter((feature) => values.includes(feature));
 }
+
+/**
+ * Features granted by licences and organizations from before feature keys
+ * existed. Frozen: a key added to ENTERPRISE_FEATURES later must not be added
+ * here, so those grants never widen on their own.
+ */
+export const LEGACY_ENTERPRISE_FEATURES: readonly EnterpriseFeature[] = [
+	"sso",
+	"access_control",
+	"audit_logs",
+	"analytics",
+	"guardrails",
+	"compliance",
+	"data_retention",
+	"data_streams",
+	"master_keys",
+	"custom_providers",
+	"advanced_routing",
+	"skills",
+	"enterprise_models",
+];

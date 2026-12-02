@@ -2,6 +2,7 @@ import { createPublicKey, verify } from "node:crypto";
 
 import {
 	ENTERPRISE_FEATURES,
+	LEGACY_ENTERPRISE_FEATURES,
 	normalizeEnterpriseFeatures,
 	type EnterpriseFeature,
 } from "./enterprise-features.js";
@@ -10,6 +11,7 @@ export {
 	ENTERPRISE_FEATURES,
 	ENTERPRISE_FEATURE_DETAILS,
 	isEnterpriseFeature,
+	LEGACY_ENTERPRISE_FEATURES,
 	normalizeEnterpriseFeatures,
 	type EnterpriseFeature,
 } from "./enterprise-features.js";
@@ -60,6 +62,8 @@ export interface EnterpriseLicenseStatus {
 	organizationId: string | null;
 	licenseId: string | null;
 	keyId: string | null;
+	// Enterprise features the licence grants; empty when it grants nothing.
+	features: EnterpriseFeature[];
 }
 
 interface VerifiedEnterpriseLicense {
@@ -80,6 +84,7 @@ function invalidStatus(
 		organizationId: null,
 		licenseId: null,
 		keyId: null,
+		features: status === "development" ? [...ENTERPRISE_FEATURES] : [],
 	};
 }
 
@@ -126,6 +131,17 @@ function isValidClaims(value: unknown): value is EnterpriseLicenseClaims {
 		Number.isInteger(value.maxSeats) &&
 		(value.maxSeats as number) > 0
 	);
+}
+
+/**
+ * Feature keys in a licence's `entitlements`. Licences issued before feature
+ * keys existed carry none and keep the features that existed then.
+ */
+export function getLicenseEnterpriseFeatures(
+	entitlements: readonly string[],
+): EnterpriseFeature[] {
+	const features = normalizeEnterpriseFeatures(entitlements);
+	return features.length > 0 ? features : [...LEGACY_ENTERPRISE_FEATURES];
 }
 
 export function verifyEnterpriseLicense(
@@ -209,6 +225,10 @@ export function evaluateEnterpriseLicense(
 		organizationId: claims.organizationId ?? null,
 		licenseId: claims.jti,
 		keyId,
+		features:
+			status === "active" || status === "grace"
+				? getLicenseEnterpriseFeatures(claims.entitlements)
+				: [],
 	};
 }
 
@@ -274,11 +294,11 @@ export interface EnterpriseFeatureOrganization {
 }
 
 /**
- * Enterprise features an organization may use. Requires enterprise access
- * (plan + license). On the hosted service (`HOSTED=true`) only the keys in
- * `organization.enterpriseFeatures` are granted; NULL or empty grants none.
- * Self-hosted deployments, whose license is enterprise, white_label or
- * development, keep every feature.
+ * Enterprise features an organization may use: the licence's features
+ * intersected with `organization.enterpriseFeatures`. Requires enterprise
+ * access (plan + licence). On the hosted service (`HOSTED=true`) the org list
+ * always applies and NULL or empty grants none. Self-hosted deployments apply
+ * the org list only when it is set, so NULL means every licensed feature.
  */
 export function getOrganizationEnterpriseFeaturesForLicense(
 	license: EnterpriseLicenseStatus,
@@ -295,10 +315,11 @@ export function getOrganizationEnterpriseFeaturesForLicense(
 	) {
 		return [];
 	}
-	if (!hosted) {
-		return [...ENTERPRISE_FEATURES];
+	if (!hosted && organization.enterpriseFeatures === null) {
+		return [...license.features];
 	}
-	return normalizeEnterpriseFeatures(organization.enterpriseFeatures);
+	const granted = normalizeEnterpriseFeatures(organization.enterpriseFeatures);
+	return license.features.filter((feature) => granted.includes(feature));
 }
 
 export function getOrganizationEnterpriseFeatures(

@@ -2,6 +2,11 @@ import { randomUUID, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import {
+	ENTERPRISE_FEATURES,
+	isEnterpriseFeature,
+	type EnterpriseFeature,
+} from "../../packages/shared/src/enterprise-features.js";
+import {
 	ENTERPRISE_LICENSE_AUDIENCE,
 	ENTERPRISE_LICENSE_ISSUER,
 } from "../../packages/shared/src/enterprise-license.js";
@@ -15,6 +20,7 @@ interface Arguments {
 	notBefore?: Date;
 	keyId: string;
 	privateKeyFile: string;
+	features: EnterpriseFeature[];
 }
 
 function requiredValue(args: string[], flag: string): string {
@@ -46,6 +52,24 @@ function parseDate(value: string, flag: string): Date {
 	return date;
 }
 
+// Comma-separated feature keys; every current key when omitted.
+function parseFeatures(value: string | undefined): EnterpriseFeature[] {
+	if (value === undefined) {
+		return [...ENTERPRISE_FEATURES];
+	}
+	const keys = value
+		.split(",")
+		.map((key) => key.trim())
+		.filter(Boolean);
+	const unknown = keys.filter((key) => !isEnterpriseFeature(key));
+	if (keys.length === 0 || unknown.length > 0) {
+		throw new Error(
+			`--features must list keys from: ${ENTERPRISE_FEATURES.join(", ")}`,
+		);
+	}
+	return ENTERPRISE_FEATURES.filter((feature) => keys.includes(feature));
+}
+
 function parseArguments(args: string[]): Arguments {
 	const maxSeats = Number(requiredValue(args, "--max-seats"));
 	if (!Number.isInteger(maxSeats) || maxSeats <= 0) {
@@ -75,6 +99,7 @@ function parseArguments(args: string[]): Arguments {
 			: {}),
 		keyId: optionalValue(args, "--key-id") ?? "2026-08-01",
 		privateKeyFile: requiredValue(args, "--private-key-file"),
+		features: parseFeatures(optionalValue(args, "--features")),
 	};
 }
 
@@ -109,10 +134,11 @@ function main(): void {
 		iat: issuedAt,
 		...(notBefore === undefined ? {} : { nbf: notBefore }),
 		exp: expiresAt,
-		entitlements:
-			args.kind === "white_label"
-				? ["enterprise", "white_label"]
-				: ["enterprise"],
+		entitlements: [
+			"enterprise",
+			...(args.kind === "white_label" ? ["white_label"] : []),
+			...args.features,
+		],
 		maxSeats: args.maxSeats,
 	});
 	const signingInput = `${encodedHeader}.${encodedPayload}`;
