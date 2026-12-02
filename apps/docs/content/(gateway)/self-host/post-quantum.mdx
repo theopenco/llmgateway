@@ -1,0 +1,111 @@
+---
+title: Post-Quantum Cryptography
+description: Which parts of a self-hosted LLM Gateway deployment are protected against a future quantum computer, and how to turn on the rest.
+icon: ShieldCheck
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+
+Traffic recorded today can be decrypted once a large quantum computer exists,
+unless the TLS key exchange that protected it was post-quantum. LLM Gateway uses
+the hybrid `X25519MLKEM768` key exchange wherever the other side supports it, and
+its stored secrets and signed tokens use algorithms that stay safe.
+
+## What is covered
+
+| Path                                                  | Protection                                                   | Action needed                                                           |
+| ----------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| Gateway to providers                                  | `X25519MLKEM768` when the provider supports it               | None; optionally [refuse other providers](#refuse-providers-without-it) |
+| Clients to your gateway, API and dashboards           | Set by the proxy or load balancer in front of them           | [Check your hosts](#check-your-hosts)                                   |
+| Gateway, API and worker to Redis                      | `X25519MLKEM768` over TLS 1.3 when [Redis TLS](#redis) is on | Set `REDIS_TLS=true`                                                    |
+| Gateway, API and worker to Postgres                   | `X25519MLKEM768` once the [server offers it](#postgres)      | Set `ssl_groups` on the server                                          |
+| Stored provider keys, connector and MCP OAuth secrets | AES-256-GCM                                                  | None                                                                    |
+| API key hashes and HMAC-signed tokens                 | HMAC-SHA256                                                  | None                                                                    |
+| [Enterprise licenses](/self-host/enterprise-license)  | Ed25519 and ML-DSA-65, both required                         | None                                                                    |
+
+The official images run Node.js 24 with OpenSSL 3.5, which offers
+`X25519MLKEM768` first on every outgoing TLS connection. A custom image built on
+an older Node.js loses it.
+
+<Callout type="info">
+	Two parts cannot be post-quantum yet. Google signs service-account tokens and
+	Cloud Storage URLs with RSA and accepts nothing else, and public TLS
+	certificates are still RSA or ECDSA. Both prove identity at connection time
+	and cannot be used to decrypt recorded traffic.
+</Callout>
+
+## Refuse providers without it
+
+By default a provider without a post-quantum key exchange is still reached over
+a classical one. To offer providers only hybrid ML-KEM key exchanges, set this on
+the gateway:
+
+```bash
+UPSTREAM_TLS_POST_QUANTUM_ONLY=true
+```
+
+With the Helm chart:
+
+```yaml
+gateway:
+  config:
+    upstreamTlsPostQuantumOnly: true
+```
+
+The TLS handshake with any other provider then fails like a network error, and
+[routing](/features/routing) falls back to a provider that supports it. A request
+pinned to such a provider, or sent with `x-no-fallback: true`, fails. The setting
+also applies to realtime sessions, custom providers and your own provider base
+URLs. It covers connections made by the gateway service; the worker's polling of
+long-running video jobs keeps the default behavior.
+
+Which providers support it changes over time; the check below prints the current
+status of each provider's default endpoint.
+
+## Check your hosts
+
+The repository includes a check that connects to each host offering only
+post-quantum key exchanges. It exits with an error when one of your hosts
+refuses, and prints the status of every provider's default endpoint:
+
+```bash
+PQ_TLS_HOSTS=gateway.example.com,api.example.com node scripts/check-post-quantum-tls.mjs
+```
+
+It needs Node.js 24 or later. Google Cloud's Application Load Balancer
+negotiates `X25519MLKEM768` with its default TLS policy. For a proxy you run
+yourself, use a build on OpenSSL 3.5 or later and keep TLS 1.3 enabled.
+
+## Redis
+
+Redis connections are plaintext unless TLS is turned on:
+
+```bash
+REDIS_TLS=true
+# Only for a private certificate authority:
+REDIS_TLS_CA_FILE=/etc/llmgateway/redis-ca.pem
+
+# The dedicated storage Redis has its own settings:
+STORAGE_REDIS_TLS=true
+STORAGE_REDIS_TLS_CA_FILE=/etc/llmgateway/redis-ca.pem
+```
+
+With the Helm chart, set `externalRedis.tls` and `externalStorageRedis.tls` to
+`true`. The connection requires TLS 1.3 and negotiates `X25519MLKEM768` when the
+Redis server is built on OpenSSL 3.5 or later. The chart's built-in Redis does
+not serve TLS.
+
+## Postgres
+
+Turn TLS on in the connection string, for example
+`DATABASE_URL=postgres://…?sslmode=verify-full`. Postgres 18 does not offer a
+post-quantum key exchange by default, even on OpenSSL 3.5: its `ssl_groups`
+setting defaults to `X25519:prime256v1`. Add the hybrid group on the server:
+
+```ini
+# postgresql.conf
+ssl_groups = 'X25519MLKEM768:X25519:prime256v1'
+```
+
+Managed Postgres services choose this setting themselves; check with your
+provider whether it can be changed.

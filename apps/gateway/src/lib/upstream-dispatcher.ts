@@ -42,6 +42,26 @@ function responseTimeouts() {
 	return { headersTimeout: timeoutMs, bodyTimeout: timeoutMs };
 }
 
+const POST_QUANTUM_TLS_GROUPS =
+	"X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024";
+
+/**
+ * Node offers the X25519MLKEM768 hybrid key exchange by default and falls back
+ * to a classical group when the provider lacks it, which leaves that traffic
+ * open to being recorded now and decrypted by a future quantum computer. With
+ * UPSTREAM_TLS_POST_QUANTUM_ONLY=true only hybrid ML-KEM groups are offered:
+ * the handshake with such a provider fails and routing falls back to one that
+ * supports them.
+ */
+export function postQuantumOnlyTls(): {
+	ecdhCurve?: string;
+	minVersion?: "TLSv1.3";
+} {
+	return process.env.UPSTREAM_TLS_POST_QUANTUM_ONLY === "true"
+		? { ecdhCurve: POST_QUANTUM_TLS_GROUPS, minVersion: "TLSv1.3" }
+		: {};
+}
+
 let agent: Agent | null = null;
 let tenantAgent: Agent | null = null;
 let tenantDispatcher: Dispatcher | null = null;
@@ -71,7 +91,7 @@ export function installUpstreamDispatcher(): Dispatcher {
 	agent = new Agent({
 		...responseTimeouts(),
 		keepAliveTimeout: keepAliveTimeoutMs,
-		connect: { timeout: connectTimeoutMs },
+		connect: { timeout: connectTimeoutMs, ...postQuantumOnlyTls() },
 	});
 
 	const dispatcher =
@@ -86,6 +106,7 @@ export function installUpstreamDispatcher(): Dispatcher {
 		keepAliveTimeoutMs,
 		connectTimeoutMs,
 		dnsCacheTtlMs,
+		postQuantumOnlyTls: process.env.UPSTREAM_TLS_POST_QUANTUM_ONLY === "true",
 	});
 	return dispatcher;
 }
@@ -104,6 +125,7 @@ export function getTenantUpstreamDispatcher(): Dispatcher {
 			connect: {
 				timeout: envInt("UPSTREAM_CONNECT_TIMEOUT_MS", 10_000),
 				lookup: safeOutboundLookup,
+				...postQuantumOnlyTls(),
 			},
 		});
 		// Passed to the built-in fetch, whose bundled undici may predate v8's

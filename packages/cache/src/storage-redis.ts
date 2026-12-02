@@ -2,6 +2,8 @@ import { Redis } from "ioredis";
 
 import { logger } from "@llmgateway/logger";
 
+import { redisTlsOptions } from "./redis-tls.js";
+
 // Dedicated "storage" Redis instance for bulk data: Responses API state
 // (30-day retention) and gateway response caching. Kept separate from the
 // main Redis, which is reserved for critical infrastructure (log queue,
@@ -15,7 +17,8 @@ import { logger } from "@llmgateway/logger";
 const hasStorageRedisConfig =
 	process.env.STORAGE_REDIS_HOST !== undefined ||
 	process.env.STORAGE_REDIS_PORT !== undefined ||
-	process.env.STORAGE_REDIS_PASSWORD !== undefined;
+	process.env.STORAGE_REDIS_PASSWORD !== undefined ||
+	process.env.STORAGE_REDIS_TLS !== undefined;
 
 export const storageRedisClient = new Redis({
 	host: hasStorageRedisConfig
@@ -31,6 +34,7 @@ export const storageRedisClient = new Redis({
 		? Number(process.env.STORAGE_REDIS_DB) || 0
 		: Number(process.env.REDIS_DB) || 0,
 	enableAutoPipelining: true,
+	...redisTlsOptions(hasStorageRedisConfig ? "STORAGE_REDIS" : "REDIS"),
 	// Connect on first command. Many consumers of @llmgateway/cache (seed
 	// script, one-off scripts, the API) never touch storage functions; an
 	// eager connection would keep their event loop alive on exit unless every

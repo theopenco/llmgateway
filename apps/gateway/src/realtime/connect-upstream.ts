@@ -4,6 +4,7 @@ import {
 	getAzureCredentialBaseUrl,
 	getCredentialSetting,
 } from "@/chat/tools/resolve-platform-credential.js";
+import { postQuantumOnlyTls } from "@/lib/upstream-dispatcher.js";
 
 import { getUpstreamClientRequestIdHeader } from "@llmgateway/actions";
 import {
@@ -194,6 +195,7 @@ export async function connectUpstream(
 		handshakeTimeout,
 		followRedirects: false,
 		...(guardTenantTarget && { lookup: safeOutboundLookup }),
+		...postQuantumOnlyTls(),
 	});
 
 	await new Promise<void>((resolve, reject) => {

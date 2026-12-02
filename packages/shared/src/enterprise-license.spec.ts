@@ -1,10 +1,11 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 
 import { describe, expect, it, vi } from "vitest";
 
 import {
 	ENTERPRISE_FEATURES,
 	ENTERPRISE_LICENSE_AUDIENCE,
+	ENTERPRISE_LICENSE_HYBRID_ALGORITHM,
 	ENTERPRISE_LICENSE_GRACE_MS,
 	ENTERPRISE_LICENSE_ISSUER,
 	evaluateEnterpriseLicense,
@@ -21,11 +22,33 @@ const publicKeys = {
 	test: publicKey.export({ format: "pem", type: "spki" }).toString(),
 };
 
-function createToken(overrides: Record<string, unknown> = {}): string {
+const postQuantum = generateKeyPairSync("ml-dsa-65");
+const otherClassical = generateKeyPairSync("ed25519");
+const otherPostQuantum = generateKeyPairSync("ml-dsa-65");
+const hybridPublicKeys = {
+	...publicKeys,
+	hybrid: {
+		ed25519: publicKeys.test,
+		mlDsa65: postQuantum.publicKey
+			.export({ format: "pem", type: "spki" })
+			.toString(),
+	},
+};
+
+interface TokenOptions {
+	alg?: string;
+	kid?: string;
+	signers?: KeyObject[];
+}
+
+function createToken(
+	overrides: Record<string, unknown> = {},
+	{ alg = "EdDSA", kid = "test", signers = [privateKey] }: TokenOptions = {},
+): string {
 	const now = Math.floor(new Date("2026-01-01T00:00:00.000Z").getTime() / 1000);
-	const header = Buffer.from(
-		JSON.stringify({ alg: "EdDSA", typ: "JWT", kid: "test" }),
-	).toString("base64url");
+	const header = Buffer.from(JSON.stringify({ alg, typ: "JWT", kid })).toString(
+		"base64url",
+	);
 	const payload = Buffer.from(
 		JSON.stringify({
 			iss: ENTERPRISE_LICENSE_ISSUER,
@@ -43,8 +66,22 @@ function createToken(overrides: Record<string, unknown> = {}): string {
 		}),
 	).toString("base64url");
 	const input = `${header}.${payload}`;
-	const signature = sign(null, Buffer.from(input), privateKey);
+	const signature = Buffer.concat(
+		signers.map((signer) => sign(null, Buffer.from(input), signer)),
+	);
 	return `${input}.${signature.toString("base64url")}`;
+}
+
+function createHybridToken(
+	options: TokenOptions = {},
+	overrides: Record<string, unknown> = {},
+): string {
+	return createToken(overrides, {
+		alg: ENTERPRISE_LICENSE_HYBRID_ALGORITHM,
+		kid: "hybrid",
+		signers: [privateKey, postQuantum.privateKey],
+		...options,
+	});
 }
 
 describe("enterprise license", () => {
@@ -297,5 +334,85 @@ describe("enterprise features", () => {
 			);
 			expect(expired.features).toEqual([]);
 		});
+	});
+});
+
+describe("hybrid post-quantum enterprise license", () => {
+	it("verifies a license signed with Ed25519 and ML-DSA-65", () => {
+		const verified = verifyEnterpriseLicense(
+			createHybridToken(),
+			hybridPublicKeys,
+		);
+		expect(verified?.keyId).toBe("hybrid");
+		expect(verified?.claims.maxSeats).toBe(25);
+		expect(
+			evaluateEnterpriseLicense(
+				createHybridToken(),
+				new Date("2026-01-01T00:00:30.000Z"),
+				hybridPublicKeys,
+			).status,
+		).toBe("active");
+	});
+
+	it.each([
+		[
+			"an Ed25519-only license under a hybrid key",
+			{ alg: "EdDSA", signers: [privateKey] },
+		],
+		[
+			"a hybrid header carrying only the Ed25519 signature",
+			{ signers: [privateKey] },
+		],
+		[
+			"a forged ML-DSA-65 half",
+			{ signers: [privateKey, otherPostQuantum.privateKey] },
+		],
+		[
+			"a forged Ed25519 half",
+			{ signers: [otherClassical.privateKey, postQuantum.privateKey] },
+		],
+		[
+			"swapped signature order",
+			{ signers: [postQuantum.privateKey, privateKey] },
+		],
+		["a hybrid license under an Ed25519-only key", { kid: "test" }],
+		[
+			"a hybrid license under an Ed25519-only key with one signature",
+			{ kid: "test", signers: [privateKey] },
+		],
+		["an inherited object property as key ID", { kid: "constructor" }],
+	])("rejects %s", (_name, options) => {
+		expect(
+			verifyEnterpriseLicense(createHybridToken(options), hybridPublicKeys),
+		).toBeNull();
+	});
+
+	it("rejects a modified payload", () => {
+		const [header, , signature] = createHybridToken().split(".");
+		const [, payload] = createHybridToken({}, { maxSeats: 9999 }).split(".");
+		expect(
+			verifyEnterpriseLicense(
+				`${header}.${payload}.${signature}`,
+				hybridPublicKeys,
+			),
+		).toBeNull();
+	});
+
+	it("rejects a hybrid key whose post-quantum half is not ML-DSA-65", () => {
+		const keys = {
+			hybrid: { ed25519: publicKeys.test, mlDsa65: publicKeys.test },
+		};
+		expect(
+			verifyEnterpriseLicense(
+				createHybridToken({ signers: [privateKey, privateKey] }),
+				keys,
+			),
+		).toBeNull();
+	});
+
+	it("still verifies Ed25519 licenses under their original key", () => {
+		expect(
+			verifyEnterpriseLicense(createToken(), hybridPublicKeys)?.keyId,
+		).toBe("test");
 	});
 });

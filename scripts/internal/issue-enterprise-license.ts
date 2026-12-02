@@ -1,4 +1,4 @@
-import { randomUUID, sign } from "node:crypto";
+import { createPrivateKey, randomUUID, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import {
@@ -8,7 +8,10 @@ import {
 } from "../../packages/shared/src/enterprise-features.js";
 import {
 	ENTERPRISE_LICENSE_AUDIENCE,
+	ENTERPRISE_LICENSE_DEFAULT_KEY_ID,
+	ENTERPRISE_LICENSE_HYBRID_ALGORITHM,
 	ENTERPRISE_LICENSE_ISSUER,
+	verifyEnterpriseLicense,
 } from "../../packages/shared/src/enterprise-license.js";
 
 interface Arguments {
@@ -20,6 +23,7 @@ interface Arguments {
 	notBefore?: Date;
 	keyId: string;
 	privateKeyFile: string;
+	postQuantumPrivateKeyFile?: string;
 	features: EnterpriseFeature[];
 }
 
@@ -82,6 +86,10 @@ function parseArguments(args: string[]): Arguments {
 		throw new Error("--kind must be enterprise or white-label");
 	}
 	const organizationId = optionalValue(args, "--organization-id");
+	const postQuantumPrivateKeyFile = optionalValue(
+		args,
+		"--pq-private-key-file",
+	);
 	if (rawKind === "enterprise" && !organizationId) {
 		throw new Error("--organization-id is required for enterprise licenses");
 	}
@@ -97,8 +105,9 @@ function parseArguments(args: string[]): Arguments {
 		...(notBefore
 			? { notBefore: parseDate(notBefore, "--not-before") }
 			: {}),
-		keyId: optionalValue(args, "--key-id") ?? "2026-08-01",
+		keyId: optionalValue(args, "--key-id") ?? ENTERPRISE_LICENSE_DEFAULT_KEY_ID,
 		privateKeyFile: requiredValue(args, "--private-key-file"),
+		...(postQuantumPrivateKeyFile ? { postQuantumPrivateKeyFile } : {}),
 		features: parseFeatures(optionalValue(args, "--features")),
 	};
 }
@@ -119,7 +128,9 @@ function main(): void {
 	}
 
 	const encodedHeader = encodeJson({
-		alg: "EdDSA",
+		alg: args.postQuantumPrivateKeyFile
+			? ENTERPRISE_LICENSE_HYBRID_ALGORITHM
+			: "EdDSA",
 		typ: "JWT",
 		kid: args.keyId,
 	});
@@ -142,9 +153,29 @@ function main(): void {
 		maxSeats: args.maxSeats,
 	});
 	const signingInput = `${encodedHeader}.${encodedPayload}`;
-	const privateKey = readFileSync(args.privateKeyFile);
-	const signature = sign(null, Buffer.from(signingInput), privateKey);
-	process.stdout.write(`${signingInput}.${signature.toString("base64url")}\n`);
+	const privateKey = createPrivateKey(readFileSync(args.privateKeyFile));
+	if (privateKey.asymmetricKeyType !== "ed25519") {
+		throw new Error("--private-key-file must hold an Ed25519 private key");
+	}
+	const signatures = [sign(null, Buffer.from(signingInput), privateKey)];
+	if (args.postQuantumPrivateKeyFile) {
+		const postQuantumKey = createPrivateKey(
+			readFileSync(args.postQuantumPrivateKeyFile),
+		);
+		if (postQuantumKey.asymmetricKeyType !== "ml-dsa-65") {
+			throw new Error(
+				"--pq-private-key-file must hold an ML-DSA-65 private key",
+			);
+		}
+		signatures.push(sign(null, Buffer.from(signingInput), postQuantumKey));
+	}
+	const token = `${signingInput}.${Buffer.concat(signatures).toString("base64url")}`;
+	if (!verifyEnterpriseLicense(token)) {
+		throw new Error(
+			`The license does not verify against key ID ${args.keyId}: check the key files, and pass --pq-private-key-file for a hybrid key ID`,
+		);
+	}
+	process.stdout.write(`${token}\n`);
 }
 
 try {
