@@ -73,6 +73,7 @@ import {
 	tables,
 	projectHourlyStats,
 	getEffectiveProviders,
+	invalidateOrganizationsCache,
 } from "@llmgateway/db";
 import {
 	GATEWAY_WEB_SEARCH_ENGINE_IDS,
@@ -218,8 +219,15 @@ const projectSchema = z.object({
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable(),
 });
 
+// Names land in email subjects and headers, so control characters are refused.
+const organizationNameSchema = z
+	.string()
+	.min(1)
+	.max(255)
+	.regex(/^\P{Cc}*$/u, "Name cannot contain control characters");
+
 const createOrganizationSchema = z.object({
-	name: z.string().min(1).max(255),
+	name: organizationNameSchema,
 });
 
 // Logos are stored inline as small base64 data URLs (no object storage).
@@ -231,7 +239,7 @@ const LOGO_DATA_URL_REGEX =
 	/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
 
 const updateOrganizationSchema = z.object({
-	name: z.string().min(1).max(255).optional(),
+	name: organizationNameSchema.optional(),
 	logo: z
 		.string()
 		.max(LOGO_MAX_CHARS)
@@ -552,26 +560,32 @@ organization.openapi(createOrganization, async (c) => {
 		});
 	}
 
-	const [newOrganization] = await db
-		.insert(tables.organization)
-		.values({
-			name,
-			billingEmail: user.email,
-			// A flagged user cannot escape the block by creating a fresh org.
-			riskFlagged: await isUserHighRisk(user.id),
-		})
-		.returning();
+	// A flagged user cannot escape the block by creating a fresh org.
+	const riskFlagged = await isUserHighRisk(user.id);
 
-	await db.insert(tables.userOrganization).values({
-		userId: user.id,
-		organizationId: newOrganization.id,
-		role: "owner",
-	});
+	const newOrganization = await db.transaction(async (tx) => {
+		const [org] = await tx
+			.insert(tables.organization)
+			.values({
+				name,
+				billingEmail: user.email,
+				riskFlagged,
+			})
+			.returning();
 
-	await db.insert(tables.project).values({
-		name: "Default Project",
-		organizationId: newOrganization.id,
-		mode: "hybrid",
+		await tx.insert(tables.userOrganization).values({
+			userId: user.id,
+			organizationId: org.id,
+			role: "owner",
+		});
+
+		await tx.insert(tables.project).values({
+			name: "Default Project",
+			organizationId: org.id,
+			mode: "hybrid",
+		});
+
+		return org;
 	});
 
 	await logAuditEvent({
@@ -1373,6 +1387,10 @@ organization.openapi(deleteOrganization, async (c) => {
 				"The organization changed while it was being deleted. Refresh and try again.",
 		});
 	}
+
+	// The write above bypasses the query cache; evict the gateway's cached org
+	// row so deletion takes effect on the next request.
+	await invalidateOrganizationsCache([id]);
 
 	await logAuditEvent({
 		organizationId: id,

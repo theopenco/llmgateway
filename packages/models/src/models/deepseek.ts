@@ -29,7 +29,7 @@ export const deepseekModels = [
 	{
 		id: "deepseek-r1-0528",
 		name: "DeepSeek R1 (0528)",
-		description: "May 2028 version of DeepSeek R1 reasoning model.",
+		description: "May 2025 version of DeepSeek R1 reasoning model.",
 		family: "deepseek",
 		releasedAt: new Date("2025-05-28"),
 		providers: [
@@ -322,12 +322,13 @@ export const deepseekModels = [
 				reasoningEfforts: ["none", "high", "max"],
 				vision: false,
 				tools: true,
-				// Hosted search runs only on the Responses API (chat completions
-				// rejects the tool). Searches and page fetches both bill per
+				// Hosted search runs on DeepSeek's Anthropic Messages API (chat
+				// completions rejects the tool; the Responses API searches but
+				// returns no sources). Searches and page fetches both bill per
 				// successful call, so each counts as one search.
 				webSearch: true,
 				webSearchPrice: "0.00075",
-				webSearchApiFormat: "openai-responses",
+				webSearchApiFormat: "anthropic-messages",
 				// DeepSeek's API 400s on the OpenAI-only `developer` role
 				// ("unknown variant `developer`, expected one of `system`, `user`,
 				// `assistant`, `tool`, `latest_reminder`"), so it gets rewritten to

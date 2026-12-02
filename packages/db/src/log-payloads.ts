@@ -74,6 +74,13 @@ export const contentFilterShadowVerdictSchema = z.object({
 	moderationErrors: z.array(contentFilterModerationErrorSchema).optional(),
 });
 
+/** Which input a moderation result scored. */
+export const contentFilterInputTypeSchema = z.enum(["text", "image"]);
+
+export type ContentFilterInputType = z.infer<
+	typeof contentFilterInputTypeSchema
+>;
+
 export const gatewayContentFilterEvaluationSchema = z.object({
 	sampled: z.literal(true),
 	provider: z.string(),
@@ -93,6 +100,12 @@ export const gatewayContentFilterEvaluationSchema = z.object({
 	// Policy groups the matched categories belong to; absent on older
 	// evaluations. With `blockGroups` set, only these decide `action`.
 	matchedGroups: contentFilterBlockGroupsSchema.optional(),
+	// Inputs whose moderation results matched, overall and per matched
+	// category. Set on violations only; absent on older evaluations.
+	matchedInputTypes: z.array(contentFilterInputTypeSchema).optional(),
+	categoryInputTypes: z
+		.record(z.string(), z.array(contentFilterInputTypeSchema))
+		.optional(),
 	moderationFailed: z.boolean(),
 	// Absent on evaluations written before the classifier became selectable;
 	// those all ran on OpenAI moderation.

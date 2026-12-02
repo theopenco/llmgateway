@@ -53,6 +53,9 @@ export interface ContentFilterSettingsInput {
 	moderateEmbeddings: boolean;
 	blockGroups: ("csam" | "sexual" | "cyber")[] | null;
 	csamScoreThreshold: number;
+	preserveFlaggedPayloads: boolean;
+	preserveFlaggedPayloadsEnterprise: boolean;
+	preserveFlaggedGroups: ("csam" | "sexual" | "cyber")[];
 }
 
 export async function getContentFilterSettings() {

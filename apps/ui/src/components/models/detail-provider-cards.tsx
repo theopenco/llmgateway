@@ -1,6 +1,6 @@
 "use client";
 
-import { motion, useReducedMotion } from "framer-motion";
+import { LazyMotion, m, useReducedMotion } from "framer-motion";
 import { AlertCircle, ArrowUpDown, Zap } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -42,6 +42,11 @@ interface ProviderGroup {
 	providerId: string;
 	mappings: ApiModelProviderMapping[];
 }
+
+// LazyMotion + m keep framer-motion's animation runtime out of the initial
+// bundle of every model page; the layout animation needs the domMax set.
+const loadMotionFeatures = () =>
+	import("@/components/motion-features-max").then((mod) => mod.default);
 
 const SORT_KEYS = [
 	"featured",
@@ -296,100 +301,102 @@ export function DetailProviderCards({ model }: { model: ModelWithProviders }) {
 	const showSortControl = groupedByProvider.length > 1;
 
 	return (
-		<TooltipProvider>
-			{(showSortControl || canToggleDeactivated) && (
-				<div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-					{showSortControl ? (
-						<div
-							role="group"
-							aria-label="Sort providers"
-							className="flex h-8 w-fit max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-border/50 bg-muted/30 p-0.5"
-						>
-							<ArrowUpDown className="mx-1.5 h-3 w-3 shrink-0 text-muted-foreground/60" />
-							{availableSortKeys.map((key) => {
-								const isActive = activeSort === key;
-								return (
-									<button
-										key={key}
-										type="button"
-										onClick={() => changeSort(key)}
-										aria-pressed={isActive}
-										className={cn(
-											"inline-flex h-6.5 shrink-0 items-center whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.97]",
-											isActive
-												? "border border-border/50 bg-background text-foreground shadow-sm"
-												: "text-muted-foreground hover:text-foreground",
-										)}
-									>
-										{SORT_LABELS[key]}
-									</button>
-								);
-							})}
-						</div>
-					) : (
-						<div />
-					)}
-					{canToggleDeactivated && (
-						<Button
-							variant="outline"
-							size="sm"
-							onClick={() => setShowDeactivated((prev) => !prev)}
-						>
-							<AlertCircle className="h-3.5 w-3.5 mr-1.5 text-red-500" />
-							{showDeactivated
-								? "Hide deactivated providers"
-								: `Show ${deactivatedCount} deactivated provider${deactivatedCount === 1 ? "" : "s"}`}
-						</Button>
-					)}
-				</div>
-			)}
-			<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-				{sortedGroups.map(({ providerInfo, providerId, mappings }) => {
-					const ProviderIcon = getProviderIcon(providerId);
-					const hasRegions =
-						mappings.length > 1 ||
-						(mappings.length === 1 && !!mappings[0].region);
-					const throughput = throughputByProvider.get(providerId);
+		<LazyMotion features={loadMotionFeatures} strict>
+			<TooltipProvider>
+				{(showSortControl || canToggleDeactivated) && (
+					<div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+						{showSortControl ? (
+							<div
+								role="group"
+								aria-label="Sort providers"
+								className="flex h-8 w-fit max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-border/50 bg-muted/30 p-0.5"
+							>
+								<ArrowUpDown className="mx-1.5 h-3 w-3 shrink-0 text-muted-foreground/60" />
+								{availableSortKeys.map((key) => {
+									const isActive = activeSort === key;
+									return (
+										<button
+											key={key}
+											type="button"
+											onClick={() => changeSort(key)}
+											aria-pressed={isActive}
+											className={cn(
+												"inline-flex h-6.5 shrink-0 items-center whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-out active:scale-[0.97]",
+												isActive
+													? "border border-border/50 bg-background text-foreground shadow-sm"
+													: "text-muted-foreground hover:text-foreground",
+											)}
+										>
+											{SORT_LABELS[key]}
+										</button>
+									);
+								})}
+							</div>
+						) : (
+							<div />
+						)}
+						{canToggleDeactivated && (
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => setShowDeactivated((prev) => !prev)}
+							>
+								<AlertCircle className="h-3.5 w-3.5 mr-1.5 text-red-500" />
+								{showDeactivated
+									? "Hide deactivated providers"
+									: `Show ${deactivatedCount} deactivated provider${deactivatedCount === 1 ? "" : "s"}`}
+							</Button>
+						)}
+					</div>
+				)}
+				<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+					{sortedGroups.map(({ providerInfo, providerId, mappings }) => {
+						const ProviderIcon = getProviderIcon(providerId);
+						const hasRegions =
+							mappings.length > 1 ||
+							(mappings.length === 1 && !!mappings[0].region);
+						const throughput = throughputByProvider.get(providerId);
 
-					return (
-						<motion.div
-							key={providerId}
-							layout={prefersReducedMotion ? false : "position"}
-							transition={{ type: "spring", duration: 0.45, bounce: 0.15 }}
-							className="flex h-full flex-col gap-3"
-						>
-							<ProviderSection
-								modelId={model.id}
-								providerInfo={providerInfo}
-								providerId={providerId}
-								ProviderIcon={ProviderIcon}
-								mappings={mappings}
-								hasRegions={hasRegions}
-								hasProviderStabilityWarning={hasProviderStabilityWarning}
-								formatPrice={formatDetailPrice}
-								copyToClipboard={copyToClipboard}
-								copiedModel={copiedModel}
-								isImageGen={isImageGen}
-								detailed
-								providerHref={`/providers/${encodeURIComponent(providerId)}`}
-								headerExtra={
-									activeSort === "throughput" &&
-									throughput !== undefined && (
-										<span className="inline-flex h-4 shrink-0 items-center gap-1 whitespace-nowrap rounded border border-border/50 bg-background/80 px-1.5 text-[10px] font-medium tabular-nums text-muted-foreground">
-											<Zap className="h-2.5 w-2.5 text-amber-500" />
-											{formatNumber(throughput)} tok/s
-										</span>
-									)
-								}
-							/>
-							<ModelCtaButton
-								modelId={`${providerId}/${model.id}`}
-								output={model.output}
-							/>
-						</motion.div>
-					);
-				})}
-			</div>
-		</TooltipProvider>
+						return (
+							<m.div
+								key={providerId}
+								layout={prefersReducedMotion ? false : "position"}
+								transition={{ type: "spring", duration: 0.45, bounce: 0.15 }}
+								className="flex h-full flex-col gap-3"
+							>
+								<ProviderSection
+									modelId={model.id}
+									providerInfo={providerInfo}
+									providerId={providerId}
+									ProviderIcon={ProviderIcon}
+									mappings={mappings}
+									hasRegions={hasRegions}
+									hasProviderStabilityWarning={hasProviderStabilityWarning}
+									formatPrice={formatDetailPrice}
+									copyToClipboard={copyToClipboard}
+									copiedModel={copiedModel}
+									isImageGen={isImageGen}
+									detailed
+									providerHref={`/providers/${encodeURIComponent(providerId)}`}
+									headerExtra={
+										activeSort === "throughput" &&
+										throughput !== undefined && (
+											<span className="inline-flex h-4 shrink-0 items-center gap-1 whitespace-nowrap rounded border border-border/50 bg-background/80 px-1.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+												<Zap className="h-2.5 w-2.5 text-amber-500" />
+												{formatNumber(throughput)} tok/s
+											</span>
+										)
+									}
+								/>
+								<ModelCtaButton
+									modelId={`${providerId}/${model.id}`}
+									output={model.output}
+								/>
+							</m.div>
+						);
+					})}
+				</div>
+			</TooltipProvider>
+		</LazyMotion>
 	);
 }

@@ -4,6 +4,7 @@ import { app } from "@/app.js";
 
 import { cdb, eq, tables } from "@llmgateway/db";
 import {
+	expandAllProviderRegions,
 	models as modelsList,
 	providers,
 	supportsWebSearch,
@@ -228,7 +229,7 @@ describe("Models API", () => {
 		}
 	});
 
-	test("GET /v1/models exposes max_output per provider mapping and as the safe model-level minimum", async () => {
+	test("GET /v1/models exposes max_output per provider mapping and the largest one at model level", async () => {
 		const res = await app.request("/v1/models?include_deactivated=true");
 		expect(res.status).toBe(200);
 		const json = await res.json();
@@ -243,10 +244,13 @@ describe("Models API", () => {
 		expect(anthropicMapping.max_output).toBe(64000);
 		expect(haiku.max_output).toBe(64000);
 
-		// The model-level value must be the minimum across still-servable
-		// mappings that declare a limit (requests are validated against the
-		// serving mapping's maxOutput, and deactivated mappings can no longer
-		// serve), and omitted entirely when no such mapping declares one.
+		// The model-level value is the most any still-servable mapping can
+		// generate: routing only sends a max_tokens to mappings whose cap covers
+		// it, so the largest cap is servable and the per-provider entries show
+		// which mappings are smaller. A cap never exceeds its mapping's own
+		// window, deactivated mappings no longer count, and the value is omitted
+		// when no servable mapping declares one. The same rule picks the
+		// largest servable window for context_length.
 		const now = new Date();
 		const definitionById = new Map(modelsList.map((m) => [m.id, m]));
 		for (const model of json.data) {
@@ -254,25 +258,39 @@ describe("Models API", () => {
 				model.virtual_model_target ?? model.id,
 			);
 			expect(definition).toBeDefined();
-			const limits = (definition!.providers as ProviderModelMapping[])
-				.filter((p) => !(p.deactivatedAt && now > p.deactivatedAt))
-				.map((p) => p.maxOutput)
-				.filter((limit): limit is number => limit !== undefined);
+			const mappings = expandAllProviderRegions(
+				definition!.providers as ProviderModelMapping[],
+			);
+			const active = mappings.filter(
+				(p) => !(p.deactivatedAt && now > p.deactivatedAt),
+			);
+			const limits = active
+				.filter((p) => p.maxOutput !== undefined)
+				.map((p) => Math.min(p.maxOutput!, p.contextSize ?? Infinity));
+			const windows = (active.length > 0 ? active : mappings)
+				.map((p) => p.contextSize ?? 0)
+				.filter((size) => size > 0);
 
-			expect(model.max_output).toBe(
-				limits.length > 0 ? Math.min(...limits) : undefined,
+			expect(model.max_output, model.id).toBe(
+				limits.length > 0 ? Math.max(...limits) : undefined,
+			);
+			expect(model.context_length, model.id).toBe(
+				windows.length > 0 ? Math.max(...windows) : undefined,
 			);
 		}
 
-		// kimi-k2 has a deactivated mapping declaring 8192; the advertised bound
-		// must come from the mappings that can still serve (131072), not from
-		// limits that no longer apply. deepseek-v3.2 used to pin this case, but
-		// Qianfan serves it with a genuine 32768 output cap, which matches the
-		// deactivated Nebius limit and left the assertion unable to tell the two
-		// apart.
-		const kimi = json.data.find((m: { id: string }) => m.id === "kimi-k2");
-		expect(kimi).toBeDefined();
-		expect(kimi.max_output).toBe(131072);
+		// Most deployments of this model cap output at 393,216 tokens and a few
+		// at 131,072; the model level must advertise the larger cap, not the
+		// smallest one.
+		const flash = json.data.find(
+			(m: { id: string }) => m.id === "deepseek-v4.1-flash-1017",
+		);
+		expect(flash.max_output).toBe(393216);
+		expect(
+			flash.providers.find(
+				(p: { providerId: string }) => p.providerId === "mistral",
+			).max_output,
+		).toBe(131072);
 	});
 
 	test("GET /v1/models exposes reasoning_efforts on provider mappings that define them", async () => {

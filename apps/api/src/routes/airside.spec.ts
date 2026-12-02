@@ -23,6 +23,7 @@ import {
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
+	getReferenceMaxOutput,
 	models as catalogueModels,
 	REASONING_EFFORTS,
 	type ModelDefinition,
@@ -2040,6 +2041,44 @@ describe("airside provider portal", () => {
 			json(cookie, { contextSize: 200_000 }, "PATCH"),
 		);
 		expect(shrunk.status).toBe(400);
+	});
+
+	it("rejects a listing max output above its window or the model's output cap", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const modelName = "deepseek-v4.1-flash";
+		const contextSize = getReferenceContextSize(modelName)!;
+		const reference = getReferenceMaxOutput(modelName)!;
+		expect(reference).toBeLessThan(contextSize);
+
+		for (const [maxOutput, wording] of [
+			[contextSize + 1, "exceeds the"],
+			[contextSize, "generates elsewhere"],
+		] as const) {
+			const rejected = await createModel(cookie, company.id, {
+				modelName,
+				contextSize,
+				maxOutput,
+			});
+			expect(rejected.status).toBe(400);
+			expect(await rejected.text()).toContain(wording);
+		}
+
+		const created = await createModel(cookie, company.id, {
+			modelName,
+			contextSize,
+			maxOutput: reference,
+		});
+		expect(created.status, await created.clone().text()).toBe(201);
+		const { model } = await created.json();
+		const raised = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { maxOutput: contextSize }, "PATCH"),
+		);
+		expect(raised.status).toBe(400);
 	});
 
 	it("warns reviewers about a pending listing far below the reference window", async () => {
@@ -5809,6 +5848,22 @@ describe("airside provider portal", () => {
 		expect(skipped).toContain("qwen-max");
 		expect(imported).not.toContain("qwen-max");
 		expect(imported).toContain("qwen-image-3.0");
+	});
+
+	it("skips catalogue mappings with peak-hour pricing", async () => {
+		await setUserEmail("ops@deepseek.com");
+		const company = await createCompany(cookie, "DeepSeek");
+		await claimProvider(cookie, company.id, "deepseek");
+		await activateClaim("deepseek");
+
+		const res = await app.request(
+			"/airside/models/import",
+			json(cookie, { providerCompanyId: company.id, providerId: "deepseek" }),
+		);
+		expect(res.status).toBe(200);
+		const { imported, skipped } = await res.json();
+		expect(skipped).toContain("deepseek-v4-pro");
+		expect(imported).not.toContain("deepseek-v4-pro");
 	});
 
 	it("round-trips the carrier rate limit scope", async () => {

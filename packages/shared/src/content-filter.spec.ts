@@ -25,6 +25,9 @@ describe("parseContentFilterSettings", () => {
 			moderateEmbeddings: false,
 			blockGroups: null,
 			csamScoreThreshold: 0.01,
+			preserveFlaggedPayloads: true,
+			preserveFlaggedPayloadsEnterprise: false,
+			preserveFlaggedGroups: ["csam", "sexual"],
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
 			DEFAULT_CONTENT_FILTER_SETTINGS,
@@ -56,6 +59,9 @@ describe("parseContentFilterSettings", () => {
 			moderateEmbeddings: false,
 			blockGroups: null,
 			csamScoreThreshold: 0.01,
+			preserveFlaggedPayloads: true,
+			preserveFlaggedPayloadsEnterprise: false,
+			preserveFlaggedGroups: ["csam", "sexual"],
 		});
 	});
 

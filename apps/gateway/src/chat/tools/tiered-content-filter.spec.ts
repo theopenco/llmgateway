@@ -113,7 +113,38 @@ describe("resolveTieredContentFilterPlan", () => {
 			moderateImages: true,
 			blockGroups: null,
 			csamScoreThreshold: 0.01,
+			preserveFlaggedPayloads: true,
+			preserveFlaggedGroups: ["csam", "sexual"],
 		});
+	});
+
+	test("preserves flagged payloads for enterprise orgs only when that is on too", async () => {
+		const enterprise = org({ plan: "enterprise" });
+		expect(
+			await resolveTieredContentFilterPlan(enterprise, "openai", {
+				...enabledSettings,
+				enforceEnterprise: true,
+			}),
+		).toMatchObject({ preserveFlaggedPayloads: false });
+		expect(
+			await resolveTieredContentFilterPlan(enterprise, "openai", {
+				...enabledSettings,
+				preserveFlaggedPayloadsEnterprise: true,
+			}),
+		).toMatchObject({ preserveFlaggedPayloads: true });
+		expect(
+			await resolveTieredContentFilterPlan(enterprise, "openai", {
+				...enabledSettings,
+				preserveFlaggedPayloads: false,
+				preserveFlaggedPayloadsEnterprise: true,
+			}),
+		).toMatchObject({ preserveFlaggedPayloads: false });
+		expect(
+			await resolveTieredContentFilterPlan(org(), "openai", {
+				...enabledSettings,
+				preserveFlaggedPayloads: false,
+			}),
+		).toMatchObject({ preserveFlaggedPayloads: false });
 	});
 
 	test("enforces when enabled globally, except for enterprise and log-only orgs", async () => {
@@ -300,6 +331,34 @@ describe("evaluateTieredContentFilter", () => {
 		delete process.env.LLM_CONTENT_FILTER_TIER_LENIENT_SCORE_THRESHOLD;
 	});
 
+	test("records which input matched, overall and per category", () => {
+		const evaluation = evaluateTieredContentFilter(
+			[
+				{
+					flagged: false,
+					category_scores: { sexual: 0.95, "sexual/minors": 0.001 },
+				},
+				{
+					flagged: false,
+					category_scores: { sexual: 0.2, "sexual/minors": 0.1 },
+					input_type: "image",
+				},
+				{
+					flagged: false,
+					category_scores: { violence: 0.1 },
+					input_type: "image",
+				},
+			],
+			"lenient",
+			0.01,
+		);
+		expect(evaluation.matchedInputTypes).toEqual(["text", "image"]);
+		expect(evaluation.categoryInputTypes).toEqual({
+			sexual: ["text"],
+			"sexual/minors": ["image"],
+		});
+	});
+
 	test("strict flags on the moderation flag alone", () => {
 		expect(
 			evaluateTieredContentFilter(
@@ -312,6 +371,8 @@ describe("evaluateTieredContentFilter", () => {
 			matchedCategories: [],
 			matchedGroups: [],
 			categoryScores: { violence: 0.2 },
+			matchedInputTypes: ["text"],
+			categoryInputTypes: {},
 		});
 	});
 
@@ -326,6 +387,8 @@ describe("evaluateTieredContentFilter", () => {
 			matchedCategories: ["violence", "harassment"],
 			matchedGroups: [],
 			categoryScores: { violence: 0.6, hate: 0.1, harassment: 0.55 },
+			matchedInputTypes: ["text"],
+			categoryInputTypes: { violence: ["text"], harassment: ["text"] },
 		});
 		expect(evaluateTieredContentFilter(results, "lenient")).toMatchObject({
 			violation: false,
@@ -471,6 +534,8 @@ describe("buildGatewayContentFilterEvaluation", () => {
 		moderateImages: true,
 		blockGroups: null,
 		csamScoreThreshold: 0.01,
+		preserveFlaggedPayloads: true,
+		preserveFlaggedGroups: ["csam" as const, "sexual" as const],
 	};
 	const violation = {
 		violation: true,

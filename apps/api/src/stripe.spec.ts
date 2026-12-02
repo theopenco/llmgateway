@@ -2,6 +2,7 @@ import { Decimal } from "decimal.js";
 import Stripe from "stripe";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, pool, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getDevPlanCreditsLimit } from "@llmgateway/shared";
@@ -2031,6 +2032,65 @@ describe("handlePaymentIntentFailed — subscription invoice vs credit top-up", 
 		expect(txns[0].type).toBe("credit_topup");
 		expect(txns[0].status).toBe("failed");
 		expect(txns[0].creditAmount).toBe("50");
+	});
+
+	test("skips dunning for a DevPass off-session attempt that goes on-session next", async () => {
+		await seedDevPlanOrg({ kind: "devpass" });
+
+		await handlePaymentIntentFailed(
+			makeFailedPaymentIntentEvent({
+				amount: 2625,
+				metadata: {
+					organizationId: ORG_ID,
+					baseAmount: "25",
+					chargeMode: "devpass_off_session",
+				},
+				error: {
+					message: "This payment requires authentication.",
+					code: "authentication_required",
+				},
+			}),
+		);
+
+		const txns = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txns).toHaveLength(0);
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(org?.paymentFailureCount).toBe(0);
+		expect(sendEmailMock).not.toHaveBeenCalled();
+	});
+
+	test("frees the gate of a DevPass top-up whose bank challenge failed", async () => {
+		await seedDevPlanOrg({ kind: "devpass" });
+		const marker = `topup_velocity:devpass_gate:${ORG_ID}:attempt-failed-3ds`;
+		await redisClient.set(marker, "1", "EX", 600);
+
+		await handlePaymentIntentFailed(
+			makeFailedPaymentIntentEvent({
+				amount: 2663,
+				metadata: {
+					organizationId: ORG_ID,
+					baseAmount: "25",
+					purchaseId: "attempt-failed-3ds",
+					chargeMode: "devpass_on_session",
+				},
+				error: {
+					message: "The bank could not authenticate the payment.",
+					code: "payment_intent_authentication_failure",
+				},
+			}),
+		);
+
+		expect(await redisClient.exists(marker)).toBe(0);
+		// A real failed payment: still recorded for the member and the admins.
+		const txns = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txns).toHaveLength(1);
+		expect(txns[0].status).toBe("failed");
 	});
 });
 

@@ -10523,6 +10523,41 @@ describe("prepareRequestBody - cache-only web search", () => {
 		},
 	);
 
+	test("openai asks for every source a live search read", async () => {
+		const requestBody = await prepare("openai", "gpt-5", undefined, {
+			type: "web_search",
+		});
+
+		expect(requestBody.include).toContain("web_search_call.action.sources");
+	});
+
+	test("azure keeps the default include", async () => {
+		const requestBody = await prepare("azure", "gpt-5", undefined, {
+			type: "web_search",
+		});
+
+		expect(requestBody.include ?? []).not.toContain(
+			"web_search_call.action.sources",
+		);
+	});
+
+	test("zai asks for its search results", async () => {
+		const requestBody = await prepare("zai", "glm-5", undefined, {
+			type: "web_search",
+		});
+
+		expect(requestBody.tools).toEqual([
+			{
+				type: "web_search",
+				web_search: {
+					enable: true,
+					search_engine: "search-prime",
+					search_result: true,
+				},
+			},
+		]);
+	});
+
 	test("live search is unchanged on a provider without cache-only mode", async () => {
 		const requestBody = await prepare(
 			"anthropic",
