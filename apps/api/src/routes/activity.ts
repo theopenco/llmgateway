@@ -57,7 +57,7 @@ import {
 	apiKeyHourlyModelStats,
 } from "@llmgateway/db";
 import { deriveStabilityMetrics } from "@llmgateway/shared";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import type { ServerTypes } from "@/vars.js";
 import type { AnyColumn } from "@llmgateway/db";
@@ -1426,14 +1426,10 @@ activity.openapi(getPromptCacheActivity, async (c) => {
 	if (!project?.organization) {
 		throw new HTTPException(404, { message: "Project not found" });
 	}
-	if (
-		!hasOrganizationEnterpriseAccess(
-			project.organization.id,
-			project.organization.plan,
-		)
-	) {
+	if (!hasOrganizationEnterpriseFeature(project.organization, "analytics")) {
 		throw new HTTPException(403, {
-			message: "Prompt cache analytics require an enterprise plan",
+			message:
+				"Prompt cache analytics are not included in your enterprise plan",
 		});
 	}
 	if (groupBy === "user") {

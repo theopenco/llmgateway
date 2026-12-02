@@ -847,6 +847,7 @@ describe("worker", () => {
 			"gating-free-retain",
 			"gating-free-metadata",
 			"gating-enterprise-retain",
+			"gating-enterprise-no-feature",
 			"gating-pro-retain",
 		];
 
@@ -871,6 +872,15 @@ describe("worker", () => {
 					name: "Gating Enterprise Retain",
 					billingEmail: "gating-enterprise@example.com",
 					plan: "enterprise",
+					enterpriseFeatures: ["data_retention"],
+					retentionLevel: "retain",
+				},
+				{
+					id: "gating-enterprise-no-feature",
+					name: "Gating Enterprise Without Retention",
+					billingEmail: "gating-enterprise-no-feature@example.com",
+					plan: "enterprise",
+					enterpriseFeatures: ["sso"],
 					retentionLevel: "retain",
 				},
 				{
@@ -917,11 +927,12 @@ describe("worker", () => {
 				"gating-free-retain": "retain",
 				"gating-free-metadata": "none",
 				"gating-enterprise-retain": "retain",
+				"gating-enterprise-no-feature": "retain",
 				"gating-pro-retain": "retain",
 			});
 		});
 
-		test("switches every non-Enterprise organization to Metadata Only after the cutoff", async () => {
+		test("switches organizations without the retention feature to Metadata Only after the cutoff", async () => {
 			process.env.HOSTED = "true";
 			await seedGatingOrgs();
 
@@ -929,11 +940,12 @@ describe("worker", () => {
 				new Date("2026-11-08T00:00:00Z"),
 			);
 
-			expect(switched).toBe(2);
+			expect(switched).toBe(3);
 			expect(await retentionByOrg()).toEqual({
 				"gating-free-retain": "none",
 				"gating-free-metadata": "none",
 				"gating-enterprise-retain": "retain",
+				"gating-enterprise-no-feature": "none",
 				"gating-pro-retain": "none",
 			});
 
@@ -955,6 +967,7 @@ describe("worker", () => {
 				"gating-free-retain": "retain",
 				"gating-free-metadata": "none",
 				"gating-enterprise-retain": "retain",
+				"gating-enterprise-no-feature": "retain",
 				"gating-pro-retain": "retain",
 			});
 		});

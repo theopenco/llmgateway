@@ -210,6 +210,10 @@ import {
 	renderFooterText,
 	signUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
+import {
+	ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+} from "@llmgateway/shared/enterprise-features";
 
 import type { ServerTypes } from "@/vars.js";
 import type { SystemBanner } from "@llmgateway/shared";
@@ -564,6 +568,8 @@ const organizationSchema = z.object({
 	apiKeyLimit: z.number().int().nullable().optional(),
 	// Manual project-limit override; null = use the plan default.
 	projectLimit: z.number().int().nullable().optional(),
+	// Enterprise features granted on the hosted service; null = none.
+	enterpriseFeatures: z.array(z.string()).nullable().optional(),
 	credits: z.string(),
 	totalCreditsAllTime: z.string().optional(),
 	// All-time DevPass + Chat Plan subscription payments, net of refunds.
@@ -3567,6 +3573,7 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -3679,6 +3686,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -9848,6 +9856,10 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: planTermDateSchema,
 						trialEndDate: planTermDateSchema,
+						// Enterprise features granted on the hosted service. Omitted leaves
+						// them unchanged; promoting to enterprise without a list grants every
+						// current feature.
+						enterpriseFeatures: z.array(z.enum(ENTERPRISE_FEATURES)).optional(),
 					}),
 				},
 			},
@@ -9872,6 +9884,7 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: z.string().nullable(),
 						trialEndDate: z.string().nullable(),
+						enterpriseFeatures: z.array(z.string()).nullable(),
 					}),
 				},
 			},
@@ -9907,6 +9920,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate,
 		trialEndDate,
+		enterpriseFeatures,
 	} = c.req.valid("json");
 
 	const org = await db.query.organization.findFirst({
@@ -9959,6 +9973,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		});
 	}
 
+	let nextEnterpriseFeatures: string[] | undefined;
 	// Locks the row and returns it as this save found it, so the audit diff stays
 	// exact when two admins save the same organization at once.
 	const updateOrganization = async (
@@ -9969,6 +9984,14 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 			.from(tables.organization)
 			.where(eq(tables.organization.id, orgId))
 			.for("update");
+		// Promotion without a list grants every current feature; decided on the
+		// locked row so a concurrent promotion's list is kept.
+		nextEnterpriseFeatures =
+			enterpriseFeatures !== undefined
+				? normalizeEnterpriseFeatures(enterpriseFeatures)
+				: plan === "enterprise" && (locked ?? org).plan !== "enterprise"
+					? [...ENTERPRISE_FEATURES]
+					: undefined;
 		await tx
 			.update(tables.organization)
 			.set({
@@ -9986,6 +10009,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				isTrialActive,
 				trialStartDate: trialStartsAt,
 				trialEndDate: trialEndsAt,
+				enterpriseFeatures: nextEnterpriseFeatures,
 			})
 			.where(eq(tables.organization.id, orgId));
 		return locked ?? org;
@@ -10003,6 +10027,8 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		}
 		throw error;
 	}
+	// The gateway caches the org row; drop it so plan and feature changes apply.
+	await invalidateOrganizationsCache([orgId]);
 
 	// Only fields that actually changed; omitted (undefined) fields are untouched.
 	const changes: Record<string, { old: unknown; new: unknown }> = {};
@@ -10053,6 +10079,16 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		toIso(previous.trialEndDate),
 		toIso(trialEndsAt),
 	);
+	if (
+		nextEnterpriseFeatures !== undefined &&
+		JSON.stringify(previous.enterpriseFeatures) !==
+			JSON.stringify(nextEnterpriseFeatures)
+	) {
+		changes.enterpriseFeatures = {
+			old: previous.enterpriseFeatures,
+			new: nextEnterpriseFeatures,
+		};
+	}
 
 	await logAuditEvent({
 		organizationId: orgId,
@@ -10084,6 +10120,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate: trialStartsAt?.toISOString() ?? null,
 		trialEndDate: trialEndsAt?.toISOString() ?? null,
+		enterpriseFeatures: nextEnterpriseFeatures ?? previous.enterpriseFeatures,
 	});
 });
 

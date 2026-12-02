@@ -19,6 +19,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
@@ -77,7 +78,7 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 	// The per-member breakdown exposes every member's spend, so it carries the
 	// same entitlement as the organization-wide member analytics. This only hides
 	// the option — the API enforces it independently.
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 	const { data: teamData } = useTeamMembers(orgId, undefined, {
 		enabled: isEnterprise,
 	});

@@ -1,7 +1,10 @@
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import {
+	hasOrganizationEnterpriseFeature,
+	type EnterpriseFeatureOrganization,
+} from "@llmgateway/shared/enterprise-license";
 
 import type { ProviderCompliancePolicy } from "@llmgateway/models";
 
@@ -34,15 +37,16 @@ export const providerCompliancePolicySchema = z.object({
 
 export function assertEnterpriseForCompliancePolicy(
 	policy: ProviderCompliancePolicy | null | undefined,
-	organization: { id: string; plan: string | null } | null,
+	organization: EnterpriseFeatureOrganization | null,
 ): void {
 	if (
 		policy !== null &&
 		policy !== undefined &&
-		!hasOrganizationEnterpriseAccess(organization?.id, organization?.plan)
+		!hasOrganizationEnterpriseFeature(organization, "compliance")
 	) {
 		throw new HTTPException(403, {
-			message: "Provider compliance policies require an enterprise plan",
+			message:
+				"Provider compliance policies are not included in your enterprise plan",
 		});
 	}
 }

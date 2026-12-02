@@ -403,6 +403,7 @@ export default async function OrganizationPage({
 									isTrialActive={org.isTrialActive ?? false}
 									trialStartDate={org.trialStartDate ?? null}
 									trialEndDate={org.trialEndDate ?? null}
+									enterpriseFeatures={org.enterpriseFeatures ?? null}
 									primaryTrigger
 								/>
 							) : null}

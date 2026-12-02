@@ -55,6 +55,11 @@
 			"import": "./dist/enterprise-license.js",
 			"default": "./dist/enterprise-license.js"
 		},
+		"./enterprise-features": {
+			"types": "./dist/enterprise-features.d.ts",
+			"import": "./dist/enterprise-features.js",
+			"default": "./dist/enterprise-features.js"
+		},
 		"./deactivation": {
 			"types": "./dist/deactivation.d.ts",
 			"import": "./dist/deactivation.js",

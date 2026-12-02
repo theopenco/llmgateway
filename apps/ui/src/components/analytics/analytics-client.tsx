@@ -40,6 +40,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageModeToDaily } from "@/lib/usage-mode";
 
@@ -90,7 +91,7 @@ export function AnalyticsClient({ projectId }: AnalyticsClientProps) {
 		shouldApplyDefaults,
 	} = useZonedRangeDefaults();
 	const { user } = useUser();
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 
 	// The per-member breakdown exposes every member's spend, so it carries the
 	// same entitlement as the API gate: enterprise, and an org owner/admin. This
