@@ -1427,7 +1427,7 @@ export const googleModels = [
 			{
 				providerId: "google-ai-studio",
 				externalId: "gemini-4-argon",
-				deprecatedAt: new Date("2026-12-15T08:00:00Z"),
+				deprecatedAt: new Date("2026-12-01"),
 				deactivatedAt: new Date("2026-12-15T08:00:00Z"),
 				serviceTiers: ["flex", "priority"],
 				inputPrice: "4e-6",
