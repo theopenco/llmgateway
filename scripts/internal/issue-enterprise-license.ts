@@ -23,7 +23,7 @@ interface Arguments {
 	notBefore?: Date;
 	keyId: string;
 	privateKeyFile: string;
-	postQuantumPrivateKeyFile?: string;
+	postQuantumPrivateKeyFile: string;
 	features: EnterpriseFeature[];
 }
 
@@ -86,10 +86,6 @@ function parseArguments(args: string[]): Arguments {
 		throw new Error("--kind must be enterprise or white-label");
 	}
 	const organizationId = optionalValue(args, "--organization-id");
-	const postQuantumPrivateKeyFile = optionalValue(
-		args,
-		"--pq-private-key-file",
-	);
 	if (rawKind === "enterprise" && !organizationId) {
 		throw new Error("--organization-id is required for enterprise licenses");
 	}
@@ -102,12 +98,10 @@ function parseArguments(args: string[]): Arguments {
 		...(organizationId ? { organizationId } : {}),
 		maxSeats,
 		expiresAt: parseDate(requiredValue(args, "--expires-at"), "--expires-at"),
-		...(notBefore
-			? { notBefore: parseDate(notBefore, "--not-before") }
-			: {}),
+		...(notBefore ? { notBefore: parseDate(notBefore, "--not-before") } : {}),
 		keyId: optionalValue(args, "--key-id") ?? ENTERPRISE_LICENSE_DEFAULT_KEY_ID,
 		privateKeyFile: requiredValue(args, "--private-key-file"),
-		...(postQuantumPrivateKeyFile ? { postQuantumPrivateKeyFile } : {}),
+		postQuantumPrivateKeyFile: requiredValue(args, "--pq-private-key-file"),
 		features: parseFeatures(optionalValue(args, "--features")),
 	};
 }
@@ -123,14 +117,15 @@ function main(): void {
 	const notBefore = args.notBefore
 		? Math.floor(args.notBefore.getTime() / 1000)
 		: undefined;
-	if (expiresAt <= issuedAt || (notBefore !== undefined && notBefore > expiresAt)) {
+	if (
+		expiresAt <= issuedAt ||
+		(notBefore !== undefined && notBefore > expiresAt)
+	) {
 		throw new Error("The license validity window is invalid");
 	}
 
 	const encodedHeader = encodeJson({
-		alg: args.postQuantumPrivateKeyFile
-			? ENTERPRISE_LICENSE_HYBRID_ALGORITHM
-			: "EdDSA",
+		alg: ENTERPRISE_LICENSE_HYBRID_ALGORITHM,
 		typ: "JWT",
 		kid: args.keyId,
 	});
@@ -157,22 +152,22 @@ function main(): void {
 	if (privateKey.asymmetricKeyType !== "ed25519") {
 		throw new Error("--private-key-file must hold an Ed25519 private key");
 	}
-	const signatures = [sign(null, Buffer.from(signingInput), privateKey)];
-	if (args.postQuantumPrivateKeyFile) {
-		const postQuantumKey = createPrivateKey(
-			readFileSync(args.postQuantumPrivateKeyFile),
-		);
-		if (postQuantumKey.asymmetricKeyType !== "ml-dsa-65") {
-			throw new Error(
-				"--pq-private-key-file must hold an ML-DSA-65 private key",
-			);
-		}
-		signatures.push(sign(null, Buffer.from(signingInput), postQuantumKey));
+	const postQuantumKey = createPrivateKey(
+		readFileSync(args.postQuantumPrivateKeyFile),
+	);
+	if (postQuantumKey.asymmetricKeyType !== "ml-dsa-65") {
+		throw new Error("--pq-private-key-file must hold an ML-DSA-65 private key");
 	}
-	const token = `${signingInput}.${Buffer.concat(signatures).toString("base64url")}`;
+	// Every new licence is hybrid: an Ed25519-only one would stop verifying
+	// when its key ID retires.
+	const signature = Buffer.concat([
+		sign(null, Buffer.from(signingInput), privateKey),
+		sign(null, Buffer.from(signingInput), postQuantumKey),
+	]);
+	const token = `${signingInput}.${signature.toString("base64url")}`;
 	if (!verifyEnterpriseLicense(token)) {
 		throw new Error(
-			`The license does not verify against key ID ${args.keyId}: check the key files, and pass --pq-private-key-file for a hybrid key ID`,
+			`The license does not verify against key ID ${args.keyId}: check both key files and that the key ID is a hybrid one`,
 		);
 	}
 	process.stdout.write(`${token}\n`);
