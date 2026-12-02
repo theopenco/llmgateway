@@ -2810,10 +2810,14 @@ chat.openapi(completions, async (c) => {
 	// A request that may be served at zero cost (a custom provider, or a catalog
 	// model priced at zero everywhere) defers the per-member budget and per-key
 	// usage limits until routing has picked the mapping. Every other request is
-	// refused here, before routing spends classifier or moderation calls on it.
-	// User-level limits take priority over the key's own.
+	// refused here, before routing spends classifier or moderation calls on it:
+	// that includes dynamic routes (billable classifiers) and web search (a
+	// gateway search is billed on top of the route). User-level limits take
+	// priority over the key's own.
 	const spendLimitsDeferred =
-		requestedProvider === "custom" || isZeroCostModel(modelInfo);
+		!webSearchTool &&
+		!parseResult.dynamicRouteName &&
+		(requestedProvider === "custom" || isZeroCostModel(modelInfo));
 	if (spendLimitsDeferred) {
 		assertApiKeyNotExpired(apiKey);
 	} else {
