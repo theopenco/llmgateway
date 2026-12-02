@@ -170,6 +170,26 @@ export function deriveConversationCacheKey(
 }
 
 /**
+ * The upstream `prompt_cache_key`: the caller's key, then the caller's session
+ * id (both hashed), then — only when `conversation` is given, for providers
+ * that route cache lookups by the key — one derived from the conversation
+ * prefix.
+ */
+function resolveUpstreamPromptCacheKey(
+	promptCacheKey: string | undefined,
+	sessionId: string | undefined,
+	conversation?: BaseMessage[],
+): string | undefined {
+	if (promptCacheKey !== undefined) {
+		return hashPromptCacheKey(promptCacheKey);
+	}
+	if (sessionId !== undefined) {
+		return hashSessionCacheKey(sessionId);
+	}
+	return conversation ? deriveConversationCacheKey(conversation) : undefined;
+}
+
+/**
  * Translate a Chat Completions `tool_choice` into the Responses API shape. A
  * named function choice nests the name under `function` in Chat Completions
  * but is flat (`{type:"function",name}`) in the Responses API, and upstreams
@@ -3319,16 +3339,13 @@ export async function prepareRequestBody(
 						usedProvider === "meta" ||
 						usedProvider === "meta-contributor")
 				) {
-					const upstreamCacheKey =
-						(prompt_cache_key !== undefined
-							? hashPromptCacheKey(prompt_cache_key)
-							: undefined) ??
-						(session_id !== undefined
-							? hashSessionCacheKey(session_id)
-							: undefined) ??
-						(usedProvider === "meta" || usedProvider === "meta-contributor"
-							? deriveConversationCacheKey(processedMessages)
-							: undefined);
+					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+						prompt_cache_key,
+						session_id,
+						usedProvider === "meta" || usedProvider === "meta-contributor"
+							? processedMessages
+							: undefined,
+					);
 					if (upstreamCacheKey !== undefined) {
 						responsesBody.prompt_cache_key = upstreamCacheKey;
 					}
@@ -3533,13 +3550,10 @@ export async function prepareRequestBody(
 				}
 
 				if (usedProvider === "openai" && allowProviderCacheWrites) {
-					const upstreamCacheKey =
-						(prompt_cache_key !== undefined
-							? hashPromptCacheKey(prompt_cache_key)
-							: undefined) ??
-						(session_id !== undefined
-							? hashSessionCacheKey(session_id)
-							: undefined);
+					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+						prompt_cache_key,
+						session_id,
+					);
 					if (upstreamCacheKey !== undefined) {
 						requestBody.prompt_cache_key = upstreamCacheKey;
 					}
@@ -5370,6 +5384,19 @@ export async function prepareRequestBody(
 
 			if (usedExternalId.startsWith(`${usedProvider}/`)) {
 				requestBody.model = usedExternalId.substring(usedProvider.length + 1);
+			}
+
+			// Together routes requests sharing a `prompt_cache_key` to the same
+			// cluster, so later turns of a conversation reuse its prompt cache.
+			if (usedProvider === "together-ai" && allowProviderCacheWrites) {
+				const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+					prompt_cache_key,
+					session_id,
+					processedMessages,
+				);
+				if (upstreamCacheKey !== undefined) {
+					requestBody.prompt_cache_key = upstreamCacheKey;
+				}
 			}
 
 			// Together rejects assistant tool_call messages whose content is null
