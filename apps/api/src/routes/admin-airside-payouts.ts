@@ -26,6 +26,7 @@ import {
 import {
 	AIRSIDE_PAYOUT_SETTLE_MS,
 	AIRSIDE_PAYOUT_STATUSES,
+	AIRSIDE_STATEMENT_BILLING_MODES,
 	type AirsidePayoutStatus,
 } from "@llmgateway/shared/airside-billing";
 
@@ -34,7 +35,7 @@ import type { ServerTypes } from "@/vars.js";
 const SETTLE_HOURS = AIRSIDE_PAYOUT_SETTLE_MS / (60 * 60 * 1000);
 
 /**
- * Payout statements of payout-mode Airside carriers. The worker opens and
+ * Monthly statements of postpaid and payout Airside carriers. The worker opens and
  * refreshes drafts; admins adjust and approve them, wire the payout outside
  * the platform, and mark it paid here for tracking.
  */
@@ -147,7 +148,7 @@ const listPayouts = createRoute({
 				"application/json": {
 					schema: z.object({
 						statements: z.array(adminPayoutStatementSchema),
-						// Payout-mode carriers, for the backfill picker.
+						// Postpaid and payout carriers, for the backfill picker.
 						carriers: z.array(
 							z.object({
 								providerId: z.string(),
@@ -163,11 +164,11 @@ const listPayouts = createRoute({
 	},
 });
 
-/** Payout-mode claims of `providerId` (all when omitted), active first. */
+/** Statement-mode claims of `providerId` (all when omitted), active first. */
 async function payoutClaims(providerId?: string) {
 	const claims = await db.query.providerClaim.findMany({
 		where: {
-			billingMode: { eq: "payout" },
+			billingMode: { in: [...AIRSIDE_STATEMENT_BILLING_MODES] },
 			status: { in: ["active", "revoked"] },
 			...(providerId ? { providerId: { eq: providerId } } : {}),
 		},
@@ -262,7 +263,7 @@ adminAirsidePayouts.openapi(backfillPayout, async (c) => {
 	);
 	if (!claim) {
 		throw new HTTPException(400, {
-			message: `${providerId} had no live payout-mode claim in ${month}.`,
+			message: `${providerId} had no live postpaid or payout claim in ${month}.`,
 		});
 	}
 	const totals = await sumAirsideCarrierTraffic(
