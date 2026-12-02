@@ -6,10 +6,13 @@ import {
 	sumAirsideCarrierTraffic,
 	tables,
 } from "@llmgateway/db";
-import { previousUtcMonth } from "@llmgateway/shared/airside-billing";
+import {
+	AIRSIDE_STATEMENT_BILLING_MODES,
+	previousUtcMonth,
+} from "@llmgateway/shared/airside-billing";
 
 /**
- * Opens last month's statement for every payout-mode carrier, then refreshes
+ * Opens last month's statement for every postpaid or payout carrier, then refreshes
  * each draft from the daily rollups so late-aggregated traffic lands before an
  * admin approves it. Approved and paid statements are never recomputed.
  * Earlier months are opened by an admin backfill. Returns the number of
@@ -21,7 +24,7 @@ export async function refreshAirsidePayoutStatements(
 	const { start, end } = previousUtcMonth(now);
 	const claims = await db.query.providerClaim.findMany({
 		where: {
-			billingMode: { eq: "payout" },
+			billingMode: { in: [...AIRSIDE_STATEMENT_BILLING_MODES] },
 			status: { in: ["active", "revoked"] },
 		},
 		columns: {

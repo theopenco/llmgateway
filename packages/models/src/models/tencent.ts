@@ -53,6 +53,11 @@ export const tencentModels = [
 			{
 				providerId: "tencent",
 				externalId: "hy3",
+				// TokenHub decommissions hy3 at Beijing 2026-12-30 00:00 and
+				// auto-switches eligible postpaid accounts to hy4-flash (billed as
+				// the new model). Deactivate at the switch so requests error
+				// instead of silently routing to a different model.
+				deactivatedAt: new Date("2026-12-29T16:00:00Z"),
 				inputPrice: "0.132e-6",
 				cachedInputPrice: "0.033e-6",
 				outputPrice: "0.528e-6",
