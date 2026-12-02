@@ -3828,6 +3828,8 @@ export const chatSupportConversation = snakeCase.table(
 			.defaultNow()
 			.$onUpdate(() => new Date()),
 		clientId: text(),
+		// Owner. Conversations are resolved by clientId only within this user.
+		userId: text().references(() => user.id, { onDelete: "set null" }),
 		name: text(),
 		email: text(),
 		ipAddress: text(),

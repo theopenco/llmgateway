@@ -286,6 +286,7 @@ export const OPEN_SOURCE_MODEL_IDS: ReadonlySet<string> = new Set([
 	"qwen2-5-vl-32b-instruct",
 	"qwen3.5-9b",
 	"qwen3.6-35b-a3b",
+	"ergo-1.0",
 ]);
 
 // Proprietary models whose family is otherwise open-source (e.g. Meta's

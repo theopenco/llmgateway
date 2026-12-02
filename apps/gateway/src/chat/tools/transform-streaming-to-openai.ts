@@ -21,6 +21,7 @@ import {
 } from "./extract-token-usage.js";
 import { mapFinishReasonToOpenai } from "./map-finish-reason-to-openai.js";
 import { normalizeMistralContent } from "./mistral-content.js";
+import { toOpenAiAnnotations } from "./openai-annotations.js";
 import { buildEncryptedReasoningDetail } from "./reasoning-details.js";
 import { transformOpenaiStreaming } from "./transform-openai-streaming.js";
 
@@ -1981,6 +1982,13 @@ export function transformStreamingToOpenai(
 	// must consistently expose the gateway's canonical provider/model mapping.
 	if (transformedData && typeof transformedData === "object") {
 		transformedData.model = usedModel;
+		for (const choice of transformedData.choices ?? []) {
+			if (choice?.delta?.annotations?.length) {
+				choice.delta.annotations = toOpenAiAnnotations(
+					choice.delta.annotations,
+				);
+			}
+		}
 	}
 
 	return transformedData;

@@ -1996,29 +1996,34 @@ async function claimCreditTopUpPaymentIntent(
 	return Boolean(existing);
 }
 
+interface GrantedBonus {
+	bonusAmount: number;
+	bonusType: BonusType | null;
+}
+
+const NO_BONUS: GrantedBonus = { bonusAmount: 0, bonusType: null };
+
 async function recordCreditTopUp({
 	organizationId,
-	finalCreditAmount,
-	bonusAmount,
+	bonus,
 	creditAmount,
 	totalAmountInDollars,
 	currency,
 	stripePaymentIntentId,
-	description,
+	describe,
 	organization,
 	source,
-	bonusType,
 	purchaserUserId,
 	pendingTransaction,
 }: {
 	organizationId: string;
-	finalCreditAmount: number;
-	bonusAmount: number;
+	/** Bonus computed before the transaction; re-checked inside it. */
+	bonus: GrantedBonus;
 	creditAmount: number;
 	totalAmountInDollars: number;
 	currency: string;
 	stripePaymentIntentId: string | null;
-	description: string;
+	describe: (bonus: GrantedBonus) => string;
 	organization: {
 		name: string;
 		billingEmail: string | null;
@@ -2028,18 +2033,44 @@ async function recordCreditTopUp({
 		billingNotes: string | null;
 	};
 	source: string;
-	bonusType?: BonusType | null;
 	purchaserUserId?: string | null;
-	pendingTransaction?: { id: string; description: string };
-}): Promise<boolean> {
+	pendingTransaction?: {
+		id: string;
+		describe: (bonus: GrantedBonus) => string;
+	};
+}): Promise<GrantedBonus | null> {
 	// Credit and record the purchase atomically, serialized per payment intent,
 	// so overlapping or retried deliveries of one event credit it only once.
-	const completedTransaction = await db.transaction(async (tx) => {
+	const result = await db.transaction(async (tx) => {
 		if (stripePaymentIntentId) {
 			if (await claimCreditTopUpPaymentIntent(tx, stripePaymentIntentId)) {
 				return null;
 			}
 		}
+
+		// First-purchase and referral bonuses apply once per organization.
+		// Serialize top-ups of the organization and re-check under the lock, so
+		// concurrent deliveries of different payment intents cannot each grant it.
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${`credit-topup-org:${organizationId}`}))`,
+		);
+		let granted = bonus;
+		if (granted.bonusAmount > 0) {
+			const priorPurchase = await tx.query.transaction.findFirst({
+				where: {
+					organizationId: { eq: organizationId },
+					type: { eq: "credit_topup" },
+					status: { eq: "completed" },
+				},
+			});
+			if (priorPurchase) {
+				granted = NO_BONUS;
+			}
+		}
+		const finalCreditAmount = new Decimal(creditAmount)
+			.plus(granted.bonusAmount)
+			.toNumber();
+		const description = describe(granted);
 
 		await tx
 			.update(tables.organization)
@@ -2071,7 +2102,7 @@ async function recordCreditTopUp({
 				.set({
 					status: "completed",
 					stripePaymentIntentId,
-					description: pendingTransaction.description,
+					description: pendingTransaction.describe(granted),
 					creditAmount: finalCreditAmount.toString(),
 					amount: totalAmountInDollars.toString(),
 				})
@@ -2083,7 +2114,7 @@ async function recordCreditTopUp({
 				)
 				.returning();
 			if (updated) {
-				return updated;
+				return { row: updated, granted };
 			}
 			logger.warn(
 				`Could not find pending transaction ${pendingTransaction.id} for organization ${organizationId}, creating new record`,
@@ -2103,15 +2134,17 @@ async function recordCreditTopUp({
 				description,
 			})
 			.returning();
-		return row;
+		return { row, granted };
 	});
 
-	if (!completedTransaction) {
+	if (!result) {
 		logger.info(
 			`Skipping duplicate credit top-up for payment intent ${stripePaymentIntentId}`,
 		);
-		return false;
+		return null;
 	}
+	const { row: completedTransaction, granted } = result;
+	const { bonusAmount, bonusType } = granted;
 
 	// The completed transaction row now covers this amount in the velocity
 	// window's DB sum, so the initiation-time Redis reservation would count it
@@ -2211,7 +2244,7 @@ async function recordCreditTopUp({
 			organization: organizationId,
 		},
 	});
-	return true;
+	return granted;
 }
 
 export async function handleAirsideListingCheckout(
@@ -2412,30 +2445,26 @@ async function handleCreditTopUpCheckout(session: Stripe.Checkout.Session) {
 			})
 		: null;
 
-	const { finalCreditAmount, bonusAmount, bonusType } =
+	const { bonusAmount: candidateBonus, bonusType: candidateBonusType } =
 		await applyFirstTimeBonus({
 			organizationId,
 			creditAmount,
 			isEmailVerified: resolvedUser?.emailVerified ?? false,
 		});
 
-	const bonusLabel = getBonusLabel(bonusType);
-
 	const recorded = await recordCreditTopUp({
 		organizationId,
-		finalCreditAmount,
-		bonusAmount,
+		bonus: { bonusAmount: candidateBonus, bonusType: candidateBonusType },
 		creditAmount,
 		totalAmountInDollars,
 		currency: (session.currency ?? "USD").toUpperCase(),
 		stripePaymentIntentId,
-		description:
+		describe: ({ bonusAmount, bonusType }) =>
 			bonusAmount > 0
-				? `Credit top-up via Stripe Checkout (+$${bonusAmount.toFixed(2)} ${bonusLabel})`
+				? `Credit top-up via Stripe Checkout (+$${bonusAmount.toFixed(2)} ${getBonusLabel(bonusType)})`
 				: "Credit top-up via Stripe Checkout",
 		organization,
 		source: "stripe_checkout",
-		bonusType,
 		purchaserUserId: resolvedUser?.id ?? null,
 	});
 	if (!recorded) {
@@ -2446,7 +2475,7 @@ async function handleCreditTopUpCheckout(session: Stripe.Checkout.Session) {
 		email: userEmail ?? organization.billingEmail,
 		name: resolvedUser?.name,
 		creditAmount,
-		bonusAmount,
+		bonusAmount: recorded.bonusAmount,
 		grossAmount: totalAmountInDollars,
 		currency: (session.currency ?? "USD").toUpperCase(),
 		organizationId,
@@ -2455,7 +2484,7 @@ async function handleCreditTopUpCheckout(session: Stripe.Checkout.Session) {
 	});
 
 	logger.info(
-		`Added ${finalCreditAmount} credits to organization ${organizationId} via Stripe Checkout (paid $${totalAmountInDollars} including fees)`,
+		`Added ${new Decimal(creditAmount).plus(recorded.bonusAmount).toString()} credits to organization ${organizationId} via Stripe Checkout (paid $${totalAmountInDollars} including fees)`,
 	);
 }
 
@@ -3331,7 +3360,7 @@ async function handlePaymentIntentSucceeded(
 			})
 		: null;
 
-	const { finalCreditAmount, bonusAmount, bonusType } =
+	const { bonusAmount: candidateBonus, bonusType: candidateBonusType } =
 		await applyFirstTimeBonus({
 			organizationId,
 			creditAmount,
@@ -3341,40 +3370,34 @@ async function handlePaymentIntentSucceeded(
 	// Check if this is an auto top-up with an existing pending transaction
 	const transactionId = metadata?.transactionId;
 
-	const bonusLabel = getBonusLabel(bonusType);
 	// DevPass orgs buy credits as PAYG overflow — name the billing event
 	// accordingly so the dashboard history, invoices and admin transaction
 	// lists read unambiguously next to plan payments.
 	const isDevpassTopup = organization.kind === "devpass";
 	const topupNoun = isDevpassTopup ? "DevPass credits top-up" : "Credit top-up";
-	const transactionDescription =
-		bonusAmount > 0
-			? `${topupNoun} via Stripe (+$${bonusAmount.toFixed(2)} ${bonusLabel})`
-			: `${topupNoun} via Stripe`;
-
 	const autoTopUpNoun = isDevpassTopup
 		? "DevPass credits auto top-up"
 		: "Auto top-up completed";
+	const withBonus = (base: string, { bonusAmount, bonusType }: GrantedBonus) =>
+		bonusAmount > 0
+			? `${base} (+$${bonusAmount.toFixed(2)} ${getBonusLabel(bonusType)})`
+			: base;
 	const recorded = await recordCreditTopUp({
 		organizationId,
-		finalCreditAmount,
-		bonusAmount,
+		bonus: { bonusAmount: candidateBonus, bonusType: candidateBonusType },
 		creditAmount,
 		totalAmountInDollars,
 		currency: paymentIntent.currency.toUpperCase(),
 		stripePaymentIntentId: paymentIntent.id,
-		description: transactionDescription,
+		describe: (bonus) => withBonus(`${topupNoun} via Stripe`, bonus),
 		organization,
 		source: "payment_intent",
-		bonusType,
 		purchaserUserId: resolvedUser?.id ?? null,
 		pendingTransaction: transactionId
 			? {
 					id: transactionId,
-					description:
-						bonusAmount > 0
-							? `${autoTopUpNoun} via Stripe webhook (+$${bonusAmount.toFixed(2)} ${bonusLabel})`
-							: `${autoTopUpNoun} via Stripe webhook`,
+					describe: (bonus) =>
+						withBonus(`${autoTopUpNoun} via Stripe webhook`, bonus),
 				}
 			: undefined,
 	});
@@ -3386,7 +3409,7 @@ async function handlePaymentIntentSucceeded(
 		email: userEmail ?? organization.billingEmail,
 		name: resolvedUser?.name,
 		creditAmount,
-		bonusAmount,
+		bonusAmount: recorded.bonusAmount,
 		grossAmount: totalAmountInDollars,
 		currency: paymentIntent.currency.toUpperCase(),
 		organizationId,
