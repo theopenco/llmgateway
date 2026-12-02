@@ -11,6 +11,11 @@
 			"import": "./dist/account-block.js",
 			"default": "./dist/account-block.js"
 		},
+		"./auth-redirect": {
+			"types": "./dist/auth-redirect.d.ts",
+			"import": "./dist/auth-redirect.js",
+			"default": "./dist/auth-redirect.js"
+		},
 		"./image-generation-config": {
 			"types": "./dist/image-generation-config.d.ts",
 			"import": "./dist/image-generation-config.js",
@@ -70,6 +75,11 @@
 			"import": "./dist/components/system-banner.js",
 			"default": "./dist/components/system-banner.js"
 		},
+		"./system-banner-loader": {
+			"types": "./dist/system-banner-loader.d.ts",
+			"import": "./dist/system-banner-loader.js",
+			"default": "./dist/system-banner-loader.js"
+		},
 		"./json-ld": {
 			"types": "./dist/components/json-ld.d.ts",
 			"import": "./dist/components/json-ld.js",
@@ -115,6 +125,16 @@
 			"import": "./dist/mask-token.js",
 			"default": "./dist/mask-token.js"
 		},
+		"./flagged-payload": {
+			"types": "./dist/flagged-payload.d.ts",
+			"import": "./dist/flagged-payload.js",
+			"default": "./dist/flagged-payload.js"
+		},
+		"./flagged-payload-crypto": {
+			"types": "./dist/flagged-payload-crypto.d.ts",
+			"import": "./dist/flagged-payload-crypto.js",
+			"default": "./dist/flagged-payload-crypto.js"
+		},
 		"./provider-key-crypto": {
 			"types": "./dist/provider-key-crypto.d.ts",
 			"import": "./dist/provider-key-crypto.js",
@@ -124,6 +144,11 @@
 			"types": "./dist/random.d.ts",
 			"import": "./dist/random.js",
 			"default": "./dist/random.js"
+		},
+		"./dashboard-assistant": {
+			"types": "./dist/dashboard-assistant.d.ts",
+			"import": "./dist/dashboard-assistant.js",
+			"default": "./dist/dashboard-assistant.js"
 		},
 		"./lounge-source": {
 			"types": "./dist/lounge-source.d.ts",
@@ -204,6 +229,11 @@
 			"import": "./dist/lounge-stream.js",
 			"default": "./dist/lounge-stream.js"
 		},
+		"./ai-sdk-download": {
+			"types": "./dist/ai-sdk-download.d.ts",
+			"import": "./dist/ai-sdk-download.js",
+			"default": "./dist/ai-sdk-download.js"
+		},
 		"./lounge-tool-approval": {
 			"types": "./dist/lounge-tool-approval.d.ts",
 			"import": "./dist/lounge-tool-approval.js",
@@ -258,6 +288,11 @@
 			"types": "./dist/cost-breakdown.d.ts",
 			"import": "./dist/cost-breakdown.js",
 			"default": "./dist/cost-breakdown.js"
+		},
+		"./ai-crawlers": {
+			"types": "./dist/ai-crawlers.d.ts",
+			"import": "./dist/ai-crawlers.js",
+			"default": "./dist/ai-crawlers.js"
 		},
 		"./seo-title": {
 			"types": "./dist/seo-title.d.ts",

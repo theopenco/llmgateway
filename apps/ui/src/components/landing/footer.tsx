@@ -124,6 +124,15 @@ export default function Footer() {
 								</li>
 								<li>
 									<Link
+										href="/products/image-generation"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch={true}
+									>
+										Image Generation
+									</Link>
+								</li>
+								<li>
+									<Link
 										href="/models"
 										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
 										prefetch={true}
@@ -359,6 +368,33 @@ export default function Footer() {
 										prefetch
 									>
 										Copilot Cost Calculator
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/token-counter"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch
+									>
+										Token Counter
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/context-window-checker"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch
+									>
+										Context Window Checker
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/glossary"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch
+									>
+										Glossary
 									</Link>
 								</li>
 								<li>

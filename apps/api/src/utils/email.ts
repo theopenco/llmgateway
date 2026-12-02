@@ -7,6 +7,7 @@ import {
 } from "@llmgateway/shared/email";
 import {
 	buildUnsubscribeHeaders,
+	escapeHtml,
 	renderFooterHtml,
 	signUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
@@ -18,19 +19,9 @@ import {
 
 import type { EmailCategory } from "@llmgateway/shared/email-unsubscribe";
 
-/**
- * Escapes HTML special characters to prevent XSS attacks
- */
-function escapeHtml(text: string): string {
-	const htmlEscapeMap: Record<string, string> = {
-		"&": "&amp;",
-		"<": "&lt;",
-		">": "&gt;",
-		'"': "&quot;",
-		"'": "&#x27;",
-		"/": "&#x2F;",
-	};
-	return text.replace(/[&<>"'/]/g, (char) => htmlEscapeMap[char] || char);
+/** Email headers cannot contain line breaks; user-supplied names may. */
+function sanitizeEmailSubject(subject: string): string {
+	return subject.replace(/\s+/g, " ").trim();
 }
 
 export interface TransactionalEmailOptions {
@@ -94,7 +85,7 @@ function withTimeout<T>(
 	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function isReservedEmailAddress(email: string): boolean {
+export function isReservedEmailAddress(email: string): boolean {
 	const separatorIndex = email.lastIndexOf("@");
 	if (separatorIndex === -1) {
 		return false;
@@ -118,7 +109,7 @@ function isReservedEmailAddress(email: string): boolean {
 
 export async function sendTransactionalEmail({
 	to,
-	subject,
+	subject: rawSubject,
 	html,
 	text,
 	attachments,
@@ -128,6 +119,7 @@ export async function sendTransactionalEmail({
 	timeoutMs,
 	category = "transactional",
 }: TransactionalEmailOptions): Promise<void> {
+	const subject = sanitizeEmailSubject(rawSubject);
 	if (process.env.NODE_ENV === "production" && isReservedEmailAddress(to)) {
 		logger.info("Skipping transactional email to reserved domain", {
 			to,
@@ -473,7 +465,7 @@ export function generateDevPlanDuplicateCardEmailHtml(
 	organizationName: string,
 ): string {
 	const escapedOrgName = escapeHtml(organizationName);
-	const codeUrl = process.env.CODE_URL ?? "https://code.llmgateway.io";
+	const codeUrl = process.env.CODE_URL ?? "https://devpass.llmgateway.io";
 	const dashboardUrl = `${codeUrl}/dashboard`;
 
 	return `
@@ -543,7 +535,7 @@ export function generateDevPlanDuplicateCardEmailHtml(
 export function generateDevPlanCancellationFeedbackEmailHtml(
 	recipientEmail: string,
 ): string {
-	const codeUrl = process.env.CODE_URL ?? "https://code.llmgateway.io";
+	const codeUrl = process.env.CODE_URL ?? "https://devpass.llmgateway.io";
 	const feedbackUrl = `${codeUrl}/dashboard/feedback/dev-plan-cancellation`;
 
 	return `

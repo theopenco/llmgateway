@@ -3,7 +3,7 @@ import "dotenv/config";
 
 import { swaggerUI } from "@hono/swagger-ui";
 import { OpenAPIHono } from "@hono/zod-openapi";
-import { APICallError } from "ai";
+import { APICallError, ToolChoiceViolationError } from "ai";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
@@ -48,6 +48,7 @@ import { publicConfig } from "./routes/public-config.js";
 import { publicContact } from "./routes/public-contact.js";
 import { publicDiscounts } from "./routes/public-discounts.js";
 import { publicEscape } from "./routes/public-escape.js";
+import { publicGrowthResend } from "./routes/public-growth-resend.js";
 import { publicLeaderboard } from "./routes/public-leaderboard.js";
 import { publicLoungeLeaderboard } from "./routes/public-lounge-leaderboard.js";
 import { publicModelRatings } from "./routes/public-model-ratings.js";
@@ -198,6 +199,31 @@ app.onError((error, c) => {
 		);
 	}
 
+	// A gateway content-filter block on a `toolChoice: "required"` call (skill
+	// generation, memory extraction) is a user-content outcome, not a bug.
+	if (
+		ToolChoiceViolationError.isInstance(error) &&
+		error.finishReason === "content-filter"
+	) {
+		logger.warn("Upstream content filter blocked request", {
+			modelId: error.modelId,
+			path: c.req.path,
+			method: c.req.method,
+		});
+		const text = error.content
+			.flatMap((part) => (part.type === "text" ? [part.text] : []))
+			.join("")
+			.trim();
+		return c.json(
+			{
+				error: true,
+				status: 400,
+				message: text || "The request was blocked by the content filter",
+			},
+			400,
+		);
+	}
+
 	// Handle timeout errors - expected operational errors, not application bugs
 	if (error instanceof Error && error.name === "TimeoutError") {
 		logger.warn("Request timeout", {
@@ -250,6 +276,12 @@ app.onError((error, c) => {
 // Liveness: the process serves HTTP. Never touches the database, so a slow or
 // locked database cannot get healthy pods restarted.
 app.get("/livez", (c) => c.json({ status: "ok" }));
+
+// This is an API, not a website: keep search engines from crawling its
+// endpoints (GSC reports internal.llmgateway.io URLs as 401 and 404).
+app.get("/robots.txt", (c) => {
+	return c.text("User-agent: *\nDisallow: /\n");
+});
 
 // Deep health for external monitoring: checks Postgres and Redis. Readiness
 // uses `/`, so a dependency outage or a schema the running release cannot
@@ -327,6 +359,7 @@ app.route("/public/discounts", publicDiscounts);
 app.route("/public/contact", publicContact);
 app.route("/public/newsletter", publicNewsletter);
 app.route("/public/unsubscribe", publicUnsubscribe);
+app.route("/public/growth/resend", publicGrowthResend);
 app.route("/public/chat-support", publicChatSupport);
 app.route("/public/chats/share", publicChatShares);
 app.route("/public/cli-auth", publicCliAuth);

@@ -13,10 +13,12 @@ import {
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
+import { resolveSignupMethod } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import { posthog } from "@/posthog.js";
 import {
 	getBlockedSignupCountries,
 	isCountryBlocked,
@@ -556,9 +558,10 @@ export function isClientJsonError(message: string, args: unknown[]): boolean {
  * `state_mismatch`, which stays at error. `Invalid callbackURL: <url>` (and
  * the redirect/errorCallback/newUserCallback variants) is the origin check
  * rejecting an untrusted redirect target with a 403 — open-redirect probes.
- * `Invalid origin` stays at error: a missing trustedOrigins entry breaks
- * every sign-in. Logging any of these at error severity only trips
- * production alerting.
+ * `Invalid origin` stays at error, since a missing trustedOrigins entry
+ * breaks every sign-in, except for retired hosts that no longer serve an app:
+ * only stale clients send those. Logging any of these at error severity only
+ * trips production alerting.
  */
 const clientAuthErrorMessages = new Set([
 	"signup_disabled",
@@ -570,14 +573,23 @@ const clientAuthErrorMessages = new Set([
 const untrustedRedirectUrlMessage =
 	/^Invalid (?:callbackURL|redirectURL|errorCallbackURL|newUserCallbackURL): /;
 
+const retiredOrigins = new Set([
+	"https://playground.llmgateway.io",
+	"https://code.llmgateway.io",
+]);
+
+const invalidOriginMessage = /^Invalid origin: (\S+)$/;
+
 export function isClientAuthError(
 	message: string,
 	args: unknown[] = [],
 ): boolean {
 	const text = message.trim();
+	const rejectedOrigin = invalidOriginMessage.exec(text)?.[1];
 	if (
 		clientAuthErrorMessages.has(text) ||
-		untrustedRedirectUrlMessage.test(text)
+		untrustedRedirectUrlMessage.test(text) ||
+		(rejectedOrigin !== undefined && retiredOrigins.has(rejectedOrigin))
 	) {
 		return true;
 	}
@@ -649,6 +661,28 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 				},
 				defaultCookieAttributes: {
 					domain: cookieDomain,
+				},
+			},
+			databaseHooks: {
+				user: {
+					create: {
+						// Counted here, not in the browser: the client event is lost
+						// to blockers and OAuth redirects. The user id joins it to the
+						// browser's person once the dashboard identifies them.
+						after: async (
+							user: { id: string },
+							ctx?: { path?: string; headers?: Headers } | null,
+						) => {
+							posthog.capture({
+								distinctId: user.id,
+								event: "account_created",
+								properties: {
+									method: resolveSignupMethod(ctx?.path),
+									country: getCountryFromHeaders(ctx?.headers),
+								},
+							});
+						},
+					},
 				},
 			},
 			session: {
@@ -1413,6 +1447,9 @@ The LLM Gateway Team`.trim();
 									referralOrganizationId: referralMatch
 										? decodeURIComponent(referralMatch[1])
 										: null,
+									referralIpAddress:
+										newSession.session.ipAddress ||
+										getClientIpFromHeaders(ctx.headers),
 								},
 							);
 						}

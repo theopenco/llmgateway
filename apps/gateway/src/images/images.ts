@@ -105,12 +105,17 @@ const imageGenerationsRequestSchema = z
 				"Content moderation strictness for models that support it (GPT Image). 'auto' applies the default filtering, 'low' is less restrictive. Ignored by models without a moderation control.",
 			example: "low",
 		}),
+		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
+			description:
+				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure) and Seedream 5.5. `transparent` requires `png` output (or `webp` on GPT Image). Ignored by other models.",
+			example: "transparent",
+		}),
 		output_format: z
 			.enum(["png", "jpeg", "webp", "svg", "gif"])
 			.optional()
 			.openapi({
 				description:
-					"The file format of the generated image for GPT Image models. `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6) and `n` of 1, and does not accept `output_compression`.",
+					"The file format of the generated image for GPT Image models and Seedream 5.5 (`png` or `jpeg`). `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6) and `n` of 1, and does not accept `output_compression`.",
 				example: "svg",
 			}),
 		svg: svgOptionsSchema.nullable().optional().openapi({
@@ -1022,6 +1027,7 @@ images.openapi(generations, async (c): Promise<any> => {
 		normalizedQuality ||
 		request.moderation ||
 		request.complexity ||
+		request.background ||
 		request.output_format ||
 		request.output_compression !== undefined ||
 		request.n > 1
@@ -1038,6 +1044,7 @@ images.openapi(generations, async (c): Promise<any> => {
 			...(request.frame_duration_ms !== undefined && {
 				frame_duration_ms: request.frame_duration_ms,
 			}),
+			...(request.background && { background: request.background }),
 			...(request.output_format && { output_format: request.output_format }),
 			...(request.svg && { svg: request.svg }),
 			...(request.output_compression !== undefined && {
@@ -1119,7 +1126,7 @@ const imageEditsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Other providers only receive it as a prompt hint.",
+				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Seedream 5.5 applies it natively; `transparent` requires `png`. Other providers only receive it as a prompt hint.",
 			example: "transparent",
 		}),
 		input_fidelity: z.enum(["high", "low"]).optional().openapi({
@@ -1252,12 +1259,7 @@ function isSupportedInputImageUrl(value: string): boolean {
  * Convert a File object (from multipart form data) to a base64 data URI.
  */
 async function fileToDataUri(file: File): Promise<string> {
-	const arrayBuffer = await file.arrayBuffer();
-	const uint8Array = new Uint8Array(arrayBuffer);
-	const binaryString = Array.from(uint8Array, (byte) =>
-		String.fromCharCode(byte),
-	).join("");
-	const base64 = btoa(binaryString);
+	const base64 = Buffer.from(await file.arrayBuffer()).toString("base64");
 	const mimeType = file.type || "image/png";
 	return `data:${mimeType};base64,${base64}`;
 }
@@ -1644,10 +1646,11 @@ async function processImageEdit(
 		retainPayloadLogs,
 	);
 
+	const truncatedImages = imageObjects.slice(0, request.n ?? 1);
 	const usage = buildImagesUsage(chatResponse);
 	const imagesResponse: z.infer<typeof imageEditsResponseSchema> = {
 		created: Math.floor(Date.now() / 1000),
-		data: imageObjects,
+		data: truncatedImages,
 		...(usage && { usage }),
 	};
 
@@ -1659,7 +1662,7 @@ async function processImageEdit(
 			imagesResponse.output_format = request.output_format;
 		}
 	} else if (request.output_format) {
-		const deliveredFormat = deliveredImageFormat(imageObjects);
+		const deliveredFormat = deliveredImageFormat(truncatedImages);
 		if (deliveredFormat && deliveredFormat !== "svg") {
 			imagesResponse.output_format = deliveredFormat;
 		}
@@ -1672,7 +1675,7 @@ async function processImageEdit(
 	}
 
 	logger.debug("Images Edit API - returning response", {
-		imageCount: imageObjects.length,
+		imageCount: truncatedImages.length,
 		model,
 	});
 

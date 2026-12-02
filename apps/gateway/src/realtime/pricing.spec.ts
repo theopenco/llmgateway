@@ -299,6 +299,30 @@ describe("duration-billed realtime usage", () => {
 		expect(result.usage.inputAudioTokens).toBe(20);
 	});
 
+	it("accepts an audio-seconds-only block as zero tokens", () => {
+		const result = normalizeDurationRealtimeUsage({
+			billable_audio_seconds: 1,
+			output_audio_seconds: 1.26,
+		});
+		expect(result.ok).toBe(true);
+		if (!result.ok) {
+			return;
+		}
+		expect(result.billableAudioSeconds).toBe(1);
+		expect(result.usage.totalTokens).toBe(0);
+		expect(result.usage.inputAudioTokens).toBe(0);
+		expect(result.usage.outputAudioTokens).toBe(0);
+	});
+
+	it("still rejects malformed token totals next to audio seconds", () => {
+		expect(
+			normalizeDurationRealtimeUsage({
+				billable_audio_seconds: 1,
+				total_tokens: "35",
+			}).ok,
+		).toBe(false);
+	});
+
 	it("treats omitted billable seconds as zero", () => {
 		const { billable_audio_seconds: _omit, ...rest } = xaiUsage;
 		const result = normalizeDurationRealtimeUsage(rest);

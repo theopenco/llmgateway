@@ -9,7 +9,10 @@ import {
 	getCredentialSetting,
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
-import { buildByokKeyFilter } from "@/chat/tools/resolve-provider-context.js";
+import {
+	buildByokKeyFilter,
+	getAvailableCredits,
+} from "@/chat/tools/resolve-provider-context.js";
 import {
 	getErrorType,
 	isRetryableErrorType,
@@ -66,6 +69,8 @@ import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 import {
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
+	getUpstreamRequestId,
+	createUpstreamClientRequestId,
 	providerKeyLabel,
 	readProviderKey,
 } from "@llmgateway/actions";
@@ -201,29 +206,6 @@ function findTranscriptionMapping(modelId: string): {
 		}
 	}
 	return null;
-}
-
-function getAvailableCredits(
-	organization: InferSelectModel<typeof tables.organization>,
-) {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-
-	return {
-		devPlanCreditsRemaining,
-		chatPlanCreditsRemaining,
-		totalAvailableCredits:
-			regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining,
-	};
 }
 
 async function assertCreditsAvailableForTranscription(
@@ -677,6 +659,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				selectionScope: upstreamModel,
 				model: modelDefId,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
 				excludedEnvIndices: excludedEnvKeyIndices,
@@ -710,6 +693,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 					selectionScope: upstreamModel,
 					model: modelDefId,
 					variant: envVariant,
+					organizationId: project.organizationId,
 					region: undefined,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
@@ -815,6 +799,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 			const providerKeyId = attempt.providerKey?.id;
 			const keyLabel = providerKeyLabel(attempt.providerKey);
 			const usedProviderKey = { id: providerKeyId, label: keyLabel };
+			const upstreamClientRequestId = createUpstreamClientRequestId(providerId);
 			const baseLogEntry = createLogEntry({
 				requestId,
 				project,
@@ -836,6 +821,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				userAgent,
 				rawRequest: { ...upstreamRequestSummary, ...clientSafetyParams },
 				upstreamRequest: upstreamRequestSummary,
+				upstreamClientRequestId,
 			});
 
 			let upstreamResponse: Response;
@@ -854,6 +840,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 						redirect: "error",
 						headers: getProviderHeaders(providerId, attempt.usedToken, {
 							requestId,
+							clientRequestId: upstreamClientRequestId,
 						}),
 						body: buildTranscriptionForm(
 							providerId,
@@ -1037,6 +1024,11 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				}
 			}
 
+			const upstreamRequestId = getUpstreamRequestId(
+				providerId,
+				upstreamResponse.headers,
+			);
+
 			if (!upstreamResponse.ok) {
 				const status = upstreamResponse.status;
 				if (attempt.envVarName !== undefined) {
@@ -1090,6 +1082,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 					{
 						...baseLogEntry,
 						id: willRetry ? attemptLogId : finalLogId,
+						upstreamRequestId,
 						routingMetadata: buildTranscriptionRoutingMetadata(
 							usedApiKeyHash,
 							credentialSource,
@@ -1236,6 +1229,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				{
 					...baseLogEntry,
 					id: finalLogId,
+					upstreamRequestId,
 					routingMetadata: buildTranscriptionRoutingMetadata(
 						usedApiKeyHash,
 						credentialSource,

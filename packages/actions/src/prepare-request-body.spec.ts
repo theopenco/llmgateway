@@ -2635,6 +2635,49 @@ describe("prepareRequestBody - OpenAI explicit prompt caching", () => {
 		// is a caching strategy we forward rather than override.
 		expect(requestBody.prompt_cache_options).toEqual({ mode: "implicit" });
 	});
+
+	test.each([false, true])(
+		"forces explicit mode on aws-mantle when provider cache writes are disabled (responses=%s)",
+		async (useResponsesApi) => {
+			const requestBody = (await prepareOpenAITextRequest({
+				provider: "aws-mantle",
+				model: "gpt-6.2-sol",
+				region: "us-east-1",
+				useResponsesApi,
+				messages: explicitCacheMessages,
+				providerCacheControlMode: "off",
+			})) as any;
+
+			expect(requestBody.prompt_cache_options).toEqual({ mode: "explicit" });
+			expect(requestBody.prompt_cache_key).toBeUndefined();
+			const firstPart = useResponsesApi
+				? requestBody.input[0].content[0]
+				: requestBody.messages[0].content[0];
+			expect(firstPart.prompt_cache_breakpoint).toBeUndefined();
+		},
+	);
+
+	test("leaves aws-mantle caching untouched when provider cache writes are allowed", async () => {
+		const requestBody = (await prepareOpenAITextRequest({
+			provider: "aws-mantle",
+			model: "gpt-6.2-sol",
+			region: "us-east-1",
+			messages: explicitCacheMessages,
+		})) as any;
+
+		expect(requestBody.prompt_cache_options).toBeUndefined();
+	});
+
+	test("does not force explicit mode on aws-mantle models without explicit caching", async () => {
+		const requestBody = (await prepareOpenAITextRequest({
+			provider: "aws-mantle",
+			model: "gpt-5.5",
+			region: "us-east-1",
+			providerCacheControlMode: "off",
+		})) as any;
+
+		expect(requestBody.prompt_cache_options).toBeUndefined();
+	});
 });
 
 describe("prepareRequestBody - OpenAI service tiers", () => {
@@ -2777,6 +2820,7 @@ describe("prepareRequestBody - reasoning summaries", () => {
 	test.each([
 		{ region: "global", prefix: "global." },
 		{ region: "us", prefix: "us." },
+		{ region: "us-east-1", prefix: "" },
 		{ region: "us-west-2", prefix: "" },
 	])("routes Astra through the $region profile", async ({ region, prefix }) => {
 		const requestBody = (await prepareOpenAITextRequest({
@@ -2796,6 +2840,7 @@ describe("prepareRequestBody - reasoning summaries", () => {
 
 	test.each([
 		{ region: "global", prefix: "global." },
+		{ region: "us", prefix: "us." },
 		{ region: "us-east-1", prefix: "" },
 		{ region: "us-east-2", prefix: "" },
 	])(
@@ -2815,9 +2860,8 @@ describe("prepareRequestBody - reasoning summaries", () => {
 
 	test.each([
 		{ provider: "aws-mantle", model: "gpt-6-astra", summary: "auto" },
-		// AWS rejects `detailed` for GPT-5.6 on both the Mantle and the
-		// cross-region Runtime route.
 		{ provider: "aws-mantle", model: "gpt-5.6-sol", summary: "auto" },
+		{ provider: "aws-mantle", model: "gpt-6-sol", summary: "auto" },
 		{ provider: "openai", model: "gpt-6-astra", summary: "detailed" },
 	] as const)(
 		"uses the summary mode for $provider/$model",
@@ -2834,6 +2878,21 @@ describe("prepareRequestBody - reasoning summaries", () => {
 			});
 		},
 	);
+
+	test.each([
+		{ model: "gpt-5.4", region: "us-east-2" },
+		{ model: "gpt-5.5", region: "us-east-1" },
+	])("requests no summary for aws-mantle/$model", async ({ model, region }) => {
+		const requestBody = (await prepareOpenAITextRequest({
+			provider: "aws-mantle",
+			model,
+			region,
+			useResponsesApi: true,
+		})) as OpenAIResponsesRequestBody;
+
+		expect(requestBody.model).toBe(`openai.${model}`);
+		expect(requestBody.reasoning).not.toHaveProperty("summary");
+	});
 });
 
 describe("prepareRequestBody - verbosity", () => {
@@ -6724,6 +6783,44 @@ describe("prepareRequestBody - AWS Bedrock", () => {
 		]);
 	});
 
+	test("emits no cachePoints for a model without prompt caching", async () => {
+		const longContent = "A".repeat(5000);
+		const requestBody = (await prepareRequestBody(
+			"aws-bedrock",
+			"pixtral-large-2502",
+			null,
+			"mistral.pixtral-large-2502-v1:0",
+			[
+				{ role: "system", content: longContent },
+				{ role: "user", content: longContent },
+				{ role: "assistant", content: "Hi!" },
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "What should I do next?",
+							cache_control: { type: "ephemeral" },
+						},
+					],
+				},
+			],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+		)) as any;
+
+		expect(JSON.stringify(requestBody)).not.toContain("cachePoint");
+		expect(requestBody.system).toEqual([{ text: longContent }]);
+		expect(requestBody.messages[2].content).toEqual([
+			{ text: "What should I do next?" },
+		]);
+	});
+
 	test("keeps heuristic cachePoints when a caller 1h ttl is downgraded to 5m", async () => {
 		const longContent = "A".repeat(5000);
 		const requestBody = (await prepareRequestBody(
@@ -9297,6 +9394,62 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			expect(requestBody.max_tokens).toBeUndefined();
 		});
 	});
+
+	describe("meta", () => {
+		test.each([
+			["meta", "muse-wonder-1.0"],
+			["meta-contributor", "muse-spark-1.3-contributor"],
+		] as const)(
+			"raises max_tokens below 16 to 16 for %s",
+			async (provider, model) => {
+				const requestBody = (await prepareRequestBody(
+					provider,
+					model,
+					null,
+					model,
+					[{ role: "user", content: "Hello!" }],
+					false,
+					undefined,
+					1,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					false,
+				)) as OpenAIResponsesRequestBody;
+
+				expect(requestBody.max_output_tokens).toBe(16);
+			},
+		);
+
+		test("forwards max_tokens of 16 or more verbatim", async () => {
+			const requestBody = (await prepareRequestBody(
+				"meta",
+				"muse-wonder-1.0",
+				null,
+				"muse-wonder-1.0",
+				[{ role: "user", content: "Hello!" }],
+				false,
+				undefined,
+				32,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+			)) as OpenAIResponsesRequestBody;
+
+			expect(requestBody.max_output_tokens).toBe(32);
+		});
+	});
 });
 
 describe("prepareRequestBody - upstream prompt_cache_key", () => {
@@ -10278,6 +10431,40 @@ describe("prepareRequestBody - DashScope web search", () => {
 		expect(requestBody.tools).toContainEqual({ type: "web_search" });
 	});
 
+	test("aws-mantle forces a search with required", async () => {
+		const requestBody = (await prepareRequestBody(
+			"aws-mantle",
+			"gpt-5.6-luna",
+			"us-east-1",
+			"openai.gpt-5.6-luna",
+			[{ role: "user", content: "hi" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			20,
+			null,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ type: "web_search", forced: true },
+		)) as any;
+
+		// Mantle 400s on `{type: "web_search"}`: "Tool choice 'web_search' is
+		// not supported".
+		expect(requestBody.tool_choice).toBe("required");
+		expect(requestBody.tools).toEqual([{ type: "web_search" }]);
+	});
+
 	test("openai leaves an offered search to the model", async () => {
 		const requestBody = await prepare("openai", "gpt-5", {
 			type: "web_search",
@@ -10367,6 +10554,41 @@ describe("prepareRequestBody - cache-only web search", () => {
 			);
 		},
 	);
+
+	test("openai asks for every source a live search read", async () => {
+		const requestBody = await prepare("openai", "gpt-5", undefined, {
+			type: "web_search",
+		});
+
+		expect(requestBody.include).toContain("web_search_call.action.sources");
+	});
+
+	test("azure keeps the default include", async () => {
+		const requestBody = await prepare("azure", "gpt-5", undefined, {
+			type: "web_search",
+		});
+
+		expect(requestBody.include ?? []).not.toContain(
+			"web_search_call.action.sources",
+		);
+	});
+
+	test("zai asks for its search results", async () => {
+		const requestBody = await prepare("zai", "glm-5", undefined, {
+			type: "web_search",
+		});
+
+		expect(requestBody.tools).toEqual([
+			{
+				type: "web_search",
+				web_search: {
+					enable: true,
+					search_engine: "search-prime",
+					search_result: true,
+				},
+			},
+		]);
+	});
 
 	test("live search is unchanged on a provider without cache-only mode", async () => {
 		const requestBody = await prepare(
@@ -10489,6 +10711,68 @@ describe("prepareRequestBody - declared web search format", () => {
 		});
 		expect(body.enable_search).toBe(true);
 		expect(body.search_options).toEqual({ forced_search: true });
+	});
+});
+
+describe("prepareRequestBody - forced Anthropic web search", () => {
+	const prepare = (
+		provider: string,
+		model: string,
+		webSearchTool: unknown,
+		reasoningMaxTokens?: number,
+	) => {
+		const args: unknown[] = [
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "hi" }],
+			false,
+		];
+		args[15] = reasoningMaxTokens !== undefined;
+		args[23] = webSearchTool;
+		args[24] = reasoningMaxTokens;
+		return (prepareRequestBody as (...a: unknown[]) => Promise<any>)(...args);
+	};
+
+	test.each(["anthropic", "vertex-anthropic", "azure-anthropic"])(
+		"%s forces the server tool",
+		async (provider) => {
+			const body = await prepare(provider, "claude-sonnet-5", {
+				type: "web_search",
+				forced: true,
+			});
+			expect(body.tools).toEqual([
+				{ type: "web_search_20250305", name: "web_search" },
+			]);
+			expect(body.tool_choice).toEqual({ type: "tool", name: "web_search" });
+		},
+	);
+
+	test("does not force on a model without forced tool choice", async () => {
+		const body = await prepare("anthropic", "claude-fable-5-2", {
+			type: "web_search",
+			forced: true,
+		});
+		expect(body.tool_choice).toBeUndefined();
+	});
+
+	test("leaves an offered search to the model", async () => {
+		const body = await prepare("anthropic", "claude-sonnet-5", {
+			type: "web_search",
+		});
+		expect(body.tool_choice).toBeUndefined();
+	});
+
+	test("does not force under budgeted thinking, which rejects it", async () => {
+		const body = await prepare(
+			"anthropic",
+			"claude-sonnet-4-5",
+			{ type: "web_search", forced: true },
+			2048,
+		);
+		expect(body.thinking).toMatchObject({ type: "enabled" });
+		expect(body.tool_choice).toBeUndefined();
 	});
 });
 

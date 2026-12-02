@@ -52,11 +52,11 @@ function Field<T extends number>({
 
 export function ProviderIssueSettings({
 	value,
-	disabled,
+	disabled = false,
 	onSave,
 }: {
 	value: Record<keyof ProviderIssueValue, number>;
-	disabled: boolean;
+	disabled?: boolean;
 	onSave: (value: Partial<ProviderIssueValue>) => void;
 }) {
 	return (

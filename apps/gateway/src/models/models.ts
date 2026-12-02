@@ -16,6 +16,7 @@ import { getEffectiveProviders, loadDiscountResolver } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
 	expandProviderRegions,
+	getModelLevelLimits,
 	getProviderDefinition,
 	getVirtualAliasName,
 	models as modelsList,
@@ -94,6 +95,7 @@ const pricingSchema = z.object({
 	video_output: z.string().optional(),
 	per_second: z.record(z.string(), z.string()).optional(),
 	per_image: z.record(z.string(), z.string()).optional(),
+	per_input_image: z.string().optional(),
 	request: z.string().optional(),
 	input_cache_read: z.string().optional(),
 	input_cache_read_explicit: z.string().optional().openapi({
@@ -224,7 +226,18 @@ const modelSchema = z.object({
 				.optional(),
 			json_output: z.boolean().optional(),
 			structured_outputs: z.boolean().optional(),
-			web_search: z.boolean().optional(),
+			web_search: z.boolean().optional().openapi({
+				description:
+					"Whether a web_search tool works on this mapping, through the provider's native search or a gateway-run search.",
+			}),
+			web_search_native: z.boolean().optional().openapi({
+				description:
+					"Whether the provider runs the search itself (native web search). When false and web_search is true, LLM Gateway runs the search with your organization's search engine.",
+			}),
+			web_search_forced_only: z.boolean().optional().openapi({
+				description:
+					'Whether native search on this mapping only runs when the request requires it with tool_choice: {"type": "web_search"}. A merely offered web_search tool is routed to another mapping.',
+			}),
 			verbosity: z.boolean().optional(),
 			reasoning: z.boolean(),
 			reasoning_efforts: z.array(reasoningEffortSchema).optional().openapi({
@@ -263,7 +276,6 @@ const modelSchema = z.object({
 		}),
 	),
 	pricing: pricingSchema.extend({
-		web_search: z.string(),
 		internal_reasoning: z.string(),
 	}),
 	context_length: z.number().optional(),
@@ -423,8 +435,19 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 			} as ModelDefinition;
 		}
 
+		// When requested, keep only provider mappings whose provider does not
+		// train on API data before judging deactivation and deprecation.
+		const trainingFilteredModels = noTraining
+			? allCatalogueModels.map((model: ModelDefinition) => ({
+					...model,
+					providers: model.providers.filter((provider) =>
+						noTrainingProviderIds.has(provider.providerId),
+					),
+				}))
+			: allCatalogueModels;
+
 		// Filter models based on deactivation and deprecation status of their provider mappings
-		const deactivationFilteredModels = allCatalogueModels.filter(
+		let filteredModels = trainingFilteredModels.filter(
 			(model: ModelDefinition) => {
 				// Every mapping belonged to a listing that is out of service.
 				if (model.providers.length === 0) {
@@ -458,19 +481,6 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 				return true;
 			},
 		);
-
-		// When requested, keep only provider mappings whose provider does not
-		// train on API data, and drop models left with no eligible mappings.
-		let filteredModels = noTraining
-			? deactivationFilteredModels
-					.map((model: ModelDefinition) => ({
-						...model,
-						providers: model.providers.filter((provider) =>
-							noTrainingProviderIds.has(provider.providerId),
-						),
-					}))
-					.filter((model) => model.providers.length > 0)
-			: deactivationFilteredModels;
 
 		if (access && !query.include_restricted) {
 			filteredModels = await filterAccessibleModels(filteredModels, access, {
@@ -523,6 +533,9 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 							(p) => p.id === provider.providerId,
 						);
 						const discount = discountOf(model)(provider);
+						// Same rule as the model-level view, so a pinned entry never
+						// advertises a cap above its window or ignores its regions.
+						const limits = getModelLevelLimits([provider], currentDate);
 						const name = `${model.name ?? model.id} (${providerDef?.name ?? provider.providerId})`;
 
 						const inputModalities: (
@@ -578,8 +591,8 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 								hasPricing(provider) ? provider : undefined,
 								discount,
 							),
-							context_length: provider.contextSize,
-							max_output: provider.maxOutput,
+							context_length: limits.contextLength,
+							max_output: limits.maxOutput,
 							per_request_limits: getPerRequestLimits(model),
 							supported_parameters: getSupportedParametersFromModel({
 								...model,
@@ -645,6 +658,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 				currentDate,
 				modelDiscountOf,
 			);
+			const modelLimits = getModelLevelLimits(model.providers, currentDate);
 
 			const entry = {
 				id: model.id,
@@ -673,11 +687,8 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 					pricingProvider,
 					pricingProvider ? modelDiscountOf(pricingProvider) : undefined,
 				),
-				// Use context length from model definition (take the largest from all providers)
-				context_length:
-					Math.max(...model.providers.map((p) => p.contextSize ?? 0)) ??
-					undefined,
-				max_output: getModelLevelMaxOutput(model.providers, currentDate),
+				context_length: modelLimits.contextLength,
+				max_output: modelLimits.maxOutput,
 				per_request_limits: getPerRequestLimits(model),
 				// Get supported parameters from model definitions with fallback to defaults
 				supported_parameters: getSupportedParametersFromModel(model),
@@ -831,6 +842,9 @@ function serializeProviderMapping(
 		json_output: provider.jsonOutput,
 		structured_outputs: provider.jsonOutputSchema,
 		web_search: supportsWebSearch(provider),
+		web_search_native: provider.webSearch === true,
+		web_search_forced_only:
+			provider.webSearch === true && provider.webSearchForcedOnly === true,
 		verbosity: provider.verbosity,
 		reasoning: provider.reasoning ?? false,
 		reasoning_efforts: provider.reasoningEfforts,
@@ -863,24 +877,6 @@ function getModelLevelDate(dates: (Date | undefined)[]): string | undefined {
 	return (dates as Date[])
 		.reduce((latest, d) => (d.getTime() > latest.getTime() ? d : latest))
 		.toISOString();
-}
-
-// The public max_tokens bound for a model. Requests are validated against the
-// maxOutput of whichever provider mapping ends up serving them, so advertise the
-// minimum across mappings that declare one — the largest value guaranteed to be
-// accepted regardless of routing. Mappings without a declared limit accept any
-// max_tokens and therefore do not constrain the bound. Deactivated mappings can
-// no longer serve requests, so they don't constrain it either; deprecated
-// mappings remain routable and keep enforcing their limit, so they stay in.
-function getModelLevelMaxOutput(
-	mappings: ProviderModelMapping[],
-	currentDate: Date,
-): number | undefined {
-	const limits = mappings
-		.filter((p) => !(p.deactivatedAt && currentDate > p.deactivatedAt))
-		.map((p) => p.maxOutput)
-		.filter((limit): limit is number => limit !== undefined);
-	return limits.length > 0 ? Math.min(...limits) : undefined;
 }
 
 // Whether a provider mapping carries any pricing information at all.
@@ -926,6 +922,7 @@ function buildPricingFields(
 		video_output: p?.videoOutputPrice?.toString(),
 		per_second: stringifyPrices(p?.perSecondPrice),
 		per_image: stringifyPrices(p?.perImagePrice),
+		per_input_image: p?.perInputImagePrice?.toString(),
 		request: p?.requestPrice?.toString() ?? "0",
 		input_cache_read: p?.cachedInputPrice?.toString() ?? "0",
 		input_cache_read_explicit: p?.cacheReadInputPrice?.toString(),
@@ -993,15 +990,14 @@ function serializePeakPricing(peakPricing: PeakPricing) {
 	};
 }
 
-// Model-level pricing always carries web_search and internal_reasoning.
+// Model-level pricing always carries internal_reasoning. web_search is listed
+// only for models that can search.
 function modelLevelPricing(
 	p: ProviderModelMapping | undefined,
 	discount: string | undefined,
 ) {
-	const fields = buildPricingFields(p, discount);
 	return {
-		...fields,
-		web_search: fields.web_search ?? "0",
+		...buildPricingFields(p, discount),
 		internal_reasoning: "0",
 	};
 }

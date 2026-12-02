@@ -13,7 +13,10 @@ import {
 	getCredentialSetting,
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
-import { buildByokKeyFilter } from "@/chat/tools/resolve-provider-context.js";
+import {
+	buildByokKeyFilter,
+	getAvailableCredits,
+} from "@/chat/tools/resolve-provider-context.js";
 import {
 	getErrorType,
 	isRetryableErrorType,
@@ -73,6 +76,7 @@ import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
 import { usageCost } from "@/lib/usage-cost.js";
+import { buildMusicRequestBody, extractMusicAudio } from "@/speech/music.js";
 import {
 	encodeSpeechEvents,
 	prepareSpeechStream,
@@ -80,9 +84,11 @@ import {
 
 import { RedirectError } from "@llmgateway/actions";
 import {
+	createUpstreamClientRequestId,
 	getGoogleVertexPublisherModelPath,
 	getOpenAiV1Prefix,
 	getProviderHeaders,
+	getUpstreamRequestId,
 	managedCredentialOptions,
 	providerKeyLabel,
 	readProviderKey,
@@ -414,29 +420,6 @@ function findSpeechMapping(modelId: string): {
 	return null;
 }
 
-function getAvailableCredits(
-	organization: InferSelectModel<typeof tables.organization>,
-) {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-
-	return {
-		devPlanCreditsRemaining,
-		chatPlanCreditsRemaining,
-		totalAvailableCredits:
-			regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining,
-	};
-}
-
 async function assertCreditsAvailable(
 	c: Context,
 	organization: InferSelectModel<typeof tables.organization>,
@@ -620,6 +603,13 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	const isElevenLabs = providerId === "elevenlabs";
 	const isAlibaba = providerId === "alibaba";
 	const isGoogleVertex = providerId === "google-vertex";
+	// Lyria returns encoded audio: WAV from Vertex `:predict`, MP3 from the
+	// AI Studio Interactions API.
+	const musicFormat = mapping.musicGenerations
+		? isGoogleVertex
+			? "wav"
+			: "mp3"
+		: undefined;
 	// OpenAI and ElevenLabs both return audio already encoded in the requested
 	// format and bill independently of Gemini's inline-PCM path.
 	const isEncodedPassthrough = isOpenAI || isElevenLabs;
@@ -650,29 +640,34 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 
 	const responseFormat =
 		request.response_format ??
+		musicFormat ??
 		(isEncodedPassthrough && !isGroq ? "mp3" : "wav");
-	const allowedFormats = isGroq
-		? GROQ_RESPONSE_FORMATS
-		: isOpenAI
-			? OPENAI_RESPONSE_FORMATS
-			: isElevenLabs
-				? ELEVENLABS_RESPONSE_FORMATS
-				: isAlibaba
-					? ALIBABA_RESPONSE_FORMATS
-					: GOOGLE_RESPONSE_FORMATS;
+	const allowedFormats = musicFormat
+		? new Set([musicFormat])
+		: isGroq
+			? GROQ_RESPONSE_FORMATS
+			: isOpenAI
+				? OPENAI_RESPONSE_FORMATS
+				: isElevenLabs
+					? ELEVENLABS_RESPONSE_FORMATS
+					: isAlibaba
+						? ALIBABA_RESPONSE_FORMATS
+						: GOOGLE_RESPONSE_FORMATS;
 	if (!allowedFormats.has(responseFormat)) {
 		return c.json(
 			{
 				error: {
-					message: isGroq
-						? `Unsupported response_format '${responseFormat}'. Groq speech models only support 'wav'.`
-						: isOpenAI
-							? `Unsupported response_format '${responseFormat}'.`
-							: isElevenLabs
-								? `Unsupported response_format '${responseFormat}'. ElevenLabs supports 'mp3', 'wav', 'pcm' and 'opus'.`
-								: isAlibaba
-									? `Unsupported response_format '${responseFormat}'. Qwen TTS models only support 'wav'.`
-									: `Unsupported response_format '${responseFormat}'. Gemini speech models only support 'wav' and 'pcm'.`,
+					message: musicFormat
+						? `Unsupported response_format '${responseFormat}'. ${modelDefId} only supports '${musicFormat}'.`
+						: isGroq
+							? `Unsupported response_format '${responseFormat}'. Groq speech models only support 'wav'.`
+							: isOpenAI
+								? `Unsupported response_format '${responseFormat}'.`
+								: isElevenLabs
+									? `Unsupported response_format '${responseFormat}'. ElevenLabs supports 'mp3', 'wav', 'pcm' and 'opus'.`
+									: isAlibaba
+										? `Unsupported response_format '${responseFormat}'. Qwen TTS models only support 'wav'.`
+										: `Unsupported response_format '${responseFormat}'. Gemini speech models only support 'wav' and 'pcm'.`,
 					type: "invalid_request_error",
 					param: "response_format",
 					code: "unsupported_response_format",
@@ -887,17 +882,25 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 							sample_rate: 24000,
 						},
 					}
-				: {
-						contents: [{ role: "user", parts: [googleTextPart] }],
-						generationConfig: {
-							responseModalities: ["AUDIO"],
-							speechConfig: {
-								voiceConfig: {
-									prebuiltVoiceConfig: { voiceName: voice },
+				: musicFormat
+					? buildMusicRequestBody(
+							isGoogleVertex,
+							upstreamModel,
+							request.instructions
+								? `${request.instructions}: ${request.input}`
+								: request.input,
+						)
+					: {
+							contents: [{ role: "user", parts: [googleTextPart] }],
+							generationConfig: {
+								responseModalities: ["AUDIO"],
+								speechConfig: {
+									voiceConfig: {
+										prebuiltVoiceConfig: { voiceName: voice },
+									},
 								},
 							},
-						},
-					};
+						};
 
 	interface SpeechAttempt {
 		providerKey: InferSelectModel<typeof tables.providerKey> | undefined;
@@ -958,6 +961,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				selectionScope: upstreamModel,
 				model: modelDefId,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
 				excludedEnvIndices: excludedEnvKeyIndices,
@@ -992,6 +996,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					selectionScope: upstreamModel,
 					model: modelDefId,
 					variant: envVariant,
+					organizationId: project.organizationId,
 					region: undefined,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
@@ -1088,7 +1093,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				vertexTokenType === "oauth"
 					? ""
 					: `?key=${encodeURIComponent(usedToken)}`;
-			upstreamUrl = `${resolvedBaseUrl}${getGoogleVertexPublisherModelPath(upstreamModel, vertexProjectId, vertexRegion)}:generateContent${vertexAuthQuery}`;
+			upstreamUrl = `${resolvedBaseUrl}${getGoogleVertexPublisherModelPath(upstreamModel, vertexProjectId, vertexRegion)}:${musicFormat ? "predict" : "generateContent"}${vertexAuthQuery}`;
+		} else if (musicFormat) {
+			upstreamUrl = `${resolvedBaseUrl}/v1beta/interactions?key=${encodeURIComponent(usedToken)}`;
 		} else {
 			upstreamUrl = `${resolvedBaseUrl}/v1beta/models/${upstreamModel}:generateContent?key=${encodeURIComponent(usedToken)}`;
 		}
@@ -1139,7 +1146,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 
 	let attempt: SpeechAttempt = await resolveAttempt();
 
-	const describeAttempt = (current: SpeechAttempt) => {
+	const describeAttempt = (
+		current: SpeechAttempt,
+		upstreamClientRequestId?: string | null,
+	) => {
 		// BYOK only when the organization's own key served the attempt; a
 		// platform-managed credential is LLM Gateway's key and bills as credits.
 		const credentialSource: RoutingCredentialSource = current.providerKey
@@ -1176,6 +1186,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				userAgent,
 				rawRequest: rawBody,
 				upstreamRequest: current.requestBody,
+				upstreamClientRequestId,
 			}),
 		};
 	};
@@ -1217,6 +1228,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			signal: c.req.raw.signal,
 			imagesAllowed: classifierAllowed("openai"),
 			classifierAllowed,
+			origin: {
+				endpoint: "speech",
+				model: modelDefId,
+				zeroDataRetention: compliancePolicy?.zeroDataRetention === true,
+			},
 		});
 		tieredContentFilter = started.outcome;
 		pendingTieredContentFilter = started.pending;
@@ -1343,6 +1359,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	try {
 		while (true) {
 			const attemptLogId = shortid();
+			const upstreamClientRequestId = createUpstreamClientRequestId(providerId);
 			const {
 				usedApiKeyHash,
 				credentialSource,
@@ -1350,7 +1367,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				keyLabel,
 				usedProviderKey,
 				baseLogEntry,
-			} = describeAttempt(attempt);
+			} = describeAttempt(attempt, upstreamClientRequestId);
 
 			let upstreamResponse: Response;
 			const fetchSignal = createCombinedSignal(controller);
@@ -1369,6 +1386,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 							...getProviderHeaders(providerId, attempt.usedToken, {
 								requestId,
 								tokenType: attempt.vertexTokenType,
+								clientRequestId: upstreamClientRequestId,
 							}),
 						},
 						body: JSON.stringify(attempt.requestBody),
@@ -1539,6 +1557,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			}
 
 			const duration = Date.now() - startedAt;
+			const upstreamRequestId = getUpstreamRequestId(
+				providerId,
+				upstreamResponse.headers,
+			);
 
 			if (!upstreamResponse.ok) {
 				const upstreamText = await upstreamResponse.text();
@@ -1609,6 +1631,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					{
 						...baseLogEntry,
 						id: willRetry ? attemptLogId : finalLogId,
+						upstreamRequestId,
 						routingMetadata: buildSpeechRoutingMetadata(
 							usedApiKeyHash,
 							credentialSource,
@@ -1828,6 +1851,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 								{
 									...baseLogEntry,
 									id: finalLogId,
+									upstreamRequestId,
 									routingMetadata: buildSpeechRoutingMetadata(
 										usedApiKeyHash,
 										credentialSource,
@@ -1981,6 +2005,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						{
 							...baseLogEntry,
 							id: finalLogId,
+							upstreamRequestId,
 							routingMetadata: buildSpeechRoutingMetadata(
 								usedApiKeyHash,
 								credentialSource,
@@ -2049,10 +2074,13 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				}
 
 				const characters = request.input.length;
-				const inputCharacterPrice = Number(mapping.inputCharacterPrice ?? "0");
-				const inputCost = characters * inputCharacterPrice;
-				const requestCost = Number(mapping.requestPrice ?? "0");
-				const cost = inputCost + requestCost;
+				const inputCostDecimal = new Decimal(characters).mul(
+					mapping.inputCharacterPrice ?? "0",
+				);
+				const requestCostDecimal = new Decimal(mapping.requestPrice ?? "0");
+				const inputCost = inputCostDecimal.toNumber();
+				const requestCost = requestCostDecimal.toNumber();
+				const cost = inputCostDecimal.plus(requestCostDecimal).toNumber();
 
 				routingAttempts.push(
 					buildRoutingAttempt(
@@ -2075,6 +2103,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					{
 						...baseLogEntry,
 						id: finalLogId,
+						upstreamRequestId,
 						routingMetadata: buildSpeechRoutingMetadata(
 							usedApiKeyHash,
 							credentialSource,
@@ -2139,23 +2168,29 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			}
 
 			// Google (AI Studio or Vertex): parse the inline PCM audio from the
-			// JSON generateContent response — both return the same shape.
+			// JSON generateContent response — both return the same shape. Lyria
+			// returns encoded audio in a `:predict` or Interactions response.
 			const upstreamText = await upstreamResponse.text();
 			const responseSize = upstreamText.length;
-			let upstreamJson: GeminiResponse = {};
+			let parsedJson: unknown = {};
 			if (upstreamText) {
 				try {
-					upstreamJson = JSON.parse(upstreamText) as GeminiResponse;
+					parsedJson = JSON.parse(upstreamText);
 				} catch {
-					upstreamJson = {};
+					parsedJson = {};
 				}
 			}
+			const upstreamJson = (parsedJson ?? {}) as GeminiResponse;
 
-			// Extract the audio payload from the Gemini response.
 			const parts = upstreamJson.candidates?.[0]?.content?.parts ?? [];
 			const audioPart = parts.find(hasInlineAudio);
-			const base64Audio: string | undefined = audioPart?.inlineData.data;
-			const audioMimeType: string | undefined = audioPart?.inlineData.mimeType;
+			const musicAudio = musicFormat ? extractMusicAudio(parsedJson) : null;
+			const base64Audio: string | undefined = musicAudio
+				? musicAudio.data
+				: audioPart?.inlineData.data;
+			const audioMimeType: string | undefined = musicAudio
+				? musicAudio.mimeType
+				: audioPart?.inlineData.mimeType;
 
 			if (!base64Audio) {
 				const finishReason =
@@ -2187,6 +2222,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					{
 						...baseLogEntry,
 						id: finalLogId,
+						upstreamRequestId,
 						routingMetadata: buildSpeechRoutingMetadata(
 							usedApiKeyHash,
 							credentialSource,
@@ -2259,30 +2295,42 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			const out =
 				responseFormat === "pcm"
 					? pcm
-					: wavPcm
+					: musicAudio || wavPcm
 						? audio
 						: pcmToWav(pcm, sampleRate);
-			const contentType = responseFormat === "pcm" ? "audio/pcm" : "audio/wav";
+			const contentType =
+				responseFormat === "pcm"
+					? "audio/pcm"
+					: responseFormat === "mp3"
+						? "audio/mpeg"
+						: "audio/wav";
 
 			const usage = upstreamJson.usageMetadata ?? {};
-			const promptTokens =
-				typeof usage.promptTokenCount === "number"
+			const promptTokens = musicAudio
+				? musicAudio.inputTokens
+				: typeof usage.promptTokenCount === "number"
 					? usage.promptTokenCount
 					: null;
-			const audioOutputTokens =
-				typeof usage.candidatesTokenCount === "number"
+			const audioOutputTokens = musicAudio
+				? musicAudio.outputTokens
+				: typeof usage.candidatesTokenCount === "number"
 					? usage.candidatesTokenCount
 					: null;
 
-			const inputPrice = Number(mapping.inputPrice ?? "0");
-			const outputAudioPrice = Number(
+			const inputCostDecimal = new Decimal(promptTokens ?? 0).mul(
+				mapping.inputPrice ?? "0",
+			);
+			const outputCostDecimal = new Decimal(audioOutputTokens ?? 0).mul(
 				mapping.outputAudioPrice ?? mapping.outputPrice ?? "0",
 			);
-			const inputCost = promptTokens !== null ? promptTokens * inputPrice : 0;
-			const outputCost =
-				audioOutputTokens !== null ? audioOutputTokens * outputAudioPrice : 0;
-			const requestCost = Number(mapping.requestPrice ?? "0");
-			const cost = inputCost + outputCost + requestCost;
+			const requestCostDecimal = new Decimal(mapping.requestPrice ?? "0");
+			const inputCost = inputCostDecimal.toNumber();
+			const outputCost = outputCostDecimal.toNumber();
+			const requestCost = requestCostDecimal.toNumber();
+			const cost = inputCostDecimal
+				.plus(outputCostDecimal)
+				.plus(requestCostDecimal)
+				.toNumber();
 			const totalTokens =
 				promptTokens !== null || audioOutputTokens !== null
 					? (promptTokens ?? 0) + (audioOutputTokens ?? 0)
@@ -2309,6 +2357,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				{
 					...baseLogEntry,
 					id: finalLogId,
+					upstreamRequestId,
 					routingMetadata: buildSpeechRoutingMetadata(
 						usedApiKeyHash,
 						credentialSource,
@@ -2341,7 +2390,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					imageInputCost: null,
 					imageOutputCost: null,
 					cost,
-					estimatedCost: promptTokens === null || audioOutputTokens === null,
+					// Lyria bills a flat price per track; tokens are informational.
+					estimatedCost:
+						!musicAudio &&
+						(promptTokens === null || audioOutputTokens === null),
 					discount: null,
 					pricingTier: null,
 					dataStorageCost: calculateDataStorageCost(

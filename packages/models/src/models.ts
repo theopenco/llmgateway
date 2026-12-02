@@ -1,4 +1,5 @@
 import { alibabaModels } from "./models/alibaba.js";
+import { amazonModels } from "./models/amazon.js";
 import { anthropicModels } from "./models/anthropic.js";
 import { atlascloudModels } from "./models/atlascloud.js";
 import { atriaModels } from "./models/atria.js";
@@ -474,6 +475,17 @@ export interface ProviderModelMapping {
 	 */
 	perImagePrice?: Record<string, Price>;
 	/**
+	 * Price per input (reference) image in USD, for image models whose
+	 * provider bills each reference image at a flat rate (e.g. ByteDance
+	 * Seedream 5.5). Billed per input image on top of the output price.
+	 */
+	perInputImagePrice?: Price;
+	/**
+	 * Per-image prices by output pixel area, ascending, for providers that bill
+	 * by area band. Used when a `WIDTHxHEIGHT` size has no `perImagePrice` key.
+	 */
+	perImagePriceByPixels?: Array<{ upToPixels: number; price: Price }>;
+	/**
 	 * Pricing tiers for models with context-length based pricing.
 	 * When set, inputPrice and outputPrice represent the base tier.
 	 * Tiers should be sorted by upToTokens in ascending order.
@@ -665,8 +677,11 @@ export interface ProviderModelMapping {
 	reasoningOutput?: "omit";
 	/** Overrides the provider default for credential-bound reasoning payloads. */
 	encryptedReasoning?: boolean;
-	/** Responses API reasoning summary mode. Defaults to detailed. */
-	reasoningSummary?: "auto" | "detailed";
+	/**
+	 * Responses API reasoning summary mode. Defaults to detailed; `omit` sends
+	 * no summary request.
+	 */
+	reasoningSummary?: "auto" | "detailed" | "omit";
 	/**
 	 * Whether this model supports explicit reasoning.max_tokens parameter.
 	 * When true, users can specify the exact token budget for reasoning instead of using reasoning_effort levels.
@@ -860,6 +875,12 @@ export interface ProviderModelMapping {
 	 * which returns binary audio rather than a chat completion.
 	 */
 	speechGenerations?: boolean;
+	/**
+	 * Whether this speech mapping is a prompt-to-music model (e.g. Lyria). The
+	 * /v1/audio/speech `input` is the music prompt, `voice` is ignored, and the
+	 * flat `requestPrice` bills each generated track.
+	 */
+	musicGenerations?: boolean;
 	/**
 	 * Whether this model uses the dedicated realtime WebSocket API.
 	 * When true, sessions are served by the gateway's /v1/realtime endpoint
@@ -1119,4 +1140,5 @@ export const models = [
 	...stepfunModels,
 	...ibmModels,
 	...reflectionModels,
+	...amazonModels,
 ] as const satisfies ModelDefinition[];

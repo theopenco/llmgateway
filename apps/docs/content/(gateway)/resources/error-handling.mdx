@@ -20,7 +20,7 @@ Errors on the OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/decision
 		"message": "Unauthorized: LLMGateway API key reached its usage limit.",
 		"type": "invalid_request_error",
 		"param": null,
-		"code": "invalid_api_key"
+		"code": "api_key_usage_limit_exceeded"
 	}
 }
 ```
@@ -56,10 +56,14 @@ For **gateway-raised** errors (authentication failures, usage limits, validation
 | 5xx    | `api_error`             | _(`null`)_               |
 
 <Callout type="info">
-	Validation errors raised before a request reaches a provider often include a
-	more specific `code` and a `param` pointing at the offending field — for
-	example `invalid_json`, `model_not_found`, or
-	`unsupported_parameter_combination`.
+	Gateway errors may carry a more specific `code` than the per-status default
+	above. Validation errors raised before a request reaches a provider often
+	include one plus a `param` pointing at the offending field — for example
+	`invalid_json`, `model_not_found`, or `unsupported_parameter_combination` —
+	and some limit errors carry a specific code without a `param` (it stays
+	`null`): a key that reached its usage limit returns `401` with
+	`api_key_usage_limit_exceeded`, and a member over their spend budget returns
+	`403` with `member_budget_exceeded`.
 </Callout>
 
 ## Compressed Request Bodies
@@ -136,8 +140,11 @@ By default the filter only records its findings. Blocking can be active for some
 - **Images**: HTTP `200` with an empty `data` array.
 - **Videos**: HTTP `403` with the explanation in `error.message`; no job is created.
 - **Speech** (`/v1/audio/speech`): HTTP `403` with the explanation in `error.message`; the `input` text is screened and no audio is generated.
+- **Embeddings** (`/v1/embeddings`): screened only where LLM Gateway has turned embeddings screening on. HTTP `403` with the explanation in `error.message`; text inputs are screened (token-ID inputs are not) and no embeddings are generated.
 
 A moderation outage never fails a request: if the moderation model is unavailable, the request goes through as normal.
+
+When the deciding classifier flags a request for abuse, such as child safety, sexual content, or cyber abuse, LLM Gateway may keep an encrypted copy of it for trust and safety review — whether or not it was blocked, on every plan except Enterprise (unless your agreement provides for it), and regardless of your [data retention](/features/data-retention#flagged-content) setting. Apparent child sexual abuse material is reported to NCMEC. See Section 6 of the [Terms of Use](https://llmgateway.io/legal/terms).
 
 An occasional block is not a problem. From October 15, 2026, a high rate or volume of content filter violations can get the account rate-limited, restricted, suspended, or terminated at our discretion — see Section 6 of the [Terms of Use](https://llmgateway.io/legal/terms).
 

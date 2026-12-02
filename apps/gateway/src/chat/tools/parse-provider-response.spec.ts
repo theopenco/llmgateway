@@ -55,6 +55,44 @@ describe("parseProviderResponse", () => {
 			expect(result.content).toBe("Current news summary.");
 			expect(result.webSearchCount).toBe(1);
 		});
+
+		it("reads the top-level web_search sources as one search", () => {
+			const json = {
+				choices: [
+					{
+						message: { role: "assistant", content: "Answer [ref_1]." },
+						finish_reason: "stop",
+					},
+				],
+				web_search: [
+					{ title: "A", link: "https://example.com/a", refer: "ref_1" },
+					{ title: "B", link: "https://example.com/b", refer: "ref_2" },
+				],
+				usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+			};
+
+			const result = parseProviderResponse(
+				"zai",
+				"glm-5.2",
+				json,
+				[],
+				true,
+				false,
+				true,
+			);
+
+			expect(result.webSearchCount).toBe(1);
+			expect(result.annotations).toEqual([
+				{
+					type: "url_citation",
+					url_citation: { url: "https://example.com/a", title: "A" },
+				},
+				{
+					type: "url_citation",
+					url_citation: { url: "https://example.com/b", title: "B" },
+				},
+			]);
+		});
 	});
 
 	describe("tencent hy image generation", () => {
@@ -360,6 +398,101 @@ describe("parseProviderResponse", () => {
 			expect(result.webSearchCount).toBe(2);
 		});
 
+		it("adds every web_search_call source after the inline citations", () => {
+			const json = {
+				id: "resp_ws",
+				status: "completed",
+				output: [
+					{
+						type: "web_search_call",
+						status: "completed",
+						action: {
+							type: "search",
+							query: "q",
+							sources: [
+								{ type: "url", url: "https://example.com/cited" },
+								{ type: "url", url: "https://example.com/read" },
+								{ type: "api", name: "oai-sports" },
+							],
+						},
+					},
+					{
+						type: "message",
+						id: "msg_1",
+						role: "assistant",
+						content: [
+							{
+								type: "output_text",
+								text: "answer",
+								annotations: [
+									{
+										type: "url_citation",
+										url: "https://example.com/cited",
+										title: "Cited",
+										start_index: 0,
+										end_index: 6,
+									},
+								],
+							},
+						],
+					},
+				],
+				usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+			};
+
+			const result = parseProviderResponse("openai", "gpt-5", json);
+
+			expect(result.webSearchCount).toBe(1);
+			expect(result.annotations).toEqual([
+				{
+					type: "url_citation",
+					url_citation: {
+						url: "https://example.com/cited",
+						title: "Cited",
+						start_index: 0,
+						end_index: 6,
+					},
+				},
+				{
+					type: "url_citation",
+					url_citation: { url: "https://example.com/read" },
+				},
+			]);
+		});
+
+		it("keeps web_search_call sources on a response without a message", () => {
+			const json = {
+				id: "resp_ws_tool",
+				status: "completed",
+				output: [
+					{
+						type: "web_search_call",
+						status: "completed",
+						action: {
+							type: "search",
+							sources: [{ type: "url", url: "https://example.com/read" }],
+						},
+					},
+					{
+						type: "function_call",
+						call_id: "call_1",
+						name: "lookup",
+						arguments: "{}",
+					},
+				],
+				usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+			};
+
+			const result = parseProviderResponse("openai", "gpt-5", json);
+
+			expect(result.annotations).toEqual([
+				{
+					type: "url_citation",
+					url_citation: { url: "https://example.com/read" },
+				},
+			]);
+		});
+
 		it("leaves reasoningDetails null when reasoning items carry no encrypted content", () => {
 			const json = {
 				id: "resp_123",
@@ -586,6 +719,57 @@ describe("parseProviderResponse", () => {
 
 			expect(result.promptTokens).toBe(268);
 			expect(result.imageInputTokens).toBe(258);
+		});
+
+		it("adds toolUsePromptTokenCount to the total", () => {
+			const result = parseProviderResponse(
+				"google-ai-studio",
+				"gemini-2.5-flash",
+				{
+					candidates: [
+						{
+							content: { role: "model", parts: [{ text: "Answer" }] },
+							finishReason: "STOP",
+						},
+					],
+					usageMetadata: {
+						promptTokenCount: 100,
+						candidatesTokenCount: 40,
+						toolUsePromptTokenCount: 25,
+						totalTokenCount: 165,
+					},
+				},
+			);
+
+			expect(result.promptTokens).toBe(100);
+			expect(result.completionTokens).toBe(40);
+			expect(result.totalTokens).toBe(165);
+		});
+
+		it("does not double-count reasoning when toolUse equals thoughts", () => {
+			const result = parseProviderResponse(
+				"google-ai-studio",
+				"gemini-2.5-flash",
+				{
+					candidates: [
+						{
+							content: { role: "model", parts: [{ text: "Answer" }] },
+							finishReason: "STOP",
+						},
+					],
+					usageMetadata: {
+						promptTokenCount: 100,
+						candidatesTokenCount: 40,
+						thoughtsTokenCount: 25,
+						toolUsePromptTokenCount: 25,
+						totalTokenCount: 190,
+					},
+				},
+			);
+
+			expect(result.promptTokens).toBe(100);
+			expect(result.completionTokens).toBe(65);
+			expect(result.totalTokens).toBe(190);
 		});
 	});
 
@@ -1160,6 +1344,89 @@ describe("parseProviderResponse", () => {
 			const result = parseProviderResponse("novita", "qwen3.8-27b", json);
 
 			expect(result.finishReason).toBe("tool_calls");
+		});
+	});
+
+	describe("mistral json code fence unwrapping", () => {
+		const responseWith = (content: string) => ({
+			choices: [
+				{
+					message: { content, role: "assistant" },
+					finish_reason: "stop",
+				},
+			],
+			usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+		});
+
+		it("unwraps a reply that is a single json code block", () => {
+			const result = parseProviderResponse(
+				"mistral",
+				"mistral-large-latest",
+				responseWith('```json\n{"a": 1}\n```'),
+			);
+
+			expect(result.content).toBe('{"a":1}');
+		});
+
+		it("keeps prose around a json code example", () => {
+			const content =
+				'Here is an example:\n```json\n{"a": 1}\n```\nThen send it.';
+			const result = parseProviderResponse(
+				"mistral",
+				"mistral-large-latest",
+				responseWith(content),
+			);
+
+			expect(result.content).toBe(content);
+		});
+
+		it("keeps a reply with several json code blocks", () => {
+			const content = '```json\n{"a": 1}\n```\nor\n```json\n{"b": 2}\n```';
+			const result = parseProviderResponse(
+				"novita",
+				"glm-4",
+				responseWith(content),
+			);
+
+			expect(result.content).toBe(content);
+		});
+
+		it.each(["mistral", "novita"] as const)(
+			"unwraps a %s json block surrounded by prose when JSON output was requested",
+			(provider) => {
+				const result = parseProviderResponse(
+					provider,
+					"mistral-large-latest",
+					responseWith(
+						'Here is the result:\n```json\n{"a": 1}\n```\nLet me know if you need more.',
+					),
+					[],
+					true,
+					false,
+					false,
+					false,
+					{ jsonOutputRequested: true },
+				);
+
+				expect(result.content).toBe('{"a":1}');
+			},
+		);
+
+		it("keeps prose around an invalid json block when JSON output was requested", () => {
+			const content = 'Result:\n```json\n{"a": \n```';
+			const result = parseProviderResponse(
+				"mistral",
+				"mistral-large-latest",
+				responseWith(content),
+				[],
+				true,
+				false,
+				false,
+				false,
+				{ jsonOutputRequested: true },
+			);
+
+			expect(result.content).toBe(content);
 		});
 	});
 

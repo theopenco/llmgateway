@@ -97,8 +97,8 @@ vi.mock("./leases.js", () => ({
 }));
 
 vi.mock("./preflight.js", () => ({
-	getAvailableCredits: (org: { credits?: string }) =>
-		parseFloat(org.credits ?? "0"),
+	getRealtimeCreditBalance: (org: { credits?: string }) =>
+		new Decimal(org.credits ?? "0"),
 }));
 
 class FakeSocket extends EventEmitter {
@@ -1582,6 +1582,32 @@ describe("RealtimeProxySession duration-billed sessions", () => {
 		await flush();
 		// Nothing accrued after the last report, so close bills nothing more.
 		expect(recordRealtimeResponse).toHaveBeenCalledTimes(2);
+	});
+
+	it("bills an audio-seconds-only report without closing the session", async () => {
+		const { client, session, clientSends, upstreamSends } =
+			await openSession(createXaiSession());
+
+		clientSends({ type: "response.create" });
+		await flush();
+		upstreamSends({ type: "response.created", response: { id: "resp_1" } });
+		upstreamSends({
+			type: "response.done",
+			response: { id: "resp_1", status: "completed", usage: {} },
+			usage: { billable_audio_seconds: 90, output_audio_seconds: 1.26 },
+		});
+		await flush();
+
+		expect(recordRealtimeResponse).toHaveBeenCalledTimes(1);
+		const input = vi.mocked(recordRealtimeResponse).mock.calls[0][0];
+		// 90 s at $4.80/h = $0.12, no tokens.
+		expect(input.costs.totalCost.toString()).toBe("0.12");
+		expect(input.usage.totalTokens).toBe(0);
+		expect(client.sent.some((m) => m.includes("response.done"))).toBe(true);
+		expect(client.closed).toHaveLength(0);
+
+		session.shutdown(1000, "test_done");
+		await flush();
 	});
 
 	it("bills unreported session time and text inputs on close", async () => {

@@ -14,11 +14,16 @@ import {
 } from "@/lib/organization-deletion.js";
 import { providerCompliancePolicySchema } from "@/lib/provider-compliance-policy.js";
 import {
+	getNetPaidTopUps,
+	REFERRAL_MIN_NET_TOP_UPS_USD,
+} from "@/lib/referral-eligibility.js";
+import {
 	computeSelfRefundEligibility,
 	executeSelfRefund,
 	hasRefundAction,
 	refundFeedbackBodySchema,
 } from "@/lib/self-refund.js";
+import { assertSsoDomainsUnclaimed } from "@/lib/sso-domains.js";
 import {
 	getUserProjectIds,
 	getAdminOrganizationIds,
@@ -32,6 +37,7 @@ import {
 	isInvoiceableTransaction,
 	isRefundTransaction,
 } from "@/utils/invoice.js";
+import { resolveInvoiceBillingDetails } from "@/utils/plan-billing.js";
 import {
 	providerCacheAutoTtlSchema,
 	providerCacheControlModeSchema,
@@ -67,6 +73,7 @@ import {
 	tables,
 	projectHourlyStats,
 	getEffectiveProviders,
+	invalidateOrganizationsCache,
 } from "@llmgateway/db";
 import {
 	GATEWAY_WEB_SEARCH_ENGINE_IDS,
@@ -212,8 +219,15 @@ const projectSchema = z.object({
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable(),
 });
 
+// Names land in email subjects and headers, so control characters are refused.
+const organizationNameSchema = z
+	.string()
+	.min(1)
+	.max(255)
+	.regex(/^\P{Cc}*$/u, "Name cannot contain control characters");
+
 const createOrganizationSchema = z.object({
-	name: z.string().min(1).max(255),
+	name: organizationNameSchema,
 });
 
 // Logos are stored inline as small base64 data URLs (no object storage).
@@ -225,7 +239,7 @@ const LOGO_DATA_URL_REGEX =
 	/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
 
 const updateOrganizationSchema = z.object({
-	name: z.string().min(1).max(255).optional(),
+	name: organizationNameSchema.optional(),
 	logo: z
 		.string()
 		.max(LOGO_MAX_CHARS)
@@ -325,6 +339,10 @@ const transactionSchema = z.object({
 	description: z.string().nullable(),
 	relatedTransactionId: z.string().nullable(),
 	refundReason: z.string().nullable(),
+	// Off-Stripe channel and its reference, set on manual payments and
+	// enterprise license fees.
+	paymentMethod: z.enum(["wire", "crypto", "paypal", "other"]).nullable(),
+	externalReference: z.string().nullable(),
 	// Self-refund eligibility, present only on refund-candidate purchase types.
 	refund: refundEligibilitySchema.optional(),
 });
@@ -542,26 +560,32 @@ organization.openapi(createOrganization, async (c) => {
 		});
 	}
 
-	const [newOrganization] = await db
-		.insert(tables.organization)
-		.values({
-			name,
-			billingEmail: user.email,
-			// A flagged user cannot escape the block by creating a fresh org.
-			riskFlagged: await isUserHighRisk(user.id),
-		})
-		.returning();
+	// A flagged user cannot escape the block by creating a fresh org.
+	const riskFlagged = await isUserHighRisk(user.id);
 
-	await db.insert(tables.userOrganization).values({
-		userId: user.id,
-		organizationId: newOrganization.id,
-		role: "owner",
-	});
+	const newOrganization = await db.transaction(async (tx) => {
+		const [org] = await tx
+			.insert(tables.organization)
+			.values({
+				name,
+				billingEmail: user.email,
+				riskFlagged,
+			})
+			.returning();
 
-	await db.insert(tables.project).values({
-		name: "Default Project",
-		organizationId: newOrganization.id,
-		mode: "hybrid",
+		await tx.insert(tables.userOrganization).values({
+			userId: user.id,
+			organizationId: org.id,
+			role: "owner",
+		});
+
+		await tx.insert(tables.project).values({
+			name: "Default Project",
+			organizationId: org.id,
+			mode: "hybrid",
+		});
+
+		return org;
 	});
 
 	await logAuditEvent({
@@ -888,6 +912,7 @@ organization.openapi(updateOrganization, async (c) => {
 						"Invalid or disallowed domain. Use a corporate domain like acme.com (consumer email domains are not allowed).",
 				});
 			}
+			await assertSsoDomainsUnclaimed([normalized], id);
 			normalizedSsoDomain = normalized;
 		}
 	}
@@ -1363,6 +1388,10 @@ organization.openapi(deleteOrganization, async (c) => {
 		});
 	}
 
+	// The write above bypasses the query cache; evict the gateway's cached org
+	// row so deletion takes effect on the next request.
+	await invalidateOrganizationsCache([id]);
+
 	await logAuditEvent({
 		organizationId: id,
 		userId: user.id,
@@ -1744,8 +1773,13 @@ organization.openapi(downloadTransactionInvoice, async (c) => {
 				})
 			: null;
 
+	const billingDetails = await resolveInvoiceBillingDetails(org);
 	const pdf = await generateInvoicePDF(
-		buildInvoiceDataForTransaction(transaction, org, originalTransaction),
+		buildInvoiceDataForTransaction(
+			transaction,
+			{ id: org.id, name: org.name, ...billingDetails },
+			originalTransaction,
+		),
 	);
 
 	const prefix = isRefundTransaction(transaction.type)
@@ -1773,6 +1807,9 @@ const getReferralStats = createRoute({
 				"application/json": {
 					schema: z.object({
 						referredCount: z.number(),
+						netPaidTopUps: z.string(),
+						minNetTopUps: z.number(),
+						eligible: z.boolean(),
 					}),
 				},
 			},
@@ -1798,16 +1835,22 @@ organization.openapi(getReferralStats, async (c) => {
 		});
 	}
 
-	const referrals = await db.query.referral.findMany({
-		where: {
-			referrerOrganizationId: {
-				eq: id,
+	const [referrals, netPaidTopUps] = await Promise.all([
+		db.query.referral.findMany({
+			where: {
+				referrerOrganizationId: {
+					eq: id,
+				},
 			},
-		},
-	});
+		}),
+		getNetPaidTopUps(id),
+	]);
 
 	return c.json({
 		referredCount: referrals.length,
+		netPaidTopUps: netPaidTopUps.toFixed(2),
+		minNetTopUps: REFERRAL_MIN_NET_TOP_UPS_USD,
+		eligible: netPaidTopUps.greaterThanOrEqualTo(REFERRAL_MIN_NET_TOP_UPS_USD),
 	});
 });
 

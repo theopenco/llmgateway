@@ -32,6 +32,7 @@ import {
 	Wallet,
 	Zap,
 	Stamp,
+	TrendingUp,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -90,6 +91,7 @@ const navItems: NavItem[] = [
 		icon: Building2,
 		match: "prefix",
 	},
+	{ href: "/growth", label: "Growth", icon: TrendingUp, match: "prefix" },
 	{ href: "/crm", label: "Enterprise CRM", icon: Handshake, match: "prefix" },
 	{ href: "/devpass", label: "DevPass", icon: Sparkles, match: "prefix" },
 	{
@@ -245,6 +247,7 @@ interface AdminShellProps {
 	 * on every full page load.
 	 */
 	signedIn: boolean;
+	defaultSidebarOpen: boolean;
 }
 
 function MobileHeader() {
@@ -279,7 +282,11 @@ function MobileHeader() {
 	);
 }
 
-export function AdminShell({ children, signedIn }: AdminShellProps) {
+export function AdminShell({
+	children,
+	signedIn,
+	defaultSidebarOpen,
+}: AdminShellProps) {
 	const pathname = usePathname();
 	const router = useRouter();
 	const { signOut } = useAuth();
@@ -335,7 +342,7 @@ export function AdminShell({ children, signedIn }: AdminShellProps) {
 	};
 
 	return (
-		<SidebarProvider>
+		<SidebarProvider defaultOpen={defaultSidebarOpen}>
 			<Sidebar variant="inset">
 				<SidebarHeader className="border-b border-sidebar-border/60">
 					<div className="flex h-12 items-center justify-between px-2">
