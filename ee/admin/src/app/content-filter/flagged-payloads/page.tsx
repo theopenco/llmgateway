@@ -105,29 +105,40 @@ function FilterChip({
 	label,
 	count,
 }: {
-	href: string;
+	// Omitted for a breakdown entry that cannot be filtered on.
+	href?: string;
 	active: boolean;
 	label: string;
 	count?: number;
 }) {
+	const content = (
+		<>
+			<span className={label.includes("/") ? "font-mono text-xs" : undefined}>
+				{label}
+			</span>
+			{count !== undefined ? (
+				<span
+					className={
+						active
+							? "tabular-nums opacity-80"
+							: "tabular-nums text-muted-foreground"
+					}
+				>
+					{count.toLocaleString()}
+				</span>
+			) : null}
+		</>
+	);
+	if (!href) {
+		return (
+			<Button size="sm" variant="outline" disabled>
+				{content}
+			</Button>
+		);
+	}
 	return (
 		<Button asChild size="sm" variant={active ? "default" : "outline"}>
-			<Link href={href}>
-				<span className={label.includes("/") ? "font-mono text-xs" : undefined}>
-					{label}
-				</span>
-				{count !== undefined ? (
-					<span
-						className={
-							active
-								? "tabular-nums opacity-80"
-								: "tabular-nums text-muted-foreground"
-						}
-					>
-						{count.toLocaleString()}
-					</span>
-				) : null}
-			</Link>
+			<Link href={href}>{content}</Link>
 		</Button>
 	);
 }
@@ -205,11 +216,16 @@ export default async function FlaggedPayloadsPage({
 		return (
 			<FilterChip
 				key={`${mapping.provider}/${mapping.model ?? ""}`}
-				href={pageHref({
-					...filters,
-					provider: mapping.provider,
-					model: active ? undefined : (mapping.model ?? undefined),
-				})}
+				// Rows without a model have no model filter to select.
+				href={
+					mapping.model === null
+						? undefined
+						: pageHref({
+								...filters,
+								provider: mapping.provider,
+								model: active ? undefined : mapping.model,
+							})
+				}
 				active={active}
 				label={`${mapping.provider}/${mapping.model ?? "—"}`}
 				count={mapping.count}
