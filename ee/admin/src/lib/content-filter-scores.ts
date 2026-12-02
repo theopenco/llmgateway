@@ -1,11 +1,3 @@
-export const CSAM_CATEGORY = "sexual/minors";
-
-/** The gateway's tier thresholds when no env override is set. */
-export const DEFAULT_TIER_THRESHOLDS: Record<string, number> = {
-	strict: 0.5,
-	lenient: 0.9,
-};
-
 export const TIER_THRESHOLD_CANDIDATES = [0.3, 0.5, 0.75, 0.9, 0.95];
 
 /** Requests scoring above `threshold`; null unless it is a bucket edge. */

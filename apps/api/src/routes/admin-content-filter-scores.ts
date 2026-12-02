@@ -10,6 +10,7 @@ import {
 	CONTENT_FILTER_SCORE_BUCKET_EDGES,
 	contentFilterHourlyScoreStats,
 	db,
+	gte,
 	sql,
 } from "@llmgateway/db";
 
@@ -34,6 +35,9 @@ const scoresResponseSchema = z
 		// Upper bounds of buckets 0..n-2; the last bucket is above the last edge.
 		bucketEdges: z.array(z.number()),
 		csamScoreThreshold: z.number(),
+		// First hour with data; later than the window start while the rollup
+		// has not covered the whole window yet.
+		earliestHour: z.string().nullable(),
 		histograms: z.array(
 			z.object({
 				classifier: z.string(),
@@ -81,7 +85,7 @@ adminContentFilterScores.openapi(getScores, async (c) => {
 	const stats = contentFilterHourlyScoreStats;
 
 	// Grouped by classifier, not role, like the classifier comparison.
-	const [result, settings] = await Promise.all([
+	const [result, [earliest], settings] = await Promise.all([
 		db.execute<ScoreBucketRow>(sql`
 			select
 				${stats.classifier} as classifier,
@@ -92,9 +96,17 @@ adminContentFilterScores.openapi(getScores, async (c) => {
 				sum(entry.count)::bigint as count
 			from ${stats}
 			cross join lateral unnest(${stats.scoreBuckets}) with ordinality as entry(count, ordinality)
-			where ${stats.hourTimestamp} >= ${windowStart.toISOString()}::timestamp
+			where ${gte(stats.hourTimestamp, windowStart)}
 			group by 1, 2, 3, 4, 5
 		`),
+		db
+			.select({
+				hour: sql<
+					string | null
+				>`to_char(min(${stats.hourTimestamp}), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+			})
+			.from(stats)
+			.where(gte(stats.hourTimestamp, windowStart)),
 		getContentFilterSettings(),
 	]);
 
@@ -141,6 +153,7 @@ adminContentFilterScores.openapi(getScores, async (c) => {
 		window,
 		bucketEdges: [...CONTENT_FILTER_SCORE_BUCKET_EDGES],
 		csamScoreThreshold: settings.csamScoreThreshold,
+		earliestHour: earliest?.hour ?? null,
 		histograms: Array.from(histograms.values()).sort(
 			(a, b) =>
 				a.classifier.localeCompare(b.classifier) ||

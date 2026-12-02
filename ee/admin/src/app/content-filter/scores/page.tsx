@@ -26,13 +26,15 @@ import {
 import {
 	bucketLabels,
 	countAbove,
-	CSAM_CATEGORY,
-	DEFAULT_TIER_THRESHOLDS,
 	sumBuckets,
 	TIER_THRESHOLD_CANDIDATES,
 } from "@/lib/content-filter-scores";
 import { cn } from "@/lib/utils";
 
+import {
+	CONTENT_FILTER_CSAM_CATEGORY as CSAM_CATEGORY,
+	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
+} from "@llmgateway/shared";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { ContentFilterViolationsWindow } from "@/lib/content-filter-ranking";
@@ -43,7 +45,14 @@ const WINDOWS: { value: ContentFilterViolationsWindow; label: string }[] = [
 	{ value: "30d", label: "30 days" },
 ];
 
-const LEVELS = ["strict", "lenient"];
+const DEFAULT_TIER_THRESHOLDS: Record<string, number> =
+	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS;
+const LEVEL_ORDER = Object.keys(DEFAULT_TIER_THRESHOLDS);
+
+function levelRank(level: string): number {
+	const index = LEVEL_ORDER.indexOf(level);
+	return index === -1 ? LEVEL_ORDER.length : index;
+}
 
 const percentFormatter = new Intl.NumberFormat("en-US", {
 	style: "percent",
@@ -115,6 +124,9 @@ export default async function ContentFilterScoresPage({
 	);
 
 	const categories = Array.from(new Set(selected.map((row) => row.category)));
+	const levels = Array.from(new Set(selected.map((row) => row.level))).sort(
+		(a, b) => levelRank(a) - levelRank(b),
+	);
 	const byCategory = categories
 		.map((category) => {
 			const rows = selected.filter((row) => row.category === category);
@@ -158,6 +170,8 @@ export default async function ContentFilterScoresPage({
 						<p className="text-sm text-muted-foreground">
 							Highest moderation score per request and category, flagged or not,
 							from the hourly rollup
+							{data.earliestHour &&
+								` · data since ${data.earliestHour.slice(0, 16).replace("T", " ")} UTC`}
 						</p>
 					</div>
 				</div>
@@ -287,7 +301,7 @@ export default async function ContentFilterScoresPage({
 							</CardDescription>
 						</CardHeader>
 						<CardContent className="flex flex-col gap-6">
-							{LEVELS.map((level) => {
+							{levels.map((level) => {
 								const rows = selected
 									.filter((row) => row.level === level)
 									.sort((a, b) => a.category.localeCompare(b.category));
@@ -296,7 +310,9 @@ export default async function ContentFilterScoresPage({
 								}
 								return (
 									<div key={level} className="flex flex-col gap-2">
-										<h3 className="text-sm font-medium capitalize">{level}</h3>
+										<h3 className="text-sm font-medium capitalize">
+											{level || "Unknown level"}
+										</h3>
 										<Table>
 											<TableHeader>
 												<TableRow>

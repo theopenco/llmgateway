@@ -101,6 +101,7 @@ describe("admin content filter score histograms", () => {
 			0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 0.9, 0.95,
 		]);
 		expect(typeof body.csamScoreThreshold).toBe("number");
+		expect(body.earliestHour).toBe(hoursAgo(30).toISOString());
 		expect(body.histograms).toEqual([
 			{
 				classifier: "openai",
