@@ -4525,11 +4525,28 @@ const listPayouts = createRoute({
 	},
 });
 
+/**
+ * Carriers of the company on the payout mode. Postpaid carriers also get
+ * statements, but those only track the carrier's invoice for our admins.
+ */
+async function payoutCarrierIds(providerCompanyId: string) {
+	const claims = await db.query.providerClaim.findMany({
+		where: {
+			providerCompanyId: { eq: providerCompanyId },
+			billingMode: { eq: "payout" },
+			status: { in: ["active", "revoked"] },
+		},
+		columns: { providerId: true },
+	});
+	return new Set(claims.map((claim) => claim.providerId));
+}
+
 airside.openapi(listPayouts, async (c) => {
 	const user = requireUser(c.get("user"));
 	const { providerCompanyId } = c.req.valid("query");
 	await requireCompanyMembership(user.id, providerCompanyId);
-	const rows = await db
+	const carrierIds = await payoutCarrierIds(providerCompanyId);
+	const allRows = await db
 		.select()
 		.from(tables.airsidePayoutStatement)
 		.where(
@@ -4539,6 +4556,7 @@ airside.openapi(listPayouts, async (c) => {
 			desc(tables.airsidePayoutStatement.periodStart),
 			tables.airsidePayoutStatement.providerId,
 		);
+	const rows = allRows.filter((row) => carrierIds.has(row.providerId));
 	const names = await carrierNames(rows);
 	return c.json({
 		statements: rows.map((row) => serializePayoutStatement(row, names)),
@@ -4584,7 +4602,10 @@ airside.openapi(payoutReport, async (c) => {
 	const row = await db.query.airsidePayoutStatement.findFirst({
 		where: { id: { eq: id }, providerCompanyId: { eq: providerCompanyId } },
 	});
-	if (!row) {
+	if (
+		!row ||
+		!(await payoutCarrierIds(providerCompanyId)).has(row.providerId)
+	) {
 		throw new HTTPException(404, { message: "Statement not found" });
 	}
 	const models = await airsideCarrierTrafficByModel(
