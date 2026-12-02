@@ -37,6 +37,38 @@ export const zaiModels = [
 				jsonOutput: true,
 				jsonOutputSchema: true,
 			},
+			{
+				providerId: "baidu",
+				externalId: "glm-5.4",
+				inputPrice: "1.4e-6",
+				cachedInputPrice: "0.26e-6",
+				// Short prefixes rarely hit Qianfan's cache.
+				minCacheableTokens: 4096,
+				outputPrice: "4.4e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 131072,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				// Low efforts and tool-call turns often return no reasoning text.
+				reasoningOutput: "omit",
+				vision: true,
+				requiresBase64Images: true,
+				tools: true,
+				// Qianfan ignores `none`.
+				supportedToolChoices: ["auto", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
 		],
 	},
 	{
