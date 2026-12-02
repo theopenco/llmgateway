@@ -20,11 +20,13 @@ export function isModelTrulyFree(modelInfo: ModelDefinition): boolean {
 	});
 }
 
-// Every catalogue price field ends in "Price" (`imageOutputPrice`,
-// `perImagePrice`, `pricingTiers[].inputPrice`, `perImagePriceByPixels[].price`,
-// `regions[].outputPrice`, ...). Walking the whole mapping keeps a newly added
-// price unit from slipping past the exemption.
-const PRICE_KEY = /price$/i;
+// Every catalogue price field names "Price" (`imageOutputPrice`,
+// `cacheWriteInputPrice1h`, `perImagePrice`, `pricingTiers[].inputPrice`,
+// `perImagePriceByPixels[].price`, `regions[].outputPrice`, ...). Walking the
+// whole mapping keeps a newly added price unit from slipping past the
+// exemption; a number under such a key that is not a price only errs towards
+// enforcing the limits.
+const PRICE_KEY = /price/i;
 
 function hasPositivePrice(value: unknown, isPrice: boolean): boolean {
 	if (typeof value === "string" || typeof value === "number") {

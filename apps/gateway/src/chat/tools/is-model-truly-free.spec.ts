@@ -55,6 +55,20 @@ describe("isZeroCostModel", () => {
 		).toBe(false);
 	});
 
+	it("refuses a model that charges for one-hour cache writes", () => {
+		expect(
+			isZeroCostModel(
+				model({
+					providers: [
+						provider({
+							cacheWriteInputPrice1h: "1e-6",
+						} as Partial<ProviderModelMapping>),
+					],
+				}),
+			),
+		).toBe(false);
+	});
+
 	it("refuses a model whose pricing tier charges", () => {
 		expect(
 			isZeroCostModel(
