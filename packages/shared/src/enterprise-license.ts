@@ -34,6 +34,8 @@ const ML_DSA_65_SIGNATURE_BYTES = 3309;
 export interface EnterpriseLicensePublicKey {
 	ed25519: string;
 	mlDsa65?: string;
+	/** ISO timestamp from which the key verifies nothing. */
+	retiresAt?: string;
 }
 
 export type EnterpriseLicensePublicKeys = Readonly<
@@ -44,8 +46,19 @@ const ED25519_PUBLIC_KEY_2026_08_01 = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAmutDOhT8U2WTFy5LvagoXXw26rQUcUWmKQmnu607I8g=
 -----END PUBLIC KEY-----`;
 
+/**
+ * Ed25519-only licences are forgeable by a quantum computer, so their key ID
+ * stops verifying on this date. They must be reissued under a hybrid key ID
+ * before it.
+ */
+export const ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT =
+	"2028-01-01T00:00:00.000Z";
+
 const ENTERPRISE_LICENSE_PUBLIC_KEYS: EnterpriseLicensePublicKeys = {
-	"2026-08-01": ED25519_PUBLIC_KEY_2026_08_01,
+	"2026-08-01": {
+		ed25519: ED25519_PUBLIC_KEY_2026_08_01,
+		retiresAt: ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT,
+	},
 	[ENTERPRISE_LICENSE_DEFAULT_KEY_ID]: {
 		ed25519: ED25519_PUBLIC_KEY_2026_08_01,
 		mlDsa65: `-----BEGIN PUBLIC KEY-----
@@ -216,6 +229,7 @@ export function getLicenseEnterpriseFeatures(
 export function verifyEnterpriseLicense(
 	token: string,
 	publicKeys: EnterpriseLicensePublicKeys = ENTERPRISE_LICENSE_PUBLIC_KEYS,
+	now: Date = new Date(),
 ): VerifiedEnterpriseLicense | null {
 	try {
 		const parts = token.split(".");
@@ -239,6 +253,12 @@ export function verifyEnterpriseLicense(
 		const configured = publicKeys[header.kid];
 		const publicKey =
 			typeof configured === "string" ? { ed25519: configured } : configured;
+		if (
+			publicKey.retiresAt !== undefined &&
+			!(now.getTime() < new Date(publicKey.retiresAt).getTime())
+		) {
+			return null;
+		}
 		const signingInput = Buffer.from(`${encodedHeader}.${encodedPayload}`);
 		const signature = Buffer.from(encodedSignature, "base64url");
 
@@ -295,7 +315,7 @@ export function evaluateEnterpriseLicense(
 		return invalidStatus("missing");
 	}
 
-	const verified = verifyEnterpriseLicense(token, publicKeys);
+	const verified = verifyEnterpriseLicense(token, publicKeys, now);
 	if (!verified) {
 		return invalidStatus("invalid");
 	}

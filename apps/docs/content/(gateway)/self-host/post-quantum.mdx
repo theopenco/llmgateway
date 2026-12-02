@@ -13,15 +13,15 @@ its stored secrets and signed tokens use algorithms that stay safe.
 
 ## What is covered
 
-| Path                                                  | Protection                                                   | Action needed                                                           |
-| ----------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------- |
-| Gateway to providers                                  | `X25519MLKEM768` when the provider supports it               | None; optionally [refuse other providers](#refuse-providers-without-it) |
-| Clients to your gateway, API and dashboards           | Set by the proxy or load balancer in front of them           | [Check your hosts](#check-your-hosts)                                   |
-| Gateway, API and worker to Redis                      | `X25519MLKEM768` over TLS 1.3 when [Redis TLS](#redis) is on | Set `REDIS_TLS=true`                                                    |
-| Gateway, API and worker to Postgres                   | `X25519MLKEM768` once the [server offers it](#postgres)      | Set `ssl_groups` on the server                                          |
-| Stored provider keys, connector and MCP OAuth secrets | AES-256-GCM                                                  | None                                                                    |
-| API key hashes and HMAC-signed tokens                 | HMAC-SHA256                                                  | None                                                                    |
-| [Enterprise licenses](/self-host/enterprise-license)  | Ed25519 and ML-DSA-65, both required                         | None                                                                    |
+| Path                                                  | Protection                                                                   | Action needed                                                           |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Gateway to providers                                  | `X25519MLKEM768` when the provider supports it                               | None; optionally [refuse other providers](#refuse-providers-without-it) |
+| Clients to your gateway, API and dashboards           | Set by the proxy or load balancer in front of them                           | [Check your hosts](#check-your-hosts)                                   |
+| Gateway, API and worker to Redis                      | `X25519MLKEM768` over TLS 1.3 when [Redis TLS](#redis) is on                 | Set `REDIS_TLS=true`                                                    |
+| Gateway, API and worker to Postgres                   | `X25519MLKEM768` once the [server offers it](#postgres)                      | Set `ssl_groups` on the server                                          |
+| Stored provider keys, connector and MCP OAuth secrets | AES-256-GCM                                                                  | None                                                                    |
+| API key hashes and HMAC-signed tokens                 | HMAC-SHA256                                                                  | None                                                                    |
+| [Enterprise licenses](/self-host/enterprise-license)  | Ed25519 and ML-DSA-65, both required, for licenses issued from December 2026 | Replace an older license before 1 January 2028                          |
 
 The official images run Node.js 24 with OpenSSL 3.5, which offers
 `X25519MLKEM768` first on every outgoing TLS connection. A custom image built on
@@ -33,6 +33,15 @@ an older Node.js loses it.
 	certificates are still RSA or ECDSA. Both prove identity at connection time
 	and cannot be used to decrypt recorded traffic.
 </Callout>
+
+## Enterprise licenses
+
+A license issued before December 2026 carries only an Ed25519 signature, which a
+quantum computer could forge. Those licenses keep verifying until 1 January 2028
+and report `invalid` from then on, whatever their expiry date. Ask
+[sales](https://llmgateway.io/enterprise) for a replacement before that date; it
+carries both signatures and needs an image from December 2026 or later. See
+[Enterprise Licensing](/self-host/enterprise-license).
 
 ## Refuse providers without it
 
@@ -69,8 +78,12 @@ gateway's realtime WebSocket connections:
 - other services those processes reach with `fetch`, such as analytics
 
 It does not cover clients that open their own connections instead of using
-`fetch`: the worker's Stripe client, which sends billing data and no prompts,
-and the Redis and Postgres connections described below.
+`fetch`. None of them carries prompts to a provider:
+
+- the worker's Stripe client, which sends billing data
+- the Google Cloud Storage client, which stores and signs URLs for generated
+  videos, and the Google Cloud Trace exporter
+- the Redis and Postgres connections described below
 
 Check the hosts you depend on before turning it on. The API service does not
 send prompts to providers and keeps the default behavior for its own requests,

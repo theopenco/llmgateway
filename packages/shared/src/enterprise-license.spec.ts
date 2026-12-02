@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	ENTERPRISE_FEATURES,
 	ENTERPRISE_LICENSE_AUDIENCE,
+	ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT,
 	ENTERPRISE_LICENSE_HYBRID_ALGORITHM,
 	ENTERPRISE_LICENSE_GRACE_MS,
 	ENTERPRISE_LICENSE_ISSUER,
@@ -408,6 +409,62 @@ describe("hybrid post-quantum enterprise license", () => {
 				keys,
 			),
 		).toBeNull();
+	});
+
+	it.each([
+		["an Ed25519-only key", "test", () => createToken()],
+		["a hybrid key", "hybrid", () => createHybridToken()],
+	])("stops verifying %s once it retires", (_name, kid, issue) => {
+		const retiresAt = "2026-01-01T00:00:40.000Z";
+		const configured = hybridPublicKeys[kid as "test" | "hybrid"];
+		const keys = {
+			[kid]: {
+				...(typeof configured === "string"
+					? { ed25519: configured }
+					: configured),
+				retiresAt,
+			},
+		};
+		const token = issue();
+		expect(
+			verifyEnterpriseLicense(token, keys, new Date("2026-01-01T00:00:39.999Z"))
+				?.keyId,
+		).toBe(kid);
+		expect(
+			verifyEnterpriseLicense(token, keys, new Date(retiresAt)),
+		).toBeNull();
+		expect(
+			evaluateEnterpriseLicense(
+				token,
+				new Date("2026-01-01T00:00:30.000Z"),
+				keys,
+			).status,
+		).toBe("active");
+		expect(
+			evaluateEnterpriseLicense(token, new Date(retiresAt), keys).status,
+		).toBe("invalid");
+	});
+
+	it("rejects a key with an unparseable retirement date", () => {
+		const keys = { test: { ed25519: publicKeys.test, retiresAt: "soon" } };
+		expect(verifyEnterpriseLicense(createToken(), keys)).toBeNull();
+	});
+
+	it("retires the built-in Ed25519-only key ID in 2028", () => {
+		const token = createToken({}, { kid: "2026-08-01" });
+		const before = new Date("2027-12-31T23:59:59.000Z");
+		const after = new Date(ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT);
+		const keys = {
+			"2026-08-01": {
+				ed25519: publicKeys.test,
+				retiresAt: ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT,
+			},
+		};
+		expect(verifyEnterpriseLicense(token, keys, before)?.keyId).toBe(
+			"2026-08-01",
+		);
+		expect(verifyEnterpriseLicense(token, keys, after)).toBeNull();
+		expect(verifyEnterpriseLicense(token, undefined, before)).toBeNull();
 	});
 
 	it("still verifies Ed25519 licenses under their original key", () => {
