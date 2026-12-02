@@ -14,6 +14,11 @@ export const metaModels = [
 				test: "skip",
 				providerId: "meta",
 				externalId: "muse-image-1.0",
+				supportsTransparentBackground: false,
+				supportedImageSizes: ["1024x1024", "1024x1536", "1536x1024"],
+				maxInputImages: 4,
+				maxImagesPerRequest: 1,
+				supportsImageEdit: true,
 				inputPrice: "0",
 				outputPrice: "0",
 				perImagePrice: {

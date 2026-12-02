@@ -164,7 +164,6 @@ describe("fal image generation", () => {
 				model: "fal-ai/recraft-v4.1-flash",
 				prompt: "A red bicycle",
 				size: "1024x1024",
-				n: 2,
 			}),
 		});
 		const json = await res.json();
@@ -183,4 +182,31 @@ describe("fal image generation", () => {
 			},
 		]);
 	});
+
+	test.each([
+		[{ n: 2 }, "n 2 is unsupported (at most 1 per request)"],
+		[{ size: "1536x864" }, "size 1536x864 is unsupported"],
+		[{ size: "2K" }, "size 2K is unsupported; use WIDTHxHEIGHT"],
+	])(
+		"rejects %j outside the catalogue's limits before calling fal",
+		async (params, message) => {
+			const res = await app.request("/v1/images/generations", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer test-token",
+				},
+				body: JSON.stringify({
+					model: "fal-ai/recraft-v4.1-flash",
+					prompt: "A red bicycle",
+					...params,
+				}),
+			});
+			const json = await res.json();
+
+			expect(res.status, JSON.stringify(json)).toBe(400);
+			expect(JSON.stringify(json)).toContain(message);
+			expect(upstream).toEqual([]);
+		},
+	);
 });
