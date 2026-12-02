@@ -119,6 +119,28 @@ describe("Airside payout statements", () => {
 		expect((await carrierStatements(OTHER_COMPANY_ID)).status).toBe(404);
 	});
 
+	test("postpaid statements stay internal to admins", async () => {
+		await db
+			.update(tables.providerClaim)
+			.set({ billingMode: "postpaid" })
+			.where(eq(tables.providerClaim.providerId, CARRIER));
+
+		const response = await carrierStatements();
+		expect(response.status).toBe(200);
+		expect((await response.json()).statements).toEqual([]);
+		const report = await app.request(
+			`/airside/payouts/${STATEMENT_ID}/report?providerCompanyId=${COMPANY_ID}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(report.status).toBe(404);
+
+		const listed = await app.request("/admin/airside/payouts", {
+			headers: { Cookie: cookie },
+		});
+		const { statements } = (await listed.json()) as { statements: Statement[] };
+		expect(statements.map((statement) => statement.id)).toContain(STATEMENT_ID);
+	});
+
 	test("adjust, approve, reopen and mark paid", async () => {
 		const unexplained = await call(
 			`/admin/airside/payouts/${STATEMENT_ID}`,
