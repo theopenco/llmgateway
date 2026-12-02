@@ -8,6 +8,12 @@ export async function getCreditPurchaseBlock() {
 	return data ?? null;
 }
 
+export async function getDailyVerificationScope() {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/settings/daily-verification-scope");
+	return data ?? null;
+}
+
 export async function getBlockedSignupCountries() {
 	const $api = await createServerApiClient();
 	const { data } = await $api.GET("/admin/settings/blocked-signup-countries");

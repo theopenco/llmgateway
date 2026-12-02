@@ -188,6 +188,7 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	contentFilterSettingsSchema,
+	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
 	getPlanClass,
@@ -6544,6 +6545,79 @@ admin.openapi(updateCreditPurchaseBlock, async (c) => {
 	return c.json({
 		blocked: await isCreditPurchaseBlockEnabled(),
 		envForced: isCreditPurchaseBlockForcedByEnv(),
+	});
+});
+
+// --- Daily model verification scope ---
+
+const dailyVerificationScopeSchema = z
+	.object({
+		// Off: daily verification covers Airside listings only.
+		includeCatalogue: z.boolean(),
+	})
+	.openapi({});
+
+async function getDailyVerificationIncludesCatalogue(): Promise<boolean> {
+	const setting = await db.query.systemSetting.findFirst({
+		where: { id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID },
+	});
+	return setting?.enabled ?? false;
+}
+
+const getDailyVerificationScope = createRoute({
+	method: "get",
+	path: "/settings/daily-verification-scope",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+			description: "Which mappings the daily model verification covers.",
+		},
+	},
+});
+
+const updateDailyVerificationScope = createRoute({
+	method: "put",
+	path: "/settings/daily-verification-scope",
+	request: {
+		body: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+			description: "Updated daily model verification scope.",
+		},
+	},
+});
+
+admin.openapi(getDailyVerificationScope, async (c) => {
+	return c.json({
+		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
+	});
+});
+
+admin.openapi(updateDailyVerificationScope, async (c) => {
+	const { includeCatalogue } = c.req.valid("json");
+	await db
+		.insert(tables.systemSetting)
+		.values({
+			id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
+			enabled: includeCatalogue,
+		})
+		.onConflictDoUpdate({
+			target: tables.systemSetting.id,
+			set: { enabled: includeCatalogue, updatedAt: new Date() },
+		});
+	return c.json({
+		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
 	});
 });
 
