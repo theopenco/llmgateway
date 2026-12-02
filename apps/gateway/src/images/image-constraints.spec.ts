@@ -41,13 +41,28 @@ describe("getImageMappingConstraintReasons", () => {
 		]);
 	});
 
-	test("accepts custom sizes when the mapping allows them", () => {
+	test("rejects a size name outside an exhaustive list", () => {
 		expect(
-			getImageMappingConstraintReasons(
-				{ ...fixedSizes, supportsCustomImageSize: true },
-				{ ...base, size: "800x600" },
-			),
+			getImageMappingConstraintReasons(fixedSizes, {
+				...base,
+				size: "square",
+			}),
+		).toEqual([
+			"size square is unsupported (supported sizes: 1024x1024, 1536x1024)",
+		]);
+	});
+
+	test("accepts custom pixel sizes when the mapping allows them", () => {
+		const custom = { ...fixedSizes, supportsCustomImageSize: true };
+		expect(
+			getImageMappingConstraintReasons(custom, { ...base, size: "800x600" }),
 		).toEqual([]);
+		expect(
+			getImageMappingConstraintReasons(custom, { ...base, size: "800*600" }),
+		).toEqual([]);
+		expect(
+			getImageMappingConstraintReasons(custom, { ...base, size: "square" }),
+		).toHaveLength(1);
 	});
 
 	test("checks resolution tiers case-insensitively", () => {

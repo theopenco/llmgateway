@@ -13,7 +13,7 @@ export interface ImageRequestParameters {
 }
 
 const RESOLUTION_TIER = /^\d+(\.\d+)?k$/i;
-const PIXEL_SIZE = /^\d+x\d+$/i;
+const PIXEL_SIZE = /^\d+[x*]\d+$/i;
 
 /**
  * Why a provider mapping cannot serve these image parameters, from the
@@ -43,10 +43,10 @@ export function getImageMappingConstraintReasons(
 				);
 			}
 		} else if (
-			PIXEL_SIZE.test(size) &&
 			sizes?.length &&
-			!mapping.supportsCustomImageSize &&
-			!sizes.includes(size.toLowerCase())
+			!sizes.includes(size.toLowerCase()) &&
+			// A custom-size mapping takes any WIDTHxHEIGHT, but no other strings.
+			(!mapping.supportsCustomImageSize || !PIXEL_SIZE.test(size))
 		) {
 			reasons.push(
 				`size ${size} is unsupported (supported sizes: ${sizes.join(", ")})`,

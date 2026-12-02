@@ -136,7 +136,7 @@ Frame inputs interpolate a video between a starting frame and an optional ending
 - **FLUX scope.** FLUX 3 Max (`fal-ai`) accepts first and last frames as HTTPS URLs or base64 data URLs; use `image` for the start and `last_frame` for the optional end.
 - **`last_frame` requires `image`.** Providing `last_frame` without `image` returns a `400`.
 - **`last_frame` needs end-frame support.** Grok Imagine Video (`xai`) and MiniMax Hailuo 2.3 take a start frame only; sending `last_frame` to them returns a `400`.
-- **Discover support per mapping.** Each video provider entry in [`GET /v1/models`](/v1_models) has `supports_video_start_frame`, `supports_video_end_frame`, and `max_input_images` (the most `reference_images` it accepts, 0 when none).
+- **Discover support per mapping.** Each active video provider entry in [`GET /v1/models`](/v1_models) has `supports_video_start_frame`, `supports_video_end_frame`, and `max_input_images` (the most `reference_images` it accepts, 0 when none). Retired mappings returned with `include_deactivated=true` may omit them.
 - **Not combinable with references.** First/last frame inputs (`image`, `last_frame`) cannot be combined with reference inputs (`reference_images`, `input_reference`, `reference_videos`, `reference_audios`).
 
 #### Example (Seedance 2.0)
