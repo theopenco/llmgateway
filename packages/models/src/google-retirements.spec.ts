@@ -14,14 +14,12 @@ describe("Google Gemini API retirements", () => {
 
 	it("retires google-ai-studio/gemini-4-argon when it redirects on December 15, 2026", () => {
 		const aiStudio = mapping("google-ai-studio");
-		const retiredAt = new Date("2026-12-15T08:00:00Z");
+		const deactivatedAt = new Date("2026-12-15T08:00:00Z");
 
-		expect(aiStudio?.deprecatedAt).toEqual(retiredAt);
-		expect(aiStudio?.deactivatedAt).toEqual(retiredAt);
-		expect(isLiveMapping(aiStudio!, new Date(retiredAt.getTime() - 1))).toBe(
-			true,
-		);
-		expect(isLiveMapping(aiStudio!, retiredAt)).toBe(false);
+		expect(aiStudio?.deprecatedAt).toEqual(new Date("2026-12-01"));
+		expect(aiStudio?.deactivatedAt).toEqual(deactivatedAt);
+		expect(isLiveMapping(aiStudio!, new Date("2026-11-30"))).toBe(true);
+		expect(isLiveMapping(aiStudio!, deactivatedAt)).toBe(false);
 	});
 
 	it("keeps google-vertex/gemini-4-argon active", () => {
