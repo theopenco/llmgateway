@@ -10,6 +10,7 @@ import {
 	evaluateEnterpriseLicense,
 	getOrganizationEnterpriseFeaturesForLicense,
 	hasOrganizationEnterpriseFeature,
+	LEGACY_ENTERPRISE_FEATURES,
 	hasOrganizationEnterpriseAccessForLicense,
 	hasWhiteLabelAccessForLicense,
 	verifyEnterpriseLicense,
@@ -240,5 +241,61 @@ describe("enterprise features", () => {
 		} finally {
 			vi.unstubAllEnvs();
 		}
+	});
+
+	describe("licence features", () => {
+		const licensed = (entitlements: string[]) =>
+			evaluateEnterpriseLicense(createToken({ entitlements }), now, publicKeys);
+
+		it("keeps every legacy feature for a licence without feature keys", () => {
+			expect(licensed(["enterprise"]).features).toEqual([
+				...LEGACY_ENTERPRISE_FEATURES,
+			]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(
+					licensed(["enterprise"]),
+					org(null),
+					false,
+				),
+			).toEqual([...LEGACY_ENTERPRISE_FEATURES]);
+		});
+
+		it("grants only the licence's features", () => {
+			const license = licensed(["enterprise", "audit_logs", "sso", "unknown"]);
+			expect(license.features).toEqual(["sso", "audit_logs"]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(license, org(null), false),
+			).toEqual(["sso", "audit_logs"]);
+		});
+
+		it("intersects the org list with the licence", () => {
+			const license = licensed(["enterprise", "sso", "audit_logs", "skills"]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(
+					license,
+					org(["audit_logs", "skills", "guardrails"]),
+					false,
+				),
+			).toEqual(["audit_logs", "skills"]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(
+					license,
+					org(["audit_logs", "guardrails"]),
+					true,
+				),
+			).toEqual(["audit_logs"]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(license, org([]), false),
+			).toEqual([]);
+		});
+
+		it("grants nothing from an expired licence", () => {
+			const expired = evaluateEnterpriseLicense(
+				createToken({ entitlements: ["enterprise", "sso"] }),
+				new Date("2026-02-01T00:00:00.000Z"),
+				publicKeys,
+			);
+			expect(expired.features).toEqual([]);
+		});
 	});
 });
