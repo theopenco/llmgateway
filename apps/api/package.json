@@ -14,7 +14,8 @@
 		"format": "eslint --fix . && prettier --write .",
 		"generate": "tsx ./src/scripts/generate-openapi.ts",
 		"lint": "eslint . && prettier --check .",
-		"start": "node --enable-source-maps dist/serve.js"
+		"start": "node --enable-source-maps dist/serve.js",
+		"stripe:create-enterprise-product": "tsx --env-file-if-exists=../../.env ./src/scripts/create-enterprise-license-product.ts"
 	},
 	"dependencies": {
 		"@ai-sdk/mcp": "2.0.47",

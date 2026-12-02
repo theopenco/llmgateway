@@ -39,6 +39,10 @@ import {
 } from "@llmgateway/shared";
 
 import { devPlanInvoiceLine } from "./lib/dev-plan-invoice-line.js";
+import {
+	ENTERPRISE_LICENSE_FEE_PRODUCT_METADATA_KEY,
+	ENTERPRISE_LICENSE_FEE_TYPE,
+} from "./lib/enterprise-license-fee.js";
 import { computeReferralBonus } from "./lib/referral-bonus.js";
 import { clawBackReferralEarnings } from "./lib/referral-eligibility.js";
 import { posthog } from "./posthog.js";
@@ -1906,6 +1910,46 @@ async function applyFirstTimeBonus({
 
 function stripeAmountToDecimal(amount: number | null | undefined): Decimal {
 	return new Decimal(amount ?? 0).div(100);
+}
+
+// https://docs.stripe.com/currencies#zero-decimal and #three-decimal
+const STRIPE_ZERO_DECIMAL_CURRENCIES = new Set([
+	"bif",
+	"clp",
+	"djf",
+	"gnf",
+	"jpy",
+	"kmf",
+	"krw",
+	"mga",
+	"pyg",
+	"rwf",
+	// UGX is zero-decimal but Stripe represents it with two decimals, so it
+	// takes the default /100 path.
+	"vnd",
+	"vuv",
+	"xaf",
+	"xof",
+	"xpf",
+]);
+const STRIPE_THREE_DECIMAL_CURRENCIES = new Set([
+	"bhd",
+	"jod",
+	"kwd",
+	"omr",
+	"tnd",
+]);
+
+/** Converts a Stripe minor-unit amount to major units for its currency. */
+function stripeMinorUnitsToDecimal(amount: number, currency: string): Decimal {
+	const code = currency.toLowerCase();
+	if (STRIPE_ZERO_DECIMAL_CURRENCIES.has(code)) {
+		return new Decimal(amount);
+	}
+	if (STRIPE_THREE_DECIMAL_CURRENCIES.has(code)) {
+		return new Decimal(amount).div(1000);
+	}
+	return new Decimal(amount).div(100);
 }
 
 async function resolvePlanNotificationRecipient(
@@ -3886,6 +3930,35 @@ export async function handleChargeRefunded(
 	}
 
 	if (!originalTransaction) {
+		// Enterprise license fees charged by Stripe invoice granted no credits,
+		// so a refund has nothing to claw back. Their revenue row is left for
+		// an admin to adjust (Edit enterprise deal).
+		const enterpriseFee = await db.query.transaction.findFirst({
+			where: {
+				type: { eq: "enterprise_license_fee" },
+				// A fee settled by several payments stores only the first
+				// PaymentIntent, so also match on the invoice.
+				OR: [
+					{ stripePaymentIntentId: { eq: payment_intent as string } },
+					...(invoiceId ? [{ stripeInvoiceId: { eq: invoiceId } }] : []),
+				],
+			},
+			columns: { id: true, organizationId: true, amount: true },
+		});
+		if (enterpriseFee) {
+			logger.warn(
+				"Refund on a Stripe-paid enterprise license fee; no credits changed, adjust the enterprise deal in admin if needed",
+				{
+					transactionId: enterpriseFee.id,
+					organizationId: enterpriseFee.organizationId,
+					amount: enterpriseFee.amount,
+					amountRefunded: charge.amount_refunded / 100,
+					paymentIntentId: payment_intent as string,
+				},
+			);
+			return;
+		}
+
 		logger.error(
 			`Original transaction not found for payment intent: ${payment_intent}${
 				invoiceId ? ` (invoice: ${invoiceId})` : ""
@@ -4283,6 +4356,330 @@ const PAYMENT_FAILURE_STATUSES: Stripe.Subscription.Status[] = [
 	"incomplete_expired",
 ];
 
+function getInvoiceLineProductId(line: Stripe.InvoiceLineItem): string | null {
+	const product: unknown = line.pricing?.price_details?.product;
+	if (typeof product === "string") {
+		return product;
+	}
+	if (product && typeof product === "object" && "id" in product) {
+		const { id } = product as { id?: unknown };
+		return typeof id === "string" ? id : null;
+	}
+	return null;
+}
+
+/**
+ * Returns the matched product (null when only the invoice metadata matched)
+ * for an enterprise license fee invoice, or `null` when the invoice is not one.
+ */
+async function matchEnterpriseLicenseFeeInvoice(
+	invoice: Stripe.Invoice,
+): Promise<{ productId: string | null } | null> {
+	const firstPageProductIds = (invoice.lines?.data ?? [])
+		.map(getInvoiceLineProductId)
+		.filter((id): id is string => id !== null);
+
+	if (invoice.metadata?.type === ENTERPRISE_LICENSE_FEE_TYPE) {
+		return { productId: firstPageProductIds[0] ?? null };
+	}
+
+	// The event embeds only the first page of lines.
+	const lines = [...(invoice.lines?.data ?? [])];
+	if (invoice.lines?.has_more && invoice.id) {
+		lines.length = 0;
+		for await (const line of getStripe().invoices.listLineItems(invoice.id, {
+			limit: 100,
+		})) {
+			lines.push(line);
+		}
+	}
+	const productIds = [
+		...new Set(
+			lines
+				.map(getInvoiceLineProductId)
+				.filter((id): id is string => id !== null),
+		),
+	];
+
+	for (const productId of productIds) {
+		const product = await getStripe().products.retrieve(productId);
+		if (
+			product.metadata?.[ENTERPRISE_LICENSE_FEE_PRODUCT_METADATA_KEY] ===
+			ENTERPRISE_LICENSE_FEE_TYPE
+		) {
+			return { productId };
+		}
+	}
+
+	return null;
+}
+
+/**
+ * The PaymentIntents that settled an invoice through Stripe (usually one; more
+ * with partial payments), with the amount they collected. Unlike
+ * getPaymentIntentFromInvoicePayments this ignores open/canceled payments, so
+ * an invoice settled out of band yields null.
+ */
+async function getPaidInvoicePaymentIntents(invoice: Stripe.Invoice): Promise<{
+	paymentIntents: Stripe.PaymentIntent[];
+	amountPaid: number;
+} | null> {
+	const paid: Stripe.InvoicePayment[] = [];
+	let startingAfter: string | undefined;
+	for (;;) {
+		const page = await getStripe().invoicePayments.list({
+			invoice: invoice.id,
+			limit: 100,
+			...(startingAfter ? { starting_after: startingAfter } : {}),
+		});
+		paid.push(
+			...page.data.filter(
+				(invoicePayment) =>
+					invoicePayment.status === "paid" &&
+					(invoicePayment.amount_paid ?? 0) > 0 &&
+					invoicePayment.payment.type === "payment_intent" &&
+					invoicePayment.payment.payment_intent,
+			),
+		);
+		const last = page.data.at(-1);
+		if (!page.has_more || !last) {
+			break;
+		}
+		startingAfter = last.id;
+	}
+
+	const paymentIntents: Stripe.PaymentIntent[] = [];
+	for (const invoicePayment of paid) {
+		const ref = invoicePayment.payment.payment_intent!;
+		const paymentIntent =
+			typeof ref === "string"
+				? await getStripe().paymentIntents.retrieve(ref)
+				: ref;
+		if (isStripePaymentIntent(paymentIntent)) {
+			paymentIntents.push(paymentIntent);
+		}
+	}
+	if (paymentIntents.length === 0) {
+		return null;
+	}
+	const amountPaid = paid.reduce(
+		(sum, invoicePayment) => sum + (invoicePayment.amount_paid ?? 0),
+		0,
+	);
+	return { paymentIntents, amountPaid };
+}
+
+async function resolvePaymentMethodType(
+	paymentIntent: Stripe.PaymentIntent,
+): Promise<string | null> {
+	const paymentMethod = paymentIntent.payment_method;
+	if (!paymentMethod) {
+		return null;
+	}
+	if (typeof paymentMethod !== "string") {
+		return paymentMethod.type;
+	}
+	try {
+		const retrieved = await getStripe().paymentMethods.retrieve(paymentMethod);
+		return retrieved.type;
+	} catch (error) {
+		logger.warn("Could not resolve payment method type for enterprise fee", {
+			paymentIntentId: paymentIntent.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return null;
+	}
+}
+
+function describeEnterpriseLicenseFeeInvoice(invoice: Stripe.Invoice): string {
+	if (invoice.description?.trim()) {
+		return invoice.description.trim();
+	}
+	const lineDescriptions = (invoice.lines?.data ?? [])
+		.map((line) => line.description?.trim())
+		.filter((description): description is string => Boolean(description));
+	if (lineDescriptions.length > 0) {
+		return lineDescriptions.join("; ");
+	}
+	return "Enterprise license fee (Stripe invoice)";
+}
+
+/**
+ * Books a paid one-off enterprise license fee invoice as an
+ * `enterprise_license_fee` transaction: revenue only, never credits or plan
+ * changes. Both `invoice.paid` and `invoice.payment_succeeded` land here; the
+ * unique `stripeInvoiceId` index keeps it to one row per invoice.
+ */
+async function handleEnterpriseLicenseFeeInvoicePaid(
+	invoice: Stripe.Invoice,
+): Promise<void> {
+	const match = invoice.id
+		? await matchEnterpriseLicenseFeeInvoice(invoice)
+		: null;
+	if (!invoice.id || !match) {
+		logger.info("Not a subscription invoice, skipping");
+		return;
+	}
+
+	const existing = await db.query.transaction.findFirst({
+		where: { stripeInvoiceId: { eq: invoice.id } },
+		columns: { id: true, type: true },
+	});
+	if (existing) {
+		logger.info(
+			`Enterprise license fee invoice ${invoice.id} already recorded as transaction ${existing.id} (type=${existing.type})`,
+		);
+		return;
+	}
+
+	if (invoice.status !== "paid" || invoice.amount_paid <= 0) {
+		logger.warn("Skipping enterprise license fee invoice without a payment", {
+			invoiceId: invoice.id,
+			status: invoice.status,
+			amountPaid: invoice.amount_paid,
+		});
+		return;
+	}
+
+	const customerId =
+		typeof invoice.customer === "string"
+			? invoice.customer
+			: (invoice.customer?.id ?? undefined);
+	const result = await resolveOrganizationFromStripeEvent({
+		metadata: invoice.metadata as { organizationId?: string } | undefined,
+		customer: customerId,
+		lines: invoice.lines,
+	});
+	if (!result) {
+		logger.error(
+			"Organization not found for paid enterprise license fee invoice",
+			new Error("Unresolved enterprise license fee invoice"),
+			{ invoiceId: invoice.id, customerId },
+		);
+		return;
+	}
+	const { organizationId } = result;
+
+	// Only money that settled through Stripe is booked here. An invoice marked
+	// paid out of band has no paid PaymentIntent; record it from the admin.
+	const stripePayment = await getPaidInvoicePaymentIntents(invoice);
+	const paymentIntent = stripePayment?.paymentIntents[0];
+	if (!stripePayment || !paymentIntent) {
+		logger.warn(
+			"Enterprise license fee invoice has no Stripe payment (paid out of band?); record it manually in admin",
+			{ invoiceId: invoice.id, organizationId },
+		);
+		return;
+	}
+	const paymentMethodTypes = [
+		...new Set(
+			await Promise.all(
+				stripePayment.paymentIntents.map(resolvePaymentMethodType),
+			),
+		),
+	];
+	// One channel only when every payment resolved to the same type; mixed or
+	// unresolved payments stay unknown rather than guessing.
+	const paymentMethodType =
+		paymentMethodTypes.length === 1 ? paymentMethodTypes[0] : null;
+	const paymentMethod =
+		paymentMethodType === null
+			? null
+			: paymentMethodType === "card"
+				? "card"
+				: "other";
+
+	const amount = stripeMinorUnitsToDecimal(
+		stripePayment.amountPaid,
+		invoice.currency,
+	).toString();
+	const currency = invoice.currency.toUpperCase();
+	const paidAt = invoice.status_transitions?.paid_at;
+	const externalReference = invoice.number ?? invoice.id;
+	const description = describeEnterpriseLicenseFeeInvoice(invoice);
+
+	// audit_log.userId is required, so a webhook-recorded fee is attributed to
+	// the organization owner and flagged as a system action.
+	const owner = await db.query.userOrganization.findFirst({
+		where: {
+			organizationId: { eq: organizationId },
+			role: { eq: "owner" },
+		},
+		columns: { userId: true },
+	});
+
+	// Fee and audit event commit together, so a failed audit write rolls the
+	// fee back and the webhook retry records both.
+	const fee = await db.transaction(async (tx) => {
+		const [inserted] = await tx
+			.insert(tables.transaction)
+			.values({
+				organizationId,
+				type: "enterprise_license_fee",
+				createdAt: paidAt ? new Date(paidAt * 1000) : new Date(),
+				amount,
+				creditAmount: null,
+				currency,
+				status: "completed",
+				stripeInvoiceId: invoice.id,
+				stripePaymentIntentId: paymentIntent.id,
+				description,
+				paymentMethod,
+				externalReference,
+			})
+			.onConflictDoNothing()
+			.returning({ id: tables.transaction.id });
+		if (!inserted || !owner) {
+			return inserted;
+		}
+		await tx.insert(tables.auditLog).values({
+			organizationId,
+			userId: owner.userId,
+			action: "enterprise_license_fee.create",
+			resourceType: "transaction",
+			resourceId: inserted.id,
+			metadata: {
+				source: "stripe_webhook",
+				actorType: "system",
+				amount: Number(amount),
+				currency,
+				paymentMethod,
+				paymentMethodType,
+				externalReference,
+				comment: description,
+				stripeInvoiceId: invoice.id,
+				stripeInvoiceNumber: invoice.number,
+				stripeCustomerId: customerId,
+				stripeProductId: match.productId,
+				stripePaymentIntentId: paymentIntent.id,
+			},
+		});
+		return inserted;
+	});
+
+	if (!fee) {
+		logger.info(
+			`Enterprise license fee invoice ${invoice.id} was recorded concurrently, skipping`,
+		);
+		return;
+	}
+
+	if (!owner) {
+		logger.warn("No owner to attribute enterprise license fee audit event", {
+			organizationId,
+			transactionId: fee.id,
+		});
+	}
+
+	logger.info("Recorded Stripe-paid enterprise license fee", {
+		organizationId,
+		transactionId: fee.id,
+		invoiceId: invoice.id,
+		amount,
+		currency,
+	});
+}
+
 export async function handleInvoicePaymentSucceeded(event: {
 	data: { object: Stripe.Invoice };
 }) {
@@ -4314,8 +4711,10 @@ export async function handleInvoicePaymentSucceeded(event: {
 	);
 
 	if (!subscriptionId) {
-		logger.info("Not a subscription invoice, skipping");
-		return; // Not a subscription invoice
+		// One-off invoices: only enterprise license fees charged from the Stripe
+		// Dashboard are recorded; anything else is ignored as before.
+		await handleEnterpriseLicenseFeeInvoicePaid(invoice);
+		return;
 	}
 
 	const result = await resolveOrganizationFromStripeEvent({

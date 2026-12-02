@@ -59,7 +59,10 @@ import {
 } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
 import { redisClient } from "@llmgateway/cache";
-import { organizationBillingFields } from "@llmgateway/db";
+import {
+	organizationBillingFields,
+	transactionPaymentMethods,
+} from "@llmgateway/db";
 import {
 	and,
 	cdb,
@@ -339,9 +342,10 @@ const transactionSchema = z.object({
 	description: z.string().nullable(),
 	relatedTransactionId: z.string().nullable(),
 	refundReason: z.string().nullable(),
-	// Off-Stripe channel and its reference, set on manual payments and
-	// enterprise license fees.
-	paymentMethod: z.enum(["wire", "crypto", "paypal", "other"]).nullable(),
+	// Payment channel and its reference, set on manual payments and
+	// enterprise license fees (`card` = enterprise fee charged through a Stripe
+	// invoice).
+	paymentMethod: z.enum(transactionPaymentMethods).nullable(),
 	externalReference: z.string().nullable(),
 	// Self-refund eligibility, present only on refund-candidate purchase types.
 	refund: refundEligibilitySchema.optional(),
