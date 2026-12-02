@@ -9559,6 +9559,24 @@ describe("prepareRequestBody - upstream prompt_cache_key", () => {
 		expect(firstTurn.prompt_cache_key).toBe(secondTurn.prompt_cache_key);
 	});
 
+	test("together-ai: derived key stays stable after a user-only first turn", async () => {
+		const firstUser = {
+			role: "user" as const,
+			content: "Fix the failing test.",
+		};
+		const firstTurn = await prepareCacheKeyRequest("together-ai", "kimi-k3", [
+			firstUser,
+		]);
+		const secondTurn = await prepareCacheKeyRequest("together-ai", "kimi-k3", [
+			firstUser,
+			{ role: "assistant", content: "Which file?" },
+			{ role: "user", content: "It's in api.spec.ts." },
+		]);
+
+		expect(firstTurn.prompt_cache_key).toBeDefined();
+		expect(firstTurn.prompt_cache_key).toBe(secondTurn.prompt_cache_key);
+	});
+
 	test("together-ai: caller key, then session id, beat the derived key", async () => {
 		const withCallerKey = await prepareCacheKeyRequest(
 			"together-ai",

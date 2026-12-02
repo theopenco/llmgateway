@@ -151,8 +151,9 @@ export function hashPromptCacheKey(key: string): string {
  * prefixes sent without a key land on different backends and report
  * `cached_tokens: 0` every time (verified live), while the same requests with
  * a stable key hit the cache once warm. Callers rarely send the key, so
- * derive a stable per-conversation one from the conversation prefix — the
- * first messages of an agent session are identical across its turns.
+ * derive a stable per-conversation one from the conversation prefix: the
+ * leading system messages plus the first other message, which stay
+ * identical across an agent session's turns.
  */
 export function deriveConversationCacheKey(
 	messages: BaseMessage[],
@@ -160,8 +161,9 @@ export function deriveConversationCacheKey(
 	if (!messages.length) {
 		return undefined;
 	}
+	const firstTurn = messages.findIndex((m) => m.role !== "system");
 	const prefix = messages
-		.slice(0, 2)
+		.slice(0, firstTurn === -1 ? messages.length : firstTurn + 1)
 		.map((m) => ({ role: m.role, content: m.content }));
 	return createHash("sha256")
 		.update(JSON.stringify(prefix))
