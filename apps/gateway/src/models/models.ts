@@ -199,6 +199,50 @@ const modelSchema = z.object({
 			supported_video_durations_seconds_image_to_video: z
 				.array(z.number())
 				.optional(),
+			supports_video_start_frame: z.boolean().optional().openapi({
+				description:
+					"Whether `image` (a starting frame) is accepted for image-to-video generation.",
+			}),
+			supports_video_end_frame: z.boolean().optional().openapi({
+				description:
+					"Whether `last_frame` (an ending frame) is accepted alongside `image`.",
+			}),
+			supported_image_sizes: z.array(z.string()).optional().openapi({
+				description:
+					"`WIDTHxHEIGHT` values accepted as image `size`. Exhaustive unless `supports_custom_image_size` is true, in which case these are presets covering common aspect ratios.",
+			}),
+			supports_custom_image_size: z.boolean().optional().openapi({
+				description:
+					"Whether other `WIDTHxHEIGHT` sizes are accepted, within limits the provider enforces.",
+			}),
+			supported_aspect_ratios: z.array(z.string()).optional().openapi({
+				description:
+					"Values honoured as `aspect_ratio`. Omitted when the mapping ignores `aspect_ratio` and is shaped by `size`.",
+			}),
+			supported_image_resolutions: z.array(z.string()).optional().openapi({
+				description:
+					"Resolution tiers accepted as image `size`, such as `1K`, `2K` or `4K`.",
+			}),
+			supported_image_qualities: z.array(z.string()).optional().openapi({
+				description:
+					"Values accepted as image `quality`. Omitted when the model has no quality control.",
+			}),
+			max_input_images: z.number().optional().openapi({
+				description:
+					"Maximum input images per request: reference or source images for image models, `reference_images` for video models. 0 when none are accepted.",
+			}),
+			max_images_per_request: z.number().optional().openapi({
+				description:
+					"Maximum `n` for image generation. Omitted when the provider has no fixed limit.",
+			}),
+			supports_transparent_background: z.boolean().optional().openapi({
+				description:
+					'Whether `background: "transparent"` returns an image with transparency.',
+			}),
+			supports_image_edit: z.boolean().optional().openapi({
+				description:
+					"Whether input images are accepted, on `/v1/images/edits` or as image parts in chat.",
+			}),
 			pricing: pricingSchema.optional(),
 			regions: z.array(regionSchema).optional().openapi({
 				description:
@@ -807,6 +851,17 @@ function serializeProviderMapping(
 		supported_video_durations_seconds: provider.supportedVideoDurationsSeconds,
 		supported_video_durations_seconds_image_to_video:
 			provider.supportedVideoDurationsSecondsImageToVideo,
+		supports_video_start_frame: provider.supportsVideoStartFrame,
+		supports_video_end_frame: provider.supportsVideoEndFrame,
+		supported_image_sizes: provider.supportedImageSizes,
+		supports_custom_image_size: provider.supportsCustomImageSize,
+		supported_aspect_ratios: provider.supportedAspectRatios,
+		supported_image_resolutions: provider.supportedImageResolutions,
+		supported_image_qualities: provider.supportedImageQualities,
+		max_input_images: provider.maxInputImages,
+		max_images_per_request: provider.maxImagesPerRequest,
+		supports_transparent_background: provider.supportsTransparentBackground,
+		supports_image_edit: provider.supportsImageEdit,
 		pricing: hasPricing(provider)
 			? buildPricingFields(provider, discount)
 			: undefined,

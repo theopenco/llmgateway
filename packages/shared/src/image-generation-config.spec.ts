@@ -107,7 +107,7 @@ describe("getModelImageConfig", () => {
 		expect(grok.availableSizes[0]).toBe("1K");
 		expect(grok.availableQualities[0]).toBe("low");
 		expect(gemini.availableSizes[0]).toBe("0.5K");
-		expect(gemini.maxInputImages).toBe(3);
+		expect(gemini.maxInputImages).toBe(14);
 	});
 
 	it("exposes moderation only for GPT Image models", () => {

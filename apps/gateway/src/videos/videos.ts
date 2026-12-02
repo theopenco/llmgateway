@@ -1353,6 +1353,16 @@ function getVideoProviderConstraintReasons(
 		);
 	}
 
+	// Frame mode counts the start frame plus an optional last_frame.
+	if (
+		inputMode === "frames" &&
+		inputImageCount > 1 &&
+		provider.supportsVideoStartFrame === true &&
+		provider.supportsVideoEndFrame === false
+	) {
+		reasons.push("last_frame is unsupported for this provider mapping");
+	}
+
 	if (inputMode === "source") {
 		if (!isGoogleAiStudioVideoProvider(provider.providerId)) {
 			reasons.push(
@@ -1406,10 +1416,11 @@ function getVideoProviderConstraintReasons(
 		}
 		if (
 			inputMode === "reference" &&
-			inputImageCount > ALIBABA_WAN3_MAX_REFERENCE_IMAGES
+			inputImageCount >
+				(provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES)
 		) {
 			reasons.push(
-				`Wan 3.0 supports at most ${ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
+				`Wan 3.0 supports at most ${provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
 			);
 		}
 		return reasons;
@@ -1419,9 +1430,11 @@ function getVideoProviderConstraintReasons(
 		if (referenceAudioCount > 0) {
 			reasons.push("reference audio is unsupported on google-ai-studio");
 		}
-		if (inputImageCount > DEFAULT_MAX_REFERENCE_IMAGES) {
+		const maxReferenceImages =
+			provider.maxInputImages ?? DEFAULT_MAX_REFERENCE_IMAGES;
+		if (inputImageCount > maxReferenceImages) {
 			reasons.push(
-				`this provider mapping supports at most ${DEFAULT_MAX_REFERENCE_IMAGES} reference images`,
+				`this provider mapping supports at most ${maxReferenceImages} reference images`,
 			);
 		}
 		return reasons;
@@ -1538,9 +1551,12 @@ function getVideoProviderConstraintReasons(
 				reasons.push(
 					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
 				);
-			} else if (inputImageCount > SEEDANCE_2_MAX_REFERENCE_IMAGES) {
+			} else if (
+				inputImageCount >
+				(provider.maxInputImages ?? SEEDANCE_2_MAX_REFERENCE_IMAGES)
+			) {
 				reasons.push(
-					`Seedance 2.x supports at most ${SEEDANCE_2_MAX_REFERENCE_IMAGES} reference images`,
+					`Seedance 2.x supports at most ${provider.maxInputImages ?? SEEDANCE_2_MAX_REFERENCE_IMAGES} reference images`,
 				);
 			}
 
