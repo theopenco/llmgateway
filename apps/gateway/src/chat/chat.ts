@@ -387,7 +387,7 @@ import {
 import { messagesContainDocuments } from "./tools/messages-contain-documents.js";
 import { messagesContainImages } from "./tools/messages-contain-images.js";
 import { messagesEndWithAssistant } from "./tools/messages-end-with-assistant.js";
-import { mightBeCompleteJson } from "./tools/might-be-complete-json.js";
+import { nextSseDataEvent } from "./tools/next-sse-data-event.js";
 import { normalizeClientErrorBody } from "./tools/normalize-client-error.js";
 import {
 	isUpstreamTermination,
@@ -1387,9 +1387,6 @@ function countActiveCatalogueProviders(modelId: string): number {
 // auto-routing paths so both log the exclusion identically.
 const CODING_PLAN_CACHED_INPUT_FILTER_REASON =
 	"no cached input pricing (coding plan)";
-
-// Pre-compiled regex pattern to avoid recompilation per request
-const SSE_FIELD_PATTERN = /^[a-zA-Z_-]+:\s*/;
 
 /**
  * Minimum `max_tokens` for auto routing to raise a request's default reasoning
@@ -11686,6 +11683,8 @@ chat.openapi(completions, async (c) => {
 				// abort is emitted after the current chunk's valid events so the
 				// client never receives data after [DONE].
 				let malformedEventStreamFrame = false;
+				// Read once per stream rather than once per event.
+				const warnOnSseFieldInData = process.env.NODE_ENV !== "production";
 
 				// Response healing for streaming mode
 				const streamingResponseHealingEnabled = plugins?.some(
@@ -11869,185 +11868,18 @@ chat.openapi(completions, async (c) => {
 						// Look for complete SSE events, handling events at buffer start
 						let searchStart = 0;
 						while (searchStart < bufferCopy.length) {
-							// Find "data: " - could be at start of buffer or after newline
-							let dataIndex = -1;
-
-							if (searchStart === 0 && bufferCopy.startsWith("data: ")) {
-								// Event at buffer start
-								dataIndex = 0;
-							} else {
-								// Look for "\ndata: " pattern
-								const newlineDataIndex = bufferCopy.indexOf(
-									"\ndata: ",
-									searchStart,
-								);
-								if (newlineDataIndex !== -1) {
-									dataIndex = newlineDataIndex + 1; // Skip the newline
-								}
-							}
-
-							if (dataIndex === -1) {
+							const sseEvent = nextSseDataEvent(bufferCopy, searchStart);
+							if (!sseEvent) {
 								break;
 							}
-
-							// Find the end of this SSE event
-							// Look for next event or proper event termination
-							let eventEnd = -1;
-
-							// First, look for the next "data: " event (after a newline)
-							const nextEventIndex = bufferCopy.indexOf(
-								"\ndata: ",
-								dataIndex + 6,
-							);
-							if (nextEventIndex !== -1) {
-								// Found next data event, but we still need to check if there are SSE fields in between
-								// For Anthropic, we might have: data: {...}\n\nevent: something\n\ndata: {...}
-								const betweenEvents = bufferCopy.slice(
-									dataIndex + 6,
-									nextEventIndex,
-								);
-								const firstNewline = betweenEvents.indexOf("\n");
-
-								if (firstNewline !== -1) {
-									// Check if JSON up to first newline is valid
-									const jsonCandidate = betweenEvents
-										.slice(0, firstNewline)
-										.trim();
-									// Quick heuristic check before expensive JSON.parse
-									let isValidJson = false;
-									if (mightBeCompleteJson(jsonCandidate)) {
-										try {
-											JSON.parse(jsonCandidate);
-											isValidJson = true;
-										} catch {
-											// JSON is not complete
-										}
-									}
-									if (isValidJson) {
-										// JSON is valid - end at first newline to exclude SSE fields
-										eventEnd = dataIndex + 6 + firstNewline;
-									} else {
-										// JSON is not complete, use the full segment to next data event
-										eventEnd = nextEventIndex;
-									}
-								} else {
-									// No newline found, use full segment
-									eventEnd = nextEventIndex;
-								}
-							} else {
-								// No next event found - check for proper event termination
-								// SSE events should end with at least one newline
-								const eventStartPos = dataIndex + 6; // Start of event data
-
-								// For Anthropic SSE format, we need to be more careful about event boundaries
-								// Try to find the end of the JSON data by looking for the closing brace
-								const newlinePos = bufferCopy.indexOf("\n", eventStartPos);
-								if (newlinePos !== -1) {
-									// We found a newline - check if the JSON before it is valid
-									const jsonCandidate = bufferCopy
-										.slice(eventStartPos, newlinePos)
-										.trim();
-									// Quick heuristic check before expensive JSON.parse
-									let isValidJson = false;
-									if (mightBeCompleteJson(jsonCandidate)) {
-										try {
-											JSON.parse(jsonCandidate);
-											isValidJson = true;
-										} catch {
-											// JSON is not complete
-										}
-									}
-									if (isValidJson) {
-										// JSON is valid - this newline marks the end of our data
-										eventEnd = newlinePos;
-									} else {
-										// JSON is not valid, check if there's more content after the newline
-										if (newlinePos + 1 >= bufferCopy.length) {
-											// Newline is at the end of buffer - event is incomplete
-											break;
-										} else {
-											// There's content after the newline
-											// Check if it's another SSE field (like event:, id:, retry:, etc.) or if the event continues
-											const restOfBuffer = bufferCopy.slice(newlinePos + 1);
-
-											// Check for SSE field patterns (event:, id:, retry:, etc.)
-											// Skip leading newlines efficiently without creating new strings
-											let trimStart = 0;
-											while (
-												trimStart < restOfBuffer.length &&
-												restOfBuffer[trimStart] === "\n"
-											) {
-												trimStart++;
-											}
-
-											if (
-												restOfBuffer.startsWith("\n") || // Empty line - end of event
-												restOfBuffer.startsWith("data: ") // Next data field
-											) {
-												// This is the end of our data event
-												eventEnd = newlinePos;
-											} else if (trimStart > 0) {
-												// Had leading newlines - check for SSE fields after them
-												const afterNewlines = restOfBuffer.substring(trimStart);
-												if (
-													afterNewlines.startsWith("event:") ||
-													afterNewlines.startsWith("id:") ||
-													afterNewlines.startsWith("retry:") ||
-													SSE_FIELD_PATTERN.test(afterNewlines)
-												) {
-													eventEnd = newlinePos;
-												} else {
-													// Content continues on next line - use full buffer
-													eventEnd = bufferCopy.length;
-												}
-											} else {
-												// No leading newlines - check SSE field directly
-												if (SSE_FIELD_PATTERN.test(restOfBuffer)) {
-													eventEnd = newlinePos;
-												} else {
-													// Content continues on next line - use full buffer
-													eventEnd = bufferCopy.length;
-												}
-											}
-										}
-									}
-								} else {
-									// No newline found after event data - event is incomplete
-									// Try to detect if we have a complete JSON object
-									const eventDataCandidate = bufferCopy.slice(eventStartPos);
-									if (eventDataCandidate.length > 0) {
-										// Quick heuristic check before expensive JSON.parse
-										const trimmedCandidate = eventDataCandidate.trim();
-										if (mightBeCompleteJson(trimmedCandidate)) {
-											try {
-												JSON.parse(trimmedCandidate);
-												// If we can parse it, it's complete
-												eventEnd = bufferCopy.length;
-											} catch {
-												// JSON parsing failed - event is incomplete
-												break;
-											}
-										} else {
-											// Heuristic says incomplete - don't bother parsing
-											break;
-										}
-									} else {
-										// No event data yet
-										break;
-									}
-								}
-							}
-
-							const eventData = bufferCopy
-								.slice(dataIndex + 6, eventEnd)
-								.trim();
+							const { dataIndex, eventEnd, data: eventData } = sseEvent;
 
 							// Debug logging for troublesome events
 							// Only scan for SSE field contamination on small events to avoid
 							// O(n) scans on multi-MB payloads (e.g. base64 image data).
 							// Large events (>64KB) are almost always valid image/binary data.
 							if (
-								process.env.NODE_ENV !== "production" &&
+								warnOnSseFieldInData &&
 								eventData.length < 65536 &&
 								(eventData.includes("event:") || eventData.includes("id:"))
 							) {
@@ -12310,7 +12142,11 @@ chat.openapi(completions, async (c) => {
 								// Try to parse JSON data - it might span multiple lines
 								let data;
 								try {
-									data = JSON.parse(eventData);
+									// The framer already parsed most events while finding
+									// their boundary; reuse that instead of parsing twice.
+									data = sseEvent.hasParsed
+										? sseEvent.parsed
+										: JSON.parse(eventData);
 								} catch (e) {
 									// If JSON parsing fails, this might be an incomplete event
 									// Since we already validated JSON completeness above, this is likely a format issue
@@ -12813,10 +12649,18 @@ chat.openapi(completions, async (c) => {
 											transformedData.created ?? lastChunkCreated;
 									}
 
-									// Create a copy without content in delta for streaming
-									const chunkWithoutContent = JSON.parse(
-										JSON.stringify(transformedData),
-									);
+									// Copy for streaming without content. Only choices[0].delta
+									// is modified below, so copy that path, not the whole chunk.
+									const firstChoice = transformedData.choices?.[0];
+									const chunkWithoutContent = firstChoice?.delta
+										? {
+												...transformedData,
+												choices: [
+													{ ...firstChoice, delta: { ...firstChoice.delta } },
+													...transformedData.choices.slice(1),
+												],
+											}
+										: transformedData;
 									if (chunkWithoutContent.choices?.[0]?.delta?.content) {
 										delete chunkWithoutContent.choices[0].delta.content;
 									}
