@@ -138,7 +138,7 @@ describe("refreshAirsidePayoutStatements", () => {
 		expect(await statementsFor(paygProvider)).toHaveLength(0);
 	});
 
-	test("opens a draft for postpaid carriers too", async () => {
+	test("opens a fee-free draft for postpaid carriers", async () => {
 		await db
 			.update(tables.providerClaim)
 			.set({ billingMode: "postpaid" })
@@ -151,7 +151,8 @@ describe("refreshAirsidePayoutStatements", () => {
 			status: "draft",
 			requestCount: 4,
 			grossAmount: "40.00",
-			gatewayFeeAmount: "8.00",
+			// Postpaid carriers invoice their full price.
+			gatewayFeeAmount: "0.00",
 		});
 	});
 
