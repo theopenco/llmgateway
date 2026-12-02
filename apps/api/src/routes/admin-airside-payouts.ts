@@ -179,6 +179,7 @@ async function payoutClaims(providerId?: string) {
 			createdAt: true,
 			reviewedAt: true,
 			revokedAt: true,
+			billingMode: true,
 		},
 	});
 	return claims.sort(
@@ -270,6 +271,7 @@ adminAirsidePayouts.openapi(backfillPayout, async (c) => {
 		providerId,
 		periodStart,
 		periodEnd,
+		claim.billingMode,
 	);
 	const [row] = await db
 		.insert(statement)
