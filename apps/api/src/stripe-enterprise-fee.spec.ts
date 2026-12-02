@@ -13,6 +13,7 @@ import type Stripe from "stripe";
 
 const stripeMock = vi.hoisted(() => ({
 	products: { retrieve: vi.fn() },
+	invoices: { listLineItems: vi.fn() },
 	invoicePayments: { list: vi.fn() },
 	paymentIntents: { retrieve: vi.fn() },
 	paymentMethods: { retrieve: vi.fn() },
@@ -67,11 +68,20 @@ function makeInvoice(
 				},
 			],
 		},
-		payments: {
-			data: [{ payment: { type: "payment_intent", payment_intent: PI_ID } }],
-		},
 		...overrides,
 	} as unknown as Stripe.Invoice;
+}
+
+function paidPayments(amountPaid: number) {
+	return {
+		data: [
+			{
+				status: "paid",
+				amount_paid: amountPaid,
+				payment: { type: "payment_intent", payment_intent: PI_ID },
+			},
+		],
+	};
 }
 
 function paidEvent(invoice: Stripe.Invoice) {
@@ -113,7 +123,7 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 			id: "pm_card_001",
 			type: "card",
 		});
-		stripeMock.invoicePayments.list.mockResolvedValue({ data: [] });
+		stripeMock.invoicePayments.list.mockResolvedValue(paidPayments(210000));
 	});
 
 	afterEach(async () => {
@@ -212,6 +222,7 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 		stripeMock.paymentMethods.retrieve.mockRejectedValue(
 			new Error("stripe unavailable"),
 		);
+		stripeMock.invoicePayments.list.mockResolvedValue(paidPayments(300000));
 
 		await handleInvoicePaymentSucceeded(
 			paidEvent(makeInvoice({ amount_paid: 300000, currency: "jpy" })),
@@ -242,12 +253,48 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 		expect(stripeMock.invoicePayments.list).not.toHaveBeenCalled();
 	});
 
-	test("skips an invoice paid out of band", async () => {
-		stripeMock.invoicePayments.list.mockResolvedValue({ data: [] });
+	test("finds the tagged product on a later page of invoice lines", async () => {
+		stripeMock.products.retrieve.mockImplementation(async (id: string) => ({
+			id,
+			metadata:
+				id === PRODUCT_ID ? { llmgateway_type: "enterprise_license_fee" } : {},
+		}));
+		const otherLine = {
+			pricing: { price_details: { price: "price_x", product: "prod_other" } },
+		};
+		stripeMock.invoices.listLineItems.mockReturnValue(
+			(async function* () {
+				yield otherLine;
+				yield makeInvoice().lines.data[0];
+			})(),
+		);
 
 		await handleInvoicePaymentSucceeded(
-			paidEvent(makeInvoice({ payments: { data: [] } })),
+			paidEvent(makeInvoice({ lines: { data: [otherLine], has_more: true } })),
 		);
+
+		const row = await db.query.transaction.findFirst({
+			where: { stripeInvoiceId: { eq: INVOICE_ID } },
+		});
+		expect(row?.type).toBe("enterprise_license_fee");
+		expect(stripeMock.invoices.listLineItems).toHaveBeenCalledWith(INVOICE_ID, {
+			limit: 100,
+		});
+	});
+
+	test("skips an invoice paid out of band", async () => {
+		// The open PaymentIntent from finalization stays attached but never paid.
+		stripeMock.invoicePayments.list.mockResolvedValue({
+			data: [
+				{
+					status: "canceled",
+					amount_paid: 0,
+					payment: { type: "payment_intent", payment_intent: PI_ID },
+				},
+			],
+		});
+
+		await handleInvoicePaymentSucceeded(paidEvent(makeInvoice()));
 
 		const rows = await db.query.transaction.findMany({
 			where: { organizationId: { eq: ORG_ID } },

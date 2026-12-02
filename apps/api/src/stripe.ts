@@ -1924,7 +1924,8 @@ const STRIPE_ZERO_DECIMAL_CURRENCIES = new Set([
 	"mga",
 	"pyg",
 	"rwf",
-	"ugx",
+	// UGX is zero-decimal but Stripe represents it with two decimals, so it
+	// takes the default /100 path.
 	"vnd",
 	"vuv",
 	"xaf",
@@ -4369,17 +4370,31 @@ function getInvoiceLineProductId(line: Stripe.InvoiceLineItem): string | null {
 async function matchEnterpriseLicenseFeeInvoice(
 	invoice: Stripe.Invoice,
 ): Promise<{ productId: string | null } | null> {
+	const firstPageProductIds = (invoice.lines?.data ?? [])
+		.map(getInvoiceLineProductId)
+		.filter((id): id is string => id !== null);
+
+	if (invoice.metadata?.type === ENTERPRISE_LICENSE_FEE_TYPE) {
+		return { productId: firstPageProductIds[0] ?? null };
+	}
+
+	// The event embeds only the first page of lines.
+	const lines = [...(invoice.lines?.data ?? [])];
+	if (invoice.lines?.has_more && invoice.id) {
+		lines.length = 0;
+		for await (const line of getStripe().invoices.listLineItems(invoice.id, {
+			limit: 100,
+		})) {
+			lines.push(line);
+		}
+	}
 	const productIds = [
 		...new Set(
-			(invoice.lines?.data ?? [])
+			lines
 				.map(getInvoiceLineProductId)
 				.filter((id): id is string => id !== null),
 		),
 	];
-
-	if (invoice.metadata?.type === ENTERPRISE_LICENSE_FEE_TYPE) {
-		return { productId: productIds[0] ?? null };
-	}
 
 	for (const productId of productIds) {
 		const product = await getStripe().products.retrieve(productId);
@@ -4392,6 +4407,44 @@ async function matchEnterpriseLicenseFeeInvoice(
 	}
 
 	return null;
+}
+
+/**
+ * The PaymentIntent that settled an invoice through Stripe, with the amount the
+ * paid PaymentIntent payments collected. Unlike
+ * getPaymentIntentFromInvoicePayments this ignores open/canceled payments, so
+ * an invoice settled out of band yields null.
+ */
+async function getPaidInvoicePaymentIntent(
+	invoice: Stripe.Invoice,
+): Promise<{ paymentIntent: Stripe.PaymentIntent; amountPaid: number } | null> {
+	const listed = await getStripe().invoicePayments.list({
+		invoice: invoice.id,
+		limit: 100,
+	});
+	const paid = listed.data.filter(
+		(invoicePayment) =>
+			invoicePayment.status === "paid" &&
+			(invoicePayment.amount_paid ?? 0) > 0 &&
+			invoicePayment.payment.type === "payment_intent" &&
+			invoicePayment.payment.payment_intent,
+	);
+	const first = paid[0]?.payment.payment_intent;
+	if (!first) {
+		return null;
+	}
+	const paymentIntent =
+		typeof first === "string"
+			? await getStripe().paymentIntents.retrieve(first)
+			: first;
+	if (!isStripePaymentIntent(paymentIntent)) {
+		return null;
+	}
+	const amountPaid = paid.reduce(
+		(sum, invoicePayment) => sum + (invoicePayment.amount_paid ?? 0),
+		0,
+	);
+	return { paymentIntent, amountPaid };
 }
 
 async function resolvePaymentMethodType(
@@ -4486,9 +4539,10 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 	const { organizationId } = result;
 
 	// Only money that settled through Stripe is booked here. An invoice marked
-	// paid out of band has no PaymentIntent; record it from the admin instead.
-	const paymentIntent = await getPaymentIntentFromInvoicePayments(invoice);
-	if (!paymentIntent) {
+	// paid out of band has no paid PaymentIntent; record it from the admin.
+	const stripePayment = await getPaidInvoicePaymentIntent(invoice);
+	const paymentIntent = stripePayment?.paymentIntent;
+	if (!stripePayment || !paymentIntent) {
 		logger.warn(
 			"Enterprise license fee invoice has no Stripe payment (paid out of band?); record it manually in admin",
 			{ invoiceId: invoice.id, organizationId },
@@ -4505,7 +4559,7 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 				: "other";
 
 	const amount = stripeMinorUnitsToDecimal(
-		invoice.amount_paid,
+		stripePayment.amountPaid,
 		invoice.currency,
 	).toString();
 	const currency = invoice.currency.toUpperCase();
