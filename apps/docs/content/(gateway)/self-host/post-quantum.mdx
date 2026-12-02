@@ -13,15 +13,15 @@ its stored secrets and signed tokens use algorithms that stay safe.
 
 ## What is covered
 
-| Path                                                  | Protection                                                                   | Action needed                                                           |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| Gateway to providers                                  | `X25519MLKEM768` when the provider supports it                               | None; optionally [refuse other providers](#refuse-providers-without-it) |
-| Clients to your gateway, API and dashboards           | Set by the proxy or load balancer in front of them                           | [Check your hosts](#check-your-hosts)                                   |
-| Gateway, API and worker to Redis                      | `X25519MLKEM768` over TLS 1.3 when [Redis TLS](#redis) is on                 | Set `REDIS_TLS=true`                                                    |
-| Gateway, API and worker to Postgres                   | `X25519MLKEM768` once the [server offers it](#postgres)                      | Set `ssl_groups` on the server                                          |
-| Stored provider keys, connector and MCP OAuth secrets | AES-256-GCM                                                                  | None                                                                    |
-| API key hashes and HMAC-signed tokens                 | HMAC-SHA256                                                                  | None                                                                    |
-| [Enterprise licenses](/self-host/enterprise-license)  | Ed25519 and ML-DSA-65, both required, for licenses issued from December 2026 | Replace an older license before 1 January 2028                          |
+| Path                                                  | Protection                                                                   | Action needed                                                                    |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Gateway to providers                                  | `X25519MLKEM768` when the provider supports it                               | None; optionally [refuse other providers](#refuse-providers-without-it)          |
+| Clients to your gateway, API and dashboards           | Set by the proxy or load balancer in front of them                           | [Check your hosts](#check-your-hosts)                                            |
+| Gateway, API and worker to Redis                      | `X25519MLKEM768` over TLS 1.3 when [Redis TLS](#redis) is on                 | Set `REDIS_TLS=true`, and `STORAGE_REDIS_TLS=true` for a dedicated storage Redis |
+| Gateway, API and worker to Postgres                   | `X25519MLKEM768` once the [server offers it](#postgres)                      | Set `ssl_groups` on the server                                                   |
+| Stored provider keys, connector and MCP OAuth secrets | AES-256-GCM                                                                  | None                                                                             |
+| API key hashes and HMAC-signed tokens                 | HMAC-SHA256                                                                  | None                                                                             |
+| [Enterprise licenses](/self-host/enterprise-license)  | Ed25519 and ML-DSA-65, both required, for licenses issued from December 2026 | Replace an older license before 1 January 2028                                   |
 
 The official images run Node.js 24 with OpenSSL 3.5, which offers
 `X25519MLKEM768` first on every outgoing TLS connection. A custom image built on
@@ -112,7 +112,8 @@ REDIS_TLS=true
 # Only for a private certificate authority:
 REDIS_TLS_CA_FILE=/etc/llmgateway/redis-ca.pem
 
-# The dedicated storage Redis has its own settings:
+# A dedicated storage Redis (any STORAGE_REDIS_HOST, _PORT or _PASSWORD set)
+# ignores REDIS_TLS and has its own settings:
 STORAGE_REDIS_TLS=true
 STORAGE_REDIS_TLS_CA_FILE=/etc/llmgateway/redis-ca.pem
 ```

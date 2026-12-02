@@ -73,6 +73,9 @@ async function checkHost(host) {
 				detail: `unreachable: ${fallback.error}`,
 			};
 		}
+		if (POST_QUANTUM_GROUPS.split(":").includes(fallback.group)) {
+			return { host, status: "post-quantum", detail: fallback.group };
+		}
 		classical = fallback;
 	}
 	return {

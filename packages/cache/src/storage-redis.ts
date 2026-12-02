@@ -17,8 +17,7 @@ import { redisTlsOptions } from "./redis-tls.js";
 const hasStorageRedisConfig =
 	process.env.STORAGE_REDIS_HOST !== undefined ||
 	process.env.STORAGE_REDIS_PORT !== undefined ||
-	process.env.STORAGE_REDIS_PASSWORD !== undefined ||
-	process.env.STORAGE_REDIS_TLS !== undefined;
+	process.env.STORAGE_REDIS_PASSWORD !== undefined;
 
 export const storageRedisClient = new Redis({
 	host: hasStorageRedisConfig
