@@ -1144,7 +1144,18 @@ describe("annotations on pass-through bodies", () => {
 				false,
 				[citation],
 			);
-			expect(response.choices[0].message.annotations).toEqual([citation]);
+			// OpenAI requires title and both indices on every citation.
+			expect(response.choices[0].message.annotations).toEqual([
+				{
+					type: "url_citation",
+					url_citation: {
+						url: "https://example.com/a",
+						title: "A",
+						start_index: 0,
+						end_index: 0,
+					},
+				},
+			]);
 		},
 	);
 });
@@ -1227,6 +1238,8 @@ describe("perplexity agent api", () => {
 		expect(response.choices[0].message.annotations[0].url_citation).toEqual({
 			url: "https://www.nasa.gov/artemis",
 			title: "Artemis News",
+			start_index: 0,
+			end_index: 0,
 			date: "2026-09-16",
 			last_updated: "2026-09-17",
 		});

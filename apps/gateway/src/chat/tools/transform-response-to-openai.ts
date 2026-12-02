@@ -8,6 +8,7 @@ import { logger } from "@llmgateway/logger";
 
 import { dedupeGoogleCandidateParts } from "./google-candidates.js";
 import { mapFinishReasonToOpenai } from "./map-finish-reason-to-openai.js";
+import { toOpenAiAnnotations } from "./openai-annotations.js";
 import { formatUsedModelForDisplay } from "./resolve-provider-context.js";
 
 import type { RoutingAttempt } from "./retry-with-fallback.js";
@@ -442,6 +443,7 @@ export function transformResponseToOpenai(
 	searchResults: SearchResult[] | null = null,
 ) {
 	let transformedResponse = json;
+	annotations = annotations ? toOpenAiAnnotations(annotations) : null;
 
 	const displayModel = () =>
 		formatUsedModelForDisplay(

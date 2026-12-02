@@ -1281,6 +1281,8 @@ describe("perplexity agent api streaming", () => {
 				url_citation: {
 					url: "https://www.nasa.gov/artemis",
 					title: "Artemis News",
+					start_index: 0,
+					end_index: 0,
 					date: "2026-09-16",
 					last_updated: "2026-09-17",
 				},
@@ -1361,7 +1363,15 @@ describe("web search sources", () => {
 		);
 
 		expect(result.choices[0].delta.annotations).toEqual([
-			{ type: "url_citation", url_citation: { url: "https://example.com/a" } },
+			{
+				type: "url_citation",
+				url_citation: {
+					url: "https://example.com/a",
+					title: "https://example.com/a",
+					start_index: 0,
+					end_index: 0,
+				},
+			},
 		]);
 	});
 
@@ -1384,7 +1394,12 @@ describe("web search sources", () => {
 		expect(result.choices[0].delta.annotations).toEqual([
 			{
 				type: "url_citation",
-				url_citation: { url: "https://example.com/a", title: "A" },
+				url_citation: {
+					url: "https://example.com/a",
+					title: "A",
+					start_index: 0,
+					end_index: 0,
+				},
 			},
 		]);
 	});
