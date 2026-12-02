@@ -753,8 +753,6 @@ describe("Batch API", () => {
 			.set({ usageLimit: "1", usage: "1" })
 			.where(eq(tables.apiKey.id, "batch-key"));
 
-		// The limit is enforced once the routed model is known, so the request
-		// names a model the catalog can resolve.
 		const res = await app.request("/v1/chat/completions", {
 			method: "POST",
 			headers: auth(TOKEN, { "Content-Type": "application/json" }),

@@ -47,6 +47,52 @@ describe("isZeroCostModel", () => {
 		).toBe(false);
 	});
 
+	it("refuses a model that charges per output image token", () => {
+		expect(
+			isZeroCostModel(
+				model({ providers: [provider({ imageOutputPrice: "1.6e-6" })] }),
+			),
+		).toBe(false);
+	});
+
+	it("refuses a model whose pricing tier charges", () => {
+		expect(
+			isZeroCostModel(
+				model({
+					providers: [
+						provider({
+							pricingTiers: [
+								{
+									name: "long",
+									upToTokens: 1_000_000,
+									inputPrice: "1e-6",
+									outputPrice: "2e-6",
+								},
+							],
+						} as Partial<ProviderModelMapping>),
+					],
+				}),
+			),
+		).toBe(false);
+	});
+
+	it("refuses a router placeholder such as auto", () => {
+		expect(
+			isZeroCostModel(
+				model({ providers: [provider({ providerId: "llmgateway" })] }),
+			),
+		).toBe(false);
+	});
+
+	it("refuses a served mapping that charges even if the model lists none", () => {
+		expect(
+			isZeroCostModel(
+				model({ providers: [provider()] }),
+				provider({ providerId: "other", inputPrice: "1e-6" }),
+			),
+		).toBe(false);
+	});
+
 	it("refuses a zero-priced mapping with a paid fallback behind it", () => {
 		expect(
 			isZeroCostModel(

@@ -2807,11 +2807,19 @@ chat.openapi(completions, async (c) => {
 	}
 
 	await assertMemberProjectAccess(apiKey, project.organizationId);
-	// Only the key's own expiry is enforced here: routing has not picked a model
-	// yet, and the spend limits must not refuse a model that costs nothing. The
-	// per-member budget and the per-key usage limits run after `finalModelInfo`
-	// is known, with the routed mapping's cost (see below).
-	assertApiKeyNotExpired(apiKey);
+	// A request that may be served at zero cost (a custom provider, or a catalog
+	// model priced at zero everywhere) defers the per-member budget and per-key
+	// usage limits until routing has picked the mapping. Every other request is
+	// refused here, before routing spends classifier or moderation calls on it.
+	// User-level limits take priority over the key's own.
+	const spendLimitsDeferred =
+		requestedProvider === "custom" || isZeroCostModel(modelInfo);
+	if (spendLimitsDeferred) {
+		assertApiKeyNotExpired(apiKey);
+	} else {
+		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
+		assertApiKeyWithinUsageLimits(apiKey);
+	}
 
 	// End-user sessions always bill via wallet credits through llmgateway's own
 	// provider keys — never the developer's BYO keys.
@@ -7050,18 +7058,18 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	// A request that can never cost money - a catalog model priced at zero
-	// everywhere it can be served, including its fallbacks, or a custom provider
-	// with no price - never adds to the key's usage or the member's spend, so
-	// the limits must not reject it. This runs after routing because only then
-	// is the served provider known; the key's own expiry was enforced above.
-	const zeroCostRoute =
-		finalModelInfo !== undefined &&
-		isZeroCostModel(finalModelInfo, getUsedProviderMapping());
-	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId, {
-		free: zeroCostRoute,
-	});
-	assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute });
+	// Deferred spend limits (see `spendLimitsDeferred`): a route that can never
+	// cost money never adds to the key's usage or the member's spend, so the
+	// limits must not reject it. Only now is the served mapping known.
+	if (spendLimitsDeferred) {
+		const zeroCostRoute =
+			finalModelInfo !== undefined &&
+			isZeroCostModel(finalModelInfo, getUsedProviderMapping());
+		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId, {
+			free: zeroCostRoute,
+		});
+		assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute });
+	}
 
 	// Set when the mapping declares how its endpoint takes web search. Such a
 	// search is billed only on evidence in the response, never inferred.
