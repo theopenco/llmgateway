@@ -10,13 +10,8 @@ export interface AuditLogDetails {
 
 const MAX_VALUE_LENGTH = 120;
 
-// Rendered elsewhere (actor column) or already part of the title.
-const HIDDEN_KEYS = new Set([
-	"actorType",
-	"changes",
-	"resourceName",
-	"targetUserEmail",
-]);
+// Rendered in the actor column or the title.
+const HIDDEN_KEYS = new Set(["actorType", "resourceName", "targetUserEmail"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -103,7 +98,13 @@ export function describeAuditLogMetadata(metadata: unknown): AuditLogDetails {
 	}
 
 	for (const [key, value] of Object.entries(metadata)) {
-		if (HIDDEN_KEYS.has(key) || consumed.has(key) || value === undefined) {
+		const isStructuredChanges = key === "changes" && isRecord(value);
+		if (
+			HIDDEN_KEYS.has(key) ||
+			isStructuredChanges ||
+			consumed.has(key) ||
+			value === undefined
+		) {
 			continue;
 		}
 		lines.push({

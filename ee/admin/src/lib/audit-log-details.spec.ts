@@ -49,6 +49,12 @@ describe("describeAuditLogMetadata", () => {
 		]);
 	});
 
+	it("falls back to raw changes that are not a field map", () => {
+		expect(describeAuditLogMetadata({ changes: ["plan"] }).lines).toEqual([
+			{ label: "Changes", value: '["plan"]' },
+		]);
+	});
+
 	it("lists remaining fields", () => {
 		expect(
 			describeAuditLogMetadata({
