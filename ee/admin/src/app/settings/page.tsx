@@ -3,6 +3,7 @@ import { ShieldAlert } from "lucide-react";
 import { BlockedSignupCountriesForm } from "@/components/blocked-signup-countries-form";
 import { BlockedSignupEmailDomainsForm } from "@/components/blocked-signup-email-domains-form";
 import { CreditPurchaseBlockToggle } from "@/components/credit-purchase-block-toggle";
+import { DailyVerificationScopeToggle } from "@/components/daily-verification-scope-toggle";
 import { ForceThreeDSecureForm } from "@/components/force-three-d-secure-form";
 import { ModelErrorRateAlertsForm } from "@/components/model-error-rate-alerts-form";
 import { SignInPrompt } from "@/components/sign-in-prompt";
@@ -18,6 +19,7 @@ import {
 	getBlockedSignupCountries,
 	getBlockedSignupEmailDomains,
 	getCreditPurchaseBlock,
+	getDailyVerificationScope,
 	getForceThreeDSecure,
 	getModelErrorRateAlerts,
 	getSystemBanner,
@@ -31,6 +33,7 @@ export default async function SettingsPage() {
 		forceThreeDSecure,
 		systemBanner,
 		modelErrorRateAlerts,
+		dailyVerificationScope,
 	] = await Promise.all([
 		getCreditPurchaseBlock(),
 		getBlockedSignupCountries(),
@@ -38,6 +41,7 @@ export default async function SettingsPage() {
 		getForceThreeDSecure(),
 		getSystemBanner(),
 		getModelErrorRateAlerts(),
+		getDailyVerificationScope(),
 	]);
 
 	if (
@@ -46,7 +50,8 @@ export default async function SettingsPage() {
 		blockedSignupEmailDomains === null ||
 		forceThreeDSecure === null ||
 		systemBanner === null ||
-		modelErrorRateAlerts === null
+		modelErrorRateAlerts === null ||
+		dailyVerificationScope === null
 	) {
 		return <SignInPrompt />;
 	}
@@ -91,6 +96,23 @@ export default async function SettingsPage() {
 				</CardHeader>
 				<CardContent>
 					<ModelErrorRateAlertsForm settings={modelErrorRateAlerts} />
+				</CardContent>
+			</Card>
+
+			<Card>
+				<CardHeader>
+					<CardTitle>Daily model verification</CardTitle>
+					<CardDescription>
+						The worker re-verifies active mappings once per UTC day through the
+						gateway, billed to the operator project. Airside listings are always
+						covered; turn this on to also verify catalogue models, which adds
+						their inference cost every day.
+					</CardDescription>
+				</CardHeader>
+				<CardContent>
+					<DailyVerificationScopeToggle
+						includeCatalogue={dailyVerificationScope.includeCatalogue}
+					/>
 				</CardContent>
 			</Card>
 
