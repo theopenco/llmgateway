@@ -53,6 +53,11 @@ export const tencentModels = [
 			{
 				providerId: "tencent",
 				externalId: "hy3",
+				// TokenHub decommissions hy3 at Beijing 2026-12-30 00:00 and
+				// auto-switches eligible postpaid accounts to hy4-flash (billed as
+				// the new model). Deactivate at the switch so requests error
+				// instead of silently routing to a different model.
+				deactivatedAt: new Date("2026-12-29T16:00:00Z"),
 				inputPrice: "0.132e-6",
 				cachedInputPrice: "0.033e-6",
 				outputPrice: "0.528e-6",
@@ -321,6 +326,32 @@ export const tencentModels = [
 				],
 				vision: true,
 				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+			{
+				providerId: "fireworks",
+				externalId: "accounts/fireworks/models/hy4-flash",
+				inputPrice: "0.07e-6",
+				cachedInputPrice: "0.003e-6",
+				outputPrice: "0.281e-6",
+				requestPrice: "0",
+				contextSize: 524288,
+				maxOutput: 131072,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
 				jsonOutput: true,
 				jsonOutputSchema: true,
 			},
