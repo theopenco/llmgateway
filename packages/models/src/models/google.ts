@@ -1422,11 +1422,13 @@ export const googleModels = [
 		description:
 			"Gemini 4 Argon is Google's frontier model for long-horizon coding, enterprise knowledge work, and cybersecurity defense, with up to 1M output tokens.",
 		family: "google",
-		releasedAt: new Date("2026-09-30"),
+		releasedAt: new Date("2026-10-13"),
 		providers: [
 			{
 				providerId: "google-ai-studio",
 				externalId: "gemini-4-argon",
+				deprecatedAt: new Date("2026-12-15T08:00:00Z"),
+				deactivatedAt: new Date("2026-12-15T08:00:00Z"),
 				serviceTiers: ["flex", "priority"],
 				inputPrice: "4e-6",
 				outputPrice: "20e-6",
