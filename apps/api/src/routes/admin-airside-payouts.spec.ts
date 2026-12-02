@@ -375,7 +375,7 @@ describe("Airside payout statements", () => {
 					providerId: CARRIER,
 					name: "Payout Spec Carrier",
 					liveSince: "2026-08-15T00:00:00.000Z",
-					billingMode: "payout",
+					backfillFrom: "2026-08-15T00:00:00.000Z",
 				},
 			]);
 		});
@@ -403,6 +403,12 @@ describe("Airside payout statements", () => {
 				gatewayFeeAmount: "0.00",
 				payoutAmount: "30.00",
 			});
+			const listed = await app.request("/admin/airside/payouts", {
+				headers: { Cookie: cookie },
+			});
+			expect((await listed.json()).carriers).toEqual([
+				expect.objectContaining({ providerId: CARRIER, backfillFrom: null }),
+			]);
 		});
 
 		test("carrier downloads a per-model CSV of its statement only", async () => {

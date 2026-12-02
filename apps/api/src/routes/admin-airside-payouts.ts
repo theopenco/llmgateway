@@ -154,7 +154,9 @@ const listPayouts = createRoute({
 								providerId: z.string(),
 								name: z.string(),
 								liveSince: z.string(),
-								billingMode: z.enum(AIRSIDE_STATEMENT_BILLING_MODES),
+								// Earliest month a backfill accepts; null for an active
+								// postpaid carrier, whose usage can predate its claim.
+								backfillFrom: z.string().nullable(),
 							}),
 						),
 					}),
@@ -204,19 +206,24 @@ adminAirsidePayouts.openapi(listPayouts, async (c) => {
 		{
 			name: string;
 			liveSince: string;
-			billingMode: (typeof AIRSIDE_STATEMENT_BILLING_MODES)[number];
+			backfillFrom: string | null;
 		}
 	>();
 	for (const claim of claims) {
 		if (!carriers.has(claim.providerId)) {
-			carriers.set(claim.providerId, {
-				name: names.get(claim.providerId) ?? claim.providerId,
-				// Revocation overwrites reviewedAt, so revoked claims use createdAt.
-				liveSince: (claim.status === "active"
+			// Revocation overwrites reviewedAt, so revoked claims use createdAt.
+			const liveSince = (
+				claim.status === "active"
 					? (claim.reviewedAt ?? claim.createdAt)
 					: claim.createdAt
-				).toISOString(),
-				billingMode: claim.billingMode === "postpaid" ? "postpaid" : "payout",
+			).toISOString();
+			carriers.set(claim.providerId, {
+				name: names.get(claim.providerId) ?? claim.providerId,
+				liveSince,
+				backfillFrom:
+					claim.status === "active" && claim.billingMode === "postpaid"
+						? null
+						: liveSince,
 			});
 		}
 	}
