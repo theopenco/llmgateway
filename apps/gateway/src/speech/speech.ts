@@ -1761,6 +1761,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						cost: inputCost.plus(outputCost).plus(requestCost).toNumber(),
 					};
 				};
+				// Absent when the app is called in-process instead of through the
+				// Node server.
+				const outgoing = (
+					c.env as { outgoing?: { destroy: () => unknown } } | undefined
+				)?.outgoing;
 				try {
 					const body = await prepareSpeechStream({
 						response: upstreamResponse,
@@ -1769,6 +1774,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						signal: fetchSignal,
 						clientSignal: c.req.raw.signal,
 						abort: () => controller.abort(),
+						interrupt: outgoing ? () => outgoing.destroy() : undefined,
 						// The completion event reports what the stream is billed: it
 						// carries audio, so it is billable.
 						completedUsage: (inputTokens, outputTokens) => {
