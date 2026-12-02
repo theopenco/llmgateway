@@ -103,10 +103,10 @@ export default async function SettingsPage() {
 				<CardHeader>
 					<CardTitle>Daily model verification</CardTitle>
 					<CardDescription>
-						The worker re-verifies active mappings once per UTC day through the
-						gateway, billed to the operator project. Airside listings are always
-						covered; turn this on to also verify catalogue models, which adds
-						their inference cost every day.
+						With AIRSIDE_DAILY_VERIFICATION_ENABLED=true on the worker, active
+						Airside listings are re-verified once per UTC day through the
+						gateway, billed to the operator project. Turn this on to also verify
+						catalogue models, which adds their inference cost every day.
 					</CardDescription>
 				</CardHeader>
 				<CardContent>
