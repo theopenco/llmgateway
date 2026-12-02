@@ -13,6 +13,7 @@ import {
 	reportTrackedKeySuccess,
 } from "@/lib/api-key-health.js";
 import {
+	assertApiKeyNotExpired,
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
@@ -374,7 +375,10 @@ import {
 	webSearchAnnotations,
 	webSearchLogFields,
 } from "./tools/internal-web-search.js";
-import { isModelTrulyFree } from "./tools/is-model-truly-free.js";
+import {
+	isModelTrulyFree,
+	isZeroCostModel,
+} from "./tools/is-model-truly-free.js";
 import { mapFinishReasonToOpenai } from "./tools/map-finish-reason-to-openai.js";
 import {
 	getAudioFormatsFromMessages,
@@ -2802,12 +2806,24 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	// User-level limits take priority: enforce the per-member budget (set on the
-	// Teams page; fails open on read errors) before the per-key usage limits, so a
-	// member who is over budget is denied even if the key itself is within limits.
 	await assertMemberProjectAccess(apiKey, project.organizationId);
-	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
-	assertApiKeyWithinUsageLimits(apiKey);
+	// A request that may be served at zero cost (a custom provider, or a catalog
+	// model priced at zero everywhere) defers the per-member budget and per-key
+	// usage limits until routing has picked the mapping. Every other request is
+	// refused here, before routing spends classifier or moderation calls on it:
+	// that includes dynamic routes (billable classifiers) and web search (a
+	// gateway search is billed on top of the route). User-level limits take
+	// priority over the key's own.
+	const spendLimitsDeferred =
+		!webSearchTool &&
+		!parseResult.dynamicRouteName &&
+		(requestedProvider === "custom" || isZeroCostModel(modelInfo));
+	if (spendLimitsDeferred) {
+		assertApiKeyNotExpired(apiKey);
+	} else {
+		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
+		assertApiKeyWithinUsageLimits(apiKey);
+	}
 
 	// End-user sessions always bill via wallet credits through llmgateway's own
 	// provider keys — never the developer's BYO keys.
@@ -7045,6 +7061,20 @@ chat.openapi(completions, async (c) => {
 			applyAirsidePricingMapping(airsideMapping);
 		}
 	}
+
+	// Deferred spend limits (see `spendLimitsDeferred`): a route that can never
+	// cost money never adds to the key's usage or the member's spend, so the
+	// limits must not reject it. Only now is the served mapping known.
+	if (spendLimitsDeferred) {
+		const zeroCostRoute =
+			finalModelInfo !== undefined &&
+			isZeroCostModel(finalModelInfo, getUsedProviderMapping());
+		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId, {
+			free: zeroCostRoute,
+		});
+		assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute });
+	}
+
 	// Set when the mapping declares how its endpoint takes web search. Such a
 	// search is billed only on evidence in the response, never inferred.
 	const usedWebSearchFormat = () => getUsedProviderMapping()?.webSearchFormat;
