@@ -9,6 +9,7 @@ import {
 	Key,
 	KeyRound,
 	List,
+	Link2,
 	Lock,
 	Receipt,
 	ScrollText,
@@ -61,6 +62,7 @@ import { ApiKeysTable } from "./api-keys-table";
 import { AuditLogsTab } from "./audit-logs-tab";
 import { DataStreamsDialog } from "./data-streams-dialog";
 import { GuardrailsTab } from "./guardrails-tab";
+import { LinkedAccountsTab } from "./linked-accounts-tab";
 import { ManageOrgDialog } from "./manage-org-dialog";
 import { MemberAccessTab } from "./member-access-tab";
 import { OrgContentFilterActivity } from "./org-content-filter-activity";
@@ -230,6 +232,7 @@ export default async function OrganizationPage({
 		paymentMethodsRes,
 		guardrailsRes,
 		ssoRes,
+		linkedAccountsRes,
 	] = await Promise.all([
 		$api.GET("/admin/organizations/{orgId}/transactions", {
 			params: {
@@ -280,6 +283,11 @@ export default async function OrganizationPage({
 					params: { path: { orgId } },
 				})
 			: Promise.resolve(null),
+		activeTab === "linked-accounts"
+			? $api.GET("/admin/organizations/{orgId}/linked-accounts", {
+					params: { path: { orgId } },
+				})
+			: Promise.resolve(null),
 	]);
 	const transactionsData = transactionsRes.data;
 	const trustTier = orgMetricsRes.data?.trustTier;
@@ -296,6 +304,7 @@ export default async function OrganizationPage({
 	const paymentMethodsData = paymentMethodsRes?.data;
 	const guardrailsData = guardrailsRes?.data;
 	const ssoData = ssoRes?.data;
+	const linkedAccountsData = linkedAccountsRes?.data;
 
 	if (transactionsRes.response.status === 401) {
 		return <SignInPrompt />;
@@ -748,6 +757,10 @@ export default async function OrganizationPage({
 						<Users className="mr-1.5 h-4 w-4" />
 						Members ({membersTotal})
 					</OrganizationTabTrigger>
+					<OrganizationTabTrigger value="linked-accounts">
+						<Link2 className="mr-1.5 h-4 w-4" />
+						Linked Accounts
+					</OrganizationTabTrigger>
 					<OrganizationTabTrigger value="logs">
 						<List className="mr-1.5 h-4 w-4" />
 						Request Logs
@@ -1018,6 +1031,16 @@ export default async function OrganizationPage({
 					) : (
 						<p className="py-8 text-center text-sm text-muted-foreground">
 							Failed to load members and teams
+						</p>
+					)}
+				</TabsContent>
+
+				<TabsContent value="linked-accounts">
+					{linkedAccountsData ? (
+						<LinkedAccountsTab data={linkedAccountsData} />
+					) : (
+						<p className="py-8 text-center text-sm text-muted-foreground">
+							Failed to load linked accounts
 						</p>
 					)}
 				</TabsContent>
