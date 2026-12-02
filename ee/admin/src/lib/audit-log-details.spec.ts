@@ -74,13 +74,13 @@ describe("describeAuditLogMetadata", () => {
 });
 
 describe("formatAuditLogValue", () => {
-	it("formats scalars, objects and long values", () => {
+	it("formats scalars and objects without truncating", () => {
 		expect(formatAuditLogValue(false)).toBe("false");
 		expect(formatAuditLogValue(["a", "b"])).toBe('["a","b"]');
 		expect(formatAuditLogValue("2027-01-15T12:30:00.000Z")).toBe(
 			"2027-01-15T12:30:00.000Z",
 		);
-		expect(formatAuditLogValue("x".repeat(200))).toHaveLength(120);
+		expect(formatAuditLogValue("x".repeat(200))).toHaveLength(200);
 	});
 });
 

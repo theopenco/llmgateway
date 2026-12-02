@@ -9935,10 +9935,17 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		});
 	}
 
+	// Locks the row and returns it as this save found it, so the audit diff stays
+	// exact when two admins save the same organization at once.
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
-	): Promise<void> => {
-		await executor
+		tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+	): Promise<typeof tables.organization.$inferSelect> => {
+		const [locked] = await tx
+			.select()
+			.from(tables.organization)
+			.where(eq(tables.organization.id, orgId))
+			.for("update");
+		await tx
 			.update(tables.organization)
 			.set({
 				name,
@@ -9957,14 +9964,15 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				trialEndDate: trialEndsAt,
 			})
 			.where(eq(tables.organization.id, orgId));
+		return locked ?? org;
 	};
 
+	let previous: typeof tables.organization.$inferSelect;
 	try {
-		if (plan === "enterprise" && org.plan !== "enterprise") {
-			await withEnterpriseSeatsForPromotion(orgId, updateOrganization);
-		} else {
-			await updateOrganization(db);
-		}
+		previous =
+			plan === "enterprise" && org.plan !== "enterprise"
+				? await withEnterpriseSeatsForPromotion(orgId, updateOrganization)
+				: await db.transaction(updateOrganization);
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {
 			throw new HTTPException(409, { message: error.message });
@@ -9974,37 +9982,53 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 
 	// Only fields that actually changed; omitted (undefined) fields are untouched.
 	const changes: Record<string, { old: unknown; new: unknown }> = {};
-	const recordChange = (field: string, previous: unknown, next: unknown) => {
-		if (next !== undefined && previous !== next) {
-			changes[field] = { old: previous, new: next };
+	const recordChange = (field: string, before: unknown, after: unknown) => {
+		if (after !== undefined && before !== after) {
+			changes[field] = { old: before, new: after };
 		}
 	};
 	const toIso = (date: Date | null) => date?.toISOString() ?? null;
-	recordChange("name", org.name, name);
-	recordChange("plan", org.plan, plan);
-	recordChange("seats", org.seats, seats);
-	recordChange("apiKeyLimit", org.apiKeyLimit, apiKeyLimit);
-	recordChange("projectLimit", org.projectLimit, projectLimit);
-	recordChange("trustTierOverride", org.trustTierOverride, trustTierOverride);
+	recordChange("name", previous.name, name);
+	recordChange("plan", previous.plan, plan);
+	recordChange("seats", previous.seats, seats);
+	recordChange("apiKeyLimit", previous.apiKeyLimit, apiKeyLimit);
+	recordChange("projectLimit", previous.projectLimit, projectLimit);
+	recordChange(
+		"trustTierOverride",
+		previous.trustTierOverride,
+		trustTierOverride,
+	);
 	recordChange(
 		"contentFilterTierOverride",
-		org.contentFilterTierOverride,
+		previous.contentFilterTierOverride,
 		contentFilterTierOverride,
 	);
 	recordChange(
 		"contentFilterLogOnly",
-		org.contentFilterLogOnly,
+		previous.contentFilterLogOnly,
 		contentFilterLogOnly,
 	);
-	recordChange("planStartedAt", toIso(org.planStartedAt), toIso(startedAt));
-	recordChange("planExpiresAt", toIso(org.planExpiresAt), toIso(expiresAt));
-	recordChange("isTrialActive", org.isTrialActive, isTrialActive);
+	recordChange(
+		"planStartedAt",
+		toIso(previous.planStartedAt),
+		toIso(startedAt),
+	);
+	recordChange(
+		"planExpiresAt",
+		toIso(previous.planExpiresAt),
+		toIso(expiresAt),
+	);
+	recordChange("isTrialActive", previous.isTrialActive, isTrialActive);
 	recordChange(
 		"trialStartDate",
-		toIso(org.trialStartDate),
+		toIso(previous.trialStartDate),
 		toIso(trialStartsAt),
 	);
-	recordChange("trialEndDate", toIso(org.trialEndDate), toIso(trialEndsAt));
+	recordChange(
+		"trialEndDate",
+		toIso(previous.trialEndDate),
+		toIso(trialEndsAt),
+	);
 
 	await logAuditEvent({
 		organizationId: orgId,

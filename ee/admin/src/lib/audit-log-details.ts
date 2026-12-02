@@ -8,8 +8,6 @@ export interface AuditLogDetails {
 	lines: AuditLogDetailLine[];
 }
 
-const MAX_VALUE_LENGTH = 120;
-
 // Rendered in the actor column or the title.
 const HIDDEN_KEYS = new Set(["actorType", "resourceName", "targetUserEmail"]);
 
@@ -36,20 +34,16 @@ export function formatAuditLogValue(value: unknown): string {
 	if (value === null || value === undefined || value === "") {
 		return "none";
 	}
-	let text: string;
 	if (typeof value === "string") {
 		// Date-only values are stored as midnight UTC.
-		text = /^\d{4}-\d{2}-\d{2}T00:00:00(\.000)?Z$/.test(value)
+		return /^\d{4}-\d{2}-\d{2}T00:00:00(\.000)?Z$/.test(value)
 			? value.slice(0, 10)
 			: value;
-	} else if (typeof value === "number" || typeof value === "boolean") {
-		text = String(value);
-	} else {
-		text = JSON.stringify(value);
 	}
-	return text.length > MAX_VALUE_LENGTH
-		? `${text.slice(0, MAX_VALUE_LENGTH - 1)}…`
-		: text;
+	if (typeof value === "number" || typeof value === "boolean") {
+		return String(value);
+	}
+	return JSON.stringify(value);
 }
 
 /**
