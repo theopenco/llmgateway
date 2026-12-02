@@ -208,6 +208,25 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 		expect(stripeMock.products.retrieve).not.toHaveBeenCalled();
 	});
 
+	test("converts zero-decimal currencies and keeps an unknown channel null", async () => {
+		stripeMock.paymentMethods.retrieve.mockRejectedValue(
+			new Error("stripe unavailable"),
+		);
+
+		await handleInvoicePaymentSucceeded(
+			paidEvent(makeInvoice({ amount_paid: 300000, currency: "jpy" })),
+		);
+
+		const row = await db.query.transaction.findFirst({
+			where: { stripeInvoiceId: { eq: INVOICE_ID } },
+		});
+		expect(row).toMatchObject({
+			amount: "300000",
+			currency: "JPY",
+			paymentMethod: null,
+		});
+	});
+
 	test("ignores one-off invoices for other products", async () => {
 		stripeMock.products.retrieve.mockResolvedValue({
 			id: PRODUCT_ID,

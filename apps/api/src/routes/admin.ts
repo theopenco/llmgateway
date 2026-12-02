@@ -9526,6 +9526,24 @@ admin.openapi(updateEnterpriseDealRoute, async (c) => {
 		c.req.valid("json");
 	const createdAt = parseEnterpriseTransactionDate(transactionDate);
 
+	// Only a deal the Stripe webhook booked as `card` may stay `card`; a manual
+	// deal cannot be relabelled as a Stripe card payment.
+	if (paymentMethod === "card") {
+		const existing = await db.query.transaction.findFirst({
+			where: {
+				id: { eq: transactionId },
+				organizationId: { eq: orgId },
+				type: { eq: "enterprise_license_fee" },
+			},
+			columns: { paymentMethod: true },
+		});
+		if (existing && existing.paymentMethod !== "card") {
+			throw new HTTPException(400, {
+				message: "Only Stripe-paid enterprise deals can use the card method",
+			});
+		}
+	}
+
 	const [updatedDeal] = await db
 		.update(tables.transaction)
 		.set({

@@ -156,6 +156,31 @@ describe("admin enterprise deals", () => {
 			description: "Charged by Stripe invoice",
 			stripeInvoiceId: "in_admin_card_deal",
 		});
+
+		const [wireDeal] = await db
+			.insert(tables.transaction)
+			.values({
+				organizationId: ORG_ID,
+				type: "enterprise_license_fee",
+				amount: "500",
+				creditAmount: null,
+				status: "completed",
+				paymentMethod: "wire",
+			})
+			.returning();
+		const relabel = await app.request(
+			`/admin/organizations/${ORG_ID}/enterprise-deals/${wireDeal.id}`,
+			{
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ amount: 500, paymentMethod: "card" }),
+			},
+		);
+		expect(relabel.status).toBe(400);
+		const unchanged = await db.query.transaction.findFirst({
+			where: { id: { eq: wireDeal.id } },
+		});
+		expect(unchanged?.paymentMethod).toBe("wire");
 	});
 
 	test("defaults the transaction date to now when omitted", async () => {

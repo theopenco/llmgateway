@@ -14,7 +14,6 @@ import {
 	checkAndReserveTopUp,
 	releaseTopUpReservation,
 } from "@llmgateway/actions";
-import { logAuditEvent } from "@llmgateway/audit";
 import {
 	and,
 	db,
@@ -1911,6 +1910,45 @@ async function applyFirstTimeBonus({
 
 function stripeAmountToDecimal(amount: number | null | undefined): Decimal {
 	return new Decimal(amount ?? 0).div(100);
+}
+
+// https://docs.stripe.com/currencies#zero-decimal and #three-decimal
+const STRIPE_ZERO_DECIMAL_CURRENCIES = new Set([
+	"bif",
+	"clp",
+	"djf",
+	"gnf",
+	"jpy",
+	"kmf",
+	"krw",
+	"mga",
+	"pyg",
+	"rwf",
+	"ugx",
+	"vnd",
+	"vuv",
+	"xaf",
+	"xof",
+	"xpf",
+]);
+const STRIPE_THREE_DECIMAL_CURRENCIES = new Set([
+	"bhd",
+	"jod",
+	"kwd",
+	"omr",
+	"tnd",
+]);
+
+/** Converts a Stripe minor-unit amount to major units for its currency. */
+function stripeMinorUnitsToDecimal(amount: number, currency: string): Decimal {
+	const code = currency.toLowerCase();
+	if (STRIPE_ZERO_DECIMAL_CURRENCIES.has(code)) {
+		return new Decimal(amount);
+	}
+	if (STRIPE_THREE_DECIMAL_CURRENCIES.has(code)) {
+		return new Decimal(amount).div(1000);
+	}
+	return new Decimal(amount).div(100);
 }
 
 async function resolvePlanNotificationRecipient(
@@ -4458,48 +4496,22 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 		return;
 	}
 	const paymentMethodType = await resolvePaymentMethodType(paymentIntent);
+	// Unknown when Stripe could not tell us; never guess a channel.
 	const paymentMethod =
-		paymentMethodType && paymentMethodType !== "card" ? "other" : "card";
+		paymentMethodType === null
+			? null
+			: paymentMethodType === "card"
+				? "card"
+				: "other";
 
-	const amount = stripeAmountToDecimal(invoice.amount_paid).toString();
+	const amount = stripeMinorUnitsToDecimal(
+		invoice.amount_paid,
+		invoice.currency,
+	).toString();
 	const currency = invoice.currency.toUpperCase();
 	const paidAt = invoice.status_transitions?.paid_at;
 	const externalReference = invoice.number ?? invoice.id;
 	const description = describeEnterpriseLicenseFeeInvoice(invoice);
-
-	const [fee] = await db
-		.insert(tables.transaction)
-		.values({
-			organizationId,
-			type: "enterprise_license_fee",
-			createdAt: paidAt ? new Date(paidAt * 1000) : new Date(),
-			amount,
-			creditAmount: null,
-			currency,
-			status: "completed",
-			stripeInvoiceId: invoice.id,
-			stripePaymentIntentId: paymentIntent.id,
-			description,
-			paymentMethod,
-			externalReference,
-		})
-		.onConflictDoNothing()
-		.returning({ id: tables.transaction.id });
-
-	if (!fee) {
-		logger.info(
-			`Enterprise license fee invoice ${invoice.id} was recorded concurrently, skipping`,
-		);
-		return;
-	}
-
-	logger.info("Recorded Stripe-paid enterprise license fee", {
-		organizationId,
-		transactionId: fee.id,
-		invoiceId: invoice.id,
-		amount,
-		currency,
-	});
 
 	// audit_log.userId is required, so a webhook-recorded fee is attributed to
 	// the organization owner and flagged as a system action.
@@ -4510,34 +4522,76 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 		},
 		columns: { userId: true },
 	});
+
+	// Fee and audit event commit together, so a failed audit write rolls the
+	// fee back and the webhook retry records both.
+	const fee = await db.transaction(async (tx) => {
+		const [inserted] = await tx
+			.insert(tables.transaction)
+			.values({
+				organizationId,
+				type: "enterprise_license_fee",
+				createdAt: paidAt ? new Date(paidAt * 1000) : new Date(),
+				amount,
+				creditAmount: null,
+				currency,
+				status: "completed",
+				stripeInvoiceId: invoice.id,
+				stripePaymentIntentId: paymentIntent.id,
+				description,
+				paymentMethod,
+				externalReference,
+			})
+			.onConflictDoNothing()
+			.returning({ id: tables.transaction.id });
+		if (!inserted || !owner) {
+			return inserted;
+		}
+		await tx.insert(tables.auditLog).values({
+			organizationId,
+			userId: owner.userId,
+			action: "enterprise_license_fee.create",
+			resourceType: "transaction",
+			resourceId: inserted.id,
+			metadata: {
+				source: "stripe_webhook",
+				actorType: "system",
+				amount: Number(amount),
+				currency,
+				paymentMethod,
+				paymentMethodType,
+				externalReference,
+				comment: description,
+				stripeInvoiceId: invoice.id,
+				stripeInvoiceNumber: invoice.number,
+				stripeCustomerId: customerId,
+				stripeProductId: match.productId,
+				stripePaymentIntentId: paymentIntent.id,
+			},
+		});
+		return inserted;
+	});
+
+	if (!fee) {
+		logger.info(
+			`Enterprise license fee invoice ${invoice.id} was recorded concurrently, skipping`,
+		);
+		return;
+	}
+
 	if (!owner) {
 		logger.warn("No owner to attribute enterprise license fee audit event", {
 			organizationId,
 			transactionId: fee.id,
 		});
-		return;
 	}
-	await logAuditEvent({
+
+	logger.info("Recorded Stripe-paid enterprise license fee", {
 		organizationId,
-		userId: owner.userId,
-		action: "enterprise_license_fee.create",
-		resourceType: "transaction",
-		resourceId: fee.id,
-		metadata: {
-			source: "stripe_webhook",
-			actorType: "system",
-			amount: Number(amount),
-			currency,
-			paymentMethod,
-			paymentMethodType,
-			externalReference,
-			comment: description,
-			stripeInvoiceId: invoice.id,
-			stripeInvoiceNumber: invoice.number,
-			stripeCustomerId: customerId,
-			stripeProductId: match.productId,
-			stripePaymentIntentId: paymentIntent.id,
-		},
+		transactionId: fee.id,
+		invoiceId: invoice.id,
+		amount,
+		currency,
 	});
 }
 
