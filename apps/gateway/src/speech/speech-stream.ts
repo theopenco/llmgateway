@@ -216,6 +216,12 @@ export async function prepareSpeechStream(options: {
 	signal: AbortSignal;
 	clientSignal: AbortSignal;
 	abort: () => void;
+	/**
+	 * Drops the client connection. A failure after output started then resets
+	 * the response without erroring the body, which @hono/node-server reports
+	 * through `console.error` although `onSettled` already records it.
+	 */
+	interrupt?: () => void;
 	/** Usage added to the completion event an SSE client receives. */
 	completedUsage?: SpeechCompletedUsage;
 	onSettled: (stats: SpeechStreamStats) => Promise<void>;
@@ -266,9 +272,15 @@ export async function prepareSpeechStream(options: {
 	let stopError: Error | undefined;
 	let streamCanceled = false;
 	function endOutput(controller: ReadableStreamDefaultController<Uint8Array>) {
-		if (stopError) {
+		if (stopError && options.interrupt) {
+			// The dropped connection aborts the client signal: not a cancellation.
+			options.clientSignal.removeEventListener("abort", cancelDownstream);
+			options.interrupt();
+		} else if (stopError) {
 			controller.error(stopError);
-		} else if (!streamCanceled) {
+			return;
+		}
+		if (!streamCanceled) {
 			controller.close();
 		}
 	}

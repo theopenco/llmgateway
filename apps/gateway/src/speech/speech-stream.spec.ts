@@ -1,3 +1,7 @@
+import { get } from "node:http";
+
+import { serve } from "@hono/node-server";
+import { Hono } from "hono";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { waitForPendingWork as drainPendingWork } from "@/lib/pending-work.js";
@@ -5,6 +9,9 @@ import {
 	prepareSpeechStream,
 	SPEECH_DELIVERY_STALL_MS,
 } from "@/speech/speech-stream.js";
+
+import type { SpeechStreamStats } from "@/speech/speech-stream.js";
+import type { AddressInfo } from "node:net";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const event = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
@@ -292,6 +299,105 @@ function speechStreamTests() {
 		await drainPendingWork(1000);
 		expect(stream.onSettled).toHaveBeenCalledTimes(1);
 	});
+
+	test("interrupts the connection instead of erroring the body", async () => {
+		const source = upstream();
+		source.controller.enqueue(encode(delta()));
+		const interrupt = vi.fn();
+		const stream = setup(source, { interrupt });
+		const reader = (await stream.result).getReader();
+		await reader.read();
+		source.controller.close();
+		await expect(reader.read()).resolves.toMatchObject({ done: true });
+		await drainPendingWork(1000);
+		expect(interrupt).toHaveBeenCalledTimes(1);
+		expect(stream.onSettled).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				canceled: false,
+				error: expect.objectContaining({
+					message: "Speech stream ended before completion",
+				}),
+			}),
+		);
+	});
+
+	test.each([
+		["an upstream that ends without completion", false, false],
+		["an upstream that ends without completion", true, false],
+		["an upstream that ends before the client reads", false, true],
+		["a deadline", false, false],
+	])(
+		"resets the served response without an unhandled error log on %s (SSE %s)",
+		async (failure, clientSse, immediate) => {
+			const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+			const deadline = new AbortController();
+			let settled: SpeechStreamStats | undefined;
+			const app = new Hono<{
+				Bindings: { outgoing: { destroy: () => void } };
+			}>();
+			app.get("/", async (c) => {
+				const body = await prepareSpeechStream({
+					response: new Response(
+						new ReadableStream<Uint8Array>({
+							async start(controller) {
+								controller.enqueue(encode(delta()));
+								if (failure === "a deadline") {
+									setTimeout(
+										() =>
+											deadline.abort(
+												new DOMException("Timed out", "TimeoutError"),
+											),
+										50,
+									);
+									return;
+								}
+								if (!immediate) {
+									await new Promise((resolve) => setTimeout(resolve, 50));
+								}
+								controller.close();
+							},
+						}),
+					),
+					upstreamSse: true,
+					clientSse,
+					signal: deadline.signal,
+					clientSignal: c.req.raw.signal,
+					abort: () => deadline.abort(),
+					interrupt: () => c.env.outgoing.destroy(),
+					onSettled: async (stats) => {
+						settled = { ...stats };
+					},
+				});
+				return c.newResponse(body, 200, { "Content-Type": "audio/mpeg" });
+			});
+			const server = serve({ fetch: app.fetch, port: 0 });
+			try {
+				await new Promise((resolve) => server.once("listening", resolve));
+				const { port } = server.address() as AddressInfo;
+				const outcome = await new Promise<string>((resolve) => {
+					get(`http://127.0.0.1:${port}/`, (res) => {
+						res.resume();
+						res.on("end", () => resolve(res.complete ? "complete" : "reset"));
+						res.on("error", () => resolve("reset"));
+					}).on("error", () => resolve("reset"));
+				});
+				await drainPendingWork(1000);
+				expect(outcome).toBe("reset");
+				expect(errors).not.toHaveBeenCalled();
+				expect(settled).toMatchObject({
+					canceled: false,
+					error: expect.objectContaining(
+						failure === "a deadline"
+							? { name: "TimeoutError" }
+							: { message: "Speech stream ended before completion" },
+					),
+				});
+			} finally {
+				server.close();
+				errors.mockRestore();
+			}
+		},
+	);
 
 	test("cancels character-priced binary upstream and logs delivered bytes once", async () => {
 		const source = upstream();
