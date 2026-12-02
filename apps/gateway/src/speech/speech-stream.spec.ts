@@ -232,9 +232,36 @@ function speechStreamTests() {
 		},
 	);
 
+	test.each([false, true])(
+		"completes when the upstream closes without the final blank line (SSE %s)",
+		async (clientSse) => {
+			for (const ending of ["", "\n", "\r\n"]) {
+				const source = upstream();
+				source.controller.enqueue(encode(delta()));
+				source.controller.enqueue(encode(done.trimEnd() + ending));
+				source.controller.close();
+				const stream = setup(source, { clientSse });
+				expect(await new Response(await stream.result).text()).toBe(
+					clientSse ? delta() + done : "FIRST",
+				);
+				await drainPendingWork(1000);
+				expect(stream.onSettled).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({
+						inputTokens: 7,
+						outputTokens: 42,
+						audioBytes: 5,
+						canceled: false,
+						error: null,
+					}),
+				);
+			}
+		},
+	);
+
 	test.each([
 		"invalid JSON",
-		"unterminated completion",
+		"truncated completion",
+		"truncated delta",
 		"missing completion",
 		"upstream error",
 		"oversized frame",
@@ -243,19 +270,25 @@ function speechStreamTests() {
 		const invalid =
 			failure === "invalid JSON"
 				? "data: {bad}\n\n"
-				: failure === "unterminated completion"
-					? done.trimEnd()
-					: failure === "missing completion"
-						? ""
-						: failure === "upstream error"
-							? event({ type: "error", error: { message: "filtered" } })
-							: `data: ${"é".repeat(525000)}\n\n`;
+				: failure === "truncated completion"
+					? done.slice(0, 40)
+					: failure === "truncated delta"
+						? delta("SECOND").trimEnd()
+						: failure === "missing completion"
+							? ""
+							: failure === "upstream error"
+								? event({ type: "error", error: { message: "filtered" } })
+								: `data: ${"é".repeat(525000)}\n\n`;
 		source.controller.enqueue(encode(delta() + invalid));
 		source.controller.close();
 		const stream = setup(source);
 		await expect(
 			stream.result.then((body) => new Response(body).arrayBuffer()),
-		).rejects.toThrow();
+		).rejects.toThrow(
+			failure.startsWith("truncated") || failure === "missing completion"
+				? "Speech stream ended before completion"
+				: undefined,
+		);
 		await drainPendingWork(1000);
 		expect(stream.onSettled).toHaveBeenCalledTimes(1);
 	});

@@ -119,14 +119,18 @@ class SpeechEventParser {
 		const audio: Uint8Array[] = [];
 		for (;;) {
 			const end = this.pending.indexOf("\n\n");
-			if (end < 0) {
+			// An upstream may close without the blank line after its last event.
+			const unterminated = end < 0 && final && this.pending.trim() !== "";
+			if (end < 0 && !unterminated) {
 				break;
 			}
-			const frame = this.pending.slice(0, end);
+			const frame = unterminated
+				? this.pending.replace(/\n$/, "")
+				: this.pending.slice(0, end);
 			if (Buffer.byteLength(frame) > 1024 * 1024) {
 				throw new SpeechStreamError("Speech event exceeded size limit");
 			}
-			this.pending = this.pending.slice(end + 2);
+			this.pending = unterminated ? "" : this.pending.slice(end + 2);
 			const payload = frame
 				.split("\n")
 				.filter((line) => line.startsWith("data:"))
@@ -140,6 +144,10 @@ class SpeechEventParser {
 			try {
 				event = JSON.parse(payload) as SpeechEvent;
 			} catch {
+				if (unterminated) {
+					// Cut off mid-event: reported as a stream that never completed.
+					break;
+				}
 				throw new SpeechStreamError("Invalid speech event JSON");
 			}
 			if (!event || typeof event !== "object") {
