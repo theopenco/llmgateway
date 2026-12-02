@@ -95,6 +95,7 @@ import {
 	TableRow,
 } from "@/lib/components/table";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode } from "@/lib/usage-mode";
 import { cn } from "@/lib/utils";
@@ -642,8 +643,15 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 
 	const isAdmin = isMemberAdmin(data);
 	const teamsTabActive = teamsTabRequested && isAdmin;
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
-	const showUsage = isEnterprise && isAdmin;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"access_control",
+	);
+	const hasMemberAnalytics = hasEnterpriseFeature(
+		selectedOrganization,
+		"analytics",
+	);
+	const showUsage = hasMemberAnalytics && isAdmin;
 
 	const [email, setEmail] = useState("");
 	const [role, setRole] = useState<MemberRole>("developer");
@@ -674,7 +682,13 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 		"get",
 		"/sso/scim",
 		{ params: { query: { organizationId } } },
-		{ enabled: !!organizationId && isAdmin && isEnterprise && !teamsTabActive },
+		{
+			enabled:
+				!!organizationId &&
+				isAdmin &&
+				hasEnterpriseFeature(selectedOrganization, "sso") &&
+				!teamsTabActive,
+		},
 	);
 	const scimEnabled = scimStatus?.configured === true;
 
@@ -986,7 +1000,7 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 
 					{showUsage && <ApiKeyAnalyticsCallout href={buildUrl("api-keys")} />}
 
-					{!isEnterprise && <MemberUsageUpsell />}
+					{!hasMemberAnalytics && <MemberUsageUpsell />}
 
 					{isEnterprise && isAdmin && (
 						<Card>

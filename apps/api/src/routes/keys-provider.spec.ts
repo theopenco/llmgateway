@@ -39,7 +39,10 @@ describe("provider keys route", () => {
 	async function setPlan(plan: "free" | "pro" | "enterprise") {
 		await db
 			.update(tables.organization)
-			.set({ plan })
+			.set({
+				plan,
+				enterpriseFeatures: plan === "enterprise" ? ["custom_providers"] : null,
+			})
 			.where(eq(tables.organization.id, "test-org-id"));
 	}
 

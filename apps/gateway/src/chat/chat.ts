@@ -79,7 +79,7 @@ import {
 	enterpriseOnlyModelMessage,
 	getLicensedOrganizationEnvVariant,
 	getLicensedOrganizationPlan,
-	hasOrganizationEnterpriseAccess,
+	hasOrganizationEnterpriseFeature,
 } from "@/lib/enterprise.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
@@ -3262,8 +3262,7 @@ chat.openapi(completions, async (c) => {
 
 	let routingCfg = await getResolvedRoutingConfig(
 		project.id,
-		organization.id,
-		organization.plan,
+		organization,
 		organization.kind,
 		isRecognizedCodingAgent(source),
 	);
@@ -3528,7 +3527,7 @@ chat.openapi(completions, async (c) => {
 
 	// Run guardrails check for enterprise organizations
 	let guardrailResult: Awaited<ReturnType<typeof checkGuardrails>> | undefined;
-	if (hasOrganizationEnterpriseAccess(organization.id, organization.plan)) {
+	if (hasOrganizationEnterpriseFeature(organization, "guardrails")) {
 		guardrailResult = await checkGuardrails({
 			organizationId: project.organizationId,
 			projectId: project.id,
@@ -3702,13 +3701,7 @@ chat.openapi(completions, async (c) => {
 	const isStarterChatPlan = Boolean(
 		organization?.kind === "chat" && organization.chatPlan === "starter",
 	);
-	if (
-		!canUseModel(
-			modelInfo as ModelDefinition,
-			organization.id,
-			organization.plan,
-		)
-	) {
+	if (!canUseModel(modelInfo as ModelDefinition, organization)) {
 		const message = enterpriseOnlyModelMessage(modelInfo.id);
 		await logGatewayRejection({
 			message,
@@ -3847,10 +3840,10 @@ chat.openapi(completions, async (c) => {
 		| undefined;
 	if (parseResult.dynamicRouteName) {
 		const dynamicRouteName = parseResult.dynamicRouteName;
-		if (!hasOrganizationEnterpriseAccess(organization.id, organization.plan)) {
+		if (!hasOrganizationEnterpriseFeature(organization, "advanced_routing")) {
 			throw new HTTPException(403, {
 				message:
-					"Dynamic routes are only available on the enterprise plan. Contact us at contact@llmgateway.io to upgrade.",
+					"Dynamic routes require an enterprise plan that includes advanced routing. Contact us at contact@llmgateway.io to upgrade.",
 			});
 		}
 		const publishedRoute = await getPublishedDynamicRoute(
@@ -4009,7 +4002,7 @@ chat.openapi(completions, async (c) => {
 	const routingCustomModelsByName = new Map<string, CustomModel[]>();
 	if (
 		requestedProvider === undefined &&
-		organization.plan === "enterprise" &&
+		hasOrganizationEnterpriseFeature(organization, "custom_providers") &&
 		project.mode !== "credits" &&
 		!isDevPlan
 	) {
@@ -4787,13 +4780,7 @@ chat.openapi(completions, async (c) => {
 				continue;
 			}
 
-			if (
-				!canUseModel(
-					modelDef as ModelDefinition,
-					organization.id,
-					organization.plan,
-				)
-			) {
+			if (!canUseModel(modelDef as ModelDefinition, organization)) {
 				continue;
 			}
 

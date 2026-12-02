@@ -1154,8 +1154,7 @@ async function requireRequestContext(c: Context): Promise<RequestContext> {
 	const requestId = c.req.header("x-request-id")?.trim() || shortid(40);
 	const routingCfg = await getResolvedRoutingConfig(
 		project.id,
-		organization.id,
-		organization.plan,
+		organization,
 		organization.kind,
 	);
 

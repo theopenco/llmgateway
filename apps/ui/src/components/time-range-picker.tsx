@@ -10,6 +10,7 @@ import {
 	TooltipTrigger,
 } from "@/lib/components/tooltip";
 import { useAppConfig } from "@/lib/config";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { cn } from "@/lib/utils";
 
 const FREE_RANGES = [
@@ -38,7 +39,7 @@ export function TimeRangePicker({
 }: TimeRangePickerProps) {
 	const config = useAppConfig();
 	const { selectedOrganization } = useDashboardNavigation();
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 	const isGated = config.hosted && !isEnterprise;
 
 	const freeRanges = allowedValues

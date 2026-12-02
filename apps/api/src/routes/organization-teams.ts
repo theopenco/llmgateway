@@ -23,7 +23,7 @@ import {
 	sql,
 	tables,
 } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -75,6 +75,7 @@ interface OrganizationAdminContext {
 			plan: "free" | "pro" | "enterprise";
 			kind: "default" | "chat" | "devpass";
 			status: "active" | "inactive" | "deleted" | null;
+			enterpriseFeatures: string[] | null;
 		} | null;
 	};
 }
@@ -87,7 +88,13 @@ async function requireOrganizationAdmin(
 		where: { userId: { eq: userId }, organizationId: { eq: organizationId } },
 		with: {
 			organization: {
-				columns: { id: true, plan: true, kind: true, status: true },
+				columns: {
+					id: true,
+					plan: true,
+					kind: true,
+					status: true,
+					enterpriseFeatures: true,
+				},
 			},
 		},
 	});
@@ -117,9 +124,14 @@ function requireEnterprise(
 	organizationId: string,
 	organization: OrganizationAdminContext["membership"]["organization"],
 ): void {
-	if (!hasOrganizationEnterpriseAccess(organizationId, organization?.plan)) {
+	if (
+		!hasOrganizationEnterpriseFeature(
+			organization && { ...organization, id: organizationId },
+			"access_control",
+		)
+	) {
 		throw new HTTPException(403, {
-			message: "Organization teams require the Enterprise plan",
+			message: "Organization teams are not included in your enterprise plan",
 		});
 	}
 }

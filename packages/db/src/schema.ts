@@ -321,6 +321,10 @@ export const organization = snakeCase.table(
 		// (free/pro = 10, enterprise = 250). When set, this takes precedence for
 		// enforcement of the org-wide cap on non-deleted projects.
 		projectLimit: integer(),
+		// Enterprise feature keys (ENTERPRISE_FEATURES in @llmgateway/shared)
+		// granted on the hosted service. Explicit and frozen: keys added later are
+		// not granted automatically. NULL or empty = none.
+		enterpriseFeatures: text().array(),
 		subscriptionCancelled: boolean().notNull().default(false),
 		trialStartDate: timestamp(),
 		trialEndDate: timestamp(),

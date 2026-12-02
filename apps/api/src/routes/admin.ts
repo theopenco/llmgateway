@@ -210,6 +210,10 @@ import {
 	renderFooterText,
 	signUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
+import {
+	ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+} from "@llmgateway/shared/enterprise-features";
 
 import type { ServerTypes } from "@/vars.js";
 import type { SystemBanner } from "@llmgateway/shared";
@@ -564,6 +568,8 @@ const organizationSchema = z.object({
 	apiKeyLimit: z.number().int().nullable().optional(),
 	// Manual project-limit override; null = use the plan default.
 	projectLimit: z.number().int().nullable().optional(),
+	// Enterprise features granted on the hosted service; null = none.
+	enterpriseFeatures: z.array(z.string()).nullable().optional(),
 	credits: z.string(),
 	totalCreditsAllTime: z.string().optional(),
 	// All-time DevPass + Chat Plan subscription payments, net of refunds.
@@ -3567,6 +3573,7 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -3679,6 +3686,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -9824,6 +9832,10 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: planTermDateSchema,
 						trialEndDate: planTermDateSchema,
+						// Enterprise features granted on the hosted service. Omitted leaves
+						// them unchanged; promoting to enterprise without a list grants every
+						// current feature.
+						enterpriseFeatures: z.array(z.enum(ENTERPRISE_FEATURES)).optional(),
 					}),
 				},
 			},
@@ -9848,6 +9860,7 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: z.string().nullable(),
 						trialEndDate: z.string().nullable(),
+						enterpriseFeatures: z.array(z.string()).nullable(),
 					}),
 				},
 			},
@@ -9883,6 +9896,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate,
 		trialEndDate,
+		enterpriseFeatures,
 	} = c.req.valid("json");
 
 	const org = await db.query.organization.findFirst({
@@ -9896,6 +9910,13 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 			message: "Organization not found",
 		});
 	}
+
+	const nextEnterpriseFeatures =
+		enterpriseFeatures !== undefined
+			? normalizeEnterpriseFeatures(enterpriseFeatures)
+			: plan === "enterprise" && org.plan !== "enterprise"
+				? [...ENTERPRISE_FEATURES]
+				: undefined;
 
 	const expiresAt = planExpiresAt ? new Date(planExpiresAt) : null;
 	const startedAt = planStartedAt ? new Date(planStartedAt) : null;
@@ -9955,6 +9976,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				isTrialActive,
 				trialStartDate: trialStartsAt,
 				trialEndDate: trialEndsAt,
+				enterpriseFeatures: nextEnterpriseFeatures,
 			})
 			.where(eq(tables.organization.id, orgId));
 	};
@@ -10009,6 +10031,8 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 			newIsTrialActive: isTrialActive,
 			previousTrialEndDate: org.trialEndDate?.toISOString() ?? null,
 			newTrialEndDate: trialEndsAt?.toISOString() ?? null,
+			previousEnterpriseFeatures: org.enterpriseFeatures,
+			newEnterpriseFeatures: nextEnterpriseFeatures ?? org.enterpriseFeatures,
 		},
 	});
 
@@ -10033,6 +10057,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate: trialStartsAt?.toISOString() ?? null,
 		trialEndDate: trialEndsAt?.toISOString() ?? null,
+		enterpriseFeatures: nextEnterpriseFeatures ?? org.enterpriseFeatures,
 	});
 });
 

@@ -25,6 +25,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useFetchClient } from "@/lib/fetch-client";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
@@ -92,7 +93,7 @@ export function SecurityEventsClient() {
 	const [statsDays, setStatsDays] = useState<string>("7");
 
 	const canViewEvents =
-		selectedOrganization?.enterpriseAccess === true &&
+		hasEnterpriseFeature(selectedOrganization, "audit_logs") &&
 		isOrganizationAdmin(currentUserRole);
 
 	const fetchStats = useCallback(async () => {
@@ -190,7 +191,7 @@ export function SecurityEventsClient() {
 		}
 	}, [canViewEvents, fetchStats]);
 
-	if (selectedOrganization?.enterpriseAccess !== true) {
+	if (!hasEnterpriseFeature(selectedOrganization, "audit_logs")) {
 		return <ContactSalesCard />;
 	}
 

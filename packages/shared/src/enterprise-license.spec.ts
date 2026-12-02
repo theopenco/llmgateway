@@ -1,12 +1,15 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
+	ENTERPRISE_FEATURES,
 	ENTERPRISE_LICENSE_AUDIENCE,
 	ENTERPRISE_LICENSE_GRACE_MS,
 	ENTERPRISE_LICENSE_ISSUER,
 	evaluateEnterpriseLicense,
+	getOrganizationEnterpriseFeaturesForLicense,
+	hasOrganizationEnterpriseFeature,
 	hasOrganizationEnterpriseAccessForLicense,
 	hasWhiteLabelAccessForLicense,
 	verifyEnterpriseLicense,
@@ -161,5 +164,81 @@ describe("enterprise license", () => {
 		expect(evaluateEnterpriseLicense("secret-license-value").status).toBe(
 			"invalid",
 		);
+	});
+});
+
+describe("enterprise features", () => {
+	const now = new Date("2026-01-01T00:00:30.000Z");
+	const license = evaluateEnterpriseLicense(createToken(), now, publicKeys);
+	const org = (
+		enterpriseFeatures: string[] | null,
+		plan = "enterprise",
+		id = "organization-id",
+	) => ({ id, plan, enterpriseFeatures });
+
+	it("grants only the listed features on the hosted service", () => {
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				license,
+				org(["audit_logs", "sso", "unknown"]),
+				true,
+			),
+		).toEqual(["sso", "audit_logs"]);
+	});
+
+	it("grants nothing for a null or empty list on the hosted service", () => {
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(license, org(null), true),
+		).toEqual([]);
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(license, org([]), true),
+		).toEqual([]);
+	});
+
+	it("grants every feature on a self-hosted deployment", () => {
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(license, org(null), false),
+		).toEqual([...ENTERPRISE_FEATURES]);
+	});
+
+	it("grants nothing without enterprise plan or license", () => {
+		const all = [...ENTERPRISE_FEATURES];
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				license,
+				org(all, "pro"),
+				true,
+			),
+		).toEqual([]);
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				license,
+				org(all, "enterprise", "another-organization"),
+				false,
+			),
+		).toEqual([]);
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				evaluateEnterpriseLicense(undefined, now, publicKeys),
+				org(all),
+				false,
+			),
+		).toEqual([]);
+	});
+
+	it("checks a single feature against HOSTED", () => {
+		vi.stubEnv("HOSTED", "true");
+		try {
+			expect(hasOrganizationEnterpriseFeature(org(["sso"]), "sso")).toBe(true);
+			expect(hasOrganizationEnterpriseFeature(org(["sso"]), "audit_logs")).toBe(
+				false,
+			);
+			vi.stubEnv("HOSTED", "false");
+			expect(hasOrganizationEnterpriseFeature(org(null), "audit_logs")).toBe(
+				true,
+			);
+		} finally {
+			vi.unstubAllEnvs();
+		}
 	});
 });

@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, tables } from "@llmgateway/db";
+import { db, eq, tables } from "@llmgateway/db";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 
 const originalAdminEmails = process.env.ADMIN_FULL_ACCESS_EMAILS;
 
@@ -267,5 +268,39 @@ describe("admin organization plan term", () => {
 		const org = await readOrg();
 		expect(org?.isTrialActive).toBe(false);
 		expect(org?.trialEndDate?.toISOString()).toBe("2026-08-31T00:00:00.000Z");
+	});
+
+	it("grants every current feature when promoting without a list", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "pro" })
+			.where(eq(tables.organization.id, ORG_ID));
+		const res = await manage(cookie, {});
+		expect(res.status).toBe(200);
+		expect((await readOrg())?.enterpriseFeatures).toEqual([
+			...ENTERPRISE_FEATURES,
+		]);
+	});
+
+	it("stores an explicit feature list and leaves it when omitted", async () => {
+		const res = await manage(cookie, {
+			enterpriseFeatures: ["audit_logs", "sso", "audit_logs"],
+		});
+		expect(res.status).toBe(200);
+		expect((await res.json()).enterpriseFeatures).toEqual([
+			"sso",
+			"audit_logs",
+		]);
+
+		await manage(cookie, {});
+		expect((await readOrg())?.enterpriseFeatures).toEqual([
+			"sso",
+			"audit_logs",
+		]);
+	});
+
+	it("rejects unknown feature keys", async () => {
+		const res = await manage(cookie, { enterpriseFeatures: ["teleport"] });
+		expect(res.status).toBe(400);
 	});
 });

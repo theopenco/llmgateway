@@ -1,5 +1,19 @@
 import { createPublicKey, verify } from "node:crypto";
 
+import {
+	ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+	type EnterpriseFeature,
+} from "./enterprise-features.js";
+
+export {
+	ENTERPRISE_FEATURES,
+	ENTERPRISE_FEATURE_DETAILS,
+	isEnterpriseFeature,
+	normalizeEnterpriseFeatures,
+	type EnterpriseFeature,
+} from "./enterprise-features.js";
+
 export const ENTERPRISE_LICENSE_ISSUER = "https://llmgateway.io";
 export const ENTERPRISE_LICENSE_AUDIENCE = "llmgateway-enterprise";
 export const ENTERPRISE_LICENSE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -250,6 +264,64 @@ export function hasOrganizationEnterpriseAccess(
 		organizationId,
 		plan,
 	);
+}
+
+export interface EnterpriseFeatureOrganization {
+	id: string | null | undefined;
+	plan: string | null | undefined;
+	// Required so a partial column select cannot silently drop it.
+	enterpriseFeatures: readonly string[] | null;
+}
+
+/**
+ * Enterprise features an organization may use. Requires enterprise access
+ * (plan + license). On the hosted service (`HOSTED=true`) only the keys in
+ * `organization.enterpriseFeatures` are granted; NULL or empty grants none.
+ * Self-hosted deployments, whose license is enterprise, white_label or
+ * development, keep every feature.
+ */
+export function getOrganizationEnterpriseFeaturesForLicense(
+	license: EnterpriseLicenseStatus,
+	organization: EnterpriseFeatureOrganization | null | undefined,
+	hosted: boolean,
+): EnterpriseFeature[] {
+	if (
+		!organization ||
+		!hasOrganizationEnterpriseAccessForLicense(
+			license,
+			organization.id,
+			organization.plan,
+		)
+	) {
+		return [];
+	}
+	if (!hosted) {
+		return [...ENTERPRISE_FEATURES];
+	}
+	return normalizeEnterpriseFeatures(organization.enterpriseFeatures);
+}
+
+export function getOrganizationEnterpriseFeatures(
+	organization: EnterpriseFeatureOrganization | null | undefined,
+	now: Date = new Date(),
+): EnterpriseFeature[] {
+	return getOrganizationEnterpriseFeaturesForLicense(
+		getEnterpriseLicenseStatus(now),
+		organization,
+		process.env.HOSTED === "true",
+	);
+}
+
+/**
+ * Per-feature gate. Plan-level limits (rate limits, seats, projects, keys)
+ * stay on `hasOrganizationEnterpriseAccess`.
+ */
+export function hasOrganizationEnterpriseFeature(
+	organization: EnterpriseFeatureOrganization | null | undefined,
+	feature: EnterpriseFeature,
+	now: Date = new Date(),
+): boolean {
+	return getOrganizationEnterpriseFeatures(organization, now).includes(feature);
 }
 
 export function effectivePlanWithoutEnterpriseAccess(

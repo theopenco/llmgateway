@@ -33,6 +33,7 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/lib/components/table";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode, pickCost, pickRequests } from "@/lib/usage-mode";
 
@@ -78,7 +79,7 @@ export function MemberDetailClient() {
 		(member) => member.userId === user?.id,
 	)?.role;
 	const isAdmin = isOrganizationAdmin(currentUserRole);
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 	const showUsage = isEnterprise && isAdmin;
 
 	useEffect(() => {

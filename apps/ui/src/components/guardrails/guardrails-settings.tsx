@@ -39,6 +39,7 @@ import {
 } from "@/lib/components/select";
 import { Switch } from "@/lib/components/switch";
 import { Textarea } from "@/lib/components/textarea";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import { listDecisionModels } from "@llmgateway/models";
@@ -432,7 +433,7 @@ export function GuardrailsSettings({ scope }: { scope: GuardrailsScope }) {
 	const currentUserRole = teamData?.members.find(
 		(member) => member.userId === user?.id,
 	)?.role;
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "guardrails");
 	const canManageGuardrails =
 		isEnterprise &&
 		(scope.kind === "project"
