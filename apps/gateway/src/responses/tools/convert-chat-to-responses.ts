@@ -1,4 +1,4 @@
-import { isGoogleReasoningDetail } from "@llmgateway/actions";
+import { isGoogleReasoningDetail, parseDataUrl } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 
 import { toResponsesToolCallItem } from "./tool-registry.js";
@@ -523,15 +523,21 @@ export function convertChatResponseToResponses(
 		if (typeof url !== "string") {
 			continue;
 		}
-		const match = url.match(/^data:image\/[\w+.-]+;base64,(.+)$/s);
-		if (!match) {
+		// No regex over the payload: a multi-MB base64 image can overflow the
+		// regexp backtrack stack ("Maximum call stack size exceeded").
+		const parsed = parseDataUrl(url);
+		if (
+			!parsed?.isBase64 ||
+			!parsed.mediaType.toLowerCase().startsWith("image/") ||
+			parsed.data.length === 0
+		) {
 			continue;
 		}
 		output.push({
 			type: "image_generation_call",
 			id: `ig_${shortid(24)}`,
 			status: "completed",
-			result: match[1],
+			result: parsed.data,
 		});
 	}
 
