@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { db, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 import {
 	handleChargeRefunded,
@@ -355,6 +356,36 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 			where: { organizationId: { eq: ORG_ID } },
 		});
 		expect(rows).toHaveLength(0);
+	});
+
+	test("matches a refund on another payment of the fee invoice", async () => {
+		await handleInvoicePaymentSucceeded(paidEvent(makeInvoice()));
+		stripeMock.invoicePayments.list.mockResolvedValue({
+			data: [{ invoice: INVOICE_ID }],
+		});
+		const warn = vi.spyOn(logger, "warn");
+		const error = vi.spyOn(logger, "error");
+
+		await handleChargeRefunded({
+			data: {
+				object: {
+					id: "ch_enterprise_002",
+					payment_intent: "pi_second_payment",
+					amount: 50000,
+					amount_refunded: 50000,
+					refunded: true,
+				},
+			},
+		} as unknown as Stripe.ChargeRefundedEvent);
+
+		expect(warn).toHaveBeenCalledWith(
+			expect.stringContaining("enterprise license fee"),
+			expect.objectContaining({ paymentIntentId: "pi_second_payment" }),
+		);
+		expect(error).not.toHaveBeenCalled();
+		expect(stripeMock.refunds.list).not.toHaveBeenCalled();
+		warn.mockRestore();
+		error.mockRestore();
 	});
 
 	test("a refund leaves credits alone and does not record a credit refund", async () => {

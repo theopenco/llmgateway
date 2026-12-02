@@ -3936,7 +3936,12 @@ export async function handleChargeRefunded(
 		const enterpriseFee = await db.query.transaction.findFirst({
 			where: {
 				type: { eq: "enterprise_license_fee" },
-				stripePaymentIntentId: { eq: payment_intent as string },
+				// A fee settled by several payments stores only the first
+				// PaymentIntent, so also match on the invoice.
+				OR: [
+					{ stripePaymentIntentId: { eq: payment_intent as string } },
+					...(invoiceId ? [{ stripeInvoiceId: { eq: invoiceId } }] : []),
+				],
 			},
 			columns: { id: true, organizationId: true, amount: true },
 		});
