@@ -238,6 +238,61 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 		});
 	});
 
+	test("sums every paid page and leaves a mixed-channel payment unknown", async () => {
+		stripeMock.invoicePayments.list
+			.mockResolvedValueOnce({
+				has_more: true,
+				data: [
+					{
+						id: "inpay_1",
+						status: "paid",
+						amount_paid: 60000,
+						payment: { type: "payment_intent", payment_intent: PI_ID },
+					},
+				],
+			})
+			.mockResolvedValueOnce({
+				has_more: false,
+				data: [
+					{
+						id: "inpay_2",
+						status: "paid",
+						amount_paid: 150000,
+						payment: { type: "payment_intent", payment_intent: "pi_bank" },
+					},
+				],
+			});
+		stripeMock.paymentIntents.retrieve.mockImplementation(
+			async (id: string) => ({
+				id,
+				object: "payment_intent",
+				payment_method: id === PI_ID ? "pm_card_001" : "pm_bank_001",
+			}),
+		);
+		stripeMock.paymentMethods.retrieve.mockImplementation(
+			async (id: string) => ({
+				id,
+				type: id === "pm_card_001" ? "card" : "us_bank_account",
+			}),
+		);
+
+		await handleInvoicePaymentSucceeded(paidEvent(makeInvoice()));
+
+		const row = await db.query.transaction.findFirst({
+			where: { stripeInvoiceId: { eq: INVOICE_ID } },
+		});
+		expect(row).toMatchObject({
+			amount: "2100",
+			paymentMethod: null,
+			stripePaymentIntentId: PI_ID,
+		});
+		expect(stripeMock.invoicePayments.list).toHaveBeenLastCalledWith({
+			invoice: INVOICE_ID,
+			limit: 100,
+			starting_after: "inpay_1",
+		});
+	});
+
 	test("ignores one-off invoices for other products", async () => {
 		stripeMock.products.retrieve.mockResolvedValue({
 			id: PRODUCT_ID,

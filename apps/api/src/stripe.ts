@@ -4410,41 +4410,58 @@ async function matchEnterpriseLicenseFeeInvoice(
 }
 
 /**
- * The PaymentIntent that settled an invoice through Stripe, with the amount the
- * paid PaymentIntent payments collected. Unlike
+ * The PaymentIntents that settled an invoice through Stripe (usually one; more
+ * with partial payments), with the amount they collected. Unlike
  * getPaymentIntentFromInvoicePayments this ignores open/canceled payments, so
  * an invoice settled out of band yields null.
  */
-async function getPaidInvoicePaymentIntent(
-	invoice: Stripe.Invoice,
-): Promise<{ paymentIntent: Stripe.PaymentIntent; amountPaid: number } | null> {
-	const listed = await getStripe().invoicePayments.list({
-		invoice: invoice.id,
-		limit: 100,
-	});
-	const paid = listed.data.filter(
-		(invoicePayment) =>
-			invoicePayment.status === "paid" &&
-			(invoicePayment.amount_paid ?? 0) > 0 &&
-			invoicePayment.payment.type === "payment_intent" &&
-			invoicePayment.payment.payment_intent,
-	);
-	const first = paid[0]?.payment.payment_intent;
-	if (!first) {
-		return null;
+async function getPaidInvoicePaymentIntents(invoice: Stripe.Invoice): Promise<{
+	paymentIntents: Stripe.PaymentIntent[];
+	amountPaid: number;
+} | null> {
+	const paid: Stripe.InvoicePayment[] = [];
+	let startingAfter: string | undefined;
+	for (;;) {
+		const page = await getStripe().invoicePayments.list({
+			invoice: invoice.id,
+			limit: 100,
+			...(startingAfter ? { starting_after: startingAfter } : {}),
+		});
+		paid.push(
+			...page.data.filter(
+				(invoicePayment) =>
+					invoicePayment.status === "paid" &&
+					(invoicePayment.amount_paid ?? 0) > 0 &&
+					invoicePayment.payment.type === "payment_intent" &&
+					invoicePayment.payment.payment_intent,
+			),
+		);
+		const last = page.data.at(-1);
+		if (!page.has_more || !last) {
+			break;
+		}
+		startingAfter = last.id;
 	}
-	const paymentIntent =
-		typeof first === "string"
-			? await getStripe().paymentIntents.retrieve(first)
-			: first;
-	if (!isStripePaymentIntent(paymentIntent)) {
+
+	const paymentIntents: Stripe.PaymentIntent[] = [];
+	for (const invoicePayment of paid) {
+		const ref = invoicePayment.payment.payment_intent!;
+		const paymentIntent =
+			typeof ref === "string"
+				? await getStripe().paymentIntents.retrieve(ref)
+				: ref;
+		if (isStripePaymentIntent(paymentIntent)) {
+			paymentIntents.push(paymentIntent);
+		}
+	}
+	if (paymentIntents.length === 0) {
 		return null;
 	}
 	const amountPaid = paid.reduce(
 		(sum, invoicePayment) => sum + (invoicePayment.amount_paid ?? 0),
 		0,
 	);
-	return { paymentIntent, amountPaid };
+	return { paymentIntents, amountPaid };
 }
 
 async function resolvePaymentMethodType(
@@ -4540,8 +4557,8 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 
 	// Only money that settled through Stripe is booked here. An invoice marked
 	// paid out of band has no paid PaymentIntent; record it from the admin.
-	const stripePayment = await getPaidInvoicePaymentIntent(invoice);
-	const paymentIntent = stripePayment?.paymentIntent;
+	const stripePayment = await getPaidInvoicePaymentIntents(invoice);
+	const paymentIntent = stripePayment?.paymentIntents[0];
 	if (!stripePayment || !paymentIntent) {
 		logger.warn(
 			"Enterprise license fee invoice has no Stripe payment (paid out of band?); record it manually in admin",
@@ -4549,8 +4566,17 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 		);
 		return;
 	}
-	const paymentMethodType = await resolvePaymentMethodType(paymentIntent);
-	// Unknown when Stripe could not tell us; never guess a channel.
+	const paymentMethodTypes = [
+		...new Set(
+			await Promise.all(
+				stripePayment.paymentIntents.map(resolvePaymentMethodType),
+			),
+		),
+	];
+	// One channel only when every payment resolved to the same type; mixed or
+	// unresolved payments stay unknown rather than guessing.
+	const paymentMethodType =
+		paymentMethodTypes.length === 1 ? paymentMethodTypes[0] : null;
 	const paymentMethod =
 		paymentMethodType === null
 			? null
