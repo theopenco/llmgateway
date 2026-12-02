@@ -112,6 +112,8 @@ function referenceNextEvent(
 
 interface Framed {
 	data: string;
+	/** Event end, relative to the buffer it was found in. */
+	end: number;
 	parsed?: unknown;
 }
 
@@ -145,8 +147,8 @@ function frame(
 			}
 			events.push(
 				event.hasParsed
-					? { data: event.data, parsed: event.parsed }
-					: { data: event.data },
+					? { data: event.data, end: event.eventEnd, parsed: event.parsed }
+					: { data: event.data, end: event.eventEnd },
 			);
 			processedLength = event.eventEnd;
 			searchStart = event.eventEnd;
@@ -245,7 +247,9 @@ describe("nextSseDataEvent", () => {
 			for (const chunks of splits) {
 				const actual = frame(chunks, nextSseDataEvent);
 				const expected = frame(chunks, referenceNextEvent);
-				expect(actual.map((e) => e.data)).toEqual(expected.map((e) => e.data));
+				expect(actual.map(({ data, end }) => ({ data, end }))).toEqual(
+					expected.map(({ data, end }) => ({ data, end })),
+				);
 			}
 		});
 	}
@@ -290,7 +294,7 @@ describe("nextSseDataEvent", () => {
 
 	it("keeps a JSON value that continues on the next line together", () => {
 		const events = frame([streams.multiLine], nextSseDataEvent);
-		expect(events[0]).toEqual({ data: '{"a":\n1}' });
-		expect(events[1]).toEqual({ data: '{"b":2}', parsed: { b: 2 } });
+		expect(events[0]).toEqual({ data: '{"a":\n1}', end: 15 });
+		expect(events[1]).toEqual({ data: '{"b":2}', end: 29, parsed: { b: 2 } });
 	});
 });

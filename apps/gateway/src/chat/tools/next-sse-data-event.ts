@@ -61,6 +61,11 @@ function toEvent(
  * event yet. An event ends at the next `\ndata: `, or at a newline when the
  * line is complete JSON or is followed by a blank line or another SSE field
  * (Anthropic sends `event:` lines between events).
+ *
+ * Like the loop it replaced, a line that is not complete JSON and is followed
+ * by more text that is not an SSE field is treated as continuing to the end of
+ * the buffer, so the returned data can be incomplete JSON (the caller's parse
+ * then fails and logs it). A non-null result is not proof of completeness.
  */
 export function nextSseDataEvent(
 	buffer: string,
