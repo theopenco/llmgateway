@@ -156,10 +156,45 @@ describe("admin organization plan term", () => {
 			},
 		});
 
-		expect(entry?.metadata).toMatchObject({
-			previousPlanExpiresAt: null,
-			newPlanExpiresAt: "2027-01-15T00:00:00.000Z",
-			newPlanStartedAt: "2026-01-15T00:00:00.000Z",
+		// Only the fields that changed are recorded.
+		expect(entry?.metadata).toEqual({
+			resourceName: "Plan Term Test",
+			changes: {
+				planStartedAt: { old: null, new: "2026-01-15T00:00:00.000Z" },
+				planExpiresAt: { old: null, new: "2027-01-15T00:00:00.000Z" },
+			},
+		});
+	});
+
+	it("records a plan change with its previous value", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "free" })
+			.where(eq(tables.organization.id, ORG_ID));
+
+		await manage(cookie, {
+			seats: 10,
+			isTrialActive: true,
+			trialStartDate: "2026-08-01",
+			trialEndDate: "2026-08-31",
+		});
+
+		const entry = await db.query.auditLog.findFirst({
+			where: {
+				organizationId: { eq: ORG_ID },
+				action: { eq: "organization.manage" },
+			},
+		});
+
+		expect(entry?.metadata).toEqual({
+			resourceName: "Plan Term Test",
+			changes: {
+				plan: { old: "free", new: "enterprise" },
+				seats: { old: null, new: 10 },
+				isTrialActive: { old: false, new: true },
+				trialStartDate: { old: null, new: "2026-08-01T00:00:00.000Z" },
+				trialEndDate: { old: null, new: "2026-08-31T00:00:00.000Z" },
+			},
 		});
 	});
 
