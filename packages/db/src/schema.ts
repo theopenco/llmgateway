@@ -4881,6 +4881,57 @@ export const contentFilterHourlyLatencyStats = snakeCase.table(
 	],
 );
 
+// Upper bounds of the content filter score histogram buckets. Bucket 0 holds
+// scores <= 0.01, bucket i scores in (edges[i-1], edges[i]], and the last
+// bucket scores above 0.95. Upper-inclusive like the gateway's `score >
+// threshold` check, so the requests a threshold at an edge flags are exactly
+// the buckets above it. Changing the edges invalidates stored histograms.
+export const CONTENT_FILTER_SCORE_BUCKET_EDGES = [
+	0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 0.9, 0.95,
+] as const;
+
+/** Histogram bucket of a moderation score; see CONTENT_FILTER_SCORE_BUCKET_EDGES. */
+export function contentFilterScoreBucket(score: number): number {
+	return CONTENT_FILTER_SCORE_BUCKET_EDGES.filter((edge) => edge < score)
+		.length;
+}
+
+// Hourly per-category histogram of the moderation scores stored on
+// log.gatewayContentFilterEvaluation.categoryScores, platform wide, so score
+// thresholds can be tuned without scanning `log`. Every scored request counts
+// once per category with its highest score, flagged or not. Split by tier
+// level, since each level has its own threshold.
+export const contentFilterHourlyScoreStats = snakeCase.table(
+	"content_filter_hourly_score_stats",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		hourTimestamp: timestamp().notNull(),
+		category: text().notNull(),
+		classifier: text().notNull(),
+		role: text({ enum: contentFilterStatsRoles }).notNull(),
+		internalScope: text().notNull().default(""),
+		// The evaluation's tier level, "strict" or "lenient".
+		level: text().notNull(),
+		// Request counts per bucket of CONTENT_FILTER_SCORE_BUCKET_EDGES.
+		scoreBuckets: integer().array().notNull(),
+	},
+	(table) => [
+		unique("content_filter_hourly_score_stats_bucket_unique").on(
+			table.hourTimestamp,
+			table.category,
+			table.classifier,
+			table.role,
+			table.internalScope,
+			table.level,
+		),
+	],
+);
+
 // Hourly rollup of the moderation errors stored on
 // log.gatewayContentFilterEvaluation.moderationErrors, so failed moderation
 // calls can be reviewed in the admin dashboard without reading the gateway's
