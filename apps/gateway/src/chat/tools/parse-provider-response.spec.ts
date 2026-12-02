@@ -771,6 +771,33 @@ describe("parseProviderResponse", () => {
 			expect(result.completionTokens).toBe(65);
 			expect(result.totalTokens).toBe(190);
 		});
+
+		it("does not double-count thoughts already included in candidates when tool use is present", () => {
+			const result = parseProviderResponse(
+				"google-ai-studio",
+				"gemini-2.5-flash",
+				{
+					candidates: [
+						{
+							content: { role: "model", parts: [{ text: "Answer" }] },
+							finishReason: "STOP",
+						},
+					],
+					usageMetadata: {
+						promptTokenCount: 100,
+						candidatesTokenCount: 150,
+						thoughtsTokenCount: 50,
+						toolUsePromptTokenCount: 25,
+						totalTokenCount: 275,
+					},
+				},
+			);
+
+			expect(result.promptTokens).toBe(100);
+			expect(result.reasoningTokens).toBe(50);
+			expect(result.completionTokens).toBe(150);
+			expect(result.totalTokens).toBe(275);
+		});
 	});
 
 	describe("google thought images", () => {
