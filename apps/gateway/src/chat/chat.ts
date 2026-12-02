@@ -96,6 +96,7 @@ import {
 	throwIamException,
 	validateRequestModelAccess,
 } from "@/lib/iam.js";
+import { captureInProcessJson } from "@/lib/in-process-json.js";
 import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
@@ -15623,6 +15624,10 @@ chat.openapi(completions, async (c) => {
 	}
 
 	let json: any;
+	// Upstream body length, used as the log's response size when the provider
+	// sends no Content-Length; re-serializing a multi-MB image response just to
+	// measure it dominated image request CPU.
+	let upstreamBodyLength = 0;
 	// Keep the client-abort listener attached across the body read. The
 	// per-attempt listener was removed when the fetch settled, so without this a
 	// client disconnect during res.json()/res.text() would neither abort the
@@ -15637,6 +15642,7 @@ chat.openapi(completions, async (c) => {
 			// Stream-only model: upstream returned SSE but client expects JSON.
 			// Read the full stream and assemble a non-streaming response.
 			const text = await readBodyWithClientAbort(res.text());
+			upstreamBodyLength = text.length;
 			const lines = text.split("\n");
 			let content = "";
 			const toolCalls: any[] = [];
@@ -15869,10 +15875,16 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 			json = collapsed.json;
+			upstreamBodyLength = collapsed.size;
 		} else if (isImageGeneration && usedProvider === "tencent") {
-			json = readTencentImageBody(await readBodyWithClientAbort(res.text()));
+			const text = await readBodyWithClientAbort(res.text());
+			upstreamBodyLength = text.length;
+			json = readTencentImageBody(text);
 		} else {
-			json = await readBodyWithClientAbort(res.json());
+			// res.text() + JSON.parse is what res.json() does, plus the length.
+			const text = await readBodyWithClientAbort(res.text());
+			upstreamBodyLength = text.length;
+			json = JSON.parse(text);
 		}
 		if (json === null || typeof json !== "object" || Array.isArray(json)) {
 			throw new TypeError("Provider response body must be a JSON object");
@@ -16610,18 +16622,9 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	// Calculate response size if Content-Length was not available
-	// For large responses, use content length estimation to avoid CPU spikes from stringify
+	// Without Content-Length, fall back to the body length read above.
 	if (!responseSize) {
-		const contentLength = content?.length ?? 0;
-		// If content is very large (likely contains base64 images), use estimation
-		// Otherwise stringify is acceptable for smaller responses
-		if (contentLength > 1_000_000) {
-			// Estimate: content + JSON overhead
-			responseSize = contentLength + 500;
-		} else {
-			responseSize = JSON.stringify(json).length;
-		}
+		responseSize = upstreamBodyLength;
 	}
 
 	// For image generation, store the base64 data URLs in content
@@ -16791,5 +16794,7 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	return c.json(transformedResponse);
+	return (
+		captureInProcessJson(c, transformedResponse) ?? c.json(transformedResponse)
+	);
 });

@@ -25,6 +25,7 @@ import { standardErrorResponses } from "@/lib/error-schemas.js";
 import { ExpectedHTTPException } from "@/lib/expected-http-exception.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { imageFormatFromBase64 } from "@/lib/image-format.js";
+import { openInProcessJsonSlot } from "@/lib/in-process-json.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import {
@@ -860,11 +861,20 @@ async function forwardToChatCompletions(
 	chatRequest: Record<string, unknown>,
 	retainPayloadLogs: boolean,
 ): Promise<any> {
-	const response = await app.request("/v1/chat/completions", {
-		method: "POST",
-		headers: forwardHeaders(c),
-		body: JSON.stringify(chatRequest),
-	});
+	// The chat handler hands its result over in-process instead of
+	// serializing a multi-MB image response that would be parsed right here.
+	const slot = openInProcessJsonSlot();
+	let response: Response;
+	let captured: unknown;
+	try {
+		response = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: { ...forwardHeaders(c), ...slot.headers },
+			body: JSON.stringify(chatRequest),
+		});
+	} finally {
+		captured = slot.take();
+	}
 
 	if (!response.ok) {
 		const errorData = await response.text();
@@ -918,6 +928,10 @@ async function forwardToChatCompletions(
 		throw new HTTPException(status as ContentfulStatusCode, {
 			message: errorMessage,
 		});
+	}
+
+	if (captured !== undefined) {
+		return captured;
 	}
 
 	try {
