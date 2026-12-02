@@ -154,6 +154,9 @@ const listPayouts = createRoute({
 								providerId: z.string(),
 								name: z.string(),
 								liveSince: z.string(),
+								// Earliest month a backfill accepts; null for an active
+								// postpaid carrier, whose usage can predate its claim.
+								backfillFrom: z.string().nullable(),
 							}),
 						),
 					}),
@@ -198,16 +201,29 @@ adminAirsidePayouts.openapi(listPayouts, async (c) => {
 		payoutClaims(),
 	]);
 	const names = await carrierNames(claims);
-	const carriers = new Map<string, { name: string; liveSince: string }>();
+	const carriers = new Map<
+		string,
+		{
+			name: string;
+			liveSince: string;
+			backfillFrom: string | null;
+		}
+	>();
 	for (const claim of claims) {
 		if (!carriers.has(claim.providerId)) {
-			carriers.set(claim.providerId, {
-				name: names.get(claim.providerId) ?? claim.providerId,
-				// Revocation overwrites reviewedAt, so revoked claims use createdAt.
-				liveSince: (claim.status === "active"
+			// Revocation overwrites reviewedAt, so revoked claims use createdAt.
+			const liveSince = (
+				claim.status === "active"
 					? (claim.reviewedAt ?? claim.createdAt)
 					: claim.createdAt
-				).toISOString(),
+			).toISOString();
+			carriers.set(claim.providerId, {
+				name: names.get(claim.providerId) ?? claim.providerId,
+				liveSince,
+				backfillFrom:
+					claim.status === "active" && claim.billingMode === "postpaid"
+						? null
+						: liveSince,
 			});
 		}
 	}
@@ -260,9 +276,15 @@ adminAirsidePayouts.openapi(backfillPayout, async (c) => {
 		});
 	}
 	const claims = await payoutClaims(providerId);
-	const claim = claims.find((candidate) =>
-		isPayoutClaimLiveDuring(candidate, periodStart, periodEnd),
-	);
+	// A postpaid carrier bills usage on our own account with it, which can
+	// predate its claim, so its active claim covers earlier months too.
+	const claim =
+		claims.find((candidate) =>
+			isPayoutClaimLiveDuring(candidate, periodStart, periodEnd),
+		) ??
+		(claims[0]?.status === "active" && claims[0].billingMode === "postpaid"
+			? claims[0]
+			: undefined);
 	if (!claim) {
 		throw new HTTPException(400, {
 			message: `${providerId} had no live postpaid or payout claim in ${month}.`,
