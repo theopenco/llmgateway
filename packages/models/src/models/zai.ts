@@ -2,6 +2,44 @@ import type { ModelDefinition } from "@/models.js";
 
 export const zaiModels = [
 	{
+		id: "glm-5.4",
+		name: "GLM-5.4",
+		description:
+			"Zhipu GLM-5.4 flagship model with native vision and a Loop Transformer architecture for deeper reasoning and generalized coding, with a 1M context window.",
+		family: "zai",
+		releasedAt: new Date("2026-12-02"),
+		output: ["text"],
+		providers: [
+			{
+				providerId: "zai",
+				externalId: "glm-5.4",
+				inputPrice: "1.4e-6",
+				cachedInputPrice: "0.26e-6",
+				// No cache hits below a ~4K token prefix.
+				minCacheableTokens: 4096,
+				outputPrice: "4.4e-6",
+				requestPrice: "0",
+				contextSize: 1000000,
+				maxOutput: 131072,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["low", "high", "max"],
+				// Simple tool-call turns often return no reasoning text.
+				reasoningOutput: "omit",
+				vision: true,
+				// Z.ai fails to fetch some remote image hosts for this model.
+				requiresBase64Images: true,
+				tools: true,
+				// Z.ai ignores `none`, `required` and named functions.
+				supportedToolChoices: ["auto"],
+				webSearch: true,
+				webSearchPrice: "0.01",
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
 		id: "glm-5.3-flashx",
 		name: "GLM-5.3 FlashX",
 		description:
