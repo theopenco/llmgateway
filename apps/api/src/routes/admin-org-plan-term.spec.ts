@@ -194,6 +194,7 @@ describe("admin organization plan term", () => {
 				isTrialActive: { old: false, new: true },
 				trialStartDate: { old: null, new: "2026-08-01T00:00:00.000Z" },
 				trialEndDate: { old: null, new: "2026-08-31T00:00:00.000Z" },
+				enterpriseFeatures: { old: null, new: [...ENTERPRISE_FEATURES] },
 			},
 		});
 	});
