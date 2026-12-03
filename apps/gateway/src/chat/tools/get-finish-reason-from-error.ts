@@ -13,6 +13,8 @@ const MODEL_DOES_NOT_EXIST_PATTERNS = [
 	/"model_not_found"/,
 	// Runware's 400 for a model id it does not serve on the requested task.
 	/Invalid value for 'model'\. Please select a valid text model\b/i,
+	// Together AI's 400 once a model is only offered on dedicated endpoints.
+	/Unable to access non-serverless model\b/i,
 ];
 
 /**
