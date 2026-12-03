@@ -37,7 +37,6 @@ import {
 } from "@/utils/sso-domain.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { redisTlsOptions } from "@llmgateway/cache";
 import { db, eq, lt, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
@@ -157,7 +156,6 @@ export const redisClient = new Redis({
 	// rate-limit keys are named after fixed user ids, so without this every
 	// parallel test worker shares them on database 0.
 	db: Number(process.env.REDIS_DB) || 0,
-	...redisTlsOptions("REDIS"),
 });
 
 redisClient.on("error", (err: unknown) =>

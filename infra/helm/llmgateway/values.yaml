@@ -437,8 +437,6 @@ externalRedis:
   host: ""
   port: 6379
   password: ""
-  # -- Connect over TLS 1.3
-  tls: false
 
 # =============================================================================
 # Built-in Storage Redis

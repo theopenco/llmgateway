@@ -2,8 +2,6 @@ import { Redis } from "ioredis";
 
 import { logger } from "@llmgateway/logger";
 
-import { redisTlsOptions } from "./redis-tls.js";
-
 export const redisClient = new Redis({
 	host: process.env.REDIS_HOST ?? "localhost",
 	port: Number(process.env.REDIS_PORT) || 6379,
@@ -17,7 +15,6 @@ export const redisClient = new Redis({
 	// connection; without pipelining they serialize RTT-by-RTT. No consumer
 	// of this client uses blocking commands or subscriptions.
 	enableAutoPipelining: true,
-	...redisTlsOptions("REDIS"),
 });
 
 redisClient.on("error", (err) => logger.error("Redis Client Error", err));
