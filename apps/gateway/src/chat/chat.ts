@@ -211,6 +211,7 @@ import {
 	isToolSearchBlock,
 	preserveGoogleResponseText,
 	promptTokensShowSearchContext,
+	ProviderConfigError,
 	reportedWebSearchCount,
 	billedServerToolUseCount,
 	mappingSupportsToolChoice,
@@ -8164,6 +8165,20 @@ chat.openapi(completions, async (c) => {
 			throw new HTTPException(400, {
 				message: `Invalid model: ${usedInternalModel} for provider: ${usedProvider}`,
 			});
+		}
+
+		// A malformed setting on the organization's own provider key is a
+		// client configuration error, not a gateway fault. The same error from a
+		// managed credential or env var stays a 500: that is our config.
+		if (providerKey && error instanceof ProviderConfigError) {
+			const message = `Could not use provider: ${usedProvider}. ${error.message}. Replace the provider key with one whose settings are valid.`;
+			await logGatewayRejection({
+				message,
+				statusCode: 400,
+				statusText: "Bad Request",
+				cause: "invalid_provider_key_settings",
+			});
+			throw new HTTPException(400, { message });
 		}
 
 		throw new HTTPException(500, {
