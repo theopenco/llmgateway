@@ -2393,6 +2393,43 @@ export const deepseekModels = [
 		],
 	},
 	{
+		id: "deepseek-v4.1-flash-1017-ultrafast",
+		name: "DeepSeek V4.1 Flash 1017 Ultra-fast",
+		description:
+			"DeepSeek V4.1 Flash 1017 served on Fireworks' Ultra-fast router, trading a higher token price for several times faster generation.",
+		family: "deepseek",
+		releasedAt: new Date("2026-12-03"),
+		providers: [
+			{
+				providerId: "fireworks",
+				externalId:
+					"accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+				inputPrice: "1.2e-6",
+				cachedInputPrice: "0.024e-6",
+				outputPrice: "4.8e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 393216,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsAssistantPrefill: false,
+			},
+		],
+	},
+	{
 		id: "deepseek-v4.1-flash-cyber",
 		name: "DeepSeek V4.1 Flash Cyber",
 		description:
