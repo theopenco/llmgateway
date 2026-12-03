@@ -12,35 +12,19 @@ import {
 import { useSearchParams } from "next/navigation";
 
 import { TokenTimeRangeToggle } from "@/components/token-time-range-toggle";
+import { UsageBreakdownSelector } from "@/components/usage-breakdown-selector";
 import {
 	UsageModeSelector,
 	useUsageMode,
 } from "@/components/usage-mode-selector";
 import { useApi } from "@/lib/fetch-client";
+import { parseTokenWindow } from "@/lib/token-window";
 import { pickCost, pickRequests } from "@/lib/usage-mode";
 import { cn } from "@/lib/utils";
 
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
 
 import type { TokenWindow } from "@/lib/types";
-
-const validWindows = new Set<TokenWindow>([
-	"1h",
-	"4h",
-	"12h",
-	"1d",
-	"7d",
-	"30d",
-	"90d",
-	"365d",
-]);
-
-function parseWindow(value: string | null): TokenWindow {
-	if (value && validWindows.has(value as TokenWindow)) {
-		return value as TokenWindow;
-	}
-	return "1d";
-}
 
 const currencyFormatter = new Intl.NumberFormat("en-US", {
 	style: "currency",
@@ -100,14 +84,19 @@ function MetricCard({
 export function OrgMetricsSection({ orgId }: { orgId: string }) {
 	const searchParams = useSearchParams();
 
-	const window = parseWindow(searchParams.get("window"));
+	const window = parseTokenWindow(searchParams.get("window"));
 	const usageMode = useUsageMode();
-	const $api = useApi();
-	const { data: metrics, isLoading: loading } = $api.useQuery(
+	const api = useApi();
+	const {
+		data: metrics,
+		isPending: loading,
+		isError,
+		refetch,
+	} = api.useQuery(
 		"get",
 		"/admin/organizations/{orgId}",
-		{ params: { path: { orgId }, query: { window } } },
-		// Live usage: refetch on every visit, as the page did before.
+		{ params: { path: { orgId }, query: { window: window } } },
+		// Live usage: refetch on every visit instead of the 5-minute default.
 		{ staleTime: 0 },
 	);
 
@@ -128,7 +117,16 @@ export function OrgMetricsSection({ orgId }: { orgId: string }) {
 			<section className="space-y-4">
 				<h2 className="text-lg font-semibold">Usage Metrics</h2>
 				<div className="rounded-lg border border-dashed border-border/60 p-8 text-center text-sm text-muted-foreground">
-					No usage data available.
+					{isError ? "Unable to load usage data." : "No usage data available."}
+					{isError && (
+						<button
+							type="button"
+							onClick={() => void refetch()}
+							className="ml-2 underline"
+						>
+							Try again
+						</button>
+					)}
 				</div>
 			</section>
 		);
@@ -156,13 +154,14 @@ export function OrgMetricsSection({ orgId }: { orgId: string }) {
 						{new Date(metrics.endDate).toLocaleDateString()})
 					</p>
 				</div>
-				<div className="grid gap-3 sm:grid-cols-2 sm:items-end">
+				<div className="flex flex-wrap items-end gap-3">
 					<div className="space-y-1.5">
 						<span className="block text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
 							Traffic
 						</span>
 						<UsageModeSelector compact />
 					</div>
+					<UsageBreakdownSelector scope="organization" />
 					<div className="space-y-1.5">
 						<span className="block text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
 							Window

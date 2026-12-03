@@ -1,0 +1,90 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "0486d1a6-ecee-4edf-b8d5-f6c23a035882",
+  "prevIds": [
+    "d83d3030-3a4b-402c-9d09-8c3fb5245ce4"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "chat_support_conversation",
+        "user_id"
+      ],
+      "writes": [
+        "s|col|public.chat_support_conversation.user_id",
+        "n|col|public.chat_support_conversation.user_id",
+        "e|col|public.chat_support_conversation.user_id"
+      ],
+      "reads": [
+        "n|tbl|public.chat_support_conversation",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "chat_support_conversation"
+      ],
+      "writes": [
+        "s|fk|public.chat_support_conversation.chat_support_conversation_user_id_user_id_fkey",
+        "n|fk|public.chat_support_conversation.chat_support_conversation_user_id_user_id_fkey",
+        "e|fk|public.chat_support_conversation.chat_support_conversation_user_id_user_id_fkey",
+        "n|con|public.chat_support_conversation.chat_support_conversation_user_id_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.chat_support_conversation",
+        "n|sch|public",
+        "n|tbl|public.user",
+        "n|sch|public",
+        "n|col|public.chat_support_conversation.user_id",
+        "n|col|public.user.id",
+        "e|uniqueness|public.user.id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "chat_support_conversation",
+        "name": "user_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "chat_support_conversation",
+        "name": "chat_support_conversation_user_id_user_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "user_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "user",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "SET NULL",
+        "entityType": "fks"
+      }
+    }
+  ]
+}

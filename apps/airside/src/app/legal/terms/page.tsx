@@ -21,7 +21,7 @@ export default function TermsPage() {
 			<p>
 				<strong>Effective Date:</strong> August 27, 2026
 				<br />
-				<strong>Last Updated:</strong> August 27, 2026
+				<strong>Last Updated:</strong> November 11, 2026
 			</p>
 			<p>
 				<strong>Airside</strong> is the carrier console operated by{" "}
@@ -101,12 +101,13 @@ export default function TermsPage() {
 
 			<h2>2. Carrier Claims and Domain Verification</h2>
 			<p>
-				A claim is authorized by <strong>email domain control</strong>. You may
-				file a claim only from a verified email address whose registrable domain
-				matches the registrable domain of the provider&rsquo;s API endpoint or
-				published website. Free and disposable email domains are rejected. This
-				check is enforced server-side; the interface is a convenience, not the
-				control.
+				A claim is authorized by <strong>email or website DNS control</strong>.
+				Your verified email domain or DNS-verified website domain must match the
+				registrable domain of the provider&rsquo;s API endpoint or published
+				website. Free and disposable email domains cannot establish an
+				email-domain match; accounts using them may verify website ownership
+				through DNS instead. The server checks domain ownership before accepting
+				a claim.
 			</p>
 			<p>
 				<strong>Claims are reviewed before they take effect.</strong> A filed
@@ -175,9 +176,10 @@ export default function TermsPage() {
 					approved. Only one filing may be pending per model at a time.
 				</li>
 				<li>
-					Every other attribute — display name, description, context window,
-					capabilities, rate limits — you may edit directly, and changes to a
-					live listing are mirrored into the catalogue without review.
+					Changes to other attributes, including display name, description,
+					context window, capabilities, and rate limits, create a metadata
+					filing for an active listing. They take effect in the catalogue after
+					approval.
 				</li>
 			</ul>
 			<p>
@@ -244,14 +246,19 @@ export default function TermsPage() {
 			</p>
 			<p>
 				<strong>
-					The console reports traffic, not amounts owed, and is neither a
+					Usage figures report traffic, not amounts owed, and are neither a
 					statement of account nor a promise to pay.
 				</strong>{" "}
-				Whether any amount is payable, on what schedule, in what currency,
-				subject to what minimum, and against what documentation is governed
-				solely by a separate written agreement between you and us. In the
-				absence of such an agreement, no payment obligation arises from these
-				Airside Terms or from any figure shown in the console.
+				For carriers on the Payout billing mode, the console also shows a
+				monthly payout statement: the previous month&rsquo;s billed traffic less
+				the gateway margin, calculated from our records. A statement is a
+				preview and remains subject to manual adjustment until we approve it; we
+				mark it paid once the payment is sent. Whether any amount is payable, on
+				what schedule, in what currency, subject to what minimum, and against
+				what documentation is governed solely by a separate written agreement
+				between you and us. In the absence of such an agreement, no payment
+				obligation arises from these Airside Terms or from any figure shown in
+				the console.
 			</p>
 			<p>
 				Usage figures are derived from our own metering and rollups and may lag

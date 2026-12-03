@@ -2,6 +2,7 @@ import {
 	models as modelDefinitions,
 	providers as providerDefinitions,
 	isStealthProvider,
+	type DeclaredCompliance,
 	type ModelDefinition,
 } from "@llmgateway/models";
 import { isMappingDeactivated } from "@llmgateway/shared/components";
@@ -112,6 +113,17 @@ export function customCarrierGridProviders(
 		});
 }
 
+/** Certifications each claimed catalogue provider declared in Airside. */
+export function declaredComplianceByProvider(
+	apiProviders: ApiProvider[],
+): Record<string, DeclaredCompliance> {
+	return Object.fromEntries(
+		apiProviders.flatMap((p) =>
+			p.airsideProfile?.compliance ? [[p.id, p.airsideProfile.compliance]] : [],
+		),
+	);
+}
+
 /** Distinct models routable through at least one of the given providers. */
 export function countModelsForProviders(providerIds: Set<string>) {
 	return (modelDefinitions as readonly ModelDefinition[]).filter((model) =>
@@ -125,3 +137,14 @@ export function countModelsForProviders(providerIds: Set<string>) {
 export const listedModelCount = countModelsForProviders(
 	new Set(listedProviders.map((provider) => provider.id)),
 );
+
+/** Carrier-uploaded marks per provider: square icon first, wordmark as fallback. */
+export function uploadedMarksByProvider(
+	apiProviders: ApiProvider[],
+): Record<string, string> {
+	return Object.fromEntries(
+		apiProviders
+			.map((p) => [p.id, p.airsideIconUrl ?? p.airsideLogoUrl])
+			.filter((entry): entry is [string, string] => Boolean(entry[1])),
+	);
+}

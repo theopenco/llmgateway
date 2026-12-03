@@ -12,10 +12,13 @@ import {
 	MIN_PASSWORD_LENGTH,
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
+import { getAuthSecret } from "@/auth/secret.js";
+import { resolveSignupMethod } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import { posthog } from "@/posthog.js";
 import {
 	getBlockedSignupCountries,
 	isCountryBlocked,
@@ -41,8 +44,7 @@ import {
 	getClientIpFromHeaders,
 	getClientIpHeaderName,
 } from "@llmgateway/shared/client-ip";
-import { getResendClient, resendAudienceId } from "@llmgateway/shared/email";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 const apiUrl = getApiBaseUrl();
 const cookieDomain = process.env.COOKIE_DOMAIN ?? "localhost";
@@ -94,12 +96,11 @@ async function isSSOEnforcedForEmail(
 		where: {
 			id: { in: [...new Set(matching.map((p) => p.organizationId as string))] },
 		},
-		columns: { id: true, status: true, plan: true },
+		columns: { id: true, status: true, plan: true, enterpriseFeatures: true },
 	});
 	return orgs.some(
 		(org) =>
-			org.status !== "deleted" &&
-			hasOrganizationEnterpriseAccess(org.id, org.plan),
+			org.status !== "deleted" && hasOrganizationEnterpriseFeature(org, "sso"),
 	);
 }
 
@@ -163,6 +164,19 @@ redisClient.on("error", (err: unknown) =>
 		err instanceof Error ? err : new Error(String(err)),
 	),
 );
+
+// Fixed-window counter for Better Auth's rate-limit `consume`. Increment and
+// expiry must land together, and the TTL check repairs a counter left without
+// expiry by an earlier failure — same idiom as
+// apps/api/src/utils/public-rate-limit.ts (which imports redisClient from
+// here, so the helper cannot be shared without a cycle).
+const CONSUME_AUTH_RATE_LIMIT = `
+local count = redis.call('incr', KEYS[1])
+if count == 1 or redis.call('ttl', KEYS[1]) < 0 then
+	redis.call('expire', KEYS[1], ARGV[1])
+end
+return {count, redis.call('ttl', KEYS[1])}
+`;
 
 export interface RateLimitConfig {
 	keyPrefix: string;
@@ -258,6 +272,52 @@ export async function checkAndRecordSignupAttempt(
 			resetTime: now,
 			remaining: 0,
 		};
+	}
+}
+
+// Real users stay far below this per IP per day; credential stuffing from a
+// small proxy pool sends thousands per IP while slipping under the short
+// per-IP window.
+export const SIGN_IN_DAILY_LIMIT = 100;
+const DAY_SECONDS = 24 * 60 * 60;
+
+/**
+ * Count an email sign-in attempt against a fixed 24h window per IP.
+ */
+export async function recordDailySignInAttempt(
+	ipAddress: string,
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+	const key = `sign_in_daily:${ipAddress}`;
+	try {
+		const results = await redisClient
+			.multi()
+			.set(key, 0, "EX", DAY_SECONDS, "NX")
+			.incr(key)
+			.ttl(key)
+			.exec();
+		if (!results) {
+			throw new Error("Sign-in rate limit transaction aborted");
+		}
+		// A failed command inside MULTI still resolves; surface it so the catch
+		// below fails open instead of treating `undefined <= limit` as over cap.
+		for (const [commandError] of results) {
+			if (commandError) {
+				throw commandError;
+			}
+		}
+		const count = results[1][1] as number;
+		const ttl = results[2][1] as number;
+		return {
+			allowed: count <= SIGN_IN_DAILY_LIMIT,
+			retryAfterSeconds: ttl > 0 ? ttl : DAY_SECONDS,
+		};
+	} catch (error) {
+		logger.error(
+			"Sign-in daily limit check failed",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+		// Fail open so a Redis outage does not block every sign-in.
+		return { allowed: true, retryAfterSeconds: 0 };
 	}
 }
 
@@ -462,162 +522,6 @@ export async function checkRateLimit(
 	}
 }
 
-export async function createResendContact(
-	email: string,
-	name?: string,
-	attributes?: Record<string, string | number | boolean>,
-): Promise<void> {
-	const client = getResendClient();
-
-	if (!client) {
-		logger.debug("RESEND_API_KEY not configured, skipping contact creation");
-		return;
-	}
-
-	try {
-		const firstName = name?.split(" ")[0];
-		const lastName = name?.split(" ").slice(1).join(" ");
-
-		const properties: Record<string, string | number | null> = {};
-		if (attributes) {
-			for (const [key, value] of Object.entries(attributes)) {
-				// Resend expects string | number | null, so convert booleans to strings
-				properties[key] = typeof value === "boolean" ? String(value) : value;
-			}
-		}
-
-		logger.debug("Attempting to create Resend contact", {
-			email,
-			firstName,
-			lastName,
-			properties,
-		});
-
-		const { data, error } = await client.contacts.create({
-			audienceId: resendAudienceId,
-			email,
-			firstName: firstName ?? undefined,
-			lastName: lastName ?? undefined,
-			unsubscribed: false,
-			...(Object.keys(properties).length > 0 && { properties }),
-		});
-
-		if (error) {
-			throw new Error(`Resend API error: ${error.message}`);
-		}
-
-		logger.info("Successfully created Resend contact", {
-			email,
-			contactId: data?.id,
-		});
-	} catch (error) {
-		logger.error("Failed to create Resend contact", {
-			...(error instanceof Error ? { err: error } : { error }),
-			email,
-			name,
-			attributes,
-		});
-	}
-}
-
-export async function deleteResendContact(email: string): Promise<void> {
-	const client = getResendClient();
-
-	if (!client) {
-		logger.debug("RESEND_API_KEY not configured, skipping contact deletion");
-		return;
-	}
-
-	try {
-		const { error } = await client.contacts.remove({
-			audienceId: resendAudienceId,
-			email,
-		});
-
-		if (error) {
-			logger.warn("Resend API error during contact deletion", {
-				email,
-				errorMessage: error.message,
-			});
-			return;
-		}
-
-		logger.info("Successfully deleted Resend contact", { email });
-	} catch (error) {
-		logger.error("Failed to delete Resend contact", {
-			...(error instanceof Error ? { err: error } : { error }),
-			email,
-		});
-	}
-}
-
-export async function updateResendContact(
-	email: string,
-	options?: {
-		name?: string | null;
-		attributes?: Record<string, string | number | boolean>;
-	},
-): Promise<void> {
-	const client = getResendClient();
-
-	if (!client) {
-		logger.debug("RESEND_API_KEY not configured, skipping contact update");
-		return;
-	}
-
-	try {
-		const firstName = options?.name?.split(" ")[0];
-		const lastName = options?.name?.split(" ").slice(1).join(" ");
-
-		const properties: Record<string, string | number | null> = {};
-		if (options?.attributes) {
-			for (const [key, value] of Object.entries(options.attributes)) {
-				// Resend expects string | number | null, so convert booleans to strings
-				properties[key] = typeof value === "boolean" ? String(value) : value;
-			}
-		}
-
-		logger.debug("Attempting to update Resend contact", {
-			email,
-			firstName,
-			lastName,
-			properties,
-		});
-
-		const { data, error } = await client.contacts.update({
-			audienceId: resendAudienceId,
-			email,
-			...(firstName && { firstName }),
-			...(lastName && { lastName }),
-			...(Object.keys(properties).length > 0 && { properties }),
-		});
-
-		if (error) {
-			if (error.message?.includes("not found")) {
-				logger.warn("Resend contact not found, skipping update", {
-					email,
-				});
-				return;
-			}
-			logger.error("Resend API error during contact update", {
-				email,
-				errorMessage: error.message,
-			});
-			return;
-		}
-
-		logger.info("Successfully updated Resend contact", {
-			email,
-			contactId: data?.id,
-		});
-	} catch (error) {
-		logger.error("Failed to update Resend contact", {
-			...(error instanceof Error ? { err: error } : { error }),
-			email,
-		});
-	}
-}
-
 /**
  * Malformed JSON request bodies (almost always bot/scanner traffic hitting the
  * auth endpoints) make Better Auth throw a SyntaxError while parsing the body.
@@ -644,13 +548,58 @@ export function isClientJsonError(message: string, args: unknown[]): boolean {
  * with `disableImplicitSignUp: true` — and the UI turns it into a "sign up
  * instead?" prompt. `account_not_linked` is emitted when an OAuth or SSO email
  * matches an existing user that cannot be implicitly linked; the UI shows a
- * "sign in with your original method" message. Logging either at error
- * severity only trips production alerting.
+ * "sign in with your original method" message. `Change email is disabled.` is
+ * a client calling Better Auth's built-in `/change-email`, which no app uses
+ * (email changes go through `PATCH /user/me`). `State not found` and a
+ * `state_not_found` parse failure mean the OAuth/SSO callback had no `state`
+ * param at all (bots, hand-built URLs, provider errors without state).
+ * Replayed or expired callbacks still carry `state` and surface as
+ * `state_mismatch`, which stays at error. `Invalid callbackURL: <url>` (and
+ * the redirect/errorCallback/newUserCallback variants) is the origin check
+ * rejecting an untrusted redirect target with a 403 — open-redirect probes.
+ * `Invalid origin` stays at error, since a missing trustedOrigins entry
+ * breaks every sign-in, except for retired hosts that no longer serve an app:
+ * only stale clients send those. Logging any of these at error severity only
+ * trips production alerting.
  */
-const clientAuthErrorCodes = new Set(["signup_disabled", "account_not_linked"]);
+const clientAuthErrorMessages = new Set([
+	"signup_disabled",
+	"account_not_linked",
+	"Change email is disabled.",
+	"State not found",
+]);
 
-export function isClientAuthError(message: string): boolean {
-	return clientAuthErrorCodes.has(message.trim());
+const untrustedRedirectUrlMessage =
+	/^Invalid (?:callbackURL|redirectURL|errorCallbackURL|newUserCallbackURL): /;
+
+const retiredOrigins = new Set([
+	"https://playground.llmgateway.io",
+	"https://code.llmgateway.io",
+]);
+
+const invalidOriginMessage = /^Invalid origin: (\S+)$/;
+
+export function isClientAuthError(
+	message: string,
+	args: unknown[] = [],
+): boolean {
+	const text = message.trim();
+	const rejectedOrigin = invalidOriginMessage.exec(text)?.[1];
+	if (
+		clientAuthErrorMessages.has(text) ||
+		untrustedRedirectUrlMessage.test(text) ||
+		(rejectedOrigin !== undefined && retiredOrigins.has(rejectedOrigin))
+	) {
+		return true;
+	}
+	return (
+		text === "Failed to parse state" &&
+		args.some(
+			(arg) =>
+				arg instanceof Error &&
+				(arg as Error & { code?: unknown }).code === "state_not_found",
+		)
+	);
 }
 
 function extractLogExtra(args: unknown[]): object | undefined {
@@ -658,8 +607,13 @@ function extractLogExtra(args: unknown[]): object | undefined {
 	if (errArg) {
 		return errArg as Error;
 	}
-	return args.find((arg) => arg && typeof arg === "object") as
-		object | undefined;
+	const objArg = args.find((arg) => arg && typeof arg === "object");
+	if (objArg) {
+		return objArg as object;
+	}
+	// Keep scalar details such as the provider's `?error=` code.
+	const rest = args.filter((arg) => arg !== undefined && arg !== null);
+	return rest.length ? { details: rest } : undefined;
 }
 
 export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
@@ -674,7 +628,8 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					const text = `[Better Auth] ${message}`;
 					const effectiveLevel =
 						level === "error" &&
-						(isClientJsonError(message, args) || isClientAuthError(message))
+						(isClientJsonError(message, args) ||
+							isClientAuthError(message, args))
 							? "warn"
 							: level;
 					switch (effectiveLevel) {
@@ -707,6 +662,28 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					domain: cookieDomain,
 				},
 			},
+			databaseHooks: {
+				user: {
+					create: {
+						// Counted here, not in the browser: the client event is lost
+						// to blockers and OAuth redirects. The user id joins it to the
+						// browser's person once the dashboard identifies them.
+						after: async (
+							user: { id: string },
+							ctx?: { path?: string; headers?: Headers } | null,
+						) => {
+							posthog.capture({
+								distinctId: user.id,
+								event: "account_created",
+								properties: {
+									method: resolveSignupMethod(ctx?.path),
+									country: getCountryFromHeaders(ctx?.headers),
+								},
+							});
+						},
+					},
+				},
+			},
 			session: {
 				cookieCache: {
 					enabled: false,
@@ -716,31 +693,35 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 			},
 			basePath: "/auth",
 			trustedOrigins: originUrls.split(","),
+			// Callbacks whose state carries no per-flow errorCallbackURL (missing or
+			// unreadable state) land here; the login page shows `?error=` as a
+			// toast. Better Auth's default `/auth/error` redirects to this API's
+			// root in production.
+			onAPIError: {
+				errorURL: `${uiUrl}/login`,
+			},
 			rateLimit: {
 				customStorage: {
-					get: async (key: string) => {
-						const value = await redisClient.get(`auth:rate-limit:${key}`);
-						return value
-							? (JSON.parse(value) as {
-									key: string;
-									count: number;
-									lastRequest: number;
-								})
-							: null;
-					},
-					set: async (
+					consume: async (
 						key: string,
-						value: { key: string; count: number; lastRequest: number },
+						rule: { window: number; max: number },
 					) => {
-						await redisClient.set(
+						const [count, ttl] = (await redisClient.eval(
+							CONSUME_AUTH_RATE_LIMIT,
+							1,
 							`auth:rate-limit:${key}`,
-							JSON.stringify(value),
-							"EX",
-							60,
-						);
+							String(rule.window),
+						)) as [number, number];
+						if (count <= rule.max) {
+							return { allowed: true, retryAfter: null };
+						}
+						return { allowed: false, retryAfter: ttl > 0 ? ttl : rule.window };
 					},
 				},
 				customRules: {
+					// Default is 3 per 10s; credential stuffing rotates IPs at about
+					// one attempt per 5s each, under that limit.
+					"/sign-in/email": { window: 60, max: 5 },
 					"/device/code": { window: 60, max: 30 },
 					"/device/token": { window: 60, max: 120 },
 					"/device": { window: 60, max: 30 },
@@ -853,7 +834,7 @@ If you didn't request this, you can safely ignore this email. Your password won'
 				},
 			},
 			baseURL: apiUrl || "http://localhost:4002",
-			secret: process.env.AUTH_SECRET ?? "dev-secret-key-must-be-32-chars!",
+			secret: getAuthSecret(),
 			database: createAuthDatabase(db),
 			socialProviders: {
 				// Social sign-in must never silently create an account: the login
@@ -886,18 +867,6 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							},
 							request?: Request,
 						) => {
-							// Fetch the user's onboarding status to include in Resend
-							const dbUser = await db.query.user.findFirst({
-								where: {
-									id: {
-										eq: user.id,
-									},
-								},
-								columns: {
-									onboardingCompleted: true,
-								},
-							});
-
 							// The email is now proven to belong to this user, so honor any
 							// team invitations that were waiting on the address.
 							await acceptPendingInvitesForUser({
@@ -912,11 +881,6 @@ If you didn't request this, you can safely ignore this email. Your password won'
 								userId: user.id,
 								source: "email_verification",
 								headers: request?.headers,
-							});
-
-							// Add verified email to Resend contacts with onboarding status
-							await createResendContact(user.email, user.name ?? undefined, {
-								onboarding_completed: dbUser?.onboardingCompleted ?? false,
 							});
 
 							// Send Discord notification for new verified signup
@@ -993,6 +957,31 @@ The LLM Gateway Team`.trim();
 					) {
 						const body = ctx.body as { revokeOtherSessions?: boolean };
 						body.revokeOtherSessions = true;
+					}
+
+					if (ctx.path === "/sign-in/email") {
+						const signInIp = getClientIpFromHeaders(ctx.headers);
+						if (signInIp) {
+							const { allowed, retryAfterSeconds } =
+								await recordDailySignInAttempt(signInIp);
+							if (!allowed) {
+								return new Response(
+									JSON.stringify({
+										error: "too_many_requests",
+										message:
+											"Too many sign-in attempts from this network. Please try again later.",
+										retryAfter: retryAfterSeconds,
+									}),
+									{
+										status: 429,
+										headers: {
+											"Content-Type": "application/json",
+											"Retry-After": retryAfterSeconds.toString(),
+										},
+									},
+								);
+							}
+						}
 					}
 
 					if (ctx.path.startsWith("/sign-in")) {
@@ -1249,7 +1238,14 @@ The LLM Gateway Team`.trim();
 							where: { userId: { eq: userId } },
 							columns: { providerId: true },
 						});
-						const providerIds = linkedAccounts.map((a) => a.providerId);
+						// Per-provider callback paths name the provider that signed the
+						// user in; bind to it so another linked connection's org cannot
+						// stand in for the SSO feature check.
+						const callbackProviderId: unknown = ctx.params?.providerId;
+						const providerIds =
+							typeof callbackProviderId === "string"
+								? [callbackProviderId]
+								: linkedAccounts.map((a) => a.providerId);
 						const provider = providerIds.length
 							? await db.query.ssoProvider.findFirst({
 									where: { providerId: { in: providerIds } },
@@ -1264,15 +1260,17 @@ The LLM Gateway Team`.trim();
 						if (provider?.organizationId) {
 							const organization = await db.query.organization.findFirst({
 								where: { id: { eq: provider.organizationId } },
-								columns: { id: true, plan: true, status: true },
+								columns: {
+									id: true,
+									plan: true,
+									status: true,
+									enterpriseFeatures: true,
+								},
 							});
 							if (
 								!organization ||
 								organization.status === "deleted" ||
-								!hasOrganizationEnterpriseAccess(
-									organization.id,
-									organization.plan,
-								)
+								!hasOrganizationEnterpriseFeature(organization, "sso")
 							) {
 								await db
 									.delete(tables.session)
@@ -1280,7 +1278,7 @@ The LLM Gateway Team`.trim();
 								return new Response(
 									JSON.stringify({
 										error: "enterprise_license_required",
-										message: "A valid Enterprise license is required",
+										message: "SSO is not included in this enterprise plan",
 									}),
 									{
 										status: 403,
@@ -1457,6 +1455,9 @@ The LLM Gateway Team`.trim();
 									referralOrganizationId: referralMatch
 										? decodeURIComponent(referralMatch[1])
 										: null,
+									referralIpAddress:
+										newSession.session.ipAddress ||
+										getClientIpFromHeaders(ctx.headers),
 								},
 							);
 						}
@@ -1510,7 +1511,7 @@ The LLM Gateway Team`.trim();
 					}
 
 					// Check if this is a social login by querying the account table
-					// For OAuth signups, we need to send notifications and create Resend contacts
+					// OAuth signups are announced here; email signups on verification.
 					if (isHosted) {
 						const account = await db.query.account.findFirst({
 							where: {
@@ -1531,11 +1532,6 @@ The LLM Gateway Team`.trim();
 								newSession.user.name,
 								providerName,
 								getCountryFromHeaders(ctx.headers),
-							);
-
-							await createResendContact(
-								newSession.user.email,
-								newSession.user.name || undefined,
 							);
 						}
 					}

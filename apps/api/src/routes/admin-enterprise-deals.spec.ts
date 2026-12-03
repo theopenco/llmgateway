@@ -108,6 +108,81 @@ describe("admin enterprise deals", () => {
 		});
 	});
 
+	test("keeps the card channel of a Stripe-paid deal but never records one by hand", async () => {
+		const createCard = await app.request(
+			`/admin/organizations/${ORG_ID}/enterprise-deals`,
+			{
+				method: "POST",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ amount: 2100, paymentMethod: "card" }),
+			},
+		);
+		expect(createCard.status).toBe(400);
+
+		const [deal] = await db
+			.insert(tables.transaction)
+			.values({
+				organizationId: ORG_ID,
+				type: "enterprise_license_fee",
+				amount: "2100",
+				creditAmount: null,
+				status: "completed",
+				paymentMethod: "card",
+				externalReference: "LLMG-0042",
+				stripeInvoiceId: "in_admin_card_deal",
+			})
+			.returning();
+
+		const update = await app.request(
+			`/admin/organizations/${ORG_ID}/enterprise-deals/${deal.id}`,
+			{
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					amount: 2100,
+					paymentMethod: "card",
+					externalReference: "LLMG-0042",
+					comment: "Charged by Stripe invoice",
+				}),
+			},
+		);
+		expect(update.status).toBe(200);
+
+		const updated = await db.query.transaction.findFirst({
+			where: { id: { eq: deal.id } },
+		});
+		expect(updated).toMatchObject({
+			paymentMethod: "card",
+			description: "Charged by Stripe invoice",
+			stripeInvoiceId: "in_admin_card_deal",
+		});
+
+		const [wireDeal] = await db
+			.insert(tables.transaction)
+			.values({
+				organizationId: ORG_ID,
+				type: "enterprise_license_fee",
+				amount: "500",
+				creditAmount: null,
+				status: "completed",
+				paymentMethod: "wire",
+			})
+			.returning();
+		const relabel = await app.request(
+			`/admin/organizations/${ORG_ID}/enterprise-deals/${wireDeal.id}`,
+			{
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ amount: 500, paymentMethod: "card" }),
+			},
+		);
+		expect(relabel.status).toBe(400);
+		const unchanged = await db.query.transaction.findFirst({
+			where: { id: { eq: wireDeal.id } },
+		});
+		expect(unchanged?.paymentMethod).toBe("wire");
+	});
+
 	test("defaults the transaction date to now when omitted", async () => {
 		const beforeCreate = Date.now();
 		const response = await app.request(

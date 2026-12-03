@@ -16,6 +16,7 @@ import {
 	getConcurrentTestOptions,
 	getTestOptions,
 	expandAllProviderRegions,
+	usesGatewayWebSearch,
 } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { uniqueId } from "@llmgateway/shared/random";
@@ -220,6 +221,25 @@ export const filteredModels = models
 		(model) =>
 			!model.providers.some((p) => (p as ProviderModelMapping).rerank === true),
 	)
+	// Filter out realtime and realtime transcription models (they are served
+	// only by the /v1/realtime WebSocket and are covered by realtime.e2e.ts and
+	// realtime-transcription.e2e.ts)
+	.filter(
+		(model) =>
+			!model.providers.some(
+				(p) =>
+					(p as ProviderModelMapping).realtime === true ||
+					(p as ProviderModelMapping).realtimeTranscription === true,
+			),
+	)
+	// Filter out typed-decision models (they use the dedicated /v1/decisions
+	// endpoint, not chat completions)
+	.filter(
+		(model) =>
+			!model.providers.some(
+				(p) => (p as ProviderModelMapping).decisions === true,
+			),
+	)
 	// Filter out search models (they use the dedicated /v1/search endpoint,
 	// not chat completions, and are covered by search.e2e.ts)
 	.filter(
@@ -315,6 +335,14 @@ export const filteredModels = models
 
 		return false; // Otherwise, exclude free models in non-full mode
 	})
+	// Enterprise-only models switch the shared test org to the enterprise plan
+	// (see e2eOrgPlan), so they only run when explicitly selected.
+	.filter(
+		(model) =>
+			!(model as ModelDefinition).enterpriseOnly ||
+			specifiedModels !== null ||
+			specifiedProviders !== null,
+	)
 	// Filter by TEST_MODELS or TEST_PROVIDERS if specified
 	.filter((model) => {
 		if (!specifiedModels && !specifiedProviders) {
@@ -330,6 +358,12 @@ export const filteredModels = models
 			return matchesTestModel(provider.providerId, model.id, provider.region);
 		});
 	});
+
+const e2eOrgPlan = filteredModels.some(
+	(model) => (model as ModelDefinition).enterpriseOnly,
+)
+	? "enterprise"
+	: "pro";
 
 export const testModels = filteredModels
 	// If any model has test: "only", only include those models
@@ -607,6 +641,91 @@ export const embeddingModels = models
 		return testCases;
 	});
 
+// Typed-decision models are excluded from filteredModels above (they use the
+// dedicated /v1/decisions endpoint). Build a separate list of decision
+// provider/model mappings for decisions.e2e.ts, applying the same filters as
+// embeddingModels.
+export const decisionModels = models
+	.filter((model) => !["custom", "auto"].includes(model.id))
+	.filter((model) =>
+		model.providers.some(
+			(provider: ProviderModelMapping) => provider.decisions === true,
+		),
+	)
+	// If any model has test: "only", only include those models
+	.filter((model) => {
+		if (hasOnlyModels) {
+			return model.providers.some(
+				(provider: ProviderModelMapping) => provider.test === "only",
+			);
+		}
+		return true;
+	})
+	.flatMap((model) => {
+		const testCases = [];
+		const expandedProviders = expandAllProviderRegions(
+			model.providers as ProviderModelMapping[],
+		);
+		for (const provider of expandedProviders) {
+			if (!provider.decisions) {
+				continue;
+			}
+
+			// Skip deactivated / deprecated provider mappings
+			if (provider.deactivatedAt && new Date() > provider.deactivatedAt) {
+				continue;
+			}
+			if (provider.deprecatedAt && new Date() > provider.deprecatedAt) {
+				continue;
+			}
+
+			if (specifiedModels || specifiedProviders) {
+				if (specifiedProviders) {
+					if (!specifiedProviders.includes(provider.providerId)) {
+						continue;
+					}
+				} else {
+					if (
+						!matchesTestModel(provider.providerId, model.id, provider.region)
+					) {
+						continue;
+					}
+				}
+				// TEST_MODELS/TEST_PROVIDERS takes precedence over test: "skip"
+			} else {
+				if (provider.test === "skip") {
+					continue;
+				}
+				if (
+					provider.test !== "only" &&
+					!hasAllRequiredProviderEnvVars(provider.providerId)
+				) {
+					continue;
+				}
+				if (
+					(provider.stability === "unstable" ||
+						provider.stability === "experimental") &&
+					!fullMode &&
+					provider.test !== "only"
+				) {
+					continue;
+				}
+			}
+
+			// If we have any "only" providers, skip those not marked as "only"
+			if (hasOnlyModels && provider.test !== "only") {
+				continue;
+			}
+
+			testCases.push({
+				model: `${provider.providerId}/${model.id}${provider.region ? `:${provider.region}` : ""}`,
+				provider,
+				originalModel: model.id,
+			});
+		}
+		return testCases;
+	});
+
 // Speech generation (text-to-speech) models are excluded from filteredModels
 // above (audio-only output, served by the dedicated /v1/audio/speech endpoint).
 // Build a separate list of speech provider/model mappings for speech.e2e.ts,
@@ -784,79 +903,106 @@ export const transcriptionModels = models
 // (transcription sessions), so they get their own list for
 // realtime-transcription.e2e.ts, applying the same TEST_MODELS/TEST_PROVIDERS,
 // deactivation, env-var, and stability filters as transcriptionModels.
-export const realtimeTranscriptionModels = models
-	.filter((model) => !["custom", "auto"].includes(model.id))
-	.filter((model) =>
-		model.providers.some(
-			(provider: ProviderModelMapping) =>
-				provider.realtimeTranscription === true,
-		),
-	)
-	.filter((model) => {
-		if (hasOnlyModels) {
-			return model.providers.some(
-				(provider: ProviderModelMapping) => provider.test === "only",
+export const realtimeTranscriptionModels = realtimeTestCases(
+	(provider) =>
+		provider.realtimeTranscription === true &&
+		provider.providerId !== "elevenlabs",
+);
+
+// ElevenLabs Scribe Live sessions speak ElevenLabs' own realtime protocol.
+export const elevenLabsRealtimeTranscriptionModels = realtimeTestCases(
+	(provider) =>
+		provider.realtimeTranscription === true &&
+		provider.providerId === "elevenlabs",
+);
+
+// Speech-to-speech realtime mappings that speak the OpenAI realtime protocol
+// to the client, for realtime.e2e.ts. Gemini Live sessions use Google's own
+// protocol and are not covered there.
+export const realtimeModels = realtimeTestCases(
+	(provider) =>
+		provider.realtime === true && provider.providerId !== "google-ai-studio",
+);
+
+function realtimeTestCases(
+	selects: (provider: ProviderModelMapping) => boolean,
+) {
+	return models
+		.filter((model) => !["custom", "auto"].includes(model.id))
+		.filter((model) =>
+			(model.providers as ProviderModelMapping[]).some(selects),
+		)
+		.filter((model) => {
+			if (hasOnlyModels) {
+				return model.providers.some(
+					(provider: ProviderModelMapping) => provider.test === "only",
+				);
+			}
+			return true;
+		})
+		.flatMap((model) => {
+			const testCases = [];
+			const expandedProviders = expandAllProviderRegions(
+				model.providers as ProviderModelMapping[],
 			);
-		}
-		return true;
-	})
-	.flatMap((model) => {
-		const testCases = [];
-		const expandedProviders = expandAllProviderRegions(
-			model.providers as ProviderModelMapping[],
-		);
-		for (const provider of expandedProviders) {
-			if (!provider.realtimeTranscription) {
-				continue;
-			}
-			if (provider.deactivatedAt && new Date() > provider.deactivatedAt) {
-				continue;
-			}
-			if (provider.deprecatedAt && new Date() > provider.deprecatedAt) {
-				continue;
-			}
-			if (specifiedModels || specifiedProviders) {
-				if (specifiedProviders) {
-					if (!specifiedProviders.includes(provider.providerId)) {
-						continue;
+			for (const provider of expandedProviders) {
+				if (!selects(provider)) {
+					continue;
+				}
+				if (provider.deactivatedAt && new Date() > provider.deactivatedAt) {
+					continue;
+				}
+				if (
+					!specifiedModels &&
+					!specifiedProviders &&
+					provider.deprecatedAt &&
+					new Date() > provider.deprecatedAt
+				) {
+					continue;
+				}
+				if (specifiedModels || specifiedProviders) {
+					if (specifiedProviders) {
+						if (!specifiedProviders.includes(provider.providerId)) {
+							continue;
+						}
+					} else {
+						if (
+							!matchesTestModel(provider.providerId, model.id, provider.region)
+						) {
+							continue;
+						}
 					}
 				} else {
+					if (provider.test === "skip") {
+						continue;
+					}
 					if (
-						!matchesTestModel(provider.providerId, model.id, provider.region)
+						provider.test !== "only" &&
+						!hasAllRequiredProviderEnvVars(provider.providerId)
+					) {
+						continue;
+					}
+					if (
+						(provider.stability === "unstable" ||
+							provider.stability === "experimental") &&
+						!fullMode &&
+						provider.test !== "only"
 					) {
 						continue;
 					}
 				}
-			} else {
-				if (provider.test === "skip") {
+				if (hasOnlyModels && provider.test !== "only") {
 					continue;
 				}
-				if (
-					provider.test !== "only" &&
-					!hasAllRequiredProviderEnvVars(provider.providerId)
-				) {
-					continue;
-				}
-				if (
-					(provider.stability === "unstable" ||
-						provider.stability === "experimental") &&
-					!fullMode &&
-					provider.test !== "only"
-				) {
-					continue;
-				}
+				testCases.push({
+					model: `${provider.providerId}/${model.id}${provider.region ? `:${provider.region}` : ""}`,
+					provider,
+					originalModel: model.id,
+				});
 			}
-			if (hasOnlyModels && provider.test !== "only") {
-				continue;
-			}
-			testCases.push({
-				model: `${provider.providerId}/${model.id}${provider.region ? `:${provider.region}` : ""}`,
-				provider,
-				originalModel: model.id,
-			});
-		}
-		return testCases;
-	});
+			return testCases;
+		});
+}
 
 // Rerank models are excluded from filteredModels above (they use the
 // dedicated /v1/rerank endpoint). Build a separate list of rerank
@@ -1172,6 +1318,22 @@ export const reasoningEffortModels = fullMode
 		)
 	: [];
 
+/**
+ * One case per (provider mapping, reasoning mode) the catalogue declares in
+ * `reasoningModes`, so a mapping that accepts `reasoning.mode` (e.g. OpenAI
+ * Pro) is exercised against the real upstream. Provider-pinned entries only:
+ * the modes are a per-mapping property.
+ */
+export const reasoningModeModels = fullMode
+	? testModels.flatMap((m) =>
+			m.originalModel
+				? m.providers.flatMap((p: ProviderModelMapping) =>
+						(p.reasoningModes ?? []).map((mode) => ({ model: m.model, mode })),
+					)
+				: [],
+		)
+	: [];
+
 export const verbosityModels = testModels.filter((m) =>
 	m.providers.some((p: ProviderModelMapping) => p.verbosity === true),
 );
@@ -1224,9 +1386,29 @@ export const streamingImageModels = imageModels.filter((m) =>
 	m.providers.some((p: ProviderModelMapping) => p.streaming !== false),
 );
 
-export const webSearchModels = testModels.filter((m) =>
-	m.providers.some((p: ProviderModelMapping) => p.webSearch === true),
-);
+// Mappings without native search get gateway-run search, the same for every
+// model, so one text model per provider covers it.
+export const gatewayWebSearchModels = testModels.filter((m, i, all) => {
+	const isGatewaySearched = (o: (typeof all)[number]) =>
+		o.providers.length === 1 &&
+		usesGatewayWebSearch(o.providers[0]) &&
+		!imageModels.includes(o);
+	return (
+		isGatewaySearched(m) &&
+		all.findIndex(
+			(o) =>
+				isGatewaySearched(o) &&
+				o.providers[0].providerId === m.providers[0].providerId,
+		) === i
+	);
+});
+
+export const webSearchModels = [
+	...testModels.filter((m) =>
+		m.providers.some((p: ProviderModelMapping) => p.webSearch === true),
+	),
+	...gatewayWebSearchModels,
+];
 
 export const streamingWebSearchModels = webSearchModels.filter((m) =>
 	m.providers.some((p: ProviderModelMapping) => p.streaming !== false),
@@ -1322,7 +1504,7 @@ export async function beforeAllHook() {
 			id: "org-id",
 			name: "Test Organization",
 			billingEmail: "user@test.com",
-			plan: "pro",
+			plan: e2eOrgPlan,
 			retentionLevel: "retain",
 			credits: "100",
 		})
@@ -1330,7 +1512,7 @@ export async function beforeAllHook() {
 			target: tables.organization.id,
 			set: {
 				retentionLevel: "retain",
-				plan: "pro",
+				plan: e2eOrgPlan,
 				credits: "100",
 			},
 		});
@@ -1413,17 +1595,10 @@ function providerEnvOptionsForTests(
 		);
 		return workspaceId ? { alibaba_workspace_id: workspaceId } : undefined;
 	}
-	if (providerId === "azure-ai-foundry") {
-		const resource = process.env.LLM_AZURE_AI_FOUNDRY_RESOURCE;
-		const apiVersion = process.env.LLM_AZURE_AI_FOUNDRY_API_VERSION;
-		const opts: ProviderKeyOptions = {};
-		if (resource) {
-			opts.azure_ai_foundry_resource = resource;
-		}
-		if (apiVersion) {
-			opts.azure_ai_foundry_api_version = apiVersion;
-		}
-		return Object.keys(opts).length > 0 ? opts : undefined;
+	if (providerId === "google-vertex" && process.env.LLM_GOOGLE_CLOUD_PROJECT) {
+		// Without a project the API key falls back to the project-less express
+		// path, which Google pins to us-central1; global-only models 404 there.
+		return { google_vertex_project_id: process.env.LLM_GOOGLE_CLOUD_PROJECT };
 	}
 	if (
 		providerId === "azure-anthropic" &&
@@ -1432,6 +1607,9 @@ function providerEnvOptionsForTests(
 		return {
 			azure_anthropic_resource: process.env.LLM_AZURE_ANTHROPIC_RESOURCE,
 		};
+	}
+	if (providerId === "cloudflare" && process.env.LLM_CLOUDFLARE_ACCOUNT_ID) {
+		return { cloudflare_account_id: process.env.LLM_CLOUDFLARE_ACCOUNT_ID };
 	}
 	return undefined;
 }

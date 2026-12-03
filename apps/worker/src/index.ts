@@ -1,11 +1,22 @@
 import { fileURLToPath } from "node:url";
 
-import { setQueryTags } from "@llmgateway/db";
+import { getPoolStats, setQueryTags } from "@llmgateway/db";
+import {
+	registerDbPoolMetrics,
+	setMetricsServiceName,
+	startMetricsServer,
+} from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
+import { installPostQuantumOnlyDispatcher } from "@llmgateway/shared/post-quantum-tls";
 
 import { startWorker, stopWorker } from "./worker.js";
 
-export { processLogQueue } from "./worker.js";
+export { batchProcessLogs, processLogQueue } from "./worker.js";
+export {
+	createBatchLoopState,
+	runBatchHousekeeping,
+	startBatchRequests,
+} from "./services/batches.js";
 export {
 	processPendingVideoJobs,
 	processPendingWebhookDeliveries,
@@ -64,6 +75,17 @@ function isDirectExecution() {
 if (isDirectExecution()) {
 	// Tag every DB query with the originating service for Cloud SQL Query Insights
 	setQueryTags({ application: "worker" });
+
+	// DB pool and log persist lag for Prometheus, served only when METRICS_PORT is set.
+	setMetricsServiceName("llmgateway-worker");
+	registerDbPoolMetrics(getPoolStats);
+	if (process.env.METRICS_PORT) {
+		startMetricsServer(Number(process.env.METRICS_PORT));
+	}
+
+	if (installPostQuantumOnlyDispatcher()) {
+		logger.info("Outgoing TLS restricted to post-quantum key exchanges");
+	}
 
 	logger.info("Starting worker application...");
 	startWorker().catch((error) => {

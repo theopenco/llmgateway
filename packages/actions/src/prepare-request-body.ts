@@ -11,7 +11,9 @@ import {
 	type ReasoningMode,
 	type ProviderId,
 	type BaseMessage,
+	type CacheControl,
 	type FunctionParameter,
+	isInputAudioContent,
 	isTextContent,
 	type OpenAIFunctionToolInput,
 	type OpenAIRequestBody,
@@ -29,27 +31,35 @@ import {
 	supportsOpenAIExtendedPromptCache,
 	supportsServiceTier,
 	type ToolChoiceType,
+	usesEncryptedReasoning,
+	type WebSearchFormat,
 	type WebSearchTool,
 } from "@llmgateway/models";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
-import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
+import { FAL_IMAGE_SIZES } from "@llmgateway/shared/image-generation-config";
 
 import {
 	anthropicThinkingBlocksFor,
+	DROP_MISMATCHED_THINKING,
+	THINKING_BINDING_BETA,
+	thinkingAcceptsBinding,
 	toConverseReasoningContent,
 } from "./anthropic-thinking.js";
 import {
 	isToolSearchTool,
+	isWebFetchTool,
 	stripAnthropicNativeBlocks,
 	stripAnthropicToolExtensions,
 	toAnthropicToolSearchTool,
+	toAnthropicWebFetchTool,
 	usesAnthropicMessagesApi,
 } from "./anthropic-tool-search.js";
-import { fetchNoRedirect } from "./fetch-no-redirect.js";
+import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
 import { parseDataUrl } from "./parse-data-url.js";
 import { parseToolCallArguments } from "./parse-tool-call-arguments.js";
 import { processImageUrl } from "./process-image-url.js";
+import { usesAwsBedrockConverse } from "./provider-api-format.js";
 import { RequestError } from "./request-error.js";
 import { mappingSupportsToolChoice } from "./tool-choice-support.js";
 import {
@@ -62,6 +72,7 @@ import {
 	transformAnthropicMessages,
 } from "./transform-anthropic-messages.js";
 import { transformGoogleMessages } from "./transform-google-messages.js";
+import { applyWebSearchFormat } from "./web-search-format.js";
 
 type OpenAIImageQuality = "low" | "medium" | "high" | "xhigh" | "max" | "auto";
 type OpenAIImageModeration = "auto" | "low";
@@ -237,8 +248,15 @@ interface OpenAIImageRequest {
 	size?: string;
 	quality?: OpenAIImageQuality;
 	moderation?: OpenAIImageModeration;
+	complexity?: "low" | "medium" | "high";
+	background?: string;
+	output_format?: string;
+	output_compression?: number;
+	frame_count?: number;
+	frame_duration_ms?: number;
 	n?: number;
 	image?: string | string[];
+	svg?: SvgImageOptions | null;
 }
 
 /**
@@ -289,6 +307,9 @@ function normalizeImageModeration(
 async function fetchImageAsBlob(
 	url: string,
 	index: number,
+	isProd: boolean,
+	maxSizeMB: number,
+	userPlan: "free" | "pro" | "enterprise" | null,
 ): Promise<{ blob: Blob; filename: string }> {
 	const parsed = parseDataUrl(url);
 	if (parsed) {
@@ -307,23 +328,56 @@ async function fetchImageAsBlob(
 		};
 	}
 
-	// SSRF: the URL comes from the request body, so validate it does not resolve
-	// to an internal host and refuse redirects before fetching.
-	await assertSafeUserContentUrl(url);
-	const response = await fetchNoRedirect(url);
-	if (!response.ok) {
-		throw new Error(
-			`Failed to fetch image ${url}: ${response.status} ${response.statusText}`,
-		);
-	}
-	const mimeType =
-		response.headers.get("content-type")?.split(";")[0]?.trim() || "image/png";
-	const buffer = await response.arrayBuffer();
+	// Reuse SSRF validation and the streaming byte cap before building multipart.
+	const { data, mimeType } = await processImageUrl(
+		url,
+		isProd,
+		maxSizeMB,
+		userPlan,
+	);
+
+	const raw = Buffer.from(data, "base64");
+	const buffer = new ArrayBuffer(raw.byteLength);
+	new Uint8Array(buffer).set(raw);
 	const ext = mimeType.split("/")[1]?.split("+")[0] ?? "png";
 	return {
 		blob: new Blob([buffer], { type: mimeType }),
 		filename: `image-${index}.${ext}`,
 	};
+}
+
+async function fetchMarkupAsBlob(
+	url: string,
+	isProd: boolean,
+	maxSizeMB: number,
+	userPlan: "free" | "pro" | "enterprise" | null,
+): Promise<Blob> {
+	try {
+		const { data, mimeType } = await processImageUrl(
+			url,
+			isProd,
+			maxSizeMB,
+			userPlan,
+		);
+		if (mimeType !== "image/png") {
+			throw new RequestError("markup must be a PNG image.");
+		}
+		const { blob } = await fetchImageAsBlob(
+			`data:${mimeType};base64,${data}`,
+			0,
+			isProd,
+			maxSizeMB,
+			userPlan,
+		);
+		return blob;
+	} catch (error) {
+		if (error instanceof RequestError) {
+			throw error;
+		}
+		throw new RequestError(
+			"Invalid markup image. Use a publicly accessible HTTPS PNG or a PNG data URL.",
+		);
+	}
 }
 
 /**
@@ -383,6 +437,19 @@ function applyDashScopeWebSearch(requestBody: Record<string, any>): void {
 	requestBody.enable_search = true;
 	requestBody.search_options = { forced_search: true };
 }
+
+/** Providers whose `prepareRequestBody` branch builds a Chat Completions body. */
+const OPENAI_CHAT_BODY_PROVIDERS: ReadonlySet<string> = new Set([
+	"zai",
+	"moonshot",
+	"alibaba",
+	"minimax",
+	"inference.net",
+	"together-ai",
+	"cerebras",
+	"xiaomi",
+	"deepseek",
+]);
 
 /**
  * Ensures function-tool parameters form a valid JSON Schema object. Some
@@ -589,6 +656,56 @@ function convertOpenAISchemaToGoogle(
 	return converted;
 }
 
+interface CacheMarked {
+	cache_control?: { ttl?: string };
+	content?: unknown;
+	type?: unknown;
+}
+
+function asCacheMarkedList(value: unknown): CacheMarked[] {
+	return Array.isArray(value)
+		? value.filter(
+				(item): item is CacheMarked => !!item && typeof item === "object",
+			)
+		: [];
+}
+
+/**
+ * Anthropic processes breakpoints in order (tools, system, messages) and
+ * rejects a ttl="1h" one after a shorter one. Drops the shorter markers that
+ * precede the last 1h marker, keeping the breakpoint the caller paid the 1h
+ * write premium for.
+ */
+function dropCacheMarkersBeforeLongerTtl(body: {
+	tools?: unknown;
+	system?: unknown;
+	messages?: unknown;
+}): void {
+	const blocks = [
+		...asCacheMarkedList(body.tools),
+		...asCacheMarkedList(body.system),
+		...asCacheMarkedList(body.messages).flatMap((message) =>
+			asCacheMarkedList(message.content).flatMap((block) => [
+				block,
+				...(block.type === "tool_result"
+					? asCacheMarkedList(block.content)
+					: []),
+			]),
+		),
+	].filter((block) => block.cache_control);
+	let lastOneHour = -1;
+	blocks.forEach((block, index) => {
+		if (block.cache_control?.ttl === "1h") {
+			lastOneHour = index;
+		}
+	});
+	for (const block of blocks.slice(0, Math.max(lastOneHour, 0))) {
+		if (block.cache_control?.ttl !== "1h") {
+			delete block.cache_control;
+		}
+	}
+}
+
 /**
  * Recursively sanitizes schemas for Cerebras:
  * - Ensures additionalProperties: false is set on all object schemas
@@ -711,12 +828,16 @@ function resolveRef(
  * degradation.
  *
  * Deliberately omitted even though Google does accept them: `minLength`,
- * `maxLength`, `pattern`, `minimum`, `maximum`, `minItems`, `maxItems`,
- * `minProperties`, `maxProperties` and `not`. The gateway has always stripped
- * those, and forwarding them would change how models fill tool arguments, so
- * restoring them is a separate behavioural change rather than part of this
- * fix. `$ref` / `$defs` / `definitions` are absent because they are consumed
- * by the inline expansion below instead of being forwarded.
+ * `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`, `minProperties`,
+ * `maxProperties` and `not`. The gateway has always stripped those, and
+ * forwarding them would change how models fill tool arguments, so restoring
+ * them is a separate behavioural change rather than part of this fix.
+ * `pattern` is forwarded on string nodes only (verified live on the Gemini
+ * API), since a pinned value format is what a caller means by it. `const` is
+ * rewritten below. `additionalProperties` has no field in this carrier (the
+ * Gemini API 400s on it); only `parametersJsonSchema` would carry it. `$ref` /
+ * `$defs` / `definitions` are absent because they are consumed by the inline
+ * expansion below instead of being forwarded.
  */
 const GOOGLE_SUPPORTED_SCHEMA_KEYS: ReadonlySet<string> = new Set([
 	"type",
@@ -734,6 +855,7 @@ const GOOGLE_SUPPORTED_SCHEMA_KEYS: ReadonlySet<string> = new Set([
 	"allOf",
 	"propertyOrdering",
 	"example",
+	"pattern",
 ]);
 
 /**
@@ -841,9 +963,47 @@ function stripUnsupportedSchemaProperties(
 
 	const cleaned: any = {};
 	let nullableFromType = false;
+	let nullableFromConst = false;
+	let constEnum: string[] | undefined;
+	let constType: string | undefined;
 
 	for (const [key, value] of Object.entries(schema)) {
+		// Google's `parameters` carrier has no `const` vocabulary: pin the value
+		// as a single-member `enum`, which constrains the model identically and
+		// which the carrier accepts. An explicit `enum` always wins. (#4148)
+		if (key === "const") {
+			if ("enum" in schema) {
+				continue;
+			}
+			if (value === null) {
+				// Google's Type enum has no NULL member, so a null-only constraint
+				// cannot survive as an enum: String(null) would demand the literal
+				// string "null". Fold it into `nullable` with the type list below.
+				nullableFromConst = true;
+				continue;
+			}
+			// Deferred to the emit below: whether it may become an `enum`
+			// depends on the node's `type`, which may come later.
+			constEnum = normalizeGoogleSchemaEnum([value]);
+			constType =
+				typeof value === "number"
+					? Number.isInteger(value)
+						? "integer"
+						: "number"
+					: typeof value;
+			continue;
+		}
+
 		if (!GOOGLE_SUPPORTED_SCHEMA_KEYS.has(key)) {
+			continue;
+		}
+
+		// `pattern` only has meaning on strings; Google's proto accepts it on
+		// any node but the model has nothing to match it against elsewhere.
+		if (key === "pattern") {
+			if (typeof value === "string") {
+				cleaned.pattern = value;
+			}
 			continue;
 		}
 
@@ -908,10 +1068,47 @@ function stripUnsupportedSchemaProperties(
 		}
 	}
 
-	// Applied after the loop so it wins over an explicit `nullable: false` that
-	// contradicts a `"null"` member in the type list, whichever key came first.
-	if (nullableFromType) {
+	// Applied after the loop so either source wins over an explicit
+	// `nullable: false` that contradicts it, whichever key came first.
+	if (nullableFromType || nullableFromConst) {
 		cleaned.nullable = true;
+		// A bare `const: null` carries no type; Vertex rejects an untyped node.
+		if (nullableFromConst && cleaned.type === undefined) {
+			cleaned.type = "string";
+		}
+	}
+
+	// Vertex rejects an `enum` on any non-STRING schema with a 400, so a
+	// numeric or boolean const is kept as a description hint instead, the
+	// same way convertOpenAISchemaToGoogle treats such an enum. (#4148)
+	if (constEnum !== undefined) {
+		// A bare `const` (no `type`) is common from schema generators. Vertex
+		// rejects an untyped node outright, and the Gemini API ignores an enum
+		// it cannot type, so take the type from the value itself.
+		if (cleaned.type === undefined && constType !== undefined) {
+			cleaned.type = constType;
+		}
+		if (
+			typeof cleaned.type !== "string" ||
+			cleaned.type.toLowerCase() === "string"
+		) {
+			cleaned.enum = constEnum;
+		} else {
+			const hint = `Allowed values: ${constEnum.join(", ")}`;
+			cleaned.description =
+				typeof cleaned.description === "string" && cleaned.description
+					? `${cleaned.description} (${hint})`
+					: hint;
+		}
+	}
+
+	// A `pattern` that survived on a non-string node has nothing to match.
+	if (
+		cleaned.pattern !== undefined &&
+		typeof cleaned.type === "string" &&
+		cleaned.type.toLowerCase() !== "string"
+	) {
+		delete cleaned.pattern;
 	}
 
 	// Filter 'required' array to only include properties that exist in 'properties'
@@ -933,26 +1130,35 @@ function stripUnsupportedSchemaProperties(
 	return cleaned;
 }
 
-const GOOGLE_THINKING_LEVELS = ["minimal", "low", "medium", "high"] as const;
+const GOOGLE_THINKING_LEVELS = [
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+] as const;
 
 /**
- * Maps a reasoning effort to a Gemini 3+ `thinkingLevel`. Google has no tier
- * above high, and models reject levels they do not support (e.g. `minimal` on
- * Gemini 3.7+ Flash and Pro), so an undeclared level rises to the next
- * declared one, as the budget fallback used to resolve it upstream.
+ * Maps a reasoning effort to a Gemini 3+ `thinkingLevel`. Models reject levels
+ * they do not support (e.g. `minimal` on Gemini 3.7+ Flash and Pro, `xhigh`
+ * before Gemini 4 Hydrogen), so an undeclared level rises to the next declared
+ * one, capped at the highest declared level. `xhigh` is sent only when the
+ * mapping declares it.
  */
 function getGoogleThinkingLevel(
 	effort: string,
 	declared: ReasoningEffort[] | undefined,
 ): string {
-	// xhigh and max share the top level.
+	// max shares the top level.
 	const level =
-		GOOGLE_THINKING_LEVELS.find((l) => l === effort) ?? ("high" as const);
+		effort === "max"
+			? ("xhigh" as const)
+			: (GOOGLE_THINKING_LEVELS.find((l) => l === effort) ?? ("high" as const));
 	const supported = GOOGLE_THINKING_LEVELS.filter((l) =>
-		declared?.length ? declared.includes(l) : true,
+		declared?.length ? declared.includes(l) : l !== "xhigh",
 	);
 	if (supported.length === 0) {
-		return level;
+		return level === "xhigh" ? "high" : level;
 	}
 	const index = GOOGLE_THINKING_LEVELS.indexOf(level);
 	return (
@@ -1223,6 +1429,11 @@ function transformContentForResponsesApi(content: any, role: string): any {
 					...breakpoint,
 				};
 			}
+			if (role === "tool") {
+				return part.type === "file"
+					? { type: "input_file", ...part.file, ...breakpoint }
+					: { type: "input_text", text: JSON.stringify(part), ...breakpoint };
+			}
 			// Return other content types as-is (they may need additional handling)
 			return part;
 		});
@@ -1310,7 +1521,10 @@ function extractEncryptedReasoningItems(
 	return items;
 }
 
-function transformMessagesForResponsesApi(messages: any[]): any[] {
+function transformMessagesForResponsesApi(
+	messages: any[],
+	replayReasoningText = false,
+): any[] {
 	const items: any[] = [];
 
 	// FIFO of function calls emitted from assistant tool_calls that have not yet
@@ -1358,12 +1572,17 @@ function transformMessagesForResponsesApi(messages: any[]): any[] {
 					"tool message could not be matched to a preceding tool call; the Responses API requires every function_call_output to reference a function_call (supply tool_call_id)",
 				);
 			}
+			// The output takes input_text/input_image parts, so a screenshot
+			// stays an image; text-only arrays keep the stringified form.
 			const output =
 				typeof msg.content === "string"
 					? msg.content
-					: msg.content !== null && msg.content !== undefined
-						? JSON.stringify(msg.content)
-						: "";
+					: Array.isArray(msg.content) &&
+						  msg.content.some((part: any) => part?.type === "image_url")
+						? transformContentForResponsesApi(msg.content, "tool")
+						: msg.content !== null && msg.content !== undefined
+							? JSON.stringify(msg.content)
+							: "";
 			items.push({
 				type: "function_call_output",
 				call_id: callId,
@@ -1377,6 +1596,20 @@ function transformMessagesForResponsesApi(messages: any[]): any[] {
 		if (msg.role === "assistant") {
 			const reasoningItems = extractEncryptedReasoningItems(msg);
 			items.push(...reasoningItems);
+			// DeepSeek V4 400s a thinking-mode tool continuation unless the
+			// turn's plain reasoning comes back as a `reasoning_text` item.
+			if (
+				replayReasoningText &&
+				reasoningItems.length === 0 &&
+				typeof msg.reasoning_content === "string" &&
+				msg.tool_calls?.length > 0
+			) {
+				items.push({
+					type: "reasoning",
+					summary: [],
+					content: [{ type: "reasoning_text", text: msg.reasoning_content }],
+				});
+			}
 			// A reasoning-only carrier (a prior turn that ended before emitting a
 			// message, e.g. on max_output_tokens) has no message to emit — the
 			// reasoning items above are the whole turn.
@@ -1493,6 +1726,94 @@ function transformMessagesForResponsesApi(messages: any[]): any[] {
 }
 
 /**
+ * Validated copy of a caller's cache marker for an upstream that takes
+ * Anthropic-style markers verbatim: `{type: "ephemeral"}` plus a known `ttl`.
+ * Anything else is malformed and dropped.
+ */
+function normalizeCacheControl(marker: unknown): CacheControl | undefined {
+	if (
+		!marker ||
+		typeof marker !== "object" ||
+		(marker as { type?: unknown }).type !== "ephemeral"
+	) {
+		return undefined;
+	}
+	const ttl = (marker as { ttl?: unknown }).ttl;
+	return ttl === "5m" || ttl === "1h"
+		? { type: "ephemeral", ttl }
+		: { type: "ephemeral" };
+}
+
+/**
+ * Normalizes text-part markers (dropping malformed ones) and removes markers
+ * from every other part type, which OpenAI-compatible upstreams do not take.
+ */
+function normalizeContentCacheControl(message: BaseMessage): BaseMessage {
+	if (!Array.isArray(message.content)) {
+		return message;
+	}
+	let mutated = false;
+	const content = message.content.map((part) => {
+		const record = part as unknown as Record<string, unknown>;
+		if (record?.cache_control === undefined) {
+			return part;
+		}
+		mutated = true;
+		const { cache_control: marker, ...rest } = record;
+		const normalized =
+			record.type === "text" ? normalizeCacheControl(marker) : undefined;
+		return (normalized
+			? { ...rest, cache_control: normalized }
+			: rest) as unknown as typeof part;
+	});
+	return mutated ? { ...message, content } : message;
+}
+
+/**
+ * Moves a tool message's `tool_result_cache_control` onto its last text part,
+ * the only place an OpenAI-compatible upstream can carry it. A string result
+ * becomes a single text part.
+ */
+function attachToolResultCacheControl(message: BaseMessage): BaseMessage {
+	if (message.tool_result_cache_control === undefined) {
+		return message;
+	}
+	const { tool_result_cache_control: marker, ...rest } = message;
+	const cacheControl = normalizeCacheControl(marker);
+	if (!cacheControl) {
+		return rest;
+	}
+	if (typeof rest.content === "string") {
+		return rest.content === ""
+			? rest
+			: {
+					...rest,
+					content: [
+						{ type: "text", text: rest.content, cache_control: cacheControl },
+					],
+				};
+	}
+	if (!Array.isArray(rest.content)) {
+		return rest;
+	}
+	let lastText = -1;
+	rest.content.forEach((part, index) => {
+		if (isTextContent(part)) {
+			lastText = index;
+		}
+	});
+	if (lastText === -1) {
+		return rest;
+	}
+	return {
+		...rest,
+		content: rest.content.map((part, index) =>
+			index === lastText ? { ...part, cache_control: cacheControl } : part,
+		),
+	};
+}
+
+/**
  * Prepares the request body for different providers.
  *
  * @param usedProvider - Provider id used for routing.
@@ -1507,6 +1828,73 @@ function transformMessagesForResponsesApi(messages: any[]): any[] {
  *   `auto` forwards caller markers and injects more on long prompts,
  *   `passthrough` only forwards, `off` strips everything.
  */
+const WAN_EDIT_MAX_PIXELS = 2048 * 2048;
+
+function exceedsWanEditPixelLimit(imageSize: string): boolean {
+	if (imageSize.toUpperCase() === "4K") {
+		return true;
+	}
+	const match = /^(\d+)[x*](\d+)$/.exec(imageSize);
+	return (
+		match !== null && Number(match[1]) * Number(match[2]) > WAN_EDIT_MAX_PIXELS
+	);
+}
+
+function extractLastUserPromptAndImages(messages: BaseMessage[]): {
+	prompt: string;
+	imageUrls: string[];
+} {
+	const lastUserMessage = [...messages]
+		.reverse()
+		.find((m) => m.role === "user");
+	let prompt = "";
+	const imageUrls: string[] = [];
+	if (typeof lastUserMessage?.content === "string") {
+		prompt = lastUserMessage.content;
+	} else if (Array.isArray(lastUserMessage?.content)) {
+		for (const part of lastUserMessage.content) {
+			if (part.type === "text" && part.text) {
+				prompt += (prompt ? "\n" : "") + part.text;
+			} else if (part.type === "image_url" && part.image_url) {
+				const url =
+					typeof part.image_url === "string"
+						? part.image_url
+						: part.image_url.url;
+				if (url) {
+					imageUrls.push(url);
+				}
+			}
+		}
+	}
+	return { prompt, imageUrls };
+}
+
+function claudeThinkingBudget(
+	effort: string | undefined,
+	reasoningMaxTokens: number | undefined,
+	noEffortBudget: number,
+): number {
+	if (reasoningMaxTokens !== undefined) {
+		// Claude thinking budgets range from 1024 to 128000 tokens
+		return Math.max(Math.min(reasoningMaxTokens, 128000), 1024);
+	}
+	if (!effort) {
+		return noEffortBudget;
+	}
+	switch (effort) {
+		case "low":
+			return 1024;
+		case "high":
+			return 4000;
+		case "xhigh":
+			return 16000;
+		case "max":
+			return 32000;
+		default:
+			return 2000;
+	}
+}
+
 export async function prepareRequestBody(
 	usedProvider: ProviderId,
 	usedInternalModel: string,
@@ -1534,6 +1922,14 @@ export async function prepareRequestBody(
 		image_size?: string;
 		image_quality?: string;
 		moderation?: string;
+		complexity?: "low" | "medium" | "high";
+		background?: string;
+		output_format?: string;
+		svg?: SvgImageOptions | null;
+		output_compression?: number;
+		frame_count?: number;
+		frame_duration_ms?: number;
+		markup?: { image_url: string };
 		n?: number;
 		seed?: number;
 	},
@@ -1560,6 +1956,17 @@ export async function prepareRequestBody(
 	resolvedProviderMapping?: ProviderModelMapping,
 	reasoning_mode?: ReasoningMode,
 	providerCacheAutoTtl: ProviderCacheAutoTtl = "5m",
+	parallel_tool_calls?: boolean,
+	/**
+	 * The mapping's declared web search shape. Passed on its own because
+	 * Airside carriers on the OpenAI transport resolve no mapping here.
+	 */
+	webSearchFormat?: WebSearchFormat,
+	/**
+	 * The custom provider key opted in to forwarding caller `cache_control`
+	 * markers. Only read when `usedProvider` is `custom`.
+	 */
+	forwardCacheControl = false,
 ): Promise<ProviderRequestBody | FormData> {
 	// Check before provider transforms can strip a caller's markers.
 	const hasCacheMarker = (part: object) =>
@@ -1576,11 +1983,34 @@ export async function prepareRequestBody(
 					message.anthropic_native_blocks?.some(hasCacheMarker),
 			));
 	tools = normalizeToolParameters(tools);
+	// Claude on AWS Bedrock's Messages API is shaped as Anthropic from its
+	// Bedrock mapping. The gateway passes the `anthropic` transport; callers
+	// that pass `aws-bedrock` itself (key validation) land here the same way.
+	if (usedProvider === "aws-bedrock") {
+		const bedrockMapping = getProviderMapping(
+			resolvedProviderMapping
+				? [resolvedProviderMapping]
+				: models.find((m) => m.id === usedInternalModel)?.providers,
+			usedProvider,
+			usedRegion,
+		);
+		if (bedrockMapping?.apiFormat === "anthropic-messages") {
+			usedProvider = "anthropic";
+			resolvedProviderMapping = bedrockMapping;
+		}
+	}
 	// Anthropic's server-side tool search (`defer_loading` plus the tool search
 	// tool) only exists on the Anthropic Messages API. Anywhere else the tools
 	// are still sent, just without deferral, so the request degrades to ordinary
 	// eager tool loading instead of failing on an unknown property.
 	const anthropicMessagesApi = usesAnthropicMessagesApi(usedProvider);
+	// Read before the strip below: Bedrock Converse has no per-tool field and
+	// takes fine-grained tool streaming as a request-wide beta instead, so it
+	// only applies when every tool opted in to unvalidated partial input.
+	const functionToolsForEager = tools?.filter(isFunctionTool) ?? [];
+	const eagerToolInputStreaming =
+		functionToolsForEager.length > 0 &&
+		functionToolsForEager.every((tool) => tool.eager_input_streaming === true);
 	if (!anthropicMessagesApi) {
 		if (tools?.some(isToolSearchTool)) {
 			logger.warn(
@@ -1588,19 +2018,101 @@ export async function prepareRequestBody(
 				{ usedProvider, usedInternalModel, toolCount: tools.length },
 			);
 		}
+		if (tools?.some(isWebFetchTool)) {
+			logger.warn("Dropping Anthropic web fetch for a non-Anthropic provider", {
+				usedProvider,
+				usedInternalModel,
+			});
+		}
 		tools = stripAnthropicToolExtensions(tools);
 		messages = stripAnthropicNativeBlocks(messages);
 	}
 	const modelDef = models.find((m) => m.id === usedInternalModel);
 	// Org custom models keep the static lookup: their DB mapping was never
 	// used for request shaping.
+	// A web search request rerouted by `webSearchApiFormat` arrives under the
+	// generic transport, but is still shaped by its own provider's mapping, as
+	// is Claude on AWS Bedrock's Messages API under the Anthropic transport.
+	const awsBedrockMessages =
+		usedProvider === "anthropic" &&
+		resolvedProviderMapping?.providerId === "aws-bedrock";
+	const optionsProvider =
+		resolvedProviderMapping &&
+		((webSearchTool && resolvedProviderMapping.webSearchApiFormat) ||
+			awsBedrockMessages)
+			? (resolvedProviderMapping.providerId as ProviderId)
+			: usedProvider;
 	const providerMappingForOptions = getProviderMapping(
 		resolvedProviderMapping && usedProvider !== "custom"
 			? [resolvedProviderMapping]
 			: modelDef?.providers,
-		usedProvider,
+		optionsProvider,
 		usedRegion,
 	);
+	// Cache-only search (`external_web_access: false`) exists only on OpenAI's
+	// Responses API. Anywhere else the tool would run a live, billed search the
+	// caller did not ask for, so it is dropped.
+	if (
+		webSearchTool?.external_web_access === false &&
+		!(
+			usedProvider === "openai" &&
+			providerMappingForOptions?.webSearch === true &&
+			(useResponsesApi ??
+				providerMappingForOptions.supportsResponsesApi === true)
+		)
+	) {
+		webSearchTool = undefined;
+	}
+	// A forced search maps to `tool_choice: "required"` in the tool shape,
+	// unless the mapping declares it does not take that mode.
+	const formatToolChoices = (
+		resolvedProviderMapping ?? providerMappingForOptions
+	)?.supportedToolChoices;
+	let declaredWebSearchApplied = false;
+	const applyDeclaredWebSearch = (body: Record<string, any>) => {
+		if (webSearchTool && webSearchFormat) {
+			declaredWebSearchApplied = true;
+			applyWebSearchFormat(
+				body,
+				webSearchTool,
+				webSearchFormat,
+				!formatToolChoices?.length || formatToolChoices.includes("required"),
+			);
+		}
+	};
+	const applySamplingParams = (
+		body: Record<string, any>,
+		opts?: { maxTokensField?: "max_tokens" | "max_completion_tokens" },
+	) => {
+		if (temperature !== undefined) {
+			body.temperature = temperature;
+		}
+		if (max_tokens !== undefined) {
+			body[opts?.maxTokensField ?? "max_tokens"] = max_tokens;
+		}
+		if (top_p !== undefined) {
+			body.top_p = top_p;
+		}
+		if (frequency_penalty !== undefined) {
+			body.frequency_penalty = frequency_penalty;
+		}
+		if (presence_penalty !== undefined) {
+			body.presence_penalty = presence_penalty;
+		}
+	};
+	// Mappings that can turn thinking off declare `none` in `reasoningEfforts`;
+	// elsewhere `none` sends nothing and the provider default is kept.
+	const applyBinaryThinkingDisable = (body: Record<string, any>) => {
+		if (reasoning_effort === "none") {
+			const canDisableThinking =
+				providerMappingForOptions?.reasoningEfforts?.includes("none") ?? false;
+			if (supportsReasoning && canDisableThinking) {
+				body.thinking = { type: "disabled" };
+			}
+		} else if (reasoning_effort !== undefined) {
+			body.reasoning_effort = reasoning_effort;
+		}
+	};
 	const supportedServiceTier =
 		(service_tier === "flex" || service_tier === "priority") &&
 		supportsServiceTier(
@@ -1616,18 +2128,30 @@ export async function prepareRequestBody(
 	// OpenAI/Azure forward it (their newer models accept it to turn reasoning
 	// off), and Google, Moonshot, Alibaba, MiniMax, Xiaomi, DeepSeek, Fireworks,
 	// Together AI, ByteDance, and Z.ai reason by default so they must explicitly disable
-	// thinking when asked. Every other provider treats the absence of
-	// reasoning_effort as "off" already, so normalize `none` away for them to
+	// thinking when asked. Claude (Anthropic, Vertex, Azure and Bedrock Converse)
+	// receives it as `thinking: { type: "disabled" }` so an explicit disable
+	// reaches the model. Every other provider treats the
+	// absence of reasoning_effort as "off" already, so normalize `none` away for them to
 	// avoid forwarding an unsupported enum value. A mapping that publishes
 	// `none` in its `reasoningEfforts` catalog entry is authoritative too —
 	// it documents that the provider accepts the value, so forward it even
 	// when the provider is not in the allowlist above (#3423).
+	const usesBedrockClaudeConverse =
+		usesAwsBedrockConverse(
+			usedProvider,
+			providerMappingForOptions?.apiFormat,
+		) && modelDef?.family === "anthropic";
+	// Some adaptive-only Claude models (Fable 5, Sonnet 5.5, Opus 5.5) reject
+	// `thinking: { type: "disabled" }`; adaptive mappings that accept it declare
+	// `none` in `reasoningEfforts`. Budget-era Claude models all accept it.
+	const claudeCanDisableThinking =
+		providerMappingForOptions?.reasoningMode !== "adaptive" ||
+		(providerMappingForOptions?.reasoningEfforts?.includes("none") ?? false);
 	const handlesNoneNatively =
 		usedProvider === "openai" ||
 		usedProvider === "azure" ||
 		usedProvider === "aws-mantle" ||
 		usedProvider === "google-ai-studio" ||
-		usedProvider === "glacier" ||
 		usedProvider === "google-vertex" ||
 		usedProvider === "quartz" ||
 		usedProvider === "moonshot" ||
@@ -1639,6 +2163,10 @@ export async function prepareRequestBody(
 		usedProvider === "together-ai" ||
 		usedProvider === "bytedance" ||
 		usedProvider === "zai" ||
+		usedProvider === "anthropic" ||
+		usedProvider === "vertex-anthropic" ||
+		usedProvider === "azure-anthropic" ||
+		usesBedrockClaudeConverse ||
 		(providerMappingForOptions?.reasoningEfforts?.includes("none") ?? false);
 	if (reasoning_effort === "none" && !handlesNoneNatively) {
 		reasoning_effort = undefined;
@@ -1667,31 +2195,7 @@ export async function prepareRequestBody(
 		imageGenerations &&
 		(usedProvider === "openai" || usedProvider === "azure")
 	) {
-		// Extract prompt and image URLs from last user message
-		const lastUserMessage = [...messages]
-			.reverse()
-			.find((m) => m.role === "user");
-		let prompt = "";
-		const imageUrls: string[] = [];
-		if (lastUserMessage) {
-			if (typeof lastUserMessage.content === "string") {
-				prompt = lastUserMessage.content;
-			} else if (Array.isArray(lastUserMessage.content)) {
-				for (const part of lastUserMessage.content) {
-					if (part.type === "text" && part.text) {
-						prompt += (prompt ? "\n" : "") + part.text;
-					} else if (part.type === "image_url" && part.image_url) {
-						const url =
-							typeof part.image_url === "string"
-								? part.image_url
-								: part.image_url.url;
-						if (url) {
-							imageUrls.push(url);
-						}
-					}
-				}
-			}
-		}
+		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
 
 		// Pass image_size straight through to OpenAI as `WxH` (or `auto`).
 		// OpenAI returns a 4xx for unsupported sizes, which we propagate.
@@ -1706,6 +2210,21 @@ export async function prepareRequestBody(
 			...(openaiSize && { size: openaiSize }),
 			...(openaiQuality && { quality: openaiQuality }),
 			...(openaiModeration && { moderation: openaiModeration }),
+			...(image_config?.complexity && { complexity: image_config.complexity }),
+			...(image_config?.frame_count !== undefined && {
+				frame_count: image_config.frame_count,
+			}),
+			...(image_config?.frame_duration_ms !== undefined && {
+				frame_duration_ms: image_config.frame_duration_ms,
+			}),
+			...(image_config?.background && { background: image_config.background }),
+			...(image_config?.output_format && {
+				output_format: image_config.output_format,
+				...(image_config.svg && { svg: image_config.svg }),
+			}),
+			...(image_config?.output_compression !== undefined && {
+				output_compression: image_config.output_compression,
+			}),
 			...(image_config?.n && { n: image_config.n }),
 		};
 
@@ -1727,12 +2246,50 @@ export async function prepareRequestBody(
 			if (openaiImageRequest.moderation) {
 				formData.append("moderation", openaiImageRequest.moderation);
 			}
+			if (openaiImageRequest.complexity) {
+				formData.append("complexity", openaiImageRequest.complexity);
+			}
+			if (openaiImageRequest.background) {
+				formData.append("background", openaiImageRequest.background);
+			}
+			if (openaiImageRequest.output_format) {
+				formData.append("output_format", openaiImageRequest.output_format);
+			}
+			if (openaiImageRequest.svg) {
+				formData.append("svg[model]", openaiImageRequest.svg.model);
+				const effort = openaiImageRequest.svg.reasoning?.effort;
+				if (effort) {
+					formData.append("svg[reasoning][effort]", effort);
+				}
+			}
+			if (openaiImageRequest.output_compression !== undefined) {
+				formData.append(
+					"output_compression",
+					String(openaiImageRequest.output_compression),
+				);
+			}
 			if (openaiImageRequest.n !== undefined) {
 				formData.append("n", String(openaiImageRequest.n));
 			}
 
+			for (const field of ["frame_count", "frame_duration_ms"] as const) {
+				if (openaiImageRequest[field] !== undefined) {
+					formData.append(field, String(openaiImageRequest[field]));
+				}
+			}
+			if (image_config?.markup) {
+				const blob = await fetchMarkupAsBlob(
+					image_config.markup.image_url,
+					isProd,
+					maxImageSizeMB,
+					userPlan,
+				);
+				formData.append("markup", blob, "markup.png");
+			}
 			const decoded = await Promise.all(
-				imageUrls.map((url, index) => fetchImageAsBlob(url, index)),
+				imageUrls.map((url, index) =>
+					fetchImageAsBlob(url, index, isProd, maxImageSizeMB, userPlan),
+				),
 			);
 			const fieldName = decoded.length === 1 ? "image" : "image[]";
 			for (const { blob, filename } of decoded) {
@@ -1746,31 +2303,7 @@ export async function prepareRequestBody(
 
 	// Handle xAI image generation models
 	if (imageGenerations && usedProvider === "xai") {
-		// Extract prompt and image URLs from last user message
-		const lastUserMessage = [...messages]
-			.reverse()
-			.find((m) => m.role === "user");
-		let prompt = "";
-		const imageUrls: string[] = [];
-		if (lastUserMessage) {
-			if (typeof lastUserMessage.content === "string") {
-				prompt = lastUserMessage.content;
-			} else if (Array.isArray(lastUserMessage.content)) {
-				for (const part of lastUserMessage.content) {
-					if (part.type === "text" && part.text) {
-						prompt += (prompt ? "\n" : "") + part.text;
-					} else if (part.type === "image_url" && part.image_url) {
-						const url =
-							typeof part.image_url === "string"
-								? part.image_url
-								: part.image_url.url;
-						if (url) {
-							imageUrls.push(url);
-						}
-					}
-				}
-			}
-		}
+		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
 
 		// xAI Grok Imagine uses OpenAI-compatible image generation format
 		// When images are present, use the edits format
@@ -1809,21 +2342,7 @@ export async function prepareRequestBody(
 
 	// Handle Z.AI image generation models
 	if (imageGenerations && usedProvider === "zai") {
-		// Extract prompt from last user message
-		const lastUserMessage = [...messages]
-			.reverse()
-			.find((m) => m.role === "user");
-		let prompt = "";
-		if (lastUserMessage) {
-			if (typeof lastUserMessage.content === "string") {
-				prompt = lastUserMessage.content;
-			} else if (Array.isArray(lastUserMessage.content)) {
-				prompt = lastUserMessage.content
-					.filter((p): p is { type: "text"; text: string } => p.type === "text")
-					.map((p) => p.text)
-					.join("\n");
-			}
-		}
+		const { prompt } = extractLastUserPromptAndImages(messages);
 
 		// Z.AI CogView uses OpenAI-compatible image generation format
 		const zaiImageRequest: any = {
@@ -1836,33 +2355,50 @@ export async function prepareRequestBody(
 		return zaiImageRequest;
 	}
 
+	// Handle MiniMax H3 Image. Reference images switch chat.ts to the JSON
+	// /v1/images/edits endpoint, which takes them as images[].image_url.
+	if (imageGenerations && usedProvider === "minimax") {
+		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
+
+		// `size` takes WxH; 1K/2K/4K are area tiers combined with aspect_ratio.
+		// MiniMax 400s when aspect_ratio or area accompanies a WxH size.
+		const imageSize = image_config?.image_size;
+		const pixelSize =
+			imageSize && /^\d+x\d+$/i.test(imageSize)
+				? imageSize.toLowerCase()
+				: undefined;
+		const area =
+			imageSize && ["1K", "2K", "4K"].includes(imageSize.toUpperCase())
+				? imageSize.toUpperCase()
+				: undefined;
+		const outputFormat = image_config?.output_format;
+
+		return {
+			model: usedExternalId,
+			prompt,
+			...(imageUrls.length > 0 && {
+				images: imageUrls.map((url) => ({ image_url: url })),
+			}),
+			...(pixelSize && { size: pixelSize }),
+			...(!pixelSize && area && { area }),
+			...(!pixelSize &&
+				image_config?.aspect_ratio && {
+					aspect_ratio: image_config.aspect_ratio,
+				}),
+			...(image_config?.n && { n: image_config.n }),
+			...(outputFormat &&
+				["png", "jpeg", "jpg", "webp"].includes(outputFormat) && {
+					output_format: outputFormat,
+				}),
+			...(image_config?.output_compression !== undefined && {
+				output_compression: image_config.output_compression,
+			}),
+		} as unknown as ProviderRequestBody;
+	}
+
 	// Handle Alibaba image generation models
 	if (imageGenerations && usedProvider === "alibaba") {
-		// Extract prompt and images from last user message
-		const lastUserMessage = [...messages]
-			.reverse()
-			.find((m) => m.role === "user");
-		let prompt = "";
-		const imageUrls: string[] = [];
-		if (lastUserMessage) {
-			if (typeof lastUserMessage.content === "string") {
-				prompt = lastUserMessage.content;
-			} else if (Array.isArray(lastUserMessage.content)) {
-				for (const part of lastUserMessage.content) {
-					if (part.type === "text" && part.text) {
-						prompt += (prompt ? "\n" : "") + part.text;
-					} else if (part.type === "image_url" && part.image_url) {
-						const url =
-							typeof part.image_url === "string"
-								? part.image_url
-								: part.image_url.url;
-						if (url) {
-							imageUrls.push(url);
-						}
-					}
-				}
-			}
-		}
+		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
 
 		// Build Alibaba DashScope content array: images first, then text
 		const alibabaContent: any[] = [];
@@ -1889,6 +2425,18 @@ export async function prepareRequestBody(
 			},
 		};
 
+		// Wan 2.7 caps edits at 2K (2048*2048 pixels); 4K is text-to-image only.
+		if (
+			imageUrls.length > 0 &&
+			image_config?.image_size &&
+			usedExternalId.startsWith("wan2.7-image") &&
+			exceedsWanEditPixelLimit(image_config.image_size)
+		) {
+			throw new RequestError(
+				'Wan 2.7 image edits support at most 2K (2048x2048 pixels); use "1K", "2K" or a smaller size with input images',
+			);
+		}
+
 		// Map image_size to Alibaba format (uses * instead of x)
 		if (image_config?.image_size) {
 			alibabaImageRequest.parameters.size = image_config.image_size.replace(
@@ -1900,97 +2448,26 @@ export async function prepareRequestBody(
 		return alibabaImageRequest;
 	}
 
-	// Handle Reve image generation
-	if (imageGenerations && usedProvider === "reve") {
-		const lastUserMessage = [...messages]
-			.reverse()
-			.find((m) => m.role === "user");
-		let prompt = "";
-		const imageUrls: string[] = [];
-		if (lastUserMessage) {
-			if (typeof lastUserMessage.content === "string") {
-				prompt = lastUserMessage.content;
-			} else if (Array.isArray(lastUserMessage.content)) {
-				for (const part of lastUserMessage.content) {
-					if (part.type === "text" && part.text) {
-						prompt += (prompt ? "\n" : "") + part.text;
-					} else if (part.type === "image_url" && part.image_url) {
-						const url =
-							typeof part.image_url === "string"
-								? part.image_url
-								: part.image_url.url;
-						if (url) {
-							imageUrls.push(url);
-						}
-					}
-				}
-			}
-		}
-
-		const allowedReveAspectRatios = [
-			"16:9",
-			"3:2",
-			"4:3",
-			"1:1",
-			"2:3",
-			"9:16",
-			"auto",
-		];
-
-		if (
-			image_config?.aspect_ratio &&
-			!allowedReveAspectRatios.includes(image_config.aspect_ratio)
-		) {
-			throw new Error(
-				`Invalid aspect_ratio for Reve: "${image_config.aspect_ratio}". Allowed values: ${allowedReveAspectRatios.join(
-					", ",
-				)}`,
-			);
-		}
-
-		const reveRequest: any = {
-			prompt,
-			version: "latest",
-			...(image_config?.aspect_ratio && {
-				aspect_ratio: image_config.aspect_ratio,
-			}),
-		};
-
-		if (imageUrls.length === 1) {
-			reveRequest.reference_image = imageUrls[0];
-		} else if (imageUrls.length > 1) {
-			reveRequest.reference_images = imageUrls;
-		}
-
-		return reveRequest;
-	}
-
 	// Handle ByteDance Seedream image generation
 	if (imageGenerations && usedProvider === "bytedance") {
-		const lastUserMessage = [...messages]
-			.reverse()
-			.find((m) => m.role === "user");
-		let prompt = "";
-		const imageUrls: string[] = [];
-		if (lastUserMessage) {
-			if (typeof lastUserMessage.content === "string") {
-				prompt = lastUserMessage.content;
-			} else if (Array.isArray(lastUserMessage.content)) {
-				for (const part of lastUserMessage.content) {
-					if (part.type === "text" && part.text) {
-						prompt += (prompt ? "\n" : "") + part.text;
-					} else if (part.type === "image_url" && part.image_url) {
-						const url =
-							typeof part.image_url === "string"
-								? part.image_url
-								: part.image_url.url;
-						if (url) {
-							imageUrls.push(url);
-						}
-					}
-				}
-			}
-		}
+		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
+
+		// Seedream 5.5 adds native background (transparent needs png) and
+		// png/jpeg output format controls.
+		const supportsOutputOptions = usedInternalModel === "seedream-5-5";
+		const background =
+			supportsOutputOptions &&
+			(image_config?.background === "auto" ||
+				image_config?.background === "opaque" ||
+				image_config?.background === "transparent")
+				? image_config.background
+				: undefined;
+		const outputFormat =
+			supportsOutputOptions &&
+			(image_config?.output_format === "png" ||
+				image_config?.output_format === "jpeg")
+				? image_config.output_format
+				: undefined;
 
 		const bytedanceImageRequest: any = {
 			model: usedExternalId,
@@ -1998,6 +2475,10 @@ export async function prepareRequestBody(
 			...(image_config?.image_size && { size: image_config.image_size }),
 			...(imageUrls.length === 1 && { image: imageUrls[0] }),
 			...(imageUrls.length > 1 && { image: imageUrls }),
+			...(background && { background }),
+			...(outputFormat && { output_format: outputFormat }),
+			...(supportsOutputOptions &&
+				image_config?.seed !== undefined && { seed: image_config.seed }),
 		};
 
 		return bytedanceImageRequest;
@@ -2038,6 +2519,35 @@ export async function prepareRequestBody(
 		} as ProviderRequestBody;
 	}
 
+	// Handle fal text-to-image models (synchronous fal.run API)
+	if (imageGenerations && usedProvider === "fal-ai") {
+		const { prompt } = extractLastUserPromptAndImages(messages);
+		// Always send a size: fal's defaults differ per model, and billing keys
+		// on the requested size, so only priced presets are accepted.
+		const imageSize = image_config?.image_size ?? "1024x1024";
+		if (!(FAL_IMAGE_SIZES as readonly string[]).includes(imageSize)) {
+			throw new RequestError(
+				`Unsupported image_size "${imageSize}". Supported sizes: ${FAL_IMAGE_SIZES.join(", ")}`,
+			);
+		}
+		const [width, height] = imageSize.split("x").map(Number);
+		// Recraft accepts neither num_images nor output_format.
+		const isRecraft = usedInternalModel === "recraft-v4.1-flash";
+		const outputFormat = image_config?.output_format;
+		return {
+			prompt,
+			image_size: { width, height },
+			...(!isRecraft &&
+				image_config?.n !== undefined && { num_images: image_config.n }),
+			...(!isRecraft &&
+				(outputFormat === "png" ||
+					outputFormat === "jpeg" ||
+					outputFormat === "webp") && { output_format: outputFormat }),
+			...(!isRecraft &&
+				image_config?.seed !== undefined && { seed: image_config.seed }),
+		} as unknown as ProviderRequestBody;
+	}
+
 	// Check if the model supports system role. Look up by canonical model id.
 	const supportsSystemRole =
 		(modelDef as ModelDefinition)?.supportsSystemRole !== false;
@@ -2066,6 +2576,51 @@ export async function prepareRequestBody(
 	// working while traffic that sends no markers never pays the write premium.
 	const allowProviderCacheWrites = providerCacheControlMode !== "off";
 	const autoInjectCacheControl = providerCacheControlMode === "auto";
+	const applyOpenAIPromptCacheFields = (
+		body: Pick<
+			OpenAIResponsesRequestBody,
+			"prompt_cache_retention" | "prompt_cache_options"
+		>,
+	) => {
+		if (usedProvider === "openai") {
+			if (
+				allowProviderCacheWrites &&
+				prompt_cache_retention !== undefined &&
+				(prompt_cache_retention !== "24h" ||
+					supportsOpenAIExtendedPromptCache(usedInternalModel))
+			) {
+				body.prompt_cache_retention = prompt_cache_retention;
+			}
+			if (supportsOpenAIExplicitPromptCache(usedInternalModel)) {
+				if (!allowProviderCacheWrites) {
+					// The project opted out of provider cache writes, but GPT-5.6
+					// implicit caching auto-writes (billed at 1.25x) on every
+					// request. Force explicit mode — with all breakpoint markers
+					// stripped, this disables caching (and its write fees) entirely.
+					body.prompt_cache_options = { mode: "explicit" };
+				} else if (prompt_cache_options !== undefined) {
+					body.prompt_cache_options = prompt_cache_options;
+				} else if (!autoInjectCacheControl) {
+					// Passthrough: implicit caching writes a cache the caller never
+					// asked for. Explicit mode confines writes to the caller's own
+					// breakpoints, which is what this mode promises.
+					body.prompt_cache_options = { mode: "explicit" };
+				}
+			}
+		}
+
+		// Bedrock serves GPT-5.6+ on Mantle and on the runtime /openai/v1
+		// surface (cross-region profiles) with the same implicit caching, and
+		// bills its writes at 1.25x. Breakpoints are already stripped for this
+		// provider, so explicit mode disables caching for off-mode projects.
+		if (
+			usedProvider === "aws-mantle" &&
+			!allowProviderCacheWrites &&
+			supportsOpenAIExplicitPromptCache(usedInternalModel)
+		) {
+			body.prompt_cache_options = { mode: "explicit" };
+		}
+	};
 	const automaticCacheTtl =
 		autoInjectCacheControl &&
 		!hasCallerCacheMarkers &&
@@ -2080,9 +2635,20 @@ export async function prepareRequestBody(
 	// cachePoint after the toolResult. Anywhere else it would reach the upstream
 	// as an unknown message field, and a project that opted out of provider
 	// cache writes must not emit it at all.
-	const bedrockConverseApi =
-		usedProvider === "aws-bedrock" &&
-		providerMappingForOptions?.apiFormat !== "openai-chat-completions";
+	// A custom provider key that opted in forwards caller markers to its
+	// OpenAI-compatible upstream (typically a router in front of Claude). It
+	// never adds markers of its own, and `off` still strips everything.
+	const forwardCustomCacheControl =
+		usedProvider === "custom" &&
+		forwardCacheControl &&
+		allowProviderCacheWrites;
+	if (forwardCustomCacheControl) {
+		processedMessages = processedMessages.map(attachToolResultCacheControl);
+	}
+	const bedrockConverseApi = usesAwsBedrockConverse(
+		usedProvider,
+		providerMappingForOptions?.apiFormat,
+	);
 	if (
 		!(anthropicMessagesApi || bedrockConverseApi) ||
 		!allowProviderCacheWrites
@@ -2117,7 +2683,8 @@ export async function prepareRequestBody(
 		usedProvider === "vertex-anthropic" ||
 		usedProvider === "azure-anthropic" ||
 		usedProvider === "aws-bedrock" ||
-		usedProvider === "alibaba";
+		usedProvider === "alibaba" ||
+		forwardCustomCacheControl;
 	const stripAllCacheControl = !allowProviderCacheWrites;
 	const stripTextCacheControl = !providerHandlesCacheControl;
 	if (stripAllCacheControl || stripTextCacheControl) {
@@ -2142,6 +2709,8 @@ export async function prepareRequestBody(
 			});
 			return mutated ? { ...m, content: newContent } : m;
 		});
+	} else if (forwardCustomCacheControl) {
+		processedMessages = processedMessages.map(normalizeContentCacheControl);
 	} else if (usedProvider === "alibaba") {
 		// Alibaba's cache_control accepts only `{type: "ephemeral"}` (5m fixed).
 		// Drop the `ttl` field if present so Anthropic-style requests don't trip
@@ -2226,11 +2795,16 @@ export async function prepareRequestBody(
 	// every other host gets a single space. Any host of DeepSeek V4 can enforce
 	// the constraint, including Airside carriers (e.g. Luminal) that reach this
 	// function as the "openai" transport, so match V4 by the canonical model id.
+	// Reflection's Beam chat template is stricter still: it rejects every
+	// earlier assistant turn without non-empty `reasoning_content`, tool call
+	// or not, so it gets the backfill on all assistant turns.
 	const isDeepseekV4 = usedInternalModel.startsWith("deepseek-v4");
+	const isReflectionBeam = usedInternalModel.startsWith("beam-");
 	if (
 		usedProvider === "deepseek" ||
 		usedProvider === "moonshot" ||
-		isDeepseekV4
+		isDeepseekV4 ||
+		isReflectionBeam
 	) {
 		const fallback = usedProvider === "deepseek" ? "" : " ";
 		processedMessages = processedMessages.map((m) => {
@@ -2240,13 +2814,17 @@ export async function prepareRequestBody(
 			// Never send both fields: Runware treats `reasoning` as an alias of
 			// `reasoning_content` and rejects a message carrying both.
 			const { reasoning, ...rest } = m;
-			if (m.reasoning_content !== undefined) {
+			if (
+				m.reasoning_content !== undefined &&
+				!(isReflectionBeam && !m.reasoning_content)
+			) {
 				return reasoning === undefined ? m : rest;
 			}
 			if (
-				!m.tool_calls ||
-				!Array.isArray(m.tool_calls) ||
-				m.tool_calls.length === 0
+				!isReflectionBeam &&
+				(!m.tool_calls ||
+					!Array.isArray(m.tool_calls) ||
+					m.tool_calls.length === 0)
 			) {
 				return m;
 			}
@@ -2256,7 +2834,13 @@ export async function prepareRequestBody(
 
 	if (
 		(usedProvider === "novita" && usedInternalModel === "glm-5.3-flash") ||
-		usedProvider === "runpod"
+		(usedProvider === "baidu" && usedInternalModel === "kimi-k3") ||
+		(usedProvider === "sakana" && usedInternalModel === "sakana-namazu") ||
+		usedProvider === "runpod" ||
+		(usedProvider === "tencent" &&
+			["kimi-k2.8-preview", "glm-5.3-flash", "glm-5.3-flashx"].includes(
+				usedInternalModel,
+			))
 	) {
 		// These deployments reject empty text blocks in otherwise valid messages.
 		processedMessages = processedMessages.map((message) => {
@@ -2320,6 +2904,34 @@ export async function prepareRequestBody(
 		);
 	}
 
+	// DashScope reads `input_audio.data` as a URL and 400s on the bare base64
+	// OpenAI sends, so inline audio goes up as a data URL.
+	if (usedProvider === "alibaba") {
+		processedMessages = processedMessages.map((m) => {
+			if (!Array.isArray(m.content)) {
+				return m;
+			}
+			let mutated = false;
+			const content = m.content.map((part) => {
+				if (
+					!isInputAudioContent(part) ||
+					/^(data:|https?:\/\/)/i.test(part.input_audio.data)
+				) {
+					return part;
+				}
+				mutated = true;
+				return {
+					...part,
+					input_audio: {
+						...part.input_audio,
+						data: `data:;base64,${part.input_audio.data}`,
+					},
+				};
+			});
+			return mutated ? { ...m, content } : m;
+		});
+	}
+
 	const messagesWithGoogleSignatures = processedMessages;
 	processedMessages = processedMessages.map((message: BaseMessage) => {
 		if (
@@ -2365,10 +2977,13 @@ export async function prepareRequestBody(
 	// incomplete prior turn replayed for the Responses API) becomes empty here,
 	// so drop it.
 	const replaysAnthropicThinking =
-		modelDef?.family === "anthropic" &&
+		(modelDef?.family === "anthropic" ||
+			resolvedProviderMapping?.reasoning === true) &&
 		(usesAnthropicMessagesApi(usedProvider) ||
-			(usedProvider === "aws-bedrock" &&
-				providerMappingForOptions?.apiFormat !== "openai-chat-completions"));
+			usesAwsBedrockConverse(
+				usedProvider,
+				providerMappingForOptions?.apiFormat,
+			));
 	processedMessages = processedMessages.flatMap((m) => {
 		if (
 			m.reasoning_details === undefined &&
@@ -2451,6 +3066,24 @@ export async function prepareRequestBody(
 		}
 	}
 
+	// `parallel_tool_calls` is only valid next to tools (OpenAI rejects it
+	// otherwise). OpenAI and Azure document it; other OpenAI-compatible mappings
+	// opt in through supportedParameters. Anthropic maps it onto tool_choice in
+	// its case below; provider-native formats delete it from the base body.
+	const acceptsParallelToolCalls =
+		usedProvider === "openai" ||
+		usedProvider === "azure" ||
+		providerMappingForOptions?.supportedParameters?.includes(
+			"parallel_tool_calls",
+		) === true;
+	if (
+		parallel_tool_calls !== undefined &&
+		requestBody.tools !== undefined &&
+		acceptsParallelToolCalls
+	) {
+		requestBody.parallel_tool_calls = parallel_tool_calls;
+	}
+
 	// Resolve tool_choice against what the mapping declares it accepts. Fall
 	// back to "auto" when the mapping omits "tool_choice" from
 	// supportedParameters, or when the requested tool_choice mode isn't listed
@@ -2459,7 +3092,9 @@ export async function prepareRequestBody(
 	// instead of hard-coding per-provider downgrades here.
 	// `tool_choice: {type: "web_search"}` is a gateway-level directive, consumed
 	// via `webSearchTool.forced` and translated into whatever each upstream
-	// understands (DashScope's `search_options.forced_search`). No provider
+	// understands (DashScope's `search_options.forced_search`, Anthropic's
+	// forced server tool, or `"required"` for a mapping declaring the tool
+	// `webSearchFormat`). No provider
 	// accepts it under this name in a chat-completions body, so it is never
 	// forwarded verbatim.
 	const isWebSearchToolChoice =
@@ -2507,9 +3142,11 @@ export async function prepareRequestBody(
 		temperature = 1;
 	}
 
-	// OpenAI family models require max_tokens >= 16
+	// OpenAI family models and Meta's Model API require max_tokens >= 16
 	if (
-		modelDef?.family === "openai" &&
+		(modelDef?.family === "openai" ||
+			usedProvider === "meta" ||
+			usedProvider === "meta-contributor") &&
 		max_tokens !== undefined &&
 		max_tokens < 16
 	) {
@@ -2546,6 +3183,7 @@ export async function prepareRequestBody(
 				// - Convert tool role messages to function_call_output items
 				const transformedMessages = transformMessagesForResponsesApi(
 					messagesWithReasoningDetails,
+					isDeepseekV4,
 				);
 
 				// Bedrock Mantle only accepts `data:` (or `s3://`) image URLs and
@@ -2553,10 +3191,13 @@ export async function prepareRequestBody(
 				// image URLs (SSRF-guarded) and inline them as data URLs upstream.
 				if (usedProvider === "aws-mantle") {
 					for (const item of transformedMessages) {
-						if (!Array.isArray(item?.content)) {
-							continue;
-						}
-						for (const part of item.content) {
+						// Tool-result images ride on a function_call_output's `output`.
+						const parts = Array.isArray(item?.content)
+							? item.content
+							: Array.isArray(item?.output)
+								? item.output
+								: [];
+						for (const part of parts) {
 							if (
 								part?.type === "input_image" &&
 								typeof part.image_url === "string" &&
@@ -2588,6 +3229,11 @@ export async function prepareRequestBody(
 							: "high"
 						: (reasoning_effort ?? defaultEffort);
 
+				const reasoningSummary =
+					providerMappingForOptions?.reasoningSummary ?? "detailed";
+				const reasoningSummaryField =
+					reasoningSummary === "omit" ? {} : { summary: reasoningSummary };
+
 				// Muse Spark reasons adaptively when effort is omitted and rejects
 				// "none", so only forward an effort the caller explicitly set.
 				const responsesBody: OpenAIResponsesRequestBody = {
@@ -2599,18 +3245,17 @@ export async function prepareRequestBody(
 									...(reasoning_effort !== undefined && {
 										effort: reasoning_effort,
 									}),
-									summary:
-										providerMappingForOptions?.reasoningSummary ?? "detailed",
+									...reasoningSummaryField,
 								}
 							: {
 									effort: responsesReasoningEffort,
-									summary:
-										providerMappingForOptions?.reasoningSummary ?? "detailed",
+									...reasoningSummaryField,
 									// reasoning.context is only documented on OpenAI's
 									// Responses API surface; other providers reject
 									// unknown reasoning fields.
 									...(reasoning_context !== undefined &&
-										(usedProvider === "openai" || usedProvider === "azure") && {
+										(optionsProvider === "openai" ||
+											optionsProvider === "azure") && {
 											context: reasoning_context,
 										}),
 									// Capability validation already rejected requests no
@@ -2630,7 +3275,10 @@ export async function prepareRequestBody(
 				// full).
 				if (getProviderDefinition(usedProvider)?.encryptedReasoning) {
 					responsesBody.store = false;
-					responsesBody.include = ["reasoning.encrypted_content"];
+					// Only mappings that reason return replayable payloads.
+					if (usesEncryptedReasoning(providerMappingForOptions)) {
+						responsesBody.include = ["reasoning.encrypted_content"];
+					}
 				}
 
 				if (usedProvider === "aws-mantle") {
@@ -2654,33 +3302,7 @@ export async function prepareRequestBody(
 					}
 				}
 
-				if (usedProvider === "openai") {
-					if (
-						allowProviderCacheWrites &&
-						prompt_cache_retention !== undefined &&
-						(prompt_cache_retention !== "24h" ||
-							supportsOpenAIExtendedPromptCache(usedInternalModel))
-					) {
-						responsesBody.prompt_cache_retention = prompt_cache_retention;
-					}
-					if (supportsOpenAIExplicitPromptCache(usedInternalModel)) {
-						if (!allowProviderCacheWrites) {
-							// The project opted out of provider cache writes, but GPT-5.6
-							// implicit caching auto-writes (billed at 1.25x) on every
-							// request. Force explicit mode — with all breakpoint markers
-							// stripped above, this disables caching (and its write fees)
-							// entirely.
-							responsesBody.prompt_cache_options = { mode: "explicit" };
-						} else if (prompt_cache_options !== undefined) {
-							responsesBody.prompt_cache_options = prompt_cache_options;
-						} else if (!autoInjectCacheControl) {
-							// Passthrough: implicit caching writes a cache the caller never
-							// asked for. Explicit mode confines writes to the caller's own
-							// breakpoints, which is what this mode promises.
-							responsesBody.prompt_cache_options = { mode: "explicit" };
-						}
-					}
-				}
+				applyOpenAIPromptCacheFields(responsesBody);
 
 				// prompt_cache_key influences upstream cache-shard routing; only
 				// OpenAI, Azure (v1 surface — the Responses API path is always v1),
@@ -2712,13 +3334,16 @@ export async function prepareRequestBody(
 					}
 				}
 
-				// Abuse-attribution identifier. Only OpenAI and Azure (whose v1
-				// surface is what the Responses API path always uses) document
-				// `safety_identifier`; Bedrock Mantle and Meta are excluded because
-				// neither documents it and an unknown field risks a 400.
+				// Abuse-attribution identifier. OpenAI, Azure (whose v1 surface is
+				// what the Responses API path always uses) and Meta document
+				// `safety_identifier`; Bedrock Mantle does not, and an unknown field
+				// risks a 400.
 				if (
 					safety_identifier !== undefined &&
-					(usedProvider === "openai" || usedProvider === "azure")
+					(usedProvider === "openai" ||
+						usedProvider === "azure" ||
+						usedProvider === "meta" ||
+						usedProvider === "meta-contributor")
 				) {
 					responsesBody.safety_identifier = safety_identifier;
 				}
@@ -2739,6 +3364,9 @@ export async function prepareRequestBody(
 							name: tool.function.name,
 							description: tool.function.description,
 							parameters: tool.function.parameters as FunctionParameter,
+							...(typeof tool.function.strict === "boolean" && {
+								strict: tool.function.strict,
+							}),
 						}));
 					}
 				}
@@ -2750,6 +3378,7 @@ export async function prepareRequestBody(
 						type: "web_search";
 						user_location?: unknown;
 						search_context_size?: string;
+						external_web_access?: false;
 					} = { type: "web_search" };
 					if (webSearchTool.user_location) {
 						webSearch.user_location = webSearchTool.user_location;
@@ -2757,13 +3386,31 @@ export async function prepareRequestBody(
 					if (webSearchTool.search_context_size) {
 						webSearch.search_context_size = webSearchTool.search_context_size;
 					}
+					if (webSearchTool.external_web_access === false) {
+						webSearch.external_web_access = false;
+					}
 					responsesBody.tools.push(webSearch);
+					// Without this OpenAI returns only the sources the answer cites
+					// inline; with it, every page the search read. Azure and Mantle
+					// are unverified, so they keep the default.
+					if (usedProvider === "openai") {
+						responsesBody.include = [
+							...(responsesBody.include ?? []),
+							"web_search_call.action.sources",
+						];
+					}
 					// The Responses API takes the same directive the gateway accepts,
 					// so a forced search is forwarded rather than translated. Verified
 					// live: "What is 2+2?" produces no web_search_call without it and
 					// one with it.
+					// Bedrock Mantle rejects that choice ("Tool choice 'web_search'
+					// is not supported"), so it gets "required" instead, which
+					// forces a search when web search is the only tool.
 					if (webSearchTool.forced) {
-						responsesBody.tool_choice = { type: "web_search" };
+						responsesBody.tool_choice =
+							usedProvider === "aws-mantle"
+								? "required"
+								: { type: "web_search" };
 					}
 				}
 
@@ -2796,6 +3443,13 @@ export async function prepareRequestBody(
 				}
 				if (resolvedToolChoice) {
 					responsesBody.tool_choice = toResponsesToolChoice(resolvedToolChoice);
+				}
+				if (
+					acceptsParallelToolCalls &&
+					parallel_tool_calls !== undefined &&
+					responsesBody.tools?.length
+				) {
+					responsesBody.parallel_tool_calls = parallel_tool_calls;
 				}
 
 				// Add optional parameters if they are provided
@@ -2840,9 +3494,14 @@ export async function prepareRequestBody(
 				return responsesBody;
 			} else {
 				// Use regular chat completions format
-				if (usedProvider === "openai" || usedProvider === "azure") {
+				if (
+					usedProvider === "openai" ||
+					usedProvider === "azure" ||
+					usedProvider === "meta" ||
+					usedProvider === "meta-contributor"
+				) {
 					if (safety_identifier !== undefined) {
-						if (usedProvider === "openai") {
+						if (usedProvider !== "azure") {
 							requestBody.safety_identifier = safety_identifier;
 						} else {
 							// Azure's deployment-based APIs predate safety_identifier but
@@ -2873,45 +3532,19 @@ export async function prepareRequestBody(
 					requestBody.service_tier = service_tier;
 				}
 
-				if (usedProvider === "openai") {
-					if (allowProviderCacheWrites) {
-						const upstreamCacheKey =
-							(prompt_cache_key !== undefined
-								? hashPromptCacheKey(prompt_cache_key)
-								: undefined) ??
-							(session_id !== undefined
-								? hashSessionCacheKey(session_id)
-								: undefined);
-						if (upstreamCacheKey !== undefined) {
-							requestBody.prompt_cache_key = upstreamCacheKey;
-						}
-					}
-					if (
-						allowProviderCacheWrites &&
-						prompt_cache_retention !== undefined &&
-						(prompt_cache_retention !== "24h" ||
-							supportsOpenAIExtendedPromptCache(usedInternalModel))
-					) {
-						requestBody.prompt_cache_retention = prompt_cache_retention;
-					}
-					if (supportsOpenAIExplicitPromptCache(usedInternalModel)) {
-						if (!allowProviderCacheWrites) {
-							// The project opted out of provider cache writes, but GPT-5.6
-							// implicit caching auto-writes (billed at 1.25x) on every
-							// request. Force explicit mode — with all breakpoint markers
-							// stripped above, this disables caching (and its write fees)
-							// entirely.
-							requestBody.prompt_cache_options = { mode: "explicit" };
-						} else if (prompt_cache_options !== undefined) {
-							requestBody.prompt_cache_options = prompt_cache_options;
-						} else if (!autoInjectCacheControl) {
-							// Passthrough: implicit caching writes a cache the caller never
-							// asked for. Explicit mode confines writes to the caller's own
-							// breakpoints, which is what this mode promises.
-							requestBody.prompt_cache_options = { mode: "explicit" };
-						}
+				if (usedProvider === "openai" && allowProviderCacheWrites) {
+					const upstreamCacheKey =
+						(prompt_cache_key !== undefined
+							? hashPromptCacheKey(prompt_cache_key)
+							: undefined) ??
+						(session_id !== undefined
+							? hashSessionCacheKey(session_id)
+							: undefined);
+					if (upstreamCacheKey !== undefined) {
+						requestBody.prompt_cache_key = upstreamCacheKey;
 					}
 				}
+				applyOpenAIPromptCacheFields(requestBody);
 
 				if (stream) {
 					requestBody.stream_options = {
@@ -2925,7 +3558,10 @@ export async function prepareRequestBody(
 				// Add web search for OpenAI Chat Completions
 				// For search models (gpt-4o-search-preview, gpt-4o-mini-search-preview), use web_search_options
 				// For other models that support web search, add web_search tool
-				if (webSearchTool) {
+				// A mapping that declares its format gets exactly that shape.
+				if (webSearchFormat) {
+					applyDeclaredWebSearch(requestBody);
+				} else if (webSearchTool) {
 					if (usedInternalModel.includes("-search-")) {
 						// Search models use web_search_options parameter
 						const webSearchOptions: any = {};
@@ -2959,27 +3595,12 @@ export async function prepareRequestBody(
 					}
 				}
 
-				// Add optional parameters if they are provided
-				if (temperature !== undefined) {
-					requestBody.temperature = temperature;
-				}
-				if (max_tokens !== undefined) {
-					// GPT-5 models use max_completion_tokens instead of max_tokens
-					if (usedInternalModel.startsWith("gpt-5")) {
-						requestBody.max_completion_tokens = max_tokens;
-					} else {
-						requestBody.max_tokens = max_tokens;
-					}
-				}
-				if (top_p !== undefined) {
-					requestBody.top_p = top_p;
-				}
-				if (frequency_penalty !== undefined) {
-					requestBody.frequency_penalty = frequency_penalty;
-				}
-				if (presence_penalty !== undefined) {
-					requestBody.presence_penalty = presence_penalty;
-				}
+				// GPT-5 models use max_completion_tokens instead of max_tokens
+				applySamplingParams(requestBody, {
+					maxTokensField: usedInternalModel.startsWith("gpt-5")
+						? "max_completion_tokens"
+						: "max_tokens",
+				});
 				if (reasoning_effort !== undefined) {
 					if (usedProvider === "sakana") {
 						// Streaming Fugu uses Chat Completions, which (like its Responses
@@ -3032,33 +3653,20 @@ export async function prepareRequestBody(
 
 			// Add web search tool for ZAI
 			// ZAI uses a web_search tool with enable flag and search_engine config
-			if (webSearchTool) {
+			if (webSearchTool && !webSearchFormat) {
 				requestBody.tools ??= [];
 				requestBody.tools.push({
 					type: "web_search",
 					web_search: {
 						enable: true,
 						search_engine: "search-prime",
+						// Returns the sources in a top-level `web_search` array.
+						search_result: true,
 					},
 				});
 			}
 
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				requestBody.max_tokens = max_tokens;
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			applySamplingParams(requestBody);
 			// ZAI/GLM models use a `thinking` parameter instead of `reasoning_effort`.
 			// Mirror the OpenAI/Anthropic/Google contract: thinking is opt-in via
 			// `reasoning_effort`. "none" explicitly disables thinking, "minimal" and
@@ -3107,11 +3715,11 @@ export async function prepareRequestBody(
 			break;
 		}
 		case "moonshot": {
-			// Kimi K3 has its own parameter surface: output length is capped via
+			// The Kimi K3 family has its own parameter surface: output length is capped via
 			// `max_completion_tokens` (the K2-era `max_tokens` is not documented
 			// for it), and thinking is configured through the native top-level
 			// `reasoning_effort` field instead of the binary `thinking` toggle.
-			const isKimiK3 = usedInternalModel === "kimi-k3";
+			const isKimiK3 = usedInternalModel.startsWith("kimi-k3");
 			if (stream) {
 				requestBody.stream_options = {
 					include_usage: true,
@@ -3121,26 +3729,9 @@ export async function prepareRequestBody(
 				requestBody.response_format = response_format;
 			}
 
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				if (isKimiK3) {
-					requestBody.max_completion_tokens = max_tokens;
-				} else {
-					requestBody.max_tokens = max_tokens;
-				}
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			applySamplingParams(requestBody, {
+				maxTokensField: isKimiK3 ? "max_completion_tokens" : "max_tokens",
+			});
 			// Moonshot's K2-era thinking models don't recognize `reasoning_effort`;
 			// they take a binary `thinking` parameter (`{ type: "enabled" |
 			// "disabled" }`) and think by default. Map `none`/`minimal` to an
@@ -3183,26 +3774,11 @@ export async function prepareRequestBody(
 				requestBody.response_format = response_format;
 			}
 
-			if (webSearchTool?.forced) {
+			if (webSearchTool?.forced && !webSearchFormat) {
 				applyDashScopeWebSearch(requestBody);
 			}
 
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				requestBody.max_tokens = max_tokens;
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			applySamplingParams(requestBody);
 			// Budget-controlled mappings use enable_thinking and thinking_budget;
 			// mappings declaring native reasoning_effort receive it directly.
 			if (
@@ -3263,30 +3839,18 @@ export async function prepareRequestBody(
 				requestBody.response_format = response_format;
 			}
 
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				requestBody.max_tokens = max_tokens;
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			applySamplingParams(requestBody);
 			if (supportsReasoning) {
 				requestBody.extra_body = {
 					...(requestBody.extra_body ?? {}),
 					reasoning_split: true,
 				};
 			}
-			// MiniMax doesn't recognize `reasoning_effort`; its thinking models
-			// take a binary `thinking` parameter (`{ type: "adaptive" | "disabled" }`)
+			// Mappings listing `reasoning_effort` in supportedParameters
+			// (MiniMax-M3.1-Flash) take a graduated effort and reject disabling
+			// thinking, so none/minimal collapse onto the lowest declared tier.
+			// The older thinking models ignore `reasoning_effort` and take a
+			// binary `thinking` parameter (`{ type: "adaptive" | "disabled" }`)
 			// and think by default. Map `none`/`minimal` to an explicit disable and
 			// every other tier to an explicit enable; when no effort is requested,
 			// send nothing and keep the provider default (thinking on). Only
@@ -3294,7 +3858,21 @@ export async function prepareRequestBody(
 			// ignores `"disabled"` and keeps thinking (verified live) — so mappings
 			// that can disable declare `none` in `reasoningEfforts` and disable
 			// requests collapse onto the minimum (thinking stays on) elsewhere.
-			if (supportsReasoning && reasoning_effort !== undefined) {
+			if (
+				supportsReasoning &&
+				reasoning_effort !== undefined &&
+				providerMappingForOptions?.supportedParameters?.includes(
+					"reasoning_effort",
+				)
+			) {
+				const wantsThinking =
+					reasoning_effort !== "none" && reasoning_effort !== "minimal";
+				const lowestEffort =
+					providerMappingForOptions.reasoningEfforts?.[0] ?? "low";
+				requestBody.reasoning_effort = wantsThinking
+					? reasoning_effort
+					: lowestEffort;
+			} else if (supportsReasoning && reasoning_effort !== undefined) {
 				const wantsThinking =
 					reasoning_effort !== "none" && reasoning_effort !== "minimal";
 				const canDisableThinking =
@@ -3313,43 +3891,31 @@ export async function prepareRequestBody(
 		case "azure-anthropic": {
 			// Remove generic tool_choice that was added earlier
 			delete requestBody.tool_choice;
+			delete requestBody.parallel_tool_calls;
 
 			// Anthropic's equivalent of OpenAI's `safety_identifier`. Accepted on
 			// both the direct API and Vertex `rawPredict` (verified live). AWS
-			// Bedrock is not covered: it speaks the Converse API, which has no
-			// equivalent field.
-			if (safety_identifier !== undefined) {
+			// Bedrock does not forward it (`forwardsSafetyIdentifier: false`).
+			if (safety_identifier !== undefined && !awsBedrockMessages) {
 				requestBody.metadata = { user_id: safety_identifier };
 			}
 
+			// `none` is an explicit disable: it sends `thinking: { type: "disabled" }`
+			// (unless a budget is also given) and never enables thinking. Models that
+			// cannot disable thinking get no `thinking` field, as without an effort.
+			const thinkingDisabled =
+				supportsReasoning &&
+				claudeCanDisableThinking &&
+				reasoning_effort === "none" &&
+				reasoning_max_tokens === undefined;
+			const thinkingEffort =
+				reasoning_effort === "none" ? undefined : reasoning_effort;
+
 			// Set max_tokens, ensuring it's higher than thinking budget when reasoning is enabled
 			// Use reasoning_max_tokens if provided, otherwise fall back to reasoning_effort mapping
-			const getThinkingBudget = (effort?: string) => {
-				if (!supportsReasoning) {
-					return 0;
-				}
-				// If explicit reasoning_max_tokens is provided, use it
-				if (reasoning_max_tokens !== undefined) {
-					// Anthropic has a minimum of 1024 and maximum of 128000 for thinking budget
-					return Math.max(Math.min(reasoning_max_tokens, 128000), 1024);
-				}
-				if (!reasoning_effort) {
-					return 0;
-				}
-				switch (effort) {
-					case "low":
-						return 1024; // Anthropic minimum
-					case "high":
-						return 4000;
-					case "xhigh":
-						return 16000;
-					case "max":
-						return 32000;
-					default:
-						return 2000; // medium or undefined
-				}
-			};
-			const thinkingBudget = getThinkingBudget(reasoning_effort);
+			const thinkingBudget = supportsReasoning
+				? claudeThinkingBudget(thinkingEffort, reasoning_max_tokens, 0)
+				: 0;
 			// Anthropic's Messages API requires max_tokens to be set. When the
 			// caller didn't specify one, fall back to the model's full advertised
 			// maxOutput (e.g. 128000 for Opus 4.7) rather than Anthropic's
@@ -3585,7 +4151,8 @@ export async function prepareRequestBody(
 					tool_calls: m.tool_calls, // Include tool_calls for transformation
 				})),
 				isProd,
-				usedProvider,
+				// Bedrock's thinking signatures replay only on Bedrock.
+				awsBedrockMessages ? "aws-bedrock" : usedProvider,
 				usedInternalModel,
 				maxImageSizeMB,
 				userPlan,
@@ -3593,6 +4160,7 @@ export async function prepareRequestBody(
 				minCacheableChars, // Model-specific minimum cacheable characters
 				autoCacheControlEnabled,
 				automaticCacheTtl,
+				optionsProvider === "deepseek",
 			);
 
 			// Transform tools from OpenAI format to Anthropic format
@@ -3608,6 +4176,15 @@ export async function prepareRequestBody(
 						// section before the cache key is computed, so forwarding this
 						// is what keeps a large tool catalogue out of the cached prefix.
 						...(tool.defer_loading === true && { defer_loading: true }),
+						...(tool.function.strict === true && { strict: true }),
+						// Bedrock rejects programmatic tool calling.
+						...(tool.allowed_callers &&
+							!awsBedrockMessages && {
+								allowed_callers: tool.allowed_callers,
+							}),
+						...(tool.eager_input_streaming !== undefined && {
+							eager_input_streaming: tool.eager_input_streaming,
+						}),
 						// Budget and TTL ordering were both settled above, where the
 						// system pass needed the resulting count.
 						...(toolCacheControlKept[index] && {
@@ -3622,6 +4199,22 @@ export async function prepareRequestBody(
 					requestBody.tools = [
 						...toolSearchTools.map(toAnthropicToolSearchTool),
 						...((requestBody.tools as unknown[]) ?? []),
+					];
+				}
+				// Anthropic does not offer web fetch on Google Cloud or AWS Bedrock.
+				const webFetchTools = tools.filter(isWebFetchTool);
+				if (
+					webFetchTools.length > 0 &&
+					(usedProvider === "vertex-anthropic" || awsBedrockMessages)
+				) {
+					logger.warn("Dropping Anthropic web fetch", {
+						usedProvider: optionsProvider,
+						usedInternalModel,
+					});
+				} else if (webFetchTools.length > 0) {
+					requestBody.tools = [
+						...((requestBody.tools as unknown[]) ?? []),
+						...webFetchTools.map(toAnthropicWebFetchTool),
 					];
 				}
 			}
@@ -3672,9 +4265,25 @@ export async function prepareRequestBody(
 					requestBody.tool_choice = { type: "none" };
 				}
 			}
+			// Anthropic has no parallel_tool_calls; the same switch lives on
+			// tool_choice, which rejects it alongside type "none".
+			if (
+				parallel_tool_calls === false &&
+				requestBody.tools?.length &&
+				requestBody.tool_choice?.type !== "none"
+			) {
+				requestBody.tool_choice = {
+					...(requestBody.tool_choice ?? { type: "auto" }),
+					disable_parallel_tool_use: true,
+				};
+			}
+
+			if (thinkingDisabled) {
+				requestBody.thinking = { type: "disabled" };
+			}
 
 			// Enable thinking for reasoning-capable Anthropic models when reasoning_effort or reasoning_max_tokens is specified
-			if (supportsReasoning && (reasoning_effort || reasoning_max_tokens)) {
+			if (supportsReasoning && (thinkingEffort || reasoning_max_tokens)) {
 				if (providerMappingForOptions?.reasoningMode === "adaptive") {
 					// Opus 4.7+ uses adaptive thinking: `thinking: { type: "adaptive" }` with
 					// `output_config.effort` controlling depth. `budget_tokens` is rejected.
@@ -3683,7 +4292,7 @@ export async function prepareRequestBody(
 					// thinking text — their default flipped to "omitted" (empty thinking,
 					// signature only), unlike Opus 4.6 which defaults to "summarized".
 					requestBody.thinking = { type: "adaptive", display: "summarized" };
-					if (effort === undefined && reasoning_effort) {
+					if (effort === undefined && thinkingEffort) {
 						const mapEffort = (
 							e: typeof reasoning_effort,
 						): "low" | "medium" | "high" | "xhigh" | "max" => {
@@ -3704,7 +4313,7 @@ export async function prepareRequestBody(
 							}
 						};
 						requestBody.output_config ??= {};
-						requestBody.output_config.effort = mapEffort(reasoning_effort);
+						requestBody.output_config.effort = mapEffort(thinkingEffort);
 					}
 				} else {
 					requestBody.thinking = {
@@ -3768,7 +4377,9 @@ export async function prepareRequestBody(
 						...response_format.json_schema.schema,
 						additionalProperties: false,
 					} as Record<string, unknown>;
+					// Keep the effort set above: output_config holds both effort and format.
 					requestBody.output_config = {
+						...requestBody.output_config,
 						format: {
 							type: "json_schema",
 							schema,
@@ -3779,6 +4390,44 @@ export async function prepareRequestBody(
 					// as Anthropic requires a specific schema. Instead, we skip output_config
 					// and rely on system prompt instructions for JSON output.
 				}
+			}
+
+			// `tool_choice: {type: "web_search"}` forces the server tool. Budgeted
+			// thinking and models without forced tool choice reject that, so there
+			// the search stays an offer.
+			if (
+				webSearchTool?.forced &&
+				requestBody.thinking?.type !== "enabled" &&
+				(!providerMappingForOptions ||
+					mappingSupportsToolChoice(providerMappingForOptions, "required"))
+			) {
+				requestBody.tool_choice = {
+					...requestBody.tool_choice,
+					type: "tool",
+					name: "web_search",
+				};
+			}
+
+			dropCacheMarkersBeforeLongerTtl(requestBody);
+
+			// Claude hosts verified to take the binding beta; Vertex is not yet.
+			// Bedrock's Messages API arrives here as `anthropic`.
+			const claudeHost = resolvedProviderMapping?.providerId ?? usedProvider;
+			if (
+				(claudeHost === "anthropic" ||
+					claudeHost === "azure-anthropic" ||
+					claudeHost === "aws-bedrock") &&
+				thinkingAcceptsBinding(requestBody.thinking) &&
+				requestBody.messages.some(
+					(message: { content: unknown }) =>
+						Array.isArray(message.content) &&
+						message.content.some(
+							(block: { type?: unknown }) =>
+								block.type === "thinking" || block.type === "redacted_thinking",
+						),
+				)
+			) {
+				requestBody.thinking.block_binding = DROP_MISMATCHED_THINKING;
 			}
 
 			if (usedProvider === "vertex-anthropic") {
@@ -3823,11 +4472,20 @@ export async function prepareRequestBody(
 			delete requestBody.stream; // Will be added to inferenceConfig
 			delete requestBody.messages; // Will be transformed to Bedrock format
 			delete requestBody.tools; // Will be transformed to Bedrock format
-			delete requestBody.tool_choice; // Not supported in Bedrock Converse API
+			delete requestBody.tool_choice; // Converse uses toolConfig.toolChoice
+			delete requestBody.parallel_tool_calls; // No Converse equivalent
 
 			// Track cache point usage (Bedrock enforces the same per-request limit)
 			let bedrockCacheControlCount = 0;
-			const bedrockMaxCacheControlBlocks = MAX_ANTHROPIC_CACHE_CONTROL_BLOCKS;
+			// Models without prompt caching (Llama, Pixtral) 400 on any
+			// cachePoint; a priced cache rate marks the ones that have it.
+			const bedrockSupportsCachePoints =
+				providerMappingForOptions?.cachedInputPrice !== undefined ||
+				providerMappingForOptions?.cacheReadInputPrice !== undefined ||
+				providerMappingForOptions?.cacheWriteInputPrice !== undefined;
+			const bedrockMaxCacheControlBlocks = bedrockSupportsCachePoints
+				? MAX_ANTHROPIC_CACHE_CONTROL_BLOCKS
+				: 0;
 			interface BedrockCachePoint {
 				cachePoint: { type: "default"; ttl?: "5m" | "1h" };
 			}
@@ -4042,11 +4700,22 @@ export async function prepareRequestBody(
 
 				// Handle assistant messages with tool calls
 				if (msg.role === "assistant" && msg.tool_calls?.length) {
-					// Add text content if present
-					if (msg.content) {
-						bedrockMessage.content.push({
-							text: msg.content,
-						});
+					// Add text content if present. The OpenAI schema also allows an array
+					// of text parts here, which Converse takes as one text block per part.
+					if (typeof msg.content === "string") {
+						if (msg.content) {
+							bedrockMessage.content.push({
+								text: msg.content,
+							});
+						}
+					} else if (Array.isArray(msg.content)) {
+						for (const part of msg.content as any[]) {
+							if (part.type === "text" && part.text?.trim()) {
+								bedrockMessage.content.push({
+									text: part.text,
+								});
+							}
+						}
 					}
 
 					// Add tool use blocks
@@ -4329,88 +4998,50 @@ export async function prepareRequestBody(
 				requestBody.inferenceConfig = inferenceConfig;
 			}
 
+			// `none` explicitly disables Claude's thinking, mirroring the Anthropic
+			// branch; it never enables thinking.
+			const bedrockThinkingEffort =
+				reasoning_effort === "none" ? undefined : reasoning_effort;
+			if (
+				usesBedrockClaudeConverse &&
+				claudeCanDisableThinking &&
+				supportsReasoning &&
+				reasoning_effort === "none" &&
+				reasoning_max_tokens === undefined
+			) {
+				requestBody.additionalModelRequestFields ??= {};
+				requestBody.additionalModelRequestFields.thinking = {
+					type: "disabled",
+				};
+			}
+
 			// Enable thinking for Bedrock Anthropic models when reasoning is supported
 			if (
 				supportsReasoning &&
-				(effort || reasoning_effort || reasoning_max_tokens)
+				(effort || bedrockThinkingEffort || reasoning_max_tokens)
 			) {
-				if (providerMappingForOptions?.reasoningMode === "adaptive") {
-					// Opus 4.7+ uses adaptive thinking: `thinking: { type: "adaptive" }` with
-					// `output_config.effort` controlling depth. `budget_tokens` is rejected.
-					requestBody.additionalModelRequestFields ??= {};
-					// `display: "summarized"` is required on Opus 4.7/4.8 to receive
-					// readable thinking text — their default flipped to "omitted"
-					// (empty thinking, signature only), unlike Opus 4.6.
-					requestBody.additionalModelRequestFields.thinking = {
-						type: "adaptive",
-						display: "summarized",
-					};
-					const mapEffort = (
-						e: typeof reasoning_effort,
-					): "low" | "medium" | "high" | "xhigh" | "max" => {
-						switch (e) {
-							case "minimal":
-							case "low":
-								return "low";
-							case "medium":
-								return "medium";
-							case "high":
-								return "high";
-							case "xhigh":
-								return "xhigh";
-							case "max":
-								return "max";
-							default:
-								return "high";
-						}
-					};
-					const adaptiveEffort =
-						effort ??
-						(reasoning_effort ? mapEffort(reasoning_effort) : undefined);
-					if (adaptiveEffort !== undefined) {
-						requestBody.additionalModelRequestFields.output_config = {
-							effort: adaptiveEffort,
-						};
-					}
-				} else {
-					const getThinkingBudget = (effort?: string) => {
-						if (reasoning_max_tokens !== undefined) {
-							return Math.max(Math.min(reasoning_max_tokens, 128000), 1024);
-						}
-						if (!effort) {
-							return 2000;
-						}
-						switch (effort) {
-							case "low":
-								return 1024;
-							case "high":
-								return 4000;
-							case "xhigh":
-								return 16000;
-							case "max":
-								return 32000;
-							default:
-								return 2000;
-						}
-					};
-					const thinkingBudget = getThinkingBudget(reasoning_effort);
-					requestBody.additionalModelRequestFields ??= {};
-					requestBody.additionalModelRequestFields.thinking = {
-						type: "enabled",
-						budget_tokens: thinkingBudget,
-					};
-					// Ensure maxTokens leaves room for the thinking budget plus a
-					// minimum response.
-					const reasoningFloor = thinkingBudget + 1000;
-					inferenceConfig.maxTokens ??= reasoningFloor;
-					if (inferenceConfig.maxTokens < reasoningFloor) {
-						inferenceConfig.maxTokens = reasoningFloor;
-					}
+				// Claude models on Converse all use budget thinking; adaptive ones are
+				// on the Messages API.
+				const thinkingBudget = claudeThinkingBudget(
+					bedrockThinkingEffort,
+					reasoning_max_tokens,
+					2000,
+				);
+				requestBody.additionalModelRequestFields ??= {};
+				requestBody.additionalModelRequestFields.thinking = {
+					type: "enabled",
+					budget_tokens: thinkingBudget,
+				};
+				// Ensure maxTokens leaves room for the thinking budget plus a
+				// minimum response.
+				const reasoningFloor = thinkingBudget + 1000;
+				inferenceConfig.maxTokens ??= reasoningFloor;
+				if (inferenceConfig.maxTokens < reasoningFloor) {
+					inferenceConfig.maxTokens = reasoningFloor;
 				}
 				// Anthropic requires temperature to be exactly 1 when thinking is
-				// enabled — but only for models that still accept temperature. Opus
-				// 4.8 deprecated temperature/top_p and returns a 400 for any value,
-				// so honor the mapping's supportedParameters and omit it there.
+				// enabled — but only for models that still accept temperature, so
+				// honor the mapping's supportedParameters.
 				const bedrockSupportedParams =
 					providerMappingForOptions?.supportedParameters;
 				if (
@@ -4428,6 +5059,28 @@ export async function prepareRequestBody(
 				}
 				if (Object.keys(inferenceConfig).length > 0) {
 					requestBody.inferenceConfig = inferenceConfig;
+				}
+			}
+
+			// Converse takes Claude's forced tool choice as `toolConfig.toolChoice`.
+			// Budget thinking rejects it ("Thinking may not be enabled when
+			// tool_choice forces tool use"), so those requests stay on auto, as
+			// before. Converse has no `none`.
+			if (
+				usesBedrockClaudeConverse &&
+				requestBody.toolConfig &&
+				tools?.some(isFunctionTool) &&
+				requestBody.additionalModelRequestFields?.thinking?.type !== "enabled"
+			) {
+				if (resolvedToolChoice === "required") {
+					requestBody.toolConfig.toolChoice = { any: {} };
+				} else if (
+					typeof resolvedToolChoice === "object" &&
+					resolvedToolChoice.type === "function"
+				) {
+					requestBody.toolConfig.toolChoice = {
+						tool: { name: resolvedToolChoice.function.name },
+					};
 				}
 			}
 
@@ -4452,15 +5105,47 @@ export async function prepareRequestBody(
 				requestBody.additionalModelResponseFieldPaths = ["/output_format"];
 			}
 
+			if (
+				usesBedrockClaudeConverse &&
+				stream &&
+				eagerToolInputStreaming &&
+				requestBody.toolConfig
+			) {
+				requestBody.additionalModelRequestFields ??= {};
+				requestBody.additionalModelRequestFields.anthropic_beta = [
+					...(requestBody.additionalModelRequestFields.anthropic_beta ?? []),
+					"fine-grained-tool-streaming-2025-05-14",
+				];
+			}
+
+			if (
+				usesBedrockClaudeConverse &&
+				thinkingAcceptsBinding(
+					requestBody.additionalModelRequestFields?.thinking,
+				) &&
+				bedrockMessages.some((message) =>
+					message.content.some(
+						(block: { reasoningContent?: unknown }) => block.reasoningContent,
+					),
+				)
+			) {
+				requestBody.additionalModelRequestFields.thinking.block_binding =
+					DROP_MISMATCHED_THINKING;
+				requestBody.additionalModelRequestFields.anthropic_beta = [
+					...(requestBody.additionalModelRequestFields.anthropic_beta ?? []),
+					THINKING_BINDING_BETA,
+				];
+			}
+
 			break;
 		}
 		case "google-ai-studio":
-		case "glacier":
 		case "google-vertex":
 		case "quartz": {
 			delete requestBody.model; // Not used in body
 			delete requestBody.stream; // Stream is handled via URL parameter
 			delete requestBody.messages; // Not used in body for Google providers
+			delete requestBody.parallel_tool_calls; // No Gemini equivalent
 			// Map OpenAI tool_choice to Google's toolConfig format
 			if (
 				resolvedToolChoice &&
@@ -4701,22 +5386,7 @@ export async function prepareRequestBody(
 				requestBody.response_format = response_format;
 			}
 
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				requestBody.max_tokens = max_tokens;
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			applySamplingParams(requestBody);
 
 			// Together AI is OpenAI-compatible on `reasoning_effort`, so graded
 			// tiers are forwarded verbatim (unsupported ones surface the provider's
@@ -4737,11 +5407,7 @@ export async function prepareRequestBody(
 				} else if (
 					providerMappingForOptions?.reasoningEfforts?.includes("none")
 				) {
-					if (providerMappingForOptions.requiresDisableThinkingParam) {
-						requestBody.thinking = { type: "disabled" };
-					} else {
-						requestBody.reasoning_effort = "none";
-					}
+					requestBody.reasoning_effort = "none";
 				}
 			}
 			break;
@@ -4785,22 +5451,7 @@ export async function prepareRequestBody(
 					},
 				}));
 			}
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				requestBody.max_tokens = max_tokens;
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			applySamplingParams(requestBody);
 			if (reasoning_effort !== undefined) {
 				requestBody.reasoning_effort = reasoning_effort;
 			}
@@ -4922,38 +5573,24 @@ export async function prepareRequestBody(
 				}
 			}
 
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				requestBody.max_tokens = max_tokens;
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			applySamplingParams(requestBody);
 			break;
 		}
 		case "xiaomi": {
-			// Xiaomi expects tool message content as a plain string — flatten
-			// array content blocks to text, dropping image blocks.
-			requestBody.messages = requestBody.messages.map((m: BaseMessage) =>
-				m.role === "tool" && Array.isArray(m.content)
-					? {
-							...m,
-							content: m.content
-								.filter(isTextContent)
-								.map((c) => c.text)
-								.filter(Boolean)
-								.join("\n"),
-						}
-					: m,
+			// Xiaomi expects tool message content as a plain string, so images move
+			// to the user turn first and the remaining text parts are flattened.
+			requestBody.messages = liftToolResultImages(requestBody.messages).map(
+				(m: BaseMessage) =>
+					m.role === "tool" && Array.isArray(m.content)
+						? {
+								...m,
+								content: m.content
+									.filter(isTextContent)
+									.map((c) => c.text)
+									.filter(Boolean)
+									.join("\n"),
+							}
+						: m,
 			);
 
 			if (stream) {
@@ -4965,41 +5602,15 @@ export async function prepareRequestBody(
 				requestBody.response_format = response_format;
 			}
 
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				requestBody.max_tokens = max_tokens;
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			applySamplingParams(requestBody);
 			// Xiaomi natively accepts `reasoning_effort` low/medium/high (verified
 			// live: high consistently thinks longer than low) but rejects every
 			// other tier with a 400, and thinking models think by default. Forward
 			// the native tiers verbatim (unsupported ones surface the provider's
 			// 4xx per the no-downgrade rule) and translate `none` to the documented
 			// binary disable (`thinking: { type: "disabled" }`, verified to zero
-			// out reasoning tokens). Mappings that can turn thinking off declare
-			// `none` in `reasoningEfforts`; elsewhere `none` sends nothing and the
-			// provider default is kept.
-			if (reasoning_effort === "none") {
-				const canDisableThinking =
-					providerMappingForOptions?.reasoningEfforts?.includes("none") ??
-					false;
-				if (supportsReasoning && canDisableThinking) {
-					requestBody.thinking = { type: "disabled" };
-				}
-			} else if (reasoning_effort !== undefined) {
-				requestBody.reasoning_effort = reasoning_effort;
-			}
+			// out reasoning tokens).
+			applyBinaryThinkingDisable(requestBody);
 			break;
 		}
 
@@ -5013,84 +5624,12 @@ export async function prepareRequestBody(
 				requestBody.response_format = response_format;
 			}
 
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				requestBody.max_tokens = max_tokens;
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			applySamplingParams(requestBody);
 
 			// DeepSeek V4 models think by default. Translate reasoning_effort "none"
 			// to the documented binary disable (thinking: { type: "disabled" },
-			// verified to zero out reasoning tokens). Mappings that can turn thinking
-			// off declare none in reasoningEfforts; elsewhere none sends
-			// nothing and the provider default is kept.
-			if (reasoning_effort === "none") {
-				const canDisableThinking =
-					providerMappingForOptions?.reasoningEfforts?.includes("none") ??
-					false;
-				if (supportsReasoning && canDisableThinking) {
-					requestBody.thinking = { type: "disabled" };
-				}
-			} else if (reasoning_effort !== undefined) {
-				requestBody.reasoning_effort = reasoning_effort;
-			}
-			break;
-		}
-
-		case "gonka24": {
-			if (stream) {
-				requestBody.stream_options = {
-					include_usage: true,
-				};
-			}
-			if (response_format) {
-				requestBody.response_format = response_format;
-			}
-
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				requestBody.max_tokens = max_tokens;
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
-
-			// Gonka24 keeps thinking off by default, and only the binary `thinking`
-			// switch turns it on — `reasoning_effort` alone never does, and the
-			// chat-template flag is ignored. So the effort decides the switch:
-			// "none" disables, any other tier enables. The effort is forwarded
-			// alongside it because the deployment validates it against its enum and
-			// grades the tiers by intent; today they measure the same (low/medium/
-			// high differ by ~6% in reasoning length over 40 samples each, well
-			// inside noise), but forwarding means real grading works the moment the
-			// provider implements it, with no gateway change.
-			if (supportsReasoning && reasoning_effort !== undefined) {
-				requestBody.thinking =
-					reasoning_effort === "none"
-						? { type: "disabled" }
-						: { type: "enabled" };
-				requestBody.reasoning_effort = reasoning_effort;
-			}
+			// verified to zero out reasoning tokens).
+			applyBinaryThinkingDisable(requestBody);
 			break;
 		}
 
@@ -5112,12 +5651,7 @@ export async function prepareRequestBody(
 				requestBody.service_tier = supportedServiceTier;
 			}
 
-			// SCX resells Alibaba's Qwen models and passes DashScope's search
-			// parameters straight through, so its Qwen mappings take the same shape
-			// as the `alibaba` case above.
-			if (usedProvider === "scx-ai-gp" && webSearchTool?.forced) {
-				applyDashScopeWebSearch(requestBody);
-			}
+			applyDeclaredWebSearch(requestBody);
 
 			// Vertex's OpenAI-compatible chat completions endpoint requires the
 			// model field to be partner-prefixed, e.g. "xai/grok-4.20-reasoning".
@@ -5131,27 +5665,12 @@ export async function prepareRequestBody(
 				requestBody.model = `${modelDef.family}/${usedExternalId}`;
 			}
 
-			// Add optional parameters if they are provided
-			if (temperature !== undefined) {
-				requestBody.temperature = temperature;
-			}
-			if (max_tokens !== undefined) {
-				// GPT-5 models use max_completion_tokens instead of max_tokens
-				if (usedInternalModel.startsWith("gpt-5")) {
-					requestBody.max_completion_tokens = max_tokens;
-				} else {
-					requestBody.max_tokens = max_tokens;
-				}
-			}
-			if (top_p !== undefined) {
-				requestBody.top_p = top_p;
-			}
-			if (frequency_penalty !== undefined) {
-				requestBody.frequency_penalty = frequency_penalty;
-			}
-			if (presence_penalty !== undefined) {
-				requestBody.presence_penalty = presence_penalty;
-			}
+			// GPT-5 models use max_completion_tokens instead of max_tokens
+			applySamplingParams(requestBody, {
+				maxTokensField: usedInternalModel.startsWith("gpt-5")
+					? "max_completion_tokens"
+					: "max_tokens",
+			});
 			if (reasoning_effort !== undefined) {
 				// Check if the model supports reasoning_effort parameter
 				const supported = providerMappingForOptions?.supportedParameters;
@@ -5160,25 +5679,31 @@ export async function prepareRequestBody(
 					supported.length === 0 ||
 					supported.includes("reasoning_effort")
 				) {
-					if (usedProvider === "embercloud") {
-						// embercloud's documented request body uses a nested
-						// `reasoning` object (`reasoning.enabled` +
-						// `reasoning.effort`) instead of the flat OpenAI-style
-						// `reasoning_effort` field, which it silently ignores
-						// (https://embercloud.ai/docs/request-body). "none"
-						// maps to enabled: false; any other tier enables
-						// reasoning at the requested effort.
-						requestBody.reasoning =
-							reasoning_effort === "none"
-								? { enabled: false }
-								: { enabled: true, effort: reasoning_effort };
-					} else {
-						requestBody.reasoning_effort = reasoning_effort;
-					}
+					requestBody.reasoning_effort = reasoning_effort;
 				}
 			}
 			break;
 		}
+	}
+
+	if (
+		supportsReasoning &&
+		reasoning_effort === "none" &&
+		providerMappingForOptions?.requiresDisableThinkingParam &&
+		providerMappingForOptions.reasoningEfforts?.includes("none")
+	) {
+		delete requestBody.reasoning_effort;
+		requestBody.thinking = { type: "disabled" };
+	}
+
+	// A declared format replaces the provider's own search translation on every
+	// branch that builds an OpenAI-compatible chat body. Native APIs (Anthropic,
+	// Bedrock, Gemini, Responses) keep theirs: the format names a chat shape.
+	if (
+		!declaredWebSearchApplied &&
+		OPENAI_CHAT_BODY_PROVIDERS.has(usedProvider)
+	) {
+		applyDeclaredWebSearch(requestBody);
 	}
 
 	// BytePlus only caches a prompt prefix when the request opts in; without the
@@ -5216,6 +5741,12 @@ export async function prepareRequestBody(
 		}
 	}
 
+	// Only a Chat Completions body still has `tool` messages here; the native
+	// formats (Anthropic, Bedrock, Gemini, Responses) carry the images themselves.
+	if (Array.isArray(requestBody.messages)) {
+		requestBody.messages = liftToolResultImages(requestBody.messages);
+	}
+
 	return requestBody;
 }
 /**
@@ -5246,4 +5777,11 @@ function foldSingleMemberAllOf(schema: any): any {
 		return { ...member, ...result };
 	}
 	return result;
+}
+export interface SvgImageOptions {
+	model: string;
+	reasoning?: {
+		effort?:
+			"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+	} | null;
 }

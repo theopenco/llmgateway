@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	apiKey,
+	contentFilterHourlyApiKeyStats,
 	contentFilterHourlyLatencyStats,
 	contentFilterHourlyModelStats,
 	contentFilterHourlyStats,
@@ -128,12 +129,33 @@ async function verdictRows(table: "org" | "model") {
 		);
 }
 
+async function apiKeyStatsRows() {
+	return (await db.select().from(contentFilterHourlyApiKeyStats))
+		.map((row) => ({
+			projectId: row.projectId,
+			apiKeyId: row.apiKeyId,
+			category: row.category,
+			classifier: row.classifier,
+			role: row.role,
+			sampledCount: row.sampledCount,
+			violationCount: row.violationCount,
+			blockedCount: row.blockedCount,
+		}))
+		.sort(
+			(a, b) =>
+				a.apiKeyId.localeCompare(b.apiKeyId) ||
+				a.classifier.localeCompare(b.classifier) ||
+				a.category.localeCompare(b.category),
+		);
+}
+
 const NO_DURATION = { durationSumMs: 0, durationCount: 0, durationMaxMs: null };
 
 describe("content filter stats aggregator", () => {
 	beforeEach(async () => {
 		vi.setSystemTime(new Date("2026-08-08T00:00:00Z"));
 		await db.delete(contentFilterHourlyLatencyStats);
+		await db.delete(contentFilterHourlyApiKeyStats);
 		await db.delete(contentFilterHourlyModelStats);
 		await db.delete(contentFilterHourlyStats);
 		await db.delete(log);
@@ -194,6 +216,16 @@ describe("content filter stats aggregator", () => {
 			logRow({
 				gatewayContentFilterEvaluation: evaluation({ moderationFailed: true }),
 			}),
+			// A partial failure that still flagged a violation is sampled, so the
+			// rate cannot exceed 100%.
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({
+					violation: true,
+					action: "blocked",
+					matchedCategories: ["violence"],
+					moderationFailed: true,
+				}),
+			}),
 			// Not sampled: must not count at all.
 			logRow(),
 			// Outside the hour: ignored.
@@ -206,15 +238,16 @@ describe("content filter stats aggregator", () => {
 		expect(await calculateContentFilterStatsForHour(HOUR)).toEqual({
 			rows: 3,
 			modelRows: 3,
+			apiKeyRows: 3,
 		});
 		expect(await statsRows()).toEqual([
 			{
 				organizationId: "cf-org",
 				projectId: "cf-proj",
 				category: "all",
-				sampledCount: 3,
-				violationCount: 2,
-				blockedCount: 1,
+				sampledCount: 4,
+				violationCount: 3,
+				blockedCount: 2,
 			},
 			{
 				organizationId: "cf-org",
@@ -229,7 +262,7 @@ describe("content filter stats aggregator", () => {
 				projectId: "cf-proj",
 				category: "violence",
 				sampledCount: 0,
-				violationCount: 2,
+				violationCount: 3,
 				blockedCount: 0,
 			},
 		]);
@@ -286,6 +319,134 @@ describe("content filter stats aggregator", () => {
 				usedModel: "openai/gpt-5.6-sol",
 				usedProvider: "openai",
 				category: "violence",
+				sampledCount: 0,
+				violationCount: 1,
+				blockedCount: 0,
+			},
+		]);
+	});
+
+	it("breaks the rollup down by the API key that sent the request", async () => {
+		await db.insert(log).values([
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({
+					violation: true,
+					action: "blocked",
+					matchedCategories: ["violence", "hate"],
+				}),
+			}),
+			logRow({ gatewayContentFilterEvaluation: evaluation() }),
+			// Failed moderation: not sampled for its key either.
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({ moderationFailed: true }),
+			}),
+			logRow({
+				projectId: "cf-proj-2",
+				apiKeyId: "cf-key-2",
+				gatewayContentFilterEvaluation: evaluation({
+					violation: true,
+					action: "logged",
+					matchedCategories: ["hate"],
+				}),
+			}),
+			// A key whose request was never moderated gets no rows.
+			logRow({ apiKeyId: "cf-key-3" }),
+		]);
+
+		await calculateContentFilterStatsForHour(HOUR);
+		const deciding = { classifier: "openai", role: "deciding" } as const;
+		expect(await apiKeyStatsRows()).toEqual([
+			{
+				projectId: "cf-proj",
+				apiKeyId: "cf-key",
+				category: "all",
+				...deciding,
+				sampledCount: 2,
+				violationCount: 1,
+				blockedCount: 1,
+			},
+			{
+				projectId: "cf-proj",
+				apiKeyId: "cf-key",
+				category: "hate",
+				...deciding,
+				sampledCount: 0,
+				violationCount: 1,
+				blockedCount: 0,
+			},
+			{
+				projectId: "cf-proj",
+				apiKeyId: "cf-key",
+				category: "violence",
+				...deciding,
+				sampledCount: 0,
+				violationCount: 1,
+				blockedCount: 0,
+			},
+			{
+				projectId: "cf-proj-2",
+				apiKeyId: "cf-key-2",
+				category: "all",
+				...deciding,
+				sampledCount: 1,
+				violationCount: 1,
+				blockedCount: 0,
+			},
+			{
+				projectId: "cf-proj-2",
+				apiKeyId: "cf-key-2",
+				category: "hate",
+				...deciding,
+				sampledCount: 0,
+				violationCount: 1,
+				blockedCount: 0,
+			},
+		]);
+	});
+
+	it("counts a retried request once per API key, across models", async () => {
+		const retried = evaluation({
+			violation: true,
+			action: "logged",
+			matchedCategories: ["violence"],
+			classifier: "internal",
+		});
+		await db.insert(log).values([
+			logRow({
+				requestId: "cf-req-retried",
+				hasError: true,
+				gatewayContentFilterEvaluation: retried,
+			}),
+			logRow({
+				requestId: "cf-req-retried",
+				usedModel: "anthropic/claude-sonnet-5",
+				usedProvider: "anthropic",
+				gatewayContentFilterEvaluation: retried,
+			}),
+		]);
+
+		expect(await calculateContentFilterStatsForHour(HOUR)).toEqual({
+			rows: 2,
+			modelRows: 4,
+			apiKeyRows: 2,
+		});
+		expect(await apiKeyStatsRows()).toEqual([
+			{
+				projectId: "cf-proj",
+				apiKeyId: "cf-key",
+				category: "all",
+				classifier: "internal",
+				role: "deciding",
+				sampledCount: 1,
+				violationCount: 1,
+				blockedCount: 0,
+			},
+			{
+				projectId: "cf-proj",
+				apiKeyId: "cf-key",
+				category: "violence",
+				classifier: "internal",
+				role: "deciding",
 				sampledCount: 0,
 				violationCount: 1,
 				blockedCount: 0,
@@ -479,6 +640,91 @@ describe("content filter stats aggregator", () => {
 		]);
 	});
 
+	it("keys verdict rows by the internal classifier's scope", async () => {
+		const violation = {
+			violation: true,
+			matchedCategories: ["violence"],
+		};
+		await db.insert(log).values([
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({
+					classifier: "internal",
+					internalScope: "full",
+					...violation,
+				}),
+			}),
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({
+					classifier: "internal",
+					internalScope: "latest_turn",
+				}),
+			}),
+			// Predates the scope field: the whole conversation was read.
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({
+					classifier: "internal",
+					...violation,
+				}),
+			}),
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({ classifier: "openai" }),
+			}),
+		]);
+
+		await calculateContentFilterStatsForHour(HOUR);
+
+		const scoped = async (
+			table:
+				typeof contentFilterHourlyStats | typeof contentFilterHourlyModelStats,
+		) =>
+			(await db.select().from(table))
+				.map((row) => ({
+					classifier: row.classifier,
+					internalScope: row.internalScope,
+					category: row.category,
+					sampledCount: row.sampledCount,
+					violationCount: row.violationCount,
+				}))
+				.sort(
+					(a, b) =>
+						a.classifier.localeCompare(b.classifier) ||
+						a.internalScope.localeCompare(b.internalScope) ||
+						a.category.localeCompare(b.category),
+				);
+		const expected = [
+			{
+				classifier: "internal",
+				internalScope: "full",
+				category: "all",
+				sampledCount: 2,
+				violationCount: 2,
+			},
+			{
+				classifier: "internal",
+				internalScope: "full",
+				category: "violence",
+				sampledCount: 0,
+				violationCount: 2,
+			},
+			{
+				classifier: "internal",
+				internalScope: "latest_turn",
+				category: "all",
+				sampledCount: 1,
+				violationCount: 0,
+			},
+			{
+				classifier: "openai",
+				internalScope: "",
+				category: "all",
+				sampledCount: 1,
+				violationCount: 0,
+			},
+		];
+		expect(await scoped(contentFilterHourlyStats)).toEqual(expected);
+		expect(await scoped(contentFilterHourlyModelStats)).toEqual(expected);
+	});
+
 	it("ignores a legacy shadow verdict on older logs", async () => {
 		await db.insert(log).values(
 			logRow({
@@ -513,6 +759,136 @@ describe("content filter stats aggregator", () => {
 				durationCount: 1,
 				durationMaxMs: 100,
 			},
+		]);
+	});
+
+	it("counts each shadow classifier's verdict under its own classifier, once per request", async () => {
+		const shadowed = evaluation({
+			classifier: "openai",
+			violation: true,
+			action: "blocked",
+			enforced: true,
+			matchedCategories: ["violence"],
+			durationMs: 100,
+			shadows: [
+				{
+					classifier: "internal",
+					violation: true,
+					flagged: true,
+					matchedCategories: ["blocked"],
+					categoryScores: { blocked: 1 },
+					moderationFailed: false,
+					durationMs: 30,
+					classifierDurationMs: 20,
+					classifierRequests: 1,
+					internalScope: "latest_turn",
+				},
+				{
+					classifier: "jev",
+					violation: false,
+					flagged: false,
+					matchedCategories: [],
+					categoryScores: {},
+					moderationFailed: true,
+					durationMs: 40,
+				},
+			],
+		});
+		await db.insert(log).values([
+			logRow({
+				requestId: "cf-req-shadowed",
+				hasError: true,
+				gatewayContentFilterEvaluation: shadowed,
+			}),
+			logRow({
+				requestId: "cf-req-shadowed",
+				gatewayContentFilterEvaluation: shadowed,
+			}),
+		]);
+
+		await calculateContentFilterStatsForHour(HOUR);
+		expect(await verdictRows("org")).toEqual([
+			{
+				usedModel: null,
+				category: "all",
+				classifier: "openai",
+				role: "deciding",
+				sampledCount: 1,
+				violationCount: 1,
+				blockedCount: 1,
+				durationSumMs: 100,
+				durationCount: 1,
+				durationMaxMs: 100,
+			},
+			{
+				usedModel: null,
+				category: "violence",
+				classifier: "openai",
+				role: "deciding",
+				sampledCount: 0,
+				violationCount: 1,
+				blockedCount: 0,
+				...NO_DURATION,
+			},
+			{
+				usedModel: null,
+				category: "all",
+				classifier: "internal",
+				role: "shadow",
+				sampledCount: 1,
+				violationCount: 1,
+				blockedCount: 0,
+				durationSumMs: 30,
+				durationCount: 1,
+				durationMaxMs: 30,
+			},
+			{
+				usedModel: null,
+				category: "blocked",
+				classifier: "internal",
+				role: "shadow",
+				sampledCount: 0,
+				violationCount: 1,
+				blockedCount: 0,
+				...NO_DURATION,
+			},
+			{
+				usedModel: null,
+				category: "all",
+				classifier: "jev",
+				role: "shadow",
+				sampledCount: 0,
+				violationCount: 0,
+				blockedCount: 0,
+				durationSumMs: 40,
+				durationCount: 1,
+				durationMaxMs: 40,
+			},
+		]);
+		const scopes = (await db.select().from(contentFilterHourlyStats))
+			.filter((row) => row.category === "all")
+			.map((row) => [row.classifier, row.internalScope])
+			.sort();
+		expect(scopes).toEqual([
+			["internal", "latest_turn"],
+			["jev", ""],
+			["openai", ""],
+		]);
+		const latency = await db.select().from(contentFilterHourlyLatencyStats);
+		expect(latency).toEqual([
+			expect.objectContaining({
+				classifier: "internal",
+				internalScope: "latest_turn",
+				checkCount: 1,
+				classifierDurationSumMs: 20,
+			}),
+		]);
+		expect(
+			(await apiKeyStatsRows()).filter((row) => row.category === "all"),
+		).toEqual([
+			expect.objectContaining({ classifier: "internal", role: "shadow" }),
+			expect.objectContaining({ classifier: "jev", role: "shadow" }),
+			expect.objectContaining({ classifier: "openai", role: "deciding" }),
 		]);
 	});
 
@@ -611,6 +987,46 @@ describe("content filter stats aggregator", () => {
 		]);
 	});
 
+	it("sums one API key's internal scopes into a single row per category", async () => {
+		await db.insert(log).values(
+			(["full", "latest_turn"] as const).map((internalScope) =>
+				logRow({
+					gatewayContentFilterEvaluation: evaluation({
+						classifier: "internal",
+						internalScope,
+						violation: true,
+						action: "logged",
+						matchedCategories: ["violence"],
+					}),
+				}),
+			),
+		);
+
+		await calculateContentFilterStatsForHour(HOUR);
+		expect(await apiKeyStatsRows()).toEqual([
+			{
+				projectId: "cf-proj",
+				apiKeyId: "cf-key",
+				category: "all",
+				classifier: "internal",
+				role: "deciding",
+				sampledCount: 2,
+				violationCount: 2,
+				blockedCount: 0,
+			},
+			{
+				projectId: "cf-proj",
+				apiKeyId: "cf-key",
+				category: "violence",
+				classifier: "internal",
+				role: "deciding",
+				sampledCount: 0,
+				violationCount: 2,
+				blockedCount: 0,
+			},
+		]);
+	});
+
 	it("is idempotent across reruns", async () => {
 		await db.insert(log).values([
 			logRow({
@@ -626,6 +1042,7 @@ describe("content filter stats aggregator", () => {
 		await calculateContentFilterStatsForHour(HOUR);
 
 		expect(await modelStatsRows()).toHaveLength(2);
+		expect(await apiKeyStatsRows()).toHaveLength(2);
 		expect(await statsRows()).toEqual([
 			{
 				organizationId: "cf-org",
@@ -651,6 +1068,7 @@ describe("content filter stats aggregator", () => {
 		expect(await calculateContentFilterStatsForHour(HOUR)).toEqual({
 			rows: 0,
 			modelRows: 0,
+			apiKeyRows: 0,
 		});
 	});
 });

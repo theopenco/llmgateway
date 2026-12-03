@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
+import { resetLocalPublicResponseCache } from "@/lib/public-response-cache.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, tables } from "@llmgateway/db";
 
 const ORG_ID = "test-org-ratings";
 const PROJECT_ID = "test-project-ratings";
+const API_KEY_ID = "test-api-key-ratings";
 const MODEL_ID = "gpt-4o";
 
 async function seedOrgAndProject() {
@@ -26,10 +29,23 @@ async function seedOrgAndProject() {
 		name: "Test Project",
 		organizationId: ORG_ID,
 	});
+	await db.insert(tables.apiKey).values({
+		id: API_KEY_ID,
+		tokenHash: "test-ratings-token-hash",
+		tokenMasked: "llmgtwy_****",
+		description: "Ratings key",
+		projectId: PROJECT_ID,
+		createdBy: "test-user-id",
+	});
 }
 
-async function seedModelUsage(requestCount: number, usedModel = MODEL_ID) {
-	await db.insert(tables.projectHourlyModelStats).values({
+async function seedModelUsage(
+	requestCount: number,
+	usedModel = MODEL_ID,
+	apiKeyId = API_KEY_ID,
+) {
+	await db.insert(tables.apiKeyHourlyModelStats).values({
+		apiKeyId,
 		projectId: PROJECT_ID,
 		hourTimestamp: new Date("2026-06-01T00:00:00Z"),
 		usedModel,
@@ -42,6 +58,8 @@ describe("model-ratings", () => {
 	let token: string;
 
 	beforeEach(async () => {
+		await redisClient.flushdb();
+		resetLocalPublicResponseCache();
 		token = await createTestUser();
 		await seedOrgAndProject();
 	});
@@ -112,6 +130,37 @@ describe("model-ratings", () => {
 		expect(rows).toHaveLength(1);
 	});
 
+	test("public ratings reflect a write immediately and stay cached otherwise", async () => {
+		await seedModelUsage(100);
+		const read = async () =>
+			await (
+				await app.request(`/public/model-ratings?modelId=${MODEL_ID}`)
+			).json();
+
+		expect((await read()).ratingCount).toBe(0);
+
+		const post = await app.request("/model-ratings", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({ modelId: MODEL_ID, rating: 5, comment: "Great." }),
+		});
+		expect(post.status).toBe(200);
+		expect((await read()).ratingCount).toBe(1);
+
+		// A write that bypasses the API is not visible until the entry refreshes.
+		await db.delete(tables.modelRating);
+		expect((await read()).ratingCount).toBe(1);
+
+		const unknown = await app.request(
+			"/public/model-ratings?modelId=not-a-catalogue-model",
+		);
+		expect(await unknown.json()).toEqual({
+			ratingCount: 0,
+			averageRating: null,
+			reviews: [],
+		});
+	});
+
 	test("POST / counts usage across the provider/model log format", async () => {
 		await seedModelUsage(150, "openai/gpt-4o");
 
@@ -121,6 +170,36 @@ describe("model-ratings", () => {
 			body: JSON.stringify({ modelId: MODEL_ID, rating: 5 }),
 		});
 		expect(res.status).toBe(200);
+	});
+
+	test("POST / ignores org usage from keys created by other members", async () => {
+		await db.insert(tables.user).values({
+			id: "test-other-ratings-user",
+			name: "Other User",
+			email: "other-ratings@example.com",
+			emailVerified: true,
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "test-other-ratings-user",
+			organizationId: ORG_ID,
+			role: "developer",
+		});
+		await db.insert(tables.apiKey).values({
+			id: "test-other-api-key-ratings",
+			tokenHash: "test-other-ratings-token-hash",
+			tokenMasked: "llmgtwy_****",
+			description: "Other key",
+			projectId: PROJECT_ID,
+			createdBy: "test-other-ratings-user",
+		});
+		await seedModelUsage(500, MODEL_ID, "test-other-api-key-ratings");
+
+		const res = await app.request("/model-ratings", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({ modelId: MODEL_ID, rating: 5 }),
+		});
+		expect(res.status).toBe(403);
 	});
 
 	test("POST / requires authentication", async () => {

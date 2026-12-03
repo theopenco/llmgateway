@@ -80,8 +80,8 @@ export function CostByModelOverTimeCard({
 	const { timeZone: displayTimeZone } = useDisplayTimeZone();
 
 	const series = useMemo(
-		() => buildModelTimeseries(activity, modelView),
-		[activity, modelView],
+		() => buildModelTimeseries(activity, modelView, 10, activeMetric),
+		[activity, modelView, activeMetric],
 	);
 
 	const bucket = useMemo<"hour" | "day">(() => {
@@ -213,16 +213,14 @@ export function CostByModelOverTimeCard({
 								/>
 								<ChartTooltip
 									content={(props) => {
-										const sortedPayload = [...(props.payload ?? [])]
-											.filter((item) => Number(item.value ?? 0) > 0)
-											.sort(
-												(a, b) => Number(b.value ?? 0) - Number(a.value ?? 0),
-											);
+										const visiblePayload = [...(props.payload ?? [])].filter(
+											(item) => Number(item.value ?? 0) > 0,
+										);
 										return (
 											<ChartTooltipContent
 												active={props.active}
 												label={props.label}
-												payload={sortedPayload}
+												payload={visiblePayload}
 												labelFormatter={(value: string) =>
 													formatBucketLabelWithZone(
 														value,

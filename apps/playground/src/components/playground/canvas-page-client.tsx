@@ -2,6 +2,7 @@
 
 import { compileSpecStream } from "@json-render/core";
 import { JSONUIProvider, Renderer } from "@json-render/react";
+import { useQuery } from "@tanstack/react-query";
 import {
 	Code,
 	Download,
@@ -38,6 +39,7 @@ import {
 import { ModelSelector } from "@/components/model-selector";
 import { AuthDialog } from "@/components/playground/auth-dialog";
 import { CanvasSidebar } from "@/components/playground/canvas-sidebar";
+import { NewProjectDialog } from "@/components/playground/new-project-dialog";
 import { Button } from "@/components/ui/button";
 import {
 	Dialog,
@@ -86,6 +88,7 @@ interface CanvasPageClientProps {
 	selectedOrganization: Organization | null;
 	projects: Project[];
 	selectedProject: Project | null;
+	projectsLoadFailed: boolean;
 	initialModelPreference?: string | null;
 }
 
@@ -107,7 +110,7 @@ function isRenderableSpec(value: unknown): value is Spec {
 	);
 }
 
-const DEFAULT_CANVAS_MODEL = "anthropic/claude-sonnet-4-20250514";
+const DEFAULT_CANVAS_MODEL = "anthropic/claude-sonnet-5-5";
 
 const EMPTY_SPEC_JSON = JSON.stringify(emptySpec, null, 2);
 const EMPTY_SPEC_COMPACT_JSON = JSON.stringify(emptySpec);
@@ -152,6 +155,63 @@ function CanvasSpecSkeleton() {
 	);
 }
 
+function CanvasSpecEditor({
+	title,
+	headerClassName,
+	parseError,
+	onApply,
+	showGenerationLoading,
+	editorValue,
+	onChange,
+	onKeyDown,
+	isGenerating,
+}: {
+	title: React.ReactNode;
+	headerClassName?: string;
+	parseError: string | null;
+	onApply: () => void;
+	showGenerationLoading: boolean;
+	editorValue: string;
+	onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => void;
+	onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+	isGenerating: boolean;
+}) {
+	return (
+		<>
+			<div
+				className={`flex items-center justify-between border-b px-4 py-2 ${headerClassName ?? ""}`}
+			>
+				{title}
+				<div className="flex items-center gap-2">
+					{parseError && (
+						<span className="max-w-[180px] truncate text-xs text-destructive">
+							{parseError}
+						</span>
+					)}
+					<Button size="sm" variant="secondary" onClick={onApply}>
+						<Play className="mr-1.5 h-3 w-3" />
+						Apply
+					</Button>
+				</div>
+			</div>
+			{showGenerationLoading ? (
+				<CanvasSpecSkeleton />
+			) : (
+				<textarea
+					value={editorValue}
+					onChange={onChange}
+					onKeyDown={onKeyDown}
+					readOnly={isGenerating}
+					spellCheck={false}
+					className={`flex-1 resize-none bg-muted/30 p-4 font-mono text-xs leading-relaxed outline-none ${
+						isGenerating ? "cursor-wait select-none" : ""
+					}`}
+				/>
+			)}
+		</>
+	);
+}
+
 function CanvasPreviewSkeleton() {
 	return (
 		<div className="mx-auto flex w-full max-w-4xl flex-col gap-5">
@@ -173,8 +233,10 @@ function CanvasPreviewSkeleton() {
 
 function CanvasEmptyState({
 	onSuggestionClick,
+	disabled,
 }: {
 	onSuggestionClick: (prompt: string) => void;
+	disabled: boolean;
 }) {
 	const [suggestions, setSuggestions] = useState<readonly string[] | null>(
 		null,
@@ -210,6 +272,7 @@ function CanvasEmptyState({
 									delay: index * 0.025,
 									ease: "easeOut",
 								}}
+								disabled={disabled}
 								onClick={() => onSuggestionClick(s)}
 								className="rounded-md border px-4 py-3 text-left text-sm hover:bg-muted/60 transition-colors"
 							>
@@ -245,6 +308,7 @@ async function getResponseErrorMessage(response: Response): Promise<string> {
 
 interface CanvasPromptInputProps {
 	isGenerating: boolean;
+	disabled: boolean;
 	onGenerate: (prompt: string) => void;
 	onStop: () => void;
 	promptRef: RefObject<HTMLTextAreaElement | null>;
@@ -252,6 +316,7 @@ interface CanvasPromptInputProps {
 
 const CanvasPromptInput = memo(function CanvasPromptInput({
 	isGenerating,
+	disabled,
 	onGenerate,
 	onStop,
 	promptRef,
@@ -267,7 +332,7 @@ const CanvasPromptInput = memo(function CanvasPromptInput({
 			<div className="mx-auto w-full max-w-3xl bg-background px-0 pb-0 pt-2 sm:px-4">
 				<PromptInput
 					onSubmit={handleSubmit}
-					aria-disabled={isGenerating}
+					aria-disabled={isGenerating || disabled}
 					className="[&_[data-slot=input-group]]:rounded-none [&_[data-slot=input-group]]:border-x-0 [&_[data-slot=input-group]]:border-b-0 sm:[&_[data-slot=input-group]]:rounded-md sm:[&_[data-slot=input-group]]:border"
 				>
 					<PromptInputBody>
@@ -276,7 +341,7 @@ const CanvasPromptInput = memo(function CanvasPromptInput({
 							value={prompt}
 							onChange={(e) => setPrompt(e.currentTarget.value)}
 							placeholder="Describe the UI you want to build..."
-							disabled={isGenerating}
+							disabled={isGenerating || disabled}
 						/>
 					</PromptInputBody>
 					<PromptInputToolbar>
@@ -286,7 +351,7 @@ const CanvasPromptInput = memo(function CanvasPromptInput({
 								<Square className="h-3.5 w-3.5" />
 							</PromptInputButton>
 						) : (
-							<PromptInputSubmit disabled={!prompt.trim()} />
+							<PromptInputSubmit disabled={disabled || !prompt.trim()} />
 						)}
 					</PromptInputToolbar>
 				</PromptInput>
@@ -301,6 +366,7 @@ export default function CanvasPageClient({
 	organizations,
 	selectedOrganization,
 	selectedProject,
+	projectsLoadFailed,
 	initialModelPreference,
 }: CanvasPageClientProps) {
 	const [selectedModel, setSelectedModel] = useState<string>(() => {
@@ -350,9 +416,21 @@ export default function CanvasPageClient({
 		},
 		[router, searchParams],
 	);
+	const [isNewProjectOpen, setIsNewProjectOpen] = useState(false);
+	const handleProjectCreated = useCallback(
+		(project: Project) => {
+			if (!selectedOrganization) {
+				return;
+			}
+			const params = new URLSearchParams(Array.from(searchParams.entries()));
+			params.set("orgId", selectedOrganization.id);
+			params.set("projectId", project.id);
+			router.push(`/canvas?${params.toString()}`);
+		},
+		[router, searchParams, selectedOrganization],
+	);
 	const isAuthenticated = !isUserLoading && !!user;
 	const showAuthDialog = !isAuthenticated && !isUserLoading && !user;
-	const ensuredProjectRef = useRef<string | null>(null);
 
 	useEffect(() => {
 		if (selectedModel) {
@@ -360,35 +438,24 @@ export default function CanvasPageClient({
 		}
 	}, [selectedModel]);
 
-	useEffect(() => {
-		if (!isAuthenticated || !selectedProject) {
-			ensuredProjectRef.current = null;
-			return;
-		}
-
-		const ensureKey = async () => {
-			if (!selectedOrganization) {
-				return;
+	const keyQuery = useQuery({
+		queryKey: ["canvas-playground-key", selectedProject?.id],
+		enabled: isAuthenticated && !!selectedOrganization && !!selectedProject,
+		staleTime: 0,
+		queryFn: async ({ signal }) => {
+			const response = await fetch("/api/ensure-playground-key", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ projectId: selectedProject?.id }),
+				signal,
+			});
+			if (!response.ok) {
+				throw new Error("Could not prepare your project for generation.");
 			}
-			const projectId = selectedProject.id;
-			if (ensuredProjectRef.current === projectId) {
-				return;
-			}
-			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-				});
-				if (response.ok && selectedProject.id === projectId) {
-					ensuredProjectRef.current = projectId;
-				}
-			} catch {
-				// ignore for now
-			}
-		};
-		void ensureKey();
-	}, [isAuthenticated, selectedOrganization, selectedProject]);
+			return true;
+		},
+	});
+	const generationReady = keyQuery.isSuccess && !keyQuery.isFetching;
 
 	const handleEditorChange = useCallback(
 		(e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -442,7 +509,7 @@ export default function CanvasPageClient({
 
 	const handleGenerate = useCallback(
 		async (prompt: string) => {
-			if (!prompt.trim() || isGenerating) {
+			if (!prompt.trim() || isGenerating || !generationReady) {
 				return;
 			}
 
@@ -543,7 +610,7 @@ export default function CanvasPageClient({
 				}
 			}
 		},
-		[applySpec, isGenerating, selectedModel],
+		[applySpec, isGenerating, selectedModel, generationReady],
 	);
 
 	const handleStop = useCallback(() => {
@@ -739,80 +806,41 @@ export default function CanvasPageClient({
 										className="flex flex-col gap-0 p-0"
 										aria-describedby={undefined}
 									>
-										<div className="flex items-center justify-between border-b px-4 py-2 pr-12">
-											<SheetTitle className="text-sm font-medium text-muted-foreground">
-												JSON Spec
-											</SheetTitle>
-											<div className="flex items-center gap-2">
-												{parseError && (
-													<span className="max-w-[180px] truncate text-xs text-destructive">
-														{parseError}
-													</span>
-												)}
-												<Button
-													size="sm"
-													variant="secondary"
-													onClick={handleApply}
-												>
-													<Play className="mr-1.5 h-3 w-3" />
-													Apply
-												</Button>
-											</div>
-										</div>
-										{showGenerationLoading ? (
-											<CanvasSpecSkeleton />
-										) : (
-											<textarea
-												value={editorValue}
-												onChange={handleEditorChange}
-												onKeyDown={handleEditorKeyDown}
-												readOnly={isGenerating}
-												spellCheck={false}
-												className={`flex-1 resize-none bg-muted/30 p-4 font-mono text-xs leading-relaxed outline-none ${
-													isGenerating ? "cursor-wait select-none" : ""
-												}`}
-											/>
-										)}
+										<CanvasSpecEditor
+											title={
+												<SheetTitle className="text-sm font-medium text-muted-foreground">
+													JSON Spec
+												</SheetTitle>
+											}
+											headerClassName="pr-12"
+											parseError={parseError}
+											onApply={handleApply}
+											showGenerationLoading={showGenerationLoading}
+											editorValue={editorValue}
+											onChange={handleEditorChange}
+											onKeyDown={handleEditorKeyDown}
+											isGenerating={isGenerating}
+										/>
 									</SheetContent>
 								</Sheet>
 							) : (
 								showEditor &&
 								!previewExpanded && (
 									<div className="flex w-[400px] flex-col border-r">
-										<div className="flex items-center justify-between border-b px-4 py-2">
-											<span className="text-sm font-medium text-muted-foreground">
-												JSON Spec
-											</span>
-											<div className="flex items-center gap-2">
-												{parseError && (
-													<span className="max-w-[180px] truncate text-xs text-destructive">
-														{parseError}
-													</span>
-												)}
-												<Button
-													size="sm"
-													variant="secondary"
-													onClick={handleApply}
-												>
-													<Play className="mr-1.5 h-3 w-3" />
-													Apply
-												</Button>
-											</div>
-										</div>
-										{showGenerationLoading ? (
-											<CanvasSpecSkeleton />
-										) : (
-											<textarea
-												value={editorValue}
-												onChange={handleEditorChange}
-												onKeyDown={handleEditorKeyDown}
-												readOnly={isGenerating}
-												spellCheck={false}
-												className={`flex-1 resize-none bg-muted/30 p-4 font-mono text-xs leading-relaxed outline-none ${
-													isGenerating ? "cursor-wait select-none" : ""
-												}`}
-											/>
-										)}
+										<CanvasSpecEditor
+											title={
+												<span className="text-sm font-medium text-muted-foreground">
+													JSON Spec
+												</span>
+											}
+											parseError={parseError}
+											onApply={handleApply}
+											showGenerationLoading={showGenerationLoading}
+											editorValue={editorValue}
+											onChange={handleEditorChange}
+											onKeyDown={handleEditorKeyDown}
+											isGenerating={isGenerating}
+										/>
 									</div>
 								)
 							)}
@@ -868,6 +896,7 @@ export default function CanvasPageClient({
 										<CanvasPreviewSkeleton />
 									) : isDefaultSpec && !isGenerating ? (
 										<CanvasEmptyState
+											disabled={!generationReady}
 											onSuggestionClick={(suggestion) => {
 												void handleGenerate(suggestion);
 											}}
@@ -883,9 +912,72 @@ export default function CanvasPageClient({
 									)}
 								</div>
 
+								{isAuthenticated && !selectedProject && (
+									<div
+										role="alert"
+										className="flex items-center justify-between gap-3 px-4 py-2 text-sm"
+									>
+										<span>
+											{projectsLoadFailed
+												? "Could not load the projects for this organization."
+												: "This organization has no project to generate with."}
+										</span>
+										{projectsLoadFailed ||
+										selectedOrganization?.kind === "chat" ? (
+											<Button
+												variant="outline"
+												size="sm"
+												onClick={() => router.refresh()}
+											>
+												Reload
+											</Button>
+										) : (
+											<div className="flex shrink-0 gap-2">
+												<Button
+													variant="outline"
+													size="sm"
+													onClick={() => setIsNewProjectOpen(true)}
+												>
+													Create project
+												</Button>
+												<Button
+													variant="ghost"
+													size="sm"
+													onClick={() => handleSelectOrganization(null)}
+												>
+													Use Chat plan
+												</Button>
+											</div>
+										)}
+									</div>
+								)}
+								{selectedOrganization?.kind !== "chat" && (
+									<NewProjectDialog
+										isOpen={isNewProjectOpen}
+										setIsOpen={setIsNewProjectOpen}
+										selectedOrganization={selectedOrganization}
+										onProjectCreated={handleProjectCreated}
+									/>
+								)}
+								{keyQuery.isError && (
+									<div
+										role="alert"
+										className="flex items-center justify-between gap-3 px-4 py-2 text-sm"
+									>
+										<span>Could not prepare your project for generation.</span>
+										<Button
+											variant="outline"
+											size="sm"
+											onClick={() => void keyQuery.refetch()}
+										>
+											Retry
+										</Button>
+									</div>
+								)}
 								{/* Prompt input */}
 								<CanvasPromptInput
 									key={promptResetKey}
+									disabled={!generationReady}
 									isGenerating={isGenerating}
 									onGenerate={(prompt) => {
 										void handleGenerate(prompt);

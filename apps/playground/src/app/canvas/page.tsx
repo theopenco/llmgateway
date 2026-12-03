@@ -1,5 +1,4 @@
 import { cookies } from "next/headers";
-import { notFound } from "next/navigation";
 
 import { LastUsedProjectTracker } from "@/components/last-used-project-tracker";
 import CanvasPageClient from "@/components/playground/canvas-page-client";
@@ -9,9 +8,8 @@ import {
 	CANVAS_MODEL_COOKIE,
 	decodeModelPreference,
 } from "@/lib/model-preferences";
-import { fetchServerData } from "@/lib/server-api";
+import { resolvePlaygroundContext } from "@/lib/resolve-playground-context";
 
-import type { Project, Organization } from "@/lib/types";
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
@@ -39,96 +37,34 @@ export default async function CanvasPage({
 		cookieStore.get(CANVAS_MODEL_COOKIE)?.value,
 	);
 
-	const [models, providers, initialOrganizationsData, orgIdProjectsData] =
-		await Promise.all([
-			fetchModels(),
-			fetchProviders(),
-			// Ensure the dedicated Chat org exists, then list it so it can back the
-			// default billing context for the playground.
-			fetchServerData("GET", "/playground/chat-org").then(() =>
-				fetchServerData("GET", "/orgs", {
-					params: { query: { includeChat: "true" } },
-				}),
-			),
-			orgId
-				? fetchServerData("GET", "/orgs/{id}/projects", {
-						params: {
-							path: {
-								id: orgId,
-							},
-						},
-					})
-				: null,
-		]);
-
-	let initialProjectsData = (orgIdProjectsData ?? null) as {
-		projects: Project[];
-	} | null;
-
-	const allOrganizations = (
-		initialOrganizationsData &&
-		typeof initialOrganizationsData === "object" &&
-		"organizations" in initialOrganizationsData
-			? (initialOrganizationsData as { organizations: Organization[] })
-					.organizations
-			: []
-	) as Organization[];
-	// The Chat org backs the default billing context and must not appear in the
-	// dashboard org switcher.
-	const chatOrg = allOrganizations.find((o) => o.kind === "chat") ?? null;
-	const organizations = allOrganizations.filter((o) => o.kind === "default");
-	const selectedOrganization =
-		(orgId ? organizations.find((o) => o.id === orgId) : null) ??
-		chatOrg ??
-		organizations[0] ??
-		null;
+	const [
+		models,
+		providers,
+		{
+			organizations,
+			selectedOrganization,
+			projects,
+			selectedProject,
+			projectsLoadFailed,
+		},
+	] = await Promise.all([
+		fetchModels(),
+		fetchProviders(),
+		resolvePlaygroundContext({
+			orgId,
+			projectId,
+			cookieStore,
+			projectIdRequiresOrgId: true,
+		}),
+	]);
 
 	if (!selectedOrganization) {
 		return <PlaygroundSeoSection variant="canvas" />;
 	}
 
-	if (!initialProjectsData && selectedOrganization?.id) {
-		try {
-			initialProjectsData = (await fetchServerData(
-				"GET",
-				"/orgs/{id}/projects",
-				{
-					params: {
-						path: {
-							id: selectedOrganization.id,
-						},
-					},
-				},
-			)) as { projects: Project[] };
-		} catch (error) {
-			console.warn(
-				"Failed to fetch projects for organization:",
-				selectedOrganization?.id,
-				error,
-			);
-		}
-	}
-
-	const projects = (initialProjectsData?.projects ?? []) as Project[];
-
-	let selectedProject: Project | null = null;
-	if (projectId) {
-		selectedProject = projects.find((p) => p.id === projectId) ?? null;
-		if (!selectedProject) {
-			notFound();
-		}
-	} else if (selectedOrganization?.id) {
-		const cookieName = `llmgateway-last-used-project-${selectedOrganization.id}`;
-		const lastUsed = cookieStore.get(cookieName)?.value;
-		if (lastUsed) {
-			selectedProject = projects.find((p) => p.id === lastUsed) ?? null;
-		}
-	}
-	selectedProject ??= projects[0] ?? null;
-
 	return (
 		<>
-			{selectedOrganization?.id && selectedProject?.id ? (
+			{selectedProject?.id ? (
 				<LastUsedProjectTracker
 					orgId={selectedOrganization.id}
 					projectId={selectedProject.id}
@@ -141,6 +77,7 @@ export default async function CanvasPage({
 				selectedOrganization={selectedOrganization}
 				projects={projects}
 				selectedProject={selectedProject}
+				projectsLoadFailed={projectsLoadFailed}
 				initialModelPreference={initialModelPreference}
 			/>
 		</>
