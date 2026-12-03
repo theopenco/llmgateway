@@ -97,7 +97,7 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 
 Requests return `400` when the selected provider cannot serve the requested `size` or `seconds`. Gemini Omni 1.2 Flash accepts `3`–`10` seconds with first/last frames. Seedance, KLING, Luma Ray, MiniMax H3, and Wan 3.0 derive the aspect ratio from the requested `size` (16:9 for landscape, 9:16 for portrait); Luma Ray and Seedance 2.5 frame requests instead follow the first frame's aspect ratio. MiniMax Hailuo 2.3 generates 10-second clips only below 1080p.
 
-The smallest request is `model`, `prompt`, and a supported `seconds`: without `size` the gateway picks `1280x720`, or the model's closest landscape size when it has none (`1366x768` on MiniMax H3 and H3 Max, `1920x1080` on KLING v3.0 Pro), and without `audio` it generates audio wherever the model can.
+On text-to-video models the smallest request is `model`, `prompt`, and a supported `seconds` (models that need an input image, and VEED Fabric, which also needs a reference audio clip, take those inputs as well): without `size` the gateway picks `1280x720`, or the model's closest landscape size when it has none (`1366x768` on MiniMax H3 and H3 Max, `1920x1080` on KLING v3.0 Pro), and without `audio` it generates audio wherever the model can.
 
 **KLING v3.0 Turbo**, **MiniMax H3**, **MiniMax H3 Max**, **Wan 2.6 Text-to-Video**, and **Gemini Omni** always generate audio and do not support `audio: false`; silent requests return a `400`. Use **KLING v3.0** (`kling-v3-0`) when you need silent output. **MiniMax Hailuo 2.3** and **Luma Ray 3.2** generate silent video only, so `audio: true` returns a `400` on them.
 
