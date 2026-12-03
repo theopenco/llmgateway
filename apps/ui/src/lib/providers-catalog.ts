@@ -106,6 +106,7 @@ export function customCarrierGridProviders(
 							retentionPeriod: policy.retentionPeriod,
 							gdpr: policy.gdpr,
 							iso27001: policy.iso27001,
+							hipaa: policy.hipaa,
 							soc2: policy.soc2 === 0 ? null : policy.soc2,
 						}
 					: null,

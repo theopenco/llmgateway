@@ -16,9 +16,15 @@ benefits:
     description: "Each organization chooses whether the gateway retains request payloads."
   - title: Run it in your own infrastructure
     description: "The AGPLv3 core can be self-hosted, so requests pass through infrastructure you operate."
+  - title: See each provider's HIPAA status
+    description: "Provider pages list what each provider states about HIPAA, next to SOC 2, ISO 27001, GDPR, training, logging and retention."
+  - title: Pick the model per task
+    description: "A frontier model for a long record, a small one for every message. The healthcare models page compares price and context size."
 faqs:
   - question: Is LLM Gateway HIPAA compliant?
     answer: "LLM Gateway holds a SOC 2 Type II report. It does not by itself make an application HIPAA compliant: you remain responsible for your agreements with each model provider and for how protected health information is handled. Contact us to discuss enterprise terms for your use case."
+  - question: How do I know whether a provider supports HIPAA workloads?
+    answer: "Each provider page has a Data & Privacy panel. When a provider has declared its HIPAA status it appears there, next to SOC 2, ISO 27001 and GDPR. The entry is the provider's own statement: confirm it, and sign a business associate agreement with the provider, before you send protected health information."
   - question: Can we control which model providers receive our requests?
     answer: "Yes. Provider compliance policies, available on the Enterprise plan, restrict routing to providers that meet the requirements you choose. If no provider qualifies, the request is rejected instead of being sent elsewhere."
   - question: Can sensitive data be removed from prompts automatically?
@@ -40,6 +46,14 @@ An **LLM gateway for healthcare** puts one control point in front of every model
 ## Redact before the request leaves
 
 [Guardrails](https://docs.llmgateway.io/features/guardrails), also on the **Enterprise plan**, inspect prompts for personal data and can block or redact matches before a provider sees them.
+
+## Check a provider before you approve it
+
+Every [provider page](/providers) has a Data & Privacy panel: whether the provider trains on API data, whether it logs prompts, how long it retains them, and the certifications it holds. Providers can now declare their **HIPAA** status there as well, alongside SOC 2, ISO 27001 and GDPR. It is the provider's own statement, so treat it as the start of your vendor review, not the end of it.
+
+## Pick the model for the task
+
+A long patient record needs a strong reasoning model with a large context window. A reply to a scheduling question does not. The [healthcare models page](/models/healthcare) lists both kinds with live prices, and switching between them is a change of model string. See [clinical documentation](/use-cases/clinical-documentation) and [life sciences research](/use-cases/life-sciences-research) for worked examples.
 
 ## Control retention and keep an audit trail
 

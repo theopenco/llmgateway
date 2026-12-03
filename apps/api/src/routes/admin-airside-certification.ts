@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
 	attestedFromProfile,
 	attestedProfileSchema,
+	attestedSnapshot,
 	certificationExpiry,
 	certificationState,
 	describeAttestedKeys,
@@ -43,6 +44,7 @@ const attestedKeySchema = z.enum([
 	"gdpr",
 	"soc2",
 	"iso27001",
+	"hipaa",
 ]);
 
 const adminCertificationSchema = z.object({
@@ -112,7 +114,7 @@ function serializeCertification(
 			row.status === "revoked"
 				? ("revoked" as const)
 				: certificationState(row, profile),
-		attested: row.attested,
+		attested: attestedSnapshot(row.attested),
 		driftedKeys:
 			row.status === "active" ? driftedKeys(row.attested, profile) : [],
 		reviewNote: row.reviewNote,

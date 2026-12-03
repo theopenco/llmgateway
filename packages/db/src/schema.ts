@@ -6243,6 +6243,7 @@ export const providerClaim = snakeCase.table(
 		// 0 = none, 1 = Type I, 2 = Type II, null = not stated.
 		soc2: integer(),
 		iso27001: boolean(),
+		hipaa: boolean(),
 		profileUpdatedAt: timestamp(),
 		claimedBy: text().references(() => user.id, { onDelete: "set null" }),
 		status: text({ enum: ["pending", "active", "rejected", "revoked"] })
@@ -6276,6 +6277,8 @@ export interface AirworthyAttestedProfile {
 	gdpr: boolean | null;
 	soc2: 0 | 1 | 2 | null;
 	iso27001: boolean | null;
+	// Absent on certificates issued before carriers could declare HIPAA.
+	hipaa?: boolean | null;
 }
 
 // Airworthy: LLM Gateway's certificate that an Airside carrier's declared
