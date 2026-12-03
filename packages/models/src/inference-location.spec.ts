@@ -97,6 +97,12 @@ describe("getInferenceLocation", () => {
 		["alibaba", "cn-hongkong", "cn"],
 		["alibaba", "ap-tokyo", "apac"],
 		["vertex-openai", "global", "global"],
+		["google-vertex", "global", "global"],
+		["google-vertex", "eu", "eu"],
+		["google-vertex", "europe-west2", "global"],
+		["vertex-anthropic", "global", "global"],
+		["vertex-anthropic", "eu", "eu"],
+		["vertex-anthropic", "europe-west1", "eu"],
 	])("%s:%s is %s", (providerId, region, location) => {
 		expect(getInferenceLocation(providerId, region)).toBe(location);
 	});

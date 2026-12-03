@@ -2357,6 +2357,7 @@ export interface ProviderKeyOptions {
 		| "ap-northeast-1";
 	google_vertex_project_id?: string;
 	google_vertex_token_type?: "api-key" | "oauth";
+	google_vertex_region?: string;
 	vertex_openai_project_id?: string;
 	vertex_openai_region?: "global";
 	vertex_anthropic_region?: string;

@@ -44,6 +44,7 @@ export interface EuProviderKeyLike {
 }
 
 const VERTEX_REGION_OPTION: Record<string, keyof ProviderKeyOptions> = {
+	"google-vertex": "google_vertex_region",
 	"vertex-anthropic": "vertex_anthropic_region",
 	"vertex-openai": "vertex_openai_region",
 };
@@ -63,8 +64,8 @@ export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 	}
 	const options = key.options ?? {};
 	const vertexOption = VERTEX_REGION_OPTION[key.provider];
-	if (vertexOption || key.provider === "google-vertex") {
-		const region = vertexOption ? options[vertexOption] : undefined;
+	if (vertexOption) {
+		const region = options[vertexOption];
 		return typeof region === "string" && isEuGcpRegion(region);
 	}
 	const regionConfig = getProviderDefinition(key.provider)?.regionConfig;

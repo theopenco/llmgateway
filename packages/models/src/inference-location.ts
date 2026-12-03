@@ -43,9 +43,34 @@ const AWS_MANTLE_IN_REGION: EuInferenceLocationEvidence = {
 	verifiedAt: "2026-12-03",
 };
 
+// The `eu` multi-region excludes the UK and Switzerland.
+const VERTEX_EU_MULTI_REGION: EuInferenceLocationEvidence = {
+	location: "eu",
+	evidenceUrl:
+		"https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/data-residency",
+	verifiedAt: "2026-12-03",
+};
+
+// Regional endpoints keep ML processing in their region.
+const VERTEX_IN_REGION: EuInferenceLocationEvidence = {
+	location: "eu",
+	evidenceUrl:
+		"https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/locations",
+	verifiedAt: "2026-12-03",
+};
+
 // `providers` is typed `ProviderDefinition[]`, so region ids are plain strings;
 // inference-location.spec.ts fails when a regionConfig region is unclassified.
 export const REGION_INFERENCE_LOCATIONS = {
+	"google-vertex": {
+		global: "global",
+		eu: VERTEX_EU_MULTI_REGION,
+	},
+	"vertex-anthropic": {
+		global: "global",
+		eu: VERTEX_EU_MULTI_REGION,
+		"europe-west1": VERTEX_IN_REGION,
+	},
 	"vertex-openai": {
 		global: "global",
 	},

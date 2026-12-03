@@ -139,6 +139,17 @@ const awsMantleRegionSchema = z.enum([
 	"ap-northeast-1",
 ]);
 
+// A region id from the provider's catalogue `regionConfig`.
+function providerRegionSchema(providerId: ProviderId) {
+	const regionIds =
+		providers
+			.find((provider) => provider.id === providerId)
+			?.regionConfig?.regions.map((region) => region.id) ?? [];
+	return z.string().refine((value) => regionIds.includes(value), {
+		message: `Must be one of: ${regionIds.join(", ")}`,
+	});
+}
+
 // Create a schema for provider key responses
 // Using z.object directly instead of createSelectSchema due to compatibility issues
 export const providerKeySchema = z.object({
@@ -174,6 +185,8 @@ export const providerKeySchema = z.object({
 				.optional(),
 			alibaba_workspace_id: z.string().optional(),
 			aws_mantle_region: awsMantleRegionSchema.optional(),
+			google_vertex_region: z.string().optional(),
+			vertex_anthropic_region: z.string().optional(),
 			vertex_openai_project_id: z.string().optional(),
 			cloudflare_account_id: z.string().optional(),
 		})
@@ -520,6 +533,9 @@ const createProviderKeySchema = z.object({
 				.optional(),
 			aws_mantle_region: awsMantleRegionSchema.optional(),
 			google_vertex_project_id: gcpProjectIdSchema.optional(),
+			google_vertex_region: providerRegionSchema("google-vertex").optional(),
+			vertex_anthropic_region:
+				providerRegionSchema("vertex-anthropic").optional(),
 			vertex_openai_project_id: gcpProjectIdSchema.optional(),
 			cloudflare_account_id: z
 				.string()

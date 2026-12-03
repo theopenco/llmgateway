@@ -552,6 +552,20 @@ export const providers: ProviderDefinition[] = [
 		website: "https://cloud.google.com/vertex-ai",
 		statusPageUrl: "https://status.cloud.google.com",
 		announcement: null,
+		regionConfig: {
+			optionsKey: "google_vertex_region",
+			defaultRegion: "global",
+			pinDefaultRegion: true,
+			sharedCredentialAcrossRegions: true,
+			regions: [
+				{ id: "global", label: "Global (default)" },
+				{ id: "eu", label: "EU (multi-region)" },
+			],
+			endpointMap: {
+				global: "https://aiplatform.googleapis.com",
+				eu: "https://aiplatform.eu.rep.googleapis.com",
+			},
+		},
 		serviceTiers: [
 			{
 				id: "flex",
@@ -670,6 +684,24 @@ export const providers: ProviderDefinition[] = [
 		website: "https://cloud.google.com/vertex-ai",
 		statusPageUrl: "https://status.cloud.google.com",
 		announcement: null,
+		// Claude 4.7+ runs in the `eu` multi-region; older Claude models only in
+		// europe-west1. No Claude model is served from europe-west4.
+		regionConfig: {
+			optionsKey: "vertex_anthropic_region",
+			defaultRegion: "global",
+			pinDefaultRegion: true,
+			sharedCredentialAcrossRegions: true,
+			regions: [
+				{ id: "global", label: "Global (default)" },
+				{ id: "eu", label: "EU (multi-region)" },
+				{ id: "europe-west1", label: "EU (Belgium)" },
+			],
+			endpointMap: {
+				global: "https://aiplatform.googleapis.com",
+				eu: "https://aiplatform.eu.rep.googleapis.com",
+				"europe-west1": "https://europe-west1-aiplatform.googleapis.com",
+			},
+		},
 		termsUrl: "https://cloud.google.com/terms/service-terms",
 		privacyPolicyUrl: "https://cloud.google.com/terms/cloud-privacy-notice",
 		usagePolicyUrl:

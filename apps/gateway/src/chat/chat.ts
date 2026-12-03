@@ -8206,11 +8206,19 @@ chat.openapi(completions, async (c) => {
 		);
 
 		// If region is still unset but the provider supports regions, resolve the
-		// default region so it appears in logs and metadata.
+		// default region so it appears in logs and metadata. A region-less Vertex
+		// mapping runs wherever its credential points, so it stays region-less.
 		if (!usedRegion) {
 			const providerDef = providers.find((p) => p.id === usedProvider) as
 				{ regionConfig?: { defaultRegion: string } } | undefined;
-			if (providerDef?.regionConfig) {
+			if (
+				providerDef?.regionConfig &&
+				(getRegionScopedDefaultRegion(usedProvider) !== undefined ||
+					modelHasRegionalMappingsForProvider(
+						finalModelInfo ?? modelInfo,
+						usedProvider,
+					))
+			) {
 				usedRegion = providerDef.regionConfig.defaultRegion;
 			}
 		}
