@@ -6,7 +6,7 @@ import {
 
 import { expandVirtualModels } from "@llmgateway/models";
 
-import type { BatchEndpoint } from "@llmgateway/models";
+import type { BatchEndpoint, InferenceLocation } from "@llmgateway/models";
 
 export interface TimeBasedTokenPrices {
 	inputPrice: string;
@@ -91,6 +91,9 @@ export interface ApiModelProviderMapping {
 	providerId: string;
 	externalId: string;
 	region?: string | null;
+	/** Where the mapping runs inference; absent on surfaces built locally. */
+	inferenceLocation?: InferenceLocation;
+	regionLabel?: string | null;
 	inputPrice: string | null;
 	outputPrice: string | null;
 	cachedInputPrice: string | null;
@@ -245,6 +248,8 @@ const API_MAPPING_KEYS = {
 	providerId: true,
 	externalId: true,
 	region: true,
+	inferenceLocation: true,
+	regionLabel: true,
 	inputPrice: true,
 	outputPrice: true,
 	cachedInputPrice: true,
