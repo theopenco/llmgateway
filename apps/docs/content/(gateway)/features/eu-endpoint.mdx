@@ -79,9 +79,8 @@ x-llmgateway-data-region: eu
 | Data                                                                            | Where it is processed or stored |
 | ------------------------------------------------------------------------------- | ------------------------------- |
 | TLS termination and request handling                                            | EU                              |
-| Prompt cache and gateway response cache                                         | EU                              |
 | Responses API storage (`previous_response_id`, `GET /v1/responses/:id`)         | EU                              |
-| Model inference                                                                 | EU regions                      |
+| Model inference and the provider's prompt cache                                 | EU regions                      |
 | Billing metadata (timestamps, token counts, cost, model, provider, ids, status) | US                              |
 | Account and billing data (users, organizations, API keys, payments)             | US                              |
 
@@ -90,6 +89,7 @@ x-llmgateway-data-region: eu
 The EU endpoint does not log request or response content:
 
 - **Data retention is always off.** Requests are logged as metadata only, even if your organization has enabled **Retain All Data**. See [Data Retention](/features/data-retention).
+- **No response caching.** [Gateway caching](/features/caching/gateway-caching) is not used on the EU endpoint, even if it is enabled for your project.
 - **Error details.** For a failed request, the log entry can include the error details returned by the provider or gateway, as it does today for organizations with retention off.
 - **Telemetry carries no content.** Product analytics and tracing for EU requests contain no prompt or response content.
 
@@ -102,7 +102,7 @@ The EU endpoint does not log request or response content:
 
 The platform [content filter](/resources/error-handling#gateway-content-filter) is not applied to requests on the EU endpoint, because its classifiers run outside the EU. No flagged-content copies are kept either.
 
-[Guardrail](/features/guardrails) rules that rely on the gateway classifier (ML classifier rules) do not run on the EU endpoint. Pattern-based rules still apply.
+[Guardrail](/features/guardrails) ML classifier rules send their check to the configured classifier model through the EU endpoint, so they run only when that model has an EU deployment. Otherwise the check fails with `model_not_available_in_region` and those rules are skipped. Pattern-based rules always apply.
 
 ## Model availability
 
@@ -149,13 +149,16 @@ These endpoints store content or job state outside the EU, or send content to se
 
 [Gateway-run web search](/features/web-search#gateway-run-search) is not available either: it sends search queries to an external search engine. A request with a web search tool that the serving deployment cannot run natively is rejected with `code: "endpoint_not_available_in_region"` instead of being searched by the gateway.
 
+The [moderations](/features/moderations) endpoint (`/v1/moderations`) has no EU deployment and returns `400` with `code: "model_not_available_in_region"`.
+
 ## Bring your own key
 
 In API keys and hybrid mode, the EU endpoint uses a provider key only when it stays in the EU:
 
 - **AWS Bedrock:** the key must specify an EU region. Leave the inference profile prefix empty to run in that region, or set it to `eu.`; any other prefix is not used.
-- **Google Vertex AI:** the key must be configured for an EU region: the `eu` multi-region or a Google Cloud region in an EU member state (for example `europe-west1` or `europe-west4`). London (`europe-west2`) and Zurich (`europe-west6`) are not accepted.
+- **Google Vertex AI:** the key's **Region** must be an EU region the key offers, such as the `eu` multi-region. Keys set to **Any region** or `global` are not used.
 - **Alibaba Cloud:** your own keys are not accepted on the EU endpoint.
+- Keys with a custom base URL are not used.
 - Providers without a verified EU-only deployment, including [custom providers](/features/custom-providers), are not available on the EU endpoint.
 
 A request that cannot be served by an EU deployment fails with `model_not_available_in_region` as above.
