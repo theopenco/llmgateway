@@ -187,3 +187,40 @@ export function getLogInferenceLocation(
 	}
 	return getInferenceLocation(providerId, region);
 }
+
+const LOCAL_REDIS_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+const CONTENT_FILTER_OFF_VALUES = new Set(["", "off", "disabled"]);
+
+/**
+ * EU startup check: both Redis instances must be configured explicitly (and
+ * not on localhost outside test and development, where a default would hide a
+ * missing EU instance), and the content filter, whose classifiers run outside
+ * the EU, must be off. Throws so startup logs the error and exits.
+ */
+export function assertEuGatewayInfraConfig(
+	env: NodeJS.ProcessEnv = process.env,
+): void {
+	if (env.GATEWAY_REGION !== "eu") {
+		return;
+	}
+	const allowLocal = env.NODE_ENV === "test" || env.NODE_ENV === "development";
+	for (const name of ["REDIS_HOST", "STORAGE_REDIS_HOST"] as const) {
+		const host = env[name]?.trim();
+		if (!host) {
+			throw new Error(`${name} must be set in EU mode`);
+		}
+		if (!allowLocal && LOCAL_REDIS_HOSTS.has(host.toLowerCase())) {
+			throw new Error(`${name} must not point at localhost in EU mode`);
+		}
+	}
+	const contentFilterMode = env.LLM_CONTENT_FILTER_MODE;
+	if (
+		contentFilterMode !== undefined &&
+		!CONTENT_FILTER_OFF_VALUES.has(contentFilterMode.trim().toLowerCase())
+	) {
+		throw new Error(
+			`LLM_CONTENT_FILTER_MODE must be unset or "off" in EU mode (got "${contentFilterMode}")`,
+		);
+	}
+}
