@@ -1701,9 +1701,10 @@ export function AllModels({
 			: baseModels;
 
 		// Fuzzy search: token-based, accent-insensitive, ignores punctuation,
-		// and keeps non-Latin letters and digits searchable.
+		// and keeps non-Latin letters, marks (e.g. Devanagari vowel signs) and
+		// digits searchable. Only the Latin combining accents are stripped.
 		// The query only needs tokenizing once, not once per model.
-		const nonAlphanumeric = new RegExp("[^\\p{L}\\p{N}]", "gu");
+		const nonAlphanumeric = new RegExp("[^\\p{L}\\p{M}\\p{N}]", "gu");
 		const normalize = (str: string) =>
 			str
 				.toLowerCase()
