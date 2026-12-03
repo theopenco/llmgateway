@@ -80,7 +80,7 @@ export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 	}
 	if (key.provider === "aws-bedrock") {
 		const prefix = options.aws_bedrock_region_prefix;
-		return prefix === undefined || prefix === "" || prefix === "eu.";
+		return prefix === undefined || prefix === "eu.";
 	}
 	// The Frankfurt shared (trial) host is never used in EU mode, so the key
 	// must name its workspace-dedicated endpoint.
