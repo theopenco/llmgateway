@@ -68,6 +68,9 @@ function getTargets(): FanoutTarget[] {
 			maxRetriesPerRequest: 1,
 			connectTimeout: CACHE_INVALIDATION_FANOUT_TIMEOUT_MS,
 			commandTimeout: CACHE_INVALIDATION_FANOUT_TIMEOUT_MS,
+			// commandTimeout leaves the command queued; drop a silent socket so
+			// a stalled host cannot grow the queue without bound.
+			socketTimeout: CACHE_INVALIDATION_FANOUT_TIMEOUT_MS,
 		});
 		client.on("error", (err) =>
 			logger.warn("Cache invalidation Redis client error", {

@@ -96,6 +96,7 @@ describe("cache invalidation fan-out", () => {
 	});
 
 	it("leaves other regions alone when the env is unset", async () => {
+		vi.stubEnv("CACHE_INVALIDATION_REDIS_HOSTS", "");
 		await primaryCache.onMutate({
 			tags: [organizationCacheTag(organizationId)],
 			tables: [table],
