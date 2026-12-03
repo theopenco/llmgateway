@@ -3,7 +3,6 @@ import Link from "next/link";
 
 import { ContentFilterSettingsForm } from "@/components/content-filter-settings-form";
 import { InternalClassifierCheckExport } from "@/components/internal-classifier-check-export";
-import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -33,6 +32,7 @@ import {
 	type ContentFilterViolationsSort,
 	type ContentFilterViolationsWindow,
 } from "@/lib/content-filter-ranking";
+import { requireSession } from "@/lib/require-session";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
 
@@ -168,6 +168,7 @@ export default async function ContentFilterPage({
 		focusModel?: string;
 	}>;
 }) {
+	await requireSession();
 	const params = await searchParams;
 	const window = parseWindow(params?.window);
 	const sort = parseSort(params?.sort);
@@ -192,10 +193,6 @@ export default async function ContentFilterPage({
 				)
 			: null,
 	]);
-
-	if (settings === null || violations === null) {
-		return <SignInPrompt />;
-	}
 
 	const focusLabel = focus?.usedModel ?? focus?.usedProvider;
 
