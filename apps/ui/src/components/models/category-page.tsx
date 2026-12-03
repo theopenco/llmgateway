@@ -58,10 +58,14 @@ export async function ModelCategoryPage({ slug }: { slug: ModelCategorySlug }) {
 		}),
 	]);
 
-	// Rank and list only what the directory shows: a deactivated mapping must
+	// Rank and list only what the directory shows: a retired mapping must
 	// not qualify a model (e.g. a retired EU region).
 	const categoryModels = models.filter((model) =>
-		applyCategoryFilter(slug, model, model.mappings.filter(isLiveApiMapping)),
+		applyCategoryFilter(
+			slug,
+			model,
+			model.mappings.filter((mapping) => isLiveApiMapping(mapping)),
+		),
 	);
 	const tokensByModel = new Map(
 		(stats?.models ?? []).map((model) => [model.modelId, model.totalTokens]),
