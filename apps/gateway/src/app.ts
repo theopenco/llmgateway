@@ -51,6 +51,7 @@ import { ProviderKeyRateLimitError } from "./lib/provider-key-rate-limit.js";
 import { mcpHandler } from "./mcp/mcp.js";
 import { registerMcpOAuthRoutes } from "./mcp/oauth.js";
 import { corsMiddleware } from "./middleware/cors.js";
+import { euRegionMiddleware } from "./middleware/eu-region.js";
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
 import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
@@ -129,6 +130,7 @@ app.use("*", tracingMiddleware);
 app.use("*", requestLifecycleMiddleware);
 app.use("*", honoRequestLogger);
 app.use("*", corsMiddleware);
+app.use("*", euRegionMiddleware);
 
 // Shed excess inference load early so each pod fast-fails with a retryable
 // 529 instead of piling up unbounded connections. Only inference endpoints

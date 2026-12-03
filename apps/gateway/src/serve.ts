@@ -1,6 +1,10 @@
 import { createAdaptorServer, serve } from "@hono/node-server";
 
-import { startProviderEnvInventoryPublisher } from "@llmgateway/actions";
+import {
+	assertGatewayRegionConfig,
+	isEuGatewayMode,
+	startProviderEnvInventoryPublisher,
+} from "@llmgateway/actions";
 import { redisClient, storageRedisClient } from "@llmgateway/cache";
 import { closeDatabase, getPoolStats, setQueryTags } from "@llmgateway/db";
 import {
@@ -46,7 +50,9 @@ const keepAliveTimeoutS = Number(process.env.KEEP_ALIVE_TIMEOUT_S) || 620;
 // sessions are served on the gateway port with no extra deployment to operate.
 // Opt-in because a process that mints client secrets without an attached
 // listener would hand out credentials for a path nothing serves.
-const realtimeInline = process.env.REALTIME_INLINE === "true";
+// Realtime is not served in EU mode.
+const realtimeInline =
+	process.env.REALTIME_INLINE === "true" && !isEuGatewayMode();
 
 let sdk: NodeSDK | null = null;
 let metricsServer: ServerType | null = null;
@@ -58,6 +64,12 @@ async function startServer() {
 	// IAM IP allow-lists fail closed without a client IP, so refuse to serve
 	// at all rather than deny customer keys once traffic arrives.
 	assertClientIpHeaderConfigured();
+	// An unknown GATEWAY_REGION or a non-EU Vertex region in EU mode must not
+	// serve traffic.
+	assertGatewayRegionConfig();
+	if (isEuGatewayMode()) {
+		logger.info("Gateway running in EU region mode");
+	}
 
 	// Tag every DB query with the originating service for Cloud SQL Query Insights
 	setQueryTags({ application: "gateway" });

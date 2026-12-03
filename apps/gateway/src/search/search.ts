@@ -49,6 +49,7 @@ import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -512,6 +513,7 @@ search.openapi(createSearch, async (c): Promise<any> => {
 		autoRouted,
 		availableProviders,
 	} = result;
+	assertEuResidentCandidate(requestedModel, searchMapping);
 	const providerId = searchMapping.providerId;
 	const upstreamModel = searchMapping.externalId;
 	const responseModel = formatUsedModelForDisplay(

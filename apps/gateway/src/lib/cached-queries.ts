@@ -10,6 +10,8 @@
  *
  * See: packages/db/src/cdb-resilience.spec.ts for documentation of this behavior.
  */
+import { isEuGatewayMode, isEuResidentProviderKey } from "@/lib/eu-mode.js";
+
 import { narrowManagedKeysToRegion } from "@llmgateway/actions";
 import { swrWrap } from "@llmgateway/cache";
 import {
@@ -586,6 +588,10 @@ export async function listCustomProviderKeys(
 	organizationId: string,
 	customProviderName: string,
 ): Promise<ProviderKey[]> {
+	// Custom providers are never EU-resident, so EU mode lists none.
+	if (isEuGatewayMode()) {
+		return [];
+	}
 	return await swrWrap(
 		`providerKey:custom:${organizationId}:${customProviderName}`,
 		[providerKeyTableName],
@@ -926,6 +932,11 @@ function providerKeyBaseUrlAllowed(key: ProviderKey): boolean {
 	return false;
 }
 
+/** Base URL policy, plus EU residency of organization keys in EU mode. */
+function providerKeyUsable(key: ProviderKey): boolean {
+	return providerKeyBaseUrlAllowed(key) && isEuResidentProviderKey(key);
+}
+
 /**
  * The organization's own keys for a provider that can serve this request, in
  * selection order (index 0 is the primary). This is exactly the candidate set
@@ -962,7 +973,7 @@ export async function listEligibleProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
-	const usable = results.filter(providerKeyBaseUrlAllowed);
+	const usable = results.filter(providerKeyUsable);
 	return filter ? usable.filter(filter) : usable;
 }
 
@@ -1022,7 +1033,7 @@ export async function findActiveProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
-	return results.filter(providerKeyBaseUrlAllowed);
+	return results.filter(providerKeyUsable);
 }
 
 /**
@@ -1060,7 +1071,7 @@ export async function findProviderKeysByProviders(
 					asc(providerKeyTable.id),
 				),
 	);
-	return results.filter(providerKeyBaseUrlAllowed);
+	return results.filter(providerKeyUsable);
 }
 
 /**
@@ -1086,7 +1097,8 @@ export async function findPinnableProviderKey(
 				)
 				.limit(1),
 	);
-	return rows[0];
+	const key = rows[0];
+	return key && isEuResidentProviderKey(key) ? key : undefined;
 }
 
 export interface FindManagedProviderKeyOptions {

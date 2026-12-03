@@ -53,6 +53,7 @@ import {
 	assertTestWalletModelAllowed,
 } from "@/lib/end-user-session.js";
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -489,6 +490,7 @@ export async function handleDecisionRequest(
 		wireFormat,
 		airside,
 	} = match;
+	assertEuResidentCandidate(requestedModel, decisionMapping);
 	const providerId = decisionMapping.providerId;
 	const upstreamModel = decisionMapping.externalId;
 	const responseModel = formatUsedModelForDisplay(

@@ -27,6 +27,7 @@ import {
 	getEffectiveRetentionLevel,
 	isZeroDataRetentionEnabled,
 } from "@/lib/compliance.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
@@ -401,6 +402,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		region: target.region ?? undefined,
 		streaming: target.streaming,
 	};
+	assertEuResidentCandidate(target.modelName, mapping);
 	const model: ModelDefinition = {
 		id: target.modelName,
 		family: "custom",
