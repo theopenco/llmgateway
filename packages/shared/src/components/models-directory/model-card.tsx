@@ -19,6 +19,7 @@ import {
 	Eye,
 	FileText,
 	Info,
+	Layers,
 	Linkedin,
 	ListFilter,
 	Radio,
@@ -66,7 +67,12 @@ import {
 	formatPerSecondPriceLabel,
 	formatPerUnitPrice,
 } from "./format";
-import { getMappingCapabilities } from "./mapping-capabilities";
+import {
+	BATCH_DOCS_URL,
+	batchSupportDescription,
+	getMappingCapabilities,
+	hasBatchSupport,
+} from "./mapping-capabilities";
 import { ModelCodeExampleDialog } from "./model-code-example-dialog";
 import { ModelStatusBadge } from "./model-status-badge";
 import {
@@ -199,6 +205,7 @@ const MAPPING_CAPABILITY_ICONS = {
 	webSearch: Search,
 	realtime: Radio,
 	rerank: ListFilter,
+	batchEndpoints: Layers,
 } satisfies Record<(typeof MAPPING_CAPABILITIES)[number]["key"], typeof Zap>;
 
 export function ModelCard({
@@ -833,6 +840,29 @@ export function ProviderSection({
 							{providerInfo.modelCardBadge}
 						</Badge>
 					)}
+					{hasBatchSupport(activeMapping) && (
+						<Tooltip>
+							<TooltipTrigger asChild>
+								<a
+									href={BATCH_DOCS_URL}
+									target="_blank"
+									rel="noopener noreferrer"
+									onClick={(e) => e.stopPropagation()}
+									aria-label={`Batch API: ${batchSupportDescription(activeMapping.batchEndpoints)}`}
+									className="shrink-0"
+								>
+									<Badge className="text-[10px] px-1.5 py-0 h-4 gap-1 font-semibold whitespace-nowrap bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-300 border border-fuchsia-500/20 hover:bg-fuchsia-500/15">
+										<Layers className="h-2.5 w-2.5" aria-hidden="true" />
+										Batch
+									</Badge>
+								</a>
+							</TooltipTrigger>
+							<TooltipContent side="top" className="max-w-xs text-xs">
+								{batchSupportDescription(activeMapping.batchEndpoints)} Learn
+								more in the Batch API docs.
+							</TooltipContent>
+						</Tooltip>
+					)}
 					{headerExtra}
 				</div>
 				<div className="flex items-center gap-1 shrink-0">
@@ -843,7 +873,10 @@ export function ProviderSection({
 						>
 							<button
 								type="button"
-								onClick={() => setSelectedServiceTierId("standard")}
+								onClick={(e) => {
+									e.stopPropagation();
+									setSelectedServiceTierId("standard");
+								}}
 								className={cn(
 									"inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] font-medium leading-none transition-colors",
 									activeServiceTierId === "standard"
@@ -871,7 +904,10 @@ export function ProviderSection({
 									<button
 										key={tier.id}
 										type="button"
-										onClick={() => setSelectedServiceTierId(tier.id)}
+										onClick={(e) => {
+											e.stopPropagation();
+											setSelectedServiceTierId(tier.id);
+										}}
 										className={cn(
 											"inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] font-medium leading-none transition-colors",
 											isSelected
@@ -1308,7 +1344,10 @@ export function ProviderSection({
 											<button
 												key={mode}
 												type="button"
-												onClick={() => setTimeBasedPricingMode(mode)}
+												onClick={(e) => {
+													e.stopPropagation();
+													setTimeBasedPricingMode(mode);
+												}}
 												className={cn(
 													"h-6 rounded px-2 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1",
 													isSelected
@@ -1367,6 +1406,7 @@ export function ProviderSection({
 											<TooltipTrigger asChild>
 												<button
 													type="button"
+													onClick={(e) => e.stopPropagation()}
 													className="ml-1 inline-flex align-middle text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
 													aria-label="Show schedule in your time zone"
 												>
@@ -1725,7 +1765,12 @@ export function ProviderSection({
 							parseFloat(activeMapping.webSearchPrice) > 0 &&
 							(() => {
 								const original = parseFloat(activeMapping.webSearchPrice);
-								const discountNum = discountFraction(activeMapping.discount);
+								const discountNum =
+									activeMapping.discountExcludedCostTypes?.includes(
+										"web_search",
+									)
+										? 0
+										: discountFraction(activeMapping.discount);
 								return (
 									<span>
 										+{" "}

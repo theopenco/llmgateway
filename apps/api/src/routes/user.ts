@@ -4,11 +4,7 @@ import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import {
-	apiAuth as auth,
-	deleteResendContact,
-	updateResendContact,
-} from "@/auth/config.js";
+import { apiAuth as auth } from "@/auth/config.js";
 import {
 	MAX_PASSWORD_LENGTH,
 	MIN_PASSWORD_LENGTH,
@@ -18,12 +14,23 @@ import {
 	tearDownSoleMemberOrganizations,
 } from "@/lib/account-deletion.js";
 import { requestEmailChange } from "@/lib/email-change.js";
+import {
+	deleteResendContact,
+	updateResendContact,
+} from "@/lib/resend-contacts.js";
 import { getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 import { notifyUserAccountDeleted } from "@/utils/discord.js";
 import { computeProfileData, profileSchema } from "@/utils/profile.js";
 
-import { and, db, eq, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	drizzleCache,
+	eq,
+	getTableName,
+	tables,
+} from "@llmgateway/db";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
 import type { AdminRole } from "@/middleware/admin.js";
@@ -160,18 +167,20 @@ user.openapi(get, async (c) => {
 		});
 	}
 
-	const user = await db.query.user.findFirst({
-		where: {
-			id: authUser.id,
-		},
-	});
+	const [user, authInfo] = await Promise.all([
+		db.query.user.findFirst({
+			where: {
+				id: authUser.id,
+			},
+		}),
+		getUserAuthInfo(authUser.id),
+	]);
 	if (!user) {
 		throw new HTTPException(404, {
 			message: "User not found",
 		});
 	}
 
-	const authInfo = await getUserAuthInfo(authUser.id);
 	const adminRole = getAdminRole(user);
 	const license = getEnterpriseLicenseStatus();
 
@@ -380,19 +389,20 @@ user.openapi(updateUser, async (c) => {
 
 	const { email, currentPassword, ...updateData } = c.req.valid("json");
 
-	const userRecord = await db.query.user.findFirst({
-		where: {
-			id: authUser.id,
-		},
-	});
+	const [userRecord, authInfo] = await Promise.all([
+		db.query.user.findFirst({
+			where: {
+				id: authUser.id,
+			},
+		}),
+		getUserAuthInfo(authUser.id),
+	]);
 
 	if (!userRecord) {
 		throw new HTTPException(404, {
 			message: "User not found",
 		});
 	}
-
-	const authInfo = await getUserAuthInfo(authUser.id);
 
 	// Block email changes for users without password authentication
 	if (email && !authInfo.hasCredentialAccount) {
@@ -451,9 +461,8 @@ user.openapi(updateUser, async (c) => {
 		.where(eq(tables.user.id, authUser.id))
 		.returning();
 
-	// Sync name to Resend if email is verified (contact exists in Resend)
-	if (updatedUser.emailVerified && updateData.name !== undefined) {
-		await updateResendContact(updatedUser.email, { name: updateData.name });
+	if (updateData.name !== undefined) {
+		await updateResendContact(updatedUser, { name: updateData.name });
 	}
 
 	const adminRole = getAdminRole(updatedUser);
@@ -749,13 +758,23 @@ user.openapi(deleteUser, async (c) => {
 
 	await db.delete(tables.user).where(eq(tables.user.id, authUser.id));
 
+	// The delete cascades the user's API keys and memberships without touching
+	// the query cache; evict the gateway's copies so they stop authorizing now.
+	await drizzleCache.onMutate({
+		tables: [
+			getTableName(tables.apiKey),
+			getTableName(tables.userOrganization),
+			getTableName(tables.userProject),
+		],
+	});
+
 	await notifyUserAccountDeleted(userRecord.email, userRecord.name, {
 		closedOrganizations: closedOrganizations.length,
 		cancelledSubscriptions,
 		forfeitedCredits,
 	});
 
-	await deleteResendContact(userRecord.email);
+	await deleteResendContact(userRecord);
 
 	for (const cookie of signOutResult.headers.getSetCookie()) {
 		c.header("set-cookie", cookie, { append: true });
@@ -847,12 +866,9 @@ user.openapi(completeOnboarding, async (c) => {
 
 	const authInfo = await getUserAuthInfo(authUser.id);
 
-	// Update Resend contact if email is verified (contact exists in Resend)
-	if (updatedUser.emailVerified) {
-		await updateResendContact(updatedUser.email, {
-			attributes: { onboarding_completed: true },
-		});
-	}
+	await updateResendContact(updatedUser, {
+		attributes: { onboarding_completed: true },
+	});
 
 	const adminRole = getAdminRole(updatedUser);
 

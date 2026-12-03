@@ -2,10 +2,12 @@ import { isGoogleReasoningDetail } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 
 import {
+	buildWebSearchCallItem,
 	normalizeAnnotationsToResponses,
 	normalizeEchoedTools,
 	resolveReasoningContext,
 	stripEncryptedReasoningContent,
+	webSearchSourceUrls,
 } from "./convert-chat-to-responses.js";
 import { toResponsesToolCallItem } from "./tool-registry.js";
 
@@ -50,6 +52,21 @@ interface StreamingState {
 	// Gemini signature entries received while no message item is open. They
 	// attach to the next message item, or to a carrier item at completion.
 	pendingGoogleDetails?: Array<Record<string, unknown>>;
+	// Citations received before any message item exists (Anthropic and
+	// Perplexity send search results ahead of the answer). They attach to the
+	// next message item.
+	pendingAnnotations?: Record<string, unknown>[];
+	// web_search_call items reporting the citations' source URLs. One opens
+	// when citations arrive before the answer and closes when the next item
+	// starts. Sources first seen after that (a later search, or citations that
+	// only come with the answer) get their own item at completion.
+	webSearchUrlsSeen: Set<string>;
+	webSearchUrls: string[];
+	webSearchCalls: Array<{
+		id: string;
+		outputIndex: number;
+		item?: Record<string, unknown>;
+	}>;
 	messageId: string;
 	reasoningId: string;
 	fullReasoning: string[];
@@ -120,6 +137,9 @@ export function createStreamingState(
 		createdAt: Math.floor(Date.now() / 1000),
 		outputItemIndex: 0,
 		messageItems: [],
+		webSearchUrlsSeen: new Set(),
+		webSearchUrls: [],
+		webSearchCalls: [],
 		messageId: `msg_${shortid(24)}`,
 		reasoningId: `rs_${shortid(24)}`,
 		fullReasoning: [],
@@ -314,34 +334,7 @@ export function processStreamChunk(
 	if (!delta) {
 		// Check for usage in the final chunk
 		if (chunk.usage) {
-			const usage = chunk.usage as Record<string, unknown>;
-			state.usage.input_tokens =
-				(usage.prompt_tokens as number) ?? state.usage.input_tokens;
-			state.usage.output_tokens =
-				(usage.completion_tokens as number) ?? state.usage.output_tokens;
-			state.usage.total_tokens =
-				(usage.total_tokens as number) ?? state.usage.total_tokens;
-			const ptd = usage.prompt_tokens_details as
-				Record<string, unknown> | undefined;
-			if (ptd?.cached_tokens !== undefined) {
-				state.usage.input_tokens_details = {
-					cached_tokens: ptd.cached_tokens as number,
-				};
-			}
-			const ctd = usage.completion_tokens_details as
-				Record<string, unknown> | undefined;
-			if (ctd?.reasoning_tokens !== undefined) {
-				state.usage.output_tokens_details = {
-					reasoning_tokens: ctd.reasoning_tokens as number,
-				};
-			}
-			if (usage.cost !== undefined) {
-				state.usage.cost = usage.cost as number;
-			}
-			if (usage.cost_details !== undefined) {
-				state.usage.cost_details =
-					usage.cost_details as StreamingState["usage"]["cost_details"];
-			}
+			applyChunkUsage(state, chunk.usage);
 		}
 		return events;
 	}
@@ -434,6 +427,7 @@ export function processStreamChunk(
 		// If reasoning was streamed without an encrypted payload, announce and
 		// close its item before tool-call items claim the next output indexes.
 		flushPendingReasoningItem(state, events);
+		closeWebSearchCall(state, events);
 
 		for (const tc of delta.tool_calls) {
 			const existing = state.toolCalls.get(tc.index);
@@ -519,6 +513,7 @@ export function processStreamChunk(
 		if (!current) {
 			// If reasoning was streamed, announce and close its item first
 			flushPendingReasoningItem(state, events);
+			closeWebSearchCall(state, events);
 
 			current = {
 				// Keep the pre-generated id for the first message item so it is
@@ -538,12 +533,13 @@ export function processStreamChunk(
 				...(state.pendingGoogleDetails
 					? { reasoningDetails: state.pendingGoogleDetails }
 					: {}),
-				annotations: [],
+				annotations: state.pendingAnnotations ?? [],
 			};
 			state.messageItems.push(current);
 			state.pendingNewMessage = false;
 			state.pendingMessagePhase = undefined;
 			state.pendingGoogleDetails = undefined;
+			state.pendingAnnotations = undefined;
 			events.push(
 				emitEvent(state, "response.output_item.added", {
 					type: "response.output_item.added",
@@ -571,6 +567,22 @@ export function processStreamChunk(
 					part: { type: "output_text", text: "", annotations: [] },
 				}),
 			);
+			// Annotations stored before the content part opened go out now.
+			for (const [
+				annotationIndex,
+				annotation,
+			] of current.annotations.entries()) {
+				events.push(
+					emitEvent(state, "response.output_text.annotation.added", {
+						type: "response.output_text.annotation.added",
+						item_id: current.id,
+						output_index: current.outputIndex,
+						content_index: 0,
+						annotation_index: annotationIndex,
+						annotation,
+					}),
+				);
+			}
 		}
 
 		current.parts.push(delta.content);
@@ -586,10 +598,27 @@ export function processStreamChunk(
 	}
 
 	// Handle annotations delta (url citations from native web search); they
-	// attach to the message item currently receiving content.
+	// attach to the message item currently receiving content, or wait for the
+	// first one.
 	if (delta.annotations?.length) {
 		const current = state.messageItems[state.messageItems.length - 1];
-		if (current) {
+		for (const url of webSearchSourceUrls(
+			normalizeAnnotationsToResponses(delta.annotations),
+		)) {
+			if (!state.webSearchUrlsSeen.has(url)) {
+				state.webSearchUrlsSeen.add(url);
+				state.webSearchUrls.push(url);
+			}
+		}
+		if (!current && state.toolCalls.size === 0) {
+			openWebSearchCall(state, events);
+		}
+		if (!current) {
+			state.pendingAnnotations = [
+				...(state.pendingAnnotations ?? []),
+				...normalizeAnnotationsToResponses(delta.annotations),
+			];
+		} else {
 			for (const annotation of normalizeAnnotationsToResponses(
 				delta.annotations,
 			)) {
@@ -613,37 +642,74 @@ export function processStreamChunk(
 
 	// Check for usage in the chunk
 	if (chunk.usage) {
-		const usage = chunk.usage as Record<string, unknown>;
-		state.usage.input_tokens =
-			(usage.prompt_tokens as number) ?? state.usage.input_tokens;
-		state.usage.output_tokens =
-			(usage.completion_tokens as number) ?? state.usage.output_tokens;
-		state.usage.total_tokens =
-			(usage.total_tokens as number) ?? state.usage.total_tokens;
-		const ptd = usage.prompt_tokens_details as
-			Record<string, unknown> | undefined;
-		if (ptd?.cached_tokens !== undefined) {
-			state.usage.input_tokens_details = {
-				cached_tokens: ptd.cached_tokens as number,
-			};
-		}
-		const ctd = usage.completion_tokens_details as
-			Record<string, unknown> | undefined;
-		if (ctd?.reasoning_tokens !== undefined) {
-			state.usage.output_tokens_details = {
-				reasoning_tokens: ctd.reasoning_tokens as number,
-			};
-		}
-		if (usage.cost !== undefined) {
-			state.usage.cost = usage.cost as number;
-		}
-		if (usage.cost_details !== undefined) {
-			state.usage.cost_details =
-				usage.cost_details as StreamingState["usage"]["cost_details"];
-		}
+		applyChunkUsage(state, chunk.usage);
 	}
 
 	return events;
+}
+
+/**
+ * Announce the web_search_call item and report the search as running, as
+ * OpenAI does before its results arrive.
+ */
+function openWebSearchCall(state: StreamingState, events: SSEEvent[]): void {
+	const last = state.webSearchCalls[state.webSearchCalls.length - 1];
+	if ((last && !last.item) || state.webSearchUrls.length === 0) {
+		return;
+	}
+	flushPendingReasoningItem(state, events);
+	const call = {
+		id: `ws_${shortid(24)}`,
+		outputIndex: state.outputItemIndex++,
+	};
+	state.webSearchCalls.push(call);
+	events.push(
+		emitEvent(state, "response.output_item.added", {
+			type: "response.output_item.added",
+			output_index: call.outputIndex,
+			item: { type: "web_search_call", id: call.id, status: "in_progress" },
+		}),
+	);
+	for (const type of [
+		"response.web_search_call.in_progress",
+		"response.web_search_call.searching",
+	]) {
+		events.push(
+			emitEvent(state, type, {
+				type,
+				item_id: call.id,
+				output_index: call.outputIndex,
+			}),
+		);
+	}
+}
+
+/** Complete the open web_search_call item with the sources not yet reported. */
+function closeWebSearchCall(state: StreamingState, events: SSEEvent[]): void {
+	const call = state.webSearchCalls[state.webSearchCalls.length - 1];
+	if (!call || call.item) {
+		return;
+	}
+	call.item = buildWebSearchCallItem(
+		call.id,
+		state.webSearchUrls,
+		state.request,
+	);
+	state.webSearchUrls = [];
+	events.push(
+		emitEvent(state, "response.web_search_call.completed", {
+			type: "response.web_search_call.completed",
+			item_id: call.id,
+			output_index: call.outputIndex,
+		}),
+	);
+	events.push(
+		emitEvent(state, "response.output_item.done", {
+			type: "response.output_item.done",
+			output_index: call.outputIndex,
+			item: call.item,
+		}),
+	);
 }
 
 /**
@@ -758,6 +824,15 @@ export function buildFinalOutputItems(
 		});
 	});
 
+	for (const call of state.webSearchCalls) {
+		indexed.push({
+			index: call.outputIndex,
+			item:
+				call.item ??
+				buildWebSearchCallItem(call.id, state.webSearchUrls, state.request),
+		});
+	}
+
 	for (const tc of state.toolCalls.values()) {
 		indexed.push({
 			index: tc.outputIndex,
@@ -814,6 +889,9 @@ export function createCompletionEvents(
 	// content/tool items) never triggered a flush; announce the item now so
 	// its done event below has a matching added.
 	flushPendingReasoningItem(state, events);
+	// Citations that came with or after the answer report their search here.
+	openWebSearchCall(state, events);
+	closeWebSearchCall(state, events);
 	const carrier = flushPendingGoogleDetails(state);
 	if (carrier) {
 		events.push(
@@ -1040,4 +1118,34 @@ export function getChatStreamError(
 			kind === "invalid_request_error",
 	);
 	return { code: isClientError ? "invalid_prompt" : "server_error", message };
+}
+function applyChunkUsage(state: StreamingState, rawUsage: unknown): void {
+	const usage = rawUsage as Record<string, unknown>;
+	state.usage.input_tokens =
+		(usage.prompt_tokens as number) ?? state.usage.input_tokens;
+	state.usage.output_tokens =
+		(usage.completion_tokens as number) ?? state.usage.output_tokens;
+	state.usage.total_tokens =
+		(usage.total_tokens as number) ?? state.usage.total_tokens;
+	const ptd = usage.prompt_tokens_details as
+		Record<string, unknown> | undefined;
+	if (ptd?.cached_tokens !== undefined) {
+		state.usage.input_tokens_details = {
+			cached_tokens: ptd.cached_tokens as number,
+		};
+	}
+	const ctd = usage.completion_tokens_details as
+		Record<string, unknown> | undefined;
+	if (ctd?.reasoning_tokens !== undefined) {
+		state.usage.output_tokens_details = {
+			reasoning_tokens: ctd.reasoning_tokens as number,
+		};
+	}
+	if (usage.cost !== undefined) {
+		state.usage.cost = usage.cost as number;
+	}
+	if (usage.cost_details !== undefined) {
+		state.usage.cost_details =
+			usage.cost_details as StreamingState["usage"]["cost_details"];
+	}
 }

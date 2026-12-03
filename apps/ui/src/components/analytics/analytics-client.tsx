@@ -40,10 +40,12 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageModeToDaily } from "@/lib/usage-mode";
 
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { DailyActivity } from "@/types/activity";
 
@@ -89,7 +91,7 @@ export function AnalyticsClient({ projectId }: AnalyticsClientProps) {
 		shouldApplyDefaults,
 	} = useZonedRangeDefaults();
 	const { user } = useUser();
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 
 	// The per-member breakdown exposes every member's spend, so it carries the
 	// same entitlement as the API gate: enterprise, and an org owner/admin. This
@@ -100,9 +102,7 @@ export function AnalyticsClient({ projectId }: AnalyticsClientProps) {
 	const currentUserRole = teamData?.members.find(
 		(member) => member.userId === user?.id,
 	)?.role;
-	const canGroupByUser =
-		isEnterprise &&
-		(currentUserRole === "owner" || currentUserRole === "admin");
+	const canGroupByUser = isEnterprise && isOrganizationAdmin(currentUserRole);
 
 	const groupBy = resolveGroupBy(
 		parseGroupBy(searchParams.get("groupBy")),

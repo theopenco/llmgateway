@@ -1,0 +1,1707 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "ea8afb76-87a7-428a-8144-9ed6c00f8e04",
+  "prevIds": [
+    "1ee24511-d365-4a39-97c4-903bd2323e7a",
+    "867379af-0919-4aa6-8dbd-2da3d7287185"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "growth_campaign"
+      ],
+      "writes": [
+        "s|tbl|public.growth_campaign",
+        "n|tbl|public.growth_campaign",
+        "e|tbl|public.growth_campaign",
+        "n|rel|public.growth_campaign",
+        "n|type|public.growth_campaign",
+        "n|rel|public.growth_campaign_pkey",
+        "n|rel|public.growth_campaign_playbook_key_key"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "growth_prospect"
+      ],
+      "writes": [
+        "s|tbl|public.growth_prospect",
+        "n|tbl|public.growth_prospect",
+        "e|tbl|public.growth_prospect",
+        "n|rel|public.growth_prospect",
+        "n|type|public.growth_prospect",
+        "n|rel|public.growth_prospect_pkey",
+        "n|rel|public.growth_prospect_external_key_key"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "growth_send"
+      ],
+      "writes": [
+        "s|tbl|public.growth_send",
+        "n|tbl|public.growth_send",
+        "e|tbl|public.growth_send",
+        "n|rel|public.growth_send",
+        "n|type|public.growth_send",
+        "n|rel|public.growth_send_pkey",
+        "n|rel|public.growth_send_idempotency_key_key"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "growth_touch"
+      ],
+      "writes": [
+        "s|tbl|public.growth_touch",
+        "n|tbl|public.growth_touch",
+        "e|tbl|public.growth_touch",
+        "n|rel|public.growth_touch",
+        "n|type|public.growth_touch",
+        "n|rel|public.growth_touch_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_prospect",
+        "growth_prospect_status_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_prospect_status_idx",
+        "n|idx|public.growth_prospect_status_idx",
+        "e|idx|public.growth_prospect_status_idx",
+        "n|rel|public.growth_prospect_status_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_prospect",
+        "n|sch|public",
+        "n|col|public.growth_prospect.channel",
+        "n|col|public.growth_prospect.status"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_prospect",
+        "growth_prospect_follow_up_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_prospect_follow_up_idx",
+        "n|idx|public.growth_prospect_follow_up_idx",
+        "e|idx|public.growth_prospect_follow_up_idx",
+        "n|rel|public.growth_prospect_follow_up_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_prospect",
+        "n|sch|public",
+        "n|col|public.growth_prospect.next_follow_up_at"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_prospect",
+        "growth_prospect_campaign_id_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_prospect_campaign_id_idx",
+        "n|idx|public.growth_prospect_campaign_id_idx",
+        "e|idx|public.growth_prospect_campaign_id_idx",
+        "n|rel|public.growth_prospect_campaign_id_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_prospect",
+        "n|sch|public",
+        "n|col|public.growth_prospect.campaign_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_prospect",
+        "growth_prospect_campaign_email_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_prospect_campaign_email_idx",
+        "n|idx|public.growth_prospect_campaign_email_idx",
+        "e|idx|public.growth_prospect_campaign_email_idx",
+        "n|rel|public.growth_prospect_campaign_email_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_prospect",
+        "n|sch|public",
+        "n|col|public.growth_prospect.campaign_id",
+        "n|col|public.growth_prospect.contact_email"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_prospect",
+        "growth_prospect_unassigned_email_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_prospect_unassigned_email_idx",
+        "n|idx|public.growth_prospect_unassigned_email_idx",
+        "e|idx|public.growth_prospect_unassigned_email_idx",
+        "n|rel|public.growth_prospect_unassigned_email_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_prospect",
+        "n|sch|public",
+        "n|col|public.growth_prospect.contact_email"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_send",
+        "growth_send_attempted_at_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_send_attempted_at_idx",
+        "n|idx|public.growth_send_attempted_at_idx",
+        "e|idx|public.growth_send_attempted_at_idx",
+        "n|rel|public.growth_send_attempted_at_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_send",
+        "n|sch|public",
+        "n|col|public.growth_send.attempted_at"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_touch",
+        "growth_touch_prospect_id_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_touch_prospect_id_idx",
+        "n|idx|public.growth_touch_prospect_id_idx",
+        "e|idx|public.growth_touch_prospect_id_idx",
+        "n|rel|public.growth_touch_prospect_id_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_touch",
+        "n|sch|public",
+        "n|col|public.growth_touch.prospect_id",
+        "n|col|public.growth_touch.created_at"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_touch",
+        "growth_touch_created_at_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_touch_created_at_idx",
+        "n|idx|public.growth_touch_created_at_idx",
+        "e|idx|public.growth_touch_created_at_idx",
+        "n|rel|public.growth_touch_created_at_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_touch",
+        "n|sch|public",
+        "n|col|public.growth_touch.created_at"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_touch",
+        "growth_touch_message_id_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_touch_message_id_idx",
+        "n|idx|public.growth_touch_message_id_idx",
+        "e|idx|public.growth_touch_message_id_idx",
+        "n|rel|public.growth_touch_message_id_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_touch",
+        "n|sch|public",
+        "n|col|public.growth_touch.message_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "growth_touch",
+        "growth_touch_event_id_idx"
+      ],
+      "writes": [
+        "s|idx|public.growth_touch_event_id_idx",
+        "n|idx|public.growth_touch_event_id_idx",
+        "e|idx|public.growth_touch_event_id_idx",
+        "n|rel|public.growth_touch_event_id_idx"
+      ],
+      "reads": [
+        "n|tbl|public.growth_touch",
+        "n|sch|public",
+        "n|col|public.growth_touch.event_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "growth_prospect"
+      ],
+      "writes": [
+        "s|fk|public.growth_prospect.growth_prospect_campaign_id_growth_campaign_id_fkey",
+        "n|fk|public.growth_prospect.growth_prospect_campaign_id_growth_campaign_id_fkey",
+        "e|fk|public.growth_prospect.growth_prospect_campaign_id_growth_campaign_id_fkey",
+        "n|con|public.growth_prospect.growth_prospect_campaign_id_growth_campaign_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.growth_prospect",
+        "n|sch|public",
+        "n|tbl|public.growth_campaign",
+        "n|sch|public",
+        "n|col|public.growth_prospect.campaign_id",
+        "n|col|public.growth_campaign.id",
+        "e|uniqueness|public.growth_campaign.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "growth_send"
+      ],
+      "writes": [
+        "s|fk|public.growth_send.growth_send_prospect_id_growth_prospect_id_fkey",
+        "n|fk|public.growth_send.growth_send_prospect_id_growth_prospect_id_fkey",
+        "e|fk|public.growth_send.growth_send_prospect_id_growth_prospect_id_fkey",
+        "n|con|public.growth_send.growth_send_prospect_id_growth_prospect_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.growth_send",
+        "n|sch|public",
+        "n|tbl|public.growth_prospect",
+        "n|sch|public",
+        "n|col|public.growth_send.prospect_id",
+        "n|col|public.growth_prospect.id",
+        "e|uniqueness|public.growth_prospect.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "growth_send"
+      ],
+      "writes": [
+        "s|fk|public.growth_send.growth_send_campaign_id_growth_campaign_id_fkey",
+        "n|fk|public.growth_send.growth_send_campaign_id_growth_campaign_id_fkey",
+        "e|fk|public.growth_send.growth_send_campaign_id_growth_campaign_id_fkey",
+        "n|con|public.growth_send.growth_send_campaign_id_growth_campaign_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.growth_send",
+        "n|sch|public",
+        "n|tbl|public.growth_campaign",
+        "n|sch|public",
+        "n|col|public.growth_send.campaign_id",
+        "n|col|public.growth_campaign.id",
+        "e|uniqueness|public.growth_campaign.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "growth_touch"
+      ],
+      "writes": [
+        "s|fk|public.growth_touch.growth_touch_prospect_id_growth_prospect_id_fkey",
+        "n|fk|public.growth_touch.growth_touch_prospect_id_growth_prospect_id_fkey",
+        "e|fk|public.growth_touch.growth_touch_prospect_id_growth_prospect_id_fkey",
+        "n|con|public.growth_touch.growth_touch_prospect_id_growth_prospect_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.growth_touch",
+        "n|sch|public",
+        "n|tbl|public.growth_prospect",
+        "n|sch|public",
+        "n|col|public.growth_touch.prospect_id",
+        "n|col|public.growth_prospect.id",
+        "e|uniqueness|public.growth_prospect.id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "growth_campaign",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "growth_prospect",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "growth_send",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "growth_touch",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "created_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "updated_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "name",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "channel",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "status",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'active'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "goal",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "owner_email",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "utm_campaign",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "sequence",
+        "type": "json",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'[]'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "playbook_key",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "created_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "updated_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "campaign_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "channel",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "name",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "url",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "category",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "contact_name",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "contact_email",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "audience_size",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "status",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'new'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "priority",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'medium'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "sequence_step",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "last_contacted_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "next_follow_up_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "replied_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "won_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "cost",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "owner_email",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "notes",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "crm_account_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "external_key",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "created_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "prospect_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "campaign_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "attempted_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "mode",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "step",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "idempotency_key",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "message_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "created_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "prospect_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "kind",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "step",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "subject",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "body",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "author_email",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "message_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "event_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "growth_prospect_status_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "channel",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "status",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "growth_prospect_follow_up_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "next_follow_up_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": "next_follow_up_at IS NOT NULL",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "growth_prospect_campaign_id_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "campaign_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "growth_prospect_campaign_email_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "campaign_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "contact_email",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "campaign_id IS NOT NULL AND contact_email IS NOT NULL",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "growth_prospect_unassigned_email_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "contact_email",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "campaign_id IS NULL AND contact_email IS NOT NULL",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "growth_send_attempted_at_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "attempted_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "growth_touch_prospect_id_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "prospect_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "created_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "growth_touch_created_at_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "created_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "growth_touch_message_id_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "message_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "message_id IS NOT NULL",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "growth_touch_event_id_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "event_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "event_id IS NOT NULL",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "growth_prospect_campaign_id_growth_campaign_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "campaign_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "growth_campaign",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "SET NULL",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "growth_send_prospect_id_growth_prospect_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "prospect_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "growth_prospect",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "SET NULL",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "growth_send_campaign_id_growth_campaign_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "campaign_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "growth_campaign",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "SET NULL",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "growth_touch_prospect_id_growth_prospect_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "prospect_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "growth_prospect",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "growth_campaign_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "growth_prospect_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "growth_send_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "growth_touch_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_campaign",
+        "name": "growth_campaign_playbook_key_key",
+        "nameExplicit": false,
+        "columns": [
+          "playbook_key"
+        ],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_prospect",
+        "name": "growth_prospect_external_key_key",
+        "nameExplicit": false,
+        "columns": [
+          "external_key"
+        ],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_send",
+        "name": "growth_send_idempotency_key_key",
+        "nameExplicit": false,
+        "columns": [
+          "idempotency_key"
+        ],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    }
+  ]
+}

@@ -176,6 +176,7 @@ describe("credit top-up via Stripe Checkout", () => {
 
 	afterEach(async () => {
 		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
 		await db.delete(tables.transaction);
 		await deleteAll();
 	});
@@ -267,6 +268,52 @@ describe("credit top-up via Stripe Checkout", () => {
 			expect(topups).toHaveLength(1);
 		},
 	);
+
+	test("grants the first-purchase bonus once across concurrent top-ups", async () => {
+		vi.stubEnv("FIRST_TIME_CREDIT_BONUS_MULTIPLIER", "2");
+		const topUp = (id: string) => {
+			const event = paymentIntentEvent(
+				"payment_intent.succeeded",
+				checkoutMetadata,
+			);
+			const intent = event.data.object as Stripe.PaymentIntent;
+			return {
+				...event,
+				id: `evt_${id}`,
+				data: { object: { ...intent, id } },
+			} as Stripe.Event;
+		};
+
+		// Each request must see its own event, so parse the delivered body.
+		stripeMock.webhooks.constructEvent.mockImplementation((payload: string) =>
+			JSON.parse(payload),
+		);
+		const post = async (event: Stripe.Event) => {
+			const res = await stripeRoutes.request("/webhook", {
+				method: "POST",
+				headers: { "stripe-signature": "sig" },
+				body: JSON.stringify(event),
+			});
+			expect(res.status).toBe(200);
+		};
+		await Promise.all([post(topUp("pi_first")), post(topUp("pi_second"))]);
+
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		// Two $10 top-ups plus a single $10 first-purchase bonus.
+		expect(Number(org?.credits)).toBe(30);
+		const topups = await db.query.transaction.findMany({
+			where: {
+				organizationId: { eq: ORG_ID },
+				type: { eq: "credit_topup" },
+			},
+		});
+		expect(topups).toHaveLength(2);
+		expect(
+			topups.filter((row) => row.description?.includes("first-time bonus")),
+		).toHaveLength(1);
+	});
 
 	test("credits an auto top-up once when delivered concurrently", async () => {
 		const [pending] = await db

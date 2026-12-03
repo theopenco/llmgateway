@@ -30,10 +30,12 @@ import {
 import { Input } from "@/lib/components/input";
 import { StatusBadge } from "@/lib/components/status-badge";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import { isStealthProvider, providers } from "@llmgateway/models";
 import {
+	formatProviderKeyModelRateLimits,
 	formatProviderKeyRateLimits,
 	getProviderIcon,
 	ReorderableItem,
@@ -108,7 +110,10 @@ export function ProviderKeysList({
 	);
 	const { buildOrgUrl } = useDashboardNavigation();
 	const [search, setSearch] = useState("");
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"custom_providers",
+	);
 
 	// Must be built with the same init argument useQuery passes below: the key
 	// includes it, and setQueryData needs an exact match (invalidateQueries
@@ -531,6 +536,27 @@ export function ProviderKeysList({
 																			{formatProviderKeyRateLimits(providerKey)}
 																		</Badge>
 																	)}
+																	{formatProviderKeyModelRateLimits(
+																		providerKey.modelRateLimits,
+																	) && (
+																		<Badge
+																			variant="outline"
+																			className="text-xs tabular-nums"
+																			title={`Per-model rate limits: ${formatProviderKeyModelRateLimits(providerKey.modelRateLimits)}`}
+																		>
+																			{
+																				Object.keys(
+																					providerKey.modelRateLimits ?? {},
+																				).length
+																			}{" "}
+																			model limit
+																			{Object.keys(
+																				providerKey.modelRateLimits ?? {},
+																			).length === 1
+																				? ""
+																				: "s"}
+																		</Badge>
+																	)}
 																	{providerKey.baseUrl && (
 																		<Badge
 																			variant="outline"
@@ -655,6 +681,7 @@ export function ProviderKeysList({
 																				currentLimit={providerKey.usageLimit}
 																				currentUsage={providerKey.usage}
 																				currentRateLimits={providerKey}
+																				provider={provider.id}
 																			>
 																				<DropdownMenuItem
 																					onSelect={(e) => e.preventDefault()}
@@ -662,7 +689,8 @@ export function ProviderKeysList({
 																					{providerKey.usageLimit !== null ||
 																					formatProviderKeyRateLimits(
 																						providerKey,
-																					)
+																					) ||
+																					providerKey.modelRateLimits
 																						? "Edit limits"
 																						: "Set limits"}
 																				</DropdownMenuItem>

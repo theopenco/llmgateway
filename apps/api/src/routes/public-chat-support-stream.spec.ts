@@ -289,6 +289,7 @@ describe("public chat support diagnostics", () => {
 		const [conversation] = await db
 			.insert(tables.chatSupportConversation)
 			.values({
+				userId: "test-user-id",
 				clientId,
 				escalatedAt: new Date(),
 			})

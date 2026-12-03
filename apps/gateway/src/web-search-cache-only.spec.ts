@@ -36,48 +36,62 @@ describe("cache-only web search (external_web_access: false)", () => {
 				res.writeHead(200, { "content-type": "application/json" });
 				res.end(
 					JSON.stringify(
-						url.endsWith("/responses")
+						url.endsWith("/messages")
 							? {
-									id: "resp_mock",
-									object: "response",
-									created_at: 0,
-									status: "completed",
-									model: "gpt-5",
-									output: [
-										{
-											type: "message",
-											id: "msg_mock",
-											role: "assistant",
-											status: "completed",
-											content: [
-												{ type: "output_text", text: "Done.", annotations: [] },
-											],
-										},
-									],
-									usage: {
-										input_tokens: 9,
-										output_tokens: 4,
-										total_tokens: 13,
-									},
-								}
-							: {
-									id: "chatcmpl-mock",
-									object: "chat.completion",
-									created: 0,
+									id: "msg_mock",
+									type: "message",
+									role: "assistant",
 									model: "deepseek-v4-pro",
-									choices: [
-										{
-											index: 0,
-											message: { role: "assistant", content: "Done." },
-											finish_reason: "stop",
+									content: [{ type: "text", text: "Done." }],
+									stop_reason: "end_turn",
+									usage: { input_tokens: 9, output_tokens: 4 },
+								}
+							: url.endsWith("/responses")
+								? {
+										id: "resp_mock",
+										object: "response",
+										created_at: 0,
+										status: "completed",
+										model: "gpt-5",
+										output: [
+											{
+												type: "message",
+												id: "msg_mock",
+												role: "assistant",
+												status: "completed",
+												content: [
+													{
+														type: "output_text",
+														text: "Done.",
+														annotations: [],
+													},
+												],
+											},
+										],
+										usage: {
+											input_tokens: 9,
+											output_tokens: 4,
+											total_tokens: 13,
 										},
-									],
-									usage: {
-										prompt_tokens: 9,
-										completion_tokens: 4,
-										total_tokens: 13,
+									}
+								: {
+										id: "chatcmpl-mock",
+										object: "chat.completion",
+										created: 0,
+										model: "deepseek-v4-pro",
+										choices: [
+											{
+												index: 0,
+												message: { role: "assistant", content: "Done." },
+												finish_reason: "stop",
+											},
+										],
+										usage: {
+											prompt_tokens: 9,
+											completion_tokens: 4,
+											total_tokens: 13,
+										},
 									},
-								},
 					),
 				);
 			});
@@ -175,9 +189,12 @@ describe("cache-only web search (external_web_access: false)", () => {
 		});
 
 		expect(res.status).toBe(200);
+		// DeepSeek searches on its Anthropic Messages API.
 		const { url, body } = captured.at(-1)!;
-		expect(url).toMatch(/\/responses$/);
-		expect(body.tools).toContainEqual({ type: "web_search" });
+		expect(url).toMatch(/\/messages$/);
+		expect(body.tools).toContainEqual(
+			expect.objectContaining({ name: "web_search" }),
+		);
 	});
 
 	test("forwards it to OpenAI's Responses API", async () => {

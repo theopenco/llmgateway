@@ -369,4 +369,38 @@ describe("prompt management", () => {
 		});
 		expect(res.status).toBe(404);
 	});
+
+	test("resolves the prompt from the key the request authenticates as", async () => {
+		await seedKeys();
+		await seedPrompt();
+		await db.insert(tables.project).values({
+			id: "other-project",
+			name: "Other",
+			organizationId: "org-id",
+			mode: "api-keys",
+		});
+		await db
+			.update(tables.prompt)
+			.set({ projectId: "other-project" })
+			.where(eq(tables.prompt.id, "prompt-id"));
+		await db.insert(tables.apiKey).values({
+			id: "other-token-id",
+			...hashApiKeyForStorage("other-token"),
+			projectId: "other-project",
+			description: "Other project key",
+			createdBy: "user-id",
+		});
+
+		// A malformed Authorization header leaves real-token in x-api-key as the
+		// authenticated key; other-token must not pick the prompt's project.
+		const res = await chat(
+			{ prompt: { id: "prompt-id", variables: { product: "x", topic: "y" } } },
+			{
+				Authorization: "Bearer other-tokenBearer x",
+				"x-api-key": "real-token",
+			},
+		);
+		expect(res.status).toBe(404);
+		expect(res.headers.get("x-llmgateway-prompt-id")).toBeNull();
+	});
 });

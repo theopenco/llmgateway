@@ -4,6 +4,8 @@ import {
 	type VertexTokenType,
 } from "@llmgateway/models";
 
+import { getUpstreamClientRequestIdHeader } from "./upstream-request-id.js";
+
 import type { ProviderKeyOptions } from "@llmgateway/db";
 
 export interface ProviderHeaderOptions {
@@ -31,6 +33,11 @@ export interface ProviderHeaderOptions {
 	 * Priority PayGo). Other values and other providers ignore this.
 	 */
 	serviceTier?: string;
+	/**
+	 * Per-attempt id from `createUpstreamClientRequestId`, sent in the
+	 * provider's client request id header. Ignored for providers without one.
+	 */
+	clientRequestId?: string | null;
 }
 
 /**
@@ -44,6 +51,10 @@ export function getProviderHeaders(
 	const requestIdHeader: Record<string, string> = {};
 	if (options?.requestId) {
 		requestIdHeader["x-request-id"] = options.requestId;
+	}
+	const clientRequestIdHeader = getUpstreamClientRequestIdHeader(provider);
+	if (options?.clientRequestId && clientRequestIdHeader) {
+		requestIdHeader[clientRequestIdHeader] = options.clientRequestId;
 	}
 
 	switch (provider) {
@@ -110,7 +121,6 @@ export function getProviderHeaders(
 				"Content-Type": "application/json",
 			};
 		case "azure":
-		case "azure-ai-foundry":
 			return {
 				...requestIdHeader,
 				"api-key": token,
@@ -127,14 +137,6 @@ export function getProviderHeaders(
 			return {
 				...requestIdHeader,
 				"xi-api-key": token,
-			};
-		case "ranoai":
-			return {
-				...requestIdHeader,
-				Authorization: `Bearer ${token}`,
-				// RanoAI serves compressed responses that Node can receive as raw
-				// bytes, so request an uncompressed body for reliable JSON/SSE parsing.
-				"Accept-Encoding": "identity",
 			};
 		case "openai":
 		case "inference.net":
