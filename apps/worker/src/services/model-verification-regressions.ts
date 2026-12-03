@@ -58,9 +58,9 @@ function failingDeclaredChecks(
 	current: Verification,
 ): { id: string; labels: string[] }[] {
 	const declared = new Set(
-		createQueuedModelVerificationChecks(current.target).map(
-			(check) => check.id,
-		),
+		createQueuedModelVerificationChecks(current.target, {
+			postQuantumTls: current.providerCompanyId !== null,
+		}).map((check) => check.id),
 	);
 	return current.checks
 		.filter((check) => declared.has(check.id))

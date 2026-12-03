@@ -240,6 +240,7 @@ export async function scheduleDailyModelVerifications(
 						}),
 						checks: createQueuedModelVerificationChecks(
 							dailyVerificationTarget(live.target),
+							{ postQuantumTls: Boolean(live.claim?.providerCompanyId) },
 						),
 						credentialSource,
 					})
