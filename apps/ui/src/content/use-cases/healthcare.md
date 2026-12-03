@@ -16,8 +16,8 @@ benefits:
     description: "The gateway stores request metadata by default, not prompts or completions. Full payload retention is an Enterprise setting."
   - title: Run it in your own infrastructure
     description: "The AGPLv3 core can be self-hosted, so requests pass through infrastructure you operate."
-  - title: See each provider's HIPAA status
-    description: "Provider pages list what each provider states about HIPAA, next to SOC 2, ISO 27001, GDPR, training, logging and retention."
+  - title: See a provider's declared HIPAA status
+    description: "When a provider has stated its HIPAA status, its page shows it next to SOC 2, ISO 27001, GDPR, training, logging and retention."
   - title: Pick the model per task
     description: "A frontier model for a long record, a small one for every message. The healthcare models page compares price and context size."
 faqs:
@@ -30,7 +30,7 @@ faqs:
   - question: Can sensitive data be removed from prompts automatically?
     answer: "Guardrails on the Enterprise plan can detect personal data in a request and block or redact it before the request reaches a provider."
   - question: Does the gateway store prompts and responses?
-    answer: "By default it stores request metadata such as model, tokens, cost and latency, not prompts or completions. Full payload retention is an Enterprise setting. Responses API state is kept for 30 days unless a request sends store: false. The open-source core can be self-hosted if you need requests to stay inside your own infrastructure."
+    answer: "By default it stores request metadata such as model, tokens, cost and latency, not prompts or completions. Full payload retention is an Enterprise setting. Responses API state is kept for 30 days unless a request sends store: false. The open-source core can be self-hosted so the gateway and its logs run in your own infrastructure; each request still goes to the model provider it is routed to, unless that model also runs in your environment."
 ---
 
 ## Sensitive data needs a controlled path to the model
@@ -59,9 +59,9 @@ A long patient record needs a strong reasoning model with a large context window
 
 By default the gateway stores request metadata, not prompts or completions. Full payload retention is an **Enterprise** setting, and Responses API state is kept for 30 days unless a request sends `store: false`; see [data retention](https://docs.llmgateway.io/features/data-retention). Audit logs on the **Enterprise plan** record configuration and access changes for review.
 
-## Self-host when requests must stay inside
+## Self-host the gateway
 
-The core gateway is open source under AGPLv3 and can run in your own infrastructure.
+The core gateway is open source under AGPLv3 and can run in your own infrastructure, so the gateway and its logs stay there. Each request still goes to the model provider it is routed to; data stays inside only when the model runs in your environment too.
 
 ## What the gateway does not do
 

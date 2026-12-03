@@ -283,7 +283,7 @@ export const modelCategoryContent = {
 			{
 				question: "Can I keep patient data inside my own infrastructure?",
 				answer:
-					"Yes. The gateway core is open source under AGPLv3 and can be self-hosted, and on the Enterprise plan a custom provider can point at an OpenAI-compatible model you run yourself. On the hosted service the gateway stores request metadata by default, not prompts or completions; full payload retention is an Enterprise setting, and Responses API state is kept for 30 days unless a request sends store: false. Enterprise guardrails can redact personal data before a request reaches a provider.",
+					"Only when the model runs there too. The gateway core is open source under AGPLv3 and can be self-hosted, but a request still goes to whichever provider serves the model. On the Enterprise plan a custom provider can point at an OpenAI-compatible model you run yourself. On the hosted service the gateway stores request metadata by default, not prompts or completions; full payload retention is an Enterprise setting, and Responses API state is kept for 30 days unless a request sends store: false. Enterprise guardrails can redact personal data before a request reaches a provider.",
 			},
 		],
 	},
