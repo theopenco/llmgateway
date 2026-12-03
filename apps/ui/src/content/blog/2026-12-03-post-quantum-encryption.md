@@ -87,7 +87,7 @@ With it set, outgoing connections offer only hybrid ML-KEM groups (`X25519MLKEM7
 
 The setting covers more than chat requests: realtime WebSocket sessions, custom providers and your own base URLs, the worker's polling of long-running video jobs, downloads of image and document URLs sent in requests, and webhook deliveries. It does not cover clients that open their own sockets, such as the Stripe and Google Cloud Storage SDKs. None of those carries a prompt to a provider.
 
-## Airside carriers must support it
+## Airside carriers are checked for it
 
 [Airside](https://docs.llmgateway.io/features/airside) is the portal where inference providers list their own endpoints on LLM Gateway. Those endpoints serve prompts, so every carrier verification run now ends with a required **post-quantum TLS** check. It handshakes the endpoint the gateway will call, offering only hybrid ML-KEM groups on TLS 1.3, and fails unless one is negotiated.
 
