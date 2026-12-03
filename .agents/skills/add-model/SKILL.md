@@ -267,6 +267,20 @@ wrong or missing regional key, not a broken mapping.
   which is not a valid test of the mapping.
 - Test every region separately: `TEST_MODELS="alibaba/<model>:<region>"`.
 
+## Inference locations
+
+Every `regionConfig` region needs an entry in `REGION_INFERENCE_LOCATIONS`
+(`packages/models/src/inference-location.ts`); an `eu` entry cites the
+provider's own docs. A region is `eu` only if inference cannot leave the EU: UK
+and Switzerland are `uk` and `ch`.
+
+- Bedrock `eu` profile: destinations differ per model. Before adding an `eu`
+  region, check the model card's "Geo: EU" table: the eu-central-1 source row
+  must list EU regions only. Then add the model to the verified list in
+  `inference-location.spec.ts`.
+- Alibaba `eu-frankfurt` is EU only when the Frankfurt workspace uses the EU
+  service deployment scope; the Global scope can run anywhere.
+
 ## 7. Verify
 
 Use the `verify` skill to launch an isolated stack so another worktree cannot

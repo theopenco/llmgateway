@@ -117,6 +117,7 @@ import { sendTransactionalEmail } from "@/utils/email.js";
 
 import {
 	hasMessageContentVerification,
+	hasPostQuantumTlsVerification,
 	DAILY_MODEL_VERIFICATION_PREFIX,
 	autoApprovedFilingFields,
 	materializeAirsideModel,
@@ -3232,7 +3233,8 @@ airside.openapi(createModel, async (c) => {
 	});
 	if (
 		!verificationTargetsMatch(verification.target, target) ||
-		!hasMessageContentVerification(target, verification.checks)
+		!hasMessageContentVerification(target, verification.checks) ||
+		!hasPostQuantumTlsVerification(verification.checks)
 	) {
 		throw new HTTPException(409, {
 			message:
@@ -3837,7 +3839,8 @@ async function requirePassingPreflight(
 	if (
 		latest?.status !== "passed" ||
 		!verificationTargetCovers(latest.target, required) ||
-		!hasMessageContentVerification(required, latest.checks)
+		!hasMessageContentVerification(required, latest.checks) ||
+		!hasPostQuantumTlsVerification(latest.checks)
 	) {
 		throw new HTTPException(409, {
 			message: `Run preflight on this model as you are submitting it, and let it pass, before you ${action}.`,
