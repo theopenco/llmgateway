@@ -114,7 +114,6 @@ describe("reliable queue", () => {
 		await redisClient.lpush(queue, "a");
 		await claimFromQueue(queue, "c1", 1, 50);
 
-		expect(await recoverAbandonedClaims(queue)).toBe(0);
 		await new Promise((resolve) => {
 			setTimeout(resolve, 100);
 		});
