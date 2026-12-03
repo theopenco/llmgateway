@@ -19,6 +19,7 @@ import {
 	gte,
 	inArray,
 	isNotNull,
+	lte,
 	ne,
 	notInArray,
 	sql,
@@ -1609,19 +1610,33 @@ adminOrgDetails.openapi(getOrganizationLinkedAccounts, async (c) => {
 		isNotNull(tables.session.ipAddress),
 		ne(tables.session.ipAddress, ""),
 	);
+	// Latest sessions per member, so one busy member cannot crowd out the rest.
+	const rankedSessions = db
+		.select({
+			userId: tables.session.userId,
+			createdAt: tables.session.createdAt,
+			updatedAt: tables.session.updatedAt,
+			ipAddress: tables.session.ipAddress,
+			userAgent: tables.session.userAgent,
+			rank: sql<number>`row_number() over (partition by ${tables.session.userId} order by ${tables.session.createdAt} desc)`.as(
+				"rank",
+			),
+		})
+		.from(tables.session)
+		.where(inArray(tables.session.userId, memberIds))
+		.as("ranked_sessions");
 	const [sessions, ipRows, otherOrgs] = await Promise.all([
 		db
 			.select({
-				userId: tables.session.userId,
-				createdAt: tables.session.createdAt,
-				updatedAt: tables.session.updatedAt,
-				ipAddress: tables.session.ipAddress,
-				userAgent: tables.session.userAgent,
+				userId: rankedSessions.userId,
+				createdAt: rankedSessions.createdAt,
+				updatedAt: rankedSessions.updatedAt,
+				ipAddress: rankedSessions.ipAddress,
+				userAgent: rankedSessions.userAgent,
 			})
-			.from(tables.session)
-			.where(inArray(tables.session.userId, memberIds))
-			.orderBy(desc(tables.session.createdAt))
-			.limit(LINKED_MEMBER_LIMIT * LINKED_SESSIONS_PER_MEMBER),
+			.from(rankedSessions)
+			.where(lte(rankedSessions.rank, LINKED_SESSIONS_PER_MEMBER))
+			.orderBy(desc(rankedSessions.createdAt)),
 		db
 			.select({
 				ipAddress: tables.session.ipAddress,
@@ -1661,7 +1676,14 @@ adminOrgDetails.openapi(getOrganizationLinkedAccounts, async (c) => {
 				.where(
 					and(
 						inArray(tables.session.ipAddress, ipAddresses),
-						notInArray(tables.session.userId, memberIds),
+						// All current members, not only the capped display list.
+						notInArray(
+							tables.session.userId,
+							db
+								.select({ userId: tables.userOrganization.userId })
+								.from(tables.userOrganization)
+								.where(eq(tables.userOrganization.organizationId, orgId)),
+						),
 					),
 				)
 				.groupBy(tables.session.userId)

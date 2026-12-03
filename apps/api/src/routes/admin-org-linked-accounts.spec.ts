@@ -114,6 +114,43 @@ describe("GET /admin/organizations/{orgId}/linked-accounts", () => {
 		]);
 	});
 
+	it("keeps each member's latest sessions when another member has many", async () => {
+		await insertUser("second-member", "second@example.com");
+		await db.insert(tables.userOrganization).values({
+			userId: "second-member",
+			organizationId: ORG_ID,
+			role: "developer",
+		});
+		await insertSession("second-member", "192.0.2.50", new Date("2025-06-01"));
+		for (let i = 0; i < 25; i++) {
+			await insertSession(
+				"member-user",
+				`10.0.0.${i}`,
+				new Date(2026, 1, i + 1),
+			);
+		}
+
+		const res = await app.request(
+			`/admin/organizations/${ORG_ID}/linked-accounts`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(res.status).toBe(200);
+		const body = await res.json();
+		const byEmail = Object.fromEntries(
+			body.members.map((m: { email: string; sessions: unknown[] }) => [
+				m.email,
+				m.sessions.length,
+			]),
+		);
+		expect(byEmail).toEqual({
+			"member@example.com": 20,
+			"second@example.com": 1,
+		});
+		expect(
+			body.sharedIpAccounts.map((a: { email: string }) => a.email),
+		).not.toContain("second@example.com");
+	});
+
 	it("returns 404 for an unknown organization", async () => {
 		const res = await app.request(
 			"/admin/organizations/missing-org/linked-accounts",
