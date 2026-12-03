@@ -10,7 +10,17 @@ import {
 import { deleteAll } from "./testing.js";
 
 import type * as PaymentsModule from "./routes/payments.js";
+import type * as InvoiceModule from "./utils/invoice.js";
 import type Stripe from "stripe";
+
+const invoiceMock = vi.hoisted(() => ({
+	generateAndEmailInvoice: vi.fn(),
+}));
+
+vi.mock("./utils/invoice.js", async (importOriginal) => ({
+	...(await importOriginal<typeof InvoiceModule>()),
+	generateAndEmailInvoice: invoiceMock.generateAndEmailInvoice,
+}));
 
 const stripeMock = vi.hoisted(() => ({
 	products: { retrieve: vi.fn() },
@@ -190,6 +200,77 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 			handleInvoicePaymentSucceeded(paidEvent(invoice)),
 			handleInvoicePaymentSucceeded(paidEvent(invoice)),
 		]);
+
+		const rows = await db.query.transaction.findMany({
+			where: { stripeInvoiceId: { eq: INVOICE_ID } },
+		});
+		expect(rows).toHaveLength(1);
+	});
+
+	test("emails one invoice with the Stripe invoice lines", async () => {
+		const line = makeInvoice().lines.data[0];
+		const invoice = makeInvoice({
+			lines: {
+				data: [
+					{ ...line, description: "Enterprise subscription", amount: 200000 },
+					{ ...line, description: "Card payment fee", amount: 10000 },
+				],
+			},
+		});
+
+		await handleInvoicePaymentSucceeded(paidEvent(invoice));
+		await handleInvoicePaymentSucceeded(paidEvent(invoice));
+
+		const row = await db.query.transaction.findFirst({
+			where: { stripeInvoiceId: { eq: INVOICE_ID } },
+		});
+		expect(invoiceMock.generateAndEmailInvoice).toHaveBeenCalledTimes(1);
+		expect(invoiceMock.generateAndEmailInvoice).toHaveBeenCalledWith(
+			expect.objectContaining({
+				invoiceNumber: row?.id,
+				invoiceDate: new Date(PAID_AT * 1000),
+				organizationId: ORG_ID,
+				organizationName: "Enterprise Co",
+				billingEmail: "billing@enterprise.test",
+				currency: "USD",
+				lineItems: [
+					{ description: "Enterprise subscription", amount: 2000 },
+					{ description: "Card payment fee", amount: 100 },
+				],
+			}),
+		);
+	});
+
+	test("invoices the amount paid as one line when the Stripe lines do not add up", async () => {
+		const line = makeInvoice().lines.data[0];
+		await handleInvoicePaymentSucceeded(
+			paidEvent(
+				makeInvoice({
+					lines: {
+						data: [{ ...line, description: undefined, amount: 250000 }],
+					},
+				}),
+			),
+		);
+
+		expect(invoiceMock.generateAndEmailInvoice).toHaveBeenCalledWith(
+			expect.objectContaining({
+				lineItems: [
+					{
+						description: "Enterprise license fee (Stripe invoice)",
+						amount: 2100,
+					},
+				],
+			}),
+		);
+	});
+
+	test("still records the fee when the invoice email fails", async () => {
+		invoiceMock.generateAndEmailInvoice.mockRejectedValueOnce(
+			new Error("smtp down"),
+		);
+
+		await handleInvoicePaymentSucceeded(paidEvent(makeInvoice()));
 
 		const rows = await db.query.transaction.findMany({
 			where: { stripeInvoiceId: { eq: INVOICE_ID } },
