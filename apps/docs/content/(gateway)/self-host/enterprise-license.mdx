@@ -136,5 +136,13 @@ version containing its public verification key. Then install the new token. Old
 public keys remain in images during the rotation window, so replicas can be
 upgraded before the license changes.
 
+Licenses issued from December 2026 carry two signatures over the same content,
+Ed25519 and the post-quantum ML-DSA-65, and both must verify. Verifying them
+needs an image from that release or later; an older image reports the license as
+`invalid`. Licenses issued earlier carry only the Ed25519 signature. They keep
+working through their expiry and the seven-day grace period, but stop on
+1 January 2028 if that comes first: from that date they report `invalid`, even
+during grace. Ask sales for a replacement before then.
+
 Treat the signed token like a password: store it in your secret manager, do not
 commit it, and do not include it in logs or support messages.

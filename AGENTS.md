@@ -89,7 +89,7 @@ Keep scratch files (PR bodies, logs) under the worktree's `.context/`; `/tmp` is
 
 Production domain mapping (counterintuitive): `api.llmgateway.io` serves `apps/gateway`, and `internal.llmgateway.io` serves `apps/api`. Production runs entirely on GCP; see the `infrastructure` skill.
 
-Stack: Hono, PostgreSQL with Drizzle ORM, Redis, Better Auth (with passkeys), Zod, Next.js App Router with TanStack Query, Radix UI and Tailwind, Turbo with pnpm workspaces, Vitest, ESLint, Prettier.
+Stack: Hono, PostgreSQL with Drizzle ORM, Redis, Better Auth (with passkeys), Zod, Next.js 16.5 App Router with TanStack Query, Radix UI and Tailwind, Turbo with pnpm workspaces, Vitest, ESLint, Prettier.
 
 When creating a package in `packages/`, copy `package.json`, `tsconfig.json`, `.prettierignore`, `.lintstagedrc.json`, and `eslint.config.mjs` from an existing package such as `packages/models`.
 
