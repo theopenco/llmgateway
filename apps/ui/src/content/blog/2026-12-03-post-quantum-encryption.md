@@ -89,9 +89,9 @@ The setting covers more than chat requests: realtime WebSocket sessions, custom 
 
 ## Airside carriers are checked for it
 
-[Airside](https://docs.llmgateway.io/features/airside) is the portal where inference providers list their own endpoints on LLM Gateway. Those endpoints serve prompts, so every carrier verification run now ends with a required **post-quantum TLS** check. It handshakes the endpoint the gateway will call, offering only hybrid ML-KEM groups on TLS 1.3, and fails unless one is negotiated.
+[Airside](https://docs.llmgateway.io/features/airside) is the portal where inference providers list their own endpoints on LLM Gateway. Those endpoints serve prompts, so every carrier verification run now ends with a **post-quantum TLS** check. It handshakes the endpoint the gateway will call, offering only hybrid ML-KEM groups on TLS 1.3, and warns unless one is negotiated.
 
-A failed check blocks new listings, widened claims and relists. Daily verification reports it for listings already in service. For a new provider on the platform, post-quantum key exchange is an entry requirement, not a roadmap item.
+For now a carrier without it can still list, so providers have time to upgrade. The check will later become a requirement for new listings, widened claims and relists.
 
 ## Secrets at rest were already safe
 

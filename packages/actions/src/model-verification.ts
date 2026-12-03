@@ -2164,7 +2164,10 @@ export function hasPostQuantumTlsVerification(
 		!POST_QUANTUM_TLS_REQUIRED ||
 		checks.some(
 			(check) =>
-				check.id === POST_QUANTUM_TLS_CHECK.id && check.status === "passed",
+				// A warning-only pass from before the requirement does not count.
+				check.id === POST_QUANTUM_TLS_CHECK.id &&
+				check.status === "passed" &&
+				!check.warning,
 		)
 	);
 }
