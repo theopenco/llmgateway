@@ -43,7 +43,7 @@ Every requirement is **fail-closed**: a provider passes only if its published da
 
 Some models retain data on a provider that is otherwise zero-retention, for example models that require AWS human review on Bedrock. The data policy is checked per model, so **Zero data retention (ZDR)** routes those models only to providers that meet it for that model, even when the provider passes in the **Provider Impact** preview.
 
-Before enabling **Zero data retention (ZDR)**, set the organization's data retention to **Metadata Only** and disable response caching in every project. While ZDR is active, **Retain All Data** and project response caching are unavailable, gateway response caching is bypassed, provider prompt-cache markers are stripped, Responses API requests must set `store: false`, and asynchronous video generation is unavailable because video jobs require temporary output storage. Disable ZDR before turning payload retention or caching back on. ZDR is a separate Enterprise compliance policy and is unchanged by the Enterprise requirement for **Retain All Data** itself.
+Before enabling **Zero data retention (ZDR)**, set the organization's data retention to **Metadata Only** and disable response caching in every project. While ZDR is active, **Retain All Data** and project response caching are unavailable, gateway response caching is bypassed, provider prompt-cache markers are stripped, Responses API requests must set `store: false`, and asynchronous video generation is unavailable because video jobs require temporary output storage. Disable ZDR before turning payload retention or caching back on. ZDR is a separate Enterprise compliance policy and is unchanged by the Enterprise requirement for **Retain All Data** itself. ZDR does not stop the gateway content filter from keeping an encrypted copy of requests flagged for child safety; see [Flagged Content](/features/data-retention#flagged-content).
 
 Existing policies that use the deprecated **No prompt logging** rule continue to enforce their original provider-routing behavior. The legacy rule is no longer available for new configuration and does not enable the gateway-level ZDR controls described above.
 
@@ -138,7 +138,9 @@ Each block is recorded as a **security event** so administrators can review what
 
 ## Web search engines
 
-When a model without native web search gets a `web_search` tool, LLM Gateway sends your latest user message to a [search engine](/features/web-search#gateway-run-search). Your policies apply to that engine with the same rules as a provider:
+When a model without native web search gets a `web_search` tool, LLM Gateway sends the queries the model writes to a [search engine](/features/web-search#gateway-run-search). On the [single-search path](/features/web-search#gateway-run-search) (models that cannot call tools, `/v1/responses`, `n` above 1, and a few other cases listed there), a query model on Google AI Studio writes the queries from the latest turns instead. Your policies apply to both with the same rules as a provider:
+
+- **The query model**, used only on the single-search path, is checked as the Google AI Studio provider. When the policy rejects it, the gateway skips it and searches your latest user message instead.
 
 - **Perplexity** is checked as the Perplexity provider: blocking or not allowing Perplexity also stops its searches.
 - **Exa** is checked against its own data policy: it may retain queries and use them for training. Provider lists address it as `exa`, so a provider allow list blocks it.
@@ -224,6 +226,10 @@ LLM Gateway generates an opaque, random identifier once per organization. It is 
 - **Credits:** upstream APIs that support abuse attribution receive the fixed organization identifier when forwarding is enabled on the gateway-managed credential, mapped to the field or header their API expects. Your client identifier is not forwarded as their safety identifier.
 - **Bring your own key (BYOK):** neither the gateway identifier nor your client identifier is sent as a provider safety identifier.
 - **Hybrid:** the credential used on each attempt determines the behavior, including retries and fallback. An attempt using your provider key follows BYOK behavior; one using LLM Gateway’s credentials follows credits behavior.
+
+### Upstream request IDs
+
+Every upstream attempt to OpenAI or Azure OpenAI except video jobs, in credits and BYOK mode, carries a fresh random `lgr_…` ID in the provider's client request ID header (`X-Client-Request-Id` or `x-ms-client-request-id`), stored on that attempt's request log. HTTP requests also store the provider's own `x-request-id` when its response includes one, so a provider report quoting either ID maps to the exact request, API key and organization. Realtime WebSocket sessions store only the client request ID, which maps to the session's log rows, API key and organization. The gateway generates the client request ID; clients cannot set it.
 
 ## Access Control
 

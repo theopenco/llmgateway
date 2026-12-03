@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 
 import { redisClient } from "@/auth/config.js";
@@ -9,7 +11,8 @@ import {
 import { fakeResendContacts } from "@/testing-resend.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { cdb, db, eq, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 describe("user passkey deletion", () => {
 	let token: string;
@@ -169,6 +172,43 @@ describe("user account deletion", () => {
 		expect(sessionCookie).toBeDefined();
 		// Cleared cookies are set to an empty value with an immediate expiry.
 		expect(sessionCookie).toMatch(/session_token=;|Max-Age=0/);
+	});
+
+	it("DELETE /user/me evicts cached lookups of the user's API keys", async () => {
+		await db.insert(tables.organization).values({
+			id: "deleted-user-org",
+			name: "Shared Org",
+			billingEmail: "shared@example.com",
+		});
+		await db.insert(tables.project).values({
+			id: "deleted-user-project",
+			name: "Project",
+			organizationId: "deleted-user-org",
+		});
+		// Fresh per run: the cached lookup outlives deleteAll() in Redis.
+		const stored = hashApiKeyForStorage(`deleted-user-token-${randomUUID()}`);
+		await db.insert(tables.apiKey).values({
+			id: "deleted-user-key",
+			...stored,
+			projectId: "deleted-user-project",
+			description: "Key",
+			createdBy: "test-user-id",
+		});
+		const readCached = async () =>
+			await cdb
+				.select()
+				.from(tables.apiKey)
+				.where(eq(tables.apiKey.tokenHash, stored.tokenHash))
+				.limit(1);
+		expect(await readCached()).toHaveLength(1);
+
+		const res = await app.request("/user/me", {
+			method: "DELETE",
+			headers: { Cookie: token },
+		});
+		expect(res.status).toBe(200);
+
+		expect(await readCached()).toHaveLength(0);
 	});
 
 	it("DELETE /user/me should require authentication", async () => {

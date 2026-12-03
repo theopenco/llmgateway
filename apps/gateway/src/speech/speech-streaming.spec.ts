@@ -1,3 +1,6 @@
+import { request } from "node:http";
+
+import { serve } from "@hono/node-server";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
@@ -7,6 +10,8 @@ import { waitForLogs } from "@/test-utils/test-helpers.js";
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+
+import type { AddressInfo } from "node:net";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const delta = (text: string) =>
@@ -289,6 +294,64 @@ function speechStreamingTests() {
 			responseSize: 5,
 		});
 		expect(Number(log.inputCost)).toBeGreaterThan(0);
+	});
+
+	test("resets a served response that truncates, without an unhandled error log", async () => {
+		await seed();
+		let source!: ReadableStreamDefaultController<Uint8Array>;
+		upstream(
+			new ReadableStream({
+				start(controller) {
+					source = controller;
+					controller.enqueue(encode(delta("FIRST")));
+				},
+			}),
+			true,
+		);
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+		const server = serve({ fetch: app.fetch, port: 0 });
+		try {
+			await new Promise((resolve) => server.once("listening", resolve));
+			const { port } = server.address() as AddressInfo;
+			let audio = "";
+			const outcome = await new Promise<string>((resolve) => {
+				const req = request(
+					`http://127.0.0.1:${port}/v1/audio/speech`,
+					{
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							Authorization: "Bearer test-token-speech-stream",
+						},
+					},
+					(res) => {
+						res.once("data", () => source.close());
+						res.on("data", (chunk: Buffer) => (audio += chunk.toString()));
+						res.on("end", () => resolve(res.complete ? "complete" : "reset"));
+						res.on("error", () => resolve("reset"));
+					},
+				);
+				req.on("error", () => resolve("reset"));
+				req.end(
+					JSON.stringify({
+						model: "azure/gpt-4o-mini-tts",
+						input: "Hello streaming audio",
+					}),
+				);
+			});
+			expect(outcome).toBe("reset");
+			expect(audio).toBe("FIRST");
+			const [log] = await waitForLogs(1);
+			expect(log).toMatchObject({
+				hasError: true,
+				canceled: false,
+				finishReason: "upstream_error",
+				estimatedCost: true,
+			});
+			expect(errors).not.toHaveBeenCalled();
+		} finally {
+			server.close();
+		}
 	});
 
 	test("records zero delivered bytes when native usage truncates before consumption", async () => {

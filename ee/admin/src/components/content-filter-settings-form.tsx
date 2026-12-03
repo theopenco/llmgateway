@@ -72,8 +72,12 @@ interface ContentFilterSettingsFormProps {
 		internalScope: Scope;
 		openaiScope: Scope;
 		moderateImages: boolean;
+		moderateEmbeddings: boolean;
 		blockGroups: BlockGroup[] | null;
 		csamScoreThreshold: number;
+		preserveFlaggedPayloads: boolean;
+		preserveFlaggedPayloadsEnterprise: boolean;
+		preserveFlaggedGroups: BlockGroup[];
 		providers: ContentFilterProvider[];
 	};
 }
@@ -111,12 +115,24 @@ export function ContentFilterSettingsForm({
 	);
 	const [openaiScope, setOpenaiScope] = useState<Scope>(settings.openaiScope);
 	const [moderateImages, setModerateImages] = useState(settings.moderateImages);
+	const [moderateEmbeddings, setModerateEmbeddings] = useState(
+		settings.moderateEmbeddings,
+	);
 	const [limitGroups, setLimitGroups] = useState(settings.blockGroups !== null);
 	const [blockGroups, setBlockGroups] = useState<BlockGroup[]>(
 		settings.blockGroups ?? [],
 	);
 	const [csamThreshold, setCsamThreshold] = useState(
 		String(settings.csamScoreThreshold),
+	);
+	const [preserveFlaggedPayloads, setPreserveFlaggedPayloads] = useState(
+		settings.preserveFlaggedPayloads,
+	);
+	const [preserveEnterprise, setPreserveEnterprise] = useState(
+		settings.preserveFlaggedPayloadsEnterprise,
+	);
+	const [preserveGroups, setPreserveGroups] = useState<BlockGroup[]>(
+		settings.preserveFlaggedGroups,
 	);
 	const [providerIds, setProviderIds] = useState<string[]>(() =>
 		settings.providers.filter((p) => p.enabled).map((p) => p.id),
@@ -209,8 +225,13 @@ export function ContentFilterSettingsForm({
 					internalScope,
 					openaiScope,
 					moderateImages,
+					moderateEmbeddings,
 					blockGroups: limitGroups ? blockGroups : null,
 					csamScoreThreshold,
+					preserveFlaggedPayloads,
+					preserveFlaggedPayloadsEnterprise:
+						preserveFlaggedPayloads && preserveEnterprise,
+					preserveFlaggedGroups: preserveGroups,
 					providerIds,
 				},
 			},
@@ -383,6 +404,74 @@ export function ContentFilterSettingsForm({
 				</p>
 			</div>
 
+			<div className="flex items-center gap-3">
+				<Switch
+					id="content-filter-preserve-flagged"
+					checked={preserveFlaggedPayloads}
+					disabled={pending || readOnly}
+					onCheckedChange={(checked) => {
+						setSaved(false);
+						setPreserveFlaggedPayloads(checked);
+					}}
+				/>
+				<div className="space-y-0.5">
+					<Label htmlFor="content-filter-preserve-flagged">
+						Preserve flagged payloads
+					</Label>
+					<p className="text-xs text-muted-foreground">
+						Keeps an encrypted copy of requests the deciding classifier flags
+						for the groups checked below, whether or not they are blocked, for
+						90 days (one year after an NCMEC report). Only child safety is kept
+						under zero data retention.{" "}
+						<Link href="/content-filter/flagged-payloads" className="underline">
+							Review flagged payloads
+						</Link>
+						.
+					</p>
+				</div>
+			</div>
+
+			<div className="flex flex-wrap gap-4 pl-12">
+				{(Object.keys(BLOCK_GROUP_LABELS) as BlockGroup[]).map((group) => (
+					<label key={group} className="flex items-center gap-2 text-sm">
+						<Checkbox
+							checked={preserveGroups.includes(group)}
+							disabled={pending || readOnly || !preserveFlaggedPayloads}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setPreserveGroups((current) =>
+									checked === true
+										? [...current.filter((g) => g !== group), group]
+										: current.filter((g) => g !== group),
+								);
+							}}
+						/>
+						{BLOCK_GROUP_LABELS[group]}
+					</label>
+				))}
+			</div>
+
+			<div className="flex items-center gap-3">
+				<Switch
+					id="content-filter-preserve-enterprise"
+					checked={preserveFlaggedPayloads && preserveEnterprise}
+					disabled={pending || readOnly || !preserveFlaggedPayloads}
+					onCheckedChange={(checked) => {
+						setSaved(false);
+						setPreserveEnterprise(checked);
+					}}
+				/>
+				<div className="space-y-0.5">
+					<Label htmlFor="content-filter-preserve-enterprise">
+						Also preserve for enterprise organizations
+					</Label>
+					<p className="text-xs text-muted-foreground">
+						Enterprise organizations are excluded unless this is on as well.
+						Turn it on only where their agreement permits it.
+					</p>
+				</div>
+			</div>
+
 			<div className="space-y-2">
 				<Label htmlFor="content-filter-classifier">Classifier</Label>
 				<Select
@@ -542,6 +631,28 @@ export function ContentFilterSettingsForm({
 					</div>
 				</div>
 			)}
+
+			<div className="flex items-center gap-3">
+				<Switch
+					id="content-filter-moderate-embeddings"
+					checked={moderateEmbeddings}
+					disabled={pending || readOnly}
+					onCheckedChange={(checked) => {
+						setSaved(false);
+						setModerateEmbeddings(checked);
+					}}
+				/>
+				<div className="space-y-0.5">
+					<Label htmlFor="content-filter-moderate-embeddings">
+						Moderate embeddings
+					</Label>
+					<p className="text-xs text-muted-foreground">
+						On screens /v1/embeddings text inputs with the same providers,
+						sampling and blocking as chat. Token-ID inputs are never checked.
+						Off leaves embeddings unmoderated.
+					</p>
+				</div>
+			</div>
 
 			<div className="space-y-2">
 				<div className="flex items-center justify-between gap-3">

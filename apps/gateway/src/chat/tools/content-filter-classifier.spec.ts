@@ -85,6 +85,8 @@ const PLAN: TieredContentFilterPlan = {
 	moderateImages: true,
 	blockGroups: null,
 	csamScoreThreshold: 0.01,
+	preserveFlaggedPayloads: true,
+	preserveFlaggedGroups: ["csam", "sexual"],
 };
 
 describe("runContentFilterClassifier", () => {

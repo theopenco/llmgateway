@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 
 import {
 	countEnterpriseSeatsAfterAdding,
@@ -28,6 +29,7 @@ function license(
 		organizationId,
 		licenseId: "test-license",
 		keyId: "test-key",
+		features: [...ENTERPRISE_FEATURES],
 	};
 }
 

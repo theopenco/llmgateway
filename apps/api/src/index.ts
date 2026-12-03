@@ -48,6 +48,7 @@ import { publicConfig } from "./routes/public-config.js";
 import { publicContact } from "./routes/public-contact.js";
 import { publicDiscounts } from "./routes/public-discounts.js";
 import { publicEscape } from "./routes/public-escape.js";
+import { publicGrowthResend } from "./routes/public-growth-resend.js";
 import { publicLeaderboard } from "./routes/public-leaderboard.js";
 import { publicLoungeLeaderboard } from "./routes/public-lounge-leaderboard.js";
 import { publicModelRatings } from "./routes/public-model-ratings.js";
@@ -276,6 +277,12 @@ app.onError((error, c) => {
 // locked database cannot get healthy pods restarted.
 app.get("/livez", (c) => c.json({ status: "ok" }));
 
+// This is an API, not a website: keep search engines from crawling its
+// endpoints (GSC reports internal.llmgateway.io URLs as 401 and 404).
+app.get("/robots.txt", (c) => {
+	return c.text("User-agent: *\nDisallow: /\n");
+});
+
 // Deep health for external monitoring: checks Postgres and Redis. Readiness
 // uses `/`, so a dependency outage or a schema the running release cannot
 // read never pulls every pod out of the load balancer.
@@ -352,6 +359,7 @@ app.route("/public/discounts", publicDiscounts);
 app.route("/public/contact", publicContact);
 app.route("/public/newsletter", publicNewsletter);
 app.route("/public/unsubscribe", publicUnsubscribe);
+app.route("/public/growth/resend", publicGrowthResend);
 app.route("/public/chat-support", publicChatSupport);
 app.route("/public/chats/share", publicChatShares);
 app.route("/public/cli-auth", publicCliAuth);

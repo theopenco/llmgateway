@@ -109,6 +109,8 @@ export function parseProviderResponse(
 		 * differs from the response format (Claude on AWS Bedrock).
 		 */
 		thinkingProvider?: Provider;
+		/** The request set `response_format` to `json_object` or `json_schema`. */
+		jsonOutputRequested?: boolean;
 	},
 ) {
 	const thinkingProvider = options?.thinkingProvider ?? usedProvider;
@@ -127,6 +129,7 @@ export function parseProviderResponse(
 	let promptTokens = null;
 	let completionTokens = null;
 	let totalTokens = null;
+	let toolUsePromptTokens = 0;
 	let reasoningTokens = null;
 	let cachedTokens = null;
 	let cacheCreationTokens = null;
@@ -684,6 +687,10 @@ export function parseProviderResponse(
 				}
 			}
 
+			// Tokens the model read from tool results (e.g. Google Search
+			// grounding) sit in totalTokenCount, not in candidatesTokenCount.
+			toolUsePromptTokens = json.usageMetadata?.toolUsePromptTokenCount ?? 0;
+
 			// Adjust for inconsistent Google API behavior where
 			// candidatesTokenCount may already include thoughtsTokenCount
 			if (rawCandidates !== null) {
@@ -692,6 +699,7 @@ export function parseProviderResponse(
 					reasoningTokens,
 					promptTokens,
 					json.usageMetadata?.totalTokenCount,
+					toolUsePromptTokens,
 				);
 			}
 
@@ -715,9 +723,10 @@ export function parseProviderResponse(
 			// completionTokens includes reasoning for correct totals
 			completionTokens = rawCandidates + (reasoningTokens ?? 0);
 
-			// Calculate totalTokens
+			// Tool-use prompt tokens (e.g. Google Search grounding) count on top
 			if (promptTokens !== null) {
-				totalTokens = promptTokens + (completionTokens ?? 0);
+				totalTokens =
+					promptTokens + (completionTokens ?? 0) + toolUsePromptTokens;
 			}
 			break;
 		}
@@ -746,14 +755,17 @@ export function parseProviderResponse(
 			cachedTokens = json.usage?.prompt_tokens_details?.cached_tokens ?? null;
 			totalTokens = json.usage?.total_tokens ?? null;
 
-			// Handle Mistral/Novita JSON output mode which wraps JSON in markdown code blocks
+			// Handle Mistral/Novita JSON output mode which wraps the whole reply in
+			// a single markdown code block. When the request asked for JSON output,
+			// a fenced block surrounded by prose is unwrapped too, as long as it
+			// parses.
 			if (
 				content &&
 				typeof content === "string" &&
 				content.includes("```json")
 			) {
-				const jsonMatch = content.match(/```json\s*([\s\S]*?)\s*```/);
-				if (jsonMatch && jsonMatch[1]) {
+				const jsonMatch = content.trim().match(/^```json\s*([\s\S]*?)\s*```$/);
+				if (jsonMatch?.[1] && !jsonMatch[1].includes("```")) {
 					// Extract and clean the JSON content
 					content = jsonMatch[1].trim();
 					// Ensure it's valid JSON by parsing and re-stringifying to normalize formatting
@@ -761,6 +773,13 @@ export function parseProviderResponse(
 						const parsed = JSON.parse(content);
 						content = JSON.stringify(parsed);
 					} catch {}
+				} else if (options?.jsonOutputRequested) {
+					const embedded = content.match(/```json\s*([\s\S]*?)\s*```/)?.[1];
+					if (embedded) {
+						try {
+							content = JSON.stringify(JSON.parse(embedded));
+						} catch {}
+					}
 				}
 			}
 
@@ -1461,6 +1480,27 @@ export function parseProviderResponse(
 						}
 					}
 				}
+				// Every page the search read (include:["web_search_call.action.sources"]),
+				// beyond the ones cited inline.
+				const citedUrls = new Set(
+					annotations.map((annotation) => annotation.url_citation.url),
+				);
+				for (const call of webSearchCalls) {
+					for (const source of call.action?.sources ?? []) {
+						if (
+							source?.type !== "url" ||
+							typeof source.url !== "string" ||
+							citedUrls.has(source.url)
+						) {
+							continue;
+						}
+						citedUrls.add(source.url);
+						annotations.push({
+							type: "url_citation",
+							url_citation: { url: source.url },
+						});
+					}
+				}
 			} else {
 				// Standard OpenAI chat completions format. The log row only
 				// stores a single content/reasoning string, so for n > 1 we
@@ -1597,13 +1637,14 @@ export function parseProviderResponse(
 					webSearchCount = 1; // Search models bill per request, not per citation
 				}
 
-				// For ZAI, extract web search info if present
-				// ZAI includes web_search content in the response
+				// ZAI returns the sources (requested with search_result) in a
+				// top-level `web_search` array. A request runs one billed search,
+				// however many sources it returns.
 				if (usedProvider === "zai") {
 					const webSearchResults =
-						json.choices?.[0]?.message?.web_search ?? null;
+						json.web_search ?? json.choices?.[0]?.message?.web_search ?? null;
 					if (webSearchResults && Array.isArray(webSearchResults)) {
-						webSearchCount = webSearchResults.length;
+						webSearchCount = 1;
 						for (const result of webSearchResults) {
 							annotations.push({
 								type: "url_citation",
@@ -1636,11 +1677,14 @@ export function parseProviderResponse(
 		reasoningContent = null;
 	}
 
+	// Tool-use prompt tokens sit outside prompt + completion + reasoning, so keep
+	// them out of the reasoning-consistency check (otherwise toolUse == reasoning
+	// would double-count reasoning into completionTokens)
 	completionTokens = normalizeCompletionTokens(
 		promptTokens,
 		completionTokens,
 		reasoningTokens,
-		totalTokens,
+		totalTokens === null ? null : totalTokens - toolUsePromptTokens,
 	);
 
 	return {

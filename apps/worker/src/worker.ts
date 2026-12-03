@@ -37,9 +37,10 @@ import {
 	type LogInsertData,
 	type QueuedLogData,
 	lt,
+	ne,
+	or,
 	organization,
 	resolveVerifiedOrgRecipient,
-	shortid,
 	sql,
 	tables,
 } from "@llmgateway/db";
@@ -81,6 +82,7 @@ import {
 	modelVerificationConcurrency,
 } from "./services/daily-model-verifications.js";
 import { checkFailingCredentialAlerts } from "./services/failing-credential-alerts.js";
+import { cleanupExpiredFlaggedPayloads } from "./services/flagged-payload-retention.js";
 import {
 	runFollowUpEmailsLoop,
 	canSendFollowUp,
@@ -405,13 +407,14 @@ async function recordAutoTopUpFailure(org: {
 }
 
 // DevPass orgs have no payment_method table rows; their card lives on the
-// Stripe subscription (or the customer default). Mirrors the resolution in
-// the /dev-plans/topup route so auto-reload charges the same card.
-async function resolveDevPassStripePaymentMethodId(org: {
+// Stripe subscription (or the customer default). Like /dev-plans/topup, a
+// subscription card is charged under the customer the subscription renews
+// against, which can be an older duplicate customer of the org.
+async function resolveDevPassStripePaymentMethod(org: {
 	id: string;
 	devPlanStripeSubscriptionId: string | null;
 	stripeCustomerId: string | null;
-}): Promise<string | null> {
+}): Promise<{ paymentMethodId: string; customerId: string | null } | null> {
 	if (org.devPlanStripeSubscriptionId) {
 		try {
 			const subscription = await getStripe().subscriptions.retrieve(
@@ -419,8 +422,11 @@ async function resolveDevPassStripePaymentMethodId(org: {
 			);
 			const pm = subscription.default_payment_method;
 			const id = typeof pm === "string" ? pm : (pm?.id ?? null);
+			const customer = subscription.customer;
+			const customerId =
+				typeof customer === "string" ? customer : (customer?.id ?? null);
 			if (id) {
-				return id;
+				return { paymentMethodId: id, customerId };
 			}
 		} catch (err) {
 			logger.warn(
@@ -436,7 +442,10 @@ async function resolveDevPassStripePaymentMethodId(org: {
 			);
 			if (!customer.deleted) {
 				const pm = customer.invoice_settings?.default_payment_method;
-				return typeof pm === "string" ? pm : (pm?.id ?? null);
+				const id = typeof pm === "string" ? pm : (pm?.id ?? null);
+				return id
+					? { paymentMethodId: id, customerId: org.stripeCustomerId }
+					: null;
 			}
 		} catch (err) {
 			logger.warn(
@@ -480,31 +489,25 @@ export async function processAutoTopUp(): Promise<void> {
 	}
 
 	try {
-		const orgsNeedingTopUp = await db.query.organization.findMany({
-			where: {
-				autoTopUpEnabled: {
-					eq: true,
-				},
-			},
-		});
-
-		// Filter organizations that need top-up based on credits vs threshold
-		const filteredOrgs = orgsNeedingTopUp.filter((org) => {
-			// An organization flagged as high risk cannot buy credits manually, so
-			// it must not keep charging a card automatically either.
-			if (org.riskFlagged) {
-				return false;
-			}
-			// DevPass orgs can only spend credits with the pay-as-you-go
-			// overflow opt-in; without it auto-reload would buy credits the
-			// org cannot use.
-			if (org.kind === "devpass" && !org.devPlanPaygEnabled) {
-				return false;
-			}
-			const credits = Number(org.credits || 0);
-			const threshold = Number(org.autoTopUpThreshold ?? 10);
-			return credits < threshold;
-		});
+		const filteredOrgs = await db
+			.select()
+			.from(organization)
+			.where(
+				and(
+					eq(organization.autoTopUpEnabled, true),
+					// An organization flagged as high risk cannot buy credits manually, so
+					// it must not keep charging a card automatically either.
+					eq(organization.riskFlagged, false),
+					// DevPass orgs can only spend credits with the pay-as-you-go
+					// overflow opt-in; without it auto-reload would buy credits the
+					// org cannot use.
+					or(
+						ne(organization.kind, "devpass"),
+						eq(organization.devPlanPaygEnabled, true),
+					),
+					sql`${organization.credits} < coalesce(${organization.autoTopUpThreshold}, 10)`,
+				),
+			);
 
 		for (const org of filteredOrgs) {
 			if (isStopRequested()) {
@@ -648,9 +651,13 @@ export async function processAutoTopUp(): Promise<void> {
 				// it — the same card the manual /dev-plans/topup route charges.
 				let stripePaymentMethodId =
 					defaultPaymentMethod?.stripePaymentMethodId ?? null;
+				let chargeCustomerId = org.stripeCustomerId;
 				if (!stripePaymentMethodId && org.kind === "devpass") {
-					stripePaymentMethodId =
-						await resolveDevPassStripePaymentMethodId(org);
+					const devPassPaymentMethod =
+						await resolveDevPassStripePaymentMethod(org);
+					stripePaymentMethodId = devPassPaymentMethod?.paymentMethodId ?? null;
+					chargeCustomerId =
+						devPassPaymentMethod?.customerId ?? org.stripeCustomerId;
 				}
 
 				if (!stripePaymentMethodId) {
@@ -696,9 +703,9 @@ export async function processAutoTopUp(): Promise<void> {
 					// is attached to; a mismatch (e.g. from a historical duplicate
 					// Stripe customer) would be rejected on every attempt, so track
 					// the failure for backoff/auto-disable instead of charging.
-					if (paymentMethodCustomer !== org.stripeCustomerId) {
+					if (!chargeCustomerId || paymentMethodCustomer !== chargeCustomerId) {
 						logger.error(
-							`Default payment method ${stripePaymentMethodId} for organization ${org.id} is attached to Stripe customer ${paymentMethodCustomer}, but the organization's Stripe customer is ${org.stripeCustomerId}; skipping auto top-up`,
+							`Default payment method ${stripePaymentMethodId} for organization ${org.id} is attached to Stripe customer ${paymentMethodCustomer}, but the expected Stripe customer is ${chargeCustomerId}; skipping auto top-up`,
 						);
 						await recordAutoTopUpFailure(org);
 						continue;
@@ -737,6 +744,7 @@ export async function processAutoTopUp(): Promise<void> {
 				if (
 					!freshOrg ||
 					!freshOrg.autoTopUpEnabled ||
+					freshOrg.riskFlagged ||
 					(freshOrg.kind === "devpass" && !freshOrg.devPlanPaygEnabled) ||
 					Number(freshOrg.credits || 0) >=
 						Number(freshOrg.autoTopUpThreshold ?? 10)
@@ -803,7 +811,7 @@ export async function processAutoTopUp(): Promise<void> {
 						currency: "usd",
 						description: `Auto top-up for ${topUpAmount} USD (total: ${feeBreakdown.totalAmount} including fees)`,
 						payment_method: stripePaymentMethodId,
-						customer: org.stripeCustomerId!,
+						customer: chargeCustomerId,
 						confirm: true,
 						off_session: true,
 						metadata: {
@@ -1570,6 +1578,33 @@ export async function batchProcessLogs(): Promise<number> {
 				pool.remaining = pool.remaining.minus(amount);
 			};
 
+			// Whether a referred organization has real money behind its usage: a
+			// plan, or net (refunds subtracted) paid credit purchases.
+			const hasPaidForUsage = async (
+				referredOrg: typeof organization.$inferSelect,
+			): Promise<boolean> => {
+				if (referredOrg.devPlan !== "none" || referredOrg.chatPlan !== "none") {
+					return true;
+				}
+				const [paid] = await tx
+					.select({
+						total: sql<string>`coalesce(sum(${tables.transaction.creditAmount}), 0)`,
+					})
+					.from(tables.transaction)
+					.where(
+						and(
+							eq(tables.transaction.organizationId, referredOrg.id),
+							eq(tables.transaction.status, "completed"),
+							inArray(tables.transaction.type, [
+								"credit_topup",
+								"credit_manual_payment",
+								"credit_refund",
+							]),
+						),
+					);
+				return new Decimal(paid?.total ?? "0").greaterThan(0);
+			};
+
 			for (const [orgId, buckets] of orgCosts.entries()) {
 				const totalCost = buckets.chat.plus(buckets.other);
 				if (totalCost.lessThanOrEqualTo(0)) {
@@ -1733,6 +1768,10 @@ export async function batchProcessLogs(): Promise<number> {
 				const plannedOverflowOnly =
 					org && org.devPlan !== "none" && !org.devPlanPaygEnabled;
 
+				// Regular credits that a positive balance covered; only the debit
+				// below sets it (a plan-pool overshoot is never paid for).
+				let creditsCovered = new Decimal(0);
+
 				if (remainingCost.greaterThan(0) && plannedOverflowOnly && devPool) {
 					await deductFromPlanPool(
 						orgId,
@@ -1745,12 +1784,26 @@ export async function batchProcessLogs(): Promise<number> {
 					);
 				} else if (remainingCost.greaterThan(0)) {
 					const costStr = remainingCost.toString();
-					await tx
+					const [debited] = await tx
 						.update(organization)
 						.set({
 							credits: sql`${organization.credits} - ${costStr}`,
 						})
-						.where(eq(organization.id, orgId));
+						.where(eq(organization.id, orgId))
+						.returning({ credits: organization.credits });
+
+					// The part of this debit a positive balance actually covered,
+					// derived from the row the debit left rather than the earlier
+					// unlocked read, so a concurrent write cannot inflate it.
+					if (debited) {
+						creditsCovered = Decimal.min(
+							remainingCost,
+							Decimal.max(
+								0,
+								new Decimal(debited.credits || "0").plus(remainingCost),
+							),
+						);
+					}
 
 					deductedOrgIds.push(orgId);
 
@@ -1759,15 +1812,29 @@ export async function batchProcessLogs(): Promise<number> {
 					);
 				}
 
-				// 1% referral earnings on the full charge regardless of which pool paid.
+				// 1% referral earnings, but only on spend the referred org actually
+				// paid for: what its plan pools covered plus regular credits up to
+				// the positive balance it held. Usage that pushes a balance negative
+				// or overshoots a plan cap was never paid, and an org without any
+				// paid top-up or plan earns its referrer nothing — otherwise a
+				// referrer farms credits off free or unpaid traffic.
 				const referral = await tx.query.referral.findFirst({
 					where: {
 						referredOrganizationId: { eq: orgId },
 					},
 				});
 
-				if (referral) {
-					const earnings = totalCost.times(0.01);
+				const planCovered = Decimal.max(0, totalCost.minus(remainingCost));
+				const paidCost = planCovered.plus(creditsCovered);
+
+				if (
+					referral &&
+					org &&
+					org.status === "active" &&
+					paidCost.greaterThan(0) &&
+					(await hasPaidForUsage(org))
+				) {
+					const earnings = paidCost.times(0.01);
 					const currentEarnings =
 						referralEarnings.get(referral.referrerOrganizationId) ??
 						new Decimal(0);
@@ -1840,6 +1907,22 @@ export async function batchProcessLogs(): Promise<number> {
 			// Apply referral earnings to referrer organizations
 			for (const [referrerOrgId, earnings] of referralEarnings.entries()) {
 				if (earnings.greaterThan(0)) {
+					// A blocked or high-risk referrer keeps nothing: credits it
+					// earned would otherwise stop the admin block (positive balance).
+					const referrer = await tx.query.organization.findFirst({
+						where: { id: { eq: referrerOrgId } },
+						columns: { status: true, riskFlagged: true },
+					});
+					if (
+						!referrer ||
+						referrer.status !== "active" ||
+						referrer.riskFlagged
+					) {
+						logger.info(
+							`Skipped referral earnings for inactive or flagged organization ${referrerOrgId}`,
+						);
+						continue;
+					}
 					const earningsStr = earnings.toString();
 					await tx
 						.update(organization)
@@ -2905,6 +2988,14 @@ async function runDataRetentionLoop() {
 	try {
 		while (!isStopRequested()) {
 			try {
+				try {
+					await cleanupExpiredFlaggedPayloads(new Date(), isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error deleting expired flagged content filter payloads",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
 				await enforceRetentionPlanGating();
 				await cleanupExpiredLogData();
 
@@ -3372,10 +3463,129 @@ async function runWebhookDeliveryLoop() {
 const AUTO_PAYOUT_MIN_AMOUNT = 25;
 
 /**
+ * A pending payout is retried with the same idempotency key so Stripe replays
+ * a transfer it already created. Stripe forgets keys after 24 hours, so older
+ * pending payouts are left for manual reconciliation instead of re-sent.
+ */
+const MARGIN_PAYOUT_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
+
+/**
+ * Rate limit, authentication and permission errors are raised before Stripe
+ * consults the idempotency key, so they say nothing about an earlier attempt.
+ */
+const PRE_EXECUTION_STRIPE_STATUSES = new Set([401, 403, 409, 429]);
+
+/**
+ * Stripe answered with a 4xx that replays or reflects the keyed request itself,
+ * so the transfer definitely was not created. Pre-execution and idempotency
+ * errors, timeouts, connection errors and 5xx responses leave it unknown.
+ */
+function isDefinitiveStripeFailure(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) {
+		return false;
+	}
+	const statusCode = "statusCode" in error ? error.statusCode : undefined;
+	const type = "type" in error ? error.type : undefined;
+	return (
+		typeof statusCode === "number" &&
+		statusCode >= 400 &&
+		statusCode < 500 &&
+		!PRE_EXECUTION_STRIPE_STATUSES.has(statusCode) &&
+		type !== "StripeIdempotencyError"
+	);
+}
+
+async function transferMarginPayout(
+	organizationId: string,
+	destination: string,
+	payoutId: string,
+	amount: Decimal,
+): Promise<void> {
+	let transfer: Stripe.Transfer;
+	try {
+		transfer = await getStripe().transfers.create(
+			{
+				amount: amount.mul(100).toNumber(),
+				currency: "usd",
+				destination,
+				metadata: {
+					organizationId,
+					kind: "end_user_margin_payout",
+					payoutRef: payoutId,
+				},
+			},
+			{ idempotencyKey: `margin_payout_${organizationId}_${payoutId}` },
+		);
+	} catch (err) {
+		if (!isDefinitiveStripeFailure(err)) {
+			logger.error(
+				`Margin payout ${payoutId} for organization ${organizationId} has an unknown outcome; retrying with the same idempotency key next tick`,
+				err instanceof Error ? err : new Error(String(err)),
+			);
+			return;
+		}
+		await db.transaction(async (tx) => {
+			const failed = await tx
+				.update(tables.transaction)
+				.set({
+					status: "failed",
+					description: `Automatic end-user margin payout failed: ${err instanceof Error ? err.message : String(err)}`,
+				})
+				.where(
+					and(
+						eq(tables.transaction.id, payoutId),
+						eq(tables.transaction.status, "pending"),
+					),
+				)
+				.returning({ id: tables.transaction.id });
+			if (failed.length === 0) {
+				return;
+			}
+			await tx
+				.update(organization)
+				.set({
+					endUserMarginBalance: sql`${organization.endUserMarginBalance} + ${amount.toFixed(2)}`,
+				})
+				.where(eq(organization.id, organizationId));
+		});
+		logger.error(
+			`Failed to auto-pay-out margin for organization ${organizationId}`,
+			err instanceof Error ? err : new Error(String(err)),
+		);
+		return;
+	}
+
+	try {
+		await db
+			.update(tables.transaction)
+			.set({
+				status: "completed",
+				description: `Automatic end-user margin payout (transfer ${transfer.id})`,
+			})
+			.where(
+				and(
+					eq(tables.transaction.id, payoutId),
+					eq(tables.transaction.status, "pending"),
+				),
+			);
+	} catch (err) {
+		logger.error(
+			`Failed to record margin payout ${payoutId} for organization ${organizationId} (amount ${amount.toFixed(2)}, transfer ${transfer.id}); retrying next tick`,
+			err instanceof Error ? err : new Error(String(err)),
+		);
+		return;
+	}
+
+	logger.info(
+		`Auto-paid out ${amount.toFixed(2)} end-user margin for organization ${organizationId}`,
+	);
+}
+
+/**
  * LLM SDK: automatically pay out accrued developer margin to onboarded
  * connected accounts above a threshold, via Stripe Connect transfers.
  */
-async function processMarginPayouts(): Promise<void> {
+export async function processMarginPayouts(): Promise<void> {
 	const lockAcquired = await acquireLock(MARGIN_PAYOUT_LOCK_KEY);
 	if (!lockAcquired) {
 		return;
@@ -3388,85 +3598,88 @@ async function processMarginPayouts(): Promise<void> {
 			},
 		});
 
+		const pendingPayouts = await db.query.transaction.findMany({
+			where: {
+				type: { eq: "end_user_margin_payout" },
+				status: { eq: "pending" },
+			},
+		});
+		const pendingByOrg = new Map(
+			pendingPayouts.map((payout) => [payout.organizationId, payout]),
+		);
+
 		for (const org of orgs) {
-			const balance = Number(org.endUserMarginBalance ?? "0");
-			if (!org.stripeConnectAccountId || balance < AUTO_PAYOUT_MIN_AMOUNT) {
+			if (!org.stripeConnectAccountId) {
 				continue;
 			}
 
-			const amountCents = Math.floor(balance * 100);
-			const amount = amountCents / 100;
-
-			// Reserve the funds first with a conditional decrement: only proceed if
-			// we actually claimed >= amount. This prevents the manual payout
-			// endpoint (or another tick) from racing this one into an overpayment.
-			const reserved = await db
-				.update(organization)
-				.set({
-					endUserMarginBalance: sql`${organization.endUserMarginBalance} - ${amount}`,
-				})
-				.where(
-					and(
-						eq(organization.id, org.id),
-						sql`${organization.endUserMarginBalance} >= ${amount}`,
-					),
-				)
-				.returning();
-
-			if (reserved.length === 0) {
-				// Balance changed under us; skip this org this tick.
+			const pending = pendingByOrg.get(org.id);
+			if (pending) {
+				if (
+					Date.now() - pending.createdAt.getTime() >=
+					MARGIN_PAYOUT_RETRY_WINDOW_MS
+				) {
+					logger.error(
+						`Pending margin payout ${pending.id} for organization ${org.id} is past the Stripe idempotency window; reconcile it manually`,
+					);
+					continue;
+				}
+				await transferMarginPayout(
+					org.id,
+					org.stripeConnectAccountId,
+					pending.id,
+					new Decimal(pending.amount ?? "0"),
+				);
 				continue;
 			}
 
-			// Unique per-payout reference. The idempotency key MUST NOT be derived
-			// from the amount alone: two distinct payouts of the same cents value
-			// within Stripe's idempotency window would collide, silently replaying
-			// the first transfer (no money moves) while we still debit the margin
-			// balance — losing the developer's funds. A fresh ref per reservation
-			// keeps single-call network retries safe (the Stripe SDK reuses this
-			// key) while letting genuinely distinct payouts through.
-			const payoutRef = shortid();
+			const balance = new Decimal(org.endUserMarginBalance ?? "0");
+			if (balance.lt(AUTO_PAYOUT_MIN_AMOUNT)) {
+				continue;
+			}
 
-			try {
-				const transfer = await getStripe().transfers.create(
-					{
-						amount: amountCents,
-						currency: "usd",
-						destination: org.stripeConnectAccountId,
-						metadata: {
-							organizationId: org.id,
-							kind: "end_user_margin_payout",
-							payoutRef,
-						},
-					},
-					{ idempotencyKey: `margin_payout_${org.id}_${payoutRef}` },
-				);
+			const amount = balance.mul(100).floor().div(100);
 
-				await db.insert(tables.transaction).values({
-					organizationId: org.id,
-					type: "end_user_margin_payout",
-					amount: String(amount),
-					creditAmount: String(amount),
-					status: "completed",
-					description: `Automatic end-user margin payout (transfer ${transfer.id})`,
-				});
-
-				logger.info(
-					`Auto-paid out ${amount} end-user margin for organization ${org.id}`,
-				);
-			} catch (err) {
-				// Transfer failed — restore the reserved funds so they aren't lost.
-				await db
+			const payoutId = await db.transaction(async (tx) => {
+				const reserved = await tx
 					.update(organization)
 					.set({
-						endUserMarginBalance: sql`${organization.endUserMarginBalance} + ${amount}`,
+						endUserMarginBalance: sql`${organization.endUserMarginBalance} - ${amount.toFixed(2)}`,
 					})
-					.where(eq(organization.id, org.id));
-				logger.error(
-					`Failed to auto-pay-out margin for organization ${org.id}`,
-					err instanceof Error ? err : new Error(String(err)),
-				);
+					.where(
+						and(
+							eq(organization.id, org.id),
+							sql`${organization.endUserMarginBalance} >= ${amount.toFixed(2)}`,
+						),
+					)
+					.returning({ id: organization.id });
+				if (reserved.length === 0) {
+					return undefined;
+				}
+				const [payout] = await tx
+					.insert(tables.transaction)
+					.values({
+						organizationId: org.id,
+						type: "end_user_margin_payout",
+						amount: amount.toFixed(2),
+						creditAmount: amount.toFixed(2),
+						status: "pending",
+						description: "Automatic end-user margin payout (pending transfer)",
+					})
+					.returning({ id: tables.transaction.id });
+				return payout.id;
+			});
+
+			if (!payoutId) {
+				continue;
 			}
+
+			await transferMarginPayout(
+				org.id,
+				org.stripeConnectAccountId,
+				payoutId,
+				amount,
+			);
 		}
 	} finally {
 		await releaseLock(MARGIN_PAYOUT_LOCK_KEY);
@@ -4048,9 +4261,9 @@ export async function stopWorker(): Promise<boolean> {
 	return true;
 }
 // Retain All Data moved to Enterprise on 2026-10-09 with a 30-day transition
-// window. Non-Enterprise organizations on the hosted platform that still retain
-// payloads are switched to Metadata Only once the window closes. Self-hosted
-// installs are never downgraded.
+// window. Organizations on the hosted platform that still retain payloads
+// without the Enterprise `data_retention` feature are switched to Metadata
+// Only once the window closes. Self-hosted installs are never downgraded.
 const RETENTION_PLAN_GATING_CUTOFF = new Date("2026-11-08T00:00:00Z");
 const RETENTION_PLAN_GATING_LOCK_KEY = "retention_plan_gating";
 
@@ -4074,7 +4287,7 @@ export async function enforceRetentionPlanGating(
 				and(
 					eq(tables.organization.retentionLevel, "retain"),
 					eq(tables.organization.kind, "default"),
-					sql`${tables.organization.plan} <> 'enterprise'`,
+					sql`(${tables.organization.plan} <> 'enterprise' OR NOT coalesce(${tables.organization.enterpriseFeatures}, '{}') @> ARRAY['data_retention'])`,
 				),
 			)
 			.returning({ id: tables.organization.id });

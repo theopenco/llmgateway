@@ -24,7 +24,8 @@ import {
 	tables,
 	type InferSelectModel,
 } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { logger } from "@llmgateway/logger";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { ServerTypes } from "@/vars.js";
@@ -147,13 +148,10 @@ async function requireStreamAdmin(
 		});
 	}
 	if (
-		!hasOrganizationEnterpriseAccess(
-			membership.organization.id,
-			membership.organization.plan,
-		)
+		!hasOrganizationEnterpriseFeature(membership.organization, "data_streams")
 	) {
 		throw new HTTPException(403, {
-			message: "Data streams require an enterprise plan",
+			message: "Data streams are not included in your enterprise plan",
 		});
 	}
 	if (!membership.organization.dataStreamsEnabled) {
@@ -477,11 +475,25 @@ dataStreams.openapi(testStreamRoute, async (c) => {
 		c.get("user")?.id,
 		c.req.valid("param").id,
 	);
-	const secret = decryptDataStreamSecret(
-		existing.secret,
-		existing.id,
-		existing.organizationId,
-	);
+	let secret: DataStreamSecret;
+	try {
+		secret = decryptDataStreamSecret(
+			existing.secret,
+			existing.id,
+			existing.organizationId,
+		);
+	} catch (error) {
+		logger.warn("Data stream secret could not be decrypted", {
+			dataStreamId: existing.id,
+			organizationId: existing.organizationId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return c.json({
+			success: false,
+			error:
+				"Stream secret could not be decrypted. Re-enter the secret and try again.",
+		});
+	}
 	try {
 		await deliverDataStreamBatch(existing, secret, [
 			buildDataStreamTestEvent(existing),

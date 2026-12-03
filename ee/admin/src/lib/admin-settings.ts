@@ -8,6 +8,12 @@ export async function getCreditPurchaseBlock() {
 	return data ?? null;
 }
 
+export async function getDailyVerificationScope() {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/settings/daily-verification-scope");
+	return data ?? null;
+}
+
 export async function getBlockedSignupCountries() {
 	const $api = await createServerApiClient();
 	const { data } = await $api.GET("/admin/settings/blocked-signup-countries");
@@ -50,8 +56,12 @@ export interface ContentFilterSettingsInput {
 	internalScope: "full" | "latest_turn";
 	openaiScope: "full" | "latest_turn";
 	moderateImages: boolean;
+	moderateEmbeddings: boolean;
 	blockGroups: ("csam" | "sexual" | "cyber")[] | null;
 	csamScoreThreshold: number;
+	preserveFlaggedPayloads: boolean;
+	preserveFlaggedPayloadsEnterprise: boolean;
+	preserveFlaggedGroups: ("csam" | "sexual" | "cyber")[];
 }
 
 export async function getContentFilterSettings() {

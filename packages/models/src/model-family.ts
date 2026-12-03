@@ -8,6 +8,7 @@ import { getProviderDefinition } from "./providers.js";
  */
 const MODEL_FAMILY_LABELS: Record<string, string> = {
 	alibaba: "Alibaba",
+	amazon: "Amazon",
 	anthropic: "Anthropic",
 	atlascloud: "AtlasCloud",
 	luma: "Luma",

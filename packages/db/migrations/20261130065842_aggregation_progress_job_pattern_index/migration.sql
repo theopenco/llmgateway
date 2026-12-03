@@ -1,0 +1,1 @@
+CREATE INDEX IF NOT EXISTS "aggregation_progress_job_pattern_index" ON "aggregation_progress" ("job" text_pattern_ops);

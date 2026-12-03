@@ -285,8 +285,8 @@ platformWallet.openapi(getBalance, async (c) => {
 		throw new HTTPException(404, { message: "Wallet not found" });
 	}
 
-	// Spend limits live on the session token itself (carried forward across
-	// rotations), not on the wallet.
+	// Spend limits live on the session row (kept across token rotations), not
+	// on the wallet.
 	const sessionRecord = await db.query.endUserSession.findFirst({
 		where: { id: { eq: session.sessionId } },
 	});

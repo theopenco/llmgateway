@@ -1,4 +1,10 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createTlsServer } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 
 import { getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import {
@@ -19,6 +25,7 @@ import {
 
 import type * as RoutingConfig from "@llmgateway/shared/routing-config";
 import type { Server } from "node:http";
+import type { Server as TlsServer } from "node:https";
 import type { Dispatcher } from "undici";
 
 const routingDefaults = vi.hoisted(() => {
@@ -188,4 +195,113 @@ describe("upstream dispatcher", () => {
 		process.env.UPSTREAM_KEEPALIVE_TIMEOUT_MS = "not-a-number";
 		expect(() => installUpstreamDispatcher()).not.toThrow();
 	});
+});
+
+describe("upstream dispatcher post-quantum-only TLS", () => {
+	let originalDispatcher: Dispatcher;
+	let originalCertificates: string[];
+	let certificateDir: string;
+	const servers: TlsServer[] = [];
+	let hybridUrl: string;
+	let classicalUrl: string;
+
+	async function listen(ecdhCurve?: string): Promise<string> {
+		const server = createTlsServer(
+			{
+				key: readFileSync(join(certificateDir, "key.pem")),
+				cert: readFileSync(join(certificateDir, "cert.pem")),
+				...(ecdhCurve ? { ecdhCurve } : {}),
+			},
+			(_req, res) => {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end("{}");
+			},
+		);
+		servers.push(server);
+		await new Promise<void>((resolve) => {
+			server.listen(0, "127.0.0.1", resolve);
+		});
+		const address = server.address();
+		if (typeof address === "string" || !address) {
+			throw new Error("expected a TCP address");
+		}
+		return `https://127.0.0.1:${address.port}`;
+	}
+
+	beforeAll(async () => {
+		originalDispatcher = getGlobalDispatcher();
+		originalCertificates = getCACertificates("default");
+		certificateDir = mkdtempSync(join(tmpdir(), "upstream-tls-"));
+		execFileSync(
+			"openssl",
+			[
+				"req",
+				"-x509",
+				"-newkey",
+				"ec",
+				"-pkeyopt",
+				"ec_paramgen_curve:prime256v1",
+				"-nodes",
+				"-days",
+				"1",
+				"-subj",
+				"/CN=127.0.0.1",
+				"-addext",
+				"subjectAltName=IP:127.0.0.1",
+				"-keyout",
+				join(certificateDir, "key.pem"),
+				"-out",
+				join(certificateDir, "cert.pem"),
+			],
+			{ stdio: "ignore" },
+		);
+		setDefaultCACertificates([
+			...originalCertificates,
+			readFileSync(join(certificateDir, "cert.pem"), "utf8"),
+		]);
+		hybridUrl = await listen();
+		classicalUrl = await listen("X25519:prime256v1");
+	});
+
+	afterEach(async () => {
+		await closeUpstreamDispatcher();
+		setGlobalDispatcher(originalDispatcher);
+		delete process.env.UPSTREAM_TLS_POST_QUANTUM_ONLY;
+	});
+
+	afterAll(async () => {
+		setDefaultCACertificates(originalCertificates);
+		await Promise.all(
+			servers.map(
+				(server) =>
+					new Promise<void>((resolve, reject) => {
+						server.close((error) => (error ? reject(error) : resolve()));
+					}),
+			),
+		);
+		rmSync(certificateDir, { recursive: true, force: true });
+	});
+
+	it("reaches classical-only providers by default", async () => {
+		installUpstreamDispatcher();
+		for (const url of [hybridUrl, classicalUrl]) {
+			const res = await fetch(url);
+			expect(await res.text()).toBe("{}");
+		}
+	});
+
+	it.each([
+		["global", () => undefined],
+		["tenant", () => getTenantUpstreamDispatcher()],
+	])(
+		"refuses a provider without a hybrid ML-KEM key exchange (%s dispatcher)",
+		async (_name, getDispatcher) => {
+			process.env.UPSTREAM_TLS_POST_QUANTUM_ONLY = "true";
+			installUpstreamDispatcher();
+			const init = { dispatcher: getDispatcher() } as RequestInit;
+			const res = await fetch(hybridUrl, init);
+			expect(await res.text()).toBe("{}");
+			await expect(fetch(classicalUrl, init)).rejects.toThrow("fetch failed");
+		},
+	);
 });

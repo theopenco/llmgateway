@@ -12,8 +12,8 @@ import {
 	eq,
 	gte,
 	isNull,
-	lt,
 	lte,
+	sql,
 	tables,
 	guardrailActionsTaken,
 	customRuleTypes,
@@ -25,11 +25,13 @@ import {
 } from "@llmgateway/db";
 import {
 	checkGuardrails,
+	compileUserRegex,
 	presetTopics,
 	systemRuleCatalog,
+	userRegexError,
 } from "@llmgateway/guardrails";
 import { isDecisionModelRef } from "@llmgateway/models";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import {
 	canManageProject,
 	isOrganizationAdmin,
@@ -89,14 +91,9 @@ async function checkEnterpriseAccess(
 		});
 	}
 
-	if (
-		!hasOrganizationEnterpriseAccess(
-			userOrg.organization?.id,
-			userOrg.organization?.plan,
-		)
-	) {
+	if (!hasOrganizationEnterpriseFeature(userOrg.organization, "guardrails")) {
 		throw new HTTPException(403, {
-			message: "Guardrails require an enterprise plan",
+			message: "Guardrails are not included in your enterprise plan",
 		});
 	}
 
@@ -169,6 +166,27 @@ function assertSystemRulesSupported(systemRules: Partial<SystemRulesConfig>) {
 	}
 }
 
+/**
+ * Rejects patterns the guardrail engine would refuse to compile, so a rule
+ * never saves successfully and then silently stops matching.
+ */
+function assertRegexPatternsSafe(config: CustomRuleConfig) {
+	const patterns =
+		config.type === "custom_regex"
+			? [config.pattern]
+			: config.type === "blocked_terms" && config.matchType === "regex"
+				? config.terms.filter((term) => term.trim())
+				: [];
+	for (const pattern of patterns) {
+		const error = userRegexError(pattern);
+		if (error) {
+			throw new HTTPException(400, {
+				message: `Regex pattern ${JSON.stringify(pattern.slice(0, 100))} is not allowed: ${error}`,
+			});
+		}
+	}
+}
+
 function assertCustomRuleSupported(
 	type: CustomRuleType,
 	config: CustomRuleConfig,
@@ -179,10 +197,31 @@ function assertCustomRuleSupported(
 			message: `Rule config type ${config.type} does not match rule type ${type}`,
 		});
 	}
+	assertRegexPatternsSafe(config);
 	if (action === "redact" && !REDACTABLE_RULE_TYPES.has(type)) {
 		throw new HTTPException(400, {
 			message: `${type} rules cannot redact; use block or warn`,
 		});
+	}
+	if (
+		config.type === "custom_regex" &&
+		compileUserRegex(config.pattern, "gi") === null
+	) {
+		throw new HTTPException(400, {
+			message: `Invalid or unsafe regex pattern: ${config.pattern}`,
+		});
+	}
+	if (config.type === "blocked_terms" && config.matchType === "regex") {
+		const flags = config.caseSensitive ? "g" : "gi";
+		// Blank terms never match, as in the engine and assertRegexPatternsSafe.
+		const invalidTerm = config.terms.find(
+			(term) => term.trim() && compileUserRegex(term, flags) === null,
+		);
+		if (invalidTerm !== undefined) {
+			throw new HTTPException(400, {
+				message: `Invalid or unsafe regex pattern: ${invalidTerm}`,
+			});
+		}
 	}
 }
 
@@ -1307,21 +1346,19 @@ guardrails.openapi(listViolations, async (c) => {
 	}
 
 	if (cursor) {
-		const cursorViolation = await db.query.guardrailViolation.findFirst({
-			where: { id: { eq: cursor } },
-		});
-		if (cursorViolation) {
-			whereConditions.push(
-				lt(tables.guardrailViolation.createdAt, cursorViolation.createdAt),
-			);
-		}
+		whereConditions.push(
+			sql`(${tables.guardrailViolation.createdAt}, ${tables.guardrailViolation.id}) < (select cursor_row.created_at, cursor_row.id from ${tables.guardrailViolation} as cursor_row where cursor_row.id = ${cursor} and cursor_row.organization_id = ${organizationId})`,
+		);
 	}
 
 	const violations = await db
 		.select()
 		.from(tables.guardrailViolation)
 		.where(and(...whereConditions))
-		.orderBy(desc(tables.guardrailViolation.createdAt))
+		.orderBy(
+			desc(tables.guardrailViolation.createdAt),
+			desc(tables.guardrailViolation.id),
+		)
 		.limit(limit + 1);
 
 	const hasMore = violations.length > limit;
@@ -1392,53 +1429,68 @@ guardrails.openapi(getStats, async (c) => {
 	const windowStart = new Date();
 	windowStart.setDate(windowStart.getDate() - days);
 
-	const violations = await db.query.guardrailViolation.findMany({
-		where: {
-			organizationId: { eq: organizationId },
-			createdAt: { gte: windowStart },
-		},
-		columns: { actionTaken: true, category: true, createdAt: true },
-	});
-
 	const now = Date.now();
 	const dayMs = 24 * 60 * 60 * 1000;
 	const weekMs = 7 * dayMs;
-	const last24HoursStart = now - dayMs;
-	const last7DaysStart = now - weekMs;
+	const last24HoursStart = new Date(now - dayMs);
+	const last7DaysStart = new Date(now - weekMs);
+	const queryStart =
+		windowStart < last7DaysStart ? windowStart : last7DaysStart;
 
-	const stats = {
-		totalViolations: violations.length,
-		last24Hours: 0,
-		last7Days: 0,
+	const violation = tables.guardrailViolation;
+	const inWindow = gte(violation.createdAt, windowStart);
+	const countInWindow = (action: (typeof guardrailActionsTaken)[number]) =>
+		sql<number>`count(*) filter (where ${and(inWindow, eq(violation.actionTaken, action))})`.mapWith(
+			Number,
+		);
+
+	const [[totals], categoryCounts] = await Promise.all([
+		db
+			.select({
+				totalViolations:
+					sql<number>`count(*) filter (where ${inWindow})`.mapWith(Number),
+				last24Hours:
+					sql<number>`count(*) filter (where ${gte(violation.createdAt, last24HoursStart)})`.mapWith(
+						Number,
+					),
+				last7Days:
+					sql<number>`count(*) filter (where ${gte(violation.createdAt, last7DaysStart)})`.mapWith(
+						Number,
+					),
+				blocked: countInWindow("blocked"),
+				redacted: countInWindow("redacted"),
+				warned: countInWindow("warned"),
+			})
+			.from(violation)
+			.where(
+				and(
+					eq(violation.organizationId, organizationId),
+					gte(violation.createdAt, queryStart),
+				),
+			),
+		db
+			.select({
+				category: violation.category,
+				count: sql<number>`count(*)`.mapWith(Number),
+			})
+			.from(violation)
+			.where(and(eq(violation.organizationId, organizationId), inWindow))
+			.groupBy(violation.category),
+	]);
+
+	return c.json({
+		totalViolations: totals.totalViolations,
+		last24Hours: totals.last24Hours,
+		last7Days: totals.last7Days,
 		byAction: {
-			blocked: 0,
-			redacted: 0,
-			warned: 0,
+			blocked: totals.blocked,
+			redacted: totals.redacted,
+			warned: totals.warned,
 		},
-		byCategory: {} as Record<string, number>,
-	};
-
-	for (const v of violations) {
-		const createdAtMs = v.createdAt.getTime();
-		if (createdAtMs >= last24HoursStart) {
-			stats.last24Hours++;
-		}
-		if (createdAtMs >= last7DaysStart) {
-			stats.last7Days++;
-		}
-
-		if (v.actionTaken === "blocked") {
-			stats.byAction.blocked++;
-		} else if (v.actionTaken === "redacted") {
-			stats.byAction.redacted++;
-		} else if (v.actionTaken === "warned") {
-			stats.byAction.warned++;
-		}
-
-		stats.byCategory[v.category] = (stats.byCategory[v.category] ?? 0) + 1;
-	}
-
-	return c.json(stats);
+		byCategory: Object.fromEntries(
+			categoryCounts.map((row) => [row.category, row.count]),
+		),
+	});
 });
 
 // POST /guardrails/test/:organizationId - Test content against rules

@@ -1016,6 +1016,25 @@ describe("getProviderEndpoint", () => {
 			expect(endpoint).toBe("https://anthropic.example/v1/messages");
 		});
 
+		it("honors a credential base URL for a provider without a base URL env var", () => {
+			const endpoint = getProviderEndpoint(
+				"meta",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				{ env_config: { baseUrl: "https://meta-proxy.example/" } },
+				undefined,
+				undefined,
+				undefined,
+				true, // skipEnvVars
+			);
+
+			expect(endpoint).toBe("https://meta-proxy.example/v1/chat/completions");
+		});
+
 		it("falls back to the anthropic default when no base URL is configured", () => {
 			const endpoint = getProviderEndpoint(
 				"anthropic",
@@ -1588,6 +1607,38 @@ describe("getProviderEndpoint", () => {
 	});
 
 	describe("aws-mantle regions", () => {
+		it.each([
+			{ model: "gpt-oss-120b", region: "us-east-1" },
+			{ model: "gpt-oss-20b", region: "eu-west-2" },
+			{ model: "gpt-oss-20b", region: "ap-northeast-1" },
+		])(
+			"routes $model to Mantle /v1 chat completions in $region",
+			({ model, region }) => {
+				const endpoint = getProviderEndpoint(
+					"aws-mantle",
+					undefined,
+					model,
+					undefined,
+					false,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					region,
+					true,
+					model,
+					undefined,
+					undefined,
+					"openai-chat-completions",
+				);
+
+				expect(endpoint).toBe(
+					`https://bedrock-mantle.${region}.api.aws/v1/chat/completions`,
+				);
+			},
+		);
+
 		it.each(["global", "us"])("routes %s through Bedrock Runtime", (region) => {
 			const endpoint = getProviderEndpoint(
 				"aws-mantle",

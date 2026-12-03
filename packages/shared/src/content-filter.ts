@@ -126,6 +126,8 @@ export const contentFilterSettingsSchema = z.object({
 	// Whether a text-only classifier (jev, internal) hands image parts to
 	// OpenAI moderation. Off leaves images unmoderated.
 	moderateImages: z.boolean().default(true),
+	// Whether /v1/embeddings text inputs are moderated like chat prompts.
+	moderateEmbeddings: z.boolean().default(false),
 	// Groups whose matches block. Null blocks every matched category.
 	blockGroups: z
 		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
@@ -134,6 +136,17 @@ export const contentFilterSettingsSchema = z.object({
 	// OpenAI `sexual/minors` score above which a request matches `csam` at
 	// every tier, far below the general thresholds.
 	csamScoreThreshold: z.number().min(0).max(1).default(0.01),
+	// Whether requests the deciding classifier flags for `csam` or `sexual`
+	// keep an encrypted copy of their payload for trust & safety review.
+	preserveFlaggedPayloads: z.boolean().default(true),
+	// Enterprise orgs are excluded unless this is also on: their agreements
+	// promise metadata-only logging.
+	preserveFlaggedPayloadsEnterprise: z.boolean().default(false),
+	// Groups whose flagged requests are preserved; zero data retention narrows
+	// them to `csam`.
+	preserveFlaggedGroups: z
+		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+		.default(["csam", "sexual"]),
 });
 
 export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;

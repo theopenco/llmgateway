@@ -13,10 +13,12 @@ import {
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
+import { resolveSignupMethod } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import { posthog } from "@/posthog.js";
 import {
 	getBlockedSignupCountries,
 	isCountryBlocked,
@@ -42,7 +44,7 @@ import {
 	getClientIpFromHeaders,
 	getClientIpHeaderName,
 } from "@llmgateway/shared/client-ip";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 const apiUrl = getApiBaseUrl();
 const cookieDomain = process.env.COOKIE_DOMAIN ?? "localhost";
@@ -94,12 +96,11 @@ async function isSSOEnforcedForEmail(
 		where: {
 			id: { in: [...new Set(matching.map((p) => p.organizationId as string))] },
 		},
-		columns: { id: true, status: true, plan: true },
+		columns: { id: true, status: true, plan: true, enterpriseFeatures: true },
 	});
 	return orgs.some(
 		(org) =>
-			org.status !== "deleted" &&
-			hasOrganizationEnterpriseAccess(org.id, org.plan),
+			org.status !== "deleted" && hasOrganizationEnterpriseFeature(org, "sso"),
 	);
 }
 
@@ -556,9 +557,10 @@ export function isClientJsonError(message: string, args: unknown[]): boolean {
  * `state_mismatch`, which stays at error. `Invalid callbackURL: <url>` (and
  * the redirect/errorCallback/newUserCallback variants) is the origin check
  * rejecting an untrusted redirect target with a 403 — open-redirect probes.
- * `Invalid origin` stays at error: a missing trustedOrigins entry breaks
- * every sign-in. Logging any of these at error severity only trips
- * production alerting.
+ * `Invalid origin` stays at error, since a missing trustedOrigins entry
+ * breaks every sign-in, except for retired hosts that no longer serve an app:
+ * only stale clients send those. Logging any of these at error severity only
+ * trips production alerting.
  */
 const clientAuthErrorMessages = new Set([
 	"signup_disabled",
@@ -570,14 +572,23 @@ const clientAuthErrorMessages = new Set([
 const untrustedRedirectUrlMessage =
 	/^Invalid (?:callbackURL|redirectURL|errorCallbackURL|newUserCallbackURL): /;
 
+const retiredOrigins = new Set([
+	"https://playground.llmgateway.io",
+	"https://code.llmgateway.io",
+]);
+
+const invalidOriginMessage = /^Invalid origin: (\S+)$/;
+
 export function isClientAuthError(
 	message: string,
 	args: unknown[] = [],
 ): boolean {
 	const text = message.trim();
+	const rejectedOrigin = invalidOriginMessage.exec(text)?.[1];
 	if (
 		clientAuthErrorMessages.has(text) ||
-		untrustedRedirectUrlMessage.test(text)
+		untrustedRedirectUrlMessage.test(text) ||
+		(rejectedOrigin !== undefined && retiredOrigins.has(rejectedOrigin))
 	) {
 		return true;
 	}
@@ -649,6 +660,28 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 				},
 				defaultCookieAttributes: {
 					domain: cookieDomain,
+				},
+			},
+			databaseHooks: {
+				user: {
+					create: {
+						// Counted here, not in the browser: the client event is lost
+						// to blockers and OAuth redirects. The user id joins it to the
+						// browser's person once the dashboard identifies them.
+						after: async (
+							user: { id: string },
+							ctx?: { path?: string; headers?: Headers } | null,
+						) => {
+							posthog.capture({
+								distinctId: user.id,
+								event: "account_created",
+								properties: {
+									method: resolveSignupMethod(ctx?.path),
+									country: getCountryFromHeaders(ctx?.headers),
+								},
+							});
+						},
+					},
 				},
 			},
 			session: {
@@ -1205,7 +1238,14 @@ The LLM Gateway Team`.trim();
 							where: { userId: { eq: userId } },
 							columns: { providerId: true },
 						});
-						const providerIds = linkedAccounts.map((a) => a.providerId);
+						// Per-provider callback paths name the provider that signed the
+						// user in; bind to it so another linked connection's org cannot
+						// stand in for the SSO feature check.
+						const callbackProviderId: unknown = ctx.params?.providerId;
+						const providerIds =
+							typeof callbackProviderId === "string"
+								? [callbackProviderId]
+								: linkedAccounts.map((a) => a.providerId);
 						const provider = providerIds.length
 							? await db.query.ssoProvider.findFirst({
 									where: { providerId: { in: providerIds } },
@@ -1220,15 +1260,17 @@ The LLM Gateway Team`.trim();
 						if (provider?.organizationId) {
 							const organization = await db.query.organization.findFirst({
 								where: { id: { eq: provider.organizationId } },
-								columns: { id: true, plan: true, status: true },
+								columns: {
+									id: true,
+									plan: true,
+									status: true,
+									enterpriseFeatures: true,
+								},
 							});
 							if (
 								!organization ||
 								organization.status === "deleted" ||
-								!hasOrganizationEnterpriseAccess(
-									organization.id,
-									organization.plan,
-								)
+								!hasOrganizationEnterpriseFeature(organization, "sso")
 							) {
 								await db
 									.delete(tables.session)
@@ -1236,7 +1278,7 @@ The LLM Gateway Team`.trim();
 								return new Response(
 									JSON.stringify({
 										error: "enterprise_license_required",
-										message: "A valid Enterprise license is required",
+										message: "SSO is not included in this enterprise plan",
 									}),
 									{
 										status: 403,
@@ -1413,6 +1455,9 @@ The LLM Gateway Team`.trim();
 									referralOrganizationId: referralMatch
 										? decodeURIComponent(referralMatch[1])
 										: null,
+									referralIpAddress:
+										newSession.session.ipAddress ||
+										getClientIpFromHeaders(ctx.headers),
 								},
 							);
 						}

@@ -54,6 +54,17 @@ function appendPath(url: string, path: string): string {
 	return `${url.slice(0, urlEnd)}/${path.slice(pathStart)}`;
 }
 
+function trimTrailingSlashes(url: string | undefined): string | undefined {
+	if (!url) {
+		return undefined;
+	}
+	let end = url.length;
+	while (end > 0 && url[end - 1] === "/") {
+		end--;
+	}
+	return url.slice(0, end) || undefined;
+}
+
 function isChatCompletionsUrl(url: string): boolean {
 	const { pathname } = new URL(url);
 	return (
@@ -465,8 +476,13 @@ export function getProviderEndpoint(
 		regionBaseUrl = endpointMap?.[region];
 	}
 
-	if (baseUrl) {
-		url = baseUrl;
+	// A credential's base URL (e.g. a proxy) replaces any provider's default
+	// endpoint, exactly like an explicit one.
+	const explicitBaseUrl =
+		baseUrl ?? trimTrailingSlashes(credentialConfig?.baseUrl);
+
+	if (explicitBaseUrl) {
+		url = explicitBaseUrl;
 	} else {
 		switch (provider) {
 			case "llmgateway":
@@ -1009,18 +1025,12 @@ export function getProviderEndpoint(
 						variant,
 					);
 
-				if (model && useResponsesApiEnv !== "false") {
-					const modelDef = models.find((m) => m.id === (modelId ?? model));
-					const providerMapping = modelDef?.providers.find(
-						(p) => p.providerId === "azure",
-					);
-					const supportsResponsesApi =
-						(providerMapping as ProviderModelMapping)?.supportsResponsesApi ===
-						true;
-
-					if (supportsResponsesApi) {
-						return `${url}/openai/v1/responses?api-version=preview`;
-					}
+				if (
+					model &&
+					useResponsesApiEnv !== "false" &&
+					providerMapping?.supportsResponsesApi === true
+				) {
+					return `${url}/openai/v1/responses?api-version=preview`;
 				}
 				return `${url}/openai/v1/chat/completions`;
 			}
@@ -1034,18 +1044,8 @@ export function getProviderEndpoint(
 				return `${url}/v1/images/generations`;
 			}
 			// Use responses endpoint for models that support responses API
-			if (model) {
-				const modelDef = models.find((m) => m.id === (modelId ?? model));
-				const providerMapping = modelDef?.providers.find(
-					(p) => p.providerId === "openai",
-				);
-				const supportsResponsesApi =
-					(providerMapping as ProviderModelMapping)?.supportsResponsesApi ===
-					true;
-
-				if (supportsResponsesApi) {
-					return `${url}/v1/responses`;
-				}
+			if (model && providerMapping?.supportsResponsesApi === true) {
+				return `${url}/v1/responses`;
 			}
 			return `${url}/v1/chat/completions`;
 		}
@@ -1077,17 +1077,8 @@ export function getProviderEndpoint(
 			// completion. So use the Responses API only for non-streaming requests
 			// (where reasoning matters and chunking doesn't); stream over the Chat
 			// Completions endpoint, which emits incremental content deltas.
-			if (!stream && model) {
-				const modelDef = models.find((m) => m.id === (modelId ?? model));
-				const providerMapping = modelDef?.providers.find(
-					(p) => p.providerId === "sakana",
-				);
-				const supportsResponsesApi =
-					(providerMapping as ProviderModelMapping)?.supportsResponsesApi ===
-					true;
-				if (supportsResponsesApi) {
-					return `${url}/v1/responses`;
-				}
+			if (!stream && model && providerMapping?.supportsResponsesApi === true) {
+				return `${url}/v1/responses`;
 			}
 			return `${url}/v1/chat/completions`;
 		}
@@ -1099,18 +1090,8 @@ export function getProviderEndpoint(
 		case "meta": {
 			// Muse Spark only exposes reasoning (as summaries) through the
 			// Responses API — Chat Completions redacts reasoning_content entirely.
-			if (model) {
-				const modelDef = models.find((m) => m.id === (modelId ?? model));
-				const providerMapping = modelDef?.providers.find(
-					(p) => p.providerId === provider,
-				);
-				const supportsResponsesApi =
-					(providerMapping as ProviderModelMapping)?.supportsResponsesApi ===
-					true;
-
-				if (supportsResponsesApi) {
-					return `${url}/v1/responses`;
-				}
+			if (model && providerMapping?.supportsResponsesApi === true) {
+				return `${url}/v1/responses`;
 			}
 			return `${url}/v1/chat/completions`;
 		}

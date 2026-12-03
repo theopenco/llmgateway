@@ -25,6 +25,7 @@ import { raceClientAbort } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
 	getEffectiveRetentionLevel,
+	isZeroDataRetentionEnabled,
 } from "@/lib/compliance.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -170,6 +171,8 @@ export function airsideInferenceUsage(
 	let searchEvents = 0;
 	let billedSearches: number | null = null;
 	let completionCharacters = 0;
+	let contentText = "";
+	let reasoningText = "";
 	const frames = contentType.includes("text/event-stream")
 		? text
 				.split(/\r?\n/)
@@ -192,11 +195,14 @@ export function airsideInferenceUsage(
 			object.type === "response.failed" ||
 			parseTrailingUpstreamError(frame) !== null;
 		const usage = extractTokenUsage(object, provider);
-		completionCharacters += completionTextForEstimate(
+		const parts = completionTextParts(
 			object,
 			provider,
 			contentType.includes("text/event-stream"),
-		).length;
+		);
+		contentText += parts.content;
+		reasoningText += parts.reasoning;
+		completionCharacters += parts.content.length + parts.reasoning.length;
 		const nativeUsage = objectRecord(
 			object.usage ?? objectRecord(object.response ?? object.message).usage,
 		);
@@ -246,6 +252,8 @@ export function airsideInferenceUsage(
 		searchEvents,
 		billedSearches,
 		completionCharacters,
+		contentText,
+		reasoningText,
 		providerError,
 	};
 }
@@ -305,6 +313,24 @@ async function readBoundedResponse(
 }
 
 const UPSTREAM_TIMEOUT_MS = 300_000;
+const MAX_LOGGED_ERROR_CHARS = 10_000;
+
+function errorText(error: unknown): string {
+	if (!(error instanceof Error)) {
+		return String(error);
+	}
+	const cause = error.cause instanceof Error ? `: ${error.cause.message}` : "";
+	return `${error.message || error.constructor.name}${cause}`;
+}
+
+const MAX_LOGGED_OUTPUT_CHARS = 8_000;
+
+/** Caps a logged probe output so a high max-output run stays small. */
+function capLoggedOutput(text: string): string {
+	return text.length > MAX_LOGGED_OUTPUT_CHARS
+		? text.slice(0, MAX_LOGGED_OUTPUT_CHARS)
+		: text;
+}
 
 /** Names the provider endpoint as the failing side, not the gateway. */
 function upstreamFailureBody(signal: AbortSignal): string {
@@ -446,6 +472,10 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		});
 	}
 	const retentionLevel = getEffectiveRetentionLevel(organization, apiKey);
+	// These are synthetic operator probes (verifications, benchmarks), so their
+	// output is kept, capped, even when the operator org retains nothing, to
+	// debug failed checks. The request body (images, long prompts) never is.
+	const keepOutput = !isZeroDataRetentionEnabled(organization, apiKey);
 	const requestId = shortid();
 	const base = {
 		...createLogEntry({
@@ -489,6 +519,15 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	let completed = false;
 	const nativeInput = nativeInputAccounting(payload.body);
 	let failed = false;
+	// The provider's own error, redacted, so the log shows why a probe failed.
+	let upstreamError: string | null = null;
+	function noteUpstreamError(text: string) {
+		upstreamError ??= redactUpstream(
+			text,
+			payload.endpoint,
+			payload.headers,
+		).slice(0, MAX_LOGGED_ERROR_CHARS);
+	}
 	async function recordResult() {
 		const ok = status >= 200 && status < 300;
 		const input =
@@ -541,8 +580,15 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 					firstTokenAt === null ? null : firstTokenAt - startedAt,
 				timeToFirstReasoningToken: null,
 				responseSize,
-				content: null,
-				reasoningContent: null,
+				messages: null,
+				content:
+					keepOutput && usage.contentText
+						? capLoggedOutput(usage.contentText)
+						: null,
+				reasoningContent:
+					keepOutput && usage.reasoningText
+						? capLoggedOutput(usage.reasoningText)
+						: null,
 				finishReason: ok && !failed ? "stop" : "upstream_error",
 				promptTokens: input.toString(),
 				completionTokens:
@@ -568,7 +614,8 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 						: {
 								statusCode: status,
 								statusText: "Upstream error",
-								responseText: "Internal inference upstream failed",
+								responseText:
+									upstreamError || "Internal inference upstream failed",
 							},
 				inputCost: costs.inputCost,
 				outputCost: costs.outputCost,
@@ -593,7 +640,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				cached: false,
 				toolResults: null,
 			},
-			{ retentionLevel },
+			{ retentionLevel: keepOutput ? "retain" : retentionLevel },
 		);
 	}
 	let response: Response;
@@ -634,9 +681,10 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			controller,
 		);
 		status = response.status;
-	} catch {
+	} catch (error) {
 		status = signal.aborted ? 504 : 502;
 		failed = true;
+		noteUpstreamError(errorText(error));
 		await recordResult();
 		return new Response(upstreamFailureBody(signal), {
 			status,
@@ -673,10 +721,14 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			);
 			usage = airsideInferenceUsage(text, usageProvider, contentType);
 			failed ||= usage.providerError;
+			if (!response.ok || usage.providerError) {
+				noteUpstreamError(text);
+			}
 			completed = true;
 			responseSize = Buffer.byteLength(text);
 		} catch (error) {
 			failed = true;
+			noteUpstreamError(errorText(error));
 			infrastructureFailure =
 				error instanceof AirsideInferenceInfrastructureFailure;
 			status = infrastructureFailure ? 503 : signal.aborted ? 504 : 502;
@@ -740,9 +792,16 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				billedSearches: next.billedSearches ?? usage.billedSearches,
 				completionCharacters:
 					usage.completionCharacters + next.completionCharacters,
+				contentText: capLoggedOutput(usage.contentText + next.contentText),
+				reasoningText: capLoggedOutput(
+					usage.reasoningText + next.reasoningText,
+				),
 				providerError: usage.providerError || next.providerError,
 			};
 			failed ||= next.providerError;
+			if (next.providerError) {
+				noteUpstreamError(safe);
+			}
 			if (next.completionCharacters) {
 				firstTokenAt ??= Date.now();
 			}
@@ -837,6 +896,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			}
 		} catch (error) {
 			failed = true;
+			noteUpstreamError(errorText(error));
 			if (
 				!signal.aborted &&
 				error instanceof AirsideInferenceInfrastructureFailure
@@ -912,59 +972,77 @@ function requestTextForEstimate(body: string): string {
 	}
 	return parts.join("");
 }
-function completionTextForEstimate(
+/** Visible output (text and tool arguments) and reasoning of one response frame. */
+function completionTextParts(
 	data: Record<string, unknown>,
 	provider: Provider,
 	streaming: boolean,
-): string {
+): { content: string; reasoning: string } {
 	if (streaming) {
-		const responseDelta =
-			typeof data.type === "string" &&
-			/^response\.(?:output_text|reasoning_text|reasoning_summary_text|function_call_arguments)\.delta$/.test(
-				data.type,
-			) &&
-			typeof data.delta === "string"
+		const delta =
+			typeof data.type === "string" && typeof data.delta === "string"
 				? data.delta
 				: "";
 		const calls: unknown = extractToolCalls(data, provider);
-		return (
-			extractContent(data, provider) +
-			extractReasoning(data, provider) +
-			responseDelta +
-			toolArguments(calls)
-		);
+		return {
+			content:
+				extractContent(data, provider) +
+				(typeof data.type === "string" &&
+				/^response\.(?:output_text|function_call_arguments)\.delta$/.test(
+					data.type,
+				)
+					? delta
+					: "") +
+				toolArguments(calls),
+			reasoning:
+				extractReasoning(data, provider) +
+				(typeof data.type === "string" &&
+				/^response\.(?:reasoning_text|reasoning_summary_text)\.delta$/.test(
+					data.type,
+				)
+					? delta
+					: ""),
+		};
 	}
 	if (Array.isArray(data.choices)) {
-		return data.choices
-			.map((choice: unknown) => {
-				const message = objectRecord(objectRecord(choice).message);
-				const reasoning = message.reasoning_content ?? message.reasoning;
-				return (
+		const parts = data.choices.map((choice: unknown) => {
+			const message = objectRecord(objectRecord(choice).message);
+			const reasoning = message.reasoning_content ?? message.reasoning;
+			return {
+				content:
 					extractAssistantText({ choices: [choice] }) +
-					(typeof reasoning === "string" ? reasoning : "") +
-					toolArguments(message.tool_calls)
-				);
-			})
-			.join("");
+					toolArguments(message.tool_calls),
+				reasoning: typeof reasoning === "string" ? reasoning : "",
+			};
+		});
+		return {
+			content: parts.map((part) => part.content).join(""),
+			reasoning: parts.map((part) => part.reasoning).join(""),
+		};
 	}
-	const items = Array.isArray(data.output)
-		? data.output
-		: Array.isArray(data.content)
-			? data.content
-			: [];
-	const thoughtsAndTools = items
-		.map((value: unknown) => {
-			const item = objectRecord(value);
-			return (
-				(typeof item.thinking === "string" ? item.thinking : "") +
-				(typeof item.arguments === "string" ? item.arguments : "") +
-				(item.type === "tool_use" && item.input
-					? JSON.stringify(item.input)
-					: "")
-			);
-		})
-		.join("");
-	return extractAssistantText(data) + thoughtsAndTools;
+	const items = (
+		Array.isArray(data.output)
+			? data.output
+			: Array.isArray(data.content)
+				? data.content
+				: []
+	).map((value: unknown) => objectRecord(value));
+	return {
+		content:
+			extractAssistantText(data) +
+			items
+				.map(
+					(item) =>
+						(typeof item.arguments === "string" ? item.arguments : "") +
+						(item.type === "tool_use" && item.input
+							? JSON.stringify(item.input)
+							: ""),
+				)
+				.join(""),
+		reasoning: items
+			.map((item) => (typeof item.thinking === "string" ? item.thinking : ""))
+			.join(""),
+	};
 }
 function nativeSearchUsage(data: Record<string, unknown>) {
 	const response = objectRecord(data.response ?? data.message ?? data);

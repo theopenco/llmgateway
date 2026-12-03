@@ -16,6 +16,8 @@ import { adminContentFilter } from "./admin-content-filter.js";
 import { adminCrmCalls } from "./admin-crm-calls.js";
 import { adminCrmIntegrations } from "./admin-crm-integrations.js";
 import { adminCrm } from "./admin-crm.js";
+import { adminFlaggedPayloads } from "./admin-flagged-payloads.js";
+import { adminGrowth } from "./admin-growth.js";
 import { adminInternalClassifierChecks } from "./admin-internal-classifier-checks.js";
 import { adminLicense } from "./admin-license.js";
 import { adminLimitHits } from "./admin-limit-hits.js";
@@ -30,6 +32,7 @@ import { adminSdk } from "./admin-sdk.js";
 import admin from "./admin.js";
 import { airside } from "./airside.js";
 import { analytics } from "./analytics.js";
+import { assistant } from "./assistant.js";
 import { auditLogs } from "./audit-logs.js";
 import { chatPlans } from "./chat-plans.js";
 import { chatProjects } from "./chat-projects.js";
@@ -44,6 +47,7 @@ import { devPlans } from "./dev-plans.js";
 import { dynamicRoutes } from "./dynamic-routes.js";
 import { escape } from "./escape.js";
 import { guardrails } from "./guardrails.js";
+import { installation } from "./installation.js";
 import keysApi from "./keys-api.js";
 import keysProvider from "./keys-provider.js";
 import { logs } from "./logs.js";
@@ -97,6 +101,7 @@ routes.use("/*", async (c, next) => {
 });
 
 routes.route("/user", user);
+routes.route("/installation", installation);
 routes.route("/connectors", connectors);
 routes.route("/notifications", notifications);
 
@@ -113,6 +118,7 @@ routes.route("/admin", adminRoutingAnalytics);
 routes.route("/admin", adminContentFilter);
 routes.route("/admin", adminContentFilterErrors);
 routes.route("/admin", adminContentFilterClassifiers);
+routes.route("/admin", adminFlaggedPayloads);
 routes.route("/admin", adminInternalClassifierChecks);
 routes.route("/admin", adminLimitHits);
 routes.route("/admin", adminLoad);
@@ -125,6 +131,7 @@ routes.route("/admin", adminSdk);
 routes.route("/admin", adminCrm);
 routes.route("/admin", adminCrmIntegrations);
 routes.route("/admin", adminCrmCalls);
+routes.route("/admin", adminGrowth);
 
 routes.route("/airside", airside);
 
@@ -155,6 +162,7 @@ routes.route("/chat-plans", chatPlans);
 routes.route("/lounge", lounge);
 routes.route("/lounge", loungeChat);
 routes.route("/escape", escape);
+routes.route("/assistant", assistant);
 routes.route("/audit-logs", auditLogs);
 routes.route("/data-streams", dataStreams);
 routes.route("/model-ratings", modelRatings);

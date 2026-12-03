@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import { resolvePlatformCredential } from "@/chat/tools/resolve-platform-credential.js";
@@ -25,7 +26,10 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 
-import { readProviderKey } from "@llmgateway/actions";
+import {
+	createUpstreamClientRequestId,
+	readProviderKey,
+} from "@llmgateway/actions";
 import { providerKeyAllowsModel } from "@llmgateway/db";
 import { getRequestedModelAlias } from "@llmgateway/models";
 
@@ -119,21 +123,21 @@ export interface RealtimePreflightResult {
 	 * turns forwarding off.
 	 */
 	safetyIdentifier: string | undefined;
+	/**
+	 * Gateway-generated id sent in the provider's client request id header on
+	 * the upstream handshake and logged on every row of the session; null when
+	 * the provider takes none.
+	 */
+	upstreamClientRequestId?: string | null;
 }
 
-export function getAvailableCredits(organization: Organization): number {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-	return regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining;
+/**
+ * Realtime bills regular PAYG credits only, never dev- or chat-plan pools.
+ */
+export function getRealtimeCreditBalance(
+	organization: Pick<Organization, "credits">,
+): Decimal {
+	return new Decimal(organization.credits ?? "0");
 }
 
 function toConnectError(error: unknown): RealtimeConnectError {
@@ -399,6 +403,7 @@ async function runRealtimePreflightInner(
 				selectionScope: match.modelId,
 				model: match.modelId,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
 				advanceRoundRobin: input.advanceRoundRobin,
@@ -411,7 +416,7 @@ async function runRealtimePreflightInner(
 	};
 
 	const assertCredits = () => {
-		if (getAvailableCredits(organization) <= 0) {
+		if (getRealtimeCreditBalance(organization).lte(0)) {
 			throw new RealtimeConnectError(
 				402,
 				"insufficient_credits",
@@ -505,6 +510,9 @@ async function runRealtimePreflightInner(
 		safetyIdentifier: forwardedSafetyIdentifier(
 			managedKey,
 			organization.safetyIdentifier,
+		),
+		upstreamClientRequestId: createUpstreamClientRequestId(
+			match.mapping.providerId as Provider,
 		),
 	};
 }
