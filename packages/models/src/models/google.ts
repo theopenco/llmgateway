@@ -1147,8 +1147,9 @@ export const googleModels = [
 						inputPrice: "1.65e-6",
 						outputPrice: "9.9e-6",
 						cachedInputPrice: "0.165e-6",
-						inputAudioPrice: "3.3e-6",
-						cachedInputAudioPrice: "0.33e-6",
+						// Google lists one non-global input row, audio included.
+						inputAudioPrice: "1.65e-6",
+						cachedInputAudioPrice: "0.165e-6",
 					},
 				],
 				inputPrice: "1.5e-6",
