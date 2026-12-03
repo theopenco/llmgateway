@@ -564,6 +564,10 @@ point, but that endpoint is rate-limited and carries no SLA. Set the workspace
 ID on the provider key (copy it from the API Host shown when you create the key)
 to route through your own endpoint instead.
 
+##### EU endpoint
+
+On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidate list is restricted to deployments in EU regions: automatic routing, `provider/model` region selection, retries, fallback and low-uptime protection only consider EU regions, and providers that default to a global region are pinned to an EU region instead. There is no cross-region fallback. A pin to a non-EU region, or a model with no EU deployment, returns `400` with `code: "model_not_available_in_region"`.
+
 #### Low-Uptime Protection
 
 When you specify a provider explicitly, LLMGateway checks the provider's recent uptime (from the time-decayed metrics window described above). If the uptime falls below %routing.retry.lowUptimeFallbackThreshold%%, the system automatically routes your request to the best available alternative provider to ensure reliability. This protects your application from providers experiencing temporary issues. The fallback threshold (default `90%`) is configurable. Models with [provider-bound reasoning](#smart-routing-algorithm) skip this reroute, since the alternative provider would reject the conversation's reasoning payloads.

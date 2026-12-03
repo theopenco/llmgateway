@@ -1,0 +1,51 @@
+---
+id: "127"
+slug: "eu-endpoint"
+date: "2026-12-03"
+title: "EU Endpoint for Data Residency"
+summary: "Send requests to eu.llmgateway.io to process prompts and responses in the EU and run models only in EU regions. Same API keys, same billing; requests never fall back outside the EU."
+tags: ["llmgateway"]
+image:
+  src: "/changelog/eu-endpoint.png"
+  alt: "A circuit board with a glowing shield-shaped gateway on the central chip, surrounded by a map pin, a server rack, a lock and a document, representing an EU-hosted AI gateway endpoint"
+  width: 1536
+  height: 1024
+---
+
+Teams that handle personal data of EU users often need prompts and responses to stay in the EU, and a single global endpoint makes that hard to guarantee. **The EU endpoint** at `eu.llmgateway.io` processes prompts and responses in the EU and runs models only in EU regions.
+
+## Change One Line
+
+Point your SDK at the EU base URL. Your API keys, models and billing stay the same.
+
+```bash
+curl https://eu.llmgateway.io/v1/chat/completions \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "your-model-id",
+    "messages": [{ "role": "user", "content": "Hello!" }]
+  }'
+```
+
+Every response carries `x-llmgateway-data-region: eu`.
+
+## What Stays in the EU
+
+| Data                                                     | Location   |
+| -------------------------------------------------------- | ---------- |
+| Request handling, prompt cache, Responses API storage    | EU         |
+| Model inference                                          | EU regions |
+| Billing metadata (tokens, cost, model, provider, status) | US         |
+| Account and billing data                                 | US         |
+| Content filter screening, when it applies                | US         |
+
+- **No content is logged.** Data retention is always metadata only on the EU endpoint, even if your organization enabled **Retain All Data**.
+- **No fallback outside the EU.** A model without an EU deployment is rejected with `400` and `code: "model_not_available_in_region"` instead of being routed elsewhere.
+- **Bring your own key** works with EU-region keys. Realtime, video generation, batches and files are not available on the EU endpoint.
+
+Find the models with an EU deployment on the [models page](https://llmgateway.io/models?region=eu).
+
+---
+
+**[EU endpoint docs →](https://docs.llmgateway.io/features/eu-endpoint)** | **[Browse EU models →](https://llmgateway.io/models?region=eu)**

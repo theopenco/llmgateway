@@ -1,7 +1,7 @@
 ---
 id: "2"
 slug: "privacy"
-date: "2026-11-30"
+date: "2026-12-03"
 title: "Privacy Policy"
 description: "How LLM Gateway collects, uses, shares, and protects your data: controller and processor roles, AI provider routing, GDPR and CCPA rights, and retention."
 ---
@@ -9,7 +9,7 @@ description: "How LLM Gateway collects, uses, shares, and protects your data: co
 # Privacy Policy
 
 **Effective Date:** October 21, 2025  
-**Last Updated:** November 30, 2026
+**Last Updated:** December 3, 2026
 
 LLM Gateway (“we”, “our”, or “us”) provides a unified AI gateway platform that enables users to connect, manage, and analyze AI models across multiple providers. This Privacy Policy explains how we collect, use, share, and protect personal information when you use our website, APIs, SDKs, dashboards, and related services (collectively, the “Service”).
 
@@ -205,6 +205,10 @@ If you do not want your requests routed through stealth or undisclosed providers
 ## 11. International Transfers
 
 Data may be processed and stored on servers located in the **European Union or the United States**, and may be transferred to AI providers and sub-processors in other countries. Where we transfer personal data internationally, we use appropriate safeguards required by applicable law, such as the **Standard Contractual Clauses (SCCs)** or equivalent mechanisms, to protect your data.
+
+### EU endpoint
+
+On our EU endpoint (`eu.llmgateway.io`), prompts and responses are processed in the EU and models run in EU regions; billing metadata (timestamps, token counts, cost, model, provider, identifiers and status) is stored in the United States. Request and response content sent to the EU endpoint is not logged, regardless of your organization's data retention setting, and flagged content is not kept. Account and billing data, and content screening when it applies to a request, are processed in the United States under the safeguards described above. LLM Gateway is operated by a company based in the United States; using the EU endpoint changes where data is processed, not the entity that provides the Service. See our [Sub-processor page](https://llmgateway.io/legal/sub-processors) and the [EU endpoint documentation](https://docs.llmgateway.io/features/eu-endpoint) for details.
 
 ---
 
