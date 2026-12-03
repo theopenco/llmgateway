@@ -46,12 +46,12 @@ end
 return items
 `;
 
-// KEYS: processing. ARGV: expectedLength, items...
+// KEYS: processing. ARGV: items...
 // Rewrites the claimed batch in place; skipped if the list was recovered.
 const REPLACE_SCRIPT = `
-if redis.call('LLEN', KEYS[1]) ~= tonumber(ARGV[1]) then return 0 end
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
 redis.call('DEL', KEYS[1])
-for i = 2, #ARGV, ${LUA_CHUNK} do
+for i = 1, #ARGV, ${LUA_CHUNK} do
 	redis.call('RPUSH', KEYS[1], unpack(ARGV, i, math.min(i + ${LUA_CHUNK - 1}, #ARGV)))
 end
 return 1
@@ -119,7 +119,6 @@ export async function replaceClaimed(
 		REPLACE_SCRIPT,
 		1,
 		queueProcessingKey(queue, consumerId),
-		items.length,
 		...items,
 	);
 	return replaced === 1;

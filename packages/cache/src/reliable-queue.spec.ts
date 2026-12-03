@@ -68,6 +68,9 @@ describe("reliable queue", () => {
 
 		expect(await replaceClaimed(queue, "c1", ["b2", "a2"])).toBe(true);
 		expect(await claimFromQueue(queue, "c1", 2)).toEqual(["b2", "a2"]);
+		// The batch may shrink, e.g. when unparseable items are dropped.
+		expect(await replaceClaimed(queue, "c1", ["b3"])).toBe(true);
+		expect(await claimFromQueue(queue, "c1", 2)).toEqual(["b3"]);
 		// A batch already recovered by the sweeper is left alone.
 		await ackClaimed(queue, "c1");
 		expect(await replaceClaimed(queue, "c1", ["x"])).toBe(false);

@@ -2464,7 +2464,14 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 				await ackLogBatch(consumerId);
 				return 0;
 			}
-			await replaceClaimed(LOG_QUEUE, consumerId, requeueItems);
+			// The sweeper already requeued the raw batch, which another consumer
+			// will insert under its own ids; inserting ours too would duplicate it.
+			if (!(await replaceClaimed(LOG_QUEUE, consumerId, requeueItems))) {
+				logger.warn(
+					"Log batch was recovered by another consumer before ids were assigned; skipping it",
+				);
+				return 0;
+			}
 		}
 
 		// The gateway decides what to persist: it strips request/response payload
