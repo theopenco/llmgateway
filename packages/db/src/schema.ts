@@ -1108,6 +1108,9 @@ export const enterpriseContactSubmission = snakeCase.table(
 		email: text().notNull(),
 		country: text().notNull(),
 		size: text().notNull(),
+		// ENTERPRISE_CONTACT_SEATS / ENTERPRISE_CONTACT_NEEDS in @llmgateway/shared.
+		seats: text(),
+		needs: text().array(),
 		deployment: text({
 			enum: ["self_host", "cloud", "not_sure"],
 		}),

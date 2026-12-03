@@ -314,6 +314,7 @@ export default async function ContactSubmissionsPage({
 							</TableHead>
 							<TableHead>Country</TableHead>
 							<TableHead>Size</TableHead>
+							<TableHead>Seats</TableHead>
 							<TableHead>Deployment</TableHead>
 							<TableHead>Message</TableHead>
 							<TableHead>
@@ -335,7 +336,7 @@ export default async function ContactSubmissionsPage({
 						{data.submissions.length === 0 ? (
 							<TableRow>
 								<TableCell
-									colSpan={10}
+									colSpan={11}
 									className="h-24 text-center text-muted-foreground"
 								>
 									No submissions found
@@ -366,6 +367,9 @@ export default async function ContactSubmissionsPage({
 									</TableCell>
 									<TableCell className="text-muted-foreground">
 										{submission.size}
+									</TableCell>
+									<TableCell className="text-muted-foreground">
+										{submission.seats ?? "—"}
 									</TableCell>
 									<TableCell className="text-muted-foreground">
 										{deploymentLabel(submission.deployment)}
