@@ -58,9 +58,11 @@ function failingDeclaredChecks(
 	current: Verification,
 ): { id: string; labels: string[] }[] {
 	const declared = new Set(
-		createQueuedModelVerificationChecks(current.target, {
-			postQuantumTls: current.providerCompanyId !== null,
-		}).map((check) => check.id),
+		// The post-quantum TLS check is a property of the endpoint, not of a key
+		// or capability; carrier emails report it, regression alerts do not.
+		createQueuedModelVerificationChecks(current.target).map(
+			(check) => check.id,
+		),
 	);
 	return current.checks
 		.filter((check) => declared.has(check.id))
