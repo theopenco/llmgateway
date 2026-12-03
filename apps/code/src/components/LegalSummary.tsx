@@ -11,6 +11,12 @@ import {
 	Wallet,
 } from "lucide-react";
 
+import {
+	DEV_PLAN_RENEWAL_ROLLOVER_PERCENT,
+	SELF_REFUND_USAGE_PERCENT,
+	SELF_REFUND_WINDOW_DAYS,
+} from "@llmgateway/shared";
+
 import type { LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
@@ -39,11 +45,14 @@ const termsCards: SummaryCard[] = [
 			<>
 				Lite, Pro and Max each include a monthly usage allowance measured in
 				provider cost, paced by a daily allowance and a weekly premium-model
-				allowance published on the pricing page. Allowances reset every cycle
-				and don&rsquo;t roll over, except when you upgrade mid-cycle. Fees are
-				generally non-refundable once usage begins; an eligible payment may be
-				refunded within 14 days as goodwill while usage remains below 10% of the
-				monthly allowance (20% for payments made before October 15, 2026).
+				allowance published on the pricing page. Allowances reset every cycle;
+				unused allowance carries into the next cycle, up to{" "}
+				{Math.round(DEV_PLAN_RENEWAL_ROLLOVER_PERCENT * 100)}% of the
+				plan&rsquo;s monthly allowance at renewal. Fees are generally
+				non-refundable once usage begins; an eligible payment may be refunded
+				within {SELF_REFUND_WINDOW_DAYS} days as goodwill while usage remains
+				below {SELF_REFUND_USAGE_PERCENT}% of the monthly allowance (20% for
+				payments made before October 15, 2026).
 			</>
 		),
 	},
@@ -78,7 +87,10 @@ const termsCards: SummaryCard[] = [
 			<>
 				We store per-agent metadata — tokens, cost, model and routing — to power
 				your dashboard. Requests and responses aren&rsquo;t retained, except
-				stateful Responses API requests, kept up to 30 days.
+				stateful Responses API requests, kept up to 30 days, and requests our
+				content filter flags for abuse, such as child safety, sexual content or
+				cyber abuse, kept encrypted, generally for 90 days, or one year after a
+				report to NCMEC.
 			</>
 		),
 	},
@@ -115,7 +127,10 @@ const privacyCards: SummaryCard[] = [
 			<>
 				We log tokens, cost, latency, model, provider and which coding tool sent
 				the request. Your prompts and the model&rsquo;s responses aren&rsquo;t
-				retained, and there is no setting to turn payload storage on.
+				retained, and there is no setting to turn payload storage on. Requests
+				our content filter flags for abuse, such as child safety, sexual content
+				or cyber abuse, are the exception: they are kept encrypted, generally
+				for 90 days, or one year after a report to NCMEC.
 			</>
 		),
 	},

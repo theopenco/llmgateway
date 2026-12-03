@@ -32,6 +32,16 @@ export async function getContentFilterViolations(
 	return data;
 }
 
+export async function getContentFilterClassifiers(
+	window: ContentFilterViolationsWindow,
+) {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/content-filter/classifiers", {
+		params: { query: { window } },
+	});
+	return data ?? null;
+}
+
 export type ContentFilterErrorKind =
 	| "upstream_4xx"
 	| "upstream_5xx"
@@ -49,6 +59,32 @@ export async function getContentFilterErrors(
 		params: { query: { window, kind } },
 	});
 	return data ?? null;
+}
+
+export async function getFlaggedPayloads(query: {
+	organizationId?: string;
+	reported?: "true" | "false";
+	group?: "csam" | "sexual" | "cyber";
+	provider?: string;
+	model?: string;
+	limit: number;
+	offset: number;
+}) {
+	const $api = await createServerApiClient();
+	const { data, response } = await $api.GET(
+		"/admin/content-filter/flagged-payloads",
+		{ params: { query } },
+	);
+	return { data: data ?? null, status: response.status };
+}
+
+export async function getFlaggedPayload(id: string) {
+	const $api = await createServerApiClient();
+	const { data, response } = await $api.GET(
+		"/admin/content-filter/flagged-payloads/{id}",
+		{ params: { path: { id } } },
+	);
+	return { data: data ?? null, status: response.status };
 }
 
 export async function getContentFilterFocusOrganizations(

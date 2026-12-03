@@ -3,7 +3,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, Stamp } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import {
@@ -18,7 +18,9 @@ import {
 	AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
+import { loadStripeInstance } from "@/lib/stripe";
 
 import {
 	DEV_PLAN_RESET_PASS_PURCHASE_MAX_CYCLE_USAGE,
@@ -37,6 +39,52 @@ interface ResetPassCardProps {
 	premiumWeeklyLimit: number;
 	cycleCreditsUsed: number;
 	cycleCreditsLimit: number;
+}
+
+const PENDING_PURCHASE_STORAGE_KEY = "llmgateway-reset-pass-pending-purchase";
+
+// The server refuses to retry an attempt older than this (Stripe forgets
+// idempotency keys after 24 hours); past it, a refusal ends the attempt.
+const PENDING_PURCHASE_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
+
+interface PendingPurchase {
+	id: string;
+	startedAt: number;
+}
+
+// Storage access throws when the browser blocks site data; the pending
+// attempt then lives only as long as the page. An unreadable entry counts
+// as no attempt.
+function readPendingPurchase(key: string): PendingPurchase | null {
+	try {
+		const raw = window.localStorage.getItem(key);
+		const parsed: unknown = raw ? JSON.parse(raw) : null;
+		if (
+			typeof parsed === "object" &&
+			parsed !== null &&
+			"id" in parsed &&
+			typeof parsed.id === "string" &&
+			"startedAt" in parsed &&
+			typeof parsed.startedAt === "number"
+		) {
+			return { id: parsed.id, startedAt: parsed.startedAt };
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+function writePendingPurchase(key: string, pending: PendingPurchase | null) {
+	try {
+		if (pending) {
+			window.localStorage.setItem(key, JSON.stringify(pending));
+		} else {
+			window.localStorage.removeItem(key);
+		}
+	} catch {
+		// See readPendingPurchase.
+	}
 }
 
 // A single visa-stamp slot in the pass strip. Held passes render as inked
@@ -108,9 +156,20 @@ export default function ResetPassCard({
 }: ResetPassCardProps) {
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const { stripePublishableKey } = useAppConfig();
+	// The bank's authentication challenge is open for the current purchase.
+	const [authenticating, setAuthenticating] = useState(false);
 	const [stampOverlay, setStampOverlay] = useState<
 		{ kind: "redeemed" } | { kind: "purchased"; amount: number } | null
 	>(null);
+	// A purchase attempt whose outcome is not known yet. It is kept (across
+	// reloads too) until the server reports success or a definite "not
+	// charged" (402), or refuses an expired attempt; retrying with it makes
+	// the server report the original charge instead of creating another.
+	const pendingPurchaseKey = `${PENDING_PURCHASE_STORAGE_KEY}:${organizationId ?? "personal"}`;
+	const [pendingPurchase, setPendingPurchase] =
+		useState<PendingPurchase | null>(null);
+	const pendingPurchaseId = pendingPurchase?.id ?? null;
 	const reduceMotion = useReducedMotion();
 
 	const available = includedRemaining + purchased;
@@ -136,6 +195,15 @@ export default function ResetPassCard({
 			},
 		});
 
+	useEffect(() => {
+		setPendingPurchase(readPendingPurchase(pendingPurchaseKey));
+	}, [pendingPurchaseKey]);
+
+	const rememberPendingPurchase = (pending: PendingPurchase | null) => {
+		setPendingPurchase(pending);
+		writePendingPurchase(pendingPurchaseKey, pending);
+	};
+
 	const redeemMutation = api.useMutation(
 		"post",
 		"/dev-plans/reset-pass/redeem",
@@ -155,12 +223,64 @@ export default function ResetPassCard({
 		"post",
 		"/dev-plans/reset-pass/purchase",
 		{
-			onSuccess: async (data) => {
+			onSuccess: async (data, variables) => {
+				if (data.status === "requires_action") {
+					// The bank wants the cardholder to authenticate (3DS, India-issued
+					// cards). Once confirmed, the same purchase id collects the pass.
+					setAuthenticating(true);
+					try {
+						const stripe = await loadStripeInstance(stripePublishableKey);
+						if (!stripe) {
+							toast.error("Stripe is not ready. Please refresh and try again.");
+							return;
+						}
+						const confirmation = await stripe.confirmCardPayment(
+							data.clientSecret,
+						);
+						// A retried challenge can report an error for an intent that
+						// already went through; that purchase is paid.
+						if (
+							confirmation.error &&
+							confirmation.error.payment_intent?.status !== "succeeded"
+						) {
+							// Only an intent Stripe reports back as unpaid is a definite
+							// failure. Without one (a dropped connection) the purchase
+							// stays pending, so a retry reports what happened.
+							const failed = ["requires_payment_method", "canceled"].includes(
+								confirmation.error.payment_intent?.status ?? "",
+							);
+							if (failed) {
+								rememberPendingPurchase(null);
+							}
+							toast.error(
+								failed
+									? (confirmation.error.message ??
+											"Your bank did not confirm the payment. Try again.")
+									: "We couldn't confirm the payment. Retry your last purchase; you won't be charged twice.",
+							);
+							return;
+						}
+					} finally {
+						setAuthenticating(false);
+					}
+					purchaseMutation.mutate(variables);
+					return;
+				}
+				rememberPendingPurchase(null);
 				setStampOverlay({ kind: "purchased", amount: data.amount });
 				setTimeout(() => setStampOverlay(null), 2200);
 				await invalidateStatus();
 			},
 			onError: (error) => {
+				const status = (error as { status?: number })?.status;
+				const pending = readPendingPurchase(pendingPurchaseKey);
+				const expired =
+					status === 409 &&
+					pending !== null &&
+					Date.now() - pending.startedAt >= PENDING_PURCHASE_RETRY_WINDOW_MS;
+				if (status === 402 || expired) {
+					rememberPendingPurchase(null);
+				}
 				toast.error(
 					(error as { message?: string })?.message ??
 						"The payment could not be completed. Check your payment method and try again.",
@@ -349,12 +469,14 @@ export default function ResetPassCard({
 									<Button
 										size="sm"
 										variant={available === 0 ? "default" : "outline"}
-										disabled={purchaseMutation.isPending}
+										disabled={purchaseMutation.isPending || authenticating}
 									>
-										{purchaseMutation.isPending ? (
+										{purchaseMutation.isPending || authenticating ? (
 											<Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
 										) : null}
-										Buy a pass · ${price}
+										{pendingPurchaseId
+											? "Retry last purchase"
+											: `Buy a pass · $${price}`}
 									</Button>
 								</AlertDialogTrigger>
 								<AlertDialogContent>
@@ -363,6 +485,13 @@ export default function ResetPassCard({
 											Buy a Reset Pass for ${price}?
 										</AlertDialogTitle>
 										<AlertDialogDescription>
+											{pendingPurchaseId && (
+												<>
+													This retries your unconfirmed purchase: if it already
+													charged you, the pass is delivered without a second
+													charge.{" "}
+												</>
+											)}
 											Your saved payment method is charged {`$${price} `}now and
 											one pass is stamped into your passport. Redeem it anytime
 											to lift the weekly premium limit — it doesn&apos;t add
@@ -372,7 +501,16 @@ export default function ResetPassCard({
 									<AlertDialogFooter>
 										<AlertDialogCancel>Not now</AlertDialogCancel>
 										<AlertDialogAction
-											onClick={() => purchaseMutation.mutate({})}
+											onClick={() => {
+												const pending = pendingPurchase ?? {
+													id: crypto.randomUUID(),
+													startedAt: Date.now(),
+												};
+												rememberPendingPurchase(pending);
+												purchaseMutation.mutate({
+													body: { purchaseId: pending.id },
+												});
+											}}
 										>
 											Charge ${price}
 										</AlertDialogAction>
@@ -381,6 +519,17 @@ export default function ResetPassCard({
 							</AlertDialog>
 						)}
 					</div>
+					{pendingPurchaseId &&
+						!purchaseBlocked &&
+						!purchaseMutation.isPending && (
+							<p
+								role="status"
+								className="mt-2 max-w-md text-xs text-amber-700 dark:text-amber-400"
+							>
+								Your last purchase wasn&apos;t confirmed. Retry it to check: you
+								are charged at most once for it.
+							</p>
+						)}
 				</div>
 
 				<div className="flex items-center gap-2">

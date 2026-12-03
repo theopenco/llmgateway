@@ -1,6 +1,10 @@
 import {
 	convertToModelMessages,
+	type Experimental_DownloadFunction,
+	isFileUIPart,
+	isReasoningFileUIPart,
 	isStepCount,
+	safeValidateUIMessages,
 	streamText,
 	tool,
 	type UIMessage,
@@ -160,6 +164,15 @@ const systemPrompt = [
 	"If you cannot find the answer in the search results, say you do not know and point the user to https://docs.llmgateway.io or contact@llmgateway.io.",
 ].join("\n");
 
+// Defense in depth: never fetch a URL from a message server-side. The SDK
+// calls this on every request, with an empty list for text-only prompts.
+const refuseDownload: Experimental_DownloadFunction = async (files) => {
+	if (files.length > 0) {
+		throw new Error("Ask AI does not download message URLs");
+	}
+	return [];
+};
+
 export type SearchTool = typeof searchTool;
 
 const searchTool = tool({
@@ -206,15 +219,6 @@ export async function POST(req: Request) {
 			{ status: 429 },
 		);
 	}
-	if (!isGlobalAllowed(GLOBAL_HOURLY_LIMIT_MAX, HOURLY_LIMIT_WINDOW_MS)) {
-		return Response.json(
-			{
-				error:
-					"Ask AI is experiencing unusually high volume. Please try again later.",
-			},
-			{ status: 429 },
-		);
-	}
 
 	// Start building the search index now so a cold instance indexes while the
 	// body is parsed and the model takes its first step, instead of adding the
@@ -235,11 +239,40 @@ export async function POST(req: Request) {
 		},
 	});
 
-	const reqJson = (await req.json()) as { messages?: ChatUIMessage[] };
-	if ((reqJson.messages ?? []).length > MAX_MESSAGES) {
+	// The whole conversation is validated before the global bucket so malformed
+	// requests from rotating addresses cannot drain the shared allowance.
+	const body = (await req.json().catch(() => null)) as {
+		messages?: unknown;
+	} | null;
+	if (Array.isArray(body?.messages) && body.messages.length > MAX_MESSAGES) {
 		return Response.json(
 			{ error: "Too many messages in conversation" },
 			{ status: 400 },
+		);
+	}
+	const validated = await safeValidateUIMessages<ChatUIMessage>({
+		messages: body?.messages,
+	});
+	// Ask AI is text-only. File parts carry arbitrary URLs that the AI SDK
+	// would fetch from inside the cluster (SSRF), so reject them outright.
+	if (
+		!validated.success ||
+		validated.data.some((message) =>
+			message.parts.some(
+				(part) => isFileUIPart(part) || isReasoningFileUIPart(part),
+			),
+		)
+	) {
+		return Response.json({ error: "Invalid conversation" }, { status: 400 });
+	}
+
+	if (!isGlobalAllowed(GLOBAL_HOURLY_LIMIT_MAX, HOURLY_LIMIT_WINDOW_MS)) {
+		return Response.json(
+			{
+				error:
+					"Ask AI is experiencing unusually high volume. Please try again later.",
+			},
+			{ status: 429 },
 		);
 	}
 
@@ -250,21 +283,19 @@ export async function POST(req: Request) {
 			search: searchTool,
 		},
 		instructions: systemPrompt,
-		messages: await convertToModelMessages<ChatUIMessage>(
-			reqJson.messages ?? [],
-			{
-				convertDataPart(part) {
-					if (part.type === "data-client") {
-						return {
-							type: "text",
-							text: `[Client Context: ${JSON.stringify(part.data)}]`,
-						};
-					}
-					return undefined;
-				},
+		messages: await convertToModelMessages<ChatUIMessage>(validated.data, {
+			convertDataPart(part) {
+				if (part.type === "data-client") {
+					return {
+						type: "text",
+						text: `[Client Context: ${JSON.stringify(part.data)}]`,
+					};
+				}
+				return undefined;
 			},
-		),
+		}),
 		toolChoice: "auto",
+		experimental_download: refuseDownload,
 	});
 
 	return result.toUIMessageStreamResponse();

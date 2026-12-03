@@ -24,6 +24,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useFetchClient } from "@/lib/fetch-client";
 
 import { Time } from "@llmgateway/shared";
@@ -110,6 +111,7 @@ export function AuditLogsClient() {
 	const [isLoading, setIsLoading] = useState(true);
 	const [isLoadingMore, setIsLoadingMore] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
 	const [nextCursor, setNextCursor] = useState<string | null>(null);
 	const [hasMore, setHasMore] = useState(false);
 	const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -149,7 +151,7 @@ export function AuditLogsClient() {
 
 	// Check if user can view audit logs (enterprise plan + owner/admin)
 	const canViewAuditLogs =
-		selectedOrganization?.enterpriseAccess === true &&
+		hasEnterpriseFeature(selectedOrganization, "audit_logs") &&
 		(currentUserRole === "owner" || currentUserRole === "admin");
 
 	// Fetch filter options
@@ -173,6 +175,9 @@ export function AuditLogsClient() {
 	// Fetch audit logs with pagination
 	const fetchAuditLogs = useCallback(
 		async (cursor?: string) => {
+			const reportError = (message: string) =>
+				cursor ? setLoadMoreError(message) : setError(message);
+			setLoadMoreError(null);
 			try {
 				const isInitialLoad = !cursor;
 				if (isInitialLoad) {
@@ -200,7 +205,7 @@ export function AuditLogsClient() {
 				});
 
 				if (!response.data) {
-					setError("Failed to load audit logs");
+					reportError("Failed to load audit logs");
 					return;
 				}
 
@@ -216,7 +221,7 @@ export function AuditLogsClient() {
 				setHasMore(data.pagination.hasMore);
 				setError(null);
 			} catch {
-				setError("Failed to load audit logs");
+				reportError("Failed to load audit logs");
 			} finally {
 				setIsLoading(false);
 				setIsLoadingMore(false);
@@ -244,7 +249,7 @@ export function AuditLogsClient() {
 	}, [canViewAuditLogs, fetchAuditLogs]);
 
 	// If not enterprise plan, show contact sales
-	if (selectedOrganization?.enterpriseAccess !== true) {
+	if (!hasEnterpriseFeature(selectedOrganization, "audit_logs")) {
 		return <ContactSalesCard />;
 	}
 
@@ -544,13 +549,22 @@ export function AuditLogsClient() {
 								</div>
 							)}
 							{hasMore && (
-								<div className="flex justify-center pt-4">
+								<div className="flex flex-col items-center gap-2 pt-4">
+									{loadMoreError && (
+										<p className="text-sm text-red-800 dark:text-red-400">
+											{loadMoreError}
+										</p>
+									)}
 									<Button
 										onClick={() => fetchAuditLogs(nextCursor ?? undefined)}
 										disabled={isLoadingMore}
 										variant="outline"
 									>
-										{isLoadingMore ? "Loading..." : "Load More"}
+										{isLoadingMore
+											? "Loading..."
+											: loadMoreError
+												? "Retry"
+												: "Load More"}
 									</Button>
 								</div>
 							)}

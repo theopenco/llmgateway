@@ -13,6 +13,7 @@ import {
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
+	getReferenceMaxOutput,
 	models,
 	providers,
 	type ProviderDefinition,
@@ -67,6 +68,11 @@ describe("airside-listed models", () => {
 			req.on("data", (chunk) => (body += chunk));
 			req.on("end", () => {
 				const parsed = JSON.parse(body || "{}") as Record<string, unknown>;
+				// An endpoint that searched but reports it only through the pages
+				// it injected into the prompt, as SCX does with the tool shape.
+				const promptTokens = req.url?.startsWith("/search-context/")
+					? 60_000
+					: 1000;
 				captured.push({
 					url: req.url ?? "",
 					headers: req.headers,
@@ -219,7 +225,7 @@ describe("airside-listed models", () => {
 						{
 							choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
 							usage: {
-								prompt_tokens: 1000,
+								prompt_tokens: promptTokens,
 								completion_tokens: 500,
 								total_tokens: 1500,
 							},
@@ -246,7 +252,7 @@ describe("airside-listed models", () => {
 							},
 						],
 						usage: {
-							prompt_tokens: 1000,
+							prompt_tokens: promptTokens,
 							completion_tokens: 500,
 							total_tokens: 1500,
 						},
@@ -361,7 +367,7 @@ describe("airside-listed models", () => {
 
 	test("resolves an Airside listing registered under a static alias", async () => {
 		await materializeTestMapping({
-			providerId: "glacier",
+			providerId: "quartz",
 			modelId: "nano banana pro",
 			externalId: "gemini-3-pro-image-carrier",
 			inputPrice: "2e-6",
@@ -377,9 +383,57 @@ describe("airside-listed models", () => {
 		});
 		expect(resolution?.pricingMappings).toHaveLength(1);
 		expect(resolution?.pricingMappings[0]).toMatchObject({
-			providerId: "glacier",
+			providerId: "quartz",
 			externalId: "gemini-3-pro-image-carrier",
 		});
+	});
+
+	test("rejects a pin to a deactivated listing instead of rerouting", async () => {
+		await materializeTestMapping({
+			providerId: "quartz",
+			modelId: "nano banana pro",
+			externalId: "gemini-3-pro-image-carrier",
+			inputPrice: "2e-6",
+			outputPrice: "12e-6",
+		});
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deactivatedAt: new Date(Date.now() - 60_000) })
+			.where(
+				and(
+					eq(tables.modelProviderMapping.modelId, "nano banana pro"),
+					eq(tables.modelProviderMapping.providerId, "quartz"),
+				),
+			);
+		await clearCache();
+
+		await expect(resolveAirsideModel("quartz/nano banana pro")).rejects.toThrow(
+			"Provider quartz no longer serves model",
+		);
+	});
+
+	test("omits the unpinned-retry hint when no listing is active", async () => {
+		await materializeTestMapping({
+			providerId: "quartz",
+			modelId: "solo-carrier-model",
+			modelName: "Solo Carrier Model",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+		});
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deactivatedAt: new Date(Date.now() - 60_000) })
+			.where(eq(tables.modelProviderMapping.modelId, "solo-carrier-model"));
+		await clearCache();
+
+		const error: unknown = await resolveAirsideModel(
+			"quartz/solo-carrier-model",
+		).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toContain(
+			"the mapping has been deactivated.",
+		);
+		expect((error as Error).message).not.toContain("without a provider prefix");
 	});
 
 	async function setup(
@@ -1039,6 +1093,43 @@ describe("airside-listed models", () => {
 
 		expect(res.status).toBe(400);
 		expect((await res.json()).error.message).toContain("(1000)");
+		expect(captured).toHaveLength(0);
+	});
+
+	test("bounds a listing's self-reported max output by the catalogue cap", async () => {
+		// A listing that declares its whole window as output (or no cap) would
+		// let clients request `window - prompt estimate` tokens, which overflows
+		// the window whenever their estimate is low.
+		const modelName = "claude-haiku-4-5";
+		const reference = getReferenceMaxOutput(modelName)!;
+		expect(reference).toBeLessThan(128000);
+		const token = "airside-max-output-token";
+		await setup(token, { modelName, maxOutput: 128000 });
+		await clearCache();
+
+		const mappedRes = await app.request("/v1/models?mapped=true");
+		const mapped = (await mappedRes.json()) as {
+			data: { id: string; max_output?: number }[];
+		};
+		expect(
+			mapped.data.find((m) => m.id === `mistral/${modelName}`)?.max_output,
+		).toBe(reference);
+
+		const res = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({
+				model: `mistral/${modelName}`,
+				max_tokens: reference + 1,
+				messages: [{ role: "user", content: "Say hi" }],
+			}),
+		});
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.message).toContain(`(${reference})`);
 		expect(captured).toHaveLength(0);
 	});
 
@@ -2329,6 +2420,102 @@ describe("airside-listed models", () => {
 		});
 		expect(bare.status).toBe(200);
 	});
+
+	test.each([false, true])(
+		"forwards web search in the listing's declared format and bills only on evidence (stream: %s)",
+		async (stream) => {
+			const token = `airside-web-search-${stream}`;
+			const send = async (requestId: string, body: Record<string, unknown>) => {
+				const res = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: `Bearer ${token}`,
+						"x-no-fallback": "true",
+						"x-request-id": requestId,
+					},
+					body: JSON.stringify({
+						model: "acme-sky/sky-large",
+						stream,
+						...body,
+					}),
+				});
+				expect(res.status).toBe(200);
+				await res.text();
+				return await waitForLogByRequestId(requestId);
+			};
+			const useBasePath = async (basePath: string) => {
+				await db
+					.update(tables.providerClaim)
+					.set({ customBaseUrl: upstreamUrl + basePath })
+					.where(eq(tables.providerClaim.id, `${token}-claim`));
+				await clearCache();
+			};
+			await setupCustomCarrier(token);
+			await db
+				.update(tables.modelProviderMapping)
+				.set({
+					webSearch: true,
+					webSearchFormat: "web_search_tool",
+					webSearchPrice: "0.01",
+				})
+				.where(
+					and(
+						eq(tables.modelProviderMapping.providerId, "acme-sky"),
+						eq(tables.modelProviderMapping.modelId, "sky-large"),
+					),
+				);
+			await clearCache();
+
+			// OpenAI's web_search_options plus a forced tool_choice arrive as
+			// the tool shape with "required"; nothing in the reply shows a
+			// search, so none is billed.
+			const unsearched = await send(`${token}-1`, {
+				messages: [{ role: "user", content: "What is 2+2?" }],
+				web_search_options: { search_context_size: "low" },
+				tool_choice: { type: "web_search" },
+			});
+			expect(captured.at(-1)?.body).toMatchObject({
+				tools: [{ type: "web_search", search_context_size: "low" }],
+				tool_choice: "required",
+			});
+			expect(captured.at(-1)?.body).not.toHaveProperty("web_search_options");
+			expect(Number(unsearched?.webSearchCost ?? 0)).toBe(0);
+
+			// An offered tool goes out without tool_choice; the injected pages
+			// in the prompt are the evidence that bills it.
+			await useBasePath("/search-context");
+			const searched = await send(`${token}-2`, {
+				messages: [{ role: "user", content: "Bitcoin price today?" }],
+				tools: [{ type: "web_search" }],
+			});
+			expect(captured.at(-1)?.body.tool_choice).toBeUndefined();
+			expect(Number(searched?.webSearchCost)).toBeCloseTo(0.01, 6);
+
+			// Responses API callers reach the same shape.
+			const responses = await app.request("/v1/responses", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${token}`,
+					"x-no-fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "acme-sky/sky-large",
+					stream,
+					input: "Bitcoin price today?",
+					tools: [{ type: "web_search_preview" }],
+					tool_choice: { type: "web_search_preview" },
+				}),
+			});
+			expect(responses.status).toBe(200);
+			await responses.text();
+			expect(captured.at(-1)?.body).toMatchObject({
+				tools: [{ type: "web_search" }],
+				tool_choice: "required",
+			});
+		},
+	);
 
 	test("custom carrier without a managed credential fails with a clear error", async () => {
 		await setupCustomCarrier("airside-nocred-token", {

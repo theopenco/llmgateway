@@ -13,18 +13,21 @@ import {
 	reportTrackedKeySuccess,
 } from "@/lib/api-key-health.js";
 import {
+	assertApiKeyNotExpired,
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	hasInternalClientCacheMarkers,
+	isInternalApiOrigin,
 	resolveChatApiOrigin,
 } from "@/lib/api-origin.js";
 import {
 	findApiKeyByToken,
 	findManagedProviderAvailability,
 	findRateLimitedManagedKeyIds,
+	withModelRateLimitedManagedKeyIds,
 	findProjectById,
 	findOrganizationById,
 	findCustomProviderKey,
@@ -56,6 +59,7 @@ import {
 	getEffectiveRetentionLevel,
 	isModelIdCompliant,
 	isProviderIdCompliant,
+	isWebSearchEngineCompliant,
 	isZeroDataRetentionEnabled,
 	logComplianceBlock,
 	type ComplianceCheckContext,
@@ -71,23 +75,28 @@ import {
 	withWalletCredits,
 } from "@/lib/end-user-session.js";
 import {
+	canUseModel,
+	enterpriseOnlyModelMessage,
 	getLicensedOrganizationEnvVariant,
 	getLicensedOrganizationPlan,
-	hasOrganizationEnterpriseAccess,
+	hasOrganizationEnterpriseFeature,
 } from "@/lib/enterprise.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
+import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
 import {
-	getGcpAccessToken,
 	getVertexAnthropicProjectId,
+	usesServiceAccountAccessToken,
 } from "@/lib/gcp-token.js";
 import {
 	evaluateProviderAccessRestriction,
+	findRequestIamRules,
 	throwIamException,
 	validateRequestModelAccess,
 } from "@/lib/iam.js";
+import { captureInProcessJson } from "@/lib/in-process-json.js";
 import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
@@ -112,6 +121,7 @@ import {
 import {
 	excludeRateLimitedProviderKeys,
 	getRateLimitedProviderKeyIds,
+	withModelRateLimitedProviderKeyIds,
 	type ProviderKeyRateLimitExemption,
 } from "@/lib/provider-key-rate-limit.js";
 import { getProviderMetricsForRouting } from "@/lib/provider-metrics-for-routing.js";
@@ -128,7 +138,15 @@ import {
 import { providerRateLimitWindows } from "@/lib/rate-limit-windows.js";
 import { getResponsesContext } from "@/lib/responses-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
-import { getNoFallbackRoutingMetadata } from "@/lib/routing-metadata.js";
+import {
+	directProviderRoutingMetadata,
+	getNoFallbackRoutingMetadata,
+	withRoutingAttempts,
+} from "@/lib/routing-metadata.js";
+import {
+	forwardedSafetyIdentifier,
+	getClientSafetyIdentifierParams,
+} from "@/lib/safety-identifier.js";
 import {
 	createSmartRoutingSessionStore,
 	type SmartRoutingSessionStore,
@@ -165,10 +183,14 @@ import {
 	getDiscountedProviderSelectionPrice,
 	getGcpServiceAccountAccessToken,
 	getProviderApiTransport,
+	getRequestApiFormat,
 	getUpstreamModelId,
 	getProviderEndpoint,
 	getProviderHeaders,
+	createUpstreamClientRequestId,
+	getUpstreamRequestId,
 	routeProjectlessVertexEndpoint,
+	usesAwsBedrockConverse as isAwsBedrockConverse,
 	isPremiumServiceTier,
 	resolveServedServiceTier,
 	googleProviderSupportsAudioFormat,
@@ -186,7 +208,12 @@ import {
 	type RoutingMetadata,
 	type GoogleThoughtSignatureState,
 	isGoogleReasoningDetail,
+	isToolSearchBlock,
 	preserveGoogleResponseText,
+	promptTokensShowSearchContext,
+	reportedWebSearchCount,
+	billedServerToolUseCount,
+	mappingSupportsToolChoice,
 } from "@llmgateway/actions";
 import {
 	generateCacheKey,
@@ -212,6 +239,7 @@ import {
 	applyRedactions,
 	checkGuardrails,
 	logViolation,
+	type RuleViolation,
 } from "@llmgateway/guardrails";
 import { logger, toError } from "@llmgateway/logger";
 import {
@@ -239,7 +267,14 @@ import {
 	getProviderDefinition,
 	getRegionScopedDefaultRegion,
 	getRegionSpecificEnvVarName,
+	getRequestedModelAlias,
+	isProviderMappingAllowedByRestriction,
+	GATEWAY_WEB_SEARCH_ENGINES,
+	resolveGatewayWebSearchEngine,
+	supportsWebSearch,
+	usesGatewayWebSearch,
 	usesEncryptedReasoning,
+	type ToolCall,
 } from "@llmgateway/models";
 import {
 	complianceExclusionReason,
@@ -273,6 +308,7 @@ import {
 import { completionsRequestSchema } from "./schemas/completions.js";
 import {
 	anthropicRequestNeedsEffortBeta,
+	anthropicThinkingBetas,
 	anthropicToolBetas,
 	appendAnthropicBeta,
 } from "./tools/anthropic-effort-beta.js";
@@ -280,7 +316,7 @@ import {
 	applyAnthropicSafeguards,
 	extractAnthropicSafeguards,
 	isSafeguardBeta,
-	providerSupportsAnthropicSafeguards,
+	mappingSupportsAnthropicSafeguards,
 } from "./tools/anthropic-safeguards.js";
 import { buildRoutingAttempt } from "./tools/build-routing-attempt.js";
 import {
@@ -314,11 +350,13 @@ import {
 import { extractContent } from "./tools/extract-content.js";
 import { extractCustomHeaders } from "./tools/extract-custom-headers.js";
 import { extractErrorCause } from "./tools/extract-error-cause.js";
+import { isGoogleOutputImagePart } from "./tools/extract-images.js";
 import { extractReasoning } from "./tools/extract-reasoning.js";
 import { extractTokenUsage } from "./tools/extract-token-usage.js";
 import { extractToolCalls } from "./tools/extract-tool-calls.js";
 import { getFinishReasonFromError } from "./tools/get-finish-reason-from-error.js";
 import { getEnvKeyCount } from "./tools/get-provider-env.js";
+import { createGuardrailClassifier } from "./tools/guardrail-classifier.js";
 import { hasMeaningfulAssistantOutput } from "./tools/has-meaningful-assistant-output.js";
 import { healJsonResponse } from "./tools/heal-json-response.js";
 import {
@@ -328,7 +366,20 @@ import {
 	platformCredentialCoversRegion,
 	preferProvidersWithKeys,
 } from "./tools/hybrid-provider-routing.js";
-import { isModelTrulyFree } from "./tools/is-model-truly-free.js";
+import {
+	addInternalWebSearchCost,
+	buildWebSearchQuery,
+	injectWebSearchResults,
+	type InternalWebSearch,
+	internalWebSearchSkipReason,
+	runInternalWebSearch,
+	webSearchAnnotations,
+	webSearchLogFields,
+} from "./tools/internal-web-search.js";
+import {
+	isModelTrulyFree,
+	isZeroCostModel,
+} from "./tools/is-model-truly-free.js";
 import { mapFinishReasonToOpenai } from "./tools/map-finish-reason-to-openai.js";
 import {
 	getAudioFormatsFromMessages,
@@ -337,21 +388,27 @@ import {
 import { messagesContainDocuments } from "./tools/messages-contain-documents.js";
 import { messagesContainImages } from "./tools/messages-contain-images.js";
 import { messagesEndWithAssistant } from "./tools/messages-end-with-assistant.js";
-import { mightBeCompleteJson } from "./tools/might-be-complete-json.js";
+import { nextSseDataEvent } from "./tools/next-sse-data-event.js";
 import { normalizeClientErrorBody } from "./tools/normalize-client-error.js";
 import {
 	isUpstreamTermination,
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
+import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
 import { convertAwsEventStreamToSSE } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
 import { parseTrailingUpstreamError } from "./tools/parse-trailing-upstream-error.js";
-import { pickAutoReasoningEffort } from "./tools/pick-auto-reasoning-effort.js";
+import {
+	type AutoReasoningEffortPick,
+	pickAutoReasoningEffort,
+	pickFallbackReasoningEffort,
+} from "./tools/pick-auto-reasoning-effort.js";
 import {
 	exclusionReason,
 	getProviderFilterReasons,
 	mergeFilteredProvider,
+	preferDeclaredReasoningEffortProviders,
 	preferToolChoiceCapableProviders,
 	recordFilteredProvider,
 } from "./tools/provider-filter-reasons.js";
@@ -359,12 +416,19 @@ import { assertProviderKeysNotRateLimited } from "./tools/provider-key-rate-limi
 import { readTencentImageBody } from "./tools/read-tencent-image-body.js";
 import {
 	isInvalidEncryptedContentError,
+	isInvalidThinkingSignatureError,
 	lookupReasoningPin,
 	reasoningPinBindsModel,
+	rememberRejectedReasoning,
 	type ReasoningCredential,
 	rememberReasoningCredential,
 	resolveReasoningCredentialPin,
 	stripAccountBoundReasoning,
+	stripAnthropicThinking,
+	stripForeignReasoning,
+	stripRejectedAnthropicThinking,
+	rememberRejectedAnthropicThinking,
+	rememberDroppedReasoning,
 } from "./tools/reasoning-credential-pin.js";
 import {
 	flushTaggedStreamingRemainder,
@@ -387,6 +451,7 @@ import {
 import {
 	assertDevPlanDailyCapNotExceeded,
 	assertDevPlanPremiumCapNotExceeded,
+	buildByokKeyFilter,
 	buildDevPlanCreditLimitError,
 	formatUsedModelForDisplay,
 	getAvailableCredits,
@@ -442,6 +507,17 @@ import {
 } from "./tools/transform-streaming-to-openai.js";
 import { validateFreeModelUsage } from "./tools/validate-free-model-usage.js";
 import { validateModelCapabilities } from "./tools/validate-model-capabilities.js";
+import {
+	gatewayRoundDispatcher,
+	runWebSearchLoop,
+	takeWebSearchLoopRound,
+	WEB_SEARCH_FUNCTION_NAME,
+	WEB_SEARCH_LOOP_HEADER,
+} from "./tools/web-search-loop.js";
+import {
+	planWebSearch,
+	WEB_SEARCH_PLANNER_PROVIDER,
+} from "./tools/web-search-planner.js";
 
 import type {
 	FilteredProvider,
@@ -483,6 +559,13 @@ function injectImageStreamParams(
 		stream: true,
 		partial_images: 1,
 	} as unknown as ProviderRequestBody;
+}
+
+// OpenAI does not stream SVG output, so those requests run synchronously.
+function supportsImageStreamUpstream(
+	outputFormat: string | undefined,
+): boolean {
+	return outputFormat !== "svg" && outputFormat !== "gif";
 }
 
 function toDataStorageCostNumber(
@@ -843,12 +926,15 @@ function filterEligibleModelProviders(
 		toolChoice?: ToolChoiceType;
 		maxTokens?: number;
 		reasoningEffort?: string;
+		reasoningPinnedProvider?: string;
 		n?: number;
 		stream?: boolean;
 		/** Unpinned routing only: smallest context window still eligible. */
 		contextTierMinSize?: number;
 	},
 	filteredOut?: FilteredProvider[],
+	/** Collects mappings the reasoning-effort ranking demoted (retry targets). */
+	effortDemoted?: ProviderModelMapping[],
 ): ProviderModelMapping[] {
 	const eligible = availableModelProviders.filter((provider) => {
 		if (
@@ -934,7 +1020,18 @@ function filterEligibleModelProviders(
 	// candidates when another mapping of the same model can honour it — dropping
 	// the last candidate would fail a request that works today (downgraded to
 	// "auto" by prepareRequestBody).
-	return preferToolChoiceCapableProviders(eligible, options, filteredOut);
+	const effortRanked = preferDeclaredReasoningEffortProviders(
+		eligible,
+		options,
+		filteredOut,
+	);
+	effortDemoted?.push(
+		...eligible.filter(
+			(provider) =>
+				provider.providerId !== "custom" && !effortRanked.includes(provider),
+		),
+	);
+	return preferToolChoiceCapableProviders(effortRanked, options, filteredOut);
 }
 
 interface ContentFilterRoutingDecision {
@@ -1062,22 +1159,42 @@ function withUsedCredential(
 	};
 }
 
-function usesGoogleQueryToken(provider: string): boolean {
+function isGoogleCompatibleProvider(provider: string): boolean {
 	return (
 		provider === "google-ai-studio" ||
-		provider === "glacier" ||
 		provider === "google-vertex" ||
 		provider === "quartz"
 	);
 }
 
-function isGoogleCompatibleProvider(provider: string): boolean {
-	return (
-		provider === "google-ai-studio" ||
-		provider === "glacier" ||
-		provider === "google-vertex" ||
-		provider === "quartz"
-	);
+function resolveImageEditUrl(
+	url: string | undefined,
+	provider: string | undefined,
+	requestBody: object,
+	isImageGeneration: boolean,
+): string | undefined {
+	if (!isImageGeneration || !url) {
+		return url;
+	}
+	if (requestBody instanceof FormData) {
+		if (provider === "openai") {
+			return url.replace("/v1/images/generations", "/v1/images/edits");
+		}
+		// Azure ai-foundry and deployment-based URLs both contain
+		// "/images/generations" before the query string.
+		if (provider === "azure") {
+			return url.replace("/images/generations", "/images/edits");
+		}
+		return url;
+	}
+	if (
+		(provider === "xai" &&
+			("image" in requestBody || "images" in requestBody)) ||
+		(provider === "minimax" && "images" in requestBody)
+	) {
+		return url.replace("/v1/images/generations", "/v1/images/edits");
+	}
+	return url;
 }
 
 function isVertexCompatibleProvider(provider: string): boolean {
@@ -1200,6 +1317,7 @@ async function findServiceTierEligibleProviderIds(
 	orgKeys: InferSelectModel<typeof tables.providerKey>[],
 	mode: string,
 	envVariant: EnvVarVariant | undefined,
+	organizationId: string,
 ): Promise<Set<string>> {
 	const eligible = new Set<string>();
 	for (const providerId of new Set(providerIds)) {
@@ -1213,6 +1331,7 @@ async function findServiceTierEligibleProviderIds(
 				(await hasServiceTierEligiblePlatformCredential(
 					providerId as Provider,
 					envVariant,
+					organizationId,
 				)))
 		) {
 			eligible.add(providerId);
@@ -1270,9 +1389,6 @@ function countActiveCatalogueProviders(modelId: string): number {
 const CODING_PLAN_CACHED_INPUT_FILTER_REASON =
 	"no cached input pricing (coding plan)";
 
-// Pre-compiled regex pattern to avoid recompilation per request
-const SSE_FIELD_PATTERN = /^[a-zA-Z_-]+:\s*/;
-
 /**
  * Minimum `max_tokens` for auto routing to raise a request's default reasoning
  * effort to "medium" / "high". Below it the thinking budget can consume the
@@ -1294,6 +1410,19 @@ const STREAM_PREAMBLE_EVENT_TYPES = new Set([
 	"ping",
 	"keepalive",
 ]);
+
+function findLastStreamingToolCall<T>(
+	calls: readonly (T | null | undefined)[],
+	predicate: (call: T) => boolean,
+): T | null {
+	for (let i = calls.length - 1; i >= 0; i--) {
+		const call = calls[i];
+		if (call && predicate(call)) {
+			return call;
+		}
+	}
+	return null;
+}
 
 function getImmediateStreamError(
 	parsedEvent: unknown,
@@ -1822,6 +1951,32 @@ chat.openapi(completions, async (c) => {
 	// scope for both the credit gate below and every cost calculation.
 	const sponsoredOnboarding = isSponsoredOnboardingRequest(c);
 
+	// Set once the gateway ran a web search itself for an upstream without
+	// native search (`usesGatewayWebSearch`). Billed by the calculateCosts wrapper
+	// and recorded on the log by insertLogEntry.
+	let internalWebSearch:
+		{ search: InternalWebSearch; price: string; count?: number } | undefined;
+	// A round of gateway-run search (`runWebSearchLoop`) bills the searches
+	// that ran since the previous round.
+	const webSearchLoopRound = isInternalApiOrigin(c)
+		? takeWebSearchLoopRound(c.req.header(WEB_SEARCH_LOOP_HEADER))
+		: undefined;
+	const webSearchLoopBilling = webSearchLoopRound?.billing;
+	if (webSearchLoopBilling) {
+		internalWebSearch = {
+			search: {
+				engine: webSearchLoopBilling.engine,
+				queries: webSearchLoopBilling.queries,
+				results: [],
+				engineCostUsd: null,
+			},
+			price: webSearchLoopBilling.price,
+			count: webSearchLoopBilling.count,
+		};
+	}
+	// Native searches the latest cost calculation billed, for the log row.
+	let nativeWebSearchCount = 0;
+
 	// Wraps the imported calculateCosts so a sponsored call is zeroed once, here,
 	// instead of at each of the ~11 places costs are computed (streaming,
 	// non-streaming, cached, cancelled, error paths). Mirrors the insertLog
@@ -1829,6 +1984,14 @@ chat.openapi(completions, async (c) => {
 	// first thing they ever did.
 	const calculateCosts: typeof _calculateCosts = async (...args) => {
 		const costs = await _calculateCosts(...args);
+		nativeWebSearchCount = costs.webSearchCount;
+		if (internalWebSearch) {
+			addInternalWebSearchCost(
+				costs,
+				internalWebSearch.price,
+				internalWebSearch.count,
+			);
+		}
 		if (sponsoredOnboarding) {
 			zeroInferenceCosts(costs);
 		}
@@ -1912,7 +2075,6 @@ chat.openapi(completions, async (c) => {
 		prompt_cache_key,
 		prompt_cache_retention,
 		prompt_cache_options,
-		tool_choice,
 		routing,
 		free_models_only,
 		no_reasoning,
@@ -1921,6 +2083,7 @@ chat.openapi(completions, async (c) => {
 		effort,
 		verbosity,
 		web_search,
+		web_search_options,
 		plugins,
 		n,
 		user,
@@ -1960,6 +2123,11 @@ chat.openapi(completions, async (c) => {
 	// unsupported tiers to standard. Null = standard / no tier. Declared here
 	// (ahead of the insertLogEntry wrapper) so every log path can record it.
 	let servedServiceTier: "flex" | "priority" | null = null;
+	// The id this attempt sent upstream and the provider's own request id from
+	// its response, so a provider report quoting either maps to the log row.
+	// Reset at the start of every attempt.
+	let upstreamClientRequestId: string | null = null;
+	let upstreamRequestId: string | null = null;
 
 	// Providers dropped *before* provider selection runs — by the service-tier
 	// filter, the coding-plan prompt-caching requirement, the service-tier key
@@ -2024,6 +2192,9 @@ chat.openapi(completions, async (c) => {
 		frequency_penalty,
 		presence_penalty,
 		tools,
+		// Mutable: a gateway-run web search drops a `"required"` choice once no
+		// tool is left to call.
+		tool_choice,
 	} = validationResult.data;
 
 	// Debug: Log tools received from the AI SDK (development only)
@@ -2049,6 +2220,29 @@ chat.openapi(completions, async (c) => {
 		tools.push({
 			type: "web_search" as const,
 		});
+	}
+
+	// OpenAI's `web_search_options` is the same request as a web_search tool;
+	// fold it into one so everything downstream reads a single shape. Fields
+	// the caller set on the tool itself take precedence.
+	if (web_search_options) {
+		const location = web_search_options.user_location?.approximate;
+		const fromOptions = {
+			...(web_search_options.search_context_size && {
+				search_context_size: web_search_options.search_context_size,
+			}),
+			...(location && { user_location: location }),
+		};
+		tools = tools ?? [];
+		const index = tools.findIndex((tool) => tool.type === "web_search");
+		if (index === -1) {
+			tools.push({ type: "web_search" as const, ...fromOptions });
+		} else {
+			tools[index] = {
+				...fromOptions,
+				...tools[index],
+			} as (typeof tools)[number];
+		}
 	}
 
 	// Detect whether the caller marked any content with `cache_control` for an
@@ -2144,14 +2338,44 @@ chat.openapi(completions, async (c) => {
 	// Extract web_search tool from tools array if present
 	// The web_search tool is a special tool that enables native web search for providers that support it
 	let webSearchTool: WebSearchTool | undefined;
+	// A cache-only search (`external_web_access: false`, Codex's default) is
+	// kept apart from `webSearchTool`, so it never drives validation, routing,
+	// or billing. Request shaping forwards it to upstreams with a cache-only
+	// mode (OpenAI's Responses API) and drops it everywhere else.
+	let cachedOnlyWebSearchTool: WebSearchTool | undefined;
 	if (tools && Array.isArray(tools)) {
+		// allowed_domains and blocked_domains are mutually exclusive; providers
+		// accept only one, and silently preferring one would drop the caller's
+		// other filter. Check every entry — only the first web_search tool is
+		// extracted below, so a conflicting duplicate must be rejected here.
+		if (
+			tools.some(
+				(tool) =>
+					tool.type === "web_search" &&
+					tool.allowed_domains?.length &&
+					tool.blocked_domains?.length,
+			)
+		) {
+			return c.json(
+				{
+					error: {
+						message:
+							"The web_search tool cannot specify both allowed_domains and blocked_domains. Use one or the other.",
+						type: "invalid_request_error",
+						param: "tools",
+						code: "unsupported_parameter_combination",
+					},
+				},
+				400,
+			);
+		}
 		const webSearchToolIndex = tools.findIndex(
 			(tool: any) => tool.type === "web_search",
 		);
 		if (webSearchToolIndex !== -1) {
 			// Cast to any to access properties since the schema allows both function and web_search tools
 			const foundTool = tools[webSearchToolIndex] as any;
-			webSearchTool = {
+			const extracted: WebSearchTool = {
 				type: "web_search",
 				user_location: foundTool.user_location,
 				search_context_size: foundTool.search_context_size,
@@ -2168,6 +2392,15 @@ chat.openapi(completions, async (c) => {
 			};
 			// Remove the web_search tool from the tools array so it's not sent as a regular tool
 			tools.splice(webSearchToolIndex, 1);
+			if (foundTool.external_web_access === false) {
+				cachedOnlyWebSearchTool = { ...extracted, external_web_access: false };
+				// Nothing else was offered: validate as a tool-free request.
+				if (tools.length === 0) {
+					tools = undefined;
+				}
+			} else {
+				webSearchTool = extracted;
+			}
 		}
 	}
 
@@ -2265,6 +2498,8 @@ chat.openapi(completions, async (c) => {
 	// Extract custom X-LLMGateway-* headers
 	const customHeaders = extractCustomHeaders(c);
 
+	const clientSafetyParams = getClientSafetyIdentifierParams(rawBody);
+
 	// Read Responses API context from in-memory Map (set by /v1/responses proxy).
 	// Uses a lookup key passed via header; actual data is never in headers.
 	// External callers cannot exploit this: the key is a resp_ + shortid(24) that
@@ -2354,8 +2589,19 @@ chat.openapi(completions, async (c) => {
 			// records them. Explicit values in logData still win.
 			requestedServiceTier,
 			usedServiceTier: servedServiceTier,
+			upstreamClientRequestId,
+			upstreamRequestId,
+			...webSearchLogFields(
+				logData,
+				internalWebSearch?.search.engine,
+				nativeWebSearchCount,
+				internalWebSearch?.count,
+			),
 			...(await getRoutingBaselineFields(logData)),
 			...logData,
+			...(clientSafetyParams.safety_identifier !== undefined && {
+				params: { ...logData.params, ...clientSafetyParams },
+			}),
 			...(logIdOverride && !logData.retried ? { id: logIdOverride } : {}),
 		});
 	};
@@ -2373,28 +2619,7 @@ chat.openapi(completions, async (c) => {
 
 	// === Early API key and organization validation for coding model restriction ===
 	// We need to fetch these early to check coding model restrictions before capability checks
-	const auth = c.req.header("Authorization");
-	const xApiKey = c.req.header("x-api-key");
-
-	let token: string | undefined;
-
-	if (auth) {
-		const split = auth.split("Bearer ");
-		if (split.length === 2 && split[1]) {
-			token = split[1];
-		}
-	}
-
-	if (!token && xApiKey) {
-		token = xApiKey;
-	}
-
-	if (!token) {
-		throw new HTTPException(401, {
-			message:
-				"Unauthorized: No API key provided. Expected 'Authorization: Bearer your-api-token' header or 'x-api-key: your-api-token' header",
-		});
-	}
+	const token = extractApiToken(c);
 
 	const apiKey = await findApiKeyByToken(token);
 
@@ -2430,15 +2655,31 @@ chat.openapi(completions, async (c) => {
 	let requestedRegion = parseResult.requestedRegion;
 
 	// Count input images from messages for cost calculation
-	const inputImageCount =
+	const countsAllInputImages =
 		requestedModel === "gemini-3-pro-image" ||
 		requestedModel === "gemini-3-pro-image-preview" ||
 		requestedModel === "gemini-3.1-flash-image" ||
 		requestedModel === "gemini-3.1-flash-image-preview" ||
 		requestedModel === "gemini-3.1-flash-lite-image" ||
-		requestedModel === "gemini-nano-banana-2.1"
+		requestedModel === "gemini-nano-banana-2.1";
+	// Models priced per reference image (Seedream 5.5) are matched on the routed
+	// model, so auto routing bills them too. They only forward the last user
+	// message's images upstream.
+	const inputImageCountFor = (billedModel: string): number =>
+		countsAllInputImages
 			? countInputImages(messages)
-			: 0;
+			: models.some(
+						(m) =>
+							m.id === billedModel &&
+							m.providers.some((p) => "perInputImagePrice" in p),
+				  )
+				? countInputImages(
+						[...messages]
+							.reverse()
+							.filter((m) => m.role === "user")
+							.slice(0, 1),
+					)
+				: 0;
 
 	// Resolve model info and filter deactivated providers
 	const modelInfoResult =
@@ -2465,7 +2706,11 @@ chat.openapi(completions, async (c) => {
 		? expandedAllModelProviders
 		: modelInfoResult.allModelProviders;
 	let requestedProvider = modelInfoResult.requestedProvider;
-	const explicitRateLimitProvider = modelInfoResult.requestedProvider;
+	// A gateway-run search round is pinned by the gateway, not the caller, so it
+	// gets no pinned-provider rate limit exemption.
+	const explicitRateLimitProvider = webSearchLoopRound
+		? undefined
+		: modelInfoResult.requestedProvider;
 	const explicitRateLimitModel = modelInfoResult.modelInfo.id;
 
 	// If a specific region was requested (e.g. "alibaba/qwen-plus:cn-beijing"),
@@ -2493,7 +2738,7 @@ chat.openapi(completions, async (c) => {
 	// /v1/embeddings). validateModelCapabilities() rejects them later, but only
 	// after the dev/chat-plan restriction checks below, which would surface a
 	// misleading "not available for coding plans" error first. Reject them here
-	// with the correct endpoint pointer. Image-only models (e.g. reve,
+	// with the correct endpoint pointer. Image-only models (e.g.
 	// grok-image) are intentionally allowed — they are served by the
 	// chat-completions image flow.
 	validateModelOutput(modelInfo, requestedModel, ["text", "image"]);
@@ -2559,12 +2804,24 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	// User-level limits take priority: enforce the per-member budget (set on the
-	// Teams page; fails open on read errors) before the per-key usage limits, so a
-	// member who is over budget is denied even if the key itself is within limits.
 	await assertMemberProjectAccess(apiKey, project.organizationId);
-	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
-	assertApiKeyWithinUsageLimits(apiKey);
+	// A request that may be served at zero cost (a custom provider, or a catalog
+	// model priced at zero everywhere) defers the per-member budget and per-key
+	// usage limits until routing has picked the mapping. Every other request is
+	// refused here, before routing spends classifier or moderation calls on it:
+	// that includes dynamic routes (billable classifiers) and web search (a
+	// gateway search is billed on top of the route). User-level limits take
+	// priority over the key's own.
+	const spendLimitsDeferred =
+		!webSearchTool &&
+		!parseResult.dynamicRouteName &&
+		(requestedProvider === "custom" || isZeroCostModel(modelInfo));
+	if (spendLimitsDeferred) {
+		assertApiKeyNotExpired(apiKey);
+	} else {
+		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
+		assertApiKeyWithinUsageLimits(apiKey);
+	}
 
 	// End-user sessions always bill via wallet credits through llmgateway's own
 	// provider keys — never the developer's BYO keys.
@@ -2579,14 +2836,15 @@ chat.openapi(completions, async (c) => {
 	const providerRoutingScoreMultiplierResolver =
 		createProviderRoutingScoreMultiplierResolver();
 
-	// Candidates demoted by hybrid keyed-provider preference stay in the scores
-	// as last-resort retry targets: their worst-rank score keeps them behind
-	// every keyed candidate, but the retry loop can still escape to them when a
-	// BYOK key fails and the provider has no env credential to fall back to.
-	const appendHybridDemotedProviderScores = async (
+	// Candidates demoted by hybrid keyed-provider preference or the
+	// reasoning-effort ranking stay in the scores as last-resort retry targets:
+	// their worst-rank score keeps them behind every preferred candidate, but the
+	// retry loop can still escape to them when those fail.
+	const appendDemotedProviderScores = async (
 		metadata: RoutingMetadata,
 		demotedCandidates: ProviderModelMapping[],
 		modelId: string,
+		hybridDemoted = true,
 	) => {
 		const seenProviderIds = new Set(
 			metadata.providerScores.map((score) => score.providerId),
@@ -2616,7 +2874,7 @@ chat.openapi(completions, async (c) => {
 				price: price.toNumber(),
 				discount: discount.toNumber(),
 				cacheSupported: providerSupportsCaching(candidate),
-				hybrid_demoted: true,
+				...(hybridDemoted ? { hybrid_demoted: true } : {}),
 			});
 			offset++;
 		}
@@ -2663,7 +2921,13 @@ chat.openapi(completions, async (c) => {
 	const managedRegionAvailability =
 		project.mode === "api-keys"
 			? EMPTY_MANAGED_PROVIDER_AVAILABILITY
-			: await findManagedProviderAvailability();
+			: await findManagedProviderAvailability(
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					project.organizationId,
+				);
 	if (project.mode === "credits") {
 		modelInfo = {
 			...modelInfo,
@@ -2725,11 +2989,14 @@ chat.openapi(completions, async (c) => {
 	// would push the zero-credit org we just waived the charge for into negative
 	// credits. Forcing it here rather than zeroing at each cost site keeps the
 	// two in step: no stored payloads, therefore no storage to charge for.
-	const zeroDataRetentionEnabled = isZeroDataRetentionEnabled(organization);
+	const zeroDataRetentionEnabled = isZeroDataRetentionEnabled(
+		organization,
+		apiKey,
+	);
 	const retentionLevel =
 		sponsoredOnboarding || zeroDataRetentionEnabled
 			? "none"
-			: getEffectiveRetentionLevel(organization);
+			: getEffectiveRetentionLevel(organization, apiKey);
 
 	// Surface gateway-side rejections (guardrails, unsupported parameters,
 	// rate limits) in the activity feed as a client_error so users can see why
@@ -2860,6 +3127,7 @@ chat.openapi(completions, async (c) => {
 			orgKeysForDefaultTier,
 			project.mode,
 			envVariant,
+			project.organizationId,
 		);
 		const supportsDefaultFlex = tierEligibleProviderIds.size > 0;
 		if (supportsDefaultFlex) {
@@ -2994,8 +3262,7 @@ chat.openapi(completions, async (c) => {
 
 	let routingCfg = await getResolvedRoutingConfig(
 		project.id,
-		organization.id,
-		organization.plan,
+		organization,
 		organization.kind,
 		isRecognizedCodingAgent(source),
 	);
@@ -3108,13 +3375,21 @@ chat.openapi(completions, async (c) => {
 				modelId,
 				rateLimited,
 				rateLimitExemption,
+				project.organizationId,
 			);
 		}
 		const limited = new Set(
-			rateLimited ?? (await findRateLimitedManagedKeyIds(rateLimitExemption)),
+			rateLimited ??
+				(await findRateLimitedManagedKeyIds(rateLimitExemption, modelId)),
 		);
 		limited.delete(pinnedManagedKeyId);
-		return await findManagedProviderAvailability(variant, modelId, limited);
+		return await findManagedProviderAvailability(
+			variant,
+			modelId,
+			limited,
+			undefined,
+			project.organizationId,
+		);
 	};
 	const createSessionStore = (modelId: string) => {
 		const modelReasoningPin = reasoningPinFor(modelId);
@@ -3220,16 +3495,16 @@ chat.openapi(completions, async (c) => {
 	// OpenAI-format encrypted reasoning is dropped on a retry that leaves its
 	// credential (see resolveProviderContextForRetry), so only reasoning that
 	// cannot be dropped — Gemini signatures — still blocks fallback.
+	// Session affinity preserves caches, but must not prevent error fallback.
 	const isProviderPinned = () =>
-		sessionStickyEnabled ||
-		(hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
-			usedProviderEncryptsReasoning());
+		hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
+		usedProviderEncryptsReasoning();
 
 	const retryProjectContext = {
 		mode: project.mode,
 		organizationId: project.organizationId,
 	};
-	const retrySafetyIdentifier = apiKey.safetyIdentifier;
+	const organizationSafetyIdentifier = organization.safetyIdentifier;
 	const retryOrganizationContext = {
 		id: organization.id,
 		credits: organization.credits,
@@ -3252,25 +3527,45 @@ chat.openapi(completions, async (c) => {
 
 	// Run guardrails check for enterprise organizations
 	let guardrailResult: Awaited<ReturnType<typeof checkGuardrails>> | undefined;
-	if (hasOrganizationEnterpriseAccess(organization.id, organization.plan)) {
+	if (hasOrganizationEnterpriseFeature(organization, "guardrails")) {
 		guardrailResult = await checkGuardrails({
 			organizationId: project.organizationId,
 			projectId: project.id,
 			messages: messages as Parameters<typeof checkGuardrails>[0]["messages"],
+			classify: createGuardrailClassifier(c),
 		});
 
+		if (guardrailResult.classifier?.error) {
+			// Classifier rules fail open; pattern rules still applied.
+			logger.warn("guardrail_classifier_failed", {
+				organizationId: project.organizationId,
+				projectId: project.id,
+				apiKeyId: apiKey.id,
+				questions: guardrailResult.classifier.questions,
+				error: guardrailResult.classifier.error,
+			});
+		}
+
+		const recordViolation = async (violation: RuleViolation) => {
+			try {
+				await logViolation(project.organizationId, violation, {
+					apiKeyId: apiKey.id,
+					model: requestedModel,
+					retainSensitiveContent: retentionLevel === "retain",
+				});
+			} catch (error) {
+				// The request outcome must not depend on the audit write.
+				logger.error("guardrail_violation_log_failed", {
+					organizationId: project.organizationId,
+					ruleId: violation.ruleId,
+					error: toError(error),
+				});
+			}
+		};
+
 		if (guardrailResult.blocked) {
-			// Log violations (don't let logging failures affect the request)
 			for (const violation of guardrailResult.violations) {
-				try {
-					await logViolation(project.organizationId, violation, {
-						apiKeyId: apiKey.id,
-						model: requestedModel,
-						retainSensitiveContent: retentionLevel === "retain",
-					});
-				} catch {
-					// Silently ignore logging failures
-				}
+				await recordViolation(violation);
 			}
 
 			const blockedViolations = guardrailResult.violations.map((v) => ({
@@ -3331,15 +3626,7 @@ chat.openapi(completions, async (c) => {
 		for (const violation of guardrailResult.violations.filter(
 			(v) => v.action !== "block",
 		)) {
-			try {
-				await logViolation(project.organizationId, violation, {
-					apiKeyId: apiKey.id,
-					model: requestedModel,
-					retainSensitiveContent: retentionLevel === "retain",
-				});
-			} catch {
-				// Silently ignore logging failures
-			}
+			await recordViolation(violation);
 		}
 	}
 
@@ -3414,6 +3701,17 @@ chat.openapi(completions, async (c) => {
 	const isStarterChatPlan = Boolean(
 		organization?.kind === "chat" && organization.chatPlan === "starter",
 	);
+	if (!canUseModel(modelInfo as ModelDefinition, organization)) {
+		const message = enterpriseOnlyModelMessage(modelInfo.id);
+		await logGatewayRejection({
+			message,
+			statusCode: 403,
+			statusText: "Forbidden",
+			cause: "enterprise_only_model",
+		});
+		throw new HTTPException(403, { message });
+	}
+
 	if (isStarterChatPlan && !isChatPlanModelAllowed("starter", modelInfo.id)) {
 		throw new HTTPException(403, {
 			message: `Model ${modelInfo.id} is not available on the Starter chat plan. Upgrade to Plus or Pro at lounge.llmgateway.io/pricing to access frontier models.`,
@@ -3496,8 +3794,9 @@ chat.openapi(completions, async (c) => {
 			: modelInfo.providers;
 		const canElectSearch = candidates.some(
 			(p) =>
-				(p as ProviderModelMapping).webSearch === true &&
-				(p as ProviderModelMapping).webSearchForcedOnly !== true,
+				((p as ProviderModelMapping).webSearch === true &&
+					(p as ProviderModelMapping).webSearchForcedOnly !== true) ||
+				usesGatewayWebSearch(p as ProviderModelMapping),
 		);
 		if (!canElectSearch) {
 			webSearchTool = undefined;
@@ -3541,10 +3840,10 @@ chat.openapi(completions, async (c) => {
 		| undefined;
 	if (parseResult.dynamicRouteName) {
 		const dynamicRouteName = parseResult.dynamicRouteName;
-		if (!hasOrganizationEnterpriseAccess(organization.id, organization.plan)) {
+		if (!hasOrganizationEnterpriseFeature(organization, "advanced_routing")) {
 			throw new HTTPException(403, {
 				message:
-					"Dynamic routes are only available on the enterprise plan. Contact us at contact@llmgateway.io to upgrade.",
+					"Dynamic routes require an enterprise plan that includes advanced routing. Contact us at contact@llmgateway.io to upgrade.",
 			});
 		}
 		const publishedRoute = await getPublishedDynamicRoute(
@@ -3579,6 +3878,8 @@ chat.openapi(completions, async (c) => {
 				tools,
 				hasImages,
 				requestSignal: c.req.raw.signal,
+				classifierBillable:
+					getAvailableCredits(organization).totalAvailableCredits > 0,
 			});
 		}
 
@@ -3678,6 +3979,10 @@ chat.openapi(completions, async (c) => {
 	// when the only remaining active provider is a denied one but deactivated providers
 	// are still "allowed" by the IAM rules.
 	const clientIp = getClientIpFromRequest(c);
+	const requestedModelAlias = parseResult.dynamicRouteName
+		? undefined
+		: getRequestedModelAlias(modelInput, modelInfo.id);
+	const iamRules = await findRequestIamRules(apiKey, project.organizationId);
 	const iamValidation = await validateRequestModelAccess({
 		apiKey,
 		organizationId: project.organizationId,
@@ -3685,8 +3990,10 @@ chat.openapi(completions, async (c) => {
 		requestedModel: modelInfo.id,
 		requestedProvider,
 		customProviderName,
+		requestedModelAlias,
 		activeModelInfo: modelInfo,
 		clientIp,
+		iamRules,
 	});
 	const routingCustomProviderKeysById = new Map<
 		string,
@@ -3695,7 +4002,7 @@ chat.openapi(completions, async (c) => {
 	const routingCustomModelsByName = new Map<string, CustomModel[]>();
 	if (
 		requestedProvider === undefined &&
-		organization.plan === "enterprise" &&
+		hasOrganizationEnterpriseFeature(organization, "custom_providers") &&
 		project.mode !== "credits" &&
 		!isDevPlan
 	) {
@@ -3738,9 +4045,11 @@ chat.openapi(completions, async (c) => {
 						requestedModel: modelInfo.id,
 						requestedProvider: "custom",
 						customProviderName: providerKey.name,
+						requestedModelAlias,
 						activeModelInfo: { ...modelInfo, providers: [mapping] },
 						clientIp,
 						smartRouting: true,
+						iamRules,
 					});
 					return customIam.allowed ? mapping : undefined;
 				}),
@@ -3786,6 +4095,37 @@ chat.openapi(completions, async (c) => {
 			: routingExpandedModelProviders
 		: customRoutingMappings;
 
+	// The staff-managed provider access restriction narrows candidates inside
+	// IAM validation; record what it dropped so routing metadata explains why a
+	// provider was skipped.
+	const recordProviderAccessRestrictionDrops = (
+		modelId: string,
+		providers: readonly ProviderModelMapping[],
+		list: FilteredProvider[] = preRoutingFilteredProviders,
+	) => {
+		const restriction = organization.providerAccessRestriction;
+		if (!restriction) {
+			return;
+		}
+		for (const provider of providers) {
+			if (
+				!isCustomAutoRoutingMapping(provider) &&
+				!isProviderMappingAllowedByRestriction(
+					restriction,
+					provider.providerId,
+					modelId,
+				)
+			) {
+				recordFilteredProvider(list, provider.providerId, [
+					exclusionReason("provider_access_restriction"),
+				]);
+			}
+		}
+	};
+	if (requestedProvider === undefined && iamValidation.allowed) {
+		recordProviderAccessRestrictionDrops(modelInfo.id, modelInfo.providers);
+	}
+
 	// Resolved before the compliance gate: a custom provider key's self-attested
 	// posture is what the policy is evaluated against, and the auto-routing
 	// filter below is synchronous, so the attestation must already be in hand.
@@ -3805,7 +4145,7 @@ chat.openapi(completions, async (c) => {
 			message: `Provider '${customProviderName}' not found.`,
 		});
 	}
-	const effectiveProviders = getActiveCompliancePolicy(organization)
+	const effectiveProviders = getActiveCompliancePolicy(organization, apiKey)
 		? await getEffectiveProviders()
 		: undefined;
 	let complianceContext: ComplianceCheckContext = {
@@ -3817,7 +4157,7 @@ chat.openapi(completions, async (c) => {
 	// Enterprise provider compliance guardrails: drop providers that do not meet
 	// the org's required certifications/data policies, and block the request when
 	// none remain. Applied after every (re)computation of the IAM-filtered arrays.
-	const compliancePolicy = getActiveCompliancePolicy(organization);
+	const compliancePolicy = getActiveCompliancePolicy(organization, apiKey);
 
 	const complianceContextFor = (
 		provider: ProviderModelMapping,
@@ -3829,7 +4169,7 @@ chat.openapi(completions, async (c) => {
 							?.complianceAttestation ?? null,
 					customProviderName: provider.customProviderName,
 				}
-			: complianceContext;
+			: { ...complianceContext, mappingDataPolicy: provider.dataPolicy };
 
 	// Which policy rules a dropped mapping failed, recorded next to the coarse
 	// "compliance" code so the routing analytics can break the total down by rule
@@ -3885,7 +4225,12 @@ chat.openapi(completions, async (c) => {
 			usedProvider !== undefined &&
 			usedProvider !== "llmgateway" &&
 			usedProvider !== "custom" &&
-			!isProviderIdCompliant(usedProvider, compliancePolicy, complianceContext);
+			!isProviderIdCompliant(usedProvider, compliancePolicy, {
+				...complianceContext,
+				mappingDataPolicy: modelInfo.providers.find(
+					(provider) => provider.providerId === usedProvider,
+				)?.dataPolicy,
+			});
 		if (iamFilteredModelProviders.length === 0 || pinnedBlocked) {
 			await logComplianceBlock(project.organizationId, {
 				apiKeyId: apiKey.id,
@@ -3944,6 +4289,7 @@ chat.openapi(completions, async (c) => {
 			serviceTierOrgKeys,
 			project.mode,
 			envVariant,
+			project.organizationId,
 		);
 		const tierEligibleProviders = iamFilteredModelProviders.filter((provider) =>
 			tierEligibleProviderIds.has(provider.providerId),
@@ -3971,7 +4317,7 @@ chat.openapi(completions, async (c) => {
 
 	const rejectUnsupportedSafeguards = async (): Promise<never> => {
 		const message =
-			"No compatible provider is available for the requested Anthropic safeguards. Use Anthropic or remove safeguards (in Claude Code, set CLAUDE_CODE_AUTO_MODE_SERVER=0 to use billed client-side classifier requests).";
+			"No compatible provider is available for the requested Anthropic safeguards. Use Claude on Anthropic or Amazon Bedrock, or remove safeguards (in Claude Code, set CLAUDE_CODE_AUTO_MODE_SERVER=0 to use billed client-side classifier requests).";
 		await logGatewayRejection({
 			message,
 			statusCode: 400,
@@ -3988,7 +4334,7 @@ chat.openapi(completions, async (c) => {
 			return;
 		}
 		const supportsSafeguards = (provider: ProviderModelMapping) =>
-			providerSupportsAnthropicSafeguards(provider.providerId);
+			mappingSupportsAnthropicSafeguards(provider);
 		const eligible = iamFilteredModelProviders.filter(supportsSafeguards);
 		recordPreRoutingDrops(
 			iamFilteredModelProviders,
@@ -4000,11 +4346,12 @@ chat.openapi(completions, async (c) => {
 		expandedIamFilteredModelProviders =
 			expandedIamFilteredModelProviders.filter(supportsSafeguards);
 		// Auto/smart reach this check after resolving a real provider. Custom
-		// transports cannot forward safeguards and must not bypass this guard.
+		// transports and non-Claude mappings of a supporting provider cannot
+		// forward safeguards and must not bypass this guard.
 		if (
 			eligible.length === 0 ||
 			(usedProvider !== undefined &&
-				!providerSupportsAnthropicSafeguards(usedProvider))
+				!eligible.some((provider) => provider.providerId === usedProvider))
 		) {
 			await rejectUnsupportedSafeguards();
 		}
@@ -4088,13 +4435,17 @@ chat.openapi(completions, async (c) => {
 			],
 		};
 	};
-	const applySelectedCustomProvider = (provider: ProviderModelMapping) => {
+	const applySelectedCustomProvider = (
+		provider: ProviderModelMapping,
+		keysById: ReadonlyMap<
+			string,
+			InferSelectModel<typeof tables.providerKey>
+		> = routingCustomProviderKeysById,
+	) => {
 		if (!isCustomAutoRoutingMapping(provider)) {
 			return;
 		}
-		const providerKey = routingCustomProviderKeysById.get(
-			provider.customProviderKeyId,
-		);
+		const providerKey = keysById.get(provider.customProviderKeyId);
 		customProviderName = provider.customProviderName;
 		customProviderKey = providerKey;
 		customPricingMapping = provider;
@@ -4277,8 +4628,8 @@ chat.openapi(completions, async (c) => {
 		// configured region (e.g. aws_bedrock_region: "eu") instead of being
 		// collapsed to the pinned default by applyPinnedDefaultRegions.
 		const autoProviderLockedRegions = buildProviderLockedRegions(providerKeys);
-		// Keys at one of their own caps cannot serve any candidate this request,
-		// so read the caps once instead of per candidate model.
+		// Keys at one of their own key-wide caps cannot serve any candidate this
+		// request, so read those once; per-model caps are added per candidate.
 		const rateLimitedProviderKeyIds =
 			await getRateLimitedProviderKeyIds(providerKeys);
 		const rateLimitedManagedKeyIds =
@@ -4350,6 +4701,9 @@ chat.openapi(completions, async (c) => {
 
 		let selectedModel: ModelDefinition | undefined;
 		let selectedProviders: ProviderModelMapping[] = [];
+		// Per model: mappings the reasoning-effort preference ranked out, kept as
+		// last-resort retry targets for the selected model.
+		const effortDemotedByModel = new Map<string, ProviderModelMapping[]>();
 		let selectedFilteredProviders: Array<{
 			providerId: string;
 			reasons: string[];
@@ -4384,6 +4738,7 @@ chat.openapi(completions, async (c) => {
 			toolChoice: tool_choice,
 			strictToolChoice: !dynamicRouteSelection,
 			reasoningEffort: reasoning_effort,
+			reasoningPinnedProvider: reasoningPin?.provider,
 			reasoningMaxTokens: reasoning_max_tokens,
 			reasoningMode: reasoning_mode,
 			noReasoning: no_reasoning,
@@ -4422,6 +4777,10 @@ chat.openapi(completions, async (c) => {
 			// is intentionally relaxed.
 			const candidateOutput = (modelDef as ModelDefinition).output;
 			if (candidateOutput && !candidateOutput.includes("text")) {
+				continue;
+			}
+
+			if (!canUseModel(modelDef as ModelDefinition, organization)) {
 				continue;
 			}
 
@@ -4504,15 +4863,22 @@ chat.openapi(completions, async (c) => {
 				activeModelInfo: modelDef,
 				clientIp,
 				smartRouting: true,
+				iamRules,
 			});
 			const candidateAllowedProviders = candidateIam.allowedProviders;
 
+			const candidateRateLimitedKeyIds =
+				await withModelRateLimitedProviderKeyIds(
+					rateLimitedProviderKeyIds,
+					providerKeys,
+					modelDef.id,
+				);
 			const { availableProviders, providersWithKeys } =
 				getAvailableProvidersForProjectMode(
 					project.mode,
 					withReasoningPinnedKey(
 						providerKeys.filter(
-							(key) => !rateLimitedProviderKeyIds.has(key.id),
+							(key) => !candidateRateLimitedKeyIds.has(key.id),
 						),
 						modelDef.id,
 					).filter((key) =>
@@ -4522,7 +4888,12 @@ chat.openapi(completions, async (c) => {
 					await managedAvailabilityFor(
 						envVariant,
 						modelDef.id,
-						rateLimitedManagedKeyIds,
+						project.mode === "api-keys"
+							? rateLimitedManagedKeyIds
+							: await withModelRateLimitedManagedKeyIds(
+									rateLimitedManagedKeyIds,
+									modelDef.id,
+								),
 					),
 				);
 
@@ -4603,6 +4974,7 @@ chat.openapi(completions, async (c) => {
 								activeModelInfo: { ...modelDef, providers: [mapping] },
 								clientIp,
 								smartRouting: true,
+								iamRules,
 							});
 							return customIam.allowed ? mapping : undefined;
 						}),
@@ -4653,6 +5025,13 @@ chat.openapi(completions, async (c) => {
 			}
 			// Filter by context size requirement, reasoning capability, and deprecation status
 			const filteredOutForModel: FilteredProvider[] = [];
+			recordProviderAccessRestrictionDrops(
+				modelDef.id,
+				candidateProviders.filter((provider) =>
+					availableProviders.includes(provider.providerId),
+				),
+				filteredOutForModel,
+			);
 			const compliantProviders = new Set(complianceFilteredProviders);
 			for (const provider of preComplianceProviders) {
 				if (!compliantProviders.has(provider)) {
@@ -4671,7 +5050,10 @@ chat.openapi(completions, async (c) => {
 													)?.complianceAttestation ?? null,
 												customProviderName: provider.customProviderName,
 											}
-										: complianceContext,
+										: {
+												...complianceContext,
+												mappingDataPolicy: provider.dataPolicy,
+											},
 								).map((failure) =>
 									exclusionReason(complianceExclusionReason(failure)),
 								)
@@ -4714,13 +5096,26 @@ chat.openapi(completions, async (c) => {
 			// A dynamic route has already fixed the model, so treat its providers like
 			// pinned-model candidates: prefer mappings that honour tool_choice, but keep
 			// the downgrade-to-auto fallback when none do.
+			const effortSuitableProviders = preferDeclaredReasoningEffortProviders(
+				suitableProviders,
+				autoFilterOpts,
+				filteredOutForModel,
+			);
 			const toolChoiceSuitableProviders = dynamicRouteSelection
 				? preferToolChoiceCapableProviders(
-						suitableProviders,
+						effortSuitableProviders,
 						autoFilterOpts,
 						filteredOutForModel,
 					)
-				: suitableProviders;
+				: effortSuitableProviders;
+			effortDemotedByModel.set(
+				modelDef.id,
+				suitableProviders.filter(
+					(provider) =>
+						provider.providerId !== "custom" &&
+						!effortSuitableProviders.includes(provider),
+				),
+			);
 			const deduplicatedSuitableProviders =
 				await keepCheapestCustomRoutingMapping(
 					dropLowUptimeCustomProviders(
@@ -4854,6 +5249,11 @@ chat.openapi(completions, async (c) => {
 			classifierAllowed:
 				!compliancePolicy ||
 				isProviderIdCompliant("typesafe", compliancePolicy),
+			// The classifier is billed as credits before the credit check below
+			// runs, so an empty balance must never reach it: otherwise every
+			// rejected request still costs money and drives the balance negative.
+			classifierBillable:
+				getAvailableCredits(organization).totalAvailableCredits > 0,
 			sessionStore: smartRoutingSessionStore,
 			messages: (messages ?? []) as BaseMessage[],
 			toolNames: (tools ?? [])
@@ -4890,22 +5290,6 @@ chat.openapi(completions, async (c) => {
 		}
 
 		let providerAgnosticSelectedProviders = selectedProviders;
-		const applySelectedCustomProvider = (provider: ProviderModelMapping) => {
-			if (!isCustomAutoRoutingMapping(provider)) {
-				return;
-			}
-			const providerKey = customProviderKeysById.get(
-				provider.customProviderKeyId,
-			);
-			customProviderName = provider.customProviderName;
-			customProviderKey = providerKey;
-			customPricingMapping = provider;
-			complianceContext = {
-				effectiveProviders,
-				customAttestation: providerKey?.complianceAttestation ?? null,
-				customProviderName: provider.customProviderName,
-			};
-		};
 
 		// If we found a suitable model, use the cheapest provider from it
 		if (selectedModel && selectedProviders.length > 0) {
@@ -4923,6 +5307,7 @@ chat.openapi(completions, async (c) => {
 					promptTokens: routingPromptTokens,
 					session: sessionStickyEnabled,
 				},
+				service_tier,
 			);
 			applyCustomProviderUptime(
 				metricsMap,
@@ -4965,18 +5350,30 @@ chat.openapi(completions, async (c) => {
 				usedInternalModel = selectedModel.id;
 				usedExternalId = cheapestResult.provider.externalId;
 				usedRegion = cheapestResult.provider.region;
-				applySelectedCustomProvider(cheapestResult.provider);
+				applySelectedCustomProvider(
+					cheapestResult.provider,
+					customProviderKeysById,
+				);
 				routingMetadata = {
 					...cheapestResult.metadata,
 					...getNoFallbackRoutingMetadata(noFallback, xNoFallbackHeaderSet),
 					...filteredProvidersMetadata(selectedFilteredProviders),
 				};
+				await appendDemotedProviderScores(
+					routingMetadata,
+					effortDemotedByModel.get(selectedModel.id) ?? [],
+					selectedModel.id,
+					false,
+				);
 			} else {
 				// Fallback to first available provider if price comparison fails
 				usedProvider = selectedProviders[0].providerId;
 				usedInternalModel = selectedModel.id;
 				usedExternalId = selectedProviders[0].externalId;
-				applySelectedCustomProvider(selectedProviders[0]);
+				applySelectedCustomProvider(
+					selectedProviders[0],
+					customProviderKeysById,
+				);
 			}
 
 			if (usedProvider === "custom") {
@@ -5056,7 +5453,11 @@ chat.openapi(completions, async (c) => {
 		if (selectedModel) {
 			modelInfo = {
 				...selectedModel,
-				providers: providerAgnosticSelectedProviders,
+				// Effort-demoted mappings stay reachable as last-resort retry targets.
+				providers: [
+					...providerAgnosticSelectedProviders,
+					...(effortDemotedByModel.get(selectedModel.id) ?? []),
+				],
 			};
 		} else {
 			// Fallback case: look up the default model definition
@@ -5087,6 +5488,7 @@ chat.openapi(completions, async (c) => {
 			activeModelInfo: modelInfo,
 			clientIp,
 			smartRouting: true,
+			iamRules,
 		});
 		if (!resolvedIamValidation.allowed) {
 			throwIamException(resolvedIamValidation.reason ?? "Model access denied");
@@ -5229,6 +5631,10 @@ chat.openapi(completions, async (c) => {
 					project.organizationId,
 					usedProvider,
 					modelInfo.id || usedInternalModel,
+					undefined,
+					buildByokKeyFilter(modelInfo.id || usedInternalModel),
+					undefined,
+					modelInfo.id || usedInternalModel,
 				);
 				lockedRegion = providerKey
 					? resolveExplicitRegionFromProviderKey(providerKey)
@@ -5262,6 +5668,7 @@ chat.openapi(completions, async (c) => {
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,
+					reasoningPinnedProvider: reasoningPin?.provider,
 					n,
 					stream,
 				},
@@ -5284,6 +5691,7 @@ chat.openapi(completions, async (c) => {
 							promptTokens: routingPromptTokens,
 							session: sessionStickyEnabled,
 						},
+						service_tier,
 					);
 					const bestRegionResult = await getCheapestFromAvailableProviders(
 						eligibleMappings,
@@ -5337,9 +5745,12 @@ chat.openapi(completions, async (c) => {
 
 	const contentFilterMode = getContentFilterMode();
 	const contentFilterMethod = getContentFilterMethod();
+	// A follow-up round of gateway-run search repeats the conversation the first
+	// round already filtered, plus web results the caller never wrote.
 	const shouldApplyGatewayContentFilter =
 		contentFilterMode !== "disabled" &&
-		shouldApplyContentFilterToModel(requestedModel);
+		shouldApplyContentFilterToModel(requestedModel) &&
+		!webSearchLoopRound?.followUp;
 	const keywordContentFilterMatch =
 		shouldApplyGatewayContentFilter && contentFilterMethod === "keywords"
 			? checkContentFilter(messages as BaseMessage[])
@@ -5370,7 +5781,8 @@ chat.openapi(completions, async (c) => {
 					messages as BaseMessage[],
 					contentFilterContext,
 					c.req.raw.signal,
-					{ imagesAllowed: openAiContentFilterAllowed },
+					// The env filter has always read the whole conversation.
+					{ imagesAllowed: openAiContentFilterAllowed, openaiScope: "full" },
 				)
 			: null;
 	const contentFilterMatched =
@@ -5417,6 +5829,7 @@ chat.openapi(completions, async (c) => {
 							await excludeRateLimitedProviderKeys(
 								providerKeys,
 								providerKeyRateLimitExemption,
+								baseModelId,
 							),
 							baseModelId,
 						).filter((key) =>
@@ -5457,7 +5870,7 @@ chat.openapi(completions, async (c) => {
 					) {
 						return false;
 					}
-					if (webSearchTool && provider.webSearch !== true) {
+					if (webSearchTool && !supportsWebSearch(provider)) {
 						return false;
 					}
 					// Same rule the routing filter applies: search-on-demand-only
@@ -5540,6 +5953,7 @@ chat.openapi(completions, async (c) => {
 								promptTokens: routingPromptTokens,
 								session: sessionStickyEnabled,
 							},
+							service_tier,
 						);
 
 						const cheapestResult = await getCheapestFromAvailableProviders(
@@ -5583,7 +5997,7 @@ chat.openapi(completions, async (c) => {
 							const preferredCandidateSet = new Set(
 								preferredCandidatesForRouting,
 							);
-							await appendHybridDemotedProviderScores(
+							await appendDemotedProviderScores(
 								routingMetadata,
 								candidatesForRouting.filter(
 									(candidate) => !preferredCandidateSet.has(candidate),
@@ -5624,6 +6038,8 @@ chat.openapi(completions, async (c) => {
 				},
 			],
 			routingCfg,
+			undefined,
+			service_tier,
 		);
 
 		const metrics = metricsMap.get(
@@ -5656,6 +6072,7 @@ chat.openapi(completions, async (c) => {
 							await excludeRateLimitedProviderKeys(
 								providerKeys,
 								providerKeyRateLimitExemption,
+								baseModelId,
 							),
 							baseModelId,
 						).filter((key) =>
@@ -5697,6 +6114,7 @@ chat.openapi(completions, async (c) => {
 						toolChoice: tool_choice,
 						maxTokens: max_tokens,
 						reasoningEffort: reasoning_effort,
+						reasoningPinnedProvider: reasoningPin?.provider,
 						n,
 						stream,
 						contextTierMinSize: getContextTierMinSize(
@@ -5744,6 +6162,7 @@ chat.openapi(completions, async (c) => {
 								promptTokens: routingPromptTokens,
 								session: sessionStickyEnabled,
 							},
+							service_tier,
 						);
 						const providerAgnosticCandidates =
 							await collapseProvidersToBestRegionPerProvider(
@@ -5856,7 +6275,7 @@ chat.openapi(completions, async (c) => {
 								const preferredBetterUptimeSet = new Set(
 									preferredBetterUptimeProviders,
 								);
-								await appendHybridDemotedProviderScores(
+								await appendDemotedProviderScores(
 									routingMetadata,
 									betterUptimeProviders.filter(
 										(candidate) => !preferredBetterUptimeSet.has(candidate),
@@ -5925,6 +6344,7 @@ chat.openapi(completions, async (c) => {
 						await excludeRateLimitedProviderKeys(
 							providerKeys,
 							providerKeyRateLimitExemption,
+							routedModelId,
 						),
 						routedModelId,
 					).filter((key) =>
@@ -5965,16 +6385,19 @@ chat.openapi(completions, async (c) => {
 				toolChoice: tool_choice,
 				maxTokens: max_tokens,
 				reasoningEffort: reasoning_effort,
+				reasoningPinnedProvider: reasoningPin?.provider,
 				contextTierMinSize: getContextTierMinSize(
 					routedModelId,
 					modelInfo.providers,
 				),
 			};
 			const filteredOutProvidersDirect: FilteredProvider[] = [];
+			const effortDemotedProviders: ProviderModelMapping[] = [];
 			const eligibleModelProviders = filterEligibleModelProviders(
 				preparedModelProviders,
 				{ ...eligibilityOptions, n, stream },
 				filteredOutProvidersDirect,
+				effortDemotedProviders,
 			);
 			const availableModelProviders = await keepCheapestCustomRoutingMapping(
 				dropLowUptimeCustomProviders(
@@ -6161,6 +6584,7 @@ chat.openapi(completions, async (c) => {
 						promptTokens: routingPromptTokens,
 						session: sessionStickyEnabled,
 					},
+					service_tier,
 				);
 				applyCustomProviderUptime(
 					metricsMap,
@@ -6292,7 +6716,7 @@ chat.openapi(completions, async (c) => {
 						}
 					}
 					{
-						await appendHybridDemotedProviderScores(
+						await appendDemotedProviderScores(
 							routingMetadata,
 							contentFilterPreferredProviders.filter(
 								(candidate) =>
@@ -6300,6 +6724,12 @@ chat.openapi(completions, async (c) => {
 									!rateLimitedProviderIds.has(candidate.providerId),
 							),
 							modelWithPricing.id,
+						);
+						await appendDemotedProviderScores(
+							routingMetadata,
+							effortDemotedProviders,
+							modelWithPricing.id,
+							false,
 						);
 					}
 				} else {
@@ -6345,11 +6775,19 @@ chat.openapi(completions, async (c) => {
 			selectionReason = "fallback-first-available";
 		}
 
-		let routingMetadataProviders = anthropicSafeguards
-			? allModelProviders.filter((provider) =>
-					providerSupportsAnthropicSafeguards(provider.providerId),
-				)
-			: allModelProviders;
+		// A provider the access restriction denies was never a candidate, so it
+		// must not be listed as available or scored.
+		let routingMetadataProviders = allModelProviders.filter(
+			(provider) =>
+				(!anthropicSafeguards ||
+					mappingSupportsAnthropicSafeguards(provider)) &&
+				(isCustomAutoRoutingMapping(provider) ||
+					isProviderMappingAllowedByRestriction(
+						organization.providerAccessRestriction,
+						provider.providerId,
+						modelInfo.id,
+					)),
+		);
 		let directProviderRegionWasExplicit = false;
 
 		if (
@@ -6365,6 +6803,10 @@ chat.openapi(completions, async (c) => {
 				const providerKey = await findProviderKey(
 					project.organizationId,
 					requestedProvider,
+					modelInfo.id || usedInternalModel,
+					undefined,
+					buildByokKeyFilter(modelInfo.id || usedInternalModel),
+					undefined,
 					modelInfo.id || usedInternalModel,
 				);
 				explicitDirectRegion = providerKey
@@ -6402,6 +6844,7 @@ chat.openapi(completions, async (c) => {
 					toolChoice: tool_choice,
 					maxTokens: max_tokens,
 					reasoningEffort: reasoning_effort,
+					reasoningPinnedProvider: reasoningPin?.provider,
 					n,
 					stream,
 				},
@@ -6442,6 +6885,7 @@ chat.openapi(completions, async (c) => {
 					promptTokens: routingPromptTokens,
 					session: sessionStickyEnabled,
 				},
+				service_tier,
 			);
 		}
 
@@ -6587,31 +7031,50 @@ chat.openapi(completions, async (c) => {
 	// Check if this is an image generation model. Identify the routed mapping
 	// by (providerId, region) — externalId is upstream-only and no longer
 	// participates in mapping selection.
+	const findFinalProviderMapping = (
+		providerId: string | undefined,
+		region: string | undefined,
+	) =>
+		finalModelInfo
+			? selectProviderMapping(finalModelInfo.providers, providerId, region)
+			: undefined;
 	const getUsedProviderMapping = () =>
-		finalModelInfo?.providers.find(
-			(p) =>
-				p.providerId === usedProvider &&
-				(p.region ?? null) === (usedRegion ?? null),
-		) ??
-		finalModelInfo?.providers.find(
-			(p) => p.providerId === usedProvider && p.region === undefined,
-		);
+		findFinalProviderMapping(usedProvider, usedRegion);
 	if (usedProvider !== "custom") {
 		const airsideMapping = await resolveAirsidePricingMapping();
 		if (airsideResolution || airsideMapping) {
 			applyAirsidePricingMapping(airsideMapping);
 		}
 	}
+
+	// Deferred spend limits (see `spendLimitsDeferred`): a route that can never
+	// cost money never adds to the key's usage or the member's spend, so the
+	// limits must not reject it. Only now is the served mapping known.
+	if (spendLimitsDeferred) {
+		const zeroCostRoute =
+			finalModelInfo !== undefined &&
+			isZeroCostModel(finalModelInfo, getUsedProviderMapping());
+		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId, {
+			free: zeroCostRoute,
+		});
+		assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute });
+	}
+
+	// Set when the mapping declares how its endpoint takes web search. Such a
+	// search is billed only on evidence in the response, never inferred.
+	const usedWebSearchFormat = () => getUsedProviderMapping()?.webSearchFormat;
 	const imageGenProviderMapping = getUsedProviderMapping();
 	let airsideCustomBaseUrl = await resolveAirsideProviderBaseUrl(usedProvider);
 	let transportProvider = getProviderApiTransport(
 		usedProvider,
-		imageGenProviderMapping?.apiFormat,
+		getRequestApiFormat(imageGenProviderMapping, !!webSearchTool),
 	);
 	let isImageGeneration = imageGenProviderMapping?.imageGenerations === true;
 	const usesAwsBedrockConverse = () =>
-		usedProvider === "aws-bedrock" &&
-		getUsedProviderMapping()?.apiFormat !== "openai-chat-completions";
+		isAwsBedrockConverse(usedProvider, getUsedProviderMapping()?.apiFormat);
+	// Claude on Bedrock signs thinking for Bedrock, not the Anthropic transport.
+	const thinkingProvider = (): Provider | undefined =>
+		usedProvider === "aws-bedrock" ? usedProvider : undefined;
 
 	// `usedModelMapping` is the log column that stores the upstream model id.
 	let usedModelMapping = usedExternalId;
@@ -6624,6 +7087,7 @@ chat.openapi(completions, async (c) => {
 
 	// Auto-set reasoning_effort for auto-routing when model supports reasoning
 	// Skip when web_search tool is present since it's incompatible with "minimal" reasoning effort
+	let autoReasoningEffortPick: AutoReasoningEffortPick | undefined;
 	if (
 		(requestedModel === "auto" || requestedModel === "smart") &&
 		reasoning_effort === undefined &&
@@ -6664,6 +7128,10 @@ chat.openapi(completions, async (c) => {
 			) {
 				effortTier = "low";
 			}
+			autoReasoningEffortPick = {
+				modelId: usedInternalModel,
+				effortTier,
+			};
 			const autoEffort = pickAutoReasoningEffort(
 				usedInternalModel,
 				getUsedProviderMapping()?.reasoningEfforts,
@@ -6734,6 +7202,39 @@ chat.openapi(completions, async (c) => {
 			providerKeyLabel: providerKeyLabel(providerKey),
 		};
 	}
+	// Records a failed upstream attempt before its log row is written, so the
+	// row carries the full routing trail. A terminal attempt takes finalLogId,
+	// which is what earlier attempts' retriedByLogId points at.
+	function recordFailedAttempt(
+		attempts: RoutingAttempt[],
+		provider: string,
+		statusCode: number,
+		errorType: string,
+		willRetry: boolean,
+	): string {
+		const logId = willRetry ? shortid() : finalLogId;
+		attempts.push(
+			buildRoutingAttempt(
+				provider,
+				usedInternalModel,
+				statusCode,
+				errorType,
+				false,
+				{
+					region: usedRegion,
+					apiKeyHash: usedApiKeyHash,
+					credentialSource: currentCredentialSource(),
+					...currentProviderKeyIdentity(),
+					logId,
+				},
+			),
+		);
+		routingMetadata = withRoutingAttempts(
+			routingMetadata ?? directProviderRoutingMetadata(provider),
+			attempts,
+		);
+		return logId;
+	}
 	// The credential the current attempt sends, as recorded against the
 	// account-bound reasoning it produces.
 	function currentReasoningCredential(): ReasoningCredential | undefined {
@@ -6756,6 +7257,11 @@ chat.openapi(completions, async (c) => {
 	const serviceTierKeyFilter = isRequestedServiceTier(service_tier)
 		? providerKeySupportsServiceTier
 		: undefined;
+	// Skip keys whose allowedModels exclude the model, like the retry path.
+	const byokKeyFilter = buildByokKeyFilter(
+		usedInternalModel,
+		serviceTierKeyFilter,
+	);
 	if (
 		project.mode === "credits" &&
 		(usedProvider === "custom" || usedProvider === "llmgateway")
@@ -6800,8 +7306,9 @@ chat.openapi(completions, async (c) => {
 				usedProvider,
 				usedInternalModel,
 				undefined,
-				serviceTierKeyFilter,
+				byokKeyFilter,
 				providerKeyRateLimitExemption,
+				usedInternalModel,
 			);
 		}
 
@@ -6811,8 +7318,9 @@ chat.openapi(completions, async (c) => {
 				usedProvider,
 				{
 					customProviderName,
-					filter: serviceTierKeyFilter,
+					filter: byokKeyFilter,
 					rateLimitExemption: providerKeyRateLimitExemption,
+					model: usedInternalModel,
 				},
 			);
 			const providerDisplayName =
@@ -6853,7 +7361,7 @@ chat.openapi(completions, async (c) => {
 		}
 	} else if (project.mode === "credits") {
 		// Check regular credits, dev plan credits, and chat plan credits.
-		assertDevPlanPremiumCapNotExceeded(
+		await assertDevPlanPremiumCapNotExceeded(
 			organization,
 			(finalModelInfo ?? modelInfo) as ModelDefinition,
 			true,
@@ -6925,6 +7433,7 @@ chat.openapi(completions, async (c) => {
 				selectionScope: usedInternalModel,
 				model: usedInternalModel,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: usedRegion,
 				requiresServiceTier: isRequestedServiceTier(service_tier),
 				rateLimitExemption: providerKeyRateLimitExemption,
@@ -6978,8 +7487,9 @@ chat.openapi(completions, async (c) => {
 				usedProvider,
 				usedInternalModel,
 				undefined,
-				serviceTierKeyFilter,
+				byokKeyFilter,
 				providerKeyRateLimitExemption,
+				usedInternalModel,
 			);
 		}
 
@@ -7037,7 +7547,7 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 			// Check regular credits, dev plan credits, and chat plan credits.
-			assertDevPlanPremiumCapNotExceeded(
+			await assertDevPlanPremiumCapNotExceeded(
 				organization,
 				(finalModelInfo ?? modelInfo) as ModelDefinition,
 				true,
@@ -7094,6 +7604,7 @@ chat.openapi(completions, async (c) => {
 					selectionScope: usedInternalModel,
 					model: usedInternalModel,
 					variant: envVariant,
+					organizationId: project.organizationId,
 					region: usedRegion,
 					requiresServiceTier: isRequestedServiceTier(service_tier),
 					rateLimitExemption: providerKeyRateLimitExemption,
@@ -7128,21 +7639,6 @@ chat.openapi(completions, async (c) => {
 		throw new HTTPException(400, {
 			message: `Invalid project mode: ${project.mode}`,
 		});
-	}
-
-	if (usedProvider === "vertex-anthropic") {
-		if (managedKey) {
-			// The managed credential's token is the service-account JSON, so
-			// exchange it directly instead of reading the deployment's env var.
-			usedToken = await getGcpServiceAccountAccessToken(usedToken);
-		} else {
-			const gcpToken = await getGcpAccessToken(
-				providerKey ? undefined : envVariant,
-			);
-			if (gcpToken) {
-				usedToken = gcpToken;
-			}
-		}
 	}
 
 	// Check email verification and rate limits for free models (only when using credits/environment tokens)
@@ -7272,15 +7768,14 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	// Vertex's OpenAI-compatible endpoint requires an OAuth2 access token
-	// derived from the configured service account JSON. The SA JSON is the
-	// long-lived credential (kept in usedApiKeyHash above for health tracking)
-	// while the short-lived access token is what travels in the Authorization
-	// header — so swap usedToken here so downstream header builders just work.
-	// usedToken already holds the selected SA JSON: round-robin no longer
-	// splits a JSON credential on its inner commas, so the selected entry is
-	// used as-is (whether it came from a provider key or the env var).
-	if (usedProvider === "vertex-openai") {
+	// The SA JSON is the long-lived credential (kept in usedApiKeyHash above
+	// for health tracking); the short-lived access token travels in the
+	// Authorization header, so swap usedToken for downstream header builders.
+	// Keep the SA JSON: the endpoint derives the project from it when the
+	// credential carries no explicit project setting.
+	let vertexServiceAccountJson: string | undefined;
+	if (usesServiceAccountAccessToken(usedProvider)) {
+		vertexServiceAccountJson = usedToken;
 		usedToken = await getGcpServiceAccountAccessToken(usedToken);
 	}
 
@@ -7311,6 +7806,11 @@ chat.openapi(completions, async (c) => {
 			imagesAllowed: openAiContentFilterAllowed,
 			classifierAllowed: contentFilterClassifierAllowed,
 			existing: envContentFilterResult,
+			origin: {
+				endpoint: "chat",
+				model: usedInternalModel,
+				zeroDataRetention: zeroDataRetentionEnabled,
+			},
 		});
 		tieredContentFilter = started.outcome;
 		pendingTieredContentFilter = started.pending;
@@ -7393,7 +7893,8 @@ chat.openapi(completions, async (c) => {
 		const contentFilterResponseId = `chatcmpl-${Date.now()}`;
 		const contentFilterCreated = Math.floor(Date.now() / 1000);
 
-		// Log the filtered request
+		// Log the filtered request under the model it was routed to; it never
+		// reached that provider, so the usage rollups skip it by finish reason.
 		try {
 			await insertLog(
 				{
@@ -7402,9 +7903,9 @@ chat.openapi(completions, async (c) => {
 						project,
 						apiKey,
 						undefined,
-						"",
-						undefined,
-						"llmgateway",
+						usedModelFormatted,
+						usedModelMapping,
+						usedProvider,
 						requestedModel,
 						requestedProvider,
 						messages as any[],
@@ -7560,6 +8061,12 @@ chat.openapi(completions, async (c) => {
 			usedInternalModel,
 			usedExternalId,
 			usedRegion,
+			{
+				providerKeyOptions: credentialOptions,
+				skipEnvVars: usesDatabaseCredential,
+				configIndex,
+				variant: envVariant,
+			},
 		);
 
 	// Resolve the Google Vertex token type from the live request state so the
@@ -7606,7 +8113,9 @@ chat.openapi(completions, async (c) => {
 				endpointProvider,
 				credentialBaseUrl ?? airsideCustomBaseUrl,
 				upstreamModelName,
-				usesGoogleQueryToken(transportProvider) ? usedToken : undefined,
+				isGoogleCompatibleProvider(transportProvider)
+					? usedToken
+					: vertexServiceAccountJson,
 				stream,
 				supportsReasoning,
 				hasExistingToolCalls,
@@ -7618,7 +8127,7 @@ chat.openapi(completions, async (c) => {
 				usedInternalModel,
 				activeVertexTokenType,
 				envVariant,
-				getUsedProviderMapping()?.apiFormat,
+				getRequestApiFormat(getUsedProviderMapping(), !!webSearchTool),
 			);
 		url = await routeProjectlessVertexEndpoint(
 			buildUrl(credentialOptions),
@@ -7712,7 +8221,7 @@ chat.openapi(completions, async (c) => {
 			tools: tools?.length ? tools : undefined,
 			tool_choice,
 			parallel_tool_calls,
-			webSearchTool,
+			webSearchTool: webSearchTool ?? cachedOnlyWebSearchTool,
 			reasoning_effort,
 			reasoning_max_tokens,
 			// Schema documents omitting reasoning.context as equivalent to "auto"
@@ -7727,6 +8236,9 @@ chat.openapi(completions, async (c) => {
 			// A reply cached without safeguard verdicts must not answer a request
 			// that asked for them, or Claude Code falls back to its billed classifier.
 			anthropic_safeguards: anthropicSafeguards,
+			// /v1/messages replies carry Anthropic-only fields chat completions
+			// replies leave out. Undefined keeps existing keys unchanged.
+			messages_endpoint: apiOrigin === "messages" || undefined,
 			verbosity,
 			effort,
 			image_config,
@@ -7893,7 +8405,7 @@ chat.openapi(completions, async (c) => {
 					reasoningTokens ?? null,
 					0, // outputImageCount
 					undefined, // imageSize
-					inputImageCount,
+					0, // inputImageCount: cached prompt tokens already include images
 					null, // webSearchCount
 					project.organizationId,
 					undefined,
@@ -8109,7 +8621,7 @@ chat.openapi(completions, async (c) => {
 					cachedResponse.usage?.reasoning_tokens ?? null,
 					0, // outputImageCount
 					undefined, // imageSize
-					inputImageCount,
+					0, // inputImageCount: cached prompt tokens already include images
 					null, // webSearchCount
 					project.organizationId,
 					undefined,
@@ -8301,10 +8813,7 @@ chat.openapi(completions, async (c) => {
 
 	// Validate max_tokens against model's maxOutput limit
 	if (max_tokens !== undefined && finalModelInfo) {
-		// Find the provider mapping for the used provider
-		const providerMapping = finalModelInfo.providers.find(
-			(p) => p.providerId === usedProvider && p.region === usedRegion,
-		);
+		const providerMapping = getUsedProviderMapping();
 
 		if (
 			providerMapping &&
@@ -8335,6 +8844,7 @@ chat.openapi(completions, async (c) => {
 	let forceImageStreamUpstream =
 		isImageGeneration &&
 		(image_config?.n ?? 1) === 1 &&
+		supportsImageStreamUpstream(image_config?.output_format) &&
 		(usedProvider === "openai" || usedProvider === "azure");
 	const effectiveStream = fakeStreamingForImageGen
 		? false
@@ -8350,9 +8860,7 @@ chat.openapi(completions, async (c) => {
 
 	// Check if effort parameter is supported by the specific provider being used
 	if (effort !== undefined && finalModelInfo) {
-		const providerMapping = finalModelInfo.providers.find(
-			(p) => p.providerId === usedProvider && p.region === usedRegion,
-		);
+		const providerMapping = getUsedProviderMapping();
 
 		if (providerMapping) {
 			const params = providerMapping.supportedParameters;
@@ -8369,9 +8877,7 @@ chat.openapi(completions, async (c) => {
 	// input tokens once and accumulate output across choices natively
 	// (currently OpenAI Chat Completions and Google Gemini 2.5 models).
 	if (n !== undefined && n > 1 && finalModelInfo) {
-		const providerMapping = finalModelInfo.providers.find(
-			(p) => p.providerId === usedProvider && p.region === usedRegion,
-		);
+		const providerMapping = getUsedProviderMapping();
 		if (!providerMapping?.supportsN) {
 			throw new HTTPException(400, {
 				message: `Model ${usedInternalModel} with provider ${usedProvider} does not support the n parameter for multiple choices. Send n separate requests instead.`,
@@ -8404,9 +8910,7 @@ chat.openapi(completions, async (c) => {
 	// Strip unsupported parameters based on model's supportedParameters
 	const strippedParameters: string[] = [];
 	if (finalModelInfo) {
-		const providerMapping = finalModelInfo.providers.find(
-			(p) => p.providerId === usedProvider && p.region === usedRegion,
-		);
+		const providerMapping = getUsedProviderMapping();
 		const supported = providerMapping?.supportedParameters;
 		if (supported && supported.length > 0) {
 			if (temperature !== undefined && !supported.includes("temperature")) {
@@ -8452,7 +8956,7 @@ chat.openapi(completions, async (c) => {
 	temperature = clampTemperature(
 		temperature,
 		usedProvider,
-		getUsedProviderMapping()?.maxTemperature,
+		getUsedProviderMapping(),
 	);
 
 	// Check if the request can be canceled
@@ -8477,38 +8981,38 @@ chat.openapi(completions, async (c) => {
 		isGoogleCompatibleProvider(transportProvider) &&
 		!zeroDataRetentionEnabled
 	) {
-		for (const message of messages) {
-			if (
-				message.role === "assistant" &&
-				message.tool_calls &&
-				Array.isArray(message.tool_calls)
-			) {
-				for (const toolCall of message.tool_calls) {
-					if (
-						toolCall.id &&
-						!toolCall.extra_content?.google?.thought_signature
-					) {
-						try {
-							// Use redisClient.get directly since thought_signature is a plain string, not JSON
-							const cachedSignature = await redisClient.get(
-								`thought_signature:${toolCall.id}`,
-							);
-							if (cachedSignature) {
-								// Add to extra_content so transformGoogleMessages can find it
-								if (!(toolCall as any).extra_content) {
-									(toolCall as any).extra_content = {};
-								}
-								if (!(toolCall as any).extra_content.google) {
-									(toolCall as any).extra_content.google = {};
-								}
-								(toolCall as any).extra_content.google.thought_signature =
-									cachedSignature;
-							}
-						} catch {
-							// Silently fail - thought_signature is optional
+		const toolCallsWithoutSignature = messages.flatMap((message) =>
+			message.role === "assistant" && Array.isArray(message.tool_calls)
+				? message.tool_calls.filter(
+						(toolCall) =>
+							toolCall.id && !toolCall.extra_content?.google?.thought_signature,
+					)
+				: [],
+		);
+		if (toolCallsWithoutSignature.length > 0) {
+			try {
+				// thought_signature is stored as a plain string, not JSON
+				const cachedSignatures = await redisClient.mget(
+					...toolCallsWithoutSignature.map(
+						(toolCall) => `thought_signature:${toolCall.id}`,
+					),
+				);
+				for (const [index, toolCall] of toolCallsWithoutSignature.entries()) {
+					const cachedSignature = cachedSignatures[index];
+					if (cachedSignature) {
+						// Add to extra_content so transformGoogleMessages can find it
+						if (!(toolCall as any).extra_content) {
+							(toolCall as any).extra_content = {};
 						}
+						if (!(toolCall as any).extra_content.google) {
+							(toolCall as any).extra_content.google = {};
+						}
+						(toolCall as any).extra_content.google.thought_signature =
+							cachedSignature;
 					}
 				}
+			} catch {
+				// Silently fail - thought_signature is optional
 			}
 		}
 	}
@@ -8533,6 +9037,211 @@ chat.openapi(completions, async (c) => {
 		region: usedRegion,
 	});
 
+	// The upstream has no native web search, so the gateway searches and adds
+	// the results to the prompt. From here on the request is a plain chat
+	// request: retries and fallbacks reuse the enriched messages and never
+	// search again. A skipped search still clears the tool: the upstream
+	// cannot search, and nothing is billed.
+	const usedMappingForSearch = getUsedProviderMapping();
+	if (
+		webSearchTool &&
+		usedMappingForSearch &&
+		usesGatewayWebSearch(usedMappingForSearch)
+	) {
+		const engine = resolveGatewayWebSearchEngine(organization?.webSearchEngine);
+		const skip = internalWebSearchSkipReason({
+			toolChoice: tool_choice,
+			engineCompliant:
+				!compliancePolicy ||
+				isWebSearchEngineCompliant(engine, compliancePolicy, {
+					effectiveProviders,
+				}),
+			// BYOK searches are charged to credits by the worker, so they need
+			// credits up front like data retention does.
+			unfundedByokSearch:
+				currentCredentialSource() === "byok" &&
+				!sponsoredOnboarding &&
+				!!organization &&
+				getAvailableCredits(organization).totalAvailableCredits <= 0,
+		});
+		if (skip) {
+			logger.info("Internal web search skipped", {
+				requestId,
+				engine,
+				reason: skip,
+			});
+		}
+		// Models that call tools search the way native search does: the model
+		// decides whether and what to search, reads the results, may search
+		// again, then answers. Each model call is its own gateway request.
+		// Excluded: a required search the mapping cannot force; /v1/responses,
+		// which logs its one request under the response id; and a caller
+		// function that already uses the search function's name.
+		const canForceSearchFunction = mappingSupportsToolChoice(
+			usedMappingForSearch,
+			{ type: "function", function: { name: WEB_SEARCH_FUNCTION_NAME } },
+		);
+		const callerUsesSearchName = (tools ?? []).some(
+			(tool) =>
+				tool.type === "function" &&
+				tool.function.name === WEB_SEARCH_FUNCTION_NAME,
+		);
+		if (
+			!skip &&
+			usedMappingForSearch.tools === true &&
+			(n === undefined || n <= 1) &&
+			usedProvider !== "custom" &&
+			!airsideCustomBaseUrl &&
+			apiOrigin !== "responses" &&
+			!callerUsesSearchName &&
+			(!webSearchTool.forced || canForceSearchFunction) &&
+			typeof rawBody === "object" &&
+			rawBody !== null
+		) {
+			const {
+				web_search: _webSearchFlag,
+				web_search_options: _webSearchOptions,
+				...loopBody
+			} = rawBody as Record<string, unknown>;
+			const callerTools = Array.isArray(loopBody.tools)
+				? (loopBody.tools as Array<{ type?: string }>).filter(
+						(tool) => tool?.type !== "web_search",
+					)
+				: [];
+			const callerToolChoice = loopBody.tool_choice;
+			const loopResponse = await runWebSearchLoop({
+				body: {
+					...loopBody,
+					tools: callerTools.length > 0 ? callerTools : undefined,
+					tool_choice:
+						typeof callerToolChoice === "object" &&
+						callerToolChoice !== null &&
+						(callerToolChoice as { type?: string }).type === "web_search"
+							? undefined
+							: callerToolChoice,
+				},
+				pin: {
+					provider: usedProvider,
+					model: usedInternalModel,
+					region: requestedRegion,
+				},
+				stream: stream === true,
+				forced: webSearchTool.forced === true,
+				canForceFunction: canForceSearchFunction,
+				maxSearches: webSearchTool.max_uses,
+				engine,
+				price: GATEWAY_WEB_SEARCH_ENGINES[engine].price,
+				requestId,
+				dispatch: gatewayRoundDispatcher(c, apiOrigin, requestId),
+				search: async (query) =>
+					await runInternalWebSearch(
+						engine,
+						[query],
+						webSearchTool!,
+						requestId,
+					),
+				streamResponse: (pipe) =>
+					streamSSE(c, async (sseStream) => {
+						let eventId = 0;
+						await pipe(async (data) => {
+							await sseStream.writeSSE({ data, id: String(eventId++) });
+						});
+					}),
+			});
+			if (loopResponse) {
+				return loopResponse;
+			}
+		}
+		const fallbackQuery = skip
+			? null
+			: buildWebSearchQuery(messages as BaseMessage[]);
+		// An LLM writes the queries and, for an offered tool, decides whether
+		// the turn needs a search at all. Only where the policy admits the
+		// planner's provider; otherwise the latest message is the query.
+		const plan =
+			fallbackQuery &&
+			(!compliancePolicy ||
+				isProviderIdCompliant(WEB_SEARCH_PLANNER_PROVIDER, compliancePolicy, {
+					effectiveProviders,
+				}))
+				? await planWebSearch(
+						messages as BaseMessage[],
+						webSearchTool.forced === true,
+						requestId,
+					)
+				: null;
+		const queries =
+			!fallbackQuery || plan?.search === false
+				? null
+				: plan?.queries.length
+					? plan.queries
+					: [fallbackQuery];
+		const search = queries
+			? await runInternalWebSearch(engine, queries, webSearchTool, requestId)
+			: null;
+		// `tool_choice: {type: "web_search"}` demands a search: answering
+		// without one would hide that it never ran.
+		if (webSearchTool.forced && (skip || (queries && !search))) {
+			const status =
+				skip === "unfunded_byok_search"
+					? 402
+					: skip === "compliance_policy"
+						? 403
+						: 503;
+			throw new HTTPException(status, {
+				message:
+					skip === "compliance_policy"
+						? `Web search is required by tool_choice, but the organization's web search engine (${GATEWAY_WEB_SEARCH_ENGINES[engine].name}) does not meet the compliance policy. Choose a model with native web search or a compliant engine.`
+						: skip === "unfunded_byok_search"
+							? "Web search is required by tool_choice, but the organization has no credits for the gateway-run search. Please add credits."
+							: "Web search is required by tool_choice, but the search engine is unavailable. Please retry.",
+			});
+		}
+		if (search) {
+			internalWebSearch = {
+				search,
+				price: GATEWAY_WEB_SEARCH_ENGINES[engine].price,
+			};
+			messages = injectWebSearchResults(
+				messages as BaseMessage[],
+				search,
+			) as typeof messages;
+		}
+		webSearchTool = undefined;
+		// web_search was the only tool: send a tool-free request.
+		if (tools?.length === 0) {
+			tools = undefined;
+			if (tool_choice === "required") {
+				tool_choice = undefined;
+			}
+		}
+	} else if (webSearchTool) {
+		// Native search keeps the tool, which only a native upstream takes, so
+		// retries stay on native mappings.
+		iamFilteredModelProviders = iamFilteredModelProviders.filter(
+			(p) => (p as ProviderModelMapping).webSearch === true,
+		);
+	}
+
+	// Encrypted reasoning another credential produced, or that an account
+	// already rejected, cannot verify here, so it is left out up front rather
+	// than cost a rejected attempt on every turn of the conversation.
+	// Thinking blocks an upstream already rejected are left out the same way.
+	const thinkingReplay = await stripRejectedAnthropicThinking(
+		project.organizationId,
+		messages,
+	);
+	const initialReplay = usedProviderEncryptsReasoning()
+		? await stripForeignReasoning(
+				project.organizationId,
+				thinkingReplay.messages,
+				currentReasoningCredential(),
+			)
+		: { messages: thinkingReplay.messages, stripped: false };
+	if (initialReplay.stripped && routingMetadata) {
+		routingMetadata.encryptedReasoningDropped = true;
+	}
+
 	let requestBody: ProviderRequestBody | FormData;
 	try {
 		requestBody = await prepareRequestBody(
@@ -8540,7 +9249,7 @@ chat.openapi(completions, async (c) => {
 			usedInternalModel,
 			usedRegion ?? null,
 			upstreamModelName,
-			messages as BaseMessage[],
+			initialReplay.messages as BaseMessage[],
 			effectiveStream,
 			temperature,
 			max_tokens,
@@ -8559,7 +9268,7 @@ chat.openapi(completions, async (c) => {
 			image_config,
 			effort,
 			isImageGeneration,
-			webSearchTool,
+			webSearchTool ?? cachedOnlyWebSearchTool,
 			reasoning_max_tokens,
 			useResponsesApi,
 			prompt_cache_key,
@@ -8571,11 +9280,15 @@ chat.openapi(completions, async (c) => {
 			prompt_cache_options,
 			sessionId,
 			reasoning_context,
-			apiKey.safetyIdentifier,
+			providerKey
+				? undefined
+				: forwardedSafetyIdentifier(managedKey, organizationSafetyIdentifier),
 			getUsedProviderMapping(),
 			reasoning_mode,
 			providerCacheAutoTtl,
 			parallel_tool_calls,
+			usedWebSearchFormat(),
+			providerKey?.forwardCacheControl,
 		);
 	} catch (e) {
 		// Surface typed pre-upstream input errors in the activity feed as a
@@ -8669,10 +9382,7 @@ chat.openapi(completions, async (c) => {
 		requestBody.max_tokens !== undefined &&
 		finalModelInfo
 	) {
-		// Find the provider mapping for the used provider
-		const providerMapping = finalModelInfo.providers.find(
-			(p) => p.providerId === usedProvider && p.region === usedRegion,
-		);
+		const providerMapping = getUsedProviderMapping();
 		if (
 			providerMapping &&
 			"maxOutput" in providerMapping &&
@@ -8686,41 +9396,10 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	// Switch xAI image generation endpoint to /edits when input images are present
-	if (
-		isImageGeneration &&
-		usedProvider === "xai" &&
-		url &&
-		!(requestBody instanceof FormData) &&
-		("image" in requestBody || "images" in requestBody)
-	) {
-		url = url.replace("/v1/images/generations", "/v1/images/edits");
-	}
-
-	// Switch OpenAI image generation endpoint to /edits when input images are present.
-	// prepareRequestBody returns a FormData (multipart/form-data) only for this edits flow.
-	if (
-		isImageGeneration &&
-		usedProvider === "openai" &&
-		url &&
-		requestBody instanceof FormData
-	) {
-		url = url.replace("/v1/images/generations", "/v1/images/edits");
-	}
-
-	// Switch Azure image generation endpoint to /edits when input images are present.
-	// Handles both ai-foundry (/openai/v1/images/generations?api-version=preview) and
-	// deployment-based (/openai/deployments/{model}/images/generations?api-version=...)
-	// URL shapes — the literal "/images/generations" substring appears before the
-	// query string in both, so the in-place replace works for both.
-	if (
-		isImageGeneration &&
-		usedProvider === "azure" &&
-		url &&
-		requestBody instanceof FormData
-	) {
-		url = url.replace("/images/generations", "/images/edits");
-	}
+	// Switch image generation endpoints to /edits when input images are present.
+	// prepareRequestBody returns a FormData (multipart/form-data) only for the
+	// OpenAI/Azure edits flow.
+	url = resolveImageEditUrl(url, usedProvider, requestBody, isImageGeneration);
 
 	const startTime = Date.now();
 	const failedKeys = createFailedKeyTracker();
@@ -8737,6 +9416,9 @@ chat.openapi(completions, async (c) => {
 		failedKeys.remember(providerId, region, options);
 	}
 
+	// Set once a replayed thinking signature was rejected; every later attempt
+	// of this request then goes without Anthropic thinking blocks.
+	let retriedWithoutAnthropicThinking = false;
 	async function resolveProviderContextForRetry(
 		providerMapping: {
 			providerId: string;
@@ -8747,7 +9429,11 @@ chat.openapi(completions, async (c) => {
 	) {
 		// A retry moves to another credential or provider, which cannot verify
 		// the encrypted reasoning another account produced, so it goes without.
-		const replay = stripAccountBoundReasoning(messages);
+		const replay = stripAccountBoundReasoning(
+			retriedWithoutAnthropicThinking
+				? stripAnthropicThinking(thinkingReplay.messages).messages
+				: thinkingReplay.messages,
+		);
 		const ctx = await resolveProviderContext(
 			providerMapping,
 			retryProjectContext,
@@ -8766,15 +9452,22 @@ chat.openapi(completions, async (c) => {
 				response_format,
 				tools,
 				tool_choice,
-				reasoning_effort,
+				reasoning_effort: pickFallbackReasoningEffort(
+					reasoning_effort,
+					autoReasoningEffortPick,
+					findFinalProviderMapping(
+						providerMapping.providerId,
+						providerMapping.region,
+					)?.reasoningEfforts,
+				),
 				reasoning_max_tokens,
 				prompt_cache_key,
 				prompt_cache_retention,
 				prompt_cache_options,
 				session_id: sessionId,
-				safetyIdentifier: retrySafetyIdentifier,
+				safetyIdentifier: organizationSafetyIdentifier,
 				effort,
-				webSearchTool,
+				webSearchTool: webSearchTool ?? cachedOnlyWebSearchTool,
 				image_config,
 				sensitive_word_check,
 				maxImageSizeMB,
@@ -8812,6 +9505,37 @@ chat.openapi(completions, async (c) => {
 	}
 	const contextsWithoutEncryptedReasoning = new WeakSet();
 
+	async function pinSuccessfulFallback(options: {
+		failedProviders: ReadonlySet<string>;
+		finishReason: string | null | undefined;
+		hasError: boolean;
+		canceled?: boolean;
+	}): Promise<void> {
+		if (
+			!sessionStickyEnabled ||
+			!sessionId ||
+			!usedProvider ||
+			options.failedProviders.size === 0 ||
+			options.hasError ||
+			options.canceled ||
+			!["completed", "length_limit", "tool_calls"].includes(
+				getUnifiedFinishReason(options.finishReason, transportProvider),
+			)
+		) {
+			return;
+		}
+		await rememberDroppedReasoning(
+			retryProjectContext.organizationId,
+			messages,
+		);
+		await createSessionProviderStore(
+			retryProjectContext.organizationId,
+			modelInfo.id,
+			sessionId,
+			routingCfg.session.ttlSeconds,
+		).set(usedProvider, usedRegion);
+	}
+
 	async function applyResolvedProviderContext(
 		ctx: Awaited<ReturnType<typeof resolveProviderContext>>,
 	): Promise<void> {
@@ -8848,41 +9572,31 @@ chat.openapi(completions, async (c) => {
 		forceImageStreamUpstream =
 			isImageGeneration &&
 			(image_config?.n ?? 1) === 1 &&
+			supportsImageStreamUpstream(image_config?.output_format) &&
 			(usedProvider === "openai" || usedProvider === "azure");
 		if (forceImageStreamUpstream) {
 			requestBody = injectImageStreamParams(requestBody);
 		}
 		// resolveProviderContext only knows the base /images/generations endpoint;
-		// mirror the post-prepareRequestBody URL swap so retry fallbacks still hit
-		// /images/edits when the body is multipart FormData.
-		if (
-			isImageGeneration &&
-			usedProvider === "openai" &&
-			url &&
-			requestBody instanceof FormData
-		) {
-			url = url.replace("/v1/images/generations", "/v1/images/edits");
-		}
-		if (
-			isImageGeneration &&
-			usedProvider === "azure" &&
-			url &&
-			requestBody instanceof FormData
-		) {
-			url = url.replace("/images/generations", "/images/edits");
-		}
-		if (
-			isImageGeneration &&
-			usedProvider === "xai" &&
-			url &&
-			!(requestBody instanceof FormData) &&
-			("image" in requestBody || "images" in requestBody)
-		) {
-			url = url.replace("/v1/images/generations", "/v1/images/edits");
-		}
+		// apply the same /images/edits swap so retry fallbacks still hit it.
+		url = resolveImageEditUrl(
+			url,
+			usedProvider,
+			requestBody,
+			isImageGeneration,
+		);
 		supportsReasoning = ctx.supportsReasoning;
 		splitTaggedReasoning = ctx.splitTaggedReasoning ?? false;
 		healStreamingJsonOutput = ctx.healStreamingJsonOutput ?? false;
+		// An auto-routed effort is re-picked per fallback mapping, so the logged
+		// effort has to follow what the new body carries. The header only lands
+		// on non-streaming responses: a stream has already sent its headers, and
+		// setting one then rebuilds a response whose body is already being read.
+		// An undefined effort clears the header the first attempt set.
+		reasoning_effort = ctx.reasoning_effort;
+		if (smartRoutingDecision && !stream) {
+			c.header("x-llmgateway-smart-effort", reasoning_effort);
+		}
 		temperature = ctx.temperature;
 		max_tokens = ctx.max_tokens;
 		top_p = ctx.top_p;
@@ -8965,11 +9679,55 @@ chat.openapi(completions, async (c) => {
 			retriedWithoutEncryptedReasoning ||
 			!usedProvider ||
 			!isInvalidEncryptedContentError(errorText) ||
-			!stripAccountBoundReasoning(messages).stripped
+			!stripAccountBoundReasoning(initialReplay.messages).stripped
 		) {
 			return null;
 		}
 		retriedWithoutEncryptedReasoning = true;
+		await rememberRejectedReasoning(
+			retryProjectContext.organizationId,
+			initialReplay.messages,
+			currentReasoningCredential(),
+			errorText,
+		);
+		try {
+			const nextContext = await resolveProviderContextForRetry(
+				{
+					providerId: usedProvider,
+					externalId: usedExternalId,
+					region: usedRegion,
+				},
+				streamValue,
+			);
+			if ((await consumeProviderRateLimit(usedProvider, false)).rateLimited) {
+				return null;
+			}
+			return nextContext;
+		} catch {
+			return null;
+		}
+	}
+
+	// Self-heal: the upstream rejected a replayed thinking signature (e.g. the
+	// client changed the system prompt the block is bound to). Retry once on
+	// the same provider without thinking blocks, which the upstream accepts.
+	async function tryResolveRetryWithoutAnthropicThinking(
+		streamValue: boolean,
+		errorText: string | undefined,
+	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
+		if (
+			retriedWithoutAnthropicThinking ||
+			!usedProvider ||
+			!isInvalidThinkingSignatureError(errorText) ||
+			!stripAnthropicThinking(thinkingReplay.messages).stripped
+		) {
+			return null;
+		}
+		retriedWithoutAnthropicThinking = true;
+		await rememberRejectedAnthropicThinking(
+			retryProjectContext.organizationId,
+			thinkingReplay.messages,
+		);
 		try {
 			const nextContext = await resolveProviderContextForRetry(
 				{
@@ -9103,6 +9861,34 @@ chat.openapi(completions, async (c) => {
 					}
 				};
 
+				// Gateway-run search results go out first, where a native search
+				// would surface them, so /v1/messages clients get the
+				// server_tool_use + web_search_tool_result pair before the text.
+				if (internalWebSearch?.search.results.length) {
+					await writeSSEAndCache({
+						data: JSON.stringify({
+							id: `chatcmpl-${Date.now()}`,
+							object: "chat.completion.chunk",
+							created: Math.floor(Date.now() / 1000),
+							model: usedModelFormatted,
+							choices: [
+								{
+									index: 0,
+									delta: {
+										role: "assistant",
+										content: "",
+										annotations: toOpenAiAnnotations(
+											webSearchAnnotations(internalWebSearch.search),
+										),
+									},
+									finish_reason: null,
+								},
+							],
+						}),
+						id: String(eventId++),
+					});
+				}
+
 				const writeStreamingContentFilterResponse = async ({
 					billingModel,
 					billingProvider,
@@ -9143,7 +9929,7 @@ chat.openapi(completions, async (c) => {
 						null,
 						0,
 						image_config?.image_size,
-						inputImageCount,
+						inputImageCountFor(billingModel),
 						0,
 						project.organizationId,
 						image_config?.image_quality,
@@ -9306,8 +10092,10 @@ chat.openapi(completions, async (c) => {
 							null, // No reasoning tokens
 							0, // No output images
 							undefined,
-							inputImageCount,
-							webSearchTool ? 1 : null, // Bill for web search if it was enabled
+							inputImageCountFor(usedInternalModel),
+							// Bill for web search if it was enabled, except where only
+							// response evidence may count one
+							webSearchTool && !usedWebSearchFormat() ? 1 : null,
 							project.organizationId,
 							undefined, // imageQuality
 							null, // reportedImageInputTokens
@@ -9354,6 +10142,7 @@ chat.openapi(completions, async (c) => {
 
 					await insertLogEntry({
 						...baseLogEntry,
+						id: finalLogId,
 						providerKeyId: trackedKeyHealthId ?? null,
 						duration: Date.now() - perAttemptStartTime,
 						timeToFirstToken: null, // Not applicable for canceled request
@@ -9462,10 +10251,14 @@ chat.openapi(completions, async (c) => {
 						throw new Error("Provider context not initialized");
 					}
 
-					if (retryAttempt > 0) {
-						// Re-add abort listener (catch block removes it on error)
-						c.req.raw.signal.addEventListener("abort", onAbort);
+					// Re-add abort listener every attempt (catch block removes it on
+					// error); re-run onAbort if the client left between attempts.
+					c.req.raw.signal.addEventListener("abort", onAbort);
+					if (c.req.raw.signal.aborted) {
+						onAbort();
+					}
 
+					if (retryAttempt > 0) {
 						const nextProvider = selectNextProvider(
 							routingMetadata?.providerScores ?? [],
 							failedProviderIds,
@@ -9541,12 +10334,16 @@ chat.openapi(completions, async (c) => {
 						// that fails before fetch returns (timeout/connection error)
 						// logs no served tier instead of the prior provider's.
 						servedServiceTier = null;
+						upstreamClientRequestId =
+							createUpstreamClientRequestId(transportProvider);
+						upstreamRequestId = null;
 						const headers = getProviderHeaders(transportProvider, usedToken, {
 							requestId,
 							// Same resolved token type as the endpoint so header auth and
 							// the `?key=` query param never disagree.
 							tokenType: resolveActiveVertexTokenType(),
 							serviceTier: forwardedServiceTier,
+							clientRequestId: upstreamClientRequestId,
 						});
 						headers["Content-Type"] = "application/json";
 
@@ -9557,10 +10354,7 @@ chat.openapi(completions, async (c) => {
 						if (
 							anthropicRequestNeedsEffortBeta(transportProvider, requestBody)
 						) {
-							const currentBeta = headers["anthropic-beta"];
-							headers["anthropic-beta"] = currentBeta
-								? `${currentBeta},effort-2025-11-24`
-								: "effort-2025-11-24";
+							appendAnthropicBeta(headers, "effort-2025-11-24");
 						}
 
 						// Add structured outputs beta header for Anthropic if json_schema response_format is specified
@@ -9570,14 +10364,15 @@ chat.openapi(completions, async (c) => {
 						) {
 							appendAnthropicBeta(headers, "structured-outputs-2025-11-13");
 						}
-						for (const beta of anthropicToolBetas(
-							transportProvider,
-							requestBody,
-						)) {
+						for (const beta of [
+							...anthropicToolBetas(transportProvider, requestBody),
+							...anthropicThinkingBetas(transportProvider, requestBody),
+						]) {
 							appendAnthropicBeta(headers, beta);
 						}
 
 						applyAnthropicSafeguards(
+							usedProvider,
 							transportProvider,
 							requestBody,
 							headers,
@@ -9613,6 +10408,10 @@ chat.openapi(completions, async (c) => {
 								signal: fetchSignal,
 							},
 							providerKey?.baseUrl ?? airsideCustomBaseUrl,
+						);
+						upstreamRequestId = getUpstreamRequestId(
+							transportProvider,
+							res?.headers,
 						);
 
 						logServiceTierRequest(usedProvider, forwardedServiceTier, res);
@@ -9686,7 +10485,7 @@ chat.openapi(completions, async (c) => {
 								!willRetryTimeout &&
 								shouldRetrySameKey({
 									usedProvider,
-									providerPinned: isProviderPinned(),
+									providerPinned: sessionStickyEnabled || isProviderPinned(),
 									errorType: "upstream_timeout",
 									statusCode: 0,
 									envVarName,
@@ -9703,6 +10502,14 @@ chat.openapi(completions, async (c) => {
 									.rateLimited;
 							const willRetryRequest =
 								willRetrySameProvider || willRetryTimeout || willRetrySameKey;
+
+							const attemptLogId = recordFailedAttempt(
+								routingAttempts,
+								usedProvider,
+								0,
+								getErrorType(0),
+								willRetryRequest,
+							);
 
 							const baseLogEntry = createLogEntry(
 								requestId,
@@ -9739,7 +10546,6 @@ chat.openapi(completions, async (c) => {
 								timeoutPluginIds,
 								undefined, // No plugin results for error case
 							);
-							const attemptLogId = shortid();
 
 							await insertLogEntry({
 								...baseLogEntry,
@@ -9782,22 +10588,6 @@ chat.openapi(completions, async (c) => {
 							});
 
 							if (willRetrySameProvider && sameProviderRetryContext) {
-								routingAttempts.push(
-									buildRoutingAttempt(
-										usedProvider,
-										usedInternalModel,
-										0,
-										getErrorType(0),
-										false,
-										{
-											region: usedRegion,
-											apiKeyHash: usedApiKeyHash,
-											credentialSource: currentCredentialSource(),
-											...currentProviderKeyIdentity(),
-											logId: attemptLogId,
-										},
-									),
-								);
 								await applyResolvedProviderContext(sameProviderRetryContext);
 								retryAttempt--;
 								continue;
@@ -9805,55 +10595,19 @@ chat.openapi(completions, async (c) => {
 
 							if (willRetrySameKey) {
 								sameKeyRetryCount++;
-								// Re-add abort listener (removed by catch/finally on the
-								// failed attempt) so a client disconnect during the
-								// retried upstream call still cancels.
-								c.req.raw.signal.addEventListener("abort", onAbort);
 								await sameKeyRetryDelay(sameKeyRetryCount);
-								routingAttempts.push(
-									buildRoutingAttempt(
-										usedProvider,
-										usedInternalModel,
-										0,
-										getErrorType(0),
-										false,
-										{
-											region: usedRegion,
-											apiKeyHash: usedApiKeyHash,
-											credentialSource: currentCredentialSource(),
-											...currentProviderKeyIdentity(),
-											logId: attemptLogId,
-										},
-									),
-								);
 								retryAttempt--;
 								continue;
 							}
 
 							if (willRetryTimeout) {
-								routingAttempts.push(
-									buildRoutingAttempt(
-										usedProvider,
-										usedInternalModel,
-										0,
-										getErrorType(0),
-										false,
-										{
-											region: usedRegion,
-											apiKeyHash: usedApiKeyHash,
-											credentialSource: currentCredentialSource(),
-											...currentProviderKeyIdentity(),
-											logId: attemptLogId,
-										},
-									),
-								);
 								failedProviderIds.add(
 									providerRetryKey(usedProvider, usedRegion),
 								);
 								continue;
 							}
 
-							await stream.writeSSE({
+							await writeSSEAndCache({
 								event: "error",
 								data: JSON.stringify({
 									error: {
@@ -9868,6 +10622,12 @@ chat.openapi(completions, async (c) => {
 								}),
 								id: String(eventId++),
 							});
+							await writeSSEAndCache({
+								event: "done",
+								data: "[DONE]",
+								id: String(eventId++),
+							});
+							clearKeepalive();
 							return;
 						} else if (error instanceof Error && error.name === "AbortError") {
 							await respondCanceledStreaming(perAttemptStartTime);
@@ -9926,7 +10686,7 @@ chat.openapi(completions, async (c) => {
 								!willRetryFetch &&
 								shouldRetrySameKey({
 									usedProvider,
-									providerPinned: isProviderPinned(),
+									providerPinned: sessionStickyEnabled || isProviderPinned(),
 									errorType: "network_error",
 									statusCode: 0,
 									envVarName,
@@ -9943,6 +10703,14 @@ chat.openapi(completions, async (c) => {
 									.rateLimited;
 							const willRetryRequest =
 								willRetrySameProvider || willRetryFetch || willRetrySameKey;
+
+							const attemptLogId = recordFailedAttempt(
+								routingAttempts,
+								usedProvider,
+								0,
+								getErrorType(0),
+								willRetryRequest,
+							);
 
 							const baseLogEntry = createLogEntry(
 								requestId,
@@ -9979,7 +10747,6 @@ chat.openapi(completions, async (c) => {
 								fetchErrorPluginIds,
 								undefined, // No plugin results for error case
 							);
-							const attemptLogId = shortid();
 
 							await insertLogEntry({
 								...baseLogEntry,
@@ -10041,22 +10808,6 @@ chat.openapi(completions, async (c) => {
 							}
 
 							if (willRetrySameProvider && sameProviderRetryContext) {
-								routingAttempts.push(
-									buildRoutingAttempt(
-										usedProvider,
-										usedInternalModel,
-										0,
-										getErrorType(0),
-										false,
-										{
-											region: usedRegion,
-											apiKeyHash: usedApiKeyHash,
-											credentialSource: currentCredentialSource(),
-											...currentProviderKeyIdentity(),
-											logId: attemptLogId,
-										},
-									),
-								);
 								await applyResolvedProviderContext(sameProviderRetryContext);
 								retryAttempt--;
 								continue;
@@ -10064,48 +10815,12 @@ chat.openapi(completions, async (c) => {
 
 							if (willRetrySameKey) {
 								sameKeyRetryCount++;
-								// Re-add abort listener (removed by catch/finally on the
-								// failed attempt) so a client disconnect during the
-								// retried upstream call still cancels.
-								c.req.raw.signal.addEventListener("abort", onAbort);
 								await sameKeyRetryDelay(sameKeyRetryCount);
-								routingAttempts.push(
-									buildRoutingAttempt(
-										usedProvider,
-										usedInternalModel,
-										0,
-										getErrorType(0),
-										false,
-										{
-											region: usedRegion,
-											apiKeyHash: usedApiKeyHash,
-											credentialSource: currentCredentialSource(),
-											...currentProviderKeyIdentity(),
-											logId: attemptLogId,
-										},
-									),
-								);
 								retryAttempt--;
 								continue;
 							}
 
 							if (willRetryFetch) {
-								routingAttempts.push(
-									buildRoutingAttempt(
-										usedProvider,
-										usedInternalModel,
-										0,
-										getErrorType(0),
-										false,
-										{
-											region: usedRegion,
-											apiKeyHash: usedApiKeyHash,
-											credentialSource: currentCredentialSource(),
-											...currentProviderKeyIdentity(),
-											logId: attemptLogId,
-										},
-									),
-								);
 								failedProviderIds.add(
 									providerRetryKey(usedProvider, usedRegion),
 								);
@@ -10233,6 +10948,11 @@ chat.openapi(completions, async (c) => {
 								true,
 								errorResponseText,
 							);
+						sameProviderRetryContext ??=
+							await tryResolveRetryWithoutAnthropicThinking(
+								true,
+								errorResponseText,
+							);
 
 						// Check if we should retry before logging so we can mark the log as retried
 						const willRetryHttpError = shouldRetryRequest({
@@ -10254,7 +10974,7 @@ chat.openapi(completions, async (c) => {
 							!willRetryHttpError &&
 							shouldRetrySameKey({
 								usedProvider,
-								providerPinned: isProviderPinned(),
+								providerPinned: sessionStickyEnabled || isProviderPinned(),
 								errorType: finishReason,
 								statusCode: res.status,
 								envVarName,
@@ -10271,6 +10991,17 @@ chat.openapi(completions, async (c) => {
 								.rateLimited;
 						const willRetryRequest =
 							willRetrySameProvider || willRetryHttpError || willRetrySameKey;
+
+						const attemptLogId = recordFailedAttempt(
+							routingAttempts,
+							usedProvider,
+							res.status,
+							finishReason === "content_filter" ||
+								finishReason === "client_error"
+								? finishReason
+								: getErrorType(res.status),
+							willRetryRequest,
+						);
 
 						const baseLogEntry = createLogEntry(
 							requestId,
@@ -10307,7 +11038,6 @@ chat.openapi(completions, async (c) => {
 							streamingErrorPluginIds,
 							undefined, // No plugin results for error case
 						);
-						const attemptLogId = shortid();
 
 						const contentFilterPromptTokens =
 							finishReason === "content_filter"
@@ -10332,7 +11062,7 @@ chat.openapi(completions, async (c) => {
 										null,
 										0,
 										image_config?.image_size,
-										inputImageCount,
+										inputImageCountFor(usedInternalModel),
 										0,
 										project.organizationId,
 										image_config?.image_quality,
@@ -10416,22 +11146,6 @@ chat.openapi(completions, async (c) => {
 						}
 
 						if (willRetrySameProvider && sameProviderRetryContext) {
-							routingAttempts.push(
-								buildRoutingAttempt(
-									usedProvider,
-									usedInternalModel,
-									res.status,
-									getErrorType(res.status),
-									false,
-									{
-										region: usedRegion,
-										apiKeyHash: usedApiKeyHash,
-										credentialSource: currentCredentialSource(),
-										...currentProviderKeyIdentity(),
-										logId: attemptLogId,
-									},
-								),
-							);
 							await applyResolvedProviderContext(sameProviderRetryContext);
 							retryAttempt--;
 							continue;
@@ -10439,48 +11153,12 @@ chat.openapi(completions, async (c) => {
 
 						if (willRetrySameKey) {
 							sameKeyRetryCount++;
-							// Re-add abort listener (removed by catch/finally on the
-							// failed attempt) so a client disconnect during the
-							// retried upstream call still cancels.
-							c.req.raw.signal.addEventListener("abort", onAbort);
 							await sameKeyRetryDelay(sameKeyRetryCount);
-							routingAttempts.push(
-								buildRoutingAttempt(
-									usedProvider,
-									usedInternalModel,
-									res.status,
-									getErrorType(res.status),
-									false,
-									{
-										region: usedRegion,
-										apiKeyHash: usedApiKeyHash,
-										credentialSource: currentCredentialSource(),
-										...currentProviderKeyIdentity(),
-										logId: attemptLogId,
-									},
-								),
-							);
 							retryAttempt--;
 							continue;
 						}
 
 						if (willRetryHttpError) {
-							routingAttempts.push(
-								buildRoutingAttempt(
-									usedProvider,
-									usedInternalModel,
-									res.status,
-									getErrorType(res.status),
-									false,
-									{
-										region: usedRegion,
-										apiKeyHash: usedApiKeyHash,
-										credentialSource: currentCredentialSource(),
-										...currentProviderKeyIdentity(),
-										logId: attemptLogId,
-									},
-								),
-							);
 							failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 							continue;
 						}
@@ -10566,7 +11244,13 @@ chat.openapi(completions, async (c) => {
 					}
 
 					const inspectedStreamingResponse =
-						await inspectImmediateStreamingProviderError(res, usedProvider);
+						await inspectImmediateStreamingProviderError(
+							res,
+							// Bedrock's Messages API streams plain SSE.
+							getUsedProviderMapping()?.apiFormat === "anthropic-messages"
+								? transportProvider
+								: usedProvider,
+						);
 					res = inspectedStreamingResponse.response;
 					if (inspectedStreamingResponse.immediateError) {
 						const {
@@ -10625,6 +11309,11 @@ chat.openapi(completions, async (c) => {
 								true,
 								errorResponseText,
 							);
+						sameProviderRetryContext ??=
+							await tryResolveRetryWithoutAnthropicThinking(
+								true,
+								errorResponseText,
+							);
 
 						const willRetryStreamingError = shouldRetryRequest({
 							requestedProvider,
@@ -10645,7 +11334,7 @@ chat.openapi(completions, async (c) => {
 							!willRetryStreamingError &&
 							shouldRetrySameKey({
 								usedProvider,
-								providerPinned: isProviderPinned(),
+								providerPinned: sessionStickyEnabled || isProviderPinned(),
 								errorType,
 								statusCode: inferredStatusCode,
 								envVarName,
@@ -10665,32 +11354,13 @@ chat.openapi(completions, async (c) => {
 							willRetryStreamingError ||
 							willRetrySameKey;
 
-						const attemptLogId = shortid();
-						routingAttempts.push(
-							buildRoutingAttempt(
-								usedProvider,
-								usedInternalModel,
-								inferredStatusCode,
-								getErrorType(inferredStatusCode),
-								false,
-								{
-									region: usedRegion,
-									apiKeyHash: usedApiKeyHash,
-									credentialSource: currentCredentialSource(),
-									...currentProviderKeyIdentity(),
-									logId: attemptLogId,
-								},
-							),
+						const attemptLogId = recordFailedAttempt(
+							routingAttempts,
+							usedProvider,
+							inferredStatusCode,
+							getErrorType(inferredStatusCode),
+							willRetryRequest,
 						);
-						routingMetadata = {
-							...(routingMetadata ?? {
-								availableProviders: [usedProvider],
-								selectedProvider: usedProvider,
-								selectionReason: "direct-provider-specified",
-								providerScores: [],
-							}),
-							routing: [...routingAttempts],
-						};
 
 						const baseLogEntry = createLogEntry(
 							requestId,
@@ -10796,10 +11466,6 @@ chat.openapi(completions, async (c) => {
 
 						if (willRetrySameKey) {
 							sameKeyRetryCount++;
-							// Re-add abort listener (removed by catch/finally on the
-							// failed attempt) so a client disconnect during the
-							// retried upstream call still cancels.
-							c.req.raw.signal.addEventListener("abort", onAbort);
 							await sameKeyRetryDelay(sameKeyRetryCount);
 							retryAttempt--;
 							continue;
@@ -10867,28 +11533,10 @@ chat.openapi(completions, async (c) => {
 
 				// Update routingMetadata with all routing attempts for DB logging
 				if (routingMetadata) {
-					// Enrich providerScores with failure info from routing attempts
-					const failedMap = new Map(
-						routingAttempts
-							.filter((a) => !a.succeeded)
-							.map((f) => [f.provider, f]),
+					routingMetadata = withRoutingAttempts(
+						routingMetadata,
+						routingAttempts,
 					);
-					routingMetadata = {
-						...routingMetadata,
-						routing: routingAttempts,
-						providerScores: routingMetadata.providerScores.map((score) => {
-							const failure = failedMap.get(score.providerId);
-							if (failure) {
-								return {
-									...score,
-									failed: true,
-									status_code: failure.status_code,
-									error_type: failure.error_type,
-								};
-							}
-							return score;
-						}),
-					};
 				}
 
 				// If all retries exhausted without a successful response
@@ -10949,18 +11597,28 @@ chat.openapi(completions, async (c) => {
 				const reader = res.body.getReader();
 				let fullContent = "";
 				let fullReasoningContent = "";
-				let finishReason = null;
+				let finishReason: string | null = null;
 				let promptTokens = null;
 				let completionTokens = null;
 				let totalTokens = null;
-				let reasoningTokens = null;
-				let cachedTokens = null;
+				let reasoningTokens: number | null = null;
+				let cachedTokens: number | null = null;
 				let cacheCreationTokens: number | null = null;
 				let cacheCreation5mTokens: number | null = null;
 				let cacheCreation1hTokens: number | null = null;
 				let audioInputTokens: number | null = null;
 				let cachedAudioInputTokens: number | null = null;
-				let streamingToolCalls = null;
+				let imageInputTokens: number | null = null;
+				let imageOutputTokens: number | null = null;
+				let streamingToolCalls:
+					| (ToolCall & { index?: number; _contentBlockIndex?: number })[]
+					| null = null;
+				// Bedrock tool deltas carry only contentBlockIndex; map it to the
+				// call started by the matching contentBlockStart.
+				const bedrockToolCallsByBlockIndex = new Map<
+					number,
+					{ function: { arguments?: string } }
+				>();
 				let imageByteSize = 0; // Track total image data size for token estimation
 				let outputImageCount = 0; // Track number of output images for cost calculation
 				// Track web search calls for cost calculation. Providers that report
@@ -10969,9 +11627,9 @@ chat.openapi(completions, async (c) => {
 				// caller forced it and then always do.
 				let webSearchCount =
 					webSearchTool &&
+					!usedWebSearchFormat() &&
 					(usedProvider === "zai" ||
-						((usedProvider === "alibaba" || usedProvider === "scx-ai-gp") &&
-							webSearchTool.forced))
+						(usedProvider === "alibaba" && webSearchTool.forced))
 						? 1
 						: 0;
 				const serverToolUseIndices = new Set<number>(); // Track Anthropic server_tool_use block indices
@@ -11003,15 +11661,18 @@ chat.openapi(completions, async (c) => {
 				// payload rather than only our synthesized error message.
 				let upstreamErrorChunkRaw: string | null = null;
 				const isAwsBedrock = usesAwsBedrockConverse();
-				const streamFormatProvider: Provider =
-					usedProvider === "aws-bedrock" && !isAwsBedrock
-						? "openai"
-						: transportProvider;
+				const streamFormatProvider: Provider = transportProvider;
 				const taggedReasoningStreamState = {
 					inReasoning: false,
 					pending: "",
 				};
 				let shouldTerminateStream = false;
+				// Set when the AWS EventStream parser rejects a frame outright. The
+				// abort is emitted after the current chunk's valid events so the
+				// client never receives data after [DONE].
+				let malformedEventStreamFrame = false;
+				// Read once per stream rather than once per event.
+				const warnOnSseFieldInData = process.env.NODE_ENV !== "production";
 
 				// Response healing for streaming mode
 				const streamingResponseHealingEnabled = plugins?.some(
@@ -11074,13 +11735,28 @@ chat.openapi(completions, async (c) => {
 							binaryBuffer = newBuffer;
 
 							// Parse and convert available events
-							const { sse, bytesConsumed } =
+							const { sse, bytesConsumed, invalid } =
 								convertAwsEventStreamToSSE(binaryBuffer);
 							chunk = sse;
 
 							// Remove consumed bytes from binary buffer
 							if (bytesConsumed > 0) {
 								binaryBuffer = binaryBuffer.slice(bytesConsumed);
+							}
+
+							// A frame that breaks the EventStream framing can never be
+							// consumed, however many bytes follow, so binaryBuffer would
+							// grow (and be re-copied) for the rest of the response while
+							// the client receives nothing. Flush what parsed, then abort.
+							if (invalid) {
+								logger.error("Malformed AWS EventStream frame", {
+									provider: usedProvider,
+									model: usedInternalModel,
+									binaryBufferSize: binaryBuffer.length,
+								});
+								malformedEventStreamFrame = true;
+								shouldTerminateStream = true;
+								binaryBuffer = new Uint8Array(0);
 							}
 						} else {
 							// Convert the Uint8Array to a string for SSE
@@ -11100,8 +11776,13 @@ chat.openapi(completions, async (c) => {
 							rawUpstreamData += chunk;
 						}
 
-						// Check buffer size to prevent memory exhaustion
-						if (buffer.length > MAX_BUFFER_SIZE) {
+						// Check buffer size to prevent memory exhaustion. binaryBuffer is
+						// covered too: an incomplete AWS EventStream frame yields an empty
+						// chunk, so the decoded string buffer alone would never trip this.
+						if (
+							buffer.length > MAX_BUFFER_SIZE ||
+							binaryBuffer.length > MAX_BUFFER_SIZE
+						) {
 							const bufferSizeMB = MAX_BUFFER_SIZE / 1024 / 1024;
 							logger.error(
 								`Buffer size exceeded ${bufferSizeMB}MB limit, aborting stream`,
@@ -11162,7 +11843,8 @@ chat.openapi(completions, async (c) => {
 						// the event can actually complete.
 						if (
 							buffer.length > SSE_SCAN_SKIP_MIN_BUFFER &&
-							!chunkMayCompleteSseEvent(chunk)
+							!chunkMayCompleteSseEvent(chunk) &&
+							!shouldTerminateStream
 						) {
 							continue;
 						}
@@ -11174,185 +11856,18 @@ chat.openapi(completions, async (c) => {
 						// Look for complete SSE events, handling events at buffer start
 						let searchStart = 0;
 						while (searchStart < bufferCopy.length) {
-							// Find "data: " - could be at start of buffer or after newline
-							let dataIndex = -1;
-
-							if (searchStart === 0 && bufferCopy.startsWith("data: ")) {
-								// Event at buffer start
-								dataIndex = 0;
-							} else {
-								// Look for "\ndata: " pattern
-								const newlineDataIndex = bufferCopy.indexOf(
-									"\ndata: ",
-									searchStart,
-								);
-								if (newlineDataIndex !== -1) {
-									dataIndex = newlineDataIndex + 1; // Skip the newline
-								}
-							}
-
-							if (dataIndex === -1) {
+							const sseEvent = nextSseDataEvent(bufferCopy, searchStart);
+							if (!sseEvent) {
 								break;
 							}
-
-							// Find the end of this SSE event
-							// Look for next event or proper event termination
-							let eventEnd = -1;
-
-							// First, look for the next "data: " event (after a newline)
-							const nextEventIndex = bufferCopy.indexOf(
-								"\ndata: ",
-								dataIndex + 6,
-							);
-							if (nextEventIndex !== -1) {
-								// Found next data event, but we still need to check if there are SSE fields in between
-								// For Anthropic, we might have: data: {...}\n\nevent: something\n\ndata: {...}
-								const betweenEvents = bufferCopy.slice(
-									dataIndex + 6,
-									nextEventIndex,
-								);
-								const firstNewline = betweenEvents.indexOf("\n");
-
-								if (firstNewline !== -1) {
-									// Check if JSON up to first newline is valid
-									const jsonCandidate = betweenEvents
-										.slice(0, firstNewline)
-										.trim();
-									// Quick heuristic check before expensive JSON.parse
-									let isValidJson = false;
-									if (mightBeCompleteJson(jsonCandidate)) {
-										try {
-											JSON.parse(jsonCandidate);
-											isValidJson = true;
-										} catch {
-											// JSON is not complete
-										}
-									}
-									if (isValidJson) {
-										// JSON is valid - end at first newline to exclude SSE fields
-										eventEnd = dataIndex + 6 + firstNewline;
-									} else {
-										// JSON is not complete, use the full segment to next data event
-										eventEnd = nextEventIndex;
-									}
-								} else {
-									// No newline found, use full segment
-									eventEnd = nextEventIndex;
-								}
-							} else {
-								// No next event found - check for proper event termination
-								// SSE events should end with at least one newline
-								const eventStartPos = dataIndex + 6; // Start of event data
-
-								// For Anthropic SSE format, we need to be more careful about event boundaries
-								// Try to find the end of the JSON data by looking for the closing brace
-								const newlinePos = bufferCopy.indexOf("\n", eventStartPos);
-								if (newlinePos !== -1) {
-									// We found a newline - check if the JSON before it is valid
-									const jsonCandidate = bufferCopy
-										.slice(eventStartPos, newlinePos)
-										.trim();
-									// Quick heuristic check before expensive JSON.parse
-									let isValidJson = false;
-									if (mightBeCompleteJson(jsonCandidate)) {
-										try {
-											JSON.parse(jsonCandidate);
-											isValidJson = true;
-										} catch {
-											// JSON is not complete
-										}
-									}
-									if (isValidJson) {
-										// JSON is valid - this newline marks the end of our data
-										eventEnd = newlinePos;
-									} else {
-										// JSON is not valid, check if there's more content after the newline
-										if (newlinePos + 1 >= bufferCopy.length) {
-											// Newline is at the end of buffer - event is incomplete
-											break;
-										} else {
-											// There's content after the newline
-											// Check if it's another SSE field (like event:, id:, retry:, etc.) or if the event continues
-											const restOfBuffer = bufferCopy.slice(newlinePos + 1);
-
-											// Check for SSE field patterns (event:, id:, retry:, etc.)
-											// Skip leading newlines efficiently without creating new strings
-											let trimStart = 0;
-											while (
-												trimStart < restOfBuffer.length &&
-												restOfBuffer[trimStart] === "\n"
-											) {
-												trimStart++;
-											}
-
-											if (
-												restOfBuffer.startsWith("\n") || // Empty line - end of event
-												restOfBuffer.startsWith("data: ") // Next data field
-											) {
-												// This is the end of our data event
-												eventEnd = newlinePos;
-											} else if (trimStart > 0) {
-												// Had leading newlines - check for SSE fields after them
-												const afterNewlines = restOfBuffer.substring(trimStart);
-												if (
-													afterNewlines.startsWith("event:") ||
-													afterNewlines.startsWith("id:") ||
-													afterNewlines.startsWith("retry:") ||
-													SSE_FIELD_PATTERN.test(afterNewlines)
-												) {
-													eventEnd = newlinePos;
-												} else {
-													// Content continues on next line - use full buffer
-													eventEnd = bufferCopy.length;
-												}
-											} else {
-												// No leading newlines - check SSE field directly
-												if (SSE_FIELD_PATTERN.test(restOfBuffer)) {
-													eventEnd = newlinePos;
-												} else {
-													// Content continues on next line - use full buffer
-													eventEnd = bufferCopy.length;
-												}
-											}
-										}
-									}
-								} else {
-									// No newline found after event data - event is incomplete
-									// Try to detect if we have a complete JSON object
-									const eventDataCandidate = bufferCopy.slice(eventStartPos);
-									if (eventDataCandidate.length > 0) {
-										// Quick heuristic check before expensive JSON.parse
-										const trimmedCandidate = eventDataCandidate.trim();
-										if (mightBeCompleteJson(trimmedCandidate)) {
-											try {
-												JSON.parse(trimmedCandidate);
-												// If we can parse it, it's complete
-												eventEnd = bufferCopy.length;
-											} catch {
-												// JSON parsing failed - event is incomplete
-												break;
-											}
-										} else {
-											// Heuristic says incomplete - don't bother parsing
-											break;
-										}
-									} else {
-										// No event data yet
-										break;
-									}
-								}
-							}
-
-							const eventData = bufferCopy
-								.slice(dataIndex + 6, eventEnd)
-								.trim();
+							const { dataIndex, eventEnd, data: eventData } = sseEvent;
 
 							// Debug logging for troublesome events
 							// Only scan for SSE field contamination on small events to avoid
 							// O(n) scans on multi-MB payloads (e.g. base64 image data).
 							// Large events (>64KB) are almost always valid image/binary data.
 							if (
-								process.env.NODE_ENV !== "production" &&
+								warnOnSseFieldInData &&
 								eventData.length < 65536 &&
 								(eventData.includes("event:") || eventData.includes("id:"))
 							) {
@@ -11439,12 +11954,12 @@ chat.openapi(completions, async (c) => {
 										reasoningTokens,
 										outputImageCount,
 										image_config?.image_size,
-										inputImageCount,
+										inputImageCountFor(usedInternalModel),
 										webSearchCount,
 										project.organizationId,
 										image_config?.image_quality,
-										null,
-										null,
+										imageInputTokens,
+										imageOutputTokens,
 										{
 											cacheWriteTokens: cacheCreationTokens,
 											cacheWrite1hTokens: cacheCreation1hTokens,
@@ -11615,7 +12130,11 @@ chat.openapi(completions, async (c) => {
 								// Try to parse JSON data - it might span multiple lines
 								let data;
 								try {
-									data = JSON.parse(eventData);
+									// The framer already parsed most events while finding
+									// their boundary; reuse that instead of parsing twice.
+									data = sseEvent.hasParsed
+										? sseEvent.parsed
+										: JSON.parse(eventData);
 								} catch (e) {
 									// If JSON parsing fails, this might be an incomplete event
 									// Since we already validated JSON completeness above, this is likely a format issue
@@ -11864,6 +12383,7 @@ chat.openapi(completions, async (c) => {
 										googleThoughtSignatureState,
 										googleToolCallIndices,
 										anthropicThinkingText,
+										thinkingProvider: thinkingProvider(),
 									},
 								);
 
@@ -11874,6 +12394,26 @@ chat.openapi(completions, async (c) => {
 									continue;
 								}
 
+								// Text block boundaries, citations and web search/fetch
+								// blocks only matter to the /v1/messages layer that rebuilds
+								// Anthropic blocks; chat completions clients get annotations.
+								const streamDelta = transformedData.choices?.[0]?.delta;
+								if (apiOrigin !== "messages" && streamDelta) {
+									delete streamDelta.anthropic_text_block_start;
+									delete streamDelta.anthropic_citation;
+									if (Array.isArray(streamDelta.anthropic_native_blocks)) {
+										const toolSearchBlocks =
+											streamDelta.anthropic_native_blocks.filter(
+												isToolSearchBlock,
+											);
+										if (toolSearchBlocks.length > 0) {
+											streamDelta.anthropic_native_blocks = toolSearchBlocks;
+										} else {
+											delete streamDelta.anthropic_native_blocks;
+										}
+									}
+								}
+
 								if (usedProviderEncryptsReasoning()) {
 									await rememberReasoningCredential(
 										project.organizationId,
@@ -11882,8 +12422,8 @@ chat.openapi(completions, async (c) => {
 									);
 								}
 
-								// A chunk whose finish_reason signals an upstream failure (e.g.
-								// Embercloud's "error") is not a valid OpenAI completion chunk —
+								// A chunk whose finish_reason signals an upstream failure
+								// ("error") is not a valid OpenAI completion chunk —
 								// "error" is not a valid OpenAI finish_reason. Capture the
 								// terminal finish reason and raw payload for the error event and
 								// logging, but skip this chunk entirely otherwise: it is not
@@ -12097,10 +12637,18 @@ chat.openapi(completions, async (c) => {
 											transformedData.created ?? lastChunkCreated;
 									}
 
-									// Create a copy without content in delta for streaming
-									const chunkWithoutContent = JSON.parse(
-										JSON.stringify(transformedData),
-									);
+									// Copy for streaming without content. Only choices[0].delta
+									// is modified below, so copy that path, not the whole chunk.
+									const firstChoice = transformedData.choices?.[0];
+									const chunkWithoutContent = firstChoice?.delta
+										? {
+												...transformedData,
+												choices: [
+													{ ...firstChoice, delta: { ...firstChoice.delta } },
+													...transformedData.choices.slice(1),
+												],
+											}
+										: transformedData;
 									if (chunkWithoutContent.choices?.[0]?.delta?.content) {
 										delete chunkWithoutContent.choices[0].delta.content;
 									}
@@ -12219,7 +12767,7 @@ chat.openapi(completions, async (c) => {
 								if (isGoogleCompatibleProvider(transportProvider)) {
 									const parts = data.candidates?.[0]?.content?.parts ?? [];
 									for (const part of parts) {
-										if (part.inlineData?.data) {
+										if (isGoogleOutputImagePart(part) && part.inlineData.data) {
 											// Base64 string length * 0.75 ≈ actual byte size
 											imageByteSize += Math.ceil(
 												part.inlineData.data.length * 0.75,
@@ -12231,10 +12779,23 @@ chat.openapi(completions, async (c) => {
 
 								// Track web search calls for cost calculation
 								// Check for web search results based on provider-specific data
-								if (isAnthropicMessagesProvider(transportProvider)) {
+								if (webSearchTool && usedWebSearchFormat()) {
+									webSearchCount = Math.max(
+										webSearchCount,
+										reportedWebSearchCount(data),
+									);
+								} else if (isAnthropicMessagesProvider(transportProvider)) {
 									// For Anthropic, count successful web_search_tool_result
-									// blocks; errored searches carry an object and are not billed
-									if (
+									// blocks; errored searches carry an object and are not billed.
+									// DeepSeek's final message_delta reports the billed count.
+									const serverToolUse = billedServerToolUseCount(
+										data.usage,
+										usedProvider === "deepseek" &&
+											data.type === "message_delta",
+									);
+									if (serverToolUse !== undefined) {
+										webSearchCount = serverToolUse;
+									} else if (
 										data.type === "content_block_start" &&
 										data.content_block?.type === "web_search_tool_result" &&
 										Array.isArray(data.content_block.content)
@@ -12262,9 +12823,23 @@ chat.openapi(completions, async (c) => {
 											webSearchCount = 1;
 										}
 									}
-								} else if (streamFormatProvider === "openai") {
-									// For OpenAI Responses API, count web_search_call.completed events
-									if (data.type === "response.web_search_call.completed") {
+								} else if (
+									streamFormatProvider === "openai" ||
+									streamFormatProvider === "azure" ||
+									streamFormatProvider === "aws-mantle"
+								) {
+									// For OpenAI Responses API, count web_search_call.completed
+									// events, unless the terminal event's usage reports the
+									// billable operations itself (DeepSeek).
+									const serverToolUse = billedServerToolUseCount(
+										data.response?.usage,
+										usedProvider === "deepseek",
+									);
+									if (serverToolUse !== undefined) {
+										webSearchCount = serverToolUse;
+									} else if (
+										data.type === "response.web_search_call.completed"
+									) {
 										webSearchCount++;
 									}
 								} else if (streamFormatProvider === "perplexity") {
@@ -12316,11 +12891,27 @@ chat.openapi(completions, async (c) => {
 										) {
 											existingCall =
 												streamingToolCalls[newCall._contentBlockIndex];
-										} else {
-											// For other providers and Anthropic content_block_start, match by ID
+										} else if (newCall.id) {
+											// Match by ID when the chunk carries one
 											// Note: Array may have sparse entries due to index-based assignment, so check for null/undefined
 											existingCall = streamingToolCalls.find(
 												(call) => call && call.id === newCall.id,
+											);
+										} else if (newCall._contentBlockIndex !== undefined) {
+											existingCall = bedrockToolCallsByBlockIndex.get(
+												newCall._contentBlockIndex,
+											);
+										} else if (newCall.index !== undefined) {
+											// OpenAI continuation chunks carry only index and arguments;
+											// an upstream may reuse an index, so the latest call wins.
+											existingCall = findLastStreamingToolCall(
+												streamingToolCalls,
+												(call) => call.index === newCall.index,
+											);
+										} else if (!newCall.function?.name) {
+											existingCall = findLastStreamingToolCall(
+												streamingToolCalls,
+												() => true,
 											);
 										}
 
@@ -12331,11 +12922,20 @@ chat.openapi(completions, async (c) => {
 													(existingCall.function.arguments ?? "") +
 													newCall.function.arguments;
 											}
-										} else {
+										} else if (newCall.id || newCall.function?.name) {
 											// Clean up temporary fields and add new tool call
 											const cleanCall = { ...newCall };
 											delete cleanCall._contentBlockIndex;
 											streamingToolCalls.push(cleanCall);
+											if (
+												streamFormatProvider === "aws-bedrock" &&
+												typeof data.contentBlockIndex === "number"
+											) {
+												bedrockToolCallsByBlockIndex.set(
+													data.contentBlockIndex,
+													cleanCall,
+												);
+											}
 										}
 									}
 								}
@@ -12343,7 +12943,6 @@ chat.openapi(completions, async (c) => {
 								// Handle provider-specific finish reason extraction
 								switch (streamFormatProvider) {
 									case "google-ai-studio":
-									case "glacier":
 									case "google-vertex":
 									case "quartz":
 										// Preserve original Google finish reason for logging
@@ -12444,6 +13043,12 @@ chat.openapi(completions, async (c) => {
 								if (usage.cachedAudioInputTokens !== null) {
 									cachedAudioInputTokens = usage.cachedAudioInputTokens;
 								}
+								if (usage.imageInputTokens !== null) {
+									imageInputTokens = usage.imageInputTokens;
+								}
+								if (usage.imageOutputTokens !== null) {
+									imageOutputTokens = usage.imageOutputTokens;
+								}
 								if (
 									usage.totalTokens === null &&
 									promptTokens !== null &&
@@ -12487,6 +13092,54 @@ chat.openapi(completions, async (c) => {
 						// Remove processed data from buffer
 						if (processedLength > 0) {
 							buffer = bufferCopy.slice(processedLength);
+						}
+
+						if (malformedEventStreamFrame && !doneSent) {
+							malformedEventStreamFrame = false;
+							const malformedMessage =
+								"Upstream sent a malformed AWS EventStream frame";
+							streamingError = {
+								message: malformedMessage,
+								type: "upstream_error",
+								code: "malformed_event_stream",
+								details: {
+									statusCode: 502,
+									statusText: "Malformed Event Stream",
+									responseText: malformedMessage,
+									provider: usedProvider,
+									model: usedInternalModel,
+								},
+							};
+							finishReason = "upstream_error";
+
+							try {
+								await writeSSEAndCache({
+									event: "error",
+									data: JSON.stringify({
+										error: {
+											message: malformedMessage,
+											type: "upstream_error",
+											code: "malformed_event_stream",
+											param: null,
+											responseText: malformedMessage,
+										},
+									}),
+									id: String(eventId++),
+								});
+								if (!doneSent) {
+									await writeSSEAndCache({
+										event: "done",
+										data: "[DONE]",
+										id: String(eventId++),
+									});
+									doneSent = true;
+								}
+							} catch (sseError) {
+								logger.error(
+									"Failed to send malformed event stream error SSE",
+									toError(sseError),
+								);
+							}
 						}
 
 						if (shouldTerminateStream) {
@@ -12831,8 +13484,8 @@ chat.openapi(completions, async (c) => {
 					}
 
 					// A finish_reason that itself signals an upstream failure (e.g.
-					// Embercloud emits finish_reason "error" with a null content delta and
-					// no error event/HTTP error) is a hard error in its own right. Treat it
+					// finish_reason "error" with a null content delta and no error
+					// event/HTTP error) is a hard error in its own right. Treat it
 					// as an upstream error regardless of whether any partial content
 					// arrived, instead of inferring failure from an empty response.
 					const hasUpstreamErrorFinishReason =
@@ -12865,8 +13518,83 @@ chat.openapi(completions, async (c) => {
 						(!fullContent || fullContent.trim() === "") &&
 						(!streamingToolCalls || streamingToolCalls.length === 0);
 
+					// A declared-format search that left no citation or usage counter
+					// in the stream still shows as a prompt larger than the request.
+					if (
+						webSearchTool &&
+						usedWebSearchFormat() &&
+						webSearchCount === 0 &&
+						promptTokensShowSearchContext(promptTokens, requestBody)
+					) {
+						webSearchCount = 1;
+					}
+
 					let streamingCostsEarly:
 						Awaited<ReturnType<typeof calculateCosts>> | undefined;
+
+					const emptyStreamingCosts = () => ({
+						inputCost: null,
+						outputCost: null,
+						cachedInputCost: null,
+						cacheWriteInputCost: null,
+						requestCost: null,
+						webSearchCost: null,
+						webSearchCount: 0,
+						contentFilterCost: null,
+						imageInputTokens: null,
+						imageOutputTokens: null,
+						imageInputCost: null,
+						imageOutputCost: null,
+						audioInputTokens: null,
+						audioInputCost: null,
+						totalCost: null,
+						promptTokens: null,
+						completionTokens: null,
+						cachedTokens: null,
+						cacheWriteTokens: null,
+						estimatedCost: false,
+						discount: undefined,
+						pricingTier: undefined,
+						pricingPeriod: undefined,
+						dataStorageCost: null as number | null,
+					});
+					const streamingCostProvider = usedProvider;
+					const computeStreamingCosts = async (allowOutputEstimate?: boolean) =>
+						await calculateCosts(
+							usedInternalModel,
+							streamingCostProvider,
+							usedRegion ?? null,
+							calculatedPromptTokens,
+							calculatedCompletionTokens,
+							cachedTokens,
+							{
+								prompt: messages
+									.map((m) => messageContentToString(m.content))
+									.join("\n"),
+								completion: fullContent,
+								toolResults: streamingToolCalls ?? undefined,
+							},
+							reasoningTokens,
+							outputImageCount,
+							image_config?.image_size,
+							inputImageCountFor(usedInternalModel),
+							webSearchCount,
+							project.organizationId,
+							image_config?.image_quality,
+							imageInputTokens,
+							imageOutputTokens,
+							{
+								cacheWriteTokens: cacheCreationTokens,
+								cacheWrite1hTokens: cacheCreation1hTokens,
+								audioInputTokens,
+								cachedAudioInputTokens,
+								explicitCacheUsed,
+								servedServiceTier,
+								customPricing: customPricingMapping,
+								allowOutputEstimate,
+							},
+							finishReason === "content_filter",
+						);
 
 					if (hasUpstreamErrorFinishReason || hasEmptyResponse) {
 						const errorMessage = hasUpstreamErrorFinishReason
@@ -12962,7 +13690,7 @@ chat.openapi(completions, async (c) => {
 											delta: {},
 											finish_reason: mapFinishReasonToOpenai(
 												finishReason,
-												usedProvider,
+												streamFormatProvider,
 												!!streamingToolCalls && streamingToolCalls.length > 0,
 											),
 										},
@@ -12986,65 +13714,8 @@ chat.openapi(completions, async (c) => {
 						const billCancelledRequestsEarly = shouldBillCancelledRequests();
 						streamingCostsEarly =
 							canceled && !billCancelledRequestsEarly
-								? {
-										inputCost: null,
-										outputCost: null,
-										cachedInputCost: null,
-										cacheWriteInputCost: null,
-										requestCost: null,
-										webSearchCost: null,
-										contentFilterCost: null,
-										imageInputTokens: null,
-										imageOutputTokens: null,
-										imageInputCost: null,
-										imageOutputCost: null,
-										audioInputTokens: null,
-										audioInputCost: null,
-										totalCost: null,
-										promptTokens: null,
-										completionTokens: null,
-										cachedTokens: null,
-										cacheWriteTokens: null,
-										estimatedCost: false,
-										discount: undefined,
-										pricingTier: undefined,
-										pricingPeriod: undefined,
-										dataStorageCost: null as number | null,
-									}
-								: await calculateCosts(
-										usedInternalModel,
-										usedProvider,
-										usedRegion ?? null,
-										calculatedPromptTokens,
-										calculatedCompletionTokens,
-										cachedTokens,
-										{
-											prompt: messages
-												.map((m) => messageContentToString(m.content))
-												.join("\n"),
-											completion: fullContent,
-											toolResults: streamingToolCalls ?? undefined,
-										},
-										reasoningTokens,
-										outputImageCount,
-										image_config?.image_size,
-										inputImageCount,
-										webSearchCount,
-										project.organizationId,
-										image_config?.image_quality,
-										null,
-										null,
-										{
-											cacheWriteTokens: cacheCreationTokens,
-											cacheWrite1hTokens: cacheCreation1hTokens,
-											audioInputTokens,
-											cachedAudioInputTokens,
-											explicitCacheUsed,
-											servedServiceTier,
-											customPricing: customPricingMapping,
-										},
-										finishReason === "content_filter",
-									);
+								? emptyStreamingCosts()
+								: await computeStreamingCosts();
 						if (streamingCostsEarly.totalCost !== null) {
 							streamingCostsEarly.dataStorageCost = toDataStorageCostNumber(
 								streamingCostsEarly.promptTokens ?? calculatedPromptTokens,
@@ -13089,19 +13760,14 @@ chat.openapi(completions, async (c) => {
 									},
 								],
 								usage: (() => {
-									// Only add image input tokens for providers that
-									// exclude them from upstream usage (Google)
-									const providerExcludesImageInput =
-										isGoogleCompatibleProvider(transportProvider);
-									const imageInputAdj = providerExcludesImageInput
-										? inputImageCount * 560
-										: 0;
+									// costs.promptTokens adds estimated image input tokens
+									// only when upstream usage did not report them.
 									const adjPrompt = Math.max(
 										1,
 										Math.round(
-											promptTokens && promptTokens > 0
-												? promptTokens + imageInputAdj
-												: (calculatedPromptTokens ?? 1) + imageInputAdj,
+											streamingCostsEarly.promptTokens ??
+												calculatedPromptTokens ??
+												1,
 										),
 									);
 									const adjCompletion = Math.round(
@@ -13165,6 +13831,9 @@ chat.openapi(completions, async (c) => {
 										cachedTokens,
 										cacheCreationTokens,
 										reasoningTokens: calculatedReasoningTokens,
+										imageInputTokens:
+											imageInputTokens ?? streamingCostsEarly.imageInputTokens,
+										imageOutputTokens: streamingCostsEarly.imageOutputTokens,
 										audioInputTokens,
 									});
 									return earlyUsage;
@@ -13252,7 +13921,7 @@ chat.openapi(completions, async (c) => {
 											delta: {},
 											finish_reason: mapFinishReasonToOpenai(
 												finishReason,
-												usedProvider,
+												streamFormatProvider,
 												!!streamingToolCalls && streamingToolCalls.length > 0,
 											),
 										},
@@ -13336,72 +14005,13 @@ chat.openapi(completions, async (c) => {
 					// Reuse costs calculated earlier (before usage chunk was sent)
 					// If we came through the error path (hasEmptyResponse), calculate now
 					const billCancelledRequests = shouldBillCancelledRequests();
+					// A stream that died never delivered a usage frame, so there is
+					// nothing to estimate output from but partial text. Don't guess.
 					const costs =
 						streamingCostsEarly ??
 						(canceled && !billCancelledRequests
-							? {
-									inputCost: null,
-									outputCost: null,
-									cachedInputCost: null,
-									cacheWriteInputCost: null,
-									requestCost: null,
-									webSearchCost: null,
-									contentFilterCost: null,
-									imageInputTokens: null,
-									imageOutputTokens: null,
-									imageInputCost: null,
-									imageOutputCost: null,
-									audioInputTokens: null,
-									audioInputCost: null,
-									totalCost: null,
-									promptTokens: null,
-									completionTokens: null,
-									cachedTokens: null,
-									cacheWriteTokens: null,
-									estimatedCost: false,
-									discount: undefined,
-									pricingTier: undefined,
-									pricingPeriod: undefined,
-									dataStorageCost: null as number | null,
-								}
-							: await calculateCosts(
-									usedInternalModel,
-									usedProvider,
-									usedRegion ?? null,
-									calculatedPromptTokens,
-									calculatedCompletionTokens,
-									cachedTokens,
-									{
-										prompt: messages
-											.map((m) => messageContentToString(m.content))
-											.join("\n"),
-										completion: fullContent,
-										toolResults: streamingToolCalls ?? undefined,
-									},
-									reasoningTokens,
-									outputImageCount,
-									image_config?.image_size,
-									inputImageCount,
-									webSearchCount,
-									project.organizationId,
-									image_config?.image_quality,
-									null,
-									null,
-									{
-										cacheWriteTokens: cacheCreationTokens,
-										cacheWrite1hTokens: cacheCreation1hTokens,
-										audioInputTokens,
-										cachedAudioInputTokens,
-										explicitCacheUsed,
-										servedServiceTier,
-										customPricing: customPricingMapping,
-										// A stream that died never delivered a usage frame, so
-										// there is nothing to estimate from but the partial text
-										// and tool-call JSON that happened to arrive. Don't guess.
-										allowOutputEstimate: streamingError === null,
-									},
-									finishReason === "content_filter",
-								));
+							? emptyStreamingCosts()
+							: await computeStreamingCosts(streamingError === null));
 
 					// A stream that ended in a gateway- or upstream-side failure returns
 					// an error to the caller, so it is not billed for the tokens the
@@ -13543,16 +14153,31 @@ chat.openapi(completions, async (c) => {
 					const shouldIncludeTokensForBilling =
 						!canceled || (canceled && billCancelledRequests);
 
-					const streamingErrorStatusCode =
+					const getStreamingErrorDetail = (key: string): unknown =>
 						typeof streamingError === "object" &&
 						streamingError !== null &&
 						"details" in streamingError &&
 						typeof streamingError.details === "object" &&
-						streamingError.details !== null &&
-						"statusCode" in streamingError.details &&
-						typeof streamingError.details.statusCode === "number"
-							? streamingError.details.statusCode
+						streamingError.details !== null
+							? Reflect.get(streamingError.details, key)
+							: undefined;
+					const streamingErrorStatusCodeDetail =
+						getStreamingErrorDetail("statusCode");
+					const streamingErrorStatusCode =
+						typeof streamingErrorStatusCodeDetail === "number"
+							? streamingErrorStatusCodeDetail
 							: 500;
+					const streamingErrorStatusTextDetail =
+						getStreamingErrorDetail("statusText");
+					const streamingErrorResponseTextDetail =
+						getStreamingErrorDetail("responseText");
+
+					await pinSuccessfulFallback({
+						failedProviders: failedProviderIds,
+						finishReason,
+						hasError: streamingError !== null,
+						canceled,
+					});
 
 					await insertLogEntry({
 						...baseLogEntry,
@@ -13598,24 +14223,12 @@ chat.openapi(completions, async (c) => {
 							? {
 									statusCode: streamingErrorStatusCode,
 									statusText:
-										typeof streamingError === "object" &&
-										streamingError !== null &&
-										"details" in streamingError &&
-										typeof streamingError.details === "object" &&
-										streamingError.details !== null &&
-										"statusText" in streamingError.details &&
-										typeof streamingError.details.statusText === "string"
-											? streamingError.details.statusText
+										typeof streamingErrorStatusTextDetail === "string"
+											? streamingErrorStatusTextDetail
 											: "Streaming Error",
 									responseText:
-										typeof streamingError === "object" &&
-										streamingError !== null &&
-										"details" in streamingError &&
-										typeof streamingError.details === "object" &&
-										streamingError.details !== null &&
-										"responseText" in streamingError.details &&
-										typeof streamingError.details.responseText === "string"
-											? streamingError.details.responseText
+										typeof streamingErrorResponseTextDetail === "string"
+											? streamingErrorResponseTextDetail
 											: typeof streamingError === "object" &&
 												  streamingError !== null &&
 												  "details" in streamingError
@@ -13802,7 +14415,7 @@ chat.openapi(completions, async (c) => {
 				null, // No reasoning tokens
 				0, // No output images
 				undefined,
-				inputImageCount,
+				inputImageCountFor(usedInternalModel),
 				webSearchTool ? 1 : null, // Bill for web search if it was enabled
 				project.organizationId,
 				undefined, // imageQuality
@@ -13850,6 +14463,7 @@ chat.openapi(completions, async (c) => {
 
 		await insertLogEntry({
 			...baseLogEntry,
+			id: finalLogId,
 			providerKeyId: trackedKeyHealthId ?? null,
 			duration: Date.now() - startTime,
 			timeToFirstToken: null, // Not applicable for canceled request
@@ -13954,10 +14568,14 @@ chat.openapi(completions, async (c) => {
 			throw new Error("Provider context not initialized");
 		}
 
-		if (retryAttempt > 0) {
-			// Re-add abort listener (finally block removes it)
-			c.req.raw.signal.addEventListener("abort", onAbort);
+		// Re-add abort listener every attempt (finally block removes it); re-run
+		// onAbort if the client left between attempts.
+		c.req.raw.signal.addEventListener("abort", onAbort);
+		if (c.req.raw.signal.aborted) {
+			onAbort();
+		}
 
+		if (retryAttempt > 0) {
 			const nextProvider = selectNextProvider(
 				routingMetadata?.providerScores ?? [],
 				failedProviderIds,
@@ -14011,6 +14629,8 @@ chat.openapi(completions, async (c) => {
 		// before fetch returns (timeout/connection error) logs no served tier
 		// instead of inheriting the prior provider's.
 		servedServiceTier = null;
+		upstreamClientRequestId = createUpstreamClientRequestId(transportProvider);
+		upstreamRequestId = null;
 
 		// Resolved outside the try so an unhonorable tier surfaces as a request
 		// error instead of being caught below and retried as an upstream failure.
@@ -14040,6 +14660,7 @@ chat.openapi(completions, async (c) => {
 				// `?key=` query param never disagree.
 				tokenType: resolveActiveVertexTokenType(),
 				serviceTier: forwardedServiceTier,
+				clientRequestId: upstreamClientRequestId,
 			});
 			if (!(requestBody instanceof FormData)) {
 				headers["Content-Type"] = "application/json";
@@ -14049,10 +14670,7 @@ chat.openapi(completions, async (c) => {
 			// effort-based reasoning fields — triggered by the explicit `effort` param
 			// or by a `reasoning_effort` mapped onto an adaptive model (Opus 4.7+).
 			if (anthropicRequestNeedsEffortBeta(transportProvider, requestBody)) {
-				const currentBeta = headers["anthropic-beta"];
-				headers["anthropic-beta"] = currentBeta
-					? `${currentBeta},effort-2025-11-24`
-					: "effort-2025-11-24";
+				appendAnthropicBeta(headers, "effort-2025-11-24");
 			}
 
 			// Add structured outputs beta header for Anthropic if json_schema response_format is specified
@@ -14062,11 +14680,15 @@ chat.openapi(completions, async (c) => {
 			) {
 				appendAnthropicBeta(headers, "structured-outputs-2025-11-13");
 			}
-			for (const beta of anthropicToolBetas(transportProvider, requestBody)) {
+			for (const beta of [
+				...anthropicToolBetas(transportProvider, requestBody),
+				...anthropicThinkingBetas(transportProvider, requestBody),
+			]) {
 				appendAnthropicBeta(headers, beta);
 			}
 
 			applyAnthropicSafeguards(
+				usedProvider,
 				transportProvider,
 				requestBody,
 				headers,
@@ -14111,6 +14733,7 @@ chat.openapi(completions, async (c) => {
 				},
 				providerKey?.baseUrl ?? airsideCustomBaseUrl,
 			);
+			upstreamRequestId = getUpstreamRequestId(transportProvider, res?.headers);
 
 			logServiceTierRequest(usedProvider, forwardedServiceTier, res);
 			// AI Studio reports the served tier in a response header; Vertex reports
@@ -14203,7 +14826,7 @@ chat.openapi(completions, async (c) => {
 				!willRetryFetchNonStreaming &&
 				shouldRetrySameKey({
 					usedProvider,
-					providerPinned: isProviderPinned(),
+					providerPinned: sessionStickyEnabled || isProviderPinned(),
 					errorType: "network_error",
 					statusCode: 0,
 					envVarName,
@@ -14219,6 +14842,14 @@ chat.openapi(completions, async (c) => {
 				!(await consumeProviderRateLimit(usedProvider, false)).rateLimited;
 			const willRetryRequest =
 				willRetrySameProvider || willRetryFetchNonStreaming || willRetrySameKey;
+
+			const attemptLogId = recordFailedAttempt(
+				routingAttempts,
+				usedProvider,
+				0,
+				getErrorType(0),
+				willRetryRequest,
+			);
 
 			const baseLogEntry = createLogEntry(
 				requestId,
@@ -14255,7 +14886,6 @@ chat.openapi(completions, async (c) => {
 				nonStreamingFetchErrorPluginIds,
 				undefined, // No plugin results for error case
 			);
-			const attemptLogId = shortid();
 
 			await insertLogEntry({
 				...baseLogEntry,
@@ -14318,22 +14948,6 @@ chat.openapi(completions, async (c) => {
 			}
 
 			if (willRetrySameProvider && sameProviderRetryContext) {
-				routingAttempts.push(
-					buildRoutingAttempt(
-						usedProvider,
-						usedInternalModel,
-						0,
-						getErrorType(0),
-						false,
-						{
-							region: usedRegion,
-							apiKeyHash: usedApiKeyHash,
-							credentialSource: currentCredentialSource(),
-							...currentProviderKeyIdentity(),
-							logId: attemptLogId,
-						},
-					),
-				);
 				await applyResolvedProviderContext(sameProviderRetryContext);
 				retryAttempt--;
 				continue;
@@ -14341,48 +14955,12 @@ chat.openapi(completions, async (c) => {
 
 			if (willRetrySameKey) {
 				sameKeyRetryCount++;
-				// Re-add abort listener (removed by the per-attempt finally) so
-				// a client disconnect during the retried upstream call still
-				// cancels.
-				c.req.raw.signal.addEventListener("abort", onAbort);
 				await sameKeyRetryDelay(sameKeyRetryCount);
-				routingAttempts.push(
-					buildRoutingAttempt(
-						usedProvider,
-						usedInternalModel,
-						0,
-						getErrorType(0),
-						false,
-						{
-							region: usedRegion,
-							apiKeyHash: usedApiKeyHash,
-							credentialSource: currentCredentialSource(),
-							...currentProviderKeyIdentity(),
-							logId: attemptLogId,
-						},
-					),
-				);
 				retryAttempt--;
 				continue;
 			}
 
 			if (willRetryFetchNonStreaming) {
-				routingAttempts.push(
-					buildRoutingAttempt(
-						usedProvider,
-						usedInternalModel,
-						0,
-						getErrorType(0),
-						false,
-						{
-							region: usedRegion,
-							apiKeyHash: usedApiKeyHash,
-							credentialSource: currentCredentialSource(),
-							...currentProviderKeyIdentity(),
-							logId: attemptLogId,
-						},
-					),
-				);
 				failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 				continue;
 			}
@@ -14470,6 +15048,13 @@ chat.openapi(completions, async (c) => {
 						},
 					);
 
+					recordFailedAttempt(
+						routingAttempts,
+						usedProvider!,
+						res.status,
+						isTimeoutBody ? "upstream_timeout" : "upstream_error",
+						false,
+					);
 					const bodyTimeoutPluginIds = plugins?.map((p) => p.id) ?? [];
 					const baseLogEntry = createLogEntry(
 						requestId,
@@ -14509,6 +15094,7 @@ chat.openapi(completions, async (c) => {
 
 					await insertLogEntry({
 						...baseLogEntry,
+						id: finalLogId,
 						providerKeyId: trackedKeyHealthId ?? null,
 						duration: Date.now() - perAttemptStartTime,
 						timeToFirstToken: null,
@@ -14636,6 +15222,11 @@ chat.openapi(completions, async (c) => {
 					stream,
 					errorResponseText,
 				);
+			sameProviderRetryContext ??=
+				await tryResolveRetryWithoutAnthropicThinking(
+					stream,
+					errorResponseText,
+				);
 
 			// Check if we should retry before logging so we can mark the log as retried
 			const willRetryHttpNonStreaming = shouldRetryRequest({
@@ -14657,7 +15248,7 @@ chat.openapi(completions, async (c) => {
 				!willRetryHttpNonStreaming &&
 				shouldRetrySameKey({
 					usedProvider,
-					providerPinned: isProviderPinned(),
+					providerPinned: sessionStickyEnabled || isProviderPinned(),
 					errorType: finishReason,
 					statusCode: res.status,
 					envVarName,
@@ -14673,6 +15264,16 @@ chat.openapi(completions, async (c) => {
 				!(await consumeProviderRateLimit(usedProvider, false)).rateLimited;
 			const willRetryRequest =
 				willRetrySameProvider || willRetryHttpNonStreaming || willRetrySameKey;
+
+			const attemptLogId = recordFailedAttempt(
+				routingAttempts,
+				usedProvider,
+				res.status,
+				finishReason === "content_filter" || finishReason === "client_error"
+					? finishReason
+					: getErrorType(res.status),
+				willRetryRequest,
+			);
 
 			const baseLogEntry = createLogEntry(
 				requestId,
@@ -14709,7 +15310,6 @@ chat.openapi(completions, async (c) => {
 				providerErrorPluginIds,
 				undefined, // No plugin results for error case
 			);
-			const attemptLogId = shortid();
 
 			const nonStreamContentFilterPromptTokens =
 				finishReason === "content_filter"
@@ -14734,7 +15334,7 @@ chat.openapi(completions, async (c) => {
 							null,
 							0,
 							image_config?.image_size,
-							inputImageCount,
+							inputImageCountFor(usedInternalModel),
 							0,
 							project.organizationId,
 							image_config?.image_quality,
@@ -14837,22 +15437,6 @@ chat.openapi(completions, async (c) => {
 			}
 
 			if (willRetrySameProvider && sameProviderRetryContext) {
-				routingAttempts.push(
-					buildRoutingAttempt(
-						usedProvider,
-						usedInternalModel,
-						res.status,
-						getErrorType(res.status),
-						false,
-						{
-							region: usedRegion,
-							apiKeyHash: usedApiKeyHash,
-							credentialSource: currentCredentialSource(),
-							...currentProviderKeyIdentity(),
-							logId: attemptLogId,
-						},
-					),
-				);
 				await applyResolvedProviderContext(sameProviderRetryContext);
 				retryAttempt--;
 				continue;
@@ -14860,48 +15444,12 @@ chat.openapi(completions, async (c) => {
 
 			if (willRetrySameKey) {
 				sameKeyRetryCount++;
-				// Re-add abort listener (removed by the per-attempt finally) so
-				// a client disconnect during the retried upstream call still
-				// cancels.
-				c.req.raw.signal.addEventListener("abort", onAbort);
 				await sameKeyRetryDelay(sameKeyRetryCount);
-				routingAttempts.push(
-					buildRoutingAttempt(
-						usedProvider,
-						usedInternalModel,
-						res.status,
-						getErrorType(res.status),
-						false,
-						{
-							region: usedRegion,
-							apiKeyHash: usedApiKeyHash,
-							credentialSource: currentCredentialSource(),
-							...currentProviderKeyIdentity(),
-							logId: attemptLogId,
-						},
-					),
-				);
 				retryAttempt--;
 				continue;
 			}
 
 			if (willRetryHttpNonStreaming) {
-				routingAttempts.push(
-					buildRoutingAttempt(
-						usedProvider,
-						usedInternalModel,
-						res.status,
-						getErrorType(res.status),
-						false,
-						{
-							region: usedRegion,
-							apiKeyHash: usedApiKeyHash,
-							credentialSource: currentCredentialSource(),
-							...currentProviderKeyIdentity(),
-							logId: attemptLogId,
-						},
-					),
-				);
 				failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 				continue;
 			}
@@ -15039,26 +15587,7 @@ chat.openapi(completions, async (c) => {
 
 	// Update routingMetadata with all routing attempts for DB logging
 	if (routingMetadata) {
-		// Enrich providerScores with failure info from routing attempts
-		const failedMap = new Map(
-			routingAttempts.filter((a) => !a.succeeded).map((f) => [f.provider, f]),
-		);
-		routingMetadata = {
-			...routingMetadata,
-			routing: routingAttempts,
-			providerScores: routingMetadata.providerScores.map((score) => {
-				const failure = failedMap.get(score.providerId);
-				if (failure) {
-					return {
-						...score,
-						failed: true,
-						status_code: failure.status_code,
-						error_type: failure.error_type,
-					};
-				}
-				return score;
-			}),
-		};
+		routingMetadata = withRoutingAttempts(routingMetadata, routingAttempts);
 	}
 
 	if (!res || !res.ok) {
@@ -15082,6 +15611,10 @@ chat.openapi(completions, async (c) => {
 	}
 
 	let json: any;
+	// Upstream body length, used as the log's response size when the provider
+	// sends no Content-Length; re-serializing a multi-MB image response just to
+	// measure it dominated image request CPU.
+	let upstreamBodyLength = 0;
 	// Keep the client-abort listener attached across the body read. The
 	// per-attempt listener was removed when the fetch settled, so without this a
 	// client disconnect during res.json()/res.text() would neither abort the
@@ -15096,6 +15629,7 @@ chat.openapi(completions, async (c) => {
 			// Stream-only model: upstream returned SSE but client expects JSON.
 			// Read the full stream and assemble a non-streaming response.
 			const text = await readBodyWithClientAbort(res.text());
+			upstreamBodyLength = text.length;
 			const lines = text.split("\n");
 			let content = "";
 			const toolCalls: any[] = [];
@@ -15225,6 +15759,7 @@ chat.openapi(completions, async (c) => {
 
 				await insertLogEntry({
 					...sseLogEntry,
+					id: finalLogId,
 					providerKeyId: trackedKeyHealthId ?? null,
 					duration: Date.now() - startTime,
 					timeToFirstToken: null,
@@ -15327,10 +15862,16 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 			json = collapsed.json;
+			upstreamBodyLength = collapsed.size;
 		} else if (isImageGeneration && usedProvider === "tencent") {
-			json = readTencentImageBody(await readBodyWithClientAbort(res.text()));
+			const text = await readBodyWithClientAbort(res.text());
+			upstreamBodyLength = text.length;
+			json = readTencentImageBody(text);
 		} else {
-			json = await readBodyWithClientAbort(res.json());
+			// res.text() + JSON.parse is what res.json() does, plus the length.
+			const text = await readBodyWithClientAbort(res.text());
+			upstreamBodyLength = text.length;
+			json = JSON.parse(text);
 		}
 		if (json === null || typeof json !== "object" || Array.isArray(json)) {
 			throw new TypeError("Provider response body must be a JSON object");
@@ -15424,27 +15965,7 @@ chat.openapi(completions, async (c) => {
 				}
 			}
 			if (routingMetadata) {
-				const failedMap = new Map(
-					routingAttempts
-						.filter((a) => !a.succeeded)
-						.map((f) => [f.provider, f]),
-				);
-				routingMetadata = {
-					...routingMetadata,
-					routing: routingAttempts,
-					providerScores: routingMetadata.providerScores.map((score) => {
-						const failure = failedMap.get(score.providerId);
-						if (failure) {
-							return {
-								...score,
-								failed: true,
-								status_code: failure.status_code,
-								error_type: failure.error_type,
-							};
-						}
-						return score;
-					}),
-				};
+				routingMetadata = withRoutingAttempts(routingMetadata, routingAttempts);
 			}
 
 			const bodyTimeoutPluginIds = plugins?.map((p) => p.id) ?? [];
@@ -15486,6 +16007,7 @@ chat.openapi(completions, async (c) => {
 
 			await insertLogEntry({
 				...baseLogEntry,
+				id: finalLogId,
 				providerKeyId: trackedKeyHealthId ?? null,
 				duration: Date.now() - startTime,
 				timeToFirstToken: null,
@@ -15600,11 +16122,20 @@ chat.openapi(completions, async (c) => {
 		messages,
 		supportsReasoning,
 		splitTaggedReasoning,
-		!!webSearchTool,
-		!!webSearchTool?.forced,
-		{ cacheThoughtSignatures: !zeroDataRetentionEnabled },
+		// A declared format leaves the count to response evidence below.
+		!!webSearchTool && !usedWebSearchFormat(),
+		!!webSearchTool?.forced && !usedWebSearchFormat(),
+		{
+			cacheThoughtSignatures: !zeroDataRetentionEnabled,
+			// DeepSeek omits server_tool_use when nothing billable ran.
+			serverToolUseAlwaysReported: usedProvider === "deepseek",
+			thinkingProvider: thinkingProvider(),
+			jsonOutputRequested:
+				response_format?.type === "json_object" ||
+				response_format?.type === "json_schema",
+		},
 	);
-	let { content, totalTokens } = parsedResponse;
+	let { content, totalTokens, webSearchCount } = parsedResponse;
 	const {
 		reasoningContent,
 		finishReason,
@@ -15621,10 +16152,27 @@ chat.openapi(completions, async (c) => {
 		cachedAudioInputTokens,
 		toolResults,
 		images,
-		annotations,
+		annotations: parsedAnnotations,
 		searchResults,
-		webSearchCount,
 	} = parsedResponse;
+	const annotations = internalWebSearch?.search.results.length
+		? [
+				...webSearchAnnotations(internalWebSearch.search),
+				...(parsedAnnotations ?? []),
+			]
+		: parsedAnnotations;
+	if (webSearchTool && usedWebSearchFormat()) {
+		const reported = Math.max(
+			webSearchCount ?? 0,
+			reportedWebSearchCount(json),
+		);
+		webSearchCount =
+			reported > 0
+				? reported
+				: promptTokensShowSearchContext(promptTokens, requestBody)
+					? 1
+					: null;
+	}
 
 	const responseHealingEnabled = plugins?.some(
 		(p) => p.id === "response-healing",
@@ -15759,7 +16307,7 @@ chat.openapi(completions, async (c) => {
 		reasoningTokens,
 		convertedImages?.length || 0,
 		alibabaServedImageTier ?? image_config?.image_size,
-		inputImageCount,
+		inputImageCountFor(usedInternalModel),
 		webSearchCount,
 		project.organizationId,
 		image_config?.image_quality,
@@ -15773,6 +16321,7 @@ chat.openapi(completions, async (c) => {
 			explicitCacheUsed,
 			servedServiceTier,
 			customPricing: customPricingMapping,
+			svgAuthorUsage: parsedResponse.svgAuthorUsage,
 		},
 		finishReason === "content_filter",
 	);
@@ -15902,7 +16451,7 @@ chat.openapi(completions, async (c) => {
 		requestId,
 		usedRegion,
 		cacheCreationTokens,
-		imageInputTokens,
+		imageInputTokens ?? costs.imageInputTokens,
 		imageOutputTokens,
 		cacheCreation5mTokens,
 		cacheCreation1hTokens,
@@ -15957,16 +16506,32 @@ chat.openapi(completions, async (c) => {
 		transformedResponse.choices[0].message.message_items =
 			parsedResponse.messageItems;
 	}
-	// Surface Anthropic's server-side tool search blocks so the /v1/messages
-	// layer can hand them back to the client, which replays them on the next
-	// turn — that is what lets Claude reuse an already discovered tool.
+	// Surface Anthropic's server tool blocks so the client can replay them on
+	// the next turn — that is what lets Claude reuse an already discovered tool
+	// or see earlier search results. Chat completions clients get the tool
+	// search pair only; web search results reach them as annotations.
+	const visibleNativeBlocks =
+		apiOrigin === "messages"
+			? parsedResponse.anthropicNativeBlocks
+			: parsedResponse.anthropicNativeBlocks?.filter(isToolSearchBlock);
 	if (
-		parsedResponse.anthropicNativeBlocks &&
-		parsedResponse.anthropicNativeBlocks.length > 0 &&
+		visibleNativeBlocks &&
+		visibleNativeBlocks.length > 0 &&
 		transformedResponse.choices?.[0]?.message
 	) {
 		transformedResponse.choices[0].message.anthropic_native_blocks =
-			parsedResponse.anthropicNativeBlocks;
+			visibleNativeBlocks;
+	}
+	// The Anthropic content array as sent, for turns lowering loses detail of
+	// (server tool blocks, citations). /v1/messages returns it unchanged; chat
+	// completions clients have `content` and `annotations` instead.
+	if (
+		apiOrigin === "messages" &&
+		parsedResponse.anthropicContent &&
+		transformedResponse.choices?.[0]?.message
+	) {
+		transformedResponse.choices[0].message.anthropic_content =
+			parsedResponse.anthropicContent;
 	}
 	// Anthropic's server-side safeguard verdicts (Claude Code auto mode). The
 	// /v1/messages layer hands them back as `safeguard_results`.
@@ -16044,18 +16609,9 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	// Calculate response size if Content-Length was not available
-	// For large responses, use content length estimation to avoid CPU spikes from stringify
+	// Without Content-Length, fall back to the body length read above.
 	if (!responseSize) {
-		const contentLength = content?.length ?? 0;
-		// If content is very large (likely contains base64 images), use estimation
-		// Otherwise stringify is acceptable for smaller responses
-		if (contentLength > 1_000_000) {
-			// Estimate: content + JSON overhead
-			responseSize = contentLength + 500;
-		} else {
-			responseSize = JSON.stringify(json).length;
-		}
+		responseSize = upstreamBodyLength;
 	}
 
 	// For image generation, store the base64 data URLs in content
@@ -16067,6 +16623,12 @@ chat.openapi(completions, async (c) => {
 		base64Images.length > 0
 			? base64Images.map((img) => img.image_url.url).join("\n")
 			: content;
+
+	await pinSuccessfulFallback({
+		failedProviders: failedProviderIds,
+		finishReason,
+		hasError: hasEmptyNonStreamingResponse,
+	});
 
 	await insertLogEntry({
 		...baseLogEntry,
@@ -16219,5 +16781,7 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	return c.json(transformedResponse);
+	return (
+		captureInProcessJson(c, transformedResponse) ?? c.json(transformedResponse)
+	);
 });

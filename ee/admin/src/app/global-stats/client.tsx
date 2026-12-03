@@ -7,6 +7,7 @@ import {
 	Cpu,
 	Download,
 	FileDown,
+	KeyRound,
 	Layers,
 	Server,
 	Wallet,
@@ -89,9 +90,25 @@ import { detectCsvFormat } from "@llmgateway/shared";
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
 
 import type { ChartConfig } from "@/components/ui/chart";
+import type { DateFormat } from "@llmgateway/shared";
 import type { ReactNode } from "react";
 
-type GroupBy = "model" | "family" | "source" | "mode" | "kind";
+function formatBucketLabel(
+	value: unknown,
+	timeZone: string,
+	preset: DateFormat,
+): string {
+	if (typeof value !== "string" || !value) {
+		return "";
+	}
+	const date = new Date(value.length === 10 ? `${value}T00:00:00Z` : value);
+	if (Number.isNaN(date.getTime())) {
+		return value;
+	}
+	return formatDateTime(date, timeZone, preset);
+}
+
+type GroupBy = "model" | "family" | "source" | "mode" | "kind" | "providerKey";
 type ModelView = "mapping" | "canonical" | "provider";
 
 interface CompositionItem {
@@ -108,6 +125,7 @@ const GROUP_OPTIONS: { value: GroupBy; label: string; icon: typeof Cpu }[] = [
 	{ value: "source", label: "By x-source", icon: Layers },
 	{ value: "mode", label: "By mode", icon: Wallet },
 	{ value: "kind", label: "By org kind", icon: Building2 },
+	{ value: "providerKey", label: "By provider key", icon: KeyRound },
 ];
 
 const MODEL_VIEW_OPTIONS: {
@@ -162,7 +180,14 @@ const timeseriesChartConfig = {
 
 type TimeseriesMetric = keyof typeof timeseriesChartConfig;
 
-const VALID_GROUPS: GroupBy[] = ["model", "family", "source", "mode", "kind"];
+const VALID_GROUPS: GroupBy[] = [
+	"model",
+	"family",
+	"source",
+	"mode",
+	"kind",
+	"providerKey",
+];
 const VALID_METRICS: TimeseriesMetric[] = [
 	"requestCount",
 	"cost",
@@ -296,6 +321,51 @@ function metricFormatter(metric: TimeseriesMetric) {
 	}
 }
 
+interface BreakdownOption {
+	value: string;
+	groupBy: GroupBy;
+	modelView?: ModelView;
+	label: string;
+	icon: typeof Cpu;
+}
+
+// One control for the dimension: the three model views first, then the
+// non-model groupings. Model views keep writing groupBy=model&modelView=… so
+// existing links stay valid.
+const BREAKDOWN_OPTIONS: BreakdownOption[] = [
+	{
+		value: "model:mapping",
+		groupBy: "model",
+		modelView: "mapping",
+		label: "Mappings",
+		icon: Layers,
+	},
+	{
+		value: "model:canonical",
+		groupBy: "model",
+		modelView: "canonical",
+		label: "Canonical",
+		icon: Cpu,
+	},
+	{
+		value: "model:provider",
+		groupBy: "model",
+		modelView: "provider",
+		label: "Providers",
+		icon: Server,
+	},
+	{ value: "family", groupBy: "family", label: "Family", icon: Boxes },
+	{ value: "source", groupBy: "source", label: "x-source", icon: Layers },
+	{ value: "mode", groupBy: "mode", label: "Mode", icon: Wallet },
+	{ value: "kind", groupBy: "kind", label: "Org kind", icon: Building2 },
+	{
+		value: "providerKey",
+		groupBy: "providerKey",
+		label: "Provider key",
+		icon: KeyRound,
+	},
+];
+
 function compactMetricFormatter(metric: TimeseriesMetric) {
 	switch (metric) {
 		case "cost":
@@ -349,13 +419,19 @@ export function GlobalStatsClient({
 	const [chartType, setChartType] = useState<ChartType>("bar");
 	const TimeseriesChart = chartType === "bar" ? BarChart : LineChart;
 
-	const updateParam = useCallback(
-		(key: string, value: string) => {
+	const updateParams = useCallback(
+		(entries: Record<string, string>) => {
 			const params = new URLSearchParams(searchParams.toString());
-			params.set(key, value);
+			for (const [key, value] of Object.entries(entries)) {
+				params.set(key, value);
+			}
 			router.replace(`${pathname}?${params.toString()}`, { scroll: false });
 		},
 		[router, pathname, searchParams],
+	);
+	const updateParam = useCallback(
+		(key: string, value: string) => updateParams({ [key]: value }),
+		[updateParams],
 	);
 
 	const [breakdownPage, setBreakdownPage] = useState(1);
@@ -370,24 +446,23 @@ export function GlobalStatsClient({
 		setBreakdownPage(1);
 	}
 
-	const setGroupBy = useCallback(
-		(value: GroupBy) => {
+	// The selected entry of the single breakdown control; model views are
+	// groupBy=model plus a modelView, every other grouping is its own value.
+	const breakdownValue = groupBy === "model" ? `model:${modelView}` : groupBy;
+	const setBreakdown = useCallback(
+		(option: BreakdownOption) => {
 			setBreakdownPage(1);
-			updateParam("groupBy", value);
+			updateParams({
+				groupBy: option.groupBy,
+				...(option.modelView ? { modelView: option.modelView } : {}),
+			});
 		},
-		[updateParam],
+		[updateParams],
 	);
 	const setChartMetric = useCallback(
 		(value: TimeseriesMetric) => {
 			setBreakdownPage(1);
 			updateParam("metric", value);
-		},
-		[updateParam],
-	);
-	const setModelView = useCallback(
-		(value: ModelView) => {
-			setBreakdownPage(1);
-			updateParam("modelView", value);
 		},
 		[updateParam],
 	);
@@ -464,13 +539,33 @@ export function GlobalStatsClient({
 		() => familySummary?.timeseries ?? data?.timeseries ?? [],
 		[familySummary?.timeseries, data?.timeseries],
 	);
+	// The API keys the provider-key grouping by credential id; name each key
+	// the way the provider-key filter does.
+	const relabel = useCallback(
+		<T extends { key: string; label: string }>(rows: T[]): T[] => {
+			if (groupBy !== "providerKey") {
+				return rows;
+			}
+			const keys = new Map(
+				(providerKeysData?.providerKeys ?? []).map((key) => [key.id, key]),
+			);
+			return rows.map((row) => {
+				const key = keys.get(row.key);
+				return key ? { ...row, label: providerKeyLabel(key) } : row;
+			});
+		},
+		[groupBy, providerKeysData?.providerKeys],
+	);
 	const timeseriesBreakdown = useMemo(
-		() => familySummary?.timeseriesBreakdown ?? data?.timeseriesBreakdown ?? [],
-		[familySummary?.timeseriesBreakdown, data?.timeseriesBreakdown],
+		() =>
+			relabel(
+				familySummary?.timeseriesBreakdown ?? data?.timeseriesBreakdown ?? [],
+			),
+		[relabel, familySummary?.timeseriesBreakdown, data?.timeseriesBreakdown],
 	);
 	const breakdown = useMemo(
-		() => familySummary?.breakdown ?? data?.breakdown ?? [],
-		[familySummary?.breakdown, data?.breakdown],
+		() => relabel(familySummary?.breakdown ?? data?.breakdown ?? []),
+		[relabel, familySummary?.breakdown, data?.breakdown],
 	);
 
 	const composition = data?.composition;
@@ -603,7 +698,9 @@ export function GlobalStatsClient({
 					? "billing modes"
 					: groupBy === "kind"
 						? "org kinds"
-						: "sources";
+						: groupBy === "providerKey"
+							? "provider keys"
+							: "sources";
 	const breakdownNounSingular =
 		groupBy === "model"
 			? modelView === "provider"
@@ -615,7 +712,9 @@ export function GlobalStatsClient({
 					? "Billing mode"
 					: groupBy === "kind"
 						? "Org kind"
-						: "Source";
+						: groupBy === "providerKey"
+							? "Provider key"
+							: "Source";
 
 	const scopeNotes = [
 		usageModeDescription(usageMode),
@@ -626,7 +725,9 @@ export function GlobalStatsClient({
 			: null,
 		byKey
 			? `Only requests served by provider ${providerKeyIds.length > 1 ? "keys" : "key"} ${providerKeyNames}${providerKeyIds.length > 1 ? ", summed" : ""}; traffic served by env-var credentials is never attributed to a key.`
-			: null,
+			: groupBy === "providerKey"
+				? "Traffic served by env-var credentials carries no key and is shown as one row."
+				: null,
 	].filter(Boolean);
 	const scopeParts = [
 		orgKind === "all" ? null : orgKindLabel(orgKind),
@@ -805,8 +906,9 @@ export function GlobalStatsClient({
 						</h1>
 						<p className="mt-1 text-sm text-muted-foreground">
 							Cross-organization usage aggregated by{" "}
-							{hourly ? "hour" : "UTC day"}, grouped by model, model family,
-							x-source header, billing mode or organization kind.
+							{hourly ? "hour" : "UTC day"}, grouped by mapping, canonical
+							model, provider, model family, x-source header, billing mode,
+							organization kind or provider key.
 							{scopeNotes.length > 0 ? ` ${scopeNotes.join(" ")}` : ""}
 						</p>
 						<p className="mt-1 text-xs text-muted-foreground">
@@ -852,41 +954,56 @@ export function GlobalStatsClient({
 						<ToolbarGroup label="Model family">
 							<ModelFamilySelector />
 						</ToolbarGroup>
-						<ToolbarGroup label="Break down by">
-							<div
-								className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-md border border-border/60 bg-background p-1"
-								role="group"
-								aria-label="Break down by"
-							>
-								{GROUP_OPTIONS.map((opt) => {
+						<ToolbarGroup label="Breakdown by">
+							<div className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-md border border-border/60 bg-background p-1">
+								{BREAKDOWN_OPTIONS.map((opt) => {
 									const Icon = opt.icon;
 									const unavailable =
-										(opt.value === "source" && sourceUnavailable) ||
+										(opt.groupBy === "source" && sourceUnavailable) ||
 										(nonModelUnavailable &&
-											opt.value !== "model" &&
-											opt.value !== "family");
+											opt.groupBy !== "model" &&
+											opt.groupBy !== "family");
+									const selected = breakdownValue === opt.value;
 									return (
 										<Button
 											key={opt.value}
-											variant={groupBy === opt.value ? "default" : "ghost"}
+											variant={selected ? "default" : "ghost"}
 											size="sm"
 											className="h-7 gap-1.5 px-3 text-xs"
-											aria-pressed={groupBy === opt.value}
+											aria-pressed={selected}
 											disabled={unavailable}
 											title={
 												!unavailable
 													? undefined
-													: opt.value === "source" && sourceUnavailable
+													: opt.groupBy === "source" && sourceUnavailable
 														? "x-source is not tracked per provider or provider key"
 														: "Not derivable from a model while a family filter is active"
 											}
-											onClick={() => setGroupBy(opt.value)}
+											onClick={() => setBreakdown(opt)}
 										>
 											<Icon className="h-3.5 w-3.5" aria-hidden />
 											{opt.label}
 										</Button>
 									);
 								})}
+							</div>
+						</ToolbarGroup>
+						<ToolbarGroup label="Measure">
+							<div className="flex w-fit items-center gap-1 rounded-md border border-border/60 bg-background p-1">
+								{(Object.keys(timeseriesChartConfig) as TimeseriesMetric[]).map(
+									(m) => (
+										<Button
+											key={m}
+											variant={chartMetric === m ? "default" : "ghost"}
+											size="sm"
+											className="h-7 px-3 text-xs"
+											aria-pressed={chartMetric === m}
+											onClick={() => setChartMetric(m)}
+										>
+											{timeseriesChartConfig[m].label as string}
+										</Button>
+									),
+								)}
 							</div>
 						</ToolbarGroup>
 						<ToolbarGroup label="Display time zone" className="ml-auto">
@@ -965,6 +1082,8 @@ export function GlobalStatsClient({
 							<Wallet className="h-4 w-4" />
 						) : groupBy === "kind" ? (
 							<Building2 className="h-4 w-4" />
+						) : groupBy === "providerKey" ? (
+							<KeyRound className="h-4 w-4" />
 						) : (
 							<Layers className="h-4 w-4" />
 						)
@@ -986,15 +1105,7 @@ export function GlobalStatsClient({
 									: "request count"}{" "}
 							per {hourly ? "hour" : "UTC day"}
 							{showTimeseriesBreakdown
-								? ` broken down by ${
-										groupBy === "model"
-											? modelView === "provider"
-												? "provider"
-												: modelView === "canonical"
-													? "canonical model"
-													: "mapping"
-											: breakdownNounSingular.toLowerCase()
-									}`
+								? ` broken down by ${exportDimension}`
 								: ` across all ${breakdownNoun}`}
 							.{scopeParts.length > 0 ? ` ${scopeLabel} traffic only.` : ""}
 							{familySummary?.timeseriesPartial
@@ -1019,61 +1130,13 @@ export function GlobalStatsClient({
 									<Wallet className="h-3.5 w-3.5" aria-hidden />
 								) : groupBy === "kind" ? (
 									<Building2 className="h-3.5 w-3.5" aria-hidden />
+								) : groupBy === "providerKey" ? (
+									<KeyRound className="h-3.5 w-3.5" aria-hidden />
 								) : (
 									<Layers className="h-3.5 w-3.5" aria-hidden />
 								)}
 								Breakdown
 							</Button>
-						</ToolbarGroup>
-						{showTimeseriesBreakdown && groupBy === "model" ? (
-							<ToolbarGroup label="Model view">
-								<div
-									className="flex items-center gap-1 rounded-md border border-border/60 bg-background p-0.5"
-									role="group"
-									aria-label="Model view"
-								>
-									{MODEL_VIEW_OPTIONS.map((opt) => {
-										const Icon = opt.icon;
-										return (
-											<Button
-												key={opt.value}
-												variant={
-													modelView === opt.value ? "secondary" : "ghost"
-												}
-												size="sm"
-												className="h-7 gap-1.5 px-3 text-xs shadow-none"
-												aria-pressed={modelView === opt.value}
-												onClick={() => setModelView(opt.value)}
-											>
-												<Icon className="h-3.5 w-3.5" aria-hidden />
-												{opt.label}
-											</Button>
-										);
-									})}
-								</div>
-							</ToolbarGroup>
-						) : null}
-						<ToolbarGroup label="Measure">
-							<div
-								className="flex items-center gap-1 rounded-md border border-border/60 bg-background p-0.5"
-								role="group"
-								aria-label="Measure"
-							>
-								{(Object.keys(timeseriesChartConfig) as TimeseriesMetric[]).map(
-									(m) => (
-										<Button
-											key={m}
-											variant={chartMetric === m ? "secondary" : "ghost"}
-											size="sm"
-											className="h-7 px-3 text-xs shadow-none"
-											aria-pressed={chartMetric === m}
-											onClick={() => setChartMetric(m)}
-										>
-											{timeseriesChartConfig[m].label as string}
-										</Button>
-									),
-								)}
-							</div>
 						</ToolbarGroup>
 						<ToolbarGroup label="Chart">
 							<ChartTypeToggle value={chartType} onValueChange={setChartType} />
@@ -1121,22 +1184,13 @@ export function GlobalStatsClient({
 										axisLine={false}
 										tickMargin={8}
 										minTickGap={32}
-										tickFormatter={(value) => {
-											if (typeof value !== "string" || !value) {
-												return "";
-											}
-											const date = new Date(
-												value.length === 10 ? `${value}T00:00:00Z` : value,
-											);
-											if (Number.isNaN(date.getTime())) {
-												return value;
-											}
-											return formatDateTime(
-												date,
+										tickFormatter={(value) =>
+											formatBucketLabel(
+												value,
 												timeZone,
 												hourly ? "hourMinute" : "monthDayHourMinute",
-											);
-										}}
+											)
+										}
 									/>
 									<YAxis
 										tickLine={false}
@@ -1148,22 +1202,13 @@ export function GlobalStatsClient({
 										content={
 											<ChartTooltipContent
 												className="w-[220px]"
-												labelFormatter={(value) => {
-													if (typeof value !== "string" || !value) {
-														return "";
-													}
-													const date = new Date(
-														value.length === 10 ? `${value}T00:00:00Z` : value,
-													);
-													if (Number.isNaN(date.getTime())) {
-														return value;
-													}
-													return formatDateTime(
-														date,
+												labelFormatter={(value) =>
+													formatBucketLabel(
+														value,
 														timeZone,
 														"monthDayYearHourMinuteZone",
-													);
-												}}
+													)
+												}
 												formatter={(value, name, item) =>
 													showTimeseriesBreakdown ? (
 														<div className="flex w-full items-center gap-2">
@@ -1279,56 +1324,6 @@ export function GlobalStatsClient({
 						</CardDescription>
 					</div>
 					<div className="flex flex-wrap items-end gap-3 border-t border-border/60 bg-muted/20 px-4 py-3 sm:px-6">
-						{groupBy === "model" ? (
-							<ToolbarGroup label="Model view">
-								<div
-									className="flex items-center gap-1 rounded-md border border-border/60 bg-background p-0.5"
-									role="group"
-									aria-label="Model view"
-								>
-									{MODEL_VIEW_OPTIONS.map((opt) => {
-										const Icon = opt.icon;
-										return (
-											<Button
-												key={opt.value}
-												variant={
-													modelView === opt.value ? "secondary" : "ghost"
-												}
-												size="sm"
-												className="h-7 gap-1.5 px-3 text-xs shadow-none"
-												aria-pressed={modelView === opt.value}
-												onClick={() => setModelView(opt.value)}
-											>
-												<Icon className="h-3.5 w-3.5" aria-hidden />
-												{opt.label}
-											</Button>
-										);
-									})}
-								</div>
-							</ToolbarGroup>
-						) : null}
-						<ToolbarGroup label="Measure">
-							<div
-								className="flex items-center gap-1 rounded-md border border-border/60 bg-background p-0.5"
-								role="group"
-								aria-label="Measure"
-							>
-								{(Object.keys(timeseriesChartConfig) as TimeseriesMetric[]).map(
-									(m) => (
-										<Button
-											key={m}
-											variant={chartMetric === m ? "secondary" : "ghost"}
-											size="sm"
-											className="h-7 px-3 text-xs shadow-none"
-											aria-pressed={chartMetric === m}
-											onClick={() => setChartMetric(m)}
-										>
-											{timeseriesChartConfig[m].label as string}
-										</Button>
-									),
-								)}
-							</div>
-						</ToolbarGroup>
 						<ToolbarGroup label="Export" className="ml-auto">
 							<Button
 								variant="outline"

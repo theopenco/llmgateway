@@ -1,4 +1,5 @@
 import {
+	Activity,
 	ExternalLink,
 	Play,
 	ShieldCheck,
@@ -9,20 +10,25 @@ import {
 	Clock,
 	Fingerprint,
 } from "lucide-react";
+import Link from "next/link";
 
 import { AuthLink } from "@/components/shared/auth-link";
 import { Button } from "@/lib/components/button";
 import { getConfig } from "@/lib/config-server";
 import Logo from "@/lib/icons/Logo";
+import { listedProviders } from "@/lib/providers-catalog";
 import { cn } from "@/lib/utils";
 
 import {
+	applyDeclaredCompliance,
 	providers as providerDefinitions,
 	type ProviderId,
 } from "@llmgateway/models";
+import { CarrierMark } from "@llmgateway/shared/carrier-mark";
 import {
-	CarrierMark,
+	AirworthyStamp,
 	providerLogoUrls,
+	type ApiAirsideCertification,
 	type ApiAirsideProfile,
 } from "@llmgateway/shared/components";
 
@@ -38,8 +44,19 @@ interface HeroProps {
 		website?: string | null;
 	};
 	/** The live Airside claim's saved profile. Its links replace the
-	 *  catalogue's; a null dataPolicy keeps the reviewed catalogue policy. */
+	 *  catalogue's; a null dataPolicy keeps the reviewed catalogue policy,
+	 *  with any declared certifications layered on top. */
 	airsideProfile?: ApiAirsideProfile | null;
+	/** A valid Airworthy certificate: the stamp and its verified-claims note. */
+	certification?: ApiAirsideCertification | null;
+}
+
+function formatCertificateDate(iso: string) {
+	return new Date(iso).toLocaleDateString("en-US", {
+		month: "short",
+		year: "numeric",
+		timeZone: "UTC",
+	});
 }
 
 function DataPolicyBadge({
@@ -83,8 +100,10 @@ export function Hero({
 	uploadedLogo,
 	dynamicProvider,
 	airsideProfile,
+	certification,
 }: HeroProps) {
 	const config = getConfig();
+	const airworthyUrl = `${config.airsideUrl}/airworthy`;
 	const staticProvider = providerDefinitions.find((p) => p.id === providerId);
 	const baseProvider = staticProvider ?? {
 		id: providerId,
@@ -120,7 +139,10 @@ export function Hero({
 										? null
 										: declaredPolicy.soc2,
 						}
-					: baseProvider.dataPolicy,
+					: applyDeclaredCompliance(
+							baseProvider.dataPolicy,
+							airsideProfile.compliance,
+						),
 			}
 		: baseProvider;
 	const referenceLinks = [
@@ -134,6 +156,9 @@ export function Hero({
 			? { label: "Privacy Policy", href: provider.privacyPolicyUrl }
 			: null,
 	].filter((link): link is { label: string; href: string } => link !== null);
+	const hasStatusPage = listedProviders.some(
+		(listed) => listed.id === providerId,
+	);
 
 	const getProviderIcon = (providerId: ProviderId) => {
 		if (uploadedLogo) {
@@ -315,13 +340,50 @@ export function Hero({
 									))}
 								</div>
 							)}
+						{certification ? (
+							<a
+								href={airworthyUrl}
+								className="group mt-3 flex items-center gap-3 border-t pt-3 text-sm"
+								data-testid="airworthy-certification"
+							>
+								<AirworthyStamp
+									texture={false}
+									className="h-10 w-10 shrink-0 text-amber-600 dark:text-amber-400"
+									aria-hidden="true"
+								/>
+								<span className="text-muted-foreground">
+									<span className="font-medium text-foreground">
+										Airworthy certified.
+									</span>{" "}
+									LLM Gateway verified these claims against evidence.
+									Certificate{" "}
+									<span className="font-mono text-xs text-foreground">
+										{certification.certificateNumber}
+									</span>
+									, valid until {formatCertificateDate(certification.expiresAt)}
+									.{" "}
+									<span className="whitespace-nowrap text-foreground underline-offset-4 group-hover:underline">
+										What this means
+									</span>
+								</span>
+							</a>
+						) : null}
 					</div>
 
-					{referenceLinks.length > 0 && (
-						<div className="mt-4 flex items-center gap-x-4 text-sm text-muted-foreground">
+					{(referenceLinks.length > 0 || hasStatusPage) && (
+						<div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground">
+							{hasStatusPage ? (
+								<Link
+									href={`/status/${providerId}`}
+									className="inline-flex items-center gap-1 hover:text-foreground transition-colors"
+								>
+									<Activity className="h-3 w-3" />
+									Live status
+								</Link>
+							) : null}
 							{referenceLinks.map((link, index) => (
 								<div key={link.href} className="flex items-center gap-x-4">
-									{index > 0 && (
+									{(index > 0 || hasStatusPage) && (
 										<span className="text-muted-foreground/50">|</span>
 									)}
 									<a
@@ -357,6 +419,18 @@ export function Hero({
 					>
 						{getProviderIcon(providerId)}
 					</div>
+					{certification ? (
+						<a
+							href={airworthyUrl}
+							title={`Airworthy certified · ${certification.certificateNumber}`}
+							className="absolute -bottom-20 right-4 block h-36 w-36 -rotate-12 text-amber-600 opacity-90 transition-transform duration-300 hover:-rotate-6 hover:scale-105 sm:right-12 lg:-bottom-6 lg:right-24 lg:h-40 lg:w-40 dark:text-amber-400"
+						>
+							<AirworthyStamp
+								certificateNumber={certification.certificateNumber}
+								className="h-full w-full"
+							/>
+						</a>
+					) : null}
 				</div>
 			</div>
 		</div>

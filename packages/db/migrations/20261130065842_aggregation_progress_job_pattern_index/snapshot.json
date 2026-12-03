@@ -1,0 +1,60 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "91b93c2c-d39c-4db0-a8f4-be0394174611",
+  "prevIds": [
+    "2f4a7042-9b24-48a8-8668-0357e2310710"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "aggregation_progress",
+        "aggregation_progress_job_pattern_index"
+      ],
+      "writes": [
+        "s|idx|public.aggregation_progress_job_pattern_index",
+        "n|idx|public.aggregation_progress_job_pattern_index",
+        "e|idx|public.aggregation_progress_job_pattern_index",
+        "n|rel|public.aggregation_progress_job_pattern_index"
+      ],
+      "reads": [
+        "n|tbl|public.aggregation_progress",
+        "n|sch|public",
+        "n|col|public.aggregation_progress.job"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "aggregation_progress",
+        "name": "aggregation_progress_job_pattern_index",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "job",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": {
+              "name": "text_pattern_ops",
+              "default": false
+            }
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    }
+  ]
+}

@@ -57,10 +57,29 @@ describe("/v1/key", () => {
 		expect(res.status).toBe(401);
 	});
 
-	test("403 for non-user key types", async () => {
+	test("401 for platform_publishable keys, which never authenticate", async () => {
 		await insertApiKey({ keyType: "platform_publishable" });
 		const res = await getKey("real-token");
-		expect(res.status).toBe(403);
+		expect(res.status).toBe(401);
+	});
+
+	test.each([
+		[
+			"/v1/chat/completions",
+			{ model: "gpt-4o-mini", messages: [{ role: "user", content: "hi" }] },
+		],
+		["/v1/embeddings", { model: "text-embedding-3-small", input: "hi" }],
+	])("401 for platform_publishable keys on %s", async (path, body) => {
+		await insertApiKey({ keyType: "platform_publishable" });
+		const res = await app.request(path, {
+			method: "POST",
+			headers: {
+				Authorization: "Bearer real-token",
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify(body),
+		});
+		expect(res.status).toBe(401);
 	});
 
 	test("401 for platform_secret keys, which the gateway treats as nonexistent", async () => {
@@ -116,6 +135,16 @@ describe("/v1/key", () => {
 		);
 	});
 
+	test("derives the daily limit from the stored cycle allowance", async () => {
+		await insertApiKey();
+		await harness.setDevPlan({ devPlan: "max", creditsLimit: "568.52" });
+
+		const res = await getKey("real-token");
+		expect(res.status).toBe(200);
+		const { data } = await res.json();
+		expect(data.devPlanDailyLimit).toBe("56.85");
+	});
+
 	test("reports zero daily usage once the pacing window has rolled over", async () => {
 		await insertApiKey();
 		await harness.setDevPlan({
@@ -153,7 +182,7 @@ describe("/v1/key", () => {
 		expect(data.devPlanCreditsLimit).toBe("237");
 		expect(data.devPlanCreditsRemaining).toBe("212.00");
 		expect(data.devPlanPremiumWeeklyLimit).toBe(
-			getDevPlanPremiumWeeklyLimit("pro").toFixed(2),
+			getDevPlanPremiumWeeklyLimit("pro", "237").toFixed(2),
 		);
 		expect(data.devPlanPremiumCreditsUsed).toBe("5.00");
 		expect(data.devPlanPremiumWeekResetsAt).toBe(

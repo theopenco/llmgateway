@@ -10,12 +10,16 @@ import { useState } from "react";
 import { toast } from "sonner";
 
 import { usePlans } from "@/app/dashboard/plans";
-import { useDevPlanStatus } from "@/app/dashboard/useDevPlanStatus";
+import { CHANGE_PLAN_SECTION_ID } from "@/app/dashboard/types";
+import {
+	invalidateDevPlanStatus,
+	useDevPlanStatus,
+} from "@/app/dashboard/useDevPlanStatus";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
-import { useStripe } from "@/lib/stripe";
+import { loadStripeInstance } from "@/lib/stripe";
 import { cn } from "@/lib/utils";
 
 import {
@@ -33,6 +37,12 @@ import type { paths } from "@/lib/api/v1";
 type PaymentMethod =
 	paths["/dev-plans/payment-method"]["get"]["responses"]["200"]["content"]["application/json"];
 
+function errorMessage(error: unknown): string | undefined {
+	return error && typeof error === "object" && "message" in error
+		? String((error as { message: unknown }).message)
+		: undefined;
+}
+
 const ActivePlanChangeTier = dynamic(
 	() => import("@/app/dashboard/components/ActivePlanChangeTier"),
 );
@@ -40,6 +50,12 @@ const ActivePlanChangeTier = dynamic(
 const CancelPlanDialog = dynamic(
 	() => import("@/app/dashboard/components/CancelPlanDialog"),
 );
+
+// The dialog only mounts on first open; preloading on hover/focus hides the
+// chunk download behind the user's intent.
+function preloadCancelPlanDialog() {
+	void import("@/app/dashboard/components/CancelPlanDialog");
+}
 
 const DevPassPaymentMethod = dynamic(
 	() => import("@/app/dashboard/components/DevPassPaymentMethod"),
@@ -94,7 +110,6 @@ export default function BillingClient({
 	const plans = usePlans();
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const { stripe } = useStripe();
 	const { timeZone: displayTimeZone } = useDisplayTimeZone();
 
 	const { data: devPlanStatus } = useDevPlanStatus(initialDevPlanStatus);
@@ -114,13 +129,7 @@ export default function BillingClient({
 			},
 		});
 
-	const invalidateStatus = () =>
-		queryClient.invalidateQueries({
-			predicate: (query) => {
-				const key = query.queryKey;
-				return Array.isArray(key) && key[1] === "/dev-plans/status";
-			},
-		});
+	const invalidateStatus = () => invalidateDevPlanStatus(queryClient);
 
 	const cancelMutation = api.useMutation("post", "/dev-plans/cancel");
 	const resumeMutation = api.useMutation("post", "/dev-plans/resume");
@@ -132,6 +141,9 @@ export default function BillingClient({
 
 	const [subscribingTier, setSubscribingTier] = useState<PlanTier | null>(null);
 	const [cancelOpen, setCancelOpen] = useState(false);
+	// Mounted on first open so the dialog's chunk isn't fetched on every
+	// billing view; stays mounted afterwards to keep the close animation.
+	const [cancelMounted, setCancelMounted] = useState(false);
 	const [isCancelling, setIsCancelling] = useState(false);
 	const [isResuming, setIsResuming] = useState(false);
 	const [isCancellingDowngrade, setIsCancellingDowngrade] = useState(false);
@@ -177,6 +189,9 @@ export default function BillingClient({
 		// monthly/annual cadence by reading it from the org's stored devPlanCycle
 		// and looks up the matching annual or monthly Stripe price ID.
 		setSubscribingTier(newTier);
+		// Start loading Stripe.js now so it races the change-tier request and is
+		// ready if the bank requires a 3DS challenge.
+		const stripePromise = loadStripeInstance(config.stripePublishableKey);
 		try {
 			const result = await changeTierMutation.mutateAsync({
 				body: { newTier, expectedAmountDueCents, timing },
@@ -186,6 +201,7 @@ export default function BillingClient({
 				// server left the change as a Stripe pending update; confirming the
 				// payment intent here completes it (the webhook then applies the
 				// tier), while abandoning the challenge leaves the plan unchanged.
+				const stripe = await stripePromise;
 				if (!stripe) {
 					throw new Error("Stripe is not ready. Please refresh and try again.");
 				}
@@ -219,12 +235,8 @@ export default function BillingClient({
 					: "Plan updated",
 			);
 		} catch (error) {
-			const message =
-				error && typeof error === "object" && "message" in error
-					? String((error as { message: unknown }).message)
-					: undefined;
 			toast.error("Failed to change plan", {
-				description: message,
+				description: errorMessage(error),
 			});
 		} finally {
 			setSubscribingTier(null);
@@ -238,12 +250,8 @@ export default function BillingClient({
 			await invalidateStatus();
 			toast.success("Scheduled plan change cancelled");
 		} catch (error) {
-			const message =
-				error && typeof error === "object" && "message" in error
-					? String((error as { message: unknown }).message)
-					: undefined;
 			toast.error("Failed to cancel plan change", {
-				description: message,
+				description: errorMessage(error),
 			});
 		} finally {
 			setIsCancellingDowngrade(false);
@@ -265,16 +273,27 @@ export default function BillingClient({
 				{ description: "You keep your current allowance until then." },
 			);
 		} catch (error) {
-			const message =
-				error && typeof error === "object" && "message" in error
-					? String((error as { message: unknown }).message)
-					: undefined;
 			toast.error("Failed to change plan", {
-				description: message,
+				description: errorMessage(error),
 			});
 		} finally {
 			setSubscribingTier(null);
 		}
+	};
+
+	// The cancel dialog's upgrade offer: the plan picker below already previews
+	// and confirms the charge, so the offer hands over to it and lands on the
+	// offered plan's own button.
+	const handleReviewUpgrade = (tier: PlanTier): void => {
+		const picker = document.getElementById(CHANGE_PLAN_SECTION_ID);
+		if (!picker) {
+			return;
+		}
+		picker.scrollIntoView({ behavior: "smooth", block: "start" });
+		const action = picker.querySelector<HTMLButtonElement>(
+			`[data-plan-tier="${tier}"] button:not(:disabled)`,
+		);
+		(action ?? picker).focus({ preventScroll: true });
 	};
 
 	const handleCancel = async (
@@ -507,7 +526,12 @@ export default function BillingClient({
 								size="sm"
 								disabled={isCancelling}
 								className="text-muted-foreground"
-								onClick={() => setCancelOpen(true)}
+								onMouseEnter={preloadCancelPlanDialog}
+								onFocus={preloadCancelPlanDialog}
+								onClick={() => {
+									setCancelMounted(true);
+									setCancelOpen(true);
+								}}
 								data-testid="cancel-plan-open"
 							>
 								{isCancelling && (
@@ -515,24 +539,31 @@ export default function BillingClient({
 								)}
 								Cancel subscription
 							</Button>
-							<CancelPlanDialog
-								open={cancelOpen}
-								onOpenChange={setCancelOpen}
-								tier={activeTier}
-								creditsUsed={parseFloat(
-									devPlanStatus.devPlanCreditsUsed ?? "0",
-								)}
-								creditsLimit={parseFloat(
-									devPlanStatus.devPlanCreditsLimit ?? "0",
-								)}
-								renewWhen={renewWhen}
-								pendingTier={pendingTier}
-								organizationId={devPlanStatus.organizationId ?? null}
-								isCancelling={isCancelling}
-								isDowngrading={subscribingTier !== null}
-								onCancel={handleCancel}
-								onDowngrade={handleDowngrade}
-							/>
+							{cancelMounted && (
+								<CancelPlanDialog
+									open={cancelOpen}
+									onOpenChange={setCancelOpen}
+									tier={activeTier}
+									creditsUsed={parseFloat(
+										devPlanStatus.devPlanCreditsUsed ?? "0",
+									)}
+									creditsLimit={parseFloat(
+										devPlanStatus.devPlanCreditsLimit ?? "0",
+									)}
+									renewWhen={renewWhen}
+									pendingTier={pendingTier}
+									renewalRollover={parseFloat(
+										devPlanStatus.devPlanRenewalRollover ?? "0",
+									)}
+									paygEnabled={devPlanStatus.devPlanPaygEnabled ?? false}
+									organizationId={devPlanStatus.organizationId ?? null}
+									isCancelling={isCancelling}
+									isDowngrading={subscribingTier !== null}
+									onCancel={handleCancel}
+									onDowngrade={handleDowngrade}
+									onUpgrade={handleReviewUpgrade}
+								/>
+							)}
 						</>
 					)}
 				</div>

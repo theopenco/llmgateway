@@ -1,3 +1,5 @@
+import { THINKING_BINDING_BETA } from "@llmgateway/actions";
+
 import type {
 	AnthropicRequestBody,
 	ProviderRequestBody,
@@ -30,26 +32,62 @@ export function anthropicRequestNeedsEffortBeta(
 }
 
 /**
- * Betas the Anthropic API needs for tool-level fields the body carries:
- * `strict` rides on structured outputs, `allowed_callers` on programmatic tool
- * calling. Both are ignored, or rejected, without their header.
+ * Betas the Anthropic API needs for tools the body carries: `strict` rides on
+ * structured outputs, `allowed_callers` on programmatic tool calling, and the
+ * first web fetch tool version on its own beta, which Microsoft Foundry takes
+ * too. All are ignored, or rejected, without their header.
  */
 export function anthropicToolBetas(
 	usedProvider: string,
 	requestBody: ProviderRequestBody | FormData,
 ): string[] {
-	if (usedProvider !== "anthropic" || requestBody instanceof FormData) {
+	if (
+		(usedProvider !== "anthropic" && usedProvider !== "azure-anthropic") ||
+		requestBody instanceof FormData
+	) {
 		return [];
 	}
 	const tools = (requestBody as AnthropicRequestBody).tools ?? [];
 	const betas: string[] = [];
-	if (tools.some((tool) => tool.strict === true)) {
+	if (
+		usedProvider === "anthropic" &&
+		tools.some((tool) => tool.strict === true)
+	) {
 		betas.push("structured-outputs-2025-11-13");
 	}
-	if (tools.some((tool) => tool.allowed_callers !== undefined)) {
+	if (
+		usedProvider === "anthropic" &&
+		tools.some((tool) => tool.allowed_callers !== undefined)
+	) {
 		betas.push("advanced-tool-use-2025-11-20");
 	}
+	if (
+		tools.some(
+			(tool) => (tool as { type?: unknown }).type === "web_fetch_20250910",
+		)
+	) {
+		betas.push("web-fetch-2025-09-10");
+	}
 	return betas;
+}
+
+/**
+ * `thinking.block_binding` rides on its own beta. Bedrock takes it in the body
+ * instead, and Vertex gets no binding.
+ */
+export function anthropicThinkingBetas(
+	usedProvider: string,
+	requestBody: ProviderRequestBody | FormData,
+): string[] {
+	if (
+		(usedProvider !== "anthropic" && usedProvider !== "azure-anthropic") ||
+		requestBody instanceof FormData
+	) {
+		return [];
+	}
+	return (requestBody as AnthropicRequestBody).thinking?.block_binding
+		? [THINKING_BINDING_BETA]
+		: [];
 }
 
 /** Append a beta to `anthropic-beta`, keeping the header free of duplicates. */

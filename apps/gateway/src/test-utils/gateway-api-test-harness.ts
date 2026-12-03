@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
 
+import { resetDbCircuit } from "@llmgateway/cache";
 import { db, eq, getTableName, pool, tables } from "@llmgateway/db";
 import { getProviderDefinition, models } from "@llmgateway/models";
 import {
@@ -8,6 +9,7 @@ import {
 	getGatewayPublicBaseUrl,
 	type ContentFilterSettings,
 } from "@llmgateway/shared";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 import { verifyVideoContentAccessToken } from "@llmgateway/shared/video-access";
 
 import {
@@ -38,6 +40,7 @@ const RESET_TABLES = [
 	tables.contentFilterHourlyApiKeyStats,
 	tables.contentFilterHourlyModelStats,
 	tables.contentFilterHourlyStats,
+	tables.contentFilterFlaggedPayload,
 	tables.systemSetting,
 	// Routing reads uptime/latency from a 60-minute history window, so metric
 	// rows a test seeds (e.g. a 0%-uptime provider) must not leak into later
@@ -45,6 +48,10 @@ const RESET_TABLES = [
 	tables.modelProviderMappingHistory,
 	tables.webhookDeliveryLog,
 	tables.videoJob,
+	tables.batchCredential,
+	tables.batchRequest,
+	tables.batch,
+	tables.batchFile,
 	tables.apiKey,
 	tables.providerKey,
 	tables.providerPriceFiling,
@@ -197,6 +204,8 @@ export function createGatewayApiTestHarness() {
 			GATEWAY_TEST_DB_LOCK_ID,
 		]);
 		await clearCache();
+		// A previous test's simulated DB outage must not leave the circuit open.
+		resetDbCircuit();
 		resetMockVideoState();
 		resetMockAudioState();
 		await resetGatewayTestData(lockClient);
@@ -238,7 +247,11 @@ export function createGatewayApiTestHarness() {
 		async setOrganizationPlan(plan: "free" | "pro" | "enterprise") {
 			await db
 				.update(tables.organization)
-				.set({ plan })
+				.set({
+					plan,
+					enterpriseFeatures:
+						plan === "enterprise" ? [...ENTERPRISE_FEATURES] : null,
+				})
 				.where(eq(tables.organization.id, TEST_ORGANIZATION_ID));
 		},
 		async setTrustTierOverride(trustTierOverride: number | null) {

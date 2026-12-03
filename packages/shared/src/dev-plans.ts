@@ -35,9 +35,8 @@ function toDecimalOrZero(value: string | number | null | undefined): Decimal {
  * full new-tier price and restart the billing cycle today, so the unused
  * remainder of the current cycle — already paid for — rolls over on top of the
  * new tier's full allotment instead of being forfeited. The rollover lives
- * only until the next renewal, which resets the limit to the tier's base
- * allotment. Dunning-frozen orgs get no rollover for free: the freeze clamps
- * the stored limit down to the used amount, so the remainder is already 0.
+ * only until the next renewal, which recomputes the limit from the tier's
+ * base allotment and what is left then (`getDevPlanRenewalCredits`).
  * Computed with Decimal so fractional usage strings never leave float
  * artifacts in the stored limit.
  */
@@ -57,8 +56,52 @@ export function getDevPlanUpgradeCredits(
 }
 
 /**
+ * Share of a tier's monthly allowance that unused credits can carry into the
+ * next cycle at renewal.
+ */
+export const DEV_PLAN_RENEWAL_ROLLOVER_PERCENT = 0.5;
+
+/** The most unused allowance a renewal carries into a cycle on `allotment`. */
+export function getDevPlanRenewalRolloverCap(allotment: number): number {
+	return new Decimal(allotment)
+		.times(DEV_PLAN_RENEWAL_ROLLOVER_PERCENT)
+		.toNumber();
+}
+
+/**
+ * Credit allowance granted by a cycle renewal: the tier's full allotment plus
+ * whatever the ended cycle left unused, capped at
+ * `DEV_PLAN_RENEWAL_ROLLOVER_PERCENT` of that allotment. The carried amount is
+ * recomputed at every renewal from what is left then, so it never compounds
+ * past the cap and an untouched carry-over lasts one cycle. The cap is taken
+ * from the tier being renewed into, so a downgrade at renewal carries at most
+ * the lower tier's share.
+ */
+export function getDevPlanRenewalCredits(
+	tier: DevPlanTier,
+	currentCreditsUsed: string | number | null | undefined,
+	currentCreditsLimit: string | number | null | undefined,
+): { rolloverCredits: number; newCreditsLimit: number } {
+	const allotment = getDevPlanCreditsLimit(tier);
+	const remaining = Decimal.max(
+		0,
+		toDecimalOrZero(currentCreditsLimit).minus(
+			toDecimalOrZero(currentCreditsUsed),
+		),
+	);
+	const rollover = Decimal.min(
+		remaining,
+		getDevPlanRenewalRolloverCap(allotment),
+	);
+	return {
+		rolloverCredits: rollover.toNumber(),
+		newCreditsLimit: rollover.plus(allotment).toNumber(),
+	};
+}
+
+/**
  * Weekly fair-use allowance for premium-category models per tier, expressed as
- * a fraction of the tier's total monthly credit allowance. Premium models
+ * a fraction of the org's monthly credit allowance. Premium models
  * (frontier flagships) are subject to this weekly cap in addition to the
  * monthly credit allowance. Deriving from the monthly limit keeps the ratio
  * exact regardless of DEV_PLAN_CREDITS_MULTIPLIER.
@@ -69,8 +112,30 @@ export const DEV_PLAN_PREMIUM_WEEKLY_PERCENT: Record<DevPlanTier, number> = {
 	max: 0.15,
 };
 
-export function getDevPlanPremiumWeeklyLimit(tier: DevPlanTier): number {
-	return getDevPlanCreditsLimit(tier) * DEV_PLAN_PREMIUM_WEEKLY_PERCENT[tier];
+/**
+ * The cycle allowance the weekly and daily shares are taken from: the org's
+ * stored limit, which can exceed the tier base (renewal carry-over, upgrade
+ * rollover, or an allotment granted under an earlier multiplier that lasts
+ * until renewal).
+ * Falls back to the tier base when no stored limit is available.
+ */
+function getCycleAllowance(
+	tier: DevPlanTier,
+	creditsLimit: string | number | null | undefined,
+): Decimal {
+	const stored = toDecimalOrZero(creditsLimit);
+	return stored.greaterThan(0)
+		? stored
+		: new Decimal(getDevPlanCreditsLimit(tier));
+}
+
+export function getDevPlanPremiumWeeklyLimit(
+	tier: DevPlanTier,
+	creditsLimit?: string | number | null,
+): number {
+	return getCycleAllowance(tier, creditsLimit)
+		.times(DEV_PLAN_PREMIUM_WEEKLY_PERCENT[tier])
+		.toNumber();
 }
 
 export const DEV_PLAN_PREMIUM_WEEK_LENGTH_MS = 7 * 24 * 60 * 60 * 1000;
@@ -87,8 +152,13 @@ export const DEV_PLAN_DAILY_PERCENT: Record<DevPlanTier, number> = {
 	max: 0.1,
 };
 
-export function getDevPlanDailyLimit(tier: DevPlanTier): number {
-	return getDevPlanCreditsLimit(tier) * DEV_PLAN_DAILY_PERCENT[tier];
+export function getDevPlanDailyLimit(
+	tier: DevPlanTier,
+	creditsLimit?: string | number | null,
+): number {
+	return getCycleAllowance(tier, creditsLimit)
+		.times(DEV_PLAN_DAILY_PERCENT[tier])
+		.toNumber();
 }
 
 export const DEV_PLAN_DAY_LENGTH_MS = 24 * 60 * 60 * 1000;
@@ -207,11 +277,12 @@ function parseUsed(creditsUsed: string | number | null | undefined): number {
  */
 export function getRemainingDailyAllowance(
 	tier: DevPlanTier,
+	creditsLimit: string | number | null | undefined,
 	creditsUsed: string | number | null | undefined,
 	dayStart: Date | null | undefined,
 	now: Date = new Date(),
 ): number {
-	const limit = getDevPlanDailyLimit(tier);
+	const limit = getDevPlanDailyLimit(tier, creditsLimit);
 	if (isDailyWindowExpired(dayStart, now)) {
 		return limit;
 	}
@@ -224,11 +295,12 @@ export function getRemainingDailyAllowance(
  */
 export function getRemainingPremiumWeeklyAllowance(
 	tier: DevPlanTier,
+	creditsLimit: string | number | null | undefined,
 	creditsUsed: string | number | null | undefined,
 	weekStart: Date | null | undefined,
 	now: Date = new Date(),
 ): number {
-	const limit = getDevPlanPremiumWeeklyLimit(tier);
+	const limit = getDevPlanPremiumWeeklyLimit(tier, creditsLimit);
 	if (isPremiumWeekExpired(weekStart, now)) {
 		return limit;
 	}

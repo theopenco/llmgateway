@@ -5,9 +5,8 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 
 import {
-	AGENTS,
+	agentForSource,
 	formatTokens,
-	type AgentDefinition,
 } from "@/app/dashboard/components/coding-agents-shared";
 import { ProfilePassport } from "@/components/profile/passport/ProfilePassport";
 import { ProfileHeatmap } from "@/components/profile/ProfileHeatmap";
@@ -18,7 +17,6 @@ import {
 import { ProfileViewerCta } from "@/components/profile/ProfileViewerCta";
 import { ProfileWrapped } from "@/components/profile/ProfileWrapped";
 import { useAppConfig } from "@/lib/config";
-import { resolveCanonicalModel } from "@/lib/model-family";
 
 import { getProviderIcon } from "@llmgateway/shared/components";
 import {
@@ -27,9 +25,16 @@ import {
 } from "@llmgateway/shared/number-format";
 
 import type { paths } from "@/lib/api/v1";
+import type { CanonicalModel } from "@/lib/model-family";
 
-export type ProfileData =
+export type ApiProfileData =
 	paths["/user/profile"]["get"]["responses"][200]["content"]["application/json"]["profile"];
+
+// Model rows carry their canonical model, resolved on the server by
+// attachCanonicalModels so the full catalogue never enters the client bundle.
+export type ProfileData = Omit<ApiProfileData, "models"> & {
+	models: (ApiProfileData["models"][number] & { canonical: CanonicalModel })[];
+};
 
 // The tokens chart pulls in recharts and renders below the fold, so keep it
 // out of the profile page's initial bundle.
@@ -40,17 +45,6 @@ const ProfileTokensChart = dynamic(
 		),
 	{ ssr: false, loading: () => <div className="h-52 w-full" /> },
 );
-
-const AGENT_BY_SOURCE = new Map<string, AgentDefinition>();
-for (const agent of AGENTS) {
-	for (const source of agent.sources) {
-		AGENT_BY_SOURCE.set(source.toLowerCase(), agent);
-	}
-}
-
-function agentForSource(source: string): AgentDefinition | undefined {
-	return AGENT_BY_SOURCE.get(source.toLowerCase());
-}
 
 interface CanonicalModelUsage {
 	id: string;
@@ -67,7 +61,7 @@ function aggregateCanonicalModels(
 ): CanonicalModelUsage[] {
 	const byCanonical = new Map<string, CanonicalModelUsage>();
 	for (const row of rows) {
-		const resolved = resolveCanonicalModel(row.id);
+		const resolved = row.canonical;
 		const existing = byCanonical.get(resolved.id);
 		if (existing) {
 			existing.requestCount += row.requestCount;
