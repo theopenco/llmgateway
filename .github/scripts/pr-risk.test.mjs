@@ -45,6 +45,19 @@ assert.equal(
 	"medium",
 );
 assert.equal(risk([file("a.ts")], "high", "smakosh"), "high");
+assert.equal(
+	risk(
+		[
+			{
+				...file("docs/x.sql"),
+				previous_filename: "packages/db/migrations/x.sql",
+			},
+		],
+		"low",
+		"smakosh",
+	),
+	"high",
+);
 
 assert.equal(pickReviewer(3, "smakosh"), "steebchen");
 assert.equal(pickReviewer(4, "steebchen"), "smakosh");

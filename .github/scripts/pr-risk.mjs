@@ -69,9 +69,12 @@ export function parseCodeRabbitLevel(body) {
 	return "high";
 }
 
-// files: [{ filename, additions, deletions }]
+// files: [{ filename, previous_filename?, additions, deletions }]
 export function classifyRisk({ files, codeRabbitLevel, author }) {
-	const paths = files.map((f) => f.filename);
+	// A rename out of a high-risk path still counts as touching it.
+	const paths = files.flatMap((f) =>
+		f.previous_filename ? [f.filename, f.previous_filename] : [f.filename],
+	);
 	const changedLines = files
 		.filter((f) => !GENERATED.test(f.filename))
 		.reduce((sum, f) => sum + f.additions + f.deletions, 0);

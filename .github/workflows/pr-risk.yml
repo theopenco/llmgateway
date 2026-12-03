@@ -194,7 +194,8 @@ jobs:
                   head: `${run.head_repository.owner.login}:${run.head_branch}`,
                   per_page: 100,
                 });
-                number = (prs.find((p) => p.head.sha === run.head_sha) ?? prs[0])?.number;
+                // No fallback: if the head moved, its synchronize event already re-gated it.
+                number = prs.find((p) => p.head.sha === run.head_sha)?.number;
               }
             }
             if (!number) {
