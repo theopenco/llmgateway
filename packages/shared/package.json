@@ -214,6 +214,11 @@
 			"import": "./dist/url-safety-node.js",
 			"default": "./dist/url-safety-node.js"
 		},
+		"./post-quantum-tls": {
+			"types": "./dist/post-quantum-tls.d.ts",
+			"import": "./dist/post-quantum-tls.js",
+			"default": "./dist/post-quantum-tls.js"
+		},
 		"./prompt-template": {
 			"types": "./dist/prompt-template.d.ts",
 			"import": "./dist/prompt-template.js",

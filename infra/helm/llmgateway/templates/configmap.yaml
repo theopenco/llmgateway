@@ -15,6 +15,9 @@ data:
   {{- if or .Values.storageRedis.enabled .Values.externalStorageRedis.host }}
   STORAGE_REDIS_HOST: {{ include "llmgateway.storageRedis.host" . | quote }}
   STORAGE_REDIS_PORT: {{ include "llmgateway.storageRedis.port" . | quote }}
+  {{- if and (not .Values.storageRedis.enabled) .Values.externalStorageRedis.tls }}
+  STORAGE_REDIS_TLS: "true"
+  {{- end }}
   {{- end }}
 
   # Public-facing URLs
@@ -110,6 +113,9 @@ data:
   {{- end }}
   {{- if .upstreamKeepaliveTimeoutMs }}
   UPSTREAM_KEEPALIVE_TIMEOUT_MS: {{ .upstreamKeepaliveTimeoutMs | quote }}
+  {{- end }}
+  {{- if .upstreamTlsPostQuantumOnly }}
+  UPSTREAM_TLS_POST_QUANTUM_ONLY: "true"
   {{- end }}
   {{- end }}
 
