@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
+import { resolveVerificationCredential } from "@/lib/model-verification.js";
+import { resetModelSearchRowsMemo } from "@/routes/internal-models.js";
 import { createTestUser, deleteAll } from "@/testing.js";
+import * as discordUtils from "@/utils/discord.js";
 import * as emailUtils from "@/utils/email.js";
 
 import {
 	encryptProviderKeyForStorage,
 	readProviderKey,
+	openAirsideInference,
+	signAirsideInferenceResponse,
 } from "@llmgateway/actions";
 import {
 	db,
@@ -17,11 +22,14 @@ import {
 	tables,
 } from "@llmgateway/db";
 import {
+	getReferenceContextSize,
+	getReferenceMaxOutput,
 	models as catalogueModels,
 	REASONING_EFFORTS,
 	type ModelDefinition,
 	type ProviderApiFormat,
 	type ToolChoiceMode,
+	type WebSearchFormat,
 } from "@llmgateway/models";
 
 // Website verification resolves a real TXT record; the zone under test is
@@ -96,7 +104,9 @@ async function claimProvider(
 		json(cookie, { providerCompanyId, providerId }),
 	);
 	expect(res.status).toBe(201);
-	return (await res.json()).claim as {
+	const { claim } = await res.json();
+	await seedCarrierKey(claim.id, providerId);
+	return claim as {
 		id: string;
 		providerId: string;
 		status: string;
@@ -105,7 +115,10 @@ async function claimProvider(
 
 // A passed preflight proving anything the model could claim, for tests that
 // edit or relist a listing but aren't about the preflight gate itself.
-async function passPreflight(modelId: string) {
+async function passPreflight(
+	modelId: string,
+	overrides: { webSearchFormat?: WebSearchFormat } = {},
+) {
 	const model = await db.query.providerDraftModel.findFirst({
 		where: { id: { eq: modelId } },
 	});
@@ -115,6 +128,8 @@ async function passPreflight(modelId: string) {
 		draftModelId: modelId,
 		requestedBy: "test-user-id",
 		target: {
+			gatewayExecutionVersion: 1,
+			...(await verificationIdentity(model!.providerId, model!.modelName)),
 			providerId: model!.providerId,
 			modelName: model!.modelName,
 			externalId: model!.externalId,
@@ -132,8 +147,16 @@ async function passPreflight(modelId: string) {
 			webSearch: true,
 			contextSize: 100_000_000,
 			maxOutput: 100_000_000,
+			...overrides,
 		},
-		checks: [{ id: "basic", label: "Basic completion", status: "passed" }],
+		checks: [
+			{ id: "basic", label: "Basic completion", status: "passed" },
+			{
+				id: "message_content",
+				label: "Message content compatibility",
+				status: "passed",
+			},
+		],
 		status: "passed",
 		completedAt: new Date(),
 	});
@@ -186,7 +209,7 @@ async function createSecondUser(email: string) {
 	await db.insert(tables.account).values({
 		id: `${id}-account`,
 		providerId: "credential",
-		accountId: `${id}-account`,
+		accountId: id,
 		userId: id,
 		password:
 			"c11ef27a7f9264be08db228ebb650888:a4d985a9c6bd98608237fd507534424950aa7fc255930d972242b81cbe78594f8568feb0d067e95ddf7be242ad3e9d013f695f4414fce68bfff091079f1dc460",
@@ -204,7 +227,9 @@ async function createModel(
 	cookie: string,
 	providerCompanyId: string,
 	overrides: Record<string, unknown> = {},
+	verifiedPromptCaching?: boolean,
 ) {
+	const { providerApiKey, ...metadata } = overrides;
 	const body: Record<string, unknown> = {
 		providerCompanyId,
 		providerId: "mistral",
@@ -215,14 +240,19 @@ async function createModel(
 		streaming: true,
 		tools: true,
 		pricing: { inputPrice: "2e-6", outputPrice: "6e-6" },
-		...overrides,
+		...metadata,
 	};
-	const verificationId = `verification-${crypto.randomUUID()}`;
-	await db.insert(tables.providerModelVerification).values({
+	let verificationId = `verification-${crypto.randomUUID()}`;
+	const proof = {
 		id: verificationId,
 		providerCompanyId,
 		requestedBy: "test-user-id",
 		target: {
+			gatewayExecutionVersion: 1 as const,
+			...(await verificationIdentity(
+				String(body.providerId),
+				String(body.modelName),
+			)),
 			providerId: String(body.providerId),
 			modelName: String(body.modelName),
 			externalId: String(body.externalId ?? body.modelName),
@@ -247,14 +277,65 @@ async function createModel(
 					)
 				: null,
 			webSearch: body.webSearch === true,
+			webSearchFormat:
+				typeof body.webSearchFormat === "string"
+					? (body.webSearchFormat as WebSearchFormat)
+					: null,
 			contextSize:
 				typeof body.contextSize === "number" ? body.contextSize : null,
 			maxOutput: typeof body.maxOutput === "number" ? body.maxOutput : null,
+			promptCaching:
+				verifiedPromptCaching ??
+				(body.pricing as { cachedInputPrice?: string }).cachedInputPrice !==
+					undefined,
+			...(body.decisions === true ? { decisions: true } : {}),
 		},
-		checks: [{ id: "basic", label: "Basic completion", status: "passed" }],
-		status: "passed",
+		checks: [
+			{ id: "basic", label: "Basic completion", status: "passed" as const },
+			{
+				id: "message_content",
+				label: "Message content compatibility",
+				status: "passed" as const,
+			},
+		],
+		status: "passed" as const,
 		completedAt: new Date(),
-	});
+	};
+	if (body.providerId === "acme-sky") {
+		const {
+			providerKeyId: _providerKeyId,
+			credentialFingerprint: _credentialFingerprint,
+			gatewayExecutionVersion: _gatewayExecutionVersion,
+			...target
+		} = proof.target;
+		const queued = await app.request(
+			"/airside/model-verifications",
+			json(cookie, {
+				...target,
+				providerCompanyId,
+				pricing: body.pricing,
+				...(typeof providerApiKey === "string" ? { providerApiKey } : {}),
+			}),
+		);
+		if (queued.status !== 202) {
+			return queued;
+		}
+		verificationId = (await queued.json()).verification.id;
+		const queuedRow = await db.query.providerModelVerification.findFirst({
+			where: { id: { eq: verificationId } },
+		});
+		await db
+			.update(tables.providerModelVerification)
+			.set({
+				target: { ...queuedRow!.target, gatewayExecutionVersion: 1 },
+				checks: proof.checks,
+				status: "passed",
+				completedAt: new Date(),
+			})
+			.where(eq(tables.providerModelVerification.id, verificationId));
+	} else {
+		await db.insert(tables.providerModelVerification).values(proof);
+	}
 	const res = await app.request(
 		"/airside/models",
 		json(cookie, {
@@ -267,6 +348,117 @@ async function createModel(
 
 describe("airside provider portal", () => {
 	let cookie: string;
+
+	it("notifies committed review filings without notifying rejected or no-op submissions", async () => {
+		const company = await createCompany(cookie);
+		await setUserEmail("ops@mistral.ai");
+		const claim = await claimProvider(cookie, company.id);
+		const notify = vi.mocked(discordUtils.notifyAirsideFiling);
+		expect(notify).toHaveBeenLastCalledWith({
+			kind: "claim",
+			id: claim.id,
+			providerId: "mistral",
+		});
+		await activateClaim();
+		const branding = await app.request(
+			`/airside/claims/${claim.id}`,
+			json(cookie, { name: "Test Carrier" }, "PATCH"),
+		);
+		expect(branding.status).toBe(200);
+		expect(notify).toHaveBeenLastCalledWith({
+			kind: "branding",
+			id: claim.id,
+			providerId: "mistral",
+		});
+		const created = await createModel(cookie, company.id);
+		expect(created.status).toBe(201);
+		const { model } = await created.json();
+		expect(notify).toHaveBeenLastCalledWith({
+			kind: "initial",
+			id: model.pendingFiling.id,
+			providerId: "mistral",
+			modelName: "mistral-large-3",
+		});
+		expect(
+			await db.query.providerPriceFiling.findFirst({
+				where: { id: { eq: model.pendingFiling.id } },
+			}),
+		).toBeDefined();
+		const calls = notify.mock.calls.length;
+		const duplicate = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { inputPrice: "3e-6", outputPrice: "7e-6" }),
+		);
+		expect(duplicate.status).toBe(409);
+		expect(notify).toHaveBeenCalledTimes(calls);
+		await db
+			.update(tables.providerPriceFiling)
+			.set({ status: "approved" })
+			.where(eq(tables.providerPriceFiling.id, model.pendingFiling.id));
+		await db
+			.update(tables.providerDraftModel)
+			.set({ status: "active" })
+			.where(eq(tables.providerDraftModel.id, model.id));
+		await passPreflight(model.id);
+		const changed = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { tools: false }, "PATCH"),
+		);
+		expect(changed.status).toBe(200);
+		const metadata = (await changed.json()).model.pendingFiling;
+		expect(notify).toHaveBeenLastCalledWith({
+			kind: "metadata",
+			id: metadata.id,
+			providerId: "mistral",
+			modelName: "mistral-large-3",
+		});
+		const replacement = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { tools: false, maxOutput: 4096 }, "PATCH"),
+		);
+		expect(replacement.status).toBe(200);
+		expect(notify).toHaveBeenCalledTimes(calls + 2);
+		await db
+			.update(tables.providerPriceFiling)
+			.set({ status: "rejected" })
+			.where(eq(tables.providerPriceFiling.id, metadata.id));
+		const unchanged = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { tools: true }, "PATCH"),
+		);
+		expect(unchanged.status).toBe(200);
+		expect(notify).toHaveBeenCalledTimes(calls + 2);
+		const price = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { inputPrice: "3e-6", outputPrice: "7e-6" }),
+		);
+		expect(price.status).toBe(201);
+		expect(notify).toHaveBeenLastCalledWith({
+			kind: "update",
+			id: (await price.json()).filing.id,
+			providerId: "mistral",
+			modelName: "mistral-large-3",
+		});
+		const routing = await app.request(
+			"/airside/routing-settings/mistral",
+			json(
+				cookie,
+				{
+					providerCompanyId: company.id,
+					discountPercent: 0.05,
+					marginPercent: 0.3,
+				},
+				"PUT",
+			),
+		);
+		expect(routing.status).toBe(201);
+		expect(notify).toHaveBeenLastCalledWith({
+			kind: "routing",
+			id: (await routing.json()).filing.id,
+			providerId: "mistral",
+			modelName: null,
+		});
+	});
 
 	it("offers canonical identities without flattening tiered or retired rates", async () => {
 		const response = await app.request(
@@ -287,32 +479,76 @@ describe("airside provider portal", () => {
 		};
 		const oss = data.models.find((model) => model.id === "gpt-oss-20b");
 		expect(oss?.family).toBe("openai");
+		const groqOss = catalogueModels
+			.find((model) => model.id === "gpt-oss-20b")
+			?.providers.find((provider) => provider.providerId === "groq");
 		expect(oss?.prices).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
 					providerId: "groq",
-					inputPrice: "0.1e-6",
-					outputPrice: "0.5e-6",
+					inputPrice: groqOss?.inputPrice,
+					outputPrice: groqOss?.outputPrice,
 				}),
 			]),
 		);
-		expect(oss?.prices.some((price) => price.providerId === "nanogpt")).toBe(
-			false,
-		);
+		expect(
+			oss?.prices.some((price) => price.providerId === "together-ai"),
+		).toBe(false);
 		const tiered = data.models.find((model) => model.id === "gemini-2.5-pro");
 		expect(
 			tiered?.prices.some((price) => price.providerId === "google-ai-studio"),
 		).toBe(false);
 	});
 
+	it("hides removed catalogue providers without deleting history", async () => {
+		await db
+			.insert(tables.provider)
+			.values([
+				{ id: "retired-catalogue", name: "Retired Carrier", description: "" },
+				{ id: "mistral", name: "Mistral", description: "" },
+			])
+			.onConflictDoNothing();
+		const response = await app.request("/internal/providers");
+		expect(response.status).toBe(200);
+		const data = (await response.json()) as {
+			providers: Array<{ id: string }>;
+		};
+		const ids = data.providers.map((provider) => provider.id);
+		expect(ids).toContain("mistral");
+		expect(ids).not.toContain("retired-catalogue");
+		resetModelSearchRowsMemo();
+		for (const query of ["Retired Carrier", "Mistral"]) {
+			const search = await app.request(
+				`/internal/models/search?q=${encodeURIComponent(query)}`,
+			);
+			expect(search.status).toBe(200);
+			const result = (await search.json()) as {
+				providers: Array<{ id: string }>;
+			};
+			const providerIds = result.providers.map((provider) => provider.id);
+			expect(providerIds).not.toContain("retired-catalogue");
+			if (query === "Mistral") {
+				expect(providerIds).toContain("mistral");
+			}
+		}
+		expect(
+			await db.query.provider.findFirst({
+				where: { id: { eq: "retired-catalogue" } },
+			}),
+		).toMatchObject({ status: "active" });
+	});
+
 	beforeEach(async () => {
 		vi.spyOn(emailUtils, "sendTransactionalEmail").mockResolvedValue(undefined);
+		vi.spyOn(discordUtils, "notifyAirsideFiling").mockResolvedValue(undefined);
 		cookie = await createTestUser();
 	});
 
 	afterEach(async () => {
+		resetModelSearchRowsMemo();
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
 		if (originalAdminEmails === undefined) {
 			delete process.env.ADMIN_FULL_ACCESS_EMAILS;
 		} else {
@@ -550,6 +786,69 @@ describe("airside provider portal", () => {
 			legalEntity: "Mistral AI SAS",
 			headquarters: "FR",
 			dataPolicy: null,
+			compliance: null,
+		});
+	});
+
+	it("lets catalogue carriers declare their own certifications", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const created = await app.request(
+			"/airside/claims",
+			json(cookie, { providerCompanyId: company.id, providerId: "mistral" }),
+		);
+		expect(created.status).toBe(201);
+		const { claim } = await created.json();
+		const reviewed = claim.profile;
+		expect(reviewed).toMatchObject({ gdpr: true, soc2: 2, iso27001: true });
+		const patch = async (body: Record<string, unknown>) =>
+			await app.request(
+				`/airside/claims/${claim.id}/profile`,
+				json(cookie, body, "PATCH"),
+			);
+		await activateClaim();
+		await db
+			.insert(tables.provider)
+			.values({ id: "mistral", name: "Mistral", description: "" })
+			.onConflictDoNothing();
+		const listed = async () =>
+			(await (await app.request("/internal/providers")).json()).providers.find(
+				(p: { id: string }) => p.id === "mistral",
+			);
+		const facts = async () =>
+			(
+				await (await app.request("/internal/provider-facts")).json()
+			).providers.find((p: { id: string }) => p.id === "mistral");
+
+		const declared = await patch({ soc2: 1, iso27001: false });
+		expect(declared.status).toBe(200);
+		expect((await declared.json()).claim.profile).toEqual({
+			...reviewed,
+			soc2: 1,
+			iso27001: false,
+		});
+		expect((await listed()).airsideProfile.compliance).toEqual({
+			gdpr: null,
+			soc2: 1,
+			iso27001: false,
+		});
+		expect((await facts()).dataPolicy).toMatchObject({
+			apiTraining: false,
+			gdpr: true,
+			soc2: 1,
+			iso27001: false,
+		});
+
+		expect((await patch({ soc2: 0 })).status).toBe(200);
+		expect((await facts()).dataPolicy.soc2).toBeNull();
+
+		const restored = await patch({ soc2: null, iso27001: null });
+		expect(restored.status).toBe(200);
+		expect((await restored.json()).claim.profile).toEqual(reviewed);
+		expect((await listed()).airsideProfile.compliance).toBeNull();
+		expect((await facts()).dataPolicy).toMatchObject({
+			soc2: 2,
+			iso27001: true,
 		});
 	});
 
@@ -571,6 +870,7 @@ describe("airside provider portal", () => {
 				providerCompanyId: company.id,
 				providerId: "mistral",
 				modelName: "Mistral Large 3",
+				pricing: { inputPrice: "2e-6", outputPrice: "6e-6" },
 			}),
 		);
 		expect(queued.status).toBe(400);
@@ -730,6 +1030,7 @@ describe("airside provider portal", () => {
 			providerCompanyId: company.id,
 			providerId: "mistral",
 			modelName: "mistral-verified-x",
+			pricing: { inputPrice: "2e-6", outputPrice: "6e-6" },
 			externalId: "mistral-verified-upstream",
 			streaming: true,
 			tools: true,
@@ -742,12 +1043,14 @@ describe("airside provider portal", () => {
 			contextSize: 128000,
 			maxOutput: 4096,
 		};
+		const forgedCompletion = await app.request(
+			"/airside/model-verifications",
+			json(cookie, { ...mapping, gatewayExecutionVersion: 1 }),
+		);
+		expect(forgedCompletion.status).toBe(400);
 		const queueAttempts = await Promise.all(
 			Array.from({ length: 4 }, () =>
-				app.request(
-					"/airside/model-verifications",
-					json(cookie, { ...mapping, apiKey: "provider-secret-for-test" }),
-				),
+				app.request("/airside/model-verifications", json(cookie, mapping)),
 			),
 		);
 		const queued = queueAttempts.find((response) => response.status === 202);
@@ -782,10 +1085,9 @@ describe("airside provider portal", () => {
 		const stored = await db.query.providerModelVerification.findFirst({
 			where: { id: { eq: queuedBody.verification.id } },
 		});
-		expect(stored?.credentialCiphertext).toMatch(/^llmgw:v2:/);
-		expect(stored?.credentialCiphertext).not.toContain(
-			"provider-secret-for-test",
-		);
+		expect(stored?.credentialCiphertext).toBeNull();
+		expect(stored?.target).not.toHaveProperty("gatewayExecutionVersion");
+		expect(stored?.credentialSource).toBe("carrier");
 		const activeVerifications =
 			await db.query.providerModelVerification.findMany({
 				where: {
@@ -799,7 +1101,6 @@ describe("airside provider portal", () => {
 			json(cookie, {
 				...mapping,
 				modelName: "mistral-verified-y",
-				apiKey: "provider-secret-for-test",
 			}),
 		);
 		expect(otherTarget.status).toBe(202);
@@ -838,6 +1139,37 @@ describe("airside provider portal", () => {
 		expect((await widened.json()).message).toContain(
 			"changed after verification",
 		);
+		await db
+			.update(tables.providerModelVerification)
+			.set({
+				checks: stored!.checks
+					.filter((check) => check.id !== "message_content")
+					.map((check) => ({ ...check, status: "passed" as const })),
+			})
+			.where(eq(tables.providerModelVerification.id, stored!.id));
+		const stale = await app.request(
+			"/airside/models",
+			json(cookie, submission),
+		);
+		expect(stale.status).toBe(409);
+		await db
+			.update(tables.providerModelVerification)
+			.set({
+				checks: stored!.checks.map((check) => ({
+					...check,
+					status: "passed" as const,
+				})),
+			})
+			.where(eq(tables.providerModelVerification.id, stored!.id));
+		const legacyPassed = await app.request(
+			"/airside/models",
+			json(cookie, submission),
+		);
+		expect(legacyPassed.status).toBe(409);
+		await db
+			.update(tables.providerModelVerification)
+			.set({ target: { ...stored!.target, gatewayExecutionVersion: 1 } })
+			.where(eq(tables.providerModelVerification.id, stored!.id));
 		const created = await app.request(
 			"/airside/models",
 			json(cookie, submission),
@@ -869,7 +1201,15 @@ describe("airside provider portal", () => {
 	it("never spends a platform credential on a carrier's verification", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
-		await claimProvider(cookie, company.id);
+		const claim = await claimProvider(cookie, company.id);
+		await db
+			.update(tables.providerClaim)
+			.set({
+				providerKeyId: null,
+				kind: "custom",
+				customBaseUrl: "https://api.mistral.ai",
+			})
+			.where(eq(tables.providerClaim.id, claim.id));
 		await activateClaim();
 		// A managed key that could serve this model exists — and still must not
 		// run a carrier's preflight, because that traffic is neither logged nor
@@ -893,6 +1233,7 @@ describe("airside provider portal", () => {
 				providerCompanyId: company.id,
 				providerId: "mistral",
 				modelName: "mistral-public-id",
+				pricing: { inputPrice: "2e-6", outputPrice: "6e-6" },
 				externalId: "mistral-upstream-id",
 			}),
 		);
@@ -901,109 +1242,373 @@ describe("airside provider portal", () => {
 		expect((await queued.json()).message).toContain("provider API key");
 	});
 
-	it("saves the carrier's key on the claim and reuses it", async () => {
+	it("verifies a catalogue claim with a stored base URL on the managed key", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
 		const claim = await claimProvider(cookie, company.id);
+		await db
+			.update(tables.providerClaim)
+			.set({ providerKeyId: null, customBaseUrl: "https://api.mistral.ai" })
+			.where(eq(tables.providerClaim.id, claim.id));
 		await activateClaim();
-
-		const first = await app.request(
-			"/airside/model-verifications",
-			json(cookie, {
-				providerCompanyId: company.id,
-				providerId: "mistral",
-				modelName: "mistral-saves-key",
-				apiKey: "carrier-saved-key",
-			}),
-		);
-		expect(first.status).toBe(202);
-		expect((await first.json()).verification).toBeDefined();
-
-		const savedClaim = await db.query.providerClaim.findFirst({
-			where: { id: { eq: claim.id } },
+		const providerKeyId = `managed-key-${crypto.randomUUID()}`;
+		await db.insert(tables.providerKey).values({
+			id: providerKeyId,
+			provider: "mistral",
+			...encryptProviderKeyForStorage(
+				"managed-provider-test-key",
+				providerKeyId,
+				null,
+			),
+			managed: true,
 		});
-		expect(savedClaim?.verificationKeyCiphertext).toMatch(/^llmgw:v2:/);
-		expect(savedClaim?.verificationKeyCiphertext).not.toContain(
-			"carrier-saved-key",
-		);
-		expect(savedClaim?.verificationKeyMasked).toContain("•");
-		expect(savedClaim?.verificationKeyMasked).not.toBe("carrier-saved-key");
-		expect(savedClaim?.verificationKeyUpdatedAt).toBeInstanceOf(Date);
 
-		// A later run needs no key: the claim holds one.
-		const second = await app.request(
-			"/airside/model-verifications",
-			json(cookie, {
-				providerCompanyId: company.id,
-				providerId: "mistral",
-				modelName: "mistral-reuses-key",
-			}),
-		);
-		expect(second.status).toBe(202);
-		const reused = await db.query.providerModelVerification.findFirst({
-			where: { id: { eq: (await second.json()).verification.id } },
-		});
-		expect(reused?.credentialSource).toBe("carrier");
-		expect(reused?.credentialCiphertext).toMatch(/^llmgw:v2:/);
-
-		// The carrier sees it masked, never the plaintext or the ciphertext.
-		const companies = await app.request("/airside/companies", {
-			headers: { Cookie: cookie },
-		});
-		const listed = await companies.json();
-		expect(JSON.stringify(listed)).not.toContain("carrier-saved-key");
-		expect(listed.companies[0].claims[0].verificationKeyMasked).toBe(
-			savedClaim?.verificationKeyMasked,
-		);
-		expect(listed.companies[0].claims[0].verificationKeySetAt).toBeTruthy();
-	});
-
-	it("manages the saved verification key from settings", async () => {
-		await setUserEmail("ops@mistral.ai");
-		const company = await createCompany(cookie);
-		const claim = await claimProvider(cookie, company.id);
-		await activateClaim();
-
-		const saved = await app.request(
-			`/airside/claims/${claim.id}/verification-key`,
-			json(cookie, { apiKey: "settings-saved-key" }, "PUT"),
-		);
-		expect(saved.status).toBe(200);
-		const savedBody = await saved.json();
-		expect(savedBody.verificationKeyMasked).not.toBe("settings-saved-key");
-		expect(savedBody.verificationKeySetAt).toBeTruthy();
-
-		// A non-member gets the same 404 every company-scoped route returns, so
-		// the claim's existence stays hidden.
-		const outsider = await createSecondUser("stranger@example.com");
-		const forbidden = await app.request(
-			`/airside/claims/${claim.id}/verification-key`,
-			json(outsider, { apiKey: "not-yours" }, "PUT"),
-		);
-		expect(forbidden.status).toBe(404);
-
-		const removed = await app.request(
-			`/airside/claims/${claim.id}/verification-key`,
-			json(cookie, undefined, "DELETE"),
-		);
-		expect(removed.status).toBe(200);
-		const cleared = await db.query.providerClaim.findFirst({
-			where: { id: { eq: claim.id } },
-		});
-		expect(cleared?.verificationKeyCiphertext).toBeNull();
-		expect(cleared?.verificationKeyMasked).toBeNull();
-		expect(cleared?.verificationKeyUpdatedAt).toBeNull();
-
-		// With the key gone, preflight asks for one again.
 		const queued = await app.request(
 			"/airside/model-verifications",
 			json(cookie, {
 				providerCompanyId: company.id,
 				providerId: "mistral",
-				modelName: "mistral-needs-key-again",
+				modelName: "mistral-public-id",
+				pricing: { inputPrice: "2e-6", outputPrice: "6e-6" },
 			}),
 		);
-		expect(queued.status).toBe(400);
+
+		expect(queued.status).toBe(202);
+		const row = await db.query.providerModelVerification.findFirst({
+			where: { id: { eq: (await queued.json()).verification.id } },
+		});
+		expect(row?.credentialSource).toBe("managed");
+	});
+
+	it("reuses the linked provider key without copying a verification credential", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		await db
+			.update(tables.providerClaim)
+			.set({
+				verificationKeyCiphertext: "obsolete-ciphertext",
+				verificationKeyMasked: "obsolete-mask",
+				verificationKeyUpdatedAt: new Date(),
+			})
+			.where(eq(tables.providerClaim.id, claim.id));
+		for (const modelName of ["mistral-first", "mistral-second"]) {
+			const res = await app.request(
+				"/airside/model-verifications",
+				json(cookie, {
+					providerCompanyId: company.id,
+					providerId: "mistral",
+					modelName,
+					pricing: { inputPrice: "2e-6", outputPrice: "6e-6" },
+				}),
+			);
+			expect(res.status).toBe(202);
+			const row = await db.query.providerModelVerification.findFirst({
+				where: { id: { eq: (await res.json()).verification.id } },
+			});
+			expect(row?.credentialSource).toBe("carrier");
+			expect(row?.credentialCiphertext).toBeNull();
+		}
+		const listed = await (
+			await app.request("/airside/companies", { headers: { Cookie: cookie } })
+		).json();
+		const serialized = listed.companies[0].claims[0];
+		for (const field of [
+			"verificationKeyCiphertext",
+			"verificationKeyMasked",
+			"verificationKeyUpdatedAt",
+			"verificationKeySetAt",
+		]) {
+			expect(serialized).not.toHaveProperty(field);
+		}
+		expect(JSON.stringify(listed)).not.toContain("obsolete-");
+	});
+
+	it("approves descriptive and narrowing metadata after credential rotation without a new proof", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (
+			await createModel(cookie, company.id, {
+				pricing: {
+					inputPrice: "2e-6",
+					outputPrice: "6e-6",
+					cachedInputPrice: "5e-7",
+				},
+			})
+		).json();
+		const initial = await app.request(
+			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+			json(cookie),
+		);
+		expect(initial.status).toBe(200);
+		const linked = await db.query.providerClaim.findFirst({
+			where: { id: { eq: claim.id } },
+		});
+		const id = linked!.providerKeyId!;
+		await db
+			.update(tables.providerKey)
+			.set(encryptProviderKeyForStorage("rotated-provider-key", id, null))
+			.where(eq(tables.providerKey.id, id));
+		for (const changes of [
+			{ displayName: "Updated description", description: "Descriptive update" },
+			{ tools: false, supportedToolChoices: ["auto"], contextSize: 128000 },
+		]) {
+			const changed = await app.request(
+				`/airside/models/${model.id}`,
+				json(cookie, changes, "PATCH"),
+			);
+			expect(changed.status).toBe(200);
+			const { model: updated } = await changed.json();
+			expect(updated.pendingFiling.kind).toBe("metadata");
+			const approved = await app.request(
+				`/admin/airside/filings/${updated.pendingFiling.id}/approve`,
+				json(cookie),
+			);
+			expect(approved.status).toBe(200);
+			const stored = await db.query.providerDraftModel.findFirst({
+				where: { id: { eq: model.id } },
+			});
+			expect(stored).toMatchObject(changes);
+		}
+		expect(
+			await db.query.providerModelVerification.findMany({
+				where: { draftModelId: { eq: model.id } },
+			}),
+		).toHaveLength(1);
+	});
+
+	it("rejects widening metadata approval after its bound verification credential rotates", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		expect(
+			(
+				await app.request(
+					`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+					json(cookie),
+				)
+			).status,
+		).toBe(200);
+		await passPreflight(model.id);
+		const changed = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { vision: true }, "PATCH"),
+		);
+		expect(changed.status).toBe(200);
+		const { model: updated } = await changed.json();
+		const linked = await db.query.providerClaim.findFirst({
+			where: { id: { eq: claim.id } },
+		});
+		const id = linked!.providerKeyId!;
+		await db
+			.update(tables.providerKey)
+			.set(encryptProviderKeyForStorage("rotated-provider-key", id, null))
+			.where(eq(tables.providerKey.id, id));
+		const approve = async () =>
+			await app.request(
+				`/admin/airside/filings/${updated.pendingFiling.id}/approve`,
+				json(cookie),
+			);
+		expect((await approve()).status).toBe(409);
+		await passPreflight(model.id);
+		expect((await approve()).status).toBe(200);
+	});
+
+	it("requires a fresh proof after rotating the linked credential in place", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const created = await createModel(cookie, company.id);
+		expect(created.status).toBe(201);
+		const { model } = await created.json();
+		const linked = await db.query.providerClaim.findFirst({
+			where: { id: { eq: claim.id } },
+		});
+		const id = linked!.providerKeyId!;
+		await db
+			.update(tables.providerKey)
+			.set(encryptProviderKeyForStorage("rotated-provider-key", id, null))
+			.where(eq(tables.providerKey.id, id));
+		const approve = async () =>
+			await app.request(
+				`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+				json(cookie),
+			);
+		expect((await approve()).status).toBe(409);
+		await passPreflight(model.id);
+		const narrow = await db.query.providerModelVerification.findFirst({
+			where: { draftModelId: { eq: model.id } },
+			orderBy: { createdAt: "desc" },
+		});
+		await db
+			.update(tables.providerModelVerification)
+			.set({ target: { ...narrow!.target, tools: false } })
+			.where(eq(tables.providerModelVerification.id, narrow!.id));
+		expect((await approve()).status).toBe(409);
+		await passPreflight(model.id);
+		expect((await approve()).status).toBe(200);
+	});
+
+	it("rejects legacy completed proofs with matching credentials until gateway execution is attested", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const created = await createModel(cookie, company.id);
+		expect(created.status).toBe(201);
+		const { model } = await created.json();
+		const proof = await db.query.providerModelVerification.findFirst({
+			where: { draftModelId: { eq: model.id } },
+		});
+		const { gatewayExecutionVersion: _version, ...legacyTarget } =
+			proof!.target;
+		expect(legacyTarget.credentialFingerprint).toEqual(expect.any(String));
+		await db
+			.update(tables.providerModelVerification)
+			.set({ target: legacyTarget })
+			.where(eq(tables.providerModelVerification.id, proof!.id));
+		const approve = async () =>
+			await app.request(
+				`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+				json(cookie),
+			);
+		expect((await approve()).status).toBe(409);
+		await db
+			.update(tables.providerModelVerification)
+			.set({ target: proof!.target })
+			.where(eq(tables.providerModelVerification.id, proof!.id));
+		expect((await approve()).status).toBe(200);
+		const delisted = await app.request(`/airside/models/${model.id}`, {
+			method: "DELETE",
+			headers: { Cookie: cookie },
+		});
+		expect(delisted.status).toBe(200);
+		await passPreflight(model.id);
+		const fresh = await db.query.providerModelVerification.findFirst({
+			where: { draftModelId: { eq: model.id } },
+			orderBy: { createdAt: "desc" },
+		});
+		const { gatewayExecutionVersion: _freshVersion, ...legacyRelistTarget } =
+			fresh!.target;
+		await db
+			.update(tables.providerModelVerification)
+			.set({ target: legacyRelistTarget })
+			.where(eq(tables.providerModelVerification.id, fresh!.id));
+		const relist = async () =>
+			await app.request(`/airside/models/${model.id}/relist`, json(cookie));
+		expect((await relist()).status).toBe(409);
+		await db
+			.update(tables.providerModelVerification)
+			.set({ target: fresh!.target })
+			.where(eq(tables.providerModelVerification.id, fresh!.id));
+		expect((await relist()).status).toBe(200);
+	});
+
+	it("rejects an environment proof after token or endpoint rotation and accepts fresh gateway verification", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		await db
+			.update(tables.providerClaim)
+			.set({ providerKeyId: null })
+			.where(eq(tables.providerClaim.id, claim.id));
+		await db
+			.update(tables.providerKey)
+			.set({ status: "inactive" })
+			.where(eq(tables.providerKey.provider, "mistral"));
+		vi.stubEnv(
+			"LLM_MISTRAL_API_KEY",
+			["fixture", "environment", "initial"].join("-"),
+		);
+		vi.stubEnv("LLM_MISTRAL_BASE_URL", "https://api.mistral.ai");
+		const target = {
+			providerCompanyId: company.id,
+			providerId: "mistral",
+			modelName: "mistral-env-proof",
+			externalId: "native-env-proof",
+			streaming: true,
+			tools: false,
+			contextSize: 128000,
+			pricing: { inputPrice: "2e-6", outputPrice: "6e-6" },
+		};
+		let previousFingerprint: string | undefined;
+		for (const attempt of [0, 1, 2]) {
+			const queued = await app.request(
+				"/airside/model-verifications",
+				json(cookie, target),
+			);
+			expect(queued.status).toBe(202);
+			const id = (await queued.json()).verification.id as string;
+			const row = await db.query.providerModelVerification.findFirst({
+				where: { id: { eq: id } },
+			});
+			expect(row?.credentialSource).toBe("environment");
+			expect(row?.target).not.toHaveProperty("gatewayExecutionVersion");
+			expect(row?.target.credentialFingerprint).toEqual(expect.any(String));
+			if (attempt > 0) {
+				expect(row?.target.credentialFingerprint === previousFingerprint).toBe(
+					false,
+				);
+			}
+			previousFingerprint = row!.target.credentialFingerprint;
+			await db
+				.update(tables.providerModelVerification)
+				.set({
+					target: { ...row!.target, gatewayExecutionVersion: 1 },
+					status: "passed",
+					completedAt: new Date(),
+					checks: row!.checks.map((check) => ({
+						...check,
+						status: "passed" as const,
+					})),
+				})
+				.where(eq(tables.providerModelVerification.id, id));
+			if (attempt === 0) {
+				vi.stubEnv(
+					"LLM_MISTRAL_API_KEY",
+					["fixture", "environment", "rotated"].join("-"),
+				);
+			}
+			if (attempt === 1) {
+				vi.stubEnv("LLM_MISTRAL_BASE_URL", "https://mistral-api.example.com");
+			}
+			const submitted = await app.request(
+				"/airside/models",
+				json(cookie, { ...target, family: "mistral", verificationId: id }),
+			);
+			expect(submitted.status).toBe(attempt < 2 ? 409 : 201);
+		}
+	});
+
+	it("returns 404 for removed claim verification-key endpoints", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		for (const prefix of ["/airside", "/admin/airside"]) {
+			for (const method of ["PUT", "DELETE"]) {
+				const response = await app.request(
+					`${prefix}/claims/${claim.id}/verification-key`,
+					json(
+						cookie,
+						method === "PUT" ? { apiKey: "removed-key" } : undefined,
+						method,
+					),
+				);
+				expect(response.status).toBe(404);
+			}
+		}
 	});
 
 	it("carries a carrier's tool_choice narrowing and preflights an edit", async () => {
@@ -1031,7 +1636,6 @@ describe("airside provider portal", () => {
 		const queued = await app.request(
 			`/airside/models/${model.id}/verifications`,
 			json(cookie, {
-				apiKey: "carrier-preflight-key",
 				proposed: { supportedToolChoices: ["auto"], vision: true },
 			}),
 		);
@@ -1072,6 +1676,48 @@ describe("airside provider portal", () => {
 		);
 
 		await passPreflight(model.id);
+		const latest = await db.query.providerModelVerification.findFirst({
+			where: { draftModelId: { eq: model.id } },
+			orderBy: { createdAt: "desc" },
+		});
+		await db
+			.update(tables.providerModelVerification)
+			.set({
+				checks: latest!.checks.filter(
+					(check) => check.id !== "message_content",
+				),
+			})
+			.where(eq(tables.providerModelVerification.id, latest!.id));
+		expect((await patch({ vision: true })).status).toBe(409);
+		await db
+			.update(tables.providerModelVerification)
+			.set({ checks: latest!.checks })
+			.where(eq(tables.providerModelVerification.id, latest!.id));
+		// Later daily re-checks of the narrower live listing don't shadow it.
+		const dailyRuns = Array.from({ length: 60 }, () => ({
+			id: `daily-verification:2026-01-01:${crypto.randomUUID()}`,
+			providerCompanyId: company.id,
+			draftModelId: model.id,
+			target: {
+				providerId: "mistral",
+				modelName: model.modelName,
+				externalId: model.modelName,
+				streaming: true,
+				vision: false,
+				audio: false,
+				tools: false,
+				jsonOutput: false,
+				jsonOutputSchema: false,
+				reasoning: false,
+				reasoningMaxTokens: false,
+				reasoningEfforts: null,
+				webSearch: false,
+			},
+			checks: [],
+			status: "failed" as const,
+			completedAt: new Date(),
+		}));
+		await db.insert(tables.providerModelVerification).values(dailyRuns);
 		expect((await patch({ vision: true })).status).toBe(200);
 		// Only the latest run counts: a later failure blocks again.
 		await db.insert(tables.providerModelVerification).values({
@@ -1109,7 +1755,9 @@ describe("airside provider portal", () => {
 			await app.request(`/airside/models/${model.id}/relist`, json(cookie));
 		const blocked = await relist();
 		expect(blocked.status).toBe(409);
-		expect((await blocked.json()).message).toContain("before you relist");
+		expect((await blocked.json()).message).toContain(
+			"before you request a relist",
+		);
 	});
 
 	it("lists a listing's preflight history without naming our reviewers", async () => {
@@ -1123,7 +1771,7 @@ describe("airside provider portal", () => {
 
 		const carrierRun = await app.request(
 			`/airside/models/${model.id}/verifications`,
-			json(cookie, { apiKey: "carrier-history-key" }),
+			json(cookie, {}),
 		);
 		expect(carrierRun.status).toBe(202);
 		const carrierRunId = (await carrierRun.json()).verification.id;
@@ -1218,7 +1866,7 @@ describe("airside provider portal", () => {
 
 		const queued = await app.request(
 			`/airside/models/${model.id}/verifications`,
-			json(cookie, { apiKey: "carrier-preflight-key" }),
+			json(cookie, {}),
 		);
 		expect(queued.status).toBe(202);
 		const stored = await db.query.providerModelVerification.findFirst({
@@ -1232,6 +1880,40 @@ describe("airside provider portal", () => {
 			tools: true,
 		});
 		expect(stored?.checks.map((check) => check.id)).toContain("reasoning");
+	});
+
+	it("gates a web search format change behind a preflight in that format", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+
+		const created = await createModel(cookie, company.id, {
+			webSearch: true,
+			webSearchFormat: "web_search_options",
+		});
+		expect(created.status).toBe(201);
+		const { model } = await created.json();
+		expect(model).toMatchObject({
+			webSearch: true,
+			webSearchFormat: "web_search_options",
+		});
+
+		const patch = async () =>
+			await app.request(
+				`/airside/models/${model.id}`,
+				json(cookie, { webSearchFormat: "web_search_tool" }, "PATCH"),
+			);
+		// Web search proven in one shape says nothing about another.
+		await passPreflight(model.id, { webSearchFormat: "web_search_options" });
+		expect((await patch()).status).toBe(409);
+
+		await passPreflight(model.id, { webSearchFormat: "web_search_tool" });
+		const switched = await patch();
+		expect(switched.status).toBe(200);
+		expect((await switched.json()).model.webSearchFormat).toBe(
+			"web_search_tool",
+		);
 	});
 
 	it("drafts a model with an initial price filing and blocks price edits", async () => {
@@ -1320,6 +2002,206 @@ describe("airside provider portal", () => {
 		expect(res.status).toBe(404);
 	});
 
+	it("rejects listing context sizes far from the model's reference window", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const modelName = "deepseek-v4.1-flash";
+		const referenceContextSize = getReferenceContextSize(modelName)!;
+		expect(referenceContextSize).toBeGreaterThan(400_000);
+
+		const catalogue = await app.request(
+			"/airside/catalogue",
+			json(cookie, undefined, "GET"),
+		);
+		const catalogueModel = (await catalogue.json()).models.find(
+			(entry: { id: string }) => entry.id === modelName,
+		);
+		expect(catalogueModel.referenceContextSize).toBe(referenceContextSize);
+
+		for (const [contextSize, wording] of [
+			[200_000, "below"],
+			[referenceContextSize * 2, "above"],
+		] as const) {
+			const rejected = await createModel(cookie, company.id, {
+				modelName,
+				contextSize,
+			});
+			expect(rejected.status).toBe(400);
+			expect(await rejected.text()).toContain(`10% ${wording}`);
+		}
+
+		const created = await createModel(cookie, company.id, {
+			modelName,
+			contextSize: referenceContextSize,
+		});
+		expect(created.status, await created.clone().text()).toBe(201);
+		const { model } = await created.json();
+		const shrunk = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { contextSize: 200_000 }, "PATCH"),
+		);
+		expect(shrunk.status).toBe(400);
+	});
+
+	it("rejects a listing max output above its window or the model's output cap", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const modelName = "deepseek-v4.1-flash";
+		const contextSize = getReferenceContextSize(modelName)!;
+		const reference = getReferenceMaxOutput(modelName)!;
+		expect(reference).toBeLessThan(contextSize);
+
+		for (const [maxOutput, wording] of [
+			[contextSize + 1, "exceeds the"],
+			[contextSize, "generates elsewhere"],
+		] as const) {
+			const rejected = await createModel(cookie, company.id, {
+				modelName,
+				contextSize,
+				maxOutput,
+			});
+			expect(rejected.status).toBe(400);
+			expect(await rejected.text()).toContain(wording);
+		}
+
+		const created = await createModel(cookie, company.id, {
+			modelName,
+			contextSize,
+			maxOutput: reference,
+		});
+		expect(created.status, await created.clone().text()).toBe(201);
+		const { model } = await created.json();
+		const raised = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { maxOutput: contextSize }, "PATCH"),
+		);
+		expect(raised.status).toBe(400);
+	});
+
+	it("warns reviewers about a pending listing far below the reference window", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const modelName = "deepseek-v4.1-flash";
+		// Filed before submissions were checked.
+		await db.insert(tables.providerDraftModel).values({
+			id: "legacy-short-window",
+			providerCompanyId: company.id,
+			providerId: "mistral",
+			modelName,
+			externalId: modelName,
+			contextSize: 200_000,
+			streaming: true,
+			status: "draft",
+		});
+		await db.insert(tables.providerPriceFiling).values({
+			id: "legacy-short-window-filing",
+			draftModelId: "legacy-short-window",
+			providerCompanyId: company.id,
+			kind: "initial",
+			inputPrice: "1e-7",
+			outputPrice: "2e-7",
+			status: "pending",
+		});
+
+		const queue = await app.request("/admin/airside/filings?status=pending", {
+			headers: { Cookie: cookie },
+		});
+		expect((await queue.json()).filings[0].contextSizeWarning).toEqual({
+			contextSize: 200_000,
+			referenceContextSize: getReferenceContextSize(modelName),
+			deviation: "below",
+		});
+	});
+
+	it("warns reviewers about a cached input price close to the input price", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const created = await createModel(cookie, company.id, {
+			modelName: "mistral-cache-typo",
+			pricing: {
+				inputPrice: "2e-6",
+				outputPrice: "6e-6",
+				cachedInputPrice: "1.8e-6",
+				regionPrices: [
+					{ region: "eu", inputPrice: "2e-6", outputPrice: "6e-6" },
+					{
+						region: "us",
+						inputPrice: "2e-6",
+						outputPrice: "6e-6",
+						cachedInputPrice: "2e-7",
+					},
+				],
+			},
+		});
+		expect(created.status, await created.clone().text()).toBe(201);
+
+		const queue = await app.request("/admin/airside/filings?status=pending", {
+			headers: { Cookie: cookie },
+		});
+		const [filing] = (await queue.json()).filings;
+		expect(filing.cachedPriceWarnings).toEqual([
+			expect.stringContaining("Cached input costs 90% of the input price"),
+			expect.stringMatching(/^eu: Cached input costs 90%/),
+		]);
+	});
+
+	it("lets admins list and delist a listing", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const created = await createModel(cookie, company.id);
+		const { model } = await created.json();
+		await app.request(
+			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+			json(cookie),
+		);
+
+		const listed = await app.request(
+			"/admin/airside/listings?providerId=mistral",
+			{ headers: { Cookie: cookie } },
+		);
+		expect(listed.status).toBe(200);
+		const [listing] = (await listed.json()).listings;
+		expect(listing).toMatchObject({
+			id: model.id,
+			modelName: "mistral-large-3",
+			status: "active",
+			contextDeviation: null,
+			autoRouteExcluded: false,
+		});
+		expect(listing.mappingIds.length).toBeGreaterThan(0);
+
+		const delisted = await app.request(
+			`/admin/airside/listings/${model.id}/delist`,
+			json(cookie),
+		);
+		expect(delisted.status).toBe(200);
+		expect((await delisted.json()).listing).toMatchObject({
+			status: "delisted",
+			delistReason: "admin",
+			mappingIds: [],
+		});
+		const again = await app.request(
+			`/admin/airside/listings/${model.id}/delist`,
+			json(cookie),
+		);
+		expect(again.status).toBe(409);
+	});
+
 	it("runs the approval lifecycle through the admin queue", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
@@ -1341,6 +2223,8 @@ describe("airside provider portal", () => {
 			kind: "initial",
 			company: expect.objectContaining({ name: "Mistral Ops" }),
 			model: expect.objectContaining({ modelName: "mistral-large-3" }),
+			contextSizeWarning: null,
+			cachedPriceWarnings: [],
 		});
 
 		// Approve the initial filing → model activates, pricing becomes current.
@@ -1435,14 +2319,84 @@ describe("airside provider portal", () => {
 			.delete(tables.providerDraftModel)
 			.where(eq(tables.providerDraftModel.id, holder.id));
 
-		// Relisting restores service at the last approved fare, not the
-		// rejected update.
-		const relisted = await app.request(
-			`/airside/models/${model.id}/relist`,
+		// Relisting is a request: the model stays delisted until an admin
+		// approves it.
+		const requestRelist = async () =>
+			await app.request(`/airside/models/${model.id}/relist`, json(cookie));
+		const requested = await requestRelist();
+		expect(requested.status).toBe(200);
+		expect((await requested.json()).model).toMatchObject({
+			status: "delisted",
+			relistRequestedAt: expect.any(String),
+		});
+		expect(
+			await db.query.modelProviderMapping.findFirst({
+				where: { modelId: { eq: "mistral-large-3" } },
+			}),
+		).toBeFalsy();
+		expect((await requestRelist()).status).toBe(409);
+		const relistQueue = await app.request(
+			"/admin/airside/listings?relistRequested=true",
+			{ headers: { Cookie: cookie } },
+		);
+		expect((await relistQueue.json()).listings).toEqual([
+			expect.objectContaining({
+				id: model.id,
+				relistRequestedAt: expect.any(String),
+			}),
+		]);
+
+		// A rejection leaves it delisted with the admin's note.
+		const relistRejected = await app.request(
+			`/admin/airside/listings/${model.id}/relist/reject`,
+			json(cookie, { reviewNote: "Context window too small" }),
+		);
+		expect(relistRejected.status).toBe(200);
+		const afterRelistReject = await app.request(
+			`/airside/models?providerCompanyId=${company.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect((await afterRelistReject.json()).models[0]).toMatchObject({
+			status: "delisted",
+			relistRequestedAt: null,
+			relistReviewedAt: expect.any(String),
+			relistReviewNote: "Context window too small",
+		});
+
+		// The carrier can request again, and withdraw a pending request.
+		expect((await requestRelist()).status).toBe(200);
+		const withdrawn = await app.request(`/airside/models/${model.id}/relist`, {
+			method: "DELETE",
+			headers: { Cookie: cookie },
+		});
+		expect(withdrawn.status).toBe(200);
+		expect((await withdrawn.json()).model.relistRequestedAt).toBeNull();
+		expect(
+			(
+				await app.request(
+					`/admin/airside/listings/${model.id}/relist/approve`,
+					json(cookie),
+				)
+			).status,
+		).toBe(409);
+		expect((await requestRelist()).status).toBe(200);
+
+		// Approval restores service at the last approved fare, not the
+		// relistRejected update.
+		const relistApproved = await app.request(
+			`/admin/airside/listings/${model.id}/relist/approve`,
 			json(cookie),
 		);
-		expect(relisted.status).toBe(200);
-		expect((await relisted.json()).model).toMatchObject({
+		expect(relistApproved.status).toBe(200);
+		expect((await relistApproved.json()).listing).toMatchObject({
+			status: "active",
+			relistRequestedAt: null,
+		});
+		const relisted = await app.request(
+			`/airside/models?providerCompanyId=${company.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect((await relisted.json()).models[0]).toMatchObject({
 			status: "active",
 			delistedAt: null,
 			delistReason: null,
@@ -1584,6 +2538,44 @@ describe("airside provider portal", () => {
 			);
 	});
 
+	it("filters a fleet model across regions before the incident result limit", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const hour = new Date();
+		hour.setMinutes(0, 0, 0);
+		await db.insert(tables.projectHourlyModelStats).values([
+			...Array.from({ length: 201 }, (_, index) => ({
+				projectId: "test-project-id",
+				hourTimestamp: hour,
+				usedModel: `mistral/other-${index}`,
+				usedProvider: "mistral",
+				requestCount: 10,
+				upstreamErrorCount: 10,
+			})),
+			...["mistral/mistral-large-3", "mistral/mistral-large-3:eu"].map(
+				(usedModel) => ({
+					projectId: "test-project-id",
+					hourTimestamp: hour,
+					usedModel,
+					usedProvider: "mistral",
+					requestCount: 10,
+					upstreamErrorCount: 1,
+				}),
+			),
+		]);
+		const response = await app.request(
+			`/airside/incidents?providerCompanyId=${company.id}&model=mistral/mistral-large-3`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(response.status).toBe(200);
+		const body = await response.json();
+		expect(
+			body.mappings.map((row: { usedModel: string }) => row.usedModel).sort(),
+		).toEqual(["mistral/mistral-large-3", "mistral/mistral-large-3:eu"]);
+	});
+
 	it("returns per-mapping incidents scoped to claimed providers", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -1659,7 +2651,7 @@ describe("airside provider portal", () => {
 				errorDetails: {
 					statusCode: entry.statusCode,
 					statusText: "err",
-					responseText: `failed ${entry.statusCode}`,
+					responseText: `failed ${entry.statusCode} for request req_${i}a1b2c3d4e5f6a7b8`,
 				},
 				duration: 100,
 				usedMode: "credits" as const,
@@ -1798,7 +2790,7 @@ describe("airside provider portal", () => {
 			errorDetails: {
 				statusCode: 503,
 				statusText: "err",
-				responseText: "failed 503",
+				responseText: "failed 503 for request req_9a1b2c3d4e5f6a7b8",
 			},
 			duration: 100,
 			usedMode: "credits" as const,
@@ -1870,6 +2862,22 @@ describe("airside provider portal", () => {
 		const typesNotRetriedBody = await typesNotRetried.json();
 		expect(typesNotRetriedBody.sampledErrors).toBe(3);
 		expect(typesNotRetriedBody.errors).toHaveLength(2);
+
+		// Request ids are masked by default; without grouping each 503 is its
+		// own shape.
+		expect(typesBody.errors[0].responseText).toBe(
+			"failed 503 for request req_<id>",
+		);
+		const exactTypes = await app.request(`${typesBase}&groupSimilar=false`, {
+			headers: { Cookie: cookie },
+		});
+		const exactTypesBody = await exactTypes.json();
+		expect(exactTypesBody.sampledErrors).toBe(5);
+		expect(exactTypesBody.errors).toHaveLength(5);
+		const exactErrors = await app.request(`${errorsBase}&groupSimilar=false`, {
+			headers: { Cookie: cookie },
+		});
+		expect((await exactErrors.json()).errors).toHaveLength(4);
 
 		const foreignTypes = await app.request(`${typesBase}&providerId=openai`, {
 			headers: { Cookie: cookie },
@@ -2021,6 +3029,98 @@ describe("airside provider portal", () => {
 		expect((await adminTypes.json()).sampledErrors).toBe(3);
 	});
 
+	it("counts client errors on admin incidents when asked", async () => {
+		await setUserEmail("ops@mistral.ai");
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+
+		const hour = new Date();
+		hour.setMinutes(0, 0, 0);
+		await db.insert(tables.projectHourlyModelStats).values({
+			projectId: "test-project-id",
+			hourTimestamp: hour,
+			usedModel: "mistral/mistral-large-3",
+			usedProvider: "mistral",
+			requestCount: 10,
+			apiKeysRequestCount: 6,
+			errorCount: 4,
+			upstreamErrorCount: 1,
+			clientErrorCount: 3,
+		});
+		await db.insert(tables.log).values(
+			(
+				[
+					["credits", "upstream_error", "upstream down"],
+					["credits", "client_error", "bad request"],
+					["api-keys", "client_error", "bad request"],
+					["api-keys", "client_error", "bad request"],
+				] as const
+			).map(([usedMode, unifiedFinishReason, responseText], i) => ({
+				id: `client-incident-log-${i}`,
+				requestId: `client-incident-request-${i}`,
+				organizationId: "test-org-id",
+				projectId: "test-project-id",
+				apiKeyId: "test-api-key-id",
+				hasError: true,
+				unifiedFinishReason,
+				errorDetails: { statusCode: 400, statusText: "err", responseText },
+				duration: 100,
+				usedMode,
+				requestedModel: "mistral-large-3",
+				requestedProvider: "mistral",
+				usedModel: "mistral/mistral-large-3",
+				usedProvider: "mistral",
+				responseSize: 10,
+				mode: usedMode,
+			})),
+		);
+
+		const get = async (path: string) =>
+			await (await app.request(path, { headers: { Cookie: cookie } })).json();
+		const base = "/admin/airside/incidents?providerId=mistral";
+		const defaults = (await get(base)).mappings;
+		expect(defaults).toEqual([
+			expect.objectContaining({ requestCount: 4, errorCount: 1 }),
+		]);
+		expect(defaults[0]).not.toHaveProperty("clientErrorCount");
+		expect((await get(`${base}&errorScope=all`)).mappings).toEqual([
+			expect.objectContaining({
+				requestCount: 4,
+				errorCount: 2,
+				clientErrorCount: 1,
+				errorRate: 0.5,
+			}),
+		]);
+		expect(
+			(await get(`${base}&errorScope=all&includeByok=true`)).mappings,
+		).toEqual([
+			expect.objectContaining({
+				requestCount: 10,
+				errorCount: 4,
+				clientErrorCount: 3,
+			}),
+		]);
+		expect((await get(`${base}&errorScope=client`)).mappings).toEqual([
+			expect.objectContaining({ errorCount: 1, clientErrorCount: 1 }),
+		]);
+
+		const types = "/admin/airside/incidents/error-types?providerId=mistral";
+		expect((await get(types)).sampledErrors).toBe(1);
+		expect((await get(`${types}&errorScope=all`)).sampledErrors).toBe(2);
+		expect(
+			(await get(`${types}&errorScope=all&includeByok=true`)).sampledErrors,
+		).toBe(4);
+		expect(
+			(await get(`${types}&errorScope=all&errorMessage=bad%20request`))
+				.sampledErrors,
+		).toBe(1);
+
+		const errors =
+			"/admin/unstable-mappings/errors?provider=mistral&model=mistral/mistral-large-3&incidentsOnly=true";
+		expect((await get(errors)).sampledErrors).toBe(1);
+		expect((await get(`${errors}&errorScope=all`)).sampledErrors).toBe(2);
+		expect((await get(`${errors}&errorScope=client`)).sampledErrors).toBe(1);
+	});
+
 	it("gates claims on the listing fee when configured", async () => {
 		process.env.AIRSIDE_LISTING_PRICE_ID = "price_test_airside";
 		await setUserEmail("ops@mistral.ai");
@@ -2087,6 +3187,10 @@ describe("airside provider portal", () => {
 		const { providers } = await providersRes.json();
 		const mistral = providers.find((p: { id: string }) => p.id === "mistral");
 		expect(mistral.airsideLogoUrl).toBe(logoUrl);
+
+		const marksRes = await app.request("/internal/provider-marks");
+		expect(marksRes.status).toBe(200);
+		expect((await marksRes.json()).marks).toEqual({ mistral: logoUrl });
 	});
 
 	it("round-trips carrier rate limits on models", async () => {
@@ -2379,6 +3483,27 @@ describe("airside provider portal", () => {
 		expect(pausedModel.pausedAt).toEqual(expect.any(String));
 		expect(pausedModel.currentPricing).not.toBeNull();
 		expect(await mappingStatus()).toEqual(["inactive"]);
+		// Admin sees why the listing is out of service.
+		const adminListings = await app.request(
+			"/admin/airside/listings?providerId=mistral",
+			{ headers: { Cookie: cookie } },
+		);
+		expect((await adminListings.json()).listings[0]).toMatchObject({
+			status: "active",
+			pausedAt: pausedModel.pausedAt,
+		});
+		const providerDetail = await app.request("/admin/providers/mistral", {
+			headers: { Cookie: cookie },
+		});
+		expect(providerDetail.status).toBe(200);
+		expect(
+			(await providerDetail.json()).models.find(
+				(row: { modelId: string }) => row.modelId === "mistral-large-3",
+			),
+		).toMatchObject({
+			status: "inactive",
+			airsidePausedAt: pausedModel.pausedAt,
+		});
 		const pausedAgain = await app.request(
 			`/airside/models/${model.id}/pause`,
 			json(cookie),
@@ -2907,6 +4032,21 @@ describe("airside provider portal", () => {
 		const listed = await createModel(cookie, company.id);
 		expect(listed.status).toBe(201);
 		const listedModel = (await listed.json()).model;
+		// An earlier delisted listing has a relist request under review.
+		const [awaitingRelist] = await db
+			.insert(tables.providerDraftModel)
+			.values({
+				providerCompanyId: company.id,
+				providerId: "mistral",
+				modelName: "mistral-small-4",
+				externalId: "mistral-small-4",
+				family: "mistral",
+				status: "delisted",
+				delistedAt: new Date(),
+				delistReason: "removed",
+				relistRequestedAt: new Date(),
+			})
+			.returning();
 
 		const revoked = await app.request(
 			`/admin/airside/claims/${claim.id}/revoke`,
@@ -2922,6 +4062,11 @@ describe("airside provider portal", () => {
 		});
 		expect(deadModel!.status).toBe("delisted");
 		expect(deadModel!.delistReason).toBe("claim_revoked");
+		// Revocation drops relist requests that could no longer be approved.
+		const droppedRequest = await db.query.providerDraftModel.findFirst({
+			where: { id: { eq: awaitingRelist.id } },
+		});
+		expect(droppedRequest!.relistRequestedAt).toBeNull();
 		// Without an active claim the listing stays history.
 		const relist = await app.request(
 			`/airside/models/${listedModel.id}/relist`,
@@ -2962,11 +4107,12 @@ describe("airside provider portal", () => {
 			.insert(tables.provider)
 			.values({ id: providerId, name: "Test Carrier", description: "" });
 		await db.insert(tables.providerKey).values(
-			["retired-linked", "retired-platform"].map((id) => ({
+			["retired-linked", "retired-platform", "retired-carrier"].map((id) => ({
 				id,
 				provider: providerId,
 				managed: true,
 				status: "active" as const,
+				carrierSubmitted: id === "retired-carrier",
 				...encryptProviderKeyForStorage("managed-provider-test-key", id, null),
 			})),
 		);
@@ -2980,6 +4126,7 @@ describe("airside provider portal", () => {
 				matchedDomain: "example.com",
 				customBaseUrl: "https://carrier.example.com",
 				providerKeyId: "retired-linked",
+				pendingProviderKeyId: "retired-carrier",
 			})
 			.returning();
 		await db.insert(tables.providerDraftModel).values({
@@ -2996,12 +4143,24 @@ describe("airside provider portal", () => {
 		);
 		expect(res.status).toBe(200);
 		expect((await res.json()).claim.status).toBe("revoked");
+		// Admin-added platform keys stay; the carrier's own submission goes.
 		expect(
 			await db.query.providerKey.findMany({
 				where: { provider: { eq: providerId } },
-				columns: { status: true },
+				columns: { id: true, status: true },
+				orderBy: { id: "asc" },
 			}),
-		).toEqual([{ status: "active" }, { status: "active" }]);
+		).toEqual([
+			{ id: "retired-carrier", status: "deleted" },
+			{ id: "retired-linked", status: "active" },
+			{ id: "retired-platform", status: "active" },
+		]);
+		expect(
+			await db.query.providerClaim.findFirst({
+				where: { id: { eq: claim.id } },
+				columns: { providerKeyId: true, pendingProviderKeyId: true },
+			}),
+		).toEqual({ providerKeyId: "retired-linked", pendingProviderKeyId: null });
 		expect(
 			await db.query.provider.findFirst({ where: { id: { eq: providerId } } }),
 		).toBeDefined();
@@ -3021,6 +4180,130 @@ describe("airside provider portal", () => {
 				where: { id: { eq: claim.id } },
 			}),
 		).toMatchObject({ providerKeyId: "retired-linked" });
+	});
+
+	it("applies fare changes on arrival for a carrier approved for it", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const [model] = await db
+			.insert(tables.providerDraftModel)
+			.values({
+				providerCompanyId: company.id,
+				providerId: "mistral",
+				modelName: "auto-fare-model",
+				externalId: "auto-fare-model",
+				status: "active",
+			})
+			.returning();
+		await db.insert(tables.providerPriceFiling).values({
+			draftModelId: model.id,
+			providerCompanyId: company.id,
+			kind: "initial",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+			status: "approved",
+		});
+
+		const enabled = await app.request(
+			`/admin/airside/claims/${claim.id}/settings`,
+			json(cookie, { autoApproveFares: true }, "PATCH"),
+		);
+		expect(enabled.status).toBe(200);
+		expect((await enabled.json()).claim.autoApproveFares).toBe(true);
+
+		const price = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { inputPrice: "3e-6", outputPrice: "6e-6" }),
+		);
+		expect(price.status).toBe(201);
+		expect((await price.json()).filing).toMatchObject({
+			kind: "update",
+			status: "approved",
+			autoApproved: true,
+		});
+		const mapping = await db.query.modelProviderMapping.findFirst({
+			where: {
+				modelId: { eq: "auto-fare-model" },
+				providerId: { eq: "mistral" },
+			},
+		});
+		expect(Number(mapping!.inputPrice)).toBeCloseTo(3e-6, 12);
+		expect(Number(mapping!.outputPrice)).toBeCloseTo(6e-6, 12);
+
+		const fare = await app.request(
+			"/airside/routing-settings/mistral",
+			json(
+				cookie,
+				{
+					providerCompanyId: company.id,
+					discountPercent: 0.1,
+					marginPercent: 0.3,
+				},
+				"PUT",
+			),
+		);
+		expect(fare.status).toBe(201);
+		expect((await fare.json()).filing).toMatchObject({
+			status: "approved",
+			autoApproved: true,
+		});
+		const live = await db.query.providerRoutingSettings.findFirst({
+			where: { providerId: { eq: "mistral" } },
+		});
+		expect(Number(live!.discountPercent)).toBeCloseTo(0.1);
+		expect(Number(live!.marginPercent)).toBeCloseTo(0.3);
+
+		// Nothing was left for the review queue, and the history marks both.
+		const queue = await app.request("/admin/airside/filings?status=pending", {
+			headers: { Cookie: cookie },
+		});
+		const queueBody = await queue.json();
+		expect(queueBody.filings).toHaveLength(0);
+		expect(queueBody.routingPendingCount).toBe(0);
+
+		// A fare change still awaiting review blocks an automatic one.
+		await db.insert(tables.providerRoutingFiling).values({
+			providerCompanyId: company.id,
+			providerId: "mistral",
+			discountPercent: "0.2",
+			marginPercent: "0.3",
+		});
+		const blocked = await app.request(
+			"/airside/routing-settings/mistral",
+			json(
+				cookie,
+				{
+					providerCompanyId: company.id,
+					discountPercent: 0.3,
+					marginPercent: 0.3,
+				},
+				"PUT",
+			),
+		);
+		expect(blocked.status).toBe(409);
+
+		// A new listing still goes through review.
+		const [draft] = await db
+			.insert(tables.providerDraftModel)
+			.values({
+				providerCompanyId: company.id,
+				providerId: "mistral",
+				modelName: "auto-fare-draft",
+				externalId: "auto-fare-draft",
+			})
+			.returning();
+		const initial = await app.request(
+			`/airside/models/${draft.id}/price-filings`,
+			json(cookie, { inputPrice: "3e-6", outputPrice: "6e-6" }),
+		);
+		expect((await initial.json()).filing).toMatchObject({
+			kind: "initial",
+			status: "pending",
+			autoApproved: false,
+		});
 	});
 
 	it("runs fare changes through the admin approval queue", async () => {
@@ -3750,6 +5033,189 @@ describe("airside provider portal", () => {
 		expect(stored?.apiFormat).toBe("openai-responses");
 	});
 
+	it("lists a decision model for /v1/decisions and keeps it decisions-only", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const decisionListing = {
+			modelName: "mistral-decide-1",
+			decisions: true,
+			streaming: false,
+			tools: false,
+			vision: true,
+			contextSize: 8000,
+		};
+
+		// Preflight probes only what a decision model can claim.
+		const queued = await app.request(
+			"/airside/model-verifications",
+			json(cookie, {
+				providerCompanyId: company.id,
+				providerId: "mistral",
+				...decisionListing,
+				pricing: { inputPrice: "0", outputPrice: "0", requestPrice: "0.001" },
+				tools: true,
+				reasoning: true,
+			}),
+		);
+		expect(queued.status).toBe(202);
+		const { verification } = await queued.json();
+		expect(
+			verification.checks.map((check: { id: string }) => check.id),
+		).toEqual(["basic", "vision"]);
+		const stored = await db.query.providerModelVerification.findFirst({
+			where: { id: { eq: verification.id } },
+		});
+		expect(stored?.target).toMatchObject({
+			decisions: true,
+			vision: true,
+			tools: false,
+			reasoning: false,
+			streaming: false,
+		});
+
+		// Decisions bill input tokens only.
+		const priced = await createModel(cookie, company.id, {
+			...decisionListing,
+			pricing: { inputPrice: "8e-8", outputPrice: "1e-6" },
+		});
+		expect(priced.status).toBe(400);
+		expect((await priced.json()).message).toContain("output price of 0");
+
+		const created = await createModel(cookie, company.id, {
+			...decisionListing,
+			pricing: { inputPrice: "8e-8", outputPrice: "0" },
+		});
+		expect(created.status).toBe(201);
+		const { model } = await created.json();
+		expect(model).toMatchObject({
+			decisions: true,
+			streaming: false,
+			tools: false,
+			vision: true,
+		});
+
+		await app.request(
+			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+			json(cookie),
+		);
+		const mapping = await db.query.modelProviderMapping.findFirst({
+			where: { modelId: { eq: "mistral-decide-1" } },
+		});
+		expect(mapping).toMatchObject({
+			decisions: true,
+			source: "airside",
+			status: "active",
+		});
+		const catalogueModel = await db.query.model.findFirst({
+			where: { id: { eq: "mistral-decide-1" } },
+		});
+		expect(catalogueModel?.output).toEqual(["decision"]);
+
+		// A decision listing cannot pick up chat capabilities.
+		const edited = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { tools: true }, "PATCH"),
+		);
+		expect(edited.status).toBe(400);
+		expect((await edited.json()).message).toContain("tools");
+
+		// Or file cached or output fares.
+		const refiled = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, {
+				inputPrice: "9e-8",
+				outputPrice: "0",
+				cachedInputPrice: "1e-8",
+			}),
+		);
+		expect(refiled.status).toBe(400);
+
+		// A catalogue chat model cannot be listed as a decision model.
+		const chatModel = (catalogueModels as ModelDefinition[]).find(
+			(entry) =>
+				!entry.output?.includes("decision") &&
+				!entry.providers.some((mapping) => mapping.providerId === "mistral"),
+		)!;
+		const shadow = await createModel(cookie, company.id, {
+			...decisionListing,
+			modelName: chatModel.id,
+			pricing: { inputPrice: "8e-8", outputPrice: "0" },
+		});
+		expect(shadow.status).toBe(409);
+		expect((await shadow.json()).message).toContain("a chat model");
+	});
+
+	it("relists only one kind when opposite-kind relists race", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const listings = [
+			{ suffix: "chat", decisions: false },
+			{ suffix: "decide", decisions: true },
+		];
+		for (const { suffix, decisions } of listings) {
+			await db.insert(tables.providerCompany).values({
+				id: `race-company-${suffix}`,
+				name: `Race ${suffix}`,
+			});
+			await db.insert(tables.providerClaim).values({
+				id: `race-claim-${suffix}`,
+				providerCompanyId: `race-company-${suffix}`,
+				providerId: `race-${suffix}`,
+				kind: "custom",
+				matchedDomain: `race-${suffix}.ai`,
+				customName: `Race ${suffix}`,
+				customBaseUrl: `https://api.race-${suffix}.ai`,
+				status: "active",
+			});
+			await db.insert(tables.providerDraftModel).values({
+				id: `race-model-${suffix}`,
+				providerCompanyId: `race-company-${suffix}`,
+				providerId: `race-${suffix}`,
+				modelName: "race-contested-1",
+				externalId: "race-contested-1",
+				family: "race",
+				decisions,
+				streaming: !decisions,
+				status: "delisted",
+				delistedAt: new Date(),
+				delistReason: "removed",
+				relistRequestedAt: new Date(),
+			});
+			await db.insert(tables.providerPriceFiling).values({
+				draftModelId: `race-model-${suffix}`,
+				providerCompanyId: `race-company-${suffix}`,
+				kind: "initial",
+				inputPrice: "1e-7",
+				outputPrice: decisions ? "0" : "2e-7",
+				status: "approved",
+			});
+		}
+
+		const results = await Promise.all(
+			listings.map(({ suffix }) =>
+				app.request(
+					`/admin/airside/listings/race-model-${suffix}/relist/approve`,
+					json(cookie),
+				),
+			),
+		);
+		expect(results.map((res) => res.status).sort()).toEqual([200, 409]);
+		const live = await db.query.providerDraftModel.findMany({
+			where: {
+				modelName: { eq: "race-contested-1" },
+				status: { eq: "active" },
+			},
+		});
+		expect(live).toHaveLength(1);
+		const model = await db.query.model.findFirst({
+			where: { id: { eq: "race-contested-1" } },
+		});
+		expect(model?.output).toEqual(live[0].decisions ? ["decision"] : ["text"]);
+	});
+
 	it("stores reasoning efforts and audio on a listing", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -4004,6 +5470,28 @@ describe("airside provider portal", () => {
 		});
 	});
 
+	it("requires a prompt-caching preflight for a cached input price", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const res = await createModel(
+			cookie,
+			company.id,
+			{
+				modelName: "mistral-uncached-x",
+				pricing: {
+					inputPrice: "2e-6",
+					outputPrice: "6e-6",
+					cachedInputPrice: "5e-7",
+				},
+			},
+			false,
+		);
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("changed after verification");
+	});
+
 	it("imports catalogue models as managed listings", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -4129,8 +5617,17 @@ describe("airside provider portal", () => {
 		});
 
 		await passPreflight(listing!.id);
-		const relisted = await app.request(
+		const requested = await app.request(
 			`/airside/models/${listing!.id}/relist`,
+			json(cookie),
+		);
+		expect(requested.status).toBe(200);
+		expect(await canonicalMapping()).toMatchObject({
+			source: "airside",
+			status: "inactive",
+		});
+		const relisted = await app.request(
+			`/admin/airside/listings/${listing!.id}/relist/approve`,
 			json(cookie),
 		);
 		expect(relisted.status).toBe(200);
@@ -4356,6 +5853,22 @@ describe("airside provider portal", () => {
 		expect(imported).toContain("qwen-image-3.0");
 	});
 
+	it("skips catalogue mappings with peak-hour pricing", async () => {
+		await setUserEmail("ops@deepseek.com");
+		const company = await createCompany(cookie, "DeepSeek");
+		await claimProvider(cookie, company.id, "deepseek");
+		await activateClaim("deepseek");
+
+		const res = await app.request(
+			"/airside/models/import",
+			json(cookie, { providerCompanyId: company.id, providerId: "deepseek" }),
+		);
+		expect(res.status).toBe(200);
+		const { imported, skipped } = await res.json();
+		expect(skipped).toContain("deepseek-v4-pro");
+		expect(imported).not.toContain("deepseek-v4-pro");
+	});
+
 	it("round-trips the carrier rate limit scope", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -4575,7 +6088,7 @@ describe("airside provider portal", () => {
 			);
 
 		// Pending registrations publish nothing.
-		expect((await listed()).airsideProfile).toBeNull();
+		expect(await listed()).toBeUndefined();
 		await activateClaim("acme-sky");
 		expect((await listed()).airsideProfile).toEqual({
 			website: carrierProfile.website,
@@ -4592,7 +6105,16 @@ describe("airside provider portal", () => {
 				soc2: 0,
 				iso27001: null,
 			},
+			compliance: null,
 		});
+		const search = await app.request("/internal/models/search?q=acme");
+		expect(search.status).toBe(200);
+		const result = (await search.json()) as {
+			providers: Array<{ id: string }>;
+		};
+		expect(
+			result.providers.some((provider) => provider.id === "acme-sky"),
+		).toBe(true);
 	});
 
 	it("reports missing profile fields on legacy custom claims", async () => {
@@ -4784,26 +6306,46 @@ describe("airside provider portal", () => {
 	function stubCarrierUpstream(workingKeys: Set<string>) {
 		const upstream = vi.fn(
 			async (_url: string | URL | Request, init?: RequestInit) => {
-				const token = new Headers(init?.headers).get("authorization");
-				return token && workingKeys.has(token.replace("Bearer ", ""))
-					? Response.json({
-							id: "chatcmpl-1",
-							object: "chat.completion",
-							model: "sky",
-							choices: [
-								{
-									index: 0,
-									message: { role: "assistant", content: "OK" },
-									finish_reason: "stop",
-								},
-							],
-						})
-					: Response.json(
-							{ error: { message: "Invalid API key" } },
-							{ status: 401 },
-						);
+				const headers = String(_url).endsWith("/v1/internal/airside/inference")
+					? openAirsideInference(
+							JSON.parse(String(init?.body)),
+							"fixture-operator-token",
+						).payload.headers
+					: init?.headers;
+				const token = new Headers(headers).get("authorization");
+				const response =
+					token && workingKeys.has(token.replace("Bearer ", ""))
+						? Response.json({
+								id: "chatcmpl-1",
+								object: "chat.completion",
+								model: "sky",
+								choices: [
+									{
+										index: 0,
+										message: { role: "assistant", content: "OK" },
+										finish_reason: "stop",
+									},
+								],
+							})
+						: Response.json(
+								{ error: { message: "Invalid API key" } },
+								{ status: 401 },
+							);
+				if (String(_url).endsWith("/v1/internal/airside/inference")) {
+					const { envelope } = openAirsideInference(
+						JSON.parse(String(init?.body)),
+						"fixture-operator-token",
+					);
+					response.headers.set(
+						"x-airside-inference",
+						signAirsideInferenceResponse(envelope, response.status),
+					);
+				}
+				return response;
 			},
 		);
+		vi.stubEnv("AIRSIDE_GATEWAY_API_KEY", "fixture-operator-token");
+		vi.stubEnv("GATEWAY_URL", "https://gateway.example.com");
 		vi.stubGlobal("fetch", upstream);
 		return upstream;
 	}
@@ -4817,65 +6359,200 @@ describe("airside provider portal", () => {
 			`/admin/airside/claims/${claim.id}/approve`,
 			json(cookie),
 		);
-		// The testing key preflight runs on, saved like any pasted one.
-		await app.request(
-			`/airside/claims/${claim.id}/verification-key`,
-			json(cookie, { apiKey: "sk-acme-sky-testing-key" }, "PUT"),
-		);
+
 		return { company, claim: claim as { id: string } };
 	}
 
-	const sky = (modelName: string, providerKey?: string) => ({
+	const sky = (modelName: string, providerApiKey?: string) => ({
 		providerId: "acme-sky",
 		modelName,
-		...(providerKey ? { providerKey } : {}),
+		...(providerApiKey ? { providerApiKey } : {}),
 	});
 
-	it("files the provider key with the first model and serves it once approved", async () => {
+	it("rotates an initial pending key and rejects credential overrides and stale proofs", async () => {
 		const { company, claim } = await approvedCarrier();
-		// Registration and approval collect no provider key.
+		const pricing = { inputPrice: "2e-6", outputPrice: "6e-6" };
+		const target = {
+			providerCompanyId: company.id,
+			providerId: "acme-sky",
+			modelName: "sky-initial",
+			externalId: "sky-native",
+			contextSize: 256000,
+			streaming: true,
+			tools: true,
+			pricing,
+		};
+		const queue = async (body: Record<string, unknown>) =>
+			await app.request("/airside/model-verifications", json(cookie, body));
+		const { pricing: _pricing, ...unpriced } = target;
 		expect(
-			await db.query.providerKey.findMany({
-				where: { provider: { eq: "acme-sky" } },
+			(await queue({ ...unpriced, providerApiKey: "initial-key" })).status,
+		).toBe(400);
+		expect((await queue(target)).status).toBe(400);
+		expect(
+			(await queue({ ...target, apiKey: "obsolete-override" })).status,
+		).toBe(400);
+		const first = await queue({ ...target, providerApiKey: "initial-key" });
+		expect(first.status).toBe(202);
+		const firstId = (await first.json()).verification.id as string;
+		const old = await db.query.providerClaim.findFirst({
+			where: { id: { eq: claim.id } },
+		});
+		const pending = await db.query.providerKey.findFirst({
+			where: { id: { eq: old!.pendingProviderKeyId! } },
+		});
+		expect(pending).toMatchObject({
+			managed: true,
+			status: "inactive",
+			carrierSubmitted: true,
+		});
+		expect(readProviderKey(pending!) === "initial-key").toBe(true);
+		const proof = await db.query.providerModelVerification.findFirst({
+			where: { id: { eq: firstId } },
+		});
+		expect(proof?.credentialCiphertext).toBeNull();
+		expect(proof?.target).not.toHaveProperty("gatewayExecutionVersion");
+		expect(proof?.target).toMatchObject({
+			pricing,
+			providerKeyId: pending!.id,
+			credentialFingerprint: expect.any(String),
+		});
+		await db
+			.update(tables.providerModelVerification)
+			.set({
+				target: { ...proof!.target, gatewayExecutionVersion: 1 },
+				status: "passed",
+				checks: [
+					{ id: "basic", label: "Basic", status: "passed" },
+					{ id: "message_content", label: "Message content", status: "passed" },
+				],
+				completedAt: new Date(),
+			})
+			.where(eq(tables.providerModelVerification.id, firstId));
+		const second = await queue({
+			...target,
+			providerApiKey: "replacement-key",
+		});
+		expect(second.status).toBe(202);
+		const current = await db.query.providerClaim.findFirst({
+			where: { id: { eq: claim.id } },
+		});
+		expect(current?.pendingProviderKeyId === pending!.id).toBe(false);
+		expect(
+			(
+				await db.query.providerKey.findFirst({
+					where: { id: { eq: pending!.id } },
+				})
+			)?.status,
+		).toBe("deleted");
+		const submission = {
+			...target,
+			verificationId: firstId,
+			family: "mistral",
+		};
+		for (const field of ["apiKey", "providerKey", "providerApiKey"]) {
+			const rejected = await app.request(
+				"/airside/models",
+				json(cookie, { ...submission, [field]: "forbidden-override" }),
+			);
+			expect(rejected.status).toBe(400);
+		}
+		const stale = await app.request(
+			"/airside/models",
+			json(cookie, submission),
+		);
+		expect(stale.status).toBe(409);
+		expect(
+			await db.query.providerDraftModel.findMany({
+				where: { providerId: { eq: "acme-sky" } },
 			}),
 		).toHaveLength(0);
-		const upstream = stubCarrierUpstream(new Set(["sk-acme-sky-serving-key"]));
+	});
 
+	it("checks provider model restrictions against the public id rather than upstream id", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const claim = await claimProvider(cookie, company.id);
+		await activateClaim();
+		const linked = await db.query.providerClaim.findFirst({
+			where: { id: { eq: claim.id } },
+		});
+		const target = {
+			providerCompanyId: company.id,
+			providerId: "mistral",
+			modelName: "mistral-public-only",
+			externalId: "native-upstream-only",
+			pricing: { inputPrice: "2e-6", outputPrice: "6e-6" },
+		};
+		await db
+			.update(tables.providerKey)
+			.set({ allowedModels: [target.externalId] })
+			.where(eq(tables.providerKey.id, linked!.providerKeyId!));
+		expect(
+			(await app.request("/airside/model-verifications", json(cookie, target)))
+				.status,
+		).toBe(400);
+		await db
+			.update(tables.providerKey)
+			.set({ allowedModels: [target.modelName] })
+			.where(eq(tables.providerKey.id, linked!.providerKeyId!));
+		expect(
+			(await app.request("/airside/model-verifications", json(cookie, target)))
+				.status,
+		).toBe(202);
+	});
+
+	it("does not accept an initial credential override when a linked provider key exists", async () => {
+		const { company, claim } = await approvedCarrier();
+		await seedCarrierKey(claim.id, "acme-sky");
+		const target = {
+			providerCompanyId: company.id,
+			...sky("sky-no-override"),
+			pricing: { inputPrice: "2e-6", outputPrice: "6e-6" },
+		};
+		const rejected = await app.request(
+			"/airside/model-verifications",
+			json(cookie, { ...target, providerApiKey: "forbidden-override" }),
+		);
+		expect(rejected.status).toBe(400);
+		expect(
+			(await app.request("/airside/model-verifications", json(cookie, target)))
+				.status,
+		).toBe(202);
+	});
+
+	it("rejects supplied keys on existing listing verification", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		for (const field of ["apiKey", "providerApiKey", "providerKey"]) {
+			const response = await app.request(
+				`/airside/models/${model.id}/verifications`,
+				json(cookie, { [field]: "forbidden-override" }),
+			);
+			expect(response.status).toBe(400);
+		}
+		const valid = await app.request(
+			`/airside/models/${model.id}/verifications`,
+			json(cookie, {}),
+		);
+		expect(valid.status).toBe(202);
+	});
+
+	it("files one provider key during preflight and serves it after listing approval", async () => {
+		const { company, claim } = await approvedCarrier();
+		const upstream = stubCarrierUpstream(new Set(["sk-acme-sky-serving-key"]));
 		const missing = await createModel(cookie, company.id, sky("sky-large"));
 		expect(missing.status).toBe(400);
-		expect((await missing.json()).message).toContain("Add your provider key");
-		const sameAsTesting = await createModel(
-			cookie,
-			company.id,
-			sky("sky-large", "sk-acme-sky-testing-key"),
-		);
-		expect(sameAsTesting.status).toBe(400);
-		expect((await sameAsTesting.json()).message).toContain(
-			"two different keys",
-		);
-		const broken = await createModel(
-			cookie,
-			company.id,
-			sky("sky-large", "sk-acme-sky-broken"),
-		);
-		expect(broken.status).toBe(400);
-		const brokenBody = await broken.json();
-		expect(brokenBody.message).toContain("smoke test against sky-large");
-		expect(brokenBody.message).not.toContain("sk-acme-sky-broken");
-		expect(
-			await db.query.providerKey.findMany({
-				where: { provider: { eq: "acme-sky" } },
-			}),
-		).toHaveLength(0);
-
 		const first = await createModel(
 			cookie,
 			company.id,
 			sky("sky-large", "sk-acme-sky-serving-key"),
 		);
 		expect(first.status).toBe(201);
-		const [url] = upstream.mock.calls.at(-1)!;
-		expect(String(url)).toBe("https://api.acme-sky.ai/v1/chat/completions");
+		expect(upstream).not.toHaveBeenCalled();
 		const [key] = await db.query.providerKey.findMany({
 			where: { provider: { eq: "acme-sky" } },
 		});
@@ -4883,69 +6560,28 @@ describe("airside provider portal", () => {
 			managed: true,
 			organizationId: null,
 			status: "inactive",
+			carrierSubmitted: true,
 		});
-		expect(key.tokenCiphertext).not.toContain("sk-acme-sky-serving-key");
-		expect(readProviderKey(key)).toBe("sk-acme-sky-serving-key");
-
-		// The first key is reviewed with the first model: it cannot be dropped.
-		expect(
-			(
-				await app.request(
-					`/airside/claims/${claim.id}/provider-key`,
-					json(cookie, undefined, "DELETE"),
-				)
-			).status,
-		).toBe(409);
-		expect(
-			(
-				await app.request(
-					`/admin/airside/claims/${claim.id}/provider-key/reject`,
-					json(cookie),
-				)
-			).status,
-		).toBe(409);
-
-		// Later models probe the key on file instead of taking another one.
-		const extraKey = await createModel(
-			cookie,
-			company.id,
-			sky("sky-small", "sk-acme-sky-other"),
-		);
-		expect(extraKey.status).toBe(400);
-		expect((await extraKey.json()).message).toContain("already on file");
-		expect(
-			(await createModel(cookie, company.id, sky("sky-small"))).status,
-		).toBe(201);
-
-		// Approving the first model puts its provider key into service.
+		expect(readProviderKey(key) === "sk-acme-sky-serving-key").toBe(true);
+		const extra = await createModel(cookie, company.id, sky("sky-small"));
+		expect(extra.status).toBe(201);
 		const { model } = await first.json();
 		const approved = await app.request(
 			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
 			json(cookie),
 		);
 		expect(approved.status).toBe(200);
-		const live = await db.query.providerKey.findFirst({
-			where: { id: { eq: key.id } },
-		});
-		expect(live?.status).toBe("active");
-		const liveClaim = await db.query.providerClaim.findFirst({
+		const savedClaim = await db.query.providerClaim.findFirst({
 			where: { id: { eq: claim.id } },
 		});
-		expect(liveClaim).toMatchObject({
+		expect(savedClaim).toMatchObject({
 			providerKeyId: key.id,
 			pendingProviderKeyId: null,
 		});
-
-		// Revoking the carrier retires its key.
-		const revoked = await app.request(
-			`/admin/airside/claims/${claim.id}/revoke`,
-			json(cookie, {}),
-		);
-		expect(revoked.status).toBe(200);
-		const retired = await db.query.providerKey.findFirst({
+		const active = await db.query.providerKey.findFirst({
 			where: { id: { eq: key.id } },
 		});
-		expect(retired?.status).toBe("deleted");
+		expect(active?.status).toBe("active");
 	});
 
 	it("replaces the provider key only after a smoke test and admin approval", async () => {
@@ -4977,15 +6613,8 @@ describe("airside provider portal", () => {
 			where: { provider: { eq: "acme-sky" } },
 		});
 
-		// The testing key and the live key are not valid replacements.
-		expect((await submit("sk-acme-sky-testing-key")).status).toBe(400);
+		// Reusing the current provider key is not a replacement.
 		expect((await submit("sk-acme-sky-serving-key")).status).toBe(400);
-		// Nor can the testing key become the provider key the other way round.
-		const sameTestingKey = await app.request(
-			`/airside/claims/${claim.id}/verification-key`,
-			json(cookie, { apiKey: "sk-acme-sky-serving-key" }, "PUT"),
-		);
-		expect(sameTestingKey.status).toBe(400);
 		// A key that fails the smoke test never reaches review.
 		const broken = await submit("sk-acme-sky-broken");
 		expect(broken.status).toBe(400);
@@ -5001,7 +6630,7 @@ describe("airside provider portal", () => {
 			where: { provider: { eq: "acme-sky" } },
 		});
 		const byToken = new Map(keys.map((k) => [readProviderKey(k), k]));
-		expect(byToken.get("sk-acme-sky-broken")).toBeUndefined();
+		expect(byToken.get("sk-acme-sky-broken")?.status).toBe("deleted");
 		expect(byToken.get("sk-acme-sky-rotated-1")?.status).toBe("deleted");
 		const pending = byToken.get("sk-acme-sky-rotated-2")!;
 		expect(pending.status).toBe("inactive");
@@ -5064,6 +6693,54 @@ describe("airside provider portal", () => {
 		expect(remaining.map((k) => k.id)).toEqual([pending.id]);
 	});
 
+	it("smoke-tests a replacement provider key against a listing in service", async () => {
+		const { company, claim } = await approvedCarrier();
+		const upstream = stubCarrierUpstream(
+			new Set(["sk-acme-sky-serving-key", "sk-acme-sky-rotated"]),
+		);
+		const approve = async (res: Response) => {
+			const { model } = await res.json();
+			const approved = await app.request(
+				`/admin/airside/filings/${model.pendingFiling.id}/approve`,
+				json(cookie),
+			);
+			expect(approved.status).toBe(200);
+			return model as { id: string };
+		};
+		await approve(
+			await createModel(
+				cookie,
+				company.id,
+				sky("sky-large", "sk-acme-sky-serving-key"),
+			),
+		);
+		// The newest listing is paused, so it may no longer be served upstream.
+		const newest = await approve(
+			await createModel(cookie, company.id, sky("sky-small")),
+		);
+		const paused = await app.request(
+			`/airside/models/${newest.id}/pause`,
+			json(cookie),
+		);
+		expect(paused.status).toBe(200);
+
+		upstream.mockClear();
+		const res = await app.request(
+			`/airside/claims/${claim.id}/provider-key`,
+			json(cookie, { apiKey: "sk-acme-sky-rotated" }, "PUT"),
+		);
+		expect(res.status).toBe(200);
+		const targets = upstream.mock.calls.map(
+			([, init]) =>
+				openAirsideInference(
+					JSON.parse(String(init?.body)),
+					"fixture-operator-token",
+				).payload.target.modelName,
+		);
+		expect(targets.length).toBeGreaterThan(0);
+		expect(targets.every((name) => name === "sky-large")).toBe(true);
+	});
+
 	it("lets an admin set or override a carrier's provider key", async () => {
 		const { company, claim } = await approvedCarrier();
 		stubCarrierUpstream(new Set(["sk-admin-set"]));
@@ -5085,20 +6762,12 @@ describe("airside provider portal", () => {
 				})
 			)?.providerKeyId;
 
-		// The testing key never serves traffic, from admin either.
-		const reused = await app.request(
-			"/admin/provider-credentials",
-			json(cookie, { provider: "acme-sky", token: "sk-acme-sky-testing-key" }),
-		);
-		expect(reused.status).toBe(400);
-
-		// A carrier without a key gets the admin's credential linked.
 		const set = await create("sk-admin-set");
-		const rotatedToTesting = await app.request(
+		const rotatedToLegacy = await app.request(
 			`/admin/provider-credentials/${set.id}`,
 			json(cookie, { token: "sk-acme-sky-testing-key" }, "PATCH"),
 		);
-		expect(rotatedToTesting.status).toBe(400);
+		expect(rotatedToLegacy.status).toBe(200);
 		expect(set.carrierKey).toBe(true);
 		expect(await linkedKeyId()).toBe(set.id);
 		// The carrier no longer has to file one with its first model.
@@ -5128,32 +6797,22 @@ describe("airside provider portal", () => {
 		expect(await linkedKeyId()).toBeNull();
 	});
 
-	it("smoke-tests the serving key against every new listing", async () => {
+	it("does not repeat verification or accept a key override when submitting a listing", async () => {
 		const { company } = await approvedCarrier();
-		const workingKeys = new Set(["sk-acme-sky-serving-key"]);
-		stubCarrierUpstream(workingKeys);
-		const first = await createModel(
-			cookie,
-			company.id,
-			sky("sky-large", "sk-acme-sky-serving-key"),
-		);
-		const { model } = await first.json();
-		await app.request(
-			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
-			json(cookie),
-		);
-
-		// The account behind the serving key lost access upstream.
-		workingKeys.clear();
-		const blocked = await createModel(cookie, company.id, sky("sky-small"));
-		expect(blocked.status).toBe(400);
-		expect((await blocked.json()).message).toContain(
-			"smoke test against sky-small",
-		);
-		workingKeys.add("sk-acme-sky-serving-key");
+		const upstream = stubCarrierUpstream(new Set(["sk-acme-sky-serving-key"]));
+		expect(
+			(
+				await createModel(
+					cookie,
+					company.id,
+					sky("sky-large", "sk-acme-sky-serving-key"),
+				)
+			).status,
+		).toBe(201);
 		expect(
 			(await createModel(cookie, company.id, sky("sky-small"))).status,
 		).toBe(201);
+		expect(upstream).not.toHaveBeenCalled();
 	});
 
 	it("records an email-matched domain without granting it to the company", async () => {
@@ -5607,3 +7266,43 @@ describe("airside provider portal", () => {
 		expect((await afterRemoval.json()).companies).toHaveLength(0);
 	});
 });
+async function seedCarrierKey(
+	claimId: string,
+	providerId: string,
+	token = "carrier-provider-key",
+) {
+	const id = `carrier-key-${crypto.randomUUID()}`;
+	await db.insert(tables.providerKey).values({
+		id,
+		provider: providerId,
+		managed: true,
+		carrierSubmitted: true,
+		...encryptProviderKeyForStorage(token, id, null),
+	});
+	await db
+		.update(tables.providerClaim)
+		.set({ providerKeyId: id })
+		.where(eq(tables.providerClaim.id, claimId));
+	return id;
+}
+async function verificationIdentity(
+	providerId: string,
+	modelName = "fixture-model",
+) {
+	const claim = await db.query.providerClaim.findFirst({
+		where: { providerId: { eq: providerId }, status: { eq: "active" } },
+	});
+	if (!claim?.providerKeyId && !claim?.pendingProviderKeyId) {
+		return {};
+	}
+	const credential = await resolveVerificationCredential(
+		{ providerId, modelName } as Parameters<
+			typeof resolveVerificationCredential
+		>[0],
+		claim,
+	);
+	return {
+		providerKeyId: credential.providerKeyId,
+		credentialFingerprint: credential.credentialFingerprint,
+	};
+}

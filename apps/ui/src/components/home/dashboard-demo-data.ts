@@ -325,10 +325,13 @@ function buildBucket(
 			model.provider === "anthropic" || model.provider === "aws-bedrock"
 				? Math.round(inputTokens * 0.04)
 				: 0;
-		const uncachedCost = (inputTokens - cachedTokens) * model.inputPrice;
+		const uncachedCost =
+			(inputTokens - cachedTokens - cacheWriteTokens) * model.inputPrice;
+		// Anthropic-style cache writes bill at 1.25x the input rate.
+		const cacheWriteCost = cacheWriteTokens * model.inputPrice * 1.25;
 		const cachedCost = cachedTokens * model.cachedInputPrice;
 		const completionCost = outputTokens * model.outputPrice;
-		const cost = uncachedCost + cachedCost + completionCost;
+		const cost = uncachedCost + cachedCost + cacheWriteCost + completionCost;
 		const apiKeysRequestCount = Math.round(requestCount * model.byokShare);
 		return {
 			id: model.id,
@@ -340,6 +343,10 @@ function buildBucket(
 			cacheWriteTokens,
 			totalTokens: inputTokens + outputTokens,
 			cost: round(cost),
+			inputCost: round(uncachedCost),
+			outputCost: round(completionCost),
+			cachedInputCost: round(cachedCost),
+			cacheWriteInputCost: round(cacheWriteCost),
 			creditsRequestCount: requestCount - apiKeysRequestCount,
 			apiKeysRequestCount,
 			creditsCost: round(cost * (1 - model.byokShare)),
@@ -361,15 +368,10 @@ function buildBucket(
 	const creditsRequestCount = sum((row) => row.creditsRequestCount);
 	const apiKeysRequestCount = sum((row) => row.apiKeysRequestCount);
 
-	let inputCost = 0;
-	let outputCost = 0;
-	let cachedInputCost = 0;
-	modelBreakdown.forEach((row, index) => {
-		const model = MODELS[index];
-		inputCost += (row.inputTokens - row.cachedTokens) * model.inputPrice;
-		cachedInputCost += row.cachedTokens * model.cachedInputPrice;
-		outputCost += row.outputTokens * model.outputPrice;
-	});
+	const inputCost = sum((row) => row.inputCost);
+	const outputCost = sum((row) => row.outputCost);
+	const cachedInputCost = sum((row) => row.cachedInputCost);
+	const cacheWriteInputCost = sum((row) => row.cacheWriteInputCost);
 
 	const errorRate = errorSpike
 		? vary(0.021, 0.004, seed * 3)
@@ -431,7 +433,7 @@ function buildBucket(
 		imageOutputCost: 0,
 		videoOutputCost: 0,
 		cachedInputCost: round(cachedInputCost),
-		cacheWriteInputCost: 0,
+		cacheWriteInputCost: round(cacheWriteInputCost),
 		errorCount,
 		clientErrorCount,
 		errorRate:
@@ -1622,9 +1624,9 @@ export const USAGE_ALERTS = [
 	},
 	{
 		id: "ntf_2",
-		title: "Fireworks AI is experiencing errors",
+		title: "kimi-k2 on Fireworks AI is experiencing errors",
 		message:
-			"Recent requests to Fireworks AI show elevated upstream errors. This provider served your traffic in the last 30 days. Check its status and consider another provider while it recovers.",
+			'42% of requests to fireworks/kimi-k2 failed over the last 15m (63 of 150). Project "Production" used it in the last 4h. Check the provider status and consider another provider for this model while it recovers.',
 		agoMinutes: 95,
 		unread: true,
 	},

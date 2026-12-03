@@ -5,6 +5,11 @@ date: 2025-09-08
 title: How to Configure Claude Code to Use Any Model via LLM Gateway
 summary: Use GPT-5, Gemini, or any model with Claude Code. Three environment variables, zero code changes.
 categories: ["Guides"]
+faqs:
+  - question: "Can Claude Code use models other than Claude?"
+    answer: "Yes. Point Claude Code at LLM Gateway with three environment variables and it can use any model in the catalogue that supports tool calling. No code changes are needed."
+  - question: "Why route Claude Code through LLM Gateway?"
+    answer: "You can use a cheaper model for routine tasks and a stronger one for complex reasoning, switch models by changing an environment variable, and see what each coding session costs."
 image:
   src: "/blog/how-to-configure-claude-code-with-llmgateway.png"
   alt: "Configure Claude Code with LLM Gateway"
@@ -45,12 +50,12 @@ claude
 
 Browse [models with tool calling support](https://llmgateway.io/models?filters=1&tools=true). Here are popular choices:
 
-| Model                                | Best For                                    | Cost |
-| ------------------------------------ | ------------------------------------------- | ---- |
-| `openai/gpt-5`                       | Complex reasoning, flagship performance     | $$$  |
-| `anthropic/claude-sonnet-4-20250514` | Balanced performance and cost               | $$   |
-| `gpt-4o-mini`                        | Routine tasks, cost-conscious usage         | $    |
-| `glm-4.5v`                           | Similar quality, 50-70% cheaper than Claude | $    |
+| Model                         | Best For                                    | Cost |
+| ----------------------------- | ------------------------------------------- | ---- |
+| `openai/gpt-5`                | Complex reasoning, flagship performance     | $$$  |
+| `anthropic/claude-sonnet-4-6` | Balanced performance and cost               | $$   |
+| `gpt-4o-mini`                 | Routine tasks, cost-conscious usage         | $    |
+| `glm-4.5v`                    | Similar quality, 50-70% cheaper than Claude | $    |
 
 <BlogCta variant="devpass" location="mid_article" />
 
@@ -65,7 +70,7 @@ You can easily switch models by updating the environment variable:
 export ANTHROPIC_MODEL=gpt-4o-mini
 
 # Switch to Claude Sonnet for complex reasoning
-export ANTHROPIC_MODEL=claude-3-5-sonnet-20241022
+export ANTHROPIC_MODEL=claude-sonnet-4-6
 ```
 
 To see the full list of models available to you, check out [models with tool calls](https://llmgateway.io/models?filters=1&tools=true)

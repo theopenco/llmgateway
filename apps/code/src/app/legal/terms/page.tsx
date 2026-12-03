@@ -2,12 +2,25 @@ import Link from "next/link";
 
 import { LegalSummary } from "@/components/LegalSummary";
 
+import {
+	DEV_PLAN_DAILY_PERCENT,
+	DEV_PLAN_INCLUDED_RESET_PASSES,
+	DEV_PLAN_PREMIUM_WEEKLY_PERCENT,
+	DEV_PLAN_RENEWAL_ROLLOVER_PERCENT,
+	DEV_PLAN_RESET_PASS_PRICES,
+	getDevPlanCreditsLimit,
+	getDevPlanRenewalRolloverCap,
+	SELF_REFUND_USAGE_PERCENT,
+	SELF_REFUND_WINDOW_DAYS,
+	type DevPlanTier,
+} from "@llmgateway/shared";
+
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
 	title: "Terms of Use",
 	description:
-		"Supplemental DevPass Terms of Use for the flat-rate subscription: fair-use limits, one account per developer, approved coding tools, and AI provider policies. Coding-agent-only scope applies from October 15, 2026.",
+		"Supplemental DevPass Terms of Use for the flat-rate subscription: fair-use limits, one account per developer, approved coding tools, and AI provider policies. DevPass is licensed for coding agents only.",
 	alternates: { canonical: "/legal/terms" },
 	openGraph: {
 		title: "DevPass Supplemental Terms of Use",
@@ -18,14 +31,53 @@ export const metadata: Metadata = {
 	},
 };
 
+const TIERS: DevPlanTier[] = ["lite", "pro", "max"];
+
+function percent(fraction: number): string {
+	return `${Math.round(fraction * 100)}%`;
+}
+
 export default function TermsPage() {
+	const rolloverPercent = percent(DEV_PLAN_RENEWAL_ROLLOVER_PERCENT);
+	const allowanceRows: { label: string; values: string[] }[] = [
+		{
+			label: "Standard monthly allowance (provider-rate usage)",
+			values: TIERS.map((tier) => `$${getDevPlanCreditsLimit(tier)}`),
+		},
+		{
+			label: `Maximum carry-over at renewal (${rolloverPercent})`,
+			values: TIERS.map(
+				(tier) =>
+					`$${getDevPlanRenewalRolloverCap(getDevPlanCreditsLimit(tier))}`,
+			),
+		},
+		{
+			label: "Daily cap across all models (rolling 24 hours)",
+			values: TIERS.map((tier) => percent(DEV_PLAN_DAILY_PERCENT[tier])),
+		},
+		{
+			label: "Premium weekly cap",
+			values: TIERS.map((tier) =>
+				percent(DEV_PLAN_PREMIUM_WEEKLY_PERCENT[tier]),
+			),
+		},
+		{
+			label: "Price per Reset Pass",
+			values: TIERS.map((tier) => `$${DEV_PLAN_RESET_PASS_PRICES[tier]}`),
+		},
+		{
+			label: "Included Reset Passes per billing cycle",
+			values: TIERS.map((tier) => String(DEV_PLAN_INCLUDED_RESET_PASSES[tier])),
+		},
+	];
+
 	return (
 		<>
 			<h1>DevPass Supplemental Terms of Use</h1>
 			<p>
 				<strong>Effective Date:</strong> April 26, 2026
 				<br />
-				<strong>Last Updated:</strong> September 18, 2026
+				<strong>Last Updated:</strong> November 30, 2026
 			</p>
 			<LegalSummary variant="terms" />
 			<p>
@@ -100,36 +152,31 @@ export default function TermsPage() {
 				plan under the Base Terms instead.
 			</p>
 			<p>
-				<strong>
-					Scope change effective October&nbsp;15, 2026 &mdash; coding agents
-					only.
-				</strong>{" "}
-				This paragraph does not apply today. It takes effect on October&nbsp;15,
-				2026 and then applies only to DevPass billing periods that begin on or
-				after that date; a billing period that started earlier stays governed by
-				the paragraph above until your next renewal. From then on, DevPass is
-				licensed solely for software development work carried out interactively
-				through an approved coding agent or coding tool. It is{" "}
-				<strong>not</strong> a general-purpose API and <strong>not</strong> a
-				general-purpose AI assistant. Two categories of usage are excluded.
-				First, <strong>API and automation usage</strong>: you may not use your
-				DevPass API key to power your own applications, products, services,
-				backends, scripts, cron jobs, batch pipelines, bots, or any other direct
-				or automated API integration, whether or not a coding agent is involved.
-				Second, <strong>non-coding usage</strong>: you may not use DevPass for
-				purposes unrelated to software development &mdash; by way of example
-				only, and without limitation, role play, companion or character chat,
-				creative and fiction writing, general-purpose chat and
-				question-answering, research and summarization, translation, marketing
-				or SEO content generation, dataset generation, synthetic data, model
-				distillation, evaluations, and benchmarking.{" "}
+				<strong>Coding agents only.</strong> This paragraph applies to DevPass
+				billing periods that begin on or after October&nbsp;15, 2026; a billing
+				period that started earlier stays governed by the paragraph above until
+				your next renewal. DevPass is licensed solely for software development
+				work carried out interactively through an approved coding agent or
+				coding tool. It is <strong>not</strong> a general-purpose API and{" "}
+				<strong>not</strong> a general-purpose AI assistant. Two categories of
+				usage are excluded. First, <strong>API and automation usage</strong>:
+				you may not use your DevPass API key to power your own applications,
+				products, services, backends, scripts, cron jobs, batch pipelines, bots,
+				or any other direct or automated API integration, whether or not a
+				coding agent is involved. Second, <strong>non-coding usage</strong>: you
+				may not use DevPass for purposes unrelated to software development
+				&mdash; by way of example only, and without limitation, role play,
+				companion or character chat, creative and fiction writing,
+				general-purpose chat and question-answering, research and summarization,
+				translation, marketing or SEO content generation, dataset generation,
+				synthetic data, model distillation, evaluations, and benchmarking.{" "}
 				<strong>
 					These examples are illustrative and are not an exhaustive list.
 				</strong>{" "}
 				Any use that is not interactive software development through an approved
-				coding tool is outside the scope of DevPass from that date, even if it
-				is not named here, and we determine in our reasonable discretion whether
-				a given usage pattern qualifies.
+				coding tool is outside the scope of DevPass, even if it is not named
+				here, and we determine in our reasonable discretion whether a given
+				usage pattern qualifies.
 			</p>
 			<p>
 				<strong>Automatic routing.</strong> When DevPass selects a provider
@@ -152,10 +199,21 @@ export default function TermsPage() {
 					model-usage allowance, denominated in dollars of provider cost
 				</li>
 				<li>
-					Allowances reset at the start of each billing cycle and{" "}
-					<strong>do not roll over</strong> at renewal; the only exception is an
-					immediate mid-cycle upgrade, which rolls your unused allowance into
-					the new cycle (see &ldquo;Plan changes&rdquo; below)
+					Usage resets at the start of each billing cycle. Allowance left unused
+					when a cycle renews <strong>carries over</strong> into the next cycle,
+					up to 50% of the standard monthly allowance of the tier the new cycle
+					is billed at (see &ldquo;Allowances and limits&rdquo; below)
+				</li>
+				<li>
+					Allowances are paced. Each tier publishes a{" "}
+					<strong>daily pacing allowance</strong> &mdash; the share of the
+					monthly allowance that can be used in any rolling 24-hour window,
+					across all models &mdash; and a{" "}
+					<strong>weekly fair-use allowance</strong> for premium models.
+					Requests beyond a pacing allowance are declined until the window rolls
+					over, unless pay-as-you-go overflow is enabled. The current shares are
+					published on the <Link href="/pricing">pricing page</Link> and may
+					change with notice
 				</li>
 			</ul>
 			<p>
@@ -175,23 +233,23 @@ export default function TermsPage() {
 				processed request causes us to incur real, non-recoverable AI provider
 				costs. As a limited goodwill exception, we may make a full self-service
 				refund available for an eligible DevPass plan payment if you request it
-				from your billing dashboard within 14 days of purchase and have used
-				less than 20% of the monthly allowance. The payment and account must
-				also meet the eligibility requirements shown in the billing dashboard.
-				Once usage reaches the applicable limit, a refund is not available. Any
-				reference to a &ldquo;first-month guarantee&rdquo; means only this
-				limited goodwill option and does not create a broader right to a refund.
+				from your billing dashboard within {SELF_REFUND_WINDOW_DAYS} days of
+				purchase and have used less than {SELF_REFUND_USAGE_PERCENT}% of the
+				monthly allowance. The payment and account must also meet the
+				eligibility requirements shown in the billing dashboard. Once usage
+				reaches the applicable limit, a refund is not available. Any reference
+				to a &ldquo;first-month guarantee&rdquo; means only this limited
+				goodwill option and does not create a broader right to a refund.
 			</p>
 			<p>
-				<strong>Refund usage limit from October 15, 2026.</strong> For DevPass
-				plan payments made on or after October 15, 2026, at 00:00 UTC, the limit
-				above decreases from 20% to <strong>10%</strong> of the applicable
-				monthly allowance, not of the payment amount. Usage must remain below
-				10%; usage at or above 10% is ineligible. Payments made before that date
-				retain the 20% limit for their existing 14-day refund window. Eligible
-				renewals, upgrades, and subscription restarts remain subject to the same
-				checks; a later payment does not automatically qualify for a refund. The
-				separate unused Reset Pass refund policy is unchanged.
+				The limit is measured against the applicable monthly allowance,
+				including any carried-over or rolled-over allowance, not the payment
+				amount. Usage must remain below {SELF_REFUND_USAGE_PERCENT}%; usage at
+				or above {SELF_REFUND_USAGE_PERCENT}% is ineligible. Plan payments made
+				before October 15, 2026, at 00:00 UTC, retain a 20% limit for their
+				existing 14-day refund window. Eligible renewals, upgrades, and
+				subscription restarts remain subject to the same checks; a later payment
+				does not automatically qualify for a refund.
 			</p>
 			<p>
 				If the refund option is available, select <strong>Refund</strong> on the
@@ -206,16 +264,18 @@ export default function TermsPage() {
 				upgrade, your billing cycle restarts on that day, and you receive the
 				new tier&rsquo;s full monthly allowance. Any unused allowance from the
 				cycle being replaced <strong>rolls over</strong> into the new
-				cycle&rsquo;s allowance; rolled-over allowance expires at your next
-				renewal and is not refunded, credited, or deducted from the upgrade
-				price. You may instead schedule an upgrade for your next renewal: no
-				charge is due when scheduling, you keep your current tier and allowance
-				until the renewal, and the new tier is billed from the renewal onward
-				(no allowance rolls over at renewal). <strong>Downgrades</strong> are
-				scheduled for your next renewal: you keep your current tier and its
-				allowance until the end of the period you have already paid for, the
-				lower tier is billed from the next renewal onward, and no charge or
-				refund is issued when you schedule the downgrade.
+				cycle&rsquo;s allowance; rolled-over allowance is not refunded,
+				credited, or deducted from the upgrade price, and at your next renewal
+				it is subject to the carry-over limit below. You may instead schedule an
+				upgrade for your next renewal: no charge is due when scheduling, you
+				keep your current tier and allowance until the renewal, and the new tier
+				is billed from the renewal onward (unused allowance carries over within
+				the carry-over limit below). <strong>Downgrades</strong> are scheduled
+				for your next renewal: you keep your current tier and its allowance
+				until the end of the period you have already paid for, the lower tier is
+				billed from the next renewal onward (unused allowance carries over
+				within the carry-over limit below, measured against the lower tier), and
+				no charge or refund is issued when you schedule the downgrade.
 			</p>
 			<p>
 				DevPass is intended for private, personal use by an individual developer
@@ -224,28 +284,36 @@ export default function TermsPage() {
 				automated abuse, key sharing, resale, or sustained traffic patterns
 				inconsistent with interactive coding workflows.
 			</p>
-			<h3 id="october-2026-plan-changes">Plan changes from October 15, 2026</h3>
+			<h3 id="october-2026-plan-changes">Allowances and limits</h3>
 			<p>
-				These changes apply to both new and existing subscribers. Subscription
-				prices stay the same, but included usage decreases. If you subscribe
-				before October 15, 2026, your initial monthly allowance is 3&times; your
-				plan price. It becomes 2&times; at your first renewal on or after that
-				date. New subscriptions and new billing cycles started by an immediate
-				upgrade on or after that date receive the 2&times; allowance, subject to
-				the upgrade rollover rule above.
+				Each billing cycle includes a standard monthly allowance of 2&times;
+				your plan price, plus any allowance rolled over from an upgrade or
+				carried over at renewal. A subscription that started before October 15,
+				2026, keeps its 3&times; allowance until its first renewal on or after
+				that date.
 			</p>
 			<p>
-				Daily and weekly limits and Reset Pass changes take effect on October
-				15, 2026, including during a billing cycle that started earlier. The
-				percentages below use the new standard monthly allowance for your tier,
-				even if your current cycle still has its earlier monthly allowance. Pro
-				no longer includes a free Reset Pass; Max continues to include two per
-				billing cycle.
+				<strong>Carry-over at renewal.</strong> When a paid renewal starts a new
+				billing cycle, allowance left unused in the cycle that ended is added to
+				the new cycle&rsquo;s allowance, up to {rolloverPercent} of the standard
+				monthly allowance of the tier the new cycle is billed at, including
+				after a scheduled upgrade or downgrade. The amount is recalculated at
+				every renewal from the allowance unused at that time, so carried-over
+				allowance never exceeds that limit and anything above it expires.
+				Carried-over allowance has no cash value, is not refundable or
+				transferable, and is forfeited when your subscription ends or is
+				refunded.
+			</p>
+			<p>
+				The daily and premium weekly percentages below apply to your current
+				cycle&rsquo;s monthly allowance, including any carried-over or
+				rolled-over allowance. Max includes two Reset Passes per billing cycle;
+				Lite and Pro include none.
 			</p>
 			<div className="overflow-x-auto">
 				<table className="w-full text-left [&_th]:px-3 [&_th]:py-2 [&_td]:px-3 [&_td]:py-2 [&_tr]:border-b [&_tr]:border-border">
 					<caption className="mb-3 text-left font-medium text-foreground">
-						DevPass allowances and Reset Pass benefits from October 15, 2026
+						DevPass allowances and Reset Pass benefits
 					</caption>
 					<thead>
 						<tr>
@@ -256,40 +324,14 @@ export default function TermsPage() {
 						</tr>
 					</thead>
 					<tbody>
-						<tr>
-							<th scope="row">
-								Standard monthly allowance (provider-rate usage)
-							</th>
-							<td>$58</td>
-							<td>$158</td>
-							<td>$358</td>
-						</tr>
-						<tr>
-							<th scope="row">
-								Daily cap across all models (rolling 24 hours)
-							</th>
-							<td>8%</td>
-							<td>9%</td>
-							<td>10%</td>
-						</tr>
-						<tr>
-							<th scope="row">Premium weekly cap</th>
-							<td>10%</td>
-							<td>12%</td>
-							<td>15%</td>
-						</tr>
-						<tr>
-							<th scope="row">Price per Reset Pass</th>
-							<td>$5</td>
-							<td>$15</td>
-							<td>$45</td>
-						</tr>
-						<tr>
-							<th scope="row">Included Reset Passes per billing cycle</th>
-							<td>0</td>
-							<td>0</td>
-							<td>2</td>
-						</tr>
+						{allowanceRows.map((row) => (
+							<tr key={row.label}>
+								<th scope="row">{row.label}</th>
+								{row.values.map((value, index) => (
+									<td key={TIERS[index]}>{value}</td>
+								))}
+							</tr>
+						))}
 					</tbody>
 				</table>
 			</div>
@@ -303,12 +345,11 @@ export default function TermsPage() {
 				enabled by accepting these terms.
 			</p>
 			<p>
-				Review these changes before subscribing. You may change plans or cancel
-				in your&nbsp;<Link href="/dashboard/billing">billing dashboard</Link>.
-				To avoid a renewal under the new monthly allowance, cancel before your
-				next renewal on or after October 15, 2026. Cancellation stops future
-				renewal charges; access continues until the end of the paid billing
-				period and remains subject to the limits effective during that period.
+				You may change plans or cancel in your&nbsp;
+				<Link href="/dashboard/billing">billing dashboard</Link>. Cancellation
+				stops future renewal charges; access continues until the end of the paid
+				billing period and remains subject to the limits effective during that
+				period.
 			</p>
 			<hr />
 			<h2>3. One Account Per Developer</h2>
@@ -424,28 +465,23 @@ export default function TermsPage() {
 				Terms.
 			</p>
 			<p>
-				<strong>
-					Additional restriction effective October&nbsp;15, 2026, for new
-					billing periods.
-				</strong>{" "}
-				The restriction and enforcement rules in this paragraph do not apply
-				today. They take effect on October&nbsp;15, 2026 and then apply only to
-				DevPass billing periods that begin on or after that date. From then on,
-				you also agree not to use DevPass for anything other than interactive
-				software development, even from an approved tool; excluded uses are
-				described in Section&nbsp;1 and that list is illustrative, not
-				exhaustive. API, automation, or non-coding usage in a billing period
-				covered by this paragraph can get your DevPass account{" "}
-				<strong>banned without a refund</strong>. Where the violation is limited
-				and appears inadvertent, we may first warn you, rate-limit the account,
-				or block the offending traffic. We are not required to do so: depending
-				on the scale and nature of the usage we may terminate the subscription
-				and permanently ban the account &mdash; together with every related
-				account &mdash; immediately and without prior notice, at any point in
-				the billing cycle. Fees already paid are retained, no refund or credit
-				is issued for the remainder of the cycle or for any unused allowance,
-				and the goodwill refund in Section&nbsp;2 does not apply to an account
-				terminated for a violation.
+				<strong>Coding use only.</strong> The restriction and enforcement rules
+				in this paragraph apply to DevPass billing periods that begin on or
+				after October&nbsp;15, 2026. You also agree not to use DevPass for
+				anything other than interactive software development, even from an
+				approved tool; excluded uses are described in Section&nbsp;1 and that
+				list is illustrative, not exhaustive. API, automation, or non-coding
+				usage in a billing period covered by this paragraph can get your DevPass
+				account <strong>banned without a refund</strong>. Where the violation is
+				limited and appears inadvertent, we may first warn you, rate-limit the
+				account, or block the offending traffic. We are not required to do so:
+				depending on the scale and nature of the usage we may terminate the
+				subscription and permanently ban the account &mdash; together with every
+				related account &mdash; immediately and without prior notice, at any
+				point in the billing cycle. Fees already paid are retained, no refund or
+				credit is issued for the remainder of the cycle or for any unused
+				allowance, and the goodwill refund in Section&nbsp;2 does not apply to
+				an account terminated for a violation.
 			</p>
 			<hr />
 			<h2>5. Data and Privacy</h2>
@@ -458,7 +494,10 @@ export default function TermsPage() {
 				information — is stored to power your dashboard, usage reporting, and
 				per-tool insights. Request payloads and responses are not retained on
 				DevPass, except for stateful Responses API requests, which are stored
-				for up to 30 days so response chaining works.
+				for up to 30 days so response chaining works, and requests our content
+				filter flags for abuse, such as child sexual exploitation, sexual
+				content, or cyber abuse, which may be preserved as described in
+				Section&nbsp;6 of the Base Terms.
 			</p>
 			<hr />
 			<h2>6. Contact</h2>

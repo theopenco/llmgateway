@@ -9,7 +9,9 @@ import {
 	activeModelCounts,
 	countApiModelsByProvider,
 	customCarrierGridProviders,
+	declaredComplianceByProvider,
 	listedProviders,
+	uploadedMarksByProvider,
 } from "@/lib/providers-catalog";
 
 import { getProviderCountries } from "@llmgateway/models";
@@ -67,11 +69,7 @@ export default async function ProviderCountryPage({
 
 	const { apiProviders, modelCounts, extraProviders, countryProviders } =
 		await loadCountryProviders(country.code);
-	const uploadedLogos = Object.fromEntries(
-		apiProviders
-			.map((p) => [p.id, p.airsideIconUrl ?? p.airsideLogoUrl])
-			.filter((entry): entry is [string, string] => Boolean(entry[1])),
-	);
+	const uploadedLogos = uploadedMarksByProvider(apiProviders);
 	const modelCount = modelCountForProviders(countryProviders, modelCounts);
 
 	const countryUrl = `https://llmgateway.io/providers/country/${country.code.toLowerCase()}`;
@@ -129,6 +127,7 @@ export default async function ProviderCountryPage({
 					modelCounts={modelCounts}
 					uploadedLogos={uploadedLogos}
 					extraProviders={extraProviders}
+					declaredCompliance={declaredComplianceByProvider(apiProviders)}
 					heading={`${country.flag} AI Providers in ${country.name}`}
 					subheading={`Access ${modelCount} models from ${countryProviders.length} AI ${
 						countryProviders.length === 1 ? "provider" : "providers"

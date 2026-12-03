@@ -1,4 +1,8 @@
+import { createServer, type Server } from "node:http";
+
 import { Counter, Gauge, Histogram, Registry } from "prom-client";
+
+import { logger } from "@llmgateway/logger";
 
 // Create a dedicated registry to avoid conflicts with default metrics
 export const metricsRegistry = new Registry();
@@ -59,14 +63,6 @@ export const tokenUsage = new Histogram({
 	registers: [metricsRegistry],
 });
 
-// Gauge for tracking concurrent in-flight requests
-export const requestsInFlight = new Gauge({
-	name: "chat_completion_requests_in_flight",
-	help: "Number of chat completion requests currently being processed",
-	labelNames: ["model", "provider"] as const,
-	registers: [metricsRegistry],
-});
-
 // Gauge for tracking in-flight inference requests across the whole gateway pod
 // (used by the backpressure middleware to shed load above a configured cap).
 // Only inference endpoints are counted; cheap metadata routes are exempt.
@@ -77,6 +73,25 @@ export const gatewayInflightRequests = new Gauge({
 });
 
 // Counter for requests shed by a concurrency limit. scope="pod" is the
+export const managedKeySelectionsTotal = new Counter({
+	name: "managed_key_selections_total",
+	help: "Managed credential selections by strategy and initial or retry attempt",
+	labelNames: ["strategy", "attempt"] as const,
+	registers: [metricsRegistry],
+});
+
+export const managedKeySelectionDegradedTotal = new Counter({
+	name: "managed_key_selection_degraded_total",
+	help: "Round-robin selections degraded to ordered keys after cursor errors",
+	registers: [metricsRegistry],
+});
+
+export const contentFilterModerationCacheTotal = new Counter({
+	name: "content_filter_moderation_cache_total",
+	help: "Moderation text chunks by cache result (hit, miss, error)",
+	labelNames: ["result"] as const,
+	registers: [metricsRegistry],
+});
 // pod-wide backpressure cap (HTTP 529); scope="org" is a per-organization
 // in-flight limit (HTTP 429). Lets us alert on dropped traffic and see how
 // often limits are hit, rather than inferring it from the gauge riding the cap.
@@ -103,7 +118,8 @@ export interface ChatCompletionMetrics {
 	provider: string;
 	finishReason: string | null;
 	streaming: boolean;
-	durationMs: number;
+	// Omitted for requests that never reached the provider.
+	durationMs?: number;
 	ttftMs?: number;
 	inputTokens?: number;
 	outputTokens?: number;
@@ -138,10 +154,11 @@ export function recordChatCompletionMetrics(metrics: ChatCompletionMetrics) {
 		.labels(model, provider, normalizedFinishReason, streamingLabel)
 		.inc();
 
-	// Record duration
-	chatCompletionDuration
-		.labels(model, provider, streamingLabel)
-		.observe(durationMs / 1000);
+	if (durationMs !== undefined) {
+		chatCompletionDuration
+			.labels(model, provider, streamingLabel)
+			.observe(durationMs / 1000);
+	}
 
 	// Record TTFT for streaming requests
 	if (streaming && ttftMs !== undefined && ttftMs > 0) {
@@ -174,20 +191,6 @@ export function recordChatCompletionMetrics(metrics: ChatCompletionMetrics) {
 }
 
 /**
- * Record that a request has started (for tracking in-flight requests)
- */
-export function recordRequestStarted(model: string, provider: string) {
-	requestsInFlight.labels(model, provider).inc();
-}
-
-/**
- * Record that a request has completed (for tracking in-flight requests)
- */
-export function recordRequestCompleted(model: string, provider: string) {
-	requestsInFlight.labels(model, provider).dec();
-}
-
-/**
  * Get metrics in Prometheus exposition format
  */
 export async function getMetrics(): Promise<string> {
@@ -199,4 +202,122 @@ export async function getMetrics(): Promise<string> {
  */
 export function getMetricsContentType(): string {
 	return metricsRegistry.contentType;
+}
+
+/** Labels every metric with the emitting service (default: the gateway). */
+export function setMetricsServiceName(service: string): void {
+	metricsRegistry.setDefaultLabels({ service });
+}
+
+export interface DbPoolStats {
+	total: number;
+	idle: number;
+	waiting: number;
+	max: number;
+}
+
+let dbPoolMetricsRegistered = false;
+
+/**
+ * Exports the shared pg pool's occupancy, read at scrape time. Saturation
+ * (active == max) with waiting clients is the early signal of a lock pile-up:
+ * queries queue behind a blocked statement long before Postgres runs out of
+ * connection slots.
+ */
+export function registerDbPoolMetrics(getStats: () => DbPoolStats): void {
+	if (dbPoolMetricsRegistered) {
+		return;
+	}
+	dbPoolMetricsRegistered = true;
+
+	const gauges = [
+		new Gauge({
+			name: "db_pool_connections",
+			help: "Connections in the database pool by state (total, idle, active)",
+			labelNames: ["state"] as const,
+			registers: [],
+			collect() {
+				const stats = getStats();
+				this.set({ state: "total" }, stats.total);
+				this.set({ state: "idle" }, stats.idle);
+				this.set({ state: "active" }, stats.total - stats.idle);
+			},
+		}),
+		new Gauge({
+			name: "db_pool_waiting_clients",
+			help: "Queries waiting for a free database pool connection",
+			registers: [],
+			collect() {
+				this.set(getStats().waiting);
+			},
+		}),
+		new Gauge({
+			name: "db_pool_max_connections",
+			help: "Configured database pool size",
+			registers: [],
+			collect() {
+				this.set(getStats().max);
+			},
+		}),
+		new Gauge({
+			name: "db_pool_utilization_ratio",
+			help: "Active database pool connections divided by the pool size",
+			registers: [],
+			collect() {
+				const stats = getStats();
+				this.set(stats.max > 0 ? (stats.total - stats.idle) / stats.max : 0);
+			},
+		}),
+	];
+	for (const gauge of gauges) {
+		metricsRegistry.registerMetric(gauge);
+	}
+}
+
+// Seconds from the gateway publishing a log row to LOG_QUEUE until the worker
+// committed it to Postgres. Registered on first observation so only services
+// that persist logs export it.
+export const logPersistLag = new Histogram({
+	name: "log_persist_lag_seconds",
+	help: "Seconds between a log row being queued by the gateway and persisted by the worker",
+	buckets: [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800, 3600],
+	registers: [],
+});
+
+let logPersistLagRegistered = false;
+
+export function recordLogPersistLag(seconds: number): void {
+	if (!logPersistLagRegistered) {
+		logPersistLagRegistered = true;
+		metricsRegistry.registerMetric(logPersistLag);
+	}
+	logPersistLag.observe(Math.max(0, seconds));
+}
+
+/**
+ * Serves `GET /metrics` on its own port, for services without an HTTP app of
+ * their own (the worker) or that keep metrics off their public port (the API).
+ */
+export function startMetricsServer(port: number): Server {
+	const server = createServer((req, res) => {
+		if (req.method !== "GET" || req.url !== "/metrics") {
+			res.writeHead(404).end();
+			return;
+		}
+		metricsRegistry.metrics().then(
+			(body) => {
+				res.writeHead(200, { "Content-Type": metricsRegistry.contentType });
+				res.end(body);
+			},
+			(error: unknown) => {
+				logger.error(
+					"Failed to collect metrics",
+					error instanceof Error ? error : new Error(String(error)),
+				);
+				res.writeHead(500).end();
+			},
+		);
+	});
+	server.listen(port);
+	return server;
 }

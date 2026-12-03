@@ -4,7 +4,6 @@ import {
 	discountFraction,
 	isCodingModel,
 	mappingSupportsCoding,
-	isPremiumModel,
 } from "@llmgateway/shared";
 import {
 	effectiveUnitPrice,
@@ -94,7 +93,7 @@ export async function getCodingModelCards(): Promise<CodingModelCard[]> {
 			id: model.id,
 			name: model.name ?? model.id,
 			family: model.family,
-			premium: isPremiumModel(model.id),
+			premium: model.premium,
 			recommended: recommendedIds.has(model.id),
 			contextSize: provider?.contextSize ?? null,
 			inputPrice: effectiveUnitPrice(provider?.inputPrice, provider?.discount),

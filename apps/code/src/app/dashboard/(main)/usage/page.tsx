@@ -1,11 +1,12 @@
 "use client";
 
 import UsageOverview from "@/app/dashboard/components/UsageOverview";
-import { plans } from "@/app/dashboard/plans";
+import { usePlans } from "@/app/dashboard/plans";
 import { useDevPlanStatus } from "@/app/dashboard/useDevPlanStatus";
 
 export default function UsagePage() {
 	const { data: devPlanStatus } = useDevPlanStatus();
+	const plans = usePlans();
 
 	if (!devPlanStatus) {
 		return null;
@@ -19,6 +20,10 @@ export default function UsagePage() {
 	const premiumWeeklyLimit = parseFloat(
 		devPlanStatus.devPlanPremiumWeeklyLimit ?? "0",
 	);
+	const dailyCreditsUsed = parseFloat(
+		devPlanStatus.devPlanDailyCreditsUsed ?? "0",
+	);
+	const dailyLimit = parseFloat(devPlanStatus.devPlanDailyLimit ?? "0");
 	const currentPlanName = devPlanStatus.devPlan?.toUpperCase() ?? "";
 	const currentPlanData = plans.find((p) => p.tier === devPlanStatus.devPlan);
 
@@ -29,9 +34,15 @@ export default function UsagePage() {
 				organizationId={devPlanStatus.organizationId ?? null}
 				creditsUsed={creditsUsed}
 				creditsLimit={creditsLimit}
+				renewalRollover={parseFloat(
+					devPlanStatus.devPlanRenewalRollover ?? "0",
+				)}
 				premiumCreditsUsed={premiumCreditsUsed}
 				premiumWeeklyLimit={premiumWeeklyLimit}
 				premiumWeekResetsAt={devPlanStatus.devPlanPremiumWeekResetsAt ?? null}
+				dailyCreditsUsed={dailyCreditsUsed}
+				dailyLimit={dailyLimit}
+				dayResetsAt={devPlanStatus.devPlanDayResetsAt ?? null}
 				resetPasses={devPlanStatus.devPlanResetPasses ?? 0}
 				includedResetPasses={devPlanStatus.devPlanIncludedResetPasses ?? 0}
 				includedResetPassesRemaining={

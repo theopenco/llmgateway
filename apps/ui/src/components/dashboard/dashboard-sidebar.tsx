@@ -22,7 +22,6 @@ import {
 	type ReadonlyURLSearchParams,
 } from "next/navigation";
 import { useTheme } from "next-themes";
-import { usePostHog } from "posthog-js/react";
 import { useMemo, useState, useEffect, useRef } from "react";
 
 import { TopUpCreditsDialog } from "@/components/credits/top-up-credits-dialog";
@@ -36,6 +35,7 @@ import {
 	AnimatedChartColumnBig,
 	AnimatedExternalLink,
 	AnimatedFileText,
+	AnimatedFolders,
 	AnimatedKey,
 	AnimatedKeyRound,
 	AnimatedKeySquare,
@@ -94,7 +94,9 @@ import {
 	TooltipTrigger,
 } from "@/lib/components/tooltip";
 import { useAppConfig } from "@/lib/config";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { buildUrlWithParams } from "@/lib/navigation-utils";
+import { usePostHog } from "@/lib/posthog";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
@@ -102,12 +104,13 @@ import { OrganizationSwitcher } from "./organization-switcher";
 
 import type { AnimatedIconProps } from "@/components/dashboard/animated-nav-icons";
 import type { Organization, User } from "@/lib/types";
+import type { EnterpriseFeature } from "@llmgateway/shared/enterprise-features";
 import type { Route } from "next";
 
 type AnimatedIconComponent = React.ComponentType<AnimatedIconProps>;
 
 // Configuration
-const PROJECT_NAVIGATION: readonly {
+export const PROJECT_NAVIGATION: readonly {
 	href: string;
 	label: string;
 	icon: AnimatedIconComponent;
@@ -156,7 +159,7 @@ const PROJECT_NAVIGATION: readonly {
 
 // Navigation shown to project-scoped "developer" members instead of the full
 // Project section: they can only see their own usage and manage their own keys.
-const USER_NAVIGATION: readonly {
+export const USER_NAVIGATION: readonly {
 	href: string;
 	label: string;
 	icon: AnimatedIconComponent;
@@ -173,7 +176,7 @@ const USER_NAVIGATION: readonly {
 	},
 ];
 
-const PROJECT_SETTINGS = [
+export const PROJECT_SETTINGS = [
 	{
 		href: "settings/preferences",
 		label: "Preferences",
@@ -189,27 +192,37 @@ const PROJECT_SETTINGS = [
 	{
 		href: "settings/dynamic-routes",
 		label: "Dynamic Routes",
-		enterpriseOnly: true,
+		enterpriseFeature: "advanced_routing",
 	},
 	{
 		href: "settings/guardrails",
 		label: "Guardrails",
-		enterpriseOnly: true,
+		enterpriseFeature: "guardrails",
 	},
 ] as const;
 
-// Org-level nav items. `enterpriseGated` items show the enterprise indicator
-// badge on non-enterprise plans.
-const ORGANIZATION_NAVIGATION: readonly {
+// Org-level nav items. Items with an `enterpriseFeature` show the enterprise
+// indicator badge when the org does not have that feature.
+export const ORGANIZATION_NAVIGATION: readonly {
 	href: string;
 	label: string;
 	icon: AnimatedIconComponent;
-	enterpriseGated?: boolean;
+	enterpriseFeature?: EnterpriseFeature;
 }[] = [
+	{
+		href: "org/projects",
+		label: "Projects",
+		icon: AnimatedFolders,
+	},
 	{
 		href: "org/team",
 		label: "Team",
 		icon: AnimatedUsers,
+	},
+	{
+		href: "org/api-keys",
+		label: "API Keys",
+		icon: AnimatedKey,
 	},
 	{
 		href: "org/provider-keys",
@@ -230,53 +243,53 @@ const ORGANIZATION_NAVIGATION: readonly {
 		href: "org/analytics",
 		label: "Analytics",
 		icon: AnimatedChartArea,
-		enterpriseGated: true,
+		enterpriseFeature: "analytics",
 	},
 	{
 		href: "org/skills",
 		label: "Skills",
 		icon: AnimatedTerminal,
-		enterpriseGated: true,
+		enterpriseFeature: "skills",
 	},
 	{
 		href: "org/guardrails",
 		label: "Guardrails",
 		icon: AnimatedShield,
-		enterpriseGated: true,
+		enterpriseFeature: "guardrails",
 	},
 	{
 		href: "org/compliance",
 		label: "Compliance",
 		icon: AnimatedBadgeCheck,
-		enterpriseGated: true,
+		enterpriseFeature: "compliance",
 	},
 	{
 		href: "org/security-events",
 		label: "Security Events",
 		icon: AnimatedShieldAlert,
-		enterpriseGated: true,
+		enterpriseFeature: "guardrails",
 	},
 	{
 		href: "org/data-streams",
 		label: "Data Streams",
 		icon: AnimatedRadioTower,
-		enterpriseGated: true,
+		enterpriseFeature: "data_streams",
 	},
 	{
 		href: "org/master-keys",
 		label: "Master Keys",
 		icon: AnimatedKeySquare,
-		enterpriseGated: true,
+		enterpriseFeature: "master_keys",
 	},
 	{
 		href: "org/sso",
 		label: "SSO",
 		icon: AnimatedBuilding2,
-		enterpriseGated: true,
+		enterpriseFeature: "sso",
 	},
 ];
 
-const ORGANIZATION_SETTINGS = [
+export const ORGANIZATION_SETTINGS = [
 	{
 		href: "org/billing",
 		label: "Billing",
@@ -289,6 +302,10 @@ const ORGANIZATION_SETTINGS = [
 	{
 		href: "org/referrals",
 		label: "Referrals",
+	},
+	{
+		href: "org/wrapped",
+		label: "Wrapped",
 	},
 	{
 		href: "org/limits",
@@ -313,7 +330,7 @@ const ORGANIZATION_SETTINGS = [
 	{
 		href: "org/audit-logs",
 		label: "Audit Logs",
-		enterpriseOnly: true,
+		enterpriseFeature: "audit_logs",
 	},
 ] as const;
 
@@ -414,8 +431,10 @@ interface SearchableLink {
 	section: string;
 	external?: boolean;
 	icon?: AnimatedIconComponent;
-	enterpriseGated?: boolean;
+	enterpriseFeature?: EnterpriseFeature;
 }
+
+type FeatureLockCheck = (feature: EnterpriseFeature | undefined) => boolean;
 
 function filterSearchableLinks(
 	links: SearchableLink[],
@@ -435,11 +454,11 @@ function filterSearchableLinks(
 function SearchResultItem({
 	link,
 	onNavigate,
-	showEnterpriseBadge,
+	isFeatureLocked,
 }: {
 	link: SearchableLink;
 	onNavigate: (link: SearchableLink) => void;
-	showEnterpriseBadge: boolean;
+	isFeatureLocked: FeatureLockCheck;
 }) {
 	const [isHovered, setIsHovered] = useState(false);
 	const Icon = link.icon;
@@ -450,7 +469,7 @@ function SearchResultItem({
 			<span className="ml-auto flex items-center gap-1 text-[0.65rem] text-muted-foreground">
 				{link.section}
 				{link.external && <ExternalLink className="h-3 w-3" />}
-				{link.enterpriseGated && showEnterpriseBadge && (
+				{isFeatureLocked(link.enterpriseFeature) && (
 					<Building2 className="h-3.5 w-3.5 text-blue-500/70 dark:text-blue-400/70" />
 				)}
 			</span>
@@ -492,11 +511,11 @@ function SearchResultItem({
 function SidebarSearchResults({
 	matches,
 	onNavigate,
-	showEnterpriseBadge,
+	isFeatureLocked,
 }: {
 	matches: SearchableLink[];
 	onNavigate: (link: SearchableLink) => void;
-	showEnterpriseBadge: boolean;
+	isFeatureLocked: FeatureLockCheck;
 }) {
 	return (
 		<SidebarGroup>
@@ -515,7 +534,7 @@ function SidebarSearchResults({
 								key={`${link.section}-${link.href}`}
 								link={link}
 								onNavigate={onNavigate}
-								showEnterpriseBadge={showEnterpriseBadge}
+								isFeatureLocked={isFeatureLocked}
 							/>
 						))}
 					</SidebarMenu>
@@ -559,14 +578,12 @@ function NavigationItem({
 
 function ProjectSettingsSection({
 	isActive,
-	isMobile,
-	toggleSidebar,
-	showEnterpriseBadge,
+	onNavigate,
+	isFeatureLocked,
 }: {
 	isActive: (path: string) => boolean;
-	isMobile: boolean;
-	toggleSidebar: () => void;
-	showEnterpriseBadge: boolean;
+	onNavigate: () => void;
+	isFeatureLocked: FeatureLockCheck;
 }) {
 	const { buildUrl } = useDashboardNavigation();
 	const [isHovered, setIsHovered] = useState(false);
@@ -578,16 +595,12 @@ function ProjectSettingsSection({
 		>
 			<SidebarMenuButton
 				asChild
-				isActive={isActive("settings/preferences")}
+				isActive={PROJECT_SETTINGS.some((item) => isActive(item.href))}
 				tooltip="Settings"
 			>
 				<Link
 					href={buildUrl("settings/preferences")}
-					onClick={() => {
-						if (isMobile) {
-							toggleSidebar();
-						}
-					}}
+					onClick={onNavigate}
 					prefetch={true}
 				>
 					<AnimatedSettings isHovered={isHovered} />
@@ -600,17 +613,14 @@ function ProjectSettingsSection({
 						<SidebarMenuSubButton asChild isActive={isActive(item.href)}>
 							<Link
 								href={buildUrl(item.href)}
-								onClick={() => {
-									if (isMobile) {
-										toggleSidebar();
-									}
-								}}
+								onClick={onNavigate}
 								prefetch={true}
 							>
 								<span>{item.label}</span>
-								{"enterpriseOnly" in item &&
-									item.enterpriseOnly &&
-									showEnterpriseBadge && <EnterpriseIndicator />}
+								{"enterpriseFeature" in item &&
+									isFeatureLocked(item.enterpriseFeature) && (
+										<EnterpriseIndicator />
+									)}
 							</Link>
 						</SidebarMenuSubButton>
 					</SidebarMenuSubItem>
@@ -641,16 +651,14 @@ function OrgNavItem({
 	label,
 	icon: Icon,
 	isActive,
-	isMobile,
-	toggleSidebar,
+	onNavigate,
 	showEnterpriseBadge = false,
 }: {
 	href: string;
 	label: string;
 	icon: AnimatedIconComponent;
 	isActive: boolean;
-	isMobile: boolean;
-	toggleSidebar: () => void;
+	onNavigate: () => void;
 	showEnterpriseBadge?: boolean;
 }) {
 	const [isHovered, setIsHovered] = useState(false);
@@ -661,15 +669,7 @@ function OrgNavItem({
 			onMouseLeave={() => setIsHovered(false)}
 		>
 			<SidebarMenuButton asChild isActive={isActive} tooltip={label}>
-				<Link
-					href={href as Route}
-					onClick={() => {
-						if (isMobile) {
-							toggleSidebar();
-						}
-					}}
-					prefetch={true}
-				>
+				<Link href={href as Route} onClick={onNavigate} prefetch={true}>
 					<Icon isHovered={isHovered} />
 					<span>{label}</span>
 					{showEnterpriseBadge && <EnterpriseIndicator />}
@@ -681,21 +681,17 @@ function OrgNavItem({
 
 function OrganizationSection({
 	isActive,
-	isMobile,
-	toggleSidebar,
+	onNavigate,
 	searchParams,
-	isEnterprise,
+	isFeatureLocked,
 }: {
 	isActive: (path: string) => boolean;
-	isMobile: boolean;
-	toggleSidebar: () => void;
+	onNavigate: () => void;
 	searchParams: ReadonlyURLSearchParams;
-	isEnterprise: boolean;
+	isFeatureLocked: FeatureLockCheck;
 }) {
 	const { buildOrgUrl } = useDashboardNavigation();
 	const [settingsHovered, setSettingsHovered] = useState(false);
-
-	const showEnterpriseBadge = !isEnterprise;
 
 	return (
 		<SidebarGroup>
@@ -711,9 +707,8 @@ function OrganizationSection({
 							label={item.label}
 							icon={item.icon}
 							isActive={isActive(item.href)}
-							isMobile={isMobile}
-							toggleSidebar={toggleSidebar}
-							showEnterpriseBadge={item.enterpriseGated && showEnterpriseBadge}
+							onNavigate={onNavigate}
+							showEnterpriseBadge={isFeatureLocked(item.enterpriseFeature)}
 						/>
 					))}
 					<SidebarMenuItem
@@ -731,11 +726,7 @@ function OrganizationSection({
 						>
 							<Link
 								href={buildOrgUrl("org/billing")}
-								onClick={() => {
-									if (isMobile) {
-										toggleSidebar();
-									}
-								}}
+								onClick={onNavigate}
 								prefetch={true}
 							>
 								<AnimatedSettings isHovered={settingsHovered} />
@@ -756,17 +747,14 @@ function OrganizationSection({
 														) as Route)
 													: buildOrgUrl(item.href)
 											}
-											onClick={() => {
-												if (isMobile) {
-													toggleSidebar();
-												}
-											}}
+											onClick={onNavigate}
 											prefetch={true}
 										>
 											<span>{item.label}</span>
-											{"enterpriseOnly" in item &&
-												item.enterpriseOnly &&
-												showEnterpriseBadge && <EnterpriseIndicator />}
+											{"enterpriseFeature" in item &&
+												isFeatureLocked(item.enterpriseFeature) && (
+													<EnterpriseIndicator />
+												)}
 										</Link>
 									</SidebarMenuSubButton>
 								</SidebarMenuSubItem>
@@ -782,13 +770,11 @@ function OrganizationSection({
 // Organization resources available to project-scoped developers.
 function DeveloperOrgSection({
 	isActive,
-	isMobile,
-	toggleSidebar,
+	onNavigate,
 	isEnterprise,
 }: {
 	isActive: (path: string) => boolean;
-	isMobile: boolean;
-	toggleSidebar: () => void;
+	onNavigate: () => void;
 	isEnterprise: boolean;
 }) {
 	const { buildOrgUrl } = useDashboardNavigation();
@@ -805,8 +791,7 @@ function DeveloperOrgSection({
 						label="Models"
 						icon={AnimatedBotMessageSquare}
 						isActive={isActive("org/models")}
-						isMobile={isMobile}
-						toggleSidebar={toggleSidebar}
+						onNavigate={onNavigate}
 					/>
 					{isEnterprise && (
 						<OrgNavItem
@@ -814,8 +799,7 @@ function DeveloperOrgSection({
 							label="Skills"
 							icon={AnimatedTerminal}
 							isActive={isActive("org/skills")}
-							isMobile={isMobile}
-							toggleSidebar={toggleSidebar}
+							onNavigate={onNavigate}
 						/>
 					)}
 				</SidebarMenu>
@@ -827,8 +811,7 @@ function DeveloperOrgSection({
 function ToolsResourceItem({
 	item,
 	isActive,
-	isMobile,
-	toggleSidebar,
+	onNavigate,
 }: {
 	item: {
 		href: string;
@@ -837,8 +820,7 @@ function ToolsResourceItem({
 		internal: boolean;
 	};
 	isActive: (path: string) => boolean;
-	isMobile: boolean;
-	toggleSidebar: () => void;
+	onNavigate: () => void;
 }) {
 	const [isHovered, setIsHovered] = useState(false);
 
@@ -853,15 +835,7 @@ function ToolsResourceItem({
 					isActive={isActive(item.href)}
 					tooltip={item.label}
 				>
-					<Link
-						href={item.href as Route}
-						onClick={() => {
-							if (isMobile) {
-								toggleSidebar();
-							}
-						}}
-						prefetch={true}
-					>
+					<Link href={item.href as Route} onClick={onNavigate} prefetch={true}>
 						<item.icon isHovered={isHovered} />
 						<span>{item.label}</span>
 					</Link>
@@ -872,11 +846,7 @@ function ToolsResourceItem({
 						href={item.href}
 						target="_blank"
 						rel="noopener noreferrer"
-						onClick={() => {
-							if (isMobile) {
-								toggleSidebar();
-							}
-						}}
+						onClick={onNavigate}
 					>
 						<item.icon isHovered={isHovered} />
 						<span>{item.label}</span>
@@ -891,8 +861,7 @@ function ToolsResourceItem({
 function ToolsResourcesSection({
 	toolsResources,
 	isActive,
-	isMobile,
-	toggleSidebar,
+	onNavigate,
 }: {
 	toolsResources: readonly {
 		href: string;
@@ -901,8 +870,7 @@ function ToolsResourcesSection({
 		internal: boolean;
 	}[];
 	isActive: (path: string) => boolean;
-	isMobile: boolean;
-	toggleSidebar: () => void;
+	onNavigate: () => void;
 }) {
 	return (
 		<SidebarGroup>
@@ -916,8 +884,7 @@ function ToolsResourcesSection({
 							key={item.href}
 							item={item}
 							isActive={isActive}
-							isMobile={isMobile}
-							toggleSidebar={toggleSidebar}
+							onNavigate={onNavigate}
 						/>
 					))}
 				</SidebarMenu>
@@ -992,13 +959,11 @@ function ThemeSelect() {
 
 function UserDropdownMenu({
 	user,
-	isMobile,
-	toggleSidebar,
+	onNavigate,
 	onLogout,
 }: {
 	user: User;
-	isMobile: boolean;
-	toggleSidebar: () => void;
+	onNavigate: () => void;
 	onLogout: () => void;
 }) {
 	const { buildUrl, buildOrgUrl } = useDashboardNavigation();
@@ -1061,11 +1026,7 @@ function UserDropdownMenu({
 											) as Route)
 										: urlBuilder(item.href)
 								}
-								onClick={() => {
-									if (isMobile) {
-										toggleSidebar();
-									}
-								}}
+								onClick={onNavigate}
 								prefetch={true}
 							>
 								<item.icon className="mr-2 h-4 w-4" />
@@ -1272,6 +1233,9 @@ export function DashboardSidebar({
 
 	const isDeveloper = selectedOrganization?.role === "developer";
 	const isOrgAdmin = isOrganizationAdmin(selectedOrganization?.role);
+	const isFeatureLocked: FeatureLockCheck = (feature) =>
+		feature !== undefined &&
+		!hasEnterpriseFeature(selectedOrganization, feature);
 
 	// Flat index of every link the sidebar can show for the current role, used
 	// by the search box to filter across all sections at once.
@@ -1290,7 +1254,7 @@ export function DashboardSidebar({
 					section: "Organization",
 					icon: AnimatedBotMessageSquare,
 				},
-				...(selectedOrganization?.enterpriseAccess === true
+				...(hasEnterpriseFeature(selectedOrganization, "skills")
 					? [
 							{
 								href: buildOrgUrl("org/skills"),
@@ -1314,19 +1278,21 @@ export function DashboardSidebar({
 				href: buildUrl(item.href),
 				label: item.label,
 				section: "Project Settings",
-				enterpriseGated: "enterpriseOnly" in item && item.enterpriseOnly,
+				enterpriseFeature:
+					"enterpriseFeature" in item ? item.enterpriseFeature : undefined,
 			})),
 			...ORGANIZATION_NAVIGATION.filter(
 				(item) =>
 					isOrgAdmin ||
 					item.href === "org/models" ||
-					item.href === "org/skills",
+					(item.href === "org/skills" &&
+						hasEnterpriseFeature(selectedOrganization, "skills")),
 			).map((item) => ({
 				href: buildOrgUrl(item.href),
 				label: item.label,
 				section: "Organization",
 				icon: item.icon,
-				enterpriseGated: item.enterpriseGated,
+				enterpriseFeature: item.enterpriseFeature,
 			})),
 			...ORGANIZATION_SETTINGS.filter(
 				// Notifications are per-user, not an org setting, so members reach
@@ -1343,7 +1309,8 @@ export function DashboardSidebar({
 						: buildOrgUrl(item.href),
 				label: item.label,
 				section: "Org Settings",
-				enterpriseGated: "enterpriseOnly" in item && item.enterpriseOnly,
+				enterpriseFeature:
+					"enterpriseFeature" in item ? item.enterpriseFeature : undefined,
 			})),
 			...toolsResources.map((item) => ({
 				href: item.href,
@@ -1356,7 +1323,7 @@ export function DashboardSidebar({
 	}, [
 		isDeveloper,
 		isOrgAdmin,
-		selectedOrganization?.enterpriseAccess,
+		selectedOrganization,
 		buildUrl,
 		buildOrgUrl,
 		searchParams,
@@ -1503,9 +1470,7 @@ export function DashboardSidebar({
 					<SidebarSearchResults
 						matches={searchMatches}
 						onNavigate={handleSearchNavigate}
-						showEnterpriseBadge={
-							selectedOrganization?.enterpriseAccess !== true
-						}
+						isFeatureLocked={isFeatureLocked}
 					/>
 				) : selectedOrganization?.role === "developer" ? (
 					// Project-scoped "developer" members get a minimal, personal nav:
@@ -1531,9 +1496,11 @@ export function DashboardSidebar({
 						</SidebarGroup>
 						<DeveloperOrgSection
 							isActive={isActive}
-							isMobile={isMobile}
-							toggleSidebar={toggleSidebar}
-							isEnterprise={selectedOrganization?.enterpriseAccess === true}
+							onNavigate={handleNavClick}
+							isEnterprise={hasEnterpriseFeature(
+								selectedOrganization,
+								"skills",
+							)}
 						/>
 					</>
 				) : (
@@ -1554,11 +1521,8 @@ export function DashboardSidebar({
 									))}
 									<ProjectSettingsSection
 										isActive={isActive}
-										isMobile={isMobile}
-										toggleSidebar={toggleSidebar}
-										showEnterpriseBadge={
-											selectedOrganization?.enterpriseAccess !== true
-										}
+										onNavigate={handleNavClick}
+										isFeatureLocked={isFeatureLocked}
 									/>
 								</SidebarMenu>
 							</SidebarGroupContent>
@@ -1567,25 +1531,25 @@ export function DashboardSidebar({
 						{isOrgAdmin ? (
 							<OrganizationSection
 								isActive={isActive}
-								isMobile={isMobile}
-								toggleSidebar={toggleSidebar}
+								onNavigate={handleNavClick}
 								searchParams={searchParams}
-								isEnterprise={selectedOrganization?.enterpriseAccess === true}
+								isFeatureLocked={isFeatureLocked}
 							/>
 						) : (
 							<DeveloperOrgSection
 								isActive={isActive}
-								isMobile={isMobile}
-								toggleSidebar={toggleSidebar}
-								isEnterprise={selectedOrganization?.enterpriseAccess === true}
+								onNavigate={handleNavClick}
+								isEnterprise={hasEnterpriseFeature(
+									selectedOrganization,
+									"skills",
+								)}
 							/>
 						)}
 
 						<ToolsResourcesSection
 							toolsResources={toolsResources}
 							isActive={isActive}
-							isMobile={isMobile}
-							toggleSidebar={toggleSidebar}
+							onNavigate={handleNavClick}
 						/>
 					</>
 				)}
@@ -1608,8 +1572,7 @@ export function DashboardSidebar({
 					<SidebarMenuItem>
 						<UserDropdownMenu
 							user={user}
-							isMobile={isMobile}
-							toggleSidebar={toggleSidebar}
+							onNavigate={handleNavClick}
 							onLogout={logout}
 						/>
 					</SidebarMenuItem>

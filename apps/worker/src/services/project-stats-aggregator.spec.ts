@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, inArray, tables } from "@llmgateway/db";
 
 import {
@@ -85,6 +86,9 @@ describe("batched project stats refresh", () => {
 			.delete(tables.projectHourlyRoutingStats)
 			.where(inArray(tables.projectHourlyRoutingStats.projectId, projectIds));
 		await db
+			.delete(tables.projectHourlyWebSearchStats)
+			.where(inArray(tables.projectHourlyWebSearchStats.projectId, projectIds));
+		await db
 			.delete(tables.project)
 			.where(eq(tables.project.organizationId, orgId));
 		await db
@@ -96,7 +100,7 @@ describe("batched project stats refresh", () => {
 	beforeEach(async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		vi.setSystemTime(new Date("2026-09-12T10:30:00Z"));
-		resetProjectStatsRefreshState();
+		await resetProjectStatsRefreshState();
 		await cleanup();
 		await db
 			.insert(tables.user)
@@ -135,6 +139,30 @@ describe("batched project stats refresh", () => {
 	afterEach(async () => {
 		vi.useRealTimers();
 		await cleanup();
+	});
+
+	test("counts a content filter block as a request but not a latency sample", async () => {
+		await db.insert(tables.log).values([
+			logValues(),
+			logValues({
+				usedMode: "api-keys",
+				duration: 0,
+				timeToFirstToken: null,
+				finishReason: "llmgateway_content_filter",
+				unifiedFinishReason: "content_filter",
+			}),
+		]);
+		await refreshCurrentHourStats();
+
+		const project = await db.query.projectHourlyStats.findFirst({
+			where: { projectId: { eq: projectIds[0] } },
+		});
+		expect(project).toMatchObject({
+			requestCount: 2,
+			totalDuration: 100,
+			durationCount: 1,
+			apiKeysDurationCount: 0,
+		});
 	});
 
 	test("keeps projects, keys, sources and hour boundaries separate", async () => {
@@ -281,6 +309,101 @@ describe("batched project stats refresh", () => {
 			cost: 0.5,
 			baselineCost: 1.5,
 		});
+	});
+
+	test("rolls web search cost up per type and engine", async () => {
+		await db.insert(tables.log).values([
+			logValues({
+				usedProvider: "deepinfra",
+				webSearchEngine: "perplexity",
+				webSearchType: "gateway",
+				webSearchCount: 1,
+				webSearchCost: 0.005,
+				cost: 0.006,
+			}),
+			logValues({
+				usedProvider: "deepinfra",
+				webSearchEngine: "perplexity",
+				webSearchType: "gateway",
+				webSearchCount: 1,
+				webSearchCost: 0.005,
+				cost: 0.007,
+			}),
+			logValues({
+				usedProvider: "openai",
+				webSearchEngine: "openai",
+				webSearchType: "native",
+				webSearchCount: 2,
+				webSearchCost: 0.02,
+				cost: 0.03,
+			}),
+			// Same engine and provider ids, different type: kept apart.
+			logValues({
+				usedProvider: "perplexity",
+				webSearchEngine: "perplexity",
+				webSearchType: "native",
+				webSearchCount: 1,
+				webSearchCost: 0.0025,
+				cost: 0.003,
+			}),
+			logValues({
+				usedProvider: "perplexity",
+				webSearchEngine: "perplexity",
+				webSearchType: "gateway",
+				webSearchCount: 1,
+				webSearchCost: 0.005,
+				cost: 0.006,
+			}),
+			// Logged before the engine was recorded: native, attributed to the provider.
+			logValues({ usedProvider: "anthropic", webSearchCost: 0.01, cost: 0.02 }),
+			logValues({ usedProvider: "deepinfra", cost: 0.001 }),
+		]);
+		await refreshCurrentHourStats();
+
+		const rows = await db.query.projectHourlyWebSearchStats.findMany({
+			where: { projectId: { in: projectIds } },
+		});
+		const byKey = Object.fromEntries(
+			rows.map((row) => [
+				`${row.webSearchType}:${row.webSearchEngine}:${row.usedProvider}`,
+				row,
+			]),
+		);
+		expect(rows).toHaveLength(5);
+		expect(byKey["gateway:perplexity:deepinfra"]).toMatchObject({
+			usedMode: "credits",
+			requestCount: 2,
+			searchCount: 2,
+			webSearchCost: 0.01,
+			cost: 0.013,
+		});
+		expect(byKey["native:openai:openai"]).toMatchObject({
+			searchCount: 2,
+			webSearchCost: 0.02,
+		});
+		expect(byKey["native:perplexity:perplexity"]).toMatchObject({
+			webSearchCost: 0.0025,
+		});
+		expect(byKey["gateway:perplexity:perplexity"]).toMatchObject({
+			webSearchCost: 0.005,
+		});
+		// Logged before the type was recorded: native.
+		expect(byKey["native:anthropic:anthropic"]).toMatchObject({
+			searchCount: 0,
+			webSearchCost: 0.01,
+		});
+
+		// The existing rollups carry the web search total too.
+		const [project] = await db.query.projectHourlyStats.findMany({
+			where: { projectId: projectIds[0] },
+		});
+		expect(project.webSearchCost).toBeCloseTo(0.0475, 6);
+		const keyRows = await db.query.apiKeyHourlyStats.findMany({
+			where: { projectId: projectIds[0] },
+		});
+		expect(
+			keyRows.reduce((sum, row) => sum + row.webSearchCost, 0),
+		).toBeCloseTo(0.0475, 6);
 	});
 
 	test("skips unchanged detail writes and propagates corrected and late logs", async () => {
@@ -515,6 +638,69 @@ describe("batched project stats refresh", () => {
 		for (const rows of await readAllStats()) {
 			expect(rows.reduce((sum, row) => sum + row.requestCount, 0)).toBe(4);
 			expect(rows.reduce((sum, row) => sum + row.cost, 0)).toBeCloseTo(2);
+		}
+	});
+
+	test("recomputes fully after a failed incremental pass", async () => {
+		await db.insert(tables.log).values(logValues());
+		await refreshProjectHourlyStats();
+		await db
+			.insert(tables.log)
+			.values(logValues({ createdAt: new Date("2026-09-12T10:30:05Z") }));
+		vi.setSystemTime(new Date("2026-09-12T10:30:30Z"));
+
+		// The model table takes the slice, then the next dependent write fails
+		// before the parent project row is written.
+		const insert = db.insert.bind(db);
+		let inserts = 0;
+		vi.spyOn(db, "insert").mockImplementation(((
+			table: Parameters<typeof db.insert>[0],
+		) => {
+			if (++inserts === 2) {
+				throw new Error("dependent stats write failed");
+			}
+			return insert(table);
+		}) as typeof db.insert);
+		await expect(refreshProjectHourlyStats()).rejects.toThrow(
+			"dependent stats write failed",
+		);
+		vi.restoreAllMocks();
+		const [partial, partialModel] = await readAllStats();
+		expect(partial[0]).toMatchObject({ requestCount: 1 });
+		expect(partialModel[0]).toMatchObject({ requestCount: 2 });
+
+		// The retry must not add the slice a second time.
+		vi.setSystemTime(new Date("2026-09-12T10:30:35Z"));
+		await refreshProjectHourlyStats();
+		for (const rows of await readAllStats()) {
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({ requestCount: 2, cost: 0.5 });
+		}
+	});
+
+	test("recomputes fully when the watermark write fails", async () => {
+		await db.insert(tables.log).values(logValues());
+		await refreshProjectHourlyStats();
+		await db
+			.insert(tables.log)
+			.values(logValues({ createdAt: new Date("2026-09-12T10:30:05Z") }));
+		vi.setSystemTime(new Date("2026-09-12T10:30:30Z"));
+
+		// Every table takes the slice, then advancing the watermark fails.
+		vi.spyOn(redisClient, "set").mockRejectedValueOnce(
+			new Error("redis unavailable"),
+		);
+		await expect(refreshProjectHourlyStats()).rejects.toThrow(
+			"redis unavailable",
+		);
+		vi.restoreAllMocks();
+
+		// The retry must not add the slice a second time.
+		vi.setSystemTime(new Date("2026-09-12T10:30:35Z"));
+		await refreshProjectHourlyStats();
+		for (const rows of await readAllStats()) {
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({ requestCount: 2, cost: 0.5 });
 		}
 	});
 

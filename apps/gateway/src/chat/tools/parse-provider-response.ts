@@ -1,18 +1,25 @@
+import { imageFormatFromBase64, imageMimeType } from "@/lib/image-format.js";
+
 import {
+	billedServerToolUseCount,
 	fromConverseReasoningContent,
-	isToolSearchBlock,
+	pairedServerToolBlocks,
 	sealAnthropicThinkingBlock,
 	toAnthropicReasoningDetail,
 	type AnthropicThinkingBlock,
+	type SvgAuthorUsage,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
+import { extractBedrockSafeguardResults } from "./anthropic-safeguards.js";
 import { estimateTokens } from "./estimate-tokens.js";
+import { isGoogleOutputImagePart } from "./extract-images.js";
 import {
 	adjustGoogleCandidateTokens,
 	extractBedrockCacheCreationDetails,
+	getGoogleImageOutputTokens,
 	normalizeCompletionTokens,
 } from "./extract-token-usage.js";
 import { dedupeGoogleCandidateParts } from "./google-candidates.js";
@@ -53,6 +60,30 @@ function sealedThinkingDetails(
 	return details.length > 0 ? details : null;
 }
 
+// OpenAI reports the tokens of the model that authors an SVG separately from
+// the image model's `usage`; they are billed at the authoring model's rates.
+function parseSvgAuthorUsage(svgUsage: unknown): SvgAuthorUsage | null {
+	if (!svgUsage || typeof svgUsage !== "object") {
+		return null;
+	}
+	const usage = svgUsage as Record<string, unknown>;
+	const count = (value: unknown) =>
+		typeof value === "number" && Number.isFinite(value) && value > 0
+			? value
+			: 0;
+	const inputTokens = count(usage.input_tokens);
+	const outputTokens = count(usage.output_tokens);
+	if (inputTokens === 0 && outputTokens === 0) {
+		return null;
+	}
+	return {
+		model: typeof usage.model === "string" ? usage.model : null,
+		inputTokens,
+		outputTokens,
+		reasoningTokens: count(usage.reasoning_tokens),
+	};
+}
+
 /**
  * Parses response content and metadata from different providers
  */
@@ -70,8 +101,19 @@ export function parseProviderResponse(
 	 * request actually searches, so an unforced one must count zero.
 	 */
 	webSearchForced = false,
-	options?: { cacheThoughtSignatures?: boolean },
+	options?: {
+		cacheThoughtSignatures?: boolean;
+		serverToolUseAlwaysReported?: boolean;
+		/**
+		 * Provider whose replay the thinking signatures are sealed for, when it
+		 * differs from the response format (Claude on AWS Bedrock).
+		 */
+		thinkingProvider?: Provider;
+		/** The request set `response_format` to `json_object` or `json_schema`. */
+		jsonOutputRequested?: boolean;
+	},
 ) {
+	const thinkingProvider = options?.thinkingProvider ?? usedProvider;
 	let content = null;
 	let reasoningContent = null;
 	let reasoningDetails: ReasoningDetail[] | null = null;
@@ -87,6 +129,7 @@ export function parseProviderResponse(
 	let promptTokens = null;
 	let completionTokens = null;
 	let totalTokens = null;
+	let toolUsePromptTokens = 0;
 	let reasoningTokens = null;
 	let cachedTokens = null;
 	let cacheCreationTokens = null;
@@ -96,8 +139,10 @@ export function parseProviderResponse(
 	let imageOutputTokens: number | null = null;
 	let audioInputTokens: number | null = null;
 	let cachedAudioInputTokens: number | null = null;
+	let svgAuthorUsage: SvgAuthorUsage | null = null;
 	let toolResults = null;
 	let anthropicNativeBlocks: AnthropicNativeBlock[] | null = null;
+	let anthropicContent: AnthropicNativeBlock[] | null = null;
 	let anthropicSafeguardResults: unknown = null;
 	let images: ImageObject[] = [];
 	const annotations: Annotation[] = [];
@@ -251,6 +296,12 @@ export function parseProviderResponse(
 				cacheCreation1hTokens = cacheDetails.cacheCreation1hTokens;
 			}
 
+			// Safeguard verdicts, requested via additionalModelResponseFieldPaths
+			// when the request carried `safeguards` (Claude Code auto mode).
+			anthropicSafeguardResults =
+				extractBedrockSafeguardResults(json.additionalModelResponseFields) ??
+				null;
+
 			// Extract tool calls if present
 			const toolUseBlocks = contentBlocks.filter((block: any) => block.toolUse);
 			if (toolUseBlocks.length > 0) {
@@ -282,7 +333,7 @@ export function parseProviderResponse(
 			reasoningContent =
 				thinkingBlocks.map((block: any) => block.thinking).join("") ?? null;
 			reasoningDetails = sealedThinkingDetails(
-				usedProvider,
+				thinkingProvider,
 				contentBlocks.map((block: any): AnthropicThinkingBlock | null =>
 					block.type === "thinking" && typeof block.signature === "string"
 						? {
@@ -307,8 +358,17 @@ export function parseProviderResponse(
 					block.type === "web_search_tool_result" &&
 					Array.isArray(block.content),
 			);
+			// DeepSeek reports the billed searches and fetches, which can be
+			// fewer than its result blocks.
+			const billedServerToolUse = billedServerToolUseCount(
+				json.usage,
+				options?.serverToolUseAlwaysReported,
+			);
+			if (billedServerToolUse !== undefined) {
+				webSearchCount = billedServerToolUse;
+			}
 			if (webSearchBlocks.length > 0) {
-				webSearchCount = webSearchBlocks.length;
+				webSearchCount = billedServerToolUse ?? webSearchBlocks.length;
 				// Extract citations from each web search result
 				for (const block of webSearchBlocks) {
 					for (const item of block.content) {
@@ -377,14 +437,28 @@ export function parseProviderResponse(
 						? promptTokens + completionTokens
 						: null;
 			}
-			// Server-side tool search leaves a server_tool_use +
-			// tool_search_tool_result pair in the content. Neither has an
-			// OpenAI-format equivalent, so surface them verbatim for the
-			// /v1/messages layer to replay — Anthropic expands the tool_reference
-			// entries they carry on every later turn.
-			const toolSearchBlocks = contentBlocks.filter(isToolSearchBlock);
-			if (toolSearchBlocks.length > 0) {
-				anthropicNativeBlocks = toolSearchBlocks;
+			// Server tools (tool search, web search, web fetch) leave
+			// server_tool_use + result pairs in the content. None has an
+			// OpenAI-format equivalent, so surface them verbatim for replay: the
+			// tool_reference and encrypted_content they carry are what the model
+			// sees of the result on a later turn.
+			const serverToolBlocks =
+				pairedServerToolBlocks<AnthropicNativeBlock>(contentBlocks);
+			if (serverToolBlocks.length > 0) {
+				anthropicNativeBlocks = serverToolBlocks;
+			}
+			// The /v1/messages layer returns such a turn as Anthropic sent it:
+			// lowering it loses the block order and the text citations.
+			if (
+				serverToolBlocks.length > 0 ||
+				textBlocks.some((block: any) => Array.isArray(block.citations))
+			) {
+				anthropicContent = contentBlocks.map((block: any) =>
+					(block.type === "thinking" && typeof block.signature === "string") ||
+					(block.type === "redacted_thinking" && typeof block.data === "string")
+						? sealAnthropicThinkingBlock(thinkingProvider, block)
+						: block,
+				);
 			}
 			// Server-side safeguard verdicts, present when the request carried
 			// `safeguards` (Claude Code auto mode). Opaque to the gateway.
@@ -413,7 +487,6 @@ export function parseProviderResponse(
 			break;
 		}
 		case "google-ai-studio":
-		case "glacier":
 		case "google-vertex":
 		case "quartz": {
 			// A response with no candidates used to be assigned "content_filter"
@@ -465,7 +538,7 @@ export function parseProviderResponse(
 			reasoningContent = thoughtContent.length > 0 ? thoughtContent : null;
 
 			// Extract images from Google response parts
-			const imageParts = parts.filter((part: any) => part.inlineData);
+			const imageParts = parts.filter(isGoogleOutputImagePart);
 			images = imageParts.map((part: any): ImageObject => ({
 				type: "image_url",
 				image_url: {
@@ -599,9 +672,12 @@ export function parseProviderResponse(
 				for (const detail of json.usageMetadata.promptTokensDetails) {
 					if (detail?.modality === "AUDIO" && detail.tokenCount) {
 						audioInputTokens = (audioInputTokens ?? 0) + detail.tokenCount;
+					} else if (detail?.modality === "IMAGE" && detail.tokenCount) {
+						imageInputTokens = (imageInputTokens ?? 0) + detail.tokenCount;
 					}
 				}
 			}
+			imageOutputTokens = getGoogleImageOutputTokens(json.usageMetadata);
 			if (Array.isArray(json.usageMetadata?.cacheTokensDetails)) {
 				for (const detail of json.usageMetadata.cacheTokensDetails) {
 					if (detail?.modality === "AUDIO" && detail.tokenCount) {
@@ -611,6 +687,10 @@ export function parseProviderResponse(
 				}
 			}
 
+			// Tokens the model read from tool results (e.g. Google Search
+			// grounding) sit in totalTokenCount, not in candidatesTokenCount.
+			toolUsePromptTokens = json.usageMetadata?.toolUsePromptTokenCount ?? 0;
+
 			// Adjust for inconsistent Google API behavior where
 			// candidatesTokenCount may already include thoughtsTokenCount
 			if (rawCandidates !== null) {
@@ -619,6 +699,7 @@ export function parseProviderResponse(
 					reasoningTokens,
 					promptTokens,
 					json.usageMetadata?.totalTokenCount,
+					toolUsePromptTokens,
 				);
 			}
 
@@ -642,9 +723,10 @@ export function parseProviderResponse(
 			// completionTokens includes reasoning for correct totals
 			completionTokens = rawCandidates + (reasoningTokens ?? 0);
 
-			// Calculate totalTokens
+			// Tool-use prompt tokens (e.g. Google Search grounding) count on top
 			if (promptTokens !== null) {
-				totalTokens = promptTokens + (completionTokens ?? 0);
+				totalTokens =
+					promptTokens + (completionTokens ?? 0) + toolUsePromptTokens;
 			}
 			break;
 		}
@@ -673,14 +755,17 @@ export function parseProviderResponse(
 			cachedTokens = json.usage?.prompt_tokens_details?.cached_tokens ?? null;
 			totalTokens = json.usage?.total_tokens ?? null;
 
-			// Handle Mistral/Novita JSON output mode which wraps JSON in markdown code blocks
+			// Handle Mistral/Novita JSON output mode which wraps the whole reply in
+			// a single markdown code block. When the request asked for JSON output,
+			// a fenced block surrounded by prose is unwrapped too, as long as it
+			// parses.
 			if (
 				content &&
 				typeof content === "string" &&
 				content.includes("```json")
 			) {
-				const jsonMatch = content.match(/```json\s*([\s\S]*?)\s*```/);
-				if (jsonMatch && jsonMatch[1]) {
+				const jsonMatch = content.trim().match(/^```json\s*([\s\S]*?)\s*```$/);
+				if (jsonMatch?.[1] && !jsonMatch[1].includes("```")) {
 					// Extract and clean the JSON content
 					content = jsonMatch[1].trim();
 					// Ensure it's valid JSON by parsing and re-stringifying to normalize formatting
@@ -688,6 +773,13 @@ export function parseProviderResponse(
 						const parsed = JSON.parse(content);
 						content = JSON.stringify(parsed);
 					} catch {}
+				} else if (options?.jsonOutputRequested) {
+					const embedded = content.match(/```json\s*([\s\S]*?)\s*```/)?.[1];
+					if (embedded) {
+						try {
+							content = JSON.stringify(JSON.parse(embedded));
+						} catch {}
+					}
 				}
 			}
 
@@ -917,6 +1009,43 @@ export function parseProviderResponse(
 			break;
 		}
 		default: // OpenAI format
+			// MiniMax H3 Image: OpenAI-style { data, usage } where items that failed
+			// (e.g. the content safety check) carry only `error`. Usage counts
+			// successful images only; input_tokens includes the image tokens.
+			if (
+				usedProvider === "minimax" &&
+				Array.isArray(json.data) &&
+				!json.choices
+			) {
+				images = json.data
+					.filter(
+						(item: { url?: unknown }) =>
+							typeof item?.url === "string" && item.url.length > 0,
+					)
+					.map((item: { url: string }): ImageObject => ({
+						type: "image_url",
+						image_url: { url: item.url },
+					}));
+				content = images.length > 0 ? imageLabel : null;
+				finishReason =
+					images.length > 0
+						? "stop"
+						: json.data.some((item: { error?: { code?: unknown } }) =>
+									["1026", "1027"].includes(String(item?.error?.code)),
+							  )
+							? "content_filter"
+							: "upstream_error";
+				promptTokens = json.usage?.input_tokens ?? 0;
+				completionTokens = json.usage?.output_tokens ?? 0;
+				imageInputTokens =
+					json.usage?.input_tokens_details?.image_tokens ?? null;
+				imageOutputTokens =
+					json.usage?.output_tokens_details?.image_tokens ?? null;
+				totalTokens =
+					json.usage?.total_tokens ??
+					(promptTokens ?? 0) + (completionTokens ?? 0);
+				break;
+			}
 			// Check if this is an OpenAI / Azure image generation response (e.g. gpt-image-2)
 			// Format: { created: number, data: [{ b64_json?: string, url?: string, revised_prompt?: string }], usage?: {...} }
 			if (
@@ -930,7 +1059,7 @@ export function parseProviderResponse(
 				images = imageData.map((item: any): ImageObject => {
 					let url: string;
 					if (item.b64_json) {
-						url = `data:image/png;base64,${item.b64_json}`;
+						url = `data:${imageMimeType(imageFormatFromBase64(item.b64_json) ?? "png")};base64,${item.b64_json}`;
 					} else {
 						url = item.url;
 					}
@@ -952,6 +1081,34 @@ export function parseProviderResponse(
 				totalTokens =
 					json.usage?.total_tokens ??
 					(promptTokens ?? 0) + (completionTokens ?? 0);
+				svgAuthorUsage = parseSvgAuthorUsage(json.svg_usage);
+				break;
+			}
+			// fal text-to-image: { images: [{ url }], has_nsfw_concepts?: boolean[] }.
+			// The safety checker replaces flagged images with black frames, so drop them.
+			if (usedProvider === "fal-ai" && Array.isArray(json.images)) {
+				const nsfw: unknown[] = Array.isArray(json.has_nsfw_concepts)
+					? json.has_nsfw_concepts
+					: [];
+				images = json.images
+					.filter(
+						(item: { url?: unknown }, index: number) =>
+							typeof item?.url === "string" && nsfw[index] !== true,
+					)
+					.map((item: { url: string }): ImageObject => ({
+						type: "image_url",
+						image_url: { url: item.url },
+					}));
+				content = images.length > 0 ? imageLabel : null;
+				finishReason =
+					images.length > 0
+						? "stop"
+						: nsfw.includes(true)
+							? "content_filter"
+							: "upstream_error";
+				promptTokens = 0;
+				completionTokens = 0;
+				totalTokens = 0;
 				break;
 			}
 			// Check if this is an xAI Grok Imagine image generation response
@@ -1044,24 +1201,6 @@ export function parseProviderResponse(
 				completionTokens = billedTokens;
 				imageOutputTokens = billedTokens > 0 ? billedTokens : null;
 				totalTokens = billedTokens;
-				break;
-			}
-			// Check if this is a Reve image generation response
-			// Format: { image: "base64...", version: "...", content_violation: false, ... }
-			if (usedProvider === "reve" && typeof json.image === "string") {
-				images = [
-					{
-						type: "image_url",
-						image_url: {
-							url: `data:image/png;base64,${json.image}`,
-						},
-					},
-				];
-				content = imageLabel;
-				finishReason = "stop";
-				promptTokens = 0;
-				completionTokens = 0;
-				totalTokens = 0;
 				break;
 			}
 			// Check if this is an OpenAI responses format (has output array instead of choices)
@@ -1205,8 +1344,19 @@ export function parseProviderResponse(
 					)
 					.filter(Boolean)
 					.join("\n\n");
-				if (summaryText) {
-					reasoningContent = summaryText;
+				// DeepSeek returns raw reasoning in `content` and no summary.
+				const reasoningText = reasoningOutputs
+					.flatMap(({ item }: any) =>
+						Array.isArray(item.content)
+							? item.content
+									.filter((part: any) => part?.type === "reasoning_text")
+									.map((part: any) => part.text ?? "")
+							: [],
+					)
+					.filter(Boolean)
+					.join("\n\n");
+				if (summaryText || reasoningText) {
+					reasoningContent = summaryText || reasoningText;
 				}
 
 				// Collect encrypted reasoning payloads (returned when the upstream
@@ -1296,7 +1446,13 @@ export function parseProviderResponse(
 				const webSearchCalls = json.output.filter(
 					(item: any) => item.type === "web_search_call",
 				);
-				if (webSearchCalls.length > 0) {
+				const serverToolUse = billedServerToolUseCount(
+					json.usage,
+					options?.serverToolUseAlwaysReported,
+				);
+				if (serverToolUse !== undefined) {
+					webSearchCount = serverToolUse;
+				} else if (webSearchCalls.length > 0) {
 					webSearchCount = webSearchCalls.length;
 				}
 
@@ -1322,6 +1478,27 @@ export function parseProviderResponse(
 								}
 							}
 						}
+					}
+				}
+				// Every page the search read (include:["web_search_call.action.sources"]),
+				// beyond the ones cited inline.
+				const citedUrls = new Set(
+					annotations.map((annotation) => annotation.url_citation.url),
+				);
+				for (const call of webSearchCalls) {
+					for (const source of call.action?.sources ?? []) {
+						if (
+							source?.type !== "url" ||
+							typeof source.url !== "string" ||
+							citedUrls.has(source.url)
+						) {
+							continue;
+						}
+						citedUrls.add(source.url);
+						annotations.push({
+							type: "url_citation",
+							url_citation: { url: source.url },
+						});
 					}
 				}
 			} else {
@@ -1407,18 +1584,6 @@ export function parseProviderResponse(
 					}
 				}
 
-				// SCX returns finish_reason "stop" even when the message contains
-				// tool calls; normalize to "tool_calls" so downstream consumers see
-				// the OpenAI-standard value.
-				if (
-					usedProvider === "scx-ai" &&
-					finishReason === "stop" &&
-					Array.isArray(toolResults) &&
-					toolResults.length > 0
-				) {
-					finishReason = "tool_calls";
-				}
-
 				// Standard OpenAI-style token parsing
 				promptTokens = json.usage?.prompt_tokens ?? null;
 				completionTokens = json.usage?.completion_tokens ?? null;
@@ -1472,13 +1637,14 @@ export function parseProviderResponse(
 					webSearchCount = 1; // Search models bill per request, not per citation
 				}
 
-				// For ZAI, extract web search info if present
-				// ZAI includes web_search content in the response
+				// ZAI returns the sources (requested with search_result) in a
+				// top-level `web_search` array. A request runs one billed search,
+				// however many sources it returns.
 				if (usedProvider === "zai") {
 					const webSearchResults =
-						json.choices?.[0]?.message?.web_search ?? null;
+						json.web_search ?? json.choices?.[0]?.message?.web_search ?? null;
 					if (webSearchResults && Array.isArray(webSearchResults)) {
-						webSearchCount = webSearchResults.length;
+						webSearchCount = 1;
 						for (const result of webSearchResults) {
 							annotations.push({
 								type: "url_citation",
@@ -1491,17 +1657,6 @@ export function parseProviderResponse(
 					} else if (webSearchRequested) {
 						webSearchCount = 1;
 					}
-				}
-
-				// SCX resells Qwen through DashScope, which returns no search
-				// metadata over the OpenAI-compatible protocol. See the `alibaba`
-				// case: only a forced request searches, and it always does.
-				if (
-					usedProvider === "scx-ai-gp" &&
-					webSearchRequested &&
-					webSearchForced
-				) {
-					webSearchCount = 1;
 				}
 			}
 			break;
@@ -1522,11 +1677,14 @@ export function parseProviderResponse(
 		reasoningContent = null;
 	}
 
+	// Tool-use prompt tokens sit outside prompt + completion + reasoning, so keep
+	// them out of the reasoning-consistency check (otherwise toolUse == reasoning
+	// would double-count reasoning into completionTokens)
 	completionTokens = normalizeCompletionTokens(
 		promptTokens,
 		completionTokens,
 		reasoningTokens,
-		totalTokens,
+		totalTokens === null ? null : totalTokens - toolUsePromptTokens,
 	);
 
 	return {
@@ -1550,8 +1708,10 @@ export function parseProviderResponse(
 		imageOutputTokens,
 		audioInputTokens,
 		cachedAudioInputTokens,
+		svgAuthorUsage,
 		toolResults,
 		anthropicNativeBlocks,
+		anthropicContent,
 		anthropicSafeguardResults,
 		images,
 		annotations: annotations.length > 0 ? annotations : null,
