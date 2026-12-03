@@ -221,13 +221,21 @@ function normalizeUsage(format, u) {
 	};
 }
 
-const decoders = new Map([
-	["gzip", gunzipSync],
-	["x-gzip", gunzipSync],
-	["deflate", inflateSync],
-	["br", brotliDecompressSync],
-	["zstd", zstdDecompressSync],
-]);
+function decodeOne(buf, encoding) {
+	switch (encoding) {
+		case "gzip":
+		case "x-gzip":
+			return gunzipSync(buf);
+		case "deflate":
+			return inflateSync(buf);
+		case "br":
+			return brotliDecompressSync(buf);
+		case "zstd":
+			return zstdDecompressSync(buf);
+		default:
+			throw new Error("unsupported content-encoding");
+	}
+}
 
 function decodeBody(body, encoding) {
 	return String(encoding ?? "")
@@ -235,13 +243,7 @@ function decodeBody(body, encoding) {
 		.map((e) => e.trim().toLowerCase())
 		.filter((e) => e && e !== "identity")
 		.reverse()
-		.reduce((buf, e) => {
-			const decode = decoders.get(e);
-			if (!decode) {
-				throw new Error(`unsupported content-encoding ${e}`);
-			}
-			return decode(buf);
-		}, body);
+		.reduce(decodeOne, body);
 }
 
 const server = createServer(async (req, res) => {
