@@ -53,6 +53,7 @@ import {
 } from "./utils/dev-plan-card-fingerprints.js";
 import { getDevPlanTierFromInvoice } from "./utils/dev-plan-prices.js";
 import {
+	notifyAirsideListingPaid,
 	notifyChatPlanCancelled,
 	notifyChatPlanRenewed,
 	notifyChatPlanResumed,
@@ -2331,6 +2332,17 @@ export async function handleAirsideListingCheckout(
 	}
 	logger.info(`Marked airside provider company ${providerCompanyId} as paid`);
 
+	// The conditional update above makes this run once per paid session.
+	// Best-effort, like the receipt below: a throw must not 400 the webhook.
+	try {
+		await notifyAirsideListingPayment(session, providerCompanyId);
+	} catch (err) {
+		logger.error(
+			"Airside listing paid notification failed; suppressing webhook failure",
+			err instanceof Error ? err : new Error(String(err)),
+		);
+	}
+
 	// The carrier paying the listing fee is not an organization member, so this
 	// goes out through the receipt sender rather than the org invoice path. The
 	// conditional update above makes this run exactly once per paid session.
@@ -2345,6 +2357,32 @@ export async function handleAirsideListingCheckout(
 			err instanceof Error ? err : new Error(String(err)),
 		);
 	}
+}
+
+/** Posts the paid listing fee to the enterprise Discord channel. */
+async function notifyAirsideListingPayment(
+	session: Stripe.Checkout.Session,
+	providerCompanyId: string,
+): Promise<void> {
+	const company = await db.query.providerCompany.findFirst({
+		where: { id: { eq: providerCompanyId } },
+	});
+	const paymentIntentId =
+		typeof session.payment_intent === "string"
+			? session.payment_intent
+			: (session.payment_intent?.id ?? null);
+	await notifyAirsideListingPaid({
+		companyName: company?.name ?? "Unknown company",
+		companyId: providerCompanyId,
+		email: session.customer_details?.email ?? session.customer_email ?? null,
+		website: company?.website,
+		amount: (session.amount_total ?? 0) / 100,
+		currency: session.currency ?? "usd",
+		checkoutSessionId: session.id,
+		paymentUrl: paymentIntentId
+			? `https://dashboard.stripe.com/${session.livemode ? "" : "test/"}payments/${paymentIntentId}`
+			: null,
+	});
 }
 
 /**

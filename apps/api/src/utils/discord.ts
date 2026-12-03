@@ -571,6 +571,69 @@ export async function notifyAirsideCrewInvite(args: {
 	);
 }
 
+/**
+ * A carrier paid the one-time Airside listing fee. Lands in the enterprise
+ * channel next to crew invite requests so the team can follow up with the
+ * new carrier.
+ */
+export async function notifyAirsideListingPaid(args: {
+	companyName: string;
+	companyId: string;
+	email: string | null;
+	website?: string | null;
+	amount: number;
+	currency: string;
+	checkoutSessionId: string;
+	paymentUrl?: string | null;
+}): Promise<void> {
+	const {
+		companyName,
+		companyId,
+		email,
+		website,
+		amount,
+		currency,
+		checkoutSessionId,
+		paymentUrl,
+	} = args;
+
+	await sendDiscordNotification(
+		{
+			content: "\u{1F4B8} An Airside carrier paid the listing fee.",
+			embeds: [
+				{
+					title: "Airside Listing Fee Paid",
+					url: paymentUrl ?? undefined,
+					color: 0x10b981, // Green
+					fields: [
+						{ name: "Company", value: companyName, inline: true },
+						{
+							name: "Amount",
+							value: formatAmount(amount, currency),
+							inline: true,
+						},
+						{ name: "Payer", value: email ?? "Unknown", inline: true },
+						...(website
+							? [{ name: "Website", value: website, inline: false }]
+							: []),
+						{ name: "Company ID", value: companyId, inline: true },
+						{
+							name: "Checkout session",
+							value: checkoutSessionId,
+							inline: false,
+						},
+					],
+					timestamp: new Date().toISOString(),
+				},
+			],
+		},
+		process.env.DISCORD_ENTERPRISE_NOTIFICATION_URL ??
+			process.env.DISCORD_NOTIFICATION_URL,
+		// Awaited inside the Stripe webhook; a hung Discord call must not stall it.
+		DISCORD_ALERT_TIMEOUT_MS,
+	);
+}
+
 export async function notifyDevPlanRenewed(
 	email: string,
 	name: string | null | undefined,

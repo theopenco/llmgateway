@@ -1,6 +1,6 @@
 import { Agent, setGlobalDispatcher } from "undici";
 
-const POST_QUANTUM_TLS_GROUPS =
+export const POST_QUANTUM_TLS_GROUPS =
 	"X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024";
 
 export function isPostQuantumOnlyTlsEnabled(): boolean {
