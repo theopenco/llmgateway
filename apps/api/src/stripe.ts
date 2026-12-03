@@ -42,6 +42,7 @@ import { devPlanInvoiceLine } from "./lib/dev-plan-invoice-line.js";
 import {
 	ENTERPRISE_LICENSE_FEE_PRODUCT_METADATA_KEY,
 	ENTERPRISE_LICENSE_FEE_TYPE,
+	ENTERPRISE_LICENSE_FEE_PRODUCT_NAME,
 } from "./lib/enterprise-license-fee.js";
 import { computeReferralBonus } from "./lib/referral-bonus.js";
 import { clawBackReferralEarnings } from "./lib/referral-eligibility.js";
@@ -85,6 +86,7 @@ import {
 import { recordProviderListingPayment } from "./utils/provider-listing-payment.js";
 import { sendReceiptEmail } from "./utils/receipt.js";
 
+import type { InvoiceLineItem } from "./utils/invoice.js";
 import type { ServerTypes } from "./vars.js";
 
 export async function ensureStripeCustomer(
@@ -4596,7 +4598,7 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 		);
 		return;
 	}
-	const { organizationId } = result;
+	const { organizationId, organization } = result;
 
 	// Only money that settled through Stripe is booked here. An invoice marked
 	// paid out of band has no paid PaymentIntent; record it from the admin.
@@ -4716,6 +4718,30 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 		amount,
 		currency,
 	});
+
+	// Email our own invoice, as for top-ups; the Stripe invoice is not sent.
+	// Only the delivery that inserted the fee gets here, so it is sent once.
+	try {
+		const billingDetails = await resolveInvoiceBillingDetails(organization);
+		await generateAndEmailInvoice({
+			invoiceNumber: fee.id,
+			invoiceDate: paidAt ? new Date(paidAt * 1000) : new Date(),
+			organizationName: organization.name,
+			organizationId,
+			...billingDetails,
+			lineItems: await buildEnterpriseLicenseFeeLineItems(
+				invoice,
+				stripePayment.amountPaid,
+				description,
+			),
+			currency,
+		});
+	} catch (e) {
+		logger.error(
+			"Invoice email failed (enterprise license fee); suppressing webhook failure",
+			e as Error,
+		);
+	}
 }
 
 export async function handleInvoicePaymentSucceeded(event: {
@@ -6444,4 +6470,49 @@ export async function handleSubscriptionCreated(
 		);
 		throw error;
 	}
+}
+/**
+ * Invoice lines for the emailed enterprise fee invoice, taken from the Stripe
+ * invoice. Falls back to one line for the amount paid when the Stripe lines do
+ * not add up to it (discounts, tax, partial payment).
+ */
+async function buildEnterpriseLicenseFeeLineItems(
+	invoice: Stripe.Invoice,
+	amountPaid: number,
+	fallbackDescription: string,
+): Promise<InvoiceLineItem[]> {
+	const lines = [...(invoice.lines?.data ?? [])];
+	if (invoice.lines?.has_more && invoice.id) {
+		lines.length = 0;
+		for await (const line of getStripe().invoices.listLineItems(invoice.id, {
+			limit: 100,
+		})) {
+			lines.push(line);
+		}
+	}
+	const linesAddUp =
+		lines.length > 0 &&
+		lines.every(
+			(line) => typeof line.amount === "number" && line.amount >= 0,
+		) &&
+		lines.reduce((sum, line) => sum + line.amount, 0) === amountPaid;
+	if (linesAddUp) {
+		return lines.map((line) => ({
+			description:
+				line.description?.trim() || ENTERPRISE_LICENSE_FEE_PRODUCT_NAME,
+			amount: stripeMinorUnitsToDecimal(
+				line.amount,
+				invoice.currency,
+			).toNumber(),
+		}));
+	}
+	return [
+		{
+			description: fallbackDescription,
+			amount: stripeMinorUnitsToDecimal(
+				amountPaid,
+				invoice.currency,
+			).toNumber(),
+		},
+	];
 }
