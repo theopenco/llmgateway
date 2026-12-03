@@ -16,7 +16,7 @@ faqs:
     answer: "Through Airside, the self-serve provider console at airside.llmgateway.io. Morph claimed its carrier with a company email, registered each model with its capabilities, passed live preflight verification against its own endpoint, and filed its prices for review. Any inference provider can list the same way."
 image:
   src: "/blog/morph-models-on-llm-gateway.png"
-  alt: "The LLM Gateway and Morph logos joined side by side above the headline: Morph models are live on LLM Gateway, with model IDs kimi-k3.1-pro, glm-5.3, deepseek-v4.1-flash and ergo-1.0"
+  alt: "The LLM Gateway and Morph logos joined side by side above the headline: Morph models are now on LLM Gateway, with model IDs kimi-k3.1-pro, glm-5.3, deepseek-v4.1-flash and ergo-1.0"
   width: 1536
   height: 1024
 ---
