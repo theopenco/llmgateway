@@ -66,12 +66,12 @@ export const PROFILE_RECOMMENDED_KEYS = [
 	"gdpr",
 	"soc2",
 	"iso27001",
-	"hipaa",
 ] as const satisfies readonly CarrierProfileKey[];
 
 const PROFILE_KEYS: readonly CarrierProfileKey[] = [
 	...PROFILE_REQUIRED_KEYS,
 	...PROFILE_RECOMMENDED_KEYS,
+	"hipaa",
 ];
 
 /** Links and identity every carrier maintains itself. */

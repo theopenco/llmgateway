@@ -13,7 +13,7 @@ benefits:
   - title: Redact before data leaves
     description: "Enterprise guardrails can detect and redact personal data in a prompt before the request reaches a model provider."
   - title: Control what the gateway stores
-    description: "Each organization chooses whether the gateway retains request payloads."
+    description: "The gateway stores request metadata by default, not prompts or completions. Full payload retention is an Enterprise setting."
   - title: Run it in your own infrastructure
     description: "The AGPLv3 core can be self-hosted, so requests pass through infrastructure you operate."
   - title: See each provider's HIPAA status
@@ -30,7 +30,7 @@ faqs:
   - question: Can sensitive data be removed from prompts automatically?
     answer: "Guardrails on the Enterprise plan can detect personal data in a request and block or redact it before the request reaches a provider."
   - question: Does the gateway store prompts and responses?
-    answer: "That is configurable per organization. You choose whether request payloads are retained, and the open-source core can be self-hosted if you need requests to stay inside your own infrastructure."
+    answer: "By default it stores request metadata such as model, tokens, cost and latency, not prompts or completions. Full payload retention is an Enterprise setting. Responses API state is kept for 30 days unless a request sends store: false. The open-source core can be self-hosted if you need requests to stay inside your own infrastructure."
 ---
 
 ## Sensitive data needs a controlled path to the model
@@ -57,7 +57,7 @@ A long patient record needs a strong reasoning model with a large context window
 
 ## Control retention and keep an audit trail
 
-Choose per organization whether the gateway stores request payloads; see [data retention](https://docs.llmgateway.io/features/data-retention). Audit logs on the **Enterprise plan** record configuration and access changes for review.
+By default the gateway stores request metadata, not prompts or completions. Full payload retention is an **Enterprise** setting, and Responses API state is kept for 30 days unless a request sends `store: false`; see [data retention](https://docs.llmgateway.io/features/data-retention). Audit logs on the **Enterprise plan** record configuration and access changes for review.
 
 ## Self-host when requests must stay inside
 

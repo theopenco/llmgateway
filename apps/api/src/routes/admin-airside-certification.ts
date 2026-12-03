@@ -228,7 +228,10 @@ const certifyClaim = createRoute({
 						reviewNote: z.string().trim().min(1).max(4000),
 						// The claim values the reviewer checked. Issuing fails if the
 						// live profile no longer matches them.
-						attested: attestedProfileSchema,
+						// A review opened before carriers could declare HIPAA omits it.
+						attested: attestedProfileSchema.extend({
+							hipaa: z.boolean().nullable().optional(),
+						}),
 					}),
 				},
 			},

@@ -231,6 +231,21 @@ describe("Airworthy certification", () => {
 		});
 	});
 
+	test("accepts a review that predates the HIPAA claim unless the carrier has declared it", async () => {
+		const { hipaa: _hipaa, ...legacyReview } = REVIEWED;
+		await db
+			.update(tables.providerClaim)
+			.set({ hipaa: true })
+			.where(eq(tables.providerClaim.id, CLAIM_ID));
+		expect((await certify(legacyReview)).status).toBe(409);
+
+		await db
+			.update(tables.providerClaim)
+			.set({ hipaa: null })
+			.where(eq(tables.providerClaim.id, CLAIM_ID));
+		expect((await certify(legacyReview)).status).toBe(200);
+	});
+
 	test("hides an expired certificate", async () => {
 		await certify();
 		await db

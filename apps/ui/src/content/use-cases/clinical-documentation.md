@@ -83,7 +83,7 @@ curl https://api.llmgateway.io/v1/chat/completions \
 - **Check the provider.** Each [provider page](/providers) shows whether the provider trains on API data, logs prompts, how long it retains them, and the certifications it holds or declares, including HIPAA where the provider states it.
 - **Enforce the decision.** [Provider compliance policies](https://docs.llmgateway.io/features/compliance), on the **Enterprise plan**, restrict routing to providers that meet your requirements. When none qualify, the request is rejected.
 - **Redact first.** [Guardrails](https://docs.llmgateway.io/features/guardrails), on the **Enterprise plan**, can detect and redact personal data before a request leaves.
-- **Choose what is stored.** Each organization decides whether the gateway [retains request payloads](https://docs.llmgateway.io/features/data-retention).
+- **Know what is stored.** By default the gateway stores request metadata, not prompts or completions; full payload retention is an **Enterprise** setting. Responses API state is kept for 30 days unless you send `store: false`. See [data retention](https://docs.llmgateway.io/features/data-retention).
 - **Self-host.** The AGPLv3 core runs in your own infrastructure when data must not leave it.
 
 ## Keep the clinician in the loop
