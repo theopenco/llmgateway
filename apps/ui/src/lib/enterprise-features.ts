@@ -64,9 +64,9 @@ const euDataResidencyFeature: EnterpriseFeatureDefinition = {
 				"Requests reach only deployments that run in EU regions. There is no silent fallback to other regions.",
 		},
 		{
-			title: "No stored content",
+			title: "No content in request logs",
 			description:
-				"Prompts and completions are never written to logs on the EU endpoint; only billing metadata is kept.",
+				"Prompts and completions are never written to request logs on the EU endpoint. Short-lived caches and stored Responses API state stay on EU infrastructure.",
 		},
 		{
 			title: "Same keys and billing",

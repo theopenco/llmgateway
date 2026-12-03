@@ -246,6 +246,7 @@ function toCategoryFilterInput(definition: ModelDefinition): {
 	model: CategoryFilterModel;
 	mappings: CategoryFilterMapping[];
 } {
+	const now = new Date();
 	return {
 		model: {
 			id: definition.id,
@@ -255,9 +256,13 @@ function toCategoryFilterInput(definition: ModelDefinition): {
 			premium: false,
 		},
 		// Count the deployments the directory lists: regions expanded,
-		// deactivated mappings dropped.
+		// past-deprecated and deactivated mappings dropped.
 		mappings: expandAllProviderRegions(definition.providers)
-			.filter((mapping) => !isMappingDeactivated(mapping))
+			.filter(
+				(mapping) =>
+					!(mapping.deprecatedAt && new Date(mapping.deprecatedAt) <= now) &&
+					!isMappingDeactivated(mapping, now),
+			)
 			.map((mapping) => ({
 				providerId: mapping.providerId,
 				region: mapping.region ?? null,
