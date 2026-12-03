@@ -2767,14 +2767,19 @@ chat.openapi(completions, async (c) => {
 	}
 
 	// EU mode: a model without any EU-resident deployment (or a custom
-	// provider) is rejected up front, never routed elsewhere. Auto routing picks
-	// among EU-resident candidates further down.
+	// provider), or an explicit provider without one, is rejected up front,
+	// never routed elsewhere. Auto routing picks among EU-resident candidates
+	// further down.
 	if (
 		isEuGatewayMode() &&
 		modelInfoResult.modelInfo.id !== "auto" &&
 		(requestedProvider === "custom" ||
 			customProviderName !== undefined ||
-			expandedActiveModelProviders.length === 0)
+			expandedActiveModelProviders.length === 0 ||
+			(useExpandedRoutingProviders &&
+				!expandedActiveModelProviders.some(
+					(p) => p.providerId === requestedProvider,
+				)))
 	) {
 		throw modelNotAvailableInRegionError(requestedModel);
 	}
