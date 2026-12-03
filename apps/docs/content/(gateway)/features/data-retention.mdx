@@ -94,8 +94,31 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	compaction state, bypasses the gateway response cache, strips provider
 	prompt-cache markers, and prevents payload retention or project response
 	caching from being enabled until ZDR is disabled. ZDR cannot be enabled until
-	both settings are off.
+	both settings are off. These configuration prerequisites apply to
+	organization-wide ZDR. A key-level ZDR policy instead forces metadata-only
+	logging and disables caching only for requests through that key, without
+	changing other keys or organization settings.
 </Callout>
+
+<Callout type="info">
+	[Batch API](/features/batch) input, output, and error files are kept for 30
+	days, or until you delete them, regardless of your organization's data
+	retention policy, and are not billed as data storage. The requests a batch
+	runs are logged under your retention level like any other request. While zero
+	data retention is active, the Batch API rejects uploads and new batches with
+	`zdr_storage_conflict`.
+</Callout>
+
+## Flagged Content
+
+The [gateway content filter](/resources/error-handling#gateway-content-filter) keeps an encrypted copy of requests its deciding classifier flags for abuse categories LLM Gateway chooses to review (for example child safety, sexual content, or cyber abuse), whether or not the request was blocked. This happens on every plan except Enterprise (unless the Enterprise agreement provides for it) and independently of the retention level, so it also applies to Metadata Only, DevPass, and chat organizations.
+
+- **What is kept:** the request's messages and tool calls, and image URLs without credentials, query string, or fragment (plus a hash of the full URL). Inline images, audio, and files, including media blocks, data URLs, and long base64 data inside tool calls and results, are reduced to a SHA-256 hash, type, size, and file name; their bytes are never stored. Conversations over about 1 MB are trimmed, oldest messages first.
+- **How long:** generally 90 days, then deleted automatically. A request reported to NCMEC is kept for one year after the report, as U.S. law requires. A copy can be kept longer where the law requires it or to investigate abuse; see Section 6 of the [Terms of Use](https://llmgateway.io/legal/terms).
+- **Who can see it:** only authorized LLM Gateway staff with full administrative access. Copies are encrypted at the application level, never appear in your request logs or exports, and every access is recorded in an internal audit log.
+- **Zero data retention:** while a [ZDR policy](/features/compliance) is active, only requests flagged for child safety are kept.
+
+Self-hosted deployments choose the preserved categories in the admin content filter settings, delete expired copies in the worker's retention loop whether or not `ENABLE_DATA_RETENTION_CLEANUP` is set, and can turn preservation off in the admin content filter settings.
 
 ## Accessing Stored Data
 

@@ -23,6 +23,7 @@ import {
 	getApiKeyFingerprint,
 	hashApiKeyForStorage,
 } from "@llmgateway/shared/api-key-hash";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 
 import { closeDatabase, db, tables } from "./index.js";
 import { seedByokSplit } from "./seed-byok-split.js";
@@ -79,7 +80,7 @@ function chance(p: number) {
 }
 
 function pick<T>(arr: readonly T[]): T {
-	return arr[cryptoRandomInt(0, arr.length - 1)];
+	return arr[cryptoRandomInt(0, arr.length)];
 }
 
 function hoursAgo(hours: number) {
@@ -423,6 +424,7 @@ async function seedDemo() {
 		billingEmail: "owner@enterprise.demo",
 		credits: "4218.55",
 		plan: "enterprise",
+		enterpriseFeatures: [...ENTERPRISE_FEATURES],
 		kind: "default",
 		retentionLevel: "retain",
 		status: "active",

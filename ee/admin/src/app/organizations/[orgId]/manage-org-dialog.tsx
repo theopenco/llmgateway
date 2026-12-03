@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
 	Dialog,
 	DialogContent,
@@ -38,6 +39,12 @@ import {
 	TRIAL_TERM_CRITICAL_DAYS,
 	TRIAL_TERM_EXPIRING_DAYS,
 } from "@llmgateway/shared";
+import {
+	ENTERPRISE_FEATURE_DETAILS,
+	ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+	type EnterpriseFeature,
+} from "@llmgateway/shared/enterprise-features";
 
 type Plan = "free" | "pro" | "enterprise";
 
@@ -58,6 +65,8 @@ interface ManageOrgDialogProps {
 	isTrialActive: boolean;
 	trialStartDate: string | null;
 	trialEndDate: string | null;
+	// Stored enterprise feature keys; null = none.
+	enterpriseFeatures: string[] | null;
 	primaryTrigger?: boolean;
 }
 
@@ -123,6 +132,7 @@ export function ManageOrgDialog({
 	isTrialActive,
 	trialStartDate,
 	trialEndDate,
+	enterpriseFeatures,
 	primaryTrigger = false,
 }: ManageOrgDialogProps) {
 	const router = useRouter();
@@ -151,8 +161,45 @@ export function ManageOrgDialog({
 		if (next) {
 			manageMutation.reset();
 			setValidationError(null);
+			setNameValue(orgName);
+			setPlanValue(plan === "pro" || plan === "enterprise" ? plan : "free");
+			setSeatsValue(seats === null ? "" : String(seats));
+			setApiKeyLimitValue(apiKeyLimit === null ? "" : String(apiKeyLimit));
+			setProjectLimitValue(projectLimit === null ? "" : String(projectLimit));
+			setTrustTierValue(null);
+			setContentFilterTierValue(
+				contentFilterTierOverride === null ||
+					contentFilterTierOverride === undefined
+					? "auto"
+					: String(contentFilterTierOverride),
+			);
+			setContentFilterLogOnlyValue(contentFilterLogOnly ?? false);
+			setStartedAtValue(toDateInputValue(planStartedAt));
+			setExpiresAtValue(toDateInputValue(planExpiresAt));
+			setTrialActiveValue(isTrialActive);
+			setTrialStartValue(toDateInputValue(trialStartDate));
+			setTrialEndValue(toDateInputValue(trialEndDate));
+			setTrialDaysValue(String(ENTERPRISE_TRIAL_DAYS));
+			setFeaturesValue(initialFeatures());
 		}
 		setOpen(next);
+	};
+	// A non-enterprise org starts with every feature ticked, so promoting it
+	// saves the full current list unless the admin unticks some.
+	const initialFeatures = (): EnterpriseFeature[] =>
+		plan === "enterprise"
+			? normalizeEnterpriseFeatures(enterpriseFeatures)
+			: [...ENTERPRISE_FEATURES];
+	const [featuresValue, setFeaturesValue] =
+		useState<EnterpriseFeature[]>(initialFeatures);
+	const toggleFeature = (feature: EnterpriseFeature, checked: boolean) => {
+		setFeaturesValue((current) =>
+			normalizeEnterpriseFeatures(
+				checked
+					? [...current, feature]
+					: current.filter((value) => value !== feature),
+			),
+		);
 	};
 	const [nameValue, setNameValue] = useState(orgName);
 	const [planValue, setPlanValue] = useState<Plan>(
@@ -367,6 +414,9 @@ export function ManageOrgDialog({
 				isTrialActive: trialActiveValue,
 				trialStartDate: trialStartValue === "" ? null : trialStartValue,
 				trialEndDate: trialEndValue === "" ? null : trialEndValue,
+				...(planValue === "enterprise"
+					? { enterpriseFeatures: featuresValue }
+					: {}),
 			},
 		});
 	};
@@ -416,6 +466,56 @@ export function ManageOrgDialog({
 							</SelectContent>
 						</Select>
 					</div>
+
+					{planValue === "enterprise" && (
+						<div className="space-y-3 rounded-lg border p-3">
+							<div className="flex items-center justify-between gap-2">
+								<Label>Enterprise features</Label>
+								<div className="flex items-center gap-1">
+									<Button
+										type="button"
+										variant="ghost"
+										size="sm"
+										className="h-7 px-2 text-xs"
+										onClick={() => setFeaturesValue([...ENTERPRISE_FEATURES])}
+									>
+										Select all
+									</Button>
+									<Button
+										type="button"
+										variant="ghost"
+										size="sm"
+										className="text-muted-foreground h-7 px-2 text-xs"
+										onClick={() => setFeaturesValue([])}
+									>
+										Clear
+									</Button>
+								</div>
+							</div>
+							<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+								{ENTERPRISE_FEATURES.map((feature) => (
+									<label
+										key={feature}
+										className="flex items-start gap-2 text-sm"
+										title={ENTERPRISE_FEATURE_DETAILS[feature].description}
+									>
+										<Checkbox
+											checked={featuresValue.includes(feature)}
+											onCheckedChange={(checked) =>
+												toggleFeature(feature, checked === true)
+											}
+										/>
+										{ENTERPRISE_FEATURE_DETAILS[feature].label}
+									</label>
+								))}
+							</div>
+							<p className="text-muted-foreground text-xs">
+								Applies on the hosted service. Features added later are not
+								granted automatically. Rate limits, seats, projects and API keys
+								follow the plan and are not toggled here.
+							</p>
+						</div>
+					)}
 
 					<div className="space-y-3 rounded-lg border p-3">
 						<div className="flex items-center justify-between gap-2">

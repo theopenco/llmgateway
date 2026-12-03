@@ -22,15 +22,25 @@ import {
 	lt,
 	and,
 	inArray,
+	ROUTED_SERVICE_TIERS,
+	TIER_ROUTING_METRIC_COLUMNS,
+	TIER_ROUTING_METRIC_NAMES,
+	tierRoutingMetricColumn,
 	type Column,
 	type SQL,
+	type TierRoutingMetric,
+	type TierRoutingMetricColumn,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getLogRetentionCutoff } from "@llmgateway/shared/log-retention";
 
 import { calculateContentFilterErrorStatsForHour } from "./content-filter-error-stats-aggregator.js";
 import { calculateContentFilterStatsForHour } from "./content-filter-stats-aggregator.js";
-import { excludeRecoveredSameProviderRegionRetry } from "./log-filters.js";
+import {
+	excludeAirsideInference,
+	excludeGatewayContentFilterBlocks,
+	excludeRecoveredSameProviderRegionRetry,
+} from "./log-filters.js";
 import { formatUTCTimestamp } from "./project-stats-aggregator.js";
 import { calculateRoutingTelemetryForHour } from "./routing-telemetry-aggregator.js";
 
@@ -82,7 +92,67 @@ const mappingHistoryLabels = {
 	providerId: sql<string>`min(${modelProviderMappingHistory.providerId})`,
 };
 
-interface MappingMinuteStats {
+// Per-tier routing slices of the mapping history (see TIER_ROUTING_METRICS).
+function tierRoutingMetricsSql(): Record<
+	TierRoutingMetricColumn,
+	SQL.Aliased<number>
+> {
+	const fields = {} as Record<TierRoutingMetricColumn, SQL.Aliased<number>>;
+	for (const tier of ROUTED_SERVICE_TIERS) {
+		const inTier = sql`${log.requestedServiceTier} = ${tier}`;
+		const countWhere = (condition?: SQL) =>
+			condition
+				? sql`count(*) filter (where ${inTier} and ${condition})`
+				: sql`count(*) filter (where ${inTier})`;
+		const sumWhere = (expr: SQL | Column) =>
+			sql`coalesce(sum(${expr}) filter (where ${inTier}), 0)`;
+		const expressions: Record<TierRoutingMetric, SQL> = {
+			LogsCount: countWhere(),
+			ClientErrorsCount: countWhere(
+				sql`${log.unifiedFinishReason} = 'client_error'`,
+			),
+			GatewayErrorsCount: countWhere(
+				sql`${log.unifiedFinishReason} = 'gateway_error'`,
+			),
+			UpstreamErrorsCount: countWhere(
+				sql`${log.unifiedFinishReason} = 'upstream_error'`,
+			),
+			TotalOutputTokens: sumWhere(
+				sql`case when ${log.cached} = false then cast(${log.completionTokens} as integer) else 0 end`,
+			),
+			TotalDuration: sumWhere(log.duration),
+			TotalTimeToFirstToken: sumWhere(log.timeToFirstToken),
+			TotalTimeToFirstReasoningToken: sumWhere(log.timeToFirstReasoningToken),
+			TimeToFirstTokenCount: sql`count(${log.timeToFirstToken}) filter (where ${inTier})`,
+			TimeToFirstReasoningTokenCount: sql`count(${log.timeToFirstReasoningToken}) filter (where ${inTier})`,
+		};
+		for (const metric of TIER_ROUTING_METRIC_NAMES) {
+			const column = tierRoutingMetricColumn(tier, metric);
+			fields[column] = sql<number>`(${expressions[metric]})::int`.as(column);
+		}
+	}
+	return fields;
+}
+
+function emptyTierRoutingMetrics(): Record<TierRoutingMetricColumn, number> {
+	const metrics = {} as Record<TierRoutingMetricColumn, number>;
+	for (const column of TIER_ROUTING_METRIC_COLUMNS) {
+		metrics[column] = 0;
+	}
+	return metrics;
+}
+
+function pickTierRoutingMetrics(
+	stat: MappingMinuteStats | undefined,
+): Record<TierRoutingMetricColumn, number> {
+	const metrics = emptyTierRoutingMetrics();
+	for (const column of TIER_ROUTING_METRIC_COLUMNS) {
+		metrics[column] = stat?.[column] ?? 0;
+	}
+	return metrics;
+}
+
+interface MappingMinuteStats extends Record<TierRoutingMetricColumn, number> {
 	modelId: string | null;
 	providerId: string | null;
 	region: string | null;
@@ -163,6 +233,7 @@ function createEmptyMappingMinuteStats(
 		serviceTierImplicitCount: 0,
 		serviceTierServedCount: 0,
 		serviceTierUnconfirmedCount: 0,
+		...emptyTierRoutingMetrics(),
 	};
 }
 
@@ -204,6 +275,9 @@ function mergeMappingMinuteStats(
 	target.serviceTierImplicitCount += source.serviceTierImplicitCount;
 	target.serviceTierServedCount += source.serviceTierServedCount;
 	target.serviceTierUnconfirmedCount += source.serviceTierUnconfirmedCount;
+	for (const column of TIER_ROUTING_METRIC_COLUMNS) {
+		target[column] += source[column];
+	}
 	return target;
 }
 
@@ -241,11 +315,13 @@ const HISTORY_METRIC_COLUMNS = [
 	"serviceTierUnconfirmedCount",
 ] as const;
 
-// Only the minute mapping history tracks retried errors (error-rate alerts).
+// Only the minute mapping history tracks retried errors (error-rate alerts)
+// and the per-tier routing slices.
 const MAPPING_HISTORY_METRIC_COLUMNS = [
 	...HISTORY_METRIC_COLUMNS,
 	"retriedGatewayErrorsCount",
 	"retriedUpstreamErrorsCount",
+	...TIER_ROUTING_METRIC_COLUMNS,
 ] as const;
 
 // Chunk size for bulk upserts. Postgres caps a statement at 65535 bind
@@ -560,6 +636,8 @@ async function calculateModelHistoryForMinute(
 				gte(log.createdAt, roundedTargetMinute),
 				lt(log.createdAt, minuteEnd),
 				excludeRecoveredSameProviderRegionRetry(),
+				excludeAirsideInference(),
+				excludeGatewayContentFilterBlocks(),
 			),
 		)
 		.groupBy(usedBaseModelSql, log.usedMode);
@@ -713,9 +791,10 @@ async function calculateModelHistoryForMinute(
 	const presentKeys = modelHistoryValues.map(
 		(row) => `${row.modelId}|${row.usedMode}`,
 	);
+	const presentKeySet = new Set(presentKeys);
 	if (
 		!minuteAlreadyWritten ||
-		[...(writeCache?.keys() ?? [])].some((key) => !presentKeys.includes(key))
+		[...(writeCache?.keys() ?? [])].some((key) => !presentKeySet.has(key))
 	) {
 		await database.delete(modelHistory).where(
 			and(
@@ -736,7 +815,7 @@ async function calculateModelHistoryForMinute(
 	}
 	if (writeCache) {
 		for (const key of writeCache.keys()) {
-			if (!presentKeys.includes(key)) {
+			if (!presentKeySet.has(key)) {
 				writeCache.delete(key);
 			}
 		}
@@ -917,6 +996,7 @@ async function calculateHistoryForMinute(
 				sql<number>`sum(case when ${log.requestedServiceTier} is not null and ${log.usedServiceTier} is null then 1 else 0 end)::int`.as(
 					"serviceTierUnconfirmedCount",
 				),
+			...tierRoutingMetricsSql(),
 		})
 		.from(log)
 		.where(
@@ -924,6 +1004,8 @@ async function calculateHistoryForMinute(
 				gte(log.createdAt, roundedTargetMinute),
 				lt(log.createdAt, minuteEnd),
 				excludeRecoveredSameProviderRegionRetry(),
+				excludeAirsideInference(),
+				excludeGatewayContentFilterBlocks(),
 			),
 		)
 		.groupBy(usedBaseModelSql, log.usedProvider, usedRegionSql, log.usedMode);
@@ -1108,6 +1190,7 @@ async function calculateHistoryForMinute(
 				serviceTierImplicitCount,
 				serviceTierServedCount,
 				serviceTierUnconfirmedCount,
+				...pickTierRoutingMetrics(stat),
 			});
 		}
 	}
@@ -1149,9 +1232,10 @@ async function calculateHistoryForMinute(
 	const presentKeys = mappingHistoryValues.map(
 		(row) => `${row.modelProviderMappingId}|${row.usedMode}`,
 	);
+	const presentKeySet = new Set(presentKeys);
 	if (
 		!minuteAlreadyWritten ||
-		[...(writeCache?.keys() ?? [])].some((key) => !presentKeys.includes(key))
+		[...(writeCache?.keys() ?? [])].some((key) => !presentKeySet.has(key))
 	) {
 		await database.delete(modelProviderMappingHistory).where(
 			and(
@@ -1172,7 +1256,7 @@ async function calculateHistoryForMinute(
 	}
 	if (writeCache) {
 		for (const key of writeCache.keys()) {
-			if (!presentKeys.includes(key)) {
+			if (!presentKeySet.has(key)) {
 				writeCache.delete(key);
 			}
 		}
@@ -2002,6 +2086,63 @@ function rollingStatsChanged(
 	return sql`(${table.logsCount}, ${table.errorsCount}, ${table.clientErrorsCount}, ${table.gatewayErrorsCount}, ${table.upstreamErrorsCount}, ${table.cachedCount}) is distinct from (${stats.totalLogs}::int, ${stats.totalErrors}::int, ${stats.totalClientErrors}::int, ${stats.totalGatewayErrors}::int, ${stats.totalUpstreamErrors}::int, ${stats.totalCached}::int)`;
 }
 
+const ROLLING_STATS_UPDATE_CHUNK_SIZE = 1000;
+
+const ROLLING_STATS_COLUMNS = [
+	["logsCount", "logs"],
+	["errorsCount", "errors"],
+	["clientErrorsCount", "client_errors"],
+	["gatewayErrorsCount", "gateway_errors"],
+	["upstreamErrorsCount", "upstream_errors"],
+	["cachedCount", "cached"],
+] as const;
+
+async function updateRollingStats(
+	table: typeof provider | typeof model | typeof modelProviderMapping,
+	rows: Array<[string, RollingStats]>,
+	onlyChanged: boolean,
+	updatedAt: Date,
+): Promise<void> {
+	const timestamp = sql`${formatUTCTimestamp(updatedAt)}::timestamp`;
+	const assignments = sql.join(
+		ROLLING_STATS_COLUMNS.map(
+			([key, alias]) =>
+				sql`${sql.identifier(table[key].name)} = v.${sql.identifier(alias)}`,
+		),
+		sql`, `,
+	);
+	const changed = onlyChanged
+		? sql` and (${sql.join(
+				ROLLING_STATS_COLUMNS.map(([key]) => table[key]),
+				sql`, `,
+			)}) is distinct from (${sql.join(
+				ROLLING_STATS_COLUMNS.map(
+					([, alias]) => sql`v.${sql.identifier(alias)}`,
+				),
+				sql`, `,
+			)})`
+		: sql``;
+	const sortedRows = [...rows].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	for (
+		let offset = 0;
+		offset < sortedRows.length;
+		offset += ROLLING_STATS_UPDATE_CHUNK_SIZE
+	) {
+		const values = sql.join(
+			sortedRows
+				.slice(offset, offset + ROLLING_STATS_UPDATE_CHUNK_SIZE)
+				.map(
+					([id, stats]) =>
+						sql`(${id}::text, ${stats.totalLogs}::int, ${stats.totalErrors}::int, ${stats.totalClientErrors}::int, ${stats.totalGatewayErrors}::int, ${stats.totalUpstreamErrors}::int, ${stats.totalCached}::int)`,
+				),
+			sql`, `,
+		);
+		await db.execute(
+			sql`update ${table} set ${assignments}, ${sql.identifier(table.statsUpdatedAt.name)} = ${timestamp}, ${sql.identifier(table.updatedAt.name)} = ${timestamp} from (values ${values}) as v(id, logs, errors, client_errors, gateway_errors, upstream_errors, cached) where ${table.id} = v.id${changed}`,
+		);
+	}
+}
+
 export async function calculateAggregatedStatistics() {
 	logger.debug("Starting aggregated statistics calculation...");
 
@@ -2128,85 +2269,39 @@ export async function calculateAggregatedStatistics() {
 			}
 		}
 
-		for (const [providerId, agg] of providerMap) {
-			await database
-				.update(provider)
-				.set({
-					logsCount: agg.totalLogs,
-					errorsCount: agg.totalErrors,
-					clientErrorsCount: agg.totalClientErrors,
-					gatewayErrorsCount: agg.totalGatewayErrors,
-					upstreamErrorsCount: agg.totalUpstreamErrors,
-					cachedCount: agg.totalCached,
-					statsUpdatedAt: new Date(),
-					updatedAt: new Date(),
-				})
-				.where(eq(provider.id, providerId));
-		}
+		await updateRollingStats(provider, [...providerMap], false, new Date());
 
 		logger.debug(`Updated statistics for ${providerMap.size} providers`);
 
-		for (const [modelId, agg] of modelMap) {
-			await database
-				.update(model)
-				.set({
-					logsCount: agg.totalLogs,
-					errorsCount: agg.totalErrors,
-					clientErrorsCount: agg.totalClientErrors,
-					gatewayErrorsCount: agg.totalGatewayErrors,
-					upstreamErrorsCount: agg.totalUpstreamErrors,
-					cachedCount: agg.totalCached,
-					statsUpdatedAt: new Date(),
-					updatedAt: new Date(),
-				})
-				.where(and(eq(model.id, modelId), rollingStatsChanged(model, agg)));
-		}
+		await updateRollingStats(model, [...modelMap], true, new Date());
 
 		logger.debug(`Updated statistics for ${modelMap.size} models`);
 
-		let mappingUpdateCount = 0;
-
+		const mappingRows: Array<[string, RollingStats]> = [];
 		for (const row of mappingAggregates) {
 			const mappingId = row.modelProviderMappingId;
 			if (!mappingId) {
 				continue;
 			}
-
-			const totalLogs = Number(row.totalLogs ?? 0);
-			const totalErrors = Number(row.totalErrors ?? 0);
-			const totalClientErrors = Number(row.totalClientErrors ?? 0);
-			const totalGatewayErrors = Number(row.totalGatewayErrors ?? 0);
-			const totalUpstreamErrors = Number(row.totalUpstreamErrors ?? 0);
-			const totalCached = Number(row.totalCached ?? 0);
-
-			await database
-				.update(modelProviderMapping)
-				.set({
-					logsCount: totalLogs,
-					errorsCount: totalErrors,
-					clientErrorsCount: totalClientErrors,
-					gatewayErrorsCount: totalGatewayErrors,
-					upstreamErrorsCount: totalUpstreamErrors,
-					cachedCount: totalCached,
-					statsUpdatedAt: new Date(),
-					updatedAt: new Date(),
-				})
-				.where(
-					and(
-						eq(modelProviderMapping.id, mappingId),
-						rollingStatsChanged(modelProviderMapping, {
-							totalLogs,
-							totalErrors,
-							totalClientErrors,
-							totalGatewayErrors,
-							totalUpstreamErrors,
-							totalCached,
-						}),
-					),
-				);
-
-			mappingUpdateCount++;
+			mappingRows.push([
+				mappingId,
+				{
+					totalLogs: Number(row.totalLogs ?? 0),
+					totalErrors: Number(row.totalErrors ?? 0),
+					totalClientErrors: Number(row.totalClientErrors ?? 0),
+					totalGatewayErrors: Number(row.totalGatewayErrors ?? 0),
+					totalUpstreamErrors: Number(row.totalUpstreamErrors ?? 0),
+					totalCached: Number(row.totalCached ?? 0),
+				},
+			]);
 		}
+		await updateRollingStats(
+			modelProviderMapping,
+			mappingRows,
+			true,
+			new Date(),
+		);
+		const mappingUpdateCount = mappingRows.length;
 
 		const idle: RollingStats = {
 			totalLogs: 0,

@@ -1,4 +1,5 @@
 import { ArrowLeft } from "lucide-react";
+import { cookies } from "next/headers";
 import Link from "next/link";
 
 import { ChatBillingHistory } from "@/components/pricing/chat-billing-history";
@@ -30,7 +31,13 @@ export const metadata: Metadata = {
 };
 
 export default async function PricingPage() {
-	const user = await getUser();
+	// Without a session cookie /user/me is a guaranteed 401, so signed-out
+	// visitors and crawlers skip that round trip before this static page.
+	const cookieStore = await cookies();
+	const hasSessionCookie =
+		cookieStore.has("better-auth.session_token") ||
+		cookieStore.has("__Secure-better-auth.session_token");
+	const user = hasSessionCookie ? await getUser() : null;
 
 	return (
 		<main className="mx-auto max-w-6xl px-4 py-16 sm:py-24">

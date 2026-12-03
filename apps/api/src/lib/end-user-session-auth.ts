@@ -1,6 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 
 import { db } from "@llmgateway/db";
+import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 
 import type { Context, Next } from "hono";
@@ -13,6 +14,8 @@ import type { Context, Next } from "hono";
  */
 export interface AuthenticatedSession {
 	sessionId: string;
+	/** Stored hash of the presented token; refresh rotates only this token. */
+	tokenHash: string;
 	walletId: string;
 	endCustomerId: string;
 	projectId: string;
@@ -54,7 +57,11 @@ export async function endUserSessionAuth(c: Context, next: Next) {
 			tokenHash: { in: getApiKeyFingerprints(token) },
 			status: { eq: "active" },
 		},
-		with: { wallet: { with: { endCustomer: true, project: true } } },
+		with: {
+			wallet: {
+				with: { endCustomer: true, project: true, organization: true },
+			},
+		},
 	});
 
 	if (!session || !session.wallet) {
@@ -80,9 +87,31 @@ export async function endUserSessionAuth(c: Context, next: Next) {
 		throw new HTTPException(401, { message: "End customer is inactive" });
 	}
 
+	// Deleting, blocking or risk-flagging the organization revokes its
+	// outstanding sessions, matching the gateway.
+	const organization = session.wallet.organization;
+	if (!organization || organization.status !== "active") {
+		throw new HTTPException(403, {
+			message: accountBlockMessage(
+				organization?.blockReason,
+				"Organization is not active",
+			),
+		});
+	}
+	if (organization.riskFlagged) {
+		throw new HTTPException(403, { message: "Organization is under review" });
+	}
+
 	const projectStatus = session.wallet.project?.status;
 	if (projectStatus && projectStatus !== "active") {
 		throw new HTTPException(401, { message: "Project is inactive" });
+	}
+
+	// Turning off end-user sessions revokes outstanding tokens, not only minting.
+	if (session.wallet.project && !session.wallet.project.endUserEnabled) {
+		throw new HTTPException(401, {
+			message: "End-user sessions are disabled for this project",
+		});
 	}
 
 	// Defense-in-depth origin allowlist (see gateway chat handler).
@@ -113,6 +142,7 @@ export async function endUserSessionAuth(c: Context, next: Next) {
 
 	c.set("endUserSession", {
 		sessionId: session.id,
+		tokenHash: session.tokenHash,
 		walletId: session.wallet.id,
 		endCustomerId: session.wallet.endCustomerId,
 		projectId: session.wallet.projectId,

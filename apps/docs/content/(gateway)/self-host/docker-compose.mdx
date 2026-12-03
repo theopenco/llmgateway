@@ -28,6 +28,8 @@ cp .env.unified.example .env
 docker compose -f docker-compose.unified.yml up -d
 ```
 
+The bundled PostgreSQL and Redis listen only inside the container and are not published on the host. Reach them with `docker compose -f docker-compose.unified.yml exec llmgateway psql -h /var/run/postgresql -U postgres -d llmgateway` or `docker compose -f docker-compose.unified.yml exec llmgateway redis-cli`.
+
 ## Option B: Separate services
 
 Run each service in its own container for the most flexibility:
@@ -65,6 +67,7 @@ At minimum, set these environment variables:
 POSTGRES_PASSWORD=your_secure_password_here
 
 # Authentication
+# Generate with `openssl rand -base64 32`; the API refuses to start with a placeholder
 AUTH_SECRET=your-secret-key-here
 GATEWAY_API_KEY_HASH_SECRET=your-api-key-hash-secret-here
 
@@ -72,6 +75,14 @@ GATEWAY_API_KEY_HASH_SECRET=your-api-key-hash-secret-here
 LLM_OPENAI_API_KEY=sk-...
 LLM_ANTHROPIC_API_KEY=sk-ant-...
 ```
+
+## Airside verification
+
+Configure `AIRSIDE_GATEWAY_API_KEY` with a dedicated operator project API key and
+set `GATEWAY_URL` to your gateway origin on the API and worker. These calls use
+the carrier provider key, with inference logged and billed to the operator
+project. See [split deployment configuration](/self-host/split-deployment#airside-inference-credentials)
+for credential isolation, daily scheduling, and Helm Secret references.
 
 ## Enterprise license
 
@@ -122,10 +133,19 @@ them without redeploying, and each credential carries every setting the provider
 needs — API key, base URL, project, region, resource, API version — plus a free-form
 note so several keys for the same provider stay tellable apart.
 
-Resolution is per provider: as soon as a provider has at least one managed
-credential, credits-mode requests to it use those credentials and its `LLM_*`
-environment variables are ignored entirely. Providers with no managed credential
-keep reading the environment, so you can migrate one provider at a time.
+The credentials table's **Period** selector beside **Show deleted** controls both
+attributed spend and error rates and defaults to **7d**. Choose **All time**,
+**4h**, **24h**, **7d**, or **30d**, and rank by **Spend (selected window)**.
+Totals use hourly aggregates; error trends show hourly points for short periods,
+daily points for 7d and 30d, and monthly points for All time. Limits and their
+progress always use all-time spend. Daily spend bars still cover the last seven
+UTC days.
+
+Resolution is per provider: as soon as a provider has at least one shared
+(not dedicated) managed credential, credits-mode requests to it use those
+credentials and its `LLM_*` environment variables are ignored entirely.
+Providers with no shared managed credential keep reading the environment, so
+you can migrate one provider at a time.
 
 Managed credentials cover the same axes as the environment variables they replace:
 
@@ -133,7 +153,8 @@ Managed credentials cover the same axes as the environment variables they replac
   as the comma-separated env lists.
 - A per-credential audience (all organizations / enterprise plans / DevPass and
   Chat plans), mirroring the `__ENTERPRISE` and `__PLANS` suffixes below.
-- An optional region, mirroring the `{ENV_VAR}__{REGION}` overrides.
+- A region, mirroring the `{ENV_VAR}__{REGION}` overrides. Required for
+  providers with no global region, optional otherwise.
 - An optional list of allowed models, for accounts that only have part of the
   provider's catalogue enabled. For providers where models are deployed per
   account (Azure and AWS Bedrock), the worker tests the remaining testable models once a
@@ -141,12 +162,20 @@ Managed credentials cover the same axes as the environment variables they replac
   leaves out models you removed from the list yourself. Models without a live
   test, such as video generation, stay manual. Each
   run is listed under the credential's sync history.
+- Optional dedicated organizations, searchable by name, email or id. An
+  organization with an active dedicated credential for a provider uses only its
+  dedicated credentials for that provider's credits-mode traffic (still billed
+  to its credits), never shared ones or the environment. No other organization
+  uses a dedicated credential, and a dedicated credential does not supersede the
+  provider's environment variables for them. Dedicated credentials apply to all
+  plans, so they take no audience.
 
 A request that resolves no region is served from the provider's default region,
 so it is served by a region-agnostic credential or by one pinned to that default
 region. Providers whose keys are region-scoped — those with no global region, so
 every credential belongs to exactly one region — are therefore fully covered by
-one credential per region, with no region-agnostic credential needed. Providers
+one credential per region. A credential for such a provider must pin its region;
+one stored without a region counts as pinned to the default region. Providers
 whose key works across every region (AWS Bedrock) are stricter: a region on the
 credential scopes it to that region only, and a request for another region fails
 rather than borrowing it.
@@ -167,7 +196,9 @@ For rotation, prepend the same new secret to the comma-separated keyring on
 every service and retain the old entries while credentials and hashes still use
 them. Authentication checks every retained entry, while new hashes use the
 first entry. Removing an old entry makes its provider credentials undecryptable
-and its remaining hashes unusable.
+and its remaining hashes unusable. Preserved [flagged content](/features/data-retention#flagged-content)
+is encrypted with the same keyring and is not re-encrypted, so keep an old
+entry until those copies expire (up to a year after a report).
 
 ## Multiple API keys and load balancing
 

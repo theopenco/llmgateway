@@ -7,7 +7,7 @@ import { Card } from "@/lib/components/card";
 
 import {
 	AnthropicIcon,
-	AnvilIcon,
+	MezairIcon,
 	AutohandIcon,
 	CodexIcon,
 	ContinueIcon,
@@ -25,6 +25,7 @@ import {
 	N8nIcon,
 	OpenCodeIcon,
 	PiIcon,
+	T3CodeIcon,
 	VSCodeIcon,
 } from "@llmgateway/shared/components";
 
@@ -41,7 +42,7 @@ interface Integration {
 	badge?: string;
 }
 
-const integrations: Integration[] = [
+export const integrations: Integration[] = [
 	{
 		name: "Oh My Pi",
 		description:
@@ -59,11 +60,11 @@ const integrations: Integration[] = [
 		comingSoon: false,
 	},
 	{
-		name: "Anvil",
+		name: "Mezair",
 		description:
-			"Use LLM Gateway with Anvil, the chat-first desktop workspace for repo-aware agent delivery — connect with one browser login.",
-		href: "/guides/anvil",
-		icon: AnvilIcon,
+			"Use LLM Gateway with Mezair, the chat-first desktop workspace for repo-aware agent delivery — connect with one browser login.",
+		href: "/guides/mezair",
+		icon: MezairIcon,
 		comingSoon: false,
 	},
 	{
@@ -210,6 +211,14 @@ const integrations: Integration[] = [
 			"Use LLM Gateway with Pi coding agent for AI-powered terminal coding with any model.",
 		href: "/guides/pi",
 		icon: PiIcon,
+		comingSoon: false,
+	},
+	{
+		name: "T3 Code",
+		description:
+			"Run Claude Code, Codex, and OpenCode through LLM Gateway from T3 Code's desktop, web, and mobile apps.",
+		href: "/guides/t3codes",
+		icon: T3CodeIcon,
 		comingSoon: false,
 	},
 	{

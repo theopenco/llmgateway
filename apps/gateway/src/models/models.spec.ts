@@ -3,9 +3,15 @@ import { beforeAll, describe, expect, test, vi } from "vitest";
 import { app } from "@/app.js";
 
 import { cdb, eq, tables } from "@llmgateway/db";
-import { models as modelsList, providers } from "@llmgateway/models";
+import {
+	expandAllProviderRegions,
+	models as modelsList,
+	providers,
+	supportsWebSearch,
+} from "@llmgateway/models";
 
-import type { ProviderModelMapping } from "@llmgateway/models";
+import type { ListModelsResponse } from "./models.js";
+import type { ModelDefinition, ProviderModelMapping } from "@llmgateway/models";
 
 describe("Models API", () => {
 	test.each([
@@ -92,6 +98,9 @@ describe("Models API", () => {
 		expect(firstModel).toHaveProperty("family");
 		expect(firstModel).toHaveProperty("json_output");
 		expect(firstModel).toHaveProperty("structured_outputs");
+		expect(firstProvider).toHaveProperty("web_search");
+		expect(firstProvider).toHaveProperty("web_search_native");
+		expect(firstProvider).toHaveProperty("web_search_forced_only");
 	});
 
 	// Claude Code populates its /model picker from GET /v1/models?limit=1000 when
@@ -158,6 +167,45 @@ describe("Models API", () => {
 		expect(sonnet.pricing.prompt).toBe(sonnet.providers[0].pricing.prompt);
 	});
 
+	test("GET /v1/models lists virtual aliases as entries mirroring their target", async () => {
+		const [canonicalRes, mappedRes] = await Promise.all([
+			app.request("/v1/models"),
+			app.request("/v1/models?mapped=true"),
+		]);
+		const canonical = (await canonicalRes.json()).data;
+		const mapped = (await mappedRes.json()).data;
+		const byId = (data: { id: string }[], id: string) =>
+			data.find((m) => m.id === id) as Record<string, unknown> | undefined;
+
+		const ids = canonical.map((m: { id: string }) => m.id);
+		expect(new Set(ids).size).toBe(ids.length);
+
+		const target = byId(canonical, "deepseek-v4.1-flash-1017");
+		const alias = byId(canonical, "deepseek-v4.1-flash-latest");
+		expect(target).toBeDefined();
+		expect(alias).toEqual({
+			...target,
+			id: "deepseek-v4.1-flash-latest",
+			name: "DeepSeek V4.1 Flash Latest",
+			display_name: "DeepSeek V4.1 Flash Latest",
+			aliases: undefined,
+			virtual_model_target: "deepseek-v4.1-flash-1017",
+		});
+
+		const mappedTarget = byId(mapped, "deepinfra/deepseek-v4.1-flash-1017");
+		const mappedAlias = byId(mapped, "deepinfra/deepseek-v4.1-flash-latest");
+		expect(mappedTarget).toBeDefined();
+		expect(mappedAlias).toMatchObject({
+			pricing: mappedTarget!.pricing,
+			providers: mappedTarget!.providers,
+			display_name: "DeepSeek V4.1 Flash Latest (DeepInfra)",
+			virtual_model_target: "deepinfra/deepseek-v4.1-flash-1017",
+		});
+
+		// Non-virtual aliases stay on their model only.
+		expect(byId(canonical, "gpt-realtime-2025-08-28")).toBeUndefined();
+	});
+
 	test("GET /v1/models exposes min_cacheable_tokens on provider mappings that define it", async () => {
 		const res = await app.request("/v1/models");
 		expect(res.status).toBe(200);
@@ -181,7 +229,7 @@ describe("Models API", () => {
 		}
 	});
 
-	test("GET /v1/models exposes max_output per provider mapping and as the safe model-level minimum", async () => {
+	test("GET /v1/models exposes max_output per provider mapping and the largest one at model level", async () => {
 		const res = await app.request("/v1/models?include_deactivated=true");
 		expect(res.status).toBe(200);
 		const json = await res.json();
@@ -196,34 +244,53 @@ describe("Models API", () => {
 		expect(anthropicMapping.max_output).toBe(64000);
 		expect(haiku.max_output).toBe(64000);
 
-		// The model-level value must be the minimum across still-servable
-		// mappings that declare a limit (requests are validated against the
-		// serving mapping's maxOutput, and deactivated mappings can no longer
-		// serve), and omitted entirely when no such mapping declares one.
+		// The model-level value is the most any still-servable mapping can
+		// generate: routing only sends a max_tokens to mappings whose cap covers
+		// it, so the largest cap is servable and the per-provider entries show
+		// which mappings are smaller. A cap never exceeds its mapping's own
+		// window, deactivated mappings no longer count, and the value is omitted
+		// when no servable mapping declares one. The same rule picks the
+		// largest servable window for context_length.
 		const now = new Date();
 		const definitionById = new Map(modelsList.map((m) => [m.id, m]));
 		for (const model of json.data) {
-			const definition = definitionById.get(model.id);
+			const definition = definitionById.get(
+				model.virtual_model_target ?? model.id,
+			);
 			expect(definition).toBeDefined();
-			const limits = (definition!.providers as ProviderModelMapping[])
-				.filter((p) => !(p.deactivatedAt && now > p.deactivatedAt))
-				.map((p) => p.maxOutput)
-				.filter((limit): limit is number => limit !== undefined);
+			const mappings = expandAllProviderRegions(
+				definition!.providers as ProviderModelMapping[],
+			);
+			const active = mappings.filter(
+				(p) => !(p.deactivatedAt && now > p.deactivatedAt),
+			);
+			const limits = active
+				.filter((p) => p.maxOutput !== undefined)
+				.map((p) => Math.min(p.maxOutput!, p.contextSize ?? Infinity));
+			const windows = (active.length > 0 ? active : mappings)
+				.map((p) => p.contextSize ?? 0)
+				.filter((size) => size > 0);
 
-			expect(model.max_output).toBe(
-				limits.length > 0 ? Math.min(...limits) : undefined,
+			expect(model.max_output, model.id).toBe(
+				limits.length > 0 ? Math.max(...limits) : undefined,
+			);
+			expect(model.context_length, model.id).toBe(
+				windows.length > 0 ? Math.max(...windows) : undefined,
 			);
 		}
 
-		// kimi-k2 has a deactivated mapping declaring 8192; the advertised bound
-		// must come from the mappings that can still serve (131072), not from
-		// limits that no longer apply. deepseek-v3.2 used to pin this case, but
-		// Qianfan serves it with a genuine 32768 output cap, which matches the
-		// deactivated Nebius limit and left the assertion unable to tell the two
-		// apart.
-		const kimi = json.data.find((m: { id: string }) => m.id === "kimi-k2");
-		expect(kimi).toBeDefined();
-		expect(kimi.max_output).toBe(131072);
+		// Most deployments of this model cap output at 393,216 tokens and a few
+		// at 131,072; the model level must advertise the larger cap, not the
+		// smallest one.
+		const flash = json.data.find(
+			(m: { id: string }) => m.id === "deepseek-v4.1-flash-1017",
+		);
+		expect(flash.max_output).toBe(393216);
+		expect(
+			flash.providers.find(
+				(p: { providerId: string }) => p.providerId === "mistral",
+			).max_output,
+		).toBe(131072);
 	});
 
 	test("GET /v1/models exposes reasoning_efforts on provider mappings that define them", async () => {
@@ -314,7 +381,9 @@ describe("Models API", () => {
 		};
 
 		for (const model of json.data) {
-			const definition = definitionById.get(model.id);
+			const definition = definitionById.get(
+				model.virtual_model_target ?? model.id,
+			);
 			expect(definition).toBeDefined();
 			const mappings = definition!.providers as ProviderModelMapping[];
 
@@ -498,7 +567,9 @@ describe("Models API", () => {
 		const definitionById = new Map(modelsList.map((m) => [m.id, m]));
 
 		for (const model of json.data) {
-			const definition = definitionById.get(model.id);
+			const definition = definitionById.get(
+				model.virtual_model_target ?? model.id,
+			);
 			expect(definition).toBeDefined();
 			const mappings = definition!.providers as ProviderModelMapping[];
 
@@ -556,7 +627,9 @@ describe("Models API", () => {
 			// no deprecated-only mapping with a JSON flag exists in the catalog
 			// today, so that branch is covered by this loop's semantics.
 			for (const model of json.data) {
-				const definition = definitionById.get(model.id);
+				const definition = definitionById.get(
+					model.virtual_model_target ?? model.id,
+				);
 				expect(definition).toBeDefined();
 				const servable = (
 					definition!.providers as ProviderModelMapping[]
@@ -589,6 +662,69 @@ describe("Models API", () => {
 		}
 	});
 
+	test("GET /v1/models tells native web search apart from gateway-run search", async () => {
+		const res = await app.request("/v1/models?include_deactivated=true");
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		const definitionById = new Map(modelsList.map((m) => [m.id, m]));
+
+		const seen = { native: 0, gatewayRun: 0, forcedOnly: 0, none: 0 };
+		for (const model of json.data) {
+			const definition = definitionById.get(
+				model.virtual_model_target ?? model.id,
+			);
+			expect(definition).toBeDefined();
+			for (const entry of model.providers) {
+				const mapping = (definition!.providers as ProviderModelMapping[]).find(
+					(p) =>
+						p.providerId === entry.providerId &&
+						p.externalId === entry.externalId,
+				);
+				expect(mapping).toBeDefined();
+				const label = `${model.id} via ${entry.providerId}`;
+				expect(entry.web_search, label).toBe(supportsWebSearch(mapping!));
+				expect(entry.web_search_native, label).toBe(
+					mapping!.webSearch === true,
+				);
+				expect(entry.web_search_forced_only, label).toBe(
+					mapping!.webSearch === true && mapping!.webSearchForcedOnly === true,
+				);
+				if (entry.web_search_native) {
+					expect(entry.web_search, label).toBe(true);
+					seen.native++;
+				} else if (entry.web_search) {
+					seen.gatewayRun++;
+				} else {
+					seen.none++;
+				}
+				if (entry.web_search_forced_only) {
+					seen.forcedOnly++;
+				}
+			}
+		}
+		expect(seen.native).toBeGreaterThan(0);
+		expect(seen.gatewayRun).toBeGreaterThan(0);
+		expect(seen.forcedOnly).toBeGreaterThan(0);
+		expect(seen.none).toBeGreaterThan(0);
+
+		// gpt-5 searches natively on OpenAI; Azure gets a gateway-run search.
+		const gpt5 = json.data.find((m: { id: string }) => m.id === "gpt-5");
+		const gpt5Provider = (providerId: string) =>
+			gpt5.providers.find(
+				(p: { providerId: string }) => p.providerId === providerId,
+			);
+		expect(gpt5Provider("openai")).toMatchObject({
+			web_search: true,
+			web_search_native: true,
+			web_search_forced_only: false,
+		});
+		expect(gpt5Provider("azure")).toMatchObject({
+			web_search: true,
+			web_search_native: false,
+			web_search_forced_only: false,
+		});
+	});
+
 	test("GET /v1/models exposes cache pricing detail per provider mapping", async () => {
 		const res = await app.request("/v1/models?include_deactivated=true");
 		expect(res.status).toBe(200);
@@ -613,6 +749,135 @@ describe("Models API", () => {
 				);
 			}
 		}
+	});
+
+	type ListedModel = ListModelsResponse["data"][number];
+
+	async function listModels(query = ""): Promise<ListedModel[]> {
+		const res = await app.request(`/v1/models${query}`);
+		expect(res.status).toBe(200);
+		const json: ListModelsResponse = await res.json();
+		return json.data;
+	}
+
+	function findMapping(predicate: (p: ProviderModelMapping) => boolean): {
+		definition: ModelDefinition;
+		mapping: ProviderModelMapping;
+	} {
+		for (const definition of modelsList as readonly ModelDefinition[]) {
+			const mapping = definition.providers.find(predicate);
+			if (mapping) {
+				return { definition, mapping };
+			}
+		}
+		throw new Error("no matching mapping in the catalogue");
+	}
+
+	async function listedProvider(
+		definition: ModelDefinition,
+		mapping: ProviderModelMapping,
+	): Promise<ListedModel["providers"][number]> {
+		const data = await listModels("?include_deactivated=true");
+		const provider = data
+			.find((model) => model.id === definition.id)
+			?.providers.find((p) => p.providerId === mapping.providerId);
+		if (!provider) {
+			throw new Error(`${mapping.providerId}/${definition.id} not listed`);
+		}
+		return provider;
+	}
+
+	test("GET /v1/models exposes context-length pricing tiers", async () => {
+		const { definition, mapping } = findMapping((p) => !!p.pricingTiers);
+		const provider = await listedProvider(definition, mapping);
+
+		const tiers = mapping.pricingTiers!;
+		const listed = provider.pricing?.tiers ?? [];
+		expect(listed).toHaveLength(tiers.length);
+		expect(listed[0]).toMatchObject({
+			name: tiers[0]!.name,
+			up_to_tokens: tiers[0]!.upToTokens,
+			prompt: tiers[0]!.inputPrice.toString(),
+			completion: tiers[0]!.outputPrice.toString(),
+		});
+		const last = tiers[tiers.length - 1]!;
+		expect(listed.at(-1)?.up_to_tokens).toBe(
+			Number.isFinite(last.upToTokens) ? last.upToTokens : null,
+		);
+	});
+
+	test("GET /v1/models exposes image token counts per resolution", async () => {
+		const { definition, mapping } = findMapping(
+			(p) => !!p.imageOutputTokensByResolution,
+		);
+		const provider = await listedProvider(definition, mapping);
+
+		expect(provider.pricing?.image_output_tokens_by_resolution).toEqual(
+			mapping.imageOutputTokensByResolution,
+		);
+		expect(provider.pricing?.image_output).toBe(
+			mapping.imageOutputPrice?.toString(),
+		);
+	});
+
+	test("GET /v1/models exposes regional pricing and service tiers", async () => {
+		const regional = findMapping((p) => (p.regions?.length ?? 0) > 1);
+		const regionalProvider = await listedProvider(
+			regional.definition,
+			regional.mapping,
+		);
+		expect(regionalProvider.regions?.map((r) => r.id)).toEqual(
+			regional.mapping.regions!.map((r) => r.id),
+		);
+
+		const tiered = findMapping((p) => !!p.serviceTiers?.length);
+		const tieredProvider = await listedProvider(
+			tiered.definition,
+			tiered.mapping,
+		);
+		const serviceTiers = tieredProvider.service_tiers ?? [];
+		expect(serviceTiers.map((t) => t.id)).toEqual(
+			expect.arrayContaining([...tiered.mapping.serviceTiers!]),
+		);
+		for (const tier of serviceTiers) {
+			expect(typeof tier.multiplier).toBe("number");
+		}
+	});
+
+	test("GET /v1/models exposes active global discounts", async () => {
+		const definition = (modelsList as readonly ModelDefinition[]).find(
+			(m) =>
+				!m.free &&
+				m.providers.length === 1 &&
+				m.providers.every(
+					(p) => !p.deactivatedAt && Number(p.inputPrice ?? 0) > 0,
+				),
+		)!;
+		const providerId = definition.providers[0]!.providerId;
+		const discountId = "models-api-spec-discount";
+		await cdb.delete(tables.discount).where(eq(tables.discount.id, discountId));
+		await cdb.insert(tables.discount).values({
+			id: discountId,
+			organizationId: null,
+			provider: providerId,
+			model: definition.id,
+			discountPercent: "0.3",
+		});
+		try {
+			for (const query of ["", "?mapped=true"]) {
+				const id = query ? `${providerId}/${definition.id}` : definition.id;
+				const model = (await listModels(query)).find((m) => m.id === id);
+				expect(Number(model?.pricing.discount)).toBe(0.3);
+				expect(Number(model?.providers[0]?.pricing?.discount)).toBe(0.3);
+			}
+		} finally {
+			await cdb
+				.delete(tables.discount)
+				.where(eq(tables.discount.id, discountId));
+		}
+
+		const model = (await listModels()).find((m) => m.id === definition.id);
+		expect(model?.pricing.discount).toBeUndefined();
 	});
 
 	test("GET /v1/models should expose per-page OCR pricing for mistral-ocr-latest", async () => {
@@ -690,7 +955,11 @@ describe("Models API", () => {
 			const videoModel = json.data.find((model: any) => model.id === modelId);
 
 			expect(videoModel).toBeDefined();
-			expect(videoModel.architecture.input_modalities).toEqual(["text"]);
+			// Both accept a starting frame (image-to-video).
+			expect(videoModel.architecture.input_modalities).toEqual([
+				"text",
+				"image",
+			]);
 			expect(videoModel.architecture.output_modalities).toEqual(["video"]);
 			expect(videoModel.pricing.per_second).toBeDefined();
 			expect(videoModel.per_request_limits).toEqual({
@@ -710,7 +979,46 @@ describe("Models API", () => {
 			]);
 			expect(googleVertexProvider?.supportsVideoAudio).toBe(true);
 			expect(googleVertexProvider?.supportsVideoWithoutAudio).toBe(true);
+			expect(googleVertexProvider?.supports_video_start_frame).toBe(true);
+			expect(googleVertexProvider?.supports_video_end_frame).toBe(true);
+			expect(googleVertexProvider?.max_input_images).toBe(
+				modelId === "veo-3.1-generate-preview" ? 3 : 0,
+			);
 		}
+	});
+
+	test("GET /v1/models exposes per-mapping image constraints", async () => {
+		const res = await app.request("/v1/models");
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		const providerOf = (modelId: string, providerId: string) =>
+			json.data
+				.find((model: any) => model.id === modelId)
+				?.providers.find((p: any) => p.providerId === providerId);
+
+		expect(providerOf("gemini-3-pro-image", "google-ai-studio")).toMatchObject({
+			supported_aspect_ratios: expect.arrayContaining(["16:9", "21:9"]),
+			supported_image_resolutions: ["1K", "2K", "4K"],
+			max_input_images: 14,
+			supports_image_edit: true,
+		});
+		expect(providerOf("gpt-image-2", "openai")).toMatchObject({
+			supported_image_sizes: expect.arrayContaining(["1024x1024"]),
+			supports_custom_image_size: true,
+			supported_image_qualities: ["auto", "low", "medium", "high"],
+			max_images_per_request: 10,
+			supports_transparent_background: true,
+		});
+		expect(providerOf("flux-2-klein-4b", "fal-ai")).toMatchObject({
+			supported_image_sizes: expect.arrayContaining(["1344x768"]),
+			max_input_images: 0,
+			supports_image_edit: false,
+		});
+		expect(providerOf("seedance-2-0", "bytedance")).toMatchObject({
+			supports_video_start_frame: true,
+			supports_video_end_frame: true,
+			max_input_images: 9,
+		});
 	});
 
 	test("GET /v1/models should only expose quartz for supported models", async () => {
@@ -748,30 +1056,6 @@ describe("Models API", () => {
 				),
 			).toBe(false);
 		}
-	});
-
-	test("GET /v1/models should only expose glacier for supported models", async () => {
-		const res = await app.request("/v1/models?include_deactivated=true");
-		expect(res.status).toBe(200);
-
-		const json = await res.json();
-
-		const glacierModelIds = json.data
-			.filter((model: any) =>
-				model.providers.some(
-					(provider: any) => provider.providerId === "glacier",
-				),
-			)
-			.map((model: any) => model.id)
-			.sort();
-
-		expect(glacierModelIds).toEqual([
-			"gemini-2.5-flash-image",
-			"gemini-3-pro-image",
-			"gemini-3-pro-image-preview",
-			"gemini-3.1-flash-image",
-			"gemini-3.1-flash-image-preview",
-		]);
 	});
 
 	test("GET /v1/models should include stability information for models", async () => {

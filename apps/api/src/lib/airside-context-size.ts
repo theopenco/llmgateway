@@ -5,6 +5,7 @@ import {
 	CONTEXT_TIER_TOLERANCE,
 	getContextSizeDeviation,
 	getReferenceContextSize,
+	getReferenceMaxOutput,
 } from "@llmgateway/models";
 
 interface ListedWindow {
@@ -112,6 +113,35 @@ export async function assertListingContextSize(
 	if (deviation === "above") {
 		throw new HTTPException(400, {
 			message: `A context size of ${tokens(contextSize)} tokens is more than ${tolerance} above the ${tokens(reference)} tokens ${modelName} is served with elsewhere. Declare the window your deployment accepts.`,
+		});
+	}
+}
+
+/**
+ * A listing's output cap must fit its own window and must not exceed what the
+ * model generates on any catalogue deployment. A cap equal to the whole window
+ * invites clients to request `window - prompt estimate` output tokens, which
+ * overflows the window whenever their estimate is low. Leaving it empty is
+ * allowed: the gateway then routes the listing with the catalogue cap.
+ */
+export function assertListingMaxOutput(
+	modelName: string,
+	maxOutput: number | null | undefined,
+	contextSize: number | null | undefined,
+): void {
+	if (!maxOutput) {
+		return;
+	}
+	const tokens = (count: number) => count.toLocaleString("en-US");
+	if (contextSize && maxOutput > contextSize) {
+		throw new HTTPException(400, {
+			message: `A max output of ${tokens(maxOutput)} tokens exceeds the ${tokens(contextSize)}-token context size. Declare the largest max_tokens your deployment accepts.`,
+		});
+	}
+	const reference = getReferenceMaxOutput(modelName);
+	if (reference !== undefined && maxOutput > reference) {
+		throw new HTTPException(400, {
+			message: `A max output of ${tokens(maxOutput)} tokens is above the ${tokens(reference)} tokens ${modelName} generates elsewhere. Declare at most ${tokens(reference)}.`,
 		});
 	}
 }
