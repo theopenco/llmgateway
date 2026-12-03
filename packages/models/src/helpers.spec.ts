@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	getCatalogueMappingDataPolicy,
 	getModelStreamingSupport,
 	resolvePricingPeriod,
 	resolveTierTimeBasedPricing,
@@ -10,6 +11,9 @@ import { models } from "./models.js";
 import { expandAllProviderRegions } from "./region-helpers.js";
 
 import type { ProviderModelMapping } from "./models.js";
+
+const samePrice = (a: string | undefined, b: string | undefined) =>
+	a === undefined || b === undefined ? a === b : Number(a) === Number(b);
 
 const peakPricedMapping = {
 	inputPrice: "0.14e-6",
@@ -254,6 +258,51 @@ describe("catalogue tier peak pricing", () => {
 	});
 });
 
+describe("catalogue base prices under peak pricing", () => {
+	// Billing and routing resolve peakPricing, but /v1/models and price
+	// sorting read the base rates, so they must be one of the two periods.
+	it("matches the peak or off-peak rates", () => {
+		const now = new Date();
+		const violations: string[] = [];
+		for (const model of models) {
+			for (const mapping of model.providers as readonly ProviderModelMapping[]) {
+				if (mapping.deactivatedAt && mapping.deactivatedAt <= now) {
+					continue;
+				}
+				const scopes = [
+					{ id: "", ...mapping },
+					// Regions inherit every unset field, as expandProviderRegions does.
+					...(mapping.regions ?? []).map(({ id, ...overrides }) => ({
+						...mapping,
+						...overrides,
+						id,
+					})),
+				];
+				for (const scope of scopes) {
+					if (!scope.peakPricing || scope.inputPrice === undefined) {
+						continue;
+					}
+					const matches = [
+						scope.peakPricing.peak,
+						scope.peakPricing.offPeak,
+					].some(
+						(rates) =>
+							samePrice(rates.inputPrice, scope.inputPrice) &&
+							samePrice(rates.outputPrice, scope.outputPrice) &&
+							samePrice(rates.cachedInputPrice, scope.cachedInputPrice),
+					);
+					if (!matches) {
+						violations.push(
+							`${mapping.providerId}/${model.id}${scope.id ? `:${scope.id}` : ""}`,
+						);
+					}
+				}
+			}
+		}
+		expect(violations).toEqual([]);
+	});
+});
+
 describe("getModelStreamingSupport", () => {
 	it("returns the streaming flag of the matching mapping", () => {
 		for (const model of models) {
@@ -271,5 +320,32 @@ describe("getModelStreamingSupport", () => {
 
 	it("returns null for an unknown model", () => {
 		expect(getModelStreamingSupport("does-not-exist")).toBeNull();
+	});
+});
+
+describe("getCatalogueMappingDataPolicy", () => {
+	const retains = { promptLogging: true, retentionPeriod: "30 days" };
+
+	it("finds the catalogue mapping by model or external id", () => {
+		expect(
+			getCatalogueMappingDataPolicy("aws-bedrock", "claude-fable-5-2"),
+		).toEqual(retains);
+		expect(
+			getCatalogueMappingDataPolicy(
+				"aws-bedrock",
+				"listing-name",
+				"anthropic.claude-fable-5-2",
+			),
+		).toEqual(retains);
+		expect(
+			getCatalogueMappingDataPolicy("anthropic", "claude-fable-5-2"),
+		).toBeUndefined();
+		expect(
+			getCatalogueMappingDataPolicy(
+				"aws-bedrock",
+				"claude-fable-5-2",
+				"some-other-model",
+			),
+		).toBeUndefined();
 	});
 });

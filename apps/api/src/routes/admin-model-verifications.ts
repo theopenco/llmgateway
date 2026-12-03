@@ -1,4 +1,4 @@
-import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -9,7 +9,6 @@ import {
 	modelVerificationSchema,
 	listingDeclaresPromptCaching,
 	pendingFiledCapabilities,
-	resolveVerificationCredential,
 	serializeVerification,
 	serializeVerificationHistoryEntry,
 	verificationActors,
@@ -18,16 +17,22 @@ import {
 	type ModelVerificationRow,
 } from "@/lib/model-verification.js";
 import { adminMiddleware } from "@/middleware/admin.js";
+import { createRoute } from "@/utils/create-route.js";
 
-import { db, desc, eq, inArray, isNotNull, and, tables } from "@llmgateway/db";
+import { DAILY_KEY_CHECK_PREFIX, mappingTarget } from "@llmgateway/actions";
 import {
-	expandAllProviderRegions,
-	models as catalogueModels,
-} from "@llmgateway/models";
+	db,
+	desc,
+	eq,
+	inArray,
+	isNotNull,
+	and,
+	notLike,
+	tables,
+} from "@llmgateway/db";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderModelVerificationTarget } from "@llmgateway/db";
-import type { ProviderModelMapping } from "@llmgateway/models";
 
 /**
  * Admin-run capability verification ("preflight e2e") for any served mapping.
@@ -40,8 +45,6 @@ export const adminModelVerifications = new OpenAPIHono<ServerTypes>();
 adminModelVerifications.use("/*", adminMiddleware);
 
 const CANCELLED = "Cancelled by an administrator.";
-
-type MappingRow = typeof tables.modelProviderMapping.$inferSelect;
 type DraftModelRow = typeof tables.providerDraftModel.$inferSelect;
 
 function isUniqueViolation(err: unknown): boolean {
@@ -49,63 +52,6 @@ function isUniqueViolation(err: unknown): boolean {
 		(err as { code?: string; cause?: { code?: string } })?.code ??
 		(err as { cause?: { code?: string } })?.cause?.code;
 	return code === "23505";
-}
-
-/**
- * Static-catalogue mapping rows keep declaration-only columns such as
- * `reasoning_efforts` and `supported_tool_choices` null in the database — those
- * live in the shared definition — so the target reads them from the catalogue
- * and falls back to the row for Airside-materialized mappings.
- */
-function catalogueMappingFor(
-	mapping: MappingRow,
-): ProviderModelMapping | undefined {
-	const model = catalogueModels.find((entry) => entry.id === mapping.modelId);
-	if (!model) {
-		return undefined;
-	}
-	const expanded = expandAllProviderRegions(model.providers);
-	return (
-		expanded.find(
-			(entry) =>
-				entry.providerId === mapping.providerId &&
-				(entry.region ?? null) === mapping.region,
-		) ?? expanded.find((entry) => entry.providerId === mapping.providerId)
-	);
-}
-
-function mappingTarget(mapping: MappingRow): ProviderModelVerificationTarget {
-	return buildVerificationTarget({
-		providerId: mapping.providerId,
-		modelName: mapping.modelId,
-		externalId: mapping.externalId,
-		apiFormat: mapping.apiFormat,
-		region: mapping.region,
-		streaming: mapping.streaming,
-		vision: mapping.vision,
-		audio: mapping.audio,
-		tools: mapping.tools,
-		supportedToolChoices:
-			catalogueMappingFor(mapping)?.supportedToolChoices ??
-			mapping.supportedToolChoices ??
-			null,
-		jsonOutput: mapping.jsonOutput,
-		jsonOutputSchema: mapping.jsonOutputSchema,
-		reasoning: mapping.reasoning,
-		reasoningMaxTokens: mapping.reasoningMaxTokens,
-		reasoningEfforts:
-			catalogueMappingFor(mapping)?.reasoningEfforts ??
-			mapping.reasoningEfforts ??
-			null,
-		webSearch: mapping.webSearch,
-		webSearchFormat:
-			catalogueMappingFor(mapping)?.webSearchFormat ??
-			mapping.webSearchFormat ??
-			null,
-		contextSize: mapping.contextSize,
-		maxOutput: mapping.maxOutput,
-		promptCaching: mapping.cachedInputPrice !== null,
-	});
 }
 
 /** Capabilities awaiting review are part of what the listing claims, so an
@@ -120,6 +66,7 @@ function draftModelTarget(
 		modelName: model.modelName,
 		externalId: model.externalId,
 		apiFormat: model.apiFormat,
+		decisions: model.decisions,
 		streaming: model.streaming,
 		vision: model.vision,
 		audio: model.audio,
@@ -170,13 +117,14 @@ const queueVerification = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						// Exactly one anchor: a live catalogue/Airside mapping, or a
-						// carrier's drafted listing awaiting approval.
-						mappingId: z.string().optional(),
-						draftModelId: z.string().optional(),
-						apiKey: z.string().min(1).max(20_000).optional(),
-					}),
+					schema: z
+						.object({
+							// Exactly one anchor: a live catalogue/Airside mapping, or a
+							// carrier's drafted listing awaiting approval.
+							mappingId: z.string().optional(),
+							draftModelId: z.string().optional(),
+						})
+						.strict(),
 				},
 			},
 		},
@@ -195,7 +143,7 @@ const queueVerification = createRoute({
 
 adminModelVerifications.openapi(queueVerification, async (c) => {
 	const user = c.get("user");
-	const { mappingId, draftModelId, apiKey } = c.req.valid("json");
+	const { mappingId, draftModelId } = c.req.valid("json");
 	if (Boolean(mappingId) === Boolean(draftModelId)) {
 		throw new HTTPException(400, {
 			message: "Provide exactly one of mappingId or draftModelId.",
@@ -232,10 +180,7 @@ adminModelVerifications.openapi(queueVerification, async (c) => {
 		providerCompanyId = model.providerCompanyId;
 	}
 
-	// A carrier-claimed provider runs on the carrier's own credential, so our
-	// managed keys never pay for testing a listing we do not bill for.
 	const claim = await activeProviderClaim(target.providerId);
-	const credential = await resolveVerificationCredential(target, apiKey, claim);
 	// The worker resolves a custom carrier's endpoint from its claim, which it
 	// finds through the run's company; a live mapping carries none of its own.
 	providerCompanyId ??= claim?.providerCompanyId ?? null;
@@ -247,9 +192,8 @@ adminModelVerifications.openapi(queueVerification, async (c) => {
 			draftModelId: draftModelId ?? null,
 			modelProviderMappingId: mappingId ?? null,
 			target,
-			apiKey: credential.apiKey,
+
 			requestedBy: user?.id ?? null,
-			credentialSource: credential.credentialSource,
 		});
 	} catch (error) {
 		if (isUniqueViolation(error)) {
@@ -375,9 +319,16 @@ adminModelVerifications.openapi(listLatestVerifications, async (c) => {
 				])
 				.from(tables.providerModelVerification)
 				.where(
-					inArray(
-						tables.providerModelVerification.modelProviderMappingId,
-						mappings.map((mapping) => mapping.id),
+					and(
+						inArray(
+							tables.providerModelVerification.modelProviderMappingId,
+							mappings.map((mapping) => mapping.id),
+						),
+						// Another key's re-run of a daily failure is not the mapping's health.
+						notLike(
+							tables.providerModelVerification.id,
+							DAILY_KEY_CHECK_PREFIX + "%",
+						),
 					),
 				)
 				.orderBy(

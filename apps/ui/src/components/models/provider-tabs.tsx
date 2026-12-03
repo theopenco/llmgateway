@@ -1,11 +1,10 @@
-"use client";
-
 import Link from "next/link";
 
 import { Button } from "@/lib/components/button";
 
 import { providers as providerDefinitions } from "@llmgateway/models";
-import { CarrierMark, getProviderIcon } from "@llmgateway/shared/components";
+import { CarrierMark } from "@llmgateway/shared/carrier-mark";
+import { getProviderIcon } from "@llmgateway/shared/components";
 
 import type { ProviderTabBranding } from "./provider-tab-branding";
 
@@ -22,7 +21,7 @@ export function ProviderTabs({
 	activeProviderId,
 	branding,
 }: ProviderTabsProps) {
-	// Providers with a marketing badge (e.g. SCX.ai "Up to 4x faster") first
+	// Providers with a marketing badge first
 	const uniqueProviderIds = Array.from(new Set(providerIds)).sort(
 		(a, b) =>
 			Number(

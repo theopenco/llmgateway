@@ -1,12 +1,18 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
+	ENTERPRISE_FEATURES,
 	ENTERPRISE_LICENSE_AUDIENCE,
+	ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT,
+	ENTERPRISE_LICENSE_HYBRID_ALGORITHM,
 	ENTERPRISE_LICENSE_GRACE_MS,
 	ENTERPRISE_LICENSE_ISSUER,
 	evaluateEnterpriseLicense,
+	getOrganizationEnterpriseFeaturesForLicense,
+	hasOrganizationEnterpriseFeature,
+	LEGACY_ENTERPRISE_FEATURES,
 	hasOrganizationEnterpriseAccessForLicense,
 	hasWhiteLabelAccessForLicense,
 	verifyEnterpriseLicense,
@@ -17,11 +23,33 @@ const publicKeys = {
 	test: publicKey.export({ format: "pem", type: "spki" }).toString(),
 };
 
-function createToken(overrides: Record<string, unknown> = {}): string {
+const postQuantum = generateKeyPairSync("ml-dsa-65");
+const otherClassical = generateKeyPairSync("ed25519");
+const otherPostQuantum = generateKeyPairSync("ml-dsa-65");
+const hybridPublicKeys = {
+	...publicKeys,
+	hybrid: {
+		ed25519: publicKeys.test,
+		mlDsa65: postQuantum.publicKey
+			.export({ format: "pem", type: "spki" })
+			.toString(),
+	},
+};
+
+interface TokenOptions {
+	alg?: string;
+	kid?: string;
+	signers?: KeyObject[];
+}
+
+function createToken(
+	overrides: Record<string, unknown> = {},
+	{ alg = "EdDSA", kid = "test", signers = [privateKey] }: TokenOptions = {},
+): string {
 	const now = Math.floor(new Date("2026-01-01T00:00:00.000Z").getTime() / 1000);
-	const header = Buffer.from(
-		JSON.stringify({ alg: "EdDSA", typ: "JWT", kid: "test" }),
-	).toString("base64url");
+	const header = Buffer.from(JSON.stringify({ alg, typ: "JWT", kid })).toString(
+		"base64url",
+	);
 	const payload = Buffer.from(
 		JSON.stringify({
 			iss: ENTERPRISE_LICENSE_ISSUER,
@@ -39,8 +67,22 @@ function createToken(overrides: Record<string, unknown> = {}): string {
 		}),
 	).toString("base64url");
 	const input = `${header}.${payload}`;
-	const signature = sign(null, Buffer.from(input), privateKey);
+	const signature = Buffer.concat(
+		signers.map((signer) => sign(null, Buffer.from(input), signer)),
+	);
 	return `${input}.${signature.toString("base64url")}`;
+}
+
+function createHybridToken(
+	options: TokenOptions = {},
+	overrides: Record<string, unknown> = {},
+): string {
+	return createToken(overrides, {
+		alg: ENTERPRISE_LICENSE_HYBRID_ALGORITHM,
+		kid: "hybrid",
+		signers: [privateKey, postQuantum.privateKey],
+		...options,
+	});
 }
 
 describe("enterprise license", () => {
@@ -161,5 +203,273 @@ describe("enterprise license", () => {
 		expect(evaluateEnterpriseLicense("secret-license-value").status).toBe(
 			"invalid",
 		);
+	});
+});
+
+describe("enterprise features", () => {
+	const now = new Date("2026-01-01T00:00:30.000Z");
+	const license = evaluateEnterpriseLicense(createToken(), now, publicKeys);
+	const org = (
+		enterpriseFeatures: string[] | null,
+		plan = "enterprise",
+		id = "organization-id",
+	) => ({ id, plan, enterpriseFeatures });
+
+	it("grants only the listed features on the hosted service", () => {
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				license,
+				org(["audit_logs", "sso", "unknown"]),
+				true,
+			),
+		).toEqual(["sso", "audit_logs"]);
+	});
+
+	it("grants nothing for a null or empty list on the hosted service", () => {
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(license, org(null), true),
+		).toEqual([]);
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(license, org([]), true),
+		).toEqual([]);
+	});
+
+	it("grants every feature on a self-hosted deployment", () => {
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(license, org(null), false),
+		).toEqual([...ENTERPRISE_FEATURES]);
+	});
+
+	it("grants nothing without enterprise plan or license", () => {
+		const all = [...ENTERPRISE_FEATURES];
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				license,
+				org(all, "pro"),
+				true,
+			),
+		).toEqual([]);
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				license,
+				org(all, "enterprise", "another-organization"),
+				false,
+			),
+		).toEqual([]);
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				evaluateEnterpriseLicense(undefined, now, publicKeys),
+				org(all),
+				false,
+			),
+		).toEqual([]);
+	});
+
+	it("checks a single feature against HOSTED", () => {
+		vi.stubEnv("HOSTED", "true");
+		try {
+			expect(hasOrganizationEnterpriseFeature(org(["sso"]), "sso")).toBe(true);
+			expect(hasOrganizationEnterpriseFeature(org(["sso"]), "audit_logs")).toBe(
+				false,
+			);
+			vi.stubEnv("HOSTED", "false");
+			expect(hasOrganizationEnterpriseFeature(org(null), "audit_logs")).toBe(
+				true,
+			);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	describe("licence features", () => {
+		const licensed = (entitlements: string[]) =>
+			evaluateEnterpriseLicense(createToken({ entitlements }), now, publicKeys);
+
+		it("keeps every legacy feature for a licence without feature keys", () => {
+			expect(licensed(["enterprise"]).features).toEqual([
+				...LEGACY_ENTERPRISE_FEATURES,
+			]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(
+					licensed(["enterprise"]),
+					org(null),
+					false,
+				),
+			).toEqual([...LEGACY_ENTERPRISE_FEATURES]);
+		});
+
+		it("grants only the licence's features", () => {
+			const license = licensed(["enterprise", "audit_logs", "sso", "unknown"]);
+			expect(license.features).toEqual(["sso", "audit_logs"]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(license, org(null), false),
+			).toEqual(["sso", "audit_logs"]);
+		});
+
+		it("intersects the org list with the licence", () => {
+			const license = licensed(["enterprise", "sso", "audit_logs", "skills"]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(
+					license,
+					org(["audit_logs", "skills", "guardrails"]),
+					false,
+				),
+			).toEqual(["audit_logs", "skills"]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(
+					license,
+					org(["audit_logs", "guardrails"]),
+					true,
+				),
+			).toEqual(["audit_logs"]);
+			expect(
+				getOrganizationEnterpriseFeaturesForLicense(license, org([]), false),
+			).toEqual([]);
+		});
+
+		it("grants nothing from an expired licence", () => {
+			const expired = evaluateEnterpriseLicense(
+				createToken({ entitlements: ["enterprise", "sso"] }),
+				new Date("2026-02-01T00:00:00.000Z"),
+				publicKeys,
+			);
+			expect(expired.features).toEqual([]);
+		});
+	});
+});
+
+describe("hybrid post-quantum enterprise license", () => {
+	it("verifies a license signed with Ed25519 and ML-DSA-65", () => {
+		const verified = verifyEnterpriseLicense(
+			createHybridToken(),
+			hybridPublicKeys,
+		);
+		expect(verified?.keyId).toBe("hybrid");
+		expect(verified?.claims.maxSeats).toBe(25);
+		expect(
+			evaluateEnterpriseLicense(
+				createHybridToken(),
+				new Date("2026-01-01T00:00:30.000Z"),
+				hybridPublicKeys,
+			).status,
+		).toBe("active");
+	});
+
+	it.each([
+		[
+			"an Ed25519-only license under a hybrid key",
+			{ alg: "EdDSA", signers: [privateKey] },
+		],
+		[
+			"a hybrid header carrying only the Ed25519 signature",
+			{ signers: [privateKey] },
+		],
+		[
+			"a forged ML-DSA-65 half",
+			{ signers: [privateKey, otherPostQuantum.privateKey] },
+		],
+		[
+			"a forged Ed25519 half",
+			{ signers: [otherClassical.privateKey, postQuantum.privateKey] },
+		],
+		[
+			"swapped signature order",
+			{ signers: [postQuantum.privateKey, privateKey] },
+		],
+		["a hybrid license under an Ed25519-only key", { kid: "test" }],
+		[
+			"a hybrid license under an Ed25519-only key with one signature",
+			{ kid: "test", signers: [privateKey] },
+		],
+		["an inherited object property as key ID", { kid: "constructor" }],
+	])("rejects %s", (_name, options) => {
+		expect(
+			verifyEnterpriseLicense(createHybridToken(options), hybridPublicKeys),
+		).toBeNull();
+	});
+
+	it("rejects a modified payload", () => {
+		const [header, , signature] = createHybridToken().split(".");
+		const [, payload] = createHybridToken({}, { maxSeats: 9999 }).split(".");
+		expect(
+			verifyEnterpriseLicense(
+				`${header}.${payload}.${signature}`,
+				hybridPublicKeys,
+			),
+		).toBeNull();
+	});
+
+	it("rejects a hybrid key whose post-quantum half is not ML-DSA-65", () => {
+		const keys = {
+			hybrid: { ed25519: publicKeys.test, mlDsa65: publicKeys.test },
+		};
+		expect(
+			verifyEnterpriseLicense(
+				createHybridToken({ signers: [privateKey, privateKey] }),
+				keys,
+			),
+		).toBeNull();
+	});
+
+	it.each([
+		["an Ed25519-only key", "test", () => createToken()],
+		["a hybrid key", "hybrid", () => createHybridToken()],
+	])("stops verifying %s once it retires", (_name, kid, issue) => {
+		const retiresAt = "2026-01-01T00:00:40.000Z";
+		const configured = hybridPublicKeys[kid as "test" | "hybrid"];
+		const keys = {
+			[kid]: {
+				...(typeof configured === "string"
+					? { ed25519: configured }
+					: configured),
+				retiresAt,
+			},
+		};
+		const token = issue();
+		expect(
+			verifyEnterpriseLicense(token, keys, new Date("2026-01-01T00:00:39.999Z"))
+				?.keyId,
+		).toBe(kid);
+		expect(
+			verifyEnterpriseLicense(token, keys, new Date(retiresAt)),
+		).toBeNull();
+		expect(
+			evaluateEnterpriseLicense(
+				token,
+				new Date("2026-01-01T00:00:30.000Z"),
+				keys,
+			).status,
+		).toBe("active");
+		expect(
+			evaluateEnterpriseLicense(token, new Date(retiresAt), keys).status,
+		).toBe("invalid");
+	});
+
+	it("rejects a key with an unparseable retirement date", () => {
+		const keys = { test: { ed25519: publicKeys.test, retiresAt: "soon" } };
+		expect(verifyEnterpriseLicense(createToken(), keys)).toBeNull();
+	});
+
+	it("retires the built-in Ed25519-only key ID in 2028", () => {
+		const token = createToken({}, { kid: "2026-08-01" });
+		const before = new Date("2027-12-31T23:59:59.000Z");
+		const after = new Date(ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT);
+		const keys = {
+			"2026-08-01": {
+				ed25519: publicKeys.test,
+				retiresAt: ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT,
+			},
+		};
+		expect(verifyEnterpriseLicense(token, keys, before)?.keyId).toBe(
+			"2026-08-01",
+		);
+		expect(verifyEnterpriseLicense(token, keys, after)).toBeNull();
+		expect(verifyEnterpriseLicense(token, undefined, before)).toBeNull();
+	});
+
+	it("still verifies Ed25519 licenses under their original key", () => {
+		expect(
+			verifyEnterpriseLicense(createToken(), hybridPublicKeys)?.keyId,
+		).toBe("test");
 	});
 });

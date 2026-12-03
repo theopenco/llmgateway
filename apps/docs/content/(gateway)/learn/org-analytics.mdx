@@ -1,13 +1,13 @@
 ---
 title: Organization Analytics
-description: Roll cost, requests, and tokens up across every project in your organization, broken down by model, project, or API key
+description: Roll cost, requests, and tokens up across every project in your organization, broken down by model, project, API key, or user
 icon: Building2
 ---
 
 import { ThemedImage } from "@/components/themed-image";
 import { Callout } from "fumadocs-ui/components/callout";
 
-Organization Analytics rolls usage up across **every project in your organization** into one view. Where the project [Analytics](/learn/analytics) page answers "where does this project's spend go?", this page answers it for the whole org — and lets you pivot the breakdown by model, **project**, or API key.
+Organization Analytics rolls usage up across **every project in your organization** into one view. Where the project [Analytics](/learn/analytics) page answers "where does this project's spend go?", this page answers it for the whole org — and lets you pivot the breakdown by model, **project**, API key, or user.
 
 <ThemedImage
 	alt="Organization Analytics"
@@ -38,18 +38,19 @@ Three cards at the top total the selected range across the whole organization:
 
 A single **group-by** control switches what the two charts below break the usage down by:
 
-| Group by    | What each series represents                                                     |
-| ----------- | ------------------------------------------------------------------------------- |
-| **Model**   | Canonical model, collapsed across providers (Qwen via any provider is one line) |
-| **Project** | One project in the organization                                                 |
-| **API key** | One API key (by its description)                                                |
+| Group by    | What each series represents                                                                 |
+| ----------- | ------------------------------------------------------------------------------------------- |
+| **Model**   | Canonical model, collapsed across providers (Qwen via any provider is one line)             |
+| **Project** | One project in the organization                                                             |
+| **API key** | One API key (by its description)                                                            |
+| **User**    | One member, attributed to each API key's creator; keys without one show as **Unattributed** |
 
 For each grouping you get the same two charts:
 
 - **Over time** — a line or bar chart of the top series across the date range, with **Cost / Requests / Tokens / Prompt cache rate** tabs.
 - **Ranking** — a horizontal bar chart of the top series for the range, with **Cost / Requests / Tokens** tabs and the running totals for the window.
 
-Switch to **Project** to see which teams or workloads drive the bill, **Model** for the org-wide model footprint, or **API key** when usage runs through services rather than people.
+Switch to **Project** to see which teams or workloads drive the bill, **Model** for the org-wide model footprint, **API key** when usage runs through services rather than people, or **User** to see spend per member.
 
 ## Prompt cache rate
 

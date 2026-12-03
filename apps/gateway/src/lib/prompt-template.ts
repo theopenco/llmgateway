@@ -10,6 +10,7 @@ import {
 } from "@llmgateway/shared/prompt-template";
 
 import { findApiKeyByToken, findPromptVersion } from "./cached-queries.js";
+import { parseApiTokenFromHeaders } from "./extract-api-token.js";
 
 const promptReferenceSchema = z
 	.object({
@@ -32,11 +33,6 @@ const PARAMETER_KEYS = [
 	"presence_penalty",
 	"reasoning_effort",
 ] as const;
-
-function requestToken(headers: Headers): string | undefined {
-	const bearer = headers.get("Authorization")?.split("Bearer ")[1];
-	return bearer || headers.get("x-api-key") || undefined;
-}
 
 export interface AppliedPrompt {
 	promptId: string;
@@ -135,7 +131,9 @@ export async function applyPromptReference(
 	}
 	const { prompt: _reference, ...rest } = rawBody as Record<string, unknown>;
 	const modelReference = parsed.viaModel;
-	const token = requestToken(headers);
+	// Same parser as the chat handler, so the prompt resolves from the project
+	// of the key the request is authenticated and billed as.
+	const token = parseApiTokenFromHeaders((name) => headers.get(name));
 	const apiKey = token ? await findApiKeyByToken(token) : undefined;
 	if (!apiKey || apiKey.status !== "active") {
 		throw new HTTPException(401, {

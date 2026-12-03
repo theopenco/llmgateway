@@ -3,7 +3,7 @@ import Stripe from "stripe";
 
 import { getStripe } from "@/routes/payments.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, invalidateOrganizationsCache, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 /**
@@ -240,6 +240,8 @@ export async function tearDownSoleMemberOrganizations(
 				...getCancelledOrganizationPlanState(now),
 			})
 			.where(eq(tables.organization.id, org.id));
+		// Evict per org so a later Stripe failure cannot leave this one cached.
+		await invalidateOrganizationsCache([org.id]);
 	}
 
 	return organizations;

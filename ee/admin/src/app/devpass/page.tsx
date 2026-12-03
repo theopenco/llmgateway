@@ -12,7 +12,7 @@ import { DevpassTimeseriesChart } from "@/components/devpass-timeseries-chart";
 import { DevpassUsage } from "@/components/devpass-usage";
 import { SearchForm } from "@/components/search-form";
 import { Button } from "@/components/ui/button";
-import { canWrite } from "@/lib/admin-role";
+import { canReadFinancials } from "@/lib/admin-role";
 import {
 	DEVPASS_USAGE_DEFAULT_RANGE,
 	resolveDateRange,
@@ -169,7 +169,7 @@ export default async function DevpassPage({
 	}>;
 }) {
 	await requireSession();
-	const isAdmin = canWrite(await getSessionAdminRole());
+	const showFinancials = canReadFinancials(await getSessionAdminRole());
 
 	const params = await searchParams;
 	const range = typeof params?.range === "string" ? params?.range : undefined;
@@ -219,11 +219,8 @@ export default async function DevpassPage({
 		tier: tier || undefined,
 		status: status || undefined,
 		utilization: utilization || undefined,
-		marginNegative: marginNegative || undefined,
-		// Omitted rather than sent as `false`: the query string carries the
-		// literal "false", and the route's `z.coerce.boolean()` reads any
-		// non-empty string as true. Absent falls through to its `false` default.
-		showChurned: showChurned || undefined,
+		marginNegative: marginNegative ? "true" : undefined,
+		showChurned: showChurned ? "true" : undefined,
 		sortBy,
 		sortOrder,
 	};
@@ -287,14 +284,14 @@ export default async function DevpassPage({
 						real provider cost, and margin.
 					</p>
 				</div>
-				{isAdmin && (
+				{showFinancials && (
 					<Suspense>
 						<DateRangePicker />
 					</Suspense>
 				)}
 			</header>
 
-			{isAdmin && (
+			{showFinancials && (
 				<>
 					<DevpassKpis from={from} to={to} />
 
