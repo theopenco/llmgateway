@@ -76,7 +76,8 @@ describe("isEuCompliantProviderKey", () => {
 					alibaba_workspace_id: "ws-abc",
 				},
 			},
-			true,
+			// The workspace's deployment scope may be Global.
+			false,
 		],
 		[
 			{ provider: "alibaba", options: { alibaba_region: "eu-frankfurt" } },

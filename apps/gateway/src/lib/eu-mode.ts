@@ -53,13 +53,19 @@ const VERTEX_REGION_OPTION: Record<string, keyof ProviderKeyOptions> = {
  * Whether an organization's own (BYOK) key keeps inference in the EU. Its
  * region option must name an EU region; Bedrock's prefix override must be
  * `eu.` or empty. Custom providers, base URL overrides, Azure (no EU
- * attestation yet) and providers without a region classification are denied.
+ * attestation yet), Alibaba (a workspace's deployment scope may be Global,
+ * which can run outside the EU, and keys do not record it) and providers
+ * without a region classification are denied.
  */
 export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 	if (key.provider === "custom" || key.baseUrl) {
 		return false;
 	}
-	if (key.provider === "azure" || key.provider === "azure-anthropic") {
+	if (
+		key.provider === "azure" ||
+		key.provider === "azure-anthropic" ||
+		key.provider === "alibaba"
+	) {
 		return false;
 	}
 	const options = key.options ?? {};
@@ -82,11 +88,6 @@ export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 	if (key.provider === "aws-bedrock") {
 		// "" calls in-region on the key's EU host.
 		return isEuBedrockModelPrefix(options.aws_bedrock_region_prefix);
-	}
-	// The Frankfurt shared (trial) host is never used in EU mode, so the key
-	// must name its workspace-dedicated endpoint.
-	if (key.provider === "alibaba") {
-		return !!options.alibaba_workspace_id;
 	}
 	return true;
 }
