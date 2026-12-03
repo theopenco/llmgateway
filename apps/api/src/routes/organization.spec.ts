@@ -52,6 +52,8 @@ const internalOrganizationFields = [
 	"riskFlagged",
 	// Served by GET /orgs/{id}/compliance-alerts.
 	"complianceAlertSettings",
+	// GET /orgs returns the effective list instead.
+	"enterpriseFeatures",
 ];
 
 async function expectPublicOrganization(
@@ -74,6 +76,7 @@ async function expectPublicOrganization(
 	if (listed) {
 		expected.role = "owner";
 		expected.enterpriseAccess = false;
+		expected.enterpriseFeatures = [];
 	}
 	expect(organization).toEqual(expected);
 }
@@ -101,6 +104,7 @@ describe("organization route", () => {
 	});
 
 	afterEach(async () => {
+		vi.unstubAllEnvs();
 		await deleteAll();
 	});
 
@@ -304,6 +308,48 @@ describe("organization route", () => {
 			(organization: { id: string }) => organization.id === "test-org-id",
 		);
 		expect(enterpriseOrganization?.enterpriseAccess).toBe(true);
+	});
+
+	test("enterprise features follow the stored list on the hosted service", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise", enterpriseFeatures: ["sso"] })
+			.where(eq(tables.organization.id, "test-org-id"));
+
+		const listResponse = await app.request("/orgs", {
+			headers: { Cookie: token },
+		});
+		const listBody = await listResponse.json();
+		const listed = listBody.organizations.find(
+			(organization: { id: string }) => organization.id === "test-org-id",
+		);
+		expect(listed?.enterpriseAccess).toBe(true);
+		expect(listed?.enterpriseFeatures).toEqual(["sso"]);
+
+		const denied = await app.request("/audit-logs/test-org-id", {
+			headers: { Cookie: token },
+		});
+		expect(denied.status).toBe(403);
+
+		await db
+			.update(tables.organization)
+			.set({ enterpriseFeatures: ["sso", "audit_logs"] })
+			.where(eq(tables.organization.id, "test-org-id"));
+		const allowed = await app.request("/audit-logs/test-org-id", {
+			headers: { Cookie: token },
+		});
+		expect(allowed.status).toBe(200);
+
+		vi.stubEnv("HOSTED", "false");
+		await db
+			.update(tables.organization)
+			.set({ enterpriseFeatures: null })
+			.where(eq(tables.organization.id, "test-org-id"));
+		const selfHosted = await app.request("/audit-logs/test-org-id", {
+			headers: { Cookie: token },
+		});
+		expect(selfHosted.status).toBe(200);
 	});
 
 	test("GET /orgs creates a dashboard org for DevPass-only users", async () => {

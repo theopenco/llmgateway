@@ -55,6 +55,11 @@
 			"import": "./dist/enterprise-license.js",
 			"default": "./dist/enterprise-license.js"
 		},
+		"./enterprise-features": {
+			"types": "./dist/enterprise-features.d.ts",
+			"import": "./dist/enterprise-features.js",
+			"default": "./dist/enterprise-features.js"
+		},
 		"./deactivation": {
 			"types": "./dist/deactivation.d.ts",
 			"import": "./dist/deactivation.js",
@@ -208,6 +213,11 @@
 			"types": "./dist/url-safety-node.d.ts",
 			"import": "./dist/url-safety-node.js",
 			"default": "./dist/url-safety-node.js"
+		},
+		"./post-quantum-tls": {
+			"types": "./dist/post-quantum-tls.d.ts",
+			"import": "./dist/post-quantum-tls.js",
+			"default": "./dist/post-quantum-tls.js"
 		},
 		"./prompt-template": {
 			"types": "./dist/prompt-template.d.ts",
@@ -379,7 +389,7 @@
 		"ipaddr.js": "2.2.0",
 		"lucide-react": "0.561.0",
 		"motion": "12.23.24",
-		"next": "16.4.6",
+		"next": "16.5.0",
 		"next-themes": "^0.4.6",
 		"pretty-bytes": "7.1.0",
 		"prism-react-renderer": "2.4.1",

@@ -10,6 +10,7 @@ import {
 	assertSafeUserUrl,
 	isProviderUrlGuardEnabled,
 } from "@llmgateway/shared";
+import { postQuantumOnlyTls } from "@llmgateway/shared/post-quantum-tls";
 import { safeOutboundLookup } from "@llmgateway/shared/url-safety-node";
 
 import { RealtimeConnectError } from "./errors.js";
@@ -194,6 +195,7 @@ export async function connectUpstream(
 		handshakeTimeout,
 		followRedirects: false,
 		...(guardTenantTarget && { lookup: safeOutboundLookup }),
+		...postQuantumOnlyTls(),
 	});
 
 	await new Promise<void>((resolve, reject) => {

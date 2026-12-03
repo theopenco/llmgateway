@@ -59,7 +59,10 @@ import {
 } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
 import { redisClient } from "@llmgateway/cache";
-import { organizationBillingFields } from "@llmgateway/db";
+import {
+	organizationBillingFields,
+	transactionPaymentMethods,
+} from "@llmgateway/db";
 import {
 	and,
 	cdb,
@@ -95,7 +98,12 @@ import {
 	spendDailyKey,
 	spendMonthlyKey,
 } from "@llmgateway/shared";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import {
+	ENTERPRISE_FEATURES,
+	getOrganizationEnterpriseFeatures,
+	hasOrganizationEnterpriseAccess,
+	hasOrganizationEnterpriseFeature,
+} from "@llmgateway/shared/enterprise-license";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { isSmartRoutingAvailable } from "@llmgateway/shared/smart-routing";
 
@@ -192,6 +200,8 @@ const organizationSchema = z
 		// "developer" members). Omitted by single-org endpoints.
 		role: z.enum(["owner", "admin", "project_admin", "developer"]).optional(),
 		enterpriseAccess: z.boolean().optional(),
+		// Enterprise features the org may use; empty without enterprise access.
+		enterpriseFeatures: z.array(z.enum(ENTERPRISE_FEATURES)).optional(),
 	})
 	.partial(organizationBillingFields);
 
@@ -339,9 +349,10 @@ const transactionSchema = z.object({
 	description: z.string().nullable(),
 	relatedTransactionId: z.string().nullable(),
 	refundReason: z.string().nullable(),
-	// Off-Stripe channel and its reference, set on manual payments and
-	// enterprise license fees.
-	paymentMethod: z.enum(["wire", "crypto", "paypal", "other"]).nullable(),
+	// Payment channel and its reference, set on manual payments and
+	// enterprise license fees (`card` = enterprise fee charged through a Stripe
+	// invoice).
+	paymentMethod: z.enum(transactionPaymentMethods).nullable(),
 	externalReference: z.string().nullable(),
 	// Self-refund eligibility, present only on refund-candidate purchase types.
 	refund: refundEligibilitySchema.optional(),
@@ -403,6 +414,7 @@ organization.openapi(getOrganizations, async (c) => {
 				uo.organization?.id,
 				uo.organization?.plan,
 			),
+			enterpriseFeatures: getOrganizationEnterpriseFeatures(uo.organization),
 		}))
 		.filter((org) => org.status !== "deleted")
 		// Personal and chat orgs are hidden from the regular dashboard. The
@@ -429,6 +441,8 @@ organization.openapi(getOrganizations, async (c) => {
 						defaultOrganization.id,
 						defaultOrganization.plan,
 					),
+					enterpriseFeatures:
+						getOrganizationEnterpriseFeatures(defaultOrganization),
 				},
 			];
 		}
@@ -743,9 +757,9 @@ organization.openapi(updateOrganization, async (c) => {
 	// Payload retention is Enterprise-only. Turning it off, or re-saving a
 	// setting kept from before a downgrade, stays allowed until the transition
 	// window closes.
-	const retentionEnterpriseAccess = hasOrganizationEnterpriseAccess(
-		userOrganization.organization?.id,
-		userOrganization.organization?.plan,
+	const retentionEnterpriseAccess = hasOrganizationEnterpriseFeature(
+		userOrganization.organization,
+		"data_retention",
 	);
 	if (
 		retentionLevel === "retain" &&
@@ -815,13 +829,14 @@ organization.openapi(updateOrganization, async (c) => {
 			// so a downgraded org must be able to turn a leftover policy off.
 			providerCompliancePolicy !== null &&
 			providerCompliancePolicy.enabled &&
-			!hasOrganizationEnterpriseAccess(
-				userOrganization.organization?.id,
-				userOrganization.organization?.plan,
+			!hasOrganizationEnterpriseFeature(
+				userOrganization.organization,
+				"compliance",
 			)
 		) {
 			throw new HTTPException(403, {
-				message: "Provider compliance policies require an enterprise plan",
+				message:
+					"Provider compliance policies are not included in your enterprise plan",
 			});
 		}
 	}
@@ -885,13 +900,10 @@ organization.openapi(updateOrganization, async (c) => {
 	let normalizedSsoDomain: string | null | undefined;
 	if (ssoAutoJoinDomain !== undefined) {
 		if (
-			!hasOrganizationEnterpriseAccess(
-				userOrganization.organization?.id,
-				userOrganization.organization?.plan,
-			)
+			!hasOrganizationEnterpriseFeature(userOrganization.organization, "sso")
 		) {
 			throw new HTTPException(403, {
-				message: "SSO auto-join requires an enterprise plan",
+				message: "SSO auto-join is not included in your enterprise plan",
 			});
 		}
 		if (

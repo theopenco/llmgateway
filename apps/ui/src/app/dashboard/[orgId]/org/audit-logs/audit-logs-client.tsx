@@ -24,6 +24,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useFetchClient } from "@/lib/fetch-client";
 
 import { Time } from "@llmgateway/shared";
@@ -150,7 +151,7 @@ export function AuditLogsClient() {
 
 	// Check if user can view audit logs (enterprise plan + owner/admin)
 	const canViewAuditLogs =
-		selectedOrganization?.enterpriseAccess === true &&
+		hasEnterpriseFeature(selectedOrganization, "audit_logs") &&
 		(currentUserRole === "owner" || currentUserRole === "admin");
 
 	// Fetch filter options
@@ -248,7 +249,7 @@ export function AuditLogsClient() {
 	}, [canViewAuditLogs, fetchAuditLogs]);
 
 	// If not enterprise plan, show contact sales
-	if (selectedOrganization?.enterpriseAccess !== true) {
+	if (!hasEnterpriseFeature(selectedOrganization, "audit_logs")) {
 		return <ContactSalesCard />;
 	}
 

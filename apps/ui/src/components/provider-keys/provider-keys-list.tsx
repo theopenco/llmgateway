@@ -30,6 +30,7 @@ import {
 import { Input } from "@/lib/components/input";
 import { StatusBadge } from "@/lib/components/status-badge";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import { isStealthProvider, providers } from "@llmgateway/models";
@@ -109,7 +110,10 @@ export function ProviderKeysList({
 	);
 	const { buildOrgUrl } = useDashboardNavigation();
 	const [search, setSearch] = useState("");
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"custom_providers",
+	);
 
 	// Must be built with the same init argument useQuery passes below: the key
 	// includes it, and setQueryData needs an exact match (invalidateQueries

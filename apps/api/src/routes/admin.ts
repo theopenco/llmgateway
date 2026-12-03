@@ -188,6 +188,7 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	contentFilterSettingsSchema,
+	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
 	getPlanClass,
@@ -209,6 +210,10 @@ import {
 	renderFooterText,
 	signUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
+import {
+	ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+} from "@llmgateway/shared/enterprise-features";
 
 import type { ServerTypes } from "@/vars.js";
 import type { SystemBanner } from "@llmgateway/shared";
@@ -563,6 +568,8 @@ const organizationSchema = z.object({
 	apiKeyLimit: z.number().int().nullable().optional(),
 	// Manual project-limit override; null = use the plan default.
 	projectLimit: z.number().int().nullable().optional(),
+	// Enterprise features granted on the hosted service; null = none.
+	enterpriseFeatures: z.array(z.string()).nullable().optional(),
 	credits: z.string(),
 	totalCreditsAllTime: z.string().optional(),
 	// All-time DevPass + Chat Plan subscription payments, net of refunds.
@@ -3566,6 +3573,7 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -3678,6 +3686,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -6547,6 +6556,79 @@ admin.openapi(updateCreditPurchaseBlock, async (c) => {
 	});
 });
 
+// --- Daily model verification scope ---
+
+const dailyVerificationScopeSchema = z
+	.object({
+		// Off: daily verification covers Airside listings only.
+		includeCatalogue: z.boolean(),
+	})
+	.openapi({});
+
+async function getDailyVerificationIncludesCatalogue(): Promise<boolean> {
+	const setting = await db.query.systemSetting.findFirst({
+		where: { id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID },
+	});
+	return setting?.enabled ?? false;
+}
+
+const getDailyVerificationScope = createRoute({
+	method: "get",
+	path: "/settings/daily-verification-scope",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+			description: "Which mappings the daily model verification covers.",
+		},
+	},
+});
+
+const updateDailyVerificationScope = createRoute({
+	method: "put",
+	path: "/settings/daily-verification-scope",
+	request: {
+		body: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+			description: "Updated daily model verification scope.",
+		},
+	},
+});
+
+admin.openapi(getDailyVerificationScope, async (c) => {
+	return c.json({
+		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
+	});
+});
+
+admin.openapi(updateDailyVerificationScope, async (c) => {
+	const { includeCatalogue } = c.req.valid("json");
+	await db
+		.insert(tables.systemSetting)
+		.values({
+			id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
+			enabled: includeCatalogue,
+		})
+		.onConflictDoUpdate({
+			target: tables.systemSetting.id,
+			set: { enabled: includeCatalogue, updatedAt: new Date() },
+		});
+	return c.json({
+		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
+	});
+});
+
 // --- Tiered gateway content filter ---
 
 const contentFilterSettingsResponseSchema = z
@@ -9314,6 +9396,12 @@ const enterpriseDealBodySchema = z.object({
 	comment: z.string().trim().max(2000).optional(),
 });
 
+// `card` deals are recorded by the Stripe invoice webhook, never by hand, but
+// editing one (e.g. fixing its comment) must be able to keep that channel.
+const enterpriseDealUpdateBodySchema = enterpriseDealBodySchema.extend({
+	paymentMethod: z.enum([...enterprisePaymentMethods, "card"]),
+});
+
 function parseEnterpriseTransactionDate(transactionDate?: string) {
 	return transactionDate
 		? new Date(`${transactionDate}T00:00:00.000Z`)
@@ -9419,7 +9507,7 @@ const updateEnterpriseDealRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: enterpriseDealBodySchema,
+					schema: enterpriseDealUpdateBodySchema,
 				},
 			},
 		},
@@ -9445,6 +9533,24 @@ admin.openapi(updateEnterpriseDealRoute, async (c) => {
 	const { amount, paymentMethod, transactionDate, externalReference, comment } =
 		c.req.valid("json");
 	const createdAt = parseEnterpriseTransactionDate(transactionDate);
+
+	// Only a deal the Stripe webhook booked as `card` may stay `card`; a manual
+	// deal cannot be relabelled as a Stripe card payment.
+	if (paymentMethod === "card") {
+		const existing = await db.query.transaction.findFirst({
+			where: {
+				id: { eq: transactionId },
+				organizationId: { eq: orgId },
+				type: { eq: "enterprise_license_fee" },
+			},
+			columns: { paymentMethod: true },
+		});
+		if (existing && existing.paymentMethod !== "card") {
+			throw new HTTPException(400, {
+				message: "Only Stripe-paid enterprise deals can use the card method",
+			});
+		}
+	}
 
 	const [updatedDeal] = await db
 		.update(tables.transaction)
@@ -9750,6 +9856,10 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: planTermDateSchema,
 						trialEndDate: planTermDateSchema,
+						// Enterprise features granted on the hosted service. Omitted leaves
+						// them unchanged; promoting to enterprise without a list grants every
+						// current feature.
+						enterpriseFeatures: z.array(z.enum(ENTERPRISE_FEATURES)).optional(),
 					}),
 				},
 			},
@@ -9774,6 +9884,7 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: z.string().nullable(),
 						trialEndDate: z.string().nullable(),
+						enterpriseFeatures: z.array(z.string()).nullable(),
 					}),
 				},
 			},
@@ -9809,6 +9920,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate,
 		trialEndDate,
+		enterpriseFeatures,
 	} = c.req.valid("json");
 
 	const org = await db.query.organization.findFirst({
@@ -9861,10 +9973,26 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		});
 	}
 
+	let nextEnterpriseFeatures: string[] | undefined;
+	// Locks the row and returns it as this save found it, so the audit diff stays
+	// exact when two admins save the same organization at once.
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
-	): Promise<void> => {
-		await executor
+		tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+	): Promise<typeof tables.organization.$inferSelect> => {
+		const [locked] = await tx
+			.select()
+			.from(tables.organization)
+			.where(eq(tables.organization.id, orgId))
+			.for("update");
+		// Promotion without a list grants every current feature; decided on the
+		// locked row so a concurrent promotion's list is kept.
+		nextEnterpriseFeatures =
+			enterpriseFeatures !== undefined
+				? normalizeEnterpriseFeatures(enterpriseFeatures)
+				: plan === "enterprise" && (locked ?? org).plan !== "enterprise"
+					? [...ENTERPRISE_FEATURES]
+					: undefined;
+		await tx
 			.update(tables.organization)
 			.set({
 				name,
@@ -9881,21 +10009,85 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				isTrialActive,
 				trialStartDate: trialStartsAt,
 				trialEndDate: trialEndsAt,
+				enterpriseFeatures: nextEnterpriseFeatures,
 			})
 			.where(eq(tables.organization.id, orgId));
+		return locked ?? org;
 	};
 
+	let previous: typeof tables.organization.$inferSelect;
 	try {
-		if (plan === "enterprise" && org.plan !== "enterprise") {
-			await withEnterpriseSeatsForPromotion(orgId, updateOrganization);
-		} else {
-			await updateOrganization(db);
-		}
+		previous =
+			plan === "enterprise" && org.plan !== "enterprise"
+				? await withEnterpriseSeatsForPromotion(orgId, updateOrganization)
+				: await db.transaction(updateOrganization);
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {
 			throw new HTTPException(409, { message: error.message });
 		}
 		throw error;
+	}
+	// The gateway caches the org row; drop it so plan and feature changes apply.
+	await invalidateOrganizationsCache([orgId]);
+
+	// Only fields that actually changed; omitted (undefined) fields are untouched.
+	const changes: Record<string, { old: unknown; new: unknown }> = {};
+	const recordChange = (field: string, before: unknown, after: unknown) => {
+		if (after !== undefined && before !== after) {
+			changes[field] = { old: before, new: after };
+		}
+	};
+	const toIso = (date: Date | null) => date?.toISOString() ?? null;
+	recordChange("name", previous.name, name);
+	recordChange("plan", previous.plan, plan);
+	recordChange("seats", previous.seats, seats);
+	recordChange("apiKeyLimit", previous.apiKeyLimit, apiKeyLimit);
+	recordChange("projectLimit", previous.projectLimit, projectLimit);
+	recordChange(
+		"trustTierOverride",
+		previous.trustTierOverride,
+		trustTierOverride,
+	);
+	recordChange(
+		"contentFilterTierOverride",
+		previous.contentFilterTierOverride,
+		contentFilterTierOverride,
+	);
+	recordChange(
+		"contentFilterLogOnly",
+		previous.contentFilterLogOnly,
+		contentFilterLogOnly,
+	);
+	recordChange(
+		"planStartedAt",
+		toIso(previous.planStartedAt),
+		toIso(startedAt),
+	);
+	recordChange(
+		"planExpiresAt",
+		toIso(previous.planExpiresAt),
+		toIso(expiresAt),
+	);
+	recordChange("isTrialActive", previous.isTrialActive, isTrialActive);
+	recordChange(
+		"trialStartDate",
+		toIso(previous.trialStartDate),
+		toIso(trialStartsAt),
+	);
+	recordChange(
+		"trialEndDate",
+		toIso(previous.trialEndDate),
+		toIso(trialEndsAt),
+	);
+	if (
+		nextEnterpriseFeatures !== undefined &&
+		JSON.stringify(previous.enterpriseFeatures) !==
+			JSON.stringify(nextEnterpriseFeatures)
+	) {
+		changes.enterpriseFeatures = {
+			old: previous.enterpriseFeatures,
+			new: nextEnterpriseFeatures,
+		};
 	}
 
 	await logAuditEvent({
@@ -9904,38 +10096,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		action: "organization.manage",
 		resourceType: "organization",
 		resourceId: orgId,
-		metadata: {
-			previousName: org.name,
-			newName: name,
-			previousPlan: org.plan,
-			newPlan: plan,
-			previousSeats: org.seats,
-			newSeats: seats,
-			previousApiKeyLimit: org.apiKeyLimit,
-			newApiKeyLimit: apiKeyLimit,
-			previousProjectLimit: org.projectLimit,
-			previousTrustTierOverride: org.trustTierOverride,
-			newTrustTierOverride:
-				trustTierOverride === undefined
-					? org.trustTierOverride
-					: trustTierOverride,
-			previousContentFilterTierOverride: org.contentFilterTierOverride,
-			newContentFilterTierOverride:
-				contentFilterTierOverride === undefined
-					? org.contentFilterTierOverride
-					: contentFilterTierOverride,
-			previousContentFilterLogOnly: org.contentFilterLogOnly,
-			newContentFilterLogOnly: contentFilterLogOnly ?? org.contentFilterLogOnly,
-			newProjectLimit: projectLimit,
-			previousPlanExpiresAt: org.planExpiresAt?.toISOString() ?? null,
-			newPlanExpiresAt: expiresAt?.toISOString() ?? null,
-			previousPlanStartedAt: org.planStartedAt?.toISOString() ?? null,
-			newPlanStartedAt: startedAt?.toISOString() ?? null,
-			previousIsTrialActive: org.isTrialActive,
-			newIsTrialActive: isTrialActive,
-			previousTrialEndDate: org.trialEndDate?.toISOString() ?? null,
-			newTrialEndDate: trialEndsAt?.toISOString() ?? null,
-		},
+		metadata: { resourceName: name, changes },
 	});
 
 	return c.json({
@@ -9959,6 +10120,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate: trialStartsAt?.toISOString() ?? null,
 		trialEndDate: trialEndsAt?.toISOString() ?? null,
+		enterpriseFeatures: nextEnterpriseFeatures ?? previous.enterpriseFeatures,
 	});
 });
 

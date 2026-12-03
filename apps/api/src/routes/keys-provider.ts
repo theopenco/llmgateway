@@ -68,7 +68,10 @@ import {
 	CLOUDFLARE_ACCOUNT_ID_REGEX,
 } from "@llmgateway/shared";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import {
+	hasOrganizationEnterpriseFeature,
+	type EnterpriseFeatureOrganization,
+} from "@llmgateway/shared/enterprise-license";
 import { maskToken } from "@llmgateway/shared/mask-token";
 import {
 	assertSafeProviderUrl,
@@ -297,18 +300,18 @@ function assertAllowedModelsSupported(provider: string) {
  * still be toggled or deleted.
  */
 function assertEnterpriseFeature(
-	organization: { id: string; plan: string } | null | undefined,
+	organization: EnterpriseFeatureOrganization | null | undefined,
 	feature: string,
 ) {
-	if (!hasOrganizationEnterpriseAccess(organization?.id, organization?.plan)) {
+	if (!hasOrganizationEnterpriseFeature(organization, "custom_providers")) {
 		throw new HTTPException(403, {
-			message: `${feature} require an enterprise plan`,
+			message: `${feature} are not included in your enterprise plan`,
 		});
 	}
 }
 
 function assertCustomProviderEnterprise(
-	organization: { id: string; plan: string } | null | undefined,
+	organization: EnterpriseFeatureOrganization | null | undefined,
 ) {
 	assertEnterpriseFeature(organization, "Custom providers");
 }

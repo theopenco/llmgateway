@@ -271,6 +271,8 @@ export {
 	parseModelErrorRateAlertsSettings,
 } from "./model-error-rate-alerts.js";
 
+export { DAILY_VERIFICATION_CATALOGUE_SETTING_ID } from "./daily-model-verification.js";
+
 export {
 	FAILING_CREDENTIAL_ERROR_RATE,
 	FAILING_CREDENTIAL_MIN_REQUESTS,

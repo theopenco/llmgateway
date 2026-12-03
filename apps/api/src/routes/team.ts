@@ -32,7 +32,7 @@ import {
 	tables,
 	type OrgDefaultDeveloperBudget,
 } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
 
 import type { ServerTypes } from "@/vars.js";
@@ -852,13 +852,13 @@ team.openapi(addMember, async (c) => {
 	// Project-scoped access is an Enterprise feature.
 	if (
 		isProjectScopedRole(role) &&
-		!hasOrganizationEnterpriseAccess(
-			userOrganization.organization?.id,
-			userOrganization.organization?.plan,
+		!hasOrganizationEnterpriseFeature(
+			userOrganization.organization,
+			"access_control",
 		)
 	) {
 		throw new HTTPException(403, {
-			message: "Project-scoped access requires the Enterprise plan.",
+			message: "Project-scoped access is not included in your enterprise plan.",
 		});
 	}
 
@@ -1135,13 +1135,13 @@ team.openapi(updateMember, async (c) => {
 	// Project-scoped access is an Enterprise feature.
 	if (
 		isProjectScopedRole(role) &&
-		!hasOrganizationEnterpriseAccess(
-			userOrganization.organization?.id,
-			userOrganization.organization?.plan,
+		!hasOrganizationEnterpriseFeature(
+			userOrganization.organization,
+			"access_control",
 		)
 	) {
 		throw new HTTPException(403, {
-			message: "Project-scoped access requires the Enterprise plan.",
+			message: "Project-scoped access is not included in your enterprise plan.",
 		});
 	}
 
@@ -1931,8 +1931,7 @@ team.openapi(createMemberIamRule, async (c) => {
 	validateIamRuleInput(ruleData);
 	assertEnterpriseForIpCidrRule(
 		ruleData.ruleType,
-		organizationId,
-		userOrganization.organization?.plan,
+		userOrganization.organization,
 	);
 
 	const [rule] = await cdb
@@ -2101,8 +2100,7 @@ team.openapi(updateMemberIamRule, async (c) => {
 
 	assertEnterpriseForIpCidrRule(
 		updateData.ruleType ?? existingRule.ruleType,
-		organizationId,
-		userOrganization.organization?.plan,
+		userOrganization.organization,
 	);
 
 	// An empty PATCH body is a valid no-op; drizzle throws "No values to set"

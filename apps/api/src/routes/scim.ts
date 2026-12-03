@@ -25,7 +25,7 @@ import {
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import type { Context } from "hono";
 
@@ -188,14 +188,14 @@ scim.use("/*", async (c, next) => {
 
 	const organization = await db.query.organization.findFirst({
 		where: { id: { eq: row.organizationId } },
-		columns: { plan: true, status: true },
+		columns: { id: true, plan: true, status: true, enterpriseFeatures: true },
 	});
 	if (
 		!organization ||
 		organization.status === "deleted" ||
-		!hasOrganizationEnterpriseAccess(row.organizationId, organization.plan)
+		!hasOrganizationEnterpriseFeature(organization, "sso")
 	) {
-		return scimError(403, "A valid Enterprise license is required");
+		return scimError(403, "SCIM is not included in your enterprise plan");
 	}
 
 	c.set("scimOrgId", row.organizationId);

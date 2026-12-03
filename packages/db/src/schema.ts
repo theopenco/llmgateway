@@ -321,6 +321,10 @@ export const organization = snakeCase.table(
 		// (free/pro = 10, enterprise = 250). When set, this takes precedence for
 		// enforcement of the org-wide cap on non-deleted projects.
 		projectLimit: integer(),
+		// Enterprise feature keys (ENTERPRISE_FEATURES in @llmgateway/shared)
+		// granted on the hosted service. Explicit and frozen: keys added later are
+		// not granted automatically. NULL or empty = none.
+		enterpriseFeatures: text().array(),
 		subscriptionCancelled: boolean().notNull().default(false),
 		trialStartDate: timestamp(),
 		trialEndDate: timestamp(),
@@ -621,6 +625,19 @@ export const referral = snakeCase.table(
 	],
 );
 
+// Channels a `transaction.paymentMethod` can record. Plain text column, so
+// adding a value needs no migration.
+export const transactionPaymentMethods = [
+	"wire",
+	"crypto",
+	"paypal",
+	"other",
+	"card",
+] as const;
+
+export type TransactionPaymentMethod =
+	(typeof transactionPaymentMethods)[number];
+
 export const transaction = snakeCase.table(
 	"transaction",
 	{
@@ -707,11 +724,13 @@ export const transaction = snakeCase.table(
 		description: text(),
 		relatedTransactionId: text(),
 		refundReason: text(),
-		// Off-Stripe payment channel, set on `credit_manual_payment` and
+		// Payment channel, set on `credit_manual_payment` and
 		// `enterprise_license_fee` rows so revenue can be reconciled per channel.
-		// Stripe-settled rows leave this null — the payment method lives in Stripe.
+		// `card` marks an enterprise fee charged to a saved card through a Stripe
+		// invoice (recorded by the invoice webhook). Other Stripe-settled rows
+		// leave this null — the payment method lives in Stripe.
 		paymentMethod: text({
-			enum: ["wire", "crypto", "paypal", "other"],
+			enum: transactionPaymentMethods,
 		}),
 		// Free-form identifier for the payment on its own channel — a bank wire
 		// reference, an on-chain transaction hash, a PayPal transaction id. Set

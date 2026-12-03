@@ -29,6 +29,7 @@ import {
 } from "@/lib/components/tabs";
 import { Textarea } from "@/lib/components/textarea";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import { Time } from "@llmgateway/shared";
@@ -139,7 +140,8 @@ export function DynamicRoutesClient({ projectId }: { projectId: string }) {
 
 	const role = teamData?.members.find((m) => m.userId === user?.id)?.role;
 	const canManage =
-		selectedOrganization?.enterpriseAccess === true && canManageProject(role);
+		hasEnterpriseFeature(selectedOrganization, "advanced_routing") &&
+		canManageProject(role);
 
 	const [selectedName, setSelectedName] = useState<string | null>(null);
 	const [newName, setNewName] = useState("");

@@ -14,7 +14,7 @@ import { createRoute } from "@/utils/create-route.js";
 
 import { db } from "@llmgateway/db";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 export const cliSkills = new OpenAPIHono<{
 	Variables: { skillOrganizationId: string };
@@ -78,9 +78,9 @@ cliSkills.use("/*", async (c, next) => {
 			message: "Project access is no longer available",
 		});
 	}
-	if (!hasOrganizationEnterpriseAccess(organization.id, organization.plan)) {
+	if (!hasOrganizationEnterpriseFeature(organization, "skills")) {
 		throw new HTTPException(403, {
-			message: "Organization skills require an enterprise plan",
+			message: "Organization skills are not included in your enterprise plan",
 		});
 	}
 	c.set("skillOrganizationId", organization.id);

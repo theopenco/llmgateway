@@ -15,6 +15,7 @@ import {
 } from "@/hooks/useTeam";
 import { useUser } from "@/hooks/useUser";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
@@ -26,7 +27,10 @@ export function MemberIamClient() {
 	const organizationId = params.orgId as string;
 	const userId = params.userId as string;
 	const { buildOrgUrl, selectedOrganization } = useDashboardNavigation();
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"access_control",
+	);
 	const { user } = useUser();
 
 	const { data: teamData, isLoading: isTeamLoading } =

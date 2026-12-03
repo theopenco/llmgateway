@@ -150,6 +150,12 @@ export default async function FlaggedPayloadPage({
 						>
 							{item.organizationName ?? item.organizationId}
 						</Link>
+						{item.organizationBillingEmail ? (
+							<span className="text-muted-foreground">
+								{" "}
+								· {item.organizationBillingEmail}
+							</span>
+						) : null}
 					</div>
 					<div className="font-mono text-xs">request {item.requestId}</div>
 					<div className="font-mono text-xs">project {item.projectId}</div>

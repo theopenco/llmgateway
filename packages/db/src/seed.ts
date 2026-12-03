@@ -19,6 +19,7 @@ import {
 	getApiKeyFingerprint,
 	hashApiKeyForStorage,
 } from "@llmgateway/shared/api-key-hash";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 import { maskToken } from "@llmgateway/shared/mask-token";
 import { encryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 
@@ -2338,6 +2339,7 @@ async function seed() {
 		credits: 1000,
 		retentionLevel: "retain",
 		plan: "enterprise",
+		enterpriseFeatures: [...ENTERPRISE_FEATURES],
 		planStartedAt: daysAgo(300),
 		planExpiresAt: daysFromNow(65),
 	});
@@ -2730,6 +2732,8 @@ async function seed() {
 							: "none",
 			status: org.status,
 			kind: org.kind,
+			enterpriseFeatures:
+				org.plan === "enterprise" ? [...ENTERPRISE_FEATURES] : null,
 			planStartedAt: org.planTermDays
 				? daysAgo(org.planTermDays.started)
 				: null,

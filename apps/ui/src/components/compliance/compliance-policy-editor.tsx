@@ -31,6 +31,7 @@ import {
 	TooltipTrigger,
 } from "@/lib/components/tooltip";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
@@ -446,7 +447,8 @@ export function CompliancePolicyEditor({
 
 	const canManageStoredPolicy = isOrganizationAdmin(currentUserRole);
 	const canManage =
-		selectedOrganization?.enterpriseAccess === true && canManageStoredPolicy;
+		hasEnterpriseFeature(selectedOrganization, "compliance") &&
+		canManageStoredPolicy;
 	const payloadRetentionEnabled =
 		selectedOrganization?.retentionLevel === "retain";
 	const cachedProjects = projects.filter(
@@ -522,7 +524,7 @@ export function CompliancePolicyEditor({
 		);
 	}
 
-	if (selectedOrganization?.enterpriseAccess !== true) {
+	if (!hasEnterpriseFeature(selectedOrganization, "compliance")) {
 		if (
 			(policy.enabled || apiKey?.providerCompliancePolicy) &&
 			canManageStoredPolicy

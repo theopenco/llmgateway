@@ -95,6 +95,7 @@ import {
 	TableRow,
 } from "@/lib/components/table";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode } from "@/lib/usage-mode";
 import { cn } from "@/lib/utils";
@@ -251,7 +252,7 @@ function RolePermissionsHoverCard() {
 	);
 }
 
-function MemberUsageUpsell() {
+function MemberUsageUpsell({ enterprise }: { enterprise: boolean }) {
 	return (
 		<div className="from-primary/5 via-card to-card relative overflow-hidden rounded-lg border bg-gradient-to-br p-4 sm:p-5">
 			<div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -267,11 +268,18 @@ function MemberUsageUpsell() {
 							</span>
 						</h3>
 						<p className="text-muted-foreground max-w-xl text-sm">
-							Upgrade to Enterprise to add SSO for one-click team sign-in, scope
-							developers to specific projects with per-user spend and API-key
-							limits, let them self-provision their own keys, and break usage
-							down per member — cost, tokens, requests, and error rate, with a
-							drill-down by model and provider over any time period.
+							{enterprise ? (
+								"Per-member usage analytics are not included in your Enterprise plan. Contact sales to add Advanced analytics."
+							) : (
+								<>
+									Upgrade to Enterprise to add SSO for one-click team sign-in,
+									scope developers to specific projects with per-user spend and
+									API-key limits, let them self-provision their own keys, and
+									break usage down per member — cost, tokens, requests, and
+									error rate, with a drill-down by model and provider over any
+									time period.
+								</>
+							)}
 						</p>
 					</div>
 				</div>
@@ -642,8 +650,15 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 
 	const isAdmin = isMemberAdmin(data);
 	const teamsTabActive = teamsTabRequested && isAdmin;
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
-	const showUsage = isEnterprise && isAdmin;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"access_control",
+	);
+	const hasMemberAnalytics = hasEnterpriseFeature(
+		selectedOrganization,
+		"analytics",
+	);
+	const showUsage = hasMemberAnalytics && isAdmin;
 
 	const [email, setEmail] = useState("");
 	const [role, setRole] = useState<MemberRole>("developer");
@@ -674,7 +689,13 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 		"get",
 		"/sso/scim",
 		{ params: { query: { organizationId } } },
-		{ enabled: !!organizationId && isAdmin && isEnterprise && !teamsTabActive },
+		{
+			enabled:
+				!!organizationId &&
+				isAdmin &&
+				hasEnterpriseFeature(selectedOrganization, "sso") &&
+				!teamsTabActive,
+		},
 	);
 	const scimEnabled = scimStatus?.configured === true;
 
@@ -986,7 +1007,11 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 
 					{showUsage && <ApiKeyAnalyticsCallout href={buildUrl("api-keys")} />}
 
-					{!isEnterprise && <MemberUsageUpsell />}
+					{!hasMemberAnalytics && (
+						<MemberUsageUpsell
+							enterprise={selectedOrganization?.enterpriseAccess === true}
+						/>
+					)}
 
 					{isEnterprise && isAdmin && (
 						<Card>
