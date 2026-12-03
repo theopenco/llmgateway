@@ -115,7 +115,7 @@ const euDataResidencyFeature: EnterpriseFeatureDefinition = {
 		{
 			question: "Does any data leave the EU?",
 			answer:
-				"Billing metadata such as timestamps, token counts, cost, model, provider and status is stored in the US. If your organization enables the content filter, it is processed in the US.",
+				"Billing metadata such as timestamps, token counts, cost, model, provider and status is stored in the US. The content filter and classifier-based guardrails do not run on the EU endpoint.",
 		},
 		{
 			question: "Which models are available?",
