@@ -3716,6 +3716,8 @@ describe("prepareRequestBody - Alibaba thinking", () => {
 describe("prepareRequestBody - MiniMax thinking", () => {
 	async function prepare(options: {
 		model: string;
+		messages?: Parameters<typeof prepareRequestBody>[4];
+		maxTokens?: number;
 		reasoningEffort?:
 			"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	}) {
@@ -3724,10 +3726,10 @@ describe("prepareRequestBody - MiniMax thinking", () => {
 			options.model,
 			null,
 			options.model,
-			[{ role: "user", content: "Hello!" }],
+			options.messages ?? [{ role: "user", content: "Hello!" }],
 			false, // stream
 			undefined, // temperature
-			undefined, // max_tokens
+			options.maxTokens,
 			undefined, // top_p
 			undefined, // frequency_penalty
 			undefined, // presence_penalty
@@ -3801,6 +3803,48 @@ describe("prepareRequestBody - MiniMax thinking", () => {
 			expect(requestBody.thinking).toBeUndefined();
 		},
 	);
+	test.each(["low", "medium", "high", "xhigh", "max"] as const)(
+		"forwards M4 effort %s",
+		async (reasoningEffort) => {
+			const body = await prepare({ model: "minimax-m4", reasoningEffort });
+			expect(body.reasoning_effort).toBe(reasoningEffort);
+			expect(body.thinking).toBeUndefined();
+		},
+	);
+
+	test("uses M4's completion limit and keeps its adaptive default", async () => {
+		const body = await prepare({ model: "minimax-m4", maxTokens: 123 });
+		expect(body.max_completion_tokens).toBe(123);
+		expect(body.max_tokens).toBeUndefined();
+		expect(body.reasoning_effort).toBeUndefined();
+		expect(body.extra_body).toBeUndefined();
+	});
+
+	test("replays M4 tool reasoning only when it was returned", async () => {
+		const toolCall = {
+			id: "test-call",
+			type: "function" as const,
+			function: { name: "get_weather", arguments: "{}" },
+		};
+		const assistant = {
+			role: "assistant" as const,
+			content: "",
+			tool_calls: [toolCall],
+		};
+		const body = await prepare({
+			model: "minimax-m4",
+			messages: [
+				{ ...assistant, reasoning: "Check the forecast." },
+				{ ...assistant, reasoning: "Fallback", reasoning_content: "Original" },
+				assistant,
+			],
+		});
+		expect(body.messages).toEqual([
+			{ ...assistant, reasoning_content: "Check the forecast." },
+			{ ...assistant, reasoning_content: "Original" },
+			assistant,
+		]);
+	});
 });
 
 describe("prepareRequestBody - Xiaomi thinking", () => {
