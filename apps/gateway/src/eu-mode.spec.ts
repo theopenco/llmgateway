@@ -111,6 +111,31 @@ describe("EU gateway mode", () => {
 		}
 	});
 
+	test("/v1/models lists only EU deployments", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		const res = await app.request("/v1/models");
+		expect(res.status).toBe(200);
+		const json = (await res.json()) as {
+			data: {
+				id: string;
+				providers: {
+					providerId: string;
+					inference_locations: string[];
+					regions?: { id: string; inference_location: string }[];
+				}[];
+			}[];
+		};
+		const providers = json.data.flatMap((model) => model.providers);
+		expect(providers.length).toBeGreaterThan(0);
+		expect(providers.some((p) => p.providerId === "openai")).toBe(false);
+		for (const provider of providers) {
+			expect(provider.inference_locations).toEqual(["eu"]);
+			for (const region of provider.regions ?? []) {
+				expect(region.inference_location).toBe("eu");
+			}
+		}
+	});
+
 	test.each([
 		"/v1/videos",
 		"/v1/batches",
