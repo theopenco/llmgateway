@@ -2088,6 +2088,8 @@ chat.openapi(completions, async (c) => {
 		n,
 		user,
 		parallel_tool_calls,
+		stop,
+		seed,
 	} = validationResult.data;
 
 	// Mutable: dev-plan (DevPass) orgs can configure a default service tier in
@@ -8244,6 +8246,8 @@ chat.openapi(completions, async (c) => {
 			image_config,
 			sensitive_word_check,
 			plugins: plugins?.length ? plugins : undefined,
+			stop,
+			seed,
 		};
 
 		if (stream) {
@@ -9289,6 +9293,8 @@ chat.openapi(completions, async (c) => {
 			parallel_tool_calls,
 			usedWebSearchFormat(),
 			providerKey?.forwardCacheControl,
+			stop,
+			seed,
 		);
 	} catch (e) {
 		// Surface typed pre-upstream input errors in the activity feed as a
@@ -9496,6 +9502,8 @@ chat.openapi(completions, async (c) => {
 				clientRequestedServiceTier: clientRequestedServiceTier(),
 				verbosity,
 				parallel_tool_calls,
+				stop,
+				seed,
 			},
 		);
 		if (replay.stripped) {

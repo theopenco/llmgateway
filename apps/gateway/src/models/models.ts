@@ -1167,12 +1167,13 @@ function getSupportedParametersFromModel(model: ModelDefinition): string[] {
 	const isAnthropicModel = model.family === "anthropic";
 
 	// Default common parameters that most models support
-	// Note: frequency_penalty and presence_penalty are NOT supported by Anthropic's Messages API
+	// Note: frequency_penalty, presence_penalty and seed are NOT supported by Anthropic's Messages API
 	const defaultCommonParams = isAnthropicModel
 		? [
 				"temperature",
 				"max_tokens",
 				"top_p",
+				"stop",
 				"response_format",
 				"tools",
 				"tool_choice",
@@ -1183,13 +1184,22 @@ function getSupportedParametersFromModel(model: ModelDefinition): string[] {
 				"top_p",
 				"frequency_penalty",
 				"presence_penalty",
+				"stop",
+				"seed",
 				"response_format",
 				"tools",
 				"tool_choice",
 			];
 
+	// The Responses API has no stop/seed, so mappings routed there drop them.
+	const routesToResponsesApi = model.providers.some(
+		(p) => p?.supportsResponsesApi === true,
+	);
+
 	// If no provider has explicit supported parameters, return defaults
-	const params = [...defaultCommonParams];
+	const params = defaultCommonParams.filter(
+		(param) => !routesToResponsesApi || (param !== "stop" && param !== "seed"),
+	);
 	if (model.providers.some((p) => p?.reasoning)) {
 		params.push("reasoning");
 	}
