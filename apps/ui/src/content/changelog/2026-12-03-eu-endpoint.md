@@ -42,7 +42,7 @@ Every response carries `x-llmgateway-data-region: eu`.
 
 - **No content is logged.** Data retention is always metadata only on the EU endpoint, even if your organization enabled **Retain All Data**.
 - **No fallback outside the EU.** A model without an EU deployment is rejected with `400` and `code: "model_not_available_in_region"` instead of being routed elsewhere.
-- **Bring your own key** works with EU-region keys. Realtime, video generation, batches and files are not available on the EU endpoint.
+- **Bring your own key** works with EU-region keys. Realtime, video generation, batches, files, the Search API and gateway-run web search are not available on the EU endpoint.
 
 Find the models with an EU deployment on the [models page](https://llmgateway.io/models?region=eu).
 

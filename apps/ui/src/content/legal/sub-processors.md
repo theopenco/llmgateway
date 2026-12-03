@@ -75,7 +75,7 @@ When a request asks for web search and the model serving it has no native web se
 | **Perplexity AI, Inc.** | Web search (default engine) | Search query from the request's latest user message | No                  | Not zero; varies by API and model          | United States               |
 | **Exa Labs Inc.**       | Web search (opt-in engine)  | Search query from the request's latest user message | Yes                 | Not specified; zero only on Exa Enterprise | United States               |
 
-Neither engine receives a request unless it includes a web search tool. Compliance policies apply to these engines like they do to AI providers; see [Compliance](https://docs.llmgateway.io/features/compliance#web-search-engines).
+Neither engine receives a request unless it includes a web search tool, and neither is used for requests sent to the EU endpoint (`eu.llmgateway.io`). Compliance policies apply to these engines like they do to AI providers; see [Compliance](https://docs.llmgateway.io/features/compliance#web-search-engines).
 
 ---
 

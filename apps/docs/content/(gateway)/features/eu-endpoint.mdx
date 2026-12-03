@@ -120,15 +120,18 @@ The EU endpoint never falls back to a deployment outside the EU — not on retri
 
 Send the request to `api.llmgateway.io` instead if EU residency is not required for it.
 
-## Unsupported endpoints
+## Unsupported features
 
-These endpoints store content or job state outside the EU and are not available on `eu.llmgateway.io`. They return HTTP `404` with `code: "endpoint_not_available_in_region"`:
+These endpoints store content or job state outside the EU, or send content to services outside the EU, and are not available on `eu.llmgateway.io`. They return HTTP `404` with `code: "endpoint_not_available_in_region"`:
 
 | Endpoint                                        | Docs                                           |
 | ----------------------------------------------- | ---------------------------------------------- |
 | Realtime (`/v1/realtime`)                       | [Realtime](/features/realtime)                 |
 | Videos (`/v1/videos`)                           | [Video Generation](/features/video-generation) |
 | Batches (`/v1/batches`) and files (`/v1/files`) | [Batch API](/features/batch)                   |
+| Search (`/v1/search`)                           | [Search API](/features/search)                 |
+
+[Gateway-run web search](/features/web-search#gateway-run-search) is not available either: it sends search queries to an external search engine. A request with a web search tool that the serving deployment cannot run natively is rejected with `code: "endpoint_not_available_in_region"` instead of being searched by the gateway.
 
 ## Bring your own key
 
@@ -136,8 +139,7 @@ In API keys and hybrid mode, the EU endpoint uses a provider key only when it st
 
 - **AWS Bedrock:** the key must specify an EU region, and an inference profile prefix override, if set, must be an EU one.
 - **Google Vertex AI:** the key must be configured for an EU region.
-- **Azure:** the resource must serve the model from deployments in an EU region.
-- **[Custom providers](/features/custom-providers)** are not available on the EU endpoint.
+- Providers without a verified EU-only deployment, including [custom providers](/features/custom-providers), are not available on the EU endpoint.
 
 A request that cannot be served by an EU deployment fails with `model_not_available_in_region` as above.
 
