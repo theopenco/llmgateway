@@ -109,10 +109,13 @@ export default async function MorphPartnerPage() {
 		(stats?.models ?? []).map((m) => [m.modelId, m.totalTokens]),
 	);
 	const boardModels = rankPartnerModels(liveModels, tokensByModelId);
-	// The example names a model Morph serves right now, so a pinned request
-	// with X-No-Fallback always has a route.
+	// The example names a chat model Morph serves right now, so a pinned
+	// request with X-No-Fallback always has a route on /v1/chat/completions.
+	const chatModelIds = new Set(
+		apiModels.filter((m) => m.output?.includes("text")).map((m) => m.id),
+	);
 	const requestExample = buildRequestExample(
-		boardModels[0]?.id ?? "<model-id>",
+		boardModels.find((m) => chatModelIds.has(m.id))?.id ?? "<model-id>",
 	);
 	const trustChips = getPolicyChips(morph);
 	const website = morph?.airsideProfile?.website ?? MORPH_WEBSITE;
