@@ -865,6 +865,37 @@ describe("convertChatResponseToResponses", () => {
 		);
 	});
 
+	it("converts multi-megabyte generated images", () => {
+		const base64 = "iVBORw0KGgo".repeat(1_000_000);
+		const result = convertChatResponseToResponses(
+			{
+				choices: [
+					{
+						message: {
+							role: "assistant",
+							content: "Image generated",
+							images: [
+								{
+									type: "image_url",
+									image_url: { url: `data:image/png;base64,${base64}` },
+								},
+								{ type: "image_url", image_url: { url: "https://x/y.png" } },
+							],
+						},
+						finish_reason: "stop",
+					},
+				],
+			},
+			"qwen-image-3.0",
+		);
+
+		const images = result.output.filter(
+			(item) => item.type === "image_generation_call",
+		);
+		expect(images).toHaveLength(1);
+		expect(images[0]).toMatchObject({ result: base64 });
+	});
+
 	it("echoes the served service tier from the chat response", () => {
 		const chatResponse = {
 			choices: [
