@@ -13,6 +13,7 @@ import {
 	reportTrackedKeySuccess,
 } from "@/lib/api-key-health.js";
 import {
+	assertApiKeyNotExpired,
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
@@ -78,7 +79,7 @@ import {
 	enterpriseOnlyModelMessage,
 	getLicensedOrganizationEnvVariant,
 	getLicensedOrganizationPlan,
-	hasOrganizationEnterpriseAccess,
+	hasOrganizationEnterpriseFeature,
 } from "@/lib/enterprise.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
@@ -95,6 +96,7 @@ import {
 	throwIamException,
 	validateRequestModelAccess,
 } from "@/lib/iam.js";
+import { captureInProcessJson } from "@/lib/in-process-json.js";
 import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
@@ -374,7 +376,10 @@ import {
 	webSearchAnnotations,
 	webSearchLogFields,
 } from "./tools/internal-web-search.js";
-import { isModelTrulyFree } from "./tools/is-model-truly-free.js";
+import {
+	isModelTrulyFree,
+	isZeroCostModel,
+} from "./tools/is-model-truly-free.js";
 import { mapFinishReasonToOpenai } from "./tools/map-finish-reason-to-openai.js";
 import {
 	getAudioFormatsFromMessages,
@@ -383,12 +388,13 @@ import {
 import { messagesContainDocuments } from "./tools/messages-contain-documents.js";
 import { messagesContainImages } from "./tools/messages-contain-images.js";
 import { messagesEndWithAssistant } from "./tools/messages-end-with-assistant.js";
-import { mightBeCompleteJson } from "./tools/might-be-complete-json.js";
+import { nextSseDataEvent } from "./tools/next-sse-data-event.js";
 import { normalizeClientErrorBody } from "./tools/normalize-client-error.js";
 import {
 	isUpstreamTermination,
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
+import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
 import { convertAwsEventStreamToSSE } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
@@ -1382,9 +1388,6 @@ function countActiveCatalogueProviders(modelId: string): number {
 // auto-routing paths so both log the exclusion identically.
 const CODING_PLAN_CACHED_INPUT_FILTER_REASON =
 	"no cached input pricing (coding plan)";
-
-// Pre-compiled regex pattern to avoid recompilation per request
-const SSE_FIELD_PATTERN = /^[a-zA-Z_-]+:\s*/;
 
 /**
  * Minimum `max_tokens` for auto routing to raise a request's default reasoning
@@ -2801,12 +2804,24 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	// User-level limits take priority: enforce the per-member budget (set on the
-	// Teams page; fails open on read errors) before the per-key usage limits, so a
-	// member who is over budget is denied even if the key itself is within limits.
 	await assertMemberProjectAccess(apiKey, project.organizationId);
-	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
-	assertApiKeyWithinUsageLimits(apiKey);
+	// A request that may be served at zero cost (a custom provider, or a catalog
+	// model priced at zero everywhere) defers the per-member budget and per-key
+	// usage limits until routing has picked the mapping. Every other request is
+	// refused here, before routing spends classifier or moderation calls on it:
+	// that includes dynamic routes (billable classifiers) and web search (a
+	// gateway search is billed on top of the route). User-level limits take
+	// priority over the key's own.
+	const spendLimitsDeferred =
+		!webSearchTool &&
+		!parseResult.dynamicRouteName &&
+		(requestedProvider === "custom" || isZeroCostModel(modelInfo));
+	if (spendLimitsDeferred) {
+		assertApiKeyNotExpired(apiKey);
+	} else {
+		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
+		assertApiKeyWithinUsageLimits(apiKey);
+	}
 
 	// End-user sessions always bill via wallet credits through llmgateway's own
 	// provider keys — never the developer's BYO keys.
@@ -3247,8 +3262,7 @@ chat.openapi(completions, async (c) => {
 
 	let routingCfg = await getResolvedRoutingConfig(
 		project.id,
-		organization.id,
-		organization.plan,
+		organization,
 		organization.kind,
 		isRecognizedCodingAgent(source),
 	);
@@ -3513,7 +3527,7 @@ chat.openapi(completions, async (c) => {
 
 	// Run guardrails check for enterprise organizations
 	let guardrailResult: Awaited<ReturnType<typeof checkGuardrails>> | undefined;
-	if (hasOrganizationEnterpriseAccess(organization.id, organization.plan)) {
+	if (hasOrganizationEnterpriseFeature(organization, "guardrails")) {
 		guardrailResult = await checkGuardrails({
 			organizationId: project.organizationId,
 			projectId: project.id,
@@ -3687,13 +3701,7 @@ chat.openapi(completions, async (c) => {
 	const isStarterChatPlan = Boolean(
 		organization?.kind === "chat" && organization.chatPlan === "starter",
 	);
-	if (
-		!canUseModel(
-			modelInfo as ModelDefinition,
-			organization.id,
-			organization.plan,
-		)
-	) {
+	if (!canUseModel(modelInfo as ModelDefinition, organization)) {
 		const message = enterpriseOnlyModelMessage(modelInfo.id);
 		await logGatewayRejection({
 			message,
@@ -3832,10 +3840,10 @@ chat.openapi(completions, async (c) => {
 		| undefined;
 	if (parseResult.dynamicRouteName) {
 		const dynamicRouteName = parseResult.dynamicRouteName;
-		if (!hasOrganizationEnterpriseAccess(organization.id, organization.plan)) {
+		if (!hasOrganizationEnterpriseFeature(organization, "advanced_routing")) {
 			throw new HTTPException(403, {
 				message:
-					"Dynamic routes are only available on the enterprise plan. Contact us at contact@llmgateway.io to upgrade.",
+					"Dynamic routes require an enterprise plan that includes advanced routing. Contact us at contact@llmgateway.io to upgrade.",
 			});
 		}
 		const publishedRoute = await getPublishedDynamicRoute(
@@ -3994,7 +4002,7 @@ chat.openapi(completions, async (c) => {
 	const routingCustomModelsByName = new Map<string, CustomModel[]>();
 	if (
 		requestedProvider === undefined &&
-		organization.plan === "enterprise" &&
+		hasOrganizationEnterpriseFeature(organization, "custom_providers") &&
 		project.mode !== "credits" &&
 		!isDevPlan
 	) {
@@ -4772,13 +4780,7 @@ chat.openapi(completions, async (c) => {
 				continue;
 			}
 
-			if (
-				!canUseModel(
-					modelDef as ModelDefinition,
-					organization.id,
-					organization.plan,
-				)
-			) {
+			if (!canUseModel(modelDef as ModelDefinition, organization)) {
 				continue;
 			}
 
@@ -7044,6 +7046,20 @@ chat.openapi(completions, async (c) => {
 			applyAirsidePricingMapping(airsideMapping);
 		}
 	}
+
+	// Deferred spend limits (see `spendLimitsDeferred`): a route that can never
+	// cost money never adds to the key's usage or the member's spend, so the
+	// limits must not reject it. Only now is the served mapping known.
+	if (spendLimitsDeferred) {
+		const zeroCostRoute =
+			finalModelInfo !== undefined &&
+			isZeroCostModel(finalModelInfo, getUsedProviderMapping());
+		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId, {
+			free: zeroCostRoute,
+		});
+		assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute });
+	}
+
 	// Set when the mapping declares how its endpoint takes web search. Such a
 	// search is billed only on evidence in the response, never inferred.
 	const usedWebSearchFormat = () => getUsedProviderMapping()?.webSearchFormat;
@@ -9861,7 +9877,9 @@ chat.openapi(completions, async (c) => {
 									delta: {
 										role: "assistant",
 										content: "",
-										annotations: webSearchAnnotations(internalWebSearch.search),
+										annotations: toOpenAiAnnotations(
+											webSearchAnnotations(internalWebSearch.search),
+										),
 									},
 									finish_reason: null,
 								},
@@ -11653,6 +11671,8 @@ chat.openapi(completions, async (c) => {
 				// abort is emitted after the current chunk's valid events so the
 				// client never receives data after [DONE].
 				let malformedEventStreamFrame = false;
+				// Read once per stream rather than once per event.
+				const warnOnSseFieldInData = process.env.NODE_ENV !== "production";
 
 				// Response healing for streaming mode
 				const streamingResponseHealingEnabled = plugins?.some(
@@ -11836,185 +11856,18 @@ chat.openapi(completions, async (c) => {
 						// Look for complete SSE events, handling events at buffer start
 						let searchStart = 0;
 						while (searchStart < bufferCopy.length) {
-							// Find "data: " - could be at start of buffer or after newline
-							let dataIndex = -1;
-
-							if (searchStart === 0 && bufferCopy.startsWith("data: ")) {
-								// Event at buffer start
-								dataIndex = 0;
-							} else {
-								// Look for "\ndata: " pattern
-								const newlineDataIndex = bufferCopy.indexOf(
-									"\ndata: ",
-									searchStart,
-								);
-								if (newlineDataIndex !== -1) {
-									dataIndex = newlineDataIndex + 1; // Skip the newline
-								}
-							}
-
-							if (dataIndex === -1) {
+							const sseEvent = nextSseDataEvent(bufferCopy, searchStart);
+							if (!sseEvent) {
 								break;
 							}
-
-							// Find the end of this SSE event
-							// Look for next event or proper event termination
-							let eventEnd = -1;
-
-							// First, look for the next "data: " event (after a newline)
-							const nextEventIndex = bufferCopy.indexOf(
-								"\ndata: ",
-								dataIndex + 6,
-							);
-							if (nextEventIndex !== -1) {
-								// Found next data event, but we still need to check if there are SSE fields in between
-								// For Anthropic, we might have: data: {...}\n\nevent: something\n\ndata: {...}
-								const betweenEvents = bufferCopy.slice(
-									dataIndex + 6,
-									nextEventIndex,
-								);
-								const firstNewline = betweenEvents.indexOf("\n");
-
-								if (firstNewline !== -1) {
-									// Check if JSON up to first newline is valid
-									const jsonCandidate = betweenEvents
-										.slice(0, firstNewline)
-										.trim();
-									// Quick heuristic check before expensive JSON.parse
-									let isValidJson = false;
-									if (mightBeCompleteJson(jsonCandidate)) {
-										try {
-											JSON.parse(jsonCandidate);
-											isValidJson = true;
-										} catch {
-											// JSON is not complete
-										}
-									}
-									if (isValidJson) {
-										// JSON is valid - end at first newline to exclude SSE fields
-										eventEnd = dataIndex + 6 + firstNewline;
-									} else {
-										// JSON is not complete, use the full segment to next data event
-										eventEnd = nextEventIndex;
-									}
-								} else {
-									// No newline found, use full segment
-									eventEnd = nextEventIndex;
-								}
-							} else {
-								// No next event found - check for proper event termination
-								// SSE events should end with at least one newline
-								const eventStartPos = dataIndex + 6; // Start of event data
-
-								// For Anthropic SSE format, we need to be more careful about event boundaries
-								// Try to find the end of the JSON data by looking for the closing brace
-								const newlinePos = bufferCopy.indexOf("\n", eventStartPos);
-								if (newlinePos !== -1) {
-									// We found a newline - check if the JSON before it is valid
-									const jsonCandidate = bufferCopy
-										.slice(eventStartPos, newlinePos)
-										.trim();
-									// Quick heuristic check before expensive JSON.parse
-									let isValidJson = false;
-									if (mightBeCompleteJson(jsonCandidate)) {
-										try {
-											JSON.parse(jsonCandidate);
-											isValidJson = true;
-										} catch {
-											// JSON is not complete
-										}
-									}
-									if (isValidJson) {
-										// JSON is valid - this newline marks the end of our data
-										eventEnd = newlinePos;
-									} else {
-										// JSON is not valid, check if there's more content after the newline
-										if (newlinePos + 1 >= bufferCopy.length) {
-											// Newline is at the end of buffer - event is incomplete
-											break;
-										} else {
-											// There's content after the newline
-											// Check if it's another SSE field (like event:, id:, retry:, etc.) or if the event continues
-											const restOfBuffer = bufferCopy.slice(newlinePos + 1);
-
-											// Check for SSE field patterns (event:, id:, retry:, etc.)
-											// Skip leading newlines efficiently without creating new strings
-											let trimStart = 0;
-											while (
-												trimStart < restOfBuffer.length &&
-												restOfBuffer[trimStart] === "\n"
-											) {
-												trimStart++;
-											}
-
-											if (
-												restOfBuffer.startsWith("\n") || // Empty line - end of event
-												restOfBuffer.startsWith("data: ") // Next data field
-											) {
-												// This is the end of our data event
-												eventEnd = newlinePos;
-											} else if (trimStart > 0) {
-												// Had leading newlines - check for SSE fields after them
-												const afterNewlines = restOfBuffer.substring(trimStart);
-												if (
-													afterNewlines.startsWith("event:") ||
-													afterNewlines.startsWith("id:") ||
-													afterNewlines.startsWith("retry:") ||
-													SSE_FIELD_PATTERN.test(afterNewlines)
-												) {
-													eventEnd = newlinePos;
-												} else {
-													// Content continues on next line - use full buffer
-													eventEnd = bufferCopy.length;
-												}
-											} else {
-												// No leading newlines - check SSE field directly
-												if (SSE_FIELD_PATTERN.test(restOfBuffer)) {
-													eventEnd = newlinePos;
-												} else {
-													// Content continues on next line - use full buffer
-													eventEnd = bufferCopy.length;
-												}
-											}
-										}
-									}
-								} else {
-									// No newline found after event data - event is incomplete
-									// Try to detect if we have a complete JSON object
-									const eventDataCandidate = bufferCopy.slice(eventStartPos);
-									if (eventDataCandidate.length > 0) {
-										// Quick heuristic check before expensive JSON.parse
-										const trimmedCandidate = eventDataCandidate.trim();
-										if (mightBeCompleteJson(trimmedCandidate)) {
-											try {
-												JSON.parse(trimmedCandidate);
-												// If we can parse it, it's complete
-												eventEnd = bufferCopy.length;
-											} catch {
-												// JSON parsing failed - event is incomplete
-												break;
-											}
-										} else {
-											// Heuristic says incomplete - don't bother parsing
-											break;
-										}
-									} else {
-										// No event data yet
-										break;
-									}
-								}
-							}
-
-							const eventData = bufferCopy
-								.slice(dataIndex + 6, eventEnd)
-								.trim();
+							const { dataIndex, eventEnd, data: eventData } = sseEvent;
 
 							// Debug logging for troublesome events
 							// Only scan for SSE field contamination on small events to avoid
 							// O(n) scans on multi-MB payloads (e.g. base64 image data).
 							// Large events (>64KB) are almost always valid image/binary data.
 							if (
-								process.env.NODE_ENV !== "production" &&
+								warnOnSseFieldInData &&
 								eventData.length < 65536 &&
 								(eventData.includes("event:") || eventData.includes("id:"))
 							) {
@@ -12277,7 +12130,11 @@ chat.openapi(completions, async (c) => {
 								// Try to parse JSON data - it might span multiple lines
 								let data;
 								try {
-									data = JSON.parse(eventData);
+									// The framer already parsed most events while finding
+									// their boundary; reuse that instead of parsing twice.
+									data = sseEvent.hasParsed
+										? sseEvent.parsed
+										: JSON.parse(eventData);
 								} catch (e) {
 									// If JSON parsing fails, this might be an incomplete event
 									// Since we already validated JSON completeness above, this is likely a format issue
@@ -12780,10 +12637,18 @@ chat.openapi(completions, async (c) => {
 											transformedData.created ?? lastChunkCreated;
 									}
 
-									// Create a copy without content in delta for streaming
-									const chunkWithoutContent = JSON.parse(
-										JSON.stringify(transformedData),
-									);
+									// Copy for streaming without content. Only choices[0].delta
+									// is modified below, so copy that path, not the whole chunk.
+									const firstChoice = transformedData.choices?.[0];
+									const chunkWithoutContent = firstChoice?.delta
+										? {
+												...transformedData,
+												choices: [
+													{ ...firstChoice, delta: { ...firstChoice.delta } },
+													...transformedData.choices.slice(1),
+												],
+											}
+										: transformedData;
 									if (chunkWithoutContent.choices?.[0]?.delta?.content) {
 										delete chunkWithoutContent.choices[0].delta.content;
 									}
@@ -15746,6 +15611,10 @@ chat.openapi(completions, async (c) => {
 	}
 
 	let json: any;
+	// Upstream body length, used as the log's response size when the provider
+	// sends no Content-Length; re-serializing a multi-MB image response just to
+	// measure it dominated image request CPU.
+	let upstreamBodyLength = 0;
 	// Keep the client-abort listener attached across the body read. The
 	// per-attempt listener was removed when the fetch settled, so without this a
 	// client disconnect during res.json()/res.text() would neither abort the
@@ -15760,6 +15629,7 @@ chat.openapi(completions, async (c) => {
 			// Stream-only model: upstream returned SSE but client expects JSON.
 			// Read the full stream and assemble a non-streaming response.
 			const text = await readBodyWithClientAbort(res.text());
+			upstreamBodyLength = text.length;
 			const lines = text.split("\n");
 			let content = "";
 			const toolCalls: any[] = [];
@@ -15992,10 +15862,16 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 			json = collapsed.json;
+			upstreamBodyLength = collapsed.size;
 		} else if (isImageGeneration && usedProvider === "tencent") {
-			json = readTencentImageBody(await readBodyWithClientAbort(res.text()));
+			const text = await readBodyWithClientAbort(res.text());
+			upstreamBodyLength = text.length;
+			json = readTencentImageBody(text);
 		} else {
-			json = await readBodyWithClientAbort(res.json());
+			// res.text() + JSON.parse is what res.json() does, plus the length.
+			const text = await readBodyWithClientAbort(res.text());
+			upstreamBodyLength = text.length;
+			json = JSON.parse(text);
 		}
 		if (json === null || typeof json !== "object" || Array.isArray(json)) {
 			throw new TypeError("Provider response body must be a JSON object");
@@ -16733,18 +16609,9 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	// Calculate response size if Content-Length was not available
-	// For large responses, use content length estimation to avoid CPU spikes from stringify
+	// Without Content-Length, fall back to the body length read above.
 	if (!responseSize) {
-		const contentLength = content?.length ?? 0;
-		// If content is very large (likely contains base64 images), use estimation
-		// Otherwise stringify is acceptable for smaller responses
-		if (contentLength > 1_000_000) {
-			// Estimate: content + JSON overhead
-			responseSize = contentLength + 500;
-		} else {
-			responseSize = JSON.stringify(json).length;
-		}
+		responseSize = upstreamBodyLength;
 	}
 
 	// For image generation, store the base64 data URLs in content
@@ -16914,5 +16781,7 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	return c.json(transformedResponse);
+	return (
+		captureInProcessJson(c, transformedResponse) ?? c.json(transformedResponse)
+	);
 });

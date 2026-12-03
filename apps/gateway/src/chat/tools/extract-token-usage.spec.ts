@@ -861,6 +861,29 @@ describe("extractTokenUsage", () => {
 			expect(result.reasoningTokens).toBe(25);
 			expect(result.totalTokens).toBe(190);
 		});
+
+		it("does not double-count thoughts already included in candidates when tool use is present", () => {
+			// candidatesTokenCount already includes thoughtsTokenCount, and
+			// totalTokenCount also includes toolUsePromptTokenCount:
+			// 100 + 150 + 25 = 275. Thinking must not be added a second time.
+			const result = extractTokenUsage(
+				{
+					usageMetadata: {
+						promptTokenCount: 100,
+						candidatesTokenCount: 150,
+						thoughtsTokenCount: 50,
+						toolUsePromptTokenCount: 25,
+						totalTokenCount: 275,
+					},
+				},
+				"google-ai-studio",
+			);
+
+			expect(result.promptTokens).toBe(100);
+			expect(result.reasoningTokens).toBe(50);
+			expect(result.completionTokens).toBe(150);
+			expect(result.totalTokens).toBe(275);
+		});
 	});
 });
 
@@ -880,6 +903,18 @@ describe("adjustGoogleCandidateTokens", () => {
 
 	it("returns candidates unchanged when thoughtsTokenCount is null", () => {
 		const result = adjustGoogleCandidateTokens(100, null, 100, 200);
+		expect(result).toBe(100);
+	});
+
+	it("subtracts thoughts when candidates include them and the total has tool-use tokens", () => {
+		// 100 + 150 + 25 == 275: thoughts are inside candidatesTokenCount
+		const result = adjustGoogleCandidateTokens(150, 50, 100, 275, 25);
+		expect(result).toBe(100);
+	});
+
+	it("leaves candidates unchanged when thoughts are separate and the total has tool-use tokens", () => {
+		// 100 + 100 + 50 + 25 == 275: thoughts are not inside candidatesTokenCount
+		const result = adjustGoogleCandidateTokens(100, 50, 100, 275, 25);
 		expect(result).toBe(100);
 	});
 });

@@ -1167,6 +1167,32 @@ describe("transformStreamingToOpenai", () => {
 		expect(error).not.toHaveBeenCalled();
 	});
 
+	it("does not double-count Gemini thoughts already included in candidates when tool use is present", () => {
+		const result = transformStreamingToOpenai(
+			"google-ai-studio",
+			"gemini-2.5-flash",
+			{
+				usageMetadata: {
+					promptTokenCount: 100,
+					candidatesTokenCount: 150,
+					thoughtsTokenCount: 50,
+					toolUsePromptTokenCount: 25,
+					totalTokenCount: 275,
+				},
+				modelVersion: "gemini-2.5-flash",
+				responseId: "resp_thoughts_tool",
+			},
+			[],
+		);
+
+		expect(result?.usage).toMatchObject({
+			prompt_tokens: 100,
+			completion_tokens: 150,
+			total_tokens: 275,
+			reasoning_tokens: 50,
+		});
+	});
+
 	it("logs error for Google chunk with no candidates and no usage", () => {
 		warn.mockClear();
 		error.mockClear();
@@ -1281,6 +1307,8 @@ describe("perplexity agent api streaming", () => {
 				url_citation: {
 					url: "https://www.nasa.gov/artemis",
 					title: "Artemis News",
+					start_index: 0,
+					end_index: 0,
 					date: "2026-09-16",
 					last_updated: "2026-09-17",
 				},
@@ -1361,7 +1389,15 @@ describe("web search sources", () => {
 		);
 
 		expect(result.choices[0].delta.annotations).toEqual([
-			{ type: "url_citation", url_citation: { url: "https://example.com/a" } },
+			{
+				type: "url_citation",
+				url_citation: {
+					url: "https://example.com/a",
+					title: "https://example.com/a",
+					start_index: 0,
+					end_index: 0,
+				},
+			},
 		]);
 	});
 
@@ -1384,7 +1420,12 @@ describe("web search sources", () => {
 		expect(result.choices[0].delta.annotations).toEqual([
 			{
 				type: "url_citation",
-				url_citation: { url: "https://example.com/a", title: "A" },
+				url_citation: {
+					url: "https://example.com/a",
+					title: "A",
+					start_index: 0,
+					end_index: 0,
+				},
 			},
 		]);
 	});

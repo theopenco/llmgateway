@@ -1,5 +1,7 @@
 import { describe, expect, test } from "vitest";
 
+import { models as catalogueModels } from "@llmgateway/models";
+
 import {
 	estimateVideoCostUsd,
 	estimateVideoSelectionCostUsd,
@@ -27,6 +29,7 @@ import type {
 	VideoModelResultSnapshot,
 	VideoSize,
 } from "./video-generation-config.js";
+import type { ModelDefinition, ProviderModelMapping } from "@llmgateway/models";
 
 const mapping: VideoCatalogMapping = {
 	modelId: "veo-3.1-generate-preview",
@@ -610,5 +613,31 @@ describe("Seedance reference video estimates", () => {
 				0,
 			),
 		).toBe(1.1556);
+	});
+});
+
+describe("frame input helpers match the catalogue", () => {
+	const now = new Date();
+	const mappings = (catalogueModels as readonly ModelDefinition[]).flatMap(
+		(model) =>
+			(model.providers as ProviderModelMapping[])
+				.filter(
+					(p) =>
+						p.videoGenerations === true &&
+						(!p.deactivatedAt || p.deactivatedAt > now),
+				)
+				.map((mapping) => ({
+					key: `${mapping.providerId}/${model.id}`,
+					mapping,
+				})),
+	);
+
+	test.each(mappings)("$key", ({ key, mapping }) => {
+		expect(supportsVideoFrameInput(key)).toBe(
+			mapping.supportsVideoStartFrame === true,
+		);
+		expect(supportsVideoEndFrameInput(key)).toBe(
+			mapping.supportsVideoEndFrame === true,
+		);
 	});
 });

@@ -185,7 +185,8 @@ export function getModelImageConfig(model: string) {
 		? "auto"
 		: undefined;
 
-	const maxInputImages = getMaxInputImages(lower);
+	const maxInputImages =
+		catalogueMaxInputImages(model) ?? getMaxInputImages(lower);
 
 	const supportsSvgOutput = modelSupportsSvgOutput(model);
 
@@ -216,14 +217,13 @@ export function getModelImageConfig(model: string) {
 	};
 }
 
-// Mirrors the gateway's check: a bare model id needs SVG output on every active
-// mapping, a "provider/model" id only on that provider's mapping.
-function modelSupportsSvgOutput(model: string): boolean {
+// Active mappings a "model" or "provider/model" id can route to.
+function activeImageMappings(model: string): ProviderModelMapping[] {
 	const slash = model.indexOf("/");
 	const providerId = slash > 0 ? model.slice(0, slash) : undefined;
 	const modelId = slash > 0 ? model.slice(slash + 1) : model;
 	const now = new Date();
-	const mappings = (
+	return (
 		(models.find((m) => m.id === modelId)?.providers ??
 			[]) as ProviderModelMapping[]
 	).filter(
@@ -231,7 +231,21 @@ function modelSupportsSvgOutput(model: string): boolean {
 			(!providerId || p.providerId === providerId) &&
 			(!p.deactivatedAt || p.deactivatedAt > now),
 	);
+}
+
+// Mirrors the gateway's check: a bare model id needs SVG output on every active
+// mapping, a "provider/model" id only on that provider's mapping.
+function modelSupportsSvgOutput(model: string): boolean {
+	const mappings = activeImageMappings(model);
 	return mappings.length > 0 && mappings.every((p) => p.svgOutput === true);
+}
+
+// The catalogue's limit, lowest across the mappings a request can route to.
+function catalogueMaxInputImages(model: string): number | undefined {
+	const limits = activeImageMappings(model)
+		.map((p) => p.maxInputImages)
+		.filter((limit): limit is number => limit !== undefined);
+	return limits.length > 0 ? Math.min(...limits) : undefined;
 }
 
 function getMaxInputImages(lowerModel: string): number {

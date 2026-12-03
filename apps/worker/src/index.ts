@@ -7,6 +7,7 @@ import {
 	startMetricsServer,
 } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
+import { installPostQuantumOnlyDispatcher } from "@llmgateway/shared/post-quantum-tls";
 
 import { startWorker, stopWorker } from "./worker.js";
 
@@ -80,6 +81,10 @@ if (isDirectExecution()) {
 	registerDbPoolMetrics(getPoolStats);
 	if (process.env.METRICS_PORT) {
 		startMetricsServer(Number(process.env.METRICS_PORT));
+	}
+
+	if (installPostQuantumOnlyDispatcher()) {
+		logger.info("Outgoing TLS restricted to post-quantum key exchanges");
 	}
 
 	logger.info("Starting worker application...");

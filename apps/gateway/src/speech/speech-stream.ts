@@ -119,14 +119,18 @@ class SpeechEventParser {
 		const audio: Uint8Array[] = [];
 		for (;;) {
 			const end = this.pending.indexOf("\n\n");
-			if (end < 0) {
+			// An upstream may close without the blank line after its last event.
+			const unterminated = end < 0 && final && this.pending.trim() !== "";
+			if (end < 0 && !unterminated) {
 				break;
 			}
-			const frame = this.pending.slice(0, end);
+			const frame = unterminated
+				? this.pending.replace(/\n$/, "")
+				: this.pending.slice(0, end);
 			if (Buffer.byteLength(frame) > 1024 * 1024) {
 				throw new SpeechStreamError("Speech event exceeded size limit");
 			}
-			this.pending = this.pending.slice(end + 2);
+			this.pending = unterminated ? "" : this.pending.slice(end + 2);
 			const payload = frame
 				.split("\n")
 				.filter((line) => line.startsWith("data:"))
@@ -140,6 +144,10 @@ class SpeechEventParser {
 			try {
 				event = JSON.parse(payload) as SpeechEvent;
 			} catch {
+				if (unterminated) {
+					// Cut off mid-event: reported as a stream that never completed.
+					break;
+				}
 				throw new SpeechStreamError("Invalid speech event JSON");
 			}
 			if (!event || typeof event !== "object") {
@@ -208,6 +216,12 @@ export async function prepareSpeechStream(options: {
 	signal: AbortSignal;
 	clientSignal: AbortSignal;
 	abort: () => void;
+	/**
+	 * Drops the client connection. A failure after output started then resets
+	 * the response without erroring the body, which @hono/node-server reports
+	 * through `console.error` although `onSettled` already records it.
+	 */
+	interrupt?: () => void;
 	/** Usage added to the completion event an SSE client receives. */
 	completedUsage?: SpeechCompletedUsage;
 	onSettled: (stats: SpeechStreamStats) => Promise<void>;
@@ -258,9 +272,15 @@ export async function prepareSpeechStream(options: {
 	let stopError: Error | undefined;
 	let streamCanceled = false;
 	function endOutput(controller: ReadableStreamDefaultController<Uint8Array>) {
-		if (stopError) {
+		if (stopError && options.interrupt) {
+			// The dropped connection aborts the client signal: not a cancellation.
+			options.clientSignal.removeEventListener("abort", cancelDownstream);
+			options.interrupt();
+		} else if (stopError) {
 			controller.error(stopError);
-		} else if (!streamCanceled) {
+			return;
+		}
+		if (!streamCanceled) {
 			controller.close();
 		}
 	}

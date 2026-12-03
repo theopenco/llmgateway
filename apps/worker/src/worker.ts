@@ -4261,9 +4261,9 @@ export async function stopWorker(): Promise<boolean> {
 	return true;
 }
 // Retain All Data moved to Enterprise on 2026-10-09 with a 30-day transition
-// window. Non-Enterprise organizations on the hosted platform that still retain
-// payloads are switched to Metadata Only once the window closes. Self-hosted
-// installs are never downgraded.
+// window. Organizations on the hosted platform that still retain payloads
+// without the Enterprise `data_retention` feature are switched to Metadata
+// Only once the window closes. Self-hosted installs are never downgraded.
 const RETENTION_PLAN_GATING_CUTOFF = new Date("2026-11-08T00:00:00Z");
 const RETENTION_PLAN_GATING_LOCK_KEY = "retention_plan_gating";
 
@@ -4287,7 +4287,7 @@ export async function enforceRetentionPlanGating(
 				and(
 					eq(tables.organization.retentionLevel, "retain"),
 					eq(tables.organization.kind, "default"),
-					sql`${tables.organization.plan} <> 'enterprise'`,
+					sql`(${tables.organization.plan} <> 'enterprise' OR NOT coalesce(${tables.organization.enterpriseFeatures}, '{}') @> ARRAY['data_retention'])`,
 				),
 			)
 			.returning({ id: tables.organization.id });

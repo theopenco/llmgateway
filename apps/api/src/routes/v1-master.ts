@@ -90,7 +90,7 @@ import {
 	getApiKeyFingerprint,
 	getApiKeyFingerprints,
 } from "@llmgateway/shared/api-key-hash";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { maskToken } from "@llmgateway/shared/mask-token";
 
 import type { ServerTypes } from "@/vars.js";
@@ -145,14 +145,9 @@ v1Master.use("*", async (c, next) => {
 		});
 	}
 
-	if (
-		!hasOrganizationEnterpriseAccess(
-			row.organization?.id,
-			row.organization?.plan,
-		)
-	) {
+	if (!hasOrganizationEnterpriseFeature(row.organization, "master_keys")) {
 		throw new HTTPException(403, {
-			message: "Master keys require an enterprise plan",
+			message: "Master keys are not included in your enterprise plan",
 		});
 	}
 

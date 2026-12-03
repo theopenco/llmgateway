@@ -23,6 +23,16 @@ export const AIRSIDE_BILLING_MODE_DESCRIPTIONS: Record<
 };
 
 /**
+ * Billing modes the gateway settles by paying the carrier once a month, so
+ * each gets a monthly statement: payout carriers are paid out, postpaid
+ * carriers invoice us and the statement records what to pay.
+ */
+export const AIRSIDE_STATEMENT_BILLING_MODES = [
+	"postpaid",
+	"payout",
+] as const satisfies readonly AirsideBillingMode[];
+
+/**
  * Monthly payout statement lifecycle: the worker refreshes `draft` statements
  * from traffic rollups; `approved` freezes the amounts; `paid` records the
  * manual wire.

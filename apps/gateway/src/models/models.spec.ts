@@ -955,7 +955,11 @@ describe("Models API", () => {
 			const videoModel = json.data.find((model: any) => model.id === modelId);
 
 			expect(videoModel).toBeDefined();
-			expect(videoModel.architecture.input_modalities).toEqual(["text"]);
+			// Both accept a starting frame (image-to-video).
+			expect(videoModel.architecture.input_modalities).toEqual([
+				"text",
+				"image",
+			]);
 			expect(videoModel.architecture.output_modalities).toEqual(["video"]);
 			expect(videoModel.pricing.per_second).toBeDefined();
 			expect(videoModel.per_request_limits).toEqual({
@@ -975,7 +979,46 @@ describe("Models API", () => {
 			]);
 			expect(googleVertexProvider?.supportsVideoAudio).toBe(true);
 			expect(googleVertexProvider?.supportsVideoWithoutAudio).toBe(true);
+			expect(googleVertexProvider?.supports_video_start_frame).toBe(true);
+			expect(googleVertexProvider?.supports_video_end_frame).toBe(true);
+			expect(googleVertexProvider?.max_input_images).toBe(
+				modelId === "veo-3.1-generate-preview" ? 3 : 0,
+			);
 		}
+	});
+
+	test("GET /v1/models exposes per-mapping image constraints", async () => {
+		const res = await app.request("/v1/models");
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		const providerOf = (modelId: string, providerId: string) =>
+			json.data
+				.find((model: any) => model.id === modelId)
+				?.providers.find((p: any) => p.providerId === providerId);
+
+		expect(providerOf("gemini-3-pro-image", "google-ai-studio")).toMatchObject({
+			supported_aspect_ratios: expect.arrayContaining(["16:9", "21:9"]),
+			supported_image_resolutions: ["1K", "2K", "4K"],
+			max_input_images: 14,
+			supports_image_edit: true,
+		});
+		expect(providerOf("gpt-image-2", "openai")).toMatchObject({
+			supported_image_sizes: expect.arrayContaining(["1024x1024"]),
+			supports_custom_image_size: true,
+			supported_image_qualities: ["auto", "low", "medium", "high"],
+			max_images_per_request: 10,
+			supports_transparent_background: true,
+		});
+		expect(providerOf("flux-2-klein-4b", "fal-ai")).toMatchObject({
+			supported_image_sizes: expect.arrayContaining(["1344x768"]),
+			max_input_images: 0,
+			supports_image_edit: false,
+		});
+		expect(providerOf("seedance-2-0", "bytedance")).toMatchObject({
+			supports_video_start_frame: true,
+			supports_video_end_frame: true,
+			max_input_images: 9,
+		});
 	});
 
 	test("GET /v1/models should only expose quartz for supported models", async () => {

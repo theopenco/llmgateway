@@ -667,6 +667,24 @@ export function parseImagePartToDataUrl(part: any): {
 
 You can customize the generated image using the optional `image_config` parameter (for chat completions) or `size`/`quality`/`style` parameters (for the images API). The supported parameters vary by provider.
 
+### Discovering limits from `/v1/models`
+
+Each image provider entry in [`GET /v1/models`](/v1_models) lists what that mapping accepts:
+
+| Field                             | Meaning                                                                                                          |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `supported_image_sizes`           | `WIDTHxHEIGHT` values for `size`. Exhaustive unless `supports_custom_image_size` is `true`, then common presets. |
+| `supports_custom_image_size`      | Other `WIDTHxHEIGHT` sizes are accepted within the provider's own limits.                                        |
+| `supported_aspect_ratios`         | Values for `aspect_ratio`. Omitted when the model ignores `aspect_ratio`; choose a `size` instead.               |
+| `supported_image_resolutions`     | Resolution tiers for `size`, such as `1K`, `2K` or `4K`.                                                         |
+| `supported_image_qualities`       | Values for `quality`. Omitted when the model has no quality control.                                             |
+| `max_input_images`                | Most input images one request accepts on `/v1/images/edits` (0 when the model does not edit).                    |
+| `max_images_per_request`          | Largest `n`. Omitted when the provider sets no fixed limit.                                                      |
+| `supports_image_edit`             | Whether the model accepts input images.                                                                          |
+| `supports_transparent_background` | Whether `background: "transparent"` returns transparency natively.                                               |
+
+`/v1/images/generations` and `/v1/images/edits` check `size`, `aspect_ratio`, `quality`, `n` and the number of input images against these fields before calling a provider, and return a `400` naming the supported values when no provider of the requested model accepts the request. `size: "auto"` and fields a model does not declare are passed through.
+
 ### Google Models
 
 Available Google models:

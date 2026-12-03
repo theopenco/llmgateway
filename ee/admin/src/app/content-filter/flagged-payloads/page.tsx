@@ -2,7 +2,14 @@ import { format } from "date-fns";
 import { ShieldAlert } from "lucide-react";
 import Link from "next/link";
 
+import {
+	FilterNavigationProvider,
+	FilterNavigationResults,
+} from "@/components/filter-navigation";
 import { FlaggedPayloadAccessDenied } from "@/components/flagged-payload-access-denied";
+import { FlaggedPayloadModelFilter } from "@/components/flagged-payload-model-filter";
+import { ProviderSelector } from "@/components/provider-selector";
+import { SegmentedUrlSelector } from "@/components/segmented-url-selector";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,12 +38,26 @@ const PAGE_SIZE = 50;
 type ReportedFilter = "true" | "false" | undefined;
 type GroupFilter = "csam" | "sexual" | "cyber" | undefined;
 
-const GROUP_LABELS = [
-	[undefined, "All categories"],
-	["csam", "Child safety"],
-	["sexual", "Sexual"],
-	["cyber", "Cyber abuse"],
-] as const;
+const REPORTED_OPTIONS = [
+	{ value: "all", label: "All" },
+	{ value: "false", label: "Not reported" },
+	{ value: "true", label: "Reported" },
+];
+
+const GROUP_OPTIONS = [
+	{ value: "all", label: "All categories" },
+	{ value: "csam", label: "Child safety" },
+	{ value: "sexual", label: "Sexual" },
+	{ value: "cyber", label: "Cyber abuse" },
+];
+
+interface Filters {
+	orgId?: string;
+	reported: ReportedFilter;
+	group: GroupFilter;
+	provider?: string;
+	model?: string;
+}
 
 function parseGroup(value: string | undefined): GroupFilter {
 	return value === "csam" || value === "sexual" || value === "cyber"
@@ -53,21 +74,22 @@ function parsePage(value: string | undefined): number {
 	return Number.isInteger(page) && page > 0 ? page : 1;
 }
 
-function pageHref(
-	orgId: string | undefined,
-	reported: ReportedFilter,
-	page: number,
-	group?: GroupFilter,
-): string {
+function pageHref(filters: Filters, page = 1): string {
 	const params = new URLSearchParams();
-	if (orgId) {
-		params.set("orgId", orgId);
+	if (filters.orgId) {
+		params.set("orgId", filters.orgId);
 	}
-	if (reported) {
-		params.set("reported", reported);
+	if (filters.reported) {
+		params.set("reported", filters.reported);
 	}
-	if (group) {
-		params.set("group", group);
+	if (filters.group) {
+		params.set("group", filters.group);
+	}
+	if (filters.provider) {
+		params.set("provider", filters.provider);
+	}
+	if (filters.model) {
+		params.set("model", filters.model);
 	}
 	if (page > 1) {
 		params.set("page", String(page));
@@ -87,18 +109,26 @@ export default async function FlaggedPayloadsPage({
 		orgId?: string;
 		reported?: string;
 		group?: string;
+		provider?: string;
+		model?: string;
 		page?: string;
 	}>;
 }) {
 	const params = await searchParams;
-	const orgId = params?.orgId?.trim() || undefined;
-	const reported = parseReported(params?.reported);
-	const group = parseGroup(params?.group);
+	const filters: Filters = {
+		orgId: params?.orgId?.trim() || undefined,
+		reported: parseReported(params?.reported),
+		group: parseGroup(params?.group),
+		provider: params?.provider?.trim() || undefined,
+		model: params?.model?.trim() || undefined,
+	};
 	const page = parsePage(params?.page);
 	const { data, status } = await getFlaggedPayloads({
-		organizationId: orgId,
-		reported,
-		group,
+		organizationId: filters.orgId,
+		reported: filters.reported,
+		group: filters.group,
+		provider: filters.provider,
+		model: filters.model,
 		limit: PAGE_SIZE,
 		offset: (page - 1) * PAGE_SIZE,
 	});
@@ -110,191 +140,192 @@ export default async function FlaggedPayloadsPage({
 	const lastPage = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
 
 	return (
-		<div className="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-8 md:px-8">
-			<header className="flex flex-wrap items-center justify-between gap-3">
-				<div className="flex items-center gap-3">
-					<div className="flex h-10 w-10 items-center justify-center rounded-lg bg-destructive/10 text-destructive">
-						<ShieldAlert className="h-5 w-5" />
+		<FilterNavigationProvider>
+			<div className="flex w-full flex-col gap-6 px-4 py-8 md:px-8">
+				<header className="flex flex-wrap items-center justify-between gap-3">
+					<div className="flex items-center gap-3">
+						<div className="flex h-10 w-10 items-center justify-center rounded-lg bg-destructive/10 text-destructive">
+							<ShieldAlert className="h-5 w-5" />
+						</div>
+						<div>
+							<h1 className="text-2xl font-semibold tracking-tight">
+								Flagged payloads
+							</h1>
+							<p className="text-sm text-muted-foreground">
+								Requests the content filter flagged in a preserved category,
+								kept encrypted for 90 days, or one year after an NCMEC report.
+								Every access is audit-logged.
+							</p>
+						</div>
 					</div>
-					<div>
-						<h1 className="text-2xl font-semibold tracking-tight">
-							Flagged payloads
-						</h1>
-						<p className="text-sm text-muted-foreground">
-							Requests the content filter flagged in a preserved category, kept
-							encrypted for 90 days, or one year after an NCMEC report. Every
-							access is audit-logged.
-						</p>
-					</div>
-				</div>
-				<Button asChild variant="outline" size="sm">
-					<Link href="/content-filter">Back to content filter</Link>
-				</Button>
-			</header>
+					<Button asChild variant="outline" size="sm">
+						<Link href="/content-filter">Back to content filter</Link>
+					</Button>
+				</header>
 
-			<Card>
-				<CardHeader>
-					<div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+				<Card>
+					<CardHeader className="gap-3">
 						<div>
 							<CardTitle>
 								{data.total.toLocaleString()} flagged{" "}
 								{data.total === 1 ? "request" : "requests"}
 							</CardTitle>
 							<CardDescription>
-								{orgId ? (
+								{filters.orgId ? (
 									<>
-										Organization <span className="font-mono">{orgId}</span>{" "}
+										Organization{" "}
+										<span className="font-mono">{filters.orgId}</span>{" "}
 										<Link
-											href={pageHref(undefined, reported, 1, group)}
+											href={pageHref({ ...filters, orgId: undefined })}
 											className="underline"
 										>
 											(show all)
 										</Link>
+										, newest first.
 									</>
 								) : (
 									"All organizations, newest first."
 								)}
 							</CardDescription>
 						</div>
-						<div className="flex flex-wrap items-center gap-1">
-							{(
-								[
-									[undefined, "All"],
-									["false", "Not reported"],
-									["true", "Reported"],
-								] as const
-							).map(([value, label]) => (
-								<Button
-									key={label}
-									asChild
-									size="sm"
-									variant={reported === value ? "default" : "outline"}
-								>
-									<Link href={pageHref(orgId, value, 1, group)}>{label}</Link>
-								</Button>
-							))}
+						<div className="flex flex-wrap items-center gap-2">
+							<SegmentedUrlSelector
+								param="reported"
+								value={filters.reported ?? "all"}
+								defaultValue="all"
+								options={REPORTED_OPTIONS}
+								extraParams={{ page: null }}
+								compact
+							/>
+							<SegmentedUrlSelector
+								param="group"
+								value={filters.group ?? "all"}
+								defaultValue="all"
+								options={GROUP_OPTIONS}
+								extraParams={{ page: null }}
+								compact
+							/>
+							<ProviderSelector />
+							<FlaggedPayloadModelFilter />
 						</div>
-					</div>
-					<div className="flex flex-wrap items-center gap-1">
-						{GROUP_LABELS.map(([value, label]) => (
-							<Button
-								key={label}
-								asChild
-								size="sm"
-								variant={group === value ? "default" : "outline"}
-							>
-								<Link href={pageHref(orgId, reported, 1, value)}>{label}</Link>
-							</Button>
-						))}
-					</div>
-				</CardHeader>
-				<CardContent>
-					{data.items.length === 0 ? (
-						<p className="text-sm text-muted-foreground">Nothing to show.</p>
-					) : (
-						<Table>
-							<TableHeader>
-								<TableRow>
-									<TableHead>Flagged</TableHead>
-									<TableHead>Organization</TableHead>
-									<TableHead>Groups</TableHead>
-									<TableHead>Source</TableHead>
-									<TableHead>Action</TableHead>
-									<TableHead>Endpoint</TableHead>
-									<TableHead>Model</TableHead>
-									<TableHead>Classifier</TableHead>
-									<TableHead>Expires</TableHead>
-									<TableHead>Reported</TableHead>
-									<TableHead />
-								</TableRow>
-							</TableHeader>
-							<TableBody>
-								{data.items.map((item) => (
-									<TableRow key={item.id}>
-										<TableCell className="whitespace-nowrap text-xs">
-											{formatDate(item.createdAt)}
-										</TableCell>
-										<TableCell>
-											<Link
-												href={`/organizations/${item.organizationId}`}
-												className="hover:underline"
-											>
-												{item.organizationName ?? item.organizationId}
-											</Link>
-										</TableCell>
-										<TableCell>
-											<div className="flex flex-wrap gap-1">
-												{item.matchedGroups.map((group) => (
-													<Badge
-														key={group}
-														variant={
-															group === "csam" ? "destructive" : "secondary"
-														}
+					</CardHeader>
+					<CardContent>
+						<FilterNavigationResults>
+							{data.items.length === 0 ? (
+								<p className="text-sm text-muted-foreground">
+									Nothing to show.
+								</p>
+							) : (
+								<Table>
+									<TableHeader>
+										<TableRow>
+											<TableHead>Flagged</TableHead>
+											<TableHead>Organization</TableHead>
+											<TableHead>Groups</TableHead>
+											<TableHead>Source</TableHead>
+											<TableHead>Action</TableHead>
+											<TableHead>Endpoint</TableHead>
+											<TableHead>Mapping</TableHead>
+											<TableHead>Classifier</TableHead>
+											<TableHead>Expires</TableHead>
+											<TableHead>Reported</TableHead>
+											<TableHead className="sticky right-0 bg-card" />
+										</TableRow>
+									</TableHeader>
+									<TableBody>
+										{data.items.map((item) => (
+											<TableRow key={item.id}>
+												<TableCell className="whitespace-nowrap text-xs">
+													{formatDate(item.createdAt)}
+												</TableCell>
+												<TableCell>
+													<Link
+														href={`/organizations/${item.organizationId}`}
+														className="hover:underline"
 													>
-														{group}
-													</Badge>
-												))}
-											</div>
-										</TableCell>
-										<TableCell className="whitespace-nowrap text-xs">
-											{describeFlagSource(item.matchedInputTypes)}
-											<div className="text-muted-foreground">
-												{describeImageCount(item.imageCount)}
-											</div>
-										</TableCell>
-										<TableCell>{item.action}</TableCell>
-										<TableCell className="text-xs">{item.endpoint}</TableCell>
-										<TableCell className="text-xs">
-											{item.provider}/{item.model ?? "—"}
-										</TableCell>
-										<TableCell className="text-xs">{item.classifier}</TableCell>
-										<TableCell className="whitespace-nowrap text-xs">
-											{formatDate(item.expiresAt)}
-										</TableCell>
-										<TableCell className="whitespace-nowrap text-xs">
-											{item.reportedAt ? formatDate(item.reportedAt) : "—"}
-										</TableCell>
-										<TableCell>
+														{item.organizationName ?? item.organizationId}
+													</Link>
+													{item.organizationBillingEmail ? (
+														<div className="text-xs text-muted-foreground">
+															{item.organizationBillingEmail}
+														</div>
+													) : null}
+												</TableCell>
+												<TableCell>
+													<div className="flex flex-wrap gap-1">
+														{item.matchedGroups.map((group) => (
+															<Badge
+																key={group}
+																variant={
+																	group === "csam" ? "destructive" : "secondary"
+																}
+															>
+																{group}
+															</Badge>
+														))}
+													</div>
+												</TableCell>
+												<TableCell className="whitespace-nowrap text-xs">
+													{describeFlagSource(item.matchedInputTypes)}
+													<div className="text-muted-foreground">
+														{describeImageCount(item.imageCount)}
+													</div>
+												</TableCell>
+												<TableCell>{item.action}</TableCell>
+												<TableCell className="text-xs">
+													{item.endpoint}
+												</TableCell>
+												<TableCell className="font-mono text-xs">
+													{item.provider}/{item.model ?? "—"}
+												</TableCell>
+												<TableCell className="text-xs">
+													{item.classifier}
+												</TableCell>
+												<TableCell className="whitespace-nowrap text-xs">
+													{formatDate(item.expiresAt)}
+												</TableCell>
+												<TableCell className="whitespace-nowrap text-xs">
+													{item.reportedAt ? formatDate(item.reportedAt) : "—"}
+												</TableCell>
+												<TableCell className="sticky right-0 bg-card shadow-[-8px_0_8px_-8px_rgb(0_0_0/0.15)]">
+													<Button asChild size="sm" variant="outline">
+														{/* No prefetch: opening it decrypts and audit-logs a view. */}
+														<Link
+															href={`/content-filter/flagged-payloads/${item.id}`}
+															prefetch={false}
+														>
+															Review
+														</Link>
+													</Button>
+												</TableCell>
+											</TableRow>
+										))}
+									</TableBody>
+								</Table>
+							)}
+							{lastPage > 1 ? (
+								<div className="mt-4 flex items-center justify-between text-sm">
+									<span className="text-muted-foreground">
+										Page {page} of {lastPage}
+									</span>
+									<div className="flex gap-2">
+										{page > 1 ? (
 											<Button asChild size="sm" variant="outline">
-												{/* No prefetch: opening it decrypts and audit-logs a view. */}
-												<Link
-													href={`/content-filter/flagged-payloads/${item.id}`}
-													prefetch={false}
-												>
-													Review
-												</Link>
+												<Link href={pageHref(filters, page - 1)}>Previous</Link>
 											</Button>
-										</TableCell>
-									</TableRow>
-								))}
-							</TableBody>
-						</Table>
-					)}
-					{lastPage > 1 ? (
-						<div className="mt-4 flex items-center justify-between text-sm">
-							<span className="text-muted-foreground">
-								Page {page} of {lastPage}
-							</span>
-							<div className="flex gap-2">
-								{page > 1 ? (
-									<Button asChild size="sm" variant="outline">
-										<Link href={pageHref(orgId, reported, page - 1, group)}>
-											Previous
-										</Link>
-									</Button>
-								) : null}
-								{page < lastPage ? (
-									<Button asChild size="sm" variant="outline">
-										<Link href={pageHref(orgId, reported, page + 1, group)}>
-											Next
-										</Link>
-									</Button>
-								) : null}
-							</div>
-						</div>
-					) : null}
-				</CardContent>
-			</Card>
-		</div>
+										) : null}
+										{page < lastPage ? (
+											<Button asChild size="sm" variant="outline">
+												<Link href={pageHref(filters, page + 1)}>Next</Link>
+											</Button>
+										) : null}
+									</div>
+								</div>
+							) : null}
+						</FilterNavigationResults>
+					</CardContent>
+				</Card>
+			</div>
+		</FilterNavigationProvider>
 	);
 }

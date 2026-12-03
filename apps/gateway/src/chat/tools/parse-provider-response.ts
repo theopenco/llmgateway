@@ -687,6 +687,10 @@ export function parseProviderResponse(
 				}
 			}
 
+			// Tokens the model read from tool results (e.g. Google Search
+			// grounding) sit in totalTokenCount, not in candidatesTokenCount.
+			toolUsePromptTokens = json.usageMetadata?.toolUsePromptTokenCount ?? 0;
+
 			// Adjust for inconsistent Google API behavior where
 			// candidatesTokenCount may already include thoughtsTokenCount
 			if (rawCandidates !== null) {
@@ -695,6 +699,7 @@ export function parseProviderResponse(
 					reasoningTokens,
 					promptTokens,
 					json.usageMetadata?.totalTokenCount,
+					toolUsePromptTokens,
 				);
 			}
 
@@ -718,9 +723,7 @@ export function parseProviderResponse(
 			// completionTokens includes reasoning for correct totals
 			completionTokens = rawCandidates + (reasoningTokens ?? 0);
 
-			// Calculate totalTokens
-			// (tool-use prompt tokens, e.g. Google Search grounding, count on top)
-			toolUsePromptTokens = json.usageMetadata?.toolUsePromptTokenCount ?? 0;
+			// Tool-use prompt tokens (e.g. Google Search grounding) count on top
 			if (promptTokens !== null) {
 				totalTokens =
 					promptTokens + (completionTokens ?? 0) + toolUsePromptTokens;

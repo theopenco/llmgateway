@@ -10,7 +10,7 @@ import { recomputeUserTeam } from "@/lib/sso-teams.js";
 import { logAuditEvent } from "@llmgateway/audit";
 import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import { generateAutoJoinEmailHtml, sendTransactionalEmail } from "./email.js";
 
@@ -179,10 +179,7 @@ export async function autoJoinByEmailDomain(
 		},
 	});
 
-	if (
-		!organization ||
-		!hasOrganizationEnterpriseAccess(organization.id, organization.plan)
-	) {
+	if (!organization || !hasOrganizationEnterpriseFeature(organization, "sso")) {
 		return null;
 	}
 
@@ -248,10 +245,7 @@ export async function autoJoinSsoProviderOrganization({
 		},
 	});
 
-	if (
-		!organization ||
-		!hasOrganizationEnterpriseAccess(organization.id, organization.plan)
-	) {
+	if (!organization || !hasOrganizationEnterpriseFeature(organization, "sso")) {
 		return null;
 	}
 

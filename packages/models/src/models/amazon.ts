@@ -29,16 +29,20 @@ export const amazonModels = [
 				tools: true,
 				jsonOutput: true,
 				jsonOutputSchema: true,
-				regions: [
-					{ id: "global" },
-					{
-						id: "us",
-						inputPrice: "1.1e-6",
-						cachedInputPrice: "0.033e-6",
-						cacheWriteInputPrice: "1.375e-6",
-						outputPrice: "3.3e-6",
-					},
+				// Reasoning is hidden; only reasoning_tokens are reported.
+				reasoningOutput: "omit",
+				// Sampling parameters are fixed upstream (temperature 1, top_p 0.99,
+				// penalties 0) and any other value is a 400, so they are stripped.
+				supportedParameters: [
+					"max_tokens",
+					"response_format",
+					"tools",
+					"tool_choice",
+					"parallel_tool_calls",
+					"reasoning_effort",
 				],
+				// `us` gets the 10% geographic uplift from expandProviderRegions.
+				regions: [{ id: "global" }, { id: "us" }],
 			},
 		],
 	},

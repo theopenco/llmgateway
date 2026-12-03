@@ -33,6 +33,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageModeToDaily } from "@/lib/usage-mode";
 
@@ -427,7 +428,10 @@ export function ActivityChart({
 				<CardContent>
 					<PromptCacheRatePanel
 						projectId={selectedProject.id}
-						isEnterprise={selectedOrganization?.enterpriseAccess === true}
+						isEnterprise={hasEnterpriseFeature(
+							selectedOrganization,
+							"analytics",
+						)}
 						groupBy={groupBy}
 						apiKeyId={apiKeyId}
 						timeRange={timeRange}

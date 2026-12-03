@@ -44,7 +44,7 @@ import {
 	getClientIpFromHeaders,
 	getClientIpHeaderName,
 } from "@llmgateway/shared/client-ip";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 const apiUrl = getApiBaseUrl();
 const cookieDomain = process.env.COOKIE_DOMAIN ?? "localhost";
@@ -96,12 +96,11 @@ async function isSSOEnforcedForEmail(
 		where: {
 			id: { in: [...new Set(matching.map((p) => p.organizationId as string))] },
 		},
-		columns: { id: true, status: true, plan: true },
+		columns: { id: true, status: true, plan: true, enterpriseFeatures: true },
 	});
 	return orgs.some(
 		(org) =>
-			org.status !== "deleted" &&
-			hasOrganizationEnterpriseAccess(org.id, org.plan),
+			org.status !== "deleted" && hasOrganizationEnterpriseFeature(org, "sso"),
 	);
 }
 
@@ -1239,7 +1238,14 @@ The LLM Gateway Team`.trim();
 							where: { userId: { eq: userId } },
 							columns: { providerId: true },
 						});
-						const providerIds = linkedAccounts.map((a) => a.providerId);
+						// Per-provider callback paths name the provider that signed the
+						// user in; bind to it so another linked connection's org cannot
+						// stand in for the SSO feature check.
+						const callbackProviderId: unknown = ctx.params?.providerId;
+						const providerIds =
+							typeof callbackProviderId === "string"
+								? [callbackProviderId]
+								: linkedAccounts.map((a) => a.providerId);
 						const provider = providerIds.length
 							? await db.query.ssoProvider.findFirst({
 									where: { providerId: { in: providerIds } },
@@ -1254,15 +1260,17 @@ The LLM Gateway Team`.trim();
 						if (provider?.organizationId) {
 							const organization = await db.query.organization.findFirst({
 								where: { id: { eq: provider.organizationId } },
-								columns: { id: true, plan: true, status: true },
+								columns: {
+									id: true,
+									plan: true,
+									status: true,
+									enterpriseFeatures: true,
+								},
 							});
 							if (
 								!organization ||
 								organization.status === "deleted" ||
-								!hasOrganizationEnterpriseAccess(
-									organization.id,
-									organization.plan,
-								)
+								!hasOrganizationEnterpriseFeature(organization, "sso")
 							) {
 								await db
 									.delete(tables.session)
@@ -1270,7 +1278,7 @@ The LLM Gateway Team`.trim();
 								return new Response(
 									JSON.stringify({
 										error: "enterprise_license_required",
-										message: "A valid Enterprise license is required",
+										message: "SSO is not included in this enterprise plan",
 									}),
 									{
 										status: 403,

@@ -63,6 +63,7 @@ import { Switch } from "@/lib/components/switch";
 import { Textarea } from "@/lib/components/textarea";
 import { toast } from "@/lib/components/use-toast";
 import { useAppConfig } from "@/lib/config";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import type React from "react";
@@ -167,7 +168,7 @@ export function SsoClient() {
 	const queryClient = useQueryClient();
 	const { apiUrl } = useAppConfig();
 
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "sso");
 
 	const [providerType, setProviderType] = useState<
 		"" | "okta" | "entra" | "generic" | "google"

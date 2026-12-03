@@ -864,6 +864,52 @@ export interface ProviderModelMapping {
 	 */
 	svgOutput?: boolean;
 	/**
+	 * Image `size` values in `WIDTHxHEIGHT` form this mapping accepts. The
+	 * list is exhaustive unless `supportsCustomImageSize` is set, in which
+	 * case it lists presets covering common aspect ratios. Omitted when the
+	 * mapping takes no pixel sizes (it sizes by aspect ratio and resolution).
+	 */
+	supportedImageSizes?: string[];
+	/**
+	 * Whether the mapping accepts `WIDTHxHEIGHT` sizes beyond
+	 * `supportedImageSizes`, within limits the provider enforces.
+	 */
+	supportsCustomImageSize?: boolean;
+	/**
+	 * Values the mapping honours as `aspect_ratio`. Omitted when the mapping
+	 * ignores `aspect_ratio` and is shaped by `size` instead.
+	 */
+	supportedAspectRatios?: string[];
+	/**
+	 * Resolution tiers accepted as `size` (e.g. "1K", "2K", "4K").
+	 */
+	supportedImageResolutions?: string[];
+	/**
+	 * Values accepted as image `quality`. Omitted when the provider has no
+	 * quality control.
+	 */
+	supportedImageQualities?: string[];
+	/**
+	 * Maximum input images per request: reference or source images for image
+	 * models, `reference_images` for video models (start/end frames are
+	 * declared separately). 0 when the mapping accepts none.
+	 */
+	maxInputImages?: number;
+	/**
+	 * Maximum images one request can return (`n`). Omitted when the provider
+	 * has no fixed limit.
+	 */
+	maxImagesPerRequest?: number;
+	/**
+	 * Whether `background: "transparent"` returns an image with transparency.
+	 */
+	supportsTransparentBackground?: boolean;
+	/**
+	 * Whether the mapping edits or composes from input images
+	 * (`/v1/images/edits`, or image parts in chat).
+	 */
+	supportsImageEdit?: boolean;
+	/**
 	 * Whether this model uses a dedicated embeddings API.
 	 * When true, requests are routed to a provider-specific /v1/embeddings endpoint
 	 * and pricing is computed against input tokens only (no completion tokens).
@@ -1007,6 +1053,16 @@ export interface ProviderModelMapping {
 	 * Whether this provider mapping supports generating video without audio.
 	 */
 	supportsVideoWithoutAudio?: boolean;
+	/**
+	 * Whether the mapping accepts a starting frame (`image`) for
+	 * image-to-video generation.
+	 */
+	supportsVideoStartFrame?: boolean;
+	/**
+	 * Whether the mapping accepts an ending frame (`last_frame`) alongside the
+	 * starting frame.
+	 */
+	supportsVideoEndFrame?: boolean;
 	/**
 	 * The output is as long as the input audio rather than the requested
 	 * `seconds`, so per-second billing uses the measured output duration.

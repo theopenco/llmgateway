@@ -1,4 +1,8 @@
-import { redisClient, SWR_PREFIX } from "@llmgateway/cache";
+import {
+	redisClient,
+	resetSwrLocalMirrorClaims,
+	SWR_PREFIX,
+} from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 
 const SCAN_COUNT = 500;
@@ -58,6 +62,7 @@ export async function clearRowCaches(): Promise<void> {
 		for (const pattern of rowCachePatterns()) {
 			removed += await unlinkByPattern(pattern);
 		}
+		resetSwrLocalMirrorClaims();
 		logger.info("Cleared cached database rows", { removed });
 	} catch (error) {
 		logger.error(

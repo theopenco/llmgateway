@@ -25,6 +25,7 @@ import { standardErrorResponses } from "@/lib/error-schemas.js";
 import { ExpectedHTTPException } from "@/lib/expected-http-exception.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { imageFormatFromBase64 } from "@/lib/image-format.js";
+import { openInProcessJsonSlot } from "@/lib/in-process-json.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import {
@@ -41,6 +42,7 @@ import { models, providers } from "@llmgateway/models";
 import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
 
 import { isValidBase64ImageDataUrl } from "./data-url.js";
+import { getImageConstraintError } from "./image-constraints.js";
 
 import type { ImageFormat } from "@/lib/image-format.js";
 import type { ServerTypes } from "@/vars.js";
@@ -859,11 +861,20 @@ async function forwardToChatCompletions(
 	chatRequest: Record<string, unknown>,
 	retainPayloadLogs: boolean,
 ): Promise<any> {
-	const response = await app.request("/v1/chat/completions", {
-		method: "POST",
-		headers: forwardHeaders(c),
-		body: JSON.stringify(chatRequest),
-	});
+	// The chat handler hands its result over in-process instead of
+	// serializing a multi-MB image response that would be parsed right here.
+	const slot = openInProcessJsonSlot();
+	let response: Response;
+	let captured: unknown;
+	try {
+		response = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: { ...forwardHeaders(c), ...slot.headers },
+			body: JSON.stringify(chatRequest),
+		});
+	} finally {
+		captured = slot.take();
+	}
 
 	if (!response.ok) {
 		const errorData = await response.text();
@@ -917,6 +928,10 @@ async function forwardToChatCompletions(
 		throw new HTTPException(status as ContentfulStatusCode, {
 			message: errorMessage,
 		});
+	}
+
+	if (captured !== undefined) {
+		return captured;
 	}
 
 	try {
@@ -992,6 +1007,25 @@ images.openapi(generations, async (c): Promise<any> => {
 			startedAt,
 		);
 		throw new HTTPException(400, { message: svgOutputError });
+	}
+
+	const constraintError = getImageConstraintError(model, {
+		size: request.size,
+		aspectRatio: request.aspect_ratio,
+		quality: normalizeQuality(request.quality),
+		n: request.n,
+		inputImageCount: 0,
+	});
+	if (constraintError) {
+		await logImageClientError(
+			c,
+			getLogContext,
+			buildImageClientErrorLogRequest("images.generations", rawBody),
+			400,
+			constraintError,
+			startedAt,
+		);
+		throw new HTTPException(400, { message: constraintError });
 	}
 
 	// Build the chat completions request
@@ -1486,6 +1520,24 @@ async function processImageEdit(
 			startedAt,
 		);
 		throw new HTTPException(400, { message: svgOutputError });
+	}
+	const constraintError = getImageConstraintError(model, {
+		size: request.size === "auto" ? undefined : request.size,
+		aspectRatio: request.aspect_ratio,
+		quality: normalizeQuality(request.quality),
+		n: request.n ?? 1,
+		inputImageCount: request.images.length,
+	});
+	if (constraintError) {
+		await logImageClientError(
+			c,
+			getLogContext,
+			logRequest,
+			400,
+			constraintError,
+			startedAt,
+		);
+		throw new HTTPException(400, { message: constraintError });
 	}
 	if (request.markup && !routesOnlyToNativeOutputOptionProviders(model)) {
 		throw new HTTPException(400, {

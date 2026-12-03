@@ -2749,11 +2749,7 @@ keysApi.openapi(createIamRule, async (c) => {
 		});
 	}
 
-	assertEnterpriseForIpCidrRule(
-		ruleData.ruleType,
-		organization?.id,
-		organization?.plan,
-	);
+	assertEnterpriseForIpCidrRule(ruleData.ruleType, organization);
 
 	// Create the IAM rule
 	const [rule] = await cdb
@@ -2953,11 +2949,7 @@ keysApi.openapi(updateIamRule, async (c) => {
 	}
 
 	const effectiveRuleType = updateData.ruleType ?? existingRule.ruleType;
-	assertEnterpriseForIpCidrRule(
-		effectiveRuleType,
-		organization?.id,
-		organization?.plan,
-	);
+	assertEnterpriseForIpCidrRule(effectiveRuleType, organization);
 
 	// An empty PATCH body is a valid no-op; drizzle throws "No values to set"
 	// on an empty update, so skip the query and return the rule unchanged.
