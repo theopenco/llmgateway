@@ -54,12 +54,14 @@ export function isPayoutClaimLiveDuring(
 
 /**
  * Totals of trafficFilter, rounded to cents. The fee is the margin
- * snapshotted on each request.
+ * snapshotted on each request; postpaid carriers invoice their full price,
+ * so their statements carry no fee.
  */
 export async function sumAirsideCarrierTraffic(
 	providerId: string,
 	start: Date,
 	end: Date,
+	billingMode: (typeof providerClaim.$inferSelect)["billingMode"],
 ) {
 	const g = globalModelStats;
 	// Round per model first, so the total equals the sum of the CSV rows.
@@ -88,7 +90,8 @@ export async function sumAirsideCarrierTraffic(
 	return {
 		requestCount: Number(row?.requestCount ?? 0),
 		grossAmount: row?.gross ?? "0.00",
-		gatewayFeeAmount: row?.fee ?? "0.00",
+		gatewayFeeAmount:
+			billingMode === "postpaid" ? "0.00" : (row?.fee ?? "0.00"),
 	};
 }
 

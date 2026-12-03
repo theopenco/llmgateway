@@ -6,10 +6,13 @@ import {
 	sumAirsideCarrierTraffic,
 	tables,
 } from "@llmgateway/db";
-import { previousUtcMonth } from "@llmgateway/shared/airside-billing";
+import {
+	AIRSIDE_STATEMENT_BILLING_MODES,
+	previousUtcMonth,
+} from "@llmgateway/shared/airside-billing";
 
 /**
- * Opens last month's statement for every payout-mode carrier, then refreshes
+ * Opens last month's statement for every postpaid or payout carrier, then refreshes
  * each draft from the daily rollups so late-aggregated traffic lands before an
  * admin approves it. Approved and paid statements are never recomputed.
  * Earlier months are opened by an admin backfill. Returns the number of
@@ -21,7 +24,7 @@ export async function refreshAirsidePayoutStatements(
 	const { start, end } = previousUtcMonth(now);
 	const claims = await db.query.providerClaim.findMany({
 		where: {
-			billingMode: { eq: "payout" },
+			billingMode: { in: [...AIRSIDE_STATEMENT_BILLING_MODES] },
 			status: { in: ["active", "revoked"] },
 		},
 		columns: {
@@ -31,14 +34,16 @@ export async function refreshAirsidePayoutStatements(
 			createdAt: true,
 			reviewedAt: true,
 			revokedAt: true,
+			billingMode: true,
 		},
 	});
 	// Active claims first, so they win a provider that was re-claimed.
-	const eligible = claims
-		.filter((claim) => isPayoutClaimLiveDuring(claim, start, end))
-		.sort(
-			(a, b) => Number(b.status === "active") - Number(a.status === "active"),
-		);
+	claims.sort(
+		(a, b) => Number(b.status === "active") - Number(a.status === "active"),
+	);
+	const eligible = claims.filter((claim) =>
+		isPayoutClaimLiveDuring(claim, start, end),
+	);
 	for (const claim of eligible) {
 		await db
 			.insert(tables.airsidePayoutStatement)
@@ -51,6 +56,14 @@ export async function refreshAirsidePayoutStatements(
 			.onConflictDoNothing();
 	}
 
+	// Each carrier's current mode: postpaid statements carry no fee.
+	const modes = new Map<string, (typeof claims)[number]["billingMode"]>();
+	for (const claim of claims) {
+		if (!modes.has(claim.providerId)) {
+			modes.set(claim.providerId, claim.billingMode);
+		}
+	}
+
 	const drafts = await db.query.airsidePayoutStatement.findMany({
 		where: { status: { eq: "draft" } },
 		columns: { id: true, providerId: true, periodStart: true, periodEnd: true },
@@ -60,6 +73,7 @@ export async function refreshAirsidePayoutStatements(
 			draft.providerId,
 			draft.periodStart,
 			draft.periodEnd,
+			modes.get(draft.providerId) ?? "payout",
 		);
 		await db
 			.update(tables.airsidePayoutStatement)

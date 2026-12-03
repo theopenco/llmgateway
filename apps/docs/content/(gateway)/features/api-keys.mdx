@@ -189,9 +189,9 @@ You can set two independent limits for each key:
 - **Recurring usage limit**: A spend cap that resets every configured hour, day, week, or month
 
 When a key reaches either limit, requests using that key return `401
-Unauthorized` until the key is updated or, for recurring limits, the next
-usage window starts. This is separate from IAM rule violations, which return
-`403 Forbidden`.
+Unauthorized` (error code `api_key_usage_limit_exceeded`) until the key is
+updated or, for recurring limits, the next usage window starts. This is
+separate from IAM rule violations, which return `403 Forbidden`.
 
 Recurring windows support:
 
@@ -321,6 +321,8 @@ Common `403` scenarios:
 - Model not allowed by IAM rules
 - Provider blocked by IAM rules
 - Pricing limits exceeded
+- The key's creator reached their member or team spend budget set on the [Team page](/learn/team) (error code `member_budget_exceeded`)
+- The key's creator no longer has access to the key's project
 
 Key-validity failures return a `401` instead:
 

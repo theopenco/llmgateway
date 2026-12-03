@@ -63,14 +63,6 @@ export const tokenUsage = new Histogram({
 	registers: [metricsRegistry],
 });
 
-// Gauge for tracking concurrent in-flight requests
-export const requestsInFlight = new Gauge({
-	name: "chat_completion_requests_in_flight",
-	help: "Number of chat completion requests currently being processed",
-	labelNames: ["model", "provider"] as const,
-	registers: [metricsRegistry],
-});
-
 // Gauge for tracking in-flight inference requests across the whole gateway pod
 // (used by the backpressure middleware to shed load above a configured cap).
 // Only inference endpoints are counted; cheap metadata routes are exempt.
@@ -126,7 +118,8 @@ export interface ChatCompletionMetrics {
 	provider: string;
 	finishReason: string | null;
 	streaming: boolean;
-	durationMs: number;
+	// Omitted for requests that never reached the provider.
+	durationMs?: number;
 	ttftMs?: number;
 	inputTokens?: number;
 	outputTokens?: number;
@@ -161,10 +154,11 @@ export function recordChatCompletionMetrics(metrics: ChatCompletionMetrics) {
 		.labels(model, provider, normalizedFinishReason, streamingLabel)
 		.inc();
 
-	// Record duration
-	chatCompletionDuration
-		.labels(model, provider, streamingLabel)
-		.observe(durationMs / 1000);
+	if (durationMs !== undefined) {
+		chatCompletionDuration
+			.labels(model, provider, streamingLabel)
+			.observe(durationMs / 1000);
+	}
 
 	// Record TTFT for streaming requests
 	if (streaming && ttftMs !== undefined && ttftMs > 0) {
@@ -194,20 +188,6 @@ export function recordChatCompletionMetrics(metrics: ChatCompletionMetrics) {
 	if (cachedTokens !== undefined && cachedTokens > 0) {
 		tokenUsage.labels(model, provider, "cached").observe(cachedTokens);
 	}
-}
-
-/**
- * Record that a request has started (for tracking in-flight requests)
- */
-export function recordRequestStarted(model: string, provider: string) {
-	requestsInFlight.labels(model, provider).inc();
-}
-
-/**
- * Record that a request has completed (for tracking in-flight requests)
- */
-export function recordRequestCompleted(model: string, provider: string) {
-	requestsInFlight.labels(model, provider).dec();
 }
 
 /**

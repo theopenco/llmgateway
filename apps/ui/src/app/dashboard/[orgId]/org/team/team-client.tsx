@@ -28,6 +28,10 @@ import {
 	UsageModeSelector,
 	useUsageMode,
 } from "@/components/shared/usage-mode-selector";
+import {
+	BudgetLimitsFields,
+	useBudgetFormState,
+} from "@/components/team/budget-limits-form";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
 import {
 	useTeamMembers,
@@ -91,6 +95,7 @@ import {
 	TableRow,
 } from "@/lib/components/table";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode } from "@/lib/usage-mode";
 import { cn } from "@/lib/utils";
@@ -247,7 +252,7 @@ function RolePermissionsHoverCard() {
 	);
 }
 
-function MemberUsageUpsell() {
+function MemberUsageUpsell({ enterprise }: { enterprise: boolean }) {
 	return (
 		<div className="from-primary/5 via-card to-card relative overflow-hidden rounded-lg border bg-gradient-to-br p-4 sm:p-5">
 			<div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -263,11 +268,18 @@ function MemberUsageUpsell() {
 							</span>
 						</h3>
 						<p className="text-muted-foreground max-w-xl text-sm">
-							Upgrade to Enterprise to add SSO for one-click team sign-in, scope
-							developers to specific projects with per-user spend and API-key
-							limits, let them self-provision their own keys, and break usage
-							down per member — cost, tokens, requests, and error rate, with a
-							drill-down by model and provider over any time period.
+							{enterprise ? (
+								"Per-member usage analytics are not included in your Enterprise plan. Contact sales to add Advanced analytics."
+							) : (
+								<>
+									Upgrade to Enterprise to add SSO for one-click team sign-in,
+									scope developers to specific projects with per-user spend and
+									API-key limits, let them self-provision their own keys, and
+									break usage down per member — cost, tokens, requests, and
+									error rate, with a drill-down by model and provider over any
+									time period.
+								</>
+							)}
 						</p>
 					</div>
 				</div>
@@ -280,8 +292,6 @@ function MemberUsageUpsell() {
 type TeamMember = NonNullable<
 	ReturnType<typeof useTeamMembers>["data"]
 >["members"][number];
-
-const PERIOD_UNITS = ["hour", "day", "week", "month"] as const;
 
 function budgetBadges(budget: TeamMember["budget"]): string[] {
 	const badges: string[] = [];
@@ -322,22 +332,7 @@ function ManageBudgetDialog({
 }) {
 	const updateBudget = useUpdateMemberBudget(organizationId);
 	const budget = member.budget;
-
-	const [maxApiKeys, setMaxApiKeys] = useState(
-		budget && budget.maxApiKeys !== null ? String(budget.maxApiKeys) : "",
-	);
-	const [usageLimit, setUsageLimit] = useState(budget?.usageLimit ?? "");
-	const [periodUsageLimit, setPeriodUsageLimit] = useState(
-		budget?.periodUsageLimit ?? "",
-	);
-	const [periodValue, setPeriodValue] = useState(
-		budget && budget.periodUsageDurationValue !== null
-			? String(budget.periodUsageDurationValue)
-			: "1",
-	);
-	const [periodUnit, setPeriodUnit] = useState<(typeof PERIOD_UNITS)[number]>(
-		budget?.periodUsageDurationUnit ?? "month",
-	);
+	const form = useBudgetFormState(budget);
 
 	const memberName = member.user.name ?? member.user.email;
 	const periodSpend = member.spend?.currentPeriods.find(
@@ -347,8 +342,10 @@ function ManageBudgetDialog({
 	)?.usage;
 
 	const handleSave = async () => {
-		const trimmedPeriodLimit = periodUsageLimit.trim();
-		const hasPeriod = trimmedPeriodLimit !== "";
+		const body = form.toBody();
+		if (!body) {
+			return;
+		}
 
 		await updateBudget.mutateAsync({
 			params: {
@@ -357,13 +354,7 @@ function ManageBudgetDialog({
 					memberId: member.id,
 				},
 			},
-			body: {
-				maxApiKeys: maxApiKeys.trim() === "" ? null : Number(maxApiKeys),
-				usageLimit: usageLimit.trim() === "" ? null : usageLimit.trim(),
-				periodUsageLimit: hasPeriod ? trimmedPeriodLimit : null,
-				periodUsageDurationValue: hasPeriod ? Number(periodValue) : null,
-				periodUsageDurationUnit: hasPeriod ? periodUnit : null,
-			},
+			body,
 		});
 
 		toast({
@@ -407,70 +398,7 @@ function ManageBudgetDialog({
 						</div>
 					</div>
 
-					<div className="space-y-2">
-						<Label htmlFor="max-api-keys">Max active API keys</Label>
-						<Input
-							id="max-api-keys"
-							type="number"
-							min={0}
-							placeholder="Unlimited"
-							value={maxApiKeys}
-							onChange={(e) => setMaxApiKeys(e.target.value)}
-						/>
-					</div>
-
-					<div className="space-y-2">
-						<Label htmlFor="usage-limit">Total spend limit ($)</Label>
-						<Input
-							id="usage-limit"
-							type="number"
-							min={0}
-							step="0.01"
-							placeholder="Unlimited"
-							value={usageLimit}
-							onChange={(e) => setUsageLimit(e.target.value)}
-						/>
-					</div>
-
-					<div className="space-y-2">
-						<Label htmlFor="period-usage-limit">Period spend limit ($)</Label>
-						<Input
-							id="period-usage-limit"
-							type="number"
-							min={0}
-							step="0.01"
-							placeholder="No period limit"
-							value={periodUsageLimit}
-							onChange={(e) => setPeriodUsageLimit(e.target.value)}
-						/>
-						<div className="flex items-center gap-2">
-							<span className="text-muted-foreground text-sm">per</span>
-							<Input
-								type="number"
-								min={1}
-								className="w-20"
-								value={periodValue}
-								onChange={(e) => setPeriodValue(e.target.value)}
-							/>
-							<Select
-								value={periodUnit}
-								onValueChange={(value) =>
-									setPeriodUnit(value as (typeof PERIOD_UNITS)[number])
-								}
-							>
-								<SelectTrigger className="w-[130px]">
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									{PERIOD_UNITS.map((unit) => (
-										<SelectItem key={unit} value={unit}>
-											{unit}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</div>
-					</div>
+					<BudgetLimitsFields idPrefix="" form={form} />
 				</div>
 				<DialogFooter>
 					<Button variant="outline" onClick={onClose}>
@@ -495,36 +423,17 @@ function DefaultDeveloperLimitsDialog({
 	onClose: () => void;
 }) {
 	const updateDefault = useUpdateDefaultDeveloperBudget(organizationId);
-
-	const [maxApiKeys, setMaxApiKeys] = useState(
-		budget && budget.maxApiKeys !== null ? String(budget.maxApiKeys) : "",
-	);
-	const [usageLimit, setUsageLimit] = useState(budget?.usageLimit ?? "");
-	const [periodUsageLimit, setPeriodUsageLimit] = useState(
-		budget?.periodUsageLimit ?? "",
-	);
-	const [periodValue, setPeriodValue] = useState(
-		budget && budget.periodUsageDurationValue !== null
-			? String(budget.periodUsageDurationValue)
-			: "1",
-	);
-	const [periodUnit, setPeriodUnit] = useState<(typeof PERIOD_UNITS)[number]>(
-		budget?.periodUsageDurationUnit ?? "month",
-	);
+	const form = useBudgetFormState(budget);
 
 	const handleSave = async () => {
-		const trimmedPeriodLimit = periodUsageLimit.trim();
-		const hasPeriod = trimmedPeriodLimit !== "";
+		const body = form.toBody();
+		if (!body) {
+			return;
+		}
 
 		await updateDefault.mutateAsync({
 			params: { path: { organizationId } },
-			body: {
-				maxApiKeys: maxApiKeys.trim() === "" ? null : Number(maxApiKeys),
-				usageLimit: usageLimit.trim() === "" ? null : usageLimit.trim(),
-				periodUsageLimit: hasPeriod ? trimmedPeriodLimit : null,
-				periodUsageDurationValue: hasPeriod ? Number(periodValue) : null,
-				periodUsageDurationUnit: hasPeriod ? periodUnit : null,
-			},
+			body,
 		});
 
 		toast({
@@ -552,72 +461,7 @@ function DefaultDeveloperLimitsDialog({
 					</DialogDescription>
 				</DialogHeader>
 				<div className="space-y-4 py-4">
-					<div className="space-y-2">
-						<Label htmlFor="default-max-api-keys">Max active API keys</Label>
-						<Input
-							id="default-max-api-keys"
-							type="number"
-							min={0}
-							placeholder="Unlimited"
-							value={maxApiKeys}
-							onChange={(e) => setMaxApiKeys(e.target.value)}
-						/>
-					</div>
-
-					<div className="space-y-2">
-						<Label htmlFor="default-usage-limit">Total spend limit ($)</Label>
-						<Input
-							id="default-usage-limit"
-							type="number"
-							min={0}
-							step="0.01"
-							placeholder="Unlimited"
-							value={usageLimit}
-							onChange={(e) => setUsageLimit(e.target.value)}
-						/>
-					</div>
-
-					<div className="space-y-2">
-						<Label htmlFor="default-period-usage-limit">
-							Period spend limit ($)
-						</Label>
-						<Input
-							id="default-period-usage-limit"
-							type="number"
-							min={0}
-							step="0.01"
-							placeholder="No period limit"
-							value={periodUsageLimit}
-							onChange={(e) => setPeriodUsageLimit(e.target.value)}
-						/>
-						<div className="flex items-center gap-2">
-							<span className="text-muted-foreground text-sm">per</span>
-							<Input
-								type="number"
-								min={1}
-								className="w-20"
-								value={periodValue}
-								onChange={(e) => setPeriodValue(e.target.value)}
-							/>
-							<Select
-								value={periodUnit}
-								onValueChange={(value) =>
-									setPeriodUnit(value as (typeof PERIOD_UNITS)[number])
-								}
-							>
-								<SelectTrigger className="w-[130px]">
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									{PERIOD_UNITS.map((unit) => (
-										<SelectItem key={unit} value={unit}>
-											{unit}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</div>
-					</div>
+					<BudgetLimitsFields idPrefix="default-" form={form} />
 				</div>
 				<DialogFooter>
 					<Button variant="outline" onClick={onClose}>
@@ -806,8 +650,15 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 
 	const isAdmin = isMemberAdmin(data);
 	const teamsTabActive = teamsTabRequested && isAdmin;
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
-	const showUsage = isEnterprise && isAdmin;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"access_control",
+	);
+	const hasMemberAnalytics = hasEnterpriseFeature(
+		selectedOrganization,
+		"analytics",
+	);
+	const showUsage = hasMemberAnalytics && isAdmin;
 
 	const [email, setEmail] = useState("");
 	const [role, setRole] = useState<MemberRole>("developer");
@@ -838,7 +689,13 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 		"get",
 		"/sso/scim",
 		{ params: { query: { organizationId } } },
-		{ enabled: !!organizationId && isAdmin && isEnterprise && !teamsTabActive },
+		{
+			enabled:
+				!!organizationId &&
+				isAdmin &&
+				hasEnterpriseFeature(selectedOrganization, "sso") &&
+				!teamsTabActive,
+		},
 	);
 	const scimEnabled = scimStatus?.configured === true;
 
@@ -1150,7 +1007,11 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 
 					{showUsage && <ApiKeyAnalyticsCallout href={buildUrl("api-keys")} />}
 
-					{!isEnterprise && <MemberUsageUpsell />}
+					{!hasMemberAnalytics && (
+						<MemberUsageUpsell
+							enterprise={selectedOrganization?.enterpriseAccess === true}
+						/>
+					)}
 
 					{isEnterprise && isAdmin && (
 						<Card>

@@ -21,15 +21,6 @@ function emailList(value: string | undefined): string[] {
 		.filter(Boolean);
 }
 
-export function isAdminEmail(email: string | null | undefined): boolean {
-	return (
-		!!email &&
-		emailList(process.env.ADMIN_FULL_ACCESS_EMAILS).includes(
-			email.toLowerCase(),
-		)
-	);
-}
-
 /**
  * The admin panel role for a user. Authority is keyed on the email address, so
  * an unverified one never counts — otherwise changing your email to an
@@ -69,6 +60,8 @@ const STAFF_HIDDEN_ROUTES: RegExp[] = [
 	/^\/sdk$/,
 	/^\/provider-credentials\/spend$/,
 	/^\/airside\/payouts(\/.*)?$/,
+	// Revenue, plus prospect contact details and internal notes.
+	/^\/growth(\/.*)?$/,
 ];
 
 // Response keys stripped for support. `routingAdjustment` is derived
@@ -98,6 +91,12 @@ function isStaffRedactedKey(key: string): boolean {
 	return STAFF_REDACTED_KEY.test(key) && !STAFF_VISIBLE_KEYS.has(key);
 }
 
+// Full-access admins only, reads included: preserved customer payloads flagged
+// by the content filter.
+const ADMIN_ONLY_ROUTES: RegExp[] = [
+	/^\/content-filter\/flagged-payloads(\/.*)?$/,
+];
+
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 export function isAdminRequestAllowed(
@@ -107,6 +106,9 @@ export function isAdminRequestAllowed(
 ): boolean {
 	if (role === "admin") {
 		return true;
+	}
+	if (ADMIN_ONLY_ROUTES.some((pattern) => pattern.test(path))) {
+		return false;
 	}
 	const upperMethod = method.toUpperCase();
 	if (READ_METHODS.has(upperMethod)) {

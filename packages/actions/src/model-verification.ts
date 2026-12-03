@@ -11,12 +11,16 @@ import {
 	type WebSearchTool,
 	providers,
 } from "@llmgateway/models";
-import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
+import {
+	assertSafeProviderUrl,
+	safeOutboundLookup,
+} from "@llmgateway/shared/url-safety-node";
 
 import {
 	createQueuedDecisionVerificationChecks,
 	runDecisionKeySmokeTest,
 	runDecisionVerification,
+	decisionsEndpoint,
 } from "./decision-verification.js";
 import { getGcpServiceAccountAccessToken } from "./gcp-access-token.js";
 import {
@@ -25,6 +29,8 @@ import {
 } from "./get-provider-endpoint.js";
 import { getProviderHeaders } from "./get-provider-headers.js";
 import { requiresMessageContentVerification } from "./model-verification-compatibility.js";
+import { catalogueMappingFor } from "./model-verification-target.js";
+import { probePostQuantumTls } from "./post-quantum-tls-probe.js";
 import { prepareRequestBody } from "./prepare-request-body.js";
 import {
 	getProviderApiTransport,
@@ -48,6 +54,17 @@ import type {
 	ProviderModelVerificationTarget,
 } from "@llmgateway/db";
 import type { Provider } from "@llmgateway/models";
+
+/**
+ * While false, a carrier endpoint without post-quantum TLS only gets a warning.
+ * Set to true to fail the check and gate listings, claims and relists on it.
+ */
+export const POST_QUANTUM_TLS_REQUIRED = false;
+
+export const POST_QUANTUM_TLS_CHECK = {
+	id: "post_quantum_tls",
+	label: "Post-quantum TLS",
+} as const;
 
 export type ModelVerificationCheckId =
 	| "basic"
@@ -96,6 +113,12 @@ export interface RunModelVerificationOptions {
 	fetchImplementation?: typeof fetch;
 	/** Overrides OPTIONAL_CHECKS_REQUIRED for this run. */
 	requireOptionalChecks?: boolean;
+	/**
+	 * Adds the post-quantum TLS check for an endpoint without a hybrid ML-KEM
+	 * key exchange: a failure while POST_QUANTUM_TLS_REQUIRED, else a warning.
+	 * Carrier runs set it.
+	 */
+	checkPostQuantumTls?: boolean;
 }
 
 export interface ModelVerificationRunResult {
@@ -680,17 +703,26 @@ export function disprovedCapabilities(
 	return capabilities;
 }
 
+function queuedCheck({
+	id,
+	label,
+}: {
+	id: string;
+	label: string;
+}): ProviderModelVerificationCheck {
+	return { id, label, status: "queued" };
+}
+
 export function createQueuedModelVerificationChecks(
 	target: ProviderModelVerificationTarget,
+	options: { postQuantumTls?: boolean } = {},
 ): ProviderModelVerificationCheck[] {
-	if (target.decisions) {
-		return createQueuedDecisionVerificationChecks(target);
-	}
-	return verificationDefinitions(target).map(({ id, label }) => ({
-		id,
-		label,
-		status: "queued",
-	}));
+	return [
+		...(target.decisions
+			? createQueuedDecisionVerificationChecks(target)
+			: verificationDefinitions(target).map(queuedCheck)),
+		...(options.postQuantumTls ? [queuedCheck(POST_QUANTUM_TLS_CHECK)] : []),
+	];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1873,14 +1905,11 @@ function optionalDefect(
 	return null;
 }
 
-export async function runProviderModelVerification(
+async function runModelChecks(
 	options: RunModelVerificationOptions,
 ): Promise<ModelVerificationRunResult> {
-	if (options.target.decisions) {
-		return await runDecisionVerification(options);
-	}
 	const definitions = verificationDefinitions(options.target);
-	const checks = createQueuedModelVerificationChecks(options.target);
+	const checks = definitions.map(queuedCheck);
 	const context: CheckContext = {
 		secrets: new Set([options.token]),
 		optionalWarnings: new Set(),
@@ -2029,6 +2058,118 @@ export async function runProviderKeySmokeTest(
 
 function verificationCredentialRowId(id: string): string {
 	return `model-verification:${id}`;
+}
+
+async function verificationEndpoint(
+	options: RunModelVerificationOptions,
+): Promise<string> {
+	if (options.target.decisions) {
+		if (options.baseUrl) {
+			await assertSafeProviderUrl(options.baseUrl);
+		}
+		return decisionsEndpoint(options).url;
+	}
+	const { endpoint } = await prepareProviderModelVerificationRequest(
+		createBasicVerificationRequest(options.target.modelName),
+		options,
+	);
+	return endpoint;
+}
+
+async function runPostQuantumTlsCheck(
+	options: RunModelVerificationOptions,
+): Promise<ProviderModelVerificationCheck> {
+	const { id, label } = POST_QUANTUM_TLS_CHECK;
+	let feedback = "Passed";
+	let failure: string | undefined;
+	try {
+		const probe = await probePostQuantumTls(
+			await verificationEndpoint(options),
+			// A tenant-supplied host stays pinned to public addresses.
+			options.baseUrl ? { lookup: safeOutboundLookup } : {},
+		);
+		switch (probe.status) {
+			case "post-quantum":
+				feedback = `${probe.host} negotiated ${probe.group}.`;
+				break;
+			case "classical":
+				failure = `${probe.host} negotiated only ${probe.group} over ${probe.protocol} and refused every post-quantum hybrid key exchange. Enable X25519MLKEM768 on TLS 1.3, for example with OpenSSL 3.5 or later, or a CDN or load balancer that offers it.`;
+				break;
+			case "unreachable":
+				failure = `Could not complete a TLS handshake with ${probe.host} (${probe.error}).`;
+				break;
+			case "insecure":
+				failure = `${probe.host} is not served over HTTPS.`;
+				break;
+		}
+	} catch (error) {
+		failure = redactSecrets(
+			(error instanceof Error
+				? error.message
+				: "The endpoint could not be resolved."
+			).slice(0, 500),
+			new Set([options.token]),
+		);
+	}
+	if (!failure) {
+		return { id, label, status: "passed", feedback };
+	}
+	return POST_QUANTUM_TLS_REQUIRED
+		? { id, label, status: "failed", feedback: failure }
+		: {
+				id,
+				label,
+				status: "passed",
+				feedback: "Not required yet.",
+				warning: failure,
+			};
+}
+
+export async function runProviderModelVerification(
+	options: RunModelVerificationOptions,
+): Promise<ModelVerificationRunResult> {
+	const result = options.target.decisions
+		? await runDecisionVerification(options)
+		: await runModelChecks(options);
+	if (!options.checkPostQuantumTls) {
+		return result;
+	}
+	await options.onCheck?.({ ...POST_QUANTUM_TLS_CHECK, status: "running" });
+	const postQuantum = await runPostQuantumTlsCheck(options);
+	await options.onCheck?.(postQuantum);
+	const checks = [...result.checks, postQuantum];
+	const allPassed = result.passed && postQuantum.status === "passed";
+	const failed = checks.filter((check) => check.status === "failed").length;
+	const passed = checks.filter((check) => check.status === "passed").length;
+	const warned = checks.filter(
+		(check) =>
+			check.status === "passed" &&
+			(check.warning || check.optionalWarnings?.length),
+	).length;
+	return {
+		...result,
+		passed: allPassed,
+		checks,
+		summary: allPassed
+			? `${passed} verification check${passed === 1 ? "" : "s"} passed${warned ? ` (${warned} with a warning)` : ""}.`
+			: `${failed} of ${checks.length} verification checks failed.`,
+	};
+}
+
+/** Gates listings once required; older runs without the check must then be repeated. */
+export function hasPostQuantumTlsVerification(
+	checks: ProviderModelVerificationCheck[],
+): boolean {
+	return (
+		!POST_QUANTUM_TLS_REQUIRED ||
+		checks.some(
+			(check) =>
+				// A warning-only pass from before the requirement does not count.
+				check.id === POST_QUANTUM_TLS_CHECK.id &&
+				check.status === "passed" &&
+				!check.warning,
+		)
+	);
 }
 
 // Admin-initiated runs belong to no carrier, so they get their own fixed
@@ -2276,7 +2417,17 @@ export async function prepareProviderModelVerificationRequest(
 	requestOptions[23] = webSearchTool;
 	requestOptions[24] = reasoningBudget;
 	requestOptions[25] = useResponsesApi;
+	// Catalogue flags the target does not freeze (reasoningMode, …) shape the
+	// probe exactly as the gateway serves the mapping.
+	const catalogueMapping = knownProvider
+		? catalogueMappingFor({
+				modelId: options.target.modelName,
+				providerId: options.target.providerId,
+				region: options.target.region,
+			})
+		: undefined;
 	requestOptions[36] = {
+		...catalogueMapping,
 		providerId: awsBedrockMessages ? provider : (transportProvider as Provider),
 		externalId: options.target.externalId,
 		streaming: options.target.streaming,
@@ -2286,14 +2437,19 @@ export async function prepareProviderModelVerificationRequest(
 		jsonOutputSchema: options.target.jsonOutputSchema,
 		reasoning: options.target.reasoning,
 		reasoningMaxTokens: options.target.reasoningMaxTokens,
-		reasoningEfforts: options.target.reasoningEfforts as
-			ReasoningEffort[] | undefined,
-		supportedToolChoices: options.target.supportedToolChoices ?? undefined,
+		reasoningEfforts:
+			(options.target.reasoningEfforts as ReasoningEffort[] | null) ??
+			catalogueMapping?.reasoningEfforts,
+		supportedToolChoices:
+			options.target.supportedToolChoices ??
+			catalogueMapping?.supportedToolChoices,
 		webSearch: options.target.webSearch,
-		webSearchFormat: options.target.webSearchFormat ?? undefined,
+		webSearchFormat:
+			options.target.webSearchFormat ?? catalogueMapping?.webSearchFormat,
 		region: options.target.region ?? undefined,
 	};
-	requestOptions[40] = options.target.webSearchFormat ?? undefined;
+	requestOptions[40] =
+		options.target.webSearchFormat ?? catalogueMapping?.webSearchFormat;
 	let payload = await prepareRequestBody(...requestOptions);
 	// The OpenAI Responses body always carries a reasoning block (every OpenAI
 	// model on that surface reasons). A carrier listing that declares no

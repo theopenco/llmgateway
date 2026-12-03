@@ -25,6 +25,8 @@ import { useUser } from "@/hooks/useUser";
 import { useAuth } from "@/lib/auth-client";
 import { useAuthErrorToast } from "@/lib/auth-errors";
 
+import { getSafeAuthRedirect } from "@llmgateway/shared/auth-redirect";
+
 const formSchema = z.object({
 	email: z.string().email({ message: "Please enter a valid email address" }),
 	password: z
@@ -32,23 +34,16 @@ const formSchema = z.object({
 		.min(8, { message: "Password must be at least 8 characters" }),
 });
 
-function getSafeRedirectUrl(url: string | null): string {
-	if (!url) {
-		return "/dashboard";
-	}
-	if (url.startsWith("/") && !url.startsWith("//")) {
-		return url;
-	}
-	return "/dashboard";
-}
-
 function LoginForm() {
 	const queryClient = useQueryClient();
 	const router = useRouter();
 	const searchParams = useSearchParams();
 	const [isLoading, setIsLoading] = useState(false);
 	const { signIn } = useAuth();
-	const returnUrl = getSafeRedirectUrl(searchParams.get("returnUrl"));
+	const returnUrl = getSafeAuthRedirect(
+		searchParams.get("returnUrl"),
+		"/dashboard",
+	);
 
 	useUser({ redirectTo: returnUrl, redirectWhen: "authenticated" });
 	useAuthErrorToast();

@@ -271,6 +271,8 @@ export {
 	parseModelErrorRateAlertsSettings,
 } from "./model-error-rate-alerts.js";
 
+export { DAILY_VERIFICATION_CATALOGUE_SETTING_ID } from "./daily-model-verification.js";
+
 export {
 	FAILING_CREDENTIAL_ERROR_RATE,
 	FAILING_CREDENTIAL_MIN_REQUESTS,
@@ -296,10 +298,12 @@ export {
 export {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_CLASSIFIERS,
+	CONTENT_FILTER_CSAM_CATEGORY,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CONTENT_FILTER_SETTING_ID,
 	contentFilterSettingsSchema,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
+	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,

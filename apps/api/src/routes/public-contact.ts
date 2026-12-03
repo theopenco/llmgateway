@@ -23,19 +23,34 @@ import {
 	replyToEmail,
 } from "@llmgateway/shared/email";
 import { normalizeEmail } from "@llmgateway/shared/email-unsubscribe";
+import {
+	ENTERPRISE_CONTACT_NEEDS,
+	ENTERPRISE_CONTACT_SEATS,
+	enterpriseContactFreePlanReason,
+	enterpriseContactNeedLabels,
+} from "@llmgateway/shared/enterprise-contact";
 
 import type { ServerTypes } from "@/vars.js";
 
 export const publicContact = new OpenAPIHono<ServerTypes>();
 
 const contactFormSchema = z.object({
-	name: z.string().min(2, "Name must be at least 2 characters").optional(),
+	name: z
+		.string()
+		.min(2, "Name must be at least 2 characters")
+		.max(200)
+		.optional(),
 	email: z.string().email("Invalid email address"),
-	country: z.string().min(1, "Please select a country").optional(),
-	size: z.string().min(1, "Please select company size"),
+	country: z.string().min(1, "Please select a country").max(100).optional(),
+	size: z.string().min(1, "Please select company size").max(100),
+	seats: z.enum(ENTERPRISE_CONTACT_SEATS).optional(),
+	needs: z
+		.array(z.enum(ENTERPRISE_CONTACT_NEEDS))
+		.max(ENTERPRISE_CONTACT_NEEDS.length)
+		.optional(),
 	deployment: z.enum(["self_host", "cloud", "not_sure"]).optional(),
 	message: z.string().max(5000).optional(),
-	honeypot: z.string().optional(),
+	honeypot: z.string().max(1000).optional(),
 	timestamp: z.number().optional(),
 });
 
@@ -59,6 +74,8 @@ const contactResponseSchema = z.object({
 
 const RATE_LIMIT_MAX = 3;
 const RATE_LIMIT_WINDOW_SECONDS = 60 * 60; // 1 hour
+// Stored submissions (rejected ones included) one client can create per hour.
+const STORED_SUBMISSIONS_PER_HOUR = 20;
 // Confirmation emails one mailbox can be sent per day.
 const CONFIRMATIONS_PER_EMAIL_PER_DAY = 3;
 const DAY_SECONDS = 24 * 60 * 60;
@@ -189,9 +206,29 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 		country:
 			body.country ?? getCountryFromHeaders(c.req.raw.headers) ?? "Unknown",
 		message: body.message?.trim() ?? "",
+		needs: body.needs ? [...new Set(body.needs)] : undefined,
 	};
 	const ipAddress = getClientIpFromContext(c);
 	const userAgent = c.req.header("User-Agent") ?? null;
+
+	// Use IP when available; fall back to email so unknown-IP requests don't
+	// share a single rate-limit bucket that any client can exhaust.
+	const rateLimitKey = ipAddress ?? `email:${validatedData.email}`;
+	const withinStorageLimit = await consumeRateLimit(
+		`contact_storage_rate_limit:${rateLimitKey}`,
+		STORED_SUBMISSIONS_PER_HOUR,
+		RATE_LIMIT_WINDOW_SECONDS,
+	);
+	if (!withinStorageLimit) {
+		return c.json(
+			{
+				success: false,
+				message:
+					"Too many submissions. Please try again later (max 3 per hour)",
+			},
+			429,
+		);
+	}
 
 	let submission: { id: string };
 	try {
@@ -202,6 +239,8 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 				email: validatedData.email,
 				country: validatedData.country,
 				size: validatedData.size,
+				seats: validatedData.seats ?? null,
+				needs: validatedData.needs ?? null,
 				deployment: validatedData.deployment ?? null,
 				message: validatedData.message,
 				honeypot: validatedData.honeypot ?? null,
@@ -251,11 +290,20 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 		}
 	}
 
-	// Use IP when available; fall back to email so unknown-IP requests don't
-	// share a single rate-limit bucket that any client can exhaust.
-	const rateLimitKey = ipAddress ?? `email:${validatedData.email}`;
-	const canSubmit = await checkRateLimit(rateLimitKey);
-	if (!canSubmit) {
+	// The form already points these teams to the free plan instead of a call.
+	if (enterpriseContactFreePlanReason(validatedData)) {
+		await updateSubmissionStatus(submission.id, "rejected", "free_plan_fit");
+		return c.json(
+			{
+				success: false,
+				message:
+					"LLM Gateway is free for what you need. Sign up at llmgateway.io to get started.",
+			},
+			400,
+		);
+	}
+
+	if (!(await checkRateLimit(rateLimitKey))) {
 		await updateSubmissionStatus(submission.id, "rejected", "rate_limited");
 		return c.json(
 			{
@@ -360,6 +408,7 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 
 function buildSalesEmailHtml(submission: Submission): string {
 	const deployment = deploymentLabel(submission.deployment ?? undefined);
+	const needs = enterpriseContactNeedLabels(submission.needs).join(", ");
 	return `
 		<html>
 			<head>
@@ -398,6 +447,24 @@ function buildSalesEmailHtml(submission: Submission): string {
 						<div class="label">Company Size:</div>
 						<div class="value">${escapeHtml(submission.size)}</div>
 					</div>
+
+					${
+						submission.seats
+							? `<div class="field">
+						<div class="label">Seats:</div>
+						<div class="value">${escapeHtml(submission.seats)}</div>
+					</div>`
+							: ""
+					}
+
+					${
+						needs
+							? `<div class="field">
+						<div class="label">Looking for:</div>
+						<div class="value">${escapeHtml(needs)}</div>
+					</div>`
+							: ""
+					}
 
 					${
 						deployment
@@ -462,6 +529,8 @@ async function deliverToSales(submission: Submission): Promise<void> {
 		email: submission.email,
 		country: submission.country,
 		size: submission.size,
+		seats: submission.seats,
+		needs: enterpriseContactNeedLabels(submission.needs).join(", ") || null,
 		deployment: deploymentLabel(submission.deployment ?? undefined),
 		message: submission.message,
 		ipAddress: submission.ipAddress,

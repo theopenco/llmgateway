@@ -16,7 +16,10 @@ import {
 	smokeTestListing,
 	fileVerifiedProviderKey,
 } from "@/lib/airside-carrier-keys.js";
-import { assertListingContextSize } from "@/lib/airside-context-size.js";
+import {
+	assertListingContextSize,
+	assertListingMaxOutput,
+} from "@/lib/airside-context-size.js";
 import {
 	assertDecisionMetadataEdit,
 	assertDecisionPricing,
@@ -114,6 +117,7 @@ import { sendTransactionalEmail } from "@/utils/email.js";
 
 import {
 	hasMessageContentVerification,
+	hasPostQuantumTlsVerification,
 	DAILY_MODEL_VERIFICATION_PREFIX,
 	autoApprovedFilingFields,
 	materializeAirsideModel,
@@ -2825,7 +2829,7 @@ airside.openapi(queueNewModelVerification, async (c) => {
 		});
 		claim.pendingProviderKeyId = refreshed!.pendingProviderKeyId;
 	}
-	const credential = await resolveVerificationCredential(target, claim);
+	await resolveVerificationCredential(target, claim);
 	let verification: ModelVerificationRow;
 	try {
 		verification = await db.transaction(async (tx) => {
@@ -2859,7 +2863,6 @@ airside.openapi(queueNewModelVerification, async (c) => {
 					target,
 
 					requestedBy: user.id,
-					credentialSource: credential.credentialSource,
 				},
 				tx,
 			);
@@ -2978,7 +2981,7 @@ airside.openapi(queueExistingModelVerification, async (c) => {
 		},
 		await listingDeclaresPromptCaching(model.id),
 	);
-	const credential = await resolveVerificationCredential(target, claim);
+	await resolveVerificationCredential(target, claim);
 	let verification: ModelVerificationRow;
 	try {
 		verification = await enqueueModelVerification({
@@ -2987,7 +2990,6 @@ airside.openapi(queueExistingModelVerification, async (c) => {
 			target,
 
 			requestedBy: user.id,
-			credentialSource: credential.credentialSource,
 		});
 	} catch (error) {
 		if (isUniqueViolation(error)) {
@@ -3201,6 +3203,7 @@ airside.openapi(createModel, async (c) => {
 		body.providerId,
 		body.contextSize,
 	);
+	assertListingMaxOutput(body.modelName, body.maxOutput, body.contextSize);
 	const verification = await db.query.providerModelVerification.findFirst({
 		where: { id: { eq: body.verificationId } },
 	});
@@ -3230,7 +3233,8 @@ airside.openapi(createModel, async (c) => {
 	});
 	if (
 		!verificationTargetsMatch(verification.target, target) ||
-		!hasMessageContentVerification(target, verification.checks)
+		!hasMessageContentVerification(target, verification.checks) ||
+		!hasPostQuantumTlsVerification(verification.checks)
 	) {
 		throw new HTTPException(409, {
 			message:
@@ -3437,9 +3441,10 @@ airside.openapi(importCatalogueModels, async (c) => {
 		// the interface view restores them.
 		const mapping = found as ProviderModelMapping;
 		// A listing carries one flat price pair. A catalogue mapping with
-		// context-length bands or per-region rates cannot be represented by
-		// one, and importing it anyway would bill every request outside the
-		// base band at the wrong rate — so those stay on the catalogue.
+		// context-length bands, per-region rates or peak-hour rates cannot be
+		// represented by one, and importing it anyway would bill every request
+		// outside the base band at the wrong rate — so those stay on the
+		// catalogue. Per-image and per-second prices carry over to listings.
 		const apiFormat = mapping.apiFormat ?? "provider-native";
 		if (
 			listed.has(model.id) ||
@@ -3451,7 +3456,8 @@ airside.openapi(importCatalogueModels, async (c) => {
 			!mapping.inputPrice ||
 			!mapping.outputPrice ||
 			(mapping.pricingTiers?.length ?? 0) > 0 ||
-			(mapping.regions?.length ?? 0) > 0
+			(mapping.regions?.length ?? 0) > 0 ||
+			mapping.peakPricing
 		) {
 			skipped.push(model.id);
 			continue;
@@ -3568,10 +3574,17 @@ airside.openapi(updateModel, async (c) => {
 	// Any edit must leave the listing with an acceptable window, so listings
 	// filed before the check get fixed the next time they change.
 	if (Object.keys(updates).length > 0) {
+		const contextSize =
+			"contextSize" in updates ? updates.contextSize : model.contextSize;
 		await assertListingContextSize(
 			model.modelName,
 			model.providerId,
-			"contextSize" in updates ? updates.contextSize : model.contextSize,
+			contextSize,
+		);
+		assertListingMaxOutput(
+			model.modelName,
+			"maxOutput" in updates ? updates.maxOutput : model.maxOutput,
+			contextSize,
 		);
 	}
 	// Claiming more than the listing does — a new capability, a higher
@@ -3826,7 +3839,8 @@ async function requirePassingPreflight(
 	if (
 		latest?.status !== "passed" ||
 		!verificationTargetCovers(latest.target, required) ||
-		!hasMessageContentVerification(required, latest.checks)
+		!hasMessageContentVerification(required, latest.checks) ||
+		!hasPostQuantumTlsVerification(latest.checks)
 	) {
 		throw new HTTPException(409, {
 			message: `Run preflight on this model as you are submitting it, and let it pass, before you ${action}.`,
@@ -4420,47 +4434,47 @@ airside.openapi(statsRoute, async (c) => {
 	// malformed request is not the provider's error.
 	const errorSum = sql<number>`COALESCE(SUM(${mph.gatewayErrorCount} + ${mph.upstreamErrorCount}), 0)::int`;
 
-	const [totalsRow] = await db
-		.select({
-			requestCount: sql<number>`COALESCE(SUM(${mph.requestCount}), 0)::int`,
-			errorCount: errorSum,
-			cacheCount: sql<number>`COALESCE(SUM(${mph.cacheCount}), 0)::int`,
-			inputTokens: sql<number>`COALESCE(SUM(${mph.inputTokens}), 0)::float8`,
-			outputTokens: sql<number>`COALESCE(SUM(${mph.outputTokens}), 0)::float8`,
-			totalTokens: sql<number>`COALESCE(SUM(${mph.totalTokens}), 0)::float8`,
-			cost: sql<number>`COALESCE(SUM(${mph.cost}), 0)::float8`,
-		})
-		.from(mph)
-		.where(whereClause);
-
-	const byModelRows = await db
-		.select({
-			providerId: mph.usedProvider,
-			model: mph.usedModel,
-			requestCount: sql<number>`SUM(${mph.requestCount})::int`,
-			errorCount: errorSum,
-			inputTokens: sql<number>`SUM(${mph.inputTokens})::float8`,
-			outputTokens: sql<number>`SUM(${mph.outputTokens})::float8`,
-			cost: sql<number>`SUM(${mph.cost})::float8`,
-		})
-		.from(mph)
-		.where(whereClause)
-		.groupBy(mph.usedProvider, mph.usedModel)
-		.orderBy(desc(sql`SUM(${mph.cost})`));
-
 	const dayExpr = sql<string>`date_trunc('day', ${mph.hourTimestamp})`;
-	const dailyRows = await db
-		.select({
-			day: dayExpr,
-			requestCount: sql<number>`SUM(${mph.requestCount})::int`,
-			errorCount: errorSum,
-			outputTokens: sql<number>`SUM(${mph.outputTokens})::float8`,
-			cost: sql<number>`SUM(${mph.cost})::float8`,
-		})
-		.from(mph)
-		.where(whereClause)
-		.groupBy(dayExpr)
-		.orderBy(dayExpr);
+	const [[totalsRow], byModelRows, dailyRows] = await Promise.all([
+		db
+			.select({
+				requestCount: sql<number>`COALESCE(SUM(${mph.requestCount}), 0)::int`,
+				errorCount: errorSum,
+				cacheCount: sql<number>`COALESCE(SUM(${mph.cacheCount}), 0)::int`,
+				inputTokens: sql<number>`COALESCE(SUM(${mph.inputTokens}), 0)::float8`,
+				outputTokens: sql<number>`COALESCE(SUM(${mph.outputTokens}), 0)::float8`,
+				totalTokens: sql<number>`COALESCE(SUM(${mph.totalTokens}), 0)::float8`,
+				cost: sql<number>`COALESCE(SUM(${mph.cost}), 0)::float8`,
+			})
+			.from(mph)
+			.where(whereClause),
+		db
+			.select({
+				providerId: mph.usedProvider,
+				model: mph.usedModel,
+				requestCount: sql<number>`SUM(${mph.requestCount})::int`,
+				errorCount: errorSum,
+				inputTokens: sql<number>`SUM(${mph.inputTokens})::float8`,
+				outputTokens: sql<number>`SUM(${mph.outputTokens})::float8`,
+				cost: sql<number>`SUM(${mph.cost})::float8`,
+			})
+			.from(mph)
+			.where(whereClause)
+			.groupBy(mph.usedProvider, mph.usedModel)
+			.orderBy(desc(sql`SUM(${mph.cost})`)),
+		db
+			.select({
+				day: dayExpr,
+				requestCount: sql<number>`SUM(${mph.requestCount})::int`,
+				errorCount: errorSum,
+				outputTokens: sql<number>`SUM(${mph.outputTokens})::float8`,
+				cost: sql<number>`SUM(${mph.cost})::float8`,
+			})
+			.from(mph)
+			.where(whereClause)
+			.groupBy(dayExpr)
+			.orderBy(dayExpr),
+	]);
 
 	return c.json({
 		days,
@@ -4514,11 +4528,28 @@ const listPayouts = createRoute({
 	},
 });
 
+/**
+ * Carriers of the company on the payout mode. Postpaid carriers also get
+ * statements, but those only track the carrier's invoice for our admins.
+ */
+async function payoutCarrierIds(providerCompanyId: string) {
+	const claims = await db.query.providerClaim.findMany({
+		where: {
+			providerCompanyId: { eq: providerCompanyId },
+			billingMode: { eq: "payout" },
+			status: { in: ["active", "revoked"] },
+		},
+		columns: { providerId: true },
+	});
+	return new Set(claims.map((claim) => claim.providerId));
+}
+
 airside.openapi(listPayouts, async (c) => {
 	const user = requireUser(c.get("user"));
 	const { providerCompanyId } = c.req.valid("query");
 	await requireCompanyMembership(user.id, providerCompanyId);
-	const rows = await db
+	const carrierIds = await payoutCarrierIds(providerCompanyId);
+	const allRows = await db
 		.select()
 		.from(tables.airsidePayoutStatement)
 		.where(
@@ -4528,6 +4559,7 @@ airside.openapi(listPayouts, async (c) => {
 			desc(tables.airsidePayoutStatement.periodStart),
 			tables.airsidePayoutStatement.providerId,
 		);
+	const rows = allRows.filter((row) => carrierIds.has(row.providerId));
 	const names = await carrierNames(rows);
 	return c.json({
 		statements: rows.map((row) => serializePayoutStatement(row, names)),
@@ -4573,7 +4605,10 @@ airside.openapi(payoutReport, async (c) => {
 	const row = await db.query.airsidePayoutStatement.findFirst({
 		where: { id: { eq: id }, providerCompanyId: { eq: providerCompanyId } },
 	});
-	if (!row) {
+	if (
+		!row ||
+		!(await payoutCarrierIds(providerCompanyId)).has(row.providerId)
+	) {
 		throw new HTTPException(404, { message: "Statement not found" });
 	}
 	const models = await airsideCarrierTrafficByModel(

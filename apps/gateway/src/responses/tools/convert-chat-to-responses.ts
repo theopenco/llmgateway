@@ -191,6 +191,7 @@ export interface ResponsesEchoRequest {
 	safety_identifier?: string;
 	prompt_cache_key?: string;
 	prompt_cache_retention?: "in_memory" | "24h";
+	include?: string[];
 }
 
 /**
@@ -279,7 +280,8 @@ export function resolveReasoningContext(
 /**
  * Normalize chat-completions-style annotations to the Responses API shape:
  * chat nests citation fields under `url_citation`, the Responses API flattens
- * them onto the annotation object.
+ * them onto the annotation object. OpenAI requires title, start_index and
+ * end_index; a source with no position in the text gets the span 0–0.
  */
 export function normalizeAnnotationsToResponses(
 	annotations: Array<Record<string, unknown>> | undefined,
@@ -288,18 +290,92 @@ export function normalizeAnnotationsToResponses(
 		return [];
 	}
 	return annotations.map((annotation) => {
+		if (annotation.type !== "url_citation") {
+			return annotation;
+		}
+		const citation =
+			annotation.url_citation && typeof annotation.url_citation === "object"
+				? (annotation.url_citation as Record<string, unknown>)
+				: annotation;
+		return {
+			type: "url_citation",
+			...citation,
+			title: citation.title ?? citation.url,
+			start_index: citation.start_index ?? 0,
+			end_index: citation.end_index ?? 0,
+		};
+	});
+}
+
+export const WEB_SEARCH_SOURCES_INCLUDE = "web_search_call.action.sources";
+
+/**
+ * Unique URLs of the `url_citation` annotations, in order. OpenAI appends
+ * utm_source=openai to the URLs it cites inline but not to its sources, so it
+ * is dropped to match them.
+ */
+export function webSearchSourceUrls(
+	annotations: Array<Record<string, unknown>>,
+): string[] {
+	const urls = new Set<string>();
+	for (const annotation of annotations) {
 		if (
 			annotation.type === "url_citation" &&
-			annotation.url_citation &&
-			typeof annotation.url_citation === "object"
+			typeof annotation.url === "string"
 		) {
-			return {
-				type: "url_citation",
-				...(annotation.url_citation as Record<string, unknown>),
-			};
+			urls.add(withoutOpenAiUtm(annotation.url));
 		}
-		return annotation;
-	});
+	}
+	return [...urls];
+}
+
+// Edits the string rather than the parsed URL so the rest of the query keeps
+// its encoding.
+function withoutOpenAiUtm(url: string): string {
+	return url.replace(/([?&])utm_source=openai(&|#|$)/, (_, separator, end) =>
+		end === "&" ? separator : end,
+	);
+}
+
+/**
+ * The `web_search_call` output item OpenAI returns for a search. Providers do
+ * not report their queries through the chat layer, so `query` is empty;
+ * `sources` lists the pages the search read and, as upstream, is only present
+ * with include:["web_search_call.action.sources"].
+ */
+export function buildWebSearchCallItem(
+	id: string,
+	urls: string[],
+	request: ResponsesEchoRequest | undefined,
+): ResponsesApiOutput {
+	return {
+		type: "web_search_call",
+		id,
+		status: "completed",
+		action: {
+			type: "search",
+			query: "",
+			...(request?.include?.includes(WEB_SEARCH_SOURCES_INCLUDE)
+				? { sources: urls.map((url) => ({ type: "url", url })) }
+				: {}),
+		},
+	};
+}
+
+const DATA_IMAGE_HEADER = /^data:image\/[\w+.-]+;base64$/;
+
+/**
+ * The base64 payload of an image data URL, or null. Generated images run to
+ * several megabytes, so split on the comma rather than capturing the payload
+ * with a regex, which exhausts the stack on inputs that size.
+ */
+export function getDataImageBase64(url: string): string | null {
+	const comma = url.indexOf(",");
+	if (comma === -1 || !DATA_IMAGE_HEADER.test(url.slice(0, comma))) {
+		return null;
+	}
+	const base64 = url.slice(comma + 1);
+	return base64.length > 0 ? base64 : null;
 }
 
 /**
@@ -352,6 +428,15 @@ export function convertChatResponseToResponses(
 			id: `rs_${shortid(24)}`,
 			summary: [{ type: "summary_text", text: message.reasoning }],
 		});
+	}
+
+	// The search that produced the citations, ahead of the message as upstream.
+	const annotations = normalizeAnnotationsToResponses(message?.annotations);
+	const sourceUrls = webSearchSourceUrls(annotations);
+	if (sourceUrls.length > 0) {
+		output.push(
+			buildWebSearchCallItem(`ws_${shortid(24)}`, sourceUrls, request),
+		);
 	}
 
 	// Build message output. Providers may emit several phased assistant
@@ -410,9 +495,7 @@ export function convertChatResponseToResponses(
 				text: item.text,
 				// Annotations aren't attributable to a specific item on the chat
 				// surface; keep them on the last (final) message.
-				annotations: isLast
-					? normalizeAnnotationsToResponses(message?.annotations)
-					: [],
+				annotations: isLast ? annotations : [],
 			},
 		],
 		...(item.phase ? { phase: item.phase } : {}),
@@ -456,15 +539,15 @@ export function convertChatResponseToResponses(
 		if (typeof url !== "string") {
 			continue;
 		}
-		const match = url.match(/^data:image\/[\w+.-]+;base64,(.+)$/s);
-		if (!match) {
+		const base64 = getDataImageBase64(url);
+		if (!base64) {
 			continue;
 		}
 		output.push({
 			type: "image_generation_call",
 			id: `ig_${shortid(24)}`,
 			status: "completed",
-			result: match[1],
+			result: base64,
 		});
 	}
 

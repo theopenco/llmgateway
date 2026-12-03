@@ -6,12 +6,15 @@ import type {
 	SerializedApiKeyIamRule,
 } from "@llmgateway/db";
 import type { ApiKeyLimitConstraints } from "@llmgateway/shared";
+import type { EnterpriseFeature } from "@llmgateway/shared/enterprise-features";
 
 // `role` is the authenticated user's role in the org, populated by GET /orgs so
 // the dashboard can gate org-level UI for project-scoped "developer" members.
 export type Organization = SerializedOrganization & {
 	role?: "owner" | "admin" | "project_admin" | "developer";
 	enterpriseAccess?: boolean;
+	// Effective enterprise features; see `hasEnterpriseFeature`.
+	enterpriseFeatures?: EnterpriseFeature[];
 };
 export type Project = SerializedProject;
 export type User = SerializedUser | null;

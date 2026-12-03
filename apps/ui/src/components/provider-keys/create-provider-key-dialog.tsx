@@ -23,6 +23,7 @@ import {
 } from "@/lib/components/select";
 import { Switch } from "@/lib/components/switch";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { usePostHog } from "@/lib/posthog";
 
@@ -151,7 +152,10 @@ export function CreateProviderKeyDialog({
 	// Exclude the gateway itself and stealth providers (no default base URL):
 	// users can't configure a stealth provider key because the platform behind
 	// it is undisclosed, so hide them from the selector entirely.
-	const isEnterprise = selectedOrganization.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"custom_providers",
+	);
 	const availableProviders = providerChoices
 		.filter(
 			(provider) =>
@@ -398,7 +402,7 @@ export function CreateProviderKeyDialog({
 						description: "The provider key has been validated and saved.",
 					});
 					void queryClient.invalidateQueries({ queryKey });
-					setOpen(false);
+					handleClose();
 				},
 				onError: (error: unknown) => {
 					setIsValidating(false);
@@ -444,6 +448,7 @@ export function CreateProviderKeyDialog({
 			setToken("");
 			setDescription("");
 			setAzureResource("");
+			setAzureAnthropicResource("");
 			setAzureApiVersion("2024-10-21");
 			setAzureDeploymentType("ai-foundry");
 			setAzureValidationModel("gpt-4o-mini");
@@ -458,7 +463,10 @@ export function CreateProviderKeyDialog({
 	};
 
 	return (
-		<Dialog open={open} onOpenChange={setOpen}>
+		<Dialog
+			open={open}
+			onOpenChange={(next) => (next ? setOpen(true) : handleClose())}
+		>
 			<DialogTrigger asChild>{children}</DialogTrigger>
 			<DialogContent className="sm:max-w-[500px]">
 				<DialogHeader>

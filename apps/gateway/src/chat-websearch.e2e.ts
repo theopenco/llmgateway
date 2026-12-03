@@ -12,7 +12,10 @@ import {
 	validateLogByRequestId,
 	webSearchModels,
 } from "@/chat-helpers.e2e.js";
-import { readAll } from "@/test-utils/test-helpers.js";
+import {
+	readAll,
+	waitForBilledWebSearchLog,
+} from "@/test-utils/test-helpers.js";
 
 import { createWebSearchVerificationRequest } from "@llmgateway/actions";
 import {
@@ -29,8 +32,7 @@ const describeWebSearch = testWebSearch ? describe : describe.skip;
 // DashScope's OpenAI-compatible protocol does not return search sources at all
 // (no `search_info`, regardless of enable_source/enable_citation), so the
 // providers backed by it can report that a search ran but never where it read.
-// DeepSeek's Responses API returns no `url_citation` annotations either.
-const providersWithoutWebSearchAnnotations = ["zai/", "alibaba/", "deepseek/"];
+const providersWithoutWebSearchAnnotations = ["alibaba/"];
 
 // Every case here asserts that a search actually ran, so every case demands
 // one. Providers that elect their own searches are unaffected — the directive
@@ -46,6 +48,16 @@ const expectedWebSearchEngine = (providers: ProviderModelMapping[]) =>
 		: providers[0].providerId;
 const expectedWebSearchType = (providers: ProviderModelMapping[]) =>
 	usesGatewayWebSearch(providers[0]) ? "gateway" : "native";
+
+// Gateway-run search logs each model call as `<requestId>-ws<n>` and bills
+// the searches on the call that read them.
+const searchLog = async (
+	requestId: string,
+	providers: ProviderModelMapping[],
+) =>
+	usesGatewayWebSearch(providers[0])
+		? await waitForBilledWebSearchLog(requestId)
+		: await validateLogByRequestId(requestId);
 
 const expectsWebSearchAnnotations = (model: string) =>
 	!providersWithoutWebSearchAnnotations.some((prefix) =>
@@ -94,7 +106,7 @@ describeWebSearch("e2e web search", getConcurrentTestOptions(), () => {
 			expect(message.content.length).toBeGreaterThan(0);
 
 			// Validate logs
-			const log = await validateLogByRequestId(requestId);
+			const log = await searchLog(requestId, providers);
 			expect(log.streamed).toBe(false);
 
 			// Verify web search was used and cost is tracked
@@ -118,6 +130,10 @@ describeWebSearch("e2e web search", getConcurrentTestOptions(), () => {
 				expect(citation.url_citation).toHaveProperty("url");
 				expect(typeof citation.url_citation.url).toBe("string");
 				expect(citation.url_citation.url).toMatch(/^https?:\/\//);
+				// OpenAI requires title and both indices.
+				expect(typeof citation.url_citation.title).toBe("string");
+				expect(typeof citation.url_citation.start_index).toBe("number");
+				expect(typeof citation.url_citation.end_index).toBe("number");
 			}
 
 			if (logMode) {
@@ -143,7 +159,7 @@ describeWebSearch("e2e web search", getConcurrentTestOptions(), () => {
 	test.each(webSearchModels)(
 		"web search responses api $model",
 		{ timeout: 300000 }, // Increase timeout for web search
-		async ({ model }) => {
+		async ({ model, providers }) => {
 			const requestId = generateTestRequestId();
 			const res = await app.request("/v1/responses", {
 				method: "POST",
@@ -163,6 +179,7 @@ describeWebSearch("e2e web search", getConcurrentTestOptions(), () => {
 						},
 					],
 					tool_choice: FORCE_WEB_SEARCH,
+					include: ["web_search_call.action.sources"],
 				}),
 			});
 
@@ -190,8 +207,33 @@ describeWebSearch("e2e web search", getConcurrentTestOptions(), () => {
 				.join("");
 			expect(text.length).toBeGreaterThan(0);
 
+			if (expectsWebSearchAnnotations(model)) {
+				// Upstream format: a web_search_call item listing its sources, and
+				// url_citation annotations with every required field.
+				const searchCall = json.output.find(
+					(item: { type: string }) => item.type === "web_search_call",
+				);
+				expect(searchCall).toMatchObject({
+					status: "completed",
+					action: { type: "search" },
+				});
+				expect(searchCall.action.sources.length).toBeGreaterThan(0);
+				expect(searchCall.action.sources[0]).toMatchObject({
+					type: "url",
+					url: expect.stringMatching(/^https?:\/\//),
+				});
+				const citation = message.content[0].annotations[0];
+				expect(citation).toMatchObject({
+					type: "url_citation",
+					url: expect.stringMatching(/^https?:\/\//),
+					title: expect.any(String),
+					start_index: expect.any(Number),
+					end_index: expect.any(Number),
+				});
+			}
+
 			// Validate logs
-			const log = await validateLogByRequestId(requestId);
+			const log = await searchLog(requestId, providers);
 
 			// Verify web search was used and cost is tracked
 			expect(log).toHaveProperty("webSearchCost");
@@ -265,7 +307,7 @@ describeWebSearch("e2e web search", getConcurrentTestOptions(), () => {
 			expect(contentChunks.length).toBeGreaterThan(0);
 
 			// Validate logs
-			const log = await validateLogByRequestId(requestId);
+			const log = await searchLog(requestId, providers);
 			expect(log.streamed).toBe(true);
 
 			// Verify web search was used and cost is tracked

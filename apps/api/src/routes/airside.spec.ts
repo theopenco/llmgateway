@@ -23,6 +23,7 @@ import {
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
+	getReferenceMaxOutput,
 	models as catalogueModels,
 	REASONING_EFFORTS,
 	type ModelDefinition,
@@ -155,6 +156,7 @@ async function passPreflight(
 				label: "Message content compatibility",
 				status: "passed",
 			},
+			{ id: "post_quantum_tls", label: "Post-quantum TLS", status: "passed" },
 		],
 		status: "passed",
 		completedAt: new Date(),
@@ -294,6 +296,11 @@ async function createModel(
 			{
 				id: "message_content",
 				label: "Message content compatibility",
+				status: "passed" as const,
+			},
+			{
+				id: "post_quantum_tls",
+				label: "Post-quantum TLS",
 				status: "passed" as const,
 			},
 		],
@@ -478,12 +485,15 @@ describe("airside provider portal", () => {
 		};
 		const oss = data.models.find((model) => model.id === "gpt-oss-20b");
 		expect(oss?.family).toBe("openai");
+		const groqOss = catalogueModels
+			.find((model) => model.id === "gpt-oss-20b")
+			?.providers.find((provider) => provider.providerId === "groq");
 		expect(oss?.prices).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
 					providerId: "groq",
-					inputPrice: "0.1e-6",
-					outputPrice: "0.5e-6",
+					inputPrice: groqOss?.inputPrice,
+					outputPrice: groqOss?.outputPrice,
 				}),
 			]),
 		);
@@ -1164,7 +1174,13 @@ describe("airside provider portal", () => {
 		expect(legacyPassed.status).toBe(409);
 		await db
 			.update(tables.providerModelVerification)
-			.set({ target: { ...stored!.target, gatewayExecutionVersion: 1 } })
+			.set({
+				target: { ...stored!.target, gatewayExecutionVersion: 1 },
+				// Post-quantum TLS only warns for now, so a run without it lists.
+				checks: stored!.checks
+					.filter((check) => check.id !== "post_quantum_tls")
+					.map((check) => ({ ...check, status: "passed" as const })),
+			})
 			.where(eq(tables.providerModelVerification.id, stored!.id));
 		const created = await app.request(
 			"/airside/models",
@@ -1756,6 +1772,35 @@ describe("airside provider portal", () => {
 		);
 	});
 
+	it("persists structured JSON, reasoning budget and web search edits", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		const flags = {
+			jsonOutputSchema: true,
+			reasoningMaxTokens: true,
+			webSearch: true,
+		};
+		const patch = async () =>
+			await app.request(
+				`/airside/models/${model.id}`,
+				json(cookie, { reasoning: true, ...flags }, "PATCH"),
+			);
+
+		// Raising them is gated like any other capability.
+		expect((await patch()).status).toBe(409);
+		await passPreflight(model.id);
+		const res = await patch();
+		expect(res.status).toBe(200);
+		expect((await res.json()).model).toMatchObject(flags);
+		const row = await db.query.providerDraftModel.findFirst({
+			where: { id: { eq: model.id } },
+		});
+		expect(row).toMatchObject(flags);
+	});
+
 	it("lists a listing's preflight history without naming our reviewers", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -1952,12 +1997,9 @@ describe("airside provider portal", () => {
 				"PATCH",
 			),
 		);
-		expect(verificationGated.status).toBe(200);
-		expect((await verificationGated.json()).model).toMatchObject({
-			jsonOutputSchema: false,
-			reasoningMaxTokens: false,
-			webSearch: false,
-		});
+		// Raised capabilities need a preflight instead of being dropped.
+		expect(verificationGated.status).toBe(409);
+		expect((await verificationGated.json()).message).toContain("Run preflight");
 
 		// A second filing can't be submitted while one is pending.
 		const doubleFiling = await app.request(
@@ -2040,6 +2082,44 @@ describe("airside provider portal", () => {
 			json(cookie, { contextSize: 200_000 }, "PATCH"),
 		);
 		expect(shrunk.status).toBe(400);
+	});
+
+	it("rejects a listing max output above its window or the model's output cap", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const modelName = "deepseek-v4.1-flash";
+		const contextSize = getReferenceContextSize(modelName)!;
+		const reference = getReferenceMaxOutput(modelName)!;
+		expect(reference).toBeLessThan(contextSize);
+
+		for (const [maxOutput, wording] of [
+			[contextSize + 1, "exceeds the"],
+			[contextSize, "generates elsewhere"],
+		] as const) {
+			const rejected = await createModel(cookie, company.id, {
+				modelName,
+				contextSize,
+				maxOutput,
+			});
+			expect(rejected.status).toBe(400);
+			expect(await rejected.text()).toContain(wording);
+		}
+
+		const created = await createModel(cookie, company.id, {
+			modelName,
+			contextSize,
+			maxOutput: reference,
+		});
+		expect(created.status, await created.clone().text()).toBe(201);
+		const { model } = await created.json();
+		const raised = await app.request(
+			`/airside/models/${model.id}`,
+			json(cookie, { maxOutput: contextSize }, "PATCH"),
+		);
+		expect(raised.status).toBe(400);
 	});
 
 	it("warns reviewers about a pending listing far below the reference window", async () => {
@@ -5022,7 +5102,7 @@ describe("airside provider portal", () => {
 		const { verification } = await queued.json();
 		expect(
 			verification.checks.map((check: { id: string }) => check.id),
-		).toEqual(["basic", "vision"]);
+		).toEqual(["basic", "vision", "post_quantum_tls"]);
 		const stored = await db.query.providerModelVerification.findFirst({
 			where: { id: { eq: verification.id } },
 		});
@@ -5811,6 +5891,22 @@ describe("airside provider portal", () => {
 		expect(imported).toContain("qwen-image-3.0");
 	});
 
+	it("skips catalogue mappings with peak-hour pricing", async () => {
+		await setUserEmail("ops@deepseek.com");
+		const company = await createCompany(cookie, "DeepSeek");
+		await claimProvider(cookie, company.id, "deepseek");
+		await activateClaim("deepseek");
+
+		const res = await app.request(
+			"/airside/models/import",
+			json(cookie, { providerCompanyId: company.id, providerId: "deepseek" }),
+		);
+		expect(res.status).toBe(200);
+		const { imported, skipped } = await res.json();
+		expect(skipped).toContain("deepseek-v4-pro");
+		expect(imported).not.toContain("deepseek-v4-pro");
+	});
+
 	it("round-trips the carrier rate limit scope", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -6367,6 +6463,11 @@ describe("airside provider portal", () => {
 				checks: [
 					{ id: "basic", label: "Basic", status: "passed" },
 					{ id: "message_content", label: "Message content", status: "passed" },
+					{
+						id: "post_quantum_tls",
+						label: "Post-quantum TLS",
+						status: "passed",
+					},
 				],
 				completedAt: new Date(),
 			})

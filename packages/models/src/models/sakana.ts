@@ -136,9 +136,9 @@ export const sakanaModels = [
 			{
 				providerId: "sakana" as const,
 				externalId: "sakana-namazu-v1.0",
-				inputPrice: "0.95e-6",
-				outputPrice: "4e-6",
-				cachedInputPrice: "0.15e-6",
+				inputPrice: "1.9e-6",
+				outputPrice: "6e-6",
+				cachedInputPrice: "0.3e-6",
 				requestPrice: "0",
 				contextSize: 262144,
 				maxOutput: 262144,

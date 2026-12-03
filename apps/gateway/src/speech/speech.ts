@@ -13,7 +13,10 @@ import {
 	getCredentialSetting,
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
-import { buildByokKeyFilter } from "@/chat/tools/resolve-provider-context.js";
+import {
+	buildByokKeyFilter,
+	getAvailableCredits,
+} from "@/chat/tools/resolve-provider-context.js";
 import {
 	getErrorType,
 	isRetryableErrorType,
@@ -73,6 +76,7 @@ import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
 import { usageCost } from "@/lib/usage-cost.js";
+import { toHttpsDashScopeResultUrl } from "@/speech/dashscope-result-url.js";
 import { buildMusicRequestBody, extractMusicAudio } from "@/speech/music.js";
 import {
 	encodeSpeechEvents,
@@ -81,9 +85,11 @@ import {
 
 import { RedirectError } from "@llmgateway/actions";
 import {
+	createUpstreamClientRequestId,
 	getGoogleVertexPublisherModelPath,
 	getOpenAiV1Prefix,
 	getProviderHeaders,
+	getUpstreamRequestId,
 	managedCredentialOptions,
 	providerKeyLabel,
 	readProviderKey,
@@ -413,29 +419,6 @@ function findSpeechMapping(modelId: string): {
 		}
 	}
 	return null;
-}
-
-function getAvailableCredits(
-	organization: InferSelectModel<typeof tables.organization>,
-) {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-
-	return {
-		devPlanCreditsRemaining,
-		chatPlanCreditsRemaining,
-		totalAvailableCredits:
-			regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining,
-	};
 }
 
 async function assertCreditsAvailable(
@@ -979,6 +962,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				selectionScope: upstreamModel,
 				model: modelDefId,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
 				excludedEnvIndices: excludedEnvKeyIndices,
@@ -1013,6 +997,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					selectionScope: upstreamModel,
 					model: modelDefId,
 					variant: envVariant,
+					organizationId: project.organizationId,
 					region: undefined,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
@@ -1162,7 +1147,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 
 	let attempt: SpeechAttempt = await resolveAttempt();
 
-	const describeAttempt = (current: SpeechAttempt) => {
+	const describeAttempt = (
+		current: SpeechAttempt,
+		upstreamClientRequestId?: string | null,
+	) => {
 		// BYOK only when the organization's own key served the attempt; a
 		// platform-managed credential is LLM Gateway's key and bills as credits.
 		const credentialSource: RoutingCredentialSource = current.providerKey
@@ -1199,6 +1187,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				userAgent,
 				rawRequest: rawBody,
 				upstreamRequest: current.requestBody,
+				upstreamClientRequestId,
 			}),
 		};
 	};
@@ -1240,6 +1229,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			signal: c.req.raw.signal,
 			imagesAllowed: classifierAllowed("openai"),
 			classifierAllowed,
+			origin: {
+				endpoint: "speech",
+				model: modelDefId,
+				zeroDataRetention: compliancePolicy?.zeroDataRetention === true,
+			},
 		});
 		tieredContentFilter = started.outcome;
 		pendingTieredContentFilter = started.pending;
@@ -1366,6 +1360,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	try {
 		while (true) {
 			const attemptLogId = shortid();
+			const upstreamClientRequestId = createUpstreamClientRequestId(providerId);
 			const {
 				usedApiKeyHash,
 				credentialSource,
@@ -1373,7 +1368,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				keyLabel,
 				usedProviderKey,
 				baseLogEntry,
-			} = describeAttempt(attempt);
+			} = describeAttempt(attempt, upstreamClientRequestId);
 
 			let upstreamResponse: Response;
 			const fetchSignal = createCombinedSignal(controller);
@@ -1392,6 +1387,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 							...getProviderHeaders(providerId, attempt.usedToken, {
 								requestId,
 								tokenType: attempt.vertexTokenType,
+								clientRequestId: upstreamClientRequestId,
 							}),
 						},
 						body: JSON.stringify(attempt.requestBody),
@@ -1562,6 +1558,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			}
 
 			const duration = Date.now() - startedAt;
+			const upstreamRequestId = getUpstreamRequestId(
+				providerId,
+				upstreamResponse.headers,
+			);
 
 			if (!upstreamResponse.ok) {
 				const upstreamText = await upstreamResponse.text();
@@ -1632,6 +1632,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					{
 						...baseLogEntry,
 						id: willRetry ? attemptLogId : finalLogId,
+						upstreamRequestId,
 						routingMetadata: buildSpeechRoutingMetadata(
 							usedApiKeyHash,
 							credentialSource,
@@ -1761,6 +1762,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						cost: inputCost.plus(outputCost).plus(requestCost).toNumber(),
 					};
 				};
+				// Absent when the app is called in-process instead of through the
+				// Node server.
+				const outgoing = (
+					c.env as { outgoing?: { destroy: () => unknown } } | undefined
+				)?.outgoing;
 				try {
 					const body = await prepareSpeechStream({
 						response: upstreamResponse,
@@ -1769,6 +1775,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						signal: fetchSignal,
 						clientSignal: c.req.raw.signal,
 						abort: () => controller.abort(),
+						interrupt: outgoing ? () => outgoing.destroy() : undefined,
 						// The completion event reports what the stream is billed: it
 						// carries audio, so it is billable.
 						completedUsage: (inputTokens, outputTokens) => {
@@ -1851,6 +1858,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 								{
 									...baseLogEntry,
 									id: finalLogId,
+									upstreamRequestId,
 									routingMetadata: buildSpeechRoutingMetadata(
 										usedApiKeyHash,
 										credentialSource,
@@ -1959,9 +1967,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				let redirectBlocked = false;
 				if (typeof audioUrl === "string" && audioUrl) {
 					try {
-						const audioResponse = await fetchProviderIssuedUrl(audioUrl, {
-							signal: createCombinedSignal(controller),
-						});
+						const audioResponse = await fetchProviderIssuedUrl(
+							toHttpsDashScopeResultUrl(audioUrl),
+							{ signal: createCombinedSignal(controller) },
+						);
 						if (audioResponse.ok) {
 							out = Buffer.from(await audioResponse.arrayBuffer());
 						} else {
@@ -2004,6 +2013,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						{
 							...baseLogEntry,
 							id: finalLogId,
+							upstreamRequestId,
 							routingMetadata: buildSpeechRoutingMetadata(
 								usedApiKeyHash,
 								credentialSource,
@@ -2072,10 +2082,13 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				}
 
 				const characters = request.input.length;
-				const inputCharacterPrice = Number(mapping.inputCharacterPrice ?? "0");
-				const inputCost = characters * inputCharacterPrice;
-				const requestCost = Number(mapping.requestPrice ?? "0");
-				const cost = inputCost + requestCost;
+				const inputCostDecimal = new Decimal(characters).mul(
+					mapping.inputCharacterPrice ?? "0",
+				);
+				const requestCostDecimal = new Decimal(mapping.requestPrice ?? "0");
+				const inputCost = inputCostDecimal.toNumber();
+				const requestCost = requestCostDecimal.toNumber();
+				const cost = inputCostDecimal.plus(requestCostDecimal).toNumber();
 
 				routingAttempts.push(
 					buildRoutingAttempt(
@@ -2098,6 +2111,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					{
 						...baseLogEntry,
 						id: finalLogId,
+						upstreamRequestId,
 						routingMetadata: buildSpeechRoutingMetadata(
 							usedApiKeyHash,
 							credentialSource,
@@ -2216,6 +2230,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					{
 						...baseLogEntry,
 						id: finalLogId,
+						upstreamRequestId,
 						routingMetadata: buildSpeechRoutingMetadata(
 							usedApiKeyHash,
 							credentialSource,
@@ -2310,15 +2325,20 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					? usage.candidatesTokenCount
 					: null;
 
-			const inputPrice = Number(mapping.inputPrice ?? "0");
-			const outputAudioPrice = Number(
+			const inputCostDecimal = new Decimal(promptTokens ?? 0).mul(
+				mapping.inputPrice ?? "0",
+			);
+			const outputCostDecimal = new Decimal(audioOutputTokens ?? 0).mul(
 				mapping.outputAudioPrice ?? mapping.outputPrice ?? "0",
 			);
-			const inputCost = promptTokens !== null ? promptTokens * inputPrice : 0;
-			const outputCost =
-				audioOutputTokens !== null ? audioOutputTokens * outputAudioPrice : 0;
-			const requestCost = Number(mapping.requestPrice ?? "0");
-			const cost = inputCost + outputCost + requestCost;
+			const requestCostDecimal = new Decimal(mapping.requestPrice ?? "0");
+			const inputCost = inputCostDecimal.toNumber();
+			const outputCost = outputCostDecimal.toNumber();
+			const requestCost = requestCostDecimal.toNumber();
+			const cost = inputCostDecimal
+				.plus(outputCostDecimal)
+				.plus(requestCostDecimal)
+				.toNumber();
 			const totalTokens =
 				promptTokens !== null || audioOutputTokens !== null
 					? (promptTokens ?? 0) + (audioOutputTokens ?? 0)
@@ -2345,6 +2365,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				{
 					...baseLogEntry,
 					id: finalLogId,
+					upstreamRequestId,
 					routingMetadata: buildSpeechRoutingMetadata(
 						usedApiKeyHash,
 						credentialSource,

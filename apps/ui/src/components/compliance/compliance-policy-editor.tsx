@@ -10,6 +10,7 @@ import { ComplianceAlertsCard } from "@/app/dashboard/[orgId]/org/compliance/com
 import { ContactSalesCard } from "@/app/dashboard/[orgId]/org/compliance/contact-sales-card";
 import { useCustomProviderSelection } from "@/hooks/useCustomProviders";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
+import { useUpdateOrganization } from "@/hooks/useOrganization";
 import { useTeamMembers } from "@/hooks/useTeam";
 import { useUser } from "@/hooks/useUser";
 import { getApiErrorMessage } from "@/lib/api-error";
@@ -30,6 +31,7 @@ import {
 	TooltipTrigger,
 } from "@/lib/components/tooltip";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
@@ -53,6 +55,7 @@ import {
 	providerLogoUrls,
 	type SelectableProviderOption,
 } from "@llmgateway/shared/components";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { ReactElement } from "react";
 
@@ -245,12 +248,7 @@ export function CompliancePolicyEditor({
 		{},
 	);
 	const providers = providerFacts?.providers ?? catalogueProviders;
-	const updateOrganization = api.useMutation("patch", "/orgs/{id}", {
-		onSuccess: () => {
-			const queryKey = api.queryOptions("get", "/orgs").queryKey;
-			void queryClient.invalidateQueries({ queryKey });
-		},
-	});
+	const updateOrganization = useUpdateOrganization();
 
 	const updateKey = api.useMutation("patch", "/keys/api/{id}", {
 		onSuccess: () => {
@@ -447,10 +445,10 @@ export function CompliancePolicyEditor({
 		}));
 	};
 
-	const canManageStoredPolicy =
-		currentUserRole === "owner" || currentUserRole === "admin";
+	const canManageStoredPolicy = isOrganizationAdmin(currentUserRole);
 	const canManage =
-		selectedOrganization?.enterpriseAccess === true && canManageStoredPolicy;
+		hasEnterpriseFeature(selectedOrganization, "compliance") &&
+		canManageStoredPolicy;
 	const payloadRetentionEnabled =
 		selectedOrganization?.retentionLevel === "retain";
 	const cachedProjects = projects.filter(
@@ -526,7 +524,7 @@ export function CompliancePolicyEditor({
 		);
 	}
 
-	if (selectedOrganization?.enterpriseAccess !== true) {
+	if (!hasEnterpriseFeature(selectedOrganization, "compliance")) {
 		if (
 			(policy.enabled || apiKey?.providerCompliancePolicy) &&
 			canManageStoredPolicy

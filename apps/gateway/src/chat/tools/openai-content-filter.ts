@@ -63,6 +63,8 @@ export interface OpenAIModerationResult {
 	categories?: Record<string, boolean>;
 	category_scores?: Record<string, number>;
 	category_applied_input_types?: Record<string, string[]>;
+	/** Set by the gateway: the input this result scored; absent means text. */
+	input_type?: "text" | "image";
 	/** Internal classifier only: the rules that made it block. */
 	rules?: string[];
 }
@@ -1000,7 +1002,16 @@ export async function checkOpenAIContentFilter(
 		const successfulResults = moderationResults
 			.filter((result) => result.success)
 			.map((result) => result.response);
-		const results = successfulResults.flatMap((result) => result.results);
+		const results = moderationResults.flatMap((result, index) => {
+			if (!result.success) {
+				return [];
+			}
+			const inputType = moderationRequests[index]?.kind ?? "text";
+			return result.response.results.map((moderation) => ({
+				...moderation,
+				input_type: inputType,
+			}));
+		});
 		const responses = successfulResults.flatMap((result) => result.responses);
 		const flagged = successfulResults.some((result) => result.flagged);
 		const model = successfulResults[0]?.model ?? OPENAI_MODERATION_MODEL;

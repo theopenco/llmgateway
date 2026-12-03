@@ -119,7 +119,7 @@ describe("refreshAirsidePayoutStatements", () => {
 			.where(eq(tables.providerCompany.id, companyId));
 	});
 
-	test("opens last month's draft for payout carriers only", async () => {
+	test("opens last month's draft for payout carriers, not payg", async () => {
 		await refreshAirsidePayoutStatements(NOW);
 
 		const [statement] = await statementsFor(payoutProvider);
@@ -136,6 +136,24 @@ describe("refreshAirsidePayoutStatements", () => {
 		);
 		expect(statement.periodEnd.toISOString()).toBe("2001-04-01T00:00:00.000Z");
 		expect(await statementsFor(paygProvider)).toHaveLength(0);
+	});
+
+	test("opens a fee-free draft for postpaid carriers", async () => {
+		await db
+			.update(tables.providerClaim)
+			.set({ billingMode: "postpaid" })
+			.where(eq(tables.providerClaim.providerId, paygProvider));
+
+		await refreshAirsidePayoutStatements(NOW);
+
+		const [statement] = await statementsFor(paygProvider);
+		expect(statement).toMatchObject({
+			status: "draft",
+			requestCount: 4,
+			grossAmount: "40.00",
+			// Postpaid carriers invoice their full price.
+			gatewayFeeAmount: "0.00",
+		});
 	});
 
 	test("refreshes drafts but never an approved statement", async () => {

@@ -521,6 +521,8 @@ export async function processNextModelVerification(
 			baseUrl: credential.baseUrl,
 			providerKeyOptions: credential.providerKeyOptions,
 			skipEnvVars: credential.skipEnvVars,
+			// Carrier listings are checked for a post-quantum key exchange.
+			checkPostQuantumTls: job.providerCompanyId !== null,
 			fetchImplementation: async (input, init) => {
 				const response = await gatewayFetch(input, init);
 				gatewayExecuted = true;
@@ -654,9 +656,12 @@ export async function processNextModelVerification(
 				? checks.map((check) => ({
 						...check,
 						status: "skipped" as const,
-						feedback: infrastructureError
-							? "Operator gateway verification is currently unavailable."
-							: "Scheduled verification is currently unavailable.",
+						feedback:
+							infrastructureError instanceof AirsideGatewayInfrastructureError
+								? "Operator gateway verification is currently unavailable."
+								: infrastructureError
+									? feedback
+									: "Scheduled verification is currently unavailable.",
 					}))
 				: terminalChecks(checks, feedback);
 		const completed = await db

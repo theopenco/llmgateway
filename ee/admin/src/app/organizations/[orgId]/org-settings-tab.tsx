@@ -30,6 +30,11 @@ import {
 } from "@llmgateway/models";
 import { failureLabel } from "@llmgateway/shared";
 import { providerLogoUrls } from "@llmgateway/shared/components";
+import {
+	ENTERPRISE_FEATURE_DETAILS,
+	ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+} from "@llmgateway/shared/enterprise-features";
 
 import {
 	PaymentMethodsList,
@@ -262,6 +267,30 @@ function RefBadgeList({ refs }: { refs: string[] | undefined }) {
 	);
 }
 
+function EnterpriseFeatureBadges({ features }: { features: string[] | null }) {
+	const granted = normalizeEnterpriseFeatures(features);
+	if (granted.length === 0) {
+		return <span className="text-muted-foreground">None</span>;
+	}
+	return (
+		<div className="flex flex-wrap justify-end gap-1.5">
+			{ENTERPRISE_FEATURES.map((feature) => (
+				<Badge
+					key={feature}
+					variant={granted.includes(feature) ? "secondary" : "outline"}
+					className={
+						granted.includes(feature)
+							? undefined
+							: "text-muted-foreground line-through"
+					}
+				>
+					{ENTERPRISE_FEATURE_DETAILS[feature].label}
+				</Badge>
+			))}
+		</div>
+	);
+}
+
 export function OrgSettingsTab({
 	orgId,
 	settings,
@@ -348,6 +377,11 @@ export function OrgSettingsTab({
 								emptyLabel="Open-ended"
 							/>
 						</SettingRow>
+						{org.plan === "enterprise" && (
+							<SettingRow label="Enterprise features">
+								<EnterpriseFeatureBadges features={org.enterpriseFeatures} />
+							</SettingRow>
+						)}
 						<SettingRow label="Kind">{org.kind}</SettingRow>
 						<SettingRow label="Dev plan">{org.devPlan}</SettingRow>
 						<SettingRow label="Status">{org.status ?? "active"}</SettingRow>

@@ -4,6 +4,10 @@ import { HTTPException } from "hono/http-exception";
 import Stripe from "stripe";
 import { z } from "zod";
 
+import {
+	DEVPASS_CHARGE_MODE,
+	releaseDevPassTopUpGate,
+} from "@/lib/devpass-charge.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
@@ -35,7 +39,13 @@ import {
 } from "@llmgateway/shared";
 
 import { devPlanInvoiceLine } from "./lib/dev-plan-invoice-line.js";
+import {
+	ENTERPRISE_LICENSE_FEE_PRODUCT_METADATA_KEY,
+	ENTERPRISE_LICENSE_FEE_TYPE,
+	ENTERPRISE_LICENSE_FEE_PRODUCT_NAME,
+} from "./lib/enterprise-license-fee.js";
 import { computeReferralBonus } from "./lib/referral-bonus.js";
+import { clawBackReferralEarnings } from "./lib/referral-eligibility.js";
 import { posthog } from "./posthog.js";
 import { getStripe, type StripeMode } from "./routes/payments.js";
 import {
@@ -44,6 +54,7 @@ import {
 } from "./utils/dev-plan-card-fingerprints.js";
 import { getDevPlanTierFromInvoice } from "./utils/dev-plan-prices.js";
 import {
+	notifyAirsideListingPaid,
 	notifyChatPlanCancelled,
 	notifyChatPlanRenewed,
 	notifyChatPlanResumed,
@@ -70,10 +81,12 @@ import {
 import {
 	resolveChatPlanBillingDetails,
 	resolveDevPassBillingDetails,
+	resolveInvoiceBillingDetails,
 } from "./utils/plan-billing.js";
 import { recordProviderListingPayment } from "./utils/provider-listing-payment.js";
 import { sendReceiptEmail } from "./utils/receipt.js";
 
+import type { InvoiceLineItem } from "./utils/invoice.js";
 import type { ServerTypes } from "./vars.js";
 
 export async function ensureStripeCustomer(
@@ -1041,6 +1054,20 @@ export async function finalizeDevPlanSetupSession(
 
 	const stripeCustomerId = await ensureStripeCustomer(organizationId);
 
+	// A setup session activates one subscription. Once that plan ends the org's
+	// devPlan columns are cleared, so only the subscription's own status tells a
+	// replayed session from a fresh one.
+	const existingSubscription = await findDevPlanSubscriptionForSetupSession(
+		stripeCustomerId,
+		sessionId,
+	);
+	if (
+		existingSubscription?.status === "canceled" ||
+		existingSubscription?.status === "incomplete_expired"
+	) {
+		return { status: "invalid_session", reason: "subscription_ended" };
+	}
+
 	await getStripe().customers.update(stripeCustomerId, {
 		invoice_settings: { default_payment_method: paymentMethod.id },
 	});
@@ -1067,10 +1094,6 @@ export async function finalizeDevPlanSetupSession(
 	// writer has filled in devPlanStripeSubscriptionId yet — the loser then
 	// reports already_processed so it doesn't double-insert the transaction
 	// row or re-send notifications.
-	const existingSubscription = await findDevPlanSubscriptionForSetupSession(
-		stripeCustomerId,
-		sessionId,
-	);
 	const stripeIdempotencyKey = `devpass-sub:${organizationId}:${sessionId}`;
 	const subscription =
 		existingSubscription ??
@@ -1182,7 +1205,7 @@ export async function finalizeDevPlanSetupSession(
 			: (latestInvoice?.id ?? undefined);
 	const invoiceAmount =
 		typeof latestInvoice === "object" && latestInvoice
-			? (latestInvoice.amount_paid / 100).toString()
+			? stripeAmountToDecimal(latestInvoice.amount_paid).toString()
 			: "0";
 	const invoiceCurrency = (
 		typeof latestInvoice === "object" && latestInvoice
@@ -1322,6 +1345,9 @@ async function handleCheckoutSessionCompleted(
 				`Error finalizing dev plan setup session ${session.id}`,
 				error instanceof Error ? error : new Error(String(error)),
 			);
+			if (!(error instanceof Stripe.errors.StripeInvalidRequestError)) {
+				throw error;
+			}
 		}
 		return;
 	}
@@ -1477,7 +1503,7 @@ async function handleCheckoutSessionCompleted(
 					.values({
 						organizationId,
 						type: "chat_plan_start",
-						amount: ((session.amount_total ?? 0) / 100).toString(),
+						amount: stripeAmountToDecimal(session.amount_total).toString(),
 						creditAmount: creditsLimit.toString(),
 						currency: (session.currency ?? "USD").toUpperCase(),
 						status: "completed",
@@ -1501,7 +1527,9 @@ async function handleCheckoutSessionCompleted(
 							lineItems: [
 								{
 									description: `Lounge ${chatPlanTier.toUpperCase()} membership ($${creditsLimit} credits included)`,
-									amount: (session.amount_total ?? 0) / 100,
+									amount: stripeAmountToDecimal(
+										session.amount_total,
+									).toNumber(),
 								},
 							],
 							currency: (session.currency ?? "USD").toUpperCase(),
@@ -1540,16 +1568,14 @@ async function handleCheckoutSessionCompleted(
 				},
 			});
 
-			const subscribedEmail =
-				(metadata?.userEmail as string | undefined) ??
-				organization.billingEmail;
-			if (subscribedEmail) {
-				const subscribedUser = await db.query.user.findFirst({
-					where: { email: { eq: subscribedEmail } },
-				});
+			const subscribed = await resolvePlanNotificationRecipient(
+				metadata,
+				organization,
+			);
+			if (subscribed) {
 				await notifyChatPlanSubscribed(
-					subscribedEmail,
-					subscribedUser?.name,
+					subscribed.email,
+					subscribed.name,
 					chatPlanTier,
 					chatPlanCycle,
 				);
@@ -1608,7 +1634,7 @@ async function handleCheckoutSessionCompleted(
 					.values({
 						organizationId,
 						type: "dev_plan_start",
-						amount: ((session.amount_total ?? 0) / 100).toString(),
+						amount: stripeAmountToDecimal(session.amount_total).toString(),
 						creditAmount: creditsLimit.toString(),
 						currency: (session.currency ?? "USD").toUpperCase(),
 						status: "completed",
@@ -1630,7 +1656,7 @@ async function handleCheckoutSessionCompleted(
 						lineItems: [
 							{
 								description: `Dev Plan ${devPlanTier.toUpperCase()} ($${creditsLimit} credits included)`,
-								amount: (session.amount_total ?? 0) / 100,
+								amount: stripeAmountToDecimal(session.amount_total).toNumber(),
 							},
 						],
 						currency: (session.currency ?? "USD").toUpperCase(),
@@ -1669,19 +1695,17 @@ async function handleCheckoutSessionCompleted(
 				},
 			});
 
-			const subscribedEmail =
-				(metadata?.userEmail as string | undefined) ??
-				organization.billingEmail;
-			if (subscribedEmail) {
-				const subscribedUser = await db.query.user.findFirst({
-					where: { email: { eq: subscribedEmail } },
-				});
+			const subscribed = await resolvePlanNotificationRecipient(
+				metadata,
+				organization,
+			);
+			if (subscribed) {
 				await notifyDevPlanSubscribed(
-					subscribedEmail,
-					subscribedUser?.name,
+					subscribed.email,
+					subscribed.name,
 					devPlanTier,
 					devPlanCycle,
-					(session.amount_total ?? 0) / 100,
+					stripeAmountToDecimal(session.amount_total).toNumber(),
 					(session.currency ?? "USD").toUpperCase(),
 				);
 			}
@@ -1730,7 +1754,7 @@ async function handleCheckoutSessionCompleted(
 					.values({
 						organizationId,
 						type: "subscription_start",
-						amount: ((session.amount_total ?? 0) / 100).toString(),
+						amount: stripeAmountToDecimal(session.amount_total).toString(),
 						currency: (session.currency ?? "USD").toUpperCase(),
 						status: "completed",
 						stripeInvoiceId: stripeInvoiceId,
@@ -1753,7 +1777,7 @@ async function handleCheckoutSessionCompleted(
 						lineItems: [
 							{
 								description: "Pro Subscription",
-								amount: (session.amount_total ?? 0) / 100,
+								amount: stripeAmountToDecimal(session.amount_total).toNumber(),
 							},
 						],
 						currency: (session.currency ?? "USD").toUpperCase(),
@@ -1887,6 +1911,92 @@ async function applyFirstTimeBonus({
 	return { finalCreditAmount, bonusAmount, bonusType };
 }
 
+function stripeAmountToDecimal(amount: number | null | undefined): Decimal {
+	return new Decimal(amount ?? 0).div(100);
+}
+
+// https://docs.stripe.com/currencies#zero-decimal and #three-decimal
+const STRIPE_ZERO_DECIMAL_CURRENCIES = new Set([
+	"bif",
+	"clp",
+	"djf",
+	"gnf",
+	"jpy",
+	"kmf",
+	"krw",
+	"mga",
+	"pyg",
+	"rwf",
+	// UGX is zero-decimal but Stripe represents it with two decimals, so it
+	// takes the default /100 path.
+	"vnd",
+	"vuv",
+	"xaf",
+	"xof",
+	"xpf",
+]);
+const STRIPE_THREE_DECIMAL_CURRENCIES = new Set([
+	"bhd",
+	"jod",
+	"kwd",
+	"omr",
+	"tnd",
+]);
+
+/** Converts a Stripe minor-unit amount to major units for its currency. */
+function stripeMinorUnitsToDecimal(amount: number, currency: string): Decimal {
+	const code = currency.toLowerCase();
+	if (STRIPE_ZERO_DECIMAL_CURRENCIES.has(code)) {
+		return new Decimal(amount);
+	}
+	if (STRIPE_THREE_DECIMAL_CURRENCIES.has(code)) {
+		return new Decimal(amount).div(1000);
+	}
+	return new Decimal(amount).div(100);
+}
+
+async function resolvePlanNotificationRecipient(
+	metadata: Stripe.Metadata | null | undefined,
+	organization: { billingEmail: string | null },
+): Promise<{ email: string; name: string | null | undefined } | null> {
+	const email = metadata?.userEmail ?? organization.billingEmail;
+	if (!email) {
+		return null;
+	}
+	const user = await db.query.user.findFirst({
+		where: { email: { eq: email } },
+	});
+	return { email, name: user?.name };
+}
+
+/**
+ * Records a failed credit top-up once per payment intent. The check and insert
+ * run under the same per-intent lock as `claimCreditTopUpPaymentIntent`, so
+ * overlapping webhook redeliveries cannot both insert.
+ */
+async function insertFailedCreditTopUp(
+	values: typeof tables.transaction.$inferInsert & {
+		stripePaymentIntentId: string;
+	},
+): Promise<void> {
+	await db.transaction(async (tx) => {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${`credit-topup:${values.stripePaymentIntentId}`}))`,
+		);
+		const existing = await tx.query.transaction.findFirst({
+			where: {
+				stripePaymentIntentId: { eq: values.stripePaymentIntentId },
+				type: { eq: "credit_topup" },
+				status: { eq: "failed" },
+			},
+			columns: { id: true },
+		});
+		if (!existing) {
+			await tx.insert(tables.transaction).values(values);
+		}
+	});
+}
+
 /**
  * Resolves the PostHog distinct id for a purchase conversion event. The
  * frontends identify browser persons with the user's id, so capturing
@@ -1933,28 +2043,34 @@ async function claimCreditTopUpPaymentIntent(
 	return Boolean(existing);
 }
 
+interface GrantedBonus {
+	bonusAmount: number;
+	bonusType: BonusType | null;
+}
+
+const NO_BONUS: GrantedBonus = { bonusAmount: 0, bonusType: null };
+
 async function recordCreditTopUp({
 	organizationId,
-	finalCreditAmount,
-	bonusAmount,
+	bonus,
 	creditAmount,
 	totalAmountInDollars,
 	currency,
 	stripePaymentIntentId,
-	description,
+	describe,
 	organization,
 	source,
-	bonusType,
 	purchaserUserId,
+	pendingTransaction,
 }: {
 	organizationId: string;
-	finalCreditAmount: number;
-	bonusAmount: number;
+	/** Bonus computed before the transaction; re-checked inside it. */
+	bonus: GrantedBonus;
 	creditAmount: number;
 	totalAmountInDollars: number;
 	currency: string;
 	stripePaymentIntentId: string | null;
-	description: string;
+	describe: (bonus: GrantedBonus) => string;
 	organization: {
 		name: string;
 		billingEmail: string | null;
@@ -1964,17 +2080,44 @@ async function recordCreditTopUp({
 		billingNotes: string | null;
 	};
 	source: string;
-	bonusType?: BonusType | null;
 	purchaserUserId?: string | null;
-}): Promise<boolean> {
+	pendingTransaction?: {
+		id: string;
+		describe: (bonus: GrantedBonus) => string;
+	};
+}): Promise<GrantedBonus | null> {
 	// Credit and record the purchase atomically, serialized per payment intent,
 	// so overlapping or retried deliveries of one event credit it only once.
-	const completedTransaction = await db.transaction(async (tx) => {
+	const result = await db.transaction(async (tx) => {
 		if (stripePaymentIntentId) {
 			if (await claimCreditTopUpPaymentIntent(tx, stripePaymentIntentId)) {
 				return null;
 			}
 		}
+
+		// First-purchase and referral bonuses apply once per organization.
+		// Serialize top-ups of the organization and re-check under the lock, so
+		// concurrent deliveries of different payment intents cannot each grant it.
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${`credit-topup-org:${organizationId}`}))`,
+		);
+		let granted = bonus;
+		if (granted.bonusAmount > 0) {
+			const priorPurchase = await tx.query.transaction.findFirst({
+				where: {
+					organizationId: { eq: organizationId },
+					type: { eq: "credit_topup" },
+					status: { eq: "completed" },
+				},
+			});
+			if (priorPurchase) {
+				granted = NO_BONUS;
+			}
+		}
+		const finalCreditAmount = new Decimal(creditAmount)
+			.plus(granted.bonusAmount)
+			.toNumber();
+		const description = describe(granted);
 
 		await tx
 			.update(tables.organization)
@@ -2000,6 +2143,31 @@ async function recordCreditTopUp({
 				),
 			);
 
+		if (pendingTransaction) {
+			const [updated] = await tx
+				.update(tables.transaction)
+				.set({
+					status: "completed",
+					stripePaymentIntentId,
+					description: pendingTransaction.describe(granted),
+					creditAmount: finalCreditAmount.toString(),
+					amount: totalAmountInDollars.toString(),
+				})
+				.where(
+					and(
+						eq(tables.transaction.id, pendingTransaction.id),
+						eq(tables.transaction.organizationId, organizationId),
+					),
+				)
+				.returning();
+			if (updated) {
+				return { row: updated, granted };
+			}
+			logger.warn(
+				`Could not find pending transaction ${pendingTransaction.id} for organization ${organizationId}, creating new record`,
+			);
+		}
+
 		const [row] = await tx
 			.insert(tables.transaction)
 			.values({
@@ -2013,23 +2181,28 @@ async function recordCreditTopUp({
 				description,
 			})
 			.returning();
-		return row;
+		return { row, granted };
 	});
 
-	if (!completedTransaction) {
+	if (!result) {
 		logger.info(
 			`Skipping duplicate credit top-up for payment intent ${stripePaymentIntentId}`,
 		);
-		return false;
+		return null;
 	}
+	const { row: completedTransaction, granted } = result;
+	const { bonusAmount, bonusType } = granted;
 
 	// The completed transaction row now covers this amount in the velocity
 	// window's DB sum, so the initiation-time Redis reservation would count it
 	// twice until its TTL — release it here (never recreates an expired key).
-	try {
-		await releaseTopUpReservation(organizationId, totalAmountInDollars);
-	} catch (e) {
-		logger.error("Top-up velocity settle-release failed", e as Error);
+	// Auto top-ups (pendingTransaction) are already released by the worker.
+	if (!pendingTransaction) {
+		try {
+			await releaseTopUpReservation(organizationId, totalAmountInDollars);
+		} catch (e) {
+			logger.error("Top-up velocity settle-release failed", e as Error);
+		}
 	}
 
 	// Defense-in-depth observability for the top-up velocity cap: initiation is
@@ -2118,7 +2291,7 @@ async function recordCreditTopUp({
 			organization: organizationId,
 		},
 	});
-	return true;
+	return granted;
 }
 
 export async function handleAirsideListingCheckout(
@@ -2161,6 +2334,17 @@ export async function handleAirsideListingCheckout(
 	}
 	logger.info(`Marked airside provider company ${providerCompanyId} as paid`);
 
+	// The conditional update above makes this run once per paid session.
+	// Best-effort, like the receipt below: a throw must not 400 the webhook.
+	try {
+		await notifyAirsideListingPayment(session, providerCompanyId);
+	} catch (err) {
+		logger.error(
+			"Airside listing paid notification failed; suppressing webhook failure",
+			err instanceof Error ? err : new Error(String(err)),
+		);
+	}
+
 	// The carrier paying the listing fee is not an organization member, so this
 	// goes out through the receipt sender rather than the org invoice path. The
 	// conditional update above makes this run exactly once per paid session.
@@ -2175,6 +2359,32 @@ export async function handleAirsideListingCheckout(
 			err instanceof Error ? err : new Error(String(err)),
 		);
 	}
+}
+
+/** Posts the paid listing fee to the enterprise Discord channel. */
+async function notifyAirsideListingPayment(
+	session: Stripe.Checkout.Session,
+	providerCompanyId: string,
+): Promise<void> {
+	const company = await db.query.providerCompany.findFirst({
+		where: { id: { eq: providerCompanyId } },
+	});
+	const paymentIntentId =
+		typeof session.payment_intent === "string"
+			? session.payment_intent
+			: (session.payment_intent?.id ?? null);
+	await notifyAirsideListingPaid({
+		companyName: company?.name ?? "Unknown company",
+		companyId: providerCompanyId,
+		email: session.customer_details?.email ?? session.customer_email ?? null,
+		website: company?.website,
+		amount: (session.amount_total ?? 0) / 100,
+		currency: session.currency ?? "usd",
+		checkoutSessionId: session.id,
+		paymentUrl: paymentIntentId
+			? `https://dashboard.stripe.com/${session.livemode ? "" : "test/"}payments/${paymentIntentId}`
+			: null,
+	});
 }
 
 /**
@@ -2319,30 +2529,26 @@ async function handleCreditTopUpCheckout(session: Stripe.Checkout.Session) {
 			})
 		: null;
 
-	const { finalCreditAmount, bonusAmount, bonusType } =
+	const { bonusAmount: candidateBonus, bonusType: candidateBonusType } =
 		await applyFirstTimeBonus({
 			organizationId,
 			creditAmount,
 			isEmailVerified: resolvedUser?.emailVerified ?? false,
 		});
 
-	const bonusLabel = getBonusLabel(bonusType);
-
 	const recorded = await recordCreditTopUp({
 		organizationId,
-		finalCreditAmount,
-		bonusAmount,
+		bonus: { bonusAmount: candidateBonus, bonusType: candidateBonusType },
 		creditAmount,
 		totalAmountInDollars,
 		currency: (session.currency ?? "USD").toUpperCase(),
 		stripePaymentIntentId,
-		description:
+		describe: ({ bonusAmount, bonusType }) =>
 			bonusAmount > 0
-				? `Credit top-up via Stripe Checkout (+$${bonusAmount.toFixed(2)} ${bonusLabel})`
+				? `Credit top-up via Stripe Checkout (+$${bonusAmount.toFixed(2)} ${getBonusLabel(bonusType)})`
 				: "Credit top-up via Stripe Checkout",
 		organization,
 		source: "stripe_checkout",
-		bonusType,
 		purchaserUserId: resolvedUser?.id ?? null,
 	});
 	if (!recorded) {
@@ -2353,7 +2559,7 @@ async function handleCreditTopUpCheckout(session: Stripe.Checkout.Session) {
 		email: userEmail ?? organization.billingEmail,
 		name: resolvedUser?.name,
 		creditAmount,
-		bonusAmount,
+		bonusAmount: recorded.bonusAmount,
 		grossAmount: totalAmountInDollars,
 		currency: (session.currency ?? "USD").toUpperCase(),
 		organizationId,
@@ -2362,7 +2568,7 @@ async function handleCreditTopUpCheckout(session: Stripe.Checkout.Session) {
 	});
 
 	logger.info(
-		`Added ${finalCreditAmount} credits to organization ${organizationId} via Stripe Checkout (paid $${totalAmountInDollars} including fees)`,
+		`Added ${new Decimal(creditAmount).plus(recorded.bonusAmount).toString()} credits to organization ${organizationId} via Stripe Checkout (paid $${totalAmountInDollars} including fees)`,
 	);
 }
 
@@ -3227,7 +3433,7 @@ async function handlePaymentIntentSucceeded(
 		return;
 	}
 
-	const totalAmountInDollars = amount / 100;
+	const totalAmountInDollars = stripeAmountToDecimal(amount).toNumber();
 
 	const userEmail = metadata?.userEmail;
 	const resolvedUser = userEmail
@@ -3238,7 +3444,7 @@ async function handlePaymentIntentSucceeded(
 			})
 		: null;
 
-	const { finalCreditAmount, bonusAmount, bonusType } =
+	const { bonusAmount: candidateBonus, bonusType: candidateBonusType } =
 		await applyFirstTimeBonus({
 			organizationId,
 			creditAmount,
@@ -3248,184 +3454,46 @@ async function handlePaymentIntentSucceeded(
 	// Check if this is an auto top-up with an existing pending transaction
 	const transactionId = metadata?.transactionId;
 
-	const bonusLabel = getBonusLabel(bonusType);
 	// DevPass orgs buy credits as PAYG overflow — name the billing event
 	// accordingly so the dashboard history, invoices and admin transaction
 	// lists read unambiguously next to plan payments.
 	const isDevpassTopup = organization.kind === "devpass";
 	const topupNoun = isDevpassTopup ? "DevPass credits top-up" : "Credit top-up";
-	const transactionDescription =
+	const autoTopUpNoun = isDevpassTopup
+		? "DevPass credits auto top-up"
+		: "Auto top-up completed";
+	const withBonus = (base: string, { bonusAmount, bonusType }: GrantedBonus) =>
 		bonusAmount > 0
-			? `${topupNoun} via Stripe (+$${bonusAmount.toFixed(2)} ${bonusLabel})`
-			: `${topupNoun} via Stripe`;
-
-	if (transactionId) {
-		// Credit and complete the pending row atomically, serialized per payment
-		// intent, so a redelivered event cannot credit twice.
-		const completedTransactionId = await db.transaction(async (tx) => {
-			if (await claimCreditTopUpPaymentIntent(tx, paymentIntent.id)) {
-				return null;
-			}
-
-			await tx
-				.update(tables.organization)
-				.set({
-					credits: sql`${tables.organization.credits} + ${finalCreditAmount}`,
-					paymentFailureCount: 0,
-					lastPaymentFailureAt: null,
-					paymentFailureStartedAt: null,
-					lastTopUpAmount: creditAmount.toString(),
-				})
-				.where(eq(tables.organization.id, organizationId));
-
-			// Reset low-balance email dedup so alerts can fire again on next cycle
-			await tx
-				.delete(tables.followUpEmail)
-				.where(
-					and(
-						eq(tables.followUpEmail.organizationId, organizationId),
-						inArray(tables.followUpEmail.emailType, [
-							"low_balance_20",
-							"low_balance_5",
-						]),
-					),
-				);
-
-			const updatedTransaction = await tx
-				.update(tables.transaction)
-				.set({
-					status: "completed",
-					stripePaymentIntentId: paymentIntent.id,
-					description:
-						bonusAmount > 0
-							? `${isDevpassTopup ? "DevPass credits auto top-up" : "Auto top-up completed"} via Stripe webhook (+$${bonusAmount.toFixed(2)} ${bonusLabel})`
-							: `${isDevpassTopup ? "DevPass credits auto top-up" : "Auto top-up completed"} via Stripe webhook`,
-					creditAmount: finalCreditAmount.toString(),
-					amount: totalAmountInDollars.toString(),
-				})
-				.where(
-					and(
-						eq(tables.transaction.id, transactionId),
-						eq(tables.transaction.organizationId, organizationId),
-					),
-				)
-				.returning()
-				.then((rows) => rows[0]);
-
-			if (updatedTransaction) {
-				return updatedTransaction.id;
-			}
-
-			logger.warn(
-				`Could not find pending transaction ${transactionId} for organization ${organizationId}, creating new record`,
-			);
-			const [fallbackTransaction] = await tx
-				.insert(tables.transaction)
-				.values({
-					organizationId,
-					type: "credit_topup",
-					creditAmount: finalCreditAmount.toString(),
-					amount: totalAmountInDollars.toString(),
-					currency: paymentIntent.currency.toUpperCase(),
-					status: "completed",
-					stripePaymentIntentId: paymentIntent.id,
-					description: transactionDescription,
-				})
-				.returning();
-			return fallbackTransaction.id;
-		});
-
-		if (!completedTransactionId) {
-			logger.info(
-				`Skipping duplicate auto top-up for payment intent ${paymentIntent.id}`,
-			);
-			return;
-		}
-
-		const lineItems = [
-			{
-				description: `Credit Top-up ($${creditAmount})`,
-				amount: totalAmountInDollars,
-			},
-		];
-
-		if (bonusAmount > 0) {
-			const autoBonusLabel =
-				bonusLabel.charAt(0).toUpperCase() + bonusLabel.slice(1);
-			lineItems.push({
-				description: `${autoBonusLabel} (+$${bonusAmount.toFixed(2)})`,
-				amount: 0,
-			});
-		}
-
-		try {
-			await generateAndEmailInvoice({
-				organizationId: organization.id,
-				invoiceNumber: completedTransactionId,
-				invoiceDate: new Date(),
-				organizationName: organization.name,
-				billingEmail: organization.billingEmail ?? "",
-				billingCompany: organization.billingCompany,
-				billingAddress: organization.billingAddress,
-				billingTaxId: organization.billingTaxId,
-				billingNotes: organization.billingNotes,
-				lineItems,
-				currency: paymentIntent.currency.toUpperCase(),
-			});
-		} catch (e) {
-			logger.error(
-				"Invoice email failed (auto top-up); suppressing webhook failure",
-				e as Error,
-			);
-		}
-
-		posthog.groupIdentify({
-			groupType: "organization",
-			groupKey: organizationId,
-			properties: {
-				name: organization.name,
-			},
-		});
-		posthog.capture({
-			distinctId:
-				resolvedUser?.id ??
-				(await resolvePurchaserDistinctId(organization.billingEmail)),
-			event: "credits_purchased",
-			groups: {
-				organization: organizationId,
-			},
-			properties: {
-				amount: creditAmount,
-				totalPaid: totalAmountInDollars,
-				source: "payment_intent",
-				organization: organizationId,
-			},
-		});
-	} else {
-		const recorded = await recordCreditTopUp({
-			organizationId,
-			finalCreditAmount,
-			bonusAmount,
-			creditAmount,
-			totalAmountInDollars,
-			currency: paymentIntent.currency.toUpperCase(),
-			stripePaymentIntentId: paymentIntent.id,
-			description: transactionDescription,
-			organization,
-			source: "payment_intent",
-			bonusType,
-			purchaserUserId: resolvedUser?.id ?? null,
-		});
-		if (!recorded) {
-			return;
-		}
+			? `${base} (+$${bonusAmount.toFixed(2)} ${getBonusLabel(bonusType)})`
+			: base;
+	const recorded = await recordCreditTopUp({
+		organizationId,
+		bonus: { bonusAmount: candidateBonus, bonusType: candidateBonusType },
+		creditAmount,
+		totalAmountInDollars,
+		currency: paymentIntent.currency.toUpperCase(),
+		stripePaymentIntentId: paymentIntent.id,
+		describe: (bonus) => withBonus(`${topupNoun} via Stripe`, bonus),
+		organization,
+		source: "payment_intent",
+		purchaserUserId: resolvedUser?.id ?? null,
+		pendingTransaction: transactionId
+			? {
+					id: transactionId,
+					describe: (bonus) =>
+						withBonus(`${autoTopUpNoun} via Stripe webhook`, bonus),
+				}
+			: undefined,
+	});
+	if (!recorded) {
+		return;
 	}
 
 	await notifyCreditsPurchased({
 		email: userEmail ?? organization.billingEmail,
 		name: resolvedUser?.name,
 		creditAmount,
-		bonusAmount,
+		bonusAmount: recorded.bonusAmount,
 		grossAmount: totalAmountInDollars,
 		currency: paymentIntent.currency.toUpperCase(),
 		organizationId,
@@ -3456,6 +3524,34 @@ export async function handlePaymentIntentFailed(
 		return;
 	}
 
+	// A DevPass purchase whose off-session attempt needs the cardholder goes
+	// on-session right away (createDevPassCharge in routes/dev-plans.ts), so
+	// this attempt is no failed payment: no dunning, no failure count.
+	if (
+		metadata?.chargeMode === DEVPASS_CHARGE_MODE.offSession &&
+		paymentIntent.last_payment_error?.code === "authentication_required"
+	) {
+		logger.info("DevPass off-session attempt needs authentication", {
+			paymentIntentId: paymentIntent.id,
+		});
+		return;
+	}
+
+	// The cardholder failed the bank's challenge on a DevPass top-up: free the
+	// velocity reservation the attempt held, so the next try is not refused.
+	if (
+		metadata?.chargeMode === DEVPASS_CHARGE_MODE.onSession &&
+		metadata.organizationId &&
+		metadata.purchaseId &&
+		metadata.baseAmount
+	) {
+		await releaseDevPassTopUpGate(
+			metadata.organizationId,
+			metadata.purchaseId,
+			Number(metadata.baseAmount),
+		);
+	}
+
 	const result = await resolveOrganizationFromStripeEvent({
 		metadata,
 		customer: paymentIntent.customer as string,
@@ -3469,7 +3565,7 @@ export async function handlePaymentIntentFailed(
 	const { organizationId, organization } = result;
 
 	// Convert amount from cents to dollars
-	const totalAmountInDollars = amount / 100;
+	const totalAmountInDollars = stripeAmountToDecimal(amount).toNumber();
 
 	// Get the credit amount from metadata if available
 	const creditAmount = metadata?.baseAmount
@@ -3550,7 +3646,7 @@ export async function handlePaymentIntentFailed(
 					`Could not find pending transaction ${transactionId} for organization ${organizationId}`,
 				);
 				// Fallback: create new failed transaction record
-				await db.insert(tables.transaction).values({
+				await insertFailedCreditTopUp({
 					organizationId,
 					type: "credit_topup",
 					creditAmount: creditAmount ? creditAmount.toString() : null,
@@ -3563,7 +3659,7 @@ export async function handlePaymentIntentFailed(
 			}
 		} else {
 			// Create new failed transaction record (for manual top-ups or payments without transactionId)
-			await db.insert(tables.transaction).values({
+			await insertFailedCreditTopUp({
 				organizationId,
 				type: "credit_topup",
 				creditAmount: creditAmount ? creditAmount.toString() : null,
@@ -3587,7 +3683,7 @@ export async function handlePaymentIntentFailed(
 	await db
 		.update(tables.organization)
 		.set({
-			paymentFailureCount: newFailureCount,
+			paymentFailureCount: sql`COALESCE(${tables.organization.paymentFailureCount}, 0) + 1`,
 			lastPaymentFailureAt: new Date(),
 			paymentFailureStartedAt: failureStartedAt,
 		})
@@ -3874,6 +3970,35 @@ export async function handleChargeRefunded(
 	}
 
 	if (!originalTransaction) {
+		// Enterprise license fees charged by Stripe invoice granted no credits,
+		// so a refund has nothing to claw back. Their revenue row is left for
+		// an admin to adjust (Edit enterprise deal).
+		const enterpriseFee = await db.query.transaction.findFirst({
+			where: {
+				type: { eq: "enterprise_license_fee" },
+				// A fee settled by several payments stores only the first
+				// PaymentIntent, so also match on the invoice.
+				OR: [
+					{ stripePaymentIntentId: { eq: payment_intent as string } },
+					...(invoiceId ? [{ stripeInvoiceId: { eq: invoiceId } }] : []),
+				],
+			},
+			columns: { id: true, organizationId: true, amount: true },
+		});
+		if (enterpriseFee) {
+			logger.warn(
+				"Refund on a Stripe-paid enterprise license fee; no credits changed, adjust the enterprise deal in admin if needed",
+				{
+					transactionId: enterpriseFee.id,
+					organizationId: enterpriseFee.organizationId,
+					amount: enterpriseFee.amount,
+					amountRefunded: charge.amount_refunded / 100,
+					paymentIntentId: payment_intent as string,
+				},
+			);
+			return;
+		}
+
 		logger.error(
 			`Original transaction not found for payment intent: ${payment_intent}${
 				invoiceId ? ` (invoice: ${invoiceId})` : ""
@@ -3951,33 +4076,49 @@ export async function handleChargeRefunded(
 		return;
 	}
 
-	const [refundTransaction] = await db
-		.insert(tables.transaction)
-		.values({
-			organizationId: originalTransaction.organizationId,
-			type: "credit_refund",
-			amount: refundAmountInDollars.toString(),
-			creditAmount: (-creditRefundAmount).toString(),
-			currency: originalTransaction.currency,
-			status: "completed",
-			stripePaymentIntentId: payment_intent as string,
-			stripeRefundId: latestRefund.id,
-			relatedTransactionId: originalTransaction.id,
-			refundReason: latestRefund.reason ?? null,
-			description: `Credit refund: $${refundAmountInDollars.toFixed(2)} (${(refundRatio * 100).toFixed(1)}% of original purchase)`,
-		})
-		.returning();
-
-	// Deduct credits from organization (allow negative) — only for credit_topup
-	// refunds, since dev plan / subscription purchases don't add to credits.
-	if (isCreditTopup && creditRefundAmount !== 0) {
-		await db
-			.update(tables.organization)
-			.set({
-				credits: sql`${tables.organization.credits} - ${creditRefundAmount}`,
+	// The refund row, the credit deduction and the referral clawback commit
+	// together: the row is also the dedupe key for webhook retries, so a
+	// clawback that failed after it committed would never be retried.
+	const refundTransaction = await db.transaction(async (tx) => {
+		const [inserted] = await tx
+			.insert(tables.transaction)
+			.values({
+				organizationId: originalTransaction.organizationId,
+				type: "credit_refund",
+				amount: refundAmountInDollars.toString(),
+				creditAmount: (-creditRefundAmount).toString(),
+				currency: originalTransaction.currency,
+				status: "completed",
+				stripePaymentIntentId: payment_intent as string,
+				stripeRefundId: latestRefund.id,
+				relatedTransactionId: originalTransaction.id,
+				refundReason: latestRefund.reason ?? null,
+				description: `Credit refund: $${refundAmountInDollars.toFixed(2)} (${(refundRatio * 100).toFixed(1)}% of original purchase)`,
 			})
-			.where(eq(tables.organization.id, originalTransaction.organizationId));
-	}
+			.returning();
+
+		// Deduct credits from organization (allow negative) — only for
+		// credit_topup refunds, since dev plan / subscription purchases don't
+		// add to credits.
+		if (isCreditTopup && creditRefundAmount !== 0) {
+			await tx
+				.update(tables.organization)
+				.set({
+					credits: sql`${tables.organization.credits} - ${creditRefundAmount}`,
+				})
+				.where(eq(tables.organization.id, originalTransaction.organizationId));
+		}
+
+		// The referrer earned 1% on usage this payment funded; a refund means
+		// that usage was never paid for, so take the matching earnings back.
+		await clawBackReferralEarnings(
+			originalTransaction.organizationId,
+			refundAmountInDollars,
+			tx,
+		);
+
+		return inserted;
+	});
 
 	// A full refund of a Reset Pass claws back one unredeemed pass from the
 	// tier-bound inventory the purchase granted, clamped at zero when the pass
@@ -4055,12 +4196,7 @@ export async function handleChargeRefunded(
 
 	// Last, so the credit and Reset Pass side effects never wait on email delivery.
 	try {
-		const billingDetails =
-			organization.kind === "devpass"
-				? await resolveDevPassBillingDetails(organization)
-				: organization.kind === "chat"
-					? await resolveChatPlanBillingDetails(organization)
-					: organization;
+		const billingDetails = await resolveInvoiceBillingDetails(organization);
 		await generateAndEmailInvoice(
 			buildInvoiceDataForTransaction(
 				refundTransaction,
@@ -4210,33 +4346,30 @@ async function handleSetupIntentSucceeded(
 		return;
 	}
 
+	const existingMethods = await db.query.paymentMethod.findMany({
+		where: { organizationId },
+	});
+
 	// Check for duplicate card by fingerprint
 	if (paymentMethod.type === "card" && paymentMethod.card?.fingerprint) {
-		const existingMethods = await db.query.paymentMethod.findMany({
-			where: { organizationId },
-		});
-
-		for (const existing of existingMethods) {
-			const stripeMethod = await getStripe().paymentMethods.retrieve(
-				existing.stripePaymentMethodId,
+		const fingerprint = paymentMethod.card.fingerprint;
+		const stripeMethods = await Promise.all(
+			existingMethods.map((existing) =>
+				getStripe().paymentMethods.retrieve(existing.stripePaymentMethodId),
+			),
+		);
+		if (
+			stripeMethods.some((method) => method.card?.fingerprint === fingerprint)
+		) {
+			logger.warn(
+				`Duplicate card detected for organization ${organizationId}, detaching`,
 			);
-			if (stripeMethod.card?.fingerprint === paymentMethod.card.fingerprint) {
-				logger.warn(
-					`Duplicate card detected for organization ${organizationId}, detaching`,
-				);
-				await getStripe().paymentMethods.detach(paymentMethodId);
-				return;
-			}
+			await getStripe().paymentMethods.detach(paymentMethodId);
+			return;
 		}
 	}
 
-	const existingPaymentMethods = await db.query.paymentMethod.findMany({
-		where: {
-			organizationId,
-		},
-	});
-
-	const isDefault = existingPaymentMethods.length === 0;
+	const isDefault = existingMethods.length === 0;
 
 	await db.insert(tables.paymentMethod).values({
 		stripePaymentMethodId: paymentMethodId,
@@ -4262,6 +4395,354 @@ const PAYMENT_FAILURE_STATUSES: Stripe.Subscription.Status[] = [
 	"incomplete",
 	"incomplete_expired",
 ];
+
+function getInvoiceLineProductId(line: Stripe.InvoiceLineItem): string | null {
+	const product: unknown = line.pricing?.price_details?.product;
+	if (typeof product === "string") {
+		return product;
+	}
+	if (product && typeof product === "object" && "id" in product) {
+		const { id } = product as { id?: unknown };
+		return typeof id === "string" ? id : null;
+	}
+	return null;
+}
+
+/**
+ * Returns the matched product (null when only the invoice metadata matched)
+ * for an enterprise license fee invoice, or `null` when the invoice is not one.
+ */
+async function matchEnterpriseLicenseFeeInvoice(
+	invoice: Stripe.Invoice,
+): Promise<{ productId: string | null } | null> {
+	const firstPageProductIds = (invoice.lines?.data ?? [])
+		.map(getInvoiceLineProductId)
+		.filter((id): id is string => id !== null);
+
+	if (invoice.metadata?.type === ENTERPRISE_LICENSE_FEE_TYPE) {
+		return { productId: firstPageProductIds[0] ?? null };
+	}
+
+	// The event embeds only the first page of lines.
+	const lines = [...(invoice.lines?.data ?? [])];
+	if (invoice.lines?.has_more && invoice.id) {
+		lines.length = 0;
+		for await (const line of getStripe().invoices.listLineItems(invoice.id, {
+			limit: 100,
+		})) {
+			lines.push(line);
+		}
+	}
+	const productIds = [
+		...new Set(
+			lines
+				.map(getInvoiceLineProductId)
+				.filter((id): id is string => id !== null),
+		),
+	];
+
+	for (const productId of productIds) {
+		const product = await getStripe().products.retrieve(productId);
+		if (
+			product.metadata?.[ENTERPRISE_LICENSE_FEE_PRODUCT_METADATA_KEY] ===
+			ENTERPRISE_LICENSE_FEE_TYPE
+		) {
+			return { productId };
+		}
+	}
+
+	return null;
+}
+
+/**
+ * The PaymentIntents that settled an invoice through Stripe (usually one; more
+ * with partial payments), with the amount they collected. Unlike
+ * getPaymentIntentFromInvoicePayments this ignores open/canceled payments, so
+ * an invoice settled out of band yields null.
+ */
+async function getPaidInvoicePaymentIntents(invoice: Stripe.Invoice): Promise<{
+	paymentIntents: Stripe.PaymentIntent[];
+	amountPaid: number;
+} | null> {
+	const paid: Stripe.InvoicePayment[] = [];
+	let startingAfter: string | undefined;
+	for (;;) {
+		const page = await getStripe().invoicePayments.list({
+			invoice: invoice.id,
+			limit: 100,
+			...(startingAfter ? { starting_after: startingAfter } : {}),
+		});
+		paid.push(
+			...page.data.filter(
+				(invoicePayment) =>
+					invoicePayment.status === "paid" &&
+					(invoicePayment.amount_paid ?? 0) > 0 &&
+					invoicePayment.payment.type === "payment_intent" &&
+					invoicePayment.payment.payment_intent,
+			),
+		);
+		const last = page.data.at(-1);
+		if (!page.has_more || !last) {
+			break;
+		}
+		startingAfter = last.id;
+	}
+
+	const paymentIntents: Stripe.PaymentIntent[] = [];
+	for (const invoicePayment of paid) {
+		const ref = invoicePayment.payment.payment_intent!;
+		const paymentIntent =
+			typeof ref === "string"
+				? await getStripe().paymentIntents.retrieve(ref)
+				: ref;
+		if (isStripePaymentIntent(paymentIntent)) {
+			paymentIntents.push(paymentIntent);
+		}
+	}
+	if (paymentIntents.length === 0) {
+		return null;
+	}
+	const amountPaid = paid.reduce(
+		(sum, invoicePayment) => sum + (invoicePayment.amount_paid ?? 0),
+		0,
+	);
+	return { paymentIntents, amountPaid };
+}
+
+async function resolvePaymentMethodType(
+	paymentIntent: Stripe.PaymentIntent,
+): Promise<string | null> {
+	const paymentMethod = paymentIntent.payment_method;
+	if (!paymentMethod) {
+		return null;
+	}
+	if (typeof paymentMethod !== "string") {
+		return paymentMethod.type;
+	}
+	try {
+		const retrieved = await getStripe().paymentMethods.retrieve(paymentMethod);
+		return retrieved.type;
+	} catch (error) {
+		logger.warn("Could not resolve payment method type for enterprise fee", {
+			paymentIntentId: paymentIntent.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return null;
+	}
+}
+
+function describeEnterpriseLicenseFeeInvoice(invoice: Stripe.Invoice): string {
+	if (invoice.description?.trim()) {
+		return invoice.description.trim();
+	}
+	const lineDescriptions = (invoice.lines?.data ?? [])
+		.map((line) => line.description?.trim())
+		.filter((description): description is string => Boolean(description));
+	if (lineDescriptions.length > 0) {
+		return lineDescriptions.join("; ");
+	}
+	return "Enterprise license fee (Stripe invoice)";
+}
+
+/**
+ * Books a paid one-off enterprise license fee invoice as an
+ * `enterprise_license_fee` transaction: revenue only, never credits or plan
+ * changes. Both `invoice.paid` and `invoice.payment_succeeded` land here; the
+ * unique `stripeInvoiceId` index keeps it to one row per invoice.
+ */
+async function handleEnterpriseLicenseFeeInvoicePaid(
+	invoice: Stripe.Invoice,
+): Promise<void> {
+	const match = invoice.id
+		? await matchEnterpriseLicenseFeeInvoice(invoice)
+		: null;
+	if (!invoice.id || !match) {
+		logger.info("Not a subscription invoice, skipping");
+		return;
+	}
+
+	const existing = await db.query.transaction.findFirst({
+		where: { stripeInvoiceId: { eq: invoice.id } },
+		columns: { id: true, type: true },
+	});
+	if (existing) {
+		logger.info(
+			`Enterprise license fee invoice ${invoice.id} already recorded as transaction ${existing.id} (type=${existing.type})`,
+		);
+		return;
+	}
+
+	if (invoice.status !== "paid" || invoice.amount_paid <= 0) {
+		logger.warn("Skipping enterprise license fee invoice without a payment", {
+			invoiceId: invoice.id,
+			status: invoice.status,
+			amountPaid: invoice.amount_paid,
+		});
+		return;
+	}
+
+	const customerId =
+		typeof invoice.customer === "string"
+			? invoice.customer
+			: (invoice.customer?.id ?? undefined);
+	const result = await resolveOrganizationFromStripeEvent({
+		metadata: invoice.metadata as { organizationId?: string } | undefined,
+		customer: customerId,
+		lines: invoice.lines,
+	});
+	if (!result) {
+		logger.error(
+			"Organization not found for paid enterprise license fee invoice",
+			new Error("Unresolved enterprise license fee invoice"),
+			{ invoiceId: invoice.id, customerId },
+		);
+		return;
+	}
+	const { organizationId, organization } = result;
+
+	// Only money that settled through Stripe is booked here. An invoice marked
+	// paid out of band has no paid PaymentIntent; record it from the admin.
+	const stripePayment = await getPaidInvoicePaymentIntents(invoice);
+	const paymentIntent = stripePayment?.paymentIntents[0];
+	if (!stripePayment || !paymentIntent) {
+		logger.warn(
+			"Enterprise license fee invoice has no Stripe payment (paid out of band?); record it manually in admin",
+			{ invoiceId: invoice.id, organizationId },
+		);
+		return;
+	}
+	const paymentMethodTypes = [
+		...new Set(
+			await Promise.all(
+				stripePayment.paymentIntents.map(resolvePaymentMethodType),
+			),
+		),
+	];
+	// One channel only when every payment resolved to the same type; mixed or
+	// unresolved payments stay unknown rather than guessing.
+	const paymentMethodType =
+		paymentMethodTypes.length === 1 ? paymentMethodTypes[0] : null;
+	const paymentMethod =
+		paymentMethodType === null
+			? null
+			: paymentMethodType === "card"
+				? "card"
+				: "other";
+
+	const amount = stripeMinorUnitsToDecimal(
+		stripePayment.amountPaid,
+		invoice.currency,
+	).toString();
+	const currency = invoice.currency.toUpperCase();
+	const paidAt = invoice.status_transitions?.paid_at;
+	const externalReference = invoice.number ?? invoice.id;
+	const description = describeEnterpriseLicenseFeeInvoice(invoice);
+
+	// audit_log.userId is required, so a webhook-recorded fee is attributed to
+	// the organization owner and flagged as a system action.
+	const owner = await db.query.userOrganization.findFirst({
+		where: {
+			organizationId: { eq: organizationId },
+			role: { eq: "owner" },
+		},
+		columns: { userId: true },
+	});
+
+	// Fee and audit event commit together, so a failed audit write rolls the
+	// fee back and the webhook retry records both.
+	const fee = await db.transaction(async (tx) => {
+		const [inserted] = await tx
+			.insert(tables.transaction)
+			.values({
+				organizationId,
+				type: "enterprise_license_fee",
+				createdAt: paidAt ? new Date(paidAt * 1000) : new Date(),
+				amount,
+				creditAmount: null,
+				currency,
+				status: "completed",
+				stripeInvoiceId: invoice.id,
+				stripePaymentIntentId: paymentIntent.id,
+				description,
+				paymentMethod,
+				externalReference,
+			})
+			.onConflictDoNothing()
+			.returning({ id: tables.transaction.id });
+		if (!inserted || !owner) {
+			return inserted;
+		}
+		await tx.insert(tables.auditLog).values({
+			organizationId,
+			userId: owner.userId,
+			action: "enterprise_license_fee.create",
+			resourceType: "transaction",
+			resourceId: inserted.id,
+			metadata: {
+				source: "stripe_webhook",
+				actorType: "system",
+				amount: Number(amount),
+				currency,
+				paymentMethod,
+				paymentMethodType,
+				externalReference,
+				comment: description,
+				stripeInvoiceId: invoice.id,
+				stripeInvoiceNumber: invoice.number,
+				stripeCustomerId: customerId,
+				stripeProductId: match.productId,
+				stripePaymentIntentId: paymentIntent.id,
+			},
+		});
+		return inserted;
+	});
+
+	if (!fee) {
+		logger.info(
+			`Enterprise license fee invoice ${invoice.id} was recorded concurrently, skipping`,
+		);
+		return;
+	}
+
+	if (!owner) {
+		logger.warn("No owner to attribute enterprise license fee audit event", {
+			organizationId,
+			transactionId: fee.id,
+		});
+	}
+
+	logger.info("Recorded Stripe-paid enterprise license fee", {
+		organizationId,
+		transactionId: fee.id,
+		invoiceId: invoice.id,
+		amount,
+		currency,
+	});
+
+	// Email our own invoice, as for top-ups; the Stripe invoice is not sent.
+	// Only the delivery that inserted the fee gets here, so it is sent once.
+	try {
+		const billingDetails = await resolveInvoiceBillingDetails(organization);
+		await generateAndEmailInvoice({
+			invoiceNumber: fee.id,
+			invoiceDate: paidAt ? new Date(paidAt * 1000) : new Date(),
+			organizationName: organization.name,
+			organizationId,
+			...billingDetails,
+			lineItems: await buildEnterpriseLicenseFeeLineItems(
+				invoice,
+				stripePayment.amountPaid,
+				description,
+			),
+			currency,
+		});
+	} catch (e) {
+		logger.error(
+			"Invoice email failed (enterprise license fee); suppressing webhook failure",
+			e as Error,
+		);
+	}
+}
 
 export async function handleInvoicePaymentSucceeded(event: {
 	data: { object: Stripe.Invoice };
@@ -4294,8 +4775,10 @@ export async function handleInvoicePaymentSucceeded(event: {
 	);
 
 	if (!subscriptionId) {
-		logger.info("Not a subscription invoice, skipping");
-		return; // Not a subscription invoice
+		// One-off invoices: only enterprise license fees charged from the Stripe
+		// Dashboard are recorded; anything else is ignored as before.
+		await handleEnterpriseLicenseFeeInvoicePaid(invoice);
+		return;
 	}
 
 	const result = await resolveOrganizationFromStripeEvent({
@@ -5400,16 +5883,14 @@ export async function handleSubscriptionUpdated(
 				description: `Lounge ${organization.chatPlan?.toUpperCase()} membership cancelled`,
 			});
 
-			const cancelEmail =
-				(metadata?.userEmail as string | undefined) ??
-				organization.billingEmail;
-			if (cancelEmail) {
-				const cancelUser = await db.query.user.findFirst({
-					where: { email: { eq: cancelEmail } },
-				});
+			const recipient = await resolvePlanNotificationRecipient(
+				metadata,
+				organization,
+			);
+			if (recipient) {
 				await notifyChatPlanCancelled(
-					cancelEmail,
-					cancelUser?.name,
+					recipient.email,
+					recipient.name,
 					organization.chatPlan ?? "unknown",
 				);
 			}
@@ -5452,16 +5933,14 @@ export async function handleSubscriptionUpdated(
 					source: "stripe_subscription_updated",
 				},
 			});
-			const resumeEmail =
-				(metadata?.userEmail as string | undefined) ??
-				organization.billingEmail;
-			if (resumeEmail) {
-				const resumeUser = await db.query.user.findFirst({
-					where: { email: { eq: resumeEmail } },
-				});
+			const recipient = await resolvePlanNotificationRecipient(
+				metadata,
+				organization,
+			);
+			if (recipient) {
 				await notifyChatPlanResumed(
-					resumeEmail,
-					resumeUser?.name,
+					recipient.email,
+					recipient.name,
 					organization.chatPlan ?? "unknown",
 				);
 			}
@@ -5505,16 +5984,14 @@ export async function handleSubscriptionUpdated(
 				);
 			}
 
-			const cancelEmail =
-				(metadata?.userEmail as string | undefined) ??
-				organization.billingEmail;
-			if (cancelEmail) {
-				const cancelUser = await db.query.user.findFirst({
-					where: { email: { eq: cancelEmail } },
-				});
+			const recipient = await resolvePlanNotificationRecipient(
+				metadata,
+				organization,
+			);
+			if (recipient) {
 				await notifyDevPlanCancelled(
-					cancelEmail,
-					cancelUser?.name,
+					recipient.email,
+					recipient.name,
 					organization.devPlan ?? "unknown",
 				);
 			}
@@ -5554,16 +6031,14 @@ export async function handleSubscriptionUpdated(
 					source: "stripe_subscription_updated",
 				},
 			});
-			const resumeEmail =
-				(metadata?.userEmail as string | undefined) ??
-				organization.billingEmail;
-			if (resumeEmail) {
-				const resumeUser = await db.query.user.findFirst({
-					where: { email: { eq: resumeEmail } },
-				});
+			const recipient = await resolvePlanNotificationRecipient(
+				metadata,
+				organization,
+			);
+			if (recipient) {
 				await notifyDevPlanResumed(
-					resumeEmail,
-					resumeUser?.name,
+					recipient.email,
+					recipient.name,
 					organization.devPlan ?? "unknown",
 				);
 			}
@@ -5995,4 +6470,49 @@ export async function handleSubscriptionCreated(
 		);
 		throw error;
 	}
+}
+/**
+ * Invoice lines for the emailed enterprise fee invoice, taken from the Stripe
+ * invoice. Falls back to one line for the amount paid when the Stripe lines do
+ * not add up to it (discounts, tax, partial payment).
+ */
+async function buildEnterpriseLicenseFeeLineItems(
+	invoice: Stripe.Invoice,
+	amountPaid: number,
+	fallbackDescription: string,
+): Promise<InvoiceLineItem[]> {
+	const lines = [...(invoice.lines?.data ?? [])];
+	if (invoice.lines?.has_more && invoice.id) {
+		lines.length = 0;
+		for await (const line of getStripe().invoices.listLineItems(invoice.id, {
+			limit: 100,
+		})) {
+			lines.push(line);
+		}
+	}
+	const linesAddUp =
+		lines.length > 0 &&
+		lines.every(
+			(line) => typeof line.amount === "number" && line.amount >= 0,
+		) &&
+		lines.reduce((sum, line) => sum + line.amount, 0) === amountPaid;
+	if (linesAddUp) {
+		return lines.map((line) => ({
+			description:
+				line.description?.trim() || ENTERPRISE_LICENSE_FEE_PRODUCT_NAME,
+			amount: stripeMinorUnitsToDecimal(
+				line.amount,
+				invoice.currency,
+			).toNumber(),
+		}));
+	}
+	return [
+		{
+			description: fallbackDescription,
+			amount: stripeMinorUnitsToDecimal(
+				amountPaid,
+				invoice.currency,
+			).toNumber(),
+		},
+	];
 }

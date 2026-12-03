@@ -44,6 +44,10 @@ export async function deleteAll() {
 	for (let attempt = 1; ; attempt++) {
 		try {
 			await db.delete(tables.log);
+			await db.delete(tables.growthSend);
+			await db.delete(tables.growthTouch);
+			await db.delete(tables.growthProspect);
+			await db.delete(tables.growthCampaign);
 			await db.delete(tables.crmActivity);
 			await db.delete(tables.crmContact);
 			await db.delete(tables.crmAccount);
@@ -54,7 +58,9 @@ export async function deleteAll() {
 			await db.delete(tables.contentFilterHourlyApiKeyStats);
 			await db.delete(tables.contentFilterHourlyErrorStats);
 			await db.delete(tables.contentFilterHourlyModelStats);
+			await db.delete(tables.contentFilterHourlyScoreStats);
 			await db.delete(tables.contentFilterHourlyStats);
+			await db.delete(tables.contentFilterFlaggedPayload);
 			await db.delete(projectHourlyStats);
 			await db.delete(projectHourlyModelStats);
 			await db.delete(projectHourlySourceStats);

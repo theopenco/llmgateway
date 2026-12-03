@@ -1,7 +1,9 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import { buildRoutingAttempt } from "@/chat/tools/build-routing-attempt.js";
+import { isContentFilterClassifierCompliant } from "@/chat/tools/content-filter-classifier.js";
 import { createLogEntry } from "@/chat/tools/create-log-entry.js";
 import { extractCustomHeaders } from "@/chat/tools/extract-custom-headers.js";
 import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-error.js";
@@ -11,12 +13,21 @@ import {
 	getCredentialSetting,
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
-import { buildByokKeyFilter } from "@/chat/tools/resolve-provider-context.js";
+import {
+	buildByokKeyFilter,
+	getAvailableCredits,
+} from "@/chat/tools/resolve-provider-context.js";
 import {
 	getErrorType,
 	isRetryableErrorType,
 	shouldRetryAlternateKey,
 } from "@/chat/tools/retry-with-fallback.js";
+import {
+	getContentFilterLogResponse,
+	startTieredContentFilter,
+	type TieredContentFilterOutcome,
+} from "@/chat/tools/run-tiered-content-filter.js";
+import { resolveTieredContentFilterPlan } from "@/chat/tools/tiered-content-filter.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
@@ -35,10 +46,12 @@ import {
 	findOrganizationById,
 	findProjectById,
 	findProviderKey,
+	getContentFilterSettings,
 } from "@/lib/cached-queries.js";
 import { raceClientAbort } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
+	getActiveCompliancePolicy,
 	getEffectiveRetentionLevel,
 } from "@/lib/compliance.js";
 import {
@@ -54,9 +67,13 @@ import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
-import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
+import {
+	calculateDataStorageCost,
+	insertLog as _insertLog,
+} from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { trackPendingWork } from "@/lib/pending-work.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
@@ -72,17 +89,20 @@ import {
 	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
+	getUpstreamRequestId,
+	createUpstreamClientRequestId,
 	managedCredentialOptions,
 	providerKeyLabel,
 	readProviderKey,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
-import { logger } from "@llmgateway/logger";
+import { logger, toError } from "@llmgateway/logger";
 import {
 	models as modelDefinitions,
 	resolveVertexTokenType,
 	type VertexTokenType,
 } from "@llmgateway/models";
+import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -91,6 +111,7 @@ import type { ServerTypes } from "@/vars.js";
 import type { RoutingMetadata } from "@llmgateway/actions";
 import type { InferSelectModel, tables } from "@llmgateway/db";
 import type { ModelDefinition, ProviderModelMapping } from "@llmgateway/models";
+import type { ContentFilterClassifier } from "@llmgateway/shared";
 import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
 import type { Context } from "hono";
 
@@ -192,6 +213,14 @@ function normalizeEmbeddingInputToMessages(input: unknown) {
 	];
 }
 
+/** The text inputs to moderate; token-ID inputs carry no readable text. */
+function getEmbeddingModerationMessages(input: unknown) {
+	const items = Array.isArray(input) ? input : [input];
+	return items
+		.filter((item): item is string => typeof item === "string" && item !== "")
+		.map((content) => ({ role: "user" as const, content }));
+}
+
 function getResponseContent(responseJson: unknown): string | null {
 	if (responseJson === null || responseJson === undefined) {
 		return null;
@@ -273,29 +302,6 @@ function findEmbeddingMapping(modelId: string): {
 		}
 	}
 	return null;
-}
-
-function getAvailableCredits(
-	organization: InferSelectModel<typeof tables.organization>,
-) {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-
-	return {
-		devPlanCreditsRemaining,
-		chatPlanCreditsRemaining,
-		totalAvailableCredits:
-			regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining,
-	};
 }
 
 async function assertCreditsAvailableForEmbedding(
@@ -718,6 +724,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				selectionScope: upstreamModel,
 				model: modelDefId,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
 				excludedEnvIndices: excludedEnvKeyIndices,
@@ -752,6 +759,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					selectionScope: upstreamModel,
 					model: modelDefId,
 					variant: envVariant,
+					organizationId: project.organizationId,
 					region: undefined,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
@@ -999,34 +1007,34 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	}
 	let attempt: EmbeddingAttempt = initialResult.attempt;
 
-	const controller = new AbortController();
-	const onAbort = () => {
-		controller.abort();
-	};
-	c.req.raw.signal.addEventListener("abort", onAbort);
-
-	try {
-		while (true) {
-			const attemptLogId = shortid();
-			const usedApiKeyHash = getApiKeyFingerprint(attempt.usedToken);
-			// BYOK only when the organization's own key served the attempt; a
-			// platform-managed credential is LLM Gateway's key and bills as credits.
-			const credentialSource: RoutingCredentialSource = attempt.providerKey
-				? "byok"
-				: "platform";
-			// Named only for the organization's own key; providerKeyLabel()
-			// refuses to describe a platform-managed credential.
-			const providerKeyId = attempt.providerKey?.id;
-			const keyLabel = providerKeyLabel(attempt.providerKey);
-			const usedProviderKey = { id: providerKeyId, label: keyLabel };
-			const baseLogEntry = createLogEntry({
+	const describeAttempt = (
+		current: EmbeddingAttempt,
+		upstreamClientRequestId?: string | null,
+	) => {
+		const usedApiKeyHash = getApiKeyFingerprint(current.usedToken);
+		// BYOK only when the organization's own key served the attempt; a
+		// platform-managed credential is LLM Gateway's key and bills as credits.
+		const credentialSource: RoutingCredentialSource = current.providerKey
+			? "byok"
+			: "platform";
+		// Named only for the organization's own key; providerKeyLabel()
+		// refuses to describe a platform-managed credential.
+		const providerKeyId = current.providerKey?.id;
+		const keyLabel = providerKeyLabel(current.providerKey);
+		return {
+			usedApiKeyHash,
+			credentialSource,
+			providerKeyId,
+			keyLabel,
+			usedProviderKey: { id: providerKeyId, label: keyLabel },
+			baseLogEntry: createLogEntry({
 				requestId,
 				project,
 				apiKey,
 				// BYOK only: a managed credential is the platform's own key and its
 				// traffic must still bill as credits.
-				organizationProviderKeyId: attempt.providerKey?.id,
-				usedProviderKeyId: attempt.providerKey?.id ?? attempt.managedKey?.id,
+				organizationProviderKeyId: current.providerKey?.id,
+				usedProviderKeyId: current.providerKey?.id ?? current.managedKey?.id,
 				usedModel: `${providerId}/${modelDefId}`,
 				usedModelMapping: upstreamModel,
 				usedProvider: providerId,
@@ -1039,8 +1047,181 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				debugMode,
 				userAgent,
 				rawRequest: rawBody,
-				upstreamRequest: attempt.requestBody,
+				upstreamRequest: current.requestBody,
+				upstreamClientRequestId,
+			}),
+		};
+	};
+
+	// Tiered gateway content filter on the text inputs, keyed on the provider
+	// the request is routed to; same semantics as chat completions.
+	let tieredContentFilter: TieredContentFilterOutcome = null;
+	let pendingTieredContentFilter: Promise<TieredContentFilterOutcome> | null =
+		null;
+	const moderationMessages = getEmbeddingModerationMessages(input);
+	const contentFilterSettings = await getContentFilterSettings();
+	const tieredContentFilterPlan =
+		contentFilterSettings.moderateEmbeddings && moderationMessages.length > 0
+			? await resolveTieredContentFilterPlan(
+					organization,
+					providerId,
+					contentFilterSettings,
+				)
+			: null;
+	if (tieredContentFilterPlan) {
+		// Prompts never reach a classifier's provider when the org's compliance
+		// policy excludes it.
+		const compliancePolicy = getActiveCompliancePolicy(organization, apiKey);
+		const classifierAllowed = (classifier: ContentFilterClassifier) =>
+			isContentFilterClassifierCompliant(classifier, compliancePolicy);
+		const started = await startTieredContentFilter({
+			plan: tieredContentFilterPlan,
+			messages: moderationMessages,
+			context: {
+				requestId,
+				organizationId: project.organizationId,
+				projectId: project.id,
+				apiKeyId: apiKey.id,
+			},
+			signal: c.req.raw.signal,
+			imagesAllowed: classifierAllowed("openai"),
+			classifierAllowed,
+			origin: {
+				endpoint: "embeddings",
+				model: modelDefId,
+				zeroDataRetention: compliancePolicy?.zeroDataRetention === true,
+			},
+		});
+		tieredContentFilter = started.outcome;
+		pendingTieredContentFilter = started.pending;
+	}
+
+	const publishLog = (
+		tiered: TieredContentFilterOutcome,
+		logData: Parameters<typeof _insertLog>[0],
+		options: Parameters<typeof _insertLog>[1],
+	) => {
+		const evaluation = tiered?.evaluation ?? null;
+		return _insertLog(
+			{
+				...logData,
+				internalContentFilter:
+					evaluation?.violation === true ? true : logData.internalContentFilter,
+				gatewayContentFilterResponse:
+					logData.gatewayContentFilterResponse ??
+					getContentFilterLogResponse(tiered?.results ?? []),
+				gatewayContentFilterEvaluation:
+					logData.gatewayContentFilterEvaluation ?? evaluation,
+			},
+			options,
+		);
+	};
+	const insertLog = async (
+		logData: Parameters<typeof _insertLog>[0],
+		options: Parameters<typeof _insertLog>[1],
+	): Promise<void> => {
+		if (!pendingTieredContentFilter) {
+			await publishLog(tieredContentFilter, logData, options);
+			return;
+		}
+		// Never hold the response for a background evaluation: publish the row
+		// once it settles.
+		void trackPendingWork(
+			pendingTieredContentFilter
+				.then((tiered) => publishLog(tiered, logData, options))
+				.catch((error: unknown) => {
+					logger.error("Failed to insert log after content filter", {
+						requestId,
+						error: toError(error),
+					});
+				}),
+		);
+	};
+
+	if (tieredContentFilter?.evaluation.action === "blocked") {
+		const blocked = describeAttempt(attempt);
+		try {
+			await insertLog(
+				{
+					...blocked.baseLogEntry,
+					id: finalLogId,
+					routingMetadata: buildEmbeddingRoutingMetadata(
+						blocked.usedApiKeyHash,
+						blocked.credentialSource,
+						blocked.usedProviderKey,
+					),
+					duration: Date.now() - startedAt,
+					timeToFirstToken: null,
+					timeToFirstReasoningToken: null,
+					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
+					content: null,
+					reasoningContent: null,
+					finishReason: "llmgateway_content_filter",
+					unifiedFinishReason: "content_filter",
+					internalContentFilter: true,
+					promptTokens: null,
+					completionTokens: null,
+					totalTokens: null,
+					reasoningTokens: null,
+					cachedTokens: null,
+					hasError: false,
+					streamed: false,
+					canceled: false,
+					errorDetails: {
+						statusCode: 403,
+						statusText: "Forbidden",
+						responseText: GATEWAY_CONTENT_FILTER_MESSAGE,
+					},
+					inputCost: 0,
+					outputCost: 0,
+					cachedInputCost: 0,
+					requestCost: 0,
+					webSearchCost: 0,
+					imageInputTokens: null,
+					imageOutputTokens: null,
+					imageInputCost: null,
+					imageOutputCost: null,
+					cost: 0,
+					estimatedCost: false,
+					discount: null,
+					pricingTier: null,
+					dataStorageCost: "0",
+					cached: false,
+					toolResults: null,
+				},
+				{ retentionLevel },
+			);
+		} catch (error) {
+			logger.error("Failed to log gateway content filter block", {
+				requestId,
+				error: toError(error),
 			});
+		}
+		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
+	}
+
+	const controller = new AbortController();
+	const onAbort = () => {
+		controller.abort();
+	};
+	// The client may have hung up while an enforced check was awaited.
+	if (c.req.raw.signal.aborted) {
+		controller.abort();
+	}
+	c.req.raw.signal.addEventListener("abort", onAbort);
+
+	try {
+		while (true) {
+			const attemptLogId = shortid();
+			const upstreamClientRequestId = createUpstreamClientRequestId(providerId);
+			const {
+				usedApiKeyHash,
+				credentialSource,
+				providerKeyId,
+				keyLabel,
+				usedProviderKey,
+				baseLogEntry,
+			} = describeAttempt(attempt, upstreamClientRequestId);
 
 			let upstreamResponse: Response;
 			let upstreamText = "";
@@ -1060,6 +1241,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 							...getProviderHeaders(providerId, attempt.usedToken, {
 								requestId,
 								tokenType: attempt.vertexTokenType,
+								clientRequestId: upstreamClientRequestId,
 							}),
 						},
 						body: JSON.stringify(attempt.requestBody),
@@ -1255,6 +1437,11 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				}
 			}
 
+			const upstreamRequestId = getUpstreamRequestId(
+				providerId,
+				upstreamResponse.headers,
+			);
+
 			if (!upstreamResponse.ok) {
 				const status = upstreamResponse.status;
 				if (attempt.envVarName !== undefined) {
@@ -1308,6 +1495,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					{
 						...baseLogEntry,
 						id: willRetry ? attemptLogId : finalLogId,
+						upstreamRequestId,
 						routingMetadata: buildEmbeddingRoutingMetadata(
 							usedApiKeyHash,
 							credentialSource,
@@ -1402,6 +1590,118 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				);
 			}
 
+			if (
+				upstreamJson === null ||
+				typeof upstreamJson !== "object" ||
+				Array.isArray(upstreamJson)
+			) {
+				const invalidStatus = 502;
+				if (attempt.envVarName !== undefined) {
+					reportKeyError(
+						attempt.envVarName,
+						attempt.configIndex,
+						invalidStatus,
+						upstreamText,
+						upstreamModel,
+					);
+				}
+				const invalidKeyHealthId =
+					attempt.providerKey?.id ?? attempt.managedKey?.id;
+				if (invalidKeyHealthId) {
+					reportTrackedKeyError(
+						invalidKeyHealthId,
+						invalidStatus,
+						upstreamText,
+						upstreamModel,
+					);
+				}
+
+				routingAttempts.push(
+					buildRoutingAttempt(
+						providerId,
+						modelDefId,
+						invalidStatus,
+						getErrorType(invalidStatus),
+						false,
+						{
+							apiKeyHash: usedApiKeyHash,
+							credentialSource,
+							providerKeyId,
+							providerKeyLabel: keyLabel,
+							logId: finalLogId,
+						},
+					),
+				);
+
+				await insertLog(
+					{
+						...baseLogEntry,
+						id: finalLogId,
+						upstreamRequestId,
+						routingMetadata: buildEmbeddingRoutingMetadata(
+							usedApiKeyHash,
+							credentialSource,
+							usedProviderKey,
+						),
+						duration,
+						timeToFirstToken: null,
+						timeToFirstReasoningToken: null,
+						responseSize,
+						content: null,
+						reasoningContent: null,
+						finishReason: "upstream_error",
+						promptTokens: null,
+						completionTokens: null,
+						totalTokens: null,
+						reasoningTokens: null,
+						cachedTokens: null,
+						hasError: true,
+						streamed: false,
+						canceled: false,
+						errorDetails: {
+							statusCode: upstreamResponse.status,
+							statusText: "Invalid upstream response",
+							responseText: upstreamText.slice(0, 2000),
+						},
+						inputCost: 0,
+						outputCost: 0,
+						cachedInputCost: 0,
+						requestCost: 0,
+						webSearchCost: 0,
+						imageInputTokens: null,
+						imageOutputTokens: null,
+						imageInputCost: null,
+						imageOutputCost: null,
+						cost: 0,
+						estimatedCost: false,
+						discount: null,
+						pricingTier: null,
+						dataStorageCost: calculateDataStorageCost(
+							null,
+							null,
+							null,
+							null,
+							retentionLevel,
+						),
+						cached: false,
+						toolResults: null,
+					},
+					{ retentionLevel },
+				);
+
+				return c.json(
+					{
+						error: {
+							message: "Invalid response from upstream provider",
+							type: "upstream_error",
+							param: null,
+							code: "upstream_error",
+						},
+					} satisfies z.infer<typeof openAIErrorSchema>,
+					invalidStatus,
+				);
+			}
+
 			if (attempt.envVarName !== undefined) {
 				reportKeySuccess(
 					attempt.envVarName,
@@ -1415,8 +1715,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				reportTrackedKeySuccess(trackedKeyHealthId, upstreamModel);
 			}
 
-			let normalizedResponse: Record<string, unknown> = (upstreamJson ??
-				{}) as Record<string, unknown>;
+			let normalizedResponse = upstreamJson as Record<string, unknown>;
 			let promptTokens: number | null = null;
 			let totalTokens: number | null = null;
 			let estimatedUsage = false;
@@ -1556,10 +1855,13 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 
 			normalizedResponse.model = responseModel;
 
-			const inputPrice = Number(mapping.inputPrice ?? "0");
-			const inputCost = promptTokens !== null ? promptTokens * inputPrice : 0;
-			const requestCost = Number(mapping.requestPrice ?? "0");
-			const cost = inputCost + requestCost;
+			const inputCostDec = new Decimal(mapping.inputPrice ?? "0").mul(
+				promptTokens ?? 0,
+			);
+			const requestCostDec = new Decimal(mapping.requestPrice ?? "0");
+			const inputCost = inputCostDec.toNumber();
+			const requestCost = requestCostDec.toNumber();
+			const cost = inputCostDec.plus(requestCostDec).toNumber();
 
 			routingAttempts.push(
 				buildRoutingAttempt(
@@ -1582,6 +1884,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				{
 					...baseLogEntry,
 					id: finalLogId,
+					upstreamRequestId,
 					routingMetadata: buildEmbeddingRoutingMetadata(
 						usedApiKeyHash,
 						credentialSource,

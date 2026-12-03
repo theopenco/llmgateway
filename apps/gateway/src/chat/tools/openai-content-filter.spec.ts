@@ -447,6 +447,11 @@ describe("checkOpenAIContentFilter", () => {
 			},
 		);
 
+		expect(result.results.map((r) => r.input_type)).toEqual([
+			"text",
+			"image",
+			"image",
+		]);
 		// The text call goes out after its cache lookup, so calls run unordered.
 		expect(requestBodies).toHaveLength(3);
 		expect(requestBodies).toEqual(
@@ -1602,7 +1607,14 @@ describe("moderation throughput", () => {
 			expect(second.upstreamRequestId).toBeNull();
 			expect(second.results).toEqual(first.results);
 			expect(second.responses).toEqual([
-				expect.objectContaining({ cached: true, results: first.results }),
+				expect.objectContaining({
+					cached: true,
+					// Raw upstream results; the gateway tags its own copy with the input.
+					results: first.results.map((result) => ({
+						...result,
+						input_type: undefined,
+					})),
+				}),
 			]);
 			expect(second.errors).toEqual([]);
 			const [key] = await cacheKeys();

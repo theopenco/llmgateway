@@ -169,6 +169,67 @@ describe("signed exact Airside inference", () => {
 		expect(calls).toHaveLength(2);
 	});
 
+	test("keeps probe output but not the request when the operator org retains nothing", async () => {
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "none" })
+			.where(eq(tables.organization.id, "org-id"));
+		await clearCache();
+		installUpstream(() =>
+			Response.json({
+				choices: [
+					{
+						message: {
+							content: "The image is red.",
+							reasoning_content: "A solid red square.",
+						},
+					},
+				],
+				usage: { prompt_tokens: 10, completion_tokens: 5 },
+			}),
+		);
+		const response = await request();
+		expect(response.status).toBe(200);
+		const log = await waitForLogByRequestId(
+			response.headers.get("x-request-id")!,
+		);
+		expect(log.content).toBe("The image is red.");
+		expect(log.reasoningContent).toBe("A solid red square.");
+		expect(log.messages).toBeNull();
+		expect(log.rawRequest).toBeNull();
+		expect(Number(log.dataStorageCost)).toBe(0);
+	});
+
+	test("caps streamed probe output", async () => {
+		const chunk = "x".repeat(3_000);
+		installUpstream(
+			() =>
+				new Response(
+					Array.from(
+						{ length: 4 },
+						() =>
+							`data: ${JSON.stringify({ choices: [{ delta: { content: chunk } }] })}\n\n`,
+					).join("") + "data: [DONE]\n\n",
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		const response = await request(
+			sealAirsideInference(
+				{
+					...payload,
+					body: JSON.stringify({ ...JSON.parse(payload.body), stream: true }),
+				},
+				operatorToken,
+			),
+		);
+		expect(response.status).toBe(200);
+		await response.text();
+		const log = await waitForLogByRequestId(
+			response.headers.get("x-request-id")!,
+		);
+		expect(log.content).toBe("x".repeat(8_000));
+	});
+
 	test.each([undefined, "eu-west-1"])(
 		"stores canonical provider/model attribution including region %s",
 		async (region) => {
@@ -280,6 +341,9 @@ describe("signed exact Airside inference", () => {
 		const log = await waitForLogByRequestId(first.headers.get("x-request-id")!);
 		expect(log.hasError).toBe(true);
 		expect(log.cost).toBe(0);
+		expect(log.errorDetails?.statusCode).toBe(500);
+		expect(log.errorDetails?.responseText).toMatch(/^bad /);
+		expect(log.errorDetails?.responseText).not.toContain(providerToken);
 	});
 
 	test.each(["credits", "IAM", "customer credential", "deleted credential"])(
@@ -358,6 +422,10 @@ describe("signed exact Airside inference", () => {
 		expect(await response.json()).toEqual({
 			error: { message: "The request to the provider endpoint failed." },
 		});
+		const log = await waitForLogByRequestId(
+			response.headers.get("x-request-id")!,
+		);
+		expect(log.errorDetails?.responseText).toBe("fetch failed");
 	});
 
 	test("names the provider endpoint when the upstream times out", async () => {

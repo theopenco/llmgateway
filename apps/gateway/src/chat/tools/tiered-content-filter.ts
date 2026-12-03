@@ -1,7 +1,9 @@
 import { getOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
 
 import {
+	CONTENT_FILTER_CSAM_CATEGORY,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
+	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
 	getOrgContentFilterTier,
@@ -14,6 +16,7 @@ import type {
 	GatewayContentFilterEvaluation,
 	InferSelectModel,
 	tables,
+	ContentFilterInputType,
 } from "@llmgateway/db";
 import type {
 	ContentFilterBlockGroup,
@@ -57,6 +60,9 @@ export interface TieredContentFilterPlan {
 	blockGroups: ContentFilterBlockGroup[] | null;
 	/** `sexual/minors` score that matches `csam` at every level. */
 	csamScoreThreshold: number;
+	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
+	preserveFlaggedPayloads: boolean;
+	preserveFlaggedGroups: ContentFilterBlockGroup[];
 }
 
 export interface TieredContentFilterEvaluation {
@@ -65,12 +71,11 @@ export interface TieredContentFilterEvaluation {
 	matchedCategories: string[];
 	matchedGroups: ContentFilterBlockGroup[];
 	categoryScores: Record<string, number>;
+	/** Inputs whose results matched, overall and per matched category. */
+	matchedInputTypes?: ContentFilterInputType[];
+	categoryInputTypes?: Record<string, ContentFilterInputType[]>;
 }
 
-const CSAM_CATEGORY = "sexual/minors";
-
-const DEFAULT_STRICT_SCORE_THRESHOLD = 0.5;
-const DEFAULT_LENIENT_SCORE_THRESHOLD = 0.9;
 /** A request with many images can fail once per image; the stored row stays small. */
 const MAX_STORED_MODERATION_ERRORS = 5;
 
@@ -97,17 +102,14 @@ export function getContentFilterScoreThresholds(): {
 } {
 	const strict = getScoreThreshold(
 		"LLM_CONTENT_FILTER_TIER_STRICT_SCORE_THRESHOLD",
-		DEFAULT_STRICT_SCORE_THRESHOLD,
+		DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS.strict,
 	);
 	const lenient = getScoreThreshold(
 		"LLM_CONTENT_FILTER_TIER_LENIENT_SCORE_THRESHOLD",
-		DEFAULT_LENIENT_SCORE_THRESHOLD,
+		DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS.lenient,
 	);
 	if (strict > lenient) {
-		return {
-			strict: DEFAULT_STRICT_SCORE_THRESHOLD,
-			lenient: DEFAULT_LENIENT_SCORE_THRESHOLD,
-		};
+		return { ...DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS };
 	}
 	return { strict, lenient };
 }
@@ -212,6 +214,15 @@ export async function resolveTieredContentFilterPlan(
 		csamScoreThreshold:
 			settings.csamScoreThreshold ??
 			DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold,
+		// Optional: settings cached by the previous release lack these fields.
+		preserveFlaggedPayloads:
+			(settings.preserveFlaggedPayloads ??
+				DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedPayloads) &&
+			(organization.plan !== "enterprise" ||
+				settings.preserveFlaggedPayloadsEnterprise === true),
+		preserveFlaggedGroups: settings.preserveFlaggedGroups ?? [
+			...DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedGroups,
+		],
 	};
 }
 
@@ -231,6 +242,8 @@ export function evaluateTieredContentFilter(
 	const categoryScores: Record<string, number> = {};
 	const matched = new Set<string>();
 	const groups = new Set<ContentFilterBlockGroup>();
+	const inputTypes = new Set<ContentFilterInputType>();
+	const categoryInputTypes: Record<string, ContentFilterInputType[]> = {};
 	let flagged = false;
 	let resultViolation = false;
 
@@ -255,7 +268,8 @@ export function evaluateTieredContentFilter(
 			categoryScores[category] = Math.max(categoryScores[category] ?? 0, score);
 			if (
 				score > threshold ||
-				(category === CSAM_CATEGORY && score > csamScoreThreshold)
+				(category === CONTENT_FILTER_CSAM_CATEGORY &&
+					score > csamScoreThreshold)
 			) {
 				matched.add(category);
 				resultMatched.push(category);
@@ -266,6 +280,19 @@ export function evaluateTieredContentFilter(
 			continue;
 		}
 		resultViolation = true;
+		const flaggedCategories = strictFlag
+			? Object.entries(result.categories ?? {})
+					.filter(([, value]) => value === true)
+					.map(([category]) => category)
+			: [];
+		const inputType = result.input_type ?? "text";
+		inputTypes.add(inputType);
+		for (const category of new Set([...resultMatched, ...flaggedCategories])) {
+			const types = (categoryInputTypes[category] ??= []);
+			if (!types.includes(inputType)) {
+				types.push(inputType);
+			}
+		}
 		// The internal classifier's tags all fire together on a block; only
 		// its rules name what triggered it, so a block without one has no group.
 		if (result.rules) {
@@ -274,11 +301,6 @@ export function evaluateTieredContentFilter(
 			}
 			continue;
 		}
-		const flaggedCategories = strictFlag
-			? Object.entries(result.categories ?? {})
-					.filter(([, value]) => value === true)
-					.map(([category]) => category)
-			: [];
 		for (const category of [...resultMatched, ...flaggedCategories]) {
 			addGroup(getContentFilterCategoryGroup(category));
 		}
@@ -290,6 +312,9 @@ export function evaluateTieredContentFilter(
 		matchedCategories: [...matched],
 		matchedGroups: [...groups],
 		categoryScores,
+		...(resultViolation
+			? { matchedInputTypes: [...inputTypes], categoryInputTypes }
+			: {}),
 	};
 }
 
@@ -379,6 +404,12 @@ export function buildGatewayContentFilterEvaluation(
 		matchedCategories: evaluation.matchedCategories,
 		matchedGroups: evaluation.matchedGroups,
 		categoryScores: evaluation.categoryScores,
+		...(evaluation.violation && evaluation.matchedInputTypes
+			? {
+					matchedInputTypes: evaluation.matchedInputTypes,
+					categoryInputTypes: evaluation.categoryInputTypes ?? {},
+				}
+			: {}),
 		moderationFailed,
 		durationMs,
 		...breakdownFields(breakdown),

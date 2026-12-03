@@ -280,7 +280,8 @@ export const Navbar = ({
 		{
 			title: "Partners",
 			href: "/partners",
-			description: "Our inference partner program, starting with SCX.ai.",
+			description:
+				"The inference partners behind the gateway: SCX.ai and Morph.",
 			icon: Handshake,
 			gradient:
 				"hover:from-teal-500/20 hover:to-emerald-600/30 hover:shadow-teal-500/10 group-hover/product:text-teal-500 dark:group-hover/product:text-teal-400",

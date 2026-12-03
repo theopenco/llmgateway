@@ -6,7 +6,7 @@ icon: Bandage
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-Response Healing is a plugin that automatically validates and repairs malformed JSON responses from AI models. When enabled, LLM Gateway ensures that API responses conform to your specified schemas even when the model's formatting is imperfect.
+Response Healing is a plugin that automatically repairs malformed JSON responses from AI models. When enabled, LLM Gateway applies best-effort syntax repair so the response parses as JSON even when the model's formatting is imperfect. Healing fixes JSON syntax only — it does not validate the content against your `json_schema`, and when no repair strategy succeeds the original content is returned unchanged.
 
 ## Why Response Healing?
 
@@ -127,13 +127,14 @@ const response = await fetch("https://api.llmgateway.io/v1/chat/completions", {
 });
 
 const result = await response.json();
-// Response is guaranteed to be valid JSON
+// Healed when a repair strategy applies; JSON.parse can still throw
+// if the content could not be repaired
 const data = JSON.parse(result.choices[0].message.content);
 ```
 
 ### With JSON Schema
 
-For stricter validation, combine with `json_schema`:
+`json_schema` requests are healed the same way. Note that schema conformance comes from the provider's structured-output support — the gateway does not validate the healed content against your schema, so validate critical fields in your own code:
 
 ```typescript
 const response = await fetch("https://api.llmgateway.io/v1/chat/completions", {

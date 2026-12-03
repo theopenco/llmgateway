@@ -8,7 +8,10 @@ import {
 	getCredentialSetting,
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
-import { buildByokKeyFilter } from "@/chat/tools/resolve-provider-context.js";
+import {
+	buildByokKeyFilter,
+	getAvailableCredits,
+} from "@/chat/tools/resolve-provider-context.js";
 import {
 	getErrorType,
 	selectNextProvider,
@@ -79,11 +82,16 @@ import {
 	supportsPortraitAssets,
 	type PortraitAssetBinding,
 } from "@/videos/portrait-assets.js";
+import { upstreamUrlForLog } from "@/videos/upstream-url-for-log.js";
 import {
 	inlineVideoResponse,
 	videoProxyResponse,
 	videoRangeHeaders,
 } from "@/videos/video-content.js";
+import {
+	getDefaultVideoAudio,
+	getDefaultVideoSize,
+} from "@/videos/video-request-defaults.js";
 
 import {
 	getCheapestFromAvailableProviders,
@@ -106,7 +114,6 @@ import {
 	getTableName,
 	gt,
 	isNull,
-	metricsKey,
 	sql,
 	shortid,
 	tables,
@@ -186,7 +193,6 @@ const TERMINAL_VIDEO_STATUSES = new Set([
 	"expired",
 ]);
 const MIN_VIDEO_GENERATION_BALANCE = 1;
-const DEFAULT_VIDEO_SIZE = "1280x720";
 const SUPPORTED_VIDEO_SIZES = {
 	"640x360": {
 		size: "640x360",
@@ -453,7 +459,7 @@ const createVideoRequestSchema = z
 		}),
 		size: z.string().optional().openapi({
 			description:
-				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model and provider mapping.",
+				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model. Defaults to 1280x720, or to the model's closest supported landscape size when it does not offer 1280x720.",
 			example: "1280x720",
 		}),
 		callback_url: z.string().url().optional().openapi({
@@ -482,12 +488,12 @@ const createVideoRequestSchema = z
 		}),
 		seconds: z.number().int().min(1).openapi({
 			description:
-				"Output duration in seconds. Supported values depend on the selected model and provider mapping.",
+				"Output duration in seconds. Supported values depend on the selected model.",
 			example: 8,
 		}),
-		audio: z.boolean().optional().default(true).openapi({
+		audio: z.boolean().optional().openapi({
 			description:
-				"Whether the generated video should include audio. Support depends on the selected model and provider mapping.",
+				"Whether the generated video should include audio. Defaults to true when the model can generate audio, otherwise false.",
 			example: true,
 		}),
 		reasoning_effort: z.enum(["low", "high"]).optional().openapi({
@@ -551,7 +557,10 @@ const createVideoRequestSchema = z
 			});
 		}
 
-		if (value.size !== undefined && !(value.size in SUPPORTED_VIDEO_SIZES)) {
+		if (
+			value.size !== undefined &&
+			!Object.hasOwn(SUPPORTED_VIDEO_SIZES, value.size)
+		) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				message: `size must be one of ${Object.keys(SUPPORTED_VIDEO_SIZES).join(", ")}`,
@@ -960,23 +969,6 @@ function getVideoImageFileExtension(mimeType: string): string {
 	}
 }
 
-function getAvailableCredits(
-	organization: InferSelectModel<typeof tables.organization>,
-): number {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-	return regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining;
-}
-
 /**
  * Pre-charge estimate for a credits-billed video job. Video bills only at
  * worker finalization, minutes after submission — without an up-front figure,
@@ -1060,7 +1052,8 @@ function getVideoCreditShortfall(
 	pendingUsd: number,
 ): VideoCreditShortfall | null {
 	const requiredUsd = Math.max(MIN_VIDEO_GENERATION_BALANCE, estimatedUsd);
-	const availableUsd = getAvailableCredits(organization) - pendingUsd;
+	const availableUsd =
+		getAvailableCredits(organization).totalAvailableCredits - pendingUsd;
 	return availableUsd < requiredUsd
 		? { requiredUsd, availableUsd, pendingUsd }
 		: null;
@@ -1175,8 +1168,7 @@ async function requireRequestContext(c: Context): Promise<RequestContext> {
 	const requestId = c.req.header("x-request-id")?.trim() || shortid(40);
 	const routingCfg = await getResolvedRoutingConfig(
 		project.id,
-		organization.id,
-		organization.plan,
+		organization,
 		organization.kind,
 	);
 
@@ -1269,9 +1261,17 @@ function getVideoModel(model: string): {
 	});
 }
 
-function getVideoSizeConfig(size: string | undefined): VideoSizeConfig {
-	const normalizedSize = size ?? DEFAULT_VIDEO_SIZE;
-	return SUPPORTED_VIDEO_SIZES[normalizedSize as SupportedVideoSize];
+function isSupportedVideoSize(size: string): size is SupportedVideoSize {
+	return Object.hasOwn(SUPPORTED_VIDEO_SIZES, size);
+}
+
+function getVideoSizeConfig(size: string): VideoSizeConfig {
+	if (!isSupportedVideoSize(size)) {
+		throw new HTTPException(400, {
+			message: `size must be one of ${Object.keys(SUPPORTED_VIDEO_SIZES).join(", ")}`,
+		});
+	}
+	return SUPPORTED_VIDEO_SIZES[size];
 }
 
 function isSoraVideoModelName(externalId: string): boolean {
@@ -1283,7 +1283,8 @@ function isBytedanceSeedance2Model(externalId: string): boolean {
 		externalId === "dreamina-seedance-2-0-260128" ||
 		externalId === "dreamina-seedance-2-0-fast-260128" ||
 		externalId === "dreamina-seedance-2-0-mini-260615" ||
-		externalId === "dreamina-seedance-2-5-260628"
+		externalId === "dreamina-seedance-2-5-260628" ||
+		externalId === "dreamina-seedance-2-5-flash-261115"
 	);
 }
 
@@ -1326,6 +1327,7 @@ function isAtlasCloudFabricModel(externalId: string): boolean {
 }
 
 function getVideoProviderConstraintReasons(
+	modelId: string,
 	provider: ProviderModelMapping,
 	videoSize: VideoSizeConfig,
 	videoDurationSeconds: number,
@@ -1339,11 +1341,13 @@ function getVideoProviderConstraintReasons(
 
 	if (includeAudio) {
 		if (provider.supportsVideoAudio === false) {
-			reasons.push("audio output is unsupported for this provider mapping");
+			reasons.push(
+				`audio output is not supported by ${modelId}, which generates silent video; set audio to false`,
+			);
 		}
 	} else if (provider.supportsVideoWithoutAudio !== true) {
 		reasons.push(
-			"audio=false is unsupported because this provider mapping only supports audio-enabled output",
+			`audio=false is unsupported: ${modelId} always generates audio`,
 		);
 	}
 
@@ -1366,6 +1370,28 @@ function getVideoProviderConstraintReasons(
 		reasons.push(
 			`duration ${videoDurationSeconds}s is unsupported (supported durations: ${supportedDurations})`,
 		);
+	}
+
+	// MiniMax Hailuo serves 10s only at 768P; 1080P is 6s only.
+	if (
+		provider.providerId === "minimax" &&
+		!isMinimaxV2VideoModel(provider.externalId) &&
+		videoSize.resolution === "1080p" &&
+		videoDurationSeconds !== 6
+	) {
+		reasons.push(
+			`duration ${videoDurationSeconds}s is unsupported at ${videoSize.size} (1080p supports 6s only; use 1366x768 for longer videos)`,
+		);
+	}
+
+	// Frame mode counts the start frame plus an optional last_frame.
+	if (
+		inputMode === "frames" &&
+		inputImageCount > 1 &&
+		provider.supportsVideoStartFrame === true &&
+		provider.supportsVideoEndFrame === false
+	) {
+		reasons.push(`last_frame is not supported by ${modelId}`);
 	}
 
 	if (inputMode === "source") {
@@ -1421,10 +1447,11 @@ function getVideoProviderConstraintReasons(
 		}
 		if (
 			inputMode === "reference" &&
-			inputImageCount > ALIBABA_WAN3_MAX_REFERENCE_IMAGES
+			inputImageCount >
+				(provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES)
 		) {
 			reasons.push(
-				`Wan 3.0 supports at most ${ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
+				`Wan 3.0 supports at most ${provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
 			);
 		}
 		return reasons;
@@ -1434,9 +1461,11 @@ function getVideoProviderConstraintReasons(
 		if (referenceAudioCount > 0) {
 			reasons.push("reference audio is unsupported on google-ai-studio");
 		}
-		if (inputImageCount > DEFAULT_MAX_REFERENCE_IMAGES) {
+		const maxReferenceImages =
+			provider.maxInputImages ?? DEFAULT_MAX_REFERENCE_IMAGES;
+		if (inputImageCount > maxReferenceImages) {
 			reasons.push(
-				`this provider mapping supports at most ${DEFAULT_MAX_REFERENCE_IMAGES} reference images`,
+				`${modelId} supports at most ${maxReferenceImages} reference images`,
 			);
 		}
 		return reasons;
@@ -1452,7 +1481,7 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5)",
+					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
 				);
 			}
 		} else if (isAtlasCloudVideoProvider(provider.providerId)) {
@@ -1551,11 +1580,14 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5)",
+					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
 				);
-			} else if (inputImageCount > SEEDANCE_2_MAX_REFERENCE_IMAGES) {
+			} else if (
+				inputImageCount >
+				(provider.maxInputImages ?? SEEDANCE_2_MAX_REFERENCE_IMAGES)
+			) {
 				reasons.push(
-					`Seedance 2.x supports at most ${SEEDANCE_2_MAX_REFERENCE_IMAGES} reference images`,
+					`Seedance 2.x supports at most ${provider.maxInputImages ?? SEEDANCE_2_MAX_REFERENCE_IMAGES} reference images`,
 				);
 			}
 
@@ -1576,7 +1608,7 @@ function getVideoProviderConstraintReasons(
 
 		if (inputImageCount > DEFAULT_MAX_REFERENCE_IMAGES) {
 			reasons.push(
-				`this provider mapping supports at most ${DEFAULT_MAX_REFERENCE_IMAGES} reference images`,
+				`${modelId} supports at most ${DEFAULT_MAX_REFERENCE_IMAGES} reference images`,
 			);
 		}
 
@@ -1613,8 +1645,10 @@ function formatVideoProviderConstraintSummary(
 	referenceAudioCount: number,
 	includeAudio: boolean,
 ): string {
-	const providerSummaries = providers.map((provider) => {
-		const reasons = getVideoProviderConstraintReasons(
+	const providerReasons = providers.map((provider) => ({
+		providerId: provider.providerId,
+		reasons: getVideoProviderConstraintReasons(
+			modelId,
 			provider,
 			videoSize,
 			videoDurationSeconds,
@@ -1623,16 +1657,38 @@ function formatVideoProviderConstraintSummary(
 			referenceVideoCount,
 			referenceAudioCount,
 			includeAudio,
-		);
-		return `${provider.providerId}: ${reasons.join("; ")}`;
-	});
+		),
+	}));
 
-	if (providers.length === 1) {
-		const provider = providers[0];
-		return `Requested parameters are not supported for ${provider.providerId}/${modelId}. ${providerSummaries[0]}.`;
+	if (providerReasons.length === 1) {
+		return `Requested parameters are not supported by ${modelId}: ${providerReasons[0].reasons.join("; ")}.`;
 	}
 
-	return `Requested parameters are not supported for model ${modelId}. ${providerSummaries.join(". ")}.`;
+	return `Requested parameters are not supported by ${modelId}. ${providerReasons
+		.map(({ providerId, reasons }) => `${providerId}: ${reasons.join("; ")}`)
+		.join(". ")}.`;
+}
+
+function getCandidateVideoProviderMappings(
+	modelInfo: ModelDefinition,
+	requestedProvider: string | undefined,
+): ProviderModelMapping[] {
+	const now = new Date();
+	return (modelInfo.providers as ProviderModelMapping[]).filter((provider) => {
+		if (!provider.videoGenerations) {
+			return false;
+		}
+
+		if (provider.deactivatedAt && now > provider.deactivatedAt) {
+			return false;
+		}
+
+		if (requestedProvider && provider.providerId !== requestedProvider) {
+			return false;
+		}
+
+		return true;
+	});
 }
 
 function getEligibleVideoProviderMappings(
@@ -1646,29 +1702,15 @@ function getEligibleVideoProviderMappings(
 	referenceAudioCount: number,
 	includeAudio: boolean,
 ): ProviderModelMapping[] {
-	const now = new Date();
-	const candidateProviders = modelInfo.providers.filter((provider) => {
-		if (!provider.videoGenerations) {
-			return false;
-		}
-
-		if (
-			(provider as ProviderModelMapping).deactivatedAt &&
-			now > (provider as ProviderModelMapping).deactivatedAt!
-		) {
-			return false;
-		}
-
-		if (requestedProvider && provider.providerId !== requestedProvider) {
-			return false;
-		}
-
-		return true;
-	});
+	const candidateProviders = getCandidateVideoProviderMappings(
+		modelInfo,
+		requestedProvider,
+	);
 
 	const matchingProviders = candidateProviders.filter((provider) => {
 		return (
 			getVideoProviderConstraintReasons(
+				modelInfo.id,
 				provider,
 				videoSize,
 				videoDurationSeconds,
@@ -1883,9 +1925,11 @@ function getManagedVideoCredentialFilter(
 async function hasManagedVideoCredential(
 	providerId: Provider,
 	defaultBaseUrl: string | null,
+	organizationId: string,
 	variant?: EnvVarVariant,
 ): Promise<boolean> {
 	const managedKey = await findManagedProviderKey(providerId, {
+		organizationId,
 		variant,
 		filter: getManagedVideoCredentialFilter(providerId),
 		advanceRoundRobin: false,
@@ -2096,6 +2140,7 @@ async function resolveProviderContext(
 	if (project.mode === "credits") {
 		return await resolvePlatformVideoProviderContext(
 			providerId,
+			organizationId,
 			requestId,
 			selectionScope,
 			envVariant,
@@ -2118,8 +2163,16 @@ async function resolveProviderContext(
 	// A provider with any managed credential is served only by those: its
 	// `LLM_*` vars are superseded and no longer count, even when no managed
 	// credential is video-eligible.
-	const platformCanServe = (await hasManagedProviderCredential(providerId))
-		? await hasManagedVideoCredential(providerId, defaultBaseUrl, envVariant)
+	const platformCanServe = (await hasManagedProviderCredential(
+		providerId,
+		organizationId,
+	))
+		? await hasManagedVideoCredential(
+				providerId,
+				defaultBaseUrl,
+				organizationId,
+				envVariant,
+			)
 		: hasProviderEnvironmentToken(providerId);
 	if (!platformCanServe) {
 		throw new HTTPException(400, {
@@ -2129,6 +2182,7 @@ async function resolveProviderContext(
 
 	return await resolvePlatformVideoProviderContext(
 		providerId,
+		organizationId,
 		requestId,
 		selectionScope,
 		envVariant,
@@ -2145,6 +2199,7 @@ async function resolveProviderContext(
  */
 async function resolvePlatformVideoProviderContext(
 	providerId: Provider,
+	organizationId: string,
 	requestId: string,
 	selectionScope: string,
 	envVariant: EnvVarVariant | undefined,
@@ -2154,6 +2209,7 @@ async function resolvePlatformVideoProviderContext(
 	const videoExcludedEnvIndices = getVideoExcludedConfigIndices(providerId);
 	const platformCredential = await resolvePlatformCredential(providerId, {
 		selectionScope,
+		organizationId,
 		variant: envVariant,
 		region: undefined,
 		requiresServiceTier: false,
@@ -2421,10 +2477,15 @@ async function hasPlatformVideoConfiguration(
 	defaultBaseUrl: string | null,
 	organizationId: string,
 ): Promise<boolean> {
-	if (await hasManagedProviderCredential(providerId)) {
+	if (await hasManagedProviderCredential(providerId, organizationId)) {
 		const organization = await findOrganizationById(organizationId);
 		const variant = getLicensedOrganizationEnvVariant(organization);
-		return await hasManagedVideoCredential(providerId, defaultBaseUrl, variant);
+		return await hasManagedVideoCredential(
+			providerId,
+			defaultBaseUrl,
+			organizationId,
+			variant,
+		);
 	}
 	return hasVideoEnvConfiguration(providerId, defaultBaseUrl);
 }
@@ -2515,62 +2576,54 @@ async function resolveVideoExecution(
 		referenceAudioCount,
 		includeAudio,
 	);
-	const configuredEligibleMappings: ProviderModelMapping[] = [];
-	for (const providerMapping of eligibleMappings) {
-		if (
-			await hasVideoProviderConfiguration(
-				providerMapping.providerId as Provider,
-				project,
-				organizationId,
-				modelInfo.id,
-			)
-		) {
-			configuredEligibleMappings.push(providerMapping);
-		}
-	}
-
-	if (!requestedProvider) {
-		const configuredProviders: Provider[] = [];
-		for (const providerMapping of modelInfo.providers) {
-			const providerId = providerMapping.providerId as Provider;
-			if (
-				providerMapping.videoGenerations &&
-				(await hasVideoProviderConfiguration(
-					providerId,
-					project,
-					organizationId,
-					modelInfo.id,
-				))
-			) {
-				configuredProviders.push(providerId);
-			}
-		}
-
-		if (configuredProviders.length > 0) {
-			const configuredProviderMappings = modelInfo.providers.filter(
-				(provider) =>
-					provider.videoGenerations &&
-					configuredProviders.includes(provider.providerId as Provider),
-			);
-			const configuredEligibleMappings = eligibleMappings.filter((provider) =>
-				configuredProviders.includes(provider.providerId as Provider),
-			);
-			if (configuredEligibleMappings.length === 0) {
-				throw new HTTPException(400, {
-					message: formatVideoProviderConstraintSummary(
+	const candidateProviderIds = new Set(
+		(requestedProvider
+			? eligibleMappings
+			: modelInfo.providers.filter((provider) => provider.videoGenerations)
+		).map((provider) => provider.providerId as Provider),
+	);
+	const configuredProviders = new Set(
+		(
+			await Promise.all(
+				[...candidateProviderIds].map(async (providerId) =>
+					(await hasVideoProviderConfiguration(
+						providerId,
+						project,
+						organizationId,
 						modelInfo.id,
-						configuredProviderMappings,
-						videoSize,
-						videoDurationSeconds,
-						inputMode,
-						inputImageCount,
-						referenceVideoCount,
-						referenceAudioCount,
-						includeAudio,
-					),
-				});
-			}
-		}
+					))
+						? providerId
+						: null,
+				),
+			)
+		).filter((providerId): providerId is Provider => providerId !== null),
+	);
+	const configuredEligibleMappings = eligibleMappings.filter((provider) =>
+		configuredProviders.has(provider.providerId as Provider),
+	);
+
+	if (
+		!requestedProvider &&
+		configuredProviders.size > 0 &&
+		configuredEligibleMappings.length === 0
+	) {
+		throw new HTTPException(400, {
+			message: formatVideoProviderConstraintSummary(
+				modelInfo.id,
+				modelInfo.providers.filter(
+					(provider) =>
+						provider.videoGenerations &&
+						configuredProviders.has(provider.providerId as Provider),
+				),
+				videoSize,
+				videoDurationSeconds,
+				inputMode,
+				inputImageCount,
+				referenceVideoCount,
+				referenceAudioCount,
+				includeAudio,
+			),
+		});
 	}
 
 	if (configuredEligibleMappings.length === 0) {
@@ -2593,158 +2646,42 @@ async function resolveVideoExecution(
 			routingCfg,
 		);
 
-		const requestedMapping = requestedProvider
-			? configuredEligibleMappings.find(
-					(provider) => provider.providerId === requestedProvider,
-				)
-			: undefined;
-		const requestedKey = requestedMapping
-			? metricsKey(
-					modelInfo.id,
-					requestedMapping.providerId,
-					requestedMapping.region,
-				)
-			: undefined;
-
-		if (
-			requestedProvider &&
-			!noFallback &&
-			requestedKey &&
-			metricsMap.has(requestedKey)
-		) {
-			const requestedMetrics = metricsMap.get(requestedKey);
-			const requestedUptime = requestedMetrics?.uptime;
-
-			if (
-				requestedUptime !== undefined &&
-				requestedUptime < routingCfg.retry.lowUptimeFallbackThreshold
-			) {
-				const betterMappings = configuredEligibleMappings.filter((provider) => {
-					if (provider.providerId === requestedProvider) {
-						return false;
-					}
-
-					const providerMetrics = metricsMap.get(
-						metricsKey(modelInfo.id, provider.providerId, provider.region),
-					);
-					return (
-						!providerMetrics ||
-						(providerMetrics.uptime ?? 100) > requestedUptime
-					);
-				});
-
-				if (betterMappings.length > 0) {
-					const betterResult = await getCheapestFromAvailableProviders(
-						betterMappings,
-						modelInfo,
-						{
-							metricsMap,
-							isStreaming: false,
-							videoPricing,
-							routingConfig: routingCfg,
-							organizationId,
-							providerDiscountResolver,
-							providerRoutingScoreMultiplierResolver,
-						},
-					);
-
-					if (betterResult) {
-						const originalMapping = configuredEligibleMappings.find(
-							(provider) => provider.providerId === requestedProvider,
-						);
-						const { price: originalPrice, discount: originalDiscount } =
-							await getDiscountedProviderSelectionPrice(
-								originalMapping,
-								modelInfo.id,
-								{
-									organizationId,
-									videoPricing,
-									providerDiscountResolver,
-								},
-							);
-						routingMetadata = {
-							...betterResult.metadata,
-							selectionReason: "low-uptime-fallback",
-							originalProvider: requestedProvider,
-							originalProviderUptime: requestedUptime,
-							providerScores: [
-								{
-									providerId: requestedProvider,
-									score: -1,
-									price: originalPrice.toNumber(),
-									discount: originalDiscount.toNumber(),
-									uptime: requestedUptime,
-									latency: requestedMetrics?.averageLatency,
-									throughput: requestedMetrics?.throughput,
-								},
-								...betterResult.metadata.providerScores,
-							],
-							...getNoFallbackRoutingMetadata(noFallback, xNoFallbackHeaderSet),
-						};
-
-						const orderedProviderIds = [
-							betterResult.provider.providerId,
-							requestedProvider,
-							...betterResult.metadata.providerScores
-								.filter(
-									(score) =>
-										score.providerId !== betterResult.provider.providerId,
-								)
-								.map((score) => score.providerId),
-						];
-						orderedMappings = orderedProviderIds
-							.map((providerId) =>
-								configuredEligibleMappings.find(
-									(provider) => provider.providerId === providerId,
-								),
-							)
-							.filter((provider): provider is ProviderModelMapping =>
-								Boolean(provider),
-							);
-					}
-				}
-			}
-		}
-
-		if (!routingMetadata) {
-			const cheapestResult = await getCheapestFromAvailableProviders(
-				configuredEligibleMappings,
-				modelInfo,
-				{
-					metricsMap,
-					isStreaming: false,
-					videoPricing,
-					routingConfig: routingCfg,
-					organizationId,
-					providerDiscountResolver,
-					providerRoutingScoreMultiplierResolver,
-				},
-			);
-			if (cheapestResult) {
-				routingMetadata = {
-					...cheapestResult.metadata,
-					...getNoFallbackRoutingMetadata(noFallback, xNoFallbackHeaderSet),
-				};
-				const orderedProviderIds = [
-					cheapestResult.provider.providerId,
-					...cheapestResult.metadata.providerScores
-						.filter(
-							(score) =>
-								score.providerId !== cheapestResult.provider.providerId,
-						)
-						.sort((a, b) => a.score - b.score)
-						.map((score) => score.providerId),
-				];
-				orderedMappings = orderedProviderIds
-					.map((providerId) =>
-						configuredEligibleMappings.find(
-							(provider) => provider.providerId === providerId,
-						),
+		const cheapestResult = await getCheapestFromAvailableProviders(
+			configuredEligibleMappings,
+			modelInfo,
+			{
+				metricsMap,
+				isStreaming: false,
+				videoPricing,
+				routingConfig: routingCfg,
+				organizationId,
+				providerDiscountResolver,
+				providerRoutingScoreMultiplierResolver,
+			},
+		);
+		if (cheapestResult) {
+			routingMetadata = {
+				...cheapestResult.metadata,
+				...getNoFallbackRoutingMetadata(noFallback, xNoFallbackHeaderSet),
+			};
+			const orderedProviderIds = [
+				cheapestResult.provider.providerId,
+				...cheapestResult.metadata.providerScores
+					.filter(
+						(score) => score.providerId !== cheapestResult.provider.providerId,
 					)
-					.filter((provider): provider is ProviderModelMapping =>
-						Boolean(provider),
-					);
-			}
+					.sort((a, b) => a.score - b.score)
+					.map((score) => score.providerId),
+			];
+			orderedMappings = orderedProviderIds
+				.map((providerId) =>
+					configuredEligibleMappings.find(
+						(provider) => provider.providerId === providerId,
+					),
+				)
+				.filter((provider): provider is ProviderModelMapping =>
+					Boolean(provider),
+				);
 		}
 	}
 
@@ -3685,7 +3622,7 @@ async function fetchUpstreamJson(
 				? body.error.message
 				: `Upstream provider error (${response.status})`;
 		logger.warn("Upstream video request failed", {
-			url,
+			url: upstreamUrlForLog(url),
 			status: response.status,
 			body,
 		});
@@ -3704,7 +3641,7 @@ async function fetchUpstreamJson(
 
 	if (upstreamApplicationError) {
 		logger.warn("Upstream video request returned an application error", {
-			url,
+			url: upstreamUrlForLog(url),
 			status: upstreamApplicationError.status,
 			body,
 		});
@@ -4148,20 +4085,19 @@ async function buildAtlasCloudKlingVideoRequest(
 	referenceImageInputs: VideoImageInput[],
 	referenceVideoUrls: string[],
 ): Promise<Record<string, unknown>> {
-	const imageUrl = firstFrameInput
-		? await getAtlasCloudImageUrl(providerContext, firstFrameInput)
-		: null;
-	const endImageUrl = lastFrameInput
-		? await getAtlasCloudImageUrl(providerContext, lastFrameInput)
-		: null;
-	const referenceImageUrls =
-		referenceImageInputs.length > 0
-			? await Promise.all(
-					referenceImageInputs.map((imageInput) =>
-						getAtlasCloudImageUrl(providerContext, imageInput),
-					),
-				)
-			: [];
+	const [imageUrl, endImageUrl, referenceImageUrls] = await Promise.all([
+		firstFrameInput
+			? getAtlasCloudImageUrl(providerContext, firstFrameInput)
+			: null,
+		lastFrameInput
+			? getAtlasCloudImageUrl(providerContext, lastFrameInput)
+			: null,
+		Promise.all(
+			referenceImageInputs.map((imageInput) =>
+				getAtlasCloudImageUrl(providerContext, imageInput),
+			),
+		),
+	]);
 	if (upstreamModelName.endsWith("/reference-to-video")) {
 		const [referenceVideoUrl] = referenceVideoUrls;
 		if (referenceVideoUrl) {
@@ -4220,12 +4156,14 @@ async function buildAtlasCloudLumaVideoRequest(
 			message: "Luma Ray requires image when last_frame is provided",
 		});
 	}
-	const imageUrl = firstFrameInput
-		? await getAtlasCloudImageUrl(providerContext, firstFrameInput)
-		: null;
-	const lastImageUrl = lastFrameInput
-		? await getAtlasCloudImageUrl(providerContext, lastFrameInput)
-		: null;
+	const [imageUrl, lastImageUrl] = await Promise.all([
+		firstFrameInput
+			? getAtlasCloudImageUrl(providerContext, firstFrameInput)
+			: null,
+		lastFrameInput
+			? getAtlasCloudImageUrl(providerContext, lastFrameInput)
+			: null,
+	]);
 	return {
 		model: upstreamModelName,
 		prompt,
@@ -4450,10 +4388,12 @@ async function createBytedanceVideoJob(
 		});
 	}
 
-	// Seedance 2.5 rejects a fixed ratio alongside a first frame; "adaptive"
-	// keeps the image's aspect ratio.
+	// Seedance 2.5 and 2.5 Flash reject a fixed ratio alongside a first frame;
+	// "adaptive" keeps the image's aspect ratio.
 	const videoRatio =
-		processedFirstFrame && upstreamModelName === "dreamina-seedance-2-5-260628"
+		processedFirstFrame &&
+		(upstreamModelName === "dreamina-seedance-2-5-260628" ||
+			upstreamModelName === "dreamina-seedance-2-5-flash-261115")
 			? "adaptive"
 			: getBytedanceVideoAspectRatio(videoSize);
 	const upstreamRequest: Record<string, unknown> = {
@@ -5565,7 +5505,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		});
 	}
 
-	const videoSize = getVideoSizeConfig(request.size);
+	const requestedVideoSize =
+		request.size === undefined ? undefined : getVideoSizeConfig(request.size);
 	const videoDurationSeconds = getVideoDurationSeconds(
 		modelInfo,
 		request.seconds,
@@ -5687,6 +5628,20 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		);
 	}
 
+	// Omitted size and audio default to what the model's mappings can serve,
+	// so a minimal request works on every video model.
+	const defaultCandidateMappings = getCandidateVideoProviderMappings(
+		complianceModelInfo,
+		requestedProvider,
+	);
+	const videoSize =
+		requestedVideoSize ??
+		getVideoSizeConfig(
+			getDefaultVideoSize(defaultCandidateMappings, isSupportedVideoSize),
+		);
+	const includeAudio =
+		request.audio ?? getDefaultVideoAudio(defaultCandidateMappings);
+
 	const {
 		providerMapping,
 		providerContext,
@@ -5702,7 +5657,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		inputImageCount,
 		referenceVideoInputs.length,
 		referenceAudioInputs.length,
-		request.audio,
+		includeAudio,
 		project,
 		organization.id,
 		requestId,
@@ -5778,6 +5733,12 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			signal: c.req.raw.signal,
 			imagesAllowed: classifierAllowed("openai"),
 			classifierAllowed,
+			// Zero data retention rejects video requests before this point.
+			origin: {
+				endpoint: "videos",
+				model: normalizedModel,
+				zeroDataRetention: false,
+			},
 		});
 		contentFilterEvaluation = started.outcome?.evaluation ?? null;
 		pendingContentFilterEvaluation =
@@ -5980,12 +5941,15 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				});
 				failedProviders.add(selectedProviderContext.providerId);
 
-				const nextProvider = selectNextProvider(
-					enrichedRoutingMetadata?.providerScores ?? [],
-					failedProviders,
-					orderedMappings,
-				);
-				if (!nextProvider || requestedProvider) {
+				const nextProvider =
+					!requestedProvider && !noFallback
+						? selectNextProvider(
+								enrichedRoutingMetadata?.providerScores ?? [],
+								failedProviders,
+								orderedMappings,
+							)
+						: null;
+				if (!nextProvider) {
 					throw new HTTPException(400, {
 						message: getVertexInlineVideoRetentionMessage(
 							selectedProviderContext,
@@ -6036,7 +6000,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					videoSize,
 					request.prompt,
 					videoDurationSeconds,
-					request.audio,
+					includeAudio,
 					inputMode,
 					firstFrameInput,
 					lastFrameInput,

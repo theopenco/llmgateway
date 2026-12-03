@@ -69,6 +69,7 @@ import {
 	TooltipTrigger,
 } from "@/lib/components/tooltip";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { extractOrgAndProjectFromPath } from "@/lib/navigation-utils";
 import { cn } from "@/lib/utils";
@@ -1053,7 +1054,7 @@ export function ApiKeysList({
 				</DropdownMenuItem>
 				{(selectedOrganization?.role === "owner" ||
 					selectedOrganization?.role === "admin") &&
-				(selectedOrganization.enterpriseAccess ||
+				(hasEnterpriseFeature(selectedOrganization, "compliance") ||
 					key.providerCompliancePolicy) ? (
 					<DropdownMenuItem asChild>
 						<Link href={getComplianceUrl(key)}>

@@ -40,6 +40,7 @@ const pricingSchema = {
 		name: "LLM Gateway",
 	},
 	url: "https://llmgateway.io/pricing",
+	image: "https://llmgateway.io/pricing/opengraph-image",
 	offers: {
 		"@type": "AggregateOffer",
 		priceCurrency: "USD",
@@ -60,7 +61,7 @@ const pricingSchema = {
 				name: "Enterprise",
 				priceCurrency: "USD",
 				description:
-					"Volume discounts, custom routing, full request and response retention (30 days), and a 99.9% uptime SLA.",
+					"Volume discounts, custom routing, full request and response retention for as long as you choose, and a 99.9% uptime SLA.",
 				url: "https://llmgateway.io/enterprise",
 			},
 		],
