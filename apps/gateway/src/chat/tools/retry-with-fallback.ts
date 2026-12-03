@@ -1,5 +1,3 @@
-import { hasInvalidProviderCredentialError } from "@/lib/provider-auth-errors.js";
-
 import { compareProviderOrder } from "@llmgateway/actions";
 import { DEFAULT_ROUTING_RETRY } from "@llmgateway/shared/routing-config";
 
@@ -8,10 +6,8 @@ import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemet
 export const MAX_RETRIES = DEFAULT_ROUTING_RETRY.maxRetries;
 
 /**
- * Number of same-key retries against the pinned/only provider before giving up
- * (session-sticky and single-provider transient failures). Overridable via the
- * `SAME_KEY_MAX_RETRIES` env var; defaults to 2. A value of 0 disables same-key
- * retries entirely.
+ * Same-key retry budget when provider fallback is unavailable.
+ * SAME_KEY_MAX_RETRIES defaults to 2; 0 disables these retries.
  */
 export const DEFAULT_SAME_KEY_MAX_RETRIES = 2;
 
@@ -77,22 +73,16 @@ export function isRetryableErrorType(errorType: string): boolean {
  * Determines whether a failed request should be retried against another key
  * for the same provider.
  *
- * Auth failures (401/403) are not eligible for cross-provider fallback, but
- * they should still rotate to another configured key for the current provider
- * because the failure is often isolated to a single credential.
+ * Every retryable error type rotates to another configured key, including
+ * gateway_error (auth, config and payment failures), which is often isolated
+ * to a single credential. The status code and error text are not consulted.
  */
 export function shouldRetryAlternateKey(
 	errorType: string,
-	statusCode?: number,
-	errorText?: string,
+	_statusCode?: number,
+	_errorText?: string,
 ): boolean {
-	return (
-		isRetryableErrorType(errorType) ||
-		(errorType === "gateway_error" &&
-			((statusCode !== undefined &&
-				(statusCode === 401 || statusCode === 403)) ||
-				hasInvalidProviderCredentialError(errorText)))
-	);
+	return isRetryableErrorType(errorType);
 }
 
 /**
@@ -190,15 +180,9 @@ export function shouldRetrySameKey(opts: {
 }
 
 /**
- * Determines whether a failed request should be retried with a different provider.
- * Only retries when no specific provider was requested, the error is retryable,
- * retry count hasn't been exceeded, and alternative providers are available.
- *
- * Cross-provider fallback is disabled for provider-pinned requests: session-
- * sticky requests, whose pin keeps the upstream prompt cache warm, and
- * requests replaying provider-bound reasoning that another provider rejects.
- * Transient failures on a pinned request are instead retried against
- * the same provider (via the alternate-key and same-key retry paths).
+ * Retries a provider-side failure on another eligible provider within the retry budget.
+ * Explicit provider selection, no-fallback requests, and non-portable reasoning prevent switching;
+ * session cache affinity alone does not.
  */
 export function shouldRetryRequest(opts: {
 	requestedProvider: string | undefined;

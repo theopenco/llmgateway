@@ -5,6 +5,7 @@ import { LastUsedProjectTracker } from "@/components/last-used-project-tracker";
 import GroupChatClient from "@/components/playground/group-chat-client";
 import { PlaygroundSeoSection } from "@/components/seo/playground-seo-section";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { isGroupChatModel } from "@/lib/model-studio";
 import { fetchServerData } from "@/lib/server-api";
 
 import type { Project, Organization } from "@/lib/types";
@@ -86,22 +87,6 @@ export default async function GroupPage({
 		projects: Project[];
 	} | null;
 
-	// Validate that the project exists and is not deleted (if explicitly provided)
-	if (
-		projectId &&
-		initialProjectsData &&
-		typeof initialProjectsData === "object" &&
-		"projects" in initialProjectsData
-	) {
-		const projects = (initialProjectsData as { projects: Project[] }).projects;
-		const currentProject = projects.find((p: Project) => p.id === projectId);
-
-		// If project is not found in the active projects list, it's either deleted or doesn't exist
-		if (!currentProject) {
-			notFound();
-		}
-	}
-
 	const allOrganizations = (
 		initialOrganizationsData &&
 		typeof initialOrganizationsData === "object" &&
@@ -161,7 +146,7 @@ export default async function GroupPage({
 	let selectedProject: Project | null = null;
 	if (projectId) {
 		selectedProject = projects.find((p) => p.id === projectId) ?? null;
-		if (projectId && !selectedProject && projectId.length > 0) {
+		if (!selectedProject) {
 			notFound();
 		}
 	} else if (selectedOrganization?.id) {
@@ -186,12 +171,7 @@ export default async function GroupPage({
 				key={selectedProject?.id}
 				// Matches the client's text-only filter so image models don't
 				// inflate the serialized RSC props.
-				models={models.filter(
-					(m) =>
-						!m.output?.includes("image") &&
-						!m.output?.includes("video") &&
-						!m.output?.includes("embedding"),
-				)}
+				models={models.filter(isGroupChatModel)}
 				providers={providers}
 				organizations={organizations}
 				selectedOrganization={selectedOrganization}

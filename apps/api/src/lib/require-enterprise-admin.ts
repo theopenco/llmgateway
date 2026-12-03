@@ -1,7 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 
 import { db } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 /**
@@ -40,9 +40,9 @@ export async function requireEnterpriseAdmin(
 		throw new HTTPException(404, { message: "Organization not found" });
 	}
 
-	if (!hasOrganizationEnterpriseAccess(organization.id, organization.plan)) {
+	if (!hasOrganizationEnterpriseFeature(organization, "analytics")) {
 		throw new HTTPException(403, {
-			message: "Member analytics require an enterprise plan",
+			message: "Member analytics are not included in your enterprise plan",
 		});
 	}
 }

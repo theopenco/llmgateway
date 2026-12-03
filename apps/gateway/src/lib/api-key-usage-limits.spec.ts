@@ -36,7 +36,7 @@ const baseApiKey = {
 	currentPeriodStartedAt: null,
 	projectId: "project-1",
 	createdBy: "user-1",
-	safetyIdentifier: "key_test",
+	providerCompliancePolicy: null,
 };
 
 beforeEach(() => {
@@ -46,6 +46,34 @@ beforeEach(() => {
 describe("assertApiKeyWithinUsageLimits", () => {
 	it("allows keys without any configured limits", () => {
 		expect(() => assertApiKeyWithinUsageLimits(baseApiKey)).not.toThrow();
+	});
+
+	it("lets a zero-cost request through a spent key", () => {
+		expect(() =>
+			assertApiKeyWithinUsageLimits(
+				{
+					...baseApiKey,
+					usageLimit: "5",
+					usage: "5",
+					periodUsageLimit: "5",
+					currentPeriodUsage: "5",
+				},
+				{ free: true },
+			),
+		).not.toThrow();
+	});
+
+	it("still enforces the key expiry on a zero-cost request", () => {
+		expect(() =>
+			assertApiKeyWithinUsageLimits(
+				{
+					...baseApiKey,
+					expiresAt: new Date("2026-03-29T09:00:00.000Z"),
+				},
+				{ free: true },
+				new Date("2026-03-29T12:00:00.000Z"),
+			),
+		).toThrowError(/has expired/);
 	});
 
 	it("blocks when the lifetime usage limit is reached", () => {

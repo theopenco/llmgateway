@@ -27,8 +27,21 @@ import { sendTransactionalEmail } from "@/utils/email.js";
 import { consumeRateLimit } from "@/utils/public-rate-limit.js";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
-import { and, db, desc, eq, isNull, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	desc,
+	eq,
+	exists,
+	gt,
+	inArray,
+	isNull,
+	ne,
+	or,
+	tables,
+} from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
+import { deferDownloadsToGateway } from "@llmgateway/shared/ai-sdk-download";
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 import { replyToEmail } from "@llmgateway/shared/email";
@@ -77,6 +90,9 @@ const ESCALATE_GLOBAL_DAILY_LIMIT_MAX = 50;
 // restore, reactions, ratings) — generous for humans, stops hammering.
 const META_BURST_LIMIT_MAX = 30;
 const META_HOURLY_LIMIT_MAX = 300;
+// Per-user cap on the eligibility lookup every route performs.
+const ELIGIBILITY_BURST_LIMIT_MAX = 40;
+const ELIGIBILITY_HOURLY_LIMIT_MAX = 600;
 const CONVERSATION_TTL_SECONDS = 60 * 60; // 1 hour
 const MAX_CONTEXT_MESSAGES = 30;
 
@@ -320,22 +336,31 @@ async function safeRedisSetConversation(
 	}
 }
 
-// Resolves the active (non-archived) conversation for a client. Archived
-// conversations are intentionally treated as gone so the visitor starts fresh.
+function conversationCacheKey(userId: string, clientId: string): string {
+	return `chat_support_conv:${userId}:${clientId}`;
+}
+
+// Resolves the signed-in user's active (non-archived) conversation for a
+// client. The clientId is browser-held, so it only selects among the user's
+// own conversations. Archived conversations are intentionally treated as gone
+// so the visitor starts fresh.
 async function findActiveConversationId(
+	userId: string,
 	clientId: string,
 ): Promise<string | null> {
-	const redisKey = `chat_support_conv:${clientId}`;
+	const redisKey = conversationCacheKey(userId, clientId);
 	const t = tables.chatSupportConversation;
 
 	const cachedId = await safeRedisGet(redisKey);
 	if (cachedId) {
 		const rows = await db
-			.select({ id: t.id, archivedAt: t.archivedAt })
+			.select({ id: t.id })
 			.from(t)
-			.where(eq(t.id, cachedId))
+			.where(
+				and(eq(t.id, cachedId), eq(t.userId, userId), isNull(t.archivedAt)),
+			)
 			.limit(1);
-		if (rows[0] && !rows[0].archivedAt) {
+		if (rows[0]) {
 			return cachedId;
 		}
 	}
@@ -343,7 +368,9 @@ async function findActiveConversationId(
 	const rows = await db
 		.select({ id: t.id })
 		.from(t)
-		.where(and(eq(t.clientId, clientId), isNull(t.archivedAt)))
+		.where(
+			and(eq(t.clientId, clientId), eq(t.userId, userId), isNull(t.archivedAt)),
+		)
 		.orderBy(desc(t.createdAt))
 		.limit(1);
 
@@ -355,6 +382,7 @@ async function findActiveConversationId(
 }
 
 async function createNewConversation(
+	userId: string,
 	clientId: string,
 	ipAddress: string,
 	userAgent: string | undefined,
@@ -364,25 +392,34 @@ async function createNewConversation(
 	const t = tables.chatSupportConversation;
 	const [conv] = await db
 		.insert(t)
-		.values({ clientId, ipAddress, userAgent, name, email, messageCount: 0 })
+		.values({
+			userId,
+			clientId,
+			ipAddress,
+			userAgent,
+			name,
+			email,
+			messageCount: 0,
+		})
 		.returning({ id: t.id });
 	const conversationId = conv!.id;
 
 	await safeRedisSetConversation(
-		`chat_support_conv:${clientId}`,
+		conversationCacheKey(userId, clientId),
 		conversationId,
 	);
 	return conversationId;
 }
 
 async function getOrCreateConversation(
+	userId: string,
 	clientId: string,
 	ipAddress: string,
 	userAgent: string | undefined,
 	name: string | undefined,
 	email: string | undefined,
 ): Promise<string> {
-	const existingId = await findActiveConversationId(clientId);
+	const existingId = await findActiveConversationId(userId, clientId);
 	if (existingId) {
 		if (name || email) {
 			const t = tables.chatSupportConversation;
@@ -398,6 +435,7 @@ async function getOrCreateConversation(
 	}
 
 	return await createNewConversation(
+		userId,
 		clientId,
 		ipAddress,
 		userAgent,
@@ -457,7 +495,7 @@ async function persistMessage(
 const chatSupportMessageSchema = z.object({
 	id: z.string().optional(),
 	role: z.enum(["system", "developer", "user", "assistant"], {
-		errorMap: () => ({ message: "Invalid message role" }),
+		error: "Invalid message role",
 	}),
 	parts: z.array(z.object({ type: z.string() }).passthrough()),
 	metadata: z.unknown().optional(),
@@ -474,6 +512,60 @@ const chatSupportRequestSchema = z.object({
 	clientId: z.string().min(1).max(64),
 });
 
+// Transaction types that mean real money changed hands for the organization.
+const PAID_TRANSACTION_TYPES = [
+	"subscription_start",
+	"credit_topup",
+	"credit_manual_payment",
+	"enterprise_license_fee",
+	"dev_plan_start",
+	"dev_plan_upgrade",
+	"dev_plan_renewal",
+	"dev_plan_reset_pass",
+	"chat_plan_start",
+	"chat_plan_upgrade",
+	"chat_plan_renewal",
+] as const;
+
+// A user is eligible when any active organization they belong to is on a paid
+// or enterprise plan, holds a DevPass or Lounge subscription, or has ever
+// completed a real payment.
+async function isChatSupportEligible(userId: string): Promise<boolean> {
+	const o = tables.organization;
+	const uo = tables.userOrganization;
+	const tx = tables.transaction;
+	const rows = await db
+		.select({ id: o.id })
+		.from(uo)
+		.innerJoin(o, eq(o.id, uo.organizationId))
+		.where(
+			and(
+				eq(uo.userId, userId),
+				or(isNull(o.status), eq(o.status, "active")),
+				or(
+					inArray(o.plan, ["pro", "enterprise"]),
+					ne(o.devPlan, "none"),
+					ne(o.chatPlan, "none"),
+					exists(
+						db
+							.select({ id: tx.id })
+							.from(tx)
+							.where(
+								and(
+									eq(tx.organizationId, o.id),
+									eq(tx.status, "completed"),
+									inArray(tx.type, [...PAID_TRANSACTION_TYPES]),
+									gt(tx.amount, "0"),
+								),
+							),
+					),
+				),
+			),
+		)
+		.limit(1);
+	return rows.length > 0;
+}
+
 export const publicChatSupport = new Hono<{
 	Variables: ServerTypes["Variables"] & {
 		supportDiagnostics: ChatSupportDiagnostics;
@@ -483,7 +575,8 @@ export const publicChatSupport = new Hono<{
 // Signed-in users with a verified email only. The widget used to be open to
 // anonymous visitors, then to any account, and drew a steady stream of spam
 // from throwaway signups; the visitor's identity comes from the session rather
-// than the request body.
+// than the request body. Past this point only paying and enterprise customers
+// get through (see isChatSupportEligible).
 publicChatSupport.use("*", async (c, next) => {
 	const session = await apiAuth.api.getSession({ headers: c.req.raw.headers });
 	if (!session?.user) {
@@ -497,6 +590,51 @@ publicChatSupport.use("*", async (c, next) => {
 	}
 	c.set("user", session.user);
 	c.set("session", session.session);
+	return await next();
+});
+
+// Every route runs an eligibility lookup, so bound those per user before any
+// DB work. Separate from the support-action buckets and sized above their
+// combined caps so it never blocks normal widget use.
+publicChatSupport.use("*", async (c, next) => {
+	const identifier = `user:${c.get("user")!.id}`;
+	const burstOk = await checkRateLimit(
+		identifier,
+		"eligibility_burst",
+		ELIGIBILITY_BURST_LIMIT_MAX,
+		BURST_LIMIT_WINDOW_SECONDS,
+	);
+	const hourOk =
+		burstOk &&
+		(await checkRateLimit(
+			identifier,
+			"eligibility_hour",
+			ELIGIBILITY_HOURLY_LIMIT_MAX,
+			RATE_LIMIT_WINDOW_SECONDS,
+		));
+	if (!hourOk) {
+		return c.json({ error: "Too many requests. Please try again later." }, 429);
+	}
+	return await next();
+});
+
+// Lets the widget decide whether to render at all. Registered before the
+// eligibility gate so ineligible users get a plain answer instead of a 403.
+publicChatSupport.get("/eligibility", async (c) => {
+	const eligible = await isChatSupportEligible(c.get("user")!.id);
+	return c.json({ eligible });
+});
+
+publicChatSupport.use("*", async (c, next) => {
+	if (!(await isChatSupportEligible(c.get("user")!.id))) {
+		return c.json(
+			{
+				error:
+					"Chat support is available to paid and enterprise customers. Please email contact@llmgateway.io.",
+			},
+			403,
+		);
+	}
 	return await next();
 });
 
@@ -552,6 +690,7 @@ publicChatSupport.post("/", async (c) => {
 	diagnostics.stage = "conversation";
 	const userAgent = c.req.header("User-Agent");
 	const conversationId = await getOrCreateConversation(
+		c.get("user")!.id,
 		clientId,
 		ipAddress,
 		userAgent,
@@ -656,6 +795,7 @@ publicChatSupport.post("/", async (c) => {
 	let generationOutcome: "completed" | "empty" = "empty";
 	let completionDetails: Record<string, unknown> = {};
 	const result = streamText({
+		experimental_download: deferDownloadsToGateway,
 		model: llmgateway.chat("smart"),
 		instructions: system,
 		messages: modelMessages,
@@ -790,7 +930,10 @@ publicChatSupport.get("/conversation", async (c) => {
 		return c.json({ error: "Missing or invalid clientId" }, 400);
 	}
 
-	const conversationId = await findActiveConversationId(clientId);
+	const conversationId = await findActiveConversationId(
+		c.get("user")!.id,
+		clientId,
+	);
 	if (!conversationId) {
 		return c.json({
 			conversationId: null,
@@ -852,11 +995,16 @@ publicChatSupport.post("/reaction", async (c) => {
 		return c.json({ error: "Too many requests. Please try again later." }, 429);
 	}
 
-	const body = await c.req.json<{
-		clientId?: string;
-		sequence?: number;
-		reaction?: "like" | "dislike" | null;
-	}>();
+	const body = await c.req
+		.json<{
+			clientId?: string;
+			sequence?: number;
+			reaction?: "like" | "dislike" | null;
+		}>()
+		.catch(() => null);
+	if (!body) {
+		return c.json({ error: "Invalid JSON body" }, 400);
+	}
 	const { clientId, sequence, reaction } = body;
 
 	if (!clientId || clientId.length > 64) {
@@ -869,7 +1017,10 @@ publicChatSupport.post("/reaction", async (c) => {
 		return c.json({ error: "Invalid reaction" }, 400);
 	}
 
-	const conversationId = await findActiveConversationId(clientId);
+	const conversationId = await findActiveConversationId(
+		c.get("user")!.id,
+		clientId,
+	);
 	if (!conversationId) {
 		return c.json({ error: "Conversation not found" }, 404);
 	}
@@ -900,10 +1051,15 @@ publicChatSupport.post("/resolve", async (c) => {
 		return c.json({ error: "Too many requests. Please try again later." }, 429);
 	}
 
-	const body = await c.req.json<{
-		clientId?: string;
-		rating?: number;
-	}>();
+	const body = await c.req
+		.json<{
+			clientId?: string;
+			rating?: number;
+		}>()
+		.catch(() => null);
+	if (!body) {
+		return c.json({ error: "Invalid JSON body" }, 400);
+	}
 	const { clientId, rating } = body;
 
 	if (!clientId || clientId.length > 64) {
@@ -918,7 +1074,10 @@ publicChatSupport.post("/resolve", async (c) => {
 		return c.json({ error: "Rating must be an integer between 0 and 5" }, 400);
 	}
 
-	const conversationId = await findActiveConversationId(clientId);
+	const conversationId = await findActiveConversationId(
+		c.get("user")!.id,
+		clientId,
+	);
 	if (!conversationId) {
 		return c.json({ error: "Conversation not found" }, 404);
 	}
@@ -930,6 +1089,24 @@ publicChatSupport.post("/resolve", async (c) => {
 		.where(eq(t.id, conversationId));
 
 	return c.json({ success: true });
+});
+
+const ESCALATE_MAX_MESSAGES = 100;
+const ESCALATE_MAX_ROLE_LENGTH = 32;
+const ESCALATE_MAX_CONTENT_LENGTH = 20_000;
+
+// Clamped rather than rejected so a long conversation can always reach a human.
+const escalateRequestSchema = z.object({
+	clientId: z.string().min(1).max(64),
+	messages: z
+		.array(z.object({ role: z.string(), content: z.string() }))
+		.optional()
+		.transform((messages) =>
+			messages?.slice(-ESCALATE_MAX_MESSAGES).map((m) => ({
+				role: m.role.slice(0, ESCALATE_MAX_ROLE_LENGTH),
+				content: m.content.slice(0, ESCALATE_MAX_CONTENT_LENGTH),
+			})),
+		),
 });
 
 publicChatSupport.post("/escalate", async (c) => {
@@ -955,18 +1132,17 @@ publicChatSupport.post("/escalate", async (c) => {
 		return c.json({ error: "Too many requests. Please try again later." }, 429);
 	}
 
-	const body = await c.req.json<{
-		clientId?: string;
-		messages?: { role: string; content: string }[];
-	}>();
-	const { clientId, messages } = body;
+	const parsed = escalateRequestSchema.safeParse(
+		await c.req.json().catch(() => null),
+	);
+	if (!parsed.success) {
+		return c.json({ error: "Invalid request body" }, 400);
+	}
+	const { clientId, messages } = parsed.data;
 	const { name, email } = c.get("user")!;
 
-	if (!clientId || typeof clientId !== "string" || clientId.length > 64) {
-		return c.json({ error: "Missing or invalid clientId" }, 400);
-	}
-
 	const conversationId = await getOrCreateConversation(
+		c.get("user")!.id,
 		clientId,
 		ipAddress,
 		c.req.header("User-Agent"),
@@ -1000,11 +1176,6 @@ publicChatSupport.post("/escalate", async (c) => {
 		});
 		return c.json({ error: "Too many requests. Please try again later." }, 429);
 	}
-
-	await db
-		.update(t)
-		.set({ escalatedAt: new Date() })
-		.where(eq(t.id, conversationId));
 
 	const escapedName = escapeHtml(name ?? "Not provided");
 	const escapedEmail = escapeHtml(email ?? "Not provided");
@@ -1048,6 +1219,11 @@ publicChatSupport.post("/escalate", async (c) => {
 	const lastUserMessage = [...(messages ?? [])]
 		.reverse()
 		.find((m) => m.role === "user")?.content;
+
+	await db
+		.update(t)
+		.set({ escalatedAt: new Date() })
+		.where(eq(t.id, conversationId));
 
 	await Promise.all([
 		sendTransactionalEmail({

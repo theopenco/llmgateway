@@ -10,6 +10,6 @@ export default function Image() {
 		eyebrow: "Partners",
 		title: "The Infrastructure Behind the Gateway",
 		subtitle:
-			"Meet the inference partners powering LLM Gateway — starting with SCX.ai, serving open models from Sydney, Australia.",
+			"Meet the inference partners powering LLM Gateway: SCX.ai, serving open models from Sydney, and Morph, inference built for coding agents.",
 	});
 }

@@ -9,8 +9,13 @@ import {
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
 import {
+	buildByokKeyFilter,
+	getAvailableCredits,
+} from "@/chat/tools/resolve-provider-context.js";
+import {
 	getErrorType,
 	selectNextProvider,
+	shouldRetryAlternateKey,
 	shouldRetryRequest,
 	type RoutingAttempt,
 } from "@/chat/tools/retry-with-fallback.js";
@@ -43,6 +48,7 @@ import {
 	isProviderIdCompliant,
 	isZeroDataRetentionEnabled,
 	logComplianceBlock,
+	assertProviderCompliant,
 } from "@/lib/compliance.js";
 import {
 	applyEndUserSession,
@@ -52,6 +58,7 @@ import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
 import { fetchProvider, fetchProviderIssuedUrl } from "@/lib/fetch-provider.js";
+import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { validateRequestModelAccess } from "@/lib/iam.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
@@ -59,17 +66,26 @@ import { getProviderMetricsForRouting } from "@/lib/provider-metrics-for-routing
 import { markRequestLogged } from "@/lib/request-log-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
 import { getNoFallbackRoutingMetadata } from "@/lib/routing-metadata.js";
+import {
+	clientSafetyIdentifierFields,
+	getClientSafetyIdentifierParams,
+} from "@/lib/safety-identifier.js";
 import { assertSpendLimit, recordSpend } from "@/lib/spend-limit.js";
 import { clientFacingUpstreamErrorMessage } from "@/lib/stealth-provider-errors.js";
 import {
 	releaseVideoSubmission,
 	reserveVideoSubmission,
 } from "@/lib/video-submission-reservation.js";
+import { upstreamUrlForLog } from "@/videos/upstream-url-for-log.js";
 import {
 	inlineVideoResponse,
 	videoProxyResponse,
 	videoRangeHeaders,
 } from "@/videos/video-content.js";
+import {
+	getDefaultVideoAudio,
+	getDefaultVideoSize,
+} from "@/videos/video-request-defaults.js";
 
 import {
 	getCheapestFromAvailableProviders,
@@ -92,13 +108,13 @@ import {
 	getTableName,
 	gt,
 	isNull,
-	metricsKey,
 	sql,
 	shortid,
 	tables,
 	UnifiedFinishReason,
 	type GatewayContentFilterEvaluation,
 	type InferSelectModel,
+	or,
 } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
@@ -130,13 +146,17 @@ import {
 	getGoogleVertexVideoOutputPrefix,
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
+import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
 import {
 	buildSignedGatewayVideoLogContentUrl,
 	verifyVideoContentAccessToken,
+	verifyVideoJobContentAccessToken,
 } from "@llmgateway/shared/video-access";
 import {
 	estimateVideoCostUsd,
 	isMinimaxV2VideoModel,
+	getGoogleAiStudioVideoFileName,
+	estimateVideoInputDurationSeconds,
 } from "@llmgateway/shared/video-generation-config";
 
 import type { ServerTypes } from "@/vars.js";
@@ -167,8 +187,21 @@ const TERMINAL_VIDEO_STATUSES = new Set([
 	"expired",
 ]);
 const MIN_VIDEO_GENERATION_BALANCE = 1;
-const DEFAULT_VIDEO_SIZE = "1280x720";
 const SUPPORTED_VIDEO_SIZES = {
+	"640x360": {
+		size: "640x360",
+		width: 640,
+		height: 360,
+		resolution: "360p",
+		orientation: "landscape",
+	},
+	"360x640": {
+		size: "360x640",
+		width: 360,
+		height: 640,
+		resolution: "360p",
+		orientation: "portrait",
+	},
 	"848x480": {
 		size: "848x480",
 		width: 848,
@@ -188,6 +221,20 @@ const SUPPORTED_VIDEO_SIZES = {
 		width: 480,
 		height: 854,
 		resolution: "480p",
+		orientation: "portrait",
+	},
+	"960x540": {
+		size: "960x540",
+		width: 960,
+		height: 540,
+		resolution: "540p",
+		orientation: "landscape",
+	},
+	"540x960": {
+		size: "540x960",
+		width: 540,
+		height: 960,
+		resolution: "540p",
 		orientation: "portrait",
 	},
 	"1280x720": {
@@ -237,6 +284,20 @@ const SUPPORTED_VIDEO_SIZES = {
 		width: 1080,
 		height: 1920,
 		resolution: "1080p",
+		orientation: "portrait",
+	},
+	"2560x1440": {
+		size: "2560x1440",
+		width: 2560,
+		height: 1440,
+		resolution: "2k",
+		orientation: "landscape",
+	},
+	"1440x2560": {
+		size: "1440x2560",
+		width: 1440,
+		height: 2560,
+		resolution: "2k",
 		orientation: "portrait",
 	},
 	"3840x2160": {
@@ -289,11 +350,18 @@ const videoImageInputSchema = z
 
 const SEEDANCE_2_MAX_REFERENCE_IMAGES = 9;
 const DEFAULT_MAX_REFERENCE_IMAGES = 3;
+const ALIBABA_WAN3_MAX_REFERENCE_IMAGES = 10;
+// Per-provider checks enforce lower limits.
+const MAX_REFERENCE_IMAGES = Math.max(
+	SEEDANCE_2_MAX_REFERENCE_IMAGES,
+	ALIBABA_WAN3_MAX_REFERENCE_IMAGES,
+);
+const GEMINI_OMNI_MAX_SOURCE_VIDEO_SECONDS = 10;
 
 const videoReferenceImagesSchema = z
 	.array(videoImageInputSchema)
 	.min(1)
-	.max(SEEDANCE_2_MAX_REFERENCE_IMAGES);
+	.max(MAX_REFERENCE_IMAGES);
 
 const referenceVideoUrlSchema = z
 	.string()
@@ -349,6 +417,28 @@ const videoReferenceAudiosSchema = z
 	.min(1)
 	.max(3);
 
+const sourceVideoUrlSchema = z
+	.string()
+	.url()
+	.refine((value) => /^https:\/\//i.test(value), {
+		message: "Source video URL must be an HTTPS URL",
+	});
+
+const videoSourceVideoInputSchema = z
+	.union([
+		sourceVideoUrlSchema,
+		z.object({
+			video_url: sourceVideoUrlSchema,
+		}),
+	])
+	.openapi({
+		description:
+			"LLMGateway extension. Source video (up to 10 seconds) to edit or extend, see video_task. Must be a publicly reachable HTTPS URL. Currently only supported on google-ai-studio Gemini Omni models.",
+		example: {
+			video_url: "https://example.com/source.mp4",
+		},
+	});
+
 const createVideoRequestSchema = z
 	.object({
 		model: z.string().default("veo-3.1-generate-preview").openapi({
@@ -363,7 +453,7 @@ const createVideoRequestSchema = z
 		}),
 		size: z.string().optional().openapi({
 			description:
-				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model and provider mapping.",
+				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model. Defaults to 1280x720, or to the model's closest supported landscape size when it does not offer 1280x720.",
 			example: "1280x720",
 		}),
 		callback_url: z.string().url().optional().openapi({
@@ -392,19 +482,22 @@ const createVideoRequestSchema = z
 		}),
 		seconds: z.number().int().min(1).openapi({
 			description:
-				"Output duration in seconds. Supported values depend on the selected model and provider mapping.",
+				"Output duration in seconds. Supported values depend on the selected model.",
 			example: 8,
 		}),
-		audio: z.boolean().optional().default(true).openapi({
+		audio: z.boolean().optional().openapi({
 			description:
-				"Whether the generated video should include audio. Support depends on the selected model and provider mapping.",
+				"Whether the generated video should include audio. Defaults to true when the model can generate audio, otherwise false.",
 			example: true,
+		}),
+		reasoning_effort: z.enum(["low", "high"]).optional().openapi({
+			description: "FLUX 3 Max reasoning effort. Defaults to high.",
 		}),
 		n: z.number().int().optional(),
 		image: videoImageInputSchema.optional(),
 		reference_images: videoReferenceImagesSchema.optional().openapi({
 			description:
-				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.x models accept up to 9; other providers accept up to 3.",
+				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.x models accept up to 9 and Alibaba Wan 3.0 up to 10; other providers accept up to 3.",
 			example: [
 				{
 					image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
@@ -413,22 +506,29 @@ const createVideoRequestSchema = z
 		}),
 		reference_videos: videoReferenceVideosSchema.optional().openapi({
 			description:
-				"One to three reference videos (HTTPS URLs) for omni-reference video generation. Currently only supported on ByteDance Seedance 2.x models and can be combined with reference_images.",
+				"One to three reference videos (HTTPS URLs) for omni-reference video generation. Currently supported on ByteDance Seedance 2.x and Gemini Omni models and can be combined with reference_images.",
 			example: [
 				{
 					video_url: "https://example.com/reference-motion.mp4",
 				},
 			],
 		}),
+		video: videoSourceVideoInputSchema.optional(),
+		video_task: z.enum(["edit", "extend"]).optional().openapi({
+			description:
+				"LLMGateway extension. What to do with `video`: `edit` (default) changes the source and keeps its length, ignoring `seconds`; `extend` appends a `seconds`-long continuation.",
+			example: "extend",
+		}),
 		reference_audios: videoReferenceAudiosSchema.optional().openapi({
 			description:
-				"One to three reference audio clips (HTTPS URLs) for omni-reference video generation. Currently only supported on ByteDance Seedance 2.x models and can be combined with reference_images and reference_videos.",
+				"One to three reference audio clips (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x models, where they can be combined with reference_images and reference_videos, and on VEED Fabric models, which take exactly one clip as the speech to lip-sync to one input_reference image.",
 			example: [
 				{
 					audio_url: "https://example.com/reference-track.mp3",
 				},
 			],
 		}),
+		...clientSafetyIdentifierFields,
 	})
 	.superRefine((value, ctx) => {
 		const hasCallbackUrl = value.callback_url !== undefined;
@@ -451,7 +551,10 @@ const createVideoRequestSchema = z
 			});
 		}
 
-		if (value.size !== undefined && !(value.size in SUPPORTED_VIDEO_SIZES)) {
+		if (
+			value.size !== undefined &&
+			!Object.hasOwn(SUPPORTED_VIDEO_SIZES, value.size)
+		) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				message: `size must be one of ${Object.keys(SUPPORTED_VIDEO_SIZES).join(", ")}`,
@@ -484,6 +587,23 @@ const createVideoRequestSchema = z
 				message:
 					"Only one of reference_images or input_reference can be provided for a video request",
 				path: ["reference_images"],
+			});
+		}
+
+		if (value.video_task !== undefined && value.video === undefined) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				message: "video_task requires video to also be provided",
+				path: ["video_task"],
+			});
+		}
+
+		if (value.video !== undefined && (hasFrameInput || hasReferenceInput)) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				message:
+					"A source video cannot be combined with frame or reference inputs",
+				path: ["video"],
 			});
 		}
 
@@ -736,9 +856,8 @@ interface ProviderContext {
 	 */
 	managedProviderKeyId?: string;
 	/**
-	 * BYOK provider key that created the job, for spend attribution on the
-	 * final log row only. Does not pin polling — BYOK polls re-resolve the
-	 * org's active key as they always did.
+	 * BYOK provider key that created the job. Polls and content retrieval
+	 * prefer it, falling back to the org's other active keys once it is gone.
 	 */
 	providerKeyId?: string;
 	/**
@@ -749,6 +868,15 @@ interface ProviderContext {
 	vertexProjectId?: string;
 	vertexRegion?: string;
 	vertexTokenType?: VertexTokenType;
+}
+
+/**
+ * Credentials a video submission already failed on, skipped when it rotates to
+ * another key of the same provider.
+ */
+interface VideoKeyExclusions {
+	providerKeyIds?: ReadonlySet<string>;
+	envIndices?: ReadonlySet<number>;
 }
 
 /**
@@ -801,7 +929,7 @@ interface ProcessedVideoImageInput {
 	mimeType: string;
 }
 
-type VideoInputMode = "none" | "frames" | "reference";
+type VideoInputMode = "none" | "frames" | "reference" | "source";
 
 function getFormattedRequestedVideoModel(
 	normalizedModel: string,
@@ -830,23 +958,6 @@ function getVideoImageFileExtension(mimeType: string): string {
 	}
 }
 
-function getAvailableCredits(
-	organization: InferSelectModel<typeof tables.organization>,
-): number {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-	return regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining;
-}
-
 /**
  * Pre-charge estimate for a credits-billed video job. Video bills only at
  * worker finalization, minutes after submission — without an up-front figure,
@@ -862,12 +973,14 @@ function estimateVideoSpendUsd(
 	resolution: string,
 	durationSeconds: number,
 	inputImageCount: number,
+	inputVideoDurationSeconds = 0,
 ): number {
 	return estimateVideoCostUsd(
 		mapping,
 		resolution,
 		durationSeconds,
 		inputImageCount,
+		inputVideoDurationSeconds,
 	);
 }
 
@@ -891,9 +1004,19 @@ async function getPendingVideoReservationUsd(
 				eq(tables.videoJob.usedMode, "credits"),
 				isNull(tables.videoJob.logId),
 				isNull(tables.videoJob.endCustomerWalletId),
-				gt(
-					tables.videoJob.createdAt,
-					new Date(Date.now() - PENDING_VIDEO_RESERVATION_WINDOW_MS),
+				or(
+					gt(
+						tables.videoJob.createdAt,
+						new Date(Date.now() - PENDING_VIDEO_RESERVATION_WINDOW_MS),
+					),
+					and(
+						eq(tables.videoJob.usedProvider, "bytedance"),
+						or(
+							sql`${tables.videoJob.upstreamStatusResponse} ->> 'llmgateway_billing_pending' = 'true'`,
+							sql`${tables.videoJob.upstreamStatusResponse} ->> 'llmgateway_billing_quarantined' = 'true'`,
+							sql`${tables.videoJob.upstreamStatusResponse} ->> 'llmgateway_billing_fallback' = 'true'`,
+						),
+					),
 				),
 			),
 		);
@@ -918,7 +1041,8 @@ function getVideoCreditShortfall(
 	pendingUsd: number,
 ): VideoCreditShortfall | null {
 	const requiredUsd = Math.max(MIN_VIDEO_GENERATION_BALANCE, estimatedUsd);
-	const availableUsd = getAvailableCredits(organization) - pendingUsd;
+	const availableUsd =
+		getAvailableCredits(organization).totalAvailableCredits - pendingUsd;
 	return availableUsd < requiredUsd
 		? { requiredUsd, availableUsd, pendingUsd }
 		: null;
@@ -986,6 +1110,10 @@ async function requireRequestContext(c: Context): Promise<RequestContext> {
 		});
 	}
 
+	if (!apiKey.endUserSession) {
+		await getAuthenticatedReadAccess(c);
+	}
+
 	const baseProject = await findProjectById(apiKey.projectId);
 	if (!baseProject) {
 		throw new HTTPException(500, {
@@ -1029,8 +1157,7 @@ async function requireRequestContext(c: Context): Promise<RequestContext> {
 	const requestId = c.req.header("x-request-id")?.trim() || shortid(40);
 	const routingCfg = await getResolvedRoutingConfig(
 		project.id,
-		organization.id,
-		organization.plan,
+		organization,
 		organization.kind,
 	);
 
@@ -1123,9 +1250,17 @@ function getVideoModel(model: string): {
 	});
 }
 
-function getVideoSizeConfig(size: string | undefined): VideoSizeConfig {
-	const normalizedSize = size ?? DEFAULT_VIDEO_SIZE;
-	return SUPPORTED_VIDEO_SIZES[normalizedSize as SupportedVideoSize];
+function isSupportedVideoSize(size: string): size is SupportedVideoSize {
+	return Object.hasOwn(SUPPORTED_VIDEO_SIZES, size);
+}
+
+function getVideoSizeConfig(size: string): VideoSizeConfig {
+	if (!isSupportedVideoSize(size)) {
+		throw new HTTPException(400, {
+			message: `size must be one of ${Object.keys(SUPPORTED_VIDEO_SIZES).join(", ")}`,
+		});
+	}
+	return SUPPORTED_VIDEO_SIZES[size];
 }
 
 function isSoraVideoModelName(externalId: string): boolean {
@@ -1137,7 +1272,8 @@ function isBytedanceSeedance2Model(externalId: string): boolean {
 		externalId === "dreamina-seedance-2-0-260128" ||
 		externalId === "dreamina-seedance-2-0-fast-260128" ||
 		externalId === "dreamina-seedance-2-0-mini-260615" ||
-		externalId === "dreamina-seedance-2-5-260628"
+		externalId === "dreamina-seedance-2-5-260628" ||
+		externalId === "dreamina-seedance-2-5-flash-261115"
 	);
 }
 
@@ -1152,11 +1288,35 @@ function isAtlasCloudVideoProvider(providerId: string): boolean {
 function isAtlasCloudCollapsedKlingModel(externalId: string): boolean {
 	return (
 		externalId === "kwaivgi/kling-v3.0" ||
+		externalId === "kwaivgi/kling-v3.0-pro" ||
 		externalId === "kwaivgi/kling-v3.0-turbo"
 	);
 }
 
+function isAtlasCloudKlingOmniModel(externalId: string): boolean {
+	return externalId === "kwaivgi/kling-video-o3";
+}
+
+function isAtlasCloudLumaRayModel(externalId: string): boolean {
+	return externalId === "luma/ray-3.2";
+}
+
+// AtlasCloud Kling 3.0 Omni reference-to-video image limits.
+const KLING_OMNI_MAX_REFERENCE_IMAGES = 7;
+const KLING_OMNI_MAX_REFERENCE_IMAGES_WITH_VIDEO = 4;
+
+function isAlibabaWan3VideoModel(externalId: string): boolean {
+	return externalId === "wan3.0-video" || externalId === "wan3.0-video-prime";
+}
+
+function isAtlasCloudFabricModel(externalId: string): boolean {
+	return (
+		externalId === "veed/fabric-1.0" || externalId === "veed/fabric-1.0/fast"
+	);
+}
+
 function getVideoProviderConstraintReasons(
+	modelId: string,
 	provider: ProviderModelMapping,
 	videoSize: VideoSizeConfig,
 	videoDurationSeconds: number,
@@ -1170,11 +1330,13 @@ function getVideoProviderConstraintReasons(
 
 	if (includeAudio) {
 		if (provider.supportsVideoAudio === false) {
-			reasons.push("audio output is unsupported for this provider mapping");
+			reasons.push(
+				`audio output is not supported by ${modelId}, which generates silent video; set audio to false`,
+			);
 		}
 	} else if (provider.supportsVideoWithoutAudio !== true) {
 		reasons.push(
-			"audio=false is unsupported because this provider mapping only supports audio-enabled output",
+			`audio=false is unsupported: ${modelId} always generates audio`,
 		);
 	}
 
@@ -1199,6 +1361,105 @@ function getVideoProviderConstraintReasons(
 		);
 	}
 
+	// MiniMax Hailuo serves 10s only at 768P; 1080P is 6s only.
+	if (
+		provider.providerId === "minimax" &&
+		!isMinimaxV2VideoModel(provider.externalId) &&
+		videoSize.resolution === "1080p" &&
+		videoDurationSeconds !== 6
+	) {
+		reasons.push(
+			`duration ${videoDurationSeconds}s is unsupported at ${videoSize.size} (1080p supports 6s only; use 1366x768 for longer videos)`,
+		);
+	}
+
+	// Frame mode counts the start frame plus an optional last_frame.
+	if (
+		inputMode === "frames" &&
+		inputImageCount > 1 &&
+		provider.supportsVideoStartFrame === true &&
+		provider.supportsVideoEndFrame === false
+	) {
+		reasons.push(`last_frame is not supported by ${modelId}`);
+	}
+
+	if (inputMode === "source") {
+		if (!isGoogleAiStudioVideoProvider(provider.providerId)) {
+			reasons.push(
+				"source video edit/extend is currently only supported through google-ai-studio",
+			);
+		}
+		return reasons;
+	}
+
+	if (
+		isAtlasCloudVideoProvider(provider.providerId) &&
+		isAtlasCloudFabricModel(provider.externalId)
+	) {
+		if (
+			inputMode !== "reference" ||
+			inputImageCount !== 1 ||
+			referenceAudioCount !== 1 ||
+			referenceVideoCount > 0
+		) {
+			reasons.push(
+				"VEED Fabric requires exactly one input_reference image and one reference_audios clip, and no other image or video inputs",
+			);
+		}
+		return reasons;
+	}
+
+	if (provider.providerId === "fal-ai") {
+		if (provider.externalId !== "blackforestlabs/flux-3-max") {
+			reasons.push("unsupported fal video model");
+		}
+		if (
+			referenceVideoCount > 0 ||
+			referenceAudioCount > 0 ||
+			(inputMode === "reference" && inputImageCount !== 1)
+		) {
+			reasons.push(
+				"FLUX 3 Max supports only a single reference image or first/last frames",
+			);
+		}
+		return reasons;
+	}
+
+	if (provider.providerId === "alibaba") {
+		if (inputMode !== "none" && !isAlibabaWan3VideoModel(provider.externalId)) {
+			reasons.push(
+				"image inputs are only supported on Alibaba Wan 3.0 video models (wan-3-0-video, wan-3-0-video-prime)",
+			);
+		}
+		if (referenceVideoCount > 0 || referenceAudioCount > 0) {
+			reasons.push("reference videos and audio are unsupported on alibaba");
+		}
+		if (
+			inputMode === "reference" &&
+			inputImageCount >
+				(provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES)
+		) {
+			reasons.push(
+				`Wan 3.0 supports at most ${provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
+			);
+		}
+		return reasons;
+	}
+
+	if (isGoogleAiStudioVideoProvider(provider.providerId)) {
+		if (referenceAudioCount > 0) {
+			reasons.push("reference audio is unsupported on google-ai-studio");
+		}
+		const maxReferenceImages =
+			provider.maxInputImages ?? DEFAULT_MAX_REFERENCE_IMAGES;
+		if (inputImageCount > maxReferenceImages) {
+			reasons.push(
+				`${modelId} supports at most ${maxReferenceImages} reference images`,
+			);
+		}
+		return reasons;
+	}
+
 	if (isSoraVideoModelName(provider.externalId) && inputMode === "frames") {
 		reasons.push(
 			"Sora models do not support image/last_frame inputs. Use input_reference or reference_images with exactly one image.",
@@ -1209,16 +1470,30 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5)",
+					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
 				);
 			}
 		} else if (isAtlasCloudVideoProvider(provider.providerId)) {
-			if (!isAtlasCloudCollapsedKlingModel(provider.externalId)) {
+			// Kling 3.0 Omni takes every catalogued duration with frames.
+			const isLumaRay = isAtlasCloudLumaRayModel(provider.externalId);
+			const framesFollowCatalog =
+				isAtlasCloudKlingOmniModel(provider.externalId) || isLumaRay;
+			if (isLumaRay && videoDurationSeconds !== 5) {
+				reasons.push("Luma Ray only supports 5s outputs with frame inputs");
+			}
+			if (
+				!framesFollowCatalog &&
+				!isAtlasCloudCollapsedKlingModel(provider.externalId)
+			) {
 				reasons.push(
-					"frame inputs are only supported on AtlasCloud KLING video models",
+					"frame inputs are only supported on AtlasCloud KLING and Luma Ray video models",
 				);
 			}
-			if (videoDurationSeconds !== 5 && videoDurationSeconds !== 10) {
+			if (
+				!framesFollowCatalog &&
+				videoDurationSeconds !== 5 &&
+				videoDurationSeconds !== 10
+			) {
 				reasons.push(
 					"duration is unsupported because AtlasCloud KLING v3.0 only supports 5s and 10s outputs",
 				);
@@ -1229,7 +1504,7 @@ function getVideoProviderConstraintReasons(
 			provider.providerId !== "xai"
 		) {
 			reasons.push(
-				"frame inputs are currently only supported through google-vertex, minimax, xai, or bytedance",
+				"frame inputs are currently only supported through google-vertex, google-ai-studio, minimax, xai, or bytedance",
 			);
 		}
 	}
@@ -1256,9 +1531,37 @@ function getVideoProviderConstraintReasons(
 		}
 
 		if (isAtlasCloudVideoProvider(provider.providerId)) {
-			reasons.push(
-				"reference inputs are unsupported on AtlasCloud KLING v3.0 models",
-			);
+			if (!isAtlasCloudKlingOmniModel(provider.externalId)) {
+				reasons.push(
+					"reference inputs are only supported on AtlasCloud Kling 3.0 Omni",
+				);
+				return reasons;
+			}
+			if (videoSize.resolution === "4k") {
+				reasons.push(
+					"reference inputs are unsupported at 4k on Kling 3.0 Omni",
+				);
+			}
+			if (referenceAudioCount > 0) {
+				reasons.push("reference audio is unsupported on Kling 3.0 Omni");
+			}
+			if (referenceVideoCount > 1) {
+				reasons.push("Kling 3.0 Omni supports at most 1 reference video");
+			}
+			if (referenceVideoCount > 0 && includeAudio) {
+				reasons.push(
+					"Kling 3.0 Omni generates no audio with a reference video; set audio to false",
+				);
+			}
+			const maxReferenceImages =
+				referenceVideoCount > 0
+					? KLING_OMNI_MAX_REFERENCE_IMAGES_WITH_VIDEO
+					: KLING_OMNI_MAX_REFERENCE_IMAGES;
+			if (inputImageCount > maxReferenceImages) {
+				reasons.push(
+					`Kling 3.0 Omni supports at most ${maxReferenceImages} reference images${referenceVideoCount > 0 ? " with a reference video" : ""}`,
+				);
+			}
 
 			return reasons;
 		}
@@ -1266,11 +1569,14 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5)",
+					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
 				);
-			} else if (inputImageCount > SEEDANCE_2_MAX_REFERENCE_IMAGES) {
+			} else if (
+				inputImageCount >
+				(provider.maxInputImages ?? SEEDANCE_2_MAX_REFERENCE_IMAGES)
+			) {
 				reasons.push(
-					`Seedance 2.x supports at most ${SEEDANCE_2_MAX_REFERENCE_IMAGES} reference images`,
+					`Seedance 2.x supports at most ${provider.maxInputImages ?? SEEDANCE_2_MAX_REFERENCE_IMAGES} reference images`,
 				);
 			}
 
@@ -1291,7 +1597,7 @@ function getVideoProviderConstraintReasons(
 
 		if (inputImageCount > DEFAULT_MAX_REFERENCE_IMAGES) {
 			reasons.push(
-				`this provider mapping supports at most ${DEFAULT_MAX_REFERENCE_IMAGES} reference images`,
+				`${modelId} supports at most ${DEFAULT_MAX_REFERENCE_IMAGES} reference images`,
 			);
 		}
 
@@ -1328,8 +1634,10 @@ function formatVideoProviderConstraintSummary(
 	referenceAudioCount: number,
 	includeAudio: boolean,
 ): string {
-	const providerSummaries = providers.map((provider) => {
-		const reasons = getVideoProviderConstraintReasons(
+	const providerReasons = providers.map((provider) => ({
+		providerId: provider.providerId,
+		reasons: getVideoProviderConstraintReasons(
+			modelId,
 			provider,
 			videoSize,
 			videoDurationSeconds,
@@ -1338,16 +1646,38 @@ function formatVideoProviderConstraintSummary(
 			referenceVideoCount,
 			referenceAudioCount,
 			includeAudio,
-		);
-		return `${provider.providerId}: ${reasons.join("; ")}`;
-	});
+		),
+	}));
 
-	if (providers.length === 1) {
-		const provider = providers[0];
-		return `Requested parameters are not supported for ${provider.providerId}/${modelId}. ${providerSummaries[0]}.`;
+	if (providerReasons.length === 1) {
+		return `Requested parameters are not supported by ${modelId}: ${providerReasons[0].reasons.join("; ")}.`;
 	}
 
-	return `Requested parameters are not supported for model ${modelId}. ${providerSummaries.join(". ")}.`;
+	return `Requested parameters are not supported by ${modelId}. ${providerReasons
+		.map(({ providerId, reasons }) => `${providerId}: ${reasons.join("; ")}`)
+		.join(". ")}.`;
+}
+
+function getCandidateVideoProviderMappings(
+	modelInfo: ModelDefinition,
+	requestedProvider: string | undefined,
+): ProviderModelMapping[] {
+	const now = new Date();
+	return (modelInfo.providers as ProviderModelMapping[]).filter((provider) => {
+		if (!provider.videoGenerations) {
+			return false;
+		}
+
+		if (provider.deactivatedAt && now > provider.deactivatedAt) {
+			return false;
+		}
+
+		if (requestedProvider && provider.providerId !== requestedProvider) {
+			return false;
+		}
+
+		return true;
+	});
 }
 
 function getEligibleVideoProviderMappings(
@@ -1361,29 +1691,15 @@ function getEligibleVideoProviderMappings(
 	referenceAudioCount: number,
 	includeAudio: boolean,
 ): ProviderModelMapping[] {
-	const now = new Date();
-	const candidateProviders = modelInfo.providers.filter((provider) => {
-		if (!provider.videoGenerations) {
-			return false;
-		}
-
-		if (
-			(provider as ProviderModelMapping).deactivatedAt &&
-			now > (provider as ProviderModelMapping).deactivatedAt!
-		) {
-			return false;
-		}
-
-		if (requestedProvider && provider.providerId !== requestedProvider) {
-			return false;
-		}
-
-		return true;
-	});
+	const candidateProviders = getCandidateVideoProviderMappings(
+		modelInfo,
+		requestedProvider,
+	);
 
 	const matchingProviders = candidateProviders.filter((provider) => {
 		return (
 			getVideoProviderConstraintReasons(
+				modelInfo.id,
 				provider,
 				videoSize,
 				videoDurationSeconds,
@@ -1428,14 +1744,45 @@ function getAtlasCloudVideoModelName(
 	videoSize: VideoSizeConfig,
 	inputMode: VideoInputMode,
 ): string {
-	const taskName = getAtlasCloudTaskName(inputMode);
-	const isTurbo = baseModelName === "kwaivgi/kling-v3.0-turbo";
+	if (isAtlasCloudFabricModel(baseModelName)) {
+		return `${baseModelName}/image-to-video`;
+	}
 
+	const taskName = getAtlasCloudTaskName(inputMode);
+	if (isAtlasCloudLumaRayModel(baseModelName)) {
+		return `${baseModelName}/${taskName}`;
+	}
+
+	if (isAtlasCloudKlingOmniModel(baseModelName)) {
+		// Omni splits into 720p (std), 1080p (pro), and 4k upstream models.
+		const tier =
+			videoSize.resolution === "4k"
+				? "4k"
+				: videoSize.resolution === "1080p"
+					? "pro"
+					: "std";
+		const omniTask =
+			inputMode === "reference" ? "reference-to-video" : taskName;
+		return `${baseModelName}-${tier}/${omniTask}`;
+	}
+
+	if (
+		baseModelName === "kwaivgi/kling-v3.0-turbo" ||
+		baseModelName === "kwaivgi/kling-v3.0-pro"
+	) {
+		return `${baseModelName}/${taskName}`;
+	}
+
+	// KLING v3.0 splits into 720p (std), 1080p (pro), and 4k upstream models.
 	if (videoSize.resolution === "4k") {
 		return `kwaivgi/kling-v3.0-4k/${taskName}`;
 	}
 
-	return `kwaivgi/kling-v3.0-${isTurbo ? "turbo" : "std"}/${taskName}`;
+	if (videoSize.resolution === "1080p") {
+		return `kwaivgi/kling-v3.0-pro/${taskName}`;
+	}
+
+	return `kwaivgi/kling-v3.0-std/${taskName}`;
 }
 
 function getVideoUpstreamModelName(
@@ -1474,6 +1821,8 @@ function getVertexResolution(
 
 function getDefaultVideoProviderBaseUrl(providerId: Provider): string | null {
 	switch (providerId) {
+		case "fal-ai":
+			return "https://queue.fal.run";
 		case "openai":
 			return "https://api.openai.com";
 		case "xai":
@@ -1484,6 +1833,8 @@ function getDefaultVideoProviderBaseUrl(providerId: Provider): string | null {
 			return "https://ark.ap-southeast.bytepluses.com/api/v3";
 		case "google-vertex":
 			return "https://aiplatform.googleapis.com";
+		case "google-ai-studio":
+			return "https://generativelanguage.googleapis.com";
 		case "minimax":
 			return "https://api.minimax.io";
 		case "alibaba":
@@ -1563,11 +1914,14 @@ function getManagedVideoCredentialFilter(
 async function hasManagedVideoCredential(
 	providerId: Provider,
 	defaultBaseUrl: string | null,
+	organizationId: string,
 	variant?: EnvVarVariant,
 ): Promise<boolean> {
 	const managedKey = await findManagedProviderKey(providerId, {
+		organizationId,
 		variant,
 		filter: getManagedVideoCredentialFilter(providerId),
+		advanceRoundRobin: false,
 	});
 	if (!managedKey) {
 		return false;
@@ -1653,8 +2007,8 @@ const DEFAULT_VERTEX_VIDEO_REGION = "us-central1";
  * `LLM_*` env vars are never applied implicitly (mirrors getProviderEndpoint's
  * skipEnvVars), so the deployment's proxy or GCP project only reaches an org's
  * own key when the key itself is configured for it. Vertex output written to
- * the platform bucket targets the storage project instead, so the key's own
- * project is only required without a bucket.
+ * the platform bucket is reserved for platform credentials (see
+ * getVertexVideoOutputBucket), so a BYOK Vertex key always needs its own project.
  */
 function resolveByokVideoProviderSettings(
 	providerId: Provider,
@@ -1675,12 +2029,29 @@ function resolveByokVideoProviderSettings(
 		baseUrl,
 		vertexProjectId,
 		vertexRegion: DEFAULT_VERTEX_VIDEO_REGION,
-		hasVertexProject: Boolean(
-			vertexProjectId ||
-			(getGoogleVertexVideoOutputBucket() &&
-				process.env.GOOGLE_CLOUD_PROJECT?.trim()),
-		),
+		hasVertexProject: Boolean(vertexProjectId),
 	};
+}
+
+/**
+ * Platform GCS bucket for a Vertex video attempt's output. Only platform
+ * credentials (credits mode) can write to it; a BYOK key runs in the customer's
+ * own GCP project, so Veo returns its output inline instead.
+ */
+function getVertexVideoOutputBucket(
+	providerContext: Pick<ProviderContext, "usedMode">,
+): string | null {
+	return providerContext.usedMode === "credits"
+		? getGoogleVertexVideoOutputBucket()
+		: null;
+}
+
+function getVertexInlineVideoRetentionMessage(
+	providerContext: Pick<ProviderContext, "usedMode">,
+): string {
+	return providerContext.usedMode === "api-keys"
+		? "Google Vertex video generation with your own provider key returns the video inline, which requires data retention to be enabled for your organization."
+		: "Google Vertex video generation requires either GCS output storage or data retention to be enabled.";
 }
 
 function resolveByokVideoProviderContext(
@@ -1729,6 +2100,7 @@ async function resolveProviderContext(
 	organizationId: string,
 	requestId: string,
 	selectionScope: string,
+	exclusions: VideoKeyExclusions = {},
 ): Promise<ProviderContext> {
 	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
 
@@ -1742,8 +2114,8 @@ async function resolveProviderContext(
 			organizationId,
 			providerId,
 			selectionScope,
-			undefined,
-			getVideoProviderKeyFilter(providerId),
+			exclusions.providerKeyIds,
+			buildByokKeyFilter(selectionScope, getVideoProviderKeyFilter(providerId)),
 		);
 		if (!providerKey) {
 			throw new HTTPException(400, {
@@ -1757,10 +2129,12 @@ async function resolveProviderContext(
 	if (project.mode === "credits") {
 		return await resolvePlatformVideoProviderContext(
 			providerId,
+			organizationId,
 			requestId,
 			selectionScope,
 			envVariant,
 			defaultBaseUrl,
+			exclusions,
 		);
 	}
 
@@ -1768,8 +2142,8 @@ async function resolveProviderContext(
 		organizationId,
 		providerId,
 		selectionScope,
-		undefined,
-		getVideoProviderKeyFilter(providerId),
+		exclusions.providerKeyIds,
+		buildByokKeyFilter(selectionScope, getVideoProviderKeyFilter(providerId)),
 	);
 	if (providerKey) {
 		return resolveByokVideoProviderContext(providerId, providerKey, requestId);
@@ -1778,8 +2152,16 @@ async function resolveProviderContext(
 	// A provider with any managed credential is served only by those: its
 	// `LLM_*` vars are superseded and no longer count, even when no managed
 	// credential is video-eligible.
-	const platformCanServe = (await hasManagedProviderCredential(providerId))
-		? await hasManagedVideoCredential(providerId, defaultBaseUrl, envVariant)
+	const platformCanServe = (await hasManagedProviderCredential(
+		providerId,
+		organizationId,
+	))
+		? await hasManagedVideoCredential(
+				providerId,
+				defaultBaseUrl,
+				organizationId,
+				envVariant,
+			)
 		: hasProviderEnvironmentToken(providerId);
 	if (!platformCanServe) {
 		throw new HTTPException(400, {
@@ -1789,10 +2171,12 @@ async function resolveProviderContext(
 
 	return await resolvePlatformVideoProviderContext(
 		providerId,
+		organizationId,
 		requestId,
 		selectionScope,
 		envVariant,
 		defaultBaseUrl,
+		exclusions,
 	);
 }
 
@@ -1804,17 +2188,24 @@ async function resolveProviderContext(
  */
 async function resolvePlatformVideoProviderContext(
 	providerId: Provider,
+	organizationId: string,
 	requestId: string,
 	selectionScope: string,
 	envVariant: EnvVarVariant | undefined,
 	defaultBaseUrl: string | null,
+	exclusions: VideoKeyExclusions = {},
 ): Promise<ProviderContext> {
+	const videoExcludedEnvIndices = getVideoExcludedConfigIndices(providerId);
 	const platformCredential = await resolvePlatformCredential(providerId, {
 		selectionScope,
+		organizationId,
 		variant: envVariant,
 		region: undefined,
 		requiresServiceTier: false,
-		excludedEnvIndices: getVideoExcludedConfigIndices(providerId),
+		excludedEnvIndices: exclusions.envIndices?.size
+			? new Set([...(videoExcludedEnvIndices ?? []), ...exclusions.envIndices])
+			: videoExcludedEnvIndices,
+		excludedProviderKeyIds: exclusions.providerKeyIds,
 		filter: getManagedVideoCredentialFilter(providerId),
 	});
 	const managedKey = platformCredential.managedKey;
@@ -1870,10 +2261,60 @@ async function resolvePlatformVideoProviderContext(
 	};
 }
 
+interface TriedVideoKeys {
+	providerKeyIds: Set<string>;
+	envIndices: Set<number>;
+}
+
+/**
+ * The same video provider on another of its credentials, after a submission
+ * failed in a way another key may not: an auth rejection (a revoked or
+ * misconfigured key) or a retryable upstream error, as chat's alternate-key
+ * retry does. Records the failed credential in `tried` so each key is
+ * attempted once; null when no untried eligible credential remains.
+ */
+async function resolveAlternateVideoKey(
+	failed: ProviderContext,
+	tried: TriedVideoKeys,
+	project: InferSelectModel<typeof tables.project>,
+	organizationId: string,
+	requestId: string,
+	selectionScope: string,
+): Promise<ProviderContext | null> {
+	const failedKeyId = failed.providerKeyId ?? failed.managedProviderKeyId;
+	if (failedKeyId) {
+		tried.providerKeyIds.add(failedKeyId);
+	} else if (failed.configIndex !== null) {
+		tried.envIndices.add(failed.configIndex);
+	}
+	try {
+		const next = await resolveProviderContext(
+			failed.providerId,
+			project,
+			organizationId,
+			requestId,
+			selectionScope,
+			tried,
+		);
+		// Two credential rows can carry the same token.
+		return next.token === failed.token ? null : next;
+	} catch (error) {
+		// An HTTPException here means no eligible credential is left.
+		if (!(error instanceof HTTPException)) {
+			logger.warn("Failed to resolve an alternate video credential", {
+				providerId: failed.providerId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		return null;
+	}
+}
+
 async function hasVideoProviderConfiguration(
 	providerId: Provider,
 	project: InferSelectModel<typeof tables.project>,
 	organizationId: string,
+	modelId: string,
 ): Promise<boolean> {
 	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
 
@@ -1881,9 +2322,9 @@ async function hasVideoProviderConfiguration(
 		const providerKey = await findProviderKey(
 			organizationId,
 			providerId,
+			modelId,
 			undefined,
-			undefined,
-			getVideoProviderKeyFilter(providerId),
+			buildByokKeyFilter(modelId, getVideoProviderKeyFilter(providerId)),
 		);
 		return Boolean(
 			providerKey && hasByokVideoConfiguration(providerId, providerKey),
@@ -1901,9 +2342,9 @@ async function hasVideoProviderConfiguration(
 	const providerKey = await findProviderKey(
 		organizationId,
 		providerId,
+		modelId,
 		undefined,
-		undefined,
-		getVideoProviderKeyFilter(providerId),
+		buildByokKeyFilter(modelId, getVideoProviderKeyFilter(providerId)),
 	);
 	if (providerKey) {
 		return hasByokVideoConfiguration(providerId, providerKey);
@@ -1926,10 +2367,15 @@ async function hasPlatformVideoConfiguration(
 	defaultBaseUrl: string | null,
 	organizationId: string,
 ): Promise<boolean> {
-	if (await hasManagedProviderCredential(providerId)) {
+	if (await hasManagedProviderCredential(providerId, organizationId)) {
 		const organization = await findOrganizationById(organizationId);
 		const variant = getLicensedOrganizationEnvVariant(organization);
-		return await hasManagedVideoCredential(providerId, defaultBaseUrl, variant);
+		return await hasManagedVideoCredential(
+			providerId,
+			defaultBaseUrl,
+			organizationId,
+			variant,
+		);
 	}
 	return hasVideoEnvConfiguration(providerId, defaultBaseUrl);
 }
@@ -2000,9 +2446,14 @@ async function resolveVideoExecution(
 							? "720p"
 							: videoSize.resolution === "480p"
 								? "480p"
-								: videoSize.resolution === "hd"
-									? "hd"
-									: "default",
+								: videoSize.resolution === "360p"
+									? "360p"
+									: videoSize.resolution === "hd"
+										? "hd"
+										: videoSize.resolution === "2k" ||
+											  videoSize.resolution === "540p"
+											? videoSize.resolution
+											: "default",
 	};
 	const eligibleMappings = getEligibleVideoProviderMappings(
 		modelInfo,
@@ -2015,60 +2466,54 @@ async function resolveVideoExecution(
 		referenceAudioCount,
 		includeAudio,
 	);
-	const configuredEligibleMappings: ProviderModelMapping[] = [];
-	for (const providerMapping of eligibleMappings) {
-		if (
-			await hasVideoProviderConfiguration(
-				providerMapping.providerId as Provider,
-				project,
-				organizationId,
-			)
-		) {
-			configuredEligibleMappings.push(providerMapping);
-		}
-	}
-
-	if (!requestedProvider) {
-		const configuredProviders: Provider[] = [];
-		for (const providerMapping of modelInfo.providers) {
-			const providerId = providerMapping.providerId as Provider;
-			if (
-				providerMapping.videoGenerations &&
-				(await hasVideoProviderConfiguration(
-					providerId,
-					project,
-					organizationId,
-				))
-			) {
-				configuredProviders.push(providerId);
-			}
-		}
-
-		if (configuredProviders.length > 0) {
-			const configuredProviderMappings = modelInfo.providers.filter(
-				(provider) =>
-					provider.videoGenerations &&
-					configuredProviders.includes(provider.providerId as Provider),
-			);
-			const configuredEligibleMappings = eligibleMappings.filter((provider) =>
-				configuredProviders.includes(provider.providerId as Provider),
-			);
-			if (configuredEligibleMappings.length === 0) {
-				throw new HTTPException(400, {
-					message: formatVideoProviderConstraintSummary(
+	const candidateProviderIds = new Set(
+		(requestedProvider
+			? eligibleMappings
+			: modelInfo.providers.filter((provider) => provider.videoGenerations)
+		).map((provider) => provider.providerId as Provider),
+	);
+	const configuredProviders = new Set(
+		(
+			await Promise.all(
+				[...candidateProviderIds].map(async (providerId) =>
+					(await hasVideoProviderConfiguration(
+						providerId,
+						project,
+						organizationId,
 						modelInfo.id,
-						configuredProviderMappings,
-						videoSize,
-						videoDurationSeconds,
-						inputMode,
-						inputImageCount,
-						referenceVideoCount,
-						referenceAudioCount,
-						includeAudio,
-					),
-				});
-			}
-		}
+					))
+						? providerId
+						: null,
+				),
+			)
+		).filter((providerId): providerId is Provider => providerId !== null),
+	);
+	const configuredEligibleMappings = eligibleMappings.filter((provider) =>
+		configuredProviders.has(provider.providerId as Provider),
+	);
+
+	if (
+		!requestedProvider &&
+		configuredProviders.size > 0 &&
+		configuredEligibleMappings.length === 0
+	) {
+		throw new HTTPException(400, {
+			message: formatVideoProviderConstraintSummary(
+				modelInfo.id,
+				modelInfo.providers.filter(
+					(provider) =>
+						provider.videoGenerations &&
+						configuredProviders.has(provider.providerId as Provider),
+				),
+				videoSize,
+				videoDurationSeconds,
+				inputMode,
+				inputImageCount,
+				referenceVideoCount,
+				referenceAudioCount,
+				includeAudio,
+			),
+		});
 	}
 
 	if (configuredEligibleMappings.length === 0) {
@@ -2091,158 +2536,42 @@ async function resolveVideoExecution(
 			routingCfg,
 		);
 
-		const requestedMapping = requestedProvider
-			? configuredEligibleMappings.find(
-					(provider) => provider.providerId === requestedProvider,
-				)
-			: undefined;
-		const requestedKey = requestedMapping
-			? metricsKey(
-					modelInfo.id,
-					requestedMapping.providerId,
-					requestedMapping.region,
-				)
-			: undefined;
-
-		if (
-			requestedProvider &&
-			!noFallback &&
-			requestedKey &&
-			metricsMap.has(requestedKey)
-		) {
-			const requestedMetrics = metricsMap.get(requestedKey);
-			const requestedUptime = requestedMetrics?.uptime;
-
-			if (
-				requestedUptime !== undefined &&
-				requestedUptime < routingCfg.retry.lowUptimeFallbackThreshold
-			) {
-				const betterMappings = configuredEligibleMappings.filter((provider) => {
-					if (provider.providerId === requestedProvider) {
-						return false;
-					}
-
-					const providerMetrics = metricsMap.get(
-						metricsKey(modelInfo.id, provider.providerId, provider.region),
-					);
-					return (
-						!providerMetrics ||
-						(providerMetrics.uptime ?? 100) > requestedUptime
-					);
-				});
-
-				if (betterMappings.length > 0) {
-					const betterResult = await getCheapestFromAvailableProviders(
-						betterMappings,
-						modelInfo,
-						{
-							metricsMap,
-							isStreaming: false,
-							videoPricing,
-							routingConfig: routingCfg,
-							organizationId,
-							providerDiscountResolver,
-							providerRoutingScoreMultiplierResolver,
-						},
-					);
-
-					if (betterResult) {
-						const originalMapping = configuredEligibleMappings.find(
-							(provider) => provider.providerId === requestedProvider,
-						);
-						const { price: originalPrice, discount: originalDiscount } =
-							await getDiscountedProviderSelectionPrice(
-								originalMapping,
-								modelInfo.id,
-								{
-									organizationId,
-									videoPricing,
-									providerDiscountResolver,
-								},
-							);
-						routingMetadata = {
-							...betterResult.metadata,
-							selectionReason: "low-uptime-fallback",
-							originalProvider: requestedProvider,
-							originalProviderUptime: requestedUptime,
-							providerScores: [
-								{
-									providerId: requestedProvider,
-									score: -1,
-									price: originalPrice.toNumber(),
-									discount: originalDiscount.toNumber(),
-									uptime: requestedUptime,
-									latency: requestedMetrics?.averageLatency,
-									throughput: requestedMetrics?.throughput,
-								},
-								...betterResult.metadata.providerScores,
-							],
-							...getNoFallbackRoutingMetadata(noFallback, xNoFallbackHeaderSet),
-						};
-
-						const orderedProviderIds = [
-							betterResult.provider.providerId,
-							requestedProvider,
-							...betterResult.metadata.providerScores
-								.filter(
-									(score) =>
-										score.providerId !== betterResult.provider.providerId,
-								)
-								.map((score) => score.providerId),
-						];
-						orderedMappings = orderedProviderIds
-							.map((providerId) =>
-								configuredEligibleMappings.find(
-									(provider) => provider.providerId === providerId,
-								),
-							)
-							.filter((provider): provider is ProviderModelMapping =>
-								Boolean(provider),
-							);
-					}
-				}
-			}
-		}
-
-		if (!routingMetadata) {
-			const cheapestResult = await getCheapestFromAvailableProviders(
-				configuredEligibleMappings,
-				modelInfo,
-				{
-					metricsMap,
-					isStreaming: false,
-					videoPricing,
-					routingConfig: routingCfg,
-					organizationId,
-					providerDiscountResolver,
-					providerRoutingScoreMultiplierResolver,
-				},
-			);
-			if (cheapestResult) {
-				routingMetadata = {
-					...cheapestResult.metadata,
-					...getNoFallbackRoutingMetadata(noFallback, xNoFallbackHeaderSet),
-				};
-				const orderedProviderIds = [
-					cheapestResult.provider.providerId,
-					...cheapestResult.metadata.providerScores
-						.filter(
-							(score) =>
-								score.providerId !== cheapestResult.provider.providerId,
-						)
-						.sort((a, b) => a.score - b.score)
-						.map((score) => score.providerId),
-				];
-				orderedMappings = orderedProviderIds
-					.map((providerId) =>
-						configuredEligibleMappings.find(
-							(provider) => provider.providerId === providerId,
-						),
+		const cheapestResult = await getCheapestFromAvailableProviders(
+			configuredEligibleMappings,
+			modelInfo,
+			{
+				metricsMap,
+				isStreaming: false,
+				videoPricing,
+				routingConfig: routingCfg,
+				organizationId,
+				providerDiscountResolver,
+				providerRoutingScoreMultiplierResolver,
+			},
+		);
+		if (cheapestResult) {
+			routingMetadata = {
+				...cheapestResult.metadata,
+				...getNoFallbackRoutingMetadata(noFallback, xNoFallbackHeaderSet),
+			};
+			const orderedProviderIds = [
+				cheapestResult.provider.providerId,
+				...cheapestResult.metadata.providerScores
+					.filter(
+						(score) => score.providerId !== cheapestResult.provider.providerId,
 					)
-					.filter((provider): provider is ProviderModelMapping =>
-						Boolean(provider),
-					);
-			}
+					.sort((a, b) => a.score - b.score)
+					.map((score) => score.providerId),
+			];
+			orderedMappings = orderedProviderIds
+				.map((providerId) =>
+					configuredEligibleMappings.find(
+						(provider) => provider.providerId === providerId,
+					),
+				)
+				.filter((provider): provider is ProviderModelMapping =>
+					Boolean(provider),
+				);
 		}
 	}
 
@@ -2604,6 +2933,7 @@ async function getPublicVideoContentUrl(
 		resolvedLogId &&
 		(job.contentUrl ||
 			job.storageUri ||
+			getGoogleAiStudioVideoFileNameFromJob(job) ||
 			getInlineGoogleVertexVideoFromBodies([
 				job.upstreamStatusResponse,
 				job.upstreamCreateResponse,
@@ -2735,16 +3065,16 @@ async function findVideoJobCached(
 }
 
 async function requireVideoJobForProject(
-	projectId: string,
+	context: RequestContext,
 	videoId: string,
-	sessionWalletId: string | null = null,
 ): Promise<VideoJobRecord> {
+	const { project, organization, apiKey } = context;
 	const job = await findVideoJobCached(
-		`videoJob:${projectId}:${videoId}`,
-		`video-job:${projectId}:${videoId}`,
+		`videoJob:${project.id}:${videoId}`,
+		`video-job:${project.id}:${videoId}`,
 		and(
 			eq(tables.videoJob.id, videoId),
-			eq(tables.videoJob.projectId, projectId),
+			eq(tables.videoJob.projectId, project.id),
 		),
 	);
 
@@ -2754,14 +3084,26 @@ async function requireVideoJobForProject(
 		});
 	}
 
-	// LLM SDK: an ephemeral end-user session may only read jobs owned by
-	// its own wallet. End-users share a project, so a project-only scope would
-	// leak other end-users' jobs. (Normal developer keys pass null and see all
-	// project jobs, as before.)
+	const sessionWalletId = apiKey.endCustomerWalletId;
 	if (sessionWalletId && job.endCustomerWalletId !== sessionWalletId) {
 		throw new HTTPException(404, {
 			message: "Video not found",
 		});
+	}
+
+	// Preserve historical org-only video access; the added read guard is opt-in.
+	if (apiKey.providerCompliancePolicy?.enabled) {
+		await assertProviderCompliant(
+			organization,
+			job.usedProvider,
+			{
+				organizationId: organization.id,
+				modelId: job.model,
+				apiKeyId: apiKey.id,
+				model: getFormattedUsedVideoModel(job.usedProvider, job.usedModel),
+			},
+			apiKey,
+		);
 	}
 
 	return job;
@@ -2835,7 +3177,8 @@ function shouldProxyDirectUpstreamVideoContent(job: VideoJobRecord): boolean {
 	return (
 		job.usedProvider === "openai" ||
 		job.usedProvider === "minimax" ||
-		job.usedProvider === "xai"
+		job.usedProvider === "xai" ||
+		getGoogleAiStudioVideoFileNameFromJob(job) !== null
 	);
 }
 
@@ -2851,13 +3194,27 @@ async function resolveVideoJobProviderContext(job: VideoJobRecord): Promise<{
 	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
 
 	if (job.usedMode === "api-keys") {
-		const providerKey = await findProviderKey(
-			job.organizationId,
-			providerId,
-			job.usedModel,
-			undefined,
-			getVideoProviderKeyFilter(providerId),
-		);
+		// Prefer the key that created the job: some providers (Gemini Files API
+		// outputs) scope job content to the creating key.
+		const keyFilter = getVideoProviderKeyFilter(providerId);
+		const creatingKey = job.providerKeyId
+			? await findProviderKey(
+					job.organizationId,
+					providerId,
+					job.usedModel,
+					undefined,
+					(key) => key.id === job.providerKeyId && (keyFilter?.(key) ?? true),
+				)
+			: undefined;
+		const providerKey =
+			creatingKey ??
+			(await findProviderKey(
+				job.organizationId,
+				providerId,
+				job.usedModel,
+				undefined,
+				keyFilter,
+			));
 		if (!providerKey) {
 			throw new HTTPException(400, {
 				message: `No API key set for provider: ${providerId}`,
@@ -2915,6 +3272,7 @@ async function resolveVideoJobProviderContext(job: VideoJobRecord): Promise<{
 	const organization = await findOrganizationById(job.organizationId);
 	const envVariant = getLicensedOrganizationEnvVariant(organization);
 	const env = getProviderEnv(providerId, {
+		configIndex: job.providerConfigIndex ?? undefined,
 		excludedIndices: getVideoExcludedConfigIndices(providerId),
 		selectionScope: job.usedModel,
 		variant: envVariant,
@@ -2953,6 +3311,27 @@ async function streamDirectUpstreamVideoContent(
 		}),
 		...videoRangeHeaders(requestHeaders),
 	};
+
+	const googleAiStudioFileName = getGoogleAiStudioVideoFileNameFromJob(job);
+	if (googleAiStudioFileName) {
+		const downloadUrl = joinUrl(
+			providerContext.baseUrl,
+			`/v1beta/${googleAiStudioFileName}:download?alt=media`,
+		);
+		const downloadResponse = await fetchVideoContent(() =>
+			fetchProvider(
+				downloadUrl,
+				{
+					headers: {
+						...headers,
+						"x-goog-api-key": providerContext.token,
+					},
+				},
+				providerContext.tenantBaseUrl,
+			),
+		);
+		return videoProxyResponse(downloadResponse, job.contentType);
+	}
 
 	if (providerContext.providerId === "minimax") {
 		const statusResponse =
@@ -3133,7 +3512,7 @@ async function fetchUpstreamJson(
 				? body.error.message
 				: `Upstream provider error (${response.status})`;
 		logger.warn("Upstream video request failed", {
-			url,
+			url: upstreamUrlForLog(url),
 			status: response.status,
 			body,
 		});
@@ -3152,7 +3531,7 @@ async function fetchUpstreamJson(
 
 	if (upstreamApplicationError) {
 		logger.warn("Upstream video request returned an application error", {
-			url,
+			url: upstreamUrlForLog(url),
 			status: upstreamApplicationError.status,
 			body,
 		});
@@ -3326,7 +3705,7 @@ async function createGoogleVertexVideoJob(
 	upstreamRequest: Record<string, unknown>;
 	upstreamResponse: Record<string, unknown>;
 }> {
-	const outputBucket = getGoogleVertexVideoOutputBucket();
+	const outputBucket = getVertexVideoOutputBucket(providerContext);
 	const storageProjectId = process.env.GOOGLE_CLOUD_PROJECT?.trim();
 	const vertexProjectId = outputBucket
 		? storageProjectId
@@ -3563,6 +3942,14 @@ async function getAtlasCloudImageUrl(
 ): Promise<string> {
 	const imageUrl = getVideoImageUrl(videoImage);
 	if (/^https:\/\//i.test(imageUrl)) {
+		// AtlasCloud fetches the image itself; still refuse internal targets.
+		try {
+			await assertSafeUserContentUrl(imageUrl);
+		} catch (error) {
+			throw new HTTPException(400, {
+				message: `Invalid image URL: ${toError(error).message}`,
+			});
+		}
 		return imageUrl;
 	}
 
@@ -3576,9 +3963,9 @@ async function getAtlasCloudImageUrl(
 	return await uploadAtlasCloudMedia(providerContext, processedImage);
 }
 
-async function createAtlasCloudVideoJob(
+async function buildAtlasCloudKlingVideoRequest(
 	providerContext: ProviderContext,
-	providerMapping: ProviderModelMapping,
+	upstreamModelName: string,
 	videoSize: VideoSizeConfig,
 	prompt: string,
 	durationSeconds: number,
@@ -3587,36 +3974,46 @@ async function createAtlasCloudVideoJob(
 	lastFrameInput: VideoImageInput | undefined,
 	referenceImageInputs: VideoImageInput[],
 	referenceVideoUrls: string[],
-): Promise<{
-	upstreamId: string;
-	upstreamRequest: Record<string, unknown>;
-	upstreamResponse: Record<string, unknown>;
-}> {
-	const upstreamModelName = getVideoUpstreamModelName(
-		"atlascloud",
-		providerMapping.externalId,
-		videoSize,
-		referenceImageInputs.length > 0 || referenceVideoUrls.length > 0
-			? "reference"
-			: firstFrameInput || lastFrameInput
-				? "frames"
-				: "none",
-	);
-	const imageUrl = firstFrameInput
-		? await getAtlasCloudImageUrl(providerContext, firstFrameInput)
-		: null;
-	const endImageUrl = lastFrameInput
-		? await getAtlasCloudImageUrl(providerContext, lastFrameInput)
-		: null;
-	const referenceImageUrls =
-		referenceImageInputs.length > 0
-			? await Promise.all(
-					referenceImageInputs.map((imageInput) =>
-						getAtlasCloudImageUrl(providerContext, imageInput),
-					),
-				)
-			: [];
-	const upstreamRequest: Record<string, unknown> = {
+): Promise<Record<string, unknown>> {
+	const [imageUrl, endImageUrl, referenceImageUrls] = await Promise.all([
+		firstFrameInput
+			? getAtlasCloudImageUrl(providerContext, firstFrameInput)
+			: null,
+		lastFrameInput
+			? getAtlasCloudImageUrl(providerContext, lastFrameInput)
+			: null,
+		Promise.all(
+			referenceImageInputs.map((imageInput) =>
+				getAtlasCloudImageUrl(providerContext, imageInput),
+			),
+		),
+	]);
+	if (upstreamModelName.endsWith("/reference-to-video")) {
+		const [referenceVideoUrl] = referenceVideoUrls;
+		if (referenceVideoUrl) {
+			// AtlasCloud fetches the video itself; still refuse internal targets.
+			try {
+				await assertSafeUserContentUrl(referenceVideoUrl);
+			} catch (error) {
+				throw new HTTPException(400, {
+					message: `Invalid reference video URL: ${toError(error).message}`,
+				});
+			}
+		}
+		return {
+			model: upstreamModelName,
+			prompt,
+			duration: durationSeconds,
+			aspect_ratio: getAtlasCloudVideoAspectRatio(videoSize),
+			// Upstream ignores sound when a reference video is set.
+			sound: includeAudio && !referenceVideoUrl,
+			...(referenceImageUrls.length > 0 ? { images: referenceImageUrls } : {}),
+			...(referenceVideoUrl
+				? { video: referenceVideoUrl, keep_original_sound: false }
+				: {}),
+		};
+	}
+	return {
 		model: upstreamModelName,
 		prompt,
 		duration: durationSeconds,
@@ -3633,6 +4030,132 @@ async function createAtlasCloudVideoJob(
 			? { reference_video_urls: referenceVideoUrls }
 			: {}),
 	};
+}
+
+async function buildAtlasCloudLumaVideoRequest(
+	providerContext: ProviderContext,
+	upstreamModelName: string,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	firstFrameInput: VideoImageInput | undefined,
+	lastFrameInput: VideoImageInput | undefined,
+): Promise<Record<string, unknown>> {
+	if (lastFrameInput && !firstFrameInput) {
+		throw new HTTPException(400, {
+			message: "Luma Ray requires image when last_frame is provided",
+		});
+	}
+	const [imageUrl, lastImageUrl] = await Promise.all([
+		firstFrameInput
+			? getAtlasCloudImageUrl(providerContext, firstFrameInput)
+			: null,
+		lastFrameInput
+			? getAtlasCloudImageUrl(providerContext, lastFrameInput)
+			: null,
+	]);
+	return {
+		model: upstreamModelName,
+		prompt,
+		duration: durationSeconds,
+		resolution: videoSize.resolution,
+		// Image-to-video follows the first frame's aspect ratio.
+		...(imageUrl
+			? { image: imageUrl }
+			: { aspect_ratio: getAtlasCloudVideoAspectRatio(videoSize) }),
+		...(lastImageUrl ? { last_image: lastImageUrl } : {}),
+	};
+}
+
+async function buildAtlasCloudFabricVideoRequest(
+	providerContext: ProviderContext,
+	upstreamModelName: string,
+	videoSize: VideoSizeConfig,
+	referenceImageInputs: VideoImageInput[],
+	referenceAudioUrls: string[],
+): Promise<Record<string, unknown>> {
+	const [imageInput] = referenceImageInputs;
+	const [audioUrl] = referenceAudioUrls;
+	if (!imageInput || !audioUrl) {
+		throw new HTTPException(400, {
+			message:
+				"VEED Fabric requires one input_reference image and one reference_audios clip",
+		});
+	}
+	// AtlasCloud fetches the audio itself; still refuse internal targets.
+	try {
+		await assertSafeUserContentUrl(audioUrl);
+	} catch (error) {
+		throw new HTTPException(400, {
+			message: `Invalid audio URL: ${toError(error).message}`,
+		});
+	}
+
+	return {
+		model: upstreamModelName,
+		image_url: await getAtlasCloudImageUrl(providerContext, imageInput),
+		audio_url: audioUrl,
+		resolution: videoSize.resolution,
+	};
+}
+
+async function createAtlasCloudVideoJob(
+	providerContext: ProviderContext,
+	providerMapping: ProviderModelMapping,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	includeAudio: boolean,
+	firstFrameInput: VideoImageInput | undefined,
+	lastFrameInput: VideoImageInput | undefined,
+	referenceImageInputs: VideoImageInput[],
+	referenceVideoUrls: string[],
+	referenceAudioUrls: string[],
+): Promise<{
+	upstreamId: string;
+	upstreamRequest: Record<string, unknown>;
+	upstreamResponse: Record<string, unknown>;
+}> {
+	const upstreamModelName = getVideoUpstreamModelName(
+		"atlascloud",
+		providerMapping.externalId,
+		videoSize,
+		referenceImageInputs.length > 0 || referenceVideoUrls.length > 0
+			? "reference"
+			: firstFrameInput || lastFrameInput
+				? "frames"
+				: "none",
+	);
+	const upstreamRequest = isAtlasCloudFabricModel(providerMapping.externalId)
+		? await buildAtlasCloudFabricVideoRequest(
+				providerContext,
+				upstreamModelName,
+				videoSize,
+				referenceImageInputs,
+				referenceAudioUrls,
+			)
+		: isAtlasCloudLumaRayModel(providerMapping.externalId)
+			? await buildAtlasCloudLumaVideoRequest(
+					providerContext,
+					upstreamModelName,
+					videoSize,
+					prompt,
+					durationSeconds,
+					firstFrameInput,
+					lastFrameInput,
+				)
+			: await buildAtlasCloudKlingVideoRequest(
+					providerContext,
+					upstreamModelName,
+					videoSize,
+					prompt,
+					durationSeconds,
+					includeAudio,
+					firstFrameInput,
+					lastFrameInput,
+					referenceImageInputs,
+					referenceVideoUrls,
+				);
 
 	const upstreamUrl = joinUrl(
 		providerContext.baseUrl,
@@ -3753,25 +4276,22 @@ async function createBytedanceVideoJob(
 		});
 	}
 
-	const isDreaminaModel = upstreamModelName.startsWith("dreamina-");
-
-	const videoRatio = getBytedanceVideoAspectRatio(videoSize);
+	// Seedance 2.5 and 2.5 Flash reject a fixed ratio alongside a first frame;
+	// "adaptive" keeps the image's aspect ratio.
+	const videoRatio =
+		processedFirstFrame &&
+		(upstreamModelName === "dreamina-seedance-2-5-260628" ||
+			upstreamModelName === "dreamina-seedance-2-5-flash-261115")
+			? "adaptive"
+			: getBytedanceVideoAspectRatio(videoSize);
 	const upstreamRequest: Record<string, unknown> = {
 		model: upstreamModelName,
 		content,
 		duration: durationSeconds,
 		ratio: videoRatio,
 		generate_audio: includeAudio,
+		resolution: videoSize.resolution,
 	};
-
-	if (isDreaminaModel) {
-		upstreamRequest.resolution =
-			videoSize.resolution === "1080p"
-				? "1080p"
-				: videoSize.resolution === "480p"
-					? "480p"
-					: "720p";
-	}
 
 	const upstreamUrl = joinUrl(
 		providerContext.baseUrl,
@@ -3798,6 +4318,11 @@ async function createBytedanceVideoJob(
 			status: rawResponse.status ?? "queued",
 			duration: durationSeconds,
 			aspect_ratio: videoRatio,
+			llmgateway_video_token_pricing: {
+				resolution: upstreamRequest.resolution,
+				includeAudio: upstreamRequest.generate_audio,
+				hasVideoInput: content.some((entry) => entry.type === "video_url"),
+			},
 		},
 		videoSize,
 	);
@@ -3855,7 +4380,12 @@ async function createMinimaxV2VideoJob(
 	const upstreamRequest: Record<string, unknown> = {
 		model: upstreamModelName,
 		content,
-		resolution: videoSize.resolution === "480p" ? "480P" : "768P",
+		resolution:
+			videoSize.resolution === "480p"
+				? "480P"
+				: videoSize.resolution === "2k"
+					? "2K"
+					: "768P",
 		duration: durationSeconds,
 		ratio: hasFrames
 			? "adaptive"
@@ -4048,28 +4578,87 @@ async function createXaiVideoJob(
 	return { upstreamId, upstreamRequest, upstreamResponse };
 }
 
+function toDataUrl(image: ProcessedVideoImageInput): string {
+	return `data:${image.mimeType};base64,${image.bytesBase64Encoded}`;
+}
+
+function buildAlibabaWan3VideoRequest(
+	upstreamModelName: string,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	includeAudio: boolean,
+	processedFirstFrame: ProcessedVideoImageInput | null,
+	processedLastFrame: ProcessedVideoImageInput | null,
+	processedReferenceImages: ProcessedVideoImageInput[],
+): Record<string, unknown> {
+	const media = [
+		...(processedFirstFrame
+			? [{ type: "first_frame", url: toDataUrl(processedFirstFrame) }]
+			: []),
+		...(processedLastFrame
+			? [{ type: "last_frame", url: toDataUrl(processedLastFrame) }]
+			: []),
+		...processedReferenceImages.map((image) => ({
+			type: "reference_image",
+			url: toDataUrl(image),
+		})),
+	];
+	return {
+		model: upstreamModelName,
+		input: {
+			prompt,
+			...(media.length > 0 && { media }),
+		},
+		parameters: {
+			resolution: videoSize.resolution.toUpperCase(),
+			ratio: videoSize.orientation === "portrait" ? "9:16" : "16:9",
+			duration: durationSeconds,
+			audio: includeAudio,
+		},
+	};
+}
+
 async function createAlibabaVideoJob(
 	providerContext: ProviderContext,
 	providerMapping: ProviderModelMapping,
 	videoSize: VideoSizeConfig,
 	prompt: string,
 	durationSeconds: number,
+	includeAudio: boolean,
+	processedFirstFrame: ProcessedVideoImageInput | null,
+	processedLastFrame: ProcessedVideoImageInput | null,
+	processedReferenceImages: ProcessedVideoImageInput[],
 ): Promise<{
 	upstreamId: string;
 	upstreamRequest: Record<string, unknown>;
 	upstreamResponse: Record<string, unknown>;
 }> {
 	const upstreamModelName = providerMapping.externalId;
-	const upstreamRequest: Record<string, unknown> = {
-		model: upstreamModelName,
-		input: {
-			prompt,
-		},
-		parameters: {
-			size: `${videoSize.width}*${videoSize.height}`,
-			duration: durationSeconds,
-		},
-	};
+	// Wan 3.0 takes a resolution tier and ratio; older Wan models take a pixel size.
+	const upstreamRequest: Record<string, unknown> = isAlibabaWan3VideoModel(
+		upstreamModelName,
+	)
+		? buildAlibabaWan3VideoRequest(
+				upstreamModelName,
+				videoSize,
+				prompt,
+				durationSeconds,
+				includeAudio,
+				processedFirstFrame,
+				processedLastFrame,
+				processedReferenceImages,
+			)
+		: {
+				model: upstreamModelName,
+				input: {
+					prompt,
+				},
+				parameters: {
+					size: `${videoSize.width}*${videoSize.height}`,
+					duration: durationSeconds,
+				},
+			};
 
 	const upstreamUrl = joinUrl(
 		providerContext.baseUrl,
@@ -4125,6 +4714,62 @@ async function createAlibabaVideoJob(
 	return { upstreamId: taskId, upstreamRequest, upstreamResponse };
 }
 
+async function createFalVideoJob(
+	providerContext: ProviderContext,
+	providerMapping: ProviderModelMapping,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	includeAudio: boolean,
+	firstFrame: ProcessedVideoImageInput | null,
+	lastFrame: ProcessedVideoImageInput | null,
+	reasoningEffort: "low" | "high" = "high",
+): Promise<{
+	upstreamId: string;
+	upstreamRequest: Record<string, unknown>;
+	upstreamResponse: Record<string, unknown>;
+}> {
+	const imageUrl = (image: ProcessedVideoImageInput) =>
+		`data:${image.mimeType};base64,${image.bytesBase64Encoded}`;
+	const upstreamRequest = {
+		prompt,
+		duration: durationSeconds,
+		resolution: videoSize.resolution,
+		aspect_ratio: getVertexAspectRatio(videoSize),
+		generate_audio: includeAudio,
+		reasoning_level: reasoningEffort,
+		...(firstFrame ? { image_url: imageUrl(firstFrame) } : {}),
+		...(lastFrame ? { end_image_url: imageUrl(lastFrame) } : {}),
+	};
+	const rawResponse = await fetchUpstreamJson(
+		joinUrl(
+			providerContext.baseUrl,
+			`/${providerMapping.externalId}/${firstFrame ? "image-to-video" : "text-to-video"}`,
+		),
+		{
+			method: "POST",
+			headers: {
+				Authorization: `Key ${providerContext.token}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify(upstreamRequest),
+		},
+		providerContext,
+	);
+	const upstreamId = extractUpstreamVideoId(rawResponse);
+	if (!upstreamId) {
+		throw new HTTPException(502, {
+			message: "fal video response did not include a request_id",
+		});
+	}
+	// Queue completion is not generation success: the worker retrieves the result.
+	const upstreamResponse = addRequestedVideoMetadata(
+		{ ...rawResponse, status: "queued", seconds: durationSeconds },
+		videoSize,
+	);
+	return { upstreamId, upstreamRequest, upstreamResponse };
+}
+
 async function createUpstreamVideoJob(
 	providerContext: ProviderContext,
 	providerMapping: ProviderModelMapping,
@@ -4144,12 +4789,26 @@ async function createUpstreamVideoJob(
 	videoJobId: string,
 	organizationId: string,
 	projectId: string,
+	sourceVideo: VideoSourceInput | null,
+	reasoningEffort?: "low" | "high",
 ): Promise<{
 	upstreamId: string;
 	upstreamRequest: Record<string, unknown>;
 	upstreamResponse: Record<string, unknown>;
 }> {
 	switch (providerContext.providerId) {
+		case "fal-ai":
+			return await createFalVideoJob(
+				providerContext,
+				providerMapping,
+				videoSize,
+				prompt,
+				durationSeconds,
+				includeAudio,
+				processedFirstFrame ?? processedReferenceImages[0] ?? null,
+				processedLastFrame,
+				reasoningEffort,
+			);
 		case "atlascloud":
 			return await createAtlasCloudVideoJob(
 				providerContext,
@@ -4162,6 +4821,7 @@ async function createUpstreamVideoJob(
 				lastFrameInput,
 				referenceImageInputs,
 				referenceVideoUrls,
+				referenceAudioUrls,
 			);
 		case "xai":
 			return await createXaiVideoJob(
@@ -4228,6 +4888,23 @@ async function createUpstreamVideoJob(
 				videoSize,
 				prompt,
 				durationSeconds,
+				includeAudio,
+				processedFirstFrame,
+				processedLastFrame,
+				processedReferenceImages,
+			);
+		case "google-ai-studio":
+			return await createGoogleAiStudioVideoJob(
+				providerContext,
+				providerMapping,
+				videoSize,
+				prompt,
+				durationSeconds,
+				processedFirstFrame,
+				processedLastFrame,
+				processedReferenceImages,
+				referenceVideoUrls,
+				sourceVideo,
 			);
 		default:
 			throw new HTTPException(500, {
@@ -4269,6 +4946,10 @@ function getVideoReferenceImageInputs(
 function getVideoInputMode(
 	request: z.infer<typeof createVideoRequestSchema>,
 ): VideoInputMode {
+	if (request.video !== undefined) {
+		return "source";
+	}
+
 	if (request.image !== undefined || request.last_frame !== undefined) {
 		return "frames";
 	}
@@ -4496,6 +5177,9 @@ async function insertVideoClientErrorLog(options: {
 	statusCode: number;
 	message: string;
 	startedAt: number;
+	// When the client got its response; defaults to now. Set it when the log is
+	// written after background work, so that work stays out of the duration.
+	endedAt?: number;
 	// A gateway decision made before any provider attempt, e.g. a content
 	// filter block: overrides the client_error classification and keeps the
 	// routing metadata as routed instead of recording a failed attempt.
@@ -4508,15 +5192,20 @@ async function insertVideoClientErrorLog(options: {
 	};
 }): Promise<void> {
 	const responseText = options.message;
+	const clientSafetyParams = getClientSafetyIdentifierParams(options.request);
 	await db.insert(tables.log).values({
 		requestId: options.requestId,
 		apiOrigin: "videos",
+		params:
+			clientSafetyParams.safety_identifier !== undefined
+				? clientSafetyParams
+				: null,
 		organizationId: options.organization.id,
 		projectId: options.project.id,
 		apiKeyId: options.apiKey.id,
 		endUserSessionId: options.apiKey.endUserSession?.id ?? null,
 		endCustomerWalletId: options.apiKey.endCustomerWalletId ?? null,
-		duration: Math.max(0, Date.now() - options.startedAt),
+		duration: Math.max(0, (options.endedAt ?? Date.now()) - options.startedAt),
 		timeToFirstToken: null,
 		timeToFirstReasoningToken: null,
 		requestedModel: getFormattedRequestedVideoModel(
@@ -4546,7 +5235,8 @@ async function insertVideoClientErrorLog(options: {
 		cachedTokens: null,
 		cacheWriteTokens: null,
 		messages:
-			getEffectiveRetentionLevel(options.organization) === "retain"
+			getEffectiveRetentionLevel(options.organization, options.apiKey) ===
+			"retain"
 				? [
 						{
 							role: "user",
@@ -4603,6 +5293,24 @@ async function insertVideoClientErrorLog(options: {
 	markRequestLogged();
 }
 
+export const videoAssets = new OpenAPIHono<ServerTypes>();
+videoAssets.get("/jobs/:video_id/content", async (c) => {
+	const videoId = c.req.param("video_id");
+	const token = c.req.query("token");
+	if (!token || !verifyVideoJobContentAccessToken(token, videoId)) {
+		throw new HTTPException(401, {
+			message: "Unauthorized: Invalid or expired video access token.",
+		});
+	}
+	const job = await db.query.videoJob.findFirst({
+		where: { id: { eq: videoId } },
+	});
+	if (!job) {
+		throw new HTTPException(404, { message: "Video content is not available" });
+	}
+	return await streamVideoJobContent(job, c.req.raw.headers);
+});
+
 videos.openapi(createVideo, async (c): Promise<any> => {
 	const startedAt = Date.now();
 	const { rawBody, request } = await parseJsonBody(c);
@@ -4615,7 +5323,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				"Video generation is not available for coding plans. Coding plans only include text-based inference.",
 		});
 	}
-	if (isZeroDataRetentionEnabled(organization)) {
+	if (isZeroDataRetentionEnabled(organization, apiKey)) {
 		throw new HTTPException(400, {
 			message:
 				"Video generation is unavailable while zero data retention is active because video jobs require temporary output storage.",
@@ -4629,6 +5337,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	const referenceVideoInputs = getVideoReferenceVideoInputs(request);
 	const referenceAudioInputs = getVideoReferenceAudioInputs(request);
 	const inputMode = getVideoInputMode(request);
+	const sourceVideoInput = getVideoSourceInput(request);
 	const inputImageCount = getVideoInputImageCount(
 		inputMode,
 		firstFrameInput,
@@ -4662,11 +5371,26 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		});
 	}
 
-	const videoSize = getVideoSizeConfig(request.size);
+	const requestedVideoSize =
+		request.size === undefined ? undefined : getVideoSizeConfig(request.size);
 	const videoDurationSeconds = getVideoDurationSeconds(
 		modelInfo,
 		request.seconds,
 	);
+	// An edit keeps the source's length and a lip-sync video follows its audio
+	// (up to the model maximum), so reserve against the longest output.
+	const outputLengthFollowsInput =
+		sourceVideoInput?.task === "edit" ||
+		modelInfo.providers.some(
+			(provider) =>
+				(provider as ProviderModelMapping).videoDurationFollowsAudio,
+		);
+	const estimatedDurationSeconds = outputLengthFollowsInput
+		? Math.max(
+				videoDurationSeconds,
+				(modelInfo as ModelDefinition).maxVideoDurationSeconds ?? 0,
+			)
+		: videoDurationSeconds;
 
 	const iamValidation = await validateRequestModelAccess({
 		apiKey,
@@ -4702,9 +5426,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 
 	// Enterprise provider compliance policy: restrict video routing to providers
 	// that meet the org's policy, and block before dispatch if none qualify.
-	const videoCompliancePolicy = getActiveCompliancePolicy(organization);
+	const videoCompliancePolicy = getActiveCompliancePolicy(organization, apiKey);
 	const retainVideoPayloads =
-		getEffectiveRetentionLevel(organization) === "retain";
+		getEffectiveRetentionLevel(organization, apiKey) === "retain";
 	let complianceModelInfo: ModelDefinition = accessModelInfo;
 	if (videoCompliancePolicy) {
 		// A pinned provider is dispatched directly, so block it explicitly even
@@ -4733,6 +5457,36 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		complianceModelInfo = { ...accessModelInfo, providers: compliantProviders };
 	}
 
+	if (request.reasoning_effort !== undefined) {
+		const providers = complianceModelInfo.providers.filter(
+			(provider) =>
+				provider.providerId === "fal-ai" &&
+				provider.externalId === "blackforestlabs/flux-3-max" &&
+				(!requestedProvider || requestedProvider === provider.providerId),
+		);
+		if (providers.length === 0) {
+			throw new HTTPException(400, {
+				message:
+					"reasoning_effort is only supported for fal-ai/flux-3-max video generation",
+			});
+		}
+		complianceModelInfo = { ...complianceModelInfo, providers };
+	}
+
+	// Omitted size and audio default to what the model's mappings can serve,
+	// so a minimal request works on every video model.
+	const defaultCandidateMappings = getCandidateVideoProviderMappings(
+		complianceModelInfo,
+		requestedProvider,
+	);
+	const videoSize =
+		requestedVideoSize ??
+		getVideoSizeConfig(
+			getDefaultVideoSize(defaultCandidateMappings, isSupportedVideoSize),
+		);
+	const includeAudio =
+		request.audio ?? getDefaultVideoAudio(defaultCandidateMappings);
+
 	const {
 		providerMapping,
 		providerContext,
@@ -4748,7 +5502,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		inputImageCount,
 		referenceVideoInputs.length,
 		referenceAudioInputs.length,
-		request.audio,
+		includeAudio,
 		project,
 		organization.id,
 		requestId,
@@ -4823,42 +5577,71 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			signal: c.req.raw.signal,
 			imagesAllowed: classifierAllowed("openai"),
 			classifierAllowed,
+			// Zero data retention rejects video requests before this point.
+			origin: {
+				endpoint: "videos",
+				model: normalizedModel,
+				zeroDataRetention: false,
+			},
 		});
 		contentFilterEvaluation = started.outcome?.evaluation ?? null;
 		pendingContentFilterEvaluation =
 			started.pending?.then((outcome) => {
-				contentFilterEvaluation = outcome?.evaluation ?? null;
+				contentFilterEvaluation =
+					outcome?.evaluation ?? contentFilterEvaluation;
 				return contentFilterEvaluation;
 			}) ?? null;
 	}
 	if (contentFilterEvaluation?.action === "blocked") {
-		await insertVideoClientErrorLog({
-			request,
-			requestId,
-			apiKey,
-			project,
-			organization,
-			normalizedModel,
-			requestedProvider,
-			providerContext: selectedProviderContext,
-			upstreamModelName: selectedUpstreamModelName,
-			routingMetadata: enrichedRoutingMetadata,
-			statusCode: 403,
-			message: GATEWAY_CONTENT_FILTER_MESSAGE,
-			startedAt,
-			outcome: {
-				finishReason: "llmgateway_content_filter",
-				unifiedFinishReason: UnifiedFinishReason.CONTENT_FILTER,
-				hasError: false,
-				internalContentFilter: true,
-				gatewayContentFilterEvaluation: contentFilterEvaluation,
-			},
-		});
+		const endedAt = Date.now();
+		const logBlocked = async (
+			evaluation: GatewayContentFilterEvaluation | null,
+		) =>
+			await insertVideoClientErrorLog({
+				request,
+				requestId,
+				apiKey,
+				project,
+				organization,
+				normalizedModel,
+				requestedProvider,
+				providerContext: selectedProviderContext,
+				upstreamModelName: selectedUpstreamModelName,
+				routingMetadata: enrichedRoutingMetadata,
+				statusCode: 403,
+				message: GATEWAY_CONTENT_FILTER_MESSAGE,
+				startedAt,
+				endedAt,
+				outcome: {
+					finishReason: "llmgateway_content_filter",
+					unifiedFinishReason: UnifiedFinishReason.CONTENT_FILTER,
+					hasError: false,
+					internalContentFilter: true,
+					gatewayContentFilterEvaluation: evaluation,
+				},
+			});
+		if (pendingContentFilterEvaluation) {
+			// Shadow verdicts are still running: log once they settle, without
+			// holding the 403 for them.
+			void trackPendingWork(
+				pendingContentFilterEvaluation
+					.then(logBlocked)
+					.catch((error: unknown) => {
+						logger.error("Failed to insert blocked video log", {
+							requestId,
+							error: toError(error),
+						});
+					}),
+			);
+		} else {
+			await logBlocked(contentFilterEvaluation);
+		}
 		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
 	}
 
 	const routingAttempts: RoutingAttempt[] = [];
 	const failedProviders = new Set<string>();
+	const triedKeysByProvider = new Map<string, TriedVideoKeys>();
 	let retryCount = 0;
 
 	let upstreamId: string | undefined;
@@ -4886,8 +5669,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		const estimatedUsd = estimateVideoSpendUsd(
 			mapping,
 			videoSize.resolution,
-			videoDurationSeconds,
+			estimatedDurationSeconds,
 			inputImageCount,
+			getVideoInputDurationUpperBound(
+				mapping,
+				modelInfo,
+				referenceVideoInputs.length,
+			),
 		);
 		await releaseInFlightVideoReservation();
 		const inFlightTotalUsd = await reserveVideoSubmission(
@@ -4982,8 +5770,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 
 			if (
 				isGoogleVertexVideoProvider(selectedProviderContext.providerId) &&
-				!getGoogleVertexVideoOutputBucket() &&
-				getEffectiveRetentionLevel(organization) === "none"
+				!getVertexVideoOutputBucket(selectedProviderContext) &&
+				getEffectiveRetentionLevel(organization, apiKey) === "none"
 			) {
 				const statusCode = 400;
 				routingAttempts.push({
@@ -4997,15 +5785,19 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				});
 				failedProviders.add(selectedProviderContext.providerId);
 
-				const nextProvider = selectNextProvider(
-					enrichedRoutingMetadata?.providerScores ?? [],
-					failedProviders,
-					orderedMappings,
-				);
-				if (!nextProvider || requestedProvider) {
+				const nextProvider =
+					!requestedProvider && !noFallback
+						? selectNextProvider(
+								enrichedRoutingMetadata?.providerScores ?? [],
+								failedProviders,
+								orderedMappings,
+							)
+						: null;
+				if (!nextProvider) {
 					throw new HTTPException(400, {
-						message:
-							"Vertex-compatible video generation requires either GCS output storage or data retention to be enabled.",
+						message: getVertexInlineVideoRetentionMessage(
+							selectedProviderContext,
+						),
 					});
 				}
 
@@ -5016,8 +5808,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				);
 				if (!nextMapping) {
 					throw new HTTPException(400, {
-						message:
-							"Google Vertex video generation requires either GCS output storage or data retention to be enabled.",
+						message: getVertexInlineVideoRetentionMessage(
+							selectedProviderContext,
+						),
 					});
 				}
 
@@ -5051,7 +5844,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					videoSize,
 					request.prompt,
 					videoDurationSeconds,
-					request.audio,
+					includeAudio,
 					inputMode,
 					firstFrameInput,
 					lastFrameInput,
@@ -5064,6 +5857,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					videoId,
 					organization.id,
 					project.id,
+					sourceVideoInput,
+					request.reasoning_effort,
 				);
 				upstreamId = upstreamJob.upstreamId;
 				upstreamRequest = upstreamJob.upstreamRequest;
@@ -5110,6 +5905,47 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					error_type: getErrorType(statusCode),
 					succeeded: false,
 				});
+				// Another key of the same provider first: a revoked or misconfigured
+				// credential fails on its own. A fal-ai submission that was not
+				// rejected outright may already have been charged.
+				const rotateKey =
+					selectedProviderContext.providerId === "fal-ai"
+						? statusCode === 401 || statusCode === 403
+						: shouldRetryAlternateKey(
+								retryErrorType,
+								statusCode,
+								error instanceof Error ? error.message : undefined,
+							);
+				if (rotateKey) {
+					let triedKeys = triedKeysByProvider.get(
+						selectedProviderContext.providerId,
+					);
+					if (!triedKeys) {
+						triedKeys = { providerKeyIds: new Set(), envIndices: new Set() };
+						triedKeysByProvider.set(
+							selectedProviderContext.providerId,
+							triedKeys,
+						);
+					}
+					const alternateKeyContext = await resolveAlternateVideoKey(
+						selectedProviderContext,
+						triedKeys,
+						project,
+						organization.id,
+						requestId,
+						modelInfo.id,
+					);
+					if (alternateKeyContext) {
+						selectedProviderContext = alternateKeyContext;
+						// Hybrid mode falls back from the org's own key to a
+						// credits-billed one once its keys are exhausted.
+						if (selectedProviderContext.usedMode === "credits" && !wallet) {
+							await assertSpendLimit(c, organization, false);
+						}
+						continue;
+					}
+				}
+
 				failedProviders.add(selectedProviderContext.providerId);
 
 				const remainingProviders = (
@@ -5118,6 +5954,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					.map((score) => score.providerId)
 					.filter((providerId) => !failedProviders.has(providerId)).length;
 				if (
+					// A failed/ambiguous submission may already have been charged.
+					selectedProviderContext.providerId === "fal-ai" ||
 					!shouldRetryRequest({
 						requestedProvider,
 						noFallback,
@@ -5186,11 +6024,17 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				selectedProvider: selectedProviderContext.providerId,
 				routing: routingAttempts,
 				providerScores: enrichedRoutingMetadata.providerScores.map((score) => {
-					const failedAttempt = routingAttempts.find(
+					// A provider that succeeded on another key did not fail.
+					const failedAttempt = routingAttempts.some(
 						(attempt) =>
-							attempt.provider === score.providerId &&
-							attempt.succeeded === false,
-					);
+							attempt.provider === score.providerId && attempt.succeeded,
+					)
+						? undefined
+						: routingAttempts.find(
+								(attempt) =>
+									attempt.provider === score.providerId &&
+									attempt.succeeded === false,
+							);
 					return failedAttempt
 						? {
 								...score,
@@ -5215,8 +6059,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				? estimateVideoSpendUsd(
 						selectedProviderMapping,
 						videoSize.resolution,
-						videoDurationSeconds,
+						estimatedDurationSeconds,
 						inputImageCount,
+						getVideoInputDurationUpperBound(
+							selectedProviderMapping,
+							modelInfo,
+							referenceVideoInputs.length,
+						),
 					)
 				: 0;
 		const airsideRoutingSnapshot = await getAirsideRoutingSnapshot(
@@ -5224,6 +6073,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			normalizedModel,
 		);
 		const storedContentFilterEvaluation = contentFilterEvaluation;
+		const clientSafetyParams = getClientSafetyIdentifierParams(request);
 		const created = await db
 			.insert(tables.videoJob)
 			.values({
@@ -5277,7 +6127,15 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					llmgateway_requested_resolution: videoSize.resolution,
 					llmgateway_requested_duration_seconds: videoDurationSeconds,
 					llmgateway_input_image_count: inputImageCount,
+					llmgateway_reference_video_count: referenceVideoInputs.length,
 					llmgateway_reserved_spend_usd: reservedSpendUsd,
+					// Carried onto the job's log row (params) by the worker.
+					...(clientSafetyParams.safety_identifier !== undefined
+						? {
+								llmgateway_safety_identifier:
+									clientSafetyParams.safety_identifier,
+							}
+						: {}),
 					// Carried onto the job's log row by the worker at finalization.
 					...(storedContentFilterEvaluation
 						? {
@@ -5303,13 +6161,14 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		// counters' overall best-effort semantics.
 		await recordSpend(organization.id, reservedSpendUsd);
 
-		// A background evaluation that settled after the insert is merged into the
-		// job row, where the worker reads it at finalization.
-		if (pendingContentFilterEvaluation && !storedContentFilterEvaluation) {
+		// A background evaluation (or shadow verdicts behind an inline one) that
+		// settled after the insert is merged into the job row, where the worker
+		// reads it at finalization.
+		if (pendingContentFilterEvaluation) {
 			void trackPendingWork(
 				pendingContentFilterEvaluation
 					.then(async (evaluation) => {
-						if (!evaluation) {
+						if (!evaluation || evaluation === storedContentFilterEvaluation) {
 							return;
 						}
 						await db
@@ -5344,13 +6203,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 });
 
 videos.openapi(getVideo, async (c): Promise<any> => {
-	const { project, apiKey } = await requireRequestContext(c);
+	const context = await requireRequestContext(c);
 	const { video_id: videoId } = c.req.valid("param");
-	const job = await requireVideoJobForProject(
-		project.id,
-		videoId,
-		apiKey.endCustomerWalletId ?? null,
-	);
+	const job = await requireVideoJobForProject(context, videoId);
 	return c.json(await serializeVideoJob(job));
 });
 
@@ -5438,14 +6293,204 @@ videos.openapi(getVideoLogContent, async (c) => {
 });
 
 videos.openapi(getVideoContent, async (c) => {
-	const { project, apiKey } = await requireRequestContext(c);
+	const context = await requireRequestContext(c);
 	const { video_id: videoId } = c.req.valid("param");
-	const job = await requireVideoJobForProject(
-		project.id,
-		videoId,
-		apiKey.endCustomerWalletId ?? null,
+	const job = await requireVideoJobForProject(context, videoId);
+	return await streamVideoJobContent(job, c.req.raw.headers);
+});
+function getGoogleAiStudioVideoResolution(
+	videoSize: VideoSizeConfig,
+): "360p" | "720p" | "1080p" | "4k" {
+	switch (videoSize.resolution) {
+		case "360p":
+			return "360p";
+		case "1080p":
+			return "1080p";
+		case "4k":
+			return "4k";
+		default:
+			return "720p";
+	}
+}
+async function createGoogleAiStudioVideoJob(
+	providerContext: ProviderContext,
+	providerMapping: ProviderModelMapping,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	firstFrame: ProcessedVideoImageInput | null,
+	lastFrame: ProcessedVideoImageInput | null,
+	referenceImages: ProcessedVideoImageInput[],
+	referenceVideoUrls: string[],
+	sourceVideo: VideoSourceInput | null,
+): Promise<{
+	upstreamId: string;
+	upstreamRequest: Record<string, unknown>;
+	upstreamResponse: Record<string, unknown>;
+}> {
+	const upstreamModelName = providerMapping.externalId;
+	const imageParts = [firstFrame, lastFrame, ...referenceImages]
+		.filter((image): image is ProcessedVideoImageInput => image !== null)
+		.map((image) => ({
+			type: "image",
+			data: image.bytesBase64Encoded,
+			mime_type: image.mimeType,
+		}));
+	// Google fetches the HTTPS URLs itself; still refuse internal targets.
+	const videoUrls = [
+		...(sourceVideo ? [sourceVideo.url] : []),
+		...referenceVideoUrls,
+	];
+	for (const url of videoUrls) {
+		try {
+			await assertSafeUserContentUrl(url);
+		} catch (error) {
+			throw new HTTPException(400, {
+				message: `Invalid video URL: ${toError(error).message}`,
+			});
+		}
+	}
+	const videoParts = videoUrls.map((uri) => ({ type: "video", uri }));
+	// Frame tags tell the model the images are the opening/closing frames rather
+	// than subject references.
+	const frameTags = [
+		firstFrame && !prompt.includes("<FIRST_FRAME>") ? "<FIRST_FRAME>" : null,
+		lastFrame && !prompt.includes("<LAST_FRAME>") ? "<LAST_FRAME>" : null,
+	].filter((tag): tag is string => tag !== null);
+	const text =
+		frameTags.length > 0 ? `${frameTags.join(" ")} ${prompt}` : prompt;
+	const parts = [...imageParts, ...videoParts];
+	const resolution = getGoogleAiStudioVideoResolution(videoSize);
+	// Edit keeps the source's length and framing: Google rejects duration and
+	// aspect_ratio for it. Extend inherits the source's framing.
+	const responseFormat =
+		sourceVideo?.task === "edit"
+			? { type: "video", delivery: "uri", resolution }
+			: sourceVideo?.task === "extend"
+				? {
+						type: "video",
+						delivery: "uri",
+						resolution,
+						duration: `${durationSeconds}s`,
+					}
+				: {
+						type: "video",
+						delivery: "uri",
+						aspect_ratio: getVertexAspectRatio(videoSize),
+						resolution,
+						duration: `${durationSeconds}s`,
+					};
+	const upstreamRequest: Record<string, unknown> = {
+		model: upstreamModelName,
+		input: parts.length > 0 ? [...parts, { type: "text", text }] : text,
+		background: true,
+		response_format: responseFormat,
+		...(sourceVideo
+			? { generation_config: { video_config: { task: sourceVideo.task } } }
+			: {}),
+	};
+
+	const rawResponse = await fetchUpstreamJson(
+		joinUrl(providerContext.baseUrl, "/v1beta/interactions"),
+		{
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"x-goog-api-key": providerContext.token,
+				...getProviderHeaders("google-ai-studio", providerContext.token, {
+					requestId: providerContext.requestId,
+				}),
+			},
+			body: JSON.stringify(upstreamRequest),
+		},
+		providerContext,
 	);
 
+	const interactionId =
+		typeof rawResponse.id === "string" && rawResponse.id.length > 0
+			? rawResponse.id
+			: null;
+	if (!interactionId) {
+		throw new HTTPException(502, {
+			message:
+				"Google AI Studio video response did not include an interaction id",
+		});
+	}
+
+	return {
+		upstreamId: interactionId,
+		// Inline image bytes are not worth persisting on the job row.
+		upstreamRequest: {
+			...upstreamRequest,
+			input:
+				parts.length > 0
+					? [
+							...imageParts.map(({ type, mime_type }) => ({ type, mime_type })),
+							...videoParts,
+							{ type: "text", text },
+						]
+					: text,
+		},
+		upstreamResponse: addRequestedVideoMetadata(
+			{
+				...rawResponse,
+				id: interactionId,
+				model: upstreamModelName,
+				// An edit keeps the source's length, which Google caps.
+				duration:
+					sourceVideo?.task === "edit"
+						? GEMINI_OMNI_MAX_SOURCE_VIDEO_SECONDS
+						: durationSeconds,
+			},
+			videoSize,
+		),
+	};
+}
+function getGoogleAiStudioVideoFileNameFromJob(
+	job: VideoJobRecord,
+): string | null {
+	if (job.usedProvider !== "google-ai-studio") {
+		return null;
+	}
+	return getGoogleAiStudioVideoFileName([job.upstreamStatusResponse]);
+}
+interface VideoSourceInput {
+	url: string;
+	task: "edit" | "extend";
+}
+
+function getVideoSourceInput(
+	request: z.infer<typeof createVideoRequestSchema>,
+): VideoSourceInput | null {
+	if (!request.video) {
+		return null;
+	}
+	return {
+		url:
+			typeof request.video === "string"
+				? request.video
+				: request.video.video_url,
+		task: request.video_task ?? "edit",
+	};
+}
+function isGoogleAiStudioVideoProvider(providerId: string): boolean {
+	return providerId === "google-ai-studio";
+}
+function getVideoInputDurationUpperBound(
+	mapping: ProviderModelMapping,
+	modelInfo: ModelDefinition,
+	referenceVideoCount: number,
+): number {
+	return estimateVideoInputDurationSeconds(
+		mapping,
+		referenceVideoCount > 0,
+		modelInfo.maxVideoDurationSeconds,
+	);
+}
+async function streamVideoJobContent(
+	job: VideoJobRecord,
+	headers: Headers,
+): Promise<Response> {
 	if (job.status !== "completed") {
 		throw new HTTPException(409, {
 			message: `Video is not ready yet. Current status: ${job.status}`,
@@ -5455,10 +6500,7 @@ videos.openapi(getVideoContent, async (c) => {
 	if (!job.contentUrl && !job.storageUri) {
 		if (shouldProxyDirectUpstreamVideoContent(job)) {
 			const logId = job.logId;
-			const response = await streamDirectUpstreamVideoContent(
-				job,
-				c.req.raw.headers,
-			);
+			const response = await streamDirectUpstreamVideoContent(job, headers);
 			if (logId && response.ok) {
 				await markVideoDownloaded(logId);
 			}
@@ -5475,7 +6517,7 @@ videos.openapi(getVideoContent, async (c) => {
 		const bytes = Uint8Array.from(
 			Buffer.from(inlineVideo.bytesBase64Encoded, "base64"),
 		);
-		return inlineVideoResponse(bytes, inlineVideo.mimeType, c.req.raw.headers);
+		return inlineVideoResponse(bytes, inlineVideo.mimeType, headers);
 	}
 
 	const contentUrl = job.contentUrl ?? (await getExternalVideoContentUrl(job));
@@ -5485,11 +6527,7 @@ videos.openapi(getVideoContent, async (c) => {
 			const bytes = Uint8Array.from(
 				Buffer.from(inlineVideo.bytesBase64Encoded, "base64"),
 			);
-			return inlineVideoResponse(
-				bytes,
-				inlineVideo.mimeType,
-				c.req.raw.headers,
-			);
+			return inlineVideoResponse(bytes, inlineVideo.mimeType, headers);
 		}
 
 		throw new HTTPException(404, {
@@ -5500,11 +6538,11 @@ videos.openapi(getVideoContent, async (c) => {
 	const logId = job.logId;
 	const response = await streamVideoFromUrl(
 		contentUrl,
-		c.req.raw.headers,
+		headers,
 		job.contentType,
 	);
 	if (logId && response.ok) {
 		await markVideoDownloaded(logId);
 	}
 	return response;
-});
+}
