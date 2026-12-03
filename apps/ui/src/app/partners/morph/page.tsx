@@ -28,7 +28,6 @@ import { getModelFamilyIcon } from "@llmgateway/shared/components";
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
 
 import type { paths } from "@/lib/api/v1";
-import type { PartnerModelEntry } from "@/lib/partners";
 import type { Metadata } from "next";
 
 export const revalidate = 300;
@@ -40,7 +39,7 @@ const MORPH_WEBSITE = "https://www.morphllm.com";
 
 const title = "Morph on LLM Gateway — Inference Built for Agents";
 const description =
-	"Morph serves Kimi, GLM, DeepSeek, and Amazon Ergo on an inference stack tuned for coding agents. Route to it through LLM Gateway with one OpenAI-compatible API and one key.";
+	"Morph serves frontier open-weight models on an inference stack tuned for coding agents. Route to it through LLM Gateway with one OpenAI-compatible API and one key.";
 
 export const metadata: Metadata = {
 	title,
@@ -58,21 +57,6 @@ export const metadata: Metadata = {
 		description,
 	},
 };
-
-// The lineup Morph filed through Airside. Shown while its listings are
-// still in review; the live catalogue takes over once any of them is active.
-const MORPH_FILED_MODEL_IDS: readonly string[] = [
-	"kimi-k3.1-pro",
-	"kimi-k3",
-	"kimi-k3-fast",
-	"glm-5.3",
-	"glm-5.3-flash",
-	"glm-5.2",
-	"deepseek-v4.1-flash-1017",
-	"deepseek-v4.1-flash",
-	"deepseek-v4-flash-0731",
-	"ergo-1.0",
-];
 
 const airsideSteps = [
 	{
@@ -95,15 +79,17 @@ const airsideSteps = [
 	},
 ];
 
-const requestExample = `curl https://api.llmgateway.io/v1/chat/completions \\
+function buildRequestExample(modelId: string) {
+	return `curl https://api.llmgateway.io/v1/chat/completions \\
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "model": "morph/kimi-k3.1-pro",
+    "model": "${MORPH_ID}/${modelId}",
     "messages": [
       { "role": "user", "content": "Refactor this module." }
     ]
   }'`;
+}
 
 type PublicModelStats =
 	paths["/public/models/stats"]["get"]["responses"][200]["content"]["application/json"];
@@ -119,31 +105,15 @@ export default async function MorphPartnerPage() {
 	const morph = apiProviders.find((p) => p.id === MORPH_ID);
 	const liveModels = getPartnerModels(apiModels, [MORPH_ID]);
 	const isLive = liveModels.length > 0;
-	const filedModels: PartnerModelEntry[] = MORPH_FILED_MODEL_IDS.flatMap(
-		(id) => {
-			const model = apiModels.find((m) => m.id === id);
-			return model
-				? [
-						{
-							id: model.id,
-							name: model.name ?? model.id,
-							family: model.family,
-							providerId: MORPH_ID,
-							contextSize: null,
-							inputPerM: null,
-							outputPerM: null,
-							releasedAt: model.releasedAt ? Date.parse(model.releasedAt) : 0,
-						},
-					]
-				: [];
-		},
-	);
 	const tokensByModelId = new Map<string, number>(
 		(stats?.models ?? []).map((m) => [m.modelId, m.totalTokens]),
 	);
-	const boardModels = isLive
-		? rankPartnerModels(liveModels, tokensByModelId)
-		: filedModels;
+	const boardModels = rankPartnerModels(liveModels, tokensByModelId);
+	// The example names a model Morph serves right now, so a pinned request
+	// with X-No-Fallback always has a route.
+	const requestExample = buildRequestExample(
+		boardModels[0]?.id ?? "<model-id>",
+	);
 	const trustChips = getPolicyChips(morph);
 	const website = morph?.airsideProfile?.website ?? MORPH_WEBSITE;
 	const statusPageUrl = morph?.airsideProfile?.statusPageUrl ?? null;
@@ -264,11 +234,10 @@ export default async function MorphPartnerPage() {
 									</div>
 
 									<p className="max-w-xl text-sm leading-relaxed text-white/70 md:text-base">
-										Morph hosts frontier open-weight models, among them Kimi
-										K3.1, GLM-5.3, DeepSeek V4.1 Flash, and Amazon Ergo, on
-										serving kernels tuned for the long, tool-heavy loops that
-										coding agents run. On LLM Gateway it is one more provider
-										behind the same OpenAI-compatible endpoint: pin it with the{" "}
+										Morph hosts frontier open-weight models on serving kernels
+										tuned for the long, tool-heavy loops that coding agents run.
+										On LLM Gateway it is one more provider behind the same
+										OpenAI-compatible endpoint: pin it with the{" "}
 										<code className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[0.85em] text-white">
 											morph/
 										</code>{" "}
@@ -345,74 +314,80 @@ export default async function MorphPartnerPage() {
 					<div className="container mx-auto px-4 py-14 md:py-20">
 						<div className="mx-auto mb-8 max-w-3xl space-y-3 text-center">
 							<h2 className="font-display text-2xl font-bold tracking-tight md:text-3xl">
-								{isLive ? "Morph models on the board" : "The Morph lineup"}
+								{isLive ? "Morph models on the board" : "Boarding soon"}
 							</h2>
 							<p className="text-sm text-muted-foreground md:text-base">
 								{isLive
 									? "Live on LLM Gateway now, with the rates Morph filed through Airside."
-									: "Filed through Airside and in final review. Each model goes live the moment it is cleared."}
+									: "Morph's listings are filed through Airside and in final review. Each model appears here the moment it is cleared."}
 							</p>
 						</div>
 
-						<div className="mx-auto max-w-5xl overflow-hidden rounded-2xl border border-border/60 bg-card">
-							<div className="hidden grid-cols-[minmax(0,1.4fr)_minmax(0,1.3fr)_6rem_9rem_7rem] gap-4 border-b border-border/60 bg-muted/40 px-5 py-2.5 font-mono text-[11px] uppercase tracking-widest text-muted-foreground md:grid">
-								<span>Model</span>
-								<span>Request as</span>
-								<span>Context</span>
-								<span>Per 1M tokens</span>
-								<span className="text-right">Status</span>
-							</div>
-							<ul className="divide-y divide-border/60">
-								{boardModels.map((model) => {
-									const FamilyIcon = getModelFamilyIcon(model.family);
+						{isLive ? (
+							<div className="mx-auto max-w-5xl overflow-hidden rounded-2xl border border-border/60 bg-card">
+								<div className="hidden grid-cols-[minmax(0,1.4fr)_minmax(0,1.3fr)_6rem_9rem_7rem] gap-4 border-b border-border/60 bg-muted/40 px-5 py-2.5 font-mono text-[11px] uppercase tracking-widest text-muted-foreground md:grid">
+									<span>Model</span>
+									<span>Request as</span>
+									<span>Context</span>
+									<span>Per 1M tokens</span>
+									<span className="text-right">Status</span>
+								</div>
+								<ul className="divide-y divide-border/60">
+									{boardModels.map((model) => {
+										const FamilyIcon = getModelFamilyIcon(model.family);
 
-									return (
-										<li key={model.id}>
-											<Link
-												href={`/models/${encodeURIComponent(model.id)}`}
-												className="group grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-5 py-4 transition-colors hover:bg-muted/40 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1.3fr)_6rem_9rem_7rem]"
-											>
-												<span className="flex min-w-0 items-center gap-3">
-													<span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border/60 bg-muted/40">
-														<FamilyIcon className="max-h-5 max-w-5 object-contain" />
+										return (
+											<li key={model.id}>
+												<Link
+													href={`/models/${encodeURIComponent(model.id)}`}
+													className="group grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-5 py-4 transition-colors hover:bg-muted/40 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1.3fr)_6rem_9rem_7rem]"
+												>
+													<span className="flex min-w-0 items-center gap-3">
+														<span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border/60 bg-muted/40">
+															<FamilyIcon className="max-h-5 max-w-5 object-contain" />
+														</span>
+														<span className="truncate font-display text-sm font-semibold">
+															{model.name}
+														</span>
 													</span>
-													<span className="truncate font-display text-sm font-semibold">
-														{model.name}
+													<span className="order-3 col-span-2 truncate font-mono text-xs text-muted-foreground md:order-none md:col-span-1">
+														{MORPH_ID}/{model.id}
 													</span>
-												</span>
-												<span className="order-3 col-span-2 truncate font-mono text-xs text-muted-foreground md:order-none md:col-span-1">
-													{MORPH_ID}/{model.id}
-												</span>
-												<span className="hidden text-xs tabular-nums text-muted-foreground md:block">
-													{model.contextSize
-														? formatCompactNumber(model.contextSize)
-														: "—"}
-												</span>
-												<span className="hidden text-xs tabular-nums text-muted-foreground md:block">
-													{model.inputPerM && model.outputPerM
-														? `${model.inputPerM} in · ${model.outputPerM} out`
-														: "—"}
-												</span>
-												<span className="flex items-center justify-end gap-2 text-xs font-medium">
-													{isLive ? (
+													<span className="hidden text-xs tabular-nums text-muted-foreground md:block">
+														{model.contextSize
+															? formatCompactNumber(model.contextSize)
+															: "—"}
+													</span>
+													<span className="hidden text-xs tabular-nums text-muted-foreground md:block">
+														{model.inputPerM && model.outputPerM
+															? `${model.inputPerM} in · ${model.outputPerM} out`
+															: "—"}
+													</span>
+													<span className="flex items-center justify-end gap-2 text-xs font-medium">
 														<span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400">
 															<span className="size-1.5 rounded-full bg-emerald-500" />
 															Live
 														</span>
-													) : (
-														<span className="inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-400">
-															<span className="size-1.5 rounded-full bg-amber-500" />
-															Boarding
-														</span>
-													)}
-													<ArrowRight className="h-3.5 w-3.5 text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
-												</span>
-											</Link>
-										</li>
-									);
-								})}
-							</ul>
-						</div>
+														<ArrowRight className="h-3.5 w-3.5 text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+													</span>
+												</Link>
+											</li>
+										);
+									})}
+								</ul>
+							</div>
+						) : (
+							<div className="mx-auto flex max-w-2xl flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-muted/30 px-6 py-10 text-center">
+								<span className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-widest text-amber-600 dark:text-amber-400">
+									<span className="size-1.5 rounded-full bg-amber-500" />
+									Boarding
+								</span>
+								<p className="max-w-md text-sm text-muted-foreground">
+									No Morph model has been cleared yet. The provider page lists
+									each one, with its price, as soon as it goes live.
+								</p>
+							</div>
+						)}
 
 						<div className="mt-8 text-center">
 							<Link

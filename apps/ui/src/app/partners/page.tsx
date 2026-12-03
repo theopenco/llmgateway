@@ -521,9 +521,9 @@ export default async function PartnersPage() {
 									</span>
 								</div>
 								<p className="max-w-xl text-sm leading-relaxed text-white/70 md:text-base">
-									Inference built for coding agents: Kimi, GLM, DeepSeek, and
-									Amazon Ergo on a stack tuned for long agent runs, routed
-									through the gateway as one OpenAI-compatible provider.
+									Inference built for coding agents: frontier open-weight models
+									on a stack tuned for long agent runs, routed through the
+									gateway as one OpenAI-compatible provider.
 								</p>
 							</div>
 							<span className="relative inline-flex shrink-0 items-center gap-1.5 text-sm font-medium text-[#00eb81] transition-transform group-hover:translate-x-0.5">

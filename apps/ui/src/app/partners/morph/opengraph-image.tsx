@@ -9,6 +9,6 @@ export default function Image() {
 		eyebrow: "Partners / Morph",
 		title: "Morph Is Now on LLM Gateway",
 		subtitle:
-			"Kimi, GLM, DeepSeek, and Amazon Ergo on an inference stack built for coding agents, behind one OpenAI-compatible API.",
+			"Frontier open-weight models on an inference stack built for coding agents, behind one OpenAI-compatible API.",
 	});
 }
