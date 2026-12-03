@@ -395,7 +395,9 @@ export async function enqueueModelVerification(
 			modelProviderMappingId: input.modelProviderMappingId ?? null,
 			requestedBy: input.requestedBy,
 			target,
-			checks: createQueuedModelVerificationChecks(input.target),
+			checks: createQueuedModelVerificationChecks(input.target, {
+				postQuantumTls: providerCompanyId !== null,
+			}),
 			credentialSource: credential.credentialSource,
 			credentialCiphertext: null,
 		})

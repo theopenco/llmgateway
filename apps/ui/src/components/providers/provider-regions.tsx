@@ -20,8 +20,9 @@ export function ProviderRegions({ providerId }: { providerId: string }) {
 				</h2>
 				<p className="mb-6 max-w-3xl text-muted-foreground">
 					Where {definition.name} runs inference for each selectable region.
-					This is independent of where the company is headquartered. Pin a
-					region with{" "}
+					Global means {definition.name} may run the request in any of its
+					regions. This is independent of where the company is headquartered.
+					Pin a region with{" "}
 					<code className="rounded bg-muted px-1 py-0.5 text-sm">
 						{providerId}/model:region
 					</code>
@@ -46,6 +47,7 @@ export function ProviderRegions({ providerId }: { providerId: string }) {
 									providerId,
 									region: region.id,
 								})}
+								showGlobal
 							/>
 						</li>
 					))}

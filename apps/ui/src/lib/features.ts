@@ -140,7 +140,7 @@ const euDataResidencyFeature: FeatureDefinition = {
 		{
 			title: "No content retention",
 			description:
-				"Prompts and responses are never stored on the EU endpoint, whatever the organization's retention setting.",
+				"Prompts and responses are never written to request logs on the EU endpoint, whatever the organization's retention setting.",
 		},
 		{
 			title: "Honest data flow",

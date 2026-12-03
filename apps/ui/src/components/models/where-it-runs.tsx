@@ -29,8 +29,10 @@ interface ProviderLocations {
 
 /**
  * Inference locations per provider, for the routable mappings passed in.
- * Region-less and "global" deployments carry no location, so they are left
- * out instead of guessed; a model with none renders nothing.
+ * Every declared region is listed, "global" ones with an explicit Global tag,
+ * so the list matches the region count in the providers table. Region-less
+ * deployments carry no location and are left out instead of guessed; a model
+ * with none renders nothing.
  */
 export function WhereItRuns({
 	modelId,
@@ -44,7 +46,7 @@ export function WhereItRuns({
 	const byProvider = new Map<string, ProviderLocations>();
 	for (const mapping of mappings) {
 		const location = mappingInferenceLocation(mapping);
-		if (!mapping.region || location === "global") {
+		if (!mapping.region) {
 			continue;
 		}
 		let entry = byProvider.get(mapping.providerId);
@@ -77,7 +79,8 @@ export function WhereItRuns({
 			</h2>
 			<p className="mb-4 mt-1 max-w-3xl text-sm text-muted-foreground">
 				Inference regions per provider, from each provider&apos;s region
-				configuration. Deployments without a declared region are not listed. To
+				configuration. Global means the provider may run the request in any of
+				its regions; deployments without a declared region are not listed. To
 				keep a request in one region, call{" "}
 				<code className="rounded bg-muted px-1 py-0.5 text-xs">
 					provider/{modelId}:region
@@ -114,7 +117,10 @@ export function WhereItRuns({
 									className="inline-flex items-center gap-1.5 rounded-md border bg-card px-2 py-1 text-xs"
 								>
 									{deployment.label}
-									<InferenceLocationBadge location={deployment.location} />
+									<InferenceLocationBadge
+										location={deployment.location}
+										showGlobal
+									/>
 								</span>
 							))}
 						</dd>
