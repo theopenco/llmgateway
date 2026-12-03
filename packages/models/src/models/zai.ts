@@ -1393,6 +1393,7 @@ export const zaiModels = [
 			{
 				providerId: "novita",
 				externalId: "zai-org/glm-4.5v",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.6e-6",
 				cachedInputPrice: "0.11e-6",
 				outputPrice: "1.8e-6",
@@ -1597,6 +1598,7 @@ export const zaiModels = [
 				providerId: "together-ai",
 				test: "skip", // skip tests due to reasoning issues
 				externalId: "zai-org/GLM-4.7",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.45e-6",
 				outputPrice: "2.0e-6",
 				requestPrice: "0",
@@ -1855,6 +1857,7 @@ export const zaiModels = [
 			{
 				providerId: "novita",
 				externalId: "zai-org/glm-4.6v",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.055e-6",
 				outputPrice: "0.9e-6",

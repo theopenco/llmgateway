@@ -165,6 +165,7 @@ export const tencentModels = [
 			{
 				providerId: "novita",
 				externalId: "tencent/hy4-preview",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.834e-6",
 				cachedInputPrice: "0.042e-6",
 				outputPrice: "2.501e-6",

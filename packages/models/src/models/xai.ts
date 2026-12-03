@@ -1434,6 +1434,7 @@ export const xaiModels = [
 				providerId: "xai",
 				contentFilterPrice: 0.05,
 				externalId: "grok-build-0.1",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "1.0e-6",
 				outputPrice: "2.0e-6",
 				pricingTiers: [

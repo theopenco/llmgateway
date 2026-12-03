@@ -1606,6 +1606,7 @@ export const alibabaModels = [
 			{
 				providerId: "novita",
 				externalId: "qwen/qwen3.7-max",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "1.25e-6",
 				cachedInputPrice: "0.25e-6",
 				outputPrice: "3.75e-6",
@@ -2965,6 +2966,7 @@ export const alibabaModels = [
 			{
 				providerId: "novita",
 				externalId: "qwen/qwen3.5-397b-a17b",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.6e-6",
 				outputPrice: "3.6e-6",
 				requestPrice: "0",
@@ -4670,6 +4672,7 @@ export const alibabaModels = [
 			{
 				providerId: "novita",
 				externalId: "qwen/qwen3.5-122b-a10b",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.4e-6",
 				outputPrice: "3.2e-6",
 				requestPrice: "0",
@@ -4961,6 +4964,7 @@ export const alibabaModels = [
 			{
 				providerId: "novita",
 				externalId: "qwen/qwen3.6-35b-a3b",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.248e-6",
 				outputPrice: "1.485e-6",
 				requestPrice: "0",

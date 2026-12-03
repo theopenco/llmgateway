@@ -52,7 +52,7 @@ export const nvidiaModels = [
 				maxOutput: undefined,
 				quantization: "fp4",
 				streaming: true,
-				vision: true,
+				vision: false,
 				tools: true,
 				jsonOutput: true,
 				healStreamingJsonOutput: true,

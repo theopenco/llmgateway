@@ -623,6 +623,7 @@ export const moonshotModels = [
 			{
 				providerId: "novita",
 				externalId: "moonshotai/kimi-k2.7-code",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.95e-6",
 				cachedInputPrice: "0.19e-6",
 				outputPrice: "4.0e-6",
