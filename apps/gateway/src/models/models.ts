@@ -1191,8 +1191,15 @@ function getSupportedParametersFromModel(model: ModelDefinition): string[] {
 				"tool_choice",
 			];
 
+	// The Responses API has no stop/seed, so mappings routed there drop them.
+	const routesToResponsesApi = model.providers.some(
+		(p) => p?.supportsResponsesApi === true,
+	);
+
 	// If no provider has explicit supported parameters, return defaults
-	const params = [...defaultCommonParams];
+	const params = defaultCommonParams.filter(
+		(param) => !routesToResponsesApi || (param !== "stop" && param !== "seed"),
+	);
 	if (model.providers.some((p) => p?.reasoning)) {
 		params.push("reasoning");
 	}
