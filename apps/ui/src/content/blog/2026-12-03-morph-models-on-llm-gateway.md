@@ -27,7 +27,7 @@ A coding agent spends most of its day waiting on a model. It reads files, calls 
 
 ## Who Morph is
 
-Morph describes its product as inference built for agents: frontier open-weight models served on kernels tuned for long, tool-heavy agent loops. By its own published figures, Morph serves more than a trillion tokens a day and runs behind more than 400 production agents.
+Morph describes its product as inference built for agents: frontier open-weight models served on kernels tuned for long, tool-heavy agent loops. We are not repeating speed claims here. The gateway measures uptime, time to first token, and throughput on the traffic it routes, and publishes them for every provider.
 
 Its Airside profile declares no training on API data, SOC 2 Type II, ISO 27001, and GDPR compliance. You can read the full data policy, alongside live uptime and latency, on the [Morph provider page](/providers/morph).
 

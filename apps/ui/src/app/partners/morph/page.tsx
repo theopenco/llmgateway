@@ -74,13 +74,6 @@ const MORPH_FILED_MODEL_IDS: readonly string[] = [
 	"ergo-1.0",
 ];
 
-// Published by Morph on morphllm.com.
-const morphFigures = [
-	{ value: "1T+", label: "tokens served per day" },
-	{ value: "400+", label: "agents in production" },
-	{ value: "100 tok/s", label: "Kimi K3.1 on Morph" },
-];
-
 const airsideSteps = [
 	{
 		icon: BadgeCheck,
@@ -340,25 +333,6 @@ export default async function MorphPartnerPage() {
 										to require Morph for the request.
 									</p>
 								</div>
-							</div>
-
-							<div className="relative border-t border-white/10">
-								<dl className="grid divide-y divide-white/10 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
-									{morphFigures.map((figure) => (
-										<div key={figure.label} className="px-8 py-6 md:px-12">
-											<dt className="sr-only">{figure.label}</dt>
-											<dd className="font-display text-3xl font-bold tabular-nums tracking-tight text-white">
-												{figure.value}
-											</dd>
-											<p aria-hidden className="mt-1 text-sm text-white/55">
-												{figure.label}
-											</p>
-										</div>
-									))}
-								</dl>
-								<p className="border-t border-white/10 px-8 py-3 text-xs text-white/40 md:px-12">
-									Figures published by Morph on morphllm.com.
-								</p>
 							</div>
 						</div>
 					</div>
