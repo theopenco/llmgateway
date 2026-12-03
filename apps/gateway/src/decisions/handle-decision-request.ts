@@ -53,7 +53,10 @@ import {
 	assertTestWalletModelAllowed,
 } from "@/lib/end-user-session.js";
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
-import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
+import {
+	assertEuResidentCandidate,
+	isEuResidentCandidate,
+} from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -257,14 +260,26 @@ export async function resolveDecisionMapping(
 				airside: true,
 			};
 		});
-	return pickDecisionMatch(
-		[
-			...staticDecisionCandidates(modelKey, airsideOwnedPairs),
-			...airsideCandidates,
-		],
-		requestedProvider,
-		supportsProvider,
+	const candidates = [
+		...staticDecisionCandidates(modelKey, airsideOwnedPairs),
+		...airsideCandidates,
+	];
+	// EU mode: an EU-resident deployment wins over an earlier non-EU one. With
+	// none, the caller's residency assertion rejects the match.
+	const euResident = candidates.filter((candidate) =>
+		isEuResidentCandidate(candidate.mapping),
 	);
+	if (euResident.length < candidates.length) {
+		const euPick = pickDecisionMatch(
+			euResident,
+			requestedProvider,
+			supportsProvider,
+		);
+		if (euPick.match) {
+			return euPick;
+		}
+	}
+	return pickDecisionMatch(candidates, requestedProvider, supportsProvider);
 }
 
 /** Flat token estimate per input image: one high-detail 512px tile. */
