@@ -12,7 +12,6 @@ import {
 	Terminal,
 	Zap,
 } from "lucide-react";
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { notFound, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -31,16 +30,6 @@ import { useApi, useFetchClient } from "@/lib/fetch-client";
 
 import { Time, buildAgentLogsCsv } from "@llmgateway/shared";
 import { formatNumber } from "@llmgateway/shared/number-format";
-
-// The model usage chart pulls in recharts and renders below the fold, so
-// keep it out of the agent detail page's initial bundle.
-const AgentModelUsageChart = dynamic(
-	() =>
-		import("@/app/dashboard/components/AgentModelUsageChart").then(
-			(mod) => mod.AgentModelUsageChart,
-		),
-	{ ssr: false, loading: () => <div className="h-[280px]" /> },
-);
 
 type ModelSortColumn =
 	| "id"
@@ -274,8 +263,10 @@ function ModelUsageBreakdown({ models }: { models: ModelUsage[] }) {
 }
 
 function RequestRow({ log }: { log: ApiLog }) {
+	// content-visibility skips layout/paint for off-screen rows; the list grows
+	// unbounded as infinite scroll appends pages.
 	return (
-		<div className="flex items-center justify-between gap-4 px-4 py-3 text-sm">
+		<div className="flex items-center justify-between gap-4 px-4 py-3 text-sm [contain-intrinsic-size:auto_32px] [content-visibility:auto]">
 			<div className="min-w-0 flex-1">
 				<p className="truncate font-mono text-xs text-muted-foreground">
 					{log.usedModel ?? log.requestedModel ?? "—"}
@@ -342,6 +333,7 @@ function AgentDetailBody({
 		const to = new Date();
 		const windowMs = AGENT_TIME_RANGE_HOURS[timeRange] * 60 * 60 * 1000;
 		const from = new Date(to.getTime() - windowMs);
+		from.setUTCMinutes(0, 0, 0);
 		return { from: from.toISOString(), to: to.toISOString() };
 	}, [timeRange]);
 
@@ -419,15 +411,18 @@ function AgentDetailBody({
 		},
 	);
 
-	const logs = useMemo(
-		() =>
-			(data?.pages.flatMap((page) => page?.logs ?? []) ?? []).filter(
-				(log) => !log.retriedByLogId,
-			),
+	const attempts = useMemo(
+		() => data?.pages.flatMap((page) => page?.logs ?? []) ?? [],
 		[data],
 	);
-
-	const modelBreakdown = useMemo(() => computeModelBreakdown(logs), [logs]);
+	const logs = useMemo(
+		() => attempts.filter((log) => !log.retriedByLogId),
+		[attempts],
+	);
+	const modelBreakdown = useMemo(
+		() => computeModelBreakdown(attempts),
+		[attempts],
+	);
 
 	const sentinelRef = useRef<HTMLDivElement | null>(null);
 
@@ -528,6 +523,9 @@ function AgentDetailBody({
 				</div>
 				<div className="flex flex-wrap items-center gap-2">
 					<TimeRangePicker value={timeRange} onChange={updateTimeRange} />
+					<span className="text-xs text-muted-foreground">
+						Hourly totals, including the first and current hours
+					</span>
 					<button
 						type="button"
 						onClick={handleExportCsv}
@@ -573,7 +571,6 @@ function AgentDetailBody({
 				</div>
 			) : (
 				<>
-					<AgentModelUsageChart projectId={projectId} />
 					<ModelUsageBreakdown models={modelBreakdown} />
 					<div className="overflow-hidden rounded-xl border">
 						<div className="border-b bg-muted/30 px-4 py-2.5 text-xs font-medium uppercase tracking-wider text-muted-foreground">

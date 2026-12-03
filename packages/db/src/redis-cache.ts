@@ -56,7 +56,15 @@ export class RedisCache extends Cache {
 	): Promise<any[] | undefined> {
 		try {
 			const cacheKey = this.keyPrefix + key;
-			const cached = await this.redisClient.get(cacheKey);
+			const checkTables = isAutoInvalidate === true && tables.length > 0;
+			// One round trip for the entry and its tables' last-modified stamps:
+			// this runs for every cached query on the gateway hot path.
+			const [cached, ...timestamps] = checkTables
+				? await this.redisClient.mget(
+						cacheKey,
+						...tables.map((table) => this.tablePrefix + table),
+					)
+				: [await this.redisClient.get(cacheKey)];
 
 			if (!cached) {
 				return undefined;
@@ -65,12 +73,9 @@ export class RedisCache extends Cache {
 			const parsed = JSON.parse(cached);
 
 			// If auto-invalidate is enabled, check if any associated tables have been modified
-			if (isAutoInvalidate && tables.length > 0) {
-				const lastModified = await this.getLastModified(tables);
-				if (parsed.timestamp < lastModified) {
-					await this.redisClient.del(cacheKey);
-					return undefined;
-				}
+			if (checkTables && parsed.timestamp < maxTimestamp(timestamps)) {
+				await this.redisClient.del(cacheKey);
+				return undefined;
 			}
 
 			logger.trace(`Cache hit for key: ${key}`, { tables });
@@ -209,28 +214,6 @@ export class RedisCache extends Cache {
 		return Array.isArray(tags) ? tags : [tags];
 	}
 
-	private async getLastModified(tables: string[]): Promise<number> {
-		try {
-			const keys = tables.map((table) => this.tablePrefix + table);
-			const timestamps = await this.redisClient.mget(...keys);
-
-			let maxTimestamp = 0;
-			for (const timestamp of timestamps) {
-				if (timestamp) {
-					maxTimestamp = Math.max(maxTimestamp, parseInt(timestamp, 10));
-				}
-			}
-
-			return maxTimestamp;
-		} catch (error) {
-			logger.error(
-				"Error getting last modified timestamps",
-				error instanceof Error ? error : new Error(String(error)),
-			);
-			return Date.now(); // Return current time to force cache miss
-		}
-	}
-
 	private async updateLastModified(tables: string[]): Promise<void> {
 		try {
 			const timestamp = Date.now().toString();
@@ -337,4 +320,14 @@ export class RedisCache extends Cache {
 			);
 		}
 	}
+}
+
+function maxTimestamp(timestamps: (string | null)[]): number {
+	let max = 0;
+	for (const timestamp of timestamps) {
+		if (timestamp) {
+			max = Math.max(max, parseInt(timestamp, 10));
+		}
+	}
+	return max;
 }

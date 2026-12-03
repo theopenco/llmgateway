@@ -73,6 +73,22 @@ function session(calls: string[]): BenchmarkAgentSession {
 }
 
 describe("executeAgentRequest", () => {
+	it("does not report partial usage as a complete total", async () => {
+		const last = textChunk("DONE");
+		delete last.usage;
+		const responses = [sse([toolCallChunk("ping", "{}")]), sse([last])];
+		const outcome = await executeAgentRequest({
+			client: { url: "https://example.com/v1/chat/completions" },
+			request: { messages: [{ role: "user", content: "go" }] },
+			model: "m",
+			timeoutMs: 1000,
+			fetch: (async () => responses.shift()) as typeof fetch,
+			agent: { maxTurns: 5, createSession: () => session([]) },
+			context,
+		});
+		expect(outcome.response.usage.promptTokens).toBeNull();
+		expect(outcome.response.usage.completionTokens).toBeNull();
+	});
 	it("feeds tool results back and stops when the model answers", async () => {
 		const calls: string[] = [];
 		const responses = [
@@ -108,6 +124,25 @@ describe("executeAgentRequest", () => {
 			"tool",
 		]);
 		expect(second.messages[2].content).toBe("pong");
+	});
+
+	it("keeps generation timing when a turn only calls tools", async () => {
+		const responses = [
+			sse([toolCallChunk("ping", "{}")]),
+			sse([textChunk("DO"), textChunk("NE")]),
+		];
+		const outcome = await executeAgentRequest({
+			client: { url: "https://example.com/v1/chat/completions" },
+			request: { messages: [{ role: "user", content: "go" }] },
+			model: "m",
+			timeoutMs: 1000,
+			fetch: (async () => responses.shift()) as unknown as typeof fetch,
+			agent: { maxTurns: 5, createSession: () => session([]) },
+			context,
+		});
+
+		expect(outcome.response.agent?.turns[0].timing.generationMs).toBeNull();
+		expect(outcome.response.timing.generationMs).not.toBeNull();
 	});
 
 	it("sums usage across turns", async () => {
@@ -164,5 +199,52 @@ describe("executeAgentRequest", () => {
 		expect(outcome.response.agent?.invalidToolCallCount).toBe(1);
 		expect(outcome.response.agent?.stopReason).toBe("error");
 		expect(outcome.evaluation).toBeNull();
+	});
+});
+
+it("replays assistant opaque reasoning and provider metadata on the next tool turn", async () => {
+	const replay = {
+		reasoning_details: [
+			{
+				type: "reasoning.encrypted",
+				format: "openai-responses-v1",
+				data: "opaque-fixture",
+			},
+		],
+		anthropic_native_blocks: [
+			{ type: "opaque_fixture", data: "native-fixture" },
+		],
+		provider_extra: { vendor: { opaque: "provider-fixture" } },
+		extra_content: { vendor: { opaque: "extra-fixture" } },
+		phase: "commentary",
+	};
+	const bodies: Array<{ messages: unknown[] }> = [];
+	const responses = [
+		sse([
+			{ choices: [{ delta: { ...replay, reasoning: "thinking fixture" } }] },
+			toolCallChunk("ping", "{}"),
+		]),
+		sse([textChunk("DONE")]),
+	];
+	await executeAgentRequest({
+		client: { url: "https://gateway.example" },
+		request: { messages: [{ role: "user", content: "start" }] },
+		model: "fixture",
+		timeoutMs: 1000,
+		fetch: async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as { messages: unknown[] });
+			const response = responses.shift();
+			if (!response) {
+				throw new Error("Unexpected turn");
+			}
+			return response;
+		},
+		agent: { maxTurns: 2, createSession: () => session([]) },
+		context,
+	});
+	expect(bodies[1].messages[1]).toMatchObject({
+		role: "assistant",
+		reasoning: "thinking fixture",
+		...replay,
 	});
 });

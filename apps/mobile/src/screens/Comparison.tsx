@@ -19,7 +19,7 @@ import {
 } from "@/api/comparison";
 import { continueComparison } from "@/api/comparison-tools";
 import { saveReply } from "@/api/reply";
-import { pendingTool } from "@/api/tool-parts";
+import { pendingTool, ToolClaimRejectedError } from "@/api/tool-parts";
 import { ChatSettings } from "@/components/ChatSettings";
 import { Markdown } from "@/components/Markdown";
 import { MessageBubble } from "@/components/MessageBubble";
@@ -135,7 +135,15 @@ export function Comparison({
 			const responses: Record<string, Reply> = {};
 			const persisted = new Set<string>();
 			const failures: Record<string, string> = {};
-			setErrors({});
+			setErrors((value) =>
+				retry
+					? Object.fromEntries(
+							Object.entries(value).filter(
+								([key]) => !targets.some((target) => target.id === key),
+							),
+						)
+					: {},
+			);
 			setDrafts({});
 			const results = await Promise.allSettled(
 				targets.map(async (target) => {
@@ -166,7 +174,7 @@ export function Comparison({
 							: "This model could not respond.";
 				}
 			});
-			setErrors(failures);
+			setErrors((value) => (retry ? { ...value, ...failures } : failures));
 			const pendingSaves = Object.keys(responses).filter(
 				(key) => !persisted.has(key),
 			);
@@ -213,6 +221,17 @@ export function Comparison({
 						setDrafts((current) => ({ ...current, [rootId]: reply }));
 					},
 				});
+			} catch (error) {
+				if (error instanceof ToolClaimRejectedError && answer?.messageId) {
+					setToolMessages((current) =>
+						Object.fromEntries(
+							Object.entries(current).filter(
+								([key]) => key !== answer.messageId,
+							),
+						),
+					);
+				}
+				throw error;
 			} finally {
 				if (pendingReply) {
 					setUnsaved((current) => [...new Set([...current, rootId])]);

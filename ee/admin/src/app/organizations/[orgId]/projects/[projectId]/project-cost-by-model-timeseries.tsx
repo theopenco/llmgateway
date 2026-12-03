@@ -1,10 +1,20 @@
 "use client";
 
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { keepPreviousData } from "@tanstack/react-query";
+import { useSearchParams } from "next/navigation";
 import { useCallback } from "react";
 
 import { CostByModelTimeseriesChart } from "@/components/cost-by-model-timeseries-chart";
+import { useUsageMode } from "@/components/usage-mode-selector";
+import { useApi } from "@/lib/fetch-client";
 import { useHistoryClient } from "@/lib/history-client";
+import { parseTokenWindow, TOKEN_WINDOW_DAYS } from "@/lib/token-window";
+import { parseUsageBreakdown } from "@/lib/usage-breakdown";
+
+import {
+	OrganizationUsageTimeseries,
+	useUsageTimeseriesControls,
+} from "@llmgateway/shared/usage-timeseries";
 
 import type {
 	CostTimeseriesBucket,
@@ -14,26 +24,12 @@ import type {
 	TokenWindow,
 } from "@/lib/types";
 
-const validWindows = new Set<TokenWindow>([
-	"1h",
-	"4h",
-	"12h",
-	"1d",
-	"7d",
-	"30d",
-	"90d",
-	"365d",
-]);
-
-function parseWindow(value: string | null): TokenWindow {
-	if (value && validWindows.has(value as TokenWindow)) {
-		return value as TokenWindow;
-	}
-	return "1d";
-}
-
-function parseGroupBy(value: string | null): ProjectCostTimeseriesGroupBy {
-	return value === "source" ? "source" : "model";
+interface ProjectTimeseriesProps {
+	orgId: string;
+	projectId: string;
+	window: TokenWindow;
+	groupBy: ProjectCostTimeseriesGroupBy;
+	modelView: ModelView;
 }
 
 export function ProjectCostByModelTimeseries({
@@ -43,12 +39,68 @@ export function ProjectCostByModelTimeseries({
 	orgId: string;
 	projectId: string;
 }) {
-	const searchParams = useSearchParams();
-	const router = useRouter();
-	const pathname = usePathname();
+	const params = useSearchParams();
+	const window = parseTokenWindow(params.get("window"));
+	const { groupBy, modelView } = parseUsageBreakdown(params, "project");
+	const props = { orgId, projectId, window, groupBy, modelView };
+	return groupBy === "source" ? (
+		<ProjectSourceTimeseries {...props} />
+	) : (
+		<ProjectUsageTimeseries key={modelView} {...props} />
+	);
+}
 
-	const window = parseWindow(searchParams.get("window"));
-	const groupBy = parseGroupBy(searchParams.get("breakdown"));
+function ProjectUsageTimeseries({
+	orgId,
+	projectId,
+	window,
+	groupBy,
+	modelView,
+}: ProjectTimeseriesProps) {
+	const controls = useUsageTimeseriesControls(TOKEN_WINDOW_DAYS[window]);
+	const mode = useUsageMode();
+	const api = useApi();
+	const query = api.useQuery(
+		"get",
+		"/admin/organizations/{orgId}/projects/{projectId}/cost-by-model-timeseries",
+		{
+			params: {
+				path: { orgId, projectId },
+				query: { window, modelView, groupBy, ...controls.query, mode },
+			},
+		},
+		{ placeholderData: keepPreviousData },
+	);
+	return (
+		<OrganizationUsageTimeseries
+			modelLabel={
+				modelView === "provider"
+					? "Provider"
+					: modelView === "family"
+						? "Family"
+						: "Model"
+			}
+			data={query.data?.timeseries}
+			loading={query.isFetching}
+			error={query.isError}
+			retry={() => {
+				void query.refetch();
+			}}
+			controls={controls}
+			mode={mode}
+			groupBy={
+				groupBy === "api-key" ? "apiKey" : groupBy === "user" ? "user" : "model"
+			}
+		/>
+	);
+}
+
+function ProjectSourceTimeseries({
+	orgId,
+	projectId,
+	window,
+	groupBy,
+}: ProjectTimeseriesProps) {
 	const history = useHistoryClient();
 
 	const fetchData = useCallback(
@@ -70,39 +122,14 @@ export function ProjectCostByModelTimeseries({
 		[history, orgId, projectId],
 	);
 
-	const handleGroupByChange = useCallback(
-		(next: ProjectCostTimeseriesGroupBy) => {
-			const params = new URLSearchParams(searchParams.toString());
-			if (next === "model") {
-				params.delete("breakdown");
-			} else {
-				params.set("breakdown", next);
-			}
-			const query = params.toString();
-			router.push(query ? `${pathname}?${query}` : pathname);
-		},
-		[searchParams, router, pathname],
-	);
-
 	return (
 		<CostByModelTimeseriesChart
-			title={
-				groupBy === "source"
-					? "Cost by Source Over Time"
-					: "Cost by Model Over Time"
-			}
-			description={
-				groupBy === "source"
-					? "Stacked breakdown of top 10 sources for this project"
-					: "Stacked breakdown of top 10 models for this project"
-			}
+			title="Cost by Source Over Time"
+			description="Stacked breakdown of top 10 sources for this project"
 			fetchData={fetchData}
 			externalWindow={window}
 			groupBy={groupBy}
-			onGroupByChange={(value) =>
-				handleGroupByChange(value === "source" ? "source" : "model")
-			}
-			groupByOptions={["model", "source"]}
+			showUsageMode={false}
 		/>
 	);
 }

@@ -12,7 +12,7 @@ import {
 	tables,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import {
@@ -473,6 +473,7 @@ function organizationAllows(
 		status: string | null;
 		plan: string;
 		id: string;
+		enterpriseFeatures: string[] | null;
 		dataStreamsEnabled: boolean;
 		requestLogExportEnabled: boolean;
 	},
@@ -482,7 +483,7 @@ function organizationAllows(
 		org.status !== "deleted" &&
 		org.dataStreamsEnabled &&
 		(source !== "request_logs" || org.requestLogExportEnabled) &&
-		hasOrganizationEnterpriseAccess(org.id, org.plan)
+		hasOrganizationEnterpriseFeature(org, "data_streams")
 	);
 }
 

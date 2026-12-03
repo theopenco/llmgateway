@@ -5,6 +5,11 @@ date: 2026-05-26
 title: "LLM Gateway vs Portkey: An Honest Comparison"
 summary: "Looking for a Portkey alternative? A straightforward comparison of LLM Gateway and Portkey — features, pricing, deployment, and trade-offs — so you can pick the right AI gateway for your stack."
 categories: ["Guides"]
+faqs:
+  - question: "What is the difference between LLM Gateway and Portkey?"
+    answer: "Portkey combines an AI gateway with an LLMOps platform for observability and prompt management. LLM Gateway is a single platform that can be self-hosted, with routing that scores providers automatically."
+  - question: "How does routing differ between LLM Gateway and Portkey?"
+    answer: "Portkey routing is config-driven: you define conditional routes, fallback chains, and load-balancing weights. LLM Gateway scores the available providers for you."
 image:
   src: "/blog/llm-gateway-vs-portkey.png"
   alt: "LLM Gateway vs Portkey: An Honest Comparison"
@@ -76,12 +81,12 @@ If "run the whole platform ourselves, no proprietary control plane" is a hard re
 
 Portkey's routing is config-driven: you define conditional routes, fallback chains, and load-balancing weights. It's flexible, but the weights are yours to set and maintain.
 
-LLM Gateway's router scores every available provider for a model using the last 5 minutes of real metrics, then picks the winner automatically:
+LLM Gateway's router scores every available provider for a model using real metrics from a rolling %routing.history.windowMinutes%-minute window that weights the last few minutes most, then picks the winner automatically:
 
-- **Uptime (50%)** — exponential penalty below 95%
-- **Throughput (20%)** — tokens per second
-- **Price (20%)** — weighted toward cheaper providers
-- **Latency (10%)** — time to first token on streaming
+- **Price (weight %routing.weights.price%)** — weighted toward cheaper providers
+- **Uptime (weight %routing.weights.uptime%)** — exponential penalty below %routing.thresholds.uptimePenalty%%
+- **Throughput (weight %routing.weights.throughput%)** — tokens per second
+- **Latency (weight %routing.weights.latency%)** — time to first token on streaming
 
 Epsilon-greedy exploration (1% of requests) keeps the scores honest as conditions change, and every decision is logged with the scores and the winner — so routing adapts on its own instead of waiting for you to update a config.
 

@@ -1,6 +1,5 @@
 "use client";
 
-import { useQueryClient } from "@tanstack/react-query";
 import {
 	Download,
 	KeyRound,
@@ -34,6 +33,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useApi } from "@/lib/fetch-client";
 import { formatPerMillion } from "@/lib/format";
+import { toastApiError } from "@/lib/toast-api-error";
+import { useInvalidateFleet } from "@/lib/use-invalidate-fleet";
 import { cn } from "@/lib/utils";
 
 import type { paths } from "@/lib/api/v1";
@@ -62,6 +63,7 @@ const DELIST_REASON_LABEL: Record<
 > = {
 	removed: "Delisted by your crew",
 	claim_revoked: "Delisted · claim revoked",
+	admin: "Delisted by LLM Gateway",
 };
 
 type RegionPrice = NonNullable<
@@ -76,7 +78,7 @@ function RegionFareChip({
 	entry: RegionPrice;
 }) {
 	const api = useApi();
-	const queryClient = useQueryClient();
+	const invalidate = useInvalidateFleet(model.providerCompanyId);
 	const [confirming, setConfirming] = useState(false);
 
 	const removeRegion = api.useMutation(
@@ -84,28 +86,13 @@ function RegionFareChip({
 		"/airside/models/{id}/regions/{region}",
 		{
 			onSuccess: async () => {
-				await queryClient.invalidateQueries({
-					queryKey: api.queryOptions("get", "/airside/models", {
-						params: {
-							query: { providerCompanyId: model.providerCompanyId },
-						},
-					}).queryKey,
-				});
+				await invalidate.models();
 				// Removal lands as an auto-approved filing in the filings history.
-				await queryClient.invalidateQueries({
-					queryKey: api.queryOptions("get", "/airside/filings", {
-						params: {
-							query: { providerCompanyId: model.providerCompanyId },
-						},
-					}).queryKey,
-				});
+				await invalidate.filings();
 				toast.success(`Region '${entry.region}' removed.`);
 			},
 			onError: (error) => {
-				toast.error(
-					(error as { message?: string })?.message ??
-						"Failed to remove the region",
-				);
+				toastApiError(error, "Failed to remove the region");
 			},
 		},
 	);
@@ -152,18 +139,12 @@ function RegionFareChip({
 
 function PauseModelButton({ model }: { model: AirsideModel }) {
 	const api = useApi();
-	const queryClient = useQueryClient();
+	const invalidate = useInvalidateFleet(model.providerCompanyId);
 	const paused = !!model.pausedAt;
 
 	const options = {
 		onSuccess: async () => {
-			await queryClient.invalidateQueries({
-				queryKey: api.queryOptions("get", "/airside/models", {
-					params: {
-						query: { providerCompanyId: model.providerCompanyId },
-					},
-				}).queryKey,
-			});
+			await invalidate.models();
 			toast.success(
 				paused
 					? `${model.modelName} is back in service.`
@@ -171,9 +152,9 @@ function PauseModelButton({ model }: { model: AirsideModel }) {
 			);
 		},
 		onError: (error: unknown) => {
-			toast.error(
-				(error as { message?: string })?.message ??
-					(paused ? "Failed to resume model" : "Failed to pause model"),
+			toastApiError(
+				error,
+				paused ? "Failed to resume model" : "Failed to pause model",
 			);
 		},
 	};
@@ -213,26 +194,14 @@ function PauseModelButton({ model }: { model: AirsideModel }) {
 
 function DeleteModelButton({ model }: { model: AirsideModel }) {
 	const api = useApi();
-	const queryClient = useQueryClient();
+	const invalidate = useInvalidateFleet(model.providerCompanyId);
 	const [confirming, setConfirming] = useState(false);
 
 	const deleteModel = api.useMutation("delete", "/airside/models/{id}", {
 		onSuccess: async (data) => {
-			await queryClient.invalidateQueries({
-				queryKey: api.queryOptions("get", "/airside/models", {
-					params: {
-						query: { providerCompanyId: model.providerCompanyId },
-					},
-				}).queryKey,
-			});
+			await invalidate.models();
 			// Deleting a draft also removes its pending filing server-side.
-			await queryClient.invalidateQueries({
-				queryKey: api.queryOptions("get", "/airside/filings", {
-					params: {
-						query: { providerCompanyId: model.providerCompanyId },
-					},
-				}).queryKey,
-			});
+			await invalidate.filings();
 			toast.success(
 				data.status === "deleted"
 					? "Draft removed from the register."
@@ -240,9 +209,7 @@ function DeleteModelButton({ model }: { model: AirsideModel }) {
 			);
 		},
 		onError: (error) => {
-			toast.error(
-				(error as { message?: string })?.message ?? "Failed to remove model",
-			);
+			toastApiError(error, "Failed to remove model");
 		},
 	});
 
@@ -278,27 +245,42 @@ function DeleteModelButton({ model }: { model: AirsideModel }) {
 
 function RelistModelButton({ model }: { model: AirsideModel }) {
 	const api = useApi();
-	const queryClient = useQueryClient();
+	const invalidate = useInvalidateFleet(model.providerCompanyId);
 
 	const relist = api.useMutation("post", "/airside/models/{id}/relist", {
 		onSuccess: async () => {
-			await queryClient.invalidateQueries({
-				queryKey: api.queryOptions("get", "/airside/models", {
-					params: {
-						query: { providerCompanyId: model.providerCompanyId },
-					},
-				}).queryKey,
-			});
+			await invalidate.models();
 			toast.success(
-				`${model.modelName} is back in service at its last approved fare.`,
+				`Relist request sent. ${model.modelName} returns to service at its last approved fare once LLM Gateway approves it.`,
 			);
 		},
 		onError: (error) => {
-			toast.error(
-				(error as { message?: string })?.message ?? "Failed to relist model",
-			);
+			toastApiError(error, "Failed to request a relist");
 		},
 	});
+	const withdraw = api.useMutation("delete", "/airside/models/{id}/relist", {
+		onSuccess: async () => {
+			await invalidate.models();
+			toast.success("Relist request withdrawn.");
+		},
+		onError: (error) => {
+			toastApiError(error, "Failed to withdraw the relist request");
+		},
+	});
+
+	if (model.relistRequestedAt) {
+		return (
+			<Button
+				size="sm"
+				variant="outline"
+				disabled={withdraw.isPending}
+				data-testid={`withdraw-relist-${model.modelName}`}
+				onClick={() => withdraw.mutate({ params: { path: { id: model.id } } })}
+			>
+				<X className="size-3.5" /> Withdraw request
+			</Button>
+		);
+	}
 
 	return (
 		<Button
@@ -308,7 +290,7 @@ function RelistModelButton({ model }: { model: AirsideModel }) {
 			data-testid={`relist-${model.modelName}`}
 			onClick={() => relist.mutate({ params: { path: { id: model.id } } })}
 		>
-			<RotateCcw className="size-3.5" /> Relist
+			<RotateCcw className="size-3.5" /> Request relist
 		</Button>
 	);
 }
@@ -316,6 +298,7 @@ function RelistModelButton({ model }: { model: AirsideModel }) {
 export default function FleetPage() {
 	const api = useApi();
 	const { company, isLoading: companyLoading } = useCompany();
+	const invalidate = useInvalidateFleet(company?.id ?? "");
 
 	const modelsQuery = api.useQuery(
 		"get",
@@ -338,7 +321,7 @@ export default function FleetPage() {
 
 	const importModels = api.useMutation("post", "/airside/models/import", {
 		onSuccess: async (data) => {
-			await modelsQuery.refetch();
+			await Promise.all([modelsQuery.refetch(), invalidate.filings()]);
 			toast.success(
 				data.imported.length > 0
 					? `Imported ${data.imported.length} catalogue model${data.imported.length === 1 ? "" : "s"}.`
@@ -346,10 +329,7 @@ export default function FleetPage() {
 			);
 		},
 		onError: (error) => {
-			toast.error(
-				(error as { message?: string })?.message ??
-					"Failed to import catalogue models",
-			);
+			toastApiError(error, "Failed to import catalogue models");
 		},
 	});
 
@@ -473,8 +453,9 @@ export default function FleetPage() {
 						<span className="font-mono">
 							{uncredentialedCarriers.map((c) => c.providerId).join(", ")}
 						</span>{" "}
-						yet, so approved listings will not receive traffic. Send us one from
-						the crew channel and we will install it.
+						yet, so approved listings will not receive traffic. New carriers
+						file their provider key with their first model; for an existing
+						carrier, contact the crew to configure its provider key.
 					</p>
 				</div>
 			) : null}
@@ -588,7 +569,9 @@ export default function FleetPage() {
 															? "This listing receives no traffic until you resume it. Imported catalogue models fall back to the built-in catalogue entry meanwhile."
 															: delisted
 																? relistable
-																	? "Out of service. Verify it, then relist it to route traffic again at its last approved fare."
+																	? model.relistRequestedAt
+																		? "Relist requested. LLM Gateway is reviewing it; once approved it routes traffic again at its last approved fare."
+																		: "Out of service. Verify it, then request a relist. Once LLM Gateway approves it, it routes traffic again at its last approved fare."
 																	: providerIds.includes(model.providerId)
 																		? "Out of service. Another listing now uses this model id."
 																		: "Out of service. It can be relisted once your claim on this provider is active again."
@@ -626,6 +609,30 @@ export default function FleetPage() {
 													/>
 												</Badge>
 											) : null}
+											{delisted && model.relistRequestedAt ? (
+												<Badge
+													variant="pending"
+													data-testid={`relist-requested-${model.modelName}`}
+												>
+													<RotateCcw className="size-3" />
+													Relist requested ·{" "}
+													<RelativeDate
+														date={model.relistRequestedAt}
+														className="font-normal"
+													/>
+												</Badge>
+											) : delisted && model.relistReviewedAt ? (
+												<Badge
+													variant="destructive"
+													title={model.relistReviewNote ?? undefined}
+													data-testid={`relist-rejected-${model.modelName}`}
+												>
+													Relist declined
+													{model.relistReviewNote
+														? ` · ${model.relistReviewNote}`
+														: ""}
+												</Badge>
+											) : null}
 											{model.latestVerification && !delisted ? (
 												<Badge
 													variant={
@@ -660,13 +667,15 @@ export default function FleetPage() {
 												</span>
 											) : null}
 											<span className="font-mono">
-												{model.apiFormat === "openai-chat-completions"
-													? "Chat Completions"
-													: model.apiFormat === "openai-responses"
-														? "Responses API"
-														: model.apiFormat === "google-vertex"
-															? "Vertex API"
-															: "Carrier default"}
+												{model.decisions
+													? "Decisions API"
+													: model.apiFormat === "openai-chat-completions"
+														? "Chat Completions"
+														: model.apiFormat === "openai-responses"
+															? "Responses API"
+															: model.apiFormat === "google-vertex"
+																? "Vertex API"
+																: "Carrier default"}
 											</span>
 											{model.quantization ? (
 												<span className="font-mono">
@@ -683,7 +692,7 @@ export default function FleetPage() {
 											</span>
 											{model.status === "active" ? (
 												<Link
-													href={`/dashboard/incidents?mapping=${encodeURIComponent(`${model.providerId}/${model.modelName}`)}`}
+													href={`/dashboard/incidents?model=${encodeURIComponent(`${model.providerId}/${model.modelName}`)}`}
 													className="text-primary hover:underline"
 												>
 													Incidents →
@@ -724,7 +733,9 @@ export default function FleetPage() {
 											) : null}
 										</div>
 										<div className="flex items-center gap-1">
-											{relistable ? (
+											{delisted && model.relistRequestedAt ? (
+												<RelistModelButton model={model} />
+											) : relistable ? (
 												<>
 													<VerifyModelDialog model={model}>
 														<Button

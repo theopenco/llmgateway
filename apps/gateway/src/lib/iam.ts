@@ -10,13 +10,15 @@ import { validateEndUserSessionModelAccess } from "@/lib/end-user-session.js";
 import {
 	customModelRef,
 	customProviderRef,
+	getModelAliases,
+	getModelDenyRefs,
 	isProviderMappingAllowedByRestriction,
 	models,
 	type ModelDefinition,
 	type ProviderAccessRestriction,
 	type ProviderId,
 } from "@llmgateway/models";
-import { anyCidrMatches } from "@llmgateway/shared/client-ip";
+import { isIpAllowedByIamRule } from "@llmgateway/shared/client-ip";
 
 import type { GatewayApiKey } from "@/lib/cached-queries.js";
 
@@ -162,6 +164,31 @@ function modelRuleRefs(
 		: [modelDef.id];
 }
 
+// Allow rules also match the alias the request named. Deny rules match every
+// related ref (getModelDenyRefs), so a rule naming an alias or its model
+// blocks both under any spelling; unclear refs only ever narrow access.
+function allowModelRuleRefs(
+	modelDef: ModelDefinition,
+	customProviderName: string | undefined,
+	requestedModelAlias: string | undefined,
+): string[] {
+	const refs = modelRuleRefs(modelDef, customProviderName);
+	return requestedModelAlias &&
+		getModelAliases(modelDef.id).includes(requestedModelAlias)
+		? [...refs, requestedModelAlias]
+		: refs;
+}
+
+function denyModelRuleRefs(
+	modelDef: ModelDefinition,
+	customProviderName: string | undefined,
+): string[] {
+	return [
+		...modelRuleRefs(modelDef, customProviderName),
+		...getModelDenyRefs(modelDef.id),
+	];
+}
+
 // Evaluate one scope's rule set (member-level or key-level). Allow rules of
 // the same type are unioned within the scope; deny rules always apply. The
 // caller chains scopes by seeding `initialAllowedProviders` with the previous
@@ -176,6 +203,7 @@ async function evaluateIamRuleSet(
 	clientIp: string | undefined,
 	scope: IamRuleScope,
 	customProviderName?: string,
+	requestedModelAlias?: string,
 ): Promise<IamValidationResult> {
 	if (iamRules.length === 0) {
 		return {
@@ -232,6 +260,7 @@ async function evaluateIamRuleSet(
 				allowedProviders,
 				clientIp,
 				customProviderName,
+				requestedModelAlias,
 			);
 			if (result.allowed) {
 				groupAllowed = true;
@@ -267,6 +296,7 @@ async function evaluateIamRuleSet(
 			allowedProviders,
 			clientIp,
 			customProviderName,
+			requestedModelAlias,
 		);
 		if (!result.allowed) {
 			return {
@@ -332,6 +362,9 @@ export async function validateRequestModelAccess(params: {
 	// requestedProvider is "custom". Lets rules match `custom:<name>` provider
 	// entries and `<name>/<model>` model entries for that one custom provider.
 	customProviderName?: string;
+	// The catalogue alias the request named (e.g. a virtual "…-latest" id),
+	// so allow lists naming that alias admit it. See getRequestedModelAlias.
+	requestedModelAlias?: string;
 	activeModelInfo?: ModelDefinition;
 	clientIp?: string;
 	smartRouting?: boolean;
@@ -349,6 +382,7 @@ export async function validateRequestModelAccess(params: {
 		requestedModel,
 		requestedProvider,
 		customProviderName,
+		requestedModelAlias,
 		clientIp,
 		smartRouting,
 		applicableRuleTypes,
@@ -388,7 +422,7 @@ export async function validateRequestModelAccess(params: {
 		apiKey,
 		requestedModel,
 		activeModelInfo,
-		{ smartRouting },
+		{ smartRouting, requestedModelAlias },
 	);
 	if (sessionValidation) {
 		if (
@@ -416,52 +450,45 @@ export async function validateRequestModelAccess(params: {
 	// Member rules only bind normal developer keys: platform keys are org
 	// infrastructure whose `createdBy` is merely whoever clicked create, and
 	// end-user sessions were already handled above.
-	const memberRules =
-		iamRules?.member ??
-		(apiKey.keyType === "user"
-			? await findActiveUserIamRules(apiKey.createdBy, organizationId)
-			: []);
-	const teamRules =
-		iamRules?.team ??
-		(apiKey.keyType === "user"
-			? await findActiveTeamIamRules(apiKey.createdBy, organizationId)
-			: []);
+	const rules = iamRules ?? (await findRequestIamRules(apiKey, organizationId));
 
 	const teamResult = await evaluateIamRuleSet(
-		filterRules(teamRules),
+		filterRules(rules.team),
 		modelDef,
 		requestedProvider,
 		new Set(modelDef.providers.map((p) => p.providerId)),
 		clientIp,
 		"team",
 		customProviderName,
+		requestedModelAlias,
 	);
 	if (!teamResult.allowed) {
 		return teamResult;
 	}
 
 	const memberResult = await evaluateIamRuleSet(
-		filterRules(memberRules),
+		filterRules(rules.member),
 		modelDef,
 		requestedProvider,
 		new Set(teamResult.allowedProviders),
 		clientIp,
 		"member",
 		customProviderName,
+		requestedModelAlias,
 	);
 	if (!memberResult.allowed) {
 		return memberResult;
 	}
 
-	const keyRules = iamRules?.key ?? (await findActiveIamRules(apiKey.id));
 	return await evaluateIamRuleSet(
-		filterRules(keyRules),
+		filterRules(rules.key),
 		modelDef,
 		requestedProvider,
 		new Set(memberResult.allowedProviders),
 		clientIp,
 		"key",
 		customProviderName,
+		requestedModelAlias,
 	);
 }
 
@@ -500,6 +527,7 @@ async function evaluateRule(
 	currentAllowedProviders: Set<ProviderId>,
 	clientIp: string | undefined,
 	customProviderName: string | undefined,
+	requestedModelAlias: string | undefined,
 ): Promise<RuleEvaluationResult> {
 	const { ruleType, ruleValue } = rule;
 
@@ -507,9 +535,11 @@ async function evaluateRule(
 		case "allow_models":
 			if (
 				ruleValue.models &&
-				!modelRuleRefs(modelDef, customProviderName).some((ref) =>
-					ruleValue.models!.includes(ref),
-				)
+				!allowModelRuleRefs(
+					modelDef,
+					customProviderName,
+					requestedModelAlias,
+				).some((ref) => ruleValue.models!.includes(ref))
 			) {
 				return {
 					allowed: false,
@@ -521,7 +551,7 @@ async function evaluateRule(
 		case "deny_models":
 			if (
 				ruleValue.models &&
-				modelRuleRefs(modelDef, customProviderName).some((ref) =>
+				denyModelRuleRefs(modelDef, customProviderName).some((ref) =>
 					ruleValue.models!.includes(ref),
 				)
 			) {
@@ -708,7 +738,9 @@ async function evaluateRule(
 							"Client IP could not be determined but an IP allow-list rule is configured",
 					};
 				}
-				if (!anyCidrMatches(clientIp, ruleValue.ipCidrs)) {
+				if (
+					!isIpAllowedByIamRule("allow_ip_cidrs", ruleValue.ipCidrs, clientIp)
+				) {
 					return {
 						allowed: false,
 						reason: `Client IP ${clientIp} is not in the allowed CIDR ranges`,
@@ -718,12 +750,7 @@ async function evaluateRule(
 			break;
 
 		case "deny_ip_cidrs":
-			if (
-				ruleValue.ipCidrs &&
-				ruleValue.ipCidrs.length > 0 &&
-				clientIp &&
-				anyCidrMatches(clientIp, ruleValue.ipCidrs)
-			) {
+			if (!isIpAllowedByIamRule("deny_ip_cidrs", ruleValue.ipCidrs, clientIp)) {
 				return {
 					allowed: false,
 					reason: `Client IP ${clientIp} is in the denied CIDR ranges`,

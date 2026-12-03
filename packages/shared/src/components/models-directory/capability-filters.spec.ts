@@ -2,7 +2,15 @@ import { describe, expect, test } from "vitest";
 
 import { discountFraction } from "@/lib/discount";
 
-import { matchesCapability, type CapabilityFilter } from "./capability-filters";
+import { models as catalogue, type ModelDefinition } from "@llmgateway/models";
+
+import {
+	matchesCapability,
+	matchesOutputCapabilities,
+	OUTPUT_KIND_BY_CAPABILITY_FILTER,
+	type CapabilityFilter,
+	type OutputCapabilityFilter,
+} from "./capability-filters";
 import {
 	applyCategoryFilter,
 	type ModelCategoryFilter,
@@ -383,6 +391,11 @@ describe("row-leak: model-level filter vs table flatten", () => {
 			qualifying: { webSearch: true },
 			nonQualifying: { webSearch: false },
 		},
+		{
+			capability: "batch",
+			qualifying: { batchEndpoints: ["/v1/chat/completions", "/v1/responses"] },
+			nonQualifying: { batchEndpoints: [] },
+		},
 	];
 
 	for (const { capability, qualifying, nonQualifying } of cases) {
@@ -418,4 +431,110 @@ describe("row-leak: model-level filter vs table flatten", () => {
 			}
 		});
 	}
+});
+
+describe("batch capability filter", () => {
+	test("rejects mappings without batch endpoint data", () => {
+		expect(
+			matchesCapability("batch", makeMapping({ batchEndpoints: null })),
+		).toBe(false);
+		expect(matchesCapability("batch", makeMapping({}))).toBe(false);
+	});
+
+	test("accepts embeddings-only batch support", () => {
+		expect(
+			matchesCapability(
+				"batch",
+				makeMapping({ batchEndpoints: ["/v1/embeddings"] }),
+			),
+		).toBe(true);
+	});
+});
+
+describe("model-level output capability filters", () => {
+	const filters = Object.keys(
+		OUTPUT_KIND_BY_CAPABILITY_FILTER,
+	) as OutputCapabilityFilter[];
+
+	test("no output filter enabled lets every model through", () => {
+		expect(matchesOutputCapabilities({}, null)).toBe(true);
+		expect(matchesOutputCapabilities({}, ["text"])).toBe(true);
+	});
+
+	test("searchApi matches the search output kind, not web search", () => {
+		expect(matchesOutputCapabilities({ searchApi: true }, ["search"])).toBe(
+			true,
+		);
+		expect(matchesOutputCapabilities({ searchApi: true }, ["text"])).toBe(
+			false,
+		);
+	});
+
+	test("transcription matches the transcription output kind", () => {
+		expect(
+			matchesOutputCapabilities({ transcription: true }, ["transcription"]),
+		).toBe(true);
+		expect(matchesOutputCapabilities({ transcription: true }, ["audio"])).toBe(
+			false,
+		);
+	});
+
+	test("decisions matches the singular decision output kind", () => {
+		expect(matchesOutputCapabilities({ decisions: true }, ["decision"])).toBe(
+			true,
+		);
+		expect(matchesOutputCapabilities({ decisions: true }, ["decisions"])).toBe(
+			false,
+		);
+	});
+
+	for (const filter of filters) {
+		const kind = OUTPUT_KIND_BY_CAPABILITY_FILTER[filter];
+		test(`${filter}: passes a model whose output includes ${kind}`, () => {
+			expect(
+				matchesOutputCapabilities({ [filter]: true }, ["text", kind]),
+			).toBe(true);
+		});
+		test(`${filter}: rejects a model without ${kind} output`, () => {
+			expect(matchesOutputCapabilities({ [filter]: true }, ["text"])).toBe(
+				false,
+			);
+			expect(matchesOutputCapabilities({ [filter]: true }, null)).toBe(false);
+		});
+	}
+
+	test("multiple enabled filters require every output kind", () => {
+		const enabled = { transcription: true, searchApi: true };
+		expect(matchesOutputCapabilities(enabled, ["transcription"])).toBe(false);
+		expect(
+			matchesOutputCapabilities(enabled, ["transcription", "search"]),
+		).toBe(true);
+	});
+});
+
+describe("catalogue coverage", () => {
+	test("every non-text output kind in the catalogue has an output filter", () => {
+		const filterable = new Set<string>(
+			Object.values(OUTPUT_KIND_BY_CAPABILITY_FILTER),
+		);
+		const kinds = new Set(
+			(catalogue as readonly ModelDefinition[]).flatMap(
+				(model) => model.output ?? [],
+			),
+		);
+		kinds.delete("text");
+		expect(Array.from(kinds).filter((kind) => !filterable.has(kind))).toEqual(
+			[],
+		);
+	});
+
+	test.each([
+		["audioInput", { audio: true }],
+		["document", { document: true }],
+		["realtime", { realtime: true }],
+		["realtime", { realtimeTranscription: true }],
+	] as const)("%s matches a mapping with %o", (capability, flags) => {
+		expect(matchesCapability(capability, makeMapping(flags))).toBe(true);
+		expect(matchesCapability(capability, makeMapping({}))).toBe(false);
+	});
 });

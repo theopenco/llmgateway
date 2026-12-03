@@ -1,8 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { posthog } from "@/posthog.js";
 import { setBlockedSignupCountries } from "@/utils/country-blocking.js";
 
 import { db, eq, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { randomInt } from "@llmgateway/shared/random";
 
 import {
@@ -10,6 +12,7 @@ import {
 	isClientAuthError,
 	isClientJsonError,
 	redisClient,
+	SIGN_IN_DAILY_LIMIT,
 } from "./config.js";
 
 describe("isClientJsonError", () => {
@@ -67,12 +70,105 @@ describe("isClientAuthError", () => {
 		expect(isClientAuthError("account_not_linked")).toBe(true);
 	});
 
+	test("matches calls to the disabled built-in change-email endpoint", () => {
+		expect(isClientAuthError("Change email is disabled.")).toBe(true);
+	});
+
+	test("matches OAuth callbacks that arrive without a state param", () => {
+		expect(isClientAuthError("State not found", [undefined])).toBe(true);
+		const missing = Object.assign(
+			new Error("State not found in OAuth callback"),
+			{ code: "state_not_found" },
+		);
+		expect(isClientAuthError("Failed to parse state", [missing])).toBe(true);
+	});
+
+	test("matches untrusted redirect targets rejected by the origin check", () => {
+		expect(
+			isClientAuthError("Invalid callbackURL: https://evil.example.com/pwn"),
+		).toBe(true);
+		expect(
+			isClientAuthError(
+				"Invalid redirectURL: https://llmgateway.io.evil.example",
+			),
+		).toBe(true);
+		expect(
+			isClientAuthError("Invalid newUserCallbackURL: https://evil.example"),
+		).toBe(true);
+	});
+
+	test("keeps untrusted origins at error severity", () => {
+		expect(isClientAuthError("Invalid origin: https://evil.example")).toBe(
+			false,
+		);
+		for (const origin of [
+			"https://playground.llmgateway.io.evil",
+			"https://code.llmgateway.io:8443",
+			"https://code.llmgateway.io/",
+			"http://code.llmgateway.io",
+		]) {
+			expect(isClientAuthError(`Invalid origin: ${origin}`)).toBe(false);
+		}
+	});
+
+	test("matches retired first-party origins", () => {
+		expect(
+			isClientAuthError("Invalid origin: https://playground.llmgateway.io"),
+		).toBe(true);
+		expect(
+			isClientAuthError("Invalid origin: https://code.llmgateway.io"),
+		).toBe(true);
+	});
+
+	test("keeps state cookie mismatches at error severity", () => {
+		const mismatch = Object.assign(
+			new Error("State mismatch: auth state cookie not found"),
+			{ code: "state_mismatch" },
+		);
+		expect(isClientAuthError("Failed to parse state", [mismatch])).toBe(false);
+		expect(isClientAuthError("Failed to parse state")).toBe(false);
+	});
+
 	test("does not match genuine server errors", () => {
 		expect(isClientAuthError("Database connection failed")).toBe(false);
 		expect(isClientAuthError("unable_to_create_user")).toBe(false);
 		expect(
 			isClientAuthError("Failed to send verification email signup_disabled"),
 		).toBe(false);
+	});
+});
+
+describe("Better Auth origin rejections", () => {
+	// Better Auth skips its origin check under NODE_ENV=test, so drive the
+	// configured logger with the line it emits.
+	function logInvalidOrigin(origin: string) {
+		const error = vi.spyOn(logger, "error");
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			apiAuth.options.logger?.log?.("error", `Invalid origin: ${origin}`);
+			const messages = (spy: typeof error) =>
+				spy.mock.calls.map(([message]) => message);
+			return { errors: messages(error), warnings: messages(warn) };
+		} finally {
+			error.mockRestore();
+			warn.mockRestore();
+		}
+	}
+
+	test("logs a retired first-party origin as a warning", () => {
+		expect(logInvalidOrigin("https://playground.llmgateway.io")).toEqual({
+			errors: [],
+			warnings: [
+				"[Better Auth] Invalid origin: https://playground.llmgateway.io",
+			],
+		});
+	});
+
+	test("logs any other untrusted origin as an error", () => {
+		expect(logInvalidOrigin("https://evil.example")).toEqual({
+			errors: ["[Better Auth] Invalid origin: https://evil.example"],
+			warnings: [],
+		});
 	});
 });
 
@@ -202,6 +298,51 @@ describe("API auth hooks functionality", () => {
 		expect(
 			await db.$count(tables.apiKey, eq(tables.apiKey.projectId, project!.id)),
 		).toBe(0);
+	});
+
+	test("captures account_created once per new account, with the method", async () => {
+		const capture = vi.spyOn(posthog, "capture");
+		const email = `test-capture-${Date.now()}@example.com`;
+		const signUp = () =>
+			apiAuth.handler(
+				new Request("http://localhost:4002/auth/sign-up/email", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						"x-client-region": "de",
+					},
+					body: JSON.stringify({
+						email,
+						password: "Password123!",
+						name: "Test User",
+					}),
+				}),
+			);
+
+		try {
+			// Signups are rate limited per IP; clear what earlier tests recorded.
+			await redisClient.flushdb();
+			expect((await signUp()).status).toBe(200);
+			// A repeat signup for the same email creates no user.
+			await redisClient.flushdb();
+			await signUp();
+
+			const user = await db.query.user.findFirst({
+				where: { email: { eq: email } },
+			});
+			const created = capture.mock.calls
+				.map(([message]) => message)
+				.filter((message) => message.event === "account_created");
+			expect(created).toEqual([
+				{
+					distinctId: user!.id,
+					event: "account_created",
+					properties: { method: "email", country: "DE" },
+				},
+			]);
+		} finally {
+			capture.mockRestore();
+		}
 	});
 
 	test("should create personal organization for DevPass (code app) signup", async () => {
@@ -814,5 +955,70 @@ describe("Signup country blocking", () => {
 		);
 
 		expect(response.status).not.toBe(403);
+	});
+});
+
+describe("Email sign-in daily IP limit", () => {
+	let ip = "";
+	let key = "";
+
+	beforeEach(() => {
+		ip = `203.0.113.${randomInt(0, 255)}`;
+		key = `sign_in_daily:${ip}`;
+	});
+
+	afterEach(async () => {
+		await redisClient.del(key);
+	});
+
+	const signIn = () =>
+		apiAuth.handler(
+			new Request("http://localhost:4002/auth/sign-in/email", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-Forwarded-For": ip,
+				},
+				body: JSON.stringify({
+					email: `daily-${Date.now()}@example.com`,
+					password: "Password123!",
+				}),
+			}),
+		);
+
+	test("counts each attempt against a 24h window", async () => {
+		const response = await signIn();
+
+		expect(response.status).toBe(401);
+		expect(await redisClient.get(key)).toBe("1");
+		expect(await redisClient.ttl(key)).toBeGreaterThan(23 * 60 * 60);
+	});
+
+	test("allows the attempt that reaches the daily limit", async () => {
+		await redisClient.set(key, SIGN_IN_DAILY_LIMIT - 1, "EX", 3600);
+
+		const response = await signIn();
+
+		expect(response.status).toBe(401);
+		expect(await redisClient.get(key)).toBe(String(SIGN_IN_DAILY_LIMIT));
+	});
+
+	test("rejects attempts once the IP reaches the daily limit", async () => {
+		await redisClient.set(key, SIGN_IN_DAILY_LIMIT, "EX", 3600);
+
+		const response = await signIn();
+
+		expect(response.status).toBe(429);
+		expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(0);
+		expect((await response.json()).error).toBe("too_many_requests");
+	});
+
+	test("fails open when the counter cannot be updated", async () => {
+		// A hash at the key makes INCR fail inside MULTI without aborting it.
+		await redisClient.hset(key, "attempts", "1");
+
+		const response = await signIn();
+
+		expect(response.status).toBe(401);
 	});
 });

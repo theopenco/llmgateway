@@ -1,14 +1,20 @@
+import { Decimal } from "decimal.js";
+
 import { publishToQueue, LOG_QUEUE } from "@llmgateway/cache";
 import {
 	stripRetentionSensitiveLogFields,
 	UnifiedFinishReason,
 	type LogInsertData,
+	type QueuedLogData,
 } from "@llmgateway/db";
 import { recordChatCompletionMetrics } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
 
 import { getAirsideRoutingSnapshot } from "./airside-routing-snapshot.js";
+import { findProviderKeyRateLimits } from "./cached-queries.js";
 import { getLogErrorCategory } from "./log-error-category.js";
+import { recordProviderKeyUsage } from "./provider-key-rate-limit.js";
+import { recordProviderTokenUsage } from "./provider-rate-limit.js";
 import { markRequestLogged } from "./request-log-context.js";
 import { recordSpend } from "./spend-limit.js";
 import {
@@ -33,7 +39,6 @@ export function isExpectedUnknownFinishReason(
 	// reasons are expected and map to UNKNOWN
 	if (
 		(provider === "google-ai-studio" ||
-			provider === "glacier" ||
 			provider === "google-vertex" ||
 			provider === "quartz") &&
 		(finishReason === "OTHER" ||
@@ -102,24 +107,37 @@ export function getUnifiedFinishReason(
 		case "anthropic":
 		case "vertex-anthropic":
 		case "azure-anthropic":
-			if (finishReason === "stop_sequence") {
+			// Cache entries and OpenAI-compatible transports can carry normalized reasons.
+			if (finishReason === "stop" || finishReason === "stop_sequence") {
 				return UnifiedFinishReason.COMPLETED;
 			}
-			if (finishReason === "max_tokens") {
+			if (finishReason === "max_tokens" || finishReason === "length") {
 				return UnifiedFinishReason.LENGTH_LIMIT;
 			}
 			if (finishReason === "end_turn") {
 				return UnifiedFinishReason.COMPLETED;
 			}
-			if (finishReason === "tool_use") {
+			if (finishReason === "tool_use" || finishReason === "tool_calls") {
 				return UnifiedFinishReason.TOOL_CALLS;
 			}
-			if (finishReason === "refusal") {
+			if (finishReason === "content_filter") {
 				return UnifiedFinishReason.CONTENT_FILTER;
 			}
 			break;
+		case "aws-bedrock":
+			// Claude on Bedrock's Messages API reports Anthropic's raw stop
+			// reasons; Converse and OpenAI-compatible responses are OpenAI-shaped.
+			if (finishReason === "end_turn" || finishReason === "stop_sequence") {
+				return UnifiedFinishReason.COMPLETED;
+			}
+			if (finishReason === "max_tokens") {
+				return UnifiedFinishReason.LENGTH_LIMIT;
+			}
+			if (finishReason === "tool_use") {
+				return UnifiedFinishReason.TOOL_CALLS;
+			}
+			return getUnifiedFinishReason(finishReason, null);
 		case "google-ai-studio":
-		case "glacier":
 		case "google-vertex":
 		case "quartz":
 			// Google finish reasons (original format, not mapped to OpenAI)
@@ -288,11 +306,12 @@ export function calculateDataStorageCost(
 	const prompt = Number(promptTokens) || 0;
 	const completion = Number(completionTokens) || 0;
 
-	const totalTokens = prompt + completion;
-
 	// $0.01 per 1M tokens
-	const cost = (totalTokens / 1_000_000) * 0.01;
-	return cost.toString();
+	return new Decimal(prompt)
+		.plus(completion)
+		.div(1_000_000)
+		.mul("0.01")
+		.toFixed();
 }
 
 /**
@@ -334,6 +353,10 @@ export function errorFinishReasonDetails(
 	};
 }
 
+function toDecimalOrZero(value: number | string | null | undefined): Decimal {
+	return new Decimal(Number(value ?? 0) || 0);
+}
+
 /**
  * The portion of a log's cost that actually drains `organization.credits`, which
  * is what the per-org spend caps are meant to bound. Mirrors the worker's debit
@@ -350,7 +373,7 @@ export function errorFinishReasonDetails(
  * filling a cap it can never be blocked by.
  */
 export function organizationBilledCost(logData: LogInsertData): number {
-	const storage = Number(logData.dataStorageCost ?? 0) || 0;
+	const storage = toDecimalOrZero(logData.dataStorageCost);
 
 	const chargesOrgForInference =
 		!logData.endCustomerWalletId &&
@@ -358,11 +381,62 @@ export function organizationBilledCost(logData: LogInsertData): number {
 		!logData.cached;
 
 	if (!chargesOrgForInference) {
-		return storage;
+		return storage.toNumber();
 	}
 
-	const inference = Number(logData.billingCost ?? logData.cost ?? 0) || 0;
-	return inference + storage;
+	return toDecimalOrZero(logData.billingCost ?? logData.cost)
+		.plus(storage)
+		.toNumber();
+}
+
+/**
+ * Catalogue model id of a `usedModel` value (`provider/model[:region]`; model
+ * ids may contain slashes). Mirrors `rootModelIdSql`.
+ */
+export function rootModelIdFromUsedModel(usedModel: string): string {
+	const slash = usedModel.indexOf("/");
+	const withoutProvider = slash === -1 ? usedModel : usedModel.slice(slash + 1);
+	return withoutProvider.split(":")[0];
+}
+
+/**
+ * Count a logged request against the token windows of its provider/model caps
+ * and against its provider key's own caps. Cached responses never reached the
+ * provider, so they count against neither.
+ */
+async function recordRateLimitUsage(logData: LogInsertData): Promise<void> {
+	if (logData.cached) {
+		return;
+	}
+	const tokens =
+		Number(logData.totalTokens ?? 0) ||
+		Number(logData.promptTokens ?? 0) + Number(logData.completionTokens ?? 0);
+
+	if (logData.usedProvider && logData.usedModel) {
+		await recordProviderTokenUsage(
+			logData.organizationId,
+			logData.usedProvider,
+			rootModelIdFromUsedModel(logData.usedModel),
+			tokens,
+		);
+	}
+
+	if (logData.providerKeyId) {
+		try {
+			const keyLimits = await findProviderKeyRateLimits(logData.providerKeyId);
+			if (keyLimits) {
+				await recordProviderKeyUsage(
+					keyLimits,
+					tokens,
+					logData.usedModel
+						? rootModelIdFromUsedModel(logData.usedModel)
+						: undefined,
+				);
+			}
+		} catch (error) {
+			logger.error("Error loading provider key rate limits:", error as Error);
+		}
+	}
 }
 
 export async function insertLog(
@@ -432,7 +506,11 @@ export async function insertLog(
 		provider: logData.usedProvider || "unknown",
 		finishReason: logData.finishReason ?? null,
 		streaming: logData.streamed ?? false,
-		durationMs: logData.duration || 0,
+		// A content filter block never reached the provider: no latency sample.
+		durationMs:
+			logData.finishReason === "llmgateway_content_filter"
+				? undefined
+				: logData.duration || 0,
 		// Reasoning models stream thinking before any content, so the first
 		// reasoning token is the real first-token latency when present.
 		ttftMs:
@@ -473,8 +551,10 @@ export async function insertLog(
 	// for every request path; swallows its own Redis errors so logging is never
 	// blocked.
 	await recordSpend(logData.organizationId, organizationBilledCost(logData));
+	await recordRateLimitUsage(logData);
 
-	await publishToQueue(LOG_QUEUE, logData);
+	const queued: QueuedLogData = { ...logData, enqueuedAt: Date.now() };
+	await publishToQueue(LOG_QUEUE, queued);
 	markRequestLogged();
 	return 1; // Return 1 to match test expectations
 }

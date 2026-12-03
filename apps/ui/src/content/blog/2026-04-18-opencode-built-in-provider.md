@@ -5,6 +5,11 @@ date: 2026-04-18
 title: "LLM Gateway Is Now a Built-in Provider in OpenCode"
 summary: "No config files, no env vars. OpenCode ships LLM Gateway as a first-class provider — select it, paste your key, and start coding with 200+ models."
 categories: ["Integrations"]
+faqs:
+  - question: "How do I use LLM Gateway with OpenCode?"
+    answer: "OpenCode ships LLM Gateway as a built-in provider. Select LLM Gateway from the provider list and add your API key. No config file, environment variable, or adapter package is needed."
+  - question: "What changed in the OpenCode integration?"
+    answer: "Previously you had to create a config file and install an OpenAI-compatible adapter by hand. With native support, OpenCode works like your other tools on the same API key and dashboard."
 image:
   src: "/blog/opencode-built-in-provider.png"
   alt: "LLM Gateway Is Now a Built-in Provider in OpenCode"
@@ -61,7 +66,7 @@ opencode
 
 If you're new to OpenCode, [install it from opencode.ai](https://opencode.ai/download), then follow the same steps.
 
-Need an API key? [Sign up for LLM Gateway](https://llmgateway.io/signup) -- the free tier includes credits to get started.
+Need an API key? [Sign up for LLM Gateway](https://llmgateway.io/signup) -- signing up is free.
 
 ## Custom model configuration
 
@@ -72,8 +77,8 @@ The built-in provider covers the most popular models automatically. If you need 
   "provider": {
     "llmgateway": {
       "models": {
-        "deepseek/deepseek-chat": {
-          "name": "DeepSeek Chat"
+        "deepseek-v4-flash": {
+          "name": "DeepSeek V4 Flash"
         }
       }
     }
