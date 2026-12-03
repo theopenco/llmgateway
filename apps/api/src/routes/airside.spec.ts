@@ -1176,27 +1176,10 @@ describe("airside provider portal", () => {
 			.update(tables.providerModelVerification)
 			.set({
 				target: { ...stored!.target, gatewayExecutionVersion: 1 },
-				checks: stored!.checks.map((check) => ({
-					...check,
-					status:
-						check.id === "post_quantum_tls"
-							? ("failed" as const)
-							: ("passed" as const),
-				})),
-			})
-			.where(eq(tables.providerModelVerification.id, stored!.id));
-		const classicalTls = await app.request(
-			"/airside/models",
-			json(cookie, submission),
-		);
-		expect(classicalTls.status).toBe(409);
-		await db
-			.update(tables.providerModelVerification)
-			.set({
-				checks: stored!.checks.map((check) => ({
-					...check,
-					status: "passed" as const,
-				})),
+				// Post-quantum TLS only warns for now, so a run without it lists.
+				checks: stored!.checks
+					.filter((check) => check.id !== "post_quantum_tls")
+					.map((check) => ({ ...check, status: "passed" as const })),
 			})
 			.where(eq(tables.providerModelVerification.id, stored!.id));
 		const created = await app.request(
