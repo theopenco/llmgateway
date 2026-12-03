@@ -189,7 +189,7 @@ export default async function EuPage() {
 						regions. Billing metadata is stored in the US.
 					</p>
 					<div className="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
-						<Button size="lg">
+						<Button size="lg" asChild>
 							<AuthLink href="/signup">Start free</AuthLink>
 						</Button>
 						<Button size="lg" variant="outline" asChild>
@@ -272,7 +272,7 @@ export default async function EuPage() {
 								<p className="font-semibold">EU deployments only</p>
 								<p className="mt-1 text-sm text-muted-foreground">
 									Each request is routed among the model&apos;s EU deployments
-									and never leaves them.
+									with no fallback outside them.
 								</p>
 							</li>
 							<li className="rounded-lg border bg-card p-4">
@@ -389,7 +389,7 @@ export default async function EuPage() {
 							Create a key, switch the base URL, and keep the rest of your code.
 						</p>
 						<div className="mt-6 flex flex-col justify-center gap-3 sm:flex-row">
-							<Button size="lg">
+							<Button size="lg" asChild>
 								<AuthLink href="/signup">Start free</AuthLink>
 							</Button>
 							<Button size="lg" variant="outline" asChild>
