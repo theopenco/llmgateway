@@ -217,7 +217,9 @@ export default async function MorphPartnerPage() {
 								</Link>
 							</Badge>
 							<h1 className="font-display text-3xl font-bold tracking-tight text-balance md:text-5xl">
-								Morph is now boarding on LLM Gateway
+								{isLive
+									? "Morph is now live on LLM Gateway"
+									: "Morph is now boarding on LLM Gateway"}
 							</h1>
 							<p className="mx-auto max-w-2xl text-balance text-sm text-muted-foreground md:text-base">
 								Morph runs open models on an inference stack built for coding
