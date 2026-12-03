@@ -362,6 +362,22 @@ export function buildWebSearchCallItem(
 	};
 }
 
+const DATA_IMAGE_HEADER = /^data:image\/[\w+.-]+;base64$/;
+
+/**
+ * The base64 payload of an image data URL, or null. Generated images run to
+ * several megabytes, so split on the comma rather than capturing the payload
+ * with a regex, which exhausts the stack on inputs that size.
+ */
+export function getDataImageBase64(url: string): string | null {
+	const comma = url.indexOf(",");
+	if (comma === -1 || !DATA_IMAGE_HEADER.test(url.slice(0, comma))) {
+		return null;
+	}
+	const base64 = url.slice(comma + 1);
+	return base64.length > 0 ? base64 : null;
+}
+
 /**
  * Converts a chat completions response to Responses API format.
  */
@@ -523,15 +539,15 @@ export function convertChatResponseToResponses(
 		if (typeof url !== "string") {
 			continue;
 		}
-		const match = url.match(/^data:image\/[\w+.-]+;base64,(.+)$/s);
-		if (!match) {
+		const base64 = getDataImageBase64(url);
+		if (!base64) {
 			continue;
 		}
 		output.push({
 			type: "image_generation_call",
 			id: `ig_${shortid(24)}`,
 			status: "completed",
-			result: match[1],
+			result: base64,
 		});
 	}
 
