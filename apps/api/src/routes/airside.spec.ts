@@ -1789,6 +1789,35 @@ describe("airside provider portal", () => {
 		);
 	});
 
+	it("persists structured JSON, reasoning budget and web search edits", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		const flags = {
+			jsonOutputSchema: true,
+			reasoningMaxTokens: true,
+			webSearch: true,
+		};
+		const patch = async () =>
+			await app.request(
+				`/airside/models/${model.id}`,
+				json(cookie, { reasoning: true, ...flags }, "PATCH"),
+			);
+
+		// Raising them is gated like any other capability.
+		expect((await patch()).status).toBe(409);
+		await passPreflight(model.id);
+		const res = await patch();
+		expect(res.status).toBe(200);
+		expect((await res.json()).model).toMatchObject(flags);
+		const row = await db.query.providerDraftModel.findFirst({
+			where: { id: { eq: model.id } },
+		});
+		expect(row).toMatchObject(flags);
+	});
+
 	it("lists a listing's preflight history without naming our reviewers", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -1985,12 +2014,9 @@ describe("airside provider portal", () => {
 				"PATCH",
 			),
 		);
-		expect(verificationGated.status).toBe(200);
-		expect((await verificationGated.json()).model).toMatchObject({
-			jsonOutputSchema: false,
-			reasoningMaxTokens: false,
-			webSearch: false,
-		});
+		// Raised capabilities need a preflight instead of being dropped.
+		expect(verificationGated.status).toBe(409);
+		expect((await verificationGated.json()).message).toContain("Run preflight");
 
 		// A second filing can't be submitted while one is pending.
 		const doubleFiling = await app.request(
