@@ -2435,16 +2435,35 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// that commits but reports an error is retried or redelivered, and
 		// ON CONFLICT (id) DO NOTHING then skips it instead of billing it twice.
 		// The gateway assigns ids; older queued messages may lack one.
-		const queued = message.map((i) => JSON.parse(i) as QueuedLogData);
-		let assignedIds = false;
+		// An unparseable message would otherwise be redelivered forever and stall
+		// this loop, so it is dropped.
+		const queued: QueuedLogData[] = [];
+		let rewriteClaim = false;
+		for (const item of message) {
+			try {
+				queued.push(JSON.parse(item) as QueuedLogData);
+			} catch (parseError) {
+				rewriteClaim = true;
+				logger.error(
+					"Dropping unparseable log queue message",
+					parseError instanceof Error
+						? parseError
+						: new Error(String(parseError)),
+				);
+			}
+		}
 		for (const row of queued) {
 			if (!row.id) {
 				row.id = shortid();
-				assignedIds = true;
+				rewriteClaim = true;
 			}
 		}
-		if (assignedIds) {
+		if (rewriteClaim) {
 			requeueItems = queued.map((row) => JSON.stringify(row));
+			if (queued.length === 0) {
+				await ackLogBatch(consumerId);
+				return 0;
+			}
 			await replaceClaimed(LOG_QUEUE, consumerId, requeueItems);
 		}
 
@@ -2482,10 +2501,10 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 				recordLogInsertSuccess();
 				const skipped = logData.length - inserted.length;
 				logger.info(
-					`Processed log batch: ${message.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
+					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
 				);
 				await ackLogBatch(consumerId);
-				return message.length; // Success, exit function
+				return logData.length; // Success, exit function
 			} catch (insertError) {
 				lastError =
 					insertError instanceof Error

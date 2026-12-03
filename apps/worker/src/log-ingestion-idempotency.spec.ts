@@ -250,6 +250,24 @@ describe("log ingestion idempotency", () => {
 		expect(await orgCredits()).toBe("99.99");
 	});
 
+	it("drops unparseable messages instead of redelivering them", async () => {
+		const message = queuedLog({ id: `idem-log-${randomUUID()}` });
+		await redisClient.lpush(LOG_QUEUE, "{not json");
+		await publishToQueue(LOG_QUEUE, message);
+
+		expect(await processLogQueue()).toBe(1);
+		expect(await logsFor(message.requestId)).toHaveLength(1);
+
+		await redisClient.lpush(LOG_QUEUE, "{not json");
+		expect(await processLogQueue()).toBe(0);
+		expect(await redisClient.llen(LOG_QUEUE)).toBe(0);
+		expect(
+			await redisClient.exists(
+				queueProcessingKey(LOG_QUEUE, queueConsumerId(0)),
+			),
+		).toBe(0);
+	});
+
 	it("leaves a live consumer's batch alone", async () => {
 		await publishToQueue(LOG_QUEUE, queuedLog());
 		await claimFromQueue(LOG_QUEUE, "live-host:1:0", 100);
