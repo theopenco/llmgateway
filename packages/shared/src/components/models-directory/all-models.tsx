@@ -1399,7 +1399,8 @@ export function AllModels({
 	const urlCategory = searchParams.get("category");
 
 	// The status chips are single-select: `?status=` holds at most one value.
-	// Legacy links retain their inclusive visibility independently of status.
+	// A legacy `?deactivated=true` link keeps its inclusive "show deactivated
+	// too" view unless an explicit status chip is also set.
 	function getStatusFilterFromUrl(
 		searchParams: URLSearchParams,
 	): ModelMappingStatus | null {
@@ -1445,7 +1446,9 @@ export function AllModels({
 			capabilities,
 			selectedProvider: searchParams.get("provider") ?? "all",
 			status: getStatusFilterFromUrl(searchParams),
-			showDeactivated: searchParams.get("deactivated") === "true",
+			showDeactivated:
+				searchParams.get("deactivated") === "true" &&
+				getStatusFilterFromUrl(searchParams) === null,
 			source: searchParams.get("source") ?? "all",
 			eligibleOnly: searchParams.get("eligibility") === "eligible",
 			inputPrice: {
@@ -3291,6 +3294,7 @@ export function AllModels({
 													Object.values(filters.capabilities).filter(Boolean)
 														.length,
 													filters.status ? 1 : 0,
+													filters.showDeactivated ? 1 : 0,
 													filters.source && filters.source !== "all" ? 1 : 0,
 													filters.eligibleOnly ? 1 : 0,
 													[
