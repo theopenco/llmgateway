@@ -837,7 +837,16 @@ describe("airside provider portal", () => {
 			gdpr: null,
 			soc2: 1,
 			iso27001: false,
+			hipaa: null,
 		});
+		expect((await facts()).dataPolicy.hipaa).toBeUndefined();
+
+		const hipaa = await patch({ hipaa: true });
+		expect(hipaa.status).toBe(200);
+		expect((await hipaa.json()).claim.profile.hipaa).toBe(true);
+		expect((await listed()).airsideProfile.compliance.hipaa).toBe(true);
+		expect((await facts()).dataPolicy.hipaa).toBe(true);
+		expect((await patch({ hipaa: null })).status).toBe(200);
 		expect((await facts()).dataPolicy).toMatchObject({
 			apiTraining: false,
 			gdpr: true,
@@ -6142,6 +6151,7 @@ describe("airside provider portal", () => {
 				gdpr: null,
 				soc2: 0,
 				iso27001: null,
+				hipaa: null,
 			},
 			compliance: null,
 		});
