@@ -18,9 +18,15 @@ We publish an official **Helm chart** that deploys the gateway, API, UI, and wor
 
 The chart is published as an OCI artifact on GitHub Container Registry:
 
+The chart requires an auth secret, so set the secrets on install:
+
 ```bash
-helm install llmgateway oci://ghcr.io/theopenco/charts/llmgateway
+helm install llmgateway oci://ghcr.io/theopenco/charts/llmgateway \
+  --set auth.authSecret="$(openssl rand -base64 32)" \
+  --set auth.gatewayApiKeyHashSecret="$(openssl rand -base64 32)"
 ```
+
+Save both generated values (they are in the chart-managed Secret) and pass the same ones on every reinstall or upgrade: a new `gatewayApiKeyHashSecret` makes stored provider keys unreadable. For production, use [`existingSecret`](#keep-credentials-in-a-secret).
 
 This installs the latest published version. To pin to a specific release, append `--version <version>`, matching a published release tag without the `v` prefix (e.g. `1.2.3`).
 
@@ -29,11 +35,24 @@ This installs the latest published version. To pin to a specific release, append
 Provide a `values.yaml` to point the chart at your managed database and cache and to set your secrets:
 
 ```yaml
-config:
-  AUTH_SECRET: "your-secret-key-here"
-  GATEWAY_API_KEY_HASH_SECRET: "your-api-key-hash-secret-here"
-  DATABASE_URL: "postgres://user:password@your-managed-host:5432/llmgateway"
-  REDIS_URL: "redis://your-managed-host:6379"
+auth:
+  # Generate with `openssl rand -base64 32`; the API refuses to start with a placeholder
+  authSecret: "your-secret-key-here"
+  gatewayApiKeyHashSecret: "your-api-key-hash-secret-here"
+postgresql:
+  enabled: false
+externalPostgresql:
+  host: "your-managed-host"
+  port: 5432
+  user: "user"
+  password: "password"
+  database: "llmgateway"
+redis:
+  enabled: false
+externalRedis:
+  host: "your-managed-host"
+  port: 6379
+llmProviders:
   LLM_OPENAI_API_KEY: "sk-..."
   LLM_ANTHROPIC_API_KEY: "sk-ant-..."
 ```
@@ -41,6 +60,32 @@ config:
 ```bash
 helm install llmgateway oci://ghcr.io/theopenco/charts/llmgateway -f values.yaml
 ```
+
+### Keep credentials in a Secret
+
+For production, keep credentials out of `values.yaml`. Create a Secret yourself (or sync one with the External Secrets Operator) and point `existingSecret` at it:
+
+```bash
+kubectl create secret generic llmgateway-secrets \
+  --from-literal=DATABASE_URL='postgres://user:password@your-managed-host:5432/llmgateway' \
+  --from-literal=AUTH_SECRET='your-secret-key-here' \
+  --from-literal=GATEWAY_API_KEY_HASH_SECRET='your-api-key-hash-secret-here' \
+  --from-literal=LLM_OPENAI_API_KEY='sk-...'
+```
+
+```yaml
+existingSecret: "llmgateway-secrets"
+postgresql:
+  enabled: false
+externalPostgresql:
+  host: "your-managed-host"
+redis:
+  enabled: false
+externalRedis:
+  host: "your-managed-host"
+```
+
+The chart then skips creating its own Secret, so this one must hold every secret key the services read: `DATABASE_URL`, `AUTH_SECRET`, `GATEWAY_API_KEY_HASH_SECRET`, your `LLM_*` provider keys, and `REDIS_PASSWORD` if your Redis requires one. Leave `auth`, `externalPostgresql.password` and `llmProviders` unset.
 
 ## Enterprise license
 

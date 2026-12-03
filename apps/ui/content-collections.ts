@@ -59,7 +59,12 @@ const blog = defineCollection({
 		date: z.string(),
 		updatedAt: z.string().optional(),
 		author: z
-			.object({ name: z.string(), url: z.string().url().optional() })
+			.object({
+				name: z.string(),
+				url: z.string().url().optional(),
+				// Shown on the author's /blog/author page.
+				bio: z.string().optional(),
+			})
 			.optional(),
 		title: z.string(),
 		summary: z.string(),
@@ -139,6 +144,13 @@ const migrations = defineCollection({
 		date: z.string(),
 		updatedAt: z.string().optional(),
 		fromProvider: z.string(),
+		// 1200x630 artwork used as the OpenGraph card, with `label` drawn on top.
+		ogImage: z
+			.object({
+				src: z.string(),
+				label: z.string(),
+			})
+			.optional(),
 	}),
 	transform: (document) => withRoutingDefaults(document),
 });

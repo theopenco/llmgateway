@@ -5,6 +5,11 @@ date: 2026-02-10
 title: "20% Off All Alibaba Cloud Qwen Models on LLM Gateway"
 summary: "LLM Gateway partners with Alibaba Cloud to bring you 20% off 26 Qwen AI models — including Qwen3 Max, Qwen3 Coder, QwQ reasoning, vision-language, and image generation models."
 categories: ["Announcements"]
+faqs:
+  - question: "What did the Alibaba Cloud partnership announce?"
+    answer: "On February 10, 2026, LLM Gateway announced a 20% discount on Alibaba Cloud Qwen models. Discounts change over time, so check the model pages for current prices."
+  - question: "Did the Qwen discount need a promo code?"
+    answer: "No. The post says the discount was applied automatically to every request."
 image:
   src: "/blog/alibaba-announcement.png"
   alt: "20% Off All Alibaba Cloud Qwen Models on LLM Gateway"
@@ -15,6 +20,8 @@ image:
 We're excited to announce our partnership with **Alibaba Cloud** — one of the world's largest cloud providers and the company behind the Qwen family of AI models.
 
 Starting today, every Alibaba Cloud model on LLM Gateway comes with a **20% discount** applied automatically. No promo codes, no special configuration. Just lower prices on 26 Qwen models across chat, coding, reasoning, vision, and image generation.
+
+_Update (October 2026): Many of the models listed below have since been retired, and prices may have changed. See [Alibaba Cloud models](/models?provider=alibaba) for current availability and pricing._
 
 ## Why Qwen Models
 
@@ -105,7 +112,7 @@ curl https://api.llmgateway.io/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "alibaba/qwen3-max-2026-01-23",
+    "model": "alibaba/qwen-max",
     "messages": [{"role": "user", "content": "Hello!"}]
   }'
 ```
@@ -122,6 +129,6 @@ If you have questions, reach out on [GitHub](https://github.com/theopenco/llmgat
 
 ---
 
-**[Browse all discounted models](/models?discounted=true)** | **[Try Qwen3 Max in the Playground](https://lounge.llmgateway.io/?model=alibaba/qwen3-max-2026-01-23)** | **[Get started](/signup)**
+**[Browse all discounted models](/models?discounted=true)** | **[Try Qwen Max in the Playground](https://lounge.llmgateway.io/?model=alibaba/qwen-max)** | **[Get started](/signup)**
 
 <BlogCta variant="gateway" location="bottom" />

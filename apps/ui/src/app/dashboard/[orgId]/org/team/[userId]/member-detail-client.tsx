@@ -33,10 +33,12 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/lib/components/table";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode, pickCost, pickRequests } from "@/lib/usage-mode";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { Route } from "next";
 
@@ -76,8 +78,8 @@ export function MemberDetailClient() {
 	const currentUserRole = teamData?.members.find(
 		(member) => member.userId === user?.id,
 	)?.role;
-	const isAdmin = currentUserRole === "owner" || currentUserRole === "admin";
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isAdmin = isOrganizationAdmin(currentUserRole);
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 	const showUsage = isEnterprise && isAdmin;
 
 	useEffect(() => {
@@ -321,10 +323,15 @@ export function MemberDetailClient() {
 				)}
 
 				{!isEnterprise ? (
-					<EnterpriseFeatureCard description="Per-member usage analytics are available on the Enterprise plan">
-						Upgrade to Enterprise to see this member's cost, tokens, requests,
-						and the models, providers, and apps they use most — over any time
-						period.
+					<EnterpriseFeatureCard
+						description={
+							selectedOrganization?.enterpriseAccess === true
+								? "Per-member usage analytics are not included in your Enterprise plan"
+								: "Per-member usage analytics are available on the Enterprise plan"
+						}
+					>
+						See this member's cost, tokens, requests, and the models, providers,
+						and apps they use most — over any time period.
 					</EnterpriseFeatureCard>
 				) : !isAdmin ? (
 					<Card className="max-w-2xl">
@@ -381,7 +388,7 @@ export function MemberDetailClient() {
 						<CostByModelCard
 							activity={activity}
 							loading={isLoading}
-							description={`Top models by cost for ${memberName}`}
+							description={`Top models for ${memberName}`}
 						/>
 
 						<Card>

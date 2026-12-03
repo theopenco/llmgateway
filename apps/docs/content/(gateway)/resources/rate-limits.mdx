@@ -39,6 +39,10 @@ The default limits (requests per minute, per organization) are:
 | [Key and DevPass usage](/developers/devpass-usage) | `/v1/key`                  | 1200           |
 | Credits                                            | `/v1/credits`              | 300            |
 | AI SDK protocol                                    | `/v*/ai`                   | 600            |
+| [Batch](/features/batch) file uploads              | `POST /v1/files`           | 30             |
+| Batch files (list, read, download, delete)         | `/v1/files`                | 300            |
+| Batch creation and cancellation                    | `POST /v1/batches`         | 60             |
+| Batches (list, read)                               | `/v1/batches`              | 600            |
 
 <Callout type="info">
 	**[Enterprise](https://llmgateway.io/enterprise) organizations are exempt**
@@ -111,6 +115,10 @@ Dev plans cover text inference only: **chat completions (including the AI SDK pr
 | Key                  | 120            | 120             |
 | Credits              | 120            | 30              |
 | AI SDK protocol      | 120            | 60              |
+| Batch file uploads   | 10             | 5               |
+| Batch files          | 60             | 30              |
+| Batch creation       | 20             | 10              |
+| Batches              | 120            | 60              |
 
 ### Enterprise
 
@@ -123,7 +131,7 @@ Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have 
 
 ## Concurrent Request Limits
 
-Separately from the per-minute request limits above, each organization has one fleet-wide budget of **concurrent in-flight requests** across all inference endpoints (chat completions, messages, responses, embeddings, moderations, rerank, Decisions, System One, search, OCR, images, speech, transcriptions, videos, and the AI SDK surface). A slot is held for a request's full lifetime — including the entire duration of a streamed response — and freed when the response finishes or the connection closes.
+Separately from the per-minute request limits above, each organization has one fleet-wide budget of **concurrent in-flight requests** across all inference endpoints (chat completions, messages, responses, embeddings, moderations, rerank, Decisions, System One, search, OCR, images, speech, transcriptions, videos, and the AI SDK surface) and batch file uploads. A slot is held for a request's full lifetime — including the entire duration of a streamed response — and freed when the response finishes or the connection closes.
 
 This bounds what a per-minute limit cannot: long-running requests. Six hundred requests per minute that each stream for two minutes hold 1,200 connections open; the concurrency budget is what keeps that pile-up from exhausting shared gateway capacity.
 
@@ -172,10 +180,12 @@ For organizations with **zero credits**:
 
 ### Elevated Rate Limits
 
-For organizations that have **purchased at least some credits**:
+For organizations with a **positive credit balance**:
 
 - **20 requests per minute** per free model
 - Resets every minute
+
+The check is on the current balance, not purchase history: an organization that spends its balance down to $0 drops back to the base limits until it tops up again.
 
 <Callout type="info">
 	When using free models with elevated limits, your credits will **not** be
@@ -187,9 +197,11 @@ For organizations that have **purchased at least some credits**:
 
 LLMGateway uses configured provider/model caps to route requests away from providers that have reached their allowance. If you pin a provider and disable fallback, reaching one of these gateway-enforced caps can return `429`.
 
+Caps limit requests per minute or day (RPM/RPD) or prompt + completion tokens per minute or day (TPM/TPD). Tokens are counted once a request completes, so the request that crosses a token cap still finishes.
+
 Administrators can edit existing global and organization-specific provider/model caps in the admin dashboard. Choose **Edit** beside a rule, adjust its settings, and select **Save Changes**. Saving updates the existing rule without deleting it or explicitly resetting usage counters.
 
-A **soft** cap preserves existing [session pins](/features/sessions). A **lax** cap also allows explicit `provider/model` requests, including first requests and requests without a session. Automatic routing and cross-provider fallback respect lax caps even when every provider is capped. A zero cap keeps these exemptions: soft permits only existing pins, lax also permits explicit provider requests, and strict permits none. This applies to both global and organization-specific admin caps. Exempt requests still count, and every exceeded RPM/RPD window must allow the exemption. See [Global Provider Rate Limits](/features/routing#global-provider-rate-limits).
+A **soft** cap preserves existing [session pins](/features/sessions). A **lax** cap also allows explicit `provider/model` requests, including first requests and requests without a session. Automatic routing and cross-provider fallback respect lax caps even when every provider is capped. A zero cap keeps these exemptions: soft permits only existing pins, lax also permits explicit provider requests, and strict permits none. This applies to both global and organization-specific admin caps. Exempt requests still count, and every exceeded window must allow the exemption. See [Global Provider Rate Limits](/features/routing#global-provider-rate-limits).
 
 Rate limits returned by an upstream provider are treated as provider errors and are eligible for retries or [fallback routing](/features/routing), subject to your routing configuration and available providers. Upstream `Retry-After` and rate-limit headers are never forwarded to clients, including when retries are exhausted. Provider-scoped quota headers (`X-RateLimit-*-Provider*`) are not exposed.
 
@@ -197,7 +209,7 @@ Rate limits returned by an upstream provider are treated as provider errors and 
 
 All rate-limit response headers describe limits enforced by **LLMGateway**.
 
-Successful authenticated responses carry the organization requests-per-minute (RPM) policy, remaining request quota, and reset delay only when they passed an RPM quota check. Anonymous requests, enterprise RPM exemptions, and disabled or unavailable RPM limiters omit these headers on success.
+Successful authenticated responses carry the organization requests-per-minute (RPM) policy, remaining request quota, and reset delay only when they passed an RPM quota check. Anonymous requests, enterprise RPM exemptions, and disabled or unavailable RPM limiters omit these headers on success. The quota is your effective limit, including your trust tier's multiplier.
 
 ```http
 RateLimit-Policy: "requests";q=600;w=60
@@ -288,5 +300,6 @@ How `529` differs from `429`:
 <Callout type="success">
 	Adding even a small amount of credits to your account (e.g., $10) will
 	immediately upgrade your free model rate limits from 5 requests per 10 minutes
-	to 20 requests per minute (free-model use still requires a verified email).
+	to 20 requests per minute, for as long as your credit balance stays above zero
+	(free-model use still requires a verified email).
 </Callout>

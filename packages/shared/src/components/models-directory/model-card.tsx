@@ -19,6 +19,7 @@ import {
 	Eye,
 	FileText,
 	Info,
+	Layers,
 	Linkedin,
 	ListFilter,
 	Radio,
@@ -66,7 +67,12 @@ import {
 	formatPerSecondPriceLabel,
 	formatPerUnitPrice,
 } from "./format";
-import { getMappingCapabilities } from "./mapping-capabilities";
+import {
+	BATCH_DOCS_URL,
+	batchSupportDescription,
+	getMappingCapabilities,
+	hasBatchSupport,
+} from "./mapping-capabilities";
 import { ModelCodeExampleDialog } from "./model-code-example-dialog";
 import { ModelStatusBadge } from "./model-status-badge";
 import {
@@ -199,6 +205,7 @@ const MAPPING_CAPABILITY_ICONS = {
 	webSearch: Search,
 	realtime: Radio,
 	rerank: ListFilter,
+	batchEndpoints: Layers,
 } satisfies Record<(typeof MAPPING_CAPABILITIES)[number]["key"], typeof Zap>;
 
 export function ModelCard({
@@ -325,7 +332,7 @@ export function ModelCard({
 			}
 			map.get(key)!.mappings.push(provider);
 		}
-		// Providers with a marketing badge (e.g. SCX.ai "Up to 4x faster") first
+		// Providers with a marketing badge first
 		return Array.from(map.values()).sort(
 			(a, b) =>
 				Number(Boolean(b.providerInfo?.modelCardBadge)) -
@@ -410,6 +417,25 @@ export function ModelCard({
 							>
 								{model.family}
 							</Badge>
+							{model.virtualModelTarget && (
+								<Tooltip>
+									<TooltipTrigger asChild>
+										<Badge
+											variant="outline"
+											className="text-[10px]"
+											tabIndex={0}
+										>
+											Virtual model
+										</Badge>
+									</TooltipTrigger>
+									<TooltipContent>
+										<p>
+											Currently {model.virtualModelTarget}. The served version
+											and pricing may change.
+										</p>
+									</TooltipContent>
+								</Tooltip>
+							)}
 							{model.premium && (
 								<Badge className="text-[10px] px-2 py-0.5 font-semibold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
 									<Gem className="h-2.5 w-2.5" />
@@ -743,6 +769,12 @@ export function ProviderSection({
 	const hasImageCostEstimate = hasEstimatedImageCost(activeMapping);
 	const shouldShowTokenPricing =
 		!isImageGen || showTokenPricing || !hasImageCostEstimate;
+	const ocrPagePrice = parseFloat(activeMapping.ocrPagePrice ?? "0");
+	// OCR is billed per page; its zero token prices would read as "free".
+	const isOcrPagePriced =
+		ocrPagePrice > 0 &&
+		!(parseFloat(activeMapping.inputPrice ?? "0") > 0) &&
+		!(parseFloat(activeMapping.outputPrice ?? "0") > 0);
 	const timeBasedPrices = activeMapping.peakPricing?.[timeBasedPricingMode];
 	const displayedInputPrice =
 		timeBasedPrices?.inputPrice ?? activeMapping.inputPrice;
@@ -808,6 +840,29 @@ export function ProviderSection({
 							{providerInfo.modelCardBadge}
 						</Badge>
 					)}
+					{hasBatchSupport(activeMapping) && (
+						<Tooltip>
+							<TooltipTrigger asChild>
+								<a
+									href={BATCH_DOCS_URL}
+									target="_blank"
+									rel="noopener noreferrer"
+									onClick={(e) => e.stopPropagation()}
+									aria-label={`Batch API: ${batchSupportDescription(activeMapping.batchEndpoints)}`}
+									className="shrink-0"
+								>
+									<Badge className="text-[10px] px-1.5 py-0 h-4 gap-1 font-semibold whitespace-nowrap bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-300 border border-fuchsia-500/20 hover:bg-fuchsia-500/15">
+										<Layers className="h-2.5 w-2.5" aria-hidden="true" />
+										Batch
+									</Badge>
+								</a>
+							</TooltipTrigger>
+							<TooltipContent side="top" className="max-w-xs text-xs">
+								{batchSupportDescription(activeMapping.batchEndpoints)} Learn
+								more in the Batch API docs.
+							</TooltipContent>
+						</Tooltip>
+					)}
 					{headerExtra}
 				</div>
 				<div className="flex items-center gap-1 shrink-0">
@@ -818,7 +873,10 @@ export function ProviderSection({
 						>
 							<button
 								type="button"
-								onClick={() => setSelectedServiceTierId("standard")}
+								onClick={(e) => {
+									e.stopPropagation();
+									setSelectedServiceTierId("standard");
+								}}
 								className={cn(
 									"inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] font-medium leading-none transition-colors",
 									activeServiceTierId === "standard"
@@ -846,7 +904,10 @@ export function ProviderSection({
 									<button
 										key={tier.id}
 										type="button"
-										onClick={() => setSelectedServiceTierId(tier.id)}
+										onClick={(e) => {
+											e.stopPropagation();
+											setSelectedServiceTierId(tier.id);
+										}}
 										className={cn(
 											"inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10px] font-medium leading-none transition-colors",
 											isSelected
@@ -1187,6 +1248,40 @@ export function ProviderSection({
 							})()}
 						</div>
 					</div>
+				) : isOcrPagePriced ? (
+					(() => {
+						const discountNum = discountFraction(activeMapping.discount);
+						const perThousandPages =
+							ocrPagePrice * 1000 * serviceTierMultiplier;
+						const formatPages = (value: number) => `$${value.toFixed(2)}`;
+						return (
+							<div className="rounded-md bg-muted/40 border border-border/30 p-2.5">
+								<div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
+									Per Page Pricing
+								</div>
+								<div className="flex justify-between text-sm">
+									<span className="text-muted-foreground">OCR</span>
+									<span className="font-semibold tabular-nums">
+										{discountNum > 0 ? (
+											<>
+												<span className="line-through text-muted-foreground mr-1 text-xs">
+													{formatPages(perThousandPages)}
+												</span>
+												<span className="text-green-600">
+													{formatPages(perThousandPages * (1 - discountNum))}
+												</span>
+											</>
+										) : (
+											formatPages(perThousandPages)
+										)}
+										<span className="text-muted-foreground text-xs ml-0.5">
+											/1K pages
+										</span>
+									</span>
+								</div>
+							</div>
+						);
+					})()
 				) : activeMapping.inputAudioHourPrice &&
 				  parseFloat(activeMapping.inputAudioHourPrice) > 0 &&
 				  !(parseFloat(activeMapping.inputPrice ?? "0") > 0) &&
@@ -1249,7 +1344,10 @@ export function ProviderSection({
 											<button
 												key={mode}
 												type="button"
-												onClick={() => setTimeBasedPricingMode(mode)}
+												onClick={(e) => {
+													e.stopPropagation();
+													setTimeBasedPricingMode(mode);
+												}}
 												className={cn(
 													"h-6 rounded px-2 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1",
 													isSelected
@@ -1308,6 +1406,7 @@ export function ProviderSection({
 											<TooltipTrigger asChild>
 												<button
 													type="button"
+													onClick={(e) => e.stopPropagation()}
 													className="ml-1 inline-flex align-middle text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
 													aria-label="Show schedule in your time zone"
 												>
@@ -1342,7 +1441,13 @@ export function ProviderSection({
 										OCR
 									</span>
 									<span className="font-mono tabular-nums text-sm">
-										${(Number(activeMapping.ocrPagePrice) * 1000).toFixed(2)}
+										$
+										{(
+											ocrPagePrice *
+											1000 *
+											serviceTierMultiplier *
+											(1 - discountFraction(activeMapping.discount))
+										).toFixed(2)}
 										<span className="text-muted-foreground text-xs">
 											{" "}
 											/1K pages
@@ -1660,7 +1765,12 @@ export function ProviderSection({
 							parseFloat(activeMapping.webSearchPrice) > 0 &&
 							(() => {
 								const original = parseFloat(activeMapping.webSearchPrice);
-								const discountNum = discountFraction(activeMapping.discount);
+								const discountNum =
+									activeMapping.discountExcludedCostTypes?.includes(
+										"web_search",
+									)
+										? 0
+										: discountFraction(activeMapping.discount);
 								return (
 									<span>
 										+{" "}

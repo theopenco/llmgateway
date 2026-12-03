@@ -2,12 +2,13 @@ import {
 	googleProviderSupportsAudioFormat,
 	mappingSupportsToolChoice,
 } from "@llmgateway/actions";
+import { supportsWebSearch } from "@llmgateway/models";
 import {
 	routingExclusionReasonMessage,
 	type RoutingExclusionReason,
 } from "@llmgateway/shared";
 
-import { providerSupportsAnthropicSafeguards } from "./anthropic-safeguards.js";
+import { mappingSupportsAnthropicSafeguards } from "./anthropic-safeguards.js";
 
 import type {
 	ProviderModelMapping,
@@ -36,6 +37,8 @@ export interface ProviderFilterOptions {
 	/** Drop mappings that would downgrade tool_choice instead of preferring them. */
 	strictToolChoice?: boolean;
 	reasoningEffort?: string;
+	/** Provider a replay's bound reasoning pins; never ranked out by effort. */
+	reasoningPinnedProvider?: string;
 	reasoningMaxTokens?: number;
 	reasoningMode?: ReasoningMode;
 	noReasoning?: boolean;
@@ -160,52 +163,66 @@ export function preferToolChoiceCapableProviders(
 }
 
 /**
- * Narrow a pinned-model candidate list to the mappings whose context window
- * fits the request — but only when at least one of them does.
- *
- * Deployments of one model can serve very different windows (e.g. 1M on most
- * providers, 262k on another). Without this, a long prompt can be routed to a
- * short-window deployment and fail upstream with a non-retryable
- * context_length_exceeded 400.
- *
- * Mappings with an unknown context size are kept — deliberately unlike auto
- * routing, which assumes 8192 for them: there another model can take the
- * request, here dropping them could empty the list for a pinned model.
- * When nothing fits, the list is returned unchanged so the upstream error
- * stays the source of truth (the estimate is a heuristic).
- *
- * Like `preferToolChoiceCapableProviders`, an exclusion is recorded per
- * provider id only when none of its (regional) mappings fit.
+ * Whether a mapping states that it accepts the requested reasoning effort. A
+ * non-reasoning mapping honours `none` by definition.
  */
-export function preferContextFittingProviders(
+function declaresReasoningEffort(
+	provider: ProviderModelMapping,
+	effort: string,
+): boolean {
+	if (effort === "none" && provider.reasoning !== true) {
+		return true;
+	}
+	return (
+		provider.reasoningEfforts?.some((declared) => declared === effort) === true
+	);
+}
+
+/**
+ * Narrow a candidate list to the mappings that declare the requested reasoning
+ * effort — but only when at least one of them does.
+ *
+ * `getProviderFilterReasons` lets reasoning mappings without declared efforts
+ * through for every effort, while a mapping that declares its list is excluded
+ * from the efforts it omits. Without this preference, leaving the list empty
+ * would win more traffic than declaring it accurately. Undeclared mappings stay
+ * as the fallback when no declared one remains.
+ */
+export function preferDeclaredReasoningEffortProviders(
 	providers: ProviderModelMapping[],
-	requiredContextSize: number,
+	options: ProviderFilterOptions,
 	filteredOut?: FilteredProvider[],
 ): ProviderModelMapping[] {
-	if (requiredContextSize <= 0) {
+	const effort = options.reasoningEffort;
+	if (effort === undefined) {
 		return providers;
 	}
 
-	const fitting = providers.filter(
+	const declared = providers.filter(
 		(provider) =>
-			provider.contextSize === undefined ||
-			provider.contextSize >= requiredContextSize,
+			provider.providerId === options.reasoningPinnedProvider ||
+			declaresReasoningEffort(provider, effort),
 	);
-	if (fitting.length === 0 || fitting.length === providers.length) {
+	if (declared.length === 0 || declared.length === providers.length) {
 		return providers;
 	}
 
 	if (filteredOut) {
-		const fittingProviderIds = new Set(fitting.map((p) => p.providerId));
+		// Record a provider only when none of its mappings survived, as for
+		// tool_choice above.
+		const declaredProviderIds = new Set(declared.map((p) => p.providerId));
 		for (const provider of providers) {
-			if (!fittingProviderIds.has(provider.providerId)) {
+			if (!declaredProviderIds.has(provider.providerId)) {
 				recordFilteredProvider(filteredOut, provider.providerId, [
-					exclusionReason("context_size"),
+					exclusionReason(
+						"reasoning_effort",
+						"Does not declare support for the requested reasoning effort",
+					),
 				]);
 			}
 		}
 	}
-	return fitting;
+	return declared;
 }
 
 /**
@@ -220,7 +237,7 @@ export function getProviderFilterReasons(
 
 	if (
 		options.anthropicSafeguards &&
-		!providerSupportsAnthropicSafeguards(provider.providerId)
+		!mappingSupportsAnthropicSafeguards(provider)
 	) {
 		reasons.push(exclusionReason("anthropic_safeguards"));
 	}
@@ -232,8 +249,12 @@ export function getProviderFilterReasons(
 	// provider.
 	if (
 		options.reasoningEffort !== undefined &&
-		options.reasoningEffort !== "none" &&
-		provider.reasoning !== true
+		((options.reasoningEffort !== "none" && provider.reasoning !== true) ||
+			(provider.reasoning === true &&
+				provider.reasoningEfforts !== undefined &&
+				!provider.reasoningEfforts.some(
+					(effort) => effort === options.reasoningEffort,
+				)))
 	) {
 		reasons.push(exclusionReason("reasoning_effort"));
 	}
@@ -258,7 +279,7 @@ export function getProviderFilterReasons(
 	) {
 		reasons.push(exclusionReason("tool_choice"));
 	}
-	if (options.webSearchTool && provider.webSearch !== true) {
+	if (options.webSearchTool && !supportsWebSearch(provider)) {
 		reasons.push(exclusionReason("web_search"));
 	}
 	// Mappings that can only search on demand are no use to a request that

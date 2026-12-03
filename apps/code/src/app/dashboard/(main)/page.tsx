@@ -8,7 +8,7 @@ import { toast } from "sonner";
 
 import ApiKeySection from "@/app/dashboard/components/ApiKeySection";
 import UsageSummaryCard from "@/app/dashboard/components/UsageSummaryCard";
-import { plans } from "@/app/dashboard/plans";
+import { usePlans } from "@/app/dashboard/plans";
 import { useDevPlanStatus } from "@/app/dashboard/useDevPlanStatus";
 import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
@@ -41,6 +41,7 @@ export default function OverviewPage() {
 	} | null>(null);
 
 	const { data: devPlanStatus } = useDevPlanStatus();
+	const plans = usePlans();
 
 	const rotateApiKeyMutation = api.useMutation(
 		"post",
@@ -129,6 +130,23 @@ export default function OverviewPage() {
 				planPrice={currentPlanData?.price}
 				creditsUsed={creditsUsed}
 				creditsLimit={creditsLimit}
+				dailyCreditsUsed={parseFloat(
+					devPlanStatus.devPlanDailyCreditsUsed ?? "0",
+				)}
+				dailyLimit={parseFloat(devPlanStatus.devPlanDailyLimit ?? "0")}
+				dayResetsAt={devPlanStatus.devPlanDayResetsAt ?? null}
+				premiumCreditsUsed={parseFloat(
+					devPlanStatus.devPlanPremiumCreditsUsed ?? "0",
+				)}
+				premiumWeeklyLimit={parseFloat(
+					devPlanStatus.devPlanPremiumWeeklyLimit ?? "0",
+				)}
+				premiumWeekResetsAt={devPlanStatus.devPlanPremiumWeekResetsAt ?? null}
+				renewsAt={
+					devPlanStatus.devPlanCancelled
+						? null
+						: (devPlanStatus.devPlanExpiresAt ?? null)
+				}
 				paygEnabled={devPlanStatus.devPlanPaygEnabled ?? false}
 				regularCredits={parseFloat(devPlanStatus.regularCredits ?? "0")}
 			/>

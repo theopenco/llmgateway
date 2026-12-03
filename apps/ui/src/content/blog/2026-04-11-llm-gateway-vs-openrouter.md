@@ -2,12 +2,18 @@
 id: blog-llm-gateway-vs-openrouter
 slug: llm-gateway-vs-openrouter
 date: 2026-04-11
-title: "LLM Gateway vs OpenRouter: An Honest Comparison"
-summary: "A straightforward comparison of LLM Gateway and OpenRouter — features, pricing, and trade-offs — so you can pick the right one for your stack."
+updatedAt: "2026-11-10"
+title: "LLM Gateway vs OpenRouter: Fees, Models, Self-Hosting"
+summary: "LLM Gateway vs OpenRouter side by side: platform fees, bring-your-own-keys, model coverage, self-hosting, guardrails and routing, plus where OpenRouter is the better pick."
 categories: ["Guides"]
+faqs:
+  - question: "What is the difference between LLM Gateway and OpenRouter?"
+    answer: "Both give developers one API for many LLM providers. LLM Gateway is open source under AGPLv3 and can be self-hosted, and it lets you route requests through your own provider keys."
+  - question: "Can LLM Gateway be self-hosted?"
+    answer: "Yes. LLM Gateway is open source under AGPLv3, so you can run the platform on your own infrastructure."
 image:
   src: "/blog/llm-gateway-vs-openrouter.png"
-  alt: "LLM Gateway vs OpenRouter: An Honest Comparison"
+  alt: "LLM Gateway vs OpenRouter: Fees, Models, Self-Hosting"
   width: 1024
   height: 1024
 ---
@@ -34,7 +40,7 @@ This is an honest comparison. We built LLM Gateway, so we're biased — but we'l
 | Video generation      | Yes (Veo 3.1, multiple providers)                     | Limited                             |
 | AI SDK provider       | Yes (`@llmgateway/ai-sdk-provider`)                   | Yes (`@openrouter/ai-sdk-provider`) |
 | Pricing model         | 5% platform fee or BYOK (0% fee)                      | 5.5% credit fee (no token markup)   |
-| Free tier             | Yes (3 free models, 20 req/min)                       | Yes (limited free models)           |
+| Free tier             | Yes (free models, rate-limited)                       | Yes (limited free models)           |
 
 ## Where LLM Gateway Wins
 
@@ -61,18 +67,18 @@ With LLM Gateway, you can add your own provider API keys (OpenAI, Anthropic, Goo
 
 This matters for teams that already have provider contracts, volume discounts, or enterprise agreements.
 
-OpenRouter does support BYOK — but it adds a 5% fee on usage above 1M requests per month. With LLM Gateway, BYOK always carries zero gateway markup.
+OpenRouter does support BYOK. On pay-as-you-go it is free up to $25,000 of list-price inference a month, then costs 5% of what the same usage would cost on OpenRouter. With LLM Gateway, BYOK always carries zero gateway markup.
 
 ### Smart Routing Algorithm
 
-LLM Gateway's routing is data-driven. When you request a model without specifying a provider, the gateway scores all available providers using a weighted algorithm based on the last 5 minutes of real metrics:
+LLM Gateway's routing is data-driven. When you request a model without specifying a provider, the gateway scores all available providers using a weighted algorithm based on real metrics from a rolling %routing.history.windowMinutes%-minute window that weights the last few minutes most:
 
-- **Uptime (50%)** — Prioritizes reliable providers
-- **Throughput (20%)** — Favors faster generation speed
-- **Price (20%)** — Considers cost efficiency
-- **Latency (10%)** — Time to first token (streaming only)
+- **Price (weight %routing.weights.price%)** — Considers cost efficiency
+- **Uptime (weight %routing.weights.uptime%)** — Prioritizes reliable providers
+- **Throughput (weight %routing.weights.throughput%)** — Favors faster generation speed
+- **Latency (weight %routing.weights.latency%)** — Time to first token (streaming only)
 
-Providers below 95% uptime receive an exponential penalty. At 80% uptime, the penalty is ~0.62. At 50%, it's ~5.61. Unreliable providers are aggressively deprioritized.
+Providers below %routing.thresholds.uptimePenalty%% uptime receive a quadratic penalty. At 80% uptime, the penalty is ~%routing.uptimePenaltyAt.80%. At 50%, it's ~%routing.uptimePenaltyAt.50%. Unreliable providers are aggressively deprioritized.
 
 The system also uses epsilon-greedy exploration (1% of requests) to test underutilized providers and adapt to changing conditions.
 

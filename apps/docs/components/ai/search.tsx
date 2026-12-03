@@ -120,18 +120,38 @@ const StorageKeyInput = "__ai_search_input";
 // per-keystroke draft persistence instead of writing on every input event.
 let persistTimer: ReturnType<typeof setTimeout> | undefined;
 
+// localStorage throws outright in Safari Private Browsing and when site data
+// is blocked; draft persistence is best-effort and must never crash the panel.
+function readStoredInput(): string {
+	try {
+		return localStorage.getItem(StorageKeyInput) ?? "";
+	} catch {
+		return "";
+	}
+}
+
+function clearStoredInput() {
+	try {
+		localStorage.removeItem(StorageKeyInput);
+	} catch {
+		// Ignore blocked storage.
+	}
+}
+
 function persistInput(value: string) {
 	clearTimeout(persistTimer);
 	persistTimer = setTimeout(() => {
-		localStorage.setItem(StorageKeyInput, value);
+		try {
+			localStorage.setItem(StorageKeyInput, value);
+		} catch {
+			// Ignore blocked storage.
+		}
 	}, 300);
 }
 
 export function AISearchInput(props: ComponentProps<"form">) {
 	const { status, sendMessage, stop } = useChatContext();
-	const [input, setInput] = useState(
-		() => localStorage.getItem(StorageKeyInput) ?? "",
-	);
+	const [input, setInput] = useState(readStoredInput);
 	const isLoading = status === "streaming" || status === "submitted";
 	const onStart = (e?: SyntheticEvent) => {
 		e?.preventDefault();
@@ -157,7 +177,7 @@ export function AISearchInput(props: ComponentProps<"form">) {
 		});
 		setInput("");
 		clearTimeout(persistTimer);
-		localStorage.removeItem(StorageKeyInput);
+		clearStoredInput();
 	};
 
 	useEffect(() => {
@@ -224,6 +244,7 @@ export function AISearchInput(props: ComponentProps<"form">) {
 
 function List(props: Omit<ComponentProps<"div">, "dir">) {
 	const containerRef = useRef<HTMLDivElement>(null);
+	const contentRef = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
 		if (!containerRef.current) {
@@ -244,7 +265,7 @@ function List(props: Omit<ComponentProps<"div">, "dir">) {
 		const observer = new ResizeObserver(callback);
 		callback();
 
-		const element = containerRef.current?.firstElementChild;
+		const element = contentRef.current;
 
 		if (element) {
 			observer.observe(element);
@@ -264,7 +285,9 @@ function List(props: Omit<ComponentProps<"div">, "dir">) {
 				props.className,
 			)}
 		>
-			{props.children}
+			<div ref={contentRef} className="min-h-full shrink-0">
+				{props.children}
+			</div>
 		</div>
 	);
 }

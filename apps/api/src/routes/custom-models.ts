@@ -1,4 +1,4 @@
-import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -7,10 +7,11 @@ import {
 	getActiveUserOrganizationIds,
 	getAdminOrganizationIds,
 } from "@/utils/authorization.js";
+import { createRoute } from "@/utils/create-route.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import { cdb, db, eq, tables } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -237,8 +238,13 @@ export async function softDeleteCustomModel(
  * the gateway honors stored catalog rows regardless of plan, but management is
  * gated here.
  */
-async function getManageableProviderKey(userId: string, providerKeyId: string) {
-	const organizationIds = await getAdminOrganizationIds(userId);
+async function getManageableProviderKey(
+	userId: string,
+	providerKeyId: string,
+	adminOrganizationIds?: string[],
+) {
+	const organizationIds =
+		adminOrganizationIds ?? (await getAdminOrganizationIds(userId));
 
 	const providerKey = await db.query.providerKey.findFirst({
 		where: {
@@ -266,13 +272,13 @@ async function getManageableProviderKey(userId: string, providerKeyId: string) {
 	}
 
 	if (
-		!hasOrganizationEnterpriseAccess(
-			providerKey.organization?.id,
-			providerKey.organization?.plan,
+		!hasOrganizationEnterpriseFeature(
+			providerKey.organization,
+			"custom_providers",
 		)
 	) {
 		throw new HTTPException(403, {
-			message: "Custom models require an enterprise plan",
+			message: "Custom models are not included in your enterprise plan",
 		});
 	}
 
@@ -433,7 +439,11 @@ customModels.openapi(update, async (c) => {
 	}
 
 	// Enforce enterprise plan + custom provider key ownership.
-	await getManageableProviderKey(user.id, existing.providerKeyId);
+	await getManageableProviderKey(
+		user.id,
+		existing.providerKeyId,
+		organizationIds,
+	);
 
 	const customModel = await applyCustomModelUpdate(existing, user.id, fields);
 
@@ -488,7 +498,11 @@ customModels.openapi(deleteCustomModel, async (c) => {
 		throw new HTTPException(404, { message: "Custom model not found" });
 	}
 
-	await getManageableProviderKey(user.id, existing.providerKeyId);
+	await getManageableProviderKey(
+		user.id,
+		existing.providerKeyId,
+		organizationIds,
+	);
 
 	await softDeleteCustomModel(existing, user.id);
 

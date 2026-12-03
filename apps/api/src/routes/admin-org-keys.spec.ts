@@ -134,6 +134,37 @@ describe("admin organization key listings", () => {
 			expect(json.counts.active).toBe(2);
 			expect(json.counts.all).toBe(4);
 		});
+
+		it("traces the organization safety identifier sent upstream to its org", async () => {
+			const details = await get("/settings", cookie);
+			expect(details.status).toBe(200);
+			const { organization } = await details.json();
+			expect(organization.safetyIdentifier).toMatch(/^org_[0-9a-f]{32}$/);
+
+			const search = await app.request(
+				`/admin/organizations?search=${encodeURIComponent(organization.safetyIdentifier)}`,
+				{ headers: { Cookie: cookie } },
+			);
+			expect(search.status).toBe(200);
+			const searchJson = await search.json();
+			expect(searchJson.organizations.map((o: { id: string }) => o.id)).toEqual(
+				[ORG_ID],
+			);
+		});
+
+		it("finds the organization by project or API key ID", async () => {
+			for (const id of [PROJECT_ID, "ak-active", "ak-deleted"]) {
+				const res = await app.request(
+					`/admin/organizations?search=${encodeURIComponent(id)}`,
+					{ headers: { Cookie: cookie } },
+				);
+				expect(res.status).toBe(200);
+				const json = await res.json();
+				expect(json.organizations.map((o: { id: string }) => o.id)).toEqual([
+					ORG_ID,
+				]);
+			}
+		});
 	});
 
 	describe("provider keys", () => {

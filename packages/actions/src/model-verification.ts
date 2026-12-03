@@ -13,9 +13,19 @@ import {
 } from "@llmgateway/models";
 import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
 
+import {
+	createQueuedDecisionVerificationChecks,
+	runDecisionKeySmokeTest,
+	runDecisionVerification,
+} from "./decision-verification.js";
 import { getGcpServiceAccountAccessToken } from "./gcp-access-token.js";
-import { getProviderEndpoint } from "./get-provider-endpoint.js";
+import {
+	getProviderEndpoint,
+	ProviderConfigError,
+} from "./get-provider-endpoint.js";
 import { getProviderHeaders } from "./get-provider-headers.js";
+import { requiresMessageContentVerification } from "./model-verification-compatibility.js";
+import { catalogueMappingFor } from "./model-verification-target.js";
 import { prepareRequestBody } from "./prepare-request-body.js";
 import {
 	getProviderApiTransport,
@@ -26,6 +36,11 @@ import {
 	encryptProviderKey,
 } from "./provider-key/crypto.js";
 import { redactToken } from "./provider-key/redact.js";
+import { RED_IMAGE_DATA_URL } from "./verification-image.js";
+import {
+	promptTokensShowSearchContext,
+	reportedWebSearchCount,
+} from "./web-search-format.js";
 
 import type {
 	ProviderKeyOptions,
@@ -33,9 +48,11 @@ import type {
 	ProviderModelVerificationProbe,
 	ProviderModelVerificationTarget,
 } from "@llmgateway/db";
+import type { Provider } from "@llmgateway/models";
 
 export type ModelVerificationCheckId =
 	| "basic"
+	| "message_content"
 	| "streaming"
 	| "vision"
 	| "audio"
@@ -46,7 +63,8 @@ export type ModelVerificationCheckId =
 	| "reasoning_budget"
 	| "web_search"
 	| "context_size"
-	| "max_output";
+	| "max_output"
+	| "prompt_caching";
 
 export interface ModelVerificationRequest {
 	model: string;
@@ -64,6 +82,8 @@ interface ModelVerificationDefinition {
 	id: ModelVerificationCheckId;
 	label: string;
 	request: ModelVerificationRequest;
+	/** Only measures the reported input tokens; the response is not judged. */
+	calibration?: boolean;
 }
 
 export interface RunModelVerificationOptions {
@@ -98,12 +118,6 @@ export interface ModelVerificationRunResult {
 	 */
 	unsupportedReasoningEfforts?: ReasoningEffort[];
 }
-
-// A 64x64 solid red PNG. Deliberately not a 1x1 pixel: several OpenAI-compatible
-// serving stacks reject a degenerate image before the model ever sees it, which
-// fails the check on endpoints whose vision support is fine.
-const RED_IMAGE_DATA_URL =
-	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC";
 
 const COUNTRY_SCHEMA = {
 	type: "object",
@@ -331,12 +345,16 @@ export function createWebSearchVerificationRequest(
 	};
 }
 
-// Natural-English prose runs ~4 chars/token; 3 keeps the prompt under the
-// declared window even on a denser tokenizer.
-const CONTEXT_CHARS_PER_TOKEN = 3;
-const CONTEXT_FILL_RATIO = 0.7;
-// Tokenizers vary, so the reported input only has to reach half the target.
-const CONTEXT_MIN_REPORTED_RATIO = 0.5;
+// The probe is sized with the upstream's own chars/token, measured by a
+// calibration request first. Without reported usage it falls back to 3, which
+// stays under the declared window on any tokenizer.
+const CONTEXT_FALLBACK_CHARS_PER_TOKEN = 3;
+const CONTEXT_MIN_CHARS_PER_TOKEN = 2;
+const CONTEXT_MAX_CHARS_PER_TOKEN = 6;
+const CONTEXT_CALIBRATION_TOKENS = 10_000;
+const CONTEXT_FILL_RATIO = 0.9;
+// The processed input must reach this share of the probe (~80% of the window).
+const CONTEXT_MIN_REPORTED_RATIO = 0.9;
 const CONTEXT_FILLER_SENTENCE =
 	"The quick brown fox jumps over the lazy dog near the riverbank, while curious sparrows watched from the old oak tree branches above. ";
 
@@ -351,12 +369,10 @@ function contextSizeTargetTokens(contextSize: number): number {
 	);
 }
 
-/** A prompt filling most of the declared context window. */
-export function createContextSizeVerificationRequest(
+function contextPromptRequest(
 	model: string,
-	contextSize: number,
+	chars: number,
 ): ModelVerificationRequest {
-	const chars = contextSizeTargetTokens(contextSize) * CONTEXT_CHARS_PER_TOKEN;
 	const filler = CONTEXT_FILLER_SENTENCE.repeat(
 		Math.ceil(chars / CONTEXT_FILLER_SENTENCE.length),
 	).slice(0, chars);
@@ -371,6 +387,65 @@ export function createContextSizeVerificationRequest(
 		max_tokens: 64,
 	};
 }
+
+/**
+ * A prompt filling most of the declared context window, sized with the
+ * upstream's measured chars/token.
+ */
+export function createContextSizeVerificationRequest(
+	model: string,
+	contextSize: number,
+	charsPerToken: number = CONTEXT_FALLBACK_CHARS_PER_TOKEN,
+): ModelVerificationRequest {
+	return contextPromptRequest(
+		model,
+		Math.floor(contextSizeTargetTokens(contextSize) * charsPerToken),
+	);
+}
+
+/** The filler length of the calibration request for a declared window. */
+function contextCalibrationChars(contextSize: number): number {
+	return (
+		Math.min(CONTEXT_CALIBRATION_TOKENS, Math.floor(contextSize * 0.25)) *
+		CONTEXT_FALLBACK_CHARS_PER_TOKEN
+	);
+}
+
+// Above the minimum cacheable prefix of common serving stacks (1,024 tokens
+// on OpenAI-style caches, up to 4,096 on some Anthropic models).
+const PROMPT_CACHE_PREFIX_CHARS = 24_000;
+
+/**
+ * A long system prompt sent repeatedly, so a deployment that caches prompts
+ * reports cached input tokens on a repeat. The run's nonce leads the prefix so
+ * the first request starts cold.
+ */
+export function createPromptCachingVerificationRequest(
+	model: string,
+	nonce: string,
+): ModelVerificationRequest {
+	const filler = CONTEXT_FILLER_SENTENCE.repeat(
+		Math.ceil(PROMPT_CACHE_PREFIX_CHARS / CONTEXT_FILLER_SENTENCE.length),
+	).slice(0, PROMPT_CACHE_PREFIX_CHARS);
+	return {
+		model,
+		messages: [
+			{
+				role: "system",
+				content: `Verification run ${nonce}. Reference text follows.\n\n${filler}`,
+			},
+			{ role: "user", content: "Reply with exactly OK." },
+		],
+		max_tokens: 64,
+	};
+}
+
+/**
+ * Waits before each repeat of the prompt-caching request. Some stacks write
+ * the cache asynchronously or spread requests across replicas, so one
+ * immediate repeat is not enough evidence that caching is missing.
+ */
+export const PROMPT_CACHE_REPEAT_DELAYS_MS = [1_000, 3_000, 5_000, 10_000];
 
 /**
  * Asks for the full declared output budget. An endpoint with a lower cap
@@ -513,7 +588,9 @@ function verificationDefinitions(
 	if (target.webSearch) {
 		definitions.push({
 			id: "web_search",
-			label: "Web search",
+			label: target.webSearchFormat
+				? `Web search (${target.webSearchFormat})`
+				: "Web search",
 			request: createWebSearchVerificationRequest(target.modelName),
 		});
 	}
@@ -533,6 +610,16 @@ function verificationDefinitions(
 			},
 		});
 	}
+	if (target.promptCaching) {
+		definitions.push({
+			id: "prompt_caching",
+			label: "Prompt caching",
+			request: createPromptCachingVerificationRequest(
+				target.modelName,
+				crypto.randomUUID(),
+			),
+		});
+	}
 	if (target.maxOutput) {
 		definitions.push({
 			id: "max_output",
@@ -541,6 +628,13 @@ function verificationDefinitions(
 				target.modelName,
 				target.maxOutput,
 			),
+		});
+	}
+	if (requiresMessageContentVerification(target)) {
+		definitions.push({
+			id: "message_content",
+			label: "Message content compatibility",
+			request: createBasicVerificationRequest(target.modelName),
 		});
 	}
 	return definitions;
@@ -590,6 +684,9 @@ export function disprovedCapabilities(
 export function createQueuedModelVerificationChecks(
 	target: ProviderModelVerificationTarget,
 ): ProviderModelVerificationCheck[] {
+	if (target.decisions) {
+		return createQueuedDecisionVerificationChecks(target);
+	}
 	return verificationDefinitions(target).map(({ id, label }) => ({
 		id,
 		label,
@@ -637,7 +734,7 @@ function textFromContent(value: unknown): string {
 		.join("");
 }
 
-function extractAssistantText(body: unknown): string {
+export function extractAssistantText(body: unknown): string {
 	const candidates = [
 		atPath(body, ["choices", "0", "message", "content"]),
 		atPath(body, ["candidates", "0", "content", "parts"]),
@@ -1038,6 +1135,8 @@ function validateResponse(
 	id: ModelVerificationCheckId,
 	body: unknown,
 	target: ProviderModelVerificationTarget,
+	/** The prompt grew past what the request could encode to: see `promptTokensShowSearchContext`. */
+	searchContext = false,
 ): string | null {
 	const assistantText = extractAssistantText(body);
 	switch (id) {
@@ -1045,6 +1144,8 @@ function validateResponse(
 		// reasoning model with no visible text.
 		case "context_size":
 			return validateContextSize(body, target.contextSize ?? 0);
+		case "prompt_caching":
+			return null;
 		case "vision":
 			return /\bred\b/i.test(assistantText)
 				? null
@@ -1080,7 +1181,9 @@ function validateResponse(
 			if (!assistantText) {
 				return "The provider returned no assistant content.";
 			}
-			return containsWebSearchEvidence(body)
+			return containsWebSearchEvidence(body) ||
+				reportedWebSearchCount(body) > 0 ||
+				searchContext
 				? null
 				: "The response did not contain evidence of a web search.";
 		default:
@@ -1201,7 +1304,10 @@ function upstreamErrorMessage(body: string, status: number): string {
 	return body.trim().slice(0, 500) || `Provider returned HTTP ${status}.`;
 }
 
-function splitTools(tools: OpenAIToolInput[] | undefined): {
+function splitTools(
+	tools: OpenAIToolInput[] | undefined,
+	toolChoice: ModelVerificationRequest["tool_choice"],
+): {
 	functionTools: OpenAIToolInput[] | undefined;
 	webSearchTool: WebSearchTool | undefined;
 } {
@@ -1218,6 +1324,10 @@ function splitTools(tools: OpenAIToolInput[] | undefined): {
 						type: "web_search",
 						search_context_size: search.search_context_size,
 						max_uses: search.max_uses,
+						// As the gateway does: a web_search tool_choice demands the search.
+						forced:
+							typeof toolChoice === "object" &&
+							toolChoice?.type === "web_search",
 					}
 				: undefined,
 	};
@@ -1226,7 +1336,6 @@ function splitTools(tools: OpenAIToolInput[] | undefined): {
 function isGoogleQueryTokenProvider(provider: ProviderId): boolean {
 	return [
 		"google-ai-studio",
-		"glacier",
 		"google-vertex",
 		"quartz",
 		"vertex-anthropic",
@@ -1251,6 +1360,8 @@ interface CheckFailure {
 	rejected: boolean;
 	/** Not the upstream's verdict (timeout, 5xx, auth): never narrows a listing. */
 	transient?: boolean;
+	/** A local configuration defect cannot be fixed by another probe. */
+	configuration?: boolean;
 	/**
 	 * The response was served but carries a protocol defect no other probe
 	 * variant would fix, so a ladder stops instead of narrowing the listing.
@@ -1267,6 +1378,10 @@ interface CheckContext {
 	basicUsage?: ReportedUsage;
 	/** A key smoke test proves the key works; optional checks are preflight's. */
 	keyOnly?: boolean;
+	/** Input tokens the last parsed response reported. */
+	lastInputTokens?: number;
+	/** Cached input tokens the last parsed response reported. */
+	lastCachedTokens?: number;
 }
 
 /**
@@ -1282,6 +1397,12 @@ function isTimeoutError(error: unknown): boolean {
 	return error instanceof Error && error.name === "TimeoutError";
 }
 
+function checkTimeoutMs(definition: ModelVerificationDefinition): number {
+	return definition.id === "web_search" || definition.id === "context_size"
+		? 300_000
+		: 120_000;
+}
+
 async function attemptCheck(
 	definition: ModelVerificationDefinition,
 	options: RunModelVerificationOptions,
@@ -1293,6 +1414,7 @@ async function attemptCheck(
 			return await executeCheck(definition, options, context);
 		} catch (error) {
 			const timedOut = isTimeoutError(error);
+			const configuration = error instanceof ProviderConfigError;
 			if (timedOut && attempt < CHECK_TIMEOUT_ATTEMPTS) {
 				await onTimeout?.(attempt);
 				continue;
@@ -1306,10 +1428,11 @@ async function attemptCheck(
 			);
 			return {
 				message: timedOut
-					? `${message} (timed out on all ${CHECK_TIMEOUT_ATTEMPTS} attempts)`
+					? `The provider endpoint did not respond within ${checkTimeoutMs(definition) / 1000} seconds (timed out on all ${CHECK_TIMEOUT_ATTEMPTS} attempts).`
 					: message,
 				rejected: false,
-				transient: true,
+				transient: !configuration,
+				...(configuration ? { configuration: true } : {}),
 			};
 		}
 	}
@@ -1442,7 +1565,7 @@ function explainLimitRefusal(
 		probe =
 			sent === CONTEXT_MAX_PROBE_TOKENS
 				? `a test prompt of about ${tokens(sent)} tokens, the most preflight sends for the declared ${tokens(target.contextSize)}-token context size`
-				: `a test prompt filling about 70% of the declared ${tokens(target.contextSize)}-token context size`;
+				: `a test prompt filling about ${CONTEXT_FILL_RATIO * 100}% of the declared ${tokens(target.contextSize)}-token context size`;
 	} else if (id === "max_output" && target.maxOutput) {
 		probe = `a request for the declared max output of ${tokens(target.maxOutput)} tokens`;
 	} else {
@@ -1454,6 +1577,114 @@ function explainLimitRefusal(
 	};
 }
 
+/**
+ * Measure the upstream's chars/token on a small prompt of the same filler, then
+ * send a probe that really fills ~90% of the declared window: a static
+ * chars/token guess either overflows dense tokenizers or under-fills sparse
+ * ones.
+ */
+async function runContextSizeCheck(
+	definition: ModelVerificationDefinition,
+	options: RunModelVerificationOptions,
+	context: CheckContext,
+	contextSize: number,
+	onTimeout: TimeoutReporter,
+): Promise<CheckFailure | null> {
+	const calibrationChars = contextCalibrationChars(contextSize);
+	context.lastInputTokens = undefined;
+	const calibrationFailure = await attemptCheck(
+		{
+			...definition,
+			request: contextPromptRequest(options.target.modelName, calibrationChars),
+			calibration: true,
+		},
+		options,
+		context,
+		onTimeout,
+	);
+	if (calibrationFailure) {
+		return calibrationFailure;
+	}
+	const measured = context.lastInputTokens;
+	const charsPerToken = measured
+		? Math.min(
+				Math.max(calibrationChars / measured, CONTEXT_MIN_CHARS_PER_TOKEN),
+				CONTEXT_MAX_CHARS_PER_TOKEN,
+			)
+		: CONTEXT_FALLBACK_CHARS_PER_TOKEN;
+	return explainLimitRefusal(
+		definition.id,
+		options.target,
+		await attemptCheck(
+			{
+				...definition,
+				request: createContextSizeVerificationRequest(
+					options.target.modelName,
+					contextSize,
+					charsPerToken,
+				),
+			},
+			options,
+			context,
+			onTimeout,
+		),
+	);
+}
+
+/**
+ * A listing with a cached input price is routed and billed as caching, so a
+ * deployment that never reports cached tokens bills every request at the full
+ * input price while routing ranks it on the cached one. Repeats one prompt
+ * until a response reports cached input tokens.
+ */
+async function runPromptCachingCheck(
+	definition: ModelVerificationDefinition,
+	options: RunModelVerificationOptions,
+	context: CheckContext,
+	reportProbes: ProbeReporter,
+	onTimeout: TimeoutReporter,
+): Promise<CheckOutcome> {
+	const probes: ProviderModelVerificationProbe[] = [];
+	const delays = [0, ...PROMPT_CACHE_REPEAT_DELAYS_MS];
+	for (const [index, delay] of delays.entries()) {
+		if (delay > 0) {
+			await new Promise((resolve) => setTimeout(resolve, delay));
+		}
+		context.lastInputTokens = undefined;
+		context.lastCachedTokens = undefined;
+		const failure = await attemptCheck(definition, options, context, onTimeout);
+		const label = `Request ${index + 1}`;
+		if (failure) {
+			probes.push(probeResult(label, failure));
+			await reportProbes(probes);
+			return { failure, probes };
+		}
+		const cached = context.lastCachedTokens ?? 0;
+		const input = context.lastInputTokens;
+		probes.push({
+			label,
+			status: "passed",
+			feedback: `${cached} of ${input ?? "unreported"} input tokens cached.`,
+		});
+		await reportProbes(probes);
+		if (cached > 0) {
+			return {
+				failure: null,
+				probes,
+				feedback: `Request ${index + 1} reported ${cached} cached input tokens.`,
+			};
+		}
+	}
+	return {
+		failure: {
+			message: `The listing declares a cached input price, but ${delays.length} identical requests reported no cached input tokens. Report cache hits in usage (prompt_tokens_details.cached_tokens for Chat Completions), or remove the cached input price.`,
+			rejected: false,
+			conclusive: true,
+		},
+		probes,
+	};
+}
+
 async function runCheck(
 	definition: ModelVerificationDefinition,
 	options: RunModelVerificationOptions,
@@ -1462,6 +1693,15 @@ async function runCheck(
 	reportProbes: ProbeReporter,
 	onTimeout: TimeoutReporter,
 ): Promise<CheckOutcome> {
+	if (definition.id === "message_content") {
+		return await runMessageContentCheck(
+			definition,
+			options,
+			context,
+			reportProbes,
+			onTimeout,
+		);
+	}
 	if (definition.id === "reasoning" || definition.id === "reasoning_budget") {
 		return await runReasoningCheck(
 			definition,
@@ -1471,6 +1711,26 @@ async function runCheck(
 			reportProbes,
 			onTimeout,
 		);
+	}
+	if (definition.id === "prompt_caching") {
+		return await runPromptCachingCheck(
+			definition,
+			options,
+			context,
+			reportProbes,
+			onTimeout,
+		);
+	}
+	if (definition.id === "context_size" && options.target.contextSize) {
+		return {
+			failure: await runContextSizeCheck(
+				definition,
+				options,
+				context,
+				options.target.contextSize,
+				onTimeout,
+			),
+		};
 	}
 	if (definition.id !== "tools") {
 		return {
@@ -1507,7 +1767,7 @@ async function runCheck(
 		if (!failure) {
 			return { failure: null, unsupportedToolChoices, probes };
 		}
-		if (failure.transient) {
+		if (failure.transient || failure.configuration) {
 			return { failure, probes };
 		}
 		if (failure.conclusive) {
@@ -1523,135 +1783,19 @@ async function executeCheck(
 	options: RunModelVerificationOptions,
 	context: CheckContext,
 ): Promise<CheckFailure | null> {
-	const knownProvider = providers.some(
-		(provider) => provider.id === options.target.providerId,
-	);
-	if (!knownProvider && !options.baseUrl) {
-		return {
-			message: `Provider ${options.target.providerId} has no registered endpoint.`,
-			rejected: false,
-		};
-	}
-	if (options.baseUrl) {
-		await assertSafeProviderUrl(options.baseUrl);
-	}
-	const provider = (
-		knownProvider ? options.target.providerId : "custom"
-	) as ProviderId;
-	const transportProvider = getProviderApiTransport(
-		provider,
-		options.target.apiFormat,
-	);
-	let requestToken = options.token;
-	if (
-		provider === "vertex-anthropic" ||
-		provider === "vertex-openai" ||
-		(provider === "google-vertex" && options.token.trim().startsWith("{"))
-	) {
-		requestToken = await getGcpServiceAccountAccessToken(options.token);
-	}
+	const { endpoint, headers, payload, requestToken } =
+		await prepareProviderModelVerificationRequest(
+			definition.request,
+			options,
+			definition.id === "reasoning_budget" ? 256 : undefined,
+		);
 	context.secrets.add(requestToken);
-	const endpoint = getProviderEndpoint(
-		provider,
-		options.baseUrl,
-		options.target.externalId,
-		isGoogleQueryTokenProvider(provider) ||
-			transportProvider === "google-vertex"
-			? requestToken
-			: undefined,
-		definition.request.stream ?? false,
-		options.target.reasoning,
-		false,
-		options.providerKeyOptions,
-		undefined,
-		false,
-		options.target.region ?? undefined,
-		options.skipEnvVars,
-		options.target.modelName,
-		transportProvider === "google-vertex" && provider !== "google-vertex"
-			? "api-key"
-			: undefined,
-		undefined,
-		options.target.apiFormat,
-	);
-	const useResponsesApi = options.target.apiFormat === "openai-responses";
-	const { functionTools, webSearchTool } = splitTools(definition.request.tools);
-	let payload = await prepareRequestBody(
-		transportProvider,
-		options.target.modelName,
-		null,
-		getUpstreamModelId(
-			provider,
-			options.target.modelName,
-			options.target.externalId,
-			options.target.region,
-		),
-		definition.request.messages,
-		definition.request.stream ?? false,
-		definition.request.temperature,
-		definition.request.max_tokens,
-		undefined,
-		undefined,
-		undefined,
-		definition.request.response_format,
-		functionTools,
-		definition.request.tool_choice,
-		definition.request.reasoning_effort,
-		options.target.reasoning,
-		false,
-		20,
-		null,
-		undefined,
-		undefined,
-		undefined,
-		false,
-		webSearchTool,
-		definition.id === "reasoning_budget" ? 256 : undefined,
-		useResponsesApi,
-	);
-	// The OpenAI Responses body always carries a reasoning block (every OpenAI
-	// model on that surface reasons). A carrier listing that declares no
-	// reasoning runs against an endpoint that rejects it, so drop it — and the
-	// encrypted reasoning payload it would return — from the preflight.
-	if (
-		useResponsesApi &&
-		!options.target.reasoning &&
-		!(payload instanceof FormData)
-	) {
-		const {
-			reasoning: _reasoning,
-			include: _include,
-			...withoutReasoning
-		} = payload as OpenAIResponsesRequestBody;
-		payload = withoutReasoning as ProviderRequestBody;
-	}
-	const headers = getProviderHeaders(transportProvider, requestToken, {
-		providerKeyOptions: options.providerKeyOptions,
-		skipEnvVars: options.skipEnvVars,
-		tokenType:
-			transportProvider === "google-vertex" && provider !== "google-vertex"
-				? "api-key"
-				: undefined,
-	});
-	if (!(payload instanceof FormData)) {
-		headers["Content-Type"] = "application/json";
-	}
-	if (
-		provider === "anthropic" &&
-		definition.request.response_format?.type === "json_schema"
-	) {
-		headers["anthropic-beta"] = "structured-outputs-2025-11-13";
-	}
 	const response = await (options.fetchImplementation ?? fetch)(endpoint, {
 		method: "POST",
 		redirect: "error",
 		headers,
 		body: payload instanceof FormData ? payload : JSON.stringify(payload),
-		signal: AbortSignal.timeout(
-			definition.id === "web_search" || definition.id === "context_size"
-				? 300_000
-				: 120_000,
-		),
+		signal: AbortSignal.timeout(checkTimeoutMs(definition)),
 	});
 	const bodyText = await response.text();
 	if (!response.ok) {
@@ -1690,7 +1834,18 @@ async function executeCheck(
 	if (definition.id === "basic") {
 		context.basicUsage = reportedUsage(body);
 	}
-	const invalid = validateResponse(definition.id, body, options.target);
+	context.lastInputTokens = reportedInputTokens(body);
+	context.lastCachedTokens = reportedUsage(body).cached;
+	if (definition.calibration) {
+		return null;
+	}
+	const invalid = validateResponse(
+		definition.id,
+		body,
+		options.target,
+		definition.id === "web_search" &&
+			promptTokensShowSearchContext(reportedInputTokens(body), payload),
+	);
 	if (invalid) {
 		return { message: invalid, rejected: false };
 	}
@@ -1722,6 +1877,9 @@ function optionalDefect(
 export async function runProviderModelVerification(
 	options: RunModelVerificationOptions,
 ): Promise<ModelVerificationRunResult> {
+	if (options.target.decisions) {
+		return await runDecisionVerification(options);
+	}
 	const definitions = verificationDefinitions(options.target);
 	const checks = createQueuedModelVerificationChecks(options.target);
 	const context: CheckContext = {
@@ -1801,13 +1959,19 @@ export async function runProviderModelVerification(
 		await options.onCheck?.(completed);
 		// A missed optional check means the endpoint served the request, so the
 		// capability checks still have something to verify.
-		if (definition.id === "basic" && failure && !failure.conclusive) {
+		if (
+			failure &&
+			(failure.configuration ||
+				(definition.id === "basic" && !failure.conclusive))
+		) {
 			for (let rest = index + 1; rest < definitions.length; rest++) {
 				const skipped: ProviderModelVerificationCheck = {
 					id: definitions[rest].id,
 					label: definitions[rest].label,
 					status: "skipped",
-					feedback: "Skipped because the basic completion failed.",
+					feedback: failure.configuration
+						? "Skipped because provider configuration is incomplete."
+						: "Skipped because the basic completion failed.",
 				};
 				checks[rest] = skipped;
 				await options.onCheck?.(skipped);
@@ -1842,6 +2006,9 @@ export async function runProviderModelVerification(
 export async function runProviderKeySmokeTest(
 	options: Omit<RunModelVerificationOptions, "onCheck">,
 ): Promise<string | null> {
+	if (options.target.decisions) {
+		return await runDecisionKeySmokeTest(options);
+	}
 	const outcome = await runCheck(
 		{
 			id: "basic",
@@ -1927,4 +2094,255 @@ export function decryptClaimVerificationKey(
 		claimVerificationKeyRowId(claimId),
 		verificationCredentialScope(providerCompanyId),
 	);
+}
+async function runMessageContentCheck(
+	definition: ModelVerificationDefinition,
+	options: RunModelVerificationOptions,
+	context: CheckContext,
+	reportProbes: ProbeReporter,
+	onTimeout: TimeoutReporter,
+): Promise<CheckOutcome> {
+	const probes: ProviderModelVerificationProbe[] = [];
+	let firstFailure: CheckFailure | null = null;
+	for (const stream of options.target.streaming ? [false, true] : [false]) {
+		for (const role of ["system", "assistant", "user"] as const) {
+			const label = `${role} text array (${stream ? "streaming" : "non-streaming"})`;
+			const messages: BaseMessage[] =
+				role === "assistant"
+					? [
+							{ role: "user", content: "Reply with exactly OK." },
+							{
+								role,
+								content: [
+									{ type: "text", text: "O" },
+									{ type: "text", text: "K" },
+								],
+							},
+							{ role: "user", content: "Repeat your previous answer." },
+						]
+					: [
+							{
+								role,
+								content: [
+									{ type: "text", text: "Reply with " },
+									{ type: "text", text: "exactly OK." },
+								],
+							},
+							...(role === "system"
+								? [{ role: "user" as const, content: "Proceed." }]
+								: []),
+						];
+			const failure = await attemptCheck(
+				{
+					...definition,
+					request: { model: options.target.modelName, messages, stream },
+				},
+				options,
+				{ ...context, basicUsage: undefined },
+				onTimeout,
+			);
+			probes.push(probeResult(label, failure));
+			await reportProbes(probes);
+			if (failure) {
+				firstFailure ??= {
+					...failure,
+					message: `${label}: ${failure.message}`,
+				};
+				if (failure.transient || failure.configuration) {
+					return { failure: firstFailure, probes };
+				}
+			}
+		}
+	}
+	return { failure: firstFailure, probes };
+}
+export function hasMessageContentVerification(
+	target: ProviderModelVerificationTarget,
+	checks: ProviderModelVerificationCheck[],
+): boolean {
+	return (
+		!requiresMessageContentVerification(target) ||
+		checks.some(
+			(check) => check.id === "message_content" && check.status === "passed",
+		)
+	);
+}
+export async function prepareProviderModelVerificationRequest(
+	request: ModelVerificationRequest,
+	options: RunModelVerificationOptions,
+	reasoningBudget?: number,
+) {
+	const knownProvider = providers.some(
+		(provider) => provider.id === options.target.providerId,
+	);
+	if (!knownProvider && !options.baseUrl) {
+		throw new ProviderConfigError(
+			`Provider ${options.target.providerId} has no registered endpoint.`,
+		);
+	}
+	if (options.baseUrl) {
+		await assertSafeProviderUrl(options.baseUrl);
+	}
+	const provider = (
+		knownProvider ? options.target.providerId : "custom"
+	) as ProviderId;
+	const transportProvider = getProviderApiTransport(
+		provider,
+		options.target.apiFormat,
+	);
+	let requestToken = options.token;
+	if (
+		provider === "vertex-anthropic" ||
+		provider === "vertex-openai" ||
+		(provider === "google-vertex" && options.token.trim().startsWith("{"))
+	) {
+		requestToken = await getGcpServiceAccountAccessToken(options.token);
+	}
+	const endpoint = getProviderEndpoint(
+		provider,
+		options.baseUrl,
+		options.target.externalId,
+		isGoogleQueryTokenProvider(provider) ||
+			transportProvider === "google-vertex"
+			? requestToken
+			: undefined,
+		request.stream ?? false,
+		options.target.reasoning,
+		false,
+		options.providerKeyOptions,
+		undefined,
+		false,
+		options.target.region ?? undefined,
+		options.skipEnvVars,
+		"__airside_verification_snapshot__",
+		transportProvider === "google-vertex" && provider !== "google-vertex"
+			? "api-key"
+			: undefined,
+		undefined,
+		options.target.apiFormat,
+	);
+	const useResponsesApi = options.target.apiFormat === "openai-responses";
+	const { functionTools, webSearchTool } = splitTools(
+		request.tools,
+		request.tool_choice,
+	);
+	// The gateway forces the tool shape with "required"; a listing that does not
+	// take that mode is probed the way it will be served, unforced.
+	const declaredToolChoices = options.target.supportedToolChoices;
+	if (
+		webSearchTool?.forced &&
+		options.target.webSearchFormat === "web_search_tool" &&
+		declaredToolChoices?.length &&
+		!declaredToolChoices.includes("required")
+	) {
+		webSearchTool.forced = false;
+	}
+	// Claude on AWS Bedrock is shaped as Anthropic from its own mapping, and
+	// its Messages API takes the inference profile in the body.
+	const awsBedrockMessages =
+		provider === "aws-bedrock" &&
+		options.target.apiFormat === "anthropic-messages";
+	const requestOptions: Parameters<typeof prepareRequestBody> = [
+		transportProvider,
+		options.target.modelName,
+		options.target.region ?? null,
+		awsBedrockMessages
+			? getUpstreamModelId(
+					provider,
+					options.target.modelName,
+					options.target.externalId,
+					options.target.region,
+					{
+						providerKeyOptions: options.providerKeyOptions,
+						skipEnvVars: options.skipEnvVars,
+					},
+				)
+			: options.target.externalId,
+		request.messages,
+		request.stream ?? false,
+		request.temperature,
+		request.max_tokens,
+		undefined,
+		undefined,
+		undefined,
+		request.response_format,
+		functionTools,
+		request.tool_choice,
+		request.reasoning_effort,
+		options.target.reasoning,
+		false,
+		20,
+		null,
+	];
+	requestOptions[23] = webSearchTool;
+	requestOptions[24] = reasoningBudget;
+	requestOptions[25] = useResponsesApi;
+	// Catalogue flags the target does not freeze (reasoningMode, …) shape the
+	// probe exactly as the gateway serves the mapping.
+	const catalogueMapping = knownProvider
+		? catalogueMappingFor({
+				modelId: options.target.modelName,
+				providerId: options.target.providerId,
+				region: options.target.region,
+			})
+		: undefined;
+	requestOptions[36] = {
+		...catalogueMapping,
+		providerId: awsBedrockMessages ? provider : (transportProvider as Provider),
+		externalId: options.target.externalId,
+		streaming: options.target.streaming,
+		vision: options.target.vision,
+		tools: options.target.tools,
+		jsonOutput: options.target.jsonOutput,
+		jsonOutputSchema: options.target.jsonOutputSchema,
+		reasoning: options.target.reasoning,
+		reasoningMaxTokens: options.target.reasoningMaxTokens,
+		reasoningEfforts:
+			(options.target.reasoningEfforts as ReasoningEffort[] | null) ??
+			catalogueMapping?.reasoningEfforts,
+		supportedToolChoices:
+			options.target.supportedToolChoices ??
+			catalogueMapping?.supportedToolChoices,
+		webSearch: options.target.webSearch,
+		webSearchFormat:
+			options.target.webSearchFormat ?? catalogueMapping?.webSearchFormat,
+		region: options.target.region ?? undefined,
+	};
+	requestOptions[40] =
+		options.target.webSearchFormat ?? catalogueMapping?.webSearchFormat;
+	let payload = await prepareRequestBody(...requestOptions);
+	// The OpenAI Responses body always carries a reasoning block (every OpenAI
+	// model on that surface reasons). A carrier listing that declares no
+	// reasoning runs against an endpoint that rejects it, so drop it — and the
+	// encrypted reasoning payload it would return — from the preflight.
+	if (
+		useResponsesApi &&
+		!options.target.reasoning &&
+		!(payload instanceof FormData)
+	) {
+		const {
+			reasoning: _reasoning,
+			include: _include,
+			...withoutReasoning
+		} = payload as OpenAIResponsesRequestBody;
+		payload = withoutReasoning as ProviderRequestBody;
+	}
+	const headers = getProviderHeaders(transportProvider, requestToken, {
+		providerKeyOptions: options.providerKeyOptions,
+		skipEnvVars: options.skipEnvVars,
+		tokenType:
+			transportProvider === "google-vertex" && provider !== "google-vertex"
+				? "api-key"
+				: undefined,
+	});
+	if (!(payload instanceof FormData)) {
+		headers["Content-Type"] = "application/json";
+	}
+	if (
+		provider === "anthropic" &&
+		request.response_format?.type === "json_schema"
+	) {
+		headers["anthropic-beta"] = "structured-outputs-2025-11-13";
+	}
+	return { endpoint, headers, payload, requestToken };
 }

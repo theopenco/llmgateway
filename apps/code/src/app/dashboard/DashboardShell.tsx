@@ -14,7 +14,6 @@ import {
 	Stamp,
 	UserRound,
 } from "lucide-react";
-import { motion, useReducedMotion } from "motion/react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -48,8 +47,12 @@ import {
 import { useStripe } from "@/lib/stripe";
 import { cn } from "@/lib/utils";
 
-import { plans } from "./plans";
-import { useDevPlanStatus } from "./useDevPlanStatus";
+import { usePlans } from "./plans";
+import {
+	getCachedDevPlanStatus,
+	invalidateDevPlanStatus,
+	useDevPlanStatus,
+} from "./useDevPlanStatus";
 
 import type { PlanTier } from "./types";
 import type { DevPlanStatus } from "./useDevPlanStatus";
@@ -63,6 +66,8 @@ const InactivePlanChooser = dynamic(
 const SurveyReminderDialog = dynamic(
 	() => import("@/app/dashboard/components/SurveyReminderDialog"),
 );
+
+const ActivationStamp = dynamic(() => import("./components/ActivationStamp"));
 
 const navItems: Array<{ label: string; href: Route; icon: typeof BarChart3 }> =
 	[
@@ -180,6 +185,7 @@ export default function DashboardShell({
 	const config = useAppConfig();
 	const { posthogKey, googleAdsPurchaseConversion, googleAdsSignupConversion } =
 		config;
+	const plans = usePlans();
 	const api = useApi();
 	const queryClient = useQueryClient();
 
@@ -244,7 +250,6 @@ export default function DashboardShell({
 	);
 	const [setupActivationStatus, setSetupActivationStatus] =
 		useState<SetupActivationStatus | null>(null);
-	const reduceMotion = useReducedMotion();
 	const activeSetupSession = useRef<string | null>(null);
 	const finalizeDevPlanRef = useRef(finalizeMutation.mutateAsync);
 	const purchaseTrackedSession = useRef<string | null>(null);
@@ -345,9 +350,15 @@ export default function DashboardShell({
 				}
 				if (result?.status === "ok" || result?.status === "already_processed") {
 					setSetupActivationStatus("success");
+					await invalidateDevPlanStatus(queryClient);
+					if (signal.aborted) {
+						return;
+					}
 					if (purchaseTrackedSession.current !== sessionId) {
 						purchaseTrackedSession.current = sessionId;
-						const tier = devPlanStatusRef.current?.devPlan;
+						const tier =
+							getCachedDevPlanStatus(queryClient)?.devPlan ??
+							devPlanStatusRef.current?.devPlan;
 						const planData =
 							tier && tier !== "none"
 								? plans.find((plan) => plan.tier === tier)
@@ -360,12 +371,6 @@ export default function DashboardShell({
 							sendTo: googleAdsPurchaseConversion,
 						});
 					}
-					void queryClient.invalidateQueries({
-						predicate: (query) => {
-							const key = query.queryKey;
-							return Array.isArray(key) && key[1] === "/dev-plans/status";
-						},
-					});
 					// Hold the success screen long enough for the stamp to land and
 					// be read before the setup param is cleared and the card unmounts.
 					await wait(1600, signal);
@@ -432,11 +437,15 @@ export default function DashboardShell({
 		googleAdsPurchaseConversion,
 	]);
 
-	const handleSubscribe = async (tier: PlanTier): Promise<void> => {
+	const handleSubscribe = async (
+		tier: PlanTier,
+		options?: { paygEnabled?: boolean },
+	): Promise<void> => {
+		const paygEnabled = options?.paygEnabled === true;
 		setSubscribingTier(tier);
 		try {
 			const result = await subscribeMutation.mutateAsync({
-				body: { tier },
+				body: { tier, paygEnabled },
 			});
 
 			if (!result?.checkoutUrl) {
@@ -445,7 +454,10 @@ export default function DashboardShell({
 			}
 
 			if (posthogKey) {
-				posthog.capture("dev_plan_subscribe_started", { tier });
+				posthog.capture("dev_plan_subscribe_started", { tier, paygEnabled });
+				if (paygEnabled) {
+					posthog.capture("devpass_payg_opted_in_at_signup", { tier });
+				}
 			}
 			window.location.href = result.checkoutUrl;
 		} catch (error: unknown) {
@@ -501,8 +513,8 @@ export default function DashboardShell({
 						: "Choose your Dev Plan"}
 				</h1>
 				<p className="text-sm text-muted-foreground leading-relaxed">
-					Pick a plan to get your API key and start coding with 200+ models.
-					Every dollar gives you 3x in usage.
+					Pick a plan to get your API key and start coding with 100+ models.
+					Every dollar gives you 2× in usage.
 				</p>
 			</div>
 
@@ -588,30 +600,7 @@ export default function DashboardShell({
 				<main className="container mx-auto flex min-h-[calc(100vh-120px)] max-w-3xl items-center justify-center px-4 py-12">
 					<div className="w-full rounded-xl border bg-background p-8 text-center shadow-sm sm:p-12">
 						{activeSetupActivationStatus === "success" ? (
-							<motion.div
-								initial={
-									reduceMotion
-										? { opacity: 0 }
-										: { opacity: 0, scale: 2.4, rotate: -18 }
-								}
-								animate={
-									reduceMotion
-										? { opacity: 1 }
-										: { opacity: 1, scale: 1, rotate: -8 }
-								}
-								transition={{ type: "spring", duration: 0.4 }}
-								className="mx-auto mb-6 flex justify-center"
-							>
-								<div className="rounded-md border-4 border-double border-emerald-700/80 px-6 py-3 text-center font-mono uppercase text-emerald-800 mix-blend-multiply dark:border-emerald-400/80 dark:text-emerald-300 dark:mix-blend-screen">
-									<div className="flex items-center justify-center gap-2 text-base font-bold tracking-[0.3em]">
-										<Stamp className="h-4 w-4" />
-										DevPass activated
-									</div>
-									<div className="mt-0.5 text-[9px] tracking-[0.2em]">
-										Visa granted · welcome aboard
-									</div>
-								</div>
-							</motion.div>
+							<ActivationStamp />
 						) : (
 							<div className="mx-auto mb-6 flex h-20 w-20 items-center justify-center rounded-full bg-muted">
 								<Loader2

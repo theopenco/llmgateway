@@ -169,6 +169,38 @@ describe("transformStreamingToOpenai", () => {
 		]);
 	});
 
+	it("streams only the final Google image, not Vertex thought images", () => {
+		const chunk = (part: Record<string, unknown>) => ({
+			candidates: [{ content: { role: "model", parts: [part] } }],
+		});
+		const thought = transformStreamingToOpenai(
+			"google-vertex",
+			"gemini-3-pro-image-preview",
+			chunk({
+				inlineData: { mimeType: "image/png", data: "aW50ZXJpbQ==" },
+				thought: true,
+			}),
+			[],
+		) as any;
+		const final = transformStreamingToOpenai(
+			"google-vertex",
+			"gemini-3-pro-image-preview",
+			chunk({
+				inlineData: { mimeType: "image/png", data: "ZmluYWw=" },
+				thoughtSignature: "sig",
+			}),
+			[],
+		) as any;
+
+		expect(thought?.choices?.[0]?.delta?.images).toBeUndefined();
+		expect(final.choices[0].delta.images).toEqual([
+			{
+				type: "image_url",
+				image_url: { url: "data:image/png;base64,ZmluYWw=" },
+			},
+		]);
+	});
+
 	it("generates a unique id per streamed google tool call", () => {
 		// The id is the `thought_signature:<id>` Redis key. A name+timestamp id
 		// collided whenever two callers invoked the same tool within the same
@@ -349,6 +381,130 @@ describe("transformStreamingToOpenai", () => {
 		);
 
 		expect(result.choices[0].delta).toEqual({ role: "assistant" });
+	});
+
+	it("forwards Anthropic server tool pairs, citations and text block starts", () => {
+		const serverToolUseIndices = new Set<number>();
+		const toolSearchState = new Map();
+		const transform = (data: unknown) =>
+			transformStreamingToOpenai(
+				"anthropic",
+				"claude-sonnet-5",
+				data,
+				[],
+				serverToolUseIndices,
+				true,
+				toolSearchState,
+			);
+
+		transform({
+			type: "content_block_start",
+			index: 1,
+			content_block: {
+				type: "server_tool_use",
+				id: "srvtoolu_01abc",
+				name: "web_fetch",
+				input: {},
+			},
+		});
+		transform({
+			type: "content_block_delta",
+			index: 1,
+			delta: {
+				type: "input_json_delta",
+				partial_json: '{"url":"https://example.com"}',
+			},
+		});
+		// The call goes out when its input is complete, before the result.
+		expect(
+			transform({ type: "content_block_stop", index: 1 }).choices[0].delta
+				.anthropic_native_blocks,
+		).toEqual([
+			{
+				type: "server_tool_use",
+				id: "srvtoolu_01abc",
+				name: "web_fetch",
+				input: { url: "https://example.com" },
+			},
+		]);
+		const result = transform({
+			type: "content_block_start",
+			index: 2,
+			content_block: {
+				type: "web_fetch_tool_result",
+				tool_use_id: "srvtoolu_01abc",
+				content: { type: "web_fetch_result", url: "https://example.com" },
+			},
+		});
+		expect(result.choices[0].delta.anthropic_native_blocks).toEqual([
+			{
+				type: "web_fetch_tool_result",
+				tool_use_id: "srvtoolu_01abc",
+				content: { type: "web_fetch_result", url: "https://example.com" },
+			},
+		]);
+		expect(transform({ type: "content_block_stop", index: 2 })).toBeNull();
+
+		expect(
+			transform({
+				type: "content_block_start",
+				index: 3,
+				content_block: { type: "text", text: "" },
+			}).choices[0].delta,
+		).toEqual({ role: "assistant", anthropic_text_block_start: true });
+
+		const citation = {
+			type: "web_search_result_location",
+			url: "https://example.com",
+			title: "Example",
+			encrypted_index: "abc",
+			cited_text: "Example text",
+		};
+		expect(
+			transform({
+				type: "content_block_delta",
+				index: 3,
+				delta: { type: "citations_delta", citation },
+			}).choices[0].delta,
+		).toEqual({ role: "assistant", anthropic_citation: citation });
+	});
+
+	it("drops server tool blocks of tools the gateway does not forward", () => {
+		const serverToolUseIndices = new Set<number>();
+		const toolSearchState = new Map();
+		const transform = (data: unknown) =>
+			transformStreamingToOpenai(
+				"anthropic",
+				"claude-sonnet-5",
+				data,
+				[],
+				serverToolUseIndices,
+				true,
+				toolSearchState,
+			);
+
+		transform({
+			type: "content_block_start",
+			index: 0,
+			content_block: {
+				type: "server_tool_use",
+				id: "srvtoolu_01code",
+				name: "code_execution",
+				input: {},
+			},
+		});
+		expect(transform({ type: "content_block_stop", index: 0 })).toBeNull();
+		expect(
+			transform({
+				type: "content_block_start",
+				index: 1,
+				content_block: {
+					type: "code_execution_tool_result",
+					tool_use_id: "srvtoolu_01code",
+					content: { type: "code_execution_result", stdout: "" },
+				},
+			}).choices[0].delta,
+		).toEqual({ role: "assistant" });
 	});
 
 	it("maps Anthropic message_start usage with cache creation details", () => {
@@ -1011,6 +1167,32 @@ describe("transformStreamingToOpenai", () => {
 		expect(error).not.toHaveBeenCalled();
 	});
 
+	it("does not double-count Gemini thoughts already included in candidates when tool use is present", () => {
+		const result = transformStreamingToOpenai(
+			"google-ai-studio",
+			"gemini-2.5-flash",
+			{
+				usageMetadata: {
+					promptTokenCount: 100,
+					candidatesTokenCount: 150,
+					thoughtsTokenCount: 50,
+					toolUsePromptTokenCount: 25,
+					totalTokenCount: 275,
+				},
+				modelVersion: "gemini-2.5-flash",
+				responseId: "resp_thoughts_tool",
+			},
+			[],
+		);
+
+		expect(result?.usage).toMatchObject({
+			prompt_tokens: 100,
+			completion_tokens: 150,
+			total_tokens: 275,
+			reasoning_tokens: 50,
+		});
+	});
+
 	it("logs error for Google chunk with no candidates and no usage", () => {
 		warn.mockClear();
 		error.mockClear();
@@ -1125,6 +1307,8 @@ describe("perplexity agent api streaming", () => {
 				url_citation: {
 					url: "https://www.nasa.gov/artemis",
 					title: "Artemis News",
+					start_index: 0,
+					end_index: 0,
 					date: "2026-09-16",
 					last_updated: "2026-09-17",
 				},
@@ -1177,6 +1361,72 @@ describe("perplexity agent api streaming", () => {
 		// Top-level passthrough is how Sonar callers already receive sources.
 		expect(result.search_results).toEqual([
 			{ url: "https://example.com", date: "2026-09-01" },
+		]);
+	});
+});
+
+describe("web search sources", () => {
+	it("emits the sources of a finished OpenAI web_search_call", () => {
+		const result = transformStreamingToOpenai(
+			"openai",
+			"openai/gpt-5",
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: {
+					type: "web_search_call",
+					status: "completed",
+					action: {
+						type: "search",
+						sources: [
+							{ type: "url", url: "https://example.com/a" },
+							{ type: "api", name: "oai-sports" },
+						],
+					},
+				},
+			},
+			[],
+		);
+
+		expect(result.choices[0].delta.annotations).toEqual([
+			{
+				type: "url_citation",
+				url_citation: {
+					url: "https://example.com/a",
+					title: "https://example.com/a",
+					start_index: 0,
+					end_index: 0,
+				},
+			},
+		]);
+	});
+
+	it("emits ZAI's top-level web_search results", () => {
+		const result = transformStreamingToOpenai(
+			"zai",
+			"zai/glm-5",
+			{
+				id: "chunk-1",
+				object: "chat.completion.chunk",
+				created: 1234567890,
+				model: "glm-5",
+				choices: [{ index: 0, delta: { content: "hi" }, finish_reason: null }],
+				web_search: [{ title: "A", link: "https://example.com/a" }],
+			},
+			[],
+		);
+
+		expect(result.choices[0].delta.content).toBe("hi");
+		expect(result.choices[0].delta.annotations).toEqual([
+			{
+				type: "url_citation",
+				url_citation: {
+					url: "https://example.com/a",
+					title: "A",
+					start_index: 0,
+					end_index: 0,
+				},
+			},
 		]);
 	});
 });

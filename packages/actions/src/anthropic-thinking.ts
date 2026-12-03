@@ -34,6 +34,43 @@ export function sealAnthropicThinkingBlock(
 		: { ...block, data: seal(provider, block.data) };
 }
 
+// Messages API clients get the Anthropic API's own signatures unsealed, so a
+// turn answered here can be continued on Anthropic directly; an unsealed one
+// coming back is attributed to it. Signatures are base64, so a provider id
+// prefix is unambiguous.
+const NATIVE_THINKING_PROVIDER = "anthropic";
+const SEALED = /^[a-z][a-z0-9-]*:/;
+
+function opaqueOf(block: AnthropicThinkingBlock): string {
+	return block.type === "thinking" ? block.signature : block.data;
+}
+
+function withOpaque(
+	block: AnthropicThinkingBlock,
+	opaque: string,
+): AnthropicThinkingBlock {
+	return block.type === "thinking"
+		? { ...block, signature: opaque }
+		: { ...block, data: opaque };
+}
+
+/** The block as a Messages API client sees it. */
+export function exposeAnthropicThinkingBlock(
+	block: AnthropicThinkingBlock,
+): AnthropicThinkingBlock {
+	const opaque = unseal(NATIVE_THINKING_PROVIDER, opaqueOf(block));
+	return opaque === null ? block : withOpaque(block, opaque);
+}
+
+/** Reverses exposeAnthropicThinkingBlock for a block a client replays. */
+export function adoptAnthropicThinkingBlock(
+	block: AnthropicThinkingBlock,
+): AnthropicThinkingBlock {
+	return SEALED.test(opaqueOf(block))
+		? block
+		: sealAnthropicThinkingBlock(NATIVE_THINKING_PROVIDER, block);
+}
+
 /** `blockIndex` is the block's position in the assistant turn's content. */
 export function toAnthropicReasoningDetail(
 	block: AnthropicThinkingBlock,
@@ -112,6 +149,26 @@ export function anthropicThinkingBlocksFor(
 			return data ? [{ ...block, data }] : [];
 		},
 	);
+}
+
+/**
+ * Claude binds a thinking signature to the prompt it was created under, so a
+ * client that changes its system prompt mid-session gets a 400 when it replays
+ * earlier thinking. With this binding Claude drops such blocks instead; omitting
+ * thinking is always accepted. Valid only on enabled or adaptive thinking, and
+ * only with `THINKING_BINDING_BETA`.
+ */
+export const DROP_MISMATCHED_THINKING = {
+	prefix_mismatch_behavior: "drop_block",
+} as const;
+
+export const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
+
+/** Whether a `thinking` config accepts `block_binding`. */
+export function thinkingAcceptsBinding(
+	thinking: { type?: unknown } | undefined,
+): boolean {
+	return thinking?.type === "enabled" || thinking?.type === "adaptive";
 }
 
 interface ConverseReasoningContent {

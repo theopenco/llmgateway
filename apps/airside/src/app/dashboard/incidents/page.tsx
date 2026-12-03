@@ -51,6 +51,7 @@ function IncidentsContent() {
 	const model = searchParams.get("model");
 	const groupByError = searchParams.get("group") === "error";
 	const includeByok = searchParams.get("includeByok") === "true";
+	const groupSimilar = searchParams.get("groupSimilar") !== "false";
 	const { company, isLoading: companyLoading } = useCompany();
 	const [timeWindow, setTimeWindow] = useState<IncidentsWindow>("24h");
 	const [providerId, setProviderId] = useState<string | undefined>(undefined);
@@ -95,7 +96,8 @@ function IncidentsContent() {
 		},
 		{
 			...queryOptions,
-			enabled: !!company && (mapping !== null || model !== null),
+			enabled:
+				!!company && !groupByError && (mapping !== null || model !== null),
 		},
 	);
 
@@ -309,6 +311,18 @@ function IncidentsContent() {
 						</div>
 						<div className="flex items-center gap-2">
 							<Switch
+								id="group-similar"
+								checked={groupSimilar}
+								onCheckedChange={(checked) =>
+									setParam("groupSimilar", checked ? null : "false")
+								}
+							/>
+							<Label htmlFor="group-similar" className="text-xs">
+								Group similar errors
+							</Label>
+						</div>
+						<div className="flex items-center gap-2">
+							<Switch
 								id="include-byok"
 								checked={includeByok}
 								onCheckedChange={(checked) =>
@@ -329,6 +343,7 @@ function IncidentsContent() {
 							mapping={mapping}
 							window={timeWindow}
 							includeRetried={includeRetried}
+							groupSimilar={groupSimilar}
 							includeByok={includeByok}
 							showCarrier={company.claims.length > 1}
 						/>
@@ -361,6 +376,7 @@ function IncidentsContent() {
 										mappings={data.mappings}
 										window={timeWindow}
 										includeRetried={includeRetried}
+										groupSimilar={groupSimilar}
 										includeByok={includeByok}
 									/>
 								</div>

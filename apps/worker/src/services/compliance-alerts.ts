@@ -24,7 +24,7 @@ import {
 import { logger } from "@llmgateway/logger";
 import { getProviderComplianceFailures } from "@llmgateway/models";
 import { failureLabel } from "@llmgateway/shared";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import {
 	isInAlertAudience,
 	isOrganizationAdmin,
@@ -363,7 +363,7 @@ export async function processComplianceAlerts(now = new Date()): Promise<void> {
 		// Enterprise-only feature. Checked against the license, like the API, so
 		// an expired or foreign license stops delivery instead of failing open.
 		if (
-			!hasOrganizationEnterpriseAccess(org.id, org.plan, now) ||
+			!hasOrganizationEnterpriseFeature(org, "compliance", now) ||
 			!policy?.enabled ||
 			!settings
 		) {

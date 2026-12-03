@@ -129,6 +129,7 @@ describe("use case per-row re-check in the flatten loop", () => {
 				jsonOutput: false,
 				jsonOutputSchema: false,
 				webSearch: false,
+				batch: false,
 				discounted: false,
 			},
 			category,
@@ -299,6 +300,7 @@ describe("providerRowPassesFilters: full production row-filter path", () => {
 				jsonOutput: false,
 				jsonOutputSchema: false,
 				webSearch: false,
+				batch: false,
 				discounted: false,
 			},
 		};
@@ -398,6 +400,7 @@ describe("category → capability implication tables", () => {
 		imageGeneration: "image",
 		videoGeneration: "video",
 		embedding: "embedding",
+		decisions: "decision",
 	};
 
 	function capableModel(output: string[]) {
@@ -422,7 +425,10 @@ describe("category → capability implication tables", () => {
 
 	describe("Use Case implied keys are enforced by applyUseCaseFilter", () => {
 		function outputFor(category: string): string[] {
-			return category === "image" ? ["image"] : ["text"];
+			if (category === "image") {
+				return ["image"];
+			}
+			return category === "decisions" ? ["decision"] : ["text"];
 		}
 
 		for (const category of useCaseCategories) {
@@ -490,6 +496,7 @@ describe("category → capability implication tables", () => {
 			"image-to-image",
 			"video",
 			"embedding",
+			"decisions",
 			"web-search",
 			"vision",
 			"reasoning",
@@ -506,6 +513,8 @@ describe("category → capability implication tables", () => {
 					return ["video"];
 				case "embedding":
 					return ["embedding"];
+				case "decisions":
+					return ["decision"];
 				default:
 					return ["text"];
 			}
@@ -530,6 +539,8 @@ describe("category → capability implication tables", () => {
 
 		test("curated and price-based category pages imply nothing", () => {
 			expect(getImpliedCapabilityKeys(null, "coding")).toEqual([]);
+			expect(getImpliedCapabilityKeys(null, "cyber-security")).toEqual([]);
+			expect(getImpliedCapabilityKeys(null, "reverse-engineering")).toEqual([]);
 			expect(getImpliedCapabilityKeys(null, "cheapest")).toEqual([]);
 			expect(getImpliedCapabilityKeys(null, "long-context")).toEqual([]);
 			expect(getImpliedCapabilityKeys(null, "text")).toEqual([]);

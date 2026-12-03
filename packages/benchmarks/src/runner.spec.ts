@@ -33,6 +33,82 @@ function streamResponse(answer: string): Response {
 }
 
 describe("runBenchmark", () => {
+	it("omits generated tool arguments and failure details from private agent trials", async () => {
+		let turn = 0;
+		const result = await runBenchmark({
+			client: { url: "https://example.com/v1/chat/completions" },
+			targets: [{ id: "t", model: "m" }],
+			runs: 1,
+			warmupRuns: 0,
+			includeResponses: false,
+			cases: [
+				{
+					id: "agent",
+					name: "agent",
+					kind: "agentic",
+					request: { messages: [{ role: "user", content: "start" }] },
+					agent: {
+						maxTurns: 2,
+						createSession: () => ({
+							tools: [],
+							callTool: () => ({ content: "private-error", isError: true }),
+							evaluate: () => ({ passed: true }),
+						}),
+					},
+				},
+			],
+			fetch: async () =>
+				++turn === 1
+					? new Response(
+							`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call", function: { name: "echo", arguments: '{"value":"private-argument"}' } }] }, finish_reason: "tool_calls" }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\ndata: [DONE]\n\n`,
+						)
+					: streamResponse("private-final"),
+		});
+		const serialized = JSON.stringify(result.trials);
+		expect(serialized).not.toContain("private-argument");
+		expect(serialized).not.toContain("private-error");
+		expect(serialized).not.toContain("private-final");
+		expect(result.trials[0].response.agent?.toolCallCount).toBe(1);
+	});
+	it("omits upstream error details from private agent trials", async () => {
+		let turn = 0;
+		const result = await runBenchmark({
+			client: { url: "https://example.com/v1/chat/completions" },
+			targets: [{ id: "t", model: "m" }],
+			runs: 1,
+			warmupRuns: 0,
+			includeResponses: false,
+			cases: [
+				{
+					id: "agent",
+					name: "agent",
+					kind: "agentic",
+					request: { messages: [{ role: "user", content: "start" }] },
+					agent: {
+						maxTurns: 2,
+						createSession: () => ({
+							tools: [],
+							callTool: () => ({ content: "ok" }),
+							evaluate: () => ({ passed: false }),
+						}),
+					},
+				},
+			],
+			fetch: async () =>
+				++turn === 1
+					? new Response(
+							`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call", function: { name: "echo", arguments: "{}" } }] }, finish_reason: "tool_calls" }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\ndata: [DONE]\n\n`,
+						)
+					: new Response(
+							JSON.stringify({ error: { message: "private-upstream-error" } }),
+							{ status: 500 },
+						),
+		});
+		expect(result.trials[0].response.error).not.toBeNull();
+		expect(JSON.stringify(result.trials)).not.toContain(
+			"private-upstream-error",
+		);
+	});
 	it("returns serializable trials, summaries, and answer agreement", async () => {
 		const targets: BenchmarkTarget[] = [
 			{ id: "reference/model", model: "reference/model" },
@@ -261,4 +337,46 @@ describe("runBenchmark", () => {
 			}),
 		).rejects.toThrow("Benchmark case ids must be unique");
 	});
+});
+
+it("omits opaque replay data when responses are private", async () => {
+	const metadata = {
+		reasoning_details: [
+			{ type: "reasoning.encrypted", data: "opaque-replay-fixture" },
+		],
+		anthropic_native_blocks: [
+			{ type: "opaque", data: "native-replay-fixture" },
+		],
+		extra_content: { value: "extra-replay-fixture" },
+		provider_extra: { value: "provider-replay-fixture" },
+		phase: "commentary",
+	};
+	const result = await runBenchmark({
+		client: { url: "https://gateway.example" },
+		targets: [{ id: "fixture", model: "fixture" }],
+		runs: 1,
+		warmupRuns: 0,
+		includeResponses: false,
+		cases: [
+			{
+				id: "replay",
+				name: "replay",
+				kind: "performance",
+				request: { messages: [] },
+			},
+		],
+		fetch: async () =>
+			new Response(
+				`data: ${JSON.stringify({ choices: [{ delta: { ...metadata, content: "DONE" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+			),
+	});
+	const serialized = JSON.stringify(result.trials);
+	for (const value of [
+		"opaque-replay-fixture",
+		"native-replay-fixture",
+		"extra-replay-fixture",
+		"provider-replay-fixture",
+	]) {
+		expect(serialized).not.toContain(value);
+	}
 });
