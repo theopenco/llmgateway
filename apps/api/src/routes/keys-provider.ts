@@ -455,6 +455,25 @@ const azurePathSegmentSchema = z
 const gcpProjectIdSchema = z
 	.string()
 	.regex(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/, GCP_PROJECT_ID_MESSAGE);
+const workspaceIdSchema = z
+	.string()
+	.regex(PROVIDER_HOSTNAME_LABEL_REGEX, WORKSPACE_ID_MESSAGE);
+const cloudflareAccountIdSchema = z
+	.string()
+	.regex(CLOUDFLARE_ACCOUNT_ID_REGEX, CLOUDFLARE_ACCOUNT_ID_MESSAGE);
+
+/**
+ * Stored options the gateway interpolates into the upstream hostname and
+ * rejects at request time when malformed. Re-enabling a key checks only these:
+ * other options on older keys may predate the create schema yet still work
+ * (e.g. a Vertex project number detected at creation).
+ */
+const endpointHostOptionsSchema = z.object({
+	azure_resource: azureResourceSchema.nullish(),
+	azure_anthropic_resource: azureResourceSchema.nullish(),
+	alibaba_workspace_id: workspaceIdSchema.nullish(),
+	cloudflare_account_id: cloudflareAccountIdSchema.nullish(),
+});
 
 /**
  * A workspace id is optional: a region whose endpoint is workspace-scoped
@@ -525,17 +544,11 @@ const createProviderKeySchema = z.object({
 					"ap-tokyo",
 				])
 				.optional(),
-			alibaba_workspace_id: z
-				.string()
-				.regex(PROVIDER_HOSTNAME_LABEL_REGEX, WORKSPACE_ID_MESSAGE)
-				.optional(),
+			alibaba_workspace_id: workspaceIdSchema.optional(),
 			aws_mantle_region: awsMantleRegionSchema.optional(),
 			google_vertex_project_id: gcpProjectIdSchema.optional(),
 			vertex_openai_project_id: gcpProjectIdSchema.optional(),
-			cloudflare_account_id: z
-				.string()
-				.regex(CLOUDFLARE_ACCOUNT_ID_REGEX, CLOUDFLARE_ACCOUNT_ID_MESSAGE)
-				.optional(),
+			cloudflare_account_id: cloudflareAccountIdSchema.optional(),
 		})
 		.superRefine(validateWorkspaceScopedRegion)
 		.optional(),
@@ -1345,8 +1358,8 @@ keysProvider.openapi(updateStatus, async (c) => {
 		// Keys stored before their options were validated can carry a value the
 		// gateway cannot build an endpoint from; re-enabling one would fail
 		// every request routed to it.
-		const storedOptions = createProviderKeySchema.shape.options.safeParse(
-			providerKey.options ?? undefined,
+		const storedOptions = endpointHostOptionsSchema.safeParse(
+			providerKey.options ?? {},
 		);
 		if (!storedOptions.success) {
 			const issues = storedOptions.error.issues

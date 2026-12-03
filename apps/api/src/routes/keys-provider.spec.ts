@@ -1093,6 +1093,26 @@ describe("provider keys route", () => {
 		expect((await patchKey({ status: "inactive" })).status).toBe(200);
 	});
 
+	test("re-enables a key whose stored options predate the create schema", async () => {
+		// Create stores the Vertex project number it detects from the key, which
+		// the user-facing project ID format rejects; the gateway accepts it.
+		await db
+			.update(tables.providerKey)
+			.set({
+				provider: "google-vertex",
+				status: "inactive",
+				options: { google_vertex_project_id: "123456789012" },
+			})
+			.where(eq(tables.providerKey.id, "test-provider-key-id"));
+
+		const res = await app.request("/keys/provider/test-provider-key-id", {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({ status: "active" }),
+		});
+		expect(res.status).toBe(200);
+	});
+
 	describe("rate limits", () => {
 		async function patchKey(body: Record<string, unknown>) {
 			return await app.request("/keys/provider/test-provider-key-id", {
