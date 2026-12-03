@@ -16,7 +16,7 @@ Teams that handle personal data of EU users often need prompts and responses to 
 
 ## Change One Line
 
-Point your SDK at the EU base URL. Your API keys, models and billing stay the same.
+Point your SDK at the EU base URL. Your API keys and billing stay the same; models are available where they have an EU deployment.
 
 ```bash
 curl https://eu.llmgateway.io/v1/chat/completions \
