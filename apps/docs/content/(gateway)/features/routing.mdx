@@ -566,7 +566,7 @@ to route through your own endpoint instead.
 
 ##### EU endpoint
 
-On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidate list is restricted to deployments in EU regions: automatic routing, `provider/model` region selection, retries, fallback and low-uptime protection only consider EU regions, and providers that default to a global region are pinned to an EU region instead. There is no cross-region fallback. A pin to a non-EU region, or a model with no EU deployment, returns `400` with `code: "model_not_available_in_region"`.
+On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidate list is restricted to deployments in EU regions: automatic routing, `provider/model` region selection, retries, fallback and low-uptime protection only consider EU regions, and providers that default to a global region are pinned to an EU region instead. There is no cross-region fallback. A pin to a non-EU region, or a model with no EU deployment, returns `400` with `code: "model_not_available_in_region"`. [Smart routing](#smart-routing) skips its request classifier there and serves the configured fallback model, or the cheapest eligible model on your list. Regional pins such as `google-vertex/your-model-id:eu` work on both endpoints.
 
 #### Low-Uptime Protection
 

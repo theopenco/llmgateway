@@ -35,7 +35,7 @@ The content screening sub-processor receives a request only when our content fil
 
 ### EU endpoint
 
-Requests sent to our EU endpoint (`eu.llmgateway.io`) are received and processed by Google Cloud in **europe-west4 (Netherlands)**, and are routed only to model deployments in EU regions. Request and response content from the EU endpoint is not logged. Billing metadata (timestamps, token counts, cost, model, provider, identifiers and status), account records and billing data are stored in the United States. Content screening, when it applies to a request, also takes place in the United States.
+Requests sent to our EU endpoint (`eu.llmgateway.io`) are received and processed by Google Cloud in **europe-west4 (Netherlands)**, and are routed only to model deployments in EU regions. Request and response content from the EU endpoint is not logged. Billing metadata (timestamps, token counts, cost, model, provider, identifiers and status), account records and billing data are stored in the United States. The content screening sub-processor does not receive requests sent to the EU endpoint.
 
 ---
 
@@ -97,7 +97,7 @@ If you object to a new sub-processor on reasonable data-protection grounds, emai
 
 Personal data may be transferred outside the EEA and the UK to the sub-processors above and to the AI providers you select.
 
-**The safeguard in place depends on which one.** For the operational sub-processors in Section 1, the applicable agreements incorporate the **EU Standard Contractual Clauses** (and the UK International Data Transfer Addendum where applicable), alongside supplementary technical measures including encryption in transit. This includes the billing metadata, account records and content screening of requests sent to the EU endpoint, which are processed in the United States.
+**The safeguard in place depends on which one.** For the operational sub-processors in Section 1, the applicable agreements incorporate the **EU Standard Contractual Clauses** (and the UK International Data Transfer Addendum where applicable), alongside supplementary technical measures including encryption in transit. This includes the billing metadata and account records of requests sent to the EU endpoint, which are processed in the United States.
 
 For the AI providers in Section 2 and the web search engines in Section 3, this is **provider-specific and in several cases unresolved**. A number of providers we can route to are headquartered in countries with no adequacy decision, and we do not have SCCs executed with them. We are not representing that an Article 46 safeguard is in place for every provider, because it is not.
 
