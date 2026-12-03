@@ -47,6 +47,15 @@ export const CONTENT_FILTER_BLOCK_GROUPS = ["csam", "sexual", "cyber"] as const;
 export type ContentFilterBlockGroup =
 	(typeof CONTENT_FILTER_BLOCK_GROUPS)[number];
 
+/** OpenAI moderation category that `csamScoreThreshold` also applies to. */
+export const CONTENT_FILTER_CSAM_CATEGORY = "sexual/minors";
+
+/** Tier score thresholds when no env override is set. */
+export const DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS = {
+	strict: 0.5,
+	lenient: 0.9,
+} as const;
+
 // OpenAI moderation categories and internal classifier tags.
 const BLOCK_GROUP_CATEGORIES: Record<string, ContentFilterBlockGroup> = {
 	"sexual/minors": "csam",
