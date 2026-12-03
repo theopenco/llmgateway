@@ -9198,7 +9198,7 @@ describe("api", () => {
 			id: "rate-limit-studio-no-fallback",
 			organizationId: "org-id",
 			provider: "google-ai-studio",
-			model: "gemini-2.5-flash-lite",
+			model: "gemini-3.1-flash-lite",
 			maxRpm: 1,
 		});
 
@@ -9211,7 +9211,7 @@ describe("api", () => {
 					"x-no-fallback": "true",
 				},
 				body: JSON.stringify({
-					model: "google-ai-studio/gemini-2.5-flash-lite",
+					model: "google-ai-studio/gemini-3.1-flash-lite",
 					messages: [{ role: "user", content }],
 				}),
 			});
@@ -9273,16 +9273,16 @@ describe("api", () => {
 			id: "rate-limit-studio-both-windows",
 			organizationId: "org-id",
 			provider: "google-ai-studio",
-			model: "gemini-2.5-flash-lite",
+			model: "gemini-3.1-flash-lite",
 			maxRpm: 1,
 			maxRpd: 3,
 		});
 
 		const now = Date.now();
 		const rpmKey =
-			"rate_limit:provider_cap:rpm:org-id:google-ai-studio:gemini-2.5-flash-lite";
+			"rate_limit:provider_cap:rpm:org-id:google-ai-studio:gemini-3.1-flash-lite";
 		const rpdKey =
-			"rate_limit:provider_cap:rpd:org-id:google-ai-studio:gemini-2.5-flash-lite";
+			"rate_limit:provider_cap:rpd:org-id:google-ai-studio:gemini-3.1-flash-lite";
 		await redisClient.zadd(rpmKey, now, `${now}:rpm-1`);
 		for (let i = 0; i < 3; i++) {
 			await redisClient.zadd(rpdKey, now, `${now}:rpd-${i}`);
@@ -9296,7 +9296,7 @@ describe("api", () => {
 				"x-no-fallback": "true",
 			},
 			body: JSON.stringify({
-				model: "google-ai-studio/gemini-2.5-flash-lite",
+				model: "google-ai-studio/gemini-3.1-flash-lite",
 				messages: [{ role: "user", content: "Both windows blocked" }],
 			}),
 		});
