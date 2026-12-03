@@ -595,10 +595,26 @@ function resolveProviderEndpoint(
 					) ?? getProviderDefaultBaseUrl(provider);
 				break;
 			case "google-vertex": {
-				// A mapping or key region needs that location's own host; the
-				// credential and env regions keep the global host as before.
+				// A mapping or key region needs that location's own host, as does a
+				// credential or env multi-region (served only by its REP host).
+				// Other credential and env regions keep the global host as before.
+				const configuredRegion =
+					credentialConfig?.region ??
+					(skipEnvVars
+						? undefined
+						: getProviderEnvValue(
+								"google-vertex",
+								"region",
+								configIndex,
+								undefined,
+								variant,
+							));
 				const hostRegion =
-					vertexMappingRegion ?? providerKeyOptions?.google_vertex_region;
+					vertexMappingRegion ??
+					providerKeyOptions?.google_vertex_region ??
+					(configuredRegion && VERTEX_MULTI_REGIONS.has(configuredRegion)
+						? configuredRegion
+						: undefined);
 				const vertexDefaultHost = hostRegion
 					? getVertexLocationBaseUrl(hostRegion)
 					: getProviderDefaultBaseUrl("google-vertex");
