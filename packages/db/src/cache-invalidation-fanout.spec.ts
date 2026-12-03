@@ -1,3 +1,5 @@
+import net from "node:net";
+
 import { Redis } from "ioredis";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -127,6 +129,50 @@ describe("cache invalidation fan-out", () => {
 				operation: "drizzle.onMutate",
 			}),
 		);
+	});
+
+	it("evicts a full settlement batch over a high-latency link", async () => {
+		// ~100ms RTT, like a cross-region link: per-tag round trips would
+		// outrun the fan-out timeout for a 100-org settlement batch.
+		const proxy = net.createServer((socket) => {
+			const upstream = net.connect(extraPort, "127.0.0.1");
+			const delayed = (to: net.Socket) => (data: Buffer) =>
+				setTimeout(() => to.write(data), 50);
+			socket.on("data", delayed(upstream));
+			upstream.on("data", delayed(socket));
+			for (const [a, b] of [
+				[socket, upstream],
+				[upstream, socket],
+			]) {
+				a.on("error", () => b.destroy());
+				a.on("close", () => b.destroy());
+			}
+		});
+		await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+		const { port } = proxy.address() as net.AddressInfo;
+		const orgIds = Array.from({ length: 100 }, (_, i) => `fanout-batch-${i}`);
+		const entries = orgIds.map(
+			(id) => `drizzle:cache:${SCHEMA_CACHE_VERSION}:fanout-batch-${id}`,
+		);
+		try {
+			for (const id of orgIds) {
+				await extraCache.put(`fanout-batch-${id}`, [{}], [], false, {
+					tags: [organizationCacheTag(id)],
+				});
+			}
+			vi.stubEnv("CACHE_INVALIDATION_REDIS_HOSTS", `127.0.0.1:${port}`);
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+			await invalidateOrganizationsCache(orgIds);
+			await waitForCacheInvalidationFanout();
+
+			expect(warn).not.toHaveBeenCalled();
+			expect(await extra.exists(...entries)).toBe(0);
+		} finally {
+			await closeCacheInvalidationClients();
+			await extra.del(...entries);
+			proxy.close();
+		}
 	});
 
 	it("clears cached rows in every region", async () => {

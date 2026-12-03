@@ -305,12 +305,17 @@ export async function evictSwrMirrors(
 	client: Redis,
 	tables: string[],
 ): Promise<void> {
+	if (tables.length === 0) {
+		return;
+	}
 	const allKeysToDelete = new Set<string>();
-	for (const table of tables) {
-		const members = await client.smembers(tableIndexKey(table));
-		for (const member of members) {
-			allKeysToDelete.add(member);
-		}
+	// Issued together so auto-pipelining sends them in one round trip, which
+	// matters for a cross-region fan-out host.
+	const memberSets = await Promise.all(
+		tables.map(async (table) => await client.smembers(tableIndexKey(table))),
+	);
+	for (const member of memberSets.flat()) {
+		allKeysToDelete.add(member);
 	}
 
 	if (allKeysToDelete.size > 0) {
@@ -332,9 +337,7 @@ export async function evictSwrMirrors(
 		}
 	}
 
-	for (const table of tables) {
-		await client.del(tableIndexKey(table));
-	}
+	await client.del(...tables.map(tableIndexKey));
 }
 
 export async function invalidateSwrByTables(tables: string[]): Promise<void> {

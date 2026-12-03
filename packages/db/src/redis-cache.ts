@@ -226,12 +226,15 @@ export class RedisCache extends Cache {
 	private async invalidateByTags(client: Redis, tags: string[]): Promise<void> {
 		const allKeysToDelete = new Set<string>();
 
-		// Collect keys from tag sets
-		for (const tag of tags) {
-			const tagKeys = await client.smembers(this.tagPrefix + tag);
-			for (const key of tagKeys) {
-				allKeysToDelete.add(key);
-			}
+		// Collect keys from tag sets. Issued together so auto-pipelining sends
+		// them in one round trip: a cross-region host would otherwise pay one
+		// RTT per tag and a large settlement batch would outrun the fan-out
+		// timeout.
+		const tagKeySets = await Promise.all(
+			tags.map(async (tag) => await client.smembers(this.tagPrefix + tag)),
+		);
+		for (const key of tagKeySets.flat()) {
+			allKeysToDelete.add(key);
 		}
 
 		if (allKeysToDelete.size > 0) {
@@ -252,12 +255,14 @@ export class RedisCache extends Cache {
 	): Promise<void> {
 		const allKeysToDelete = new Set<string>();
 
-		// Collect keys from table index sets
-		for (const table of tables) {
-			const tableKeys = await client.smembers(this.tableKeysPrefix + table);
-			for (const key of tableKeys) {
-				allKeysToDelete.add(key);
-			}
+		// Collect keys from table index sets, in one round trip (see above).
+		const tableKeySets = await Promise.all(
+			tables.map(
+				async (table) => await client.smembers(this.tableKeysPrefix + table),
+			),
+		);
+		for (const key of tableKeySets.flat()) {
+			allKeysToDelete.add(key);
 		}
 
 		if (allKeysToDelete.size > 0) {
