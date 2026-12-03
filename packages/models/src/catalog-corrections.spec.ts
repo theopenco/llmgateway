@@ -35,6 +35,8 @@ describe("documented catalogue corrections", () => {
 			inputPrice: "0.7e-6",
 			cachedInputPrice: "0.07e-6",
 			outputPrice: "2.1e-6",
+			reasoning: true,
+			reasoningEfforts: ["low", "medium", "high"],
 			tools: true,
 			maxTemperature: 1.5,
 		});

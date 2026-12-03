@@ -19,6 +19,8 @@ export const mistralModels = [
 				maxOutput: undefined,
 				maxTemperature: 1.5,
 				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["low", "medium", "high"],
 				vision: true,
 				tools: true,
 				jsonOutput: true,
