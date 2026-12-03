@@ -11,10 +11,11 @@ export const mistralModels = [
 			{
 				providerId: "mistral",
 				externalId: "mistral-large-latest",
-				inputPrice: "0.5e-6",
-				outputPrice: "1.5e-6",
+				inputPrice: "0.7e-6",
+				cachedInputPrice: "0.07e-6",
+				outputPrice: "2.1e-6",
 				requestPrice: "0",
-				contextSize: 262144,
+				contextSize: 1000000,
 				maxOutput: undefined,
 				maxTemperature: 1.5,
 				streaming: true,
@@ -78,13 +79,14 @@ export const mistralModels = [
 		id: "mistral-large-2512",
 		name: "Mistral Large 3",
 		description:
-			"Mistral's latest flagship model with 675B parameters and MoE architecture.",
+			"Mistral's 675B-parameter Mixture-of-Experts flagship from December 2025.",
 		family: "mistral",
 		releasedAt: new Date("2025-12-02"),
 		providers: [
 			{
 				providerId: "mistral",
 				externalId: "mistral-large-2512",
+				deactivatedAt: new Date("2027-04-30"),
 				inputPrice: "0.5e-6",
 				outputPrice: "1.5e-6",
 				requestPrice: "0",

@@ -20,18 +20,25 @@ describe("documented catalogue corrections", () => {
 			1_000_000,
 		);
 	});
-	it.each(["mistral-large-latest", "mistral-large-2512"])(
-		"preserves large-model tool support: %s",
-		(model) => {
-			expect(mapping(model, "mistral")).toMatchObject({
-				contextSize: 262144,
-				inputPrice: "0.5e-6",
-				outputPrice: "1.5e-6",
-				tools: true,
-				maxTemperature: 1.5,
-			});
-		},
-	);
+	it("prices Mistral Large 3 and keeps its tool support", () => {
+		expect(mapping("mistral-large-2512", "mistral")).toMatchObject({
+			contextSize: 262144,
+			inputPrice: "0.5e-6",
+			outputPrice: "1.5e-6",
+			tools: true,
+			maxTemperature: 1.5,
+		});
+	});
+	it("prices mistral-large-latest as the Mistral Large 4 alias", () => {
+		expect(mapping("mistral-large-latest", "mistral")).toMatchObject({
+			contextSize: 1000000,
+			inputPrice: "0.7e-6",
+			cachedInputPrice: "0.07e-6",
+			outputPrice: "2.1e-6",
+			tools: true,
+			maxTemperature: 1.5,
+		});
+	});
 	it("models both MiniMax long-context price bands", () => {
 		const provider = mapping("minimax-m3", "minimax");
 		expect(provider.contextSize).toBe(1_000_000);

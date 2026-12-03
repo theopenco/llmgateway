@@ -1,5 +1,4 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import Link from "next/link";
 import { Suspense } from "react";
 
 import { CatalogFiltersBar } from "@/components/catalog-filters";
@@ -10,6 +9,7 @@ import {
 	FilterNavigationResults,
 } from "@/components/filter-navigation";
 import { ModelsTable } from "@/components/models-table";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { TimeWindowSelector } from "@/components/time-window-selector";
 import { TokenBreakdown } from "@/components/token-breakdown";
 import { Button } from "@/components/ui/button";
@@ -27,7 +27,11 @@ import {
 } from "@/lib/page-window";
 import { requireSession } from "@/lib/require-session";
 import { createServerApiClient } from "@/lib/server-api";
-import { parseUsageMode } from "@/lib/usage-mode";
+import {
+	CATALOG_USAGE_MODE_DEFAULT,
+	catalogModeParam,
+	parseUsageMode,
+} from "@/lib/usage-mode";
 
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
 
@@ -37,27 +41,6 @@ type ModelSortBy = NonNullable<
 	paths["/admin/models"]["get"]["parameters"]["query"]
 >["sortBy"];
 type SortOrder = "asc" | "desc";
-
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<div className="mb-8">
-					<h1 className="text-3xl font-semibold tracking-tight">
-						Admin Dashboard
-					</h1>
-					<p className="mt-2 text-sm text-muted-foreground">
-						Sign in to access the admin dashboard
-					</p>
-				</div>
-				<Button asChild size="lg" className="w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
-}
-
 const currencyFormatter = new Intl.NumberFormat("en-US", {
 	style: "currency",
 	currency: "USD",
@@ -80,7 +63,7 @@ export default async function ModelsPage({
 		params?.window,
 		CATALOG_PAGE_WINDOW_DEFAULT,
 	);
-	const usageMode = parseUsageMode(params?.mode);
+	const usageMode = parseUsageMode(params?.mode, CATALOG_USAGE_MODE_DEFAULT);
 	const { from, to } = windowToFromTo(pageWindow);
 	const filters = parseCatalogFilters(params);
 	const selection = {
@@ -116,7 +99,7 @@ export default async function ModelsPage({
 
 	const totalPages = Math.ceil(data.total / limit);
 
-	const modeParam = usageMode === "total" ? "" : `&mode=${usageMode}`;
+	const modeParam = catalogModeParam(usageMode, "&");
 
 	return (
 		<FilterNavigationProvider>
@@ -139,13 +122,9 @@ export default async function ModelsPage({
 					<FilterNavigationResults message={null}>
 						<div className="flex flex-wrap items-center gap-6 text-sm">
 							<div>
-								<span className="text-muted-foreground">
-									Requests on this page
-								</span>
+								<span className="text-muted-foreground">Total Requests</span>
 								<p className="text-xl font-semibold tabular-nums">
-									{formatCompactNumber(
-										data.models.reduce((s, m) => s + m.logsCount, 0),
-									)}
+									{formatCompactNumber(data.totalRequests)}
 								</p>
 							</div>
 							<div>
@@ -165,7 +144,11 @@ export default async function ModelsPage({
 					</FilterNavigationResults>
 					<Suspense>
 						<div className="flex flex-wrap items-center gap-2">
-							<UsageModeSelector compact extraParams={{ page: null }} />
+							<UsageModeSelector
+								compact
+								defaultMode={CATALOG_USAGE_MODE_DEFAULT}
+								extraParams={{ page: null }}
+							/>
 							<TimeWindowSelector
 								current={pageWindow}
 								options={pageWindowOptionsWithMinutes}
