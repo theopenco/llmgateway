@@ -15,6 +15,7 @@ import {
 	isEuResidentProviderKey,
 	isEuUnavailableRoute,
 	type EuProviderKeyLike,
+	assertEuGatewayInfraConfig,
 } from "./eu-mode.js";
 
 afterEach(() => {
@@ -194,4 +195,69 @@ describe("isEuUnavailableRoute", () => {
 	])("%s → %s", (path, expected) => {
 		expect(isEuUnavailableRoute(path)).toBe(expected);
 	});
+});
+
+describe("assertEuGatewayInfraConfig", () => {
+	const base = {
+		GATEWAY_REGION: "eu",
+		NODE_ENV: "production",
+		REDIS_HOST: "redis.eu.internal",
+		STORAGE_REDIS_HOST: "storage-redis.eu.internal",
+	};
+
+	it("ignores the US gateway", () => {
+		expect(() =>
+			assertEuGatewayInfraConfig({ NODE_ENV: "production" }),
+		).not.toThrow();
+	});
+
+	it.each([undefined, "", "off", "disabled"])(
+		"accepts LLM_CONTENT_FILTER_MODE=%s",
+		(mode) => {
+			expect(() =>
+				assertEuGatewayInfraConfig({ ...base, LLM_CONTENT_FILTER_MODE: mode }),
+			).not.toThrow();
+		},
+	);
+
+	it.each(["monitor", "enabled", "openai", "unknown"])(
+		"rejects LLM_CONTENT_FILTER_MODE=%s",
+		(mode) => {
+			expect(() =>
+				assertEuGatewayInfraConfig({ ...base, LLM_CONTENT_FILTER_MODE: mode }),
+			).toThrow(/LLM_CONTENT_FILTER_MODE/);
+		},
+	);
+
+	it.each(["REDIS_HOST", "STORAGE_REDIS_HOST"])("requires %s", (name) => {
+		expect(() =>
+			assertEuGatewayInfraConfig({ ...base, [name]: undefined }),
+		).toThrow(`${name} must be set`);
+		expect(() =>
+			assertEuGatewayInfraConfig({ ...base, NODE_ENV: "test", [name]: " " }),
+		).toThrow(`${name} must be set`);
+	});
+
+	it.each(["localhost", "127.0.0.1", "::1"])(
+		"rejects a %s Redis host in production",
+		(host) => {
+			expect(() =>
+				assertEuGatewayInfraConfig({ ...base, STORAGE_REDIS_HOST: host }),
+			).toThrow("STORAGE_REDIS_HOST must not point at localhost");
+		},
+	);
+
+	it.each(["test", "development"])(
+		"allows localhost when NODE_ENV=%s",
+		(env) => {
+			expect(() =>
+				assertEuGatewayInfraConfig({
+					...base,
+					NODE_ENV: env,
+					REDIS_HOST: "localhost",
+					STORAGE_REDIS_HOST: "localhost",
+				}),
+			).not.toThrow();
+		},
+	);
 });

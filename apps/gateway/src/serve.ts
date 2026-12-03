@@ -17,6 +17,7 @@ import { assertClientIpHeaderConfigured } from "@llmgateway/shared/client-ip";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
 import { app, healthChecker } from "./app.js";
+import { assertEuGatewayInfraConfig } from "./lib/eu-mode.js";
 import { drainPendingWork, pendingWorkCount } from "./lib/pending-work.js";
 import {
 	closeUpstreamDispatcher,
@@ -68,6 +69,8 @@ async function startServer() {
 	// An unknown GATEWAY_REGION or a non-EU Vertex region in EU mode must not
 	// serve traffic.
 	assertGatewayRegionConfig();
+	// EU mode needs explicit EU Redis instances and no content filter.
+	assertEuGatewayInfraConfig();
 	if (isEuGatewayMode()) {
 		// Throws when MCP would send prompts to the US gateway.
 		getMcpGatewayUrl();
