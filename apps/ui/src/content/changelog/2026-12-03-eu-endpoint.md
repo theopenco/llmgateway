@@ -39,7 +39,7 @@ Every response carries `x-llmgateway-data-region: eu`.
 | Billing metadata (tokens, cost, model, provider, status) | US         |
 | Account and billing data                                 | US         |
 
-- **No content is logged or cached.** Data retention is always metadata only on the EU endpoint, even if your organization enabled **Retain All Data**, and gateway response caching is off.
+- **The gateway logs and caches no content.** Data retention is always metadata only on the EU endpoint, even if your organization enabled **Retain All Data**, and gateway response caching is off.
 - **No fallback outside the EU.** A model without an EU deployment is rejected with `400` and `code: "model_not_available_in_region"` instead of being routed elsewhere. Automatic and smart routing pick only among EU deployments.
 - **Google Vertex AI in EU regions.** Pin a regional deployment with `provider/model:region`, for example `google-vertex/your-model-id:eu`, on either endpoint.
 - **Bring your own key** works with EU-region Bedrock and Vertex keys. The platform content filter, realtime, video generation, batches, files, the Search API, moderations and gateway-run web search are not available on the EU endpoint, and ML classifier guardrail rules run only with a classifier model that has an EU deployment.
