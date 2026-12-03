@@ -1598,7 +1598,6 @@ export const zaiModels = [
 				providerId: "together-ai",
 				test: "skip", // skip tests due to reasoning issues
 				externalId: "zai-org/GLM-4.7",
-				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.45e-6",
 				outputPrice: "2.0e-6",
 				requestPrice: "0",
