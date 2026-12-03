@@ -40,6 +40,11 @@ const dataFlow: Array<{ data: string; where: "EU" | "US"; note: string }> = [
 		note: "Processed in the EU and never written to request logs, whatever the organization's retention setting.",
 	},
 	{
+		data: "Content filter and classifier guardrails",
+		where: "EU",
+		note: "Not applied on the EU endpoint, so prompts are never sent to a classifier outside the EU.",
+	},
+	{
 		data: "Model inference",
 		where: "EU",
 		note: "Only provider deployments in EU regions are eligible, with no fallback outside them.",
@@ -53,11 +58,6 @@ const dataFlow: Array<{ data: string; where: "EU" | "US"; note: string }> = [
 		data: "Billing metadata",
 		where: "US",
 		note: "Timestamps, token counts, cost, model, provider, ids and status are stored with your account in the US.",
-	},
-	{
-		data: "Content filter (only if your organization turns it on)",
-		where: "US",
-		note: "Prompts are checked by our content classifier in the US. Leave it off to keep all prompt processing in the EU.",
 	},
 	{
 		data: "Account, API keys and dashboard",
