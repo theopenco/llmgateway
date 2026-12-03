@@ -70,14 +70,7 @@ export function isEuBedrockModelPrefix(prefix: string | undefined): boolean {
 	return !prefix || prefix === "eu.";
 }
 
-function getEuAzureResources(): Set<string> {
-	return new Set(
-		(process.env.LLM_AZURE_RESOURCE__EU ?? "")
-			.split(",")
-			.map((value) => value.trim().toLowerCase())
-			.filter(Boolean),
-	);
-}
+const VERTEX_EU_MULTI_REGION_HOST = "aiplatform.eu.rep.googleapis.com";
 
 function getProviderLevelEuHosts(): Set<string> {
 	const hosts = new Set<string>();
@@ -108,18 +101,20 @@ function isEuHost(host: string): boolean {
 	if (alibaba) {
 		return alibaba[1] !== "trial";
 	}
+	// Vertex AI EU multi-region endpoint (data residency within the EU).
+	if (host === VERTEX_EU_MULTI_REGION_HOST) {
+		return true;
+	}
 	const vertex = /^([a-z0-9-]+)-aiplatform\.googleapis\.com$/.exec(host);
 	if (vertex) {
 		return EU_GCP_REGIONS.has(vertex[1]);
 	}
-	const azure =
-		/^([a-z0-9-]+)\.(?:openai\.azure\.com|services\.ai\.azure\.com|cognitiveservices\.azure\.com)$/.exec(
-			host,
-		);
-	if (azure) {
-		return getEuAzureResources().has(azure[1]);
-	}
+	// Azure has no EU attestation yet, so it is never EU (falls through).
 	return getProviderLevelEuHosts().has(host);
+}
+
+function isEuGcpLocation(location: string): boolean {
+	return location === "eu" || EU_GCP_REGIONS.has(location);
 }
 
 /**
@@ -142,7 +137,7 @@ export function isEuResidentUpstreamUrl(input: string | URL): boolean {
 		return false;
 	}
 	const location = /\/locations\/([^/]+)\//.exec(url.pathname)?.[1];
-	if (location !== undefined && !EU_GCP_REGIONS.has(location)) {
+	if (location !== undefined && !isEuGcpLocation(location)) {
 		return false;
 	}
 	const bedrockModel = /\/model\/([^/]+)\//.exec(url.pathname)?.[1];
@@ -182,7 +177,7 @@ export function assertEuResidentUpstreamUrl(
 
 /**
  * Startup check: `GATEWAY_REGION` must be a known value, and in EU mode the
- * Vertex region env vars, when set, must name EU regions.
+ * Vertex region and Bedrock base URL / profile env vars, when set, must be EU.
  */
 export function assertGatewayRegionConfig(
 	env: NodeJS.ProcessEnv = process.env,
@@ -205,11 +200,36 @@ export function assertGatewayRegionConfig(
 		"LLM_VERTEX_ANTHROPIC_REGION",
 		"LLM_VERTEX_OPENAI_REGION",
 	]) {
-		const value = env[name];
-		if (value && !EU_GCP_REGIONS.has(value)) {
+		for (const value of splitEnvList(env[name])) {
+			if (!EU_GCP_REGIONS.has(value)) {
+				throw new Error(
+					`${name} must be an EU region when GATEWAY_REGION=eu (got "${value}")`,
+				);
+			}
+		}
+	}
+	// A Bedrock base URL override outside the EU would be refused on every
+	// request; fail at startup instead.
+	for (const value of splitEnvList(env.LLM_AWS_BEDROCK_BASE_URL)) {
+		if (!isEuResidentUpstreamUrl(value)) {
 			throw new Error(
-				`${name} must be an EU region when GATEWAY_REGION=eu (got "${value}")`,
+				"LLM_AWS_BEDROCK_BASE_URL must be an EU Bedrock host when GATEWAY_REGION=eu",
 			);
 		}
 	}
+	// The Bedrock inference-profile prefix (`global.`, `us.`, `eu.`, …).
+	for (const value of splitEnvList(env.LLM_AWS_BEDROCK_REGION)) {
+		if (!isEuBedrockModelPrefix(value)) {
+			throw new Error(
+				`LLM_AWS_BEDROCK_REGION must be "eu." or empty when GATEWAY_REGION=eu (got "${value}")`,
+			);
+		}
+	}
+}
+
+function splitEnvList(value: string | undefined): string[] {
+	return (value ?? "")
+		.split(",")
+		.map((part) => part.trim())
+		.filter(Boolean);
 }

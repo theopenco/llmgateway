@@ -89,6 +89,7 @@ import {
 	isEuGatewayMode,
 	isEuResidentCandidate,
 	modelNotAvailableInRegionError,
+	webSearchNotAvailableInRegionError,
 } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
@@ -9115,6 +9116,9 @@ chat.openapi(completions, async (c) => {
 		usedMappingForSearch &&
 		usesGatewayWebSearch(usedMappingForSearch)
 	) {
+		if (isEuGatewayMode()) {
+			throw webSearchNotAvailableInRegionError();
+		}
 		const engine = resolveGatewayWebSearchEngine(organization?.webSearchEngine);
 		const skip = internalWebSearchSkipReason({
 			toolChoice: tool_choice,

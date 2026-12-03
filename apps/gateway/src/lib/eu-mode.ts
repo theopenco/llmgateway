@@ -26,6 +26,8 @@ const EU_UNAVAILABLE_ROUTE_PREFIXES = [
 	"/v1/video-assets",
 	"/v1/batches",
 	"/v1/files",
+	// Gateway-run web search calls search engines outside the EU.
+	"/v1/search",
 ];
 
 export function isEuUnavailableRoute(path: string): boolean {
@@ -78,7 +80,12 @@ export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 	}
 	if (key.provider === "aws-bedrock") {
 		const prefix = options.aws_bedrock_region_prefix;
-		return prefix === undefined || prefix === "eu.";
+		return prefix === undefined || prefix === "" || prefix === "eu.";
+	}
+	// The Frankfurt shared (trial) host is never used in EU mode, so the key
+	// must name its workspace-dedicated endpoint.
+	if (key.provider === "alibaba") {
+		return !!options.alibaba_workspace_id;
 	}
 	return true;
 }
@@ -154,6 +161,15 @@ export function assertEuResidentCandidate(
 export function endpointNotAvailableInRegionError(): CodedHTTPException {
 	return new CodedHTTPException(404, {
 		message: "This endpoint is not available on eu.llmgateway.io",
+		code: "endpoint_not_available_in_region",
+	});
+}
+
+/** The gateway-run web search tool calls search engines outside the EU. */
+export function webSearchNotAvailableInRegionError(): CodedHTTPException {
+	return new CodedHTTPException(400, {
+		message:
+			"Gateway-run web search is not available on eu.llmgateway.io. Remove the web_search tool or choose a model with native web search.",
 		code: "endpoint_not_available_in_region",
 	});
 }

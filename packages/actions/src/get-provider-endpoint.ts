@@ -127,11 +127,16 @@ function resolveWorkspaceScopedEndpoint(
 		// host is unroutable.
 		const providerDef = providers.find((p) => p.id === provider) as
 			ProviderDefinition | undefined;
-		// EU mode never uses the shared trial host (no SLA).
-		const fallback =
-			region && !isEuGatewayMode()
-				? providerDef?.regionConfig?.endpointFallbackMap?.[region]
-				: undefined;
+		// EU mode never uses the shared trial host (no SLA): the region needs
+		// its workspace-dedicated endpoint.
+		if (isEuGatewayMode()) {
+			throw new EuResidencyError(
+				`Provider ${provider} region ${region} requires a workspace id in EU mode`,
+			);
+		}
+		const fallback = region
+			? providerDef?.regionConfig?.endpointFallbackMap?.[region]
+			: undefined;
 		if (fallback) {
 			return fallback;
 		}
