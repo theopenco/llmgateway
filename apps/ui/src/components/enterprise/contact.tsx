@@ -2,6 +2,7 @@
 
 import { zodResolver } from "@hookform/resolvers/zod";
 import { ArrowRight, CalendarCheck, Check, Info, Loader2 } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
@@ -104,7 +105,7 @@ function FreePlanNotice({
 			<div className="space-y-2 text-sm">
 				<p className="font-medium">{copy.title}</p>
 				<p className="text-muted-foreground">{copy.body}</p>
-				{reason === "needs" && needs.includes("resell") && (
+				{reason === "needs" && needs.includes("embed") && (
 					<p className="text-muted-foreground">
 						To charge your own users per request, see the{" "}
 						<a
@@ -477,6 +478,31 @@ export function ContactFormEnterprise() {
 													needs={form.watch("needs")}
 												/>
 											)}
+
+											{!freePlanReason &&
+												form.watch("needs").includes("resell") && (
+													<div className="flex gap-3 rounded-xl border border-border bg-muted/40 p-4">
+														<Info className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
+														<div className="space-y-1 text-sm">
+															<p className="font-medium">
+																Reselling needs our written permission
+															</p>
+															<p className="text-muted-foreground">
+																Our{" "}
+																<Link
+																	href="/legal/terms"
+																	className="whitespace-nowrap font-medium text-foreground underline underline-offset-4"
+																>
+																	terms of use
+																</Link>{" "}
+																don't allow reselling, sublicensing, or
+																redistributing LLM Gateway without our prior
+																written permission. Book a call and we'll go
+																through your setup.
+															</p>
+														</div>
+													</div>
+												)}
 
 											<FormField
 												control={form.control}

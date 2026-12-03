@@ -24,8 +24,9 @@ export const ENTERPRISE_CONTACT_NEEDS = [
 	"self_host",
 	"volume_pricing",
 	"support",
-	"gateway_api",
 	"resell",
+	"gateway_api",
+	"embed",
 ] as const;
 
 export type EnterpriseContactNeed = (typeof ENTERPRISE_CONTACT_NEEDS)[number];
@@ -55,12 +56,15 @@ export const ENTERPRISE_CONTACT_NEED_DETAILS: Readonly<
 		enterprise: true,
 	},
 	support: { label: "Dedicated support and SLA", enterprise: true },
+	// Reselling needs our prior written permission (terms of use), so it
+	// goes to a call.
+	resell: { label: "Reselling API access to models", enterprise: true },
 	gateway_api: {
 		label: "Just the gateway: one API for every model",
 		enterprise: false,
 	},
-	resell: {
-		label: "Reselling it or building it into my own API",
+	embed: {
+		label: "Building it into my own product or app",
 		enterprise: false,
 	},
 };

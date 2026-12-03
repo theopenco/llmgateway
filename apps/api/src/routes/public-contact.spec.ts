@@ -167,7 +167,7 @@ async function submitWith(answers: { seats: string; needs: string[] }) {
 
 test.each([
 	{ seats: "1-2", needs: ["sso"] },
-	{ seats: "11-25", needs: ["gateway_api", "resell"] },
+	{ seats: "11-25", needs: ["gateway_api", "embed"] },
 ])(
 	"an inquiry the free plan covers never reaches sales (%o)",
 	async (answers) => {
@@ -182,6 +182,12 @@ test.each([
 	},
 );
 
+test("reselling alone goes to sales, since it needs written permission", async () => {
+	expect((await submitWith({ seats: "3-10", needs: ["resell"] })).status).toBe(
+		200,
+	);
+});
+
 test("seats and needs are stored and reach sales", async () => {
 	const response = await submitWith({
 		seats: "11-25",
@@ -195,7 +201,7 @@ test("seats and needs are stored and reach sales", async () => {
 	await confirm(signEnterpriseContactToken(row!.id));
 	const html: string = send.mock.calls[0][0].html;
 	expect(html).toContain("11-25");
-	expect(html).toContain("SSO (SAML / OIDC) and SCIM, Reselling it");
+	expect(html).toContain("SSO (SAML / OIDC) and SCIM, Reselling API access");
 	expect(discord.notifyEnterpriseContact).toHaveBeenCalledWith(
 		expect.objectContaining({ seats: "11-25" }),
 	);
