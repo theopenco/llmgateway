@@ -3304,6 +3304,7 @@ export function AllModels({
 														.length,
 													filters.status ? 1 : 0,
 													filters.source && filters.source !== "all" ? 1 : 0,
+													filters.region !== "all" ? 1 : 0,
 													filters.eligibleOnly ? 1 : 0,
 													[
 														filters.inputPrice.min,

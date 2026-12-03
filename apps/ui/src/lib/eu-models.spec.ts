@@ -100,12 +100,26 @@ describe("getEuModels", () => {
 				deactivatedAt: "2020-01-01T00:00:00Z",
 			}),
 		]);
+		const deprecatedEu = model("deprecated-eu-model", [
+			mapping({
+				providerId: "alibaba",
+				region: "eu-frankfurt",
+				deprecatedAt: "2020-01-01T00:00:00Z",
+			}),
+		]);
 		const ukOnly = model("uk-model", [
 			mapping({ providerId: "aws-bedrock", region: "eu-west-2" }),
 		]);
 
 		expect(
-			getEuModels([eu, usOnly, inactiveEu, retiredEu, ukOnly]).map((m) => m.id),
+			getEuModels([
+				eu,
+				usOnly,
+				inactiveEu,
+				retiredEu,
+				deprecatedEu,
+				ukOnly,
+			]).map((m) => m.id),
 		).toEqual(["eu-model"]);
 	});
 });
