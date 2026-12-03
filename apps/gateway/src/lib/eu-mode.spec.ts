@@ -48,6 +48,16 @@ describe("isEuCompliantProviderKey", () => {
 			},
 			false,
 		],
+		[
+			{
+				provider: "aws-bedrock",
+				options: {
+					aws_bedrock_region: "eu-central-1",
+					aws_bedrock_region_prefix: "",
+				},
+			},
+			true,
+		],
 		[{ provider: "aws-bedrock", options: { aws_bedrock_region: "us" } }, false],
 		[{ provider: "aws-bedrock", options: {} }, false],
 		[

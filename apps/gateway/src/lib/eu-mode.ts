@@ -2,6 +2,7 @@ import {
 	isEuGatewayMode,
 	isEuGcpRegion,
 	getLogGatewayRegion,
+	isEuBedrockModelPrefix,
 } from "@llmgateway/actions";
 import {
 	getInferenceLocation,
@@ -79,8 +80,8 @@ export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 		return false;
 	}
 	if (key.provider === "aws-bedrock") {
-		const prefix = options.aws_bedrock_region_prefix;
-		return prefix === undefined || prefix === "eu.";
+		// "" calls in-region on the key's EU host.
+		return isEuBedrockModelPrefix(options.aws_bedrock_region_prefix);
 	}
 	// The Frankfurt shared (trial) host is never used in EU mode, so the key
 	// must name its workspace-dedicated endpoint.

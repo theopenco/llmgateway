@@ -5295,9 +5295,11 @@ chat.openapi(completions, async (c) => {
 			// compliance policy disallows that provider must not have its prompts
 			// sent there — same fail-closed rule as the model-backed content
 			// filter below. Routing then falls back to the cheapest candidate.
+			// EU mode never sends prompts to it (it runs outside the EU).
 			classifierAllowed:
-				!compliancePolicy ||
-				isProviderIdCompliant("typesafe", compliancePolicy),
+				!isEuGatewayMode() &&
+				(!compliancePolicy ||
+					isProviderIdCompliant("typesafe", compliancePolicy)),
 			// The classifier is billed as credits before the credit check below
 			// runs, so an empty balance must never reach it: otherwise every
 			// rejected request still costs money and drives the balance negative.

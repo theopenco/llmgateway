@@ -215,4 +215,41 @@ describe("EU gateway mode", () => {
 		expect(log.messages).toBeNull();
 		expect(log.content).toBeNull();
 	});
+
+	test.each(["claude-opus-5-5", "auto"])(
+		"routes %s only to the EU deployment",
+		async (model) => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await addBedrockKey({ aws_bedrock_region: "eu" });
+			const res = await chat(model);
+			expect(res.status).toBe(200);
+			expect(upstreamUrls).toHaveLength(1);
+			expect(new URL(upstreamUrls[0]).hostname).toMatch(
+				/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
+			);
+		},
+	);
+
+	test("routes /v1/messages only to the EU deployment", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		await addBedrockKey({ aws_bedrock_region: "eu" });
+		const res = await app.request("/v1/messages", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${TOKEN}`,
+			},
+			body: JSON.stringify({
+				model: "claude-opus-5-5",
+				max_tokens: 64,
+				messages: [{ role: "user", content: "Sag hallo" }],
+			}),
+		});
+		expect(res.status).toBe(200);
+		expect(res.headers.get("x-llmgateway-data-region")).toBe("eu");
+		expect(upstreamUrls).toHaveLength(1);
+		expect(new URL(upstreamUrls[0]).hostname).toMatch(
+			/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
+		);
+	});
 });
