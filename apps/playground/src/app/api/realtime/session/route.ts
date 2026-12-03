@@ -1,8 +1,13 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 
+import {
+	getGatewayErrorMessage,
+	readGatewayResponseBody,
+} from "@/app/api/video/utils";
 import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
+import { readJsonBody } from "@/lib/read-json-body";
 import { transcribesInputNatively } from "@/lib/realtime-transcription";
 
 import { models as modelDefinitions } from "@llmgateway/models";
@@ -65,27 +70,6 @@ function resolveSessionMapping(
 	return null;
 }
 
-function getGatewayErrorMessage(body: unknown, fallback: string): string {
-	if (body && typeof body === "object" && "error" in body) {
-		const error = (body as { error: unknown }).error;
-		if (
-			error &&
-			typeof error === "object" &&
-			"message" in error &&
-			typeof (error as { message: unknown }).message === "string"
-		) {
-			return (error as { message: string }).message;
-		}
-		if (typeof error === "string" && error.length > 0) {
-			return error;
-		}
-	}
-	if (typeof body === "string" && body.length > 0) {
-		return body;
-	}
-	return fallback;
-}
-
 /**
  * Deployment-internal WebSocket URL for /v1/realtime. Derived from
  * GATEWAY_URL in production (the ingress splits WebSocket upgrades off to
@@ -103,6 +87,7 @@ function resolveRealtimeWsUrl(): string {
 }
 
 export async function POST(req: Request) {
+	const bodyPromise = readJsonBody<RealtimeSessionRequestBody>(req);
 	const user = await getUser();
 	if (!user) {
 		return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -115,15 +100,14 @@ export async function POST(req: Request) {
 		return NextResponse.json({ error: "Missing API key" }, { status: 400 });
 	}
 
-	let body: RealtimeSessionRequestBody;
-	try {
-		body = (await req.json()) as RealtimeSessionRequestBody;
-	} catch {
+	const bodyResult = await bodyPromise;
+	if (!bodyResult.ok) {
 		return NextResponse.json(
 			{ error: "Invalid JSON payload" },
 			{ status: 400 },
 		);
 	}
+	const body = bodyResult.body;
 
 	if (typeof body.model !== "string" || !body.model.trim()) {
 		return NextResponse.json(
@@ -243,15 +227,7 @@ export async function POST(req: Request) {
 		clearTimeout(timeout);
 	}
 
-	const text = await response.text();
-	let parsed: unknown = null;
-	if (text) {
-		try {
-			parsed = JSON.parse(text);
-		} catch {
-			parsed = text;
-		}
-	}
+	const parsed = await readGatewayResponseBody(response);
 
 	if (!response.ok) {
 		return NextResponse.json(

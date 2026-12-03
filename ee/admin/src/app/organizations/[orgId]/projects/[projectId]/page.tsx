@@ -3,8 +3,12 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 
 import { LogsSection } from "@/components/logs-section";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { canWrite } from "@/lib/admin-role";
+import { getSessionAdminRole } from "@/lib/get-admin-role";
 import {
 	buildLogModelOptions,
 	buildLogProviderOptions,
@@ -12,28 +16,9 @@ import {
 import { requireSession } from "@/lib/require-session";
 import { createServerApiClient } from "@/lib/server-api";
 
+import { PaymentsSdkSettings } from "./payments-sdk-settings";
 import { ProjectCostByModelTimeseries } from "./project-cost-by-model-timeseries";
 import { ProjectMetricsSection } from "./project-metrics";
-
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<div className="mb-8">
-					<h1 className="text-3xl font-semibold tracking-tight">
-						Admin Dashboard
-					</h1>
-					<p className="mt-2 text-sm text-muted-foreground">
-						Sign in to access the admin dashboard
-					</p>
-				</div>
-				<Button asChild size="lg" className="w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
-}
 
 function formatDate(dateString: string) {
 	return new Date(dateString).toLocaleDateString("en-US", {
@@ -49,6 +34,7 @@ export default async function ProjectDetailPage({
 	params: Promise<{ orgId: string; projectId: string }>;
 }) {
 	await requireSession();
+	const role = await getSessionAdminRole();
 
 	const { orgId, projectId } = await params;
 
@@ -63,8 +49,12 @@ export default async function ProjectDetailPage({
 	]);
 	const projectsData = projectsRes.data;
 
-	if (!projectsData) {
+	if (projectsRes.response.status === 401) {
 		return <SignInPrompt />;
+	}
+
+	if (!projectsData) {
+		notFound();
 	}
 
 	const project = projectsData.projects.find((p) => p.id === projectId);
@@ -116,28 +106,43 @@ export default async function ProjectDetailPage({
 				</div>
 			</header>
 
-			<ProjectMetricsSection orgId={orgId} projectId={projectId} />
+			<Tabs defaultValue="overview">
+				<TabsList>
+					<TabsTrigger value="overview">Overview</TabsTrigger>
+					<TabsTrigger value="settings">Settings</TabsTrigger>
+				</TabsList>
+				<TabsContent value="overview" className="space-y-6">
+					<ProjectMetricsSection orgId={orgId} projectId={projectId} />
 
-			<ProjectCostByModelTimeseries orgId={orgId} projectId={projectId} />
+					<ProjectCostByModelTimeseries orgId={orgId} projectId={projectId} />
 
-			<div>
-				<Button variant="outline" size="sm" asChild>
-					<Link
-						href={`/organizations/${orgId}/projects/${projectId}/model-provider-mappings`}
-					>
-						<LayoutGrid className="mr-2 h-4 w-4" />
-						Model-Provider Mappings
-					</Link>
-				</Button>
-			</div>
+					<div>
+						<Button variant="outline" size="sm" asChild>
+							<Link
+								href={`/organizations/${orgId}/projects/${projectId}/model-provider-mappings`}
+							>
+								<LayoutGrid className="mr-2 h-4 w-4" />
+								Model-Provider Mappings
+							</Link>
+						</Button>
+					</div>
 
-			<LogsSection
-				orgId={orgId}
-				projectId={projectId}
-				providerOptions={providerOptions}
-				modelOptions={modelOptions}
-				seatOptions={seatOptions}
-			/>
+					<LogsSection
+						orgId={orgId}
+						projectId={projectId}
+						providerOptions={providerOptions}
+						modelOptions={modelOptions}
+						seatOptions={seatOptions}
+					/>
+				</TabsContent>
+				<TabsContent value="settings">
+					<PaymentsSdkSettings
+						orgId={orgId}
+						projectId={projectId}
+						canWrite={canWrite(role)}
+					/>
+				</TabsContent>
+			</Tabs>
 		</div>
 	);
 }

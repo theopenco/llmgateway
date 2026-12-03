@@ -4,7 +4,7 @@ import { ArrowUpRight, Clock, Search } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import {
-	AnvilIcon,
+	MezairIcon,
 	AutohandIcon,
 	ClineIcon,
 	CodexIcon,
@@ -21,6 +21,7 @@ import {
 	OpenClawIcon,
 	OpenCodeIcon,
 	PiIcon,
+	T3CodeIcon,
 	VSCodeIcon,
 } from "./integration-icons";
 import { AnthropicIcon } from "./provider-icons";
@@ -56,11 +57,11 @@ export const DEFAULT_INTEGRATION_GUIDES: IntegrationGuide[] = [
 		comingSoon: false,
 	},
 	{
-		name: "Anvil",
+		name: "Mezair",
 		description:
-			"Use LLM Gateway with Anvil, the chat-first desktop workspace for repo-aware agent delivery — connect with one browser login.",
-		href: "/guides/anvil",
-		icon: AnvilIcon,
+			"Use LLM Gateway with Mezair, the chat-first desktop workspace for repo-aware agent delivery — connect with one browser login.",
+		href: "/guides/mezair",
+		icon: MezairIcon,
 		comingSoon: false,
 	},
 	{
@@ -199,6 +200,14 @@ export const DEFAULT_INTEGRATION_GUIDES: IntegrationGuide[] = [
 			"Use LLM Gateway with Pi coding agent for AI-powered terminal coding with any model.",
 		href: "/guides/pi",
 		icon: PiIcon,
+		comingSoon: false,
+	},
+	{
+		name: "T3 Code",
+		description:
+			"Run Claude Code, Codex, and OpenCode through LLM Gateway from T3 Code's desktop, web, and mobile apps.",
+		href: "/guides/t3codes",
+		icon: T3CodeIcon,
 		comingSoon: false,
 	},
 	{

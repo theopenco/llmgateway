@@ -1,13 +1,111 @@
 import { createPublicKey, verify } from "node:crypto";
 
+import {
+	ENTERPRISE_FEATURES,
+	LEGACY_ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+	type EnterpriseFeature,
+} from "./enterprise-features.js";
+
+export {
+	ENTERPRISE_FEATURES,
+	ENTERPRISE_FEATURE_DETAILS,
+	isEnterpriseFeature,
+	LEGACY_ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+	type EnterpriseFeature,
+} from "./enterprise-features.js";
+
 export const ENTERPRISE_LICENSE_ISSUER = "https://llmgateway.io";
 export const ENTERPRISE_LICENSE_AUDIENCE = "llmgateway-enterprise";
 export const ENTERPRISE_LICENSE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 
-const ENTERPRISE_LICENSE_PUBLIC_KEYS: Readonly<Record<string, string>> = {
-	"2026-08-01": `-----BEGIN PUBLIC KEY-----
+export const ENTERPRISE_LICENSE_HYBRID_ALGORITHM = "EdDSA+ML-DSA-65";
+export const ENTERPRISE_LICENSE_DEFAULT_KEY_ID = "2026-12-02";
+
+const ED25519_SIGNATURE_BYTES = 64;
+const ML_DSA_65_SIGNATURE_BYTES = 3309;
+
+/**
+ * A key with `mlDsa65` only verifies hybrid licences, whose signature is an
+ * Ed25519 signature followed by an ML-DSA-65 signature over the same input.
+ * Both must verify, so a forgery needs to break both algorithms.
+ */
+export interface EnterpriseLicensePublicKey {
+	ed25519: string;
+	mlDsa65?: string;
+	/** ISO timestamp from which the key verifies nothing. */
+	retiresAt?: string;
+}
+
+export type EnterpriseLicensePublicKeys = Readonly<
+	Record<string, string | EnterpriseLicensePublicKey>
+>;
+
+const ED25519_PUBLIC_KEY_2026_08_01 = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAmutDOhT8U2WTFy5LvagoXXw26rQUcUWmKQmnu607I8g=
+-----END PUBLIC KEY-----`;
+
+/**
+ * Ed25519-only licences are forgeable by a quantum computer, so their key ID
+ * stops verifying on this date. They must be reissued under a hybrid key ID
+ * before it.
+ */
+export const ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT =
+	"2028-01-01T00:00:00.000Z";
+
+const ENTERPRISE_LICENSE_PUBLIC_KEYS: EnterpriseLicensePublicKeys = {
+	"2026-08-01": {
+		ed25519: ED25519_PUBLIC_KEY_2026_08_01,
+		retiresAt: ENTERPRISE_LICENSE_ED25519_ONLY_RETIRES_AT,
+	},
+	[ENTERPRISE_LICENSE_DEFAULT_KEY_ID]: {
+		ed25519: ED25519_PUBLIC_KEY_2026_08_01,
+		mlDsa65: `-----BEGIN PUBLIC KEY-----
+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
+di8rF9Tn
 -----END PUBLIC KEY-----`,
+	},
 };
 
 export type EnterpriseLicenseState =
@@ -46,6 +144,8 @@ export interface EnterpriseLicenseStatus {
 	organizationId: string | null;
 	licenseId: string | null;
 	keyId: string | null;
+	// Enterprise features the licence grants; empty when it grants nothing.
+	features: EnterpriseFeature[];
 }
 
 interface VerifiedEnterpriseLicense {
@@ -66,6 +166,7 @@ function invalidStatus(
 		organizationId: null,
 		licenseId: null,
 		keyId: null,
+		features: status === "development" ? [...ENTERPRISE_FEATURES] : [],
 	};
 }
 
@@ -114,9 +215,21 @@ function isValidClaims(value: unknown): value is EnterpriseLicenseClaims {
 	);
 }
 
+/**
+ * Feature keys in a licence's `entitlements`. Licences issued before feature
+ * keys existed carry none and keep the features that existed then.
+ */
+export function getLicenseEnterpriseFeatures(
+	entitlements: readonly string[],
+): EnterpriseFeature[] {
+	const features = normalizeEnterpriseFeatures(entitlements);
+	return features.length > 0 ? features : [...LEGACY_ENTERPRISE_FEATURES];
+}
+
 export function verifyEnterpriseLicense(
 	token: string,
-	publicKeys: Readonly<Record<string, string>> = ENTERPRISE_LICENSE_PUBLIC_KEYS,
+	publicKeys: EnterpriseLicensePublicKeys = ENTERPRISE_LICENSE_PUBLIC_KEYS,
+	now: Date = new Date(),
 ): VerifiedEnterpriseLicense | null {
 	try {
 		const parts = token.split(".");
@@ -129,26 +242,65 @@ export function verifyEnterpriseLicense(
 		const claims = decodeJson(encodedPayload);
 		if (
 			!isRecord(header) ||
-			header.alg !== "EdDSA" ||
 			header.typ !== "JWT" ||
 			typeof header.kid !== "string" ||
+			!Object.hasOwn(publicKeys, header.kid) ||
 			!isValidClaims(claims)
 		) {
 			return null;
 		}
 
-		const publicKey = publicKeys[header.kid];
-		if (!publicKey) {
+		const configured = publicKeys[header.kid];
+		const publicKey =
+			typeof configured === "string" ? { ed25519: configured } : configured;
+		if (
+			publicKey.retiresAt !== undefined &&
+			!(now.getTime() < new Date(publicKey.retiresAt).getTime())
+		) {
 			return null;
 		}
+		const signingInput = Buffer.from(`${encodedHeader}.${encodedPayload}`);
+		const signature = Buffer.from(encodedSignature, "base64url");
 
-		const verified = verify(
+		// The algorithm is fixed by the key, never chosen by the token, so a
+		// hybrid key cannot be downgraded to its Ed25519 half.
+		if (publicKey.mlDsa65 === undefined) {
+			const verified =
+				header.alg === "EdDSA" &&
+				verify(
+					null,
+					signingInput,
+					createPublicKey(publicKey.ed25519),
+					signature,
+				);
+			return verified ? { claims, keyId: header.kid } : null;
+		}
+
+		if (
+			header.alg !== ENTERPRISE_LICENSE_HYBRID_ALGORITHM ||
+			signature.length !== ED25519_SIGNATURE_BYTES + ML_DSA_65_SIGNATURE_BYTES
+		) {
+			return null;
+		}
+		const postQuantumKey = createPublicKey(publicKey.mlDsa65);
+		if (postQuantumKey.asymmetricKeyType !== "ml-dsa-65") {
+			return null;
+		}
+		const classicalVerified = verify(
 			null,
-			Buffer.from(`${encodedHeader}.${encodedPayload}`),
-			createPublicKey(publicKey),
-			Buffer.from(encodedSignature, "base64url"),
+			signingInput,
+			createPublicKey(publicKey.ed25519),
+			signature.subarray(0, ED25519_SIGNATURE_BYTES),
 		);
-		return verified ? { claims, keyId: header.kid } : null;
+		const postQuantumVerified = verify(
+			null,
+			signingInput,
+			postQuantumKey,
+			signature.subarray(ED25519_SIGNATURE_BYTES),
+		);
+		return classicalVerified && postQuantumVerified
+			? { claims, keyId: header.kid }
+			: null;
 	} catch {
 		return null;
 	}
@@ -157,13 +309,13 @@ export function verifyEnterpriseLicense(
 export function evaluateEnterpriseLicense(
 	token: string | undefined,
 	now: Date = new Date(),
-	publicKeys: Readonly<Record<string, string>> = ENTERPRISE_LICENSE_PUBLIC_KEYS,
+	publicKeys: EnterpriseLicensePublicKeys = ENTERPRISE_LICENSE_PUBLIC_KEYS,
 ): EnterpriseLicenseStatus {
 	if (!token) {
 		return invalidStatus("missing");
 	}
 
-	const verified = verifyEnterpriseLicense(token, publicKeys);
+	const verified = verifyEnterpriseLicense(token, publicKeys, now);
 	if (!verified) {
 		return invalidStatus("invalid");
 	}
@@ -195,6 +347,10 @@ export function evaluateEnterpriseLicense(
 		organizationId: claims.organizationId ?? null,
 		licenseId: claims.jti,
 		keyId,
+		features:
+			status === "active" || status === "grace"
+				? getLicenseEnterpriseFeatures(claims.entitlements)
+				: [],
 	};
 }
 
@@ -250,6 +406,65 @@ export function hasOrganizationEnterpriseAccess(
 		organizationId,
 		plan,
 	);
+}
+
+export interface EnterpriseFeatureOrganization {
+	id: string | null | undefined;
+	plan: string | null | undefined;
+	// Required so a partial column select cannot silently drop it.
+	enterpriseFeatures: readonly string[] | null;
+}
+
+/**
+ * Enterprise features an organization may use: the licence's features
+ * intersected with `organization.enterpriseFeatures`. Requires enterprise
+ * access (plan + licence). On the hosted service (`HOSTED=true`) the org list
+ * always applies and NULL or empty grants none. Self-hosted deployments apply
+ * the org list only when it is set, so NULL means every licensed feature.
+ */
+export function getOrganizationEnterpriseFeaturesForLicense(
+	license: EnterpriseLicenseStatus,
+	organization: EnterpriseFeatureOrganization | null | undefined,
+	hosted: boolean,
+): EnterpriseFeature[] {
+	if (
+		!organization ||
+		!hasOrganizationEnterpriseAccessForLicense(
+			license,
+			organization.id,
+			organization.plan,
+		)
+	) {
+		return [];
+	}
+	if (!hosted && organization.enterpriseFeatures === null) {
+		return [...license.features];
+	}
+	const granted = normalizeEnterpriseFeatures(organization.enterpriseFeatures);
+	return license.features.filter((feature) => granted.includes(feature));
+}
+
+export function getOrganizationEnterpriseFeatures(
+	organization: EnterpriseFeatureOrganization | null | undefined,
+	now: Date = new Date(),
+): EnterpriseFeature[] {
+	return getOrganizationEnterpriseFeaturesForLicense(
+		getEnterpriseLicenseStatus(now),
+		organization,
+		process.env.HOSTED === "true",
+	);
+}
+
+/**
+ * Per-feature gate. Plan-level limits (rate limits, seats, projects, keys)
+ * stay on `hasOrganizationEnterpriseAccess`.
+ */
+export function hasOrganizationEnterpriseFeature(
+	organization: EnterpriseFeatureOrganization | null | undefined,
+	feature: EnterpriseFeature,
+	now: Date = new Date(),
+): boolean {
+	return getOrganizationEnterpriseFeatures(organization, now).includes(feature);
 }
 
 export function effectivePlanWithoutEnterpriseAccess(

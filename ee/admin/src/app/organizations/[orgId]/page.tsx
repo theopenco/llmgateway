@@ -9,6 +9,7 @@ import {
 	Key,
 	KeyRound,
 	List,
+	Link2,
 	Lock,
 	Receipt,
 	ScrollText,
@@ -20,6 +21,7 @@ import {
 import Link from "next/link";
 import { notFound } from "next/navigation";
 
+import { AccountRiskAlert } from "@/components/account-risk-alert";
 import { BlockOrgButton } from "@/components/block-org-button";
 import { EnterpriseDealDialog } from "@/components/enterprise-deal-dialog";
 import { GiftCreditsDialog } from "@/components/gift-credits-dialog";
@@ -27,6 +29,7 @@ import { LogsSection } from "@/components/logs-section";
 import { ManualCreditsDialog } from "@/components/manual-credits-dialog";
 import { PlanTermBadge } from "@/components/plan-term-badge";
 import { RefundPaymentDialog } from "@/components/refund-payment-dialog";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
@@ -44,6 +47,7 @@ import {
 } from "@/components/ui/table";
 import { TabsContent, TabsList } from "@/components/ui/tabs";
 import { canRefund, canWrite } from "@/lib/admin-role";
+import { transactionPaymentMethodLabel } from "@/lib/enterprise-deals";
 import { getSessionAdminRole } from "@/lib/get-admin-role";
 import { KEY_STATUS_DEFAULT, parseKeyStatus } from "@/lib/key-status";
 import {
@@ -59,6 +63,7 @@ import { ApiKeysTable } from "./api-keys-table";
 import { AuditLogsTab } from "./audit-logs-tab";
 import { DataStreamsDialog } from "./data-streams-dialog";
 import { GuardrailsTab } from "./guardrails-tab";
+import { LinkedAccountsTab } from "./linked-accounts-tab";
 import { ManageOrgDialog } from "./manage-org-dialog";
 import { MemberAccessTab } from "./member-access-tab";
 import { OrgContentFilterActivity } from "./org-content-filter-activity";
@@ -96,26 +101,6 @@ function formatDate(dateString: string) {
 		month: "short",
 		day: "numeric",
 	});
-}
-
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<div className="mb-8">
-					<h1 className="text-3xl font-semibold tracking-tight">
-						Admin Dashboard
-					</h1>
-					<p className="mt-2 text-sm text-muted-foreground">
-						Sign in to access the admin dashboard
-					</p>
-				</div>
-				<Button asChild size="lg" className="w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
 }
 
 function getPlanBadgeVariant(plan: string) {
@@ -248,6 +233,7 @@ export default async function OrganizationPage({
 		paymentMethodsRes,
 		guardrailsRes,
 		ssoRes,
+		linkedAccountsRes,
 	] = await Promise.all([
 		$api.GET("/admin/organizations/{orgId}/transactions", {
 			params: {
@@ -288,12 +274,21 @@ export default async function OrganizationPage({
 			params: { path: { orgId } },
 		}),
 		paymentMethodsRequest,
-		$api.GET("/admin/organizations/{orgId}/guardrails", {
-			params: { path: { orgId } },
-		}),
-		$api.GET("/admin/organizations/{orgId}/sso", {
-			params: { path: { orgId } },
-		}),
+		activeTab === "guardrails"
+			? $api.GET("/admin/organizations/{orgId}/guardrails", {
+					params: { path: { orgId } },
+				})
+			: Promise.resolve(null),
+		activeTab === "sso"
+			? $api.GET("/admin/organizations/{orgId}/sso", {
+					params: { path: { orgId } },
+				})
+			: Promise.resolve(null),
+		activeTab === "linked-accounts"
+			? $api.GET("/admin/organizations/{orgId}/linked-accounts", {
+					params: { path: { orgId } },
+				})
+			: Promise.resolve(null),
 	]);
 	const transactionsData = transactionsRes.data;
 	const trustTier = orgMetricsRes.data?.trustTier;
@@ -308,10 +303,11 @@ export default async function OrganizationPage({
 	const auditLogsData = auditLogsRes.data;
 	const settingsData = settingsRes.data;
 	const paymentMethodsData = paymentMethodsRes?.data;
-	const guardrailsData = guardrailsRes.data;
-	const ssoData = ssoRes.data;
+	const guardrailsData = guardrailsRes?.data;
+	const ssoData = ssoRes?.data;
+	const linkedAccountsData = linkedAccountsRes?.data;
 
-	if (transactionsData === null) {
+	if (transactionsRes.response.status === 401) {
 		return <SignInPrompt />;
 	}
 
@@ -334,7 +330,15 @@ export default async function OrganizationPage({
 	const providerKeys = providerKeysData?.providerKeys ?? [];
 	const pkCounts = providerKeysData?.counts ?? emptyKeyCounts;
 	const membersTotal = membersData?.total ?? 0;
-	const seatOptions = (membersData?.members ?? [])
+	const members = membersData?.members ?? [];
+	// Members whose abuse-IP flag restricts this organization. A flagged org
+	// whose member was cleared some other way still offers every member.
+	const flaggedMembers = members.filter(
+		(member) => member.user.risk.status === "flagged",
+	);
+	const riskReviewMembers =
+		flaggedMembers.length || !org.riskFlagged ? flaggedMembers : members;
+	const seatOptions = members
 		.map((member) => ({ email: member.user.email, name: member.user.name }))
 		.toSorted((a, b) => a.email.localeCompare(b.email));
 
@@ -408,6 +412,7 @@ export default async function OrganizationPage({
 									isTrialActive={org.isTrialActive ?? false}
 									trialStartDate={org.trialStartDate ?? null}
 									trialEndDate={org.trialEndDate ?? null}
+									enterpriseFeatures={org.enterpriseFeatures ?? null}
 									primaryTrigger
 								/>
 							) : null}
@@ -424,6 +429,31 @@ export default async function OrganizationPage({
 							</CollapsibleTrigger>
 						</div>
 					</div>
+
+					{riskReviewMembers.length ? (
+						<div className="mt-4 grid gap-2 lg:grid-cols-2">
+							{riskReviewMembers.map((member) => (
+								<AccountRiskAlert
+									key={member.id}
+									userId={member.user.id}
+									email={member.user.email}
+									risk={member.user.risk}
+									title={
+										org.riskFlagged
+											? "Restricted — flagged as high risk"
+											: "Member flagged as high risk"
+									}
+									canApprove={isAdmin}
+								>
+									<p className="mt-1 text-xs text-muted-foreground">
+										{org.riskFlagged
+											? "No inference or credit purchases until the account is approved."
+											: "This shared organization is not restricted; the member's own organizations are."}
+									</p>
+								</AccountRiskAlert>
+							))}
+						</div>
+					) : null}
 
 					<div className="mt-5 grid overflow-hidden rounded-xl border border-border/60 bg-background/70 sm:grid-cols-2 xl:grid-cols-4">
 						<div className="border-b border-border/60 p-4 sm:border-r xl:border-b-0">
@@ -729,6 +759,10 @@ export default async function OrganizationPage({
 						<Users className="mr-1.5 h-4 w-4" />
 						Members ({membersTotal})
 					</OrganizationTabTrigger>
+					<OrganizationTabTrigger value="linked-accounts">
+						<Link2 className="mr-1.5 h-4 w-4" />
+						Linked Accounts
+					</OrganizationTabTrigger>
 					<OrganizationTabTrigger value="logs">
 						<List className="mr-1.5 h-4 w-4" />
 						Request Logs
@@ -826,8 +860,17 @@ export default async function OrganizationPage({
 															{transaction.status}
 														</Badge>
 													</TableCell>
-													<TableCell className="max-w-[180px] truncate font-mono text-xs text-muted-foreground">
-														{transaction.externalReference ?? "—"}
+													<TableCell className="max-w-[180px] text-xs text-muted-foreground">
+														<div className="truncate font-mono">
+															{transaction.externalReference ?? "—"}
+														</div>
+														{transaction.paymentMethod ? (
+															<div className="truncate">
+																{transactionPaymentMethodLabel(
+																	transaction.paymentMethod,
+																)}
+															</div>
+														) : null}
 													</TableCell>
 													<TableCell className="max-w-[200px] truncate text-muted-foreground">
 														{transaction.description ?? "—"}
@@ -999,6 +1042,16 @@ export default async function OrganizationPage({
 					) : (
 						<p className="py-8 text-center text-sm text-muted-foreground">
 							Failed to load members and teams
+						</p>
+					)}
+				</TabsContent>
+
+				<TabsContent value="linked-accounts">
+					{linkedAccountsData ? (
+						<LinkedAccountsTab data={linkedAccountsData} />
+					) : (
+						<p className="py-8 text-center text-sm text-muted-foreground">
+							Failed to load linked accounts
 						</p>
 					)}
 				</TabsContent>

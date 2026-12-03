@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { collapseImageGenSse } from "./collapse-image-gen-sse.js";
 import { getFinishReasonFromError } from "./get-finish-reason-from-error.js";
@@ -213,5 +213,53 @@ describe("collapseImageGenSse", () => {
 			return;
 		}
 		expect((result.json.data as any[])[0].b64_json).toBe("OK");
+	});
+
+	test("skips parsing partial images and handles CRLF lines", () => {
+		const partial = JSON.stringify({
+			type: "image_generation.partial_image",
+			partial_image_index: 0,
+			b64_json: "A".repeat(100_000),
+		});
+		const completed = JSON.stringify({
+			type: "image_generation.completed",
+			b64_json: "DONE",
+			created_at: 7,
+		});
+		const text = [
+			"event: image_generation.partial_image",
+			`data: ${partial}`,
+			"",
+			"event: image_generation.completed",
+			`data: ${completed}`,
+			"",
+			"data: [DONE]",
+			"",
+		].join("\r\n");
+		const parse = vi.spyOn(JSON, "parse");
+		try {
+			const result = collapseImageGenSse(text);
+			expect(parse).toHaveBeenCalledTimes(1);
+			expect(result).toEqual({
+				json: { created: 7, data: [{ b64_json: "DONE" }] },
+				size: completed.length,
+			});
+		} finally {
+			parse.mockRestore();
+		}
+	});
+
+	test("still treats a partial event with an error field as an error", () => {
+		const text = `data: ${JSON.stringify({
+			type: "image_generation.partial_image",
+			error: { message: "moderation blocked", code: "moderation_blocked" },
+		})}\n\n`;
+		expect(collapseImageGenSse(text)).toEqual({
+			error: {
+				message: "moderation blocked",
+				code: "moderation_blocked",
+				type: undefined,
+			},
+		});
 	});
 });

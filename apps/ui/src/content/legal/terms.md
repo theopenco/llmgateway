@@ -1,7 +1,7 @@
 ---
 id: "1"
 slug: "terms"
-date: "2026-09-18"
+date: "2026-11-30"
 title: "Terms Of Use"
 description: "Terms of Use for LLM Gateway: account eligibility, billing and credits, AI outputs, acceptable use, warranties, liability, and dispute resolution."
 ---
@@ -9,7 +9,7 @@ description: "Terms of Use for LLM Gateway: account eligibility, billing and cre
 # Terms of Use
 
 **Effective Date:** June 11, 2026  
-**Last Updated:** October 9, 2026
+**Last Updated:** November 30, 2026
 
 Welcome to **LLM Gateway** (“we”, “our”, or “us”), operated by **Polar Lights LLC**, 16192 Coastal Highway, Lewes, DE 19958, United States. These Terms of Use (“Terms”) form a binding legal agreement between you (“you” or “Customer”) and LLM Gateway and govern your access to and use of the LLM Gateway platform, including our website **[llmgateway.io](https://llmgateway.io)**, APIs, SDKs, dashboards, and any related products or services (collectively, the “Service”).
 
@@ -80,7 +80,7 @@ Any service levels, support commitments, or uptime targets apply **only** if exp
 
 ## 5. Data and Privacy
 
-Your data is processed in accordance with our [Privacy Policy](https://llmgateway.io/privacy). Request data is stored as **Metadata Only** (usage statistics and pricing data) by default. Organizations on an Enterprise plan can additionally choose **Retain All Data** (request payloads and responses) under **Settings → Policies**. Organizations that are not on an Enterprise plan and that enabled Retain All Data before October 9, 2026 keep that setting until **November 8, 2026**, after which the hosted Service switches them to Metadata Only; it cannot be re-enabled without an Enterprise plan.
+Your data is processed in accordance with our [Privacy Policy](https://llmgateway.io/privacy). Request data is stored as **Metadata Only** (usage statistics and pricing data) by default. Organizations on an Enterprise plan can additionally choose **Retain All Data** (request payloads and responses) under **Settings → Policies**. Organizations that are not on an Enterprise plan and that enabled Retain All Data before October 9, 2026 keep that setting until **November 8, 2026**, after which the hosted Service switches them to Metadata Only; it cannot be re-enabled without an Enterprise plan. Independently of this setting, we may keep an encrypted copy of requests our content filter flags for abuse, as described in Section 6 and the Privacy Policy.
 
 By using the Service, you consent to the collection, processing, and transfer of data as described in the Privacy Policy. You are solely responsible for the data, prompts, and content you submit to the Service (“Customer Data”), including ensuring you have all rights and consents necessary to submit it and to have it processed by us and by the AI providers you select.
 
@@ -88,21 +88,41 @@ By using the Service, you consent to the collection, processing, and transfer of
 
 ## 6. Acceptable Use
 
-You agree **not to**, and not to permit any third party to:
+You agree **not to**, and not to permit any third party (including your own end users) to, use the Service to:
 
-- Use the Service for any illegal, infringing, fraudulent, or harmful activity;
-- Submit, generate, or distribute content that is unlawful, defamatory, abusive, or that violates the rights of others, including intellectual property or privacy rights;
-- Generate or facilitate child sexual abuse material, content that exploits or endangers minors, or content that promotes violence, self-harm, or terrorism;
-- Use the Service to develop or train a competing product, or to build a competing model using Service outputs, except as permitted by law;
-- Interfere with, disrupt, overload, or attempt to gain unauthorized access to the Service, its systems, or other accounts;
-- Resell, sublicense, or redistribute the Service without our prior written permission;
-- Circumvent or attempt to circumvent rate limits, usage limits, authentication, billing, or security controls;
-- Use the Service in violation of any AI provider's terms or acceptable use policies; or
-- Use the Service in any **high-risk activity** where failure or inaccuracy could lead to death, personal injury, or severe physical, environmental, or property damage (including medical diagnosis or treatment, life support, emergency services, autonomous vehicles, or critical infrastructure).
+- **Break the law:** engage in or facilitate illegal, infringing, or fraudulent activity, including producing or selling illegal or regulated goods, substances, or services, human trafficking, or violating the intellectual property or privacy rights of others;
+- **Harm children:** generate, request, or distribute child sexual abuse material, including AI-generated or fictional material, or any content that sexualizes minors, or facilitate the grooming, sextortion, trafficking, or other exploitation of a minor;
+- **Compromise systems:** create or distribute malware, ransomware, or other malicious code; find or exploit vulnerabilities in, gain or escalate access to, or bypass the security controls of systems you are not authorized to test; build or run denial-of-service attacks, botnets, credential theft, or phishing; or disrupt critical infrastructure. Security research and testing on systems you own or are authorized to test, including within a bug bounty or vulnerability disclosure program, is permitted where lawful;
+- **Develop weapons or incite violence:** develop, produce, or acquire weapons, explosives, or chemical, biological, radiological, or nuclear weapons or their precursors, or plan, incite, or support violence, terrorism, or violent extremism;
+- **Abuse people:** threaten, harass, bully, intimidate, or defame others; promote hatred or discrimination against people based on protected characteristics; create or distribute non-consensual intimate imagery; or promote or facilitate suicide, self-harm, or eating disorders;
+- **Deceive or defraud:** run scams, fraud, phishing, spam, or extortion; produce falsified documents; impersonate real people or organizations, or create fake personas, reviews, or coordinated inauthentic activity, to mislead others; or spread disinformation intended to interfere with elections or civic processes;
+- **Surveil people unlawfully:** track or monitor people without their consent, build facial recognition databases without consent, or collect, aggregate, or disclose personal data without a lawful basis;
+- **Violate AI provider policies:** generate content, including sexually explicit content, that the terms or acceptable use policies of the AI provider serving the request prohibit;
+- **Circumvent safeguards:** jailbreak, prompt-inject, or otherwise attempt to bypass our content filter or an AI provider's safety systems, or circumvent rate limits, usage limits, authentication, billing, or security controls, including by using multiple accounts to evade detection or a ban;
+- **Build competing models:** develop or train a competing product or model using Service outputs, including through distillation, except as permitted by law;
+- **Attack the Service:** interfere with, disrupt, overload, or attempt to gain unauthorized access to the Service, its systems, or other accounts;
+- **Resell the Service:** resell, sublicense, or redistribute the Service without our prior written permission; or
+- **Use it for high-risk activity:** use the Service in any **high-risk activity** where failure or inaccuracy could lead to death, personal injury, or severe physical, environmental, or property damage (including medical diagnosis or treatment, life support, emergency services, autonomous vehicles, or critical infrastructure).
 
 You are solely responsible for your use of the Service and any content you submit or generate. We may, but are not obligated to, monitor use of the Service and may remove content or suspend access for any suspected violation.
 
 **Content filtering and violation rates (effective October 15, 2026).** This paragraph takes effect on **October 15, 2026**; for subscription plans it applies only to billing periods beginning on or after that date. Requests may be screened by our own content filter or by an AI provider's moderation systems before or after dispatch. A single blocked request is not by itself a breach of these Terms. However, from that date, if we detect a **high rate or volume of content filter violations** on an account, organization, or group of related accounts, we may **rate-limit, restrict, suspend, or permanently terminate** access to the Service, in whole or in part, **with or without prior notice**. What counts as a high rate of violations, how it is measured, and what action we take are determined **solely at our discretion**. We are not obligated to warn you first, to explain the specific requests involved, or to provide an appeal, and no refund or credit is due for fees or credits affected by such action. Nothing in this paragraph limits any other suspension or termination right in Section 11.
+
+### Content screening, flagged content, and reporting
+
+**Screening.** We screen requests, including text, images, and tool calls, with automated classifiers to detect content that violates these Terms, such as child sexual exploitation, sexual content, cyber abuse and malware, violence and weapons, self-harm, hate and harassment, fraud, and other illicit activity. The classifiers are our own self-hosted models, which run in our infrastructure, and third-party moderation services listed on our [Sub-processor page](https://llmgateway.io/legal/sub-processors). A request may be sent to a moderation service even when it is routed to a different AI provider. Screening applies to every plan, including Enterprise, is used only for trust and safety, and is never used to train models. We may block a request that is flagged; which categories are blocked can depend on your plan and on the AI provider serving the request. For every screened request we store the classifier verdict (the categories and scores, not the content) with the request metadata.
+
+**Flagged content we keep.** When the classifier that decides a request's outcome flags it for abuse, such as child sexual exploitation, sexual content, or cyber abuse, we may keep an encrypted copy of it, whether or not it was blocked. We decide at our discretion which categories of flagged content we keep, and may change them at any time.
+
+- **What is kept:** the request's text and tool calls, up to a size limit, with older messages dropped first. Images, audio, and files we recognize are kept only as a hash and metadata such as type and size, and image links are kept without their credentials or query string.
+- **Retention settings:** this applies regardless of your organization's data retention setting. While a zero-data-retention policy is active, only requests flagged for child sexual exploitation are kept.
+- **Enterprise:** we do not keep flagged content for organizations on the Enterprise plan unless their signed agreement provides for it (see Section 16).
+- **Access:** only a limited set of authorized staff with full administrative access can review these copies, and every access is logged.
+- **Deletion:** we generally delete copies automatically after **90 days**. A copy we report to the National Center for Missing & Exploited Children (NCMEC) is kept for **one year after the report**, as 18 U.S.C. § 2258A requires. We may keep a copy longer where the law requires it, or where reasonably necessary to investigate abuse, to protect the Service, our AI providers, or others from harm, or to establish, exercise, or defend legal claims. This applies even if you delete your account.
+
+**Reporting.** We report apparent child sexual abuse material to NCMEC, which may make it available to law enforcement. We may report other unlawful activity, such as cyber attacks, credible threats of violence, terrorism, or fraud, to law enforcement where the law requires or permits, and we may share request identifiers and account information with the AI provider whose model served a request to investigate abuse it reports to us or we report to it. We may make these reports, and preserve related account information, without notice to you.
+
+**Classifier errors.** Automated classifiers make mistakes: a flag alone is not a finding that you violated these Terms.
 
 ---
 
@@ -166,7 +186,7 @@ We may **suspend or terminate** your access to all or part of the Service, with 
 
 We may suspend access **immediately and without prior notice** where we reasonably believe doing so is necessary to protect the Service, other users, or our providers. We are **not liable** to you for any suspension or termination made in accordance with these Terms.
 
-Upon termination, your right to use the Service ceases immediately, and stored data will be deleted in accordance with your retention settings and our Privacy Policy. Sections that by their nature should survive termination will survive (see Section 18).
+Upon termination, your right to use the Service ceases immediately, and stored data will be deleted in accordance with your retention settings and our Privacy Policy, except data we must keep by law, including flagged content preserved as described in Section 6. Sections that by their nature should survive termination will survive (see Section 18).
 
 ---
 

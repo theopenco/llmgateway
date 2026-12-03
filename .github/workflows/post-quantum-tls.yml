@@ -1,0 +1,36 @@
+name: post-quantum-tls
+
+on:
+  schedule:
+    # Daily 06:45 UTC — fails when one of our hosts stops negotiating a
+    # post-quantum hybrid key exchange.
+    - cron: "45 6 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - scripts/check-post-quantum-tls.mjs
+      - .github/workflows/post-quantum-tls.yml
+      - .tool-versions
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Collect versions
+        run: |
+          echo "nodejs_version=$(cat .tool-versions | grep 'nodejs' | cut -d ' ' -f 2)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: ${{ env.nodejs_version }}
+
+      - name: Check key exchange
+        run: node scripts/check-post-quantum-tls.mjs

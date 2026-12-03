@@ -7,9 +7,9 @@ icon: FileText
 import { Callout } from "fumadocs-ui/components/callout";
 import { ThemedImage } from "@/components/themed-image";
 
-Every completed payment gets a PDF invoice, and every refund a credit note. The
-invoice is emailed to your billing address when the payment succeeds, and both
-can be downloaded at any time from [**Transactions**](/learn/transactions) in
+Every completed payment gets a PDF invoice, and every refund a credit note. Each
+is emailed to your billing address when the payment or refund goes through, once
+the organization owner has verified their email, and both can be downloaded at any time from [**Transactions**](/learn/transactions) in
 your organization settings.
 
 <Callout type="info">
@@ -45,6 +45,11 @@ refunded total as a negative line.
 
 The invoice number is the transaction ID, so it matches the row you downloaded
 it from.
+
+Payments made outside Stripe, such as a wire transfer, appear as **Credits
+Added** once we book them. They are invoiced like any other payment: emailed
+when booked and downloadable from Transactions. The invoice line names the
+payment method and your payment reference when they were recorded.
 
 ## Putting company details on the invoice
 

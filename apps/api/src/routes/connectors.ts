@@ -359,7 +359,9 @@ connectors.openapi(
 				content: {
 					"application/json": {
 						schema: z
-							.object({ connectors: z.array(connectorId).max(11) })
+							.object({
+								connectors: z.array(connectorId).max(loungeConnectorIds.length),
+							})
 							.strict(),
 					},
 				},
@@ -377,7 +379,7 @@ connectors.openapi(
 									connectorId,
 									name: z.string(),
 									description: z.string(),
-									inputSchema: z.record(z.unknown()),
+									inputSchema: z.record(z.string(), z.unknown()),
 								}),
 							),
 						}),
@@ -410,7 +412,9 @@ connectors.openapi(
 				required: true,
 				content: {
 					"application/json": {
-						schema: z.object({ input: z.record(z.unknown()) }).strict(),
+						schema: z
+							.object({ input: z.record(z.string(), z.unknown()) })
+							.strict(),
 					},
 				},
 			},
