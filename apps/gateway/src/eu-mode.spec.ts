@@ -168,21 +168,24 @@ describe("EU gateway mode", () => {
 		expect(json.error.code).toBe("endpoint_not_available_in_region");
 	});
 
-	test.each(["openai/gpt-4o-mini", "gpt-4o-mini"])(
-		"rejects %s without an EU deployment",
-		async (model) => {
-			vi.stubEnv("GATEWAY_REGION", "eu");
-			const res = await chat(model);
-			expect(res.status).toBe(400);
-			expect(res.headers.get("x-llmgateway-data-region")).toBe("eu");
-			const json = (await res.json()) as ErrorBody;
-			expect(json.error).toMatchObject({
-				type: "invalid_request_error",
-				code: "model_not_available_in_region",
-			});
-			expect(upstreamUrls).toEqual([]);
-		},
-	);
+	test.each([
+		"openai/gpt-4o-mini",
+		"gpt-4o-mini",
+		// Has an EU deployment, but not on the requested provider or region.
+		"anthropic/claude-opus-5-5",
+		"aws-bedrock/claude-opus-5-5:global",
+	])("rejects %s without an EU deployment", async (model) => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		const res = await chat(model);
+		expect(res.status).toBe(400);
+		expect(res.headers.get("x-llmgateway-data-region")).toBe("eu");
+		const json = (await res.json()) as ErrorBody;
+		expect(json.error).toMatchObject({
+			type: "invalid_request_error",
+			code: "model_not_available_in_region",
+		});
+		expect(upstreamUrls).toEqual([]);
+	});
 
 	test("rejects an explicit non-EU region", async () => {
 		vi.stubEnv("GATEWAY_REGION", "eu");
@@ -224,5 +227,42 @@ describe("EU gateway mode", () => {
 		// The seeded organization retains data; EU mode never does.
 		expect(log.messages).toBeNull();
 		expect(log.content).toBeNull();
+	});
+
+	test.each(["claude-opus-5-5", "auto"])(
+		"routes %s only to the EU deployment",
+		async (model) => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await addBedrockKey({ aws_bedrock_region: "eu" });
+			const res = await chat(model);
+			expect(res.status).toBe(200);
+			expect(upstreamUrls).toHaveLength(1);
+			expect(new URL(upstreamUrls[0]).hostname).toMatch(
+				/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
+			);
+		},
+	);
+
+	test("routes /v1/messages only to the EU deployment", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		await addBedrockKey({ aws_bedrock_region: "eu" });
+		const res = await app.request("/v1/messages", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${TOKEN}`,
+			},
+			body: JSON.stringify({
+				model: "claude-opus-5-5",
+				max_tokens: 64,
+				messages: [{ role: "user", content: "Sag hallo" }],
+			}),
+		});
+		expect(res.status).toBe(200);
+		expect(res.headers.get("x-llmgateway-data-region")).toBe("eu");
+		expect(upstreamUrls).toHaveLength(1);
+		expect(new URL(upstreamUrls[0]).hostname).toMatch(
+			/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
+		);
 	});
 });

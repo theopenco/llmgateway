@@ -2767,14 +2767,19 @@ chat.openapi(completions, async (c) => {
 	}
 
 	// EU mode: a model without any EU-resident deployment (or a custom
-	// provider) is rejected up front, never routed elsewhere. Auto routing picks
-	// among EU-resident candidates further down.
+	// provider), or an explicit provider without one, is rejected up front,
+	// never routed elsewhere. Auto routing picks among EU-resident candidates
+	// further down.
 	if (
 		isEuGatewayMode() &&
 		modelInfoResult.modelInfo.id !== "auto" &&
 		(requestedProvider === "custom" ||
 			customProviderName !== undefined ||
-			expandedActiveModelProviders.length === 0)
+			expandedActiveModelProviders.length === 0 ||
+			(useExpandedRoutingProviders &&
+				!expandedActiveModelProviders.some(
+					(p) => p.providerId === requestedProvider,
+				)))
 	) {
 		throw modelNotAvailableInRegionError(requestedModel);
 	}
@@ -5295,9 +5300,11 @@ chat.openapi(completions, async (c) => {
 			// compliance policy disallows that provider must not have its prompts
 			// sent there — same fail-closed rule as the model-backed content
 			// filter below. Routing then falls back to the cheapest candidate.
+			// EU mode never sends prompts to it (it runs outside the EU).
 			classifierAllowed:
-				!compliancePolicy ||
-				isProviderIdCompliant("typesafe", compliancePolicy),
+				!isEuGatewayMode() &&
+				(!compliancePolicy ||
+					isProviderIdCompliant("typesafe", compliancePolicy)),
 			// The classifier is billed as credits before the credit check below
 			// runs, so an empty balance must never reach it: otherwise every
 			// rejected request still costs money and drives the balance negative.

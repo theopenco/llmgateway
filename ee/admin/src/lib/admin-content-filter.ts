@@ -33,6 +33,16 @@ export async function getContentFilterClassifiers(
 	return data ?? null;
 }
 
+export async function getContentFilterScores(
+	window: ContentFilterViolationsWindow,
+) {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/content-filter/scores", {
+		params: { query: { window } },
+	});
+	return data ?? null;
+}
+
 export type ContentFilterErrorKind =
 	| "upstream_4xx"
 	| "upstream_5xx"

@@ -29,17 +29,12 @@ export type InferenceLocationTable = Readonly<
 	Record<string, Readonly<Record<string, InferenceLocationEntry>>>
 >;
 
-const AWS_BEDROCK_IN_REGION: EuInferenceLocationEvidence = {
+// In-Region requests never leave the Region called, on bedrock-runtime and
+// bedrock-mantle alike.
+const AWS_IN_REGION: EuInferenceLocationEvidence = {
 	location: "eu",
 	evidenceUrl:
 		"https://docs.aws.amazon.com/bedrock/latest/userguide/models-region-compatibility.html",
-	verifiedAt: "2026-12-03",
-};
-
-const AWS_MANTLE_IN_REGION: EuInferenceLocationEvidence = {
-	location: "eu",
-	evidenceUrl:
-		"https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html",
 	verifiedAt: "2026-12-03",
 };
 
@@ -75,10 +70,14 @@ export const REGION_INFERENCE_LOCATIONS = {
 		global: "global",
 	},
 	// Alibaba schedules inference within the workspace's service deployment
-	// scope. Each entry assumes the region-bound scope (Frankfurt: EU, Virginia:
-	// US, Tokyo: Japan, Hong Kong: Hong Kong); a Global-scope workspace may run
-	// anywhere. Singapore only offers "International" (any node outside
-	// mainland China), so it carries no geographic guarantee.
+	// scope, chosen per workspace. Each entry assumes the region-bound scope
+	// (Frankfurt: EU, Virginia: US, Tokyo: Japan, Hong Kong: China (Hong Kong));
+	// a Global-scope workspace may run anywhere, mainland China included. These
+	// entries describe the catalogue deployments, which run on managed
+	// region-scoped workspaces. Provider keys record no scope, so a customer's
+	// own Frankfurt key is not proof of EU inference. Singapore only offers
+	// "International" (any node outside mainland China), so it carries no
+	// geographic guarantee.
 	alibaba: {
 		singapore: "global",
 		"eu-frankfurt": {
@@ -95,14 +94,15 @@ export const REGION_INFERENCE_LOCATIONS = {
 	"aws-bedrock": {
 		global: "global",
 		us: "us",
-		// Geo profile destinations depend on the source region. The `eu` endpoint
-		// calls from eu-central-1, whose destinations are EU-only (Frankfurt,
-		// Stockholm, Milan, Spain, Ireland, Paris); calling from eu-west-2 or
-		// eu-central-2 would add London or Zurich.
+		// Geo profile destinations depend on the model and the source region, and
+		// each model card lists them. The `eu` endpoint calls from eu-central-1,
+		// whose destinations are EU-only for every catalogue model with an `eu`
+		// region (Frankfurt, Stockholm, Milan, Spain, Ireland, Paris); calling
+		// from eu-central-2 would add Zurich. The spec pins the verified models.
 		eu: {
 			location: "eu",
 			evidenceUrl:
-				"https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html",
+				"https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html",
 			verifiedAt: "2026-12-03",
 		},
 		apac: "apac",
@@ -111,11 +111,11 @@ export const REGION_INFERENCE_LOCATIONS = {
 		"us-east-1": "us",
 		"us-east-2": "us",
 		"us-west-2": "us",
-		"eu-central-1": AWS_BEDROCK_IN_REGION,
-		"eu-north-1": AWS_BEDROCK_IN_REGION,
-		"eu-west-1": AWS_BEDROCK_IN_REGION,
+		"eu-central-1": AWS_IN_REGION,
+		"eu-north-1": AWS_IN_REGION,
+		"eu-west-1": AWS_IN_REGION,
 		"eu-west-2": "uk",
-		"eu-west-3": AWS_BEDROCK_IN_REGION,
+		"eu-west-3": AWS_IN_REGION,
 		"ap-northeast-1": "apac",
 		"ap-northeast-2": "apac",
 		"ap-southeast-1": "apac",
@@ -126,9 +126,9 @@ export const REGION_INFERENCE_LOCATIONS = {
 		"us-east-1": "us",
 		"us-east-2": "us",
 		"us-west-2": "us",
-		"eu-north-1": AWS_MANTLE_IN_REGION,
-		"eu-central-1": AWS_MANTLE_IN_REGION,
-		"eu-west-1": AWS_MANTLE_IN_REGION,
+		"eu-north-1": AWS_IN_REGION,
+		"eu-central-1": AWS_IN_REGION,
+		"eu-west-1": AWS_IN_REGION,
 		"eu-west-2": "uk",
 		"ap-northeast-1": "apac",
 	},

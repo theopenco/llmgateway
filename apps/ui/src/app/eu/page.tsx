@@ -37,7 +37,7 @@ const dataFlow: Array<{ data: string; where: "EU" | "US"; note: string }> = [
 	{
 		data: "Prompts and responses",
 		where: "EU",
-		note: "Processed in the EU and never stored: content retention is always off.",
+		note: "Processed in the EU and never written to request logs: content retention is always off.",
 	},
 	{
 		data: "Model inference",
@@ -93,7 +93,7 @@ const comparison: Array<{ label: string; global: string; eu: string }> = [
 		eu: "Always off",
 	},
 	{
-		label: "Realtime, video, batches and files",
+		label: "Realtime, video, batches, files and gateway-run web search",
 		global: "Available",
 		eu: "Not available",
 	},
@@ -120,9 +120,9 @@ const faqs: Array<{ question: string; answer: string }> = [
 			"Our sub-processors list names every service we use. On the EU endpoint, inference goes only to provider deployments in EU regions; each provider's page shows its regions and data policy.",
 	},
 	{
-		question: "Is any prompt or response stored?",
+		question: "Are prompts or responses logged?",
 		answer:
-			"No. Content retention is always off on the EU endpoint, whatever your organization's retention setting. Only billing metadata is kept.",
+			"No. Content retention is always off on the EU endpoint, whatever your organization's retention setting, so request logs keep only billing metadata. Short-lived caches and stored Responses API state stay on EU infrastructure.",
 	},
 	{
 		question: "Is LLM Gateway a US company?",

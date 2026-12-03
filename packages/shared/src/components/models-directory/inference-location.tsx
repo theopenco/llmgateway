@@ -1,4 +1,4 @@
-import { MapPin } from "lucide-react";
+import { MapPin, Globe } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 
@@ -75,18 +75,23 @@ export function inferenceLocationLabel(location: InferenceLocation): string {
 
 /**
  * Small location tag for a deployment. "global" carries no geographic
- * guarantee, so it renders nothing rather than a guessed place.
+ * guarantee, so it renders nothing unless `showGlobal` asks for an explicit
+ * "Global" tag (for lists that name every region).
  */
 export function InferenceLocationBadge({
 	location,
+	showGlobal = false,
 	className,
 }: {
 	location: InferenceLocation;
+	showGlobal?: boolean;
 	className?: string;
 }) {
-	if (location === "global") {
+	const isGlobal = location === "global";
+	if (isGlobal && !showGlobal) {
 		return null;
 	}
+	const Icon = isGlobal ? Globe : MapPin;
 	return (
 		<span
 			className={cn(
@@ -96,9 +101,13 @@ export function InferenceLocationBadge({
 					: "border-border bg-muted/60 text-muted-foreground",
 				className,
 			)}
-			title={`Runs in ${LOCATION_LABELS[location]}`}
+			title={
+				isGlobal
+					? "No fixed location: the provider may run requests in any of its regions"
+					: `Runs in ${LOCATION_LABELS[location]}`
+			}
 		>
-			<MapPin className="h-2.5 w-2.5" aria-hidden="true" />
+			<Icon className="h-2.5 w-2.5" aria-hidden="true" />
 			{LOCATION_LABELS[location]}
 		</span>
 	);

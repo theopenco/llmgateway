@@ -59,14 +59,52 @@ describe("REGION_INFERENCE_LOCATIONS", () => {
 		expect(regionConfig?.modelPrefixMap?.eu).toBe("eu.");
 	});
 
+	// Geo profile destinations differ per model. Before adding a Bedrock `eu`
+	// region, check the model card's "Geo: EU" table: the eu-central-1 source
+	// row must list EU regions only.
+	it("pins the models whose Bedrock eu profile was verified EU-only", () => {
+		const verified = [
+			"anthropic.claude-haiku-4-5-20251001-v1:0",
+			"anthropic.claude-haiku-5-5",
+			"anthropic.claude-opus-4-5-20251101-v1:0",
+			"anthropic.claude-opus-4-6-v1",
+			"anthropic.claude-opus-4-7",
+			"anthropic.claude-opus-4-8",
+			"anthropic.claude-opus-5",
+			"anthropic.claude-opus-5-5",
+			"anthropic.claude-sonnet-4-5-20250929-v1:0",
+			"anthropic.claude-sonnet-4-6",
+			"anthropic.claude-sonnet-5-5",
+			"mistral.pixtral-large-2502-v1:0",
+		];
+		const now = new Date();
+		const euProfileModels = models
+			.flatMap((model) =>
+				expandAllProviderRegions(model.providers as ProviderModelMapping[]),
+			)
+			.filter(
+				(mapping) =>
+					mapping.providerId === "aws-bedrock" &&
+					mapping.region === "eu" &&
+					!(mapping.deactivatedAt && mapping.deactivatedAt <= now),
+			)
+			.map((mapping) => mapping.externalId);
+		expect(verified).toEqual(expect.arrayContaining(euProfileModels));
+	});
+
 	it("classifies every catalogue mapping region", () => {
+		const table: InferenceLocationTable = REGION_INFERENCE_LOCATIONS;
 		for (const model of models) {
 			for (const mapping of expandAllProviderRegions(
 				model.providers as ProviderModelMapping[],
 			)) {
-				expect(INFERENCE_LOCATIONS).toContain(
-					getInferenceLocation(mapping.providerId, mapping.region),
-				);
+				if (!mapping.region) {
+					continue;
+				}
+				expect(
+					Object.keys(table[mapping.providerId] ?? {}),
+					`${model.id} ${mapping.providerId}:${mapping.region}`,
+				).toContain(mapping.region);
 			}
 		}
 	});

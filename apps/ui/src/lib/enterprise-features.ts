@@ -42,7 +42,7 @@ const euDataResidencyFeature: EnterpriseFeatureDefinition = {
 	description:
 		"Send requests to eu.llmgateway.io: prompts and responses are processed in the EU and routed only to model deployments running in EU regions.",
 	longDescription:
-		"On eu.llmgateway.io, prompts and responses are processed in the EU and models run in EU regions; billing metadata (timestamps, token counts, cost, model, provider, ids, status) is stored in the US. The EU endpoint uses the same API keys and billing as the global endpoint. It routes only to deployments whose inference runs in an EU region and never falls back to another region: a model without an EU deployment returns a clear error instead. Prompt and response content is never stored on the EU endpoint, whatever the organization's retention setting. Combine it with [[compliance]] policies and [[zero-data-retention]] for regulated workloads.",
+		"On eu.llmgateway.io, prompts and responses are processed in the EU and models run in EU regions; billing metadata (timestamps, token counts, cost, model, provider, ids, status) is stored in the US. The EU endpoint uses the same API keys and billing as the global endpoint. It routes only to deployments whose inference runs in an EU region and never falls back to another region: a model without an EU deployment returns a clear error instead. Prompt and response content is never written to request logs on the EU endpoint, whatever the organization's retention setting. Combine it with [[compliance]] policies and [[zero-data-retention]] for regulated workloads.",
 	iconName: "shield-check",
 	accent: "sky",
 	keywords: [
