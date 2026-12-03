@@ -112,7 +112,7 @@ const euDataResidencyFeature: FeatureDefinition = {
 	subtitle: "EU-hosted LLMs behind one API",
 	description:
 		"Send requests to eu.llmgateway.io to keep prompts and responses in the EU and run models only in EU regions.",
-	longDescription: `${EU_ENDPOINT_CLAIM} Requests on the EU endpoint route only to deployments in EU regions and never fall back to another region; a model without an EU deployment returns an error instead. Content retention is always off there.`,
+	longDescription: `${EU_ENDPOINT_CLAIM} Requests on the EU endpoint route only to deployments in EU regions and never fall back to another region; a model without an EU deployment returns an error instead. Prompts and responses are never written to request logs there.`,
 	icon: MapPin,
 	category: "security",
 	cta: { label: "See the EU endpoint", href: "/eu" },
@@ -138,7 +138,7 @@ const euDataResidencyFeature: FeatureDefinition = {
 				"Requests are routed only to provider deployments in EU regions, with no fallback outside them.",
 		},
 		{
-			title: "No content retention",
+			title: "No content in request logs",
 			description:
 				"Prompts and responses are never written to request logs on the EU endpoint, whatever the organization's retention setting.",
 		},
@@ -159,7 +159,7 @@ const euDataResidencyFeature: FeatureDefinition = {
 		},
 		{
 			title: "Regulated workloads",
-			description: "Combine EU inference with no content retention",
+			description: "Combine EU inference with content-free request logs",
 		},
 	],
 };

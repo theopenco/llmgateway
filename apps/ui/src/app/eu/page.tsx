@@ -37,7 +37,7 @@ const dataFlow: Array<{ data: string; where: "EU" | "US"; note: string }> = [
 	{
 		data: "Prompts and responses",
 		where: "EU",
-		note: "Processed in the EU and never written to request logs: content retention is always off.",
+		note: "Processed in the EU and never written to request logs, whatever the organization's retention setting.",
 	},
 	{
 		data: "Model inference",
@@ -122,7 +122,7 @@ const faqs: Array<{ question: string; answer: string }> = [
 	{
 		question: "Are prompts or responses logged?",
 		answer:
-			"No. Content retention is always off on the EU endpoint, whatever your organization's retention setting, so request logs keep only billing metadata. Short-lived caches and stored Responses API state stay on EU infrastructure.",
+			"No. Prompts and responses are never written to request logs on the EU endpoint, whatever your organization's retention setting, so request logs keep only billing metadata. Short-lived caches and stored Responses API state stay on EU infrastructure.",
 	},
 	{
 		question: "Is LLM Gateway a US company?",
