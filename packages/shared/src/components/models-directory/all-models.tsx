@@ -112,6 +112,14 @@ import {
 	formatPerSecondPriceLabel,
 	formatPerUnitPrice,
 } from "./format";
+import {
+	InferenceLocationBadge,
+	isEuMapping,
+	mappingInferenceLocation,
+	parseRegionFilter,
+	REGION_FILTER_LABELS,
+	REGION_FILTERS,
+} from "./inference-location";
 import { hasBatchSupport } from "./mapping-capabilities";
 import { ModelCard } from "./model-card";
 import { applyCategoryFilter } from "./model-category-filters";
@@ -646,6 +654,9 @@ const ModelTableRow = React.memo(
 										</span>
 									)}
 								</Link>
+							)}
+							{isEuMapping(row.provider) && (
+								<InferenceLocationBadge location="eu" />
 							)}
 							{isCustom && (
 								<Badge
@@ -1447,6 +1458,7 @@ export function AllModels({
 			selectedProvider: searchParams.get("provider") ?? "all",
 			status: getStatusFilterFromUrl(searchParams),
 			source: searchParams.get("source") ?? "all",
+			region: parseRegionFilter(searchParams.get("region")),
 			eligibleOnly: searchParams.get("eligibility") === "eligible",
 			inputPrice: {
 				min: searchParams.get("inputPriceMin") ?? "",
@@ -1631,16 +1643,21 @@ export function AllModels({
 				// Filter out deprecated provider mappings, plus deactivated ones
 				// unless the visitor opted into seeing them; with a status chip
 				// active only mappings of exactly that status remain
-				const visibleMappings = model.mappings.filter((mapping) =>
-					isVisibleMapping(
-						mapping,
-						{
-							status: filters.status,
-							showDeactivated: false,
-							eligibleOnly: filters.eligibleOnly,
-						},
-						now,
-					),
+				// The region filter keeps only deployments in that location, so a
+				// model stays listed only through a mapping that runs there.
+				const visibleMappings = model.mappings.filter(
+					(mapping) =>
+						isVisibleMapping(
+							mapping,
+							{
+								status: filters.status,
+								showDeactivated: false,
+								eligibleOnly: filters.eligibleOnly,
+							},
+							now,
+						) &&
+						(filters.region === "all" ||
+							mappingInferenceLocation(mapping) === filters.region),
 				);
 
 				return {
@@ -2041,6 +2058,7 @@ export function AllModels({
 		(filters.selectedProvider && filters.selectedProvider !== "all") ||
 		filters.status !== null ||
 		(filters.source && filters.source !== "all") ||
+		filters.region !== "all" ||
 		filters.eligibleOnly ||
 		filters.inputPrice.min ||
 		filters.inputPrice.max ||
@@ -2221,6 +2239,7 @@ export function AllModels({
 			selectedProvider: "all",
 			status: null,
 			source: "all",
+			region: "all",
 			eligibleOnly: false,
 			inputPrice: { min: "", max: "" },
 			outputPrice: { min: "", max: "" },
@@ -2243,6 +2262,7 @@ export function AllModels({
 			status: undefined,
 			deactivated: undefined,
 			source: undefined,
+			region: undefined,
 			eligibility: undefined,
 			inputPriceMin: undefined,
 			inputPriceMax: undefined,
@@ -2703,6 +2723,36 @@ export function AllModels({
 										</SelectItem>
 									);
 								})}
+							</SelectContent>
+						</Select>
+
+						<div className="font-medium text-sm">Region</div>
+						<Select
+							value={filters.region}
+							onValueChange={(value) => {
+								const region = parseRegionFilter(value);
+								setFilters((prev) => ({ ...prev, region }));
+								updateUrlWithFilters({
+									region: region === "all" ? undefined : region,
+									page: undefined,
+								});
+							}}
+						>
+							<SelectTrigger className="w-full" aria-label="Region">
+								<SelectValue placeholder="All regions" />
+							</SelectTrigger>
+							<SelectContent>
+								<SelectItem value="all">
+									<div className="flex items-center gap-2">
+										<Globe className="h-4 w-4 text-muted-foreground" />
+										All regions
+									</div>
+								</SelectItem>
+								{REGION_FILTERS.map((region) => (
+									<SelectItem key={region} value={region}>
+										{REGION_FILTER_LABELS[region]}
+									</SelectItem>
+								))}
 							</SelectContent>
 						</Select>
 

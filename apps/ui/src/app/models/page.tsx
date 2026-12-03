@@ -24,6 +24,7 @@ const CATEGORY_LINKS: ReadonlyArray<{ href: string; label: string }> = [
 	{ href: "/models/cheapest", label: "Cheapest models" },
 	{ href: "/models/premium", label: "Premium models" },
 	{ href: "/models/open-source", label: "Open source models" },
+	{ href: "/models/eu", label: "EU-hosted models" },
 	{ href: "/models/vision", label: "Vision models" },
 	{ href: "/models/tools", label: "Tool-calling models" },
 	{ href: "/models/web-search", label: "Web search models" },
