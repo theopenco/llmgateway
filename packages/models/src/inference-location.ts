@@ -47,10 +47,12 @@ export const REGION_INFERENCE_LOCATIONS = {
 	// Alibaba schedules inference within the workspace's service deployment
 	// scope, chosen per workspace. Each entry assumes the region-bound scope
 	// (Frankfurt: EU, Virginia: US, Tokyo: Japan, Hong Kong: China (Hong Kong));
-	// a Global-scope workspace may run anywhere, mainland China included, so the
-	// Frankfurt workspace behind an EU request must use the EU scope. Singapore
-	// only offers "International" (any node outside mainland China), so it
-	// carries no geographic guarantee.
+	// a Global-scope workspace may run anywhere, mainland China included. These
+	// entries describe the catalogue deployments, which run on managed
+	// region-scoped workspaces. Provider keys record no scope, so a customer's
+	// own Frankfurt key is not proof of EU inference. Singapore only offers
+	// "International" (any node outside mainland China), so it carries no
+	// geographic guarantee.
 	alibaba: {
 		singapore: "global",
 		"eu-frankfurt": {
