@@ -3,7 +3,10 @@ import { expect, test, beforeEach, describe, afterEach, vi } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import {
+	encryptProviderKeyForStorage,
+	runProviderKeySmokeTest,
+} from "@llmgateway/actions";
 import { decryptProviderKey, validateProviderKey } from "@llmgateway/actions";
 import {
 	redisClient,
@@ -12,6 +15,7 @@ import {
 	waitForSwrMirrorWrites,
 } from "@llmgateway/cache";
 import { and, asc, cdb, db, eq, getTableName, tables } from "@llmgateway/db";
+import { providers, type ProviderDefinition } from "@llmgateway/models";
 import { getProviderModelIds } from "@llmgateway/shared";
 
 import type * as ActionsModule from "@llmgateway/actions";
@@ -22,7 +26,11 @@ import type * as ActionsModule from "@llmgateway/actions";
 // the normal path.
 vi.mock("@llmgateway/actions", async (importOriginal) => {
 	const actual = await importOriginal<typeof ActionsModule>();
-	return { ...actual, validateProviderKey: vi.fn(actual.validateProviderKey) };
+	return {
+		...actual,
+		validateProviderKey: vi.fn(actual.validateProviderKey),
+		runProviderKeySmokeTest: vi.fn(actual.runProviderKeySmokeTest),
+	};
 });
 
 describe("provider keys route", () => {
@@ -31,7 +39,10 @@ describe("provider keys route", () => {
 	async function setPlan(plan: "free" | "pro" | "enterprise") {
 		await db
 			.update(tables.organization)
-			.set({ plan })
+			.set({
+				plan,
+				enterpriseFeatures: plan === "enterprise" ? ["custom_providers"] : null,
+			})
 			.where(eq(tables.organization.id, "test-org-id"));
 	}
 
@@ -75,6 +86,83 @@ describe("provider keys route", () => {
 			provider: "openai",
 			organizationId: "test-org-id",
 		});
+	});
+
+	test("rejects the removed azure-ai-foundry provider", async () => {
+		const res = await app.request("/keys/provider", {
+			method: "POST",
+			headers: { Cookie: token, "Content-Type": "application/json" },
+			body: JSON.stringify({
+				provider: "azure-ai-foundry",
+				token: "test-token",
+				organizationId: "test-org-id",
+				allowedModels: ["grok-4-3"],
+			}),
+		});
+		expect(res.status).toBe(400);
+	});
+
+	test("does not expose or accept managed selection strategy on BYOK keys", async () => {
+		const headers = { Cookie: token, "Content-Type": "application/json" };
+		const created = await app.request("/keys/provider", {
+			method: "POST",
+			headers,
+			body: JSON.stringify({
+				provider: "inference.net",
+				token: "test-selection-token",
+				organizationId: "test-org-id",
+				selectionStrategy: "round_robin",
+			}),
+		});
+		expect(created.status).toBe(200);
+		const { providerKey } = await created.json();
+		expect(providerKey).not.toHaveProperty("selectionStrategy");
+		const updated = await app.request(`/keys/provider/${providerKey.id}`, {
+			method: "PATCH",
+			headers,
+			body: JSON.stringify({
+				status: "active",
+				selectionStrategy: "round_robin",
+			}),
+		});
+		expect(updated.status).toBe(200);
+		expect((await updated.json()).providerKey).not.toHaveProperty(
+			"selectionStrategy",
+		);
+		const listed = await app.request("/keys/provider", { headers });
+		expect(listed.status).toBe(200);
+		for (const key of (await listed.json()).providerKeys) {
+			expect(key).not.toHaveProperty("selectionStrategy");
+		}
+		const stored = await db.query.providerKey.findFirst({
+			where: { id: { eq: providerKey.id } },
+		});
+		expect(stored?.selectionStrategy).toBe("ordered");
+	});
+
+	test("does not expose or accept the managed-only safety identifier setting", async () => {
+		const headers = { Cookie: token, "Content-Type": "application/json" };
+		const updated = await app.request("/keys/provider/test-provider-key-id", {
+			method: "PATCH",
+			headers,
+			body: JSON.stringify({
+				status: "active",
+				forwardSafetyIdentifier: false,
+			}),
+		});
+		expect(updated.status).toBe(200);
+		expect((await updated.json()).providerKey).not.toHaveProperty(
+			"forwardSafetyIdentifier",
+		);
+		const listed = await app.request("/keys/provider", { headers });
+		expect(listed.status).toBe(200);
+		for (const key of (await listed.json()).providerKeys) {
+			expect(key).not.toHaveProperty("forwardSafetyIdentifier");
+		}
+		const stored = await db.query.providerKey.findFirst({
+			where: { id: { eq: "test-provider-key-id" } },
+		});
+		expect(stored?.forwardSafetyIdentifier).toBe(true);
 	});
 
 	test("GET /keys/provider unauthorized", async () => {
@@ -171,6 +259,225 @@ describe("provider keys route", () => {
 		expect(providerKey?.tokenMasked).not.toBe("inference-test-token");
 	});
 
+	test.each([null, "https://future.example.com"])(
+		"validates catalogue BYOK listings independently of the Airside endpoint %s",
+		async (customBaseUrl) => {
+			const modelId = "byok-catalogue-listing";
+			await db
+				.insert(tables.provider)
+				.values({ id: "openai", name: "OpenAI", description: "Test" })
+				.onConflictDoNothing();
+			await db.insert(tables.providerCompany).values({
+				id: "byok-catalogue-company",
+				name: "Test Carrier",
+			});
+			await cdb.insert(tables.providerClaim).values({
+				providerCompanyId: "byok-catalogue-company",
+				providerId: "openai",
+				kind: "catalogue",
+				matchedDomain: "example.com",
+				status: "active",
+				customBaseUrl,
+			});
+			await db.insert(tables.model).values({ id: modelId, family: "test" });
+			await db.insert(tables.modelProviderMapping).values({
+				providerId: "openai",
+				modelId,
+				externalId: "upstream-model",
+				source: "airside",
+				apiFormat: "openai-chat-completions",
+				status: "active",
+			});
+			try {
+				vi.mocked(runProviderKeySmokeTest)
+					.mockClear()
+					.mockResolvedValueOnce(null);
+				const created = await app.request("/keys/provider", {
+					method: "POST",
+					headers: { "Content-Type": "application/json", Cookie: token },
+					body: JSON.stringify({
+						provider: "openai",
+						token: "test-carrier-key",
+						organizationId: "test-org-id",
+						allowedModels: [modelId],
+					}),
+				});
+				expect(created.status).toBe(200);
+				expect(runProviderKeySmokeTest).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({
+						target: expect.objectContaining({
+							providerId: "openai",
+							modelName: modelId,
+						}),
+						baseUrl: undefined,
+						skipEnvVars: false,
+					}),
+				);
+			} finally {
+				await db
+					.delete(tables.modelProviderMapping)
+					.where(eq(tables.modelProviderMapping.modelId, modelId));
+				await db.delete(tables.model).where(eq(tables.model.id, modelId));
+			}
+		},
+	);
+
+	test("creates and edits restricted BYOK keys for a removed catalogue provider", async () => {
+		const providerId = "byok-airside-test";
+		const modelId = "byok-airside-model";
+		await db
+			.insert(tables.providerCompany)
+			.values({ id: "byok-airside-company", name: "Test Carrier" });
+		await cdb.insert(tables.providerClaim).values({
+			providerCompanyId: "byok-airside-company",
+			providerId,
+			kind: "catalogue",
+			matchedDomain: "example.com",
+			status: "active",
+			customBaseUrl: "https://api.example.com",
+		});
+		await db
+			.insert(tables.provider)
+			.values({ id: providerId, name: "Test Carrier", description: "Test" });
+		await db.insert(tables.model).values({ id: modelId, family: providerId });
+		await db.insert(tables.modelProviderMapping).values({
+			providerId,
+			modelId,
+			externalId: "upstream-model",
+			source: "airside",
+			apiFormat: "openai-chat-completions",
+			status: "active",
+		});
+		const headers = { "Content-Type": "application/json", Cookie: token };
+		try {
+			const discovery = await app.request("/internal/provider-facts");
+			expect(discovery.status).toBe(200);
+			expect((await discovery.json()).providers).toContainEqual(
+				expect.objectContaining({ id: providerId, modelIds: [modelId] }),
+			);
+			vi.mocked(runProviderKeySmokeTest).mockResolvedValueOnce(null);
+			const created = await app.request("/keys/provider", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					provider: providerId,
+					token: "test-carrier-key",
+					organizationId: "test-org-id",
+					allowedModels: [modelId],
+				}),
+			});
+			expect(created.status).toBe(200);
+			expect(runProviderKeySmokeTest).toHaveBeenCalledWith(
+				expect.objectContaining({
+					target: expect.objectContaining({
+						modelName: modelId,
+						externalId: "upstream-model",
+					}),
+					baseUrl: "https://api.example.com",
+					skipEnvVars: true,
+				}),
+			);
+			const key = await db.query.providerKey.findFirst({
+				where: { provider: providerId, organizationId: "test-org-id" },
+			});
+			const edited = await app.request(`/keys/provider/${key!.id}`, {
+				method: "PATCH",
+				headers,
+				body: JSON.stringify({ allowedModels: [modelId] }),
+			});
+			expect(edited.status).toBe(200);
+			await db
+				.update(tables.modelProviderMapping)
+				.set({ status: "inactive" })
+				.where(eq(tables.modelProviderMapping.modelId, modelId));
+			const invalid = await app.request(`/keys/provider/${key!.id}`, {
+				method: "PATCH",
+				headers,
+				body: JSON.stringify({ allowedModels: [modelId] }),
+			});
+			expect(invalid.status).toBe(400);
+		} finally {
+			await db
+				.delete(tables.modelProviderMapping)
+				.where(eq(tables.modelProviderMapping.modelId, modelId));
+			await db.delete(tables.model).where(eq(tables.model.id, modelId));
+			await db
+				.delete(tables.provider)
+				.where(eq(tables.provider.id, providerId));
+		}
+	});
+
+	test("validates removed catalogue providers on the carrier endpoint despite orphaned static mappings", async () => {
+		const modelId = "byok-orphan-listing";
+		const catalogue = providers as ProviderDefinition[];
+		const index = catalogue.findIndex((provider) => provider.id === "openai");
+		const definition = catalogue[index];
+		await db
+			.insert(tables.provider)
+			.values({ id: "openai", name: "OpenAI", description: "Test" })
+			.onConflictDoNothing();
+		await db
+			.insert(tables.providerCompany)
+			.values({ id: "byok-orphan-company", name: "Test Carrier" });
+		await cdb.insert(tables.providerClaim).values({
+			providerCompanyId: "byok-orphan-company",
+			providerId: "openai",
+			kind: "catalogue",
+			matchedDomain: "example.com",
+			status: "active",
+			customBaseUrl: "https://carrier.example.com",
+		});
+		await db.insert(tables.model).values({ id: modelId, family: "test" });
+		await db.insert(tables.modelProviderMapping).values({
+			providerId: "openai",
+			modelId,
+			externalId: "upstream-model",
+			source: "airside",
+			apiFormat: "openai-chat-completions",
+			status: "active",
+		});
+		catalogue.splice(index, 1);
+		try {
+			const discovery = await app.request("/internal/provider-facts");
+			const openai = (
+				(await discovery.json()) as {
+					providers: { id: string; modelIds: string[] }[];
+				}
+			).providers.find((provider) => provider.id === "openai");
+			expect(openai?.modelIds).toEqual([modelId]);
+			vi.mocked(validateProviderKey).mockClear();
+			vi.mocked(runProviderKeySmokeTest)
+				.mockClear()
+				.mockResolvedValueOnce(null);
+			const created = await app.request("/keys/provider", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify({
+					provider: "openai",
+					token: "test-carrier-key",
+					organizationId: "test-org-id",
+				}),
+			});
+			expect(created.status).toBe(200);
+			expect(validateProviderKey).not.toHaveBeenCalled();
+			expect(runProviderKeySmokeTest).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					target: expect.objectContaining({ modelName: modelId }),
+					baseUrl: "https://carrier.example.com",
+					skipEnvVars: true,
+				}),
+			);
+		} finally {
+			if (!catalogue.some((provider) => provider.id === "openai")) {
+				catalogue.splice(index, 0, definition);
+			}
+			await db
+				.delete(tables.modelProviderMapping)
+				.where(eq(tables.modelProviderMapping.modelId, modelId));
+			await db.delete(tables.model).where(eq(tables.model.id, modelId));
+		}
+	});
+
 	test("POST /keys/provider AAD binds ciphertext to row id + organization", async () => {
 		const res = await app.request("/keys/provider", {
 			method: "POST",
@@ -262,6 +569,37 @@ describe("provider keys route", () => {
 			const res = await postAlibabaKey({ alibaba_region: "singapore" });
 			expect(res.status).not.toBe(400);
 		});
+	});
+
+	describe("POST /keys/provider cloudflare account id", () => {
+		const postCloudflareKey = (options?: Record<string, string>) =>
+			app.request("/keys/provider", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: token,
+				},
+				body: JSON.stringify({
+					provider: "cloudflare",
+					token: "cloudflare-test-token",
+					organizationId: "test-org-id",
+					options,
+				}),
+			});
+
+		test("requires an account id", async () => {
+			const res = await postCloudflareKey();
+			expect(res.status).toBe(400);
+			expect(await res.text()).toContain("account ID");
+		});
+
+		test.each(["../evil", "0123456789ABCDEF0123456789ABCDEF", "abc"])(
+			"rejects an account id that is not 32 lowercase hex chars (%s)",
+			async (cloudflare_account_id) => {
+				const res = await postCloudflareKey({ cloudflare_account_id });
+				expect(res.status).toBe(400);
+			},
+		);
 	});
 
 	test("POST /keys/provider with invalid provider", async () => {
@@ -392,8 +730,8 @@ describe("provider keys route", () => {
 				Cookie: token,
 			},
 			body: JSON.stringify({
-				provider: "glacier",
-				token: "glacier-test-token",
+				provider: "quartz",
+				token: "quartz-test-token",
 				organizationId: "test-org-id",
 			}),
 		});
@@ -405,11 +743,143 @@ describe("provider keys route", () => {
 		const providerKey = await db.query.providerKey.findFirst({
 			where: {
 				provider: {
-					eq: "glacier",
+					eq: "quartz",
 				},
 			},
 		});
 		expect(providerKey).toBeUndefined();
+	});
+
+	describe("base URL overrides", () => {
+		beforeEach(() => {
+			vi.stubEnv("ALLOW_PROVIDER_BASE_URL_OVERRIDE", "");
+		});
+
+		afterEach(() => {
+			vi.unstubAllEnvs();
+		});
+
+		test("rejects a base URL on a catalogue provider when hosted", async () => {
+			vi.stubEnv("HOSTED", "true");
+			// Enterprise, so the rejection is the hosted restriction and not the plan
+			// gate on custom base URLs.
+			await setPlan("enterprise");
+
+			const res = await app.request("/keys/provider", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: token,
+				},
+				body: JSON.stringify({
+					provider: "azure",
+					token: "azure-test-token",
+					baseUrl: "https://my-own-endpoint.example.com",
+					options: { azure_resource: "my-resource" },
+					organizationId: "test-org-id",
+				}),
+			});
+			expect(res.status).toBe(400);
+			const json = await res.json();
+			expect(json.message).toContain("custom base URL cannot be set");
+
+			const stored = await db.query.providerKey.findFirst({
+				where: { provider: { eq: "azure" } },
+			});
+			expect(stored).toBeUndefined();
+		});
+
+		test("still accepts a catalogue provider without a base URL when hosted", async () => {
+			vi.stubEnv("HOSTED", "true");
+
+			const res = await app.request("/keys/provider", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: token,
+				},
+				body: JSON.stringify({
+					provider: "azure",
+					token: "azure-test-token",
+					options: { azure_resource: "my-resource" },
+					organizationId: "test-org-id",
+				}),
+			});
+			expect(res.status).toBe(200);
+		});
+
+		test("keeps the custom provider base URL when hosted", async () => {
+			vi.stubEnv("HOSTED", "true");
+			await setPlan("enterprise");
+
+			const res = await app.request("/keys/provider", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: token,
+				},
+				body: JSON.stringify({
+					provider: "custom",
+					token: "custom-test-token",
+					name: "mycustomprovider",
+					baseUrl: "https://api.example.com",
+					organizationId: "test-org-id",
+				}),
+			});
+			expect(res.status).toBe(200);
+		});
+
+		test("allows the override on a self-hosted deployment", async () => {
+			vi.stubEnv("HOSTED", "");
+			await setPlan("enterprise");
+
+			const res = await app.request("/keys/provider", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: token,
+				},
+				body: JSON.stringify({
+					provider: "azure",
+					token: "azure-test-token",
+					baseUrl: "https://my-own-endpoint.example.com",
+					organizationId: "test-org-id",
+				}),
+			});
+			expect(res.status).toBe(200);
+		});
+
+		test.each([
+			["azure_resource", "evil.example.com/x"],
+			["azure_deployment_name", "gpt-4o/../../foo"],
+			["azure_api_version", "2024-10-21&foo=bar"],
+			["google_vertex_project_id", "../../project"],
+		])(
+			"rejects an option that reshapes the endpoint URL (%s)",
+			async (option, value) => {
+				vi.stubEnv("HOSTED", "true");
+
+				const res = await app.request("/keys/provider", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Cookie: token,
+					},
+					body: JSON.stringify({
+						provider: "azure",
+						token: "azure-test-token",
+						options: { azure_resource: "my-resource", [option]: value },
+						organizationId: "test-org-id",
+					}),
+				});
+				expect(res.status).toBe(400);
+
+				const stored = await db.query.providerKey.findFirst({
+					where: { provider: { eq: "azure" } },
+				});
+				expect(stored).toBeUndefined();
+			},
+		);
 	});
 
 	test("POST /keys/provider with duplicate provider", async () => {
@@ -597,6 +1067,132 @@ describe("provider keys route", () => {
 		});
 	});
 
+	describe("rate limits", () => {
+		async function patchKey(body: Record<string, unknown>) {
+			return await app.request("/keys/provider/test-provider-key-id", {
+				method: "PATCH",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: token,
+				},
+				body: JSON.stringify(body),
+			});
+		}
+
+		test("PATCH sets, keeps and clears request and token caps", async () => {
+			const set = await patchKey({ maxRpm: 60, maxTpd: 1_000_000 });
+			expect(set.status).toBe(200);
+			expect((await set.json()).providerKey).toMatchObject({
+				maxRpm: 60,
+				maxRpd: null,
+				maxTpm: null,
+				maxTpd: 1_000_000,
+			});
+
+			const partial = await patchKey({ maxTpm: 50_000 });
+			expect(partial.status).toBe(200);
+			expect((await partial.json()).providerKey).toMatchObject({
+				maxRpm: 60,
+				maxTpm: 50_000,
+				maxTpd: 1_000_000,
+			});
+
+			const clear = await patchKey({ maxRpm: null });
+			expect(clear.status).toBe(200);
+			expect((await clear.json()).providerKey.maxRpm).toBeNull();
+		});
+
+		test("PATCH sets the cap mode, defaulting to strict", async () => {
+			const before = await patchKey({ maxRpm: 60 });
+			expect((await before.json()).providerKey.rateLimitMode).toBe("strict");
+
+			const soft = await patchKey({ rateLimitMode: "soft" });
+			expect(soft.status).toBe(200);
+			expect((await soft.json()).providerKey).toMatchObject({
+				maxRpm: 60,
+				rateLimitMode: "soft",
+			});
+
+			expect((await patchKey({ rateLimitMode: "loose" })).status).toBe(400);
+		});
+
+		test("PATCH rejects caps below 1", async () => {
+			const res = await patchKey({ maxRpm: 0 });
+			expect(res.status).toBe(400);
+		});
+
+		describe("per model", () => {
+			const [first, second] = getProviderModelIds("openai");
+
+			test("PATCH sets, normalizes and clears per-model caps", async () => {
+				const valid = await patchKey({
+					modelRateLimits: {
+						[second]: { maxRpm: 12, maxTpd: null },
+						[first]: { maxTpm: 5000 },
+						// A model with no cap left is dropped before validation.
+						"not-an-openai-model": { maxRpm: null },
+					},
+				});
+				expect(valid.status).toBe(200);
+				const json = await valid.json();
+				expect(json.providerKey.modelRateLimits).toEqual({
+					[first]: { maxTpm: 5000 },
+					[second]: { maxRpm: 12 },
+				});
+				// Key-wide caps are untouched.
+				expect(json.providerKey.maxRpm).toBeNull();
+
+				const emptied = await patchKey({
+					modelRateLimits: { [first]: { maxRpm: null } },
+				});
+				expect((await emptied.json()).providerKey.modelRateLimits).toBeNull();
+
+				await patchKey({ modelRateLimits: { [first]: { maxRpm: 1 } } });
+				const cleared = await patchKey({ modelRateLimits: null });
+				expect(cleared.status).toBe(200);
+				expect((await cleared.json()).providerKey.modelRateLimits).toBeNull();
+			});
+
+			test("PATCH rejects models the provider does not serve and invalid caps", async () => {
+				const unknown = await patchKey({
+					modelRateLimits: { "not-an-openai-model": { maxRpm: 1 } },
+				});
+				expect(unknown.status).toBe(400);
+				expect(await unknown.text()).toContain("not-an-openai-model");
+
+				expect(
+					(await patchKey({ modelRateLimits: { [first]: { maxRpm: 0 } } }))
+						.status,
+				).toBe(400);
+				expect(
+					(await patchKey({ modelRateLimits: { [first]: { maxRpx: 1 } } }))
+						.status,
+				).toBe(400);
+			});
+
+			test("PATCH audits per-model cap changes", async () => {
+				const res = await patchKey({
+					modelRateLimits: { [first]: { maxRpm: 12 } },
+				});
+				expect(res.status).toBe(200);
+
+				const entry = await db.query.auditLog.findFirst({
+					where: {
+						resourceId: { eq: "test-provider-key-id" },
+						action: { eq: "provider_key.update" },
+					},
+				});
+				expect(
+					(
+						entry?.metadata as {
+							changes?: { modelRateLimits?: { old: unknown; new: unknown } };
+						}
+					)?.changes?.modelRateLimits,
+				).toEqual({ old: null, new: { [first]: { maxRpm: 12 } } });
+			});
+		});
+	});
+
 	describe("allowed models", () => {
 		// Taken from the catalogue rather than hardcoded so the assertions do not
 		// rot when a model is retired.
@@ -745,6 +1341,42 @@ describe("provider keys route", () => {
 			},
 		});
 		expect(providerKey).not.toBeNull();
+		// Non-custom keys first enter their teardown grace period.
+		expect(providerKey?.status).toBe("pending_deletion");
+		expect(providerKey?.deletionRequestedAt).toBeInstanceOf(Date);
+
+		// Its owner sees it as deleted and can no longer edit it.
+		const list = await app.request("/keys/provider", {
+			headers: { Cookie: token },
+		});
+		const { providerKeys } = await list.json();
+		expect(
+			providerKeys.find(
+				(key: { id: string }) => key.id === "test-provider-key-id",
+			)?.status,
+		).toBe("deleted");
+		const patch = await app.request("/keys/provider/test-provider-key-id", {
+			method: "PATCH",
+			headers: { Cookie: token, "Content-Type": "application/json" },
+			body: JSON.stringify({ status: "active" }),
+		});
+		expect(patch.status).toBe(404);
+	});
+
+	test("DELETE /keys/provider/{id} skips the grace period for a disabled key", async () => {
+		await cdb
+			.update(tables.providerKey)
+			.set({ status: "inactive" })
+			.where(eq(tables.providerKey.id, "test-provider-key-id"));
+
+		const res = await app.request("/keys/provider/test-provider-key-id", {
+			method: "DELETE",
+			headers: { Cookie: token },
+		});
+		expect(res.status).toBe(200);
+		const providerKey = await db.query.providerKey.findFirst({
+			where: { id: { eq: "test-provider-key-id" } },
+		});
 		expect(providerKey?.status).toBe("deleted");
 	});
 
@@ -894,6 +1526,109 @@ describe("provider keys route", () => {
 		});
 	});
 
+	describe("forwardCacheControl", () => {
+		async function createCustom(body: Record<string, unknown>) {
+			return await app.request("/keys/provider", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify({
+					provider: "custom",
+					token: "custom-test-token",
+					name: "mycustom",
+					baseUrl: "https://api.example.com",
+					organizationId: "test-org-id",
+					...body,
+				}),
+			});
+		}
+
+		async function patchKey(id: string, forwardCacheControl: boolean) {
+			return await app.request(`/keys/provider/${id}`, {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify({ forwardCacheControl }),
+			});
+		}
+
+		test("defaults to on for new custom keys", async () => {
+			await setPlan("enterprise");
+			const res = await createCustom({});
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			expect(json.providerKey.forwardCacheControl).toBe(true);
+		});
+
+		test("stores an explicit opt-out on create", async () => {
+			await setPlan("enterprise");
+			const res = await createCustom({ forwardCacheControl: false });
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			expect(json.providerKey.forwardCacheControl).toBe(false);
+			const row = await db.query.providerKey.findFirst({
+				where: { id: { eq: json.providerKey.id } },
+			});
+			expect(row?.forwardCacheControl).toBe(false);
+		});
+
+		test("stays off for catalogue provider keys and pre-existing rows", async () => {
+			const row = await db.query.providerKey.findFirst({
+				where: { id: { eq: "test-provider-key-id" } },
+			});
+			expect(row?.forwardCacheControl).toBe(false);
+		});
+
+		test("rejects the flag on a catalogue provider", async () => {
+			const res = await app.request("/keys/provider", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify({
+					provider: "anthropic",
+					token: "test-token",
+					organizationId: "test-org-id",
+					forwardCacheControl: true,
+				}),
+			});
+			expect(res.status).toBe(400);
+			const patch = await patchKey("test-provider-key-id", true);
+			expect(patch.status).toBe(400);
+			const json = await patch.json();
+			expect(json.message).toContain(
+				"forwardCacheControl can only be set on custom provider keys",
+			);
+		});
+
+		test("PATCH toggles the flag and audits the change", async () => {
+			await setPlan("enterprise");
+			const created = await createCustom({ forwardCacheControl: false });
+			const { providerKey } = await created.json();
+
+			const on = await patchKey(providerKey.id, true);
+			expect(on.status).toBe(200);
+			expect((await on.json()).providerKey.forwardCacheControl).toBe(true);
+
+			const entries = await db.query.auditLog.findMany({
+				where: {
+					organizationId: { eq: "test-org-id" },
+					action: { eq: "provider_key.update" },
+				},
+			});
+			const change = entries
+				.map(
+					(e) =>
+						(
+							e.metadata as {
+								changes?: Record<string, { old: unknown; new: unknown }>;
+							}
+						)?.changes?.forwardCacheControl,
+				)
+				.find(Boolean);
+			expect(change).toEqual({ old: false, new: true });
+
+			const off = await patchKey(providerKey.id, false);
+			expect((await off.json()).providerKey.forwardCacheControl).toBe(false);
+		});
+	});
+
 	describe("PATCH /keys/provider/{id} rename", () => {
 		async function seedCustomKey(id = "test-custom-key-id", name = "mycustom") {
 			await setPlan("enterprise");
@@ -993,6 +1728,15 @@ describe("provider keys route", () => {
 			}
 		});
 
+		test("rejects reserved and built-in provider names", async () => {
+			await seedCustomKey();
+
+			for (const name of ["dynamic", "custom", "openai", "llmgateway"]) {
+				const res = await patchName("test-custom-key-id", name);
+				expect(res.status).toBe(400);
+			}
+		});
+
 		test("writes an audit log entry with old and new name", async () => {
 			await seedCustomKey();
 
@@ -1065,6 +1809,29 @@ describe("provider keys route", () => {
 				});
 				expect(res.status).toBe(403);
 				expect((await res.json()).message).toContain("enterprise plan");
+			},
+		);
+
+		test.each(["free", "pro"] as const)(
+			"rejects a base URL on a built-in provider on the %s plan",
+			async (plan) => {
+				await setPlan(plan);
+				const res = await app.request("/keys/provider", {
+					method: "POST",
+					headers: { "Content-Type": "application/json", Cookie: token },
+					body: JSON.stringify({
+						provider: "xai",
+						token: "new-xai-token",
+						baseUrl: "https://example-2.com",
+						organizationId: "test-org-id",
+					}),
+				});
+				expect(res.status).toBe(403);
+				expect((await res.json()).message).toContain("enterprise plan");
+				const stored = await db.query.providerKey.findFirst({
+					where: { provider: { eq: "xai" } },
+				});
+				expect(stored).toBeUndefined();
 			},
 		);
 

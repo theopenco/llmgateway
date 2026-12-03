@@ -8,7 +8,12 @@ import {
 } from "@/stripe.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
+import {
+	DEV_PLAN_INCLUDED_RESET_PASSES,
+	DEV_PLAN_RESET_PASS_PRICES,
+} from "@llmgateway/shared";
 
 import type Stripe from "stripe";
 
@@ -25,6 +30,10 @@ const stripeMock = vi.hoisted(() => ({
 	},
 	paymentIntents: {
 		create: vi.fn(),
+		retrieve: vi.fn(),
+		list: vi.fn(),
+	},
+	paymentMethods: {
 		retrieve: vi.fn(),
 	},
 	refunds: {
@@ -51,11 +60,20 @@ process.env.STRIPE_SECRET_KEY ??= "sk_test_mock";
 const ORG_ID = "test-reset-pass-org";
 const SUBSCRIPTION_ID = "sub_reset_pass";
 const originalMultiplier = process.env.DEV_PLAN_CREDITS_MULTIPLIER;
+const PRO_PASS_CENTS = DEV_PLAN_RESET_PASS_PRICES.pro * 100;
+const PURCHASE_ID = "reset-pass-attempt-original";
+const attemptMetadata = {
+	organizationId: ORG_ID,
+	kind: "dev_plan_reset_pass",
+	devPlan: "pro",
+	purchaseId: PURCHASE_ID,
+};
 
-// With multiplier 3 the pro weekly premium limit is 79 * 3 * 0.15 = $35.55, so
+// With multiplier 3 the pro weekly premium limit is 79 * 3 * 0.12 = $28.44, so
 // a partially-used week (e.g. $5) is always strictly below the limit.
 const WEEK_AGO_MS = 8 * 24 * 60 * 60 * 1000;
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 interface OrgOverrides {
 	devPlan?: "none" | "lite" | "pro" | "max";
@@ -114,15 +132,22 @@ function redeemRequest(
 	});
 }
 
-function purchaseRequest(token?: string) {
+function purchaseRequest(
+	token?: string,
+	purchaseId: string = crypto.randomUUID(),
+) {
 	return app.request("/dev-plans/reset-pass/purchase", {
 		method: "POST",
 		headers: {
 			...(token ? { Cookie: token } : {}),
 			"Content-Type": "application/json",
 		},
-		body: JSON.stringify({}),
+		body: JSON.stringify({ purchaseId }),
 	});
+}
+
+function attemptKey(purchaseId: string) {
+	return `dev-plan-reset-pass:attempt:${ORG_ID}:${purchaseId}`;
 }
 
 function paymentIntentFixture(
@@ -132,17 +157,13 @@ function paymentIntentFixture(
 		metadata: Record<string, string>;
 	}> = {},
 ): Stripe.PaymentIntent {
-	const amount = overrides.amount ?? 2900;
+	const amount = overrides.amount ?? PRO_PASS_CENTS;
 	return {
 		id: overrides.id ?? "pi_reset_fixture",
 		status: "succeeded",
 		amount,
 		amount_received: amount,
-		metadata: overrides.metadata ?? {
-			organizationId: ORG_ID,
-			kind: "dev_plan_reset_pass",
-			devPlan: "pro",
-		},
+		metadata: overrides.metadata ?? attemptMetadata,
 	} as unknown as Stripe.PaymentIntent;
 }
 
@@ -247,8 +268,9 @@ describe("reset pass redeem", () => {
 		const res = await redeemRequest(token, { confirmHighCycleUsage: true });
 		expect(res.status).toBe(200);
 		const org = await getOrg();
-		expect(org.devPlanIncludedResetPassesUsed).toBe(1);
-		expect(org.devPlanResetPassesPro).toBe(2);
+		// Pro includes no passes, so the redeem burns a purchased one.
+		expect(org.devPlanIncludedResetPassesUsed).toBe(0);
+		expect(org.devPlanResetPassesPro).toBe(1);
 	});
 
 	it("rejects a confirmed redeem when the monthly cycle is exhausted", async () => {
@@ -286,8 +308,8 @@ describe("reset pass redeem", () => {
 		await insertOrg({
 			devPlanPremiumCreditsUsed: "5",
 			devPlanPremiumWeekStart: new Date(),
-			// Pro's single included pass is already consumed this cycle.
-			devPlanIncludedResetPassesUsed: 1,
+			// Pro includes no passes and none were purchased.
+			devPlanIncludedResetPassesUsed: 0,
 			devPlanResetPassesPro: 0,
 		});
 
@@ -314,12 +336,14 @@ describe("reset pass redeem", () => {
 	});
 
 	it("consumes the included pass first and restores the allowance", async () => {
+		// Max is the tier that ships with included passes.
 		const weekStart = new Date(Date.now() - TWO_DAYS_MS);
 		await insertOrg({
+			devPlan: "max",
 			devPlanPremiumCreditsUsed: "17.42",
 			devPlanPremiumWeekStart: weekStart,
 			devPlanIncludedResetPassesUsed: 0,
-			devPlanResetPassesPro: 2,
+			devPlanResetPassesMax: 2,
 		});
 
 		const res = await redeemRequest(token);
@@ -329,7 +353,8 @@ describe("reset pass redeem", () => {
 			success: true,
 			source: "included",
 			devPlanResetPasses: 2,
-			devPlanIncludedResetPassesRemaining: 0,
+			devPlanIncludedResetPassesRemaining:
+				DEV_PLAN_INCLUDED_RESET_PASSES.max - 1,
 		});
 
 		const org = await getOrg();
@@ -337,7 +362,7 @@ describe("reset pass redeem", () => {
 		expect(org.devPlanPremiumWeekStart).toBeNull();
 		expect(org.devPlanIncludedResetPassesUsed).toBe(1);
 		// Purchased inventory is untouched while an included pass is available.
-		expect(org.devPlanResetPassesPro).toBe(2);
+		expect(org.devPlanResetPassesMax).toBe(2);
 	});
 
 	it("falls back to purchased passes once included ones are used", async () => {
@@ -397,8 +422,8 @@ describe("reset pass redeem", () => {
 
 		const org = await getOrg();
 		expect(org.devPlanPremiumCreditsUsed).toBe("0");
-		expect(org.devPlanIncludedResetPassesUsed).toBe(1);
-		expect(org.devPlanResetPassesPro).toBe(3);
+		expect(org.devPlanIncludedResetPassesUsed).toBe(0);
+		expect(org.devPlanResetPassesPro).toBe(2);
 	});
 });
 
@@ -411,11 +436,16 @@ describe("reset pass purchase", () => {
 		token = await createTestUser();
 
 		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass",
 			default_payment_method: "pm_from_subscription",
 		});
 		stripeMock.customers.retrieve.mockResolvedValue({
 			deleted: false,
 			invoice_settings: { default_payment_method: "pm_from_customer" },
+		});
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass",
+			card: { country: "US" },
 		});
 		stripeMock.paymentIntents.create.mockImplementation(
 			async (params: { amount: number; metadata: Record<string, string> }) => ({
@@ -426,6 +456,14 @@ describe("reset pass purchase", () => {
 				metadata: params.metadata,
 			}),
 		);
+		stripeMock.paymentIntents.list.mockResolvedValue({ data: [] });
+		const attemptKeys = [
+			...(await redisClient.keys(attemptKey("*"))),
+			...(await redisClient.keys("devpass_charge_mode:*")),
+		];
+		if (attemptKeys.length) {
+			await redisClient.del(...attemptKeys);
+		}
 	});
 
 	afterEach(async () => {
@@ -483,6 +521,164 @@ describe("reset pass purchase", () => {
 		expect((await getOrg()).devPlanResetPassesPro).toBe(1);
 	});
 
+	it("charges an India-issued card on-session, then grants the pass once it is authenticated", async () => {
+		await insertOrg();
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass",
+			card: { country: "IN" },
+		});
+		stripeMock.paymentIntents.create.mockImplementation(
+			async (params: {
+				amount: number;
+				off_session?: boolean;
+				metadata: Record<string, string>;
+			}) => {
+				if (params.off_session) {
+					throw Object.assign(
+						new Error(
+							"You must provide a mandate for off-session card payments made with cards issued in India.",
+						),
+						{ type: "StripeInvalidRequestError", statusCode: 400 },
+					);
+				}
+				return {
+					id: "pi_reset_on_session",
+					status: "requires_action",
+					client_secret: "pi_reset_on_session_secret",
+					amount: params.amount,
+					amount_received: 0,
+					metadata: params.metadata,
+				};
+			},
+		);
+
+		const purchaseId = "attempt-india-1";
+		const first = await purchaseRequest(token, purchaseId);
+		expect(first.status).toBe(200);
+		expect(await first.json()).toEqual({
+			success: false,
+			status: "requires_action",
+			clientSecret: "pi_reset_on_session_secret",
+			amount: DEV_PLAN_RESET_PASS_PRICES.pro,
+		});
+		const [params, options] = stripeMock.paymentIntents.create.mock.calls[0];
+		expect(params.off_session).toBeUndefined();
+		expect(params.payment_method_types).toEqual(["card"]);
+		expect(options.idempotencyKey).toBe(
+			`dev-plan-reset-pass:${ORG_ID}:${purchaseId}:on-session`,
+		);
+		expect((await getOrg()).devPlanResetPassesPro).toBe(0);
+
+		// The member passed the bank's challenge; the dashboard repeats the
+		// purchase with the same id and collects the pass.
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [
+				{
+					id: "pi_reset_on_session",
+					status: "succeeded",
+					amount: PRO_PASS_CENTS,
+					amount_received: PRO_PASS_CENTS,
+					customer: "cus_reset_pass",
+					metadata: params.metadata,
+				},
+			],
+		});
+		const second = await purchaseRequest(token, purchaseId);
+		expect(second.status).toBe(200);
+		expect(await second.json()).toMatchObject({
+			success: true,
+			status: "succeeded",
+			devPlanResetPasses: 1,
+		});
+		expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1);
+	});
+
+	it("charges on-session when the attempt only left an off-session probe", async () => {
+		await insertOrg();
+		const purchaseId = "attempt-probe-only";
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [
+				{
+					id: "pi_probe",
+					status: "requires_payment_method",
+					amount: PRO_PASS_CENTS,
+					amount_received: 0,
+					customer: "cus_reset_pass",
+					last_payment_error: { code: "authentication_required" },
+					metadata: {
+						kind: "dev_plan_reset_pass",
+						organizationId: ORG_ID,
+						devPlan: "pro",
+						purchaseId,
+						chargeMode: "devpass_off_session",
+					},
+				},
+			],
+		});
+
+		const res = await purchaseRequest(token, purchaseId);
+		// The probe is no outcome: the purchase is charged, not refused as 402.
+		expect(res.status).toBe(200);
+		expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports the on-session intent of an attempt that also left a failed off-session one", async () => {
+		await insertOrg();
+		const purchaseId = "attempt-two-intents";
+		const metadata = {
+			kind: "dev_plan_reset_pass",
+			organizationId: ORG_ID,
+			devPlan: "pro",
+			purchaseId,
+		};
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [
+				{
+					id: "pi_off_session_failed",
+					status: "requires_payment_method",
+					amount: PRO_PASS_CENTS,
+					amount_received: 0,
+					customer: "cus_reset_pass",
+					metadata,
+				},
+				{
+					id: "pi_on_session_paid",
+					status: "succeeded",
+					amount: PRO_PASS_CENTS,
+					amount_received: PRO_PASS_CENTS,
+					customer: "cus_reset_pass",
+					metadata,
+				},
+			],
+		});
+
+		const res = await purchaseRequest(token, purchaseId);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			status: "succeeded",
+			devPlanResetPasses: 1,
+		});
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+	});
+
+	it("charges a subscription card under the subscription's duplicate customer", async () => {
+		await insertOrg();
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			default_payment_method: "pm_from_subscription",
+		});
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			card: { country: "US" },
+		});
+
+		const res = await purchaseRequest(token);
+		expect(res.status).toBe(200);
+		const params = stripeMock.paymentIntents.create.mock.calls[0][0];
+		expect(params.customer).toBe("cus_reset_pass_duplicate");
+		expect(params.payment_method).toBe("pm_from_subscription");
+	});
+
 	it("rejects purchase when no payment method is on file", async () => {
 		await insertOrg();
 		stripeMock.subscriptions.retrieve.mockResolvedValue({
@@ -517,7 +713,7 @@ describe("reset pass purchase", () => {
 		stripeMock.paymentIntents.create.mockResolvedValue({
 			id: "pi_requires_action",
 			status: "requires_action",
-			amount: 2900,
+			amount: PRO_PASS_CENTS,
 			amount_received: 0,
 			metadata: {},
 		});
@@ -535,15 +731,16 @@ describe("reset pass purchase", () => {
 		const body = await res.json();
 		expect(body).toEqual({
 			success: true,
+			status: "succeeded",
 			devPlanResetPasses: 1,
-			amount: 29,
+			amount: DEV_PLAN_RESET_PASS_PRICES.pro,
 		});
 
 		// The server derives the price from the org's tier; nothing in the
 		// request body can influence the charge.
 		expect(stripeMock.paymentIntents.create).toHaveBeenCalledWith(
 			expect.objectContaining({
-				amount: 2900,
+				amount: PRO_PASS_CENTS,
 				currency: "usd",
 				customer: "cus_reset_pass",
 				payment_method: "pm_from_subscription",
@@ -554,6 +751,11 @@ describe("reset pass purchase", () => {
 					kind: "dev_plan_reset_pass",
 					devPlan: "pro",
 				}),
+			}),
+			expect.objectContaining({
+				idempotencyKey: expect.stringMatching(
+					new RegExp(`^dev-plan-reset-pass:${ORG_ID}:`),
+				),
 			}),
 		);
 
@@ -567,8 +769,352 @@ describe("reset pass purchase", () => {
 		});
 		expect(txs).toHaveLength(1);
 		expect(txs[0].type).toBe("dev_plan_reset_pass");
-		expect(parseFloat(txs[0].amount ?? "0")).toBe(29);
+		expect(parseFloat(txs[0].amount ?? "0")).toBe(
+			DEV_PLAN_RESET_PASS_PRICES.pro,
+		);
 		expect(txs[0].stripePaymentIntentId).toBe("pi_reset_live");
+	});
+
+	it("forwards the purchaseId to Stripe as an org-scoped idempotency key", async () => {
+		await insertOrg();
+
+		const purchaseId = "reset-pass-attempt-1";
+		const first = await purchaseRequest(token, purchaseId);
+		expect(first.status).toBe(200);
+		const second = await purchaseRequest(token, purchaseId);
+		expect(second.status).toBe(200);
+
+		expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(2);
+		for (const call of stripeMock.paymentIntents.create.mock.calls) {
+			expect(call[1]).toEqual({
+				idempotencyKey: `dev-plan-reset-pass:${ORG_ID}:${purchaseId}`,
+			});
+		}
+
+		// Stripe collapses both requests into the same PaymentIntent, so the
+		// pass is granted once.
+		const org = await getOrg();
+		expect(org.devPlanResetPassesPro).toBe(1);
+		const txs = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txs).toHaveLength(1);
+	});
+
+	it("rejects a purchase without a purchaseId", async () => {
+		await insertOrg();
+
+		const res = await app.request("/dev-plans/reset-pass/purchase", {
+			method: "POST",
+			headers: { Cookie: token, "Content-Type": "application/json" },
+			body: JSON.stringify({}),
+		});
+		expect(res.status).toBe(400);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+	});
+
+	it("rejects a bodyless purchase instead of charging with a fallback key", async () => {
+		await insertOrg();
+
+		const res = await app.request("/dev-plans/reset-pass/purchase", {
+			method: "POST",
+			headers: { Cookie: token },
+		});
+		expect(res.status).toBe(400);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+	});
+
+	it("stamps the purchaseId on the PaymentIntent metadata", async () => {
+		await insertOrg();
+
+		const res = await purchaseRequest(token, "reset-pass-attempt-meta");
+		expect(res.status).toBe(200);
+		expect(stripeMock.paymentIntents.create).toHaveBeenCalledWith(
+			expect.objectContaining({
+				metadata: expect.objectContaining({
+					purchaseId: "reset-pass-attempt-meta",
+				}),
+			}),
+			expect.anything(),
+		);
+	});
+
+	it("reports the original charge on retry instead of charging again after a plan change", async () => {
+		// The first attempt charged on Pro, then its response was lost and
+		// the org moved to Lite. The retry must not charge the Lite price.
+		await insertOrg({ devPlan: "lite" });
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [
+				paymentIntentFixture({
+					id: "pi_other_attempt",
+					metadata: { ...attemptMetadata, purchaseId: "other-attempt" },
+				}),
+				paymentIntentFixture({ id: "pi_original" }),
+			],
+		});
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			success: true,
+			amount: DEV_PLAN_RESET_PASS_PRICES.pro,
+		});
+		expect(stripeMock.paymentIntents.list).toHaveBeenCalledWith(
+			expect.objectContaining({ customer: "cus_reset_pass" }),
+		);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+
+		const org = await getOrg();
+		expect(org.devPlanResetPassesPro).toBe(1);
+		expect(org.devPlanResetPassesLite).toBe(0);
+		const txs = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txs).toHaveLength(1);
+		expect(txs[0].stripePaymentIntentId).toBe("pi_original");
+	});
+
+	it("replays a declined original attempt as 402 without charging", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [
+				{
+					...paymentIntentFixture({ id: "pi_declined" }),
+					status: "requires_payment_method",
+					amount_received: 0,
+				},
+			],
+		});
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(402);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+		expect((await getOrg()).devPlanResetPassesPro).toBe(0);
+	});
+
+	it("keeps the attempt pending while the original charge is processing", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [
+				{
+					...paymentIntentFixture({ id: "pi_processing" }),
+					status: "processing",
+				},
+			],
+		});
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(409);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+		expect((await getOrg()).devPlanResetPassesPro).toBe(0);
+	});
+
+	it("resolves an idempotency parameter mismatch to the original charge", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.list
+			.mockResolvedValueOnce({ data: [] })
+			.mockResolvedValueOnce({
+				data: [paymentIntentFixture({ id: "pi_original" })],
+			});
+		stripeMock.paymentIntents.create.mockRejectedValueOnce(
+			Object.assign(new Error("Keys for idempotent requests"), {
+				type: "StripeIdempotencyError",
+				code: "idempotency_error",
+				statusCode: 400,
+			}),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		const org = await getOrg();
+		expect(org.devPlanResetPassesPro).toBe(1);
+		const txs = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txs).toHaveLength(1);
+		expect(txs[0].stripePaymentIntentId).toBe("pi_original");
+	});
+
+	it("keeps the outcome unconfirmed when a mismatched key left no PaymentIntent", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.create.mockRejectedValueOnce(
+			Object.assign(new Error("Keys for idempotent requests"), {
+				type: "StripeIdempotencyError",
+				code: "idempotency_error",
+				statusCode: 400,
+			}),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("couldn't confirm");
+		expect((await getOrg()).devPlanResetPassesPro).toBe(0);
+	});
+
+	it("finds the original attempt beyond the first page of intents", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.list
+			.mockResolvedValueOnce({
+				data: [
+					paymentIntentFixture({
+						id: "pi_newer",
+						metadata: { ...attemptMetadata, purchaseId: "other-attempt" },
+					}),
+				],
+				has_more: true,
+			})
+			.mockResolvedValueOnce({
+				data: [paymentIntentFixture({ id: "pi_original_page_2" })],
+				has_more: false,
+			});
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		expect(stripeMock.paymentIntents.list).toHaveBeenLastCalledWith(
+			expect.objectContaining({ starting_after: "pi_newer" }),
+		);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+	});
+
+	it("recovers a charge behind a cached Stripe 500", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.list
+			.mockResolvedValueOnce({ data: [] })
+			.mockResolvedValueOnce({
+				data: [paymentIntentFixture({ id: "pi_behind_500" })],
+			});
+		stripeMock.paymentIntents.create.mockRejectedValueOnce(
+			Object.assign(new Error("An unknown error occurred"), {
+				type: "StripeAPIError",
+				statusCode: 500,
+			}),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		expect((await getOrg()).devPlanResetPassesPro).toBe(1);
+	});
+
+	it("keeps the attempt unconfirmed after a cached Stripe 500 with no intent", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.create.mockRejectedValue(
+			Object.assign(new Error("An unknown error occurred"), {
+				type: "StripeAPIError",
+				statusCode: 500,
+			}),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("couldn't confirm");
+		expect((await getOrg()).devPlanResetPassesPro).toBe(0);
+	});
+
+	it("finds a retried charge under the subscription's duplicate customer", async () => {
+		await insertOrg();
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			default_payment_method: "pm_from_subscription",
+		});
+		stripeMock.paymentIntents.list.mockImplementation(
+			async ({ customer }: { customer: string }) => ({
+				data:
+					customer === "cus_reset_pass_duplicate"
+						? [paymentIntentFixture({ id: "pi_on_duplicate" })]
+						: [],
+			}),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		expect(stripeMock.paymentIntents.list).toHaveBeenCalledWith(
+			expect.objectContaining({ customer: "cus_reset_pass_duplicate" }),
+		);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+		const txs = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txs).toHaveLength(1);
+		expect(txs[0].stripePaymentIntentId).toBe("pi_on_duplicate");
+	});
+
+	it("recovers a cached Stripe 500 under the duplicate customer", async () => {
+		await insertOrg();
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			default_payment_method: "pm_from_subscription",
+		});
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_reset_pass_duplicate",
+			card: { country: "US" },
+		});
+		stripeMock.paymentIntents.create.mockRejectedValueOnce(
+			Object.assign(new Error("An unknown error occurred"), {
+				type: "StripeAPIError",
+				statusCode: 500,
+			}),
+		);
+		// Stripe created the intent behind the 500; it is listed only once the
+		// charge was attempted.
+		stripeMock.paymentIntents.list.mockImplementation(
+			async ({ customer }: { customer: string }) => ({
+				data:
+					customer === "cus_reset_pass_duplicate" &&
+					stripeMock.paymentIntents.create.mock.calls.length > 0
+						? [paymentIntentFixture({ id: "pi_duplicate_behind_500" })]
+						: [],
+			}),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		expect(stripeMock.paymentIntents.create.mock.calls[0][0].customer).toBe(
+			"cus_reset_pass_duplicate",
+		);
+		expect((await getOrg()).devPlanResetPassesPro).toBe(1);
+	});
+
+	it("refuses to retry an attempt older than Stripe's key window", async () => {
+		await insertOrg();
+		await redisClient.set(
+			attemptKey(PURCHASE_ID),
+			String(Date.now() - ONE_DAY_MS),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("more than a day old");
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+		expect((await getOrg()).devPlanResetPassesPro).toBe(0);
+	});
+
+	it("still reports the charge of an attempt older than the key window", async () => {
+		await insertOrg();
+		await redisClient.set(
+			attemptKey(PURCHASE_ID),
+			String(Date.now() - ONE_DAY_MS),
+		);
+		stripeMock.paymentIntents.list.mockResolvedValue({
+			data: [paymentIntentFixture({ id: "pi_old_attempt" })],
+		});
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(200);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+		expect((await getOrg()).devPlanResetPassesPro).toBe(1);
+	});
+
+	it("keeps the outcome unknown when Stripe is unreachable", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.create.mockRejectedValueOnce(
+			Object.assign(new Error("Connection reset"), {
+				type: "StripeConnectionError",
+			}),
+		);
+
+		const res = await purchaseRequest(token, PURCHASE_ID);
+		expect(res.status).toBe(500);
+		expect(stripeMock.paymentIntents.list).toHaveBeenCalledTimes(1);
 	});
 
 	it("falls back to the customer's default payment method", async () => {
@@ -581,6 +1127,7 @@ describe("reset pass purchase", () => {
 		expect(res.status).toBe(200);
 		expect(stripeMock.paymentIntents.create).toHaveBeenCalledWith(
 			expect.objectContaining({ payment_method: "pm_from_customer" }),
+			expect.objectContaining({ idempotencyKey: expect.any(String) }),
 		);
 	});
 
@@ -712,7 +1259,13 @@ describe("reset pass lifecycle and status", () => {
 		await insertOrg({ devPlanResetPassesPro: 2 });
 		await insertPassPurchaseTransaction("pi_refund_full");
 		stripeMock.refunds.list.mockResolvedValue({
-			data: [{ id: "re_full", amount: 2900, reason: "requested_by_customer" }],
+			data: [
+				{
+					id: "re_full",
+					amount: PRO_PASS_CENTS,
+					reason: "requested_by_customer",
+				},
+			],
 		});
 		stripeMock.paymentIntents.retrieve.mockResolvedValue({
 			id: "pi_refund_full",
@@ -741,7 +1294,7 @@ describe("reset pass lifecycle and status", () => {
 		await insertOrg({ devPlanResetPassesPro: 0 });
 		await insertPassPurchaseTransaction("pi_refund_redeemed");
 		stripeMock.refunds.list.mockResolvedValue({
-			data: [{ id: "re_redeemed", amount: 2900, reason: null }],
+			data: [{ id: "re_redeemed", amount: PRO_PASS_CENTS, reason: null }],
 		});
 		stripeMock.paymentIntents.retrieve.mockResolvedValue({
 			id: "pi_refund_redeemed",
@@ -824,9 +1377,11 @@ describe("reset pass lifecycle and status", () => {
 
 		// Only the pro inventory counts while the org is on pro.
 		expect(body.devPlanResetPasses).toBe(3);
-		expect(body.devPlanIncludedResetPasses).toBe(1);
+		expect(body.devPlanIncludedResetPasses).toBe(
+			DEV_PLAN_INCLUDED_RESET_PASSES.pro,
+		);
 		expect(body.devPlanIncludedResetPassesRemaining).toBe(0);
-		expect(body.devPlanResetPassPrice).toBe(29);
+		expect(body.devPlanResetPassPrice).toBe(DEV_PLAN_RESET_PASS_PRICES.pro);
 		expect(body.devPlanPremiumCreditsUsed).toBe("12.30");
 		expect(body.devPlanPremiumWeekResetsAt).not.toBeNull();
 	});

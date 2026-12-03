@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 
-import { afterAll, beforeEach, describe, expect, test } from "vitest";
+import { Decimal } from "decimal.js";
+import {
+	afterAll,
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	test,
+} from "vitest";
 
 import {
 	cdb,
@@ -15,6 +23,12 @@ import {
 	apiKey,
 	user,
 } from "@llmgateway/db";
+import {
+	getDevPlanDailyLimit,
+	getDevPlanPremiumWeeklyLimit,
+	LOUNGE_SOURCE,
+} from "@llmgateway/shared";
+import { BATCH_SOURCE } from "@llmgateway/shared/batch";
 
 import { batchProcessLogs } from "./worker.js";
 
@@ -192,6 +206,160 @@ describe("Log Processing", () => {
 			expect(Number(updatedOrg!.credits)).toBe(initialCredits - 0.01);
 		});
 
+		describe("referral earnings", () => {
+			const referrerId = () => `${testOrg.id}-referrer`;
+
+			const seedReferral = async (opts: {
+				paidTopUp?: string;
+				referredCredits?: string;
+				referrerStatus?: "active" | "deleted";
+			}) => {
+				await db.insert(organization).values({
+					id: referrerId(),
+					name: "Referrer",
+					billingEmail: `referrer-${testOrg.id}@example.com`,
+					credits: "0",
+					status: opts.referrerStatus ?? "active",
+				});
+				await db.insert(tables.referral).values({
+					referrerOrganizationId: referrerId(),
+					referredOrganizationId: testOrg.id,
+				});
+				if (opts.paidTopUp) {
+					await db.insert(tables.transaction).values({
+						organizationId: testOrg.id,
+						type: "credit_topup",
+						amount: opts.paidTopUp,
+						creditAmount: opts.paidTopUp,
+						currency: "USD",
+						status: "completed",
+					});
+				}
+				if (opts.referredCredits) {
+					await db
+						.update(organization)
+						.set({ credits: opts.referredCredits })
+						.where(eq(organization.id, testOrg.id));
+				}
+			};
+
+			const insertCostLog = async (cost: number) => {
+				await db.insert(log).values({
+					requestId: `referral-${randomUUID()}`,
+					organizationId: testOrg.id,
+					projectId: testProject.id,
+					apiKeyId: testApiKey.id,
+					cost,
+					cached: false,
+					usedMode: "credits",
+					duration: 1000,
+					requestedModel: "openai/gpt-4o-mini",
+					requestedProvider: "openai",
+					usedModel: "gpt-4o-mini",
+					usedProvider: "openai",
+					responseSize: 100,
+					mode: "credits",
+				});
+			};
+
+			const referrerEarnings = async () => {
+				const referrer = await db.query.organization.findFirst({
+					where: { id: { eq: referrerId() } },
+				});
+				return {
+					credits: Number(referrer!.credits),
+					earnings: Number(referrer!.referralEarnings),
+				};
+			};
+
+			afterEach(async () => {
+				await db.delete(organization).where(eq(organization.id, referrerId()));
+				await db
+					.delete(tables.transaction)
+					.where(eq(tables.transaction.organizationId, testOrg.id));
+			});
+
+			test("pays 1% on usage a paying referred org covered", async () => {
+				await seedReferral({ paidTopUp: "100" });
+				await insertCostLog(1);
+
+				await batchProcessLogs();
+
+				expect(await referrerEarnings()).toEqual({
+					credits: 0.01,
+					earnings: 0.01,
+				});
+			});
+
+			test("pays nothing when the referred org never paid", async () => {
+				await seedReferral({});
+				await insertCostLog(1);
+
+				await batchProcessLogs();
+
+				expect(await referrerEarnings()).toEqual({ credits: 0, earnings: 0 });
+			});
+
+			test("pays nothing on the part of a charge that drives the balance negative", async () => {
+				await seedReferral({ paidTopUp: "100", referredCredits: "0.5" });
+				await insertCostLog(1);
+
+				await batchProcessLogs();
+
+				expect((await referrerEarnings()).earnings).toBeCloseTo(0.005);
+			});
+
+			test("pays nothing to a blocked referrer", async () => {
+				await seedReferral({ paidTopUp: "100", referrerStatus: "deleted" });
+				await insertCostLog(1);
+
+				await batchProcessLogs();
+
+				expect(await referrerEarnings()).toEqual({ credits: 0, earnings: 0 });
+			});
+		});
+
+		test("bills a Batch API log exactly like the same live request", async () => {
+			const credits = async () =>
+				new Decimal(
+					(await db.query.organization.findFirst({
+						where: { id: { eq: testOrg.id } },
+					}))!.credits,
+				);
+			const insert = async (requestId: string, source?: string) =>
+				await db.insert(log).values({
+					requestId,
+					organizationId: testOrg.id,
+					projectId: testProject.id,
+					apiKeyId: testApiKey.id,
+					cost: 0.0123,
+					inputCost: 0.0023,
+					outputCost: 0.01,
+					cached: false,
+					usedMode: "credits",
+					duration: 2000,
+					requestedModel: "gpt-4o-mini",
+					requestedProvider: "openai",
+					usedModel: "gpt-4o-mini",
+					usedProvider: "openai",
+					responseSize: 150,
+					mode: "credits",
+					...(source && { source }),
+				});
+
+			const start = await credits();
+			await insert("live-request");
+			await batchProcessLogs();
+			const afterLive = await credits();
+			await insert("batch_req_parity", BATCH_SOURCE);
+			await batchProcessLogs();
+			const afterBatch = await credits();
+
+			const liveCharge = start.minus(afterLive);
+			expect(liveCharge.gt(0)).toBe(true);
+			expect(afterLive.minus(afterBatch).equals(liveCharge)).toBe(true);
+		});
+
 		test("evicts the debited org's tagged cache entry after settling", async () => {
 			// Same tagged read the gateway's findOrganizationCachedById uses.
 			const readCached = async () =>
@@ -279,6 +447,60 @@ describe("Log Processing", () => {
 			expect(updatedOrg!.devPlanPremiumWeekStart).toBeInstanceOf(Date);
 		});
 
+		test("should not accrue premium weekly usage for a model a global discount prices as standard", async () => {
+			await db
+				.update(organization)
+				.set({
+					devPlan: "pro",
+					devPlanCreditsLimit: "237",
+					devPlanCreditsUsed: "0",
+					devPlanPremiumCreditsUsed: "0",
+					devPlanPremiumWeekStart: null,
+				})
+				.where(eq(organization.id, testOrg.id));
+			const discountId = `log-processing-discount-${randomUUID()}`;
+			// Through cdb so its mutation hook drops cached discount lookups.
+			await cdb.insert(tables.discount).values({
+				id: discountId,
+				organizationId: null,
+				provider: null,
+				model: "claude-fable-5",
+				discountPercent: "0.9",
+			});
+
+			try {
+				await db.insert(log).values({
+					requestId: "test-request-premium-discounted",
+					organizationId: testOrg.id,
+					projectId: testProject.id,
+					apiKeyId: testApiKey.id,
+					cost: 0.5,
+					cached: false,
+					usedMode: "credits",
+					duration: 2000,
+					requestedModel: "anthropic/claude-fable-5",
+					requestedProvider: "anthropic",
+					usedModel: "anthropic/claude-fable-5",
+					usedProvider: "anthropic",
+					responseSize: 150,
+					mode: "credits",
+				});
+
+				await batchProcessLogs();
+
+				const updatedOrg = await db.query.organization.findFirst({
+					where: { id: { eq: testOrg.id } },
+				});
+
+				expect(Number(updatedOrg!.devPlanCreditsUsed)).toBe(0.5);
+				expect(Number(updatedOrg!.devPlanPremiumCreditsUsed)).toBe(0);
+			} finally {
+				await cdb
+					.delete(tables.discount)
+					.where(eq(tables.discount.id, discountId));
+			}
+		});
+
 		test("should bill overflow to organization credits once the dev plan pool is exhausted", async () => {
 			// PAYG overflow: with the monthly pool fully used, the cost cannot
 			// draw from the plan pool, so the worker drains the org's regular
@@ -325,19 +547,19 @@ describe("Log Processing", () => {
 		});
 
 		test("should route premium spend past the weekly allowance to regular credits when PAYG is enabled", async () => {
-			// The pro weekly premium allowance is 15% of the monthly pool
-			// (237 * 0.15 = 35.55). With the counter already at the cap, an
-			// over-cap premium request admitted via PAYG overflow must bill the
-			// org's balance — draining the monthly pool here would make the
-			// weekly cap meaningless.
+			// With the premium counter already at the weekly cap, an over-cap
+			// premium request admitted via PAYG overflow must bill the org's
+			// balance — draining the monthly pool here would make the weekly
+			// cap meaningless.
+			const weeklyLimit = getDevPlanPremiumWeeklyLimit("pro");
 			await db
 				.update(organization)
 				.set({
 					kind: "devpass",
 					devPlan: "pro",
-					devPlanCreditsLimit: "237",
+					devPlanCreditsLimit: "158",
 					devPlanCreditsUsed: "50",
-					devPlanPremiumCreditsUsed: "35.55",
+					devPlanPremiumCreditsUsed: weeklyLimit.toString(),
 					devPlanPremiumWeekStart: new Date(),
 					devPlanPaygEnabled: true,
 				})
@@ -369,22 +591,26 @@ describe("Log Processing", () => {
 
 			// Plan pool and premium counter untouched; the balance paid.
 			expect(Number(updatedOrg!.devPlanCreditsUsed)).toBe(50);
-			expect(Number(updatedOrg!.devPlanPremiumCreditsUsed)).toBe(35.55);
+			expect(Number(updatedOrg!.devPlanPremiumCreditsUsed)).toBeCloseTo(
+				weeklyLimit,
+				6,
+			);
 			expect(Number(updatedOrg!.credits)).toBe(initialCredits - 0.5);
 		});
 
 		test("should split premium spend across the weekly allowance boundary when PAYG is enabled", async () => {
-			// 0.30 of weekly premium allowance left (35.55 - 35.25): a 0.50
-			// premium charge takes 0.30 from the plan pool and overflows the
-			// remaining 0.20 to the balance.
+			// 0.30 of weekly premium allowance left: a 0.50 premium charge takes
+			// 0.30 from the plan pool and overflows the remaining 0.20 to the
+			// balance.
+			const weeklyLimit = getDevPlanPremiumWeeklyLimit("pro");
 			await db
 				.update(organization)
 				.set({
 					kind: "devpass",
 					devPlan: "pro",
-					devPlanCreditsLimit: "237",
+					devPlanCreditsLimit: "158",
 					devPlanCreditsUsed: "50",
-					devPlanPremiumCreditsUsed: "35.25",
+					devPlanPremiumCreditsUsed: (weeklyLimit - 0.3).toFixed(2),
 					devPlanPremiumWeekStart: new Date(),
 					devPlanPaygEnabled: true,
 				})
@@ -416,7 +642,7 @@ describe("Log Processing", () => {
 
 			expect(Number(updatedOrg!.devPlanCreditsUsed)).toBeCloseTo(50.3, 6);
 			expect(Number(updatedOrg!.devPlanPremiumCreditsUsed)).toBeCloseTo(
-				35.55,
+				weeklyLimit,
 				6,
 			);
 			expect(Number(updatedOrg!.credits)).toBeCloseTo(initialCredits - 0.2, 6);
@@ -427,14 +653,15 @@ describe("Log Processing", () => {
 			// requests, but requests already in flight when the cap was crossed
 			// can land here. The balance is unspendable without the opt-in, so
 			// the spend stays on the plan pool exactly as before.
+			const weeklyLimit = getDevPlanPremiumWeeklyLimit("pro");
 			await db
 				.update(organization)
 				.set({
 					kind: "devpass",
 					devPlan: "pro",
-					devPlanCreditsLimit: "237",
+					devPlanCreditsLimit: "158",
 					devPlanCreditsUsed: "50",
-					devPlanPremiumCreditsUsed: "35.55",
+					devPlanPremiumCreditsUsed: weeklyLimit.toString(),
 					devPlanPremiumWeekStart: new Date(),
 					devPlanPaygEnabled: false,
 				})
@@ -466,7 +693,292 @@ describe("Log Processing", () => {
 
 			expect(Number(updatedOrg!.devPlanCreditsUsed)).toBeCloseTo(50.5, 6);
 			expect(Number(updatedOrg!.devPlanPremiumCreditsUsed)).toBeCloseTo(
-				36.05,
+				weeklyLimit + 0.5,
+				6,
+			);
+			expect(Number(updatedOrg!.credits)).toBe(initialCredits);
+		});
+
+		test("should accrue daily pacing usage on every dev plan pool debit", async () => {
+			await db
+				.update(organization)
+				.set({
+					kind: "devpass",
+					devPlan: "pro",
+					devPlanCreditsLimit: "158",
+					devPlanCreditsUsed: "0",
+					devPlanDailyCreditsUsed: "0",
+					devPlanDayStart: null,
+				})
+				.where(eq(organization.id, testOrg.id));
+
+			await db.insert(log).values({
+				requestId: "test-request-daily-accrue",
+				organizationId: testOrg.id,
+				projectId: testProject.id,
+				apiKeyId: testApiKey.id,
+				cost: 0.5,
+				cached: false,
+				usedMode: "credits",
+				duration: 2000,
+				requestedModel: "openai/gpt-4o-mini",
+				requestedProvider: "openai",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 150,
+				mode: "credits",
+			});
+
+			await batchProcessLogs();
+
+			const updatedOrg = await db.query.organization.findFirst({
+				where: { id: { eq: testOrg.id } },
+			});
+
+			expect(Number(updatedOrg!.devPlanCreditsUsed)).toBe(0.5);
+			expect(Number(updatedOrg!.devPlanDailyCreditsUsed)).toBe(0.5);
+			expect(updatedOrg!.devPlanDayStart).toBeInstanceOf(Date);
+		});
+
+		test("should restart the daily pacing window once it has expired", async () => {
+			const staleOffsetMs = 25 * 60 * 60 * 1000;
+			const staleStart = new Date(Date.now() - staleOffsetMs);
+			await db
+				.update(organization)
+				.set({
+					kind: "devpass",
+					devPlan: "pro",
+					devPlanCreditsLimit: "158",
+					devPlanCreditsUsed: "10",
+					devPlanDailyCreditsUsed: "4",
+					devPlanDayStart: staleStart,
+				})
+				.where(eq(organization.id, testOrg.id));
+
+			await db.insert(log).values({
+				requestId: "test-request-daily-rollover",
+				organizationId: testOrg.id,
+				projectId: testProject.id,
+				apiKeyId: testApiKey.id,
+				cost: 0.25,
+				cached: false,
+				usedMode: "credits",
+				duration: 2000,
+				requestedModel: "openai/gpt-4o-mini",
+				requestedProvider: "openai",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 150,
+				mode: "credits",
+			});
+
+			await batchProcessLogs();
+
+			const updatedOrg = await db.query.organization.findFirst({
+				where: { id: { eq: testOrg.id } },
+			});
+
+			expect(Number(updatedOrg!.devPlanCreditsUsed)).toBe(10.25);
+			expect(Number(updatedOrg!.devPlanDailyCreditsUsed)).toBe(0.25);
+			expect(updatedOrg!.devPlanDayStart!.getTime()).toBeGreaterThan(
+				staleStart.getTime(),
+			);
+		});
+
+		test("should route spend past the daily pacing allowance to regular credits when PAYG is enabled", async () => {
+			const dailyLimit = getDevPlanDailyLimit("pro");
+			await db
+				.update(organization)
+				.set({
+					kind: "devpass",
+					devPlan: "pro",
+					devPlanCreditsLimit: "158",
+					devPlanCreditsUsed: "50",
+					devPlanDailyCreditsUsed: dailyLimit.toString(),
+					devPlanDayStart: new Date(),
+					devPlanPaygEnabled: true,
+				})
+				.where(eq(organization.id, testOrg.id));
+			const initialCredits = Number(testOrg.credits);
+
+			await db.insert(log).values({
+				requestId: "test-request-daily-overflow",
+				organizationId: testOrg.id,
+				projectId: testProject.id,
+				apiKeyId: testApiKey.id,
+				cost: 0.5,
+				cached: false,
+				usedMode: "credits",
+				duration: 2000,
+				requestedModel: "openai/gpt-4o-mini",
+				requestedProvider: "openai",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 150,
+				mode: "credits",
+			});
+
+			await batchProcessLogs();
+
+			const updatedOrg = await db.query.organization.findFirst({
+				where: { id: { eq: testOrg.id } },
+			});
+
+			// Plan pool and daily counter untouched; the balance paid.
+			expect(Number(updatedOrg!.devPlanCreditsUsed)).toBe(50);
+			expect(Number(updatedOrg!.devPlanDailyCreditsUsed)).toBeCloseTo(
+				dailyLimit,
+				6,
+			);
+			expect(Number(updatedOrg!.credits)).toBe(initialCredits - 0.5);
+		});
+
+		test("should split spend across the daily pacing boundary when PAYG is enabled", async () => {
+			// 0.20 of today's allowance left: a 0.50 charge takes 0.20 from the
+			// plan pool and overflows the remaining 0.30 to the balance.
+			const dailyLimit = getDevPlanDailyLimit("pro");
+			await db
+				.update(organization)
+				.set({
+					kind: "devpass",
+					devPlan: "pro",
+					devPlanCreditsLimit: "158",
+					devPlanCreditsUsed: "50",
+					devPlanDailyCreditsUsed: (dailyLimit - 0.2).toFixed(2),
+					devPlanDayStart: new Date(),
+					devPlanPaygEnabled: true,
+				})
+				.where(eq(organization.id, testOrg.id));
+			const initialCredits = Number(testOrg.credits);
+
+			await db.insert(log).values({
+				requestId: "test-request-daily-split",
+				organizationId: testOrg.id,
+				projectId: testProject.id,
+				apiKeyId: testApiKey.id,
+				cost: 0.5,
+				cached: false,
+				usedMode: "credits",
+				duration: 2000,
+				requestedModel: "openai/gpt-4o-mini",
+				requestedProvider: "openai",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 150,
+				mode: "credits",
+			});
+
+			await batchProcessLogs();
+
+			const updatedOrg = await db.query.organization.findFirst({
+				where: { id: { eq: testOrg.id } },
+			});
+
+			expect(Number(updatedOrg!.devPlanCreditsUsed)).toBeCloseTo(50.2, 6);
+			expect(Number(updatedOrg!.devPlanDailyCreditsUsed)).toBeCloseTo(
+				dailyLimit,
+				6,
+			);
+			expect(Number(updatedOrg!.credits)).toBeCloseTo(initialCredits - 0.3, 6);
+		});
+
+		test("should apply the daily pacing allowance when the dev plan backs an exhausted chat pool", async () => {
+			// Lounge traffic prefers the chat pool. With 0.20 of chat credits
+			// left and today's dev allowance spent, a 0.50 charge drains the
+			// chat pool first and the rest overflows to the balance instead of
+			// pushing the dev pool past its daily allowance.
+			const dailyLimit = getDevPlanDailyLimit("pro");
+			await db
+				.update(organization)
+				.set({
+					chatPlan: "plus",
+					chatPlanCreditsLimit: "19",
+					chatPlanCreditsUsed: "18.8",
+					devPlan: "pro",
+					devPlanCreditsLimit: "158",
+					devPlanCreditsUsed: "50",
+					devPlanDailyCreditsUsed: dailyLimit.toString(),
+					devPlanDayStart: new Date(),
+					devPlanPaygEnabled: true,
+				})
+				.where(eq(organization.id, testOrg.id));
+			const initialCredits = Number(testOrg.credits);
+
+			await db.insert(log).values({
+				requestId: "test-request-daily-chat-fallback",
+				organizationId: testOrg.id,
+				projectId: testProject.id,
+				apiKeyId: testApiKey.id,
+				cost: 0.5,
+				cached: false,
+				usedMode: "credits",
+				duration: 2000,
+				requestedModel: "openai/gpt-4o-mini",
+				requestedProvider: "openai",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 150,
+				mode: "credits",
+				source: LOUNGE_SOURCE,
+			});
+
+			await batchProcessLogs();
+
+			const updatedOrg = await db.query.organization.findFirst({
+				where: { id: { eq: testOrg.id } },
+			});
+
+			expect(Number(updatedOrg!.chatPlanCreditsUsed)).toBeCloseTo(19, 6);
+			expect(Number(updatedOrg!.devPlanCreditsUsed)).toBe(50);
+			expect(Number(updatedOrg!.devPlanDailyCreditsUsed)).toBeCloseTo(
+				dailyLimit,
+				6,
+			);
+			expect(Number(updatedOrg!.credits)).toBeCloseTo(initialCredits - 0.3, 6);
+		});
+
+		test("should keep spend past the daily pacing allowance on the plan pool when PAYG is disabled", async () => {
+			const dailyLimit = getDevPlanDailyLimit("pro");
+			await db
+				.update(organization)
+				.set({
+					kind: "devpass",
+					devPlan: "pro",
+					devPlanCreditsLimit: "158",
+					devPlanCreditsUsed: "50",
+					devPlanDailyCreditsUsed: dailyLimit.toString(),
+					devPlanDayStart: new Date(),
+					devPlanPaygEnabled: false,
+				})
+				.where(eq(organization.id, testOrg.id));
+			const initialCredits = Number(testOrg.credits);
+
+			await db.insert(log).values({
+				requestId: "test-request-daily-payg-off",
+				organizationId: testOrg.id,
+				projectId: testProject.id,
+				apiKeyId: testApiKey.id,
+				cost: 0.5,
+				cached: false,
+				usedMode: "credits",
+				duration: 2000,
+				requestedModel: "openai/gpt-4o-mini",
+				requestedProvider: "openai",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 150,
+				mode: "credits",
+			});
+
+			await batchProcessLogs();
+
+			const updatedOrg = await db.query.organization.findFirst({
+				where: { id: { eq: testOrg.id } },
+			});
+
+			expect(Number(updatedOrg!.devPlanCreditsUsed)).toBeCloseTo(50.5, 6);
+			expect(Number(updatedOrg!.devPlanDailyCreditsUsed)).toBeCloseTo(
+				dailyLimit + 0.5,
 				6,
 			);
 			expect(Number(updatedOrg!.credits)).toBe(initialCredits);
@@ -548,6 +1060,60 @@ describe("Log Processing", () => {
 			});
 
 			expect(Number(updatedOrg!.credits)).toBe(initialCredits);
+		});
+
+		test("deducts a gateway-run web search for api-keys mode logs, not a native one", async () => {
+			const initialCredits = Number(testOrg.credits);
+			const base = {
+				organizationId: testOrg.id,
+				projectId: testProject.id,
+				apiKeyId: testApiKey.id,
+				cached: false,
+				usedMode: "api-keys" as const,
+				duration: 2000,
+				responseSize: 150,
+				mode: "api-keys" as const,
+			};
+
+			await db.insert(log).values([
+				{
+					...base,
+					requestId: "test-request-api-keys-gateway-search",
+					cost: 0.006,
+					webSearchCost: 0.005,
+					webSearchEngine: "perplexity",
+					webSearchType: "gateway",
+					webSearchCount: 1,
+					requestedModel: "deepinfra/deepseek-v4.1-flash",
+					requestedProvider: "deepinfra",
+					usedModel: "deepseek-v4.1-flash",
+					usedProvider: "deepinfra",
+				},
+				{
+					...base,
+					requestId: "test-request-api-keys-native-search",
+					cost: 0.02,
+					webSearchCost: 0.01,
+					webSearchEngine: "openai",
+					webSearchType: "native",
+					webSearchCount: 1,
+					requestedModel: "openai/gpt-4o-mini",
+					requestedProvider: "openai",
+					usedModel: "gpt-4o-mini",
+					usedProvider: "openai",
+				},
+			]);
+
+			await batchProcessLogs();
+
+			const updatedOrg = await db.query.organization.findFirst({
+				where: { id: { eq: testOrg.id } },
+			});
+
+			expect(Number(updatedOrg!.credits)).toBeCloseTo(
+				initialCredits - 0.005,
+				9,
+			);
 		});
 
 		test("should deduct storage cost on top of inference cost for credits mode logs", async () => {
@@ -1028,7 +1594,7 @@ describe("Log Processing", () => {
 		const insertByokKey = async (overrides?: {
 			usageLimit?: string | null;
 			usage?: string;
-			status?: "active" | "inactive";
+			status?: "active" | "inactive" | "pending_deletion";
 		}) => {
 			const tokenId = randomUUID();
 			const [key] = await db
@@ -1098,6 +1664,24 @@ describe("Log Processing", () => {
 			});
 			expect(Number(updated!.usage)).toBeCloseTo(0.06, 8);
 			expect(updated!.status).toBe("inactive");
+		});
+
+		test("tears down a key pending deletion that crosses its spend limit", async () => {
+			const key = await insertByokKey({
+				usageLimit: "0.05",
+				usage: "0.04",
+				status: "pending_deletion",
+			});
+
+			await insertProviderLog({ providerKeyId: key.id, cost: 0.02 });
+
+			await batchProcessLogs();
+
+			const updated = await db.query.providerKey.findFirst({
+				where: { id: { eq: key.id } },
+			});
+			// Inactive would bring it back into key lists; deleted ends it.
+			expect(updated!.status).toBe("deleted");
 		});
 
 		test("leaves a key active while under its spend limit", async () => {

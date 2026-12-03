@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
 import { describeImageGenerationError } from "@/lib/image-gen";
+import { readJsonBody } from "@/lib/read-json-body";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
@@ -37,6 +38,7 @@ interface ImageRequestBody {
 		image_size?: "0.5K" | "1K" | "2K" | "4K" | string;
 		image_quality?: "auto" | "low" | "medium" | "high" | string;
 		moderation?: "auto" | "low";
+		output_format?: "svg";
 		n?: number;
 	};
 	input_images?: { url: string; mediaType: string }[];
@@ -44,6 +46,7 @@ interface ImageRequestBody {
 }
 
 export async function POST(req: Request) {
+	const bodyPromise = readJsonBody<ImageRequestBody>(req);
 	const user = await getUser();
 
 	if (!user) {
@@ -52,7 +55,17 @@ export async function POST(req: Request) {
 		});
 	}
 
-	const body = await req.json();
+	const bodyResult = await bodyPromise;
+	if (
+		!bodyResult.ok ||
+		!bodyResult.body ||
+		typeof bodyResult.body !== "object"
+	) {
+		return new Response(JSON.stringify({ error: "Invalid JSON body" }), {
+			status: 400,
+		});
+	}
+	const body = bodyResult.body;
 	const {
 		prompt,
 		model,
@@ -75,7 +88,8 @@ export async function POST(req: Request) {
 
 	const cookieStore = await cookies();
 	const cookieApiKey = getPlaygroundKeyForRequest(cookieStore);
-	const finalApiKey = apiKey ?? headerApiKey ?? cookieApiKey;
+	const bodyApiKey = typeof apiKey === "string" ? apiKey.trim() : "";
+	const finalApiKey = bodyApiKey || headerApiKey || cookieApiKey;
 	if (!finalApiKey) {
 		return new Response(JSON.stringify({ error: "Missing API key" }), {
 			status: 400,
@@ -110,8 +124,11 @@ export async function POST(req: Request) {
 			quality: image_config.image_quality,
 		}),
 		...(image_config?.moderation && { moderation: image_config.moderation }),
+		...(image_config?.output_format === "svg" && { output_format: "svg" }),
 		...(service_tier === "flex" && { service_tier }),
 	};
+	// The AI SDK sniffs raster signatures only, so label SVG documents here.
+	const svgOutput = image_config?.output_format === "svg";
 
 	let generation: ReturnType<typeof generateImage>;
 	try {
@@ -168,7 +185,9 @@ export async function POST(req: Request) {
 					const result = await generation;
 					const images = result.images.map((image) => ({
 						base64: image.base64,
-						mediaType: image.mediaType || "image/png",
+						mediaType: svgOutput
+							? "image/svg+xml"
+							: image.mediaType || "image/png",
 					}));
 					controller.enqueue(encoder.encode(JSON.stringify({ images }) + "\n"));
 				} catch (error: unknown) {

@@ -50,10 +50,13 @@ export {
 } from "./statement-descriptor.js";
 
 export {
+	DEV_PLAN_DAILY_PERCENT,
+	DEV_PLAN_DAY_LENGTH_MS,
 	DEV_PLAN_INCLUDED_RESET_PASSES,
 	DEV_PLAN_PREMIUM_WEEK_LENGTH_MS,
 	DEV_PLAN_PREMIUM_WEEKLY_PERCENT,
 	DEV_PLAN_PRICES,
+	DEV_PLAN_RENEWAL_ROLLOVER_PERCENT,
 	DEV_PLAN_RESET_PASS_PRICES,
 	DEV_PLAN_RESET_PASS_PURCHASE_MAX_CYCLE_USAGE,
 	DEV_PLAN_RESET_PASS_REDEEM_MAX_CYCLE_USAGE,
@@ -61,10 +64,15 @@ export {
 	type DevPlanTier,
 	getDevPlanCreditsLimit,
 	getDevPlanCycleUsageFraction,
+	getDevPlanDailyLimit,
 	getDevPlanPremiumWeeklyLimit,
+	getDevPlanRenewalCredits,
+	getDevPlanRenewalRolloverCap,
 	getDevPlanUpgradeCredits,
 	getIncludedResetPassesRemaining,
+	getRemainingDailyAllowance,
 	getRemainingPremiumWeeklyAllowance,
+	isDailyWindowExpired,
 	isPremiumWeekExpired,
 } from "./dev-plans.js";
 
@@ -76,6 +84,7 @@ export {
 	REFUND_REASONS,
 	RESET_PASS_SELF_REFUND_WINDOW_DAYS,
 	SELF_REFUND_USAGE_PERCENT,
+	getSelfRefundUsagePercent,
 	SELF_REFUND_WINDOW_DAYS,
 	isRefundFeedbackComplete,
 	refundCommentsRequired,
@@ -94,22 +103,28 @@ export {
 	getChatPlanCreditsLimit,
 	getChatPlanCreditsMultiplier,
 	getChatPlanCreditsMultipliers,
+	getChatPlanMinimumTier,
 	isChatPlanModelAllowed,
 } from "./chat-plans.js";
 
 export {
+	discountLookupFromMappings,
 	getModelCategory,
 	HIGH_COST_INPUT_PRICE,
 	HIGH_COST_OUTPUT_PRICE,
 	isPremiumModel,
 	isPremiumUsedModel,
 	type ModelCategory,
+	type PremiumDiscountLookup,
+	usedModelBaseId,
 } from "./model-categories.js";
 
 export {
+	getAppVersion,
 	HealthChecker,
 	type HealthCheckResult,
 	type HealthCheckOptions,
+	type ReadinessGateOptions,
 	type HealthCheckDependencies,
 	type HealthResponse,
 } from "./health-check.js";
@@ -145,9 +160,12 @@ export {
 	formatDateTime,
 	formatDayKey,
 	formatZoneName,
+	isDayKey,
 	isDayString,
 	isNaiveDateTimeString,
 	shiftDayKey,
+	startOfWeekDayKey,
+	thisWeekDayKeyRange,
 } from "./lib/format-date.js";
 
 export {
@@ -197,8 +215,10 @@ export {
 } from "./provider-model-ids.js";
 
 export {
+	FAL_IMAGE_SIZES,
 	getModelImageConfig,
 	GPT_IMAGE_SIZES,
+	isFalImageModel,
 	type AspectRatio,
 } from "./image-generation-config.js";
 
@@ -230,12 +250,8 @@ export {
 	LOUNGE_SOURCE,
 } from "./lounge-source.js";
 
-export {
-	getActiveProviderPromo,
-	MARKETING_STATS,
-	RUNWARE_PROMO,
-	SCX_PROMO,
-} from "./marketing.js";
+export { ENTERPRISE_BOOKING_URL, MARKETING_STATS } from "./marketing.js";
+export { FIRST_USAGE_YEAR } from "./usage-years.js";
 
 export {
 	type DiscordEmbed,
@@ -255,6 +271,16 @@ export {
 	parseModelErrorRateAlertsSettings,
 } from "./model-error-rate-alerts.js";
 
+export { DAILY_VERIFICATION_CATALOGUE_SETTING_ID } from "./daily-model-verification.js";
+
+export {
+	FAILING_CREDENTIAL_ERROR_RATE,
+	FAILING_CREDENTIAL_MIN_REQUESTS,
+	FAILING_CREDENTIAL_WINDOW_HOURS,
+	failingCredentialWindowStart,
+	getFailingCredentialRate,
+} from "./failing-credentials.js";
+
 export {
 	deriveStabilityMetrics,
 	type StabilityCounts,
@@ -270,14 +296,19 @@ export {
 } from "./onboarding.js";
 
 export {
+	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CONTENT_FILTER_SETTING_ID,
 	contentFilterSettingsSchema,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
+	getContentFilterCategoryGroup,
+	getContentFilterRuleGroup,
+	INTERNAL_CLASSIFIER_MODEL,
 	isContentFilterErrorText,
 	parseContentFilterSettings,
+	type ContentFilterBlockGroup,
 	type ContentFilterClassifier,
 	type ContentFilterInternalScope,
 	type ContentFilterSettings,
@@ -303,14 +334,22 @@ export {
 
 export {
 	CUSTOM_PROVIDER_NAME_MESSAGE,
+	CLOUDFLARE_ACCOUNT_ID_MESSAGE,
+	CLOUDFLARE_ACCOUNT_ID_REGEX,
 	CUSTOM_PROVIDER_NAME_REGEX,
+	isProviderBaseUrlOverrideAllowed,
+	isProviderHostnameLabel,
 	PROVIDER_BASE_URL_ENDPOINT_PATH_MESSAGE,
+	PROVIDER_BASE_URL_OVERRIDE_DISABLED_MESSAGE,
 	providerBaseUrlHasEndpointPath,
+	PROVIDER_HOSTNAME_LABEL_MESSAGE,
+	PROVIDER_HOSTNAME_LABEL_REGEX,
 	RESERVED_CUSTOM_PROVIDER_NAME_MESSAGE,
 	RESERVED_CUSTOM_PROVIDER_NAMES,
 } from "./custom-providers.js";
 
 export {
+	mostRestrictiveApiKeyLimits,
 	validateApiKeyLimitsWithinMemberBudget,
 	SSO_TEAM_DEFAULT_DEVELOPER_BUDGET,
 	type ApiKeyLimitConstraints,
@@ -322,6 +361,7 @@ export {
 export {
 	estimateChatMessageTokens,
 	estimateTokensFromText,
+	estimateTokensFromTextLength,
 	type TokenEstimateFallback,
 } from "./token-estimate.js";
 
@@ -338,6 +378,8 @@ export {
 	getDefaultCachePricing,
 	getDefaultRoutingConfig,
 	historyMatchesDefaults,
+	interpolateRoutingDefaults,
+	MAX_THROUGHPUT_SCORE,
 	type ProviderPriorityOverrides,
 	resolveRoutingConfig,
 	type ResolvedRoutingConfig,
@@ -479,6 +521,16 @@ export {
 	UNKNOWN_MONTH_KEY,
 	withinOneEdit,
 } from "./model-search.js";
+
+export {
+	cancellationCommentsRequired,
+	DEV_PLAN_CANCELLATION_COMMENTS_MAX_LENGTH,
+	DEV_PLAN_CANCELLATION_HEADING,
+	DEV_PLAN_CANCELLATION_REASON_OPTIONS,
+	DEV_PLAN_CANCELLATION_REASONS,
+	type DevPlanCancellationReason,
+	type DevPlanCancellationReasonOption,
+} from "./cancellation.js";
 
 export {
 	isSystemBannerSeverity,

@@ -1,11 +1,11 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import { TopUpCreditsDialog } from "@/components/credits/top-up-credits-dialog";
 import { AuthDialog } from "@/components/playground/auth-dialog";
 import { VideoControls } from "@/components/playground/video-controls";
 import { VideoGallery } from "@/components/playground/video-gallery";
@@ -43,9 +43,11 @@ import {
 	getSupportedVideoSizesForSelection,
 	getVideoOrientation,
 	getVideoResolution,
+	getVideoReasoningRequestFields,
 	isPendingVideoModel,
 	POLL_TIMEOUT_ERROR_CODE,
 	pollVideoJob,
+	requiresVideoLipSyncInputs,
 	supportsVideoEndFrameInput,
 	supportsVideoFrameInput,
 	supportsVideoReferenceInput,
@@ -65,8 +67,20 @@ import type {
 	VideoGalleryItem,
 	VideoInputImage,
 	VideoJob,
+	VideoReasoningEffort,
 	VideoSize,
 } from "@/lib/video-gen";
+
+// Opened on demand only; lazy loading keeps the Stripe top-up dialog and
+// @stripe/react-stripe-js out of the page's initial bundle. It renders
+// nothing until opened, so there is no SSR output to lose.
+const TopUpCreditsDialog = dynamic(
+	() =>
+		import("@/components/credits/top-up-credits-dialog").then(
+			(m) => m.TopUpCreditsDialog,
+		),
+	{ ssr: false },
+);
 
 interface SavedVideoModelResult {
 	modelId: string;
@@ -149,7 +163,7 @@ export default function VideoPageClient({
 		() => mapModels(videoGenModels, providers),
 		[videoGenModels, providers],
 	);
-	const [availableModels] = useState<ComboboxModel[]>(mapped);
+	const availableModels = mapped;
 
 	const [selectedModels, setSelectedModels] = useState<string[]>(() => {
 		const modelParam = searchParams.get("model");
@@ -185,6 +199,8 @@ export default function VideoPageClient({
 	const [videoSize, setVideoSize] = useState<VideoSize>("1280x720");
 	const [videoDuration, setVideoDuration] = useState<VideoDuration>(8);
 	const [audioEnabled, setAudioEnabled] = useState(true);
+	const [reasoningEffort, setReasoningEffort] =
+		useState<VideoReasoningEffort>("high");
 	const [frameInputs, setFrameInputs] = useState<VideoFrameInputs>({
 		start: null,
 		end: null,
@@ -224,7 +240,9 @@ export default function VideoPageClient({
 			(item) => {
 				const inputPreviews: { src: string; label: string }[] = [];
 				const inputImageUrl = (index: number) =>
-					`${config.apiUrl}/playground/video-history/${item.id}/input-image/${index}`;
+					// `v` changes the URL whenever the response headers change, since
+					// these responses are cached as immutable.
+					`${config.apiUrl}/playground/video-history/${item.id}/input-image/${index}?v=2`;
 				if (item.hasStartFrame) {
 					inputPreviews.push({
 						src: inputImageUrl(inputPreviews.length),
@@ -388,6 +406,7 @@ export default function VideoPageClient({
 			ensuredProjectRef.current = null;
 			return;
 		}
+		const controller = new AbortController();
 		const ensureKey = async () => {
 			if (!selectedOrganization) {
 				return;
@@ -401,8 +420,9 @@ export default function VideoPageClient({
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({ projectId }),
+					signal: controller.signal,
 				});
-				if (response.ok && selectedProject.id === projectId) {
+				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;
 				}
 			} catch {
@@ -410,6 +430,7 @@ export default function VideoPageClient({
 			}
 		};
 		void ensureKey();
+		return () => controller.abort();
 	}, [isAuthenticated, selectedOrganization, selectedProject]);
 
 	// Cleanup abort controllers on unmount. Runs are canceled first so a save
@@ -536,10 +557,7 @@ export default function VideoPageClient({
 
 	// Sync URL → state for back/forward navigation
 	useEffect(() => {
-		if (videoIdFromUrl !== selectedItemId) {
-			setSelectedItemId(videoIdFromUrl);
-		}
-		// eslint-disable-next-line react-hooks/exhaustive-deps
+		setSelectedItemId(videoIdFromUrl);
 	}, [videoIdFromUrl]);
 
 	const lastRestoredIdRef = useRef<string | null>(null);
@@ -688,10 +706,12 @@ export default function VideoPageClient({
 				videoSize,
 				videoDuration,
 				inputImageCount,
+				referenceVideos.length,
 			),
 		[
 			comparisonMode,
 			inputImageCount,
+			referenceVideos.length,
 			selectedModels,
 			videoDuration,
 			videoGenModels,
@@ -766,11 +786,8 @@ export default function VideoPageClient({
 	}, [selectedModels]);
 
 	const getModelName = useCallback(
-		(modelId: string) => {
-			const model = availableModels.find((m) => m.id === modelId);
-			return model?.name ?? modelId;
-		},
-		[availableModels],
+		(modelId: string) => availableModelsById.get(modelId)?.name ?? modelId,
+		[availableModelsById],
 	);
 
 	const updateGalleryModel = useCallback(
@@ -832,6 +849,15 @@ export default function VideoPageClient({
 			}
 			if (frameInputs.end && !frameInputs.start) {
 				toast.error("A last frame needs a first frame. Please add one.");
+				return;
+			}
+			if (
+				selectedModels.some(requiresVideoLipSyncInputs) &&
+				(referenceImages.length !== 1 || referenceAudios.length !== 1)
+			) {
+				toast.error(
+					"Lip-sync models need exactly one reference image and one reference audio URL.",
+				);
 				return;
 			}
 
@@ -1029,6 +1055,7 @@ export default function VideoPageClient({
 							size: videoSize,
 							seconds: videoDuration,
 							audio: getAudioForModel(modelId),
+							...getVideoReasoningRequestFields(modelId, reasoningEffort),
 							...inputFields,
 						}),
 						signal,
@@ -1155,6 +1182,7 @@ export default function VideoPageClient({
 			fetchClient,
 			videoSize,
 			videoDuration,
+			reasoningEffort,
 			effectiveAudioEnabled,
 			getAudioForModel,
 			frameInputs,
@@ -1352,6 +1380,8 @@ export default function VideoPageClient({
 						setVideoDuration={handleDurationChange}
 						audioEnabled={effectiveAudioEnabled}
 						setAudioEnabled={setAudioEnabled}
+						reasoningEffort={reasoningEffort}
+						setReasoningEffort={setReasoningEffort}
 						audioToggleDisabled={isGenerating || audioToggleLocked}
 						audioToggleDisabledReason={audioToggleLockedReason}
 						canUseFrameInputs={canUseFrameInputs}

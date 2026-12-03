@@ -2,6 +2,7 @@
 id: "blog-what-is-an-ai-coding-plan"
 slug: "what-is-an-ai-coding-plan"
 date: "2026-08-15"
+updatedAt: "2026-11-10"
 title: "What Is an AI Coding Plan? Limits and Costs Explained"
 summary: "An AI coding plan is a flat monthly fee that covers model usage inside your coding agent. This explains what a coding plan actually includes, how monthly allowances and weekly premium caps work, and how to size one against your real usage."
 categories: ["Guides"]
@@ -13,7 +14,7 @@ faqs:
   - question: "Can I use my own coding agent, or am I locked into theirs?"
     answer: "That depends on the vendor, and it is worth checking. A plan built on an OpenAI- or Anthropic-compatible endpoint works across the approved coding and agent tools — Claude Code, Cline, OpenCode, Cursor — rather than only inside one vendor's editor, which stops being useful the day you switch editors. What a flat-rate plan does not cover is wiring the key into your own application or batch job: that is general API traffic, and it belongs on pay-as-you-go credits. Check the [DevPass terms](https://devpass.llmgateway.io/legal/terms) for the current approved-tool list."
   - question: "What happens to unused allowance at the end of the month?"
-    answer: "On most plans it expires at renewal rather than rolling over. The exception worth knowing about is a mid-cycle upgrade, where the unused remainder carries onto the new tier because you already paid for it."
+    answer: "On most plans it expires at renewal rather than rolling over, so check before you subscribe. DevPass carries unused allowance into the next cycle, up to half of the plan's monthly allowance, and a mid-cycle upgrade carries the whole unused remainder onto the new tier because you already paid for it."
 image:
   src: "/blog/what-is-an-ai-coding-plan.png"
   alt: "Glossy 3D circuit board with a central meter dial surrounded by coin and terminal icons, representing a metered flat-rate coding plan"
@@ -45,7 +46,7 @@ Three things, and you should be able to name all three before you buy:
 2. **A model list** — which models the allowance can be spent on, and whether new flagship releases are included or cost extra.
 3. **A rate** — whether usage is metered at the provider's list price or marked up before it draws down your allowance.
 
-On [DevPass](https://devpass.llmgateway.io), those are public numbers: Lite is $29/month and includes $87 of model usage, Pro is $79 for $237, and Max is $179 for $537. Usage is metered at provider list rates, so a dollar of allowance buys a dollar of tokens — there is no markup between the two.
+On [DevPass](https://devpass.llmgateway.io), those are public numbers: Lite is $29/month and includes $58 of model usage, Pro is $79 for $158, and Max is $179 for $358. Usage is metered at provider list rates, so a dollar of allowance buys a dollar of tokens — there is no markup between the two.
 
 <BlogCta variant="devpass" location="mid_article" />
 
@@ -60,13 +61,13 @@ So plans separate models into two categories:
 - **Standard models** — the open-weight and mid-tier options. These draw only on the monthly allowance, with no weekly limit.
 - **Premium models** — the frontier flagships. These draw on the monthly allowance _and_ a weekly ceiling, so a single heavy week cannot consume the month.
 
-The weekly ceiling is a fraction of your monthly allowance, and the fraction gets more generous as the tier goes up: 12% on Lite, 15% on Pro, 18% on Max. Higher tiers are not just a bigger pool — they let you spend a larger share of it on the expensive models in any given week.
+The weekly ceiling is a fraction of your monthly allowance, and the fraction gets more generous as the tier goes up: 10% on Lite, 12% on Pro, 15% on Max. Higher tiers are not just a bigger pool — they let you spend a larger share of it on the expensive models in any given week.
 
 ## What happens when you hit a limit
 
 This is the question worth asking before you subscribe, not after.
 
-- **Weekly premium cap reached** — standard models keep working with no interruption. For premium models you can wait for the window to roll, move up a tier, or redeem a [Reset Pass](https://devpass.llmgateway.io/pricing), which restores the weekly allowance immediately. Pro includes one pass a month and Max includes two; beyond those, extra passes are $9 on Lite, $29 on Pro, $79 on Max.
+- **Weekly premium cap reached** — standard models keep working with no interruption. For premium models you can wait for the window to roll, move up a tier, or redeem a [Reset Pass](https://devpass.llmgateway.io/pricing), which restores the weekly allowance immediately. Max includes two passes a month; beyond those, extra passes are $5 on Lite, $15 on Pro, $45 on Max.
 - **Monthly allowance spent** — the plan's ceiling by default. Requests stop there unless you opt into pay-as-you-go overflow, which lets work continue on your regular credits balance at pass-through token prices. Without the opt-in, the allowance is a hard stop even if the account holds credits.
 
 Note which of those is a real ceiling. A Reset Pass lifts the _weekly_ cap, but the unlocked spend still comes out of the monthly pool — the pool is always the cost ceiling, which is the point of a flat-rate plan.

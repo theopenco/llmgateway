@@ -5,6 +5,11 @@ date: 2026-04-23
 title: "LLM Gateway vs LiteLLM: An Honest Comparison"
 summary: "A straightforward comparison of LLM Gateway and LiteLLM — features, operational cost, and trade-offs — so you can pick the right one for your stack."
 categories: ["Guides"]
+faqs:
+  - question: "What is the difference between LLM Gateway and LiteLLM?"
+    answer: "Both give developers one API for many LLM providers. LiteLLM's proxy is a Python service you deploy, scale, and update yourself. LLM Gateway is available as a managed service, so there is no proxy to operate."
+  - question: "How does routing differ between LLM Gateway and LiteLLM?"
+    answer: "LiteLLM fallback is a static list you write in configuration and update as providers change. LLM Gateway's router scores providers and adapts its choice."
 image:
   src: "/blog/llm-gateway-vs-litellm.png"
   alt: "LLM Gateway vs LiteLLM: An Honest Comparison"
@@ -84,12 +89,12 @@ Nothing to wire up. Open the dashboard and it's there.
 
 LiteLLM's fallback is a static list: "if this fails, try that." You write it in config. You update it when providers change.
 
-LLM Gateway's router scores every available provider for a model using the last 5 minutes of real metrics:
+LLM Gateway's router scores every available provider for a model using real metrics from a rolling %routing.history.windowMinutes%-minute window that weights the last few minutes most:
 
-- **Uptime (50%)** — exponential penalty below 95%
-- **Throughput (20%)** — tokens per second
-- **Price (20%)** — weighted toward cheaper providers
-- **Latency (10%)** — time to first token on streaming
+- **Price (weight %routing.weights.price%)** — weighted toward cheaper providers
+- **Uptime (weight %routing.weights.uptime%)** — exponential penalty below %routing.thresholds.uptimePenalty%%
+- **Throughput (weight %routing.weights.throughput%)** — tokens per second
+- **Latency (weight %routing.weights.latency%)** — time to first token on streaming
 
 Epsilon-greedy exploration (1% of requests) probes underused providers so the scoring stays honest as conditions change. Every decision is logged with the scores and the winner, so nothing is a black box.
 
@@ -104,7 +109,7 @@ In LLM Gateway, caching is a project-level switch. TTL from 10 seconds to 1 year
 - **Guardrails (Enterprise plan)** — prompt injection, jailbreak, PII, and secrets detection with block/redact/warn rules
 - **Audit logs** — every org action tracked with who, what, when, which resource (90-day retention)
 - **Team management** — roles and permissions across organizations and projects
-- **Data retention controls** — full payload retention, metadata-only, or zero retention per project
+- **Data retention controls** — metadata-only by default, full payload retention on Enterprise, or zero data retention
 
 LiteLLM covers some of this through plugins or external services. LLM Gateway bundles it.
 
@@ -154,7 +159,7 @@ Using the LiteLLM library directly? Point it at LLM Gateway:
 import litellm
 
 response = litellm.completion(
-    model="gpt-4",
+    model="gpt-5.2",
     messages=[{"role": "user", "content": "Hello!"}],
     api_base="https://api.llmgateway.io/v1",
     api_key=os.environ["LLM_GATEWAY_API_KEY"],

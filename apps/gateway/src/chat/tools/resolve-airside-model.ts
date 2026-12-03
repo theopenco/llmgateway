@@ -6,6 +6,7 @@ import {
 } from "@/lib/cached-queries.js";
 
 import {
+	boundListedMaxOutput,
 	expandAllProviderRegions,
 	expandProviderRegions,
 	models,
@@ -17,6 +18,7 @@ import {
 	type ParseModelInputResult,
 } from "./parse-model-input.js";
 import {
+	deactivatedProviderPinError,
 	resolveModelInfo,
 	type ResolveModelInfoResult,
 } from "./resolve-model-info.js";
@@ -134,7 +136,16 @@ export async function resolveAirsideModel(
 	// through admin-approved filings, so the handover cannot reprice traffic
 	// on its own.
 
-	const owned = await findAirsidePairsByBareName(modelName);
+	let owned = await findAirsidePairsByBareName(modelName);
+	if (!owned.listings.length && !owned.unlisted.length) {
+		const canonical = (models as readonly ModelDefinition[]).find((model) =>
+			model.aliases?.includes(modelName),
+		);
+		if (canonical) {
+			modelName = canonical.id;
+			owned = await findAirsidePairsByBareName(modelName);
+		}
+	}
 	const listed = owned.listings.find(
 		(candidate) => candidate.mapping.providerId === providerCandidate,
 	);
@@ -228,6 +239,16 @@ function buildRoutingResolution(
 	};
 	const { modelInfo, allModelProviders, pricingMappings } =
 		mergeAirsideListingsIntoModel(base, listings, unlisted);
+	if (
+		requestedProvider &&
+		!modelInfo.providers.some((p) => p.providerId === requestedProvider)
+	) {
+		throw deactivatedProviderPinError(
+			requestedProvider,
+			modelInfo.id,
+			modelInfo.providers.length > 0,
+		);
+	}
 	return {
 		parseResult: {
 			requestedModel: listed.model.id as Model,
@@ -347,12 +368,18 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 			listed.mapping.apiFormat === "provider-native"
 				? undefined
 				: (listed.mapping.apiFormat ?? undefined),
+		decisions: listed.mapping.decisions || undefined,
 		inputPrice: listed.mapping.inputPrice ?? undefined,
 		outputPrice: listed.mapping.outputPrice ?? undefined,
 		cachedInputPrice: listed.mapping.cachedInputPrice ?? undefined,
 		requestPrice: listed.mapping.requestPrice ?? undefined,
 		contextSize: listed.mapping.contextSize ?? undefined,
-		maxOutput: listed.mapping.maxOutput ?? undefined,
+		// Self-reported, so bounded by the listing's own window and the model's
+		// catalogue cap before routing or /v1/models relies on it.
+		maxOutput: boundListedMaxOutput(listed.model.id, {
+			maxOutput: listed.mapping.maxOutput ?? undefined,
+			contextSize: listed.mapping.contextSize ?? undefined,
+		}),
 		streaming: listed.mapping.streaming,
 		vision: listed.mapping.vision ?? undefined,
 		audio: listed.mapping.audio ?? undefined,
@@ -365,6 +392,7 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 		reasoningEfforts: (listed.mapping.reasoningEfforts ??
 			undefined) as ProviderModelMapping["reasoningEfforts"],
 		webSearch: listed.mapping.webSearch,
+		webSearchFormat: listed.mapping.webSearchFormat ?? undefined,
 		quantization: listed.mapping.quantization ?? undefined,
 		// Catalogue-only fields the listing carries in its DB row; a static
 		// entry still in the catalogue covers rows not synced yet.
@@ -386,8 +414,11 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 		stability: listed.mapping.stability,
 		webSearchPrice:
 			listed.mapping.webSearchPrice ?? staticMapping?.webSearchPrice,
-		webSearchForcedOnly:
-			listed.mapping.webSearchForcedOnly ?? staticMapping?.webSearchForcedOnly,
+		// A declared format lets the model elect its own searches.
+		webSearchForcedOnly: listed.mapping.webSearchFormat
+			? undefined
+			: (listed.mapping.webSearchForcedOnly ??
+				staticMapping?.webSearchForcedOnly),
 		cacheWriteInputPrice:
 			listed.mapping.cacheWriteInputPrice ??
 			staticMapping?.cacheWriteInputPrice,

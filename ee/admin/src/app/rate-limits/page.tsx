@@ -1,13 +1,12 @@
 import { Gauge, Tag } from "lucide-react";
-import Link from "next/link";
 
 import {
 	DeleteRateLimitButton,
 	RateLimitForm,
 } from "@/components/rate-limit-form";
 import { AdminOnly } from "@/components/role-gate";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import {
 	Table,
 	TableBody,
@@ -29,26 +28,6 @@ function formatDate(dateString: string) {
 		month: "short",
 		day: "numeric",
 	});
-}
-
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<div className="mb-8">
-					<h1 className="text-3xl font-semibold tracking-tight">
-						Admin Dashboard
-					</h1>
-					<p className="mt-2 text-sm text-muted-foreground">
-						Sign in to access the admin dashboard
-					</p>
-				</div>
-				<Button asChild size="lg" className="w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
 }
 
 export default async function GlobalRateLimitsPage() {
@@ -76,7 +55,8 @@ export default async function GlobalRateLimitsPage() {
 								Global Rate Limits
 							</h1>
 							<p className="text-sm text-muted-foreground">
-								RPM and RPD caps that apply to all organizations
+								Request (RPM/RPD) and token (TPM/TPD) caps that apply to all
+								organizations
 							</p>
 						</div>
 					</div>
@@ -210,7 +190,9 @@ export default async function GlobalRateLimitsPage() {
 						across all orgs combined (e.g. 10 RPM total platform-wide)
 					</li>
 					<li>
-						Caps can be defined as requests per minute (RPM) or per day (RPD)
+						Caps can be defined as requests per minute (RPM) or per day (RPD),
+						or as prompt + completion tokens per minute (TPM) or per day (TPD).
+						Tokens are counted when a request completes
 					</li>
 					<li>
 						<strong>Soft</strong> limits let a session already pinned to the

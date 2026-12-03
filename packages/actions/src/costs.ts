@@ -54,6 +54,41 @@ function getServiceTierMultiplier(
 	return tier?.multiplier ?? 1;
 }
 
+export interface SvgAuthorUsage {
+	/** Model OpenAI reports as the SVG author (`svg_usage.model`). */
+	model: string | null;
+	inputTokens: number;
+	/** Includes `reasoningTokens`, which are reported as a detail. */
+	outputTokens: number;
+	reasoningTokens: number;
+}
+
+/** Resolve the reported SVG author; never substitute image rates for text tokens. */
+function resolveSvgAuthorPrices(
+	authorModel: string | null,
+): { modelId: string; inputPrice: Decimal; outputPrice: Decimal } | null {
+	const candidates = authorModel
+		? [authorModel, authorModel.replace(/-\d{4}-\d{2}-\d{2}$/, "")]
+		: [];
+	for (const id of candidates) {
+		const providers = models.find((m) => m.id === id)?.providers as
+			ProviderModelMapping[] | undefined;
+		const mapping = providers?.find((p) => p.providerId === "openai");
+		if (mapping?.inputPrice && mapping.outputPrice) {
+			return {
+				modelId: id,
+				inputPrice: new Decimal(mapping.inputPrice),
+				outputPrice: new Decimal(mapping.outputPrice),
+			};
+		}
+	}
+	logger.error(
+		"Unknown SVG author model, authoring cost omitted for reconciliation",
+		{ authorModel },
+	);
+	return null;
+}
+
 interface ChatMessage {
 	role: "user" | "system" | "assistant" | undefined;
 	content: string;
@@ -311,9 +346,15 @@ export async function calculateCosts(
 		rejectionWithoutUsage?: boolean;
 		/**
 		 * An already-resolved `getEffectiveDiscount` result for this
-		 * organization, provider and model, so the call does no I/O.
+		 * organization, provider and primary model; skips that lookup.
 		 */
 		effectiveDiscount?: EffectiveDiscount;
+		/**
+		 * Token usage of the model that authored an SVG image (OpenAI
+		 * `svg_usage`), reported separately from the image model's usage and
+		 * billed at the authoring model's rates on top of it.
+		 */
+		svgAuthorUsage?: SvgAuthorUsage | null;
 	},
 	contentFilterTriggered = false,
 ) {
@@ -340,32 +381,39 @@ export async function calculateCosts(
 			} as ModelDefinition)
 		: (models.find((m) => m.id === model) as ModelDefinition);
 
+	const nullCosts = (
+		resultPromptTokens: number | null,
+		resultCompletionTokens: number | null,
+		estimatedCost: boolean,
+	) => ({
+		inputCost: null,
+		outputCost: null,
+		cachedInputCost: null,
+		cacheWriteInputCost: null,
+		requestCost: null,
+		webSearchCost: null,
+		webSearchCount: 0,
+		contentFilterCost: null,
+		imageInputTokens: null,
+		imageOutputTokens: null,
+		imageInputCost: null,
+		imageOutputCost: null,
+		audioInputTokens: null,
+		audioInputCost: null,
+		totalCost: null,
+		dataStorageCost: null as number | null,
+		promptTokens: resultPromptTokens,
+		completionTokens: resultCompletionTokens,
+		cachedTokens,
+		cacheWriteTokens,
+		estimatedCost,
+		discount: undefined,
+		pricingTier: undefined,
+		pricingPeriod: undefined,
+	});
+
 	if (!modelInfo) {
-		return {
-			inputCost: null,
-			outputCost: null,
-			cachedInputCost: null,
-			cacheWriteInputCost: null,
-			requestCost: null,
-			webSearchCost: null,
-			contentFilterCost: null,
-			imageInputTokens: null,
-			imageOutputTokens: null,
-			imageInputCost: null,
-			imageOutputCost: null,
-			audioInputTokens: null,
-			audioInputCost: null,
-			totalCost: null,
-			dataStorageCost: null as number | null,
-			promptTokens,
-			completionTokens,
-			cachedTokens,
-			cacheWriteTokens,
-			estimatedCost: false,
-			discount: undefined,
-			pricingTier: undefined,
-			pricingPeriod: undefined,
-		};
+		return nullCosts(promptTokens, completionTokens, false);
 	}
 
 	// If token counts are not provided, try to calculate them from fullOutput
@@ -473,31 +521,11 @@ export async function calculateCosts(
 	}
 
 	if (!providerInfo) {
-		return {
-			inputCost: null,
-			outputCost: null,
-			cachedInputCost: null,
-			cacheWriteInputCost: null,
-			requestCost: null,
-			webSearchCost: null,
-			contentFilterCost: null,
-			imageInputTokens: null,
-			imageOutputTokens: null,
-			imageInputCost: null,
-			imageOutputCost: null,
-			audioInputTokens: null,
-			audioInputCost: null,
-			totalCost: null,
-			dataStorageCost: null as number | null,
-			promptTokens: calculatedPromptTokens,
-			completionTokens: calculatedCompletionTokens ?? 0,
-			cachedTokens,
-			cacheWriteTokens,
-			estimatedCost: isEstimated,
-			discount: undefined,
-			pricingTier: undefined,
-			pricingPeriod: undefined,
-		};
+		return nullCosts(
+			calculatedPromptTokens,
+			calculatedCompletionTokens ?? 0,
+			isEstimated,
+		);
 	}
 
 	// An estimated output count is a guess, so bound it by what the deployment
@@ -532,31 +560,11 @@ export async function calculateCosts(
 			outputImageCount > 0) ||
 		parseFloat(providerInfo.requestPrice ?? "0") > 0;
 	if (!calculatedPromptTokens && !billsWithoutTokenUsage) {
-		return {
-			inputCost: null,
-			outputCost: null,
-			cachedInputCost: null,
-			cacheWriteInputCost: null,
-			requestCost: null,
-			webSearchCost: null,
-			contentFilterCost: null,
-			imageInputTokens: null,
-			imageOutputTokens: null,
-			imageInputCost: null,
-			imageOutputCost: null,
-			audioInputTokens: null,
-			audioInputCost: null,
-			totalCost: null,
-			dataStorageCost: null as number | null,
-			promptTokens: calculatedPromptTokens,
-			completionTokens: calculatedCompletionTokens,
-			cachedTokens,
-			cacheWriteTokens,
-			estimatedCost: isEstimated,
-			discount: undefined,
-			pricingTier: undefined,
-			pricingPeriod: undefined,
-		};
+		return nullCosts(
+			calculatedPromptTokens,
+			calculatedCompletionTokens,
+			isEstimated,
+		);
 	}
 	calculatedPromptTokens = calculatedPromptTokens || 0;
 	// Set completion tokens to 0 if not available (but still calculate input costs)
@@ -642,14 +650,37 @@ export async function calculateCosts(
 		}
 		const own = (key: string) =>
 			Object.hasOwn(byResolution, key) ? byResolution[key] : undefined;
-		return own(size ?? "default") ?? own("default");
+		// Tier keys are uppercase ("2K"); requests may send "2k".
+		return (
+			own(size ?? "default") ??
+			(size ? own(size.toUpperCase()) : undefined) ??
+			own("default")
+		);
+	}
+
+	// Prices a `WIDTHxHEIGHT` size by the first pixel-area band that fits it.
+	function resolvePerImagePriceByPixels(
+		bands: Array<{ upToPixels: number; price: string }> | undefined,
+		size: string | undefined,
+	): string | undefined {
+		const match = size ? /^(\d+)x(\d+)$/.exec(size) : null;
+		if (!bands || !match) {
+			return undefined;
+		}
+		const pixels = Number(match[1]) * Number(match[2]);
+		return bands.find((band) => pixels <= band.upToPixels)?.price;
 	}
 
 	// Track image input tokens separately. For image-output models (e.g.
-	// gpt-image-2) we prefer the upstream-reported image_tokens count, since
-	// the provider tokenises the input image and bills against it directly.
-	// For Google image-generation models we fall back to inputImageCount *
-	// imageInputTokensByResolution[size] (or 560/image legacy default).
+	// gpt-image-2, Gemini image models) we prefer the upstream-reported
+	// image token count, which is already part of the reported prompt tokens.
+	// Without one (estimated prompt tokens), Google image-generation models
+	// fall back to inputImageCount * imageInputTokensByResolution[size] (or
+	// 560/image legacy default) on top of the text estimate.
+	const isGoogleProvider =
+		provider === "google-ai-studio" ||
+		provider === "google-vertex" ||
+		provider === "quartz";
 	const imageInputTokensPerImage = resolveByResolution(
 		providerInfo.imageInputTokensByResolution,
 		imageSize,
@@ -658,6 +689,7 @@ export async function calculateCosts(
 	const cachedImageInputPricePerToken = providerInfo.cachedImageInputPrice;
 	const isImageOutputModel = modelInfo.output?.includes("image") ?? false;
 	let imageInputTokens: number | null = null;
+	let imageInputTokensReported = false;
 	if (
 		imageInputPricePerToken &&
 		isImageOutputModel &&
@@ -665,6 +697,7 @@ export async function calculateCosts(
 		reportedImageInputTokens > 0
 	) {
 		imageInputTokens = reportedImageInputTokens;
+		imageInputTokensReported = true;
 	} else if (imageInputPricePerToken && inputImageCount > 0) {
 		const LEGACY_TOKENS_PER_INPUT_IMAGE = 560;
 		const tokensPerImage =
@@ -687,7 +720,8 @@ export async function calculateCosts(
 			separatelyPricedCacheWriteTokens,
 	);
 	// For providers whose upstream usage already folds image tokens into
-	// prompt_tokens (OpenAI/Azure/xAI on image-output models), the cached_tokens
+	// prompt_tokens (OpenAI/Azure/xAI on image-output models, Google when it
+	// reported the IMAGE modality split), the cached_tokens
 	// count covers a mix of text and image. OpenAI doesn't expose the split, so
 	// we apportion by the overall image:text ratio in prompt_tokens. The cached
 	// image portion is billed at cachedImageInputPrice; the rest at
@@ -695,7 +729,11 @@ export async function calculateCosts(
 	// legacy single-rate behavior.
 	const promptIncludesImageTokens =
 		isImageOutputModel &&
-		(provider === "openai" || provider === "azure" || provider === "xai");
+		(provider === "openai" ||
+			provider === "azure" ||
+			provider === "xai" ||
+			((provider === "minimax" || isGoogleProvider) &&
+				imageInputTokensReported));
 	let cachedImageTokens = 0;
 	if (
 		promptIncludesImageTokens &&
@@ -734,6 +772,13 @@ export async function calculateCosts(
 			.times(imageInputPricePerToken)
 			.times(tokenDiscountMultiplier);
 	}
+	if (providerInfo.perInputImagePrice && inputImageCount > 0) {
+		imageInputCost = (imageInputCost ?? new Decimal(0)).plus(
+			new Decimal(providerInfo.perInputImagePrice)
+				.times(inputImageCount)
+				.times(discountMultiplier),
+		);
+	}
 	// Audio input tokens are reported separately by Google and OpenAI but are
 	// included in the upstream prompt-token total, so we subtract them from the
 	// text-billable count and price them at inputAudioPrice (falling back to
@@ -756,12 +801,41 @@ export async function calculateCosts(
 			? uncachedPromptTokens - uncachedImageTokens
 			: uncachedPromptTokens) - billableAudioInputTokens,
 	);
-	// inputCost includes text, image, and audio input costs when applicable
+	const svgAuthorUsage = options?.svgAuthorUsage;
+	const svgAuthorPrices = svgAuthorUsage
+		? resolveSvgAuthorPrices(svgAuthorUsage.model)
+		: null;
+	const svgAuthorDiscount = svgAuthorPrices
+		? await getEffectiveDiscount(
+				organizationId,
+				"openai",
+				svgAuthorPrices.modelId,
+			)
+		: null;
+	const svgAuthorMultiplier = new Decimal(1).minus(
+		svgAuthorDiscount?.discount ?? "0",
+	);
+	const svgAuthorInputCost =
+		svgAuthorUsage && svgAuthorPrices
+			? new Decimal(svgAuthorUsage.inputTokens)
+					.times(svgAuthorPrices.inputPrice)
+					.times(svgAuthorMultiplier)
+			: new Decimal(0);
+	const svgAuthorOutputCost =
+		svgAuthorUsage && svgAuthorPrices
+			? new Decimal(svgAuthorUsage.outputTokens)
+					.times(svgAuthorPrices.outputPrice)
+					.times(svgAuthorMultiplier)
+			: new Decimal(0);
+
+	// inputCost includes text, image, audio, and SVG-author input costs when
+	// applicable
 	const inputCost = new Decimal(billableTextPromptTokens)
 		.times(inputPrice)
 		.times(tokenDiscountMultiplier)
 		.plus(imageInputCost ?? 0)
-		.plus(audioInputCost ?? 0);
+		.plus(audioInputCost ?? 0)
+		.plus(svgAuthorInputCost);
 
 	const totalOutputTokens = calculatedCompletionTokens;
 
@@ -798,6 +872,10 @@ export async function calculateCosts(
 		// a lookup miss can only overcharge, never bill a generated image at $0
 		// (same stance as the unknown-size → "default" fallback).
 		const perImagePrice =
+			resolvePerImagePriceByPixels(
+				providerInfo.perImagePriceByPixels,
+				perImageTier,
+			) ??
 			resolveByResolution(perImagePriceMap, perImageTier) ??
 			Object.values(perImagePriceMap).reduce(
 				(max, v) => (new Decimal(v).gt(max) ? v : max),
@@ -836,6 +914,7 @@ export async function calculateCosts(
 			.times(outputPrice)
 			.times(tokenDiscountMultiplier);
 	}
+	outputCost = outputCost.plus(svgAuthorOutputCost);
 	const cachedImageInputPriceDecimal =
 		cachedImageInputPricePerToken !== undefined
 			? new Decimal(cachedImageInputPricePerToken)
@@ -882,11 +961,16 @@ export async function calculateCosts(
 		: new Decimal(0);
 	const requestCost = requestPrice.times(discountMultiplier);
 
-	// Calculate web search cost
-	const webSearchPrice = new Decimal((providerInfo as any).webSearchPrice ?? 0);
+	// Calculate web search cost. A discount can exclude it (e.g. a provider
+	// promo that cuts token prices but not grounding fees).
+	const webSearchPrice = new Decimal(providerInfo.webSearchPrice ?? 0);
+	const webSearchDiscountMultiplier =
+		effectiveDiscountResult.excludedCostTypes?.includes("web_search")
+			? new Decimal(1)
+			: discountMultiplier;
 	const webSearchCost =
 		webSearchCount && webSearchCount > 0
-			? webSearchPrice.times(webSearchCount).times(discountMultiplier)
+			? webSearchPrice.times(webSearchCount).times(webSearchDiscountMultiplier)
 			: new Decimal(0);
 
 	// Provider content filter fee, e.g. xAI's $0.05 per usage-policy rejection.
@@ -935,6 +1019,8 @@ export async function calculateCosts(
 		cacheWriteInputCost: cacheWriteInputCost.toNumber(),
 		requestCost: requestCost.toNumber(),
 		webSearchCost: webSearchCost.toNumber(),
+		// Searches billed above, for usage attribution (kept when costs are zeroed).
+		webSearchCount: webSearchCount && webSearchCount > 0 ? webSearchCount : 0,
 		contentFilterCost: contentFilterCost.toNumber(),
 		imageInputTokens,
 		imageOutputTokens,
@@ -944,15 +1030,10 @@ export async function calculateCosts(
 		audioInputCost: audioInputCost?.toNumber() ?? null,
 		totalCost: totalCost.toNumber(),
 		dataStorageCost: null as number | null,
-		// Only add image input tokens to promptTokens for providers whose upstream
-		// usage excludes them (Google). Other providers (OpenAI, xAI) already
-		// include image tokens in their reported prompt_tokens.
+		// Only add estimated Google image input tokens to the text-only prompt
+		// estimate. Reported image tokens are already in the prompt count.
 		promptTokens:
-			imageInputTokens &&
-			(provider === "google-ai-studio" ||
-				provider === "glacier" ||
-				provider === "google-vertex" ||
-				provider === "quartz")
+			imageInputTokens && isGoogleProvider && !imageInputTokensReported
 				? (calculatedPromptTokens || 0) + imageInputTokens
 				: calculatedPromptTokens,
 		completionTokens: calculatedCompletionTokens,

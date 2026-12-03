@@ -8,6 +8,7 @@ import { JsonLd } from "@/components/seo/json-ld";
 import { AuthLink } from "@/components/shared/auth-link";
 import { Badge } from "@/lib/components/badge";
 import { Button } from "@/lib/components/button";
+import { pageTitle } from "@/lib/page-title";
 
 import { MARKETING_STATS } from "@llmgateway/shared";
 
@@ -58,7 +59,7 @@ const openSourceFaqs: CompareFaqItem[] = [
 	},
 	{
 		question: "Is there a managed option too?",
-		answer: `Yes. If you would rather not run infrastructure, the hosted LLM API gateway is pay-as-you-go with a flat 5% platform fee on credits, or 0% when you bring your own provider keys. Optional full data retention is billed at ${MARKETING_STATS.dataStoragePrice}.`,
+		answer: `Yes. If you would rather not run infrastructure, the hosted LLM API gateway is pay-as-you-go with a flat 5% platform fee on credits, or 0% when you bring your own provider keys. Request logs are metadata-only by default; full payload retention is an Enterprise feature billed at ${MARKETING_STATS.dataStoragePrice}.`,
 	},
 	{
 		question: "Which models does the open-source gateway support?",
@@ -267,7 +268,7 @@ export async function generateMetadata() {
 	const description =
 		"Open-source, self-hostable LLM API gateway. Route 200+ models across 40+ providers via one OpenAI-compatible endpoint under AGPLv3.";
 	return {
-		title,
+		title: pageTitle(title),
 		description,
 		alternates: {
 			canonical: "/open-source",

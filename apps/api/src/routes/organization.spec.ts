@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import {
@@ -35,6 +35,7 @@ const internalOrganizationFields = [
 	"trustTierOverride",
 	"contentFilterTierOverride",
 	"contentFilterLogOnly",
+	"providerAccessRestriction",
 	"devPlanStripeSubscriptionId",
 	"devPlanCancelled",
 	"devPlanPendingTier",
@@ -51,6 +52,8 @@ const internalOrganizationFields = [
 	"riskFlagged",
 	// Served by GET /orgs/{id}/compliance-alerts.
 	"complianceAlertSettings",
+	// GET /orgs returns the effective list instead.
+	"enterpriseFeatures",
 ];
 
 async function expectPublicOrganization(
@@ -73,6 +76,7 @@ async function expectPublicOrganization(
 	if (listed) {
 		expected.role = "owner";
 		expected.enterpriseAccess = false;
+		expected.enterpriseFeatures = [];
 	}
 	expect(organization).toEqual(expected);
 }
@@ -100,6 +104,7 @@ describe("organization route", () => {
 	});
 
 	afterEach(async () => {
+		vi.unstubAllEnvs();
 		await deleteAll();
 	});
 
@@ -129,6 +134,7 @@ describe("organization route", () => {
 					trialStartDate: date,
 					trialEndDate: date,
 					devPlanPremiumWeekStart: date,
+					devPlanDayStart: date,
 					devPlanBillingCycleStart: date,
 					devPlanExpiresAt: date,
 					chatPlanBillingCycleStart: date,
@@ -219,6 +225,8 @@ describe("organization route", () => {
 				"devPlanCreditsLimit",
 				"devPlanPremiumCreditsUsed",
 				"devPlanPremiumWeekStart",
+				"devPlanDailyCreditsUsed",
+				"devPlanDayStart",
 				"devPlanResetPassesLite",
 				"devPlanResetPassesPro",
 				"devPlanResetPassesMax",
@@ -300,6 +308,48 @@ describe("organization route", () => {
 			(organization: { id: string }) => organization.id === "test-org-id",
 		);
 		expect(enterpriseOrganization?.enterpriseAccess).toBe(true);
+	});
+
+	test("enterprise features follow the stored list on the hosted service", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise", enterpriseFeatures: ["sso"] })
+			.where(eq(tables.organization.id, "test-org-id"));
+
+		const listResponse = await app.request("/orgs", {
+			headers: { Cookie: token },
+		});
+		const listBody = await listResponse.json();
+		const listed = listBody.organizations.find(
+			(organization: { id: string }) => organization.id === "test-org-id",
+		);
+		expect(listed?.enterpriseAccess).toBe(true);
+		expect(listed?.enterpriseFeatures).toEqual(["sso"]);
+
+		const denied = await app.request("/audit-logs/test-org-id", {
+			headers: { Cookie: token },
+		});
+		expect(denied.status).toBe(403);
+
+		await db
+			.update(tables.organization)
+			.set({ enterpriseFeatures: ["sso", "audit_logs"] })
+			.where(eq(tables.organization.id, "test-org-id"));
+		const allowed = await app.request("/audit-logs/test-org-id", {
+			headers: { Cookie: token },
+		});
+		expect(allowed.status).toBe(200);
+
+		vi.stubEnv("HOSTED", "false");
+		await db
+			.update(tables.organization)
+			.set({ enterpriseFeatures: null })
+			.where(eq(tables.organization.id, "test-org-id"));
+		const selfHosted = await app.request("/audit-logs/test-org-id", {
+			headers: { Cookie: token },
+		});
+		expect(selfHosted.status).toBe(200);
 	});
 
 	test("GET /orgs creates a dashboard org for DevPass-only users", async () => {
@@ -468,6 +518,65 @@ describe("organization route", () => {
 			enabled: true,
 			allowedProviders: ["openai"],
 		});
+	});
+
+	test("compliance policies keep model refs that left the catalogue", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise" })
+			.where(eq(tables.organization.id, "test-org-id"));
+		const policy = {
+			enabled: true,
+			blockApiTraining: true,
+			blockedModels: ["gpt-4o-mini", "airside-only-model"],
+		};
+
+		const response = await app.request("/orgs/test-org-id", {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({ providerCompliancePolicy: policy }),
+		});
+
+		expect(response.status).toBe(200);
+		expect(
+			(
+				await db.query.organization.findFirst({
+					where: { id: { eq: "test-org-id" } },
+				})
+			)?.providerCompliancePolicy,
+		).toEqual(policy);
+	});
+
+	test("compliance countries include active Airside carrier headquarters", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise" })
+			.where(eq(tables.organization.id, "test-org-id"));
+		const patchCountries = async () =>
+			await app.request("/orgs/test-org-id", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify({
+					providerCompliancePolicy: { enabled: true, allowedCountries: ["LU"] },
+				}),
+			});
+
+		expect((await patchCountries()).status).toBe(400);
+
+		await db
+			.insert(tables.providerCompany)
+			.values({ id: "country-carrier-company", name: "Country Carrier" });
+		await cdb.insert(tables.providerClaim).values({
+			providerCompanyId: "country-carrier-company",
+			providerId: "country-carrier",
+			kind: "custom",
+			matchedDomain: "example.com",
+			status: "active",
+			customBaseUrl: "https://api.example.com",
+			headquarters: "LU",
+		});
+
+		expect((await patchCountries()).status).toBe(200);
 	});
 
 	test("non-enterprise orgs can clear a leftover compliance policy but not enable one", async () => {
@@ -713,11 +822,11 @@ describe("organization route", () => {
 		).not.toBe(true);
 	});
 
-	test("payload retention stays blocked by stored ZDR after downgrade", async () => {
+	test("downgraded organizations cannot re-enable payload retention", async () => {
 		await db
 			.update(tables.organization)
 			.set({
-				plan: "free",
+				plan: "pro",
 				retentionLevel: "none",
 				providerCompliancePolicy: {
 					enabled: true,
@@ -735,10 +844,142 @@ describe("organization route", () => {
 			body: JSON.stringify({ retentionLevel: "retain" }),
 		});
 
-		expect(response.status).toBe(400);
+		expect(response.status).toBe(403);
 		expect(await response.json()).toMatchObject({
-			message: expect.stringContaining("Zero data retention"),
+			message: expect.stringContaining("Enterprise"),
 		});
+		expect(
+			(
+				await db.query.organization.findFirst({
+					where: { id: { eq: "test-org-id" } },
+				})
+			)?.retentionLevel,
+		).toBe("none");
+	});
+
+	test("free organizations cannot enable payload retention", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "free", retentionLevel: "none" })
+			.where(eq(tables.organization.id, "test-org-id"));
+
+		const response = await app.request("/orgs/test-org-id", {
+			method: "PATCH",
+			headers: {
+				"Content-Type": "application/json",
+				Cookie: token,
+			},
+			body: JSON.stringify({ retentionLevel: "retain" }),
+		});
+
+		expect(response.status).toBe(403);
+		expect(await response.json()).toMatchObject({
+			message: expect.stringContaining("requires an Enterprise plan"),
+		});
+		expect(
+			(
+				await db.query.organization.findFirst({
+					where: { id: { eq: "test-org-id" } },
+				})
+			)?.retentionLevel,
+		).toBe("none");
+	});
+
+	test("a kept retention setting cannot be re-saved once it was switched off", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "free", retentionLevel: "retain" })
+			.where(eq(tables.organization.id, "test-org-id"));
+
+		// Simulate the transition worker (or another owner) switching the
+		// organization to Metadata Only between the gate read and the write.
+		const originalUpdate = cdb.update.bind(cdb);
+		const updateSpy = vi.spyOn(cdb, "update").mockImplementationOnce(((
+			...args: Parameters<typeof cdb.update>
+		) => {
+			updateSpy.mockRestore();
+			const builder = originalUpdate(...args);
+			const originalSet = builder.set.bind(builder);
+			builder.set = ((...setArgs: Parameters<typeof builder.set>) => {
+				const query = originalSet(...setArgs);
+				const originalWhere = query.where.bind(query);
+				query.where = ((...whereArgs: Parameters<typeof query.where>) => {
+					const filtered = originalWhere(...whereArgs);
+					const originalReturning = filtered.returning.bind(filtered);
+					filtered.returning = (async () => {
+						await db
+							.update(tables.organization)
+							.set({ retentionLevel: "none" })
+							.where(eq(tables.organization.id, "test-org-id"));
+						return await originalReturning();
+					}) as typeof filtered.returning;
+					return filtered;
+				}) as typeof query.where;
+				return query;
+			}) as typeof builder.set;
+			return builder;
+		}) as typeof cdb.update);
+
+		const response = await app.request("/orgs/test-org-id", {
+			method: "PATCH",
+			headers: {
+				"Content-Type": "application/json",
+				Cookie: token,
+			},
+			body: JSON.stringify({ retentionLevel: "retain" }),
+		});
+
+		expect(response.status).toBe(409);
+		expect(
+			(
+				await db.query.organization.findFirst({
+					where: { id: { eq: "test-org-id" } },
+				})
+			)?.retentionLevel,
+		).toBe("none");
+	});
+
+	test("free organizations can turn off retention kept from a paid plan", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "free", retentionLevel: "retain" })
+			.where(eq(tables.organization.id, "test-org-id"));
+
+		const response = await app.request("/orgs/test-org-id", {
+			method: "PATCH",
+			headers: {
+				"Content-Type": "application/json",
+				Cookie: token,
+			},
+			body: JSON.stringify({ retentionLevel: "none" }),
+		});
+
+		expect(response.status).toBe(200);
+		expect(
+			(
+				await db.query.organization.findFirst({
+					where: { id: { eq: "test-org-id" } },
+				})
+			)?.retentionLevel,
+		).toBe("none");
+	});
+
+	test("legacy pro organizations cannot enable payload retention", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "pro", retentionLevel: "none" })
+			.where(eq(tables.organization.id, "test-org-id"));
+
+		const response = await app.request("/orgs/test-org-id", {
+			method: "PATCH",
+			headers: {
+				"Content-Type": "application/json",
+				Cookie: token,
+			},
+			body: JSON.stringify({ retentionLevel: "retain" }),
+		});
+
+		expect(response.status).toBe(403);
 		expect(
 			(
 				await db.query.organization.findFirst({
@@ -1050,6 +1291,76 @@ describe("organization route", () => {
 				models: ["gpt-4o-mini"],
 			});
 			expect(response.status).toBe(403);
+		});
+	});
+
+	describe("SSO auto-join domain", () => {
+		const OTHER_ORG_ID = "auto-join-claim-other-org";
+
+		beforeEach(async () => {
+			await db
+				.update(tables.organization)
+				.set({ plan: "enterprise" })
+				.where(eq(tables.organization.id, "test-org-id"));
+			await db.insert(tables.organization).values({
+				id: OTHER_ORG_ID,
+				name: "Other Auto-Join Org",
+				billingEmail: "other-auto-join@example.com",
+				plan: "enterprise",
+			});
+			await db.insert(tables.ssoProvider).values({
+				issuer: "https://idp.example.org",
+				domain: "victim.example.org",
+				providerId: "auto-join-claim-other",
+				organizationId: OTHER_ORG_ID,
+				enforced: true,
+				domainVerified: true,
+			});
+		});
+
+		const patchAutoJoin = async (ssoAutoJoinDomain: string) =>
+			await app.request("/orgs/test-org-id", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify({ ssoAutoJoinDomain }),
+			});
+
+		const storedAutoJoinDomain = async () =>
+			(
+				await db.query.organization.findFirst({
+					where: { id: { eq: "test-org-id" } },
+					columns: { ssoAutoJoinDomain: true },
+				})
+			)?.ssoAutoJoinDomain;
+
+		test.each(["victim.example.org", "example.org", "eu.victim.example.org"])(
+			"rejects a domain overlapping another organization's SSO domain (%s)",
+			async (domain) => {
+				expect((await patchAutoJoin(domain)).status).toBe(409);
+				expect(await storedAutoJoinDomain()).toBeNull();
+			},
+		);
+
+		test.each(["co.uk", "github.io"])(
+			"rejects a public suffix (%s)",
+			async (domain) => {
+				expect((await patchAutoJoin(domain)).status).toBe(400);
+			},
+		);
+
+		test("accepts a claim held only by a deleted organization", async () => {
+			await db
+				.update(tables.organization)
+				.set({ status: "deleted" })
+				.where(eq(tables.organization.id, OTHER_ORG_ID));
+
+			expect((await patchAutoJoin("victim.example.org")).status).toBe(200);
+			expect(await storedAutoJoinDomain()).toBe("victim.example.org");
+		});
+
+		test("accepts an unrelated corporate domain", async () => {
+			expect((await patchAutoJoin("acme.example.com")).status).toBe(200);
+			expect(await storedAutoJoinDomain()).toBe("acme.example.com");
 		});
 	});
 });

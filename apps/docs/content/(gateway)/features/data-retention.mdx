@@ -12,14 +12,25 @@ LLM Gateway offers configurable data retention policies that allow you to store 
 
 LLM Gateway supports two retention levels that can be configured per organization:
 
-| Level               | Description                                                                                    | Storage Cost    |
-| ------------------- | ---------------------------------------------------------------------------------------------- | --------------- |
-| **Metadata Only**   | Stores request metadata (timestamps, model, tokens, costs) without full payloads. Default.     | Free            |
-| **Retain All Data** | Stores complete request and response payloads including messages, tool calls, and attachments. | $0.01/1M tokens |
+| Level               | Description                                                                                                     | Storage Cost    |
+| ------------------- | --------------------------------------------------------------------------------------------------------------- | --------------- |
+| **Metadata Only**   | Stores request metadata (timestamps, models, token counts, costs, latency) without full payloads. Default.      | Free            |
+| **Retain All Data** | Stores complete request and response payloads including messages, tool calls, and attachments. Enterprise only. | $0.01/1M tokens |
 
 <Callout type="info">
 	Metadata-only retention is enabled by default and provides usage analytics
 	without additional storage costs.
+</Callout>
+
+<Callout type="warning">
+	**Retain All Data** is an [Enterprise](https://llmgateway.io/enterprise)
+	feature. New organizations default to Metadata Only and cannot enable Retain
+	All Data unless they are on Enterprise. Existing non-Enterprise organizations
+	that currently have Retain All Data enabled keep it until **November 8,
+	2026**, when the hosted platform (llmgateway.io) switches them to Metadata
+	Only automatically; they can switch to Metadata Only earlier themselves.
+	Self-hosted deployments are not switched automatically. Once off, Retain All
+	Data cannot be turned back on without Enterprise.
 </Callout>
 
 <Callout type="warning">
@@ -52,7 +63,7 @@ Storage cost = 1,500 / 1,000,000 × $0.01 = **$0.000015**
 
 ## Configuring Retention
 
-Data retention is configured at the organization level in your dashboard settings. The setting is only available on standard pay-as-you-go organizations:
+Data retention is configured at the organization level in your dashboard settings. The setting is only available on standard pay-as-you-go organizations, and enabling **Retain All Data** requires an Enterprise plan:
 
 1. Navigate to **Organization Settings** → **Policies**
 2. Select your preferred **Data Retention Level**
@@ -67,7 +78,7 @@ Only organization **owners** can change the retention level — admins and proje
 
 ## Retention Periods
 
-Data is retained for 30 days for all users, regardless of plan. After the retention period expires, the stored payloads (prompts, completions, tool payloads, raw request and response bodies) are automatically cleared; request metadata used for analytics is kept.
+Data is retained for 30 days for all users, regardless of plan. After the retention period expires, the stored payloads (prompts, completions, tool payloads, raw request and response bodies) are automatically cleared; request metadata used for analytics is kept. Payloads already stored by a non-Enterprise organization during the transition window follow the same 30-day period after it switches to Metadata Only.
 
 <Callout type="info">
 	The Responses API does not require data retention. Stored responses (used for
@@ -83,12 +94,35 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	compaction state, bypasses the gateway response cache, strips provider
 	prompt-cache markers, and prevents payload retention or project response
 	caching from being enabled until ZDR is disabled. ZDR cannot be enabled until
-	both settings are off.
+	both settings are off. These configuration prerequisites apply to
+	organization-wide ZDR. A key-level ZDR policy instead forces metadata-only
+	logging and disables caching only for requests through that key, without
+	changing other keys or organization settings.
 </Callout>
+
+<Callout type="info">
+	[Batch API](/features/batch) input, output, and error files are kept for 30
+	days, or until you delete them, regardless of your organization's data
+	retention policy, and are not billed as data storage. The requests a batch
+	runs are logged under your retention level like any other request. While zero
+	data retention is active, the Batch API rejects uploads and new batches with
+	`zdr_storage_conflict`.
+</Callout>
+
+## Flagged Content
+
+The [gateway content filter](/resources/error-handling#gateway-content-filter) keeps an encrypted copy of requests its deciding classifier flags for abuse categories LLM Gateway chooses to review (for example child safety, sexual content, or cyber abuse), whether or not the request was blocked. This happens on every plan except Enterprise (unless the Enterprise agreement provides for it) and independently of the retention level, so it also applies to Metadata Only, DevPass, and chat organizations.
+
+- **What is kept:** the request's messages and tool calls, and image URLs without credentials, query string, or fragment (plus a hash of the full URL). Inline images, audio, and files, including media blocks, data URLs, and long base64 data inside tool calls and results, are reduced to a SHA-256 hash, type, size, and file name; their bytes are never stored. Conversations over about 1 MB are trimmed, oldest messages first.
+- **How long:** generally 90 days, then deleted automatically. A request reported to NCMEC is kept for one year after the report, as U.S. law requires. A copy can be kept longer where the law requires it or to investigate abuse; see Section 6 of the [Terms of Use](https://llmgateway.io/legal/terms).
+- **Who can see it:** only authorized LLM Gateway staff with full administrative access. Copies are encrypted at the application level, never appear in your request logs or exports, and every access is recorded in an internal audit log.
+- **Zero data retention:** while a [ZDR policy](/features/compliance) is active, only requests flagged for child safety are kept.
+
+Self-hosted deployments choose the preserved categories in the admin content filter settings, delete expired copies in the worker's retention loop whether or not `ENABLE_DATA_RETENTION_CLEANUP` is set, and can turn preservation off in the admin content filter settings.
 
 ## Accessing Stored Data
 
-When data retention is enabled, you can access your stored requests through the dashboard:
+When **Retain All Data** is enabled (Enterprise), you can access your stored requests through the dashboard:
 
 - View request history with full payload inspection
 - Filter by model and date range
@@ -98,7 +132,7 @@ When data retention is enabled, you can access your stored requests through the 
 
 ### Debugging
 
-Full data retention enables you to:
+Full data retention (Enterprise) enables you to:
 
 - Inspect exact prompts sent to models
 - Review complete responses including tool calls

@@ -23,7 +23,7 @@ export default function PrivacyPage() {
 			<p>
 				<strong>Effective Date:</strong> April 26, 2026
 				<br />
-				<strong>Last Updated:</strong> August 20, 2026
+				<strong>Last Updated:</strong> November 30, 2026
 			</p>
 			<LegalSummary variant="privacy" />
 			<p>
@@ -94,9 +94,9 @@ export default function PrivacyPage() {
 				and routing information listed above, and full request and response{" "}
 				<strong>payloads</strong> (your prompts and the model output) are not
 				retained in your DevPass logs or dashboard. There is no setting to turn
-				payload storage on, on any DevPass plan — the configurable data
-				retention available on pay-as-you-go LLM Gateway organizations does not
-				apply to DevPass.
+				payload storage on, on any DevPass plan — the Retain All Data setting
+				available to Enterprise LLM Gateway organizations does not apply to
+				DevPass.
 			</p>
 			<p>
 				<strong>Exception — the Responses API.</strong> Requests to{" "}
@@ -111,6 +111,14 @@ export default function PrivacyPage() {
 				<code>/v1/chat/completions</code> and <code>/v1/messages</code>, are
 				unaffected. Payloads may also be held transiently in memory or cache
 				while a request is being processed.
+			</p>
+			<p>
+				<strong>Exception — flagged content.</strong> As described in the Base
+				Policy, requests our content filter flags for abuse, such as child
+				sexual exploitation, sexual content, or cyber abuse, may be kept as an
+				encrypted copy, readable only by authorized staff with full
+				administrative access, generally for 90 days, or one year after a report
+				to NCMEC.
 			</p>
 			<h3>c. Cookies and Local Storage</h3>
 			<p>
@@ -185,9 +193,10 @@ export default function PrivacyPage() {
 				</li>
 				<li>
 					<strong>Request payloads</strong> — not retained; prompts and
-					responses are discarded once the request completes. The one exception
-					is the Responses API described in Section&nbsp;1b, whose stored
-					responses are kept for up to 30 days and then deleted
+					responses are discarded once the request completes. The exceptions are
+					the Responses API described in Section&nbsp;1b, whose stored responses
+					are kept for up to 30 days and then deleted, and flagged content, kept
+					as described in Section&nbsp;1b and the Base Policy
 				</li>
 				<li>
 					<strong>Logs and audit trails</strong> — kept for security and

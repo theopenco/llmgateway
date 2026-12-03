@@ -1,134 +1,82 @@
 "use client";
 
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useCallback } from "react";
+import { keepPreviousData } from "@tanstack/react-query";
+import { useSearchParams } from "next/navigation";
 
-import { CostByModelTimeseriesChart } from "@/components/cost-by-model-timeseries-chart";
-import { useHistoryClient } from "@/lib/history-client";
+import { useUsageMode } from "@/components/usage-mode-selector";
+import { useApi } from "@/lib/fetch-client";
+import { parseTokenWindow, TOKEN_WINDOW_DAYS } from "@/lib/token-window";
+import { parseUsageBreakdown } from "@/lib/usage-breakdown";
+
+import {
+	OrganizationUsageTimeseries,
+	useUsageTimeseriesControls,
+} from "@llmgateway/shared/usage-timeseries";
 
 import type {
-	CostTimeseriesBucket,
-	CostTimeseriesGroupBy,
 	ModelView,
 	OrganizationCostGroupBy,
 	TokenWindow,
 } from "@/lib/types";
 
-const validWindows = new Set<TokenWindow>([
-	"1h",
-	"4h",
-	"12h",
-	"1d",
-	"7d",
-	"30d",
-	"90d",
-	"365d",
-]);
-
-const groupByOptions: CostTimeseriesGroupBy[] = [
-	"model",
-	"project",
-	"api-key",
-	"user",
-];
-
-const breakdownNouns: Record<OrganizationCostGroupBy, string> = {
-	model: "models",
-	project: "projects",
-	"api-key": "API keys",
-	user: "users",
-};
-
-const breakdownTitles: Record<OrganizationCostGroupBy, string> = {
-	model: "Model",
-	project: "Project",
-	"api-key": "API Key",
-	user: "User",
-};
-
-function parseWindow(value: string | null): TokenWindow {
-	if (value && validWindows.has(value as TokenWindow)) {
-		return value as TokenWindow;
-	}
-	return "1d";
-}
-
-function parseGroupBy(value: string | null): OrganizationCostGroupBy {
-	return value === "project" || value === "api-key" || value === "user"
-		? value
-		: "model";
-}
-
-function parseModelView(value: string | null): ModelView {
-	return value === "canonical" ? "canonical" : "mapping";
-}
-
 export function OrgCostByModelTimeseries({ orgId }: { orgId: string }) {
-	const searchParams = useSearchParams();
-	const router = useRouter();
-	const pathname = usePathname();
-	const window = parseWindow(searchParams.get("window"));
-	const groupBy = parseGroupBy(searchParams.get("breakdown"));
-	const modelView = parseModelView(searchParams.get("modelView"));
-	const breakdownNoun = breakdownNouns[groupBy];
-	const history = useHistoryClient();
-
-	const fetchData = useCallback(
-		async (
-			w: TokenWindow,
-			view: ModelView,
-			group: CostTimeseriesGroupBy,
-			bucket: CostTimeseriesBucket | undefined,
-		) => {
-			return await history.orgCostByModelTimeseries(
-				orgId,
-				w,
-				view,
-				group === "source" ? "model" : group,
-				bucket,
-			);
-		},
-		[history, orgId],
-	);
-
-	const updateView = useCallback(
-		(updates: { groupBy?: OrganizationCostGroupBy; modelView?: ModelView }) => {
-			const params = new URLSearchParams(searchParams.toString());
-			if (updates.groupBy) {
-				if (updates.groupBy === "model") {
-					params.delete("breakdown");
-				} else {
-					params.set("breakdown", updates.groupBy);
-				}
-			}
-			if (updates.modelView) {
-				if (updates.modelView === "mapping") {
-					params.delete("modelView");
-				} else {
-					params.set("modelView", updates.modelView);
-				}
-			}
-			const query = params.toString();
-			router.push(query ? `${pathname}?${query}` : pathname);
-		},
-		[pathname, router, searchParams],
-	);
-
+	const params = useSearchParams();
+	const window = parseTokenWindow(params.get("window"));
+	const { groupBy, modelView } = parseUsageBreakdown(params, "organization");
 	return (
-		<CostByModelTimeseriesChart
-			title={`Cost by ${breakdownTitles[groupBy]} Over Time`}
-			description={`Stacked breakdown of top 10 ${breakdownNoun} over the selected window`}
-			fetchData={fetchData}
-			externalWindow={window}
+		<OrgUsageTimeseries
+			key={modelView}
+			orgId={orgId}
+			window={window}
 			groupBy={groupBy}
-			onGroupByChange={(value) =>
-				updateView({
-					groupBy: value === "source" ? "model" : value,
-				})
-			}
-			groupByOptions={groupByOptions}
 			modelView={modelView}
-			onModelViewChange={(value) => updateView({ modelView: value })}
+		/>
+	);
+}
+function OrgUsageTimeseries({
+	orgId,
+	window,
+	groupBy,
+	modelView,
+}: {
+	orgId: string;
+	window: TokenWindow;
+	groupBy: OrganizationCostGroupBy;
+	modelView: ModelView;
+}) {
+	const days = TOKEN_WINDOW_DAYS[window];
+	const controls = useUsageTimeseriesControls(days);
+	const mode = useUsageMode();
+	const api = useApi();
+	const query = api.useQuery(
+		"get",
+		"/admin/organizations/{orgId}/cost-by-model-timeseries",
+		{
+			params: {
+				path: { orgId },
+				query: { window, modelView, groupBy, ...controls.query, mode },
+			},
+		},
+		{ placeholderData: keepPreviousData },
+	);
+	return (
+		<OrganizationUsageTimeseries
+			modelLabel={
+				modelView === "provider"
+					? "Provider"
+					: modelView === "family"
+						? "Family"
+						: "Model"
+			}
+			data={query.data?.timeseries}
+			loading={query.isFetching}
+			error={query.isError}
+			retry={() => {
+				void query.refetch();
+			}}
+			controls={controls}
+			mode={mode}
+			groupBy={groupBy === "api-key" ? "apiKey" : groupBy}
 		/>
 	);
 }

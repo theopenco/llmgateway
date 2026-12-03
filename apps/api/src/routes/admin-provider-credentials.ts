@@ -1,9 +1,13 @@
-import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { OpenAPIHono } from "@hono/zod-openapi";
 import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { assertNotTestingKey } from "@/lib/airside-carrier-keys.js";
+import {} from "@/lib/airside-carrier-keys.js";
+import {
+	listAirsideModelIds,
+	validateAirsideKey,
+} from "@/lib/airside-provider-key.js";
 import {
 	buildErrorTimeline,
 	errorTimelineSchema,
@@ -15,12 +19,21 @@ import {
 	queryIncidentMappings,
 	resolveMappingErrorWindow,
 } from "@/lib/mapping-error-shapes.js";
+import { buildOrganizationSearchFilter } from "@/lib/organization-search.js";
 import {
 	allowedModelsSchema,
 	normalizeAllowedModels,
 	pickAllowedValidationModel,
 	validateAllowedModels,
 } from "@/lib/provider-key-allowed-models.js";
+import {
+	modelRateLimitModelIds,
+	normalizeModelRateLimits,
+	pickProviderKeyRateLimits,
+	providerKeyRateLimitsInputShape,
+	providerKeyRateLimitsOutputShape,
+	providerKeyRateLimitUpdates,
+} from "@/lib/provider-key-rate-limits.js";
 import {
 	bucketLabel,
 	hourBucketStarts,
@@ -36,6 +49,7 @@ import {
 } from "@/lib/stats-window.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createNullableLimitSchema } from "@/routes/keys-api.js";
+import { createRoute } from "@/utils/create-route.js";
 
 import {
 	collectProviderEnvCredentials,
@@ -55,14 +69,19 @@ import {
 } from "@llmgateway/actions";
 import {
 	and,
+	asc,
 	cdb,
 	db,
 	desc,
 	eq,
 	gte,
+	deletedProviderKeyStatus,
 	inArray,
+	isNull,
+	isRemovedProviderKeyStatus,
 	lt,
-	ne,
+	notInArray,
+	REMOVED_PROVIDER_KEY_STATUSES,
 	shortid,
 	sql,
 	tables,
@@ -72,20 +91,36 @@ import {
 	getProviderEnvExclusiveGroups,
 	getProviderEnvExclusiveViolations,
 	getProviderEnvKeys,
+	getRegionScopedDefaultRegion,
 	providers,
 } from "@llmgateway/models";
 import {
 	createEmptyProviderModelsByKind,
+	FAILING_CREDENTIAL_ERROR_RATE,
+	FAILING_CREDENTIAL_MIN_REQUESTS,
+	FAILING_CREDENTIAL_WINDOW_HOURS,
+	failingCredentialWindowStart,
+	getFailingCredentialRate,
 	getModelIdsByProvider,
 	getModelIdsByProviderAndKind,
+	CLOUDFLARE_ACCOUNT_ID_MESSAGE,
+	CLOUDFLARE_ACCOUNT_ID_REGEX,
 } from "@llmgateway/shared";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 import { maskToken } from "@llmgateway/shared/mask-token";
-import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
+
+import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderKeyVariant } from "@llmgateway/db";
-import type { ProviderDefinition, ProviderId } from "@llmgateway/models";
+import type {
+	ProviderDefinition,
+	ProviderId,
+	ProviderValidationResult,
+} from "@llmgateway/models";
+
+const usageWindowSchema = z.enum(["all", "4h", "1d", "7d", "30d"]);
+const selectionStrategySchema = z.enum(["ordered", "round_robin"]);
 
 export const adminProviderCredentials = new OpenAPIHono<ServerTypes>();
 
@@ -104,6 +139,21 @@ const statusSchema = z.enum(["active", "inactive"]);
 // One probe gating a write: a save must not hang, so it keeps a short budget.
 const SAVE_VALIDATION_TIMEOUT_MS = 30_000;
 
+const dedicatedOrganizationSchema = z.object({
+	id: z.string(),
+	/** Null when the organization no longer exists. */
+	name: z.string().nullable(),
+	billingEmail: z.string().nullable(),
+});
+
+type DedicatedOrganization = z.infer<typeof dedicatedOrganizationSchema>;
+
+const dedicatedOrganizationIdsSchema = z
+	.array(z.string().min(1).max(64))
+	.max(100)
+	.nullable()
+	.optional();
+
 const credentialSchema = z.object({
 	id: z.string(),
 	createdAt: z.date(),
@@ -111,8 +161,13 @@ const credentialSchema = z.object({
 	provider: z.string(),
 	comment: z.string().nullable(),
 	variant: variantSchema,
+	selectionStrategy: selectionStrategySchema,
 	region: z.string().nullable(),
-	status: z.enum(["active", "inactive", "deleted"]).nullable(),
+	status: z
+		.enum(["active", "inactive", "pending_deletion", "deleted"])
+		.nullable(),
+	/** Start of the teardown grace period for a "pending_deletion" credential. */
+	deletionRequestedAt: z.date().nullable(),
 	config: z.record(z.string(), z.string()),
 	/** USD spend cap; the credential auto-deactivates when usage reaches it. */
 	usageLimit: z.string().nullable(),
@@ -134,6 +189,15 @@ const credentialSchema = z.object({
 	allowedModels: z.array(z.string()).nullable(),
 	/** Whether the daily model sync may append newly served models. */
 	modelSyncEnabled: z.boolean(),
+	/** Whether requests served by this credential send the organization's safety identifier upstream. */
+	forwardSafetyIdentifier: z.boolean(),
+	/** Request and token caps; the credential leaves rotation while at one. */
+	...providerKeyRateLimitsOutputShape,
+	/**
+	 * Organizations this credential is dedicated to. Each uses only its
+	 * dedicated credentials for the provider; empty means the shared fleet.
+	 */
+	dedicatedOrganizations: z.array(dedicatedOrganizationSchema),
 });
 
 /**
@@ -166,7 +230,7 @@ const credentialDailyPointSchema = z.object({
 });
 
 /** Windows the credentials table can show its error rate over. */
-const errorWindowSchema = z.enum(["4h", "1d", "7d"]);
+const errorWindowSchema = usageWindowSchema;
 
 type ErrorWindow = z.infer<typeof errorWindowSchema>;
 
@@ -179,6 +243,8 @@ type CredentialErrorPoint = z.infer<typeof credentialErrorPointSchema>;
 
 /** List view only — the mutation responses do not compute the rollup. */
 const listedCredentialSchema = credentialSchema.extend({
+	/** Spend in `usageWindow`; lifetime `usage` remains unchanged for caps. */
+	windowUsage: z.string(),
 	last24h: credentialRecentStatsSchema,
 	/**
 	 * The last 7 UTC days, oldest first, always 7 entries. The final entry is the
@@ -253,6 +319,11 @@ const catalogEntrySchema = z.object({
 	regions: z.array(z.object({ id: z.string(), label: z.string() })),
 	/** Region used when a credential does not pin one. Null when not region-scoped. */
 	defaultRegion: z.string().nullable(),
+	/**
+	 * Whether a credential must pin a region: the provider has no global region,
+	 * so each key belongs to exactly one (Alibaba).
+	 */
+	regionRequired: z.boolean(),
 	configKeys: z.array(configKeySchema),
 	/**
 	 * Groups of settings where exactly one member must be supplied. The form
@@ -288,7 +359,97 @@ type CredentialRow = typeof tables.providerKey.$inferSelect;
  * its mask, its note, and `tokenHash`, which matches `log.usedApiKeyHash` on
  * the requests it served.
  */
-function toCredential(row: CredentialRow, carrierKeyIds: Set<string>) {
+interface CredentialContext {
+	carrierKeyIds: Set<string>;
+	organizations: Map<string, DedicatedOrganization>;
+}
+
+async function findDedicatedOrganizations(
+	ids: string[],
+): Promise<Map<string, DedicatedOrganization>> {
+	if (ids.length === 0) {
+		return new Map();
+	}
+	const rows = await db
+		.select({
+			id: tables.organization.id,
+			name: tables.organization.name,
+			billingEmail: tables.organization.billingEmail,
+		})
+		.from(tables.organization)
+		.where(inArray(tables.organization.id, ids));
+	return new Map(rows.map((row) => [row.id, row]));
+}
+
+/** What {@link toCredential} needs beyond the row, loaded once per response. */
+async function loadCredentialContext(
+	rows: CredentialRow[],
+): Promise<CredentialContext> {
+	const [carrierKeyIds, organizations] = await Promise.all([
+		linkedCarrierKeyIds(),
+		findDedicatedOrganizations([
+			...new Set(rows.flatMap((row) => row.dedicatedOrganizationIds ?? [])),
+		]),
+	]);
+	return { carrierKeyIds, organizations };
+}
+
+/**
+ * Dedupes the submitted organization ids and rejects unknown or deleted ones
+ * not already in `current`. An empty list clears the dedication (null).
+ */
+async function normalizeDedicatedOrganizationIds(
+	ids: string[] | null | undefined,
+	current: string[] | null = null,
+): Promise<string[] | null> {
+	const unique = [
+		...new Set((ids ?? []).map((id) => id.trim()).filter(Boolean)),
+	];
+	if (unique.length === 0) {
+		return null;
+	}
+	// Organizations already on the credential stay even once deleted, so an
+	// unrelated edit still saves; newly added ones must exist and be live.
+	const added = unique.filter((id) => !current?.includes(id));
+	if (added.length === 0) {
+		return unique;
+	}
+	const live = await db
+		.select({ id: tables.organization.id })
+		.from(tables.organization)
+		.where(
+			and(
+				inArray(tables.organization.id, added),
+				sql`${tables.organization.status} IS DISTINCT FROM 'deleted'`,
+			),
+		);
+	const found = new Set(live.map((row) => row.id));
+	const missing = added.filter((id) => !found.has(id));
+	if (missing.length > 0) {
+		throw new HTTPException(400, {
+			message: `Unknown or deleted organization: ${missing.join(", ")}`,
+		});
+	}
+	return unique;
+}
+
+/**
+ * A dedicated credential serves its organizations whatever their plan, so it
+ * cannot also be scoped to a plan variant.
+ */
+function assertDedicatedVariant(
+	dedicatedOrganizationIds: string[] | null,
+	variant: ProviderKeyVariant,
+) {
+	if (dedicatedOrganizationIds && variant !== "default") {
+		throw new HTTPException(400, {
+			message:
+				'A credential dedicated to organizations must apply to "All organizations".',
+		});
+	}
+}
+
+function toCredential(row: CredentialRow, context: CredentialContext) {
 	return {
 		id: row.id,
 		createdAt: row.createdAt,
@@ -296,16 +457,24 @@ function toCredential(row: CredentialRow, carrierKeyIds: Set<string>) {
 		provider: row.provider,
 		comment: row.comment,
 		variant: row.variant,
+		selectionStrategy: row.selectionStrategy,
 		region: row.region,
 		status: row.status,
+		deletionRequestedAt: row.deletionRequestedAt,
 		config: row.config ?? {},
 		usageLimit: row.usageLimit,
 		usage: row.usage,
 		maskedToken: maskToken(readProviderKey(row), 6, 4),
-		carrierKey: carrierKeyIds.has(row.id),
+		carrierKey: context.carrierKeyIds.has(row.id),
 		tokenHash: row.tokenHash,
 		allowedModels: row.allowedModels,
 		modelSyncEnabled: row.modelSyncEnabled,
+		forwardSafetyIdentifier: row.forwardSafetyIdentifier,
+		...pickProviderKeyRateLimits(row),
+		dedicatedOrganizations: (row.dedicatedOrganizationIds ?? []).map(
+			(id) =>
+				context.organizations.get(id) ?? { id, name: null, billingEmail: null },
+		),
 	};
 }
 
@@ -350,6 +519,11 @@ async function validateConfig(
 				message: `Unknown provider: ${provider}`,
 			});
 		}
+		if (!carrier.customBaseUrl) {
+			throw new HTTPException(400, {
+				message: "Configure the carrier endpoint before adding credentials.",
+			});
+		}
 		// A custom Airside carrier's endpoint is fixed at registration (the
 		// claim's base URL); its managed credential is only the API key we
 		// hold for it, so it takes no settings.
@@ -385,18 +559,17 @@ async function validateConfig(
 		});
 	}
 
+	if (
+		provider === "cloudflare" &&
+		config.accountId !== undefined &&
+		!CLOUDFLARE_ACCOUNT_ID_REGEX.test(config.accountId)
+	) {
+		throw new HTTPException(400, { message: CLOUDFLARE_ACCOUNT_ID_MESSAGE });
+	}
+
 	for (const [key, value] of Object.entries(config)) {
 		if (key.toLowerCase().includes("url")) {
-			try {
-				await assertSafeProviderUrl(value);
-			} catch (error) {
-				throw new HTTPException(400, {
-					message:
-						error instanceof Error
-							? error.message
-							: "Provider base URL is not allowed",
-				});
-			}
+			await assertProviderBaseUrlAllowed(value);
 		}
 	}
 }
@@ -405,10 +578,22 @@ async function validateConfig(
  * A credential's region selects which region's traffic it serves, so it only
  * means anything for a provider whose catalogue declares regions, and only for
  * a region that catalogue actually lists. Anything else would produce a
- * credential that silently never matches a request.
+ * credential that silently never matches a request. `required` (create and
+ * region edits) also rejects an unpinned credential for a provider with no
+ * global region.
  */
-function validateRegion(provider: string, region: string | null): void {
+function validateRegion(
+	provider: string,
+	region: string | null,
+	{ required = false }: { required?: boolean } = {},
+): void {
 	if (!region) {
+		const defaultRegion = getRegionScopedDefaultRegion(provider);
+		if (required && defaultRegion) {
+			throw new HTTPException(400, {
+				message: `${provider} has no global region, so each credential must pin the region its key belongs to (unpinned traffic runs in ${defaultRegion})`,
+			});
+		}
 		return;
 	}
 
@@ -445,7 +630,6 @@ async function findActiveCustomCarrier(providerId: string) {
 	return await db.query.providerClaim.findFirst({
 		where: {
 			providerId: { eq: providerId },
-			kind: { eq: "custom" },
 			status: { eq: "active" },
 		},
 	});
@@ -454,7 +638,7 @@ async function findActiveCustomCarrier(providerId: string) {
 /** Credentials currently linked as a custom carrier's provider key. */
 async function linkedCarrierKeyIds(): Promise<Set<string>> {
 	const claims = await db.query.providerClaim.findMany({
-		where: { kind: { eq: "custom" }, providerKeyId: { isNotNull: true } },
+		where: { providerKeyId: { isNotNull: true } },
 		columns: { providerKeyId: true },
 	});
 	return new Set(
@@ -500,7 +684,7 @@ async function validateManagedAllowedModels(
 		return;
 	}
 	if (providers.some((entry) => entry.id === provider)) {
-		validateAllowedModels(provider, allowedModels, validationOptions);
+		await validateAllowedModels(provider, allowedModels, validationOptions);
 		return;
 	}
 	const carrier = await getCustomCarrierTarget(provider);
@@ -512,6 +696,75 @@ async function validateManagedAllowedModels(
 			message: `Not available from ${provider} per the catalogue: ${unknown.join(", ")}`,
 		});
 	}
+}
+
+/**
+ * The save-time probe: an Airside listing, a static catalogue model, or a
+ * custom carrier's listing. Undefined when there is nothing to probe with.
+ */
+async function probeCredentialToken(
+	provider: string,
+	token: string,
+	validationOptions: ReturnType<typeof managedCredentialValidationOptions>,
+	allowedModels: string[] | null | undefined,
+	incomingHeaders?: HeadersInit,
+	providerKeyId?: string,
+	region?: string | null,
+): Promise<ProviderValidationResult | undefined> {
+	const airsideResult = await validateAirsideKey(
+		provider,
+		token,
+		undefined,
+		allowedModels,
+		{
+			providerKeyOptions: validationOptions,
+			skipEnvVars: true,
+			useGateway: true,
+			region,
+			incomingHeaders,
+			providerKeyId,
+			abortSignal: AbortSignal.timeout(SAVE_VALIDATION_TIMEOUT_MS),
+		},
+	);
+	if (airsideResult) {
+		return airsideResult;
+	}
+	let validationProvider = provider as ProviderId;
+	let validationBaseUrl: string | undefined;
+	let pinnedModelId: string | undefined;
+	if (providers.some((entry) => entry.id === provider)) {
+		pinnedModelId = pickAllowedValidationModel(
+			provider,
+			allowedModels ?? null,
+			validationOptions,
+		);
+		if (allowedModels?.length && !pinnedModelId) {
+			return undefined;
+		}
+	} else {
+		const carrier = await getCustomCarrierTarget(provider);
+		const candidate = allowedModels?.length
+			? allowedModels
+					.map((modelId) => carrier?.models.get(modelId))
+					.find((externalId) => externalId !== undefined)
+			: carrier?.models.values().next().value;
+		if (!carrier || !candidate) {
+			return undefined;
+		}
+		validationProvider = "custom";
+		validationBaseUrl = carrier.baseUrl;
+		pinnedModelId = candidate;
+	}
+
+	return await validateProviderKey(
+		validationProvider,
+		token,
+		validationBaseUrl,
+		false,
+		validationOptions,
+		pinnedModelId,
+		AbortSignal.timeout(SAVE_VALIDATION_TIMEOUT_MS),
+	);
 }
 
 /**
@@ -539,6 +792,8 @@ async function validateCredentialToken(
 	config: Record<string, string>,
 	region: string | null | undefined,
 	allowedModels?: string[] | null,
+	incomingHeaders?: HeadersInit,
+	providerKeyId?: string,
 ): Promise<void> {
 	// Provider keys in unit tests are fixtures, not live credentials; e2e runs
 	// opt back in so the real upstream path stays covered.
@@ -551,45 +806,16 @@ async function validateCredentialToken(
 		config,
 		region,
 	);
-	const isCatalogueProvider = providers.some((entry) => entry.id === provider);
-	let validationProvider = provider as ProviderId;
-	let validationBaseUrl: string | undefined;
-	let pinnedModelId: string | undefined;
-	if (isCatalogueProvider) {
-		pinnedModelId = pickAllowedValidationModel(
-			provider,
-			allowedModels ?? null,
-			validationOptions,
-		);
-		if (allowedModels?.length && !pinnedModelId) {
-			return;
-		}
-	} else {
-		const carrier = await getCustomCarrierTarget(provider);
-		const candidate = allowedModels?.length
-			? allowedModels
-					.map((modelId) => carrier?.models.get(modelId))
-					.find((externalId) => externalId !== undefined)
-			: carrier?.models.values().next().value;
-		if (!carrier || !candidate) {
-			return;
-		}
-		validationProvider = "custom";
-		validationBaseUrl = carrier.baseUrl;
-		pinnedModelId = candidate;
-	}
-
-	const result = await validateProviderKey(
-		validationProvider,
+	const result = await probeCredentialToken(
+		provider,
 		token,
-		validationBaseUrl,
-		false,
 		validationOptions,
-		pinnedModelId,
-		AbortSignal.timeout(SAVE_VALIDATION_TIMEOUT_MS),
+		allowedModels,
+		incomingHeaders,
+		providerKeyId,
+		region,
 	);
-
-	if (result.valid) {
+	if (!result || result.valid) {
 		return;
 	}
 
@@ -664,7 +890,21 @@ adminProviderCredentials.openapi(getCatalog, async (c) => {
 	// differ from the set actually spending money. Prefer what the gateway
 	// published about itself, and fall back to local env only when there is no
 	// snapshot.
-	const inventory = await readProviderEnvInventory();
+	// Airside listings live only in the DB catalogue; offer them too. Active
+	// custom Airside carriers accept managed credentials too: no env vars, no
+	// settings (their endpoint lives on the carrier registration), and their
+	// model list comes from their approved listings.
+	const [inventory, airsideModelsByProvider, customCarriers] =
+		await Promise.all([
+			readProviderEnvInventory(),
+			listAirsideModelIds(providers.map((provider) => provider.id)),
+			db.query.providerClaim.findMany({
+				where: {
+					status: { eq: "active" },
+					customBaseUrl: { isNotNull: true },
+				},
+			}),
+		]);
 
 	const entries = providers
 		.filter((provider) => provider.id !== "custom")
@@ -678,6 +918,13 @@ adminProviderCredentials.openapi(getCatalog, async (c) => {
 				? (inventory.providers[provider.id] ?? [])
 				: collectProviderEnvCredentials(provider.id);
 			const apiKeyEnvCounts = countEnvCredentialsByVariant(envCredentials);
+			const staticModels = modelsByProvider.get(provider.id) ?? [];
+			const airsideModels = (
+				airsideModelsByProvider.get(provider.id) ?? []
+			).filter((modelId) => !staticModels.includes(modelId));
+			const modelsByKind =
+				modelsByProviderAndKind.get(provider.id) ??
+				createEmptyProviderModelsByKind();
 			return {
 				id: provider.id,
 				name: provider.name,
@@ -686,23 +933,19 @@ adminProviderCredentials.openapi(getCatalog, async (c) => {
 				apiKeyEnvConfigured: apiKeyEnvCounts.default > 0,
 				regions,
 				defaultRegion: regionConfig?.defaultRegion ?? null,
+				regionRequired: getRegionScopedDefaultRegion(provider.id) !== undefined,
 				apiKeyEnvCounts,
 				envCredentials,
 				configKeys: getManagedCredentialConfigKeys(provider.id),
 				exclusiveConfigGroups: getProviderEnvExclusiveGroups(provider.id),
-				models: modelsByProvider.get(provider.id) ?? [],
-				modelsByKind:
-					modelsByProviderAndKind.get(provider.id) ??
-					createEmptyProviderModelsByKind(),
+				models: [...staticModels, ...airsideModels],
+				modelsByKind: {
+					...modelsByKind,
+					text: [...modelsByKind.text, ...airsideModels],
+				},
 			};
 		});
 
-	// Active custom Airside carriers accept managed credentials too: no env
-	// vars, no settings (their endpoint lives on the carrier registration),
-	// and their model list comes from their approved listings.
-	const customCarriers = await db.query.providerClaim.findMany({
-		where: { kind: { eq: "custom" }, status: { eq: "active" } },
-	});
 	const customListings = customCarriers.length
 		? await db.query.providerDraftModel.findMany({
 				where: {
@@ -712,29 +955,32 @@ adminProviderCredentials.openapi(getCatalog, async (c) => {
 				columns: { providerId: true, modelName: true },
 			})
 		: [];
-	const carrierEntries = customCarriers.map((cl) => {
-		const carrierModels = customListings
-			.filter((m) => m.providerId === cl.providerId)
-			.map((m) => m.modelName);
-		return {
-			id: cl.providerId,
-			name: cl.customName ?? cl.providerId,
-			carrier: true,
-			apiKeyEnvVar: null,
-			apiKeyEnvConfigured: false,
-			regions: [],
-			defaultRegion: null,
-			apiKeyEnvCounts: countEnvCredentialsByVariant([]),
-			envCredentials: [],
-			configKeys: [],
-			exclusiveConfigGroups: [],
-			models: carrierModels,
-			modelsByKind: {
-				...createEmptyProviderModelsByKind(),
-				text: carrierModels,
-			},
-		};
-	});
+	const carrierEntries = customCarriers
+		.filter((claim) => !entries.some((entry) => entry.id === claim.providerId))
+		.map((cl) => {
+			const carrierModels = customListings
+				.filter((m) => m.providerId === cl.providerId)
+				.map((m) => m.modelName);
+			return {
+				id: cl.providerId,
+				name: cl.customName ?? cl.providerId,
+				carrier: true,
+				apiKeyEnvVar: null,
+				apiKeyEnvConfigured: false,
+				regions: [],
+				defaultRegion: null,
+				regionRequired: false,
+				apiKeyEnvCounts: countEnvCredentialsByVariant([]),
+				envCredentials: [],
+				configKeys: [],
+				exclusiveConfigGroups: [],
+				models: carrierModels,
+				modelsByKind: {
+					...createEmptyProviderModelsByKind(),
+					text: carrierModels,
+				},
+			};
+		});
 
 	return c.json({
 		providers: [...entries, ...carrierEntries],
@@ -754,8 +1000,10 @@ const listCredentials = createRoute({
 			 * so their lifetime usage and rollup history are still there.
 			 */
 			includeDeleted: z.enum(["true", "false"]).optional(),
-			/** Window `errorSeries` covers; defaults to 1d. */
+			/** Window `errorSeries` covers; defaults to 7d. */
 			errorWindow: errorWindowSchema.optional(),
+			/** Spend display window; defaults to 7d. `all` uses the lifetime counter. */
+			usageWindow: usageWindowSchema.optional(),
 		}),
 	},
 	responses: {
@@ -773,13 +1021,15 @@ const listCredentials = createRoute({
 });
 
 adminProviderCredentials.openapi(listCredentials, async (c) => {
-	const { provider, includeDeleted } = c.req.valid("query");
-	const errorWindow = c.req.valid("query").errorWindow ?? "1d";
+	const { provider, includeDeleted, usageWindow = "7d" } = c.req.valid("query");
+	const errorWindow = c.req.valid("query").errorWindow ?? "7d";
 
 	const rows = await db.query.providerKey.findMany({
 		where: {
 			managed: { eq: true },
-			...(includeDeleted === "true" ? {} : { status: { ne: "deleted" } }),
+			...(includeDeleted === "true"
+				? {}
+				: { status: { notIn: [...REMOVED_PROVIDER_KEY_STATUSES] } }),
 			...(provider ? { provider: { eq: provider } } : {}),
 		},
 		orderBy: {
@@ -794,28 +1044,106 @@ adminProviderCredentials.openapi(listCredentials, async (c) => {
 	});
 
 	const credentialIds = rows.map((row) => row.id);
-	const [recent, daily, bucketed, carrierKeyIds] = await Promise.all([
+	const now = new Date();
+	const [recent, daily, bucketed, context, windowUsage] = await Promise.all([
 		getRecentCredentialStats(credentialIds),
 		getDailyCredentialStats(credentialIds),
-		// The 7d window is the daily series the spend sparkline already loads.
-		errorWindow === "7d"
+		getBucketedCredentialErrorSeries(credentialIds, errorWindow, now),
+		loadCredentialContext(rows),
+		usageWindow === "all"
 			? null
-			: getBucketedCredentialErrorSeries(credentialIds, errorWindow),
-		linkedCarrierKeyIds(),
+			: getCredentialWindowUsage(credentialIds, usageWindow, now),
 	]);
 
 	return c.json({
 		credentials: rows.map((row) => {
 			const last7dDaily = daily.get(row.id) ?? buildEmptyDailySeries();
 			return {
-				...toCredential(row, carrierKeyIds),
+				...toCredential(row, context),
+				windowUsage:
+					windowUsage === null ? row.usage : (windowUsage.get(row.id) ?? "0"),
 				last24h: recent.get(row.id) ?? NO_RECENT_STATS,
 				last7dDaily,
-				errorSeries:
-					bucketed?.get(row.id) ??
-					last7dDaily.map(({ cost: _cost, ...point }) => point),
+				errorSeries: bucketed.get(row.id) ?? [],
 			};
 		}),
+	});
+});
+
+const failingCredentialSchema = z.object({
+	id: z.string(),
+	provider: z.string(),
+	comment: z.string().nullable(),
+	maskedToken: z.string(),
+	/** Requests counted toward the rate: client errors excluded. */
+	requestCount: z.number(),
+	/** Gateway and upstream errors. */
+	errorsCount: z.number(),
+	/** Percent, 0–100. */
+	errorRate: z.number(),
+});
+
+const listFailingCredentials = createRoute({
+	method: "get",
+	path: "/provider-credentials/failing",
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						windowHours: z.number(),
+						thresholdPercent: z.number(),
+						minRequests: z.number(),
+						credentials: z.array(failingCredentialSchema),
+					}),
+				},
+			},
+			description:
+				"Active managed credentials failing nearly every request in the recent window, worst first.",
+		},
+	},
+});
+
+adminProviderCredentials.openapi(listFailingCredentials, async (c) => {
+	const rows = await db.query.providerKey.findMany({
+		where: { managed: { eq: true }, status: { eq: "active" } },
+	});
+	const stats = await getRecentCredentialStats(
+		rows.map((row) => row.id),
+		failingCredentialWindowStart(),
+	);
+
+	const credentials = rows
+		.flatMap((row) => {
+			const recent = stats.get(row.id);
+			const failing =
+				recent &&
+				getFailingCredentialRate({
+					logsCount: recent.requestCount,
+					clientErrorsCount: recent.clientErrorCount,
+					gatewayErrorsCount: recent.gatewayErrorCount,
+					upstreamErrorsCount: recent.upstreamErrorCount,
+				});
+			if (!failing) {
+				return [];
+			}
+			return [
+				{
+					id: row.id,
+					provider: row.provider,
+					comment: row.comment,
+					maskedToken: maskToken(readProviderKey(row), 6, 4),
+					...failing,
+				},
+			];
+		})
+		.sort((a, b) => b.errorRate - a.errorRate || b.errorsCount - a.errorsCount);
+
+	return c.json({
+		windowHours: FAILING_CREDENTIAL_WINDOW_HOURS,
+		thresholdPercent: FAILING_CREDENTIAL_ERROR_RATE,
+		minRequests: FAILING_CREDENTIAL_MIN_REQUESTS,
+		credentials,
 	});
 });
 
@@ -855,7 +1183,10 @@ function hourlyErrorSplitFields() {
  * Buckets are hourly, so the window edge is coarse: the oldest bucket is
  * included whole. That matches the "24h" window the spend charts use.
  */
-async function getRecentCredentialStats(providerKeyIds: string[]) {
+async function getRecentCredentialStats(
+	providerKeyIds: string[],
+	since: Date = getTokenWindowStartDate("1d"),
+) {
 	const stats = new Map<string, z.infer<typeof credentialRecentStatsSchema>>();
 	if (providerKeyIds.length === 0) {
 		return stats;
@@ -878,10 +1209,7 @@ async function getRecentCredentialStats(providerKeyIds: string[]) {
 		.where(
 			and(
 				inArray(tables.providerKeyHourlyStats.providerKeyId, providerKeyIds),
-				gte(
-					tables.providerKeyHourlyStats.hourTimestamp,
-					getTokenWindowStartDate("1d"),
-				),
+				gte(tables.providerKeyHourlyStats.hourTimestamp, since),
 			),
 		)
 		.groupBy(tables.providerKeyHourlyStats.providerKeyId);
@@ -984,26 +1312,28 @@ async function getDailyCredentialStats(providerKeyIds: string[]) {
 
 const HOUR_MS = 60 * 60 * 1000;
 
-/**
- * Hourly request/error counts per credential for the sub-week error windows,
- * from the hourly rollup. One grouped query for every credential, like the
- * daily series. The rollup's grain is the hour, so nothing shorter is offered.
- */
+/** Group the same rolling window as spend; lifetime history uses monthly points. */
 async function getBucketedCredentialErrorSeries(
 	providerKeyIds: string[],
-	window: Exclude<ErrorWindow, "7d">,
+	window: ErrorWindow,
+	now: Date = new Date(),
 ) {
 	const series = new Map<string, CredentialErrorPoint[]>();
 	if (providerKeyIds.length === 0) {
 		return series;
 	}
-
-	const buckets = hourBucketStarts(window === "4h" ? 4 : 24);
 	const stats = tables.providerKeyHourlyStats;
+	const unit = window === "all" ? "month" : getBucketUnitForWindow(window);
+	const bucketExpr =
+		unit === "hour"
+			? sql<Date>`${stats.hourTimestamp}`
+			: unit === "day"
+				? sql<Date>`date_trunc('day', ${stats.hourTimestamp})`
+				: sql<Date>`date_trunc('month', ${stats.hourTimestamp})`;
 	const rows = await db
 		.select({
 			providerKeyId: stats.providerKeyId,
-			bucket: bucketLabel(sql<Date>`${stats.hourTimestamp}`).as("bucket"),
+			bucket: bucketLabel(bucketExpr).as("bucket"),
 			requestCount: sql<number>`COALESCE(SUM(${stats.requestCount}), 0)`.as(
 				"request_count",
 			),
@@ -1016,21 +1346,41 @@ async function getBucketedCredentialErrorSeries(
 		.where(
 			and(
 				inArray(stats.providerKeyId, providerKeyIds),
-				gte(stats.hourTimestamp, buckets[0]),
+				window === "all"
+					? undefined
+					: gte(stats.hourTimestamp, getTokenWindowStartDate(window, now)),
+				lt(stats.hourTimestamp, now),
 			),
 		)
-		.groupBy(stats.providerKeyId, stats.hourTimestamp);
-
-	const byKeyAndBucket = new Map<string, (typeof rows)[number]>();
-	for (const row of rows) {
-		byKeyAndBucket.set(`${row.providerKeyId}:${row.bucket}`, row);
+		.groupBy(stats.providerKeyId, bucketExpr);
+	let buckets: string[];
+	if (window === "all") {
+		const first = rows.reduce(
+			(earliest, row) => (row.bucket < earliest ? row.bucket : earliest),
+			now.toISOString(),
+		);
+		const month = new Date(first);
+		month.setUTCDate(1);
+		month.setUTCHours(0, 0, 0, 0);
+		buckets = [];
+		while (month <= now) {
+			buckets.push(month.toISOString());
+			month.setUTCMonth(month.getUTCMonth() + 1);
+		}
+	} else if (unit === "hour") {
+		buckets = hourBucketStarts(window === "4h" ? 4 : 24, now).map((bucket) =>
+			bucket.toISOString(),
+		);
+	} else {
+		buckets = getWindowBucketTimestamps(window, now);
 	}
-
+	const byKeyAndBucket = new Map(
+		rows.map((row) => [`${row.providerKeyId}:${row.bucket}`, row]),
+	);
 	for (const providerKeyId of providerKeyIds) {
 		series.set(
 			providerKeyId,
-			buckets.map((bucket) => {
-				const date = bucket.toISOString();
+			buckets.map((date) => {
 				const row = byKeyAndBucket.get(`${providerKeyId}:${date}`);
 				return {
 					date,
@@ -1430,6 +1780,8 @@ const getProviderKeyErrorTypes = createRoute({
 		query: z.object({
 			window: providerKeyErrorWindowSchema.default("24h").optional(),
 			includeRetried: z.enum(["true", "false"]).default("true").optional(),
+			/** Mask ids, hashes and long numbers so near-identical errors group (default). */
+			groupSimilar: z.enum(["true", "false"]).optional(),
 		}),
 	},
 	responses: {
@@ -1527,6 +1879,7 @@ adminProviderCredentials.openapi(getProviderKeyErrorTypes, async (c) => {
 		),
 		windowInterval,
 		bucketSeconds,
+		groupSimilar: query.groupSimilar !== "false",
 		extraClauses: [
 			sql`AND ${tables.log.providerKeyId} = ${providerKeyId}`,
 			incidentErrorsClause,
@@ -1701,7 +2054,9 @@ const spendOverviewKeySchema = z.object({
 	region: z.string().nullable(),
 	comment: z.string().nullable(),
 	maskedToken: z.string(),
-	status: z.enum(["active", "inactive", "deleted"]).nullable(),
+	status: z
+		.enum(["active", "inactive", "pending_deletion", "deleted"])
+		.nullable(),
 	/** Lifetime counter the spend limit is enforced against. */
 	usage: z.string(),
 	usageLimit: z.string().nullable(),
@@ -1845,7 +2200,10 @@ adminProviderCredentials.openapi(getSpendOverview, async (c) => {
 		bucket: bucketUnit,
 		buckets: getWindowBucketTimestamps(window),
 		keys: keys
-			.filter((key) => key.status !== "deleted" || totalsByKey.has(key.id))
+			.filter(
+				(key) =>
+					!isRemovedProviderKeyStatus(key.status) || totalsByKey.has(key.id),
+			)
 			.map((key) => {
 				const totals = totalsByKey.get(key.id);
 				return {
@@ -1867,6 +2225,55 @@ adminProviderCredentials.openapi(getSpendOverview, async (c) => {
 	});
 });
 
+const searchCredentialOrganizations = createRoute({
+	method: "get",
+	path: "/provider-credentials/organizations",
+	request: {
+		query: z.object({
+			/** Organization name, billing or member email, or id. */
+			search: z.string().max(200),
+		}),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						organizations: z.array(dedicatedOrganizationSchema),
+					}),
+				},
+			},
+			description: "Organizations a credential can be dedicated to.",
+		},
+	},
+});
+
+const ORGANIZATION_SEARCH_LIMIT = 20;
+
+adminProviderCredentials.openapi(searchCredentialOrganizations, async (c) => {
+	const { search } = c.req.valid("query");
+	const filter = buildOrganizationSearchFilter(search);
+	if (!filter) {
+		return c.json({ organizations: [] });
+	}
+	const organizations = await db
+		.select({
+			id: tables.organization.id,
+			name: tables.organization.name,
+			billingEmail: tables.organization.billingEmail,
+		})
+		.from(tables.organization)
+		.where(
+			and(
+				filter,
+				sql`${tables.organization.status} IS DISTINCT FROM 'deleted'`,
+			),
+		)
+		.orderBy(asc(tables.organization.name), asc(tables.organization.id))
+		.limit(ORGANIZATION_SEARCH_LIMIT);
+	return c.json({ organizations });
+});
+
 const createCredential = createRoute({
 	method: "post",
 	path: "/provider-credentials",
@@ -1879,12 +2286,17 @@ const createCredential = createRoute({
 						token: z.string().min(1),
 						comment: z.string().max(500).optional(),
 						variant: variantSchema.optional(),
+						selectionStrategy: selectionStrategySchema.optional(),
 						region: z.string().max(64).optional(),
 						config: z.record(z.string(), z.string()).optional(),
 						usageLimit: createNullableLimitSchema("Usage limit").optional(),
 						allowedModels: allowedModelsSchema,
 						modelSyncEnabled: z.boolean().optional(),
+						forwardSafetyIdentifier: z.boolean().optional(),
+						...providerKeyRateLimitsInputShape,
 						skipValidation: z.boolean().optional(),
+						/** Organizations this credential is dedicated to; empty or null = shared. */
+						dedicatedOrganizationIds: dedicatedOrganizationIdsSchema,
 						/**
 						 * Custom carriers only: serve the carrier with this key,
 						 * retiring its current provider key. A carrier without one
@@ -1913,13 +2325,23 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 	const body = c.req.valid("json");
 	const config = normalizeConfig(body.config);
 	const allowedModels = normalizeAllowedModels(body.allowedModels);
+	const region = body.region?.trim() || null;
+	const dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
+		body.dedicatedOrganizationIds,
+	);
+	assertDedicatedVariant(dedicatedOrganizationIds, body.variant ?? "default");
 
 	await validateConfig(body.provider, config);
-	validateRegion(body.provider, body.region?.trim() || null);
+	validateRegion(body.provider, region, { required: true });
 	await validateManagedAllowedModels(
 		body.provider,
 		allowedModels,
-		managedCredentialValidationOptions(body.provider, config, body.region),
+		managedCredentialValidationOptions(body.provider, config, region),
+	);
+	await validateManagedAllowedModels(
+		body.provider,
+		modelRateLimitModelIds(normalizeModelRateLimits(body.modelRateLimits)),
+		managedCredentialValidationOptions(body.provider, config, region),
 	);
 
 	if (!body.skipValidation) {
@@ -1927,8 +2349,9 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 			body.provider,
 			body.token,
 			config,
-			body.region,
+			region,
 			allowedModels,
+			c.req.raw.headers,
 		);
 	}
 
@@ -1939,10 +2362,6 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		body.provider === "custom"
 			? undefined
 			: await findActiveCustomCarrier(body.provider);
-	// The carrier's testing key runs preflights; it never serves traffic.
-	if (carrier) {
-		assertNotTestingKey(carrier, body.token);
-	}
 	const created = await cdb.transaction(async (tx) => {
 		const [row] = await tx
 			.insert(tables.providerKey)
@@ -1960,11 +2379,15 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				tokenHash: getApiKeyFingerprint(body.token),
 				comment: body.comment?.trim() || null,
 				variant: body.variant ?? "default",
-				region: body.region?.trim() || null,
+				dedicatedOrganizationIds,
+				selectionStrategy: body.selectionStrategy ?? "ordered",
+				region,
 				config,
 				usageLimit: body.usageLimit ?? null,
 				allowedModels,
 				modelSyncEnabled: body.modelSyncEnabled ?? true,
+				forwardSafetyIdentifier: body.forwardSafetyIdentifier ?? true,
+				...providerKeyRateLimitUpdates(body),
 			})
 			.returning();
 		// A custom carrier is served by the key its claim points at: an admin
@@ -1988,12 +2411,15 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		credentialId: created.id,
 		provider: created.provider,
 		variant: created.variant,
+		dedicatedOrganizationIds: created.dedicatedOrganizationIds ?? undefined,
 		region: created.region ?? undefined,
 		userId: user.id,
 	});
 
 	return c.json(
-		{ credential: toCredential(created, await linkedCarrierKeyIds()) },
+		{
+			credential: toCredential(created, await loadCredentialContext([created])),
+		},
 		201,
 	);
 });
@@ -2010,6 +2436,7 @@ const updateCredential = createRoute({
 						token: z.string().min(1).optional(),
 						comment: z.string().max(500).nullable().optional(),
 						variant: variantSchema.optional(),
+						selectionStrategy: selectionStrategySchema.optional(),
 						region: z.string().max(64).nullable().optional(),
 						status: statusSchema.optional(),
 						config: z.record(z.string(), z.string()).optional(),
@@ -2021,7 +2448,11 @@ const updateCredential = createRoute({
 						 */
 						allowedModelsBase: allowedModelsSchema,
 						modelSyncEnabled: z.boolean().optional(),
+						forwardSafetyIdentifier: z.boolean().optional(),
+						...providerKeyRateLimitsInputShape,
 						skipValidation: z.boolean().optional(),
+						/** Organizations this credential is dedicated to; empty or null = shared. */
+						dedicatedOrganizationIds: dedicatedOrganizationIdsSchema,
 					}),
 				},
 			},
@@ -2048,21 +2479,43 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		where: {
 			id: { eq: id },
 			managed: { eq: true },
-			status: { ne: "deleted" },
 		},
 	});
 
 	if (!existing) {
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
-	if (body.token !== undefined && existing.provider !== "custom") {
-		const carrier = await findActiveCustomCarrier(existing.provider);
-		if (carrier) {
-			assertNotTestingKey(carrier, body.token);
-		}
+	const region =
+		body.region !== undefined ? body.region?.trim() || null : existing.region;
+
+	// Soft-deleted credentials stay editable (e.g. renamed for the history they
+	// are kept for), but never move back into rotation.
+	const wasDeleted = isRemovedProviderKeyStatus(existing.status);
+	if (wasDeleted && body.status !== undefined) {
+		throw new HTTPException(400, {
+			message: "A deleted credential cannot change status.",
+		});
+	}
+	// A credential pending deletion still serves conversations pinned to it by
+	// replayed reasoning, which only verifies on the exact account that
+	// produced it — so what it sends upstream must not change until teardown.
+	if (
+		existing.status === "pending_deletion" &&
+		(body.token !== undefined ||
+			body.config !== undefined ||
+			body.region !== undefined ||
+			body.variant !== undefined ||
+			body.dedicatedOrganizationIds !== undefined ||
+			body.allowedModels !== undefined)
+	) {
+		throw new HTTPException(400, {
+			message:
+				"A credential pending deletion cannot change its token, config, region, variant, dedicated organizations or allowed models.",
+		});
 	}
 
-	const updates: Partial<typeof tables.providerKey.$inferInsert> = {};
+	const updates: Partial<typeof tables.providerKey.$inferInsert> =
+		providerKeyRateLimitUpdates(body);
 
 	if (body.config !== undefined) {
 		const config = normalizeConfig(body.config);
@@ -2071,7 +2524,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	}
 
 	if (body.region !== undefined) {
-		validateRegion(existing.provider, body.region?.trim() || null);
+		validateRegion(existing.provider, region, { required: true });
 	}
 
 	if (body.allowedModels !== undefined) {
@@ -2096,7 +2549,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			managedCredentialValidationOptions(
 				existing.provider,
 				updates.config ?? existing.config ?? {},
-				body.region !== undefined ? body.region : existing.region,
+				region,
 			),
 		);
 		updates.allowedModels = allowedModels;
@@ -2109,6 +2562,18 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 				].filter((modelId) => !allowedModels.includes(modelId))
 			: [];
 		updates.modelSyncExcluded = excluded.length > 0 ? excluded : null;
+	}
+
+	if (updates.modelRateLimits !== undefined) {
+		await validateManagedAllowedModels(
+			existing.provider,
+			modelRateLimitModelIds(updates.modelRateLimits, existing.modelRateLimits),
+			managedCredentialValidationOptions(
+				existing.provider,
+				updates.config ?? existing.config ?? {},
+				region,
+			),
+		);
 	}
 
 	// A new token, a changed config and a changed region all alter what the
@@ -2129,10 +2594,12 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			existing.provider,
 			body.token ?? readProviderKey(existing),
 			updates.config ?? existing.config ?? {},
-			body.region !== undefined ? body.region : existing.region,
+			region,
 			body.allowedModels !== undefined
 				? (updates.allowedModels ?? null)
 				: existing.allowedModels,
+			c.req.raw.headers,
+			body.token === undefined ? existing.id : undefined,
 		);
 	}
 
@@ -2152,8 +2619,28 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (body.variant !== undefined) {
 		updates.variant = body.variant;
 	}
+	if (body.dedicatedOrganizationIds !== undefined) {
+		updates.dedicatedOrganizationIds = await normalizeDedicatedOrganizationIds(
+			body.dedicatedOrganizationIds,
+			existing.dedicatedOrganizationIds,
+		);
+	}
+	if (
+		body.dedicatedOrganizationIds !== undefined ||
+		body.variant !== undefined
+	) {
+		assertDedicatedVariant(
+			updates.dedicatedOrganizationIds !== undefined
+				? updates.dedicatedOrganizationIds
+				: existing.dedicatedOrganizationIds,
+			updates.variant ?? existing.variant,
+		);
+	}
+	if (body.selectionStrategy !== undefined) {
+		updates.selectionStrategy = body.selectionStrategy;
+	}
 	if (body.region !== undefined) {
-		updates.region = body.region?.trim() || null;
+		updates.region = region;
 	}
 	if (body.status !== undefined) {
 		updates.status = body.status;
@@ -2163,6 +2650,9 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	}
 	if (body.modelSyncEnabled !== undefined) {
 		updates.modelSyncEnabled = body.modelSyncEnabled;
+	}
+	if (body.forwardSafetyIdentifier !== undefined) {
+		updates.forwardSafetyIdentifier = body.forwardSafetyIdentifier;
 	}
 
 	// Reactivating an over-limit credential without raising or clearing the
@@ -2185,13 +2675,28 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 
 	if (Object.keys(updates).length === 0) {
 		return c.json({
-			credential: toCredential(existing, await linkedCarrierKeyIds()),
+			credential: toCredential(
+				existing,
+				await loadCredentialContext([existing]),
+			),
 		});
 	}
 
-	// status <> 'deleted' repeats the read's predicate so a concurrent delete
-	// cannot have this write resurrect (or rotate the token of) a row that was
-	// soft-deleted between the read above and this statement.
+	// A dedicated credential must keep the default variant. When only one of the
+	// two is written, pin the other to a compatible value so a concurrent
+	// update of it cannot commit the combination validated against above.
+	const dedicationGuard =
+		updates.variant !== undefined &&
+		updates.variant !== "default" &&
+		updates.dedicatedOrganizationIds === undefined
+			? isNull(tables.providerKey.dedicatedOrganizationIds)
+			: updates.dedicatedOrganizationIds && updates.variant === undefined
+				? eq(tables.providerKey.variant, "default")
+				: undefined;
+
+	// The status predicate pins the deleted-or-not state the read saw, so a
+	// concurrent delete cannot have this write resurrect (or rotate the token
+	// of) a row soft-deleted between the read above and this statement.
 	const [updated] = await cdb
 		.update(tables.providerKey)
 		.set(updates)
@@ -2199,12 +2704,25 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			and(
 				eq(tables.providerKey.id, id),
 				eq(tables.providerKey.managed, true),
-				ne(tables.providerKey.status, "deleted"),
+				wasDeleted
+					? inArray(tables.providerKey.status, [
+							...REMOVED_PROVIDER_KEY_STATUSES,
+						])
+					: notInArray(tables.providerKey.status, [
+							...REMOVED_PROVIDER_KEY_STATUSES,
+						]),
+				dedicationGuard,
 			),
 		)
 		.returning();
 
 	if (!updated) {
+		if (dedicationGuard) {
+			throw new HTTPException(409, {
+				message:
+					"The credential's audience or dedicated organizations changed while saving. Reload and try again.",
+			});
+		}
 		throw new HTTPException(404, { message: "Credential not found" });
 	}
 
@@ -2216,7 +2734,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	});
 
 	return c.json({
-		credential: toCredential(updated, await linkedCarrierKeyIds()),
+		credential: toCredential(updated, await loadCredentialContext([updated])),
 	});
 });
 
@@ -2238,6 +2756,7 @@ const credentialUnderTestSchema = z.object({
 
 interface CredentialUnderTest {
 	provider: string;
+	providerKeyId?: string;
 	token: string;
 	config: Record<string, string>;
 	region: string | null;
@@ -2253,7 +2772,7 @@ async function resolveCredentialUnderTest(
 			where: {
 				id: { eq: body.credentialId },
 				managed: { eq: true },
-				status: { ne: "deleted" },
+				status: { notIn: [...REMOVED_PROVIDER_KEY_STATUSES] },
 			},
 		});
 		if (!credential) {
@@ -2306,6 +2825,7 @@ async function resolveCredentialUnderTest(
 
 	return {
 		provider,
+		providerKeyId: explicitToken ? undefined : credential?.id,
 		token,
 		config,
 		region,
@@ -2369,19 +2889,38 @@ adminProviderCredentials.openapi(selfTestCredential, async (c) => {
 		});
 	}
 
-	const result = await validateProviderKey(
-		target.customCarrier ? "custom" : (target.provider as ProviderId),
-		target.token,
-		target.customCarrier?.baseUrl,
-		false,
-		managedCredentialValidationOptions(
-			target.provider,
-			target.config,
-			target.region,
-		),
-		customCarrierModel?.[1],
-		AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS),
+	const validationOptions = managedCredentialValidationOptions(
+		target.provider,
+		target.config,
+		target.region,
 	);
+	// A provider served only through Airside listings has no static
+	// validation model, so probe one of its listings instead.
+	const result =
+		(await validateAirsideKey(
+			target.provider,
+			target.token,
+			undefined,
+			customCarrierModel ? [customCarrierModel[0]] : null,
+			{
+				providerKeyOptions: validationOptions,
+				skipEnvVars: true,
+				useGateway: true,
+				providerKeyId: target.providerKeyId,
+				region: target.region,
+				incomingHeaders: c.req.raw.headers,
+				abortSignal: AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS),
+			},
+		)) ??
+		(await validateProviderKey(
+			target.customCarrier ? "custom" : (target.provider as ProviderId),
+			target.token,
+			target.customCarrier?.baseUrl,
+			false,
+			validationOptions,
+			customCarrierModel?.[1],
+			AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS),
+		));
 
 	return c.json({
 		valid: result.valid,
@@ -2462,6 +3001,18 @@ adminProviderCredentials.openapi(verifyCredentialModels, async (c) => {
 		target.region,
 	);
 
+	const airsideModelIds = new Set(
+		target.customCarrier
+			? []
+			: ((
+					await listAirsideModelIds(
+						[target.provider],
+						new Date(),
+						target.region,
+					)
+				).get(target.provider) ?? []),
+	);
+
 	type VerifyResult = z.infer<typeof verifyModelsResultSchema>;
 
 	const verifyOne = async (modelId: string): Promise<VerifyResult> => {
@@ -2478,15 +3029,26 @@ adminProviderCredentials.openapi(verifyCredentialModels, async (c) => {
 			if (isCredentialTestEnv()) {
 				return { model: modelId, inCatalog: true, valid: true };
 			}
-			const result = await validateProviderKey(
-				"custom",
+			const result = await validateAirsideKey(
+				target.provider,
 				target.token,
-				target.customCarrier.baseUrl,
-				false,
 				undefined,
-				externalId,
-				AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS),
+				[modelId],
+				{
+					providerKeyOptions: validationOptions,
+					skipEnvVars: true,
+					useGateway: true,
+					providerKeyId: target.providerKeyId,
+					region: target.region,
+					incomingHeaders: c.req.raw.headers,
+					abortSignal: AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS),
+				},
 			);
+			if (!result) {
+				throw new HTTPException(503, {
+					message: "The carrier deployment is unavailable for verification.",
+				});
+			}
 			return {
 				model: modelId,
 				inCatalog: true,
@@ -2497,13 +3059,58 @@ adminProviderCredentials.openapi(verifyCredentialModels, async (c) => {
 					: undefined,
 			};
 		}
+		if (airsideModelIds.has(modelId)) {
+			if (isCredentialTestEnv()) {
+				return { model: modelId, inCatalog: true, valid: true };
+			}
+			const result = await validateAirsideKey(
+				target.provider,
+				target.token,
+				undefined,
+				[modelId],
+				{
+					providerKeyOptions: validationOptions,
+					skipEnvVars: true,
+					useGateway: true,
+					providerKeyId: target.providerKeyId,
+					region: target.region,
+					incomingHeaders: c.req.raw.headers,
+					abortSignal: AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS),
+				},
+			);
+			if (result) {
+				return {
+					model: modelId,
+					inCatalog: true,
+					valid: result.valid,
+					error: result.error
+						? redactToken(result.error, target.token)
+						: undefined,
+				};
+			}
+		}
 		return await probeProviderKeyModel({
 			provider: target.provider,
 			token: target.token,
 			modelId,
 			validationOptions,
 			skipLiveProbe: isCredentialTestEnv(),
-			validate: validateProviderKey,
+			validate: async (...args: Parameters<typeof validateProviderKey>) =>
+				(await validateAirsideKey(
+					target.provider,
+					target.token,
+					args[2],
+					[modelId],
+					{
+						providerKeyOptions: validationOptions,
+						skipEnvVars: true,
+						useGateway: true,
+						providerKeyId: target.providerKeyId,
+						region: target.region,
+						incomingHeaders: c.req.raw.headers,
+						abortSignal: args[6] ?? AbortSignal.timeout(MODEL_PROBE_TIMEOUT_MS),
+					},
+				)) ?? (await validateProviderKey(...args)),
 		});
 	};
 
@@ -2578,14 +3185,18 @@ adminProviderCredentials.openapi(modelSyncHistory, async (c) => {
 		.limit(60);
 
 	return c.json({
-		entries: rows.map((row) => ({
-			id: row.id,
-			createdAt: row.createdAt,
-			probed: row.metadata?.probed ?? 0,
-			skipped: row.metadata?.skipped ?? 0,
-			added: row.metadata?.added ?? [],
-			failed: row.metadata?.failed ?? [],
-		})),
+		entries: rows.map((row) => {
+			const metadata =
+				row.metadata && "probed" in row.metadata ? row.metadata : null;
+			return {
+				id: row.id,
+				createdAt: row.createdAt,
+				probed: metadata?.probed ?? 0,
+				skipped: metadata?.skipped ?? 0,
+				added: metadata?.added ?? [],
+				failed: metadata?.failed ?? [],
+			};
+		}),
 	});
 });
 
@@ -2614,15 +3225,33 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 	// Soft delete: request logs reference provider-key ids for health tracking
 	// and attribution, so the row must survive. The status predicate makes a
 	// repeat delete report 404 instead of succeeding against an already-deleted
-	// row.
+	// row. The credential first enters its teardown grace period, where it
+	// only serves conversations pinned to it by replayed reasoning.
+	const existing = await db.query.providerKey.findFirst({
+		where: {
+			id: { eq: id },
+			managed: { eq: true },
+			status: { notIn: [...REMOVED_PROVIDER_KEY_STATUSES] },
+		},
+		columns: { provider: true, status: true },
+	});
+	if (!existing) {
+		throw new HTTPException(404, { message: "Credential not found" });
+	}
+	const status = deletedProviderKeyStatus(existing);
 	const [deleted] = await cdb
 		.update(tables.providerKey)
-		.set({ status: "deleted" })
+		.set({
+			status,
+			deletionRequestedAt: status === "pending_deletion" ? new Date() : null,
+		})
 		.where(
 			and(
 				eq(tables.providerKey.id, id),
 				eq(tables.providerKey.managed, true),
-				ne(tables.providerKey.status, "deleted"),
+				notInArray(tables.providerKey.status, [
+					...REMOVED_PROVIDER_KEY_STATUSES,
+				]),
 			),
 		)
 		.returning({ id: tables.providerKey.id });
@@ -2680,6 +3309,35 @@ const reorderCredentials = createRoute({
 	},
 });
 
+async function getCredentialWindowUsage(
+	providerKeyIds: string[],
+	window: Exclude<z.infer<typeof usageWindowSchema>, "all">,
+	now: Date = new Date(),
+) {
+	if (providerKeyIds.length === 0) {
+		return new Map<string, string>();
+	}
+	const stats = tables.providerKeyHourlyStats;
+	const rows = await db
+		.select({
+			providerKeyId: stats.providerKeyId,
+			usage:
+				sql<string>`COALESCE(SUM(CAST(CAST(${stats.cost} AS DOUBLE PRECISION) AS NUMERIC)), 0)::text`.as(
+					"usage",
+				),
+		})
+		.from(stats)
+		.where(
+			and(
+				inArray(stats.providerKeyId, providerKeyIds),
+				gte(stats.hourTimestamp, getTokenWindowStartDate(window, now)),
+				lt(stats.hourTimestamp, now),
+			),
+		)
+		.groupBy(stats.providerKeyId);
+	return new Map(rows.map((row) => [row.providerKeyId, row.usage]));
+}
+
 /**
  * Sets the order the gateway tries a provider's managed credentials.
  *
@@ -2705,7 +3363,7 @@ adminProviderCredentials.openapi(reorderCredentials, async (c) => {
 		where: {
 			managed: { eq: true },
 			provider: { eq: provider },
-			status: { ne: "deleted" },
+			status: { notIn: [...REMOVED_PROVIDER_KEY_STATUSES] },
 		},
 		columns: { id: true },
 	});
@@ -2737,7 +3395,9 @@ adminProviderCredentials.openapi(reorderCredentials, async (c) => {
 				inArray(tables.providerKey.id, credentialIds),
 				eq(tables.providerKey.managed, true),
 				eq(tables.providerKey.provider, provider),
-				ne(tables.providerKey.status, "deleted"),
+				notInArray(tables.providerKey.status, [
+					...REMOVED_PROVIDER_KEY_STATUSES,
+				]),
 			),
 		)
 		.returning();
@@ -2749,12 +3409,12 @@ adminProviderCredentials.openapi(reorderCredentials, async (c) => {
 	});
 
 	const byId = new Map(updated.map((row) => [row.id, row]));
-	const carrierKeyIds = await linkedCarrierKeyIds();
+	const context = await loadCredentialContext(updated);
 	return c.json({
 		credentials: credentialIds
 			.map((id) => byId.get(id))
 			.filter((row): row is (typeof updated)[number] => row !== undefined)
-			.map((row) => toCredential(row, carrierKeyIds)),
+			.map((row) => toCredential(row, context)),
 	});
 });
 

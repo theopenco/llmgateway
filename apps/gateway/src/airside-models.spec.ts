@@ -3,8 +3,21 @@ import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { and, db, eq, tables } from "@llmgateway/db";
-import { models } from "@llmgateway/models";
+import {
+	and,
+	cdb,
+	db,
+	eq,
+	tables,
+	getEffectiveProviders,
+} from "@llmgateway/db";
+import {
+	getReferenceContextSize,
+	getReferenceMaxOutput,
+	models,
+	providers,
+	type ProviderDefinition,
+} from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
@@ -24,6 +37,7 @@ import {
 
 import type {
 	BaseMessage,
+	ModelDefinition,
 	ProviderApiFormat,
 	ToolChoiceMode,
 } from "@llmgateway/models";
@@ -54,6 +68,11 @@ describe("airside-listed models", () => {
 			req.on("data", (chunk) => (body += chunk));
 			req.on("end", () => {
 				const parsed = JSON.parse(body || "{}") as Record<string, unknown>;
+				// An endpoint that searched but reports it only through the pages
+				// it injected into the prompt, as SCX does with the tool shape.
+				const promptTokens = req.url?.startsWith("/search-context/")
+					? 60_000
+					: 1000;
 				captured.push({
 					url: req.url ?? "",
 					headers: req.headers,
@@ -206,7 +225,7 @@ describe("airside-listed models", () => {
 						{
 							choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
 							usage: {
-								prompt_tokens: 1000,
+								prompt_tokens: promptTokens,
 								completion_tokens: 500,
 								total_tokens: 1500,
 							},
@@ -233,7 +252,7 @@ describe("airside-listed models", () => {
 							},
 						],
 						usage: {
-							prompt_tokens: 1000,
+							prompt_tokens: promptTokens,
 							completion_tokens: 500,
 							total_tokens: 1500,
 						},
@@ -348,7 +367,7 @@ describe("airside-listed models", () => {
 
 	test("resolves an Airside listing registered under a static alias", async () => {
 		await materializeTestMapping({
-			providerId: "glacier",
+			providerId: "quartz",
 			modelId: "nano banana pro",
 			externalId: "gemini-3-pro-image-carrier",
 			inputPrice: "2e-6",
@@ -364,9 +383,57 @@ describe("airside-listed models", () => {
 		});
 		expect(resolution?.pricingMappings).toHaveLength(1);
 		expect(resolution?.pricingMappings[0]).toMatchObject({
-			providerId: "glacier",
+			providerId: "quartz",
 			externalId: "gemini-3-pro-image-carrier",
 		});
+	});
+
+	test("rejects a pin to a deactivated listing instead of rerouting", async () => {
+		await materializeTestMapping({
+			providerId: "quartz",
+			modelId: "nano banana pro",
+			externalId: "gemini-3-pro-image-carrier",
+			inputPrice: "2e-6",
+			outputPrice: "12e-6",
+		});
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deactivatedAt: new Date(Date.now() - 60_000) })
+			.where(
+				and(
+					eq(tables.modelProviderMapping.modelId, "nano banana pro"),
+					eq(tables.modelProviderMapping.providerId, "quartz"),
+				),
+			);
+		await clearCache();
+
+		await expect(resolveAirsideModel("quartz/nano banana pro")).rejects.toThrow(
+			"Provider quartz no longer serves model",
+		);
+	});
+
+	test("omits the unpinned-retry hint when no listing is active", async () => {
+		await materializeTestMapping({
+			providerId: "quartz",
+			modelId: "solo-carrier-model",
+			modelName: "Solo Carrier Model",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+		});
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deactivatedAt: new Date(Date.now() - 60_000) })
+			.where(eq(tables.modelProviderMapping.modelId, "solo-carrier-model"));
+		await clearCache();
+
+		const error: unknown = await resolveAirsideModel(
+			"quartz/solo-carrier-model",
+		).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toContain(
+			"the mapping has been deactivated.",
+		);
+		expect((error as Error).message).not.toContain("without a provider prefix");
 	});
 
 	async function setup(
@@ -1029,6 +1096,43 @@ describe("airside-listed models", () => {
 		expect(captured).toHaveLength(0);
 	});
 
+	test("bounds a listing's self-reported max output by the catalogue cap", async () => {
+		// A listing that declares its whole window as output (or no cap) would
+		// let clients request `window - prompt estimate` tokens, which overflows
+		// the window whenever their estimate is low.
+		const modelName = "claude-haiku-4-5";
+		const reference = getReferenceMaxOutput(modelName)!;
+		expect(reference).toBeLessThan(128000);
+		const token = "airside-max-output-token";
+		await setup(token, { modelName, maxOutput: 128000 });
+		await clearCache();
+
+		const mappedRes = await app.request("/v1/models?mapped=true");
+		const mapped = (await mappedRes.json()) as {
+			data: { id: string; max_output?: number }[];
+		};
+		expect(
+			mapped.data.find((m) => m.id === `mistral/${modelName}`)?.max_output,
+		).toBe(reference);
+
+		const res = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({
+				model: `mistral/${modelName}`,
+				max_tokens: reference + 1,
+				messages: [{ role: "user", content: "Say hi" }],
+			}),
+		});
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.message).toContain(`(${reference})`);
+		expect(captured).toHaveLength(0);
+	});
+
 	async function createDynamicRoute(
 		token: string,
 		model = "mistral-small-2506",
@@ -1239,7 +1343,8 @@ describe("airside-listed models", () => {
 			modelId: "ling-3.0-flash",
 			inputPrice: "2e-6",
 			outputPrice: "1e-5",
-			contextSize: 128000,
+			// The full window, or bare-id fallback would skip it.
+			contextSize: getReferenceContextSize("ling-3.0-flash"),
 		});
 
 		const requestId = "airside-fallback-req-1";
@@ -1275,9 +1380,11 @@ describe("airside-listed models", () => {
 			providerId?: string;
 			basePath?: string;
 			externalId?: string;
+			contextSize?: number;
 		} = {},
 	) {
 		const modelId = options.modelId ?? "sky-large";
+		const contextSize = options.contextSize ?? 64000;
 		const providerId = options.providerId ?? "acme-sky";
 		captured = [];
 		await clearCache();
@@ -1316,7 +1423,7 @@ describe("airside-listed models", () => {
 			externalId: modelId,
 			apiFormat: options.apiFormat ?? "openai-chat-completions",
 			displayName: modelId === "gpt-5.6-luna" ? "GPT 5.6 Luna" : "Sky Large",
-			contextSize: 64000,
+			contextSize,
 			streaming: true,
 			status: "active",
 		});
@@ -1338,7 +1445,7 @@ describe("airside-listed models", () => {
 			outputPrice: "9e-6",
 			providerName: "Acme Sky",
 			modelName: "Sky Large",
-			contextSize: 64000,
+			contextSize,
 		});
 		if (options.managedCredential !== false) {
 			await db.insert(tables.providerKey).values({
@@ -1459,6 +1566,49 @@ describe("airside-listed models", () => {
 		const secondLog = await waitForLogByRequestId("airside-second-request");
 		expect(secondLog?.usedProvider).toBe("acme-sky");
 		expect(secondLog?.routingMetadata?.selectionReason).toBe("session-sticky");
+	});
+
+	test("bare-id routing skips a listing far below the model's context window", async () => {
+		const token = "airside-context-tier";
+		await setupCustomCarrier(token);
+		await setupCustomCarrier("airside-tier-cloud", {
+			providerId: "acme-cloud",
+		});
+		await setupCustomCarrier("airside-tier-third", {
+			providerId: "acme-third",
+		});
+		for (const providerId of ["acme-cloud", "acme-third"]) {
+			await materializeTestMapping({
+				providerId,
+				modelId: "sky-large",
+				apiFormat: "openai-chat-completions",
+				inputPrice: "30e-6",
+				outputPrice: "90e-6",
+				contextSize: 256000,
+			});
+		}
+		for (const providerId of ["acme-sky", "acme-cloud", "acme-third"]) {
+			await setRoutingUptime("sky-large", providerId, 100);
+		}
+		await clearCache();
+
+		const bare = await carrierRequest(token, "sky-large");
+		expect(bare.status, await bare.text()).toBe(200);
+		const bareLog = await waitForLogByRequestId(`${token}-request`);
+		expect(["acme-cloud", "acme-third"]).toContain(bareLog?.usedProvider);
+		expect(
+			bareLog?.routingMetadata?.filteredProviders?.find(
+				(filtered) => filtered.providerId === "acme-sky",
+			)?.codes,
+		).toContain("context_size");
+
+		const pinned = await carrierRequest(
+			"airside-tier-cloud",
+			"acme-sky/sky-large",
+		);
+		expect(pinned.status, await pinned.text()).toBe(200);
+		const pinnedLog = await waitForLogByRequestId("airside-tier-cloud-request");
+		expect(pinnedLog?.usedProvider).toBe("acme-sky");
 	});
 
 	test.each([false, true])(
@@ -2050,9 +2200,11 @@ describe("airside-listed models", () => {
 		async ({ fromAirside, stream }) => {
 			const token = `airside-catalogue-${fromAirside}-${stream}`;
 			const modelId = "gpt-5.6-luna";
+			// Both serve the full window, or bare-id fallback would skip one.
 			await setupCustomCarrier(token, {
 				modelId,
 				basePath: fromAirside ? "/fail" : "/carrier",
+				contextSize: getReferenceContextSize(modelId),
 			});
 			await materializeTestMapping({
 				providerId: "openai",
@@ -2060,7 +2212,7 @@ describe("airside-listed models", () => {
 				apiFormat: "openai-chat-completions",
 				inputPrice: fromAirside ? "30e-6" : "0.3e-6",
 				outputPrice: fromAirside ? "90e-6" : "0.9e-6",
-				contextSize: 64000,
+				contextSize: getReferenceContextSize(modelId),
 			});
 			await db.insert(tables.providerKey).values({
 				id: `${token}-openai`,
@@ -2268,6 +2420,102 @@ describe("airside-listed models", () => {
 		});
 		expect(bare.status).toBe(200);
 	});
+
+	test.each([false, true])(
+		"forwards web search in the listing's declared format and bills only on evidence (stream: %s)",
+		async (stream) => {
+			const token = `airside-web-search-${stream}`;
+			const send = async (requestId: string, body: Record<string, unknown>) => {
+				const res = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: `Bearer ${token}`,
+						"x-no-fallback": "true",
+						"x-request-id": requestId,
+					},
+					body: JSON.stringify({
+						model: "acme-sky/sky-large",
+						stream,
+						...body,
+					}),
+				});
+				expect(res.status).toBe(200);
+				await res.text();
+				return await waitForLogByRequestId(requestId);
+			};
+			const useBasePath = async (basePath: string) => {
+				await db
+					.update(tables.providerClaim)
+					.set({ customBaseUrl: upstreamUrl + basePath })
+					.where(eq(tables.providerClaim.id, `${token}-claim`));
+				await clearCache();
+			};
+			await setupCustomCarrier(token);
+			await db
+				.update(tables.modelProviderMapping)
+				.set({
+					webSearch: true,
+					webSearchFormat: "web_search_tool",
+					webSearchPrice: "0.01",
+				})
+				.where(
+					and(
+						eq(tables.modelProviderMapping.providerId, "acme-sky"),
+						eq(tables.modelProviderMapping.modelId, "sky-large"),
+					),
+				);
+			await clearCache();
+
+			// OpenAI's web_search_options plus a forced tool_choice arrive as
+			// the tool shape with "required"; nothing in the reply shows a
+			// search, so none is billed.
+			const unsearched = await send(`${token}-1`, {
+				messages: [{ role: "user", content: "What is 2+2?" }],
+				web_search_options: { search_context_size: "low" },
+				tool_choice: { type: "web_search" },
+			});
+			expect(captured.at(-1)?.body).toMatchObject({
+				tools: [{ type: "web_search", search_context_size: "low" }],
+				tool_choice: "required",
+			});
+			expect(captured.at(-1)?.body).not.toHaveProperty("web_search_options");
+			expect(Number(unsearched?.webSearchCost ?? 0)).toBe(0);
+
+			// An offered tool goes out without tool_choice; the injected pages
+			// in the prompt are the evidence that bills it.
+			await useBasePath("/search-context");
+			const searched = await send(`${token}-2`, {
+				messages: [{ role: "user", content: "Bitcoin price today?" }],
+				tools: [{ type: "web_search" }],
+			});
+			expect(captured.at(-1)?.body.tool_choice).toBeUndefined();
+			expect(Number(searched?.webSearchCost)).toBeCloseTo(0.01, 6);
+
+			// Responses API callers reach the same shape.
+			const responses = await app.request("/v1/responses", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${token}`,
+					"x-no-fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "acme-sky/sky-large",
+					stream,
+					input: "Bitcoin price today?",
+					tools: [{ type: "web_search_preview" }],
+					tool_choice: { type: "web_search_preview" },
+				}),
+			});
+			expect(responses.status).toBe(200);
+			await responses.text();
+			expect(captured.at(-1)?.body).toMatchObject({
+				tools: [{ type: "web_search" }],
+				tool_choice: "required",
+			});
+		},
+	);
 
 	test("custom carrier without a managed credential fails with a clear error", async () => {
 		await setupCustomCarrier("airside-nocred-token", {
@@ -2530,5 +2778,159 @@ describe("airside-listed models", () => {
 		});
 		expect(res.status).toBe(400);
 		expect(captured).toHaveLength(0);
+	});
+	test("resolves a pinned canonical alias on an Airside-only carrier", async () => {
+		const canonical = (models as readonly ModelDefinition[]).find(
+			(model) => model.aliases?.length,
+		);
+		expect(canonical).toBeDefined();
+		await setupCustomCarrier("airside-alias-token", { modelId: canonical!.id });
+		const resolution = await resolveAirsideModel(
+			`acme-sky/${canonical!.aliases![0]}`,
+		);
+		expect(resolution?.parseResult).toMatchObject({
+			requestedModel: canonical!.id,
+			requestedProvider: "acme-sky",
+		});
+	});
+
+	test("routes BYOK keys for Airside-only carriers to the carrier endpoint unless the key sets one", async () => {
+		const token = "airside-byok-endpoint";
+		await setupCustomCarrier(token, { basePath: "/carrier" });
+		await db
+			.update(tables.project)
+			.set({ mode: "api-keys" })
+			.where(eq(tables.project.id, "project-id"));
+		const id = `${token}-byok-key`;
+		await db.insert(tables.providerKey).values({
+			id,
+			provider: "acme-sky",
+			organizationId: "org-id",
+			...encryptProviderKeyForStorage("byok-carrier-key", id, "org-id"),
+		});
+		const send = async () => {
+			await clearCache();
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${token}`,
+					"Content-Type": "application/json",
+					"x-no-fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "acme-sky/sky-large",
+					messages: [{ role: "user", content: "hello" }],
+				}),
+			});
+			expect(res.status, await res.text()).toBe(200);
+			return captured.at(-1);
+		};
+		const carrier = await send();
+		expect(carrier?.url).toBe("/carrier/v1/chat/completions");
+		expect(carrier?.headers.authorization).toBe("Bearer byok-carrier-key");
+		await db
+			.update(tables.providerKey)
+			.set({ baseUrl: `${upstreamUrl}/byok` })
+			.where(eq(tables.providerKey.id, id));
+		expect((await send())?.url).toBe("/byok/v1/chat/completions");
+	});
+
+	test("keeps identity, billing and compliance across catalogue removal", async () => {
+		await setupCustomCarrier("transition-token", {
+			providerId: "openai",
+			modelId: "transition-model",
+		});
+		await db
+			.update(tables.providerKey)
+			.set({ config: { baseUrl: upstreamUrl } })
+			.where(eq(tables.providerKey.id, "transition-token-managed-key"));
+		await cdb
+			.update(tables.providerClaim)
+			.set({
+				kind: "catalogue",
+				apiTraining: false,
+				promptLogging: false,
+				retentionPeriod: "0 days",
+				headquarters: "US",
+			})
+			.where(eq(tables.providerClaim.id, "transition-token-claim"));
+		await cdb
+			.update(tables.organization)
+			.set({
+				providerCompliancePolicy: { enabled: true, blockApiTraining: true },
+			})
+			.where(eq(tables.organization.id, "org-id"));
+		const catalogue = providers as ProviderDefinition[];
+		const index = catalogue.findIndex((provider) => provider.id === "openai");
+		const definition = catalogue[index];
+		await clearCache();
+		const send = async (suffix: string) =>
+			await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					Authorization: "Bearer transition-token",
+					"Content-Type": "application/json",
+					"x-no-fallback": "true",
+					"x-request-id": `catalogue-removal-${suffix}`,
+				},
+				body: JSON.stringify({
+					model: "openai/transition-model",
+					messages: [{ role: "user", content: `hello ${suffix}` }],
+				}),
+			});
+		try {
+			const before = await send("before");
+			expect(before.status).toBe(200);
+			await before.json();
+			// Keep caches warm: only this process's catalogue changed.
+			catalogue.splice(index, 1);
+			const after = await send("after");
+			expect(after.status).toBe(200);
+			const body = await after.json();
+			expect(body.usage).toMatchObject({
+				prompt_tokens: 1000,
+				completion_tokens: 500,
+			});
+			expect(captured.at(-1)?.url).toBe("/v1/chat/completions");
+			const log = await waitForLogByRequestId("catalogue-removal-after");
+			expect(log?.usedProvider).toBe("openai");
+			expect(Number(log?.cost)).toBeCloseTo(0.0075, 6);
+			expect(
+				(await getEffectiveProviders()).find(
+					(provider) => provider.id === "openai",
+				)?.dataPolicy?.apiTraining,
+			).toBe(false);
+			await cdb
+				.update(tables.providerClaim)
+				.set({ apiTraining: true })
+				.where(eq(tables.providerClaim.id, "transition-token-claim"));
+			expect(
+				(await getEffectiveProviders()).find(
+					(provider) => provider.id === "openai",
+				)?.dataPolicy?.apiTraining,
+			).toBe(true);
+			expect((await send("profile-edited")).status).toBe(403);
+			await cdb
+				.update(tables.providerClaim)
+				.set({ status: "revoked" })
+				.where(eq(tables.providerClaim.id, "transition-token-claim"));
+			expect(
+				(await getEffectiveProviders()).some(
+					(provider) => provider.id === "openai",
+				),
+			).toBe(false);
+			expect(
+				await findAirsideModel("openai", "transition-model"),
+			).toBeUndefined();
+		} finally {
+			if (!catalogue.some((provider) => provider.id === "openai")) {
+				catalogue.splice(index, 0, definition);
+			}
+			// Later files sharing this worker's database enumerate openai's
+			// Airside listings, so this one must not outlive the test.
+			await db
+				.delete(tables.modelProviderMapping)
+				.where(eq(tables.modelProviderMapping.modelId, "transition-model"));
+		}
 	});
 });

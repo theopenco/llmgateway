@@ -1,8 +1,8 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { usePostHog } from "posthog-js/react";
 
+import { EnterprisePlanFeatures } from "@/components/billing/enterprise-plan-features";
 import { EnterprisePlanTerm } from "@/components/billing/enterprise-plan-term";
 import { Badge } from "@/lib/components/badge";
 import { Button } from "@/lib/components/button";
@@ -15,20 +15,13 @@ import {
 	CardTitle,
 } from "@/lib/components/card";
 import { useToast } from "@/lib/components/use-toast";
+import { useAppConfig } from "@/lib/config";
 import { useDashboardState } from "@/lib/dashboard-state";
 import { useApi } from "@/lib/fetch-client";
+import { usePostHog } from "@/lib/posthog";
 
 import { getOrganizationTerm } from "@llmgateway/shared";
 import { useRerenderAt } from "@llmgateway/shared/components";
-
-const ENTERPRISE_FEATURES = [
-	"Dedicated support & SLA",
-	"Provider compliance policies",
-	"SSO & audit logs",
-	"Extended data retention",
-	"Custom models & guardrails",
-	"Volume pricing",
-];
 
 export function PlanManagement() {
 	const { selectedOrganization } = useDashboardState();
@@ -38,6 +31,7 @@ export function PlanManagement() {
 	const queryClient = useQueryClient();
 	const api = useApi();
 	const posthog = usePostHog();
+	const { hosted } = useAppConfig();
 
 	const { data: subscriptionStatus } = api.useQuery(
 		"get",
@@ -167,29 +161,7 @@ export function PlanManagement() {
 					kind={resolved?.kind ?? "contract"}
 				/>
 
-				<div className="space-y-3 rounded-lg border p-4">
-					<h4 className="font-medium">
-						{trial ? "Included during your trial" : "Included with Enterprise"}
-					</h4>
-					<div className="grid grid-cols-1 gap-4 text-sm md:grid-cols-2">
-						<div className="space-y-2">
-							{ENTERPRISE_FEATURES.slice(0, 3).map((feature) => (
-								<div key={feature} className="flex items-center gap-2">
-									<div className="h-2 w-2 rounded-full bg-green-500" />
-									<span>{feature}</span>
-								</div>
-							))}
-						</div>
-						<div className="space-y-2">
-							{ENTERPRISE_FEATURES.slice(3).map((feature) => (
-								<div key={feature} className="flex items-center gap-2">
-									<div className="h-2 w-2 rounded-full bg-green-500" />
-									<span>{feature}</span>
-								</div>
-							))}
-						</div>
-					</div>
-				</div>
+				<EnterprisePlanFeatures organization={selectedOrganization} />
 			</div>
 		);
 	}
@@ -265,7 +237,13 @@ export function PlanManagement() {
 							</div>
 							<div className="flex items-center gap-2">
 								<div className="w-2 h-2 rounded-full bg-green-500" />
-								<span>30-day data retention</span>
+								<span>
+									{selectedOrganization.retentionLevel !== "retain"
+										? "Metadata-only request logs"
+										: hosted
+											? "Full request & response retention (until November 8, 2026)"
+											: "Full request & response retention"}
+								</span>
 							</div>
 							<div className="flex items-center gap-2">
 								<div className="w-2 h-2 rounded-full bg-green-500" />

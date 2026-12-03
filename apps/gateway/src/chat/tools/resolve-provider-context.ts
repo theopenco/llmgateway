@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
@@ -7,12 +8,15 @@ import {
 	listEligibleProviderKeys,
 } from "@/lib/cached-queries.js";
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
+import { usesServiceAccountAccessToken } from "@/lib/gcp-token.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
+import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 import { posthog } from "@/posthog.js";
 
 import {
 	getGcpServiceAccountAccessToken,
 	getProviderApiTransport,
+	getRequestApiFormat,
 	getUpstreamModelId,
 	getProviderEndpoint,
 	getProviderHeaders,
@@ -21,13 +25,16 @@ import {
 	prepareRequestBody,
 	providerKeyLabel,
 	readProviderKey,
+	routeProjectlessVertexEndpoint,
 	selectProviderMapping,
 } from "@llmgateway/actions";
-import { providerKeyAllowsModel } from "@llmgateway/db";
+import {
+	providerKeyAllowsModel,
+	isPremiumModelAfterDiscounts,
+} from "@llmgateway/db";
 import {
 	type BaseMessage,
 	getRegionSpecificEnvVarName,
-	getVariantEnvVarNameFor,
 	hasMaxTokens,
 	type ModelDefinition,
 	type OpenAIRequestBody,
@@ -45,13 +52,16 @@ import {
 	type WebSearchTool,
 } from "@llmgateway/models";
 import {
+	DEV_PLAN_DAY_LENGTH_MS,
 	DEV_PLAN_PREMIUM_WEEK_LENGTH_MS,
+	getRemainingDailyAllowance,
 	type DevPlanTier,
 	getRemainingPremiumWeeklyAllowance,
-	isPremiumModel,
+	getDevPlanDailyLimit,
 } from "@llmgateway/shared";
 
 import { clampTemperature } from "./clamp-temperature.js";
+import { assertProviderKeysNotRateLimited } from "./provider-key-rate-limit-error.js";
 import { resolveAirsideProviderBaseUrl } from "./resolve-airside-model.js";
 import { resolvePlatformCredential } from "./resolve-platform-credential.js";
 import {
@@ -60,6 +70,8 @@ import {
 	providerKeySupportsServiceTier,
 } from "./service-tier.js";
 
+import type { ProviderKeyRateLimitExemption } from "@/lib/provider-key-rate-limit.js";
+import type { SvgImageOptions } from "@llmgateway/actions";
 import type { InferSelectModel, tables } from "@llmgateway/db";
 
 export interface ProviderContext {
@@ -105,6 +117,12 @@ export interface ProviderContext {
 	supportsReasoning: boolean;
 	splitTaggedReasoning: boolean;
 	healStreamingJsonOutput: boolean;
+	/**
+	 * The effort the prepared body was built with. A fallback re-picks an
+	 * auto-routed effort per mapping, so the caller mirrors this into the
+	 * value it logs.
+	 */
+	reasoning_effort: ProviderContextOptions["reasoning_effort"];
 	temperature: number | undefined;
 	max_tokens: number | undefined;
 	top_p: number | undefined;
@@ -163,6 +181,8 @@ export interface ProviderContextOptions {
 	prompt_cache_retention: PromptCacheRetention | undefined;
 	prompt_cache_options: PromptCacheOptions | undefined;
 	session_id: string | undefined;
+	/** Per-organization identifier forwarded to providers for abuse attribution. */
+	safetyIdentifier: string;
 	effort: "low" | "medium" | "high" | undefined;
 	webSearchTool: WebSearchTool | undefined;
 	image_config:
@@ -171,6 +191,10 @@ export interface ProviderContextOptions {
 				image_size?: string;
 				image_quality?: string;
 				moderation?: string;
+				background?: string;
+				output_format?: string;
+				svg?: SvgImageOptions | null;
+				output_compression?: number;
 				n?: number;
 				seed?: number;
 		  }
@@ -182,6 +206,8 @@ export interface ProviderContextOptions {
 	customProviderName: string | undefined;
 	excludedEnvKeyIndices?: ReadonlySet<number>;
 	excludedProviderKeyIds?: ReadonlySet<string>;
+	/** Lets soft/lax-capped provider keys serve this request. */
+	rateLimitExemption?: ProviderKeyRateLimitExemption;
 	n?: number;
 	providerCacheControlMode: ProviderCacheControlMode;
 	providerCacheAutoTtl?: "5m" | "1h";
@@ -194,6 +220,7 @@ export interface ProviderContextOptions {
 	 */
 	clientRequestedServiceTier?: "flex" | "priority" | null;
 	verbosity?: "low" | "medium" | "high";
+	parallel_tool_calls?: boolean;
 }
 
 interface ProjectInfo {
@@ -203,8 +230,6 @@ interface ProjectInfo {
 
 interface OrgInfo {
 	id: string;
-	/** Opaque per-org identifier forwarded to providers for abuse attribution. */
-	safetyIdentifier: string;
 	credits: string | null;
 	plan: string;
 	kind: string;
@@ -214,6 +239,8 @@ interface OrgInfo {
 	devPlanCreditsUsed: string | null;
 	devPlanPremiumCreditsUsed: string | null;
 	devPlanPremiumWeekStart: Date | null;
+	devPlanDailyCreditsUsed: string | null;
+	devPlanDayStart: Date | null;
 	devPlanExpiresAt: Date | null;
 	chatPlan: string;
 	chatPlanCreditsLimit: string | null;
@@ -316,7 +343,7 @@ export function buildDevPlanCreditLimitError(
  * tracking there would emit one event per fallback candidate — including for
  * requests that ultimately succeed on another key.
  */
-export function assertDevPlanPremiumCapNotExceeded(
+export async function assertDevPlanPremiumCapNotExceeded(
 	organization: Pick<
 		OrgInfo,
 		| "id"
@@ -333,16 +360,17 @@ export function assertDevPlanPremiumCapNotExceeded(
 	>,
 	modelInfo: Pick<ModelDefinition, "id">,
 	trackRejection = false,
-): void {
+): Promise<void> {
 	if (organization.devPlan === "none") {
 		return;
 	}
-	if (!isPremiumModel(modelInfo.id)) {
+	if (!(await isPremiumModelAfterDiscounts(modelInfo.id))) {
 		return;
 	}
 	const tier = organization.devPlan as DevPlanTier;
 	const remaining = getRemainingPremiumWeeklyAllowance(
 		tier,
+		organization.devPlanCreditsLimit,
 		organization.devPlanPremiumCreditsUsed,
 		organization.devPlanPremiumWeekStart,
 	);
@@ -408,6 +436,92 @@ export function assertDevPlanPremiumCapNotExceeded(
 }
 
 /**
+ * Throws when a DevPass subscriber has spent the daily pacing allowance for
+ * the current rolling 24-hour window. Applies to every model; no-op for
+ * non-DevPass orgs. Same trackRejection discipline as the premium gate.
+ */
+export function assertDevPlanDailyCapNotExceeded(
+	organization: Pick<
+		OrgInfo,
+		| "id"
+		| "credits"
+		| "devPlan"
+		| "devPlanPaygEnabled"
+		| "devPlanCreditsLimit"
+		| "devPlanCreditsUsed"
+		| "devPlanDailyCreditsUsed"
+		| "devPlanDayStart"
+		| "chatPlan"
+		| "chatPlanCreditsLimit"
+		| "chatPlanCreditsUsed"
+	>,
+	trackRejection = false,
+): void {
+	if (organization.devPlan === "none") {
+		return;
+	}
+	const tier = organization.devPlan as DevPlanTier;
+	const remaining = getRemainingDailyAllowance(
+		tier,
+		organization.devPlanCreditsLimit,
+		organization.devPlanDailyCreditsUsed,
+		organization.devPlanDayStart,
+	);
+	if (remaining > 0) {
+		return;
+	}
+	// Same rule as the premium cap: the daily allowance paces the plan pool,
+	// not the org's own money. With overflow opted in, over-cap spend is held
+	// out of the pool by the worker and billed to the credits balance.
+	if (organization.devPlanPaygEnabled) {
+		const { regularCredits, devPlanCreditsRemaining } =
+			getAvailableCredits(organization);
+		if (devPlanCreditsRemaining <= 0 || regularCredits > 0) {
+			return;
+		}
+	}
+	const dayStart = organization.devPlanDayStart
+		? new Date(organization.devPlanDayStart)
+		: new Date();
+	const msUntilReset = Math.max(
+		0,
+		dayStart.getTime() + DEV_PLAN_DAY_LENGTH_MS - Date.now(),
+	);
+	if (trackRejection) {
+		try {
+			posthog.capture({
+				distinctId: organization.id,
+				event: "devpass_daily_cap_rejected",
+				groups: { organization: organization.id },
+				properties: {
+					devPlan: tier,
+					msUntilReset,
+					organization: organization.id,
+					$process_person_profile: false,
+				},
+			});
+		} catch {
+			// Telemetry must never turn this billing gate into a 500.
+		}
+	}
+	const dailyLimit = getDevPlanDailyLimit(
+		tier,
+		organization.devPlanCreditsLimit,
+	);
+	const resetsAt = new Date(dayStart.getTime() + DEV_PLAN_DAY_LENGTH_MS);
+	const paygHint = organization.devPlanPaygEnabled
+		? " Pay-as-you-go overflow is enabled but your credits balance is empty — top up from your DevPass dashboard to keep going."
+		: new Decimal(organization.credits ?? "0").lte(0)
+			? " Enable pay-as-you-go overflow and top up credits in your DevPass dashboard to keep going past the daily usage cap."
+			: " Enable pay-as-you-go overflow in your DevPass dashboard to keep going past the daily usage cap.";
+	const upgradeHint =
+		tier === "max" ? "" : " Upgrade for a higher daily allowance.";
+	throw new HTTPException(402, {
+		message: `You've reached the daily pacing allowance on the ${tier} plan (daily usage cap: $${dailyLimit.toFixed(2)} per rolling 24 hours). This cap applies to all models, independently of your monthly and weekly premium allowances. Daily allowance resets at ${resetsAt.toISOString()} — resets in ${formatTimeUntilReset(msUntilReset)}.${upgradeHint}${paygHint}`,
+	});
+}
+
+/**
  * Formats a duration as "N days and M hours", dropping zero components and
  * rounding up to the next hour so the wait is never understated.
  */
@@ -432,15 +546,16 @@ export function formatTimeUntilReset(ms: number): string {
 // switch to LLMGateway env-var tokens cannot be used to bill an organization
 // with non-positive credits. Free models (explicitly flagged in the catalog)
 // are exempt.
-function assertOrganizationHasCreditsForEnvFallback(
+async function assertOrganizationHasCreditsForEnvFallback(
 	organization: OrgInfo,
 	modelInfo: ModelDefinition,
 	sponsoredOnboarding = false,
-): void {
+): Promise<void> {
 	if (modelInfo.free) {
 		return;
 	}
-	assertDevPlanPremiumCapNotExceeded(organization, modelInfo);
+	await assertDevPlanPremiumCapNotExceeded(organization, modelInfo);
+	assertDevPlanDailyCapNotExceeded(organization);
 	const {
 		devPlanCreditsRemaining,
 		chatPlanCreditsRemaining,
@@ -604,25 +719,53 @@ export async function resolveProviderContext(
 		serviceTierKeyFilter,
 	});
 
+	const findByokKey = async () =>
+		usedProvider === "custom" && options.customProviderName
+			? await findCustomProviderKey(
+					project.organizationId,
+					options.customProviderName,
+					usedInternalModel,
+					options.excludedProviderKeyIds,
+					options.rateLimitExemption,
+				)
+			: await findProviderKey(
+					project.organizationId,
+					usedProvider,
+					usedInternalModel,
+					options.excludedProviderKeyIds,
+					byokKeyFilter,
+					options.rateLimitExemption,
+					usedInternalModel,
+				);
+
+	const resolveEnvCredential = async () =>
+		await resolvePlatformCredential(usedProvider as Provider, {
+			selectionScope: usedInternalModel,
+			model: usedInternalModel,
+			variant: envVariant,
+			organizationId: project.organizationId,
+			region: providerMapping.region,
+			requiresServiceTier: serviceTierKeyFilter !== undefined,
+			excludedEnvIndices: options.excludedEnvKeyIndices,
+			excludedProviderKeyIds: options.excludedProviderKeyIds,
+			rateLimitExemption: options.rateLimitExemption,
+		});
+
 	if (project.mode === "api-keys") {
-		if (usedProvider === "custom" && options.customProviderName) {
-			providerKey = await findCustomProviderKey(
-				project.organizationId,
-				options.customProviderName,
-				usedInternalModel,
-				options.excludedProviderKeyIds,
-			);
-		} else {
-			providerKey = await findProviderKey(
-				project.organizationId,
-				usedProvider,
-				usedInternalModel,
-				options.excludedProviderKeyIds,
-				byokKeyFilter,
-			);
-		}
+		providerKey = await findByokKey();
 
 		if (!providerKey) {
+			await assertProviderKeysNotRateLimited(
+				project.organizationId,
+				usedProvider,
+				{
+					customProviderName: options.customProviderName,
+					filter: byokKeyFilter,
+					excludedKeyIds: options.excludedProviderKeyIds,
+					rateLimitExemption: options.rateLimitExemption,
+					model: usedInternalModel,
+				},
+			);
 			throw new HTTPException(400, {
 				message: `No API key set for provider: ${usedProvider}`,
 			});
@@ -630,69 +773,46 @@ export async function resolveProviderContext(
 
 		usedToken = readProviderKey(providerKey);
 	} else if (project.mode === "credits") {
-		assertOrganizationHasCreditsForEnvFallback(
+		await assertOrganizationHasCreditsForEnvFallback(
 			organization,
 			modelInfo,
 			options.sponsoredOnboarding,
 		);
-		const platformCredential = await resolvePlatformCredential(
-			usedProvider as Provider,
-			{
-				selectionScope: usedInternalModel,
-				model: usedInternalModel,
-				variant: envVariant,
-				region: providerMapping.region,
-				requiresServiceTier: serviceTierKeyFilter !== undefined,
-				excludedEnvIndices: options.excludedEnvKeyIndices,
-				excludedProviderKeyIds: options.excludedProviderKeyIds,
-			},
-		);
-		managedKey = platformCredential.managedKey;
-		usedToken = platformCredential.token;
-		configIndex = platformCredential.configIndex;
-		envVarName = platformCredential.envVarName;
+		({
+			managedKey,
+			token: usedToken,
+			configIndex,
+			envVarName,
+		} = await resolveEnvCredential());
 	} else if (project.mode === "hybrid") {
-		if (usedProvider === "custom" && options.customProviderName) {
-			providerKey = await findCustomProviderKey(
-				project.organizationId,
-				options.customProviderName,
-				usedInternalModel,
-				options.excludedProviderKeyIds,
-			);
-		} else {
-			providerKey = await findProviderKey(
-				project.organizationId,
-				usedProvider,
-				usedInternalModel,
-				options.excludedProviderKeyIds,
-				byokKeyFilter,
-			);
-		}
+		providerKey = await findByokKey();
 
 		if (providerKey) {
 			usedToken = readProviderKey(providerKey);
 		} else {
-			assertOrganizationHasCreditsForEnvFallback(
+			// Custom providers have no platform credential to fall back to.
+			if (usedProvider === "custom") {
+				await assertProviderKeysNotRateLimited(
+					project.organizationId,
+					usedProvider,
+					{
+						customProviderName: options.customProviderName,
+						excludedKeyIds: options.excludedProviderKeyIds,
+						rateLimitExemption: options.rateLimitExemption,
+					},
+				);
+			}
+			await assertOrganizationHasCreditsForEnvFallback(
 				organization,
 				modelInfo,
 				options.sponsoredOnboarding,
 			);
-			const platformCredential = await resolvePlatformCredential(
-				usedProvider as Provider,
-				{
-					selectionScope: usedInternalModel,
-					model: usedInternalModel,
-					variant: envVariant,
-					region: providerMapping.region,
-					requiresServiceTier: serviceTierKeyFilter !== undefined,
-					excludedEnvIndices: options.excludedEnvKeyIndices,
-					excludedProviderKeyIds: options.excludedProviderKeyIds,
-				},
-			);
-			managedKey = platformCredential.managedKey;
-			usedToken = platformCredential.token;
-			configIndex = platformCredential.configIndex;
-			envVarName = platformCredential.envVarName;
+			({
+				managedKey,
+				token: usedToken,
+				configIndex,
+				envVarName,
+			} = await resolveEnvCredential());
 		}
 	}
 
@@ -712,7 +832,10 @@ export async function resolveProviderContext(
 		usedProvider,
 		usedRegion,
 	);
-	const apiFormat = providerMappingForSelected?.apiFormat;
+	const apiFormat = getRequestApiFormat(
+		providerMappingForSelected,
+		!!options.webSearchTool,
+	);
 	const transportProvider = getProviderApiTransport(usedProvider, apiFormat);
 
 	// --- Region validation ---
@@ -811,6 +934,12 @@ export async function resolveProviderContext(
 			usedInternalModel,
 			usedExternalId,
 			usedRegion,
+			{
+				providerKeyOptions: credentialOptions,
+				skipEnvVars: usesDatabaseCredential,
+				configIndex,
+				variant: envVariant,
+			},
 		);
 
 	// --- URL resolution ---
@@ -833,30 +962,41 @@ export async function resolveProviderContext(
 				: undefined;
 	const airsideCustomBaseUrl =
 		await resolveAirsideProviderBaseUrl(usedProvider);
-	const url = getProviderEndpoint(
-		airsideCustomBaseUrl ? "custom" : (usedProvider as Provider),
-		airsideCustomBaseUrl ?? credentialBaseUrl,
-		upstreamModelName,
-		usedProvider === "google-ai-studio" ||
-			usedProvider === "glacier" ||
-			usedProvider === "google-vertex" ||
-			usedProvider === "quartz" ||
-			usedProvider === "vertex-anthropic" ||
-			transportProvider === "google-vertex"
+	const buildUrl = (endpointOptions: typeof credentialOptions) =>
+		getProviderEndpoint(
+			airsideCustomBaseUrl ? "custom" : (usedProvider as Provider),
+			credentialBaseUrl ?? airsideCustomBaseUrl,
+			upstreamModelName,
+			usedProvider === "google-ai-studio" ||
+				usedProvider === "google-vertex" ||
+				usedProvider === "quartz" ||
+				usedProvider === "vertex-anthropic" ||
+				usedProvider === "vertex-openai" ||
+				transportProvider === "google-vertex"
+				? usedToken
+				: undefined,
+			options.stream,
+			supportsReasoning,
+			options.hasExistingToolCalls,
+			endpointOptions,
+			configIndex,
+			isImageGeneration,
+			usedRegion,
+			usesDatabaseCredential,
+			usedInternalModel,
+			vertexTokenType,
+			envVariant,
+			apiFormat,
+		);
+	const url = await routeProjectlessVertexEndpoint(
+		buildUrl(credentialOptions),
+		usedProvider === "google-vertex" &&
+			!airsideCustomBaseUrl &&
+			vertexTokenType === "api-key"
 			? usedToken
 			: undefined,
-		options.stream,
-		supportsReasoning,
-		options.hasExistingToolCalls,
-		credentialOptions,
-		configIndex,
-		isImageGeneration,
-		usedRegion,
-		usesDatabaseCredential,
-		usedInternalModel,
-		vertexTokenType,
-		envVariant,
-		apiFormat,
+		(project) =>
+			buildUrl({ ...credentialOptions, google_vertex_project_id: project }),
 	);
 
 	if (!url) {
@@ -922,7 +1062,7 @@ export async function resolveProviderContext(
 	temperature = clampTemperature(
 		temperature,
 		usedProvider,
-		providerMappingForSelected?.maxTemperature,
+		providerMappingForSelected,
 	);
 
 	// --- max_tokens validation ---
@@ -1006,10 +1146,15 @@ export async function resolveProviderContext(
 		options.prompt_cache_options,
 		options.session_id,
 		undefined,
-		organization.safetyIdentifier,
+		providerKey
+			? undefined
+			: forwardedSafetyIdentifier(managedKey, options.safetyIdentifier),
 		providerMappingForSelected,
 		undefined,
 		options.providerCacheAutoTtl,
+		options.parallel_tool_calls,
+		providerMappingForSelected?.webSearchFormat,
+		providerKey?.forwardCacheControl,
 	);
 
 	// Post-validation of max_tokens in request body
@@ -1031,23 +1176,11 @@ export async function resolveProviderContext(
 		}
 	}
 
-	// Vertex's OpenAI-compatible endpoint requires an OAuth2 access token
-	// derived from the configured service account JSON. The SA JSON is the
-	// long-lived credential (kept in usedApiKeyHash above for health tracking)
-	// while the short-lived access token is what travels in the Authorization
-	// header — so swap usedToken here so downstream header builders just work.
-	// Read the env var directly to bypass round-robin comma-splitting (an SA
-	// JSON value contains commas and would otherwise be truncated).
-	if (usedProvider === "vertex-openai") {
-		const fullSaJson = usesDatabaseCredential
-			? usedToken
-			: (process.env[
-					getVariantEnvVarNameFor(
-						"LLM_VERTEX_OPENAI_SERVICE_ACCOUNT_JSON",
-						envVariant,
-					) ?? "LLM_VERTEX_OPENAI_SERVICE_ACCOUNT_JSON"
-				] ?? "");
-		usedToken = await getGcpServiceAccountAccessToken(fullSaJson);
+	// The SA JSON stays the long-lived credential (usedApiKeyHash and the
+	// endpoint's project above); the access token minted from it is what
+	// travels in the Authorization header.
+	if (usesServiceAccountAccessToken(usedProvider)) {
+		usedToken = await getGcpServiceAccountAccessToken(usedToken);
 	}
 
 	// --- Headers ---
@@ -1097,6 +1230,7 @@ export async function resolveProviderContext(
 		supportsReasoning,
 		splitTaggedReasoning,
 		healStreamingJsonOutput,
+		reasoning_effort: options.reasoning_effort,
 		temperature,
 		max_tokens,
 		top_p,

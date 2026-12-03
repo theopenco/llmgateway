@@ -16,6 +16,7 @@ import type {
 	OpenAIResponsesRequestBody,
 	ProviderCacheControlMode,
 	ProviderModelMapping,
+	WebSearchTool,
 } from "@llmgateway/models";
 
 /**
@@ -1066,12 +1067,9 @@ describe("prepareRequestBody - Anthropic", () => {
 		}
 	});
 
-	test("does not fetch images inside a tool message's discarded content", async () => {
-		// The array content of a tool message is rebuilt into a tool_result block,
-		// so fetching its images buys nothing — and a size rejection would fail a
-		// request over bytes that never reach the provider.
-		// The spy rejects rather than calling through, so a regression fails the
-		// assertion below instead of reaching the network.
+	test("degrades an unfetchable image inside a tool message to a placeholder", async () => {
+		// Images inside a tool result are forwarded as image blocks, so the URL
+		// is fetched. A fetch failure must not fail the whole request.
 		const fetchSpy = vi
 			.spyOn(globalThis, "fetch")
 			.mockRejectedValue(new Error("network access is not allowed here"));
@@ -1114,11 +1112,13 @@ describe("prepareRequestBody - Anthropic", () => {
 				undefined, // response_format
 			)) as AnthropicRequestBody;
 
-			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(fetchSpy).toHaveBeenCalled();
 			const toolMsg = requestBody.messages[2]!;
-			expect(((toolMsg.content as unknown[])[0] as { type: string }).type).toBe(
-				"tool_result",
-			);
+			expect((toolMsg.content as unknown[])[0]).toMatchObject({
+				type: "tool_result",
+				tool_use_id: "call_1",
+				content: [{ type: "text", text: "[Image failed to load]" }],
+			});
 		} finally {
 			fetchSpy.mockRestore();
 		}
@@ -1761,6 +1761,78 @@ describe("prepareRequestBody - Anthropic", () => {
 		]);
 	});
 
+	test.each(["passthrough", "auto"] as const)(
+		"Bedrock sorts tool results into toolUse order ahead of the caller's breakpoint (%s)",
+		async (mode) => {
+			const toolCall = (id: string) => ({
+				id,
+				type: "function" as const,
+				function: { name: "read", arguments: "{}" },
+			});
+			const requestBody = (await prepareRequestBody(
+				"aws-bedrock",
+				"claude-sonnet-4-5",
+				null,
+				"anthropic.claude-sonnet-4-5-20250929-v1:0",
+				[
+					{ role: "user", content: "Read three files." },
+					{
+						role: "assistant",
+						content: "",
+						tool_calls: [
+							toolCall("call_1"),
+							toolCall("call_2"),
+							toolCall("call_3"),
+						],
+					},
+					// Results arrive in completion order, as Claude Code sends them.
+					{ role: "tool", tool_call_id: "call_3", content: "three" },
+					{ role: "tool", tool_call_id: "call_1", content: "one" },
+					{
+						role: "tool",
+						tool_call_id: "call_2",
+						content: "two",
+						tool_result_cache_control: { type: "ephemeral" },
+					},
+				],
+				false, // stream
+				undefined, // temperature
+				1024, // max_tokens
+				undefined, // top_p
+				undefined, // frequency_penalty
+				undefined, // presence_penalty
+				undefined, // response_format
+				undefined, // tools
+				undefined, // tool_choice
+				undefined, // reasoning_effort
+				undefined, // supportsReasoning
+				false, // isProd
+				20, // maxImageSizeMB
+				null, // userPlan
+				undefined, // sensitive_word_check
+				undefined, // image_config
+				undefined, // effort
+				undefined, // imageGenerations
+				undefined, // webSearchTool
+				undefined, // reasoning_max_tokens
+				undefined, // useResponsesApi
+				undefined, // prompt_cache_key
+				undefined, // prompt_cache_retention
+				mode, // providerCacheControlMode
+			)) as any;
+
+			const last = requestBody.messages[requestBody.messages.length - 1];
+			expect(
+				last.content.map(
+					(block: any) => block.toolResult?.toolUseId ?? Object.keys(block)[0],
+				),
+			).toEqual(["call_1", "call_2", "call_3", "cachePoint"]);
+			expect(
+				last.content.filter((block: any) => block.cachePoint),
+			).toHaveLength(1);
+		},
+	);
+
 	test("auto-injection leaves budget for the caller's trailing breakpoint", async () => {
 		const long = "A".repeat(30000);
 		const marker = { type: "ephemeral" as const };
@@ -2132,6 +2204,85 @@ describe("prepareRequestBody - Tencent Hy Image generation", () => {
 	});
 });
 
+describe("prepareRequestBody - MiniMax H3 Image", () => {
+	async function prepareMinimaxImageRequest(
+		messages: BaseMessage[],
+		imageConfig?: {
+			aspect_ratio?: string;
+			image_size?: string;
+			n?: number;
+			output_format?: string;
+		},
+	) {
+		return (await prepareRequestBody(
+			"minimax",
+			"minimax-h3-image",
+			null,
+			"MiniMax-H3-Image",
+			messages,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			imageConfig,
+			undefined,
+			true,
+		)) as any;
+	}
+
+	test("maps an area tier and aspect ratio, and drops unsupported formats", async () => {
+		const requestBody = await prepareMinimaxImageRequest(
+			[{ role: "user", content: "A lighthouse at dawn" }],
+			{ image_size: "2k", aspect_ratio: "16:9", n: 2, output_format: "svg" },
+		);
+
+		expect(requestBody).toEqual({
+			model: "MiniMax-H3-Image",
+			prompt: "A lighthouse at dawn",
+			area: "2K",
+			aspect_ratio: "16:9",
+			n: 2,
+		});
+	});
+
+	test("sends a WxH size without aspect ratio and reference images for edits", async () => {
+		const requestBody = await prepareMinimaxImageRequest(
+			[
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "Make it a watercolor" },
+						{
+							type: "image_url",
+							image_url: { url: "https://example.com/ref.png" },
+						},
+					],
+				},
+			],
+			{ image_size: "1536x1024", aspect_ratio: "3:2", output_format: "png" },
+		);
+
+		expect(requestBody).toEqual({
+			model: "MiniMax-H3-Image",
+			prompt: "Make it a watercolor",
+			images: [{ image_url: "https://example.com/ref.png" }],
+			size: "1536x1024",
+			output_format: "png",
+		});
+	});
+});
+
 describe("prepareRequestBody - xAI image generation", () => {
 	async function prepareXaiImageRequest(imageConfig: {
 		aspect_ratio?: string;
@@ -2452,6 +2603,49 @@ describe("prepareRequestBody - OpenAI explicit prompt caching", () => {
 		// is a caching strategy we forward rather than override.
 		expect(requestBody.prompt_cache_options).toEqual({ mode: "implicit" });
 	});
+
+	test.each([false, true])(
+		"forces explicit mode on aws-mantle when provider cache writes are disabled (responses=%s)",
+		async (useResponsesApi) => {
+			const requestBody = (await prepareOpenAITextRequest({
+				provider: "aws-mantle",
+				model: "gpt-6.2-sol",
+				region: "us-east-1",
+				useResponsesApi,
+				messages: explicitCacheMessages,
+				providerCacheControlMode: "off",
+			})) as any;
+
+			expect(requestBody.prompt_cache_options).toEqual({ mode: "explicit" });
+			expect(requestBody.prompt_cache_key).toBeUndefined();
+			const firstPart = useResponsesApi
+				? requestBody.input[0].content[0]
+				: requestBody.messages[0].content[0];
+			expect(firstPart.prompt_cache_breakpoint).toBeUndefined();
+		},
+	);
+
+	test("leaves aws-mantle caching untouched when provider cache writes are allowed", async () => {
+		const requestBody = (await prepareOpenAITextRequest({
+			provider: "aws-mantle",
+			model: "gpt-6.2-sol",
+			region: "us-east-1",
+			messages: explicitCacheMessages,
+		})) as any;
+
+		expect(requestBody.prompt_cache_options).toBeUndefined();
+	});
+
+	test("does not force explicit mode on aws-mantle models without explicit caching", async () => {
+		const requestBody = (await prepareOpenAITextRequest({
+			provider: "aws-mantle",
+			model: "gpt-5.5",
+			region: "us-east-1",
+			providerCacheControlMode: "off",
+		})) as any;
+
+		expect(requestBody.prompt_cache_options).toBeUndefined();
+	});
 });
 
 describe("prepareRequestBody - OpenAI service tiers", () => {
@@ -2594,6 +2788,7 @@ describe("prepareRequestBody - reasoning summaries", () => {
 	test.each([
 		{ region: "global", prefix: "global." },
 		{ region: "us", prefix: "us." },
+		{ region: "us-east-1", prefix: "" },
 		{ region: "us-west-2", prefix: "" },
 	])("routes Astra through the $region profile", async ({ region, prefix }) => {
 		const requestBody = (await prepareOpenAITextRequest({
@@ -2613,6 +2808,7 @@ describe("prepareRequestBody - reasoning summaries", () => {
 
 	test.each([
 		{ region: "global", prefix: "global." },
+		{ region: "us", prefix: "us." },
 		{ region: "us-east-1", prefix: "" },
 		{ region: "us-east-2", prefix: "" },
 	])(
@@ -2632,9 +2828,8 @@ describe("prepareRequestBody - reasoning summaries", () => {
 
 	test.each([
 		{ provider: "aws-mantle", model: "gpt-6-astra", summary: "auto" },
-		// AWS rejects `detailed` for GPT-5.6 on both the Mantle and the
-		// cross-region Runtime route.
 		{ provider: "aws-mantle", model: "gpt-5.6-sol", summary: "auto" },
+		{ provider: "aws-mantle", model: "gpt-6-sol", summary: "auto" },
 		{ provider: "openai", model: "gpt-6-astra", summary: "detailed" },
 	] as const)(
 		"uses the summary mode for $provider/$model",
@@ -2651,6 +2846,21 @@ describe("prepareRequestBody - reasoning summaries", () => {
 			});
 		},
 	);
+
+	test.each([
+		{ model: "gpt-5.4", region: "us-east-2" },
+		{ model: "gpt-5.5", region: "us-east-1" },
+	])("requests no summary for aws-mantle/$model", async ({ model, region }) => {
+		const requestBody = (await prepareOpenAITextRequest({
+			provider: "aws-mantle",
+			model,
+			region,
+			useResponsesApi: true,
+		})) as OpenAIResponsesRequestBody;
+
+		expect(requestBody.model).toBe(`openai.${model}`);
+		expect(requestBody.reasoning).not.toHaveProperty("summary");
+	});
 });
 
 describe("prepareRequestBody - verbosity", () => {
@@ -2909,13 +3119,13 @@ describe("prepareRequestBody - reasoning_effort none", () => {
 	);
 
 	test("strips none for an OpenAI-compatible mapping that does not declare it", async () => {
-		// grok-4-3 via azure-ai-foundry speaks a non-allowlisted provider and
+		// grok-4-1-fast-reasoning via xai speaks a non-allowlisted provider and
 		// its catalog entry omits `none` from reasoningEfforts. The mapping
 		// must be the authority: with `none` undeclared, the value is
 		// normalized away instead of forwarded to a provider that may 4xx.
 		const requestBody = await prepare({
-			provider: "azure-ai-foundry",
-			model: "grok-4-3",
+			provider: "xai",
+			model: "grok-4-1-fast-reasoning",
 		});
 		expect(requestBody.reasoning_effort).toBeUndefined();
 	});
@@ -2933,12 +3143,12 @@ describe("prepareRequestBody - reasoning_effort none", () => {
 		).toBeUndefined();
 	});
 
-	test("normalizes none to off for Anthropic (thinking not enabled)", async () => {
+	test("forwards none to Anthropic as thinking disabled", async () => {
 		const requestBody = (await prepare({
 			provider: "anthropic",
 			model: "claude-sonnet-4-20250514",
 		})) as AnthropicRequestBody;
-		expect(requestBody.thinking).toBeUndefined();
+		expect(requestBody.thinking).toEqual({ type: "disabled" });
 	});
 });
 
@@ -3044,6 +3254,30 @@ describe("prepareRequestBody - Moonshot thinking", () => {
 		expect(requestBody.max_tokens).toBeUndefined();
 	});
 
+	test.each(["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"])(
+		"forwards reasoning_effort and max_completion_tokens for %s",
+		async (model) => {
+			const requestBody = await prepare({
+				model,
+				reasoningEffort: "low",
+				maxTokens: 4096,
+			});
+			expect(requestBody.reasoning_effort).toBe("low");
+			expect(requestBody.thinking).toBeUndefined();
+			expect(requestBody.max_completion_tokens).toBe(4096);
+			expect(requestBody.max_tokens).toBeUndefined();
+		},
+	);
+
+	test("collapses disable requests onto the provider default for kimi-k3.1-pro", async () => {
+		const requestBody = await prepare({
+			model: "kimi-k3.1-pro",
+			reasoningEffort: "none",
+		});
+		expect(requestBody.reasoning_effort).toBeUndefined();
+		expect(requestBody.thinking).toBeUndefined();
+	});
+
 	type Effort = Parameters<typeof prepareRequestBody>[14];
 	const xaiEffortCases: Array<
 		[Parameters<typeof prepareRequestBody>[0], string, Extract<Effort, string>]
@@ -3051,8 +3285,8 @@ describe("prepareRequestBody - Moonshot thinking", () => {
 		// xAI mappings that declare reasoning: true but previously omitted
 		// reasoning_effort from supportedParameters, silently dropping any
 		// effort value before the request was built (#3436, #3403).
-		["azure-ai-foundry", "grok-4-3", "medium"],
-		["azure-ai-foundry", "grok-4-1-fast-reasoning", "high"],
+		["azure", "grok-4-3", "medium"],
+		["azure", "grok-4-1-fast-reasoning", "high"],
 		["xai", "grok-4", "high"],
 	];
 
@@ -3345,53 +3579,6 @@ describe("prepareRequestBody - InclusionAI Ling-3.0-flash thinking", () => {
 	);
 });
 
-describe("prepareRequestBody - embercloud reasoning shape", () => {
-	// embercloud's documented request body uses a nested `reasoning` object
-	// (reasoning.enabled + reasoning.effort) — the flat OpenAI-style
-	// `reasoning_effort` field is not documented and is silently ignored
-	// (https://embercloud.ai/docs/request-body).
-	async function prepare(
-		effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max",
-	) {
-		return (await prepareRequestBody(
-			"embercloud",
-			"glm-5.2",
-			null,
-			"glm-5.2",
-			[{ role: "user", content: "Hello!" }],
-			false, // stream
-			undefined, // temperature
-			undefined, // max_tokens
-			undefined, // top_p
-			undefined, // frequency_penalty
-			undefined, // presence_penalty
-			undefined, // response_format
-			undefined, // tools
-			undefined, // tool_choice
-			effort, // reasoning_effort
-			true, // supportsReasoning
-		)) as any;
-	}
-
-	test("builds the nested reasoning object instead of flat reasoning_effort", async () => {
-		const requestBody = await prepare("high");
-		expect(requestBody.reasoning).toEqual({
-			enabled: true,
-			effort: "high",
-		});
-		expect(requestBody.reasoning_effort).toBeUndefined();
-	});
-
-	test("forwards the top declared tier through the nested shape", async () => {
-		const requestBody = await prepare("max");
-		expect(requestBody.reasoning).toEqual({
-			enabled: true,
-			effort: "max",
-		});
-		expect(requestBody.reasoning_effort).toBeUndefined();
-	});
-});
-
 describe("prepareRequestBody - Alibaba thinking", () => {
 	async function prepare(options: {
 		model: string;
@@ -3593,6 +3780,27 @@ describe("prepareRequestBody - MiniMax thinking", () => {
 		expect(requestBody.thinking).toEqual({ type: "adaptive" });
 		expect(requestBody.extra_body).toEqual({ reasoning_split: true });
 	});
+
+	test("forwards graduated reasoning_effort when the mapping supports it", async () => {
+		const requestBody = await prepare({
+			model: "minimax-m3.1-flash",
+			reasoningEffort: "xhigh",
+		});
+		expect(requestBody.reasoning_effort).toBe("xhigh");
+		expect(requestBody.thinking).toBeUndefined();
+	});
+
+	test.each(["none", "minimal"] as const)(
+		"collapses %s onto the lowest declared tier on always-on effort models",
+		async (reasoningEffort) => {
+			const requestBody = await prepare({
+				model: "minimax-m3.1-flash",
+				reasoningEffort,
+			});
+			expect(requestBody.reasoning_effort).toBe("low");
+			expect(requestBody.thinking).toBeUndefined();
+		},
+	);
 });
 
 describe("prepareRequestBody - Xiaomi thinking", () => {
@@ -4124,7 +4332,7 @@ describe("prepareRequestBody - Google AI Studio", () => {
 
 	test("converts json_schema with array type (nullable) to Google schema", async () => {
 		const requestBody = (await prepareRequestBody(
-			"google-ai-studio",
+			"quartz",
 			"gemini-2.5-flash",
 			null,
 			"gemini-2.5-flash",
@@ -4170,9 +4378,359 @@ describe("prepareRequestBody - Google AI Studio", () => {
 		});
 	});
 
-	test("normalizes primitive enums in response schemas", async () => {
+	test("keeps unions and $ref definitions in Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-2.5-flash",
+			null,
+			"gemini-2.5-flash",
+			[{ role: "user", content: "Extract the user info" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "user_info",
+					schema: {
+						type: "object",
+						properties: {
+							nickname: { anyOf: [{ type: "string" }, { type: "null" }] },
+							id: { anyOf: [{ type: "string" }, { type: "integer" }] },
+							address: { $ref: "#/$defs/Address" },
+							previous: { type: "array", items: { $ref: "#/$defs/Address" } },
+						},
+						required: ["nickname", "id", "address"],
+						$defs: {
+							Address: {
+								type: "object",
+								properties: { city: { type: "string" } },
+								required: ["city"],
+							},
+						},
+					},
+				},
+			},
+		)) as any;
+
+		const address = {
+			type: "OBJECT",
+			properties: { city: { type: "STRING" } },
+			required: ["city"],
+		};
+		expect(requestBody.generationConfig.responseSchema).toEqual({
+			type: "OBJECT",
+			properties: {
+				nickname: { type: "STRING", nullable: true },
+				id: { anyOf: [{ type: "STRING" }, { type: "INTEGER" }] },
+				address,
+				previous: { type: "ARRAY", items: address },
+			},
+			required: ["nickname", "id", "address"],
+		});
+	});
+
+	test("folds Optional[Model] and collapses recursive $ref in Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-2.5-flash",
+			null,
+			"gemini-2.5-flash",
+			[{ role: "user", content: "Extract the tree" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "tree",
+					schema: {
+						type: "object",
+						properties: {
+							root: {
+								anyOf: [{ $ref: "#/definitions/Node" }, { type: "null" }],
+								description: "Tree root",
+								default: null,
+							},
+						},
+						required: ["root"],
+						definitions: {
+							Node: {
+								type: "object",
+								properties: {
+									value: { type: "string" },
+									child: { $ref: "#/definitions/Node", description: "Next" },
+								},
+								required: ["value"],
+							},
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema).toEqual({
+			type: "OBJECT",
+			properties: {
+				root: {
+					type: "OBJECT",
+					description: "Tree root",
+					nullable: true,
+					properties: {
+						value: { type: "STRING" },
+						child: { type: "OBJECT", description: "Next" },
+					},
+					required: ["value"],
+				},
+			},
+			required: ["root"],
+		});
+	});
+
+	test("sends AI Studio response schemas as raw JSON Schema", async () => {
+		const schema = {
+			type: "object",
+			properties: {
+				name: { type: ["string", "null"] },
+				reports: { type: "array", items: { $ref: "#" } },
+				address: { $ref: "#/$defs/Address" },
+			},
+			required: ["name"],
+			additionalProperties: false,
+			$defs: {
+				Address: { type: "object", properties: { city: { type: "string" } } },
+			},
+		};
 		const requestBody = (await prepareRequestBody(
 			"google-ai-studio",
+			"gemini-3.8-flash",
+			null,
+			"gemini-3.8-flash",
+			[{ role: "user", content: "Extract" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ type: "json_schema", json_schema: { name: "org", schema: schema } },
+		)) as any;
+
+		expect(requestBody.generationConfig.responseMimeType).toBe(
+			"application/json",
+		);
+		expect(requestBody.generationConfig.responseJsonSchema).toEqual(schema);
+		expect(requestBody.generationConfig.responseSchema).toBeUndefined();
+	});
+
+	test("folds single-member allOf in AI Studio raw JSON Schema", async () => {
+		const requestBody = (await prepareRequestBody(
+			"google-ai-studio",
+			"gemini-3.8-flash",
+			null,
+			"gemini-3.8-flash",
+			[{ role: "user", content: "Extract" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "user",
+					schema: {
+						type: "object",
+						properties: {
+							shipping: {
+								allOf: [{ $ref: "#/$defs/Address" }],
+								description: "Shipping address",
+							},
+							tags: { allOf: [{ type: "string" }, { minLength: 1 }] },
+						},
+						$defs: {
+							Address: {
+								type: "object",
+								properties: { city: { type: "string" } },
+							},
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseJsonSchema).toEqual({
+			type: "object",
+			properties: {
+				shipping: {
+					$ref: "#/$defs/Address",
+					description: "Shipping address",
+				},
+				tags: { allOf: [{ type: "string" }, { minLength: 1 }] },
+			},
+			$defs: {
+				Address: {
+					type: "object",
+					properties: { city: { type: "string" } },
+				},
+			},
+		});
+	});
+
+	test("resolves #/definitions refs when the schema also has $defs", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-3.8-flash",
+			null,
+			"gemini-3.8-flash",
+			[{ role: "user", content: "Extract" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "mixed",
+					schema: {
+						type: "object",
+						properties: {
+							a: { $ref: "#/$defs/Item" },
+							b: { $ref: "#/definitions/Item" },
+						},
+						$defs: { Item: { type: "string" } },
+						definitions: { Item: { type: "integer" } },
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema.properties).toEqual({
+			a: { type: "STRING" },
+			b: { type: "INTEGER" },
+		});
+	});
+
+	test("resolves root and nested JSON pointer refs in Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-3.8-flash",
+			null,
+			"gemini-3.8-flash",
+			[{ role: "user", content: "Extract" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "org",
+					schema: {
+						type: "object",
+						properties: {
+							name: { type: "string" },
+							reports: { type: "array", items: { $ref: "#" } },
+							city: { $ref: "#/$defs/Address/properties/city" },
+						},
+						required: ["name"],
+						$defs: {
+							Address: {
+								type: "object",
+								properties: { city: { type: "string", description: "City" } },
+							},
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema).toEqual({
+			type: "OBJECT",
+			properties: {
+				name: { type: "STRING" },
+				reports: {
+					type: "ARRAY",
+					items: {
+						type: "OBJECT",
+						properties: {
+							name: { type: "STRING" },
+							reports: { type: "ARRAY", items: { type: "OBJECT" } },
+							city: { type: "STRING", description: "City" },
+						},
+						required: ["name"],
+					},
+				},
+				city: { type: "STRING", description: "City" },
+			},
+			required: ["name"],
+		});
+	});
+
+	test("folds a single-member allOf in Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-3.8-flash",
+			null,
+			"gemini-3.8-flash",
+			[{ role: "user", content: "Extract" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "user",
+					schema: {
+						type: "object",
+						properties: {
+							address: {
+								allOf: [{ $ref: "#/definitions/Address" }],
+								description: "Home address",
+							},
+						},
+						definitions: {
+							Address: {
+								type: "object",
+								properties: { city: { type: "string" } },
+								required: ["city"],
+							},
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema).toEqual({
+			type: "OBJECT",
+			properties: {
+				address: {
+					type: "OBJECT",
+					description: "Home address",
+					properties: { city: { type: "STRING" } },
+					required: ["city"],
+				},
+			},
+		});
+	});
+
+	test("normalizes primitive enums in response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
 			"gemini-3.7-flash",
 			null,
 			"gemini-3.7-flash",
@@ -4202,7 +4760,91 @@ describe("prepareRequestBody - Google AI Studio", () => {
 			requestBody.generationConfig.responseSchema.properties.value,
 		).toEqual({
 			type: "INTEGER",
-			enum: ["3", "5"],
+			description: "Allowed values: 3, 5",
+		});
+	});
+
+	test("keeps string enums in converted Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-3.1-pro-preview",
+			null,
+			"gemini-3.1-pro-preview",
+			[{ role: "user", content: "Choose a value" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "choice",
+					schema: {
+						type: "object",
+						properties: {
+							status: { type: "string", enum: ["open", "closed"] },
+							flag: { type: "boolean", enum: [true], description: "Set" },
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema.properties).toEqual({
+			status: { type: "STRING", enum: ["open", "closed"] },
+			flag: { type: "BOOLEAN", description: "Set (Allowed values: true)" },
+		});
+	});
+
+	test("sends Vertex response schemas as raw JSON Schema", async () => {
+		const requestBody = (await prepareRequestBody(
+			"google-vertex",
+			"gemini-3.8-flash",
+			null,
+			"gemini-3.8-flash",
+			[{ role: "user", content: "Choose a value" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "choice",
+					schema: {
+						type: "object",
+						properties: {
+							value: { type: "integer", enum: [3, 5] },
+							address: { allOf: [{ $ref: "#/$defs/Address" }] },
+						},
+						$defs: {
+							Address: {
+								type: "object",
+								properties: { city: { type: "string" } },
+							},
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema).toBeUndefined();
+		expect(requestBody.generationConfig.responseJsonSchema).toEqual({
+			type: "object",
+			properties: {
+				value: { type: "integer", enum: [3, 5] },
+				address: { $ref: "#/$defs/Address" },
+			},
+			$defs: {
+				Address: {
+					type: "object",
+					properties: { city: { type: "string" } },
+				},
+			},
 		});
 	});
 
@@ -4360,13 +5002,11 @@ describe("prepareRequestBody - Google AI Studio", () => {
 			false, // isProd
 		)) as any;
 
-		expect(requestBody.additionalModelRequestFields.thinking).toEqual({
+		expect(requestBody.thinking).toEqual({
 			type: "adaptive",
 			display: "summarized",
 		});
-		expect(requestBody.additionalModelRequestFields.output_config.effort).toBe(
-			"max",
-		);
+		expect(requestBody.output_config.effort).toBe("max");
 	});
 
 	test('sets display "summarized" for adaptive thinking on Bedrock', async () => {
@@ -4390,7 +5030,7 @@ describe("prepareRequestBody - Google AI Studio", () => {
 			false, // isProd
 		)) as any;
 
-		expect(requestBody.additionalModelRequestFields.thinking).toEqual({
+		expect(requestBody.thinking).toEqual({
 			type: "adaptive",
 			display: "summarized",
 		});
@@ -4459,6 +5099,11 @@ describe("prepareRequestBody - Google AI Studio", () => {
 			// minimal is undeclared (and 400s) on 3.8 Flash and Pro.
 			{ model: "gemini-3.8-flash", effort: "minimal", expected: "low" },
 			{ model: "gemini-3.1-pro-preview", effort: "minimal", expected: "low" },
+			// xhigh is sent only where declared.
+			{ model: "gemini-3.6-flash", effort: "xhigh", expected: "high" },
+			{ model: "gemini-4-hydrogen", effort: "xhigh", expected: "xhigh" },
+			{ model: "gemini-4-hydrogen", effort: "max", expected: "xhigh" },
+			{ model: "gemini-4-hydrogen", effort: "minimal", expected: "low" },
 		] as const;
 
 		for (const { model, effort, expected } of cases) {
@@ -4709,9 +5354,9 @@ describe("prepareRequestBody - Google AI Studio", () => {
 
 		const requestBody = (await prepareRequestBody(
 			"aws-bedrock",
-			"claude-sonnet-4-6",
+			"claude-sonnet-4-5",
 			null,
-			"claude-sonnet-4-6",
+			"claude-sonnet-4-5",
 			[{ role: "user", content: "test" }],
 			false,
 			undefined,
@@ -4799,11 +5444,23 @@ describe("prepareRequestBody - Google AI Studio", () => {
 								type: "string",
 								const: "fixed_value",
 							},
+							nickname: {
+								const: null,
+							},
+							fixedNull: {
+								const: null,
+								enum: ["a"],
+							},
+							handle: {
+								type: "string",
+								pattern: "^(alice|bob)$",
+							},
 							metadata: {
 								type: "object",
 								properties: {
 									key: { type: "string" },
 								},
+								additionalProperties: false,
 								propertyNames: { type: "string" },
 								minProperties: 1,
 								maxProperties: 10,
@@ -4851,11 +5508,27 @@ describe("prepareRequestBody - Google AI Studio", () => {
 		expect(params.properties.count.multipleOf).toBeUndefined();
 		expect(params.properties.count.type).toBe("number");
 
-		// String const: should strip const
+		// String const: pin the value as a single-member enum (#4148)
 		expect(params.properties.name.const).toBeUndefined();
+		expect(params.properties.name.enum).toEqual(["fixed_value"]);
 		expect(params.properties.name.type).toBe("string");
+		// Null const: never emit enum ["null"]; widen to nullable (#4148)
+		expect(params.properties.nickname.const).toBeUndefined();
+		expect(params.properties.nickname.enum).toBeUndefined();
+		expect(params.properties.nickname.nullable).toBe(true);
+		expect(params.properties.nickname.type).toBe("string");
+		// Explicit enum suppresses the null widening (#4148)
+		expect(params.properties.fixedNull.enum).toEqual(["a"]);
+		expect(params.properties.fixedNull.nullable).toBeUndefined();
+		// String pattern survives (#4148)
+		expect(params.properties.handle).toEqual({
+			type: "string",
+			pattern: "^(alice|bob)$",
+		});
 
-		// Object properties: should strip propertyNames, minProperties, maxProperties
+		// Object properties: should strip propertyNames, minProperties,
+		// maxProperties and additionalProperties (no field in the carrier)
+		expect(params.properties.metadata.additionalProperties).toBeUndefined();
 		expect(params.properties.metadata.propertyNames).toBeUndefined();
 		expect(params.properties.metadata.minProperties).toBeUndefined();
 		expect(params.properties.metadata.maxProperties).toBeUndefined();
@@ -4869,6 +5542,90 @@ describe("prepareRequestBody - Google AI Studio", () => {
 		expect(params.properties.items.prefixItems).toBeUndefined();
 		expect(params.properties.items.type).toBe("array");
 		expect(params.properties.items.items.type).toBe("string");
+	});
+
+	test("should prefer an explicit enum over const in Google tool parameters", async () => {
+		const toolsWithConstAndEnum = [
+			{
+				type: "function" as const,
+				function: {
+					name: "test_tool",
+					description: "Test tool",
+					parameters: {
+						type: "object",
+						properties: {
+							withBoth: {
+								type: "string",
+								const: "pinned",
+								enum: ["choice_a", "choice_b"],
+							},
+							withObjectConst: {
+								type: "object",
+								const: { pinned: true },
+							},
+							version: {
+								const: 2,
+								type: "integer",
+								description: "Schema version",
+							},
+							confirmed: {
+								type: "boolean",
+								const: true,
+							},
+							currency: {
+								const: "USD",
+							},
+							count: {
+								type: "integer",
+								pattern: "^[0-9]+$",
+							},
+						},
+					},
+				},
+			},
+		];
+
+		const requestBody = (await prepareRequestBody(
+			"google-ai-studio",
+			"gemini-2.0-flash",
+			null,
+			"gemini-2.0-flash",
+			[{ role: "user", content: "test" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			toolsWithConstAndEnum,
+			undefined,
+			undefined,
+			false,
+			false,
+		)) as any;
+
+		const params = requestBody.tools[0].functionDeclarations[0].parameters;
+
+		expect(params.properties.withBoth.enum).toEqual(["choice_a", "choice_b"]);
+		expect(params.properties.withObjectConst.enum).toBeUndefined();
+		expect(params.properties.withObjectConst.const).toBeUndefined();
+		// Vertex rejects an enum on a non-STRING type: keep it as a hint
+		expect(params.properties.version).toEqual({
+			type: "integer",
+			description: "Schema version (Allowed values: 2)",
+		});
+		expect(params.properties.confirmed).toEqual({
+			type: "boolean",
+			description: "Allowed values: true",
+		});
+		// Untyped const: the type comes from the value (Vertex rejects untyped nodes)
+		expect(params.properties.currency).toEqual({
+			type: "string",
+			enum: ["USD"],
+		});
+		// pattern has nothing to match on a non-string node
+		expect(params.properties.count).toEqual({ type: "integer" });
 	});
 
 	test("should strip $id, examples, enumTitles, prefill from Google tool parameters", async () => {
@@ -5499,7 +6256,7 @@ describe("prepareRequestBody - function tool parameter normalization", () => {
 	test("should default missing parameters to a JSON Schema object for DeepSeek", async () => {
 		const requestBody = (await prepareRequestBody(
 			"deepseek",
-			"deepseek-chat",
+			"deepseek-v3.2",
 			null,
 			"deepseek-chat",
 			[{ role: "user", content: "hi" }],
@@ -5535,7 +6292,7 @@ describe("prepareRequestBody - function tool parameter normalization", () => {
 	test("should rewrite parameters with type: null to type: object", async () => {
 		const requestBody = (await prepareRequestBody(
 			"deepseek",
-			"deepseek-chat",
+			"deepseek-v3.2",
 			null,
 			"deepseek-chat",
 			[{ role: "user", content: "hi" }],
@@ -5576,7 +6333,7 @@ describe("prepareRequestBody - function tool parameter normalization", () => {
 		};
 		const requestBody = (await prepareRequestBody(
 			"deepseek",
-			"deepseek-chat",
+			"deepseek-v3.2",
 			null,
 			"deepseek-chat",
 			[{ role: "user", content: "hi" }],
@@ -5842,9 +6599,9 @@ describe("prepareRequestBody - AWS Bedrock", () => {
 		const marker = { type: "ephemeral" as const };
 		const requestBody = (await prepareRequestBody(
 			"aws-bedrock",
-			"claude-opus-4-6",
+			"claude-sonnet-4-5",
 			null,
-			"anthropic.claude-opus-4-6-v1",
+			"anthropic.claude-sonnet-4-5-20250929-v1:0",
 			[
 				{
 					role: "system",
@@ -5994,6 +6751,44 @@ describe("prepareRequestBody - AWS Bedrock", () => {
 		]);
 	});
 
+	test("emits no cachePoints for a model without prompt caching", async () => {
+		const longContent = "A".repeat(5000);
+		const requestBody = (await prepareRequestBody(
+			"aws-bedrock",
+			"pixtral-large-2502",
+			null,
+			"mistral.pixtral-large-2502-v1:0",
+			[
+				{ role: "system", content: longContent },
+				{ role: "user", content: longContent },
+				{ role: "assistant", content: "Hi!" },
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "What should I do next?",
+							cache_control: { type: "ephemeral" },
+						},
+					],
+				},
+			],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+		)) as any;
+
+		expect(JSON.stringify(requestBody)).not.toContain("cachePoint");
+		expect(requestBody.system).toEqual([{ text: longContent }]);
+		expect(requestBody.messages[2].content).toEqual([
+			{ text: "What should I do next?" },
+		]);
+	});
+
 	test("keeps heuristic cachePoints when a caller 1h ttl is downgraded to 5m", async () => {
 		const longContent = "A".repeat(5000);
 		const requestBody = (await prepareRequestBody(
@@ -6102,9 +6897,9 @@ describe("prepareRequestBody - AWS Bedrock", () => {
 	test("should sanitize complex tool schemas for Bedrock Converse", async () => {
 		const requestBody = (await prepareRequestBody(
 			"aws-bedrock",
-			"claude-sonnet-4-6",
+			"claude-sonnet-4-5",
 			null,
-			"anthropic.claude-sonnet-4-6",
+			"anthropic.claude-sonnet-4-5-20250929-v1:0",
 			[{ role: "user", content: "Run a tool" }],
 			false,
 			undefined,
@@ -6190,9 +6985,9 @@ describe("prepareRequestBody - AWS Bedrock", () => {
 	test("should group consecutive tool results into a single user message", async () => {
 		const requestBody = (await prepareRequestBody(
 			"aws-bedrock",
-			"claude-sonnet-4-6",
+			"claude-sonnet-4-5",
 			null,
-			"anthropic.claude-sonnet-4-6",
+			"anthropic.claude-sonnet-4-5-20250929-v1:0",
 			[
 				{ role: "user", content: "What is the weather and time in Berlin?" },
 				{
@@ -6288,12 +7083,70 @@ describe("prepareRequestBody - AWS Bedrock", () => {
 			],
 		});
 	});
+	test("sends text parts of an assistant message with tool calls as text blocks", async () => {
+		const requestBody = (await prepareRequestBody(
+			"aws-bedrock",
+			"claude-sonnet-4-5",
+			null,
+			"anthropic.claude-sonnet-4-5-20250929-v1:0",
+			[
+				{ role: "user", content: "What is the weather in Berlin?" },
+				{
+					role: "assistant",
+					content: [
+						{ type: "text", text: "Let me check." },
+						{ type: "text", text: "   " },
+						{ type: "text", text: "One moment." },
+					],
+					tool_calls: [
+						{
+							id: "tool_1",
+							type: "function",
+							function: {
+								name: "get_weather",
+								arguments: JSON.stringify({ city: "Berlin" }),
+							},
+						},
+					],
+				},
+				{
+					role: "tool",
+					tool_call_id: "tool_1",
+					content: JSON.stringify({ temperature: 17 }),
+				},
+			],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+		)) as any;
+
+		const assistant = requestBody.messages[1];
+		expect(assistant.role).toBe("assistant");
+		expect(assistant.content[0]).toEqual({ text: "Let me check." });
+		expect(assistant.content[1]).toEqual({ text: "One moment." });
+		expect(assistant.content[2]).toEqual({
+			toolUse: {
+				toolUseId: "tool_1",
+				name: "get_weather",
+				input: { city: "Berlin" },
+			},
+		});
+	});
 	test("synthesizes toolConfig when history has tool blocks but request omits tools", async () => {
 		const requestBody = (await prepareRequestBody(
 			"aws-bedrock",
-			"claude-opus-4-8",
+			"claude-sonnet-4-5",
 			null,
-			"anthropic.claude-opus-4-8",
+			"anthropic.claude-sonnet-4-5-20250929-v1:0",
 			[
 				{ role: "user", content: "What is the weather in Berlin?" },
 				{
@@ -6354,9 +7207,9 @@ describe("prepareRequestBody - AWS Bedrock", () => {
 	test("does not synthesize toolConfig when history has no tool blocks", async () => {
 		const requestBody = (await prepareRequestBody(
 			"aws-bedrock",
-			"claude-opus-4-8",
+			"claude-sonnet-4-5",
 			null,
-			"anthropic.claude-opus-4-8",
+			"anthropic.claude-sonnet-4-5-20250929-v1:0",
 			[{ role: "user", content: "Hello there" }],
 			false,
 			undefined,
@@ -6470,9 +7323,9 @@ describe("prepareRequestBody - reasoning.max_tokens forwarding", () => {
 	test("aws-bedrock forwards budget into additionalModelRequestFields.thinking.budget_tokens", async () => {
 		const requestBody = (await prepareRequestBody(
 			"aws-bedrock",
-			"claude-sonnet-4-6",
+			"claude-sonnet-4-5",
 			null,
-			"anthropic.claude-sonnet-4-6",
+			"anthropic.claude-sonnet-4-5-20250929-v1:0",
 			[{ role: "user", content: "What is 2/3 + 1/4 + 5/6?" }],
 			false,
 			undefined,
@@ -6569,6 +7422,69 @@ describe("prepareRequestBody - reasoning.max_tokens forwarding", () => {
 			budget,
 		);
 	});
+});
+
+describe("prepareRequestBody - Alibaba Wan 2.7 image size", () => {
+	async function prepareWanImageRequest(
+		content: BaseMessage["content"],
+		image_size: string,
+	) {
+		return (await prepareRequestBody(
+			"alibaba",
+			"wan-2-7-image-pro",
+			null,
+			"wan2.7-image-pro",
+			[{ role: "user", content }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			{ image_size },
+			undefined,
+			true,
+		)) as any;
+	}
+
+	test("forwards 4K for text-to-image", async () => {
+		const body = await prepareWanImageRequest("A teapot", "4K");
+		expect(body.parameters.size).toBe("4K");
+	});
+
+	const editContent: BaseMessage["content"] = [
+		{ type: "text", text: "Make it blue" },
+		{
+			type: "image_url",
+			image_url: { url: "https://example.com/teapot.png" },
+		},
+	];
+
+	test.each(["4K", "4096x4096", "3000x2000"])(
+		"rejects %s with an input image",
+		async (size) => {
+			await expect(prepareWanImageRequest(editContent, size)).rejects.toThrow(
+				"Wan 2.7 image edits support at most 2K",
+			);
+		},
+	);
+
+	test.each(["2K", "2048x2048", "1536x1024"])(
+		"forwards %s with an input image",
+		async (size) => {
+			const body = await prepareWanImageRequest(editContent, size);
+			expect(body.parameters.size).toBe(size.replace("x", "*"));
+		},
+	);
 });
 
 describe("prepareRequestBody - Alibaba cache_control", () => {
@@ -6706,9 +7622,9 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 		test("forwards caller-supplied max_tokens verbatim", async () => {
 			const requestBody = (await prepareRequestBody(
 				"aws-bedrock",
-				"claude-sonnet-4-6",
+				"claude-sonnet-4-5",
 				null,
-				"anthropic.claude-sonnet-4-6",
+				"anthropic.claude-sonnet-4-5-20250929-v1:0",
 				[{ role: "user", content: "Hello!" }],
 				false,
 				undefined,
@@ -6732,9 +7648,9 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			// is omitted.
 			const requestBody = (await prepareRequestBody(
 				"aws-bedrock",
-				"claude-sonnet-4-6",
+				"claude-sonnet-4-5",
 				null,
-				"anthropic.claude-sonnet-4-6",
+				"anthropic.claude-sonnet-4-5-20250929-v1:0",
 				[{ role: "user", content: "Hello!" }],
 				false,
 				undefined,
@@ -6750,15 +7666,15 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 				false,
 			)) as any;
 
-			expect(requestBody.inferenceConfig?.maxTokens).toBe(64000);
+			expect(requestBody.inferenceConfig?.maxTokens).toBe(8192);
 		});
 
 		test("falls back to model maxOutput when caller omits with reasoning enabled", async () => {
 			const requestBody = (await prepareRequestBody(
 				"aws-bedrock",
-				"claude-sonnet-4-6",
+				"claude-sonnet-4-5",
 				null,
-				"anthropic.claude-sonnet-4-6",
+				"anthropic.claude-sonnet-4-5-20250929-v1:0",
 				[{ role: "user", content: "Hello!" }],
 				false,
 				undefined,
@@ -6774,18 +7690,18 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 				false,
 			)) as any;
 
-			// claude-sonnet-4-6's aws-bedrock provider mapping declares maxOutput:
-			// 64000. Falling back to a flat 1024 (the old historical Anthropic
+			// claude-sonnet-4-5's aws-bedrock provider mapping declares maxOutput:
+			// 8192. Falling back to a flat 1024 (the old historical Anthropic
 			// default) silently truncates large reasoning + tool responses.
-			expect(requestBody.inferenceConfig?.maxTokens).toBe(64000);
+			expect(requestBody.inferenceConfig?.maxTokens).toBe(8192);
 		});
 
 		test("preserves caller max_tokens even when reasoning is enabled", async () => {
 			const requestBody = (await prepareRequestBody(
 				"aws-bedrock",
-				"claude-sonnet-4-6",
+				"claude-sonnet-4-5",
 				null,
-				"anthropic.claude-sonnet-4-6",
+				"anthropic.claude-sonnet-4-5-20250929-v1:0",
 				[{ role: "user", content: "Hello!" }],
 				false,
 				undefined,
@@ -6811,9 +7727,9 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			// floored by the reasoning check on the way out.
 			const requestBody = (await prepareRequestBody(
 				"aws-bedrock",
-				"claude-sonnet-4-6",
+				"claude-sonnet-4-5",
 				null,
-				"anthropic.claude-sonnet-4-6",
+				"anthropic.claude-sonnet-4-5-20250929-v1:0",
 				[{ role: "user", content: "Hello!" }],
 				false,
 				undefined,
@@ -6843,9 +7759,9 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			// builder must drop them too.
 			const requestBody = (await prepareRequestBody(
 				"aws-bedrock",
-				"claude-sonnet-4-6",
+				"claude-sonnet-4-5",
 				null,
-				"anthropic.claude-sonnet-4-6",
+				"anthropic.claude-sonnet-4-5-20250929-v1:0",
 				[
 					{ role: "user", content: "say hi" },
 					{ role: "assistant", content: "" },
@@ -7202,41 +8118,66 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 				expect(requestBody.messages[3].reasoning).toBe(reasoningLeft);
 			},
 		);
-	});
 
-	describe("azure-ai-foundry", () => {
-		test("keeps Grok 4.3 as Azure Foundry chat completions", async () => {
+		test("backfills reasoning_content on every assistant turn for Reflection Beam", async () => {
+			// Beam's chat template rejects any earlier assistant turn without a
+			// non-empty reasoning_content, tool call or not (verified 2026-11-16).
 			const requestBody = (await prepareRequestBody(
-				"azure-ai-foundry",
-				"grok-4-3",
+				"together-ai",
+				"beam-1.0-501b-a23b",
 				null,
-				"grok-4.3",
-				[{ role: "user", content: "Hello!" }],
-				true,
-				0.2,
-				8192,
-				0.9,
+				"reflection/Beam-1.0-501B-A23B",
+				[
+					{ role: "user", content: "Hi" },
+					{ role: "assistant", content: "Hello!" },
+					{ role: "user", content: "Weather in Paris?" },
+					{
+						role: "assistant",
+						content: "",
+						reasoning: "Look it up.",
+						tool_calls: [
+							{
+								id: "call_1",
+								type: "function",
+								function: {
+									name: "get_weather",
+									arguments: '{"city":"Paris"}',
+								},
+							},
+						],
+					},
+					{ role: "tool", tool_call_id: "call_1", content: "sunny" },
+					{ role: "assistant", content: "Sunny.", reasoning_content: "" },
+					{ role: "user", content: "Thanks!" },
+				],
+				false,
 				undefined,
 				undefined,
 				undefined,
 				undefined,
 				undefined,
-				"medium",
-				true,
-			)) as unknown as Record<string, unknown>;
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+				20,
+				null,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false, // useResponsesApi
+			)) as any;
 
-			expect(requestBody.model).toBe("grok-4.3");
-			expect(requestBody.messages).toEqual([
-				{ role: "user", content: "Hello!" },
-			]);
-			expect(requestBody.stream).toBe(true);
-			expect(requestBody.stream_options).toEqual({ include_usage: true });
-			expect(requestBody.temperature).toBe(0.2);
-			expect(requestBody.max_tokens).toBe(8192);
-			expect(requestBody.max_completion_tokens).toBeUndefined();
-			expect(requestBody.top_p).toBe(0.9);
-			expect(requestBody.reasoning_effort).toBe("medium");
-			expect(requestBody.inferenceConfig).toBeUndefined();
+			expect(
+				[1, 3, 5].map((i) => requestBody.messages[i].reasoning_content),
+			).toEqual([" ", "Look it up.", " "]);
+			expect(requestBody.messages[3].reasoning).toBeUndefined();
+			expect(requestBody.messages[0].reasoning_content).toBeUndefined();
 		});
 	});
 
@@ -8421,6 +9362,62 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			expect(requestBody.max_tokens).toBeUndefined();
 		});
 	});
+
+	describe("meta", () => {
+		test.each([
+			["meta", "muse-wonder-1.0"],
+			["meta-contributor", "muse-spark-1.3-contributor"],
+		] as const)(
+			"raises max_tokens below 16 to 16 for %s",
+			async (provider, model) => {
+				const requestBody = (await prepareRequestBody(
+					provider,
+					model,
+					null,
+					model,
+					[{ role: "user", content: "Hello!" }],
+					false,
+					undefined,
+					1,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					false,
+				)) as OpenAIResponsesRequestBody;
+
+				expect(requestBody.max_output_tokens).toBe(16);
+			},
+		);
+
+		test("forwards max_tokens of 16 or more verbatim", async () => {
+			const requestBody = (await prepareRequestBody(
+				"meta",
+				"muse-wonder-1.0",
+				null,
+				"muse-wonder-1.0",
+				[{ role: "user", content: "Hello!" }],
+				false,
+				undefined,
+				32,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+			)) as OpenAIResponsesRequestBody;
+
+			expect(requestBody.max_output_tokens).toBe(32);
+		});
+	});
 });
 
 describe("prepareRequestBody - upstream prompt_cache_key", () => {
@@ -8731,10 +9728,16 @@ describe("prepareRequestBody - Xiaomi", () => {
 			false,
 		)) as any;
 
-		expect(requestBody.messages).toHaveLength(2);
+		expect(requestBody.messages).toHaveLength(3);
 		expect(requestBody.messages[0].content).toBe("describe this");
 		expect(requestBody.messages[1].role).toBe("tool");
 		expect(requestBody.messages[1].content).toBe("screenshot taken");
+		// The image moves to a user turn instead of being dropped.
+		expect(requestBody.messages[2].role).toBe("user");
+		expect(requestBody.messages[2].content).toContainEqual({
+			type: "image_url",
+			image_url: { url: "data:image/png;base64,abc" },
+		});
 	});
 
 	test("leaves tool message with plain string content unchanged", async () => {
@@ -8880,7 +9883,14 @@ describe("prepareRequestBody - Xiaomi", () => {
 			false,
 		)) as any;
 
-		expect(requestBody.messages[0].content).toBe("");
+		expect(requestBody.messages[0].content).toBe(
+			"The tool returned an image, attached in the next user message.",
+		);
+		expect(requestBody.messages[1].role).toBe("user");
+		expect(requestBody.messages[1].content).toContainEqual({
+			type: "image_url",
+			image_url: { url: "data:image/png;base64,abc" },
+		});
 	});
 
 	test("applies standard default params (stream_options, temperature, etc.)", async () => {
@@ -8913,6 +9923,222 @@ describe("prepareRequestBody - Xiaomi", () => {
 		expect(requestBody.presence_penalty).toBe(0.5);
 		expect(requestBody.reasoning_effort).toBe("medium");
 	});
+});
+
+describe("prepareRequestBody - Anthropic thinking disabled", () => {
+	const tools = [
+		{
+			type: "function" as const,
+			function: {
+				name: "get_weather",
+				parameters: {
+					type: "object",
+					properties: { city: { type: "string" } },
+				},
+			},
+		},
+	];
+
+	async function prepare(options: {
+		provider?:
+			"anthropic" | "vertex-anthropic" | "azure-anthropic" | "aws-bedrock";
+		model: string;
+		reasoningEffort?: Parameters<typeof prepareRequestBody>[14];
+		toolChoice?: Parameters<typeof prepareRequestBody>[13];
+	}) {
+		return (await prepareRequestBody(
+			options.provider ?? "anthropic",
+			options.model,
+			null,
+			options.model,
+			[{ role: "user", content: "What is the weather in Paris?" }],
+			false, // stream
+			undefined, // temperature
+			undefined, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			options.toolChoice ? tools : undefined,
+			options.toolChoice,
+			options.reasoningEffort,
+			true, // supportsReasoning
+			false, // isProd
+		)) as any;
+	}
+
+	test.each([
+		["anthropic", "claude-haiku-5-5"],
+		["anthropic", "claude-sonnet-5"],
+		["anthropic", "claude-sonnet-4-5"],
+		["vertex-anthropic", "claude-sonnet-4-5"],
+		["aws-bedrock", "claude-haiku-5-5"],
+		["aws-bedrock", "claude-sonnet-5"],
+	] as const)(
+		"%s %s forwards none as thinking disabled",
+		async (provider, model) => {
+			const requestBody = await prepare({
+				provider,
+				model,
+				reasoningEffort: "none",
+			});
+
+			expect(requestBody.thinking).toEqual({ type: "disabled" });
+			expect(requestBody.output_config?.effort).toBeUndefined();
+			expect(requestBody.reasoning_effort).toBeUndefined();
+		},
+	);
+
+	test("keeps a forced tool choice with thinking disabled", async () => {
+		const requestBody = await prepare({
+			model: "claude-haiku-5-5",
+			reasoningEffort: "none",
+			toolChoice: { type: "function", function: { name: "get_weather" } },
+		});
+
+		expect(requestBody.thinking).toEqual({ type: "disabled" });
+		expect(requestBody.tool_choice).toEqual({
+			type: "tool",
+			name: "get_weather",
+		});
+	});
+
+	test("sends no thinking field when no effort is requested", async () => {
+		const requestBody = await prepare({ model: "claude-haiku-5-5" });
+
+		expect(requestBody.thinking).toBeUndefined();
+	});
+
+	test.each(["claude-sonnet-4-5"])(
+		"aws-bedrock Converse %s forwards none as thinking disabled",
+		async (model) => {
+			const requestBody = await prepare({
+				provider: "aws-bedrock",
+				model,
+				reasoningEffort: "none",
+				toolChoice: { type: "function", function: { name: "get_weather" } },
+			});
+
+			expect(requestBody.additionalModelRequestFields?.thinking).toEqual({
+				type: "disabled",
+			});
+			expect(
+				requestBody.additionalModelRequestFields?.output_config,
+			).toBeUndefined();
+		},
+	);
+
+	test("aws-bedrock sends no thinking field when no effort is requested", async () => {
+		const requestBody = await prepare({
+			provider: "aws-bedrock",
+			model: "claude-sonnet-4-5",
+		});
+
+		expect(requestBody.additionalModelRequestFields?.thinking).toBeUndefined();
+	});
+	describe("aws-bedrock forced tool choice", () => {
+		test.each([
+			["required", "required" as const, { any: {} } as Record<string, unknown>],
+			[
+				"a named function",
+				{
+					type: "function" as const,
+					function: { name: "get_weather" },
+				},
+				{ tool: { name: "get_weather" } },
+			],
+		])(
+			"forwards %s as toolConfig.toolChoice",
+			async (_label, toolChoice, expected) => {
+				for (const reasoningEffort of [undefined, "none"] as const) {
+					const requestBody = await prepare({
+						provider: "aws-bedrock",
+						model: "claude-sonnet-4-5",
+						reasoningEffort,
+						toolChoice,
+					});
+
+					expect(requestBody.toolConfig.toolChoice).toEqual(expected);
+					expect(requestBody.tool_choice).toBeUndefined();
+				}
+			},
+		);
+
+		test("keeps sonnet-5 forced tool choice on every provider", async () => {
+			for (const provider of [
+				"anthropic",
+				"vertex-anthropic",
+				"azure-anthropic",
+				"aws-bedrock",
+			] as const) {
+				const requestBody = await prepare({
+					provider,
+					model: "claude-sonnet-5",
+					toolChoice: "required",
+				});
+				expect(requestBody.tool_choice).toEqual({ type: "any" });
+			}
+		});
+
+		test("leaves auto unset", async () => {
+			const requestBody = await prepare({
+				provider: "aws-bedrock",
+				model: "claude-sonnet-4-5",
+				toolChoice: "auto",
+			});
+
+			expect(requestBody.toolConfig.toolChoice).toBeUndefined();
+		});
+
+		test("stays on auto with budget thinking, which rejects forced tool use", async () => {
+			const requestBody = await prepare({
+				provider: "aws-bedrock",
+				model: "claude-sonnet-4-5",
+				reasoningEffort: "high",
+				toolChoice: "required",
+			});
+
+			expect(requestBody.additionalModelRequestFields.thinking.type).toBe(
+				"enabled",
+			);
+			expect(requestBody.toolConfig.toolChoice).toBeUndefined();
+		});
+
+		test("forwards forced tool choice to budget-era models without thinking", async () => {
+			const requestBody = await prepare({
+				provider: "aws-bedrock",
+				model: "claude-sonnet-4-5",
+				toolChoice: "required",
+			});
+
+			expect(requestBody.toolConfig.toolChoice).toEqual({ any: {} });
+		});
+	});
+
+	// These models 400 on `thinking: { type: "disabled" }` (verified live).
+	test.each([
+		["anthropic", "claude-sonnet-5-5"],
+		["anthropic", "claude-fable-5"],
+		["anthropic", "claude-opus-5-5"],
+		["azure-anthropic", "claude-opus-5-5"],
+		["aws-bedrock", "claude-sonnet-5-5"],
+		["aws-bedrock", "claude-fable-5-1"],
+	] as const)(
+		"%s %s never sends disabled to a model that cannot turn thinking off",
+		async (provider, model) => {
+			const requestBody = await prepare({
+				provider,
+				model,
+				reasoningEffort: "none",
+			});
+
+			expect(requestBody.thinking).toBeUndefined();
+			expect(
+				requestBody.additionalModelRequestFields?.thinking,
+			).toBeUndefined();
+			expect(requestBody.output_config?.effort).toBeUndefined();
+		},
+	);
 });
 
 describe("prepareRequestBody - developer role normalization", () => {
@@ -9120,7 +10346,7 @@ describe("prepareRequestBody - DashScope web search", () => {
 			webSearchTool,
 		) as Promise<any>;
 
-	test.each(["alibaba", "scx-ai-gp"])(
+	test.each(["alibaba"])(
 		"%s pairs enable_search with forced_search when forced",
 		async (provider) => {
 			const requestBody = await prepare(provider, "qwen3.8-max", {
@@ -9135,20 +10361,17 @@ describe("prepareRequestBody - DashScope web search", () => {
 		},
 	);
 
-	test.each(["alibaba", "scx-ai-gp"])(
-		"%s omits search_strategy",
-		async (provider) => {
-			const requestBody = await prepare(provider, "qwen3.8-max", {
-				type: "web_search",
-				forced: true,
-			});
+	test.each(["alibaba"])("%s omits search_strategy", async (provider) => {
+		const requestBody = await prepare(provider, "qwen3.8-max", {
+			type: "web_search",
+			forced: true,
+		});
 
-			// The Qwen max models 400 on the documented "agent" policy.
-			expect(requestBody.search_options.search_strategy).toBeUndefined();
-		},
-	);
+		// The Qwen max models 400 on the documented "agent" policy.
+		expect(requestBody.search_options.search_strategy).toBeUndefined();
+	});
 
-	test.each(["alibaba", "scx-ai-gp"])(
+	test.each(["alibaba"])(
 		"%s sends no search params for a merely offered tool",
 		async (provider) => {
 			// A chat client that leaves a web search toggle on attaches the tool to
@@ -9176,6 +10399,40 @@ describe("prepareRequestBody - DashScope web search", () => {
 		expect(requestBody.tools).toContainEqual({ type: "web_search" });
 	});
 
+	test("aws-mantle forces a search with required", async () => {
+		const requestBody = (await prepareRequestBody(
+			"aws-mantle",
+			"gpt-5.6-luna",
+			"us-east-1",
+			"openai.gpt-5.6-luna",
+			[{ role: "user", content: "hi" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			20,
+			null,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ type: "web_search", forced: true },
+		)) as any;
+
+		// Mantle 400s on `{type: "web_search"}`: "Tool choice 'web_search' is
+		// not supported".
+		expect(requestBody.tool_choice).toBe("required");
+		expect(requestBody.tools).toEqual([{ type: "web_search" }]);
+	});
+
 	test("openai leaves an offered search to the model", async () => {
 		const requestBody = await prepare("openai", "gpt-5", {
 			type: "web_search",
@@ -9185,7 +10442,7 @@ describe("prepareRequestBody - DashScope web search", () => {
 		expect(requestBody.tools).toContainEqual({ type: "web_search" });
 	});
 
-	test.each(["alibaba", "scx-ai-gp"])(
+	test.each(["alibaba"])(
 		"%s sends no search params without a web_search tool",
 		async (provider) => {
 			const requestBody = await prepare(provider, "qwen3.8-max");
@@ -9194,6 +10451,297 @@ describe("prepareRequestBody - DashScope web search", () => {
 			expect(requestBody.search_options).toBeUndefined();
 		},
 	);
+});
+
+describe("prepareRequestBody - cache-only web search", () => {
+	const cachedOnly = {
+		type: "web_search",
+		external_web_access: false,
+	} as const;
+	const prepare = (
+		provider: string,
+		model: string,
+		useResponsesApi?: boolean,
+		webSearchTool: WebSearchTool = cachedOnly,
+	) =>
+		prepareRequestBody(
+			provider as any,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "hi" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			20,
+			null,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			webSearchTool,
+			undefined,
+			useResponsesApi,
+		) as Promise<any>;
+
+	test("openai forwards external_web_access on the Responses API", async () => {
+		const requestBody = await prepare("openai", "gpt-5");
+
+		expect(requestBody.tools).toEqual([
+			{ type: "web_search", external_web_access: false },
+		]);
+	});
+
+	test("openai drops it on Chat Completions, which has no cache-only mode", async () => {
+		const requestBody = await prepare("openai", "gpt-5", false);
+
+		expect(requestBody.tools).toBeUndefined();
+		expect(requestBody.web_search_options).toBeUndefined();
+	});
+
+	test.each([
+		["azure", "gpt-5"],
+		["anthropic", "claude-sonnet-4-6"],
+		["google-ai-studio", "gemini-2.5-flash"],
+	])(
+		"%s drops it instead of running a live search",
+		async (provider, model) => {
+			const requestBody = await prepare(provider, model);
+
+			expect(JSON.stringify(requestBody)).not.toMatch(
+				/web_search|googleSearch|google_search/,
+			);
+		},
+	);
+
+	test("openai asks for every source a live search read", async () => {
+		const requestBody = await prepare("openai", "gpt-5", undefined, {
+			type: "web_search",
+		});
+
+		expect(requestBody.include).toContain("web_search_call.action.sources");
+	});
+
+	test("azure keeps the default include", async () => {
+		const requestBody = await prepare("azure", "gpt-5", undefined, {
+			type: "web_search",
+		});
+
+		expect(requestBody.include ?? []).not.toContain(
+			"web_search_call.action.sources",
+		);
+	});
+
+	test("zai asks for its search results", async () => {
+		const requestBody = await prepare("zai", "glm-5", undefined, {
+			type: "web_search",
+		});
+
+		expect(requestBody.tools).toEqual([
+			{
+				type: "web_search",
+				web_search: {
+					enable: true,
+					search_engine: "search-prime",
+					search_result: true,
+				},
+			},
+		]);
+	});
+
+	test("live search is unchanged on a provider without cache-only mode", async () => {
+		const requestBody = await prepare(
+			"anthropic",
+			"claude-sonnet-4-6",
+			undefined,
+			{
+				type: "web_search",
+				external_web_access: true,
+			},
+		);
+
+		expect(JSON.stringify(requestBody.tools)).toContain("web_search");
+	});
+});
+
+describe("prepareRequestBody - declared web search format", () => {
+	const prepare = (
+		provider: string,
+		webSearchTool: any,
+		webSearchFormat?: "web_search_options" | "web_search_tool",
+		tools?: unknown[],
+	) => {
+		const args: unknown[] = [
+			provider,
+			"qwen3.8-max",
+			null,
+			"qwen3.8-max",
+			[{ role: "user", content: "hi" }],
+			false,
+		];
+		args[12] = tools;
+		args[23] = webSearchTool;
+		args[25] = false;
+		args[40] = webSearchFormat;
+		return (prepareRequestBody as (...a: unknown[]) => Promise<any>)(...args);
+	};
+
+	test.each(["openai", "custom"])(
+		"%s sends the tool shape, forcing with required",
+		async (provider) => {
+			const body = await prepare(
+				provider,
+				{ type: "web_search", search_context_size: "low", forced: true },
+				"web_search_tool",
+			);
+			expect(body.tools).toEqual([
+				{ type: "web_search", search_context_size: "low" },
+			]);
+			expect(body.tool_choice).toBe("required");
+			expect(body.enable_search).toBeUndefined();
+			expect(body.web_search_options).toBeUndefined();
+		},
+	);
+
+	test.each(["openai", "custom"])(
+		"%s sends web_search_options for an offered search",
+		async (provider) => {
+			const body = await prepare(
+				provider,
+				{ type: "web_search" },
+				"web_search_options",
+			);
+			expect(body.web_search_options).toEqual({});
+			expect(body.tools).toBeUndefined();
+			expect(body.tool_choice).toBeUndefined();
+		},
+	);
+
+	test.each(["openai", "custom"])(
+		"%s leaves a forced search to the model next to function tools",
+		async (provider) => {
+			const fn = {
+				type: "function",
+				function: {
+					name: "get_weather",
+					parameters: { type: "object", properties: {} },
+				},
+			};
+			const body = await prepare(
+				provider,
+				{ type: "web_search", forced: true },
+				"web_search_tool",
+				[fn],
+			);
+			// "required" could be met by calling get_weather instead of searching.
+			expect(body.tools).toEqual([
+				expect.objectContaining({ type: "function" }),
+				{ type: "web_search" },
+			]);
+			expect(body.tool_choice).toBeUndefined();
+		},
+	);
+
+	test("sends nothing without a web search tool", async () => {
+		const body = await prepare("custom", undefined, "web_search_tool");
+		expect(body.tools).toBeUndefined();
+		expect(body.web_search_options).toBeUndefined();
+	});
+
+	test.each(["zai", "alibaba", "moonshot", "together-ai"])(
+		"%s sends only the declared shape",
+		async (provider) => {
+			const body = await prepare(
+				provider,
+				{ type: "web_search", forced: true },
+				"web_search_tool",
+			);
+			expect(body.tools).toEqual([{ type: "web_search" }]);
+			expect(body.tool_choice).toBe("required");
+			expect(body.enable_search).toBeUndefined();
+			expect(body.search_options).toBeUndefined();
+		},
+	);
+
+	test("leaves alibaba's DashScope translation alone", async () => {
+		const body = await prepare("alibaba", {
+			type: "web_search",
+			forced: true,
+		});
+		expect(body.enable_search).toBe(true);
+		expect(body.search_options).toEqual({ forced_search: true });
+	});
+});
+
+describe("prepareRequestBody - forced Anthropic web search", () => {
+	const prepare = (
+		provider: string,
+		model: string,
+		webSearchTool: unknown,
+		reasoningMaxTokens?: number,
+	) => {
+		const args: unknown[] = [
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "hi" }],
+			false,
+		];
+		args[15] = reasoningMaxTokens !== undefined;
+		args[23] = webSearchTool;
+		args[24] = reasoningMaxTokens;
+		return (prepareRequestBody as (...a: unknown[]) => Promise<any>)(...args);
+	};
+
+	test.each(["anthropic", "vertex-anthropic", "azure-anthropic"])(
+		"%s forces the server tool",
+		async (provider) => {
+			const body = await prepare(provider, "claude-sonnet-5", {
+				type: "web_search",
+				forced: true,
+			});
+			expect(body.tools).toEqual([
+				{ type: "web_search_20250305", name: "web_search" },
+			]);
+			expect(body.tool_choice).toEqual({ type: "tool", name: "web_search" });
+		},
+	);
+
+	test("does not force on a model without forced tool choice", async () => {
+		const body = await prepare("anthropic", "claude-fable-5-2", {
+			type: "web_search",
+			forced: true,
+		});
+		expect(body.tool_choice).toBeUndefined();
+	});
+
+	test("leaves an offered search to the model", async () => {
+		const body = await prepare("anthropic", "claude-sonnet-5", {
+			type: "web_search",
+		});
+		expect(body.tool_choice).toBeUndefined();
+	});
+
+	test("does not force under budgeted thinking, which rejects it", async () => {
+		const body = await prepare(
+			"anthropic",
+			"claude-sonnet-4-5",
+			{ type: "web_search", forced: true },
+			2048,
+		);
+		expect(body.thinking).toMatchObject({ type: "enabled" });
+		expect(body.tool_choice).toBeUndefined();
+	});
 });
 
 describe("prepareRequestBody - tool_choice with thinking disabled", () => {
@@ -9396,6 +10944,149 @@ describe("prepareRequestBody - alibaba forced tool use", () => {
 	);
 });
 
+describe("prepareRequestBody - empty text parts", () => {
+	test.each([
+		["baidu", "kimi-k3", "qianfan-vl-v1"],
+		["sakana", "sakana-namazu", "sakana-namazu-v1.0"],
+	] as const)(
+		"drops empty text parts for %s/%s",
+		async (provider, model, externalId) => {
+			const requestBody = (await prepareRequestBody(
+				provider,
+				model,
+				null,
+				externalId,
+				[
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "describe this" },
+							{ type: "text", text: "" },
+						],
+					},
+				],
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+			)) as { messages: { content: unknown }[] };
+
+			expect(requestBody.messages[0].content).toEqual([
+				{ type: "text", text: "describe this" },
+			]);
+		},
+	);
+});
+
+describe("prepareRequestBody - fal image generation", () => {
+	async function prepareFalImageRequest(
+		model: string,
+		externalId: string,
+		imageConfig?: {
+			image_size?: string;
+			n?: number;
+			seed?: number;
+			output_format?: string;
+		},
+	) {
+		return (await prepareRequestBody(
+			"fal-ai",
+			model,
+			null,
+			externalId,
+			[
+				{ role: "user", content: "An earlier prompt" },
+				{ role: "assistant", content: "Image generated" },
+				{
+					role: "user",
+					content: [{ type: "text", text: "A lighthouse at dusk" }],
+				},
+			],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			imageConfig,
+			undefined,
+			true,
+		)) as any;
+	}
+
+	test("sends the prompt with an explicit size, count, format and seed", async () => {
+		expect(
+			await prepareFalImageRequest(
+				"flux-2-klein-4b",
+				"fal-ai/flux-2/klein/4b",
+				{
+					image_size: "1536x1024",
+					n: 2,
+					seed: 7,
+					output_format: "webp",
+				},
+			),
+		).toEqual({
+			prompt: "A lighthouse at dusk",
+			image_size: { width: 1536, height: 1024 },
+			num_images: 2,
+			output_format: "webp",
+			seed: 7,
+		});
+	});
+
+	test("defaults to the 1024x1024 tier the catalogue bills without a size", async () => {
+		expect(
+			await prepareFalImageRequest("z-image-turbo", "fal-ai/z-image/turbo"),
+		).toEqual({
+			prompt: "A lighthouse at dusk",
+			image_size: { width: 1024, height: 1024 },
+		});
+	});
+
+	test("omits parameters Recraft does not accept", async () => {
+		expect(
+			await prepareFalImageRequest(
+				"recraft-v4.1-flash",
+				"recraft/v4.1/flash/text-to-image",
+				{ image_size: "1024x1536", n: 2, seed: 7, output_format: "png" },
+			),
+		).toEqual({
+			prompt: "A lighthouse at dusk",
+			image_size: { width: 1024, height: 1536 },
+		});
+	});
+
+	test("rejects sizes without a catalogue price", async () => {
+		await expect(
+			prepareFalImageRequest(
+				"flux-3-klein",
+				"blackforestlabs/flux-3/klein/text-to-image",
+				{
+					image_size: "4096x4096",
+				},
+			),
+		).rejects.toBeInstanceOf(RequestError);
+	});
+});
+
 describe("prepareRequestBody - bytedance prompt caching", () => {
 	async function prepare(provider: "bytedance" | "deepinfra", model: string) {
 		return (await prepareRequestBody(
@@ -9430,4 +11121,704 @@ describe("prepareRequestBody - bytedance prompt caching", () => {
 		const requestBody = await prepare("deepinfra", "granite-4.2-8b");
 		expect(requestBody.caching).toBeUndefined();
 	});
+});
+
+describe("prepareRequestBody - parallel_tool_calls", () => {
+	const weatherTool = {
+		type: "function" as const,
+		function: {
+			name: "get_weather",
+			description: "Get the weather",
+			parameters: {
+				type: "object",
+				properties: { city: { type: "string" } },
+				required: ["city"],
+			},
+		},
+	};
+
+	async function prepare(
+		provider: Parameters<typeof prepareRequestBody>[0],
+		model: string,
+		opts: {
+			parallel_tool_calls?: boolean;
+			tools?: (typeof weatherTool)[];
+			tool_choice?: Parameters<typeof prepareRequestBody>[13];
+			useResponsesApi?: boolean;
+		},
+	) {
+		return (await prepareRequestBody(
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "Weather in Paris and Rome?" }],
+			false, // stream
+			undefined, // temperature
+			undefined, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			opts.tools ?? [weatherTool],
+			opts.tool_choice,
+			undefined, // reasoning_effort
+			false, // supportsReasoning
+			false, // isProd
+			20, // maxImageSizeMB
+			null, // userPlan
+			undefined, // sensitive_word_check
+			undefined, // image_config
+			undefined, // effort
+			false, // imageGenerations
+			undefined, // webSearchTool
+			undefined, // reasoning_max_tokens
+			opts.useResponsesApi ?? false,
+			undefined, // prompt_cache_key
+			undefined, // prompt_cache_retention
+			undefined, // providerCacheControlMode
+			undefined, // n
+			undefined, // service_tier
+			undefined, // verbosity
+			undefined, // prompt_cache_options
+			undefined, // session_id
+			undefined, // reasoning_context
+			undefined, // safety_identifier
+			undefined, // resolvedProviderMapping
+			undefined, // reasoning_mode
+			undefined, // providerCacheAutoTtl
+			opts.parallel_tool_calls,
+		)) as unknown as Record<string, unknown>;
+	}
+
+	test("forwards parallel_tool_calls to OpenAI chat completions", async () => {
+		const body = await prepare("openai", "gpt-4o-mini", {
+			parallel_tool_calls: false,
+		});
+		expect(body.parallel_tool_calls).toBe(false);
+	});
+
+	test("forwards parallel_tool_calls to the OpenAI Responses API", async () => {
+		const body = await prepare("openai", "gpt-5", {
+			parallel_tool_calls: false,
+			useResponsesApi: true,
+		});
+		expect(body.parallel_tool_calls).toBe(false);
+	});
+
+	test("omits parallel_tool_calls when no tools are sent", async () => {
+		const body = await prepare("openai", "gpt-4o-mini", {
+			parallel_tool_calls: false,
+			tools: [],
+		});
+		expect(body).not.toHaveProperty("parallel_tool_calls");
+	});
+
+	test("maps false to disable_parallel_tool_use on Anthropic", async () => {
+		const body = await prepare("anthropic", "claude-3-5-sonnet-20241022", {
+			parallel_tool_calls: false,
+		});
+		expect(body.tool_choice).toEqual({
+			type: "auto",
+			disable_parallel_tool_use: true,
+		});
+		expect(body).not.toHaveProperty("parallel_tool_calls");
+	});
+
+	test("keeps a forced Anthropic tool choice when disabling parallel use", async () => {
+		const body = await prepare("anthropic", "claude-3-5-sonnet-20241022", {
+			parallel_tool_calls: false,
+			tool_choice: "required",
+		});
+		expect(body.tool_choice).toEqual({
+			type: "any",
+			disable_parallel_tool_use: true,
+		});
+	});
+
+	test("leaves Anthropic tool_choice alone for tool_choice none", async () => {
+		const body = await prepare("anthropic", "claude-3-5-sonnet-20241022", {
+			parallel_tool_calls: false,
+			tool_choice: "none",
+		});
+		expect(body.tool_choice).toEqual({ type: "none" });
+	});
+
+	test("keeps a forced Anthropic tool when disabling parallel use", async () => {
+		const body = await prepare("anthropic", "claude-3-5-sonnet-20241022", {
+			parallel_tool_calls: false,
+			tool_choice: { type: "function", function: { name: "get_weather" } },
+		});
+		expect(body.tool_choice).toEqual({
+			type: "tool",
+			name: "get_weather",
+			disable_parallel_tool_use: true,
+		});
+	});
+
+	test("leaves Anthropic untouched for parallel_tool_calls true", async () => {
+		const body = await prepare("anthropic", "claude-3-5-sonnet-20241022", {
+			parallel_tool_calls: true,
+		});
+		expect(body).not.toHaveProperty("tool_choice");
+		expect(body).not.toHaveProperty("parallel_tool_calls");
+	});
+
+	test("does not send parallel_tool_calls to Google", async () => {
+		const body = await prepare("google-ai-studio", "gemini-2.5-flash", {
+			parallel_tool_calls: false,
+		});
+		expect(body).not.toHaveProperty("parallel_tool_calls");
+	});
+
+	test("forwards to an OpenAI-compatible mapping that declares it", async () => {
+		const mapping = models
+			.find((m) => m.id === "glm-4.6v-flash")
+			?.providers.find((p) => p.providerId === "zai");
+		expect(mapping?.supportedParameters).toContain("parallel_tool_calls");
+
+		const body = await prepare("zai", "glm-4.6v-flash", {
+			parallel_tool_calls: false,
+		});
+		expect(body.parallel_tool_calls).toBe(false);
+	});
+
+	test("drops it for an OpenAI-compatible mapping that does not declare it", async () => {
+		const body = await prepare("xai", "grok-4", {
+			parallel_tool_calls: false,
+		});
+		expect(body.tools).toBeDefined();
+		expect(body).not.toHaveProperty("parallel_tool_calls");
+	});
+});
+
+describe("prepareRequestBody - tool strict, allowed_callers and eager_input_streaming", () => {
+	const strictTool = {
+		type: "function" as const,
+		function: {
+			name: "get_weather",
+			description: "Get the weather",
+			parameters: {
+				type: "object",
+				properties: { city: { type: "string" } },
+				required: ["city"],
+			},
+			strict: true,
+		},
+		allowed_callers: ["code_execution"],
+		eager_input_streaming: true,
+	};
+
+	async function prepare(
+		provider: Parameters<typeof prepareRequestBody>[0],
+		model: string,
+		useResponsesApi = false,
+		stream = false,
+	) {
+		return (await prepareRequestBody(
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "Weather in Paris?" }],
+			stream,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			[strictTool],
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			undefined,
+			undefined,
+			useResponsesApi,
+		)) as unknown as Record<string, any>;
+	}
+
+	test("Anthropic takes strict, allowed_callers and eager_input_streaming on the tool", async () => {
+		const body = await prepare("anthropic", "claude-sonnet-4-6");
+		expect(body.tools[0]).toMatchObject({
+			name: "get_weather",
+			strict: true,
+			allowed_callers: ["code_execution"],
+			eager_input_streaming: true,
+		});
+	});
+
+	test("OpenAI chat completions keeps function.strict and drops the Anthropic fields", async () => {
+		const body = await prepare("openai", "gpt-4o-mini");
+		expect(body.tools[0].function.strict).toBe(true);
+		expect(body.tools[0]).not.toHaveProperty("allowed_callers");
+		expect(body.tools[0]).not.toHaveProperty("eager_input_streaming");
+	});
+
+	test("OpenAI Responses API keeps strict on the flat tool", async () => {
+		const body = await prepare("openai", "gpt-5", true);
+		expect(body.tools[0]).toMatchObject({ name: "get_weather", strict: true });
+		expect(body.tools[0]).not.toHaveProperty("allowed_callers");
+		expect(body.tools[0]).not.toHaveProperty("eager_input_streaming");
+	});
+
+	test("Bedrock Converse turns eager_input_streaming into the fine-grained tool streaming beta", async () => {
+		const body = await prepare("aws-bedrock", "claude-sonnet-4-5", false, true);
+		expect(body.toolConfig.tools[0].toolSpec).not.toHaveProperty(
+			"eager_input_streaming",
+		);
+		expect(body.additionalModelRequestFields.anthropic_beta).toEqual([
+			"fine-grained-tool-streaming-2025-05-14",
+		]);
+
+		const nonStreaming = await prepare("aws-bedrock", "claude-sonnet-4-5");
+		expect(
+			nonStreaming.additionalModelRequestFields?.anthropic_beta,
+		).toBeUndefined();
+	});
+
+	test("Bedrock Converse keeps buffered streaming unless every tool opts in", async () => {
+		const body = (await prepareRequestBody(
+			"aws-bedrock",
+			"claude-sonnet-4-5",
+			null,
+			"claude-sonnet-4-5",
+			[{ role: "user", content: "Weather in Paris?" }],
+			true,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			[
+				strictTool,
+				{
+					...strictTool,
+					function: { ...strictTool.function, name: "get_time" },
+					eager_input_streaming: false,
+				},
+			],
+		)) as unknown as Record<string, any>;
+		expect(body.toolConfig.tools).toHaveLength(2);
+		expect(body.additionalModelRequestFields?.anthropic_beta).toBeUndefined();
+	});
+
+	test("Google drops all of them", async () => {
+		const body = await prepare("google-ai-studio", "gemini-2.5-flash");
+		const declaration = body.tools[0].functionDeclarations[0];
+		expect(declaration.name).toBe("get_weather");
+		expect(declaration).not.toHaveProperty("strict");
+		expect(declaration).not.toHaveProperty("allowed_callers");
+		expect(declaration).not.toHaveProperty("eager_input_streaming");
+	});
+});
+
+describe("prepareRequestBody - images inside tool results", () => {
+	const png =
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+	test("Anthropic receives the image as a tool_result image block", async () => {
+		const body = (await prepareRequestBody(
+			"anthropic",
+			"claude-sonnet-4-6",
+			null,
+			"claude-sonnet-4-6",
+			[
+				{ role: "user", content: "Take a screenshot." },
+				{
+					role: "assistant",
+					content: "",
+					tool_calls: [
+						{
+							id: "toolu_01SHOT",
+							type: "function",
+							function: { name: "screenshot", arguments: "{}" },
+						},
+					],
+				},
+				{
+					role: "tool",
+					tool_call_id: "toolu_01SHOT",
+					content: [
+						{ type: "text", text: "Captured:" },
+						{
+							type: "image_url",
+							image_url: { url: `data:image/png;base64,${png}` },
+						},
+					],
+				},
+			],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			[
+				{
+					type: "function",
+					function: {
+						name: "screenshot",
+						parameters: { type: "object", properties: {} },
+					},
+				},
+			],
+		)) as unknown as Record<string, any>;
+
+		const toolResult = body.messages
+			.flatMap((m: { content: unknown }) =>
+				Array.isArray(m.content) ? m.content : [],
+			)
+			.find((block: { type: string }) => block.type === "tool_result");
+		expect(toolResult.content).toEqual([
+			{ type: "text", text: "Captured:" },
+			{
+				type: "image",
+				source: { type: "base64", media_type: "image/png", data: png },
+			},
+		]);
+	});
+});
+
+describe("prepareRequestBody - custom provider cache_control forwarding", () => {
+	const messages: BaseMessage[] = [
+		{
+			role: "system",
+			content: [
+				{
+					type: "text",
+					text: "You are a coding agent.",
+					cache_control: { type: "ephemeral", ttl: "1h" },
+				},
+			],
+		},
+		{ role: "user", content: "Read the file." },
+		{
+			role: "assistant",
+			content: "",
+			tool_calls: [
+				{
+					id: "call_1",
+					type: "function",
+					function: { name: "read_file", arguments: "{}" },
+				},
+			],
+		},
+		{
+			role: "tool",
+			tool_call_id: "call_1",
+			content: "file contents",
+			tool_result_cache_control: { type: "ephemeral" },
+		},
+		{
+			role: "user",
+			content: [
+				{
+					type: "image_url",
+					image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+					cache_control: { type: "ephemeral" },
+				} as never,
+				{
+					type: "text",
+					text: "Now fix it.",
+					cache_control: { type: "ephemeral", ttl: "10m" } as never,
+				},
+			],
+		},
+	];
+
+	async function prepareCustom(
+		forwardCacheControl: boolean | undefined,
+		mode: ProviderCacheControlMode = "auto",
+	) {
+		return (await prepareRequestBody(
+			"custom",
+			"claude-sonnet-router",
+			null,
+			"claude-sonnet-router",
+			messages,
+			false, // stream
+			undefined, // temperature
+			1024, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			undefined, // reasoning_effort
+			undefined, // supportsReasoning
+			false, // isProd
+			20, // maxImageSizeMB
+			null, // userPlan
+			undefined, // sensitive_word_check
+			undefined, // image_config
+			undefined, // effort
+			undefined, // imageGenerations
+			undefined, // webSearchTool
+			undefined, // reasoning_max_tokens
+			undefined, // useResponsesApi
+			undefined, // prompt_cache_key
+			undefined, // prompt_cache_retention
+			mode, // providerCacheControlMode
+			undefined, // n
+			undefined, // service_tier
+			undefined, // verbosity
+			undefined, // prompt_cache_options
+			undefined, // session_id
+			undefined, // reasoning_context
+			undefined, // safety_identifier
+			undefined, // resolvedProviderMapping
+			undefined, // reasoning_mode
+			undefined, // providerCacheAutoTtl
+			undefined, // parallel_tool_calls
+			undefined, // webSearchFormat
+			forwardCacheControl,
+		)) as OpenAIRequestBody;
+	}
+
+	// Text-part markers only: the pre-existing strip path leaves non-text parts
+	// untouched for every provider that does not take markers.
+	function markers(body: OpenAIRequestBody): unknown[] {
+		return body.messages.flatMap((msg) =>
+			Array.isArray(msg.content)
+				? msg.content
+						.filter((part) => part.type === "text")
+						.map((part) => getCacheControl(part))
+				: [],
+		);
+	}
+
+	test("forwards caller markers when the key opts in", async () => {
+		const body = await prepareCustom(true);
+
+		expect(
+			getCacheControl((body.messages[0]!.content as unknown[])[0]),
+		).toEqual({ type: "ephemeral", ttl: "1h" });
+		// The tool_result carrier becomes a marker on a text part.
+		const toolMsg = body.messages[3]!;
+		expect(toolMsg).not.toHaveProperty("tool_result_cache_control");
+		expect(toolMsg.content).toEqual([
+			{
+				type: "text",
+				text: "file contents",
+				cache_control: { type: "ephemeral" },
+			},
+		]);
+		// Non-text parts lose their marker; an unknown ttl is normalized away.
+		const lastContent = body.messages[4]!.content as unknown[];
+		expect(getCacheControl(lastContent[0])).toBeUndefined();
+		expect(getCacheControl(lastContent[1])).toEqual({ type: "ephemeral" });
+	});
+
+	test("drops malformed markers", async () => {
+		const body = (await prepareRequestBody(
+			"custom",
+			"claude-sonnet-router",
+			null,
+			"claude-sonnet-router",
+			[
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "hi",
+							cache_control: { ttl: "1h" } as never,
+						},
+					],
+				},
+				{
+					role: "tool",
+					tool_call_id: "call_1",
+					content: [
+						{
+							type: "image_url",
+							image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+						},
+					],
+					tool_result_cache_control: { type: "ephemeral" },
+				},
+			],
+			false, // stream
+			undefined, // temperature
+			1024, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			undefined, // reasoning_effort
+			undefined, // supportsReasoning
+			false, // isProd
+			20, // maxImageSizeMB
+			null, // userPlan
+			undefined, // sensitive_word_check
+			undefined, // image_config
+			undefined, // effort
+			undefined, // imageGenerations
+			undefined, // webSearchTool
+			undefined, // reasoning_max_tokens
+			undefined, // useResponsesApi
+			undefined, // prompt_cache_key
+			undefined, // prompt_cache_retention
+			"auto", // providerCacheControlMode
+			undefined, // n
+			undefined, // service_tier
+			undefined, // verbosity
+			undefined, // prompt_cache_options
+			undefined, // session_id
+			undefined, // reasoning_context
+			undefined, // safety_identifier
+			undefined, // resolvedProviderMapping
+			undefined, // reasoning_mode
+			undefined, // providerCacheAutoTtl
+			undefined, // parallel_tool_calls
+			undefined, // webSearchFormat
+			true, // forwardCacheControl
+		)) as OpenAIRequestBody;
+
+		expect(markers(body).every((marker) => marker === undefined)).toBe(true);
+		// A tool result with no text part has nowhere to carry its marker.
+		expect(body.messages[1]).not.toHaveProperty("tool_result_cache_control");
+	});
+
+	test("does not inject markers of its own", async () => {
+		const body = await prepareCustom(true);
+		expect(markers(body).filter(Boolean)).toHaveLength(3);
+		expect(body.messages[1]!.content).toBe("Read the file.");
+	});
+
+	test.each([false, undefined])(
+		"strips caller markers when the key has not opted in (%s)",
+		async (forward) => {
+			const body = await prepareCustom(forward);
+
+			expect(markers(body).every((marker) => marker === undefined)).toBe(true);
+			expect(body.messages[3]).not.toHaveProperty("tool_result_cache_control");
+			expect(body.messages[3]!.content).toBe("file contents");
+		},
+	);
+
+	test("strips everything when project cache writes are off", async () => {
+		const body = await prepareCustom(true, "off");
+
+		expect(markers(body).every((marker) => marker === undefined)).toBe(true);
+		expect(body.messages[3]).not.toHaveProperty("tool_result_cache_control");
+		expect(body.messages[3]!.content).toBe("file contents");
+	});
+
+	test("forwards in passthrough mode", async () => {
+		const body = await prepareCustom(true, "passthrough");
+		expect(markers(body).filter(Boolean)).toHaveLength(3);
+	});
+
+	test("ignores the flag for non-custom providers", async () => {
+		const body = (await prepareRequestBody(
+			"openai",
+			"gpt-4o-mini",
+			null,
+			"gpt-4o-mini",
+			messages,
+			false, // stream
+			undefined, // temperature
+			1024, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			undefined, // reasoning_effort
+			undefined, // supportsReasoning
+			false, // isProd
+			20, // maxImageSizeMB
+			null, // userPlan
+			undefined, // sensitive_word_check
+			undefined, // image_config
+			undefined, // effort
+			undefined, // imageGenerations
+			undefined, // webSearchTool
+			undefined, // reasoning_max_tokens
+			undefined, // useResponsesApi
+			undefined, // prompt_cache_key
+			undefined, // prompt_cache_retention
+			"auto", // providerCacheControlMode
+			undefined, // n
+			undefined, // service_tier
+			undefined, // verbosity
+			undefined, // prompt_cache_options
+			undefined, // session_id
+			undefined, // reasoning_context
+			undefined, // safety_identifier
+			undefined, // resolvedProviderMapping
+			undefined, // reasoning_mode
+			undefined, // providerCacheAutoTtl
+			undefined, // parallel_tool_calls
+			undefined, // webSearchFormat
+			true, // forwardCacheControl
+		)) as OpenAIRequestBody;
+
+		expect(markers(body).every((marker) => marker === undefined)).toBe(true);
+	});
+});
+
+describe("prepareRequestBody - Alibaba input_audio", () => {
+	async function prepare(data: string) {
+		return (await prepareRequestBody(
+			"alibaba",
+			"qwen3.8-omni-flash",
+			null,
+			"qwen3.8-omni-flash",
+			[
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "What do you hear?" },
+						{ type: "input_audio", input_audio: { data, format: "wav" } },
+					],
+				},
+			],
+			false, // stream
+			undefined, // temperature
+			undefined, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			undefined, // reasoning_effort
+			true, // supportsReasoning
+			false, // isProd
+		)) as {
+			messages: { content: { input_audio?: { data: string } }[] }[];
+		};
+	}
+
+	test("wraps bare base64 audio in a data URL", async () => {
+		const requestBody = await prepare("UklGRg==");
+		expect(requestBody.messages[0].content[1].input_audio).toEqual({
+			data: "data:;base64,UklGRg==",
+			format: "wav",
+		});
+	});
+
+	test.each(["data:audio/wav;base64,UklGRg==", "https://example.com/a.wav"])(
+		"forwards %s unchanged",
+		async (data) => {
+			const requestBody = await prepare(data);
+			expect(requestBody.messages[0].content[1].input_audio?.data).toBe(data);
+		},
+	);
 });

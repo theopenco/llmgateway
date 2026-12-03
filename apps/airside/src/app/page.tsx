@@ -16,6 +16,9 @@ import { Header } from "@/components/Header";
 import { HeroScene } from "@/components/HeroScene";
 import { Button } from "@/components/ui/button";
 
+import { JsonLd } from "@llmgateway/shared/json-ld";
+import { DEFAULT_ROUTING_WEIGHTS } from "@llmgateway/shared/routing-defaults";
+
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
@@ -35,12 +38,12 @@ const STEPS = [
 	{
 		icon: ShieldCheck,
 		title: "Verify your domain",
-		body: "Sign up with your company email. Verify ownership through your API or website domain, then submit your carrier claim for review. Settle the one-time $2,500 listing fee — or a partner invite code — before claim approval.",
+		body: "Sign up with your company email. Verify ownership through your API or website domain. Settle the one-time $5,000 listing fee — or a partner invite code — then submit your carrier claim for review.",
 	},
 	{
 		icon: PlaneTakeoff,
 		title: "Register your fleet",
-		body: "List your models with context, capabilities and launch pricing. New listings are reviewed by the regulator before they enter service.",
+		body: "List your models, capabilities and prices. Preflight uses the same provider key as live traffic; new listings enter service after review.",
 	},
 	{
 		icon: Stamp,
@@ -58,40 +61,85 @@ const DISPATCH_WEIGHTS = [
 	{
 		label: "Fares",
 		detail: "price after your discount & landing fee",
-		weight: 0.6,
+		weight: DEFAULT_ROUTING_WEIGHTS.price,
 	},
 	{
 		label: "On-time performance",
 		detail: "availability & uptime",
-		weight: 0.5,
+		weight: DEFAULT_ROUTING_WEIGHTS.uptime,
 	},
-	{ label: "Cache", detail: "prompt-cache support", weight: 0.2 },
-	{ label: "Runway capacity", detail: "throughput", weight: 0.05 },
-	{ label: "Taxi time", detail: "latency to first token", weight: 0.025 },
-];
-
-const FAQ = [
 	{
+		label: "Runway capacity",
+		detail: "throughput",
+		weight: DEFAULT_ROUTING_WEIGHTS.throughput,
+	},
+	{
+		label: "Taxi time",
+		detail: "latency to first token",
+		weight: DEFAULT_ROUTING_WEIGHTS.latency,
+	},
+	{
+		label: "Cache",
+		detail: "prompt-cache support",
+		weight: DEFAULT_ROUTING_WEIGHTS.cache,
+	},
+].filter((w) => w.weight > 0);
+
+const MAX_DISPATCH_WEIGHT = Math.max(...DISPATCH_WEIGHTS.map((w) => w.weight));
+
+const FAQ: {
+	id: string;
+	q: string;
+	a: string;
+	points?: string[];
+}[] = [
+	{
+		id: "who-can-claim",
 		q: "Who can claim a carrier?",
 		a: "Anyone with a verified email address on the provider's own domain. If your API is served from api.acme.ai, an @acme.ai address claims the acme carrier — domain verification establishes ownership. Claims are reviewed before activation.",
 	},
 	{
+		id: "listing-cost",
 		q: "What does listing cost?",
-		a: "A one-time $2,500 listing fee per provider company, paid via Stripe during onboarding and due before your claim is approved — non-refundable, and waived with an invite code if we already work with you. No subscription, no minimum volume: once listed you only share the gateway margin you accept on traffic you win.",
+		a: "A one-time $5,000 listing fee per provider company, paid via Stripe during onboarding and due before your claim is approved — non-refundable, and waived with an invite code if we already work with you. No subscription, no minimum volume: once listed you only share the gateway margin you accept on traffic you win.",
 	},
 	{
+		id: "getting-paid",
+		q: "How do we get paid for traffic?",
+		a: "We agree one of three billing modes with you and set it up together before your carrier goes live — it is not something you pick in the console. Settings → Billing shows the mode in place; contact us to change it. In every mode we reconcile your charges against our own traffic records each month, including Airside automated test usage.",
+		points: [
+			"Pay-as-you-go: we open an account on your platform with a card on auto top-up, so usage is charged as it happens.",
+			"Payout: you issue us an API key and invoice us on the 1st for the previous month. We pay out your earnings by USD wire, weekly or monthly.",
+			"Post-billing: we open an account on your platform and you switch it to post-paid. You invoice us on the 1st for the previous month and we pay once a month.",
+		],
+	},
+	{
+		id: "provider-key",
+		q: "Do we need a separate testing key?",
+		a: "No. Airside uses your saved main provider key, managed by you or LLM Gateway, for live traffic and testing. If you previously saved a test key, it is no longer used. You do not need to remove it or resubmit your provider key.",
+	},
+	{
+		id: "test-usage",
+		q: "Does automated test usage count toward billing?",
+		a: "Yes. Preflight, benchmarks, load tests and scheduled checks when enabled consume real usage on the same provider-key account as live traffic. We record those requests as gateway inference and bill our operator project, so the usage is included on both sides for accounting, billing and reconciliation. Your agreed carrier billing mode does not change.",
+	},
+	{
+		id: "multiple-carriers",
 		q: "Can we run more than one carrier?",
 		a: "Yes. A company can hold multiple providers — regional deployments, a fast-inference brand and a budget brand — all under one operations console.",
 	},
 	{
+		id: "editing-prices",
 		q: "Why can't we edit prices directly?",
 		a: "Because your listed price is what developers are billed. Prices enter service only through an approved tariff filing, so nobody's bill jumps because of a typo at 2am. Changes to active model metadata also go through review.",
 	},
 	{
+		id: "more-traffic",
 		q: "How do we get routed more traffic?",
 		a: "Dispatch scores every candidate on fares, on-time performance, runway capacity and taxi time. Cutting your fares, offering a discount, or accepting a higher landing fee lowers your routing score — and lower scores win.",
 	},
 	{
+		id: "traffic-visibility",
 		q: "What do we see about our traffic?",
 		a: "Requests, errors, tokens and billed traffic across every gateway tenant that flies with you — aggregated per model and per day, the same rollups our own operations dashboard reads.",
 	},
@@ -136,7 +184,10 @@ const JSON_LD = [
 		mainEntity: FAQ.map((item) => ({
 			"@type": "Question",
 			name: item.q,
-			acceptedAnswer: { "@type": "Answer", text: item.a },
+			acceptedAnswer: {
+				"@type": "Answer",
+				text: [item.a, ...(item.points ?? [])].join(" "),
+			},
 		})),
 	},
 ];
@@ -145,12 +196,7 @@ export default function LandingPage() {
 	return (
 		<div className="flex min-h-screen flex-col">
 			{JSON_LD.map((schema) => (
-				<script
-					key={schema["@id"]}
-					type="application/ld+json"
-					// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-					dangerouslySetInnerHTML={{ __html: JSON.stringify(schema) }}
-				/>
+				<JsonLd key={schema["@id"]} data={schema} />
 			))}
 			<Header />
 
@@ -181,7 +227,7 @@ export default function LandingPage() {
 											className="border-primary-foreground/40 h-5 w-px border-l border-dashed"
 										/>
 										<span className="font-mono text-xs font-normal tracking-widest">
-											$2,500
+											$5,000
 										</span>
 									</Link>
 								</Button>
@@ -190,7 +236,7 @@ export default function LandingPage() {
 								</Button>
 							</div>
 							<p className="text-muted-foreground mt-4 font-mono text-xs">
-								Self-serve. Verified by your email domain. One-time $2,500
+								Self-serve. Verified by your email domain. One-time $5,000
 								listing fee — you're listed once we approve your claim.
 							</p>
 						</div>
@@ -288,7 +334,9 @@ export default function LandingPage() {
 										<div className="bg-muted h-2 overflow-hidden rounded-full">
 											<div
 												className="bg-primary h-full rounded-full"
-												style={{ width: `${(w.weight / 0.6) * 100}%` }}
+												style={{
+													width: `${(w.weight / MAX_DISPATCH_WEIGHT) * 100}%`,
+												}}
 											/>
 										</div>
 									</div>
@@ -359,9 +407,22 @@ export default function LandingPage() {
 					</h2>
 					<dl className="mt-8 space-y-8">
 						{FAQ.map((item) => (
-							<div key={item.q}>
-								<dt className="font-display font-bold">{item.q}</dt>
-								<dd className="text-muted-foreground mt-2 text-sm">{item.a}</dd>
+							<div key={item.id} id={item.id} className="scroll-mt-20">
+								<dt className="font-display font-bold">
+									<a href={`#${item.id}`} className="hover:underline">
+										{item.q}
+									</a>
+								</dt>
+								<dd className="text-muted-foreground mt-2 text-sm">
+									<p>{item.a}</p>
+									{item.points ? (
+										<ol className="mt-3 list-decimal space-y-2 pl-5">
+											{item.points.map((point) => (
+												<li key={point}>{point}</li>
+											))}
+										</ol>
+									) : null}
+								</dd>
 							</div>
 						))}
 					</dl>
@@ -384,13 +445,13 @@ export default function LandingPage() {
 										className="border-primary-foreground/40 h-5 w-px border-l border-dashed"
 									/>
 									<span className="font-mono text-xs font-normal tracking-widest">
-										$2,500
+										$5,000
 									</span>
 								</Link>
 							</Button>
 						</div>
 						<p className="text-muted-foreground mt-4 font-mono text-xs">
-							One-time $2,500 listing fee, due before approval — after that you
+							One-time $5,000 listing fee, due before approval — after that you
 							only share margin on traffic you win.
 						</p>
 					</div>

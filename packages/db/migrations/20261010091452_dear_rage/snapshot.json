@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "fab7b173-4466-4d8b-982a-e1cd9062e8a9",
+  "prevIds": [
+    "2b4da116-bcc3-4958-ad85-27e4087acbb3"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "organization",
+        "provider_access_restriction"
+      ],
+      "writes": [
+        "s|col|public.organization.provider_access_restriction",
+        "n|col|public.organization.provider_access_restriction",
+        "e|col|public.organization.provider_access_restriction"
+      ],
+      "reads": [
+        "n|tbl|public.organization",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization",
+        "name": "provider_access_restriction",
+        "type": "json",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

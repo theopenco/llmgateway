@@ -18,6 +18,7 @@ import {
 	processAutoTopUp,
 	releaseLease,
 	touchLease,
+	enforceRetentionPlanGating,
 } from "./worker.js";
 
 const stripeMock = vi.hoisted(() => ({
@@ -53,6 +54,7 @@ describe("worker", () => {
 		apiKeyId: "retention-test-api-key",
 		lockKeys: [
 			"data_retention_cleanup",
+			"retention_plan_gating",
 			"test-lock-1",
 			"test-lock-2",
 			"test-lock-3",
@@ -437,6 +439,54 @@ describe("worker", () => {
 			);
 		});
 
+		test("charges a devpass card under the subscription's duplicate customer", async () => {
+			await db.insert(tables.user).values({
+				id: "devpass-dup-user",
+				email: "devpass-dup@example.com",
+			});
+			await db.insert(tables.organization).values({
+				id: "org-devpass-dup",
+				name: "DevPass Duplicate Customer",
+				billingEmail: "billing@example.com",
+				kind: "devpass",
+				devPlan: "pro",
+				devPlanPaygEnabled: true,
+				devPlanStripeSubscriptionId: "sub_devpass_dup",
+				credits: "2",
+				autoTopUpEnabled: true,
+				autoTopUpThreshold: "10",
+				autoTopUpAmount: "25",
+				stripeCustomerId: "cus_devpass_org",
+			});
+			await db.insert(tables.userOrganization).values({
+				userId: "devpass-dup-user",
+				organizationId: "org-devpass-dup",
+				role: "owner",
+			});
+
+			stripeMock.subscriptions.retrieve.mockResolvedValue({
+				customer: "cus_devpass_duplicate",
+				default_payment_method: "pm_devpass_dup",
+			});
+			stripeMock.paymentMethods.retrieve.mockResolvedValue({
+				customer: "cus_devpass_duplicate",
+				card: { country: "US" },
+			});
+			stripeMock.paymentIntents.create.mockResolvedValue({
+				id: "pi_devpass_dup_topup",
+				status: "succeeded",
+			});
+
+			await processAutoTopUp();
+
+			const params = stripeMock.paymentIntents.create.mock.calls
+				.map(([call]) => call)
+				.find((call) => call.metadata.organizationId === "org-devpass-dup");
+			expect(params.payment_method).toBe("pm_devpass_dup");
+			expect(params.customer).toBe("cus_devpass_duplicate");
+			expect(params.metadata.organizationId).toBe("org-devpass-dup");
+		});
+
 		test("never requests 3DS, whatever the platform setting says", async () => {
 			vi.clearAllMocks();
 			// Both levers on at once: the admin dashboard row and the env
@@ -789,6 +839,137 @@ describe("worker", () => {
 
 			expect(mappingRows.map((r) => r.id)).toEqual(["mph-recent"]);
 			expect(modelRows.map((r) => r.id)).toEqual(["mh-recent"]);
+		});
+	});
+
+	describe("enforceRetentionPlanGating", () => {
+		const gatingOrgIds = [
+			"gating-free-retain",
+			"gating-free-metadata",
+			"gating-enterprise-retain",
+			"gating-enterprise-no-feature",
+			"gating-pro-retain",
+		];
+
+		const seedGatingOrgs = async () => {
+			await db.insert(tables.organization).values([
+				{
+					id: "gating-free-retain",
+					name: "Gating Free Retain",
+					billingEmail: "gating-free@example.com",
+					plan: "free",
+					retentionLevel: "retain",
+				},
+				{
+					id: "gating-free-metadata",
+					name: "Gating Free Metadata",
+					billingEmail: "gating-free-metadata@example.com",
+					plan: "free",
+					retentionLevel: "none",
+				},
+				{
+					id: "gating-enterprise-retain",
+					name: "Gating Enterprise Retain",
+					billingEmail: "gating-enterprise@example.com",
+					plan: "enterprise",
+					enterpriseFeatures: ["data_retention"],
+					retentionLevel: "retain",
+				},
+				{
+					id: "gating-enterprise-no-feature",
+					name: "Gating Enterprise Without Retention",
+					billingEmail: "gating-enterprise-no-feature@example.com",
+					plan: "enterprise",
+					enterpriseFeatures: ["sso"],
+					retentionLevel: "retain",
+				},
+				{
+					id: "gating-pro-retain",
+					name: "Gating Pro Retain",
+					billingEmail: "gating-pro@example.com",
+					plan: "pro",
+					retentionLevel: "retain",
+				},
+			]);
+		};
+
+		const retentionByOrg = async () => {
+			const rows = await db
+				.select({
+					id: tables.organization.id,
+					retentionLevel: tables.organization.retentionLevel,
+				})
+				.from(tables.organization)
+				.where(inArray(tables.organization.id, gatingOrgIds));
+			return Object.fromEntries(rows.map((r) => [r.id, r.retentionLevel]));
+		};
+
+		const previousHosted = process.env.HOSTED;
+
+		afterEach(() => {
+			if (previousHosted === undefined) {
+				delete process.env.HOSTED;
+			} else {
+				process.env.HOSTED = previousHosted;
+			}
+		});
+
+		test("leaves every organization alone before the cutoff", async () => {
+			process.env.HOSTED = "true";
+			await seedGatingOrgs();
+
+			const switched = await enforceRetentionPlanGating(
+				new Date("2026-11-07T23:59:59Z"),
+			);
+
+			expect(switched).toBe(0);
+			expect(await retentionByOrg()).toEqual({
+				"gating-free-retain": "retain",
+				"gating-free-metadata": "none",
+				"gating-enterprise-retain": "retain",
+				"gating-enterprise-no-feature": "retain",
+				"gating-pro-retain": "retain",
+			});
+		});
+
+		test("switches organizations without the retention feature to Metadata Only after the cutoff", async () => {
+			process.env.HOSTED = "true";
+			await seedGatingOrgs();
+
+			const switched = await enforceRetentionPlanGating(
+				new Date("2026-11-08T00:00:00Z"),
+			);
+
+			expect(switched).toBe(3);
+			expect(await retentionByOrg()).toEqual({
+				"gating-free-retain": "none",
+				"gating-free-metadata": "none",
+				"gating-enterprise-retain": "retain",
+				"gating-enterprise-no-feature": "none",
+				"gating-pro-retain": "none",
+			});
+
+			expect(
+				await enforceRetentionPlanGating(new Date("2026-11-09T00:00:00Z")),
+			).toBe(0);
+		});
+
+		test("never downgrades self-hosted installs", async () => {
+			delete process.env.HOSTED;
+			await seedGatingOrgs();
+
+			const switched = await enforceRetentionPlanGating(
+				new Date("2026-11-08T00:00:00Z"),
+			);
+
+			expect(switched).toBe(0);
+			expect(await retentionByOrg()).toEqual({
+				"gating-free-retain": "retain",
+				"gating-free-metadata": "none",
+				"gating-enterprise-retain": "retain",
+				"gating-enterprise-no-feature": "retain",
+				"gating-pro-retain": "retain",
+			});
 		});
 	});
 });

@@ -1,4 +1,4 @@
-import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -14,6 +14,11 @@ import {
 	modeSplitSchema,
 } from "@/lib/mode-split.js";
 import { getOrgProjectIds } from "@/lib/org-projects.js";
+import {
+	getOrganizationTimeseries,
+	organizationTimeseriesQuery,
+	organizationTimeseriesSchema,
+} from "@/lib/organization-timeseries.js";
 import { requireEnterpriseAdmin } from "@/lib/require-enterprise-admin.js";
 import {
 	getRoutingSavings,
@@ -21,6 +26,7 @@ import {
 } from "@/lib/routing-savings.js";
 import { getUserUsageBreakdown } from "@/lib/user-usage-breakdown.js";
 import { userHasProjectAccess } from "@/utils/authorization.js";
+import { createRoute } from "@/utils/create-route.js";
 import { bucketDate, timezoneQueryField } from "@/utils/timezone.js";
 
 import {
@@ -439,7 +445,7 @@ analytics.openapi(getMemberDetail, async (c) => {
 		});
 	}
 
-	const summaryRows = await db
+	const summaryQuery = db
 		.select({
 			cost: sql<number>`COALESCE(SUM(cast(${apiKeyHourlyStats.cost} as double precision)), 0)`.as(
 				"cost",
@@ -487,31 +493,7 @@ analytics.openapi(getMemberDetail, async (c) => {
 			),
 		);
 
-	const summaryRow = summaryRows[0];
-	const stability = deriveStabilityMetrics({
-		logsCount: Number(summaryRow?.requestCount ?? 0),
-		clientErrorsCount: Number(summaryRow?.clientErrorCount ?? 0),
-		gatewayErrorsCount: Number(summaryRow?.gatewayErrorCount ?? 0),
-		upstreamErrorsCount: Number(summaryRow?.upstreamErrorCount ?? 0),
-	});
-	const summary = {
-		cost: Number(summaryRow?.cost ?? 0),
-		inputTokens: Number(summaryRow?.inputTokens ?? 0),
-		outputTokens: Number(summaryRow?.outputTokens ?? 0),
-		totalTokens: Number(summaryRow?.totalTokens ?? 0),
-		requestCount: Number(summaryRow?.requestCount ?? 0),
-		errorCount: stability.errorsCount,
-		clientErrorCount: Number(summaryRow?.clientErrorCount ?? 0),
-		errorRate: stability.errorRate ?? 0,
-		cacheCount: Number(summaryRow?.cacheCount ?? 0),
-		apiKeyCount: keyIds.length,
-		creditsRequestCount: Number(summaryRow?.creditsRequestCount ?? 0),
-		apiKeysRequestCount: Number(summaryRow?.apiKeysRequestCount ?? 0),
-		creditsCost: Number(summaryRow?.creditsCost ?? 0),
-		apiKeysCost: Number(summaryRow?.apiKeysCost ?? 0),
-	};
-
-	const modelRows = await db
+	const modelQuery = db
 		.select({
 			usedModel: apiKeyHourlyModelStats.usedModel,
 			usedProvider: apiKeyHourlyModelStats.usedProvider,
@@ -542,6 +524,79 @@ analytics.openapi(getMemberDetail, async (c) => {
 		.orderBy(
 			desc(sql`SUM(cast(${apiKeyHourlyModelStats.cost} as double precision))`),
 		);
+
+	const activityQuery = db
+		.select({
+			date: bucketDate(
+				apiKeyHourlyModelStats.hourTimestamp,
+				timeZone,
+				false,
+			).as("date"),
+			usedModel: apiKeyHourlyModelStats.usedModel,
+			usedProvider: apiKeyHourlyModelStats.usedProvider,
+			cost: sql<number>`COALESCE(SUM(cast(${apiKeyHourlyModelStats.cost} as double precision)), 0)`.as(
+				"cost",
+			),
+			requestCount:
+				sql<number>`COALESCE(SUM(${apiKeyHourlyModelStats.requestCount}), 0)`.as(
+					"request_count",
+				),
+			inputTokens:
+				sql<number>`COALESCE(SUM(CAST(${apiKeyHourlyModelStats.inputTokens} AS NUMERIC)), 0)`.as(
+					"input_tokens",
+				),
+			outputTokens:
+				sql<number>`COALESCE(SUM(CAST(${apiKeyHourlyModelStats.outputTokens} AS NUMERIC)), 0)`.as(
+					"output_tokens",
+				),
+			totalTokens:
+				sql<number>`COALESCE(SUM(CAST(${apiKeyHourlyModelStats.totalTokens} AS NUMERIC)), 0)`.as(
+					"total_tokens",
+				),
+			...modeSplitFields(apiKeyHourlyModelStats),
+		})
+		.from(apiKeyHourlyModelStats)
+		.where(
+			and(
+				inArray(apiKeyHourlyModelStats.apiKeyId, keyIds),
+				gte(apiKeyHourlyModelStats.hourTimestamp, startDate),
+				lte(apiKeyHourlyModelStats.hourTimestamp, endDate),
+			),
+		)
+		.groupBy(
+			sql`1, ${apiKeyHourlyModelStats.usedModel}, ${apiKeyHourlyModelStats.usedProvider}`,
+		)
+		.orderBy(sql`1 ASC`);
+
+	const [summaryRows, modelRows, activityRows] = await Promise.all([
+		summaryQuery,
+		modelQuery,
+		activityQuery,
+	]);
+
+	const summaryRow = summaryRows[0];
+	const stability = deriveStabilityMetrics({
+		logsCount: Number(summaryRow?.requestCount ?? 0),
+		clientErrorsCount: Number(summaryRow?.clientErrorCount ?? 0),
+		gatewayErrorsCount: Number(summaryRow?.gatewayErrorCount ?? 0),
+		upstreamErrorsCount: Number(summaryRow?.upstreamErrorCount ?? 0),
+	});
+	const summary = {
+		cost: Number(summaryRow?.cost ?? 0),
+		inputTokens: Number(summaryRow?.inputTokens ?? 0),
+		outputTokens: Number(summaryRow?.outputTokens ?? 0),
+		totalTokens: Number(summaryRow?.totalTokens ?? 0),
+		requestCount: Number(summaryRow?.requestCount ?? 0),
+		errorCount: stability.errorsCount,
+		clientErrorCount: Number(summaryRow?.clientErrorCount ?? 0),
+		errorRate: stability.errorRate ?? 0,
+		cacheCount: Number(summaryRow?.cacheCount ?? 0),
+		apiKeyCount: keyIds.length,
+		creditsRequestCount: Number(summaryRow?.creditsRequestCount ?? 0),
+		apiKeysRequestCount: Number(summaryRow?.apiKeysRequestCount ?? 0),
+		creditsCost: Number(summaryRow?.creditsCost ?? 0),
+		apiKeysCost: Number(summaryRow?.apiKeysCost ?? 0),
+	};
 
 	const costByModel = modelRows
 		.map((r) => ({
@@ -590,49 +645,6 @@ analytics.openapi(getMemberDetail, async (c) => {
 		.slice(0, 5);
 
 	const topModels = costByModel.slice(0, 5);
-
-	const activityRows = await db
-		.select({
-			date: bucketDate(
-				apiKeyHourlyModelStats.hourTimestamp,
-				timeZone,
-				false,
-			).as("date"),
-			usedModel: apiKeyHourlyModelStats.usedModel,
-			usedProvider: apiKeyHourlyModelStats.usedProvider,
-			cost: sql<number>`COALESCE(SUM(cast(${apiKeyHourlyModelStats.cost} as double precision)), 0)`.as(
-				"cost",
-			),
-			requestCount:
-				sql<number>`COALESCE(SUM(${apiKeyHourlyModelStats.requestCount}), 0)`.as(
-					"request_count",
-				),
-			inputTokens:
-				sql<number>`COALESCE(SUM(CAST(${apiKeyHourlyModelStats.inputTokens} AS NUMERIC)), 0)`.as(
-					"input_tokens",
-				),
-			outputTokens:
-				sql<number>`COALESCE(SUM(CAST(${apiKeyHourlyModelStats.outputTokens} AS NUMERIC)), 0)`.as(
-					"output_tokens",
-				),
-			totalTokens:
-				sql<number>`COALESCE(SUM(CAST(${apiKeyHourlyModelStats.totalTokens} AS NUMERIC)), 0)`.as(
-					"total_tokens",
-				),
-			...modeSplitFields(apiKeyHourlyModelStats),
-		})
-		.from(apiKeyHourlyModelStats)
-		.where(
-			and(
-				inArray(apiKeyHourlyModelStats.apiKeyId, keyIds),
-				gte(apiKeyHourlyModelStats.hourTimestamp, startDate),
-				lte(apiKeyHourlyModelStats.hourTimestamp, endDate),
-			),
-		)
-		.groupBy(
-			sql`1, ${apiKeyHourlyModelStats.usedModel}, ${apiKeyHourlyModelStats.usedProvider}`,
-		)
-		.orderBy(sql`1 ASC`);
 
 	const breakdownByDate = new Map<
 		string,
@@ -790,7 +802,7 @@ analytics.openapi(getSelfUsage, async (c) => {
 		});
 	}
 
-	const summaryRows = await db
+	const summaryQuery = db
 		.select({
 			cost: sql<number>`COALESCE(SUM(cast(${apiKeyHourlyStats.cost} as double precision)), 0)`.as(
 				"cost",
@@ -825,22 +837,8 @@ analytics.openapi(getSelfUsage, async (c) => {
 				lte(apiKeyHourlyStats.hourTimestamp, endDate),
 			),
 		);
-	const s = summaryRows[0];
-	const summary = {
-		cost: Number(s?.cost ?? 0),
-		inputTokens: Number(s?.inputTokens ?? 0),
-		outputTokens: Number(s?.outputTokens ?? 0),
-		totalTokens: Number(s?.totalTokens ?? 0),
-		requestCount: Number(s?.requestCount ?? 0),
-		errorCount: Number(s?.errorCount ?? 0),
-		apiKeyCount: keyIds.length,
-		creditsRequestCount: Number(s?.creditsRequestCount ?? 0),
-		apiKeysRequestCount: Number(s?.apiKeysRequestCount ?? 0),
-		creditsCost: Number(s?.creditsCost ?? 0),
-		apiKeysCost: Number(s?.apiKeysCost ?? 0),
-	};
 
-	const activityRows = await db
+	const activityQuery = db
 		.select({
 			date: bucketDate(apiKeyHourlyStats.hourTimestamp, timeZone, false).as(
 				"date",
@@ -868,24 +866,8 @@ analytics.openapi(getSelfUsage, async (c) => {
 		)
 		.groupBy(sql`1`)
 		.orderBy(sql`1 ASC`);
-	const byDate = new Map(
-		activityRows.map((r) => [String(r.date).slice(0, 10), r]),
-	);
-	const activity = eachDay(fromStr, toStr).map((date) => {
-		const r = byDate.get(date);
-		return {
-			date,
-			cost: Number(r?.cost ?? 0),
-			requestCount: Number(r?.requestCount ?? 0),
-			totalTokens: Number(r?.totalTokens ?? 0),
-			creditsRequestCount: Number(r?.creditsRequestCount ?? 0),
-			apiKeysRequestCount: Number(r?.apiKeysRequestCount ?? 0),
-			creditsCost: Number(r?.creditsCost ?? 0),
-			apiKeysCost: Number(r?.apiKeysCost ?? 0),
-		};
-	});
 
-	const modelRows = await db
+	const modelQuery = db
 		.select({
 			usedModel: apiKeyHourlyModelStats.usedModel,
 			cost: sql<number>`SUM(cast(${apiKeyHourlyModelStats.cost} as double precision))`.as(
@@ -912,6 +894,44 @@ analytics.openapi(getSelfUsage, async (c) => {
 		.orderBy(
 			desc(sql`SUM(cast(${apiKeyHourlyModelStats.cost} as double precision))`),
 		);
+
+	const [summaryRows, activityRows, modelRows] = await Promise.all([
+		summaryQuery,
+		activityQuery,
+		modelQuery,
+	]);
+	const s = summaryRows[0];
+	const summary = {
+		cost: Number(s?.cost ?? 0),
+		inputTokens: Number(s?.inputTokens ?? 0),
+		outputTokens: Number(s?.outputTokens ?? 0),
+		totalTokens: Number(s?.totalTokens ?? 0),
+		requestCount: Number(s?.requestCount ?? 0),
+		errorCount: Number(s?.errorCount ?? 0),
+		apiKeyCount: keyIds.length,
+		creditsRequestCount: Number(s?.creditsRequestCount ?? 0),
+		apiKeysRequestCount: Number(s?.apiKeysRequestCount ?? 0),
+		creditsCost: Number(s?.creditsCost ?? 0),
+		apiKeysCost: Number(s?.apiKeysCost ?? 0),
+	};
+
+	const byDate = new Map(
+		activityRows.map((r) => [String(r.date).slice(0, 10), r]),
+	);
+	const activity = eachDay(fromStr, toStr).map((date) => {
+		const r = byDate.get(date);
+		return {
+			date,
+			cost: Number(r?.cost ?? 0),
+			requestCount: Number(r?.requestCount ?? 0),
+			totalTokens: Number(r?.totalTokens ?? 0),
+			creditsRequestCount: Number(r?.creditsRequestCount ?? 0),
+			apiKeysRequestCount: Number(r?.apiKeysRequestCount ?? 0),
+			creditsCost: Number(r?.creditsCost ?? 0),
+			apiKeysCost: Number(r?.apiKeysCost ?? 0),
+		};
+	});
+
 	const topModels = modelRows.slice(0, 5).map((r) => ({
 		key: r.usedModel || "unknown",
 		cost: Number(r.cost ?? 0),
@@ -958,6 +978,10 @@ const orgActivityRowSchema = z.object({
 	requestCount: z.number(),
 	totalTokens: z.number(),
 	...modeSplitSchema,
+	// Billed on top of `cost`. Absent on the timeseries response shape.
+	dataStorageCost: z.number().optional(),
+	creditsDataStorageCost: z.number().optional(),
+	apiKeysDataStorageCost: z.number().optional(),
 	breakdown: z.array(orgActivityBreakdownSchema),
 });
 
@@ -968,6 +992,8 @@ const getOrgActivity = createRoute({
 		query: z.object({
 			...dateRangeQuery,
 			groupBy: orgGroupBySchema.optional(),
+			...organizationTimeseriesQuery,
+			bucket: z.enum(["hour", "day"]).optional(),
 		}),
 	},
 	responses: {
@@ -977,6 +1003,7 @@ const getOrgActivity = createRoute({
 					schema: z.object({
 						activity: z.array(orgActivityRowSchema),
 						groupBy: orgGroupBySchema,
+						timeseries: organizationTimeseriesSchema.optional(),
 					}),
 				},
 			},
@@ -1016,6 +1043,44 @@ analytics.openapi(getOrgActivity, async (c) => {
 		});
 	}
 
+	const query = c.req.valid("query");
+	if (
+		query.includeTimeseries === "true" ||
+		query.bucket ||
+		query.model ||
+		query.apiKeyId
+	) {
+		const timeseries = await getOrganizationTimeseries({
+			projectIds,
+			startDate,
+			endDate,
+			timeZone,
+			groupBy,
+			bucket: query.bucket ?? "day",
+			model: query.model,
+			apiKeyId: query.apiKeyId,
+			rankBy: query.rankBy,
+			mode: query.mode,
+		});
+		return c.json({
+			groupBy,
+			timeseries,
+			activity: timeseries.points.map((point) => ({
+				date:
+					timeseries.bucket === "day"
+						? new Intl.DateTimeFormat("en-CA", {
+								timeZone,
+								year: "numeric",
+								month: "2-digit",
+								day: "2-digit",
+							}).format(new Date(point.timestamp))
+						: point.timestamp,
+				...point.totals,
+				breakdown: point.entries,
+			})),
+		});
+	}
+
 	if (projectIds.length === 0) {
 		return c.json({
 			activity: eachDay(fromStr, toStr).map((date) => ({
@@ -1027,6 +1092,9 @@ analytics.openapi(getOrgActivity, async (c) => {
 				apiKeysRequestCount: 0,
 				creditsCost: 0,
 				apiKeysCost: 0,
+				dataStorageCost: 0,
+				creditsDataStorageCost: 0,
+				apiKeysDataStorageCost: 0,
 				breakdown: [],
 			})),
 			groupBy,
@@ -1050,6 +1118,18 @@ analytics.openapi(getOrgActivity, async (c) => {
 			totalTokens:
 				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 					"total_tokens",
+				),
+			dataStorageCost:
+				sql<number>`COALESCE(SUM(cast(${projectHourlyStats.dataStorageCost} as double precision)), 0)`.as(
+					"data_storage_cost",
+				),
+			creditsDataStorageCost:
+				sql<number>`COALESCE(SUM(cast(${projectHourlyStats.creditsDataStorageCost} as double precision)), 0)`.as(
+					"credits_data_storage_cost",
+				),
+			apiKeysDataStorageCost:
+				sql<number>`COALESCE(SUM(cast(${projectHourlyStats.apiKeysDataStorageCost} as double precision)), 0)`.as(
+					"api_keys_data_storage_cost",
 				),
 			...modeSplitFields(projectHourlyStats),
 		})
@@ -1282,6 +1362,9 @@ analytics.openapi(getOrgActivity, async (c) => {
 			apiKeysRequestCount: Number(totals?.apiKeysRequestCount ?? 0),
 			creditsCost: Number(totals?.creditsCost ?? 0),
 			apiKeysCost: Number(totals?.apiKeysCost ?? 0),
+			dataStorageCost: Number(totals?.dataStorageCost ?? 0),
+			creditsDataStorageCost: Number(totals?.creditsDataStorageCost ?? 0),
+			apiKeysDataStorageCost: Number(totals?.apiKeysDataStorageCost ?? 0),
 			breakdown: dayMap
 				? Array.from(dayMap.entries()).map(([key, v]) => ({
 						key,

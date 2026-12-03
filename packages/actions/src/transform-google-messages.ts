@@ -15,6 +15,11 @@ import { parseDataUrl } from "./parse-data-url.js";
 import { processImageUrl } from "./process-image-url.js";
 import { RequestError } from "./request-error.js";
 
+// Google's documented placeholder for function calls without a real signature.
+// https://ai.google.dev/gemini-api/docs/thought-signatures
+export const SKIP_THOUGHT_SIGNATURE_VALIDATOR =
+	"skip_thought_signature_validator";
+
 type GoogleAudioFormat =
 	| "wav"
 	| "mp3"
@@ -30,10 +35,7 @@ type GoogleAudioFormat =
 	| "webm";
 
 const VERTEX_FAMILY: ReadonlySet<string> = new Set(["google-vertex", "quartz"]);
-const AI_STUDIO_FAMILY: ReadonlySet<string> = new Set([
-	"google-ai-studio",
-	"glacier",
-]);
+const AI_STUDIO_FAMILY: ReadonlySet<string> = new Set(["google-ai-studio"]);
 
 const AI_STUDIO_AUDIO_MIME: Partial<Record<GoogleAudioFormat, string>> = {
 	wav: "audio/wav",
@@ -189,7 +191,7 @@ export function parseGoogleUpstreamDocumentError(
  * Delegates to `parseDataUrl` so the (potentially multi-megabyte) base64 body
  * is never scanned or copied by a regex — only the short header is parsed.
  */
-function parseFileDataUrl(
+export function parseFileDataUrl(
 	fileData: string,
 ): { mimeType: string; data: string } | null {
 	const parsed = parseDataUrl(fileData);
@@ -250,6 +252,36 @@ interface GoogleMessageExtended {
 	parts: GooglePart[];
 }
 
+async function toInlineImagePart(
+	imageUrl: string,
+	isProd: boolean,
+	maxImageSizeMB: number,
+	userPlan: "free" | "pro" | "enterprise" | null,
+): Promise<GooglePart> {
+	try {
+		const { data, mimeType } = await processImageUrl(
+			imageUrl,
+			isProd,
+			maxImageSizeMB,
+			userPlan,
+		);
+		return { inline_data: { mime_type: mimeType, data } };
+	} catch (error) {
+		// Don't expose the URL in the error message for security
+		const errorMsg = error instanceof Error ? error.message : "Unknown error";
+		// Preserve the RequestError type (and its status code) so the gateway
+		// returns a 4xx and logs a client_error row instead of treating a
+		// client-caused image failure as an unhandled 500.
+		if (error instanceof RequestError) {
+			throw new RequestError(
+				`Failed to process image: ${errorMsg}`,
+				error.statusCode,
+			);
+		}
+		throw new Error(`Failed to process image: ${errorMsg}`);
+	}
+}
+
 /**
  * Transforms OpenAI format messages to Google format, handling:
  * - Text content
@@ -288,6 +320,11 @@ export async function transformGoogleMessages(
 		if (m.role === "tool") {
 			// Check if there's already a user message for function responses we can append to
 			const lastMsg = result[result.length - 1];
+			// The response object is JSON, so an image inside it reaches the model
+			// as a base64 string. Images go up as inline_data parts right after it.
+			const images = Array.isArray(m.content)
+				? m.content.filter(isImageUrlContent)
+				: [];
 			const functionResponsePart: GooglePart = {
 				functionResponse: {
 					name:
@@ -295,19 +332,35 @@ export async function transformGoogleMessages(
 						m.name ||
 						"unknown_function",
 					response: {
-						result: m.content,
+						result:
+							images.length > 0 && Array.isArray(m.content)
+								? m.content.filter((part) => !isImageUrlContent(part))
+								: m.content,
 					},
 				},
 			};
+			const toolParts = [
+				functionResponsePart,
+				...(await Promise.all(
+					images.map((image) =>
+						toInlineImagePart(
+							image.image_url.url,
+							isProd,
+							maxImageSizeMB,
+							userPlan,
+						),
+					),
+				)),
+			];
 
 			if (lastMsg && lastMsg.role === "user") {
 				// Append to existing user message
-				lastMsg.parts.push(functionResponsePart);
+				lastMsg.parts.push(...toolParts);
 			} else {
 				// Create new user message
 				result.push({
 					role: "user",
-					parts: [functionResponsePart],
+					parts: toolParts,
 				});
 			}
 			continue;
@@ -371,6 +424,14 @@ export async function transformGoogleMessages(
 				}
 			}
 
+			// Gemini 3+ rejects a step whose first functionCall is unsigned. The
+			// signature is lost when clients drop extra_content and the cache
+			// misses (ZDR, expiry, rewritten ids, other-model history).
+			const firstFunctionCall = parts.find((part) => part.functionCall);
+			if (firstFunctionCall && !firstFunctionCall.thoughtSignature) {
+				firstFunctionCall.thoughtSignature = SKIP_THOUGHT_SIGNATURE_VALIDATOR;
+			}
+
 			result.push({
 				role: "model",
 				parts,
@@ -383,85 +444,67 @@ export async function transformGoogleMessages(
 		const parts: GooglePart[] = [];
 
 		if (Array.isArray(m.content)) {
-			for (const content of m.content) {
-				if (isTextContent(content)) {
-					const textPart: GooglePart = { text: content.text };
-					// Check for thought_signature in extra_content
-					const extraContent = content.extra_content;
-					if (extraContent?.google?.thought_signature) {
-						textPart.thoughtSignature = extraContent.google.thought_signature;
+			const resolvedParts = await Promise.all(
+				m.content.map(async (content): Promise<GooglePart> => {
+					if (isTextContent(content)) {
+						const textPart: GooglePart = { text: content.text };
+						// Check for thought_signature in extra_content
+						const extraContent = content.extra_content;
+						if (extraContent?.google?.thought_signature) {
+							textPart.thoughtSignature = extraContent.google.thought_signature;
+						}
+						return textPart;
 					}
-					parts.push(textPart);
-				} else if (isImageUrlContent(content)) {
-					const imageUrl = content.image_url.url;
-					try {
-						const { data, mimeType } = await processImageUrl(
-							imageUrl,
+					if (isImageUrlContent(content)) {
+						return await toInlineImagePart(
+							content.image_url.url,
 							isProd,
 							maxImageSizeMB,
 							userPlan,
 						);
-						parts.push({
+					}
+					if (isInputAudioContent(content)) {
+						const mimeType = resolveGoogleAudioMime(
+							content.input_audio.format as GoogleAudioFormat,
+							providerId,
+						);
+						return {
 							inline_data: {
 								mime_type: mimeType,
-								data: data,
+								data: content.input_audio.data,
 							},
-						});
-					} catch (error) {
-						// Don't expose the URL in the error message for security
-						const errorMsg =
-							error instanceof Error ? error.message : "Unknown error";
-						// Preserve the RequestError type (and its status code) so the
-						// gateway returns a 4xx and logs a client_error row instead of
-						// treating a client-caused image failure as an unhandled 500.
-						if (error instanceof RequestError) {
-							throw new RequestError(
-								`Failed to process image: ${errorMsg}`,
-								error.statusCode,
+						};
+					}
+					if (isFileContent(content)) {
+						if (!content.file.file_data) {
+							throw new InvalidFileContentError(
+								"Google providers require base64 file_data on `file` content blocks; file_id references are not supported.",
 							);
 						}
-						throw new Error(`Failed to process image: ${errorMsg}`);
+						const parsed = parseFileDataUrl(content.file.file_data);
+						if (!parsed) {
+							throw new InvalidFileContentError(
+								"Invalid file_data: expected a base64-encoded data URL (e.g. 'data:application/pdf;base64,...').",
+							);
+						}
+						// MIME support varies across Gemini models, so we don't pre-validate;
+						// Google's API is authoritative. If it rejects with "Unsupported MIME
+						// type: X", `parseGoogleUpstreamDocumentError` (called by the gateway
+						// after the upstream call) re-emits it as a typed
+						// UnsupportedDocumentFormatError -> clean HTTP 400 for the client.
+						return {
+							inline_data: {
+								mime_type: parsed.mimeType,
+								data: parsed.data,
+							},
+						};
 					}
-				} else if (isInputAudioContent(content)) {
-					const mimeType = resolveGoogleAudioMime(
-						content.input_audio.format as GoogleAudioFormat,
-						providerId,
-					);
-					parts.push({
-						inline_data: {
-							mime_type: mimeType,
-							data: content.input_audio.data,
-						},
-					});
-				} else if (isFileContent(content)) {
-					if (!content.file.file_data) {
-						throw new InvalidFileContentError(
-							"Google providers require base64 file_data on `file` content blocks; file_id references are not supported.",
-						);
-					}
-					const parsed = parseFileDataUrl(content.file.file_data);
-					if (!parsed) {
-						throw new InvalidFileContentError(
-							"Invalid file_data: expected a base64-encoded data URL (e.g. 'data:application/pdf;base64,...').",
-						);
-					}
-					// MIME support varies across Gemini models, so we don't pre-validate;
-					// Google's API is authoritative. If it rejects with "Unsupported MIME
-					// type: X", `parseGoogleUpstreamDocumentError` (called by the gateway
-					// after the upstream call) re-emits it as a typed
-					// UnsupportedDocumentFormatError -> clean HTTP 400 for the client.
-					parts.push({
-						inline_data: {
-							mime_type: parsed.mimeType,
-							data: parsed.data,
-						},
-					});
-				} else {
 					throw new Error(
 						`Not supported content type yet: ${(content as any).type}`,
 					);
-				}
-			}
+				}),
+			);
+			parts.push(...resolvedParts);
 		} else {
 			// String content
 			parts.push({ text: m.content ?? "" });

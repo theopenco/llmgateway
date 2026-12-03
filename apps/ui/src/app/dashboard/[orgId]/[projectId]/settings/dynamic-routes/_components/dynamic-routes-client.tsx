@@ -29,6 +29,7 @@ import {
 } from "@/lib/components/tabs";
 import { Textarea } from "@/lib/components/textarea";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import { Time } from "@llmgateway/shared";
@@ -66,6 +67,29 @@ function asEditableGraph(text: string): DynamicRouteGraph | null {
 		return null;
 	} catch {
 		return null;
+	}
+}
+
+function canonicalJson(value: unknown): string {
+	return JSON.stringify(value, (_key, v: unknown) =>
+		v && typeof v === "object" && !Array.isArray(v)
+			? Object.fromEntries(
+					Object.entries(v).sort(([a], [b]) => a.localeCompare(b)),
+				)
+			: v,
+	);
+}
+
+function isDraftTextDirty(draftText: string | null, savedGraph: unknown) {
+	if (draftText === null) {
+		return false;
+	}
+	try {
+		return (
+			canonicalJson(JSON.parse(draftText)) !== canonicalJson(savedGraph ?? null)
+		);
+	} catch {
+		return true;
 	}
 }
 
@@ -116,7 +140,8 @@ export function DynamicRoutesClient({ projectId }: { projectId: string }) {
 
 	const role = teamData?.members.find((m) => m.userId === user?.id)?.role;
 	const canManage =
-		selectedOrganization?.enterpriseAccess === true && canManageProject(role);
+		hasEnterpriseFeature(selectedOrganization, "advanced_routing") &&
+		canManageProject(role);
 
 	const [selectedName, setSelectedName] = useState<string | null>(null);
 	const [newName, setNewName] = useState("");
@@ -334,6 +359,7 @@ export function DynamicRoutesClient({ projectId }: { projectId: string }) {
 	const jsonErrors = selectedName ? validateGraphText(effectiveDraftText) : [];
 	const draftErrors = activeTab === "visual" ? visualErrors : jsonErrors;
 	const editableGraph = asEditableGraph(effectiveDraftText);
+	const hasUnsavedDraft = isDraftTextDirty(draftText, detail?.draftGraph);
 
 	const handleSaveDraft = () => {
 		if (!selectedName || draftErrors.length > 0) {
@@ -599,7 +625,15 @@ export function DynamicRoutesClient({ projectId }: { projectId: string }) {
 											</Button>
 											<Button
 												disabled={
-													publishMutation.isPending || !detail.draftGraph
+													publishMutation.isPending ||
+													!detail.draftGraph ||
+													hasUnsavedDraft ||
+													draftErrors.length > 0
+												}
+												title={
+													hasUnsavedDraft
+														? "Save draft before publishing"
+														: undefined
 												}
 												onClick={() =>
 													publishMutation.mutate({
@@ -612,6 +646,11 @@ export function DynamicRoutesClient({ projectId }: { projectId: string }) {
 												Publish
 											</Button>
 										</div>
+										{hasUnsavedDraft && (
+											<p className="text-xs text-muted-foreground">
+												Save draft before publishing.
+											</p>
+										)}
 										<p className="text-xs text-muted-foreground">
 											Node types: <code>model</code> (target model + optional
 											provider allowlist), <code>conditional</code> (ops: eq,

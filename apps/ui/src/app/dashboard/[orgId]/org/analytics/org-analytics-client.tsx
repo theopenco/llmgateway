@@ -1,5 +1,6 @@
 "use client";
 
+import { keepPreviousData } from "@tanstack/react-query";
 import { Coins, Zap, Hash } from "lucide-react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useEffect } from "react";
@@ -8,9 +9,15 @@ import {
 	AnalyticsDateRange,
 	getAnalyticsRange,
 } from "@/components/analytics/analytics-date-range";
-import { currencyFormatter } from "@/components/analytics/chart-helpers";
+import {
+	completeBreakdown,
+	currencyFormatter,
+} from "@/components/analytics/chart-helpers";
+import {
+	useChartStyle,
+	ChartStyleSelector,
+} from "@/components/analytics/chart-style";
 import { DimensionUsageCard } from "@/components/analytics/dimension-usage-card";
-import { DimensionUsageOverTimeCard } from "@/components/analytics/dimension-usage-over-time-card";
 import { RoutingSavingsCard } from "@/components/analytics/routing-savings-card";
 import { EnterpriseFeatureCard } from "@/components/contact-sales";
 import {
@@ -35,10 +42,16 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode } from "@/lib/usage-mode";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
+import {
+	OrganizationUsageTimeseries,
+	useUsageTimeseriesControls,
+} from "@llmgateway/shared/usage-timeseries";
 
 import type { DimensionRow } from "@/components/analytics/chart-helpers";
 import type { Route } from "next";
@@ -53,6 +66,9 @@ interface OrgActivityRow extends DimensionRow {
 	apiKeysRequestCount: number;
 	creditsCost: number;
 	apiKeysCost: number;
+	dataStorageCost?: number;
+	creditsDataStorageCost?: number;
+	apiKeysDataStorageCost?: number;
 }
 
 const GROUP_BY_OPTIONS: { value: GroupBy; label: string }[] = [
@@ -140,11 +156,11 @@ export function OrgAnalyticsClient() {
 	const { user } = useUser();
 	const { data: teamData } = useTeamMembers(organizationId);
 
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 	const currentUserRole = teamData?.members.find(
 		(member) => member.userId === user?.id,
 	)?.role;
-	const isAdmin = currentUserRole === "owner" || currentUserRole === "admin";
+	const isAdmin = isOrganizationAdmin(currentUserRole);
 	// Distinguish "membership still loading" from "not an admin" so we don't flash
 	// the denial card before team membership resolves.
 	const membershipLoading = isEnterprise && (!teamData || !user);
@@ -222,6 +238,33 @@ export function OrgAnalyticsClient() {
 		},
 	);
 
+	const usageMode = useUsageMode();
+	const rangeDays =
+		Math.round((Date.parse(toStr) - Date.parse(fromStr)) / 86_400_000) + 1;
+	const timeseriesControls = useUsageTimeseriesControls(rangeDays);
+	const { style: chartStyle } = useChartStyle();
+	const timeseries = api.useQuery(
+		"get",
+		"/analytics/activity",
+		{
+			params: {
+				query: {
+					organizationId,
+					from: fromStr,
+					to: toStr,
+					groupBy,
+					timezone: displayTimeZone,
+					...timeseriesControls.query,
+					mode: usageMode,
+				},
+			},
+		},
+		{
+			enabled: !!organizationId && isEnterprise && isAdmin,
+			placeholderData: keepPreviousData,
+		},
+	);
+
 	const routingSavings = api.useQuery(
 		"get",
 		"/analytics/routing-savings",
@@ -242,15 +285,32 @@ export function OrgAnalyticsClient() {
 		},
 	);
 
-	const usageMode = useUsageMode();
-	const rows = ((data?.activity ?? []) as OrgActivityRow[]).map((row) => ({
-		...applyUsageMode(row, usageMode),
-		breakdown: row.breakdown.map((entry) => applyUsageMode(entry, usageMode)),
-	}));
+	// Per-key groupings miss platform-key traffic and every grouping misses
+	// storage, so both are added as entries and the breakdown adds up to the
+	// total spend.
+	const rows = ((data?.activity ?? []) as OrgActivityRow[]).map((raw) => {
+		const row = {
+			...applyUsageMode(raw, usageMode),
+			dataStorageCost:
+				(usageMode === "credits"
+					? raw.creditsDataStorageCost
+					: usageMode === "api-keys"
+						? raw.apiKeysDataStorageCost
+						: raw.dataStorageCost) ?? 0,
+		};
+		return {
+			...row,
+			breakdown: completeBreakdown(
+				row,
+				raw.breakdown.map((entry) => applyUsageMode(entry, usageMode)),
+				groupBy === "apiKey" || groupBy === "user",
+			),
+		};
+	});
 
 	const totals = rows.reduce(
 		(acc, row) => {
-			acc.cost += row.cost;
+			acc.cost += row.cost + row.dataStorageCost;
 			acc.requestCount += row.requestCount;
 			acc.totalTokens += row.totalTokens;
 			return acc;
@@ -338,11 +398,23 @@ export function OrgAnalyticsClient() {
 							</Select>
 						</div>
 
-						<DimensionUsageOverTimeCard
-							rows={rows}
-							loading={isLoading}
-							title={`Cost by ${copy.noun} over time`}
-							description={copy.overTime}
+						<OrganizationUsageTimeseries
+							data={timeseries.data?.timeseries}
+							loading={timeseries.isFetching}
+							error={timeseries.isError}
+							retry={() => {
+								void timeseries.refetch();
+							}}
+							controls={timeseriesControls}
+							groupBy={groupBy}
+							timeZone={displayTimeZone}
+							mode={usageMode}
+							lineStyle={chartStyle !== "bar"}
+							modelViewControl={
+								timeseriesControls.metric !== "cacheRate" ? (
+									<ChartStyleSelector />
+								) : undefined
+							}
 						/>
 						<DimensionUsageCard
 							rows={rows}

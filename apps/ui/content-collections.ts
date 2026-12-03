@@ -1,7 +1,32 @@
 import { defineCollection, defineConfig } from "@content-collections/core";
 import * as z from "zod";
 
+import { interpolateRoutingDefaults } from "@llmgateway/shared/routing-defaults";
+
 import { changelogTags } from "./src/lib/changelog";
+
+/**
+ * Resolves `%routing.<path>%` tokens in every string field (body and
+ * frontmatter) so evergreen content always quotes the live routing defaults.
+ * Changelog entries are point-in-time records and are left untouched.
+ */
+function withRoutingDefaults<T>(value: T): T {
+	if (typeof value === "string") {
+		return interpolateRoutingDefaults(value) as T;
+	}
+	if (Array.isArray(value)) {
+		return value.map(withRoutingDefaults) as T;
+	}
+	if (value !== null && typeof value === "object") {
+		return Object.fromEntries(
+			Object.entries(value).map(([key, entry]) => [
+				key,
+				withRoutingDefaults(entry),
+			]),
+		) as T;
+	}
+	return value;
+}
 
 const changelog = defineCollection({
 	name: "changelog",
@@ -34,7 +59,12 @@ const blog = defineCollection({
 		date: z.string(),
 		updatedAt: z.string().optional(),
 		author: z
-			.object({ name: z.string(), url: z.string().url().optional() })
+			.object({
+				name: z.string(),
+				url: z.string().url().optional(),
+				// Shown on the author's /blog/author page.
+				bio: z.string().optional(),
+			})
 			.optional(),
 		title: z.string(),
 		summary: z.string(),
@@ -61,6 +91,7 @@ const blog = defineCollection({
 			})
 			.optional(),
 	}),
+	transform: (document) => withRoutingDefaults(document),
 });
 
 const legal = defineCollection({
@@ -98,6 +129,7 @@ const guides = defineCollection({
 			})
 			.optional(),
 	}),
+	transform: (document) => withRoutingDefaults(document),
 });
 
 const migrations = defineCollection({
@@ -112,7 +144,15 @@ const migrations = defineCollection({
 		date: z.string(),
 		updatedAt: z.string().optional(),
 		fromProvider: z.string(),
+		// 1200x630 artwork used as the OpenGraph card, with `label` drawn on top.
+		ogImage: z
+			.object({
+				src: z.string(),
+				label: z.string(),
+			})
+			.optional(),
 	}),
+	transform: (document) => withRoutingDefaults(document),
 });
 
 const useCases = defineCollection({
@@ -146,6 +186,7 @@ const useCases = defineCollection({
 			)
 			.default([]),
 	}),
+	transform: (document) => withRoutingDefaults(document),
 });
 
 export default defineConfig({

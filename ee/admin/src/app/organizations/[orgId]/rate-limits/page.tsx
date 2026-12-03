@@ -6,6 +6,7 @@ import {
 	DeleteRateLimitButton,
 	RateLimitForm,
 } from "@/components/rate-limit-form";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -40,26 +41,6 @@ function formatDate(dateString: string) {
 		month: "short",
 		day: "numeric",
 	});
-}
-
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<div className="mb-8">
-					<h1 className="text-3xl font-semibold tracking-tight">
-						Admin Dashboard
-					</h1>
-					<p className="mt-2 text-sm text-muted-foreground">
-						Sign in to access the admin dashboard
-					</p>
-				</div>
-				<Button asChild size="lg" className="w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
 }
 
 export default async function OrganizationRateLimitsPage({
@@ -156,7 +137,7 @@ export default async function OrganizationRateLimitsPage({
 										<p>No rate limits configured for this organization</p>
 										{isAdmin ? (
 											<p className="text-xs">
-												Add an RPM or RPD cap for this organization
+												Add an RPM, RPD, TPM or TPD cap for this organization
 											</p>
 										) : null}
 									</div>
@@ -304,7 +285,8 @@ export default async function OrganizationRateLimitsPage({
 					</li>
 					<li>
 						Rate limits cap the maximum requests per minute (RPM) or per day
-						(RPD) for matching providers and models
+						(RPD), or prompt + completion tokens per minute (TPM) or per day
+						(TPD), for matching providers and models
 					</li>
 					<li>
 						<strong>Lax</strong> limits also allow explicit provider requests

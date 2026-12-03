@@ -7,6 +7,10 @@ import {
 	type ApiKey,
 } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
+import {
+	API_KEY_USAGE_LIMIT_ERROR_CODE,
+	MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
+} from "@llmgateway/shared/batch";
 
 import {
 	findOrganizationById,
@@ -15,8 +19,23 @@ import {
 	getMemberPeriodSpend,
 	memberHasEffectiveProjectAccess,
 } from "./cached-queries.js";
+import { CodedHTTPException } from "./error-response.js";
 
-export function assertApiKeyWithinUsageLimits(
+export interface UsageLimitExemption {
+	/**
+	 * True when the routed model costs nothing (catalog `free: true`, or a custom
+	 * provider on a zero-price mapping). Such a request adds nothing to the key's
+	 * usage or the member's spend, so the usage limits must not reject it.
+	 */
+	free?: boolean;
+}
+
+/**
+ * Enforce only the key's TTL. Callers that cannot know the routed model yet
+ * (chat resolves it after routing) keep this check early and defer the usage
+ * limits to `assertApiKeyWithinUsageLimits` once the mapping is known.
+ */
+export function assertApiKeyNotExpired(
 	apiKey: ApiKey,
 	now: Date = new Date(),
 ): void {
@@ -33,22 +52,41 @@ export function assertApiKeyWithinUsageLimits(
 				"Unauthorized: LLMGateway API key has expired. Set a new expiration date to reactivate it.",
 		});
 	}
+}
+
+export function assertApiKeyWithinUsageLimits(
+	apiKey: ApiKey,
+	optionsOrNow: UsageLimitExemption | Date = {},
+	now: Date = new Date(),
+): void {
+	// Callers that predate the exemption pass the clock as the second argument.
+	const options = optionsOrNow instanceof Date ? {} : optionsOrNow;
+	const at = optionsOrNow instanceof Date ? optionsOrNow : now;
+	assertApiKeyNotExpired(apiKey, at);
+
+	// A zero-cost request never counts against the limit, so reaching it must not
+	// block the request that would not move it.
+	if (options.free) {
+		return;
+	}
 
 	if (apiKey.usageLimit && Number(apiKey.usage) >= Number(apiKey.usageLimit)) {
-		throw new HTTPException(401, {
+		throw new CodedHTTPException(401, {
 			message: "Unauthorized: LLMGateway API key reached its usage limit.",
+			code: API_KEY_USAGE_LIMIT_ERROR_CODE,
 		});
 	}
 
-	const currentPeriod = getApiKeyCurrentPeriodState(apiKey, now);
+	const currentPeriod = getApiKeyCurrentPeriodState(apiKey, at);
 
 	if (
 		apiKey.periodUsageLimit &&
 		Number(currentPeriod.usage) >= Number(apiKey.periodUsageLimit)
 	) {
-		throw new HTTPException(401, {
+		throw new CodedHTTPException(401, {
 			message:
 				"Unauthorized: LLMGateway API key reached its current period usage limit.",
+			code: API_KEY_USAGE_LIMIT_ERROR_CODE,
 		});
 	}
 }
@@ -106,8 +144,17 @@ export async function assertMemberProjectAccess(
 export async function assertMemberWithinBudget(
 	userId: string,
 	organizationId: string,
+	optionsOrNow: UsageLimitExemption | Date = {},
 	now: Date = new Date(),
 ): Promise<void> {
+	// Callers that predate the exemption pass the clock as the third argument.
+	const options = optionsOrNow instanceof Date ? {} : optionsOrNow;
+	const at = optionsOrNow instanceof Date ? optionsOrNow : now;
+	// A zero-cost route never adds to the member's spend, so an exhausted
+	// budget must not refuse it either.
+	if (options.free) {
+		return;
+	}
 	try {
 		const memberBudget = await findUserOrganizationBudget(
 			userId,
@@ -151,8 +198,9 @@ export async function assertMemberWithinBudget(
 
 		for (const { source, budget } of policies) {
 			if (budget.usageLimit && lifetimeUsage >= Number(budget.usageLimit)) {
-				throw new HTTPException(403, {
+				throw new CodedHTTPException(403, {
 					message: `Member has reached their ${source} total spend budget.`,
+					code: MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
 				});
 			}
 
@@ -163,11 +211,12 @@ export async function assertMemberWithinBudget(
 					keyIds,
 					budget.periodUsageDurationUnit,
 					budget.periodUsageDurationValue,
-					now,
+					at,
 				);
 				if (spend >= Number(budget.periodUsageLimit)) {
-					throw new HTTPException(403, {
+					throw new CodedHTTPException(403, {
 						message: `Member has reached their ${source} period spend budget.`,
+						code: MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
 					});
 				}
 			}

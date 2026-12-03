@@ -27,6 +27,7 @@ import { extractApiToken } from "@/lib/extract-api-token.js";
 import { findRequestIamRules, validateRequestModelAccess } from "@/lib/iam.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 
+import { getEffectiveProviders } from "@llmgateway/db";
 import { customModelRef } from "@llmgateway/models";
 import { isChatPlanModelAllowed } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
@@ -35,8 +36,9 @@ import type { ComplianceCheckContext } from "@/lib/compliance.js";
 import type { ModelDefinition } from "@llmgateway/models";
 import type { Context } from "hono";
 
-export async function getModelsAccess(c: Context) {
+export async function getModelsAccess(c: Context, suppliedToken?: string) {
 	if (
+		!suppliedToken &&
 		!c.req.raw.headers.has("Authorization") &&
 		!c.req.raw.headers.has("x-api-key")
 	) {
@@ -44,7 +46,7 @@ export async function getModelsAccess(c: Context) {
 	}
 
 	c.header("Cache-Control", "private, no-store");
-	const apiKey = await findApiKeyByToken(extractApiToken(c));
+	const apiKey = await findApiKeyByToken(suppliedToken ?? extractApiToken(c));
 	if (!apiKey || apiKey.status !== "active") {
 		throw new HTTPException(401, { message: "Invalid or inactive API key" });
 	}
@@ -99,7 +101,8 @@ export async function filterAccessibleModels(
 	},
 ): Promise<ModelDefinition[]> {
 	const { apiKey, organization, project, wallet, iamRules, clientIp } = access;
-	const policy = getActiveCompliancePolicy(organization);
+	const policy = getActiveCompliancePolicy(organization, apiKey);
+	const effectiveProviders = policy ? await getEffectiveProviders() : undefined;
 	const isDevPlan =
 		organization.kind === "devpass" && organization.devPlan !== "none";
 	const providerKeys = await findActiveProviderKeys(organization.id);
@@ -164,6 +167,7 @@ export async function filterAccessibleModels(
 			validateRequestModelAccess({
 				apiKey,
 				organizationId: organization.id,
+				providerAccessRestriction: organization.providerAccessRestriction,
 				requestedModel: model.id,
 				requestedProvider,
 				customProviderName: context?.customProviderName,
@@ -184,7 +188,11 @@ export async function filterAccessibleModels(
 					!validation.allowedProviders.includes(provider.providerId)) ||
 				(options.mapped && !(await validate(provider.providerId)).allowed) ||
 				(policy &&
-					!isProviderIdCompliant(provider.providerId, policy, context)) ||
+					!isProviderIdCompliant(provider.providerId, policy, {
+						...context,
+						effectiveProviders,
+						mappingDataPolicy: provider.dataPolicy,
+					})) ||
 				(isDevPlan && !providerSupportsCachedInput(provider)) ||
 				(!wallet &&
 					project.mode === "api-keys" &&

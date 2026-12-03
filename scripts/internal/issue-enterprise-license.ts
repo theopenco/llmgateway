@@ -1,9 +1,17 @@
-import { randomUUID, sign } from "node:crypto";
+import { createPrivateKey, randomUUID, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import {
+	ENTERPRISE_FEATURES,
+	isEnterpriseFeature,
+	type EnterpriseFeature,
+} from "../../packages/shared/src/enterprise-features.js";
+import {
 	ENTERPRISE_LICENSE_AUDIENCE,
+	ENTERPRISE_LICENSE_DEFAULT_KEY_ID,
+	ENTERPRISE_LICENSE_HYBRID_ALGORITHM,
 	ENTERPRISE_LICENSE_ISSUER,
+	verifyEnterpriseLicense,
 } from "../../packages/shared/src/enterprise-license.js";
 
 interface Arguments {
@@ -15,6 +23,8 @@ interface Arguments {
 	notBefore?: Date;
 	keyId: string;
 	privateKeyFile: string;
+	postQuantumPrivateKeyFile: string;
+	features: EnterpriseFeature[];
 }
 
 function requiredValue(args: string[], flag: string): string {
@@ -46,6 +56,24 @@ function parseDate(value: string, flag: string): Date {
 	return date;
 }
 
+// Comma-separated feature keys; every current key when omitted.
+function parseFeatures(value: string | undefined): EnterpriseFeature[] {
+	if (value === undefined) {
+		return [...ENTERPRISE_FEATURES];
+	}
+	const keys = value
+		.split(",")
+		.map((key) => key.trim())
+		.filter(Boolean);
+	const unknown = keys.filter((key) => !isEnterpriseFeature(key));
+	if (keys.length === 0 || unknown.length > 0) {
+		throw new Error(
+			`--features must list keys from: ${ENTERPRISE_FEATURES.join(", ")}`,
+		);
+	}
+	return ENTERPRISE_FEATURES.filter((feature) => keys.includes(feature));
+}
+
 function parseArguments(args: string[]): Arguments {
 	const maxSeats = Number(requiredValue(args, "--max-seats"));
 	if (!Number.isInteger(maxSeats) || maxSeats <= 0) {
@@ -70,11 +98,11 @@ function parseArguments(args: string[]): Arguments {
 		...(organizationId ? { organizationId } : {}),
 		maxSeats,
 		expiresAt: parseDate(requiredValue(args, "--expires-at"), "--expires-at"),
-		...(notBefore
-			? { notBefore: parseDate(notBefore, "--not-before") }
-			: {}),
-		keyId: optionalValue(args, "--key-id") ?? "2026-08-01",
+		...(notBefore ? { notBefore: parseDate(notBefore, "--not-before") } : {}),
+		keyId: optionalValue(args, "--key-id") ?? ENTERPRISE_LICENSE_DEFAULT_KEY_ID,
 		privateKeyFile: requiredValue(args, "--private-key-file"),
+		postQuantumPrivateKeyFile: requiredValue(args, "--pq-private-key-file"),
+		features: parseFeatures(optionalValue(args, "--features")),
 	};
 }
 
@@ -89,12 +117,15 @@ function main(): void {
 	const notBefore = args.notBefore
 		? Math.floor(args.notBefore.getTime() / 1000)
 		: undefined;
-	if (expiresAt <= issuedAt || (notBefore !== undefined && notBefore > expiresAt)) {
+	if (
+		expiresAt <= issuedAt ||
+		(notBefore !== undefined && notBefore > expiresAt)
+	) {
 		throw new Error("The license validity window is invalid");
 	}
 
 	const encodedHeader = encodeJson({
-		alg: "EdDSA",
+		alg: ENTERPRISE_LICENSE_HYBRID_ALGORITHM,
 		typ: "JWT",
 		kid: args.keyId,
 	});
@@ -109,16 +140,37 @@ function main(): void {
 		iat: issuedAt,
 		...(notBefore === undefined ? {} : { nbf: notBefore }),
 		exp: expiresAt,
-		entitlements:
-			args.kind === "white_label"
-				? ["enterprise", "white_label"]
-				: ["enterprise"],
+		entitlements: [
+			"enterprise",
+			...(args.kind === "white_label" ? ["white_label"] : []),
+			...args.features,
+		],
 		maxSeats: args.maxSeats,
 	});
 	const signingInput = `${encodedHeader}.${encodedPayload}`;
-	const privateKey = readFileSync(args.privateKeyFile);
-	const signature = sign(null, Buffer.from(signingInput), privateKey);
-	process.stdout.write(`${signingInput}.${signature.toString("base64url")}\n`);
+	const privateKey = createPrivateKey(readFileSync(args.privateKeyFile));
+	if (privateKey.asymmetricKeyType !== "ed25519") {
+		throw new Error("--private-key-file must hold an Ed25519 private key");
+	}
+	const postQuantumKey = createPrivateKey(
+		readFileSync(args.postQuantumPrivateKeyFile),
+	);
+	if (postQuantumKey.asymmetricKeyType !== "ml-dsa-65") {
+		throw new Error("--pq-private-key-file must hold an ML-DSA-65 private key");
+	}
+	// Every new licence is hybrid: an Ed25519-only one would stop verifying
+	// when its key ID retires.
+	const signature = Buffer.concat([
+		sign(null, Buffer.from(signingInput), privateKey),
+		sign(null, Buffer.from(signingInput), postQuantumKey),
+	]);
+	const token = `${signingInput}.${signature.toString("base64url")}`;
+	if (!verifyEnterpriseLicense(token)) {
+		throw new Error(
+			`The license does not verify against key ID ${args.keyId}: check both key files and that the key ID is a hybrid one`,
+		);
+	}
+	process.stdout.write(`${token}\n`);
 }
 
 try {
