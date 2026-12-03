@@ -8267,8 +8267,12 @@ chat.openapi(completions, async (c) => {
 	// a caller bypass the response cache (both read and write) without turning
 	// the project setting off.
 	const noCache = c.req.header("x-no-cache") === "true";
+	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
-		organization.devPlan !== "none" || noCache || zeroDataRetentionEnabled
+		organization.devPlan !== "none" ||
+		noCache ||
+		zeroDataRetentionEnabled ||
+		isEuGatewayMode()
 			? false
 			: projectCachingEnabled;
 

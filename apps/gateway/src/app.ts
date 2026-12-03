@@ -7,6 +7,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	EuResidencyError,
 	InvalidFileContentError,
 	RequestError,
 	UnsupportedAudioFormatError,
@@ -203,6 +204,19 @@ app.onError((error, c) => {
 			providerTarget: error.providerTarget,
 		});
 		return renderGatewayError(c, 400, error.message);
+	}
+
+	// EU mode refused a non-EU upstream on a path without its own mapping.
+	if (error instanceof EuResidencyError) {
+		logger.warn("EU residency gate refused an upstream", {
+			message: error.message,
+		});
+		return renderGatewayError(
+			c,
+			400,
+			"The requested model has no EU-hosted deployment available on eu.llmgateway.io",
+			"model_not_available_in_region",
+		);
 	}
 
 	if (error instanceof RequestError) {
