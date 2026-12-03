@@ -629,6 +629,8 @@ export async function notifyAirsideListingPaid(args: {
 		},
 		process.env.DISCORD_ENTERPRISE_NOTIFICATION_URL ??
 			process.env.DISCORD_NOTIFICATION_URL,
+		// Awaited inside the Stripe webhook; a hung Discord call must not stall it.
+		DISCORD_ALERT_TIMEOUT_MS,
 	);
 }
 
