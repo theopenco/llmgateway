@@ -156,6 +156,7 @@ async function passPreflight(
 				label: "Message content compatibility",
 				status: "passed",
 			},
+			{ id: "post_quantum_tls", label: "Post-quantum TLS", status: "passed" },
 		],
 		status: "passed",
 		completedAt: new Date(),
@@ -295,6 +296,11 @@ async function createModel(
 			{
 				id: "message_content",
 				label: "Message content compatibility",
+				status: "passed" as const,
+			},
+			{
+				id: "post_quantum_tls",
+				label: "Post-quantum TLS",
 				status: "passed" as const,
 			},
 		],
@@ -1168,7 +1174,30 @@ describe("airside provider portal", () => {
 		expect(legacyPassed.status).toBe(409);
 		await db
 			.update(tables.providerModelVerification)
-			.set({ target: { ...stored!.target, gatewayExecutionVersion: 1 } })
+			.set({
+				target: { ...stored!.target, gatewayExecutionVersion: 1 },
+				checks: stored!.checks.map((check) => ({
+					...check,
+					status:
+						check.id === "post_quantum_tls"
+							? ("failed" as const)
+							: ("passed" as const),
+				})),
+			})
+			.where(eq(tables.providerModelVerification.id, stored!.id));
+		const classicalTls = await app.request(
+			"/airside/models",
+			json(cookie, submission),
+		);
+		expect(classicalTls.status).toBe(409);
+		await db
+			.update(tables.providerModelVerification)
+			.set({
+				checks: stored!.checks.map((check) => ({
+					...check,
+					status: "passed" as const,
+				})),
+			})
 			.where(eq(tables.providerModelVerification.id, stored!.id));
 		const created = await app.request(
 			"/airside/models",
@@ -5064,7 +5093,7 @@ describe("airside provider portal", () => {
 		const { verification } = await queued.json();
 		expect(
 			verification.checks.map((check: { id: string }) => check.id),
-		).toEqual(["basic", "vision"]);
+		).toEqual(["basic", "vision", "post_quantum_tls"]);
 		const stored = await db.query.providerModelVerification.findFirst({
 			where: { id: { eq: verification.id } },
 		});
@@ -6425,6 +6454,11 @@ describe("airside provider portal", () => {
 				checks: [
 					{ id: "basic", label: "Basic", status: "passed" },
 					{ id: "message_content", label: "Message content", status: "passed" },
+					{
+						id: "post_quantum_tls",
+						label: "Post-quantum TLS",
+						status: "passed",
+					},
 				],
 				completedAt: new Date(),
 			})
