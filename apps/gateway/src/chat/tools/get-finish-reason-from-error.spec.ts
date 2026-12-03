@@ -33,6 +33,7 @@ describe("getFinishReasonFromError", () => {
 			"The model foo-bar was not found",
 			"Model not found",
 			"No such model: foo-bar",
+			"Invalid value for 'model'. Please select a valid text model.",
 		]) {
 			expect(
 				getFinishReasonFromError(
