@@ -22,6 +22,7 @@ import {
 	closeUpstreamDispatcher,
 	installUpstreamDispatcher,
 } from "./lib/upstream-dispatcher.js";
+import { getMcpGatewayUrl } from "./mcp/request-url.js";
 import { metricsApp } from "./metrics-app.js";
 import { posthog } from "./posthog.js";
 import { attachRealtimeServer } from "./realtime/server.js";
@@ -68,6 +69,8 @@ async function startServer() {
 	// serve traffic.
 	assertGatewayRegionConfig();
 	if (isEuGatewayMode()) {
+		// Throws when MCP would send prompts to the US gateway.
+		getMcpGatewayUrl();
 		logger.info("Gateway running in EU region mode");
 	}
 
