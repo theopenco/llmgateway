@@ -111,12 +111,14 @@ describe("fanOutCacheInvalidation", () => {
 		vi.stubEnv("CACHE_INVALIDATION_REDIS_HOSTS", extraHost);
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 
+		const extraClients: Redis[] = [];
 		const started = Date.now();
 		await fanOutCacheInvalidation(
 			"spec",
 			redisClient,
 			async (client) => {
 				if (client !== redisClient) {
+					extraClients.push(client);
 					await new Promise(() => {});
 				}
 				await evict(client);
@@ -127,6 +129,17 @@ describe("fanOutCacheInvalidation", () => {
 		await waitForCacheInvalidationFanout();
 
 		expect(Date.now() - started).toBeLessThan(1_000);
+		// The stalled client is replaced, so its queue cannot keep growing.
+		await fanOutCacheInvalidation("spec", redisClient, async (client) => {
+			if (client !== redisClient) {
+				extraClients.push(client);
+			}
+			await evict(client);
+		});
+		await waitForCacheInvalidationFanout();
+		expect(extraClients).toHaveLength(2);
+		expect(extraClients[1]).not.toBe(extraClients[0]);
+		expect(extraClients[0].status).toBe("end");
 		expect(warn).toHaveBeenCalledWith(
 			"Cache invalidation fan-out failed",
 			expect.objectContaining({

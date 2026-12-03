@@ -17,6 +17,8 @@ export const CACHE_INVALIDATION_FANOUT_TIMEOUT_MS = 3_000;
 
 interface FanoutTarget {
 	host: string;
+	port: number;
+	address: string;
 	client: Redis;
 }
 
@@ -57,30 +59,41 @@ function getTargets(): FanoutTarget[] {
 		process.env.CACHE_INVALIDATION_REDIS_HOSTS,
 	).map(({ host, port }) => {
 		const address = `${host}:${port}`;
-		const client = new Redis({
-			host,
-			port,
-			...baseRedisOptions(),
-			password: process.env.CACHE_INVALIDATION_REDIS_PASSWORD,
-			// Connect on first invalidation, and fail queued commands fast
-			// instead of retrying them through a long outage.
-			lazyConnect: true,
-			maxRetriesPerRequest: 1,
-			connectTimeout: CACHE_INVALIDATION_FANOUT_TIMEOUT_MS,
-			commandTimeout: CACHE_INVALIDATION_FANOUT_TIMEOUT_MS,
-			// commandTimeout leaves the command queued; drop a silent socket so
-			// a stalled host cannot grow the queue without bound.
-			socketTimeout: CACHE_INVALIDATION_FANOUT_TIMEOUT_MS,
-		});
-		client.on("error", (err) =>
-			logger.warn("Cache invalidation Redis client error", {
-				host: address,
-				error: err instanceof Error ? err.message : String(err),
-			}),
-		);
-		return { host: address, client };
+		return { host, port, address, client: createClient(host, port, address) };
 	});
 	return targets;
+}
+
+function createClient(host: string, port: number, address: string): Redis {
+	const client = new Redis({
+		host,
+		port,
+		...baseRedisOptions(),
+		password: process.env.CACHE_INVALIDATION_REDIS_PASSWORD,
+		// Connect on first invalidation, and fail queued commands fast
+		// instead of retrying them through a long outage.
+		lazyConnect: true,
+		maxRetriesPerRequest: 1,
+		connectTimeout: CACHE_INVALIDATION_FANOUT_TIMEOUT_MS,
+		commandTimeout: CACHE_INVALIDATION_FANOUT_TIMEOUT_MS,
+	});
+	client.on("error", (err) =>
+		logger.warn("Cache invalidation Redis client error", {
+			host: address,
+			error: err instanceof Error ? err.message : String(err),
+		}),
+	);
+	return client;
+}
+
+// commandTimeout rejects a command but leaves it queued until a reply or a
+// closed connection, so a host that accepts connections but stops replying
+// would grow the queue on every invalidation. Swap in a fresh client and close
+// the stalled one, which fails its queued commands.
+function replaceStalledClient(target: FanoutTarget): void {
+	const stalled = target.client;
+	target.client = createClient(target.host, target.port, target.address);
+	stalled.disconnect();
 }
 
 /** Number of extra-host invalidations that failed or timed out in this process. */
@@ -95,11 +108,9 @@ async function invalidateTarget(
 	timeoutMs: number,
 ): Promise<void> {
 	let timer: NodeJS.Timeout | undefined;
+	const timedOut = new Error(`timed out after ${timeoutMs}ms`);
 	const timeout = new Promise<Error>((resolve) => {
-		timer = setTimeout(
-			() => resolve(new Error(`timed out after ${timeoutMs}ms`)),
-			timeoutMs,
-		);
+		timer = setTimeout(() => resolve(timedOut), timeoutMs);
 	});
 	// Settles to the error (or null) so a rejection after the timeout won the
 	// race is not unhandled; the timeout itself is what gets logged then.
@@ -110,10 +121,13 @@ async function invalidateTarget(
 	);
 	const error = await Promise.race([run, timeout]);
 	clearTimeout(timer);
+	if (error === timedOut) {
+		replaceStalledClient(target);
+	}
 	if (error) {
 		failureCount += 1;
 		logger.warn("Cache invalidation fan-out failed", {
-			host: target.host,
+			host: target.address,
 			operation,
 			error: error.message,
 			failures: failureCount,
