@@ -43,24 +43,6 @@ export async function publishToQueue(
 	}
 }
 
-export async function consumeFromQueue(
-	queue: string,
-	count = 100,
-): Promise<string[] | null> {
-	try {
-		const result = await redisClient.lpop(queue, count);
-
-		if (!result) {
-			return null;
-		}
-
-		return result;
-	} catch (error) {
-		logger.error("Error consuming from queue", error);
-		throw error;
-	}
-}
-
 export async function closeRedisClient(): Promise<void> {
 	try {
 		await redisClient.disconnect();
