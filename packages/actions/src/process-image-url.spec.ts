@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ImageSizeLimitError, processImageUrl } from "./process-image-url.js";
+import {
+	ImageSizeLimitError,
+	processImageUrl,
+	resolveImageFetchTimeoutMs,
+} from "./process-image-url.js";
 import { RequestError } from "./request-error.js";
 
 const MAX_SIZE_MB = 1;
@@ -27,7 +31,29 @@ function imageResponseWithBody(bytes: number): Response {
 	return new Response(stream, { headers: { "content-type": "image/png" } });
 }
 
+function stalledImageResponse(signal?: AbortSignal): Response {
+	// Models undici: the body stream is errored when the fetch signal aborts
+	// mid-download. With no signal the reader never settles, which is exactly
+	// the hang this test is about.
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			signal?.addEventListener("abort", () => {
+				controller.error(signal.reason);
+			});
+		},
+		pull() {
+			return new Promise<void>(() => {});
+		},
+	});
+	return new Response(stream, { headers: { "content-type": "image/png" } });
+}
+
 describe("processImageUrl size limits", () => {
+	it("accepts case-insensitive data URL schemes and media types", async () => {
+		await expect(
+			processImageUrl("DATA:IMAGE/PNG;BASE64,YQ=="),
+		).resolves.toEqual({ data: "YQ==", mimeType: "image/png" });
+	});
 	beforeEach(() => {
 		// The message gains an upsell sentence under HOSTED + PAID_MODE, so pin
 		// both rather than inheriting whatever the developer's shell exports.
@@ -205,6 +231,33 @@ describe("processImageUrl size limits", () => {
 		).rejects.toThrow("Failed to process image from URL");
 	});
 
+	it.each([
+		[
+			"self-signed certificate in certificate chain",
+			"SELF_SIGNED_CERT_IN_CHAIN",
+		],
+		["read ECONNRESET", "ECONNRESET"],
+	])(
+		"rejects an unreachable host (%s) as a client error",
+		async (msg, code) => {
+			vi.spyOn(globalThis, "fetch").mockRejectedValue(
+				new TypeError("fetch failed", {
+					cause: Object.assign(new Error(msg), { code }),
+				}),
+			);
+
+			const error = await processImageUrl(
+				REMOTE_URL,
+				false,
+				MAX_SIZE_MB,
+				"free",
+			).catch((e: unknown) => e);
+
+			expect(error).toBeInstanceOf(RequestError);
+			expect((error as RequestError).statusCode).toBe(400);
+		},
+	);
+
 	it("refuses redirects even when the URL guard is disabled", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
@@ -215,7 +268,78 @@ describe("processImageUrl size limits", () => {
 
 		await processImageUrl(REMOTE_URL);
 
-		expect(fetchSpy).toHaveBeenCalledWith(REMOTE_URL, { redirect: "error" });
+		expect(fetchSpy).toHaveBeenCalledWith(REMOTE_URL, {
+			redirect: "error",
+			signal: expect.any(AbortSignal),
+		});
+	});
+
+	it("gives up on a server that never finishes sending the image", async () => {
+		// A remote host that trickles bytes (or simply never sends the last one)
+		// keeps undici's bodyTimeout alive forever: client-h1 refreshes the timer
+		// on every chunk, so the 300s default is an inactivity timeout, not a
+		// deadline. Only a signal on the fetch bounds the whole download.
+		vi.stubEnv("IMAGE_FETCH_TIMEOUT_MS", "50");
+
+		vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) =>
+			Promise.resolve(stalledImageResponse(init?.signal ?? undefined)),
+		);
+
+		const error = await processImageUrl(
+			REMOTE_URL,
+			false,
+			MAX_SIZE_MB,
+			"free",
+		).catch((err: unknown) => err);
+
+		// A caller-chosen slow host is a client error, not a gateway 500.
+		expect(error).toBeInstanceOf(RequestError);
+		expect((error as Error).message).toBe("Timed out fetching image from URL");
+	}, 2000);
+
+	it("gives up on a server that never sends response headers", async () => {
+		vi.stubEnv("IMAGE_FETCH_TIMEOUT_MS", "50");
+
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			(_url, init) =>
+				new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener("abort", () => {
+						reject(init.signal?.reason as Error);
+					});
+				}),
+		);
+
+		const error = await processImageUrl(
+			REMOTE_URL,
+			false,
+			MAX_SIZE_MB,
+			"free",
+		).catch((err: unknown) => err);
+
+		expect(error).toBeInstanceOf(RequestError);
+		expect((error as Error).message).toBe("Timed out fetching image from URL");
+	}, 2000);
+
+	it("stops a download when the caller's signal aborts", async () => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		const controller = new AbortController();
+		const reason = new DOMException("deadline", "TimeoutError");
+		// A stalled server: the fetch only settles when its signal aborts.
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+			async (_input, init) =>
+				await new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener("abort", () => reject(reason));
+					controller.abort(reason);
+				}),
+		);
+
+		await expect(
+			processImageUrl(REMOTE_URL, false, MAX_SIZE_MB, null, controller.signal),
+		).rejects.toBe(reason);
+		expect(fetchSpy).toHaveBeenCalledWith(REMOTE_URL, {
+			signal: expect.any(AbortSignal),
+			redirect: "error",
+		});
 	});
 });
 
@@ -259,3 +383,139 @@ describe("processImageUrl data URLs", () => {
 		);
 	});
 });
+
+describe("resolveImageFetchTimeoutMs", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	it("defaults to 15000 when unset", () => {
+		vi.stubEnv("IMAGE_FETCH_TIMEOUT_MS", undefined);
+		expect(resolveImageFetchTimeoutMs()).toBe(15_000);
+	});
+
+	it.each(["", "   ", "0", "-1", "Infinity", "1.5", "not-a-number"])(
+		"falls back to 15000 for invalid value %s (never throws)",
+		(value) => {
+			vi.stubEnv("IMAGE_FETCH_TIMEOUT_MS", value);
+			expect(resolveImageFetchTimeoutMs()).toBe(15_000);
+			expect(() =>
+				AbortSignal.timeout(resolveImageFetchTimeoutMs()),
+			).not.toThrow();
+		},
+	);
+
+	it("honours a valid integer value", () => {
+		vi.stubEnv("IMAGE_FETCH_TIMEOUT_MS", "5000");
+		expect(resolveImageFetchTimeoutMs()).toBe(5000);
+	});
+
+	it("trims surrounding whitespace", () => {
+		vi.stubEnv("IMAGE_FETCH_TIMEOUT_MS", " 5000 ");
+		expect(resolveImageFetchTimeoutMs()).toBe(5000);
+	});
+});
+
+describe("processImageUrl caller deadline", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+	});
+
+	it("preserves the caller timeout while reading a stalled body", async () => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		const controller = new AbortController();
+		const reason = new DOMException("image deadline", "TimeoutError");
+		let reading!: () => void;
+		const readStarted = new Promise<void>((resolve) => {
+			reading = resolve;
+		});
+		const response = new Response(
+			new ReadableStream<Uint8Array>(
+				{
+					start(stream) {
+						controller.signal.addEventListener("abort", () =>
+							stream.error(reason),
+						);
+					},
+					pull() {
+						reading();
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			{ headers: { "content-type": "image/png" } },
+		);
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+		const result = processImageUrl(
+			REMOTE_URL,
+			false,
+			MAX_SIZE_MB,
+			null,
+			controller.signal,
+		);
+		const rejection = expect(result).rejects.toBe(reason);
+		await readStarted;
+		controller.abort(reason);
+		await rejection;
+		expect(response.body?.locked).toBe(false);
+	});
+});
+async function testStalledImageCancellation() {
+	vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+	const controller = new AbortController();
+	const reason = new DOMException("image deadline", "TimeoutError");
+	let started!: () => void;
+	let source!: ReadableStreamDefaultController<Uint8Array>;
+	const reading = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	const cancelled = vi.fn();
+	const response = new Response(
+		new ReadableStream<Uint8Array>(
+			{
+				start(stream) {
+					source = stream;
+				},
+				pull() {
+					started();
+				},
+				cancel: cancelled,
+			},
+			{ highWaterMark: 0 },
+		),
+		{ headers: { "content-type": "image/png" } },
+	);
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+	const result = processImageUrl(
+		REMOTE_URL,
+		false,
+		MAX_SIZE_MB,
+		null,
+		controller.signal,
+	).catch((error: unknown) => error);
+	try {
+		await reading;
+		global.gc?.();
+		controller.abort(reason);
+		const settled = await Promise.race([
+			result,
+			new Promise((resolve) => setTimeout(() => resolve("stalled"), 50)),
+		]);
+		expect(settled).toBe(reason);
+		expect(cancelled).toHaveBeenCalledOnce();
+		expect(response.body?.locked).toBe(false);
+	} finally {
+		if (cancelled.mock.calls.length === 0) {
+			source.close();
+		}
+		await result;
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+	}
+}
+
+it(
+	"cancels a stalled image reader even when fetch loses the abort",
+	testStalledImageCancellation,
+);

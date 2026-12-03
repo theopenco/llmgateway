@@ -15,7 +15,6 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useEffect, useRef, useState } from "react";
 
 import {
@@ -36,6 +35,7 @@ import {
 import { Textarea } from "@/lib/components/textarea";
 import { useAppConfig } from "@/lib/config";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
+import { usePostHog } from "@/lib/posthog";
 
 import { ONBOARDING_MODEL } from "@llmgateway/shared";
 
@@ -52,7 +52,7 @@ export function OnboardingWizard() {
 	const api = useApi();
 	const fetchClient = useFetchClient();
 	const config = useAppConfig();
-	const { data: project } = useDefaultProject();
+	const { data: project, isLoading: projectLoading } = useDefaultProject();
 
 	const [copied, setCopied] = useState(false);
 	const [prompt, setPrompt] = useState(DEFAULT_PROMPT);
@@ -83,7 +83,8 @@ export function OnboardingWizard() {
 		{ enabled: !!project?.id, staleTime: Infinity },
 	);
 	const apiKey = ensureKey.data?.token ?? null;
-	const apiKeyLoading = ensureKey.isPending;
+	const apiKeyLoading =
+		projectLoading || (!!project?.id && ensureKey.isPending);
 
 	const handleCopyKey = () => {
 		if (!apiKey) {

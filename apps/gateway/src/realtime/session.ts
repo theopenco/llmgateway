@@ -19,17 +19,24 @@ import {
 	recordRealtimeTranscription,
 } from "./billing.js";
 import { findRealtimeTranscriptionMapping } from "./catalog.js";
+import { RealtimeDurationMeter } from "./duration-meter.js";
+import { prepareRealtimeImageInput } from "./image-input.js";
 import {
 	LEASE_HEARTBEAT_INTERVAL_MS,
 	releaseRealtimeLease,
 	renewRealtimeLease,
 	type RealtimeLease,
 } from "./leases.js";
+import { validateRealtimeTools } from "./mcp.js";
 import {
 	applyRealtimeDiscount,
 	buildRealtimePriceSnapshot,
 	normalizeRealtimeUsage,
 	priceRealtimeUsage,
+	isDurationBilledRealtime,
+	normalizeDurationRealtimeUsage,
+	priceDurationRealtimeUsage,
+	type NormalizedRealtimeUsage,
 } from "./pricing.js";
 import {
 	applyTranscriptionDiscount,
@@ -37,10 +44,27 @@ import {
 	normalizeTranscriptionUsage,
 	priceTranscriptionUsage,
 } from "./transcription.js";
+import { logRealtimeTurnDenial } from "./turn-denial-log.js";
+import { getRealtimeUpstreamModel } from "./upstream-model.js";
 
 import type { RealtimeMappingMatch } from "./catalog.js";
 import type { RealtimePreflightResult } from "./preflight.js";
 import type { RawData } from "ws";
+
+const EMPTY_REALTIME_USAGE: NormalizedRealtimeUsage = {
+	totalTokens: 0,
+	inputTokens: 0,
+	outputTokens: 0,
+	inputTextTokens: 0,
+	inputAudioTokens: 0,
+	inputImageTokens: 0,
+	cachedTokens: 0,
+	cachedTextTokens: 0,
+	cachedAudioTokens: 0,
+	cachedImageTokens: 0,
+	outputTextTokens: 0,
+	outputAudioTokens: 0,
+};
 
 const maxSessionMs = () =>
 	(Number(process.env.REALTIME_MAX_SESSION_SECONDS) || 3600) * 1000;
@@ -70,12 +94,7 @@ const AUTO_RESPONSE_CONTROL_EVENT_ID = "event_lmg_disable_auto_response";
  */
 const TRANSCRIPTION_CONTROL_EVENT_ID = "event_lmg_pin_transcription_model";
 
-/**
- * Stored prompt references are rejected: a prompt can carry its own tool
- * definitions, so honoring one would let hosted tools (MCP, connectors) past
- * the function-tools-only check and incur provider fees this gateway does not
- * meter.
- */
+/** Stored prompts can hide instructions, ASR models and remote tool URLs that cannot be validated before provider egress. Require inline configuration. */
 const PROMPT_NOT_SUPPORTED = [
 	"prompt_not_supported",
 	"Stored prompt references are not supported for realtime sessions on LLMGateway. Inline the instructions and tools instead.",
@@ -175,6 +194,12 @@ export class RealtimeProxySession {
 	// Whether input transcription is currently enabled, i.e. whether newly
 	// committed audio items will produce a billable transcription event.
 	private transcriptionEnabled = false;
+	// User text input items forwarded since the last billed response. Billed
+	// per item on duration-billed mappings with the next response.done.
+	private pendingTextInputItems = 0;
+	// Duration-billed mappings only: reconciles the provider's running
+	// billable-seconds total and the unreported time billed on close.
+	private readonly durationMeter: RealtimeDurationMeter | null;
 	private readonly allowedTranscription: RealtimeMappingMatch | null;
 	private readonly pinnedInstructions: string | null;
 	private readonly pinnedVoice: string | null;
@@ -244,6 +269,9 @@ export class RealtimeProxySession {
 		this.onClosed = options.onClosed;
 		this.clientQueue = this.upstreamConfigured;
 		this.transcriptionOnly = this.preflight.sessionType === "transcription";
+		this.durationMeter = isDurationBilledRealtime(this.preflight.match.mapping)
+			? new RealtimeDurationMeter()
+			: null;
 		if (this.transcriptionOnly) {
 			this.transcription = {
 				match: this.preflight.match,
@@ -359,6 +387,9 @@ export class RealtimeProxySession {
 		data: RawData,
 		isBinary: boolean,
 	): Promise<void> {
+		if (this.finalized || this.draining) {
+			return;
+		}
 		const size = Buffer.isBuffer(data)
 			? data.length
 			: Array.isArray(data)
@@ -398,7 +429,7 @@ export class RealtimeProxySession {
 		const type = typeof message.type === "string" ? message.type : "";
 		switch (type) {
 			case "session.update":
-				this.handleSessionUpdate(message);
+				await this.handleSessionUpdate(message);
 				return;
 			case "response.create":
 				if (this.transcriptionOnly) {
@@ -413,16 +444,48 @@ export class RealtimeProxySession {
 				await this.handleResponseCreate(message);
 				return;
 			case "conversation.item.create":
-				if (containsImageContent(message)) {
+				if (isForceMessage(message.item)) {
+					// Scripted TTS lines are synthesized outside any response, so no
+					// usage event would ever price them.
 					this.sendToClientRaw(
 						buildErrorEvent(
-							"image_input_not_supported",
-							"Image input is not yet supported for realtime sessions on LLMGateway.",
+							"item_type_not_supported",
+							"force_message items are not supported for realtime sessions on LLMGateway.",
 						),
 					);
 					return;
 				}
+				if (!(await this.authorizeInputContent())) {
+					return;
+				}
+				if (!(await this.validateInputImages([message.item]))) {
+					return;
+				}
+				if (isUserTextItem(message.item)) {
+					this.pendingTextInputItems += 1;
+				}
 				this.forwardToUpstream(JSON.stringify(message));
+				return;
+			case "input_audio_buffer.append":
+				if (!(await this.authorizeInputAudio())) {
+					return;
+				}
+				if (this.durationMeter && typeof message.audio === "string") {
+					this.durationMeter.addInputAudio(message.audio, Date.now());
+				}
+				this.forwardToUpstream(text);
+				return;
+			case "input_audio_buffer.commit":
+				if (
+					this.inputAudioCommitBlocked ||
+					!(await this.authorizeInputAudio())
+				) {
+					this.resetInputAudioTurn();
+					return;
+				}
+				this.forwardToUpstream(text);
+				this.pendingInputAudioCommits += 1;
+				this.resetInputAudioTurn();
 				return;
 			case "input_audio_buffer.clear":
 				// Clearing audio the provider has already transcribed live would
@@ -433,15 +496,39 @@ export class RealtimeProxySession {
 					this.forwardToUpstream(
 						JSON.stringify({ type: "input_audio_buffer.commit" }),
 					);
+					this.pendingInputAudioCommits += 1;
+				}
+				this.forwardToUpstream(text);
+				this.pendingInputAudioClears += 1;
+				this.resetInputAudioTurn();
+				return;
+			case "conversation.item.retrieve":
+				if (!(await this.authorizeInputContent())) {
+					return;
 				}
 				this.forwardToUpstream(text);
 				return;
-			default:
+			case "response.cancel":
+			case "output_audio_buffer.clear":
+			case "conversation.item.delete":
+			case "conversation.item.truncate":
 				this.forwardToUpstream(text);
+				return;
+			default:
+				this.sendToClientRaw(
+					buildErrorEvent(
+						"unsupported_client_event",
+						type === "transcription_session.update"
+							? "transcription_session.update is not supported; configure transcription with session.update."
+							: `Unsupported client event type: ${type}`,
+					),
+				);
 		}
 	}
 
-	private handleSessionUpdate(message: Record<string, unknown>): void {
+	private async handleSessionUpdate(
+		message: Record<string, unknown>,
+	): Promise<void> {
 		const session =
 			message.session && typeof message.session === "object"
 				? (message.session as Record<string, unknown>)
@@ -615,24 +702,43 @@ export class RealtimeProxySession {
 			}
 		}
 
-		// Hosted tools (MCP, web search, etc.) carry separate fees that are not
-		// metered here; only plain function tools are allowed.
-		if (containsUnsupportedTools(session.tools)) {
+		// xAI's idle re-engagement starts responses on its own, bypassing the
+		// gateway's generation gates.
+		if (
+			this.preflight.match.mapping.providerId === "xai" &&
+			hasIdleTimeout(session)
+		) {
 			this.sendToClientRaw(
 				buildErrorEvent(
-					"tool_type_not_supported",
-					"Only function tools are supported for realtime sessions on LLMGateway. Hosted tools (MCP, web search, etc.) are not yet available.",
+					"idle_timeout_not_supported",
+					"turn_detection.idle_timeout_ms is not supported for this realtime model on LLMGateway.",
 				),
 			);
 			return;
 		}
-		// A stored prompt reference can carry its own tool definitions, which would
-		// slip hosted tools past the check above.
+
+		// An opaque prompt could bypass inline configuration validation.
 		if (session.prompt !== undefined && session.prompt !== null) {
 			this.sendToClientRaw(buildErrorEvent(...PROMPT_NOT_SUPPORTED));
 			return;
 		}
 
+		// Updates can carry instructions as well as ASR configuration: authorize
+		// both billable mappings before any user content leaves the gateway.
+		const transcriptionMatch =
+			nextTranscriptionEnabled === false
+				? null
+				: (nextTranscription?.match ??
+					(this.transcriptionEnabled
+						? (this.transcription?.match ?? null)
+						: null));
+		if (!(await this.authorizeInputContent(transcriptionMatch))) {
+			return;
+		}
+
+		if (!(await this.validateTools(session.tools))) {
+			return;
+		}
 		// Every validation passed, so the update will be forwarded: commit the
 		// transcription state it asked for.
 		if (nextTranscription) {
@@ -640,6 +746,7 @@ export class RealtimeProxySession {
 		}
 		if (nextTranscriptionEnabled !== null) {
 			this.transcriptionEnabled = nextTranscriptionEnabled;
+			this.resetInputAudioTurn();
 		}
 
 		// Remember the caller's desired auto-response behavior, then force it off
@@ -659,7 +766,7 @@ export class RealtimeProxySession {
 		};
 		if (requestedSessionModel !== undefined) {
 			const fwdSession = cloneForwarded().session as Record<string, unknown>;
-			fwdSession.model = this.preflight.match.mapping.externalId;
+			fwdSession.model = getRealtimeUpstreamModel(this.preflight);
 		}
 		// A transcription session never generates, so its VAD config is forwarded
 		// untouched: there is no auto-response to take over.
@@ -703,6 +810,13 @@ export class RealtimeProxySession {
 			}
 		}
 
+		if (this.durationMeter) {
+			this.durationMeter.setInputFormat(
+				audioInput && "format" in audioInput
+					? audioInput.format
+					: session.input_audio_format,
+			);
+		}
 		this.forwardToUpstream(JSON.stringify(forwarded));
 	}
 
@@ -716,33 +830,6 @@ export class RealtimeProxySession {
 				? (message.response as Record<string, unknown>)
 				: undefined;
 		if (response) {
-			const input = response.input;
-			if (
-				Array.isArray(input) &&
-				input.some(
-					(item) =>
-						item &&
-						typeof item === "object" &&
-						itemContainsImageContent(item as Record<string, unknown>),
-				)
-			) {
-				this.sendToClientRaw(
-					buildErrorEvent(
-						"image_input_not_supported",
-						"Image input is not yet supported for realtime sessions on LLMGateway.",
-					),
-				);
-				return;
-			}
-			if (containsUnsupportedTools(response.tools)) {
-				this.sendToClientRaw(
-					buildErrorEvent(
-						"tool_type_not_supported",
-						"Only function tools are supported for realtime sessions on LLMGateway. Hosted tools (MCP, web search, etc.) are not yet available.",
-					),
-				);
-				return;
-			}
 			if (response.prompt !== undefined && response.prompt !== null) {
 				this.sendToClientRaw(buildErrorEvent(...PROMPT_NOT_SUPPORTED));
 				return;
@@ -763,6 +850,21 @@ export class RealtimeProxySession {
 			}
 		}
 
+		if (
+			response?.tools !== undefined &&
+			(!(await this.authorizeInputContent()) ||
+				!(await this.validateTools(response.tools)))
+		) {
+			return;
+		}
+		if (response?.input !== undefined) {
+			if (
+				!(await this.authorizeInputContent()) ||
+				!(await this.validateInputImages(response.input))
+			) {
+				return;
+			}
+		}
 		const allowed = await this.runGenerationGates();
 		if (!allowed) {
 			return;
@@ -770,8 +872,13 @@ export class RealtimeProxySession {
 		if (this.clientGone()) {
 			return;
 		}
+		if (Array.isArray(response?.input)) {
+			this.pendingTextInputItems +=
+				response.input.filter(isUserTextItem).length;
+		}
 		this.responseInFlight = "pending";
 		this.responseStartedAt = Date.now();
+		this.durationMeter?.start(this.responseStartedAt);
 		this.forwardToUpstream(JSON.stringify(message));
 	}
 
@@ -786,7 +893,7 @@ export class RealtimeProxySession {
 		if (!this.turnDetectionEnabled || !this.desiredAutoRespond) {
 			return;
 		}
-		if (this.responseInFlight) {
+		if (this.responseInFlight || this.pendingMcpCalls.size > 0) {
 			return;
 		}
 		const allowed = await this.runGenerationGates();
@@ -798,6 +905,7 @@ export class RealtimeProxySession {
 		}
 		this.responseInFlight = "pending";
 		this.responseStartedAt = Date.now();
+		this.durationMeter?.start(this.responseStartedAt);
 		this.forwardToUpstream(JSON.stringify({ type: "response.create" }));
 	}
 
@@ -816,7 +924,11 @@ export class RealtimeProxySession {
 	 * rule, and the org's provider/model rate-limit slot.
 	 */
 	private async runGenerationGates(): Promise<boolean> {
-		if (this.responseInFlight || this.gateInProgress) {
+		if (
+			this.responseInFlight ||
+			this.pendingMcpCalls.size > 0 ||
+			this.gateInProgress
+		) {
 			this.sendToClientRaw(
 				buildErrorEvent(
 					"response_in_flight",
@@ -833,6 +945,23 @@ export class RealtimeProxySession {
 		}
 	}
 
+	/**
+	 * Refuses one billable turn and logs it like a rejected HTTP request.
+	 */
+	private refuseTurn(code: string, message: string): void {
+		this.sendToClientRaw(buildErrorEvent(code, message));
+		void logRealtimeTurnDenial({
+			gatewayToken: this.gatewayToken,
+			sessionRecordId: this.sessionRecordId,
+			requestedModel: this.requestedModel,
+			source: this.source,
+			userAgent: this.userAgent,
+			clientSafetyIdentifier: this.preflight.clientSafetyIdentifier,
+			code,
+			message,
+		});
+	}
+
 	private async authorizeAccount(
 		match: RealtimeMappingMatch,
 	): Promise<AuthorizeAccountResult> {
@@ -846,20 +975,16 @@ export class RealtimeProxySession {
 
 	private async runGenerationGatesInner(): Promise<boolean> {
 		if (this.sessionSpend.greaterThanOrEqualTo(maxSessionSpendUsd())) {
-			this.sendToClientRaw(
-				buildErrorEvent(
-					"session_spend_limit",
-					`This session has reached its spend limit ($${maxSessionSpendUsd()}). Reconnect to start a new session.`,
-				),
+			this.refuseTurn(
+				"session_spend_limit",
+				`This session has reached its spend limit ($${maxSessionSpendUsd()}). Reconnect to start a new session.`,
 			);
 			return false;
 		}
 
 		const authorization = await this.authorizeAccount(this.preflight.match);
 		if (!authorization.ok) {
-			this.sendToClientRaw(
-				buildErrorEvent(authorization.code, authorization.message),
-			);
+			this.refuseTurn(authorization.code, authorization.message);
 			if (authorization.severity === "close") {
 				this.shutdown(1008, authorization.code);
 			}
@@ -869,20 +994,16 @@ export class RealtimeProxySession {
 		if (this.preflight.usedMode === "credits") {
 			const available = await this.availableCredits(authorization.organization);
 			if (available === null) {
-				this.sendToClientRaw(
-					buildErrorEvent(
-						"gate_unavailable",
-						"Unable to verify account state; generation is temporarily unavailable.",
-					),
+				this.refuseTurn(
+					"gate_unavailable",
+					"Unable to verify account state; generation is temporarily unavailable.",
 				);
 				return false;
 			}
 			if (available.lessThanOrEqualTo(0)) {
-				this.sendToClientRaw(
-					buildErrorEvent(
-						"insufficient_credits",
-						"Organization has insufficient credits for further responses.",
-					),
+				this.refuseTurn(
+					"insufficient_credits",
+					"Organization has insufficient credits for further responses.",
 				);
 				return false;
 			}
@@ -894,11 +1015,9 @@ export class RealtimeProxySession {
 			this.preflight.match.modelId,
 		);
 		if (!rateLimit.allowed) {
-			this.sendToClientRaw(
-				buildErrorEvent(
-					"rate_limit_exceeded",
-					`Provider rate limit exceeded${rateLimit.retryAfter ? `; retry after ${rateLimit.retryAfter}s` : ""}.`,
-				),
+			this.refuseTurn(
+				"rate_limit_exceeded",
+				`Provider rate limit exceeded${rateLimit.retryAfter ? `; retry after ${rateLimit.retryAfter}s` : ""}.`,
 			);
 			return false;
 		}
@@ -916,9 +1035,8 @@ export class RealtimeProxySession {
 	}
 
 	/**
-	 * Transcription is billed off the provider's own commit-driven events, so it
-	 * cannot be authorized up front the way response.create is. Re-run the same
-	 * authorization gates right after each transcription is billed instead — the
+	 * Audio is authorized before its first chunk; recheck after transcription
+	 * billing as a backstop for work already in flight. This enforces the
 	 * session spend cap, account state for the pinned ASR model, and the
 	 * organization's credits. A session that no longer clears them is closed, so
 	 * a revoked key or exhausted account can overrun by at most one turn rather
@@ -936,11 +1054,9 @@ export class RealtimeProxySession {
 			return;
 		}
 		if (this.sessionSpend.greaterThanOrEqualTo(maxSessionSpendUsd())) {
-			this.sendToClientRaw(
-				buildErrorEvent(
-					"session_spend_limit",
-					`This session has reached its spend limit ($${maxSessionSpendUsd()}). Reconnect to start a new session.`,
-				),
+			this.refuseTurn(
+				"session_spend_limit",
+				`This session has reached its spend limit ($${maxSessionSpendUsd()}). Reconnect to start a new session.`,
 			);
 			this.drainOrShutdown(1008, "session_spend_limit");
 			return;
@@ -952,9 +1068,7 @@ export class RealtimeProxySession {
 			if (authorization.severity === "transient") {
 				return;
 			}
-			this.sendToClientRaw(
-				buildErrorEvent(authorization.code, authorization.message),
-			);
+			this.refuseTurn(authorization.code, authorization.message);
 			this.drainOrShutdown(1008, authorization.code);
 			return;
 		}
@@ -969,11 +1083,9 @@ export class RealtimeProxySession {
 				transcriptionMatch.modelId,
 			);
 			if (!rateLimit.allowed) {
-				this.sendToClientRaw(
-					buildErrorEvent(
-						"rate_limit_exceeded",
-						`Provider rate limit exceeded${rateLimit.retryAfter ? `; retry after ${rateLimit.retryAfter}s` : ""}.`,
-					),
+				this.refuseTurn(
+					"rate_limit_exceeded",
+					`Provider rate limit exceeded${rateLimit.retryAfter ? `; retry after ${rateLimit.retryAfter}s` : ""}.`,
 				);
 				this.drainOrShutdown(1008, "rate_limit_exceeded");
 				return;
@@ -986,11 +1098,9 @@ export class RealtimeProxySession {
 		if (available === null || available.greaterThan(0)) {
 			return;
 		}
-		this.sendToClientRaw(
-			buildErrorEvent(
-				"insufficient_credits",
-				"Organization has insufficient credits to continue this session.",
-			),
+		this.refuseTurn(
+			"insufficient_credits",
+			"Organization has insufficient credits to continue this session.",
 		);
 		this.drainOrShutdown(1008, "insufficient_credits");
 	}
@@ -1070,6 +1180,7 @@ export class RealtimeProxySession {
 		}
 
 		const type = typeof event.type === "string" ? event.type : "";
+		this.trackMcpCall(event);
 		switch (type) {
 			case "session.created": {
 				const session =
@@ -1104,7 +1215,7 @@ export class RealtimeProxySession {
 								audio: {
 									input: {
 										transcription: {
-											model: this.preflight.match.mapping.externalId,
+											model: getRealtimeUpstreamModel(this.preflight),
 										},
 									},
 								},
@@ -1195,7 +1306,16 @@ export class RealtimeProxySession {
 				this.sendToClientRaw(text);
 				return;
 			}
+			case "input_audio_buffer.speech_stopped":
+				this.resetInputAudioTurn();
+				this.sendToClientRaw(text);
+				return;
 			case "input_audio_buffer.cleared": {
+				if (this.pendingInputAudioClears > 0) {
+					this.pendingInputAudioClears -= 1;
+				} else {
+					this.resetInputAudioTurn();
+				}
 				if (this.liveTranscriptionItem !== null) {
 					// The gateway commits live audio ahead of every clear, so the
 					// provider dropped it on its own: nothing carries its duration.
@@ -1211,6 +1331,12 @@ export class RealtimeProxySession {
 				return;
 			}
 			case "input_audio_buffer.committed": {
+				// A delayed acknowledgement must not invalidate a newer buffer.
+				if (this.pendingInputAudioCommits > 0) {
+					this.pendingInputAudioCommits -= 1;
+				} else {
+					this.resetInputAudioTurn();
+				}
 				const itemId =
 					typeof event.item_id === "string" ? event.item_id : undefined;
 				if (itemId === this.liveTranscriptionItem) {
@@ -1220,7 +1346,7 @@ export class RealtimeProxySession {
 					this.pendingTranscriptionItems.add(itemId);
 				}
 				this.sendToClientRaw(text);
-				if (this.responseInFlight) {
+				if (this.responseInFlight || this.pendingMcpCalls.size > 0) {
 					// A commit during an in-flight response (barge-in) must still get
 					// its automatic turn: remember it and start it after the cancelled
 					// response's terminal event has been billed.
@@ -1236,6 +1362,10 @@ export class RealtimeProxySession {
 				await this.handleTranscriptionCompleted(event, text);
 				return;
 			case "conversation.item.input_audio_transcription.failed": {
+				if (event.item_id === this.liveTranscriptionItem) {
+					this.liveTranscriptionItem = null;
+					this.resetInputAudioTurn();
+				}
 				const itemId =
 					typeof event.item_id === "string" ? event.item_id : undefined;
 				if (itemId) {
@@ -1246,6 +1376,11 @@ export class RealtimeProxySession {
 				return;
 			}
 			case "error": {
+				// Rejected commits/clears have no acknowledgement; fail closed on
+				// the next input instead of carrying their boundary state forward.
+				this.pendingInputAudioCommits = 0;
+				this.pendingInputAudioClears = 0;
+				this.resetInputAudioTurn();
 				const errorPayload =
 					event.error && typeof event.error === "object"
 						? (event.error as Record<string, unknown>)
@@ -1316,19 +1451,40 @@ export class RealtimeProxySession {
 			return;
 		}
 
-		const normalized = normalizeRealtimeUsage(response.usage);
+		if (Array.isArray(response.output)) {
+			for (const item of response.output as unknown[]) {
+				if (responseStatus === "completed" || isTerminalMcpCall(item)) {
+					this.trackMcpCall({ type: "response.done", item });
+				}
+			}
+		}
+		const durationBilled = this.durationMeter !== null;
+		// Duration-billed providers (xAI) report usage on the event itself.
+		const rawUsage = durationBilled ? event.usage : response.usage;
+		const durationUsage = durationBilled
+			? normalizeDurationRealtimeUsage(rawUsage)
+			: null;
+		const normalized = durationUsage ?? normalizeRealtimeUsage(rawUsage);
 		if (!normalized.ok) {
 			logger.error(`Unpriceable realtime usage: ${normalized.reason}`, {
 				sessionId: this.sessionRecordId,
 				responseId,
-				usage: response.usage,
+				usage: rawUsage,
 			});
 			this.shutdown(1011, `unpriceable_usage:${normalized.reason}`);
 			return;
 		}
 
 		const snapshot = buildRealtimePriceSnapshot(this.preflight.match.mapping);
-		const priced = priceRealtimeUsage(normalized.usage, snapshot);
+		const textInputItems = this.pendingTextInputItems;
+		const priced = durationUsage?.ok
+			? priceDurationRealtimeUsage(
+					durationUsage.usage,
+					this.durationMeter!.increase(durationUsage.billableAudioSeconds),
+					textInputItems,
+					snapshot,
+				)
+			: priceRealtimeUsage(normalized.usage, snapshot);
 		if (!priced.ok) {
 			logger.error(`Unpriceable realtime usage: ${priced.reason}`, {
 				sessionId: this.sessionRecordId,
@@ -1387,6 +1543,13 @@ export class RealtimeProxySession {
 			if (inserted) {
 				this.sessionSpend = this.sessionSpend.plus(discountedCosts.totalCost);
 			}
+			if (durationUsage?.ok) {
+				this.pendingTextInputItems -= textInputItems;
+				this.durationMeter!.commit(
+					durationUsage.billableAudioSeconds,
+					Date.now(),
+				);
+			}
 		} catch (error) {
 			logger.error(
 				"Failed to persist realtime billing event; closing session",
@@ -1407,7 +1570,7 @@ export class RealtimeProxySession {
 			return;
 		}
 
-		if (this.pendingAutoResponse) {
+		if (this.pendingAutoResponse && this.pendingMcpCalls.size === 0) {
 			// A turn was committed while this response was still in flight; now
 			// that the terminal event is billed, run the normal generation gates
 			// and start the pending response.
@@ -1428,12 +1591,26 @@ export class RealtimeProxySession {
 	): Promise<void> {
 		const itemId =
 			typeof event.item_id === "string" ? event.item_id : undefined;
+		if (itemId === this.liveTranscriptionItem) {
+			this.liveTranscriptionItem = null;
+			this.resetInputAudioTurn();
+		}
 		const contentIndex =
 			typeof event.content_index === "number" &&
 			Number.isInteger(event.content_index) &&
 			event.content_index >= 0
 				? event.content_index
 				: 0;
+
+		// Duration-billed sessions (xAI) transcribe input audio as part of the
+		// session price, without any configured ASR model.
+		if (
+			!this.transcription &&
+			isDurationBilledRealtime(this.preflight.match.mapping)
+		) {
+			this.sendToClientRaw(rawText);
+			return;
+		}
 
 		if (!this.transcription || !itemId) {
 			logger.error(
@@ -1537,6 +1714,7 @@ export class RealtimeProxySession {
 		if (
 			this.draining &&
 			!this.responseInFlight &&
+			this.pendingMcpCalls.size === 0 &&
 			this.pendingTranscriptionItems.size === 0
 		) {
 			this.shutdown(
@@ -1554,11 +1732,13 @@ export class RealtimeProxySession {
 	 * immediately so nothing new can start during the drain.
 	 */
 	private drainOrShutdown(code: number, reason: string): void {
+		this.contentAbortController.abort();
 		if (this.finalized || this.draining) {
 			return;
 		}
 		if (
 			(this.responseInFlight ||
+				this.pendingMcpCalls.size > 0 ||
 				this.pendingTranscriptionItems.size > 0 ||
 				this.liveTranscriptionItem !== null) &&
 			this.upstream.readyState === WebSocket.OPEN
@@ -1617,6 +1797,7 @@ export class RealtimeProxySession {
 	 * Close both sockets and finalize the session record. Idempotent.
 	 */
 	public shutdown(code: number, reason: string): void {
+		this.contentAbortController.abort();
 		if (this.finalized) {
 			return;
 		}
@@ -1658,6 +1839,12 @@ export class RealtimeProxySession {
 		}
 
 		void releaseRealtimeLease(this.lease);
+		void this.billUnreportedDuration().catch((error: unknown) => {
+			logger.error(
+				"Failed to bill unreported realtime session time",
+				error as Error,
+			);
+		});
 		void closeRealtimeSessionRecord(
 			this.sessionRecordId,
 			reason.startsWith("unpriceable_usage") ||
@@ -1756,41 +1943,257 @@ export class RealtimeProxySession {
 			}
 		}, 100);
 	}
+
+	/**
+	 * Bill what a duration-billed provider metered after its last usage report:
+	 * session time and text inputs that no response.done carried. The provider
+	 * reports nothing on close, so the time comes from the gateway's own clock
+	 * and forwarded input audio.
+	 */
+	private async billUnreportedDuration(): Promise<void> {
+		if (!this.durationMeter) {
+			return;
+		}
+		const seconds = this.durationMeter.unreportedSeconds(Date.now());
+		const textInputItems = this.pendingTextInputItems;
+		if (seconds === 0 && textInputItems === 0) {
+			return;
+		}
+		const snapshot = buildRealtimePriceSnapshot(this.preflight.match.mapping);
+		const priced = priceDurationRealtimeUsage(
+			EMPTY_REALTIME_USAGE,
+			seconds,
+			textInputItems,
+			snapshot,
+		);
+		if (!priced.ok) {
+			logger.error(`Unpriceable unreported realtime time: ${priced.reason}`, {
+				sessionId: this.sessionRecordId,
+			});
+			return;
+		}
+		const effectiveDiscount = await getEffectiveDiscount(
+			this.preflight.project.organizationId,
+			this.preflight.match.mapping.providerId,
+			this.preflight.match.modelId,
+		);
+		const discount = new Decimal(effectiveDiscount.discount);
+		await recordRealtimeResponse({
+			preflight: this.preflight,
+			sessionId: this.sessionRecordId,
+			requestedModel: this.requestedModel,
+			responseId: "unreported-duration",
+			responseStatus: "completed",
+			durationMs: seconds * 1000,
+			responseSizeBytes: 0,
+			usage: EMPTY_REALTIME_USAGE,
+			costs: applyRealtimeDiscount(priced.costs, discount),
+			pricingSnapshot: snapshot,
+			discount: discount.toNumber(),
+			source: this.source,
+			userAgent: this.userAgent,
+		});
+	}
+
+	private inputAudioAuthorized = false;
+	private inputAudioDenied = false;
+	private pendingInputAudioCommits = 0;
+	private pendingInputAudioClears = 0;
+
+	private async authorizeInputContent(
+		transcriptionMatch: RealtimeMappingMatch | null = this.transcriptionEnabled
+			? (this.transcription?.match ?? null)
+			: null,
+		onDenied?: (
+			failure: Extract<AuthorizeAccountResult, { ok: false }>,
+		) => void,
+	): Promise<boolean> {
+		const matches =
+			transcriptionMatch &&
+			(transcriptionMatch.modelId !== this.preflight.match.modelId ||
+				transcriptionMatch.mapping.providerId !==
+					this.preflight.match.mapping.providerId)
+				? [transcriptionMatch, this.preflight.match]
+				: [this.preflight.match];
+		for (const match of matches) {
+			if (this.finalized || this.draining) {
+				return false;
+			}
+			const authorization = await this.authorizeAccount(match);
+			if (this.finalized || this.draining) {
+				return false;
+			}
+			if (!authorization.ok) {
+				onDenied?.(authorization);
+				this.refuseTurn(authorization.code, authorization.message);
+				if (authorization.severity === "close") {
+					this.drainOrShutdown(1008, authorization.code);
+				}
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private async authorizeInputAudio(): Promise<boolean> {
+		if (this.inputAudioDenied) {
+			return false;
+		}
+		if (this.inputAudioAuthorized) {
+			return true;
+		}
+		if (
+			!(await this.authorizeInputContent(undefined, ({ severity }) => {
+				this.inputAudioDenied = severity !== "transient";
+			}))
+		) {
+			// Do not commit audio that was dropped, even if lookup recovers next.
+			this.inputAudioCommitBlocked = true;
+			return false;
+		}
+		this.inputAudioAuthorized = true;
+		this.inputAudioCommitBlocked = false;
+		return true;
+	}
+
+	private resetInputAudioTurn(): void {
+		this.inputAudioAuthorized = false;
+		this.inputAudioDenied = false;
+		this.inputAudioCommitBlocked = false;
+	}
+
+	private inputAudioCommitBlocked = false;
+
+	private async validateInputImages(input: unknown): Promise<boolean> {
+		const invalid = await prepareRealtimeImageInput(
+			input,
+			this.preflight.match.mapping,
+			this.contentAbortController.signal,
+		);
+		if (invalid) {
+			this.sendToClientRaw(buildErrorEvent(invalid.code, invalid.message));
+			return false;
+		}
+		return !this.clientGone();
+	}
+
+	private readonly contentAbortController = new AbortController();
+	private readonly pendingMcpCalls = new Set<string>();
+
+	private async validateTools(tools: unknown): Promise<boolean> {
+		const invalid = await validateRealtimeTools(
+			tools,
+			this.preflight.match.mapping.providerId,
+			this.contentAbortController.signal,
+		);
+		if (invalid) {
+			this.sendToClientRaw(buildErrorEvent(invalid.code, invalid.message));
+			return false;
+		}
+		return !this.clientGone();
+	}
+
+	private trackMcpCall(event: Record<string, unknown>): void {
+		const type = event.type;
+		const item =
+			event.item && typeof event.item === "object"
+				? (event.item as Record<string, unknown>)
+				: undefined;
+		if (
+			type === "response.done" &&
+			item?.type === "mcp_call" &&
+			typeof item.id === "string"
+		) {
+			if (isTerminalMcpCall(item)) {
+				this.pendingMcpCalls.delete(item.id);
+				this.completedMcpCalls.add(item.id);
+			} else {
+				if (!this.completedMcpCalls.has(item.id)) {
+					this.pendingMcpCalls.add(item.id);
+				}
+			}
+		}
+		if (
+			(type === "response.mcp_call.in_progress" ||
+				type === "response.mcp_call.completed" ||
+				type === "response.mcp_call.failed") &&
+			typeof event.item_id === "string"
+		) {
+			if (type === "response.mcp_call.in_progress") {
+				if (!this.completedMcpCalls.has(event.item_id)) {
+					this.pendingMcpCalls.add(event.item_id);
+				}
+			} else {
+				this.pendingMcpCalls.delete(event.item_id);
+				this.completedMcpCalls.add(event.item_id);
+				this.maybeFinishDrain();
+				if (
+					this.pendingAutoResponse &&
+					this.pendingMcpCalls.size === 0 &&
+					!this.responseInFlight
+				) {
+					this.pendingAutoResponse = false;
+					void this.maybeAutoRespond();
+				}
+			}
+		}
+	}
+
+	private readonly completedMcpCalls = new Set<string>();
 }
 
-function itemContainsImageContent(item: Record<string, unknown>): boolean {
-	const content = item.content;
-	if (!Array.isArray(content)) {
-		return false;
-	}
-	return content.some(
-		(part) =>
-			part &&
-			typeof part === "object" &&
-			(part as Record<string, unknown>).type === "input_image",
+function isForceMessage(item: unknown): boolean {
+	return (
+		!!item &&
+		typeof item === "object" &&
+		(item as Record<string, unknown>).type === "force_message"
 	);
 }
 
-function containsImageContent(message: Record<string, unknown>): boolean {
-	const item =
-		message.item && typeof message.item === "object"
-			? (message.item as Record<string, unknown>)
-			: undefined;
-	return item ? itemContainsImageContent(item) : false;
-}
-
 /**
- * Only plain function tools are allowed; hosted tool types (mcp, web search,
- * image generation, etc.) carry separate provider fees that are not metered.
+ * A user message carrying text input — the unit duration-billed providers
+ * charge a flat per-item fee for.
  */
-function containsUnsupportedTools(tools: unknown): boolean {
-	if (!Array.isArray(tools)) {
+function isUserTextItem(item: unknown): boolean {
+	if (!item || typeof item !== "object") {
 		return false;
 	}
-	return tools.some(
-		(tool) =>
-			!tool ||
-			typeof tool !== "object" ||
-			(tool as Record<string, unknown>).type !== "function",
+	const record = item as Record<string, unknown>;
+	if (
+		(record.type !== undefined && record.type !== "message") ||
+		record.role !== "user" ||
+		!Array.isArray(record.content)
+	) {
+		return false;
+	}
+	return record.content.some(
+		(part) =>
+			part &&
+			typeof part === "object" &&
+			(part as Record<string, unknown>).type === "input_text",
+	);
+}
+
+function hasIdleTimeout(session: Record<string, unknown>): boolean {
+	const audio = session.audio as Record<string, unknown> | undefined;
+	const input = audio?.input as Record<string, unknown> | undefined;
+	return [input?.turn_detection, session.turn_detection].some(
+		(td) =>
+			!!td &&
+			typeof td === "object" &&
+			(td as Record<string, unknown>).idle_timeout_ms !== undefined &&
+			(td as Record<string, unknown>).idle_timeout_ms !== null,
+	);
+}
+function isTerminalMcpCall(item: unknown): boolean {
+	if (!item || typeof item !== "object") {
+		return false;
+	}
+	const call = item as Record<string, unknown>;
+	return (
+		call.type === "mcp_call" &&
+		(call.status === "completed" ||
+			call.status === "failed" ||
+			call.status === "cancelled")
 	);
 }

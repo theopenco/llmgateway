@@ -4,6 +4,7 @@ import { db, tables } from "@llmgateway/db";
 
 import { deleteAll } from "./testing.js";
 
+import type * as DiscordModule from "./utils/discord.js";
 import type * as EmailModule from "./utils/email.js";
 import type Stripe from "stripe";
 
@@ -15,8 +16,19 @@ vi.mock("./utils/email.js", async (importOriginal) => {
 	};
 });
 
+vi.mock("./utils/discord.js", async (importOriginal) => {
+	const original = await importOriginal<typeof DiscordModule>();
+	return {
+		...original,
+		notifyAirsideListingPaid: vi.fn(),
+	};
+});
+
 const { sendTransactionalEmail } = await import("./utils/email.js");
 const sendEmailMock = vi.mocked(sendTransactionalEmail);
+
+const { notifyAirsideListingPaid } = await import("./utils/discord.js");
+const notifyPaidMock = vi.mocked(notifyAirsideListingPaid);
 
 const { handleAirsideListingCheckout, handleChargeRefunded } =
 	await import("./stripe.js");
@@ -46,6 +58,7 @@ function makeSession(opts: {
 describe("airside listing fee receipt", () => {
 	beforeEach(async () => {
 		sendEmailMock.mockClear();
+		notifyPaidMock.mockClear();
 
 		await db.insert(tables.providerCompany).values({
 			id: COMPANY_ID,
@@ -146,6 +159,49 @@ describe("airside listing fee receipt", () => {
 		expect(await db.query.transaction.findMany()).toHaveLength(0);
 	});
 
+	test("posts the paid listing fee to Discord once", async () => {
+		const session = makeSession({
+			id: "cs_airside_discord",
+			paymentStatus: "paid",
+			email: "ops@nimbus.test",
+		});
+
+		await handleAirsideListingCheckout(session);
+		await handleAirsideListingCheckout(session);
+
+		expect(notifyPaidMock).toHaveBeenCalledTimes(1);
+		expect(notifyPaidMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				companyName: "Nimbus Compute",
+				companyId: COMPANY_ID,
+				email: "ops@nimbus.test",
+				amount: 499,
+				currency: "usd",
+				checkoutSessionId: "cs_airside_discord",
+				paymentUrl:
+					"https://dashboard.stripe.com/test/payments/pi_cs_airside_discord",
+			}),
+		);
+	});
+
+	test("still marks the company paid when the Discord post throws", async () => {
+		notifyPaidMock.mockRejectedValueOnce(new Error("discord down"));
+
+		await handleAirsideListingCheckout(
+			makeSession({
+				id: "cs_airside_discord_fail",
+				paymentStatus: "paid",
+				email: "ops@nimbus.test",
+			}),
+		);
+
+		const company = await db.query.providerCompany.findFirst({
+			where: { id: { eq: COMPANY_ID } },
+		});
+		expect(company?.paymentStatus).toBe("paid");
+		expect(sendEmailMock).toHaveBeenCalledTimes(1);
+	});
+
 	test("does not email while the payment is still unsettled", async () => {
 		await handleAirsideListingCheckout(
 			makeSession({
@@ -156,6 +212,7 @@ describe("airside listing fee receipt", () => {
 		);
 
 		expect(sendEmailMock).not.toHaveBeenCalled();
+		expect(notifyPaidMock).not.toHaveBeenCalled();
 	});
 
 	test("falls back to the company owner when the session carries no email", async () => {

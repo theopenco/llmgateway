@@ -4,8 +4,9 @@
  */
 export type AdminRole = "admin" | "support" | "viewer";
 
-// Pages built on platform-wide revenue and profit, which staff roles cannot load.
-const STAFF_HIDDEN_PAGES = ["/", "/global-stats", "/sdk"];
+// Pages unavailable to support: financials, and growth with its revenue and
+// prospect contact details.
+const STAFF_HIDDEN_PAGES = ["/", "/global-stats", "/sdk", "/growth"];
 
 export function isStaffHiddenPage(pathname: string): boolean {
 	return STAFF_HIDDEN_PAGES.some((page) =>
@@ -21,4 +22,7 @@ export function canWrite(role: AdminRole | null): boolean {
 
 export function canRefund(role: AdminRole | null): boolean {
 	return role === "admin" || role === "support";
+}
+export function canReadFinancials(role: AdminRole | null): boolean {
+	return role === "admin" || role === "viewer";
 }

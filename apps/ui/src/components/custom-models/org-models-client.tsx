@@ -49,6 +49,7 @@ import {
 	TableRow,
 } from "@/lib/components/table";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import {
@@ -63,6 +64,7 @@ import {
 } from "@llmgateway/models";
 import { failureLabel } from "@llmgateway/shared";
 import { AllModels } from "@llmgateway/shared/components";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { paths } from "@/lib/api/v1";
 import type {
@@ -94,7 +96,10 @@ export function OrgModelsClient({
 	const queryClient = useQueryClient();
 	const searchParams = useSearchParams();
 
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"custom_providers",
+	);
 
 	// Project-scoped developers can browse the directory but not manage the
 	// custom-model catalog — mutations are owner/admin-only (enforced
@@ -104,7 +109,7 @@ export function OrgModelsClient({
 	const currentUserRole = teamData?.members.find(
 		(member) => member.userId === user?.id,
 	)?.role;
-	const isOrgAdmin = currentUserRole === "owner" || currentUserRole === "admin";
+	const isOrgAdmin = isOrganizationAdmin(currentUserRole);
 	const canManage = isEnterprise && isOrgAdmin;
 
 	const providerKeysQueryKey = api.queryOptions(
@@ -133,10 +138,10 @@ export function OrgModelsClient({
 		[customModelsData, selectedOrganization?.id],
 	);
 
-	// Mirrors the gateway's getActiveCompliancePolicy: enterprise orgs with an
-	// explicitly enabled policy only.
+	// Mirrors the gateway's getActiveCompliancePolicy, which enforces any
+	// explicitly enabled policy.
 	const activePolicy: ProviderCompliancePolicy | undefined =
-		isEnterprise && selectedOrganization?.providerCompliancePolicy?.enabled
+		selectedOrganization?.providerCompliancePolicy?.enabled
 			? selectedOrganization.providerCompliancePolicy
 			: undefined;
 
@@ -171,7 +176,9 @@ export function OrgModelsClient({
 			if (!activePolicy) {
 				return { ...model, source: "catalog" as const };
 			}
-			const modelReasons = modelListReasons([model.id]);
+			const modelReasons = modelListReasons([
+				model.virtualModelTarget ?? model.id,
+			]);
 			return {
 				...model,
 				source: "catalog" as const,
@@ -326,22 +333,21 @@ export function OrgModelsClient({
 	const toggleMutation = api.useMutation("patch", "/keys/provider/{id}");
 	const deleteMutation = api.useMutation("delete", "/custom-models/{id}");
 
-	const handleToggle = (checked: boolean) => {
+	const updateSelectedKey = (
+		body: { customModelsOnly: boolean } | { forwardCacheControl: boolean },
+		successTitle: string,
+	) => {
 		if (!selectedKey) {
 			return;
 		}
 		toggleMutation.mutate(
 			{
 				params: { path: { id: selectedKey.id } },
-				body: { customModelsOnly: checked },
+				body,
 			},
 			{
 				onSuccess: () => {
-					toast({
-						title: checked
-							? "Restricted to catalog models"
-							: "All custom models allowed",
-					});
+					toast({ title: successTitle });
 					void queryClient.invalidateQueries({
 						queryKey: providerKeysQueryKey,
 					});
@@ -358,6 +364,20 @@ export function OrgModelsClient({
 			},
 		);
 	};
+
+	const handleToggle = (checked: boolean) =>
+		updateSelectedKey(
+			{ customModelsOnly: checked },
+			checked ? "Restricted to catalog models" : "All custom models allowed",
+		);
+
+	const handleForwardCacheControlToggle = (checked: boolean) =>
+		updateSelectedKey(
+			{ forwardCacheControl: checked },
+			checked
+				? "Prompt-cache markers forwarded"
+				: "Prompt-cache markers stripped",
+		);
 
 	const handleDelete = (id: string) => {
 		deleteMutation.mutate(
@@ -534,6 +554,28 @@ export function OrgModelsClient({
 														When on, requests through this provider are limited
 														to the models defined below so cost and context
 														limits are always enforced.
+													</p>
+												</div>
+											</div>
+										)}
+
+										{selectedKey && (
+											<div className="flex items-start gap-3">
+												<Switch
+													id="forward-cache-control"
+													checked={Boolean(selectedKey.forwardCacheControl)}
+													disabled={!canManage || toggleMutation.isPending}
+													onCheckedChange={handleForwardCacheControlToggle}
+												/>
+												<div className="space-y-1">
+													<Label htmlFor="forward-cache-control">
+														Forward prompt-cache markers
+													</Label>
+													<p className="max-w-sm text-xs text-muted-foreground">
+														Sends your requests' <code>cache_control</code>{" "}
+														markers to this provider instead of stripping them.
+														Turn on only if its API accepts them, for example a
+														router serving Claude models.
 													</p>
 												</div>
 											</div>

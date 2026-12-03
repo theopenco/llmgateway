@@ -6,7 +6,6 @@ import {
 	metricsKey,
 } from "@llmgateway/db";
 import {
-	getProviderDefinition,
 	type AvailableModelProvider,
 	type ModelWithPricing,
 	type ProviderModelMapping,
@@ -76,12 +75,7 @@ function getEffectivePriority(
 	providerId: string,
 	cfg: ResolvedRoutingConfig,
 ): number {
-	const override = cfg.providerPriorities[providerId];
-	if (typeof override === "number") {
-		return override;
-	}
-	const providerDef = getProviderDefinition(providerId);
-	return providerDef?.priority ?? 1;
+	return cfg.providerPriorities[providerId] ?? 1;
 }
 
 function isTestProcess(): boolean {
@@ -182,6 +176,11 @@ export interface RoutingMetadata {
 	serviceTierSource?: "request" | "coding-plan-default";
 	// Parameters that were stripped from the request because the selected provider doesn't support them
 	strippedParameters?: string[];
+	/**
+	 * Set when a retry dropped the conversation's OpenAI-format encrypted
+	 * reasoning to move to a credential that could not verify it.
+	 */
+	encryptedReasoningDropped?: boolean;
 	// Set when the request was resolved through a named dynamic route
 	dynamicRoute?: {
 		name: string;
@@ -398,7 +397,17 @@ export interface CachePricingContext {
 export interface VideoPricingContext {
 	durationSeconds: number;
 	includeAudio: boolean;
-	resolution: "default" | "hd" | "1080p" | "4k" | "768p" | "720p" | "480p";
+	resolution:
+		| "default"
+		| "hd"
+		| "2k"
+		| "1080p"
+		| "4k"
+		| "768p"
+		| "720p"
+		| "540p"
+		| "480p"
+		| "360p";
 }
 
 function getPerSecondBillingKeys(
@@ -408,6 +417,18 @@ function getPerSecondBillingKeys(
 		return videoPricing.includeAudio
 			? ["4k_audio", "default_audio", "4k", "default"]
 			: ["4k_video", "default_video", "4k", "default"];
+	}
+
+	if (videoPricing.resolution === "2k") {
+		return videoPricing.includeAudio
+			? ["2k_audio", "default_audio", "2k", "default"]
+			: ["2k_video", "default_video", "2k", "default"];
+	}
+
+	if (videoPricing.resolution === "540p") {
+		return videoPricing.includeAudio
+			? ["540p_audio", "default_audio", "540p", "default"]
+			: ["540p_video", "default_video", "540p", "default"];
 	}
 
 	if (videoPricing.resolution === "hd") {
@@ -445,6 +466,12 @@ function getPerSecondBillingKeys(
 		return videoPricing.includeAudio
 			? ["480p_audio", "default_audio", "480p", "default"]
 			: ["480p_video", "default_video", "480p", "default"];
+	}
+
+	if (videoPricing.resolution === "360p") {
+		return videoPricing.includeAudio
+			? ["360p_audio", "default_audio", "360p", "default"]
+			: ["360p_video", "default_video", "360p", "default"];
 	}
 
 	return videoPricing.includeAudio

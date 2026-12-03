@@ -32,6 +32,7 @@ export function serializeOrganization(
 		providerCompliancePolicy: organization.providerCompliancePolicy,
 		smartRoutingConfig: organization.smartRoutingConfig,
 		ssoAutoJoinDomain: organization.ssoAutoJoinDomain,
+		webSearchEngine: organization.webSearchEngine,
 		status: organization.status,
 		blockReason: organization.blockReason,
 		autoTopUpEnabled: organization.autoTopUpEnabled,
@@ -50,6 +51,8 @@ export function serializeOrganization(
 		devPlanPremiumCreditsUsed: organization.devPlanPremiumCreditsUsed,
 		devPlanPremiumWeekStart:
 			organization.devPlanPremiumWeekStart?.toISOString() ?? null,
+		devPlanDailyCreditsUsed: organization.devPlanDailyCreditsUsed,
+		devPlanDayStart: organization.devPlanDayStart?.toISOString() ?? null,
 		devPlanResetPassesLite: organization.devPlanResetPassesLite,
 		devPlanResetPassesPro: organization.devPlanResetPassesPro,
 		devPlanResetPassesMax: organization.devPlanResetPassesMax,

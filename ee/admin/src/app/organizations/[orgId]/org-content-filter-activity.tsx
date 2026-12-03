@@ -29,7 +29,9 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/components/ui/table";
+import { contentFilterModelLabel } from "@/lib/content-filter-model";
 import { useApi } from "@/lib/fetch-client";
+import { parseTokenWindow } from "@/lib/token-window";
 
 import {
 	formatCompactNumber,
@@ -37,25 +39,6 @@ import {
 } from "@llmgateway/shared/number-format";
 
 import type { ChartConfig } from "@/components/ui/chart";
-import type { TokenWindow } from "@/lib/types";
-
-const validWindows = new Set<TokenWindow>([
-	"1h",
-	"4h",
-	"12h",
-	"1d",
-	"7d",
-	"30d",
-	"90d",
-	"365d",
-]);
-
-function parseWindow(value: string | null): TokenWindow {
-	if (value && validWindows.has(value as TokenWindow)) {
-		return value as TokenWindow;
-	}
-	return "1d";
-}
 
 const chartConfig = {
 	sampledCount: { label: "Sampled", color: "hsl(221 83% 53%)" },
@@ -70,7 +53,7 @@ const percentFormatter = new Intl.NumberFormat("en-US", {
 
 export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 	const searchParams = useSearchParams();
-	const window = parseWindow(searchParams.get("window"));
+	const window = parseTokenWindow(searchParams.get("window"));
 	const $api = useApi();
 	const { data, isLoading: loading } = $api.useQuery(
 		"get",
@@ -96,17 +79,26 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 						<CardDescription>
 							Requests the gateway content filter sampled for this organization
 							over the selected window, and how many crossed their tier&apos;s
-							thresholds, broken down by category and by the model that served
-							the request. Sampled counts every moderated request; blocked is
-							the subset actually rejected.
+							thresholds, broken down by category, by the model the request was
+							routed to and by the API key that sent it. Sampled counts every
+							moderated request; blocked is the subset rejected before reaching
+							the model.
 						</CardDescription>
 					</div>
-					<Link
-						href="/content-filter"
-						className="text-xs text-muted-foreground underline-offset-2 hover:underline"
-					>
-						All organizations
-					</Link>
+					<div className="flex flex-col items-end gap-1">
+						<Link
+							href="/content-filter"
+							className="text-xs text-muted-foreground underline-offset-2 hover:underline"
+						>
+							All organizations
+						</Link>
+						<Link
+							href={`/content-filter/flagged-payloads?orgId=${encodeURIComponent(orgId)}`}
+							className="text-xs text-muted-foreground underline-offset-2 hover:underline"
+						>
+							Flagged payloads
+						</Link>
+					</div>
 				</div>
 			</CardHeader>
 			<CardContent className="px-2 pb-4 sm:px-6">
@@ -226,7 +218,7 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 												key={`${model.usedProvider}/${model.usedModel}`}
 											>
 												<TableCell className="font-medium">
-													{model.usedModel}
+													{contentFilterModelLabel(model.usedModel)}
 												</TableCell>
 												<TableCell className="text-right tabular-nums">
 													{formatNumber(model.sampledCount)}
@@ -239,6 +231,66 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 												</TableCell>
 												<TableCell className="text-right tabular-nums">
 													{formatNumber(model.blockedCount)}
+												</TableCell>
+											</TableRow>
+										))}
+									</TableBody>
+								</Table>
+							</div>
+						) : null}
+						{data.topApiKeys.length > 0 ? (
+							<div className="mt-4">
+								<p className="mb-2 text-sm font-medium">API keys</p>
+								<Table>
+									<TableHeader>
+										<TableRow>
+											<TableHead>API key</TableHead>
+											<TableHead>Project</TableHead>
+											<TableHead className="text-right">Sampled</TableHead>
+											<TableHead className="text-right">Violations</TableHead>
+											<TableHead className="text-right">Rate</TableHead>
+											<TableHead className="text-right">Blocked</TableHead>
+											<TableHead>Top categories</TableHead>
+										</TableRow>
+									</TableHeader>
+									<TableBody>
+										{data.topApiKeys.map((key) => (
+											<TableRow key={key.apiKeyId}>
+												<TableCell>
+													<div className="flex items-center gap-2">
+														<span className="font-medium">
+															{key.description ?? "Unknown key"}
+														</span>
+														{key.status && key.status !== "active" ? (
+															<Badge variant="outline">{key.status}</Badge>
+														) : null}
+													</div>
+													<span className="font-mono text-xs text-muted-foreground">
+														{key.apiKeyId}
+													</span>
+												</TableCell>
+												<TableCell className="text-sm">
+													{key.projectName ?? key.projectId}
+												</TableCell>
+												<TableCell className="text-right tabular-nums">
+													{formatNumber(key.sampledCount)}
+												</TableCell>
+												<TableCell className="text-right tabular-nums">
+													{formatNumber(key.violationCount)}
+												</TableCell>
+												<TableCell className="text-right tabular-nums">
+													{percentFormatter.format(key.violationRate)}
+												</TableCell>
+												<TableCell className="text-right tabular-nums">
+													{formatNumber(key.blockedCount)}
+												</TableCell>
+												<TableCell className="text-xs text-muted-foreground">
+													{key.topCategories
+														.map(
+															(c) =>
+																`${c.category} (${formatNumber(c.violationCount)})`,
+														)
+														.join(", ") || "—"}
 												</TableCell>
 											</TableRow>
 										))}

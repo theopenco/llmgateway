@@ -1,27 +1,35 @@
+import { getInitialApiKeyUsageQuery } from "@/components/api-keys/api-key-usage-period-server";
 import { ApiKeysClient } from "@/components/api-keys/api-keys-client";
 import { fetchServerData } from "@/lib/server-api";
 
-import type { ApiKey } from "@/lib/types";
+import type { ApiKeyUsageSearchParams } from "@/components/api-keys/api-key-usage-period-server";
+import type { ApiKeysResponse } from "@/components/api-keys/api-keys-list";
 
 export default async function ApiKeysPage({
 	params,
+	searchParams,
 }: {
 	params: Promise<{ orgId: string; projectId: string }>;
+	searchParams: Promise<ApiKeyUsageSearchParams>;
 }) {
-	const { projectId } = await params;
+	const [{ projectId }, query] = await Promise.all([params, searchParams]);
+	const usageQuery = await getInitialApiKeyUsageQuery(query);
 
-	// Server-side data fetching for provider keys
-	const initialData = await fetchServerData<{ apiKeys: ApiKey[] }>(
+	const initialData = await fetchServerData<ApiKeysResponse>(
 		"GET",
 		"/keys/api",
 		{
 			params: {
-				query: {
-					projectId: projectId,
-				},
+				query: { projectId, ...usageQuery },
 			},
 		},
 	);
 
-	return <ApiKeysClient initialData={initialData?.apiKeys ?? []} />;
+	return (
+		<ApiKeysClient
+			scope="project"
+			initialData={initialData ?? undefined}
+			initialUsageQuery={usageQuery}
+		/>
+	);
 }

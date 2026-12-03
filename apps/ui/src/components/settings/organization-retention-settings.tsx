@@ -1,9 +1,9 @@
 "use client";
-import { useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { ContactSalesLink } from "@/components/contact-sales";
+import { useUpdateOrganization } from "@/hooks/useOrganization";
 import { Alert, AlertDescription } from "@/lib/components/alert";
 import { Button } from "@/lib/components/button";
 import { Label } from "@/lib/components/label";
@@ -12,20 +12,13 @@ import { Separator } from "@/lib/components/separator";
 import { toast } from "@/lib/components/use-toast";
 import { useAppConfig } from "@/lib/config";
 import { useDashboardState } from "@/lib/dashboard-state";
-import { useApi } from "@/lib/fetch-client";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 
 export function OrganizationRetentionSettings() {
-	const queryClient = useQueryClient();
 	const { selectedOrganization } = useDashboardState();
 	const { hosted } = useAppConfig();
 
-	const api = useApi();
-	const updateOrganization = api.useMutation("patch", "/orgs/{id}", {
-		onSuccess: () => {
-			const queryKey = api.queryOptions("get", "/orgs").queryKey;
-			void queryClient.invalidateQueries({ queryKey });
-		},
-	});
+	const updateOrganization = useUpdateOrganization();
 
 	const [retentionLevel, setRetentionLevel] = useState<"retain" | "none">(
 		selectedOrganization?.retentionLevel ?? "retain",
@@ -44,7 +37,10 @@ export function OrganizationRetentionSettings() {
 	// still retain payloads keep the setting or turn it off, but cannot
 	// re-enable it. The hosted platform switches them to Metadata Only on
 	// 2026-11-08; self-hosted installs are left alone.
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"data_retention",
+	);
 	const retainLocked =
 		!isEnterprise && selectedOrganization?.retentionLevel !== "retain";
 	const retainTransitionNotice =
@@ -115,6 +111,22 @@ export function OrganizationRetentionSettings() {
 								</Link>
 								{` `}to enable retention.
 							</span>
+						</AlertDescription>
+					</Alert>
+				) : selectedOrganization.enterpriseAccess === true && !isEnterprise ? (
+					<Alert>
+						<AlertDescription>
+							<strong>
+								Retain All Data is not included in your Enterprise plan.
+							</strong>
+							{` `}
+							{selectedOrganization.retentionLevel === "retain"
+								? "This organization switches to Metadata Only automatically. "
+								: ""}
+							<ContactSalesLink className="font-semibold underline hover:no-underline">
+								Contact us
+							</ContactSalesLink>
+							{` `}to add it.
 						</AlertDescription>
 					</Alert>
 				) : retainLocked ? (

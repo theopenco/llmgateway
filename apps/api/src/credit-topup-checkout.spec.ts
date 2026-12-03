@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { db, tables } from "@llmgateway/db";
+import { db, eq, tables } from "@llmgateway/db";
 
 import { stripeRoutes } from "./stripe.js";
 import { deleteAll } from "./testing.js";
@@ -176,6 +176,7 @@ describe("credit top-up via Stripe Checkout", () => {
 
 	afterEach(async () => {
 		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
 		await db.delete(tables.transaction);
 		await deleteAll();
 	});
@@ -240,6 +241,155 @@ describe("credit top-up via Stripe Checkout", () => {
 		});
 		expect(transactions).toHaveLength(1);
 		expect(discordNotification()).toBeNull();
+	});
+
+	test.each([
+		[
+			"payment_intent.succeeded",
+			() => paymentIntentEvent("payment_intent.succeeded", checkoutMetadata),
+		],
+		["checkout.session.completed", () => checkoutSessionCompletedEvent()],
+	])(
+		"credits once when %s is delivered concurrently",
+		async (_type, makeEvent) => {
+			const event = makeEvent();
+			await Promise.all([deliver(event), deliver(event)]);
+
+			const org = await db.query.organization.findFirst({
+				where: { id: { eq: ORG_ID } },
+			});
+			expect(Number(org?.credits)).toBe(BASE_AMOUNT);
+			const topups = await db.query.transaction.findMany({
+				where: {
+					organizationId: { eq: ORG_ID },
+					type: { eq: "credit_topup" },
+				},
+			});
+			expect(topups).toHaveLength(1);
+		},
+	);
+
+	test("grants the first-purchase bonus once across concurrent top-ups", async () => {
+		vi.stubEnv("FIRST_TIME_CREDIT_BONUS_MULTIPLIER", "2");
+		const topUp = (id: string) => {
+			const event = paymentIntentEvent(
+				"payment_intent.succeeded",
+				checkoutMetadata,
+			);
+			const intent = event.data.object as Stripe.PaymentIntent;
+			return {
+				...event,
+				id: `evt_${id}`,
+				data: { object: { ...intent, id } },
+			} as Stripe.Event;
+		};
+
+		// Each request must see its own event, so parse the delivered body.
+		stripeMock.webhooks.constructEvent.mockImplementation((payload: string) =>
+			JSON.parse(payload),
+		);
+		const post = async (event: Stripe.Event) => {
+			const res = await stripeRoutes.request("/webhook", {
+				method: "POST",
+				headers: { "stripe-signature": "sig" },
+				body: JSON.stringify(event),
+			});
+			expect(res.status).toBe(200);
+		};
+		await Promise.all([post(topUp("pi_first")), post(topUp("pi_second"))]);
+
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		// Two $10 top-ups plus a single $10 first-purchase bonus.
+		expect(Number(org?.credits)).toBe(30);
+		const topups = await db.query.transaction.findMany({
+			where: {
+				organizationId: { eq: ORG_ID },
+				type: { eq: "credit_topup" },
+			},
+		});
+		expect(topups).toHaveLength(2);
+		expect(
+			topups.filter((row) => row.description?.includes("first-time bonus")),
+		).toHaveLength(1);
+	});
+
+	test("credits an auto top-up once when delivered concurrently", async () => {
+		const [pending] = await db
+			.insert(tables.transaction)
+			.values({
+				organizationId: ORG_ID,
+				type: "credit_topup",
+				amount: TOTAL_AMOUNT.toString(),
+				creditAmount: BASE_AMOUNT.toString(),
+				status: "pending",
+			})
+			.returning();
+		const event = paymentIntentEvent("payment_intent.succeeded", {
+			...checkoutMetadata,
+			transactionId: pending.id,
+		});
+		await Promise.all([deliver(event), deliver(event)]);
+
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(Number(org?.credits)).toBe(BASE_AMOUNT);
+	});
+
+	test("a redelivered chat plan checkout keeps recorded usage", async () => {
+		await db.insert(tables.organization).values({
+			id: "org-chat-redelivery",
+			name: "Chat Org",
+			kind: "chat",
+			billingEmail: "billing@acme.test",
+			stripeCustomerId: "cus_chat_redelivery",
+		});
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			id: "sub_chat_redelivery",
+			status: "active",
+			default_payment_method: {
+				id: "pm_chat_redelivery",
+				type: "card",
+				card: { fingerprint: "fp_chat_redelivery" },
+			},
+			latest_invoice: null,
+			metadata: {},
+		});
+		const event = {
+			id: "evt_chat_redelivery",
+			type: "checkout.session.completed",
+			data: {
+				object: {
+					id: "cs_chat_redelivery",
+					mode: "subscription",
+					customer: "cus_chat_redelivery",
+					subscription: "sub_chat_redelivery",
+					invoice: "in_chat_redelivery",
+					payment_status: "paid",
+					amount_total: 900,
+					currency: "usd",
+					metadata: {
+						organizationId: "org-chat-redelivery",
+						subscriptionType: "chat_plan",
+						chatPlan: "starter",
+					},
+				},
+			},
+		} as unknown as Stripe.Event;
+
+		await deliver(event);
+		await db
+			.update(tables.organization)
+			.set({ chatPlanCreditsUsed: "12.25" })
+			.where(eq(tables.organization.id, "org-chat-redelivery"));
+		await deliver(event);
+
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: "org-chat-redelivery" } },
+		});
+		expect(Number(org?.chatPlanCreditsUsed)).toBe(12.25);
 	});
 
 	test("does not record a failed transaction for a declined checkout attempt", async () => {
