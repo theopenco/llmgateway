@@ -13,11 +13,23 @@ const nextConfig: NextConfig = {
 	reactCompiler: true,
 	experimental: {
 		agentUpgrade: "latest",
+		// Barrel entry points re-exporting dozens of modules; rewrite to direct
+		// imports so dev compiles and cold starts skip the unused ones.
+		optimizePackageImports: [
+			"@llmgateway/models",
+			"@llmgateway/shared",
+			"@llmgateway/shared/components",
+		],
 		serverSourceMaps: true,
 	},
 	async redirects() {
-		// Truncated pricing-toggle URLs ("/mo", "/yr") picked up by crawlers.
 		return [
+			{
+				source: "/dashboard/agents/anvil",
+				destination: "/dashboard/agents/mezair",
+				permanent: true,
+			},
+			// Truncated pricing-toggle URLs picked up by crawlers.
 			{
 				source: "/mo",
 				destination: "/",

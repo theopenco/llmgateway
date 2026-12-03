@@ -23,6 +23,7 @@ import {
 } from "@/lib/components/select";
 import { Switch } from "@/lib/components/switch";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { usePostHog } from "@/lib/posthog";
 
@@ -75,11 +76,8 @@ export function CreateProviderKeyDialog({
 	>("ai-foundry");
 	const [azureValidationModel, setAzureValidationModel] =
 		useState("gpt-4o-mini");
-	const [azureAiFoundryResource, setAzureAiFoundryResource] = useState("");
 	const [azureAnthropicResource, setAzureAnthropicResource] = useState("");
 	const [cloudflareAccountId, setCloudflareAccountId] = useState("");
-	const [azureAiFoundryApiVersion, setAzureAiFoundryApiVersion] =
-		useState("2024-05-01-preview");
 	const [selectedRegion, setSelectedRegion] = useState("");
 	const [alibabaWorkspaceId, setAlibabaWorkspaceId] = useState("");
 	const [googleVertexProjectId, setGoogleVertexProjectId] = useState("");
@@ -134,7 +132,8 @@ export function CreateProviderKeyDialog({
 				: selectedProviderDef?.regionConfig?.defaultRegion)) ??
 		"";
 
-	// Regions with a workspace-dedicated host (Alibaba Frankfurt) offer the
+	// Regions with a workspace-dedicated host (Alibaba Frankfurt, Hong Kong,
+	// Tokyo) offer the
 	// field so a credential can use its own endpoint instead of the shared,
 	// trial-grade one. It is only mandatory where no shared host exists.
 	const workspaceIdRegion =
@@ -153,7 +152,10 @@ export function CreateProviderKeyDialog({
 	// Exclude the gateway itself and stealth providers (no default base URL):
 	// users can't configure a stealth provider key because the platform behind
 	// it is undisclosed, so hide them from the selector entirely.
-	const isEnterprise = selectedOrganization.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"custom_providers",
+	);
 	const availableProviders = providerChoices
 		.filter(
 			(provider) =>
@@ -334,32 +336,6 @@ export function CreateProviderKeyDialog({
 			};
 		}
 
-		if (selectedProvider === "azure-ai-foundry") {
-			if (!azureAiFoundryResource) {
-				toast({
-					title: "Error",
-					description: "Azure AI Foundry resource name is required",
-					variant: "destructive",
-				});
-				return;
-			}
-			if (!isProviderHostnameLabel(azureAiFoundryResource)) {
-				toast({
-					title: "Error",
-					description: `Resource name: ${PROVIDER_HOSTNAME_LABEL_MESSAGE}`,
-					variant: "destructive",
-				});
-				return;
-			}
-			payload.options = {
-				...payload.options,
-				azure_ai_foundry_resource: azureAiFoundryResource,
-				...(azureAiFoundryApiVersion
-					? { azure_ai_foundry_api_version: azureAiFoundryApiVersion }
-					: {}),
-			};
-		}
-
 		if (selectedProvider === "azure-anthropic") {
 			if (!azureAnthropicResource) {
 				toast({
@@ -426,7 +402,7 @@ export function CreateProviderKeyDialog({
 						description: "The provider key has been validated and saved.",
 					});
 					void queryClient.invalidateQueries({ queryKey });
-					setOpen(false);
+					handleClose();
 				},
 				onError: (error: unknown) => {
 					setIsValidating(false);
@@ -472,11 +448,10 @@ export function CreateProviderKeyDialog({
 			setToken("");
 			setDescription("");
 			setAzureResource("");
+			setAzureAnthropicResource("");
 			setAzureApiVersion("2024-10-21");
 			setAzureDeploymentType("ai-foundry");
 			setAzureValidationModel("gpt-4o-mini");
-			setAzureAiFoundryResource("");
-			setAzureAiFoundryApiVersion("2024-05-01-preview");
 			setCloudflareAccountId("");
 			setSelectedRegion("");
 			setAlibabaWorkspaceId("");
@@ -488,7 +463,10 @@ export function CreateProviderKeyDialog({
 	};
 
 	return (
-		<Dialog open={open} onOpenChange={setOpen}>
+		<Dialog
+			open={open}
+			onOpenChange={(next) => (next ? setOpen(true) : handleClose())}
+		>
 			<DialogTrigger asChild>{children}</DialogTrigger>
 			<DialogContent className="sm:max-w-[500px]">
 				<DialogHeader>
@@ -674,47 +652,6 @@ export function CreateProviderKeyDialog({
 										<p className="text-sm text-muted-foreground">
 											Model deployment name to use for validating the API key
 											(default: gpt-4o-mini)
-										</p>
-									</div>
-								</>
-							)}
-
-							{selectedProvider === "azure-ai-foundry" && (
-								<>
-									<div className="space-y-2">
-										<Label htmlFor="azure-ai-foundry-resource">
-											Resource Name
-										</Label>
-										<Input
-											id="azure-ai-foundry-resource"
-											type="text"
-											placeholder="my-resource"
-											value={azureAiFoundryResource}
-											onChange={(e) =>
-												setAzureAiFoundryResource(e.target.value)
-											}
-											required
-										/>
-										<p className="text-sm text-muted-foreground">
-											Your Azure AI Foundry resource name from the base URL:
-											https://&lt;resource-name&gt;.services.ai.azure.com
-										</p>
-									</div>
-									<div className="space-y-2">
-										<Label htmlFor="azure-ai-foundry-api-version">
-											API Version
-										</Label>
-										<Input
-											id="azure-ai-foundry-api-version"
-											type="text"
-											placeholder="2024-05-01-preview"
-											value={azureAiFoundryApiVersion}
-											onChange={(e) =>
-												setAzureAiFoundryApiVersion(e.target.value)
-											}
-										/>
-										<p className="text-sm text-muted-foreground">
-											Azure AI Foundry API version (default: 2024-05-01-preview)
 										</p>
 									</div>
 								</>

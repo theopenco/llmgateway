@@ -2,6 +2,23 @@ import { discountFraction } from "@/lib/discount";
 
 import type { ApiModel, ApiModelProviderMapping } from "./api-types";
 
+export type CategoryFilterModel = Pick<
+	ApiModel,
+	"id" | "family" | "free" | "output" | "premium"
+>;
+
+export type CategoryFilterMapping = Pick<
+	ApiModelProviderMapping,
+	| "vision"
+	| "webSearch"
+	| "reasoning"
+	| "tools"
+	| "discount"
+	| "contextSize"
+	| "inputPrice"
+	| "outputPrice"
+>;
+
 export type ModelCategoryFilter =
 	| "text"
 	| "text-to-image"
@@ -44,6 +61,7 @@ export const curatedCategoryModelIds: Record<
 		"deepseek-v3.2",
 		"deepseek-v4-pro",
 		"deepseek-v4-flash",
+		"deepseek-v4-flash-0731",
 		"deepseek-v4.1-flash",
 		"deepseek-v4.1-flash-1017",
 		"grok-4-3",
@@ -57,13 +75,13 @@ export const curatedCategoryModelIds: Record<
 		"minimax-text-01",
 		"mistral-large-2512",
 		"mistral-small-2506",
-		"llama-3.3-70b-instruct",
 		"llama-4-maverick-17b-instruct",
 		"claude-sonnet-5-5",
 		"claude-sonnet-5",
 		"claude-opus-4-8",
 	]),
 	coding: new Set([
+		"claude-fable-5-2",
 		"claude-fable-5-1",
 		"claude-opus-5-5",
 		"claude-fable-5",
@@ -111,6 +129,7 @@ export const curatedCategoryModelIds: Record<
 		"claude-opus-4-8",
 		"claude-sonnet-5-5",
 		"claude-sonnet-5",
+		"claude-fable-5-2",
 		"claude-fable-5-1",
 		"claude-fable-5",
 		"kimi-k2.5",
@@ -144,10 +163,10 @@ export const curatedCategoryModelIds: Record<
 		"qwen3.7-max",
 		"qwen3.7-plus",
 		"deepseek-v4-flash",
+		"deepseek-v4-flash-0731",
 		"deepseek-v4.1-flash",
 		"deepseek-v4.1-flash-1017",
 		"mistral-large-2512",
-		"seed-1-8-251228",
 		"gemma-4-31b-it",
 		"kimi-k2.6",
 	]),
@@ -159,6 +178,7 @@ export const curatedCategoryModelIds: Record<
 		"gpt-5.2-pro",
 		"claude-opus-4-8",
 		"claude-opus-5-5",
+		"claude-fable-5-2",
 		"claude-fable-5-1",
 		"claude-fable-5",
 		"gemini-3.1-pro-preview",
@@ -218,7 +238,6 @@ export const curatedCategoryModelIds: Record<
 		"minimax-m3",
 		"minimax-m2.7",
 		"mimo-v2.6-pro",
-		"seed-1-8-251228",
 		"grok-4-3",
 		"grok-build-0-1",
 		"gemini-3.1-pro-preview",
@@ -267,6 +286,7 @@ export const OPEN_SOURCE_MODEL_IDS: ReadonlySet<string> = new Set([
 	"qwen2-5-vl-32b-instruct",
 	"qwen3.5-9b",
 	"qwen3.6-35b-a3b",
+	"ergo-1.0",
 ]);
 
 // Proprietary models whose family is otherwise open-source (e.g. Meta's
@@ -305,7 +325,7 @@ export function isTextOutput(output: string[] | null | undefined): boolean {
 	);
 }
 
-function isCheapMapping(mapping: ApiModelProviderMapping): boolean {
+function isCheapMapping(mapping: CategoryFilterMapping): boolean {
 	if (mapping.inputPrice === null || mapping.outputPrice === null) {
 		return false;
 	}
@@ -317,8 +337,8 @@ function isCheapMapping(mapping: ApiModelProviderMapping): boolean {
 
 export function applyCategoryFilter(
 	categoryFilter: ModelCategoryFilter | undefined,
-	model: ApiModel,
-	mappings: ApiModelProviderMapping[],
+	model: CategoryFilterModel,
+	mappings: CategoryFilterMapping[],
 ): boolean {
 	switch (categoryFilter) {
 		case "text":

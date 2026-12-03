@@ -13,6 +13,7 @@ import {
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
+	getReferenceMaxOutput,
 	models,
 	providers,
 	type ProviderDefinition,
@@ -385,6 +386,54 @@ describe("airside-listed models", () => {
 			providerId: "quartz",
 			externalId: "gemini-3-pro-image-carrier",
 		});
+	});
+
+	test("rejects a pin to a deactivated listing instead of rerouting", async () => {
+		await materializeTestMapping({
+			providerId: "quartz",
+			modelId: "nano banana pro",
+			externalId: "gemini-3-pro-image-carrier",
+			inputPrice: "2e-6",
+			outputPrice: "12e-6",
+		});
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deactivatedAt: new Date(Date.now() - 60_000) })
+			.where(
+				and(
+					eq(tables.modelProviderMapping.modelId, "nano banana pro"),
+					eq(tables.modelProviderMapping.providerId, "quartz"),
+				),
+			);
+		await clearCache();
+
+		await expect(resolveAirsideModel("quartz/nano banana pro")).rejects.toThrow(
+			"Provider quartz no longer serves model",
+		);
+	});
+
+	test("omits the unpinned-retry hint when no listing is active", async () => {
+		await materializeTestMapping({
+			providerId: "quartz",
+			modelId: "solo-carrier-model",
+			modelName: "Solo Carrier Model",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+		});
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deactivatedAt: new Date(Date.now() - 60_000) })
+			.where(eq(tables.modelProviderMapping.modelId, "solo-carrier-model"));
+		await clearCache();
+
+		const error: unknown = await resolveAirsideModel(
+			"quartz/solo-carrier-model",
+		).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toContain(
+			"the mapping has been deactivated.",
+		);
+		expect((error as Error).message).not.toContain("without a provider prefix");
 	});
 
 	async function setup(
@@ -1044,6 +1093,43 @@ describe("airside-listed models", () => {
 
 		expect(res.status).toBe(400);
 		expect((await res.json()).error.message).toContain("(1000)");
+		expect(captured).toHaveLength(0);
+	});
+
+	test("bounds a listing's self-reported max output by the catalogue cap", async () => {
+		// A listing that declares its whole window as output (or no cap) would
+		// let clients request `window - prompt estimate` tokens, which overflows
+		// the window whenever their estimate is low.
+		const modelName = "claude-haiku-4-5";
+		const reference = getReferenceMaxOutput(modelName)!;
+		expect(reference).toBeLessThan(128000);
+		const token = "airside-max-output-token";
+		await setup(token, { modelName, maxOutput: 128000 });
+		await clearCache();
+
+		const mappedRes = await app.request("/v1/models?mapped=true");
+		const mapped = (await mappedRes.json()) as {
+			data: { id: string; max_output?: number }[];
+		};
+		expect(
+			mapped.data.find((m) => m.id === `mistral/${modelName}`)?.max_output,
+		).toBe(reference);
+
+		const res = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({
+				model: `mistral/${modelName}`,
+				max_tokens: reference + 1,
+				messages: [{ role: "user", content: "Say hi" }],
+			}),
+		});
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.message).toContain(`(${reference})`);
 		expect(captured).toHaveLength(0);
 	});
 

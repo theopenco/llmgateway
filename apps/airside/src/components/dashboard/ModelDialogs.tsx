@@ -21,6 +21,7 @@ import {
 	useCatalogue,
 } from "@/components/dashboard/CatalogueFields";
 import { useCompany } from "@/components/dashboard/company-context";
+import { useInvalidateCompanies } from "@/components/dashboard/useInvalidateCompanies";
 import { Button } from "@/components/ui/button";
 import {
 	Dialog,
@@ -44,6 +45,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useApi } from "@/lib/fetch-client";
 import { perMillionToPerToken, perTokenToPerMillion } from "@/lib/format";
+import { useInvalidateFleet } from "@/lib/use-invalidate-fleet";
 
 import {
 	CONTEXT_TIER_TOLERANCE,
@@ -59,33 +61,11 @@ import type { AirsideModel } from "@/app/dashboard/fleet/page";
 import type { ReactNode } from "react";
 
 /**
- * The key a carrier saved in settings for this provider, masked. When one
- * exists preflight no longer needs the key pasted — the server reads it off
- * the claim.
- */
-function useSavedVerificationKey(
-	providerCompanyId: string,
-	providerId: string,
-): string | null {
-	const { companies } = useCompany();
-	const claim = companies
-		.find((company) => company.id === providerCompanyId)
-		?.claims.find(
-			(candidate) =>
-				candidate.providerId === providerId && candidate.status === "active",
-		);
-	return claim?.verificationKeyMasked ?? null;
-}
-
-/**
  * A registered carrier with no provider key on file files one with its first
  * model: the server smoke-tests it against that model and it goes live once
  * the model is approved.
  */
-function useNeedsFirstProviderKey(
-	providerCompanyId: string,
-	providerId: string,
-): boolean {
+function useProviderKeySetup(providerCompanyId: string, providerId: string) {
 	const { companies } = useCompany();
 	const claim = companies
 		.find((company) => company.id === providerCompanyId)
@@ -93,31 +73,25 @@ function useNeedsFirstProviderKey(
 			(candidate) =>
 				candidate.providerId === providerId && candidate.status === "active",
 		);
-	return (
-		claim?.kind === "custom" && !claim.providerKey && !claim.pendingProviderKey
-	);
+	const canFileProviderKey = claim?.kind === "custom" && !claim.providerKey;
+	return {
+		canFileProviderKey,
+		needsProviderKey: canFileProviderKey && !claim.pendingProviderKey,
+	};
 }
 
-function VerificationKeyHint({ savedKey }: { savedKey: string | null }) {
-	return savedKey ? (
+function ProviderKeyHint() {
+	return (
 		<>
-			Leave blank to use the encrypted test key saved in{" "}
-			<Link href="/dashboard/settings" className="underline">
-				settings
-			</Link>{" "}
-			(<span className="font-mono">{savedKey}</span>). A key pasted here
-			replaces it.
-		</>
-	) : (
-		<>
-			The preflight calls your endpoint with this key. We store it encrypted as
-			this carrier's test key so later runs reuse it — replace or remove it any
-			time in{" "}
+			Preflight uses your carrier's saved provider key, managed by you or LLM
+			Gateway. These requests consume provider usage and are logged and billed
+			to our gateway project for reconciliation. Previously saved test keys are
+			no longer used; you do not need to remove them. Manage your key in
+			{"\u00a0"}
 			<Link href="/dashboard/settings" className="underline">
 				settings
 			</Link>
-			. Use a key separate from your live integration: this traffic is billed by
-			your own platform and is not tracked in LLMGateway usage or billing.
+			.
 		</>
 	);
 }
@@ -219,17 +193,10 @@ function ContextSizeWarning({
 function useInvalidateModels(providerCompanyId: string) {
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const invalidateFleet = useInvalidateFleet(providerCompanyId);
 	return async () => {
-		await queryClient.invalidateQueries({
-			queryKey: api.queryOptions("get", "/airside/models", {
-				params: { query: { providerCompanyId } },
-			}).queryKey,
-		});
-		await queryClient.invalidateQueries({
-			queryKey: api.queryOptions("get", "/airside/filings", {
-				params: { query: { providerCompanyId } },
-			}).queryKey,
-		});
+		await invalidateFleet.models();
+		await invalidateFleet.filings();
 		// Claims carry the provider key a first model files.
 		await queryClient.invalidateQueries({
 			queryKey: api.queryOptions("get", "/airside/companies", {}).queryKey,
@@ -570,10 +537,12 @@ function RegionFaresEditor({
 	idPrefix,
 	rows,
 	onChange,
+	disabled = false,
 }: {
 	idPrefix: string;
 	rows: RegionFareRow[];
 	onChange: (rows: RegionFareRow[]) => void;
+	disabled?: boolean;
 }) {
 	const setRow = (index: number, patch: Partial<RegionFareRow>) => {
 		onChange(
@@ -613,6 +582,7 @@ function RegionFaresEditor({
 								}
 								placeholder="au"
 								required
+								disabled={disabled}
 							/>
 						</div>
 						<Button
@@ -621,6 +591,7 @@ function RegionFaresEditor({
 							variant="ghost"
 							aria-label="Remove region"
 							data-testid={`${idPrefix}-remove-region-${index}`}
+							disabled={disabled}
 							onClick={() =>
 								onChange(rows.filter((_, rowIndex) => rowIndex !== index))
 							}
@@ -640,6 +611,7 @@ function RegionFaresEditor({
 								onChange={(e) => setRow(index, { inputPrice: e.target.value })}
 								placeholder="2"
 								required
+								disabled={disabled}
 							/>
 						</div>
 						<div className="space-y-2">
@@ -653,6 +625,7 @@ function RegionFaresEditor({
 								onChange={(e) => setRow(index, { outputPrice: e.target.value })}
 								placeholder="6"
 								required
+								disabled={disabled}
 							/>
 						</div>
 						<div className="space-y-2">
@@ -666,6 +639,7 @@ function RegionFaresEditor({
 									setRow(index, { cachedInputPrice: e.target.value })
 								}
 								placeholder="same as default"
+								disabled={disabled}
 							/>
 							<CachedPriceWarning
 								inputPrice={row.inputPrice}
@@ -683,6 +657,7 @@ function RegionFaresEditor({
 									setRow(index, { requestPrice: e.target.value })
 								}
 								placeholder="same as default"
+								disabled={disabled}
 							/>
 						</div>
 					</div>
@@ -693,6 +668,7 @@ function RegionFaresEditor({
 				size="sm"
 				variant="outline"
 				data-testid={`${idPrefix}-add-region-fare`}
+				disabled={disabled}
 				onClick={() => onChange([...rows, EMPTY_REGION_FARE])}
 			>
 				<Plus className="size-4" /> Add region
@@ -768,11 +744,7 @@ function WebSearchFormatPicker({
 							disabled={disabled}
 							data-testid={`${testIdPrefix}${format.value}`}
 							onClick={() => onChange(format.value)}
-							className={
-								active
-									? "bg-primary/15 text-primary border-primary/40 rounded-full border px-2.5 py-1 font-mono text-xs"
-									: "border-border text-muted-foreground hover:text-foreground rounded-full border px-2.5 py-1 font-mono text-xs"
-							}
+							className={pillClassName(active)}
 						>
 							{format.label}
 						</button>
@@ -783,6 +755,145 @@ function WebSearchFormatPicker({
 				How your Chat Completions endpoint takes a web search. Preflight sends
 				it in this shape and passes only when the response shows a search ran.
 			</p>
+		</div>
+	);
+}
+
+function pillClassName(active: boolean): string {
+	return active
+		? "bg-primary/15 text-primary border-primary/40 rounded-full border px-2.5 py-1 font-mono text-xs"
+		: "border-border text-muted-foreground hover:text-foreground rounded-full border px-2.5 py-1 font-mono text-xs";
+}
+
+function toggleValue<T>(values: T[], value: T): T[] {
+	return values.includes(value)
+		? values.filter((existing) => existing !== value)
+		: [...values, value];
+}
+
+function promptCachingFor(
+	cachedInputPrice: string,
+	regionFares: RegionFareRow[],
+): boolean {
+	return (
+		Boolean(cachedInputPrice) ||
+		regionFares.some((fare) => Boolean(fare.cachedInputPrice))
+	);
+}
+
+function CapabilitiesFields({
+	decisions,
+	capabilities,
+	onCapabilitiesChange,
+	toolChoices,
+	onToolChoicesChange,
+	reasoningEfforts,
+	onReasoningEffortsChange,
+	webSearchFormat,
+	onWebSearchFormatChange,
+	disabled,
+	testIdPrefix,
+}: {
+	decisions: boolean;
+	capabilities: Record<CapabilityKey, boolean>;
+	onCapabilitiesChange: (capabilities: Record<CapabilityKey, boolean>) => void;
+	toolChoices: ToolChoiceModeOption[];
+	onToolChoicesChange: (toolChoices: ToolChoiceModeOption[]) => void;
+	reasoningEfforts: ReasoningEffortOption[];
+	onReasoningEffortsChange: (reasoningEfforts: ReasoningEffortOption[]) => void;
+	webSearchFormat: WebSearchFormatOption | null;
+	onWebSearchFormatChange: (value: WebSearchFormatOption) => void;
+	disabled: boolean;
+	testIdPrefix: string;
+}) {
+	return (
+		<div className="space-y-2">
+			<Label>Capabilities</Label>
+			<div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+				{(decisions ? DECISION_CAPABILITIES : CAPABILITIES).map((cap) => (
+					<label
+						key={cap.key}
+						className="border-border flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
+					>
+						{cap.label}
+						<Switch
+							checked={capabilities[cap.key]}
+							disabled={disabled}
+							onCheckedChange={(checked) =>
+								onCapabilitiesChange({ ...capabilities, [cap.key]: checked })
+							}
+						/>
+					</label>
+				))}
+			</div>
+			{!decisions && capabilities.tools ? (
+				<div className="space-y-1 pt-1">
+					<Label className="text-muted-foreground text-xs">
+						Accepted tool_choice modes
+					</Label>
+					<div className="flex flex-wrap gap-1.5">
+						{TOOL_CHOICE_MODES.map((mode) => {
+							const active = toolChoices.includes(mode);
+							return (
+								<button
+									key={mode}
+									type="button"
+									aria-pressed={active}
+									disabled={disabled}
+									data-testid={`${testIdPrefix}tool-choice-${mode}`}
+									onClick={() =>
+										onToolChoicesChange(toggleValue(toolChoices, mode))
+									}
+									className={pillClassName(active)}
+								>
+									{mode}
+								</button>
+							);
+						})}
+					</div>
+					<p className="text-muted-foreground text-xs">
+						Deselect a mode your endpoint mishandles — requests asking for it
+						fall back to auto instead of reaching the deployment.
+					</p>
+				</div>
+			) : null}
+			{!decisions && capabilities.webSearch ? (
+				<WebSearchFormatPicker
+					value={webSearchFormat}
+					disabled={disabled}
+					testIdPrefix={`${testIdPrefix}web-search-format-`}
+					onChange={onWebSearchFormatChange}
+				/>
+			) : null}
+			{!decisions && capabilities.reasoning ? (
+				<div className="space-y-1 pt-1">
+					<Label className="text-muted-foreground text-xs">
+						Supported reasoning efforts
+					</Label>
+					<div className="flex flex-wrap gap-1.5">
+						{REASONING_EFFORTS.map((effort) => {
+							const active = reasoningEfforts.includes(effort);
+							return (
+								<button
+									key={effort}
+									type="button"
+									aria-pressed={active}
+									disabled={disabled}
+									data-testid={`effort-${effort}`}
+									onClick={() =>
+										onReasoningEffortsChange(
+											toggleValue(reasoningEfforts, effort),
+										)
+									}
+									className={pillClassName(active)}
+								>
+									{effort}
+								</button>
+							);
+						})}
+					</div>
+				</div>
+			) : null}
 		</div>
 	);
 }
@@ -890,6 +1001,7 @@ export function RegisterModelDialog({
 	children: ReactNode;
 }) {
 	const api = useApi();
+	const invalidateCompanies = useInvalidateCompanies();
 	const invalidate = useInvalidateModels(providerCompanyId);
 	const [open, setOpen] = useState(false);
 	const catalogue = useCatalogue(open);
@@ -930,7 +1042,7 @@ export function RegisterModelDialog({
 	const [requestPrice, setRequestPrice] = useState("");
 	const [regionFares, setRegionFares] = useState<RegionFareRow[]>([]);
 	const [note, setNote] = useState("");
-	const [apiKey, setApiKey] = useState("");
+
 	const [verificationId, setVerificationId] = useState("");
 	const [maxRpm, setMaxRpm] = useState("");
 	const [maxRpd, setMaxRpd] = useState("");
@@ -963,11 +1075,8 @@ export function RegisterModelDialog({
 	const effectiveProviderId = sortedProviderIds.includes(providerId)
 		? providerId
 		: (sortedProviderIds[0] ?? "");
-	const savedVerificationKey = useSavedVerificationKey(
-		providerCompanyId,
-		effectiveProviderId,
-	);
-	const needsProviderKey = useNeedsFirstProviderKey(
+
+	const { canFileProviderKey, needsProviderKey } = useProviderKeySetup(
 		providerCompanyId,
 		effectiveProviderId,
 	);
@@ -977,7 +1086,7 @@ export function RegisterModelDialog({
 		"/airside/model-verifications/{id}",
 		{ params: { path: { id: verificationId } } },
 		{
-			enabled: Boolean(verificationId),
+			enabled: open && Boolean(verificationId),
 			refetchInterval: (query) => {
 				const status = query.state.data?.verification.status;
 				return status === "queued" || status === "running" ? 1_000 : false;
@@ -992,13 +1101,25 @@ export function RegisterModelDialog({
 			setVerificationId("");
 		}
 	};
+	const resetVerificationIfPromptCachingFlips = (
+		nextCachedInputPrice: string,
+		nextRegionFares: RegionFareRow[],
+	) => {
+		if (
+			promptCachingFor(nextCachedInputPrice, nextRegionFares) !==
+			promptCachingFor(cachedInputPrice, regionFares)
+		) {
+			resetVerification();
+		}
+	};
 	const queueVerification = api.useMutation(
 		"post",
 		"/airside/model-verifications",
 		{
+			onSettled: invalidateCompanies,
 			onSuccess: (data) => {
 				setVerificationId(data.verification.id);
-				setApiKey("");
+				setProviderKey("");
 				toast.success("Preflight queued. Results will update here.");
 			},
 			onError: (error) => {
@@ -1030,7 +1151,7 @@ export function RegisterModelDialog({
 			setOutputPrice("");
 			setRegionFares([]);
 			setNote("");
-			setApiKey("");
+
 			setProviderKey("");
 			setVerificationId("");
 		},
@@ -1061,16 +1182,30 @@ export function RegisterModelDialog({
 						: undefined,
 				webSearchFormat: capabilities.webSearch ? webSearchFormat : undefined,
 			};
+	const pricing = decisions
+		? {
+				inputPrice: perMillionToPerToken(inputPrice),
+				outputPrice: "0",
+				requestPrice: requestPrice || undefined,
+			}
+		: {
+				inputPrice: perMillionToPerToken(inputPrice),
+				outputPrice: perMillionToPerToken(outputPrice),
+				cachedInputPrice: cachedInputPrice
+					? perMillionToPerToken(cachedInputPrice)
+					: undefined,
+				requestPrice: requestPrice || undefined,
+				regionPrices: regionFaresToBody(regionFares),
+			};
 	const verificationMapping = {
+		pricing,
 		providerCompanyId,
 		providerId: effectiveProviderId,
 		modelName: modelName.trim(),
 		externalId: externalId || undefined,
 		contextSize: Number(contextSize) || undefined,
 		promptCaching:
-			!decisions &&
-			(Boolean(cachedInputPrice) ||
-				regionFares.some((fare) => Boolean(fare.cachedInputPrice))),
+			!decisions && promptCachingFor(cachedInputPrice, regionFares),
 		...declaredCapabilities,
 	};
 
@@ -1131,7 +1266,10 @@ export function RegisterModelDialog({
 							queueVerification.mutate({
 								body: {
 									...verificationMapping,
-									apiKey: apiKey || undefined,
+									providerApiKey:
+										canFileProviderKey && providerKey.trim()
+											? providerKey
+											: undefined,
 								},
 							});
 							return;
@@ -1139,7 +1277,7 @@ export function RegisterModelDialog({
 						createModel.mutate({
 							body: {
 								verificationId: verification.id,
-								providerKey: needsProviderKey ? providerKey : undefined,
+
 								providerCompanyId,
 								providerId: effectiveProviderId,
 								modelName: modelName.trim(),
@@ -1158,21 +1296,7 @@ export function RegisterModelDialog({
 								maxRpd: Number(maxRpd) || undefined,
 								rateLimitScope,
 								rateLimitMode,
-								pricing: decisions
-									? {
-											inputPrice: perMillionToPerToken(inputPrice),
-											outputPrice: "0",
-											requestPrice: requestPrice || undefined,
-										}
-									: {
-											inputPrice: perMillionToPerToken(inputPrice),
-											outputPrice: perMillionToPerToken(outputPrice),
-											cachedInputPrice: cachedInputPrice
-												? perMillionToPerToken(cachedInputPrice)
-												: undefined,
-											requestPrice: requestPrice || undefined,
-											regionPrices: regionFaresToBody(regionFares),
-										},
+								pricing,
 								note: note || undefined,
 							},
 						});
@@ -1434,117 +1558,31 @@ export function RegisterModelDialog({
 						</div>
 					)}
 
-					<div className="space-y-2">
-						<Label>Capabilities</Label>
-						<div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-							{(decisions ? DECISION_CAPABILITIES : CAPABILITIES).map((cap) => (
-								<label
-									key={cap.key}
-									className="border-border flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
-								>
-									{cap.label}
-									<Switch
-										checked={capabilities[cap.key]}
-										disabled={verificationInProgress}
-										onCheckedChange={(checked) => {
-											setCapabilities((prev) => ({
-												...prev,
-												[cap.key]: checked,
-											}));
-											resetVerification();
-										}}
-									/>
-								</label>
-							))}
-						</div>
-						{!decisions && capabilities.tools ? (
-							<div className="space-y-1 pt-1">
-								<Label className="text-muted-foreground text-xs">
-									Accepted tool_choice modes
-								</Label>
-								<div className="flex flex-wrap gap-1.5">
-									{TOOL_CHOICE_MODES.map((mode) => {
-										const active = toolChoices.includes(mode);
-										return (
-											<button
-												key={mode}
-												type="button"
-												aria-pressed={active}
-												disabled={verificationInProgress}
-												data-testid={`tool-choice-${mode}`}
-												onClick={() => {
-													setToolChoices((prev) =>
-														prev.includes(mode)
-															? prev.filter((m) => m !== mode)
-															: [...prev, mode],
-													);
-													resetVerification();
-												}}
-												className={
-													active
-														? "bg-primary/15 text-primary border-primary/40 rounded-full border px-2.5 py-1 font-mono text-xs"
-														: "border-border text-muted-foreground hover:text-foreground rounded-full border px-2.5 py-1 font-mono text-xs"
-												}
-											>
-												{mode}
-											</button>
-										);
-									})}
-								</div>
-								<p className="text-muted-foreground text-xs">
-									Deselect a mode your endpoint mishandles — requests asking for
-									it fall back to auto instead of reaching the deployment.
-								</p>
-							</div>
-						) : null}
-						{!decisions && capabilities.webSearch ? (
-							<WebSearchFormatPicker
-								value={webSearchFormat}
-								disabled={verificationInProgress}
-								testIdPrefix="web-search-format-"
-								onChange={(value) => {
-									setWebSearchFormat(value);
-									resetVerification();
-								}}
-							/>
-						) : null}
-						{!decisions && capabilities.reasoning ? (
-							<div className="space-y-1 pt-1">
-								<Label className="text-muted-foreground text-xs">
-									Supported reasoning efforts
-								</Label>
-								<div className="flex flex-wrap gap-1.5">
-									{REASONING_EFFORTS.map((effort) => {
-										const active = reasoningEfforts.includes(effort);
-										return (
-											<button
-												key={effort}
-												type="button"
-												aria-pressed={active}
-												disabled={verificationInProgress}
-												data-testid={`effort-${effort}`}
-												onClick={() => {
-													setReasoningEfforts((prev) =>
-														prev.includes(effort)
-															? prev.filter((e) => e !== effort)
-															: [...prev, effort],
-													);
-													resetVerification();
-												}}
-												className={
-													active
-														? "bg-primary/15 text-primary border-primary/40 rounded-full border px-2.5 py-1 font-mono text-xs"
-														: "border-border text-muted-foreground hover:text-foreground rounded-full border px-2.5 py-1 font-mono text-xs"
-												}
-											>
-												{effort}
-											</button>
-										);
-									})}
-								</div>
-							</div>
-						) : null}
-					</div>
+					<CapabilitiesFields
+						decisions={decisions}
+						capabilities={capabilities}
+						onCapabilitiesChange={(next) => {
+							setCapabilities(next);
+							resetVerification();
+						}}
+						toolChoices={toolChoices}
+						onToolChoicesChange={(next) => {
+							setToolChoices(next);
+							resetVerification();
+						}}
+						reasoningEfforts={reasoningEfforts}
+						onReasoningEffortsChange={(next) => {
+							setReasoningEfforts(next);
+							resetVerification();
+						}}
+						webSearchFormat={webSearchFormat}
+						onWebSearchFormatChange={(value) => {
+							setWebSearchFormat(value);
+							resetVerification();
+						}}
+						disabled={verificationInProgress}
+						testIdPrefix=""
+					/>
 
 					<div className="grid gap-4 sm:grid-cols-2">
 						<div className="space-y-2">
@@ -1595,11 +1633,16 @@ export function RegisterModelDialog({
 								model={canonicalModel}
 								providerId={effectiveProviderId}
 								onSelect={(price) => {
+									const nextCachedInputPrice = perTokenToPerMillion(
+										price.cachedInputPrice,
+									);
+									resetVerificationIfPromptCachingFlips(
+										nextCachedInputPrice,
+										regionFares,
+									);
 									setInputPrice(perTokenToPerMillion(price.inputPrice));
 									setOutputPrice(perTokenToPerMillion(price.outputPrice));
-									setCachedInputPrice(
-										perTokenToPerMillion(price.cachedInputPrice),
-									);
+									setCachedInputPrice(nextCachedInputPrice);
 									setRequestPrice(price.requestPrice ?? "");
 								}}
 							/>
@@ -1640,8 +1683,15 @@ export function RegisterModelDialog({
 											id="model-cached-price"
 											data-testid="cached-input-price"
 											value={cachedInputPrice}
-											onChange={(e) => setCachedInputPrice(e.target.value)}
+											onChange={(e) => {
+												resetVerificationIfPromptCachingFlips(
+													e.target.value,
+													regionFares,
+												);
+												setCachedInputPrice(e.target.value);
+											}}
 											placeholder="0.5"
+											disabled={verificationInProgress}
 										/>
 										<CachedPriceWarning
 											inputPrice={inputPrice}
@@ -1665,7 +1715,11 @@ export function RegisterModelDialog({
 							<RegionFaresEditor
 								idPrefix="register"
 								rows={regionFares}
-								onChange={setRegionFares}
+								disabled={verificationInProgress}
+								onChange={(rows) => {
+									resetVerificationIfPromptCachingFlips(cachedInputPrice, rows);
+									setRegionFares(rows);
+								}}
 							/>
 						)}
 						<div className="space-y-2">
@@ -1680,46 +1734,33 @@ export function RegisterModelDialog({
 						</div>
 					</div>
 
-					<div className="border-border space-y-2 rounded-lg border p-3">
-						<Label htmlFor="verification-api-key">Provider test key</Label>
-						<Input
-							id="verification-api-key"
-							type="password"
-							autoComplete="off"
-							value={apiKey}
-							onChange={(event) => {
-								setApiKey(event.target.value);
-								setVerificationId("");
-							}}
-							placeholder={
-								savedVerificationKey
-									? "Paste a key to replace the saved one"
-									: "A key that can call this model"
-							}
-							disabled={verificationInProgress}
-						/>
-						<p className="text-muted-foreground text-xs">
-							<VerificationKeyHint savedKey={savedVerificationKey} />
-						</p>
-					</div>
-
-					{needsProviderKey ? (
+					<p className="text-muted-foreground text-xs">
+						<ProviderKeyHint />
+					</p>
+					{canFileProviderKey ? (
 						<div className="border-border space-y-2 rounded-lg border p-3">
 							<Label htmlFor="first-provider-key">Provider key</Label>
 							<Input
 								id="first-provider-key"
 								data-testid="first-provider-key-input"
+								disabled={queueVerification.isPending || verificationInProgress}
 								type="password"
 								autoComplete="off"
 								value={providerKey}
-								onChange={(event) => setProviderKey(event.target.value)}
-								placeholder="The key we serve your traffic with"
+								onChange={(event) => {
+									setProviderKey(event.target.value);
+									setVerificationId("");
+								}}
+								placeholder={
+									needsProviderKey
+										? "The key for preflight and live traffic"
+										: "Leave blank to reuse the saved key"
+								}
 							/>
 							<p className="text-muted-foreground text-xs">
-								Your first model brings the key LLM Gateway serves your live
-								traffic with. It must differ from the test key: we smoke-test it
-								against this model when you file, and it goes live once the
-								model is approved. Stored encrypted.
+								One encrypted provider key is used for live traffic and Airside
+								tests. It goes live once your first model is approved. Until
+								then, leave blank to reuse the saved key or enter a replacement.
 							</p>
 						</div>
 					) : null}
@@ -1737,12 +1778,7 @@ export function RegisterModelDialog({
 								verificationInProgress ||
 								!effectiveProviderId ||
 								!modelIdValid ||
-								(verification?.status !== "passed" &&
-									!apiKey.trim() &&
-									!savedVerificationKey) ||
-								(verification?.status === "passed" &&
-									needsProviderKey &&
-									!providerKey.trim())
+								(needsProviderKey && !providerKey.trim())
 							}
 							data-testid="register-model-submit"
 							className="font-semibold"
@@ -1773,12 +1809,9 @@ export function VerifyModelDialog({
 }) {
 	const api = useApi();
 	const invalidate = useInvalidateModels(model.providerCompanyId);
-	const savedVerificationKey = useSavedVerificationKey(
-		model.providerCompanyId,
-		model.providerId,
-	);
+
 	const [open, setOpen] = useState(false);
-	const [apiKey, setApiKey] = useState("");
+
 	const [verificationId, setVerificationId] = useState(
 		model.latestVerification?.id ?? "",
 	);
@@ -1817,7 +1850,6 @@ export function VerifyModelDialog({
 		{
 			onSuccess: async (data) => {
 				setVerificationId(data.verification.id);
-				setApiKey("");
 				await invalidate();
 				void historyQuery.refetch();
 				toast.success("Mapping verification queued.");
@@ -1859,29 +1891,9 @@ export function VerifyModelDialog({
 					</DialogDescription>
 				</DialogHeader>
 				<div className="space-y-4">
-					<div className="space-y-2">
-						<Label htmlFor={`verify-api-key-${model.id}`}>
-							Provider test key
-						</Label>
-						<Input
-							id={`verify-api-key-${model.id}`}
-							type="password"
-							autoComplete="off"
-							value={apiKey}
-							onChange={(event) => {
-								setApiKey(event.target.value);
-								setVerificationId("");
-							}}
-							placeholder={
-								savedVerificationKey
-									? "Paste a key to replace the saved one"
-									: "A key that can call this model"
-							}
-						/>
-						<p className="text-muted-foreground text-xs">
-							<VerificationKeyHint savedKey={savedVerificationKey} />
-						</p>
-					</div>
+					<p className="text-muted-foreground text-xs">
+						<ProviderKeyHint />
+					</p>
 					{verification ? (
 						<VerificationResults verification={verification} />
 					) : verificationId === (model.latestVerification?.id ?? "") &&
@@ -1899,14 +1911,13 @@ export function VerifyModelDialog({
 						type="button"
 						disabled={
 							queueVerification.isPending ||
-							(!apiKey.trim() && !savedVerificationKey) ||
 							verification?.status === "queued" ||
 							verification?.status === "running"
 						}
 						onClick={() =>
 							queueVerification.mutate({
 								params: { path: { id: model.id } },
-								body: { apiKey: apiKey || undefined },
+								body: {},
 							})
 						}
 					>
@@ -1928,10 +1939,7 @@ export function EditModelDialog({
 }) {
 	const api = useApi();
 	const invalidate = useInvalidateModels(model.providerCompanyId);
-	const savedVerificationKey = useSavedVerificationKey(
-		model.providerCompanyId,
-		model.providerId,
-	);
+
 	const [open, setOpen] = useState(false);
 	// A pending change is what the listing becomes once approved, so the form
 	// starts from it; saving replaces that filing.
@@ -2034,7 +2042,7 @@ export function EditModelDialog({
 			? (webSearchFormat ?? undefined)
 			: undefined,
 	};
-	const [apiKey, setApiKey] = useState("");
+
 	const [verificationId, setVerificationId] = useState("");
 	const verificationQuery = api.useQuery(
 		"get",
@@ -2057,7 +2065,6 @@ export function EditModelDialog({
 		{
 			onSuccess: async (data) => {
 				setVerificationId(data.verification.id);
-				setApiKey("");
 				await invalidate();
 			},
 			onError: (error) => {
@@ -2162,19 +2169,7 @@ export function EditModelDialog({
 								description: canonicalModel ? undefined : description || null,
 								family: canonicalModel?.family ?? family,
 								quantization,
-								contextSize: contextSize ? Number(contextSize) : null,
-								maxOutput: maxOutput ? Number(maxOutput) : null,
-								...capabilities,
-								supportedToolChoices: capabilities.tools
-									? toolChoicePayload(toolChoices)
-									: null,
-								reasoningEfforts:
-									capabilities.reasoning && reasoningEfforts.length > 0
-										? reasoningEfforts
-										: null,
-								webSearchFormat: capabilities.webSearch
-									? (webSearchFormat ?? undefined)
-									: undefined,
+								...proposedCapabilities,
 								maxRpm: maxRpm ? Number(maxRpm) : null,
 								maxRpd: maxRpd ? Number(maxRpd) : null,
 								rateLimitScope,
@@ -2270,119 +2265,31 @@ export function EditModelDialog({
 							/>
 						</div>
 					)}
-					<div className="space-y-2">
-						<Label>Capabilities</Label>
-						<div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-							{(model.decisions ? DECISION_CAPABILITIES : CAPABILITIES).map(
-								(cap) => (
-									<label
-										key={cap.key}
-										className="border-border flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
-									>
-										{cap.label}
-										<Switch
-											checked={capabilities[cap.key]}
-											disabled={verificationInProgress}
-											onCheckedChange={(checked) => {
-												setCapabilities((prev) => ({
-													...prev,
-													[cap.key]: checked,
-												}));
-												resetVerification();
-											}}
-										/>
-									</label>
-								),
-							)}
-						</div>
-						{capabilities.tools ? (
-							<div className="space-y-1 pt-1">
-								<Label className="text-muted-foreground text-xs">
-									Accepted tool_choice modes
-								</Label>
-								<div className="flex flex-wrap gap-1.5">
-									{TOOL_CHOICE_MODES.map((mode) => {
-										const active = toolChoices.includes(mode);
-										return (
-											<button
-												key={mode}
-												type="button"
-												aria-pressed={active}
-												disabled={verificationInProgress}
-												data-testid={`edit-tool-choice-${mode}`}
-												onClick={() => {
-													setToolChoices((prev) =>
-														prev.includes(mode)
-															? prev.filter((m) => m !== mode)
-															: [...prev, mode],
-													);
-													resetVerification();
-												}}
-												className={
-													active
-														? "bg-primary/15 text-primary border-primary/40 rounded-full border px-2.5 py-1 font-mono text-xs"
-														: "border-border text-muted-foreground hover:text-foreground rounded-full border px-2.5 py-1 font-mono text-xs"
-												}
-											>
-												{mode}
-											</button>
-										);
-									})}
-								</div>
-								<p className="text-muted-foreground text-xs">
-									Deselect a mode your endpoint mishandles — requests asking for
-									it fall back to auto instead of reaching the deployment.
-								</p>
-							</div>
-						) : null}
-						{capabilities.webSearch ? (
-							<WebSearchFormatPicker
-								value={webSearchFormat}
-								disabled={verificationInProgress}
-								testIdPrefix="edit-web-search-format-"
-								onChange={(value) => {
-									setWebSearchFormat(value);
-									resetVerification();
-								}}
-							/>
-						) : null}
-						{capabilities.reasoning ? (
-							<div className="space-y-1 pt-1">
-								<Label className="text-muted-foreground text-xs">
-									Supported reasoning efforts
-								</Label>
-								<div className="flex flex-wrap gap-1.5">
-									{REASONING_EFFORTS.map((effort) => {
-										const active = reasoningEfforts.includes(effort);
-										return (
-											<button
-												key={effort}
-												type="button"
-												aria-pressed={active}
-												disabled={verificationInProgress}
-												data-testid={`effort-${effort}`}
-												onClick={() => {
-													setReasoningEfforts((prev) =>
-														prev.includes(effort)
-															? prev.filter((e) => e !== effort)
-															: [...prev, effort],
-													);
-													resetVerification();
-												}}
-												className={
-													active
-														? "bg-primary/15 text-primary border-primary/40 rounded-full border px-2.5 py-1 font-mono text-xs"
-														: "border-border text-muted-foreground hover:text-foreground rounded-full border px-2.5 py-1 font-mono text-xs"
-												}
-											>
-												{effort}
-											</button>
-										);
-									})}
-								</div>
-							</div>
-						) : null}
-					</div>
+					<CapabilitiesFields
+						decisions={model.decisions}
+						capabilities={capabilities}
+						onCapabilitiesChange={(next) => {
+							setCapabilities(next);
+							resetVerification();
+						}}
+						toolChoices={toolChoices}
+						onToolChoicesChange={(next) => {
+							setToolChoices(next);
+							resetVerification();
+						}}
+						reasoningEfforts={reasoningEfforts}
+						onReasoningEffortsChange={(next) => {
+							setReasoningEfforts(next);
+							resetVerification();
+						}}
+						webSearchFormat={webSearchFormat}
+						onWebSearchFormatChange={(value) => {
+							setWebSearchFormat(value);
+							resetVerification();
+						}}
+						disabled={verificationInProgress}
+						testIdPrefix="edit-"
+					/>
 					<div className="grid gap-4 sm:grid-cols-2">
 						<div className="space-y-2">
 							<Label htmlFor="edit-rpm">Rate limit (req/min)</Label>
@@ -2424,47 +2331,25 @@ export function EditModelDialog({
 						) : null}
 					</div>
 					<div className="border-border space-y-2 rounded-lg border p-3">
-						<Label htmlFor={`edit-verify-api-key-${model.id}`}>
-							Preflight these capabilities (optional)
-						</Label>
-						<Input
-							id={`edit-verify-api-key-${model.id}`}
-							data-testid="edit-verify-api-key"
-							type="password"
-							autoComplete="off"
-							value={apiKey}
-							onChange={(event) => {
-								setApiKey(event.target.value);
-								setVerificationId("");
-							}}
-							placeholder={
-								savedVerificationKey
-									? "Paste a key to replace the saved one"
-									: "A key that can call this model"
-							}
-							disabled={verificationInProgress}
-						/>
+						<p className="text-sm font-semibold">
+							Preflight these capabilities
+						</p>
 						<p className="text-muted-foreground text-xs">
 							Runs the capabilities selected above against your endpoint before
 							you file them. Required before saving when you add a capability or
 							raise a limit; a failed check reports what the endpoint refused.{" "}
-							<VerificationKeyHint savedKey={savedVerificationKey} />
+							<ProviderKeyHint />
 						</p>
 						<Button
 							type="button"
 							variant="outline"
 							size="sm"
 							data-testid="edit-run-preflight"
-							disabled={
-								queueVerification.isPending ||
-								verificationInProgress ||
-								(!apiKey.trim() && !savedVerificationKey)
-							}
+							disabled={queueVerification.isPending || verificationInProgress}
 							onClick={() =>
 								queueVerification.mutate({
 									params: { path: { id: model.id } },
 									body: {
-										apiKey: apiKey || undefined,
 										proposed: proposedCapabilities,
 									},
 								})
@@ -2542,9 +2427,13 @@ export function FileFareDialog({
 		"post",
 		"/airside/models/{id}/price-filings",
 		{
-			onSuccess: async () => {
+			onSuccess: async ({ filing }) => {
 				await invalidate();
-				toast.success("Fare filed — it takes effect once approved.");
+				toast.success(
+					filing.status === "approved"
+						? "Fare applied — it is live now."
+						: "Fare filed — it takes effect once approved.",
+				);
 				setOpen(false);
 				setNote("");
 			},

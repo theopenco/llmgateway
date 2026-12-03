@@ -3,13 +3,16 @@ import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { deleteResendContact } from "@/auth/config.js";
 import {
 	cancelOrganizationSubscriptions,
 	getCancelledOrganizationPlanState,
 	isTerminalSubscriptionError,
 } from "@/lib/account-deletion.js";
 import { approveHighRiskUser } from "@/lib/account-risk.js";
+import {
+	modelBreakdownKey,
+	modelBreakdownSql,
+} from "@/lib/admin-model-breakdown.js";
 import {
 	ADMIN_REFUND_REASONS,
 	computeAdminRefundability,
@@ -41,7 +44,6 @@ import {
 	errorScopeSchema,
 	listIgnoredErrorMatchers,
 } from "@/lib/error-filters.js";
-import { escapeLikePattern } from "@/lib/like-pattern.js";
 import { buildLogErrorFilter } from "@/lib/log-error-filter.js";
 import {
 	mappingErrorShapesSchema,
@@ -59,6 +61,7 @@ import {
 	getModelErrorRateAlertsSettings,
 	setModelErrorRateAlertsSettings,
 } from "@/lib/model-error-rate-alerts.js";
+import { buildOrganizationSearchFilter } from "@/lib/organization-search.js";
 import {
 	getOrganizationTimeseries,
 	organizationTimeseriesQuery,
@@ -67,6 +70,7 @@ import {
 import { managedProviderKeyName } from "@/lib/provider-key-label.js";
 import { PG_INTEGER_MAX } from "@/lib/provider-key-rate-limits.js";
 import { parseReferralBonusPercent } from "@/lib/referral-bonus.js";
+import { deleteResendContact } from "@/lib/resend-contacts.js";
 import {
 	getBucketUnitForWindow,
 	getTokenWindowStartDate,
@@ -115,6 +119,12 @@ import {
 	pickMappingHistoryTable,
 	pickModelHistoryTable,
 } from "@/utils/history-window.js";
+import {
+	buildInvoiceDataForTransaction,
+	generateAndEmailInvoice,
+} from "@/utils/invoice.js";
+import { resolveInvoiceBillingDetails } from "@/utils/plan-billing.js";
+import { scrubMessagesBase64 } from "@/utils/scrub-messages-base64.js";
 
 import { getOrgTierQualifyingSpendUsd } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
@@ -157,6 +167,8 @@ import {
 	globalProviderKeyModelStats,
 	globalSourceStats,
 	rootModelIdSql,
+	DISCOUNT_EXCLUDABLE_COST_TYPES,
+	type DiscountExcludableCostType,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -173,8 +185,10 @@ import {
 	MAX_BULK_BLOCK_ORGANIZATIONS,
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
+	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	contentFilterSettingsSchema,
+	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
 	getPlanClass,
@@ -196,6 +210,10 @@ import {
 	renderFooterText,
 	signUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
+import {
+	ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+} from "@llmgateway/shared/enterprise-features";
 
 import type { ServerTypes } from "@/vars.js";
 import type { SystemBanner } from "@llmgateway/shared";
@@ -209,35 +227,6 @@ function escapeHtml(text: string): string {
 		"'": "&#x27;",
 	};
 	return text.replace(/[&<>"']/g, (char) => htmlEscapeMap[char] || char);
-}
-
-/**
- * Builds the organization search filter shared by the listing and the bulk
- * block endpoints. Returns `undefined` for an empty search so callers must
- * decide explicitly what "no filter" means — the listing shows everything, the
- * bulk block endpoints reject the request.
- */
-function buildOrganizationSearchFilter(search: string | undefined) {
-	const trimmed = search?.trim();
-	if (!trimmed) {
-		return undefined;
-	}
-
-	const textPattern = `%${escapeLikePattern(trimmed.toLowerCase())}%`;
-	const idPattern = `%${escapeLikePattern(trimmed)}%`;
-
-	return or(
-		sql`LOWER(${tables.organization.name}) LIKE ${textPattern} ESCAPE '\\'`,
-		sql`LOWER(${tables.organization.billingEmail}) LIKE ${textPattern} ESCAPE '\\'`,
-		sql`${tables.organization.id} LIKE ${idPattern} ESCAPE '\\'`,
-		// Provider abuse reports quote the safety identifier we send upstream:
-		// per API key now, per organization for older reports.
-		sql`${tables.organization.safetyIdentifier} LIKE ${idPattern} ESCAPE '\\'`,
-		// Project and API key IDs match exactly, resolving to their organization.
-		sql`EXISTS (SELECT 1 FROM ${tables.project} p WHERE p.organization_id = ${tables.organization.id} AND p.id = ${trimmed})`,
-		sql`EXISTS (SELECT 1 FROM ${tables.apiKey} ak JOIN ${tables.project} p ON ak.project_id = p.id WHERE p.organization_id = ${tables.organization.id} AND (ak.safety_identifier = ${trimmed} OR ak.id = ${trimmed}))`,
-		sql`EXISTS (SELECT 1 FROM ${tables.userOrganization} uo JOIN ${tables.user} u ON uo.user_id = u.id WHERE uo.organization_id = ${tables.organization.id} AND LOWER(u.email) LIKE ${textPattern} ESCAPE '\\')`,
-	);
 }
 
 /**
@@ -579,6 +568,8 @@ const organizationSchema = z.object({
 	apiKeyLimit: z.number().int().nullable().optional(),
 	// Manual project-limit override; null = use the plan default.
 	projectLimit: z.number().int().nullable().optional(),
+	// Enterprise features granted on the hosted service; null = none.
+	enterpriseFeatures: z.array(z.string()).nullable().optional(),
 	credits: z.string(),
 	totalCreditsAllTime: z.string().optional(),
 	// All-time DevPass + Chat Plan subscription payments, net of refunds.
@@ -765,7 +756,6 @@ const apiKeySchema = z.object({
 	usageLimit: z.string().nullable(),
 	projectId: z.string(),
 	projectName: z.string(),
-	safetyIdentifier: z.string(),
 	createdAt: z.string(),
 	iamRules: z.array(iamRuleAdminSchema),
 });
@@ -859,6 +849,41 @@ const providerKeysListSchema = z.object({
 	counts: keyStatusCountsSchema,
 });
 
+// High-risk review state of a user (see `user.riskStatus`), returned wherever
+// an admin may need to approve the account.
+const accountRiskSchema = z.object({
+	status: z.enum(["none", "flagged", "approved"]),
+	flaggedAt: z.string().nullable(),
+	source: z.enum(["signup", "email_verification"]).nullable(),
+	ipAddress: z.string().nullable(),
+	abuseConfidenceScore: z.number().nullable(),
+	countryCode: z.string().nullable(),
+	reviewedAt: z.string().nullable(),
+});
+
+const accountRiskColumns = {
+	riskStatus: true,
+	riskFlaggedAt: true,
+	riskFlagSource: true,
+	riskFlagIp: true,
+	riskFlagDetails: true,
+	riskReviewedAt: true,
+} as const;
+
+function toAccountRisk(
+	user: Pick<typeof tables.user.$inferSelect, keyof typeof accountRiskColumns>,
+): z.infer<typeof accountRiskSchema> {
+	return {
+		status: user.riskStatus,
+		flaggedAt: user.riskFlaggedAt?.toISOString() ?? null,
+		source: user.riskFlagSource,
+		ipAddress: user.riskFlagIp,
+		abuseConfidenceScore: user.riskFlagDetails?.abuseConfidenceScore ?? null,
+		countryCode: user.riskFlagDetails?.countryCode ?? null,
+		reviewedAt: user.riskReviewedAt?.toISOString() ?? null,
+	};
+}
+
 const memberSchema = z.object({
 	id: z.string(),
 	userId: z.string(),
@@ -879,6 +904,8 @@ const memberSchema = z.object({
 		email: z.string(),
 		name: z.string().nullable(),
 		emailVerified: z.boolean(),
+		status: z.enum(["active", "deactivated"]),
+		risk: accountRiskSchema,
 	}),
 });
 
@@ -1157,6 +1184,83 @@ const creditRevenueFilter = and(
 	notRefundFilter,
 );
 
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_DAILY_SERIES_DAYS = 5 * 366;
+const MAX_DAILY_SERIES_MS = MAX_DAILY_SERIES_DAYS * ONE_DAY_MS;
+
+const booleanQueryParam = z
+	.enum(["true", "false"])
+	.transform((v) => v === "true");
+const isoDateQuerySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+type TimeseriesRange = z.infer<typeof timeseriesRangeSchema>;
+
+const TIMESERIES_RANGE_DAYS: Record<TimeseriesRange, number | null> = {
+	"7d": 7,
+	"30d": 30,
+	"90d": 90,
+	"365d": 365,
+	all: null,
+};
+
+function parseAdminDayRange(
+	from: string | undefined,
+	to: string | undefined,
+): { startDate: Date; endDate: Date } | null {
+	if (!from || !to) {
+		return null;
+	}
+	const startDate = new Date(from + "T00:00:00");
+	startDate.setUTCHours(0, 0, 0, 0);
+	const endDate = new Date(to + "T23:59:59");
+	endDate.setUTCHours(23, 59, 59, 999);
+	return { startDate, endDate };
+}
+
+function timeseriesRangeStart(range: TimeseriesRange, now: Date): Date | null {
+	const days = TIMESERIES_RANGE_DAYS[range];
+	if (days === null) {
+		return null;
+	}
+	const rangeMs = days * ONE_DAY_MS;
+	const startDate = new Date(now.getTime() - rangeMs);
+	startDate.setUTCHours(0, 0, 0, 0);
+	return startDate;
+}
+
+function dateRangeFilter(
+	column: AnyColumn,
+	startDate: Date | null,
+	endDate: Date | null,
+) {
+	return and(
+		startDate ? gte(column, startDate) : undefined,
+		endDate ? lte(column, endDate) : undefined,
+	);
+}
+
+function parseIsoDayRange(from: string, to: string) {
+	const startDate = new Date(from + "T00:00:00.000Z");
+	const endDate = new Date(to + "T23:59:59.999Z");
+	if (
+		Number.isNaN(startDate.getTime()) ||
+		Number.isNaN(endDate.getTime()) ||
+		startDate.toISOString().slice(0, 10) !== from ||
+		endDate.toISOString().slice(0, 10) !== to
+	) {
+		throw new HTTPException(400, { message: "Invalid date range" });
+	}
+	return { startDate, endDate };
+}
+
+function assertDailySeriesSpan(startDate: Date, endDate: Date): void {
+	if (endDate.getTime() - startDate.getTime() > MAX_DAILY_SERIES_MS) {
+		throw new HTTPException(400, {
+			message: `Date range must not exceed ${MAX_DAILY_SERIES_DAYS} days`,
+		});
+	}
+}
+
 function sumTransactionWhere(column: AnyColumn, filter: SQL | undefined) {
 	return sql<number>`COALESCE(SUM(${column}) FILTER (WHERE ${filter}), 0)`;
 }
@@ -1165,66 +1269,32 @@ admin.openapi(getMetrics, async (c) => {
 	const query = c.req.valid("query");
 	const { from, to } = query;
 
-	let startDate: Date | null = null;
-	let endDate: Date | null = null;
-	if (from && to) {
-		startDate = new Date(from + "T00:00:00");
-		startDate.setUTCHours(0, 0, 0, 0);
-		endDate = new Date(to + "T23:59:59");
-		endDate.setUTCHours(23, 59, 59, 999);
-	} else {
-		const range = query.range ?? "all";
-		const rangeDays: Record<string, number | null> = {
-			"7d": 7,
-			"30d": 30,
-			"90d": 90,
-			"365d": 365,
-			all: null,
-		};
-		const days = range in rangeDays ? rangeDays[range] : null;
-		if (days !== null) {
-			// eslint-disable-next-line no-mixed-operators
-			startDate = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-			startDate.setUTCHours(0, 0, 0, 0);
-		}
-	}
+	const explicitRange = parseAdminDayRange(from, to);
+	const startDate =
+		explicitRange?.startDate ??
+		timeseriesRangeStart(query.range ?? "all", new Date());
+	const endDate = explicitRange?.endDate ?? null;
 
-	const userDateFilter =
-		startDate && endDate
-			? and(
-					gte(tables.user.createdAt, startDate),
-					lte(tables.user.createdAt, endDate),
-				)
-			: startDate
-				? gte(tables.user.createdAt, startDate)
-				: undefined;
-	const transactionDateFilter =
-		startDate && endDate
-			? and(
-					gte(tables.transaction.createdAt, startDate),
-					lte(tables.transaction.createdAt, endDate),
-				)
-			: startDate
-				? gte(tables.transaction.createdAt, startDate)
-				: undefined;
-	const orgDateFilter =
-		startDate && endDate
-			? and(
-					gte(tables.organization.createdAt, startDate),
-					lte(tables.organization.createdAt, endDate),
-				)
-			: startDate
-				? gte(tables.organization.createdAt, startDate)
-				: undefined;
-	const projectStatsDateFilter =
-		startDate && endDate
-			? and(
-					gte(projectHourlyStats.hourTimestamp, startDate),
-					lte(projectHourlyStats.hourTimestamp, endDate),
-				)
-			: startDate
-				? gte(projectHourlyStats.hourTimestamp, startDate)
-				: undefined;
+	const userDateFilter = dateRangeFilter(
+		tables.user.createdAt,
+		startDate,
+		endDate,
+	);
+	const transactionDateFilter = dateRangeFilter(
+		tables.transaction.createdAt,
+		startDate,
+		endDate,
+	);
+	const orgDateFilter = dateRangeFilter(
+		tables.organization.createdAt,
+		startDate,
+		endDate,
+	);
+	const projectStatsDateFilter = dateRangeFilter(
+		projectHourlyStats.hourTimestamp,
+		startDate,
+		endDate,
+	);
 
 	// Combine counts and transaction totals; run independent aggregates together.
 	const usersQuery = db
@@ -1432,14 +1502,7 @@ admin.openapi(getMetrics, async (c) => {
 		})
 		.from(tables.providerListingPayment)
 		.where(
-			and(
-				startDate
-					? gte(tables.providerListingPayment.paidAt, startDate)
-					: undefined,
-				endDate
-					? lte(tables.providerListingPayment.paidAt, endDate)
-					: undefined,
-			),
+			dateRangeFilter(tables.providerListingPayment.paidAt, startDate, endDate),
 		);
 	const airsideMarginRowsQuery = db
 		.select({
@@ -1630,38 +1693,27 @@ admin.openapi(getTimeseries, async (c) => {
 	const { from, to } = query;
 
 	const now = new Date();
+	const explicitRange = parseAdminDayRange(from, to);
 	let startDate: Date;
-	const endDate = new Date(now);
-	endDate.setUTCHours(23, 59, 59, 999);
+	let endDate: Date;
 
-	if (from && to) {
-		startDate = new Date(from + "T00:00:00");
-		startDate.setUTCHours(0, 0, 0, 0);
-		endDate.setTime(new Date(to + "T23:59:59").getTime());
-		endDate.setUTCHours(23, 59, 59, 999);
+	if (explicitRange) {
+		({ startDate, endDate } = explicitRange);
 	} else {
-		const range = query.range ?? "all";
-		const rangeDays: Record<string, number | null> = {
-			"7d": 7,
-			"30d": 30,
-			"90d": 90,
-			"365d": 365,
-			all: null,
-		};
-		const days = range in rangeDays ? rangeDays[range] : 30;
-
-		if (days === null) {
+		endDate = new Date(now);
+		endDate.setUTCHours(23, 59, 59, 999);
+		const rangeStart = timeseriesRangeStart(query.range ?? "all", now);
+		if (rangeStart) {
+			startDate = rangeStart;
+		} else {
 			const [oldest] = await db
 				.select({
 					minDate: sql<string>`MIN(${tables.user.createdAt})`.as("minDate"),
 				})
 				.from(tables.user);
-			startDate = oldest?.minDate ? new Date(oldest.minDate) : now;
-		} else {
-			// eslint-disable-next-line no-mixed-operators
-			startDate = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+			startDate = oldest?.minDate ? new Date(oldest.minDate) : new Date(now);
+			startDate.setUTCHours(0, 0, 0, 0);
 		}
-		startDate.setUTCHours(0, 0, 0, 0);
 	}
 
 	// One bucket holds all pre-range history for the cumulative opening balance.
@@ -2756,17 +2808,6 @@ admin.openapi(getGlobalStatsProviderKeys, async (c) => {
 	});
 });
 
-// `used_model` in global_model_stats is stored as `<provider>/<canonical-model>[:<region>]`
-// (e.g. `google-ai-studio/gemini-embedding-2`, `alibaba/deepseek-v4-flash:singapore`).
-// The canonical id is the segment between the first `/` and the optional `:`.
-function extractCanonicalModelId(usedModel: string): string {
-	const slashIdx = usedModel.indexOf("/");
-	const withoutProvider =
-		slashIdx === -1 ? usedModel : usedModel.slice(slashIdx + 1);
-	const colonIdx = withoutProvider.indexOf(":");
-	return colonIdx === -1 ? withoutProvider : withoutProvider.slice(0, colonIdx);
-}
-
 const GLOBAL_STATS_MODE_LABELS: Record<string, string> = {
 	credits: "Credits",
 	"api-keys": "BYOK",
@@ -3236,14 +3277,6 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 		});
 	}
 
-	// Get projects for this organization
-	const projects = await db
-		.select({ id: tables.project.id })
-		.from(tables.project)
-		.where(eq(tables.project.organizationId, orgId));
-
-	const projectIds = projects.map((p) => p.id);
-
 	const now = new Date();
 	const windowHours: Record<string, number> = {
 		"1h": 1,
@@ -3259,30 +3292,18 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 	// eslint-disable-next-line no-mixed-operators
 	const startDate = new Date(now.getTime() - hours * 60 * 60 * 1000);
 
-	let totalRequests = 0;
-	let totalTokens = 0;
-	let totalCost = 0;
-	let creditsRequestCount = 0;
-	let apiKeysRequestCount = 0;
-	let creditsCost = 0;
-	let apiKeysCost = 0;
-	let inputTokens = 0;
-	let inputCost = 0;
-	let outputTokens = 0;
-	let outputCost = 0;
-	let cachedTokens = 0;
-	let cachedCost = 0;
-	let cacheWriteTokens = 0;
-	let cacheWriteCost = 0;
-	let dataStorageCost = 0;
-	let discountSavings = 0;
-	let mostUsedModel: string | null = null;
-	let mostUsedProvider: string | null = null;
-	let mostUsedModelCost = 0;
+	const loadProjectUsage = async () => {
+		const projects = await db
+			.select({ id: tables.project.id })
+			.from(tables.project)
+			.where(eq(tables.project.organizationId, orgId));
+		const projectIds = projects.map((p) => p.id);
+		if (projectIds.length === 0) {
+			return null;
+		}
 
-	if (projectIds.length > 0) {
 		// Query aggregated project stats for totals
-		const [totals] = await db
+		const totalsQuery = db
 			.select({
 				totalRequests:
 					sql<number>`COALESCE(SUM(${projectHourlyStats.requestCount}), 0)`.as(
@@ -3347,28 +3368,8 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 				),
 			);
 
-		if (totals) {
-			totalRequests = Number(totals.totalRequests) || 0;
-			totalTokens = Number(totals.totalTokens) || 0;
-			totalCost = Number(totals.totalCost) || 0;
-			creditsRequestCount = Number(totals.creditsRequestCount) || 0;
-			apiKeysRequestCount = Number(totals.apiKeysRequestCount) || 0;
-			creditsCost = Number(totals.creditsCost) || 0;
-			apiKeysCost = Number(totals.apiKeysCost) || 0;
-			inputTokens = Number(totals.inputTokens) || 0;
-			inputCost = Number(totals.inputCost) || 0;
-			outputTokens = Number(totals.outputTokens) || 0;
-			outputCost = Number(totals.outputCost) || 0;
-			cachedTokens = Number(totals.cachedTokens) || 0;
-			cachedCost = Number(totals.cachedInputCost) || 0;
-			cacheWriteTokens = Number(totals.cacheWriteTokens) || 0;
-			cacheWriteCost = Number(totals.cacheWriteInputCost) || 0;
-			dataStorageCost = Number(totals.dataStorageCost) || 0;
-			discountSavings = Number(totals.discountSavings) || 0;
-		}
-
 		// Query model stats for most used model (by cost)
-		const modelRows = await db
+		const modelRowsQuery = db
 			.select({
 				usedModel: projectHourlyModelStats.usedModel,
 				usedProvider: projectHourlyModelStats.usedProvider,
@@ -3390,6 +3391,122 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 				projectHourlyModelStats.usedProvider,
 			);
 
+		const [[totals], modelRows] = await Promise.all([
+			totalsQuery,
+			modelRowsQuery,
+		]);
+		return { totals, modelRows };
+	};
+
+	const topUpTypes = ["credit_topup", "credit_manual_payment"] as const;
+	const allTimeTopUpsQuery = db
+		.select({
+			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
+		})
+		.from(tables.transaction)
+		.where(
+			and(
+				eq(tables.transaction.organizationId, orgId),
+				eq(tables.transaction.status, "completed"),
+				inArray(tables.transaction.type, topUpTypes),
+				sql`CAST(${tables.transaction.amount} AS NUMERIC) > 0`,
+			),
+		);
+
+	// Refunds net out only against the top-ups counted above.
+	const refundedTopUp = aliasedTable(tables.transaction, "refunded_topup");
+	const topUpRefundsQuery = db
+		.select({
+			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
+		})
+		.from(tables.transaction)
+		.innerJoin(
+			refundedTopUp,
+			eq(tables.transaction.relatedTransactionId, refundedTopUp.id),
+		)
+		.where(
+			and(
+				eq(tables.transaction.organizationId, orgId),
+				eq(tables.transaction.type, "credit_refund"),
+				eq(tables.transaction.status, "completed"),
+				eq(refundedTopUp.organizationId, orgId),
+				eq(refundedTopUp.status, "completed"),
+				inArray(refundedTopUp.type, topUpTypes),
+				sql`CAST(${refundedTopUp.amount} AS NUMERIC) > 0`,
+			),
+		);
+	const giftedQuery = db
+		.select({
+			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.creditAmount} AS NUMERIC)), 0)`,
+		})
+		.from(tables.transaction)
+		.where(
+			and(
+				eq(tables.transaction.organizationId, orgId),
+				eq(tables.transaction.status, "completed"),
+				eq(tables.transaction.type, "credit_gift"),
+			),
+		);
+
+	const [
+		usage,
+		qualifyingSpendUsd,
+		contentFilterSettings,
+		[allTimeTopUpsRow],
+		[topUpRefundsRow],
+		[giftedRow],
+	] = await Promise.all([
+		loadProjectUsage(),
+		getOrgTierQualifyingSpendUsd(orgId),
+		getContentFilterSettings(),
+		allTimeTopUpsQuery,
+		topUpRefundsQuery,
+		giftedQuery,
+	]);
+
+	let totalRequests = 0;
+	let totalTokens = 0;
+	let totalCost = 0;
+	let creditsRequestCount = 0;
+	let apiKeysRequestCount = 0;
+	let creditsCost = 0;
+	let apiKeysCost = 0;
+	let inputTokens = 0;
+	let inputCost = 0;
+	let outputTokens = 0;
+	let outputCost = 0;
+	let cachedTokens = 0;
+	let cachedCost = 0;
+	let cacheWriteTokens = 0;
+	let cacheWriteCost = 0;
+	let dataStorageCost = 0;
+	let discountSavings = 0;
+	let mostUsedModel: string | null = null;
+	let mostUsedProvider: string | null = null;
+	let mostUsedModelCost = 0;
+
+	if (usage) {
+		const { totals, modelRows } = usage;
+		if (totals) {
+			totalRequests = Number(totals.totalRequests) || 0;
+			totalTokens = Number(totals.totalTokens) || 0;
+			totalCost = Number(totals.totalCost) || 0;
+			creditsRequestCount = Number(totals.creditsRequestCount) || 0;
+			apiKeysRequestCount = Number(totals.apiKeysRequestCount) || 0;
+			creditsCost = Number(totals.creditsCost) || 0;
+			apiKeysCost = Number(totals.apiKeysCost) || 0;
+			inputTokens = Number(totals.inputTokens) || 0;
+			inputCost = Number(totals.inputCost) || 0;
+			outputTokens = Number(totals.outputTokens) || 0;
+			outputCost = Number(totals.outputCost) || 0;
+			cachedTokens = Number(totals.cachedTokens) || 0;
+			cachedCost = Number(totals.cachedInputCost) || 0;
+			cacheWriteTokens = Number(totals.cacheWriteTokens) || 0;
+			cacheWriteCost = Number(totals.cacheWriteInputCost) || 0;
+			dataStorageCost = Number(totals.dataStorageCost) || 0;
+			discountSavings = Number(totals.discountSavings) || 0;
+		}
+
 		for (const row of modelRows) {
 			const rowCost = Number(row.totalCost) || 0;
 			if (rowCost > mostUsedModelCost) {
@@ -3400,7 +3517,6 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 		}
 	}
 
-	const qualifyingSpendUsd = await getOrgTierQualifyingSpendUsd(orgId);
 	const trustTierResolved = getOrgSpendTier(org, qualifyingSpendUsd);
 	const orgPlanClass = getPlanClass(org);
 	const trustTier = {
@@ -3427,7 +3543,6 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 		org,
 		qualifyingSpendUsd,
 	);
-	const contentFilterSettings = await getContentFilterSettings();
 	const contentFilterTier = {
 		exempt:
 			org.plan === "enterprise" && !contentFilterSettings.enforceEnterprise,
@@ -3437,55 +3552,6 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 		logOnly: org.contentFilterLogOnly,
 	};
 
-	const topUpTypes = ["credit_topup", "credit_manual_payment"] as const;
-	const [allTimeTopUpsRow] = await db
-		.select({
-			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
-		})
-		.from(tables.transaction)
-		.where(
-			and(
-				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.status, "completed"),
-				inArray(tables.transaction.type, topUpTypes),
-				sql`CAST(${tables.transaction.amount} AS NUMERIC) > 0`,
-			),
-		);
-
-	// Refunds net out only against the top-ups counted above.
-	const refundedTopUp = aliasedTable(tables.transaction, "refunded_topup");
-	const [topUpRefundsRow] = await db
-		.select({
-			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
-		})
-		.from(tables.transaction)
-		.innerJoin(
-			refundedTopUp,
-			eq(tables.transaction.relatedTransactionId, refundedTopUp.id),
-		)
-		.where(
-			and(
-				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
-				eq(tables.transaction.status, "completed"),
-				eq(refundedTopUp.organizationId, orgId),
-				eq(refundedTopUp.status, "completed"),
-				inArray(refundedTopUp.type, topUpTypes),
-				sql`CAST(${refundedTopUp.amount} AS NUMERIC) > 0`,
-			),
-		);
-	const [giftedRow] = await db
-		.select({
-			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.creditAmount} AS NUMERIC)), 0)`,
-		})
-		.from(tables.transaction)
-		.where(
-			and(
-				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.status, "completed"),
-				eq(tables.transaction.type, "credit_gift"),
-			),
-		);
 	const allTimeTopUpsGross = new Decimal(allTimeTopUpsRow?.total ?? 0);
 	const allTimeTopUpsNet = allTimeTopUpsGross.minus(
 		new Decimal(topUpRefundsRow?.total ?? 0),
@@ -3507,6 +3573,7 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -3619,6 +3686,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -3751,7 +3819,6 @@ admin.openapi(getOrganizationApiKeys, async (c) => {
 			usageLimit: tables.apiKey.usageLimit,
 			projectId: tables.apiKey.projectId,
 			projectName: tables.project.name,
-			safetyIdentifier: tables.apiKey.safetyIdentifier,
 			createdAt: tables.apiKey.createdAt,
 		})
 		.from(tables.apiKey)
@@ -3902,7 +3969,14 @@ admin.openapi(getOrganizationMembers, async (c) => {
 			where: { organizationId: { eq: orgId } },
 			with: {
 				user: {
-					columns: { id: true, email: true, name: true, emailVerified: true },
+					columns: {
+						id: true,
+						email: true,
+						name: true,
+						emailVerified: true,
+						status: true,
+						...accountRiskColumns,
+					},
 				},
 				team: { columns: { id: true, name: true, isDefault: true } },
 				iamRules: true,
@@ -3953,6 +4027,8 @@ admin.openapi(getOrganizationMembers, async (c) => {
 				email: m.user!.email,
 				name: m.user!.name,
 				emailVerified: m.user!.emailVerified,
+				status: m.user!.status,
+				risk: toAccountRisk(m.user!),
 			},
 		})),
 		total: members.length,
@@ -4105,7 +4181,7 @@ admin.openapi(getProjectMetrics, async (c) => {
 	let mostUsedProvider: string | null = null;
 	let mostUsedModelCost = 0;
 
-	const [totals] = await db
+	const totalsQuery = db
 		.select({
 			totalRequests:
 				sql<number>`COALESCE(SUM(${projectHourlyStats.requestCount}), 0)`.as(
@@ -4170,28 +4246,8 @@ admin.openapi(getProjectMetrics, async (c) => {
 			),
 		);
 
-	if (totals) {
-		totalRequests = Number(totals.totalRequests) || 0;
-		totalTokens = Number(totals.totalTokens) || 0;
-		totalCost = Number(totals.totalCost) || 0;
-		creditsRequestCount = Number(totals.creditsRequestCount) || 0;
-		apiKeysRequestCount = Number(totals.apiKeysRequestCount) || 0;
-		creditsCost = Number(totals.creditsCost) || 0;
-		apiKeysCost = Number(totals.apiKeysCost) || 0;
-		inputTokens = Number(totals.inputTokens) || 0;
-		inputCost = Number(totals.inputCost) || 0;
-		outputTokens = Number(totals.outputTokens) || 0;
-		outputCost = Number(totals.outputCost) || 0;
-		cachedTokens = Number(totals.cachedTokens) || 0;
-		cachedCost = Number(totals.cachedInputCost) || 0;
-		cacheWriteTokens = Number(totals.cacheWriteTokens) || 0;
-		cacheWriteCost = Number(totals.cacheWriteInputCost) || 0;
-		dataStorageCost = Number(totals.dataStorageCost) || 0;
-		discountSavings = Number(totals.discountSavings) || 0;
-	}
-
 	// Query model stats for most used model (by cost)
-	const modelRows = await db
+	const modelRowsQuery = db
 		.select({
 			usedModel: projectHourlyModelStats.usedModel,
 			usedProvider: projectHourlyModelStats.usedProvider,
@@ -4212,6 +4268,31 @@ admin.openapi(getProjectMetrics, async (c) => {
 			projectHourlyModelStats.usedModel,
 			projectHourlyModelStats.usedProvider,
 		);
+
+	const [[totals], modelRows] = await Promise.all([
+		totalsQuery,
+		modelRowsQuery,
+	]);
+
+	if (totals) {
+		totalRequests = Number(totals.totalRequests) || 0;
+		totalTokens = Number(totals.totalTokens) || 0;
+		totalCost = Number(totals.totalCost) || 0;
+		creditsRequestCount = Number(totals.creditsRequestCount) || 0;
+		apiKeysRequestCount = Number(totals.apiKeysRequestCount) || 0;
+		creditsCost = Number(totals.creditsCost) || 0;
+		apiKeysCost = Number(totals.apiKeysCost) || 0;
+		inputTokens = Number(totals.inputTokens) || 0;
+		inputCost = Number(totals.inputCost) || 0;
+		outputTokens = Number(totals.outputTokens) || 0;
+		outputCost = Number(totals.outputCost) || 0;
+		cachedTokens = Number(totals.cachedTokens) || 0;
+		cachedCost = Number(totals.cachedInputCost) || 0;
+		cacheWriteTokens = Number(totals.cacheWriteTokens) || 0;
+		cacheWriteCost = Number(totals.cacheWriteInputCost) || 0;
+		dataStorageCost = Number(totals.dataStorageCost) || 0;
+		discountSavings = Number(totals.discountSavings) || 0;
+	}
 
 	for (const row of modelRows) {
 		const rowCost = Number(row.totalCost) || 0;
@@ -4290,6 +4371,8 @@ const logEntrySchema = z.object({
 	cacheWriteInputCost: z.number().nullable(),
 	requestCost: z.number().nullable(),
 	webSearchCost: z.number().nullable(),
+	webSearchEngine: z.string().nullable(),
+	webSearchType: z.enum(["native", "gateway"]).nullable(),
 	contentFilterCost: z.number().nullable(),
 	imageInputCost: z.number().nullable(),
 	imageOutputCost: z.number().nullable(),
@@ -4494,6 +4577,8 @@ async function fetchAdminLogs(scope: SQLWrapper, query: AdminLogQuery) {
 			cacheWriteInputCost: tables.log.cacheWriteInputCost,
 			requestCost: tables.log.requestCost,
 			webSearchCost: tables.log.webSearchCost,
+			webSearchEngine: tables.log.webSearchEngine,
+			webSearchType: tables.log.webSearchType,
 			contentFilterCost: tables.log.contentFilterCost,
 			imageInputCost: tables.log.imageInputCost,
 			imageOutputCost: tables.log.imageOutputCost,
@@ -4557,6 +4642,7 @@ async function fetchAdminLogs(scope: SQLWrapper, query: AdminLogQuery) {
 	return {
 		logs: paginatedLogs.map((l) => ({
 			...l,
+			messages: scrubMessagesBase64(l.messages),
 			content:
 				l.content && l.content.includes(";base64,")
 					? "[image_generated]"
@@ -4703,6 +4789,7 @@ const discountSchema = z.object({
 	provider: z.string().nullable(),
 	model: z.string().nullable(),
 	discountPercent: z.string(),
+	excludedCostTypes: z.array(z.enum(DISCOUNT_EXCLUDABLE_COST_TYPES)),
 	reason: z.string().nullable(),
 	expiresAt: z.string().nullable(),
 	createdAt: z.string(),
@@ -4721,6 +4808,11 @@ const createDiscountBodySchema = z.object({
 		.number()
 		.min(0, "Discount must be at least 0%")
 		.max(100, "Discount cannot exceed 100%"),
+	// Cost types billed at full price. Omitted: none on create, unchanged on update.
+	excludedCostTypes: z
+		.array(z.enum(DISCOUNT_EXCLUDABLE_COST_TYPES))
+		.transform((types) => [...new Set(types)])
+		.optional(),
 	reason: z.string().nullable().optional(),
 	expiresAt: z.string().nullable().optional(),
 });
@@ -5136,6 +5228,7 @@ function formatDiscount(d: {
 	provider: string | null;
 	model: string | null;
 	discountPercent: string | null;
+	excludedCostTypes: DiscountExcludableCostType[];
 	reason: string | null;
 	expiresAt: Date | null;
 	createdAt: Date;
@@ -5147,6 +5240,7 @@ function formatDiscount(d: {
 		provider: d.provider,
 		model: d.model,
 		discountPercent: String(d.discountPercent),
+		excludedCostTypes: d.excludedCostTypes,
 		reason: d.reason,
 		expiresAt: d.expiresAt?.toISOString() ?? null,
 		createdAt: d.createdAt.toISOString(),
@@ -5443,13 +5537,14 @@ admin.openapi(createGlobalDiscount, async (c) => {
 		});
 	}
 
-	const [created] = await db
+	const [created] = await cdb
 		.insert(tables.discount)
 		.values({
 			organizationId: null,
 			provider,
 			model,
 			discountPercent: discountDecimal,
+			excludedCostTypes: body.excludedCostTypes ?? [],
 			reason: body.reason ?? null,
 			expiresAt: body.expiresAt ? new Date(body.expiresAt) : null,
 		})
@@ -5461,7 +5556,7 @@ admin.openapi(createGlobalDiscount, async (c) => {
 admin.openapi(deleteGlobalDiscount, async (c) => {
 	const { discountId } = c.req.valid("param");
 
-	const [deleted] = await db
+	const [deleted] = await cdb
 		.delete(tables.discount)
 		.where(
 			and(
@@ -5551,6 +5646,9 @@ async function updateDiscount(
 				provider,
 				model,
 				discountPercent: new Decimal(body.discountPercent).div(100).toFixed(4),
+				...(body.excludedCostTypes !== undefined && {
+					excludedCostTypes: body.excludedCostTypes,
+				}),
 				reason: body.reason ?? null,
 				expiresAt: body.expiresAt ? new Date(body.expiresAt) : null,
 			})
@@ -5735,6 +5833,7 @@ admin.openapi(getAllOrganizationDiscounts, async (c) => {
 			provider: tables.discount.provider,
 			model: tables.discount.model,
 			discountPercent: tables.discount.discountPercent,
+			excludedCostTypes: tables.discount.excludedCostTypes,
 			reason: tables.discount.reason,
 			expiresAt: tables.discount.expiresAt,
 			createdAt: tables.discount.createdAt,
@@ -5831,13 +5930,14 @@ admin.openapi(createOrganizationDiscount, async (c) => {
 		});
 	}
 
-	const [created] = await db
+	const [created] = await cdb
 		.insert(tables.discount)
 		.values({
 			organizationId: orgId,
 			provider,
 			model,
 			discountPercent: discountDecimal,
+			excludedCostTypes: body.excludedCostTypes ?? [],
 			reason: body.reason ?? null,
 			expiresAt: body.expiresAt ? new Date(body.expiresAt) : null,
 		})
@@ -5853,6 +5953,7 @@ admin.openapi(createOrganizationDiscount, async (c) => {
 			provider,
 			model,
 			discountPercent: body.discountPercent,
+			excludedCostTypes: created.excludedCostTypes,
 			reason: created.reason,
 			expiresAt: created.expiresAt?.toISOString() ?? null,
 			source: "admin",
@@ -5866,7 +5967,7 @@ admin.openapi(deleteOrganizationDiscount, async (c) => {
 	const user = c.get("user");
 	const { orgId, discountId } = c.req.valid("param");
 
-	const [deleted] = await db
+	const [deleted] = await cdb
 		.delete(tables.discount)
 		.where(
 			and(
@@ -5892,6 +5993,7 @@ admin.openapi(deleteOrganizationDiscount, async (c) => {
 			discountPercent: new Decimal(deleted.discountPercent ?? 0)
 				.times(100)
 				.toNumber(),
+			excludedCostTypes: deleted.excludedCostTypes,
 			source: "admin",
 		},
 	});
@@ -6454,6 +6556,79 @@ admin.openapi(updateCreditPurchaseBlock, async (c) => {
 	});
 });
 
+// --- Daily model verification scope ---
+
+const dailyVerificationScopeSchema = z
+	.object({
+		// Off: daily verification covers Airside listings only.
+		includeCatalogue: z.boolean(),
+	})
+	.openapi({});
+
+async function getDailyVerificationIncludesCatalogue(): Promise<boolean> {
+	const setting = await db.query.systemSetting.findFirst({
+		where: { id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID },
+	});
+	return setting?.enabled ?? false;
+}
+
+const getDailyVerificationScope = createRoute({
+	method: "get",
+	path: "/settings/daily-verification-scope",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+			description: "Which mappings the daily model verification covers.",
+		},
+	},
+});
+
+const updateDailyVerificationScope = createRoute({
+	method: "put",
+	path: "/settings/daily-verification-scope",
+	request: {
+		body: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+			description: "Updated daily model verification scope.",
+		},
+	},
+});
+
+admin.openapi(getDailyVerificationScope, async (c) => {
+	return c.json({
+		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
+	});
+});
+
+admin.openapi(updateDailyVerificationScope, async (c) => {
+	const { includeCatalogue } = c.req.valid("json");
+	await db
+		.insert(tables.systemSetting)
+		.values({
+			id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
+			enabled: includeCatalogue,
+		})
+		.onConflictDoUpdate({
+			target: tables.systemSetting.id,
+			set: { enabled: includeCatalogue, updatedAt: new Date() },
+		});
+	return c.json({
+		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
+	});
+});
+
 // --- Tiered gateway content filter ---
 
 const contentFilterSettingsResponseSchema = z
@@ -6461,16 +6636,27 @@ const contentFilterSettingsResponseSchema = z
 		enabled: z.boolean(),
 		sampleRatePercent: z.number(),
 		enforce: z.boolean(),
+		enforceSampleRatePercent: z.number(),
 		enforceEnterprise: z.boolean(),
 		classifier: z.enum(CONTENT_FILTER_CLASSIFIERS),
+		shadowClassifiers: z.array(z.enum(CONTENT_FILTER_CLASSIFIERS)),
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
+		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		moderateImages: z.boolean(),
+		moderateEmbeddings: z.boolean(),
+		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+		csamScoreThreshold: z.number(),
+		preserveFlaggedPayloads: z.boolean(),
+		preserveFlaggedPayloadsEnterprise: z.boolean(),
+		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		providers: z.array(
 			z.object({
 				id: z.string(),
 				name: z.string(),
 				color: z.string().nullable(),
 				enabled: z.boolean(),
+				enforced: z.boolean(),
+				devPassEnforced: z.boolean(),
 			}),
 		),
 	})
@@ -6498,7 +6684,15 @@ const updateContentFilterSettingsRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: contentFilterSettingsSchema,
+					// Optional so a save from an older admin build keeps the stored value.
+					schema: contentFilterSettingsSchema.extend({
+						devPassEnforceProviderIds: z.array(z.string()).optional(),
+						moderateEmbeddings: z.boolean().optional(),
+						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
+						preserveFlaggedGroups: z
+							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+							.optional(),
+					}),
 				},
 			},
 		},
@@ -6519,24 +6713,56 @@ admin.openapi(getContentFilterSettingsRoute, async (c) => {
 		enabled: settings.enabled,
 		sampleRatePercent: settings.sampleRatePercent,
 		enforce: settings.enforce,
+		enforceSampleRatePercent: settings.enforceSampleRatePercent,
 		enforceEnterprise: settings.enforceEnterprise,
 		classifier: settings.classifier,
+		shadowClassifiers: settings.shadowClassifiers,
 		internalScope: settings.internalScope,
+		openaiScope: settings.openaiScope,
 		moderateImages: settings.moderateImages,
+		moderateEmbeddings: settings.moderateEmbeddings,
+		blockGroups: settings.blockGroups,
+		csamScoreThreshold: settings.csamScoreThreshold,
+		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
+		preserveFlaggedPayloadsEnterprise:
+			settings.preserveFlaggedPayloadsEnterprise,
+		preserveFlaggedGroups: settings.preserveFlaggedGroups,
 		providers: listContentFilterProviders(settings),
 	});
 });
 
 admin.openapi(updateContentFilterSettingsRoute, async (c) => {
-	const settings = await setContentFilterSettings(c.req.valid("json"));
+	const input = c.req.valid("json");
+	const stored = await getContentFilterSettings();
+	const settings = await setContentFilterSettings({
+		...input,
+		devPassEnforceProviderIds:
+			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
+		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
+		preserveFlaggedPayloadsEnterprise:
+			input.preserveFlaggedPayloadsEnterprise ??
+			stored.preserveFlaggedPayloadsEnterprise,
+		preserveFlaggedGroups:
+			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
+	});
 	return c.json({
 		enabled: settings.enabled,
 		sampleRatePercent: settings.sampleRatePercent,
 		enforce: settings.enforce,
+		enforceSampleRatePercent: settings.enforceSampleRatePercent,
 		enforceEnterprise: settings.enforceEnterprise,
 		classifier: settings.classifier,
+		shadowClassifiers: settings.shadowClassifiers,
 		internalScope: settings.internalScope,
+		openaiScope: settings.openaiScope,
 		moderateImages: settings.moderateImages,
+		moderateEmbeddings: settings.moderateEmbeddings,
+		blockGroups: settings.blockGroups,
+		csamScoreThreshold: settings.csamScoreThreshold,
+		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
+		preserveFlaggedPayloadsEnterprise:
+			settings.preserveFlaggedPayloadsEnterprise,
+		preserveFlaggedGroups: settings.preserveFlaggedGroups,
 		providers: listContentFilterProviders(settings),
 	});
 });
@@ -7904,6 +8130,7 @@ const modelsListSchema = z.object({
 	total: z.number(),
 	limit: z.number(),
 	offset: z.number(),
+	totalRequests: z.number(),
 	totalTokens: z.number(),
 	totalCost: z.number(),
 	...tokenBreakdownShape,
@@ -8091,6 +8318,10 @@ admin.openapi(getModelStats, async (c) => {
 
 		const totalsQuery = db
 			.select({
+				totalRequests:
+					sql<number>`COALESCE(SUM(COALESCE(${modelAggSub.logsCount}, 0)), 0)`.as(
+						"totalRequests",
+					),
 				totalTokens:
 					sql<number>`COALESCE(SUM(COALESCE(${modelAggSub.totalTokens}, 0)), 0)`.as(
 						"totalTokens",
@@ -8204,6 +8435,7 @@ admin.openapi(getModelStats, async (c) => {
 			total,
 			limit,
 			offset,
+			totalRequests: Number(totalsResult?.totalRequests ?? 0),
 			totalTokens: totalTokensAgg,
 			totalCost: totalCostAgg,
 			...toTokenBreakdown(totalsResult),
@@ -8234,10 +8466,21 @@ admin.openapi(getModelStats, async (c) => {
 		}),
 	);
 
-	const [countResult] = await db
-		.select({ count: sql<number>`COUNT(*)`.as("count") })
-		.from(tables.model)
-		.where(rowsWhereClause);
+	const [[countResult], [totalsResult]] = await Promise.all([
+		db
+			.select({ count: sql<number>`COUNT(*)`.as("count") })
+			.from(tables.model)
+			.where(rowsWhereClause),
+		db
+			.select({
+				totalRequests:
+					sql<number>`COALESCE(SUM(${tables.model.logsCount}), 0)`.as(
+						"totalRequests",
+					),
+			})
+			.from(tables.model)
+			.where(whereClause),
+	]);
 
 	const total = Number(countResult?.count ?? 0);
 
@@ -8319,6 +8562,7 @@ admin.openapi(getModelStats, async (c) => {
 		total,
 		limit,
 		offset,
+		totalRequests: Number(totalsResult?.totalRequests ?? 0),
 		totalTokens: 0,
 		totalCost: 0,
 		...EMPTY_TOKEN_BREAKDOWN,
@@ -9062,7 +9306,7 @@ admin.openapi(manualCreditsRoute, async (c) => {
 		? `Manual payment (${paymentMethod}) credited by Administrator: ${comment}`
 		: `Manual payment (${paymentMethod}) credited by Administrator`;
 
-	const { transactionId, updatedCredits } = await db.transaction(async (tx) => {
+	const { txn, updatedCredits } = await db.transaction(async (tx) => {
 		const [txn] = await tx
 			.insert(tables.transaction)
 			.values({
@@ -9079,7 +9323,7 @@ admin.openapi(manualCreditsRoute, async (c) => {
 				paymentMethod,
 				externalReference: externalReference || null,
 			})
-			.returning({ id: tables.transaction.id });
+			.returning();
 
 		const [updatedOrg] = await tx
 			.update(tables.organization)
@@ -9090,10 +9334,11 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			.returning({ credits: tables.organization.credits });
 
 		return {
-			transactionId: txn.id,
+			txn,
 			updatedCredits: String(updatedOrg.credits),
 		};
 	});
+	const transactionId = txn.id;
 
 	await logAuditEvent({
 		organizationId: orgId,
@@ -9109,6 +9354,24 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			transactionId,
 		},
 	});
+
+	// Emailed once, when the payment is booked; the same document stays
+	// downloadable from the organization's transactions.
+	try {
+		const billingDetails = await resolveInvoiceBillingDetails(org);
+		await generateAndEmailInvoice(
+			buildInvoiceDataForTransaction(txn, {
+				id: org.id,
+				name: org.name,
+				...billingDetails,
+			}),
+		);
+	} catch (error) {
+		logger.error(
+			"Invoice email failed (manual payment); credits were added",
+			error as Error,
+		);
+	}
 
 	return c.json({
 		message: "Credits added successfully",
@@ -9131,6 +9394,12 @@ const enterpriseDealBodySchema = z.object({
 	transactionDate: enterpriseTransactionDateSchema.optional(),
 	externalReference: z.string().trim().max(255).optional(),
 	comment: z.string().trim().max(2000).optional(),
+});
+
+// `card` deals are recorded by the Stripe invoice webhook, never by hand, but
+// editing one (e.g. fixing its comment) must be able to keep that channel.
+const enterpriseDealUpdateBodySchema = enterpriseDealBodySchema.extend({
+	paymentMethod: z.enum([...enterprisePaymentMethods, "card"]),
 });
 
 function parseEnterpriseTransactionDate(transactionDate?: string) {
@@ -9238,7 +9507,7 @@ const updateEnterpriseDealRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: enterpriseDealBodySchema,
+					schema: enterpriseDealUpdateBodySchema,
 				},
 			},
 		},
@@ -9264,6 +9533,24 @@ admin.openapi(updateEnterpriseDealRoute, async (c) => {
 	const { amount, paymentMethod, transactionDate, externalReference, comment } =
 		c.req.valid("json");
 	const createdAt = parseEnterpriseTransactionDate(transactionDate);
+
+	// Only a deal the Stripe webhook booked as `card` may stay `card`; a manual
+	// deal cannot be relabelled as a Stripe card payment.
+	if (paymentMethod === "card") {
+		const existing = await db.query.transaction.findFirst({
+			where: {
+				id: { eq: transactionId },
+				organizationId: { eq: orgId },
+				type: { eq: "enterprise_license_fee" },
+			},
+			columns: { paymentMethod: true },
+		});
+		if (existing && existing.paymentMethod !== "card") {
+			throw new HTTPException(400, {
+				message: "Only Stripe-paid enterprise deals can use the card method",
+			});
+		}
+	}
 
 	const [updatedDeal] = await db
 		.update(tables.transaction)
@@ -9569,6 +9856,10 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: planTermDateSchema,
 						trialEndDate: planTermDateSchema,
+						// Enterprise features granted on the hosted service. Omitted leaves
+						// them unchanged; promoting to enterprise without a list grants every
+						// current feature.
+						enterpriseFeatures: z.array(z.enum(ENTERPRISE_FEATURES)).optional(),
 					}),
 				},
 			},
@@ -9593,6 +9884,7 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: z.string().nullable(),
 						trialEndDate: z.string().nullable(),
+						enterpriseFeatures: z.array(z.string()).nullable(),
 					}),
 				},
 			},
@@ -9628,6 +9920,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate,
 		trialEndDate,
+		enterpriseFeatures,
 	} = c.req.valid("json");
 
 	const org = await db.query.organization.findFirst({
@@ -9680,10 +9973,26 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		});
 	}
 
+	let nextEnterpriseFeatures: string[] | undefined;
+	// Locks the row and returns it as this save found it, so the audit diff stays
+	// exact when two admins save the same organization at once.
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
-	): Promise<void> => {
-		await executor
+		tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+	): Promise<typeof tables.organization.$inferSelect> => {
+		const [locked] = await tx
+			.select()
+			.from(tables.organization)
+			.where(eq(tables.organization.id, orgId))
+			.for("update");
+		// Promotion without a list grants every current feature; decided on the
+		// locked row so a concurrent promotion's list is kept.
+		nextEnterpriseFeatures =
+			enterpriseFeatures !== undefined
+				? normalizeEnterpriseFeatures(enterpriseFeatures)
+				: plan === "enterprise" && (locked ?? org).plan !== "enterprise"
+					? [...ENTERPRISE_FEATURES]
+					: undefined;
+		await tx
 			.update(tables.organization)
 			.set({
 				name,
@@ -9700,21 +10009,85 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				isTrialActive,
 				trialStartDate: trialStartsAt,
 				trialEndDate: trialEndsAt,
+				enterpriseFeatures: nextEnterpriseFeatures,
 			})
 			.where(eq(tables.organization.id, orgId));
+		return locked ?? org;
 	};
 
+	let previous: typeof tables.organization.$inferSelect;
 	try {
-		if (plan === "enterprise" && org.plan !== "enterprise") {
-			await withEnterpriseSeatsForPromotion(orgId, updateOrganization);
-		} else {
-			await updateOrganization(db);
-		}
+		previous =
+			plan === "enterprise" && org.plan !== "enterprise"
+				? await withEnterpriseSeatsForPromotion(orgId, updateOrganization)
+				: await db.transaction(updateOrganization);
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {
 			throw new HTTPException(409, { message: error.message });
 		}
 		throw error;
+	}
+	// The gateway caches the org row; drop it so plan and feature changes apply.
+	await invalidateOrganizationsCache([orgId]);
+
+	// Only fields that actually changed; omitted (undefined) fields are untouched.
+	const changes: Record<string, { old: unknown; new: unknown }> = {};
+	const recordChange = (field: string, before: unknown, after: unknown) => {
+		if (after !== undefined && before !== after) {
+			changes[field] = { old: before, new: after };
+		}
+	};
+	const toIso = (date: Date | null) => date?.toISOString() ?? null;
+	recordChange("name", previous.name, name);
+	recordChange("plan", previous.plan, plan);
+	recordChange("seats", previous.seats, seats);
+	recordChange("apiKeyLimit", previous.apiKeyLimit, apiKeyLimit);
+	recordChange("projectLimit", previous.projectLimit, projectLimit);
+	recordChange(
+		"trustTierOverride",
+		previous.trustTierOverride,
+		trustTierOverride,
+	);
+	recordChange(
+		"contentFilterTierOverride",
+		previous.contentFilterTierOverride,
+		contentFilterTierOverride,
+	);
+	recordChange(
+		"contentFilterLogOnly",
+		previous.contentFilterLogOnly,
+		contentFilterLogOnly,
+	);
+	recordChange(
+		"planStartedAt",
+		toIso(previous.planStartedAt),
+		toIso(startedAt),
+	);
+	recordChange(
+		"planExpiresAt",
+		toIso(previous.planExpiresAt),
+		toIso(expiresAt),
+	);
+	recordChange("isTrialActive", previous.isTrialActive, isTrialActive);
+	recordChange(
+		"trialStartDate",
+		toIso(previous.trialStartDate),
+		toIso(trialStartsAt),
+	);
+	recordChange(
+		"trialEndDate",
+		toIso(previous.trialEndDate),
+		toIso(trialEndsAt),
+	);
+	if (
+		nextEnterpriseFeatures !== undefined &&
+		JSON.stringify(previous.enterpriseFeatures) !==
+			JSON.stringify(nextEnterpriseFeatures)
+	) {
+		changes.enterpriseFeatures = {
+			old: previous.enterpriseFeatures,
+			new: nextEnterpriseFeatures,
+		};
 	}
 
 	await logAuditEvent({
@@ -9723,38 +10096,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		action: "organization.manage",
 		resourceType: "organization",
 		resourceId: orgId,
-		metadata: {
-			previousName: org.name,
-			newName: name,
-			previousPlan: org.plan,
-			newPlan: plan,
-			previousSeats: org.seats,
-			newSeats: seats,
-			previousApiKeyLimit: org.apiKeyLimit,
-			newApiKeyLimit: apiKeyLimit,
-			previousProjectLimit: org.projectLimit,
-			previousTrustTierOverride: org.trustTierOverride,
-			newTrustTierOverride:
-				trustTierOverride === undefined
-					? org.trustTierOverride
-					: trustTierOverride,
-			previousContentFilterTierOverride: org.contentFilterTierOverride,
-			newContentFilterTierOverride:
-				contentFilterTierOverride === undefined
-					? org.contentFilterTierOverride
-					: contentFilterTierOverride,
-			previousContentFilterLogOnly: org.contentFilterLogOnly,
-			newContentFilterLogOnly: contentFilterLogOnly ?? org.contentFilterLogOnly,
-			newProjectLimit: projectLimit,
-			previousPlanExpiresAt: org.planExpiresAt?.toISOString() ?? null,
-			newPlanExpiresAt: expiresAt?.toISOString() ?? null,
-			previousPlanStartedAt: org.planStartedAt?.toISOString() ?? null,
-			newPlanStartedAt: startedAt?.toISOString() ?? null,
-			previousIsTrialActive: org.isTrialActive,
-			newIsTrialActive: isTrialActive,
-			previousTrialEndDate: org.trialEndDate?.toISOString() ?? null,
-			newTrialEndDate: trialEndsAt?.toISOString() ?? null,
-		},
+		metadata: { resourceName: name, changes },
 	});
 
 	return c.json({
@@ -9778,6 +10120,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate: trialStartsAt?.toISOString() ?? null,
 		trialEndDate: trialEndsAt?.toISOString() ?? null,
+		enterpriseFeatures: nextEnterpriseFeatures ?? previous.enterpriseFeatures,
 	});
 });
 
@@ -9909,6 +10252,8 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		}
 		throw error;
 	}
+
+	await invalidateOrganizationsCache([orgId]);
 
 	await logAuditEvent({
 		organizationId: orgId,
@@ -10055,12 +10400,10 @@ async function blockOrganizationById(
 	if (memberUserIds.length > 0) {
 		const members = await db.query.user.findMany({
 			where: { id: { in: memberUserIds } },
-			columns: { email: true },
+			columns: { email: true, emailVerified: true },
 		});
 
-		await Promise.all(
-			members.map((member) => deleteResendContact(member.email)),
-		);
+		await Promise.all(members.map((member) => deleteResendContact(member)));
 	}
 
 	await logAuditEvent({
@@ -11088,8 +11431,7 @@ const providerDetailSchema = z.object({
 				logoUrl: z.string().nullable(),
 				iconUrl: z.string().nullable(),
 				hasPendingBranding: z.boolean(),
-				verificationKeyMasked: z.string().nullable(),
-				verificationKeyUpdatedAt: z.string().nullable(),
+
 				claimedAt: z.string(),
 				approvedAt: z.string().nullable(),
 				companyWebsite: z.string().nullable(),
@@ -11106,6 +11448,7 @@ const providerDetailSchema = z.object({
 				paidAt: z.string().nullable(),
 				listingInviteCode: z.string().nullable(),
 				billingMode: z.enum(AIRSIDE_BILLING_MODES),
+				autoApproveFares: z.boolean(),
 				domains: z.array(
 					z.object({
 						domain: z.string(),
@@ -11177,9 +11520,9 @@ admin.openapi(getProviderDetail, async (c) => {
 
 	// For windows longer than 24h, aggregate the hourly rollup so long ranges
 	// don't scan minute rows (sums are identical either way).
-	const { table: mph, bucket: mphTs } = pickMappingHistoryTable(
-		isHourlyWindow(window),
-	);
+	const hourly = isHourlyWindow(window);
+	const { table: mph, bucket: mphTs } = pickMappingHistoryTable(hourly);
+	const rangeStart = hourly ? floorToHourStart(startDate) : startDate;
 	const [mappings, statsRows, airsideRows] = await Promise.all([
 		db
 			.select({
@@ -11247,7 +11590,7 @@ admin.openapi(getProviderDetail, async (c) => {
 			.where(
 				and(
 					eq(mph.providerId, providerId),
-					gte(mphTs, startDate),
+					gte(mphTs, rangeStart),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
 					// Grouped per model, so the mapping's regional rows would be added
 					// on top of the root row that already contains them.
@@ -11266,10 +11609,9 @@ admin.openapi(getProviderDetail, async (c) => {
 					logoUrl: tables.providerClaim.logoUrl,
 					iconUrl: tables.providerClaim.iconUrl,
 					pendingBranding: tables.providerClaim.pendingBranding,
-					verificationKeyMasked: tables.providerClaim.verificationKeyMasked,
-					verificationKeyUpdatedAt:
-						tables.providerClaim.verificationKeyUpdatedAt,
+
 					billingMode: tables.providerClaim.billingMode,
+					autoApproveFares: tables.providerClaim.autoApproveFares,
 					createdAt: tables.providerClaim.createdAt,
 					reviewedAt: tables.providerClaim.reviewedAt,
 				},
@@ -11508,9 +11850,7 @@ admin.openapi(getProviderDetail, async (c) => {
 						logoUrl: carrier.claim.logoUrl,
 						iconUrl: carrier.claim.iconUrl,
 						hasPendingBranding: carrier.claim.pendingBranding !== null,
-						verificationKeyMasked: carrier.claim.verificationKeyMasked,
-						verificationKeyUpdatedAt:
-							carrier.claim.verificationKeyUpdatedAt?.toISOString() ?? null,
+
 						claimedAt: carrier.claim.createdAt.toISOString(),
 						approvedAt: carrier.claim.reviewedAt?.toISOString() ?? null,
 						companyWebsite: carrier.companyWebsite,
@@ -11524,6 +11864,7 @@ admin.openapi(getProviderDetail, async (c) => {
 						paidAt: carrier.paidAt?.toISOString() ?? null,
 						listingInviteCode: carrier.listingInviteCode,
 						billingMode: carrier.claim.billingMode,
+						autoApproveFares: carrier.claim.autoApproveFares,
 						domains: carrierDomains.map((d) => ({
 							domain: d.domain,
 							verificationMethod: d.verificationMethod,
@@ -11682,9 +12023,9 @@ admin.openapi(getMappingDetail, async (c) => {
 
 	// For windows longer than 24h, aggregate the hourly rollup so long ranges
 	// don't scan minute rows (sums are identical either way).
-	const { table: mph, bucket: mphTs } = pickMappingHistoryTable(
-		isHourlyWindow(window),
-	);
+	const hourly = isHourlyWindow(window);
+	const { table: mph, bucket: mphTs } = pickMappingHistoryTable(hourly);
+	const rangeStart = hourly ? floorToHourStart(startDate) : startDate;
 	const [aggRow] = await db
 		.select({
 			logsCount: sql<number>`COALESCE(SUM(${mph.logsCount}), 0)`.as(
@@ -11744,7 +12085,7 @@ admin.openapi(getMappingDetail, async (c) => {
 		.where(
 			and(
 				eq(mph.modelProviderMappingId, m.id),
-				gte(mphTs, startDate),
+				gte(mphTs, rangeStart),
 				mode === "total" ? undefined : eq(mph.usedMode, mode),
 			),
 		);
@@ -11831,7 +12172,12 @@ const costByModelResponseSchema = z.object({
 	totalApiKeysCost: z.number(),
 });
 
-const costByModelViewSchema = z.enum(["mapping", "canonical"]);
+const costByModelViewSchema = z.enum([
+	"mapping",
+	"canonical",
+	"provider",
+	"family",
+]);
 const organizationCostGroupBySchema = z.enum([
 	"model",
 	"project",
@@ -12132,6 +12478,7 @@ admin.openapi(getOrgCostByModel, async (c) => {
 	const rows = await db
 		.select({
 			usedModel: projectHourlyModelStats.usedModel,
+			usedProvider: projectHourlyModelStats.usedProvider,
 			cost: sql<number>`SUM(cast(${projectHourlyModelStats.cost} as double precision))`.as(
 				"cost",
 			),
@@ -12152,14 +12499,14 @@ admin.openapi(getOrgCostByModel, async (c) => {
 				gte(projectHourlyModelStats.hourTimestamp, startDate),
 			),
 		)
-		.groupBy(projectHourlyModelStats.usedModel);
+		.groupBy(
+			projectHourlyModelStats.usedModel,
+			projectHourlyModelStats.usedProvider,
+		);
 
 	const byModel = new Map<string, CostBreakdownRow>();
 	for (const row of rows) {
-		const model =
-			modelView === "canonical"
-				? extractCanonicalModelId(row.usedModel)
-				: row.usedModel;
+		const model = modelBreakdownKey(row.usedModel, row.usedProvider, modelView);
 		const current = byModel.get(model) ?? {
 			model,
 			cost: 0,
@@ -12711,84 +13058,50 @@ async function buildCostByModelTimeseries({
 	models: string[];
 	data: z.infer<typeof costByModelTimeseriesPointSchema>[];
 }> {
-	const keyOf = (usedModel: string) =>
-		modelView === "canonical" ? extractCanonicalModelId(usedModel) : usedModel;
-
+	const dimension = modelBreakdownSql(projectHourlyModelStats, modelView);
 	const modelTotals = await db
 		.select({
-			usedModel: projectHourlyModelStats.usedModel,
-			cost: sql<number>`SUM(cast(${projectHourlyModelStats.cost} as double precision))`.as(
-				"cost",
-			),
+			key: dimension,
+			cost: sql<number>`SUM(cast(${projectHourlyModelStats.cost} as double precision))`,
 		})
 		.from(projectHourlyModelStats)
 		.where(baseFilter)
-		.groupBy(projectHourlyModelStats.usedModel);
-
-	const totalByKey = new Map<string, number>();
-	const usedModelsByKey = new Map<string, string[]>();
-	for (const row of modelTotals) {
-		const key = keyOf(row.usedModel);
-		totalByKey.set(key, (totalByKey.get(key) ?? 0) + Number(row.cost));
-		const list = usedModelsByKey.get(key) ?? [];
-		list.push(row.usedModel);
-		usedModelsByKey.set(key, list);
-	}
-
-	const topKeys = [...totalByKey.entries()]
-		.sort((a, b) => b[1] - a[1])
+		.groupBy(sql`1`);
+	const topKeys = modelTotals
+		.sort(
+			(a, b) => Number(b.cost) - Number(a.cost) || a.key.localeCompare(b.key),
+		)
 		.slice(0, TOP_TIMESERIES_SERIES)
-		.map(([k]) => k);
-
-	if (topKeys.length === 0) {
+		.map((row) => row.key);
+	if (!topKeys.length) {
 		return { models: [], data: [] };
 	}
-
 	const allBuckets = generateBucketTimestamps(
 		startDate,
 		new Date(),
 		bucketUnit,
 	);
-	const usedModelsToFetch = topKeys.flatMap(
-		(k) => usedModelsByKey.get(k) ?? [],
-	);
-
-	const bucketExpr = sql<string>`to_char(date_trunc(${sql.raw(`'${bucketUnit}'`)}, ${projectHourlyModelStats.hourTimestamp}), 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`;
-
+	const bucketExpr = sql<string>`to_char(date_trunc(${bucketUnit}, ${projectHourlyModelStats.hourTimestamp}), 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`;
 	const rows = await db
 		.select({
 			bucket: bucketExpr.as("bucket"),
-			usedModel: projectHourlyModelStats.usedModel,
-			cost: sql<number>`SUM(cast(${projectHourlyModelStats.cost} as double precision))`.as(
-				"cost",
-			),
-			requestCount:
-				sql<number>`SUM(${projectHourlyModelStats.requestCount})`.as(
-					"request_count",
-				),
-			totalTokens:
-				sql<number>`SUM(CAST(${projectHourlyModelStats.totalTokens} AS NUMERIC))`.as(
-					"total_tokens",
-				),
+			key: dimension,
+			cost: sql<number>`SUM(cast(${projectHourlyModelStats.cost} as double precision))`,
+			requestCount: sql<number>`SUM(${projectHourlyModelStats.requestCount})`,
+			totalTokens: sql<number>`SUM(CAST(${projectHourlyModelStats.totalTokens} AS NUMERIC))`,
 			...modeSplitFields(projectHourlyModelStats),
 		})
 		.from(projectHourlyModelStats)
-		.where(
-			and(
-				baseFilter,
-				inArray(projectHourlyModelStats.usedModel, usedModelsToFetch),
-			),
-		)
-		.groupBy(bucketExpr, projectHourlyModelStats.usedModel)
-		.orderBy(asc(bucketExpr));
-
+		.where(and(baseFilter, inArray(dimension, topKeys)))
+		.groupBy(sql`1, 2`)
+		.orderBy(sql`1`);
 	return {
 		models: topKeys,
 		data: assembleCostTimeseriesPoints({
 			allBuckets,
 			rows: rows.map((row) => ({
 				bucket: row.bucket,
-				key: keyOf(row.usedModel),
+				key: row.key,
 				cost: Number(row.cost),
 				requestCount: Number(row.requestCount),
 				totalTokens: Number(row.totalTokens),
@@ -13083,6 +13396,33 @@ admin.openapi(getProjectModelProviderStats, async (c) => {
 			"total_tokens",
 		);
 
+	const breakdownFields = {
+		inputTokens:
+			sql<number>`COALESCE(SUM(CAST(${projectHourlyModelStats.inputTokens} AS NUMERIC)), 0)`.as(
+				"input_tokens",
+			),
+		cachedTokens:
+			sql<number>`COALESCE(SUM(CAST(${projectHourlyModelStats.cachedTokens} AS NUMERIC)), 0)`.as(
+				"cached_tokens",
+			),
+		outputTokens:
+			sql<number>`COALESCE(SUM(CAST(${projectHourlyModelStats.outputTokens} AS NUMERIC)), 0)`.as(
+				"output_tokens",
+			),
+		inputCost:
+			sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.inputCost} as double precision)), 0)`.as(
+				"input_cost",
+			),
+		cachedInputCost:
+			sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.cachedInputCost} as double precision)), 0)`.as(
+				"cached_input_cost",
+			),
+		outputCost:
+			sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.outputCost} as double precision)), 0)`.as(
+				"output_cost",
+			),
+	};
+
 	const sortColumn = (() => {
 		switch (sortBy) {
 			case "logsCount":
@@ -13100,7 +13440,7 @@ admin.openapi(getProjectModelProviderStats, async (c) => {
 		}
 	})();
 
-	const rows = await db
+	const rowsQuery = db
 		.select({
 			usedModel: projectHourlyModelStats.usedModel,
 			usedProvider: projectHourlyModelStats.usedProvider,
@@ -13113,30 +13453,7 @@ admin.openapi(getProjectModelProviderStats, async (c) => {
 			cost: costExpr,
 			totalTokens: totalTokensExpr,
 			...modeSplitFields(projectHourlyModelStats),
-			inputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyModelStats.inputTokens} AS NUMERIC)), 0)`.as(
-					"input_tokens",
-				),
-			cachedTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyModelStats.cachedTokens} AS NUMERIC)), 0)`.as(
-					"cached_tokens",
-				),
-			outputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyModelStats.outputTokens} AS NUMERIC)), 0)`.as(
-					"output_tokens",
-				),
-			inputCost:
-				sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.inputCost} as double precision)), 0)`.as(
-					"input_cost",
-				),
-			cachedInputCost:
-				sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.cachedInputCost} as double precision)), 0)`.as(
-					"cached_input_cost",
-				),
-			outputCost:
-				sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.outputCost} as double precision)), 0)`.as(
-					"output_cost",
-				),
+			...breakdownFields,
 		})
 		.from(projectHourlyModelStats)
 		.where(whereConditions)
@@ -13144,9 +13461,26 @@ admin.openapi(getProjectModelProviderStats, async (c) => {
 			projectHourlyModelStats.usedModel,
 			projectHourlyModelStats.usedProvider,
 		)
-		.orderBy(sortOrder === "asc" ? asc(sortColumn) : desc(sortColumn))
+		.orderBy(
+			sortOrder === "asc" ? asc(sortColumn) : desc(sortColumn),
+			asc(projectHourlyModelStats.usedModel),
+			asc(projectHourlyModelStats.usedProvider),
+		)
 		.limit(limit)
 		.offset(offset);
+
+	const totalsQuery = db
+		.select({
+			total: sql<number>`COUNT(DISTINCT (${projectHourlyModelStats.usedModel}, ${projectHourlyModelStats.usedProvider}))`,
+			logsCount: logsCountExpr,
+			cost: costExpr,
+			totalTokens: totalTokensExpr,
+			...breakdownFields,
+		})
+		.from(projectHourlyModelStats)
+		.where(whereConditions);
+
+	const [rows, [totalsRow]] = await Promise.all([rowsQuery, totalsQuery]);
 
 	const providerIds = [...new Set(rows.map((r) => r.usedProvider))];
 	const providerRows =
@@ -13158,13 +13492,10 @@ admin.openapi(getProjectModelProviderStats, async (c) => {
 			: [];
 	const providerNameMap = new Map(providerRows.map((p) => [p.id, p.name]));
 
-	const totalRequests = rows.reduce((s, r) => s + Number(r.logsCount), 0);
-	const totalTokens = rows.reduce((s, r) => s + Number(r.totalTokens), 0);
-	const totalCost = rows.reduce((s, r) => s + Number(r.cost), 0);
-	const totalBreakdown = { ...EMPTY_TOKEN_BREAKDOWN };
-	for (const r of rows) {
-		addTokenBreakdown(totalBreakdown, r);
-	}
+	const totalRequests = Number(totalsRow?.logsCount ?? 0);
+	const totalTokens = Number(totalsRow?.totalTokens ?? 0);
+	const totalCost = Number(totalsRow?.cost ?? 0);
+	const totalBreakdown = toTokenBreakdown(totalsRow);
 
 	return c.json({
 		mappings: rows.map((r) => ({
@@ -13185,7 +13516,7 @@ admin.openapi(getProjectModelProviderStats, async (c) => {
 			apiKeysCost: Number(r.apiKeysCost),
 			...toTokenBreakdown(r),
 		})),
-		total: rows.length,
+		total: Number(totalsRow?.total ?? 0),
 		totalRequests,
 		totalTokens,
 		totalCost,
@@ -13873,8 +14204,10 @@ admin.openapi(getUnstableMappings, async (c) => {
 					ORDER BY created_at DESC
 					LIMIT ${logLimit}`;
 
+	// LEFT JOIN from the one-row sample count keeps sampled_logs when no
+	// mapping has errors; that row's mapping columns are null.
 	const rows = await db.execute<{
-		used_model: string;
+		used_model: string | null;
 		used_provider: string;
 		provider_key_id: string | null;
 		logs_count: string;
@@ -13882,22 +14215,31 @@ admin.openapi(getUnstableMappings, async (c) => {
 		error_rate: string;
 		sampled_logs: string;
 	}>(sql`
-		WITH recent_logs AS (${recentLogs})
-		SELECT used_model,
-			used_provider,
-			provider_key_id,
-			COUNT(*) AS logs_count,
-			COUNT(*) FILTER (WHERE has_error) AS errors_count,
-			COUNT(*) FILTER (WHERE has_error)::float / COUNT(*) AS error_rate,
-			(SELECT COUNT(*) FROM recent_logs) AS sampled_logs
-		FROM recent_logs
-		GROUP BY used_model, used_provider, provider_key_id
-		HAVING COUNT(*) FILTER (WHERE has_error) > 0
-		ORDER BY error_rate DESC, errors_count DESC
-		LIMIT ${limit}
+		WITH recent_logs AS (${recentLogs}),
+		sample AS (SELECT COUNT(*) AS sampled_logs FROM recent_logs),
+		ranked AS (
+			SELECT used_model,
+				used_provider,
+				provider_key_id,
+				COUNT(*) AS logs_count,
+				COUNT(*) FILTER (WHERE has_error) AS errors_count,
+				COUNT(*) FILTER (WHERE has_error)::float / COUNT(*) AS error_rate
+			FROM recent_logs
+			GROUP BY used_model, used_provider, provider_key_id
+			HAVING COUNT(*) FILTER (WHERE has_error) > 0
+			ORDER BY error_rate DESC, errors_count DESC
+			LIMIT ${limit}
+		)
+		SELECT sample.sampled_logs, ranked.*
+		FROM sample LEFT JOIN ranked ON true
+		ORDER BY ranked.error_rate DESC NULLS LAST, ranked.errors_count DESC
 	`);
 
-	const resultRows = rows.rows;
+	const sampledLogs =
+		rows.rows.length > 0 ? Number(rows.rows[0].sampled_logs) : 0;
+	const resultRows = rows.rows.filter(
+		(r): r is typeof r & { used_model: string } => r.used_model !== null,
+	);
 	const providerIds = [...new Set(resultRows.map((r) => r.used_provider))];
 	const providerRows =
 		providerIds.length > 0
@@ -13911,9 +14253,6 @@ admin.openapi(getUnstableMappings, async (c) => {
 	const providerKeyLabels = await loadProviderKeyLabels(
 		resultRows.map((r) => r.provider_key_id),
 	);
-
-	const sampledLogs =
-		resultRows.length > 0 ? Number(resultRows[0].sampled_logs) : 0;
 
 	return c.json({
 		mappings: resultRows.map((r) => {
@@ -14365,7 +14704,13 @@ const getContactSubmissions = createRoute({
 			offset: z.coerce.number().min(0).default(0).optional(),
 			search: z.string().optional(),
 			status: z
-				.enum(["pending", "rejected", "delivered", "delivery_failed"])
+				.enum([
+					"pending",
+					"rejected",
+					"unconfirmed",
+					"delivered",
+					"delivery_failed",
+				])
 				.optional(),
 			sortBy: contactSubmissionsSortBySchema.default("createdAt").optional(),
 			sortOrder: sortOrderSchema.default("desc").optional(),
@@ -14722,8 +15067,30 @@ const chatSupportConversationDetailSchema = z.object({
 	archivedAt: z.string().nullable(),
 	resolvedAt: z.string().nullable(),
 	rating: z.number().int().min(0).max(5).nullable(),
-	organizationId: z.string().nullable(),
-	organizationName: z.string().nullable(),
+	// The visitor's account, matched by email, so admins can see restrictions
+	// and jump to (or unblock) every organization the visitor belongs to.
+	account: z
+		.object({
+			userId: z.string(),
+			email: z.string(),
+			status: z.enum(["active", "deactivated"]),
+			blockReason: z.string().nullable(),
+			risk: accountRiskSchema,
+			organizations: z.array(
+				z.object({
+					id: z.string(),
+					name: z.string(),
+					kind: z.enum(["default", "chat", "devpass"]),
+					plan: z.string(),
+					devPlan: z.string(),
+					status: z.string().nullable(),
+					blockReason: z.string().nullable(),
+					riskFlagged: z.boolean(),
+					role: z.string(),
+				}),
+			),
+		})
+		.nullable(),
 	messages: z.array(chatSupportMessageSchema),
 });
 
@@ -14977,6 +15344,63 @@ const getChatSupportConversation = createRoute({
 	},
 });
 
+async function findChatSupportAccount(
+	email: string,
+): Promise<z.infer<typeof chatSupportConversationDetailSchema>["account"]> {
+	const [user] = await db
+		.select({
+			id: tables.user.id,
+			email: tables.user.email,
+			status: tables.user.status,
+			blockReason: tables.user.blockReason,
+			riskStatus: tables.user.riskStatus,
+			riskFlaggedAt: tables.user.riskFlaggedAt,
+			riskFlagSource: tables.user.riskFlagSource,
+			riskFlagIp: tables.user.riskFlagIp,
+			riskFlagDetails: tables.user.riskFlagDetails,
+			riskReviewedAt: tables.user.riskReviewedAt,
+		})
+		.from(tables.user)
+		.where(sql`LOWER(${tables.user.email}) = LOWER(${email})`)
+		.limit(1);
+	if (!user) {
+		return null;
+	}
+
+	// Owners first, so the visitor's own organization leads the list.
+	const organizations = await db
+		.select({
+			id: tables.organization.id,
+			name: tables.organization.name,
+			kind: tables.organization.kind,
+			plan: tables.organization.plan,
+			devPlan: tables.organization.devPlan,
+			status: tables.organization.status,
+			blockReason: tables.organization.blockReason,
+			riskFlagged: tables.organization.riskFlagged,
+			role: tables.userOrganization.role,
+		})
+		.from(tables.userOrganization)
+		.innerJoin(
+			tables.organization,
+			eq(tables.organization.id, tables.userOrganization.organizationId),
+		)
+		.where(eq(tables.userOrganization.userId, user.id))
+		.orderBy(
+			sql`CASE ${tables.userOrganization.role} WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END`,
+			asc(tables.userOrganization.createdAt),
+		);
+
+	return {
+		userId: user.id,
+		email: user.email,
+		status: user.status,
+		blockReason: user.blockReason,
+		risk: toAccountRisk(user),
+		organizations,
+	};
+}
+
 admin.openapi(getChatSupportConversation, async (c) => {
 	const { id } = c.req.valid("param");
 
@@ -15020,37 +15444,9 @@ admin.openapi(getChatSupportConversation, async (c) => {
 		.where(eq(mt.conversationId, id))
 		.orderBy(asc(mt.sequence));
 
-	// Best-effort link to the visitor's organization so admins can jump straight
-	// to their account. Matched by email; owners are preferred when a visitor
-	// belongs to more than one org.
-	let organizationId: string | null = null;
-	let organizationName: string | null = null;
-	if (conversation.email) {
-		const orgRows = await db
-			.select({
-				id: tables.organization.id,
-				name: tables.organization.name,
-			})
-			.from(tables.user)
-			.innerJoin(
-				tables.userOrganization,
-				eq(tables.userOrganization.userId, tables.user.id),
-			)
-			.innerJoin(
-				tables.organization,
-				eq(tables.organization.id, tables.userOrganization.organizationId),
-			)
-			.where(sql`LOWER(${tables.user.email}) = LOWER(${conversation.email})`)
-			.orderBy(
-				sql`CASE ${tables.userOrganization.role} WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END`,
-				asc(tables.userOrganization.createdAt),
-			)
-			.limit(1);
-		if (orgRows[0]) {
-			organizationId = orgRows[0].id;
-			organizationName = orgRows[0].name;
-		}
-	}
+	const account = conversation.email
+		? await findChatSupportAccount(conversation.email)
+		: null;
 
 	return c.json({
 		...conversation,
@@ -15060,8 +15456,7 @@ admin.openapi(getChatSupportConversation, async (c) => {
 		archivedAt: conversation.archivedAt?.toISOString() ?? null,
 		resolvedAt: conversation.resolvedAt?.toISOString() ?? null,
 		rating: conversation.rating ?? null,
-		organizationId,
-		organizationName,
+		account,
 		messages: messages.map((m) => ({
 			...m,
 			createdAt: m.createdAt.toISOString(),
@@ -15868,7 +16263,7 @@ admin.openapi(getPaymentFailures, async (c) => {
 		? sql`(${tables.paymentFailure.userEmail} ILIKE ${"%" + search + "%"} OR ${tables.organization.billingEmail} ILIKE ${"%" + search + "%"})`
 		: undefined;
 
-	const failures = await db
+	const failuresQuery = db
 		.select({
 			id: tables.paymentFailure.id,
 			createdAt: tables.paymentFailure.createdAt,
@@ -15895,17 +16290,17 @@ admin.openapi(getPaymentFailures, async (c) => {
 		.offset(offsetNum);
 
 	// Summary counts
-	const [count7dResult] = await db
+	const count7dQuery = db
 		.select({ count: sql<number>`COUNT(*)` })
 		.from(tables.paymentFailure)
 		.where(gte(tables.paymentFailure.createdAt, since7d));
 
-	const [count30dResult] = await db
+	const count30dQuery = db
 		.select({ count: sql<number>`COUNT(*)` })
 		.from(tables.paymentFailure)
 		.where(gte(tables.paymentFailure.createdAt, since30d));
 
-	const byDeclineCode = await db
+	const byDeclineCodeQuery = db
 		.select({
 			declineCode: tables.paymentFailure.declineCode,
 			count: sql<number>`COUNT(*)`,
@@ -15927,9 +16322,19 @@ admin.openapi(getPaymentFailures, async (c) => {
 		);
 	}
 
-	const [totalCountResult] = await totalCountQuery.where(
-		and(...baseConditions, searchCondition),
-	);
+	const [
+		failures,
+		[count7dResult],
+		[count30dResult],
+		byDeclineCode,
+		[totalCountResult],
+	] = await Promise.all([
+		failuresQuery,
+		count7dQuery,
+		count30dQuery,
+		byDeclineCodeQuery,
+		totalCountQuery.where(and(...baseConditions, searchCondition)),
+	]);
 
 	return c.json({
 		failures,
@@ -16100,8 +16505,8 @@ const getDevpassSubscribers = createRoute({
 			tier: devpassTierSchema.optional(),
 			status: devpassStatusSchema.optional(),
 			utilization: devpassUtilizationSchema.optional(),
-			marginNegative: z.coerce.boolean().optional(),
-			showChurned: z.coerce.boolean().default(false).optional(),
+			marginNegative: booleanQueryParam.optional(),
+			showChurned: booleanQueryParam.optional(),
 			sortBy: devpassSortBySchema.default("subscribedSince").optional(),
 			sortOrder: sortOrderSchema.default("desc").optional(),
 		}),
@@ -16422,8 +16827,8 @@ const getDevpassTimeseries = createRoute({
 	path: "/devpass/timeseries",
 	request: {
 		query: z.object({
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: isoDateQuerySchema.optional(),
+			to: isoDateQuerySchema.optional(),
 		}),
 	},
 	responses: {
@@ -16471,8 +16876,8 @@ const getDevpassPaygStats = createRoute({
 	path: "/devpass/payg",
 	request: {
 		query: z.object({
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: isoDateQuerySchema.optional(),
+			to: isoDateQuerySchema.optional(),
 		}),
 	},
 	responses: {
@@ -16658,6 +17063,7 @@ admin.openapi(getDevpassSubscribers, async (c) => {
 	const utilizationFilter = query.utilization;
 	const marginNegative = query.marginNegative ?? false;
 	const showChurned = query.showChurned ?? false;
+	const includeChurned = showChurned || statusFilter === "churned";
 	const sortBy = query.sortBy ?? "subscribedSince";
 	const sortOrder = query.sortOrder ?? "desc";
 
@@ -16888,7 +17294,7 @@ admin.openapi(getDevpassSubscribers, async (c) => {
 	// so the churned list doesn't surface non-personal "Default Organization"
 	// rows that happen to share legacy `subscription_*` history with org Pro.
 	conditions.push(eq(tables.organization.kind, "devpass"));
-	if (showChurned) {
+	if (includeChurned) {
 		conditions.push(
 			or(
 				ne(tables.organization.devPlan, "none"),
@@ -17669,8 +18075,8 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 	let startDate: Date;
 	let endDate: Date;
 	if (query.from && query.to) {
-		startDate = new Date(query.from + "T00:00:00.000Z");
-		endDate = new Date(query.to + "T23:59:59.999Z");
+		({ startDate, endDate } = parseIsoDayRange(query.from, query.to));
+		assertDailySeriesSpan(startDate, endDate);
 	} else {
 		const [oldest] = await db
 			.select({
@@ -17719,7 +18125,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 	// also produce a `subscription_start` paired with a `dev_plan_start` for
 	// the same invoice on personal orgs. We keep the earliest row per invoice
 	// (tie-broken by id) so each Stripe invoice contributes exactly once.
-	const revenuePerDay = await db
+	const revenuePerDayQuery = db
 		.select({
 			date: sql<string>`DATE(${tables.transaction.createdAt})`.as("date"),
 			total:
@@ -17756,7 +18162,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 	// `relatedTransactionId`. Net them out of revenue when the refunded
 	// transaction was a dev plan or (legacy + personal org) subscription row.
 	const originalTx = aliasedTable(tables.transaction, "original_tx");
-	const refundsPerDay = await db
+	const refundsPerDayQuery = db
 		.select({
 			date: sql<string>`DATE(${tables.transaction.createdAt})`.as("date"),
 			total:
@@ -17790,7 +18196,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		.orderBy(asc(sql`DATE(${tables.transaction.createdAt})`));
 
 	// PAYG overflow top-ups per day (gross), net of top-up refunds below.
-	const topupsPerDay = await db
+	const topupsPerDayQuery = db
 		.select({
 			date: sql<string>`DATE(${tables.transaction.createdAt})`.as("date"),
 			total:
@@ -17820,7 +18226,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		tables.transaction,
 		"topup_refund_original_tx",
 	);
-	const topupRefundsPerDay = await db
+	const topupRefundsPerDayQuery = db
 		.select({
 			date: sql<string>`DATE(${tables.transaction.createdAt})`.as("date"),
 			total:
@@ -17854,7 +18260,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 	// (kind = 'devpass'), which is stable across the subscription lifecycle so
 	// churned orgs (devPlan = 'none') are still included without reconstructing
 	// daily plan membership.
-	const costPerDay = await db
+	const costPerDayQuery = db
 		.select({
 			date: sql<string>`DATE(${projectHourlyStats.hourTimestamp})`.as("date"),
 			// Credits-mode cost only — BYOK usage is not a cost we bear.
@@ -17883,7 +18289,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		.orderBy(asc(sql`DATE(${projectHourlyStats.hourTimestamp})`));
 
 	// Gateway margin per day on Airside-carrier traffic from DevPass orgs.
-	const gatewayMarginPerDay = await db
+	const gatewayMarginPerDayQuery = db
 		.select({
 			date: sql<string>`DATE(${projectHourlyModelStats.hourTimestamp})`.as(
 				"date",
@@ -17911,6 +18317,22 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		)
 		.groupBy(sql`DATE(${projectHourlyModelStats.hourTimestamp})`)
 		.orderBy(asc(sql`DATE(${projectHourlyModelStats.hourTimestamp})`));
+
+	const [
+		revenuePerDay,
+		refundsPerDay,
+		topupsPerDay,
+		topupRefundsPerDay,
+		costPerDay,
+		gatewayMarginPerDay,
+	] = await Promise.all([
+		revenuePerDayQuery,
+		refundsPerDayQuery,
+		topupsPerDayQuery,
+		topupRefundsPerDayQuery,
+		costPerDayQuery,
+		gatewayMarginPerDayQuery,
+	]);
 
 	const revenueMap = new Map<string, number>();
 	for (const row of revenuePerDay) {
@@ -18033,9 +18455,11 @@ admin.openapi(getDevpassPaygStats, async (c) => {
 		Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
 	);
 
-	const hasRange = Boolean(query.from && query.to);
-	const rangeStart = hasRange ? new Date(query.from + "T00:00:00.000Z") : null;
-	const rangeEnd = hasRange ? new Date(query.to + "T23:59:59.999Z") : null;
+	const range =
+		query.from && query.to ? parseIsoDayRange(query.from, query.to) : null;
+	const hasRange = range !== null;
+	const rangeStart = range?.startDate ?? null;
+	const rangeEnd = range?.endDate ?? null;
 
 	// Adoption, balances, and cycle overflow across active subscribers.
 	// Mirrors the KPI strip on /admin/devpass (same universe filter and
@@ -18364,7 +18788,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 		throw new HTTPException(404, { message: "Subscriber not found" });
 	}
 
-	const owner = await db
+	const ownerQuery = db
 		.select({
 			userId: tables.user.id,
 			userName: tables.user.name,
@@ -18381,7 +18805,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 		)
 		.limit(1);
 
-	const [firstStartRow] = await db
+	const firstStartQuery = db
 		.select({
 			firstStart: sql<string>`MIN(${tables.transaction.createdAt})`,
 		})
@@ -18396,11 +18820,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 			),
 		);
 
-	if (org.devPlan === "none" && !firstStartRow?.firstStart) {
-		throw new HTTPException(404, { message: "Subscriber not found" });
-	}
-
-	const [tierChangesRow] = await db
+	const tierChangesQuery = db
 		.select({
 			count: sql<number>`COUNT(*)`,
 		})
@@ -18415,8 +18835,8 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 			),
 		);
 
-	const [realCostRow] = org.devPlanBillingCycleStart
-		? await db
+	const realCostQuery = org.devPlanBillingCycleStart
+		? db
 				.select({
 					total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
 				})
@@ -18431,31 +18851,20 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 						gte(projectHourlyStats.hourTimestamp, org.devPlanBillingCycleStart),
 					),
 				)
-		: [{ total: "0" }];
-
-	const realCost = Number(realCostRow?.total ?? 0);
-	const mrr = tierPriceOf(org.devPlan);
-	// Cycle cost above the plan-pool draw was paid from the org's own credits
-	// (PAYG overflow) and is funded by its top-ups, so plan margin only counts
-	// the pool-funded share. Mirrors the list endpoint's overflowCostExpr.
-	const cycleOverflowCost = Math.max(
-		0,
-		realCost - Number(org.devPlanCreditsUsed ?? 0),
-	);
-	const margin = mrr - (realCost - cycleOverflowCost);
+		: Promise.resolve([{ total: "0" }]);
 
 	// All-time figures: never windowed on the (resettable) billing cycle and
 	// never gated on plan status, so a blocked/expired/renewed org still shows
 	// its true lifetime spend and margin. Mirrors the timeseries definitions —
 	// revenue is the sum of completed dev plan payments (deduped by invoice,
-	// refunds netted), cost is every project's provider cost. Legacy
-	// `subscription_*` rows are only DevPass revenue on personal orgs (they are
-	// org Pro subs otherwise), so only count them when the org is personal.
-	const allTimeRevenueTypes =
-		org.kind === "devpass"
-			? [...DEV_PLAN_TX_TYPES, ...LEGACY_DEV_PLAN_TX_TYPES]
-			: [...DEV_PLAN_TX_TYPES];
-	const [allTimeCostRow] = await db
+	// refunds netted), cost is every project's provider cost. The org lookup
+	// above is restricted to kind='devpass', so legacy `subscription_*` rows
+	// are always DevPass revenue here.
+	const allTimeRevenueTypes = [
+		...DEV_PLAN_TX_TYPES,
+		...LEGACY_DEV_PLAN_TX_TYPES,
+	];
+	const allTimeCostQuery = db
 		.select({
 			total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
 		})
@@ -18465,9 +18874,8 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 			eq(projectHourlyStats.projectId, tables.project.id),
 		)
 		.where(eq(tables.project.organizationId, orgId));
-	const allTimeCost = Number(allTimeCostRow?.total ?? 0);
 
-	const [allTimeRevenueRow] = await db
+	const allTimeRevenueQuery = db
 		.select({
 			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
 		})
@@ -18487,7 +18895,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 	// PAYG overflow top-ups (gross Stripe amount, cash basis) — counted into
 	// all-time revenue because allTimeCost includes the overflow usage they
 	// funded. Mirrors the list endpoint's allTimeTopupsSub.
-	const [allTimeTopupsRow] = await db
+	const allTimeTopupsQuery = db
 		.select({
 			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
 		})
@@ -18500,13 +18908,12 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 				sql`CAST(${tables.transaction.amount} AS NUMERIC) > 0`,
 			),
 		);
-	const allTimeTopUps = Number(allTimeTopupsRow?.total ?? 0);
 
 	const detailRefundOriginalTx = aliasedTable(
 		tables.transaction,
 		"detail_refund_original_tx",
 	);
-	const [allTimeRefundRow] = await db
+	const allTimeRefundQuery = db
 		.select({
 			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
 		})
@@ -18529,6 +18936,122 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 			),
 		);
 
+	const lastFailureQuery = db
+		.select({
+			lastFailureAt: sql<string>`MAX(${tables.paymentFailure.createdAt})`,
+		})
+		.from(tables.paymentFailure)
+		.where(eq(tables.paymentFailure.organizationId, orgId));
+
+	const transactionsQuery = db
+		.select({
+			id: tables.transaction.id,
+			createdAt: tables.transaction.createdAt,
+			type: tables.transaction.type,
+			amount: tables.transaction.amount,
+			creditAmount: tables.transaction.creditAmount,
+			currency: tables.transaction.currency,
+			status: tables.transaction.status,
+			description: tables.transaction.description,
+			relatedTransactionId: tables.transaction.relatedTransactionId,
+			stripePaymentIntentId: tables.transaction.stripePaymentIntentId,
+			stripeInvoiceId: tables.transaction.stripeInvoiceId,
+		})
+		.from(tables.transaction)
+		.where(
+			and(
+				eq(tables.transaction.organizationId, orgId),
+				inArray(tables.transaction.type, [
+					"dev_plan_start",
+					"dev_plan_upgrade",
+					"dev_plan_downgrade",
+					"dev_plan_cancel",
+					"dev_plan_resume",
+					"dev_plan_end",
+					"dev_plan_renewal",
+					"dev_plan_reset_pass",
+					"dev_plan_reset_pass_gift",
+					"dev_plan_reset_pass_reward",
+					// PAYG overflow top-ups are DevPass billing events too.
+					"credit_topup",
+					// Money and credits going back out. Without `credit_refund` a
+					// refunded payment reads as a charge that was never reversed —
+					// the refund exists only as a badge on the original row — and
+					// gifted or manually paid credits appear from nowhere.
+					"credit_refund",
+					"credit_gift",
+					"credit_manual_payment",
+					// Legacy types — pre dev_plan_* rename, still in DB for older
+					// dev plan subscribers; without these their history reads as empty.
+					"subscription_start",
+					"subscription_cancel",
+					"subscription_end",
+				]),
+			),
+		)
+		.orderBy(desc(tables.transaction.createdAt))
+		.limit(100);
+
+	const paymentFailuresQuery = db
+		.select({
+			id: tables.paymentFailure.id,
+			createdAt: tables.paymentFailure.createdAt,
+			amount: tables.paymentFailure.amount,
+			currency: tables.paymentFailure.currency,
+			declineCode: tables.paymentFailure.declineCode,
+			failureMessage: tables.paymentFailure.failureMessage,
+			source: tables.paymentFailure.source,
+		})
+		.from(tables.paymentFailure)
+		.where(eq(tables.paymentFailure.organizationId, orgId))
+		.orderBy(desc(tables.paymentFailure.createdAt))
+		.limit(50);
+
+	// Without a current tier, eligibility hinges on a historical start; settle
+	// it before the detail queries so a former non-subscriber gets a plain 404.
+	const firstStartRows = org.devPlan === "none" ? await firstStartQuery : null;
+	if (firstStartRows && !firstStartRows[0]?.firstStart) {
+		throw new HTTPException(404, { message: "Subscriber not found" });
+	}
+
+	const [
+		owner,
+		[firstStartRow],
+		[tierChangesRow],
+		[realCostRow],
+		[allTimeCostRow],
+		[allTimeRevenueRow],
+		[allTimeTopupsRow],
+		[allTimeRefundRow],
+		[lastFailureRow],
+		transactions,
+		paymentFailures,
+	] = await Promise.all([
+		ownerQuery,
+		firstStartRows ?? firstStartQuery,
+		tierChangesQuery,
+		realCostQuery,
+		allTimeCostQuery,
+		allTimeRevenueQuery,
+		allTimeTopupsQuery,
+		allTimeRefundQuery,
+		lastFailureQuery,
+		transactionsQuery,
+		paymentFailuresQuery,
+	]);
+
+	const realCost = Number(realCostRow?.total ?? 0);
+	const mrr = tierPriceOf(org.devPlan);
+	// Cycle cost above the plan-pool draw was paid from the org's own credits
+	// (PAYG overflow) and is funded by its top-ups, so plan margin only counts
+	// the pool-funded share. Mirrors the list endpoint's overflowCostExpr.
+	const cycleOverflowCost = Math.max(
+		0,
+		realCost - Number(org.devPlanCreditsUsed ?? 0),
+	);
+	const margin = mrr - (realCost - cycleOverflowCost);
+	const allTimeCost = Number(allTimeCostRow?.total ?? 0);
+	const allTimeTopUps = Number(allTimeTopupsRow?.total ?? 0);
 	const allTimeRevenue =
 		Number(allTimeRevenueRow?.total ?? 0) +
 		allTimeTopUps -
@@ -18554,13 +19077,6 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 				),
 			)
 		: null;
-
-	const [lastFailureRow] = await db
-		.select({
-			lastFailureAt: sql<string>`MAX(${tables.paymentFailure.createdAt})`,
-		})
-		.from(tables.paymentFailure)
-		.where(eq(tables.paymentFailure.organizationId, orgId));
 
 	const hasPaymentIssue = org.subscriptionPaymentStatus === "past_due";
 
@@ -18622,76 +19138,12 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 		createdAt: org.createdAt.toISOString(),
 	};
 
-	const transactions = await db
-		.select({
-			id: tables.transaction.id,
-			createdAt: tables.transaction.createdAt,
-			type: tables.transaction.type,
-			amount: tables.transaction.amount,
-			creditAmount: tables.transaction.creditAmount,
-			currency: tables.transaction.currency,
-			status: tables.transaction.status,
-			description: tables.transaction.description,
-			relatedTransactionId: tables.transaction.relatedTransactionId,
-			stripePaymentIntentId: tables.transaction.stripePaymentIntentId,
-			stripeInvoiceId: tables.transaction.stripeInvoiceId,
-		})
-		.from(tables.transaction)
-		.where(
-			and(
-				eq(tables.transaction.organizationId, orgId),
-				inArray(tables.transaction.type, [
-					"dev_plan_start",
-					"dev_plan_upgrade",
-					"dev_plan_downgrade",
-					"dev_plan_cancel",
-					"dev_plan_resume",
-					"dev_plan_end",
-					"dev_plan_renewal",
-					"dev_plan_reset_pass",
-					"dev_plan_reset_pass_gift",
-					"dev_plan_reset_pass_reward",
-					// PAYG overflow top-ups are DevPass billing events too.
-					"credit_topup",
-					// Money and credits going back out. Without `credit_refund` a
-					// refunded payment reads as a charge that was never reversed —
-					// the refund exists only as a badge on the original row — and
-					// gifted or manually paid credits appear from nowhere.
-					"credit_refund",
-					"credit_gift",
-					"credit_manual_payment",
-					// Legacy types — pre dev_plan_* rename, still in DB for older
-					// dev plan subscribers; without these their history reads as empty.
-					"subscription_start",
-					"subscription_cancel",
-					"subscription_end",
-				]),
-			),
-		)
-		.orderBy(desc(tables.transaction.createdAt))
-		.limit(100);
-
 	// Refunds already issued against those payments, so the panel can show what
 	// is left to refund instead of offering a button that Stripe would reject.
 	const refundedByTransactionId = await sumRefundsByTransaction(
 		orgId,
 		transactions.map((t) => t.id),
 	);
-
-	const paymentFailures = await db
-		.select({
-			id: tables.paymentFailure.id,
-			createdAt: tables.paymentFailure.createdAt,
-			amount: tables.paymentFailure.amount,
-			currency: tables.paymentFailure.currency,
-			declineCode: tables.paymentFailure.declineCode,
-			failureMessage: tables.paymentFailure.failureMessage,
-			source: tables.paymentFailure.source,
-		})
-		.from(tables.paymentFailure)
-		.where(eq(tables.paymentFailure.organizationId, orgId))
-		.orderBy(desc(tables.paymentFailure.createdAt))
-		.limit(50);
 
 	return c.json({
 		subscriber,
@@ -19034,8 +19486,8 @@ const getChatPlansSubscribers = createRoute({
 			tier: chatPlansTierSchema.optional(),
 			status: chatPlansStatusSchema.optional(),
 			utilization: chatPlansUtilizationSchema.optional(),
-			marginNegative: z.coerce.boolean().optional(),
-			showChurned: z.coerce.boolean().default(false).optional(),
+			marginNegative: booleanQueryParam.optional(),
+			showChurned: booleanQueryParam.optional(),
 			sortBy: chatPlansSortBySchema.default("subscribedSince").optional(),
 			sortOrder: sortOrderSchema.default("desc").optional(),
 		}),
@@ -19127,8 +19579,8 @@ const getChatPlansTimeseries = createRoute({
 	path: "/chat-plans/timeseries",
 	request: {
 		query: z.object({
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: isoDateQuerySchema.optional(),
+			to: isoDateQuerySchema.optional(),
 		}),
 	},
 	responses: {
@@ -19165,8 +19617,8 @@ const getChatPlansUsage = createRoute({
 	path: "/chat-plans/usage",
 	request: {
 		query: z.object({
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: isoDateQuerySchema.optional(),
+			to: isoDateQuerySchema.optional(),
 			limit: z.coerce.number().int().min(1).max(50).default(10).optional(),
 		}),
 	},
@@ -19217,6 +19669,7 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 	const utilizationFilter = query.utilization;
 	const marginNegative = query.marginNegative ?? false;
 	const showChurned = query.showChurned ?? false;
+	const includeChurned = showChurned || statusFilter === "churned";
 	const sortBy = query.sortBy ?? "subscribedSince";
 	const sortOrder = query.sortOrder ?? "desc";
 
@@ -19411,7 +19864,7 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 	// past chat_plan_start). Chat plans live on the dedicated Chat org, so
 	// restrict to kind='chat'.
 	conditions.push(eq(tables.organization.kind, "chat"));
-	if (showChurned) {
+	if (includeChurned) {
 		conditions.push(
 			or(
 				ne(tables.organization.chatPlan, "none"),
@@ -19559,7 +20012,7 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 			eq(tables.organization.id, allTimeRefundSub.organizationId),
 		);
 
-	const rows = await baseSelect
+	const rowsQuery = baseSelect
 		.where(whereClause)
 		.orderBy(orderFn(sortColumn), asc(tables.organization.id))
 		.limit(limit)
@@ -19586,10 +20039,9 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 		)
 		.leftJoin(ownerSub, eq(tables.organization.id, ownerSub.organizationId));
 
-	const [countRow] = await countSelect.where(whereClause);
-	const total = Number(countRow?.count ?? 0);
+	const countQuery = countSelect.where(whereClause);
 
-	const activeRows = await db
+	const activeRowsQuery = db
 		.select({
 			tier: tables.organization.chatPlan,
 			cancelled: tables.organization.chatPlanCancelled,
@@ -19610,6 +20062,132 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 			tables.organization.chatPlan,
 			tables.organization.chatPlanCancelled,
 		);
+
+	const churnedQuery = db
+		.select({
+			count: sql<number>`COUNT(DISTINCT ${tables.transaction.organizationId})`,
+		})
+		.from(tables.transaction)
+		.innerJoin(
+			tables.organization,
+			eq(tables.transaction.organizationId, tables.organization.id),
+		)
+		.where(
+			and(
+				eq(tables.transaction.type, "chat_plan_start"),
+				eq(tables.organization.kind, "chat"),
+				eq(tables.organization.chatPlan, "none"),
+			),
+		);
+
+	const startsQuery = db
+		.select({ count: sql<number>`COUNT(*)` })
+		.from(tables.transaction)
+		.where(
+			and(
+				eq(tables.transaction.type, "chat_plan_start"),
+				gte(tables.transaction.createdAt, monthStart),
+			),
+		);
+
+	const endsQuery = db
+		.select({ count: sql<number>`COUNT(*)` })
+		.from(tables.transaction)
+		.where(
+			and(
+				inArray(tables.transaction.type, ["chat_plan_cancel", "chat_plan_end"]),
+				gte(tables.transaction.createdAt, monthStart),
+			),
+		);
+
+	const refundOriginalTx = aliasedTable(
+		tables.transaction,
+		"chat_refund_original_tx",
+	);
+	const refundsQuery = db
+		.select({
+			count: sql<number>`COUNT(*)`,
+			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
+		})
+		.from(tables.transaction)
+		.innerJoin(
+			refundOriginalTx,
+			eq(tables.transaction.relatedTransactionId, refundOriginalTx.id),
+		)
+		.innerJoin(
+			tables.organization,
+			eq(tables.transaction.organizationId, tables.organization.id),
+		)
+		.where(
+			and(
+				eq(tables.transaction.type, "credit_refund"),
+				eq(tables.transaction.status, "completed"),
+				gte(tables.transaction.createdAt, monthStart),
+				eq(tables.organization.kind, "chat"),
+				inArray(refundOriginalTx.type, [...CHAT_PLAN_TX_TYPES]),
+			),
+		);
+
+	const utilQuery = db
+		.select({
+			totalUsed: sql<string>`COALESCE(SUM(CAST(${tables.organization.chatPlanCreditsUsed} AS NUMERIC)), 0)`,
+			totalLimit: sql<string>`COALESCE(SUM(CAST(${tables.organization.chatPlanCreditsLimit} AS NUMERIC)), 0)`,
+		})
+		.from(tables.organization)
+		.where(
+			and(
+				eq(tables.organization.kind, "chat"),
+				ne(tables.organization.chatPlan, "none"),
+				or(
+					isNull(tables.organization.chatPlanExpiresAt),
+					sql`${tables.organization.chatPlanExpiresAt} > NOW()`,
+				)!,
+			),
+		);
+
+	const universeQuery = db
+		.select({
+			totalCost: sql<string>`COALESCE(SUM(CAST(${realCostSub.realCost} AS NUMERIC)), 0)`,
+			totalMrr: sql<string>`COALESCE(SUM(${tierPriceExpr}), 0)`,
+		})
+		.from(tables.organization)
+		.leftJoin(
+			realCostSub,
+			eq(tables.organization.id, realCostSub.organizationId),
+		)
+		.where(
+			and(
+				eq(tables.organization.kind, "chat"),
+				ne(tables.organization.chatPlan, "none"),
+				or(
+					isNull(tables.organization.chatPlanExpiresAt),
+					sql`${tables.organization.chatPlanExpiresAt} > NOW()`,
+				)!,
+			),
+		);
+
+	const [
+		rows,
+		[countRow],
+		activeRows,
+		[churnedRow],
+		[startsRow],
+		[endsRow],
+		[refundsRow],
+		[utilRow],
+		[universeRow],
+	] = await Promise.all([
+		rowsQuery,
+		countQuery,
+		activeRowsQuery,
+		churnedQuery,
+		startsQuery,
+		endsQuery,
+		refundsQuery,
+		utilQuery,
+		universeQuery,
+	]);
+	const total = Number(countRow?.count ?? 0);
 
 	const activeByTier = { starter: 0, plus: 0, pro: 0 };
 	const cancellingByTier = { starter: 0, plus: 0, pro: 0 };
@@ -19639,117 +20217,17 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 	const cancelledPending =
 		cancellingByTier.starter + cancellingByTier.plus + cancellingByTier.pro;
 
-	const [churnedRow] = await db
-		.select({
-			count: sql<number>`COUNT(DISTINCT ${tables.transaction.organizationId})`,
-		})
-		.from(tables.transaction)
-		.innerJoin(
-			tables.organization,
-			eq(tables.transaction.organizationId, tables.organization.id),
-		)
-		.where(
-			and(
-				eq(tables.transaction.type, "chat_plan_start"),
-				eq(tables.organization.kind, "chat"),
-				eq(tables.organization.chatPlan, "none"),
-			),
-		);
 	const churned = Number(churnedRow?.count ?? 0);
-
-	const [startsRow] = await db
-		.select({ count: sql<number>`COUNT(*)` })
-		.from(tables.transaction)
-		.where(
-			and(
-				eq(tables.transaction.type, "chat_plan_start"),
-				gte(tables.transaction.createdAt, monthStart),
-			),
-		);
 	const startsThisMonth = Number(startsRow?.count ?? 0);
-
-	const [endsRow] = await db
-		.select({ count: sql<number>`COUNT(*)` })
-		.from(tables.transaction)
-		.where(
-			and(
-				inArray(tables.transaction.type, ["chat_plan_cancel", "chat_plan_end"]),
-				gte(tables.transaction.createdAt, monthStart),
-			),
-		);
 	const endsThisMonth = Number(endsRow?.count ?? 0);
-
-	const refundOriginalTx = aliasedTable(
-		tables.transaction,
-		"chat_refund_original_tx",
-	);
-	const [refundsRow] = await db
-		.select({
-			count: sql<number>`COUNT(*)`,
-			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
-		})
-		.from(tables.transaction)
-		.innerJoin(
-			refundOriginalTx,
-			eq(tables.transaction.relatedTransactionId, refundOriginalTx.id),
-		)
-		.innerJoin(
-			tables.organization,
-			eq(tables.transaction.organizationId, tables.organization.id),
-		)
-		.where(
-			and(
-				eq(tables.transaction.type, "credit_refund"),
-				eq(tables.transaction.status, "completed"),
-				gte(tables.transaction.createdAt, monthStart),
-				eq(tables.organization.kind, "chat"),
-				inArray(refundOriginalTx.type, [...CHAT_PLAN_TX_TYPES]),
-			),
-		);
 	const refundsThisMonth = Number(refundsRow?.count ?? 0);
 	const refundedAmountThisMonth = Number(refundsRow?.total ?? 0);
 
-	const [utilRow] = await db
-		.select({
-			totalUsed: sql<string>`COALESCE(SUM(CAST(${tables.organization.chatPlanCreditsUsed} AS NUMERIC)), 0)`,
-			totalLimit: sql<string>`COALESCE(SUM(CAST(${tables.organization.chatPlanCreditsLimit} AS NUMERIC)), 0)`,
-		})
-		.from(tables.organization)
-		.where(
-			and(
-				eq(tables.organization.kind, "chat"),
-				ne(tables.organization.chatPlan, "none"),
-				or(
-					isNull(tables.organization.chatPlanExpiresAt),
-					sql`${tables.organization.chatPlanExpiresAt} > NOW()`,
-				)!,
-			),
-		);
 	const totalUsed = Number(utilRow?.totalUsed ?? 0);
 	const totalLimit = Number(utilRow?.totalLimit ?? 0);
 	const weightedAvgUtilization =
 		totalLimit > 0 ? (totalUsed / totalLimit) * 100 : 0;
 
-	const [universeRow] = await db
-		.select({
-			totalCost: sql<string>`COALESCE(SUM(CAST(${realCostSub.realCost} AS NUMERIC)), 0)`,
-			totalMrr: sql<string>`COALESCE(SUM(${tierPriceExpr}), 0)`,
-		})
-		.from(tables.organization)
-		.leftJoin(
-			realCostSub,
-			eq(tables.organization.id, realCostSub.organizationId),
-		)
-		.where(
-			and(
-				eq(tables.organization.kind, "chat"),
-				ne(tables.organization.chatPlan, "none"),
-				or(
-					isNull(tables.organization.chatPlanExpiresAt),
-					sql`${tables.organization.chatPlanExpiresAt} > NOW()`,
-				)!,
-			),
-		);
 	const totalRealCostCycle = Number(universeRow?.totalCost ?? 0);
 	const totalMrrCycle = Number(universeRow?.totalMrr ?? 0);
 	const totalMargin = totalMrrCycle - totalRealCostCycle;
@@ -19857,8 +20335,8 @@ admin.openapi(getChatPlansTimeseries, async (c) => {
 	let startDate: Date;
 	let endDate: Date;
 	if (query.from && query.to) {
-		startDate = new Date(query.from + "T00:00:00.000Z");
-		endDate = new Date(query.to + "T23:59:59.999Z");
+		({ startDate, endDate } = parseIsoDayRange(query.from, query.to));
+		assertDailySeriesSpan(startDate, endDate);
 	} else {
 		const [oldest] = await db
 			.select({
@@ -19892,7 +20370,7 @@ admin.openapi(getChatPlansTimeseries, async (c) => {
 	// Sums `amount` (actual dollars paid). Deduplicated by (stripe_invoice_id,
 	// organization_id): the first invoice of every subscription triggers both a
 	// `chat_plan_start` and a `chat_plan_renewal` row for the same invoice.
-	const revenuePerDay = await db
+	const revenuePerDayQuery = db
 		.select({
 			date: sql<string>`DATE(${tables.transaction.createdAt})`.as("date"),
 			total:
@@ -19920,7 +20398,7 @@ admin.openapi(getChatPlansTimeseries, async (c) => {
 
 	// Refunds per day for Chat Plan transactions, netted out of revenue.
 	const originalTx = aliasedTable(tables.transaction, "chat_original_tx");
-	const refundsPerDay = await db
+	const refundsPerDayQuery = db
 		.select({
 			date: sql<string>`DATE(${tables.transaction.createdAt})`.as("date"),
 			total:
@@ -19953,7 +20431,7 @@ admin.openapi(getChatPlansTimeseries, async (c) => {
 	// Provider cost per day for projects belonging to orgs that are or were ever
 	// on a Chat Plan (currently chatPlan != 'none' OR have a historical
 	// chat_plan_start), scoped to chat orgs.
-	const costPerDay = await db
+	const costPerDayQuery = db
 		.select({
 			date: sql<string>`DATE(${projectHourlyStats.hourTimestamp})`.as("date"),
 			// Credits-mode cost only — BYOK usage is not a cost we bear.
@@ -19988,6 +20466,12 @@ admin.openapi(getChatPlansTimeseries, async (c) => {
 		)
 		.groupBy(sql`DATE(${projectHourlyStats.hourTimestamp})`)
 		.orderBy(asc(sql`DATE(${projectHourlyStats.hourTimestamp})`));
+
+	const [revenuePerDay, refundsPerDay, costPerDay] = await Promise.all([
+		revenuePerDayQuery,
+		refundsPerDayQuery,
+		costPerDayQuery,
+	]);
 
 	const revenueMap = new Map<string, number>();
 	for (const row of revenuePerDay) {
@@ -20058,8 +20542,7 @@ admin.openapi(getChatPlansUsage, async (c) => {
 	let startDate: Date;
 	let endDate: Date;
 	if (query.from && query.to) {
-		startDate = new Date(query.from + "T00:00:00.000Z");
-		endDate = new Date(query.to + "T23:59:59.999Z");
+		({ startDate, endDate } = parseIsoDayRange(query.from, query.to));
 	} else {
 		startDate = new Date(now);
 		startDate.setUTCDate(startDate.getUTCDate() - 30);
@@ -20093,7 +20576,7 @@ admin.openapi(getChatPlansUsage, async (c) => {
 		chatPlanOrgFilter,
 	);
 
-	const modelRows = await db
+	const modelRowsQuery = db
 		.select({
 			id: projectHourlyModelStats.usedModel,
 			requestCount:
@@ -20126,7 +20609,7 @@ admin.openapi(getChatPlansUsage, async (c) => {
 		)
 		.limit(limit);
 
-	const providerRows = await db
+	const providerRowsQuery = db
 		.select({
 			id: projectHourlyModelStats.usedProvider,
 			requestCount:
@@ -20165,7 +20648,7 @@ admin.openapi(getChatPlansUsage, async (c) => {
 		chatPlanOrgFilter,
 	);
 
-	const sourceRows = await db
+	const sourceRowsQuery = db
 		.select({
 			id: projectHourlySourceStats.source,
 			requestCount:
@@ -20197,6 +20680,12 @@ admin.openapi(getChatPlansUsage, async (c) => {
 			),
 		)
 		.limit(limit);
+
+	const [modelRows, providerRows, sourceRows] = await Promise.all([
+		modelRowsQuery,
+		providerRowsQuery,
+		sourceRowsQuery,
+	]);
 
 	const mapRow = (r: {
 		id: string | null;
@@ -20233,7 +20722,7 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 		throw new HTTPException(404, { message: "Subscriber not found" });
 	}
 
-	const owner = await db
+	const ownerQuery = db
 		.select({
 			userId: tables.user.id,
 			userName: tables.user.name,
@@ -20249,7 +20738,7 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 		)
 		.limit(1);
 
-	const [firstStartRow] = await db
+	const firstStartQuery = db
 		.select({
 			firstStart: sql<string>`MIN(${tables.transaction.createdAt})`,
 		})
@@ -20261,11 +20750,7 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 			),
 		);
 
-	if (org.chatPlan === "none" && !firstStartRow?.firstStart) {
-		throw new HTTPException(404, { message: "Subscriber not found" });
-	}
-
-	const [tierChangesRow] = await db
+	const tierChangesQuery = db
 		.select({
 			count: sql<number>`COUNT(*)`,
 		})
@@ -20280,8 +20765,8 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 			),
 		);
 
-	const [realCostRow] = org.chatPlanBillingCycleStart
-		? await db
+	const realCostQuery = org.chatPlanBillingCycleStart
+		? db
 				.select({
 					total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
 				})
@@ -20299,13 +20784,9 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 						),
 					),
 				)
-		: [{ total: "0" }];
+		: Promise.resolve([{ total: "0" }]);
 
-	const realCost = Number(realCostRow?.total ?? 0);
-	const mrr = chatTierPriceOf(org.chatPlan);
-	const margin = mrr - realCost;
-
-	const [allTimeCostRow] = await db
+	const allTimeCostQuery = db
 		.select({
 			total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
 		})
@@ -20315,9 +20796,8 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 			eq(projectHourlyStats.projectId, tables.project.id),
 		)
 		.where(eq(tables.project.organizationId, orgId));
-	const allTimeCost = Number(allTimeCostRow?.total ?? 0);
 
-	const [allTimeRevenueRow] = await db
+	const allTimeRevenueQuery = db
 		.select({
 			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
 		})
@@ -20335,7 +20815,7 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 		tables.transaction,
 		"chat_detail_refund_original_tx",
 	);
-	const [allTimeRefundRow] = await db
+	const allTimeRefundQuery = db
 		.select({
 			total: sql<string>`COALESCE(SUM(CAST(${tables.transaction.amount} AS NUMERIC)), 0)`,
 		})
@@ -20353,6 +20833,92 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 			),
 		);
 
+	const lastFailureQuery = db
+		.select({
+			lastFailureAt: sql<string>`MAX(${tables.paymentFailure.createdAt})`,
+		})
+		.from(tables.paymentFailure)
+		.where(eq(tables.paymentFailure.organizationId, orgId));
+
+	const transactionsQuery = db
+		.select({
+			id: tables.transaction.id,
+			createdAt: tables.transaction.createdAt,
+			type: tables.transaction.type,
+			amount: tables.transaction.amount,
+			creditAmount: tables.transaction.creditAmount,
+			currency: tables.transaction.currency,
+			status: tables.transaction.status,
+			description: tables.transaction.description,
+		})
+		.from(tables.transaction)
+		.where(
+			and(
+				eq(tables.transaction.organizationId, orgId),
+				inArray(tables.transaction.type, [
+					"chat_plan_start",
+					"chat_plan_upgrade",
+					"chat_plan_downgrade",
+					"chat_plan_cancel",
+					"chat_plan_resume",
+					"chat_plan_end",
+					"chat_plan_renewal",
+				]),
+			),
+		)
+		.orderBy(desc(tables.transaction.createdAt))
+		.limit(100);
+
+	const paymentFailuresQuery = db
+		.select({
+			id: tables.paymentFailure.id,
+			createdAt: tables.paymentFailure.createdAt,
+			amount: tables.paymentFailure.amount,
+			currency: tables.paymentFailure.currency,
+			declineCode: tables.paymentFailure.declineCode,
+			failureMessage: tables.paymentFailure.failureMessage,
+			source: tables.paymentFailure.source,
+		})
+		.from(tables.paymentFailure)
+		.where(eq(tables.paymentFailure.organizationId, orgId))
+		.orderBy(desc(tables.paymentFailure.createdAt))
+		.limit(50);
+
+	// Without a current tier, eligibility hinges on a historical start; settle
+	// it before the detail queries so a former non-subscriber gets a plain 404.
+	const firstStartRows = org.chatPlan === "none" ? await firstStartQuery : null;
+	if (firstStartRows && !firstStartRows[0]?.firstStart) {
+		throw new HTTPException(404, { message: "Subscriber not found" });
+	}
+
+	const [
+		owner,
+		[firstStartRow],
+		[tierChangesRow],
+		[realCostRow],
+		[allTimeCostRow],
+		[allTimeRevenueRow],
+		[allTimeRefundRow],
+		[lastFailureRow],
+		transactions,
+		paymentFailures,
+	] = await Promise.all([
+		ownerQuery,
+		firstStartRows ?? firstStartQuery,
+		tierChangesQuery,
+		realCostQuery,
+		allTimeCostQuery,
+		allTimeRevenueQuery,
+		allTimeRefundQuery,
+		lastFailureQuery,
+		transactionsQuery,
+		paymentFailuresQuery,
+	]);
+
+	const realCost = Number(realCostRow?.total ?? 0);
+	const mrr = chatTierPriceOf(org.chatPlan);
+	const margin = mrr - realCost;
+	const allTimeCost = Number(allTimeCostRow?.total ?? 0);
 	const allTimeRevenue =
 		Number(allTimeRevenueRow?.total ?? 0) -
 		Number(allTimeRefundRow?.total ?? 0);
@@ -20378,13 +20944,6 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 				),
 			)
 		: null;
-
-	const [lastFailureRow] = await db
-		.select({
-			lastFailureAt: sql<string>`MAX(${tables.paymentFailure.createdAt})`,
-		})
-		.from(tables.paymentFailure)
-		.where(eq(tables.paymentFailure.organizationId, orgId));
 
 	const hasPaymentIssue = org.subscriptionPaymentStatus === "past_due";
 
@@ -20427,50 +20986,6 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 			: null,
 		createdAt: org.createdAt.toISOString(),
 	};
-
-	const transactions = await db
-		.select({
-			id: tables.transaction.id,
-			createdAt: tables.transaction.createdAt,
-			type: tables.transaction.type,
-			amount: tables.transaction.amount,
-			creditAmount: tables.transaction.creditAmount,
-			currency: tables.transaction.currency,
-			status: tables.transaction.status,
-			description: tables.transaction.description,
-		})
-		.from(tables.transaction)
-		.where(
-			and(
-				eq(tables.transaction.organizationId, orgId),
-				inArray(tables.transaction.type, [
-					"chat_plan_start",
-					"chat_plan_upgrade",
-					"chat_plan_downgrade",
-					"chat_plan_cancel",
-					"chat_plan_resume",
-					"chat_plan_end",
-					"chat_plan_renewal",
-				]),
-			),
-		)
-		.orderBy(desc(tables.transaction.createdAt))
-		.limit(100);
-
-	const paymentFailures = await db
-		.select({
-			id: tables.paymentFailure.id,
-			createdAt: tables.paymentFailure.createdAt,
-			amount: tables.paymentFailure.amount,
-			currency: tables.paymentFailure.currency,
-			declineCode: tables.paymentFailure.declineCode,
-			failureMessage: tables.paymentFailure.failureMessage,
-			source: tables.paymentFailure.source,
-		})
-		.from(tables.paymentFailure)
-		.where(eq(tables.paymentFailure.organizationId, orgId))
-		.orderBy(desc(tables.paymentFailure.createdAt))
-		.limit(50);
 
 	return c.json({
 		subscriber,

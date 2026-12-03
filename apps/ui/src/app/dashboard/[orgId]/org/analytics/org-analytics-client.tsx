@@ -42,10 +42,12 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageMode } from "@/lib/usage-mode";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import {
 	OrganizationUsageTimeseries,
 	useUsageTimeseriesControls,
@@ -154,11 +156,11 @@ export function OrgAnalyticsClient() {
 	const { user } = useUser();
 	const { data: teamData } = useTeamMembers(organizationId);
 
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 	const currentUserRole = teamData?.members.find(
 		(member) => member.userId === user?.id,
 	)?.role;
-	const isAdmin = currentUserRole === "owner" || currentUserRole === "admin";
+	const isAdmin = isOrganizationAdmin(currentUserRole);
 	// Distinguish "membership still loading" from "not an admin" so we don't flash
 	// the denial card before team membership resolves.
 	const membershipLoading = isEnterprise && (!teamData || !user);

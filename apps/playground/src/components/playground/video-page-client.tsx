@@ -163,7 +163,7 @@ export default function VideoPageClient({
 		() => mapModels(videoGenModels, providers),
 		[videoGenModels, providers],
 	);
-	const [availableModels] = useState<ComboboxModel[]>(mapped);
+	const availableModels = mapped;
 
 	const [selectedModels, setSelectedModels] = useState<string[]>(() => {
 		const modelParam = searchParams.get("model");
@@ -240,7 +240,9 @@ export default function VideoPageClient({
 			(item) => {
 				const inputPreviews: { src: string; label: string }[] = [];
 				const inputImageUrl = (index: number) =>
-					`${config.apiUrl}/playground/video-history/${item.id}/input-image/${index}`;
+					// `v` changes the URL whenever the response headers change, since
+					// these responses are cached as immutable.
+					`${config.apiUrl}/playground/video-history/${item.id}/input-image/${index}?v=2`;
 				if (item.hasStartFrame) {
 					inputPreviews.push({
 						src: inputImageUrl(inputPreviews.length),
@@ -404,6 +406,7 @@ export default function VideoPageClient({
 			ensuredProjectRef.current = null;
 			return;
 		}
+		const controller = new AbortController();
 		const ensureKey = async () => {
 			if (!selectedOrganization) {
 				return;
@@ -417,8 +420,9 @@ export default function VideoPageClient({
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({ projectId }),
+					signal: controller.signal,
 				});
-				if (response.ok && selectedProject.id === projectId) {
+				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;
 				}
 			} catch {
@@ -426,6 +430,7 @@ export default function VideoPageClient({
 			}
 		};
 		void ensureKey();
+		return () => controller.abort();
 	}, [isAuthenticated, selectedOrganization, selectedProject]);
 
 	// Cleanup abort controllers on unmount. Runs are canceled first so a save
@@ -552,10 +557,7 @@ export default function VideoPageClient({
 
 	// Sync URL → state for back/forward navigation
 	useEffect(() => {
-		if (videoIdFromUrl !== selectedItemId) {
-			setSelectedItemId(videoIdFromUrl);
-		}
-		// eslint-disable-next-line react-hooks/exhaustive-deps
+		setSelectedItemId(videoIdFromUrl);
 	}, [videoIdFromUrl]);
 
 	const lastRestoredIdRef = useRef<string | null>(null);
@@ -704,10 +706,12 @@ export default function VideoPageClient({
 				videoSize,
 				videoDuration,
 				inputImageCount,
+				referenceVideos.length,
 			),
 		[
 			comparisonMode,
 			inputImageCount,
+			referenceVideos.length,
 			selectedModels,
 			videoDuration,
 			videoGenModels,
@@ -782,11 +786,8 @@ export default function VideoPageClient({
 	}, [selectedModels]);
 
 	const getModelName = useCallback(
-		(modelId: string) => {
-			const model = availableModels.find((m) => m.id === modelId);
-			return model?.name ?? modelId;
-		},
-		[availableModels],
+		(modelId: string) => availableModelsById.get(modelId)?.name ?? modelId,
+		[availableModelsById],
 	);
 
 	const updateGalleryModel = useCallback(

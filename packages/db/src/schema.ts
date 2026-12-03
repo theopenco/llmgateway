@@ -27,6 +27,7 @@ import type { errorDetails, tools, toolChoice, toolResults } from "./types.js";
 import type {
 	Quantization,
 	ProviderApiFormat,
+	RequestApiFormat,
 	ToolChoiceMode,
 	WebSearchFormat,
 	ProviderAccessRestriction,
@@ -276,10 +277,11 @@ export const organization = snakeCase.table(
 		// small base64 data URL (raster image only, resized client-side) so no
 		// object storage is needed. Null = no logo, UI falls back to initials.
 		logo: text(),
-		// Opaque, random per-organization identifier that was forwarded to
-		// providers as the abuse-attribution identifier before the per-key
-		// `api_key.safety_identifier` replaced it. Kept, unique, so abuse reports
-		// quoting an older value still map back to exactly one organization.
+		// Opaque, random per-organization identifier forwarded to providers as the
+		// abuse-attribution identifier (OpenAI `safety_identifier`, Anthropic
+		// `metadata.user_id`), stable across API keys and key rotation. Unique, so
+		// a provider abuse report maps back to exactly one organization. Not the
+		// org id, which appears in dashboard URLs and API responses.
 		safetyIdentifier: text()
 			.notNull()
 			.default(sql`'org_' || replace(gen_random_uuid()::text, '-', '')`),
@@ -319,6 +321,10 @@ export const organization = snakeCase.table(
 		// (free/pro = 10, enterprise = 250). When set, this takes precedence for
 		// enforcement of the org-wide cap on non-deleted projects.
 		projectLimit: integer(),
+		// Enterprise feature keys (ENTERPRISE_FEATURES in @llmgateway/shared)
+		// granted on the hosted service. Explicit and frozen: keys added later are
+		// not granted automatically. NULL or empty = none.
+		enterpriseFeatures: text().array(),
 		subscriptionCancelled: boolean().notNull().default(false),
 		trialStartDate: timestamp(),
 		trialEndDate: timestamp(),
@@ -349,6 +355,9 @@ export const organization = snakeCase.table(
 		// "developer". Stored lowercase, no leading "@". Unique so a domain can
 		// only be claimed by one organization.
 		ssoAutoJoinDomain: text(),
+		// Engine the gateway searches with for providers without native web
+		// search (GATEWAY_WEB_SEARCH_ENGINES). Null = the default engine.
+		webSearchEngine: text(),
 		status: text({
 			enum: ["active", "inactive", "deleted"],
 		}).default("active"),
@@ -613,11 +622,21 @@ export const referral = snakeCase.table(
 		index("referral_referrer_organization_id_idx").on(
 			table.referrerOrganizationId,
 		),
-		index("referral_referred_organization_id_idx").on(
-			table.referredOrganizationId,
-		),
 	],
 );
+
+// Channels a `transaction.paymentMethod` can record. Plain text column, so
+// adding a value needs no migration.
+export const transactionPaymentMethods = [
+	"wire",
+	"crypto",
+	"paypal",
+	"other",
+	"card",
+] as const;
+
+export type TransactionPaymentMethod =
+	(typeof transactionPaymentMethods)[number];
 
 export const transaction = snakeCase.table(
 	"transaction",
@@ -705,11 +724,13 @@ export const transaction = snakeCase.table(
 		description: text(),
 		relatedTransactionId: text(),
 		refundReason: text(),
-		// Off-Stripe payment channel, set on `credit_manual_payment` and
+		// Payment channel, set on `credit_manual_payment` and
 		// `enterprise_license_fee` rows so revenue can be reconciled per channel.
-		// Stripe-settled rows leave this null — the payment method lives in Stripe.
+		// `card` marks an enterprise fee charged to a saved card through a Stripe
+		// invoice (recorded by the invoice webhook). Other Stripe-settled rows
+		// leave this null — the payment method lives in Stripe.
 		paymentMethod: text({
-			enum: ["wire", "crypto", "paypal", "other"],
+			enum: transactionPaymentMethods,
 		}),
 		// Free-form identifier for the payment on its own channel — a bank wire
 		// reference, an on-chain transaction hash, a PayPal transaction id. Set
@@ -739,6 +760,14 @@ export const transaction = snakeCase.table(
 		uniqueIndex("transaction_stripe_invoice_id_unique")
 			.on(table.stripeInvoiceId)
 			.where(sql`${table.stripeInvoiceId} IS NOT NULL`),
+		// Backstop for top-up idempotency: at most one completed credit_topup
+		// row per PaymentIntent, even if app-level locking is bypassed. Failed
+		// attempts don't count, so a payment can fail and later succeed.
+		uniqueIndex("transaction_credit_topup_payment_intent_unique")
+			.on(table.stripePaymentIntentId)
+			.where(
+				sql`${table.type} = 'credit_topup' AND ${table.status} = 'completed'`,
+			),
 	],
 );
 
@@ -781,9 +810,6 @@ export const devPlanCancellationFeedback = snakeCase.table(
 			table.organizationId,
 			table.devPlanStripeSubscriptionId,
 		),
-		index("dev_plan_cancellation_feedback_organization_id_idx").on(
-			table.organizationId,
-		),
 	],
 );
 
@@ -821,9 +847,6 @@ export const chatPlanCancellationFeedback = snakeCase.table(
 		uniqueIndex("chat_plan_cancellation_feedback_org_sub_unique").on(
 			table.organizationId,
 			table.chatPlanStripeSubscriptionId,
-		),
-		index("chat_plan_cancellation_feedback_organization_id_idx").on(
-			table.organizationId,
 		),
 	],
 );
@@ -1022,10 +1045,7 @@ export const emailUnsubscribe = snakeCase.table(
 			.notNull()
 			.default("one_click"),
 	},
-	(table) => [
-		unique().on(table.email, table.category),
-		index("email_unsubscribe_email_idx").on(table.email),
-	],
+	(table) => [unique().on(table.email, table.category)],
 );
 
 export const followUpEmail = snakeCase.table(
@@ -1047,10 +1067,7 @@ export const followUpEmail = snakeCase.table(
 		}).notNull(),
 		sentTo: text().notNull(),
 	},
-	(table) => [
-		unique().on(table.organizationId, table.emailType),
-		index("follow_up_email_organization_id_idx").on(table.organizationId),
-	],
+	(table) => [unique().on(table.organizationId, table.emailType)],
 );
 
 export const paymentFailure = snakeCase.table(
@@ -1099,8 +1116,16 @@ export const enterpriseContactSubmission = snakeCase.table(
 		clientTimestampMs: text(),
 		ipAddress: text(),
 		userAgent: text(),
+		// "unconfirmed": passed spam checks, waiting for the submitter to confirm
+		// their email before it reaches sales.
 		spamFilterStatus: text({
-			enum: ["pending", "rejected", "delivered", "delivery_failed"],
+			enum: [
+				"pending",
+				"rejected",
+				"unconfirmed",
+				"delivered",
+				"delivery_failed",
+			],
 		})
 			.notNull()
 			.default("pending"),
@@ -1238,9 +1263,10 @@ export const crmActivity = snakeCase.table(
 		// Tasks only: when it is due and when it was ticked off.
 		dueAt: timestamp(),
 		completedAt: timestamp(),
-		// Idempotency key for activities mirrored from an integration:
-		// `gmail:<messageId>` for mail sent from the CRM, `calendly:<eventUri>`
-		// for scheduled meetings, so repeated syncs and webhooks never duplicate.
+		// Idempotency key for activities created from another record:
+		// `gmail:<messageId>` for mail sent from the CRM, `gcal:<uid>` for
+		// held meetings, `lead:<submissionId>` for an inquiry's follow-up, so
+		// repeated syncs never duplicate.
 		externalRef: text(),
 	},
 	(table) => [
@@ -1254,13 +1280,13 @@ export const crmActivity = snakeCase.table(
 	],
 );
 
-export const CRM_INTEGRATION_PROVIDERS = ["gmail", "calendly"] as const;
+export const CRM_INTEGRATION_PROVIDERS = ["gmail"] as const;
 export type CrmIntegrationProvider = (typeof CRM_INTEGRATION_PROVIDERS)[number];
 
-// A mailbox or Calendly user connected to the CRM by an admin. Credentials
-// are sealed with the connector cipher; `shared` lets other admins send mail
-// or offer booking links from it (contact@ is shared, personal inboxes are
-// not). Threads with CRM contacts are readable from every connection.
+// A mailbox connected to the CRM by an admin. Credentials are sealed with the
+// connector cipher; `shared` lets other admins send mail from it (contact@ is
+// shared, personal inboxes are not). Threads and meetings with CRM contacts
+// are readable from every connection.
 export const crmIntegration = snakeCase.table(
 	"crm_integration",
 	{
@@ -1274,11 +1300,9 @@ export const crmIntegration = snakeCase.table(
 		userId: text()
 			.notNull()
 			.references(() => user.id, { onDelete: "cascade" }),
-		// Mailbox address or Calendly account email.
+		// Mailbox address.
 		accountEmail: text().notNull(),
 		displayName: text(),
-		// Calendly user URI; Gmail leaves it null.
-		externalId: text(),
 		credentials: text().notNull(),
 		shared: boolean().notNull().default(false),
 	},
@@ -1288,6 +1312,187 @@ export const crmIntegration = snakeCase.table(
 			table.accountEmail,
 		),
 	],
+);
+
+export const GROWTH_CHANNELS = [
+	"cold_email",
+	"newsletter",
+	"directory",
+	"podcast",
+	"community",
+	"partnership",
+	"influencer",
+] as const;
+export type GrowthChannel = (typeof GROWTH_CHANNELS)[number];
+
+export const GROWTH_PROSPECT_STATUSES = [
+	"new",
+	"contacted",
+	"replied",
+	"negotiating",
+	"won",
+	"lost",
+	"unresponsive",
+	// Set from Resend events and unsubscribes; sends to these are refused.
+	"bounced",
+	"unsubscribed",
+] as const;
+export type GrowthProspectStatus = (typeof GROWTH_PROSPECT_STATUSES)[number];
+
+export const GROWTH_TOUCH_KINDS = ["sent", "reply", "note", "status"] as const;
+export type GrowthTouchKind = (typeof GROWTH_TOUCH_KINDS)[number];
+
+export interface GrowthSequenceStep {
+	// Days to wait after the previous touch before this step is due.
+	delayDays: number;
+	subject: string;
+	body: string;
+}
+
+// Outbound growth: a campaign is one outreach motion (an enterprise cold
+// email sequence, a newsletter sponsorship push, a directory sweep) with the
+// email steps it sends; prospects are the companies, newsletters, directories
+// or communities it targets; touches log every send, reply and status change.
+export const growthCampaign = snakeCase.table("growth_campaign", {
+	id: text().primaryKey().notNull().$defaultFn(shortid),
+	createdAt: timestamp().notNull().defaultNow(),
+	updatedAt: timestamp()
+		.notNull()
+		.defaultNow()
+		.$onUpdate(() => new Date()),
+	name: text().notNull(),
+	channel: text({ enum: GROWTH_CHANNELS }).notNull(),
+	status: text({ enum: ["active", "paused", "done"] })
+		.notNull()
+		.default("active"),
+	goal: text(),
+	ownerEmail: text(),
+	// utm_campaign appended to links sent in this campaign, for attribution.
+	utmCampaign: text(),
+	sequence: json().$type<GrowthSequenceStep[]>().notNull().default([]),
+	// Set for campaigns created from a built-in playbook, so loading it again
+	// reuses the campaign instead of creating a duplicate.
+	playbookKey: text().unique(),
+});
+
+export const growthProspect = snakeCase.table(
+	"growth_prospect",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		campaignId: text().references(() => growthCampaign.id, {
+			onDelete: "set null",
+		}),
+		channel: text({ enum: GROWTH_CHANNELS }).notNull(),
+		name: text().notNull(),
+		url: text(),
+		category: text(),
+		contactName: text(),
+		contactEmail: text(),
+		// Subscribers, members or followers, as reported by the target.
+		audienceSize: integer(),
+		status: text({ enum: GROWTH_PROSPECT_STATUSES }).notNull().default("new"),
+		priority: text({ enum: ["low", "medium", "high"] })
+			.notNull()
+			.default("medium"),
+		// Sequence steps already sent.
+		sequenceStep: integer().notNull().default(0),
+		lastContactedAt: timestamp(),
+		nextFollowUpAt: timestamp(),
+		repliedAt: timestamp(),
+		wonAt: timestamp(),
+		// Listing or sponsorship price in USD, when the target charges.
+		cost: decimal(),
+		ownerEmail: text(),
+		notes: text(),
+		// Enterprise CRM account this prospect was promoted to.
+		crmAccountId: text(),
+		// Stable key for playbook targets, so loading a playbook twice never
+		// duplicates them.
+		externalKey: text().unique(),
+	},
+	(table) => [
+		index("growth_prospect_status_idx").on(table.channel, table.status),
+		index("growth_prospect_follow_up_idx")
+			.on(table.nextFollowUpAt)
+			.where(sql`next_follow_up_at IS NOT NULL`),
+		index("growth_prospect_campaign_id_idx").on(table.campaignId),
+		// One prospect per contact email in a campaign, and among prospects
+		// without one; rows without an email are never duplicates.
+		uniqueIndex("growth_prospect_campaign_email_idx")
+			.on(table.campaignId, table.contactEmail)
+			.where(sql`campaign_id IS NOT NULL AND contact_email IS NOT NULL`),
+		uniqueIndex("growth_prospect_unassigned_email_idx")
+			.on(table.contactEmail)
+			.where(sql`campaign_id IS NULL AND contact_email IS NOT NULL`),
+	],
+);
+
+export const growthTouch = snakeCase.table(
+	"growth_touch",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		prospectId: text()
+			.notNull()
+			.references(() => growthProspect.id, { onDelete: "cascade" }),
+		kind: text({ enum: GROWTH_TOUCH_KINDS }).notNull(),
+		// Sequence step number for sends (1-based).
+		step: integer(),
+		subject: text(),
+		body: text(),
+		authorEmail: text(),
+		// Resend email id for sends delivered through Resend, so delivery
+		// events (bounces, complaints) map back to the prospect.
+		messageId: text(),
+		// Svix id of the Resend webhook delivery that recorded this touch, so a
+		// retried delivery is recorded once.
+		eventId: text(),
+	},
+	(table) => [
+		index("growth_touch_prospect_id_idx").on(table.prospectId, table.createdAt),
+		index("growth_touch_created_at_idx").on(table.createdAt),
+		uniqueIndex("growth_touch_message_id_idx")
+			.on(table.messageId)
+			.where(sql`message_id IS NOT NULL`),
+		uniqueIndex("growth_touch_event_id_idx")
+			.on(table.eventId)
+			.where(sql`event_id IS NOT NULL`),
+	],
+);
+
+export const GROWTH_SEND_MODES = ["live", "dry_run", "manual"] as const;
+export type GrowthSendMode = (typeof GROWTH_SEND_MODES)[number];
+
+// Every outreach email: "live" through Resend, "dry_run" recorded without
+// mailing, "manual" sent by hand and logged. It outlives its prospect, so the
+// daily send cap and send totals stay right after a prospect is deleted. A
+// live row is written before Resend is called and holds a slot under the
+// daily cap; messageId is set once Resend accepts the email. createdAt is the
+// first attempt; attemptedAt the latest, which the cap and totals count by.
+export const growthSend = snakeCase.table(
+	"growth_send",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		prospectId: text().references(() => growthProspect.id, {
+			onDelete: "set null",
+		}),
+		campaignId: text().references(() => growthCampaign.id, {
+			onDelete: "set null",
+		}),
+		attemptedAt: timestamp().notNull().defaultNow(),
+		mode: text({ enum: GROWTH_SEND_MODES }).notNull(),
+		step: integer(),
+		// Resend idempotency key of a live send: one row per prospect step.
+		idempotencyKey: text().unique(),
+		messageId: text(),
+	},
+	(table) => [index("growth_send_attempted_at_idx").on(table.attemptedAt)],
 );
 
 export const providerListingRequest = snakeCase.table(
@@ -1486,7 +1691,6 @@ export const userProject = snakeCase.table(
 			table.userOrganizationId,
 			table.projectId,
 		),
-		index("user_project_user_organization_id_idx").on(table.userOrganizationId),
 		index("user_project_project_id_idx").on(table.projectId),
 	],
 );
@@ -1591,7 +1795,6 @@ export const organizationTeamProject = snakeCase.table(
 			table.teamId,
 			table.projectId,
 		),
-		index("organization_team_project_team_id_idx").on(table.teamId),
 		index("organization_team_project_project_id_idx").on(table.projectId),
 	],
 );
@@ -1639,7 +1842,6 @@ export const endCustomer = snakeCase.table(
 			table.mode,
 		),
 		index("end_customer_organization_id_idx").on(table.organizationId),
-		index("end_customer_project_id_idx").on(table.projectId),
 	],
 );
 
@@ -1934,21 +2136,11 @@ export const apiKey = snakeCase.table(
 		createdBy: text()
 			.notNull()
 			.references(() => user.id, { onDelete: "cascade" }),
-		// Opaque, random per-key identifier forwarded to providers as the
-		// abuse-attribution identifier (OpenAI `safety_identifier`, Anthropic
-		// `metadata.user_id`), so a provider abuse report maps back to exactly one
-		// API key. Not the key id, which appears in dashboard URLs and API
-		// responses. Database-generated so every insert path gets one.
-		safetyIdentifier: text()
-			.notNull()
-			.default(sql`'key_' || replace(gen_random_uuid()::text, '-', '')`),
 	},
 	(table) => [
 		index("api_key_project_id_idx").on(table.projectId),
 		index("api_key_created_by_idx").on(table.createdBy),
 		index("api_key_key_type_expires_at_idx").on(table.keyType, table.expiresAt),
-		// Reverse lookup for provider abuse reports, which quote the identifier.
-		uniqueIndex("api_key_safety_identifier_uidx").on(table.safetyIdentifier),
 		uniqueIndex("api_key_end_user_customer_wallet_unique")
 			.on(table.endCustomerWalletId)
 			.where(
@@ -1960,6 +2152,28 @@ export const apiKey = snakeCase.table(
 		),
 	],
 );
+
+export const IAM_RULE_TYPES = [
+	"allow_models",
+	"deny_models",
+	"allow_pricing",
+	"deny_pricing",
+	"allow_providers",
+	"deny_providers",
+	"allow_ip_cidrs",
+	"deny_ip_cidrs",
+] as const;
+
+export type IamRuleType = (typeof IAM_RULE_TYPES)[number];
+
+export interface IamRuleValue {
+	models?: string[];
+	providers?: string[];
+	pricingType?: "free" | "paid";
+	maxInputPrice?: number;
+	maxOutputPrice?: number;
+	ipCidrs?: string[];
+}
 
 export const apiKeyIamRule = snakeCase.table(
 	"api_key_iam_rule",
@@ -1973,28 +2187,8 @@ export const apiKeyIamRule = snakeCase.table(
 		apiKeyId: text()
 			.notNull()
 			.references(() => apiKey.id, { onDelete: "cascade" }),
-		ruleType: text({
-			enum: [
-				"allow_models",
-				"deny_models",
-				"allow_pricing",
-				"deny_pricing",
-				"allow_providers",
-				"deny_providers",
-				"allow_ip_cidrs",
-				"deny_ip_cidrs",
-			],
-		}).notNull(),
-		ruleValue: json()
-			.$type<{
-				models?: string[];
-				providers?: string[];
-				pricingType?: "free" | "paid";
-				maxInputPrice?: number;
-				maxOutputPrice?: number;
-				ipCidrs?: string[];
-			}>()
-			.notNull(),
+		ruleType: text({ enum: IAM_RULE_TYPES }).notNull(),
+		ruleValue: json().$type<IamRuleValue>().notNull(),
 		status: text({
 			enum: ["active", "inactive"],
 		})
@@ -2025,28 +2219,8 @@ export const userIamRule = snakeCase.table(
 		userOrganizationId: text()
 			.notNull()
 			.references(() => userOrganization.id, { onDelete: "cascade" }),
-		ruleType: text({
-			enum: [
-				"allow_models",
-				"deny_models",
-				"allow_pricing",
-				"deny_pricing",
-				"allow_providers",
-				"deny_providers",
-				"allow_ip_cidrs",
-				"deny_ip_cidrs",
-			],
-		}).notNull(),
-		ruleValue: json()
-			.$type<{
-				models?: string[];
-				providers?: string[];
-				pricingType?: "free" | "paid";
-				maxInputPrice?: number;
-				maxOutputPrice?: number;
-				ipCidrs?: string[];
-			}>()
-			.notNull(),
+		ruleType: text({ enum: IAM_RULE_TYPES }).notNull(),
+		ruleValue: json().$type<IamRuleValue>().notNull(),
 		status: text({
 			enum: ["active", "inactive"],
 		})
@@ -2076,28 +2250,8 @@ export const organizationTeamIamRule = snakeCase.table(
 		teamId: text()
 			.notNull()
 			.references(() => organizationTeam.id, { onDelete: "cascade" }),
-		ruleType: text({
-			enum: [
-				"allow_models",
-				"deny_models",
-				"allow_pricing",
-				"deny_pricing",
-				"allow_providers",
-				"deny_providers",
-				"allow_ip_cidrs",
-				"deny_ip_cidrs",
-			],
-		}).notNull(),
-		ruleValue: json()
-			.$type<{
-				models?: string[];
-				providers?: string[];
-				pricingType?: "free" | "paid";
-				maxInputPrice?: number;
-				maxOutputPrice?: number;
-				ipCidrs?: string[];
-			}>()
-			.notNull(),
+		ruleType: text({ enum: IAM_RULE_TYPES }).notNull(),
+		ruleValue: json().$type<IamRuleValue>().notNull(),
 		status: text({ enum: ["active", "inactive"] })
 			.notNull()
 			.default("active"),
@@ -2136,10 +2290,23 @@ export const masterKey = snakeCase.table(
 	},
 	(table) => [
 		index("master_key_organization_id_idx").on(table.organizationId),
-		index("master_key_token_hash_idx").on(table.tokenHash),
 		index("master_key_created_by_idx").on(table.createdBy),
 	],
 );
+
+/** One model's caps on a provider key; a NULL or missing window is uncapped. */
+export interface ProviderKeyModelRateLimit {
+	maxRpm?: number | null;
+	maxRpd?: number | null;
+	maxTpm?: number | null;
+	maxTpd?: number | null;
+}
+
+/** Per-model provider key caps, keyed by canonical model id. */
+export type ProviderKeyModelRateLimits = Record<
+	string,
+	ProviderKeyModelRateLimit
+>;
 
 export interface ProviderKeyOptions {
 	aws_bedrock_region_prefix?: "us." | "global." | "eu." | "apac.";
@@ -2161,17 +2328,30 @@ export interface ProviderKeyOptions {
 	azure_deployment_type?: "openai" | "ai-foundry";
 	azure_validation_model?: string;
 	azure_deployment_name?: string;
-	azure_ai_foundry_resource?: string;
-	azure_ai_foundry_api_version?: string;
 	azure_anthropic_resource?: string;
-	alibaba_region?: "singapore" | "eu-frankfurt" | "us-virginia" | "cn-beijing";
+	alibaba_region?:
+		| "singapore"
+		| "eu-frankfurt"
+		| "us-virginia"
+		| "cn-beijing"
+		| "cn-hongkong"
+		| "ap-tokyo";
 	/**
 	 * Model Studio workspace id, required for regions served only by the
 	 * workspace-dedicated `{WorkspaceId}.<region>.maas.aliyuncs.com` host
-	 * (Frankfurt). Ignored by regions that have a shared DashScope domain.
+	 * (Frankfurt, Hong Kong, Tokyo). Ignored by regions that have a shared
+	 * DashScope domain.
 	 */
 	alibaba_workspace_id?: string;
-	aws_mantle_region?: "us-east-1" | "us-east-2" | "us-west-2";
+	aws_mantle_region?:
+		| "us-east-1"
+		| "us-east-2"
+		| "us-west-2"
+		| "eu-north-1"
+		| "eu-central-1"
+		| "eu-west-1"
+		| "eu-west-2"
+		| "ap-northeast-1";
 	google_vertex_project_id?: string;
 	google_vertex_token_type?: "api-key" | "oauth";
 	vertex_openai_project_id?: string;
@@ -2280,6 +2460,11 @@ export const providerKey = snakeCase.table(
 		variant: text({ enum: ["default", "enterprise", "plans"] })
 			.notNull()
 			.default("default"),
+		// Managed only: organizations this credential is dedicated to. An
+		// organization with an active dedicated credential for the provider uses
+		// only those for its credits-mode traffic, and a dedicated credential
+		// never serves any other organization. NULL = shared fleet.
+		dedicatedOrganizationIds: text().array(),
 		// Region a managed credential is scoped to, mirroring the
 		// `{ENV_VAR}__{REGION}` overrides. NULL means it serves every region the
 		// provider's credential covers.
@@ -2318,6 +2503,11 @@ export const providerKey = snakeCase.table(
 		rateLimitMode: text({ enum: ["strict", "soft", "lax"] })
 			.notNull()
 			.default("strict"),
+		// Per-model caps on top of the key-wide ones above, keyed by canonical
+		// model id (as in `allowedModels`), for accounts whose upstream quota is
+		// per deployment or model. The key drops out of rotation for that model
+		// only. Same `rateLimitMode`. NULL = none.
+		modelRateLimits: jsonb().$type<ProviderKeyModelRateLimits>(),
 		// Explicit position among a provider's keys, lowest first. The gateway
 		// treats the first key as primary and only falls back when one is
 		// unhealthy, so this is how an operator promotes a key.
@@ -2469,6 +2659,66 @@ export const LOG_ERROR_CATEGORIES = [
 
 export type LogErrorCategory = (typeof LOG_ERROR_CATEGORIES)[number];
 
+export interface RoutingMetadataBase {
+	availableProviders?: string[];
+	selectedProvider?: string;
+	selectionReason?: string;
+	usedApiKeyHash?: string;
+	// Whose credential served the request: the organization's own provider
+	// key (`byok`) or an LLM Gateway platform credential (`platform`).
+	// Always agrees with the row's billing mode (`usedMode`).
+	usedCredentialSource?: "byok" | "platform";
+	// The organization's own key that served the request, named as its
+	// owner sees it. Only set for "byok" — a platform-managed credential
+	// is never described to a tenant.
+	usedProviderKeyId?: string;
+	usedProviderKeyLabel?: string;
+	// The organization's own keys that were candidates for the used
+	// provider, in selection order. BYOK rows only.
+	eligibleProviderKeys?: Array<{ id: string; label?: string }>;
+	providerScores?: Array<{
+		providerId: string;
+		region?: string;
+		score: number;
+		uptime?: number;
+		latency?: number;
+		throughput?: number;
+		price?: number;
+		priority?: number;
+		cacheSupported?: boolean;
+		failed?: boolean;
+		status_code?: number;
+		error_type?: string;
+		rate_limited?: boolean;
+		contentFilterProvider?: boolean;
+		excludedByContentFilter?: boolean;
+	}>;
+	originalProvider?: string;
+	originalProviderUptime?: number;
+	originalProviderRateLimited?: boolean;
+	noFallback?: boolean;
+	xNoFallbackHeaderSet?: boolean;
+	contentFilterMatched?: boolean;
+	contentFilterRerouted?: boolean;
+	contentFilterExcludedProviders?: string[];
+	routing?: Array<{
+		provider: string;
+		model: string;
+		region?: string;
+		status_code: number;
+		error_type: string;
+		succeeded: boolean;
+		apiKeyHash?: string;
+		// Per attempt: a hybrid-mode request can start on the org's own key
+		// and fall back to the platform credential, so ownership differs
+		// between entries in this array.
+		credentialSource?: "byok" | "platform";
+		providerKeyId?: string;
+		providerKeyLabel?: string;
+		logId?: string;
+	}>;
+}
+
 export const log = snakeCase.table(
 	"log",
 	{
@@ -2545,6 +2795,14 @@ export const log = snakeCase.table(
 		cacheWriteInputCost: real(),
 		requestCost: real(),
 		webSearchCost: real(),
+		// Who ran the request's web search: a gateway engine
+		// (GATEWAY_WEB_SEARCH_ENGINES) for an upstream without native search, or
+		// the provider that ran it natively. Null when no search was billed.
+		webSearchEngine: text(),
+		// Whether the gateway or the upstream ran the search. Null when no
+		// search was billed, and on rows from before gateway-run search (native).
+		webSearchType: text({ enum: ["native", "gateway"] }),
+		webSearchCount: integer(),
 		contentFilterCost: real(),
 		imageInputTokens: decimal(),
 		imageOutputTokens: decimal(),
@@ -2606,155 +2864,111 @@ export const log = snakeCase.table(
 		promptVersion: integer(),
 		promptLabel: text(),
 		customHeaders: json().$type<{ [key: string]: string }>(),
-		routingMetadata: json().$type<{
-			availableProviders?: string[];
-			selectedProvider?: string;
-			selectionReason?: string;
-			usedApiKeyHash?: string;
-			// Whose credential served the request: the organization's own provider
-			// key (`byok`) or an LLM Gateway platform credential (`platform`).
-			// Always agrees with the row's billing mode (`usedMode`).
-			usedCredentialSource?: "byok" | "platform";
-			// The organization's own key that served the request, named as its
-			// owner sees it. Only set for "byok" — a platform-managed credential
-			// is never described to a tenant.
-			usedProviderKeyId?: string;
-			usedProviderKeyLabel?: string;
-			// The organization's own keys that were candidates for the used
-			// provider, in selection order. BYOK rows only.
-			eligibleProviderKeys?: Array<{ id: string; label?: string }>;
-			providerScores?: Array<{
-				providerId: string;
-				region?: string;
-				score: number;
-				uptime?: number;
-				latency?: number;
-				throughput?: number;
-				price?: number;
-				priority?: number;
-				cacheSupported?: boolean;
-				failed?: boolean;
-				status_code?: number;
-				error_type?: string;
-				rate_limited?: boolean;
-				contentFilterProvider?: boolean;
-				excludedByContentFilter?: boolean;
-			}>;
-			originalProvider?: string;
-			originalProviderUptime?: number;
-			originalProviderRateLimited?: boolean;
-			noFallback?: boolean;
-			xNoFallbackHeaderSet?: boolean;
-			contentFilterMatched?: boolean;
-			contentFilterRerouted?: boolean;
-			contentFilterExcludedProviders?: string[];
-			routing?: Array<{
-				provider: string;
-				model: string;
-				region?: string;
-				status_code: number;
-				error_type: string;
-				succeeded: boolean;
-				apiKeyHash?: string;
-				// Per attempt: a hybrid-mode request can start on the org's own key
-				// and fall back to the platform credential, so ownership differs
-				// between entries in this array.
-				credentialSource?: "byok" | "platform";
-				providerKeyId?: string;
-				providerKeyLabel?: string;
-				logId?: string;
-			}>;
-			filteredProviders?: Array<{
-				providerId: string;
-				reasons: string[];
-				// Stable RoutingExclusionReason codes for the same exclusions, used as
-				// the aggregation key for routing_exclusion_hourly. Absent on rows
-				// written before codes existed.
-				codes?: string[];
-			}>;
-			// Where the requested service tier came from: the request body, or a
-			// dev-plan (DevPass) org's configured default tier. Only set when a
-			// premium tier was in play.
-			serviceTierSource?: "request" | "coding-plan-default";
-			strippedParameters?: string[];
-			// Some of the conversation's OpenAI-format encrypted reasoning was
-			// left out: a retry moved to a credential that could not verify it,
-			// or the request replayed reasoning from another credential.
-			encryptedReasoningDropped?: boolean;
-			// Set when the request was resolved through a named dynamic route.
-			dynamicRoute?: {
-				name: string;
-				version: number;
-				// Node ids traversed during graph evaluation.
-				path: string[];
-				// Verdict the route's classifier nodes branched on. Absent when the
-				// graph has none, or when no verdict was obtained and those nodes
-				// took their `else` branch.
-				classifier?: {
-					kind: "jev";
+		routingMetadata: json().$type<
+			RoutingMetadataBase & {
+				filteredProviders?: Array<{
+					providerId: string;
+					reasons: string[];
+					// Stable RoutingExclusionReason codes for the same exclusions, used as
+					// the aggregation key for routing_exclusion_hourly. Absent on rows
+					// written before codes existed.
+					codes?: string[];
+				}>;
+				// Where the requested service tier came from: the request body, or a
+				// dev-plan (DevPass) org's configured default tier. Only set when a
+				// premium tier was in play.
+				serviceTierSource?: "request" | "coding-plan-default";
+				strippedParameters?: string[];
+				// Some of the conversation's OpenAI-format encrypted reasoning was
+				// left out: a retry moved to a credential that could not verify it,
+				// or the request replayed reasoning from another credential.
+				encryptedReasoningDropped?: boolean;
+				// Set when the request was resolved through a named dynamic route.
+				dynamicRoute?: {
+					name: string;
+					version: number;
+					// Node ids traversed during graph evaluation.
+					path: string[];
+					// Verdict the route's classifier nodes branched on. Absent when the
+					// graph has none, or when no verdict was obtained and those nodes
+					// took their `else` branch.
+					classifier?: {
+						kind: "jev";
+						difficulty?: "low" | "medium" | "high";
+						difficultyScore?: number;
+						task?: string;
+						outputType?: string;
+					};
+				};
+				// How an "auto" request resolved to a concrete model when the
+				// organization configured smart routing. Absent for the built-in
+				// default candidate set.
+				smartRouting?: {
+					classifier: "none" | "jev";
+					rubricVersion?: number;
+					eligibleModels: string[];
+					candidateModels: string[];
 					difficulty?: "low" | "medium" | "high";
 					difficultyScore?: number;
+					difficultyProbabilities?: Partial<
+						Record<"low" | "medium" | "high", number>
+					>;
 					task?: string;
 					outputType?: string;
+					bestModel?: string;
+					bestModelConfidence?: number;
+					// The classifier's top candidates by probability, highest first.
+					bestModelProbabilities?: Record<string, number>;
+					band?: "low" | "medium" | "high";
+					selectedModel: string;
+					classifierLatencyMs?: number;
+					// USD billed for the classifier call this request made, on its own
+					// log row. Absent when it made none.
+					classifierCost?: number;
+					classifierFailed: boolean;
+					// Why a configured classifier was not consulted at all.
+					classifierSkipped?:
+						"single-candidate" | "compliance" | "no-credential" | "no-credits";
+					// True when the configured fallback model served a verdict-less request.
+					usedFallback?: boolean;
+					// True when the verdict served came from another turn of the same
+					// sticky session rather than from this request.
+					classifierReused?: boolean;
+					trigger?:
+						"initial" | "reused" | "mid-turn" | "cache-expired" | "scan";
+					effort?: "low" | "medium" | "high";
+					effortSource?: "classifier" | "caller";
+					workChange?: "same" | "easier" | "harder" | "different" | "unclear";
+					keptReason?: string;
+					// Present on the request where the model or effort changed.
+					switch?: {
+						fromModel: string;
+						toModel: string;
+						fromEffort?: "low" | "medium" | "high";
+						toEffort?: "low" | "medium" | "high";
+						direction?: "upgrade" | "downgrade" | "lateral";
+						reason: string;
+						estimatedStayUsd?: number;
+						estimatedSwitchUsd?: number;
+					};
 				};
-			};
-			// How an "auto" request resolved to a concrete model when the
-			// organization configured smart routing. Absent for the built-in
-			// default candidate set.
-			smartRouting?: {
-				classifier: "none" | "jev";
-				rubricVersion?: number;
-				eligibleModels: string[];
-				candidateModels: string[];
-				difficulty?: "low" | "medium" | "high";
-				difficultyScore?: number;
-				difficultyProbabilities?: Partial<
-					Record<"low" | "medium" | "high", number>
-				>;
-				task?: string;
-				outputType?: string;
-				bestModel?: string;
-				bestModelConfidence?: number;
-				// The classifier's top candidates by probability, highest first.
-				bestModelProbabilities?: Record<string, number>;
-				band?: "low" | "medium" | "high";
-				selectedModel: string;
-				classifierLatencyMs?: number;
-				// USD billed for the classifier call this request made, on its own
-				// log row. Absent when it made none.
-				classifierCost?: number;
-				classifierFailed: boolean;
-				// Why a configured classifier was not consulted at all.
-				classifierSkipped?: "single-candidate" | "compliance" | "no-credential";
-				// True when the configured fallback model served a verdict-less request.
-				usedFallback?: boolean;
-				// True when the verdict served came from another turn of the same
-				// sticky session rather than from this request.
-				classifierReused?: boolean;
-				trigger?: "initial" | "reused" | "mid-turn" | "cache-expired" | "scan";
-				effort?: "low" | "medium" | "high";
-				effortSource?: "classifier" | "caller";
-				workChange?: "same" | "easier" | "harder" | "different" | "unclear";
-				keptReason?: string;
-				// Present on the request where the model or effort changed.
-				switch?: {
-					fromModel: string;
-					toModel: string;
-					fromEffort?: "low" | "medium" | "high";
-					toEffort?: "low" | "medium" | "high";
-					direction?: "upgrade" | "downgrade" | "lateral";
-					reason: string;
-					estimatedStayUsd?: number;
-					estimatedSwitchUsd?: number;
-				};
-			};
-		}>(),
+			}
+		>(),
 		processedAt: timestamp(),
 		rawRequest: jsonb(),
 		rawResponse: jsonb(),
 		upstreamRequest: jsonb(),
 		upstreamResponse: jsonb(),
 		traceId: text(),
+		// Gateway-generated id sent upstream with this attempt (OpenAI
+		// `X-Client-Request-Id`, Azure `x-ms-client-request-id`), so a provider
+		// report quoting it maps to this row. Null when the provider takes none.
+		// Unindexed (rare manual lookups vs an insert per request): bound the
+		// lookup by created_at around the report's timestamp, which uses
+		// log_created_at_used_model_used_provider_idx.
+		upstreamClientRequestId: text(),
+		// The provider's own request id from the response (`x-request-id`).
+		upstreamRequestId: text(),
 		dataRetentionCleanedUp: boolean().default(false),
 		dataStorageCost: decimal().notNull().default("0"),
 		params: json().$type<{
@@ -3056,65 +3270,7 @@ export const videoJob = snakeCase.table(
 		cost: real(),
 		videoOutputCost: real(),
 		imageInputCost: real(),
-		routingMetadata: jsonb().$type<{
-			availableProviders?: string[];
-			selectedProvider?: string;
-			selectionReason?: string;
-			usedApiKeyHash?: string;
-			// Whose credential served the request: the organization's own provider
-			// key (`byok`) or an LLM Gateway platform credential (`platform`).
-			// Always agrees with the row's billing mode (`usedMode`).
-			usedCredentialSource?: "byok" | "platform";
-			// The organization's own key that served the request, named as its
-			// owner sees it. Only set for "byok" — a platform-managed credential
-			// is never described to a tenant.
-			usedProviderKeyId?: string;
-			usedProviderKeyLabel?: string;
-			// The organization's own keys that were candidates for the used
-			// provider, in selection order. BYOK rows only.
-			eligibleProviderKeys?: Array<{ id: string; label?: string }>;
-			providerScores?: Array<{
-				providerId: string;
-				region?: string;
-				score: number;
-				uptime?: number;
-				latency?: number;
-				throughput?: number;
-				price?: number;
-				priority?: number;
-				cacheSupported?: boolean;
-				failed?: boolean;
-				status_code?: number;
-				error_type?: string;
-				rate_limited?: boolean;
-				contentFilterProvider?: boolean;
-				excludedByContentFilter?: boolean;
-			}>;
-			originalProvider?: string;
-			originalProviderUptime?: number;
-			originalProviderRateLimited?: boolean;
-			noFallback?: boolean;
-			xNoFallbackHeaderSet?: boolean;
-			contentFilterMatched?: boolean;
-			contentFilterRerouted?: boolean;
-			contentFilterExcludedProviders?: string[];
-			routing?: Array<{
-				provider: string;
-				model: string;
-				region?: string;
-				status_code: number;
-				error_type: string;
-				succeeded: boolean;
-				apiKeyHash?: string;
-				// Per attempt: a hybrid-mode request can start on the org's own key
-				// and fall back to the platform credential, so ownership differs
-				// between entries in this array.
-				credentialSource?: "byok" | "platform";
-				providerKeyId?: string;
-				providerKeyLabel?: string;
-				logId?: string;
-			}>;
-		}>(),
+		routingMetadata: jsonb().$type<RoutingMetadataBase>(),
 		upstreamCreateResponse: jsonb(),
 		upstreamStatusResponse: jsonb(),
 	},
@@ -3275,10 +3431,7 @@ export const scimToken = snakeCase.table(
 			.notNull()
 			.default("active"),
 	},
-	(table) => [
-		index("scim_token_organization_id_idx").on(table.organizationId),
-		index("scim_token_token_hash_idx").on(table.tokenHash),
-	],
+	(table) => [index("scim_token_organization_id_idx").on(table.organizationId)],
 );
 
 // SCIM groups pushed by the IdP (Okta). Membership drives role assignment via
@@ -3694,6 +3847,8 @@ export const chatSupportConversation = snakeCase.table(
 			.defaultNow()
 			.$onUpdate(() => new Date()),
 		clientId: text(),
+		// Owner. Conversations are resolved by clientId only within this user.
+		userId: text().references(() => user.id, { onDelete: "set null" }),
 		name: text(),
 		email: text(),
 		ipAddress: text(),
@@ -3881,8 +4036,9 @@ export const modelProviderMapping = snakeCase.table(
 				"openai-chat-completions",
 				"openai-responses",
 				"google-vertex",
+				"anthropic-messages",
 			],
-		}).$type<ProviderApiFormat>(),
+		}).$type<RequestApiFormat>(),
 		region: text(),
 		// Airside decision listings, served on `/v1/decisions`. Static rows
 		// keep their catalogue definition.
@@ -3977,6 +4133,11 @@ export const aggregationProgress = snakeCase.table(
 	(t) => [
 		uniqueIndex().on(t.job, t.bucketTimestamp),
 		index().on(t.bucketTimestamp),
+		// Prefix LIKE lookups (airside verification keys) cannot use the
+		// collation-aware unique index.
+		index("aggregation_progress_job_pattern_index").on(
+			t.job.op("text_pattern_ops"),
+		),
 	],
 );
 
@@ -4539,8 +4700,9 @@ export const routingExclusionHourly = snakeCase.table(
 // Sentinel category for the per-(org, project, hour) totals row.
 export const CONTENT_FILTER_STATS_ALL_CATEGORY = "all";
 
-// Whose verdict a content filter stats row counts. Only "deciding" is written;
-// "shadow" rows come from the removed shadow classifier and never blocked.
+// Whose verdict a content filter stats row counts: the classifier that decided
+// the request, or a shadow classifier that scored it in the background and
+// never blocked. Compare classifiers by grouping on classifier, not role.
 export const contentFilterStatsRoles = ["deciding", "shadow"] as const;
 
 // Hourly rollup of log.gatewayContentFilterEvaluation, so abuse rates can be
@@ -4738,6 +4900,57 @@ export const contentFilterHourlyLatencyStats = snakeCase.table(
 	],
 );
 
+// Upper bounds of the content filter score histogram buckets. Bucket 0 holds
+// scores <= 0.01, bucket i scores in (edges[i-1], edges[i]], and the last
+// bucket scores above 0.95. Upper-inclusive like the gateway's `score >
+// threshold` check, so the requests a threshold at an edge flags are exactly
+// the buckets above it. Changing the edges invalidates stored histograms.
+export const CONTENT_FILTER_SCORE_BUCKET_EDGES = [
+	0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 0.9, 0.95,
+] as const;
+
+/** Histogram bucket of a moderation score; see CONTENT_FILTER_SCORE_BUCKET_EDGES. */
+export function contentFilterScoreBucket(score: number): number {
+	return CONTENT_FILTER_SCORE_BUCKET_EDGES.filter((edge) => edge < score)
+		.length;
+}
+
+// Hourly per-category histogram of the moderation scores stored on
+// log.gatewayContentFilterEvaluation.categoryScores, platform wide, so score
+// thresholds can be tuned without scanning `log`. Every scored request counts
+// once per category with its highest score, flagged or not. Split by tier
+// level, since each level has its own threshold.
+export const contentFilterHourlyScoreStats = snakeCase.table(
+	"content_filter_hourly_score_stats",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		hourTimestamp: timestamp().notNull(),
+		category: text().notNull(),
+		classifier: text().notNull(),
+		role: text({ enum: contentFilterStatsRoles }).notNull(),
+		internalScope: text().notNull().default(""),
+		// The evaluation's tier level, "strict" or "lenient".
+		level: text().notNull(),
+		// Request counts per bucket of CONTENT_FILTER_SCORE_BUCKET_EDGES.
+		scoreBuckets: integer().array().notNull(),
+	},
+	(table) => [
+		unique("content_filter_hourly_score_stats_bucket_unique").on(
+			table.hourTimestamp,
+			table.category,
+			table.classifier,
+			table.role,
+			table.internalScope,
+			table.level,
+		),
+	],
+);
+
 // Hourly rollup of the moderation errors stored on
 // log.gatewayContentFilterEvaluation.moderationErrors, so failed moderation
 // calls can be reviewed in the admin dashboard without reading the gateway's
@@ -4755,7 +4968,7 @@ export const contentFilterHourlyErrorStats = snakeCase.table(
 		hourTimestamp: timestamp().notNull(),
 		organizationId: text().notNull(),
 		projectId: text().notNull(),
-		// The deciding classifier of the evaluation.
+		// The classifier that ran: the deciding one, or a shadow.
 		classifier: text().notNull(),
 		// The classifier whose call failed; differs from `classifier` when a
 		// text-only classifier delegated an image to OpenAI.
@@ -4787,6 +5000,59 @@ export const contentFilterHourlyErrorStats = snakeCase.table(
 			table.organizationId,
 			table.hourTimestamp,
 		),
+	],
+);
+
+// Encrypted copy of a request the deciding content filter classifier flagged
+// for `csam` or `sexual`, kept for trust & safety review and NCMEC reports
+// independently of the organization's retention level. Never in `log`. The
+// worker deletes a row once `expiresAt` passes: 90 days after it was flagged,
+// or one year after it was reported. Ids are soft references so a legal hold
+// survives organization, project or key deletion. Read only through the
+// full-access admin API, which writes a platform audit entry per access.
+export const contentFilterFlaggedPayload = snakeCase.table(
+	"content_filter_flagged_payload",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		requestId: text().notNull(),
+		organizationId: text().notNull(),
+		projectId: text().notNull(),
+		apiKeyId: text().notNull(),
+		// Gateway endpoint family that ran the filter: chat, speech or videos.
+		endpoint: text().notNull(),
+		provider: text().notNull(),
+		model: text(),
+		classifier: text().notNull(),
+		tier: integer().notNull(),
+		level: text().notNull(),
+		// "blocked" or "logged".
+		action: text().notNull(),
+		matchedGroups: jsonb().$type<string[]>().notNull(),
+		matchedCategories: jsonb().$type<string[]>().notNull(),
+		categoryScores: jsonb().$type<Record<string, number>>().notNull(),
+		// Inputs ("text", "image") whose moderation matched, overall and per
+		// matched category; null on rows written before they were recorded.
+		matchedInputTypes: jsonb().$type<("text" | "image")[]>(),
+		categoryInputTypes: jsonb().$type<Record<string, ("text" | "image")[]>>(),
+		// AES-256-GCM over the FlaggedPayload JSON; see flagged-payload-crypto.
+		payloadCiphertext: text().notNull(),
+		payloadBytes: integer().notNull(),
+		payloadTruncated: boolean().notNull().default(false),
+		imageCount: integer().notNull().default(0),
+		expiresAt: timestamp().notNull(),
+		reportedAt: timestamp(),
+		reportReference: text(),
+		reportedByUserId: text(),
+	},
+	(table) => [
+		index("content_filter_flagged_payload_org_created_at_idx").on(
+			table.organizationId,
+			table.createdAt,
+		),
+		index("content_filter_flagged_payload_created_at_idx").on(table.createdAt),
+		index("content_filter_flagged_payload_expires_at_idx").on(table.expiresAt),
+		index("content_filter_flagged_payload_request_id_idx").on(table.requestId),
 	],
 );
 
@@ -5093,6 +5359,10 @@ export const dataStream = snakeCase.table(
 export const platformAuditLogActions = [
 	// Daily worker run that enables newly working models on a managed credential.
 	"provider_key.models_synced",
+	// Trust & safety access to preserved content filter payloads.
+	"content_filter_flagged_payload.list",
+	"content_filter_flagged_payload.view",
+	"content_filter_flagged_payload.report",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5109,6 +5379,14 @@ export interface ProviderKeyModelSyncMetadata {
 	failed: { model: string; statusCode?: number; error?: string }[];
 }
 
+/** Metadata of a `content_filter_flagged_payload.*` entry. */
+export interface FlaggedPayloadAuditMetadata {
+	actorEmail: string;
+	organizationId?: string;
+	filters?: Record<string, string | number | boolean>;
+	reportReference?: string;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -5123,7 +5401,9 @@ export const platformAuditLog = snakeCase.table(
 		action: text({ enum: platformAuditLogActions }).notNull(),
 		resourceType: text().notNull(),
 		resourceId: text(),
-		metadata: jsonb().$type<ProviderKeyModelSyncMetadata>(),
+		metadata: jsonb().$type<
+			ProviderKeyModelSyncMetadata | FlaggedPayloadAuditMetadata
+		>(),
 	},
 	(table) => [
 		index("platform_audit_log_resource_idx").on(
@@ -5139,9 +5419,36 @@ export const platformAuditLog = snakeCase.table(
 
 export type GuardrailAction = "block" | "redact" | "warn" | "allow";
 
+/** Entities the deterministic sensitive-data detectors recognise. */
+export const piiEntities = [
+	"email",
+	"phone",
+	"credit_card",
+	"iban",
+	"ssn",
+	"ip_address",
+	"passport",
+	"drivers_license",
+] as const;
+
+export type PiiEntity = (typeof piiEntities)[number];
+
+/** Score above which a classifier answer counts as a match. */
+export const defaultGuardrailClassifierThreshold = 0.8;
+
 export interface SystemRuleConfig {
 	enabled: boolean;
 	action: GuardrailAction;
+	/**
+	 * Also score the request with the ML classifier (Jev). Billed to the
+	 * organization as a separate decision request. Used by the injection and
+	 * jailbreak rules; harmful content always uses the classifier.
+	 */
+	classifier?: boolean;
+	/** Classifier score threshold, 0–1. */
+	threshold?: number;
+	/** PII rule only: entities to detect. Unset means all. */
+	entities?: PiiEntity[];
 }
 
 export interface SystemRulesConfig {
@@ -5151,16 +5458,43 @@ export interface SystemRulesConfig {
 	secrets: SystemRuleConfig;
 	file_types: SystemRuleConfig;
 	document_leakage: SystemRuleConfig;
+	harmful_content: SystemRuleConfig;
 }
 
 export const defaultSystemRulesConfig: SystemRulesConfig = {
-	prompt_injection: { enabled: true, action: "block" },
-	jailbreak: { enabled: true, action: "block" },
+	prompt_injection: { enabled: true, action: "block", classifier: false },
+	jailbreak: { enabled: true, action: "block", classifier: false },
 	pii_detection: { enabled: true, action: "redact" },
 	secrets: { enabled: true, action: "block" },
 	file_types: { enabled: true, action: "block" },
 	document_leakage: { enabled: false, action: "warn" },
+	harmful_content: { enabled: false, action: "block", classifier: true },
 };
+
+/**
+ * Stored configs predate later rules, so missing rules take their defaults.
+ */
+export function withDefaultSystemRules(
+	systemRules: Partial<SystemRulesConfig> | null | undefined,
+): SystemRulesConfig {
+	const merged = { ...defaultSystemRulesConfig };
+	for (const key of Object.keys(merged) as (keyof SystemRulesConfig)[]) {
+		const stored = systemRules?.[key];
+		if (stored) {
+			merged[key] = { ...defaultSystemRulesConfig[key], ...stored };
+		}
+	}
+	return merged;
+}
+
+/**
+ * MIME types (`image/png`, `image/*`) or file extensions (`pdf`).
+ */
+/**
+ * Decision model guardrail classifier rules run on. Stored per config so a
+ * new default never shifts thresholds tuned against an older model.
+ */
+export const defaultGuardrailClassifierModel = "jev-1.14.0";
 
 export const defaultAllowedFileTypes = [
 	"image/jpeg",
@@ -5177,6 +5511,8 @@ export const customRuleTypes = [
 	"blocked_terms",
 	"custom_regex",
 	"topic_restriction",
+	"sensitive_data",
+	"classifier",
 ] as const;
 
 export type CustomRuleType = (typeof customRuleTypes)[number];
@@ -5196,11 +5532,33 @@ export interface CustomRegexRuleConfig {
 export interface TopicRestrictionRuleConfig {
 	type: "topic_restriction";
 	blockedTopics: string[];
+	/** Classifier only: anything outside these topics is a violation. */
 	allowedTopics?: string[];
+	/** Judge topics with the ML classifier instead of keyword lists. */
+	classifier?: boolean;
+	threshold?: number;
+}
+
+/** Deterministic detection of selected entities, e.g. email addresses. */
+export interface SensitiveDataRuleConfig {
+	type: "sensitive_data";
+	entities: PiiEntity[];
+}
+
+/** A yes/no question answered by the ML classifier (Jev). */
+export interface ClassifierRuleConfig {
+	type: "classifier";
+	/** What to detect, e.g. "The text asks for legal advice." */
+	instructions: string;
+	threshold?: number;
 }
 
 export type CustomRuleConfig =
-	BlockedTermsRuleConfig | CustomRegexRuleConfig | TopicRestrictionRuleConfig;
+	| BlockedTermsRuleConfig
+	| CustomRegexRuleConfig
+	| TopicRestrictionRuleConfig
+	| SensitiveDataRuleConfig
+	| ClassifierRuleConfig;
 
 // Guardrails are configured per organization (`project_id IS NULL`) and,
 // optionally, per project. A project row with `inherit_organization: false`
@@ -5228,6 +5586,9 @@ export const guardrailConfig = snakeCase.table(
 			.default(defaultAllowedFileTypes)
 			.notNull(),
 		piiAction: text("pii_action").$type<GuardrailAction>().default("redact"),
+		classifierModel: text("classifier_model")
+			.default(defaultGuardrailClassifierModel)
+			.notNull(),
 		createdAt: timestamp("created_at").notNull().defaultNow(),
 		updatedAt: timestamp("updated_at")
 			.notNull()
@@ -5442,6 +5803,11 @@ export const dynamicRouteVersion = snakeCase.table(
 	],
 );
 
+/** Flat fees a discount can be told to leave at full price; tokens are always discounted. */
+export const DISCOUNT_EXCLUDABLE_COST_TYPES = ["web_search"] as const;
+export type DiscountExcludableCostType =
+	(typeof DISCOUNT_EXCLUDABLE_COST_TYPES)[number];
+
 // Discount - Admin-configurable discounts for providers/models
 // Can be global (organizationId = null) or org-specific
 export const discount = snakeCase.table(
@@ -5464,6 +5830,12 @@ export const discount = snakeCase.table(
 		model: text(),
 		// Discount value (0-1, where 0.3 = 30% off, user pays 70%)
 		discountPercent: decimal().notNull(),
+		// Cost types billed at full price; empty = discount applies to everything
+		excludedCostTypes: text()
+			.$type<DiscountExcludableCostType>()
+			.array()
+			.notNull()
+			.default([]),
 		// Optional metadata
 		reason: text(),
 		expiresAt: timestamp(),
@@ -5848,6 +6220,10 @@ export const providerClaim = snakeCase.table(
 		billingMode: text({ enum: ["payg", "postpaid", "payout"] })
 			.notNull()
 			.default("payg"),
+		// Admin-only trust flag. Price updates and fare changes the carrier
+		// files are approved on arrival, and the worker applies the prices the
+		// carrier publishes on its /v1/models the same way.
+		autoApproveFares: boolean().notNull().default(false),
 		// Self-declared public profile shown on the provider page. Display only:
 		// it never feeds compliance routing, which reads the static catalogue.
 		website: text(),
@@ -6083,6 +6459,12 @@ export const providerDraftModel = snakeCase.table(
 			.where(sql`status <> 'delisted'`),
 		index("provider_draft_model_company_idx").on(table.providerCompanyId),
 		index("provider_draft_model_status_idx").on(table.status),
+		// The listing's model name becomes a public model id: keep it in sync
+		// with MODEL_ID_PATTERN in packages/models/src/model-id.ts.
+		check(
+			"provider_draft_model_model_name_check",
+			sql`${table.modelName} ~ '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'`,
+		),
 	],
 );
 
@@ -6120,9 +6502,14 @@ export interface ProviderModelVerificationCheck {
 
 export interface ProviderModelVerificationTarget {
 	providerId: string;
+	/** Carrier credential used to prove this snapshot; absent on legacy runs. */
+	providerKeyId?: string;
+	credentialFingerprint?: string;
+	/** Set only by the worker after gateway-accounted execution. */
+	gatewayExecutionVersion?: 1;
 	modelName: string;
 	externalId: string;
-	apiFormat?: ProviderApiFormat;
+	apiFormat?: RequestApiFormat;
 	/** A decision listing, probed on `/v1/decisions` instead of chat. */
 	decisions?: boolean;
 	/** Regional deployment of the mapping; undefined targets the default region. */
@@ -6146,6 +6533,13 @@ export interface ProviderModelVerificationTarget {
 	maxOutput?: number | null;
 	/** The listing declares a cached input price, so repeats must report cache hits. */
 	promptCaching?: boolean;
+	/** Proposed prices before a new listing has a filing. */
+	pricing?: {
+		inputPrice: string;
+		outputPrice: string;
+		cachedInputPrice?: string | null;
+		requestPrice?: string | null;
+	};
 }
 
 // One queued verification of an Airside mapping or a catalogue mapping. The
@@ -6296,6 +6690,8 @@ export const providerPriceFiling = snakeCase.table(
 			.default("pending"),
 		requestedBy: text().references(() => user.id, { onDelete: "set null" }),
 		note: text(),
+		// Approved without review under the claim's `autoApproveFares`.
+		autoApproved: boolean().notNull().default(false),
 		reviewedBy: text(),
 		reviewNote: text(),
 		reviewedAt: timestamp(),
@@ -6373,6 +6769,8 @@ export const providerRoutingFiling = snakeCase.table(
 		// Admin-only: the model override was removed and the model falls back to
 		// the default fare (recorded in the discount/margin columns).
 		clearsOverride: boolean().notNull().default(false),
+		// Approved without review under the claim's `autoApproveFares`.
+		autoApproved: boolean().notNull().default(false),
 		requestedBy: text().references(() => user.id, { onDelete: "set null" }),
 		reviewedBy: text(),
 		reviewNote: text(),
@@ -6387,6 +6785,55 @@ export const providerRoutingFiling = snakeCase.table(
 			.where(sql`model_id IS NOT NULL AND status = 'pending'`),
 		index("provider_routing_filing_company_idx").on(table.providerCompanyId),
 		index("provider_routing_filing_status_idx").on(table.status),
+	],
+);
+
+// Monthly settlement of a payout-mode Airside carrier. The worker refreshes
+// `draft` rows from global_model_stats until an admin approves them; the wire
+// is sent manually and then marked paid. See AIRSIDE_PAYOUT_STATUSES.
+export const airsidePayoutStatement = snakeCase.table(
+	"airside_payout_statement",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		providerCompanyId: text()
+			.notNull()
+			.references(() => providerCompany.id, { onDelete: "cascade" }),
+		providerId: text().notNull(),
+		// UTC calendar month, [periodStart, periodEnd).
+		periodStart: timestamp().notNull(),
+		periodEnd: timestamp().notNull(),
+		requestCount: integer().notNull().default(0),
+		// Platform-paid (credits-mode) traffic billed at the carrier's prices.
+		grossAmount: decimal().notNull().default("0"),
+		// Gateway margin on that traffic (provider_margin_amount).
+		gatewayFeeAmount: decimal().notNull().default("0"),
+		// Signed admin correction: payout = gross - fee + adjustment.
+		adjustmentAmount: decimal().notNull().default("0"),
+		adjustmentNote: text(),
+		status: text({ enum: ["draft", "approved", "paid"] })
+			.notNull()
+			.default("draft"),
+		computedAt: timestamp().notNull().defaultNow(),
+		approvedAt: timestamp(),
+		approvedBy: text().references(() => user.id, { onDelete: "set null" }),
+		paidAt: timestamp(),
+		paidBy: text().references(() => user.id, { onDelete: "set null" }),
+		// Wire or transfer reference, for reconciliation.
+		paymentReference: text(),
+	},
+	(table) => [
+		// One statement per carrier and month, whichever company holds it.
+		uniqueIndex("airside_payout_statement_provider_period_uidx").on(
+			table.providerId,
+			table.periodStart,
+		),
+		index("airside_payout_statement_company_idx").on(table.providerCompanyId),
+		index("airside_payout_statement_status_idx").on(table.status),
 	],
 );
 
@@ -6474,6 +6921,7 @@ export const projectHourlyStats = snakeCase.table(
 		inputCost: real().notNull().default(0),
 		outputCost: real().notNull().default(0),
 		requestCost: real().notNull().default(0),
+		webSearchCost: real().notNull().default(0),
 		dataStorageCost: real().notNull().default(0),
 		discountSavings: real().notNull().default(0),
 		imageInputCost: real().notNull().default(0),
@@ -6561,6 +7009,7 @@ export const projectHourlyModelStats = snakeCase.table(
 		inputCost: real().notNull().default(0),
 		outputCost: real().notNull().default(0),
 		requestCost: real().notNull().default(0),
+		webSearchCost: real().notNull().default(0),
 		dataStorageCost: real().notNull().default(0),
 		discountSavings: real().notNull().default(0),
 		imageInputCost: real().notNull().default(0),
@@ -6668,6 +7117,7 @@ export const projectHourlySourceStats = snakeCase.table(
 		inputCost: real().notNull().default(0),
 		outputCost: real().notNull().default(0),
 		requestCost: real().notNull().default(0),
+		webSearchCost: real().notNull().default(0),
 		dataStorageCost: real().notNull().default(0),
 		discountSavings: real().notNull().default(0),
 		imageInputCost: real().notNull().default(0),
@@ -6780,6 +7230,51 @@ export const projectHourlyRoutingStats = snakeCase.table(
 	],
 );
 
+// Web search usage per project, hour, type and engine. `webSearchType` splits
+// gateway-run from native search; `webSearchEngine` is the gateway engine, or
+// for native search the provider that ran it.
+export const projectHourlyWebSearchStats = snakeCase.table(
+	"project_hourly_web_search_stats",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		projectId: text().notNull(),
+		hourTimestamp: timestamp().notNull(),
+		webSearchType: text({ enum: ["native", "gateway"] }).notNull(),
+		webSearchEngine: text().notNull(),
+		usedProvider: text().notNull(),
+		usedMode: text({ enum: ["api-keys", "credits"] }).notNull(),
+		requestCount: integer().notNull().default(0),
+		searchCount: integer().notNull().default(0),
+		webSearchCost: real().notNull().default(0),
+		// Total cost of those requests, web search included.
+		cost: real().notNull().default(0),
+	},
+	(table) => [
+		unique("project_hourly_web_search_stats_unique").on(
+			table.projectId,
+			table.hourTimestamp,
+			table.webSearchType,
+			table.webSearchEngine,
+			table.usedProvider,
+			table.usedMode,
+		),
+		index("project_hourly_web_search_stats_project_id_hour_timestamp_idx").on(
+			table.projectId,
+			table.hourTimestamp,
+		),
+		index("project_hourly_web_search_stats_hour_timestamp_engine_idx").on(
+			table.hourTimestamp,
+			table.webSearchType,
+			table.webSearchEngine,
+		),
+	],
+);
+
 // API key hourly statistics aggregation - for per-key breakdown queries
 export const apiKeyHourlyStats = snakeCase.table(
 	"api_key_hourly_stats",
@@ -6831,6 +7326,7 @@ export const apiKeyHourlyStats = snakeCase.table(
 		inputCost: real().notNull().default(0),
 		outputCost: real().notNull().default(0),
 		requestCost: real().notNull().default(0),
+		webSearchCost: real().notNull().default(0),
 		dataStorageCost: real().notNull().default(0),
 		discountSavings: real().notNull().default(0),
 		imageInputCost: real().notNull().default(0),
@@ -6993,6 +7489,7 @@ export const apiKeyHourlyModelStats = snakeCase.table(
 		inputCost: real().notNull().default(0),
 		outputCost: real().notNull().default(0),
 		requestCost: real().notNull().default(0),
+		webSearchCost: real().notNull().default(0),
 		dataStorageCost: real().notNull().default(0),
 		discountSavings: real().notNull().default(0),
 		imageInputCost: real().notNull().default(0),
@@ -7088,6 +7585,7 @@ export const apiKeyHourlySourceStats = snakeCase.table(
 		inputCost: real().notNull().default(0),
 		outputCost: real().notNull().default(0),
 		requestCost: real().notNull().default(0),
+		webSearchCost: real().notNull().default(0),
 		dataStorageCost: real().notNull().default(0),
 		discountSavings: real().notNull().default(0),
 		imageInputCost: real().notNull().default(0),
@@ -7194,6 +7692,7 @@ const globalModelStatsColumns = () => ({
 	inputCost: real().notNull().default(0),
 	outputCost: real().notNull().default(0),
 	requestCost: real().notNull().default(0),
+	webSearchCost: real().notNull().default(0),
 	dataStorageCost: real().notNull().default(0),
 	discountSavings: real().notNull().default(0),
 	imageInputCost: real().notNull().default(0),
@@ -7289,6 +7788,7 @@ const globalSourceStatsColumns = () => ({
 	inputCost: real().notNull().default(0),
 	outputCost: real().notNull().default(0),
 	requestCost: real().notNull().default(0),
+	webSearchCost: real().notNull().default(0),
 	dataStorageCost: real().notNull().default(0),
 	discountSavings: real().notNull().default(0),
 	imageInputCost: real().notNull().default(0),
@@ -7370,6 +7870,7 @@ const globalProviderKeyModelStatsColumns = () => ({
 	inputCost: real().notNull().default(0),
 	outputCost: real().notNull().default(0),
 	requestCost: real().notNull().default(0),
+	webSearchCost: real().notNull().default(0),
 	dataStorageCost: real().notNull().default(0),
 	discountSavings: real().notNull().default(0),
 	imageInputCost: real().notNull().default(0),
@@ -7688,7 +8189,6 @@ export const loungePointEvent = snakeCase.table(
 		points: integer().notNull(),
 	},
 	(table) => [
-		index("lounge_point_event_user_id_idx").on(table.userId),
 		index("lounge_point_event_user_id_created_at_idx").on(
 			table.userId,
 			table.createdAt,
@@ -7822,6 +8322,11 @@ export const notificationPreference = snakeCase.table(
 			.notNull()
 			.default("used"),
 		modelIds: json().$type<string[]>().notNull().default([]),
+		// `provider_issue` only: error-rate window, threshold, and how recently
+		// the mapping must have been used to be covered.
+		issueWindowMinutes: integer().notNull().default(15),
+		issueErrorRatePercent: integer().notNull().default(30),
+		issueUsageHours: integer().notNull().default(4),
 	},
 	(table) => [unique().on(table.userId, table.type)],
 );
@@ -7973,6 +8478,15 @@ export const modelPriceState = snakeCase.table("model_price_state", {
 		.$onUpdate(() => new Date()),
 });
 
+// One row per newsletter issue the worker handled, so each is drafted once.
+export const newsletterIssue = snakeCase.table("newsletter_issue", {
+	// The issue kind and the first day it does not cover: new-models:2026-11-16.
+	id: text().primaryKey(),
+	createdAt: timestamp().notNull().defaultNow(),
+	// The Resend broadcast draft; null when the period had nothing to announce.
+	broadcastId: text(),
+});
+
 export const loungeConnection = snakeCase.table(
 	"lounge_connection",
 	{
@@ -8098,10 +8612,7 @@ export const prompt = snakeCase.table(
 		description: text(),
 		latestVersion: integer().notNull().default(0),
 	},
-	(table) => [
-		index("prompt_project_id_idx").on(table.projectId),
-		unique().on(table.projectId, table.name),
-	],
+	(table) => [unique().on(table.projectId, table.name)],
 );
 
 export const promptVersion = snakeCase.table(
@@ -8196,5 +8707,187 @@ export const globalHourlyProviderKeyModelStats = snakeCase.table(
 		index("global_hourly_provider_key_model_stats_hour_idx").on(
 			table.hourTimestamp,
 		),
+	],
+);
+
+// Mirrors BATCH_ENDPOINTS in @llmgateway/models; schema.ts only takes types
+// from the catalogue.
+const BATCH_ENDPOINTS = [
+	"/v1/chat/completions",
+	"/v1/responses",
+	"/v1/embeddings",
+] as const;
+
+export const BATCH_STATUSES = [
+	"validating",
+	"failed",
+	"in_progress",
+	"finalizing",
+	"completed",
+	"expired",
+	"cancelling",
+	"cancelled",
+] as const;
+
+export type BatchStatus = (typeof BATCH_STATUSES)[number];
+
+export interface BatchError {
+	code: string;
+	message: string;
+	param?: string | null;
+	line?: number | null;
+}
+
+// Files uploaded for, or produced by, the OpenAI-compatible Batch API.
+// Uploaded files hold their JSONL in `content`; output and error files are
+// rendered from batch_request rows of `batchId`.
+export const batchFile = snakeCase.table(
+	"batch_file",
+	{
+		id: text().primaryKey().notNull(),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		projectId: text()
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		apiKeyId: text().references(() => apiKey.id, { onDelete: "set null" }),
+		purpose: text({ enum: ["batch", "batch_output", "batch_error"] }).notNull(),
+		filename: text().notNull(),
+		bytes: integer().notNull(),
+		content: text(),
+		batchId: text(),
+		expiresAt: timestamp().notNull(),
+	},
+	(table) => [
+		index("batch_file_project_id_created_at_idx").on(
+			table.projectId,
+			table.createdAt,
+		),
+		index("batch_file_expires_at_idx").on(table.expiresAt),
+	],
+);
+
+export const batch = snakeCase.table(
+	"batch",
+	{
+		id: text().primaryKey().notNull(),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		projectId: text()
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		apiKeyId: text().references(() => apiKey.id, { onDelete: "set null" }),
+		endpoint: text({ enum: BATCH_ENDPOINTS }).notNull(),
+		inputFileId: text().notNull(),
+		completionWindow: text().notNull().default("24h"),
+		status: text({ enum: BATCH_STATUSES }).notNull().default("validating"),
+		metadata: jsonb().$type<Record<string, string>>(),
+		errors: jsonb().$type<BatchError[]>(),
+		outputFileId: text(),
+		errorFileId: text(),
+		requestTotal: integer().notNull().default(0),
+		requestCompleted: integer().notNull().default(0),
+		requestFailed: integer().notNull().default(0),
+		// Trusted client IP of the creating request, replayed on each upstream
+		// call so API key IP rules apply to batch traffic.
+		clientIp: text(),
+		claimedUntil: timestamp(),
+		inProgressAt: timestamp(),
+		finalizingAt: timestamp(),
+		completedAt: timestamp(),
+		failedAt: timestamp(),
+		expiredAt: timestamp(),
+		cancellingAt: timestamp(),
+		cancelledAt: timestamp(),
+		expiresAt: timestamp().notNull(),
+	},
+	(table) => [
+		index("batch_project_id_created_at_idx").on(
+			table.projectId,
+			table.createdAt,
+		),
+		index("batch_active_status_idx")
+			.on(table.status)
+			.where(
+				sql`${table.status} in ('validating', 'in_progress', 'finalizing', 'cancelling')`,
+			),
+		// Retention cleanup of finished batches.
+		index("batch_finished_updated_at_idx")
+			.on(table.updatedAt)
+			.where(
+				sql`${table.status} in ('completed', 'failed', 'expired', 'cancelled')`,
+			),
+	],
+);
+
+// The bearer token that created a batch, encrypted with the provider-key
+// keyring. The gateway stores only token hashes, so the worker needs it to call
+// the gateway as the key. Deleted when the batch reaches a terminal state or
+// its key is disabled, deleted or rolled.
+export const batchCredential = snakeCase.table("batch_credential", {
+	batchId: text()
+		.primaryKey()
+		.notNull()
+		.references(() => batch.id, { onDelete: "cascade" }),
+	createdAt: timestamp().notNull().defaultNow(),
+	apiKeyId: text()
+		.notNull()
+		.references(() => apiKey.id, { onDelete: "cascade" }),
+	encryptedToken: text().notNull(),
+});
+
+export const batchRequest = snakeCase.table(
+	"batch_request",
+	{
+		id: text().primaryKey().notNull(),
+		batchId: text()
+			.notNull()
+			.references(() => batch.id, { onDelete: "cascade" }),
+		lineNumber: integer().notNull(),
+		customId: text().notNull(),
+		body: text().notNull(),
+		status: text({
+			enum: [
+				"pending",
+				"in_progress",
+				"completed",
+				"failed",
+				"cancelled",
+				"expired",
+			],
+		})
+			.notNull()
+			.default("pending"),
+		attempts: integer().notNull().default(0),
+		nextAttemptAt: timestamp().notNull().defaultNow(),
+		claimedUntil: timestamp(),
+		responseStatus: integer(),
+		// Raw upstream response body, kept verbatim for the output file.
+		responseBody: text(),
+		requestId: text(),
+		error: jsonb().$type<BatchError>(),
+		completedAt: timestamp(),
+	},
+	(table) => [
+		unique().on(table.batchId, table.customId),
+		index("batch_request_batch_id_line_number_idx").on(
+			table.batchId,
+			table.lineNumber,
+		),
+		index("batch_request_batch_id_status_idx").on(table.batchId, table.status),
+		index("batch_request_pending_idx")
+			.on(table.batchId, table.nextAttemptAt)
+			.where(sql`${table.status} = 'pending'`),
+		index("batch_request_in_progress_idx")
+			.on(table.claimedUntil)
+			.where(sql`${table.status} = 'in_progress'`),
 	],
 );

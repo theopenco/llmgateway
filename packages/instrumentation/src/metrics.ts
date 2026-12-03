@@ -63,14 +63,6 @@ export const tokenUsage = new Histogram({
 	registers: [metricsRegistry],
 });
 
-// Gauge for tracking concurrent in-flight requests
-export const requestsInFlight = new Gauge({
-	name: "chat_completion_requests_in_flight",
-	help: "Number of chat completion requests currently being processed",
-	labelNames: ["model", "provider"] as const,
-	registers: [metricsRegistry],
-});
-
 // Gauge for tracking in-flight inference requests across the whole gateway pod
 // (used by the backpressure middleware to shed load above a configured cap).
 // Only inference endpoints are counted; cheap metadata routes are exempt.
@@ -91,6 +83,13 @@ export const managedKeySelectionsTotal = new Counter({
 export const managedKeySelectionDegradedTotal = new Counter({
 	name: "managed_key_selection_degraded_total",
 	help: "Round-robin selections degraded to ordered keys after cursor errors",
+	registers: [metricsRegistry],
+});
+
+export const contentFilterModerationCacheTotal = new Counter({
+	name: "content_filter_moderation_cache_total",
+	help: "Moderation text chunks by cache result (hit, miss, error)",
+	labelNames: ["result"] as const,
 	registers: [metricsRegistry],
 });
 // pod-wide backpressure cap (HTTP 529); scope="org" is a per-organization
@@ -119,7 +118,8 @@ export interface ChatCompletionMetrics {
 	provider: string;
 	finishReason: string | null;
 	streaming: boolean;
-	durationMs: number;
+	// Omitted for requests that never reached the provider.
+	durationMs?: number;
 	ttftMs?: number;
 	inputTokens?: number;
 	outputTokens?: number;
@@ -154,10 +154,11 @@ export function recordChatCompletionMetrics(metrics: ChatCompletionMetrics) {
 		.labels(model, provider, normalizedFinishReason, streamingLabel)
 		.inc();
 
-	// Record duration
-	chatCompletionDuration
-		.labels(model, provider, streamingLabel)
-		.observe(durationMs / 1000);
+	if (durationMs !== undefined) {
+		chatCompletionDuration
+			.labels(model, provider, streamingLabel)
+			.observe(durationMs / 1000);
+	}
 
 	// Record TTFT for streaming requests
 	if (streaming && ttftMs !== undefined && ttftMs > 0) {
@@ -187,20 +188,6 @@ export function recordChatCompletionMetrics(metrics: ChatCompletionMetrics) {
 	if (cachedTokens !== undefined && cachedTokens > 0) {
 		tokenUsage.labels(model, provider, "cached").observe(cachedTokens);
 	}
-}
-
-/**
- * Record that a request has started (for tracking in-flight requests)
- */
-export function recordRequestStarted(model: string, provider: string) {
-	requestsInFlight.labels(model, provider).inc();
-}
-
-/**
- * Record that a request has completed (for tracking in-flight requests)
- */
-export function recordRequestCompleted(model: string, provider: string) {
-	requestsInFlight.labels(model, provider).dec();
 }
 
 /**
@@ -285,6 +272,26 @@ export function registerDbPoolMetrics(getStats: () => DbPoolStats): void {
 	for (const gauge of gauges) {
 		metricsRegistry.registerMetric(gauge);
 	}
+}
+
+// Seconds from the gateway publishing a log row to LOG_QUEUE until the worker
+// committed it to Postgres. Registered on first observation so only services
+// that persist logs export it.
+export const logPersistLag = new Histogram({
+	name: "log_persist_lag_seconds",
+	help: "Seconds between a log row being queued by the gateway and persisted by the worker",
+	buckets: [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800, 3600],
+	registers: [],
+});
+
+let logPersistLagRegistered = false;
+
+export function recordLogPersistLag(seconds: number): void {
+	if (!logPersistLagRegistered) {
+		logPersistLagRegistered = true;
+		metricsRegistry.registerMetric(logPersistLag);
+	}
+	logPersistLag.observe(Math.max(0, seconds));
 }
 
 /**

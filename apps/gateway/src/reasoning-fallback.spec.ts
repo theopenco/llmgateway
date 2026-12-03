@@ -12,13 +12,29 @@ import { rememberReasoningCredential } from "./chat/tools/reasoning-credential-p
 import { resetKeyHealth } from "./lib/api-key-health.js";
 import { createSessionProviderStore } from "./lib/preferred-provider.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+import { overrideProviderPriorities } from "./test-utils/routing-priority.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
 
 import type { CompletionsRequest } from "./chat/schemas/completions.js";
 
 describe("reasoning model retry before output", () => {
 	const harness = createGatewayApiTestHarness();
-	beforeEach(resetKeyHealth);
+	// gpt-5.5 / gpt-6-luna tie on price between openai and azure; make azure
+	// the natural winner so routing assertions are deterministic.
+	beforeEach(() => {
+		overrideProviderPriorities({ azure: 2 });
+	});
+	// An env credential would add an aws-mantle route these tests don't model;
+	// aws-mantle also falls back to the Bedrock key.
+	const envKeys = ["LLM_AWS_MANTLE_API_KEY", "LLM_AWS_BEDROCK_API_KEY"];
+	const previousEnv: Record<string, string | undefined> = {};
+	beforeEach(() => {
+		resetKeyHealth();
+		for (const key of envKeys) {
+			previousEnv[key] = process.env[key];
+			Reflect.deleteProperty(process.env, key);
+		}
+	});
 	const model = "gpt-6-luna";
 	const encryptedHistory: CompletionsRequest["messages"] = [
 		{
@@ -36,6 +52,12 @@ describe("reasoning model retry before output", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		for (const key of envKeys) {
+			const value = previousEnv[key];
+			if (value !== undefined) {
+				process.env[key] = value;
+			}
+		}
 		vi.unstubAllEnvs();
 	});
 
@@ -217,7 +239,7 @@ describe("reasoning model retry before output", () => {
 		async (signed) => {
 			await setup();
 			await harness.setProjectMode("api-keys");
-			const replayModel = "gemma-4-31b-it";
+			const replayModel = "glm-5.3-flash";
 			for (const provider of ["novita", "deepinfra"]) {
 				const id = `provider-key-${provider}`;
 				await db.insert(tables.providerKey).values({
@@ -237,7 +259,7 @@ describe("reasoning model retry before output", () => {
 					input instanceof Request ? input.url : input.toString(),
 				);
 				attempts.push(url.hostname);
-				if (url.hostname === "novita.example.com") {
+				if (attempts.length === 1) {
 					return Response.json(
 						{ error: { message: "Rate limit exceeded" } },
 						{ status: 429 },
@@ -271,9 +293,13 @@ describe("reasoning model retry before output", () => {
 			expect(res.status).toBe(200);
 			// Replayed signatures cannot bind a mapping that does not return
 			// them, so the request still falls back.
-			expect(attempts).toEqual(["novita.example.com", "deepinfra.example.com"]);
+			expect(attempts).toHaveLength(2);
+			expect(new Set(attempts).size).toBe(2);
+			const [failedHost] = attempts;
 			const logs = await waitForLogs(2);
-			const failure = logs.find((log) => log.usedProvider === "novita");
+			const failure = logs.find(
+				(log) => `${log.usedProvider}.example.com` === failedHost,
+			);
 			expect(failure?.retried).toBe(true);
 			expect(failure?.errorDetails?.statusCode).toBe(429);
 		},

@@ -6,6 +6,7 @@ import {
 	type CrmAccountSummary,
 	type CrmBookEntry,
 	corporateDomain,
+	isLeadFollowUpRef,
 	loadCrmBook,
 	loadSummaries,
 	parseUserAgent,
@@ -483,7 +484,9 @@ adminCrm.openapi(getAccount, async (c) => {
 		keyCounts,
 		daily,
 		topModels,
+		revenueTotals,
 		transactions,
+		recentPayments,
 		activities,
 	] = await Promise.all([
 		userIds.length
@@ -601,6 +604,20 @@ adminCrm.openapi(getAccount, async (c) => {
 			: [],
 		orgIds.length
 			? db
+					.select({
+						lifetime: sql<string>`COALESCE(SUM(${tables.transaction.amount}) FILTER (WHERE ${tables.transaction.status} = 'completed'), 0)`,
+						last90d: sql<string>`COALESCE(SUM(${tables.transaction.amount}) FILTER (WHERE ${tables.transaction.status} = 'completed' AND ${gte(tables.transaction.createdAt, new Date(ninetyAgo))}), 0)`,
+					})
+					.from(tables.transaction)
+					.where(
+						and(
+							inArray(tables.transaction.organizationId, orgIds),
+							inArray(tables.transaction.type, [...REVENUE_TYPES]),
+						),
+					)
+			: [],
+		orgIds.length
+			? db
 					.select()
 					.from(tables.transaction)
 					.where(
@@ -610,6 +627,21 @@ adminCrm.openapi(getAccount, async (c) => {
 						),
 					)
 					.orderBy(desc(tables.transaction.createdAt))
+					.limit(12)
+			: [],
+		orgIds.length
+			? db
+					.select()
+					.from(tables.transaction)
+					.where(
+						and(
+							inArray(tables.transaction.organizationId, orgIds),
+							inArray(tables.transaction.type, [...REVENUE_TYPES]),
+							eq(tables.transaction.status, "completed"),
+						),
+					)
+					.orderBy(desc(tables.transaction.createdAt))
+					.limit(20)
 			: [],
 		db
 			.select()
@@ -631,7 +663,6 @@ adminCrm.openapi(getAccount, async (c) => {
 		};
 	});
 
-	const completed = transactions.filter((t) => t.status === "completed");
 	const amountOf = (t: (typeof transactions)[number]) => Number(t.amount ?? 0);
 
 	const people = emails.map((email) => {
@@ -742,7 +773,7 @@ adminCrm.openapi(getAccount, async (c) => {
 			detail: m.email,
 		});
 	}
-	for (const t of completed.slice(0, 20)) {
+	for (const t of recentPayments) {
 		timeline.push({
 			at: t.createdAt.toISOString(),
 			kind: "payment",
@@ -822,11 +853,9 @@ adminCrm.openapi(getAccount, async (c) => {
 			})),
 		},
 		revenue: {
-			lifetime: completed.reduce((s, t) => s + amountOf(t), 0),
-			last90d: completed
-				.filter((t) => t.createdAt.getTime() >= ninetyAgo)
-				.reduce((s, t) => s + amountOf(t), 0),
-			transactions: transactions.slice(0, 12).map((t) => ({
+			lifetime: Number(revenueTotals[0]?.lifetime ?? 0),
+			last90d: Number(revenueTotals[0]?.last90d ?? 0),
+			transactions: transactions.map((t) => ({
 				id: t.id,
 				createdAt: t.createdAt.toISOString(),
 				type: t.type,
@@ -1032,6 +1061,17 @@ const deleteActivity = createRoute({
 
 adminCrm.openapi(deleteActivity, async (c) => {
 	const { activityId } = c.req.valid("param");
+	const activity = await db.query.crmActivity.findFirst({
+		where: { id: activityId },
+		columns: { externalRef: true },
+	});
+	// Deleting it would only make the next load create it again, as open.
+	if (activity && isLeadFollowUpRef(activity.externalRef)) {
+		throw new HTTPException(400, {
+			message:
+				"An inquiry's follow-up cannot be deleted. It records whether the inquiry was answered; an open one goes away when the inquiry is archived.",
+		});
+	}
 	await db
 		.delete(tables.crmActivity)
 		.where(eq(tables.crmActivity.id, activityId));
@@ -1113,22 +1153,21 @@ const listTasks = createRoute({
 
 adminCrm.openapi(listTasks, async (c) => {
 	const now = new Date();
-	const [{ summaries }, rows] = await Promise.all([
-		loadSummaries(now),
-		db
-			.select()
-			.from(tables.crmActivity)
-			.where(
-				and(
-					eq(tables.crmActivity.kind, "task"),
-					isNull(tables.crmActivity.completedAt),
-				),
-			)
-			.orderBy(
-				sql`${tables.crmActivity.dueAt} asc nulls last`,
-				asc(tables.crmActivity.createdAt),
+	// Summaries first: loading them creates the follow-ups new inquiries need.
+	const { summaries } = await loadSummaries(now);
+	const rows = await db
+		.select()
+		.from(tables.crmActivity)
+		.where(
+			and(
+				eq(tables.crmActivity.kind, "task"),
+				isNull(tables.crmActivity.completedAt),
 			),
-	]);
+		)
+		.orderBy(
+			sql`${tables.crmActivity.dueAt} asc nulls last`,
+			asc(tables.crmActivity.createdAt),
+		);
 	const byId = new Map(summaries.map((s) => [s.id, s]));
 	return c.json({
 		tasks: rows.flatMap((r) => {

@@ -21,8 +21,8 @@ import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import { fetchServerData } from "@/lib/server-api";
 
 import { MARKETING_STATS } from "@llmgateway/shared";
+import { CarrierMark } from "@llmgateway/shared/carrier-mark";
 import {
-	CarrierMark,
 	getModelFamilyIcon,
 	isMappingDeactivated,
 } from "@llmgateway/shared/components";

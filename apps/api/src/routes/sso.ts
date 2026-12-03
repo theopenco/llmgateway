@@ -6,16 +6,21 @@ import { z } from "zod";
 import { apiAuth } from "@/auth/config.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { getOrgProjectsOldestFirst } from "@/lib/sso-default-projects.js";
-import { normalizeSsoDomains } from "@/lib/sso-domains.js";
+import {
+	assertSsoDomainsUnclaimed,
+	isPublicSuffix,
+	normalizeSsoDomains,
+} from "@/lib/sso-domains.js";
 import { recomputeRoleForGroupName } from "@/lib/sso-roles.js";
 import { recomputeTeamForGroupName } from "@/lib/sso-teams.js";
 import { createRoute } from "@/utils/create-route.js";
+import { CONSUMER_EMAIL_DOMAINS } from "@/utils/sso-domain.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import { and, db, eq, isNull, shortid, tables } from "@llmgateway/db";
 import { SSO_TEAM_DEFAULT_DEVELOPER_BUDGET } from "@llmgateway/shared";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { maskToken } from "@llmgateway/shared/mask-token";
 
 import type { ServerTypes } from "@/vars.js";
@@ -49,14 +54,9 @@ async function assertEnterpriseOrgAccess(
 		});
 	}
 
-	if (
-		!hasOrganizationEnterpriseAccess(
-			userOrg.organization?.id,
-			userOrg.organization?.plan,
-		)
-	) {
+	if (!hasOrganizationEnterpriseFeature(userOrg.organization, "sso")) {
 		throw new HTTPException(403, {
-			message: "SSO requires an enterprise plan",
+			message: "SSO is not included in your enterprise plan",
 		});
 	}
 
@@ -154,9 +154,9 @@ function rethrowAsHttpException(error: unknown): never {
 // (needed to keep the emitted .d.ts portable), which erases the sso plugin's
 // endpoint signatures. Rather than hand-maintain the request shape, derive it
 // from the plugin's own register endpoint so it tracks the installed
-// @better-auth/sso version — including the required `spMetadata` object and the
-// required `mapping.id`, both of which are looser in the plugin's public
-// `SAMLConfig`/`SAMLMapping` types than in the endpoint's actual schema.
+// @better-auth/sso version — including the required `spMetadata` object, which
+// is looser in the plugin's public `SAMLConfig` type than in the endpoint's
+// actual schema.
 type RegisterEndpoint =
 	SSOPlugin<SSOOptions>["endpoints"]["registerSSOProvider"];
 type RegisterBody = NonNullable<Parameters<RegisterEndpoint>[0]>["body"];
@@ -173,14 +173,11 @@ const registerSSOProvider = (
 ).registerSSOProvider;
 
 // Microsoft Entra ID (Azure AD) sends the user's email/name as SAML claim
-// attributes (not as the NameID, which defaults to an opaque persistent id), so
-// we map them explicitly. Okta/generic IdPs work with the default mapping (the
-// plugin falls back to the NameID for email), so we leave those unmapped.
-// `id` is a required field in the plugin's mapping schema. Use Entra's
-// immutable object id (present in the default claim set) as the stable account
-// identifier rather than the NameID, which can change with the user's UPN.
+// attributes, so we map them explicitly. Okta/generic IdPs work with the
+// default mapping (the plugin falls back to the NameID for email), so we leave
+// those unmapped. The account identity is always the signed NameID (the UPN by
+// default in Entra), so a changed `mail` attribute keeps the same account.
 const ENTRA_SAML_MAPPING: SamlMapping = {
-	id: "http://schemas.microsoft.com/identity/claims/objectidentifier",
 	email: "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
 	name: "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
 	firstName: "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/givenname",
@@ -211,6 +208,18 @@ function parseDomainsOrThrow(input: string): string {
 	if (domains.length === 0) {
 		throw new HTTPException(400, {
 			message: "At least one email domain is required",
+		});
+	}
+	const consumer = domains.filter((d) => CONSUMER_EMAIL_DOMAINS.has(d));
+	if (consumer.length > 0) {
+		throw new HTTPException(400, {
+			message: `Public email domain(s) cannot be used for SSO: ${consumer.join(", ")}`,
+		});
+	}
+	const publicSuffixes = domains.filter(isPublicSuffix);
+	if (publicSuffixes.length > 0) {
+		throw new HTTPException(400, {
+			message: `Public suffix domain(s) cannot be used for SSO: ${publicSuffixes.join(", ")}`,
 		});
 	}
 	return domains.join(",");
@@ -335,6 +344,7 @@ sso.openapi(register, async (c) => {
 	await assertEnterpriseOrgAccess(user.id, organizationId);
 
 	const normalizedDomain = parseDomainsOrThrow(domain);
+	await assertSsoDomainsUnclaimed(normalizedDomain.split(","), organizationId);
 
 	// One SSO connection per organization: reject a second registration so the
 	// slug stays a stable, single identifier for the org's IdP.
@@ -637,6 +647,12 @@ sso.openapi(updateProvider, async (c) => {
 	});
 	if (!current) {
 		throw new HTTPException(404, { message: "SSO provider not found" });
+	}
+	if (normalizedDomain !== undefined) {
+		await assertSsoDomainsUnclaimed(
+			normalizedDomain.split(","),
+			organizationId,
+		);
 	}
 
 	const [provider] = await db
@@ -1283,7 +1299,18 @@ sso.openapi(generateScim, async (c) => {
 
 	const { organizationId, ssoProviderId } = c.req.valid("json");
 
-	await assertEnterpriseOrgAccess(user.id, organizationId);
+	const { role: callerRole } = await assertEnterpriseOrgAccess(
+		user.id,
+		organizationId,
+	);
+
+	// The token writes group memberships, and an owner mapping turns those into
+	// the owner role, which admins can't grant.
+	if (callerRole !== "owner") {
+		throw new HTTPException(403, {
+			message: "Only owners can generate a SCIM token",
+		});
+	}
 
 	// One active token per org: rotating replaces the previous one so the IdP
 	// only ever needs the latest secret.

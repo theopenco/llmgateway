@@ -6,6 +6,7 @@ import {
 } from "@/lib/cached-queries.js";
 
 import {
+	boundListedMaxOutput,
 	expandAllProviderRegions,
 	expandProviderRegions,
 	models,
@@ -17,6 +18,7 @@ import {
 	type ParseModelInputResult,
 } from "./parse-model-input.js";
 import {
+	deactivatedProviderPinError,
 	resolveModelInfo,
 	type ResolveModelInfoResult,
 } from "./resolve-model-info.js";
@@ -237,6 +239,16 @@ function buildRoutingResolution(
 	};
 	const { modelInfo, allModelProviders, pricingMappings } =
 		mergeAirsideListingsIntoModel(base, listings, unlisted);
+	if (
+		requestedProvider &&
+		!modelInfo.providers.some((p) => p.providerId === requestedProvider)
+	) {
+		throw deactivatedProviderPinError(
+			requestedProvider,
+			modelInfo.id,
+			modelInfo.providers.length > 0,
+		);
+	}
 	return {
 		parseResult: {
 			requestedModel: listed.model.id as Model,
@@ -362,7 +374,12 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 		cachedInputPrice: listed.mapping.cachedInputPrice ?? undefined,
 		requestPrice: listed.mapping.requestPrice ?? undefined,
 		contextSize: listed.mapping.contextSize ?? undefined,
-		maxOutput: listed.mapping.maxOutput ?? undefined,
+		// Self-reported, so bounded by the listing's own window and the model's
+		// catalogue cap before routing or /v1/models relies on it.
+		maxOutput: boundListedMaxOutput(listed.model.id, {
+			maxOutput: listed.mapping.maxOutput ?? undefined,
+			contextSize: listed.mapping.contextSize ?? undefined,
+		}),
 		streaming: listed.mapping.streaming,
 		vision: listed.mapping.vision ?? undefined,
 		audio: listed.mapping.audio ?? undefined,
