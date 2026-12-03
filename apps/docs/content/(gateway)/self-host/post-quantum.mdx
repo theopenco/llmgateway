@@ -82,7 +82,7 @@ It does not cover clients that open their own connections instead of using
 - the worker's Stripe client, which sends billing data
 - the Google Cloud Storage client, which stores and signs URLs for generated
   videos, and the Google Cloud Trace exporter
-- the Redis and Postgres connections described below
+- the [Redis and Postgres](#redis-and-postgres) connections
 
 Check the hosts you depend on before turning it on. The API service does not
 send prompts to providers and keeps the default behavior for its own requests,
@@ -102,29 +102,15 @@ It needs Node.js 24 or later. Google Cloud's Application Load Balancer
 negotiates `X25519MLKEM768` with its default TLS policy. For a proxy you run
 yourself, use a build on OpenSSL 3.5 or later and keep TLS 1.3 enabled.
 
-## Redis
+## Redis and Postgres
 
-Redis connections are plaintext unless TLS is turned on:
+Run Redis and Postgres on a private network that only your services reach, as
+the Helm chart and Docker Compose files do. Traffic that never crosses a network
+you do not control cannot be recorded in transit, so LLM Gateway connects to
+Redis without TLS.
 
-```bash
-REDIS_TLS=true
-# Only for a private certificate authority:
-REDIS_TLS_CA_FILE=/etc/llmgateway/redis-ca.pem
-
-# A dedicated storage Redis (any STORAGE_REDIS_HOST, _PORT or _PASSWORD set)
-# ignores REDIS_TLS and has its own settings:
-STORAGE_REDIS_TLS=true
-STORAGE_REDIS_TLS_CA_FILE=/etc/llmgateway/redis-ca.pem
-```
-
-With the Helm chart, set `externalRedis.tls` and `externalStorageRedis.tls` to
-`true`. The connection requires TLS 1.3 and negotiates `X25519MLKEM768` when the
-Redis server is built on OpenSSL 3.5 or later. The chart's built-in Redis does
-not serve TLS.
-
-## Postgres
-
-Turn TLS on in the connection string, for example
+If Postgres has to cross a network you do not control, turn on TLS in the
+connection string, for example
 `DATABASE_URL=postgres://…?sslmode=verify-full`. Postgres 18 does not offer a
 post-quantum key exchange by default, even on OpenSSL 3.5: its `ssl_groups`
 setting defaults to `X25519:prime256v1`. Add the hybrid group on the server:
