@@ -80,19 +80,18 @@ const sh = (cmd, args, cwd) =>
 	}).toString();
 
 async function account() {
-	try {
-		const res = await fetch("https://internal.llmgateway.io/mcp/account", {
-			headers: { Authorization: `Bearer ${apiKey}` },
-		});
-		const body = await res.json();
-		return {
-			usage: body.apiKey?.usageUsd ?? null,
-			limit: body.apiKey?.usageLimitUsd ?? null,
-			credits: body.creditsBalanceUsd ?? null,
-		};
-	} catch {
-		return { usage: null, limit: null, credits: null };
+	const res = await fetch("https://internal.llmgateway.io/mcp/account", {
+		headers: { Authorization: `Bearer ${apiKey}` },
+	});
+	if (!res.ok) {
+		throw new Error(`account check returned HTTP ${res.status}`);
 	}
+	const body = await res.json();
+	return {
+		usage: body.apiKey?.usageUsd ?? null,
+		limit: body.apiKey?.usageLimitUsd ?? null,
+		credits: body.creditsBalanceUsd ?? null,
+	};
 }
 
 async function keyUsage() {
@@ -100,7 +99,13 @@ async function keyUsage() {
 }
 
 async function budgetStop(startUsage) {
-	const now = await account();
+	let now;
+	try {
+		now = await account();
+	} catch (err) {
+		// Fail closed: without a balance the spend guards cannot run.
+		return `account check failed (${err.message})`;
+	}
 	if (now.credits !== null && now.credits < Number(opts["min-credits"])) {
 		return `organization credits at $${now.credits.toFixed(2)}, below --min-credits`;
 	}

@@ -77,7 +77,8 @@ excluded from git so the index never shows up in the patch or the grade.
 `--timeout-min`, and skips runs that already have a `result.json`, so an interrupted suite
 resumes where it stopped. Before each run it checks the key and organization balance and stops
 queuing new runs once `--max-spend` USD has been spent in this invocation, or when organization
-credits (or the key's remaining limit) drop below `--min-credits` (default 2). A half-funded run
+credits (or the key's remaining limit) drop below `--min-credits` (default 2), or when the balance
+check itself fails. A half-funded run
 would end in a 402 mid-task and skew the token counts, so the guard stops cleanly instead. `report.mjs` writes `summary.json` and `summary.md`.
 
 Each run directory keeps `result.json`, `requests.jsonl` (one line per model call, no
