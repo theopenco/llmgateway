@@ -13,11 +13,17 @@ import {
 	runDataStream,
 } from "@llmgateway/actions";
 import {
+	ackClaimed,
+	claimFromQueue,
 	closeRedisClient,
 	closeStorageRedisClient,
-	consumeFromQueue,
 	LOG_QUEUE,
-	publishToQueue,
+	QUEUE_HEARTBEAT_TTL_MS,
+	queueConsumerId,
+	recoverAbandonedClaims,
+	refreshConsumerHeartbeat,
+	replaceClaimed,
+	requeueClaimed,
 } from "@llmgateway/cache";
 import {
 	addApiKeyPeriodDuration,
@@ -43,6 +49,7 @@ import {
 	resolveVerifiedOrgRecipient,
 	sql,
 	tables,
+	shortid,
 } from "@llmgateway/db";
 import { recordLogPersistLag } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
@@ -196,7 +203,7 @@ const AUTO_TOPUP_DISABLE_AFTER_MS =
 // Configuration for batch processing
 const LOG_QUEUE_BATCH_SIZE = Number(process.env.LOG_QUEUE_BATCH_SIZE) || 100;
 // Number of log-drain loops to run concurrently in-process. Each loop pulls an
-// independent batch (LPOP is atomic, so there is no double-processing) and
+// independent batch into its own processing list (claims are atomic) and
 // inserts on its own pool connection, multiplying drain throughput without
 // adding worker replicas. Bounded by the DB pool size and Postgres write
 // capacity.
@@ -2351,29 +2358,128 @@ function recordPersistLag(enqueuedAts: number[], persistedAt: number): string {
 	return `, lag avg ${Math.round(total / enqueuedAts.length)}ms max ${max}ms`;
 }
 
+// An ack that fails leaves the batch in the processing list; the next claim
+// redelivers it and ON CONFLICT (id) DO NOTHING skips the persisted rows.
+async function ackLogBatch(consumerId: string): Promise<void> {
+	try {
+		await ackClaimed(LOG_QUEUE, consumerId);
+	} catch (error) {
+		logger.error(
+			"Failed to ack log batch; it will be redelivered",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+	}
+}
+
+const LOG_QUEUE_RECOVERY_INTERVAL_MS = 30_000;
+let nextLogQueueRecoveryAt = 0;
+
+// Requeues batches claimed by consumers that died without acking (SIGKILL,
+// OOM). Shared by every loop in the process, so it runs at most once per
+// interval per process.
+export async function recoverAbandonedLogBatches(
+	now = Date.now(),
+): Promise<number> {
+	if (now < nextLogQueueRecoveryAt) {
+		return 0;
+	}
+	nextLogQueueRecoveryAt = now + LOG_QUEUE_RECOVERY_INTERVAL_MS;
+	const recovered = await recoverAbandonedClaims(LOG_QUEUE);
+	if (recovered > 0) {
+		logger.warn(
+			`Recovered ${recovered} log queue messages from abandoned consumers`,
+		);
+	}
+	return recovered;
+}
+
 // Returns the number of messages successfully inserted, so the drain loop can
 // decide whether to sleep (partial batch) or immediately fetch the next batch
-// (full batch, queue likely still backed up).
-export async function processLogQueue(): Promise<number> {
+// (full batch, queue likely still backed up). `loopIndex` selects the drain
+// loop's own processing list.
+export async function processLogQueue(loopIndex = 0): Promise<number> {
 	if (Date.now() < logInsertCircuit.nextAttemptAt) {
 		return 0;
 	}
 
-	const message = await consumeFromQueue(LOG_QUEUE, LOG_QUEUE_BATCH_SIZE);
+	const consumerId = queueConsumerId(loopIndex);
+	const message = await claimFromQueue(
+		LOG_QUEUE,
+		consumerId,
+		LOG_QUEUE_BATCH_SIZE,
+	);
 
-	if (!message) {
+	if (message.length === 0) {
 		return 0;
 	}
 
+	// The batch stays in this consumer's processing list until it is acked, so
+	// keep the heartbeat alive while a slow insert or retry backoff runs.
+	const heartbeat = setInterval(() => {
+		refreshConsumerHeartbeat(LOG_QUEUE, consumerId).catch((error: unknown) => {
+			logger.warn(
+				"Failed to refresh log queue consumer heartbeat",
+				error instanceof Error ? error : new Error(String(error)),
+			);
+		});
+	}, QUEUE_HEARTBEAT_TTL_MS / 3);
+	heartbeat.unref();
+
 	const MAX_RETRIES = 5;
+	// What goes back on the queue if the batch cannot be inserted: the raw
+	// messages until every row carries its final id.
+	let requeueItems = message;
 
 	try {
+		// Every row needs a stable id before the first insert attempt: an insert
+		// that commits but reports an error is retried or redelivered, and
+		// ON CONFLICT (id) DO NOTHING then skips it instead of billing it twice.
+		// The gateway assigns ids; older queued messages may lack one.
+		// An unparseable message would otherwise be redelivered forever and stall
+		// this loop, so it is dropped.
+		const queued: QueuedLogData[] = [];
+		let rewriteClaim = false;
+		for (const item of message) {
+			try {
+				queued.push(JSON.parse(item) as QueuedLogData);
+			} catch (parseError) {
+				rewriteClaim = true;
+				logger.error(
+					"Dropping unparseable log queue message",
+					parseError instanceof Error
+						? parseError
+						: new Error(String(parseError)),
+				);
+			}
+		}
+		for (const row of queued) {
+			if (!row.id) {
+				row.id = shortid();
+				rewriteClaim = true;
+			}
+		}
+		if (rewriteClaim) {
+			requeueItems = queued.map((row) => JSON.stringify(row));
+			if (queued.length === 0) {
+				await ackLogBatch(consumerId);
+				return 0;
+			}
+			// The sweeper already requeued the raw batch, which another consumer
+			// will insert under its own ids; inserting ours too would duplicate it.
+			if (!(await replaceClaimed(LOG_QUEUE, consumerId, requeueItems))) {
+				logger.warn(
+					"Log batch was recovered by another consumer before ids were assigned; skipping it",
+				);
+				return 0;
+			}
+		}
+
 		// The gateway decides what to persist: it strips request/response payload
 		// fields before publishing for orgs that don't retain data, so the worker
 		// inserts the queued rows with no per-batch org retention lookup.
 		const enqueuedAts: number[] = [];
-		const logData = message.map((i): LogInsertData => {
-			const { enqueuedAt, ...data } = JSON.parse(i) as QueuedLogData;
+		const logData = queued.map((row): LogInsertData => {
+			const { enqueuedAt, ...data } = row;
 			if (typeof enqueuedAt === "number") {
 				enqueuedAts.push(enqueuedAt);
 			}
@@ -2392,14 +2498,20 @@ export async function processLogQueue(): Promise<number> {
 		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
 			try {
 				const insertStart = Date.now();
-				await db.insert(log).values(logData);
+				const inserted = await db
+					.insert(log)
+					.values(logData)
+					.onConflictDoNothing({ target: log.id })
+					.returning({ id: log.id });
 				const persistedAt = Date.now();
 				const insertMs = persistedAt - insertStart;
 				recordLogInsertSuccess();
+				const skipped = logData.length - inserted.length;
 				logger.info(
-					`Processed log batch: ${message.length} rows (insert ${insertMs}ms${recordPersistLag(enqueuedAts, persistedAt)})`,
+					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
 				);
-				return message.length; // Success, exit function
+				await ackLogBatch(consumerId);
+				return logData.length; // Success, exit function
 			} catch (insertError) {
 				lastError =
 					insertError instanceof Error
@@ -2429,26 +2541,22 @@ export async function processLogQueue(): Promise<number> {
 			lastError,
 		);
 
-		// Re-add messages to queue
-		for (const msg of message) {
-			await publishToQueue(LOG_QUEUE, JSON.parse(msg));
-		}
+		await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
 
 		return 0;
 	} catch (error) {
-		// Opens the circuit when the pre-insert postgres read (cdb.select) throws,
-		// so we stop draining the queue while postgres is down.
+		// Opens the circuit on unexpected errors (a failed claim rewrite or
+		// requeue) so we stop draining the queue while storage is failing.
 		recordLogInsertFailure();
 		logger.error(
 			"Error processing log message",
 			error instanceof Error ? error : new Error(String(error)),
 		);
 
-		// Re-add messages to queue on unexpected errors
+		// Re-add messages to queue on unexpected errors. If this fails too, the
+		// batch stays in the processing list and is redelivered on the next claim.
 		try {
-			for (const msg of message) {
-				await publishToQueue(LOG_QUEUE, JSON.parse(msg));
-			}
+			await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
 		} catch (requeueError) {
 			logger.error(
 				"Failed to re-queue log messages",
@@ -2459,6 +2567,8 @@ export async function processLogQueue(): Promise<number> {
 		}
 
 		return 0;
+	} finally {
+		clearInterval(heartbeat);
 	}
 }
 
@@ -2480,14 +2590,15 @@ async function runLogQueueLoop(loopIndex = 0) {
 	try {
 		while (!isStopRequested()) {
 			try {
-				const drained = await processLogQueue();
+				await recoverAbandonedLogBatches();
+				const drained = await processLogQueue(loopIndex);
 				// Only idle-poll when the queue came back empty. As long as any
 				// messages were drained the queue is still backed up, so loop
 				// straight into the next batch instead of sleeping. Tying this to
 				// LOG_QUEUE_BATCH_SIZE was wrong: when the batch size is raised
 				// above the steady-state queue depth the sleep fired every cycle.
 				// 250ms keeps queue latency out of the billing settlement gap at
-				// the cost of four cheap LPOPs per idle second.
+				// the cost of four cheap claims per idle second.
 				if (drained === 0) {
 					await interruptibleSleep(250);
 				}
@@ -2503,6 +2614,33 @@ async function runLogQueueLoop(loopIndex = 0) {
 		activeLoops--;
 		logger.info(`Log queue loop ${loopIndex} stopped`);
 	}
+}
+
+function startLogQueueLoops(): void {
+	for (let i = 0; i < LOG_QUEUE_CONCURRENCY; i++) {
+		void runLogQueueLoop(i);
+	}
+}
+
+/** Loops started by `startWorker` that have not exited yet. */
+export function getActiveLoopCount(): number {
+	return activeLoops;
+}
+
+export type WorkerRole = "all" | "log-queue";
+
+/**
+ * `WORKER_ROLE`: unset or "all" runs every loop; "log-queue" runs only the
+ * log-queue drain loops. Any other value fails startup.
+ */
+export function getWorkerRole(value = process.env.WORKER_ROLE): WorkerRole {
+	const role = value?.trim() || "all";
+	if (role === "all" || role === "log-queue") {
+		return role;
+	}
+	throw new Error(
+		`Invalid WORKER_ROLE "${value}": expected "all" or "log-queue"`,
+	);
 }
 
 async function runAutoTopUpLoop() {
@@ -4022,9 +4160,20 @@ export async function startWorker() {
 		return;
 	}
 
+	const role = getWorkerRole();
 	isWorkerRunning = true;
 	resetShutdown();
-	logger.info("Starting worker application...");
+	logger.info(`Starting worker application (role: ${role})...`);
+
+	// A log-queue worker only drains LOG_QUEUE: no model sync, singleton
+	// loops or backfills, so it can run beside a full worker elsewhere.
+	if (role === "log-queue") {
+		logger.info(
+			`- Log queue: ${LOG_QUEUE_CONCURRENCY} concurrent loop(s), each dequeues up to ${LOG_QUEUE_BATCH_SIZE} logs per iteration`,
+		);
+		startLogQueueLoops();
+		return;
+	}
 
 	// Initialize providers and models sync - must complete before other stats syncs.
 	// Counted as a loop so a shutdown during startup waits for it before
@@ -4155,9 +4304,7 @@ export async function startWorker() {
 		TENANT_STATS_BYOK_SPLIT_BACKFILL_LOCK_KEY,
 		runTenantStatsByokSplitBackfillStep,
 	);
-	for (let i = 0; i < LOG_QUEUE_CONCURRENCY; i++) {
-		void runLogQueueLoop(i);
-	}
+	startLogQueueLoops();
 	void runAutoTopUpLoop();
 	void runBatchProcessLoop();
 	void runDataRetentionLoop();
