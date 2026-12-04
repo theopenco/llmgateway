@@ -250,6 +250,27 @@ interface AdminShellProps {
 	defaultSidebarOpen: boolean;
 }
 
+function SidebarNavLink({
+	href,
+	children,
+}: {
+	href: string;
+	children: ReactNode;
+}) {
+	const { setOpenMobile } = useSidebar();
+
+	return (
+		<Link
+			href={href}
+			prefetch={true}
+			className="block"
+			onClick={() => setOpenMobile(false)}
+		>
+			{children}
+		</Link>
+	);
+}
+
 function MobileHeader() {
 	const { toggleSidebar } = useSidebar();
 
@@ -370,7 +391,7 @@ export function AdminShell({
 								const Icon = item.icon;
 								return (
 									<SidebarMenuItem key={item.href}>
-										<Link href={item.href} prefetch={true} className="block">
+										<SidebarNavLink href={item.href}>
 											<SidebarMenuButton
 												isActive={isActive(item, pathname)}
 												size="lg"
@@ -382,7 +403,7 @@ export function AdminShell({
 													{item.label}
 												</span>
 											</SidebarMenuButton>
-										</Link>
+										</SidebarNavLink>
 									</SidebarMenuItem>
 								);
 							})}
