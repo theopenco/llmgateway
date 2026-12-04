@@ -3,6 +3,7 @@
 import { Check, Copy } from "lucide-react";
 import { useState } from "react";
 
+import { toast } from "@/lib/components/use-toast";
 import { usePostHog } from "@/lib/posthog";
 import { cn } from "@/lib/utils";
 
@@ -30,17 +31,26 @@ type SnippetId = (typeof snippets)[number]["id"];
 export function HeroQuickStart() {
 	const posthog = usePostHog();
 	const [active, setActive] = useState<SnippetId>("typescript");
-	const [copied, setCopied] = useState(false);
+	const [copiedId, setCopiedId] = useState<SnippetId | null>(null);
 	const snippet = snippets.find((s) => s.id === active) ?? snippets[0];
+	const copied = copiedId === snippet.id;
 
 	async function copy() {
 		try {
 			await navigator.clipboard.writeText(snippet.code);
 		} catch {
+			toast({
+				title: "Copy failed",
+				description: "Select the snippet and copy it manually.",
+				variant: "destructive",
+			});
 			return;
 		}
-		setCopied(true);
-		setTimeout(() => setCopied(false), 1600);
+		setCopiedId(snippet.id);
+		setTimeout(
+			() => setCopiedId((id) => (id === snippet.id ? null : id)),
+			1600,
+		);
 		posthog.capture("quickstart_copied", {
 			location: "home_hero",
 			snippet: snippet.id,
@@ -63,10 +73,7 @@ export function HeroQuickStart() {
 							key={s.id}
 							type="button"
 							aria-pressed={active === s.id}
-							onClick={() => {
-								setActive(s.id);
-								setCopied(false);
-							}}
+							onClick={() => setActive(s.id)}
 							className={cn(
 								"min-h-8 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500",
 								active === s.id && "bg-background text-foreground shadow-sm",
