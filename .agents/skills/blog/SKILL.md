@@ -59,7 +59,7 @@ Read the two or three most recent files in `apps/ui/src/content/blog/` before wr
 
 ### Quarterly roundups
 
-- **Derive shipped items from history, not memory.** Run `git log --since=<quarter start> --until=<quarter end> --oneline` and read the entries in `apps/ui/src/content/changelog/` dated within the quarter; every shipped launch and behaviour change, moderation and safety included, must appear.
+- **Derive shipped items from history, not memory.** Run `git log --since=<first day>T00:00:00Z --until=<last day>T23:59:59Z --oneline` (date-only bounds take the current time of day) and read the entries in `apps/ui/src/content/changelog/` dated within the quarter; every shipped launch and behaviour change, moderation and safety included, must appear.
 - **No model lists.** Link once to [all models](https://llmgateway.io/models) instead of naming a shortlist (AGENTS.md).
 - **Numbers come only from `MARKETING_STATS`**; never request or traffic totals, signups, org counts or financial figures.
 - **Show shipped launches** with their videos or screenshots where available.

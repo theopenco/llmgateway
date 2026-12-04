@@ -6,8 +6,10 @@ description: Run and report repository model or provider-mapping benchmarks. Use
 # Model benchmarks
 
 Run paid benchmarks only when the user explicitly asks. Before a multi-mapping
-run, state the mapping count and estimated duration (budget x mappings; requests
-in flight can run past it). Use the wrapper so raw results survive and failed
+run, state the mapping count and a duration estimate from measured timings when
+available. Otherwise give budget x mappings as an upper planning limit that
+requests in flight can exceed, or no limit with `--no-budget`; runs end when
+their trials finish. Use the wrapper so raw results survive and failed
 evaluations still retain their timing data:
 
 ```bash

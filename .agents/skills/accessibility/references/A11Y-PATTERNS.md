@@ -355,7 +355,7 @@ Let users extend or turn off time limits (2.2.1), for example a session-expiry d
 ## Forms and authentication (WCAG 2.2)
 
 - Redundant entry (3.3.7): don't ask again for data given earlier in the same flow; auto-fill or offer a "same as billing" option. Exceptions: security re-confirmation and expired content.
-- Accessible authentication (3.3.8): no cognitive test unless a mechanism does it for the user (password paste and autofill count; a puzzle that only allows paste does not), an alternative exists (passkey, SSO, email link), or it uses object recognition (AA only).
+- Accessible authentication (3.3.8): no cognitive test unless a mechanism does it for the user (password paste and autofill count; a puzzle that only allows paste does not), an alternative with no unassisted cognitive test exists (passkey, email link, SSO whose own sign-in meets 3.3.8, a one-time code that can be pasted or autofilled), or it uses object recognition (AA only).
 - Consistent help (3.2.6): repeated help links or widgets keep the same relative order on every page.
 
 ```html
