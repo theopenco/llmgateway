@@ -1221,7 +1221,7 @@ export function AgentsView({
 						No per-model agent usage in this period yet.
 					</div>
 				) : (
-					<div className="grid gap-4 @xl:grid-cols-2 @4xl:grid-cols-3">
+					<div className="grid gap-4 @xl:grid-cols-2 @3xl:grid-cols-3">
 						{modelStats.map((stats) => (
 							<ModelCard
 								key={stats.model}
@@ -1232,7 +1232,7 @@ export function AgentsView({
 					</div>
 				)
 			) : (
-				<div className="grid gap-4 @xl:grid-cols-2 @4xl:grid-cols-3">
+				<div className="grid gap-4 @xl:grid-cols-2 @3xl:grid-cols-3">
 					{agentStats.map((stats) => (
 						<AgentCard
 							key={stats.agent.id}
