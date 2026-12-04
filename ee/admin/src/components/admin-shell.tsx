@@ -254,7 +254,7 @@ function MobileHeader() {
 	const { toggleSidebar } = useSidebar();
 
 	return (
-		<header className="sticky top-0 z-40 flex h-14 items-center gap-4 border-b border-border/60 bg-background px-4 md:hidden">
+		<header className="sticky top-0 z-40 flex h-14 items-center gap-4 border-b border-border/60 bg-background px-4 lg:hidden">
 			<Button
 				variant="ghost"
 				size="icon"
@@ -277,7 +277,7 @@ function MobileHeader() {
 					</span>
 				</div>
 			</div>
-			<ThemeToggle size="compact" className="ml-auto" />
+			<ThemeToggle className="ml-auto" />
 		</header>
 	);
 }
@@ -343,10 +343,10 @@ export function AdminShell({
 
 	return (
 		<SidebarProvider defaultOpen={defaultSidebarOpen}>
-			<Sidebar variant="inset">
+			<Sidebar variant="inset" collapsible="icon">
 				<SidebarHeader className="border-b border-sidebar-border/60">
-					<div className="flex h-12 items-center justify-between px-2">
-						<div className="flex items-center gap-2 px-1">
+					<div className="flex h-12 items-center justify-between px-2 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+						<div className="flex items-center gap-2 px-1 group-data-[collapsible=icon]:hidden">
 							<div className="flex h-7 w-7 items-center justify-center rounded-md bg-primary/10 text-primary">
 								<Logo className="h-4 w-4" />
 							</div>
@@ -359,10 +359,10 @@ export function AdminShell({
 								</span>
 							</div>
 						</div>
-						<SidebarTrigger className="hidden md:flex" />
+						<SidebarTrigger className="hidden lg:flex" />
 					</div>
 				</SidebarHeader>
-				<SidebarContent>
+				<SidebarContent className="group-data-[collapsible=icon]:overflow-auto group-data-[collapsible=icon]:[scrollbar-width:none]">
 					<SidebarGroup>
 						<SidebarGroupLabel>Main</SidebarGroupLabel>
 						<SidebarMenu>
@@ -374,9 +374,13 @@ export function AdminShell({
 											<SidebarMenuButton
 												isActive={isActive(item, pathname)}
 												size="lg"
+												tooltip={item.label}
+												className="group-data-[collapsible=icon]:justify-center"
 											>
 												<Icon className="h-4 w-4" />
-												<span>{item.label}</span>
+												<span className="group-data-[collapsible=icon]:hidden">
+													{item.label}
+												</span>
 											</SidebarMenuButton>
 										</Link>
 									</SidebarMenuItem>
@@ -386,17 +390,20 @@ export function AdminShell({
 					</SidebarGroup>
 				</SidebarContent>
 				<SidebarFooter className="border-t border-sidebar-border/60">
-					<div className="flex justify-center">
+					<div className="flex justify-center group-data-[collapsible=icon]:hidden">
 						<ThemeToggle size="compact" />
 					</div>
 					<Button
 						variant="ghost"
 						size="sm"
-						className="w-full justify-start gap-2 text-xs text-muted-foreground"
+						className="w-full justify-start gap-2 text-xs text-muted-foreground group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
+						title="Sign out"
 						onClick={handleSignOut}
 					>
 						<LogOut className="h-3.5 w-3.5" />
-						<span>Sign out</span>
+						<span className="group-data-[collapsible=icon]:sr-only">
+							Sign out
+						</span>
 					</Button>
 				</SidebarFooter>
 			</Sidebar>
