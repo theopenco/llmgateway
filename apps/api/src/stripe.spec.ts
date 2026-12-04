@@ -1048,12 +1048,12 @@ describe("handleInvoicePaymentSucceeded — dev plan credit reset", () => {
 			});
 			expect(org?.devPlan).toBe("lite");
 			expect(org?.devPlanPendingTier).toBeNull();
-			expect(org?.devPlanCreditsLimit).toBe(LITE_ALLOTMENT);
+			expect(org?.devPlanCreditsLimit).toBe(withCappedCarryOver("lite"));
 			const txns = await db.query.transaction.findMany({
 				where: { organizationId: { eq: ORG_ID } },
 			});
 			expect(txns).toHaveLength(1);
-			expect(txns[0].creditAmount).toBe(LITE_ALLOTMENT);
+			expect(txns[0].creditAmount).toBe(withCappedCarryOver("lite"));
 			const tampered = await stripeRoutes.request("/webhook", {
 				method: "POST",
 				headers: { "stripe-signature": signature },
