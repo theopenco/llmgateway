@@ -14,7 +14,7 @@ import {
 	Zap,
 } from "lucide-react";
 import Link from "next/link";
-import { useRef } from "react";
+import { useRef, useSyncExternalStore } from "react";
 
 import { ProviderLogo } from "@/components/landing/provider-logo";
 import Logo from "@/lib/icons/Logo";
@@ -59,7 +59,7 @@ const endpoints = [
 ];
 
 const frame =
-	"relative z-10 rounded-xl border-2 border-blue-600/25 bg-card shadow-[0_1px_0_rgb(255_255_255/0.6)_inset,0_10px_30px_-12px_rgb(37_99_235/0.25)] dark:border-blue-400/25 dark:shadow-[0_10px_30px_-12px_rgb(0_0_0/0.6)]";
+	"relative z-10 rounded-xl border-2 border-blue-600/25 bg-card shadow-lg shadow-blue-600/10 dark:border-blue-400/25 dark:shadow-black/40";
 
 function Eyebrow({ children }: { children: ReactNode }) {
 	return (
@@ -97,8 +97,19 @@ function Group({
 	);
 }
 
-/** Your stack, through LLM Gateway, out to every provider and modality. */
+const subscribe = () => () => {};
+
+/**
+ * Your stack, through LLM Gateway, out to every provider and modality.
+ * Rendered after hydration: case A only shows with JavaScript, and leaving
+ * it out of the HTML keeps the home page's text-to-markup ratio up.
+ */
 export function GatewayDiagram() {
+	const hydrated = useSyncExternalStore(
+		subscribe,
+		() => true,
+		() => false,
+	);
 	const containerRef = useRef<HTMLDivElement>(null);
 	const gatewayRef = useRef<HTMLDivElement>(null);
 	const sourceRefs = [
@@ -108,6 +119,12 @@ export function GatewayDiagram() {
 	];
 	const providersRef = useRef<HTMLAnchorElement>(null);
 	const endpointsRef = useRef<HTMLAnchorElement>(null);
+
+	if (!hydrated) {
+		return (
+			<div aria-hidden className="h-[46.3rem] sm:h-[25rem] md:h-[20.75rem]" />
+		);
+	}
 
 	return (
 		<div

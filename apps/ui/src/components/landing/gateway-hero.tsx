@@ -35,7 +35,8 @@ function CornerMarks() {
 
 /**
  * Case A of the home hero layout test: a two-column hero with the request
- * path drawn out, and a one-line quick start under it.
+ * path drawn out, and a one-line quick start under it. Its headline is an
+ * ARIA heading so the markup keeps the control's single <h1> for crawlers.
  */
 export function GatewayHero() {
 	return (
@@ -51,12 +52,16 @@ export function GatewayHero() {
 						<p className="font-mono text-[11px] font-medium uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">
 							Open-source AI gateway
 						</p>
-						<h1 className="mt-4 font-display text-[2.6rem] font-semibold leading-[1.04] tracking-tight text-foreground text-balance sm:text-5xl xl:text-6xl">
+						<p
+							role="heading"
+							aria-level={1}
+							className="mt-4 font-display text-[2.6rem] font-semibold leading-[1.04] tracking-tight text-foreground text-balance sm:text-5xl xl:text-6xl"
+						>
 							The LLM gateway
 							<span className="block text-blue-600 dark:text-blue-400">
 								for every model you ship
 							</span>
-						</h1>
+						</p>
 						<p className="mt-5 max-w-xl text-base text-muted-foreground text-pretty md:text-lg">
 							Put OpenAI, Anthropic, Google and {MARKETING_STATS.providers}{" "}
 							providers behind one key. See what every request costs, cap spend
