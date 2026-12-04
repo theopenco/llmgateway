@@ -531,7 +531,7 @@ function AgentCard({
 					</p>
 				</div>
 			</div>
-			<div className="mt-4 grid grid-cols-3 gap-3 border-t border-border/40 pt-3">
+			<div className="mt-4 grid grid-cols-3 gap-3 border-t border-border/40 pt-3 *:min-w-0 [&_p]:truncate">
 				<div>
 					<p className="text-[11px] uppercase tracking-wider text-muted-foreground/60">
 						Requests
@@ -607,7 +607,7 @@ function ModelCard({
 					<Cpu className="h-5 w-5" />
 				</div>
 			</div>
-			<div className="mt-4 grid grid-cols-3 gap-3 border-t border-border/40 pt-3">
+			<div className="mt-4 grid grid-cols-3 gap-3 border-t border-border/40 pt-3 *:min-w-0 [&_p]:truncate">
 				<div>
 					<p className="text-[11px] uppercase tracking-wider text-muted-foreground/60">
 						Requests
@@ -1155,7 +1155,7 @@ export function AgentsView({
 	const totalRequests = agentStats.reduce((sum, s) => sum + s.requestCount, 0);
 
 	return (
-		<div className="space-y-6">
+		<div className="@container space-y-6">
 			<div className="flex flex-wrap items-center justify-between gap-4">
 				<div className="flex flex-wrap items-center gap-3">
 					<TimeRangePicker
@@ -1221,7 +1221,7 @@ export function AgentsView({
 						No per-model agent usage in this period yet.
 					</div>
 				) : (
-					<div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+					<div className="grid gap-4 @xl:grid-cols-2 @4xl:grid-cols-3">
 						{modelStats.map((stats) => (
 							<ModelCard
 								key={stats.model}
@@ -1232,7 +1232,7 @@ export function AgentsView({
 					</div>
 				)
 			) : (
-				<div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+				<div className="grid gap-4 @xl:grid-cols-2 @4xl:grid-cols-3">
 					{agentStats.map((stats) => (
 						<AgentCard
 							key={stats.agent.id}
