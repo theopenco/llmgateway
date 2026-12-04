@@ -5,7 +5,7 @@ import {
 	isEuBedrockModelPrefix,
 } from "@llmgateway/actions";
 import {
-	getInferenceLocation,
+	getCredentialInferenceLocation,
 	getProviderDefinition,
 	isEuEligibleMapping,
 	isEuInferenceLocation,
@@ -53,21 +53,18 @@ const VERTEX_REGION_OPTION: Record<string, keyof ProviderKeyOptions> = {
  * Whether an organization's own (BYOK) key keeps inference in the EU. Its
  * region option must name an EU region; Bedrock's prefix override must be
  * `eu.` or empty. Custom providers, base URL overrides, Azure (no EU
- * attestation yet), Alibaba (a workspace's deployment scope may be Global,
- * which can run outside the EU, and keys do not record it) and providers
- * without a region classification are denied.
+ * attestation yet), keys whose location depends on an unrecorded workspace
+ * scope (Alibaba, see `getCredentialInferenceLocation`) and providers without
+ * a region classification are denied.
  */
 export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 	if (key.provider === "custom" || key.baseUrl) {
 		return false;
 	}
-	if (
-		key.provider === "azure" ||
-		key.provider === "azure-anthropic" ||
-		key.provider === "alibaba"
-	) {
+	if (key.provider === "azure" || key.provider === "azure-anthropic") {
 		return false;
 	}
+	const byok = { source: "byok" } as const;
 	const options = key.options ?? {};
 	const vertexOption = VERTEX_REGION_OPTION[key.provider];
 	if (vertexOption || key.provider === "google-vertex") {
@@ -76,12 +73,16 @@ export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 	}
 	const regionConfig = getProviderDefinition(key.provider)?.regionConfig;
 	if (!regionConfig) {
-		return isEuInferenceLocation(getInferenceLocation(key.provider, null));
+		return isEuInferenceLocation(
+			getCredentialInferenceLocation(key.provider, null, byok),
+		);
 	}
 	const region = (options as Record<string, unknown>)[regionConfig.optionsKey];
 	if (
 		typeof region !== "string" ||
-		!isEuInferenceLocation(getInferenceLocation(key.provider, region))
+		!isEuInferenceLocation(
+			getCredentialInferenceLocation(key.provider, region, byok),
+		)
 	) {
 		return false;
 	}
@@ -176,15 +177,21 @@ export function webSearchNotAvailableInRegionError(): CodedHTTPException {
 	});
 }
 
-/** `log.inference_location` of the deployment that served a request. */
+/**
+ * `log.inference_location` of the deployment that served a request. A
+ * customer's own key may not share the catalogue location (Alibaba).
+ */
 export function getLogInferenceLocation(
 	providerId: string | null | undefined,
 	region: string | null | undefined,
+	credentialSource: "byok" | "platform",
 ): InferenceLocation | null {
 	if (!providerId || providerId === "custom" || providerId === "llmgateway") {
 		return null;
 	}
-	return getInferenceLocation(providerId, region);
+	return getCredentialInferenceLocation(providerId, region, {
+		source: credentialSource,
+	});
 }
 
 const LOCAL_REDIS_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);

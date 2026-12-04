@@ -447,19 +447,23 @@ async function recordRateLimitUsage(logData: LogInsertData): Promise<void> {
 /**
  * Inference location of the deployment in `usedModel`
  * (`provider/model[:region]`), or null without a catalogue provider.
+ * `api-keys` requests ran on the organization's own key.
  */
 export function inferenceLocationOfUsedModel(
 	usedProvider: string | null | undefined,
 	usedModel: string | null | undefined,
+	usedMode: LogInsertData["usedMode"],
 ): string | null {
+	const source = usedMode === "api-keys" ? "byok" : "platform";
 	if (!usedProvider || !usedModel?.startsWith(`${usedProvider}/`)) {
-		return getLogInferenceLocation(usedProvider, undefined);
+		return getLogInferenceLocation(usedProvider, undefined, source);
 	}
 	const rest = usedModel.slice(usedProvider.length + 1);
 	const colon = rest.indexOf(":");
 	return getLogInferenceLocation(
 		usedProvider,
 		colon === -1 ? undefined : rest.slice(colon + 1),
+		source,
 	);
 }
 
@@ -485,6 +489,7 @@ export async function insertLog(
 	logData.inferenceLocation ??= inferenceLocationOfUsedModel(
 		logData.usedProvider,
 		logData.usedModel,
+		logData.usedMode,
 	);
 
 	// Stealth providers: the raw upstream error may reveal the underlying
