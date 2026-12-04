@@ -89,9 +89,13 @@ function createClient(host: string, port: number, address: string): Redis {
 // commandTimeout rejects a command but leaves it queued until a reply or a
 // closed connection, so a host that accepts connections but stops replying
 // would grow the queue on every invalidation. Swap in a fresh client and close
-// the stalled one, which fails its queued commands.
-function replaceStalledClient(target: FanoutTarget): void {
-	const stalled = target.client;
+// the stalled one, which fails its queued commands. Overlapping attempts can
+// time out on the same client; only the first replaces it, so a later timeout
+// never disconnects the healthy replacement.
+function replaceStalledClient(target: FanoutTarget, stalled: Redis): void {
+	if (target.client !== stalled) {
+		return;
+	}
 	target.client = createClient(target.host, target.port, target.address);
 	stalled.disconnect();
 }
@@ -114,7 +118,8 @@ async function invalidateTarget(
 	});
 	// Settles to the error (or null) so a rejection after the timeout won the
 	// race is not unhandled; the timeout itself is what gets logged then.
-	const run = invalidate(target.client).then(
+	const client = target.client;
+	const run = invalidate(client).then(
 		() => null,
 		(error: unknown) =>
 			error instanceof Error ? error : new Error(String(error)),
@@ -122,7 +127,7 @@ async function invalidateTarget(
 	const error = await Promise.race([run, timeout]);
 	clearTimeout(timer);
 	if (error === timedOut) {
-		replaceStalledClient(target);
+		replaceStalledClient(target, client);
 	}
 	if (error) {
 		failureCount += 1;

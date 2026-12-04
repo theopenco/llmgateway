@@ -149,6 +149,49 @@ describe("fanOutCacheInvalidation", () => {
 		);
 	});
 
+	it("replaces a client once when overlapping attempts time out", async () => {
+		vi.stubEnv("CACHE_INVALIDATION_REDIS_HOSTS", extraHost);
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+		const extraClients: Redis[] = [];
+		const hang = async (client: Redis): Promise<void> => {
+			if (client !== redisClient) {
+				extraClients.push(client);
+				await new Promise(() => {});
+			}
+			await evict(client);
+		};
+		const record = async (client: Redis): Promise<void> => {
+			if (client !== redisClient) {
+				extraClients.push(client);
+			}
+			await evict(client);
+		};
+		// Two attempts on the same client; the first times out and replaces it
+		// while the second is still running.
+		await Promise.all([
+			fanOutCacheInvalidation("spec", redisClient, hang, { timeoutMs: 50 }),
+			fanOutCacheInvalidation("spec", redisClient, hang, { timeoutMs: 300 }),
+		]);
+		await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+		await fanOutCacheInvalidation("spec", redisClient, record);
+		// The second attempt times out after the replacement is in use.
+		await waitForCacheInvalidationFanout();
+		await extra.set(key, "1");
+		await fanOutCacheInvalidation("spec", redisClient, record);
+		await waitForCacheInvalidationFanout();
+
+		expect(warn).toHaveBeenCalledTimes(2);
+		expect(extraClients).toHaveLength(4);
+		const [stalled, overlapping, replacement, next] = extraClients;
+		expect(overlapping).toBe(stalled);
+		expect(stalled.status).toBe("end");
+		expect(replacement).not.toBe(stalled);
+		expect(next).toBe(replacement);
+		expect(replacement.status).toBe("ready");
+		expect(await extra.exists(key)).toBe(0);
+	});
+
 	it("propagates a primary failure", async () => {
 		vi.stubEnv("CACHE_INVALIDATION_REDIS_HOSTS", extraHost);
 		await expect(
