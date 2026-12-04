@@ -65,6 +65,18 @@ const fixtures: Fixture[] = [
 		],
 	},
 	{
+		name: "plan-refunded",
+		transactions: [
+			{ ...paid, id: ids("plan-refunded-charge") },
+			{
+				type: "subscription_refund",
+				status: "completed",
+				amount: "79",
+				relatedTransactionId: ids("plan-refunded-charge"),
+			},
+		],
+	},
+	{
 		name: "refunded-then-paid",
 		transactions: [
 			{ ...paid, id: ids("first-charge") },
