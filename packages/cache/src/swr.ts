@@ -6,7 +6,10 @@ import {
 	recordDbFailure,
 	recordDbSuccess,
 } from "./db-circuit-breaker.js";
+import { fanOutCacheInvalidation } from "./invalidation-fanout.js";
 import { redisClient } from "./redis.js";
+
+import type { Redis } from "ioredis";
 
 export const SWR_PREFIX = "swr:v2:";
 export const SWR_TABLE_INDEX_PREFIX = "swr:v2:tables:";
@@ -293,26 +296,29 @@ export async function waitForSwrMirrorWrites(): Promise<void> {
 	}
 }
 
-export async function invalidateSwrByTables(tables: string[]): Promise<void> {
+/**
+ * Evict the SWR mirrors indexed under `tables` from one Redis. Throws on Redis
+ * errors; callers go through `invalidateSwrByTables` or, when batching it
+ * with other evictions, `fanOutCacheInvalidation`.
+ */
+export async function evictSwrMirrors(
+	client: Redis,
+	tables: string[],
+): Promise<void> {
 	if (tables.length === 0) {
 		return;
 	}
-	try {
-		const allKeysToDelete = new Set<string>();
-		for (const table of tables) {
-			const members = await redisClient.smembers(tableIndexKey(table));
-			for (const member of members) {
-				allKeysToDelete.add(member);
-			}
-		}
+	const allKeysToDelete = new Set<string>();
+	// Issued together so auto-pipelining sends them in one round trip, which
+	// matters for a cross-region fan-out host.
+	const memberSets = await Promise.all(
+		tables.map(async (table) => await client.smembers(tableIndexKey(table))),
+	);
+	for (const member of memberSets.flat()) {
+		allKeysToDelete.add(member);
+	}
 
-		if (allKeysToDelete.size === 0) {
-			for (const table of tables) {
-				await redisClient.del(tableIndexKey(table));
-			}
-			return;
-		}
-
+	if (allKeysToDelete.size > 0) {
 		// Also drop the write-throttle markers for the invalidated keys so the
 		// next fetch repopulates the mirror immediately instead of waiting out
 		// the throttle window.
@@ -326,13 +332,24 @@ export async function invalidateSwrByTables(tables: string[]): Promise<void> {
 		for (let i = 0; i < allUnlinkKeys.length; i += SWR_BATCH_SIZE) {
 			const batch = allUnlinkKeys.slice(i, i + SWR_BATCH_SIZE);
 			if (batch.length > 0) {
-				await redisClient.unlink(...batch);
+				await client.unlink(...batch);
 			}
 		}
+	}
 
-		for (const table of tables) {
-			await redisClient.del(tableIndexKey(table));
-		}
+	await client.del(...tables.map(tableIndexKey));
+}
+
+export async function invalidateSwrByTables(tables: string[]): Promise<void> {
+	if (tables.length === 0) {
+		return;
+	}
+	try {
+		await fanOutCacheInvalidation(
+			"swr.invalidateByTables",
+			redisClient,
+			async (client) => await evictSwrMirrors(client, tables),
+		);
 	} catch (error) {
 		logger.error(
 			"Error invalidating SWR mirrors by tables",
