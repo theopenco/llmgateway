@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	getCredentialInferenceLocation,
 	getInferenceLocation,
 	getRegionLabel,
 	INFERENCE_LOCATIONS,
@@ -152,6 +153,46 @@ describe("getInferenceLocation", () => {
 		expect(getInferenceLocation("openai", "eu")).toBe("global");
 		expect(getInferenceLocation("unknown-provider", "eu")).toBe("global");
 		expect(getInferenceLocation("aws-bedrock", "toString")).toBe("global");
+	});
+});
+
+describe("getCredentialInferenceLocation", () => {
+	it("reports a customer's Alibaba Frankfurt key as global", () => {
+		expect(
+			getCredentialInferenceLocation("alibaba", "eu-frankfurt", {
+				source: "byok",
+			}),
+		).toBe("global");
+		expect(
+			getCredentialInferenceLocation("alibaba", "us-virginia", {
+				source: "byok",
+			}),
+		).toBe("global");
+	});
+
+	it("keeps the catalogue location for managed Alibaba keys", () => {
+		expect(
+			getCredentialInferenceLocation("alibaba", "eu-frankfurt", {
+				source: "platform",
+			}),
+		).toBe("eu");
+	});
+
+	it("trusts a customer's Alibaba key with a known region-bound scope", () => {
+		expect(
+			getCredentialInferenceLocation("alibaba", "eu-frankfurt", {
+				source: "byok",
+				regionBoundScope: true,
+			}),
+		).toBe("eu");
+	});
+
+	it("follows the region for other providers' customer keys", () => {
+		expect(
+			getCredentialInferenceLocation("aws-bedrock", "eu-central-1", {
+				source: "byok",
+			}),
+		).toBe("eu");
 	});
 });
 

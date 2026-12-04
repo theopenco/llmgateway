@@ -165,6 +165,37 @@ export function isEuInferenceLocation(location: InferenceLocation): boolean {
 	return location === "eu";
 }
 
+// Providers whose region fixes the location only for a workspace with a
+// region-bound deployment scope. Provider keys record no scope.
+const SCOPE_DEPENDENT_PROVIDERS: ReadonlySet<string> = new Set(["alibaba"]);
+
+export interface InferenceCredential {
+	/** A customer's own key (`byok`) or an LLM Gateway credential. */
+	source: "byok" | "platform";
+	/** The key's workspace is known to use a region-bound deployment scope. */
+	regionBoundScope?: boolean;
+}
+
+/**
+ * Where a request served with `credential` runs inference. A customer's own
+ * key for a scope-dependent provider (Alibaba) is "global" unless its scope is
+ * known to be region-bound; platform credentials use `getInferenceLocation`.
+ */
+export function getCredentialInferenceLocation(
+	providerId: string,
+	region: string | null | undefined,
+	credential: InferenceCredential,
+): InferenceLocation {
+	if (
+		credential.source === "byok" &&
+		!credential.regionBoundScope &&
+		SCOPE_DEPENDENT_PROVIDERS.has(providerId)
+	) {
+		return "global";
+	}
+	return getInferenceLocation(providerId, region);
+}
+
 /** Display label of a provider region, from `regionConfig.regions`. */
 export function getRegionLabel(
 	providerId: string,
