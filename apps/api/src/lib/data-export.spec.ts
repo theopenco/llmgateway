@@ -251,7 +251,7 @@ describe("GET /user/me/export", () => {
 			const response = await app.request("/user/me/export", {
 				headers: { Cookie: token },
 			});
-			expect(response.status).toBe(500);
+			expect(response.status).toBe(503);
 		} finally {
 			evalSpy.mockRestore();
 		}

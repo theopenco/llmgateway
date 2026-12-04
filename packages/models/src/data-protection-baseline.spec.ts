@@ -26,7 +26,7 @@ import { providers } from "./providers.js";
  * serving preview models under confidentiality — we have no policy to record
  * because their operator is not disclosed to us.
  */
-const NO_DATA_POLICY_BASELINE = new Set(["atria", "quartz", "sakana", "reve"]);
+const NO_DATA_POLICY_BASELINE = new Set(["atria", "quartz", "sakana"]);
 
 /**
  * Providers with a `dataPolicy` that does not state a GDPR position. Several
@@ -45,7 +45,6 @@ const NO_GDPR_POSITION_BASELINE = new Set([
 	"bytedance",
 	"minimax",
 	"xiaomi",
-	"ranoai",
 ]);
 
 /**

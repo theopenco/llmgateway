@@ -9,6 +9,7 @@ import {
 	getEffectiveRetentionLevel,
 	isModelIdCompliant,
 	isProviderIdCompliant,
+	isWebSearchEngineCompliant,
 	isZeroDataRetentionEnabled,
 	applyDpaRequirement,
 	isDpaEnforcementEnabled,
@@ -248,6 +249,34 @@ describe("filterCompliantProviders passes context through", () => {
 				customAttestation: { soc2: 1 },
 			}).map((p) => p.providerId),
 		).toEqual(["openai", "custom"]);
+	});
+});
+
+describe("mapping data policy overrides", () => {
+	const zdr: ProviderCompliancePolicy = {
+		enabled: true,
+		zeroDataRetention: true,
+	};
+	const retains = { promptLogging: true, retentionPeriod: "30 days" };
+
+	it("fails a ZDR provider whose mapping retains data", () => {
+		expect(isProviderIdCompliant("aws-bedrock", zdr)).toBe(true);
+		expect(
+			isProviderIdCompliant("aws-bedrock", zdr, { mappingDataPolicy: retains }),
+		).toBe(false);
+		expect(
+			getComplianceFailureReasons("aws-bedrock", "claude-fable-5-2", zdr, {
+				mappingDataPolicy: retains,
+			}),
+		).toContain("zeroDataRetention");
+	});
+
+	it("keeps the provider compliant when the policy allows retention", () => {
+		expect(
+			isProviderIdCompliant("aws-bedrock", POLICY, {
+				mappingDataPolicy: retains,
+			}),
+		).toBe(true);
 	});
 });
 
@@ -603,5 +632,26 @@ describe("signed-DPA requirement (REQUIRE_PROVIDER_DPA_FOR_GDPR)", () => {
 		expect(enforced.blockedProviders).toContain("groq");
 		expect(isProviderIdCompliant("groq", enforced)).toBe(false);
 		expect(isProviderIdCompliant("openai", enforced)).toBe(true);
+	});
+});
+
+describe("isWebSearchEngineCompliant", () => {
+	it("applies org and key policies together", () => {
+		const policy = getActiveCompliancePolicy(
+			{
+				id: "org-test",
+				plan: "enterprise",
+				providerCompliancePolicy: { enabled: true, requireSoc2: true },
+			},
+			{ providerCompliancePolicy: { enabled: true, blockApiTraining: true } },
+		)!;
+		expect(isWebSearchEngineCompliant("perplexity", policy)).toBe(true);
+		expect(isWebSearchEngineCompliant("exa", policy)).toBe(false);
+	});
+
+	it("fails closed under zero data retention", () => {
+		const policy = { enabled: true, zeroDataRetention: true };
+		expect(isWebSearchEngineCompliant("perplexity", policy)).toBe(false);
+		expect(isWebSearchEngineCompliant("exa", policy)).toBe(false);
 	});
 });

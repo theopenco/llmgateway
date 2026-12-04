@@ -1,4 +1,5 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -15,6 +16,14 @@ import {
 	devPlanCancellationReasonSchema,
 	refineCancellationComments,
 } from "@/lib/dev-plan-cancellation.js";
+import { devPlanInvoiceLine } from "@/lib/dev-plan-invoice-line.js";
+import {
+	DEVPASS_CHARGE_MODE,
+	DEVPASS_CHARGE_MODE_TTL_SECONDS,
+	devPassTopUpGateGrossUsd,
+	devPassTopUpGateKey,
+	releaseDevPassTopUpGate,
+} from "@/lib/devpass-charge.js";
 import { voidPendingCycleRenewalInvoices } from "@/lib/pending-renewal.js";
 import {
 	renewalPaymentResultSchema,
@@ -28,10 +37,7 @@ import {
 } from "@/lib/self-refund.js";
 import { getStripeCardErrorMessage } from "@/lib/stripe-card-error.js";
 import { forcedDevPlanThreeDSecureOptions } from "@/lib/three-d-secure.js";
-import {
-	assertTopUpVelocityAllowed,
-	releaseTopUpReservation,
-} from "@/lib/topup-velocity.js";
+import { assertTopUpVelocityAllowed } from "@/lib/topup-velocity.js";
 import { posthog } from "@/posthog.js";
 import {
 	ensureStripeCustomer,
@@ -47,7 +53,7 @@ import {
 	rememberDevPlanCardFingerprint,
 	rememberDevPlanCardFingerprints,
 } from "@/utils/dev-plan-card-fingerprints.js";
-import { getDevPlanPriceId } from "@/utils/dev-plan-prices.js";
+import { requireDevPlanPriceId } from "@/utils/dev-plan-prices.js";
 import { LEGACY_DEV_PLAN_TX_TYPES } from "@/utils/devpass-filter.js";
 import {
 	buildInvoiceDataForTransaction,
@@ -94,10 +100,10 @@ import {
 	DEV_PLAN_RESET_PASS_PRICES,
 	DEV_PLAN_RESET_PASS_PURCHASE_MAX_CYCLE_USAGE,
 	DEV_PLAN_RESET_PASS_REDEEM_MAX_CYCLE_USAGE,
-	getDevPlanCreditsLimit,
 	getDevPlanCycleUsageFraction,
 	getDevPlanDailyLimit,
 	getDevPlanPremiumWeeklyLimit,
+	getDevPlanRenewalCredits,
 	getDevPlanUpgradeCredits,
 	getIncludedResetPassesRemaining,
 	getRemainingPremiumWeeklyAllowance,
@@ -108,7 +114,7 @@ import {
 } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
-import { getStripe, isInternationalPaymentMethod } from "./payments.js";
+import { getStripe } from "./payments.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type {
@@ -258,15 +264,20 @@ async function getOrCreatePersonalOrgApiKey(
 
 // Find the user's personal org without creating one. Used by the billing
 // payment-method routes, which only apply to users that already have a DevPass.
-async function findPersonalOrg(userId: string) {
+async function findPersonalMembership(userId: string) {
 	const userOrgs = await db.query.userOrganization.findMany({
 		where: { userId },
 		with: { organization: true },
 	});
-	return (
-		userOrgs.find((uo) => uo.organization?.kind === "devpass")?.organization ??
-		null
-	);
+	const membership = userOrgs.find((uo) => uo.organization?.kind === "devpass");
+	if (!membership?.organization) {
+		return null;
+	}
+	return { organization: membership.organization, role: membership.role };
+}
+
+async function findPersonalOrg(userId: string) {
+	return (await findPersonalMembership(userId))?.organization ?? null;
 }
 
 // Purchased Reset Passes are tier-bound: only the inventory bought for the
@@ -520,13 +531,9 @@ devPlans.openapi(subscribe, async (c) => {
 		}
 	}
 
-	const priceId = getDevPlanPriceId(tier, cycle);
-	if (!priceId) {
-		throw new HTTPException(500, {
-			message: `STRIPE_DEV_PLAN_${tier.toUpperCase()}_PRICE_ID environment variable is not set`,
-		});
-	}
+	const priceId = requireDevPlanPriceId(tier, cycle);
 
+	let session;
 	try {
 		const stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
 
@@ -548,7 +555,7 @@ devPlans.openapi(subscribe, async (c) => {
 				? { devPlanPaygEnabled: String(paygEnabled) }
 				: {}),
 		};
-		const session = await getStripe().checkout.sessions.create({
+		session = await getStripe().checkout.sessions.create({
 			customer: stripeCustomerId,
 			mode: "setup",
 			payment_method_types: ["card"],
@@ -558,37 +565,40 @@ devPlans.openapi(subscribe, async (c) => {
 			metadata: checkoutMetadata,
 			setup_intent_data: { metadata: checkoutMetadata },
 		});
-
-		if (!session.url) {
-			throw new HTTPException(500, {
-				message: "Failed to generate checkout URL",
-			});
-		}
-
-		await logAuditEvent({
-			organizationId: personalOrg.id,
-			userId: user.id,
-			action: "dev_plan.subscribe",
-			resourceType: "dev_plan",
-			metadata: {
-				tier,
-				cycle,
-				paygEnabled: paygEnabled === true,
-			},
-		});
-
-		return c.json({
-			checkoutUrl: session.url,
-		});
 	} catch (error) {
+		if (error instanceof HTTPException) {
+			throw error;
+		}
 		logger.error(
 			"Stripe checkout session error for dev plan",
 			error instanceof Error ? error : new Error(String(error)),
 		);
 		throw new HTTPException(500, {
-			message: `Failed to create checkout session: ${error}`,
+			message: "Failed to create checkout session",
 		});
 	}
+
+	if (!session.url) {
+		throw new HTTPException(500, {
+			message: "Failed to generate checkout URL",
+		});
+	}
+
+	await logAuditEvent({
+		organizationId: personalOrg.id,
+		userId: user.id,
+		action: "dev_plan.subscribe",
+		resourceType: "dev_plan",
+		metadata: {
+			tier,
+			cycle,
+			paygEnabled: paygEnabled === true,
+		},
+	});
+
+	return c.json({
+		checkoutUrl: session.url,
+	});
 });
 
 // Finalize a dev plan setup session — called by the dashboard after the user
@@ -661,13 +671,7 @@ devPlans.openapi(finalize, async (c) => {
 		});
 	}
 
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: { userId: user.id },
-		with: { organization: true },
-	});
-	const personalOrg = userOrgs.find(
-		(uo) => uo.organization?.kind === "devpass",
-	)?.organization;
+	const personalOrg = await findPersonalOrg(user.id);
 
 	if (!personalOrg) {
 		throw new HTTPException(404, {
@@ -677,7 +681,7 @@ devPlans.openapi(finalize, async (c) => {
 
 	let result;
 	try {
-		result = await finalizeDevPlanSetupSession(sessionId);
+		result = await finalizeDevPlanSetupSession(sessionId, personalOrg.id);
 	} catch (error) {
 		logger.error(
 			`Failed to finalize dev plan session ${sessionId}`,
@@ -788,19 +792,7 @@ devPlans.openapi(cancel, async (c) => {
 		comments: undefined,
 	};
 
-	// Find personal org
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: user.id,
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	const personalOrg = userOrgs.find(
-		(uo) => uo.organization?.kind === "devpass",
-	)?.organization;
+	const personalOrg = await findPersonalOrg(user.id);
 
 	if (!personalOrg) {
 		throw new HTTPException(404, {
@@ -936,18 +928,7 @@ devPlans.openapi(resume, async (c) => {
 		});
 	}
 
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: user.id,
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	const personalOrg = userOrgs.find(
-		(uo) => uo.organization?.kind === "devpass",
-	)?.organization;
+	const personalOrg = await findPersonalOrg(user.id);
 
 	if (!personalOrg) {
 		throw new HTTPException(404, {
@@ -1147,14 +1128,7 @@ devPlans.openapi(changeTierPreview, async (c) => {
 	let newCreditsLimit = currentCreditsLimit;
 	let rolloverCredits = 0;
 	if (isUpgrade) {
-		const newPriceId = getDevPlanPriceId(newTier, existingCycle);
-		if (!newPriceId) {
-			const envSuffix =
-				existingCycle === "annual" ? "_ANNUAL_PRICE_ID" : "_PRICE_ID";
-			throw new HTTPException(500, {
-				message: `STRIPE_DEV_PLAN_${newTier.toUpperCase()}${envSuffix} environment variable is not set`,
-			});
-		}
+		const newPriceId = requireDevPlanPriceId(newTier, existingCycle);
 		amountDueCents = await getDevPlanFullPriceCents(newPriceId);
 		({ rolloverCredits, newCreditsLimit } = getDevPlanUpgradeCredits(
 			newTier,
@@ -1225,18 +1199,7 @@ devPlans.openapi(changeTier, async (c) => {
 		});
 	}
 
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: user.id,
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	const personalOrg = userOrgs.find(
-		(uo) => uo.organization?.kind === "devpass",
-	)?.organization;
+	const personalOrg = await findPersonalOrg(user.id);
 
 	if (!personalOrg) {
 		throw new HTTPException(404, {
@@ -1268,14 +1231,7 @@ devPlans.openapi(changeTier, async (c) => {
 	// Preserve the subscriber's existing billing cadence so an annual
 	// subscriber doesn't silently get switched to monthly when changing tier.
 	const existingCycle: DevPlanCycle = personalOrg.devPlanCycle;
-	const newPriceId = getDevPlanPriceId(newTier, existingCycle);
-	if (!newPriceId) {
-		const envSuffix =
-			existingCycle === "annual" ? "_ANNUAL_PRICE_ID" : "_PRICE_ID";
-		throw new HTTPException(500, {
-			message: `STRIPE_DEV_PLAN_${newTier.toUpperCase()}${envSuffix} environment variable is not set`,
-		});
-	}
+	const newPriceId = requireDevPlanPriceId(newTier, existingCycle);
 
 	const isUpgrade = DEV_PLAN_PRICES[newTier] > DEV_PLAN_PRICES[currentTier];
 	// An upgrade applies immediately unless the user opted to schedule it for
@@ -1522,8 +1478,7 @@ devPlans.openapi(changeTier, async (c) => {
 			);
 			const { invoiceId, paymentIntentId, amountPaid } =
 				getDevPlanChangeInvoiceId(updated);
-			const chargedAmount =
-				amountPaid !== null ? amountPaid / 100 : amountDueCents / 100;
+			const chargedAmount = new Decimal(amountPaid ?? amountDueCents).div(100);
 
 			// Insert the unique-stripeInvoiceId marker and reset the org to the new
 			// tier's full allowance in one transaction so they commit together.
@@ -1535,9 +1490,9 @@ devPlans.openapi(changeTier, async (c) => {
 			const upgradeResult = await db.transaction(async (tx) => {
 				// The new allowance is the new tier's full allotment plus the unused
 				// remainder of the cycle being replaced — the user already paid for
-				// it, so it rolls over instead of being forfeited. The rollover lasts
-				// until the next renewal, which resets the limit to the tier's base
-				// allotment. Recompute from a fresh row read inside the transaction:
+				// it, so it rolls over instead of being forfeited. The next renewal
+				// recomputes the limit from the base allotment and the capped
+				// carry-over. Recompute from a fresh row read inside the transaction:
 				// usage may have advanced during the Stripe round-trips above, and the
 				// request-start snapshot would over-grant that spend as rollover.
 				const freshOrg = await tx.query.organization.findFirst({
@@ -1554,7 +1509,7 @@ devPlans.openapi(changeTier, async (c) => {
 					.values({
 						organizationId: personalOrg.id,
 						type: "dev_plan_upgrade",
-						amount: chargedAmount.toString(),
+						amount: chargedAmount.toFixed(2),
 						creditAmount: newCreditsLimit.toString(),
 						currency: "USD",
 						status: "completed",
@@ -1590,11 +1545,11 @@ devPlans.openapi(changeTier, async (c) => {
 						.where(eq(tables.organization.id, personalOrg.id));
 				}
 
-				return created ? { created, rolloverCredits, newCreditsLimit } : null;
+				return created ? { created, rolloverCredits } : null;
 			});
 
 			if (upgradeResult) {
-				const { created, rolloverCredits, newCreditsLimit } = upgradeResult;
+				const { created, rolloverCredits } = upgradeResult;
 				try {
 					const billingDetails =
 						await resolveDevPassBillingDetails(personalOrg);
@@ -1606,11 +1561,12 @@ devPlans.openapi(changeTier, async (c) => {
 						...billingDetails,
 						lineItems: [
 							{
-								description:
-									rolloverCredits > 0
-										? `Dev Plan upgrade to ${newTier.toUpperCase()} ($${getDevPlanCreditsLimit(newTier)} credits included + $${rolloverCredits} unused credits rolled over)`
-										: `Dev Plan upgrade to ${newTier.toUpperCase()} ($${newCreditsLimit} credits included)`,
-								amount: chargedAmount,
+								description: devPlanInvoiceLine(
+									"upgrade",
+									newTier,
+									rolloverCredits,
+								),
+								amount: chargedAmount.toNumber(),
 							},
 						],
 						currency: "USD",
@@ -1780,18 +1736,7 @@ devPlans.openapi(cancelDowngrade, async (c) => {
 		});
 	}
 
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: user.id,
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	const personalOrg = userOrgs.find(
-		(uo) => uo.organization?.kind === "devpass",
-	)?.organization;
+	const personalOrg = await findPersonalOrg(user.id);
 
 	if (!personalOrg) {
 		throw new HTTPException(404, {
@@ -1813,14 +1758,7 @@ devPlans.openapi(cancelDowngrade, async (c) => {
 
 	const currentTier: DevPlanTier = personalOrg.devPlan;
 	const existingCycle: DevPlanCycle = personalOrg.devPlanCycle;
-	const currentTierPriceId = getDevPlanPriceId(currentTier, existingCycle);
-	if (!currentTierPriceId) {
-		const envSuffix =
-			existingCycle === "annual" ? "_ANNUAL_PRICE_ID" : "_PRICE_ID";
-		throw new HTTPException(500, {
-			message: `STRIPE_DEV_PLAN_${currentTier.toUpperCase()}${envSuffix} environment variable is not set`,
-		});
-	}
+	const currentTierPriceId = requireDevPlanPriceId(currentTier, existingCycle);
 
 	try {
 		const subscription = await getStripe().subscriptions.retrieve(
@@ -1918,6 +1856,9 @@ const getStatus = createRoute({
 						devPlanCreditsUsed: z.string(),
 						devPlanCreditsLimit: z.string(),
 						devPlanCreditsRemaining: z.string(),
+						// Unused allowance a renewal would carry into the next cycle
+						// if it happened now, on the tier that renews.
+						devPlanRenewalRollover: z.string(),
 						devPlanPremiumWeeklyLimit: z.string(),
 						devPlanPremiumCreditsUsed: z.string(),
 						devPlanPremiumWeekResetsAt: z.string().nullable(),
@@ -1984,18 +1925,7 @@ devPlans.openapi(getStatus, async (c) => {
 		});
 	}
 
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: user.id,
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	const personalOrg = userOrgs.find(
-		(uo) => uo.organization?.kind === "devpass",
-	)?.organization;
+	const personalOrg = await findPersonalOrg(user.id);
 
 	if (!personalOrg) {
 		return c.json({
@@ -2007,6 +1937,7 @@ devPlans.openapi(getStatus, async (c) => {
 			devPlanCreditsUsed: "0",
 			devPlanCreditsLimit: "0",
 			devPlanCreditsRemaining: "0",
+			devPlanRenewalRollover: "0",
 			devPlanPremiumWeeklyLimit: "0",
 			devPlanPremiumCreditsUsed: "0",
 			devPlanPremiumWeekResetsAt: null,
@@ -2041,6 +1972,14 @@ devPlans.openapi(getStatus, async (c) => {
 	const creditsUsed = parseFloat(personalOrg.devPlanCreditsUsed);
 	const creditsLimit = parseFloat(personalOrg.devPlanCreditsLimit);
 	const creditsRemaining = Math.max(0, creditsLimit - creditsUsed);
+	const renewalRollover =
+		personalOrg.devPlan !== "none"
+			? getDevPlanRenewalCredits(
+					personalOrg.devPlanPendingTier ?? personalOrg.devPlan,
+					personalOrg.devPlanCreditsUsed,
+					personalOrg.devPlanCreditsLimit,
+				).rolloverCredits
+			: 0;
 
 	// Ending a dev plan clears every devPlan* column on the org, so the billing
 	// transactions are the only lasting record that the user was ever a
@@ -2140,6 +2079,7 @@ devPlans.openapi(getStatus, async (c) => {
 		devPlanCreditsUsed: personalOrg.devPlanCreditsUsed,
 		devPlanCreditsLimit: personalOrg.devPlanCreditsLimit,
 		devPlanCreditsRemaining: creditsRemaining.toFixed(2),
+		devPlanRenewalRollover: renewalRollover.toFixed(2),
 		devPlanPremiumWeeklyLimit: premiumWeeklyLimit.toFixed(2),
 		devPlanPremiumCreditsUsed: premiumCreditsUsed.toFixed(2),
 		devPlanPremiumWeekResetsAt: premiumWeekResetsAt,
@@ -2281,19 +2221,7 @@ devPlans.openapi(updateSettings, async (c) => {
 		});
 	}
 
-	// Find personal org
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: user.id,
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	const personalOrg = userOrgs.find(
-		(uo) => uo.organization?.kind === "devpass",
-	)?.organization;
+	const personalOrg = await findPersonalOrg(user.id);
 
 	if (!personalOrg) {
 		throw new HTTPException(404, {
@@ -2788,10 +2716,11 @@ devPlans.openapi(getInvoices, async (c) => {
 		throw new HTTPException(401, { message: "Unauthorized" });
 	}
 
-	const personalOrg = await findPersonalOrg(user.id);
-	if (!personalOrg) {
+	const personalMembership = await findPersonalMembership(user.id);
+	if (!personalMembership) {
 		return c.json({ invoices: [] });
 	}
+	const { organization: personalOrg, role } = personalMembership;
 
 	// Eligibility needs the full transaction list (refund rows, ordering across
 	// types); the dev-plan billing events are filtered out of it for display.
@@ -2801,13 +2730,6 @@ devPlans.openapi(getInvoices, async (c) => {
 		},
 		orderBy: {
 			createdAt: "desc",
-		},
-	});
-
-	const membership = await db.query.userOrganization.findFirst({
-		where: {
-			userId: { eq: user.id },
-			organizationId: { eq: personalOrg.id },
 		},
 	});
 
@@ -2834,7 +2756,7 @@ devPlans.openapi(getInvoices, async (c) => {
 			refund: hasRefundAction(t)
 				? computeSelfRefundEligibility({
 						organization: personalOrg,
-						role: membership?.role,
+						role,
 						transactions,
 						transaction: t,
 					})
@@ -2889,10 +2811,11 @@ devPlans.openapi(selfRefundInvoice, async (c) => {
 	const { invoiceId } = c.req.param();
 	const { reason, comments } = c.req.valid("json");
 
-	const personalOrg = await findPersonalOrg(user.id);
-	if (!personalOrg) {
+	const personalMembership = await findPersonalMembership(user.id);
+	if (!personalMembership) {
 		throw new HTTPException(404, { message: "No DevPass organization found" });
 	}
+	const { organization: personalOrg, role } = personalMembership;
 
 	const transactions = await db.query.transaction.findMany({
 		where: {
@@ -2904,16 +2827,9 @@ devPlans.openapi(selfRefundInvoice, async (c) => {
 		throw new HTTPException(404, { message: "Invoice not found" });
 	}
 
-	const membership = await db.query.userOrganization.findFirst({
-		where: {
-			userId: { eq: user.id },
-			organizationId: { eq: personalOrg.id },
-		},
-	});
-
 	const eligibility = computeSelfRefundEligibility({
 		organization: personalOrg,
-		role: membership?.role,
+		role,
 		transactions,
 		transaction,
 	});
@@ -3047,18 +2963,7 @@ const rotateApiKey = createRoute({
 });
 
 async function rotateDevPassApiKey(userId: string, apiKeyId: string) {
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId,
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	const personalOrg = userOrgs.find(
-		(uo) => uo.organization?.kind === "devpass",
-	)?.organization;
+	const personalOrg = await findPersonalOrg(userId);
 
 	if (!personalOrg) {
 		throw new HTTPException(404, {
@@ -3536,6 +3441,31 @@ devPlans.openapi(removePaymentMethod, async (c) => {
 	return c.json({ success: true });
 });
 
+// The Stripe customer the DevPass subscription renews against: the org's
+// customer, or an older duplicate customer of the org for some subscriptions.
+// A new card must be attached to this customer to become the subscription's
+// default.
+async function resolveDevPassBillingCustomerId(
+	personalOrg: { id: string; devPlanStripeSubscriptionId: string | null },
+	stripeCustomerId: string,
+): Promise<string> {
+	if (!personalOrg.devPlanStripeSubscriptionId) {
+		return stripeCustomerId;
+	}
+	try {
+		const subscription = await getStripe().subscriptions.retrieve(
+			personalOrg.devPlanStripeSubscriptionId,
+		);
+		return getStripeId(subscription.customer) ?? stripeCustomerId;
+	} catch (err) {
+		logger.warn("Could not read DevPass subscription customer", {
+			organizationId: personalOrg.id,
+			error: err instanceof Error ? err.message : String(err),
+		});
+		return stripeCustomerId;
+	}
+}
+
 // Create a SetupIntent to collect a new card for the DevPass subscription. The
 // card is confirmed client-side via Stripe Elements, then attached to the
 // subscription through /dev-plans/update-payment-method.
@@ -3580,7 +3510,10 @@ devPlans.openapi(createSetupIntent, async (c) => {
 		});
 	}
 
-	const stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
+	const stripeCustomerId = await resolveDevPassBillingCustomerId(
+		personalOrg,
+		await ensureStripeCustomer(personalOrg.id),
+	);
 
 	const setupIntent = await getStripe().setupIntents.create({
 		customer: stripeCustomerId,
@@ -3682,7 +3615,10 @@ devPlans.openapi(updatePaymentMethod, async (c) => {
 		});
 	}
 
-	const stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
+	const stripeCustomerId = await resolveDevPassBillingCustomerId(
+		personalOrg,
+		await ensureStripeCustomer(personalOrg.id),
+	);
 
 	const paymentMethod =
 		await getStripe().paymentMethods.retrieve(paymentMethodId);
@@ -3784,91 +3720,325 @@ devPlans.openapi(updatePaymentMethod, async (c) => {
 	);
 });
 
-// Resolves the card on file for off-session DevPass charges: the
-// subscription's default first, falling back to the customer's default.
-// DevPass subscriptions are card-only, so this is always a card.
-async function resolveDevPassPaymentMethodId(
-	personalOrg: { devPlanStripeSubscriptionId: string | null },
-	stripeCustomerId: string,
-): Promise<string> {
-	let paymentMethodId: string | null = null;
-	if (personalOrg.devPlanStripeSubscriptionId) {
+interface DevPassChargeTarget {
+	customerId: string;
+	paymentMethodId: string;
+	isInternational: boolean;
+	// India-issued: RBI rules require an e-mandate for off-session card
+	// payments, which a DevPass card does not carry, so Stripe refuses them.
+	needsCardholder: boolean;
+}
+
+/**
+ * Charges a DevPass card for a purchase the member just confirmed in the
+ * dashboard. It runs off-session first, so the card's earlier authentication
+ * lets Stripe skip a challenge. When the card needs its holder anyway (an
+ * India-issued card, or a bank that asks for authentication), it runs
+ * on-session instead: Stripe then returns `requires_action`, and the
+ * dashboard completes the challenge with Stripe.js.
+ */
+async function createDevPassCharge(
+	params: Omit<
+		Stripe.PaymentIntentCreateParams,
+		"confirm" | "off_session" | "payment_method_types"
+	>,
+	idempotencyKey: string,
+	needsCardholder: boolean,
+): Promise<Stripe.PaymentIntent> {
+	const create = async (onSession: boolean) =>
+		await getStripe().paymentIntents.create(
+			{
+				...params,
+				confirm: true,
+				...(onSession
+					? { payment_method_types: ["card"] }
+					: { off_session: true }),
+				// Lets the failure webhook tell a probe that goes on-session next
+				// from a charge that really failed.
+				metadata: {
+					...params.metadata,
+					chargeMode: onSession
+						? DEVPASS_CHARGE_MODE.onSession
+						: DEVPASS_CHARGE_MODE.offSession,
+				},
+			},
+			{
+				idempotencyKey: onSession
+					? `${idempotencyKey}:on-session`
+					: idempotencyKey,
+			},
+		);
+	// The mode an attempt took is kept for as long as Stripe keeps its keys, so
+	// a retry of the same purchase reaches the same Stripe request even if the
+	// default card changed meanwhile (Stripe then refuses the changed details
+	// instead of charging twice under the other key).
+	// The first request of a purchase claims its mode atomically; concurrent
+	// and later requests use the claimed one.
+	const modeKey = `devpass_charge_mode:${idempotencyKey}`;
+	const wanted = needsCardholder ? "on" : "off";
+	let mode: string = wanted;
+	try {
+		const claimed = await redisClient.set(
+			modeKey,
+			wanted,
+			"EX",
+			DEVPASS_CHARGE_MODE_TTL_SECONDS,
+			"NX",
+		);
+		if (claimed !== "OK") {
+			mode = (await redisClient.get(modeKey)) ?? wanted;
+		}
+	} catch {
+		// Without Redis a retry decides from the current card again.
+	}
+	if (mode === "on") {
+		return await create(true);
+	}
+	try {
+		return await create(false);
+	} catch (err) {
+		if ((err as { code?: string })?.code !== "authentication_required") {
+			throw err;
+		}
+		// Every request of this purchase gets the same answer for the
+		// off-session key, so they all move on-session together.
 		try {
-			const subscription = await getStripe().subscriptions.retrieve(
-				personalOrg.devPlanStripeSubscriptionId,
+			await redisClient.set(
+				modeKey,
+				"on",
+				"EX",
+				DEVPASS_CHARGE_MODE_TTL_SECONDS,
 			);
-			paymentMethodId = getStripeId(subscription.default_payment_method);
+		} catch {
+			// The off-session key replays the same refusal on a retry anyway.
+		}
+		return await create(true);
+	}
+}
+
+// An off-session attempt that needed the cardholder: the purchase went on to
+// an on-session intent, so this one is no outcome of its own.
+function isDevPassProbe(intent: Stripe.PaymentIntent): boolean {
+	return (
+		intent.metadata?.chargeMode === DEVPASS_CHARGE_MODE.offSession &&
+		intent.status === "requires_payment_method" &&
+		intent.last_payment_error?.code === "authentication_required"
+	);
+}
+
+// Resolves the card for off-session DevPass charges and the Stripe customer
+// that owns it: the subscription's default first, then the org customer's
+// default. A subscription can live on an older duplicate customer of the org,
+// and Stripe rejects a card charged under any customer but its own, so the
+// charge goes to the customer the subscription already renews against.
+// DevPass subscriptions are card-only, so this is always a card.
+async function resolveDevPassChargeTarget(
+	personalOrg: { id: string; devPlanStripeSubscriptionId: string | null },
+	stripeCustomerId: string,
+): Promise<DevPassChargeTarget> {
+	const stripe = getStripe();
+	const toTarget = async (
+		candidate: string | Stripe.PaymentMethod | null | undefined,
+		allowedCustomerId: string,
+	): Promise<DevPassChargeTarget | null> => {
+		if (!candidate) {
+			return null;
+		}
+		const paymentMethod =
+			typeof candidate === "string"
+				? await stripe.paymentMethods.retrieve(candidate)
+				: candidate;
+		const paymentMethodId = paymentMethod.id ?? getStripeId(candidate);
+		if (!paymentMethodId) {
+			return null;
+		}
+		const ownerId = getStripeId(paymentMethod.customer);
+		if (ownerId !== allowedCustomerId) {
+			return null;
+		}
+		if (ownerId !== stripeCustomerId) {
+			logger.warn("DevPass card belongs to another Stripe customer", {
+				organizationId: personalOrg.id,
+				paymentMethodId,
+			});
+		}
+		const country = paymentMethod.card?.country;
+		return {
+			customerId: ownerId,
+			paymentMethodId,
+			isInternational: Boolean(country) && country !== "US",
+			needsCardholder: country === "IN",
+		};
+	};
+
+	if (personalOrg.devPlanStripeSubscriptionId) {
+		let subscription: Stripe.Subscription | null = null;
+		try {
+			subscription = await stripe.subscriptions.retrieve(
+				personalOrg.devPlanStripeSubscriptionId,
+				{ expand: ["default_payment_method"] },
+			);
 		} catch (err) {
 			logger.warn("Could not read subscription payment method", {
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
-	}
-	if (!paymentMethodId) {
-		const customer = await getStripe().customers.retrieve(stripeCustomerId);
-		if (!customer.deleted) {
-			paymentMethodId = getStripeId(
-				customer.invoice_settings?.default_payment_method,
-			);
+		const subscriptionCustomerId = getStripeId(subscription?.customer);
+		const target = subscriptionCustomerId
+			? await toTarget(
+					subscription?.default_payment_method,
+					subscriptionCustomerId,
+				)
+			: null;
+		if (target) {
+			return target;
 		}
 	}
-	if (!paymentMethodId) {
+
+	const customer = await stripe.customers.retrieve(stripeCustomerId, {
+		expand: ["invoice_settings.default_payment_method"],
+	});
+	const target = customer.deleted
+		? null
+		: await toTarget(
+				customer.invoice_settings?.default_payment_method,
+				stripeCustomerId,
+			);
+	if (!target) {
 		throw new HTTPException(400, {
 			message:
 				"No saved payment method found. Update your payment method on the billing page and try again.",
 		});
 	}
-	return paymentMethodId;
+	return target;
 }
 
-// Buy a Reset Pass — charges the saved payment method directly (the dashboard
-// shows a confirmation dialog first), so there is no Stripe Checkout redirect.
-// The charge and the fulfilment are synchronous: on success one pass is added
-// to the tier-bound inventory for the org's current tier.
-const purchaseResetPass = createRoute({
-	method: "post",
-	path: "/reset-pass/purchase",
-	request: {},
-	responses: {
-		200: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						success: z.boolean(),
-						// Purchased passes now redeemable on the current tier.
-						devPlanResetPasses: z.number(),
-						amount: z.number(),
-					}),
-				},
-			},
-			description: "Reset Pass purchased successfully",
-		},
-	},
-});
-
-devPlans.openapi(purchaseResetPass, async (c) => {
-	const user = c.get("user");
-
-	if (!user) {
-		throw new HTTPException(401, {
-			message: "Unauthorized",
-		});
+// Finds the PaymentIntent a Reset Pass purchase attempt created under any of
+// the given customers, if any. Listing is strongly consistent (unlike search);
+// every page is read so an old attempt is still found.
+async function findResetPassPaymentIntent(
+	customerIds: string[],
+	organizationId: string,
+	purchaseId: string,
+): Promise<Stripe.PaymentIntent | null> {
+	// One attempt can leave two intents (an off-session one that needed the
+	// cardholder, then the on-session one). The first is skipped, and the most
+	// advanced of the rest wins.
+	const order = ["succeeded", "processing", "requires_action"];
+	const rank = (intent: Stripe.PaymentIntent) => {
+		const index = order.indexOf(intent.status);
+		return index === -1 ? order.length : index;
+	};
+	let best: Stripe.PaymentIntent | null = null;
+	for (const customerId of new Set(customerIds)) {
+		let startingAfter: string | undefined;
+		for (;;) {
+			const page = await getStripe().paymentIntents.list({
+				customer: customerId,
+				limit: 100,
+				...(startingAfter && { starting_after: startingAfter }),
+			});
+			for (const intent of page.data) {
+				if (
+					intent.metadata?.kind === "dev_plan_reset_pass" &&
+					intent.metadata.organizationId === organizationId &&
+					intent.metadata.purchaseId === purchaseId &&
+					!isDevPassProbe(intent) &&
+					(!best || rank(intent) < rank(best))
+				) {
+					best = intent;
+				}
+			}
+			if (best?.status === "succeeded") {
+				return best;
+			}
+			const last = page.data.at(-1);
+			if (!page.has_more || !last) {
+				break;
+			}
+			startingAfter = last.id;
+		}
 	}
+	return best;
+}
 
-	if (!user.emailVerified) {
-		throw new HTTPException(403, {
-			message: "Email verification required",
-		});
+// The customers a Reset Pass can be charged under (resolveDevPassChargeTarget):
+// the org's own and the one its DevPass subscription renews against.
+async function resetPassCustomerIds(personalOrg: {
+	id: string;
+	stripeCustomerId: string | null;
+	devPlanStripeSubscriptionId: string | null;
+}): Promise<string[]> {
+	const customerIds = personalOrg.stripeCustomerId
+		? [personalOrg.stripeCustomerId]
+		: [];
+	if (personalOrg.devPlanStripeSubscriptionId) {
+		try {
+			const subscription = await getStripe().subscriptions.retrieve(
+				personalOrg.devPlanStripeSubscriptionId,
+			);
+			const subscriptionCustomerId = getStripeId(subscription.customer);
+			if (subscriptionCustomerId) {
+				customerIds.push(subscriptionCustomerId);
+			}
+		} catch (err) {
+			// The charge then falls back to the org customer too; an attempt
+			// left on another customer fails Stripe's key check instead.
+			logger.warn("Could not read subscription customer for Reset Pass", {
+				organizationId: personalOrg.id,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
 	}
+	return [...new Set(customerIds)];
+}
 
-	const personalOrg = await findPersonalOrg(user.id);
+// Stripe forgets idempotency keys after 24 hours. An attempt older than this
+// that left no PaymentIntent is never re-sent: Stripe could still reconcile
+// the original, and a request with the expired key would charge again.
+const RESET_PASS_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
+const RESET_PASS_ATTEMPT_TTL_SECONDS = 30 * 24 * 60 * 60;
+const RESET_PASS_ATTEMPT_EXPIRED_MESSAGE =
+	"This purchase attempt is more than a day old and no charge was found for it, so it can't be retried safely. Start a new purchase; if you were charged for this one, contact support.";
 
-	if (!personalOrg) {
-		throw new HTTPException(404, {
-			message: "Personal organization not found",
+function resetPassAttemptKey(organizationId: string, purchaseId: string) {
+	return `dev-plan-reset-pass:attempt:${organizationId}:${purchaseId}`;
+}
+
+// When the server first saw a purchase attempt.
+async function resetPassAttemptStartedAt(
+	organizationId: string,
+	purchaseId: string,
+): Promise<number> {
+	const now = Date.now();
+	const key = resetPassAttemptKey(organizationId, purchaseId);
+	try {
+		await redisClient.set(
+			key,
+			String(now),
+			"EX",
+			RESET_PASS_ATTEMPT_TTL_SECONDS,
+			"NX",
+		);
+		const startedAt = Number(await redisClient.get(key));
+		return Number.isFinite(startedAt) && startedAt > 0 ? startedAt : now;
+	} catch (err) {
+		// Without Redis the attempt counts as new; Stripe's own key window
+		// still covers retries within 24 hours.
+		logger.warn("Could not read Reset Pass attempt start", {
+			organizationId,
+			error: err instanceof Error ? err.message : String(err),
 		});
+		return now;
 	}
+}
 
+async function chargeResetPass(
+	personalOrg: NonNullable<Awaited<ReturnType<typeof findPersonalOrg>>>,
+	user: { id: string; email: string },
+	purchaseId: string,
+	lookupCustomerIds: string[],
+): Promise<Stripe.PaymentIntent> {
 	if (personalOrg.devPlan === "none") {
 		throw new HTTPException(400, {
 			message: "An active dev plan is required to buy a Reset Pass.",
@@ -3895,39 +4065,42 @@ devPlans.openapi(purchaseResetPass, async (c) => {
 	const tier = personalOrg.devPlan;
 	const price = DEV_PLAN_RESET_PASS_PRICES[tier];
 	const stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
-	const paymentMethodId = await resolveDevPassPaymentMethodId(
-		personalOrg,
-		stripeCustomerId,
-	);
+	const { customerId, paymentMethodId, needsCardholder } =
+		await resolveDevPassChargeTarget(personalOrg, stripeCustomerId);
 
 	// `kind` (not `baseAmount`) in the metadata keeps this PaymentIntent out
 	// of handlePaymentIntentSucceeded's credit top-up path and routes it to
 	// the Reset Pass fulfilment recovery branch instead.
-	let paymentIntent: Stripe.PaymentIntent;
 	try {
-		paymentIntent = await getStripe().paymentIntents.create({
-			amount: Math.round(price * 100),
-			currency: "usd",
-			customer: stripeCustomerId,
-			payment_method: paymentMethodId,
-			off_session: true,
-			confirm: true,
-			description: `DevPass Reset Pass (${tier.toUpperCase()})`,
-			metadata: {
-				organizationId: personalOrg.id,
-				kind: "dev_plan_reset_pass",
-				devPlan: tier,
-				userEmail: user.email,
-				userId: user.id,
+		return await createDevPassCharge(
+			{
+				amount: Math.round(price * 100),
+				currency: "usd",
+				customer: customerId,
+				payment_method: paymentMethodId,
+				description: `DevPass Reset Pass (${tier.toUpperCase()})`,
+				metadata: {
+					organizationId: personalOrg.id,
+					kind: "dev_plan_reset_pass",
+					devPlan: tier,
+					purchaseId,
+					userEmail: user.email,
+					userId: user.id,
+				},
 			},
-		});
+			`dev-plan-reset-pass:${personalOrg.id}:${purchaseId}`,
+			needsCardholder,
+		);
 	} catch (err) {
 		// Stripe raises StripeCardError when the saved card can't be charged
 		// (declined, expired, insufficient funds, 3DS required off-session) —
 		// an expected user-facing outcome surfaced as 402, mirroring the
-		// tier-change handler. Anything else (configuration, outage,
-		// programming errors) is rethrown to the global error handler.
-		const stripeErr = err as { type?: string; code?: string };
+		// tier-change handler.
+		const stripeErr = err as {
+			type?: string;
+			code?: string;
+			statusCode?: number;
+		};
 		const cardErrorMessage = getStripeCardErrorMessage(err);
 		if (cardErrorMessage || stripeErr?.code === "card_declined") {
 			logger.warn("Reset Pass charge declined", { code: stripeErr.code });
@@ -3935,7 +4108,177 @@ devPlans.openapi(purchaseResetPass, async (c) => {
 				message: `${cardErrorMessage ?? "Your card was declined."} Update your payment method on the billing page and try again.`,
 			});
 		}
-		throw err;
+		// A parameter mismatch means an earlier request with this key already
+		// completed with other details (the plan changed since), and Stripe
+		// replays a 5xx to every retry of the key. Either way, report what
+		// that attempt left behind. Without a PaymentIntent the outcome stays
+		// unconfirmed, since Stripe can still create it during reconciliation.
+		// Anything else (configuration, outage, programming errors) is
+		// rethrown to the global error handler.
+		const idempotencyMismatch =
+			stripeErr?.type === "StripeIdempotencyError" ||
+			stripeErr?.code === "idempotency_error";
+		const stripeServerError = (stripeErr?.statusCode ?? 0) >= 500;
+		// Stripe refused the request itself (a card it can't charge this way,
+		// a detached card): no money moved, and the member can act on it.
+		if (
+			!idempotencyMismatch &&
+			stripeErr?.type === "StripeInvalidRequestError" &&
+			stripeErr.statusCode === 400
+		) {
+			logger.error(
+				"Reset Pass charge refused by Stripe",
+				err instanceof Error ? err : new Error(String(err)),
+				{ organizationId: personalOrg.id, code: stripeErr.code },
+			);
+			throw new HTTPException(402, {
+				message:
+					"Your card can't be charged for this pass. Update your payment method on the billing page and try again.",
+			});
+		}
+		if (!idempotencyMismatch && !stripeServerError) {
+			throw err;
+		}
+		const original = await findResetPassPaymentIntent(
+			[customerId, stripeCustomerId, ...lookupCustomerIds],
+			personalOrg.id,
+			purchaseId,
+		);
+		if (original) {
+			return original;
+		}
+		logger.warn("Reset Pass attempt left no payment intent", {
+			idempotencyMismatch,
+			statusCode: stripeErr?.statusCode,
+		});
+		throw new HTTPException(409, {
+			message:
+				"We couldn't confirm this purchase yet. Retry in a few minutes; you won't be charged twice.",
+		});
+	}
+}
+
+// Buy a Reset Pass — charges the saved payment method directly (the dashboard
+// shows a confirmation dialog first), so there is no Stripe Checkout redirect.
+// The charge and the fulfilment are synchronous: on success one pass is added
+// to the tier-bound inventory for the org's current tier.
+const purchaseResetPass = createRoute({
+	method: "post",
+	path: "/reset-pass/purchase",
+	request: {
+		body: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						// Client-generated purchase attempt id. It is the Stripe
+						// idempotency key and is stamped on the PaymentIntent, so a
+						// retry reports the original charge instead of creating another.
+						purchaseId: z.string().min(8).max(64),
+					}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.union([
+						z.object({
+							success: z.literal(true),
+							status: z.literal("succeeded"),
+							// Purchased passes now redeemable on the current tier.
+							devPlanResetPasses: z.number(),
+							amount: z.number(),
+						}),
+						// The bank wants the cardholder to authenticate: confirm with
+						// Stripe.js, then repeat the request with the same purchaseId
+						// to collect the pass.
+						z.object({
+							success: z.literal(false),
+							status: z.literal("requires_action"),
+							clientSecret: z.string(),
+							amount: z.number(),
+						}),
+					]),
+				},
+			},
+			description: "Reset Pass purchased successfully",
+		},
+	},
+});
+
+devPlans.openapi(purchaseResetPass, async (c) => {
+	const user = c.get("user");
+	const { purchaseId } = c.req.valid("json");
+
+	if (!user) {
+		throw new HTTPException(401, {
+			message: "Unauthorized",
+		});
+	}
+
+	if (!user.emailVerified) {
+		throw new HTTPException(403, {
+			message: "Email verification required",
+		});
+	}
+
+	const personalOrg = await findPersonalOrg(user.id);
+
+	if (!personalOrg) {
+		throw new HTTPException(404, {
+			message: "Personal organization not found",
+		});
+	}
+
+	// A retry of an attempt that already reached Stripe reports that attempt's
+	// outcome, even if the plan or usage changed since; the gates and charge
+	// parameters in chargeResetPass apply only to a new charge.
+	const lookupCustomerIds = await resetPassCustomerIds(personalOrg);
+	let paymentIntent = await findResetPassPaymentIntent(
+		lookupCustomerIds,
+		personalOrg.id,
+		purchaseId,
+	);
+	if (!paymentIntent) {
+		const startedAt = await resetPassAttemptStartedAt(
+			personalOrg.id,
+			purchaseId,
+		);
+		if (Date.now() - startedAt >= RESET_PASS_RETRY_WINDOW_MS) {
+			logger.warn("Refused to retry an expired Reset Pass attempt", {
+				organizationId: personalOrg.id,
+			});
+			throw new HTTPException(409, {
+				message: RESET_PASS_ATTEMPT_EXPIRED_MESSAGE,
+			});
+		}
+		paymentIntent = await chargeResetPass(
+			personalOrg,
+			user,
+			purchaseId,
+			lookupCustomerIds,
+		);
+	}
+
+	if (paymentIntent.status === "processing") {
+		throw new HTTPException(409, {
+			message:
+				"Your payment is still processing. Check again in a moment; you won't be charged twice.",
+		});
+	}
+
+	if (
+		paymentIntent.status === "requires_action" &&
+		paymentIntent.client_secret
+	) {
+		return c.json({
+			success: false as const,
+			status: "requires_action" as const,
+			clientSecret: paymentIntent.client_secret,
+			amount: new Decimal(paymentIntent.amount).div(100).toNumber(),
+		});
 	}
 
 	if (paymentIntent.status !== "succeeded") {
@@ -3953,6 +4296,11 @@ devPlans.openapi(purchaseResetPass, async (c) => {
 	const updatedOrg = await db.query.organization.findFirst({
 		where: { id: { eq: personalOrg.id } },
 	});
+	const amount = new Decimal(
+		paymentIntent.amount_received || paymentIntent.amount,
+	)
+		.div(100)
+		.toNumber();
 
 	await logAuditEvent({
 		organizationId: personalOrg.id,
@@ -3961,17 +4309,19 @@ devPlans.openapi(purchaseResetPass, async (c) => {
 		resourceType: "dev_plan",
 		resourceId: paymentIntent.id,
 		metadata: {
-			tier,
-			price,
+			tier: paymentIntent.metadata.devPlan,
+			price: amount,
 		},
 	});
 
 	return c.json({
-		success: true,
-		devPlanResetPasses: updatedOrg
-			? getPurchasedResetPasses(updatedOrg, tier)
-			: 0,
-		amount: (paymentIntent.amount_received || paymentIntent.amount) / 100,
+		success: true as const,
+		status: "succeeded" as const,
+		devPlanResetPasses:
+			updatedOrg && updatedOrg.devPlan !== "none"
+				? getPurchasedResetPasses(updatedOrg, updatedOrg.devPlan)
+				: 0,
+		amount,
 	});
 });
 
@@ -4013,14 +4363,26 @@ const topUpCredits = createRoute({
 		200: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						success: z.boolean(),
-						// Total charged including fees.
-						totalAmount: z.number(),
-					}),
+					schema: z.union([
+						z.object({
+							success: z.literal(true),
+							status: z.literal("succeeded"),
+							// Total charged including fees.
+							totalAmount: z.number(),
+						}),
+						// The bank wants the cardholder to authenticate (3DS, or an
+						// India-issued card): confirm with Stripe.js, then the
+						// payment_intent.succeeded webhook credits the balance.
+						z.object({
+							success: z.literal(false),
+							status: z.literal("requires_action"),
+							clientSecret: z.string(),
+							totalAmount: z.number(),
+						}),
+					]),
 				},
 			},
-			description: "Credits topped up successfully",
+			description: "Credits topped up, or authentication required",
 		},
 	},
 });
@@ -4062,10 +4424,7 @@ devPlans.openapi(topUpCredits, async (c) => {
 	// DevPass PAYG top-ups land in organization.credits like dashboard top-ups,
 	// so they get the same tier-based velocity gate — before any Stripe
 	// interaction, reserving the worst-case (international-fee) gross.
-	const gateGrossUsd = calculateFees({
-		amount,
-		isInternational: true,
-	}).totalAmount;
+	const gateGrossUsd = devPassTopUpGateGrossUsd(amount);
 
 	// Client retries reuse the same purchaseId, and the Stripe idempotency key
 	// below collapses them into ONE PaymentIntent — so the gate and its
@@ -4074,7 +4433,7 @@ devPlans.openapi(topUpCredits, async (c) => {
 	// NX marker makes the gate idempotent; retries skip it (the original
 	// attempt's reservation still covers the amount). On failure the marker is
 	// cleared with the reservation so a fresh retry re-gates.
-	const gateMarkerKey = `topup_velocity:devpass_gate:${personalOrg.id}:${purchaseId}`;
+	const gateMarkerKey = devPassTopUpGateKey(personalOrg.id, purchaseId);
 	let firstGateAttempt = true;
 	try {
 		firstGateAttempt =
@@ -4093,33 +4452,28 @@ devPlans.openapi(topUpCredits, async (c) => {
 	if (firstGateAttempt) {
 		await assertTopUpVelocityAllowed(personalOrg, gateGrossUsd, { user });
 	}
+	// Whoever clears the marker releases the reservation (this route or the
+	// payment-failure webhook), so it is never released twice.
 	const releaseGate = async () => {
 		if (!firstGateAttempt) {
 			return;
 		}
-		await releaseTopUpReservation(personalOrg.id, gateGrossUsd);
-		try {
-			await redisClient.del(gateMarkerKey);
-		} catch {
-			// Marker expires with its TTL; a stuck marker only skips re-gating.
-		}
+		await releaseDevPassTopUpGate(personalOrg.id, purchaseId, amount);
 	};
 
 	// A failure before the charge means no money moved — free the reservation.
-	let stripeCustomerId: string;
-	let paymentMethodId: string;
-	let isInternational: boolean;
+	let chargeTarget: DevPassChargeTarget;
 	try {
-		stripeCustomerId = await ensureStripeCustomer(personalOrg.id);
-		paymentMethodId = await resolveDevPassPaymentMethodId(
+		chargeTarget = await resolveDevPassChargeTarget(
 			personalOrg,
-			stripeCustomerId,
+			await ensureStripeCustomer(personalOrg.id),
 		);
-		isInternational = await isInternationalPaymentMethod(paymentMethodId);
 	} catch (err) {
 		await releaseGate();
 		throw err;
 	}
+	const { customerId, paymentMethodId, isInternational, needsCardholder } =
+		chargeTarget;
 	const feeBreakdown = calculateFees({ amount, isInternational });
 
 	// `baseAmount` in the metadata routes this PaymentIntent through
@@ -4131,14 +4485,12 @@ devPlans.openapi(topUpCredits, async (c) => {
 	// collapsed charge is only credited once.
 	let paymentIntent: Stripe.PaymentIntent;
 	try {
-		paymentIntent = await getStripe().paymentIntents.create(
+		paymentIntent = await createDevPassCharge(
 			{
 				amount: Math.round(feeBreakdown.totalAmount * 100),
 				currency: "usd",
-				customer: stripeCustomerId,
+				customer: customerId,
 				payment_method: paymentMethodId,
-				off_session: true,
-				confirm: true,
 				description: `Credit purchase for ${amount} USD (including fees)`,
 				metadata: {
 					organizationId: personalOrg.id,
@@ -4148,14 +4500,22 @@ devPlans.openapi(topUpCredits, async (c) => {
 					isInternational: isInternational.toString(),
 					userEmail: user.email,
 					userId: user.id,
+					// Frees the velocity reservation if the cardholder fails the
+					// bank's challenge (handlePaymentIntentFailed).
+					purchaseId,
 				},
 			},
-			{ idempotencyKey: `dev-plan-topup:${personalOrg.id}:${purchaseId}` },
+			`dev-plan-topup:${personalOrg.id}:${purchaseId}`,
+			needsCardholder,
 		);
 	} catch (err) {
 		// The charge did not go through — free the velocity reservation.
 		await releaseGate();
-		const stripeErr = err as { type?: string; code?: string };
+		const stripeErr = err as {
+			type?: string;
+			code?: string;
+			statusCode?: number;
+		};
 		const cardErrorMessage = getStripeCardErrorMessage(err);
 		if (cardErrorMessage || stripeErr?.code === "card_declined") {
 			logger.warn("DevPass credit top-up declined", { code: stripeErr.code });
@@ -4175,7 +4535,39 @@ devPlans.openapi(topUpCredits, async (c) => {
 					"This purchase attempt was already submitted with different details. Start a new attempt and try again.",
 			});
 		}
+		// Stripe refused the request itself (a card it can't charge this way,
+		// a detached card): no money moved, and the member can act on it. A
+		// 409 (the key is still in use) is no refusal, so it is not answered
+		// as one.
+		if (
+			stripeErr?.type === "StripeInvalidRequestError" &&
+			stripeErr.statusCode === 400
+		) {
+			logger.error(
+				"DevPass credit top-up refused by Stripe",
+				err instanceof Error ? err : new Error(String(err)),
+				{ organizationId: personalOrg.id, code: stripeErr.code },
+			);
+			throw new HTTPException(402, {
+				message:
+					"Your card can't be charged for this top-up. Update your payment method on the billing page and try again.",
+			});
+		}
 		throw err;
+	}
+
+	if (
+		paymentIntent.status === "requires_action" &&
+		paymentIntent.client_secret
+	) {
+		// The reservation stays: the charge can still succeed once the member
+		// authenticates, and the webhook credits it then.
+		return c.json({
+			success: false as const,
+			status: "requires_action" as const,
+			clientSecret: paymentIntent.client_secret,
+			totalAmount: feeBreakdown.totalAmount,
+		});
 	}
 
 	if (paymentIntent.status !== "succeeded") {
@@ -4198,7 +4590,8 @@ devPlans.openapi(topUpCredits, async (c) => {
 	});
 
 	return c.json({
-		success: true,
+		success: true as const,
+		status: "succeeded" as const,
 		totalAmount: feeBreakdown.totalAmount,
 	});
 });

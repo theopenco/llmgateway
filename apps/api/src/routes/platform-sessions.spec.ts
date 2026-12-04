@@ -155,6 +155,9 @@ describe("platform sessions", () => {
 
 	test("refreshes to another hash-only token and rejects the old token", async () => {
 		const session = await mintSession("customer-a");
+		const original = await db.query.endUserSession.findFirst({
+			where: { tokenHash: { eq: getApiKeyFingerprint(session.sessionToken) } },
+		});
 		const refresh = await app.request("/v1/sessions/refresh", {
 			method: "POST",
 			headers: { Authorization: `Bearer ${session.sessionToken}` },
@@ -166,15 +169,17 @@ describe("platform sessions", () => {
 			expiresAt: string;
 		};
 
+		// The token rotates on the same row, so usage booked for requests made
+		// with the old token still counts against the session's spend cap.
 		const sessions = await db.query.endUserSession.findMany({
 			where: { walletId: { eq: session.walletId } },
 		});
-		expect(sessions).toHaveLength(2);
-		expect(
-			sessions.find(
-				(row) => row.tokenHash === getApiKeyFingerprint(refreshed.sessionToken),
-			),
-		).toMatchObject({ status: "active" });
+		expect(sessions).toHaveLength(1);
+		expect(sessions[0]).toMatchObject({
+			id: original?.id,
+			status: "active",
+			tokenHash: getApiKeyFingerprint(refreshed.sessionToken),
+		});
 
 		const oldToken = await app.request("/v1/wallet/balance", {
 			headers: { Authorization: `Bearer ${session.sessionToken}` },
@@ -185,6 +190,29 @@ describe("platform sessions", () => {
 			headers: { Authorization: `Bearer ${refreshed.sessionToken}` },
 		});
 		expect(newToken.status).toBe(200);
+	});
+
+	test("rotates a token into exactly one successor", async () => {
+		const session = await mintSession("customer-race");
+		const responses = await Promise.all(
+			Array.from(
+				{ length: 4 },
+				async () =>
+					await app.request("/v1/sessions/refresh", {
+						method: "POST",
+						headers: { Authorization: `Bearer ${session.sessionToken}` },
+					}),
+			),
+		);
+		expect(responses.filter((res) => res.status === 200)).toHaveLength(1);
+
+		const active = await db.query.endUserSession.findMany({
+			where: {
+				walletId: { eq: session.walletId },
+				status: { eq: "active" },
+			},
+		});
+		expect(active).toHaveLength(1);
 	});
 
 	test("disabling end-user sessions revokes outstanding tokens", async () => {

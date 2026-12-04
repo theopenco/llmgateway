@@ -1,6 +1,8 @@
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import { resolvePlatformCredential } from "@/chat/tools/resolve-platform-credential.js";
+import { buildByokKeyFilter } from "@/chat/tools/resolve-provider-context.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
 	assertApiKeyWithinUsageLimits,
@@ -25,7 +27,11 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 
-import { readProviderKey } from "@llmgateway/actions";
+import {
+	createUpstreamClientRequestId,
+	readProviderKey,
+} from "@llmgateway/actions";
+import { providerKeyAllowsModel } from "@llmgateway/db";
 import { getRequestedModelAlias } from "@llmgateway/models";
 
 import {
@@ -62,6 +68,8 @@ export interface RealtimePreflightInput {
 	 */
 	intent?: string;
 	clientIp?: string;
+	/** The caller's end-user identifier, only logged as params.safety_identifier. */
+	clientSafetyIdentifier?: string;
 	/** Secret minting checks availability without selecting an upstream account. */
 	advanceRoundRobin?: boolean;
 }
@@ -108,27 +116,29 @@ export interface RealtimePreflightResult {
 	 * can re-evaluate IP-scoped IAM rules.
 	 */
 	clientIp: string | undefined;
+	/** The caller's end-user identifier, logged on every row of the session. */
+	clientSafetyIdentifier: string | undefined;
 	/**
 	 * Stable, privacy-preserving identifier forwarded upstream via the
 	 * OpenAI-Safety-Identifier header; undefined when the managed credential
 	 * turns forwarding off.
 	 */
 	safetyIdentifier: string | undefined;
+	/**
+	 * Gateway-generated id sent in the provider's client request id header on
+	 * the upstream handshake and logged on every row of the session; null when
+	 * the provider takes none.
+	 */
+	upstreamClientRequestId?: string | null;
 }
 
-export function getAvailableCredits(organization: Organization): number {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-	return regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining;
+/**
+ * Realtime bills regular PAYG credits only, never dev- or chat-plan pools.
+ */
+export function getRealtimeCreditBalance(
+	organization: Pick<Organization, "credits">,
+): Decimal {
+	return new Decimal(organization.credits ?? "0");
 }
 
 function toConnectError(error: unknown): RealtimeConnectError {
@@ -226,8 +236,9 @@ async function runRealtimePreflightInner(
 				: `Realtime model not found: ${input.requestedModel}`,
 		);
 	}
-	// Transcription sessions speak the OpenAI realtime protocol end to end;
-	// the Gemini session implementation has no transcription-only mode.
+	// Transcription sessions speak the OpenAI realtime protocol end to end
+	// (ElevenLabs its own); the Gemini session implementation has no
+	// transcription-only mode.
 	if (
 		sessionType === "transcription" &&
 		match.mapping.providerId === "google-ai-studio"
@@ -393,7 +404,9 @@ async function runRealtimePreflightInner(
 			providerId as Provider,
 			{
 				selectionScope: match.modelId,
+				model: match.modelId,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
 				advanceRoundRobin: input.advanceRoundRobin,
@@ -406,7 +419,7 @@ async function runRealtimePreflightInner(
 	};
 
 	const assertCredits = () => {
-		if (getAvailableCredits(organization) <= 0) {
+		if (getRealtimeCreditBalance(organization).lte(0)) {
 			throw new RealtimeConnectError(
 				402,
 				"insufficient_credits",
@@ -420,6 +433,8 @@ async function runRealtimePreflightInner(
 			project.organizationId,
 			providerId,
 			match.modelId,
+			undefined,
+			buildByokKeyFilter(match.modelId),
 		);
 		if (!providerKey) {
 			throw new RealtimeConnectError(
@@ -437,6 +452,8 @@ async function runRealtimePreflightInner(
 			project.organizationId,
 			providerId,
 			match.modelId,
+			undefined,
+			buildByokKeyFilter(match.modelId),
 		);
 		if (providerKey) {
 			upstreamToken = readProviderKey(providerKey);
@@ -454,8 +471,10 @@ async function runRealtimePreflightInner(
 
 	// Only the official provider endpoint is supported for realtime v1: a BYOK
 	// custom base URL (proxy) would silently bypass the metering-critical event
-	// contract this service depends on.
-	if (providerKey?.baseUrl) {
+	// contract this service depends on. An Azure base URL is the alternative to
+	// a resource name for addressing the customer's own Azure endpoint, so it is
+	// allowed there.
+	if (providerKey?.baseUrl && match.mapping.providerId !== "azure") {
 		throw new RealtimeConnectError(
 			400,
 			"custom_base_url_unsupported",
@@ -484,11 +503,19 @@ async function runRealtimePreflightInner(
 		// Only an organization-owned BYOK key means the org pays the provider
 		// directly. A platform-managed credential still bills as credits.
 		usedMode: providerKey ? "api-keys" : "credits",
-		allowedTranscriptionModelIds,
+		// The session pins transcription on the same upstream credential, so only
+		// models that credential may serve are offered.
+		allowedTranscriptionModelIds: allowedTranscriptionModelIds.filter((id) =>
+			providerKeyAllowsModel((providerKey ?? managedKey)?.allowedModels, id),
+		),
 		clientIp: input.clientIp,
+		clientSafetyIdentifier: input.clientSafetyIdentifier,
 		safetyIdentifier: forwardedSafetyIdentifier(
 			managedKey,
-			apiKey.safetyIdentifier,
+			organization.safetyIdentifier,
+		),
+		upstreamClientRequestId: createUpstreamClientRequestId(
+			match.mapping.providerId as Provider,
 		),
 	};
 }

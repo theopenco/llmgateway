@@ -10,6 +10,7 @@ import {
 	TooltipTrigger,
 } from "@/lib/components/tooltip";
 import { useAppConfig } from "@/lib/config";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { cn } from "@/lib/utils";
 
 const FREE_RANGES = [
@@ -38,7 +39,7 @@ export function TimeRangePicker({
 }: TimeRangePickerProps) {
 	const config = useAppConfig();
 	const { selectedOrganization } = useDashboardNavigation();
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 	const isGated = config.hosted && !isEnterprise;
 
 	const freeRanges = allowedValues
@@ -86,7 +87,9 @@ export function TimeRangePicker({
 							>
 								<p className="text-xs font-medium">Extended analytics</p>
 								<p className="text-xs text-muted-foreground">
-									Available on Enterprise or self-hosted
+									{selectedOrganization?.enterpriseAccess === true
+										? "Not included in your Enterprise plan"
+										: "Available on Enterprise or self-hosted"}
 								</p>
 							</TooltipContent>
 						</Tooltip>

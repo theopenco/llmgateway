@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { consumeRateLimit } from "./public-rate-limit.js";
+import { consumeRateLimit, tryConsumeRateLimit } from "./public-rate-limit.js";
 
 const mocks = vi.hoisted(() => ({ eval: vi.fn() }));
 vi.mock("@/auth/config.js", () => ({ redisClient: { eval: mocks.eval } }));
@@ -12,10 +12,8 @@ describe("rate limit failure policy", () => {
 		mocks.eval.mockRejectedValue(new Error("Synthetic outage"));
 		expect(await consumeRateLimit("test", 5, 3600)).toBe(true);
 	});
-	it("rejects an expensive private action on store failure", async () => {
+	it("reports a store failure so expensive actions can fail closed", async () => {
 		mocks.eval.mockRejectedValue(new Error("Synthetic outage"));
-		await expect(
-			consumeRateLimit("test", 5, 3600, { failOpen: false }),
-		).rejects.toThrow("Synthetic outage");
+		expect(await tryConsumeRateLimit("test", 5, 3600)).toBe("unavailable");
 	});
 });

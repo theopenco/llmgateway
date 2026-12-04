@@ -4,11 +4,7 @@ import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import {
-	apiAuth as auth,
-	deleteResendContact,
-	updateResendContact,
-} from "@/auth/config.js";
+import { apiAuth as auth } from "@/auth/config.js";
 import {
 	MAX_PASSWORD_LENGTH,
 	MIN_PASSWORD_LENGTH,
@@ -23,20 +19,24 @@ import {
 	userDataExportSchema,
 } from "@/lib/data-export.js";
 import { requestEmailChange } from "@/lib/email-change.js";
+import {
+	deleteResendContact,
+	updateResendContact,
+} from "@/lib/resend-contacts.js";
 import { getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 import { notifyUserAccountDeleted } from "@/utils/discord.js";
 import { computeProfileData, profileSchema } from "@/utils/profile.js";
-import { consumeRateLimit } from "@/utils/public-rate-limit.js";
+import { tryConsumeRateLimit } from "@/utils/public-rate-limit.js";
 
 import {
 	and,
 	db,
-	eq,
-	tables,
 	cdb,
 	drizzleCache,
+	eq,
 	getTableName,
+	tables,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
@@ -175,18 +175,20 @@ user.openapi(get, async (c) => {
 		});
 	}
 
-	const user = await db.query.user.findFirst({
-		where: {
-			id: authUser.id,
-		},
-	});
+	const [user, authInfo] = await Promise.all([
+		db.query.user.findFirst({
+			where: {
+				id: authUser.id,
+			},
+		}),
+		getUserAuthInfo(authUser.id),
+	]);
 	if (!user) {
 		throw new HTTPException(404, {
 			message: "User not found",
 		});
 	}
 
-	const authInfo = await getUserAuthInfo(authUser.id);
 	const adminRole = getAdminRole(user);
 	const license = getEnterpriseLicenseStatus();
 
@@ -395,19 +397,20 @@ user.openapi(updateUser, async (c) => {
 
 	const { email, currentPassword, ...updateData } = c.req.valid("json");
 
-	const userRecord = await db.query.user.findFirst({
-		where: {
-			id: authUser.id,
-		},
-	});
+	const [userRecord, authInfo] = await Promise.all([
+		db.query.user.findFirst({
+			where: {
+				id: authUser.id,
+			},
+		}),
+		getUserAuthInfo(authUser.id),
+	]);
 
 	if (!userRecord) {
 		throw new HTTPException(404, {
 			message: "User not found",
 		});
 	}
-
-	const authInfo = await getUserAuthInfo(authUser.id);
 
 	// Block email changes for users without password authentication
 	if (email && !authInfo.hasCredentialAccount) {
@@ -466,9 +469,8 @@ user.openapi(updateUser, async (c) => {
 		.where(eq(tables.user.id, authUser.id))
 		.returning();
 
-	// Sync name to Resend if email is verified (contact exists in Resend)
-	if (updatedUser.emailVerified && updateData.name !== undefined) {
-		await updateResendContact(updatedUser.email, { name: updateData.name });
+	if (updateData.name !== undefined) {
+		await updateResendContact(updatedUser, { name: updateData.name });
 	}
 
 	const adminRole = getAdminRole(updatedUser);
@@ -697,7 +699,7 @@ const exportUserData = createRoute({
 const EXPORT_RATE_LIMIT_MAX = 5;
 const EXPORT_RATE_LIMIT_WINDOW_SECONDS = 60 * 60;
 
-// Only the 200 is declared: the 401/404/429 paths throw `HTTPException` and are
+// Only the 200 is declared: the 401/404/429/503 paths throw `HTTPException` and are
 // rendered by the global error handler, matching the other download routes here.
 user.openapi(exportUserData, async (c) => {
 	const authUser = c.get("user");
@@ -710,14 +712,21 @@ user.openapi(exportUserData, async (c) => {
 
 	// Keyed by user, not IP: the cost is per account's data, and the session is
 	// the only identity that can reach this route.
-	const withinRateLimit = await consumeRateLimit(
+	// Fails closed: an export is expensive and must not bypass the limit.
+	const rateLimitState = await tryConsumeRateLimit(
 		`user_data_export:${authUser.id}`,
 		EXPORT_RATE_LIMIT_MAX,
 		EXPORT_RATE_LIMIT_WINDOW_SECONDS,
-		{ failOpen: false },
 	);
 
-	if (!withinRateLimit) {
+	if (rateLimitState === "unavailable") {
+		throw new HTTPException(503, {
+			message:
+				"Data export is temporarily unavailable. Please try again later.",
+		});
+	}
+
+	if (rateLimitState === "limited") {
 		throw new HTTPException(429, {
 			message:
 				"Too many data export requests. Please try again in an hour, or email contact@llmgateway.io.",
@@ -854,13 +863,23 @@ user.openapi(deleteUser, async (c) => {
 	// FK cascades bypass child-table mutation hooks; evict after the cascade.
 	await drizzleCache.onMutate({ tables: [getTableName(tables.apiKey)] });
 
+	// The delete cascades the user's API keys and memberships without touching
+	// the query cache; evict the gateway's copies so they stop authorizing now.
+	await drizzleCache.onMutate({
+		tables: [
+			getTableName(tables.apiKey),
+			getTableName(tables.userOrganization),
+			getTableName(tables.userProject),
+		],
+	});
+
 	await notifyUserAccountDeleted(userRecord.email, userRecord.name, {
 		closedOrganizations: closedOrganizations.length,
 		cancelledSubscriptions,
 		forfeitedCredits,
 	});
 
-	await deleteResendContact(userRecord.email);
+	await deleteResendContact(userRecord);
 
 	for (const cookie of signOutResult.headers.getSetCookie()) {
 		c.header("set-cookie", cookie, { append: true });
@@ -952,12 +971,9 @@ user.openapi(completeOnboarding, async (c) => {
 
 	const authInfo = await getUserAuthInfo(authUser.id);
 
-	// Update Resend contact if email is verified (contact exists in Resend)
-	if (updatedUser.emailVerified) {
-		await updateResendContact(updatedUser.email, {
-			attributes: { onboarding_completed: true },
-		});
-	}
+	await updateResendContact(updatedUser, {
+		attributes: { onboarding_completed: true },
+	});
 
 	const adminRole = getAdminRole(updatedUser);
 

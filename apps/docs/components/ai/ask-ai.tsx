@@ -14,6 +14,12 @@ const AISearchPanel = dynamic(() => import("./search"), {
 	loading: () => null,
 });
 
+// The panel chunk is otherwise only requested on click, which shows nothing
+// until it arrives; hover or focus on the trigger starts the download early.
+function preloadPanel() {
+	void import("./search");
+}
+
 export function AskAI() {
 	const [open, setOpen] = useState(false);
 	// Once opened, the panel stays mounted so the conversation survives closing
@@ -59,6 +65,8 @@ export function AskAI() {
 					open && "translate-y-10 opacity-0",
 				)}
 				onClick={() => toggle(!open)}
+				onPointerEnter={preloadPanel}
+				onFocus={preloadPanel}
 			>
 				<MessageCircleIcon className="size-4.5" />
 				Ask AI

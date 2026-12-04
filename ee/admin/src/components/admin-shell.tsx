@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
 	Activity,
 	AlertTriangle,
+	Banknote,
 	BarChart3,
 	Building2,
 	Cpu,
@@ -32,10 +33,12 @@ import {
 	Wallet,
 	Zap,
 	Stamp,
+	TrendingUp,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 
+import { FailingCredentialsWarning } from "@/components/failing-credentials-warning";
 import { ThemeToggle } from "@/components/landing/theme-toggle";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -56,7 +59,7 @@ import {
 } from "@/components/ui/sidebar";
 import { WhiteLabelSeatWarning } from "@/components/white-label-seat-warning";
 import { useUser } from "@/hooks/useUser";
-import { isStaffHiddenPage } from "@/lib/admin-role";
+import { isStaffHiddenPage, canReadFinancials } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { useAuth } from "@/lib/auth-client";
 
@@ -89,6 +92,7 @@ const navItems: NavItem[] = [
 		icon: Building2,
 		match: "prefix",
 	},
+	{ href: "/growth", label: "Growth", icon: TrendingUp, match: "prefix" },
 	{ href: "/crm", label: "Enterprise CRM", icon: Handshake, match: "prefix" },
 	{ href: "/devpass", label: "DevPass", icon: Sparkles, match: "prefix" },
 	{
@@ -180,6 +184,12 @@ const navItems: NavItem[] = [
 		match: "prefix",
 	},
 	{
+		href: "/airside-payouts",
+		label: "Airside Payouts",
+		icon: Banknote,
+		match: "prefix",
+	},
+	{
 		href: "/airside-certification",
 		label: "Airworthy Certification",
 		icon: Stamp,
@@ -244,6 +254,7 @@ interface AdminShellProps {
 	 * on every full page load.
 	 */
 	signedIn: boolean;
+	defaultSidebarOpen: boolean;
 }
 
 function MobileHeader() {
@@ -278,17 +289,20 @@ function MobileHeader() {
 	);
 }
 
-export function AdminShell({ children, signedIn }: AdminShellProps) {
+export function AdminShell({
+	children,
+	signedIn,
+	defaultSidebarOpen,
+}: AdminShellProps) {
 	const pathname = usePathname();
 	const router = useRouter();
 	const { signOut } = useAuth();
 	const queryClient = useQueryClient();
 	const { user, isLoading, error, sessionRejected, data } = useUser();
 	const adminRole = useAdminRole();
-	const visibleNavItems =
-		adminRole === "admin"
-			? navItems
-			: navItems.filter((item) => !isStaffHiddenPage(item.href));
+	const visibleNavItems = canReadFinancials(adminRole)
+		? navItems
+		: navItems.filter((item) => !isStaffHiddenPage(item.href));
 
 	// Visitors without an admin session never see the navigation: the section
 	// list would suggest there is something reachable behind it, and a sign out
@@ -335,7 +349,7 @@ export function AdminShell({ children, signedIn }: AdminShellProps) {
 	};
 
 	return (
-		<SidebarProvider>
+		<SidebarProvider defaultOpen={defaultSidebarOpen}>
 			<Sidebar variant="inset">
 				<SidebarHeader className="border-b border-sidebar-border/60">
 					<div className="flex h-12 items-center justify-between px-2">
@@ -403,11 +417,12 @@ export function AdminShell({ children, signedIn }: AdminShellProps) {
 						</AlertTitle>
 						<AlertDescription className="text-current/90">
 							{adminRole === "support"
-								? "You can view everything and issue refunds. Other changes need an administrator."
+								? "You can issue refunds and view non-financial admin data. Other changes need an administrator."
 								: "You can view everything. Changes need an administrator."}
 						</AlertDescription>
 					</Alert>
 				)}
+				{adminRole && <FailingCredentialsWarning />}
 				{user?.isAdmin && license?.kind === "white_label" && (
 					<WhiteLabelSeatWarning />
 				)}

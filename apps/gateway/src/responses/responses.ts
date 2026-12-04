@@ -20,6 +20,7 @@ import {
 	assertOriginAllowed,
 	loadEndUserWallet,
 } from "@/lib/end-user-session.js";
+import { parseApiToken } from "@/lib/extract-api-token.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
@@ -32,6 +33,7 @@ import {
 	setResponsesContext,
 	deleteResponsesContext,
 } from "@/lib/responses-context.js";
+import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
 
 import { shortid } from "@llmgateway/db";
@@ -132,21 +134,7 @@ async function authenticateRequest(
 	// reads a stored response and must stay accessible even when over budget.
 	enforceSpendLimits = false,
 ) {
-	const auth = c.req.header("Authorization");
-	const xApiKey = c.req.header("x-api-key");
-
-	let token: string | undefined;
-
-	if (auth) {
-		const split = auth.split("Bearer ");
-		if (split.length === 2 && split[1]) {
-			token = split[1];
-		}
-	}
-
-	if (!token && xApiKey) {
-		token = xApiKey;
-	}
+	const token = parseApiToken(c);
 
 	if (!token) {
 		return { error: "No API key provided", status: 401 as const };
@@ -318,7 +306,10 @@ responses.post("/", async (c) => {
 		organization,
 		authResult.apiKey,
 	);
-	if (zeroDataRetentionEnabled && req.store !== false) {
+	// SDK state is wallet-scoped; Responses storage is project-scoped.
+	const shouldStore = req.store !== false && !authResult.apiKey.endUserSession;
+	req.store = shouldStore;
+	if (zeroDataRetentionEnabled && shouldStore) {
 		return c.json(
 			{
 				error: {
@@ -331,7 +322,6 @@ responses.post("/", async (c) => {
 			400,
 		);
 	}
-	const shouldStore = req.store !== false;
 	const includeEncryptedReasoning =
 		req.include?.includes("reasoning.encrypted_content") ?? false;
 
@@ -478,7 +468,11 @@ responses.post("/", async (c) => {
 	const chatRequest: Record<string, unknown> = {
 		messages,
 		stream: req.stream,
-		safety_identifier: req.safety_identifier,
+		// Logged by the chat handler; never forwarded upstream.
+		...getClientSafetyIdentifierParams({
+			safety_identifier: req.safety_identifier,
+			user: req.user,
+		}),
 	};
 	if (req.model !== undefined) {
 		chatRequest.model = req.model;
@@ -1135,7 +1129,9 @@ responses.post("/compact", async (c) => {
 			compactionId,
 			{
 				id: compactionId,
-				input: inputItems,
+				// The compacted output replaces the history, so chaining from it
+				// must not replay the original input.
+				input: [],
 				output: compactionResponse.output,
 				instructions: req.instructions,
 				model: responseModel,

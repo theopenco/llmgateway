@@ -10,8 +10,10 @@ import { ComplianceAlertsCard } from "@/app/dashboard/[orgId]/org/compliance/com
 import { ContactSalesCard } from "@/app/dashboard/[orgId]/org/compliance/contact-sales-card";
 import { useCustomProviderSelection } from "@/hooks/useCustomProviders";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
+import { useUpdateOrganization } from "@/hooks/useOrganization";
 import { useTeamMembers } from "@/hooks/useTeam";
 import { useUser } from "@/hooks/useUser";
+import { getApiErrorMessage } from "@/lib/api-error";
 import {
 	compliancePolicyForSave,
 	hasEnterpriseComplianceRules,
@@ -33,6 +35,7 @@ import {
 	TooltipTrigger,
 } from "@/lib/components/tooltip";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
@@ -57,6 +60,7 @@ import {
 	providerLogoUrls,
 	type SelectableProviderOption,
 } from "@llmgateway/shared/components";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { ReactElement } from "react";
 
@@ -249,12 +253,7 @@ export function CompliancePolicyEditor({
 		{},
 	);
 	const providers = providerFacts?.providers ?? catalogueProviders;
-	const updateOrganization = api.useMutation("patch", "/orgs/{id}", {
-		onSuccess: () => {
-			const queryKey = api.queryOptions("get", "/orgs").queryKey;
-			void queryClient.invalidateQueries({ queryKey });
-		},
-	});
+	const updateOrganization = useUpdateOrganization();
 
 	const updateKey = api.useMutation("patch", "/keys/api/{id}", {
 		onSuccess: () => {
@@ -374,8 +373,13 @@ export function CompliancePolicyEditor({
 	// data policy, headquarters — deliberately NOT the allowed/blocked lists,
 	// which the pickers themselves edit), so the dropdowns can show which
 	// providers would satisfy the policy if selected.
-	const { customProviderOptions, customModelOptions } =
-		useCustomProviderSelection();
+	const {
+		customProviderOptions,
+		customModelOptions,
+		isLoaded: customOptionsLoaded,
+	} = useCustomProviderSelection();
+	// Only flag unknown refs once every option source has loaded.
+	const optionsLoaded = providerFacts !== undefined && customOptionsLoaded;
 	const selectableProviders = useMemo<SelectableProviderOption[]>(() => {
 		const catalogueOptions = providers
 			.filter((provider) => !HIDDEN_PROVIDER_IDS.has(provider.id))
@@ -446,9 +450,11 @@ export function CompliancePolicyEditor({
 		}));
 	};
 
-	const canManageStoredPolicy =
-		currentUserRole === "owner" || currentUserRole === "admin";
-	const hasEnterpriseAccess = selectedOrganization?.enterpriseAccess === true;
+	const canManageStoredPolicy = isOrganizationAdmin(currentUserRole);
+	const hasEnterpriseAccess = hasEnterpriseFeature(
+		selectedOrganization,
+		"compliance",
+	);
 	const orgPrivacyAllowed =
 		!apiKey &&
 		selectedOrganization?.id === organizationId &&
@@ -525,10 +531,13 @@ export function CompliancePolicyEditor({
 				title: "Settings saved",
 				description: "Your provider compliance policy has been updated.",
 			});
-		} catch {
+		} catch (error) {
 			toast({
 				title: "Error",
-				description: "Failed to save compliance policy.",
+				description: getApiErrorMessage(
+					error,
+					"Failed to save compliance policy.",
+				),
 				variant: "destructive",
 			});
 		}
@@ -1007,6 +1016,7 @@ export function CompliancePolicyEditor({
 										setRestrictionList("blockedProviders", values)
 									}
 									placeholder="Select providers to block..."
+									markUnavailable={optionsLoaded}
 								/>
 							</div>
 							<div className="space-y-2">
@@ -1022,6 +1032,7 @@ export function CompliancePolicyEditor({
 										setRestrictionList("allowedProviders", values)
 									}
 									placeholder="Select allowed providers..."
+									markUnavailable={optionsLoaded}
 								/>
 							</div>
 							<div className="space-y-2">
@@ -1038,6 +1049,7 @@ export function CompliancePolicyEditor({
 										setRestrictionList("blockedModels", values)
 									}
 									placeholder="Select models to block..."
+									markUnavailable={optionsLoaded}
 								/>
 							</div>
 							<div className="space-y-2">
@@ -1054,6 +1066,7 @@ export function CompliancePolicyEditor({
 										setRestrictionList("allowedModels", values)
 									}
 									placeholder="Select allowed models..."
+									markUnavailable={optionsLoaded}
 								/>
 							</div>
 						</fieldset>

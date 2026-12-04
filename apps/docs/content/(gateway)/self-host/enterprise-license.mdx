@@ -10,6 +10,10 @@ Licenses are verified offline using public keys included in the official images;
 the token is never sent to LLM Gateway.
 
 To obtain or renew a license, [contact sales](https://llmgateway.io/enterprise).
+On a self-hosted deployment you can also ask from the dashboard: **Billing** →
+**Enterprise for self-hosted** → **Register this install**. It sends the work
+email, team size, optional note and the installed version to LLM Gateway, and
+the address receives a confirmation email before the request reaches sales.
 
 ## Choose a license
 
@@ -22,6 +26,14 @@ Both license types include a maximum number of distinct users across unlocked
 Enterprise organizations. Existing memberships are not removed if usage exceeds
 a renewed license's lower limit, but new licensed users are blocked until usage
 is below the limit.
+
+Each license lists the Enterprise features it includes, such as SSO, audit logs,
+guardrails, and data streams. A feature that is not listed stays locked and
+shows a contact-sales card. Licenses issued before features were listed include
+every Enterprise feature available at that time. A white-label operator can
+restrict an organization further from the admin dashboard, but cannot grant a
+feature the license does not include. The billing page's **Enterprise plan**
+section shows what each organization can use.
 
 For a standard Enterprise license, sales will ask for the organization ID to
 bind. It is the first ID after `/dashboard/` in that organization's dashboard
@@ -96,7 +108,8 @@ or non-production installation, the chart can create the Secret from
 
 Sign in as a deployment administrator and request `GET /admin/license` from the
 internal API. The response includes the license state, kind, expiration, seat
-limit, distinct seats used, and remaining seats. It never returns the token or
+limit, distinct seats used, remaining seats, and the included features
+(`features`). It never returns the token or
 customer identifier.
 
 The possible states are:
@@ -122,6 +135,14 @@ When a token uses a new key ID, first upgrade the API and gateway images to a
 version containing its public verification key. Then install the new token. Old
 public keys remain in images during the rotation window, so replicas can be
 upgraded before the license changes.
+
+Licenses issued from December 2026 carry two signatures over the same content,
+Ed25519 and the post-quantum ML-DSA-65, and both must verify. Verifying them
+needs an image from that release or later; an older image reports the license as
+`invalid`. Licenses issued earlier carry only the Ed25519 signature. They keep
+working through their expiry and the seven-day grace period, but stop on
+1 January 2028 if that comes first: from that date they report `invalid`, even
+during grace. Ask sales for a replacement before then.
 
 Treat the signed token like a password: store it in your secret manager, do not
 commit it, and do not include it in logs or support messages.

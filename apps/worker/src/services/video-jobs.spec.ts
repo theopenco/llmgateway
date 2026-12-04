@@ -6,7 +6,10 @@ import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
-import { processPendingVideoJobs } from "./video-jobs.js";
+import {
+	processPendingVideoJobs,
+	processPendingWebhookDeliveries,
+} from "./video-jobs.js";
 
 const projectId = "video-billing-project";
 const organizationId = "video-billing-org";
@@ -25,7 +28,7 @@ async function cleanup() {
 	await db.delete(tables.apiKey).where(eq(tables.apiKey.id, apiKeyId));
 	await db
 		.delete(tables.providerKey)
-		.where(eq(tables.providerKey.id, providerKeyId));
+		.where(eq(tables.providerKey.organizationId, organizationId));
 	await db.delete(tables.project).where(eq(tables.project.id, projectId));
 	await db
 		.delete(tables.organization)
@@ -72,6 +75,7 @@ async function createJob(
 		hasVideoInput?: boolean;
 		duration?: number;
 		requestedResolution?: string;
+		safetyIdentifier?: string;
 	} = {},
 ) {
 	const provider = options.provider ?? "bytedance";
@@ -104,6 +108,9 @@ async function createJob(
 			llmgateway_requested_size: "1280x720",
 			llmgateway_requested_resolution: options.requestedResolution ?? "720p",
 			llmgateway_requested_duration_seconds: options.duration ?? 4,
+			...(options.safetyIdentifier !== undefined && {
+				llmgateway_safety_identifier: options.safetyIdentifier,
+			}),
 			llmgateway_upstream_request: {
 				resolution: options.resolution ?? "720p",
 				generate_audio: options.includeAudio ?? true,
@@ -147,11 +154,53 @@ describe("video job token billing", () => {
 		expect(logs).toHaveLength(1);
 		expect(logs[0].completionTokens).toBe("120001");
 		expect(logs[0].cost).toBeCloseTo(0.840007, 6);
+		expect(logs[0].params).toBeNull();
+	});
+
+	test("carries the client safety identifier onto the log", async () => {
+		await createJob({ safetyIdentifier: "video-end-user" });
+		respond({
+			status: "succeeded",
+			resolution: "720p",
+			duration: 4,
+			usage: { completion_tokens: 1000 },
+		});
+		const { logs } = await pollAndRead();
+		expect(logs).toHaveLength(1);
+		expect(logs[0].params).toEqual({ safety_identifier: "video-end-user" });
+	});
+});
+
+describe("video job polling credential", () => {
+	test("polls a BYOK job with the key that created it", async () => {
+		await createJob();
+		for (const id of [
+			"video-rejected-1",
+			"video-rejected-2",
+			"video-rejected-3",
+		]) {
+			await db.insert(tables.providerKey).values({
+				id,
+				...encryptProviderKeyForStorage("rejected-token", id, organizationId),
+				provider: "bytedance",
+				organizationId,
+			});
+		}
+		respond({ status: "running" });
+		await processPendingVideoJobs();
+		expect(fetchMock).toHaveBeenCalled();
+		for (const [, init] of fetchMock.mock.calls) {
+			expect(new Headers(init?.headers).get("authorization")).toBe(
+				"Bearer test-token",
+			);
+		}
 	});
 });
 const seedanceRates = [
 	["seedance-2-5", "720p", "10.7e-6", "6.4e-6"],
 	["seedance-2-5", "1080p", "11.7e-6", "7e-6"],
+	["seedance-2-5-flash", "480p", "7e-6", "4.3e-6"],
+	["seedance-2-5-flash", "720p", "7e-6", "4.3e-6"],
 	["seedance-2-0", "720p", "7e-6", "4.3e-6"],
 	["seedance-2-0", "1080p", "7.7e-6", "4.7e-6"],
 	["seedance-2-0", "4k", "4e-6", "2.4e-6"],
@@ -705,8 +754,7 @@ function pauseBillingDeferral() {
 				intercept &&
 				status &&
 				typeof status === "object" &&
-				"llmgateway_billing_pending" in status &&
-				status.llmgateway_billing_pending === true
+				"llmgateway_billing_retry_count" in status
 			) {
 				intercept = false;
 				const execute = query.execute.bind(query);
@@ -723,7 +771,44 @@ function pauseBillingDeferral() {
 	return { reached, resume, spy };
 }
 
-async function testBillingQuarantine() {
+const FALLBACK_MESSAGE =
+	"Billing completed video from list price; upstream usage unavailable";
+// seedance-2-0 default_audio list price (0.1512/s) × the requested 4 seconds.
+const FALLBACK_COST = 0.6048;
+
+function fallbackWarnings(spy: { mock: { calls: unknown[][] } }) {
+	return spy.mock.calls.filter(([message]) => message === FALLBACK_MESSAGE);
+}
+
+async function expectBilledOnceFromListPrice(expectedCost = FALLBACK_COST) {
+	const job = await db.query.videoJob.findFirst({ where: { id: jobId } });
+	expect(job).toMatchObject({
+		status: "completed",
+		progress: 100,
+		contentUrl: "https://example.com/generated.mp4",
+		upstreamStatusResponse: { llmgateway_billing_fallback: true },
+	});
+	expect(job?.cost).toBeCloseTo(expectedCost, 6);
+	expect(job?.videoOutputCost).toBeCloseTo(expectedCost, 6);
+	expect(job?.resultLoggedAt).toBeInstanceOf(Date);
+	const logs = await db.query.log.findMany({ where: { projectId } });
+	expect(logs).toHaveLength(1);
+	expect(logs[0]).toMatchObject({
+		id: job?.logId,
+		hasError: false,
+		estimatedCost: true,
+		completionTokens: null,
+	});
+	expect(logs[0].cost).toBeCloseTo(expectedCost, 6);
+	const deliveries = await db.query.webhookDeliveryLog.findMany({
+		where: { videoJobId: jobId },
+	});
+	expect(deliveries).toHaveLength(1);
+	expect(deliveries[0].eventType).toBe("video.completed");
+	return job;
+}
+
+async function testBillingFallback() {
 	await createJob();
 	const created = await db.query.videoJob.findFirst({ where: { id: jobId } });
 	await db
@@ -742,98 +827,61 @@ async function testBillingQuarantine() {
 		status: "succeeded",
 		content: { video_url: "https://example.com/generated.mp4" },
 	});
-	const errorSpy = vi.spyOn(logger, "error");
+	const warnSpy = vi.spyOn(logger, "warn");
 	try {
-		for (let attempt = 1; attempt <= 12; attempt++) {
+		for (let attempt = 1; attempt < 12; attempt++) {
 			await makeDue();
 			const { job, logs } = await pollAndRead();
-			expect(job?.status).toBe(attempt === 12 ? "completed" : "in_progress");
+			expect(job?.status).toBe("in_progress");
 			expect(job?.upstreamStatusResponse).toMatchObject({
+				llmgateway_billing_pending: true,
 				llmgateway_billing_retry_count: attempt,
-				llmgateway_billing_quarantined: attempt === 12,
+				llmgateway_billing_fallback: false,
 			});
 			expect(job?.cost).toBeNull();
 			expect(job?.resultLoggedAt).toBeNull();
 			expect(job?.callbackEventId).toBeNull();
-			expect(
-				(job?.upstreamCreateResponse as Record<string, unknown>)
-					.llmgateway_reserved_spend_usd,
-			).toBe("0.7");
 			expect(logs).toHaveLength(0);
 		}
-		const job = await db.query.videoJob.findFirst({ where: { id: jobId } });
-		expect(job).toMatchObject({
-			status: "completed",
-			progress: 100,
-			contentUrl: "https://example.com/generated.mp4",
-			cost: null,
-			videoOutputCost: null,
-			resultLoggedAt: null,
+		await makeDue();
+		await processPendingVideoJobs();
+		const billed = await expectBilledOnceFromListPrice();
+		expect(billed).toMatchObject({
 			pollAttemptCount: 12,
+			upstreamStatusResponse: {
+				llmgateway_billing_pending: false,
+				llmgateway_billing_retry_count: 12,
+			},
 		});
-		expect(job?.completedAt).toBeInstanceOf(Date);
 		for (let scan = 0; scan < 15; scan++) {
 			await makeDue();
 			await processPendingVideoJobs();
 		}
-		expect(fetchMock).toHaveBeenCalledTimes(12);
-		expect(
-			errorSpy.mock.calls.filter(
-				([message]) =>
-					message ===
-					"Video billing quarantined; manual reconciliation required",
-			),
-		).toHaveLength(1);
-		expect(await db.query.log.findMany({ where: { projectId } })).toHaveLength(
-			0,
-		);
-		expect(
-			await db.query.webhookDeliveryLog.findMany({
-				where: { videoJobId: jobId },
-			}),
-		).toHaveLength(0);
-		const verifiedStatus = {
-			...(job?.upstreamStatusResponse as Record<string, unknown>),
-			usage: { completion_tokens: 100000 },
-		};
-		await db
-			.update(tables.videoJob)
-			.set({ upstreamStatusResponse: verifiedStatus })
-			.where(eq(tables.videoJob.id, jobId));
-		expect((await pollAndRead()).logs).toHaveLength(0);
+		// Usage surfacing after the fallback charge never bills the job again.
 		await db
 			.update(tables.videoJob)
 			.set({
 				upstreamStatusResponse: {
-					...verifiedStatus,
-					llmgateway_billing_quarantined: false,
+					...(billed?.upstreamStatusResponse as Record<string, unknown>),
+					usage: { completion_tokens: 100000 },
 				},
 			})
 			.where(eq(tables.videoJob.id, jobId));
-		const settled = await pollAndRead();
-		expect(settled.job?.cost).toBeCloseTo(0.7, 6);
-		expect(settled.job?.resultLoggedAt).toBeInstanceOf(Date);
-		expect(settled.logs).toHaveLength(1);
-		expect(settled.logs[0].cost).toBeCloseTo(0.7, 6);
-		expect(settled.logs[0].completionTokens).toBe("100000");
-		expect((await pollAndRead()).logs).toHaveLength(1);
-		const deliveries = await db.query.webhookDeliveryLog.findMany({
-			where: { videoJobId: jobId },
-		});
-		expect(deliveries).toHaveLength(1);
-		expect(deliveries[0].eventType).toBe("video.completed");
+		await processPendingVideoJobs();
+		await expectBilledOnceFromListPrice();
 		expect(fetchMock).toHaveBeenCalledTimes(12);
+		expect(fallbackWarnings(warnSpy)).toHaveLength(1);
 	} finally {
-		errorSpy.mockRestore();
+		warnSpy.mockRestore();
 	}
 }
 
 test(
-	"bounds missing-usage retries, quarantines once and settles only after verified manual release",
-	testBillingQuarantine,
+	"bounds missing-usage retries, then bills the list price exactly once with a callback",
+	testBillingFallback,
 );
 
-async function testStaleBillingQuarantineRace() {
+async function testStaleBillingFallbackRace() {
 	await createJob();
 	await db
 		.update(tables.videoJob)
@@ -855,7 +903,7 @@ async function testStaleBillingQuarantineRace() {
 		content: { video_url: "https://example.com/generated.mp4" },
 	});
 	const deferral = pauseBillingDeferral();
-	const errorSpy = vi.spyOn(logger, "error");
+	const warnSpy = vi.spyOn(logger, "warn");
 	const staleWorker = processPendingVideoJobs();
 	let currentWorker: Promise<void> | undefined;
 	let finalization: ReturnType<typeof pauseFinalization> | undefined;
@@ -889,13 +937,7 @@ async function testStaleBillingQuarantineRace() {
 				llmgateway_billing_quarantined: false,
 			},
 		});
-		expect(
-			errorSpy.mock.calls.filter(
-				([message]) =>
-					message ===
-					"Video billing quarantined; manual reconciliation required",
-			),
-		).toHaveLength(0);
+		expect(fallbackWarnings(warnSpy)).toHaveLength(0);
 	} finally {
 		deferral.resume.release();
 		finalization?.resume.release();
@@ -903,11 +945,13 @@ async function testStaleBillingQuarantineRace() {
 		await currentWorker;
 		finalization?.spy.mockRestore();
 		deferral.spy.mockRestore();
-		errorSpy.mockRestore();
+		warnSpy.mockRestore();
 	}
 	const { job, logs } = await pollAndRead();
 	expect(job?.cost).toBeCloseTo(0.7, 6);
 	expect(logs).toHaveLength(1);
+	expect(logs[0].estimatedCost).toBe(false);
+	expect(logs[0].completionTokens).toBe("100000");
 	const deliveries = await db.query.webhookDeliveryLog.findMany({
 		where: { videoJobId: jobId },
 	});
@@ -916,10 +960,11 @@ async function testStaleBillingQuarantineRace() {
 }
 
 test(
-	"a stale retry-limit quarantine cannot replace verified usage or emit a false alert",
-	testStaleBillingQuarantineRace,
+	"a stale retry-limit fallback cannot replace verified usage",
+	testStaleBillingFallbackRace,
 );
-async function testQuarantinedMetadataRecovery() {
+
+async function testMissingContextFallback() {
 	await createJob();
 	await db
 		.update(tables.videoJob)
@@ -933,43 +978,107 @@ async function testQuarantinedMetadataRecovery() {
 				llmgateway_billing_pending: true,
 				llmgateway_billing_retry_count: 11,
 			},
+			callbackUrl: "https://example.com/webhook",
+			callbackSecret: "test-secret",
+			callbackStatus: "pending",
 		})
 		.where(eq(tables.videoJob.id, jobId));
-	respond({ status: "succeeded", usage: { completion_tokens: 100000 } });
-	const pending = await pollAndRead();
-	expect(pending.job).toMatchObject({
-		status: "completed",
-		cost: null,
-		resultLoggedAt: null,
-		upstreamStatusResponse: { llmgateway_billing_quarantined: true },
+	respond({
+		status: "succeeded",
+		content: { video_url: "https://example.com/generated.mp4" },
+		usage: { completion_tokens: 100000 },
 	});
-	expect(pending.logs).toHaveLength(0);
-	await db
-		.update(tables.videoJob)
-		.set({
-			upstreamCreateResponse: {
-				llmgateway_video_token_pricing: {
-					resolution: "720p",
-					includeAudio: true,
-					hasVideoInput: true,
-				},
-			},
-			upstreamStatusResponse: {
-				...(pending.job?.upstreamStatusResponse as Record<string, unknown>),
-				llmgateway_billing_quarantined: false,
-			},
-		})
-		.where(eq(tables.videoJob.id, jobId));
-	const settled = await pollAndRead();
-	expect(settled.job?.cost).toBeCloseTo(0.43, 6);
-	expect(settled.logs).toHaveLength(1);
-	expect(settled.logs[0].cost).toBeCloseTo(0.43, 6);
+	await processPendingVideoJobs();
+	const job = await expectBilledOnceFromListPrice();
+	expect(job?.upstreamStatusResponse).toMatchObject({
+		llmgateway_last_billing_error:
+			"ByteDance video billing input metadata is missing",
+	});
+	await processPendingVideoJobs();
+	await expectBilledOnceFromListPrice();
 	expect(fetchMock).toHaveBeenCalledTimes(1);
 }
 
+async function testSilentFallbackPrice() {
+	await createJob({ model: "seedance-1-5-pro", includeAudio: false });
+	await db
+		.update(tables.videoJob)
+		.set({
+			upstreamStatusResponse: {
+				status: "succeeded",
+				llmgateway_billing_pending: true,
+				llmgateway_billing_retry_count: 11,
+			},
+			callbackUrl: "https://example.com/webhook",
+			callbackSecret: "test-secret",
+			callbackStatus: "pending",
+		})
+		.where(eq(tables.videoJob.id, jobId));
+	respond({
+		status: "succeeded",
+		content: { video_url: "https://example.com/generated.mp4" },
+	});
+	await processPendingVideoJobs();
+	// seedance-1-5-pro silent list price (0.02592/s), not the audio rate.
+	await expectBilledOnceFromListPrice(0.10368);
+}
+
+async function testLegacyQuarantineRelease() {
+	await createJob();
+	const quarantinedStatus = {
+		status: "succeeded",
+		content: { video_url: "https://example.com/generated.mp4" },
+		llmgateway_billing_pending: true,
+		llmgateway_billing_quarantined: true,
+		llmgateway_billing_retry_count: 12,
+	};
+	await db
+		.update(tables.videoJob)
+		.set({
+			status: "completed",
+			progress: 100,
+			completedAt: new Date(),
+			contentUrl: "https://example.com/generated.mp4",
+			pollAttemptCount: 12,
+			upstreamStatusResponse: quarantinedStatus,
+			callbackUrl: "https://example.com/webhook",
+			callbackSecret: "test-secret",
+			callbackStatus: "pending",
+		})
+		.where(eq(tables.videoJob.id, jobId));
+	const held = await pollAndRead();
+	expect(held.job).toMatchObject({ cost: null, resultLoggedAt: null });
+	expect(held.logs).toHaveLength(0);
+	await db
+		.update(tables.videoJob)
+		.set({
+			upstreamStatusResponse: {
+				...quarantinedStatus,
+				llmgateway_billing_pending: false,
+				llmgateway_billing_quarantined: false,
+				llmgateway_billing_fallback: true,
+			},
+		})
+		.where(eq(tables.videoJob.id, jobId));
+	await processPendingVideoJobs();
+	await processPendingVideoJobs();
+	await expectBilledOnceFromListPrice();
+	expect(fetchMock).not.toHaveBeenCalled();
+}
+
 test(
-	"quarantines missing trusted context and settles only after verified context restoration",
-	testQuarantinedMetadataRecovery,
+	"bills missing trusted context from the list price once retries run out",
+	testMissingContextFallback,
+);
+
+test(
+	"charges the requested silent list price when a silent job falls back",
+	testSilentFallbackPrice,
+);
+
+test(
+	"keeps a legacy quarantine unbilled until it is released to the fallback",
+	testLegacyQuarantineRelease,
 );
 
 async function testBillingRetryCounter() {
@@ -985,7 +1094,7 @@ async function testBillingRetryCounter() {
 		pollAttemptCount: 501,
 		upstreamStatusResponse: {
 			llmgateway_billing_retry_count: 1,
-			llmgateway_billing_quarantined: false,
+			llmgateway_billing_fallback: false,
 		},
 	});
 }
@@ -1099,3 +1208,52 @@ test.each(staleErrorCases)(
 	"stale poll error (terminal=$terminalError) cannot overwrite $target billing",
 	testStalePollError,
 );
+
+test("concurrent webhook delivery runs POST a due delivery once", async () => {
+	vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+	try {
+		await createJob();
+		const callbackUrl = "https://example.com/concurrent-webhook";
+		await db
+			.update(tables.videoJob)
+			.set({
+				status: "completed",
+				callbackUrl,
+				callbackSecret: "test-secret",
+				callbackStatus: "pending",
+			})
+			.where(eq(tables.videoJob.id, jobId));
+		await db.insert(tables.webhookDeliveryLog).values({
+			videoJobId: jobId,
+			eventId: "evt_concurrent_delivery",
+			eventType: "video.completed",
+			targetUrl: callbackUrl,
+			attempt: 1,
+			status: "pending",
+			nextRetryAt: new Date(Date.now() - 1000),
+		});
+		fetchMock.mockImplementation(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			return new Response("ok", { status: 200 });
+		});
+
+		await Promise.all([
+			processPendingWebhookDeliveries(),
+			processPendingWebhookDeliveries(),
+		]);
+
+		const posts = fetchMock.mock.calls.filter(
+			([url]) => String(url) === callbackUrl,
+		);
+		expect(posts).toHaveLength(1);
+		const deliveries = await db.query.webhookDeliveryLog.findMany({
+			where: { videoJobId: jobId },
+		});
+		expect(deliveries).toHaveLength(1);
+		expect(deliveries[0]).toMatchObject({ attempt: 1, status: "delivered" });
+		const job = await db.query.videoJob.findFirst({ where: { id: jobId } });
+		expect(job?.callbackStatus).toBe("delivered");
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});

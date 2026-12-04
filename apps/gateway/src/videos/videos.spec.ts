@@ -16,6 +16,7 @@ import { processPendingVideoJobs } from "worker";
 import { app } from "@/app.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
+import { readFixtureImageDataUrl } from "@/test-utils/image-fixture.js";
 import {
 	getMockVideo,
 	setMockVideoStatus,
@@ -360,6 +361,60 @@ describe("videos", () => {
 		});
 	});
 
+	test("/v1/videos routes AtlasCloud KLING v3.0 1080p requests to the Pro upstream model", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "atlascloud/kling-v3-0",
+				prompt: "Animate this product shot with a slow camera push",
+				size: "1080x1920",
+				seconds: 5,
+				audio: false,
+				image: { image_url: "data:image/png;base64,aGVsbG8=" },
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		expect(created.model).toBe("atlascloud/kling-v3-0");
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		expect(videoJob?.usedModel).toBe("kwaivgi/kling-v3.0-pro/image-to-video");
+
+		const mockVideo = getMockVideo(videoJob!.upstreamId);
+		expect(mockVideo?.requestBody).toMatchObject({
+			model: "kwaivgi/kling-v3.0-pro/image-to-video",
+			duration: 5,
+			aspect_ratio: "9:16",
+			sound: false,
+		});
+	});
+
 	test("/v1/videos routes AtlasCloud KLING v3.0 Pro frames to the Pro upstream model", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
@@ -455,6 +510,7 @@ describe("videos", () => {
 				size: "1280x720",
 				seconds: 5,
 				audio: false,
+				safety_identifier: "video-end-user",
 			}),
 		});
 
@@ -470,6 +526,10 @@ describe("videos", () => {
 		expect(videoJob?.upstreamCreateResponse).not.toHaveProperty(
 			"llmgateway_upstream_request",
 		);
+		// The end-user identifier is metadata, kept for the worker's log row.
+		expect(videoJob?.upstreamCreateResponse).toMatchObject({
+			llmgateway_safety_identifier: "video-end-user",
+		});
 	});
 
 	test("/v1/videos uploads AtlasCloud image-to-video frame inputs", async () => {
@@ -706,7 +766,7 @@ describe("videos", () => {
 		await expect(createRes.json()).resolves.toMatchObject({
 			error: {
 				message: expect.stringContaining(
-					"reference inputs are unsupported on AtlasCloud KLING v3.0 models",
+					"reference inputs are only supported on AtlasCloud Kling 3.0 Omni",
 				),
 			},
 		});
@@ -752,7 +812,7 @@ describe("videos", () => {
 		await expect(res.json()).resolves.toMatchObject({
 			error: {
 				message: expect.stringContaining(
-					"reference inputs are unsupported on AtlasCloud KLING v3.0 models",
+					"reference inputs are only supported on AtlasCloud Kling 3.0 Omni",
 				),
 			},
 		});
@@ -1020,35 +1080,6 @@ describe("videos", () => {
 			expect(log.providerDiscountPercent).toBeCloseTo(0.05);
 			expect(log.providerMarginPercent).toBeCloseTo(0.25);
 		}
-	});
-
-	test("/v1/videos restricts reference inputs to Seedance 2.x models", async () => {
-		await db.insert(tables.apiKey).values({
-			id: "token-id",
-			...hashApiKeyForStorage("real-token"),
-			projectId: "project-id",
-			description: "Test API Key",
-			createdBy: "user-id",
-		});
-
-		const res = await app.request("/v1/videos", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer real-token",
-			},
-			body: JSON.stringify({
-				model: "bytedance/seedance-1-5-pro",
-				prompt: "Reproduce this motion",
-				size: "1280x720",
-				seconds: 5,
-				reference_videos: ["https://example.com/reference-motion.mp4"],
-			}),
-		});
-
-		expect(res.status).toBe(400);
-		const json = await res.json();
-		expect(JSON.stringify(json)).toContain("Seedance 2.x");
 	});
 
 	test("/v1/videos forwards up to nine reference images to Seedance 2.0 Fast", async () => {
@@ -1542,6 +1573,505 @@ describe("videos", () => {
 		expect(logs[0].videoOutputCost).toBe(0.56);
 	});
 
+	test("/v1/videos sends MiniMax H3 2K portrait to the v2 API and bills the 2K rate", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-minimax",
+			...encryptProviderKeyForStorage(
+				"minimax-test-token",
+				"provider-key-minimax",
+				"org-id",
+			),
+			provider: "minimax",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "minimax/minimax-h3",
+				prompt: "A paper boat drifting on a pond",
+				size: "1440x2560",
+				seconds: 15,
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		const mockVideo = getMockVideo(videoJob!.upstreamId);
+		expect(mockVideo?.requestBody).toEqual({
+			model: "MiniMax-H3",
+			content: [{ type: "text", text: "A paper boat drifting on a pond" }],
+			resolution: "2K",
+			duration: 15,
+			ratio: "9:16",
+		});
+
+		setMockVideoStatus(videoJob!.upstreamId, "completed");
+		await processPendingVideoJobs();
+
+		const logs = await db.query.log.findMany({
+			where: { usedModel: { eq: "minimax/minimax-h3" } },
+		});
+		expect(logs).toHaveLength(1);
+		expect(logs[0].videoOutputCost).toBe(1.95);
+	});
+
+	test("/v1/videos routes KLING 3.0 Omni 4K text-to-video with audio", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "atlascloud/kling-v3-0-omni",
+				prompt: "A lighthouse in a storm",
+				size: "3840x2160",
+				seconds: 15,
+				audio: true,
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		const mockVideo = getMockVideo(videoJob!.upstreamId);
+		expect(videoJob?.usedModel).toBe("kwaivgi/kling-video-o3-4k/text-to-video");
+		expect(mockVideo?.requestBody).toEqual({
+			model: "kwaivgi/kling-video-o3-4k/text-to-video",
+			prompt: "A lighthouse in a storm",
+			duration: 15,
+			aspect_ratio: "16:9",
+			sound: true,
+		});
+
+		setMockVideoStatus(videoJob!.upstreamId, "completed");
+		await processPendingVideoJobs();
+
+		const logs = await db.query.log.findMany({
+			where: { usedModel: { eq: "atlascloud/kling-v3-0-omni" } },
+		});
+		expect(logs).toHaveLength(1);
+		expect(logs[0].videoOutputCost).toBe(6.3);
+	});
+
+	test("/v1/videos routes KLING 3.0 Omni first/last frames to the 720p upstream model", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "atlascloud/kling-v3-0-omni",
+				prompt: "Morph between the two frames",
+				size: "720x1280",
+				seconds: 3,
+				audio: false,
+				image: { image_url: "data:image/png;base64,aGVsbG8=" },
+				last_frame: { image_url: "data:image/png;base64,d29ybGQ=" },
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		const mockVideo = getMockVideo(videoJob!.upstreamId);
+		expect(mockVideo?.requestBody).toMatchObject({
+			model: "kwaivgi/kling-video-o3-std/image-to-video",
+			duration: 3,
+			sound: false,
+		});
+		expect(mockVideo?.requestBody).toHaveProperty("image");
+		expect(mockVideo?.requestBody).toHaveProperty("end_image");
+	});
+
+	test("/v1/videos sends KLING 3.0 Omni reference images and video to reference-to-video", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "atlascloud/kling-v3-0-omni",
+				prompt: "Put the character from the images into the reference scene",
+				size: "1920x1080",
+				seconds: 8,
+				audio: false,
+				reference_images: [
+					{ image_url: "data:image/png;base64,aGVsbG8=" },
+					{ image_url: "data:image/png;base64,d29ybGQ=" },
+				],
+				reference_videos: ["https://example.com/reference.mp4"],
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		const mockVideo = getMockVideo(videoJob!.upstreamId);
+		expect(mockVideo?.requestBody).toMatchObject({
+			model: "kwaivgi/kling-video-o3-pro/reference-to-video",
+			duration: 8,
+			aspect_ratio: "16:9",
+			sound: false,
+			video: "https://example.com/reference.mp4",
+			keep_original_sound: false,
+		});
+		expect(mockVideo?.requestBody).toHaveProperty("images.length", 2);
+
+		setMockVideoStatus(videoJob!.upstreamId, "completed");
+		await processPendingVideoJobs();
+
+		const logs = await db.query.log.findMany({
+			where: { usedModel: { eq: "atlascloud/kling-v3-0-omni" } },
+		});
+		expect(logs).toHaveLength(1);
+		// Reference-video requests bill the 1080p edit rate.
+		expect(logs[0].videoOutputCost).toBe(1.344);
+	});
+
+	test("/v1/videos rejects KLING 3.0 Omni audio with a reference video", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "atlascloud/kling-v3-0-omni",
+				prompt: "Restyle the reference",
+				size: "1280x720",
+				seconds: 5,
+				audio: true,
+				reference_videos: ["https://example.com/reference.mp4"],
+			}),
+		});
+
+		expect(createRes.status).toBe(400);
+		await expect(createRes.json()).resolves.toMatchObject({
+			error: {
+				message: expect.stringContaining(
+					"generates no audio with a reference video",
+				),
+			},
+		});
+	});
+
+	test("/v1/videos sends Luma Ray 3.2 540p frames to image-to-video", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "atlascloud/luma-ray-3-2",
+				prompt: "The scene comes alive",
+				size: "960x540",
+				seconds: 5,
+				audio: false,
+				image: { image_url: "data:image/png;base64,aGVsbG8=" },
+				last_frame: { image_url: "data:image/png;base64,d29ybGQ=" },
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		const mockVideo = getMockVideo(videoJob!.upstreamId);
+		expect(mockVideo?.requestBody).toMatchObject({
+			model: "luma/ray-3.2/image-to-video",
+			prompt: "The scene comes alive",
+			duration: 5,
+			resolution: "540p",
+		});
+		expect(mockVideo?.requestBody).toHaveProperty("image");
+		expect(mockVideo?.requestBody).toHaveProperty("last_image");
+		expect(mockVideo?.requestBody).not.toHaveProperty("aspect_ratio");
+		expect(mockVideo?.requestBody).not.toHaveProperty("sound");
+
+		setMockVideoStatus(videoJob!.upstreamId, "completed");
+		await processPendingVideoJobs();
+
+		const logs = await db.query.log.findMany({
+			where: { usedModel: { eq: "atlascloud/luma-ray-3-2" } },
+		});
+		expect(logs).toHaveLength(1);
+		expect(logs[0].videoOutputCost).toBe(0.165);
+	});
+
+	test("/v1/videos rejects Luma Ray 3.2 frames longer than 5 seconds", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "atlascloud/luma-ray-3-2",
+				prompt: "The scene comes alive",
+				size: "1280x720",
+				seconds: 10,
+				audio: false,
+				image: { image_url: "data:image/png;base64,aGVsbG8=" },
+			}),
+		});
+
+		expect(createRes.status).toBe(400);
+		await expect(createRes.json()).resolves.toMatchObject({
+			error: {
+				message: expect.stringContaining(
+					"Luma Ray only supports 5s outputs with frame inputs",
+				),
+			},
+		});
+	});
+
+	test("/v1/videos sends Luma Ray 3.2 1080p portrait text-to-video", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "atlascloud/luma-ray-3-2",
+				prompt: "A majestic eagle soaring",
+				size: "1080x1920",
+				seconds: 5,
+				audio: false,
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		const mockVideo = getMockVideo(videoJob!.upstreamId);
+		expect(mockVideo?.requestBody).toEqual({
+			model: "luma/ray-3.2/text-to-video",
+			prompt: "A majestic eagle soaring",
+			duration: 5,
+			resolution: "1080p",
+			aspect_ratio: "9:16",
+		});
+	});
+
+	test("/v1/videos sends silent Luma Ray 3.2 video when audio is omitted", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "luma-ray-3-2",
+				prompt: "A majestic eagle soaring",
+				seconds: 5,
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		expect(getMockVideo(videoJob!.upstreamId)?.requestBody).toEqual({
+			model: "luma/ray-3.2/text-to-video",
+			prompt: "A majestic eagle soaring",
+			duration: 5,
+			resolution: "720p",
+			aspect_ratio: "16:9",
+		});
+	});
+
 	async function startGeminiInteractionsMock(
 		interaction: Record<string, unknown>,
 	) {
@@ -1907,6 +2437,92 @@ describe("videos", () => {
 		});
 	});
 
+	test("/v1/videos defaults MiniMax H3 Max to its closest landscape size when size is omitted", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-minimax",
+			...encryptProviderKeyForStorage(
+				"minimax-test-token",
+				"provider-key-minimax",
+				"org-id",
+			),
+			provider: "minimax",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "minimax-h3-max",
+				prompt: "A paper boat drifting on a pond",
+				seconds: 5,
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		expect(getMockVideo(videoJob!.upstreamId)?.requestBody).toMatchObject({
+			resolution: "768P",
+			duration: 5,
+			ratio: "16:9",
+		});
+	});
+
+	test("/v1/videos names the model, not the mapping, when MiniMax Hailuo rejects a request", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		const request = (body: Record<string, unknown>) =>
+			app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "minimax-hailuo-2-3",
+					prompt: "A cat",
+					...body,
+				}),
+			});
+
+		const withAudio = await request({ seconds: 6, audio: true });
+		expect(withAudio.status).toBe(400);
+		const withAudioJson = await withAudio.json();
+		expect(withAudioJson.error.message).toBe(
+			"Requested parameters are not supported by minimax-hailuo-2-3: audio output is not supported by minimax-hailuo-2-3, which generates silent video; set audio to false.",
+		);
+		expect(withAudioJson.error.message).not.toContain("mapping");
+
+		const longFullHd = await request({ seconds: 10, size: "1920x1080" });
+		expect(longFullHd.status).toBe(400);
+		const longFullHdJson = await longFullHd.json();
+		expect(longFullHdJson.error.message).toContain(
+			"duration 10s is unsupported at 1920x1080",
+		);
+		expect(longFullHdJson.error.message).not.toContain("audio");
+	});
+
 	test("/v1/videos bills xAI 480p video and image input separately", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
@@ -2172,6 +2788,397 @@ describe("videos", () => {
 		expect(log?.unifiedFinishReason).toBe("content_filter");
 	});
 
+	describe("alibaba wan video", () => {
+		async function startAlibabaVideoMock() {
+			const requests: Array<{
+				url?: string;
+				authorization?: string;
+				body: Record<string, unknown>;
+			}> = [];
+			const server = createServer((req, res) => {
+				let body = "";
+				req.on("data", (chunk) => {
+					body += chunk;
+				});
+				req.on("end", () => {
+					res.setHeader("Content-Type", "application/json");
+					if (
+						req.method === "POST" &&
+						req.url === "/api/v1/services/aigc/video-generation/video-synthesis"
+					) {
+						requests.push({
+							url: req.url,
+							authorization: req.headers.authorization,
+							body: JSON.parse(body),
+						});
+						if (req.headers.authorization?.includes("revoked")) {
+							res.statusCode = 401;
+							res.end(
+								JSON.stringify({
+									code: "InvalidApiKey",
+									message: "Invalid API-key provided.",
+									request_id: "mock-request",
+								}),
+							);
+							return;
+						}
+						res.end(
+							JSON.stringify({
+								output: {
+									task_id: `task-${requests.length}`,
+									task_status: "PENDING",
+								},
+								request_id: "mock-request",
+							}),
+						);
+						return;
+					}
+					res.statusCode = 404;
+					res.end("{}");
+				});
+			});
+			await new Promise<void>((resolve) => {
+				server.listen(0, "127.0.0.1", resolve);
+			});
+			const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-alibaba-video",
+				...encryptProviderKeyForStorage(
+					"alibaba-test-token",
+					"provider-key-alibaba-video",
+					"org-id",
+				),
+				provider: "alibaba",
+				organizationId: "org-id",
+				baseUrl: url,
+			});
+
+			return {
+				url,
+				requests,
+				close: async () =>
+					await new Promise<void>((resolve) => {
+						server.close(() => resolve());
+					}),
+			};
+		}
+
+		async function createVideo(body: Record<string, unknown>) {
+			return await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					prompt: "A paper boat drifting on a pond",
+					...body,
+				}),
+			});
+		}
+
+		const image = readFixtureImageDataUrl();
+
+		test("sends Wan 3.0 text-to-video as resolution tier, ratio and audio", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const res = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "480x854",
+					seconds: 2,
+					audio: false,
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				expect(mock.requests).toHaveLength(1);
+				expect(mock.requests[0].body).toEqual({
+					model: "wan3.0-video",
+					input: { prompt: "A paper boat drifting on a pond" },
+					parameters: {
+						resolution: "480P",
+						ratio: "9:16",
+						duration: 2,
+						audio: false,
+					},
+				});
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("sends Wan 3.0 first and last frames as media", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const res = await createVideo({
+					model: "alibaba/wan-3-0-video-prime",
+					size: "1920x1080",
+					seconds: 30,
+					image,
+					last_frame: image,
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				const body = mock.requests[0].body as {
+					model: string;
+					input: { media: Array<{ type: string; url: string }> };
+					parameters: Record<string, unknown>;
+				};
+				expect(body.model).toBe("wan3.0-video-prime");
+				expect(body.input.media.map((item) => item.type)).toEqual([
+					"first_frame",
+					"last_frame",
+				]);
+				expect(
+					body.input.media.every((item) =>
+						item.url.startsWith("data:image/png;base64,"),
+					),
+				).toBe(true);
+				expect(body.parameters).toEqual({
+					resolution: "1080P",
+					ratio: "16:9",
+					duration: 30,
+					audio: true,
+				});
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("sends Wan 3.0 reference images as media", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const res = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 5,
+					reference_images: [image, image],
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				const body = mock.requests[0].body as {
+					input: { media: Array<{ type: string }> };
+				};
+				expect(body.input.media.map((item) => item.type)).toEqual([
+					"reference_image",
+					"reference_image",
+				]);
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("accepts 10 Wan 3.0 reference images and rejects 11", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const ten = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 5,
+					reference_images: Array.from({ length: 10 }, () => image),
+				});
+				expect(ten.status, await ten.clone().text()).toBe(200);
+				const eleven = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 5,
+					reference_images: Array.from({ length: 11 }, () => image),
+				});
+				expect(eleven.status).toBe(400);
+				expect(mock.requests).toHaveLength(1);
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("retries a revoked managed credential on the next key", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				await harness.setProjectMode("credits");
+				await cdb.insert(tables.providerKey).values([
+					{
+						id: "managed-alibaba-revoked",
+						provider: "alibaba",
+						...encryptProviderKeyForStorage(
+							"alibaba-revoked-token",
+							"managed-alibaba-revoked",
+							null,
+						),
+						managed: true,
+						organizationId: null,
+						region: "singapore",
+						sortOrder: 0,
+						config: { baseUrl: mock.url },
+					},
+					{
+						id: "managed-alibaba-live",
+						provider: "alibaba",
+						...encryptProviderKeyForStorage(
+							"alibaba-live-token",
+							"managed-alibaba-live",
+							null,
+						),
+						managed: true,
+						organizationId: null,
+						region: "singapore",
+						sortOrder: 1,
+						config: { baseUrl: mock.url },
+					},
+				]);
+
+				const res = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 2,
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				expect(
+					mock.requests.map((request) =>
+						request.authorization?.includes("revoked"),
+					),
+				).toEqual([true, false]);
+
+				const json = await res.json();
+				const videoJob = await db.query.videoJob.findFirst({
+					where: { id: { eq: json.id } },
+				});
+				expect(videoJob?.managedProviderKeyId).toBe("managed-alibaba-live");
+				expect(
+					videoJob?.routingMetadata?.routing?.map((attempt) => [
+						attempt.status_code,
+						attempt.succeeded,
+					]),
+				).toEqual([
+					[401, false],
+					[200, true],
+				]);
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("retries a revoked BYOK key on the organization's next key", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				await db
+					.update(tables.providerKey)
+					.set({ createdAt: new Date("2026-01-02T00:00:00Z") })
+					.where(eq(tables.providerKey.id, "provider-key-alibaba-video"));
+				await db.insert(tables.providerKey).values({
+					id: "provider-key-alibaba-revoked",
+					createdAt: new Date("2026-01-01T00:00:00Z"),
+					...encryptProviderKeyForStorage(
+						"alibaba-revoked-token",
+						"provider-key-alibaba-revoked",
+						"org-id",
+					),
+					provider: "alibaba",
+					organizationId: "org-id",
+					baseUrl: mock.url,
+				});
+
+				const res = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 2,
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				expect(
+					mock.requests.map((request) =>
+						request.authorization?.includes("revoked"),
+					),
+				).toEqual([true, false]);
+
+				const json = await res.json();
+				const videoJob = await db.query.videoJob.findFirst({
+					where: { id: { eq: json.id } },
+				});
+				expect(videoJob?.providerKeyId).toBe("provider-key-alibaba-video");
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("returns the auth error once every key has been tried", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				await db
+					.update(tables.providerKey)
+					.set({
+						...encryptProviderKeyForStorage(
+							"alibaba-revoked-token",
+							"provider-key-alibaba-video",
+							"org-id",
+						),
+					})
+					.where(eq(tables.providerKey.id, "provider-key-alibaba-video"));
+
+				const res = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 2,
+				});
+				expect(res.status).toBe(401);
+				expect(mock.requests).toHaveLength(1);
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("keeps the pixel size protocol for Wan 2.6", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const res = await createVideo({
+					model: "alibaba/wan-2-6-t2v",
+					size: "1280x720",
+					seconds: 5,
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				expect(mock.requests[0].body).toEqual({
+					model: "wan2.6-t2v",
+					input: { prompt: "A paper boat drifting on a pond" },
+					parameters: { size: "1280*720", duration: 5 },
+				});
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("rejects image inputs on Wan 2.6 and reference videos on Wan 3.0", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const frames = await createVideo({
+					model: "alibaba/wan-2-6-t2v",
+					size: "1280x720",
+					seconds: 5,
+					image,
+				});
+				expect(frames.status).toBe(400);
+				expect(JSON.stringify(await frames.json())).toContain(
+					"only supported on Alibaba Wan 3.0",
+				);
+
+				const referenceVideo = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 5,
+					reference_videos: ["https://example.com/reference.mp4"],
+				});
+				expect(referenceVideo.status).toBe(400);
+				expect(JSON.stringify(await referenceVideo.json())).toContain(
+					"reference videos and audio are unsupported on alibaba",
+				);
+				expect(mock.requests).toHaveLength(0);
+			} finally {
+				await mock.close();
+			}
+		});
+	});
+
 	describe("tiered gateway content filter", () => {
 		const MODERATION_URL = "https://api.openai.com/v1/moderations";
 		let moderationInputs: unknown[] = [];
@@ -2391,7 +3398,7 @@ describe("videos", () => {
 		});
 	});
 
-	test("/v1/videos supports completed google-vertex jobs", async () => {
+	test("/v1/videos writes credits google-vertex jobs to the storage project bucket", async () => {
 		const originalGoogleCloudProject = process.env.LLM_GOOGLE_CLOUD_PROJECT;
 		const originalRuntimeGoogleCloudProject = process.env.GOOGLE_CLOUD_PROJECT;
 		const originalGoogleVertexRegion = process.env.LLM_GOOGLE_VERTEX_REGION;
@@ -2413,17 +3420,22 @@ describe("videos", () => {
 				description: "Test API Key",
 				createdBy: "user-id",
 			});
-
-			await db.insert(tables.providerKey).values({
-				id: "provider-key-id",
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values({
+				id: "managed-vertex-video",
+				provider: "google-vertex",
 				...encryptProviderKeyForStorage(
 					"vertex-test-token",
-					"provider-key-id",
-					"org-id",
+					"managed-vertex-video",
+					null,
 				),
-				provider: "google-vertex",
-				organizationId: "org-id",
-				baseUrl: mockServerUrl,
+				managed: true,
+				organizationId: null,
+				config: {
+					baseUrl: mockServerUrl,
+					project: "runtime-project",
+					region: "us-central1",
+				},
 			});
 
 			const createRes = await app.request("/v1/videos", {
@@ -2450,7 +3462,11 @@ describe("videos", () => {
 			expect(videoJob).toBeTruthy();
 			expect(videoJob?.usedProvider).toBe("google-vertex");
 			expect(videoJob?.usedModel).toBe("veo-3.1-generate-001");
+			expect(videoJob?.usedMode).toBe("credits");
 			expect(videoJob?.upstreamId).toContain("projects/runtime-project/");
+			expect(getMockVideo(videoJob!.upstreamId)?.storageUri).toMatch(
+				/^gs:\/\/vertex-test-bucket\//,
+			);
 			expect(
 				(
 					videoJob?.upstreamStatusResponse as {
@@ -2461,6 +3477,10 @@ describe("videos", () => {
 
 			setMockVideoStatus(videoJob!.upstreamId, "completed");
 			await processPendingVideoJobs();
+			const completedJob = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id } },
+			});
+			expect(completedJob?.storageBucket).toBe("vertex-test-bucket");
 
 			const getRes = await app.request(`/v1/videos/${created.id}`, {
 				headers: {
@@ -2520,6 +3540,7 @@ describe("videos", () => {
 			expect(logs[0].videoOutputCost).toBe(4.8);
 			expect(logs[0].cost).toBe(4.8);
 		} finally {
+			await harness.setProjectMode("api-keys");
 			if (originalGoogleCloudProject !== undefined) {
 				process.env.LLM_GOOGLE_CLOUD_PROJECT = originalGoogleCloudProject;
 			} else {
@@ -2580,6 +3601,7 @@ describe("videos", () => {
 				provider: "google-vertex",
 				organizationId: "org-id",
 				baseUrl: mockServerUrl,
+				options: { google_vertex_project_id: "provider-project" },
 			});
 
 			const createRes = await app.request("/v1/videos", {
@@ -2627,6 +3649,131 @@ describe("videos", () => {
 			} else {
 				delete process.env.LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET;
 			}
+		}
+	});
+
+	test("/v1/videos runs BYOK google-vertex jobs in the key's project with inline output", async () => {
+		vi.stubEnv("LLM_GOOGLE_CLOUD_PROJECT", "runtime-project");
+		vi.stubEnv("GOOGLE_CLOUD_PROJECT", "runtime-project");
+		vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+		vi.stubEnv("LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET", "vertex-test-bucket");
+
+		try {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"vertex-test-token",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "google-vertex",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				options: { google_vertex_project_id: "customer-project" },
+			});
+
+			const createRes = await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "google-vertex/veo-3.1-generate-preview",
+					prompt: "A customer-owned Veo render of a harbor at dusk",
+					size: "1920x1080",
+					seconds: 8,
+				}),
+			});
+			expect(createRes.status).toBe(200);
+			const created = await createRes.json();
+
+			const videoJob = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id } },
+			});
+			expect(videoJob?.usedMode).toBe("api-keys");
+			expect(videoJob?.upstreamId).toContain("projects/customer-project/");
+			expect(videoJob?.storageUri).toBeNull();
+			expect(getMockVideo(videoJob!.upstreamId)?.storageUri).toBeUndefined();
+			expect(
+				(
+					videoJob?.upstreamStatusResponse as {
+						google_vertex_project_id?: string;
+					} | null
+				)?.google_vertex_project_id,
+			).toBe("customer-project");
+
+			setMockVideoStatus(videoJob!.upstreamId, "completed");
+			await processPendingVideoJobs();
+
+			const completedJob = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id } },
+			});
+			expect(completedJob?.status).toBe("completed");
+			expect(completedJob?.storageUri).toBeNull();
+
+			const contentRes = await app.request(`/v1/videos/${created.id}/content`, {
+				headers: { Authorization: "Bearer real-token" },
+			});
+			expect(contentRes.status).toBe(200);
+			expect(await contentRes.text()).toBe(
+				`mock-video-${videoJob!.upstreamId}`,
+			);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	test("/v1/videos rejects a projectless BYOK google-vertex key even with an output bucket", async () => {
+		vi.stubEnv("LLM_GOOGLE_CLOUD_PROJECT", "runtime-project");
+		vi.stubEnv("GOOGLE_CLOUD_PROJECT", "runtime-project");
+		vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+		vi.stubEnv("LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET", "vertex-test-bucket");
+
+		try {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"vertex-test-token",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "google-vertex",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+
+			const createRes = await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "google-vertex/veo-3.1-generate-preview",
+					prompt: "A projectless key must not borrow the platform project",
+					size: "1920x1080",
+					seconds: 8,
+				}),
+			});
+			expect(createRes.status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+		} finally {
+			vi.unstubAllEnvs();
 		}
 	});
 
@@ -2770,6 +3917,61 @@ describe("videos", () => {
 		expect(mockVideo?.ratio).toBe("16:9");
 	});
 
+	test.each(["seedance-2-5", "seedance-2-5-flash"])(
+		"/v1/videos sends ratio adaptive to %s with a first frame",
+		async (model) => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"sk-bytedance-key",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "bytedance",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+
+			const createRes = await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model,
+					prompt: "Animate the first frame",
+					size: "1280x720",
+					seconds: 5,
+					image: {
+						image_url: "data:image/png;base64,aGVsbG8=",
+					},
+				}),
+			});
+
+			expect(createRes.status).toBe(200);
+			const created = await createRes.json();
+
+			const videoJob = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id } },
+			});
+			const mockVideo = getMockVideo(videoJob!.upstreamId);
+			expect(mockVideo?.firstFrame).toEqual({
+				bytesBase64Encoded: "aGVsbG8=",
+				mimeType: "image/png",
+			});
+			expect(mockVideo?.ratio).toBe("adaptive");
+		},
+	);
+
 	test("/v1/videos forwards portrait size as ratio 9:16 to bytedance", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
@@ -2817,51 +4019,6 @@ describe("videos", () => {
 		expect(mockVideo?.ratio).toBe("9:16");
 		expect(mockVideo?.resolution).toBe("1080p");
 		expect(mockVideo?.duration).toBe(15);
-	});
-
-	test("/v1/videos rejects frame inputs on non-Seedance-2.0 bytedance models", async () => {
-		await db.insert(tables.apiKey).values({
-			id: "token-id",
-			...hashApiKeyForStorage("real-token"),
-			projectId: "project-id",
-			description: "Test API Key",
-			createdBy: "user-id",
-		});
-
-		await db.insert(tables.providerKey).values({
-			id: "provider-key-id",
-			...encryptProviderKeyForStorage(
-				"sk-bytedance-key",
-				"provider-key-id",
-				"org-id",
-			),
-			provider: "bytedance",
-			organizationId: "org-id",
-			baseUrl: mockServerUrl,
-		});
-
-		const res = await app.request("/v1/videos", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer real-token",
-			},
-			body: JSON.stringify({
-				model: "bytedance/seedance-1-5-pro",
-				prompt: "Morph from the first frame into the last frame",
-				size: "1280x720",
-				seconds: 5,
-				image: {
-					image_url: "data:image/png;base64,aGVsbG8=",
-				},
-			}),
-		});
-
-		expect(res.status).toBe(400);
-		const json = await res.json();
-		expect(JSON.stringify(json)).toContain(
-			"frame inputs are currently only supported on bytedance Seedance 2.x",
-		);
 	});
 
 	test("/v1/videos forwards reference images to google-vertex preview", async () => {
@@ -3466,7 +4623,7 @@ describe("videos", () => {
 
 			expect(createRes.status).toBe(400);
 			expect(await createRes.text()).toContain(
-				"GCS output storage or data retention",
+				"requires data retention to be enabled",
 			);
 		} finally {
 			if (originalGoogleCloudProject !== undefined) {
@@ -3485,6 +4642,60 @@ describe("videos", () => {
 			} else {
 				delete process.env.LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET;
 			}
+		}
+	});
+
+	test("/v1/videos rejects BYOK google-vertex video when retention is off despite an output bucket", async () => {
+		vi.stubEnv("LLM_GOOGLE_CLOUD_PROJECT", "runtime-project");
+		vi.stubEnv("GOOGLE_CLOUD_PROJECT", "runtime-project");
+		vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+		vi.stubEnv("LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET", "vertex-test-bucket");
+
+		try {
+			await db
+				.update(tables.organization)
+				.set({ retentionLevel: "none" })
+				.where(eq(tables.organization.id, "org-id"));
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"vertex-test-token",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "google-vertex",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				options: { google_vertex_project_id: "customer-project" },
+			});
+
+			const createRes = await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "google-vertex/veo-3.1-generate-preview",
+					prompt: "A cinematic waterfall in the mountains",
+					size: "1920x1080",
+					seconds: 8,
+				}),
+			});
+
+			expect(createRes.status).toBe(400);
+			expect(await createRes.text()).toContain(
+				"with your own provider key returns the video inline",
+			);
+		} finally {
+			vi.unstubAllEnvs();
 		}
 	});
 
@@ -3647,41 +4858,6 @@ describe("Seedance pricing regressions", () => {
 				...body,
 			}),
 		});
-
-	test.each(
-		[
-			{ size: "1280x720", resolution: "720p", ratio: "16:9" },
-			{ size: "1920x1080", resolution: "1080p", ratio: "16:9" },
-			{ size: "1080x1920", resolution: "1080p", ratio: "9:16" },
-		].flatMap((size) =>
-			[true, false, undefined].map((audio) => ({ ...size, audio })),
-		),
-	)(
-		"forwards Seedance 1.5 Pro $resolution/$ratio audio=$audio",
-		async ({ size, resolution, ratio, audio }) => {
-			const res = await submit({
-				model: "bytedance/seedance-1-5-pro",
-				size,
-				seconds: 5,
-				audio,
-			});
-			expect(res.status).toBe(200);
-			const created = await res.json();
-			const job = await db.query.videoJob.findFirst({
-				where: { id: { eq: created.id } },
-			});
-			expect(
-				(job?.upstreamCreateResponse as Record<string, unknown>)
-					?.llmgateway_upstream_request,
-			).toMatchObject({
-				model: "seedance-1-5-pro-251215",
-				resolution,
-				ratio,
-				duration: 5,
-				generate_audio: audio ?? true,
-			});
-		},
-	);
 
 	test.each([
 		{
@@ -3937,13 +5113,44 @@ function seedanceBillingReservationExpiryTests() {
 	});
 
 	test.each([
-		{ status: "in_progress", pending: true, quarantined: false, expected: 402 },
-		{ status: "completed", pending: true, quarantined: true, expected: 402 },
-		{ status: "completed", pending: false, quarantined: true, expected: 402 },
-		{ status: "completed", pending: false, quarantined: false, expected: 200 },
+		{
+			status: "in_progress",
+			pending: true,
+			quarantined: false,
+			fallback: false,
+			expected: 402,
+		},
+		{
+			status: "completed",
+			pending: true,
+			quarantined: true,
+			fallback: false,
+			expected: 402,
+		},
+		{
+			status: "completed",
+			pending: false,
+			quarantined: true,
+			fallback: false,
+			expected: 402,
+		},
+		{
+			status: "completed",
+			pending: false,
+			quarantined: false,
+			fallback: true,
+			expected: 402,
+		},
+		{
+			status: "completed",
+			pending: false,
+			quarantined: false,
+			fallback: false,
+			expected: 200,
+		},
 	] as const)(
-		"retains aged billing holds: $status pending=$pending quarantined=$quarantined",
-		async ({ status, pending, quarantined, expected }) => {
+		"retains aged billing holds: $status pending=$pending quarantined=$quarantined fallback=$fallback",
+		async ({ status, pending, quarantined, fallback, expected }) => {
 			await db.insert(tables.videoJob).values({
 				id: "old-seedance-video",
 				requestId: "old-seedance-request",
@@ -3965,6 +5172,7 @@ function seedanceBillingReservationExpiryTests() {
 				upstreamStatusResponse: {
 					llmgateway_billing_pending: pending,
 					llmgateway_billing_quarantined: quarantined,
+					llmgateway_billing_fallback: fallback,
 				},
 			});
 			const response = await app.request("/v1/videos", {

@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import {
 	AlertTriangle,
 	ArrowLeft,
@@ -30,7 +31,10 @@ import {
 	GlobalDiscountBanner,
 	type DiscountData,
 } from "@/components/models/global-discount-banner";
-import { ModelCtaButton } from "@/components/models/model-cta-button";
+import {
+	ModelCtaButton,
+	TryInLoungeLink,
+} from "@/components/models/model-cta-button";
 import { ModelRating } from "@/components/models/model-rating";
 import { ModelStatusBadgeAuto } from "@/components/models/model-status-badge-auto";
 import { buildProviderTabBranding } from "@/components/models/provider-tab-branding";
@@ -39,8 +43,12 @@ import { VirtualModelBanner } from "@/components/models/virtual-model-banner";
 import { JsonLd } from "@/components/seo/json-ld";
 import { findPublicModelDefinition } from "@/lib/airside-model-fallback";
 import { Badge } from "@/lib/components/badge";
-import { findEffectiveProviderDiscount, applyDiscount } from "@/lib/discount";
+import {
+	discountFraction,
+	findEffectiveProviderDiscount,
+} from "@/lib/discount";
 import { fetchProviders } from "@/lib/fetch-models";
+import { isLoungeChatModel } from "@/lib/model-utils";
 import { buildRatingSchema, type ModelRatingsData } from "@/lib/rating-schema";
 import { fetchServerData } from "@/lib/server-api";
 
@@ -198,12 +206,19 @@ export default async function ModelProviderPage({ params }: PageProps) {
 	};
 
 	// OCR bills per page; its zero token prices must not advertise a free offer.
-	const ocrPagePrice = Number(providerMapping.ocrPagePrice ?? 0);
-	const offerPrice =
-		ocrPagePrice > 0
-			? applyDiscount(ocrPagePrice, bannerDiscount?.discountPercent)
-			: (providerMapping.inputPrice ?? 0);
-	const offerUnit = ocrPagePrice > 0 ? "per page" : "per 1M input tokens";
+	const ocrPagePrice = new Decimal(providerMapping.ocrPagePrice ?? 0);
+	const isPerPage = ocrPagePrice.greaterThan(0);
+	const listPrice = isPerPage
+		? ocrPagePrice
+		: new Decimal(providerMapping.inputPrice || 0).times(1_000_000);
+	const offerPrice = Number(
+		listPrice
+			.times(
+				new Decimal(1).minus(discountFraction(bannerDiscount?.discountPercent)),
+			)
+			.toFixed(6),
+	);
+	const offerUnit = isPerPage ? "per page" : "per 1M input tokens";
 
 	const productSchema = {
 		"@context": "https://schema.org",
@@ -320,12 +335,21 @@ export default async function ModelProviderPage({ params }: PageProps) {
 							/>
 
 							<ModelCtaButton
-								modelId={decodedName}
+								modelId={canonicalName}
 								output={modelDef.output}
 								size="sm"
 								className="gap-2"
 								iconClassName="h-3 w-3"
+								location="model_provider_page"
 							/>
+
+							{isLoungeChatModel(modelDef, providerMappings) && (
+								<TryInLoungeLink
+									modelId={canonicalName}
+									location="model_provider_page"
+									className="inline-flex items-center gap-1.5 rounded-md border border-border/60 px-2.5 py-1 text-xs md:text-sm text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors"
+								/>
+							)}
 						</div>
 
 						{/* Capabilities */}

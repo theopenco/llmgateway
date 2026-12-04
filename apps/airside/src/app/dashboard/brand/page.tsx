@@ -587,6 +587,13 @@ function BrandEditor({
 							onChange={(value) => setField("iso27001", value)}
 						/>
 						<Segmented
+							name="profile-hipaa"
+							label="HIPAA compliant"
+							value={profile.hipaa}
+							options={TRI_OPTIONS}
+							onChange={(value) => setField("hipaa", value)}
+						/>
+						<Segmented
 							name="profile-soc2"
 							label="SOC 2"
 							value={profile.soc2}

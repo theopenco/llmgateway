@@ -34,12 +34,20 @@ export interface ChatMessage {
 	createdAt: string;
 }
 
-export function useChats(organizationId?: string) {
+export function useChats(
+	organizationId?: string,
+	options?: { enabled?: boolean },
+) {
 	const api = useApi();
 
-	return api.useQuery("get", "/chats", {
-		params: { query: organizationId ? { organizationId } : {} },
-	});
+	return api.useQuery(
+		"get",
+		"/chats",
+		{
+			params: { query: organizationId ? { organizationId } : {} },
+		},
+		{ enabled: options?.enabled ?? true },
+	);
 }
 
 export function useDataChat(chatId: string) {

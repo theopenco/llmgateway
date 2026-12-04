@@ -13,6 +13,7 @@ import {
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
+	getReferenceMaxOutput,
 	models,
 	providers,
 	type ProviderDefinition,
@@ -1092,6 +1093,43 @@ describe("airside-listed models", () => {
 
 		expect(res.status).toBe(400);
 		expect((await res.json()).error.message).toContain("(1000)");
+		expect(captured).toHaveLength(0);
+	});
+
+	test("bounds a listing's self-reported max output by the catalogue cap", async () => {
+		// A listing that declares its whole window as output (or no cap) would
+		// let clients request `window - prompt estimate` tokens, which overflows
+		// the window whenever their estimate is low.
+		const modelName = "claude-haiku-4-5";
+		const reference = getReferenceMaxOutput(modelName)!;
+		expect(reference).toBeLessThan(128000);
+		const token = "airside-max-output-token";
+		await setup(token, { modelName, maxOutput: 128000 });
+		await clearCache();
+
+		const mappedRes = await app.request("/v1/models?mapped=true");
+		const mapped = (await mappedRes.json()) as {
+			data: { id: string; max_output?: number }[];
+		};
+		expect(
+			mapped.data.find((m) => m.id === `mistral/${modelName}`)?.max_output,
+		).toBe(reference);
+
+		const res = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({
+				model: `mistral/${modelName}`,
+				max_tokens: reference + 1,
+				messages: [{ role: "user", content: "Say hi" }],
+			}),
+		});
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.message).toContain(`(${reference})`);
 		expect(captured).toHaveLength(0);
 	});
 

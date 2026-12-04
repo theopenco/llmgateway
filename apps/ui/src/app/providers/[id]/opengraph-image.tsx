@@ -75,6 +75,7 @@ export default async function ProviderOgImage({ params }: ImageProps) {
 		provider.cancellation ? "Cancellation" : null,
 		dataPolicy?.soc2 ? `SOC 2 Type ${dataPolicy.soc2}` : null,
 		dataPolicy?.iso27001 ? "ISO 27001" : null,
+		dataPolicy?.hipaa ? "HIPAA" : null,
 		dataPolicy?.gdpr ? "GDPR" : null,
 	].filter((chip): chip is string => chip !== null);
 	const trainingStat =
