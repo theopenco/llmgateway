@@ -1643,8 +1643,9 @@ export function AllModels({
 				// Filter out deprecated provider mappings, plus deactivated ones
 				// unless the visitor opted into seeing them; with a status chip
 				// active only mappings of exactly that status remain
-				// The region filter keeps only deployments in that location, so a
-				// model stays listed only through a mapping that runs there.
+				// The region filter and the EU category keep only deployments in
+				// that location, so a model stays listed, and a provider counted,
+				// only through a mapping that runs there.
 				const visibleMappings = model.mappings.filter(
 					(mapping) =>
 						isVisibleMapping(
@@ -1657,7 +1658,8 @@ export function AllModels({
 							now,
 						) &&
 						(filters.region === "all" ||
-							mappingInferenceLocation(mapping) === filters.region),
+							mappingInferenceLocation(mapping) === filters.region) &&
+						(categoryFilter !== "eu" || isEuMapping(mapping)),
 				);
 
 				return {
