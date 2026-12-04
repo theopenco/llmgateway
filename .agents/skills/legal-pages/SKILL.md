@@ -27,3 +27,8 @@ the edit complete.
 - DevPass plan limits and refund windows come from `@llmgateway/shared`
   constants (`DEV_PLAN_*`, `SELF_REFUND_*` in `packages/shared/src/dev-plans.ts`
   and `refunds.ts`): change the constants, not the prose.
+- Some terms are literals that no constant updates: the grandfather clause
+  ("20%", "14-day", "October 15, 2026") and "two Reset Passes" in
+  `apps/code/src/app/legal/terms/page.tsx`, and the 20 and cutoff date in
+  `getSelfRefundUsagePercent` (`packages/shared/src/refunds.ts`). Change them
+  together in the same PR.

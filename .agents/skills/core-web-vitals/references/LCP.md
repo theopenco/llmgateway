@@ -32,7 +32,7 @@ Target: < 800ms
 - Inefficient backend code
 - Cold starts (serverless)
 
-**Solutions:** cache rendered pages (`export const revalidate = 60` on an App Router route, or `Cache-Control: s-maxage=60, stale-while-revalidate=300`), remove redirects, and speed up the slow query or upstream call the trace points at.
+**Solutions:** cache public, non-personalized pages (`export const revalidate = 60` on an App Router route, or `Cache-Control: s-maxage=60, stale-while-revalidate=300`) and keep cookie-authenticated or personalized pages `private`; remove redirects, and speed up the slow query or upstream call the trace points at.
 
 ### 2. Resource load time
 

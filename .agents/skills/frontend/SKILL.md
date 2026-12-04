@@ -36,7 +36,7 @@ description: Build and change LLM Gateway Next.js frontends — apps/ui, apps/pl
 
 ## UI verification
 
-- Before calling any UI change done, load each changed route with browser automation in light and dark mode, at desktop and mobile (about 390px) widths, and look at every screenshot. In `apps/ui` the theme follows the system by default (`next-themes`, storage key `theme`): emulate `prefers-color-scheme` or set that key, then reload.
+- Before calling any UI change done, load each changed route with browser automation in light and dark mode, at desktop and mobile (about 390px) widths, and look at every screenshot. In `apps/ui` the theme follows the system by default (`next-themes`, storage key `theme`): set that key to `light` or `dark` for each theme, then reload, since a stored value overrides `prefers-color-scheme` emulation.
 - Click every CTA and link you added or touched. Not done until both themes and the mobile layout were viewed.
 - For accessibility or performance work, use the `accessibility` and `core-web-vitals` skills.
 

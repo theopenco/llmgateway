@@ -271,11 +271,11 @@ In Tailwind, use `sr-only` for visually hidden text instead of a custom class. V
 
 ## Color contrast
 
-| Text size                                    | AA minimum | AAA enhanced |
-| -------------------------------------------- | ---------- | ------------ |
-| Normal text (under 18px, or under 14px bold) | 4.5:1      | 7:1          |
-| Large text (18px+, or 14px+ bold)            | 3:1        | 4.5:1        |
-| UI components, graphics, focus indicators    | 3:1        | 3:1          |
+| Text size                                       | AA minimum | AAA enhanced |
+| ----------------------------------------------- | ---------- | ------------ |
+| Normal text (under 24px, or under 18.66px bold) | 4.5:1      | 7:1          |
+| Large text (24px+, or 18.66px+ bold)            | 3:1        | 4.5:1        |
+| UI components, graphics, focus indicators       | 3:1        | 3:1          |
 
 Don't rely on color alone: pair an error color with an icon and text, plus `aria-invalid` and `aria-describedby` on the field.
 
@@ -301,7 +301,7 @@ Never remove outlines without a `:focus-visible` replacement. A brand-colored ri
 
 ## Target size
 
-Targets must be at least 24 x 24 CSS px (2.5.8, AA). Exceptions: inline text links, browser-sized controls, and targets whose 24px circle does not overlap another target. Aim for 44 x 44 on touch.
+Targets must be at least 24 x 24 CSS px (2.5.8, AA). Exceptions: inline text links, browser-sized controls, and undersized targets whose 24px circle intersects neither another target nor another undersized target's circle. Aim for 44 x 44 on touch.
 
 ```css
 button,
@@ -355,7 +355,7 @@ Let users extend or turn off time limits (2.2.1), for example a session-expiry d
 ## Forms and authentication (WCAG 2.2)
 
 - Redundant entry (3.3.7): don't ask again for data given earlier in the same flow; auto-fill or offer a "same as billing" option. Exceptions: security re-confirmation and expired content.
-- Accessible authentication (3.3.8): no cognitive test unless paste or autofill works, an alternative exists (passkey, SSO, email link), or it uses object recognition (AA only).
+- Accessible authentication (3.3.8): no cognitive test unless a mechanism does it for the user (password paste and autofill count; a puzzle that only allows paste does not), an alternative exists (passkey, SSO, email link), or it uses object recognition (AA only).
 - Consistent help (3.2.6): repeated help links or widgets keep the same relative order on every page.
 
 ```html

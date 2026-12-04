@@ -95,7 +95,7 @@ Taken from the `blog` and `changelog` skills' house style:
 ## Proof points
 
 - Use only counts from `MARKETING_STATS` and claims already public on the site or docs (SOC 2 Type II, AGPLv3, uptime SLA on Enterprise Cloud).
-- No customer testimonials, logos or case studies in new copy unless the user supplies an approved public one.
+- Never name enterprise customers or use customer testimonials, quotes, logos or case studies.
 
 ## Banned content
 

@@ -245,9 +245,9 @@ tests against the isolated database required by `AGENTS.md`.
 - Scope e2e with `TEST_MODELS` (required by `AGENTS.md`), and don't invoke the
   `*.e2e.ts` files one by one. It overrides `test: "skip"`, takes regions as
   `provider/model:region`, and fails loudly when an entry matches no mapping.
-- For mapping-only changes, the scoped local run is the only relevant e2e
-  result: once every selected mapping passes, e2e has passed, and failures
-  outside them do not block acceptance or auto-merge.
+- For mapping-only changes, the scoped local run is the e2e result for review:
+  every selected mapping must pass. Required CI checks still gate the merge;
+  never auto-merge while one is red.
 - `FULL_MODE=true` expands the per-effort cases and includes free models.
 - `pnpm test:e2e` loads `.env`; use credentials already in `.env`/`.envrc`,
   never touch password managers or other credential stores.

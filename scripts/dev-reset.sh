@@ -107,24 +107,50 @@ owning_tree() {
 	printf '%s\n' "$best"
 }
 
+if ! command -v lsof >/dev/null 2>&1; then
+	echo "lsof not found: cannot find this worktree's servers. Install lsof and rerun." >&2
+	exit 1
+fi
+
+stopped=" "
 for port in "${ports[@]}"; do
 	for pid in $(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true); do
 		cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true)"
 		if [ -n "$cwd" ] && [ "$(owning_tree "$cwd")" = "$tree_real" ]; then
 			echo "stopping pid $pid on :$port ($cwd)"
 			run kill "$pid" || echo "could not stop pid $pid"
+			stopped+="$pid "
 		else
 			echo "skipping pid $pid on :$port: cwd ${cwd:-unknown} is outside this worktree"
 		fi
 	done
 done
 
+worker_dir="$tree_real/apps/worker"
+pid=""
+while IFS= read -r line; do
+	case "$line" in
+	p*) pid="${line#p}" ;;
+	n*)
+		if [ "${line#n}" = "$worker_dir" ] && [[ "$stopped" != *" $pid "* ]]; then
+			echo "stopping worker pid $pid ($worker_dir)"
+			run kill "$pid" || echo "could not stop pid $pid"
+			stopped+="$pid "
+		fi
+		;;
+	esac
+done < <(lsof -a -c node -d cwd -Fpn 2>/dev/null || true)
+
+if ! owners="$(docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.Label "com.docker.compose.project.working_dir"}}')"; then
+	echo "docker ps failed: cannot tell which worktree owns $project; leaving it running" >&2
+	exit 1
+fi
 while IFS= read -r dir; do
 	if [ -n "$dir" ] && [ "$(real_path "$dir")" != "$tree_real" ]; then
 		echo "compose project $project was started from $dir, not this worktree; leaving it running" >&2
 		exit 1
 	fi
-done < <(docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null | sort -u || true)
+done < <(printf '%s\n' "$owners" | sort -u)
 
 down=(docker compose -p "$project" down)
 if [ "$volumes" -eq 1 ]; then

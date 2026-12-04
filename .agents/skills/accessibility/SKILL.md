@@ -37,7 +37,7 @@ Automated tools catch only a subset: a score of 100 is not WCAG conformance.
   - 2.5.8: targets are at least 24 x 24 CSS px.
   - 3.2.6: repeated help keeps the same relative order across pages.
   - 3.3.7: don't ask again for data already entered in the same flow.
-  - 3.3.8: login allows paste and autofill, or offers a passwordless option.
+  - 3.3.8: password fields allow paste and autofill; any other cognitive test (puzzle) needs a mechanism that solves it or a passwordless option.
 - Respect `prefers-reduced-motion` (Tailwind `motion-safe:` and `motion-reduce:`).
 
 ## Manual checklist

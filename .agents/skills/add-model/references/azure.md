@@ -6,9 +6,11 @@ resource (ai.azure.com → Build → Models → Deploy). The gateway sends
 mapping's `externalId`. Use Global Standard, which has the highest limits.
 
 Deployments are often created far below their allowed limit (10K TPM is
-common). For every deployment: Edit, drag the Tokens per Minute slider (Requests
-per Minute for image models) to the maximum shown after the `/`, Save. That
-maximum is the subscription's shared quota for the model (Operate → Quota). Once
+common). For every deployment: Edit, raise the Tokens per Minute slider (Requests
+per Minute for image models), Save. The maximum shown after the `/` is the
+subscription's quota for the model in that region (Operate → Quota), shared by
+all its deployments: give a sole deployment the maximum, split it by need across
+several, and lower another deployment's allocation to free quota. Once
 a model shows 100% allocated there, more capacity needs a Request quota
 submission to Microsoft or a resource in another subscription, which has its own
 quota.
