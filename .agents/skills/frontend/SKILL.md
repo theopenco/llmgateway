@@ -34,4 +34,10 @@ description: Build and change LLM Gateway Next.js frontends — apps/ui, apps/pl
 - Format chart tooltip values with `ChartTooltipContent`'s `valueFormatter`; `formatter` replaces the whole row and drops series labels.
 - Chart tooltips list rows by value, largest first. `ChartTooltipContent` already does this; a custom tooltip must order its rows with `sortTooltipPayload` or `sortByValueDesc` from `@llmgateway/shared/chart-tooltip`.
 
+## UI verification
+
+- Before calling any UI change done, load each changed route with browser automation in light and dark mode, at desktop and mobile (about 390px) widths, and look at every screenshot. In `apps/ui` the theme follows the system by default (`next-themes`, storage key `theme`): emulate `prefers-color-scheme` or set that key, then reload.
+- Click every CTA and link you added or touched. Not done until both themes and the mobile layout were viewed.
+- For accessibility or performance work, use the `accessibility` and `core-web-vitals` skills.
+
 Before a PR, follow the screenshot rules in the `pull-request` skill.

@@ -5,8 +5,10 @@ description: Run and report repository model or provider-mapping benchmarks. Use
 
 # Model benchmarks
 
-Run paid benchmarks only when the user explicitly asks. Use the wrapper so raw
-results survive and failed evaluations still retain their timing data:
+Run paid benchmarks only when the user explicitly asks. Before a multi-mapping
+run, state the mapping count and worst-case duration (budget x mappings, an
+upper bound). Use the wrapper so raw results survive and failed evaluations
+still retain their timing data:
 
 ```bash
 node .agents/skills/model-benchmarks/scripts/run-benchmark.mjs <model-id> [benchmark options]
