@@ -81,20 +81,50 @@ ports=(
 )
 
 tree_real="$(pwd -P)"
-for port in "${ports[@]}"; do
-	for pid in $(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true); do
-		cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
-		case "$cwd" in
-		"$tree_real" | "$tree_real"/*)
-			echo "stopping pid $pid on :$port ($cwd)"
-			run kill "$pid"
-			;;
-		*)
-			echo "skipping pid $pid on :$port: cwd ${cwd:-unknown} is outside this worktree"
+
+real_path() {
+	(cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
+worktree_paths=()
+while IFS= read -r line; do
+	case "$line" in
+	"worktree "*) worktree_paths+=("$(real_path "${line#worktree }")") ;;
+	esac
+done < <(git worktree list --porcelain)
+
+owning_tree() {
+	local best="" p
+	for p in "${worktree_paths[@]}"; do
+		case "$1" in
+		"$p" | "$p"/*)
+			if [ "${#p}" -gt "${#best}" ]; then
+				best="$p"
+			fi
 			;;
 		esac
 	done
+	printf '%s\n' "$best"
+}
+
+for port in "${ports[@]}"; do
+	for pid in $(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true); do
+		cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true)"
+		if [ -n "$cwd" ] && [ "$(owning_tree "$cwd")" = "$tree_real" ]; then
+			echo "stopping pid $pid on :$port ($cwd)"
+			run kill "$pid" || echo "could not stop pid $pid"
+		else
+			echo "skipping pid $pid on :$port: cwd ${cwd:-unknown} is outside this worktree"
+		fi
+	done
 done
+
+while IFS= read -r dir; do
+	if [ -n "$dir" ] && [ "$(real_path "$dir")" != "$tree_real" ]; then
+		echo "compose project $project was started from $dir, not this worktree; leaving it running" >&2
+		exit 1
+	fi
+done < <(docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null | sort -u || true)
 
 down=(docker compose -p "$project" down)
 if [ "$volumes" -eq 1 ]; then
@@ -107,17 +137,27 @@ if [ "$worktrees" -eq 1 ]; then
 	if ! command -v gh >/dev/null 2>&1; then
 		echo "gh not found: cannot tell which worktree PRs are merged; skipping --worktrees" >&2
 	else
+		process_cwds="$(lsof -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)"
 		path=""
 		branch=""
 		while IFS= read -r line; do
 			case "$line" in
-			"worktree "*) path="${line#worktree }" ;;
+			"worktree "*) path="$(real_path "${line#worktree }")" ;;
 			"branch refs/heads/"*) branch="${line#branch refs/heads/}" ;;
 			"")
 				if [ -n "$path" ] && [ -n "$branch" ] && [ "$path" != "$root" ] && [ "$path" != "$tree_real" ]; then
 					merged="$(gh pr list --head "$branch" --state merged --json number --jq 'length' 2>/dev/null || echo 0)"
+					busy=0
+					while IFS= read -r pcwd; do
+						if [ -n "$pcwd" ] && [ "$(owning_tree "$pcwd")" = "$path" ]; then
+							busy=1
+							break
+						fi
+					done <<<"$process_cwds"
 					if [ "$merged" = "0" ]; then
 						echo "keeping $path ($branch): no merged PR"
+					elif [ "$busy" -eq 1 ]; then
+						echo "keeping $path ($branch): processes are running in it"
 					elif [ -n "$(git -C "$path" status --porcelain)" ]; then
 						echo "keeping $path ($branch): uncommitted changes"
 					else

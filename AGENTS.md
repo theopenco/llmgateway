@@ -14,7 +14,7 @@ Run all `pnpm` commands from the repository root, not from app directories.
 
 - `pnpm install` - Install all dependencies with the pinned pnpm (10.28.1, `.tool-versions` and `packageManager`); a newer pnpm can reject the `xlsx` sheetjs tarball. Run it first in a fresh worktree.
 - `pnpm setup` - Full setup. DESTROYS the compose project's volumes (`docker compose down -v`: all local Postgres and Redis data); run it only after confirming your own project name (`local-stack` skill).
-- `docker compose up -d` - Start PostgreSQL and Redis services
+- `docker compose -p "llmgateway${STACK_SUFFIX}" up -d` - Start PostgreSQL and Redis services; always pass `-p` (or export `COMPOSE_PROJECT_NAME`), see `local-stack`
 - `pnpm wait-for-services` - Block until Postgres (including the `test` database) and both Redis instances accept connections. Run it before `pnpm push`/`pnpm seed` after starting the stack.
 - `pnpm dev` - Start all development servers (UI :3002, Playground :3003, Code :3004, Docs :3005, Admin :3006, Airside :3007, Gateway :4001, API :4002; Postgres :5432, Redis :6379, storage Redis :6479). Worktrees use offset ports — see the `local-stack` skill.
 - `pnpm build` - Build everything; run it when shared packages changed. To build what you touched, ALWAYS use a Turbo filter (`turbo run build --filter=<app>`). NEVER use `pnpm --filter <app> build`: it skips rebuilding workspace dependencies and compiles against stale `dist/` artifacts.
@@ -112,7 +112,7 @@ Never ask for or echo API keys or OAuth secrets. Keys for local e2e, demos or be
 - Sync a feature branch with main via a merge commit; rebase only when required or clearly better, and say why.
 - Resolve `pnpm-lock.yaml` conflicts by running `pnpm install`.
 - Merge or enable auto-merge only when asked. Never force-merge a PR (`gh pr merge --admin`, bypassing required checks or reviews); merge only when every required check is green, or let auto-merge land it.
-- Load the `pull-request` skill before any task that ends in a PR (create, open, raise) and before every `gh pr create` or `gh pr edit`; do not write a PR from memory. Run `verify` and attach screenshots for user-facing UI changes as that skill describes. The body follows `.github/pull_request_template.md`: Summary, Verification and a filled-in Rollback, with Database migration deleted when there is none.
+- Load the `pull-request` skill before any task that ends in a PR (create, open, raise) and before every `gh pr create` or `gh pr edit`; do not write a PR from memory. Run `verify` and attach screenshots for dashboard UI changes as that skill describes. The body follows `.github/pull_request_template.md`: Summary, Verification and a filled-in Rollback, with Database migration deleted when there is none.
 - After opening or pushing to a PR, wait for CodeRabbit, then fix every failed pre-merge check before handing off.
 - Open review feedback (CodeRabbit or human) blocks the merge. Address every item: implement the fix and push, or dismiss it with a one-line reason, then resolve the thread. Docstring Coverage is CodeRabbit's default, not a repo rule; ignore it.
 - To review, sync or resolve conflicts on an existing PR, follow the `pull-request` skill's Review loop and push to the same branch, never a new PR.

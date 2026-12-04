@@ -147,8 +147,10 @@ scripts/dev-reset.sh --dry-run    # then without --dry-run
 ```
 
 It stops only this worktree's dev servers and runs `docker compose -p
-"llmgateway${STACK_SUFFIX}" down`. `--volumes` adds `-v`, `--worktrees` removes
-clean worktrees with a merged PR, `--main` checks out and pulls main (`--help`).
+"llmgateway${STACK_SUFFIX}" down`, refusing when that project's containers were
+started from another worktree. `--volumes` adds `-v`, `--worktrees` removes
+clean, idle worktrees with a merged PR, `--main` checks out and pulls main
+(`--help`).
 
 Leave the default shared stack (no `STACK_SUFFIX`, project `llmgateway`) and
 any stack you did not start running: it is the user's development database,
