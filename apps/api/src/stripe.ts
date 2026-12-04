@@ -4103,7 +4103,7 @@ export async function handleChargeRefunded(
 				stripeRefundId: latestRefund.id,
 				relatedTransactionId: originalTransaction.id,
 				refundReason: latestRefund.reason ?? null,
-				description: `${isEnterpriseFee ? "Enterprise license fee refund" : "Credit refund"}: $${refundAmountInDollars.toFixed(2)} (${(refundRatio * 100).toFixed(1)}% of original purchase)`,
+				description: `${isEnterpriseFee ? "Enterprise license fee refund" : "Credit refund"}: ${originalTransaction.currency === "USD" ? `$${refundAmountInDollars.toFixed(2)}` : `${refundAmountInDollars} ${originalTransaction.currency}`} (${(refundRatio * 100).toFixed(1)}% of original purchase)`,
 			})
 			.returning();
 
