@@ -3805,6 +3805,9 @@ function refundProductLabel(type: string): string {
 	if (type === "credit_topup") {
 		return "Credits";
 	}
+	if (type === "enterprise_license_fee") {
+		return "Enterprise";
+	}
 	if (type.startsWith("dev_plan")) {
 		return "DevPass";
 	}
@@ -3971,11 +3974,13 @@ export async function handleChargeRefunded(
 
 	if (!originalTransaction) {
 		// Enterprise license fees charged by Stripe invoice granted no credits,
-		// so a refund has nothing to claw back. Their revenue row is left for
-		// an admin to adjust (Edit enterprise deal).
-		const enterpriseFee = await db.query.transaction.findFirst({
+		// so the refund below only records the credit_refund row and emails the
+		// credit note, as for a top-up. Their revenue row is left for an admin
+		// to adjust (Edit enterprise deal).
+		originalTransaction = await db.query.transaction.findFirst({
 			where: {
 				type: { eq: "enterprise_license_fee" },
+				status: { eq: "completed" },
 				// A fee settled by several payments stores only the first
 				// PaymentIntent, so also match on the invoice.
 				OR: [
@@ -3983,22 +3988,22 @@ export async function handleChargeRefunded(
 					...(invoiceId ? [{ stripeInvoiceId: { eq: invoiceId } }] : []),
 				],
 			},
-			columns: { id: true, organizationId: true, amount: true },
 		});
-		if (enterpriseFee) {
+		if (originalTransaction) {
 			logger.warn(
 				"Refund on a Stripe-paid enterprise license fee; no credits changed, adjust the enterprise deal in admin if needed",
 				{
-					transactionId: enterpriseFee.id,
-					organizationId: enterpriseFee.organizationId,
-					amount: enterpriseFee.amount,
+					transactionId: originalTransaction.id,
+					organizationId: originalTransaction.organizationId,
+					amount: originalTransaction.amount,
 					amountRefunded: charge.amount_refunded / 100,
 					paymentIntentId: payment_intent as string,
 				},
 			);
-			return;
 		}
+	}
 
+	if (!originalTransaction) {
 		logger.error(
 			`Original transaction not found for payment intent: ${payment_intent}${
 				invoiceId ? ` (invoice: ${invoiceId})` : ""
@@ -4037,8 +4042,12 @@ export async function handleChargeRefunded(
 
 	// Use the latest refund's amount, not charge.amount_refunded, which is the
 	// cumulative total refunded on the charge and over-counts on every refund
-	// after the first.
-	const refundAmountInDollars = latestRefund.amount / 100;
+	// after the first. Enterprise fees may be in a zero- or three-decimal
+	// currency, so convert with the currency's minor units.
+	const refundAmountInDollars = stripeMinorUnitsToDecimal(
+		latestRefund.amount,
+		originalTransaction.currency,
+	).toNumber();
 	const originalAmount = Number.parseFloat(originalTransaction.amount ?? "0");
 	const originalCreditAmount = Number.parseFloat(
 		originalTransaction.creditAmount ?? "0",
@@ -4050,6 +4059,7 @@ export async function handleChargeRefunded(
 	// plan credits, and the subscription cancel/end webhooks handle the plan
 	// state changes separately.
 	const isCreditTopup = originalTransaction.type === "credit_topup";
+	const isEnterpriseFee = originalTransaction.type === "enterprise_license_fee";
 
 	// Calculate proportional credit refund
 	const refundRatio =
@@ -4093,7 +4103,7 @@ export async function handleChargeRefunded(
 				stripeRefundId: latestRefund.id,
 				relatedTransactionId: originalTransaction.id,
 				refundReason: latestRefund.reason ?? null,
-				description: `Credit refund: $${refundAmountInDollars.toFixed(2)} (${(refundRatio * 100).toFixed(1)}% of original purchase)`,
+				description: `${isEnterpriseFee ? "Enterprise license fee refund" : "Credit refund"}: ${originalTransaction.currency === "USD" ? `$${refundAmountInDollars.toFixed(2)}` : `${refundAmountInDollars} ${originalTransaction.currency}`} (${(refundRatio * 100).toFixed(1)}% of original purchase)`,
 			})
 			.returning();
 
@@ -4110,12 +4120,15 @@ export async function handleChargeRefunded(
 		}
 
 		// The referrer earned 1% on usage this payment funded; a refund means
-		// that usage was never paid for, so take the matching earnings back.
-		await clawBackReferralEarnings(
-			originalTransaction.organizationId,
-			refundAmountInDollars,
-			tx,
-		);
+		// that usage was never paid for, so take the matching earnings back. An
+		// enterprise license fee funds no usage, so there is nothing to take.
+		if (!isEnterpriseFee) {
+			await clawBackReferralEarnings(
+				originalTransaction.organizationId,
+				refundAmountInDollars,
+				tx,
+			);
+		}
 
 		return inserted;
 	});
