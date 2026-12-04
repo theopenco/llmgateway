@@ -12,6 +12,8 @@ import {
 	validateAllowedModels,
 } from "@/lib/provider-key-allowed-models.js";
 import {
+	modelRateLimitModelIds,
+	normalizeModelRateLimits,
 	pickProviderKeyRateLimits,
 	providerKeyRateLimitChanges,
 	providerKeyRateLimitsInputShape,
@@ -66,7 +68,10 @@ import {
 	CLOUDFLARE_ACCOUNT_ID_REGEX,
 } from "@llmgateway/shared";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import {
+	hasOrganizationEnterpriseFeature,
+	type EnterpriseFeatureOrganization,
+} from "@llmgateway/shared/enterprise-license";
 import { maskToken } from "@llmgateway/shared/mask-token";
 import {
 	assertSafeProviderUrl,
@@ -74,7 +79,11 @@ import {
 } from "@llmgateway/shared/url-safety-node";
 
 import type { ServerTypes } from "@/vars.js";
-import type { ProviderKeyComplianceAttestation } from "@llmgateway/db";
+import type {
+	ProviderKeyComplianceAttestation,
+	ProviderKeyModelRateLimits,
+	ProviderKeyOptions,
+} from "@llmgateway/db";
 import type { ProviderId } from "@llmgateway/models";
 
 export const keysProvider = new OpenAPIHono<ServerTypes>();
@@ -98,6 +107,18 @@ export const complianceAttestationSchema = z.object({
 		.nullable()
 		.optional(),
 });
+
+// In-region Mantle deployments a BYOK key can be pinned to.
+const awsMantleRegionSchema = z.enum([
+	"us-east-1",
+	"us-east-2",
+	"us-west-2",
+	"eu-north-1",
+	"eu-central-1",
+	"eu-west-1",
+	"eu-west-2",
+	"ap-northeast-1",
+]);
 
 // Create a schema for provider key responses
 // Using z.object directly instead of createSelectSchema due to compatibility issues
@@ -136,16 +157,19 @@ export const providerKeySchema = z.object({
 			azure_deployment_type: z.enum(["openai", "ai-foundry"]).optional(),
 			azure_validation_model: z.string().optional(),
 			azure_deployment_name: z.string().optional(),
-			azure_ai_foundry_resource: z.string().optional(),
-			azure_ai_foundry_api_version: z.string().optional(),
 			azure_anthropic_resource: z.string().optional(),
 			alibaba_region: z
-				.enum(["singapore", "eu-frankfurt", "us-virginia", "cn-beijing"])
+				.enum([
+					"singapore",
+					"eu-frankfurt",
+					"us-virginia",
+					"cn-beijing",
+					"cn-hongkong",
+					"ap-tokyo",
+				])
 				.optional(),
 			alibaba_workspace_id: z.string().optional(),
-			aws_mantle_region: z
-				.enum(["us-east-1", "us-east-2", "us-west-2"])
-				.optional(),
+			aws_mantle_region: awsMantleRegionSchema.optional(),
 			vertex_openai_project_id: z.string().optional(),
 			cloudflare_account_id: z.string().optional(),
 		})
@@ -233,6 +257,28 @@ export function toPublicProviderKey(row: ProviderKeyRow) {
 }
 
 /**
+ * Per-model caps need canonical model ids the provider serves, so custom
+ * provider keys (whose models are org-defined) cannot carry them.
+ */
+async function validateModelRateLimits(
+	provider: string,
+	limits: ProviderKeyModelRateLimits | null,
+	options: ProviderKeyOptions | undefined,
+	stored?: ProviderKeyModelRateLimits | null,
+): Promise<void> {
+	const modelIds = modelRateLimitModelIds(limits, stored);
+	if (!modelIds) {
+		return;
+	}
+	if (provider === "custom") {
+		throw new HTTPException(400, {
+			message: "modelRateLimits cannot be set on custom provider keys.",
+		});
+	}
+	await validateAllowedModels(provider, modelIds, options);
+}
+
+/**
  * A custom provider serves models that exist only in the organization's own
  * catalogue, so there is nothing for a canonical-model-id restriction to match
  * against. Restricting which of a custom provider's models are served is what
@@ -254,18 +300,18 @@ function assertAllowedModelsSupported(provider: string) {
  * still be toggled or deleted.
  */
 function assertEnterpriseFeature(
-	organization: { id: string; plan: string } | null | undefined,
+	organization: EnterpriseFeatureOrganization | null | undefined,
 	feature: string,
 ) {
-	if (!hasOrganizationEnterpriseAccess(organization?.id, organization?.plan)) {
+	if (!hasOrganizationEnterpriseFeature(organization, "custom_providers")) {
 		throw new HTTPException(403, {
-			message: `${feature} require an enterprise plan`,
+			message: `${feature} are not included in your enterprise plan`,
 		});
 	}
 }
 
 function assertCustomProviderEnterprise(
-	organization: { id: string; plan: string } | null | undefined,
+	organization: EnterpriseFeatureOrganization | null | undefined,
 ) {
 	assertEnterpriseFeature(organization, "Custom providers");
 }
@@ -468,19 +514,22 @@ const createProviderKeySchema = z.object({
 			azure_deployment_type: z.enum(["openai", "ai-foundry"]).optional(),
 			azure_validation_model: azurePathSegmentSchema.optional(),
 			azure_deployment_name: azurePathSegmentSchema.optional(),
-			azure_ai_foundry_resource: azureResourceSchema.optional(),
-			azure_ai_foundry_api_version: azurePathSegmentSchema.optional(),
 			azure_anthropic_resource: azureResourceSchema.optional(),
 			alibaba_region: z
-				.enum(["singapore", "eu-frankfurt", "us-virginia", "cn-beijing"])
+				.enum([
+					"singapore",
+					"eu-frankfurt",
+					"us-virginia",
+					"cn-beijing",
+					"cn-hongkong",
+					"ap-tokyo",
+				])
 				.optional(),
 			alibaba_workspace_id: z
 				.string()
 				.regex(PROVIDER_HOSTNAME_LABEL_REGEX, WORKSPACE_ID_MESSAGE)
 				.optional(),
-			aws_mantle_region: z
-				.enum(["us-east-1", "us-east-2", "us-west-2"])
-				.optional(),
+			aws_mantle_region: awsMantleRegionSchema.optional(),
 			google_vertex_project_id: gcpProjectIdSchema.optional(),
 			vertex_openai_project_id: gcpProjectIdSchema.optional(),
 			cloudflare_account_id: z
@@ -606,17 +655,17 @@ keysProvider.openapi(create, async (c) => {
 		with: {
 			organization: {
 				with: {
-					projects: true,
+					projects: {
+						columns: { id: true },
+						where: { status: { ne: "deleted" } },
+						limit: 1,
+					},
 				},
 			},
 		},
 	});
 
-	const activeProjects = userOrgs[0]?.organization?.projects.filter(
-		(project) => project.status !== "deleted",
-	);
-
-	if (!userOrgs.length || !activeProjects?.length) {
+	if (!userOrgs.length || !userOrgs[0]?.organization?.projects.length) {
 		throw new HTTPException(403, {
 			message:
 				"You don't have access to this organization or it has no projects",
@@ -637,6 +686,11 @@ keysProvider.openapi(create, async (c) => {
 		!(await getEffectiveProviders()).some((entry) => entry.id === provider)
 	) {
 		throw new HTTPException(400, { message: "Invalid or inactive provider." });
+	}
+	if (name !== undefined && provider !== "custom") {
+		throw new HTTPException(400, {
+			message: "name can only be set on custom provider keys",
+		});
 	}
 	if (forwardCacheControl !== undefined && provider !== "custom") {
 		throw new HTTPException(400, {
@@ -695,6 +749,11 @@ keysProvider.openapi(create, async (c) => {
 		assertAllowedModelsSupported(provider);
 		await validateAllowedModels(provider, allowedModels, options);
 	}
+	await validateModelRateLimits(
+		provider,
+		normalizeModelRateLimits(rateLimitInput.modelRateLimits),
+		options,
+	);
 
 	// A restricted key is probed with one of its own allowed models instead of
 	// the provider's default validation model: users restrict a key precisely
@@ -850,6 +909,9 @@ keysProvider.openapi(create, async (c) => {
 			provider,
 			hasCustomBaseUrl: !!baseUrl,
 			allowedModels,
+			...(providerKey.modelRateLimits && {
+				modelRateLimits: providerKey.modelRateLimits,
+			}),
 			...(providerKey.forwardCacheControl && { forwardCacheControl: true }),
 		},
 	});
@@ -1246,6 +1308,15 @@ keysProvider.openapi(updateStatus, async (c) => {
 		);
 	}
 
+	if (rateLimitUpdates.modelRateLimits !== undefined) {
+		await validateModelRateLimits(
+			providerKey.provider,
+			rateLimitUpdates.modelRateLimits,
+			providerKey.options ?? undefined,
+			providerKey.modelRateLimits,
+		);
+	}
+
 	if (complianceAttestation !== undefined) {
 		if (providerKey.provider !== "custom") {
 			throw new HTTPException(400, {
@@ -1286,6 +1357,7 @@ keysProvider.openapi(updateStatus, async (c) => {
 		maxTpm?: number | null;
 		maxTpd?: number | null;
 		rateLimitMode?: "strict" | "soft" | "lax";
+		modelRateLimits?: ProviderKeyModelRateLimits | null;
 	} = { ...rateLimitUpdates };
 	if (status !== undefined) {
 		updates.status = status;

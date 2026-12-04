@@ -25,6 +25,7 @@ import {
 	CardHeader,
 	CardTitle,
 } from "@/lib/components/card";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageModeToDaily } from "@/lib/usage-mode";
 
@@ -53,7 +54,7 @@ export function ApiKeyStatsClient({
 		shouldApplyDefaults,
 	} = useZonedRangeDefaults();
 	const usageMode = useUsageMode();
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 
 	useEffect(() => {
 		if (!isEnterprise) {
@@ -228,7 +229,7 @@ export function ApiKeyStatsClient({
 				<CostByModelCard
 					activity={activity}
 					loading={isLoading}
-					description="Top 20 models by cost for this API key"
+					description="Top 20 models for this API key"
 				/>
 			</div>
 		</div>

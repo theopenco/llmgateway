@@ -18,14 +18,14 @@ const SCOPES: { value: Scope; label: string }[] = [
 interface PriceChangeScopeProps {
 	scope: Scope;
 	modelIds: string[];
-	disabled: boolean;
+	disabled?: boolean;
 	onSave: (value: { modelScope: Scope; modelIds: string[] }) => void;
 }
 
 export function PriceChangeScope({
 	scope,
 	modelIds,
-	disabled,
+	disabled = false,
 	onSave,
 }: PriceChangeScopeProps) {
 	const [selected, setSelected] = useState(modelIds);

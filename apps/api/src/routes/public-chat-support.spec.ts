@@ -363,3 +363,75 @@ describe("public chat support rate limiting", () => {
 		expect(blockedPost.status).toBe(429);
 	});
 });
+
+describe("public chat support conversation ownership", () => {
+	async function seedConversation(userId: string, clientId: string) {
+		const [conversation] = await db
+			.insert(tables.chatSupportConversation)
+			.values({ userId, clientId, messageCount: 1 })
+			.returning({ id: tables.chatSupportConversation.id });
+		await db.insert(tables.chatSupportMessage).values({
+			conversationId: conversation!.id,
+			role: "user",
+			content: `history of ${userId}`,
+			sequence: 0,
+		});
+		return conversation!.id;
+	}
+
+	async function getConversation(clientId: string) {
+		const res = await app.request(
+			`/public/chat-support/conversation?clientId=${clientId}`,
+			{ headers: { "X-Forwarded-For": uniqueIp(), Cookie: token } },
+		);
+		expect(res.status).toBe(200);
+		return (await res.json()) as {
+			conversationId: string | null;
+			messages: { content: string }[];
+		};
+	}
+
+	it("resolves a clientId only within the signed-in user's conversations", async () => {
+		await db.insert(tables.user).values({
+			id: "chat-support-other-user",
+			name: "Other User",
+			email: "other-chat-support@example.com",
+			emailVerified: true,
+		});
+		const sharedClientId = uniqueClientId();
+		const otherConversationId = await seedConversation(
+			"chat-support-other-user",
+			sharedClientId,
+		);
+
+		const foreign = await getConversation(sharedClientId);
+		expect(foreign.conversationId).toBeNull();
+		expect(foreign.messages).toHaveLength(0);
+
+		const resolve = await app.request("/public/chat-support/resolve", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Forwarded-For": uniqueIp(),
+				Cookie: token,
+			},
+			body: JSON.stringify({ clientId: sharedClientId, rating: 1 }),
+		});
+		expect(resolve.status).toBe(404);
+		const other = await db.query.chatSupportConversation.findFirst({
+			where: { id: { eq: otherConversationId } },
+		});
+		expect(other?.resolvedAt).toBeNull();
+
+		const ownClientId = uniqueClientId();
+		const ownConversationId = await seedConversation(
+			"test-user-id",
+			ownClientId,
+		);
+		const own = await getConversation(ownClientId);
+		expect(own.conversationId).toBe(ownConversationId);
+		expect(own.messages.map((m) => m.content)).toEqual([
+			"history of test-user-id",
+		]);
+	});
+});

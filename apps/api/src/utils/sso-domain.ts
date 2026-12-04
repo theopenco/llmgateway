@@ -4,12 +4,13 @@ import {
 } from "@/lib/enterprise-seats.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
+import { isPublicSuffix } from "@/lib/sso-domains.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import { generateAutoJoinEmailHtml, sendTransactionalEmail } from "./email.js";
 
@@ -55,10 +56,14 @@ export function extractEmailDomain(email: string): string | null {
 
 /**
  * Whether a normalized domain may be configured for SSO auto-join: well-formed
- * and not a known consumer email provider.
+ * and not a consumer email provider or public suffix.
  */
 export function isConfigurableDomain(domain: string): boolean {
-	return DOMAIN_PATTERN.test(domain) && !CONSUMER_EMAIL_DOMAINS.has(domain);
+	return (
+		DOMAIN_PATTERN.test(domain) &&
+		!CONSUMER_EMAIL_DOMAINS.has(domain) &&
+		!isPublicSuffix(domain)
+	);
 }
 
 interface AutoJoinParams {
@@ -174,10 +179,7 @@ export async function autoJoinByEmailDomain(
 		},
 	});
 
-	if (
-		!organization ||
-		!hasOrganizationEnterpriseAccess(organization.id, organization.plan)
-	) {
+	if (!organization || !hasOrganizationEnterpriseFeature(organization, "sso")) {
 		return null;
 	}
 
@@ -243,10 +245,7 @@ export async function autoJoinSsoProviderOrganization({
 		},
 	});
 
-	if (
-		!organization ||
-		!hasOrganizationEnterpriseAccess(organization.id, organization.plan)
-	) {
+	if (!organization || !hasOrganizationEnterpriseFeature(organization, "sso")) {
 		return null;
 	}
 

@@ -23,6 +23,7 @@ const COMPLETE_PROFILE = {
 	gdpr: true,
 	soc2: 2,
 	iso27001: null,
+	hipaa: null,
 	profileUpdatedAt: new Date(),
 };
 
@@ -61,6 +62,7 @@ describe("Airworthy certification", () => {
 		gdpr: COMPLETE_PROFILE.gdpr,
 		soc2: COMPLETE_PROFILE.soc2,
 		iso27001: COMPLETE_PROFILE.iso27001,
+		hipaa: COMPLETE_PROFILE.hipaa,
 	};
 
 	const certify = (attested: Record<string, unknown> = REVIEWED) =>
@@ -202,6 +204,46 @@ describe("Airworthy certification", () => {
 			state: "drifted",
 			driftedKeys: ["promptLogging"],
 		});
+	});
+
+	test("keeps a certificate issued before HIPAA could be declared until the carrier declares it", async () => {
+		await certify();
+		const { hipaa: _hipaa, ...legacyAttested } = REVIEWED;
+		await db
+			.update(tables.providerCertification)
+			.set({ attested: legacyAttested as typeof REVIEWED & { soc2: 2 } })
+			.where(eq(tables.providerCertification.providerId, CARRIER_ID));
+
+		expect(await publicCertificate()).toMatchObject({
+			attested: { hipaa: null },
+		});
+		expect((await adminCarrier())?.certification?.state).toBe("valid");
+
+		await db
+			.update(tables.providerClaim)
+			.set({ hipaa: true })
+			.where(eq(tables.providerClaim.id, CLAIM_ID));
+
+		expect(await publicCertificate()).toBeNull();
+		expect((await adminCarrier())?.certification).toMatchObject({
+			state: "drifted",
+			driftedKeys: ["hipaa"],
+		});
+	});
+
+	test("accepts a review that predates the HIPAA claim unless the carrier has declared it", async () => {
+		const { hipaa: _hipaa, ...legacyReview } = REVIEWED;
+		await db
+			.update(tables.providerClaim)
+			.set({ hipaa: true })
+			.where(eq(tables.providerClaim.id, CLAIM_ID));
+		expect((await certify(legacyReview)).status).toBe(409);
+
+		await db
+			.update(tables.providerClaim)
+			.set({ hipaa: null })
+			.where(eq(tables.providerClaim.id, CLAIM_ID));
+		expect((await certify(legacyReview)).status).toBe(200);
 	});
 
 	test("hides an expired certificate", async () => {

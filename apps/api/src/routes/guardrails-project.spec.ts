@@ -140,6 +140,30 @@ describe("project guardrails API", () => {
 		expect(projectConfig.inheritOrganization).toBe(false);
 	});
 
+	test("classifier model defaults to Jev and accepts only decision models", async () => {
+		const created = await (
+			await authed("/guardrails/config/test-org-id", {
+				method: "PUT",
+				body: JSON.stringify({ enabled: true }),
+			})
+		).json();
+		expect(created.classifierModel).toBe("jev-1.14.0");
+
+		const rejected = await authed("/guardrails/config/test-org-id", {
+			method: "PUT",
+			body: JSON.stringify({ classifierModel: "gpt-4o-mini" }),
+		});
+		expect(rejected.status).toBe(400);
+
+		const updated = await (
+			await authed("/guardrails/config/test-org-id", {
+				method: "PUT",
+				body: JSON.stringify({ classifierModel: "typesafe/jev-1.13.0" }),
+			})
+		).json();
+		expect(updated.classifierModel).toBe("typesafe/jev-1.13.0");
+	});
+
 	test("rules are scoped to the level they were created on", async () => {
 		const orgRule = await (
 			await authed("/guardrails/rules/test-org-id", {
@@ -208,6 +232,84 @@ describe("project guardrails API", () => {
 			{ method: "DELETE" },
 		);
 		expect(orgRouteOnProjectRule.status).toBe(404);
+	});
+
+	test("regex patterns are validated when a rule is saved", async () => {
+		// Built at runtime so static analysis does not flag the fixture as ReDoS.
+		const nested = ["(a+)", "+$"].join("");
+		const regexRule = (pattern: string) => ({
+			name: "Regex rule",
+			type: "custom_regex",
+			config: { type: "custom_regex", pattern },
+		});
+
+		const invalid = await authed("/guardrails/rules/test-org-id", {
+			method: "POST",
+			body: JSON.stringify(regexRule("(unclosed")),
+		});
+		expect(invalid.status).toBe(400);
+		expect(await invalid.text()).toContain("Invalid regular expression");
+
+		const dangerous = await authed(
+			"/guardrails/projects/test-project-id/rules",
+			{ method: "POST", body: JSON.stringify(regexRule(nested)) },
+		);
+		expect(dangerous.status).toBe(400);
+		expect(await dangerous.text()).toContain("backtrack catastrophically");
+
+		const blockedTerms = await authed("/guardrails/rules/test-org-id", {
+			method: "POST",
+			body: JSON.stringify({
+				name: "Blocked regex terms",
+				type: "blocked_terms",
+				config: {
+					type: "blocked_terms",
+					terms: ["secret-\\d+", nested],
+					matchType: "regex",
+					caseSensitive: false,
+				},
+			}),
+		});
+		expect(blockedTerms.status).toBe(400);
+
+		// Blank terms never match, so they do not fail the regex check.
+		const blankTerms = await authed("/guardrails/rules/test-org-id", {
+			method: "POST",
+			body: JSON.stringify({
+				name: "Blocked regex terms with blanks",
+				type: "blocked_terms",
+				config: {
+					type: "blocked_terms",
+					terms: ["", "   ", "secret-\\d+"],
+					matchType: "regex",
+					caseSensitive: false,
+				},
+			}),
+		});
+		expect(blankTerms.status).toBe(200);
+
+		const card = await authed("/guardrails/rules/test-org-id", {
+			method: "POST",
+			body: JSON.stringify(regexRule("(?:\\d{4}[- ]?){3}\\d{4}")),
+		});
+		expect(card.status).toBe(200);
+		const { id } = await card.json();
+
+		const update = await authed(`/guardrails/rules/test-org-id/${id}`, {
+			method: "PATCH",
+			body: JSON.stringify({
+				config: { type: "custom_regex", pattern: nested },
+			}),
+		});
+		expect(update.status).toBe(400);
+
+		const stored = await db.query.guardrailRule.findFirst({
+			where: { id: { eq: id } },
+		});
+		expect(stored?.config).toEqual({
+			type: "custom_regex",
+			pattern: "(?:\\d{4}[- ]?){3}\\d{4}",
+		});
 	});
 
 	test("project overrides are listed for the organization", async () => {

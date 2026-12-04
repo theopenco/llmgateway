@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 
+import Stripe from "stripe";
 import {
 	afterAll,
 	afterEach,
@@ -53,6 +54,8 @@ const stripeMock = vi.hoisted(() => ({
 		retrieve: vi.fn(),
 		update: vi.fn(),
 		cancel: vi.fn(),
+		list: vi.fn(),
+		create: vi.fn(),
 	},
 	invoices: {
 		retrieve: vi.fn(),
@@ -63,6 +66,7 @@ const stripeMock = vi.hoisted(() => ({
 	},
 	invoicePayments: { list: vi.fn() },
 	paymentIntents: { retrieve: vi.fn() },
+	checkout: { sessions: { retrieve: vi.fn() } },
 }));
 
 vi.mock("stripe", async (importOriginal) => {
@@ -125,6 +129,219 @@ function retrievedSubscription(
 		...overrides,
 	};
 }
+
+describe("dev plan finalize", () => {
+	let token: string;
+	const originalStripeSecretKey = process.env.STRIPE_SECRET_KEY;
+	beforeAll(() => {
+		process.env.STRIPE_SECRET_KEY ||= "sk_test_finalize";
+	});
+	afterAll(() => {
+		if (originalStripeSecretKey === undefined) {
+			delete process.env.STRIPE_SECRET_KEY;
+		} else {
+			process.env.STRIPE_SECRET_KEY = originalStripeSecretKey;
+		}
+	});
+
+	beforeEach(async () => {
+		vi.resetAllMocks();
+		token = await createTestUser();
+		await db.insert(tables.organization).values({
+			id: ORG_ID,
+			name: "Personal Org",
+			billingEmail: "admin@example.com",
+			kind: "devpass",
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "test-user-id",
+			organizationId: ORG_ID,
+			role: "owner",
+		});
+	});
+
+	afterEach(async () => {
+		await deleteAll();
+	});
+
+	function finalize(sessionId: string) {
+		return app.request("/dev-plans/finalize", {
+			method: "POST",
+			headers: { Cookie: token, "Content-Type": "application/json" },
+			body: JSON.stringify({ sessionId }),
+		});
+	}
+
+	it("rejects an unknown session with 400", async () => {
+		stripeMock.checkout.sessions.retrieve.mockRejectedValue(
+			new Stripe.errors.StripeInvalidRequestError({
+				type: "invalid_request_error",
+				code: "resource_missing",
+				message: "No such checkout.session: cs_test_missing",
+			}),
+		);
+
+		const response = await finalize("cs_test_missing");
+
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			message: "Invalid checkout session: not_found",
+		});
+	});
+
+	it("rejects a session that belongs to another org", async () => {
+		stripeMock.checkout.sessions.retrieve.mockResolvedValue({
+			id: "cs_test_other",
+			mode: "setup",
+			metadata: {
+				subscriptionType: "dev_plan",
+				organizationId: "another-org",
+				devPlan: "lite",
+				priceId: "price_lite",
+			},
+		});
+
+		const response = await finalize("cs_test_other");
+
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			message: "Invalid checkout session: org_mismatch",
+		});
+		expect(stripeMock.customers.update).not.toHaveBeenCalled();
+	});
+
+	const SETUP_SESSION_ID = "cs_test_setup";
+
+	// The org's own completed setup session, whose subscription already exists
+	// on the customer in the given status with a paid first invoice.
+	async function mockSetupSessionWithSubscription(
+		status: string | null,
+		paymentIntent: Record<string, unknown> = { status: "succeeded" },
+	) {
+		await db
+			.update(tables.organization)
+			.set({ stripeCustomerId: "cus_dev_plan" })
+			.where(eq(tables.organization.id, ORG_ID));
+		stripeMock.checkout.sessions.retrieve.mockResolvedValue({
+			id: SETUP_SESSION_ID,
+			mode: "setup",
+			setup_intent: {
+				payment_method: {
+					id: "pm_setup",
+					type: "card",
+					card: { fingerprint: "fp_setup" },
+				},
+			},
+			metadata: {
+				subscriptionType: "dev_plan",
+				organizationId: ORG_ID,
+				devPlan: "lite",
+				priceId: "price_lite",
+			},
+		});
+		const subscription = retrievedSubscription({
+			status: status ?? "active",
+			metadata: {
+				organizationId: ORG_ID,
+				subscriptionType: "dev_plan",
+				devPlan: "lite",
+				devPlanCycle: "monthly",
+				setupSessionId: SETUP_SESSION_ID,
+			},
+			latest_invoice: {
+				id: "in_setup",
+				status: "paid",
+				amount_paid: 2900,
+				currency: "usd",
+				payment_intent: {
+					id: "pi_setup",
+					object: "payment_intent",
+					...paymentIntent,
+				},
+			},
+		});
+		// A null status means the session has no subscription yet.
+		stripeMock.subscriptions.list.mockResolvedValue({
+			data: status ? [subscription] : [],
+		});
+		stripeMock.subscriptions.retrieve.mockResolvedValue(subscription);
+		stripeMock.subscriptions.create.mockResolvedValue(subscription);
+		stripeMock.paymentMethods.list.mockResolvedValue({ data: [] });
+	}
+
+	it.each(["canceled", "incomplete_expired"])(
+		"does not reactivate a plan from a setup session whose subscription is %s",
+		async (status) => {
+			await mockSetupSessionWithSubscription(status);
+
+			const response = await finalize(SETUP_SESSION_ID);
+
+			expect(response.status).toBe(400);
+			expect(await response.json()).toMatchObject({
+				message: "Invalid checkout session: subscription_ended",
+			});
+			const org = await db.query.organization.findFirst({
+				where: { id: ORG_ID },
+			});
+			expect(org?.devPlan).toBe("none");
+			expect(org?.devPlanStripeSubscriptionId).toBeNull();
+			expect(stripeMock.subscriptions.create).not.toHaveBeenCalled();
+			expect(stripeMock.subscriptions.cancel).not.toHaveBeenCalled();
+			expect(stripeMock.paymentMethods.detach).not.toHaveBeenCalled();
+			expect(stripeMock.customers.update).not.toHaveBeenCalledWith(
+				"cus_dev_plan",
+				expect.objectContaining({ invoice_settings: expect.anything() }),
+			);
+		},
+	);
+
+	it("activates a plan from a setup session whose subscription is active", async () => {
+		await mockSetupSessionWithSubscription("active");
+
+		const response = await finalize(SETUP_SESSION_ID);
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ status: "ok" });
+		const org = await db.query.organization.findFirst({
+			where: { id: ORG_ID },
+		});
+		expect(org?.devPlan).toBe("lite");
+		expect(org?.devPlanStripeSubscriptionId).toBe(SUBSCRIPTION_ID);
+	});
+
+	it("creates the subscription for a setup session that has none yet", async () => {
+		await mockSetupSessionWithSubscription(null);
+
+		const response = await finalize(SETUP_SESSION_ID);
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ status: "ok" });
+		expect(stripeMock.subscriptions.create).toHaveBeenCalledTimes(1);
+		const org = await db.query.organization.findFirst({
+			where: { id: ORG_ID },
+		});
+		expect(org?.devPlan).toBe("lite");
+	});
+
+	it("still asks for payment confirmation on an incomplete subscription", async () => {
+		await mockSetupSessionWithSubscription("incomplete", {
+			status: "requires_action",
+			client_secret: "pi_setup_client_secret",
+		});
+
+		const response = await finalize(SETUP_SESSION_ID);
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			status: "requires_action",
+			subscriptionId: SUBSCRIPTION_ID,
+		});
+		const org = await db.query.organization.findFirst({
+			where: { id: ORG_ID },
+		});
+		expect(org?.devPlan).toBe("none");
+	});
+});
 
 describe("dev plan renewal recovery after a card update", () => {
 	let token: string;
@@ -330,6 +547,27 @@ describe("dev plan renewal recovery after a card update", () => {
 			new Error("Stripe unavailable"),
 		);
 		expect((await getOutstandingInvoice()).status).toBe(500);
+	});
+
+	it("attaches the new card to the subscription's duplicate customer", async () => {
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			id: SUBSCRIPTION_ID,
+			customer: "cus_dev_plan_duplicate",
+		});
+		const response = await updateCard();
+		expect(response.status).toBe(200);
+		expect(stripeMock.paymentMethods.attach).toHaveBeenCalledWith(
+			"pm_new_card",
+			{ customer: "cus_dev_plan_duplicate" },
+		);
+		expect(stripeMock.customers.update).toHaveBeenCalledWith(
+			"cus_dev_plan_duplicate",
+			{ invoice_settings: { default_payment_method: "pm_new_card" } },
+		);
+		expect(stripeMock.subscriptions.update).toHaveBeenCalledWith(
+			SUBSCRIPTION_ID,
+			{ default_payment_method: "pm_new_card" },
+		);
 	});
 
 	it("immediately pays the failed renewal with the saved card", async () => {
@@ -948,7 +1186,7 @@ describe("dev plan tier changes", () => {
 			},
 		});
 		expect(transaction?.type).toBe("dev_plan_upgrade");
-		expect(transaction?.amount).toBe("79");
+		expect(transaction?.amount).toBe("79.00");
 		expect(transaction?.creditAmount).toBe(upgradedLimit);
 		expect(transaction?.stripeInvoiceId).toBe("in_upgrade");
 		expect(transaction?.stripePaymentIntentId).toBe("pi_upgrade");

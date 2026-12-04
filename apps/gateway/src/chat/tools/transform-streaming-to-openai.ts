@@ -12,14 +12,16 @@ import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getProviderDefinition } from "@llmgateway/models";
 
+import { extractBedrockSafeguardResults } from "./anthropic-safeguards.js";
 import { calculatePromptTokensFromMessages } from "./calculate-prompt-tokens.js";
-import { extractImages } from "./extract-images.js";
+import { extractImages, isGoogleOutputImagePart } from "./extract-images.js";
 import {
 	adjustGoogleCandidateTokens,
 	extractBedrockCacheCreationDetails,
 } from "./extract-token-usage.js";
 import { mapFinishReasonToOpenai } from "./map-finish-reason-to-openai.js";
 import { normalizeMistralContent } from "./mistral-content.js";
+import { toOpenAiAnnotations } from "./openai-annotations.js";
 import { buildEncryptedReasoningDetail } from "./reasoning-details.js";
 import { transformOpenaiStreaming } from "./transform-openai-streaming.js";
 
@@ -158,9 +160,15 @@ export function transformStreamingToOpenai(
 		googleThoughtSignatureState?: Map<number, GoogleThoughtSignatureState>;
 		googleToolCallIndices?: Map<number, number>;
 		anthropicThinkingText?: AnthropicThinkingTextState;
+		/**
+		 * Provider whose replay the thinking signatures are sealed for, when it
+		 * differs from the response format (Claude on AWS Bedrock).
+		 */
+		thinkingProvider?: Provider;
 	},
 ): any {
 	const thinkingText = options?.anthropicThinkingText;
+	const thinkingProvider = options?.thinkingProvider ?? usedProvider;
 	let transformedData = data;
 
 	const isKnownNonRenderableAwsBedrockDelta = (delta: any): boolean => {
@@ -195,7 +203,7 @@ export function transformStreamingToOpenai(
 					id: data.message?.id ?? data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.message?.model ?? data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -212,7 +220,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -238,7 +246,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -257,8 +265,8 @@ export function transformStreamingToOpenai(
 				typeof data.delta.signature === "string"
 			) {
 				transformedData = signedThinkingChunk(
-					usedProvider,
-					data.model ?? usedModel,
+					thinkingProvider,
+					usedModel,
 					{
 						type: "thinking",
 						thinking: takeThinkingText(thinkingText, data.index),
@@ -272,8 +280,8 @@ export function transformStreamingToOpenai(
 				typeof data.content_block.data === "string"
 			) {
 				transformedData = signedThinkingChunk(
-					usedProvider,
-					data.model ?? usedModel,
+					thinkingProvider,
+					usedModel,
 					{ type: "redacted_thinking", data: data.content_block.data },
 					data.index,
 				);
@@ -304,7 +312,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -324,7 +332,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -370,7 +378,7 @@ export function transformStreamingToOpenai(
 						id: data.id ?? `chatcmpl-${Date.now()}`,
 						object: "chat.completion.chunk",
 						created: data.created ?? Math.floor(Date.now() / 1000),
-						model: data.model ?? usedModel,
+						model: usedModel,
 						choices: [
 							{
 								index: 0,
@@ -387,7 +395,7 @@ export function transformStreamingToOpenai(
 						id: data.id ?? `chatcmpl-${Date.now()}`,
 						object: "chat.completion.chunk",
 						created: data.created ?? Math.floor(Date.now() / 1000),
-						model: data.model ?? usedModel,
+						model: usedModel,
 						choices: [
 							{
 								index: 0,
@@ -454,7 +462,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -483,7 +491,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -505,7 +513,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -529,7 +537,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -567,7 +575,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -596,7 +604,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -615,7 +623,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -642,7 +650,7 @@ export function transformStreamingToOpenai(
 					id: data.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: data.created ?? Math.floor(Date.now() / 1000),
-					model: data.model ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: 0,
@@ -679,6 +687,10 @@ export function transformStreamingToOpenai(
 
 				const reasoningTokenCount = usageMetadata.thoughtsTokenCount ?? 0;
 
+				// Tool-use prompt tokens sit in totalTokenCount, not in candidates.
+				const toolUsePromptTokenCount =
+					usageMetadata.toolUsePromptTokenCount ?? 0;
+
 				// Adjust for inconsistent Google API behavior where
 				// candidatesTokenCount may already include thoughtsTokenCount
 				const adjustedCandidates = adjustGoogleCandidateTokens(
@@ -686,13 +698,11 @@ export function transformStreamingToOpenai(
 					reasoningTokenCount,
 					promptTokenCount,
 					usageMetadata.totalTokenCount,
+					toolUsePromptTokenCount,
 				);
 
 				// completionTokenCount includes reasoning for correct totals
 				const completionTokenCount = adjustedCandidates + reasoningTokenCount;
-
-				const toolUsePromptTokenCount =
-					usageMetadata.toolUsePromptTokenCount ?? 0;
 
 				// Extract cached tokens from Google's implicit caching
 				const cachedContentTokenCount =
@@ -768,7 +778,7 @@ export function transformStreamingToOpenai(
 				const thoughtParts = parts.filter(
 					(part) => part.thought && typeof part.text === "string",
 				);
-				const hasImages = parts.some((part) => part.inlineData);
+				const hasImages = parts.some(isGoogleOutputImagePart);
 				const hasFunctionCalls = parts.some((part) => part.functionCall);
 
 				const hasThoughtSignature = parts.some(
@@ -954,7 +964,7 @@ export function transformStreamingToOpenai(
 					id: data.responseId ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: Math.floor(Date.now() / 1000),
-					model: data.modelVersion ?? usedModel,
+					model: usedModel,
 					choices,
 					usage: buildUsage(data.usageMetadata, messages),
 				};
@@ -1004,7 +1014,7 @@ export function transformStreamingToOpenai(
 					id: data.responseId ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: Math.floor(Date.now() / 1000),
-					model: data.modelVersion ?? usedModel,
+					model: usedModel,
 					choices: finishChoices,
 					usage: buildUsage(data.usageMetadata, messages),
 				};
@@ -1028,7 +1038,7 @@ export function transformStreamingToOpenai(
 					id: data.responseId ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion.chunk",
 					created: Math.floor(Date.now() / 1000),
-					model: data.modelVersion ?? usedModel,
+					model: usedModel,
 					choices: [
 						{
 							index: firstCandidate?.index ?? 0,
@@ -1091,7 +1101,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1113,7 +1123,7 @@ export function transformStreamingToOpenai(
 								object: "chat.completion.chunk",
 								created:
 									data.response?.created_at ?? Math.floor(Date.now() / 1000),
-								model: data.response?.model ?? usedModel,
+								model: usedModel,
 								choices: [
 									{
 										index: 0,
@@ -1142,7 +1152,7 @@ export function transformStreamingToOpenai(
 								object: "chat.completion.chunk",
 								created:
 									data.response?.created_at ?? Math.floor(Date.now() / 1000),
-								model: data.response?.model ?? usedModel,
+								model: usedModel,
 								choices: [
 									{
 										index: 0,
@@ -1217,6 +1227,22 @@ export function transformStreamingToOpenai(
 								},
 							}),
 						);
+						// OpenAI lists every page a search read on the finished call
+						// (include:["web_search_call.action.sources"]).
+						if (
+							data.type === "response.output_item.done" &&
+							doneItem?.type === "web_search_call" &&
+							Array.isArray(doneItem.action?.sources)
+						) {
+							for (const source of doneItem.action.sources) {
+								if (source?.type === "url" && typeof source.url === "string") {
+									searchAnnotations.push({
+										type: "url_citation",
+										url_citation: { url: source.url },
+									});
+								}
+							}
+						}
 						const encryptedReasoning =
 							data.type === "response.output_item.done" &&
 							doneItem?.type === "reasoning" &&
@@ -1234,7 +1260,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1273,7 +1299,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1296,7 +1322,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1318,7 +1344,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1348,7 +1374,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1392,7 +1418,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1441,7 +1467,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1489,7 +1515,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1520,7 +1546,7 @@ export function transformStreamingToOpenai(
 							object: "chat.completion.chunk",
 							created:
 								data.response?.created_at ?? Math.floor(Date.now() / 1000),
-							model: data.response?.model ?? usedModel,
+							model: usedModel,
 							choices: [
 								{
 									index: 0,
@@ -1718,6 +1744,10 @@ export function transformStreamingToOpenai(
 				) {
 					finishReason = "content_filter";
 				}
+				// Safeguard verdicts (Claude Code auto mode) arrive on messageStop.
+				const safeguardResults = extractBedrockSafeguardResults(
+					data.additionalModelResponseFields,
+				);
 
 				transformedData = {
 					id: `chatcmpl-${Date.now()}`,
@@ -1727,7 +1757,9 @@ export function transformStreamingToOpenai(
 					choices: [
 						{
 							index: 0,
-							delta: {},
+							delta: safeguardResults
+								? { anthropic_safeguard_results: safeguardResults }
+								: {},
 							finish_reason: finishReason,
 						},
 					],
@@ -1821,29 +1853,12 @@ export function transformStreamingToOpenai(
 		case "custom":
 		case "bytedance":
 		case "minimax":
-		case "ranoai":
 		case "baidu":
 		case "atria":
 		case "cloudflare":
 		case "xiaomi":
-		case "azure-ai-foundry":
 		case "vertex-openai":
 		case "llmgateway": {
-			// Azure AI Foundry mirrors Azure OpenAI's prompt-filter-only leading
-			// chunk on some models — empty id/object/choices, no usage. Drop it
-			// for the same reason: it breaks downstream hasOpenAIFormat checks.
-			// Skip the guard for Responses API events (identified by `data.type`).
-			if (
-				usedProvider === "azure-ai-foundry" &&
-				!data.type &&
-				!data.id &&
-				!data.object &&
-				(!data.choices || data.choices.length === 0) &&
-				!data.usage
-			) {
-				transformedData = null;
-				break;
-			}
 			// Mistral streams thinking models' content as typed chunks; flatten
 			// them back to `content` / `reasoning_content` before the shared
 			// OpenAI transform sees the delta.
@@ -1876,6 +1891,35 @@ export function transformStreamingToOpenai(
 				usedModel,
 				supportsReasoning,
 			);
+
+			// ZAI sends its search sources in a top-level `web_search` array.
+			if (usedProvider === "zai" && Array.isArray(data.web_search)) {
+				const zaiAnnotations: Annotation[] = data.web_search
+					.filter(
+						(result: { link?: unknown }) => typeof result?.link === "string",
+					)
+					.map((result: { link: string; title?: string }) => ({
+						type: "url_citation",
+						url_citation: { url: result.link, title: result.title },
+					}));
+				if (zaiAnnotations.length > 0) {
+					transformedData ??= {
+						id: data.id ?? `chatcmpl-${Date.now()}`,
+						object: "chat.completion.chunk",
+						created: data.created ?? Math.floor(Date.now() / 1000),
+						model: usedModel,
+						choices: [],
+						usage: null,
+					};
+					if (!transformedData.choices?.[0]) {
+						transformedData.choices = [
+							{ index: 0, delta: { role: "assistant" }, finish_reason: null },
+						];
+					}
+					const delta = (transformedData.choices[0].delta ??= {});
+					delta.annotations = [...(delta.annotations ?? []), ...zaiAnnotations];
+				}
+			}
 
 			if (
 				usedProvider === "novita" &&
@@ -1938,6 +1982,13 @@ export function transformStreamingToOpenai(
 	// must consistently expose the gateway's canonical provider/model mapping.
 	if (transformedData && typeof transformedData === "object") {
 		transformedData.model = usedModel;
+		for (const choice of transformedData.choices ?? []) {
+			if (choice?.delta?.annotations?.length) {
+				choice.delta.annotations = toOpenAiAnnotations(
+					choice.delta.annotations,
+				);
+			}
+		}
 	}
 
 	return transformedData;

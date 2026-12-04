@@ -49,6 +49,7 @@ import { Skeleton } from "@/lib/components/skeleton";
 import { Switch } from "@/lib/components/switch";
 import { Textarea } from "@/lib/components/textarea";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import type { paths } from "@/lib/api/v1";
@@ -352,7 +353,7 @@ export function OrganizationSkills({
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const { selectedOrganization } = useDashboardNavigation();
-	const enterprise = selectedOrganization?.enterpriseAccess === true;
+	const enterprise = hasEnterpriseFeature(selectedOrganization, "skills");
 	const manage =
 		selectedOrganization?.role === "owner" ||
 		selectedOrganization?.role === "admin";

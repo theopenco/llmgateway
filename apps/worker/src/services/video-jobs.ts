@@ -77,6 +77,8 @@ class VideoBillingPendingError extends Error {}
 
 const UPSTREAM_FETCH_TIMEOUT_MS = 30_000;
 const WEBHOOK_DELIVERY_TIMEOUT_MS = 30_000;
+const WEBHOOK_DELIVERY_CLAIM_TTL_MS = WEBHOOK_DELIVERY_TIMEOUT_MS * 2;
+const WEBHOOK_DELIVERY_BATCH_SIZE = 25;
 // A failed video job is reported by an upstream status poll that itself
 // returned 200, so there is no real upstream status code to surface. 502 is a
 // stand-in that matches the status this path has always stamped on the log
@@ -157,10 +159,12 @@ const TERMINAL_VIDEO_STATUSES = new Set<string>(TERMINAL_VIDEO_STATUS_VALUES);
 const REQUESTED_VIDEO_RESOLUTIONS = [
 	"360p",
 	"480p",
+	"540p",
 	"720p",
 	"768p",
 	"1080p",
 	"hd",
+	"2k",
 	"4k",
 ] as const;
 
@@ -356,12 +360,25 @@ async function resolveVideoProviderContext(
 				},
 			});
 		} else {
-			providerKey = await findActiveProviderKey(
-				job.organizationId,
-				job.usedProvider,
-				job.requestId,
-				getVideoProviderKeyFilter(providerId),
-			);
+			// Prefer the key that created the job: creation may have rotated
+			// past a rejected key that is still active.
+			const keyFilter = getVideoProviderKeyFilter(providerId);
+			const creatingKey = job.providerKeyId
+				? await findActiveProviderKey(
+						job.organizationId,
+						job.usedProvider,
+						job.requestId,
+						(key) => key.id === job.providerKeyId && (keyFilter?.(key) ?? true),
+					)
+				: undefined;
+			providerKey =
+				creatingKey ??
+				(await findActiveProviderKey(
+					job.organizationId,
+					job.usedProvider,
+					job.requestId,
+					keyFilter,
+				));
 		}
 		if (!providerKey) {
 			throw new Error(`No API key set for provider: ${job.usedProvider}`);
@@ -926,6 +943,17 @@ function getStoredVideoDebugPayload(
 	return null;
 }
 
+// The client's end-user identifier, stamped by the gateway at submission.
+function getStoredSafetyIdentifier(job: VideoJobRecord): string | undefined {
+	for (const candidate of getVideoMetadataCandidates(job)) {
+		const value = candidate.llmgateway_safety_identifier;
+		if (typeof value === "string" && value.length > 0) {
+			return value;
+		}
+	}
+	return undefined;
+}
+
 // Stamped by the gateway at submission when the tiered content filter sampled
 // the request; surfaces on the log row so violations aggregate per org.
 function getStoredContentFilterEvaluation(
@@ -1017,15 +1045,17 @@ function getRequestedVideoMetadata(job: VideoJobRecord): {
 		requestedResolution ??
 		(largestDimension >= 3840
 			? "4k"
-			: largestDimension >= 1920
-				? "1080p"
-				: largestDimension >= 1792
-					? "hd"
-					: largestDimension >= 720
-						? "720p"
-						: largestDimension > 640
-							? "480p"
-							: "360p");
+			: largestDimension >= 2560
+				? "2k"
+				: largestDimension >= 1920
+					? "1080p"
+					: largestDimension >= 1792
+						? "hd"
+						: largestDimension >= 720
+							? "720p"
+							: largestDimension > 640
+								? "480p"
+								: "360p");
 
 	return {
 		size,
@@ -1297,12 +1327,12 @@ function is4kVideo(job: VideoJobRecord): boolean {
 
 		for (const key of ["height", "width"]) {
 			const value = readNestedValue(candidate, key);
-			if (typeof value === "number" && value >= 2160) {
+			if (typeof value === "number" && value >= 3840) {
 				return true;
 			}
 			if (typeof value === "string") {
 				const parsed = Number(value);
-				if (!Number.isNaN(parsed) && parsed >= 2160) {
+				if (!Number.isNaN(parsed) && parsed >= 3840) {
 					return true;
 				}
 			}
@@ -1310,6 +1340,15 @@ function is4kVideo(job: VideoJobRecord): boolean {
 	}
 
 	return false;
+}
+
+function videoHasReferenceVideoInput(job: VideoJobRecord): boolean {
+	const createResponse = job.upstreamCreateResponse as Record<
+		string,
+		unknown
+	> | null;
+	const count = createResponse?.llmgateway_reference_video_count;
+	return typeof count === "number" && count > 0;
 }
 
 function videoIncludesAudio(job: VideoJobRecord): boolean | null {
@@ -1371,10 +1410,7 @@ function getVideoPricing(job: VideoJobRecord): Record<string, string> | null {
 }
 
 function getVideoRequestPrice(job: VideoJobRecord): number | null {
-	const model = models.find((item) => item.id === job.model);
-	const mapping = model?.providers.find(
-		(provider) => provider.providerId === job.usedProvider,
-	) as ProviderModelMapping | undefined;
+	const mapping = getVideoMapping(job);
 	if (mapping?.requestPrice === undefined) {
 		return null;
 	}
@@ -1383,10 +1419,7 @@ function getVideoRequestPrice(job: VideoJobRecord): number | null {
 }
 
 function getVideoImageInputPrice(job: VideoJobRecord): number | null {
-	const model = models.find((item) => item.id === job.model);
-	const mapping = model?.providers.find(
-		(provider) => provider.providerId === job.usedProvider,
-	) as ProviderModelMapping | undefined;
+	const mapping = getVideoMapping(job);
 	if (mapping?.imageInputPrice === undefined) {
 		return null;
 	}
@@ -1446,20 +1479,7 @@ function getVideoOutputCost(job: VideoJobRecord): number {
 	// rather than the requested duration) is billed exactly as reported.
 	const videoOutputPrice = getVideoMapping(job)?.videoOutputPrice;
 	if (isBytedanceVideoProvider(job.usedProvider)) {
-		const completionTokens = getByteDanceVideoCompletionTokens(job);
-		const tokenPrice = getVideoOutputTokenPrice(
-			videoOutputPrice,
-			getByteDanceVideoTokenPricingOptions(job),
-		);
-		if (tokenPrice === undefined) {
-			throw new VideoBillingPendingError(
-				"ByteDance video token price is unavailable",
-			);
-		}
-		return new Decimal(completionTokens)
-			.mul(tokenPrice)
-			.toDecimalPlaces(6)
-			.toNumber();
+		return getByteDanceVideoBilling(job).outputCost;
 	}
 	const usage = getUpstreamVideoUsage(job);
 	const videoOutputTokens = usage ? getVideoOutputTokens(usage) : 0;
@@ -1474,7 +1494,18 @@ function getVideoOutputCost(job: VideoJobRecord): number {
 	if (!pricing) {
 		return getVideoRequestPrice(job) ?? 0;
 	}
+	return getVideoPerSecondOutputCost(job, pricing) ?? 0;
+}
 
+/**
+ * Requested duration × the mapping's per-second list price for the job's
+ * resolution and audio setting; null (with a warning) when either is unknown.
+ */
+function getVideoPerSecondOutputCost(
+	job: VideoJobRecord,
+	pricing: Record<string, string>,
+	trustedIncludesAudio: boolean | null = null,
+): number | null {
 	const durationSeconds = extractVideoDurationSeconds(job);
 	if (durationSeconds === null) {
 		logger.warn("Could not determine video duration for billing", {
@@ -1482,7 +1513,7 @@ function getVideoOutputCost(job: VideoJobRecord): number {
 			model: job.model,
 			upstreamId: job.upstreamId,
 		});
-		return 0;
+		return null;
 	}
 
 	const requestedResolution =
@@ -1511,9 +1542,16 @@ function getVideoOutputCost(job: VideoJobRecord): number {
 			typeof candidate === "string" && array.indexOf(candidate) === index,
 	);
 	const includesAudio =
-		videoIncludesAudio(job) ?? inferVideoIncludesAudioFromPricing(pricing);
-	const priceCandidates =
-		includesAudio === null
+		trustedIncludesAudio ??
+		videoIncludesAudio(job) ??
+		inferVideoIncludesAudioFromPricing(pricing);
+	// Reference-video (edit) requests have their own rate where one is listed.
+	const videoInputCandidates = videoHasReferenceVideoInput(job)
+		? resolutionCandidates.map((resolution) => `${resolution}_video_input`)
+		: [];
+	const priceCandidates = [
+		...videoInputCandidates,
+		...(includesAudio === null
 			? resolutionCandidates
 			: [
 					...resolutionCandidates.map(
@@ -1521,7 +1559,8 @@ function getVideoOutputCost(job: VideoJobRecord): number {
 							`${resolution}_${includesAudio ? "audio" : "video"}`,
 					),
 					...resolutionCandidates,
-				];
+				]),
+	];
 	const pricePerSecondStr = priceCandidates
 		.map((key) => pricing[key])
 		.find((value): value is string => value !== undefined);
@@ -1535,7 +1574,7 @@ function getVideoOutputCost(job: VideoJobRecord): number {
 			resolutionKey,
 			includesAudio,
 		});
-		return 0;
+		return null;
 	}
 
 	return Number((durationSeconds * pricePerSecond).toFixed(6));
@@ -1621,6 +1660,10 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 			const tokenCosts =
 				jobToLog.status === "completed" ? getVideoTokenCosts(jobToLog) : null;
 			const totalCost = getVideoBilledCost(jobToLog);
+			const estimatedCost =
+				jobToLog.status === "completed" &&
+				isBytedanceVideoProvider(jobToLog.usedProvider) &&
+				getByteDanceVideoBilling(jobToLog).estimated;
 			const costFields = {
 				cost: totalCost,
 				videoOutputCost,
@@ -1674,6 +1717,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				: UnifiedFinishReason.UPSTREAM_ERROR;
 			const contentFilterEvaluation =
 				getStoredContentFilterEvaluation(jobToLog);
+			const safetyIdentifier = getStoredSafetyIdentifier(jobToLog);
 
 			const logValues: LogInsertData = {
 				id: logId,
@@ -1729,7 +1773,7 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 							outputCost: tokenCosts.outputCost,
 						}
 					: {}),
-				estimatedCost: false,
+				estimatedCost,
 				messages: [
 					{
 						role: "user",
@@ -1738,6 +1782,10 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				],
 				mode: jobToLog.mode,
 				usedMode: jobToLog.usedMode,
+				params:
+					safetyIdentifier !== undefined
+						? { safety_identifier: safetyIdentifier }
+						: null,
 				routingMetadata: jobToLog.routingMetadata ?? null,
 				rawRequest: getStoredVideoDebugPayload(
 					jobToLog,
@@ -2507,6 +2555,21 @@ async function fetchUpstreamContentMetadata(
 	}
 }
 
+function logVideoJobBookkeepingError(
+	message: string,
+	error: unknown,
+	job: VideoJobRecord,
+): void {
+	logger.error(
+		message,
+		error instanceof Error ? error : new Error(String(error)),
+		{
+			videoJobId: job.id,
+			upstreamId: job.upstreamId,
+		},
+	);
+}
+
 async function claimDueVideoJobsForPolling(
 	now: Date,
 ): Promise<VideoJobRecord[]> {
@@ -2693,11 +2756,19 @@ export async function processPendingVideoJobs(): Promise<void> {
 				error instanceof VideoBillingPendingError ||
 				hasPendingVideoBilling(job)
 			) {
-				await deferVideoJobBilling(
-					job,
-					billingStatus,
-					error instanceof Error ? error : new Error(String(error)),
-				);
+				try {
+					await deferVideoJobBilling(
+						job,
+						billingStatus,
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				} catch (deferError) {
+					logVideoJobBookkeepingError(
+						"Error deferring video job billing",
+						deferError,
+						job,
+					);
+				}
 				continue;
 			}
 			const message = error instanceof Error ? error.message : String(error);
@@ -2751,20 +2822,59 @@ export async function processPendingVideoJobs(): Promise<void> {
 							llmgateway_poll_error_count: nextErrorCount,
 							llmgateway_last_poll_error: message,
 						});
-				const updatedJob = await db
+				try {
+					const updatedJob = await db
+						.update(tables.videoJob)
+						.set({
+							status: "failed",
+							progress: 100,
+							error: clientFacingVideoJobError(
+								job.usedProvider,
+								extractError(failedResponse),
+							),
+							completedAt: now,
+							lastPolledAt: now,
+							nextPollAt: now,
+							pollAttemptCount: job.pollAttemptCount + 1,
+							upstreamStatusResponse: failedResponse,
+						})
+						.where(
+							and(
+								matchVideoJobSnapshot(job),
+								isNull(tables.videoJob.resultLoggedAt),
+								videoBillingNotQuarantined(),
+							),
+						)
+						.returning()
+						.then((rows) => rows[0]);
+
+					if (updatedJob) {
+						await finalizeVideoJob(updatedJob);
+					}
+				} catch (failError) {
+					logVideoJobBookkeepingError(
+						"Error failing video job after poll errors",
+						failError,
+						job,
+					);
+				}
+				continue;
+			}
+
+			try {
+				await db
 					.update(tables.videoJob)
 					.set({
-						status: "failed",
-						progress: 100,
-						error: clientFacingVideoJobError(
-							job.usedProvider,
-							extractError(failedResponse),
-						),
-						completedAt: now,
 						lastPolledAt: now,
-						nextPollAt: now,
+						nextPollAt: new Date(
+							Date.now() + calculateNextVideoPollErrorDelayMs(nextErrorCount),
+						),
 						pollAttemptCount: job.pollAttemptCount + 1,
-						upstreamStatusResponse: failedResponse,
+						upstreamStatusResponse: {
+							...currentStatusResponse,
+							llmgateway_poll_error_count: nextErrorCount,
+							llmgateway_last_poll_error: message,
+						},
 					})
 					.where(
 						and(
@@ -2772,37 +2882,14 @@ export async function processPendingVideoJobs(): Promise<void> {
 							isNull(tables.videoJob.resultLoggedAt),
 							videoBillingNotQuarantined(),
 						),
-					)
-					.returning()
-					.then((rows) => rows[0]);
-
-				if (updatedJob) {
-					await finalizeVideoJob(updatedJob);
-				}
-				continue;
-			}
-
-			await db
-				.update(tables.videoJob)
-				.set({
-					lastPolledAt: now,
-					nextPollAt: new Date(
-						Date.now() + calculateNextVideoPollErrorDelayMs(nextErrorCount),
-					),
-					pollAttemptCount: job.pollAttemptCount + 1,
-					upstreamStatusResponse: {
-						...currentStatusResponse,
-						llmgateway_poll_error_count: nextErrorCount,
-						llmgateway_last_poll_error: message,
-					},
-				})
-				.where(
-					and(
-						matchVideoJobSnapshot(job),
-						isNull(tables.videoJob.resultLoggedAt),
-						videoBillingNotQuarantined(),
-					),
+					);
+			} catch (backoffError) {
+				logVideoJobBookkeepingError(
+					"Error recording video job poll backoff",
+					backoffError,
+					job,
 				);
+			}
 		}
 	}
 
@@ -2841,6 +2928,13 @@ export async function processPendingVideoJobs(): Promise<void> {
 			);
 		}
 	}
+}
+
+function pendingWebhookDelivery(deliveryId: string) {
+	return and(
+		eq(tables.webhookDeliveryLog.id, deliveryId),
+		eq(tables.webhookDeliveryLog.status, "pending"),
+	);
 }
 
 async function markVideoCallbackFailed(videoJobId: string): Promise<void> {
@@ -2920,7 +3014,7 @@ async function deliverWebhook(
 						responseBody: responseText,
 						error: null,
 					})
-					.where(eq(tables.webhookDeliveryLog.id, delivery.id));
+					.where(pendingWebhookDelivery(delivery.id));
 
 				await tx
 					.update(tables.videoJob)
@@ -2946,14 +3040,14 @@ async function deliverWebhook(
 					responseBody: responseText,
 					error: `Unexpected webhook response status ${response.status}`,
 				})
-				.where(eq(tables.webhookDeliveryLog.id, delivery.id));
+				.where(pendingWebhookDelivery(delivery.id));
 
 			await markVideoCallbackFailed(job.id);
 			return;
 		}
 
 		await db.transaction(async (tx) => {
-			await tx
+			const claimed = await tx
 				.update(tables.webhookDeliveryLog)
 				.set({
 					status: "retrying",
@@ -2964,7 +3058,11 @@ async function deliverWebhook(
 					responseBody: responseText,
 					error: `Unexpected webhook response status ${response.status}`,
 				})
-				.where(eq(tables.webhookDeliveryLog.id, delivery.id));
+				.where(pendingWebhookDelivery(delivery.id))
+				.returning({ id: tables.webhookDeliveryLog.id });
+			if (claimed.length === 0) {
+				return;
+			}
 
 			await tx.insert(tables.webhookDeliveryLog).values({
 				videoJobId: job.id,
@@ -3001,14 +3099,14 @@ async function deliverWebhook(
 					requestBody: JSON.parse(payload) as Record<string, unknown>,
 					error: message,
 				})
-				.where(eq(tables.webhookDeliveryLog.id, delivery.id));
+				.where(pendingWebhookDelivery(delivery.id));
 
 			await markVideoCallbackFailed(job.id);
 			return;
 		}
 
 		await db.transaction(async (tx) => {
-			await tx
+			const claimed = await tx
 				.update(tables.webhookDeliveryLog)
 				.set({
 					status: "retrying",
@@ -3017,7 +3115,11 @@ async function deliverWebhook(
 					requestBody: JSON.parse(payload) as Record<string, unknown>,
 					error: message,
 				})
-				.where(eq(tables.webhookDeliveryLog.id, delivery.id));
+				.where(pendingWebhookDelivery(delivery.id))
+				.returning({ id: tables.webhookDeliveryLog.id });
+			if (claimed.length === 0) {
+				return;
+			}
 
 			await tx.insert(tables.webhookDeliveryLog).values({
 				videoJobId: job.id,
@@ -3032,20 +3134,46 @@ async function deliverWebhook(
 	}
 }
 
-export async function processPendingWebhookDeliveries(): Promise<void> {
-	const dueDeliveries = await db
-		.select()
-		.from(tables.webhookDeliveryLog)
-		.where(
-			and(
-				eq(tables.webhookDeliveryLog.status, "pending"),
-				lte(tables.webhookDeliveryLog.nextRetryAt, new Date()),
-			),
-		)
-		.limit(25);
+async function claimNextDueWebhookDelivery(): Promise<
+	WebhookDeliveryRecord | undefined
+> {
+	return await db.transaction(async (tx) => {
+		const now = new Date();
+		const [delivery] = await tx
+			.select()
+			.from(tables.webhookDeliveryLog)
+			.where(
+				and(
+					eq(tables.webhookDeliveryLog.status, "pending"),
+					lte(tables.webhookDeliveryLog.nextRetryAt, now),
+				),
+			)
+			.limit(1)
+			.for("update", { skipLocked: true });
 
-	for (const delivery of dueDeliveries) {
+		if (!delivery) {
+			return undefined;
+		}
+
+		const claimedUntil = new Date(
+			now.getTime() + WEBHOOK_DELIVERY_CLAIM_TTL_MS,
+		);
+		await tx
+			.update(tables.webhookDeliveryLog)
+			.set({ nextRetryAt: claimedUntil })
+			.where(eq(tables.webhookDeliveryLog.id, delivery.id));
+
+		return { ...delivery, nextRetryAt: claimedUntil };
+	});
+}
+
+export async function processPendingWebhookDeliveries(): Promise<void> {
+	for (let i = 0; i < WEBHOOK_DELIVERY_BATCH_SIZE; i++) {
 		if (isStopRequested()) {
+			break;
+		}
+		const delivery = await claimNextDueWebhookDelivery();
+		if (!delivery) {
 			break;
 		}
 		const job = await db
@@ -3063,7 +3191,7 @@ export async function processPendingWebhookDeliveries(): Promise<void> {
 					lastTriedAt: new Date(),
 					error: "Video job or callback configuration no longer exists",
 				})
-				.where(eq(tables.webhookDeliveryLog.id, delivery.id));
+				.where(pendingWebhookDelivery(delivery.id));
 			if (job) {
 				await markVideoCallbackFailed(job.id);
 			}
@@ -3153,6 +3281,100 @@ function getByteDanceVideoCompletionTokens(job: VideoJobRecord): number {
 	return tokens;
 }
 
+interface ByteDanceVideoBilling {
+	outputCost: number;
+	completionTokens: number | null;
+	estimated: boolean;
+}
+
+/**
+ * Exact cost from the reported `completion_tokens`. Once billing deferrals are
+ * exhausted (`llmgateway_billing_fallback`), a job whose usage or pricing
+ * context is still unusable bills the per-second list price for its requested
+ * duration instead, so a delivered video is never left unbilled.
+ */
+function getByteDanceVideoBilling(job: VideoJobRecord): ByteDanceVideoBilling {
+	try {
+		const completionTokens = getByteDanceVideoCompletionTokens(job);
+		const tokenPrice = getVideoOutputTokenPrice(
+			getVideoMapping(job)?.videoOutputPrice,
+			getByteDanceVideoTokenPricingOptions(job),
+		);
+		if (tokenPrice === undefined) {
+			throw new VideoBillingPendingError(
+				"ByteDance video token price is unavailable",
+			);
+		}
+		return {
+			outputCost: new Decimal(completionTokens)
+				.mul(tokenPrice)
+				.toDecimalPlaces(6)
+				.toNumber(),
+			completionTokens,
+			estimated: false,
+		};
+	} catch (error) {
+		if (
+			!(error instanceof VideoBillingPendingError) ||
+			!hasVideoBillingFallback(job)
+		) {
+			throw error;
+		}
+		const pricing = getVideoPricing(job);
+		const outputCost = pricing
+			? getVideoPerSecondOutputCost(
+					job,
+					pricing,
+					getByteDanceRequestedAudio(job),
+				)
+			: null;
+		if (outputCost === null || outputCost <= 0) {
+			throw new Error(
+				`ByteDance video list-price fallback is unavailable: ${error.message}`,
+			);
+		}
+		return { outputCost, completionTokens: null, estimated: true };
+	}
+}
+
+function hasVideoBillingFallback(job: VideoJobRecord): boolean {
+	return getVideoStatusResponse(job)?.llmgateway_billing_fallback === true;
+}
+
+/**
+ * The audio setting persisted at submit time, read independently of the token
+ * pricing context so the list-price fallback charges the requested tier.
+ */
+function getByteDanceRequestedAudio(job: VideoJobRecord): boolean | null {
+	const createResponse = job.upstreamCreateResponse;
+	if (
+		!createResponse ||
+		typeof createResponse !== "object" ||
+		Array.isArray(createResponse)
+	) {
+		return null;
+	}
+	const record = createResponse as Record<string, unknown>;
+	for (const key of [
+		"llmgateway_video_token_pricing",
+		"llmgateway_upstream_request",
+	] as const) {
+		const value = record[key];
+		if (!value || typeof value !== "object" || Array.isArray(value)) {
+			continue;
+		}
+		const nested = value as Record<string, unknown>;
+		const audio =
+			key === "llmgateway_video_token_pricing"
+				? nested.includeAudio
+				: nested.generate_audio;
+		if (typeof audio === "boolean") {
+			return audio;
+		}
+	}
+	return null;
+}
+
 function hasPendingVideoBilling(job: VideoJobRecord): boolean {
 	return (
 		isBytedanceVideoProvider(job.usedProvider) &&
@@ -3173,14 +3395,16 @@ async function deferVideoJobBilling(
 		previousCount >= 0
 			? previousCount + 1
 			: 1;
-	const quarantined = retryCount >= VIDEO_JOB_MAX_BILLING_DEFERRALS;
+	// Out of retries: complete the job and let finalization bill it from the
+	// list-price fallback (see getByteDanceVideoBilling).
+	const fallback = retryCount >= VIDEO_JOB_MAX_BILLING_DEFERRALS;
 	const now = new Date();
 	const deferred = await db
 		.update(tables.videoJob)
 		.set({
-			status: quarantined ? "completed" : "in_progress",
-			progress: quarantined ? 100 : job.progress,
-			completedAt: quarantined
+			status: fallback ? "completed" : "in_progress",
+			progress: fallback ? 100 : job.progress,
+			completedAt: fallback
 				? (parseTimestamp(status?.completed_at) ?? job.completedAt ?? now)
 				: null,
 			contentUrl: status
@@ -3194,7 +3418,7 @@ async function deferVideoJobBilling(
 			cost: null,
 			videoOutputCost: null,
 			lastPolledAt: now,
-			nextPollAt: quarantined
+			nextPollAt: fallback
 				? now
 				: new Date(
 						now.getTime() + calculateNextVideoPollErrorDelayMs(retryCount),
@@ -3202,8 +3426,8 @@ async function deferVideoJobBilling(
 			pollAttemptCount: job.pollAttemptCount + 1,
 			upstreamStatusResponse: {
 				...status,
-				llmgateway_billing_pending: true,
-				llmgateway_billing_quarantined: quarantined,
+				llmgateway_billing_pending: !fallback,
+				llmgateway_billing_fallback: fallback,
 				llmgateway_billing_retry_count: retryCount,
 				llmgateway_last_billing_error: error.message,
 			},
@@ -3225,10 +3449,10 @@ async function deferVideoJobBilling(
 		retryCount,
 		error: error.message,
 	};
-	if (quarantined) {
-		logger.error(
-			"Video billing quarantined; manual reconciliation required",
-			error,
+	if (fallback) {
+		// Billed by the terminal-job sweep at the end of this poll tick.
+		logger.warn(
+			"Billing completed video from list price; upstream usage unavailable",
 			context,
 		);
 	} else {
@@ -3256,6 +3480,11 @@ function matchVideoJobSnapshot(job: VideoJobRecord) {
 			: isNull(tables.videoJob.lastPolledAt),
 	);
 }
+/**
+ * Legacy hold from before the list-price fallback: a quarantined job stays
+ * unbilled until released by setting `llmgateway_billing_fallback` and
+ * clearing `llmgateway_billing_quarantined`.
+ */
 function videoBillingNotQuarantined() {
 	return sql<boolean>`(${tables.videoJob.upstreamStatusResponse}->>'llmgateway_billing_quarantined') IS DISTINCT FROM 'true'`;
 }
@@ -3443,13 +3672,16 @@ function readTokenCount(value: unknown): number {
  */
 function getVideoTokenCosts(job: VideoJobRecord): VideoTokenCosts | null {
 	if (isBytedanceVideoProvider(job.usedProvider)) {
-		return {
-			promptTokens: 0,
-			completionTokens: getByteDanceVideoCompletionTokens(job),
-			reasoningTokens: 0,
-			inputCost: 0,
-			outputCost: 0,
-		};
+		const { completionTokens } = getByteDanceVideoBilling(job);
+		return completionTokens === null
+			? null
+			: {
+					promptTokens: 0,
+					completionTokens,
+					reasoningTokens: 0,
+					inputCost: 0,
+					outputCost: 0,
+				};
 	}
 	const mapping = getVideoMapping(job);
 	if (!mapping?.inputPrice && !mapping?.outputPrice) {

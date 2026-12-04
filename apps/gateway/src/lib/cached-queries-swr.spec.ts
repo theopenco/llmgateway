@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import {
 	redisClient,
+	resetSwrLocalMirrorClaims,
 	swrMirrorKey,
 	waitForSwrMirrorWrites,
 } from "@llmgateway/cache";
@@ -94,6 +95,7 @@ describe("cached-queries SWR integration", () => {
 
 		// Flush redis so SWR + Drizzle caches are fresh
 		await redisClient.flushdb();
+		resetSwrLocalMirrorClaims();
 
 		// Seed test data
 		await db.insert(user).values({

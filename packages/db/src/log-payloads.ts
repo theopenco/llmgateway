@@ -53,6 +53,34 @@ export const contentFilterModerationErrorSchema = z.object({
 	message: z.string(),
 });
 
+/** Policy groups a verdict matched; mirrors CONTENT_FILTER_BLOCK_GROUPS. */
+const contentFilterBlockGroupsSchema = z.array(
+	z.enum(["csam", "sexual", "cyber"]),
+);
+
+export const contentFilterShadowVerdictSchema = z.object({
+	classifier: contentFilterClassifierSchema,
+	violation: z.boolean(),
+	flagged: z.boolean(),
+	matchedCategories: z.array(z.string()),
+	categoryScores: z.record(z.string(), z.number()),
+	matchedGroups: contentFilterBlockGroupsSchema.optional(),
+	moderationFailed: z.boolean(),
+	durationMs: z.number().nonnegative(),
+	classifierDurationMs: z.number().nonnegative().optional(),
+	classifierRequests: z.number().int().nonnegative().optional(),
+	imageDurationMs: z.number().nonnegative().optional(),
+	internalScope: z.enum(["full", "latest_turn"]).optional(),
+	moderationErrors: z.array(contentFilterModerationErrorSchema).optional(),
+});
+
+/** Which input a moderation result scored. */
+export const contentFilterInputTypeSchema = z.enum(["text", "image"]);
+
+export type ContentFilterInputType = z.infer<
+	typeof contentFilterInputTypeSchema
+>;
+
 export const gatewayContentFilterEvaluationSchema = z.object({
 	sampled: z.literal(true),
 	provider: z.string(),
@@ -69,6 +97,15 @@ export const gatewayContentFilterEvaluationSchema = z.object({
 	matchedCategories: z.array(z.string()),
 	// Highest score per category across every moderation result.
 	categoryScores: z.record(z.string(), z.number()),
+	// Policy groups the matched categories belong to; absent on older
+	// evaluations. With `blockGroups` set, only these decide `action`.
+	matchedGroups: contentFilterBlockGroupsSchema.optional(),
+	// Inputs whose moderation results matched, overall and per matched
+	// category. Set on violations only; absent on older evaluations.
+	matchedInputTypes: z.array(contentFilterInputTypeSchema).optional(),
+	categoryInputTypes: z
+		.record(z.string(), z.array(contentFilterInputTypeSchema))
+		.optional(),
 	moderationFailed: z.boolean(),
 	// Absent on evaluations written before the classifier became selectable;
 	// those all ran on OpenAI moderation.
@@ -89,8 +126,10 @@ export const gatewayContentFilterEvaluationSchema = z.object({
 	// Moderation calls that failed during the check, at most a handful; why
 	// `moderationFailed` is set. Absent on older evaluations and on clean checks.
 	moderationErrors: z.array(contentFilterModerationErrorSchema).optional(),
-	// Legacy: verdict of the removed shadow classifier, present only on older
-	// evaluations. It never changed `action`.
+	// Verdicts of the shadow classifiers that scored the same request in the
+	// background, one per classifier. They never change `action`.
+	shadows: z.array(contentFilterShadowVerdictSchema).optional(),
+	// Legacy: verdict of the single shadow classifier of older evaluations.
 	shadow: z
 		.object({
 			classifier: contentFilterClassifierSchema,
@@ -118,6 +157,9 @@ export type ContentFilterModerationError = z.infer<
 export type ModerationApiPayload = z.infer<typeof moderationApiPayloadSchema>;
 export type GatewayContentFilterResponse = z.infer<
 	typeof gatewayContentFilterResponseSchema
+>;
+export type ContentFilterShadowVerdict = z.infer<
+	typeof contentFilterShadowVerdictSchema
 >;
 export type GatewayContentFilterEvaluation = z.infer<
 	typeof gatewayContentFilterEvaluationSchema
