@@ -2111,6 +2111,7 @@ function makeChargeRefundedEvent(overrides: {
 				// true when the charge is fully refunded; false for a partial refund.
 				refunded: overrides.refunded ?? false,
 				amount: overrides.amount,
+				amount_captured: overrides.amount,
 				// Current Stripe API versions omit the invoice link on the charge.
 				invoice: null,
 			},
@@ -2691,9 +2692,11 @@ describe("handleChargeRefunded — credit top-up after a declined attempt", () =
 		const refunds = await db.query.transaction.findMany({
 			where: { organizationId: { eq: ORG_ID }, type: { eq: "credit_refund" } },
 		});
-		expect(refunds.map((r) => r.stripeRefundId).sort()).toEqual([
-			"re_topup_a",
-			"re_topup_b",
+		expect(
+			refunds.map((r) => [r.stripeRefundId, r.description]).sort(),
+		).toEqual([
+			["re_topup_a", "Credit refund: $20.00 (20.0% of original purchase)"],
+			["re_topup_b", "Credit refund: $30.00 (30.0% of original purchase)"],
 		]);
 		const org = await db.query.organization.findFirst({
 			where: { id: { eq: ORG_ID } },

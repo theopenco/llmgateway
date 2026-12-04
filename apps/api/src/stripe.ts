@@ -4108,7 +4108,7 @@ export async function handleChargeRefunded(
 		// Enterprise fees may be in a zero- or three-decimal currency.
 		const refundAmount = stripeMinorUnitsToDecimal(
 			refund.amount,
-			originalTransaction.currency,
+			refund.currency ?? originalTransaction.currency,
 		);
 		const refundRatio = originalAmount.gt(0)
 			? refundAmount.div(originalAmount)
@@ -4135,7 +4135,7 @@ export async function handleChargeRefunded(
 					stripeRefundId: refund.id,
 					relatedTransactionId: originalTransaction.id,
 					refundReason: refund.reason ?? null,
-					description: `${isEnterpriseFee ? "Enterprise license fee refund" : "Credit refund"}: ${originalTransaction.currency === "USD" ? `${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`,
+					description: `${isEnterpriseFee ? "Enterprise license fee refund" : "Credit refund"}: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`,
 				})
 				.onConflictDoNothing({
 					target: tables.transaction.stripeRefundId,
@@ -4196,13 +4196,13 @@ export async function handleChargeRefunded(
 	// Full-refund side effects run once: in the delivery that booked the newest
 	// refund, judged by the refunds on the charge now rather than the event's
 	// possibly stale snapshot.
-	const refundedCents = activeRefunds.reduce(
+	const refundedMinorUnits = activeRefunds.reduce(
 		(sum, refund) => sum + refund.amount,
 		0,
 	);
 	const fullyRefunded =
 		booked.some(({ refund }) => refund.id === newestRefund.id) &&
-		(charge.refunded || refundedCents >= charge.amount);
+		(charge.refunded || refundedMinorUnits >= charge.amount_captured);
 
 	// A full refund of a Reset Pass claws back one unredeemed pass from the
 	// tier-bound inventory the purchase granted, clamped at zero when the pass
