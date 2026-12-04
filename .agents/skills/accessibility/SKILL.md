@@ -18,7 +18,7 @@ Adapted from addyosmani/web-quality-skills (MIT). Target WCAG 2.2 AA.
 
 ## Workflow
 
-1. Run a live Lighthouse Accessibility audit: Chrome DevTools MCP `lighthouse_audit`, navigation mode for public pages, snapshot mode for signed-in or stateful dashboard pages. Fallback: `npx lighthouse <url> --only-categories=accessibility` or `npx @axe-core/cli <url>`.
+1. Run a live Lighthouse Accessibility audit: Chrome DevTools MCP `lighthouse_audit`, navigation mode for public pages, snapshot mode for signed-in or stateful dashboard pages. Fallback: `npx lighthouse <url> --only-categories=accessibility` or `npx @axe-core/cli <url>`. These start signed out: for dashboard pages pass the session to Lighthouse with `--extra-headers '{"Cookie":"<session>"}'` and confirm the report's final URL is not the login page. They cannot keep open dialogs, so audit those with the MCP.
 2. Map failed nodes to their component; don't grep the repo for generic patterns.
 3. Inspect the accessibility tree (`take_snapshot`) for names, roles, states, landmarks and headings, then run the flow by keyboard.
 4. Fix the source, then re-run the same audit and the manual pass.
@@ -27,7 +27,7 @@ Automated tools catch only a subset: a score of 100 is not WCAG conformance.
 
 ## Rules
 
-- Prefer native elements (`button`, `a href`, `input` with `label`) over ARIA roles on a `div`. Never add key handlers to a native button.
+- Prefer native elements (`button`, `a href`, `input` with `label`) over ARIA roles on a `div`. Never add Enter or Space handlers to a native button; it already activates on them. Other keys (toolbar arrow keys) are fine.
 - Every input has a programmatic label. Errors set `aria-invalid` and `aria-describedby`, are announced via `role="alert"` or `aria-live`, and submit focuses the first error.
 - Contrast: 4.5:1 for normal text, 3:1 for large text, UI components and focus indicators. Never convey state by color alone.
 - Never remove focus outlines without a `focus-visible:` replacement.

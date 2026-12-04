@@ -74,8 +74,9 @@ it without asking; it ends when checks are green and no thread is open.
    intended behaviour and `REVIEW.md`, not your reasoning. Each reads
    `gh pr diff <n>`, fixes what it finds, runs affected tests and lint, and
    pushes to the same PR: one after another on a shared branch, or from
-   separate worktrees that `git fetch origin <branch> && git rebase origin/<branch>`
-   right before `git push origin HEAD:<branch>`, never force-pushing.
+   separate worktrees (each set up by step 1) that `git pull --rebase` right
+   before `git push`, never force-pushing. Both use the upstream that
+   `gh pr checkout` set, so fork PRs work.
 5. **CI.** `gh pr checks <n>`; fix failures (`gh run view <id> --log-failed`),
    push, and repeat from step 3, since CodeRabbit can open threads after each
    push.
