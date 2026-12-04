@@ -202,14 +202,14 @@ export function ConnectorsDialog() {
 								key={connector.id}
 								className="border-border/70 border-b py-4 last:border-0"
 							>
-								<div className="flex items-center gap-3">
+								<div className="flex flex-wrap items-center gap-x-3 gap-y-2">
 									<div
 										aria-hidden="true"
 										className="bg-muted text-foreground flex size-10 shrink-0 items-center justify-center rounded-xl border text-sm font-semibold"
 									>
 										{connector.name.slice(0, 2)}
 									</div>
-									<div className="min-w-0 flex-1">
+									<div className="min-w-0 flex-1 basis-[calc(100%-3.25rem)] sm:basis-0">
 										<h3 className="text-sm font-medium">{connector.name}</h3>
 										<p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
 											{connector.description}
@@ -217,6 +217,7 @@ export function ConnectorsDialog() {
 									</div>
 									{connector.connected ? (
 										<Switch
+											className="ml-13 sm:ml-0"
 											aria-label={`Use ${connector.name} in chats`}
 											checked={connector.available && connector.enabled}
 											disabled={!connector.available || mutation.isPending}
@@ -232,6 +233,7 @@ export function ConnectorsDialog() {
 										<Button
 											variant="outline"
 											size="sm"
+											className="ml-13 sm:ml-0"
 											disabled={
 												!connector.available ||
 												mutation.isPending ||
