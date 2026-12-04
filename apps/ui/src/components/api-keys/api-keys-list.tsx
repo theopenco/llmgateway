@@ -290,15 +290,15 @@ function ManagedPlaygroundCard({
 	return (
 		<div className="border rounded-lg p-3 space-y-3">
 			<div className="flex items-start justify-between gap-3">
-				<div className="flex items-center gap-2">
+				<div className="flex min-w-0 flex-wrap items-center gap-2">
 					<h3 className="font-medium text-sm">{managedKeyLabel(apiKey)}</h3>
 					<Badge variant="outline">Managed</Badge>
 					<StatusBadge status={apiKey.status} />
 				</div>
-				<Button variant="ghost" size="sm" asChild>
+				<Button variant="ghost" size="sm" className="shrink-0" asChild>
 					<Link href={statisticsUrl} prefetch={true}>
-						<BarChart3Icon className="mr-2 h-4 w-4" />
-						Statistics
+						<BarChart3Icon className="h-4 w-4 sm:mr-2" />
+						<span className="sr-only sm:not-sr-only">Statistics</span>
 					</Link>
 				</Button>
 			</div>

@@ -481,7 +481,7 @@ export const Navbar = ({
 			<SystemBannerBar banner={systemBanner} />
 			<nav
 				data-state={menuState && "active"}
-				className={cn("z-20 w-full px-2 group", sticky && "fixed")}
+				className={cn("relative z-50 w-full px-2 group", sticky && "fixed")}
 			>
 				<div
 					className={cn(

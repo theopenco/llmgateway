@@ -501,8 +501,8 @@ function formatPrice(
 	if (discountNum > 0) {
 		const discountedPrice = (priceNum * 1e6 * (1 - discountNum)).toFixed(2);
 		return (
-			<div className="flex flex-col items-end">
-				<div className="flex items-center gap-1">
+			<div className="flex max-w-full flex-col items-end">
+				<div className="flex flex-wrap items-center justify-end gap-x-1">
 					<span className="line-through text-muted-foreground text-xs">
 						${originalPrice}
 					</span>
@@ -3167,10 +3167,15 @@ export function AllModels({
 				<div
 					className={cn("container mx-auto px-4 pb-8 space-y-6", {
 						"pt-40": children,
+						"px-0 sm:px-4": hideHeader,
 					})}
 				>
 					<TooltipProvider delayDuration={300} skipDelayDuration={100}>
-						<div className="container mx-auto py-8 space-y-6">
+						<div
+							className={cn("container mx-auto py-8 space-y-6", {
+								"py-4 sm:py-8": hideHeader,
+							})}
+						>
 							{!hideHeader && (
 								<div className="flex items-start md:items-center justify-between flex-col md:flex-row gap-4">
 									<div>
