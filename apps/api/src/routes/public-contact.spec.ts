@@ -166,7 +166,7 @@ async function submitWith(answers: { seats: string; needs: string[] }) {
 }
 
 test.each([
-	{ seats: "1-2", needs: ["sso"] },
+	{ seats: "1-3", needs: ["sso"] },
 	{ seats: "11-25", needs: ["gateway_api", "embed"] },
 ])(
 	"an inquiry the free plan covers never reaches sales (%o)",
@@ -182,8 +182,20 @@ test.each([
 	},
 );
 
+test("legacy seat buckets from forms opened before a deploy still work", async () => {
+	expect((await submitWith({ seats: "1-2", needs: ["sso"] })).status).toBe(400);
+	expect((await submitWith({ seats: "3-10", needs: ["sso"] })).status).toBe(
+		200,
+	);
+	const rows = await db
+		.select({ seats: tables.enterpriseContactSubmission.seats })
+		.from(tables.enterpriseContactSubmission)
+		.where(eq(tables.enterpriseContactSubmission.email, inquiry.email));
+	expect(rows.map((r) => r.seats).sort()).toEqual(["1-3", "4-10"]);
+});
+
 test("reselling alone goes to sales, since it needs written permission", async () => {
-	expect((await submitWith({ seats: "3-10", needs: ["resell"] })).status).toBe(
+	expect((await submitWith({ seats: "4-10", needs: ["resell"] })).status).toBe(
 		200,
 	);
 });

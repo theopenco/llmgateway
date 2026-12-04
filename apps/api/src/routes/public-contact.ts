@@ -24,10 +24,11 @@ import {
 } from "@llmgateway/shared/email";
 import { normalizeEmail } from "@llmgateway/shared/email-unsubscribe";
 import {
+	ACCEPTED_ENTERPRISE_CONTACT_SEATS,
 	ENTERPRISE_CONTACT_NEEDS,
-	ENTERPRISE_CONTACT_SEATS,
 	enterpriseContactFreePlanReason,
 	enterpriseContactNeedLabels,
+	normalizeEnterpriseContactSeats,
 } from "@llmgateway/shared/enterprise-contact";
 
 import type { ServerTypes } from "@/vars.js";
@@ -43,7 +44,7 @@ const contactFormSchema = z.object({
 	email: z.string().email("Invalid email address"),
 	country: z.string().min(1, "Please select a country").max(100).optional(),
 	size: z.string().min(1, "Please select company size").max(100),
-	seats: z.enum(ENTERPRISE_CONTACT_SEATS).optional(),
+	seats: z.enum(ACCEPTED_ENTERPRISE_CONTACT_SEATS).optional(),
 	needs: z
 		.array(z.enum(ENTERPRISE_CONTACT_NEEDS))
 		.max(ENTERPRISE_CONTACT_NEEDS.length)
@@ -206,6 +207,7 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 		country:
 			body.country ?? getCountryFromHeaders(c.req.raw.headers) ?? "Unknown",
 		message: body.message?.trim() ?? "",
+		seats: body.seats ? normalizeEnterpriseContactSeats(body.seats) : undefined,
 		needs: body.needs ? [...new Set(body.needs)] : undefined,
 	};
 	const ipAddress = getClientIpFromContext(c);

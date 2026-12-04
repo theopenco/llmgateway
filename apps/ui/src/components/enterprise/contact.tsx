@@ -76,8 +76,8 @@ type ContactFormData = z.infer<typeof contactFormSchema>;
 
 const freePlanCopy: Record<FreePlanReason, { title: string; body: string }> = {
 	seats: {
-		title: "Teams under 3 seats don't need Enterprise",
-		body: `The free plan already gives you every model, routing, fallbacks, and cost tracking. Enterprise is priced from ${MARKETING_STATS.enterpriseSmallTeamPrice} a year for small teams, so it rarely pays off below 3 seats.`,
+		title: "Teams of up to 3 seats don't need Enterprise",
+		body: `The free plan already gives you every model, routing, fallbacks, and cost tracking. Enterprise is priced from ${MARKETING_STATS.enterpriseSmallTeamPrice} a year for small teams, so it rarely pays off at 3 seats or fewer.`,
 	},
 	needs: {
 		title: "You don't need Enterprise for that",
