@@ -4042,8 +4042,12 @@ export async function handleChargeRefunded(
 
 	// Use the latest refund's amount, not charge.amount_refunded, which is the
 	// cumulative total refunded on the charge and over-counts on every refund
-	// after the first.
-	const refundAmountInDollars = latestRefund.amount / 100;
+	// after the first. Enterprise fees may be in a zero- or three-decimal
+	// currency, so convert with the currency's minor units.
+	const refundAmountInDollars = stripeMinorUnitsToDecimal(
+		latestRefund.amount,
+		originalTransaction.currency,
+	).toNumber();
 	const originalAmount = Number.parseFloat(originalTransaction.amount ?? "0");
 	const originalCreditAmount = Number.parseFloat(
 		originalTransaction.creditAmount ?? "0",

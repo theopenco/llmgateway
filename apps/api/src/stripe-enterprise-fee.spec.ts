@@ -484,6 +484,36 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 		error.mockRestore();
 	});
 
+	test("converts a zero-decimal currency refund with its minor units", async () => {
+		await handleInvoicePaymentSucceeded(
+			paidEvent(makeInvoice({ currency: "jpy" })),
+		);
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [{ id: "re_enterprise_jpy", amount: 210000, reason: null }],
+		});
+
+		await handleChargeRefunded({
+			data: {
+				object: {
+					id: "ch_enterprise_001",
+					payment_intent: PI_ID,
+					amount: 210000,
+					amount_refunded: 210000,
+					refunded: true,
+				},
+			},
+		} as unknown as Stripe.ChargeRefundedEvent);
+
+		const refund = await db.query.transaction.findFirst({
+			where: { type: { eq: "credit_refund" } },
+		});
+		expect(refund).toMatchObject({ amount: "210000", currency: "JPY" });
+		const creditNote = invoiceMock.generateAndEmailInvoice.mock.calls.find(
+			([data]) => data.documentType === "credit_note",
+		);
+		expect(creditNote?.[0]).toMatchObject({ refundPercentage: 100 });
+	});
+
 	test("a refund emails a credit note and leaves credits alone", async () => {
 		await handleInvoicePaymentSucceeded(paidEvent(makeInvoice()));
 		stripeMock.refunds.list.mockResolvedValue({
