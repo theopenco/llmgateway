@@ -2,7 +2,7 @@
 
 import { Menu, X } from "lucide-react";
 import Link from "next/link";
-import { useState } from "react";
+import { useState, useRef } from "react";
 
 import { ThemeToggle } from "@/components/landing/theme-toggle";
 import { Button } from "@/components/ui/button";
@@ -28,9 +28,18 @@ export function Header() {
 	const { user, isLoading } = useUser();
 	const isAuthenticated = !!user && !isLoading;
 	const [menuOpen, setMenuOpen] = useState(false);
+	const menuButtonRef = useRef<HTMLButtonElement>(null);
 
 	return (
-		<header className="border-b border-border/50">
+		<header
+			className="border-b border-border/50"
+			onKeyDown={(event) => {
+				if (event.key === "Escape" && menuOpen) {
+					setMenuOpen(false);
+					menuButtonRef.current?.focus();
+				}
+			}}
+		>
 			<div className="container mx-auto px-4 py-4 flex items-center justify-between gap-4">
 				<div className="flex min-w-0 items-center gap-2">
 					<Link href="/" className="flex shrink-0 items-center gap-2">
@@ -90,6 +99,7 @@ export function Header() {
 
 				{/* Mobile menu button */}
 				<button
+					ref={menuButtonRef}
 					type="button"
 					onClick={() => setMenuOpen(!menuOpen)}
 					className="lg:hidden p-2 -mr-2"
