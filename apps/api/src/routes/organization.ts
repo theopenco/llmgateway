@@ -79,6 +79,7 @@ import {
 	invalidateOrganizationsCache,
 } from "@llmgateway/db";
 import {
+	DATA_PROTECTION_POLICY_KEYS,
 	GATEWAY_WEB_SEARCH_ENGINE_IDS,
 	getProviderCountries,
 } from "@llmgateway/models";
@@ -834,10 +835,24 @@ organization.openapi(updateOrganization, async (c) => {
 				"compliance",
 			)
 		) {
-			throw new HTTPException(403, {
-				message:
-					"Provider compliance policies are not included in your enterprise plan",
-			});
+			// Data-protection controls stay available without the compliance
+			// feature; everything else in the policy needs it.
+			const unsupportedKeys = Object.entries(providerCompliancePolicy)
+				.filter(([key, value]) => {
+					if (
+						key === "enabled" ||
+						(DATA_PROTECTION_POLICY_KEYS as readonly string[]).includes(key)
+					) {
+						return false;
+					}
+					return Array.isArray(value) ? value.length > 0 : Boolean(value);
+				})
+				.map(([key]) => key);
+			if (unsupportedKeys.length > 0) {
+				throw new HTTPException(403, {
+					message: `These compliance settings are not included in your plan: ${unsupportedKeys.join(", ")}`,
+				});
+			}
 		}
 	}
 

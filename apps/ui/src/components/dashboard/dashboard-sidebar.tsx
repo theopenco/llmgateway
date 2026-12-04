@@ -258,10 +258,14 @@ export const ORGANIZATION_NAVIGATION: readonly {
 		enterpriseFeature: "guardrails",
 	},
 	{
+		// Not enterprise-gated: the data-protection controls on this page (GDPR,
+		// prompt training, prompt logging, stealth providers, headquarters) are
+		// available on every plan. Only the certification requirements and the
+		// allow/block lists inside it are Enterprise, and the page badges those
+		// individually.
 		href: "org/compliance",
 		label: "Compliance",
 		icon: AnimatedBadgeCheck,
-		enterpriseFeature: "compliance",
 	},
 	{
 		href: "org/security-events",
