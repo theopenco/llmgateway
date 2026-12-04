@@ -42,7 +42,7 @@ export function EscapeBoard({ state, thinking, className }: EscapeBoardProps) {
 			)}
 			style={
 				{
-					"--tile": `clamp(20px, min(calc(100cqw / ${state.width + 1}), 6.4vh), 44px)`,
+					"--tile": `clamp(14px, min(calc(100cqw / ${state.width + 1}), 6.4vh), 44px)`,
 				} as React.CSSProperties
 			}
 		>

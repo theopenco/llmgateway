@@ -916,7 +916,9 @@ function OnboardingContent() {
 									className="border-border mt-3 flex items-center justify-between gap-3 rounded-lg border px-4 py-3"
 								>
 									<div className="min-w-0">
-										<div className="font-medium">{claim.providerName}</div>
+										<div className="font-medium break-words">
+											{claim.providerName}
+										</div>
 										<div className="text-muted-foreground font-mono text-xs break-all">
 											{claim.providerId} · {claim.customBaseUrl}
 										</div>

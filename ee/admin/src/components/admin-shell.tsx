@@ -399,7 +399,7 @@ export function AdminShell({
 												className="group-data-[collapsible=icon]:justify-center"
 											>
 												<Icon className="h-4 w-4" />
-												<span className="group-data-[collapsible=icon]:hidden">
+												<span className="group-data-[collapsible=icon]:sr-only">
 													{item.label}
 												</span>
 											</SidebarMenuButton>

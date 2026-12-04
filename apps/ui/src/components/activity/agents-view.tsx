@@ -531,7 +531,7 @@ function AgentCard({
 					</p>
 				</div>
 			</div>
-			<div className="mt-4 grid grid-cols-3 gap-3 border-t border-border/40 pt-3 *:min-w-0 [&_p]:truncate">
+			<div className="mt-4 grid grid-cols-3 gap-3 border-t border-border/40 pt-3 *:min-w-0 [&_p]:break-words">
 				<div>
 					<p className="text-[11px] uppercase tracking-wider text-muted-foreground/60">
 						Requests
@@ -607,7 +607,7 @@ function ModelCard({
 					<Cpu className="h-5 w-5" />
 				</div>
 			</div>
-			<div className="mt-4 grid grid-cols-3 gap-3 border-t border-border/40 pt-3 *:min-w-0 [&_p]:truncate">
+			<div className="mt-4 grid grid-cols-3 gap-3 border-t border-border/40 pt-3 *:min-w-0 [&_p]:break-words">
 				<div>
 					<p className="text-[11px] uppercase tracking-wider text-muted-foreground/60">
 						Requests

@@ -86,7 +86,7 @@ function MobileMenu({
 					<Menu className="size-5" />
 				</Button>
 			</SheetTrigger>
-			<SheetContent side="right" className="w-72 gap-0 p-0">
+			<SheetContent side="right" className="w-72 gap-0 overflow-y-auto p-0">
 				<SheetHeader className="border-b px-5 py-4">
 					<SheetTitle className="flex items-center gap-2.5">
 						<Logo className="size-6" />
