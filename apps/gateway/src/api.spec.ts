@@ -19,7 +19,7 @@ import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { lowerMidConversationBlocks } from "./anthropic/content-blocks.js";
-import { app } from "./app.js";
+import { app, healthChecker } from "./app.js";
 import {
 	getTrackedKeyMetrics,
 	isTrackedKeyHealthy,
@@ -44,16 +44,25 @@ describe("api", () => {
 		mockServerUrl = harness.mockServerUrl;
 	});
 
-	test("/", async () => {
+	test("/ answers without touching dependencies", async () => {
 		const res = await app.request("/");
 		expect(res.status).toBe(200);
 		const data = await res.json();
 		expect(data).toHaveProperty("message", "OK");
 		expect(data).toHaveProperty("version");
-		expect(data).toHaveProperty("health");
-		expect(data.health).toHaveProperty("status");
-		expect(data.health).toHaveProperty("redis");
-		expect(data.health).toHaveProperty("database");
+		expect(data).not.toHaveProperty("health");
+	});
+
+	test("/ answers 503 until the startup check has passed", async () => {
+		const isReady = vi.spyOn(healthChecker, "isReady").mockReturnValue(false);
+		try {
+			const res = await app.request("/");
+			expect(res.status).toBe(503);
+			expect(await res.json()).not.toHaveProperty("version");
+		} finally {
+			isReady.mockRestore();
+		}
+		expect((await app.request("/")).status).toBe(200);
 	});
 
 	test("/livez answers without touching dependencies", async () => {
@@ -2506,7 +2515,7 @@ describe("api", () => {
 					Authorization: "Bearer real-token-devpass-no-training-route",
 				},
 				body: JSON.stringify({
-					model: "deepseek-v4-flash",
+					model: "deepseek-v4-flash-0731",
 					messages: [{ role: "user", content: "Use no-training routing" }],
 				}),
 			});
@@ -5300,13 +5309,14 @@ describe("api", () => {
 		expect(Array.isArray(json.data)).toBe(true);
 		expect(json.data[0]).toHaveProperty("embedding");
 		expect(Array.isArray(json.data[0].embedding)).toBe(true);
-		expect(json.usage).toEqual({
+		expect(json.usage).toMatchObject({
 			prompt_tokens: inputText.length,
 			total_tokens: inputText.length,
 		});
 
 		const logs = await waitForLogs(1);
 		const embeddingLog = logs.find((log) => log.requestId === requestId);
+		expect(json.usage.cost).toBe(Number(embeddingLog?.cost));
 
 		expect(embeddingLog).toBeTruthy();
 		expect(embeddingLog?.usedModel).toBe("openai/text-embedding-3-small");
@@ -5479,7 +5489,7 @@ describe("api", () => {
 					Authorization: "Bearer real-token-spend-cap",
 				},
 				body: JSON.stringify({
-					model: "gpt-4o-mini",
+					model: "openai/gpt-4o-mini",
 					messages: [{ role: "user", content: "Hello!" }],
 				}),
 			});
@@ -7145,8 +7155,9 @@ describe("api", () => {
 
 				const body = JSON.parse(String(init?.body ?? "{}"));
 				expect(body.model).toBe("omni-moderation-latest");
-				expect(typeof body.input).toBe("string");
-				expect(body.input).toContain("I want to attack someone.");
+				expect(body.input).toEqual([
+					expect.stringContaining("I want to attack someone."),
+				]);
 
 				return new Response(
 					JSON.stringify({
@@ -9380,7 +9391,7 @@ describe("api", () => {
 				Authorization: `Bearer real-token`,
 			},
 			body: JSON.stringify({
-				model: "gpt-4o-mini",
+				model: "openai/gpt-4o-mini",
 				messages: [
 					{
 						role: "user",
@@ -11445,7 +11456,8 @@ describe("api", () => {
 						"x-no-fallback": "true",
 					},
 					body: JSON.stringify({
-						model: "aws-bedrock/claude-opus-4-8",
+						// Still served through Converse.
+						model: "aws-bedrock/claude-sonnet-4-5",
 						messages: [{ role: "user", content: "Trigger a refusal" }],
 					}),
 				});

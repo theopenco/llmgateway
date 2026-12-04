@@ -18,6 +18,7 @@ export const ATTESTED_KEYS = [
 	"gdpr",
 	"soc2",
 	"iso27001",
+	"hipaa",
 ] as const satisfies readonly (keyof AirworthyAttestedProfile)[];
 
 export type AttestedKey = (typeof ATTESTED_KEYS)[number];
@@ -40,6 +41,7 @@ export const attestedProfileSchema = z.object({
 	gdpr: z.boolean().nullable(),
 	soc2: z.union([z.literal(0), z.literal(1), z.literal(2)]).nullable(),
 	iso27001: z.boolean().nullable(),
+	hipaa: z.boolean().nullable(),
 });
 
 export function attestedFromProfile(
@@ -54,7 +56,13 @@ export function attestedFromProfile(
 		gdpr: profile.gdpr,
 		soc2: profile.soc2,
 		iso27001: profile.iso27001,
+		hipaa: profile.hipaa,
 	};
+}
+
+/** A stored snapshot in the current shape: a claim it predates reads as not stated. */
+export function attestedSnapshot(attested: AirworthyAttestedProfile) {
+	return { ...attested, hipaa: attested.hipaa ?? null };
 }
 
 export const ATTESTED_LABELS: Record<AttestedKey, string> = {
@@ -66,6 +74,7 @@ export const ATTESTED_LABELS: Record<AttestedKey, string> = {
 	gdpr: "GDPR status",
 	soc2: "SOC 2 status",
 	iso27001: "ISO 27001 status",
+	hipaa: "HIPAA status",
 };
 
 export function describeAttestedKeys(keys: readonly AttestedKey[]): string {
@@ -84,7 +93,9 @@ export function driftedKeys(
 	attested: AirworthyAttestedProfile,
 	profile: CarrierProfile,
 ): AttestedKey[] {
-	return ATTESTED_KEYS.filter((key) => attested[key] !== profile[key]);
+	return ATTESTED_KEYS.filter(
+		(key) => (attested[key] ?? null) !== profile[key],
+	);
 }
 
 export type CertificationState = "valid" | "expired" | "drifted";
@@ -142,6 +153,6 @@ export function publicCertification(
 		certificateNumber: certification.certificateNumber,
 		issuedAt: certification.issuedAt.toISOString(),
 		expiresAt: certification.expiresAt.toISOString(),
-		attested: certification.attested,
+		attested: attestedSnapshot(certification.attested),
 	};
 }

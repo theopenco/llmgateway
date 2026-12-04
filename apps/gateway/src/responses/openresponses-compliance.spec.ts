@@ -2,8 +2,14 @@ import { describe, it, expect } from "vitest";
 import { z } from "zod";
 
 import { compactRequestSchema, responsesRequestSchema } from "./schemas.js";
-import { convertChatResponseToCompaction } from "./tools/convert-chat-to-compaction.js";
-import { convertChatResponseToResponses } from "./tools/convert-chat-to-responses.js";
+import {
+	convertChatResponseToCompaction,
+	normalizeOutputItem,
+} from "./tools/convert-chat-to-compaction.js";
+import {
+	convertChatResponseToResponses,
+	webSearchSourceUrls,
+} from "./tools/convert-chat-to-responses.js";
 import {
 	createCompletionEvents,
 	createResponseCreatedEvent,
@@ -35,11 +41,32 @@ const usageSchema = z
 	})
 	.passthrough();
 
+// OpenAI's URLCitation: every field is required.
+const urlCitationSchema = z
+	.object({
+		type: z.literal("url_citation"),
+		url: z.string(),
+		title: z.string(),
+		start_index: z.number(),
+		end_index: z.number(),
+	})
+	.passthrough();
+
 const outputTextContentSchema = z
 	.object({
 		type: z.literal("output_text"),
 		text: z.string(),
-		annotations: z.array(z.unknown()),
+		annotations: z.array(
+			z.union([
+				urlCitationSchema,
+				z
+					.object({ type: z.string() })
+					.passthrough()
+					.refine((v) => v.type !== "url_citation", {
+						message: "url_citation annotations must match urlCitationSchema",
+					}),
+			]),
+		),
 	})
 	.passthrough();
 
@@ -82,11 +109,41 @@ const reasoningOutputItemSchema = z
 	})
 	.passthrough();
 
+const VALIDATED_ITEM_TYPES = new Set([
+	"message",
+	"function_call",
+	"reasoning",
+	"web_search_call",
+]);
+
+const webSearchCallOutputItemSchema = z
+	.object({
+		type: z.literal("web_search_call"),
+		id: z.string(),
+		status: z.enum(["in_progress", "searching", "completed", "failed"]),
+		action: z
+			.object({
+				type: z.literal("search"),
+				query: z.string(),
+				sources: z
+					.array(z.object({ type: z.literal("url"), url: z.string() }))
+					.optional(),
+			})
+			.passthrough(),
+	})
+	.passthrough();
+
 const outputItemSchema = z.union([
 	messageOutputItemSchema,
 	functionCallOutputItemSchema,
 	reasoningOutputItemSchema,
-	z.object({ type: z.string() }).passthrough(),
+	webSearchCallOutputItemSchema,
+	z
+		.object({ type: z.string() })
+		.passthrough()
+		.refine((v) => !VALIDATED_ITEM_TYPES.has(v.type), {
+			message: "validated item types must match their own schema",
+		}),
 ]);
 
 const functionToolSchema = z
@@ -188,9 +245,152 @@ describe("Open Responses compliance: non-streaming response shape", () => {
 		usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
 	};
 
+	it.each([
+		["https://e.com/a?utm_source=openai", "https://e.com/a"],
+		["https://e.com/a?utm_source=openai&t=~x", "https://e.com/a?t=~x"],
+		["https://e.com/a?t=~x&utm_source=openai", "https://e.com/a?t=~x"],
+		[
+			"https://e.com/a?t=1&utm_source=openai&u=2#f",
+			"https://e.com/a?t=1&u=2#f",
+		],
+		["https://e.com/a?utm_source=openai#f", "https://e.com/a#f"],
+		[
+			"https://e.com/a?utm_source=openaix",
+			"https://e.com/a?utm_source=openaix",
+		],
+	])("matches %s to the source %s", (cited, source) => {
+		expect(webSearchSourceUrls([{ type: "url_citation", url: cited }])).toEqual(
+			[source],
+		);
+	});
+
 	it("emits all required ResponseResource fields with no echo request", () => {
 		const out = convertChatResponseToResponses(baseChat, "gpt-4o-mini");
 		expectValid(out, "basic response");
+	});
+
+	it("reports web search citations in the upstream format", () => {
+		const chat = {
+			...baseChat,
+			choices: [
+				{
+					index: 0,
+					message: {
+						role: "assistant",
+						content: "Hello!",
+						annotations: [
+							{
+								type: "url_citation",
+								url_citation: {
+									url: "https://example.com/cited",
+									title: "Cited",
+									start_index: 0,
+									end_index: 5,
+								},
+							},
+							{
+								type: "url_citation",
+								url_citation: { url: "https://example.com/read" },
+							},
+						],
+					},
+					finish_reason: "stop",
+				},
+			],
+		};
+
+		const plain = convertChatResponseToResponses(chat, "gpt-4o-mini");
+		expectValid(plain, "web search response");
+		const { title: _title, ...untitled } = (
+			plain.output[1]!.content as Array<{
+				annotations: Array<Record<string, unknown>>;
+			}>
+		)[0]!.annotations[0]!;
+		expect(
+			responseResourceSchema.safeParse({
+				...plain,
+				output: [
+					plain.output[0],
+					{
+						...plain.output[1],
+						content: [
+							{ type: "output_text", text: "Hello!", annotations: [untitled] },
+						],
+					},
+				],
+			}).success,
+		).toBe(false);
+		expect(plain.output.map((o) => o.type)).toEqual([
+			"web_search_call",
+			"message",
+		]);
+		expect(plain.output[0]!.action).toEqual({ type: "search", query: "" });
+		expect(
+			(plain.output[1]!.content as Array<{ annotations: unknown[] }>)[0]!
+				.annotations,
+		).toEqual([
+			{
+				type: "url_citation",
+				url: "https://example.com/cited",
+				title: "Cited",
+				start_index: 0,
+				end_index: 5,
+			},
+			{
+				type: "url_citation",
+				url: "https://example.com/read",
+				title: "https://example.com/read",
+				start_index: 0,
+				end_index: 0,
+			},
+		]);
+
+		const withSources = convertChatResponseToResponses(
+			chat,
+			"gpt-4o-mini",
+			undefined,
+			{ include: ["web_search_call.action.sources"] },
+		);
+		const utm = convertChatResponseToResponses(
+			{
+				...chat,
+				choices: [
+					{
+						...chat.choices[0]!,
+						message: {
+							...chat.choices[0]!.message,
+							annotations: [
+								{
+									type: "url_citation",
+									url_citation: {
+										url: "https://example.com/read?utm_source=openai",
+										title: "Read",
+										start_index: 0,
+										end_index: 5,
+									},
+								},
+								...chat.choices[0]!.message.annotations,
+							],
+						},
+					},
+				],
+			},
+			"gpt-4o-mini",
+			undefined,
+			{ include: ["web_search_call.action.sources"] },
+		);
+		expect(
+			(utm.output[0]!.action as { sources: unknown[] }).sources,
+		).toHaveLength(2);
+
+		expect(withSources.output[0]!.action).toEqual({
+			type: "search",
+			query: "",
+			sources: [
+				{ type: "url", url: "https://example.com/cited" },
+				{ type: "url", url: "https://example.com/read" },
+			],
+		});
 	});
 
 	it("echoes request fields (tools, tool_choice, instructions, temperature, etc.)", () => {
@@ -389,6 +589,161 @@ describe("Open Responses compliance: streaming response shape", () => {
 			(o: Record<string, unknown>) => o.type === "message",
 		);
 		expect(msg.content[0].annotations).toEqual([]);
+	});
+
+	it("keeps citations that arrive before the answer text", () => {
+		const state = createStreamingState("claude-sonnet-4-6", "resp_stream_cite");
+		const citation = {
+			type: "url_citation",
+			url_citation: { url: "https://example.com/a", title: "A" },
+		};
+		const early = processStreamChunk(
+			{ choices: [{ delta: { annotations: [citation] } }] },
+			state,
+		);
+		expect(early.map((e) => e.event)).toEqual([
+			"response.output_item.added",
+			"response.web_search_call.in_progress",
+			"response.web_search_call.searching",
+		]);
+
+		const deltaEvents = processStreamChunk(
+			{ choices: [{ delta: { content: "Hello" } }] },
+			state,
+		);
+		expect(deltaEvents.slice(0, 2).map((e) => e.event)).toEqual([
+			"response.web_search_call.completed",
+			"response.output_item.done",
+		]);
+		const added = deltaEvents.filter(
+			(e) => e.event === "response.output_text.annotation.added",
+		);
+		expect(added).toHaveLength(1);
+		expect(JSON.parse(added[0].data).annotation).toEqual({
+			type: "url_citation",
+			url: "https://example.com/a",
+			title: "A",
+			start_index: 0,
+			end_index: 0,
+		});
+
+		processStreamChunk(
+			{
+				choices: [{ delta: {}, finish_reason: "stop" }],
+				usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+			},
+			state,
+		);
+		const completed = JSON.parse(
+			createCompletionEvents(state).find(
+				(e) => e.event === "response.completed",
+			)!.data,
+		);
+		expectValid(completed.response, "response.completed (early citation)");
+		const msg = completed.response.output.find(
+			(o: Record<string, unknown>) => o.type === "message",
+		);
+		expect(msg.content[0].annotations).toHaveLength(1);
+		expect(completed.response.output[0]).toMatchObject({
+			type: "web_search_call",
+			status: "completed",
+			action: { type: "search", query: "" },
+		});
+		expect(completed.response.output[0].action).not.toHaveProperty("sources");
+	});
+
+	it("reports sources first seen after the answer starts in a second item", () => {
+		const state = createStreamingState(
+			"claude-sonnet-4-6",
+			"resp_two_searches",
+			{
+				include: ["web_search_call.action.sources"],
+			},
+		);
+		const cite = (url: string) => ({
+			choices: [
+				{
+					delta: {
+						annotations: [{ type: "url_citation", url_citation: { url } }],
+					},
+				},
+			],
+		});
+		processStreamChunk(cite("https://example.com/a"), state);
+		processStreamChunk({ choices: [{ delta: { content: "Hello" } }] }, state);
+		processStreamChunk(cite("https://example.com/a"), state);
+		processStreamChunk(cite("https://example.com/b"), state);
+
+		const completed = JSON.parse(
+			createCompletionEvents(state).find(
+				(e) => e.event === "response.completed",
+			)!.data,
+		);
+		expectValid(completed.response, "response.completed (two searches)");
+		const searches = completed.response.output.filter(
+			(o: { type: string }) => o.type === "web_search_call",
+		);
+		expect(
+			searches.map((o: { action: { sources: Array<{ url: string }> } }) =>
+				o.action.sources.map((source) => source.url),
+			),
+		).toEqual([["https://example.com/a"], ["https://example.com/b"]]);
+		expect(
+			completed.response.output.map((o: { type: string }) => o.type),
+		).toEqual(["web_search_call", "message", "web_search_call"]);
+	});
+
+	it("reports a search whose citations arrive after the text at completion", () => {
+		const state = createStreamingState("gemini-3-flash", "resp_late_cite", {
+			include: ["web_search_call.action.sources"],
+		});
+		processStreamChunk({ choices: [{ delta: { content: "Hello" } }] }, state);
+		const late = processStreamChunk(
+			{
+				choices: [
+					{
+						delta: {
+							annotations: [
+								{
+									type: "url_citation",
+									url_citation: { url: "https://example.com/a" },
+								},
+								{
+									type: "url_citation",
+									url_citation: { url: "https://example.com/a" },
+								},
+							],
+						},
+						finish_reason: "stop",
+					},
+				],
+			},
+			state,
+		);
+		expect(late.map((e) => e.event)).toEqual([
+			"response.output_text.annotation.added",
+			"response.output_text.annotation.added",
+		]);
+
+		const events = createCompletionEvents(state);
+		const done = events.find(
+			(e) =>
+				e.event === "response.output_item.done" &&
+				JSON.parse(e.data).item.type === "web_search_call",
+		);
+		expect(JSON.parse(done!.data)).toMatchObject({
+			output_index: 1,
+			item: {
+				action: { sources: [{ type: "url", url: "https://example.com/a" }] },
+			},
+		});
+		const completed = JSON.parse(
+			events.find((e) => e.event === "response.completed")!.data,
+		);
+		expectValid(completed.response, "response.completed (late citation)");
+		expect(
+			completed.response.output.map((o: { type: string }) => o.type),
+		).toEqual(["message", "web_search_call"]);
 	});
 
 	it("response.created fills function tool strict with null when omitted", () => {
@@ -769,7 +1124,7 @@ describe("Open Responses compliance: compact endpoint", () => {
 		expect(out.usage.output_tokens_details.reasoning_tokens).toBe(12);
 	});
 
-	it("normalizes pass-through message items to the spec's Message shape (upstream compact-response fixture)", () => {
+	it("keeps user messages in the spec's Message shape and drops the summarized assistant turns (upstream compact-response fixture)", () => {
 		// Mirrors compliance-tests.ts compact-response test (id: "compact-response").
 		// Input messages omit id/status and use string content — without normalization
 		// these fail Message schema with `output.N: Invalid input`.
@@ -823,19 +1178,8 @@ describe("Open Responses compliance: compact endpoint", () => {
 			text: "We agreed to launch on Tuesday and notify support first.",
 		});
 
-		const msg1 = out.output[1] as Record<string, unknown>;
-		expect(msg1.role).toBe("assistant");
-		expect((msg1.content as unknown[])[0]).toEqual({
-			type: "output_text",
-			text: "Understood. The launch is Tuesday, with support notified beforehand.",
-			annotations: [],
-		});
-
-		expect(
-			out.output.some(
-				(o) => (o as Record<string, unknown>).type === "compaction",
-			),
-		).toBe(true);
+		expect(out.output).toHaveLength(2);
+		expect((out.output[1] as Record<string, unknown>).type).toBe("compaction");
 	});
 
 	it("preserves existing message id/status/content-array when caller already provided them", () => {
@@ -866,23 +1210,11 @@ describe("Open Responses compliance: compact endpoint", () => {
 	});
 
 	it("adds annotations: [] to assistant output_text parts when caller omitted them", () => {
-		const inputItems = [
-			{
-				type: "message",
-				role: "assistant",
-				content: [{ type: "output_text", text: "hello" }],
-			},
-		];
-		const out = convertChatResponseToCompaction(
-			{ choices: [{ message: { role: "assistant", content: "ok" } }] },
-			inputItems,
-			"resp_compact_4",
-			1_700_000_000,
-		);
-		const result = compactResourceSchema.safeParse(out);
-		expect(result.success).toBe(true);
-
-		const msg0 = out.output[0] as Record<string, unknown>;
+		const msg0 = normalizeOutputItem({
+			type: "message",
+			role: "assistant",
+			content: [{ type: "output_text", text: "hello" }],
+		});
 		const part = (msg0.content as unknown[])[0] as Record<string, unknown>;
 		expect(part.type).toBe("output_text");
 		expect(part.annotations).toEqual([]);

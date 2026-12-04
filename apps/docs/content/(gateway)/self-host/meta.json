@@ -8,6 +8,7 @@
 		"docker-compose",
 		"split-deployment",
 		"enterprise-license",
+		"post-quantum",
 		"kubernetes",
 		"aws",
 		"gcp",

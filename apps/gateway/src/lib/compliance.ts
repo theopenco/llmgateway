@@ -7,16 +7,21 @@ import {
 	customModelRef,
 	customProviderRef,
 	getAttestationComplianceFailures,
+	getCatalogueMappingDataPolicy,
 	getModelDenyRefs,
 	getModelPolicyListFailures,
 	getProviderComplianceFailures,
 	getProviderDefinition,
 	getProviderRefPolicyListFailures,
+	getWebSearchEngineComplianceFailures,
 	isAttestationCompliant,
 	isModelAllowedByPolicy,
 	isProviderCompliant,
 	isProviderRefAllowedByPolicy,
+	withMappingDataPolicy,
 	type ComplianceFailureReason,
+	type GatewayWebSearchEngine,
+	type MappingDataPolicy,
 	type ProviderComplianceAttestation,
 	type ProviderCompliancePolicy,
 } from "@llmgateway/models";
@@ -87,6 +92,21 @@ export interface ComplianceCheckContext {
 	customAttestation?: ProviderComplianceAttestation | null;
 	/** Routing-prefix name of the custom provider handling this request. */
 	customProviderName?: string;
+	/** Data-policy overrides of the model mapping being checked. */
+	mappingDataPolicy?: MappingDataPolicy;
+}
+
+function resolveProviderDefinition(
+	providerId: string,
+	context?: ComplianceCheckContext,
+): ProviderDefinition | undefined {
+	const definition =
+		context?.effectiveProviders?.find(
+			(provider) => provider.id === providerId,
+		) ?? getProviderDefinition(providerId);
+	return (
+		definition && withMappingDataPolicy(definition, context?.mappingDataPolicy)
+	);
 }
 
 /** Whether a provider id satisfies the policy (unknown providers fail closed). */
@@ -112,11 +132,31 @@ export function isProviderIdCompliant(
 			isAttestationCompliant(context?.customAttestation, policy)
 		);
 	}
-	const definition =
-		context?.effectiveProviders?.find(
-			(provider) => provider.id === providerId,
-		) ?? getProviderDefinition(providerId);
+	const definition = resolveProviderDefinition(providerId, context);
 	return definition ? isProviderCompliant(definition, policy) : false;
+}
+
+/**
+ * Whether the policy lets the gateway send a search query to this engine, by
+ * the same rules as a provider.
+ */
+export function isWebSearchEngineCompliant(
+	engine: GatewayWebSearchEngine,
+	policy: ActiveCompliancePolicy,
+	context?: Pick<ComplianceCheckContext, "effectiveProviders">,
+): boolean {
+	if (policy.allOf) {
+		return policy.allOf.every((constraint) =>
+			isWebSearchEngineCompliant(engine, constraint, context),
+		);
+	}
+	return (
+		getWebSearchEngineComplianceFailures(
+			engine,
+			policy,
+			context?.effectiveProviders,
+		).length === 0
+	);
 }
 
 /**
@@ -192,10 +232,7 @@ export function getComplianceFailureReasons(
 			...getAttestationComplianceFailures(context?.customAttestation, policy),
 		);
 	} else {
-		const definition =
-			context?.effectiveProviders?.find(
-				(provider) => provider.id === providerId,
-			) ?? getProviderDefinition(providerId);
+		const definition = resolveProviderDefinition(providerId, context);
 		failures.push(
 			...(definition
 				? getProviderComplianceFailures(definition, policy)
@@ -264,6 +301,8 @@ export async function assertProviderCompliant(
 		modelId: string;
 		apiKeyId?: string;
 		model?: string;
+		/** Upstream model id, matched when modelId is not a catalogue id. */
+		externalId?: string;
 	},
 	apiKey?: CompliancePolicySource | null,
 ): Promise<void> {
@@ -272,6 +311,11 @@ export async function assertProviderCompliant(
 		!policy ||
 		(isProviderIdCompliant(providerId, policy, {
 			effectiveProviders: await getEffectiveProviders(),
+			mappingDataPolicy: getCatalogueMappingDataPolicy(
+				providerId,
+				context.modelId,
+				context.externalId,
+			),
 		}) &&
 			isModelIdCompliant(context.modelId, policy))
 	) {

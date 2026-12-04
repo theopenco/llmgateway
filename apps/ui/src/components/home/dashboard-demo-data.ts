@@ -368,19 +368,10 @@ function buildBucket(
 	const creditsRequestCount = sum((row) => row.creditsRequestCount);
 	const apiKeysRequestCount = sum((row) => row.apiKeysRequestCount);
 
-	let inputCost = 0;
-	let outputCost = 0;
-	let cachedInputCost = 0;
-	let cacheWriteInputCost = 0;
-	modelBreakdown.forEach((row, index) => {
-		const model = MODELS[index];
-		inputCost +=
-			(row.inputTokens - row.cachedTokens - row.cacheWriteTokens) *
-			model.inputPrice;
-		cacheWriteInputCost += row.cacheWriteTokens * model.inputPrice * 1.25;
-		cachedInputCost += row.cachedTokens * model.cachedInputPrice;
-		outputCost += row.outputTokens * model.outputPrice;
-	});
+	const inputCost = sum((row) => row.inputCost);
+	const outputCost = sum((row) => row.outputCost);
+	const cachedInputCost = sum((row) => row.cachedInputCost);
+	const cacheWriteInputCost = sum((row) => row.cacheWriteInputCost);
 
 	const errorRate = errorSpike
 		? vary(0.021, 0.004, seed * 3)
@@ -1633,9 +1624,9 @@ export const USAGE_ALERTS = [
 	},
 	{
 		id: "ntf_2",
-		title: "Fireworks AI is experiencing errors",
+		title: "kimi-k2 on Fireworks AI is experiencing errors",
 		message:
-			"Recent requests to Fireworks AI show elevated upstream errors. This provider served your traffic in the last 30 days. Check its status and consider another provider while it recovers.",
+			'42% of requests to fireworks/kimi-k2 failed over the last 15m (63 of 150). Project "Production" used it in the last 4h. Check the provider status and consider another provider for this model while it recovers.',
 		agoMinutes: 95,
 		unread: true,
 	},

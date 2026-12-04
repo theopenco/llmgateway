@@ -32,11 +32,11 @@ This means repeated identical requests are served instantly from cache without i
 
 Caching can dramatically reduce costs for applications with repetitive requests:
 
-| Scenario                    | Without Caching | With Caching | Savings |
-| --------------------------- | --------------- | ------------ | ------- |
-| 1,000 identical requests    | $10.00          | $0.01        | 99.9%   |
-| 50% duplicate rate          | $10.00          | $5.00        | 50%     |
-| Retry after transient error | $0.02           | $0.01        | 50%     |
+| Scenario                                                           | Without Caching | With Caching | Savings |
+| ------------------------------------------------------------------ | --------------- | ------------ | ------- |
+| 1,000 identical requests                                           | $10.00          | $0.01        | 99.9%   |
+| 50% duplicate rate                                                 | $10.00          | $5.00        | 50%     |
+| Re-sent request whose first attempt succeeded (e.g. lost response) | $0.02           | $0.01        | 50%     |
 
 <Callout type="info">
 	Cached responses are free from provider costs. You only pay for the initial

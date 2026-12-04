@@ -440,14 +440,20 @@ function foldGrokTokens(details: unknown): unknown {
  * Strictly normalize a duration-billed `response.done` usage block. xAI reports
  * it on the event itself (`response.usage` stays empty) with the billable
  * input audio seconds alongside OpenAI-shaped token counts, which are recorded
- * for analytics. `grok_tokens` are folded into the text counts.
+ * for analytics. A block with only audio seconds has zero tokens.
+ * `grok_tokens` are folded into the text counts.
  */
 export function normalizeDurationRealtimeUsage(
 	rawUsage: unknown,
 ): NormalizeDurationRealtimeUsageResult {
 	const usage = asObject(rawUsage);
 	// An empty object (xAI's `response.usage`) must not pass as zero usage.
-	if (!usage || typeof usage.total_tokens !== "number") {
+	if (
+		!usage ||
+		(usage.total_tokens === undefined &&
+			usage.billable_audio_seconds === undefined &&
+			usage.output_audio_seconds === undefined)
+	) {
 		return { ok: false, reason: "missing usage object" };
 	}
 	// A running session total (see RealtimeDurationMeter); omitted when zero, like other zero-valued fields in xAI's usage blocks.
@@ -510,4 +516,27 @@ export function priceDurationRealtimeUsage(
 			totalCost: costs.totalCost.plus(textCost).plus(audioCost),
 		},
 	};
+}
+export function supportsRealtimeImageInput(
+	mapping: ProviderModelMapping,
+): boolean {
+	if (
+		!mapping.realtime ||
+		!mapping.vision ||
+		isDurationBilledRealtime(mapping)
+	) {
+		return false;
+	}
+	try {
+		return (
+			[mapping.imageInputPrice, mapping.cachedImageInputPrice].every(
+				(price) =>
+					price !== undefined &&
+					new Decimal(price).isFinite() &&
+					!new Decimal(price).isNegative(),
+			) && new Decimal(mapping.requestPrice ?? "0").isZero()
+		);
+	} catch {
+		return false;
+	}
 }

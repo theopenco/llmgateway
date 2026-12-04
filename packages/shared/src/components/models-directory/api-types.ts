@@ -6,6 +6,8 @@ import {
 
 import { expandVirtualModels } from "@llmgateway/models";
 
+import type { BatchEndpoint } from "@llmgateway/models";
+
 export interface TimeBasedTokenPrices {
 	inputPrice: string;
 	outputPrice: string;
@@ -52,6 +54,7 @@ export interface ApiAirsideCertification {
 		gdpr: boolean | null;
 		soc2: 0 | 1 | 2 | null;
 		iso27001: boolean | null;
+		hipaa: boolean | null;
 	};
 }
 
@@ -71,6 +74,7 @@ export interface ApiAirsideProfile {
 		/** 0 = none, 1 = Type I, 2 = Type II, null = not stated. */
 		soc2: 0 | 1 | 2 | null;
 		iso27001: boolean | null;
+		hipaa: boolean | null;
 	} | null;
 	/** Certifications a catalogue provider declared over its reviewed policy;
 	 *  null fields keep the reviewed value. Null for custom carriers. */
@@ -79,6 +83,7 @@ export interface ApiAirsideProfile {
 		/** 0 = none, 1 = Type I, 2 = Type II, null = keep the reviewed value. */
 		soc2: 0 | 1 | 2 | null;
 		iso27001: boolean | null;
+		hipaa: boolean | null;
 	} | null;
 }
 
@@ -127,6 +132,7 @@ export interface ApiModelProviderMapping {
 	realtimeTranscription?: boolean | null;
 	realtimeTranscriptionTurnDetection?: boolean | null;
 	supportedVoices?: string[] | null;
+	batchEndpoints?: BatchEndpoint[] | null;
 	supportedVideoSizes: string[] | null;
 	supportedVideoDurationsSeconds: number[] | null;
 	supportedVideoDurationsSecondsImageToVideo?: number[] | null;
@@ -156,6 +162,8 @@ export interface ApiModelProviderMapping {
 	} | null;
 	serviceTiers?: string[] | null;
 	discount: string | null;
+	/** Cost types the discount leaves at full price, e.g. "web_search". */
+	discountExcludedCostTypes?: string[];
 	stability: "stable" | "beta" | "unstable" | "experimental" | null;
 	supportedParameters: string[] | null;
 	deprecatedAt: string | null;
@@ -212,6 +220,102 @@ export interface ApiModel {
 
 type NextFetchInit = RequestInit & { next?: { revalidate?: number } };
 
+const API_MODEL_KEYS = {
+	id: true,
+	createdAt: true,
+	releasedAt: true,
+	name: true,
+	aliases: true,
+	description: true,
+	family: true,
+	free: true,
+	output: true,
+	imageInputRequired: true,
+	stability: true,
+	status: true,
+	mappings: true,
+	unlistedProviderIds: true,
+	premium: true,
+	loungePlan: true,
+	source: true,
+	virtualModelTarget: true,
+} satisfies Record<keyof ApiModel, true>;
+
+const API_MAPPING_KEYS = {
+	id: true,
+	createdAt: true,
+	modelId: true,
+	providerId: true,
+	externalId: true,
+	region: true,
+	inputPrice: true,
+	outputPrice: true,
+	cachedInputPrice: true,
+	cacheWriteInputPrice: true,
+	cacheWriteInputPrice1h: true,
+	imageInputPrice: true,
+	imageOutputPrice: true,
+	imageInputTokensByResolution: true,
+	imageOutputTokensByResolution: true,
+	inputCharacterPrice: true,
+	inputAudioPrice: true,
+	cachedInputAudioPrice: true,
+	outputAudioPrice: true,
+	requestPrice: true,
+	ocrPagePrice: true,
+	inputAudioHourPrice: true,
+	contextSize: true,
+	maxOutput: true,
+	quantization: true,
+	streaming: true,
+	vision: true,
+	audio: true,
+	document: true,
+	reasoning: true,
+	reasoningEfforts: true,
+	reasoningOutput: true,
+	reasoningMaxTokens: true,
+	rerank: true,
+	tools: true,
+	jsonOutput: true,
+	jsonOutputSchema: true,
+	webSearch: true,
+	webSearchPrice: true,
+	realtime: true,
+	realtimeTranscription: true,
+	realtimeTranscriptionTurnDetection: true,
+	supportedVoices: true,
+	batchEndpoints: true,
+	supportedVideoSizes: true,
+	supportedVideoDurationsSeconds: true,
+	supportedVideoDurationsSecondsImageToVideo: true,
+	supportsVideoAudio: true,
+	supportsVideoWithoutAudio: true,
+	perSecondPrice: true,
+	perImagePrice: true,
+	pricingTiers: true,
+	peakPricing: true,
+	serviceTiers: true,
+	discount: true,
+	discountExcludedCostTypes: true,
+	stability: true,
+	supportedParameters: true,
+	deprecatedAt: true,
+	deactivatedAt: true,
+	status: true,
+	blockedReasons: true,
+} satisfies Record<keyof ApiModelProviderMapping, true>;
+
+function pickKeys<T extends object>(row: T, keys: Record<keyof T, true>): T {
+	const picked: Partial<T> = {};
+	for (const key of Object.keys(keys) as (keyof T)[]) {
+		if (key in row) {
+			picked[key] = row[key];
+		}
+	}
+	return picked as T;
+}
+
 // Deliberate module-level cache (per server process, keyed by backend URL):
 // the models payload exceeds Next's 2MB fetch-cache entry limit, so `next:
 // { revalidate }` can never refresh it — a stale disk entry would be served
@@ -244,7 +348,10 @@ export async function fetchModelsFromApi(
 			data.models ?? [];
 		const withPremium = expandVirtualModels(
 			models.map((model) => ({
-				...model,
+				...pickKeys(model, API_MODEL_KEYS),
+				mappings: model.mappings.map((mapping) =>
+					pickKeys(mapping, API_MAPPING_KEYS),
+				),
 				premium: isPremiumModel(
 					model.id,
 					discountLookupFromMappings(model.mappings),
