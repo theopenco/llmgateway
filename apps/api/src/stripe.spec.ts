@@ -2700,4 +2700,75 @@ describe("handleChargeRefunded — credit top-up after a declined attempt", () =
 		});
 		expect(Number(org?.credits)).toBe(100);
 	});
+
+	test("skips refunds booked before rows carried a Stripe refund id", async () => {
+		await db.insert(tables.organization).values({
+			id: ORG_ID,
+			name: "Acme Co",
+			billingEmail: "billing@acme.test",
+			stripeCustomerId: "cus_topup_legacy",
+			credits: "80",
+		});
+		const [original] = await db
+			.insert(tables.transaction)
+			.values({
+				organizationId: ORG_ID,
+				type: "credit_topup",
+				amount: "100",
+				creditAmount: "100",
+				currency: "USD",
+				status: "completed",
+				stripePaymentIntentId: "pi_topup_legacy",
+			})
+			.returning();
+		const legacyBookedAt = new Date("2026-01-01T00:00:00Z");
+		await db.insert(tables.transaction).values({
+			organizationId: ORG_ID,
+			type: "credit_refund",
+			amount: "20",
+			creditAmount: "-20",
+			currency: "USD",
+			status: "completed",
+			stripePaymentIntentId: "pi_topup_legacy",
+			relatedTransactionId: original.id,
+			createdAt: legacyBookedAt,
+		});
+		const legacySeconds = legacyBookedAt.getTime() / 1000;
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [
+				{
+					id: "re_topup_new",
+					amount: 3000,
+					reason: null,
+					created: legacySeconds + 60,
+				},
+				{
+					id: "re_topup_legacy",
+					amount: 2000,
+					reason: null,
+					created: legacySeconds - 5,
+				},
+			],
+		});
+
+		await handleChargeRefunded(
+			makeChargeRefundedEvent({
+				paymentIntentId: "pi_topup_legacy",
+				customer: "cus_topup_legacy",
+				amount: 10000,
+			}),
+		);
+
+		const booked = await db.query.transaction.findMany({
+			where: {
+				organizationId: { eq: ORG_ID },
+				stripeRefundId: { isNotNull: true },
+			},
+		});
+		expect(booked.map((r) => r.stripeRefundId)).toEqual(["re_topup_new"]);
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(Number(org?.credits)).toBe(50);
+	});
 });

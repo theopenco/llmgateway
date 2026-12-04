@@ -4055,6 +4055,26 @@ export async function handleChargeRefunded(
 		return;
 	}
 
+	// Refund rows written before they carried a Stripe refund id cannot be
+	// matched by id, so treat every refund created by the newest of them as
+	// already booked.
+	const legacyRefund = await db.query.transaction.findFirst({
+		where: {
+			stripePaymentIntentId: { eq: payment_intent as string },
+			type: { eq: "credit_refund" },
+			stripeRefundId: { isNull: true },
+		},
+		orderBy: { createdAt: "desc" },
+		columns: { createdAt: true },
+	});
+	const legacyBookedUntil = legacyRefund
+		? Math.floor(legacyRefund.createdAt.getTime() / 1000)
+		: undefined;
+	const unbookedRefunds =
+		legacyBookedUntil === undefined
+			? activeRefunds
+			: activeRefunds.filter((refund) => refund.created > legacyBookedUntil);
+
 	const originalAmount = new Decimal(originalTransaction.amount ?? 0);
 	const originalCreditAmount = new Decimal(
 		originalTransaction.creditAmount ?? 0,
@@ -4078,14 +4098,15 @@ export async function handleChargeRefunded(
 		refundRatio: Decimal;
 		creditRefundAmount: Decimal;
 	}[] = [];
-	for (const refund of [...activeRefunds].reverse()) {
+	for (const refund of [...unbookedRefunds].reverse()) {
 		const refundAmount = new Decimal(refund.amount).div(100);
 		const refundRatio = originalAmount.gt(0)
 			? refundAmount.div(originalAmount)
 			: new Decimal(0);
-		const creditRefundAmount = isCreditTopup
-			? originalCreditAmount.times(refundRatio)
-			: new Decimal(0);
+		const creditRefundAmount =
+			isCreditTopup && originalAmount.gt(0)
+				? originalCreditAmount.times(refundAmount).div(originalAmount)
+				: new Decimal(0);
 
 		// The refund row, the credit deduction and the referral clawback commit
 		// together, and only when this delivery inserted the row: the Stripe
@@ -4106,7 +4127,10 @@ export async function handleChargeRefunded(
 					refundReason: refund.reason ?? null,
 					description: `Credit refund: $${refundAmount.toFixed(2)} (${refundRatio.times(100).toFixed(1)}% of original purchase)`,
 				})
-				.onConflictDoNothing()
+				.onConflictDoNothing({
+					target: tables.transaction.stripeRefundId,
+					where: sql`${tables.transaction.stripeRefundId} IS NOT NULL`,
+				})
 				.returning();
 			if (!inserted) {
 				return undefined;
