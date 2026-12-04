@@ -56,7 +56,7 @@ const euDataResidencyFeature: EnterpriseFeatureDefinition = {
 		{
 			title: "EU processing",
 			description:
-				"TLS, request handling, prompt caching and Responses API state stay in an EU region.",
+				"TLS and request handling run in the EU. Caches, rate-limit counters and Responses API state are held in EU Redis.",
 		},
 		{
 			title: "EU inference only",
@@ -66,7 +66,7 @@ const euDataResidencyFeature: EnterpriseFeatureDefinition = {
 		{
 			title: "No content in request logs",
 			description:
-				"Prompts and completions are never written to request logs on the EU endpoint. Short-lived caches and stored Responses API state stay on EU infrastructure.",
+				"Prompts and completions are never written to request logs on the EU endpoint, whatever the organization's retention setting.",
 		},
 		{
 			title: "Same keys and billing",

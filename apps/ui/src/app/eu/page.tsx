@@ -50,9 +50,9 @@ const dataFlow: Array<{ data: string; where: "EU" | "US"; note: string }> = [
 		note: "Only provider deployments in EU regions are eligible, with no fallback outside them.",
 	},
 	{
-		data: "Caches, rate limits and stored API state",
+		data: "Caches, rate-limit counters and Responses API state",
 		where: "EU",
-		note: "Held in EU infrastructure next to the gateway.",
+		note: "Held in EU Redis.",
 	},
 	{
 		data: "Billing metadata",
@@ -104,7 +104,14 @@ const comparison: Array<{ label: string; global: string; eu: string }> = [
 	},
 ];
 
-const faqs: Array<{ question: string; answer: string }> = [
+const faqs: Array<{
+	question: string;
+	answer: string;
+	links?: Array<{
+		href: "/legal/privacy" | "/legal/sub-processors";
+		label: string;
+	}>;
+}> = [
 	{
 		question: "Does the EU endpoint make my use of LLMs GDPR compliant?",
 		answer: `It keeps the processing of prompts and responses, and model inference, in the EU, which is what data-residency requirements usually ask for. GDPR compliance also depends on your own processing, so the endpoint is one part of it rather than a certification. ${EU_ENDPOINT_CLAIM}`,
@@ -112,7 +119,11 @@ const faqs: Array<{ question: string; answer: string }> = [
 	{
 		question: "Is there a DPA, and how are transfers to the US covered?",
 		answer:
-			"A GDPR-aligned data processing agreement is available on request from contact@llmgateway.io. Billing metadata stored in the US is covered by the international transfer safeguards described in our privacy policy, such as the EU Standard Contractual Clauses.",
+			"The EU endpoint is covered by our standard Data Processing Addendum and the EU Standard Contractual Clauses, the same as the global endpoint; there is no separate EU DPA. Request the DPA from contact@llmgateway.io. Billing metadata stored in the US is transferred under the SCCs, as described in our privacy policy and sub-processors list.",
+		links: [
+			{ href: "/legal/privacy", label: "Privacy policy" },
+			{ href: "/legal/sub-processors", label: "Sub-processors and DPA" },
+		],
 	},
 	{
 		question: "Which sub-processors are involved?",
@@ -122,7 +133,7 @@ const faqs: Array<{ question: string; answer: string }> = [
 	{
 		question: "Are prompts or responses logged?",
 		answer:
-			"No. Prompts and responses are never written to request logs on the EU endpoint, whatever your organization's retention setting, so request logs keep only billing metadata. Short-lived caches and stored Responses API state stay on EU infrastructure.",
+			"No. Prompts and responses are never written to request logs on the EU endpoint, whatever your organization's retention setting, so request logs keep only billing metadata. Caches, rate-limit counters and Responses API state are held in EU Redis.",
 	},
 	{
 		question: "Is LLM Gateway a US company?",
@@ -363,6 +374,19 @@ export default async function EuPage() {
 									<p className="leading-relaxed text-muted-foreground">
 										{faq.answer}
 									</p>
+									{faq.links && (
+										<p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm">
+											{faq.links.map((link) => (
+												<Link
+													key={link.href}
+													href={link.href}
+													className="font-medium text-primary hover:underline"
+												>
+													{link.label}
+												</Link>
+											))}
+										</p>
+									)}
 								</div>
 							))}
 						</div>
