@@ -49,10 +49,10 @@ export function assignExperimentVariant(experiment: Experiment): string {
 		experiment.key,
 	);
 	let variant = pinned === control || pinned === treatment ? pinned : stored;
-	if (variant !== stored || (variant !== control && variant !== treatment)) {
-		if (variant !== control && variant !== treatment) {
-			variant = randomFloat() < 0.5 ? control : treatment;
-		}
+	if (variant !== control && variant !== treatment) {
+		variant = randomFloat() < 0.5 ? control : treatment;
+	}
+	if (variant !== stored) {
 		document.cookie = `${experiment.cookie}=${variant}; path=/; max-age=${EXPERIMENT_COOKIE_MAX_AGE_SECONDS}; SameSite=Lax`;
 	}
 	document.documentElement.setAttribute(experiment.attribute, variant);
@@ -66,4 +66,4 @@ export function assignExperimentVariant(experiment: Experiment): string {
  * tag (see ExperimentAssignment), so no value is ever built into code.
  */
 export const EXPERIMENT_ASSIGNMENT_SCRIPT =
-	'(function(){try{var d=document.currentScript.dataset,c=d.cookie,a=d.control,b=d.treatment,m=document.cookie.match(new RegExp("(?:^|; )"+c+"=([^;]+)")),s=m&&m[1],p=new URLSearchParams(location.search).get(d.key),v=p===a||p===b?p:s;if(v!==s||(v!==a&&v!==b)){if(v!==a&&v!==b)v=crypto.getRandomValues(new Uint8Array(1))[0]<128?a:b;document.cookie=c+"="+v+"; path=/; max-age="+d.maxAge+"; SameSite=Lax"}document.documentElement.setAttribute(d.attribute,v)}catch(e){}})()';
+	'(function(){try{var d=document.currentScript.dataset,c=d.cookie,a=d.control,b=d.treatment,m=document.cookie.match(new RegExp("(?:^|; )"+c+"=([^;]+)")),s=m&&m[1],p=new URLSearchParams(location.search).get(d.key),v=p===a||p===b?p:s;if(v!==a&&v!==b)v=crypto.getRandomValues(new Uint8Array(1))[0]<128?a:b;if(v!==s)document.cookie=c+"="+v+"; path=/; max-age="+d.maxAge+"; SameSite=Lax";document.documentElement.setAttribute(d.attribute,v)}catch(e){}})()';

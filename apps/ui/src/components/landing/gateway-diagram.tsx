@@ -114,7 +114,7 @@ export function GatewayDiagram() {
 			ref={containerRef}
 			className="relative flex flex-col items-center gap-10 sm:grid sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center sm:gap-8 xl:gap-10"
 		>
-			<div className="relative z-10">
+			<div className="relative z-10 w-full max-w-72 sm:w-auto sm:max-w-none">
 				<Eyebrow>Your stack</Eyebrow>
 				<div className="flex gap-2 sm:flex-col sm:gap-4">
 					{sources.map(({ label, icon: Icon }, i) => (
@@ -123,13 +123,13 @@ export function GatewayDiagram() {
 							ref={sourceRefs[i]}
 							className={cn(
 								frame,
-								"flex w-24 flex-col items-center gap-2 px-2 py-3 sm:w-28",
+								"flex min-w-0 flex-1 flex-col items-center gap-2 px-2 py-3 text-center sm:w-28 sm:flex-none",
 							)}
 						>
 							<span className="flex size-10 items-center justify-center rounded-full bg-blue-600 text-white shadow-sm dark:bg-blue-500">
 								<Icon className="size-5" aria-hidden />
 							</span>
-							<span className="text-[13px] font-medium text-foreground">
+							<span className="text-[13px] font-medium leading-tight text-foreground">
 								{label}
 							</span>
 						</div>

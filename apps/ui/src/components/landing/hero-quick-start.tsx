@@ -20,7 +20,7 @@ const snippets = [
 	{
 		id: "curl",
 		label: "cURL",
-		code: 'curl https://api.llmgateway.io/v1/chat/completions -H "Authorization: Bearer $LLM_GATEWAY_API_KEY"',
+		code: `curl https://api.llmgateway.io/v1/chat/completions -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" -H "Content-Type: application/json" -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'`,
 	},
 ] as const;
 
@@ -78,9 +78,11 @@ export function HeroQuickStart() {
 				</div>
 			</div>
 			<div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border bg-background py-1 pl-3 pr-1 font-mono text-[13px]">
-				<span className="select-none text-muted-foreground" aria-hidden>
-					$
-				</span>
+				{snippet.id === "curl" && (
+					<span className="select-none text-muted-foreground" aria-hidden>
+						$
+					</span>
+				)}
 				<code className="min-w-0 flex-1 truncate text-foreground">
 					{snippet.code}
 				</code>
