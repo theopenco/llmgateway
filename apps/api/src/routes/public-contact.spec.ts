@@ -166,7 +166,7 @@ async function submitWith(answers: { seats: string; needs: string[] }) {
 }
 
 test.each([
-	{ seats: "1-2", needs: ["sso"] },
+	{ seats: "1-3", needs: ["sso"] },
 	{ seats: "11-25", needs: ["gateway_api", "embed"] },
 ])(
 	"an inquiry the free plan covers never reaches sales (%o)",
@@ -183,7 +183,7 @@ test.each([
 );
 
 test("reselling alone goes to sales, since it needs written permission", async () => {
-	expect((await submitWith({ seats: "3-10", needs: ["resell"] })).status).toBe(
+	expect((await submitWith({ seats: "4-10", needs: ["resell"] })).status).toBe(
 		200,
 	);
 });

@@ -1,8 +1,8 @@
 // Answers on the enterprise contact form. Browser-safe: the form, the API and
 // the admin dashboard read the same options.
 export const ENTERPRISE_CONTACT_SEATS = [
-	"1-2",
-	"3-10",
+	"1-3",
+	"4-10",
 	"11-25",
 	"26-100",
 	"101-500",
@@ -11,8 +11,8 @@ export const ENTERPRISE_CONTACT_SEATS = [
 
 export type EnterpriseContactSeats = (typeof ENTERPRISE_CONTACT_SEATS)[number];
 
-// Teams below 3 seats fit the free plan, so the form offers them no call.
-export const FREE_PLAN_SEATS: EnterpriseContactSeats = "1-2";
+// Teams of up to 3 seats fit the free plan, so the form offers them no call.
+export const FREE_PLAN_SEATS: EnterpriseContactSeats = "1-3";
 
 export const ENTERPRISE_CONTACT_NEEDS = [
 	"sso",
