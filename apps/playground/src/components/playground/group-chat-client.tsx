@@ -15,6 +15,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useUser } from "@/hooks/useUser";
 import { useFetchClient } from "@/lib/fetch-client";
 import { mapModels } from "@/lib/mapmodels";
+import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
 
 import { getProviderIcon } from "@llmgateway/shared/components";
@@ -54,17 +55,7 @@ export default function GroupChatClient({
 	const pathname = usePathname();
 	const searchParams = useSearchParams();
 
-	// Filter out image/video/embedding models — group chat is text-only
-	const chatModels = useMemo(
-		() =>
-			models.filter(
-				(m) =>
-					!m.output?.includes("image") &&
-					!m.output?.includes("video") &&
-					!m.output?.includes("embedding"),
-			),
-		[models],
-	);
+	const chatModels = useMemo(() => models.filter(isGroupChatModel), [models]);
 
 	const mapped = useMemo(
 		() => mapModels(chatModels, providers),
@@ -76,7 +67,6 @@ export default function GroupChatClient({
 	const [messages, setMessages] = useState<GroupMessage[]>([]);
 	const [isStreaming, setIsStreaming] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [currentChatId] = useState<string | null>(null);
 	const [initialPrompt, setInitialPrompt] = useState("");
 	const turnsPerRound = 5;
 	const turnCounterRef = useRef(0);
@@ -320,8 +310,13 @@ export default function GroupChatClient({
 			<div className="flex h-svh bg-background w-full overflow-hidden">
 				<ChatSidebar
 					onNewChat={clearConversation}
-					onChatSelect={() => {}}
-					currentChatId={currentChatId ?? undefined}
+					onChatSelect={(id) => {
+						const params = new URLSearchParams(
+							Array.from(searchParams.entries()),
+						);
+						params.set("id", id);
+						router.push(`/?${params.toString()}`);
+					}}
 					isLoading={isStreaming}
 					organizations={organizations}
 					selectedOrganization={selectedOrganization}

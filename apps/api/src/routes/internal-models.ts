@@ -17,6 +17,7 @@ import { createRoute } from "@/utils/create-route.js";
 
 import {
 	getEffectiveProviders,
+	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	and,
 	avgEffectiveTtftSql,
 	db,
@@ -32,6 +33,8 @@ import {
 	tables,
 } from "@llmgateway/db";
 import {
+	BATCH_ENDPOINTS,
+	getBatchEndpoints,
 	models as modelDefinitions,
 	providers as providerDefinitions,
 	type PeakPricing,
@@ -51,6 +54,13 @@ import {
 import type { ServerTypes } from "@/vars.js";
 
 export const internalModels = new OpenAPIHono<ServerTypes>();
+
+const modelDefinitionsById = new Map<string, (typeof modelDefinitions)[number]>(
+	modelDefinitions.map((modelDefinition) => [
+		modelDefinition.id,
+		modelDefinition,
+	]),
+);
 
 // Provider schema
 const providerSchema = z.object({
@@ -168,7 +178,10 @@ const modelProviderMappingSchema = z.object({
 	realtimeTranscription: z.boolean().nullable(),
 	realtimeTranscriptionTurnDetection: z.boolean().nullable(),
 	supportedVoices: z.array(z.string()).nullable(),
+	batchEndpoints: z.array(z.enum(BATCH_ENDPOINTS)).nullable(),
 	discount: z.string().nullable(),
+	/** Cost types the discount leaves at full price (e.g. "web_search"). */
+	discountExcludedCostTypes: z.array(z.enum(DISCOUNT_EXCLUDABLE_COST_TYPES)),
 	stability: z.enum(["stable", "beta", "unstable", "experimental"]).nullable(),
 	supportedParameters: z.array(z.string()).nullable(),
 	supportedVideoSizes: z.array(z.string()).nullable(),
@@ -283,18 +296,19 @@ internalModels.openapi(getModelsRoute, async (c) => {
 		unlistedProviderIds: unlistedProviderIdsByModelId.get(model.id) ?? [],
 		mappings: (mappingsByModelId.get(model.id) ?? []).map((mapping) => {
 			const sharedMapping: ProviderModelMapping | null =
-				modelDefinitions
-					.find((modelDefinition) => modelDefinition.id === model.id)
+				modelDefinitionsById
+					.get(model.id)
 					?.providers.find(
 						(provider) => provider.providerId === mapping.providerId,
 					) ?? null;
+			const publicDiscount =
+				mapping.deactivatedAt && mapping.deactivatedAt <= now
+					? null
+					: getPublicDiscount(mapping.providerId, model.id);
 			return {
 				...mapping,
-				discount:
-					mapping.deactivatedAt && mapping.deactivatedAt <= now
-						? null
-						: (getPublicDiscount(mapping.providerId, model.id)
-								?.discountPercent ?? null),
+				discount: publicDiscount?.discountPercent ?? null,
+				discountExcludedCostTypes: publicDiscount?.excludedCostTypes ?? [],
 				quantization:
 					mapping.source === "airside"
 						? mapping.quantization
@@ -320,6 +334,19 @@ internalModels.openapi(getModelsRoute, async (c) => {
 				realtimeTranscriptionTurnDetection:
 					sharedMapping?.realtimeTranscriptionTurnDetection ?? null,
 				supportedVoices: sharedMapping?.supportedVoices ?? null,
+				batchEndpoints: getBatchEndpoints(
+					{
+						providerId: mapping.providerId,
+						deprecatedAt: mapping.deprecatedAt,
+						deactivatedAt: mapping.deactivatedAt,
+						streaming: sharedMapping?.streaming ?? mapping.streaming,
+						realtime: sharedMapping?.realtime,
+						realtimeTranscription: sharedMapping?.realtimeTranscription,
+						embeddings: sharedMapping?.embeddings,
+					},
+					{ output: model.output },
+					now,
+				),
 				imageOutputPrice:
 					sharedMapping?.imageOutputPrice !== undefined
 						? String(sharedMapping.imageOutputPrice)
@@ -711,39 +738,42 @@ const getProvidersRoute = createRoute({
 });
 
 internalModels.openapi(getProvidersRoute, async (c) => {
-	const providers = await db.query.provider.findMany({
-		where: {
-			status: { eq: "active" },
-		},
-		orderBy: {
-			createdAt: "desc",
-		},
-	});
-	const activeClaims = await db.query.providerClaim.findMany({
-		where: { status: { eq: "active" } },
-		columns: {
-			id: true,
-			providerId: true,
-			kind: true,
-			customName: true,
-			customDescription: true,
-			logoUrl: true,
-			iconUrl: true,
-			website: true,
-			privacyPolicyUrl: true,
-			termsUrl: true,
-			statusPageUrl: true,
-			legalEntity: true,
-			headquarters: true,
-			apiTraining: true,
-			promptLogging: true,
-			retentionPeriod: true,
-			gdpr: true,
-			soc2: true,
-			iso27001: true,
-			profileUpdatedAt: true,
-		},
-	});
+	const [providers, activeClaims] = await Promise.all([
+		db.query.provider.findMany({
+			where: {
+				status: { eq: "active" },
+			},
+			orderBy: {
+				createdAt: "desc",
+			},
+		}),
+		db.query.providerClaim.findMany({
+			where: { status: { eq: "active" } },
+			columns: {
+				id: true,
+				providerId: true,
+				kind: true,
+				customName: true,
+				customDescription: true,
+				logoUrl: true,
+				iconUrl: true,
+				website: true,
+				privacyPolicyUrl: true,
+				termsUrl: true,
+				statusPageUrl: true,
+				legalEntity: true,
+				headquarters: true,
+				apiTraining: true,
+				promptLogging: true,
+				retentionPeriod: true,
+				gdpr: true,
+				soc2: true,
+				iso27001: true,
+				hipaa: true,
+				profileUpdatedAt: true,
+			},
+		}),
+	]);
 	const publicProviderIds = getPublicProviderIds(activeClaims);
 	const brandingByProvider = new Map(
 		activeClaims.map((claim) => [claim.providerId, claim]),
@@ -903,7 +933,7 @@ internalModels.openapi(modelBenchmarksRoute, async (c) => {
 	const since = new Date(currentHour - precedingHoursMs);
 	const history = modelProviderMappingHistoryHourly;
 
-	const windowed = await db
+	const windowedQuery = db
 		.select({
 			providerId: history.providerId,
 			providerName: tables.provider.name,
@@ -957,7 +987,7 @@ internalModels.openapi(modelBenchmarksRoute, async (c) => {
 		)
 		.groupBy(history.providerId, tables.provider.name);
 
-	const idleProviders = await db
+	const idleProvidersQuery = db
 		.select({
 			providerId: tables.modelProviderMapping.providerId,
 			providerName: tables.provider.name,
@@ -978,6 +1008,11 @@ internalModels.openapi(modelBenchmarksRoute, async (c) => {
 				),
 			),
 		);
+	const [windowed, idleProviders, arenaBenchmarks] = await Promise.all([
+		windowedQuery,
+		idleProvidersQuery,
+		getArenaBenchmarks(),
+	]);
 	const seenProviders = new Set(windowed.map((row) => row.providerId));
 	for (const idle of idleProviders) {
 		if (seenProviders.has(idle.providerId)) {
@@ -1029,9 +1064,6 @@ internalModels.openapi(modelBenchmarksRoute, async (c) => {
 			windowHours: WINDOW_HOURS,
 		};
 	});
-
-	// Fetch Arena benchmarks
-	const arenaBenchmarks = await getArenaBenchmarks();
 
 	const textMatch = arenaBenchmarks
 		? findArenaMatch(modelId, arenaBenchmarks.text)
@@ -1442,6 +1474,7 @@ const getProviderFacts = createRoute({
 											.nullish()
 											.openapi({ type: "integer", enum: [1, 2, null] }),
 										iso27001: z.boolean().nullish(),
+										hipaa: z.boolean().nullish(),
 										gdpr: z.boolean().nullish(),
 									})
 									.nullish(),

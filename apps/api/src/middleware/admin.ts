@@ -9,10 +9,8 @@ import type { Context } from "hono";
 /**
  * Admin panel roles, each keyed on an email allowlist:
  * - `admin` (`ADMIN_FULL_ACCESS_EMAILS`): full access.
- * - `support` (`ADMIN_SUPPORT_EMAILS`): `viewer` plus {@link SUPPORT_WRITE_ROUTES}.
- * - `viewer` (`ADMIN_VIEWER_EMAILS`): read-only, without platform-wide
- *   financials ({@link STAFF_HIDDEN_ROUTES}) or the gateway's own margin and
- *   profit fields.
+ * - `support` (`ADMIN_SUPPORT_EMAILS`): restricted reads plus {@link SUPPORT_WRITE_ROUTES}, without platform financials or gateway margin and profit fields.
+ * - `viewer` (`ADMIN_VIEWER_EMAILS`): read-only access, including financials.
  */
 export type AdminRole = "admin" | "support" | "viewer";
 
@@ -21,15 +19,6 @@ function emailList(value: string | undefined): string[] {
 		.split(",")
 		.map((entry) => entry.trim().toLowerCase())
 		.filter(Boolean);
-}
-
-export function isAdminEmail(email: string | null | undefined): boolean {
-	return (
-		!!email &&
-		emailList(process.env.ADMIN_FULL_ACCESS_EMAILS).includes(
-			email.toLowerCase(),
-		)
-	);
 }
 
 /**
@@ -70,9 +59,12 @@ const STAFF_HIDDEN_ROUTES: RegExp[] = [
 	/^\/chat-plans\/(timeseries|usage)$/,
 	/^\/sdk$/,
 	/^\/provider-credentials\/spend$/,
+	/^\/airside\/payouts(\/.*)?$/,
+	// Revenue, plus prospect contact details and internal notes.
+	/^\/growth(\/.*)?$/,
 ];
 
-// Response keys stripped for non-admin roles. `routingAdjustment` is derived
+// Response keys stripped for support. `routingAdjustment` is derived
 // from the Airside margin, so it goes with it.
 const STAFF_REDACTED_KEY =
 	/margin|profit|platformFee|^kpis$|^routingAdjustment$/i;
@@ -99,6 +91,12 @@ function isStaffRedactedKey(key: string): boolean {
 	return STAFF_REDACTED_KEY.test(key) && !STAFF_VISIBLE_KEYS.has(key);
 }
 
+// Full-access admins only, reads included: preserved customer payloads flagged
+// by the content filter.
+const ADMIN_ONLY_ROUTES: RegExp[] = [
+	/^\/content-filter\/flagged-payloads(\/.*)?$/,
+];
+
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 export function isAdminRequestAllowed(
@@ -109,9 +107,15 @@ export function isAdminRequestAllowed(
 	if (role === "admin") {
 		return true;
 	}
+	if (ADMIN_ONLY_ROUTES.some((pattern) => pattern.test(path))) {
+		return false;
+	}
 	const upperMethod = method.toUpperCase();
 	if (READ_METHODS.has(upperMethod)) {
-		return !STAFF_HIDDEN_ROUTES.some((pattern) => pattern.test(path));
+		return (
+			role === "viewer" ||
+			!STAFF_HIDDEN_ROUTES.some((pattern) => pattern.test(path))
+		);
 	}
 	return (
 		role === "support" &&
@@ -180,7 +184,7 @@ function createAdminMiddleware(requireWhiteLabel: boolean) {
 
 		await next();
 
-		if (role !== "admin") {
+		if (role === "support") {
 			await redactResponse(c);
 		}
 	});

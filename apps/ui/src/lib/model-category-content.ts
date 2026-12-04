@@ -14,7 +14,7 @@ export interface ModelCategoryContent {
 
 export const modelCategoryContent = {
 	roleplay: {
-		metaTitle: "Best AI Models for Roleplay — Compare Roleplay LLMs",
+		metaTitle: "Best AI Models for Roleplay, Ranked by Real Usage",
 		metaDescription:
 			"Compare the best LLMs for roleplay and character chat — DeepSeek, Kimi K2, GLM, Claude, and more. See context windows and per-token pricing, and use any of them with one API key.",
 		heading: "Best Models for Roleplay",
@@ -48,7 +48,7 @@ export const modelCategoryContent = {
 		],
 	},
 	coding: {
-		metaTitle: "Best LLMs for Coding — Compare AI Coding Models",
+		metaTitle: "Best LLMs for Coding, Ranked by Real Usage",
 		metaDescription:
 			"Compare the best AI models for coding — Claude Sonnet 5, GPT-5.3 Codex, Gemini 3.1 Pro, Qwen3 Coder, Kimi K2.7 Code, and DeepSeek V4 — by price, context window, and capabilities.",
 		heading: "Best Models for Coding",
@@ -83,7 +83,7 @@ export const modelCategoryContent = {
 		],
 	},
 	"creative-writing": {
-		metaTitle: "Best AI Models for Creative Writing — Compare LLMs",
+		metaTitle: "Best LLMs for Creative Writing, Ranked by Real Usage",
 		metaDescription:
 			"Compare the best LLMs for creative writing and fiction — Kimi K2, Claude Opus, GPT-5.5, Gemini Pro, and more — by prose quality, context window, and price.",
 		heading: "Best Models for Creative Writing",
@@ -117,7 +117,7 @@ export const modelCategoryContent = {
 		],
 	},
 	translation: {
-		metaTitle: "Best LLMs for Translation — Multilingual AI Models",
+		metaTitle: "Best LLMs for Translation, Ranked by Real Usage",
 		metaDescription:
 			"Compare the best AI models for translation — Gemini, GPT-5.4, Claude, Qwen, and DeepSeek — with strong multilingual coverage, long-document support, and per-token pricing.",
 		heading: "Best Models for Translation",
@@ -151,7 +151,7 @@ export const modelCategoryContent = {
 		],
 	},
 	math: {
-		metaTitle: "Best LLMs for Math — Compare AI Reasoning Models",
+		metaTitle: "Best LLMs for Math, Ranked by Real Usage",
 		metaDescription:
 			"Compare the best AI models for math and quantitative reasoning — GPT-5.5 Pro, Claude Opus, DeepSeek V4, Gemini Pro, and Qwen thinking models — by accuracy, price, and reasoning support.",
 		heading: "Best Models for Math",
@@ -185,7 +185,7 @@ export const modelCategoryContent = {
 		],
 	},
 	"cyber-security": {
-		metaTitle: "Best AI Models for Cyber Security — Compare Security LLMs",
+		metaTitle: "Best AI Models for Cyber Security, Ranked by Usage",
 		metaDescription:
 			"Compare the best LLMs for cyber security work — code audits, log triage, malware analysis in a sandbox, CTFs, and pentest reports — including Chinese-lab models that do not stop mid-task. Prices, context windows, one API key.",
 		heading: "Best Models for Cyber Security",
@@ -219,7 +219,7 @@ export const modelCategoryContent = {
 		],
 	},
 	"reverse-engineering": {
-		metaTitle: "Best AI Models for Reverse Engineering — Compare RE LLMs",
+		metaTitle: "Best LLMs for Reverse Engineering, Ranked by Usage",
 		metaDescription:
 			"Compare the best LLMs for reverse engineering — decompiling binaries, reading assembly, firmware and app analysis with REA, Ghidra, and Hopper. Chinese-lab models that finish the job, with prices and context windows.",
 		heading: "Best Models for Reverse Engineering",
@@ -249,6 +249,41 @@ export const modelCategoryContent = {
 				question: "Is AI-assisted reverse engineering legal?",
 				answer:
 					"Often, within limits. Analysing your own code, open-source software, malware in a sandbox, and CTF challenges is generally permitted; interoperability and security research have explicit exemptions in many jurisdictions. Copying closed-source code into a product, circumventing DRM, or probing systems you do not own is usually where it stops being legal. Check the licence and the law where you are before you publish results.",
+			},
+		],
+	},
+	healthcare: {
+		metaTitle: "Best AI Models for Healthcare and Life Sciences",
+		metaDescription:
+			"Compare LLMs for healthcare work — clinical note summaries, medical coding, patient messaging, literature review and biology research. Prices, context windows, and each provider's data policy, on one API key.",
+		heading: "Best Models for Healthcare",
+		subheading:
+			"Models for clinical documentation, medical coding, patient communication, and biomedical research — compared by price, context window, and where the data goes",
+		intro: [
+			"Healthcare puts three demands on a language model. It has to reason carefully over long, messy input such as a discharge summary, a year of visit notes, or forty papers on one drug target. It has to be cheap enough to run on every encounter, not only the hard ones. And the provider serving it has to be one your organization is allowed to send data to. This page lists models for the first two and links to the provider facts you need for the third.",
+			"The list has three groups: frontier models for reasoning over records and literature, small fast models for high-volume summarising and coding suggestions, and open-weight models for teams that need to run inference in their own environment. Google's MedGemma 2, released on December 3, 2026, is built on Gemma 4 and published as open weights for self-deployment; it is not offered as a hosted API here, while the general-purpose Gemma 4 models it builds on are. Each provider page shows that provider's data policy: training on API data, prompt logging, retention, and the certifications it holds or declares, including HIPAA where a provider states it.",
+			"A model on this list is not a medical device and its output is not medical advice. Keep a clinician in the loop, and do not send protected health information to any provider, or through any gateway, without the agreements your organization requires.",
+		],
+		faqs: [
+			{
+				question: "What is the best AI model for healthcare?",
+				answer:
+					"It depends on the task. Summarising a long record or reviewing literature rewards the strongest reasoning model with a large context window. Drafting patient messages, suggesting billing codes or structuring notes at volume is better served by a small, fast model that costs a fraction per token. Teams that cannot send data to a third party pick an open-weight model they can host themselves. The list above shows live prices and context sizes for each.",
+			},
+			{
+				question: "Are these models HIPAA compliant?",
+				answer:
+					"HIPAA applies to how an organization and its vendors handle protected health information, not to a model. What matters is whether the provider serving the model supports HIPAA workloads and will sign a business associate agreement with you. Provider pages on LLM Gateway show a HIPAA entry when a provider has declared it, next to SOC 2, ISO 27001 and GDPR. LLM Gateway itself holds a SOC 2 Type II report and does not by itself make an application HIPAA compliant; contact us before sending protected health information.",
+			},
+			{
+				question: "Is MedGemma 2 available through LLM Gateway?",
+				answer:
+					"No. Google released MedGemma 2 on December 3, 2026 as open weights built on Gemma 4, for developers to run locally or deploy to their own endpoint. It is not offered as a hosted, pay-per-token API, so there is nothing for the gateway to route to. The Gemma 4 models are available, and on the Enterprise plan you can connect your own OpenAI-compatible MedGemma deployment as a custom provider.",
+			},
+			{
+				question: "Can I keep patient data inside my own infrastructure?",
+				answer:
+					"Only when the model runs there too. The gateway core is open source under AGPLv3 and can be self-hosted, but a request still goes to whichever provider serves the model. On the Enterprise plan a custom provider can point at an OpenAI-compatible model you run yourself. On the hosted service the gateway stores request metadata by default, not prompts or completions; full payload retention is an Enterprise setting, and Responses API state is kept for 30 days unless a request sends store: false. Enterprise guardrails can redact personal data before a request reaches a provider.",
 			},
 		],
 	},
@@ -321,7 +356,7 @@ export const modelCategoryContent = {
 		],
 	},
 	"open-source": {
-		metaTitle: "Best Open Source LLMs — Open-Weight Models via API",
+		metaTitle: "Best Open Source LLMs, Ranked by Real Usage",
 		metaDescription:
 			"Compare the best open-source and open-weight LLMs — Llama, DeepSeek, Qwen, GLM, Kimi K2, GPT-OSS, Gemma, and Mistral — served via API with per-token pricing.",
 		heading: "Open Source Models",

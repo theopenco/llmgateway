@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	apiKey,
 	contentFilterHourlyApiKeyStats,
+	contentFilterHourlyScoreStats,
+	contentFilterScoreBucket,
 	contentFilterHourlyLatencyStats,
 	contentFilterHourlyModelStats,
 	contentFilterHourlyStats,
@@ -155,6 +157,7 @@ describe("content filter stats aggregator", () => {
 	beforeEach(async () => {
 		vi.setSystemTime(new Date("2026-08-08T00:00:00Z"));
 		await db.delete(contentFilterHourlyLatencyStats);
+		await db.delete(contentFilterHourlyScoreStats);
 		await db.delete(contentFilterHourlyApiKeyStats);
 		await db.delete(contentFilterHourlyModelStats);
 		await db.delete(contentFilterHourlyStats);
@@ -216,6 +219,16 @@ describe("content filter stats aggregator", () => {
 			logRow({
 				gatewayContentFilterEvaluation: evaluation({ moderationFailed: true }),
 			}),
+			// A partial failure that still flagged a violation is sampled, so the
+			// rate cannot exceed 100%.
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({
+					violation: true,
+					action: "blocked",
+					matchedCategories: ["violence"],
+					moderationFailed: true,
+				}),
+			}),
 			// Not sampled: must not count at all.
 			logRow(),
 			// Outside the hour: ignored.
@@ -235,9 +248,9 @@ describe("content filter stats aggregator", () => {
 				organizationId: "cf-org",
 				projectId: "cf-proj",
 				category: "all",
-				sampledCount: 3,
-				violationCount: 2,
-				blockedCount: 1,
+				sampledCount: 4,
+				violationCount: 3,
+				blockedCount: 2,
 			},
 			{
 				organizationId: "cf-org",
@@ -252,7 +265,7 @@ describe("content filter stats aggregator", () => {
 				projectId: "cf-proj",
 				category: "violence",
 				sampledCount: 0,
-				violationCount: 2,
+				violationCount: 3,
 				blockedCount: 0,
 			},
 		]);
@@ -752,6 +765,136 @@ describe("content filter stats aggregator", () => {
 		]);
 	});
 
+	it("counts each shadow classifier's verdict under its own classifier, once per request", async () => {
+		const shadowed = evaluation({
+			classifier: "openai",
+			violation: true,
+			action: "blocked",
+			enforced: true,
+			matchedCategories: ["violence"],
+			durationMs: 100,
+			shadows: [
+				{
+					classifier: "internal",
+					violation: true,
+					flagged: true,
+					matchedCategories: ["blocked"],
+					categoryScores: { blocked: 1 },
+					moderationFailed: false,
+					durationMs: 30,
+					classifierDurationMs: 20,
+					classifierRequests: 1,
+					internalScope: "latest_turn",
+				},
+				{
+					classifier: "jev",
+					violation: false,
+					flagged: false,
+					matchedCategories: [],
+					categoryScores: {},
+					moderationFailed: true,
+					durationMs: 40,
+				},
+			],
+		});
+		await db.insert(log).values([
+			logRow({
+				requestId: "cf-req-shadowed",
+				hasError: true,
+				gatewayContentFilterEvaluation: shadowed,
+			}),
+			logRow({
+				requestId: "cf-req-shadowed",
+				gatewayContentFilterEvaluation: shadowed,
+			}),
+		]);
+
+		await calculateContentFilterStatsForHour(HOUR);
+		expect(await verdictRows("org")).toEqual([
+			{
+				usedModel: null,
+				category: "all",
+				classifier: "openai",
+				role: "deciding",
+				sampledCount: 1,
+				violationCount: 1,
+				blockedCount: 1,
+				durationSumMs: 100,
+				durationCount: 1,
+				durationMaxMs: 100,
+			},
+			{
+				usedModel: null,
+				category: "violence",
+				classifier: "openai",
+				role: "deciding",
+				sampledCount: 0,
+				violationCount: 1,
+				blockedCount: 0,
+				...NO_DURATION,
+			},
+			{
+				usedModel: null,
+				category: "all",
+				classifier: "internal",
+				role: "shadow",
+				sampledCount: 1,
+				violationCount: 1,
+				blockedCount: 0,
+				durationSumMs: 30,
+				durationCount: 1,
+				durationMaxMs: 30,
+			},
+			{
+				usedModel: null,
+				category: "blocked",
+				classifier: "internal",
+				role: "shadow",
+				sampledCount: 0,
+				violationCount: 1,
+				blockedCount: 0,
+				...NO_DURATION,
+			},
+			{
+				usedModel: null,
+				category: "all",
+				classifier: "jev",
+				role: "shadow",
+				sampledCount: 0,
+				violationCount: 0,
+				blockedCount: 0,
+				durationSumMs: 40,
+				durationCount: 1,
+				durationMaxMs: 40,
+			},
+		]);
+		const scopes = (await db.select().from(contentFilterHourlyStats))
+			.filter((row) => row.category === "all")
+			.map((row) => [row.classifier, row.internalScope])
+			.sort();
+		expect(scopes).toEqual([
+			["internal", "latest_turn"],
+			["jev", ""],
+			["openai", ""],
+		]);
+		const latency = await db.select().from(contentFilterHourlyLatencyStats);
+		expect(latency).toEqual([
+			expect.objectContaining({
+				classifier: "internal",
+				internalScope: "latest_turn",
+				checkCount: 1,
+				classifierDurationSumMs: 20,
+			}),
+		]);
+		expect(
+			(await apiKeyStatsRows()).filter((row) => row.category === "all"),
+		).toEqual([
+			expect.objectContaining({ classifier: "internal", role: "shadow" }),
+			expect.objectContaining({ classifier: "jev", role: "shadow" }),
+			expect.objectContaining({ classifier: "openai", role: "deciding" }),
+		]);
+	});
+
 	it("sums each request's duration once, and once per model it touched", async () => {
 		const retried = evaluation({ classifier: "internal", durationMs: 300 });
 		await db.insert(log).values([
@@ -919,6 +1062,136 @@ describe("content filter stats aggregator", () => {
 				sampledCount: 0,
 				violationCount: 1,
 				blockedCount: 0,
+			},
+		]);
+	});
+
+	it("buckets scores with upper-inclusive edges", () => {
+		expect(contentFilterScoreBucket(0)).toBe(0);
+		expect(contentFilterScoreBucket(0.01)).toBe(0);
+		expect(contentFilterScoreBucket(0.011)).toBe(1);
+		expect(contentFilterScoreBucket(0.05)).toBe(2);
+		expect(contentFilterScoreBucket(0.051)).toBe(3);
+		expect(contentFilterScoreBucket(0.5)).toBe(6);
+		expect(contentFilterScoreBucket(0.95)).toBe(9);
+		expect(contentFilterScoreBucket(0.951)).toBe(10);
+		expect(contentFilterScoreBucket(1)).toBe(10);
+	});
+
+	it("rolls every scored request into per-category score histograms", async () => {
+		const retried = evaluation({
+			violation: true,
+			action: "logged",
+			matchedCategories: ["sexual/minors"],
+			categoryScores: { "sexual/minors": 0.06, violence: 0.001 },
+			shadows: [
+				{
+					classifier: "internal",
+					violation: true,
+					flagged: true,
+					matchedCategories: ["blocked"],
+					categoryScores: { blocked: 1 },
+					moderationFailed: false,
+					durationMs: 30,
+					internalScope: "latest_turn",
+				},
+			],
+		});
+		await db.insert(log).values([
+			// A retry copies the evaluation onto each attempt: counted once.
+			logRow({
+				requestId: "cf-retried",
+				gatewayContentFilterEvaluation: retried,
+			}),
+			logRow({
+				requestId: "cf-retried",
+				usedModel: "anthropic/claude",
+				usedProvider: "anthropic",
+				gatewayContentFilterEvaluation: retried,
+			}),
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({
+					categoryScores: { "sexual/minors": 0.05, violence: 0.92 },
+				}),
+			}),
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({
+					level: "lenient",
+					categoryScores: { "sexual/minors": 0.3 },
+				}),
+			}),
+			// Nothing scored: no histogram entry.
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({ moderationFailed: true }),
+			}),
+			// Outside the hour: ignored.
+			logRow({
+				gatewayContentFilterEvaluation: evaluation({
+					categoryScores: { violence: 0.99 },
+				}),
+				createdAt: new Date("2026-08-07T11:05:00.000Z"),
+			}),
+		]);
+
+		await calculateContentFilterStatsForHour(HOUR);
+		// Recounting replaces the hour rather than adding to it.
+		await calculateContentFilterStatsForHour(HOUR);
+
+		const histogram = (...counts: [number, number][]) => {
+			const buckets = Array.from({ length: 11 }, () => 0);
+			for (const [bucket, count] of counts) {
+				buckets[bucket] = count;
+			}
+			return buckets;
+		};
+		const rows = (await db.select().from(contentFilterHourlyScoreStats))
+			.map((row) => ({
+				classifier: row.classifier,
+				role: row.role,
+				internalScope: row.internalScope,
+				level: row.level,
+				category: row.category,
+				scoreBuckets: row.scoreBuckets,
+			}))
+			.sort(
+				(a, b) =>
+					a.classifier.localeCompare(b.classifier) ||
+					a.level.localeCompare(b.level) ||
+					a.category.localeCompare(b.category),
+			);
+		expect(rows).toEqual([
+			{
+				classifier: "internal",
+				role: "shadow",
+				internalScope: "latest_turn",
+				level: "strict",
+				category: "blocked",
+				scoreBuckets: histogram([10, 1]),
+			},
+			{
+				classifier: "openai",
+				role: "deciding",
+				internalScope: "",
+				level: "lenient",
+				category: "sexual/minors",
+				scoreBuckets: histogram([5, 1]),
+			},
+			{
+				classifier: "openai",
+				role: "deciding",
+				internalScope: "",
+				level: "strict",
+				category: "sexual/minors",
+				// 0.05 sits at an edge: it does not exceed a 0.05 threshold.
+				scoreBuckets: histogram([2, 1], [3, 1]),
+			},
+			{
+				classifier: "openai",
+				role: "deciding",
+				internalScope: "",
+				level: "strict",
+				category: "violence",
+				scoreBuckets: histogram([0, 1], [9, 1]),
 			},
 		]);
 	});

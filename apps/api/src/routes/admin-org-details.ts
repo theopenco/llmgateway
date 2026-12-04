@@ -17,8 +17,15 @@ import {
 	desc,
 	eq,
 	gte,
+	inArray,
+	isNotNull,
+	lte,
+	ne,
+	notInArray,
 	sql,
 	tables,
+	piiEntities,
+	withDefaultSystemRules,
 } from "@llmgateway/db";
 
 import type { ServerTypes } from "@/vars.js";
@@ -137,16 +144,14 @@ adminOrgDetails.openapi(getOrganizationAuditLogs, async (c) => {
 
 	const whereClause = and(...whereConditions);
 
-	const [countResult] = await db
+	const countQuery = db
 		.select({
 			count: sql<number>`COUNT(*)`.as("count"),
 		})
 		.from(tables.auditLog)
 		.where(whereClause);
 
-	const total = Number(countResult?.count ?? 0);
-
-	const logs = await db
+	const pageQuery = db
 		.select({
 			id: tables.auditLog.id,
 			createdAt: tables.auditLog.createdAt,
@@ -166,6 +171,9 @@ adminOrgDetails.openapi(getOrganizationAuditLogs, async (c) => {
 		.orderBy(desc(tables.auditLog.createdAt), desc(tables.auditLog.id))
 		.limit(limit)
 		.offset(offset);
+
+	const [[countResult], logs] = await Promise.all([countQuery, pageQuery]);
+	const total = Number(countResult?.count ?? 0);
 
 	return c.json({
 		auditLogs: logs.map((log) => ({
@@ -258,6 +266,7 @@ const getOrganizationSettings = createRoute({
 							seats: z.number().nullable(),
 							apiKeyLimit: z.number().nullable(),
 							projectLimit: z.number().nullable(),
+							enterpriseFeatures: z.array(z.string()).nullable(),
 							subscriptionCancelled: z.boolean(),
 							isTrialActive: z.boolean(),
 							trialStartDate: z.string().nullable(),
@@ -336,6 +345,7 @@ adminOrgDetails.openapi(getOrganizationSettings, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			subscriptionCancelled: org.subscriptionCancelled,
 			isTrialActive: org.isTrialActive,
 			trialStartDate: org.trialStartDate?.toISOString() ?? null,
@@ -1041,6 +1051,9 @@ adminOrgDetails.openapi(deleteOrganizationPaymentMethod, async (c) => {
 const guardrailSystemRuleSchema = z.object({
 	enabled: z.boolean(),
 	action: z.enum(["block", "redact", "warn", "allow"]),
+	classifier: z.boolean().optional(),
+	threshold: z.number().optional(),
+	entities: z.array(z.enum(piiEntities)).optional(),
 });
 
 const guardrailSystemRulesSchema = z.object({
@@ -1050,6 +1063,7 @@ const guardrailSystemRulesSchema = z.object({
 	secrets: guardrailSystemRuleSchema,
 	file_types: guardrailSystemRuleSchema,
 	document_leakage: guardrailSystemRuleSchema,
+	harmful_content: guardrailSystemRuleSchema,
 });
 
 const guardrailCustomRuleConfigSchema = z.union([
@@ -1067,6 +1081,17 @@ const guardrailCustomRuleConfigSchema = z.union([
 		type: z.literal("topic_restriction"),
 		blockedTopics: z.array(z.string()),
 		allowedTopics: z.array(z.string()).optional(),
+		classifier: z.boolean().optional(),
+		threshold: z.number().optional(),
+	}),
+	z.object({
+		type: z.literal("sensitive_data"),
+		entities: z.array(z.enum(piiEntities)),
+	}),
+	z.object({
+		type: z.literal("classifier"),
+		instructions: z.string(),
+		threshold: z.number().optional(),
 	}),
 ]);
 
@@ -1090,6 +1115,7 @@ const getOrganizationGuardrails = createRoute({
 								systemRules: guardrailSystemRulesSchema.nullable(),
 								maxFileSizeMb: z.number(),
 								allowedFileTypes: z.array(z.string()),
+								classifierModel: z.string(),
 								piiAction: z.string().nullable(),
 								createdAt: z.string(),
 								updatedAt: z.string(),
@@ -1193,9 +1219,10 @@ adminOrgDetails.openapi(getOrganizationGuardrails, async (c) => {
 			? {
 					id: config.id,
 					enabled: config.enabled,
-					systemRules: config.systemRules ?? null,
+					systemRules: withDefaultSystemRules(config.systemRules),
 					maxFileSizeMb: config.maxFileSizeMb,
 					allowedFileTypes: config.allowedFileTypes,
+					classifierModel: config.classifierModel,
 					piiAction: config.piiAction,
 					createdAt: config.createdAt.toISOString(),
 					updatedAt: config.updatedAt.toISOString(),
@@ -1409,5 +1436,300 @@ adminOrgDetails.openapi(getOrganizationSso, async (c) => {
 			memberCount: Number(group.memberCount ?? 0),
 			createdAt: group.createdAt.toISOString(),
 		})),
+	});
+});
+
+// ==================== Linked Accounts ====================
+
+// Fraud review context: where this organization's members sign in from, which
+// other organizations they belong to, and which other accounts signed in from
+// the same IP addresses (duplicate accounts, resold or shared keys).
+const LINKED_MEMBER_LIMIT = 100;
+const LINKED_SESSIONS_PER_MEMBER = 20;
+const LINKED_IP_LIMIT = 100;
+const LINKED_ACCOUNT_LIMIT = 50;
+
+const linkedOrganizationSchema = z.object({
+	id: z.string(),
+	name: z.string(),
+	createdAt: z.string(),
+	status: z.string().nullable(),
+	kind: z.string().nullable(),
+	plan: z.string().nullable(),
+	devPlan: z.string().nullable(),
+	credits: z.string(),
+	riskFlagged: z.boolean(),
+	role: z.string(),
+});
+
+const linkedUserSchema = z.object({
+	id: z.string(),
+	email: z.string(),
+	name: z.string().nullable(),
+	createdAt: z.string(),
+	status: z.string(),
+	riskStatus: z.string(),
+});
+
+const linkedAccountsSchema = z.object({
+	members: z.array(
+		linkedUserSchema.extend({
+			sessions: z.array(
+				z.object({
+					createdAt: z.string(),
+					lastActiveAt: z.string(),
+					ipAddress: z.string().nullable(),
+					userAgent: z.string().nullable(),
+				}),
+			),
+			otherOrganizations: z.array(linkedOrganizationSchema),
+		}),
+	),
+	ipAddresses: z.array(z.string()),
+	sharedIpAccounts: z.array(
+		linkedUserSchema.extend({
+			sharedIps: z.array(z.string()),
+			firstSeen: z.string(),
+			lastSeen: z.string(),
+			organizations: z.array(linkedOrganizationSchema),
+		}),
+	),
+});
+
+const getOrganizationLinkedAccounts = createRoute({
+	method: "get",
+	path: "/organizations/{orgId}/linked-accounts",
+	request: {
+		params: z.object({
+			orgId: z.string(),
+		}),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: linkedAccountsSchema,
+				},
+			},
+			description:
+				"Sign-in IPs of the organization's members, their other organizations, and other accounts that signed in from the same IPs.",
+		},
+		404: {
+			description: "Organization not found.",
+		},
+	},
+});
+
+const linkedUserColumns = {
+	id: tables.user.id,
+	email: tables.user.email,
+	name: tables.user.name,
+	createdAt: tables.user.createdAt,
+	status: tables.user.status,
+	riskStatus: tables.user.riskStatus,
+};
+
+function toLinkedUser(user: {
+	id: string;
+	email: string;
+	name: string | null;
+	createdAt: Date;
+	status: string;
+	riskStatus: string;
+}): z.infer<typeof linkedUserSchema> {
+	return { ...user, createdAt: user.createdAt.toISOString() };
+}
+
+// Memberships of the given users, optionally excluding one organization.
+async function linkedOrganizationsByUser(
+	userIds: string[],
+	excludeOrgId?: string,
+) {
+	const byUser = new Map<string, z.infer<typeof linkedOrganizationSchema>[]>();
+	if (!userIds.length) {
+		return byUser;
+	}
+	const rows = await db
+		.select({
+			userId: tables.userOrganization.userId,
+			role: tables.userOrganization.role,
+			id: tables.organization.id,
+			name: tables.organization.name,
+			createdAt: tables.organization.createdAt,
+			status: tables.organization.status,
+			kind: tables.organization.kind,
+			plan: tables.organization.plan,
+			devPlan: tables.organization.devPlan,
+			credits: tables.organization.credits,
+			riskFlagged: tables.organization.riskFlagged,
+		})
+		.from(tables.userOrganization)
+		.innerJoin(
+			tables.organization,
+			eq(tables.organization.id, tables.userOrganization.organizationId),
+		)
+		.where(
+			and(
+				inArray(tables.userOrganization.userId, userIds),
+				excludeOrgId
+					? ne(tables.userOrganization.organizationId, excludeOrgId)
+					: undefined,
+			),
+		)
+		.orderBy(desc(tables.organization.createdAt));
+	for (const { userId, ...org } of rows) {
+		const list = byUser.get(userId) ?? [];
+		list.push({
+			...org,
+			createdAt: org.createdAt.toISOString(),
+			status: org.status ?? null,
+			kind: org.kind ?? null,
+			plan: org.plan ?? null,
+			devPlan: org.devPlan ?? null,
+		});
+		byUser.set(userId, list);
+	}
+	return byUser;
+}
+
+adminOrgDetails.openapi(getOrganizationLinkedAccounts, async (c) => {
+	const { orgId } = c.req.valid("param");
+	await requireOrganization(orgId);
+
+	const members = await db
+		.select(linkedUserColumns)
+		.from(tables.userOrganization)
+		.innerJoin(tables.user, eq(tables.user.id, tables.userOrganization.userId))
+		.where(eq(tables.userOrganization.organizationId, orgId))
+		.orderBy(tables.userOrganization.createdAt)
+		.limit(LINKED_MEMBER_LIMIT);
+	const memberIds = members.map((member) => member.id);
+	if (!memberIds.length) {
+		return c.json({ members: [], ipAddresses: [], sharedIpAccounts: [] });
+	}
+
+	const hasIp = and(
+		isNotNull(tables.session.ipAddress),
+		ne(tables.session.ipAddress, ""),
+	);
+	// Latest sessions per member, so one busy member cannot crowd out the rest.
+	const rankedSessions = db
+		.select({
+			userId: tables.session.userId,
+			createdAt: tables.session.createdAt,
+			updatedAt: tables.session.updatedAt,
+			ipAddress: tables.session.ipAddress,
+			userAgent: tables.session.userAgent,
+			rank: sql<number>`row_number() over (partition by ${tables.session.userId} order by ${tables.session.createdAt} desc)`.as(
+				"rank",
+			),
+		})
+		.from(tables.session)
+		.where(inArray(tables.session.userId, memberIds))
+		.as("ranked_sessions");
+	const [sessions, ipRows, otherOrgs] = await Promise.all([
+		db
+			.select({
+				userId: rankedSessions.userId,
+				createdAt: rankedSessions.createdAt,
+				updatedAt: rankedSessions.updatedAt,
+				ipAddress: rankedSessions.ipAddress,
+				userAgent: rankedSessions.userAgent,
+			})
+			.from(rankedSessions)
+			.where(lte(rankedSessions.rank, LINKED_SESSIONS_PER_MEMBER))
+			.orderBy(desc(rankedSessions.createdAt)),
+		db
+			.select({
+				ipAddress: tables.session.ipAddress,
+				lastSeen: sql<Date>`max(${tables.session.updatedAt})`,
+			})
+			.from(tables.session)
+			.where(and(inArray(tables.session.userId, memberIds), hasIp))
+			.groupBy(tables.session.ipAddress)
+			.orderBy(sql`max(${tables.session.updatedAt}) desc`)
+			.limit(LINKED_IP_LIMIT),
+		linkedOrganizationsByUser(memberIds, orgId),
+	]);
+	const ipAddresses = ipRows
+		.map((row) => row.ipAddress)
+		.filter((ip): ip is string => Boolean(ip));
+
+	const sessionsByUser = new Map<string, typeof sessions>();
+	for (const session of sessions) {
+		const list = sessionsByUser.get(session.userId) ?? [];
+		if (list.length < LINKED_SESSIONS_PER_MEMBER) {
+			list.push(session);
+		}
+		sessionsByUser.set(session.userId, list);
+	}
+
+	const shared = ipAddresses.length
+		? await db
+				.select({
+					userId: tables.session.userId,
+					sharedIps: sql<
+						string[]
+					>`array_agg(distinct ${tables.session.ipAddress})`,
+					firstSeen: sql<string>`min(${tables.session.createdAt})`,
+					lastSeen: sql<string>`max(${tables.session.updatedAt})`,
+				})
+				.from(tables.session)
+				.where(
+					and(
+						inArray(tables.session.ipAddress, ipAddresses),
+						// All current members, not only the capped display list.
+						notInArray(
+							tables.session.userId,
+							db
+								.select({ userId: tables.userOrganization.userId })
+								.from(tables.userOrganization)
+								.where(eq(tables.userOrganization.organizationId, orgId)),
+						),
+					),
+				)
+				.groupBy(tables.session.userId)
+				.orderBy(sql`max(${tables.session.updatedAt}) desc`)
+				.limit(LINKED_ACCOUNT_LIMIT)
+		: [];
+	const sharedIds = shared.map((row) => row.userId);
+	const [sharedUsers, sharedOrgs] = await Promise.all([
+		sharedIds.length
+			? db
+					.select(linkedUserColumns)
+					.from(tables.user)
+					.where(inArray(tables.user.id, sharedIds))
+			: Promise.resolve([]),
+		linkedOrganizationsByUser(sharedIds),
+	]);
+	const sharedUserById = new Map(sharedUsers.map((user) => [user.id, user]));
+
+	return c.json({
+		members: members.map((member) => ({
+			...toLinkedUser(member),
+			sessions: (sessionsByUser.get(member.id) ?? []).map((session) => ({
+				createdAt: session.createdAt.toISOString(),
+				lastActiveAt: session.updatedAt.toISOString(),
+				ipAddress: session.ipAddress || null,
+				userAgent: session.userAgent || null,
+			})),
+			otherOrganizations: otherOrgs.get(member.id) ?? [],
+		})),
+		ipAddresses,
+		sharedIpAccounts: shared.flatMap((row) => {
+			const user = sharedUserById.get(row.userId);
+			if (!user) {
+				return [];
+			}
+			return [
+				{
+					...toLinkedUser(user),
+					sharedIps: row.sharedIps,
+					firstSeen: new Date(row.firstSeen).toISOString(),
+					lastSeen: new Date(row.lastSeen).toISOString(),
+					organizations: sharedOrgs.get(row.userId) ?? [],
+				},
+			];
+		}),
 	});
 });

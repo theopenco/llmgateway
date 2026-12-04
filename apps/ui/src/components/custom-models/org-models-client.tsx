@@ -49,6 +49,7 @@ import {
 	TableRow,
 } from "@/lib/components/table";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import {
@@ -63,6 +64,7 @@ import {
 } from "@llmgateway/models";
 import { failureLabel } from "@llmgateway/shared";
 import { AllModels } from "@llmgateway/shared/components";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { paths } from "@/lib/api/v1";
 import type {
@@ -94,7 +96,10 @@ export function OrgModelsClient({
 	const queryClient = useQueryClient();
 	const searchParams = useSearchParams();
 
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"custom_providers",
+	);
 
 	// Project-scoped developers can browse the directory but not manage the
 	// custom-model catalog — mutations are owner/admin-only (enforced
@@ -104,7 +109,7 @@ export function OrgModelsClient({
 	const currentUserRole = teamData?.members.find(
 		(member) => member.userId === user?.id,
 	)?.role;
-	const isOrgAdmin = currentUserRole === "owner" || currentUserRole === "admin";
+	const isOrgAdmin = isOrganizationAdmin(currentUserRole);
 	const canManage = isEnterprise && isOrgAdmin;
 
 	const providerKeysQueryKey = api.queryOptions(
@@ -133,10 +138,10 @@ export function OrgModelsClient({
 		[customModelsData, selectedOrganization?.id],
 	);
 
-	// Mirrors the gateway's getActiveCompliancePolicy: enterprise orgs with an
-	// explicitly enabled policy only.
+	// Mirrors the gateway's getActiveCompliancePolicy, which enforces any
+	// explicitly enabled policy.
 	const activePolicy: ProviderCompliancePolicy | undefined =
-		isEnterprise && selectedOrganization?.providerCompliancePolicy?.enabled
+		selectedOrganization?.providerCompliancePolicy?.enabled
 			? selectedOrganization.providerCompliancePolicy
 			: undefined;
 

@@ -22,23 +22,56 @@ export const SWR_BATCH_SIZE = 500;
 // load. We instead refresh a given key's mirror at most once per throttle
 // window, collapsing the per-request pipeline to a single conditional SET.
 //
-// The throttle marker lives in Redis (not in process memory) on purpose: the
-// thing it gates — the mirror — also lives in Redis and can disappear out from
-// under us (eviction, TTL, FLUSHDB, failover). An in-memory marker would
-// desync from that and suppress re-priming for a full window even though the
-// mirror is gone, silently removing the disaster fallback. A Redis-side marker
-// is cleared by the same events that drop the mirror, so the next request
-// re-primes immediately.
+// The throttle marker lives in Redis on purpose: the thing it gates — the
+// mirror — also lives in Redis and can disappear out from under us (eviction,
+// TTL, FLUSHDB, failover). A purely in-memory marker would desync from that and
+// suppress re-priming for a full window even though the mirror is gone,
+// silently removing the disaster fallback. A Redis-side marker is cleared by
+// the same events that drop the mirror; the short local skip below bounds the
+// re-priming delay to SWR_MIRROR_LOCAL_SKIP_MS.
 export const SWR_MIRROR_WRITE_THROTTLE_SECONDS = 30;
+
+// On top of the Redis marker, each process skips the SET NX for a key it
+// checked within the last SWR_MIRROR_LOCAL_SKIP_MS. Without this every cached
+// query costs one Redis write per request (~35 per chat completion). The
+// bound: when Redis loses a mirror (eviction, flush, failover, or an
+// invalidation from another process) this process re-primes it up to
+// SWR_MIRROR_LOCAL_SKIP_MS later. Request results never depend on it.
+export const SWR_MIRROR_LOCAL_SKIP_MS = 5_000;
+// Insertion order is claim order, so expired entries sit at the front.
+const localMirrorClaims = new Map<string, number>();
+
+function rememberLocalMirrorClaim(throttleKey: string, now: number): void {
+	for (const [claimKey, claimedAt] of localMirrorClaims) {
+		if (now - claimedAt < SWR_MIRROR_LOCAL_SKIP_MS) {
+			break;
+		}
+		localMirrorClaims.delete(claimKey);
+	}
+	localMirrorClaims.delete(throttleKey);
+	localMirrorClaims.set(throttleKey, now);
+}
+
+/** Forget the per-process throttle state; the next fetch re-checks Redis. */
+export function resetSwrLocalMirrorClaims(): void {
+	localMirrorClaims.clear();
+}
 
 // Returns true if this caller won the throttle slot and should (re)write the
 // mirror. Uses SET NX so exactly one caller per window per key wins. Fails open
 // (returns true) on Redis error so an unavailable Redis never suppresses a
 // write the caller would otherwise make.
 async function claimMirrorWrite(key: string): Promise<boolean> {
+	const throttleKey = swrThrottleKey(key);
+	const now = Date.now();
+	const lastClaim = localMirrorClaims.get(throttleKey);
+	if (lastClaim !== undefined && now - lastClaim < SWR_MIRROR_LOCAL_SKIP_MS) {
+		return false;
+	}
+	rememberLocalMirrorClaim(throttleKey, now);
 	try {
 		const result = await redisClient.set(
-			swrThrottleKey(key),
+			throttleKey,
 			"1",
 			"EX",
 			SWR_MIRROR_WRITE_THROTTLE_SECONDS,
@@ -143,6 +176,7 @@ async function writeMirror<T>(
 // claimed write fails, so a transient Redis write error does not suppress the
 // mirror (and weaken the stale fallback) for the whole throttle window.
 async function releaseMirrorThrottle(key: string): Promise<void> {
+	localMirrorClaims.delete(swrThrottleKey(key));
 	try {
 		await redisClient.del(swrThrottleKey(key));
 	} catch {
@@ -305,5 +339,8 @@ export async function invalidateSwrByTables(tables: string[]): Promise<void> {
 			error instanceof Error ? error : new Error(String(error)),
 			{ tables },
 		);
+	} finally {
+		// Re-prime the invalidated mirrors from this process on the next fetch.
+		resetSwrLocalMirrorClaims();
 	}
 }

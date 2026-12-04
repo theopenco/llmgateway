@@ -194,8 +194,9 @@ preferred. A provider-prefixed id always pins that provider.
 Because the custom provider is one candidate among several:
 
 - A failed attempt falls back to the next provider under the usual
-  [retry rules](/features/routing#what-triggers-a-retry). `4xx` responses are
-  returned as client errors.
+  [retry rules](/features/routing#what-triggers-a-retry). Genuine `4xx` client
+  errors are passed through as-is, while an upstream `401`/`402`/`403`/`404`/`405`/`429`
+  counts as a provider-side failure and falls back like any other provider.
 - Its recent uptime is tracked per model. Below the low-uptime threshold
   (default 90%) it is skipped while another provider can serve the request, and
   retried a few minutes later.

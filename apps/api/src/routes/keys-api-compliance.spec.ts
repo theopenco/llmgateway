@@ -247,8 +247,8 @@ describe("API key compliance policies", () => {
 
 	test.each([
 		{ enabled: true, allowedCountries: ["de"] },
-		{ enabled: true, allowedProviders: ["unknown-provider"] },
-		{ enabled: true, blockedModels: ["unknown-model"] },
+		{ enabled: true, allowedProviders: [" "] },
+		{ enabled: true, blockedModels: ["m".repeat(257)] },
 		{
 			enabled: true,
 			blockedProviders: Array.from({ length: 501 }, () => "openai"),
@@ -265,6 +265,17 @@ describe("API key compliance policies", () => {
 				})
 			).status,
 		).toBe(400);
+	});
+
+	test("keeps provider and model refs outside the catalogue", async () => {
+		const next = {
+			enabled: true,
+			blockedProviders: ["retired-provider"],
+			blockedModels: ["gpt-4o-mini", "retired-model"],
+		};
+		const res = await update(next);
+		expect(res.status).toBe(200);
+		expect((await res.json()).apiKey.providerCompliancePolicy).toEqual(next);
 	});
 
 	test("supports custom provider/model refs and key-only zero data retention", async () => {
@@ -563,7 +574,7 @@ describe("API key compliance policies", () => {
 		).toBeNull();
 	});
 	test.each(["developer", "project_admin", "removed"] as const)(
-		"master issuer %s cannot change compliance after losing admin access",
+		"master issuer %s cannot change keys after losing admin access",
 		async (role) => {
 			await update(policy);
 			const token = `mk-${crypto.randomUUID()}`;
@@ -618,7 +629,7 @@ describe("API key compliance policies", () => {
 						description: "Unrelated token operation",
 					})
 				).status,
-			).toBe(200);
+			).toBe(403);
 			expect(
 				(await db.query.apiKey.findFirst({ where: { id: keyId } }))
 					?.providerCompliancePolicy,

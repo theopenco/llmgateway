@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
 
 const session: AuthenticatedSession = {
 	sessionId: "session-test",
+	tokenHash: "token-hash-test",
 	walletId: "wallet-test",
 	endCustomerId: "customer-test",
 	projectId: "project-test",

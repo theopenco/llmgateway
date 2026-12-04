@@ -23,6 +23,7 @@ export interface ProfileDraft {
 	gdpr: TriState;
 	soc2: Soc2State;
 	iso27001: TriState;
+	hipaa: TriState;
 }
 
 export type ProfileKey = keyof ProfileDraft;
@@ -53,6 +54,7 @@ export const PROFILE_FIELD_LABELS: Record<ProfileKey, string> = {
 	gdpr: "GDPR status",
 	soc2: "SOC 2 status",
 	iso27001: "ISO 27001 status",
+	hipaa: "HIPAA status",
 };
 
 export function profileFieldLabel(key: string): string {
@@ -119,10 +121,17 @@ export function profileToDraft(profile: CompanyClaim["profile"]): ProfileDraft {
 		gdpr: toTri(profile.gdpr),
 		soc2: toSoc2(profile.soc2),
 		iso27001: toTri(profile.iso27001),
+		hipaa: toTri(profile.hipaa),
 	};
 }
 
-const TRI_KEYS = ["apiTraining", "promptLogging", "gdpr", "iso27001"] as const;
+const TRI_KEYS = [
+	"apiTraining",
+	"promptLogging",
+	"gdpr",
+	"iso27001",
+	"hipaa",
+] as const;
 const TEXT_KEYS = [
 	"website",
 	"privacyPolicyUrl",
@@ -164,9 +173,9 @@ export function profilePatchBody(
 	return body;
 }
 
-export function profileFieldError(
-	key: ProfileKey,
-	draft: ProfileDraft,
+export function profileFieldError<K extends ProfileKey>(
+	key: K,
+	draft: Pick<ProfileDraft, K>,
 ): string | null {
 	const value = draft[key].trim();
 	if (
@@ -191,6 +200,7 @@ export function draftToPublicPolicy(draft: ProfileDraft) {
 		promptLogging: fromTri(draft.promptLogging),
 		gdpr: fromTri(draft.gdpr),
 		iso27001: fromTri(draft.iso27001),
+		hipaa: fromTri(draft.hipaa),
 		soc2: fromSoc2(draft.soc2),
 		retentionPeriod: draft.retentionPeriod.trim() || null,
 	};

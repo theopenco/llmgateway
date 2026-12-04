@@ -1103,6 +1103,63 @@ describe("transformResponseToOpenai", () => {
 	});
 });
 
+describe("annotations on pass-through bodies", () => {
+	const citation = {
+		type: "url_citation" as const,
+		url_citation: { url: "https://example.com/a", title: "A" },
+	};
+
+	test.each(["groq", "together-ai", "xai", "bytedance"] as Provider[])(
+		"%s keeps parsed annotations",
+		(provider) => {
+			const response = transformResponseToOpenai(
+				provider,
+				"m",
+				{
+					id: "chatcmpl-1",
+					object: "chat.completion",
+					choices: [
+						{
+							index: 0,
+							message: { role: "assistant", content: "hi", annotations: [] },
+							finish_reason: "stop",
+						},
+					],
+					usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+				},
+				"hi",
+				null,
+				"stop",
+				1,
+				1,
+				2,
+				null,
+				null,
+				null,
+				[],
+				"m",
+				null,
+				"m",
+				null,
+				false,
+				[citation],
+			);
+			// OpenAI requires title and both indices on every citation.
+			expect(response.choices[0].message.annotations).toEqual([
+				{
+					type: "url_citation",
+					url_citation: {
+						url: "https://example.com/a",
+						title: "A",
+						start_index: 0,
+						end_index: 0,
+					},
+				},
+			]);
+		},
+	);
+});
+
 describe("perplexity agent api", () => {
 	const searchResults = [
 		{
@@ -1181,6 +1238,8 @@ describe("perplexity agent api", () => {
 		expect(response.choices[0].message.annotations[0].url_citation).toEqual({
 			url: "https://www.nasa.gov/artemis",
 			title: "Artemis News",
+			start_index: 0,
+			end_index: 0,
 			date: "2026-09-16",
 			last_updated: "2026-09-17",
 		});

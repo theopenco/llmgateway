@@ -1,13 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { logger } from "@llmgateway/logger";
-import { models, providers } from "@llmgateway/models";
+import {
+	models,
+	providers,
+	type ProviderModelMapping,
+} from "@llmgateway/models";
 import { getProviderModelKind } from "@llmgateway/shared";
 
 import { managedCredentialValidationOptions } from "./provider-key/managed.js";
 import {
 	getPinnedValidationModel,
 	getValidationModel,
+	getWebSearchValidationModel,
 	pickCheapestRecentModel,
 	validateProviderKey,
 } from "./validate-provider-key.js";
@@ -311,6 +316,49 @@ describe("validateProviderKey model-specific probes", () => {
 			model: "text-embedding-3-small",
 		});
 	});
+
+	it.each([
+		{
+			name: "resource",
+			baseUrl: undefined,
+			options: { azure_resource: "my-resource" },
+			expected: "https://my-resource.openai.azure.com/openai/v1/embeddings",
+		},
+		{
+			name: "managed base URL over resource",
+			baseUrl: undefined,
+			options: {
+				env_config: {
+					baseUrl: "https://proxy.example.com/",
+					resource: "my-resource",
+				},
+			},
+			expected: "https://proxy.example.com/openai/v1/embeddings",
+		},
+		{
+			name: "key base URL over resource",
+			baseUrl: "https://byok.example.com",
+			options: { azure_resource: "my-resource" },
+			expected: "https://byok.example.com/openai/v1/embeddings",
+		},
+	])(
+		"probes Azure embeddings on the v1 API from the $name",
+		async ({ baseUrl, options, expected }) => {
+			const fetchMock = mockSuccess();
+
+			const result = await validateProviderKey(
+				"azure",
+				"azure-test",
+				baseUrl,
+				false,
+				options,
+				"text-embedding-3-small",
+			);
+
+			expect(result.valid).toBe(true);
+			expect(fetchMock.mock.calls[0][0]).toBe(expected);
+		},
+	);
 
 	it("probes an explicit OpenAI-compatible custom model", async () => {
 		const fetchMock = mockSuccess();
@@ -644,10 +692,13 @@ describe("validateProviderKey region resolution", () => {
 			);
 
 			expect(result.valid).toBe(true);
-			expect(fetchMock).toHaveBeenCalledTimes(1);
-			expect(fetchMock.mock.calls[0][0]).toBe(
-				`https://bedrock-mantle.${region}.api.aws/openai/v1/responses`,
-			);
+			// The chat probe, then the web search probe these regions offer.
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			for (const [url] of fetchMock.mock.calls) {
+				expect(url).toBe(
+					`https://bedrock-mantle.${region}.api.aws/openai/v1/responses`,
+				);
+			}
 		},
 	);
 
@@ -711,6 +762,182 @@ describe("validateProviderKey region resolution", () => {
 		const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
 		expect(body.model).not.toBe("openai.gpt-5.6-sol");
 	});
+
+	// gpt-oss is the only OpenAI model on Mantle outside the US, and Mantle
+	// serves it on `/v1` chat completions rather than the Responses route.
+	it.each([undefined, "gpt-oss-20b"])(
+		"probes gpt-oss over chat completions (pinned model: %s)",
+		async (pinnedModelId) => {
+			const fetchMock = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValue(new Response("{}", { status: 200 }));
+
+			const result = await validateProviderKey(
+				"aws-mantle",
+				"ABSKtest",
+				undefined,
+				false,
+				{ aws_mantle_region: "eu-west-2" },
+				pinnedModelId,
+			);
+
+			expect(result.valid).toBe(true);
+			expect(fetchMock.mock.calls[0][0]).toBe(
+				"https://bedrock-mantle.eu-west-2.api.aws/v1/chat/completions",
+			);
+			const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+			expect(body.model).toMatch(/^openai\.gpt-oss-(20|120)b$/);
+			expect(body.messages).toBeDefined();
+		},
+	);
+});
+
+describe("web search permission probe", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	function respond(status: number, body: unknown = {}) {
+		return new Response(JSON.stringify(body), {
+			status,
+			headers: { "Content-Type": "application/json" },
+		});
+	}
+
+	it("picks a web search model only where the key's region offers it", () => {
+		const probe = getWebSearchValidationModel("aws-mantle", {
+			aws_mantle_region: "us-east-1",
+		});
+		const mapping = models
+			.find((m) => m.id === probe?.modelId)
+			?.providers.find((p) => p.providerId === "aws-mantle") as
+			ProviderModelMapping | undefined;
+		expect(mapping?.webSearch).toBe(true);
+		expect(probe?.region).toBe("us-east-1");
+
+		expect(
+			getWebSearchValidationModel("aws-mantle", {
+				aws_mantle_region: "eu-west-2",
+			}),
+		).toBeNull();
+		expect(getWebSearchValidationModel("openai")).toBeNull();
+		expect(
+			getWebSearchValidationModel(
+				"aws-mantle",
+				{ aws_mantle_region: "us-east-1" },
+				"gpt-oss-20b",
+			),
+		).toBeNull();
+		expect(
+			getWebSearchValidationModel(
+				"aws-mantle",
+				{ aws_mantle_region: "us-east-2" },
+				"gpt-5.4",
+			)?.modelId,
+		).toBe("gpt-5.4");
+		// The mapping turns web search off in this region only.
+		expect(
+			getWebSearchValidationModel(
+				"aws-mantle",
+				{ aws_mantle_region: "us-east-1" },
+				"gpt-5.4",
+			),
+		).toBeNull();
+	});
+
+	it("rejects a key that answers chat but is denied web search", async () => {
+		const fetchMock = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(respond(200))
+			.mockResolvedValueOnce(
+				respond(401, {
+					error: {
+						code: "access_denied",
+						message:
+							"Access denied: web search is not authorized for this identity.",
+					},
+				}),
+			);
+
+		const result = await validateProviderKey(
+			"aws-mantle",
+			"ABSKtest",
+			undefined,
+			false,
+			{ aws_mantle_region: "us-east-1" },
+		);
+
+		expect(result.valid).toBe(false);
+		expect(result.statusCode).toBe(401);
+		expect(result.error).toContain("web search is not authorized");
+		expect(result.error).toContain("AmazonBedrockExternalWebSearchReadOnly");
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock.mock.calls[1][0]).toBe(
+			"https://bedrock-mantle.us-east-1.api.aws/openai/v1/responses",
+		);
+		const body = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+		expect(body.tools).toEqual([{ type: "web_search" }]);
+		expect(body.tool_choice).toBe("required");
+	});
+
+	// The probe model can be refused although the key works, e.g. when the
+	// account has not enabled it.
+	it("keeps the key when the probe model is refused for another reason", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		vi.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(respond(200))
+			.mockResolvedValueOnce(
+				respond(401, {
+					error: {
+						message: "openai.gpt-6-luna is not available for this account.",
+					},
+				}),
+			);
+
+		const result = await validateProviderKey(
+			"aws-mantle",
+			"ABSKtest",
+			undefined,
+			false,
+			{ aws_mantle_region: "us-east-1" },
+		);
+
+		expect(result.valid).toBe(true);
+	});
+
+	it("keeps the key when the probe fails for another reason", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		vi.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(respond(200))
+			.mockResolvedValueOnce(respond(500, { error: { message: "boom" } }));
+
+		const result = await validateProviderKey(
+			"aws-mantle",
+			"ABSKtest",
+			undefined,
+			false,
+			{ aws_mantle_region: "us-east-1" },
+		);
+
+		expect(result.valid).toBe(true);
+	});
+
+	it("skips the probe where web search is not offered", async () => {
+		const fetchMock = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValue(respond(200));
+
+		const result = await validateProviderKey(
+			"aws-mantle",
+			"ABSKtest",
+			undefined,
+			false,
+			{ aws_mantle_region: "eu-west-2" },
+		);
+
+		expect(result.valid).toBe(true);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("validateProviderKey credential hygiene", () => {
@@ -744,3 +971,49 @@ describe("validateProviderKey credential hygiene", () => {
 		expect(logged).toContain("[REDACTED_TOKEN]");
 	});
 });
+async function testAzureEmbeddingDeploymentOverride(
+	deploymentName: string | undefined,
+	expectedModel: string,
+) {
+	const fetchMock = vi
+		.spyOn(globalThis, "fetch")
+		.mockImplementation(async (_url, init) => {
+			const body = JSON.parse(String(init?.body)) as { model: string };
+			return body.model === expectedModel
+				? new Response("{}", { status: 200 })
+				: new Response(
+						JSON.stringify({ error: { message: "DeploymentNotFound" } }),
+						{ status: 404 },
+					);
+		});
+	try {
+		const result = await validateProviderKey(
+			"azure",
+			"azure-test",
+			undefined,
+			false,
+			{ azure_resource: "my-resource", azure_deployment_name: deploymentName },
+			"text-embedding-3-small",
+		);
+		expect(result).toEqual({ valid: true, model: "text-embedding-3-small" });
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(fetchMock.mock.calls[0]?.[0]).toBe(
+			"https://my-resource.openai.azure.com/openai/v1/embeddings",
+		);
+		expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+			input: "Hello",
+			model: expectedModel,
+		});
+	} finally {
+		vi.restoreAllMocks();
+	}
+}
+
+it.each([
+	["custom-embedding-deployment", "custom-embedding-deployment"],
+	["", "text-embedding-3-small"],
+	[undefined, "text-embedding-3-small"],
+])(
+	"validates the Azure embedding deployment override %s",
+	testAzureEmbeddingDeploymentOverride,
+);

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, isCachingEnabled, tables } from "@llmgateway/db";
 
 const stripeMock = vi.hoisted(() => ({
@@ -338,7 +339,13 @@ describe("dev-plan PAYG top-up", () => {
 	beforeEach(async () => {
 		vi.clearAllMocks();
 		token = await createTestUser();
+		// Each test's purchase starts fresh, as a new attempt id would.
+		const modeKeys = await redisClient.keys("devpass_charge_mode:*");
+		if (modeKeys.length) {
+			await redisClient.del(...modeKeys);
+		}
 		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_payg",
 			default_payment_method: "pm_from_subscription",
 		});
 		stripeMock.customers.retrieve.mockResolvedValue({
@@ -347,6 +354,7 @@ describe("dev-plan PAYG top-up", () => {
 		});
 		// Domestic card by default, so no international fee applies.
 		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_payg",
 			card: { country: "US" },
 		});
 		stripeMock.paymentIntents.create.mockImplementation(
@@ -455,9 +463,66 @@ describe("dev-plan PAYG top-up", () => {
 		expect(params.payment_method).toBe("pm_from_customer");
 	});
 
+	it("charges a card on the subscription's other Stripe customer under that customer", async () => {
+		await insertOrg();
+		stripeMock.subscriptions.retrieve.mockResolvedValue({
+			customer: "cus_payg_duplicate",
+			default_payment_method: "pm_from_subscription",
+		});
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_payg_duplicate",
+			card: { country: "US" },
+		});
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).toBe(200);
+		const params = stripeMock.paymentIntents.create.mock.calls[0][0];
+		expect(params.customer).toBe("cus_payg_duplicate");
+		expect(params.payment_method).toBe("pm_from_subscription");
+		expect(params.metadata.organizationId).toBe(ORG_ID);
+	});
+
+	it("skips a subscription card that its customer no longer owns", async () => {
+		await insertOrg();
+		stripeMock.paymentMethods.retrieve.mockImplementation(
+			async (id: string) => ({
+				customer: id === "pm_from_customer" ? "cus_payg" : null,
+				card: { country: "US" },
+			}),
+		);
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).toBe(200);
+		const params = stripeMock.paymentIntents.create.mock.calls[0][0];
+		expect(params.customer).toBe("cus_payg");
+		expect(params.payment_method).toBe("pm_from_customer");
+	});
+
+	it("rejects with 400 when no saved card belongs to a usable customer", async () => {
+		await insertOrg();
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_unrelated",
+			card: { country: "US" },
+		});
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).toBe(400);
+		expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+	});
+
 	it("adds the international card fee when the card is non-US", async () => {
 		await insertOrg();
 		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_payg",
 			card: { country: "DE" },
 		});
 
@@ -469,6 +534,160 @@ describe("dev-plan PAYG top-up", () => {
 		const body = await res.json();
 		// $100 + 5% platform fee + 1.5% international fee.
 		expect(body.totalAmount).toBe(106.5);
+	});
+
+	// Stripe as it behaves for these cards: an off-session charge on an
+	// India-issued card is refused for want of an e-mandate, and an on-session
+	// one waits for the cardholder to authenticate.
+	const indiaAwareCreate = async (
+		params: { amount: number; off_session?: boolean },
+		options: { idempotencyKey: string },
+	) => {
+		if (params.off_session) {
+			throw Object.assign(
+				new Error(
+					"You must provide a mandate for off-session card payments made with cards issued in India.",
+				),
+				{ type: "StripeInvalidRequestError", statusCode: 400 },
+			);
+		}
+		return {
+			id: "pi_payg_on_session",
+			status: "requires_action",
+			client_secret: `pi_payg_on_session_secret_${options.idempotencyKey.length}`,
+			amount: params.amount,
+			amount_received: 0,
+			metadata: {},
+		};
+	};
+
+	it("charges an India-issued card on-session and hands back the 3DS challenge", async () => {
+		await insertOrg();
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_payg",
+			card: { country: "IN" },
+		});
+		stripeMock.paymentIntents.create.mockImplementation(indiaAwareCreate);
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).toBe(200);
+		const body = await res.json();
+		expect(body).toMatchObject({
+			success: false,
+			status: "requires_action",
+			clientSecret: expect.stringContaining("pi_payg_on_session_secret"),
+		});
+		expect(stripeMock.paymentIntents.create).toHaveBeenCalledTimes(1);
+		const [params, options] = stripeMock.paymentIntents.create.mock.calls[0];
+		expect(params.off_session).toBeUndefined();
+		expect(params.payment_method_types).toEqual(["card"]);
+		expect(params.confirm).toBe(true);
+		expect(params.metadata.baseAmount).toBe("25");
+		expect(options.idempotencyKey).toBe(
+			`dev-plan-topup:${ORG_ID}:attempt-fixed-1:on-session`,
+		);
+	});
+
+	it("retries on-session when the bank asks for authentication", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.create
+			.mockRejectedValueOnce(
+				Object.assign(new Error("This payment requires authentication."), {
+					type: "StripeCardError",
+					code: "authentication_required",
+				}),
+			)
+			.mockResolvedValueOnce({
+				id: "pi_payg_on_session",
+				status: "requires_action",
+				client_secret: "pi_payg_on_session_secret",
+				amount: 2625,
+				amount_received: 0,
+				metadata: {},
+			});
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			status: "requires_action",
+			clientSecret: "pi_payg_on_session_secret",
+		});
+		const calls = stripeMock.paymentIntents.create.mock.calls;
+		expect(calls).toHaveLength(2);
+		expect(calls[0][0].off_session).toBe(true);
+		expect(calls[1][0].off_session).toBeUndefined();
+		expect(calls[1][1].idempotencyKey).toBe(
+			`dev-plan-topup:${ORG_ID}:attempt-fixed-1:on-session`,
+		);
+	});
+
+	it("answers a charge Stripe refuses outright with 402, not 500", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.create.mockRejectedValue(
+			Object.assign(new Error("This PaymentMethod was detached."), {
+				type: "StripeInvalidRequestError",
+				statusCode: 400,
+			}),
+		);
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).toBe(402);
+		expect((await res.json()).message).toContain("Update your payment method");
+	});
+
+	it("keeps a retried purchase on the Stripe request it started, even after a card change", async () => {
+		await insertOrg();
+		const purchaseId = `attempt-card-change-${crypto.randomUUID()}`;
+		const first = await topUpRequest({ amount: 25, purchaseId }, token);
+		expect(first.status).toBe(200);
+
+		// The response was lost; meanwhile the default card became an
+		// India-issued one.
+		stripeMock.paymentMethods.retrieve.mockResolvedValue({
+			customer: "cus_payg",
+			card: { country: "IN" },
+		});
+		const retry = await topUpRequest({ amount: 25, purchaseId }, token);
+		expect(retry.status).toBe(200);
+
+		const keys = stripeMock.paymentIntents.create.mock.calls.map(
+			([, options]) => options.idempotencyKey,
+		);
+		// Same key both times, so Stripe replays the first charge (or refuses
+		// changed details) instead of charging again under a second key.
+		expect(keys).toEqual([
+			`dev-plan-topup:${ORG_ID}:${purchaseId}`,
+			`dev-plan-topup:${ORG_ID}:${purchaseId}`,
+		]);
+	});
+
+	it("does not answer a key still in use as a refused card", async () => {
+		await insertOrg();
+		stripeMock.paymentIntents.create.mockRejectedValue(
+			Object.assign(
+				new Error("There is currently another in-progress request."),
+				{
+					type: "StripeInvalidRequestError",
+					code: "idempotency_key_in_use",
+					statusCode: 409,
+				},
+			),
+		);
+
+		const res = await topUpRequest(
+			{ amount: 25, purchaseId: "attempt-fixed-1" },
+			token,
+		);
+		expect(res.status).not.toBe(402);
 	});
 
 	it("surfaces a declined card as 402", async () => {
