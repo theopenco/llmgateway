@@ -173,7 +173,8 @@ integrations, demos, CI jobs, and temporary access.
 - Once expired, the gateway rejects requests with that key with a `401 Unauthorized`
 - A background job marks expired keys as **inactive**, so the dashboard reflects
   the disabled state
-- Keys created without a TTL never expire (the default)
+- Keys created without a TTL never expire (the default), unless the
+  organization sets a [maximum key lifetime](#maximum-key-lifetime)
 
 With a master key, pass `expiresAt` (ISO 8601) to [`POST
 /v1/master/keys`](/features/master-keys#create-a-gateway-api-key) or [`PATCH
@@ -186,7 +187,8 @@ lifetime](#maximum-key-lifetime) is set.
 An expired key is paused, not deleted. To bring it back online you must reactivate
 it **with a new future expiration** — an expired key cannot be re-enabled while its
 TTL is still in the past. Keys that have no TTL, or whose TTL is still in the
-future, can be enabled and disabled freely without setting a new expiration.
+future, can be enabled and disabled freely without setting a new expiration,
+unless a maximum key lifetime requires a compliant one.
 
 <Callout type="info">
 	Expiration is independent of usage limits. A key can hit its TTL before, or
