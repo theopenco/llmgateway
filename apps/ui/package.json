@@ -107,7 +107,7 @@
 		"@playwright/test": "1.64.1",
 		"@tanstack/react-query-devtools": "5.90.2",
 		"@types/papaparse": "5.5.2",
-		"@types/react": "^19.3.0",
+		"@types/react": "^19.3.3",
 		"@types/react-dom": "^19.3.0",
 		"autoprefixer": "^10.4.21",
 		"openapi-typescript": "7.10.1",
