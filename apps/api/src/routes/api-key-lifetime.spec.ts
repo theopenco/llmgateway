@@ -280,6 +280,32 @@ describe("organization maximum API key lifetime", () => {
 		expect((await readKey("legacy-key-id"))?.status).toBe("active");
 	});
 
+	test("a key with a compliant expiry reactivates without a new one", async () => {
+		await setPolicy(30);
+		await db
+			.update(tables.apiKey)
+			.set({ status: "inactive", expiresAt: inDays(12) })
+			.where(eq(tables.apiKey.id, "legacy-key-id"));
+
+		const dashboard = await request("/keys/api/legacy-key-id", "PATCH", {
+			status: "active",
+		});
+		expect(dashboard.status).toBe(200);
+		expect((await readKey("legacy-key-id"))?.status).toBe("active");
+
+		await db
+			.update(tables.apiKey)
+			.set({ status: "inactive" })
+			.where(eq(tables.apiKey.id, "legacy-key-id"));
+		const master = await masterRequest(
+			"/v1/master/keys/legacy-key-id",
+			"PATCH",
+			{ status: "active" },
+		);
+		expect(master.status).toBe(200);
+		expect((await readKey("legacy-key-id"))?.status).toBe("active");
+	});
+
 	test("roll keeps the existing expiry", async () => {
 		await setPolicy(30);
 

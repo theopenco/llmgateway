@@ -62,7 +62,10 @@ import {
 	type InferSelectModel,
 	type MemberBudgetOwner,
 	inArray,
+	isNull,
 	ne,
+	sql,
+	type SQL,
 } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
@@ -92,6 +95,28 @@ export async function apiKeyChangedOrMissingError(
 					"The API key was changed by another request. Reload it and try again.",
 			})
 		: new HTTPException(404, { message: "API key not found" });
+}
+
+/**
+ * Write condition for an activation validated against a key snapshot: the
+ * status, and the expiry when the request keeps it, must still match so a
+ * concurrent change cannot slip past the expiry and lifetime checks.
+ */
+export function apiKeyActivationGuard(
+	snapshot: { status: string | null; expiresAt: Date | null },
+	keepsExpiry: boolean,
+): SQL | undefined {
+	const expiryColumn = tables.apiKey.expiresAt;
+	return and(
+		snapshot.status
+			? sql`${tables.apiKey.status} = ${snapshot.status}`
+			: undefined,
+		keepsExpiry
+			? snapshot.expiresAt
+				? sql`date_trunc('milliseconds', ${expiryColumn}) = ${snapshot.expiresAt.toISOString()}::timestamp`
+				: isNull(expiryColumn)
+			: undefined,
+	);
 }
 
 export const keysApi = new OpenAPIHono<ServerTypes>();
@@ -2365,10 +2390,8 @@ keysApi.openapi(updateStatus, async (c) => {
 			and(
 				eq(tables.apiKey.id, id),
 				ne(tables.apiKey.status, "deleted"),
-				// Activation was validated against the status read above; a
-				// concurrent change must not let it skip the lifetime check.
-				status === "active" && apiKey.status
-					? eq(tables.apiKey.status, apiKey.status)
+				status === "active"
+					? apiKeyActivationGuard(apiKey, !expiresAtProvided)
 					: undefined,
 			),
 		)

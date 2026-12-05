@@ -43,6 +43,7 @@ import {
 	updateCustomModelSchema,
 } from "@/routes/custom-models.js";
 import {
+	apiKeyActivationGuard,
 	apiKeyChangedOrMissingError,
 	assertApiKeyIsUserManaged,
 	buildApiKeyLimitAuditChanges,
@@ -837,9 +838,8 @@ v1Master.openapi(updateApiKey, async (c) => {
 		.where(
 			and(
 				eq(tables.apiKey.id, id),
-				// Activation was validated against the status read above.
-				updates.status === "active" && existing.status
-					? eq(tables.apiKey.status, existing.status)
+				updates.status === "active"
+					? apiKeyActivationGuard(existing, true)
 					: undefined,
 			),
 		)
