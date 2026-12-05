@@ -1780,6 +1780,15 @@ export const project = snakeCase.table(
 		// Per-project override of the organization's smart-routing configuration.
 		// Null = inherit the organization default.
 		smartRoutingConfig: json().$type<SmartRoutingConfig>(),
+		// Hard spend budget for the whole project, shaped like the API key
+		// limits. Spend is read from the per-key aggregates (api_key.usage and
+		// api_key_hourly_stats), so no usage counter lives on this row.
+		usageLimit: decimal(),
+		periodUsageLimit: decimal(),
+		periodUsageDurationValue: integer(),
+		periodUsageDurationUnit: text({
+			enum: ["hour", "day", "week", "month"],
+		}),
 	},
 	(table) => [index("project_organization_id_idx").on(table.organizationId)],
 );
@@ -5077,6 +5086,7 @@ export const auditLogActions = [
 	"project.create",
 	"project.update",
 	"project.delete",
+	"project.budget_update",
 	// Team
 	"team_member.add",
 	"team_member.update",

@@ -26,6 +26,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -1092,7 +1093,12 @@ function extractToken(c: Context): string {
 	});
 }
 
-async function requireRequestContext(c: Context): Promise<RequestContext> {
+async function requireRequestContext(
+	c: Context,
+	// Retrieving a job adds no spend, so an exhausted project budget must not
+	// lock its owner out of videos already paid for.
+	{ enforceProjectBudget = true }: { enforceProjectBudget?: boolean } = {},
+): Promise<RequestContext> {
 	const token = extractToken(c);
 	const apiKey = await findApiKeyByToken(token);
 
@@ -1133,6 +1139,9 @@ async function requireRequestContext(c: Context): Promise<RequestContext> {
 	await assertMemberProjectAccess(apiKey, baseProject.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	if (enforceProjectBudget) {
+		await assertProjectWithinBudget(baseProject, apiKey);
+	}
 
 	const baseOrganization = await findOrganizationById(
 		baseProject.organizationId,
@@ -6203,7 +6212,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 });
 
 videos.openapi(getVideo, async (c): Promise<any> => {
-	const context = await requireRequestContext(c);
+	const context = await requireRequestContext(c, {
+		enforceProjectBudget: false,
+	});
 	const { video_id: videoId } = c.req.valid("param");
 	const job = await requireVideoJobForProject(context, videoId);
 	return c.json(await serializeVideoJob(job));
@@ -6293,7 +6304,9 @@ videos.openapi(getVideoLogContent, async (c) => {
 });
 
 videos.openapi(getVideoContent, async (c) => {
-	const context = await requireRequestContext(c);
+	const context = await requireRequestContext(c, {
+		enforceProjectBudget: false,
+	});
 	const { video_id: videoId } = c.req.valid("param");
 	const job = await requireVideoJobForProject(context, videoId);
 	return await streamVideoJobContent(job, c.req.raw.headers);

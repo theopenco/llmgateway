@@ -8,6 +8,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -22,6 +23,7 @@ import {
 	isModelIdCompliant,
 } from "@/lib/compliance.js";
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
+import { CodedHTTPException } from "@/lib/error-response.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
@@ -147,7 +149,7 @@ function toConnectError(error: unknown): RealtimeConnectError {
 	if (error instanceof HTTPException) {
 		return new RealtimeConnectError(
 			error.status,
-			"request_rejected",
+			error instanceof CodedHTTPException ? error.code : "request_rejected",
 			error.message,
 		);
 	}
@@ -291,6 +293,7 @@ async function runRealtimePreflightInner(
 	await assertMemberProjectAccess(apiKey, project.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(project, apiKey);
 
 	const organization = await findOrganizationById(project.organizationId);
 	if (!organization) {

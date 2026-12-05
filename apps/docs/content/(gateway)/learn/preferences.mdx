@@ -1,6 +1,6 @@
 ---
 title: Preferences
-description: Configure project-level settings including caching and project mode
+description: Configure project-level settings including caching, project mode, and budget
 icon: Settings
 ---
 
@@ -31,6 +31,12 @@ Enable or configure response caching for API requests. When enabled, identical r
 Response caching must be disabled for every project before the organization can enable [zero data retention](/features/compliance). While ZDR is active, response caching cannot be enabled and provider prompt-cache markers are stripped.
 
 Learn more about caching in the [Caching feature docs](/features/caching).
+
+## Budget
+
+Set hard spend limits for the whole project: an **all-time limit** and a **recurring limit** over a window of 1 hour to 12 months. They cap the combined spend of every API key in the project, on top of each key's own [usage limits](/learn/api-keys#usage-limits). The card shows the project's all-time spend and a gauge for each configured limit; spend refreshes within a few minutes.
+
+Once a limit is reached, inference requests fail with `401` and the error code `project_usage_limit_exceeded` until you raise or remove the limit, or, for a recurring limit, until enough spend leaves the window. Only organization owners and admins can change the budget. See [Project budgets](/features/project-budgets) for how spend is counted and how to set the budget with a master key.
 
 ## Danger Zone
 

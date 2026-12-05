@@ -71,12 +71,21 @@ Response (200):
 			"cacheDurationSeconds": 60,
 			"mode": "hybrid",
 			"status": "active",
+			"usageLimit": "500.00",
+			"periodUsageLimit": "50.00",
+			"periodUsageDurationValue": 1,
+			"periodUsageDurationUnit": "week",
+			"usage": "123.45",
+			"currentPeriodUsage": "12.5",
+			"currentPeriodStartedAt": "...",
 			"createdAt": "...",
 			"updatedAt": "..."
 		}
 	]
 }
 ```
+
+Every project response carries its [project budget](/features/project-budgets): the four limit fields (`null` when unset), `usage` (all-time spend), `currentPeriodUsage` (spend in the current period window, `"0"` without a period limit) and `currentPeriodStartedAt` (start of that window).
 
 ### Create a project
 
@@ -125,15 +134,33 @@ curl -X PATCH https://internal.llmgateway.io/v1/master/projects/proj_... \
 
 Body parameters (all optional, at least one required):
 
-| Field                      | Type                                  | Description                                                       |
-| -------------------------- | ------------------------------------- | ----------------------------------------------------------------- |
-| `name`                     | string                                | 1–255 chars                                                       |
-| `cachingEnabled`           | boolean                               |                                                                   |
-| `cacheDurationSeconds`     | number                                | 10–31536000                                                       |
-| `providerCacheControlMode` | `"auto" \| "passthrough" \| "off"`    | [Provider cache writes](/features/caching/provider-cache-control) |
-| `providerCacheAutoTtl`     | `"5m" \| "1h"`                        | TTL for auto-injected cache markers                               |
-| `mode`                     | `"api-keys" \| "credits" \| "hybrid"` |                                                                   |
-| `status`                   | `"active" \| "inactive"`              | Toggle the project without deleting                               |
+| Field                      | Type                                   | Description                                                       |
+| -------------------------- | -------------------------------------- | ----------------------------------------------------------------- |
+| `name`                     | string                                 | 1–255 chars                                                       |
+| `cachingEnabled`           | boolean                                |                                                                   |
+| `cacheDurationSeconds`     | number                                 | 10–31536000                                                       |
+| `providerCacheControlMode` | `"auto" \| "passthrough" \| "off"`     | [Provider cache writes](/features/caching/provider-cache-control) |
+| `providerCacheAutoTtl`     | `"5m" \| "1h"`                         | TTL for auto-injected cache markers                               |
+| `mode`                     | `"api-keys" \| "credits" \| "hybrid"`  |                                                                   |
+| `status`                   | `"active" \| "inactive"`               | Toggle the project without deleting                               |
+| `usageLimit`               | string \| null                         | All-time [project budget](/features/project-budgets) in USD       |
+| `periodUsageLimit`         | string \| null                         | Recurring budget in USD per period                                |
+| `periodUsageDurationValue` | number \| null                         | Required if `periodUsageLimit` is set                             |
+| `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` | Required if `periodUsageLimit` is set                             |
+
+Budget fields follow the same rules as API key limits; `null` clears a limit. Set a recurring budget:
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/projects/proj_... \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "usageLimit": "500.00",
+    "periodUsageLimit": "50.00",
+    "periodUsageDurationValue": 1,
+    "periodUsageDurationUnit": "week"
+  }'
+```
 
 Response (200): the updated project. It carries both `providerCacheControlMode` and the older `providerCacheControlEnabled` boolean, which reports `false` only for `"off"`.
 
