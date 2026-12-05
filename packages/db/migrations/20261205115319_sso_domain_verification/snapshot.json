@@ -1,0 +1,82 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "a1c809fd-ab10-4351-91a6-b375e1445cb5",
+  "prevIds": [
+    "b70e01d1-4983-4f64-8e86-2b53340dac16",
+    "082e799d-6acc-4436-8ff8-dceb37e48ec1"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "sso_provider",
+        "pending_domains"
+      ],
+      "writes": [
+        "s|col|public.sso_provider.pending_domains",
+        "n|col|public.sso_provider.pending_domains",
+        "e|col|public.sso_provider.pending_domains"
+      ],
+      "reads": [
+        "n|tbl|public.sso_provider",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "sso_provider",
+        "domain_verification_token"
+      ],
+      "writes": [
+        "s|col|public.sso_provider.domain_verification_token",
+        "n|col|public.sso_provider.domain_verification_token",
+        "e|col|public.sso_provider.domain_verification_token"
+      ],
+      "reads": [
+        "n|tbl|public.sso_provider",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "sso_provider",
+        "name": "pending_domains",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "sso_provider",
+        "name": "domain_verification_token",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

@@ -17,6 +17,7 @@ import { resolveSignupMethod } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
 import { posthog } from "@/posthog.js";
 import {
@@ -73,8 +74,10 @@ async function isSSOEnforcedForEmail(
 	if (!domain) {
 		return false;
 	}
+	// Only a connection that proved it owns the domain may lock its users out of
+	// password, social and passkey sign-in.
 	const providers = await db.query.ssoProvider.findMany({
-		where: { enforced: { eq: true } },
+		where: { enforced: { eq: true }, domainVerified: { eq: true } },
 		columns: { domain: true, organizationId: true },
 	});
 	const matching = providers.filter(
@@ -1003,6 +1006,31 @@ The LLM Gateway Team`.trim();
 										headers: { "Content-Type": "application/json" },
 									},
 								);
+							}
+						}
+					}
+
+					// SP-initiated SSO by email: Better Auth resolves the connection by
+					// the email's domain and takes the first row that matches, verified
+					// or not. Pin it to the verified connection that owns the domain so
+					// an unverified claim on the same domain can't shadow it.
+					if (
+						ctx.path === "/sign-in/sso" &&
+						ctx.body &&
+						typeof ctx.body === "object"
+					) {
+						const body = ctx.body as {
+							email?: string;
+							domain?: string;
+							providerId?: string;
+							organizationSlug?: string;
+						};
+						const domain = body.domain ?? body.email?.split("@")[1];
+						if (!body.providerId && !body.organizationSlug && domain) {
+							const providerId =
+								await findVerifiedSsoProviderIdForDomain(domain);
+							if (providerId) {
+								body.providerId = providerId;
 							}
 						}
 					}
