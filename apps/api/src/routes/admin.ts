@@ -10304,11 +10304,13 @@ const blockOrganizationRoute = createRoute({
 					schema: z.object({
 						message: z.string(),
 						cancelledSubscriptionIds: z.array(z.string()),
+						alsoBlockedOrganizationIds: z.array(z.string()),
+						skippedOrganizationIds: z.array(z.string()),
 					}),
 				},
 			},
 			description:
-				"Organization blocked, subscriptions cancelled, access disabled.",
+				"Organization blocked, subscriptions cancelled, access disabled. Other organizations whose only members were blocked are blocked too, unless they hold credits.",
 		},
 		404: {
 			content: {
@@ -10337,6 +10339,112 @@ interface BlockOrganizationOutcome {
 	cancelledSubscriptionIds: string[];
 	memberCount: number;
 	deactivatedUserCount: number;
+	/** Other organizations blocked because only blocked members belong to them. */
+	alsoBlockedOrganizationIds: string[];
+	/** Such organizations left active because they still hold credits. */
+	skippedOrganizationIds: string[];
+}
+
+/**
+ * Blocks the other organizations that only blocked members belong to. The
+ * gateway gates API keys on organization status, not member status, so without
+ * this a blocked account's other solo organizations keep serving requests.
+ * Organizations with another member survive; ones that still hold credits are
+ * skipped and reported, like a direct block (see assertOrganizationDeletable).
+ */
+async function blockSoleMemberOrganizations(
+	blockedOrgId: string,
+	memberUserIds: string[],
+	adminUserId: string,
+	blockReason: string | null,
+): Promise<{
+	alsoBlockedOrganizationIds: string[];
+	skippedOrganizationIds: string[];
+}> {
+	const alsoBlockedOrganizationIds: string[] = [];
+	const skippedOrganizationIds: string[] = [];
+	if (memberUserIds.length === 0) {
+		return { alsoBlockedOrganizationIds, skippedOrganizationIds };
+	}
+
+	const memberships = await db.query.userOrganization.findMany({
+		where: { userId: { in: memberUserIds } },
+		columns: { organizationId: true },
+	});
+	const candidateOrgIds = [
+		...new Set(memberships.map((m) => m.organizationId)),
+	].filter((id) => id !== blockedOrgId);
+	if (candidateOrgIds.length === 0) {
+		return { alsoBlockedOrganizationIds, skippedOrganizationIds };
+	}
+
+	const blockedMembers = new Set(memberUserIds);
+	const candidateMemberships = await db.query.userOrganization.findMany({
+		where: { organizationId: { in: candidateOrgIds } },
+		columns: { organizationId: true, userId: true },
+	});
+	const sharedOrgIds = new Set(
+		candidateMemberships
+			.filter((m) => !blockedMembers.has(m.userId))
+			.map((m) => m.organizationId),
+	);
+	const soleOrgIds = candidateOrgIds.filter((id) => !sharedOrgIds.has(id));
+	if (soleOrgIds.length === 0) {
+		return { alsoBlockedOrganizationIds, skippedOrganizationIds };
+	}
+
+	const orgs = await db.query.organization.findMany({
+		where: { id: { in: soleOrgIds } },
+	});
+
+	for (const org of orgs) {
+		if (org.status === "deleted") {
+			continue;
+		}
+		if (!(Number(org.credits ?? "0") <= 0)) {
+			skippedOrganizationIds.push(org.id);
+			continue;
+		}
+
+		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
+
+		await db
+			.update(tables.organization)
+			.set({
+				status: "deleted",
+				blockReason,
+				...getCancelledOrganizationPlanState(),
+			})
+			.where(eq(tables.organization.id, org.id));
+
+		await invalidateOrganizationsCache([org.id]);
+
+		await logAuditEvent({
+			organizationId: org.id,
+			userId: adminUserId,
+			action: "organization.block",
+			resourceType: "organization",
+			resourceId: org.id,
+			metadata: {
+				resourceName: org.name,
+				previousStatus: org.status ?? "active",
+				blockReason,
+				cancelledSubscriptionIds,
+				blockedWithOrganizationId: blockedOrgId,
+				source: "admin",
+			},
+		});
+
+		alsoBlockedOrganizationIds.push(org.id);
+	}
+
+	if (skippedOrganizationIds.length > 0) {
+		logger.warn(
+			`Block of organization ${blockedOrgId} left organizations with credits active: ${skippedOrganizationIds.join(", ")}`,
+		);
+	}
+
+	return { alsoBlockedOrganizationIds, skippedOrganizationIds };
 }
 
 /**
@@ -10423,10 +10531,20 @@ async function blockOrganizationById(
 		},
 	});
 
+	const { alsoBlockedOrganizationIds, skippedOrganizationIds } =
+		await blockSoleMemberOrganizations(
+			orgId,
+			memberUserIds,
+			adminUserId,
+			blockReason,
+		);
+
 	return {
 		cancelledSubscriptionIds,
 		memberCount: memberUserIds.length,
 		deactivatedUserCount: memberUserIds.length,
+		alsoBlockedOrganizationIds,
+		skippedOrganizationIds,
 	};
 }
 
@@ -10435,15 +10553,26 @@ admin.openapi(blockOrganizationRoute, async (c) => {
 	const { orgId } = c.req.valid("param");
 	const { reason } = c.req.valid("json");
 
-	const { cancelledSubscriptionIds } = await blockOrganizationById(
-		orgId,
-		user!.id,
-		reason,
-	);
+	const {
+		cancelledSubscriptionIds,
+		alsoBlockedOrganizationIds,
+		skippedOrganizationIds,
+	} = await blockOrganizationById(orgId, user!.id, reason);
+
+	const extra = [
+		alsoBlockedOrganizationIds.length > 0
+			? ` Also blocked ${alsoBlockedOrganizationIds.length} other organization(s) of its members.`
+			: "",
+		skippedOrganizationIds.length > 0
+			? ` Left ${skippedOrganizationIds.length} with credits active: ${skippedOrganizationIds.join(", ")}.`
+			: "",
+	].join("");
 
 	return c.json({
-		message: "Organization blocked and subscriptions cancelled.",
+		message: `Organization blocked and subscriptions cancelled.${extra}`,
 		cancelledSubscriptionIds,
+		alsoBlockedOrganizationIds,
+		skippedOrganizationIds,
 	});
 });
 
@@ -10663,6 +10792,7 @@ const bulkBlockOrganizationsRoute = createRoute({
 								id: z.string(),
 								name: z.string(),
 								cancelledSubscriptionIds: z.array(z.string()),
+								alsoBlockedOrganizationIds: z.array(z.string()),
 							}),
 						),
 						failed: z.array(
@@ -10721,6 +10851,7 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 		id: string;
 		name: string;
 		cancelledSubscriptionIds: string[];
+		alsoBlockedOrganizationIds: string[];
 	}[] = [];
 	const failed: { id: string; name: string; error: string }[] = [];
 
@@ -10733,6 +10864,7 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 				id: candidate.id,
 				name: candidate.name,
 				cancelledSubscriptionIds: outcome.cancelledSubscriptionIds,
+				alsoBlockedOrganizationIds: outcome.alsoBlockedOrganizationIds,
 			});
 		} catch (error) {
 			const message =
