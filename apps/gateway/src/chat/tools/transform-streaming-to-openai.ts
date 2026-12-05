@@ -1855,6 +1855,7 @@ export function transformStreamingToOpenai(
 		case "minimax":
 		case "baidu":
 		case "atria":
+		case "atlascloud":
 		case "cloudflare":
 		case "xiaomi":
 		case "vertex-openai":
