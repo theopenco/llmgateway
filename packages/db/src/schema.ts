@@ -518,6 +518,9 @@ export const organization = snakeCase.table(
 		defaultDeveloperPeriodUsageDurationUnit: text({
 			enum: ["hour", "day", "week", "month"],
 		}),
+		// Maximum API key lifetime in days (enterprise access control). New and
+		// reactivated keys must expire within this window; null = no limit.
+		maxApiKeyLifetimeDays: integer(),
 	},
 	(table) => [
 		index("organization_created_at_idx").on(table.createdAt),
@@ -5069,6 +5072,7 @@ export const auditLogActions = [
 	"organization.manage",
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
+	"organization.api_key_lifetime.update",
 	// Project
 	"project.create",
 	"project.update",

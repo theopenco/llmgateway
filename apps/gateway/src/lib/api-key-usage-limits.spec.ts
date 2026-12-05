@@ -200,6 +200,7 @@ describe("assertMemberWithinBudget", () => {
 		defaultDeveloperPeriodUsageLimit: null,
 		defaultDeveloperPeriodUsageDurationValue: null,
 		defaultDeveloperPeriodUsageDurationUnit: null,
+		maxApiKeyLifetimeDays: null,
 	};
 	const member = {
 		role: "developer" as const,

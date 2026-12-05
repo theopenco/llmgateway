@@ -2,6 +2,10 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	assertApiKeyReactivationAllowed,
+	loadApiKeyLifetimePolicy,
+} from "@/lib/api-key-lifetime.js";
 import { readApiKeyMask } from "@/lib/api-key-mask.js";
 import {
 	MAX_ORG_ACTIVITY_RANGE_DAYS,
@@ -55,6 +59,8 @@ import {
 	updateCustomModelSchema,
 } from "@/routes/custom-models.js";
 import {
+	apiKeyActivationGuard,
+	apiKeyChangedOrMissingError,
 	assertApiKeyIsUserManaged,
 	buildApiKeyLimitAuditChanges,
 	createApiKeyForProject,
@@ -94,6 +100,7 @@ import {
 import { encryptProviderKey, readProviderKey } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
 import {
+	and,
 	cdb,
 	db,
 	eq,
@@ -820,6 +827,12 @@ v1Master.openapi(updateApiKey, async (c) => {
 		setPayload.description = updates.description;
 	}
 	if (updates.status !== undefined) {
+		if (updates.status === "active" && existing.status !== "active") {
+			assertApiKeyReactivationAllowed(
+				await loadApiKeyLifetimePolicy(masterKey.organizationId),
+				existing.expiresAt,
+			);
+		}
 		setPayload.status = updates.status;
 	}
 	if (nextLimitConfig) {
@@ -838,8 +851,18 @@ v1Master.openapi(updateApiKey, async (c) => {
 	const [updated] = await cdb
 		.update(tables.apiKey)
 		.set(setPayload)
-		.where(eq(tables.apiKey.id, id))
+		.where(
+			and(
+				eq(tables.apiKey.id, id),
+				updates.status === "active"
+					? apiKeyActivationGuard(existing, true)
+					: undefined,
+			),
+		)
 		.returning();
+	if (!updated) {
+		throw await apiKeyChangedOrMissingError(id);
+	}
 
 	const statusChanged =
 		updates.status !== undefined && updates.status !== existing.status;

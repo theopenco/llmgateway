@@ -40,7 +40,9 @@ Use this page to:
 Click **Create API Key** and configure:
 
 - **Name**: A label such as `production`, `staging`, or `ci`
-- **Expiration (TTL)**: An optional time-to-live after which the key disables itself
+- **Expiration (TTL)**: A time-to-live after which the key disables itself;
+  optional unless your organization sets a [maximum key
+  lifetime](/features/api-keys#maximum-key-lifetime)
 - **All-time usage limit**: An optional lifetime spend cap for the key
 - **Recurring usage limit**: An optional spend cap that resets on a schedule
 
@@ -67,10 +69,18 @@ expiration**:
 - **Activate** an expired key and you'll be prompted to set a fresh TTL before it
   comes back online
 - Keys with no TTL, or whose TTL is still in the future, can be enabled and
-  disabled without setting a new expiration
+  disabled without setting a new expiration, unless a maximum key lifetime
+  requires a compliant one
 
 This makes TTL keys ideal for temporary access — short-lived demos, CI runs, or
 contractor keys that should not linger.
+
+When your organization sets a [maximum key
+lifetime](/features/api-keys#maximum-key-lifetime), the expiration is required
+and capped at that limit. Keys that predate the limit and expire later, or
+never, show an **Exceeds max lifetime** badge. For an active key, use **Set
+Expiration** in the key's menu; for an inactive one, **Activate Key** prompts
+for a compliant expiration before reactivating it.
 
 ## Usage Limits
 
@@ -183,7 +193,8 @@ confirmation first:
 
 - **Deactivate** skips keys that are already inactive.
 - **Reactivate** skips keys that are already active, and keys whose expiration
-  (TTL) has passed, which you reactivate one at a time with a new expiration.
+  (TTL) has passed or that exceed the organization's maximum key lifetime;
+  reactivate those one at a time with a new expiration.
   It stops once the organization reaches its active API key limit.
 - **Delete** permanently deletes the keys.
 
@@ -217,6 +228,8 @@ The actions menu on each key offers:
 - **Rename Key**: Change the key's label without touching its secret or history
 - **Activate / Deactivate Key**: Pause usage without deleting the key (reactivating
   an expired key prompts for a new expiration)
+- **Set Expiration**: Shown on active keys flagged **Exceeds max lifetime**; sets
+  an expiration within the organization's limit
 - **Roll Key**: Generate a new secret for the key and invalidate the old one (see below)
 - **Update limits**: Change all-time or recurring limits
 - **Delete**: Permanently remove the key
