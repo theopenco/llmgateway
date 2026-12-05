@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	hasProjectBudgetUpdate,
 	logProjectBudgetUpdate,
 	projectBudgetResponseFields,
 	projectBudgetUpdateFields,
@@ -76,10 +77,11 @@ const projectSchema = z.object({
 	periodUsageDurationUnit: projectBudgetResponseFields.periodUsageDurationUnit,
 });
 
-// Single-project reads and updates also return the budget's current spend.
+// Single-project reads and updates also return the budget's current spend,
+// null for members who cannot manage the project.
 const projectWithBudgetSchema = projectSchema.extend({
-	usage: projectBudgetResponseFields.usage,
-	currentPeriodUsage: projectBudgetResponseFields.currentPeriodUsage,
+	usage: projectBudgetResponseFields.usage.nullable(),
+	currentPeriodUsage: projectBudgetResponseFields.currentPeriodUsage.nullable(),
 	currentPeriodStartedAt: projectBudgetResponseFields.currentPeriodStartedAt,
 });
 
@@ -252,6 +254,26 @@ projects.openapi(getProject, async (c) => {
 		});
 	}
 
+	// Project-wide spend is for members who manage the project; developers
+	// only see their own usage.
+	const membership = await db.query.userOrganization.findFirst({
+		where: {
+			userId: { eq: user.id },
+			organizationId: { eq: project.organizationId },
+		},
+		columns: { role: true },
+	});
+	if (!canManageProject(membership?.role)) {
+		return c.json({
+			project: {
+				...project,
+				usage: null,
+				currentPeriodUsage: null,
+				currentPeriodStartedAt: null,
+			},
+		});
+	}
+
 	return c.json({
 		project: await withProjectBudget(project),
 	});
@@ -355,12 +377,15 @@ projects.openapi(updateProject, async (c) => {
 
 	// A project budget caps the organization's spend, so only organization
 	// owners and admins may change it; project admins cannot lift their own cap.
-	const budget = resolveProjectBudgetUpdate(project, budgetInput);
-	if (budget && !isOrganizationAdmin(projectUserOrg?.role)) {
+	if (
+		hasProjectBudgetUpdate(budgetInput) &&
+		!isOrganizationAdmin(projectUserOrg?.role)
+	) {
 		throw new HTTPException(403, {
 			message: "Only organization owners and admins can change project budgets",
 		});
 	}
+	const budget = resolveProjectBudgetUpdate(project, budgetInput);
 
 	// The Payments SDK is a preview feature that must be opted into directly in
 	// the database. Until then the dashboard only renders a preview, so reject

@@ -133,20 +133,22 @@ export function ProjectBudgetSettings({ projectId }: { projectId: string }) {
 	return (
 		<div className="space-y-6">
 			<div className="space-y-4 rounded-md border p-4">
-				<div className="flex flex-wrap items-baseline justify-between gap-x-4 text-sm">
-					<span className="text-muted-foreground">All-time spend</span>
-					<span className="font-medium">
-						{formatCurrencyAmount(project.usage)}
-					</span>
-				</div>
-				{project.usageLimit !== null && (
+				{project.usage !== null && (
+					<div className="flex flex-wrap items-baseline justify-between gap-x-4 text-sm">
+						<span className="text-muted-foreground">All-time spend</span>
+						<span className="font-medium">
+							{formatCurrencyAmount(project.usage)}
+						</span>
+					</div>
+				)}
+				{project.usage !== null && project.usageLimit !== null && (
 					<UsageRow
 						label="All-time limit"
 						used={project.usage}
 						limit={project.usageLimit}
 					/>
 				)}
-				{period && (
+				{period && project.currentPeriodUsage !== null && (
 					<UsageRow
 						label={period.label}
 						used={project.currentPeriodUsage}

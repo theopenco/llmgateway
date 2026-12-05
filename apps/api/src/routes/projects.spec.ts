@@ -639,11 +639,35 @@ describe("projects route", () => {
 			});
 
 			expect((await patch({ usageLimit: "1" })).status).toBe(403);
+			// Permission is checked before validation.
+			expect((await patch({ periodUsageLimit: "1" })).status).toBe(403);
 			// Other settings stay editable for project admins.
 			expect((await patch({ name: "Renamed" })).status).toBe(200);
 			expect(await cachedBudget()).toEqual({
 				usageLimit: null,
 				periodUsageLimit: null,
+			});
+		});
+
+		test("hides project-wide spend from developers", async () => {
+			const [membership] = await db
+				.update(tables.userOrganization)
+				.set({ role: "developer" })
+				.where(eq(tables.userOrganization.organizationId, "test-org-id"))
+				.returning();
+			await db.insert(tables.userProject).values({
+				userOrganizationId: membership.id,
+				projectId: "test-project-id",
+			});
+
+			const response = await app.request("/projects/test-project-id", {
+				headers: { Cookie: token },
+			});
+			expect(response.status).toBe(200);
+			expect((await response.json()).project).toMatchObject({
+				usageLimit: null,
+				usage: null,
+				currentPeriodUsage: null,
 			});
 		});
 	});
