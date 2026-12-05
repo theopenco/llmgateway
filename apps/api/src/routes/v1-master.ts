@@ -731,7 +731,7 @@ const updateApiKeyBody = z
 		periodUsageDurationUnit: apiKeyPeriodUnit.nullable().optional(),
 		expiresAt: z.string().datetime().nullable().optional().openapi({
 			description:
-				"ISO 8601 time the key expires; null removes the expiry. Under an organization maximum key lifetime it cannot be removed or set beyond that maximum. Required with a future value to reactivate a key whose expiry passed.",
+				"ISO 8601 time the key expires; null removes the expiry. Under an organization maximum key lifetime it cannot be removed or set beyond that maximum. Reactivating a key whose expiry passed requires a future value, or null when no maximum lifetime is set.",
 		}),
 	})
 	.refine((v) => Object.keys(v).length > 0, {

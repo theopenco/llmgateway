@@ -87,8 +87,8 @@ export function assertApiKeyExpiryChangeAllowed(
 }
 
 /**
- * Reactivating a key requires a future expiry and, under a lifetime policy,
- * one within the maximum lifetime.
+ * Reactivating a key requires an expiry that is not in the past (none is fine
+ * without a policy) and, under a lifetime policy, one within the maximum.
  */
 export function assertApiKeyReactivationAllowed(
 	organization: ApiKeyLifetimePolicy | null | undefined,
