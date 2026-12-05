@@ -23,7 +23,7 @@ A project now has two independent limits:
 | **All-time**  | Lifetime spend of the project                      |
 | **Recurring** | Spend over a rolling window of 1 hour to 12 months |
 
-Spend counts every API key in the project, including keys that were disabled or deleted later, and covers both LLM Gateway credits and your own provider keys. Set the budget under **Settings → Preferences** in the project. Only organization owners and admins can change it; project admins can see it but not raise it.
+Spend counts every API key in the project, including keys that were disabled or deleted later, and covers both LLM Gateway credits and your own provider keys. End-user sessions from embeddable payments are funded by their own wallets and are outside the project budget. Set the budget under **Settings → Preferences** in the project. Only organization owners and admins can change it; project admins can see it but not raise it.
 
 When the budget is reached, every endpoint that runs inference rejects the request with `401` and the error code `project_usage_limit_exceeded`, before the request reaches a provider:
 
@@ -40,7 +40,9 @@ When the budget is reached, every endpoint that runs inference rejects the reque
 
 Requests work again as soon as you raise or remove the limit, or once enough spend leaves a recurring window. Batch requests that hit the limit wait and retry instead of failing. Free requests on chat completions are never blocked, and retrieving finished videos stays available.
 
-Set the same limits from your backend with a master key:
+The budget is enforced against recorded spend, which refreshes about once a minute, so traffic can run past a limit while recent spend catches up; how far depends on your traffic and request costs. If spend cannot be read at all, for example during a database outage, the check lets requests through rather than blocking all traffic.
+
+Set the same limits from your backend with a master key. Master keys are available on the **Enterprise plan**:
 
 ```bash
 curl -X PATCH https://internal.llmgateway.io/v1/master/projects/$PROJECT_ID \
@@ -57,7 +59,7 @@ Every change is recorded in the audit log as `project.budget_update`.
 
 ## Member and Team Budgets in the Master API
 
-The member budgets and team policy from the Team page are now available to the master API, so a platform team can provision limits from its own tooling:
+The member budgets and team policy from the Team page are now available to the master API on the **Enterprise plan**, so a platform team can provision limits from its own tooling:
 
 | Endpoint                                   | Does                                                    |
 | ------------------------------------------ | ------------------------------------------------------- |

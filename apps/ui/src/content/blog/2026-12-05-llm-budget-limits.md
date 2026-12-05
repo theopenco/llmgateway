@@ -11,9 +11,9 @@ faqs:
   - question: "What is the difference between a spend alert and a hard budget?"
     answer: "An alert tells you after the money is spent. A hard budget rejects the next request once the limit is reached. LLM Gateway has both, but only the hard limits stop a runaway loop or a leaked key at 3 a.m."
   - question: "Do project budgets count requests made with my own provider keys?"
-    answer: "Yes. A project budget counts spend from LLM Gateway credits and from your own provider keys, across every API key in the project, including keys that were disabled or deleted later."
+    answer: "Yes. A project budget counts spend from LLM Gateway credits and from your own provider keys, across every API key in the project, including keys that were disabled or deleted later. Wallet-funded end-user sessions from embeddable payments are the one exception."
   - question: "Can I set LLM budgets programmatically?"
-    answer: "Yes. With a master key, PATCH /v1/master/projects/{id} sets a project budget, and PATCH /v1/master/members/{member}/budget and PATCH /v1/master/teams/{id}/budget set member and team budgets. Changing team budgets needs the Enterprise access control feature."
+    answer: "Yes, on the Enterprise plan, which includes master keys. With a master key, PATCH /v1/master/projects/{id} sets a project budget, and PATCH /v1/master/members/{member}/budget and PATCH /v1/master/teams/{id}/budget set member and team budgets. Changing team budgets also needs the Enterprise access control feature."
 image:
   src: "/blog/llm-budget-limits.png"
   alt: "LLM budget limits concept: a glowing gauge with a hard stop on a circuit board chip, surrounded by coins, folders and people icons"
@@ -45,7 +45,10 @@ LLM Gateway checks four kinds of budget on every request. A request has to fit i
 | **Team**      | Owners and admins           | A per-developer ceiling for everyone in a team       |
 | **Project**   | Owners and admins           | Every key in a project combined                      |
 
-Each layer takes two independent limits: an **all-time** cap and a **recurring** cap over a rolling window of one hour to twelve months. A recurring window is aligned to whole hours, so a one-day limit covers the current hour and the 23 before it, and old spend drops out as each hour passes.
+Each layer takes two independent limits: an **all-time** cap and a **recurring** cap over a window of one hour to twelve months. The windows behave differently by layer:
+
+- **API key** periods start with the key's first request and reset in full once the period ends. A one-day period that starts at 09:37 resets at 09:37 the next day.
+- **Developer, team and project** windows roll and are aligned to whole hours. A one-day limit covers the current hour and the 23 before it, and old spend drops out as each hour passes.
 
 ### API key limits
 
@@ -57,7 +60,7 @@ Set a default developer budget for the organization, override it per member, and
 
 ### Project budgets
 
-The newest layer, and the one that answers the finance question: what can this product spend? A **project budget** counts every API key in the project, including keys that were disabled or deleted later, and covers both LLM Gateway credits and your own provider keys. Creating a fresh key does not reset it.
+The newest layer, and the one that answers the finance question: what can this product spend? A **project budget** counts every API key in the project, including keys that were disabled or deleted later, and covers both LLM Gateway credits and your own provider keys. Creating a fresh key does not reset it. End-user sessions from [embeddable payments](https://docs.llmgateway.io/features/embeddable-payments) are the exception: they are funded by end-user wallets, so they neither count toward the project budget nor stop when it is reached.
 
 Set it under **Settings → Preferences** in the project. Only organization owners and admins can change it, so a project admin cannot raise their own ceiling.
 
@@ -83,11 +86,11 @@ A few details matter in production:
 - **Finished work stays reachable.** Retrieving a video that already rendered still works.
 - **Recovery is immediate.** Raising or removing the limit takes effect at once.
 
-Spend is read from aggregates that refresh about once a minute, so requests in flight at the moment of the limit can overshoot it slightly. If spend cannot be read at all, the check fails open rather than blocking all traffic.
+Treat the limits as approximate. They are checked against recorded spend, which refreshes about once a minute, and a request's cost is not reserved in advance, so traffic can keep passing until recent spend is recorded. How far it overshoots depends on your traffic and request costs, so set limits with some headroom. If spend cannot be read at all, the check fails open rather than blocking all traffic.
 
 ## Automate budgets from your backend
 
-Platform teams rarely want to click through a dashboard for every new project or hire. The [master API](https://docs.llmgateway.io/features/master-keys#member-and-team-budgets) sets the same limits:
+Platform teams rarely want to click through a dashboard for every new project or hire. On the **Enterprise plan**, the [master API](https://docs.llmgateway.io/features/master-keys#member-and-team-budgets) sets the same limits:
 
 ```bash
 curl -X PATCH https://internal.llmgateway.io/v1/master/projects/$PROJECT_ID \

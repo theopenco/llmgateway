@@ -3,7 +3,7 @@ id: "128"
 slug: "api-key-expiry-rotation"
 date: "2026-12-05"
 title: "Key Expiry Policies and Rolling from the API"
-summary: "Owners and admins can require every API key in the organization to expire within a set number of days. The master API can now set a key's expiry and roll its secret, so rotation runs from your own backend. The maximum key lifetime is part of Enterprise access control."
+summary: "Owners and admins can require every API key in the organization to expire within a set number of days. The master API, on Enterprise, can now set a key's expiry and roll its secret, so rotation runs from your own backend. The maximum key lifetime is part of Enterprise access control."
 tags: ["llmgateway"]
 image:
   src: "/changelog/api-key-expiry-rotation.png"
@@ -25,18 +25,18 @@ Set a limit of 1 to 3650 days under **Settings → Policies → Maximum API Key 
 
 Existing keys are not disabled when you set or lower the limit. A key that outlives it is flagged **Exceeds max lifetime** on the API Keys page, and the Policies page shows how many active keys are affected, so you can fix them on your own schedule. Every change is recorded in the audit log as `organization.api_key_lifetime.update`.
 
-The maximum key lifetime is part of the Enterprise **access control** feature.
+The auto-managed Lounge key is exempt from the limit. The maximum key lifetime is part of the Enterprise **access control** feature.
 
 ## Expiry and Rolling in the Master API
 
-`POST /v1/master/keys` and `PATCH /v1/master/keys/{id}` accept `expiresAt` (ISO 8601), and a new endpoint replaces a key's secret in place:
+With a master key, on the **Enterprise plan**, `POST /v1/master/keys` and `PATCH /v1/master/keys/{id}` accept `expiresAt` (ISO 8601), and a new endpoint replaces a key's secret in place:
 
 ```bash
 curl -X POST https://internal.llmgateway.io/v1/master/keys/$KEY_ID/roll \
   -H "Authorization: Bearer $MASTER_KEY"
 ```
 
-The response carries the new `token` once. The old secret stops working immediately, with `401`, while the key's name, limits, usage history, IAM rules, compliance policy and expiry stay as they were. Rolls are recorded as `api_key.roll`.
+The response carries the new `token` once. The old secret stops working immediately, with `401`, while the key's name, limits, usage history, IAM rules, compliance policy and expiry stay as they were. Rolls are recorded as `api_key.roll`. Rolling also drops the credentials stored for the key's pending batches, so let active batches finish before a scheduled roll. Rolling keeps the expiry, so extend it with `PATCH` when a key is close to expiring. Rolling from the dashboard works on every plan.
 
 | You want to                         | Use                                            |
 | ----------------------------------- | ---------------------------------------------- |

@@ -13,7 +13,7 @@ faqs:
   - question: "What is the difference between rolling and rotating an API key?"
     answer: "Rotating usually means creating a new key and deleting the old one, which loses its usage history and settings. Rolling in LLM Gateway replaces only the secret: the old secret stops working immediately, while the key's name, limits, usage, IAM rules, compliance policy and expiry stay."
   - question: "Is the maximum key lifetime available on every plan?"
-    answer: "No. The maximum key lifetime is part of the Enterprise access control feature. Per-key expiration, rolling in the dashboard and the master API roll endpoint are not limited to Enterprise."
+    answer: "No. The maximum key lifetime is part of the Enterprise access control feature. Per-key expiration and rolling in the dashboard work on every plan. The master API, including the roll endpoint, needs master keys, which are also an Enterprise feature."
 image:
   src: "/blog/api-key-expiration-policy.png"
   alt: "API key expiration policy concept: a glowing key inside an hourglass on a circuit board chip, surrounded by calendars, shields and padlocks"
@@ -47,7 +47,7 @@ Owners and admins set the policy under **Settings → Policies → Maximum API K
 | Reactivate a key              | Needs an expiration at most _N_ days away                                  |
 | Roll a key                    | Keeps its current expiration                                               |
 
-The same setting is available as `maxApiKeyLifetimeDays` on `PATCH /orgs/{id}`, and each change is recorded in the audit log as `organization.api_key_lifetime.update`, which is the evidence an auditor asks for.
+The auto-managed Lounge key is exempt. The same setting is available as `maxApiKeyLifetimeDays` on `PATCH /orgs/{id}`, and each change is recorded in the audit log as `organization.api_key_lifetime.update`, which is the evidence an auditor asks for.
 
 ### Rolling it out without an outage
 
@@ -59,13 +59,13 @@ The maximum key lifetime is part of the Enterprise **access control** feature.
 
 When a secret leaks, the usual fix is to create a new key and delete the old one. That throws away the key's usage history, its spend limits, its IAM rules and its compliance policy, and someone has to rebuild them under pressure.
 
-**Rolling** replaces only the secret. In the dashboard, choose **Roll Key** from the key's menu. The old secret stops working immediately with `401`, and the new one is shown once. Everything else about the key stays: name, usage statistics, all-time and recurring limits including the current window, IAM rules and expiration.
+**Rolling** replaces only the secret. In the dashboard, choose **Roll Key** from the key's menu. The old secret stops working immediately with `401`, and the new one is shown once. Everything else about the key stays: name, usage statistics, all-time and recurring limits including the current window, IAM rules and expiration. One thing does not carry over: credentials stored for the key's pending batches are dropped, so remaining batch requests fail. Let active batches finish before a scheduled roll.
 
 ## Automate rotation with the master API
 
-Manual rotation fails because it depends on someone remembering. The [master API](https://docs.llmgateway.io/features/master-keys) lets your own backend do it.
+Manual rotation fails because it depends on someone remembering. The [master API](https://docs.llmgateway.io/features/master-keys) lets your own backend do it. Master keys are available on the **Enterprise plan**.
 
-Issue a short-lived key for a CI run or a contractor:
+Issue a short-lived key for a CI run or a contractor, with `EXPIRES_AT` set to a future ISO 8601 time such as tomorrow:
 
 ```bash
 curl -X POST https://internal.llmgateway.io/v1/master/keys \
@@ -74,27 +74,30 @@ curl -X POST https://internal.llmgateway.io/v1/master/keys \
   -d '{
     "projectId": "'$PROJECT_ID'",
     "description": "CI run 4812",
-    "expiresAt": "2026-12-06T00:00:00Z"
+    "expiresAt": "'$EXPIRES_AT'"
   }'
 ```
 
-Roll a key on a schedule, and write the new secret straight to your secret manager:
+Roll a key on a schedule and hand the new secret to your secret manager. The new token is returned only once and the old one stops working immediately, so check the response before writing it anywhere, and keep it until the write succeeds:
 
 ```bash
-curl -s -X POST https://internal.llmgateway.io/v1/master/keys/$KEY_ID/roll \
-  -H "Authorization: Bearer $MASTER_KEY" \
-  | jq -r '.apiKey.token' \
-  | vault kv put secret/llm-gateway token=-
+set -euo pipefail
+response=$(curl -sf -X POST https://internal.llmgateway.io/v1/master/keys/$KEY_ID/roll \
+  -H "Authorization: Bearer $MASTER_KEY")
+token=$(jq -er '.apiKey.token' <<<"$response")
+until vault kv put secret/llm-gateway token="$token"; do sleep 5; done
 ```
 
-`PATCH /v1/master/keys/{id}` with `expiresAt` extends or shortens an expiry within the policy. Rolls are recorded as `api_key.roll`, attributed to the master key's creator.
+Then restart or reload every client that read the old secret at startup; until it picks up the new one, its requests fail with `401`.
+
+Rolling keeps the key's expiry, so a key rolled every 30 days still stops at its original expiry. Extend it with `PATCH /v1/master/keys/{id}` and a new `expiresAt` in the same job, within the policy, or issue a replacement key. Rolls are recorded as `api_key.roll`, attributed to the master key's creator.
 
 ## A rotation policy that holds up in an audit
 
 1. Set a **maximum key lifetime** that matches your written policy, for example 90 days.
 2. Fix the flagged keys over a few weeks, production first.
 3. Issue **short-lived keys** for CI, demos and contractors instead of sharing long-lived ones.
-4. **Roll** on a schedule from your secret manager, and immediately when a secret may have leaked.
+4. **Roll** on a schedule from your secret manager, extend the expiry in the same job, and roll immediately when a secret may have leaked.
 5. Export the audit log entries as evidence.
 
 For how LLM Gateway stores keys and rotates provider credentials, see [API key rotation: how we secure your API keys](/blog/api-key-rotation).

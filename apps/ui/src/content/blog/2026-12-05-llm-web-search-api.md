@@ -38,7 +38,7 @@ curl https://api.llmgateway.io/v1/chat/completions \
   }'
 ```
 
-Or set `"web_search": true` at the top level and the gateway adds the tool for you. The answer comes back with `url_citation` annotations that mark which span of text each source supports:
+Or set `"web_search": true` at the top level and the gateway adds the tool for you. The answer comes back with `url_citation` annotations. Native search usually marks which span of text each source supports; gateway-run search and some providers return the source with both offsets set to `0`:
 
 ```json
 {
@@ -63,7 +63,11 @@ Behind the same request there are two ways a search can run.
 | **Native search**      | The serving provider has built-in search    | The provider                | The model's web search price   |
 | **Gateway-run search** | The serving provider has no built-in search | LLM Gateway, with an engine | Your engine's price per search |
 
+A few providers only search natively when the request requires it; `web_search_forced_only` in `/v1/models` marks them, and on those you set `tool_choice` to require a search.
+
 In gateway-run search, LLM Gateway gives the model a `web_search` function. The model decides whether the turn needs a search, writes its own queries, reads the results, searches again if it needs to, and then answers. That loop is what separates it from "search once and paste the results": a model can refine a query that came back empty, or follow up on something it found.
+
+On `/v1/responses`, on models without tool calling, and in a few other cases, the loop is replaced by a single search before the model answers: a small model writes up to three queries from the latest turns, and the results are added to your latest user message.
 
 Each model call in the loop shows up in your activity log as the request ID plus `-ws0`, `-ws1`, and so on, and the response's `usage` adds them all up. Text the model writes before a search streams immediately, so users see progress instead of a spinner.
 
@@ -71,15 +75,15 @@ Each model call in the loop shows up in your activity log as the request ID plus
 
 The tool takes a few options that work in both modes where the provider supports them:
 
-| Option                | Effect                                                      |
-| --------------------- | ----------------------------------------------------------- |
-| `max_uses`            | Caps searches per request (default 5 on gateway-run search) |
-| `search_context_size` | Results per search: `low` 3, `medium` 5, `high` 10          |
-| `user_location`       | Location context for local results                          |
-| `allowed_domains`     | Restrict search to listed domains                           |
-| `blocked_domains`     | Exclude listed domains                                      |
+| Option                | Effect                                             |
+| --------------------- | -------------------------------------------------- |
+| `max_uses`            | Caps searches in the gateway-run loop (default 5)  |
+| `search_context_size` | Results per search: `low` 3, `medium` 5, `high` 10 |
+| `user_location`       | Location context for local results                 |
+| `allowed_domains`     | Restrict search to listed domains                  |
+| `blocked_domains`     | Exclude listed domains                             |
 
-To require a search on every request, set `tool_choice: {"type": "web_search"}`. Use it sparingly: a forced search is billed on every request, and the retrieved snippets are billed as input tokens too. For a chat interface with a search toggle, leaving the tool attached with the default `tool_choice` is usually better, so a follow-up like "make it shorter" does not trigger a search.
+To require a search on every request, set `tool_choice: {"type": "web_search"}`. DeepSeek is the exception: on requests it serves, the model still decides whether to search, so pin another provider when every answer must cite fresh sources. Use it sparingly: a forced search is billed on every request, and the retrieved snippets are billed as input tokens too. For a chat interface with a search toggle, leaving the tool attached with the default `tool_choice` is usually better, so a follow-up like "make it shorter" does not trigger a search.
 
 ## Choose the search engine
 

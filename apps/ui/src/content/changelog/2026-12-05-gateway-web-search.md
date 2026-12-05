@@ -31,9 +31,12 @@ curl https://api.llmgateway.io/v1/chat/completions \
 
 When the serving provider searches natively, the search runs there, as before. When it does not, LLM Gateway gives the model a `web_search` function and runs the searches it asks for. The model decides whether the turn needs a search, writes its own queries, reads the results, can search again, and then answers. Sources arrive as `url_citation` annotations in the same format as native search.
 
+On `/v1/responses`, on models without tool calling, and in a few other cases, the gateway runs one search before the model answers instead: a small model writes up to three queries from the latest turns, and the results are added to your latest user message.
+
 - `max_uses` caps searches per request (default 5), and `search_context_size` sets results per search: `low` 3, `medium` 5, `high` 10.
 - Each model call appears in your activity log with the request ID plus `-ws0`, `-ws1`, and so on. The response's `usage` covers all of them.
-- If a search fails, the request continues without results and no search is billed.
+- If an offered search fails, the request continues without results and no search is billed. If a required search (`tool_choice: {"type": "web_search"}`) cannot run, the request fails with `503` and `web_search_unavailable` instead of answering without results.
+- A few providers only search when the request requires it. `web_search_forced_only` below marks them; on those, set `tool_choice` to require a search, or let routing pick another provider.
 
 ## Pick the Search Engine
 

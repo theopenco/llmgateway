@@ -12,7 +12,7 @@ image:
   height: 1024
 ---
 
-Two weeks of catalogue work, led by a provider European teams have asked for: **Hetzner**. Every model below works with the same API key and the same OpenAI-compatible request.
+Two weeks of catalogue work, led by a provider European teams have asked for: **Hetzner**. Every model below works with the same API key, on the endpoint for its type: chat models on `/v1/chat/completions`, embeddings on `/v1/embeddings`, images and video on their own endpoints. The [models page](https://llmgateway.io/models) always has the current catalogue and prices.
 
 ## Hetzner: EU-Hosted, Zero Data Retention
 

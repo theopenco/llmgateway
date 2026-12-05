@@ -43,7 +43,7 @@ It is the first provider in the LLM Gateway catalogue headquartered in Germany. 
 
 ## Models on Hetzner
 
-Hetzner serves open-weight models, which is what makes the setup possible: the weights run on hardware Hetzner owns, not behind another lab's API.
+Hetzner serves open-weight models, which is what makes the setup possible: the weights run on hardware Hetzner owns, not behind another lab's API. At launch, that means:
 
 - **GLM-5.3**: a reasoning model with tool calling and JSON schema output, and a context window of about one million tokens.
 - **GLM-5.3 Flash**: the same family with vision, for high-volume work at a fraction of the price.
@@ -87,17 +87,19 @@ curl https://api.llmgateway.io/v1/embeddings \
 
 Pinning one request is easy. The harder problem is the fallback nobody planned: a provider has an outage, a retry routes to a cheaper deployment somewhere else, and the data protection review was for nothing.
 
-On the Enterprise plan, a [provider compliance policy](https://docs.llmgateway.io/features/compliance) closes that gap for an organization or a single API key:
+On the Enterprise plan, a [provider compliance policy](https://docs.llmgateway.io/features/compliance) closes that gap for the whole organization:
 
 1. Under **Settings → Compliance**, turn on **Zero data retention (ZDR)**.
 2. In **Provider Headquarters**, select the EU countries you allow.
 3. Check the **Provider Impact** preview to see which providers stay allowed.
 
+To restrict one API key instead, open that key's **Compliance** action and set the same requirements there.
+
 Every requirement is fail-closed. A provider passes only when its published data policy says so, and a provider with unknown headquarters is blocked. When no compliant provider can serve a request, it is rejected before any data leaves the gateway, instead of quietly routed elsewhere. For the full picture, see [GDPR-compliant LLM routing](/blog/gdpr-compliant-llm-routing).
 
 ## When you need the gateway in the EU too
 
-The hosted LLM Gateway runs on Google Cloud. If your policy requires the gateway itself, and its logs, to run inside your own EU infrastructure, self-host the AGPLv3 core. Requests then go from your environment straight to Hetzner. Compliance policies, guardrails and audit logs are Enterprise features in both setups.
+The hosted LLM Gateway runs on Google Cloud. If your policy requires the gateway itself, and its logs, to run inside your own EU infrastructure, self-host the AGPLv3 core. Requests then go from your environment straight to the provider each one is routed to, so keep the `hetzner/` prefix or a compliance policy in place to make that Hetzner. Compliance policies, guardrails and audit logs are Enterprise features in both setups.
 
 ## Run your first EU-hosted request
 

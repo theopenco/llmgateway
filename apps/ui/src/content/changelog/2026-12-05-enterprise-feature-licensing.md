@@ -20,7 +20,7 @@ Each Enterprise agreement now lists the features it includes. On the hosted prod
 
 ## Self-Hosted Licenses List Features Too
 
-Self-hosted licenses carry the same list. A feature the license does not include stays locked, and a white-label operator can restrict an organization further from the admin dashboard but cannot grant a feature the license leaves out. Licenses issued before features were listed keep every Enterprise feature that existed at the time, so nothing changes for current deployments.
+Self-hosted licenses carry the same list. A feature the license does not include stays locked, and a white-label operator can restrict an organization further from the admin dashboard but cannot grant a feature the license leaves out. Licenses issued before features were listed keep every Enterprise feature that existed at the time, so nothing changes for current deployments. Settings already saved stay in effect when a feature is removed from a self-hosted license: an organization that retains full payloads keeps retaining them until you switch retention back to metadata only.
 
 ```bash
 LLMGATEWAY_ENTERPRISE_LICENSE=your-signed-license
