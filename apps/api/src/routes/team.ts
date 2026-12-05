@@ -10,6 +10,19 @@ import {
 	iamRuleValueSchema,
 	validateIamRuleInput,
 } from "@/lib/iam-rules.js";
+import {
+	budgetFromRow,
+	budgetInputSchema,
+	computeMemberSpend,
+	effectiveBudgetFrom,
+	EMPTY_SPEND,
+	getMemberTeamPolicy,
+	memberBudgetSchema,
+	memberSpendSchema,
+	normalizeBudgetInput,
+	orgDefaultsFrom,
+	saveMemberBudget,
+} from "@/lib/member-budgets.js";
 import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
@@ -18,17 +31,10 @@ import { sendTransactionalEmail } from "@/utils/email.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
-	addApiKeyPeriodDuration,
 	and,
-	apiKeyPeriodDurationUnits,
 	cdb,
 	db,
 	eq,
-	gte,
-	inArray,
-	isValidApiKeyPeriodDuration,
-	resolveEffectiveMemberBudget,
-	sql,
 	tables,
 	type OrgDefaultDeveloperBudget,
 } from "@llmgateway/db";
@@ -43,28 +49,6 @@ const roleSchema = z.enum(["owner", "admin", "project_admin", "developer"]);
 
 const INVITE_EXPIRY_DAYS = 30;
 const INVITE_EXPIRY_MS = INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000;
-
-const periodDurationUnitSchema = z.enum(apiKeyPeriodDurationUnits);
-
-const memberBudgetSchema = z.object({
-	maxApiKeys: z.number().int().nullable(),
-	usageLimit: z.string().nullable(),
-	periodUsageLimit: z.string().nullable(),
-	periodUsageDurationValue: z.number().int().nullable(),
-	periodUsageDurationUnit: periodDurationUnitSchema.nullable(),
-});
-
-const memberSpendSchema = z.object({
-	lifetime: z.number(),
-	currentPeriods: z.array(
-		z.object({
-			durationValue: z.number().int(),
-			durationUnit: periodDurationUnitSchema,
-			usage: z.number(),
-		}),
-	),
-	activeApiKeys: z.number(),
-});
 
 const memberProjectSchema = z.object({
 	id: z.string(),
@@ -184,62 +168,6 @@ async function invitesWithProjects(
 	}));
 }
 
-interface MemberBudgetRow {
-	maxApiKeys: number | null;
-	usageLimit: string | null;
-	periodUsageLimit: string | null;
-	periodUsageDurationValue: number | null;
-	periodUsageDurationUnit: (typeof apiKeyPeriodDurationUnits)[number] | null;
-}
-
-function budgetFromRow(
-	row: MemberBudgetRow,
-): z.infer<typeof memberBudgetSchema> {
-	return {
-		maxApiKeys: row.maxApiKeys,
-		usageLimit: row.usageLimit,
-		periodUsageLimit: row.periodUsageLimit,
-		periodUsageDurationValue: row.periodUsageDurationValue,
-		periodUsageDurationUnit: row.periodUsageDurationUnit,
-	};
-}
-
-async function getMemberTeamPolicy(teamId: string | null) {
-	if (!teamId) {
-		return null;
-	}
-	const team = await db.query.organizationTeam.findFirst({
-		where: { id: { eq: teamId } },
-		with: { projects: { with: { project: { columns: { status: true } } } } },
-	});
-	return team
-		? {
-				identity: { id: team.id, name: team.name },
-				budget: budgetFromRow(team),
-				projectIds: new Set(
-					team.projects
-						.filter((grant) => grant.project?.status !== "deleted")
-						.map((grant) => grant.projectId),
-				),
-			}
-		: null;
-}
-
-function orgDefaultsFrom(
-	org: Partial<OrgDefaultDeveloperBudget> | null | undefined,
-): OrgDefaultDeveloperBudget {
-	return {
-		defaultDeveloperMaxApiKeys: org?.defaultDeveloperMaxApiKeys ?? null,
-		defaultDeveloperUsageLimit: org?.defaultDeveloperUsageLimit ?? null,
-		defaultDeveloperPeriodUsageLimit:
-			org?.defaultDeveloperPeriodUsageLimit ?? null,
-		defaultDeveloperPeriodUsageDurationValue:
-			org?.defaultDeveloperPeriodUsageDurationValue ?? null,
-		defaultDeveloperPeriodUsageDurationUnit:
-			org?.defaultDeveloperPeriodUsageDurationUnit ?? null,
-	};
-}
-
 // The org default developer budget, expressed as the member-budget shape (used
 // by the "Default developer limits" editor).
 function defaultBudgetFrom(
@@ -252,176 +180,6 @@ function defaultBudgetFrom(
 		periodUsageDurationValue: defaults.defaultDeveloperPeriodUsageDurationValue,
 		periodUsageDurationUnit: defaults.defaultDeveloperPeriodUsageDurationUnit,
 	};
-}
-
-function effectiveBudgetFrom(
-	row: MemberBudgetRow & { role: z.infer<typeof roleSchema> },
-	defaults: OrgDefaultDeveloperBudget,
-): z.infer<typeof memberBudgetSchema> {
-	return resolveEffectiveMemberBudget(row.role, budgetFromRow(row), defaults);
-}
-
-const EMPTY_SPEND: z.infer<typeof memberSpendSchema> = {
-	lifetime: 0,
-	currentPeriods: [],
-	activeApiKeys: 0,
-};
-
-interface MemberSpendInput {
-	userId: string;
-	budgets: Array<z.infer<typeof memberBudgetSchema> | null>;
-}
-
-/**
- * Compute live per-member spend/key display values from the durable per-key
- * sources (apiKey.usage + apiKeyHourlyStats.cost) — the same SUM queries the
- * gateway uses, but off the hot path here. Returns a map keyed by userId.
- */
-async function computeMemberSpend(
-	organizationId: string,
-	members: MemberSpendInput[],
-): Promise<Map<string, z.infer<typeof memberSpendSchema>>> {
-	const spendByUser = new Map<string, z.infer<typeof memberSpendSchema>>();
-	if (members.length === 0) {
-		return spendByUser;
-	}
-
-	const orgProjects = await db.query.project.findMany({
-		where: { organizationId: { eq: organizationId } },
-		columns: { id: true },
-	});
-	const orgProjectIds = orgProjects.map((p) => p.id);
-
-	const orgKeys = orgProjectIds.length
-		? await db.query.apiKey.findMany({
-				where: { projectId: { in: orgProjectIds } },
-				columns: {
-					id: true,
-					createdBy: true,
-					usage: true,
-					status: true,
-					keyType: true,
-					kind: true,
-				},
-			})
-		: [];
-
-	const keysByUser = new Map<
-		string,
-		{ keyIds: string[]; lifetime: number; activeApiKeys: number }
-	>();
-	for (const key of orgKeys) {
-		const entry = keysByUser.get(key.createdBy) ?? {
-			keyIds: [],
-			lifetime: 0,
-			activeApiKeys: 0,
-		};
-		entry.keyIds.push(key.id);
-		entry.lifetime += Number(key.usage ?? 0);
-		if (
-			key.status === "active" &&
-			key.keyType === "user" &&
-			key.kind !== "playground"
-		) {
-			entry.activeApiKeys += 1;
-		}
-		keysByUser.set(key.createdBy, entry);
-	}
-
-	interface SpendPeriod {
-		durationValue: number;
-		durationUnit: (typeof apiKeyPeriodDurationUnits)[number];
-	}
-	const periodsByUser = new Map<string, Map<string, SpendPeriod>>();
-	const keyIdsByPeriod = new Map<
-		string,
-		{ period: SpendPeriod; keyIds: string[] }
-	>();
-	for (const member of members) {
-		const uniquePeriods = new Map<string, SpendPeriod>();
-		for (const budget of member.budgets) {
-			if (
-				budget &&
-				budget.periodUsageLimit !== null &&
-				budget.periodUsageDurationValue !== null &&
-				budget.periodUsageDurationUnit !== null
-			) {
-				uniquePeriods.set(
-					`${budget.periodUsageDurationValue}:${budget.periodUsageDurationUnit}`,
-					{
-						durationValue: budget.periodUsageDurationValue,
-						durationUnit: budget.periodUsageDurationUnit,
-					},
-				);
-			}
-		}
-		periodsByUser.set(member.userId, uniquePeriods);
-
-		const keyIds = keysByUser.get(member.userId)?.keyIds ?? [];
-		if (keyIds.length === 0) {
-			continue;
-		}
-		for (const [periodKey, period] of uniquePeriods) {
-			const entry = keyIdsByPeriod.get(periodKey) ?? { period, keyIds: [] };
-			entry.keyIds.push(...keyIds);
-			keyIdsByPeriod.set(periodKey, entry);
-		}
-	}
-
-	const flooredHour = new Date();
-	flooredHour.setMinutes(0, 0, 0);
-	const usageByPeriod = new Map<string, Map<string, number>>();
-	await Promise.all(
-		[...keyIdsByPeriod].map(async ([periodKey, { period, keyIds }]) => {
-			const windowStart = addApiKeyPeriodDuration(
-				flooredHour,
-				-period.durationValue,
-				period.durationUnit,
-			);
-			// Match the gateway's getMemberPeriodSpend window: exactly the
-			// period's worth of hourly buckets ending at the current hour.
-			windowStart.setHours(windowStart.getHours() + 1);
-			const rows = await db
-				// cost is float4; SUM(real) accumulates in float4 too, so cast first.
-				.select({
-					apiKeyId: tables.apiKeyHourlyStats.apiKeyId,
-					total: sql<string>`coalesce(sum(cast(${tables.apiKeyHourlyStats.cost} as double precision)), 0)`,
-				})
-				.from(tables.apiKeyHourlyStats)
-				.where(
-					and(
-						inArray(tables.apiKeyHourlyStats.apiKeyId, keyIds),
-						gte(tables.apiKeyHourlyStats.hourTimestamp, windowStart),
-					),
-				)
-				.groupBy(tables.apiKeyHourlyStats.apiKeyId);
-			usageByPeriod.set(
-				periodKey,
-				new Map(rows.map((row) => [row.apiKeyId, Number(row.total)])),
-			);
-		}),
-	);
-
-	for (const member of members) {
-		const keys = keysByUser.get(member.userId);
-		const currentPeriods: z.infer<typeof memberSpendSchema>["currentPeriods"] =
-			[];
-		for (const [periodKey, period] of periodsByUser.get(member.userId) ?? []) {
-			const totals = usageByPeriod.get(periodKey);
-			const usage = (keys?.keyIds ?? []).reduce(
-				(sum, keyId) => sum + (totals?.get(keyId) ?? 0),
-				0,
-			);
-			currentPeriods.push({ ...period, usage });
-		}
-		spendByUser.set(member.userId, {
-			lifetime: keys?.lifetime ?? 0,
-			currentPeriods,
-			activeApiKeys: keys?.activeApiKeys ?? 0,
-		});
-	}
-
-	return spendByUser;
 }
 
 // Caller must be an owner/admin of a non-personal org.
@@ -1305,77 +1063,6 @@ team.openapi(updateMember, async (c) => {
 		},
 	});
 });
-
-const updateBudgetSchema = z.object({
-	maxApiKeys: z.number().int().min(0).nullable(),
-	usageLimit: z.string().nullable(),
-	periodUsageLimit: z.string().nullable(),
-	periodUsageDurationValue: z.number().int().nullable(),
-	periodUsageDurationUnit: periodDurationUnitSchema.nullable(),
-});
-
-function normalizeLimit(value: string | null): string | null {
-	if (value === null || value.trim() === "") {
-		return null;
-	}
-	const trimmed = value.trim();
-	// Validate as a non-negative decimal string WITHOUT coercing through Number:
-	// the column is a Postgres numeric, and Number() would round very large or
-	// high-precision values before they are stored.
-	if (!/^\d+(\.\d+)?$/.test(trimmed)) {
-		throw new HTTPException(400, {
-			message: "Spend limits must be non-negative numbers.",
-		});
-	}
-	return trimmed;
-}
-
-function parseBudgetBody(body: z.infer<typeof updateBudgetSchema>) {
-	const usageLimit = normalizeLimit(body.usageLimit);
-	const periodUsageLimit = normalizeLimit(body.periodUsageLimit);
-
-	// Period config is all-or-nothing: a limit needs a duration and vice versa.
-	const hasPeriodParts =
-		periodUsageLimit !== null ||
-		body.periodUsageDurationValue !== null ||
-		body.periodUsageDurationUnit !== null;
-
-	if (hasPeriodParts) {
-		if (
-			periodUsageLimit === null ||
-			body.periodUsageDurationValue === null ||
-			body.periodUsageDurationUnit === null
-		) {
-			throw new HTTPException(400, {
-				message:
-					"A period spend limit requires both a duration value and unit.",
-			});
-		}
-		if (
-			!isValidApiKeyPeriodDuration(
-				body.periodUsageDurationValue,
-				body.periodUsageDurationUnit,
-			)
-		) {
-			throw new HTTPException(400, {
-				message: "Invalid period duration.",
-			});
-		}
-	}
-
-	return {
-		maxApiKeys: body.maxApiKeys,
-		usageLimit,
-		periodUsageLimit,
-		periodUsageDurationValue: hasPeriodParts
-			? body.periodUsageDurationValue
-			: null,
-		periodUsageDurationUnit: hasPeriodParts
-			? body.periodUsageDurationUnit
-			: null,
-	};
-}
-
 const updateMemberBudget = createRoute({
 	method: "patch",
 	path: "/{organizationId}/members/{memberId}/budget",
@@ -1387,7 +1074,7 @@ const updateMemberBudget = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: updateBudgetSchema,
+					schema: budgetInputSchema,
 				},
 			},
 		},
@@ -1451,36 +1138,26 @@ team.openapi(updateMemberBudget, async (c) => {
 	}
 
 	// Mirror the role/remove endpoints: admins may not touch owners (a 0 budget
-	// would break an owner's gateway requests and key creation).
-	if (userOrganization.role === "admin" && targetMember.role === "owner") {
-		throw new HTTPException(403, {
-			message: "Admins cannot modify owner budgets",
-		});
-	}
+	// would break an owner's gateway requests and key creation). Re-checked on
+	// the locked row in case the role changed meanwhile.
+	const assertCanManage = (member: { role: string }) => {
+		if (userOrganization.role === "admin" && member.role === "owner") {
+			throw new HTTPException(403, {
+				message: "Admins cannot modify owner budgets",
+			});
+		}
+	};
+	assertCanManage(targetMember);
 
-	const nextBudget = parseBudgetBody(body);
-
-	const [updatedMember] = await cdb
-		.update(tables.userOrganization)
-		.set(nextBudget)
-		.where(eq(tables.userOrganization.id, memberId))
-		.returning();
-
-	await logAuditEvent({
+	const nextBudget = normalizeBudgetInput(body);
+	const updatedMember = await saveMemberBudget({
 		organizationId,
-		userId: authUser.id,
-		action: "team_member.budget_update",
-		resourceType: "team_member",
-		resourceId: memberId,
-		metadata: {
-			targetUserId: targetMember.userId,
-			targetUserEmail: targetMember.user?.email,
-			changes: {
-				budget: {
-					old: budgetFromRow(targetMember),
-					new: budgetFromRow(updatedMember),
-				},
-			},
+		actorUserId: authUser.id,
+		memberId,
+		targetUserEmail: targetMember.user?.email,
+		resolve: (_current, row) => {
+			assertCanManage(row);
+			return nextBudget;
 		},
 	});
 
@@ -1545,7 +1222,7 @@ const updateDefaultDeveloperBudget = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: updateBudgetSchema,
+					schema: budgetInputSchema,
 				},
 			},
 		},
@@ -1582,7 +1259,7 @@ team.openapi(updateDefaultDeveloperBudget, async (c) => {
 		"Only owners and admins can update the default developer budget",
 	);
 
-	const budget = parseBudgetBody(body);
+	const budget = normalizeBudgetInput(body);
 	const nextDefaults = {
 		defaultDeveloperMaxApiKeys: budget.maxApiKeys,
 		defaultDeveloperUsageLimit: budget.usageLimit,
