@@ -145,3 +145,21 @@ export function getApiKeyCurrentPeriodState(
 		resetAt,
 	};
 }
+
+/**
+ * Start of the hourly-bucket window a member or project period budget sums
+ * over: the current (partial) hour plus the preceding full hours, spanning
+ * exactly `value` units. The hour is floored so the window, and any cache key
+ * built from it, rotates at most once per hour.
+ */
+export function getHourlyBudgetWindowStart(
+	value: number,
+	unit: ApiKeyPeriodDurationUnit,
+	now: Date = new Date(),
+): Date {
+	const flooredHour = new Date(now);
+	flooredHour.setMinutes(0, 0, 0);
+	const windowStart = addApiKeyPeriodDuration(flooredHour, -value, unit);
+	windowStart.setHours(windowStart.getHours() + 1);
+	return windowStart;
+}

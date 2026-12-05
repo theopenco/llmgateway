@@ -200,7 +200,8 @@ Recurring windows support:
 - Units: **hour**, **day**, **week**, **month**
 
 For the dashboard walkthrough and field-by-field details, see [API Keys in
-Learn](/learn/api-keys).
+Learn](/learn/api-keys). To cap the combined spend of all keys in a project,
+set a [project budget](/features/project-budgets).
 
 ## IAM Rules
 
@@ -330,6 +331,7 @@ Key-validity failures return a `401` instead:
 - API key expired (TTL passed)
 - API key rolled, so the old secret is no longer valid
 - Usage limit reached
+- The key's project reached its [project budget](/features/project-budgets) (error code `project_usage_limit_exceeded`)
 
 ## Migration from Legacy Keys
 

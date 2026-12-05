@@ -18,6 +18,14 @@ import {
 import { getOrgProjectIds } from "@/lib/org-projects.js";
 import { assertOrganizationProviderKey } from "@/lib/organization-provider-key.js";
 import {
+	getProjectBudgetUsage,
+	logProjectBudgetUpdate,
+	projectBudgetResponseFields,
+	projectBudgetUpdateFields,
+	resolveProjectBudgetUpdate,
+	withProjectBudget,
+} from "@/lib/project-budget.js";
+import {
 	providerCompliancePolicySchema,
 	assertCanManageCompliancePolicy,
 	assertApiKeyComplianceWritesEnabled,
@@ -285,6 +293,7 @@ const projectSchema = z.object({
 	providerCacheControlEnabled: z.boolean(),
 	mode: projectModeEnum,
 	status: z.enum(["active", "inactive", "deleted"]).nullable(),
+	...projectBudgetResponseFields,
 });
 
 const createProjectBody = z.object({
@@ -351,8 +360,16 @@ v1Master.openapi(listProjects, async (c) => {
 			status: { ne: "deleted" },
 		},
 	});
+	const budgets = await getProjectBudgetUsage(projects);
 
-	return c.json({ projects: projects.map(withLegacyProviderCacheControl) });
+	return c.json({
+		projects: projects.map((project) =>
+			withLegacyProviderCacheControl({
+				...project,
+				...budgets.get(project.id)!,
+			}),
+		),
+	});
 });
 
 v1Master.openapi(createProject, async (c) => {
@@ -370,7 +387,12 @@ v1Master.openapi(createProject, async (c) => {
 		{ skipAccessCheck: true },
 	);
 
-	return c.json({ project: withLegacyProviderCacheControl(project) }, 201);
+	return c.json(
+		{
+			project: withLegacyProviderCacheControl(await withProjectBudget(project)),
+		},
+		201,
+	);
 });
 
 const apiKeyPeriodUnit = z.enum(["hour", "day", "week", "month"]);
@@ -487,6 +509,8 @@ const updateProjectBody = z
 		providerCacheControlEnabled: z.boolean().optional(),
 		mode: projectModeEnum.optional(),
 		status: z.enum(["active", "inactive"]).optional(),
+		// Hard spend budget, validated like API key limits. Null clears.
+		...projectBudgetUpdateFields,
 	})
 	.refine((v) => Object.keys(v).length > 0, {
 		message: "At least one field must be provided",
@@ -528,16 +552,18 @@ v1Master.openapi(updateProject, async (c) => {
 	const { id } = c.req.param();
 	// The legacy boolean is not a column any more; fold it into the mode so
 	// `.set(updates)` and the audit diff below only ever see real columns.
-	const { providerCacheControlEnabled: _legacy, ...rest } = c.req.valid("json");
+	// Budget fields are validated, written and audited on their own below.
+	const {
+		providerCacheControlEnabled: _legacy,
+		usageLimit,
+		periodUsageLimit,
+		periodUsageDurationValue,
+		periodUsageDurationUnit,
+		...rest
+	} = c.req.valid("json");
 	const providerCacheControlMode = resolveProviderCacheControlMode(
 		c.req.valid("json"),
 	);
-	const updates = {
-		...rest,
-		...(providerCacheControlMode !== undefined
-			? { providerCacheControlMode }
-			: {}),
-	};
 
 	const existing = await db.query.project.findFirst({
 		where: { id: { eq: id } },
@@ -552,6 +578,21 @@ v1Master.openapi(updateProject, async (c) => {
 			message: "Project not found in this organization",
 		});
 	}
+
+	// Master keys are always issued by an owner or admin (checked per request
+	// in the middleware), which is what changing a project budget requires.
+	const budget = resolveProjectBudgetUpdate(existing, {
+		usageLimit,
+		periodUsageLimit,
+		periodUsageDurationValue,
+		periodUsageDurationUnit,
+	});
+	const updates = {
+		...rest,
+		...(providerCacheControlMode !== undefined
+			? { providerCacheControlMode }
+			: {}),
+	};
 
 	const providerCachingChanged =
 		providerCacheControlMode !== undefined &&
@@ -575,7 +616,7 @@ v1Master.openapi(updateProject, async (c) => {
 
 	const [updated] = await cdb
 		.update(tables.project)
-		.set(updates)
+		.set({ ...updates, ...budget?.next })
 		.where(eq(tables.project.id, id))
 		.returning();
 
@@ -596,8 +637,13 @@ v1Master.openapi(updateProject, async (c) => {
 			metadata: { changes, resourceName: existing.name },
 		});
 	}
+	if (budget) {
+		await logProjectBudgetUpdate(existing, budget.changes, masterKey.createdBy);
+	}
 
-	return c.json({ project: withLegacyProviderCacheControl(updated) });
+	return c.json({
+		project: withLegacyProviderCacheControl(await withProjectBudget(updated)),
+	});
 });
 
 const deleteProject = createRoute({

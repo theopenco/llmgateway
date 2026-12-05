@@ -4,6 +4,7 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { cdb, db, eq, isCachingEnabled, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 describe("projects route", () => {
 	let token: string;
@@ -472,6 +473,178 @@ describe("projects route", () => {
 					})
 				).status,
 			).not.toBe(200);
+		});
+	});
+
+	describe("project budget", () => {
+		async function patch(body: Record<string, unknown>) {
+			return await app.request("/projects/test-project-id", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify(body),
+			});
+		}
+
+		async function cachedBudget() {
+			const [row] = await cdb
+				.select({
+					usageLimit: tables.project.usageLimit,
+					periodUsageLimit: tables.project.periodUsageLimit,
+				})
+				.from(tables.project)
+				.where(eq(tables.project.id, "test-project-id"));
+			return row;
+		}
+
+		test("sets, reports and clears the budget with an audit trail", async () => {
+			await db.insert(tables.apiKey).values([
+				{
+					id: "budget-key-1",
+					...hashApiKeyForStorage("budget-token-1"),
+					description: "Key 1",
+					projectId: "test-project-id",
+					createdBy: "test-user-id",
+					usage: "4.5",
+				},
+				{
+					id: "budget-key-2",
+					...hashApiKeyForStorage("budget-token-2"),
+					description: "Deleted key",
+					status: "deleted",
+					projectId: "test-project-id",
+					createdBy: "test-user-id",
+					usage: "1.5",
+				},
+			]);
+			const currentHour = new Date();
+			currentHour.setMinutes(0, 0, 0);
+			await db.insert(tables.apiKeyHourlyStats).values({
+				apiKeyId: "budget-key-1",
+				projectId: "test-project-id",
+				hourTimestamp: currentHour,
+				cost: 2.25,
+			});
+
+			// Warm the cached project read the gateway uses.
+			expect(await cachedBudget()).toEqual({
+				usageLimit: null,
+				periodUsageLimit: null,
+			});
+
+			const response = await patch({
+				usageLimit: "100",
+				periodUsageLimit: "10",
+				periodUsageDurationValue: 1,
+				periodUsageDurationUnit: "day",
+			});
+			expect(response.status).toBe(200);
+			expect((await response.json()).project).toMatchObject({
+				usageLimit: "100",
+				periodUsageLimit: "10",
+				periodUsageDurationValue: 1,
+				periodUsageDurationUnit: "day",
+				usage: "6",
+				currentPeriodUsage: "2.25",
+			});
+			// The cached client evicted the stale row.
+			expect(await cachedBudget()).toEqual({
+				usageLimit: "100",
+				periodUsageLimit: "10",
+			});
+
+			const get = await app.request("/projects/test-project-id", {
+				headers: { Cookie: token },
+			});
+			expect((await get.json()).project).toMatchObject({
+				usage: "6",
+				currentPeriodUsage: "2.25",
+			});
+
+			// Clearing the period limit drops its duration too.
+			const cleared = await patch({
+				periodUsageLimit: null,
+				periodUsageDurationValue: null,
+				periodUsageDurationUnit: null,
+			});
+			expect((await cleared.json()).project).toMatchObject({
+				usageLimit: "100",
+				periodUsageLimit: null,
+				periodUsageDurationValue: null,
+				periodUsageDurationUnit: null,
+				currentPeriodUsage: "0",
+			});
+
+			const audit = await db.query.auditLog.findMany({
+				where: { action: { eq: "project.budget_update" } },
+				orderBy: { createdAt: "asc" },
+			});
+			expect(audit).toHaveLength(2);
+			expect(audit[0]).toMatchObject({
+				organizationId: "test-org-id",
+				userId: "test-user-id",
+				resourceType: "project",
+				resourceId: "test-project-id",
+				metadata: {
+					changes: {
+						usageLimit: { old: null, new: "100" },
+						periodUsageLimit: { old: null, new: "10" },
+					},
+				},
+			});
+			expect(
+				await db.query.auditLog.findMany({
+					where: { action: { eq: "project.update" } },
+				}),
+			).toHaveLength(0);
+
+			await db
+				.delete(tables.apiKeyHourlyStats)
+				.where(eq(tables.apiKeyHourlyStats.projectId, "test-project-id"));
+		});
+
+		test.each([
+			[{ usageLimit: "-1" }, "Usage limit must be a non-negative number."],
+			[{ periodUsageLimit: "5" }, "Both a duration value and unit"],
+			[
+				{
+					periodUsageLimit: "5",
+					periodUsageDurationValue: 13,
+					periodUsageDurationUnit: "month",
+				},
+				"Duration must be between 1 and 12 months.",
+			],
+			[
+				{ periodUsageDurationValue: 1, periodUsageDurationUnit: "day" },
+				"Period usage limit is required",
+			],
+		])("rejects an invalid budget %j", async (body, message) => {
+			const response = await patch(body);
+			expect(response.status).toBe(400);
+			expect(JSON.stringify(await response.json())).toContain(message);
+			expect(await cachedBudget()).toEqual({
+				usageLimit: null,
+				periodUsageLimit: null,
+			});
+		});
+
+		test("only organization owners and admins can change it", async () => {
+			const [membership] = await db
+				.update(tables.userOrganization)
+				.set({ role: "project_admin" })
+				.where(eq(tables.userOrganization.organizationId, "test-org-id"))
+				.returning();
+			await db.insert(tables.userProject).values({
+				userOrganizationId: membership.id,
+				projectId: "test-project-id",
+			});
+
+			expect((await patch({ usageLimit: "1" })).status).toBe(403);
+			// Other settings stay editable for project admins.
+			expect((await patch({ name: "Renamed" })).status).toBe(200);
+			expect(await cachedBudget()).toEqual({
+				usageLimit: null,
+				periodUsageLimit: null,
+			});
 		});
 	});
 });

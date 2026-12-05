@@ -2,6 +2,13 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	logProjectBudgetUpdate,
+	projectBudgetResponseFields,
+	projectBudgetUpdateFields,
+	resolveProjectBudgetUpdate,
+	withProjectBudget,
+} from "@/lib/project-budget.js";
 import { resolveProjectLimit } from "@/lib/project-limit.js";
 import { userHasProjectAccess } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -23,7 +30,10 @@ import {
 import { logAuditEvent } from "@llmgateway/audit";
 import { cdb, db, eq, tables } from "@llmgateway/db";
 import { normalizeStatementDescriptorSuffix } from "@llmgateway/shared";
-import { canManageProject } from "@llmgateway/shared/organization-roles";
+import {
+	canManageProject,
+	isOrganizationAdmin,
+} from "@llmgateway/shared/organization-roles";
 import { isSmartRoutingAvailable } from "@llmgateway/shared/smart-routing";
 
 import type { ServerTypes } from "@/vars.js";
@@ -59,6 +69,18 @@ const projectSchema = z.object({
 	endUserSupportEmail: z.string().nullable(),
 	endUserStatementDescriptorSuffix: z.string().nullable(),
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable(),
+	usageLimit: projectBudgetResponseFields.usageLimit,
+	periodUsageLimit: projectBudgetResponseFields.periodUsageLimit,
+	periodUsageDurationValue:
+		projectBudgetResponseFields.periodUsageDurationValue,
+	periodUsageDurationUnit: projectBudgetResponseFields.periodUsageDurationUnit,
+});
+
+// Single-project reads and updates also return the budget's current spend.
+const projectWithBudgetSchema = projectSchema.extend({
+	usage: projectBudgetResponseFields.usage,
+	currentPeriodUsage: projectBudgetResponseFields.currentPeriodUsage,
+	currentPeriodStartedAt: projectBudgetResponseFields.currentPeriodStartedAt,
 });
 
 const createProjectSchema = z.object({
@@ -99,6 +121,8 @@ const updateProjectSchema = z.object({
 		.optional(),
 	// Null clears the override so the project inherits the organization default.
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable().optional(),
+	// Hard spend budget; organization owners and admins only.
+	...projectBudgetUpdateFields,
 });
 
 function normalizeAllowedOrigins(origins: string[]) {
@@ -139,7 +163,7 @@ const getProject = createRoute({
 			content: {
 				"application/json": {
 					schema: z.object({
-						project: projectSchema.openapi({}),
+						project: projectWithBudgetSchema.openapi({}),
 					}),
 				},
 			},
@@ -169,7 +193,7 @@ const updateProject = createRoute({
 				"application/json": {
 					schema: z.object({
 						message: z.string(),
-						project: projectSchema.openapi({}),
+						project: projectWithBudgetSchema.openapi({}),
 					}),
 				},
 			},
@@ -229,7 +253,7 @@ projects.openapi(getProject, async (c) => {
 	}
 
 	return c.json({
-		project,
+		project: await withProjectBudget(project),
 	});
 });
 
@@ -257,7 +281,17 @@ projects.openapi(updateProject, async (c) => {
 		endUserSupportEmail,
 		endUserStatementDescriptorSuffix,
 		smartRoutingConfig,
+		usageLimit,
+		periodUsageLimit,
+		periodUsageDurationValue,
+		periodUsageDurationUnit,
 	} = c.req.valid("json");
+	const budgetInput = {
+		usageLimit,
+		periodUsageLimit,
+		periodUsageDurationValue,
+		periodUsageDurationUnit,
+	};
 	const providerCacheControlMode = resolveProviderCacheControlMode(
 		c.req.valid("json"),
 	);
@@ -316,6 +350,15 @@ projects.openapi(updateProject, async (c) => {
 	if (!isProjectAdmin) {
 		throw new HTTPException(403, {
 			message: "Only project admins can update project settings",
+		});
+	}
+
+	// A project budget caps the organization's spend, so only organization
+	// owners and admins may change it; project admins cannot lift their own cap.
+	const budget = resolveProjectBudgetUpdate(project, budgetInput);
+	if (budget && !isOrganizationAdmin(projectUserOrg?.role)) {
+		throw new HTTPException(403, {
+			message: "Only organization owners and admins can change project budgets",
 		});
 	}
 
@@ -428,12 +471,16 @@ projects.openapi(updateProject, async (c) => {
 		updateData.smartRoutingConfig = normalizedSmartRoutingConfig;
 	}
 
+	if (budget) {
+		Object.assign(updateData, budget.next);
+	}
+
 	// An empty PATCH body is a valid no-op; drizzle throws "No values to set"
 	// on an empty update, so skip the query and return the project unchanged.
 	if (Object.keys(updateData).length === 0) {
 		return c.json({
 			message: "Project settings updated successfully",
-			project,
+			project: await withProjectBudget(project),
 		});
 	}
 
@@ -604,10 +651,13 @@ projects.openapi(updateProject, async (c) => {
 			metadata: { changes, resourceName: project.name },
 		});
 	}
+	if (budget) {
+		await logProjectBudgetUpdate(project, budget.changes, user.id);
+	}
 
 	return c.json({
 		message: "Project settings updated successfully",
-		project: updatedProject,
+		project: await withProjectBudget(updatedProject),
 	});
 });
 

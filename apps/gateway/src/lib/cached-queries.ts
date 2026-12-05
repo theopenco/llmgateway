@@ -32,6 +32,7 @@ import {
 	getEffectiveDiscount,
 	getEffectiveRateLimit,
 	addApiKeyPeriodDuration,
+	getHourlyBudgetWindowStart,
 	organizationCacheTag,
 	organizationTeam as organizationTeamTable,
 	organizationTeamIamRule as organizationTeamIamRuleTable,
@@ -1945,6 +1946,75 @@ export async function getMemberPeriodSpend(
 					and(
 						inArray(apiKeyHourlyStatsTable.apiKeyId, keyIds),
 						gte(apiKeyHourlyStatsTable.hourTimestamp, windowStart),
+					),
+				),
+	);
+
+	return Number(results[0]?.total ?? 0);
+}
+
+/**
+ * Lifetime spend of a project's developer keys (cacheable): SUM(apiKey.usage)
+ * over every status, so deleting a key cannot reset the project's spend.
+ * End-user aggregate keys are excluded; that traffic is wallet-funded and
+ * capped per session instead.
+ */
+export async function getProjectLifetimeSpend(
+	projectId: string,
+): Promise<number> {
+	const results = await swrWrap(
+		`projectSpend:${projectId}`,
+		[apiKeyTableName],
+		async () =>
+			await db
+				.select({
+					total: sql<string>`coalesce(sum(${apiKeyTable.usage}), 0)`,
+				})
+				.from(apiKeyTable)
+				.where(
+					and(
+						eq(apiKeyTable.projectId, projectId),
+						ne(apiKeyTable.keyType, "end_user_customer"),
+					),
+				),
+	);
+
+	return Number(results[0]?.total ?? 0);
+}
+
+/**
+ * A project's spend over its current budget period (cacheable), summed from
+ * apiKeyHourlyStats with the same hour-aligned window as
+ * {@link getMemberPeriodSpend}. End-user aggregate keys are excluded, matching
+ * {@link getProjectLifetimeSpend}.
+ */
+export async function getProjectPeriodSpend(
+	projectId: string,
+	unit: ApiKeyPeriodDurationUnit,
+	value: number,
+	now: Date = new Date(),
+): Promise<number> {
+	const windowStart = getHourlyBudgetWindowStart(value, unit, now);
+
+	const results = await swrWrap(
+		`projectPeriod:${projectId}:${unit}:${value}:${windowStart.getTime()}`,
+		[apiKeyHourlyStatsTableName, apiKeyTableName],
+		async () =>
+			await db
+				// cost is float4; SUM(real) accumulates in float4 too, so cast first.
+				.select({
+					total: sql<string>`coalesce(sum(cast(${apiKeyHourlyStatsTable.cost} as double precision)), 0)`,
+				})
+				.from(apiKeyHourlyStatsTable)
+				.innerJoin(
+					apiKeyTable,
+					eq(apiKeyTable.id, apiKeyHourlyStatsTable.apiKeyId),
+				)
+				.where(
+					and(
+						eq(apiKeyHourlyStatsTable.projectId, projectId),
+						gte(apiKeyHourlyStatsTable.hourTimestamp, windowStart),
+						ne(apiKeyTable.keyType, "end_user_customer"),
 					),
 				),
 	);

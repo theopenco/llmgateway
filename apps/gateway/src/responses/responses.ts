@@ -7,6 +7,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
 import {
@@ -211,6 +212,7 @@ async function authenticateRequest(
 		if (enforceSpendLimits) {
 			await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
 			assertApiKeyWithinUsageLimits(apiKey);
+			await assertProjectWithinBudget(project, apiKey);
 		}
 	} catch (e) {
 		if (e instanceof HTTPException) {

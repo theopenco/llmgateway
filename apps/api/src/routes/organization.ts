@@ -12,6 +12,7 @@ import {
 	ORGANIZATION_DELETE_IDLE_DAYS,
 	ORGANIZATION_DELETE_MAX_CREDITS,
 } from "@/lib/organization-deletion.js";
+import { projectBudgetResponseFields } from "@/lib/project-budget.js";
 import { providerCompliancePolicySchema } from "@/lib/provider-compliance-policy.js";
 import {
 	getNetPaidTopUps,
@@ -227,6 +228,11 @@ const projectSchema = z.object({
 	endUserSupportEmail: z.string().nullable(),
 	endUserStatementDescriptorSuffix: z.string().nullable(),
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable(),
+	usageLimit: projectBudgetResponseFields.usageLimit,
+	periodUsageLimit: projectBudgetResponseFields.periodUsageLimit,
+	periodUsageDurationValue:
+		projectBudgetResponseFields.periodUsageDurationValue,
+	periodUsageDurationUnit: projectBudgetResponseFields.periodUsageDurationUnit,
 });
 
 // Names land in email subjects and headers, so control characters are refused.

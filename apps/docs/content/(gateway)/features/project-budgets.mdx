@@ -1,0 +1,44 @@
+---
+title: Project budgets
+description: Hard all-time and recurring spend limits for a whole project
+icon: Wallet
+---
+
+A project budget caps the spend of every API key in a project. It works like an [API key usage limit](/features/api-keys#usage-limits), but applies to the project as a whole, alongside the per-key limits and the member and team budgets from the [Team page](/learn/team).
+
+You can set two independent limits:
+
+- **All-time limit**: a lifetime spend cap for the project
+- **Recurring limit**: a spend cap over a rolling window of 1 hour to 12 months (units: hour, day, week, month)
+
+## Set a budget
+
+In the dashboard, open **Settings → Preferences** for the project. The **Budget** card shows the project's all-time spend, the spend in the current window and any configured limits. Only organization **owners** and **admins** can change a budget; project admins can see it but not raise it.
+
+With a [master key](/features/master-keys#update-a-project), pass `usageLimit`, `periodUsageLimit`, `periodUsageDurationValue` and `periodUsageDurationUnit` to `PATCH /v1/master/projects/{id}`. Send `null` to remove a limit. A recurring limit needs both a duration value and unit. Every change is recorded in the [audit log](/features/audit-logs) as `project.budget_update`.
+
+## How spend is counted
+
+- **All-time spend** is the total usage of every API key in the project, including keys that were later disabled or deleted. It includes spend from LLM Gateway credits and from your own provider keys.
+- **Recurring spend** sums the project's hourly usage over the window. The window is aligned to whole hours: a 1-day limit covers the current hour plus the 23 before it, so older spend drops out as each hour passes.
+- Requests that cost nothing (free models, zero-priced custom providers) are never blocked by a budget.
+- [Embeddable payments](/features/embeddable-payments) end-user sessions are funded by end-user wallets and limited per session, so they neither count toward nor are blocked by the project budget.
+
+Spend is read from usage aggregates that refresh about once a minute, so requests already in flight, or sent within that minute, can overshoot a limit slightly.
+
+## When the budget is reached
+
+Every endpoint that runs inference (chat completions, Responses, Messages, embeddings, images, video, speech, transcription, realtime, batches and the rest) returns `401 Unauthorized` with error code `project_usage_limit_exceeded`, the same status as an API key that reached its own usage limit:
+
+```json
+{
+	"error": {
+		"message": "Unauthorized: LLMGateway project reached its usage limit.",
+		"type": "invalid_request_error",
+		"param": null,
+		"code": "project_usage_limit_exceeded"
+	}
+}
+```
+
+Requests succeed again once you raise or remove the limit, which takes effect immediately, or, for a recurring limit, once enough spend has left the window. Batch requests that hit the limit wait and retry instead of failing.
