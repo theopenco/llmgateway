@@ -75,6 +75,25 @@ import {
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderCompliancePolicy } from "@llmgateway/models";
 
+/**
+ * Error for a status-guarded key write that matched no row: 409 when the key
+ * still exists (another request changed its status), else 404.
+ */
+export async function apiKeyChangedOrMissingError(
+	id: string,
+): Promise<HTTPException> {
+	const current = await db.query.apiKey.findFirst({
+		where: { id: { eq: id }, status: { ne: "deleted" } },
+		columns: { id: true },
+	});
+	return current
+		? new HTTPException(409, {
+				message:
+					"The API key was changed by another request. Reload it and try again.",
+			})
+		: new HTTPException(404, { message: "API key not found" });
+}
+
 export const keysApi = new OpenAPIHono<ServerTypes>();
 
 export function isPlaygroundApiKey(apiKey: {
@@ -2342,12 +2361,20 @@ keysApi.openapi(updateStatus, async (c) => {
 				? { providerCompliancePolicy }
 				: {}),
 		})
-		.where(and(eq(tables.apiKey.id, id), ne(tables.apiKey.status, "deleted")))
+		.where(
+			and(
+				eq(tables.apiKey.id, id),
+				ne(tables.apiKey.status, "deleted"),
+				// Activation was validated against the status read above; a
+				// concurrent change must not let it skip the lifetime check.
+				status === "active" && apiKey.status
+					? eq(tables.apiKey.status, apiKey.status)
+					: undefined,
+			),
+		)
 		.returning();
 	if (!updatedApiKey) {
-		throw new HTTPException(404, {
-			message: "API key not found",
-		});
+		throw await apiKeyChangedOrMissingError(id);
 	}
 	if (status !== undefined && status !== "active") {
 		await deleteBatchCredentialsForApiKeys([id]);

@@ -43,6 +43,7 @@ import {
 	updateCustomModelSchema,
 } from "@/routes/custom-models.js";
 import {
+	apiKeyChangedOrMissingError,
 	assertApiKeyIsUserManaged,
 	buildApiKeyLimitAuditChanges,
 	createApiKeyForProject,
@@ -82,6 +83,7 @@ import {
 import { encryptProviderKey, readProviderKey } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
 import {
+	and,
 	cdb,
 	db,
 	eq,
@@ -832,8 +834,19 @@ v1Master.openapi(updateApiKey, async (c) => {
 	const [updated] = await cdb
 		.update(tables.apiKey)
 		.set(setPayload)
-		.where(eq(tables.apiKey.id, id))
+		.where(
+			and(
+				eq(tables.apiKey.id, id),
+				// Activation was validated against the status read above.
+				updates.status === "active" && existing.status
+					? eq(tables.apiKey.status, existing.status)
+					: undefined,
+			),
+		)
 		.returning();
+	if (!updated) {
+		throw await apiKeyChangedOrMissingError(id);
+	}
 
 	const statusChanged =
 		updates.status !== undefined && updates.status !== existing.status;
