@@ -1,0 +1,194 @@
+import { getProviderDefinition } from "./providers.js";
+
+/** Where a deployment runs inference. "global" means no geographic guarantee. */
+export const INFERENCE_LOCATIONS = [
+	"eu",
+	"uk",
+	"ch",
+	"us",
+	"apac",
+	"cn",
+	"global",
+] as const;
+
+export type InferenceLocation = (typeof INFERENCE_LOCATIONS)[number];
+
+/** An `eu` classification must cite the provider's own documentation. */
+export interface EuInferenceLocationEvidence {
+	location: "eu";
+	evidenceUrl: string;
+	/** YYYY-MM-DD */
+	verifiedAt: `${number}-${number}-${number}`;
+}
+
+export type InferenceLocationEntry =
+	Exclude<InferenceLocation, "eu"> | EuInferenceLocationEvidence;
+
+/** Provider id → region id → location. */
+export type InferenceLocationTable = Readonly<
+	Record<string, Readonly<Record<string, InferenceLocationEntry>>>
+>;
+
+// In-Region requests never leave the Region called, on bedrock-runtime and
+// bedrock-mantle alike.
+const AWS_IN_REGION: EuInferenceLocationEvidence = {
+	location: "eu",
+	evidenceUrl:
+		"https://docs.aws.amazon.com/bedrock/latest/userguide/models-region-compatibility.html",
+	verifiedAt: "2026-12-03",
+};
+
+// `providers` is typed `ProviderDefinition[]`, so region ids are plain strings;
+// inference-location.spec.ts fails when a regionConfig region is unclassified.
+export const REGION_INFERENCE_LOCATIONS = {
+	"vertex-openai": {
+		global: "global",
+	},
+	// Alibaba schedules inference within the workspace's service deployment
+	// scope, chosen per workspace. Each entry assumes the region-bound scope
+	// (Frankfurt: EU, Virginia: US, Tokyo: Japan, Hong Kong: China (Hong Kong));
+	// a Global-scope workspace may run anywhere, mainland China included. These
+	// entries describe the catalogue deployments, which run on managed
+	// region-scoped workspaces. Provider keys record no scope, so a customer's
+	// own Frankfurt key is not proof of EU inference. Singapore only offers
+	// "International" (any node outside mainland China), so it carries no
+	// geographic guarantee.
+	alibaba: {
+		singapore: "global",
+		"eu-frankfurt": {
+			location: "eu",
+			evidenceUrl:
+				"https://www.alibabacloud.com/help/en/model-studio/germany-frankfurt-global",
+			verifiedAt: "2026-12-03",
+		},
+		"us-virginia": "us",
+		"cn-beijing": "cn",
+		"cn-hongkong": "cn",
+		"ap-tokyo": "apac",
+	},
+	"aws-bedrock": {
+		global: "global",
+		us: "us",
+		// Geo profile destinations depend on the model and the source region, and
+		// each model card lists them. The `eu` endpoint calls from eu-central-1,
+		// whose destinations are EU-only for every catalogue model with an `eu`
+		// region (Frankfurt, Stockholm, Milan, Spain, Ireland, Paris); calling
+		// from eu-central-2 would add Zurich. The spec pins the verified models.
+		eu: {
+			location: "eu",
+			evidenceUrl:
+				"https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html",
+			verifiedAt: "2026-12-03",
+		},
+		apac: "apac",
+		au: "apac",
+		jp: "apac",
+		"us-east-1": "us",
+		"us-east-2": "us",
+		"us-west-2": "us",
+		"eu-central-1": AWS_IN_REGION,
+		"eu-north-1": AWS_IN_REGION,
+		"eu-west-1": AWS_IN_REGION,
+		"eu-west-2": "uk",
+		"eu-west-3": AWS_IN_REGION,
+		"ap-northeast-1": "apac",
+		"ap-northeast-2": "apac",
+		"ap-southeast-1": "apac",
+	},
+	"aws-mantle": {
+		global: "global",
+		us: "us",
+		"us-east-1": "us",
+		"us-east-2": "us",
+		"us-west-2": "us",
+		"eu-north-1": AWS_IN_REGION,
+		"eu-central-1": AWS_IN_REGION,
+		"eu-west-1": AWS_IN_REGION,
+		"eu-west-2": "uk",
+		"ap-northeast-1": "apac",
+	},
+} as const satisfies InferenceLocationTable;
+
+function getInferenceLocationEntry(
+	providerId: string,
+	region: string | null | undefined,
+): InferenceLocationEntry | undefined {
+	const table: InferenceLocationTable = REGION_INFERENCE_LOCATIONS;
+	if (!region || !Object.hasOwn(table, providerId)) {
+		return undefined;
+	}
+	const regions = table[providerId];
+	return Object.hasOwn(regions, region) ? regions[region] : undefined;
+}
+
+/**
+ * Where a provider mapping runs inference. Region-less mappings and regions
+ * that are not classified return "global".
+ */
+export function getInferenceLocation(
+	providerId: string,
+	region?: string | null,
+): InferenceLocation {
+	const entry = getInferenceLocationEntry(providerId, region);
+	if (!entry) {
+		return "global";
+	}
+	return typeof entry === "string" ? entry : entry.location;
+}
+
+export function isEuInferenceLocation(location: InferenceLocation): boolean {
+	return location === "eu";
+}
+
+// Providers whose region fixes the location only for a workspace with a
+// region-bound deployment scope. Provider keys record no scope.
+const SCOPE_DEPENDENT_PROVIDERS: ReadonlySet<string> = new Set(["alibaba"]);
+
+export interface InferenceCredential {
+	/** A customer's own key (`byok`) or an LLM Gateway credential. */
+	source: "byok" | "platform";
+	/** The key's workspace is known to use a region-bound deployment scope. */
+	regionBoundScope?: boolean;
+}
+
+/**
+ * Where a request served with `credential` runs inference. A customer's own
+ * key for a scope-dependent provider (Alibaba) is "global" unless its scope is
+ * known to be region-bound; platform credentials use `getInferenceLocation`.
+ */
+export function getCredentialInferenceLocation(
+	providerId: string,
+	region: string | null | undefined,
+	credential: InferenceCredential,
+): InferenceLocation {
+	if (
+		credential.source === "byok" &&
+		!credential.regionBoundScope &&
+		SCOPE_DEPENDENT_PROVIDERS.has(providerId)
+	) {
+		return "global";
+	}
+	return getInferenceLocation(providerId, region);
+}
+
+/** Display label of a provider region, from `regionConfig.regions`. */
+export function getRegionLabel(
+	providerId: string,
+	region?: string | null,
+): string | undefined {
+	if (!region) {
+		return undefined;
+	}
+	return getProviderDefinition(providerId)?.regionConfig?.regions.find(
+		({ id }) => id === region,
+	)?.label;
+}
+
+export function isEuEligibleMapping(mapping: {
+	providerId: string;
+	region?: string | null;
+}): boolean {
+	return isEuInferenceLocation(
+		getInferenceLocation(mapping.providerId, mapping.region),
+	);
+}

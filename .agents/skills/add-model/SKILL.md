@@ -219,6 +219,20 @@ Image and video are the one docs exception to never enumerating models: update
 - Azure mapping or deployment limits: read `references/azure.md`.
 - Alibaba mapping, 401s or regional keys: read `references/alibaba.md`.
 
+## Inference locations
+
+Every `regionConfig` region needs an entry in `REGION_INFERENCE_LOCATIONS`
+(`packages/models/src/inference-location.ts`); an `eu` entry cites the
+provider's own docs. A region is `eu` only if inference cannot leave the EU: UK
+and Switzerland are `uk` and `ch`.
+
+- Bedrock `eu` profile: destinations differ per model. Before adding an `eu`
+  region, check the model card's "Geo: EU" table: the eu-central-1 source row
+  must list EU regions only. Then add the model to the verified list in
+  `inference-location.spec.ts`.
+- Alibaba `eu-frankfurt` is EU only when the Frankfurt workspace uses the EU
+  service deployment scope; the Global scope can run anywhere.
+
 ## 7. Verify
 
 Use the `verify` skill to launch an isolated stack so another worktree cannot

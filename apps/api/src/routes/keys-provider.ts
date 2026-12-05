@@ -108,6 +108,28 @@ export const complianceAttestationSchema = z.object({
 		.optional(),
 });
 
+// Mirrors ProviderKeyOptions.aws_bedrock_region in packages/db.
+const awsBedrockRegionSchema = z.enum([
+	"global",
+	"us",
+	"eu",
+	"apac",
+	"au",
+	"jp",
+	"us-east-1",
+	"us-east-2",
+	"us-west-2",
+	"eu-central-1",
+	"eu-north-1",
+	"eu-west-1",
+	"eu-west-2",
+	"eu-west-3",
+	"ap-northeast-1",
+	"ap-northeast-2",
+	"ap-southeast-1",
+	"ap-southeast-2",
+]);
+
 // In-region Mantle deployments a BYOK key can be pinned to.
 const awsMantleRegionSchema = z.enum([
 	"us-east-1",
@@ -136,22 +158,7 @@ export const providerKeySchema = z.object({
 			aws_bedrock_region_prefix: z
 				.enum(["us.", "global.", "eu.", "apac."])
 				.optional(),
-			aws_bedrock_region: z
-				.enum([
-					"global",
-					"us",
-					"eu",
-					"apac",
-					"us-east-1",
-					"us-east-2",
-					"us-west-2",
-					"eu-central-1",
-					"eu-west-1",
-					"ap-northeast-1",
-					"ap-southeast-1",
-					"ap-southeast-2",
-				])
-				.optional(),
+			aws_bedrock_region: awsBedrockRegionSchema.optional(),
 			azure_resource: z.string().optional(),
 			azure_api_version: z.string().optional(),
 			azure_deployment_type: z.enum(["openai", "ai-foundry"]).optional(),
@@ -493,22 +500,7 @@ const createProviderKeySchema = z.object({
 			aws_bedrock_region_prefix: z
 				.enum(["us.", "global.", "eu.", "apac."])
 				.optional(),
-			aws_bedrock_region: z
-				.enum([
-					"global",
-					"us",
-					"eu",
-					"apac",
-					"us-east-1",
-					"us-east-2",
-					"us-west-2",
-					"eu-central-1",
-					"eu-west-1",
-					"ap-northeast-1",
-					"ap-southeast-1",
-					"ap-southeast-2",
-				])
-				.optional(),
+			aws_bedrock_region: awsBedrockRegionSchema.optional(),
 			azure_resource: azureResourceSchema.optional(),
 			azure_api_version: azurePathSegmentSchema.optional(),
 			azure_deployment_type: z.enum(["openai", "ai-foundry"]).optional(),
