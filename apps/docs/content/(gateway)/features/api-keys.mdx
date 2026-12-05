@@ -77,10 +77,11 @@ curl -X POST https://internal.llmgateway.io/v1/master/keys \
   }'
 ```
 
-Usage limits and IAM rules can be configured through the master key API as well.
-Expiration (TTL) and rotation are currently dashboard-only. See the [master key
-API reference](/features/master-keys#create-a-gateway-api-key) for the full
-endpoint list.
+Usage limits, IAM rules, expiration (`expiresAt`) and
+[rolling](/features/master-keys#roll-a-gateway-api-key) are available through
+the master key API as well. See the [master key API
+reference](/features/master-keys#create-a-gateway-api-key) for the full endpoint
+list.
 
 ## Using API Keys
 
@@ -141,6 +142,15 @@ without losing the key's spend tracking or access rules.
 2. Choose **Roll Key** and confirm
 3. Copy the new secret and update every client that used the old one
 
+To roll from your own backend, call [`POST
+/v1/master/keys/{id}/roll`](/features/master-keys#roll-a-gateway-api-key) with
+a master key; it returns the new secret once:
+
+```bash
+curl -X POST https://internal.llmgateway.io/v1/master/keys/ak_.../roll \
+  -H "Authorization: Bearer $MASTER_KEY"
+```
+
 <Callout type="warning">
 	The old secret stops working the moment the key is rolled, and the new secret
 	is shown only once. Roll during a window where you can update your clients
@@ -164,6 +174,12 @@ integrations, demos, CI jobs, and temporary access.
 - A background job marks expired keys as **inactive**, so the dashboard reflects
   the disabled state
 - Keys created without a TTL never expire (the default)
+
+With a master key, pass `expiresAt` (ISO 8601) to [`POST
+/v1/master/keys`](/features/master-keys#create-a-gateway-api-key) or [`PATCH
+/v1/master/keys/{id}`](/features/master-keys#update-a-gateway-api-key); `null`
+on `PATCH` removes the expiry unless a [maximum key
+lifetime](#maximum-key-lifetime) is set.
 
 ### Reactivating an Expired Key
 
