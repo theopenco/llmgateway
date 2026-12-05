@@ -1352,8 +1352,9 @@ export function ApiKeysList({
 					{formatNumber(nonCompliantActiveKeys.length)} active{" "}
 					{nonCompliantActiveKeys.length === 1 ? "key expires" : "keys expire"}{" "}
 					later than your organization's {maxLifetimeDays}-day maximum key
-					lifetime allows, or never. They keep working; set a compliant
-					expiration from each key's menu.
+					lifetime allows, or never.{" "}
+					{nonCompliantActiveKeys.length === 1 ? "It keeps" : "They keep"}{" "}
+					working; set a compliant expiration from the key's menu.
 				</div>
 			)}
 

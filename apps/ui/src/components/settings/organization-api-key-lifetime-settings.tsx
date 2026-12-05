@@ -126,19 +126,22 @@ export function OrganizationApiKeyLifetimeSettings() {
 			{saved !== null && nonCompliantCount > 0 && (
 				<Alert>
 					<AlertDescription>
-						<strong>
-							{formatNumber(nonCompliantCount)} active{" "}
-							{nonCompliantCount === 1 ? "key expires" : "keys expire"} later
-							than this limit allows, or never.
-						</strong>
-						{` `}They keep working until you set a compliant expiration on the{" "}
-						<Link
-							href={`/dashboard/${selectedOrganization.id}/org/api-keys`}
-							className="font-semibold underline hover:no-underline"
-						>
-							API Keys
-						</Link>{" "}
-						page.
+						<p>
+							<strong>
+								{formatNumber(nonCompliantCount)} active{" "}
+								{nonCompliantCount === 1 ? "key expires" : "keys expire"} later
+								than this limit allows, or never.
+							</strong>{" "}
+							{nonCompliantCount === 1 ? "It keeps" : "They keep"} working until
+							you set a compliant expiration on the{" "}
+							<Link
+								href={`/dashboard/${selectedOrganization.id}/org/api-keys`}
+								className="font-semibold underline hover:no-underline whitespace-nowrap"
+							>
+								API Keys page
+							</Link>
+							.
+						</p>
 					</AlertDescription>
 				</Alert>
 			)}
