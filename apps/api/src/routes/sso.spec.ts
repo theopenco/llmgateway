@@ -59,10 +59,10 @@ describe("sso provider domains", () => {
 		});
 	}
 
-	function register(domain: string) {
+	function register(domain: string, providerId = "sso-domain-claim") {
 		return request("/sso/providers", "POST", {
 			organizationId: ORGANIZATION_ID,
-			providerId: "sso-domain-claim",
+			providerId,
 			providerType: "generic",
 			domain,
 			entryPoint: "https://idp.example.com/sso/saml",
@@ -152,4 +152,88 @@ describe("sso provider domains", () => {
 		});
 		expect(response.status).toBe(200);
 	});
+
+	async function accountProviderIds() {
+		const rows = await db.query.account.findMany({
+			columns: { providerId: true, accountId: true },
+		});
+		return rows.map((row) => `${row.providerId}:${row.accountId}`).sort();
+	}
+
+	test("deleting a connection removes the SAML account links for its slug only", async () => {
+		await db.insert(tables.ssoProvider).values({
+			issuer: "https://idp.example.com",
+			domain: "acme.example.com",
+			providerId: "sso-domain-claim",
+			organizationId: ORGANIZATION_ID,
+			domainVerified: true,
+		});
+		await db.insert(tables.account).values([
+			{
+				providerId: "sso-domain-claim",
+				accountId: "admin@example.com",
+				userId: "test-user-id",
+			},
+			{
+				providerId: "sso-domain-claim-other",
+				accountId: "admin@example.com",
+				userId: "test-user-id",
+			},
+		]);
+
+		const response = await app.request(
+			`/sso/providers/sso-domain-claim?organizationId=${ORGANIZATION_ID}`,
+			{ method: "DELETE", headers: { Cookie: token } },
+		);
+		expect(response.status).toBe(200);
+
+		expect(
+			await db.query.ssoProvider.findFirst({
+				where: { providerId: { eq: "sso-domain-claim" } },
+			}),
+		).toBeUndefined();
+		expect(await accountProviderIds()).toEqual([
+			"credential:test-user-id",
+			"sso-domain-claim-other:admin@example.com",
+		]);
+		const audit = await db.query.auditLog.findFirst({
+			where: { action: { eq: "sso_provider.delete" } },
+		});
+		expect(audit?.metadata).toMatchObject({ removedAccountLinks: 1 });
+	});
+
+	test("re-registering a freed slug drops account links left by the old connection", async () => {
+		await db.insert(tables.account).values({
+			providerId: "sso-domain-claim",
+			accountId: "former@acme.example.com",
+			userId: "test-user-id",
+		});
+
+		expect((await register("acme.example.com")).status).toBe(201);
+
+		expect(await accountProviderIds()).toEqual(["credential:test-user-id"]);
+	});
+
+	test.each(["credential", "google", "github", "email-otp", "passkey"])(
+		"rejects a reserved account provider id as the slug (%s)",
+		async (providerId) => {
+			await db.insert(tables.account).values({
+				providerId: "google",
+				accountId: "google-sub",
+				userId: "test-user-id",
+			});
+
+			expect((await register("acme.example.com", providerId)).status).toBe(400);
+
+			expect(
+				await db.query.ssoProvider.findFirst({
+					where: { organizationId: { eq: ORGANIZATION_ID } },
+				}),
+			).toBeUndefined();
+			expect(await accountProviderIds()).toEqual([
+				"credential:test-user-id",
+				"google:google-sub",
+			]);
+		},
+	);
 });
