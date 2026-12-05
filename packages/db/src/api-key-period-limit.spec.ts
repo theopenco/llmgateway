@@ -112,4 +112,34 @@ describe("api-key-period-limit", () => {
 			).toISOString(),
 		).toBe("2026-06-14T12:00:00.000Z");
 	});
+
+	it("uses UTC hours regardless of the process time zone", () => {
+		const previousTz = process.env.TZ;
+		try {
+			// Half-hour offset: the window still starts on a UTC hour.
+			process.env.TZ = "Asia/Kolkata";
+			expect(
+				getHourlyBudgetWindowStart(
+					1,
+					"hour",
+					new Date("2026-06-15T10:40:00.000Z"),
+				).toISOString(),
+			).toBe("2026-06-15T10:00:00.000Z");
+			// A DST change day in New York still spans 24 hourly buckets.
+			process.env.TZ = "America/New_York";
+			expect(
+				getHourlyBudgetWindowStart(
+					1,
+					"day",
+					new Date("2026-03-08T12:30:00.000Z"),
+				).toISOString(),
+			).toBe("2026-03-07T13:00:00.000Z");
+		} finally {
+			if (previousTz === undefined) {
+				delete process.env.TZ;
+			} else {
+				process.env.TZ = previousTz;
+			}
+		}
+	});
 });

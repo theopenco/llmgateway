@@ -261,3 +261,22 @@ export async function withProjectBudget<T extends ProjectRow>(
 	}
 	return { ...project, ...budget };
 }
+
+/** Budget fields for a project that has no API keys yet, so no spend to read. */
+export function withEmptyProjectBudget<T extends ProjectRow>(
+	project: T,
+	now: Date = new Date(),
+): T & ProjectBudgetResponse {
+	return {
+		...project,
+		usage: "0",
+		currentPeriodUsage: "0",
+		currentPeriodStartedAt: isApiKeyPeriodLimitConfigured(project)
+			? getHourlyBudgetWindowStart(
+					project.periodUsageDurationValue,
+					project.periodUsageDurationUnit,
+					now,
+				)
+			: null,
+	};
+}

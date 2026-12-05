@@ -47,6 +47,7 @@ import {
 	projectBudgetUnchanged,
 	projectBudgetUpdateFields,
 	resolveProjectBudgetUpdate,
+	withEmptyProjectBudget,
 	withProjectBudget,
 } from "@/lib/project-budget.js";
 import {
@@ -418,7 +419,7 @@ v1Master.openapi(createProject, async (c) => {
 
 	return c.json(
 		{
-			project: withLegacyProviderCacheControl(await withProjectBudget(project)),
+			project: withLegacyProviderCacheControl(withEmptyProjectBudget(project)),
 		},
 		201,
 	);

@@ -1,6 +1,7 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
+import { Decimal } from "decimal.js";
 import { useEffect, useState } from "react";
 
 import {
@@ -35,9 +36,11 @@ function UsageRow({
 	used: string;
 	limit: string;
 }) {
-	const ratio = Number(limit) > 0 ? Number(used) / Number(limit) : 1;
+	const usedAmount = new Decimal(used);
+	const limitAmount = new Decimal(limit);
+	const ratio = limitAmount.gt(0) ? usedAmount.div(limitAmount).toNumber() : 1;
 	const percent = Math.min(100, Math.max(0, ratio * 100));
-	const reached = Number(used) >= Number(limit);
+	const reached = usedAmount.gte(limitAmount);
 
 	return (
 		<div className="space-y-1.5">
@@ -69,17 +72,31 @@ export function ProjectBudgetSettings({ projectId }: { projectId: string }) {
 		"get",
 		"/projects/{id}",
 		{ params: { path: { id: projectId } } },
+		// Spend aggregates refresh about once a minute.
+		{ refetchInterval: 60_000 },
 	);
 	const project = data?.project;
 
 	const [value, setValue] = useState<ApiKeyLimitFormValue>(() =>
 		createApiKeyLimitFormValue(),
 	);
+	// Resync the form only when the saved limits change, so a spend refresh
+	// does not overwrite unsaved edits.
+	const savedLimits = project
+		? {
+				usageLimit: project.usageLimit,
+				periodUsageLimit: project.periodUsageLimit,
+				periodUsageDurationValue: project.periodUsageDurationValue,
+				periodUsageDurationUnit: project.periodUsageDurationUnit,
+			}
+		: null;
+	const savedLimitsKey = JSON.stringify(savedLimits);
 	useEffect(() => {
-		if (project) {
-			setValue(createApiKeyLimitFormValue(project));
+		const limits = JSON.parse(savedLimitsKey) as typeof savedLimits;
+		if (limits) {
+			setValue(createApiKeyLimitFormValue(limits));
 		}
-	}, [project]);
+	}, [savedLimitsKey]);
 
 	// Returning the refetch keeps the mutation pending until the saved values
 	// are back, so the fields stay locked and no draft is overwritten.
