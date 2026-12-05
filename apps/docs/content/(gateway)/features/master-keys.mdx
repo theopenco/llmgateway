@@ -1,12 +1,12 @@
 ---
 title: Master Keys
-description: Provision projects, gateway API keys, and custom providers/models — and pull per-member usage and cost data — programmatically with org-scoped bearer tokens (Enterprise only)
+description: Provision projects, gateway API keys, member and team budgets, and custom providers/models — and pull per-member usage and cost data — programmatically with org-scoped bearer tokens (Enterprise only)
 icon: KeyRound
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-Master keys are org-scoped bearer tokens that let you create projects, gateway API keys, IAM rules (both per key and per organization member), and your organization's custom providers and custom models programmatically — without going through the dashboard. They are intended for server-to-server provisioning (e.g. multi-tenant onboarding from your own backend).
+Master keys are org-scoped bearer tokens that let you create projects, gateway API keys, IAM rules (both per key and per organization member), [member and team budgets](#member-and-team-budgets), and your organization's custom providers and custom models programmatically — without going through the dashboard. They are intended for server-to-server provisioning (e.g. multi-tenant onboarding from your own backend).
 
 They also expose [usage and cost reporting](#usage-and-cost-reporting), so you can pull per-member and per-model spend into your own dashboards, data warehouse, or chargeback process.
 
@@ -707,6 +707,163 @@ Response (200):
 ```json
 { "message": "Member IAM rule deleted successfully" }
 ```
+
+## Member and team budgets
+
+Manage the same spend and key limits as the dashboard's [member budgets and team policy](/learn/team). For developers, the organization's default developer budget fills any field the member leaves unset; an explicit member value replaces the default. The member's team budget and each API key's own limits apply as additional ceilings. Each change evicts the gateway's cached budget and applies once the gateway next reads it. Changes are recorded in the [audit log](/learn/audit-logs) as `team_member.budget_update` or `organization_team.budget_update`, attributed to the master key's creator.
+
+Both resources use the same budget fields:
+
+| Field                      | Type                                           | Description                                                    |
+| -------------------------- | ---------------------------------------------- | -------------------------------------------------------------- |
+| `maxApiKeys`               | integer ≥ 0 \| null                            | Maximum active API keys per developer                          |
+| `usageLimit`               | string \| null                                 | Lifetime spend limit in USD, e.g. `"250.00"`                   |
+| `periodUsageLimit`         | string \| null                                 | Recurring spend limit in USD                                   |
+| `periodUsageDurationValue` | integer \| null                                | Window length: up to 8760 hours, 365 days, 52 weeks, 12 months |
+| `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` \| null | Window unit                                                    |
+
+`PATCH` bodies are partial: omitted fields are kept, `null` clears a limit, and at least one field is required. The recurring limit needs all three `period*` fields; `periodUsageLimit: null` with the duration fields omitted or `null` clears the whole recurring limit. Invalid values return `400` without changing anything.
+
+### Get a member budget
+
+`GET /v1/master/members/{member}/budget`
+
+`{member}` is a membership id or email address, as for [member IAM rules](#member-iam-rules).
+
+```bash
+curl https://internal.llmgateway.io/v1/master/members/jane@example.com/budget \
+  -H "Authorization: Bearer $MASTER_KEY"
+```
+
+Response (200):
+
+```json
+{
+	"member": {
+		"id": "uo_...",
+		"userId": "user_...",
+		"email": "jane@example.com",
+		"role": "developer",
+		"team": { "id": "team_...", "name": "Inference" }
+	},
+	"budget": {
+		"maxApiKeys": null,
+		"usageLimit": "250.00",
+		"periodUsageLimit": "50.00",
+		"periodUsageDurationValue": 1,
+		"periodUsageDurationUnit": "month"
+	},
+	"effectiveBudget": {
+		"maxApiKeys": 3,
+		"usageLimit": "250.00",
+		"periodUsageLimit": "50.00",
+		"periodUsageDurationValue": 1,
+		"periodUsageDurationUnit": "month"
+	},
+	"teamBudget": {
+		"maxApiKeys": null,
+		"usageLimit": "1000.00",
+		"periodUsageLimit": null,
+		"periodUsageDurationValue": null,
+		"periodUsageDurationUnit": null
+	},
+	"spend": {
+		"lifetime": 112.4,
+		"currentPeriods": [
+			{ "durationValue": 1, "durationUnit": "month", "usage": 18.75 }
+		],
+		"activeApiKeys": 2
+	}
+}
+```
+
+- `budget` is the member's own configuration; `effectiveBudget` adds the organization's default developer budget for any field the member leaves unset.
+- `teamBudget` is the member's team ceiling, or `null` without a team.
+- `spend.lifetime` is the member's lifetime spend across all their keys; `spend.currentPeriods` is spend in each configured recurring window (member and team).
+
+### Update a member budget
+
+`PATCH /v1/master/members/{member}/budget`
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/members/jane@example.com/budget \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "usageLimit": "250.00",
+    "periodUsageLimit": "50.00",
+    "periodUsageDurationValue": 1,
+    "periodUsageDurationUnit": "month"
+  }'
+```
+
+Remove the recurring limit and keep the rest:
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/members/uo_.../budget \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "periodUsageLimit": null }'
+```
+
+Response (200): same shape as [Get a member budget](#get-a-member-budget). Master keys created by an admin cannot change an owner's budget (`403`), matching the dashboard.
+
+### List teams
+
+`GET /v1/master/teams`
+
+```bash
+curl https://internal.llmgateway.io/v1/master/teams \
+  -H "Authorization: Bearer $MASTER_KEY"
+```
+
+Response (200):
+
+```json
+{
+	"teams": [
+		{
+			"id": "team_...",
+			"name": "Inference",
+			"isDefault": false,
+			"memberCount": 4,
+			"createdAt": "...",
+			"updatedAt": "...",
+			"budget": {
+				"maxApiKeys": 2,
+				"usageLimit": "1000.00",
+				"periodUsageLimit": null,
+				"periodUsageDurationValue": null,
+				"periodUsageDurationUnit": null
+			}
+		}
+	]
+}
+```
+
+A team budget is a per-developer ceiling: it applies to each developer in the team individually.
+
+### Get a team budget
+
+`GET /v1/master/teams/{id}/budget`
+
+Response (200): `{ "team": { ... } }` with the same fields as a [list](#list-teams) entry.
+
+### Update a team budget
+
+`PATCH /v1/master/teams/{id}/budget`
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/teams/team_.../budget \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "maxApiKeys": 2,
+    "usageLimit": null
+  }'
+```
+
+Response (200): `{ "team": { ... } }` with the updated budget. Changing team budgets requires Enterprise access control, as in the dashboard; reading them does not. A team id from another organization returns `404`.
 
 ## Custom providers
 
