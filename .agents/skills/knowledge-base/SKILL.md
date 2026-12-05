@@ -1,6 +1,6 @@
 ---
 name: knowledge-base
-description: Write a new LLM Gateway docs Knowledge base page under apps/docs/content/(product)/learn with light and dark dashboard screenshots. Use when the user asks for a knowledge base page, KB page, learn page, or documentation for a dashboard or playground page with screenshots.
+description: Write a new docs Knowledge base page (LLM Gateway, DevPass, Lounge or Airside) under apps/docs/content/(product)/learn with light and dark dashboard screenshots. Use when the user asks for a knowledge base page, KB page, learn page, or documentation for a dashboard or playground page with screenshots.
 ---
 
 # Knowledge Base Page
@@ -12,7 +12,7 @@ Each Knowledge base page documents exactly one page of the product UI:
 - Product: docs are split into route-group folders per product — `(gateway)`, `(devpass)`, `(lounge)`, `(airside)` — under `apps/docs/content/`. The group name is not part of the URL, so every page still lives at `/learn/<slug>`.
 - Page: `apps/docs/content/(<product>)/learn/<slug>.mdx`
 - Screenshots: `apps/docs/public/learn/<slug>-light.png` + `apps/docs/public/learn/<slug>-dark.png` (plus `<slug>-<detail>-{light,dark}.png` pairs for dialogs/sub-views)
-- Registration: the `pages` array in `apps/docs/content/(<product>)/learn/meta.json`, plus the bullet list in `apps/docs/content/(gateway)/learn/index.mdx` for LLM Gateway pages
+- Registration: the `pages` array in `apps/docs/content/(<product>)/learn/meta.json`, plus the bullet list in `apps/docs/content/(gateway)/learn/index.mdx` for LLM Gateway pages (Airside has no `learn/meta.json`: see Step 4)
 
 ## Prerequisites
 
@@ -31,8 +31,10 @@ Each Knowledge base page documents exactly one page of the product UI:
 
 Never write from guesswork. Read the actual UI implementation first:
 
-- Find the route under `apps/ui/src/app/dashboard` or `apps/playground/src/app`
-  and read the page plus its main components.
+- Find the route under `apps/ui/src/app/dashboard` (LLM Gateway),
+  `apps/code/src/app` (DevPass), `apps/playground/src/app` (Lounge) or
+  `apps/airside/src/app` (Airside), and read the page plus its main components.
+  Screenshot the matching app (ports in `AGENTS.md`).
 - Note every column, field, action, dialog, empty state, limit, and plan gate the page exposes. Tables and callouts in the doc must match the real UI exactly — never invent fields, limits, or prices.
 - Check whether the seeded data actually populates the page. If a table renders empty, seed or create data through the UI/API first so the screenshot shows a realistic state.
 
@@ -124,8 +126,12 @@ House style:
 
 The page is invisible in the sidebar without its `meta.json` entry:
 
-1. `apps/docs/content/(<product>)/learn/meta.json`: add `"<slug>"` to the
-   `pages` array in the ordering that matches the documented UI.
+1. `(gateway)`, `(devpass)`, `(lounge)`: add `"<slug>"` to the `pages` array in
+   `apps/docs/content/(<product>)/learn/meta.json`, in the ordering that matches
+   the documented UI. `(airside)` has no `learn/meta.json`: the `"...learn"`
+   entry in `(airside)/meta.json` picks up every page in `learn/`. Create
+   `learn/meta.json` only if ordering is needed; it then replaces the auto-pick
+   and must list every page.
 2. LLM Gateway pages only — `apps/docs/content/(gateway)/learn/index.mdx`: add a
    bullet in the corresponding existing section:
 
