@@ -46,14 +46,15 @@ Match the established look of the existing shots in `apps/docs/public/learn/`:
 2. Log in at `<UI_URL>/login` as the appropriate seeded user, then navigate to
    the target page.
 3. **Collapse the sidebar to icons**: click the "Toggle Sidebar" button in the header.
-4. **Hide dev chrome** by evaluating this CSS in the page (the chat-support
-   bubble stays visible):
+4. **Hide dev chrome and the Autopilot dock** (it is fixed to the viewport and
+   covers content in full-page captures) by evaluating this CSS in the page
+   (the chat-support bubble stays visible):
 
    ```js
    () => {
      const style = document.createElement("style");
      style.textContent =
-       "button[aria-label='Open Tanstack query devtools'], nextjs-portal, [data-nextjs-dev-tools-button], [data-next-badge-root] { display: none !important; }";
+       "button[aria-label='Open Tanstack query devtools'], nextjs-portal, [data-nextjs-dev-tools-button], [data-next-badge-root], .assistant-dock { display: none !important; }";
      document.head.appendChild(style);
      const tsq = document.querySelector(
        "button[aria-label='Open Tanstack query devtools']",
