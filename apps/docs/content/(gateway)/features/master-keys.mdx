@@ -214,6 +214,7 @@ Response (200):
 			"currentPeriodUsage": "3.50",
 			"currentPeriodStartedAt": "2025-01-15T00:00:00.000Z",
 			"currentPeriodResetAt": "2025-01-16T00:00:00.000Z",
+			"expiresAt": "2030-01-01T00:00:00.000Z",
 			"createdAt": "...",
 			"updatedAt": "..."
 		}
@@ -233,6 +234,7 @@ Limit and usage fields:
 | `currentPeriodUsage`       | Spend accrued in the current window (`"0"` when unconfigured or the window lapsed) |
 | `currentPeriodStartedAt`   | When the current window began (`null` when unconfigured or lapsed)                 |
 | `currentPeriodResetAt`     | When the windowed limit resets (`null` when unconfigured or lapsed)                |
+| `expiresAt`                | When the key expires (`null` when it never expires)                                |
 
 The plain token is never returned by this endpoint — only a masked form for identification.
 
@@ -268,6 +270,7 @@ Response (200):
 		"currentPeriodUsage": "3.50",
 		"currentPeriodStartedAt": "2025-01-15T00:00:00.000Z",
 		"currentPeriodResetAt": "2025-01-16T00:00:00.000Z",
+		"expiresAt": "2030-01-01T00:00:00.000Z",
 		"createdAt": "...",
 		"updatedAt": "..."
 	}
@@ -284,7 +287,8 @@ curl -X POST https://internal.llmgateway.io/v1/master/keys \
   -H "Content-Type: application/json" \
   -d '{
     "projectId": "proj_...",
-    "description": "Customer ACME — production key"
+    "description": "Customer ACME — production key",
+    "expiresAt": "2030-01-01T00:00:00Z"
   }'
 ```
 
@@ -298,6 +302,7 @@ Body parameters:
 | `periodUsageLimit`         | string (optional)                                 | Recurring period usage limit                 |
 | `periodUsageDurationValue` | number (optional)                                 | Required if `periodUsageLimit` is set        |
 | `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` (optional) | Required if `periodUsageLimit` is set        |
+| `expiresAt`                | ISO 8601 datetime \| null (optional)              | When the key expires; omit for no expiry     |
 
 <Callout type="warning">
 	The created gateway API key's plain token is returned in the response **only
@@ -315,6 +320,7 @@ Response (201):
 		"status": "active",
 		"projectId": "proj_...",
 		"createdBy": "usr_...",
+		"expiresAt": "2030-01-01T00:00:00.000Z",
 		"createdAt": "...",
 		"updatedAt": "..."
 	}
@@ -323,7 +329,7 @@ Response (201):
 
 API-key create and update requests also accept `providerCompliancePolicy`: a [compliance policy](/features/compliance#api-key-policies) object, or `null` to remove key-specific settings. Key responses include the saved policy. Enabled organization policies remain mandatory; key policies can only add restrictions.
 
-When the organization sets a [maximum key lifetime](/features/api-keys#maximum-key-lifetime), keys created here expire after that many days, and `PATCH` with `"status": "active"` rejects a key that expires later than the limit allows, or never, with a `400`.
+`expiresAt` must be in the future. The gateway rejects an expired key at once, and a background job marks it inactive. When the organization sets a [maximum key lifetime](/features/api-keys#maximum-key-lifetime) of _N_ days, an omitted or `null` `expiresAt` defaults to _N_ days from now, and a later one is rejected with a `400`.
 
 ### Update a gateway API key
 
@@ -351,15 +357,49 @@ Body parameters (all optional, at least one required):
 | `periodUsageLimit`         | string \| null                         | Recurring period limit (null to clear) |
 | `periodUsageDurationValue` | number \| null                         | Required if `periodUsageLimit` is set  |
 | `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` | Required if `periodUsageLimit` is set  |
+| `expiresAt`                | ISO 8601 datetime \| null              | New expiry (null removes it)           |
 
 Response (200): the updated API key, including its configured limits, consumed `usage` / `currentPeriodUsage`, and the `currentPeriodResetAt` window-reset time (same fields as the [list endpoint](#list-gateway-api-keys)). The plain token is **not** included — it is only returned at creation.
 
-<Callout type="info">
-	Two dashboard-only key features have no master API equivalent yet: [expiration
-	(TTL)](/features/api-keys#expiration-ttl) and [rolling a key's
-	secret](/features/api-keys#rotating-rolling-api-keys). To replace a key
-	programmatically, create a new one and delete the old one once your clients
-	have switched over.
+Reactivating a key (`"status": "active"` on an inactive key) whose expiry has passed requires, in the same request, a future `expiresAt` or `null` to remove the expiry. Under a [maximum key lifetime](/features/api-keys#maximum-key-lifetime) of _N_ days, `expiresAt` cannot be `null` or more than _N_ days away, and reactivation requires an expiry within that window. An expiry-only change is audit-logged as `api_key.update_status`; when the same request changes limits or the description, the expiry change is recorded in that event (`api_key.update_limit` or `api_key.update_description`). Use a date within your organization's maximum lifetime in the examples below.
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/keys/ak_... \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "status": "active", "expiresAt": "2030-01-01T00:00:00Z" }'
+```
+
+### Roll a gateway API key
+
+`POST /v1/master/keys/{id}/roll`
+
+Replaces the key's secret in place, like [rolling in the dashboard](/features/api-keys#rotating-rolling-api-keys). The old secret stops working immediately; name, limits, usage, IAM rules, compliance policy and expiry are kept. Recorded in the audit log as `api_key.roll`. The managed Lounge key cannot be rolled.
+
+```bash
+curl -X POST https://internal.llmgateway.io/v1/master/keys/ak_.../roll \
+  -H "Authorization: Bearer $MASTER_KEY"
+```
+
+Response (200): the key with the same fields as the [get endpoint](#get-a-gateway-api-key), plus the new plain `token`.
+
+```json
+{
+	"apiKey": {
+		"id": "ak_...",
+		"token": "llmgtwy_...",
+		"description": "Customer ACME — production key",
+		"status": "active",
+		"maskedToken": "llmgtwy_XyZw•••••",
+		"expiresAt": "2030-01-01T00:00:00.000Z",
+		"...": "..."
+	}
+}
+```
+
+<Callout type="warning">
+	The new token is returned **only once**. Update every client that used the old
+	secret.
 </Callout>
 
 ### Delete a gateway API key

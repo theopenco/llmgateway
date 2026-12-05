@@ -3,10 +3,12 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	assertApiKeyExpiryChangeAllowed,
 	assertApiKeyReactivationAllowed,
 	loadApiKeyLifetimePolicy,
 } from "@/lib/api-key-lifetime.js";
 import { readApiKeyMask } from "@/lib/api-key-mask.js";
+import { rollApiKey } from "@/lib/api-key-roll.js";
 import {
 	MAX_ORG_ACTIVITY_RANGE_DAYS,
 	rangeDaysInclusive,
@@ -262,6 +264,7 @@ interface SerializableApiKey {
 	periodUsageDurationUnit: "hour" | "day" | "week" | "month" | null;
 	currentPeriodUsage: string;
 	currentPeriodStartedAt: Date | null;
+	expiresAt: Date | null;
 	creator?: { email: string } | null;
 	project: { name: string } | null;
 }
@@ -299,6 +302,7 @@ function serializeApiKeyForMaster(apiKey: SerializableApiKey) {
 		currentPeriodUsage: currentPeriod.usage,
 		currentPeriodStartedAt: currentPeriod.startedAt,
 		currentPeriodResetAt: currentPeriod.resetAt,
+		expiresAt: apiKey.expiresAt,
 	};
 }
 
@@ -436,6 +440,10 @@ const createApiKeyBody = z.object({
 		.optional(),
 	periodUsageDurationValue: z.number().int().positive().nullable().optional(),
 	periodUsageDurationUnit: apiKeyPeriodUnit.nullable().optional(),
+	expiresAt: z.string().datetime().nullable().optional().openapi({
+		description:
+			"ISO 8601 time the key expires. Omit or null for no expiry; under an organization maximum key lifetime it defaults to that maximum and a later time is rejected.",
+	}),
 });
 
 const apiKeyResponseSchema = z.object({
@@ -448,6 +456,7 @@ const apiKeyResponseSchema = z.object({
 	status: z.enum(["active", "inactive", "deleted"]).nullable(),
 	projectId: z.string(),
 	createdBy: z.string(),
+	expiresAt: z.date().nullable(),
 });
 
 const createApiKey = createRoute({
@@ -518,6 +527,7 @@ v1Master.openapi(createApiKey, async (c) => {
 				status: apiKey.status,
 				projectId: apiKey.projectId,
 				createdBy: apiKey.createdBy,
+				expiresAt: apiKey.expiresAt,
 			},
 		},
 		201,
@@ -777,6 +787,8 @@ const apiKeyDetailSchema = z.object({
 	currentPeriodUsage: z.string(),
 	currentPeriodStartedAt: z.date().nullable(),
 	currentPeriodResetAt: z.date().nullable(),
+	// When the key expires; null = never.
+	expiresAt: z.date().nullable(),
 });
 
 const updateApiKeyBody = z
@@ -790,6 +802,10 @@ const updateApiKeyBody = z
 			.optional(),
 		periodUsageDurationValue: z.number().int().positive().nullable().optional(),
 		periodUsageDurationUnit: apiKeyPeriodUnit.nullable().optional(),
+		expiresAt: z.string().datetime().nullable().optional().openapi({
+			description:
+				"ISO 8601 time the key expires; null removes the expiry. Under an organization maximum key lifetime it cannot be removed or set beyond that maximum. Reactivating a key whose expiry passed requires a future value, or null when no maximum lifetime is set.",
+		}),
 	})
 	.refine((v) => Object.keys(v).length > 0, {
 		message: "At least one field must be provided",
@@ -883,13 +899,31 @@ v1Master.openapi(updateApiKey, async (c) => {
 	if (updates.description !== undefined) {
 		setPayload.description = updates.description;
 	}
-	if (updates.status !== undefined) {
-		if (updates.status === "active" && existing.status !== "active") {
+	// An explicit value (or null) overrides; otherwise keep the existing expiry.
+	const expiresAtProvided = updates.expiresAt !== undefined;
+	const nextExpiresAt = expiresAtProvided
+		? updates.expiresAt
+			? new Date(updates.expiresAt)
+			: null
+		: existing.expiresAt;
+	const reactivating =
+		updates.status === "active" && existing.status !== "active";
+	if (expiresAtProvided || updates.status === "active") {
+		const lifetimePolicy = await loadApiKeyLifetimePolicy(
+			masterKey.organizationId,
+		);
+		if (expiresAtProvided) {
+			assertApiKeyExpiryChangeAllowed(lifetimePolicy, nextExpiresAt);
+			setPayload.expiresAt = nextExpiresAt;
+		}
+		if (updates.status === "active") {
 			assertApiKeyReactivationAllowed(
-				await loadApiKeyLifetimePolicy(masterKey.organizationId),
-				existing.expiresAt,
+				reactivating ? lifetimePolicy : null,
+				nextExpiresAt,
 			);
 		}
+	}
+	if (updates.status !== undefined) {
 		setPayload.status = updates.status;
 	}
 	if (nextLimitConfig) {
@@ -912,7 +946,7 @@ v1Master.openapi(updateApiKey, async (c) => {
 			and(
 				eq(tables.apiKey.id, id),
 				updates.status === "active"
-					? apiKeyActivationGuard(existing, true)
+					? apiKeyActivationGuard(existing, !expiresAtProvided)
 					: undefined,
 			),
 		)
@@ -930,6 +964,10 @@ v1Master.openapi(updateApiKey, async (c) => {
 		? buildApiKeyLimitAuditChanges(existing, nextLimitConfig)
 		: {};
 	const limitChanged = Object.keys(limitChanges).length > 0;
+	const expiryChanged =
+		expiresAtProvided &&
+		(existing.expiresAt?.getTime() ?? null) !==
+			(nextExpiresAt?.getTime() ?? null);
 
 	const compliancePolicyChanged =
 		updates.providerCompliancePolicy !== undefined &&
@@ -939,11 +977,18 @@ v1Master.openapi(updateApiKey, async (c) => {
 		limitChanged ||
 		descriptionChanged ||
 		statusChanged ||
+		expiryChanged ||
 		compliancePolicyChanged
 	) {
 		const changes: Record<string, { old: unknown; new: unknown }> = {
 			...limitChanges,
 		};
+		if (expiryChanged) {
+			changes.expiresAt = {
+				old: existing.expiresAt?.toISOString() ?? null,
+				new: nextExpiresAt?.toISOString() ?? null,
+			};
+		}
 		if (compliancePolicyChanged) {
 			changes.providerCompliancePolicy = {
 				old: existing.providerCompliancePolicy,
@@ -1139,6 +1184,59 @@ v1Master.openapi(deleteApiKey, async (c) => {
 	});
 
 	return c.json({ message: "API key deleted successfully" });
+});
+
+const rollApiKeyRoute = createRoute({
+	method: "post",
+	path: "/keys/{id}/roll",
+	request: {
+		params: z.object({ id: z.string() }),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						apiKey: apiKeyDetailSchema
+							.extend({ token: z.string() })
+							.openapi({}),
+					}),
+				},
+			},
+			description:
+				"API key secret regenerated via master key. Name, limits, usage, IAM rules and expiry are kept; the old secret stops working immediately. The new plain token is returned only once.",
+		},
+	},
+});
+
+v1Master.openapi(rollApiKeyRoute, async (c) => {
+	const masterKey = c.get("masterKey");
+	if (!masterKey) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { id } = c.req.param();
+
+	const existing = await loadApiKeyForOrg(id, masterKey.organizationId);
+
+	assertApiKeyIsUserManaged(existing);
+
+	const { apiKey, token } = await rollApiKey(
+		existing,
+		existing.project.organizationId,
+		masterKey.createdBy,
+	);
+
+	return c.json({
+		apiKey: {
+			...serializeApiKeyForMaster({
+				...apiKey,
+				creator: existing.creator,
+				project: existing.project,
+			}),
+			token,
+		},
+	});
 });
 
 const updateIamRuleBody = z

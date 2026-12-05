@@ -72,6 +72,9 @@ expiration**:
   disabled without setting a new expiration, unless a maximum key lifetime
   requires a compliant one
 
+To set or change an expiration from your own backend, pass `expiresAt` to the
+[master key API](/features/master-keys#create-a-gateway-api-key).
+
 This makes TTL keys ideal for temporary access — short-lived demos, CI runs, or
 contractor keys that should not linger.
 
@@ -258,6 +261,10 @@ its spend tracking.
 1. Open the key's actions menu and choose **Roll Key**
 2. Confirm in the dialog
 3. Copy the new secret and update every client using the old one
+
+To roll from your own backend, use [`POST
+/v1/master/keys/{id}/roll`](/features/master-keys#roll-a-gateway-api-key) with a
+master key.
 
 <Callout type="warning">
 	The previous secret stops working immediately, and the new one is shown only
