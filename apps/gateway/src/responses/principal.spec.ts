@@ -45,6 +45,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertMemberProjectAccess: vi.fn(),
 	assertMemberWithinBudget: state.budget,
 	assertApiKeyWithinUsageLimits: state.limits,
+	assertProjectWithinBudget: vi.fn(),
 }));
 vi.mock("@/lib/compliance.js", () => ({
 	isZeroDataRetentionEnabled: vi.fn(() => state.zdr),
