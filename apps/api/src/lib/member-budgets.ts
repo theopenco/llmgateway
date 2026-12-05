@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -6,9 +7,10 @@ import {
 	addApiKeyPeriodDuration,
 	and,
 	apiKeyPeriodDurationUnits,
-	cdb,
 	db,
+	drizzleCache,
 	eq,
+	getTableName,
 	gte,
 	inArray,
 	isValidApiKeyPeriodDuration,
@@ -139,8 +141,8 @@ export function normalizeBudgetInput(body: BudgetConfig): BudgetConfig {
 
 /**
  * Apply a partial update (omitted = keep, null = clear) to a stored budget.
- * Clearing `periodUsageLimit` without touching the duration clears the whole
- * rolling-period cap, since its parts only travel together.
+ * Clearing `periodUsageLimit` while leaving the duration fields omitted or null
+ * clears the whole rolling-period cap, since its parts only travel together.
  */
 export function mergeBudgetPatch(
 	current: BudgetConfig,
@@ -166,8 +168,8 @@ export function mergeBudgetPatch(
 	};
 	if (
 		patch.periodUsageLimit === null &&
-		patch.periodUsageDurationValue === undefined &&
-		patch.periodUsageDurationUnit === undefined
+		(patch.periodUsageDurationValue ?? null) === null &&
+		(patch.periodUsageDurationUnit ?? null) === null
 	) {
 		merged.periodUsageDurationValue = null;
 		merged.periodUsageDurationUnit = null;
@@ -265,16 +267,16 @@ export async function computeMemberSpend(
 
 	const keysByUser = new Map<
 		string,
-		{ keyIds: string[]; lifetime: number; activeApiKeys: number }
+		{ keyIds: string[]; lifetime: Decimal; activeApiKeys: number }
 	>();
 	for (const key of orgKeys) {
 		const entry = keysByUser.get(key.createdBy) ?? {
 			keyIds: [],
-			lifetime: 0,
+			lifetime: new Decimal(0),
 			activeApiKeys: 0,
 		};
 		entry.keyIds.push(key.id);
-		entry.lifetime += Number(key.usage ?? 0);
+		entry.lifetime = entry.lifetime.plus(new Decimal(key.usage ?? 0));
 		if (
 			key.status === "active" &&
 			key.keyType === "user" &&
@@ -327,7 +329,7 @@ export async function computeMemberSpend(
 
 	const flooredHour = new Date();
 	flooredHour.setMinutes(0, 0, 0);
-	const usageByPeriod = new Map<string, Map<string, number>>();
+	const usageByPeriod = new Map<string, Map<string, string>>();
 	await Promise.all(
 		[...keyIdsByPeriod].map(async ([periodKey, { period, keyIds }]) => {
 			const windowStart = addApiKeyPeriodDuration(
@@ -354,7 +356,7 @@ export async function computeMemberSpend(
 				.groupBy(tables.apiKeyHourlyStats.apiKeyId);
 			usageByPeriod.set(
 				periodKey,
-				new Map(rows.map((row) => [row.apiKeyId, Number(row.total)])),
+				new Map(rows.map((row) => [row.apiKeyId, row.total])),
 			);
 		}),
 	);
@@ -365,13 +367,13 @@ export async function computeMemberSpend(
 		for (const [periodKey, period] of periodsByUser.get(member.userId) ?? []) {
 			const totals = usageByPeriod.get(periodKey);
 			const usage = (keys?.keyIds ?? []).reduce(
-				(sum, keyId) => sum + (totals?.get(keyId) ?? 0),
-				0,
+				(sum, keyId) => sum.plus(new Decimal(totals?.get(keyId) ?? 0)),
+				new Decimal(0),
 			);
-			currentPeriods.push({ ...period, usage });
+			currentPeriods.push({ ...period, usage: usage.toNumber() });
 		}
 		spendByUser.set(member.userId, {
-			lifetime: keys?.lifetime ?? 0,
+			lifetime: keys?.lifetime.toNumber() ?? 0,
 			currentPeriods,
 			activeApiKeys: keys?.activeApiKeys ?? 0,
 		});
@@ -381,55 +383,64 @@ export async function computeMemberSpend(
 }
 
 /**
- * Persist a member's budget and record `team_member.budget_update`. Writes go
- * through `cdb`, which invalidates the gateway's cached member budget
- * (`findUserOrganizationBudget`).
+ * Lock the member's row, resolve the next budget from its current value, write
+ * it and record `team_member.budget_update`. The row lock keeps concurrent
+ * partial updates from overwriting each other's fields. Evicts the gateway's
+ * cached member budget (`findUserOrganizationBudget`) after commit.
  */
 export async function saveMemberBudget(params: {
 	organizationId: string;
 	actorUserId: string;
-	member: MemberBudgetFields & {
-		id: string;
-		userId: string;
-		user?: { email: string } | null;
-	};
-	budget: BudgetConfig;
+	memberId: string;
+	targetUserEmail?: string;
+	resolve: (current: BudgetConfig) => BudgetConfig;
 }) {
-	const { organizationId, actorUserId, member, budget } = params;
-	const [updatedMember] = await cdb
-		.update(tables.userOrganization)
-		.set(budget)
-		.where(
-			and(
-				eq(tables.userOrganization.id, member.id),
-				eq(tables.userOrganization.organizationId, organizationId),
-			),
-		)
-		.returning();
+	const { organizationId, actorUserId, memberId, resolve } = params;
+	const { previous, updated } = await db.transaction(async (tx) => {
+		const [current] = await tx
+			.select()
+			.from(tables.userOrganization)
+			.where(
+				and(
+					eq(tables.userOrganization.id, memberId),
+					eq(tables.userOrganization.organizationId, organizationId),
+				),
+			)
+			.for("update");
+		if (!current) {
+			throw new HTTPException(404, { message: "Member not found" });
+		}
+		const [row] = await tx
+			.update(tables.userOrganization)
+			.set(resolve(budgetFromRow(current)))
+			.where(eq(tables.userOrganization.id, memberId))
+			.returning();
+		return { previous: current, updated: row };
+	});
 
-	if (!updatedMember) {
-		throw new HTTPException(404, { message: "Member not found" });
-	}
+	await drizzleCache.onMutate({
+		tables: [getTableName(tables.userOrganization)],
+	});
 
 	await logAuditEvent({
 		organizationId,
 		userId: actorUserId,
 		action: "team_member.budget_update",
 		resourceType: "team_member",
-		resourceId: member.id,
+		resourceId: memberId,
 		metadata: {
-			targetUserId: member.userId,
-			targetUserEmail: member.user?.email,
+			targetUserId: updated.userId,
+			targetUserEmail: params.targetUserEmail,
 			changes: {
 				budget: {
-					old: budgetFromRow(member),
-					new: budgetFromRow(updatedMember),
+					old: budgetFromRow(previous),
+					new: budgetFromRow(updated),
 				},
 			},
 		},
 	});
 
-	return updatedMember;
+	return updated;
 }
 
 /** Organization teams (and their budgets) are an Enterprise access-control feature. */
@@ -450,31 +461,42 @@ export function requireOrganizationTeamsFeature(
 }
 
 /**
- * Persist a team's budget and record `organization_team.budget_update`. Writes
- * go through `cdb`, which invalidates the gateway's cached team budget.
+ * Lock the team's row, resolve the next budget from its current value, write it
+ * and record `organization_team.budget_update`. Evicts the gateway's cached
+ * team budget after commit.
  */
 export async function saveTeamBudget(params: {
 	organizationId: string;
 	actorUserId: string;
 	teamId: string;
-	current: BudgetConfig;
-	budget: BudgetConfig;
+	resolve: (current: BudgetConfig) => BudgetConfig;
 }) {
-	const { organizationId, actorUserId, teamId, current, budget } = params;
-	const [updatedTeam] = await cdb
-		.update(tables.organizationTeam)
-		.set(budget)
-		.where(
-			and(
-				eq(tables.organizationTeam.id, teamId),
-				eq(tables.organizationTeam.organizationId, organizationId),
-			),
-		)
-		.returning();
+	const { organizationId, actorUserId, teamId, resolve } = params;
+	const { previous, updated } = await db.transaction(async (tx) => {
+		const [current] = await tx
+			.select()
+			.from(tables.organizationTeam)
+			.where(
+				and(
+					eq(tables.organizationTeam.id, teamId),
+					eq(tables.organizationTeam.organizationId, organizationId),
+				),
+			)
+			.for("update");
+		if (!current) {
+			throw new HTTPException(404, { message: "Team not found" });
+		}
+		const [row] = await tx
+			.update(tables.organizationTeam)
+			.set(resolve(budgetFromRow(current)))
+			.where(eq(tables.organizationTeam.id, teamId))
+			.returning();
+		return { previous: current, updated: row };
+	});
 
-	if (!updatedTeam) {
-		throw new HTTPException(404, { message: "Team not found" });
-	}
+	await drizzleCache.onMutate({
+		tables: [getTableName(tables.organizationTeam)],
+	});
 
 	await logAuditEvent({
 		organizationId,
@@ -482,8 +504,12 @@ export async function saveTeamBudget(params: {
 		action: "organization_team.budget_update",
 		resourceType: "organization_team",
 		resourceId: teamId,
-		metadata: { changes: { budget: { old: current, new: budget } } },
+		metadata: {
+			changes: {
+				budget: { old: budgetFromRow(previous), new: budgetFromRow(updated) },
+			},
+		},
 	});
 
-	return updatedTeam;
+	return updated;
 }

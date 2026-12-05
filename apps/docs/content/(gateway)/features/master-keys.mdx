@@ -708,7 +708,7 @@ Response (200):
 
 ## Member and team budgets
 
-Manage the same spend and key limits as the dashboard's [member budgets and team policy](/learn/team). The gateway enforces a member's own budget, the organization's default developer budget (developers only), and their team's per-developer ceiling together, along with each API key's own limits. Changes take effect on the next request and are recorded in the [audit log](/learn/audit-logs) as `team_member.budget_update` or `organization_team.budget_update`, attributed to the master key's creator.
+Manage the same spend and key limits as the dashboard's [member budgets and team policy](/learn/team). For developers, the organization's default developer budget fills any field the member leaves unset; an explicit member value replaces the default. The member's team budget and each API key's own limits apply as additional ceilings. Changes take effect on the next request and are recorded in the [audit log](/learn/audit-logs) as `team_member.budget_update` or `organization_team.budget_update`, attributed to the master key's creator.
 
 Both resources use the same budget fields:
 
@@ -720,7 +720,7 @@ Both resources use the same budget fields:
 | `periodUsageDurationValue` | integer \| null                                | Window length: up to 8760 hours, 365 days, 52 weeks, 12 months |
 | `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` \| null | Window unit                                                    |
 
-`PATCH` bodies are partial: omitted fields are kept, `null` clears a limit, and at least one field is required. The recurring limit needs all three `period*` fields; setting only `periodUsageLimit: null` clears the whole recurring limit. Invalid values return `400` without changing anything.
+`PATCH` bodies are partial: omitted fields are kept, `null` clears a limit, and at least one field is required. The recurring limit needs all three `period*` fields; `periodUsageLimit: null` with the duration fields omitted or `null` clears the whole recurring limit. Invalid values return `400` without changing anything.
 
 ### Get a member budget
 

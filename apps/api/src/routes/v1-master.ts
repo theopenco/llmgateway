@@ -1771,10 +1771,10 @@ v1Master.openapi(updateMemberBudget, async (c) => {
 	const updated = await saveMemberBudget({
 		organizationId: masterKey.organizationId,
 		actorUserId: masterKey.createdBy,
-		member: membership,
-		budget: normalizeBudgetInput(
-			mergeBudgetPatch(budgetFromRow(membership), patch),
-		),
+		memberId: membership.id,
+		targetUserEmail: membership.user?.email,
+		resolve: (current) =>
+			normalizeBudgetInput(mergeBudgetPatch(current, patch)),
 	});
 
 	return c.json(await serializeMemberBudget({ ...membership, ...updated }));
@@ -1916,15 +1916,12 @@ v1Master.openapi(updateTeamBudget, async (c) => {
 		masterKey.organizationId,
 	);
 	requireOrganizationTeamsFeature(masterKey.organizationId, organization);
-	const team = await loadTeamForOrg(id, masterKey.organizationId);
-	const current = budgetFromRow(team);
-
 	await saveTeamBudget({
 		organizationId: masterKey.organizationId,
 		actorUserId: masterKey.createdBy,
-		teamId: team.id,
-		current,
-		budget: normalizeBudgetInput(mergeBudgetPatch(current, patch)),
+		teamId: id,
+		resolve: (current) =>
+			normalizeBudgetInput(mergeBudgetPatch(current, patch)),
 	});
 
 	return c.json({

@@ -296,6 +296,42 @@ describe("v1/master member and team budgets", () => {
 			});
 		});
 
+		test("PATCH clears the recurring limit when its duration is sent as null", async () => {
+			await db
+				.update(tables.userOrganization)
+				.set({
+					periodUsageLimit: "10",
+					periodUsageDurationValue: 7,
+					periodUsageDurationUnit: "day",
+				})
+				.where(eq(tables.userOrganization.id, DEV_UO_ID));
+
+			const res = await request(`/members/${DEV_UO_ID}/budget`, "PATCH", {
+				periodUsageLimit: null,
+				periodUsageDurationValue: null,
+			});
+			expect(res.status).toBe(200);
+			expect((await res.json()).budget).toEqual(EMPTY_BUDGET);
+		});
+
+		test("concurrent partial PATCHes keep each other's fields", async () => {
+			const results = await Promise.all([
+				request(`/members/${DEV_UO_ID}/budget`, "PATCH", { usageLimit: "25" }),
+				request(`/members/${DEV_UO_ID}/budget`, "PATCH", { maxApiKeys: 3 }),
+				request(`/teams/${TEAM_ID}/budget`, "PATCH", { usageLimit: "30" }),
+				request(`/teams/${TEAM_ID}/budget`, "PATCH", { maxApiKeys: 2 }),
+			]);
+			expect(results.map((res) => res.status)).toEqual([200, 200, 200, 200]);
+			expect(await memberRow(DEV_UO_ID)).toMatchObject({
+				usageLimit: "25",
+				maxApiKeys: 3,
+			});
+			expect(await teamRow(TEAM_ID)).toMatchObject({
+				usageLimit: "30",
+				maxApiKeys: 2,
+			});
+		});
+
 		test.each([
 			["non-numeric limit", { usageLimit: "abc" }],
 			["negative limit", { usageLimit: "-1" }],

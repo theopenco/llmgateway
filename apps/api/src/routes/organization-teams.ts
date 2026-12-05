@@ -476,13 +476,12 @@ organizationTeams.openapi(updateBudget, async (c) => {
 		organizationId,
 	);
 	requireOrganizationTeamsFeature(organizationId, membership.organization);
-	const current = await loadTeam(organizationId, teamId);
+	const budget = normalizeBudgetInput(c.req.valid("json"));
 	await saveTeamBudget({
 		organizationId,
 		actorUserId: user.id,
 		teamId,
-		current: current.budget,
-		budget: normalizeBudgetInput(c.req.valid("json")),
+		resolve: () => budget,
 	});
 	return c.json({ team: await loadTeam(organizationId, teamId) });
 });

@@ -1145,11 +1145,13 @@ team.openapi(updateMemberBudget, async (c) => {
 		});
 	}
 
+	const nextBudget = normalizeBudgetInput(body);
 	const updatedMember = await saveMemberBudget({
 		organizationId,
 		actorUserId: authUser.id,
-		member: targetMember,
-		budget: normalizeBudgetInput(body),
+		memberId,
+		targetUserEmail: targetMember.user?.email,
+		resolve: () => nextBudget,
 	});
 
 	const memberProjects = isProjectScopedRole(updatedMember.role)
