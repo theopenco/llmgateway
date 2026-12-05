@@ -8,6 +8,11 @@ import {
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
 import {
+	filterEuResidentCandidates,
+	isEuGatewayMode,
+	isEuResidentCandidate,
+} from "@/lib/eu-mode.js";
+import {
 	filterAccessibleModels,
 	getModelsAccess,
 } from "@/models/model-access.js";
@@ -502,8 +507,21 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 				}))
 			: allCatalogueModels;
 
+		// EU mode lists only mappings with an EU-resident deployment (their
+		// non-EU regions are dropped in serializeProviderMapping).
+		const regionFilteredModels = isEuGatewayMode()
+			? trainingFilteredModels.map((model: ModelDefinition) => ({
+					...model,
+					providers: model.providers.filter((provider) =>
+						expandProviderRegions(provider).some((mapping) =>
+							isEuResidentCandidate(mapping),
+						),
+					),
+				}))
+			: trainingFilteredModels;
+
 		// Filter models based on deactivation and deprecation status of their provider mappings
-		let filteredModels = trainingFilteredModels.filter(
+		let filteredModels = regionFilteredModels.filter(
 			(model: ModelDefinition) => {
 				// Every mapping belonged to a listing that is out of service.
 				if (model.providers.length === 0) {
@@ -852,8 +870,10 @@ function serializeProviderMapping(
 			multiplier: provider.serviceTierMultipliers?.[tier.id] ?? tier.multiplier,
 			description: tier.description,
 		}));
-	const expanded = expandProviderRegions(provider);
-	const regions = expanded.slice(1);
+	const allExpanded = expandProviderRegions(provider);
+	const regions = filterEuResidentCandidates(allExpanded.slice(1));
+	// EU mode: only EU-resident deployments (the region-less root never is).
+	const expanded = filterEuResidentCandidates(allExpanded);
 
 	return {
 		providerId: provider.providerId,

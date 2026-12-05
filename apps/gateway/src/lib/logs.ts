@@ -12,6 +12,11 @@ import { logger } from "@llmgateway/logger";
 
 import { getAirsideRoutingSnapshot } from "./airside-routing-snapshot.js";
 import { findProviderKeyRateLimits } from "./cached-queries.js";
+import {
+	getLogGatewayRegion,
+	getLogInferenceLocation,
+	isEuGatewayMode,
+} from "./eu-mode.js";
 import { getLogErrorCategory } from "./log-error-category.js";
 import { recordProviderKeyUsage } from "./provider-key-rate-limit.js";
 import { recordProviderTokenUsage } from "./provider-rate-limit.js";
@@ -439,6 +444,29 @@ async function recordRateLimitUsage(logData: LogInsertData): Promise<void> {
 	}
 }
 
+/**
+ * Inference location of the deployment in `usedModel`
+ * (`provider/model[:region]`), or null without a catalogue provider.
+ * `api-keys` requests ran on the organization's own key.
+ */
+export function inferenceLocationOfUsedModel(
+	usedProvider: string | null | undefined,
+	usedModel: string | null | undefined,
+	usedMode: LogInsertData["usedMode"],
+): string | null {
+	const source = usedMode === "api-keys" ? "byok" : "platform";
+	if (!usedProvider || !usedModel?.startsWith(`${usedProvider}/`)) {
+		return getLogInferenceLocation(usedProvider, undefined, source);
+	}
+	const rest = usedModel.slice(usedProvider.length + 1);
+	const colon = rest.indexOf(":");
+	return getLogInferenceLocation(
+		usedProvider,
+		colon === -1 ? undefined : rest.slice(colon + 1),
+		source,
+	);
+}
+
 export async function insertLog(
 	logData: LogInsertData,
 	options?: { retentionLevel?: "retain" | "none" | null },
@@ -449,9 +477,20 @@ export async function insertLog(
 	// tool payloads never travel through Redis. Any omitted, null, or unresolved
 	// retention level is treated as non-retaining, since the worker no longer
 	// performs a fallback strip and this is the last chance to withhold payloads.
-	if (options?.retentionLevel !== "retain") {
+	// EU mode never stores content, whatever the organization's setting.
+	const euMode = isEuGatewayMode();
+	if (euMode || options?.retentionLevel !== "retain") {
 		logData = stripRetentionSensitiveLogFields(logData);
 	}
+	if (euMode) {
+		logData.dataStorageCost = "0";
+	}
+	logData.gatewayRegion ??= getLogGatewayRegion();
+	logData.inferenceLocation ??= inferenceLocationOfUsedModel(
+		logData.usedProvider,
+		logData.usedModel,
+		logData.usedMode,
+	);
 
 	// Stealth providers: the raw upstream error may reveal the underlying
 	// platform, so it survives only in internalErrorDetails — a column excluded

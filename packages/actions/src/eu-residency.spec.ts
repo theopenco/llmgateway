@@ -1,0 +1,280 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+	assertEuResidentUpstreamUrl,
+	assertGatewayRegionConfig,
+	EuResidencyError,
+	getLogGatewayRegion,
+	isEuGatewayMode,
+	isEuResidentUpstreamUrl,
+} from "./eu-residency.js";
+import { getProviderEndpoint } from "./get-provider-endpoint.js";
+
+import type { ProviderKeyOptions } from "@llmgateway/db";
+
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
+function euMode() {
+	vi.stubEnv("GATEWAY_REGION", "eu");
+}
+
+function bedrock(
+	region: string | undefined,
+	options?: ProviderKeyOptions,
+	baseUrl?: string,
+) {
+	return getProviderEndpoint(
+		"aws-bedrock",
+		baseUrl,
+		"anthropic.claude-haiku-4-5-20251001-v1:0",
+		undefined,
+		false,
+		undefined,
+		undefined,
+		options,
+		undefined,
+		undefined,
+		region,
+		true,
+	);
+}
+
+function mantle(region: string) {
+	return getProviderEndpoint(
+		"aws-mantle",
+		undefined,
+		"gpt-oss-120b",
+		undefined,
+		false,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		region,
+		true,
+		"gpt-oss-120b",
+		undefined,
+		undefined,
+		"openai-chat-completions",
+	);
+}
+
+function alibaba(region: string | undefined, options?: ProviderKeyOptions) {
+	return getProviderEndpoint(
+		"alibaba",
+		undefined,
+		"qwen3.7-max",
+		undefined,
+		false,
+		undefined,
+		undefined,
+		options,
+		undefined,
+		undefined,
+		region,
+		true,
+	);
+}
+
+describe("isEuGatewayMode", () => {
+	it("is on only for GATEWAY_REGION=eu", () => {
+		vi.stubEnv("GATEWAY_REGION", "");
+		expect(isEuGatewayMode()).toBe(false);
+		expect(getLogGatewayRegion()).toBeNull();
+		vi.stubEnv("GATEWAY_REGION", "us");
+		expect(isEuGatewayMode()).toBe(false);
+		euMode();
+		expect(isEuGatewayMode()).toBe(true);
+		expect(getLogGatewayRegion()).toBe("eu");
+	});
+});
+
+describe("isEuResidentUpstreamUrl", () => {
+	it.each([
+		"https://bedrock-runtime.eu-central-1.amazonaws.com/model/eu.anthropic.claude/converse",
+		"https://bedrock-runtime.eu-west-3.amazonaws.com/model/anthropic.claude/converse",
+		"https://bedrock-mantle.eu-north-1.api.aws/v1/chat/completions",
+		"https://ws-abc.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+		"https://europe-west4-aiplatform.googleapis.com/v1/projects/p/locations/europe-west4/publishers/google/models/m:generateContent",
+		"https://aiplatform.eu.rep.googleapis.com/v1/projects/p/locations/eu/publishers/google/models/m:generateContent",
+	])("accepts %s", (url) => {
+		expect(isEuResidentUpstreamUrl(url)).toBe(true);
+	});
+
+	it.each([
+		// Global and US hosts.
+		"https://bedrock-runtime.us-east-1.amazonaws.com/model/eu.anthropic.claude/converse",
+		"https://bedrock-mantle.us-west-2.api.aws/v1/chat/completions",
+		"https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/m:generateContent",
+		"https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions",
+		"https://api.openai.com/v1/chat/completions",
+		// UK / Switzerland are not EU.
+		"https://bedrock-runtime.eu-west-2.amazonaws.com/model/anthropic.claude/converse",
+		"https://europe-west2-aiplatform.googleapis.com/v1/projects/p/locations/europe-west2/x",
+		// EU host, non-EU inference profile or location.
+		"https://bedrock-runtime.eu-central-1.amazonaws.com/model/global.anthropic.claude/converse",
+		"https://bedrock-runtime.eu-central-1.amazonaws.com/model/us.anthropic.claude/converse",
+		"https://europe-west4-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/x",
+		// Alibaba shared trial host.
+		"https://trial.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+		// Azure is not EU in v1.
+		"https://my-resource.openai.azure.com/openai/deployments/x/chat/completions",
+		// Plain HTTP and junk.
+		"http://bedrock-runtime.eu-central-1.amazonaws.com/model/anthropic.claude/converse",
+		"not a url",
+	])("rejects %s", (url) => {
+		expect(isEuResidentUpstreamUrl(url)).toBe(false);
+	});
+});
+
+describe("assertEuResidentUpstreamUrl", () => {
+	it("is a no-op outside EU mode", () => {
+		expect(() =>
+			assertEuResidentUpstreamUrl("https://api.openai.com/v1/chat/completions"),
+		).not.toThrow();
+	});
+
+	it("throws EuResidencyError in EU mode", () => {
+		euMode();
+		expect(() =>
+			assertEuResidentUpstreamUrl("https://api.openai.com/v1/chat/completions"),
+		).toThrow(EuResidencyError);
+	});
+});
+
+describe("getProviderEndpoint in EU mode", () => {
+	it("keeps US behaviour byte-identical outside EU mode", () => {
+		expect(bedrock(undefined)).toBe(
+			"https://bedrock-runtime.us-east-1.amazonaws.com/model/global.anthropic.claude-haiku-4-5-20251001-v1:0/converse",
+		);
+		expect(alibaba("eu-frankfurt")).toBe(
+			"https://trial.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+		);
+	});
+
+	it("resolves the Bedrock eu profile from eu-central-1", () => {
+		euMode();
+		expect(bedrock("eu")).toBe(
+			"https://bedrock-runtime.eu-central-1.amazonaws.com/model/eu.anthropic.claude-haiku-4-5-20251001-v1:0/converse",
+		);
+	});
+
+	it.each([undefined, "global", "us", "eu-west-2"])(
+		"refuses Bedrock region %s",
+		(region) => {
+			euMode();
+			expect(() => bedrock(region)).toThrow(EuResidencyError);
+		},
+	);
+
+	it("refuses a non-EU Bedrock prefix override on an EU region", () => {
+		euMode();
+		expect(() =>
+			bedrock("eu-central-1", { aws_bedrock_region_prefix: "global." }),
+		).toThrow(EuResidencyError);
+		expect(() =>
+			bedrock("eu-central-1", { aws_bedrock_region_prefix: "us." }),
+		).toThrow(EuResidencyError);
+	});
+
+	it("refuses a Bedrock base URL outside the EU", () => {
+		euMode();
+		expect(() =>
+			bedrock("eu", undefined, "https://bedrock.proxy.example.com"),
+		).toThrow(EuResidencyError);
+	});
+
+	it.each(["eu-central-1", "eu-north-1", "eu-west-1"])(
+		"resolves Mantle in %s",
+		(region) => {
+			euMode();
+			expect(mantle(region)).toBe(
+				`https://bedrock-mantle.${region}.api.aws/v1/chat/completions`,
+			);
+		},
+	);
+
+	it.each(["us-east-1", "eu-west-2", "ap-northeast-1"])(
+		"refuses Mantle in %s",
+		(region) => {
+			euMode();
+			expect(() => mantle(region)).toThrow(EuResidencyError);
+		},
+	);
+
+	it("resolves the Alibaba Frankfurt workspace host", () => {
+		euMode();
+		expect(alibaba("eu-frankfurt", { alibaba_workspace_id: "ws-abc" })).toBe(
+			"https://ws-abc.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+		);
+	});
+
+	it("never falls back to the Alibaba trial host", () => {
+		euMode();
+		expect(() => alibaba("eu-frankfurt")).toThrow(EuResidencyError);
+	});
+
+	it.each([undefined, "singapore", "us-virginia"])(
+		"refuses Alibaba region %s",
+		(region) => {
+			euMode();
+			expect(() => alibaba(region)).toThrow(EuResidencyError);
+		},
+	);
+});
+
+describe("assertGatewayRegionConfig", () => {
+	it("accepts unset, us and eu", () => {
+		expect(() => assertGatewayRegionConfig({})).not.toThrow();
+		expect(() =>
+			assertGatewayRegionConfig({ GATEWAY_REGION: "us" }),
+		).not.toThrow();
+		expect(() =>
+			assertGatewayRegionConfig({ GATEWAY_REGION: "eu" }),
+		).not.toThrow();
+	});
+
+	it("rejects an unknown region", () => {
+		expect(() => assertGatewayRegionConfig({ GATEWAY_REGION: "EU" })).toThrow(
+			/GATEWAY_REGION/,
+		);
+	});
+
+	it("ignores US config outside EU mode", () => {
+		expect(() =>
+			assertGatewayRegionConfig({
+				LLM_GOOGLE_VERTEX_REGION: "us-central1",
+				LLM_AWS_BEDROCK_REGION: "global.",
+			}),
+		).not.toThrow();
+	});
+
+	it.each([
+		{ LLM_GOOGLE_VERTEX_REGION: "us-central1" },
+		{ LLM_VERTEX_ANTHROPIC_REGION: "europe-west4,us-east5" },
+		{ LLM_AWS_BEDROCK_REGION: "global." },
+		{
+			LLM_AWS_BEDROCK_BASE_URL:
+				"https://bedrock-runtime.us-east-1.amazonaws.com",
+		},
+	])("rejects non-EU config in EU mode: %o", (env) => {
+		expect(() =>
+			assertGatewayRegionConfig({ GATEWAY_REGION: "eu", ...env }),
+		).toThrow(/GATEWAY_REGION=eu/);
+	});
+
+	it("accepts EU config in EU mode", () => {
+		expect(() =>
+			assertGatewayRegionConfig({
+				GATEWAY_REGION: "eu",
+				LLM_GOOGLE_VERTEX_REGION: "europe-west4",
+				LLM_AWS_BEDROCK_REGION: "eu.",
+				LLM_AWS_BEDROCK_BASE_URL:
+					"https://bedrock-runtime.eu-central-1.amazonaws.com",
+			}),
+		).not.toThrow();
+	});
+});

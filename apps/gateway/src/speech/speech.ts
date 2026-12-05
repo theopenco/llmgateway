@@ -62,6 +62,7 @@ import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider, fetchProviderIssuedUrl } from "@/lib/fetch-provider.js";
@@ -596,6 +597,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	}
 
 	const { mapping, modelDef, modelDefId, explicitProvider } = match;
+	assertEuResidentCandidate(requestedModel, mapping);
 	const upstreamModel = mapping.externalId;
 	const providerId = mapping.providerId;
 	// Azure and Groq serve OpenAI's speech API.

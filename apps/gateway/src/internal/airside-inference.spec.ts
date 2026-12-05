@@ -466,6 +466,27 @@ describe("signed exact Airside inference", () => {
 		expect(calls).toHaveLength(0);
 	});
 
+	test("EU mode refuses a non-EU endpoint before reserving the nonce", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		const calls = installUpstream(() => Response.json({}));
+		const envelope = sealAirsideInference(
+			{
+				...payload,
+				target: { ...payload.target, providerId: "aws-bedrock", region: "eu" },
+				endpoint:
+					"https://bedrock-runtime.us-east-1.amazonaws.com/model/x/converse",
+			},
+			operatorToken,
+		);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const response = await request(envelope);
+			expect(response.status).toBe(400);
+			const json = (await response.json()) as { error: { code: string } };
+			expect(json.error.code).toBe("model_not_available_in_region");
+		}
+		expect(calls).toHaveLength(0);
+	});
+
 	test.each([false, true])(
 		"delivers streaming frames before upstream completes (normalization %s), logs final usage",
 		async (normalize) => {

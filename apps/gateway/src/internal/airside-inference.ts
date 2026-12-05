@@ -27,6 +27,11 @@ import {
 	getEffectiveRetentionLevel,
 	isZeroDataRetentionEnabled,
 } from "@/lib/compliance.js";
+import {
+	assertEuResidentCandidate,
+	isEuGatewayMode,
+	modelNotAvailableInRegionError,
+} from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
@@ -47,6 +52,7 @@ import {
 	signAirsideInferenceResponse,
 	extractAssistantText,
 	billedServerToolUseCount,
+	isEuResidentUpstreamUrl,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { db, shortid } from "@llmgateway/db";
@@ -401,6 +407,11 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		region: target.region ?? undefined,
 		streaming: target.streaming,
 	};
+	assertEuResidentCandidate(target.modelName, mapping);
+	// Checked before the nonce is reserved, so a refusal never consumes it.
+	if (isEuGatewayMode() && !isEuResidentUpstreamUrl(payload.endpoint)) {
+		throw modelNotAvailableInRegionError(target.modelName);
+	}
 	const model: ModelDefinition = {
 		id: target.modelName,
 		family: "custom",
