@@ -151,8 +151,9 @@ export function hashPromptCacheKey(key: string): string {
  * prefixes sent without a key land on different backends and report
  * `cached_tokens: 0` every time (verified live), while the same requests with
  * a stable key hit the cache once warm. Callers rarely send the key, so
- * derive a stable per-conversation one from the conversation prefix — the
- * first messages of an agent session are identical across its turns.
+ * derive a stable per-conversation one from the conversation prefix: the
+ * leading system messages plus the first other message, which stay
+ * identical across an agent session's turns.
  */
 export function deriveConversationCacheKey(
 	messages: BaseMessage[],
@@ -160,13 +161,34 @@ export function deriveConversationCacheKey(
 	if (!messages.length) {
 		return undefined;
 	}
+	const firstTurn = messages.findIndex((m) => m.role !== "system");
 	const prefix = messages
-		.slice(0, 2)
+		.slice(0, firstTurn === -1 ? messages.length : firstTurn + 1)
 		.map((m) => ({ role: m.role, content: m.content }));
 	return createHash("sha256")
 		.update(JSON.stringify(prefix))
 		.digest("hex")
 		.slice(0, 32);
+}
+
+/**
+ * The upstream `prompt_cache_key`: the caller's key, then the caller's session
+ * id (both hashed), then — only when `conversation` is given, for providers
+ * that route cache lookups by the key — one derived from the conversation
+ * prefix.
+ */
+function resolveUpstreamPromptCacheKey(
+	promptCacheKey: string | undefined,
+	sessionId: string | undefined,
+	conversation?: BaseMessage[],
+): string | undefined {
+	if (promptCacheKey !== undefined) {
+		return hashPromptCacheKey(promptCacheKey);
+	}
+	if (sessionId !== undefined) {
+		return hashSessionCacheKey(sessionId);
+	}
+	return conversation ? deriveConversationCacheKey(conversation) : undefined;
 }
 
 /**
@@ -3319,16 +3341,13 @@ export async function prepareRequestBody(
 						usedProvider === "meta" ||
 						usedProvider === "meta-contributor")
 				) {
-					const upstreamCacheKey =
-						(prompt_cache_key !== undefined
-							? hashPromptCacheKey(prompt_cache_key)
-							: undefined) ??
-						(session_id !== undefined
-							? hashSessionCacheKey(session_id)
-							: undefined) ??
-						(usedProvider === "meta" || usedProvider === "meta-contributor"
-							? deriveConversationCacheKey(processedMessages)
-							: undefined);
+					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+						prompt_cache_key,
+						session_id,
+						usedProvider === "meta" || usedProvider === "meta-contributor"
+							? processedMessages
+							: undefined,
+					);
 					if (upstreamCacheKey !== undefined) {
 						responsesBody.prompt_cache_key = upstreamCacheKey;
 					}
@@ -3533,13 +3552,10 @@ export async function prepareRequestBody(
 				}
 
 				if (usedProvider === "openai" && allowProviderCacheWrites) {
-					const upstreamCacheKey =
-						(prompt_cache_key !== undefined
-							? hashPromptCacheKey(prompt_cache_key)
-							: undefined) ??
-						(session_id !== undefined
-							? hashSessionCacheKey(session_id)
-							: undefined);
+					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+						prompt_cache_key,
+						session_id,
+					);
 					if (upstreamCacheKey !== undefined) {
 						requestBody.prompt_cache_key = upstreamCacheKey;
 					}
@@ -5370,6 +5386,19 @@ export async function prepareRequestBody(
 
 			if (usedExternalId.startsWith(`${usedProvider}/`)) {
 				requestBody.model = usedExternalId.substring(usedProvider.length + 1);
+			}
+
+			// Together routes requests sharing a `prompt_cache_key` to the same
+			// cluster, so later turns of a conversation reuse its prompt cache.
+			if (usedProvider === "together-ai" && allowProviderCacheWrites) {
+				const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+					prompt_cache_key,
+					session_id,
+					processedMessages,
+				);
+				if (upstreamCacheKey !== undefined) {
+					requestBody.prompt_cache_key = upstreamCacheKey;
+				}
 			}
 
 			// Together rejects assistant tool_call messages whose content is null

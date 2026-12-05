@@ -9543,6 +9543,60 @@ describe("prepareRequestBody - upstream prompt_cache_key", () => {
 		);
 	});
 
+	test("together-ai: derives a stable key per conversation", async () => {
+		const firstTurn = await prepareCacheKeyRequest(
+			"together-ai",
+			"kimi-k3",
+			conversation,
+		);
+		const secondTurn = await prepareCacheKeyRequest("together-ai", "kimi-k3", [
+			...conversation,
+			{ role: "assistant", content: "Which file?" },
+			{ role: "user", content: "It's in api.spec.ts." },
+		]);
+
+		expect(firstTurn.prompt_cache_key).toHaveLength(32);
+		expect(firstTurn.prompt_cache_key).toBe(secondTurn.prompt_cache_key);
+	});
+
+	test("together-ai: derived key stays stable after a user-only first turn", async () => {
+		const firstUser = {
+			role: "user" as const,
+			content: "Fix the failing test.",
+		};
+		const firstTurn = await prepareCacheKeyRequest("together-ai", "kimi-k3", [
+			firstUser,
+		]);
+		const secondTurn = await prepareCacheKeyRequest("together-ai", "kimi-k3", [
+			firstUser,
+			{ role: "assistant", content: "Which file?" },
+			{ role: "user", content: "It's in api.spec.ts." },
+		]);
+
+		expect(firstTurn.prompt_cache_key).toBeDefined();
+		expect(firstTurn.prompt_cache_key).toBe(secondTurn.prompt_cache_key);
+	});
+
+	test("together-ai: caller key, then session id, beat the derived key", async () => {
+		const withCallerKey = await prepareCacheKeyRequest(
+			"together-ai",
+			"kimi-k3",
+			conversation,
+			{ promptCacheKey: "caller-session-key", sessionId: "sess-123" },
+		);
+		const withSession = await prepareCacheKeyRequest(
+			"together-ai",
+			"kimi-k3",
+			conversation,
+			{ sessionId: "sess-123" },
+		);
+
+		expect(withCallerKey.prompt_cache_key).toBe(
+			hashPromptCacheKey("caller-session-key"),
+		);
+		expect(withSession.prompt_cache_key).toBe(hashSessionCacheKey("sess-123"));
+	});
+
 	test("openai responses API: uses hashed session id when no caller key", async () => {
 		const sessionId = "session-uuid-abc-123";
 		const requestBody = await prepareCacheKeyRequest(
@@ -9601,6 +9655,7 @@ describe("prepareRequestBody - upstream prompt_cache_key", () => {
 			["openai", "gpt-5-mini"],
 			["openai", "gpt-4o-mini"],
 			["azure", "gpt-5-mini"],
+			["together-ai", "kimi-k3"],
 		] as const) {
 			const requestBody = await prepareCacheKeyRequest(
 				provider,
@@ -9636,6 +9691,7 @@ describe("prepareRequestBody - upstream prompt_cache_key", () => {
 			["openai", "gpt-5-mini"],
 			["openai", "gpt-4o-mini"],
 			["azure", "gpt-5-mini"],
+			["together-ai", "kimi-k3"],
 		] as const) {
 			const requestBody = await prepareCacheKeyRequest(
 				provider,
