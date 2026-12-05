@@ -347,7 +347,7 @@ curl -X PATCH https://internal.llmgateway.io/v1/master/keys/ak_... \
 
 `POST /v1/master/keys/{id}/roll`
 
-Replaces the key's secret in place, like [rolling in the dashboard](/features/api-keys#rotating-rolling-api-keys). The old secret stops working immediately; name, limits, usage, IAM rules, compliance policy and expiry are kept. Recorded in the audit log as `api_key.roll`. The managed Playground key cannot be rolled.
+Replaces the key's secret in place, like [rolling in the dashboard](/features/api-keys#rotating-rolling-api-keys). The old secret stops working immediately; name, limits, usage, IAM rules, compliance policy and expiry are kept. Recorded in the audit log as `api_key.roll`. The managed Lounge key cannot be rolled.
 
 ```bash
 curl -X POST https://internal.llmgateway.io/v1/master/keys/ak_.../roll \
