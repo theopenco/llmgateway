@@ -48,7 +48,8 @@ Match the established look of the existing shots in `apps/docs/public/learn/`:
 3. **Collapse the sidebar to icons**: click the "Toggle Sidebar" button in the header.
 4. **Hide dev chrome and the Autopilot dock** (it is fixed to the viewport and
    covers content in full-page captures) by evaluating this CSS in the page
-   (the chat-support bubble stays visible):
+   (the chat-support bubble stays visible). On the Autopilot page, whose
+   subject is the dock, drop `.assistant-dock` from the selector:
 
    ```js
    () => {
