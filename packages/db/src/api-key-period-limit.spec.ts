@@ -96,6 +96,9 @@ describe("api-key-period-limit", () => {
 		expect(getHourlyBudgetWindowStart(1, "hour", now).toISOString()).toBe(
 			"2026-06-15T10:00:00.000Z",
 		);
+		expect(getHourlyBudgetWindowStart(3, "hour", now).toISOString()).toBe(
+			"2026-06-15T08:00:00.000Z",
+		);
 		expect(getHourlyBudgetWindowStart(1, "day", now).toISOString()).toBe(
 			"2026-06-14T11:00:00.000Z",
 		);

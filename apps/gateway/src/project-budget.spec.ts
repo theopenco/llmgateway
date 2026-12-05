@@ -89,6 +89,12 @@ describe("project budgets", () => {
 		const embeddingsRes = await embeddings();
 		expect(embeddingsRes.status).toBe(401);
 		expect(await errorCode(embeddingsRes)).toBe("project_usage_limit_exceeded");
+
+		// Retrieving a video adds no spend, so it is not blocked.
+		const videoRes = await app.request("/v1/videos/video_missing", {
+			headers: { Authorization: `Bearer ${TOKEN}` },
+		});
+		expect(videoRes.status).not.toBe(401);
 	});
 
 	test("enforces the period limit only over the current window", async () => {

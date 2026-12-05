@@ -21,6 +21,7 @@ import {
 	assertOriginAllowed,
 	loadEndUserWallet,
 } from "@/lib/end-user-session.js";
+import { CodedHTTPException } from "@/lib/error-response.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
@@ -216,7 +217,13 @@ async function authenticateRequest(
 		}
 	} catch (e) {
 		if (e instanceof HTTPException) {
-			return { error: e.message, status: e.status };
+			// Keep spend-limit codes so clients and the batch worker can tell a
+			// reached limit from a bad key.
+			return {
+				error: e.message,
+				status: e.status,
+				code: e instanceof CodedHTTPException ? e.code : "unauthorized",
+			};
 		}
 		throw e;
 	}
@@ -295,7 +302,7 @@ responses.post("/", async (c) => {
 				error: {
 					message: authResult.error,
 					type: "invalid_request_error",
-					code: "unauthorized",
+					code: "code" in authResult ? authResult.code : "unauthorized",
 				},
 			},
 			authResult.status,
@@ -958,7 +965,7 @@ responses.post("/compact", async (c) => {
 				error: {
 					message: authResult.error,
 					type: "invalid_request_error",
-					code: "unauthorized",
+					code: "code" in authResult ? authResult.code : "unauthorized",
 				},
 			},
 			authResult.status,

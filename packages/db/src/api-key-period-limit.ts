@@ -20,6 +20,8 @@ export const apiKeyPeriodDurationMaxValues: Record<
 
 type UsageValue = number | string | null | undefined;
 
+const ONE_HOUR_MS = 60 * 60 * 1000;
+
 export interface ApiKeyPeriodLimitFields {
 	periodUsageLimit: string | null;
 	periodUsageDurationValue: number | null;
@@ -159,6 +161,11 @@ export function getHourlyBudgetWindowStart(
 ): Date {
 	const flooredHour = new Date(now);
 	flooredHour.setMinutes(0, 0, 0);
+	if (unit === "hour") {
+		// Absolute time: local setHours can land in a skipped DST hour.
+		const earlierHoursMs = (value - 1) * ONE_HOUR_MS;
+		return new Date(flooredHour.getTime() - earlierHoursMs);
+	}
 	const windowStart = addApiKeyPeriodDuration(flooredHour, -value, unit);
 	windowStart.setHours(windowStart.getHours() + 1);
 	return windowStart;

@@ -15,20 +15,21 @@ You can set two independent limits:
 
 In the dashboard, open **Settings → Preferences** for the project. The **Budget** card shows the project's all-time spend, the spend in the current window and any configured limits. Only organization **owners** and **admins** can change a budget; project admins can see it but not raise it.
 
-With a [master key](/features/master-keys#update-a-project), pass `usageLimit`, `periodUsageLimit`, `periodUsageDurationValue` and `periodUsageDurationUnit` to `PATCH /v1/master/projects/{id}`. Send `null` to remove a limit. A recurring limit needs both a duration value and unit. Every change is recorded in the [audit log](/features/audit-logs) as `project.budget_update`.
+With a [master key](/features/master-keys#update-a-project), pass `usageLimit`, `periodUsageLimit`, `periodUsageDurationValue` and `periodUsageDurationUnit` to `PATCH /v1/master/projects/{id}`. Send `null` to remove a limit; a `null` `periodUsageLimit` also clears its period. A recurring limit needs both a duration value and unit. If another request changed the budget since yours read it, the update returns `409` and you can retry. Every change is recorded in the [audit log](/features/audit-logs) as `project.budget_update`.
 
 ## How spend is counted
 
-- **All-time spend** is the total usage of every API key in the project, including keys that were later disabled or deleted. It includes spend from LLM Gateway credits and from your own provider keys.
+- **All-time spend** is the total usage of every API key in the project, including keys that were later disabled or deleted. It includes spend from LLM Gateway credits and from your own provider keys. Keys are removed for good only when the user who created them deletes their account, and their spend then no longer counts.
 - **Recurring spend** sums the project's hourly usage over the window. The window is aligned to whole hours: a 1-day limit covers the current hour plus the 23 before it, so older spend drops out as each hour passes.
-- Requests that cost nothing (free models, zero-priced custom providers) are never blocked by a budget.
+- On chat completions, and the image and Messages endpoints built on it, requests that cost nothing (free models, zero-priced custom providers) are never blocked by a budget. Other endpoints, including Responses and MCP tools, check the budget before the route's cost is known, like the API key usage limits do.
 - [Embeddable payments](/features/embeddable-payments) end-user sessions are funded by end-user wallets and limited per session, so they neither count toward nor are blocked by the project budget.
+- Retrieving finished videos stays available when the budget is exhausted.
 
-Spend is read from usage aggregates that refresh about once a minute, so requests already in flight, or sent within that minute, can overshoot a limit slightly.
+Spend is read from usage aggregates that refresh about once a minute, so requests already in flight, or sent within that minute, can overshoot a limit slightly. If spend cannot be read at all, for example during a database outage, the check fails open and lets requests through rather than blocking all traffic.
 
 ## When the budget is reached
 
-Every endpoint that runs inference (chat completions, Responses, Messages, embeddings, images, video, speech, transcription, realtime, batches and the rest) returns `401 Unauthorized` with error code `project_usage_limit_exceeded`, the same status as an API key that reached its own usage limit:
+Every endpoint that runs inference (chat completions, Responses, Messages, embeddings, images, video, speech, transcription, realtime, batches and the rest) rejects the request with `401 Unauthorized`, the same status as an API key that reached its own usage limit. OpenAI-format endpoints return error code `project_usage_limit_exceeded`:
 
 ```json
 {
@@ -40,5 +41,7 @@ Every endpoint that runs inference (chat completions, Responses, Messages, embed
 	}
 }
 ```
+
+The Anthropic-format Messages endpoint returns the same message in its own error body, which has no `code` field. Realtime sessions receive `project_usage_limit_exceeded` as the error code when connecting, and per turn once a session is open.
 
 Requests succeed again once you raise or remove the limit, which takes effect immediately, or, for a recurring limit, once enough spend has left the window. Batch requests that hit the limit wait and retry instead of failing.

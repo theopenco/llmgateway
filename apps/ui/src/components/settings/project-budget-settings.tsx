@@ -65,9 +65,11 @@ export function ProjectBudgetSettings({ projectId }: { projectId: string }) {
 	const queryOptions = api.queryOptions("get", "/projects/{id}", {
 		params: { path: { id: projectId } },
 	});
-	const { data, isLoading } = api.useQuery("get", "/projects/{id}", {
-		params: { path: { id: projectId } },
-	});
+	const { data, isError, refetch, isRefetching } = api.useQuery(
+		"get",
+		"/projects/{id}",
+		{ params: { path: { id: projectId } } },
+	);
 	const project = data?.project;
 
 	const [value, setValue] = useState<ApiKeyLimitFormValue>(() =>
@@ -79,13 +81,30 @@ export function ProjectBudgetSettings({ projectId }: { projectId: string }) {
 		}
 	}, [project]);
 
+	// Returning the refetch keeps the mutation pending until the saved values
+	// are back, so the fields stay locked and no draft is overwritten.
 	const updateProject = api.useMutation("patch", "/projects/{id}", {
-		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: queryOptions.queryKey });
-		},
+		onSuccess: () =>
+			queryClient.invalidateQueries({ queryKey: queryOptions.queryKey }),
 	});
 
-	if (isLoading || !project) {
+	if (!project) {
+		if (isError) {
+			return (
+				<div className="flex flex-wrap items-center justify-between gap-3 rounded-md border p-4 text-sm">
+					<span className="text-muted-foreground">
+						Could not load the project budget.
+					</span>
+					<Button
+						variant="outline"
+						onClick={() => void refetch()}
+						disabled={isRefetching}
+					>
+						Retry
+					</Button>
+				</div>
+			);
+		}
 		return <Skeleton className="h-32 w-full" />;
 	}
 
@@ -162,11 +181,13 @@ export function ProjectBudgetSettings({ projectId }: { projectId: string }) {
 				</p>
 			</div>
 
-			<ApiKeyLimitFields
-				idPrefix="project-budget"
-				value={value}
-				onChange={setValue}
-			/>
+			<fieldset disabled={updateProject.isPending} className="min-w-0">
+				<ApiKeyLimitFields
+					idPrefix="project-budget"
+					value={value}
+					onChange={setValue}
+				/>
+			</fieldset>
 
 			<div className="flex justify-end">
 				<Button onClick={onSave} disabled={updateProject.isPending}>

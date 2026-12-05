@@ -23,6 +23,7 @@ import {
 	ne,
 	sql,
 	tables,
+	type SQL,
 } from "@llmgateway/db";
 
 type ProjectRow = typeof tables.project.$inferSelect;
@@ -40,7 +41,7 @@ export const projectBudgetUpdateFields = {
 		.optional()
 		.openapi({
 			description:
-				"Recurring spend limit in USD per period. Requires periodUsageDurationValue and periodUsageDurationUnit. Null removes it.",
+				"Recurring spend limit in USD per period. Requires periodUsageDurationValue and periodUsageDurationUnit. Null removes it together with its period.",
 		}),
 	periodUsageDurationValue: z.number().int().nullable().optional().openapi({
 		description: "Length of the recurring period, in periodUsageDurationUnit.",
@@ -82,6 +83,12 @@ function pickBudgetUpdate(input: ProjectBudgetInput): PartialApiKeyLimitConfig {
 	if (input.periodUsageLimit !== undefined) {
 		update.periodUsageLimit = input.periodUsageLimit;
 	}
+	// Clearing the recurring limit clears its window too, unless the request
+	// sets the window itself.
+	if (input.periodUsageLimit === null) {
+		update.periodUsageDurationValue = null;
+		update.periodUsageDurationUnit = null;
+	}
 	if (input.periodUsageDurationValue !== undefined) {
 		update.periodUsageDurationValue = input.periodUsageDurationValue;
 	}
@@ -115,6 +122,26 @@ export function resolveProjectBudgetUpdate(
 	parseApiKeyPeriodConfig(next);
 	return { next, changes: buildApiKeyLimitAuditChanges(project, next) };
 }
+
+/**
+ * Where-clause for a budget write: the row is updated only if its budget still
+ * matches what the request read and merged into, so two concurrent edits
+ * cannot silently revert each other. Callers return 409 when nothing matched.
+ */
+export function projectBudgetUnchanged(
+	project: Pick<ProjectRow, "id"> & ApiKeyLimitConfig,
+): SQL | undefined {
+	return and(
+		eq(tables.project.id, project.id),
+		sql`${tables.project.usageLimit} IS NOT DISTINCT FROM ${project.usageLimit}::numeric`,
+		sql`${tables.project.periodUsageLimit} IS NOT DISTINCT FROM ${project.periodUsageLimit}::numeric`,
+		sql`${tables.project.periodUsageDurationValue} IS NOT DISTINCT FROM ${project.periodUsageDurationValue}::integer`,
+		sql`${tables.project.periodUsageDurationUnit} IS NOT DISTINCT FROM ${project.periodUsageDurationUnit}::text`,
+	);
+}
+
+export const projectBudgetConflictMessage =
+	"The project budget was changed by another request. Reload and try again.";
 
 /**
  * Record a `project.budget_update` audit event when the budget changed. The

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
+import { projectBudgetUnchanged } from "@/lib/project-budget.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { cdb, db, eq, isCachingEnabled, tables } from "@llmgateway/db";
@@ -647,6 +648,53 @@ describe("projects route", () => {
 				usageLimit: null,
 				periodUsageLimit: null,
 			});
+		});
+
+		test("a null recurring limit clears its period too", async () => {
+			await db
+				.update(tables.project)
+				.set({
+					periodUsageLimit: "5",
+					periodUsageDurationValue: 1,
+					periodUsageDurationUnit: "day",
+				})
+				.where(eq(tables.project.id, "test-project-id"));
+
+			const response = await patch({ periodUsageLimit: null });
+			expect(response.status).toBe(200);
+			expect((await response.json()).project).toMatchObject({
+				periodUsageLimit: null,
+				periodUsageDurationValue: null,
+				periodUsageDurationUnit: null,
+			});
+		});
+
+		test("a write based on a stale budget does not apply", async () => {
+			const stale = await db.query.project.findFirst({
+				where: { id: { eq: "test-project-id" } },
+			});
+			await db
+				.update(tables.project)
+				.set({ usageLimit: "50" })
+				.where(eq(tables.project.id, "test-project-id"));
+
+			const updated = await cdb
+				.update(tables.project)
+				.set({ periodUsageLimit: "5" })
+				.where(projectBudgetUnchanged(stale!))
+				.returning();
+			expect(updated).toHaveLength(0);
+
+			const fresh = await db.query.project.findFirst({
+				where: { id: { eq: "test-project-id" } },
+			});
+			expect(
+				await cdb
+					.update(tables.project)
+					.set({ periodUsageLimit: "5" })
+					.where(projectBudgetUnchanged(fresh!))
+					.returning(),
+			).toHaveLength(1);
 		});
 
 		test("hides project-wide spend from developers", async () => {

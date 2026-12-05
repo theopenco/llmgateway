@@ -20,7 +20,9 @@ import { assertOrganizationProviderKey } from "@/lib/organization-provider-key.j
 import {
 	getProjectBudgetUsage,
 	logProjectBudgetUpdate,
+	projectBudgetConflictMessage,
 	projectBudgetResponseFields,
+	projectBudgetUnchanged,
 	projectBudgetUpdateFields,
 	resolveProjectBudgetUpdate,
 	withProjectBudget,
@@ -617,8 +619,17 @@ v1Master.openapi(updateProject, async (c) => {
 	const [updated] = await cdb
 		.update(tables.project)
 		.set({ ...updates, ...budget?.next })
-		.where(eq(tables.project.id, id))
+		.where(
+			budget ? projectBudgetUnchanged(existing) : eq(tables.project.id, id),
+		)
 		.returning();
+	if (!updated) {
+		throw budget
+			? new HTTPException(409, { message: projectBudgetConflictMessage })
+			: new HTTPException(404, {
+					message: "Project not found in this organization",
+				});
+	}
 
 	const changes: Record<string, { old: unknown; new: unknown }> = {};
 	for (const [key, value] of Object.entries(updates)) {

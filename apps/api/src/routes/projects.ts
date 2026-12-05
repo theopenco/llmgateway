@@ -5,7 +5,9 @@ import { z } from "zod";
 import {
 	hasProjectBudgetUpdate,
 	logProjectBudgetUpdate,
+	projectBudgetConflictMessage,
 	projectBudgetResponseFields,
+	projectBudgetUnchanged,
 	projectBudgetUpdateFields,
 	resolveProjectBudgetUpdate,
 	withProjectBudget,
@@ -531,8 +533,13 @@ projects.openapi(updateProject, async (c) => {
 	const [updatedProject] = await cdb
 		.update(tables.project)
 		.set(updateData)
-		.where(eq(tables.project.id, id))
+		.where(budget ? projectBudgetUnchanged(project) : eq(tables.project.id, id))
 		.returning();
+	if (!updatedProject) {
+		throw budget
+			? new HTTPException(409, { message: projectBudgetConflictMessage })
+			: new HTTPException(404, { message: "Project not found" });
+	}
 
 	// Build changes metadata for audit log
 	const changes: Record<string, { old: unknown; new: unknown }> = {};
