@@ -873,7 +873,7 @@ v1Master.openapi(updateApiKey, async (c) => {
 			and(
 				eq(tables.apiKey.id, id),
 				updates.status === "active"
-					? apiKeyActivationGuard(existing, true)
+					? apiKeyActivationGuard(existing, !expiresAtProvided)
 					: undefined,
 			),
 		)
