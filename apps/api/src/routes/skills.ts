@@ -270,7 +270,7 @@ skills.openapi(deleteSkill, async (c) => {
 });
 
 // Default model for skill generation; must support tool calling.
-const SKILL_GENERATION_MODEL = "openai/gpt-5-mini";
+const SKILL_GENERATION_MODEL = "openai/gpt-6.1-terra";
 
 const SKILL_GENERATION_TIMEOUT_MS = 120_000;
 
