@@ -9,6 +9,7 @@ import {
 	resolveNewApiKeyExpiry,
 } from "@/lib/api-key-lifetime.js";
 import { readApiKeyMask } from "@/lib/api-key-mask.js";
+import { generateApiKeyToken, rollApiKey } from "@/lib/api-key-roll.js";
 import {
 	apiKeyUsagePeriods,
 	apiKeyUsagePeriodWindow,
@@ -1355,9 +1356,7 @@ export async function createApiKeyForProject(
 		}
 	}
 
-	const prefix =
-		process.env.NODE_ENV === "development" ? `llmgdev_` : "llmgtwy_";
-	const token = prefix + shortid(40);
+	const token = generateApiKeyToken();
 
 	const [apiKey] = await cdb
 		.insert(tables.apiKey)
@@ -2553,31 +2552,11 @@ keysApi.openapi(roll, async (c) => {
 		});
 	}
 
-	const prefix =
-		process.env.NODE_ENV === "development" ? `llmgdev_` : "llmgtwy_";
-	const token = prefix + shortid(40);
-
-	// Roll through the cached client so its onMutate invalidates the gateway's
-	// cached token lookups (Drizzle cache + SWR mirror) for the api_key table.
-	// Otherwise the old secret would keep authenticating until the cache expired.
-	const [updatedApiKey] = await cdb
-		.update(tables.apiKey)
-		.set(hashApiKeyForStorage(token))
-		.where(eq(tables.apiKey.id, id))
-		.returning();
-	// Batches hold the old secret, which no longer authenticates.
-	await deleteBatchCredentialsForApiKeys([id]);
-
-	await logAuditEvent({
-		organizationId: projectOrgId,
-		userId: user.id,
-		action: "api_key.roll",
-		resourceType: "api_key",
-		resourceId: id,
-		metadata: {
-			resourceName: apiKey.description,
-		},
-	});
+	const { apiKey: updatedApiKey, token } = await rollApiKey(
+		apiKey,
+		projectOrgId,
+		user.id,
+	);
 
 	return c.json({
 		message: "API key secret regenerated successfully.",
