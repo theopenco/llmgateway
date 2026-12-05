@@ -1,6 +1,7 @@
 import { getBlogAuthors } from "@/lib/blog-authors";
 import { changelogPath, changelogTags } from "@/lib/changelog";
 import { enterpriseFeatures } from "@/lib/enterprise-features";
+import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
 import { features } from "@/lib/features";
 import { GLOSSARY_UPDATED_AT, glossaryTerms } from "@/lib/glossary";
 import { comparisonPath, featuredComparisons } from "@/lib/model-comparisons";
@@ -392,6 +393,20 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 			changeFrequency: "weekly",
 			priority: 0.8,
 		},
+		{
+			url: `${baseUrl}/models/eu`,
+			changeFrequency: "weekly",
+			priority: 0.8,
+		},
+		...(isEuEndpointEnabled()
+			? [
+					{
+						url: `${baseUrl}/eu`,
+						changeFrequency: "monthly" as const,
+						priority: 0.8,
+					},
+				]
+			: []),
 		{
 			url: `${baseUrl}/mcp`,
 			changeFrequency: "monthly",

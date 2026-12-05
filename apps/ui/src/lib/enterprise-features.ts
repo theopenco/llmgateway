@@ -1,3 +1,5 @@
+import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
+
 export interface EnterpriseFeatureDefinition {
 	slug: string;
 	title: string;
@@ -28,7 +30,114 @@ export interface EnterpriseFeatureDefinition {
 	howItWorks: Array<{ step: string; title: string; description: string }>;
 	faq: Array<{ question: string; answer: string }>;
 	codeExample?: { title: string; language: string; code: string };
+	/** Dedicated landing page linked from the feature hero. */
+	landingHref?: string;
 }
+
+const euDataResidencyFeature: EnterpriseFeatureDefinition = {
+	slug: "eu-data-residency",
+	title: "EU Data Residency",
+	subtitle: "An EU endpoint that runs models in EU regions",
+	tagline: "Switch one base URL to keep prompts and inference in the EU.",
+	description:
+		"Send requests to eu.llmgateway.io: prompts and responses are processed in the EU and routed only to model deployments running in EU regions.",
+	longDescription:
+		"On eu.llmgateway.io, prompts and responses are processed in the EU and models run in EU regions; billing metadata (timestamps, token counts, cost, model, provider, ids, status) is stored in the US. The EU endpoint uses the same API keys and billing as the global endpoint. It routes only to deployments whose inference runs in an EU region and never falls back to another region: a model without an EU deployment returns a clear error instead. Prompt and response content is never written to request logs on the EU endpoint, whatever the organization's retention setting. Combine it with [[compliance]] policies and [[zero-data-retention]] for regulated workloads.",
+	iconName: "shield-check",
+	accent: "sky",
+	keywords: [
+		"EU LLM API",
+		"European LLM gateway",
+		"GDPR AI API",
+		"EU data residency LLM",
+		"EU hosted LLM",
+	],
+	benefits: [
+		{
+			title: "EU processing",
+			description:
+				"TLS and request handling run in the EU. Caches, rate-limit counters and Responses API state are held in EU Redis.",
+		},
+		{
+			title: "EU inference only",
+			description:
+				"Requests reach only deployments that run in EU regions. There is no silent fallback to other regions.",
+		},
+		{
+			title: "No content in request logs",
+			description:
+				"Prompts and completions are never written to request logs on the EU endpoint, whatever the organization's retention setting.",
+		},
+		{
+			title: "Same keys and billing",
+			description:
+				"Change the base URL. API keys, credits, projects and analytics work as on the global endpoint.",
+		},
+	],
+	useCases: [
+		{
+			title: "GDPR-driven procurement",
+			description:
+				"Answer data-location questions with an endpoint that processes requests and runs models in the EU.",
+		},
+		{
+			title: "Customer contracts",
+			description:
+				"Serve European customers whose contracts require EU processing of AI inputs and outputs.",
+		},
+		{
+			title: "Mixed workloads",
+			description:
+				"Keep sensitive traffic on the EU endpoint and everything else on the global endpoint with the same keys.",
+		},
+	],
+	howItWorks: [
+		{
+			step: "01",
+			title: "Switch the base URL",
+			description:
+				"Point your OpenAI-compatible client at https://eu.llmgateway.io/v1.",
+		},
+		{
+			step: "02",
+			title: "Pick an EU-hosted model",
+			description:
+				"Filter the models page by EU to see which models have a deployment in an EU region.",
+		},
+		{
+			step: "03",
+			title: "Enforced on every request",
+			description:
+				"Only EU deployments are candidates. A model without one returns model_not_available_in_region.",
+		},
+	],
+	faq: [
+		{
+			question: "Does any data leave the EU?",
+			answer:
+				"Billing metadata such as timestamps, token counts, cost, model, provider and status is stored in the US. The content filter and classifier-based guardrails do not run on the EU endpoint.",
+		},
+		{
+			question: "Which models are available?",
+			answer:
+				"Every model with a deployment in an EU region. The models page lists them live with the EU filter.",
+		},
+		{
+			question: "What is not available on the EU endpoint?",
+			answer:
+				"Realtime, video generation, batches, files and gateway-run web search are not offered on the EU endpoint.",
+		},
+	],
+	codeExample: {
+		title: "Use the EU endpoint",
+		language: "bash",
+		code: `curl https://eu.llmgateway.io/v1/chat/completions \\
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model": "<eu-hosted-model>", "messages": [{"role": "user", "content": "Hello"}]}'`,
+	},
+	landingHref: "/eu",
+};
 
 export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 	{
@@ -1040,6 +1149,7 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 			},
 		],
 	},
+	...(isEuEndpointEnabled() ? [euDataResidencyFeature] : []),
 	{
 		slug: "discord-notifications",
 		title: "Discord & Slack Alerts",

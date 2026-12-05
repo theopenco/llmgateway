@@ -100,6 +100,11 @@
 			"import": "./dist/components/carrier-mark.js",
 			"default": "./dist/components/carrier-mark.js"
 		},
+		"./inference-location": {
+			"types": "./dist/components/models-directory/inference-location.d.ts",
+			"import": "./dist/components/models-directory/inference-location.js",
+			"default": "./dist/components/models-directory/inference-location.js"
+		},
 		"./email": {
 			"types": "./dist/email.d.ts",
 			"import": "./dist/email.js",

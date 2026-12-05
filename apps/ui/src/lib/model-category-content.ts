@@ -423,6 +423,40 @@ export const modelCategoryContent = {
 			},
 		],
 	},
+	eu: {
+		metaTitle: "EU-Hosted LLMs: Models With EU Inference Regions",
+		metaDescription:
+			"Every LLM with a provider deployment in an EU region, computed live from the LLM Gateway catalogue. Compare pricing and pin requests to an EU region through one API.",
+		heading: "EU-hosted LLMs",
+		subheading:
+			"Models with at least one provider deployment that runs inference in an EU region",
+		intro: [
+			"Data-residency requirements often come down to one question: where does the model actually run? This page lists every model that has at least one provider deployment in an EU region. It is computed from the live catalogue, so a model appears as soon as a provider adds an EU region and disappears when that deployment is retired.",
+			"A deployment counts as EU only when the provider places inference in an EU member-state region. UK and Swiss regions are not counted, and a deployment without a declared region is never treated as EU. Each model page shows where every one of its deployments runs.",
+		],
+		faqs: [
+			{
+				question: "What counts as an EU-hosted model?",
+				answer:
+					"A model is listed when at least one of its active provider deployments runs inference in an EU region, such as a cloud provider's Frankfurt, Ireland, Paris or Stockholm region, or an EU-only cross-region profile. UK and Swiss regions are not counted as EU, and deployments without a declared region never are.",
+			},
+			{
+				question: "Does every request to these models run in the EU?",
+				answer:
+					"No. A model listed here has an EU deployment, but default routing chooses among all of its providers and regions. To keep a request on an EU deployment, pin the provider and region in the model ID (provider/model:region) and send X-No-Fallback: true so the gateway never falls back to another region.",
+			},
+			{
+				question: "Is an EU-hosted model enough for GDPR?",
+				answer:
+					"Where inference runs is one part of data protection, not all of it. Request handling, logging and billing involve LLM Gateway itself, so review our privacy policy and sub-processors list alongside your own obligations.",
+			},
+			{
+				question: "How is this list kept up to date?",
+				answer:
+					"It is derived from each provider's region configuration in the LLM Gateway catalogue every time the page renders. There is no hand-picked list of models: each provider region is classified once, with the provider's own documentation as evidence.",
+			},
+		],
+	},
 } satisfies Record<string, ModelCategoryContent>;
 
 export type ModelCategorySlug = keyof typeof modelCategoryContent;
