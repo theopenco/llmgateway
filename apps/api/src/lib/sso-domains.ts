@@ -121,8 +121,10 @@ export function ssoDomainsOverlap(a: string, b: string): boolean {
 
 /**
  * Rejects with 409 when any domain equals, contains or is contained in a domain
- * claimed by another non-deleted organization's SSO connection or auto-join
- * setting. A domain may belong to only one organization.
+ * held by another non-deleted organization's verified SSO connection or its
+ * auto-join setting. A domain may belong to only one organization. Unverified
+ * claims (and domains pending DNS proof) don't count, so nobody can squat a
+ * domain they can't prove and lock its real owner out of SSO.
  */
 export async function assertSsoDomainsUnclaimed(
 	domains: string[],
@@ -145,6 +147,7 @@ export async function assertSsoDomainsUnclaimed(
 					isNull(tables.ssoProvider.organizationId),
 					ne(tables.ssoProvider.organizationId, organizationId),
 				),
+				eq(tables.ssoProvider.domainVerified, true),
 				liveOrganization,
 			),
 		);
