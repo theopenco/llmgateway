@@ -2041,6 +2041,38 @@ export const providers: ProviderDefinition[] = [
 			gdpr: true,
 		},
 	},
+	{
+		id: "hetzner",
+		name: "Hetzner",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Hetzner Inference API serves open-weight models from Hetzner's own EU data centers through an OpenAI-compatible API, with zero data retention.",
+		env: {
+			required: {
+				apiKey: "LLM_HETZNER_API_KEY",
+			},
+		},
+		cancellation: true,
+		color: "#D50C2D",
+		website: "https://www.hetzner.com/ai/inference-api/",
+		statusPageUrl: "https://status.hetzner.com",
+		announcement: null,
+		apiKeyInstructions: "Create an Inference Token in the Hetzner Console.",
+		learnMore: "https://docs.hetzner.com/ai/inference-api/overview/",
+		termsUrl: "https://www.hetzner.com/legal/terms-and-conditions/",
+		privacyPolicyUrl: "https://www.hetzner.com/legal/privacy-policy/",
+		usagePolicyUrl: "https://www.hetzner.com/legal/system-policies/",
+		legalEntity: "Hetzner Online GmbH",
+		headquarters: "DE",
+		dataPolicy: {
+			apiTraining: false,
+			promptLogging: false,
+			retentionPeriod: "0 days",
+			soc2: null,
+			iso27001: true,
+			gdpr: true,
+		},
+	},
 ] as const satisfies ProviderDefinition[];
 
 export type ProviderId = (typeof providers)[number]["id"];
@@ -2602,6 +2634,7 @@ export const PROVIDER_COUNTRY_NAMES: Record<string, string> = {
 	CN: "China",
 	NL: "Netherlands",
 	FR: "France",
+	DE: "Germany",
 	JP: "Japan",
 };
 
