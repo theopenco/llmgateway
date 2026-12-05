@@ -2301,6 +2301,8 @@ export const alibabaModels = [
 				reasoningMaxTokens: true,
 				streaming: true,
 				vision: true,
+				// Beijing cannot reach many non-CN image hosts and hangs on the fetch.
+				requiresBase64Images: true,
 				tools: true,
 				jsonOutput: true,
 				jsonOutputSchema: true,
