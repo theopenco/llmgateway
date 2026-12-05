@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { formatDistanceToNow } from "date-fns";
 import {
 	BarChart3Icon,
+	CalendarClockIcon,
 	ChevronLeftIcon,
 	ChevronRightIcon,
 	EditIcon,
@@ -352,6 +353,10 @@ export function ApiKeysList({
 	const [page, setPage] = useState(0);
 	const [selected, setSelected] = useState<Set<string>>(() => new Set());
 	const [reactivateKey, setReactivateKey] = useState<ApiKey | null>(null);
+	const [expiryDialogMode, setExpiryDialogMode] = useState<
+		"reactivate" | "expiry"
+	>("reactivate");
+	const maxLifetimeDays = selectedOrganization?.maxApiKeyLifetimeDays ?? null;
 	const [rollKey, setRollKey] = useState<ApiKey | null>(null);
 	const [renameKey, setRenameKey] = useState<ApiKey | null>(null);
 	const [now] = useState(() => new Date());
@@ -452,6 +457,9 @@ export function ApiKeysList({
 		[data],
 	);
 	const planLimits = data?.planLimits;
+	const nonCompliantActiveKeys = allKeys.filter(
+		(key) => key.status === "active" && key.exceedsMaxLifetime,
+	);
 
 	const limitStatuses = useMemo(
 		() =>
@@ -641,11 +649,13 @@ export function ApiKeysList({
 	};
 
 	const toggleStatus = (key: ApiKey) => {
-		// Reactivating a key whose TTL has already passed requires a fresh future
+		// Reactivating a key whose TTL has already passed, or that exceeds the
+		// organization's maximum key lifetime, requires a fresh compliant
 		// expiration, so prompt for one instead of toggling directly.
 		if (key.status !== "active") {
 			const expiry = formatApiKeyExpiry(key.expiresAt);
-			if (expiry?.expired) {
+			if (expiry?.expired || key.exceedsMaxLifetime) {
+				setExpiryDialogMode("reactivate");
 				setReactivateKey(key);
 				return;
 			}
@@ -680,27 +690,31 @@ export function ApiKeysList({
 			return;
 		}
 
+		const reactivating = expiryDialogMode === "reactivate";
 		try {
 			await toggleKeyStatusAsync({
 				params: {
 					path: { id: reactivateKey.id },
 				},
-				body: {
-					status: "active",
-					expiresAt,
-				},
+				body: reactivating ? { status: "active", expiresAt } : { expiresAt },
 			});
 
 			invalidateApiKeys();
 			setReactivateKey(null);
 
-			toast({
-				title: "API Key Reactivated",
-				description: "The API key is active again with a new expiration.",
-			});
+			toast(
+				reactivating
+					? {
+							title: "API Key Reactivated",
+							description: "The API key is active again with a new expiration.",
+						}
+					: { title: "API key expiration updated." },
+			);
 		} catch (error) {
 			toast({
-				title: "Failed to reactivate API key.",
+				title: reactivating
+					? "Failed to reactivate API key."
+					: "Failed to update API key expiration.",
 				description: getApiErrorMessage(error, "Please try again."),
 				variant: "destructive",
 			});
@@ -972,16 +986,38 @@ export function ApiKeysList({
 
 	const renderExpiry = (key: ApiKey) => {
 		const expiry = formatApiKeyExpiry(key.expiresAt);
+		const lifetimeBadge = key.exceedsMaxLifetime ? (
+			<Tooltip>
+				<TooltipTrigger asChild>
+					<Badge
+						variant="outline"
+						className="mt-1 border-amber-500/50 text-amber-700 dark:text-amber-400 text-xs"
+					>
+						Exceeds max lifetime
+					</Badge>
+				</TooltipTrigger>
+				<TooltipContent>
+					<p>
+						{expiry ? "Expires later" : "Never expires, later"} than your
+						organization's {maxLifetimeDays}-day maximum key lifetime allows. It
+						keeps working; set a compliant expiration.
+					</p>
+				</TooltipContent>
+			</Tooltip>
+		) : null;
 		if (!expiry) {
-			return null;
+			return lifetimeBadge;
 		}
 
 		return (
-			<div
-				className={`text-xs ${expiry.expired ? "text-destructive" : "text-muted-foreground"}`}
-			>
-				{expiry.expired ? "Expired" : "Expires"} {expiry.label}
-			</div>
+			<>
+				<div
+					className={`text-xs ${expiry.expired ? "text-destructive" : "text-muted-foreground"}`}
+				>
+					{expiry.expired ? "Expired" : "Expires"} {expiry.label}
+				</div>
+				{lifetimeBadge}
+			</>
 		);
 	};
 
@@ -1072,6 +1108,17 @@ export function ApiKeysList({
 					<PowerIcon className="mr-2 h-4 w-4" />
 					{key.status === "active" ? "Deactivate" : "Activate"} Key
 				</DropdownMenuItem>
+				{key.status === "active" && key.exceedsMaxLifetime ? (
+					<DropdownMenuItem
+						onClick={() => {
+							setExpiryDialogMode("expiry");
+							setReactivateKey(key);
+						}}
+					>
+						<CalendarClockIcon className="mr-2 h-4 w-4" />
+						Set Expiration
+					</DropdownMenuItem>
+				) : null}
 				<DropdownMenuItem onClick={() => setRollKey(key)}>
 					<RefreshCwIcon className="mr-2 h-4 w-4" />
 					Roll Key
@@ -1297,6 +1344,16 @@ export function ApiKeysList({
 							Limit reached — contact us at contact@llmgateway.io to unlock more
 						</span>
 					)}
+				</div>
+			)}
+
+			{nonCompliantActiveKeys.length > 0 && (
+				<div className="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
+					{formatNumber(nonCompliantActiveKeys.length)} active{" "}
+					{nonCompliantActiveKeys.length === 1 ? "key expires" : "keys expire"}{" "}
+					later than your organization's {maxLifetimeDays}-day maximum key
+					lifetime allows, or never. They keep working; set a compliant
+					expiration from each key's menu.
 				</div>
 			)}
 
@@ -1653,6 +1710,8 @@ export function ApiKeysList({
 
 			<ReactivateApiKeyDialog
 				apiKey={reactivateKey}
+				maxLifetimeDays={maxLifetimeDays}
+				mode={expiryDialogMode}
 				open={reactivateKey !== null}
 				onOpenChange={(open) => {
 					if (!open) {

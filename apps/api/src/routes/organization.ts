@@ -8,6 +8,11 @@ import {
 } from "@/lib/account-deletion.js";
 import { isUserHighRisk } from "@/lib/account-risk.js";
 import {
+	countNonCompliantApiKeys,
+	MAX_API_KEY_LIFETIME_DAYS,
+	MIN_API_KEY_LIFETIME_DAYS,
+} from "@/lib/api-key-lifetime.js";
+import {
 	getOrganizationDeletionBlockers,
 	ORGANIZATION_DELETE_IDLE_DAYS,
 	ORGANIZATION_DELETE_MAX_CREDITS,
@@ -195,6 +200,8 @@ const organizationSchema = z
 		defaultDeveloperPeriodUsageDurationUnit: z
 			.enum(["hour", "day", "week", "month"])
 			.nullable(),
+		// Maximum API key lifetime in days; null = no limit.
+		maxApiKeyLifetimeDays: z.number().int().nullable(),
 		// The authenticated user's role in this org. Populated by GET /orgs so the
 		// dashboard can gate org-level UI (e.g. hide org nav from project-scoped
 		// "developer" members). Omitted by single-org endpoints.
@@ -270,6 +277,17 @@ const updateOrganizationSchema = z.object({
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable().optional(),
 	ssoAutoJoinDomain: z.string().max(253).nullable().optional(),
 	webSearchEngine: z.enum(GATEWAY_WEB_SEARCH_ENGINE_IDS).nullable().optional(),
+	maxApiKeyLifetimeDays: z
+		.number()
+		.int()
+		.min(MIN_API_KEY_LIFETIME_DAYS)
+		.max(MAX_API_KEY_LIFETIME_DAYS)
+		.nullable()
+		.optional()
+		.openapi({
+			description:
+				"Maximum API key lifetime in days. New keys default to and must expire within it; existing keys are left unchanged. Null removes the limit. Setting a value requires the access control enterprise feature.",
+		}),
 	autoTopUpEnabled: z.boolean().optional(),
 	autoTopUpThreshold: z.number().min(5).optional(),
 	autoTopUpAmount: z
@@ -688,6 +706,7 @@ organization.openapi(updateOrganization, async (c) => {
 		smartRoutingConfig,
 		ssoAutoJoinDomain,
 		webSearchEngine,
+		maxApiKeyLifetimeDays,
 		autoTopUpEnabled,
 		autoTopUpThreshold,
 		autoTopUpAmount,
@@ -929,6 +948,22 @@ organization.openapi(updateOrganization, async (c) => {
 		}
 	}
 
+	// Key lifetime limits are an access control feature. Clearing stays allowed
+	// so a downgraded organization can drop a leftover limit.
+	if (
+		maxApiKeyLifetimeDays !== undefined &&
+		maxApiKeyLifetimeDays !== null &&
+		!hasOrganizationEnterpriseFeature(
+			userOrganization.organization,
+			"access_control",
+		)
+	) {
+		throw new HTTPException(403, {
+			message:
+				"A maximum API key lifetime is not included in your enterprise plan",
+		});
+	}
+
 	const updateData: any = {};
 	if (name !== undefined) {
 		updateData.name = name;
@@ -965,6 +1000,9 @@ organization.openapi(updateOrganization, async (c) => {
 	}
 	if (webSearchEngine !== undefined) {
 		updateData.webSearchEngine = webSearchEngine;
+	}
+	if (maxApiKeyLifetimeDays !== undefined) {
+		updateData.maxApiKeyLifetimeDays = maxApiKeyLifetimeDays;
 	}
 	if (autoTopUpEnabled !== undefined) {
 		updateData.autoTopUpEnabled = autoTopUpEnabled;
@@ -1175,6 +1213,27 @@ organization.openapi(updateOrganization, async (c) => {
 			resourceType: "organization",
 			resourceId: id,
 			metadata: { changes: autoTopUpChanges },
+		});
+	}
+
+	if (
+		maxApiKeyLifetimeDays !== undefined &&
+		maxApiKeyLifetimeDays !== oldOrg.maxApiKeyLifetimeDays
+	) {
+		await logAuditEvent({
+			organizationId: id,
+			userId: user.id,
+			action: "organization.api_key_lifetime.update",
+			resourceType: "organization",
+			resourceId: id,
+			metadata: {
+				changes: {
+					maxApiKeyLifetimeDays: {
+						old: oldOrg.maxApiKeyLifetimeDays,
+						new: maxApiKeyLifetimeDays,
+					},
+				},
+			},
 		});
 	}
 
@@ -2042,6 +2101,63 @@ organization.openapi(getCreditsRunway, async (c) => {
 		avgDailySpend7d: Math.round(avgDailySpend7d * 100) / 100,
 		runwayDays,
 		balance,
+	});
+});
+
+const getApiKeyLifetimeCompliance = createRoute({
+	method: "get",
+	path: "/{id}/api-key-lifetime",
+	request: {
+		params: z.object({ id: z.string() }),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						maxApiKeyLifetimeDays: z.number().int().nullable(),
+						nonCompliantKeyCount: z.number().int().openapi({
+							description:
+								"Active API keys that expire later than the maximum lifetime allows, or never. They keep working until changed.",
+						}),
+					}),
+				},
+			},
+			description: "API key lifetime policy and its compliance.",
+		},
+	},
+});
+
+organization.openapi(getApiKeyLifetimeCompliance, async (c) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { id } = c.req.param();
+	const membership = await db.query.userOrganization.findFirst({
+		where: { userId: { eq: user.id }, organizationId: { eq: id } },
+		with: { organization: true },
+	});
+	if (
+		!membership?.organization ||
+		membership.organization.status === "deleted"
+	) {
+		throw new HTTPException(404, { message: "Organization not found" });
+	}
+	if (!isOrganizationAdmin(membership.role)) {
+		throw new HTTPException(403, {
+			message:
+				"Only organization owners and admins can view API key lifetime compliance",
+		});
+	}
+
+	return c.json({
+		maxApiKeyLifetimeDays: membership.organization.maxApiKeyLifetimeDays,
+		nonCompliantKeyCount: await countNonCompliantApiKeys(
+			id,
+			membership.organization,
+		),
 	});
 });
 

@@ -2,6 +2,10 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	assertApiKeyReactivationAllowed,
+	loadApiKeyLifetimePolicy,
+} from "@/lib/api-key-lifetime.js";
 import { readApiKeyMask } from "@/lib/api-key-mask.js";
 import {
 	MAX_ORG_ACTIVITY_RANGE_DAYS,
@@ -804,6 +808,12 @@ v1Master.openapi(updateApiKey, async (c) => {
 		setPayload.description = updates.description;
 	}
 	if (updates.status !== undefined) {
+		if (updates.status === "active" && existing.status !== "active") {
+			assertApiKeyReactivationAllowed(
+				await loadApiKeyLifetimePolicy(masterKey.organizationId),
+				existing.expiresAt,
+			);
+		}
 		setPayload.status = updates.status;
 	}
 	if (nextLimitConfig) {

@@ -177,6 +177,37 @@ future, can be enabled and disabled freely without setting a new expiration.
 	instead of, reaching a spend cap.
 </Callout>
 
+### Maximum key lifetime
+
+<Callout type="info">
+	A maximum key lifetime is part of the Enterprise **access control** feature.
+	Contact us at contact@llmgateway.io to enable it for your organization.
+</Callout>
+
+Owners and admins can require every API key in the organization to expire on
+**Settings → Policies → Maximum API Key Lifetime**, or with
+`maxApiKeyLifetimeDays` (1–3650, `null` to remove) on `PATCH /orgs/{id}`. Every
+change is recorded in the [audit log](/features/audit-logs) as
+`organization.api_key_lifetime.update`. While a limit of _N_ days is set:
+
+- New keys, from the dashboard, the CLI login, or the [master key
+  API](/features/master-keys), default to expiring _N_ days after creation. A
+  later expiration is rejected with a `400`.
+- An expiration change cannot remove the expiration or move it more than _N_
+  days into the future.
+- Reactivating a key requires an expiration at most _N_ days away, from the
+  dashboard, bulk actions, or the master key API.
+- Rolling a key keeps its current expiration.
+
+Existing keys are **not** changed or disabled when you set or lower the limit. A
+key that never expires, or expires more than _N_ days from now, keeps working and
+is flagged **Exceeds max lifetime** on the API Keys page (`exceedsMaxLifetime` on
+`GET /keys/api`). The Policies page shows how many active keys are affected; set
+a compliant expiration from each key's **Set Expiration** action. The
+auto-managed Lounge key is exempt.
+
+Clearing the limit is always allowed, including after an Enterprise downgrade.
+
 ## Usage Limits
 
 Usage is tracked per API key on the API Keys page. Usage includes both costs
