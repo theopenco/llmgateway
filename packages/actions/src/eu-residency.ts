@@ -55,8 +55,9 @@ const EU_GCP_REGIONS = new Set([
 	"europe-west12",
 ]);
 
+/** An EU Google Cloud region or the Vertex `eu` multi-region. */
 export function isEuGcpRegion(region: string | null | undefined): boolean {
-	return region ? EU_GCP_REGIONS.has(region) : false;
+	return region ? region === "eu" || EU_GCP_REGIONS.has(region) : false;
 }
 
 // Cross-region inference profile prefixes of Bedrock model ids.
@@ -113,10 +114,6 @@ function isEuHost(host: string): boolean {
 	return getProviderLevelEuHosts().has(host);
 }
 
-function isEuGcpLocation(location: string): boolean {
-	return location === "eu" || EU_GCP_REGIONS.has(location);
-}
-
 /**
  * Whether an upstream URL runs inference in the EU. Checks the host, the
  * Vertex `locations/<region>` path segment and the Bedrock profile prefix in
@@ -137,7 +134,7 @@ export function isEuResidentUpstreamUrl(input: string | URL): boolean {
 		return false;
 	}
 	const location = /\/locations\/([^/]+)\//.exec(url.pathname)?.[1];
-	if (location !== undefined && !isEuGcpLocation(location)) {
+	if (location !== undefined && !isEuGcpRegion(location)) {
 		return false;
 	}
 	const bedrockModel = /\/model\/([^/]+)\//.exec(url.pathname)?.[1];
@@ -201,7 +198,7 @@ export function assertGatewayRegionConfig(
 		"LLM_VERTEX_OPENAI_REGION",
 	]) {
 		for (const value of splitEnvList(env[name])) {
-			if (!EU_GCP_REGIONS.has(value)) {
+			if (!isEuGcpRegion(value)) {
 				throw new Error(
 					`${name} must be an EU region when GATEWAY_REGION=eu (got "${value}")`,
 				);

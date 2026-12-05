@@ -153,6 +153,47 @@ function resolveWorkspaceScopedEndpoint(
 	return baseUrl.replace(REGION_WORKSPACE_ID_PLACEHOLDER, workspaceId);
 }
 
+const VERTEX_GLOBAL_BASE_URL = "https://aiplatform.googleapis.com";
+
+// Multi-region locations are served only by their REP host.
+const VERTEX_MULTI_REGIONS = new Set(["eu", "us"]);
+
+/**
+ * Vertex AI host of a location: the global host, a multi-region REP host
+ * (`https://aiplatform.eu.rep.googleapis.com`) or a regional host
+ * (`https://europe-west4-aiplatform.googleapis.com`).
+ */
+export function getVertexLocationBaseUrl(location: string): string {
+	if (location === "global") {
+		return VERTEX_GLOBAL_BASE_URL;
+	}
+	if (!isProviderHostnameLabel(location)) {
+		throw new ProviderConfigError(
+			`Vertex AI location "${location}" is invalid - must be 1-64 chars of letters, digits, or hyphens`,
+		);
+	}
+	return VERTEX_MULTI_REGIONS.has(location)
+		? `https://aiplatform.${location}.rep.googleapis.com`
+		: `https://${location}-aiplatform.googleapis.com`;
+}
+
+/**
+ * The location a Vertex mapping region pins. The default (`global`) pins
+ * nothing, so default traffic keeps the credential's or environment's own
+ * location.
+ */
+function getVertexMappingRegion(
+	provider: ProviderId,
+	region: string | undefined,
+): string | undefined {
+	if (provider !== "google-vertex" && provider !== "vertex-anthropic") {
+		return undefined;
+	}
+	const defaultRegion =
+		getProviderDefinition(provider)?.regionConfig?.defaultRegion;
+	return region && region !== defaultRegion ? region : undefined;
+}
+
 function buildVertexCompatibleEndpoint(
 	provider: "google-vertex" | "quartz",
 	url: string,
@@ -164,6 +205,7 @@ function buildVertexCompatibleEndpoint(
 	skipEnvVars?: boolean,
 	vertexTokenType?: VertexTokenType,
 	variant?: EnvVarVariant,
+	mappingRegion?: string,
 ): string {
 	const endpoint = stream ? "streamGenerateContent" : "generateContent";
 	const model = externalId ?? "gemini-3.1-flash-lite";
@@ -182,7 +224,11 @@ function buildVertexCompatibleEndpoint(
 					variant,
 				));
 	const region =
+		mappingRegion ??
 		credentialConfig?.region ??
+		(provider === "google-vertex"
+			? providerKeyOptions?.google_vertex_region
+			: undefined) ??
 		(skipEnvVars
 			? undefined
 			: getProviderEnvValue(
@@ -500,6 +546,24 @@ function resolveProviderEndpoint(
 		regionBaseUrl = endpointMap?.[region];
 	}
 
+	// Vertex location: a non-default mapping region first, then the
+	// credential's or key's region, then the environment.
+	const vertexMappingRegion = getVertexMappingRegion(provider, region);
+	const vertexAnthropicRegion =
+		provider === "vertex-anthropic"
+			? (vertexMappingRegion ??
+				credentialConfig?.region ??
+				providerKeyOptions?.vertex_anthropic_region ??
+				getProviderEnvValue(
+					"vertex-anthropic",
+					"region",
+					configIndex,
+					"global",
+					variant,
+				) ??
+				"global")
+			: undefined;
+
 	// A credential's base URL (e.g. a proxy) replaces any provider's default
 	// endpoint, exactly like an explicit one.
 	const explicitBaseUrl =
@@ -520,7 +584,6 @@ function resolveProviderEndpoint(
 			case "anthropic":
 			case "openai":
 			case "google-ai-studio":
-			case "google-vertex":
 			case "xiaomi":
 			case "runpod":
 			case "fal-ai":
@@ -531,6 +594,35 @@ function resolveProviderEndpoint(
 						getProviderDefaultBaseUrl(provider),
 					) ?? getProviderDefaultBaseUrl(provider);
 				break;
+			case "google-vertex": {
+				// A mapping or key region needs that location's own host, as does a
+				// credential or env multi-region (served only by its REP host).
+				// Other credential and env regions keep the global host as before.
+				const configuredRegion =
+					credentialConfig?.region ??
+					(skipEnvVars
+						? undefined
+						: getProviderEnvValue(
+								"google-vertex",
+								"region",
+								configIndex,
+								undefined,
+								variant,
+							));
+				const hostRegion =
+					vertexMappingRegion ??
+					providerKeyOptions?.google_vertex_region ??
+					(configuredRegion && VERTEX_MULTI_REGIONS.has(configuredRegion)
+						? configuredRegion
+						: undefined);
+				const vertexDefaultHost = hostRegion
+					? getVertexLocationBaseUrl(hostRegion)
+					: getProviderDefaultBaseUrl("google-vertex");
+				url =
+					envValueOrDefault("google-vertex", "baseUrl", vertexDefaultHost) ??
+					vertexDefaultHost;
+				break;
+			}
 			case "vertex-openai": {
 				const vertexOpenaiDefaultHost =
 					regionBaseUrl ?? "https://aiplatform.googleapis.com";
@@ -543,21 +635,9 @@ function resolveProviderEndpoint(
 				break;
 			}
 			case "vertex-anthropic": {
-				const vaDefaultRegion =
-					credentialConfig?.region ??
-					providerKeyOptions?.vertex_anthropic_region ??
-					getProviderEnvValue(
-						"vertex-anthropic",
-						"region",
-						configIndex,
-						"global",
-						variant,
-					) ??
-					"global";
-				const vaDefaultHost =
-					vaDefaultRegion === "global"
-						? "https://aiplatform.googleapis.com"
-						: `https://${vaDefaultRegion}-aiplatform.googleapis.com`;
+				const vaDefaultHost = getVertexLocationBaseUrl(
+					vertexAnthropicRegion ?? "global",
+				);
 				url =
 					envValueOrDefault("vertex-anthropic", "baseUrl", vaDefaultHost) ??
 					vaDefaultHost;
@@ -799,6 +879,7 @@ function resolveProviderEndpoint(
 			skipEnvVars,
 			vertexTokenType ?? (provider === "google-vertex" ? undefined : "api-key"),
 			variant,
+			vertexMappingRegion,
 		);
 	}
 
@@ -851,6 +932,7 @@ function resolveProviderEndpoint(
 				skipEnvVars,
 				vertexTokenType,
 				variant,
+				vertexMappingRegion,
 			);
 		case "vertex-openai": {
 			let projectId =
@@ -936,20 +1018,9 @@ function resolveProviderEndpoint(
 					}
 				}
 			}
-			// Same precedence as vaDefaultRegion above, which picks the host: the
-			// two must agree or the request goes to one region's host with another
-			// region in its path.
-			const vaRegion =
-				credentialConfig?.region ??
-				providerKeyOptions?.vertex_anthropic_region ??
-				getProviderEnvValue(
-					"vertex-anthropic",
-					"region",
-					configIndex,
-					"global",
-					variant,
-				) ??
-				"global";
+			// The host was picked from the same region: the two must agree or the
+			// request goes to one region's host with another region in its path.
+			const vaRegion = vertexAnthropicRegion ?? "global";
 
 			if (!vaProjectId) {
 				throw new Error(

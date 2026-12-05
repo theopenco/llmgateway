@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { getProviderDefinition } from "@llmgateway/models";
+
 import {
 	assertEuResidentUpstreamUrl,
 	assertGatewayRegionConfig,
@@ -8,7 +10,11 @@ import {
 	isEuGatewayMode,
 	isEuResidentUpstreamUrl,
 } from "./eu-residency.js";
-import { getProviderEndpoint } from "./get-provider-endpoint.js";
+import {
+	getProviderEndpoint,
+	getVertexLocationBaseUrl,
+	ProviderConfigError,
+} from "./get-provider-endpoint.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 
@@ -59,6 +65,46 @@ function mantle(region: string) {
 		undefined,
 		undefined,
 		"openai-chat-completions",
+	);
+}
+
+function gemini(region: string | undefined, options?: ProviderKeyOptions) {
+	return getProviderEndpoint(
+		"google-vertex",
+		undefined,
+		"gemini-3.5-flash",
+		"token",
+		false,
+		undefined,
+		undefined,
+		{ google_vertex_project_id: "p", ...options },
+		undefined,
+		undefined,
+		region,
+		true,
+		undefined,
+		"oauth",
+	);
+}
+
+function claude(
+	model: string,
+	region: string | undefined,
+	options?: ProviderKeyOptions,
+) {
+	return getProviderEndpoint(
+		"vertex-anthropic",
+		undefined,
+		model,
+		JSON.stringify({ project_id: "p" }),
+		false,
+		undefined,
+		undefined,
+		options,
+		undefined,
+		undefined,
+		region,
+		true,
 	);
 }
 
@@ -226,6 +272,137 @@ describe("getProviderEndpoint in EU mode", () => {
 	);
 });
 
+describe("Vertex regions", () => {
+	const geminiUrl = (host: string, location: string) =>
+		`https://${host}/v1/projects/p/locations/${location}/publishers/google/models/gemini-3.5-flash:generateContent`;
+	const claudeUrl = (host: string, location: string, model: string) =>
+		`https://${host}/v1/projects/p/locations/${location}/publishers/anthropic/models/${model}:rawPredict`;
+	const EU_REP_HOST = "aiplatform.eu.rep.googleapis.com";
+
+	function vertexEnv(anthropicRegion?: string) {
+		vi.stubEnv("LLM_VERTEX_ANTHROPIC_REGION", anthropicRegion);
+	}
+
+	it.each(["google-vertex", "vertex-anthropic"])(
+		"lists %s regions whose hosts match the endpoint builder",
+		(providerId) => {
+			const regionConfig = getProviderDefinition(providerId)?.regionConfig;
+			for (const { id } of regionConfig?.regions ?? []) {
+				expect(regionConfig?.endpointMap[id]).toBe(
+					getVertexLocationBaseUrl(id),
+				);
+			}
+			expect(regionConfig?.endpointMap.eu).toBe(`https://${EU_REP_HOST}`);
+		},
+	);
+
+	it("rejects a location that is not a hostname label", () => {
+		expect(() => getVertexLocationBaseUrl("evil.example.com/")).toThrow(
+			ProviderConfigError,
+		);
+	});
+
+	it("keeps the default deployments unchanged outside EU mode", () => {
+		vertexEnv();
+		for (const region of [undefined, "global"]) {
+			expect(gemini(region)).toBe(
+				geminiUrl("aiplatform.googleapis.com", "global"),
+			);
+			expect(claude("claude-opus-4-7", region)).toBe(
+				claudeUrl("aiplatform.googleapis.com", "global", "claude-opus-4-7"),
+			);
+		}
+	});
+
+	it("keeps the env and credential location for default traffic", () => {
+		vertexEnv("us-east5");
+		expect(claude("claude-opus-4-7", "global")).toBe(
+			claudeUrl(
+				"us-east5-aiplatform.googleapis.com",
+				"us-east5",
+				"claude-opus-4-7",
+			),
+		);
+		vertexEnv();
+		expect(
+			claude("claude-opus-4-7", "global", {
+				env_config: { region: "us-east5" },
+			}),
+		).toBe(
+			claudeUrl(
+				"us-east5-aiplatform.googleapis.com",
+				"us-east5",
+				"claude-opus-4-7",
+			),
+		);
+	});
+
+	it("routes a regional mapping to its location's host", () => {
+		vertexEnv("us-east5");
+		expect(gemini("eu")).toBe(geminiUrl(EU_REP_HOST, "eu"));
+		expect(claude("claude-opus-4-7", "eu")).toBe(
+			claudeUrl(EU_REP_HOST, "eu", "claude-opus-4-7"),
+		);
+		expect(
+			claude("claude-sonnet-4-6", "europe-west1", {
+				env_config: { region: "us-east5" },
+			}),
+		).toBe(
+			claudeUrl(
+				"europe-west1-aiplatform.googleapis.com",
+				"europe-west1",
+				"claude-sonnet-4-6",
+			),
+		);
+	});
+
+	it("routes a key's region option to its location's host", () => {
+		vertexEnv();
+		expect(gemini(undefined, { google_vertex_region: "eu" })).toBe(
+			geminiUrl(EU_REP_HOST, "eu"),
+		);
+		expect(
+			claude("claude-opus-4-7", undefined, { vertex_anthropic_region: "eu" }),
+		).toBe(claudeUrl(EU_REP_HOST, "eu", "claude-opus-4-7"));
+	});
+
+	it("resolves EU locations in EU mode", () => {
+		euMode();
+		vertexEnv();
+		expect(gemini("eu")).toBe(geminiUrl(EU_REP_HOST, "eu"));
+		expect(claude("claude-opus-4-7", "eu")).toBe(
+			claudeUrl(EU_REP_HOST, "eu", "claude-opus-4-7"),
+		);
+		expect(claude("claude-sonnet-4-6", "europe-west1")).toBe(
+			claudeUrl(
+				"europe-west1-aiplatform.googleapis.com",
+				"europe-west1",
+				"claude-sonnet-4-6",
+			),
+		);
+	});
+
+	it.each([undefined, "global"])(
+		"never resolves the global endpoint in EU mode (region %s)",
+		(region) => {
+			euMode();
+			vertexEnv();
+			expect(() => gemini(region)).toThrow(EuResidencyError);
+			expect(() => claude("claude-opus-4-7", region)).toThrow(EuResidencyError);
+		},
+	);
+
+	it("refuses a non-EU key region in EU mode", () => {
+		euMode();
+		vertexEnv();
+		expect(() =>
+			claude("claude-opus-4-7", undefined, {
+				vertex_anthropic_region: "us-east5",
+			}),
+		).toThrow(EuResidencyError);
+	});
+});
+
 describe("assertGatewayRegionConfig", () => {
 	it("accepts unset, us and eu", () => {
 		expect(() => assertGatewayRegionConfig({})).not.toThrow();
@@ -271,6 +448,7 @@ describe("assertGatewayRegionConfig", () => {
 			assertGatewayRegionConfig({
 				GATEWAY_REGION: "eu",
 				LLM_GOOGLE_VERTEX_REGION: "europe-west4",
+				LLM_VERTEX_ANTHROPIC_REGION: "eu",
 				LLM_AWS_BEDROCK_REGION: "eu.",
 				LLM_AWS_BEDROCK_BASE_URL:
 					"https://bedrock-runtime.eu-central-1.amazonaws.com",
