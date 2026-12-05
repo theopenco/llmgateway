@@ -9,34 +9,22 @@ import {
 	iamRuleValueSchema,
 	validateIamRuleInput,
 } from "@/lib/iam-rules.js";
+import {
+	budgetFromRow,
+	budgetInputSchema,
+	normalizeBudgetInput,
+	requireOrganizationTeamsFeature,
+	saveTeamBudget,
+} from "@/lib/member-budgets.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import {
-	and,
-	apiKeyPeriodDurationUnits,
-	cdb,
-	db,
-	eq,
-	isNull,
-	isValidApiKeyPeriodDuration,
-	sql,
-	tables,
-} from "@llmgateway/db";
-import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
+import { and, cdb, db, eq, isNull, sql, tables } from "@llmgateway/db";
 
 import type { ServerTypes } from "@/vars.js";
 
 export const organizationTeams = new OpenAPIHono<ServerTypes>();
 
-const periodUnitSchema = z.enum(apiKeyPeriodDurationUnits);
-const budgetSchema = z.object({
-	maxApiKeys: z.number().int().min(0).nullable(),
-	usageLimit: z.string().nullable(),
-	periodUsageLimit: z.string().nullable(),
-	periodUsageDurationValue: z.number().int().positive().nullable(),
-	periodUsageDurationUnit: periodUnitSchema.nullable(),
-});
 const projectSchema = z.object({ id: z.string(), name: z.string() });
 const memberSchema = z.object({
 	id: z.string(),
@@ -59,7 +47,7 @@ const teamSchema = z.object({
 	isDefault: z.boolean(),
 	createdAt: z.date(),
 	updatedAt: z.date(),
-	budget: budgetSchema,
+	budget: budgetInputSchema,
 	projects: z.array(projectSchema),
 	members: z.array(memberSchema),
 	iamRules: z.array(iamRuleSchema),
@@ -120,83 +108,6 @@ async function requireOrganizationAdmin(
 	return { membership };
 }
 
-function requireEnterprise(
-	organizationId: string,
-	organization: OrganizationAdminContext["membership"]["organization"],
-): void {
-	if (
-		!hasOrganizationEnterpriseFeature(
-			organization && { ...organization, id: organizationId },
-			"access_control",
-		)
-	) {
-		throw new HTTPException(403, {
-			message: "Organization teams are not included in your enterprise plan",
-		});
-	}
-}
-
-function normalizeLimit(value: string | null): string | null {
-	if (value === null || value.trim() === "") {
-		return null;
-	}
-	const normalized = value.trim();
-	// Validate as a non-negative decimal string WITHOUT coercing through Number:
-	// the column is a Postgres numeric, and Number() accepts forms ("0x10",
-	// "1e3") the column rejects, turning a bad request into a 500.
-	if (!/^\d+(\.\d+)?$/.test(normalized)) {
-		throw new HTTPException(400, {
-			message: "Budget limits must be non-negative numbers",
-		});
-	}
-	return normalized;
-}
-
-function normalizeBudget(body: z.infer<typeof budgetSchema>) {
-	const usageLimit = normalizeLimit(body.usageLimit);
-	const periodUsageLimit = normalizeLimit(body.periodUsageLimit);
-	const hasPeriod =
-		periodUsageLimit !== null ||
-		body.periodUsageDurationValue !== null ||
-		body.periodUsageDurationUnit !== null;
-	if (
-		hasPeriod &&
-		(periodUsageLimit === null ||
-			body.periodUsageDurationValue === null ||
-			body.periodUsageDurationUnit === null)
-	) {
-		throw new HTTPException(400, {
-			message: "A period spend limit requires both a duration value and unit",
-		});
-	}
-	if (
-		hasPeriod &&
-		!isValidApiKeyPeriodDuration(
-			body.periodUsageDurationValue!,
-			body.periodUsageDurationUnit!,
-		)
-	) {
-		throw new HTTPException(400, { message: "Invalid period duration" });
-	}
-	return {
-		maxApiKeys: body.maxApiKeys,
-		usageLimit,
-		periodUsageLimit,
-		periodUsageDurationValue: hasPeriod ? body.periodUsageDurationValue : null,
-		periodUsageDurationUnit: hasPeriod ? body.periodUsageDurationUnit : null,
-	};
-}
-
-function budgetFromTeam(team: typeof tables.organizationTeam.$inferSelect) {
-	return {
-		maxApiKeys: team.maxApiKeys,
-		usageLimit: team.usageLimit,
-		periodUsageLimit: team.periodUsageLimit,
-		periodUsageDurationValue: team.periodUsageDurationValue,
-		periodUsageDurationUnit: team.periodUsageDurationUnit,
-	};
-}
-
 const teamRelations = {
 	projects: {
 		with: {
@@ -224,7 +135,7 @@ function shapeTeam(team: Awaited<ReturnType<typeof findTeams>>[number]) {
 		isDefault: team.isDefault,
 		createdAt: team.createdAt,
 		updatedAt: team.updatedAt,
-		budget: budgetFromTeam(team),
+		budget: budgetFromRow(team),
 		projects: team.projects
 			.filter((entry) => entry.project && entry.project.status !== "deleted")
 			.map((entry) => ({ id: entry.project!.id, name: entry.project!.name })),
@@ -326,7 +237,7 @@ organizationTeams.openapi(createTeam, async (c) => {
 		user.id,
 		organizationId,
 	);
-	requireEnterprise(organizationId, membership.organization);
+	requireOrganizationTeamsFeature(organizationId, membership.organization);
 	const name = c.req.valid("json").name.trim();
 	await assertUniqueName(organizationId, name);
 	const [team] = await cdb
@@ -399,7 +310,7 @@ organizationTeams.openapi(updateTeam, async (c) => {
 		user.id,
 		organizationId,
 	);
-	requireEnterprise(organizationId, membership.organization);
+	requireOrganizationTeamsFeature(organizationId, membership.organization);
 	const current = await loadTeam(organizationId, teamId);
 	const name = c.req.valid("json").name.trim();
 	await assertUniqueName(organizationId, name, teamId);
@@ -492,7 +403,7 @@ organizationTeams.openapi(replaceProjects, async (c) => {
 		user.id,
 		organizationId,
 	);
-	requireEnterprise(organizationId, membership.organization);
+	requireOrganizationTeamsFeature(organizationId, membership.organization);
 	const current = await loadTeam(organizationId, teamId);
 	const projectIds = [...new Set(c.req.valid("json").projectIds)];
 	const projects = projectIds.length
@@ -543,7 +454,7 @@ const updateBudget = createRoute({
 	path: "/{organizationId}/teams/{teamId}/budget",
 	request: {
 		params: z.object({ organizationId: z.string(), teamId: z.string() }),
-		body: { content: { "application/json": { schema: budgetSchema } } },
+		body: { content: { "application/json": { schema: budgetInputSchema } } },
 	},
 	responses: {
 		200: {
@@ -564,25 +475,14 @@ organizationTeams.openapi(updateBudget, async (c) => {
 		user.id,
 		organizationId,
 	);
-	requireEnterprise(organizationId, membership.organization);
+	requireOrganizationTeamsFeature(organizationId, membership.organization);
 	const current = await loadTeam(organizationId, teamId);
-	const budget = normalizeBudget(c.req.valid("json"));
-	await cdb
-		.update(tables.organizationTeam)
-		.set(budget)
-		.where(
-			and(
-				eq(tables.organizationTeam.id, teamId),
-				eq(tables.organizationTeam.organizationId, organizationId),
-			),
-		);
-	await logAuditEvent({
+	await saveTeamBudget({
 		organizationId,
-		userId: user.id,
-		action: "organization_team.budget_update",
-		resourceType: "organization_team",
-		resourceId: teamId,
-		metadata: { changes: { budget: { old: current.budget, new: budget } } },
+		actorUserId: user.id,
+		teamId,
+		current: current.budget,
+		budget: normalizeBudgetInput(c.req.valid("json")),
 	});
 	return c.json({ team: await loadTeam(organizationId, teamId) });
 });
@@ -629,7 +529,7 @@ organizationTeams.openapi(setDefault, async (c) => {
 		user.id,
 		organizationId,
 	);
-	requireEnterprise(organizationId, membership.organization);
+	requireOrganizationTeamsFeature(organizationId, membership.organization);
 	const current = await loadTeam(organizationId, teamId);
 	const { isDefault, assignUnassignedDevelopers } = c.req.valid("json");
 	if (assignUnassignedDevelopers && !isDefault) {
@@ -728,7 +628,7 @@ organizationTeams.openapi(assignMember, async (c) => {
 		throw new HTTPException(404, { message: "Member not found" });
 	}
 	if (teamId) {
-		requireEnterprise(organizationId, membership.organization);
+		requireOrganizationTeamsFeature(organizationId, membership.organization);
 		if (member.role !== "developer") {
 			throw new HTTPException(400, {
 				message: "Only developers can belong to an organization team",
@@ -812,7 +712,7 @@ organizationTeams.openapi(createIamRule, async (c) => {
 		user.id,
 		organizationId,
 	);
-	requireEnterprise(organizationId, membership.organization);
+	requireOrganizationTeamsFeature(organizationId, membership.organization);
 	await loadTeam(organizationId, teamId);
 	const data = c.req.valid("json");
 	validateIamRuleInput(data);
@@ -865,7 +765,7 @@ organizationTeams.openapi(updateIamRule, async (c) => {
 		user.id,
 		organizationId,
 	);
-	requireEnterprise(organizationId, membership.organization);
+	requireOrganizationTeamsFeature(organizationId, membership.organization);
 	await loadTeam(organizationId, teamId);
 	const current = await db.query.organizationTeamIamRule.findFirst({
 		where: { id: { eq: ruleId }, teamId: { eq: teamId } },
@@ -926,7 +826,7 @@ organizationTeams.openapi(deleteIamRule, async (c) => {
 		user.id,
 		organizationId,
 	);
-	requireEnterprise(organizationId, membership.organization);
+	requireOrganizationTeamsFeature(organizationId, membership.organization);
 	await loadTeam(organizationId, teamId);
 	const [rule] = await cdb
 		.delete(tables.organizationTeamIamRule)
