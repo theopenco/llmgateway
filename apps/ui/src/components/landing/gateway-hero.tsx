@@ -57,15 +57,14 @@ export function GatewayHero() {
 							aria-level={1}
 							className="mt-4 font-display text-[2.6rem] font-semibold leading-[1.04] tracking-tight text-foreground text-balance sm:text-5xl xl:text-6xl"
 						>
-							The LLM gateway
+							One API.
 							<span className="block text-blue-600 dark:text-blue-400">
-								for every model you ship
+								Every AI model.
 							</span>
 						</p>
 						<p className="mt-5 max-w-xl text-base text-muted-foreground text-pretty md:text-lg">
-							Put OpenAI, Anthropic, Google and {MARKETING_STATS.providers}{" "}
-							providers behind one key. See what every request costs, cap spend
-							before it runs, and fail over when a provider goes down.
+							Call OpenAI, Anthropic, Google and {MARKETING_STATS.providers}{" "}
+							providers with one key. Costs, spend limits and failover built in.
 						</p>
 						<div className="mt-8 flex flex-wrap items-center gap-3">
 							<HeroCta appearance="solid" />
