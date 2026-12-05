@@ -12,6 +12,53 @@ export function isPublicSuffix(domain: string): boolean {
 	return getPublicSuffix(domain, { allowPrivateDomains: true }) === domain;
 }
 
+/**
+ * Whether the email's domain is covered by a comma-separated SSO domain list,
+ * using the same suffix semantics as Better Auth's `domainMatches`: an exact
+ * match, or the email domain is a subdomain of a listed domain.
+ */
+export function isEmailOnSsoDomains(
+	email: string,
+	domainList: string,
+): boolean {
+	const at = email.lastIndexOf("@");
+	if (at < 0) {
+		return false;
+	}
+	const emailDomain = email
+		.slice(at + 1)
+		.trim()
+		.toLowerCase();
+	if (!emailDomain) {
+		return false;
+	}
+	return domainList
+		.split(",")
+		.map((domain) => domain.trim().toLowerCase())
+		.filter(Boolean)
+		.some(
+			(domain) => emailDomain === domain || emailDomain.endsWith(`.${domain}`),
+		);
+}
+
+/**
+ * Whether an SSO connection may vouch for an IdP-asserted email. An org runs
+ * its own IdP, which can assert any address; only addresses on the connection's
+ * DNS-verified domains are the org's to vouch for. Anything else must not be
+ * treated as verified or used to accept invites addressed to that email.
+ */
+export function isSsoAssertedEmailTrusted(
+	provider: { domain: string; domainVerified: boolean } | null | undefined,
+	email: string | null | undefined,
+): boolean {
+	return (
+		!!provider &&
+		!!email &&
+		provider.domainVerified &&
+		isEmailOnSsoDomains(email, provider.domain)
+	);
+}
+
 // Better Auth's SSO plugin matches a connection's domains by suffix, so a claim
 // on acme.com also captures users at eu.acme.com and vice versa.
 export function ssoDomainsOverlap(a: string, b: string): boolean {
