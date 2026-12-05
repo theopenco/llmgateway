@@ -1138,12 +1138,16 @@ team.openapi(updateMemberBudget, async (c) => {
 	}
 
 	// Mirror the role/remove endpoints: admins may not touch owners (a 0 budget
-	// would break an owner's gateway requests and key creation).
-	if (userOrganization.role === "admin" && targetMember.role === "owner") {
-		throw new HTTPException(403, {
-			message: "Admins cannot modify owner budgets",
-		});
-	}
+	// would break an owner's gateway requests and key creation). Re-checked on
+	// the locked row in case the role changed meanwhile.
+	const assertCanManage = (member: { role: string }) => {
+		if (userOrganization.role === "admin" && member.role === "owner") {
+			throw new HTTPException(403, {
+				message: "Admins cannot modify owner budgets",
+			});
+		}
+	};
+	assertCanManage(targetMember);
 
 	const nextBudget = normalizeBudgetInput(body);
 	const updatedMember = await saveMemberBudget({
@@ -1151,7 +1155,10 @@ team.openapi(updateMemberBudget, async (c) => {
 		actorUserId: authUser.id,
 		memberId,
 		targetUserEmail: targetMember.user?.email,
-		resolve: () => nextBudget,
+		resolve: (_current, row) => {
+			assertCanManage(row);
+			return nextBudget;
+		},
 	});
 
 	const memberProjects = isProjectScopedRole(updatedMember.role)

@@ -1762,19 +1762,20 @@ v1Master.openapi(updateMemberBudget, async (c) => {
 
 	const membership = await loadMemberForOrg(member, masterKey.organizationId);
 	// A 0 budget would break an owner's gateway requests and key creation.
-	assertIssuerCanManageMember(
-		masterKey,
-		membership,
-		"Admin-issued master keys cannot modify owner budgets",
-	);
+	const ownerBudgetMessage =
+		"Admin-issued master keys cannot modify owner budgets";
+	assertIssuerCanManageMember(masterKey, membership, ownerBudgetMessage);
 
 	const updated = await saveMemberBudget({
 		organizationId: masterKey.organizationId,
 		actorUserId: masterKey.createdBy,
 		memberId: membership.id,
 		targetUserEmail: membership.user?.email,
-		resolve: (current) =>
-			normalizeBudgetInput(mergeBudgetPatch(current, patch)),
+		resolve: (current, row) => {
+			// Re-check on the locked row in case the role changed meanwhile.
+			assertIssuerCanManageMember(masterKey, row, ownerBudgetMessage);
+			return normalizeBudgetInput(mergeBudgetPatch(current, patch));
+		},
 	});
 
 	return c.json(await serializeMemberBudget({ ...membership, ...updated }));
@@ -1916,19 +1917,19 @@ v1Master.openapi(updateTeamBudget, async (c) => {
 		masterKey.organizationId,
 	);
 	requireOrganizationTeamsFeature(masterKey.organizationId, organization);
-	await saveTeamBudget({
+	const updated = await saveTeamBudget({
 		organizationId: masterKey.organizationId,
 		actorUserId: masterKey.createdBy,
 		teamId: id,
 		resolve: (current) =>
 			normalizeBudgetInput(mergeBudgetPatch(current, patch)),
 	});
-
-	return c.json({
-		team: serializeTeamForMaster(
-			await loadTeamForOrg(id, masterKey.organizationId),
-		),
+	const members = await db.query.userOrganization.findMany({
+		where: { teamId: { eq: id } },
+		columns: { id: true },
 	});
+
+	return c.json({ team: serializeTeamForMaster({ ...updated, members }) });
 });
 
 // Custom providers are BYOK provider keys with `provider: "custom"`, addressed

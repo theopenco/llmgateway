@@ -393,7 +393,11 @@ export async function saveMemberBudget(params: {
 	actorUserId: string;
 	memberId: string;
 	targetUserEmail?: string;
-	resolve: (current: BudgetConfig) => BudgetConfig;
+	/** Runs under the row lock; may throw to reject based on the locked row. */
+	resolve: (
+		current: BudgetConfig,
+		row: typeof tables.userOrganization.$inferSelect,
+	) => BudgetConfig;
 }) {
 	const { organizationId, actorUserId, memberId, resolve } = params;
 	const { previous, updated } = await db.transaction(async (tx) => {
@@ -412,7 +416,7 @@ export async function saveMemberBudget(params: {
 		}
 		const [row] = await tx
 			.update(tables.userOrganization)
-			.set(resolve(budgetFromRow(current)))
+			.set(resolve(budgetFromRow(current), current))
 			.where(eq(tables.userOrganization.id, memberId))
 			.returning();
 		return { previous: current, updated: row };

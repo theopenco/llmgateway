@@ -9,7 +9,7 @@ import {
 	swrWrap,
 	waitForSwrMirrorWrites,
 } from "@llmgateway/cache";
-import { cdb, db, eq, getTableName, tables } from "@llmgateway/db";
+import { cdb, db, eq, getTableName, sql, tables } from "@llmgateway/db";
 import {
 	getApiKeyFingerprint,
 	hashApiKeyForStorage,
@@ -191,6 +191,23 @@ describe("v1/master member and team budgets", () => {
 		});
 	}
 
+	// Wait until `count` connections of this test database block on a lock.
+	async function waitForLockWaiters(count: number) {
+		const deadline = Date.now() + 10_000;
+		for (;;) {
+			const waiting = await db.execute<{ count: number }>(
+				sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+			);
+			if (waiting.rows[0]?.count === count) {
+				return;
+			}
+			if (Date.now() > deadline) {
+				throw new Error(`expected ${count} requests blocked on row locks`);
+			}
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+	}
+
 	async function teamRow(id: string) {
 		return await db.query.organizationTeam.findFirst({
 			where: { id: { eq: id } },
@@ -315,12 +332,35 @@ describe("v1/master member and team budgets", () => {
 		});
 
 		test("concurrent partial PATCHes keep each other's fields", async () => {
-			const results = await Promise.all([
-				request(`/members/${DEV_UO_ID}/budget`, "PATCH", { usageLimit: "25" }),
-				request(`/members/${DEV_UO_ID}/budget`, "PATCH", { maxApiKeys: 3 }),
-				request(`/teams/${TEAM_ID}/budget`, "PATCH", { usageLimit: "30" }),
-				request(`/teams/${TEAM_ID}/budget`, "PATCH", { maxApiKeys: 2 }),
-			]);
+			// Hold both rows locked until all four requests are blocked on them.
+			// A handler that read its snapshot before locking would then write
+			// stale fields back once released; a locked read-merge-write cannot.
+			let pending: Array<Response | Promise<Response>> = [];
+			await db.transaction(async (tx) => {
+				await tx
+					.select()
+					.from(tables.userOrganization)
+					.where(eq(tables.userOrganization.id, DEV_UO_ID))
+					.for("update");
+				await tx
+					.select()
+					.from(tables.organizationTeam)
+					.where(eq(tables.organizationTeam.id, TEAM_ID))
+					.for("update");
+
+				pending = [
+					request(`/members/${DEV_UO_ID}/budget`, "PATCH", {
+						usageLimit: "25",
+					}),
+					request(`/members/${DEV_UO_ID}/budget`, "PATCH", { maxApiKeys: 3 }),
+					request(`/teams/${TEAM_ID}/budget`, "PATCH", { usageLimit: "30" }),
+					request(`/teams/${TEAM_ID}/budget`, "PATCH", { maxApiKeys: 2 }),
+				];
+
+				await waitForLockWaiters(4);
+			});
+
+			const results = await Promise.all(pending);
 			expect(results.map((res) => res.status)).toEqual([200, 200, 200, 200]);
 			expect(await memberRow(DEV_UO_ID)).toMatchObject({
 				usageLimit: "25",
@@ -421,6 +461,32 @@ describe("v1/master member and team budgets", () => {
 				where: { action: { eq: "team_member.budget_update" } },
 			});
 			expect(audit?.userId).toBe(ADMIN_USER_ID);
+		});
+
+		test("admin-issued key is rejected if the member became owner before the write", async () => {
+			let pending: Response | Promise<Response> | undefined;
+			await db.transaction(async (tx) => {
+				await tx
+					.select()
+					.from(tables.userOrganization)
+					.where(eq(tables.userOrganization.id, DEV_UO_ID))
+					.for("update");
+				pending = request(
+					`/members/${DEV_UO_ID}/budget`,
+					"PATCH",
+					{ usageLimit: "0" },
+					adminToken,
+				);
+				await waitForLockWaiters(1);
+				await tx
+					.update(tables.userOrganization)
+					// Only developers may belong to a team.
+					.set({ role: "owner", teamId: null })
+					.where(eq(tables.userOrganization.id, DEV_UO_ID));
+			});
+
+			expect((await pending!).status).toBe(403);
+			expect((await memberRow(DEV_UO_ID))?.usageLimit).toBeNull();
 		});
 
 		test("cannot read or modify another organization's member", async () => {
