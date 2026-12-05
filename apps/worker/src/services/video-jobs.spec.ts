@@ -4,12 +4,19 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { models } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import {
+	estimateVideoCostUsd,
+	estimateVideoInputDurationSeconds,
+} from "@llmgateway/shared/video-generation-config";
 
 import {
 	processPendingVideoJobs,
 	processPendingWebhookDeliveries,
 } from "./video-jobs.js";
+
+import type { ModelDefinition } from "@llmgateway/models";
 
 const projectId = "video-billing-project";
 const organizationId = "video-billing-org";
@@ -1079,6 +1086,52 @@ test(
 test(
 	"keeps a legacy quarantine unbilled until it is released to the fallback",
 	testLegacyQuarantineRelease,
+);
+
+test.each([
+	{ model: "seedance-2-0", inputSeconds: 15, expected: 2.8728 },
+	{ model: "seedance-2-5", inputSeconds: 30, expected: 7.85808 },
+])(
+	"$model reference-video fallback bills the reserved input seconds",
+	async ({ model, inputSeconds, expected }) => {
+		await createJob({ model, hasVideoInput: true });
+		const definition = (models as readonly ModelDefinition[]).find(
+			(item) => item.id === model,
+		)!;
+		const mapping = definition.providers.find(
+			(provider) => provider.providerId === "bytedance",
+		)!;
+		const reservedInputSeconds = estimateVideoInputDurationSeconds(
+			mapping,
+			true,
+			definition.maxVideoDurationSeconds,
+		);
+		expect(reservedInputSeconds).toBe(inputSeconds);
+		await db
+			.update(tables.videoJob)
+			.set({
+				upstreamStatusResponse: {
+					status: "succeeded",
+					llmgateway_billing_pending: true,
+					llmgateway_billing_retry_count: 11,
+				},
+				callbackUrl: "https://example.com/webhook",
+				callbackSecret: "test-secret",
+				callbackStatus: "pending",
+			})
+			.where(eq(tables.videoJob.id, jobId));
+		respond({
+			status: "succeeded",
+			content: { video_url: "https://example.com/generated.mp4" },
+		});
+		await processPendingVideoJobs();
+		// (4s output + input upper bound) × the per-second list price: the same
+		// figure the gateway reserved at submission.
+		await expectBilledOnceFromListPrice(expected);
+		expect(
+			estimateVideoCostUsd(mapping, "720p", 4, 0, reservedInputSeconds),
+		).toBeCloseTo(expected, 6);
+	},
 );
 
 async function testBillingRetryCounter() {
