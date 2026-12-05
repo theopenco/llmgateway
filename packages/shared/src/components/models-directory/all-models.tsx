@@ -1399,8 +1399,8 @@ export function AllModels({
 	const urlCategory = searchParams.get("category");
 
 	// The status chips are single-select: `?status=` holds at most one value.
-	// Legacy `?deactivated=true` links map onto the Deactivated chip so old
-	// URLs keep working. No param means the default view (no status filter).
+	// A legacy `?deactivated=true` link keeps its inclusive "show deactivated
+	// too" view unless an explicit status chip is also set.
 	function getStatusFilterFromUrl(
 		searchParams: URLSearchParams,
 	): ModelMappingStatus | null {
@@ -1408,7 +1408,7 @@ export function AllModels({
 		if (status && isModelMappingStatus(status) && status !== "active") {
 			return status;
 		}
-		return searchParams.get("deactivated") === "true" ? "deactivated" : null;
+		return null;
 	}
 
 	const [filters, setFilters] = useState(() => {
@@ -1446,6 +1446,9 @@ export function AllModels({
 			capabilities,
 			selectedProvider: searchParams.get("provider") ?? "all",
 			status: getStatusFilterFromUrl(searchParams),
+			showDeactivated:
+				searchParams.get("deactivated") === "true" &&
+				getStatusFilterFromUrl(searchParams) === null,
 			source: searchParams.get("source") ?? "all",
 			eligibleOnly: searchParams.get("eligibility") === "eligible",
 			inputPrice: {
@@ -1578,7 +1581,7 @@ export function AllModels({
 
 	const setStatusFilter = useCallback(
 		(status: ModelMappingStatus | null) => {
-			setFilters((prev) => ({ ...prev, status }));
+			setFilters((prev) => ({ ...prev, status, showDeactivated: false }));
 			updateUrlWithFilters({
 				status: status ?? undefined,
 				deactivated: undefined,
@@ -1599,7 +1602,7 @@ export function AllModels({
 					mapping,
 					{
 						status: filters.status,
-						showDeactivated: false,
+						showDeactivated: filters.showDeactivated,
 						eligibleOnly: filters.eligibleOnly,
 					},
 					now,
@@ -1611,7 +1614,13 @@ export function AllModels({
 			totalModelCount: visibleModelCount,
 			totalProviderCount: providers.length,
 		};
-	}, [models, providers, filters.status, filters.eligibleOnly]);
+	}, [
+		models,
+		providers,
+		filters.status,
+		filters.showDeactivated,
+		filters.eligibleOnly,
+	]);
 
 	const modelsWithProviders: ModelWithProviders[] = useMemo(() => {
 		const now = new Date();
@@ -1631,16 +1640,42 @@ export function AllModels({
 				// Filter out deprecated provider mappings, plus deactivated ones
 				// unless the visitor opted into seeing them; with a status chip
 				// active only mappings of exactly that status remain
-				const visibleMappings = model.mappings.filter((mapping) =>
-					isVisibleMapping(
-						mapping,
-						{
-							status: filters.status,
-							showDeactivated: false,
-							eligibleOnly: filters.eligibleOnly,
-						},
-						now,
-					),
+				const visibleMappings = model.mappings.filter(
+					(mapping) =>
+						providerRowPassesFilters(model, mapping, {
+							providerFilter:
+								filters.selectedProvider === "all"
+									? null
+									: filters.selectedProvider,
+							capabilities: filters.capabilities,
+							categoryFilter,
+							category: filters.category,
+						}) &&
+						withinBounds(
+							inputPriceInUnit(mapping, priceUnit),
+							filters.inputPrice.min,
+							filters.inputPrice.max,
+						) &&
+						withinBounds(
+							outputPriceInUnit(mapping, priceUnit),
+							filters.outputPrice.min,
+							filters.outputPrice.max,
+						) &&
+						withinBounds(
+							mapping.contextSize ?? null,
+							filters.contextSize.min,
+							filters.contextSize.max,
+						) &&
+						(!priceUnit || minUnitPrice(mapping, priceUnit) !== null) &&
+						isVisibleMapping(
+							mapping,
+							{
+								status: filters.status,
+								showDeactivated: filters.showDeactivated,
+								eligibleOnly: filters.eligibleOnly,
+							},
+							now,
+						),
 				);
 
 				return {
@@ -1665,19 +1700,22 @@ export function AllModels({
 				)
 			: baseModels;
 
-		// Fuzzy search: token-based, accent-insensitive, ignores punctuation.
+		// Fuzzy search: token-based, accent-insensitive, ignores punctuation,
+		// and keeps non-Latin letters, marks (e.g. Devanagari vowel signs) and
+		// digits searchable. Only the Latin combining accents are stripped.
 		// The query only needs tokenizing once, not once per model.
+		const nonAlphanumeric = new RegExp("[^\\p{L}\\p{M}\\p{N}]", "gu");
 		const normalize = (str: string) =>
 			str
 				.toLowerCase()
 				.normalize("NFD")
 				.replace(/[\u0300-\u036f]/g, "") // strip accents
-				.replace(/[^a-z0-9]/g, "");
+				.replace(nonAlphanumeric, "");
 		const queryTokens = deferredSearchQuery
 			.trim()
 			.toLowerCase()
 			.split(/\s+/)
-			.map((t: string) => t.replace(/[^a-z0-9]/g, ""))
+			.map(normalize)
 			.filter(Boolean);
 		const normalizedQuery = normalize(deferredSearchQuery);
 
@@ -1701,9 +1739,11 @@ export function AllModels({
 				);
 				const containsPhrase = normalizedQuery
 					? haystack.includes(normalizedQuery)
-					: true;
+					: false;
 
-				if (!(containsAllTokens || containsPhrase)) {
+				// A query with nothing searchable in it (only spaces or punctuation)
+				// filters nothing.
+				if (normalizedQuery && !(containsAllTokens || containsPhrase)) {
 					return false;
 				}
 			}
@@ -2040,6 +2080,7 @@ export function AllModels({
 		Object.values(filters.capabilities).some(Boolean) ||
 		(filters.selectedProvider && filters.selectedProvider !== "all") ||
 		filters.status !== null ||
+		filters.showDeactivated ||
 		(filters.source && filters.source !== "all") ||
 		filters.eligibleOnly ||
 		filters.inputPrice.min ||
@@ -2220,6 +2261,7 @@ export function AllModels({
 			) as CapabilityToggles,
 			selectedProvider: "all",
 			status: null,
+			showDeactivated: false,
 			source: "all",
 			eligibleOnly: false,
 			inputPrice: { min: "", max: "" },
@@ -3258,6 +3300,7 @@ export function AllModels({
 													Object.values(filters.capabilities).filter(Boolean)
 														.length,
 													filters.status ? 1 : 0,
+													filters.showDeactivated ? 1 : 0,
 													filters.source && filters.source !== "all" ? 1 : 0,
 													filters.eligibleOnly ? 1 : 0,
 													[
