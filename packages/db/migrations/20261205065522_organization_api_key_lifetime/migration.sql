@@ -1,0 +1,1 @@
+ALTER TABLE "organization" ADD COLUMN "max_api_key_lifetime_days" integer;

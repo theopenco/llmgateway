@@ -160,6 +160,7 @@ describe("Rate Limiting", () => {
 				defaultDeveloperPeriodUsageLimit: null,
 				defaultDeveloperPeriodUsageDurationValue: null,
 				defaultDeveloperPeriodUsageDurationUnit: null,
+				maxApiKeyLifetimeDays: null,
 			});
 
 			vi.mocked(redis.eval).mockResolvedValue([1, 0]);
@@ -273,6 +274,7 @@ describe("Rate Limiting", () => {
 				defaultDeveloperPeriodUsageLimit: null,
 				defaultDeveloperPeriodUsageDurationValue: null,
 				defaultDeveloperPeriodUsageDurationUnit: null,
+				maxApiKeyLifetimeDays: null,
 			});
 			vi.mocked(redis.eval).mockResolvedValue([1, 0]);
 
@@ -390,6 +392,7 @@ describe("Rate Limiting", () => {
 				defaultDeveloperPeriodUsageLimit: null,
 				defaultDeveloperPeriodUsageDurationValue: null,
 				defaultDeveloperPeriodUsageDurationUnit: null,
+				maxApiKeyLifetimeDays: null,
 			});
 
 			vi.mocked(redis.eval).mockResolvedValue([1, 5]); // Under elevated limit (20)
@@ -498,6 +501,7 @@ describe("Rate Limiting", () => {
 				defaultDeveloperPeriodUsageLimit: null,
 				defaultDeveloperPeriodUsageDurationValue: null,
 				defaultDeveloperPeriodUsageDurationUnit: null,
+				maxApiKeyLifetimeDays: null,
 			});
 
 			const futureTimestamp = Date.now() + 30000; // 30 seconds in future
@@ -614,6 +618,7 @@ describe("Rate Limiting", () => {
 				defaultDeveloperPeriodUsageLimit: null,
 				defaultDeveloperPeriodUsageDurationValue: null,
 				defaultDeveloperPeriodUsageDurationUnit: null,
+				maxApiKeyLifetimeDays: null,
 			});
 
 			const futureTimestamp = Date.now() + 30000; // 30 seconds in future
@@ -730,6 +735,7 @@ describe("Rate Limiting", () => {
 				defaultDeveloperPeriodUsageLimit: null,
 				defaultDeveloperPeriodUsageDurationValue: null,
 				defaultDeveloperPeriodUsageDurationUnit: null,
+				maxApiKeyLifetimeDays: null,
 			});
 			vi.mocked(redis.eval).mockRejectedValue(new Error("Redis error"));
 

@@ -78,6 +78,7 @@ export function serializeOrganization(
 			organization.defaultDeveloperPeriodUsageDurationValue,
 		defaultDeveloperPeriodUsageDurationUnit:
 			organization.defaultDeveloperPeriodUsageDurationUnit,
+		maxApiKeyLifetimeDays: organization.maxApiKeyLifetimeDays,
 	};
 
 	if (isOrganizationAdmin(role)) {

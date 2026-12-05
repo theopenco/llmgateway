@@ -323,6 +323,8 @@ Response (201):
 
 API-key create and update requests also accept `providerCompliancePolicy`: a [compliance policy](/features/compliance#api-key-policies) object, or `null` to remove key-specific settings. Key responses include the saved policy. Enabled organization policies remain mandatory; key policies can only add restrictions.
 
+When the organization sets a [maximum key lifetime](/features/api-keys#maximum-key-lifetime), keys created here expire after that many days, and `PATCH` with `"status": "active"` rejects a key that expires later than the limit allows, or never, with a `400`.
+
 ### Update a gateway API key
 
 `PATCH /v1/master/keys/{id}`
