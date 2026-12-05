@@ -15,7 +15,10 @@ import {
 import { Button } from "@/lib/components/button";
 import { Skeleton } from "@/lib/components/skeleton";
 import { useToast } from "@/lib/components/use-toast";
+import { useDashboardContext } from "@/lib/dashboard-context";
 import { useApi } from "@/lib/fetch-client";
+
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 function errorMessage(error: unknown): string {
 	if (error && typeof error === "object" && "message" in error) {
@@ -64,6 +67,9 @@ export function ProjectBudgetSettings({ projectId }: { projectId: string }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const { toast } = useToast();
+	const { selectedOrganization } = useDashboardContext();
+	// The API rejects budget changes from anyone else, e.g. project admins.
+	const canEdit = isOrganizationAdmin(selectedOrganization?.role);
 
 	const queryOptions = api.queryOptions("get", "/projects/{id}", {
 		params: { path: { id: projectId } },
@@ -198,7 +204,10 @@ export function ProjectBudgetSettings({ projectId }: { projectId: string }) {
 				</p>
 			</div>
 
-			<fieldset disabled={updateProject.isPending} className="min-w-0">
+			<fieldset
+				disabled={updateProject.isPending || !canEdit}
+				className="min-w-0"
+			>
 				<ApiKeyLimitFields
 					idPrefix="project-budget"
 					value={value}
@@ -206,11 +215,17 @@ export function ProjectBudgetSettings({ projectId }: { projectId: string }) {
 				/>
 			</fieldset>
 
-			<div className="flex justify-end">
-				<Button onClick={onSave} disabled={updateProject.isPending}>
-					{updateProject.isPending ? "Saving..." : "Save Budget"}
-				</Button>
-			</div>
+			{canEdit ? (
+				<div className="flex justify-end">
+					<Button onClick={onSave} disabled={updateProject.isPending}>
+						{updateProject.isPending ? "Saving..." : "Save Budget"}
+					</Button>
+				</div>
+			) : (
+				<p className="text-muted-foreground text-sm">
+					Only organization owners and admins can change the budget.
+				</p>
+			)}
 		</div>
 	);
 }
