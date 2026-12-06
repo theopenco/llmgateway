@@ -110,7 +110,14 @@ function forwardHeaders(target: Headers, source: Headers) {
 	}
 }
 
-export function serializedPasswordReset(): BetterAuthPlugin {
+export interface SerializedPasswordResetOptions {
+	/** Returns false when the recipient may not get another reset email yet. */
+	consumeEmailQuota?: (email: string) => Promise<boolean>;
+}
+
+export function serializedPasswordReset({
+	consumeEmailQuota,
+}: SerializedPasswordResetOptions = {}): BetterAuthPlugin {
 	const nativeSignInEmail = signInEmail();
 	return {
 		id: "serialized-password-reset",
@@ -278,6 +285,16 @@ export function serializedPasswordReset(): BetterAuthPlugin {
 				requestPasswordReset.path,
 				requestPasswordReset.options,
 				async (ctx) => {
+					if (consumeEmailQuota && !(await consumeEmailQuota(ctx.body.email))) {
+						logger.warn("Password reset email throttled for recipient");
+						// Same body as an accepted request: the limit must not reveal
+						// whether the account exists.
+						return {
+							status: true,
+							message:
+								"If this email exists in our system, check your email for the reset link",
+						};
+					}
 					const user = await db.query.user.findFirst({
 						where: { email: ctx.body.email.toLowerCase() },
 					});
