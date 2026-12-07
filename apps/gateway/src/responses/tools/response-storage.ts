@@ -42,11 +42,11 @@ end
 
 // KEYS: list, guard, reservations. ARGV: maxLength, ttlSeconds, nowMs,
 // reservation member ('' for none), then per entry: id, value, fallbackId,
-// fallbackValue. An append that holds a reservation was admitted when it was
-// reserved, so it is not refused for size; any other append must fit beside
-// the live reservations. Ids already in the list (or earlier in this append)
-// take the fallback, so concurrent appends never produce duplicate ids.
-// Returns { result, id... }.
+// fallbackValue. An append that holds a live reservation was admitted when it
+// was reserved, so it is not refused for size; any other append, including
+// one whose reservation expired, must fit beside the live reservations. Ids
+// already in the list (or earlier in this append) take the fallback, so
+// concurrent appends never produce duplicate ids. Returns { result, id... }.
 const APPEND_TO_LIST_SCRIPT = `${RESERVED_SLOTS_LUA}
 local own = ARGV[4]
 if redis.call('EXISTS', KEYS[2]) == 0 then
@@ -55,10 +55,11 @@ if redis.call('EXISTS', KEYS[2]) == 0 then
 end
 local count = (#ARGV - 4) / 4
 local others = reserved_slots(ARGV[3], own)
-if own == '' and redis.call('LLEN', KEYS[1]) + others + count > tonumber(ARGV[1]) then
+local reserved = own ~= '' and redis.call('ZSCORE', KEYS[3], own)
+if not reserved and redis.call('LLEN', KEYS[1]) + others + count > tonumber(ARGV[1]) then
 	return {'full'}
 end
-if own ~= '' then redis.call('ZREM', KEYS[3], own) end
+if reserved then redis.call('ZREM', KEYS[3], own) end
 local taken = {}
 for _, raw in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
 	local ok, entry = pcall(cjson.decode, raw)
@@ -147,8 +148,9 @@ export interface ResponsesStorage {
 	 * Appends to a list of JSON objects with unique `id`s in one atomic step,
 	 * refreshing the TTL of the list and `guardKey`, and returns the ids the
 	 * entries were appended under (see `ListEntry`). Refused when `guardKey` is
-	 * absent, or, unless the append holds `reservation` (which it consumes),
-	 * when the list and the live reservations would grow past `maxLength`.
+	 * absent, or, unless the append holds `reservation` (which it consumes)
+	 * and that reservation has not expired, when the list and the live
+	 * reservations would grow past `maxLength`.
 	 */
 	appendToList: (
 		key: string,

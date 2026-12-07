@@ -315,6 +315,29 @@ describe("storeResponse / getStoredResponse", () => {
 		expect(stored!.inputItemIds).toEqual(["msg_in"]);
 	});
 
+	it("never resolves a legacy caller item whose id looks like a generated ref", async () => {
+		// Stored before the split: a caller item keyed by the id it chose.
+		const planted = { ...userMessage, id: "gen:msg_x" };
+		memory.store.set(
+			"responses:item:project_1:gen:msg_x",
+			JSON.stringify(planted),
+		);
+		memory.store.set(
+			"responses:resp:project_1:resp_old",
+			JSON.stringify({
+				model: "m",
+				status: "completed",
+				inputRefs: ["gen:msg_x"],
+				outputRefs: [],
+			}),
+		);
+		expect(await resolveStoredItem("msg_x", "project_1")).toBeNull();
+		// The legacy record still reads its own item.
+		expect((await getStoredResponse("resp_old", "project_1"))!.input).toEqual([
+			planted,
+		]);
+	});
+
 	it("preserves incomplete_details and reasoning metadata", async () => {
 		await storeResponse(
 			"resp_1",

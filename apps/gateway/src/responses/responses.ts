@@ -1881,8 +1881,8 @@ async function appendTurnToConversation(
 			{ reservation },
 		);
 		if (result !== "appended") {
-			// Reserved, so never "full"; "missing" means the conversation was
-			// deleted while the turn ran.
+			// "missing": the conversation was deleted while the turn ran. "full":
+			// the turn outlived its reservation, which then no longer holds room.
 			logger.error("Billed response not appended to its conversation", {
 				projectId,
 				conversationId,
@@ -1895,5 +1895,16 @@ async function appendTurnToConversation(
 			conversationId,
 			error,
 		});
+		// The append may have failed before it reached the list; free the room
+		// it held rather than leave it reserved until it lapses. A no-op when
+		// the append consumed it.
+		try {
+			await releaseConversationTurn(projectId, conversationId, reservation);
+		} catch (releaseError) {
+			logger.warn("Failed to release a conversation turn reservation", {
+				conversationId,
+				error: releaseError,
+			});
+		}
 	}
 }

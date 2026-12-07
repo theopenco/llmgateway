@@ -125,9 +125,11 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	and output items are appended, before the response reports itself
 	completed. `conversation` cannot be combined with `previous_response_id`
 	and needs `store` to be true, so it is rejected while zero data retention is
-	active. A conversation holds at most 1,000 items; adding more returns `400`.
-	A response's room in its conversation is reserved when it starts, so a
-	response that ran is never refused for size. Conversations belong to the API
+	active. Adding items, or starting a response in a conversation, returns
+	`400` when the conversation would then hold more than 1,000 items. A
+	response's room (its input items and one output item) is reserved when it
+	starts, so a response that ran is always appended, even when its output
+	takes the conversation past 1,000 items. Conversations belong to the API
 	key's project, need a regular API key, and follow its IP rules. Items keep
 	their ids in each conversation or response, but an item one client sends
 	never replaces another's with the same id, and `item_reference` only

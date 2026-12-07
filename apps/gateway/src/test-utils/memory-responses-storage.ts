@@ -108,8 +108,10 @@ export class MemoryResponsesStorage implements ResponsesStorage {
 		}
 		const list = this.lists.get(key) ?? [];
 		const others = this.reservedSlots(options, own);
+		// Only a live reservation exempts the append; expired ones are gone.
+		const reserved = own !== "" && (set?.has(own) ?? false);
 		if (
-			own === "" &&
+			!reserved &&
 			list.length + others + entries.length > options.maxLength
 		) {
 			return { result: "full", ids: [] };

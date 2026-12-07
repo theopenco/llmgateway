@@ -269,6 +269,21 @@ describe("conversations CRUD", () => {
 		expect(touched.some((key) => key.includes("item:project:"))).toBe(true);
 	});
 
+	it("renews the items it already held when items are added", async () => {
+		const id = await createConversation({
+			items: [{ role: "user", content: "Hi" }],
+		});
+		const [first] = [...memory.store.keys()].filter((key) =>
+			key.startsWith("responses:item:project:"),
+		);
+		memory.touched.clear();
+		const added = await conv(`/${id}/items`, "POST", {
+			items: [{ role: "user", content: "Again" }],
+		});
+		expect(added.status).toBe(200);
+		expect(memory.touched.has(first!)).toBe(true);
+	});
+
 	it("creates an empty conversation from an empty body", async () => {
 		const response = await conversations.request("/", {
 			method: "POST",

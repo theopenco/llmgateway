@@ -128,7 +128,11 @@ conversations.post("/", async (c) => {
 	if ("error" in body) {
 		return body.error;
 	}
-	const items = await resolveItemReferences(body.data.items, auth.projectId);
+	// From the item store only: conversation routes never read the log table,
+	// so a reference to an output stored only in a legacy log row is dropped.
+	const items = await resolveItemReferences(body.data.items, auth.projectId, {
+		legacyFallback: false,
+	});
 	const { conversation } = await createConversation(
 		auth.projectId,
 		body.data.metadata,
@@ -226,7 +230,9 @@ conversations.post("/:conversation_id/items", async (c) => {
 		return body.error;
 	}
 	const conversationId = c.req.param("conversation_id");
-	const items = await resolveItemReferences(body.data.items, auth.projectId);
+	const items = await resolveItemReferences(body.data.items, auth.projectId, {
+		legacyFallback: false,
+	});
 	// Caller content: stored by content hash, whatever ids it carries.
 	const appended = await appendConversationItems(
 		auth.projectId,

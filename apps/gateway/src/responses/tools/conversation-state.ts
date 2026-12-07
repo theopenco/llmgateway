@@ -242,7 +242,9 @@ function listGuard(projectId: string, conversationId: string): ListGuard {
  * id-less items get a new one.
  *
  * A turn appended with the `reservation` it took before running is not
- * refused for size; any other append must fit beside the live reservations.
+ * refused for size while that reservation is live; any other append must fit
+ * beside the live reservations. An accepted append renews the TTL of every
+ * item in the conversation; a refused one renews nothing.
  */
 export async function appendConversationItems(
 	projectId: string,
@@ -271,6 +273,24 @@ export async function appendConversationItems(
 		entries,
 		{ ...listGuard(projectId, conversationId), ...options },
 	);
+	if (result === "appended") {
+		// The append renewed the conversation and its list; renew the items it
+		// already held too, so none expires before the conversation does.
+		try {
+			const listed = await readEntries(projectId, conversationId);
+			await touchConversation(
+				projectId,
+				conversationId,
+				listed.map(({ entry }) => itemStorageKey(projectId, entry.ref)),
+			);
+		} catch (error) {
+			logger.warn("Failed to refresh conversation items", {
+				conversationId,
+				projectId,
+				error,
+			});
+		}
+	}
 	return {
 		result,
 		items:

@@ -185,6 +185,29 @@ describe("Redis responses storage list ids and reservations", () => {
 				.result,
 		).toBe("appended");
 	});
+
+	it("only exempts an append whose reservation is still live", async () => {
+		const storage = getResponsesStorage();
+		await storageRedisClient.del(list);
+		await storage.reserveListSpace(
+			list,
+			{ member: "late:1", count: 1, expiresAtMs: Date.now() - 1 },
+			options(1),
+		);
+		expect(
+			(await storage.appendToList(list, [entry("z1")], options(1))).result,
+		).toBe("appended");
+		// Its reservation expired, so the turn must fit like any other append.
+		expect(
+			(
+				await storage.appendToList(list, [entry("z2")], {
+					...options(1),
+					reservation: "late:1",
+				})
+			).result,
+		).toBe("full");
+		expect(await storage.getList(list)).toHaveLength(1);
+	});
 });
 
 describe("Redis responses storage setManyUnlessDifferent", () => {

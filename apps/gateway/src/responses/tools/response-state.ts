@@ -112,6 +112,10 @@ interface StoredResponseRecord {
 	created_at?: number;
 	inputRefs: string[];
 	outputRefs: string[];
+	// 2 when the refs map to keys through `itemStorageKey`; records stored
+	// before the generated-item split have none, and every ref of theirs is
+	// a key under `item:` (see `legacyItemStorageKey`).
+	refVersion?: 2;
 	response?: Record<string, unknown>;
 	// Tool lists repeat on every turn of a conversation, so they are stored
 	// once per distinct list, like items.
@@ -128,7 +132,24 @@ interface DeletedResponseRecord {
 // keep this state out of blanket Redis resets (see clearCache in test-utils).
 export const RESPONSES_STORAGE_KEY_PREFIX = "responses:";
 
+// Refs of generated items start with this (see `generatedItemRef`).
+const GENERATED_ITEM_REF_PREFIX = "gen:";
+
+/**
+ * The key of an item, from its ref in a current record or conversation.
+ * Generated items get their own key namespace, which no caller-written key
+ * can name: records stored before the split keyed caller items by any id the
+ * caller chose (`gen:` ones included) under `item:`.
+ */
 export function itemStorageKey(projectId: string, itemRef: string): string {
+	if (itemRef.startsWith(GENERATED_ITEM_REF_PREFIX)) {
+		return `${RESPONSES_STORAGE_KEY_PREFIX}gen-item:${projectId}:${itemRef.slice(GENERATED_ITEM_REF_PREFIX.length)}`;
+	}
+	return legacyItemStorageKey(projectId, itemRef);
+}
+
+/** The key of an item, from its ref in a record stored before the split. */
+function legacyItemStorageKey(projectId: string, itemRef: string): string {
 	return `${RESPONSES_STORAGE_KEY_PREFIX}item:${projectId}:${itemRef}`;
 }
 
@@ -501,8 +522,9 @@ function contentItemRef(itemJson: string): string {
 
 /**
  * The storage ref of an item the gateway generated (a response's output
- * item), keyed by its id so `item_reference` can resolve it. Its own
- * namespace: caller-supplied content is never written under it.
+ * item), keyed by its id so `item_reference` can resolve it. Its key is in its
+ * own namespace (see `itemStorageKey`): caller-supplied content is never
+ * written under it, not even by a record stored before the split.
  *
  * Responses stored before this split ref their items by their own ids (caller
  * input items included). Those records keep reading through their stored
@@ -510,7 +532,7 @@ function contentItemRef(itemJson: string): string {
  * hold caller-written content.
  */
 function generatedItemRef(id: string): string {
-	return `gen:${id}`;
+	return `${GENERATED_ITEM_REF_PREFIX}${id}`;
 }
 
 /** An item to store, and whether the gateway generated it. */
@@ -578,15 +600,16 @@ export async function storeItems(
 
 /**
  * Resolve an `item_reference` id to the concrete stored item it points at.
- * Only items the gateway generated resolve: from the item store, then from
- * the output of legacy responses stored in log.responsesApiData (scoped to
- * the project). Caller-supplied items never do, so a client cannot plant
- * content under an id another client references. Returns null when the item
- * cannot be found.
+ * Only items the gateway generated resolve: from the item store, then (unless
+ * `legacyFallback` is false) from the output of legacy responses stored in
+ * log.responsesApiData (scoped to the project). Caller-supplied items never
+ * do, so a client cannot plant content under an id another client
+ * references. Returns null when the item cannot be found.
  */
 export async function resolveStoredItem(
 	itemId: string,
 	projectId: string,
+	options: { legacyFallback?: boolean } = {},
 ): Promise<Record<string, unknown> | null> {
 	try {
 		const stored = await getResponsesStorage().get(
@@ -600,6 +623,10 @@ export async function resolveStoredItem(
 			itemId,
 			error,
 		});
+	}
+
+	if (options.legacyFallback === false) {
+		return null;
 	}
 
 	// Fallback: scan recently stored legacy responses for an output item with
@@ -655,10 +682,13 @@ export async function resolveStoredItem(
  * Replace any `item_reference` input items with the concrete stored items they
  * point at. Unresolvable references are dropped (with a warning) rather than
  * failing the whole request. Non-reference items pass through unchanged.
+ * `legacyFallback: false` resolves from the item store only, never reading
+ * the log table (see `resolveStoredItem`).
  */
 export async function resolveItemReferences(
 	inputItems: unknown[],
 	projectId: string,
+	options: { legacyFallback?: boolean } = {},
 ): Promise<unknown[]> {
 	const hasReference = inputItems.some(
 		(it) =>
@@ -684,7 +714,7 @@ export async function resolveItemReferences(
 		if (typeof id !== "string") {
 			continue;
 		}
-		const found = await resolveStoredItem(id, projectId);
+		const found = await resolveStoredItem(id, projectId, options);
 		if (found) {
 			resolved.push(found);
 		} else {
@@ -757,6 +787,7 @@ export async function storeResponse(
 			created_at: data.created_at,
 			inputRefs: refs.slice(0, input.length),
 			outputRefs: refs.slice(input.length),
+			refVersion: 2,
 			response,
 			toolsRef,
 		};
@@ -793,7 +824,9 @@ export async function getStoredResponse(
 			}
 			const record = parsed;
 			const refs = [...new Set([...record.inputRefs, ...record.outputRefs])];
-			const keys = refs.map((ref) => itemStorageKey(projectId, ref));
+			const keyFor =
+				record.refVersion === 2 ? itemStorageKey : legacyItemStorageKey;
+			const keys = refs.map((ref) => keyFor(projectId, ref));
 			if (record.toolsRef) {
 				keys.push(toolsStorageKey(projectId, record.toolsRef));
 			}
