@@ -1027,9 +1027,9 @@ describe("organization-dedicated managed credentials", () => {
 				dedicatedFallback: true,
 			});
 
-			reportTrackedKeyError("dedicated-key", 500);
-			reportTrackedKeyError("dedicated-key", 500);
-			reportTrackedKeyError("dedicated-key", 500);
+			for (let i = 0; i < 3; i++) {
+				reportTrackedKeyError("dedicated-key", 500, undefined, "gpt-4o-mini");
+			}
 
 			await withEnvKey(async () => {
 				const credential = await resolvePlatformCredential("openai", {
@@ -1051,6 +1051,7 @@ describe("organization-dedicated managed credentials", () => {
 					(
 						await findManagedProviderKey("openai", {
 							organizationId: DEDICATED_ORG,
+							selectionScope: "gpt-4o-mini",
 						})
 					)?.id,
 				).toBe("dedicated-key");
