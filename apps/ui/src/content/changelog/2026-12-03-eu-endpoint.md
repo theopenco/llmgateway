@@ -1,5 +1,5 @@
 ---
-id: "127"
+id: "134"
 slug: "eu-endpoint"
 date: "2026-12-03"
 title: "EU Endpoint for Data Residency"
