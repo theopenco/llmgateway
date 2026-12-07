@@ -521,8 +521,8 @@ export async function processNextModelVerification(
 			baseUrl: credential.baseUrl,
 			providerKeyOptions: credential.providerKeyOptions,
 			skipEnvVars: credential.skipEnvVars,
-			// Carrier listings must offer a post-quantum key exchange.
-			requirePostQuantumTls: job.providerCompanyId !== null,
+			// Carrier listings are checked for a post-quantum key exchange.
+			checkPostQuantumTls: job.providerCompanyId !== null,
 			fetchImplementation: async (input, init) => {
 				const response = await gatewayFetch(input, init);
 				gatewayExecuted = true;

@@ -20,6 +20,7 @@ const CATEGORY_LINKS: ReadonlyArray<{ href: string; label: string }> = [
 		href: "/models/reverse-engineering",
 		label: "Best models for reverse engineering",
 	},
+	{ href: "/models/healthcare", label: "Best models for healthcare" },
 	{ href: "/models/long-context", label: "Long context models" },
 	{ href: "/models/cheapest", label: "Cheapest models" },
 	{ href: "/models/premium", label: "Premium models" },

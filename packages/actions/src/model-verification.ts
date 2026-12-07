@@ -55,6 +55,12 @@ import type {
 } from "@llmgateway/db";
 import type { Provider } from "@llmgateway/models";
 
+/**
+ * While false, a carrier endpoint without post-quantum TLS only gets a warning.
+ * Set to true to fail the check and gate listings, claims and relists on it.
+ */
+export const POST_QUANTUM_TLS_REQUIRED = false;
+
 export const POST_QUANTUM_TLS_CHECK = {
 	id: "post_quantum_tls",
 	label: "Post-quantum TLS",
@@ -108,10 +114,11 @@ export interface RunModelVerificationOptions {
 	/** Overrides OPTIONAL_CHECKS_REQUIRED for this run. */
 	requireOptionalChecks?: boolean;
 	/**
-	 * Adds the post-quantum TLS check, which fails when the endpoint lacks a
-	 * hybrid ML-KEM key exchange. Carrier runs set it.
+	 * Adds the post-quantum TLS check for an endpoint without a hybrid ML-KEM
+	 * key exchange: a failure while POST_QUANTUM_TLS_REQUIRED, else a warning.
+	 * Carrier runs set it.
 	 */
-	requirePostQuantumTls?: boolean;
+	checkPostQuantumTls?: boolean;
 }
 
 export interface ModelVerificationRunResult {
@@ -2104,9 +2111,18 @@ async function runPostQuantumTlsCheck(
 			new Set([options.token]),
 		);
 	}
-	return failure
+	if (!failure) {
+		return { id, label, status: "passed", feedback };
+	}
+	return POST_QUANTUM_TLS_REQUIRED
 		? { id, label, status: "failed", feedback: failure }
-		: { id, label, status: "passed", feedback };
+		: {
+				id,
+				label,
+				status: "passed",
+				feedback: "Not required yet.",
+				warning: failure,
+			};
 }
 
 export async function runProviderModelVerification(
@@ -2115,7 +2131,7 @@ export async function runProviderModelVerification(
 	const result = options.target.decisions
 		? await runDecisionVerification(options)
 		: await runModelChecks(options);
-	if (!options.requirePostQuantumTls) {
+	if (!options.checkPostQuantumTls) {
 		return result;
 	}
 	await options.onCheck?.({ ...POST_QUANTUM_TLS_CHECK, status: "running" });
@@ -2140,13 +2156,19 @@ export async function runProviderModelVerification(
 	};
 }
 
-/** Runs from before the check existed must be repeated. */
+/** Gates listings once required; older runs without the check must then be repeated. */
 export function hasPostQuantumTlsVerification(
 	checks: ProviderModelVerificationCheck[],
 ): boolean {
-	return checks.some(
-		(check) =>
-			check.id === POST_QUANTUM_TLS_CHECK.id && check.status === "passed",
+	return (
+		!POST_QUANTUM_TLS_REQUIRED ||
+		checks.some(
+			(check) =>
+				// A warning-only pass from before the requirement does not count.
+				check.id === POST_QUANTUM_TLS_CHECK.id &&
+				check.status === "passed" &&
+				!check.warning,
+		)
 	);
 }
 

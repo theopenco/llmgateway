@@ -26,12 +26,16 @@ Load the `database` skill first: this reads `log` in production. The scripts
 read only the content filter columns, never prompts or completions, inside a
 read-only transaction, through `log_content_filter_created_at_idx`.
 
-1. **Dump.** Needs `kubectl` access to the production cluster. Run per window of
+1. **Dump.** Needs `kubectl` access to the production cluster. Confirm with the
+   user before running `fetch.sh`: it execs into the production worker. Set
+   `NAMESPACE` (default `default`) and `DEPLOY` (default `llmgateway-worker`;
+   helm names it `<fullname>-worker`) if the release differs. Run per window of
    about 20 minutes (~9k rows); longer `kubectl exec` streams drop and are
    retried from scratch:
 
    ```bash
-   KUBE_CONTEXT=<production context> sh .agents/skills/internal-classifier/scripts/fetch.sh \
+   KUBE_CONTEXT=<production context> NAMESPACE=<ns> DEPLOY=<worker deployment> \
+     sh .agents/skills/internal-classifier/scripts/fetch.sh \
      "2026-10-27 15:00:00" "2026-10-27 15:20:00" <dir>/raw-1500.ndjson.gz
    ```
 
@@ -60,7 +64,17 @@ read-only transaction, through `log_content_filter_created_at_idx`.
 3. **README.** Write `<out>/send/README.md`: window, classifier image digest and
    cyber profile (from the running deployment), whether fingerprints were on,
    the file list and column notes below, the totals, and the questions for the
-   vendor. Then `cd <out> && zip -qr -9 <name>.zip send`.
+   vendor.
+
+4. **Leak check, then zip.** Both commands must print nothing:
+
+   ```bash
+   tail -n +2 <out>/internal/account-pseudonyms.csv | cut -d, -f2 | rg -F -f - <out>/send
+   rg -i '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' <out>/send
+   ```
+
+   Then `cd <out> && zip -qr -9 <name>.zip send`. Confirm with the user before
+   sending anything externally.
 
 Keep `<out>` and the dumps outside the repository or under `.context/`.
 

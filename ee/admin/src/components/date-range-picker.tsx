@@ -353,7 +353,7 @@ export function DateRangePicker({
 			<PopoverTrigger asChild>
 				<button
 					type="button"
-					className="border-input hover:bg-accent hover:text-accent-foreground flex h-9 items-center gap-2 rounded-md border px-3 py-2 text-sm transition-colors"
+					className="border-input hover:bg-accent hover:text-accent-foreground flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-md border px-3 py-2 text-sm transition-colors"
 				>
 					{triggerLabel}
 					<ChevronDownIcon className="h-4 w-4 opacity-50" />

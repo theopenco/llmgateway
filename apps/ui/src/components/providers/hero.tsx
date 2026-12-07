@@ -320,6 +320,17 @@ export function Hero({
 											/>
 										</div>
 									)}
+									{typeof provider.dataPolicy.hipaa === "boolean" && (
+										<div className="flex items-center gap-2">
+											<ShieldCheck className="h-3.5 w-3.5 text-muted-foreground" />
+											<span className="text-muted-foreground">HIPAA:</span>
+											<DataPolicyBadge
+												value={provider.dataPolicy.hipaa}
+												labelTrue="Compliant"
+												labelFalse="No"
+											/>
+										</div>
+									)}
 								</>
 							)}
 						</div>

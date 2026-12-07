@@ -17,6 +17,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	hasInternalClientCacheMarkers,
@@ -2872,6 +2873,7 @@ chat.openapi(completions, async (c) => {
 	} else {
 		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
 		assertApiKeyWithinUsageLimits(apiKey);
+		await assertProjectWithinBudget(project, apiKey);
 	}
 
 	// End-user sessions always bill via wallet credits through llmgateway's own
@@ -7119,6 +7121,7 @@ chat.openapi(completions, async (c) => {
 			free: zeroCostRoute,
 		});
 		assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute });
+		await assertProjectWithinBudget(project, apiKey, { free: zeroCostRoute });
 	}
 
 	// Set when the mapping declares how its endpoint takes web search. Such a
