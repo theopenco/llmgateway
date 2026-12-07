@@ -30,6 +30,14 @@ export interface StoredResponseData {
 	} | null;
 	usage?: Record<string, unknown>;
 	created_at?: number;
+	/**
+	 * The response object as returned to the caller, minus `output` and
+	 * `usage` (kept above), so a read echoes its request fields. Absent on
+	 * responses stored before it was kept.
+	 */
+	response?: Record<string, unknown>;
+	/** Read-only: stable ids of the `input` items, in the same order. */
+	inputItemIds?: string[];
 }
 
 // Stored responses (and the items they reference) are kept for 30 days,
@@ -67,6 +75,16 @@ interface StoredResponseRecord {
 	created_at?: number;
 	inputRefs: string[];
 	outputRefs: string[];
+	response?: Record<string, unknown>;
+	// Tool lists repeat on every turn of a conversation, so they are stored
+	// once per distinct list, like items.
+	toolsRef?: string;
+}
+
+// Written in place of a record by DELETE so the legacy log fallback cannot
+// resurrect the response.
+interface DeletedResponseRecord {
+	deleted: true;
 }
 
 // Shared prefix of every key written to the responses storage. Tests use it to
@@ -79,6 +97,14 @@ function itemStorageKey(projectId: string, itemRef: string): string {
 
 function responseStorageKey(projectId: string, responseId: string): string {
 	return `${RESPONSES_STORAGE_KEY_PREFIX}resp:${projectId}:${responseId}`;
+}
+
+function toolsStorageKey(projectId: string, toolsRef: string): string {
+	return `${RESPONSES_STORAGE_KEY_PREFIX}tools:${projectId}:${toolsRef}`;
+}
+
+function contentHash(value: string): string {
+	return crypto.createHash("sha256").update(value).digest("hex").slice(0, 32);
 }
 
 /**
@@ -95,11 +121,7 @@ function itemRefFor(item: unknown): string {
 			return id;
 		}
 	}
-	return `h_${crypto
-		.createHash("sha256")
-		.update(JSON.stringify(item))
-		.digest("hex")
-		.slice(0, 32)}`;
+	return `h_${contentHash(JSON.stringify(item))}`;
 }
 
 /**
@@ -243,6 +265,25 @@ export async function storeResponse(
 	const inputRefs = refsFor(data.input ?? []);
 	const outputRefs = refsFor(data.output ?? []);
 
+	let response: Record<string, unknown> | undefined;
+	let toolsRef: string | undefined;
+	if (data.response) {
+		// Instructions are kept once on the record; output and usage above.
+		const {
+			tools,
+			output: _output,
+			usage: _usage,
+			instructions: _instructions,
+			...rest
+		} = data.response;
+		response = rest;
+		if (Array.isArray(tools) && tools.length > 0) {
+			const toolsJson = JSON.stringify(tools);
+			toolsRef = contentHash(toolsJson);
+			entriesByKey.set(toolsStorageKey(projectId, toolsRef), toolsJson);
+		}
+	}
+
 	const record: StoredResponseRecord = {
 		model: data.model,
 		instructions: data.instructions,
@@ -253,6 +294,8 @@ export async function storeResponse(
 		created_at: data.created_at,
 		inputRefs,
 		outputRefs,
+		response,
+		toolsRef,
 	};
 
 	try {
@@ -284,11 +327,18 @@ export async function getStoredResponse(
 		const storage = getResponsesStorage();
 		const raw = await storage.get(responseStorageKey(projectId, responseId));
 		if (raw) {
-			const record = JSON.parse(raw) as StoredResponseRecord;
+			const parsed = JSON.parse(raw) as
+				StoredResponseRecord | DeletedResponseRecord;
+			if ("deleted" in parsed) {
+				return null;
+			}
+			const record = parsed;
 			const refs = [...new Set([...record.inputRefs, ...record.outputRefs])];
-			const values = await storage.getMany(
-				refs.map((ref) => itemStorageKey(projectId, ref)),
-			);
+			const keys = refs.map((ref) => itemStorageKey(projectId, ref));
+			if (record.toolsRef) {
+				keys.push(toolsStorageKey(projectId, record.toolsRef));
+			}
+			const values = await storage.getMany(keys);
 			const itemsByRef = new Map<string, unknown>();
 			refs.forEach((ref, i) => {
 				const value = values[i];
@@ -310,13 +360,26 @@ export async function getStoredResponse(
 						});
 						return [];
 					}
-					return [itemsByRef.get(ref)];
+					return [ref];
 				});
+
+			const inputItemIds = resolveRefs(record.inputRefs);
+			let response = record.response;
+			if (response) {
+				const toolsJson = record.toolsRef ? values[refs.length] : null;
+				response = {
+					...response,
+					instructions: record.instructions ?? null,
+					tools: toolsJson ? (JSON.parse(toolsJson) as unknown[]) : [],
+				};
+			}
 
 			return {
 				id: responseId,
-				input: resolveRefs(record.inputRefs),
-				output: resolveRefs(record.outputRefs),
+				input: inputItemIds.map((ref) => itemsByRef.get(ref)),
+				output: resolveRefs(record.outputRefs).map((ref) =>
+					itemsByRef.get(ref),
+				),
 				instructions: record.instructions,
 				model: record.model ?? "",
 				status: record.status ?? "completed",
@@ -324,6 +387,8 @@ export async function getStoredResponse(
 				reasoning: record.reasoning ?? null,
 				usage: record.usage,
 				created_at: record.created_at,
+				response,
+				inputItemIds,
 			};
 		}
 	} catch (error) {
@@ -387,8 +452,29 @@ export async function getStoredResponse(
 			reasoning: data.reasoning ?? null,
 			usage: data.usage,
 			created_at: data.created_at,
+			inputItemIds: data.input.map(itemRefFor),
 		};
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * Delete a stored response. Returns false when there is none. Its items stay
+ * until they expire, since later turns of the conversation reference them.
+ */
+export async function deleteStoredResponse(
+	responseId: string,
+	projectId: string,
+): Promise<boolean> {
+	if (!(await getStoredResponse(responseId, projectId))) {
+		return false;
+	}
+	const tombstone: DeletedResponseRecord = { deleted: true };
+	await getResponsesStorage().set(
+		responseStorageKey(projectId, responseId),
+		JSON.stringify(tombstone),
+		RESPONSES_TTL_SECONDS,
+	);
+	return true;
 }
