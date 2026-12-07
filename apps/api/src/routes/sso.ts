@@ -271,6 +271,46 @@ function deriveIdpEntityId(
 	return undefined;
 }
 
+// Better Auth keys every login method's `account` row by `providerId`, and a
+// SAML connection's slug is used verbatim as that providerId. A slug equal to
+// one of these ids would make the connection share account rows with a non-SSO
+// login method (and its cleanup below would wipe those logins), so they can
+// never be SSO slugs. Keep in sync with the methods enabled in auth/config.ts.
+export const RESERVED_ACCOUNT_PROVIDER_IDS: ReadonlySet<string> = new Set([
+	"credential",
+	"email-otp",
+	"magic-link",
+	"phone-number",
+	"anonymous",
+	"siwe",
+	"passkey",
+	// `socialProviders` in auth/config.ts
+	"github",
+	"google",
+]);
+
+// Remove the `account` rows that bind SAML NameIDs to users for the SSO slug
+// `providerId`. Better Auth's SAML callback signs straight in as the owner of a
+// row matching `{providerId: slug, accountId: NameID}` without re-checking the
+// email domain, so rows must never outlive the connection that created them:
+// otherwise whoever registers the freed slug next can assert a former user's
+// NameID from their own IdP and take over that user.
+async function purgeSsoAccountLinks(
+	executor: Pick<typeof db, "delete">,
+	providerId: string,
+): Promise<number> {
+	if (RESERVED_ACCOUNT_PROVIDER_IDS.has(providerId)) {
+		throw new HTTPException(400, {
+			message: "That SSO slug is reserved. Choose a different one.",
+		});
+	}
+	const removed = await executor
+		.delete(tables.account)
+		.where(eq(tables.account.providerId, providerId))
+		.returning({ id: tables.account.id });
+	return removed.length;
+}
+
 const providerSchema = z.object({
 	id: z.string(),
 	providerId: z.string(),
@@ -365,7 +405,10 @@ const registerBodySchema = z.object({
 		.regex(
 			/^[a-z0-9-]+$/,
 			"Provider ID may only contain lowercase letters, numbers and hyphens",
-		),
+		)
+		.refine((id) => !RESERVED_ACCOUNT_PROVIDER_IDS.has(id), {
+			message: "That SSO slug is reserved. Choose a different one.",
+		}),
 	providerType: z
 		.enum(["okta", "entra", "generic"])
 		.default("generic")
@@ -538,6 +581,25 @@ sso.openapi(register, async (c) => {
 		});
 	}
 
+	// The slug was free before the plugin call, so any `account` rows still keyed
+	// by it were left by a previously deleted connection (deletes didn't always
+	// remove them). Drop them so this org's IdP can't sign in as those users;
+	// members of a re-created connection re-link on first login through Better
+	// Auth's implicit linking (verified domain + email on that domain). This must
+	// only run after the plugin accepted the id: it rejects reserved ids such as
+	// `credential` or social provider ids, whose logins we'd otherwise wipe.
+	let staleAccountLinks: number;
+	try {
+		staleAccountLinks = await purgeSsoAccountLinks(db, providerId);
+	} catch (error) {
+		// The connection is already live; drop it so the stale links can't be
+		// used and a retry runs registration and cleanup again.
+		await db
+			.delete(tables.ssoProvider)
+			.where(eq(tables.ssoProvider.id, provider.id));
+		throw error;
+	}
+
 	// Members SCIM provisioned before this connection existed were created
 	// unverified; verify the ones on its domains so their first SAML login can
 	// link. On the hosted service this waits for DNS proof (verify-domain).
@@ -566,7 +628,12 @@ sso.openapi(register, async (c) => {
 		action: "sso_provider.create",
 		resourceType: "sso_provider",
 		resourceId: provider.id,
-		metadata: { resourceName: providerId },
+		metadata: {
+			resourceName: providerId,
+			...(staleAccountLinks > 0
+				? { removedStaleAccountLinks: staleAccountLinks }
+				: {}),
+		},
 	});
 
 	// New SSO teams start with a $500/month default per-developer spend cap.
@@ -661,14 +728,31 @@ sso.openapi(removeProvider, async (c) => {
 		throw new HTTPException(404, { message: "SSO provider not found" });
 	}
 
-	await db
-		.delete(tables.ssoProvider)
-		.where(
-			and(
-				eq(tables.ssoProvider.providerId, providerId),
-				eq(tables.ssoProvider.organizationId, organizationId),
-			),
-		);
+	// Delete the connection and its SAML account links together: a freed slug
+	// can be registered by another organization, and leftover links would let
+	// that org's IdP sign in as this org's users (see purgeSsoAccountLinks).
+	// Sessions are left alone. Organizations are only ever soft-deleted
+	// (`status: "deleted"`), which keeps the provider row and thus the slug
+	// taken, so this route is the only place a slug is freed.
+	// Purge only when this request deleted the exact row it authorized: a
+	// concurrent delete may already have freed the slug for another org.
+	const removedAccountLinks = await db.transaction(async (tx) => {
+		const deleted = await tx
+			.delete(tables.ssoProvider)
+			.where(
+				and(
+					eq(tables.ssoProvider.id, existing.id),
+					eq(tables.ssoProvider.organizationId, organizationId),
+				),
+			)
+			.returning({ id: tables.ssoProvider.id });
+		return deleted.length > 0
+			? await purgeSsoAccountLinks(tx, providerId)
+			: null;
+	});
+	if (removedAccountLinks === null) {
+		throw new HTTPException(404, { message: "SSO provider not found" });
+	}
 
 	await logAuditEvent({
 		organizationId,
@@ -676,7 +760,7 @@ sso.openapi(removeProvider, async (c) => {
 		action: "sso_provider.delete",
 		resourceType: "sso_provider",
 		resourceId: existing.id,
-		metadata: { resourceName: providerId },
+		metadata: { resourceName: providerId, removedAccountLinks },
 	});
 
 	return c.json({ message: "SSO provider deleted successfully" });
