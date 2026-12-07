@@ -178,8 +178,8 @@ export function AuditLogsClient() {
 			refetchOnWindowFocus: false,
 			// Revalidate on every page entry, as the old mount fetch did.
 			staleTime: 0,
-			// "" survives openapi-react-query's `pageParam = 0` default and is
-			// dropped by the serializer, so the first page sends no cursor.
+			// "" survives openapi-react-query's `pageParam = 0` default. It goes out
+			// as an empty `cursor=`, which the endpoint reads as no cursor.
 			initialPageParam: "",
 			getNextPageParam: (lastPage) =>
 				lastPage?.pagination?.hasMore
