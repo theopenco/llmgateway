@@ -588,7 +588,17 @@ sso.openapi(register, async (c) => {
 	// Auth's implicit linking (verified domain + email on that domain). This must
 	// only run after the plugin accepted the id: it rejects reserved ids such as
 	// `credential` or social provider ids, whose logins we'd otherwise wipe.
-	const staleAccountLinks = await purgeSsoAccountLinks(db, providerId);
+	let staleAccountLinks: number;
+	try {
+		staleAccountLinks = await purgeSsoAccountLinks(db, providerId);
+	} catch (error) {
+		// The connection is already live; drop it so the stale links can't be
+		// used and a retry runs registration and cleanup again.
+		await db
+			.delete(tables.ssoProvider)
+			.where(eq(tables.ssoProvider.id, provider.id));
+		throw error;
+	}
 
 	// Members SCIM provisioned before this connection existed were created
 	// unverified; verify the ones on its domains so their first SAML login can
@@ -724,17 +734,25 @@ sso.openapi(removeProvider, async (c) => {
 	// Sessions are left alone. Organizations are only ever soft-deleted
 	// (`status: "deleted"`), which keeps the provider row and thus the slug
 	// taken, so this route is the only place a slug is freed.
+	// Purge only when this request deleted the exact row it authorized: a
+	// concurrent delete may already have freed the slug for another org.
 	const removedAccountLinks = await db.transaction(async (tx) => {
-		await tx
+		const deleted = await tx
 			.delete(tables.ssoProvider)
 			.where(
 				and(
-					eq(tables.ssoProvider.providerId, providerId),
+					eq(tables.ssoProvider.id, existing.id),
 					eq(tables.ssoProvider.organizationId, organizationId),
 				),
-			);
-		return await purgeSsoAccountLinks(tx, providerId);
+			)
+			.returning({ id: tables.ssoProvider.id });
+		return deleted.length > 0
+			? await purgeSsoAccountLinks(tx, providerId)
+			: null;
 	});
+	if (removedAccountLinks === null) {
+		throw new HTTPException(404, { message: "SSO provider not found" });
+	}
 
 	await logAuditEvent({
 		organizationId,
