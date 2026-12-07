@@ -167,6 +167,7 @@ export function AuditLogsClient() {
 		refetch,
 		fetchNextPage,
 		hasNextPage,
+		isFetching,
 		isFetchingNextPage,
 		isFetchNextPageError,
 	} = api.useInfiniteQuery(
@@ -531,7 +532,9 @@ export function AuditLogsClient() {
 									)}
 									<Button
 										onClick={() => void fetchNextPage()}
-										disabled={isFetchingNextPage}
+										// isFetching also blocks paginating during the entry
+										// refresh, which would cancel it (cancelRefetch).
+										disabled={isFetching || refreshError !== null}
 										variant="outline"
 									>
 										{isFetchingNextPage

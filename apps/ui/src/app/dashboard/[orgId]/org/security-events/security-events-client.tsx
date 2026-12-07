@@ -108,9 +108,12 @@ export function SecurityEventsClient() {
 		data,
 		isLoading,
 		error: violationsError,
+		refetch,
 		fetchNextPage,
 		hasNextPage,
+		isFetching,
 		isFetchingNextPage,
+		isFetchNextPageError,
 	} = api.useInfiniteQuery(
 		"get",
 		"/guardrails/violations/{organizationId}",
@@ -134,7 +137,17 @@ export function SecurityEventsClient() {
 		() => data?.pages.flatMap((page) => page?.violations ?? []) ?? [],
 		[data],
 	);
-	const error = violationsError ? "Failed to load security events" : null;
+	const error =
+		violationsError && violations.length === 0
+			? "Failed to load security events"
+			: null;
+	const loadMoreError = isFetchNextPageError
+		? "Failed to load security events"
+		: null;
+	const refreshError =
+		violationsError && violations.length > 0 && !isFetchNextPageError
+			? "Failed to refresh security events"
+			: null;
 
 	if (!hasEnterpriseFeature(selectedOrganization, "guardrails")) {
 		return <ContactSalesCard />;
@@ -294,6 +307,20 @@ export function SecurityEventsClient() {
 						</div>
 					)}
 
+					{/* Background refresh failed; cached rows are still shown */}
+					{refreshError && (
+						<div className="flex flex-wrap items-center justify-between gap-3 p-4 mb-4 text-sm text-red-800 bg-red-100 rounded-lg dark:bg-red-900/20 dark:text-red-400">
+							<span>{refreshError}</span>
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => void refetch()}
+							>
+								Retry
+							</Button>
+						</div>
+					)}
+
 					{/* Loading state */}
 					{isLoading && (
 						<div className="flex items-center justify-center py-12">
@@ -417,13 +444,24 @@ export function SecurityEventsClient() {
 								</div>
 							)}
 							{hasNextPage && (
-								<div className="flex justify-center pt-4">
+								<div className="flex flex-col items-center gap-2 pt-4">
+									{loadMoreError && (
+										<p className="text-sm text-red-800 dark:text-red-400">
+											{loadMoreError}
+										</p>
+									)}
 									<Button
 										onClick={() => void fetchNextPage()}
-										disabled={isFetchingNextPage}
+										// isFetching also blocks paginating during the entry
+										// refresh, which would cancel it (cancelRefetch).
+										disabled={isFetching || refreshError !== null}
 										variant="outline"
 									>
-										{isFetchingNextPage ? "Loading..." : "Load More"}
+										{isFetchingNextPage
+											? "Loading..."
+											: loadMoreError
+												? "Retry"
+												: "Load More"}
 									</Button>
 								</div>
 							)}
