@@ -177,6 +177,37 @@ describe("GET /v1/responses/:id", () => {
 	});
 });
 
+describe("GET /v1/responses/:id metadata", () => {
+	it("returns only the caller's metadata, never the routing metadata", async () => {
+		await storeResponse(
+			"resp_routed",
+			{
+				id: "resp_routed",
+				input: [],
+				output: [],
+				model: "openai/gpt-5.5",
+				status: "completed",
+				response: {
+					id: "resp_routed",
+					object: "response",
+					metadata: {
+						run: "7",
+						used_provider: "openai",
+						routing: [{ provider: "openai", apiKeyHash: "hash" }],
+						project_id: "project",
+					},
+				},
+			},
+			"project",
+		);
+
+		const body = (await (await call("/resp_routed")).json()) as {
+			metadata: unknown;
+		};
+		expect(body.metadata).toEqual({ run: "7" });
+	});
+});
+
 describe("GET /v1/responses/:id/input_items", () => {
 	it("lists input items newest first with ids and content parts", async () => {
 		const response = await call("/resp_2/input_items");

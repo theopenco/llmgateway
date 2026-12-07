@@ -751,7 +751,10 @@ responses.post("/", async (c) => {
 								reasoning: completedResponse?.reasoning ?? null,
 								usage: completedResponse?.usage,
 								created_at: completedResponse?.created_at,
-								response: completedResponse,
+								response: {
+									...completedResponse,
+									metadata: req.metadata ?? {},
+								},
 							},
 							projectId,
 						);
@@ -883,7 +886,9 @@ responses.post("/", async (c) => {
 				usage: (responsesResponse.usage ?? undefined) as
 					Record<string, unknown> | undefined,
 				created_at: responsesResponse.created_at,
-				response: { ...responsesResponse },
+				// The reply's metadata also carries this request's routing
+				// metadata; a stored response keeps only the caller's own.
+				response: { ...responsesResponse, metadata: req.metadata ?? {} },
 			},
 			projectId,
 		);
@@ -1249,6 +1254,45 @@ function toInputListItem(
 	return { ...entry, id };
 }
 
+// Keys the chat completions reply adds to `metadata` (its routing metadata).
+const ROUTING_METADATA_KEYS = [
+	"request_id",
+	"requested_model",
+	"requested_provider",
+	"used_model",
+	"used_provider",
+	"used_region",
+	"underlying_used_model",
+	"log_id",
+	"organization_id",
+	"project_id",
+	"discount",
+	"cached",
+	"routing",
+	"requested_service_tier",
+	"used_service_tier",
+];
+
+/**
+ * The caller's own metadata of a stored response. Responses stored for a
+ * while had the routing metadata merged in; caller metadata values are
+ * strings, so an array `routing` marks such a record.
+ */
+function callerMetadata(metadata: unknown): Record<string, unknown> {
+	if (!metadata || typeof metadata !== "object") {
+		return {};
+	}
+	const record = metadata as Record<string, unknown>;
+	if (!Array.isArray(record.routing)) {
+		return record;
+	}
+	return Object.fromEntries(
+		Object.entries(record).filter(
+			([key]) => !ROUTING_METADATA_KEYS.includes(key),
+		),
+	);
+}
+
 const INPUT_ITEMS_DEFAULT_LIMIT = 20;
 const INPUT_ITEMS_MAX_LIMIT = 100;
 
@@ -1301,6 +1345,7 @@ responses.get("/:response_id", async (c) => {
 			object: "response",
 			output,
 			usage,
+			metadata: callerMetadata(stored.response.metadata),
 			store: true,
 		});
 	}
