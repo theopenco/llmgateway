@@ -1904,13 +1904,13 @@ function getManagedVideoCredentialFilter(
 		if (baseUrl && !allowedBaseUrls.has(baseUrl)) {
 			return false;
 		}
-		if (storageProjectId) {
-			const project = key.config?.project;
-			if (project && project !== storageProjectId) {
-				return false;
-			}
+		// Vertex video needs a project; a projectless credential must not win
+		// selection over one that can serve the request.
+		const project = key.config?.project;
+		if (!project) {
+			return false;
 		}
-		return true;
+		return !storageProjectId || project === storageProjectId;
 	};
 }
 

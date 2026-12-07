@@ -1020,6 +1020,47 @@ describe("organization-dedicated managed credentials", () => {
 			});
 		});
 
+		it("prefers the env vars over an unhealthy dedicated credential without shared ones", async () => {
+			await insertManaged({
+				id: "dedicated-key",
+				dedicatedOrganizationIds: [DEDICATED_ORG],
+				dedicatedFallback: true,
+			});
+
+			reportTrackedKeyError("dedicated-key", 500);
+			reportTrackedKeyError("dedicated-key", 500);
+			reportTrackedKeyError("dedicated-key", 500);
+
+			await withEnvKey(async () => {
+				const credential = await resolvePlatformCredential("openai", {
+					selectionScope: "gpt-4o-mini",
+					model: "gpt-4o-mini",
+					variant: undefined,
+					organizationId: DEDICATED_ORG,
+					region: undefined,
+					requiresServiceTier: false,
+				});
+				expect(credential.managedKey).toBeUndefined();
+				expect(credential.envVarName).toBe("LLM_OPENAI_API_KEY");
+			});
+			// Without the env vars it is still the last resort.
+			const previousEnvKey = process.env.LLM_OPENAI_API_KEY;
+			delete process.env.LLM_OPENAI_API_KEY;
+			try {
+				expect(
+					(
+						await findManagedProviderKey("openai", {
+							organizationId: DEDICATED_ORG,
+						})
+					)?.id,
+				).toBe("dedicated-key");
+			} finally {
+				if (previousEnvKey !== undefined) {
+					process.env.LLM_OPENAI_API_KEY = previousEnvKey;
+				}
+			}
+		});
+
 		it("stays locked when any dedicated credential is locked", async () => {
 			await insertManaged({ id: "shared-key" });
 			await insertManaged({
