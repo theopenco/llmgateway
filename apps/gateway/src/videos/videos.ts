@@ -1904,13 +1904,13 @@ function getManagedVideoCredentialFilter(
 		if (baseUrl && !allowedBaseUrls.has(baseUrl)) {
 			return false;
 		}
-		if (storageProjectId) {
-			const project = key.config?.project;
-			if (project && project !== storageProjectId) {
-				return false;
-			}
+		// Vertex video needs a project; a projectless credential must not win
+		// selection over one that can serve the request.
+		const project = key.config?.project;
+		if (!project) {
+			return false;
 		}
-		return true;
+		return !storageProjectId || project === storageProjectId;
 	};
 }
 
@@ -2160,18 +2160,17 @@ async function resolveProviderContext(
 
 	// A provider with any managed credential is served only by those: its
 	// `LLM_*` vars are superseded and no longer count, even when no managed
-	// credential is video-eligible.
-	const platformCanServe = (await hasManagedProviderCredential(
-		providerId,
-		organizationId,
-	))
-		? await hasManagedVideoCredential(
-				providerId,
-				defaultBaseUrl,
-				organizationId,
-				envVariant,
-			)
-		: hasProviderEnvironmentToken(providerId);
+	// credential is video-eligible — unless the organization's only ones are
+	// dedicated credentials that fall back to an env-only shared fleet.
+	const platformCanServe =
+		(await hasManagedVideoCredential(
+			providerId,
+			defaultBaseUrl,
+			organizationId,
+			envVariant,
+		)) ||
+		(!(await hasManagedProviderCredential(providerId, organizationId)) &&
+			hasProviderEnvironmentToken(providerId));
 	if (!platformCanServe) {
 		throw new HTTPException(400, {
 			message: `No provider key or environment token set for provider: ${providerId}. Please add the provider key in the settings or switch the project mode to credits or hybrid.`,
@@ -2376,17 +2375,24 @@ async function hasPlatformVideoConfiguration(
 	defaultBaseUrl: string | null,
 	organizationId: string,
 ): Promise<boolean> {
-	if (await hasManagedProviderCredential(providerId, organizationId)) {
-		const organization = await findOrganizationById(organizationId);
-		const variant = getLicensedOrganizationEnvVariant(organization);
-		return await hasManagedVideoCredential(
+	const organization = await findOrganizationById(organizationId);
+	const variant = getLicensedOrganizationEnvVariant(organization);
+	if (
+		await hasManagedVideoCredential(
 			providerId,
 			defaultBaseUrl,
 			organizationId,
 			variant,
-		);
+		)
+	) {
+		return true;
 	}
-	return hasVideoEnvConfiguration(providerId, defaultBaseUrl);
+	// The env vars count only when no managed credential supersedes them, which
+	// includes dedicated credentials that fall back to an env-only shared fleet.
+	return (
+		!(await hasManagedProviderCredential(providerId, organizationId)) &&
+		hasVideoEnvConfiguration(providerId, defaultBaseUrl)
+	);
 }
 
 function hasVideoEnvConfiguration(

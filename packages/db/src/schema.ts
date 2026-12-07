@@ -2480,6 +2480,13 @@ export const providerKey = snakeCase.table(
 		// only those for its credits-mode traffic, and a dedicated credential
 		// never serves any other organization. NULL = shared fleet.
 		dedicatedOrganizationIds: text().array(),
+		// Dedicated only: when true, its organizations still fall back to the
+		// shared fleet (shared managed credentials, else the `LLM_*` env vars)
+		// for requests no dedicated credential can serve — down, capped, or a
+		// model it does not cover. Dedicated credentials are always tried first.
+		// False locks the organizations to their dedicated credentials, and any
+		// one locked dedicated credential locks the provider for them.
+		dedicatedFallback: boolean().notNull().default(false),
 		// Region a managed credential is scoped to, mirroring the
 		// `{ENV_VAR}__{REGION}` overrides. NULL means it serves every region the
 		// provider's credential covers.
