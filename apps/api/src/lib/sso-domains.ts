@@ -1,7 +1,18 @@
 import { HTTPException } from "hono/http-exception";
 import { getPublicSuffix } from "tldts";
 
-import { and, db, eq, isNotNull, isNull, ne, or, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	inArray,
+	isNotNull,
+	isNull,
+	ne,
+	notExists,
+	or,
+	tables,
+} from "@llmgateway/db";
 
 // An SSO connection's `domain` column holds one or more email domains as a
 // comma-separated list. Every consumer (the SSO plugin's sign-in resolution and
@@ -61,6 +72,49 @@ export function isSsoAssertedEmailTrusted(
 
 // Better Auth's SSO plugin matches a connection's domains by suffix, so a claim
 // on acme.com also captures users at eu.acme.com and vice versa.
+/**
+ * Marks members of the organization verified once their email domain is on a
+ * verified SSO connection, when they have no login method of their own yet.
+ * SCIM can provision users before the connection exists (or is verified);
+ * they are created unverified, and Better Auth refuses to implicitly link a
+ * first SAML login to an unverified local user, so they could never sign in.
+ * Users with an existing account row (password, social, passkey, SSO) are
+ * left alone: verifying someone else's pre-registered account would let the
+ * IdP link into an account a third party may control.
+ */
+export async function verifyProvisionedMembersOnDomains(
+	organizationId: string,
+	domainList: string,
+): Promise<number> {
+	const candidates = await db
+		.select({ id: tables.user.id, email: tables.user.email })
+		.from(tables.userOrganization)
+		.innerJoin(tables.user, eq(tables.user.id, tables.userOrganization.userId))
+		.where(
+			and(
+				eq(tables.userOrganization.organizationId, organizationId),
+				eq(tables.user.emailVerified, false),
+				notExists(
+					db
+						.select({ id: tables.account.id })
+						.from(tables.account)
+						.where(eq(tables.account.userId, tables.user.id)),
+				),
+			),
+		);
+	const ids = candidates
+		.filter((user) => isEmailOnSsoDomains(user.email, domainList))
+		.map((user) => user.id);
+	if (ids.length === 0) {
+		return 0;
+	}
+	await db
+		.update(tables.user)
+		.set({ emailVerified: true })
+		.where(inArray(tables.user.id, ids));
+	return ids.length;
+}
+
 export function ssoDomainsOverlap(a: string, b: string): boolean {
 	return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
 }

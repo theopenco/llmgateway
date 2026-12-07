@@ -1352,6 +1352,32 @@ The LLM Gateway Team`.trim();
 						return ssoRequiredResponse();
 					}
 
+					// Runs before the early returns below so returning users are covered
+					// too. Enterprise SSO logins arrive on the plugin's `/sso/...` callback
+					// paths. When the asserted email is on the connection's verified
+					// domain the org controls that mailbox, so treat it as verified —
+					// otherwise they'd be stuck behind the "verify your email" banner
+					// despite never using a password. The plugin defaults
+					// `emailVerified` to false because Entra/Okta don't send an
+					// email-verified claim. Off-domain emails stay unverified: the IdP
+					// can assert any address, and a verified email would let the real
+					// owner's later social sign-in implicitly link into this account.
+					if (
+						ctx.path.startsWith("/sso/") &&
+						ssoEmailTrusted &&
+						!newSession.user.emailVerified
+					) {
+						await db
+							.update(tables.user)
+							.set({ emailVerified: true })
+							.where(eq(tables.user.id, userId));
+						newSession.user.emailVerified = true;
+
+						logger.info("Automatically verified email for SSO user", {
+							userId,
+						});
+					}
+
 					// Auto-accept pending team invites once the email is trustworthy:
 					// verified (email/social flows), asserted by the IdP on one of the
 					// connection's verified domains (SSO callback paths), or self-hosted
@@ -1502,31 +1528,6 @@ The LLM Gateway Team`.trim();
 							.where(eq(tables.user.id, userId));
 
 						logger.info("Automatically verified email for self-hosted user", {
-							userId,
-						});
-					}
-
-					// Enterprise SSO logins arrive on the plugin's `/sso/...` callback
-					// paths. When the asserted email is on the connection's verified
-					// domain the org controls that mailbox, so treat it as verified —
-					// otherwise they'd be stuck behind the "verify your email" banner
-					// despite never using a password. The plugin defaults
-					// `emailVerified` to false because Entra/Okta don't send an
-					// email-verified claim. Off-domain emails stay unverified: the IdP
-					// can assert any address, and a verified email would let the real
-					// owner's later social sign-in implicitly link into this account.
-					if (
-						ctx.path.startsWith("/sso/") &&
-						ssoEmailTrusted &&
-						!newSession.user.emailVerified
-					) {
-						await db
-							.update(tables.user)
-							.set({ emailVerified: true })
-							.where(eq(tables.user.id, userId));
-						newSession.user.emailVerified = true;
-
-						logger.info("Automatically verified email for SSO user", {
 							userId,
 						});
 					}

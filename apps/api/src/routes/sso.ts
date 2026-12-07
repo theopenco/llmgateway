@@ -10,6 +10,7 @@ import {
 	assertSsoDomainsUnclaimed,
 	isPublicSuffix,
 	normalizeSsoDomains,
+	verifyProvisionedMembersOnDomains,
 } from "@/lib/sso-domains.js";
 import { recomputeRoleForGroupName } from "@/lib/sso-roles.js";
 import { recomputeTeamForGroupName } from "@/lib/sso-teams.js";
@@ -449,6 +450,11 @@ sso.openapi(register, async (c) => {
 		});
 	}
 
+	// Members SCIM provisioned before this connection existed were created
+	// unverified; verify the ones on its domains so their first SAML login can
+	// link.
+	await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
+
 	// Seed a reasonable default per-developer API key cap for the org. Only set
 	// it when the org hasn't already configured its own default developer budget,
 	// so we never clobber an explicit admin choice.
@@ -676,6 +682,10 @@ sso.openapi(updateProvider, async (c) => {
 			enforced: tables.ssoProvider.enforced,
 			createdAt: tables.ssoProvider.createdAt,
 		});
+
+	if (normalizedDomain !== undefined) {
+		await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
+	}
 
 	await logAuditEvent({
 		organizationId,

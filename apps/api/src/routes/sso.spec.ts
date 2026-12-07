@@ -153,3 +153,89 @@ describe("sso provider domains", () => {
 		expect(response.status).toBe(200);
 	});
 });
+
+describe("sso connection domains verify SCIM-provisioned members", () => {
+	let token: string;
+
+	beforeEach(async () => {
+		token = await createTestUser();
+		await db.insert(tables.organization).values({
+			id: ORGANIZATION_ID,
+			name: "SSO SCIM-first Org",
+			billingEmail: "scim-first@example.com",
+			plan: "enterprise",
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "test-user-id",
+			organizationId: ORGANIZATION_ID,
+			role: "owner",
+		});
+		await db.insert(tables.ssoProvider).values({
+			issuer: "https://idp.example.com",
+			domain: "acme.example.com",
+			providerId: "sso-scim-first",
+			organizationId: ORGANIZATION_ID,
+			domainVerified: true,
+		});
+	});
+
+	afterEach(async () => {
+		await deleteAll();
+	});
+
+	test("adding a domain verifies members without a login method only", async () => {
+		await db.insert(tables.user).values([
+			{
+				id: "scim-first-user",
+				email: "jane@new.example.org",
+				emailVerified: false,
+			},
+			{
+				id: "password-user",
+				email: "sam@new.example.org",
+				emailVerified: false,
+			},
+			{
+				id: "off-domain-user",
+				email: "lee@elsewhere.example.net",
+				emailVerified: false,
+			},
+		]);
+		await db.insert(tables.account).values({
+			providerId: "credential",
+			accountId: "password-user",
+			userId: "password-user",
+		});
+		await db.insert(tables.userOrganization).values(
+			["scim-first-user", "password-user", "off-domain-user"].map((userId) => ({
+				userId,
+				organizationId: ORGANIZATION_ID,
+				role: "developer" as const,
+			})),
+		);
+
+		const response = await app.request("/sso/providers/sso-scim-first", {
+			method: "PATCH",
+			headers: { Cookie: token, "Content-Type": "application/json" },
+			body: JSON.stringify({
+				organizationId: ORGANIZATION_ID,
+				domain: "acme.example.com,new.example.org",
+			}),
+		});
+		expect(response.status).toBe(200);
+
+		const users = await db.query.user.findMany({
+			where: {
+				id: { in: ["scim-first-user", "password-user", "off-domain-user"] },
+			},
+			columns: { id: true, emailVerified: true },
+		});
+		expect(
+			Object.fromEntries(users.map((u) => [u.id, u.emailVerified])),
+		).toEqual({
+			"scim-first-user": true,
+			"password-user": false,
+			"off-domain-user": false,
+		});
+	});
+});
