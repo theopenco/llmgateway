@@ -40,9 +40,9 @@ const dataFlow: Array<{ data: string; where: "EU" | "US"; note: string }> = [
 		note: "Processed in the EU and never written to request logs, whatever the organization's retention setting.",
 	},
 	{
-		data: "Content filter and classifier guardrails",
+		data: "Content filter",
 		where: "EU",
-		note: "Not applied on the EU endpoint, so prompts are never sent to a classifier outside the EU.",
+		note: "Text is screened by our self-hosted classifier in the EU. Images are not screened and flagged requests are not copied.",
 	},
 	{
 		data: "Model inference",
@@ -57,7 +57,7 @@ const dataFlow: Array<{ data: string; where: "EU" | "US"; note: string }> = [
 	{
 		data: "Billing metadata",
 		where: "US",
-		note: "Timestamps, token counts, cost, model, provider, ids and status are stored with your account in the US.",
+		note: "Timestamps, token counts, cost, model, provider, ids, status and content filter verdicts (no prompt text) are stored with your account in the US.",
 	},
 	{
 		data: "Account, API keys and dashboard",
