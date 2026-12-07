@@ -129,6 +129,8 @@ const DEFERRED_LOG_WAIT_MS = 30_000;
  * - Otherwise (a failure, a cancel, a deadline or shutdown abort) the reply
  *   carries none, so it comes from the hop's own log row, which the chat
  *   handler published under the response id before it answered.
+ * - A row whose publish failed may still have reached the queue, so the
+ *   usage is unknown.
  * - No row under that id means the chat handler never accepted the hop (a
  *   rejection before it ran, which is logged at no cost), so it billed
  *   nothing.
@@ -146,6 +148,15 @@ export async function billedHopUsage(
 	}
 	if (reply) {
 		return reply.usage ?? null;
+	}
+	if (watcher.unpublished) {
+		// Left unknown, so a later read recovers it from the log table if the
+		// queue took the row after all.
+		logger.error("Background response billed usage is unknown", {
+			responseId: watcher.logId,
+			reason: "publishing its log row failed",
+		});
+		return null;
 	}
 	if (!settled) {
 		logger.error("Background response billed usage is unknown", {

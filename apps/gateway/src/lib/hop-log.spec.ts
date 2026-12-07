@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { billedHopUsage } from "@/responses/tools/billed-usage.js";
+
 import { trackHopLogWrite, watchHopLog } from "./hop-log.js";
 import { insertLog } from "./logs.js";
 
@@ -61,7 +63,8 @@ describe("hop log watcher", () => {
 		}
 	});
 
-	it("sees nothing when publishing the row fails", async () => {
+	it("reports billed usage as unknown when publishing the row fails", async () => {
+		// The queue may have taken the row before its reply was lost.
 		publishToQueue.mockRejectedValueOnce(new Error("Redis unavailable"));
 		const watcher = watchHopLog("resp_unpublished");
 		try {
@@ -69,6 +72,19 @@ describe("hop log watcher", () => {
 				insertLog(logData({ id: "resp_unpublished" })),
 			).rejects.toThrow();
 			expect(watcher.row).toBeUndefined();
+			expect(watcher.unpublished).toBe(true);
+			expect(await billedHopUsage(watcher, null)).toBeNull();
+		} finally {
+			watcher.close();
+		}
+	});
+
+	it("reports zero billed usage when the hop logged no row", async () => {
+		const watcher = watchHopLog("resp_rejected");
+		try {
+			expect(await billedHopUsage(watcher, null)).toMatchObject({
+				cost: 0,
+			});
 		} finally {
 			watcher.close();
 		}

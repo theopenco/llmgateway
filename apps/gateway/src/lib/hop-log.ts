@@ -18,6 +18,11 @@ import type { LogInsertData } from "@llmgateway/db";
 export class HopLogWatcher {
 	/** The published final (non-retried) row, once there is one. */
 	public row: LogInsertData | undefined;
+	/**
+	 * Publishing the final row failed. The queue may still have taken it (a
+	 * lost reply), so whether the call was billed is unknown.
+	 */
+	public unpublished = false;
 	private readonly pending = new Set<Promise<unknown>>();
 
 	public constructor(public readonly logId: string) {}
@@ -78,6 +83,16 @@ export function watchHopLog(logId: string): HopLogWatcher {
 export function recordHopLog(row: LogInsertData): void {
 	if (row.id && row.retried !== true) {
 		watchers.get(row.id)?.record(row);
+	}
+}
+
+/** Called by `insertLog` when publishing a row failed. */
+export function recordUnpublishedHopLog(row: LogInsertData): void {
+	if (row.id && row.retried !== true) {
+		const watcher = watchers.get(row.id);
+		if (watcher) {
+			watcher.unpublished = true;
+		}
 	}
 }
 
