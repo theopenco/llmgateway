@@ -45,10 +45,24 @@ export interface StoredResponseData {
 // organization's data-retention policy.
 export const RESPONSES_TTL_SECONDS = 30 * 24 * 60 * 60;
 
-// Only the DB fallback (legacy responses stored in log.responsesApiData before
-// the move to dedicated storage) scans rows within this recent window to keep
-// the (un-indexed) JSONB containment query bounded.
-const ITEM_FALLBACK_LOOKBACK_MS = RESPONSES_TTL_SECONDS * 1000;
+// The DB fallback (legacy responses stored in log.responsesApiData before the
+// move to dedicated storage) only reads rows within the retention window,
+// which also keeps the (un-indexed) JSONB containment query bounded.
+const LEGACY_FALLBACK_LOOKBACK_MS = RESPONSES_TTL_SECONDS * 1000;
+const DAY_MS = 86_400_000;
+
+// A DELETE tombstone outlives the fallback window's day of slack (below), so a
+// deleted legacy response never comes back through it.
+const TOMBSTONE_SLACK_SECONDS = 2 * 24 * 60 * 60;
+const TOMBSTONE_TTL_SECONDS = RESPONSES_TTL_SECONDS + TOMBSTONE_SLACK_SECONDS;
+
+// Floored to the UTC day so the SQL bind (and with it the Drizzle cache key)
+// stays stable instead of rotating every millisecond; legacy rows are
+// immutable, so a day of slack changes nothing.
+function legacyFallbackCutoff(): Date {
+	const flooredNow = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+	return new Date(flooredNow - LEGACY_FALLBACK_LOOKBACK_MS);
+}
 
 // Pinned cdb/SWR TTL for the legacy log fallback lookups: the underlying rows
 // are immutable, so this only bounds Redis memory, not staleness.
@@ -149,15 +163,10 @@ export async function resolveStoredItem(
 	}
 
 	// Fallback: scan recently stored legacy responses for an output/input item
-	// with this id. Bounded by project and a recent time window to keep the
-	// un-indexed JSONB containment query cheap. Cached with swrWrap + cdb; the
-	// cutoff is floored to the UTC day so the SQL bind (and with it the Drizzle
-	// cache key) stays stable instead of rotating every millisecond — legacy
-	// rows are immutable, so a day of cutoff slack changes nothing.
+	// with this id. Bounded by project and the retention window to keep the
+	// un-indexed JSONB containment query cheap. Cached with swrWrap + cdb.
 	try {
-		const dayMs = 86_400_000;
-		const flooredNow = Math.floor(Date.now() / dayMs) * dayMs;
-		const cutoff = new Date(flooredNow - ITEM_FALLBACK_LOOKBACK_MS);
+		const cutoff = legacyFallbackCutoff();
 		const match = sql`(${log.responsesApiData} -> 'output' @> ${JSON.stringify([{ id: itemId }])}::jsonb OR ${log.responsesApiData} -> 'input' @> ${JSON.stringify([{ id: itemId }])}::jsonb)`;
 		const rows = await swrWrap(
 			`respItem:${projectId}:${itemId}`,
@@ -411,7 +420,13 @@ export async function getStoredResponse(
 				await cdb
 					.select({ responsesApiData: log.responsesApiData })
 					.from(log)
-					.where(and(eq(log.id, responseId), eq(log.projectId, projectId)))
+					.where(
+						and(
+							eq(log.id, responseId),
+							eq(log.projectId, projectId),
+							gte(log.createdAt, legacyFallbackCutoff()),
+						),
+					)
 					.limit(1)
 					.$withCache({
 						tag: `resp-legacy:${projectId}:${responseId}`,
@@ -474,7 +489,7 @@ export async function deleteStoredResponse(
 	await getResponsesStorage().set(
 		responseStorageKey(projectId, responseId),
 		JSON.stringify(tombstone),
-		RESPONSES_TTL_SECONDS,
+		TOMBSTONE_TTL_SECONDS,
 	);
 	return true;
 }
