@@ -15,6 +15,7 @@ import {
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
+import { readBilledUsageFromLog, ZERO_BILLED_USAGE } from "./billed-usage.js";
 import {
 	getResponsesStorage,
 	type ResponsesStorage,
@@ -142,7 +143,9 @@ function toolsStorageKey(projectId: string, toolsRef: string): string {
 // by whichever of the run and a cancel claims `outcome` first. Progress,
 // cancellation and deletion live in these keys so no late write can overwrite
 // a cancelled or deleted record.
-type BackgroundField = "started" | "outcome" | "deleted";
+// `usage` is what the run's chat hop was billed, recorded by the run whoever
+// claimed the outcome, so a cancelled response reports it too.
+type BackgroundField = "started" | "outcome" | "deleted" | "usage";
 
 function backgroundStorageKey(
 	field: BackgroundField,
@@ -286,6 +289,73 @@ export async function reapplyBackgroundDeletion(
 	) {
 		await writeTombstone(responseId, projectId);
 	}
+}
+
+/**
+ * Record what a background run's chat hop was billed. The run writes it for
+ * every outcome, including one a cancel claimed, which stores no record.
+ */
+export async function storeBackgroundUsage(
+	responseId: string,
+	projectId: string,
+	usage: Record<string, unknown>,
+): Promise<void> {
+	await getResponsesStorage().set(
+		backgroundStorageKey("usage", projectId, responseId),
+		JSON.stringify(usage),
+		RESPONSES_TTL_SECONDS,
+	);
+}
+
+/**
+ * Billed usage of a cancelled or failed background response whose record has
+ * none (a cancel claimed its outcome, or a read found its run dead). Undefined
+ * while it is not known: downstream billing reads null as unknown and retries.
+ */
+async function backgroundUsage(
+	storage: ResponsesStorage,
+	projectId: string,
+	responseId: string,
+): Promise<Record<string, unknown> | undefined> {
+	const usageKey = backgroundStorageKey("usage", projectId, responseId);
+	const [recorded, started] = await storage.getMany([
+		usageKey,
+		backgroundStorageKey("started", projectId, responseId),
+	]);
+	if (recorded) {
+		return JSON.parse(recorded) as Record<string, unknown>;
+	}
+	// A run marks its start before it checks for a cancel and sends anything,
+	// so a response that never started ran nothing and was billed nothing.
+	if (!started) {
+		return { ...ZERO_BILLED_USAGE };
+	}
+	// A live run records the usage once its hop settles, moments after a
+	// cancel aborts it.
+	const lastBeatMs = Number(started);
+	if (
+		Number.isFinite(lastBeatMs) &&
+		Date.now() - lastBeatMs <= BACKGROUND_HEARTBEAT_STALE_MS
+	) {
+		return undefined;
+	}
+	// The run is gone without recording it: its hop's log row, if the chat
+	// handler logged one before the pod died.
+	const fromLog = await readBilledUsageFromLog(responseId, projectId);
+	if (fromLog) {
+		await storage.setIfAbsent(
+			usageKey,
+			JSON.stringify(fromLog),
+			RESPONSES_TTL_SECONDS,
+		);
+		return fromLog;
+	}
+	logger.warn("Background response billed usage is unknown", {
+		responseId,
+		projectId,
+		reason: "its run stopped without recording it and no log row was found",
+	});
+	return undefined;
 }
 
 /** Live status of a background record that was stored as queued. */
@@ -630,6 +700,23 @@ export async function getStoredResponse(
 							error: record.error ?? null,
 						};
 
+			let usage = record.usage;
+			if (
+				background &&
+				usage === undefined &&
+				(status === "cancelled" || status === "failed")
+			) {
+				try {
+					usage = await backgroundUsage(storage, projectId, responseId);
+				} catch (error) {
+					logger.warn("Failed to read background response usage", {
+						responseId,
+						projectId,
+						error,
+					});
+				}
+			}
+
 			const inputItemIds = resolveRefs(record.inputRefs);
 			let response = record.response;
 			if (response) {
@@ -653,7 +740,7 @@ export async function getStoredResponse(
 				error,
 				incomplete_details: record.incomplete_details ?? null,
 				reasoning: record.reasoning ?? null,
-				usage: record.usage,
+				usage,
 				created_at: record.created_at,
 				response,
 				inputItemIds,

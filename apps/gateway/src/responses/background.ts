@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 
+import { watchHopLog } from "@/lib/hop-log.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 import { requestLogContext } from "@/lib/request-log-context.js";
 
 import { logger } from "@llmgateway/logger";
 
+import { billedHopUsage, ZERO_BILLED_USAGE } from "./tools/billed-usage.js";
 import {
 	BACKGROUND_FAILED_ERROR,
 	BACKGROUND_HEARTBEAT_INTERVAL_MS,
@@ -17,6 +19,7 @@ import {
 	markBackgroundStarted,
 	readBackgroundOutcome,
 	reapplyBackgroundDeletion,
+	storeBackgroundUsage,
 	storeResponse,
 	type StoredResponseData,
 	type StoredResponseError,
@@ -192,6 +195,25 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 	}, CANCEL_POLL_INTERVAL_MS);
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 
+	// What the run was billed, recorded whoever claims the outcome: a cancel
+	// that wins stores no record of its own, and reads the usage from here.
+	// Unknown usage is left unrecorded, so it reads as null.
+	const recordUsage = async (usage: Record<string, unknown> | null) => {
+		if (usage === null) {
+			return;
+		}
+		try {
+			await withRetries(() =>
+				storeBackgroundUsage(responseId, projectId, usage),
+			);
+		} catch (error) {
+			logger.error("Failed to store background response usage", {
+				responseId,
+				error,
+			});
+		}
+	};
+
 	// Whoever claimed the outcome first decides what the response ends as. A
 	// cancel that won keeps the cancelled response: the request itself was
 	// still logged and billed once by the chat handler.
@@ -228,6 +250,8 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 			// after it is a cancel of a running response, which the poll aborts.
 			await markBackgroundStarted(responseId, projectId);
 			if ((await readBackgroundOutcome(responseId, projectId)) !== null) {
+				// Nothing was sent, so nothing was billed.
+				await recordUsage({ ...ZERO_BILLED_USAGE });
 				return;
 			}
 		} catch (error) {
@@ -237,7 +261,11 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 				responseId,
 				error,
 			});
-			await finish(run.failed(BACKGROUND_FAILED_ERROR));
+			await recordUsage({ ...ZERO_BILLED_USAGE });
+			await finish({
+				...run.failed(BACKGROUND_FAILED_ERROR),
+				usage: { ...ZERO_BILLED_USAGE },
+			});
 			return;
 		}
 
@@ -252,25 +280,37 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 			});
 		}, BACKGROUND_HEARTBEAT_INTERVAL_MS);
 
+		// The chat handler logs (and bills) the hop under the response id; the
+		// watcher sees that row as it is published, for a hop whose reply
+		// carries no usage (see hop-log.ts).
+		const hopLog = watchHopLog(responseId);
 		let outcome: StoredResponseData;
+		let usage: Record<string, unknown> | null;
 		try {
-			outcome = await run.execute(controller.signal);
-		} catch (error) {
-			// Only a call the abort stopped fails with the abort's reason; an
-			// outcome that arrived despite a late abort is kept as it is.
-			const aborted = abortError(abortReason);
-			if (!aborted && !(error instanceof BackgroundResponseError)) {
-				logger.error("Background response failed", { responseId, error });
+			try {
+				outcome = await run.execute(controller.signal);
+				usage = await billedHopUsage(hopLog, outcome);
+			} catch (error) {
+				// Only a call the abort stopped fails with the abort's reason; an
+				// outcome that arrived despite a late abort is kept as it is.
+				const aborted = abortError(abortReason);
+				if (!aborted && !(error instanceof BackgroundResponseError)) {
+					logger.error("Background response failed", { responseId, error });
+				}
+				outcome = run.failed(
+					aborted ??
+						(error instanceof BackgroundResponseError
+							? error.details
+							: BACKGROUND_FAILED_ERROR),
+				);
+				usage = await billedHopUsage(hopLog, null);
 			}
-			outcome = run.failed(
-				aborted ??
-					(error instanceof BackgroundResponseError
-						? error.details
-						: BACKGROUND_FAILED_ERROR),
-			);
+		} finally {
+			hopLog.close();
 		}
 
-		await finish(outcome);
+		await recordUsage(usage);
+		await finish({ ...outcome, usage: usage ?? undefined });
 	} catch (error) {
 		logger.error("Background response run failed", { responseId, error });
 	} finally {

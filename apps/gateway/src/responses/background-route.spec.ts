@@ -2,6 +2,7 @@ import { HTTPException } from "hono/http-exception";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { findApiKeyByToken, findProjectById } from "@/lib/cached-queries.js";
+import { recordHopLog, trackHopLogWrite } from "@/lib/hop-log.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { requestLogContext } from "@/lib/request-log-context.js";
 import { getResponsesContext } from "@/lib/responses-context.js";
@@ -13,13 +14,19 @@ import {
 	waitForBackgroundRuns,
 } from "./background.js";
 import { responses } from "./responses.js";
-import { storeResponse } from "./tools/response-state.js";
+import {
+	claimBackgroundOutcome,
+	storeResponse,
+} from "./tools/response-state.js";
 import { setResponsesStorageForTesting } from "./tools/response-storage.js";
+
+import type { LogInsertData } from "@llmgateway/db";
 
 const state = vi.hoisted(() => ({
 	forward: vi.fn(),
 	readAccess: vi.fn(),
 	zdr: false,
+	logRows: [] as unknown[],
 }));
 
 vi.mock("@/lib/gateway-read-access.js", () => ({
@@ -64,6 +71,14 @@ vi.mock("@llmgateway/db", async (importOriginal) => {
 	const rows = { $withCache: vi.fn().mockResolvedValue([]) };
 	return {
 		...actual,
+		// The log table, read for a run that stopped without recording usage.
+		db: {
+			select: () => ({
+				from: () => ({
+					where: () => ({ limit: async () => state.logRows }),
+				}),
+			}),
+		},
 		cdb: {
 			select: () => ({
 				from: () => ({
@@ -95,9 +110,31 @@ interface ResponseBody {
 	status: string;
 	background: boolean;
 	output: { content?: { text: string }[] }[];
-	usage: { total_tokens: number } | null;
+	usage: {
+		input_tokens: number;
+		output_tokens: number;
+		total_tokens: number;
+		cost?: number;
+		cost_details?: Record<string, unknown>;
+	} | null;
 	error: { code: string; message: string } | null;
 }
+
+/** The cost breakdown a chat completion reports, as the chat handler bills it. */
+const COMPLETION_COST_DETAILS = {
+	upstream_inference_cost: 0.000015,
+	upstream_inference_prompt_cost: 0.00001,
+	upstream_inference_completions_cost: 0.000005,
+	total_cost: 0.000015,
+	input_cost: 0.00001,
+	output_cost: 0.000005,
+	cached_input_cost: 0,
+	request_cost: 0,
+	web_search_cost: 0,
+	image_input_cost: null,
+	image_output_cost: null,
+	data_storage_cost: 0.0000005,
+};
 
 function chatCompletion() {
 	return Response.json({
@@ -109,9 +146,81 @@ function chatCompletion() {
 				finish_reason: "stop",
 			},
 		],
-		usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+		usage: {
+			prompt_tokens: 4,
+			completion_tokens: 1,
+			total_tokens: 5,
+			cost: 0.000015,
+			cost_details: COMPLETION_COST_DETAILS,
+		},
 	});
 }
+
+/** The response id the chat handler logs an inner call under. */
+function hopLogId(init: { headers: Record<string, string> }): string {
+	return getResponsesContext(init.headers["x-responses-context-key"]!)!.logId;
+}
+
+/**
+ * The row the chat handler publishes for a call cancelled mid-run: estimated
+ * prompt tokens, billed at the input rate (see chat.ts respondCanceled).
+ */
+function cancelledLogRow(id: string): LogInsertData {
+	return {
+		id,
+		promptTokens: "12",
+		completionTokens: "0",
+		totalTokens: "12",
+		reasoningTokens: null,
+		cachedTokens: null,
+		inputCost: 0.000024,
+		outputCost: 0,
+		cachedInputCost: 0,
+		requestCost: 0,
+		webSearchCost: 0,
+		imageInputCost: null,
+		imageOutputCost: null,
+		cost: 0.000024,
+		dataStorageCost: "0.0000012",
+		canceled: true,
+		cached: false,
+	} as LogInsertData;
+}
+
+/** The usage a response reports for cancelledLogRow. */
+const CANCELLED_USAGE = {
+	input_tokens: 12,
+	output_tokens: 0,
+	total_tokens: 12,
+	input_tokens_details: { cached_tokens: 0 },
+	output_tokens_details: { reasoning_tokens: 0 },
+	cost: 0.000024,
+	cost_details: {
+		upstream_inference_cost: 0.000024,
+		upstream_inference_prompt_cost: 0.000024,
+		upstream_inference_completions_cost: 0,
+		total_cost: 0.000024,
+		input_cost: 0.000024,
+		output_cost: 0,
+		cached_input_cost: 0,
+		cache_write_input_cost: null,
+		request_cost: 0,
+		web_search_cost: 0,
+		image_input_cost: null,
+		image_output_cost: null,
+		audio_input_cost: null,
+		data_storage_cost: 0.0000012,
+	},
+};
+
+/** Usage of a run that never sent anything. */
+const ZERO_USAGE = {
+	input_tokens: 0,
+	output_tokens: 0,
+	total_tokens: 0,
+	cost: 0,
+	cost_details: expect.objectContaining({ total_cost: 0 }),
+};
 
 /** An inner chat call that finishes when the test releases it. */
 function heldChatCompletion() {
@@ -133,13 +242,18 @@ function heldChatCompletion() {
 
 /**
  * An inner chat call that runs until it is aborted, then answers the way the
- * chat handler answers a cancelled request (which it logs and bills).
+ * chat handler answers a cancelled request, which it logs and bills first.
  */
 function chatCompletionUntilAborted() {
 	state.forward.mockImplementation(
-		(_path: string, init: { signal?: AbortSignal }) =>
-			new Promise<Response>((resolve) => {
-				init.signal?.addEventListener("abort", () =>
+		(
+			_path: string,
+			init: { signal?: AbortSignal; headers: Record<string, string> },
+		) => {
+			const logId = hopLogId(init);
+			return new Promise<Response>((resolve) => {
+				init.signal?.addEventListener("abort", () => {
+					recordHopLog(cancelledLogRow(logId));
 					resolve(
 						Response.json(
 							{
@@ -151,9 +265,10 @@ function chatCompletionUntilAborted() {
 							},
 							{ status: 400 },
 						),
-					),
-				);
-			}),
+					);
+				});
+			});
+		},
 	);
 }
 
@@ -197,6 +312,7 @@ beforeEach(() => {
 	state.forward.mockImplementation(() => chatCompletion());
 	state.readAccess.mockReset();
 	state.zdr = false;
+	state.logRows = [];
 });
 
 afterEach(async () => {
@@ -313,10 +429,11 @@ describe("POST /v1/responses with background", () => {
 		const queued = await createBackground();
 		expect(await waitForPendingWork(5_000)).toBe(0);
 
+		// Nothing was sent, so the response reports that nothing was billed.
 		expect(state.forward).not.toHaveBeenCalled();
 		expect((await call(`/${queued.id}`)).body).toMatchObject({
 			status: "failed",
-			usage: null,
+			usage: ZERO_USAGE,
 			error: { code: "server_error" },
 		});
 	});
@@ -353,7 +470,14 @@ describe("POST /v1/responses with background", () => {
 			id: queued.id,
 			status: "completed",
 			background: true,
-			usage: { total_tokens: 5 },
+			// What the chat handler billed, cost breakdown included.
+			usage: {
+				input_tokens: 4,
+				output_tokens: 1,
+				total_tokens: 5,
+				cost: 0.000015,
+				cost_details: COMPLETION_COST_DETAILS,
+			},
 			error: null,
 		});
 		expect(completed.body.output[0]?.content?.[0]?.text).toBe("Hello");
@@ -375,13 +499,69 @@ describe("POST /v1/responses with background", () => {
 		const queued = await createBackground();
 		expect(await waitForPendingWork(5_000)).toBe(0);
 
+		// Rejected before the chat handler logged it under the response id: the
+		// rejection is logged at no cost, so nothing was billed.
 		const failed = await call(`/${queued.id}`);
 		expect(failed.body).toMatchObject({
 			status: "failed",
 			background: true,
 			output: [],
-			usage: null,
+			usage: ZERO_USAGE,
 			error: { code: "rate_limit_exceeded", message: "Rate limit reached" },
+		});
+	});
+
+	it("reports the billed usage of a run that failed after it started", async () => {
+		state.forward.mockImplementation(
+			(_path: string, init: { headers: Record<string, string> }) => {
+				// The chat handler logs and bills the failed call, then answers.
+				recordHopLog({
+					...cancelledLogRow(hopLogId(init)),
+					canceled: false,
+					hasError: true,
+				});
+				return Response.json(
+					{ error: { message: "Upstream failed", code: "upstream_error" } },
+					{ status: 502 },
+				);
+			},
+		);
+		const queued = await createBackground();
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "failed",
+			usage: CANCELLED_USAGE,
+			error: { code: "upstream_error" },
+		});
+	});
+
+	it("waits for a log row the chat handler publishes after answering", async () => {
+		state.forward.mockImplementation(
+			(_path: string, init: { headers: Record<string, string> }) => {
+				const logId = hopLogId(init);
+				// A background content filter holds the row past the reply.
+				trackHopLogWrite(
+					logId,
+					new Promise<void>((resolve) =>
+						setTimeout(() => {
+							recordHopLog(cancelledLogRow(logId));
+							resolve();
+						}, 50),
+					),
+				);
+				return Response.json(
+					{ error: { message: "Upstream failed", code: "upstream_error" } },
+					{ status: 502 },
+				);
+			},
+		);
+		const queued = await createBackground();
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "failed",
+			usage: CANCELLED_USAGE,
 		});
 	});
 
@@ -404,11 +584,13 @@ describe("POST /v1/responses with background", () => {
 });
 
 describe("POST /v1/responses/:id/cancel", () => {
-	it("cancels a running response and aborts its run", async () => {
-		const run = heldChatCompletion();
+	it("cancels a running response with the usage its call was billed", async () => {
+		chatCompletionUntilAborted();
 		const queued = await createBackground();
 		await waitForRunStart();
 
+		// The aborted call is logged and billed by the chat handler; the cancel
+		// reply and every later read carry that usage and cost.
 		const cancelled = await call(`/${queued.id}/cancel`, "POST");
 		expect(cancelled.status).toBe(200);
 		expect(cancelled.body).toMatchObject({
@@ -416,13 +598,60 @@ describe("POST /v1/responses/:id/cancel", () => {
 			status: "cancelled",
 			background: true,
 			output: [],
+			usage: CANCELLED_USAGE,
 		});
-		expect(run.signal()?.aborted).toBe(true);
-
-		// A run that finishes after the cancel does not overwrite it.
-		run.release(chatCompletion());
 		expect(await waitForPendingWork(5_000)).toBe(0);
-		expect((await call(`/${queued.id}`)).body.status).toBe("cancelled");
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "cancelled",
+			usage: CANCELLED_USAGE,
+		});
+	});
+
+	it("keeps a cancel when the aborted run still finishes", async () => {
+		const run = heldChatCompletion();
+		const queued = await createBackground();
+		await waitForRunStart();
+
+		const cancelling = call(`/${queued.id}/cancel`, "POST");
+		await vi.waitFor(() => expect(run.signal()?.aborted).toBe(true));
+		// A run that finishes after the cancel does not overwrite it, and the
+		// call it completed (and was billed for) is the usage it reports.
+		run.release(chatCompletion());
+		const cancelled = await cancelling;
+		expect(cancelled.status).toBe(200);
+		expect(cancelled.body).toMatchObject({
+			status: "cancelled",
+			usage: { total_tokens: 5, cost: 0.000015 },
+		});
+		expect(await waitForPendingWork(5_000)).toBe(0);
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "cancelled",
+			usage: { total_tokens: 5, cost: 0.000015 },
+		});
+	});
+
+	it("reports zero usage for a response cancelled while queued", async () => {
+		await storeResponse(
+			"resp_queued",
+			{
+				id: "resp_queued",
+				input: [],
+				output: [],
+				model: "gpt-4o",
+				status: "queued",
+				created_at: Math.floor(Date.now() / 1000),
+				response: { id: "resp_queued", status: "queued", background: true },
+			},
+			"project",
+		);
+		// Cancelled before its run started (on another instance): nothing ran.
+		expect(
+			await claimBackgroundOutcome("resp_queued", "project", "cancelled"),
+		).toBe(true);
+		expect((await call("/resp_queued")).body).toMatchObject({
+			status: "cancelled",
+			usage: ZERO_USAGE,
+		});
 	});
 
 	it("returns a finished response unchanged", async () => {
@@ -522,11 +751,12 @@ describe("stale background responses", () => {
 			"project",
 		);
 
+		// It never started, so nothing was billed.
 		const read = await call("/resp_stale");
 		expect(read.body).toMatchObject({
 			status: "failed",
 			error: { code: "server_error" },
-			usage: null,
+			usage: ZERO_USAGE,
 		});
 		// Failed is terminal, so a cancel returns it unchanged.
 		expect((await call("/resp_stale/cancel", "POST")).body.status).toBe(
@@ -577,19 +807,60 @@ describe("stale background responses", () => {
 					code: "server_error",
 					message: expect.stringContaining("interrupted"),
 				},
+				// Its call has no log row yet, so what it billed is unknown.
+				usage: null,
 			});
 		} finally {
 			vi.useRealTimers();
 		}
 
 		// Failed is final: a run that was alive after all is stopped and stores
-		// nothing, so a client that retries does not get two results.
+		// nothing, so a client that retries does not get two results. The call
+		// it finished was billed, and that is the usage the response reports.
 		await vi.waitFor(() => expect(run.signal()?.aborted).toBe(true), {
 			timeout: 5_000,
 		});
 		run.release(chatCompletion());
 		expect(await waitForPendingWork(5_000)).toBe(0);
-		expect((await call(`/${queued.id}`)).body.status).toBe("failed");
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "failed",
+			usage: { total_tokens: 5, cost: 0.000015 },
+		});
+	});
+
+	it("reads a dead run's billed usage from its log row", async () => {
+		const storage = new MemoryResponsesStorage();
+		setResponsesStorageForTesting(storage);
+		await storeResponse(
+			"resp_dead",
+			{
+				id: "resp_dead",
+				input: [],
+				output: [],
+				model: "gpt-4o",
+				status: "queued",
+				created_at: Math.floor(Date.now() / 1000) - 300,
+				response: { id: "resp_dead", status: "queued", background: true },
+			},
+			"project",
+		);
+		// Its pod died after the chat handler logged the call, before the run
+		// recorded the usage.
+		await storage.set(
+			"responses:bg:started:project:resp_dead",
+			String(Date.now() - 200_000),
+		);
+		state.logRows = [cancelledLogRow("resp_dead")];
+
+		expect((await call("/resp_dead")).body).toMatchObject({
+			status: "failed",
+			usage: CANCELLED_USAGE,
+		});
+		// Kept, so later reads skip the log table.
+		state.logRows = [];
+		expect((await call("/resp_dead")).body.usage).toMatchObject(
+			CANCELLED_USAGE,
+		);
 	});
 });
 
@@ -607,6 +878,7 @@ describe("background run deadline", () => {
 				code: "server_error",
 				message: "The background response did not finish in time.",
 			},
+			usage: CANCELLED_USAGE,
 		});
 	});
 
@@ -641,11 +913,12 @@ describe("graceful shutdown", () => {
 		expect(await waitForBackgroundRuns(0)).toBe(0);
 
 		// The chat call ran once and answered as cancelled, which the chat
-		// handler logs and bills; the response says it was interrupted.
+		// handler logs and bills; the response says it was interrupted and
+		// reports what was billed.
 		expect(state.forward).toHaveBeenCalledOnce();
 		expect((await call(`/${queued.id}`)).body).toMatchObject({
 			status: "failed",
-			usage: null,
+			usage: CANCELLED_USAGE,
 			error: {
 				code: "server_error",
 				message: expect.stringContaining("interrupted"),
@@ -802,7 +1075,10 @@ describe("background run outcome claims", () => {
 		expect(await waitForPendingWork(5_000)).toBe(0);
 
 		expect(state.forward).not.toHaveBeenCalled();
-		expect((await call(`/${queued.id}`)).body.status).toBe("cancelled");
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "cancelled",
+			usage: ZERO_USAGE,
+		});
 	});
 
 	it("keeps its outcome claim when the reply to it was lost", async () => {
