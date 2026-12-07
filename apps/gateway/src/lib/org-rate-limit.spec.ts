@@ -155,6 +155,25 @@ describe("resolvePathRateLimit", () => {
 		expect(INFLIGHT_LIMITED_KEYS.has("conversations")).toBe(false);
 	});
 
+	it("counts only creating or compacting a response as Responses inference", () => {
+		expect(resolvePathRateLimit("/v1/responses", "POST")?.key).toBe(
+			"responses",
+		);
+		expect(resolvePathRateLimit("/v1/responses/compact", "POST")?.key).toBe(
+			"responses",
+		);
+		for (const [path, method] of [
+			["/v1/responses/resp_1", "GET"],
+			["/v1/responses/resp_1/input_items", "GET"],
+			["/v1/responses/resp_1/cancel", "POST"],
+			["/v1/responses/resp_1", "DELETE"],
+		]) {
+			expect(resolvePathRateLimit(path, method)?.key).toBe("responses_stored");
+		}
+		expect(INFLIGHT_LIMITED_KEYS.has("responses")).toBe(true);
+		expect(INFLIGHT_LIMITED_KEYS.has("responses_stored")).toBe(false);
+	});
+
 	it("returns null for non-rate-limited paths", () => {
 		expect(resolvePathRateLimit("/")).toBeNull();
 		expect(resolvePathRateLimit("/metrics")).toBeNull();

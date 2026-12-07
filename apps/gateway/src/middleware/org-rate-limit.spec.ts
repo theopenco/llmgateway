@@ -22,7 +22,7 @@ vi.mock("@/lib/org-rate-limit.js", () => ({
 	checkOrgRateLimit: vi.fn(),
 	acquireOrgInflightSlot: vi.fn(),
 	getOrgInflightLimit: vi.fn(),
-	INFLIGHT_LIMITED_KEYS: new Set(["chat_completions"]),
+	INFLIGHT_LIMITED_KEYS: new Set(["chat_completions", "responses"]),
 }));
 
 const { orgRateLimitMiddleware } = await import("./org-rate-limit.js");
@@ -368,6 +368,49 @@ describe("orgRateLimitMiddleware", () => {
 
 		expect(lib.acquireOrgInflightSlot).not.toHaveBeenCalled();
 		expect(next).toHaveBeenCalledOnce();
+	});
+
+	it("lets an org at its concurrency limit read and cancel stored responses", async () => {
+		const shared = await vi.importActual<{
+			resolvePathRateLimit: typeof lib.resolvePathRateLimit;
+		}>("@llmgateway/shared");
+		vi.mocked(lib.resolvePathRateLimit).mockImplementation(
+			shared.resolvePathRateLimit,
+		);
+		vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+		vi.mocked(lib.acquireOrgInflightSlot).mockResolvedValue({
+			allowed: false,
+			limit: 500,
+		});
+
+		for (const [path, method] of [
+			["/v1/responses/resp_1/cancel", "POST"],
+			["/v1/responses/resp_1", "GET"],
+			["/v1/responses/resp_1/input_items", "GET"],
+		]) {
+			const next = vi.fn(async () => undefined) as unknown as Next;
+			await orgRateLimitMiddleware(makeContext(path, {}, method), next);
+			expect(next).toHaveBeenCalledOnce();
+		}
+		expect(lib.acquireOrgInflightSlot).not.toHaveBeenCalled();
+		// Their requests count in their own bucket, not the inference one.
+		expect(
+			vi
+				.mocked(lib.checkOrgRateLimit)
+				.mock.calls.map(([, config]) => config.key),
+		).toEqual(["responses_stored", "responses_stored", "responses_stored"]);
+
+		// Creating a response is still held to the limit.
+		const c = makeContext("/v1/responses");
+		const next = vi.fn(async () => undefined) as unknown as Next;
+		await orgRateLimitMiddleware(c, next);
+		expect(next).not.toHaveBeenCalled();
+		expect(lib.acquireOrgInflightSlot).toHaveBeenCalledOnce();
+		expect(c.json).toHaveBeenCalledWith(
+			expect.anything(),
+			429,
+			expect.anything(),
+		);
 	});
 
 	it("skips the concurrency check for non-POST requests on inference prefixes", async () => {

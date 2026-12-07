@@ -67,6 +67,7 @@ import {
 	stripEncryptedReasoningContent,
 	type ResponsesApiOutput,
 	type ResponsesApiResponse,
+	type ResponsesApiUsage,
 } from "./tools/convert-chat-to-responses.js";
 import { convertResponsesInputToMessages } from "./tools/convert-responses-to-chat.js";
 import {
@@ -1499,6 +1500,11 @@ function callerMetadata(metadata: unknown): Record<string, unknown> {
 	);
 }
 
+// How long a cancel waits for the cancelled run's billed usage, and how often
+// it looks.
+const CANCEL_USAGE_WAIT_MS = 10_000;
+const CANCEL_USAGE_POLL_MS = 200;
+
 /**
  * The response object for a stored response, as GET and cancel return it.
  */
@@ -1516,7 +1522,9 @@ function storedResponseBody(
 	const status = stored.status;
 	const storedUsage = stored.usage as Record<string, unknown> | undefined;
 
-	// A background response that never ran to completion has no usage.
+	// A background response reports usage once it is terminal: what its chat
+	// call was billed (zero when it never started), with the cost and its
+	// breakdown. Usage that is not known yet, or a pending response's, is null.
 	const usage: ResponsesApiResponse["usage"] =
 		storedUsage === undefined && !isFinished(status)
 			? null
@@ -1534,6 +1542,13 @@ function storedResponseBody(
 							((storedUsage?.output_tokens_details as Record<string, unknown>)
 								?.reasoning_tokens as number) ?? 0,
 					},
+					...(typeof storedUsage?.cost === "number" && {
+						cost: storedUsage.cost,
+					}),
+					...(storedUsage?.cost_details !== undefined && {
+						cost_details:
+							storedUsage.cost_details as ResponsesApiUsage["cost_details"],
+					}),
 				};
 
 	if (stored.response) {
@@ -1634,7 +1649,34 @@ responses.post("/:response_id/cancel", async (c) => {
 
 	if (stored.status === "queued" || stored.status === "in_progress") {
 		await cancelBackgroundResponse(responseId, auth.projectId);
-		stored = (await getStoredResponse(responseId, auth.projectId)) ?? stored;
+		// When the cancel loses the claim, the run has just finished and is
+		// still writing its outcome, so this read can say in_progress. That is
+		// accurate: the cancel did not take, and the next read returns the
+		// finished response.
+		const reread = await getStoredResponse(responseId, auth.projectId);
+		// Deleted in the meantime.
+		if (!reread) {
+			return responseNotFound(c, responseId);
+		}
+		stored = reread;
+		// A cancel aborts a running chat call, which the chat handler still logs
+		// and bills; its run records that usage once the call settles (a run on
+		// another instance notices the cancel within its poll interval). Wait
+		// for it so the reply carries it; past the wait it reads as null
+		// (unknown) and a later GET returns it.
+		const deadline = Date.now() + CANCEL_USAGE_WAIT_MS;
+		while (
+			stored.status === "cancelled" &&
+			stored.usage === undefined &&
+			Date.now() < deadline
+		) {
+			await new Promise((resolve) => setTimeout(resolve, CANCEL_USAGE_POLL_MS));
+			const latest = await getStoredResponse(responseId, auth.projectId);
+			if (!latest) {
+				return responseNotFound(c, responseId);
+			}
+			stored = latest;
+		}
 	}
 
 	return c.json(storedResponseBody(c, stored));
@@ -1693,7 +1735,11 @@ responses.delete("/:response_id", async (c) => {
 	}
 
 	const responseId = c.req.param("response_id");
-	if (!(await deleteStoredResponse(responseId, auth.projectId))) {
+	if (
+		!(await deleteStoredResponse(responseId, auth.projectId, {
+			cancelBackground: cancelBackgroundResponse,
+		}))
+	) {
 		return responseNotFound(c, responseId);
 	}
 
