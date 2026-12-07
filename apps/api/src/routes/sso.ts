@@ -540,8 +540,10 @@ sso.openapi(register, async (c) => {
 
 	// Members SCIM provisioned before this connection existed were created
 	// unverified; verify the ones on its domains so their first SAML login can
-	// link.
-	await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
+	// link. On the hosted service this waits for DNS proof (verify-domain).
+	if (provider.domainVerified) {
+		await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
+	}
 
 	// Seed a reasonable default per-developer API key cap for the org. Only set
 	// it when the org hasn't already configured its own default developer budget,
@@ -795,7 +797,9 @@ sso.openapi(updateProvider, async (c) => {
 		});
 	}
 
-	if (normalizedDomain !== undefined) {
+	// `domain` only holds proven domains while the connection is verified;
+	// pending ones are covered once verify-domain completes.
+	if (normalizedDomain !== undefined && provider.domainVerified) {
 		await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
 	}
 
@@ -939,6 +943,8 @@ sso.openapi(verifyDomain, async (c) => {
 				"The SSO connection changed while its domains were being verified. Reload and try again.",
 		});
 	}
+
+	await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
 
 	await logAuditEvent({
 		organizationId,
