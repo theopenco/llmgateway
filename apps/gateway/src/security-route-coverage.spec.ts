@@ -66,7 +66,22 @@ const storedResponseRoutes = [
 	"DELETE /v1/responses/:response_id",
 	"POST /v1/responses/:response_id/cancel",
 ];
-const keyScopedRoutes = [...batchRoutes, ...storedResponseRoutes];
+// Conversations: stored Responses state with the same boundary.
+const conversationRoutes = [
+	"POST /v1/conversations",
+	"GET /v1/conversations/:conversation_id",
+	"POST /v1/conversations/:conversation_id",
+	"DELETE /v1/conversations/:conversation_id",
+	"GET /v1/conversations/:conversation_id/items",
+	"POST /v1/conversations/:conversation_id/items",
+	"GET /v1/conversations/:conversation_id/items/:item_id",
+	"DELETE /v1/conversations/:conversation_id/items/:item_id",
+];
+const keyScopedRoutes = [
+	...batchRoutes,
+	...storedResponseRoutes,
+	...conversationRoutes,
+];
 const headers = {
 	Authorization: "Bearer security-coverage-token",
 	"X-Forwarded-For": "198.51.100.10",
@@ -106,7 +121,7 @@ describe("complete gateway route inventory", () => {
 			"ALL /mcp",
 		].sort();
 		expect(actual).toEqual(classified);
-		expect(actual).toHaveLength(64);
+		expect(actual).toHaveLength(72);
 	});
 
 	test("tracks the separate realtime upgrade and internal-only metrics router", () => {
@@ -278,8 +293,20 @@ describe("all inference path security boundaries", () => {
 		const path = template
 			.replace(":file_id", "file-missing")
 			.replace(":batch_id", "batch_missing")
-			.replace(":response_id", "resp_missing");
+			.replace(":response_id", "resp_missing")
+			.replace(":conversation_id", "conv_missing")
+			.replace(":item_id", "msg_missing");
 		const auth = authenticated ? headers : {};
+		if (method === "POST" && template.startsWith("/v1/conversations")) {
+			return app.request(path, {
+				method,
+				headers: { ...auth, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					metadata: {},
+					items: [{ role: "user", content: "Security fixture" }],
+				}),
+			});
+		}
 		if (route === "POST /v1/files") {
 			const form = new FormData();
 			form.append("purpose", "batch");
@@ -308,6 +335,25 @@ describe("all inference path security boundaries", () => {
 			expect(upstreamCalls).toBe(0);
 		},
 	);
+
+	test("POST /v1/conversations accepts a body-less create for the key's project", async () => {
+		const created = await app.request("/v1/conversations", {
+			method: "POST",
+			headers,
+		});
+		const body = (await created.json()) as { id: string };
+		expect(created.status, JSON.stringify(body)).toBe(200);
+		const read = await app.request(`/v1/conversations/${body.id}`, {
+			headers,
+		});
+		expect(read.status).toBe(200);
+		const deleted = await app.request(`/v1/conversations/${body.id}`, {
+			method: "DELETE",
+			headers,
+		});
+		expect(deleted.status).toBe(200);
+		expect(upstreamCalls).toBe(0);
+	});
 
 	describe.each(["key", "member", "team"] as const)(
 		"%s trusted-IP boundary for batch and stored-response management",

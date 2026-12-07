@@ -114,6 +114,35 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 </Callout>
 
 <Callout type="info">
+	Conversations (OpenAI's Conversations API under `/v1/conversations`) are
+	kept like stored responses: in the same storage, for 30 days after their
+	last use, regardless of your organization's data retention policy, and not
+	billed. You can create, retrieve, update the metadata of, and delete a
+	conversation, and list (`after`, `limit`, `order`, `include`), add, retrieve
+	and delete its items. Pass `conversation` (an id or `{ "id": ... }`) to `POST
+	/v1/responses` to prepend the conversation's items to the input; once the
+	response completes, streamed, non-streamed or in the background, its input
+	and output items are appended, before the response reports itself
+	completed. `conversation` cannot be combined with `previous_response_id`
+	and needs `store` to be true, so it is rejected while zero data retention is
+	active. Adding items, or starting a response in a conversation, returns
+	`400` when the conversation would then hold more than 1,000 items. A
+	response's room (its input items and one output item) is reserved when it
+	starts. The gateway releases it when the response fails or is cancelled,
+	and the response's items use it when they are appended; a reservation that
+	is neither released nor used lapses after the gateway timeout plus five
+	minutes. A completed or
+	incomplete response whose room is still held is appended even when its
+	output takes the conversation past 1,000 items. Conversations belong to the
+	API
+	key's project, need a regular API key, and follow its IP rules. Items keep
+	their ids in each conversation or response, but an item one client sends
+	never replaces another's with the same id, and `item_reference` only
+	resolves items the gateway generated (a response's output). The responses
+	conversations feed are billed as usual.
+</Callout>
+
+<Callout type="info">
 	[Batch API](/features/batch) input, output, and error files are kept for 30
 	days, or until you delete them, regardless of your organization's data
 	retention policy, and are not billed as data storage. The requests a batch

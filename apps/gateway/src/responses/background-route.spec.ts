@@ -28,6 +28,8 @@ const state = vi.hoisted(() => ({
 	zdr: false,
 	logRows: [] as unknown[],
 	logQueries: 0,
+	// When set, a log-table query waits for it before returning its rows.
+	logGate: null as Promise<void> | null,
 }));
 
 vi.mock("@/lib/gateway-read-access.js", () => ({
@@ -79,6 +81,7 @@ vi.mock("@llmgateway/db", async (importOriginal) => {
 					where: () => ({
 						limit: async () => {
 							state.logQueries++;
+							await state.logGate;
 							return state.logRows;
 						},
 					}),
@@ -320,6 +323,7 @@ beforeEach(() => {
 	state.zdr = false;
 	state.logRows = [];
 	state.logQueries = 0;
+	state.logGate = null;
 });
 
 afterEach(async () => {
@@ -858,6 +862,11 @@ describe("stale background responses", () => {
 			String(Date.now() - 200_000),
 		);
 		state.logRows = [cancelledLogRow("resp_dead")];
+		// Hold the log query open, so a read that waited on it would hang.
+		let releaseLog!: () => void;
+		state.logGate = new Promise((resolve) => {
+			releaseLog = resolve;
+		});
 
 		// A read never waits on the log table: it reports the usage as unknown
 		// and recovers it in the background.
@@ -865,6 +874,8 @@ describe("stale background responses", () => {
 			status: "failed",
 			usage: null,
 		});
+		await vi.waitFor(() => expect(state.logQueries).toBe(1));
+		releaseLog();
 		expect(await waitForPendingWork(5_000)).toBe(0);
 		expect((await call("/resp_dead")).body).toMatchObject({
 			status: "failed",

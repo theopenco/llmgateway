@@ -100,9 +100,27 @@ spec:
       background responses still running are interrupted) plus 120s for the
       billing and logging tail. Realtime sessions are the long pole when
       enabled (they drain for up to maxSessionSeconds plus a minute), so the
-      default scales with them rather than silently truncating calls.
+      default scales with them rather than silently truncating calls. An
+      extraEnv SHUTDOWN_GRACE_PERIOD_MS overrides the ConfigMap's for the
+      process, so it sets the drain here too; one read from a reference or a
+      $(VAR) expansion cannot be evaluated, so it needs an explicit
+      terminationGracePeriodSeconds. Like the process (`Number(value) ||
+      480000`), a zero or non-numeric drain means the 480000 default.
       */}}
-      {{- $httpDrain := add (div (int ((.Values.gateway.config | default dict).shutdownGracePeriodMs | default 480000)) 1000) 120 }}
+      {{- $shutdownGracePeriodMs := int ((.Values.gateway.config | default dict).shutdownGracePeriodMs | default 480000) }}
+      {{- range .Values.gateway.extraEnv }}
+      {{- if eq .name "SHUTDOWN_GRACE_PERIOD_MS" }}
+      {{- if and (hasKey . "value") (not (contains "$(" (toString .value))) }}
+      {{- $shutdownGracePeriodMs = int .value }}
+      {{- else if not $.Values.gateway.terminationGracePeriodSeconds }}
+      {{- fail "gateway.extraEnv sets SHUTDOWN_GRACE_PERIOD_MS from a reference or $(VAR) expansion: set gateway.terminationGracePeriodSeconds to cover it" }}
+      {{- end }}
+      {{- end }}
+      {{- end }}
+      {{- if le $shutdownGracePeriodMs 0 }}
+      {{- $shutdownGracePeriodMs = 480000 }}
+      {{- end }}
+      {{- $httpDrain := add (div $shutdownGracePeriodMs 1000) 120 }}
       {{- $realtimeDrain := ternary (add (int (.Values.realtime.config.maxSessionSeconds | default 3600)) 120) 0 .Values.realtime.enabled }}
       terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default (max $httpDrain $realtimeDrain) }}
       {{- with .Values.gateway.nodeSelector }}

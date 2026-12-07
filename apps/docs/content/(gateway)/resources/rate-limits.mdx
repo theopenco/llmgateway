@@ -24,6 +24,7 @@ The default limits (requests per minute, per organization) are:
 | Messages (Anthropic)                                 | `/v1/messages`             | 600            |
 | Responses (create, compact)                          | `POST /v1/responses`       | 600            |
 | Stored responses (read, input items, delete, cancel) | `/v1/responses/{id}`       | 1200           |
+| Conversations                                        | `/v1/conversations`        | 600            |
 | Embeddings                                           | `/v1/embeddings`           | 1200           |
 | Moderations                                          | `/v1/moderations`          | 1200           |
 | Rerank                                               | `/v1/rerank`               | 1200           |
@@ -101,6 +102,7 @@ Dev plans cover text inference only: **chat completions (including the AI SDK pr
 | Messages (Anthropic) | 120            | 60              |
 | Responses            | 120            | 60              |
 | Stored responses     | 120            | 120             |
+| Conversations        | 120            | 60              |
 | Models               | 120            | 120             |
 | Moderations          | 120            | 120             |
 | Embeddings           | —              | 120             |

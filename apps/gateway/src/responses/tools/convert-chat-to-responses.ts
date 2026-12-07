@@ -135,6 +135,7 @@ export interface ResponsesApiResponse {
 	incomplete_details: { reason: string } | null;
 	model: string;
 	previous_response_id: string | null;
+	conversation?: { id: string };
 	instructions: string | null;
 	output: ResponsesApiOutput[];
 	error: { code: string; message: string } | null;
@@ -171,6 +172,7 @@ export interface ResponsesApiResponse {
  */
 export interface ResponsesEchoRequest {
 	previous_response_id?: string;
+	conversation?: { id: string };
 	instructions?: string;
 	tools?: unknown[];
 	tool_choice?: unknown;
@@ -608,6 +610,9 @@ export function convertChatResponseToResponses(
 				: null,
 		model: chatResponse.model ?? requestedModel,
 		previous_response_id: request?.previous_response_id ?? null,
+		...(request?.conversation && {
+			conversation: { id: request.conversation.id },
+		}),
 		instructions: request?.instructions ?? null,
 		output,
 		error: null,

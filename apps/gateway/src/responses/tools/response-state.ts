@@ -112,6 +112,10 @@ interface StoredResponseRecord {
 	created_at?: number;
 	inputRefs: string[];
 	outputRefs: string[];
+	// 2 when the refs map to keys through `itemStorageKey`; records stored
+	// before the generated-item split have none, and every ref of theirs is
+	// a key under `item:` (see `legacyItemStorageKey`).
+	refVersion?: 2;
 	response?: Record<string, unknown>;
 	// Tool lists repeat on every turn of a conversation, so they are stored
 	// once per distinct list, like items.
@@ -128,7 +132,24 @@ interface DeletedResponseRecord {
 // keep this state out of blanket Redis resets (see clearCache in test-utils).
 export const RESPONSES_STORAGE_KEY_PREFIX = "responses:";
 
-function itemStorageKey(projectId: string, itemRef: string): string {
+// Refs of generated items start with this (see `generatedItemRef`).
+const GENERATED_ITEM_REF_PREFIX = "gen:";
+
+/**
+ * The key of an item, from its ref in a current record or conversation.
+ * Generated items get their own key namespace, which no caller-written key
+ * can name: records stored before the split keyed caller items by any id the
+ * caller chose (`gen:` ones included) under `item:`.
+ */
+export function itemStorageKey(projectId: string, itemRef: string): string {
+	if (itemRef.startsWith(GENERATED_ITEM_REF_PREFIX)) {
+		return `${RESPONSES_STORAGE_KEY_PREFIX}gen-item:${projectId}:${itemRef.slice(GENERATED_ITEM_REF_PREFIX.length)}`;
+	}
+	return legacyItemStorageKey(projectId, itemRef);
+}
+
+/** The key of an item, from its ref in a record stored before the split. */
+function legacyItemStorageKey(projectId: string, itemRef: string): string {
 	return `${RESPONSES_STORAGE_KEY_PREFIX}item:${projectId}:${itemRef}`;
 }
 
@@ -468,13 +489,8 @@ function contentHash(value: string): string {
 	return crypto.createHash("sha256").update(value).digest("hex").slice(0, 32);
 }
 
-/**
- * Ref an item by its own id when it has one (gateway-emitted output items and
- * client items with ids), otherwise by a content hash so identical id-less
- * items resent across turns dedup to the same key. item_reference pointers are
- * never keyed by id — that would overwrite the concrete item they point at.
- */
-function itemRefFor(item: unknown): string {
+/** An item's own id, unless it has none or is an item_reference pointer. */
+export function ownItemId(item: unknown): string | null {
 	if (item && typeof item === "object") {
 		const id = (item as { id?: unknown }).id;
 		const type = (item as { type?: unknown }).type;
@@ -482,22 +498,122 @@ function itemRefFor(item: unknown): string {
 			return id;
 		}
 	}
-	return `h_${contentHash(JSON.stringify(item))}`;
+	return null;
+}
+
+/**
+ * The id an item is listed under: its own id, else its storage ref (a content
+ * hash for an id-less item).
+ */
+export function publicItemId(item: unknown, ref: string): string {
+	return ownItemId(item) ?? ref;
+}
+
+/**
+ * The storage ref of an item whose content the caller supplied: a hash of its
+ * content, never its id. The item store is shared by every client of a
+ * project, so an id would let one client overwrite (or read back as its own)
+ * another's item by reusing its id; content-addressed entries can only ever
+ * hold their own content, and identical items resent across turns dedup.
+ */
+function contentItemRef(itemJson: string): string {
+	return `h_${contentHash(itemJson)}`;
+}
+
+/**
+ * The storage ref of an item the gateway generated (a response's output
+ * item), keyed by its id so `item_reference` can resolve it. Its key is in its
+ * own namespace (see `itemStorageKey`): caller-supplied content is never
+ * written under it, not even by a record stored before the split.
+ *
+ * Responses stored before this split ref their items by their own ids (caller
+ * input items included). Those records keep reading through their stored
+ * refs, but `item_reference` no longer resolves those keys, since they may
+ * hold caller-written content.
+ */
+function generatedItemRef(id: string): string {
+	return `${GENERATED_ITEM_REF_PREFIX}${id}`;
+}
+
+/** An item to store, and whether the gateway generated it. */
+export interface ItemToStore {
+	item: unknown;
+	generated: boolean;
+}
+
+/**
+ * Store items and return their refs, in order. Generated items with an id are
+ * stored under their id unless that key already holds something else (then,
+ * like caller items, under a content hash); an existing entry is never
+ * overwritten. Throws when the storage fails.
+ */
+export async function storeItems(
+	projectId: string,
+	items: ItemToStore[],
+	extraEntries: { key: string; value: string }[] = [],
+): Promise<string[]> {
+	const storage = getResponsesStorage();
+	const json = items.map(({ item }) => JSON.stringify(item));
+	const refs: (string | null)[] = items.map(({ item, generated }) => {
+		const id = generated ? ownItemId(item) : null;
+		return id === null ? null : generatedItemRef(id);
+	});
+
+	const generatedIndexes = refs.flatMap((ref, index) =>
+		ref === null ? [] : [index],
+	);
+	const claimed = await storage.setManyUnlessDifferent(
+		generatedIndexes.map((index) => ({
+			key: itemStorageKey(projectId, refs[index]!),
+			value: json[index]!,
+		})),
+		RESPONSES_TTL_SECONDS,
+	);
+	generatedIndexes.forEach((index, i) => {
+		if (!claimed[i]) {
+			logger.warn("Generated item id already holds another item", {
+				projectId,
+				ref: refs[index],
+			});
+			refs[index] = null;
+		}
+	});
+
+	const contentEntries = new Map<string, string>();
+	for (const { key, value } of extraEntries) {
+		contentEntries.set(key, value);
+	}
+	const resolved = refs.map((ref, index) => {
+		if (ref !== null) {
+			return ref;
+		}
+		const contentRef = contentItemRef(json[index]!);
+		contentEntries.set(itemStorageKey(projectId, contentRef), json[index]!);
+		return contentRef;
+	});
+	await storage.setMany(
+		[...contentEntries].map(([key, value]) => ({ key, value })),
+		RESPONSES_TTL_SECONDS,
+	);
+	return resolved;
 }
 
 /**
  * Resolve an `item_reference` id to the concrete stored item it points at.
- * Tries the item store first, then falls back to a project-scoped lookup over
- * legacy responses stored in log.responsesApiData. Returns null when the item
- * cannot be found.
+ * Only items the gateway generated resolve: from the item store, then (unless
+ * `legacyFallback` is false) from the output of legacy responses stored in
+ * log.responsesApiData (scoped to the project). Caller-supplied items never
+ * do, so a client cannot plant content under an id another client
+ * references. Returns null when the item cannot be found.
  */
 export async function resolveStoredItem(
 	itemId: string,
 	projectId: string,
+	options: { legacyFallback?: boolean } = {},
 ): Promise<Record<string, unknown> | null> {
 	try {
 		const stored = await getResponsesStorage().get(
-			itemStorageKey(projectId, itemId),
+			itemStorageKey(projectId, generatedItemRef(itemId)),
 		);
 		if (stored) {
 			return JSON.parse(stored) as Record<string, unknown>;
@@ -509,14 +625,19 @@ export async function resolveStoredItem(
 		});
 	}
 
-	// Fallback: scan recently stored legacy responses for an output/input item
-	// with this id. Bounded by project and the retention window to keep the
-	// un-indexed JSONB containment query cheap. Cached with swrWrap + cdb.
+	if (options.legacyFallback === false) {
+		return null;
+	}
+
+	// Fallback: scan recently stored legacy responses for an output item with
+	// this id (their input items are caller content). Bounded by project and
+	// the retention window to keep the un-indexed JSONB containment query
+	// cheap. Cached with swrWrap + cdb.
 	try {
 		const cutoff = legacyFallbackCutoff();
-		const match = sql`(${log.responsesApiData} -> 'output' @> ${JSON.stringify([{ id: itemId }])}::jsonb OR ${log.responsesApiData} -> 'input' @> ${JSON.stringify([{ id: itemId }])}::jsonb)`;
+		const match = sql`${log.responsesApiData} -> 'output' @> ${JSON.stringify([{ id: itemId }])}::jsonb`;
 		const rows = await swrWrap(
-			`respItem:${projectId}:${itemId}`,
+			`respOutputItem:${projectId}:${itemId}`,
 			[getTableName(log)],
 			async () =>
 				await cdb
@@ -532,18 +653,18 @@ export async function resolveStoredItem(
 					.orderBy(desc(log.createdAt))
 					.limit(1)
 					.$withCache({
-						tag: `resp-item:${projectId}:${itemId}`,
+						tag: `resp-output-item:${projectId}:${itemId}`,
 						autoInvalidate: false,
 						config: { ex: LEGACY_FALLBACK_TTL_SECONDS },
 					}),
 		);
 
 		const data = rows[0]?.responsesApiData as
-			{ input?: unknown[]; output?: unknown[] } | undefined;
+			{ output?: unknown[] } | undefined;
 		if (!data) {
 			return null;
 		}
-		const found = [...(data.output ?? []), ...(data.input ?? [])].find(
+		const found = (data.output ?? []).find(
 			(it) =>
 				it &&
 				typeof it === "object" &&
@@ -561,10 +682,13 @@ export async function resolveStoredItem(
  * Replace any `item_reference` input items with the concrete stored items they
  * point at. Unresolvable references are dropped (with a warning) rather than
  * failing the whole request. Non-reference items pass through unchanged.
+ * `legacyFallback: false` resolves from the item store only, never reading
+ * the log table (see `resolveStoredItem`).
  */
 export async function resolveItemReferences(
 	inputItems: unknown[],
 	projectId: string,
+	options: { legacyFallback?: boolean } = {},
 ): Promise<unknown[]> {
 	const hasReference = inputItems.some(
 		(it) =>
@@ -590,7 +714,7 @@ export async function resolveItemReferences(
 		if (typeof id !== "string") {
 			continue;
 		}
-		const found = await resolveStoredItem(id, projectId);
+		const found = await resolveStoredItem(id, projectId, options);
 		if (found) {
 			resolved.push(found);
 		} else {
@@ -605,21 +729,21 @@ export async function resolveItemReferences(
  * via GET /v1/responses/:id. Items are written before the record so a readable
  * record always has its items, and re-writing shared items on chained turns
  * refreshes their TTL alongside the new record.
+ *
+ * Input items are caller content and are stored by content hash. Output
+ * items are stored as generated (by id, see `storeItems`) unless
+ * `isGeneratedOutput` says the caller supplied them.
  */
 export async function storeResponse(
 	responseId: string,
 	data: StoredResponseData,
 	projectId: string,
+	options: { isGeneratedOutput?: (item: unknown) => boolean } = {},
 ): Promise<boolean> {
-	const entriesByKey = new Map<string, string>();
-	const refsFor = (items: unknown[]) =>
-		items.map((item) => {
-			const ref = itemRefFor(item);
-			entriesByKey.set(itemStorageKey(projectId, ref), JSON.stringify(item));
-			return ref;
-		});
-	const inputRefs = refsFor(data.input ?? []);
-	const outputRefs = refsFor(data.output ?? []);
+	const isGeneratedOutput = options.isGeneratedOutput ?? (() => true);
+	const input = data.input ?? [];
+	const output = data.output ?? [];
+	const extraEntries: { key: string; value: string }[] = [];
 
 	let response: Record<string, unknown> | undefined;
 	let toolsRef: string | undefined;
@@ -636,31 +760,38 @@ export async function storeResponse(
 		if (Array.isArray(tools) && tools.length > 0) {
 			const toolsJson = JSON.stringify(tools);
 			toolsRef = contentHash(toolsJson);
-			entriesByKey.set(toolsStorageKey(projectId, toolsRef), toolsJson);
+			extraEntries.push({
+				key: toolsStorageKey(projectId, toolsRef),
+				value: toolsJson,
+			});
 		}
 	}
 
-	const record: StoredResponseRecord = {
-		model: data.model,
-		instructions: data.instructions,
-		status: data.status,
-		...(data.error && { error: data.error }),
-		incomplete_details: data.incomplete_details ?? null,
-		reasoning: data.reasoning ?? null,
-		usage: data.usage,
-		created_at: data.created_at,
-		inputRefs,
-		outputRefs,
-		response,
-		toolsRef,
-	};
-
 	try {
-		const storage = getResponsesStorage();
-		await storage.setMany(
-			[...entriesByKey].map(([key, value]) => ({ key, value })),
-			RESPONSES_TTL_SECONDS,
+		const refs = await storeItems(
+			projectId,
+			[
+				...input.map((item) => ({ item, generated: false })),
+				...output.map((item) => ({ item, generated: isGeneratedOutput(item) })),
+			],
+			extraEntries,
 		);
+		const record: StoredResponseRecord = {
+			model: data.model,
+			instructions: data.instructions,
+			status: data.status,
+			...(data.error && { error: data.error }),
+			incomplete_details: data.incomplete_details ?? null,
+			reasoning: data.reasoning ?? null,
+			usage: data.usage,
+			created_at: data.created_at,
+			inputRefs: refs.slice(0, input.length),
+			outputRefs: refs.slice(input.length),
+			refVersion: 2,
+			response,
+			toolsRef,
+		};
+		const storage = getResponsesStorage();
 		await storage.set(
 			responseStorageKey(projectId, responseId),
 			JSON.stringify(record),
@@ -693,7 +824,9 @@ export async function getStoredResponse(
 			}
 			const record = parsed;
 			const refs = [...new Set([...record.inputRefs, ...record.outputRefs])];
-			const keys = refs.map((ref) => itemStorageKey(projectId, ref));
+			const keyFor =
+				record.refVersion === 2 ? itemStorageKey : legacyItemStorageKey;
+			const keys = refs.map((ref) => keyFor(projectId, ref));
 			if (record.toolsRef) {
 				keys.push(toolsStorageKey(projectId, record.toolsRef));
 			}
@@ -757,7 +890,8 @@ export async function getStoredResponse(
 				}
 			}
 
-			const inputItemIds = resolveRefs(record.inputRefs);
+			const inputRefs = resolveRefs(record.inputRefs);
+			const input = inputRefs.map((ref) => itemsByRef.get(ref));
 			let response = record.response;
 			if (response) {
 				const toolsJson = record.toolsRef ? values[refs.length] : null;
@@ -770,7 +904,7 @@ export async function getStoredResponse(
 
 			return {
 				id: responseId,
-				input: inputItemIds.map((ref) => itemsByRef.get(ref)),
+				input,
 				output: resolveRefs(record.outputRefs).map((ref) =>
 					itemsByRef.get(ref),
 				),
@@ -783,7 +917,9 @@ export async function getStoredResponse(
 				usage,
 				created_at: record.created_at,
 				response,
-				inputItemIds,
+				inputItemIds: input.map((item, index) =>
+					publicItemId(item, inputRefs[index]!),
+				),
 			};
 		}
 	} catch (error) {
@@ -853,7 +989,9 @@ export async function getStoredResponse(
 			reasoning: data.reasoning ?? null,
 			usage: data.usage,
 			created_at: data.created_at,
-			inputItemIds: data.input.map(itemRefFor),
+			inputItemIds: data.input.map((item) =>
+				publicItemId(item, contentItemRef(JSON.stringify(item))),
+			),
 		};
 	} catch {
 		return null;

@@ -145,6 +145,16 @@ describe("resolvePathRateLimit", () => {
 		expect(INFLIGHT_LIMITED_KEYS.has("batches")).toBe(false);
 	});
 
+	it("gives the Conversations API its own bucket outside in-flight limits", () => {
+		expect(resolvePathRateLimit("/v1/conversations", "POST")?.key).toBe(
+			"conversations",
+		);
+		expect(
+			resolvePathRateLimit("/v1/conversations/conv_1/items/msg_1", "GET")?.key,
+		).toBe("conversations");
+		expect(INFLIGHT_LIMITED_KEYS.has("conversations")).toBe(false);
+	});
+
 	it("counts only creating or compacting a response as Responses inference", () => {
 		expect(resolvePathRateLimit("/v1/responses", "POST")?.key).toBe(
 			"responses",

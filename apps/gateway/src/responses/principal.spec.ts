@@ -487,7 +487,19 @@ describe("Responses principals", () => {
 						]),
 					}),
 					"project",
+					expect.any(Object),
 				);
+				// Only the compaction item is the gateway's; the echoed user
+				// message is the caller's own and is not stored by its id.
+				const { isGeneratedOutput } = state.store.mock.calls[0]![3] as {
+					isGeneratedOutput: (item: unknown) => boolean;
+				};
+				expect(isGeneratedOutput({ type: "compaction", id: "cmp_1" })).toBe(
+					true,
+				);
+				expect(
+					isGeneratedOutput({ type: "message", id: "msg_1", role: "user" }),
+				).toBe(false);
 			}
 		},
 	);

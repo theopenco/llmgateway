@@ -47,10 +47,22 @@ import {
 	startBackgroundResponse,
 } from "./background.js";
 import {
+	includesEncryptedReasoning,
+	pageItems,
+	toListItem,
+} from "./item-list.js";
+import {
 	compactRequestSchema,
 	formatValidationError,
 	responsesRequestSchema,
 } from "./schemas.js";
+import {
+	appendConversationItems,
+	CONVERSATION_MAX_ITEMS,
+	getConversationItems,
+	releaseConversationTurn,
+	reserveConversationTurn,
+} from "./tools/conversation-state.js";
 import { convertChatResponseToCompaction } from "./tools/convert-chat-to-compaction.js";
 import {
 	convertChatResponseToResponses,
@@ -71,10 +83,12 @@ import {
 	buildFinalOutputItems,
 } from "./tools/convert-streaming-to-responses.js";
 import {
+	backgroundRunTimeoutMs,
 	deleteStoredResponse,
 	storeResponse,
 	getStoredResponse,
 	resolveItemReferences,
+	type ItemToStore,
 	type StoredResponseData,
 	type StoredResponseError,
 	type StoredResponseStatus,
@@ -394,6 +408,13 @@ responses.post("/", async (c) => {
 		);
 	}
 
+	if (req.conversation && req.previous_response_id) {
+		return invalidQuery(
+			c,
+			"conversation and previous_response_id cannot be used together.",
+		);
+	}
+
 	// Authenticate and check data retention
 	const authResult = await authenticateRequest(c, true);
 	if ("error" in authResult) {
@@ -430,6 +451,16 @@ responses.post("/", async (c) => {
 			},
 			400,
 		);
+	}
+	if (req.conversation) {
+		assertResponsesHistoryAccess(authResult.apiKey);
+		if (!shouldStore) {
+			return invalidQuery(
+				c,
+				"Responses in a conversation must be stored. Set store to true.",
+			);
+		}
+		await getAuthenticatedReadAccess(c);
 	}
 	if (req.background && !shouldStore) {
 		return invalidQuery(
@@ -509,6 +540,73 @@ responses.post("/", async (c) => {
 	// in a prior response that a stateful client references instead of resending)
 	// back to their concrete stored items before conversion.
 	inputItems = await resolveItemReferences(inputItems, projectId);
+
+	// This turn's own items, appended to its conversation once it finishes;
+	// tool declarations are not conversation content.
+	const turnItems = inputItems.filter(
+		(item) =>
+			!(
+				item &&
+				typeof item === "object" &&
+				(item as { type?: unknown }).type === "additional_tools"
+			),
+	);
+	if (req.conversation) {
+		const conversationId = req.conversation.id;
+		const conversationItems = await getConversationItems(
+			projectId,
+			conversationId,
+		);
+		if (!conversationItems) {
+			return conversationNotFound(c, conversationId);
+		}
+		inputItems = [
+			...conversationItems.map((entry) => entry.item),
+			...inputItems,
+		];
+	}
+	// The room reserved for this turn in its conversation, taken right before
+	// the model call. Settling it once appends the finished turn (consuming the
+	// reservation) or releases the reservation.
+	let conversationReservation: string | undefined;
+	let conversationTurnSettled = false;
+	const settleConversationTurn = async (finishedOutput: unknown[] | null) => {
+		if (
+			!req.conversation ||
+			conversationReservation === undefined ||
+			conversationTurnSettled
+		) {
+			return;
+		}
+		conversationTurnSettled = true;
+		const conversationId = req.conversation.id;
+		if (finishedOutput === null) {
+			try {
+				await releaseConversationTurn(
+					projectId,
+					conversationId,
+					conversationReservation,
+				);
+			} catch (error) {
+				// It lapses on its own.
+				logger.warn("Failed to release a conversation turn reservation", {
+					conversationId,
+					error,
+				});
+			}
+			return;
+		}
+		await appendTurnToConversation(
+			projectId,
+			conversationId,
+			[
+				// The turn's input is caller content; its output the gateway's.
+				...turnItems.map((item) => ({ item, generated: false })),
+				...finishedOutput.map((item) => ({ item, generated: true })),
+			],
+			conversationReservation,
+		);
+	};
 
 	// Clients using the Responses tool registry (Codex 0.144+) declare their
 	// tools as an `additional_tools` input item instead of the top-level `tools`
@@ -699,6 +797,26 @@ responses.post("/", async (c) => {
 	// Make internal request to the existing chat completions endpoint
 	const internalHeaders: Record<string, string> = forwardedHeaders(c);
 
+	// Reserve the turn's room in its conversation before it is billed, so the
+	// finished turn is never refused for size: its input items and at least
+	// one output item. A turn with more output items may overshoot the cap by
+	// those; the next turn is then refused.
+	if (req.conversation) {
+		const conversationId = req.conversation.id;
+		const reserved = await reserveConversationTurn(
+			projectId,
+			conversationId,
+			turnItems.length + 1,
+			backgroundRunTimeoutMs() + CONVERSATION_RESERVATION_SLACK_MS,
+		);
+		if (reserved.result !== "reserved") {
+			return reserved.result === "missing"
+				? conversationNotFound(c, conversationId)
+				: conversationFull(c, conversationId);
+		}
+		conversationReservation = reserved.reservation;
+	}
+
 	if (req.background) {
 		const queued = createQueuedResponse(state);
 		const queuedData: StoredResponseData = {
@@ -712,6 +830,7 @@ responses.post("/", async (c) => {
 			response: queued,
 		};
 		if (!(await storeResponse(logId, queuedData, projectId))) {
+			await settleConversationTurn(null);
 			return c.json(
 				{
 					error: {
@@ -754,6 +873,9 @@ responses.post("/", async (c) => {
 				);
 				return storedResponseData(completed, inputItems, req);
 			},
+			onFinished: async (outcome) =>
+				await settleConversationTurn(outcome.output),
+			onEnd: async () => await settleConversationTurn(null),
 			failed: (error) => ({
 				...queuedData,
 				status: "failed",
@@ -768,11 +890,13 @@ responses.post("/", async (c) => {
 	// handler logs this request under the resp_ id the client sees. Response
 	// state itself is persisted to the dedicated responses storage via
 	// storeResponse(), not the log entry.
-	const response = await requestChatCompletion(
-		internalHeaders,
-		chatRequest,
-		logId,
-	);
+	let response: Response;
+	try {
+		response = await requestChatCompletion(internalHeaders, chatRequest, logId);
+	} catch (error) {
+		await settleConversationTurn(null);
+		throw error;
+	}
 
 	for (const name of PROMPT_RESPONSE_HEADERS) {
 		const value = response.headers.get(name);
@@ -782,6 +906,7 @@ responses.post("/", async (c) => {
 	}
 
 	if (!response.ok) {
+		await settleConversationTurn(null);
 		logger.warn("Responses API -> chat completions request failed", {
 			status: response.status,
 			statusText: response.statusText,
@@ -809,6 +934,7 @@ responses.post("/", async (c) => {
 	// Handle streaming response
 	if (req.stream) {
 		if (!response.body) {
+			await settleConversationTurn(null);
 			return c.json(
 				{
 					error: {
@@ -896,27 +1022,30 @@ responses.post("/", async (c) => {
 						state,
 						includeEncryptedReasoning,
 					);
-					for (const event of completionEvents) {
+					const finalEvent = completionEvents.at(-1)!;
+					for (const event of completionEvents.slice(0, -1)) {
 						await stream.writeSSE({
 							event: event.event,
 							data: event.data,
 						});
 					}
 
-					// Store for previous_response_id. Storage always keeps encrypted
-					// reasoning payloads (even when the wire response strips them) so
-					// chaining preserves reasoning like OpenAI's stored responses do.
+					// Store for previous_response_id, and append the turn to its
+					// conversation, before the final event: a client that sends its
+					// next turn as soon as it sees the response finish must find this
+					// one. Storage always keeps encrypted reasoning payloads (even when
+					// the wire response strips them) so chaining preserves reasoning
+					// like OpenAI's stored responses do.
 					if (shouldStore) {
-						const completedData = JSON.parse(
-							completionEvents[completionEvents.length - 1]!.data,
-						);
+						const completedData = JSON.parse(finalEvent.data);
 						const completedResponse = completedData.response;
+						const output = buildFinalOutputItems(state);
 						await storeResponse(
 							logId,
 							{
 								id: logId,
 								input: inputItems,
-								output: buildFinalOutputItems(state),
+								output,
 								instructions: req.instructions,
 								model: state.model,
 								status: completedResponse?.status ?? "completed",
@@ -932,7 +1061,16 @@ responses.post("/", async (c) => {
 							},
 							projectId,
 						);
+						await settleConversationTurn(
+							isFinished(completedResponse?.status ?? "completed")
+								? output
+								: null,
+						);
 					}
+					await stream.writeSSE({
+						event: finalEvent.event,
+						data: finalEvent.data,
+					});
 					return true;
 				}
 
@@ -1027,6 +1165,9 @@ responses.post("/", async (c) => {
 			} finally {
 				clearInterval(keepaliveInterval);
 				reader.releaseLock();
+				// A stream that failed or was aborted adds nothing to its
+				// conversation; a finished one was already appended.
+				await settleConversationTurn(null);
 			}
 		});
 	}
@@ -1051,6 +1192,9 @@ responses.post("/", async (c) => {
 			projectId,
 		);
 	}
+	await settleConversationTurn(
+		isFinished(responsesResponse.status) ? responsesResponse.output : null,
+	);
 
 	if (!includeEncryptedReasoning) {
 		responsesResponse.output = stripEncryptedReasoningContent(
@@ -1322,6 +1466,12 @@ responses.post("/compact", async (c) => {
 				created_at: createdAt,
 			},
 			project.id,
+			// The echoed user messages are the caller's own items; only the
+			// compaction item is the gateway's.
+			{
+				isGeneratedOutput: (item) =>
+					(item as { type?: unknown }).type === "compaction",
+			},
 		);
 	}
 
@@ -1341,7 +1491,7 @@ function responseNotFound(c: Context<ServerTypes>, responseId: string) {
 	);
 }
 
-function invalidQuery(c: Context<ServerTypes>, message: string) {
+export function invalidQuery(c: Context<ServerTypes>, message: string) {
 	return c.json(
 		{
 			error: {
@@ -1358,7 +1508,9 @@ function invalidQuery(c: Context<ServerTypes>, message: string) {
  * Authenticate a request on a stored response and resolve the project that
  * owns it. Returns the error response to send when that fails.
  */
-async function authenticateStoredResponseRequest(c: Context<ServerTypes>) {
+export async function authenticateStoredResponseRequest(
+	c: Context<ServerTypes>,
+) {
 	const authResult = await authenticateRequest(c);
 	if ("error" in authResult) {
 		return {
@@ -1375,48 +1527,13 @@ async function authenticateStoredResponseRequest(c: Context<ServerTypes>) {
 		};
 	}
 	await getAuthenticatedReadAccess(c);
-	return { projectId: authResult.project.id };
-}
-
-// `include=x`, repeated or as `include[]=x` (how the OpenAI SDKs send it).
-function includesEncryptedReasoning(c: Context<ServerTypes>): boolean {
-	return [
-		...(c.req.queries("include") ?? []),
-		...(c.req.queries("include[]") ?? []),
-	].includes("reasoning.encrypted_content");
-}
-
-/**
- * Restate a stored input item as an input-items list entry: every entry has
- * an id and a type, and message content is a list of content parts.
- */
-function toInputListItem(
-	item: unknown,
-	id: string,
-	includeEncryptedReasoning: boolean,
-): Record<string, unknown> {
-	const entry: Record<string, unknown> =
-		item && typeof item === "object"
-			? { ...(item as Record<string, unknown>) }
-			: { role: "user", content: [] };
-	if (entry.type === undefined && typeof entry.role === "string") {
-		entry.type = "message";
-	}
-	if (entry.type === "message") {
-		if (typeof entry.content === "string") {
-			entry.content = [
-				{
-					type: entry.role === "assistant" ? "output_text" : "input_text",
-					text: entry.content,
-				},
-			];
-		}
-		entry.status ??= "completed";
-	}
-	if (entry.type === "reasoning" && !includeEncryptedReasoning) {
-		delete entry.encrypted_content;
-	}
-	return { ...entry, id };
+	return {
+		projectId: authResult.project.id,
+		zeroDataRetention: isZeroDataRetentionEnabled(
+			authResult.organization,
+			authResult.apiKey,
+		),
+	};
 }
 
 // Keys the chat completions reply adds to `metadata` (its routing metadata).
@@ -1458,8 +1575,9 @@ function callerMetadata(metadata: unknown): Record<string, unknown> {
 	);
 }
 
-const INPUT_ITEMS_DEFAULT_LIMIT = 20;
-const INPUT_ITEMS_MAX_LIMIT = 100;
+// How long a conversation turn's reservation outlives the longest a turn may
+// run, for its final writes.
+const CONVERSATION_RESERVATION_SLACK_MS = 5 * 60_000;
 
 // How long a cancel waits for the cancelled run's billed usage, and how often
 // it looks.
@@ -1653,20 +1771,6 @@ responses.get("/:response_id/input_items", async (c) => {
 		return auth.error;
 	}
 
-	const limitParam = c.req.query("limit");
-	const limit =
-		limitParam === undefined ? INPUT_ITEMS_DEFAULT_LIMIT : Number(limitParam);
-	if (!Number.isInteger(limit) || limit < 1 || limit > INPUT_ITEMS_MAX_LIMIT) {
-		return invalidQuery(
-			c,
-			`limit must be an integer between 1 and ${INPUT_ITEMS_MAX_LIMIT}`,
-		);
-	}
-	const order = c.req.query("order") ?? "desc";
-	if (order !== "asc" && order !== "desc") {
-		return invalidQuery(c, "order must be asc or desc");
-	}
-
 	const responseId = c.req.param("response_id");
 	const stored = await getStoredResponse(responseId, auth.projectId);
 	if (!stored) {
@@ -1682,34 +1786,22 @@ responses.get("/:response_id/input_items", async (c) => {
 		const id = ids[index] ?? `item_${index}`;
 		const repeat = seen.get(id) ?? 0;
 		seen.set(id, repeat + 1);
-		return toInputListItem(
+		return toListItem(
 			item,
 			repeat === 0 ? id : `${id}_${repeat}`,
 			includeEncryptedReasoning,
 		);
 	});
-	if (order === "desc") {
-		items.reverse();
-	}
 
-	let start = 0;
-	const after = c.req.query("after");
-	if (after !== undefined) {
-		const index = items.findIndex((item) => item.id === after);
-		if (index === -1) {
-			return invalidQuery(c, `No input item '${after}' in this response`);
-		}
-		start = index + 1;
+	const page = pageItems(
+		c,
+		items,
+		(after) => `No input item '${after}' in this response`,
+	);
+	if ("error" in page) {
+		return invalidQuery(c, page.error);
 	}
-	const page = items.slice(start, start + limit);
-
-	return c.json({
-		object: "list",
-		data: page,
-		first_id: page[0]?.id ?? null,
-		last_id: page.at(-1)?.id ?? null,
-		has_more: start + limit < items.length,
-	});
+	return c.json(page);
 });
 
 /**
@@ -1740,5 +1832,79 @@ function assertResponsesHistoryAccess(apiKey: GatewayApiKey): void {
 			message:
 				"Stored Responses history is not available to end-user sessions. Send conversation input directly instead.",
 		});
+	}
+}
+
+export function conversationNotFound(
+	c: Context<ServerTypes>,
+	conversationId: string,
+) {
+	return c.json(
+		{
+			error: {
+				message: `Conversation '${conversationId}' not found`,
+				type: "invalid_request_error",
+				code: "conversation_not_found",
+			},
+		},
+		404,
+	);
+}
+
+export function conversationFull(
+	c: Context<ServerTypes>,
+	conversationId: string,
+) {
+	return invalidQuery(
+		c,
+		`Conversation '${conversationId}' has reached its limit of ${CONVERSATION_MAX_ITEMS} items. Start a new conversation.`,
+	);
+}
+
+/**
+ * Append a finished turn's input and output items to its conversation, with
+ * the room reserved for it. The response is already billed and still names
+ * its conversation, so a failure is not raised but logged as an error: the
+ * conversation is then missing a turn the client was told it holds.
+ */
+async function appendTurnToConversation(
+	projectId: string,
+	conversationId: string,
+	items: ItemToStore[],
+	reservation: string,
+): Promise<void> {
+	try {
+		const { result } = await appendConversationItems(
+			projectId,
+			conversationId,
+			items,
+			{ reservation },
+		);
+		if (result !== "appended") {
+			// "missing": the conversation was deleted while the turn ran. "full":
+			// the turn outlived its reservation, which then no longer holds room.
+			logger.error("Billed response not appended to its conversation", {
+				projectId,
+				conversationId,
+				result,
+			});
+		}
+	} catch (error) {
+		logger.error("Failed to append a billed response to its conversation", {
+			projectId,
+			conversationId,
+			error,
+		});
+		// The append may have failed before it reached the list; free the room
+		// it held rather than leave it reserved until it lapses. A no-op when
+		// the append consumed it.
+		try {
+			await releaseConversationTurn(projectId, conversationId, reservation);
+		} catch (releaseError) {
+			logger.warn("Failed to release a conversation turn reservation", {
+				conversationId,
+				error: releaseError,
+			});
+		}
 	}
 }

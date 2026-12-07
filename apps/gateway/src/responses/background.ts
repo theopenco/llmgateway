@@ -74,6 +74,13 @@ export interface BackgroundRun {
 	execute: (signal: AbortSignal) => Promise<StoredResponseData>;
 	/** The failed response to store for an error. */
 	failed: (error: StoredResponseError) => StoredResponseData;
+	/**
+	 * Runs for a completed or incomplete response once this run owns the
+	 * outcome, before the response is stored.
+	 */
+	onFinished?: (outcome: StoredResponseData) => Promise<void>;
+	/** Runs once the run is over, whatever its outcome. */
+	onEnd?: () => Promise<void>;
 }
 
 /**
@@ -225,6 +232,19 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 		) {
 			return;
 		}
+		// A finished turn joins its conversation before the response reads as
+		// finished, so a client that polls it and sends its next turn right away
+		// sees this one in the conversation.
+		if (outcome.status === "completed" || outcome.status === "incomplete") {
+			try {
+				await run.onFinished?.(outcome);
+			} catch (error) {
+				logger.error("Background response finish hook failed", {
+					responseId,
+					error,
+				});
+			}
+		}
 		// Nothing else will store this outcome now. If every write fails, the
 		// record stays pending with no heartbeat, so it reads as failed within
 		// the heartbeat bound.
@@ -280,6 +300,18 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 			});
 		}, BACKGROUND_HEARTBEAT_INTERVAL_MS);
 
+		if (controller.signal.aborted) {
+			// Shutdown, the deadline or a cancel aborted the run while it started;
+			// a cancel's claim keeps the cancelled response. Nothing was sent, so
+			// nothing was billed: never dispatch a call that is already aborted.
+			await recordUsage({ ...ZERO_BILLED_USAGE });
+			await finish({
+				...run.failed(abortError(abortReason) ?? BACKGROUND_FAILED_ERROR),
+				usage: { ...ZERO_BILLED_USAGE },
+			});
+			return;
+		}
+
 		// The chat handler logs (and bills) the hop under the response id; the
 		// watcher sees that row as it is published, for a hop whose reply
 		// carries no usage (see hop-log.ts).
@@ -318,5 +350,13 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 		clearInterval(cancelPoll);
 		clearInterval(heartbeat);
 		runs.delete(key);
+		try {
+			await run.onEnd?.();
+		} catch (error) {
+			logger.error("Background response end hook failed", {
+				responseId,
+				error,
+			});
+		}
 	}
 }
