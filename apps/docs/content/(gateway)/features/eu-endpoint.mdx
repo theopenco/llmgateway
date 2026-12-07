@@ -100,7 +100,7 @@ The EU endpoint does not log request or response content:
 
 ### Content filter and guardrails
 
-The platform [content filter](/resources/error-handling#gateway-content-filter) is not applied to requests on the EU endpoint, because its classifiers run outside the EU. No flagged-content copies are kept either.
+When the platform [content filter](/resources/error-handling#gateway-content-filter) is on for the EU endpoint, it screens text only, with our self-hosted classifier running in the EU. Prompts are never sent to a third-party moderation service, images are not screened, and no copies of flagged requests are kept. The verdict (rules and categories, no prompt text) is stored with the request's billing metadata in the US.
 
 [Guardrail](/features/guardrails) ML classifier rules send their check to the configured classifier model through the EU endpoint, so they run only when that model has an EU deployment. Otherwise the check fails with `model_not_available_in_region` and those rules are skipped. Pattern-based rules always apply.
 

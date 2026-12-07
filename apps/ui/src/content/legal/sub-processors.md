@@ -31,7 +31,7 @@ These sub-processors are engaged for every customer, regardless of which AI mode
 
 We do not engage sub-processors for advertising, profiling, or the sale or sharing of personal information. We do not sell personal data.
 
-The content screening sub-processor receives a request only when our content filter screens it — every eligible request or a sample, depending on configuration — and never when your organization's compliance policy excludes that provider. Our self-hosted classifier runs in our own infrastructure and is not a sub-processor.
+The content screening sub-processor receives a request only when our content filter screens it — every eligible request or a sample, depending on configuration — and never when your organization's compliance policy excludes that provider. Our self-hosted classifier runs in our own infrastructure and is not a sub-processor. Requests on the EU endpoint are screened only by our self-hosted classifier in the EU, never by the content screening sub-processor.
 
 ### EU endpoint
 
