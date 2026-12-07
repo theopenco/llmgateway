@@ -247,16 +247,14 @@ describe("admin provider credentials", () => {
 		const { credential } = (await res.json()) as {
 			credential: Credential & {
 				dedicatedOrganizations: { id: string; name: string | null }[];
+				dedicatedFallback: boolean;
 			};
 		};
 		expect(credential.dedicatedOrganizations).toEqual([
 			{ id: "org-dedicated-a", name: "Acme Corp", billingEmail: "a@acme.test" },
 		]);
 		// Locked to the dedicated credentials unless asked otherwise.
-		expect(
-			(credential as Credential & { dedicatedFallback: boolean })
-				.dedicatedFallback,
-		).toBe(false);
+		expect(credential.dedicatedFallback).toBe(false);
 
 		const patch = async (body: Record<string, unknown>) =>
 			await app.request(`/admin/provider-credentials/${credential.id}`, {
