@@ -1042,6 +1042,17 @@ describe("organization-dedicated managed credentials", () => {
 				});
 				expect(credential.managedKey).toBeUndefined();
 				expect(credential.envVarName).toBe("LLM_OPENAI_API_KEY");
+				// Once the env credential is exhausted the dedicated key serves.
+				const retry = await resolvePlatformCredential("openai", {
+					selectionScope: "gpt-4o-mini",
+					model: "gpt-4o-mini",
+					variant: undefined,
+					organizationId: DEDICATED_ORG,
+					region: undefined,
+					requiresServiceTier: false,
+					excludedEnvIndices: new Set([0]),
+				});
+				expect(retry.managedKey?.id).toBe("dedicated-key");
 			});
 			// Without the env vars it is still the last resort.
 			const previousEnvKey = process.env.LLM_OPENAI_API_KEY;

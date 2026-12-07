@@ -60,7 +60,6 @@ import {
 	getEffectiveCredentialRegion,
 	getRegionScopedDefaultRegion,
 	providers,
-	hasProviderEnvironmentToken,
 } from "@llmgateway/models";
 import {
 	CONTENT_FILTER_SETTING_ID,
@@ -1312,28 +1311,6 @@ export async function findManagedProviderKey(
 ): Promise<ProviderKey | undefined> {
 	const candidates = await listManagedProviderKeyCandidates(provider, options);
 	const dedicated = candidates.filter(isDedicatedManagedKey);
-	if (
-		dedicated.length > 0 &&
-		dedicated.length === candidates.length &&
-		(await sharedFleetIsEnvironment(provider, options.organizationId))
-	) {
-		// The env vars are the fallback tier here: return no key rather than an
-		// unhealthy dedicated one, so the caller reads the environment instead.
-		return recordManagedKeySelection(
-			await selectManagedCandidate(provider, dedicated, {
-				...options,
-				excludedKeyIds: new Set([
-					...(options.excludedKeyIds ?? []),
-					...dedicated
-						.filter(
-							(key) => !isTrackedKeyHealthy(key.id, options.selectionScope),
-						)
-						.map((key) => key.id),
-				]),
-			}),
-			options,
-		);
-	}
 	if (dedicated.length === 0 || dedicated.length === candidates.length) {
 		return recordManagedKeySelection(
 			await selectManagedCandidate(provider, candidates, options),
@@ -2186,19 +2163,4 @@ function recordManagedKeySelection(
 		});
 	}
 	return key;
-}
-/**
- * Whether the organization's only managed credentials for the provider are
- * dedicated ones that fall back, with the provider's env vars set: the env vars
- * are then the shared fleet they fall back to.
- */
-async function sharedFleetIsEnvironment(
-	provider: string,
-	organizationId: string | undefined,
-): Promise<boolean> {
-	return (
-		organizationId !== undefined &&
-		hasProviderEnvironmentToken(provider) &&
-		!(await hasManagedProviderCredential(provider, organizationId))
-	);
 }
