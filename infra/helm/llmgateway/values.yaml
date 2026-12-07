@@ -166,8 +166,11 @@ gateway:
   # The gateway drains HTTP requests until shutdownGracePeriodMs, then
   # interrupts background responses still running; the remaining time lets the
   # chat handler bill those calls and store the responses as failed. Set it
-  # explicitly only to override that, and keep it at least
-  # shutdownGracePeriodMs + 60s (plus any preStop sleep).
+  # explicitly only to override that, and keep it at least the longer drain
+  # plus 60s (plus any preStop sleep), in seconds: shutdownGracePeriodMs /
+  # 1000 + 60, or, when realtime.enabled, realtime.config.maxSessionSeconds +
+  # 120 if longer (realtime drains for maxSessionSeconds + 60; 3,720 with the
+  # defaults).
   terminationGracePeriodSeconds: ""
   # -- Per-organization rate-limit, spend-cap and top-up-velocity overrides, as
   # raw env vars, e.g. GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM,

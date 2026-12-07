@@ -300,6 +300,18 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 			});
 		}, BACKGROUND_HEARTBEAT_INTERVAL_MS);
 
+		if (controller.signal.aborted) {
+			// Shutdown, the deadline or a cancel aborted the run while it started;
+			// a cancel's claim keeps the cancelled response. Nothing was sent, so
+			// nothing was billed: never dispatch a call that is already aborted.
+			await recordUsage({ ...ZERO_BILLED_USAGE });
+			await finish({
+				...run.failed(abortError(abortReason) ?? BACKGROUND_FAILED_ERROR),
+				usage: { ...ZERO_BILLED_USAGE },
+			});
+			return;
+		}
+
 		// The chat handler logs (and bills) the hop under the response id; the
 		// watcher sees that row as it is published, for a hop whose reply
 		// carries no usage (see hop-log.ts).
