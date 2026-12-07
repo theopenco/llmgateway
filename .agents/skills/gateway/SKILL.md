@@ -67,6 +67,11 @@ while the classifier runs with its hash-all option. Exports, including the
 pseudonymized vendor sample, are in the `internal-classifier` skill.
 Customer-facing log APIs never return the content filter log columns.
 
+The EU gateway (`GATEWAY_REGION=eu`) reads `content_filter_eu` instead,
+normalized by `toEuContentFilterSettings`: only the in-cluster internal
+classifier runs, with no shadows, image moderation, flagged payload copies or
+stored fingerprints; the OpenAI and Jev call sites refuse in EU mode.
+
 Shadow classifiers (`shadowClassifiers` setting) score the same requests
 detached from the client and never block or delay a request; the log row waits
 for them. Their verdicts land in the evaluation's `shadows` and in the hourly

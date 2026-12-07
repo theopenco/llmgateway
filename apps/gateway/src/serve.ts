@@ -69,7 +69,7 @@ async function startServer() {
 	// An unknown GATEWAY_REGION or a non-EU Vertex region in EU mode must not
 	// serve traffic.
 	assertGatewayRegionConfig();
-	// EU mode needs explicit EU Redis instances and no content filter.
+	// EU mode needs explicit EU Redis instances and an in-cluster classifier.
 	assertEuGatewayInfraConfig();
 	if (isEuGatewayMode()) {
 		// Throws when MCP would send prompts to the US gateway.

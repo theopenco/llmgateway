@@ -70,6 +70,12 @@ export async function getContentFilterSettings() {
 	return data ?? null;
 }
 
+export async function getEuContentFilterSettings() {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/settings/content-filter/eu");
+	return data ?? null;
+}
+
 export async function getBlockedSignupEmailDomains() {
 	const $api = await createServerApiClient();
 	const { data } = await $api.GET(

@@ -5,8 +5,12 @@ import { getProviderDefinition, providers } from "@llmgateway/models";
 import {
 	CONTENT_FILTER_SETTING_ID,
 	contentFilterSettingsSchema,
+	EU_CONTENT_FILTER_SETTING_ID,
 	parseContentFilterSettings,
+	parseEuContentFilterSettings,
+	toEuContentFilterSettings,
 	type ContentFilterSettings,
+	type EuContentFilterSettingsInput,
 } from "@llmgateway/shared";
 
 export async function getContentFilterSettings(): Promise<ContentFilterSettings> {
@@ -16,9 +20,18 @@ export async function getContentFilterSettings(): Promise<ContentFilterSettings>
 	return parseContentFilterSettings(setting?.value);
 }
 
-export async function setContentFilterSettings(
+/** Settings of the EU gateway (`content_filter_eu`), always normalized. */
+export async function getEuContentFilterSettings(): Promise<ContentFilterSettings> {
+	const setting = await db.query.systemSetting.findFirst({
+		where: { id: EU_CONTENT_FILTER_SETTING_ID },
+	});
+	return parseEuContentFilterSettings(setting?.value);
+}
+
+/** Validate provider ids and dedupe the lists. */
+function cleanContentFilterSettings(
 	input: ContentFilterSettings,
-): Promise<ContentFilterSettings> {
+): ContentFilterSettings {
 	const unknown = [
 		...input.providerIds,
 		...input.enforceProviderIds,
@@ -29,7 +42,7 @@ export async function setContentFilterSettings(
 			message: `Unknown provider id(s): ${unknown.join(", ")}`,
 		});
 	}
-	const settings = contentFilterSettingsSchema.parse({
+	return contentFilterSettingsSchema.parse({
 		...input,
 		providerIds: [...new Set(input.providerIds)],
 		enforceProviderIds: [...new Set(input.enforceProviderIds)],
@@ -39,18 +52,47 @@ export async function setContentFilterSettings(
 			(classifier) => classifier !== input.classifier,
 		),
 	});
+}
+
+// Through the uncached client: the gateways re-read the row within the
+// minute their cached copy lives.
+async function storeContentFilterSettings(
+	id: string,
+	settings: ContentFilterSettings,
+): Promise<void> {
 	const value = JSON.stringify(settings);
 	await db
 		.insert(tables.systemSetting)
-		.values({
-			id: CONTENT_FILTER_SETTING_ID,
-			enabled: settings.enabled,
-			value,
-		})
+		.values({ id, enabled: settings.enabled, value })
 		.onConflictDoUpdate({
 			target: tables.systemSetting.id,
 			set: { enabled: settings.enabled, value, updatedAt: new Date() },
 		});
+}
+
+export async function setContentFilterSettings(
+	input: ContentFilterSettings,
+): Promise<ContentFilterSettings> {
+	const settings = cleanContentFilterSettings(input);
+	await storeContentFilterSettings(CONTENT_FILTER_SETTING_ID, settings);
+	return settings;
+}
+
+/**
+ * Merge the editable EU fields onto the stored EU settings; omitted fields
+ * keep their value. The stored value is normalized to the internal classifier.
+ */
+export async function setEuContentFilterSettings(
+	input: EuContentFilterSettingsInput,
+): Promise<ContentFilterSettings> {
+	const stored = await getEuContentFilterSettings();
+	const defined = Object.fromEntries(
+		Object.entries(input).filter(([, value]) => value !== undefined),
+	) as EuContentFilterSettingsInput;
+	const settings = toEuContentFilterSettings(
+		cleanContentFilterSettings({ ...stored, ...defined }),
+	);
+	await storeContentFilterSettings(EU_CONTENT_FILTER_SETTING_ID, settings);
 	return settings;
 }
 
