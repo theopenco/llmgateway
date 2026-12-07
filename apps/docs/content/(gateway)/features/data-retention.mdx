@@ -89,13 +89,16 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 
 <Callout type="info">
 	The Responses API does not require data retention. Stored responses (used for
-	`previous_response_id` chaining and `GET /v1/responses/:id`) are kept in
-	dedicated storage for 30 days — matching OpenAI's own retention — regardless
-	of your organization's data retention policy, and are not billed as data
-	storage. Because this is independent of the retention level, it applies to
-	metadata-only organizations, including DevPass and chat, whose Responses API
-	input and output items are therefore held for up to 30 days. Send `store:
-	false` with the request to opt out. When an Enterprise organization's
+	`previous_response_id` chaining, `GET /v1/responses/:id` and `GET
+	/v1/responses/:id/input_items`) are kept in dedicated storage for 30 days —
+	matching OpenAI's own retention — regardless of your organization's data
+	retention policy, and are not billed as data storage. Because this is
+	independent of the retention level, it applies to metadata-only organizations,
+	including DevPass and chat, whose Responses API input and output items are
+	therefore held for up to 30 days. Send `store: false` with the request to opt
+	out, or delete a stored response early with `DELETE /v1/responses/:id` (its
+	input and output items stay until they expire, since later turns of the
+	conversation reuse them). When an Enterprise organization's
 	[zero-data-retention policy](/features/compliance) is active, the gateway
 	rejects Responses API requests unless `store: false` is set, does not retain
 	compaction state, bypasses the gateway response cache, strips provider
