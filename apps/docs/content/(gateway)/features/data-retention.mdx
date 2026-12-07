@@ -108,6 +108,23 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 </Callout>
 
 <Callout type="info">
+	Conversations (OpenAI's Conversations API under `/v1/conversations`) are
+	kept like stored responses: in the same storage, for 30 days after their
+	last use, regardless of your organization's data retention policy, and not
+	billed. You can create, retrieve, update the metadata of, and delete a
+	conversation, and list (`after`, `limit`, `order`, `include`), add, retrieve
+	and delete its items. Pass `conversation` (an id or `{ "id": ... }`) to `POST
+	/v1/responses` to prepend the conversation's items to the input; once the
+	response completes, streamed, non-streamed or in the background, its input
+	and output items are appended. `conversation` cannot be combined with
+	`previous_response_id` and needs `store` to be true, so it is rejected while
+	zero data retention is active. A conversation holds at most 1,000 items;
+	adding more returns `400`. Conversations belong to the API key's project,
+	need a regular API key, and follow its IP rules. The responses they feed are
+	billed as usual.
+</Callout>
+
+<Callout type="info">
 	[Batch API](/features/batch) input, output, and error files are kept for 30
 	days, or until you delete them, regardless of your organization's data
 	retention policy, and are not billed as data storage. The requests a batch

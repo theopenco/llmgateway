@@ -40,6 +40,8 @@ export interface BackgroundRun {
 	execute: (signal: AbortSignal) => Promise<StoredResponseData>;
 	/** The failed response to store for an error. */
 	failed: (error: StoredResponseError) => StoredResponseData;
+	/** Runs after a completed or incomplete response is stored. */
+	onFinished?: (outcome: StoredResponseData) => Promise<void>;
 }
 
 /**
@@ -123,6 +125,11 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 		}
 		if (!(await storeResponse(responseId, outcome, projectId))) {
 			logger.error("Failed to store background response", { responseId });
+		} else if (
+			outcome.status === "completed" ||
+			outcome.status === "incomplete"
+		) {
+			await run.onFinished?.(outcome);
 		}
 		await reapplyBackgroundDeletion(responseId, projectId);
 	} catch (error) {

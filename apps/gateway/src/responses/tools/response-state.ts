@@ -126,7 +126,7 @@ interface DeletedResponseRecord {
 // keep this state out of blanket Redis resets (see clearCache in test-utils).
 export const RESPONSES_STORAGE_KEY_PREFIX = "responses:";
 
-function itemStorageKey(projectId: string, itemRef: string): string {
+export function itemStorageKey(projectId: string, itemRef: string): string {
 	return `${RESPONSES_STORAGE_KEY_PREFIX}item:${projectId}:${itemRef}`;
 }
 
@@ -260,7 +260,7 @@ function contentHash(value: string): string {
  * items resent across turns dedup to the same key. item_reference pointers are
  * never keyed by id — that would overwrite the concrete item they point at.
  */
-function itemRefFor(item: unknown): string {
+export function itemRefFor(item: unknown): string {
 	if (item && typeof item === "object") {
 		const id = (item as { id?: unknown }).id;
 		const type = (item as { type?: unknown }).type;

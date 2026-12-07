@@ -205,6 +205,7 @@ function buildResponsePayload(
 				: null,
 		model: state.model,
 		previous_response_id: req?.previous_response_id ?? null,
+		...(req?.conversation && { conversation: { id: req.conversation.id } }),
 		instructions: req?.instructions ?? null,
 		output,
 		error: overrides.error ?? null,
