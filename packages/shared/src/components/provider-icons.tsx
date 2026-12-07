@@ -1101,6 +1101,16 @@ export const AtriaIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
 		<path d="M11.4 16.3H8.9a2.31 2.31 0 0 1-2-3.46l1.25-2.17" />
 	</svg>
 );
+export const HetznerIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
+	<svg
+		xmlns="http://www.w3.org/2000/svg"
+		viewBox="0 0 24 24"
+		fill="currentColor"
+		{...props}
+	>
+		<path d="M0 0v24h24V0H0zm4.602 4.025h2.244c.509 0 .716.215.716.717v5.64h8.883v-5.64c0-.509.215-.717.717-.717h2.229c.5 0 .71.23.724.717v14.516c0 .509-.215.717-.717.717h-2.23c-.51 0-.717-.215-.717-.717v-5.735H7.562v5.735c0 .516-.215.717-.716.717H4.602c-.51 0-.717-.208-.717-.717V4.742c0-.509.207-.717.717-.717z" />
+	</svg>
+);
 export const CloudflareIcon: React.FC<React.SVGProps<SVGSVGElement>> = (
 	props,
 ) => (
@@ -1365,6 +1375,7 @@ export const ProviderIcons = {
 	tencent: TencentCloudIcon,
 	typesafe: TypeSafeIcon,
 	cloudflare: CloudflareIcon,
+	hetzner: HetznerIcon,
 	"fal-ai": FalIcon,
 } as const;
 
@@ -1449,6 +1460,7 @@ const bundledProviderLogos: Partial<
 	tencent: ProviderIcons.tencent,
 	typesafe: ProviderIcons.typesafe,
 	cloudflare: ProviderIcons.cloudflare,
+	hetzner: ProviderIcons.hetzner,
 	"fal-ai": ProviderIcons["fal-ai"],
 };
 

@@ -62,7 +62,9 @@ For **gateway-raised** errors (authentication failures, usage limits, validation
 	`invalid_json`, `model_not_found`, or `unsupported_parameter_combination` —
 	and some limit errors carry a specific code without a `param` (it stays
 	`null`): a key that reached its usage limit returns `401` with
-	`api_key_usage_limit_exceeded`, and a member over their spend budget returns
+	`api_key_usage_limit_exceeded`, a project over its
+	[budget](/features/project-budgets) returns `401` with
+	`project_usage_limit_exceeded`, and a member over their spend budget returns
 	`403` with `member_budget_exceeded`.
 </Callout>
 

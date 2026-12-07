@@ -841,8 +841,8 @@ function GuardrailsForm({
 							const enabled = ruleConfig?.enabled ?? false;
 							return (
 								<div key={rule.id} className="p-4 border rounded-lg space-y-3">
-									<div className="flex items-center justify-between gap-4">
-										<div className="flex items-center gap-4">
+									<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+										<div className="flex min-w-0 items-center gap-4">
 											<Switch
 												checked={enabled}
 												disabled={!editable}
@@ -879,7 +879,7 @@ function GuardrailsForm({
 													})
 												}
 											>
-												<SelectTrigger className="w-36">
+												<SelectTrigger className="ml-14 w-36 shrink-0 sm:ml-0">
 													<SelectValue />
 												</SelectTrigger>
 												<SelectContent>
@@ -893,7 +893,7 @@ function GuardrailsForm({
 										)}
 									</div>
 									{enabled && rule.classifier === "optional" && (
-										<label className="flex items-center gap-2 pl-14 text-sm cursor-pointer">
+										<label className="flex items-center gap-2 text-sm cursor-pointer sm:pl-14">
 											<Switch
 												checked={ruleConfig.classifier === true}
 												disabled={!editable}
@@ -907,7 +907,7 @@ function GuardrailsForm({
 										</label>
 									)}
 									{enabled && rule.id === "pii_detection" && (
-										<div className="pl-14">
+										<div className="sm:pl-14">
 											<EntityPicker
 												value={ruleConfig.entities}
 												disabled={!editable}

@@ -36,13 +36,13 @@ export function EscapeBoard({ state, thinking, className }: EscapeBoardProps) {
 	return (
 		<div
 			className={cn(
-				"relative isolate overflow-hidden rounded-xl border border-emerald-500/20 bg-[#04070a] p-3 sm:p-4",
+				"@container relative isolate overflow-hidden rounded-xl border border-emerald-500/20 bg-[#04070a] p-3 sm:p-4",
 				"shadow-[inset_0_0_60px_rgba(16,185,129,0.06),0_20px_60px_-30px_rgba(0,0,0,0.9)]",
 				className,
 			)}
 			style={
 				{
-					"--tile": "clamp(20px, min(5.2vw, 6.4vh), 44px)",
+					"--tile": `clamp(14px, min(calc(100cqw / ${state.width + 1}), 6.4vh), 44px)`,
 				} as React.CSSProperties
 			}
 		>

@@ -428,7 +428,7 @@ export default async function CensusPage({
 					className="census-guilloche relative overflow-hidden border-b"
 				>
 					<div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_60%_55%_at_20%_-10%,_var(--tw-gradient-stops))] from-emerald-500/15 via-transparent to-transparent" />
-					<div className="container relative mx-auto grid max-w-6xl gap-10 px-4 pt-14 pb-14 lg:grid-cols-12 lg:items-center lg:pt-20 lg:pb-20">
+					<div className="container relative mx-auto grid max-w-6xl grid-cols-1 gap-10 px-4 pt-14 pb-14 lg:grid-cols-12 lg:items-center lg:pt-20 lg:pb-20">
 						<div className="motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-3 motion-safe:fill-mode-both lg:col-span-7">
 							<p className="inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.3em] text-emerald-700 dark:text-emerald-400">
 								<ShieldCheck aria-hidden="true" className="h-4 w-4" />
@@ -506,7 +506,7 @@ export default async function CensusPage({
 								title="Top of the registry"
 								aside={`Highest average in each score across every model with ${minResponses}+ verified ratings. Ties go to the model with more ratings.`}
 							/>
-							<div className="grid gap-5 md:grid-cols-3">
+							<div className="grid grid-cols-1 gap-5 md:grid-cols-3">
 								{champions.map((champion, index) => {
 									const stagger = index * 90;
 									return (
@@ -579,7 +579,7 @@ export default async function CensusPage({
 
 				{/* Rules + FAQ */}
 				<section aria-labelledby="rules-title" className="border-t px-4 py-16">
-					<div className="container mx-auto grid max-w-6xl gap-12 lg:grid-cols-2 lg:gap-16">
+					<div className="container mx-auto grid max-w-6xl grid-cols-1 gap-12 lg:grid-cols-2 lg:gap-16">
 						<div>
 							<p className="font-mono text-[11px] font-semibold uppercase tracking-[0.3em] text-emerald-700 dark:text-emerald-400">
 								Conditions of entry

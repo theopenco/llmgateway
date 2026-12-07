@@ -96,11 +96,18 @@ export default async function ContentFilterClassifiersPage({
 						</p>
 					</div>
 				</div>
-				<Button asChild variant="outline" size="sm">
-					<Link href={`/content-filter?window=${window}`}>
-						Back to content filter
-					</Link>
-				</Button>
+				<div className="flex flex-wrap items-center gap-2">
+					<Button asChild variant="outline" size="sm">
+						<Link href={`/content-filter/scores?window=${window}`}>
+							Score distribution
+						</Link>
+					</Button>
+					<Button asChild variant="outline" size="sm">
+						<Link href={`/content-filter?window=${window}`}>
+							Back to content filter
+						</Link>
+					</Button>
+				</div>
 			</header>
 
 			<Card>

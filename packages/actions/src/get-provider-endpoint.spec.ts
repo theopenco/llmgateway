@@ -139,6 +139,17 @@ describe("getProviderEndpoint", () => {
 		expect(endpoint(false, "hy3")).toBe(`${base}/v1/chat/completions`);
 	});
 
+	it("routes AtlasCloud chat to its OpenAI-compatible endpoint", () => {
+		vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", "");
+		try {
+			expect(getProviderEndpoint("atlascloud", undefined, "xai/grok-4.5")).toBe(
+				"https://api.atlascloud.ai/v1/chat/completions",
+			);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("routes MiniMax image generation to the images endpoint", () => {
 		const endpoint = (imageGenerations: boolean, model: string) =>
 			getProviderEndpoint(

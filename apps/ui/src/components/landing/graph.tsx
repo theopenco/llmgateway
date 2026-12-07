@@ -30,7 +30,7 @@ const Circle = ({
 		<div
 			ref={ref}
 			className={cn(
-				"group relative z-10 flex size-14 items-center justify-center rounded-full border-2 bg-white p-3 shadow-lg shadow-black/5 dark:shadow-black/20 backdrop-blur-sm dark:bg-black dark:border-neutral-800",
+				"group relative z-10 flex size-16 items-center justify-center rounded-full border-2 bg-white p-3 md:size-20 md:p-4 shadow-lg shadow-black/5 dark:shadow-black/20 backdrop-blur-sm dark:bg-black dark:border-neutral-800",
 				className,
 			)}
 		>
@@ -65,31 +65,45 @@ export function Graph() {
 			href: "/providers/openai",
 			label: "View OpenAI models",
 			icon: (
-				<ProviderLogo provider="openai" className="w-6 h-6 object-contain" />
+				<ProviderLogo
+					provider="openai"
+					className="size-8 object-contain md:size-10"
+				/>
 			),
 		},
 		{
 			href: "/providers/anthropic",
 			label: "View Anthropic models",
 			icon: (
-				<ProviderLogo provider="anthropic" className="w-6 h-6 object-contain" />
+				<ProviderLogo
+					provider="anthropic"
+					className="size-8 object-contain md:size-10"
+				/>
 			),
 		},
 		{
 			href: "/providers/xai",
 			label: "View xAI models",
-			icon: <ProviderLogo provider="xai" className="w-6 h-6 object-contain" />,
+			icon: (
+				<ProviderLogo
+					provider="xai"
+					className="size-8 object-contain md:size-10"
+				/>
+			),
 		},
 		{
 			href: "/providers",
 			label: "View all providers",
-			icon: <DotsHorizontalIcon className="w-6 h-6 object-contain" />,
+			icon: <DotsHorizontalIcon className="size-8 object-contain md:size-10" />,
 		},
 		{
 			href: "/providers/deepseek",
 			label: "View DeepSeek models",
 			icon: (
-				<ProviderLogo provider="deepseek" className="w-6 h-6 object-contain" />
+				<ProviderLogo
+					provider="deepseek"
+					className="size-8 object-contain md:size-10"
+				/>
 			),
 		},
 	];
@@ -131,27 +145,27 @@ export function Graph() {
 				</div>
 
 				{/* Diagram */}
-				<div className="relative mx-auto max-w-4xl">
+				<div className="relative mx-auto max-w-6xl">
 					{/* Faint radial glow behind center */}
-					<div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-blue-500/5 dark:bg-blue-400/5 rounded-full blur-3xl pointer-events-none" />
+					<div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 size-[36rem] bg-blue-500/5 dark:bg-blue-400/5 rounded-full blur-3xl pointer-events-none" />
 
 					<div
-						className="relative flex h-[500px] items-center justify-center p-10"
+						className="relative flex h-[600px] items-center justify-center p-6 md:h-[760px] md:p-10"
 						ref={containerRef}
 					>
-						<div className="absolute left-10 top-1/2 -translate-y-1/2 z-10">
+						<div className="absolute left-6 top-1/2 -translate-y-1/2 z-10 md:left-10">
 							<Circle ref={leftRef}>
-								<MonitorSmartphone className="text-black dark:text-white" />
+								<MonitorSmartphone className="size-8 text-black md:size-10 dark:text-white" />
 							</Circle>
 						</div>
 
 						<div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-10">
 							<Circle ref={centerRef}>
-								<Logo />
+								<Logo className="size-9 md:size-11" />
 							</Circle>
 						</div>
 
-						<div className="absolute right-10 top-1/2 flex -translate-y-1/2 flex-col items-center justify-center gap-6 z-10">
+						<div className="absolute right-6 top-1/2 flex -translate-y-1/2 flex-col items-center justify-center gap-5 z-10 md:right-10 md:gap-8">
 							<TooltipProvider delayDuration={100}>
 								{providerNodes.map((node, index) => (
 									<Tooltip key={node.href}>
@@ -178,7 +192,7 @@ export function Graph() {
 									<Tooltip>
 										<TooltipTrigger aria-label="More providers — could be your model">
 											<Circle ref={rightRefs[5]}>
-												<HelpCircle className="text-muted-foreground dark:text-neutral-400" />
+												<HelpCircle className="size-8 text-muted-foreground md:size-10 dark:text-neutral-400" />
 											</Circle>
 										</TooltipTrigger>
 										<TooltipContent>
@@ -208,7 +222,7 @@ export function Graph() {
 								containerRef={containerRef}
 								fromRef={centerRef}
 								toRef={ref}
-								curvature={(i - 2.5) * 20}
+								curvature={(i - 2.5) * 32}
 							/>
 						))}
 					</div>
