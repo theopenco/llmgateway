@@ -205,19 +205,21 @@ export function SecurityEventsClient() {
 
 	if (!isOrganizationAdmin(currentUserRole)) {
 		return (
-			<Card>
-				<CardHeader>
-					<CardTitle>Access Denied</CardTitle>
-					<CardDescription>
-						Only organization owners and admins can view security events.
-					</CardDescription>
-				</CardHeader>
-			</Card>
+			<div className="p-4 pt-6 md:p-8">
+				<Card>
+					<CardHeader>
+						<CardTitle>Access Denied</CardTitle>
+						<CardDescription>
+							Only organization owners and admins can view security events.
+						</CardDescription>
+					</CardHeader>
+				</Card>
+			</div>
 		);
 	}
 
 	return (
-		<div className="space-y-6">
+		<div className="space-y-6 p-4 pt-6 md:p-8">
 			{/* Stats overview */}
 			<div className="space-y-4">
 				<div className="flex items-center justify-between gap-2">

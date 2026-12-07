@@ -138,7 +138,7 @@ export default async function StatusIndexPage() {
 						</p>
 					</header>
 
-					<div className="overflow-hidden rounded-lg border border-border/60">
+					<div className="relative overflow-x-auto rounded-lg border border-border/60">
 						<table className="w-full text-sm">
 							<thead className="bg-muted/40 text-left text-xs uppercase tracking-wide text-muted-foreground">
 								<tr>

@@ -701,10 +701,10 @@ export default function FleetPage() {
 										</div>
 									</div>
 
-									<div className="flex items-center gap-4">
+									<div className="flex w-full flex-wrap items-center justify-between gap-x-4 gap-y-2 sm:w-auto">
 										<div
 											className={cn(
-												"text-right font-mono text-sm",
+												"text-right font-mono text-sm whitespace-nowrap",
 												delisted && "opacity-60",
 											)}
 										>
@@ -732,7 +732,7 @@ export default function FleetPage() {
 												</div>
 											) : null}
 										</div>
-										<div className="flex items-center gap-1">
+										<div className="flex flex-wrap items-center gap-1">
 											{delisted && model.relistRequestedAt ? (
 												<RelistModelButton model={model} />
 											) : relistable ? (

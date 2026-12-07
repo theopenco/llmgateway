@@ -1,3 +1,4 @@
+import { alephAlphaModels } from "./models/aleph-alpha.js";
 import { alibabaModels } from "./models/alibaba.js";
 import { amazonModels } from "./models/amazon.js";
 import { anthropicModels } from "./models/anthropic.js";
@@ -1175,6 +1176,7 @@ export const models = [
 	...minimaxModels,
 	...moonshotModels,
 	...alibabaModels,
+	...alephAlphaModels,
 	...atlascloudModels,
 	...atriaModels,
 	...baaiModels,

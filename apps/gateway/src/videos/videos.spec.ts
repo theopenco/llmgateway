@@ -2024,6 +2024,54 @@ describe("videos", () => {
 		});
 	});
 
+	test("/v1/videos sends silent Luma Ray 3.2 video when audio is omitted", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-atlascloud",
+			...encryptProviderKeyForStorage(
+				"atlascloud-test-token",
+				"provider-key-atlascloud",
+				"org-id",
+			),
+			provider: "atlascloud",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "luma-ray-3-2",
+				prompt: "A majestic eagle soaring",
+				seconds: 5,
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		expect(getMockVideo(videoJob!.upstreamId)?.requestBody).toEqual({
+			model: "luma/ray-3.2/text-to-video",
+			prompt: "A majestic eagle soaring",
+			duration: 5,
+			resolution: "720p",
+			aspect_ratio: "16:9",
+		});
+	});
+
 	async function startGeminiInteractionsMock(
 		interaction: Record<string, unknown>,
 	) {
@@ -2387,6 +2435,92 @@ describe("videos", () => {
 			duration: 5,
 			ratio: "9:16",
 		});
+	});
+
+	test("/v1/videos defaults MiniMax H3 Max to its closest landscape size when size is omitted", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-minimax",
+			...encryptProviderKeyForStorage(
+				"minimax-test-token",
+				"provider-key-minimax",
+				"org-id",
+			),
+			provider: "minimax",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const createRes = await app.request("/v1/videos", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+			},
+			body: JSON.stringify({
+				model: "minimax-h3-max",
+				prompt: "A paper boat drifting on a pond",
+				seconds: 5,
+			}),
+		});
+
+		expect(createRes.status).toBe(200);
+		const created = await createRes.json();
+		const videoJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: created.id } },
+		});
+		expect(getMockVideo(videoJob!.upstreamId)?.requestBody).toMatchObject({
+			resolution: "768P",
+			duration: 5,
+			ratio: "16:9",
+		});
+	});
+
+	test("/v1/videos names the model, not the mapping, when MiniMax Hailuo rejects a request", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		const request = (body: Record<string, unknown>) =>
+			app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "minimax-hailuo-2-3",
+					prompt: "A cat",
+					...body,
+				}),
+			});
+
+		const withAudio = await request({ seconds: 6, audio: true });
+		expect(withAudio.status).toBe(400);
+		const withAudioJson = await withAudio.json();
+		expect(withAudioJson.error.message).toBe(
+			"Requested parameters are not supported by minimax-hailuo-2-3: audio output is not supported by minimax-hailuo-2-3, which generates silent video; set audio to false.",
+		);
+		expect(withAudioJson.error.message).not.toContain("mapping");
+
+		const longFullHd = await request({ seconds: 10, size: "1920x1080" });
+		expect(longFullHd.status).toBe(400);
+		const longFullHdJson = await longFullHd.json();
+		expect(longFullHdJson.error.message).toContain(
+			"duration 10s is unsupported at 1920x1080",
+		);
+		expect(longFullHdJson.error.message).not.toContain("audio");
 	});
 
 	test("/v1/videos bills xAI 480p video and image input separately", async () => {

@@ -243,6 +243,11 @@ export default async function ContentFilterPage({
 						</Link>
 					</Button>
 					<Button asChild variant="outline" size="sm">
+						<Link href={`/content-filter/scores?window=${window}`}>
+							Score distribution
+						</Link>
+					</Button>
+					<Button asChild variant="outline" size="sm">
 						<Link href={`/content-filter/errors?window=${window}`}>
 							Moderation errors
 						</Link>

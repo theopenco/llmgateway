@@ -158,6 +158,25 @@ so round robin can affect account-local prompt-cache hits. Required credential
 pins, including encrypted-reasoning replays, still take precedence. Organization
 BYOK keys and environment credentials retain their existing selection behavior.
 
+### Dedicated credentials
+
+A platform-managed key can be dedicated to specific organizations. Those
+organizations select from their dedicated keys for that provider, with the
+strategies above; no other organization uses them. By default an organization
+with a dedicated key is locked to its dedicated keys: shared keys and
+environment credentials never serve it, and a request no dedicated key can
+serve fails.
+
+With **Fall back to shared credentials** on, the dedicated keys are a
+preferred tier instead. A healthy dedicated key serves first; when none can
+serve the request (unhealthy, excluded after a failure, at a cap, or not
+covering the model), the shared keys follow with their own variant, region and
+strategy rules. When the provider has no shared managed key, the environment
+credentials are the fallback, and they are tried before an unhealthy dedicated
+key. An unhealthy dedicated key remains the last resort otherwise. If any of an
+organization's dedicated keys for a provider is locked, the provider stays
+locked for that organization.
+
 ## Model Selection
 
 ### Any Model Name
