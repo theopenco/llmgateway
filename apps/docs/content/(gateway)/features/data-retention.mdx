@@ -128,8 +128,10 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	active. Adding items, or starting a response in a conversation, returns
 	`400` when the conversation would then hold more than 1,000 items. A
 	response's room (its input items and one output item) is reserved when it
-	starts, so a response that ran is always appended, even when its output
-	takes the conversation past 1,000 items. Conversations belong to the API
+	starts and held until the gateway timeout plus five minutes. A completed or
+	incomplete response whose room is still held is appended even when its
+	output takes the conversation past 1,000 items. Conversations belong to the
+	API
 	key's project, need a regular API key, and follow its IP rules. Items keep
 	their ids in each conversation or response, but an item one client sends
 	never replaces another's with the same id, and `item_reference` only
