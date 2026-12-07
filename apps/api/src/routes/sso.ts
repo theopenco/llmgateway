@@ -7,6 +7,16 @@ import { apiAuth } from "@/auth/config.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { getOrgProjectsOldestFirst } from "@/lib/sso-default-projects.js";
 import {
+	completeSsoDomainVerification,
+	domainsAwaitingVerification,
+	generateDomainVerificationToken,
+	hasVerificationRecord,
+	isSsoDomainVerificationRequired,
+	planSsoDomains,
+	verificationRecordName,
+	verificationRecordsFor,
+} from "@/lib/sso-domain-verification.js";
+import {
 	assertSsoDomainsUnclaimed,
 	isPublicSuffix,
 	normalizeSsoDomains,
@@ -18,7 +28,7 @@ import { createRoute } from "@/utils/create-route.js";
 import { CONSUMER_EMAIL_DOMAINS } from "@/utils/sso-domain.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { and, db, eq, isNull, shortid, tables } from "@llmgateway/db";
+import { and, db, eq, isNull, shortid, sql, tables } from "@llmgateway/db";
 import { SSO_TEAM_DEFAULT_DEVELOPER_BUDGET } from "@llmgateway/shared";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
@@ -266,12 +276,84 @@ const providerSchema = z.object({
 	providerId: z.string(),
 	providerType: z.enum(["okta", "entra", "generic"]),
 	issuer: z.string(),
-	domain: z.string(),
+	domain: z.string().openapi({
+		description:
+			"Active email domain(s). They grant trust only once `domainVerified` is true.",
+	}),
+	domainVerified: z.boolean(),
+	pendingDomains: z.string().nullable().openapi({
+		description:
+			"Domain(s) added to a verified connection that still await DNS proof.",
+	}),
+	verificationRecords: z
+		.array(
+			z.object({
+				domain: z.string(),
+				type: z.literal("TXT"),
+				name: z.string(),
+				value: z.string(),
+			}),
+		)
+		.openapi({
+			description:
+				"DNS TXT records to publish before calling verify-domain. Empty once every domain is verified.",
+		}),
 	enforced: z.boolean(),
 	createdAt: z.date(),
 	metadataUrl: z.string(),
 	acsUrl: z.string(),
 });
+
+const providerColumns = {
+	id: tables.ssoProvider.id,
+	providerId: tables.ssoProvider.providerId,
+	providerType: tables.ssoProvider.providerType,
+	issuer: tables.ssoProvider.issuer,
+	domain: tables.ssoProvider.domain,
+	domainVerified: tables.ssoProvider.domainVerified,
+	pendingDomains: tables.ssoProvider.pendingDomains,
+	domainVerificationToken: tables.ssoProvider.domainVerificationToken,
+	enforced: tables.ssoProvider.enforced,
+	createdAt: tables.ssoProvider.createdAt,
+};
+
+interface ProviderRow {
+	id: string;
+	providerId: string;
+	providerType: "okta" | "entra" | "generic";
+	issuer: string;
+	domain: string;
+	domainVerified: boolean;
+	pendingDomains: string | null;
+	domainVerificationToken: string | null;
+	enforced: boolean;
+	createdAt: Date;
+}
+
+/** Matches a provider row whose domain state still equals `state`. */
+function matchesDomainState(state: {
+	domain: string;
+	domainVerified: boolean;
+	pendingDomains: string | null;
+}) {
+	return and(
+		eq(tables.ssoProvider.domain, state.domain),
+		eq(tables.ssoProvider.domainVerified, state.domainVerified),
+		state.pendingDomains === null
+			? isNull(tables.ssoProvider.pendingDomains)
+			: eq(tables.ssoProvider.pendingDomains, state.pendingDomains),
+	);
+}
+
+// Never expose the token on its own; it only appears inside the TXT records
+// the org must publish.
+function toProviderResponse({ domainVerificationToken, ...row }: ProviderRow) {
+	return {
+		...row,
+		verificationRecords: verificationRecordsFor(row, domainVerificationToken),
+		...samlEndpoints(row.providerId),
+	};
+}
 
 const registerBodySchema = z.object({
 	organizationId: z.string().trim().min(1),
@@ -413,24 +495,30 @@ sso.openapi(register, async (c) => {
 		rethrowAsHttpException(error);
 	}
 
+	// The plugin refuses SAML sign-in through unverified providers and only
+	// implicitly links logins to existing users on verified domains. On the
+	// hosted service the connection stays unverified until the org proves it
+	// owns every domain via DNS (see verify-domain below); self-hosted installs
+	// trust their org admins and verify at registration.
+	const required = isSsoDomainVerificationRequired();
+	const domainState = planSsoDomains({
+		requested: normalizedDomain.split(","),
+		current: null,
+		required,
+	});
 	const [provider] = await db
 		.update(tables.ssoProvider)
-		// `domainVerified: true`: the plugin refuses SAML sign-in for unverified
-		// providers and only implicitly links logins to existing (e.g. SCIM-
-		// provisioned) users on verified domains. Registration is restricted to
-		// org admins wiring up their own IdP, so treat that as verification
-		// rather than running the plugin's DNS-TXT flow.
-		.set({ organizationId, providerType, enforced, domainVerified: true })
+		.set({
+			organizationId,
+			providerType,
+			enforced,
+			...domainState,
+			domainVerificationToken: required
+				? generateDomainVerificationToken()
+				: null,
+		})
 		.where(eq(tables.ssoProvider.providerId, providerId))
-		.returning({
-			id: tables.ssoProvider.id,
-			providerId: tables.ssoProvider.providerId,
-			providerType: tables.ssoProvider.providerType,
-			issuer: tables.ssoProvider.issuer,
-			domain: tables.ssoProvider.domain,
-			enforced: tables.ssoProvider.enforced,
-			createdAt: tables.ssoProvider.createdAt,
-		});
+		.returning(providerColumns);
 
 	// The org-stamping update matched no row: the plugin didn't persist the
 	// provider as expected. Clean up any orphaned, unassigned row it may have
@@ -452,8 +540,10 @@ sso.openapi(register, async (c) => {
 
 	// Members SCIM provisioned before this connection existed were created
 	// unverified; verify the ones on its domains so their first SAML login can
-	// link.
-	await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
+	// link. On the hosted service this waits for DNS proof (verify-domain).
+	if (provider.domainVerified) {
+		await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
+	}
 
 	// Seed a reasonable default per-developer API key cap for the org. Only set
 	// it when the org hasn't already configured its own default developer budget,
@@ -482,7 +572,7 @@ sso.openapi(register, async (c) => {
 	// New SSO teams start with a $500/month default per-developer spend cap.
 	await seedSsoTeamDefaultDeveloperBudget(organizationId, user.id);
 
-	return c.json({ provider: { ...provider, metadataUrl, acsUrl } }, 201);
+	return c.json({ provider: toProviderResponse(provider) }, 201);
 });
 
 const list = createRoute({
@@ -519,18 +609,16 @@ sso.openapi(list, async (c) => {
 			providerType: true,
 			issuer: true,
 			domain: true,
+			domainVerified: true,
+			pendingDomains: true,
+			domainVerificationToken: true,
 			enforced: true,
 			createdAt: true,
 		},
 		orderBy: { createdAt: "desc" },
 	});
 
-	return c.json({
-		providers: rows.map((row) => ({
-			...row,
-			...samlEndpoints(row.providerId),
-		})),
-	});
+	return c.json({ providers: rows.map(toProviderResponse) });
 });
 
 const removeProvider = createRoute({
@@ -649,7 +737,13 @@ sso.openapi(updateProvider, async (c) => {
 			providerId: { eq: providerId },
 			organizationId: { eq: organizationId },
 		},
-		columns: { enforced: true, domain: true },
+		columns: {
+			enforced: true,
+			domain: true,
+			domainVerified: true,
+			pendingDomains: true,
+			domainVerificationToken: true,
+		},
 	});
 	if (!current) {
 		throw new HTTPException(404, { message: "SSO provider not found" });
@@ -661,29 +755,51 @@ sso.openapi(updateProvider, async (c) => {
 		);
 	}
 
+	// A changed domain list keeps the domains this connection already proved;
+	// any new domain waits for DNS proof (pendingDomains) before it grants trust.
+	const required = isSsoDomainVerificationRequired();
+	const domainState =
+		normalizedDomain === undefined
+			? undefined
+			: planSsoDomains({
+					requested: normalizedDomain.split(","),
+					current,
+					required,
+				});
+	const needsToken =
+		domainState !== undefined &&
+		domainsAwaitingVerification(domainState).length > 0 &&
+		!current.domainVerificationToken;
+
 	const [provider] = await db
 		.update(tables.ssoProvider)
 		.set({
 			...(enforced === undefined ? {} : { enforced }),
-			...(normalizedDomain === undefined ? {} : { domain: normalizedDomain }),
+			...(domainState ?? {}),
+			...(needsToken
+				? { domainVerificationToken: generateDomainVerificationToken() }
+				: {}),
 		})
 		.where(
 			and(
 				eq(tables.ssoProvider.providerId, providerId),
 				eq(tables.ssoProvider.organizationId, organizationId),
+				// The plan was computed from `current`; a verification that landed
+				// in between must not be overwritten by a stale plan.
+				domainState === undefined ? undefined : matchesDomainState(current),
 			),
 		)
-		.returning({
-			id: tables.ssoProvider.id,
-			providerId: tables.ssoProvider.providerId,
-			providerType: tables.ssoProvider.providerType,
-			issuer: tables.ssoProvider.issuer,
-			domain: tables.ssoProvider.domain,
-			enforced: tables.ssoProvider.enforced,
-			createdAt: tables.ssoProvider.createdAt,
+		.returning(providerColumns);
+	if (!provider) {
+		throw new HTTPException(409, {
+			message:
+				"The SSO connection changed while it was being saved. Reload and try again.",
 		});
+	}
 
-	if (normalizedDomain !== undefined) {
+	// `domain` only holds proven domains while the connection is verified;
+	// pending ones are covered once verify-domain completes.
+	if (normalizedDomain !== undefined && provider.domainVerified) {
 		await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
 	}
 
@@ -701,14 +817,151 @@ sso.openapi(updateProvider, async (c) => {
 					: { enforced: { old: current.enforced, new: enforced } }),
 				...(normalizedDomain === undefined
 					? {}
-					: { domain: { old: current.domain, new: normalizedDomain } }),
+					: {
+							domain: { old: current.domain, new: provider.domain },
+							pendingDomains: {
+								old: current.pendingDomains,
+								new: provider.pendingDomains,
+							},
+							domainVerified: {
+								old: current.domainVerified,
+								new: provider.domainVerified,
+							},
+						}),
 			},
 		},
 	});
 
-	return c.json({
-		provider: { ...provider, ...samlEndpoints(provider.providerId) },
+	return c.json({ provider: toProviderResponse(provider) });
+});
+
+const verifyDomain = createRoute({
+	method: "post",
+	path: "/providers/{providerId}/verify-domain",
+	request: {
+		params: z.object({ providerId: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z.object({ organizationId: z.string().trim().min(1) }),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: z.object({ provider: providerSchema }) },
+			},
+			description:
+				"Every awaiting domain publishes its TXT record; the connection's domains are verified.",
+		},
+	},
+});
+
+sso.openapi(verifyDomain, async (c) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { providerId } = c.req.valid("param");
+	const { organizationId } = c.req.valid("json");
+
+	await assertEnterpriseOrgAccess(user.id, organizationId);
+
+	const current = await db.query.ssoProvider.findFirst({
+		where: {
+			providerId: { eq: providerId },
+			organizationId: { eq: organizationId },
+		},
+		columns: {
+			id: true,
+			domain: true,
+			domainVerified: true,
+			pendingDomains: true,
+			domainVerificationToken: true,
+		},
 	});
+	if (!current) {
+		throw new HTTPException(404, { message: "SSO provider not found" });
+	}
+
+	const awaiting = domainsAwaitingVerification(current);
+	if (awaiting.length === 0) {
+		throw new HTTPException(409, {
+			message: "Every domain of this SSO connection is already verified",
+		});
+	}
+	const token = current.domainVerificationToken;
+	if (!token) {
+		throw new HTTPException(409, {
+			message:
+				"This SSO connection has no verification token. Save its domains again to create one.",
+		});
+	}
+
+	const results = await Promise.all(
+		awaiting.map(async (domain) => ({
+			domain,
+			ok: await hasVerificationRecord(domain, token),
+		})),
+	);
+	const failed = results.filter((r) => !r.ok).map((r) => r.domain);
+	if (failed.length > 0) {
+		throw new HTTPException(400, {
+			message: `No matching DNS TXT record found for: ${failed
+				.map(verificationRecordName)
+				.join(
+					", ",
+				)}. DNS changes can take a few minutes to propagate; try again shortly.`,
+		});
+	}
+
+	const next = completeSsoDomainVerification(current);
+	// Serialize verifications so two orgs proving the same domain at once can't
+	// both pass the claim check, then guard on the state we verified so a
+	// concurrent domain edit can't slip an unproven domain in.
+	const provider = await db.transaction(async (tx) => {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext('sso-domain-verification'))`,
+		);
+		// Another org may have proven the same domain since this one was claimed.
+		await assertSsoDomainsUnclaimed(awaiting, organizationId);
+		const [updated] = await tx
+			.update(tables.ssoProvider)
+			.set(next)
+			.where(
+				and(eq(tables.ssoProvider.id, current.id), matchesDomainState(current)),
+			)
+			.returning(providerColumns);
+		return updated;
+	});
+	if (!provider) {
+		throw new HTTPException(409, {
+			message:
+				"The SSO connection changed while its domains were being verified. Reload and try again.",
+		});
+	}
+
+	await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
+
+	await logAuditEvent({
+		organizationId,
+		userId: user.id,
+		action: "sso_provider.verify_domain",
+		resourceType: "sso_provider",
+		resourceId: provider.id,
+		metadata: {
+			resourceName: providerId,
+			changes: {
+				domain: { old: current.domain, new: provider.domain },
+				domainVerified: { old: current.domainVerified, new: true },
+			},
+		},
+	});
+
+	return c.json({ provider: toProviderResponse(provider) });
 });
 
 const roleMappingSchema = z.object({
