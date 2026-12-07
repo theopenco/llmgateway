@@ -45,6 +45,7 @@ export const carrierProfileFields = {
 	// 0 = none, 1 = Type I, 2 = Type II.
 	soc2: z.union([z.literal(0), z.literal(1), z.literal(2)]),
 	iso27001: z.boolean(),
+	hipaa: z.boolean(),
 };
 
 export type CarrierProfileKey = keyof typeof carrierProfileFields;
@@ -70,6 +71,7 @@ export const PROFILE_RECOMMENDED_KEYS = [
 const PROFILE_KEYS: readonly CarrierProfileKey[] = [
 	...PROFILE_REQUIRED_KEYS,
 	...PROFILE_RECOMMENDED_KEYS,
+	"hipaa",
 ];
 
 /** Links and identity every carrier maintains itself. */
@@ -101,6 +103,7 @@ export const PROFILE_COMPLIANCE_KEYS = [
 	"gdpr",
 	"soc2",
 	"iso27001",
+	"hipaa",
 ] as const satisfies readonly CarrierProfileKey[];
 
 const LINK_KEYS: readonly CarrierProfileKey[] = PROFILE_LINK_KEYS;
@@ -118,6 +121,7 @@ const PROFILE_LABELS: Record<CarrierProfileKey, string> = {
 	gdpr: "GDPR status",
 	soc2: "SOC 2 status",
 	iso27001: "ISO 27001 status",
+	hipaa: "HIPAA status",
 };
 
 /** Every field optional — what a claim may submit at filing time. */
@@ -153,6 +157,7 @@ export const carrierProfilePatchSchema = z.object({
 	gdpr: carrierProfileFields.gdpr.nullish(),
 	soc2: carrierProfileFields.soc2.nullish(),
 	iso27001: carrierProfileFields.iso27001.nullish(),
+	hipaa: carrierProfileFields.hipaa.nullish(),
 });
 
 export const carrierProfileSchema = z.object({
@@ -168,6 +173,7 @@ export const carrierProfileSchema = z.object({
 	gdpr: z.boolean().nullable(),
 	soc2: z.union([z.literal(0), z.literal(1), z.literal(2)]).nullable(),
 	iso27001: z.boolean().nullable(),
+	hipaa: z.boolean().nullable(),
 });
 
 export type CarrierProfile = z.infer<typeof carrierProfileSchema>;
@@ -198,6 +204,7 @@ const EMPTY_PROFILE: CarrierProfile = {
 	gdpr: null,
 	soc2: null,
 	iso27001: null,
+	hipaa: null,
 };
 
 function soc2Value(value: number | null | undefined): CarrierProfile["soc2"] {
@@ -225,6 +232,7 @@ export function staticCarrierProfile(providerId: string): CarrierProfile {
 		// In the catalogue an explicit null soc2 means "not certified".
 		soc2: policy && policy.soc2 !== undefined ? (policy.soc2 ?? 0) : null,
 		iso27001: policy?.iso27001 ?? null,
+		hipaa: policy?.hipaa ?? null,
 	};
 }
 
@@ -252,6 +260,7 @@ function ownProfile(row: ProfileColumns): CarrierProfile {
 		gdpr: row.gdpr,
 		soc2: soc2Value(row.soc2),
 		iso27001: row.iso27001,
+		hipaa: row.hipaa,
 	};
 }
 
@@ -397,7 +406,12 @@ export function assertNoRequiredCleared(
 /** The certifications a catalogue claim declared, or null when it kept all reviewed. */
 function declaredCompliance(own: CarrierProfile) {
 	return PROFILE_COMPLIANCE_KEYS.some((key) => own[key] !== null)
-		? { gdpr: own.gdpr, soc2: own.soc2, iso27001: own.iso27001 }
+		? {
+				gdpr: own.gdpr,
+				soc2: own.soc2,
+				iso27001: own.iso27001,
+				hipaa: own.hipaa,
+			}
 		: null;
 }
 
@@ -435,6 +449,7 @@ export function publicAirsideProfile(row: ClaimProfileColumns) {
 			gdpr: own.gdpr,
 			soc2: own.soc2,
 			iso27001: own.iso27001,
+			hipaa: own.hipaa,
 		},
 		compliance: null,
 	};
@@ -455,6 +470,7 @@ export const publicAirsideProfileSchema = z.object({
 			gdpr: z.boolean().nullable(),
 			soc2: z.union([z.literal(0), z.literal(1), z.literal(2)]).nullable(),
 			iso27001: z.boolean().nullable(),
+			hipaa: z.boolean().nullable(),
 		})
 		.nullable(),
 	/** Certifications a catalogue provider declared over its reviewed policy. */
@@ -463,6 +479,7 @@ export const publicAirsideProfileSchema = z.object({
 			gdpr: z.boolean().nullable(),
 			soc2: z.union([z.literal(0), z.literal(1), z.literal(2)]).nullable(),
 			iso27001: z.boolean().nullable(),
+			hipaa: z.boolean().nullable(),
 		})
 		.nullable(),
 });

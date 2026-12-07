@@ -310,7 +310,7 @@ export default function TermsPage() {
 				rolled-over allowance. Max includes two Reset Passes per billing cycle;
 				Lite and Pro include none.
 			</p>
-			<div className="overflow-x-auto">
+			<div className="relative overflow-x-auto">
 				<table className="w-full text-left [&_th]:px-3 [&_th]:py-2 [&_td]:px-3 [&_td]:py-2 [&_tr]:border-b [&_tr]:border-border">
 					<caption className="mb-3 text-left font-medium text-foreground">
 						DevPass allowances and Reset Pass benefits

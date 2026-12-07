@@ -185,7 +185,7 @@ export default function NotificationsPage() {
 								</p>
 							) : (
 								<div className="divide-y">
-									<div className="text-muted-foreground grid grid-cols-[1fr_60px_60px] gap-3 pb-3 text-center text-xs">
+									<div className="text-muted-foreground grid grid-cols-[minmax(0,1fr)_52px_52px] gap-2 pb-3 sm:grid-cols-[minmax(0,1fr)_60px_60px] sm:gap-3 text-center text-xs">
 										<span />
 										<span>In-app</span>
 										<span>Email</span>
@@ -199,7 +199,7 @@ export default function NotificationsPage() {
 										return (
 											<div
 												key={preference.category}
-												className="grid grid-cols-[1fr_60px_60px] items-start gap-3 py-4"
+												className="grid grid-cols-[minmax(0,1fr)_52px_52px] items-start gap-2 py-4 sm:grid-cols-[minmax(0,1fr)_60px_60px] sm:gap-3"
 											>
 												<div className="space-y-1">
 													<p className="text-sm font-medium">{copy.title}</p>

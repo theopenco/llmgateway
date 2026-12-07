@@ -262,9 +262,11 @@ const PROVIDER_DEFAULT_BASE_URLS: Partial<Record<ProviderId, string>> = {
 	fireworks: "https://api.fireworks.ai/inference",
 	baidu: "https://api.baiduqianfan.ai",
 	atria: "https://api.atria-asi.ai",
+	hetzner: "https://inference.hetzner.com",
 	tencent: "https://tokenhub-intl.tencentcloudmaas.com",
 	typesafe: "https://api.typesafe.ai",
 	"fal-ai": "https://queue.fal.run",
+	atlascloud: "https://api.atlascloud.ai",
 };
 
 /**
@@ -500,6 +502,7 @@ export function getProviderEndpoint(
 			case "xiaomi":
 			case "runpod":
 			case "fal-ai":
+			case "atlascloud":
 				url =
 					envValueOrDefault(
 						provider,
@@ -1108,6 +1111,7 @@ export function getProviderEndpoint(
 		case "xiaomi":
 		case "atria":
 		case "cloudflare":
+		case "hetzner":
 		case "custom":
 		default:
 			return `${url}/v1/chat/completions`;

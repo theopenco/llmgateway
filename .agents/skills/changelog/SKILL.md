@@ -1,6 +1,6 @@
 ---
 name: changelog
-description: Write a new LLM Gateway changelog entry. Use when the user says "changelog", "changelog entry", "write a changelog", "add a changelog", "announce this feature", or asks to document a shipped feature for the public changelog. Produces the dated markdown file under apps/ui/src/content/changelog plus a gpt-image-2 prompt for the OpenGraph image.
+description: Required for any changelog entry or announcement. Write a new LLM Gateway changelog entry. Use when the user says "changelog", "changelog entry", "write a changelog", "add a changelog", "announce this feature", or asks to document a shipped feature for the public changelog. Produces the dated markdown file under apps/ui/src/content/changelog plus a gpt-image-2 prompt for the OpenGraph image.
 ---
 
 # Changelog
@@ -90,6 +90,7 @@ Read the two or three most recent files in `apps/ui/src/content/changelog/` befo
 - **Close with a footer link line**: a verified docs link and one verified
   secondary CTA, separated by `|` and bolded.
 - Keep section headers in `##`. Keep it scannable — short paragraphs, bullets for lists of behaviors.
+- Never name customers or cite revenue, spend, signup or traffic figures (AGENTS.md "Public repository"), and never hardcode model or provider lists (AGENTS.md "Documentation").
 
 ## Step 3 — Produce the OpenGraph image prompt
 
@@ -128,8 +129,9 @@ no logos, no UI chrome.
 Save the background to: /tmp/<slug>-bg.png
 ````
 
-Generate the background with gpt-image-2, then composite the official aligned
-lockup using the same helper as blog posts:
+Generate the background with gpt-image-2 as in the `blog` skill, reading
+`LLM_GATEWAY_API_KEY` from the environment; never ask the user to paste a key.
+Then composite the official aligned lockup using the same helper as blog posts:
 
 ```bash
 .agents/skills/blog/scripts/composite-logo.sh \
@@ -152,4 +154,4 @@ pnpm format
 pnpm exec turbo run build --filter=ui
 ```
 
-`pnpm format` normalizes the markdown; the `ui` build fails if the frontmatter doesn't match the content-collections schema. Then commit (conventional commit, ≤50-char title), e.g. `docs(changelog): add custom model catalog entry`.
+`pnpm format` normalizes the markdown; the `ui` build fails if the frontmatter doesn't match the content-collections schema. Commit only when asked (conventional commit, ≤50-char title), e.g. `docs(changelog): add custom model catalog entry`.

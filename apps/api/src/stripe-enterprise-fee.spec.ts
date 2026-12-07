@@ -10,7 +10,17 @@ import {
 import { deleteAll } from "./testing.js";
 
 import type * as PaymentsModule from "./routes/payments.js";
+import type * as InvoiceModule from "./utils/invoice.js";
 import type Stripe from "stripe";
+
+const invoiceMock = vi.hoisted(() => ({
+	generateAndEmailInvoice: vi.fn(),
+}));
+
+vi.mock("./utils/invoice.js", async (importOriginal) => ({
+	...(await importOriginal<typeof InvoiceModule>()),
+	generateAndEmailInvoice: invoiceMock.generateAndEmailInvoice,
+}));
 
 const stripeMock = vi.hoisted(() => ({
 	products: { retrieve: vi.fn() },
@@ -197,6 +207,77 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 		expect(rows).toHaveLength(1);
 	});
 
+	test("emails one invoice with the Stripe invoice lines", async () => {
+		const line = makeInvoice().lines.data[0];
+		const invoice = makeInvoice({
+			lines: {
+				data: [
+					{ ...line, description: "Enterprise subscription", amount: 200000 },
+					{ ...line, description: "Card payment fee", amount: 10000 },
+				],
+			},
+		});
+
+		await handleInvoicePaymentSucceeded(paidEvent(invoice));
+		await handleInvoicePaymentSucceeded(paidEvent(invoice));
+
+		const row = await db.query.transaction.findFirst({
+			where: { stripeInvoiceId: { eq: INVOICE_ID } },
+		});
+		expect(invoiceMock.generateAndEmailInvoice).toHaveBeenCalledTimes(1);
+		expect(invoiceMock.generateAndEmailInvoice).toHaveBeenCalledWith(
+			expect.objectContaining({
+				invoiceNumber: row?.id,
+				invoiceDate: new Date(PAID_AT * 1000),
+				organizationId: ORG_ID,
+				organizationName: "Enterprise Co",
+				billingEmail: "billing@enterprise.test",
+				currency: "USD",
+				lineItems: [
+					{ description: "Enterprise subscription", amount: 2000 },
+					{ description: "Card payment fee", amount: 100 },
+				],
+			}),
+		);
+	});
+
+	test("invoices the amount paid as one line when the Stripe lines do not add up", async () => {
+		const line = makeInvoice().lines.data[0];
+		await handleInvoicePaymentSucceeded(
+			paidEvent(
+				makeInvoice({
+					lines: {
+						data: [{ ...line, description: undefined, amount: 250000 }],
+					},
+				}),
+			),
+		);
+
+		expect(invoiceMock.generateAndEmailInvoice).toHaveBeenCalledWith(
+			expect.objectContaining({
+				lineItems: [
+					{
+						description: "Enterprise license fee (Stripe invoice)",
+						amount: 2100,
+					},
+				],
+			}),
+		);
+	});
+
+	test("still records the fee when the invoice email fails", async () => {
+		invoiceMock.generateAndEmailInvoice.mockRejectedValueOnce(
+			new Error("smtp down"),
+		);
+
+		await handleInvoicePaymentSucceeded(paidEvent(makeInvoice()));
+
+		const rows = await db.query.transaction.findMany({
+			where: { stripeInvoiceId: { eq: INVOICE_ID } },
+		});
+		expect(rows).toHaveLength(1);
+	});
+
 	test("detects the fee from invoice metadata and prefers the invoice description", async () => {
 		stripeMock.products.retrieve.mockResolvedValue({
 			id: PRODUCT_ID,
@@ -363,6 +444,9 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 		stripeMock.invoicePayments.list.mockResolvedValue({
 			data: [{ invoice: INVOICE_ID }],
 		});
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [{ id: "re_enterprise_002", amount: 50000, reason: null }],
+		});
 		const warn = vi.spyOn(logger, "warn");
 		const error = vi.spyOn(logger, "error");
 
@@ -383,13 +467,30 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 			expect.objectContaining({ paymentIntentId: "pi_second_payment" }),
 		);
 		expect(error).not.toHaveBeenCalled();
-		expect(stripeMock.refunds.list).not.toHaveBeenCalled();
+		const fee = await db.query.transaction.findFirst({
+			where: { type: { eq: "enterprise_license_fee" } },
+		});
+		const refund = await db.query.transaction.findFirst({
+			where: { type: { eq: "credit_refund" } },
+		});
+		expect(refund).toMatchObject({
+			organizationId: ORG_ID,
+			amount: "500",
+			stripeRefundId: "re_enterprise_002",
+			stripePaymentIntentId: "pi_second_payment",
+			relatedTransactionId: fee?.id,
+		});
 		warn.mockRestore();
 		error.mockRestore();
 	});
 
-	test("a refund leaves credits alone and does not record a credit refund", async () => {
-		await handleInvoicePaymentSucceeded(paidEvent(makeInvoice()));
+	test("converts a zero-decimal currency refund with its minor units", async () => {
+		await handleInvoicePaymentSucceeded(
+			paidEvent(makeInvoice({ currency: "jpy" })),
+		);
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [{ id: "re_enterprise_jpy", amount: 210000, reason: null }],
+		});
 
 		await handleChargeRefunded({
 			data: {
@@ -403,14 +504,81 @@ describe("handleInvoicePaymentSucceeded — enterprise license fee", () => {
 			},
 		} as unknown as Stripe.ChargeRefundedEvent);
 
+		const refund = await db.query.transaction.findFirst({
+			where: { type: { eq: "credit_refund" } },
+		});
+		expect(refund).toMatchObject({ amount: "210000", currency: "JPY" });
+		const creditNote = invoiceMock.generateAndEmailInvoice.mock.calls.find(
+			([data]) => data.documentType === "credit_note",
+		);
+		expect(creditNote?.[0]).toMatchObject({ refundPercentage: 100 });
+	});
+
+	test("a refund emails a credit note and leaves credits alone", async () => {
+		await handleInvoicePaymentSucceeded(paidEvent(makeInvoice()));
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [
+				{
+					id: "re_enterprise_001",
+					amount: 210000,
+					reason: "requested_by_customer",
+				},
+			],
+		});
+		const event = {
+			data: {
+				object: {
+					id: "ch_enterprise_001",
+					payment_intent: PI_ID,
+					amount: 210000,
+					amount_refunded: 210000,
+					refunded: true,
+				},
+			},
+		} as unknown as Stripe.ChargeRefundedEvent;
+
+		// A retried webhook must not record or email the refund twice.
+		await handleChargeRefunded(event);
+		await handleChargeRefunded(event);
+
 		const rows = await db.query.transaction.findMany({
 			where: { organizationId: { eq: ORG_ID } },
 		});
-		expect(rows.map((row) => row.type)).toEqual(["enterprise_license_fee"]);
+		expect(rows.map((row) => row.type).sort()).toEqual([
+			"credit_refund",
+			"enterprise_license_fee",
+		]);
+		const fee = rows.find((row) => row.type === "enterprise_license_fee");
+		const refund = rows.find((row) => row.type === "credit_refund");
+		expect(refund).toMatchObject({
+			amount: "2100",
+			currency: "USD",
+			relatedTransactionId: fee?.id,
+			refundReason: "requested_by_customer",
+		});
+		expect(Number(refund?.creditAmount)).toBe(0);
 		const org = await db.query.organization.findFirst({
 			where: { id: { eq: ORG_ID } },
 		});
 		expect(org?.credits).toBe("25");
-		expect(stripeMock.refunds.list).not.toHaveBeenCalled();
+
+		const creditNotes = invoiceMock.generateAndEmailInvoice.mock.calls.filter(
+			([data]) => data.documentType === "credit_note",
+		);
+		expect(creditNotes).toHaveLength(1);
+		expect(creditNotes[0]?.[0]).toMatchObject({
+			invoiceNumber: refund?.id,
+			organizationId: ORG_ID,
+			billingEmail: "billing@enterprise.test",
+			currency: "USD",
+			originalAmount: 2100,
+			refundPercentage: 100,
+			lineItems: [
+				{
+					description: "Refund — Enterprise license — December 2026",
+					amount: -2100,
+				},
+			],
+		});
 	});
 });

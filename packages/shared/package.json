@@ -55,6 +55,11 @@
 			"import": "./dist/enterprise-license.js",
 			"default": "./dist/enterprise-license.js"
 		},
+		"./enterprise-contact": {
+			"types": "./dist/enterprise-contact.d.ts",
+			"import": "./dist/enterprise-contact.js",
+			"default": "./dist/enterprise-contact.js"
+		},
 		"./enterprise-features": {
 			"types": "./dist/enterprise-features.d.ts",
 			"import": "./dist/enterprise-features.js",

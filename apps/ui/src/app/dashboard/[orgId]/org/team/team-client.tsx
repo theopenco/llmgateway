@@ -894,7 +894,7 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 								{showUsage ? ", and track usage per member" : ""}.
 							</p>
 						</div>
-						<div className="flex items-center gap-2">
+						<div className="flex flex-wrap items-center gap-2">
 							{showUsage && (
 								<>
 									<UsageModeSelector />

@@ -228,7 +228,7 @@ export function DateRangePicker({ buildUrl, path }: DateRangePickerProps) {
 			<PopoverTrigger asChild>
 				<button
 					type="button"
-					className="border-input hover:bg-accent hover:text-accent-foreground flex h-9 items-center gap-2 rounded-md border px-3 py-2 text-sm transition-colors"
+					className="border-input hover:bg-accent hover:text-accent-foreground flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-md border px-3 py-2 text-sm transition-colors"
 				>
 					{triggerLabel}
 					<ChevronDownIcon className="h-4 w-4 opacity-50" />
@@ -250,7 +250,9 @@ export function DateRangePicker({ buildUrl, path }: DateRangePickerProps) {
 								autoFocus
 								value={search}
 								onChange={(e) => setSearch(e.target.value)}
-								className="h-8 rounded-none border-0 border-b-2 border-primary bg-transparent px-0 shadow-none focus-visible:ring-0"
+								placeholder="Search ranges"
+								aria-label="Search date ranges"
+								className="h-8 rounded-none border-0 border-b-2 border-primary bg-transparent px-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
 							/>
 						</div>
 						<div className="max-h-72 overflow-y-auto pb-1">

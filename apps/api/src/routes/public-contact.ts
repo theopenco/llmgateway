@@ -23,6 +23,13 @@ import {
 	replyToEmail,
 } from "@llmgateway/shared/email";
 import { normalizeEmail } from "@llmgateway/shared/email-unsubscribe";
+import {
+	ACCEPTED_ENTERPRISE_CONTACT_SEATS,
+	ENTERPRISE_CONTACT_NEEDS,
+	enterpriseContactFreePlanReason,
+	enterpriseContactNeedLabels,
+	normalizeEnterpriseContactSeats,
+} from "@llmgateway/shared/enterprise-contact";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -37,6 +44,11 @@ const contactFormSchema = z.object({
 	email: z.string().email("Invalid email address"),
 	country: z.string().min(1, "Please select a country").max(100).optional(),
 	size: z.string().min(1, "Please select company size").max(100),
+	seats: z.enum(ACCEPTED_ENTERPRISE_CONTACT_SEATS).optional(),
+	needs: z
+		.array(z.enum(ENTERPRISE_CONTACT_NEEDS))
+		.max(ENTERPRISE_CONTACT_NEEDS.length)
+		.optional(),
 	deployment: z.enum(["self_host", "cloud", "not_sure"]).optional(),
 	message: z.string().max(5000).optional(),
 	honeypot: z.string().max(1000).optional(),
@@ -195,6 +207,8 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 		country:
 			body.country ?? getCountryFromHeaders(c.req.raw.headers) ?? "Unknown",
 		message: body.message?.trim() ?? "",
+		seats: body.seats ? normalizeEnterpriseContactSeats(body.seats) : undefined,
+		needs: body.needs ? [...new Set(body.needs)] : undefined,
 	};
 	const ipAddress = getClientIpFromContext(c);
 	const userAgent = c.req.header("User-Agent") ?? null;
@@ -227,6 +241,8 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 				email: validatedData.email,
 				country: validatedData.country,
 				size: validatedData.size,
+				seats: validatedData.seats ?? null,
+				needs: validatedData.needs ?? null,
 				deployment: validatedData.deployment ?? null,
 				message: validatedData.message,
 				honeypot: validatedData.honeypot ?? null,
@@ -274,6 +290,19 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 				400,
 			);
 		}
+	}
+
+	// The form already points these teams to the free plan instead of a call.
+	if (enterpriseContactFreePlanReason(validatedData)) {
+		await updateSubmissionStatus(submission.id, "rejected", "free_plan_fit");
+		return c.json(
+			{
+				success: false,
+				message:
+					"LLM Gateway is free for what you need. Sign up at llmgateway.io to get started.",
+			},
+			400,
+		);
 	}
 
 	if (!(await checkRateLimit(rateLimitKey))) {
@@ -381,6 +410,7 @@ publicContact.openapi(submitEnterpriseContact, async (c) => {
 
 function buildSalesEmailHtml(submission: Submission): string {
 	const deployment = deploymentLabel(submission.deployment ?? undefined);
+	const needs = enterpriseContactNeedLabels(submission.needs).join(", ");
 	return `
 		<html>
 			<head>
@@ -419,6 +449,24 @@ function buildSalesEmailHtml(submission: Submission): string {
 						<div class="label">Company Size:</div>
 						<div class="value">${escapeHtml(submission.size)}</div>
 					</div>
+
+					${
+						submission.seats
+							? `<div class="field">
+						<div class="label">Seats:</div>
+						<div class="value">${escapeHtml(submission.seats)}</div>
+					</div>`
+							: ""
+					}
+
+					${
+						needs
+							? `<div class="field">
+						<div class="label">Looking for:</div>
+						<div class="value">${escapeHtml(needs)}</div>
+					</div>`
+							: ""
+					}
 
 					${
 						deployment
@@ -483,6 +531,8 @@ async function deliverToSales(submission: Submission): Promise<void> {
 		email: submission.email,
 		country: submission.country,
 		size: submission.size,
+		seats: submission.seats,
+		needs: enterpriseContactNeedLabels(submission.needs).join(", ") || null,
 		deployment: deploymentLabel(submission.deployment ?? undefined),
 		message: submission.message,
 		ipAddress: submission.ipAddress,

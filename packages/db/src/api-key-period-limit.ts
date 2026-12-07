@@ -20,6 +20,15 @@ export const apiKeyPeriodDurationMaxValues: Record<
 
 type UsageValue = number | string | null | undefined;
 
+const ONE_HOUR_MS = 60 * 60 * 1000;
+const ONE_DAY_MS = 24 * ONE_HOUR_MS;
+const ONE_WEEK_MS = 7 * ONE_DAY_MS;
+const FIXED_UNIT_MS = {
+	hour: ONE_HOUR_MS,
+	day: ONE_DAY_MS,
+	week: ONE_WEEK_MS,
+} as const;
+
 export interface ApiKeyPeriodLimitFields {
 	periodUsageLimit: string | null;
 	periodUsageDurationValue: number | null;
@@ -144,4 +153,45 @@ export function getApiKeyCurrentPeriodState(
 		startedAt: fields.currentPeriodStartedAt,
 		resetAt,
 	};
+}
+
+/**
+ * Start of the hourly-bucket window a member or project period budget sums
+ * over: the current (partial) hour plus the preceding full hours, spanning
+ * exactly `value` units. The hour is floored so the window, and any cache key
+ * built from it, rotates at most once per hour. Hourly stats are UTC buckets,
+ * so the math is UTC: a day is always 24 buckets, whatever the process TZ.
+ */
+export function getHourlyBudgetWindowStart(
+	value: number,
+	unit: ApiKeyPeriodDurationUnit,
+	now: Date = new Date(),
+): Date {
+	const flooredHour = new Date(now);
+	flooredHour.setUTCMinutes(0, 0, 0);
+	const windowStart = new Date(flooredHour);
+	switch (unit) {
+		case "hour":
+		case "day":
+		case "week": {
+			const spanMs = value * FIXED_UNIT_MS[unit];
+			windowStart.setTime(flooredHour.getTime() - spanMs);
+			break;
+		}
+		case "month": {
+			const dayOfMonth = windowStart.getUTCDate();
+			windowStart.setUTCDate(1);
+			windowStart.setUTCMonth(windowStart.getUTCMonth() - value);
+			const lastDayOfTargetMonth = new Date(
+				Date.UTC(
+					windowStart.getUTCFullYear(),
+					windowStart.getUTCMonth() + 1,
+					0,
+				),
+			).getUTCDate();
+			windowStart.setUTCDate(Math.min(dayOfMonth, lastDayOfTargetMonth));
+			break;
+		}
+	}
+	return new Date(windowStart.getTime() + ONE_HOUR_MS);
 }

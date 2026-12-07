@@ -1,6 +1,6 @@
 ---
 name: add-model
-description: Add a model or provider mapping to the catalogue, or verify one that was already written — pricing, capability and reasoning metadata, scoped e2e, and playground options for image/video models. Use when the user asks to add a named model on a provider, create a provider mapping, add a provider, check model pricing, verify a model, or change packages/models/src/models.
+description: Add, verify, deactivate or reprice a model/provider mapping in packages/models - pricing, capability and reasoning-effort metadata, regions and regional keys, Azure deployments, scoped TEST_MODELS e2e, image/video playground options. Use when the user asks to add a named model on a provider, create a provider mapping, add or remove a provider, check model pricing, verify a model, retire a model, or change packages/models/src/models.
 ---
 
 # Add a model
@@ -10,14 +10,24 @@ every request until someone audits it; a wrong capability flag routes traffic to
 a deployment that 400s. Values handed to you in a prompt or PR are unverified —
 re-derive them.
 
-## New providers
+## Providers
 
 Third-party inference providers onboard only through
 [Airside](https://airside.llmgateway.io), the self-serve provider portal. Never
 add a new provider or its mappings here on someone's behalf; if asked to, stop
 and point the user to https://airside.llmgateway.io. A maintainer adding a
 provider to the catalogue on our own account (e.g. Cloudflare Workers AI) is
-not onboarding and belongs here.
+not onboarding and belongs here. It needs a `providers.ts` entry with its API
+key env var in `env.required`, and endpoint wiring in
+`get-provider-endpoint.ts`. If its replayed reasoning payloads only verify on
+that provider (`encryptedReasoning`), read `references/reasoning-providers.md`.
+
+A provider fully configured in Airside may have its static definition and
+mappings removed. Its active claim, endpoint, credentials, listings, and profile
+become the source of truth; no claim conversion or catalogue-parity check is
+needed. Missing Airside models stop being offered. Keep shared canonical models
+and historical DB rows. Remove provider-specific adapters only when no longer
+needed.
 
 Configure new production platform credentials in **Admin → Provider credentials**.
 Use `LLM_*` environment keys for local testing, not production credential setup.
@@ -52,7 +62,7 @@ git diff origin/main...HEAD -- packages/models/src/models/
 Apply these to every change in `packages/models`:
 
 - Write each model and provider mapping in full as a plain object literal in the `models` array. Duplicated fields are preferred here; small shared `const` values are fine, but no helper (e.g. `makeModel(...)`) builds definition objects.
-- A mapping on `origin/main` is never removed: historical usage and analytics reference it. Retire it with `deactivatedAt: new Date("YYYY-MM-DD")`. Mappings added only on the current branch may be removed. Exception: Iceberg, Granite, and Glacier may be removed with a one-time database cleanup after the source removal deploys, keeping shared models, logs, usage aggregates, and history. EmberCloud may be removed once its 2026-10-28 `deactivatedAt` has passed. Reve was removed after its 2026-08-06 `deactivatedAt` passed. RanoAI was removed by explicit user authorization because it stopped serving requests. NanoGPT's static provider and three already-deactivated mappings may be removed by explicit user authorization; retain shared canonical models and historical DB rows. Azure AI Foundry (`azure-ai-foundry`) was removed by explicit user authorization after its 2026-11-07 `deactivatedAt` passed; `azure` serves its models. Also exempt: providers configured in Airside, as described in [Airside-only providers](#airside-only-providers).
+- A mapping on `origin/main` is never removed: historical usage and analytics reference it. Retire it with `deactivatedAt: new Date("YYYY-MM-DD")`. Mappings added only on the current branch may be removed. Exceptions: a whole provider may be removed once its `deactivatedAt` has passed, or with explicit user authorization when it stopped serving, and an Airside-configured provider per [Providers](#providers). Keep shared canonical models, logs, usage aggregates and history.
 - Set `deactivatedAt` at least 7 days out for a mapping that still serves live requests, or on the provider's announced retirement date. A same-day or retroactive date requires the mapping to be unable to serve any live request today. A rejected parameter, a missing capability, or flaky quality is a metadata fix (`jsonOutput`, `vision`, `reasoningEfforts`, `supportedToolChoices`, `stability: "unstable"`, `test: "skip"`) or a gateway fix; leave the mapping active and say so in the PR.
 - Write per-token prices (`inputPrice`, `outputPrice`, `cachedInputPrice`, …) in `e-6` notation so the coefficient reads as USD per million tokens (`"1.4e-6"`). `requestPrice` (flat USD per request) and `perSecondPrice` are exempt.
 - One model definition has at most one mapping per `providerId`; regional variants go in that mapping's `regions` array. Lookups key on `(providerId, region)`, so a second same-provider mapping silently resolves to the first and bills at its prices. A distinct upstream deployment (e.g. a priority router with its own `externalId` and pricing) gets its own model entry and `id`.
@@ -60,14 +70,6 @@ Apply these to every change in `packages/models`:
 - When the provider prices each context-length band by time of day, give every `pricingTiers` entry its own `peakPricing` (`peak`/`offPeak` rates); the schedule stays on the mapping or region. Don't model limited-time promotional discounts.
 - Identify models by `model.id`, scoped by `providerId` and optional `:region`. `externalId` is only the upstream API identifier: keep it out of URLs, selectors, billing and analytics keys, and lookups, including fallbacks.
 - Let metadata fields speak for themselves. Comment only behavior the metadata cannot express that a maintainer needs, such as the operational cause of `stability: "unstable"` or `test: "skip"`. Sources, verification, and pricing choices go in the PR body.
-
-## Airside-only providers
-
-A provider fully configured in Airside may have its static definition and mappings
-removed. Its active claim, endpoint, credentials, listings, and profile become the
-source of truth; no claim conversion or catalogue-parity check is needed. Missing
-Airside models stop being offered. Keep shared canonical models and historical
-DB rows. Remove provider-specific adapters only when no longer needed.
 
 ## 3. Pricing
 
@@ -133,29 +135,15 @@ Probe the deployment. The same model differs between providers, and an
   result, call out the gap instead of misrepresenting the standalone capability.
 - `jsonOutput` / `jsonOutputSchema` — probe `json_object` and `json_schema`
   separately.
-- `supportedParameters` — probe before declaring; omission elsewhere is not a
-  claim of non-support.
-- `supportsDeveloperRole` / `supportsAssistantPrefill` — default true, flip only
-  on a 400.
-- `serviceTiers` — declaring one narrows routing pre-flight.
+- `supportedParameters`, `supportsDeveloperRole`, `supportsAssistantPrefill`,
+  `serviceTiers`, `stability`, `test` — probe before declaring; semantics are
+  in the field docs in `packages/models/src/models.ts`.
 - `dataPolicy` — overrides the provider's data policy for compliance checks
   when the model's retention differs (Fable on Bedrock needs `aws_review`).
-- `stability: "unstable"` / `test: "skip"` for flaky, paid-per-call or
-  region-locked mappings.
 - `releasedAt`, plus an `output` entry per capability flag — both enforced by
   `model-metadata.spec.ts`.
 
 Follow the comment rule in [Catalogue rules](#catalogue-rules).
-
-A new provider also needs a `providers.ts` entry, endpoint wiring in
-`get-provider-endpoint.ts`. Set `encryptedReasoning: true` when its replayed
-reasoning payloads only verify on that provider; routing then never moves such
-models to another provider (exploration, low-uptime fallback, error retry).
-Probed 2026-09: OpenAI and Azure reject each other's `encrypted_content`, AI
-Studio and Vertex reject each other's Gemini 3 signatures, but signatures
-replay across different keys of the same Google platform. On mixed-protocol
-providers, set mapping-level `encryptedReasoning: false` when a deployment
-returns no bound payloads; keep its actual `reasoning` capability.
 
 ## 5. Reasoning efforts
 
@@ -226,46 +214,10 @@ mapping missing its per-modality token prices.
 Image and video are the one docs exception to never enumerating models: update
 `apps/docs/content/(gateway)/features/{image,video}-generation.mdx`.
 
-## Azure deployments
+## Provider runbooks
 
-An `azure` mapping serves only once the model is deployed in the Foundry
-resource (ai.azure.com → Build → Models → Deploy). The gateway sends
-`externalId` as the deployment name, so name the deployment exactly the
-mapping's `externalId`. Use Global Standard, which has the highest limits.
-
-Deployments are often created far below their allowed limit (10K TPM is
-common). For every deployment: Edit, drag the Tokens per Minute slider (Requests
-per Minute for image models) to the maximum shown after the `/`, Save. That
-maximum is the subscription's shared quota for the model (Operate → Quota). Once
-a model shows 100% allocated there, more capacity needs a Request quota
-submission to Microsoft or a resource in another subscription, which has its own
-quota.
-
-## Alibaba regions and workspaces
-
-Alibaba keys are region-scoped (`regionConfig` in `providers.ts` leaves
-`sharedCredentialAcrossRegions` unset). A key works only against its own
-region's host, so a 401 on every Alibaba model, existing ones included, means a
-wrong or missing regional key, not a broken mapping.
-
-- Keys: `LLM_ALIBABA_API_KEY` covers only the default region (`singapore`).
-  Every other region needs its own `LLM_ALIBABA_API_KEY__<REGION>` (suffix from
-  `getRegionEnvVarSuffix`, e.g. `EU_FRANKFURT`, `US_VIRGINIA`, `CN_BEIJING`,
-  `CN_HONGKONG`, `AP_TOKYO`); without it routing treats the region as
-  unavailable.
-- Routing: `pinDefaultRegion` is unset, so a request without `:region` goes to
-  the cheapest region the mapping lists that has a key, not always to
-  Singapore. Put each region the model is listed for on Model Studio's pricing
-  page in the mapping's `regions` array with that region's prices; models are
-  often region-limited, so don't claim a region without checking.
-- Workspaces: Singapore, US Virginia and Beijing use shared DashScope hosts.
-  Frankfurt, Hong Kong and Tokyo are served only by a workspace-dedicated
-  `https://<workspaceId>.<region>.maas.aliyuncs.com` host. The workspace id
-  comes from the key's provider options, else
-  `LLM_ALIBABA_WORKSPACE_ID__<REGION>`, else `LLM_ALIBABA_WORKSPACE_ID`. When
-  none resolves, the gateway uses that region's trial host (1000 RPM, no SLA),
-  which is not a valid test of the mapping.
-- Test every region separately: `TEST_MODELS="alibaba/<model>:<region>"`.
+- Azure mapping or deployment limits: read `references/azure.md`.
+- Alibaba mapping, 401s or regional keys: read `references/alibaba.md`.
 
 ## Inference locations
 
@@ -304,20 +256,15 @@ TEST_MODELS="<provider>/<model>" FULL_MODE=true pnpm test:e2e
 Add the relevant action and Playground specs when those files changed. Run all
 tests against the isolated database required by `AGENTS.md`.
 
-- Run the scoped e2e locally for every new or edited mapping whenever its
-  credentials are available, before opening the PR or enabling auto-merge.
-- For mapping-only changes, the scoped local run is the only relevant e2e
-  result. NEVER run e2e without `TEST_MODELS`: it runs every model and burns
-  real spend. Failures outside the selected mappings do not affect acceptance
-  or auto-merge.
-  Once every selected mapping passes, e2e has passed for the change.
-- Scope e2e with `TEST_MODELS`, and don't invoke the `*.e2e.ts` files one by
-  one. It overrides `test: "skip"`, takes regions as `provider/model:region`,
-  and fails loudly when an entry matches no mapping.
+- Scope e2e with `TEST_MODELS` (required by `AGENTS.md`), and don't invoke the
+  `*.e2e.ts` files one by one. It overrides `test: "skip"`, takes regions as
+  `provider/model:region`, and fails loudly when an entry matches no mapping.
+- For mapping-only changes, the scoped local run is the e2e result for review:
+  every selected mapping must pass. Required CI checks still gate the merge;
+  never auto-merge while one is red.
 - `FULL_MODE=true` expands the per-effort cases and includes free models.
-- `pnpm test:e2e` loads `.env` automatically. Use credentials already
-  configured in `.envrc` or `.env`; never inspect or invoke password managers
-  or other credential stores, and never retrieve provider secrets manually.
+- `pnpm test:e2e` loads `.env`; use credentials already in `.env`/`.envrc`,
+  never touch password managers or other credential stores.
 - API key env names aren't derivable from the provider id — read
   `env.required` from `providers.ts`. Vertex provider variants use different
   credentials, and keys can be region-scoped; do not infer either from the
@@ -342,11 +289,8 @@ sizes/qualities/durations match exactly what the deployment accepted in §6.
 | `max_tokens` case returns no content          | reasoning spends the whole budget; declare the tiers the deployment actually honours in `reasoningEfforts` |
 
 If a failure predates the change, fix what's in scope and say in the PR that it
-also fails on `main`.
-
-A failing case is a metadata or gateway fix, never a reason to retire a mapping
-that still serves live requests. Before writing `deactivatedAt`, apply the
-7-day notice rule in [Catalogue rules](#catalogue-rules).
+also fails on `main`. A failing case never retires a live mapping; see
+[Catalogue rules](#catalogue-rules).
 
 ## 9. Finish
 
@@ -369,7 +313,3 @@ The PR body carries the evidence:
 - The scoped e2e command and its result per mapping.
 - Anything corrected from the handed-in values, with both numbers.
 - Anything not verified, and why.
-
-Follow the `pull-request` skill for screenshots. Catalogue and Playground-only changes do
-not create a dashboard screenshot requirement; scoped e2e and the accepted
-image/video grid are the evidence.

@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 
+import { ProjectBudgetSettings } from "@/components/settings/project-budget-settings";
 import { ReadonlyIdField } from "@/components/settings/readonly-id-field";
 import {
 	Card,
@@ -87,6 +88,19 @@ export default async function PreferencesPage({
 							<Suspense fallback={<CachingSettingsSkeleton />}>
 								<CachingSettingsRsc orgId={orgId} projectId={projectId} />
 							</Suspense>
+						</CardContent>
+					</Card>
+
+					<Card>
+						<CardHeader>
+							<CardTitle>Budget</CardTitle>
+							<CardDescription>
+								Hard spend limits for every API key in this project. Only
+								organization owners and admins can change them.
+							</CardDescription>
+						</CardHeader>
+						<CardContent>
+							<ProjectBudgetSettings projectId={projectId} />
 						</CardContent>
 					</Card>
 

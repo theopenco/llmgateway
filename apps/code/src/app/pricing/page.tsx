@@ -250,7 +250,7 @@ export default function PricingPage() {
 						</div>
 
 						<div className="overflow-hidden rounded-2xl border bg-card shadow-sm">
-							<div className="overflow-x-auto">
+							<div className="relative overflow-x-auto">
 								<table className="w-full text-left text-sm">
 									<thead>
 										<tr className="border-b bg-muted/40 text-xs uppercase tracking-wider text-muted-foreground">

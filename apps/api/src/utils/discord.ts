@@ -486,11 +486,23 @@ export async function notifyEnterpriseContact(args: {
 	email: string;
 	country: string;
 	size: string;
+	seats?: string | null;
+	needs?: string | null;
 	deployment?: string | null;
 	message: string;
 	ipAddress?: string | null;
 }): Promise<void> {
-	const { name, email, country, size, deployment, message, ipAddress } = args;
+	const {
+		name,
+		email,
+		country,
+		size,
+		seats,
+		needs,
+		deployment,
+		message,
+		ipAddress,
+	} = args;
 	const truncatedMessage =
 		message.length > 1000 ? `${message.slice(0, 1000)}…` : message;
 
@@ -506,6 +518,10 @@ export async function notifyEnterpriseContact(args: {
 						{ name: "Email", value: email, inline: true },
 						{ name: "Country", value: country, inline: true },
 						{ name: "Company Size", value: size, inline: true },
+						...(seats ? [{ name: "Seats", value: seats, inline: true }] : []),
+						...(needs
+							? [{ name: "Looking For", value: needs, inline: false }]
+							: []),
 						...(deployment
 							? [{ name: "Deployment", value: deployment, inline: true }]
 							: []),
