@@ -122,12 +122,17 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	and delete its items. Pass `conversation` (an id or `{ "id": ... }`) to `POST
 	/v1/responses` to prepend the conversation's items to the input; once the
 	response completes, streamed, non-streamed or in the background, its input
-	and output items are appended. `conversation` cannot be combined with
-	`previous_response_id` and needs `store` to be true, so it is rejected while
-	zero data retention is active. A conversation holds at most 1,000 items;
-	adding more returns `400`. Conversations belong to the API key's project,
-	need a regular API key, and follow its IP rules. The responses they feed are
-	billed as usual.
+	and output items are appended, before the response reports itself
+	completed. `conversation` cannot be combined with `previous_response_id`
+	and needs `store` to be true, so it is rejected while zero data retention is
+	active. A conversation holds at most 1,000 items; adding more returns `400`.
+	A response's room in its conversation is reserved when it starts, so a
+	response that ran is never refused for size. Conversations belong to the API
+	key's project, need a regular API key, and follow its IP rules. Items keep
+	their ids in each conversation or response, but an item one client sends
+	never replaces another's with the same id, and `item_reference` only
+	resolves items the gateway generated (a response's output). The responses
+	conversations feed are billed as usual.
 </Callout>
 
 <Callout type="info">

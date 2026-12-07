@@ -2,14 +2,18 @@ import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 import {
-	itemRefFor,
 	itemStorageKey,
+	ownItemId,
 	RESPONSES_STORAGE_KEY_PREFIX,
 	RESPONSES_TTL_SECONDS,
+	storeItems,
+	type ItemToStore,
 } from "./response-state.js";
 import {
 	getResponsesStorage,
 	type ListAppendResult,
+	type ListEntry,
+	type ListGuard,
 } from "./response-storage.js";
 
 /**
@@ -53,6 +57,13 @@ function conversationItemsKey(
 	return `${RESPONSES_STORAGE_KEY_PREFIX}conv-items:${projectId}:${conversationId}`;
 }
 
+function conversationReservationsKey(
+	projectId: string,
+	conversationId: string,
+): string {
+	return `${RESPONSES_STORAGE_KEY_PREFIX}conv-reserved:${projectId}:${conversationId}`;
+}
+
 export async function createConversation(
 	projectId: string,
 	metadata: Record<string, string>,
@@ -68,7 +79,11 @@ export async function createConversation(
 		JSON.stringify(record),
 		RESPONSES_TTL_SECONDS,
 	);
-	const appended = await appendConversationItems(projectId, id, items, []);
+	const appended = await appendConversationItems(
+		projectId,
+		id,
+		items.map((item) => ({ item, generated: false })),
+	);
 	if (appended.result !== "appended") {
 		throw new Error(
 			`Could not add the conversation's items: ${appended.result}`,
@@ -137,7 +152,11 @@ export async function deleteConversation(
 	if (!(await storage.get(key))) {
 		return false;
 	}
-	await storage.delete([key, conversationItemsKey(projectId, conversationId)]);
+	await storage.delete([
+		key,
+		conversationItemsKey(projectId, conversationId),
+		conversationReservationsKey(projectId, conversationId),
+	]);
 	return true;
 }
 
@@ -204,58 +223,101 @@ function newItemId(item: unknown): string {
 	return `${type === "message" ? "msg" : "item"}_${shortid(24)}`;
 }
 
+function listGuard(projectId: string, conversationId: string): ListGuard {
+	return {
+		guardKey: conversationKey(projectId, conversationId),
+		reservationsKey: conversationReservationsKey(projectId, conversationId),
+		maxLength: CONVERSATION_MAX_ITEMS,
+		ttlSeconds: RESPONSES_TTL_SECONDS,
+		nowMs: Date.now(),
+	};
+}
+
 /**
- * Append items to a conversation in one atomic step. An item keeps its own id
- * unless the conversation already has it; id-less items get a new one.
- * `existingIds` are the ids the conversation is known to hold.
+ * Append items to a conversation in one atomic step. Each item is stored by
+ * content hash, or by id if the gateway generated it (see `storeItems`), so
+ * an id the caller chose never decides where its content is stored. An item
+ * keeps its own id in the conversation unless the conversation already has
+ * it (checked atomically, so concurrent appends never duplicate an id);
+ * id-less items get a new one.
+ *
+ * A turn appended with the `reservation` it took before running is not
+ * refused for size; any other append must fit beside the live reservations.
  */
 export async function appendConversationItems(
 	projectId: string,
 	conversationId: string,
-	items: unknown[],
-	existingIds: Iterable<string>,
+	items: ItemToStore[],
+	options: { reservation?: string } = {},
 ): Promise<{ result: ListAppendResult; items: ConversationItem[] }> {
-	const taken = new Set(existingIds);
-	const itemEntries = new Map<string, string>();
-	const added: ConversationItem[] = [];
-	const entries = items.map((item) => {
-		const ref = itemRefFor(item);
-		itemEntries.set(itemStorageKey(projectId, ref), JSON.stringify(item));
-		const ownId =
-			item && typeof item === "object"
-				? (item as { id?: unknown; type?: unknown })
-				: undefined;
-		let id =
-			typeof ownId?.id === "string" &&
-			ownId.id &&
-			ownId.type !== "item_reference"
-				? ownId.id
-				: newItemId(item);
-		if (taken.has(id)) {
-			id = newItemId(item);
-		}
-		taken.add(id);
-		added.push({ id, item });
+	// Items first, so a listed entry always has its item.
+	const refs = await storeItems(projectId, items);
+	const entries = items.map(({ item }, index): ListEntry => {
+		const ref = refs[index]!;
+		const id = ownItemId(item) ?? newItemId(item);
+		const fallbackId = newItemId(item);
 		const entry: ItemEntry = { id, ref };
-		return JSON.stringify(entry);
+		const fallback: ItemEntry = { id: fallbackId, ref };
+		return {
+			id,
+			value: JSON.stringify(entry),
+			fallbackId,
+			fallbackValue: JSON.stringify(fallback),
+		};
 	});
 
-	const storage = getResponsesStorage();
-	// Items first, so a listed entry always has its item.
-	await storage.setMany(
-		[...itemEntries].map(([key, value]) => ({ key, value })),
-		RESPONSES_TTL_SECONDS,
-	);
-	const result = await storage.appendToList(
+	const { result, ids } = await getResponsesStorage().appendToList(
 		conversationItemsKey(projectId, conversationId),
 		entries,
-		{
-			guardKey: conversationKey(projectId, conversationId),
-			maxLength: CONVERSATION_MAX_ITEMS,
-			ttlSeconds: RESPONSES_TTL_SECONDS,
-		},
+		{ ...listGuard(projectId, conversationId), ...options },
 	);
-	return { result, items: result === "appended" ? added : [] };
+	return {
+		result,
+		items:
+			result === "appended"
+				? items.map(({ item }, index) => ({ id: ids[index]!, item }))
+				: [],
+	};
+}
+
+export type ConversationTurnReservation =
+	{ result: "reserved"; reservation: string } | { result: "missing" | "full" };
+
+/**
+ * Reserve room for a turn of `itemCount` items before it runs, so a turn that
+ * is billed is never refused for size when it is appended. The reservation
+ * lapses after `ttlMs` if it is neither consumed by the append nor released.
+ */
+export async function reserveConversationTurn(
+	projectId: string,
+	conversationId: string,
+	itemCount: number,
+	ttlMs: number,
+): Promise<ConversationTurnReservation> {
+	const guard = listGuard(projectId, conversationId);
+	const reservation = `${shortid(24)}:${itemCount}`;
+	const result = await getResponsesStorage().reserveListSpace(
+		conversationItemsKey(projectId, conversationId),
+		{
+			member: reservation,
+			count: itemCount,
+			expiresAtMs: guard.nowMs + ttlMs,
+		},
+		guard,
+	);
+	return result === "reserved" ? { result, reservation } : { result };
+}
+
+/** Release a turn's reservation that will not be appended. */
+export async function releaseConversationTurn(
+	projectId: string,
+	conversationId: string,
+	reservation: string,
+): Promise<void> {
+	await getResponsesStorage().releaseListReservation(
+		conversationReservationsKey(projectId, conversationId),
+		reservation,
+	);
 }
 
 /**

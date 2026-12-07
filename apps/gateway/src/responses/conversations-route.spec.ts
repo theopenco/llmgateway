@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { MemoryResponsesStorage } from "@/test-utils/memory-responses-storage.js";
 
+import { logger } from "@llmgateway/logger";
+
 import { conversations } from "./conversations.js";
 import { responses } from "./responses.js";
 import { CONVERSATION_MAX_ITEMS } from "./tools/conversation-state.js";
@@ -496,6 +498,51 @@ describe("conversation items", () => {
 		]);
 	});
 
+	it("keeps an item id reused by another conversation or response separate", async () => {
+		// Clients of one project (a reseller's customers) reusing an item id.
+		const item = (owner: string) => ({
+			type: "function_call",
+			id: "fc_1",
+			call_id: "call_1",
+			name: "lookup",
+			arguments: JSON.stringify({ owner }),
+		});
+		const ownersOf = (entries: Record<string, unknown>[]) =>
+			entries.map((entry) => [entry.id, entry.arguments]);
+		const a = await createConversation({ items: [item("A")] });
+		const b = await createConversation();
+		expect(
+			(await conv(`/${b}/items`, "POST", { items: [item("B")] })).status,
+		).toBe(200);
+		// The same id as Responses input, stored with the response.
+		const turn = await resp({ model: "gpt-4o", input: [item("C")] });
+		expect(turn.status).toBe(200);
+
+		expect(ownersOf((await listItems(a)).data)).toEqual([
+			["fc_1", item("A").arguments],
+		]);
+		expect(ownersOf((await listItems(b)).data)).toEqual([
+			["fc_1", item("B").arguments],
+		]);
+		const inputItems = await call(
+			responses,
+			`/${turn.body.id as string}/input_items`,
+		);
+		expect(ownersOf((inputItems.body as ListBody).data)).toEqual([
+			["fc_1", item("C").arguments],
+		]);
+
+		// None of them is what an item_reference to fc_1 resolves to.
+		await resp({
+			model: "gpt-4o",
+			input: [
+				{ type: "item_reference", id: "fc_1" },
+				{ role: "user", content: "next" },
+			],
+		});
+		expect(forwardedMessages(1)).toEqual([{ role: "user", content: "next" }]);
+	});
+
 	it("rejects an empty or oversized items body", async () => {
 		const id = await createConversation();
 		expect((await conv(`/${id}/items`, "POST", { items: [] })).status).toBe(
@@ -605,6 +652,144 @@ describe("POST /v1/responses with conversation", () => {
 			role: "assistant",
 			content: [{ type: "output_text", text: "Streamed" }],
 		});
+	});
+
+	it("appends a streamed turn and stores it before the completion event is sent", async () => {
+		const id = await createConversation();
+		state.forward.mockImplementation(() => streamedCompletion("Streamed"));
+		// Hold the append until the test has looked at what the client got.
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const append = memory.appendToList.bind(memory);
+		const appendCalled = vi.fn();
+		vi.spyOn(memory, "appendToList").mockImplementation(async (...args) => {
+			appendCalled();
+			await gate;
+			return await append(...args);
+		});
+
+		const response = await responses.request("/", {
+			method: "POST",
+			headers: {
+				Authorization: "Bearer test-token",
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				model: "gpt-4o",
+				input: "hi",
+				stream: true,
+				conversation: id,
+			}),
+		});
+		let received = "";
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		const done = (async () => {
+			while (true) {
+				const chunk = await reader.read();
+				if (chunk.done) {
+					return;
+				}
+				received += decoder.decode(chunk.value, { stream: true });
+			}
+		})();
+
+		await vi.waitFor(() => expect(appendCalled).toHaveBeenCalled());
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(received).toContain("response.output_item.done");
+		expect(received).not.toContain("response.completed");
+		// The stored response is already readable.
+		expect(
+			[...memory.store.keys()].some((key) =>
+				key.startsWith("responses:resp:project:"),
+			),
+		).toBe(true);
+
+		release();
+		await done;
+		expect(received).toContain("response.completed");
+		expect((await listItems(id)).data).toHaveLength(2);
+	});
+
+	it("keeps room for a running turn, so it is never refused after it ran", async () => {
+		const id = await createConversation();
+		const batch = Array.from({ length: 20 }, () => ({
+			role: "user",
+			content: "x",
+		}));
+		// Three slots left: the turn reserves its input and one output item.
+		for (let i = 0; i < (CONVERSATION_MAX_ITEMS - 20) / 20; i++) {
+			await conv(`/${id}/items`, "POST", { items: batch });
+		}
+		await conv(`/${id}/items`, "POST", { items: batch.slice(3) });
+
+		const during: number[] = [];
+		state.forward.mockImplementation(async () => {
+			// Items added while the turn runs must leave its room.
+			during.push(
+				(await conv(`/${id}/items`, "POST", { items: batch.slice(0, 2) }))
+					.status,
+				(await conv(`/${id}/items`, "POST", { items: batch.slice(0, 1) }))
+					.status,
+			);
+			return chatCompletion();
+		});
+		const turn = await resp({ model: "gpt-4o", input: "hi", conversation: id });
+		expect(turn.status).toBe(200);
+		expect(during).toEqual([400, 200]);
+		const list = memory.lists.get(`responses:conv-items:project:${id}`)!;
+		expect(list).toHaveLength(CONVERSATION_MAX_ITEMS);
+		expect(JSON.parse(list.at(-1)!).id).toBe(turn.body.output?.[0]?.id);
+		expect(
+			memory.reservations.get(`responses:conv-reserved:project:${id}`)?.size ??
+				0,
+		).toBe(0);
+	});
+
+	it("still names the conversation, and logs an error, when a billed turn cannot be appended", async () => {
+		const id = await createConversation();
+		state.forward.mockImplementation(async () => {
+			await conv(`/${id}`, "DELETE");
+			return chatCompletion();
+		});
+		vi.mocked(logger.error).mockClear();
+		const turn = await resp({ model: "gpt-4o", input: "hi", conversation: id });
+		expect(turn.status).toBe(200);
+		expect(turn.body.conversation).toEqual({ id });
+		expect(logger.error).toHaveBeenCalledWith(
+			"Billed response not appended to its conversation",
+			expect.objectContaining({ conversationId: id, result: "missing" }),
+		);
+	});
+
+	it("releases a failed turn's reservation", async () => {
+		const id = await createConversation();
+		state.forward.mockImplementation(() =>
+			Response.json({ error: { message: "Upstream down" } }, { status: 503 }),
+		);
+		await resp({ model: "gpt-4o", input: "hi", conversation: id });
+		expect(
+			memory.reservations.get(`responses:conv-reserved:project:${id}`)?.size,
+		).toBe(0);
+	});
+
+	it("resolves an item_reference to a turn's generated output", async () => {
+		const id = await createConversation();
+		const first = await resp({
+			model: "gpt-4o",
+			input: "hi",
+			conversation: id,
+		});
+		const outputId = first.body.output?.[0]?.id as string;
+		await resp({
+			model: "gpt-4o",
+			input: [{ type: "item_reference", id: outputId }],
+		});
+		expect(forwardedMessages(1)).toEqual([
+			{ role: "assistant", content: [{ type: "text", text: "Hello" }] },
+		]);
 	});
 
 	it("appends a background turn when its run finishes", async () => {

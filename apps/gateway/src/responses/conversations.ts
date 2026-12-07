@@ -226,16 +226,12 @@ conversations.post("/:conversation_id/items", async (c) => {
 		return body.error;
 	}
 	const conversationId = c.req.param("conversation_id");
-	const existing = await getConversationItems(auth.projectId, conversationId);
-	if (!existing) {
-		return conversationNotFound(c, conversationId);
-	}
 	const items = await resolveItemReferences(body.data.items, auth.projectId);
+	// Caller content: stored by content hash, whatever ids it carries.
 	const appended = await appendConversationItems(
 		auth.projectId,
 		conversationId,
-		items,
-		existing.map((entry) => entry.id),
+		items.map((item) => ({ item, generated: false })),
 	);
 	if (appended.result === "missing") {
 		return conversationNotFound(c, conversationId);

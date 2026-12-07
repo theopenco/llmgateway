@@ -79,6 +79,8 @@ export interface BackgroundRun {
 	 * outcome, before the response is stored.
 	 */
 	onFinished?: (outcome: StoredResponseData) => Promise<void>;
+	/** Runs once the run is over, whatever its outcome. */
+	onEnd?: () => Promise<void>;
 }
 
 /**
@@ -336,5 +338,13 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 		clearInterval(cancelPoll);
 		clearInterval(heartbeat);
 		runs.delete(key);
+		try {
+			await run.onEnd?.();
+		} catch (error) {
+			logger.error("Background response end hook failed", {
+				responseId,
+				error,
+			});
+		}
 	}
 }
