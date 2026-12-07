@@ -199,6 +199,8 @@ describe("sso provider domain verification", () => {
 			name: "SSO Domain Verification Org",
 			billingEmail: "verify@example.com",
 			plan: "enterprise",
+			// Hosted orgs only get the enterprise features they were granted.
+			enterpriseFeatures: ["sso"],
 		});
 		await db.insert(tables.userOrganization).values({
 			userId: "test-user-id",
@@ -308,6 +310,32 @@ describe("sso provider domain verification", () => {
 
 	test("rejects verifying an already verified connection", async () => {
 		expect((await verify()).status).toBe(409);
+	});
+
+	test("registers a new connection unverified with its TXT records", async () => {
+		await db
+			.delete(tables.ssoProvider)
+			.where(eq(tables.ssoProvider.providerId, "sso-domain-verify"));
+
+		const response = await request("/sso/providers", "POST", {
+			organizationId: ORGANIZATION_ID,
+			providerId: "sso-domain-verify-new",
+			providerType: "okta",
+			domain: "fresh.example.com",
+			entryPoint: "https://acme.okta.com/app/acme/exk1fresh/sso/saml",
+			cert: "MIIC",
+		});
+		expect(response.status).toBe(201);
+		const { provider } = (await response.json()) as {
+			provider: {
+				domainVerified: boolean;
+				verificationRecords: { name: string }[];
+			};
+		};
+		expect(provider.domainVerified).toBe(false);
+		expect(provider.verificationRecords.map((r) => r.name)).toEqual([
+			"_llmgateway-sso.fresh.example.com",
+		]);
 	});
 });
 
