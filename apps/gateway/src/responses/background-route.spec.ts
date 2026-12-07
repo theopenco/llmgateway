@@ -1,18 +1,33 @@
 import { HTTPException } from "hono/http-exception";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { findApiKeyByToken, findProjectById } from "@/lib/cached-queries.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
+import { requestLogContext } from "@/lib/request-log-context.js";
 import { getResponsesContext } from "@/lib/responses-context.js";
 import { MemoryResponsesStorage } from "@/test-utils/memory-responses-storage.js";
 
+import {
+	abortBackgroundRuns,
+	backgroundRunCount,
+	waitForBackgroundRuns,
+} from "./background.js";
 import { responses } from "./responses.js";
 import { storeResponse } from "./tools/response-state.js";
 import { setResponsesStorageForTesting } from "./tools/response-storage.js";
 
-const state = vi.hoisted(() => ({ forward: vi.fn(), readAccess: vi.fn() }));
+const state = vi.hoisted(() => ({
+	forward: vi.fn(),
+	readAccess: vi.fn(),
+	zdr: false,
+}));
 
 vi.mock("@/lib/gateway-read-access.js", () => ({
 	getAuthenticatedReadAccess: state.readAccess,
+}));
+vi.mock("@/lib/compliance.js", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	isZeroDataRetentionEnabled: () => state.zdr,
 }));
 vi.mock("@/app.js", () => ({ app: { request: state.forward } }));
 vi.mock("@/lib/cached-queries.js", () => ({
@@ -116,6 +131,32 @@ function heldChatCompletion() {
 	};
 }
 
+/**
+ * An inner chat call that runs until it is aborted, then answers the way the
+ * chat handler answers a cancelled request (which it logs and bills).
+ */
+function chatCompletionUntilAborted() {
+	state.forward.mockImplementation(
+		(_path: string, init: { signal?: AbortSignal }) =>
+			new Promise<Response>((resolve) => {
+				init.signal?.addEventListener("abort", () =>
+					resolve(
+						Response.json(
+							{
+								error: {
+									message: "Request canceled by client",
+									type: "canceled",
+									code: "request_canceled",
+								},
+							},
+							{ status: 400 },
+						),
+					),
+				);
+			}),
+	);
+}
+
 async function call(path: string, method = "GET", body?: unknown) {
 	const response = await responses.request(path, {
 		method,
@@ -150,11 +191,14 @@ beforeEach(() => {
 	state.forward.mockReset();
 	state.forward.mockImplementation(() => chatCompletion());
 	state.readAccess.mockReset();
+	state.zdr = false;
 });
 
 afterEach(async () => {
 	expect(await waitForPendingWork(5_000)).toBe(0);
+	expect(backgroundRunCount()).toBe(0);
 	setResponsesStorageForTesting(undefined);
+	delete process.env.GATEWAY_TIMEOUT_MS;
 });
 
 describe("POST /v1/responses with background", () => {
@@ -214,6 +258,62 @@ describe("POST /v1/responses with background", () => {
 		});
 		expect(response.status).toBe(403);
 		expect(state.forward).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["the default store", {}, "zdr_storage_conflict"],
+		["store false", { store: false }, "invalid_request"],
+	])(
+		"rejects background under zero data retention with %s",
+		async (_name, fields, code) => {
+			state.zdr = true;
+			const response = await call("/", "POST", {
+				model: "gpt-4o",
+				input: "hi",
+				background: true,
+				...fields,
+			});
+			expect(response.status).toBe(400);
+			expect(response.body.error).toMatchObject({ code });
+			expect(state.forward).not.toHaveBeenCalled();
+		},
+	);
+
+	it("runs outside the queueing request's log context", async () => {
+		let hopContext: unknown = "not called";
+		state.forward.mockImplementation(() => {
+			hopContext = requestLogContext.getStore();
+			return chatCompletion();
+		});
+		// A rejection of the run's chat call must get its own log row, which the
+		// rejection log skips for a hop inside its caller's context.
+		await requestLogContext.run({ logged: false }, async () => {
+			await createBackground();
+		});
+		expect(await waitForPendingWork(5_000)).toBe(0);
+		expect(hopContext).toBeUndefined();
+	});
+
+	it("fails the response at once when its run cannot start", async () => {
+		const storage = new MemoryResponsesStorage();
+		const set = storage.set.bind(storage);
+		vi.spyOn(storage, "set").mockImplementation(async (key, value) => {
+			if (key.includes(":bg:started:")) {
+				throw new Error("Redis unavailable");
+			}
+			await set(key, value);
+		});
+		setResponsesStorageForTesting(storage);
+
+		const queued = await createBackground();
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		expect(state.forward).not.toHaveBeenCalled();
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "failed",
+			usage: null,
+			error: { code: "server_error" },
+		});
 	});
 
 	it("stores the completed response under the same id", async () => {
@@ -330,6 +430,52 @@ describe("POST /v1/responses/:id/cancel", () => {
 			status: "completed",
 			usage: { total_tokens: 5 },
 		});
+		expect(state.forward).toHaveBeenCalledOnce();
+	});
+
+	it("runs the chat call once when the cancel races the finished upstream", async () => {
+		const run = heldChatCompletion();
+		const queued = await createBackground();
+		await waitForRunStart();
+
+		// The upstream answers, and the cancel arrives while the run is storing.
+		run.release(chatCompletion());
+		const cancelled = await call(`/${queued.id}/cancel`, "POST");
+		expect(cancelled.status).toBe(200);
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		// Whichever claimed the outcome, the request ran (and was billed) once.
+		expect(state.forward).toHaveBeenCalledOnce();
+		const final = (await call(`/${queued.id}`)).body.status;
+		expect(["completed", "cancelled"]).toContain(final);
+		if (cancelled.body.status !== "in_progress") {
+			expect(final).toBe(cancelled.body.status);
+		}
+	});
+
+	it("answers 404 to another project's key and leaves the run alone", async () => {
+		const run = heldChatCompletion();
+		const queued = await createBackground();
+		await waitForRunStart();
+
+		vi.mocked(findApiKeyByToken).mockReturnValueOnce({
+			id: "other-key",
+			projectId: "other-project",
+			keyType: "user",
+			status: "active",
+			expiresAt: null,
+		} as never);
+		vi.mocked(findProjectById).mockReturnValueOnce({
+			id: "other-project",
+			organizationId: "org",
+			status: "active",
+		} as never);
+		expect((await call(`/${queued.id}/cancel`, "POST")).status).toBe(404);
+		expect(run.signal()?.aborted).toBe(false);
+
+		run.release(chatCompletion());
+		expect(await waitForPendingWork(5_000)).toBe(0);
+		expect((await call(`/${queued.id}`)).body.status).toBe("completed");
 	});
 
 	it("answers 404 for an unknown response", async () => {
@@ -382,6 +528,96 @@ describe("stale background responses", () => {
 			"failed",
 		);
 	});
+
+	it("reads a running response whose heartbeat stopped as failed", async () => {
+		const run = heldChatCompletion();
+		const queued = await createBackground();
+		await waitForRunStart();
+
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			// Within the heartbeat bound, the response is still running...
+			vi.setSystemTime(Date.now() + 90_000);
+			expect((await call(`/${queued.id}`)).body.status).toBe("in_progress");
+			// ...past it, with no beat written, its pod is taken to be gone.
+			vi.setSystemTime(Date.now() + 60_000);
+			expect((await call(`/${queued.id}`)).body).toMatchObject({
+				status: "failed",
+				error: {
+					code: "server_error",
+					message: expect.stringContaining("interrupted"),
+				},
+			});
+		} finally {
+			vi.useRealTimers();
+		}
+
+		// A run that was alive after all still stores its outcome.
+		run.release(chatCompletion());
+		expect(await waitForPendingWork(5_000)).toBe(0);
+		expect((await call(`/${queued.id}`)).body.status).toBe("completed");
+	});
+});
+
+describe("background run deadline", () => {
+	it("fails a run its deadline aborted", async () => {
+		process.env.GATEWAY_TIMEOUT_MS = "50";
+		chatCompletionUntilAborted();
+		const queued = await createBackground();
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		expect(state.forward).toHaveBeenCalledOnce();
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "failed",
+			error: {
+				code: "server_error",
+				message: "The background response did not finish in time.",
+			},
+		});
+	});
+
+	it("keeps a result that arrived after the deadline", async () => {
+		process.env.GATEWAY_TIMEOUT_MS = "20";
+		// The call finishes (and is billed) even though the deadline passed.
+		state.forward.mockImplementation(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 80));
+			return chatCompletion();
+		});
+		const queued = await createBackground();
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "completed",
+			usage: { total_tokens: 5 },
+			error: null,
+		});
+	});
+});
+
+describe("graceful shutdown", () => {
+	it("interrupts running responses and stores them as failed", async () => {
+		chatCompletionUntilAborted();
+		const queued = await createBackground();
+		await waitForRunStart();
+
+		expect(backgroundRunCount()).toBe(1);
+		expect(await waitForBackgroundRuns(20)).toBe(1);
+		expect(abortBackgroundRuns()).toBe(1);
+		expect(await waitForPendingWork(5_000)).toBe(0);
+		expect(await waitForBackgroundRuns(0)).toBe(0);
+
+		// The chat call ran once and answered as cancelled, which the chat
+		// handler logs and bills; the response says it was interrupted.
+		expect(state.forward).toHaveBeenCalledOnce();
+		expect((await call(`/${queued.id}`)).body).toMatchObject({
+			status: "failed",
+			usage: null,
+			error: {
+				code: "server_error",
+				message: expect.stringContaining("interrupted"),
+			},
+		});
+	});
 });
 
 describe("DELETE /v1/responses/:id on a background response", () => {
@@ -391,6 +627,8 @@ describe("DELETE /v1/responses/:id on a background response", () => {
 		await waitForRunStart();
 
 		expect((await call(`/${queued.id}`, "DELETE")).status).toBe(200);
+		// Like a cancel, the delete stops the run on this instance at once.
+		expect(run.signal()?.aborted).toBe(true);
 		run.release(chatCompletion());
 		expect(await waitForPendingWork(5_000)).toBe(0);
 		expect((await call(`/${queued.id}`)).status).toBe(404);

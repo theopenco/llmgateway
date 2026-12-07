@@ -94,8 +94,9 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	conversation reuse them). Background responses (`background: true`) are always
 	stored, so they require `store` to be true and cannot be streamed: the request
 	returns a `queued` response to poll with `GET /v1/responses/:id`, and `POST
-	/v1/responses/:id/cancel` stops one that is still queued or in progress. When
-	an Enterprise organization's [zero-data-retention
+	/v1/responses/:id/cancel` stops one that is still queued or in progress. A
+	background response interrupted by a gateway restart ends as `failed`; send
+	the request again. When an Enterprise organization's [zero-data-retention
 	policy](/features/compliance) is active, the gateway rejects Responses API
 	requests unless `store: false` is set, does not retain compaction state,
 	bypasses the gateway response cache, strips provider prompt-cache markers, and

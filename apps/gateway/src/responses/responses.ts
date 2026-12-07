@@ -1595,6 +1595,10 @@ responses.post("/:response_id/cancel", async (c) => {
 
 	if (stored.status === "queued" || stored.status === "in_progress") {
 		await cancelBackgroundResponse(responseId, auth.projectId);
+		// When the cancel loses the claim, the run has just finished and is
+		// still writing its outcome, so this read can say in_progress. That is
+		// accurate: the cancel did not take, and the next read returns the
+		// finished response.
 		stored = (await getStoredResponse(responseId, auth.projectId)) ?? stored;
 	}
 
@@ -1680,7 +1684,11 @@ responses.delete("/:response_id", async (c) => {
 	}
 
 	const responseId = c.req.param("response_id");
-	if (!(await deleteStoredResponse(responseId, auth.projectId))) {
+	if (
+		!(await deleteStoredResponse(responseId, auth.projectId, {
+			cancelBackground: cancelBackgroundResponse,
+		}))
+	) {
 		return responseNotFound(c, responseId);
 	}
 

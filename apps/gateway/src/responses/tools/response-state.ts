@@ -171,6 +171,25 @@ export const BACKGROUND_TIMEOUT_ERROR: StoredResponseError = {
 	message: "The background response did not finish in time.",
 };
 
+/** A run stopped by a gateway restart, or one whose pod died. */
+export const BACKGROUND_INTERRUPTED_ERROR: StoredResponseError = {
+	code: "server_error",
+	message:
+		"The background response was interrupted before it finished. Retry the request.",
+};
+
+export const BACKGROUND_FAILED_ERROR: StoredResponseError = {
+	code: "server_error",
+	message: "The response failed.",
+};
+
+/** How often a running background response refreshes its heartbeat. */
+export const BACKGROUND_HEARTBEAT_INTERVAL_MS = 30_000;
+
+// A pending response whose run wrote no heartbeat for this long belongs to a
+// pod that died, so it reads as failed instead of pending until its deadline.
+const BACKGROUND_HEARTBEAT_STALE_MS = 120_000;
+
 /**
  * Claim a background response's outcome. Only the first claim wins, so a run
  * that finishes after a cancel (or a cancel after the run finished) is a no-op.
@@ -198,6 +217,10 @@ export async function isBackgroundCancelled(
 	);
 }
 
+/**
+ * Mark a background run as started. The run rewrites this while it runs, as a
+ * heartbeat: readers fail a pending response whose heartbeat went stale.
+ */
 export async function markBackgroundStarted(
 	responseId: string,
 	projectId: string,
@@ -242,10 +265,21 @@ async function backgroundStatus(
 	if (outcome === "cancelled") {
 		return { status: "cancelled", error: null };
 	}
+	const now = Date.now();
 	const createdAtMs = (record.created_at ?? 0) * 1000;
-	const ageMs = Date.now() - createdAtMs;
-	if (ageMs > backgroundRunTimeoutMs() + BACKGROUND_STALE_SLACK_MS) {
+	if (
+		now - createdAtMs >
+		backgroundRunTimeoutMs() + BACKGROUND_STALE_SLACK_MS
+	) {
 		return { status: "failed", error: BACKGROUND_TIMEOUT_ERROR };
+	}
+	// A run starts right after it is queued and then beats every
+	// BACKGROUND_HEARTBEAT_INTERVAL_MS, so silence means its pod is gone.
+	const startedAtMs = Number(started);
+	const lastBeatMs =
+		started && Number.isFinite(startedAtMs) ? startedAtMs : createdAtMs;
+	if (now - lastBeatMs > BACKGROUND_HEARTBEAT_STALE_MS) {
+		return { status: "failed", error: BACKGROUND_INTERRUPTED_ERROR };
 	}
 	return { status: started ? "in_progress" : "queued", error: null };
 }
@@ -626,23 +660,40 @@ export async function getStoredResponse(
 export async function deleteStoredResponse(
 	responseId: string,
 	projectId: string,
+	options: {
+		/** Cancels a pending background response's run; aborts a local one at once. */
+		cancelBackground?: (
+			responseId: string,
+			projectId: string,
+		) => Promise<unknown>;
+	} = {},
 ): Promise<boolean> {
 	const stored = await getStoredResponse(responseId, projectId);
 	if (!stored) {
 		return false;
 	}
 	if (stored.status === "queued" || stored.status === "in_progress") {
-		// Stop the run (it polls for the cancel) and keep its outcome from
-		// bringing the record back.
+		// Stop the run and keep its outcome from bringing the record back.
 		await getResponsesStorage().set(
 			backgroundStorageKey("deleted", projectId, responseId),
 			"1",
 			RESPONSES_TTL_SECONDS,
 		);
-		await claimBackgroundOutcome(responseId, projectId, "cancelled");
+		await (options.cancelBackground ?? cancelBackgroundOutcome)(
+			responseId,
+			projectId,
+		);
 	}
 	await writeTombstone(responseId, projectId);
 	return true;
+}
+
+/** A cancel without a local run to abort; the run polls for it. */
+async function cancelBackgroundOutcome(
+	responseId: string,
+	projectId: string,
+): Promise<boolean> {
+	return await claimBackgroundOutcome(responseId, projectId, "cancelled");
 }
 
 async function writeTombstone(
