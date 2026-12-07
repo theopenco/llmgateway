@@ -88,7 +88,12 @@ export function SecurityEventsClient() {
 		"get",
 		"/guardrails/stats/{organizationId}",
 		{ params: { path: { organizationId }, query: { days: statsDays } } },
-		{ enabled: canViewEvents, placeholderData: keepPreviousData },
+		{
+			enabled: canViewEvents,
+			placeholderData: keepPreviousData,
+			// Revalidate on every page entry, as the old mount fetch did.
+			staleTime: 0,
+		},
 	);
 
 	const violationsQuery: ViolationsQuery = {};
@@ -113,6 +118,8 @@ export function SecurityEventsClient() {
 		{
 			enabled: canViewEvents,
 			refetchOnWindowFocus: false,
+			// Revalidate on every page entry, as the old mount fetch did.
+			staleTime: 0,
 			// "" survives openapi-react-query's `pageParam = 0` default and is
 			// dropped by the serializer, so the first page sends no cursor.
 			initialPageParam: "",

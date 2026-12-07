@@ -164,9 +164,11 @@ export function AuditLogsClient() {
 		data,
 		isLoading,
 		error: auditLogsError,
+		refetch,
 		fetchNextPage,
 		hasNextPage,
 		isFetchingNextPage,
+		isFetchNextPageError,
 	} = api.useInfiniteQuery(
 		"get",
 		"/audit-logs/{organizationId}",
@@ -174,6 +176,8 @@ export function AuditLogsClient() {
 		{
 			enabled: canViewAuditLogs,
 			refetchOnWindowFocus: false,
+			// Revalidate on every page entry, as the old mount fetch did.
+			staleTime: 0,
 			// "" survives openapi-react-query's `pageParam = 0` default and is
 			// dropped by the serializer, so the first page sends no cursor.
 			initialPageParam: "",
@@ -194,8 +198,13 @@ export function AuditLogsClient() {
 		auditLogsError && auditLogs.length === 0
 			? "Failed to load audit logs"
 			: null;
-	const loadMoreError =
-		auditLogsError && auditLogs.length > 0 ? "Failed to load audit logs" : null;
+	const loadMoreError = isFetchNextPageError
+		? "Failed to load audit logs"
+		: null;
+	const refreshError =
+		auditLogsError && auditLogs.length > 0 && !isFetchNextPageError
+			? "Failed to refresh audit logs"
+			: null;
 
 	// If not enterprise plan, show contact sales
 	if (!hasEnterpriseFeature(selectedOrganization, "audit_logs")) {
@@ -298,6 +307,20 @@ export function AuditLogsClient() {
 					{error && (
 						<div className="p-4 mb-4 text-sm text-red-800 bg-red-100 rounded-lg dark:bg-red-900/20 dark:text-red-400">
 							{error}
+						</div>
+					)}
+
+					{/* Background refresh failed; cached rows are still shown */}
+					{refreshError && (
+						<div className="flex flex-wrap items-center justify-between gap-3 p-4 mb-4 text-sm text-red-800 bg-red-100 rounded-lg dark:bg-red-900/20 dark:text-red-400">
+							<span>{refreshError}</span>
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => void refetch()}
+							>
+								Retry
+							</Button>
 						</div>
 					)}
 
