@@ -837,7 +837,16 @@ describe("airside provider portal", () => {
 			gdpr: null,
 			soc2: 1,
 			iso27001: false,
+			hipaa: null,
 		});
+		expect((await facts()).dataPolicy.hipaa).toBeUndefined();
+
+		const hipaa = await patch({ hipaa: true });
+		expect(hipaa.status).toBe(200);
+		expect((await hipaa.json()).claim.profile.hipaa).toBe(true);
+		expect((await listed()).airsideProfile.compliance.hipaa).toBe(true);
+		expect((await facts()).dataPolicy.hipaa).toBe(true);
+		expect((await patch({ hipaa: null })).status).toBe(200);
 		expect((await facts()).dataPolicy).toMatchObject({
 			apiTraining: false,
 			gdpr: true,
@@ -1176,27 +1185,10 @@ describe("airside provider portal", () => {
 			.update(tables.providerModelVerification)
 			.set({
 				target: { ...stored!.target, gatewayExecutionVersion: 1 },
-				checks: stored!.checks.map((check) => ({
-					...check,
-					status:
-						check.id === "post_quantum_tls"
-							? ("failed" as const)
-							: ("passed" as const),
-				})),
-			})
-			.where(eq(tables.providerModelVerification.id, stored!.id));
-		const classicalTls = await app.request(
-			"/airside/models",
-			json(cookie, submission),
-		);
-		expect(classicalTls.status).toBe(409);
-		await db
-			.update(tables.providerModelVerification)
-			.set({
-				checks: stored!.checks.map((check) => ({
-					...check,
-					status: "passed" as const,
-				})),
+				// Post-quantum TLS only warns for now, so a run without it lists.
+				checks: stored!.checks
+					.filter((check) => check.id !== "post_quantum_tls")
+					.map((check) => ({ ...check, status: "passed" as const })),
 			})
 			.where(eq(tables.providerModelVerification.id, stored!.id));
 		const created = await app.request(
@@ -1789,6 +1781,35 @@ describe("airside provider portal", () => {
 		);
 	});
 
+	it("persists structured JSON, reasoning budget and web search edits", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		const flags = {
+			jsonOutputSchema: true,
+			reasoningMaxTokens: true,
+			webSearch: true,
+		};
+		const patch = async () =>
+			await app.request(
+				`/airside/models/${model.id}`,
+				json(cookie, { reasoning: true, ...flags }, "PATCH"),
+			);
+
+		// Raising them is gated like any other capability.
+		expect((await patch()).status).toBe(409);
+		await passPreflight(model.id);
+		const res = await patch();
+		expect(res.status).toBe(200);
+		expect((await res.json()).model).toMatchObject(flags);
+		const row = await db.query.providerDraftModel.findFirst({
+			where: { id: { eq: model.id } },
+		});
+		expect(row).toMatchObject(flags);
+	});
+
 	it("lists a listing's preflight history without naming our reviewers", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -1985,12 +2006,9 @@ describe("airside provider portal", () => {
 				"PATCH",
 			),
 		);
-		expect(verificationGated.status).toBe(200);
-		expect((await verificationGated.json()).model).toMatchObject({
-			jsonOutputSchema: false,
-			reasoningMaxTokens: false,
-			webSearch: false,
-		});
+		// Raised capabilities need a preflight instead of being dropped.
+		expect(verificationGated.status).toBe(409);
+		expect((await verificationGated.json()).message).toContain("Run preflight");
 
 		// A second filing can't be submitted while one is pending.
 		const doubleFiling = await app.request(
@@ -6133,6 +6151,7 @@ describe("airside provider portal", () => {
 				gdpr: null,
 				soc2: 0,
 				iso27001: null,
+				hipaa: null,
 			},
 			compliance: null,
 		});

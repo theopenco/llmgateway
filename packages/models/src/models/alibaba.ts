@@ -1606,6 +1606,7 @@ export const alibabaModels = [
 			{
 				providerId: "novita",
 				externalId: "qwen/qwen3.7-max",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "1.25e-6",
 				cachedInputPrice: "0.25e-6",
 				outputPrice: "3.75e-6",
@@ -2232,6 +2233,80 @@ export const alibabaModels = [
 				tools: true,
 				jsonOutput: true,
 				jsonOutputSchema: true,
+				supportedParameters: [
+					"temperature",
+					"max_tokens",
+					"top_p",
+					"frequency_penalty",
+					"presence_penalty",
+					"stop",
+					"stream",
+					"tools",
+					"tool_choice",
+					"response_format",
+					"reasoning_effort",
+				],
+			},
+		],
+	},
+	{
+		id: "qwen4-35b-a3b",
+		name: "Qwen4 35B A3B",
+		description:
+			"Open-weight multimodal Qwen4 MoE model built on the Qwen4 Max architecture, for coding, tool-driven agents, and long-running knowledge work.",
+		family: "alibaba",
+		releasedAt: new Date("2026-12-04"),
+		providers: [
+			{
+				providerId: "alibaba",
+				externalId: "qwen4-35b-a3b",
+				inputPrice: "0.06e-6",
+				outputPrice: "0.36e-6",
+				regions: [
+					{ id: "singapore" },
+					{
+						id: "eu-frankfurt",
+						inputPrice: "0.057e-6",
+						outputPrice: "0.339e-6",
+					},
+					{
+						id: "us-virginia",
+						inputPrice: "0.057e-6",
+						outputPrice: "0.339e-6",
+					},
+					{
+						id: "cn-beijing",
+						inputPrice: "0.057e-6",
+						outputPrice: "0.339e-6",
+					},
+					{
+						id: "ap-tokyo",
+						inputPrice: "0.057e-6",
+						outputPrice: "0.339e-6",
+					},
+				],
+				requestPrice: "0",
+				contextSize: 991808,
+				maxOutput: 131072,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				reasoningMaxTokens: true,
+				streaming: true,
+				vision: true,
+				// Beijing cannot reach many non-CN image hosts and hangs on the fetch.
+				requiresBase64Images: true,
+				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsDeveloperRole: false,
 				supportedParameters: [
 					"temperature",
 					"max_tokens",
@@ -2965,6 +3040,7 @@ export const alibabaModels = [
 			{
 				providerId: "novita",
 				externalId: "qwen/qwen3.5-397b-a17b",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.6e-6",
 				outputPrice: "3.6e-6",
 				requestPrice: "0",
@@ -4670,6 +4746,7 @@ export const alibabaModels = [
 			{
 				providerId: "novita",
 				externalId: "qwen/qwen3.5-122b-a10b",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.4e-6",
 				outputPrice: "3.2e-6",
 				requestPrice: "0",
@@ -4961,6 +5038,7 @@ export const alibabaModels = [
 			{
 				providerId: "novita",
 				externalId: "qwen/qwen3.6-35b-a3b",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.248e-6",
 				outputPrice: "1.485e-6",
 				requestPrice: "0",

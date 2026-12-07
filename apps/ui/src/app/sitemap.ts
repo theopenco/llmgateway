@@ -130,6 +130,11 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 			priority: 0.8,
 		},
 		{
+			url: `${baseUrl}/partners/morph`,
+			changeFrequency: "monthly",
+			priority: 0.7,
+		},
+		{
 			url: `${baseUrl}/enterprise`,
 			changeFrequency: "monthly",
 			priority: 0.8,
@@ -359,6 +364,11 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 		},
 		{
 			url: `${baseUrl}/models/reverse-engineering`,
+			changeFrequency: "weekly",
+			priority: 0.8,
+		},
+		{
+			url: `${baseUrl}/models/healthcare`,
 			changeFrequency: "weekly",
 			priority: 0.8,
 		},

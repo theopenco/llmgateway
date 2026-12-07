@@ -104,7 +104,7 @@ The output file holds requests that returned a 2xx response. The error file hold
 ## Retries and limits
 
 - Rate limits (429), an overloaded gateway (529), and insufficient credits (402) do not fail a request. It waits and retries until the window ends, so a batch resumes after you top up.
-- When the API key reaches its usage limit, or the key's creator reaches their team spend budget, requests wait and retry until the window ends.
+- When the API key reaches its usage limit, its project reaches its [project budget](/features/project-budgets), or the key's creator reaches their team spend budget, requests wait and retry until the window ends.
 - Provider outages the gateway could not route around (`500` with code `upstream_error`), `502`, `503`, `504`, and connections that never reached the gateway are attempted up to three times in total. These errors are not billed, so a retry never charges twice. Other errors are not retried.
 - A request is never sent twice once it may have reached the gateway. If the connection drops mid-request, the request times out, or the worker restarts while it runs, it fails with `request_failed` or `request_interrupted` instead of being retried. Such a request may still have been billed, but its result is lost.
 - If the API key is deleted, disabled, rolled, or expires, or the gateway rejects it with any other `401`, the stored key is discarded and the remaining requests fail with `authentication_failed`.

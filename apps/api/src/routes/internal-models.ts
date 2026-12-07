@@ -780,6 +780,7 @@ internalModels.openapi(getProvidersRoute, async (c) => {
 				gdpr: true,
 				soc2: true,
 				iso27001: true,
+				hipaa: true,
 				profileUpdatedAt: true,
 			},
 		}),
@@ -1484,6 +1485,7 @@ const getProviderFacts = createRoute({
 											.nullish()
 											.openapi({ type: "integer", enum: [1, 2, null] }),
 										iso27001: z.boolean().nullish(),
+										hipaa: z.boolean().nullish(),
 										gdpr: z.boolean().nullish(),
 									})
 									.nullish(),
