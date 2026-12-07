@@ -239,8 +239,10 @@ export function assertEuGatewayInfraConfig(
 			throw new Error(`${name} must not point at localhost in EU mode`);
 		}
 	}
-	const mode = env.LLM_CONTENT_FILTER_MODE?.trim().toLowerCase() ?? "";
-	const method = env.LLM_CONTENT_FILTER_METHOD?.trim().toLowerCase() ?? "";
+	// Compared verbatim, as `getContentFilterMode`/`getContentFilterMethod` read
+	// them: "ENABLED" with " internal " would pass here but run keywords.
+	const mode = env.LLM_CONTENT_FILTER_MODE ?? "";
+	const method = env.LLM_CONTENT_FILTER_METHOD ?? "";
 	if (method !== "" && method !== "internal") {
 		throw new Error(
 			`LLM_CONTENT_FILTER_METHOD must be unset or "internal" in EU mode (got "${method}")`,

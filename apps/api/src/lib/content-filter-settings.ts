@@ -1,6 +1,6 @@
 import { HTTPException } from "hono/http-exception";
 
-import { db, tables } from "@llmgateway/db";
+import { db, sql, tables } from "@llmgateway/db";
 import { getProviderDefinition, providers } from "@llmgateway/models";
 import {
 	CONTENT_FILTER_SETTING_ID,
@@ -59,9 +59,10 @@ function cleanContentFilterSettings(
 async function storeContentFilterSettings(
 	id: string,
 	settings: ContentFilterSettings,
+	executor: Pick<typeof db, "insert"> = db,
 ): Promise<void> {
 	const value = JSON.stringify(settings);
-	await db
+	await executor
 		.insert(tables.systemSetting)
 		.values({ id, enabled: settings.enabled, value })
 		.onConflictDoUpdate({
@@ -85,15 +86,30 @@ export async function setContentFilterSettings(
 export async function setEuContentFilterSettings(
 	input: EuContentFilterSettingsInput,
 ): Promise<ContentFilterSettings> {
-	const stored = await getEuContentFilterSettings();
 	const defined = Object.fromEntries(
 		Object.entries(input).filter(([, value]) => value !== undefined),
 	) as EuContentFilterSettingsInput;
-	const settings = toEuContentFilterSettings(
-		cleanContentFilterSettings({ ...stored, ...defined }),
-	);
-	await storeContentFilterSettings(EU_CONTENT_FILTER_SETTING_ID, settings);
-	return settings;
+	// One save at a time: a merge onto a stale read would revert another save.
+	return await db.transaction(async (tx) => {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${`system-setting:${EU_CONTENT_FILTER_SETTING_ID}`}))`,
+		);
+		const stored = await tx.query.systemSetting.findFirst({
+			where: { id: EU_CONTENT_FILTER_SETTING_ID },
+		});
+		const settings = toEuContentFilterSettings(
+			cleanContentFilterSettings({
+				...parseEuContentFilterSettings(stored?.value),
+				...defined,
+			}),
+		);
+		await storeContentFilterSettings(
+			EU_CONTENT_FILTER_SETTING_ID,
+			settings,
+			tx,
+		);
+		return settings;
+	});
 }
 
 /** Every catalogue provider with its enabled and enforced flags, for the admin page. */

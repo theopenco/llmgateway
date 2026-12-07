@@ -282,7 +282,6 @@ describe("assertEuGatewayInfraConfig", () => {
 		["disabled", "internal"],
 		["monitor", "internal"],
 		["enabled", "internal"],
-		["ENABLED", " Internal "],
 	])("accepts LLM_CONTENT_FILTER_MODE=%s METHOD=%s", (mode, method) => {
 		expect(() =>
 			assertEuGatewayInfraConfig({
@@ -299,6 +298,8 @@ describe("assertEuGatewayInfraConfig", () => {
 		["openai", undefined],
 		["openai", "internal"],
 		["unknown", "internal"],
+		// The runtime reads both verbatim; this would run as disabled.
+		["ENABLED", "internal"],
 	])("rejects LLM_CONTENT_FILTER_MODE=%s METHOD=%s", (mode, method) => {
 		expect(() =>
 			assertEuGatewayInfraConfig({
@@ -309,7 +310,7 @@ describe("assertEuGatewayInfraConfig", () => {
 		).toThrow(/LLM_CONTENT_FILTER_MODE/);
 	});
 
-	it.each(["openai", "jev", "keywords"])(
+	it.each(["openai", "jev", "keywords", " internal ", "Internal"])(
 		"rejects LLM_CONTENT_FILTER_METHOD=%s even with the filter off",
 		(method) => {
 			expect(() =>

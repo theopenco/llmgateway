@@ -346,6 +346,20 @@ describe("admin content filter settings", () => {
 			});
 		});
 
+		test("concurrent saves of different fields both persist", async () => {
+			const results = await Promise.all([
+				saveEu({ enabled: true }),
+				saveEu({ sampleRatePercent: 10 }),
+				saveEu({ moderateEmbeddings: true }),
+			]);
+			expect(results.map((res) => res.status)).toEqual([200, 200, 200]);
+			expect(await getEuContentFilterSettings()).toMatchObject({
+				enabled: true,
+				sampleRatePercent: 10,
+				moderateEmbeddings: true,
+			});
+		});
+
 		test("rejects unknown providers and out-of-range rates", async () => {
 			expect((await saveEu({ providerIds: ["not-a-provider"] })).status).toBe(
 				400,

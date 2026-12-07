@@ -96,6 +96,9 @@ export function ContentFilterSettingsForm({
 	const readOnly = !canWrite(useAdminRole());
 	const $api = useApi();
 	const eu = region === "eu";
+	// Both regions' forms stay mounted on the page, so their ids differ.
+	const fieldId = (name: string) =>
+		eu ? `content-filter-eu-${name}` : `content-filter-${name}`;
 	const [enabled, setEnabled] = useState(settings.enabled);
 	const [sampleRate, setSampleRate] = useState(
 		String(settings.sampleRatePercent),
@@ -273,7 +276,7 @@ export function ContentFilterSettingsForm({
 		<form className="flex flex-col gap-6" onSubmit={handleSubmit}>
 			<div className="flex items-center gap-3">
 				<Switch
-					id="content-filter-enabled"
+					id={fieldId("enabled")}
 					checked={enabled}
 					disabled={pending || readOnly}
 					onCheckedChange={(checked) => {
@@ -282,9 +285,7 @@ export function ContentFilterSettingsForm({
 					}}
 				/>
 				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-enabled">
-						Moderate sampled requests
-					</Label>
+					<Label htmlFor={fieldId("enabled")}>Moderate sampled requests</Label>
 					<p className="text-xs text-muted-foreground">
 						Master switch. Off means no moderation calls and no evaluations are
 						recorded, whatever the provider list says.
@@ -293,9 +294,9 @@ export function ContentFilterSettingsForm({
 			</div>
 
 			<div className="space-y-2">
-				<Label htmlFor="content-filter-sample-rate">Sample rate (%)</Label>
+				<Label htmlFor={fieldId("sample-rate")}>Sample rate (%)</Label>
 				<Input
-					id="content-filter-sample-rate"
+					id={fieldId("sample-rate")}
 					type="number"
 					min={0}
 					max={100}
@@ -318,7 +319,7 @@ export function ContentFilterSettingsForm({
 
 			<div className="flex items-center gap-3">
 				<Switch
-					id="content-filter-enforce"
+					id={fieldId("enforce")}
 					checked={enforce}
 					disabled={pending || readOnly}
 					onCheckedChange={(checked) => {
@@ -327,9 +328,7 @@ export function ContentFilterSettingsForm({
 					}}
 				/>
 				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-enforce">
-						Block violating requests
-					</Label>
+					<Label htmlFor={fieldId("enforce")}>Block violating requests</Label>
 					<p className="text-xs text-muted-foreground">
 						Off records violations as metadata only. On returns the gateway
 						content filter response for requests over their tier&apos;s
@@ -342,7 +341,7 @@ export function ContentFilterSettingsForm({
 
 			<div className="flex items-center gap-3">
 				<Switch
-					id="content-filter-enforce-enterprise"
+					id={fieldId("enforce-enterprise")}
 					checked={anyEnforced && enforceEnterprise}
 					disabled={pending || readOnly || !anyEnforced}
 					onCheckedChange={(checked) => {
@@ -351,7 +350,7 @@ export function ContentFilterSettingsForm({
 					}}
 				/>
 				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-enforce-enterprise">
+					<Label htmlFor={fieldId("enforce-enterprise")}>
 						Also block enterprise organizations
 					</Label>
 					<p className="text-xs text-muted-foreground">
@@ -364,7 +363,7 @@ export function ContentFilterSettingsForm({
 			<div className="space-y-3">
 				<div className="flex items-center gap-3">
 					<Switch
-						id="content-filter-limit-groups"
+						id={fieldId("limit-groups")}
 						checked={limitGroups}
 						disabled={pending || readOnly}
 						onCheckedChange={(checked) => {
@@ -373,7 +372,7 @@ export function ContentFilterSettingsForm({
 						}}
 					/>
 					<div className="space-y-0.5">
-						<Label htmlFor="content-filter-limit-groups">
+						<Label htmlFor={fieldId("limit-groups")}>
 							Block only selected groups
 						</Label>
 						<p className="text-xs text-muted-foreground">
@@ -578,7 +577,7 @@ export function ContentFilterSettingsForm({
 
 			{runsInternal && (
 				<div className="space-y-2">
-					<Label htmlFor="content-filter-internal-scope">
+					<Label htmlFor={fieldId("internal-scope")}>
 						Internal classifier input
 					</Label>
 					<Select
@@ -589,7 +588,7 @@ export function ContentFilterSettingsForm({
 							setInternalScope(value as Scope);
 						}}
 					>
-						<SelectTrigger id="content-filter-internal-scope" className="w-64">
+						<SelectTrigger id={fieldId("internal-scope")} className="w-64">
 							<SelectValue />
 						</SelectTrigger>
 						<SelectContent>
@@ -669,7 +668,7 @@ export function ContentFilterSettingsForm({
 
 			<div className="flex items-center gap-3">
 				<Switch
-					id="content-filter-moderate-embeddings"
+					id={fieldId("moderate-embeddings")}
 					checked={moderateEmbeddings}
 					disabled={pending || readOnly}
 					onCheckedChange={(checked) => {
@@ -678,7 +677,7 @@ export function ContentFilterSettingsForm({
 					}}
 				/>
 				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-moderate-embeddings">
+					<Label htmlFor={fieldId("moderate-embeddings")}>
 						Moderate embeddings
 					</Label>
 					<p className="text-xs text-muted-foreground">
@@ -799,11 +798,11 @@ export function ContentFilterSettingsForm({
 			</div>
 
 			<div className="space-y-2">
-				<Label htmlFor="content-filter-enforce-sample-rate">
+				<Label htmlFor={fieldId("enforce-sample-rate")}>
 					Blocking sample rate (%)
 				</Label>
 				<Input
-					id="content-filter-enforce-sample-rate"
+					id={fieldId("enforce-sample-rate")}
 					type="number"
 					min={0}
 					max={100}

@@ -283,10 +283,19 @@ export default async function ContentFilterPage({
 							<TabsTrigger value="us">US</TabsTrigger>
 							<TabsTrigger value="eu">EU</TabsTrigger>
 						</TabsList>
-						<TabsContent value="us" className="pt-4">
+						{/* Mounted while hidden, so drafts and pending saves survive a tab switch. */}
+						<TabsContent
+							value="us"
+							forceMount
+							className="pt-4 data-[state=inactive]:hidden"
+						>
 							<ContentFilterSettingsForm settings={settings} />
 						</TabsContent>
-						<TabsContent value="eu" className="space-y-4 pt-4">
+						<TabsContent
+							value="eu"
+							forceMount
+							className="space-y-4 pt-4 data-[state=inactive]:hidden"
+						>
 							<p className="text-sm text-muted-foreground">
 								Applies to the EU endpoint only, separately from the US
 								settings. Off until enabled here.
