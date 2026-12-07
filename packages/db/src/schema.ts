@@ -518,6 +518,9 @@ export const organization = snakeCase.table(
 		defaultDeveloperPeriodUsageDurationUnit: text({
 			enum: ["hour", "day", "week", "month"],
 		}),
+		// Maximum API key lifetime in days (enterprise access control). New and
+		// reactivated keys must expire within this window; null = no limit.
+		maxApiKeyLifetimeDays: integer(),
 	},
 	(table) => [
 		index("organization_created_at_idx").on(table.createdAt),
@@ -1108,6 +1111,9 @@ export const enterpriseContactSubmission = snakeCase.table(
 		email: text().notNull(),
 		country: text().notNull(),
 		size: text().notNull(),
+		// ENTERPRISE_CONTACT_SEATS / ENTERPRISE_CONTACT_NEEDS in @llmgateway/shared.
+		seats: text(),
+		needs: text().array(),
 		deployment: text({
 			enum: ["self_host", "cloud", "not_sure"],
 		}),
@@ -1774,6 +1780,15 @@ export const project = snakeCase.table(
 		// Per-project override of the organization's smart-routing configuration.
 		// Null = inherit the organization default.
 		smartRoutingConfig: json().$type<SmartRoutingConfig>(),
+		// Hard spend budget for the whole project, shaped like the API key
+		// limits. Spend is read from the per-key aggregates (api_key.usage and
+		// api_key_hourly_stats), so no usage counter lives on this row.
+		usageLimit: decimal(),
+		periodUsageLimit: decimal(),
+		periodUsageDurationValue: integer(),
+		periodUsageDurationUnit: text({
+			enum: ["hour", "day", "week", "month"],
+		}),
 	},
 	(table) => [index("project_organization_id_idx").on(table.organizationId)],
 );
@@ -2472,6 +2487,13 @@ export const providerKey = snakeCase.table(
 		// only those for its credits-mode traffic, and a dedicated credential
 		// never serves any other organization. NULL = shared fleet.
 		dedicatedOrganizationIds: text().array(),
+		// Dedicated only: when true, its organizations still fall back to the
+		// shared fleet (shared managed credentials, else the `LLM_*` env vars)
+		// for requests no dedicated credential can serve — down, capped, or a
+		// model it does not cover. Dedicated credentials are always tried first.
+		// False locks the organizations to their dedicated credentials, and any
+		// one locked dedicated credential locks the provider for them.
+		dedicatedFallback: boolean().notNull().default(false),
 		// Region a managed credential is scoped to, mirroring the
 		// `{ENV_VAR}__{REGION}` overrides. NULL means it serves every region the
 		// provider's credential covers.
@@ -5080,10 +5102,12 @@ export const auditLogActions = [
 	"organization.manage",
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
+	"organization.api_key_lifetime.update",
 	// Project
 	"project.create",
 	"project.update",
 	"project.delete",
+	"project.budget_update",
 	// Team
 	"team_member.add",
 	"team_member.update",
@@ -6254,6 +6278,7 @@ export const providerClaim = snakeCase.table(
 		// 0 = none, 1 = Type I, 2 = Type II, null = not stated.
 		soc2: integer(),
 		iso27001: boolean(),
+		hipaa: boolean(),
 		profileUpdatedAt: timestamp(),
 		claimedBy: text().references(() => user.id, { onDelete: "set null" }),
 		status: text({ enum: ["pending", "active", "rejected", "revoked"] })
@@ -6287,6 +6312,8 @@ export interface AirworthyAttestedProfile {
 	gdpr: boolean | null;
 	soc2: 0 | 1 | 2 | null;
 	iso27001: boolean | null;
+	// Absent on certificates issued before carriers could declare HIPAA.
+	hipaa?: boolean | null;
 }
 
 // Airworthy: LLM Gateway's certificate that an Airside carrier's declared

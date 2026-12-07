@@ -252,6 +252,41 @@ export const modelCategoryContent = {
 			},
 		],
 	},
+	healthcare: {
+		metaTitle: "Best AI Models for Healthcare and Life Sciences",
+		metaDescription:
+			"Compare LLMs for healthcare work — clinical note summaries, medical coding, patient messaging, literature review and biology research. Prices, context windows, and each provider's data policy, on one API key.",
+		heading: "Best Models for Healthcare",
+		subheading:
+			"Models for clinical documentation, medical coding, patient communication, and biomedical research — compared by price, context window, and where the data goes",
+		intro: [
+			"Healthcare puts three demands on a language model. It has to reason carefully over long, messy input such as a discharge summary, a year of visit notes, or forty papers on one drug target. It has to be cheap enough to run on every encounter, not only the hard ones. And the provider serving it has to be one your organization is allowed to send data to. This page lists models for the first two and links to the provider facts you need for the third.",
+			"The list has three groups: frontier models for reasoning over records and literature, small fast models for high-volume summarising and coding suggestions, and open-weight models for teams that need to run inference in their own environment. Google's MedGemma 2, released on December 3, 2026, is built on Gemma 4 and published as open weights for self-deployment; it is not offered as a hosted API here, while the general-purpose Gemma 4 models it builds on are. Each provider page shows that provider's data policy: training on API data, prompt logging, retention, and the certifications it holds or declares, including HIPAA where a provider states it.",
+			"A model on this list is not a medical device and its output is not medical advice. Keep a clinician in the loop, and do not send protected health information to any provider, or through any gateway, without the agreements your organization requires.",
+		],
+		faqs: [
+			{
+				question: "What is the best AI model for healthcare?",
+				answer:
+					"It depends on the task. Summarising a long record or reviewing literature rewards the strongest reasoning model with a large context window. Drafting patient messages, suggesting billing codes or structuring notes at volume is better served by a small, fast model that costs a fraction per token. Teams that cannot send data to a third party pick an open-weight model they can host themselves. The list above shows live prices and context sizes for each.",
+			},
+			{
+				question: "Are these models HIPAA compliant?",
+				answer:
+					"HIPAA applies to how an organization and its vendors handle protected health information, not to a model. What matters is whether the provider serving the model supports HIPAA workloads and will sign a business associate agreement with you. Provider pages on LLM Gateway show a HIPAA entry when a provider has declared it, next to SOC 2, ISO 27001 and GDPR. LLM Gateway itself holds a SOC 2 Type II report and does not by itself make an application HIPAA compliant; contact us before sending protected health information.",
+			},
+			{
+				question: "Is MedGemma 2 available through LLM Gateway?",
+				answer:
+					"No. Google released MedGemma 2 on December 3, 2026 as open weights built on Gemma 4, for developers to run locally or deploy to their own endpoint. It is not offered as a hosted, pay-per-token API, so there is nothing for the gateway to route to. The Gemma 4 models are available, and on the Enterprise plan you can connect your own OpenAI-compatible MedGemma deployment as a custom provider.",
+			},
+			{
+				question: "Can I keep patient data inside my own infrastructure?",
+				answer:
+					"Only when the model runs there too. The gateway core is open source under AGPLv3 and can be self-hosted, but a request still goes to whichever provider serves the model. On the Enterprise plan a custom provider can point at an OpenAI-compatible model you run yourself. On the hosted service the gateway stores request metadata by default, not prompts or completions; full payload retention is an Enterprise setting, and Responses API state is kept for 30 days unless a request sends store: false. Enterprise guardrails can redact personal data before a request reaches a provider.",
+			},
+		],
+	},
 	"long-context": {
 		metaTitle: "Long Context LLMs — Models With 200K+ Token Windows",
 		metaDescription:

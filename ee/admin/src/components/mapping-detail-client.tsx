@@ -139,10 +139,10 @@ export function MappingDetailClient({
 
 	return (
 		<>
-			<header className="flex items-start gap-3">
+			<header className="flex flex-wrap items-start gap-3">
 				<ProviderIcon className="mt-1 h-8 w-8 shrink-0 dark:text-white" />
-				<div className="flex-1">
-					<h1 className="text-3xl font-semibold tracking-tight">
+				<div className="min-w-0 flex-1">
+					<h1 className="text-3xl font-semibold tracking-tight break-words">
 						{mapping.providerId}/{mapping.modelId}
 					</h1>
 					<p className="mt-1 text-sm text-muted-foreground">
@@ -161,33 +161,35 @@ export function MappingDetailClient({
 						<VerificationStatusBadge verification={latestVerification} />
 					</div>
 				</div>
-				<Button asChild variant="outline" size="sm">
-					<a
-						href={publicModelUrl(mapping.modelId, mapping.providerId)}
-						target="_blank"
-						rel="noopener noreferrer"
-					>
-						<ExternalLink className="mr-1 h-4 w-4" />
-						Model card
-					</a>
-				</Button>
-				<Button asChild variant="outline" size="sm">
-					<Link href={recentErrorsHref}>
-						<AlertTriangle className="mr-1 h-4 w-4" />
-						Recent errors
-					</Link>
-				</Button>
-				<ModelVerificationDialog
-					title={`${mapping.providerId}/${mapping.modelId}${mapping.region ? `:${mapping.region}` : ""}`}
-					mappingId={mapping.id}
-					latest={latestVerification}
-					onSettled={() => void verificationsQuery.refetch()}
-				>
-					<Button variant="outline" size="sm" data-testid="verify-mapping">
-						<ShieldCheck className="mr-1 h-4 w-4" />
-						<AdminOnly fallback="Verification">Verify</AdminOnly>
+				<div className="flex w-full flex-wrap gap-3 sm:w-auto">
+					<Button asChild variant="outline" size="sm">
+						<a
+							href={publicModelUrl(mapping.modelId, mapping.providerId)}
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							<ExternalLink className="mr-1 h-4 w-4" />
+							Model card
+						</a>
 					</Button>
-				</ModelVerificationDialog>
+					<Button asChild variant="outline" size="sm">
+						<Link href={recentErrorsHref}>
+							<AlertTriangle className="mr-1 h-4 w-4" />
+							Recent errors
+						</Link>
+					</Button>
+					<ModelVerificationDialog
+						title={`${mapping.providerId}/${mapping.modelId}${mapping.region ? `:${mapping.region}` : ""}`}
+						mappingId={mapping.id}
+						latest={latestVerification}
+						onSettled={() => void verificationsQuery.refetch()}
+					>
+						<Button variant="outline" size="sm" data-testid="verify-mapping">
+							<ShieldCheck className="mr-1 h-4 w-4" />
+							<AdminOnly fallback="Verification">Verify</AdminOnly>
+						</Button>
+					</ModelVerificationDialog>
+				</div>
 			</header>
 
 			<CatalogDetailUsageMode />

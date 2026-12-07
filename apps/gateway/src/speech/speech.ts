@@ -40,6 +40,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -77,6 +78,7 @@ import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
 import { usageCost } from "@/lib/usage-cost.js";
+import { toHttpsDashScopeResultUrl } from "@/speech/dashscope-result-url.js";
 import { buildMusicRequestBody, extractMusicAudio } from "@/speech/music.js";
 import {
 	encodeSpeechEvents,
@@ -738,6 +740,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	await assertMemberProjectAccess(apiKey, baseProject.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(baseProject, apiKey);
 
 	const baseOrganization = await findOrganizationById(
 		baseProject.organizationId,
@@ -1968,9 +1971,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				let redirectBlocked = false;
 				if (typeof audioUrl === "string" && audioUrl) {
 					try {
-						const audioResponse = await fetchProviderIssuedUrl(audioUrl, {
-							signal: createCombinedSignal(controller),
-						});
+						const audioResponse = await fetchProviderIssuedUrl(
+							toHttpsDashScopeResultUrl(audioUrl),
+							{ signal: createCombinedSignal(controller) },
+						);
 						if (audioResponse.ok) {
 							out = Buffer.from(await audioResponse.arrayBuffer());
 						} else {

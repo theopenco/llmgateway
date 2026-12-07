@@ -1,13 +1,13 @@
 ---
 title: Master Keys
-description: Provision projects and API keys programmatically with org-scoped master keys
+description: Provision projects, API keys, and budgets programmatically with org-scoped master keys
 icon: KeyRound
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 import { ThemedImage } from "@/components/themed-image";
 
-The Master Keys page lets you create and manage org-scoped bearer tokens for the `/v1/master/*` API — so your own backend can provision projects, gateway API keys, and IAM rules programmatically, without going through the dashboard.
+The Master Keys page lets you create and manage org-scoped bearer tokens for the `/v1/master/*` API — so your own backend can provision projects, gateway API keys, IAM rules, and member and team budgets programmatically, without going through the dashboard.
 
 <ThemedImage
 	alt="Master Keys"
@@ -74,4 +74,4 @@ curl https://internal.llmgateway.io/v1/master/projects \
   -H "Authorization: Bearer llmgmk_..."
 ```
 
-See the [Master Keys feature documentation](/features/master-keys) for the full endpoint reference, including project management, gateway API key provisioning, per-key IAM rules, and [member-level IAM rules](/features/master-keys#member-iam-rules) (addressable by membership id or email).
+See the [Master Keys feature documentation](/features/master-keys) for the full endpoint reference, including project management, gateway API key provisioning (with expiry and rolling), per-key IAM rules, [member-level IAM rules](/features/master-keys#member-iam-rules) (addressable by membership id or email), and [member and team budgets](/features/master-keys#member-and-team-budgets).

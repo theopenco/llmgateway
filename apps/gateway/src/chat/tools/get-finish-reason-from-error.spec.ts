@@ -33,6 +33,8 @@ describe("getFinishReasonFromError", () => {
 			"The model foo-bar was not found",
 			"Model not found",
 			"No such model: foo-bar",
+			"Invalid value for 'model'. Please select a valid text model.",
+			"Unable to access non-serverless model zai-org/GLM-4.7. Please visit https://api.together.ai/models/zai-org/GLM-4.7 to create and start a new dedicated endpoint for the model.",
 		]) {
 			expect(
 				getFinishReasonFromError(

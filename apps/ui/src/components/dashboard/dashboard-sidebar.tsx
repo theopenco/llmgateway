@@ -1099,7 +1099,7 @@ function UpgradeCTA({
 	}
 
 	return (
-		<div className="px-4 py-2 group-data-[collapsible=icon]:hidden">
+		<div className="px-4 py-2 group-data-[collapsible=icon]:hidden max-xl:[@media(max-height:800px)]:hidden">
 			<div className="rounded-lg bg-linear-to-r from-blue-500 to-purple-600 p-4 text-white">
 				<div className="flex items-start justify-between">
 					<div className="flex-1">

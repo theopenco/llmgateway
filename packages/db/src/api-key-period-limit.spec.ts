@@ -4,6 +4,7 @@ import {
 	addApiKeyPeriodDuration,
 	apiKeyPeriodDurationMaxValues,
 	getApiKeyCurrentPeriodState,
+	getHourlyBudgetWindowStart,
 	isValidApiKeyPeriodDuration,
 } from "./api-key-period-limit.js";
 
@@ -86,5 +87,59 @@ describe("api-key-period-limit", () => {
 		expect(state.usage).toBe("3.25");
 		expect(state.startedAt?.toISOString()).toBe("2026-03-29T09:00:00.000Z");
 		expect(state.resetAt?.toISOString()).toBe("2026-03-31T09:00:00.000Z");
+	});
+
+	it("spans exactly the period's hourly buckets ending at the current hour", () => {
+		const now = new Date("2026-06-15T10:59:00.000Z");
+
+		// A one-hour window is just the current bucket, not the previous one.
+		expect(getHourlyBudgetWindowStart(1, "hour", now).toISOString()).toBe(
+			"2026-06-15T10:00:00.000Z",
+		);
+		expect(getHourlyBudgetWindowStart(3, "hour", now).toISOString()).toBe(
+			"2026-06-15T08:00:00.000Z",
+		);
+		expect(getHourlyBudgetWindowStart(1, "day", now).toISOString()).toBe(
+			"2026-06-14T11:00:00.000Z",
+		);
+		// The start only moves when the hour rolls over, so earlier buckets drop
+		// out of the window and the budget frees up again.
+		expect(
+			getHourlyBudgetWindowStart(
+				1,
+				"day",
+				new Date("2026-06-15T11:00:00.000Z"),
+			).toISOString(),
+		).toBe("2026-06-14T12:00:00.000Z");
+	});
+
+	it("uses UTC hours regardless of the process time zone", () => {
+		const previousTz = process.env.TZ;
+		try {
+			// Half-hour offset: the window still starts on a UTC hour.
+			process.env.TZ = "Asia/Kolkata";
+			expect(
+				getHourlyBudgetWindowStart(
+					1,
+					"hour",
+					new Date("2026-06-15T10:40:00.000Z"),
+				).toISOString(),
+			).toBe("2026-06-15T10:00:00.000Z");
+			// A DST change day in New York still spans 24 hourly buckets.
+			process.env.TZ = "America/New_York";
+			expect(
+				getHourlyBudgetWindowStart(
+					1,
+					"day",
+					new Date("2026-03-08T12:30:00.000Z"),
+				).toISOString(),
+			).toBe("2026-03-07T13:00:00.000Z");
+		} finally {
+			if (previousTz === undefined) {
+				delete process.env.TZ;
+			} else {
+				process.env.TZ = previousTz;
+			}
+		}
 	});
 });

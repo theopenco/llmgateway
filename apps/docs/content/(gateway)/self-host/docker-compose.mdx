@@ -163,12 +163,17 @@ Managed credentials cover the same axes as the environment variables they replac
   test, such as video generation, stay manual. Each
   run is listed under the credential's sync history.
 - Optional dedicated organizations, searchable by name, email or id. An
-  organization with an active dedicated credential for a provider uses only its
+  organization with an active dedicated credential for a provider uses its
   dedicated credentials for that provider's credits-mode traffic (still billed
-  to its credits), never shared ones or the environment. No other organization
-  uses a dedicated credential, and a dedicated credential does not supersede the
-  provider's environment variables for them. Dedicated credentials apply to all
-  plans, so they take no audience.
+  to its credits). By default it is locked to them, never using shared ones or
+  the environment. Turn on **Fall back to shared credentials** to try the
+  dedicated credentials first and fall back to the shared ones (or, without
+  any, the environment) when no dedicated credential can serve a request:
+  unhealthy, at a cap, or not covering the model. If any of an organization's
+  dedicated credentials for a provider is locked, the provider stays locked for
+  it. No other organization uses a dedicated credential, and a dedicated
+  credential does not supersede the provider's environment variables for them.
+  Dedicated credentials apply to all plans, so they take no audience.
 
 A request that resolves no region is served from the provider's default region,
 so it is served by a region-agnostic credential or by one pinned to that default

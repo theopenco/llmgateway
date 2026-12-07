@@ -9,12 +9,13 @@ Run commands from the repository root.
 
 - `pnpm push` — push the schema to the dev (`pnpm push-dev`) and test (`pnpm push-test`) databases.
 - `pnpm seed` — seed data.
-- `pnpm run setup` — reset, push, and seed (use the `local-stack` skill first).
+- `pnpm run setup` runs `docker compose down -v` (deletes all local Postgres and Redis data in the compose project), then pushes and seeds. Confirm your project name with the `local-stack` skill first.
 
 ## Schema changes
 
-Edit `packages/db/src/schema.ts`, then use the `migrations` skill. Refresh local
-state with `pnpm run setup`. Production applies migrations before rolling out
+Edit `packages/db/src/schema.ts`, then use the `migrations` skill. Refresh the
+local schema with `pnpm push` (then `pnpm seed` if needed); `pnpm run setup`
+wipes local data. Production applies migrations before rolling out
 new images, so new code may rely on new columns and backfills at startup.
 
 A new `organization` column goes into `SerializedOrganization`'s `Omit` list
@@ -34,7 +35,7 @@ full `pnpm build`.
 - The gateway request path reads no `log` rows at all; hot-path signals come from Redis counters maintained on the write path or small cached rows.
 - `used_model` stores `provider/model[:region]`. Compare with catalogue ids after `split_part(split_part(used_model, '/', 2), ':', 1)` (as in `stats-calculator.ts`), and use the same shape in seeds and fixtures.
 - Cost columns are `real`, and `SUM(real)` accumulates in float4. Sum as `SUM(CAST(col AS DOUBLE PRECISION))`; for exact reads `SUM(CAST(CAST(col AS DOUBLE PRECISION) AS NUMERIC))`. `real::numeric` rounds to 6 digits.
-- Coordinate settings updates by validating state at each write boundary; advisory locks such as `pg_advisory_xact_lock` are not used (the migration runner's advisory lock is the only one).
+- Serialise per-entity read-modify-write (credits, top-ups, seats, referrals, points) with `SELECT pg_advisory_xact_lock(...)` as the first statement in the transaction, as in `apps/api/src/stripe.ts`, `apps/api/src/utils/lounge-points.ts`, `apps/api/src/utils/personal-org.ts`, `apps/api/src/lib/enterprise-seats.ts` and `apps/api/src/lib/referral-eligibility.ts`. Key it with `hashtext('<namespace>:<id>')`, or a fixed constant for a global lock. Request code uses only the xact variant, which releases at commit; session locks are for the migration runner (`packages/db/src/migrate.ts`) and the test harness. For plain settings updates, validate state at each write boundary instead.
 
 ## Cached client
 

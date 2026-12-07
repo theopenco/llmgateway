@@ -2,6 +2,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -201,6 +202,18 @@ export async function authorizeAccount(
 			code: "member_budget_exceeded",
 			message:
 				error instanceof Error ? error.message : "Member spend budget reached.",
+			severity: "deny",
+		};
+	}
+
+	try {
+		await assertProjectWithinBudget(freshProject, freshKey);
+	} catch (error) {
+		return {
+			ok: false,
+			code: "project_usage_limit_exceeded",
+			message:
+				error instanceof Error ? error.message : "Project usage limit reached.",
 			severity: "deny",
 		};
 	}
