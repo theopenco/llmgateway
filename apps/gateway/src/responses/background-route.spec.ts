@@ -557,10 +557,14 @@ describe("stale background responses", () => {
 			vi.useRealTimers();
 		}
 
-		// A run that was alive after all still stores its outcome.
+		// Failed is final: a run that was alive after all is stopped and stores
+		// nothing, so a client that retries does not get two results.
+		await vi.waitFor(() => expect(run.signal()?.aborted).toBe(true), {
+			timeout: 5_000,
+		});
 		run.release(chatCompletion());
 		expect(await waitForPendingWork(5_000)).toBe(0);
-		expect((await call(`/${queued.id}`)).body.status).toBe("completed");
+		expect((await call(`/${queued.id}`)).body.status).toBe("failed");
 	});
 });
 
@@ -719,5 +723,102 @@ describe("DELETE /v1/responses/:id on a background response", () => {
 
 		expect(failures).toBe(0);
 		expect((await call(`/${queued.id}`)).body.status).toBe("completed");
+	});
+
+	it("retries a DELETE that failed before hiding the response", async () => {
+		const storage = new MemoryResponsesStorage();
+		const setIfAbsent = storage.setIfAbsent.bind(storage);
+		let failures = 1;
+		vi.spyOn(storage, "setIfAbsent").mockImplementation(async (key, value) => {
+			if (failures > 0 && value === "cancelled") {
+				failures--;
+				throw new Error("Redis unavailable");
+			}
+			return await setIfAbsent(key, value);
+		});
+		setResponsesStorageForTesting(storage);
+		const run = heldChatCompletion();
+		const queued = await createBackground();
+		await waitForRunStart();
+
+		const failed = await responses.request(`/${queued.id}`, {
+			method: "DELETE",
+			headers: { Authorization: "Bearer test-token" },
+		});
+		expect(failed.status).toBe(500);
+		// Still visible, so the retry finds it and finishes the job.
+		expect((await call(`/${queued.id}`)).body.status).toBe("in_progress");
+		expect((await call(`/${queued.id}`, "DELETE")).status).toBe(200);
+		expect(run.signal()?.aborted).toBe(true);
+
+		run.release(chatCompletion());
+		expect(await waitForPendingWork(5_000)).toBe(0);
+		expect((await call(`/${queued.id}`)).status).toBe(404);
+	});
+});
+
+describe("background run outcome claims", () => {
+	it("sends nothing for a cancel accepted while the run marks its start", async () => {
+		const storage = new MemoryResponsesStorage();
+		const set = storage.set.bind(storage);
+		vi.spyOn(storage, "set").mockImplementation(async (key, value) => {
+			if (key.includes(":bg:started:")) {
+				// Another instance accepts a cancel of the queued response.
+				await storage.setIfAbsent(
+					key.replace(":bg:started:", ":bg:outcome:"),
+					"cancelled",
+				);
+			}
+			await set(key, value);
+		});
+		setResponsesStorageForTesting(storage);
+
+		const queued = await createBackground();
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		expect(state.forward).not.toHaveBeenCalled();
+		expect((await call(`/${queued.id}`)).body.status).toBe("cancelled");
+	});
+
+	it("keeps its outcome claim when the reply to it was lost", async () => {
+		const storage = new MemoryResponsesStorage();
+		const setIfAbsent = storage.setIfAbsent.bind(storage);
+		let lost = 1;
+		vi.spyOn(storage, "setIfAbsent").mockImplementation(async (key, value) => {
+			const claimed = await setIfAbsent(key, value);
+			if (lost > 0 && value.startsWith("finished:")) {
+				lost--;
+				throw new Error("Connection reset");
+			}
+			return claimed;
+		});
+		setResponsesStorageForTesting(storage);
+
+		const queued = await createBackground();
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		expect(lost).toBe(0);
+		expect((await call(`/${queued.id}`)).body.status).toBe("completed");
+	});
+
+	it("answers 404 to a cancel when the response is deleted meanwhile", async () => {
+		const storage = new MemoryResponsesStorage();
+		const setIfAbsent = storage.setIfAbsent.bind(storage);
+		vi.spyOn(storage, "setIfAbsent").mockImplementation(async (key, value) => {
+			if (value === "cancelled") {
+				// A DELETE on another instance lands between the cancel's reads.
+				await storage.set(key.replace(":bg:outcome:", ":bg:deleted:"), "1");
+			}
+			return await setIfAbsent(key, value);
+		});
+		setResponsesStorageForTesting(storage);
+		const run = heldChatCompletion();
+		const queued = await createBackground();
+		await waitForRunStart();
+
+		expect((await call(`/${queued.id}/cancel`, "POST")).status).toBe(404);
+
+		run.release(chatCompletion());
+		expect(await waitForPendingWork(5_000)).toBe(0);
 	});
 });

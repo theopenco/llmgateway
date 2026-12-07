@@ -1599,7 +1599,12 @@ responses.post("/:response_id/cancel", async (c) => {
 		// still writing its outcome, so this read can say in_progress. That is
 		// accurate: the cancel did not take, and the next read returns the
 		// finished response.
-		stored = (await getStoredResponse(responseId, auth.projectId)) ?? stored;
+		const reread = await getStoredResponse(responseId, auth.projectId);
+		// Deleted in the meantime.
+		if (!reread) {
+			return responseNotFound(c, responseId);
+		}
+		stored = reread;
 	}
 
 	return c.json(storedResponseBody(c, stored));

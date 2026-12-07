@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { trackPendingWork } from "@/lib/pending-work.js";
 import { requestLogContext } from "@/lib/request-log-context.js";
 
@@ -8,10 +10,12 @@ import {
 	BACKGROUND_HEARTBEAT_INTERVAL_MS,
 	BACKGROUND_INTERRUPTED_ERROR,
 	BACKGROUND_TIMEOUT_ERROR,
+	backgroundRunClaim,
 	backgroundRunTimeoutMs,
 	claimBackgroundOutcome,
-	isBackgroundCancelled,
+	claimBackgroundRunOutcome,
 	markBackgroundStarted,
+	readBackgroundOutcome,
 	reapplyBackgroundDeletion,
 	storeResponse,
 	type StoredResponseData,
@@ -21,9 +25,25 @@ import {
 // How often a run checks for a cancel received by another gateway instance.
 const CANCEL_POLL_INTERVAL_MS = 2_000;
 
-// Attempts at storing a run's outcome, with a growing delay between them.
-const STORE_ATTEMPTS = 3;
-const STORE_RETRY_DELAY_MS = 500;
+// Attempts at claiming and storing a run's outcome, with a growing delay.
+const WRITE_ATTEMPTS = 3;
+const WRITE_RETRY_DELAY_MS = 500;
+
+/** Run `attempt`, retrying a thrown error with a growing delay. */
+async function withRetries<T>(attempt: () => Promise<T>): Promise<T> {
+	for (let n = 1; ; n++) {
+		try {
+			return await attempt();
+		} catch (error) {
+			if (n >= WRITE_ATTEMPTS) {
+				throw error;
+			}
+			await new Promise((resolve) =>
+				setTimeout(resolve, WRITE_RETRY_DELAY_MS * n),
+			);
+		}
+	}
+}
 
 /** Why a run was aborted: a cancel, its deadline, or this pod shutting down. */
 type AbortReason = "cancelled" | "deadline" | "interrupted";
@@ -150,10 +170,15 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 		() => abort("deadline"),
 		Math.max(0, deadline - Date.now()),
 	);
+	// The outcome claim that marks this run as the one storing the response.
+	const runId = randomUUID();
+	const ownClaim = backgroundRunClaim(runId);
+	// A cancel, a delete, or a read that found the run dead claimed the
+	// outcome: stop the call, whose result could no longer be stored.
 	const cancelPoll = setInterval(() => {
-		isBackgroundCancelled(responseId, projectId).then(
-			(cancelled) => {
-				if (cancelled) {
+		readBackgroundOutcome(responseId, projectId).then(
+			(claim) => {
+				if (claim !== null && claim !== ownClaim) {
 					abort("cancelled");
 				}
 			},
@@ -167,36 +192,44 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 	}, CANCEL_POLL_INTERVAL_MS);
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 
-	// A cancel that won the claim keeps the cancelled response: the request
-	// itself was still logged and billed once by the chat handler.
+	// Whoever claimed the outcome first decides what the response ends as. A
+	// cancel that won keeps the cancelled response: the request itself was
+	// still logged and billed once by the chat handler.
 	const finish = async (outcome: StoredResponseData) => {
-		if (!(await claimBackgroundOutcome(responseId, projectId, "finished"))) {
+		if (
+			!(await withRetries(() =>
+				claimBackgroundRunOutcome(responseId, projectId, runId),
+			))
+		) {
 			return;
 		}
-		// The claim is taken, so nothing else will store this outcome: retry a
-		// failed write. If every attempt fails, the record stays pending with no
-		// heartbeat, so it reads as failed within the heartbeat bound.
-		for (let attempt = 1; ; attempt++) {
-			if (await storeResponse(responseId, outcome, projectId)) {
-				break;
-			}
-			if (attempt === STORE_ATTEMPTS) {
-				logger.error("Failed to store background response", { responseId });
-				break;
-			}
-			await new Promise((resolve) =>
-				setTimeout(resolve, STORE_RETRY_DELAY_MS * attempt),
-			);
+		// Nothing else will store this outcome now. If every write fails, the
+		// record stays pending with no heartbeat, so it reads as failed within
+		// the heartbeat bound.
+		try {
+			await withRetries(async () => {
+				if (!(await storeResponse(responseId, outcome, projectId))) {
+					throw new Error("The background response could not be stored.");
+				}
+			});
+		} catch (error) {
+			logger.error("Failed to store background response", {
+				responseId,
+				error,
+			});
 		}
 		await reapplyBackgroundDeletion(responseId, projectId);
 	};
 
 	try {
 		try {
-			if (await isBackgroundCancelled(responseId, projectId)) {
+			// Look for a cancel only once the start is visible. A cancel accepted
+			// before this read stops the run before anything is sent; one accepted
+			// after it is a cancel of a running response, which the poll aborts.
+			await markBackgroundStarted(responseId, projectId);
+			if ((await readBackgroundOutcome(responseId, projectId)) !== null) {
 				return;
 			}
-			await markBackgroundStarted(responseId, projectId);
 		} catch (error) {
 			// Nothing ran, so nothing was billed. Fail the response now instead of
 			// leaving it queued until it reads as stale.
