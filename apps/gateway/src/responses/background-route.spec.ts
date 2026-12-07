@@ -27,6 +27,7 @@ const state = vi.hoisted(() => ({
 	readAccess: vi.fn(),
 	zdr: false,
 	logRows: [] as unknown[],
+	logQueries: 0,
 }));
 
 vi.mock("@/lib/gateway-read-access.js", () => ({
@@ -75,7 +76,12 @@ vi.mock("@llmgateway/db", async (importOriginal) => {
 		db: {
 			select: () => ({
 				from: () => ({
-					where: () => ({ limit: async () => state.logRows }),
+					where: () => ({
+						limit: async () => {
+							state.logQueries++;
+							return state.logRows;
+						},
+					}),
 				}),
 			}),
 		},
@@ -313,6 +319,7 @@ beforeEach(() => {
 	state.readAccess.mockReset();
 	state.zdr = false;
 	state.logRows = [];
+	state.logQueries = 0;
 });
 
 afterEach(async () => {
@@ -852,6 +859,13 @@ describe("stale background responses", () => {
 		);
 		state.logRows = [cancelledLogRow("resp_dead")];
 
+		// A read never waits on the log table: it reports the usage as unknown
+		// and recovers it in the background.
+		expect((await call("/resp_dead")).body).toMatchObject({
+			status: "failed",
+			usage: null,
+		});
+		expect(await waitForPendingWork(5_000)).toBe(0);
 		expect((await call("/resp_dead")).body).toMatchObject({
 			status: "failed",
 			usage: CANCELLED_USAGE,
@@ -861,6 +875,35 @@ describe("stale background responses", () => {
 		expect((await call("/resp_dead")).body.usage).toMatchObject(
 			CANCELLED_USAGE,
 		);
+	});
+
+	it("recovers a dead run's usage at most once a minute", async () => {
+		const storage = new MemoryResponsesStorage();
+		setResponsesStorageForTesting(storage);
+		await storeResponse(
+			"resp_dead",
+			{
+				id: "resp_dead",
+				input: [],
+				output: [],
+				model: "gpt-4o",
+				status: "queued",
+				created_at: Math.floor(Date.now() / 1000) - 300,
+				response: { id: "resp_dead", status: "queued", background: true },
+			},
+			"project",
+		);
+		await storage.set(
+			"responses:bg:started:project:resp_dead",
+			String(Date.now() - 200_000),
+		);
+		// No row yet (still queued for the worker): unknown, and repeated reads
+		// within the window do not query the log table again.
+		for (let read = 0; read < 3; read++) {
+			expect((await call("/resp_dead")).body.usage).toBeNull();
+			expect(await waitForPendingWork(5_000)).toBe(0);
+		}
+		expect(state.logQueries).toBe(1);
 	});
 });
 

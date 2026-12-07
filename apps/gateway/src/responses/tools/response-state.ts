@@ -1,5 +1,6 @@
 import crypto from "crypto";
 
+import { trackPendingWork } from "@/lib/pending-work.js";
 import { getGatewayTimeoutMs } from "@/lib/timeout-config.js";
 
 import { swrWrap } from "@llmgateway/cache";
@@ -145,7 +146,13 @@ function toolsStorageKey(projectId: string, toolsRef: string): string {
 // a cancelled or deleted record.
 // `usage` is what the run's chat hop was billed, recorded by the run whoever
 // claimed the outcome, so a cancelled response reports it too.
-type BackgroundField = "started" | "outcome" | "deleted" | "usage";
+type BackgroundField =
+	| "started"
+	| "outcome"
+	| "deleted"
+	| "usage"
+	// Throttles recovering a dead run's usage from its log row.
+	| "recovery";
 
 function backgroundStorageKey(
 	field: BackgroundField,
@@ -339,23 +346,56 @@ async function backgroundUsage(
 	) {
 		return undefined;
 	}
-	// The run is gone without recording it: its hop's log row, if the chat
-	// handler logged one before the pod died.
-	const fromLog = await readBilledUsageFromLog(responseId, projectId);
-	if (fromLog) {
+	// The run is gone without recording it. Recover it from its hop's log row,
+	// if the chat handler logged one before the pod died, off the request
+	// path: requests never read the log table, so this read reports it as
+	// unknown and a later one finds it recorded.
+	scheduleUsageRecovery(storage, projectId, responseId);
+	return undefined;
+}
+
+// At most one recovery query per response in this window.
+const USAGE_RECOVERY_INTERVAL_SECONDS = 60;
+
+function scheduleUsageRecovery(
+	storage: ResponsesStorage,
+	projectId: string,
+	responseId: string,
+): void {
+	const recover = async () => {
+		if (
+			!(await storage.setIfAbsent(
+				backgroundStorageKey("recovery", projectId, responseId),
+				String(Date.now()),
+				USAGE_RECOVERY_INTERVAL_SECONDS,
+			))
+		) {
+			return;
+		}
+		const usage = await readBilledUsageFromLog(responseId, projectId);
+		if (!usage) {
+			logger.warn("Background response billed usage is unknown", {
+				responseId,
+				projectId,
+				reason: "its run stopped without recording it and no log row was found",
+			});
+			return;
+		}
 		await storage.setIfAbsent(
-			usageKey,
-			JSON.stringify(fromLog),
+			backgroundStorageKey("usage", projectId, responseId),
+			JSON.stringify(usage),
 			RESPONSES_TTL_SECONDS,
 		);
-		return fromLog;
-	}
-	logger.warn("Background response billed usage is unknown", {
-		responseId,
-		projectId,
-		reason: "its run stopped without recording it and no log row was found",
-	});
-	return undefined;
+	};
+	void trackPendingWork(
+		recover().catch((error: unknown) => {
+			logger.warn("Failed to recover background response usage", {
+				responseId,
+				projectId,
+				error,
+			});
+		}),
+	);
 }
 
 /** Live status of a background record that was stored as queued. */
