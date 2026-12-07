@@ -161,7 +161,8 @@ gateway:
     # without one become unreachable and routing falls back to the others.
     upstreamTlsPostQuantumOnly: false
   # Hard deadline for pod shutdown; caps every in-process drain above. Defaults
-  # to config.shutdownGracePeriodMs + 120s (600s), or
+  # to config.shutdownGracePeriodMs (or a literal extraEnv
+  # SHUTDOWN_GRACE_PERIOD_MS, which overrides it) + 120s (600s), or
   # realtime.config.maxSessionSeconds + 120 when realtime.enabled and longer.
   # The gateway drains HTTP requests until shutdownGracePeriodMs, then
   # interrupts background responses still running; the remaining time lets the
