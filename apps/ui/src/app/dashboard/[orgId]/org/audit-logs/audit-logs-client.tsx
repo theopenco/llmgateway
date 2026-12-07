@@ -2,7 +2,7 @@
 
 import { Check, Copy } from "lucide-react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { useState, useEffect, useCallback } from "react";
+import { useCallback, useMemo, useState } from "react";
 
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
@@ -25,7 +25,7 @@ import {
 	SelectValue,
 } from "@/lib/components/select";
 import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
-import { useFetchClient } from "@/lib/fetch-client";
+import { useApi } from "@/lib/fetch-client";
 
 import { Time } from "@llmgateway/shared";
 
@@ -95,7 +95,7 @@ export function AuditLogsClient() {
 	const router = useRouter();
 	const searchParams = useSearchParams();
 	const organizationId = params.orgId as string;
-	const fetchClient = useFetchClient();
+	const api = useApi();
 	const isMobile = useIsMobile();
 	const { selectedOrganization } = useDashboardNavigation();
 	const { user } = useUser();
@@ -107,13 +107,6 @@ export function AuditLogsClient() {
 		(member) => member.userId === user?.id,
 	)?.role;
 
-	const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
-	const [isLoading, setIsLoading] = useState(true);
-	const [isLoadingMore, setIsLoadingMore] = useState(false);
-	const [error, setError] = useState<string | null>(null);
-	const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
-	const [nextCursor, setNextCursor] = useState<string | null>(null);
-	const [hasMore, setHasMore] = useState(false);
 	const [copiedId, setCopiedId] = useState<string | null>(null);
 
 	const copyToClipboard = useCallback(async (text: string) => {
@@ -129,9 +122,6 @@ export function AuditLogsClient() {
 	// Filters from URL query params
 	const actionFilter = searchParams.get("action") ?? "";
 	const resourceTypeFilter = searchParams.get("resourceType") ?? "";
-	const [filterOptions, setFilterOptions] = useState<FilterOptions | null>(
-		null,
-	);
 
 	// Update URL query params
 	const updateFilters = useCallback(
@@ -154,99 +144,58 @@ export function AuditLogsClient() {
 		hasEnterpriseFeature(selectedOrganization, "audit_logs") &&
 		(currentUserRole === "owner" || currentUserRole === "admin");
 
-	// Fetch filter options
-	const fetchFilterOptions = useCallback(async () => {
-		try {
-			const response = await fetchClient.GET(
-				"/audit-logs/{organizationId}/filters",
-				{
-					params: { path: { organizationId } },
-				},
-			);
+	const { data: filterData } = api.useQuery(
+		"get",
+		"/audit-logs/{organizationId}/filters",
+		{ params: { path: { organizationId } } },
+		{ enabled: canViewAuditLogs },
+	);
+	const filterOptions = (filterData ?? null) as FilterOptions | null;
 
-			if (response.data) {
-				setFilterOptions(response.data as FilterOptions);
-			}
-		} catch {
-			// Silently fail for filter options
-		}
-	}, [fetchClient, organizationId]);
+	const auditLogsQuery: { action?: string; resourceType?: string } = {};
+	if (actionFilter) {
+		auditLogsQuery.action = actionFilter;
+	}
+	if (resourceTypeFilter) {
+		auditLogsQuery.resourceType = resourceTypeFilter;
+	}
 
-	// Fetch audit logs with pagination
-	const fetchAuditLogs = useCallback(
-		async (cursor?: string) => {
-			const reportError = (message: string) =>
-				cursor ? setLoadMoreError(message) : setError(message);
-			setLoadMoreError(null);
-			try {
-				const isInitialLoad = !cursor;
-				if (isInitialLoad) {
-					setIsLoading(true);
-				} else {
-					setIsLoadingMore(true);
-				}
-
-				const queryParams: Record<string, string> = {};
-				if (cursor) {
-					queryParams.cursor = cursor;
-				}
-				if (actionFilter) {
-					queryParams.action = actionFilter;
-				}
-				if (resourceTypeFilter) {
-					queryParams.resourceType = resourceTypeFilter;
-				}
-
-				const response = await fetchClient.GET("/audit-logs/{organizationId}", {
-					params: {
-						path: { organizationId },
-						query: queryParams,
-					},
-				});
-
-				if (!response.data) {
-					reportError("Failed to load audit logs");
-					return;
-				}
-
-				const data = response.data as AuditLogsResponse;
-
-				if (isInitialLoad) {
-					setAuditLogs(data.auditLogs);
-				} else {
-					setAuditLogs((prev) => [...prev, ...data.auditLogs]);
-				}
-
-				setNextCursor(data.pagination.nextCursor);
-				setHasMore(data.pagination.hasMore);
-				setError(null);
-			} catch {
-				reportError("Failed to load audit logs");
-			} finally {
-				setIsLoading(false);
-				setIsLoadingMore(false);
-			}
+	const {
+		data,
+		isLoading,
+		error: auditLogsError,
+		fetchNextPage,
+		hasNextPage,
+		isFetchingNextPage,
+	} = api.useInfiniteQuery(
+		"get",
+		"/audit-logs/{organizationId}",
+		{ params: { path: { organizationId }, query: auditLogsQuery } },
+		{
+			enabled: canViewAuditLogs,
+			refetchOnWindowFocus: false,
+			// "" survives openapi-react-query's `pageParam = 0` default and is
+			// dropped by the serializer, so the first page sends no cursor.
+			initialPageParam: "",
+			getNextPageParam: (lastPage) =>
+				lastPage?.pagination?.hasMore
+					? lastPage.pagination.nextCursor
+					: undefined,
 		},
-		[fetchClient, organizationId, actionFilter, resourceTypeFilter],
 	);
 
-	// Fetch filter options on mount
-	useEffect(() => {
-		if (canViewAuditLogs) {
-			void fetchFilterOptions();
-		}
-	}, [canViewAuditLogs, fetchFilterOptions]);
-
-	// Fetch audit logs when filters change
-	useEffect(() => {
-		if (canViewAuditLogs) {
-			setAuditLogs([]);
-			setNextCursor(null);
-			void fetchAuditLogs();
-		} else {
-			setIsLoading(false);
-		}
-	}, [canViewAuditLogs, fetchAuditLogs]);
+	const auditLogs = useMemo(
+		() =>
+			data?.pages.flatMap((page) => (page as AuditLogsResponse).auditLogs) ??
+			[],
+		[data],
+	);
+	const error =
+		auditLogsError && auditLogs.length === 0
+			? "Failed to load audit logs"
+			: null;
+	const loadMoreError =
+		auditLogsError && auditLogs.length > 0 ? "Failed to load audit logs" : null;
 
 	// If not enterprise plan, show contact sales
 	if (!hasEnterpriseFeature(selectedOrganization, "audit_logs")) {
@@ -550,7 +499,7 @@ export function AuditLogsClient() {
 									</table>
 								</div>
 							)}
-							{hasMore && (
+							{hasNextPage && (
 								<div className="flex flex-col items-center gap-2 pt-4">
 									{loadMoreError && (
 										<p className="text-sm text-red-800 dark:text-red-400">
@@ -558,11 +507,11 @@ export function AuditLogsClient() {
 										</p>
 									)}
 									<Button
-										onClick={() => fetchAuditLogs(nextCursor ?? undefined)}
-										disabled={isLoadingMore}
+										onClick={() => void fetchNextPage()}
+										disabled={isFetchingNextPage}
 										variant="outline"
 									>
-										{isLoadingMore
+										{isFetchingNextPage
 											? "Loading..."
 											: loadMoreError
 												? "Retry"
