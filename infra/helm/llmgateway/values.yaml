@@ -161,8 +161,13 @@ gateway:
     # without one become unreachable and routing falls back to the others.
     upstreamTlsPostQuantumOnly: false
   # Hard deadline for pod shutdown; caps every in-process drain above. Defaults
-  # to 120s, or realtime.config.maxSessionSeconds + 120 when realtime.enabled.
-  # Set explicitly only to override that.
+  # to config.shutdownGracePeriodMs + 120s (600s), or
+  # realtime.config.maxSessionSeconds + 120 when realtime.enabled and longer.
+  # The gateway drains HTTP requests until shutdownGracePeriodMs, then
+  # interrupts background responses still running; the remaining time lets the
+  # chat handler bill those calls and store the responses as failed. Set it
+  # explicitly only to override that, and keep it at least
+  # shutdownGracePeriodMs + 60s (plus any preStop sleep).
   terminationGracePeriodSeconds: ""
   # -- Per-organization rate-limit, spend-cap and top-up-velocity overrides, as
   # raw env vars, e.g. GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM,
