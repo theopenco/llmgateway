@@ -895,6 +895,178 @@ describe("organization-dedicated managed credentials", () => {
 			false,
 		);
 	});
+
+	describe("with dedicatedFallback", () => {
+		const withEnvKey = async (run: () => Promise<void>) => {
+			const previousEnvKey = process.env.LLM_OPENAI_API_KEY;
+			process.env.LLM_OPENAI_API_KEY = "sk-from-env";
+			try {
+				await run();
+			} finally {
+				if (previousEnvKey === undefined) {
+					delete process.env.LLM_OPENAI_API_KEY;
+				} else {
+					process.env.LLM_OPENAI_API_KEY = previousEnvKey;
+				}
+			}
+		};
+
+		it("prefers the dedicated credential and falls back to shared ones", async () => {
+			await insertManaged({ id: "shared-key", sortOrder: 0 });
+			await insertManaged({
+				id: "dedicated-key",
+				sortOrder: 1,
+				dedicatedOrganizationIds: [DEDICATED_ORG],
+				dedicatedFallback: true,
+			});
+
+			expect((await resolveFor(DEDICATED_ORG)).managedKey?.id).toBe(
+				"dedicated-key",
+			);
+			expect((await resolveFor(OTHER_ORG)).managedKey?.id).toBe("shared-key");
+			const failedOver = await resolvePlatformCredential("openai", {
+				selectionScope: "gpt-4o-mini",
+				model: "gpt-4o-mini",
+				variant: undefined,
+				organizationId: DEDICATED_ORG,
+				region: undefined,
+				requiresServiceTier: false,
+				excludedProviderKeyIds: new Set(["dedicated-key"]),
+			});
+			expect(failedOver.managedKey?.id).toBe("shared-key");
+			expect(await hasManagedProviderCredential("openai", DEDICATED_ORG)).toBe(
+				true,
+			);
+		});
+
+		it("serves models the dedicated credential lacks from shared ones", async () => {
+			await insertManaged({ id: "shared-key" });
+			await insertManaged({
+				id: "dedicated-key",
+				dedicatedOrganizationIds: [DEDICATED_ORG],
+				dedicatedFallback: true,
+				allowedModels: ["gpt-5.2"],
+			});
+
+			expect((await resolveFor(DEDICATED_ORG)).managedKey?.id).toBe(
+				"shared-key",
+			);
+			const availability = await findManagedProviderAvailability(
+				undefined,
+				"gpt-4o-mini",
+				undefined,
+				undefined,
+				DEDICATED_ORG,
+			);
+			expect(availability.usable).toContain("openai");
+		});
+
+		it("skips an unhealthy dedicated credential while a shared one is healthy", async () => {
+			await insertManaged({ id: "shared-key" });
+			await insertManaged({
+				id: "dedicated-key",
+				dedicatedOrganizationIds: [DEDICATED_ORG],
+				dedicatedFallback: true,
+			});
+
+			reportTrackedKeyError("dedicated-key", 500);
+			reportTrackedKeyError("dedicated-key", 500);
+			reportTrackedKeyError("dedicated-key", 500);
+
+			expect(
+				(
+					await findManagedProviderKey("openai", {
+						organizationId: DEDICATED_ORG,
+					})
+				)?.id,
+			).toBe("shared-key");
+		});
+
+		it("falls back to the env vars when the provider has no shared credential", async () => {
+			await insertManaged({
+				id: "dedicated-key",
+				dedicatedOrganizationIds: [DEDICATED_ORG],
+				dedicatedFallback: true,
+			});
+
+			await withEnvKey(async () => {
+				expect(
+					await hasManagedProviderCredential("openai", DEDICATED_ORG),
+				).toBe(false);
+				expect((await resolveFor(DEDICATED_ORG)).managedKey?.id).toBe(
+					"dedicated-key",
+				);
+				const failedOver = await resolvePlatformCredential("openai", {
+					selectionScope: "gpt-4o-mini",
+					model: "gpt-4o-mini",
+					variant: undefined,
+					organizationId: DEDICATED_ORG,
+					region: undefined,
+					requiresServiceTier: false,
+					excludedProviderKeyIds: new Set(["dedicated-key"]),
+				});
+				expect(failedOver.managedKey).toBeUndefined();
+				expect(failedOver.envVarName).toBe("LLM_OPENAI_API_KEY");
+
+				const availability = await findManagedProviderAvailability(
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					DEDICATED_ORG,
+				);
+				expect(availability.configured).not.toContain("openai");
+				expect(availability.usable).toContain("openai");
+			});
+		});
+
+		it("stays locked when any dedicated credential is locked", async () => {
+			await insertManaged({ id: "shared-key" });
+			await insertManaged({
+				id: "fallback-key",
+				dedicatedOrganizationIds: [DEDICATED_ORG],
+				dedicatedFallback: true,
+			});
+			await insertManaged({
+				id: "locked-key",
+				dedicatedOrganizationIds: [DEDICATED_ORG],
+			});
+
+			await expect(
+				resolvePlatformCredential("openai", {
+					selectionScope: "gpt-4o-mini",
+					model: "gpt-4o-mini",
+					variant: undefined,
+					organizationId: DEDICATED_ORG,
+					region: undefined,
+					requiresServiceTier: false,
+					excludedProviderKeyIds: new Set(["fallback-key", "locked-key"]),
+				}),
+			).rejects.toThrow(/No managed credential available for provider: openai/);
+			expect(
+				await managedKeyServesOrganization(
+					{ provider: "openai", dedicatedOrganizationIds: null },
+					DEDICATED_ORG,
+				),
+			).toBe(false);
+		});
+
+		it("lets the organization keep pins to shared credentials", async () => {
+			await insertManaged({ id: "shared-key" });
+			await insertManaged({
+				id: "dedicated-key",
+				dedicatedOrganizationIds: [DEDICATED_ORG],
+				dedicatedFallback: true,
+			});
+
+			expect(
+				await managedKeyServesOrganization(
+					{ provider: "openai", dedicatedOrganizationIds: null },
+					DEDICATED_ORG,
+				),
+			).toBe(true);
+		});
+	});
 });
 
 describe("managed credential cache invalidation", () => {

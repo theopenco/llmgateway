@@ -5,6 +5,8 @@ import {
 	hasManagedProviderCredential,
 	listManagedProviderKeyCandidates,
 	listManagedProviderKeys,
+	managedKeySupersedesEnvironment,
+	narrowManagedKeysToVariant,
 } from "@/lib/cached-queries.js";
 import {
 	getRateLimitedProviderKeys,
@@ -68,17 +70,19 @@ export async function hasServiceTierEligiblePlatformCredential(
 	organizationId: string | undefined,
 ): Promise<boolean> {
 	const managedKeys = await listManagedProviderKeys(provider, organizationId);
-	if (managedKeys.length === 0) {
-		return hasServiceTierEligibleEnvCredential(provider, variant);
+	if (
+		narrowManagedKeysToVariant(managedKeys, variant).some(
+			providerKeySupportsServiceTier,
+		)
+	) {
+		return true;
 	}
-	const variantMatches = managedKeys.filter(
-		(key) => key.variant === (variant ?? "default"),
+	// The env vars count only when no managed credential supersedes them, which
+	// includes dedicated credentials that fall back to an env-only shared fleet.
+	return (
+		!managedKeys.some(managedKeySupersedesEnvironment) &&
+		hasServiceTierEligibleEnvCredential(provider, variant)
 	);
-	const byVariant =
-		variantMatches.length > 0
-			? variantMatches
-			: managedKeys.filter((key) => key.variant === "default");
-	return byVariant.some(providerKeySupportsServiceTier);
 }
 
 export interface ResolvePlatformCredentialOptions {
@@ -94,8 +98,9 @@ export interface ResolvePlatformCredentialOptions {
 	variant: EnvVarVariant | undefined;
 	/**
 	 * Organization the request bills. Its dedicated managed credentials, when it
-	 * has any for the provider, are the only ones it may use; undefined (an
-	 * internal call) selects from the shared fleet only.
+	 * has any for the provider, are the only ones it may use unless they all
+	 * have `dedicatedFallback` (then the shared fleet, or the env vars, follows
+	 * them); undefined (an internal call) selects from the shared fleet only.
 	 */
 	organizationId: string | undefined;
 	region: string | undefined;
