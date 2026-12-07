@@ -17,6 +17,7 @@ import { resolveSignupMethod } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
 import { posthog } from "@/posthog.js";
 import {
@@ -1227,11 +1228,14 @@ The LLM Gateway Team`.trim();
 					// whose slug matches one of the user's linked accounts (the same
 					// derivation used for `isSsoUser`). Logged before the org
 					// auto-creation early-returns below so every SSO login is recorded.
-					// The resolved provider is reused below to JIT-join its org.
+					// The resolved provider is reused below to JIT-join its org and to
+					// decide whether the IdP-asserted email can be trusted.
 					let ssoProvider: {
 						id: string;
 						providerId: string;
 						organizationId: string | null;
+						domain: string;
+						domainVerified: boolean;
 					} | null = null;
 					if (ctx.path.startsWith("/sso/")) {
 						const linkedAccounts = await db.query.account.findMany({
@@ -1253,6 +1257,8 @@ The LLM Gateway Team`.trim();
 										id: true,
 										providerId: true,
 										organizationId: true,
+										domain: true,
+										domainVerified: true,
 									},
 								})
 							: null;
@@ -1301,6 +1307,23 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
+					// An org runs its own IdP, which can assert any email (including
+					// one at another company's domain). Only emails on the connection's
+					// DNS-verified domains are the org's to vouch for; an off-domain
+					// assertion must not verify the email or accept invites sent to
+					// it, or a later social sign-in by the real owner would link into
+					// this IdP-created account.
+					const ssoEmailTrusted = isSsoAssertedEmailTrusted(
+						ssoProvider,
+						newSession.user.email,
+					);
+					if (ssoProvider && !ssoEmailTrusted) {
+						logger.warn(
+							"SSO login asserted an email outside the connection's verified domains",
+							{ userId, providerId: ssoProvider.providerId },
+						);
+					}
+
 					// SSO-only enforcement catch-all: reject any session created through
 					// a non-SSO flow (password, social, passkey) for an enforced domain.
 					// SSO logins arrive on the plugin's `/sso/...` callback paths, which
@@ -1329,14 +1352,41 @@ The LLM Gateway Team`.trim();
 						return ssoRequiredResponse();
 					}
 
+					// Runs before the early returns below so returning users are covered
+					// too. Enterprise SSO logins arrive on the plugin's `/sso/...` callback
+					// paths. When the asserted email is on the connection's verified
+					// domain the org controls that mailbox, so treat it as verified —
+					// otherwise they'd be stuck behind the "verify your email" banner
+					// despite never using a password. The plugin defaults
+					// `emailVerified` to false because Entra/Okta don't send an
+					// email-verified claim. Off-domain emails stay unverified: the IdP
+					// can assert any address, and a verified email would let the real
+					// owner's later social sign-in implicitly link into this account.
+					if (
+						ctx.path.startsWith("/sso/") &&
+						ssoEmailTrusted &&
+						!newSession.user.emailVerified
+					) {
+						await db
+							.update(tables.user)
+							.set({ emailVerified: true })
+							.where(eq(tables.user.id, userId));
+						newSession.user.emailVerified = true;
+
+						logger.info("Automatically verified email for SSO user", {
+							userId,
+						});
+					}
+
 					// Auto-accept pending team invites once the email is trustworthy:
-					// verified (email/social flows), asserted by the IdP (SSO callback
-					// paths), or self-hosted (emails are auto-verified below). Runs
-					// before the default-org logic so invited users join their team's
-					// org instead of getting a personal default org.
+					// verified (email/social flows), asserted by the IdP on one of the
+					// connection's verified domains (SSO callback paths), or self-hosted
+					// (emails are auto-verified below). Runs before the default-org
+					// logic so invited users join their team's org instead of getting a
+					// personal default org.
 					if (
 						newSession.user.emailVerified ||
-						ctx.path.startsWith("/sso/") ||
+						(ctx.path.startsWith("/sso/") && ssoEmailTrusted) ||
 						!isHosted
 					) {
 						await acceptPendingInvitesForUser({
@@ -1368,8 +1418,11 @@ The LLM Gateway Team`.trim();
 					// Enterprise SSO JIT join: a user signing in through an org's SSO
 					// connection was vouched for by that org's IdP, so add them to the
 					// org as a developer instead of stranding them in a fresh personal
-					// "Default Organization". Orgs using SCIM already have the
-					// membership, making this a no-op. Never fatal to login.
+					// "Default Organization". This holds for off-domain emails too: the
+					// org decides who joins its own org; only trust in the email itself
+					// (verification, other orgs' invites) is gated on `ssoEmailTrusted`.
+					// Orgs using SCIM already have the membership, making this a no-op.
+					// Never fatal to login.
 					let autoJoinedOrgId: string | null = null;
 					if (ssoProvider?.organizationId && dbUser?.email) {
 						try {
@@ -1475,24 +1528,6 @@ The LLM Gateway Team`.trim();
 							.where(eq(tables.user.id, userId));
 
 						logger.info("Automatically verified email for self-hosted user", {
-							userId,
-						});
-					}
-
-					// Enterprise SSO logins arrive on the plugin's `/sso/...` callback
-					// paths. The IdP (whose domain the org controls) has authenticated
-					// the user, so their email is verified — otherwise they'd be stuck
-					// behind the "verify your email" banner despite never using a
-					// password. The plugin defaults `emailVerified` to false because
-					// Entra/Okta don't send an email-verified claim.
-					if (ctx.path.startsWith("/sso/") && !newSession.user.emailVerified) {
-						await db
-							.update(tables.user)
-							.set({ emailVerified: true })
-							.where(eq(tables.user.id, userId));
-						newSession.user.emailVerified = true;
-
-						logger.info("Automatically verified email for SSO user", {
 							userId,
 						});
 					}
