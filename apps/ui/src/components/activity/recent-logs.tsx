@@ -393,7 +393,7 @@ export function RecentLogs({
 				shouldUseInitialData && initialData
 					? {
 							pages: [initialData],
-							pageParams: [undefined],
+							pageParams: [""],
 						}
 					: undefined,
 			initialPageParam: "",
