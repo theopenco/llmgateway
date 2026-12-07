@@ -128,9 +128,10 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	active. Adding items, or starting a response in a conversation, returns
 	`400` when the conversation would then hold more than 1,000 items. A
 	response's room (its input items and one output item) is reserved when it
-	starts. It is released as soon as the response fails or is cancelled, and
-	otherwise held until the response's items are appended, for at most the
-	gateway timeout plus five minutes. A completed or
+	starts. The gateway releases it when the response fails or is cancelled,
+	and the response's items use it when they are appended; a reservation that
+	is neither released nor used lapses after the gateway timeout plus five
+	minutes. A completed or
 	incomplete response whose room is still held is appended even when its
 	output takes the conversation past 1,000 items. Conversations belong to the
 	API
