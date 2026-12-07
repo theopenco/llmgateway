@@ -66,7 +66,8 @@ jobs:
               /^packages\/db\/migrations\//,
               /^packages\/db\/src\/schema\.ts$/,
               /^apps\/api\/src\/auth\//,
-              /^apps\/api\/src\/routes\/(payments|platform-webhooks|stripe)/,
+              /^apps\/api\/src\/routes\/(payments|platform-webhooks)/,
+              /^apps\/api\/src\/stripe\.ts$/,
               /^\.github\/workflows\//,
             ];
             const MEDIUM_PATHS = [

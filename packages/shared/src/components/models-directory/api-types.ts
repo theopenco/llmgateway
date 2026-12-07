@@ -54,6 +54,7 @@ export interface ApiAirsideCertification {
 		gdpr: boolean | null;
 		soc2: 0 | 1 | 2 | null;
 		iso27001: boolean | null;
+		hipaa: boolean | null;
 	};
 }
 
@@ -73,6 +74,7 @@ export interface ApiAirsideProfile {
 		/** 0 = none, 1 = Type I, 2 = Type II, null = not stated. */
 		soc2: 0 | 1 | 2 | null;
 		iso27001: boolean | null;
+		hipaa: boolean | null;
 	} | null;
 	/** Certifications a catalogue provider declared over its reviewed policy;
 	 *  null fields keep the reviewed value. Null for custom carriers. */
@@ -81,6 +83,7 @@ export interface ApiAirsideProfile {
 		/** 0 = none, 1 = Type I, 2 = Type II, null = keep the reviewed value. */
 		soc2: 0 | 1 | 2 | null;
 		iso27001: boolean | null;
+		hipaa: boolean | null;
 	} | null;
 }
 

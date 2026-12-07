@@ -27,6 +27,7 @@ const state = vi.hoisted(() => ({
 	wallet: { id: "wallet", status: "active", balance: "1", mode: "live" },
 	stored: vi.fn(),
 	store: vi.fn(),
+	deleted: vi.fn(),
 	zdr: false,
 	readAccess: vi.fn(),
 	forward: vi.fn(),
@@ -45,6 +46,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertMemberProjectAccess: vi.fn(),
 	assertMemberWithinBudget: state.budget,
 	assertApiKeyWithinUsageLimits: state.limits,
+	assertProjectWithinBudget: vi.fn(),
 }));
 vi.mock("@/lib/compliance.js", () => ({
 	isZeroDataRetentionEnabled: vi.fn(() => state.zdr),
@@ -68,6 +70,7 @@ vi.mock("@llmgateway/logger", () => ({
 vi.mock("./tools/response-state.js", () => ({
 	getStoredResponse: state.stored,
 	storeResponse: state.store,
+	deleteStoredResponse: state.deleted,
 	resolveItemReferences: vi.fn((items) => items),
 }));
 
@@ -198,6 +201,23 @@ describe("Responses principals", () => {
 		expect(state.readAccess).not.toHaveBeenCalled();
 		expect(state.stored).not.toHaveBeenCalled();
 	});
+	it.each([
+		["GET", "/saved/input_items"],
+		["DELETE", "/saved"],
+	])(
+		"rejects SDK %s %s because storage is project scoped",
+		async (method, path) => {
+			session();
+			const response = await responses.request(path, {
+				method,
+				headers: { Authorization: "Bearer test-token" },
+			});
+			expect(response.status).toBe(403);
+			expect(state.readAccess).not.toHaveBeenCalled();
+			expect(state.stored).not.toHaveBeenCalled();
+			expect(state.deleted).not.toHaveBeenCalled();
+		},
+	);
 	it.each(["/", "/compact"])(
 		"allows SDK generation without stored history through %s",
 		async (path) => {

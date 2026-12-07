@@ -15,6 +15,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -361,6 +362,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	await assertMemberProjectAccess(apiKey, project.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(project, apiKey);
 	const organization = await findOrganizationById(project.organizationId);
 	if (!organization) {
 		throw new HTTPException(403, { message: "Organization is unavailable" });

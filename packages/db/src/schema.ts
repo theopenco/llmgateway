@@ -518,6 +518,9 @@ export const organization = snakeCase.table(
 		defaultDeveloperPeriodUsageDurationUnit: text({
 			enum: ["hour", "day", "week", "month"],
 		}),
+		// Maximum API key lifetime in days (enterprise access control). New and
+		// reactivated keys must expire within this window; null = no limit.
+		maxApiKeyLifetimeDays: integer(),
 	},
 	(table) => [
 		index("organization_created_at_idx").on(table.createdAt),
@@ -1108,6 +1111,9 @@ export const enterpriseContactSubmission = snakeCase.table(
 		email: text().notNull(),
 		country: text().notNull(),
 		size: text().notNull(),
+		// ENTERPRISE_CONTACT_SEATS / ENTERPRISE_CONTACT_NEEDS in @llmgateway/shared.
+		seats: text(),
+		needs: text().array(),
 		deployment: text({
 			enum: ["self_host", "cloud", "not_sure"],
 		}),
@@ -1774,6 +1780,15 @@ export const project = snakeCase.table(
 		// Per-project override of the organization's smart-routing configuration.
 		// Null = inherit the organization default.
 		smartRoutingConfig: json().$type<SmartRoutingConfig>(),
+		// Hard spend budget for the whole project, shaped like the API key
+		// limits. Spend is read from the per-key aggregates (api_key.usage and
+		// api_key_hourly_stats), so no usage counter lives on this row.
+		usageLimit: decimal(),
+		periodUsageLimit: decimal(),
+		periodUsageDurationValue: integer(),
+		periodUsageDurationUnit: text({
+			enum: ["hour", "day", "week", "month"],
+		}),
 	},
 	(table) => [index("project_organization_id_idx").on(table.organizationId)],
 );
@@ -2465,6 +2480,13 @@ export const providerKey = snakeCase.table(
 		// only those for its credits-mode traffic, and a dedicated credential
 		// never serves any other organization. NULL = shared fleet.
 		dedicatedOrganizationIds: text().array(),
+		// Dedicated only: when true, its organizations still fall back to the
+		// shared fleet (shared managed credentials, else the `LLM_*` env vars)
+		// for requests no dedicated credential can serve — down, capped, or a
+		// model it does not cover. Dedicated credentials are always tried first.
+		// False locks the organizations to their dedicated credentials, and any
+		// one locked dedicated credential locks the provider for them.
+		dedicatedFallback: boolean().notNull().default(false),
 		// Region a managed credential is scoped to, mirroring the
 		// `{ENV_VAR}__{REGION}` overrides. NULL means it serves every region the
 		// provider's credential covers.
@@ -4900,6 +4922,57 @@ export const contentFilterHourlyLatencyStats = snakeCase.table(
 	],
 );
 
+// Upper bounds of the content filter score histogram buckets. Bucket 0 holds
+// scores <= 0.01, bucket i scores in (edges[i-1], edges[i]], and the last
+// bucket scores above 0.95. Upper-inclusive like the gateway's `score >
+// threshold` check, so the requests a threshold at an edge flags are exactly
+// the buckets above it. Changing the edges invalidates stored histograms.
+export const CONTENT_FILTER_SCORE_BUCKET_EDGES = [
+	0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 0.9, 0.95,
+] as const;
+
+/** Histogram bucket of a moderation score; see CONTENT_FILTER_SCORE_BUCKET_EDGES. */
+export function contentFilterScoreBucket(score: number): number {
+	return CONTENT_FILTER_SCORE_BUCKET_EDGES.filter((edge) => edge < score)
+		.length;
+}
+
+// Hourly per-category histogram of the moderation scores stored on
+// log.gatewayContentFilterEvaluation.categoryScores, platform wide, so score
+// thresholds can be tuned without scanning `log`. Every scored request counts
+// once per category with its highest score, flagged or not. Split by tier
+// level, since each level has its own threshold.
+export const contentFilterHourlyScoreStats = snakeCase.table(
+	"content_filter_hourly_score_stats",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		hourTimestamp: timestamp().notNull(),
+		category: text().notNull(),
+		classifier: text().notNull(),
+		role: text({ enum: contentFilterStatsRoles }).notNull(),
+		internalScope: text().notNull().default(""),
+		// The evaluation's tier level, "strict" or "lenient".
+		level: text().notNull(),
+		// Request counts per bucket of CONTENT_FILTER_SCORE_BUCKET_EDGES.
+		scoreBuckets: integer().array().notNull(),
+	},
+	(table) => [
+		unique("content_filter_hourly_score_stats_bucket_unique").on(
+			table.hourTimestamp,
+			table.category,
+			table.classifier,
+			table.role,
+			table.internalScope,
+			table.level,
+		),
+	],
+);
+
 // Hourly rollup of the moderation errors stored on
 // log.gatewayContentFilterEvaluation.moderationErrors, so failed moderation
 // calls can be reviewed in the admin dashboard without reading the gateway's
@@ -5015,10 +5088,12 @@ export const auditLogActions = [
 	"organization.manage",
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
+	"organization.api_key_lifetime.update",
 	// Project
 	"project.create",
 	"project.update",
 	"project.delete",
+	"project.budget_update",
 	// Team
 	"team_member.add",
 	"team_member.update",
@@ -6189,6 +6264,7 @@ export const providerClaim = snakeCase.table(
 		// 0 = none, 1 = Type I, 2 = Type II, null = not stated.
 		soc2: integer(),
 		iso27001: boolean(),
+		hipaa: boolean(),
 		profileUpdatedAt: timestamp(),
 		claimedBy: text().references(() => user.id, { onDelete: "set null" }),
 		status: text({ enum: ["pending", "active", "rejected", "revoked"] })
@@ -6222,6 +6298,8 @@ export interface AirworthyAttestedProfile {
 	gdpr: boolean | null;
 	soc2: 0 | 1 | 2 | null;
 	iso27001: boolean | null;
+	// Absent on certificates issued before carriers could declare HIPAA.
+	hipaa?: boolean | null;
 }
 
 // Airworthy: LLM Gateway's certificate that an Airside carrier's declared

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 import {
+	deleteStoredResponse,
 	storeResponse,
 	getStoredResponse,
 	resolveStoredItem,
@@ -283,6 +284,115 @@ describe("storeResponse / getStoredResponse", () => {
 
 	it("returns null when neither storage nor the legacy fallback has the response", async () => {
 		expect(await getStoredResponse("resp_missing", "project_1")).toBeNull();
+	});
+
+	it("keeps the response's request fields and stores each tool list once", async () => {
+		const tools = [{ type: "function", name: "lookup", parameters: {} }];
+		const response = (id: string, previous: string | null) => ({
+			id,
+			object: "response",
+			previous_response_id: previous,
+			tools,
+			temperature: 0.2,
+			metadata: { run: "1" },
+			output: [outputMessage],
+			usage: { total_tokens: 10 },
+		});
+		const store = async (id: string, previous: string | null) =>
+			await storeResponse(
+				id,
+				{
+					id,
+					input: [userMessage],
+					output: [outputMessage],
+					model: "openai/gpt-5.5",
+					status: "completed",
+					response: response(id, previous),
+				},
+				"project_1",
+			);
+
+		await store("resp_1", null);
+		await store("resp_2", "resp_1");
+
+		const toolKeys = [...memory.store.keys()].filter((key) =>
+			key.startsWith("responses:tools:project_1:"),
+		);
+		expect(toolKeys).toHaveLength(1);
+		const stored = await getStoredResponse("resp_2", "project_1");
+		expect(stored!.response).toEqual({
+			id: "resp_2",
+			object: "response",
+			previous_response_id: "resp_1",
+			instructions: null,
+			tools,
+			temperature: 0.2,
+			metadata: { run: "1" },
+		});
+	});
+
+	it("returns input item ids in input order", async () => {
+		await storeResponse(
+			"resp_1",
+			{
+				id: "resp_1",
+				input: [userMessage, outputMessage],
+				output: [],
+				model: "openai/gpt-5.5",
+				status: "completed",
+			},
+			"project_1",
+		);
+
+		const stored = await getStoredResponse("resp_1", "project_1");
+		expect(stored!.inputItemIds).toHaveLength(2);
+		expect(stored!.inputItemIds![0]).toMatch(/^h_[0-9a-f]{32}$/);
+		expect(stored!.inputItemIds![1]).toBe("msg_1");
+		expect(
+			await resolveStoredItem(stored!.inputItemIds![0]!, "project_1"),
+		).toEqual(userMessage);
+	});
+});
+
+describe("deleteStoredResponse", () => {
+	it("deletes a stored response and leaves its items for later turns", async () => {
+		await storeResponse(
+			"resp_1",
+			{
+				id: "resp_1",
+				input: [userMessage],
+				output: [outputMessage],
+				model: "openai/gpt-5.5",
+				status: "completed",
+			},
+			"project_1",
+		);
+
+		expect(await deleteStoredResponse("resp_1", "project_2")).toBe(false);
+		expect(await deleteStoredResponse("resp_1", "project_1")).toBe(true);
+		expect(await getStoredResponse("resp_1", "project_1")).toBeNull();
+		expect(await deleteStoredResponse("resp_1", "project_1")).toBe(false);
+		expect(await resolveStoredItem("msg_1", "project_1")).toEqual(
+			outputMessage,
+		);
+	});
+
+	it("keeps a deleted legacy response from coming back through the log fallback", async () => {
+		const legacyRow = {
+			responsesApiData: {
+				input: [userMessage],
+				output: [outputMessage],
+				model: "openai/gpt-4o",
+			},
+		};
+		dbSelectLimit.mockResolvedValue([legacyRow]);
+
+		expect(await deleteStoredResponse("resp_legacy", "project_1")).toBe(true);
+		expect(await getStoredResponse("resp_legacy", "project_1")).toBeNull();
+	});
+
+	it("returns false when there is nothing to delete", async () => {
+		expect(await deleteStoredResponse("resp_missing", "project_1")).toBe(false);
 	});
 });
 

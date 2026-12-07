@@ -7,6 +7,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
 import {
@@ -20,6 +21,7 @@ import {
 	assertOriginAllowed,
 	loadEndUserWallet,
 } from "@/lib/end-user-session.js";
+import { CodedHTTPException } from "@/lib/error-response.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
@@ -62,6 +64,7 @@ import {
 	buildFinalOutputItems,
 } from "./tools/convert-streaming-to-responses.js";
 import {
+	deleteStoredResponse,
 	storeResponse,
 	getStoredResponse,
 	resolveItemReferences,
@@ -211,10 +214,17 @@ async function authenticateRequest(
 		if (enforceSpendLimits) {
 			await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
 			assertApiKeyWithinUsageLimits(apiKey);
+			await assertProjectWithinBudget(project, apiKey);
 		}
 	} catch (e) {
 		if (e instanceof HTTPException) {
-			return { error: e.message, status: e.status };
+			// Keep spend-limit codes so clients and the batch worker can tell a
+			// reached limit from a bad key.
+			return {
+				error: e.message,
+				status: e.status,
+				code: e instanceof CodedHTTPException ? e.code : "unauthorized",
+			};
 		}
 		throw e;
 	}
@@ -293,7 +303,7 @@ responses.post("/", async (c) => {
 				error: {
 					message: authResult.error,
 					type: "invalid_request_error",
-					code: "unauthorized",
+					code: "code" in authResult ? authResult.code : "unauthorized",
 				},
 			},
 			authResult.status,
@@ -741,6 +751,7 @@ responses.post("/", async (c) => {
 								reasoning: completedResponse?.reasoning ?? null,
 								usage: completedResponse?.usage,
 								created_at: completedResponse?.created_at,
+								response: completedResponse,
 							},
 							projectId,
 						);
@@ -872,6 +883,7 @@ responses.post("/", async (c) => {
 				usage: (responsesResponse.usage ?? undefined) as
 					Record<string, unknown> | undefined,
 				created_at: responsesResponse.created_at,
+				response: { ...responsesResponse },
 			},
 			projectId,
 		);
@@ -956,7 +968,7 @@ responses.post("/compact", async (c) => {
 				error: {
 					message: authResult.error,
 					type: "invalid_request_error",
-					code: "unauthorized",
+					code: "code" in authResult ? authResult.code : "unauthorized",
 				},
 			},
 			authResult.status,
@@ -1146,43 +1158,121 @@ responses.post("/compact", async (c) => {
 	return c.json(compactionResponse);
 });
 
+function responseNotFound(c: Context<ServerTypes>, responseId: string) {
+	return c.json(
+		{
+			error: {
+				message: `Response '${responseId}' not found`,
+				type: "invalid_request_error",
+				code: "response_not_found",
+			},
+		},
+		404,
+	);
+}
+
+function invalidQuery(c: Context<ServerTypes>, message: string) {
+	return c.json(
+		{
+			error: {
+				message,
+				type: "invalid_request_error",
+				code: "invalid_request",
+			},
+		},
+		400,
+	);
+}
+
+/**
+ * Authenticate a request on a stored response and resolve the project that
+ * owns it. Returns the error response to send when that fails.
+ */
+async function authenticateStoredResponseRequest(c: Context<ServerTypes>) {
+	const authResult = await authenticateRequest(c);
+	if ("error" in authResult) {
+		return {
+			error: c.json(
+				{
+					error: {
+						message: authResult.error,
+						type: "invalid_request_error",
+						code: "unauthorized",
+					},
+				},
+				authResult.status,
+			),
+		};
+	}
+	await getAuthenticatedReadAccess(c);
+	return { projectId: authResult.project.id };
+}
+
+// `include=x`, repeated or as `include[]=x` (how the OpenAI SDKs send it).
+function includesEncryptedReasoning(c: Context<ServerTypes>): boolean {
+	return [
+		...(c.req.queries("include") ?? []),
+		...(c.req.queries("include[]") ?? []),
+	].includes("reasoning.encrypted_content");
+}
+
+/**
+ * Restate a stored input item as an input-items list entry: every entry has
+ * an id and a type, and message content is a list of content parts.
+ */
+function toInputListItem(
+	item: unknown,
+	id: string,
+	includeEncryptedReasoning: boolean,
+): Record<string, unknown> {
+	const entry: Record<string, unknown> =
+		item && typeof item === "object"
+			? { ...(item as Record<string, unknown>) }
+			: { role: "user", content: [] };
+	if (entry.type === undefined && typeof entry.role === "string") {
+		entry.type = "message";
+	}
+	if (entry.type === "message") {
+		if (typeof entry.content === "string") {
+			entry.content = [
+				{
+					type: entry.role === "assistant" ? "output_text" : "input_text",
+					text: entry.content,
+				},
+			];
+		}
+		entry.status ??= "completed";
+	}
+	if (entry.type === "reasoning" && !includeEncryptedReasoning) {
+		delete entry.encrypted_content;
+	}
+	return { ...entry, id };
+}
+
+const INPUT_ITEMS_DEFAULT_LIMIT = 20;
+const INPUT_ITEMS_MAX_LIMIT = 100;
+
 /**
  * GET /v1/responses/:response_id - Retrieve a stored response
  */
 responses.get("/:response_id", async (c) => {
-	// Authenticate for project scoping
-	const authResult = await authenticateRequest(c);
-	if ("error" in authResult) {
-		return c.json(
-			{
-				error: {
-					message: authResult.error,
-					type: "invalid_request_error",
-					code: "unauthorized",
-				},
-			},
-			authResult.status,
-		);
+	const auth = await authenticateStoredResponseRequest(c);
+	if ("error" in auth) {
+		return auth.error;
 	}
 
-	await getAuthenticatedReadAccess(c);
-
-	const { project } = authResult;
 	const responseId = c.req.param("response_id");
-	const stored = await getStoredResponse(responseId, project.id);
+	const stored = await getStoredResponse(responseId, auth.projectId);
 
 	if (!stored) {
-		return c.json(
-			{
-				error: {
-					message: `Response '${responseId}' not found`,
-					type: "invalid_request_error",
-					code: "response_not_found",
-				},
-			},
-			404,
-		);
+		return responseNotFound(c, responseId);
 	}
+
+	// Stored output keeps encrypted reasoning payloads for chaining; like
+	// OpenAI's, the read returns them only when `include` asks for them.
+	const output = includesEncryptedReasoning(c)
+		? (stored.output as ResponsesApiOutput[])
+		: stripEncryptedReasoningContent(stored.output as ResponsesApiOutput[]);
 
 	const createdAt = stored.created_at ?? Math.floor(Date.now() / 1000);
 	const status = stored.status as ResponsesApiResponse["status"];
@@ -1204,6 +1294,18 @@ responses.get("/:response_id", async (c) => {
 		},
 	};
 
+	if (stored.response) {
+		return c.json({
+			...stored.response,
+			id: stored.id,
+			object: "response",
+			output,
+			usage,
+			store: true,
+		});
+	}
+
+	// Responses stored before their request fields were kept.
 	const responsePayload: ResponsesApiResponse = {
 		id: stored.id,
 		object: "response",
@@ -1217,11 +1319,7 @@ responses.get("/:response_id", async (c) => {
 		model: stored.model,
 		previous_response_id: null,
 		instructions: stored.instructions ?? null,
-		// Stored output keeps encrypted reasoning payloads for chaining; the
-		// retrieval endpoint (like OpenAI's without include) never returns them.
-		output: stripEncryptedReasoningContent(
-			stored.output as ResponsesApiOutput[],
-		),
+		output,
 		error: null,
 		tools: [],
 		tool_choice: "auto",
@@ -1247,6 +1345,93 @@ responses.get("/:response_id", async (c) => {
 
 	return c.json(responsePayload);
 });
+
+/**
+ * GET /v1/responses/:response_id/input_items - List the input items a stored
+ * response was generated from, including earlier turns of its conversation.
+ */
+responses.get("/:response_id/input_items", async (c) => {
+	const auth = await authenticateStoredResponseRequest(c);
+	if ("error" in auth) {
+		return auth.error;
+	}
+
+	const limitParam = c.req.query("limit");
+	const limit =
+		limitParam === undefined ? INPUT_ITEMS_DEFAULT_LIMIT : Number(limitParam);
+	if (!Number.isInteger(limit) || limit < 1 || limit > INPUT_ITEMS_MAX_LIMIT) {
+		return invalidQuery(
+			c,
+			`limit must be an integer between 1 and ${INPUT_ITEMS_MAX_LIMIT}`,
+		);
+	}
+	const order = c.req.query("order") ?? "desc";
+	if (order !== "asc" && order !== "desc") {
+		return invalidQuery(c, "order must be asc or desc");
+	}
+
+	const responseId = c.req.param("response_id");
+	const stored = await getStoredResponse(responseId, auth.projectId);
+	if (!stored) {
+		return responseNotFound(c, responseId);
+	}
+
+	const includeEncryptedReasoning = includesEncryptedReasoning(c);
+	const ids = stored.inputItemIds ?? [];
+	// Identical id-less items share a content-hash id; number the repeats so
+	// every entry, and so every `after` cursor, is unique.
+	const seen = new Map<string, number>();
+	const items = stored.input.map((item, index) => {
+		const id = ids[index] ?? `item_${index}`;
+		const repeat = seen.get(id) ?? 0;
+		seen.set(id, repeat + 1);
+		return toInputListItem(
+			item,
+			repeat === 0 ? id : `${id}_${repeat}`,
+			includeEncryptedReasoning,
+		);
+	});
+	if (order === "desc") {
+		items.reverse();
+	}
+
+	let start = 0;
+	const after = c.req.query("after");
+	if (after !== undefined) {
+		const index = items.findIndex((item) => item.id === after);
+		if (index === -1) {
+			return invalidQuery(c, `No input item '${after}' in this response`);
+		}
+		start = index + 1;
+	}
+	const page = items.slice(start, start + limit);
+
+	return c.json({
+		object: "list",
+		data: page,
+		first_id: page[0]?.id ?? null,
+		last_id: page.at(-1)?.id ?? null,
+		has_more: start + limit < items.length,
+	});
+});
+
+/**
+ * DELETE /v1/responses/:response_id - Delete a stored response
+ */
+responses.delete("/:response_id", async (c) => {
+	const auth = await authenticateStoredResponseRequest(c);
+	if ("error" in auth) {
+		return auth.error;
+	}
+
+	const responseId = c.req.param("response_id");
+	if (!(await deleteStoredResponse(responseId, auth.projectId))) {
+		return responseNotFound(c, responseId);
+	}
+
+	return c.json({ id: responseId, object: "response", deleted: true });
+});
+
 function assertResponsesHistoryAccess(apiKey: GatewayApiKey): void {
 	// Stored responses and item references have project ownership, not wallet ownership.
 	if (apiKey.endUserSession) {

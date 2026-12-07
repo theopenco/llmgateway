@@ -1,0 +1,1 @@
+ALTER TABLE "provider_claim" ADD COLUMN "hipaa" boolean;
