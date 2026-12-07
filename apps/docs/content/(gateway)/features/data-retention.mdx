@@ -91,16 +91,26 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	therefore held for up to 30 days. Send `store: false` with the request to opt
 	out, or delete a stored response early with `DELETE /v1/responses/:id` (its
 	input and output items stay until they expire, since later turns of the
-	conversation reuse them). When an Enterprise organization's
-	[zero-data-retention policy](/features/compliance) is active, the gateway
-	rejects Responses API requests unless `store: false` is set, does not retain
-	compaction state, bypasses the gateway response cache, strips provider
-	prompt-cache markers, and prevents payload retention or project response
-	caching from being enabled until ZDR is disabled. ZDR cannot be enabled until
-	both settings are off. These configuration prerequisites apply to
-	organization-wide ZDR. A key-level ZDR policy instead forces metadata-only
-	logging and disables caching only for requests through that key, without
-	changing other keys or organization settings.
+	conversation reuse them). Background responses (`background: true`) are always
+	stored, so they require `store` to be true and cannot be streamed: the request
+	returns a `queued` response to poll with `GET /v1/responses/:id`, and `POST
+	/v1/responses/:id/cancel` cancels one that is still queued or in progress: the
+	response ends as `cancelled` and the gateway tries to stop its model call,
+	unless the call finished first, in which case the response keeps its result. A
+	call that already started is still billed, as a cancelled request or, if it
+	finished first, in full. A background response interrupted by a gateway
+	restart ends as `failed`, and the interrupted call may still be billed as a
+	cancelled request; sending the request again creates a new response, billed
+	separately. When an Enterprise organization's [zero-data-retention
+	policy](/features/compliance) is active, the gateway rejects Responses API
+	requests unless `store: false` is set, does not retain compaction state,
+	bypasses the gateway response cache, strips provider prompt-cache markers, and
+	prevents payload retention or project response caching from being enabled
+	until ZDR is disabled. ZDR cannot be enabled until both settings are off.
+	These configuration prerequisites apply to organization-wide ZDR. A key-level
+	ZDR policy instead forces metadata-only logging and disables caching only for
+	requests through that key, without changing other keys or organization
+	settings.
 </Callout>
 
 <Callout type="info">

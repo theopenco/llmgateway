@@ -1,5 +1,8 @@
 import crypto from "crypto";
 
+import { trackPendingWork } from "@/lib/pending-work.js";
+import { getGatewayTimeoutMs } from "@/lib/timeout-config.js";
+
 import { swrWrap } from "@llmgateway/cache";
 import {
 	and,
@@ -13,7 +16,25 @@ import {
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
-import { getResponsesStorage } from "./response-storage.js";
+import { readBilledUsageFromLog, ZERO_BILLED_USAGE } from "./billed-usage.js";
+import {
+	getResponsesStorage,
+	type ResponsesStorage,
+} from "./response-storage.js";
+
+export type StoredResponseStatus =
+	| "completed"
+	| "incomplete"
+	| "failed"
+	// Background responses that have not finished.
+	| "queued"
+	| "in_progress"
+	| "cancelled";
+
+export interface StoredResponseError {
+	code: string;
+	message: string;
+}
 
 export interface StoredResponseData {
 	id: string;
@@ -21,7 +42,8 @@ export interface StoredResponseData {
 	output: unknown[];
 	instructions?: string;
 	model: string;
-	status: "completed" | "incomplete" | "failed";
+	status: StoredResponseStatus;
+	error?: StoredResponseError | null;
 	incomplete_details?: { reason: string } | null;
 	reasoning?: {
 		effort: string | null;
@@ -78,7 +100,8 @@ const LEGACY_FALLBACK_TTL_SECONDS = 300;
 interface StoredResponseRecord {
 	model: string;
 	instructions?: string;
-	status: "completed" | "incomplete" | "failed";
+	status: StoredResponseStatus;
+	error?: StoredResponseError | null;
 	incomplete_details?: { reason: string } | null;
 	reasoning?: {
 		effort: string | null;
@@ -115,6 +138,330 @@ function responseStorageKey(projectId: string, responseId: string): string {
 
 function toolsStorageKey(projectId: string, toolsRef: string): string {
 	return `${RESPONSES_STORAGE_KEY_PREFIX}tools:${projectId}:${toolsRef}`;
+}
+
+// A background response's record is written twice: queued, then the outcome,
+// by whichever of the run and a cancel claims `outcome` first. Progress,
+// cancellation and deletion live in these keys so no late write can overwrite
+// a cancelled or deleted record.
+// `usage` is what the run's chat hop was billed, recorded by the run whoever
+// claimed the outcome, so a cancelled response reports it too.
+type BackgroundField =
+	| "started"
+	| "outcome"
+	| "deleted"
+	| "usage"
+	// Throttles recovering a dead run's usage from its log row.
+	| "recovery";
+
+function backgroundStorageKey(
+	field: BackgroundField,
+	projectId: string,
+	responseId: string,
+): string {
+	return `${RESPONSES_STORAGE_KEY_PREFIX}bg:${field}:${projectId}:${responseId}`;
+}
+
+/**
+ * How long a background run may take. A foreground request cannot outlive the
+ * gateway timeout (the request ceiling behind the load balancer, which also
+ * bounds retries across providers), so a background run gets the same budget;
+ * the runner aborts and fails the response at this deadline.
+ */
+export function backgroundRunTimeoutMs(): number {
+	return getGatewayTimeoutMs();
+}
+
+// Slack for the runner's final write after its deadline. A record still
+// pending past both belongs to a run whose pod died, so it reads as failed.
+const BACKGROUND_STALE_SLACK_MS = 60_000;
+
+export const BACKGROUND_TIMEOUT_ERROR: StoredResponseError = {
+	code: "server_error",
+	message: "The background response did not finish in time.",
+};
+
+/** A run stopped by a gateway restart, or one whose pod died. */
+export const BACKGROUND_INTERRUPTED_ERROR: StoredResponseError = {
+	code: "server_error",
+	message:
+		"The background response was interrupted before it finished. Retry the request.",
+};
+
+export const BACKGROUND_FAILED_ERROR: StoredResponseError = {
+	code: "server_error",
+	message: "The response failed.",
+};
+
+/** How often a running background response refreshes its heartbeat. */
+export const BACKGROUND_HEARTBEAT_INTERVAL_MS = 30_000;
+
+// A pending response whose run wrote no heartbeat for this long belongs to a
+// pod that died, so it reads as failed instead of pending until its deadline.
+const BACKGROUND_HEARTBEAT_STALE_MS = 120_000;
+
+/**
+ * A background response's outcome is claimed once, by the first of: its run
+ * finishing (`finished:<run id>`), a cancel or delete (`cancelled`), or a read
+ * that finds the run dead (`interrupted`, `timed_out`). Whoever claims it
+ * decides what the response ends as, so a run that finishes after a cancel, or
+ * after it was read as failed, stores nothing.
+ */
+type BackgroundFailure = "interrupted" | "timed_out";
+
+const BACKGROUND_FAILURE_ERRORS: Record<
+	BackgroundFailure,
+	StoredResponseError
+> = {
+	interrupted: BACKGROUND_INTERRUPTED_ERROR,
+	timed_out: BACKGROUND_TIMEOUT_ERROR,
+};
+
+function isBackgroundFailure(value: string | null): value is BackgroundFailure {
+	return value === "interrupted" || value === "timed_out";
+}
+
+/** Claim a background response's outcome for a cancel (or delete). */
+export async function claimBackgroundOutcome(
+	responseId: string,
+	projectId: string,
+	outcome: "cancelled",
+): Promise<boolean> {
+	return await getResponsesStorage().setIfAbsent(
+		backgroundStorageKey("outcome", projectId, responseId),
+		outcome,
+		RESPONSES_TTL_SECONDS,
+	);
+}
+
+/** The value a run claims its response's outcome with. */
+export function backgroundRunClaim(runId: string): string {
+	return `finished:${runId}`;
+}
+
+/**
+ * Claim a background response's outcome for the run `runId`. Safe to retry:
+ * a claim this run already made (its reply lost) still counts as its own.
+ */
+export async function claimBackgroundRunOutcome(
+	responseId: string,
+	projectId: string,
+	runId: string,
+): Promise<boolean> {
+	const storage = getResponsesStorage();
+	const key = backgroundStorageKey("outcome", projectId, responseId);
+	const claim = backgroundRunClaim(runId);
+	if (await storage.setIfAbsent(key, claim, RESPONSES_TTL_SECONDS)) {
+		return true;
+	}
+	return (await storage.get(key)) === claim;
+}
+
+/** Who claimed a background response's outcome, or null while nobody has. */
+export async function readBackgroundOutcome(
+	responseId: string,
+	projectId: string,
+): Promise<string | null> {
+	return await getResponsesStorage().get(
+		backgroundStorageKey("outcome", projectId, responseId),
+	);
+}
+
+/**
+ * Mark a background run as started. The run rewrites this while it runs, as a
+ * heartbeat: readers fail a pending response whose heartbeat went stale.
+ */
+export async function markBackgroundStarted(
+	responseId: string,
+	projectId: string,
+): Promise<void> {
+	await getResponsesStorage().set(
+		backgroundStorageKey("started", projectId, responseId),
+		String(Date.now()),
+		RESPONSES_TTL_SECONDS,
+	);
+}
+
+/**
+ * Re-delete a background response whose outcome was written after a DELETE
+ * that raced the run's claim.
+ */
+export async function reapplyBackgroundDeletion(
+	responseId: string,
+	projectId: string,
+): Promise<void> {
+	const storage = getResponsesStorage();
+	if (
+		await storage.get(backgroundStorageKey("deleted", projectId, responseId))
+	) {
+		await writeTombstone(responseId, projectId);
+	}
+}
+
+/**
+ * Record what a background run's chat hop was billed. The run writes it for
+ * every outcome, including one a cancel claimed, which stores no record.
+ */
+export async function storeBackgroundUsage(
+	responseId: string,
+	projectId: string,
+	usage: Record<string, unknown>,
+): Promise<void> {
+	await getResponsesStorage().set(
+		backgroundStorageKey("usage", projectId, responseId),
+		JSON.stringify(usage),
+		RESPONSES_TTL_SECONDS,
+	);
+}
+
+/**
+ * Billed usage of a cancelled or failed background response whose record has
+ * none (a cancel claimed its outcome, or a read found its run dead). Undefined
+ * while it is not known: downstream billing reads null as unknown and retries.
+ */
+async function backgroundUsage(
+	storage: ResponsesStorage,
+	projectId: string,
+	responseId: string,
+): Promise<Record<string, unknown> | undefined> {
+	const usageKey = backgroundStorageKey("usage", projectId, responseId);
+	const [recorded, started] = await storage.getMany([
+		usageKey,
+		backgroundStorageKey("started", projectId, responseId),
+	]);
+	if (recorded) {
+		return JSON.parse(recorded) as Record<string, unknown>;
+	}
+	// A run marks its start before it checks for a cancel and sends anything,
+	// so a response that never started ran nothing and was billed nothing.
+	if (!started) {
+		return { ...ZERO_BILLED_USAGE };
+	}
+	// A live run records the usage once its hop settles, moments after a
+	// cancel aborts it.
+	const lastBeatMs = Number(started);
+	if (
+		Number.isFinite(lastBeatMs) &&
+		Date.now() - lastBeatMs <= BACKGROUND_HEARTBEAT_STALE_MS
+	) {
+		return undefined;
+	}
+	// The run is gone without recording it. Recover it from its hop's log row,
+	// if the chat handler logged one before the pod died, off the request
+	// path: requests never read the log table, so this read reports it as
+	// unknown and a later one finds it recorded.
+	scheduleUsageRecovery(storage, projectId, responseId);
+	return undefined;
+}
+
+// At most one recovery query per response in this window.
+const USAGE_RECOVERY_INTERVAL_SECONDS = 60;
+
+function scheduleUsageRecovery(
+	storage: ResponsesStorage,
+	projectId: string,
+	responseId: string,
+): void {
+	const recover = async () => {
+		if (
+			!(await storage.setIfAbsent(
+				backgroundStorageKey("recovery", projectId, responseId),
+				String(Date.now()),
+				USAGE_RECOVERY_INTERVAL_SECONDS,
+			))
+		) {
+			return;
+		}
+		const usage = await readBilledUsageFromLog(responseId, projectId);
+		if (!usage) {
+			logger.warn("Background response billed usage is unknown", {
+				responseId,
+				projectId,
+				reason: "its run stopped without recording it and no log row was found",
+			});
+			return;
+		}
+		await storage.setIfAbsent(
+			backgroundStorageKey("usage", projectId, responseId),
+			JSON.stringify(usage),
+			RESPONSES_TTL_SECONDS,
+		);
+	};
+	void trackPendingWork(
+		recover().catch((error: unknown) => {
+			logger.warn("Failed to recover background response usage", {
+				responseId,
+				projectId,
+				error,
+			});
+		}),
+	);
+}
+
+/** Live status of a background record that was stored as queued. */
+async function backgroundStatus(
+	storage: ResponsesStorage,
+	record: StoredResponseRecord,
+	projectId: string,
+	responseId: string,
+): Promise<{
+	status: StoredResponseStatus;
+	error: StoredResponseError | null;
+}> {
+	const outcomeKey = backgroundStorageKey("outcome", projectId, responseId);
+	const [started, outcome] = await storage.getMany([
+		backgroundStorageKey("started", projectId, responseId),
+		outcomeKey,
+	]);
+	if (outcome === "cancelled") {
+		return { status: "cancelled", error: null };
+	}
+	if (isBackgroundFailure(outcome)) {
+		return { status: "failed", error: BACKGROUND_FAILURE_ERRORS[outcome] };
+	}
+
+	const now = Date.now();
+	const createdAtMs = (record.created_at ?? 0) * 1000;
+	// A run starts right after it is queued and then beats every
+	// BACKGROUND_HEARTBEAT_INTERVAL_MS, so silence means its pod is gone.
+	const startedAtMs = Number(started);
+	const lastBeatMs =
+		started && Number.isFinite(startedAtMs) ? startedAtMs : createdAtMs;
+	const failure: BackgroundFailure | null =
+		now - createdAtMs > backgroundRunTimeoutMs() + BACKGROUND_STALE_SLACK_MS
+			? "timed_out"
+			: now - lastBeatMs > BACKGROUND_HEARTBEAT_STALE_MS
+				? "interrupted"
+				: null;
+	if (!failure) {
+		return { status: started ? "in_progress" : "queued", error: null };
+	}
+	// Its run claimed the outcome but never stored it.
+	if (outcome) {
+		return { status: "failed", error: BACKGROUND_FAILURE_ERRORS[failure] };
+	}
+	// Claim the failure, so the response stays failed: a run that was alive
+	// after all cannot store an outcome later, and stops at its next poll.
+	let claimed: boolean;
+	try {
+		claimed = await storage.setIfAbsent(
+			outcomeKey,
+			failure,
+			RESPONSES_TTL_SECONDS,
+		);
+	} catch (error) {
+		// Not a terminal failure until the claim holds; a later read retries it.
+		logger.warn("Failed to claim stale background response", {
+			responseId,
+			projectId,
+			error,
+		});
+		return { status: started ? "in_progress" : "queued", error: null };
+	}
+	if (claimed) {
+		return { status: "failed", error: BACKGROUND_FAILURE_ERRORS[failure] };
+	}
+	return await backgroundStatus(storage, record, projectId, responseId);
 }
 
 function contentHash(value: string): string {
@@ -263,7 +610,7 @@ export async function storeResponse(
 	responseId: string,
 	data: StoredResponseData,
 	projectId: string,
-): Promise<void> {
+): Promise<boolean> {
 	const entriesByKey = new Map<string, string>();
 	const refsFor = (items: unknown[]) =>
 		items.map((item) => {
@@ -297,6 +644,7 @@ export async function storeResponse(
 		model: data.model,
 		instructions: data.instructions,
 		status: data.status,
+		...(data.error && { error: data.error }),
 		incomplete_details: data.incomplete_details ?? null,
 		reasoning: data.reasoning ?? null,
 		usage: data.usage,
@@ -318,8 +666,10 @@ export async function storeResponse(
 			JSON.stringify(record),
 			RESPONSES_TTL_SECONDS,
 		);
+		return true;
 	} catch (error) {
 		logger.warn("Failed to store response", { responseId, projectId, error });
+		return false;
 	}
 }
 
@@ -347,7 +697,17 @@ export async function getStoredResponse(
 			if (record.toolsRef) {
 				keys.push(toolsStorageKey(projectId, record.toolsRef));
 			}
+			// A background run that finishes after a DELETE can still write its
+			// record over the tombstone; the deletion marker keeps it deleted.
+			const background = record.response?.background === true;
+			const deletedIndex = keys.length;
+			if (background) {
+				keys.push(backgroundStorageKey("deleted", projectId, responseId));
+			}
 			const values = await storage.getMany(keys);
+			if (background && values[deletedIndex]) {
+				return null;
+			}
 			const itemsByRef = new Map<string, unknown>();
 			refs.forEach((ref, i) => {
 				const value = values[i];
@@ -372,6 +732,31 @@ export async function getStoredResponse(
 					return [ref];
 				});
 
+			const { status, error } =
+				record.status === "queued" || record.status === "in_progress"
+					? await backgroundStatus(storage, record, projectId, responseId)
+					: {
+							status: record.status ?? "completed",
+							error: record.error ?? null,
+						};
+
+			let usage = record.usage;
+			if (
+				background &&
+				usage === undefined &&
+				(status === "cancelled" || status === "failed")
+			) {
+				try {
+					usage = await backgroundUsage(storage, projectId, responseId);
+				} catch (error) {
+					logger.warn("Failed to read background response usage", {
+						responseId,
+						projectId,
+						error,
+					});
+				}
+			}
+
 			const inputItemIds = resolveRefs(record.inputRefs);
 			let response = record.response;
 			if (response) {
@@ -391,10 +776,11 @@ export async function getStoredResponse(
 				),
 				instructions: record.instructions,
 				model: record.model ?? "",
-				status: record.status ?? "completed",
+				status,
+				error,
 				incomplete_details: record.incomplete_details ?? null,
 				reasoning: record.reasoning ?? null,
-				usage: record.usage,
+				usage,
 				created_at: record.created_at,
 				response,
 				inputItemIds,
@@ -481,15 +867,53 @@ export async function getStoredResponse(
 export async function deleteStoredResponse(
 	responseId: string,
 	projectId: string,
+	options: {
+		/** Cancels a pending background response's run; aborts a local one at once. */
+		cancelBackground?: (
+			responseId: string,
+			projectId: string,
+		) => Promise<unknown>;
+	} = {},
 ): Promise<boolean> {
-	if (!(await getStoredResponse(responseId, projectId))) {
+	const stored = await getStoredResponse(responseId, projectId);
+	if (!stored) {
 		return false;
 	}
+	// Whatever status it reads as, stop a background run and keep a run still
+	// storing its outcome from bringing the record back. A cancel of a finished
+	// run claims nothing. The cancel goes first: until the marker hides the
+	// response, a DELETE that failed part-way can be retried.
+	if (stored.response?.background === true) {
+		await (options.cancelBackground ?? cancelBackgroundOutcome)(
+			responseId,
+			projectId,
+		);
+		await getResponsesStorage().set(
+			backgroundStorageKey("deleted", projectId, responseId),
+			"1",
+			RESPONSES_TTL_SECONDS,
+		);
+	}
+	await writeTombstone(responseId, projectId);
+	return true;
+}
+
+/** A cancel without a local run to abort; the run polls for it. */
+async function cancelBackgroundOutcome(
+	responseId: string,
+	projectId: string,
+): Promise<boolean> {
+	return await claimBackgroundOutcome(responseId, projectId, "cancelled");
+}
+
+async function writeTombstone(
+	responseId: string,
+	projectId: string,
+): Promise<void> {
 	const tombstone: DeletedResponseRecord = { deleted: true };
 	await getResponsesStorage().set(
 		responseStorageKey(projectId, responseId),
 		JSON.stringify(tombstone),
 		TOMBSTONE_TTL_SECONDS,
 	);
-	return true;
 }

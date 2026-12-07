@@ -12,6 +12,7 @@ import { logger } from "@llmgateway/logger";
 
 import { getAirsideRoutingSnapshot } from "./airside-routing-snapshot.js";
 import { findProviderKeyRateLimits } from "./cached-queries.js";
+import { recordHopLog } from "./hop-log.js";
 import { getLogErrorCategory } from "./log-error-category.js";
 import { recordProviderKeyUsage } from "./provider-key-rate-limit.js";
 import { recordProviderTokenUsage } from "./provider-rate-limit.js";
@@ -556,5 +557,8 @@ export async function insertLog(
 	const queued: QueuedLogData = { ...logData, enqueuedAt: Date.now() };
 	await publishToQueue(LOG_QUEUE, queued);
 	markRequestLogged();
+	// Published, so the worker bills it: a background response records its
+	// hop's billed usage from this row (see hop-log.ts).
+	recordHopLog(queued);
 	return 1; // Return 1 to match test expectations
 }

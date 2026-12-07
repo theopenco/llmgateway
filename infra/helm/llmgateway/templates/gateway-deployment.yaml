@@ -95,13 +95,16 @@ spec:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
       {{- /*
       Bounds every in-process drain: once this expires the orchestrator SIGKILLs
-      the pod, so a longer app-level grace period than this is a no-op. Realtime
-      sessions are the long pole (they drain for up to maxSessionSeconds plus a
-      minute), so the default scales with them rather than silently truncating
-      calls when realtime is switched on.
+      the pod, so a longer app-level grace period than this is a no-op. The
+      default covers the HTTP drain (shutdownGracePeriodMs, which is also when
+      background responses still running are interrupted) plus 120s for the
+      billing and logging tail. Realtime sessions are the long pole when
+      enabled (they drain for up to maxSessionSeconds plus a minute), so the
+      default scales with them rather than silently truncating calls.
       */}}
+      {{- $httpDrain := add (div (int ((.Values.gateway.config | default dict).shutdownGracePeriodMs | default 480000)) 1000) 120 }}
       {{- $realtimeDrain := ternary (add (int (.Values.realtime.config.maxSessionSeconds | default 3600)) 120) 0 .Values.realtime.enabled }}
-      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default (max 120 $realtimeDrain) }}
+      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default (max $httpDrain $realtimeDrain) }}
       {{- with .Values.gateway.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

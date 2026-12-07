@@ -64,6 +64,7 @@ const storedResponseRoutes = [
 	"GET /v1/responses/:response_id",
 	"GET /v1/responses/:response_id/input_items",
 	"DELETE /v1/responses/:response_id",
+	"POST /v1/responses/:response_id/cancel",
 ];
 const keyScopedRoutes = [...batchRoutes, ...storedResponseRoutes];
 const headers = {
@@ -105,7 +106,7 @@ describe("complete gateway route inventory", () => {
 			"ALL /mcp",
 		].sort();
 		expect(actual).toEqual(classified);
-		expect(actual).toHaveLength(63);
+		expect(actual).toHaveLength(64);
 	});
 
 	test("tracks the separate realtime upgrade and internal-only metrics router", () => {

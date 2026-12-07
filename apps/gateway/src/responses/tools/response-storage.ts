@@ -9,6 +9,12 @@ import { storageRedisClient } from "@llmgateway/cache";
  */
 export interface ResponsesStorage {
 	set: (key: string, value: string, ttlSeconds: number) => Promise<void>;
+	/** Writes only when the key is absent; true when this call wrote it. */
+	setIfAbsent: (
+		key: string,
+		value: string,
+		ttlSeconds: number,
+	) => Promise<boolean>;
 	setMany: (
 		entries: { key: string; value: string }[],
 		ttlSeconds: number,
@@ -49,6 +55,17 @@ class RedisResponsesStorage implements ResponsesStorage {
 			return [];
 		}
 		return await storageRedisClient.mget(...keys);
+	}
+
+	public async setIfAbsent(
+		key: string,
+		value: string,
+		ttlSeconds: number,
+	): Promise<boolean> {
+		return (
+			(await storageRedisClient.set(key, value, "EX", ttlSeconds, "NX")) ===
+			"OK"
+		);
 	}
 }
 

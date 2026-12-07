@@ -252,6 +252,20 @@ describe("Responses principals", () => {
 			expect(state.forward).not.toHaveBeenCalled();
 		},
 	);
+	it("rejects SDK background responses because they need storage", async () => {
+		session();
+		const response = await request(
+			"/",
+			{ model: "gpt-4o", input: "hi", background: true },
+			"https://allowed.example",
+		);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error: { code: "invalid_request" },
+		});
+		expect(state.forward).not.toHaveBeenCalled();
+		expect(state.store).not.toHaveBeenCalled();
+	});
 	it("does not store SDK responses that omit store", async () => {
 		session();
 		state.forward.mockResolvedValueOnce(chatCompletion());
