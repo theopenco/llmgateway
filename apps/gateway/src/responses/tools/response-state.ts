@@ -517,7 +517,17 @@ export async function getStoredResponse(
 			if (record.toolsRef) {
 				keys.push(toolsStorageKey(projectId, record.toolsRef));
 			}
+			// A background run that finishes after a DELETE can still write its
+			// record over the tombstone; the deletion marker keeps it deleted.
+			const background = record.response?.background === true;
+			const deletedIndex = keys.length;
+			if (background) {
+				keys.push(backgroundStorageKey("deleted", projectId, responseId));
+			}
 			const values = await storage.getMany(keys);
+			if (background && values[deletedIndex]) {
+				return null;
+			}
 			const itemsByRef = new Map<string, unknown>();
 			refs.forEach((ref, i) => {
 				const value = values[i];
@@ -672,8 +682,10 @@ export async function deleteStoredResponse(
 	if (!stored) {
 		return false;
 	}
-	if (stored.status === "queued" || stored.status === "in_progress") {
-		// Stop the run and keep its outcome from bringing the record back.
+	// Whatever status it reads as (a stale one reads as failed while its run may
+	// still be storing), stop a background run and keep its outcome from
+	// bringing the record back. A cancel of a finished run claims nothing.
+	if (stored.response?.background === true) {
 		await getResponsesStorage().set(
 			backgroundStorageKey("deleted", projectId, responseId),
 			"1",

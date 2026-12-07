@@ -21,6 +21,10 @@ import {
 // How often a run checks for a cancel received by another gateway instance.
 const CANCEL_POLL_INTERVAL_MS = 2_000;
 
+// Attempts at storing a run's outcome, with a growing delay between them.
+const STORE_ATTEMPTS = 3;
+const STORE_RETRY_DELAY_MS = 500;
+
 /** Why a run was aborted: a cancel, its deadline, or this pod shutting down. */
 type AbortReason = "cancelled" | "deadline" | "interrupted";
 
@@ -169,8 +173,20 @@ async function runBackgroundResponse(run: BackgroundRun): Promise<void> {
 		if (!(await claimBackgroundOutcome(responseId, projectId, "finished"))) {
 			return;
 		}
-		if (!(await storeResponse(responseId, outcome, projectId))) {
-			logger.error("Failed to store background response", { responseId });
+		// The claim is taken, so nothing else will store this outcome: retry a
+		// failed write. If every attempt fails, the record stays pending with no
+		// heartbeat, so it reads as failed within the heartbeat bound.
+		for (let attempt = 1; ; attempt++) {
+			if (await storeResponse(responseId, outcome, projectId)) {
+				break;
+			}
+			if (attempt === STORE_ATTEMPTS) {
+				logger.error("Failed to store background response", { responseId });
+				break;
+			}
+			await new Promise((resolve) =>
+				setTimeout(resolve, STORE_RETRY_DELAY_MS * attempt),
+			);
 		}
 		await reapplyBackgroundDeletion(responseId, projectId);
 	};

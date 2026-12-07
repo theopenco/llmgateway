@@ -182,6 +182,11 @@ async function createBackground() {
 	return created.body;
 }
 
+/** A write of a response record (not one of its items) with status completed. */
+function isCompletedRecord(key: string, value: string): boolean {
+	return key.includes(":resp:") && value.includes('"status":"completed"');
+}
+
 async function waitForRunStart() {
 	await vi.waitFor(() => expect(state.forward).toHaveBeenCalledOnce());
 }
@@ -632,5 +637,87 @@ describe("DELETE /v1/responses/:id on a background response", () => {
 		run.release(chatCompletion());
 		expect(await waitForPendingWork(5_000)).toBe(0);
 		expect((await call(`/${queued.id}`)).status).toBe(404);
+	});
+
+	it("stays deleted while a run that already finished stores its outcome", async () => {
+		const storage = new MemoryResponsesStorage();
+		const set = storage.set.bind(storage);
+		let deleteStatus: number | undefined;
+		let readDuringStore: number | undefined;
+		let responseId = "";
+		vi.spyOn(storage, "set").mockImplementation(async (key, value) => {
+			const completing =
+				deleteStatus === undefined && isCompletedRecord(key, value);
+			if (completing) {
+				// The DELETE lands after the run claimed its outcome, before it
+				// writes the record over the tombstone.
+				deleteStatus = (await call(`/${responseId}`, "DELETE")).status;
+			}
+			await set(key, value);
+			if (completing) {
+				readDuringStore = (await call(`/${responseId}`)).status;
+			}
+		});
+		setResponsesStorageForTesting(storage);
+
+		responseId = (await createBackground()).id;
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		expect(deleteStatus).toBe(200);
+		expect(readDuringStore).toBe(404);
+		expect((await call(`/${responseId}`)).status).toBe(404);
+	});
+
+	it("keeps a stale response deleted when its run stores late", async () => {
+		const stale = {
+			id: "resp_stale",
+			input: [],
+			output: [],
+			model: "gpt-4o",
+			created_at: Math.floor(Date.now() / 1000) - DAY_SECONDS,
+		};
+		await storeResponse(
+			"resp_stale",
+			{
+				...stale,
+				status: "queued",
+				response: { id: "resp_stale", status: "queued", background: true },
+			},
+			"project",
+		);
+		expect((await call("/resp_stale")).body.status).toBe("failed");
+		expect((await call("/resp_stale", "DELETE")).status).toBe(200);
+
+		// A run still storing past the stale bound writes over the tombstone.
+		await storeResponse(
+			"resp_stale",
+			{
+				...stale,
+				status: "completed",
+				response: { id: "resp_stale", status: "completed", background: true },
+			},
+			"project",
+		);
+		expect((await call("/resp_stale")).status).toBe(404);
+	});
+
+	it("retries a failed write of the outcome", async () => {
+		const storage = new MemoryResponsesStorage();
+		const set = storage.set.bind(storage);
+		let failures = 2;
+		vi.spyOn(storage, "set").mockImplementation(async (key, value) => {
+			if (failures > 0 && isCompletedRecord(key, value)) {
+				failures--;
+				throw new Error("Redis unavailable");
+			}
+			await set(key, value);
+		});
+		setResponsesStorageForTesting(storage);
+
+		const queued = await createBackground();
+		expect(await waitForPendingWork(5_000)).toBe(0);
+
+		expect(failures).toBe(0);
+		expect((await call(`/${queued.id}`)).body.status).toBe("completed");
 	});
 });
