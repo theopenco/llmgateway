@@ -587,6 +587,7 @@ function resolveProviderEndpoint(
 			case "xiaomi":
 			case "runpod":
 			case "fal-ai":
+			case "atlascloud":
 				url =
 					envValueOrDefault(
 						provider,
@@ -1227,6 +1228,7 @@ function resolveProviderEndpoint(
 		case "xiaomi":
 		case "atria":
 		case "cloudflare":
+		case "hetzner":
 		case "custom":
 		default:
 			return `${url}/v1/chat/completions`;

@@ -17,6 +17,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -191,6 +192,9 @@ function createMcpServer(
 			);
 		}
 		assertApiKeyWithinUsageLimits(apiKeyRecord);
+		if (project) {
+			await assertProjectWithinBudget(project, apiKeyRecord);
+		}
 	}
 
 	async function callChatCompletions(body: unknown) {

@@ -265,19 +265,21 @@ export function AuditLogsClient() {
 	// If not owner or admin, show access denied
 	if (currentUserRole !== "owner" && currentUserRole !== "admin") {
 		return (
-			<Card>
-				<CardHeader>
-					<CardTitle>Access Denied</CardTitle>
-					<CardDescription>
-						Only organization owners and admins can view audit logs.
-					</CardDescription>
-				</CardHeader>
-			</Card>
+			<div className="p-4 pt-6 md:p-8">
+				<Card>
+					<CardHeader>
+						<CardTitle>Access Denied</CardTitle>
+						<CardDescription>
+							Only organization owners and admins can view audit logs.
+						</CardDescription>
+					</CardHeader>
+				</Card>
+			</div>
 		);
 	}
 
 	return (
-		<div className="space-y-6">
+		<div className="space-y-6 p-4 pt-6 md:p-8">
 			<Card>
 				<CardHeader>
 					<CardTitle>Audit Logs</CardTitle>

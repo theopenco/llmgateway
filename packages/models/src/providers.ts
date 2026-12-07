@@ -117,6 +117,11 @@ export interface ProviderDataPolicy {
 	soc2?: 1 | 2 | null;
 	iso27001?: boolean | null;
 	gdpr?: boolean | null;
+	/**
+	 * The provider states it supports HIPAA workloads and signs a business
+	 * associate agreement. Display only: it does not feed compliance routing.
+	 */
+	hipaa?: boolean | null;
 }
 
 /**
@@ -127,6 +132,7 @@ export interface DeclaredCompliance {
 	gdpr: boolean | null;
 	soc2: number | null;
 	iso27001: boolean | null;
+	hipaa?: boolean | null;
 }
 
 /** `policy` with the provider's own declared certifications layered on top. */
@@ -136,11 +142,13 @@ export function applyDeclaredCompliance<
 	policy: T,
 	declared: DeclaredCompliance | null | undefined,
 ): T | ProviderDataPolicy {
+	const declaredHipaa = declared?.hipaa ?? null;
 	if (
 		!declared ||
 		(declared.gdpr === null &&
 			declared.soc2 === null &&
-			declared.iso27001 === null)
+			declared.iso27001 === null &&
+			declaredHipaa === null)
 	) {
 		return policy;
 	}
@@ -152,6 +160,7 @@ export function applyDeclaredCompliance<
 		...base,
 		gdpr: declared.gdpr ?? base.gdpr,
 		iso27001: declared.iso27001 ?? base.iso27001,
+		hipaa: declaredHipaa ?? base.hipaa,
 		soc2:
 			declared.soc2 === null
 				? base.soc2
@@ -2064,6 +2073,38 @@ export const providers: ProviderDefinition[] = [
 			gdpr: true,
 		},
 	},
+	{
+		id: "hetzner",
+		name: "Hetzner",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Hetzner Inference API serves open-weight models from Hetzner's own EU data centers through an OpenAI-compatible API, with zero data retention.",
+		env: {
+			required: {
+				apiKey: "LLM_HETZNER_API_KEY",
+			},
+		},
+		cancellation: true,
+		color: "#D50C2D",
+		website: "https://www.hetzner.com/ai/inference-api/",
+		statusPageUrl: "https://status.hetzner.com",
+		announcement: null,
+		apiKeyInstructions: "Create an Inference Token in the Hetzner Console.",
+		learnMore: "https://docs.hetzner.com/ai/inference-api/overview/",
+		termsUrl: "https://www.hetzner.com/legal/terms-and-conditions/",
+		privacyPolicyUrl: "https://www.hetzner.com/legal/privacy-policy/",
+		usagePolicyUrl: "https://www.hetzner.com/legal/system-policies/",
+		legalEntity: "Hetzner Online GmbH",
+		headquarters: "DE",
+		dataPolicy: {
+			apiTraining: false,
+			promptLogging: false,
+			retentionPeriod: "0 days",
+			soc2: null,
+			iso27001: true,
+			gdpr: true,
+		},
+	},
 ] as const satisfies ProviderDefinition[];
 
 export type ProviderId = (typeof providers)[number]["id"];
@@ -2625,6 +2666,7 @@ export const PROVIDER_COUNTRY_NAMES: Record<string, string> = {
 	CN: "China",
 	NL: "Netherlands",
 	FR: "France",
+	DE: "Germany",
 	JP: "Japan",
 };
 

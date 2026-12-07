@@ -45,13 +45,15 @@ export function platformCredentialCoversRegion(
 	managed: ManagedProviderAvailability,
 	hasRegionalEnvKey: () => boolean,
 ): boolean {
-	if (managed.configured.has(providerId)) {
-		return (
-			managed.usable.has(providerId) ||
-			Boolean(managed.pinnedRegions.get(providerId)?.has(region))
-		);
+	if (
+		managed.usable.has(providerId) ||
+		managed.pinnedRegions.get(providerId)?.has(region)
+	) {
+		return true;
 	}
-	return hasRegionalEnvKey();
+	// A provider with managed credentials that do not supersede the env vars
+	// (dedicated ones that fall back) still reads them for other regions.
+	return !managed.configured.has(providerId) && hasRegionalEnvKey();
 }
 
 /**

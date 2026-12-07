@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
 	createQueuedModelVerificationChecks,
 	hasPostQuantumTlsVerification,
+	POST_QUANTUM_TLS_REQUIRED,
 } from "./model-verification.js";
 import { probePostQuantumTls } from "./post-quantum-tls-probe.js";
 
@@ -130,14 +131,8 @@ describe("post-quantum TLS verification check", () => {
 		).toBe("post_quantum_tls");
 	});
 
-	it("requires a passed check", () => {
-		const check = { id: "post_quantum_tls", label: "Post-quantum TLS" };
-		expect(hasPostQuantumTlsVerification([])).toBe(false);
-		expect(
-			hasPostQuantumTlsVerification([{ ...check, status: "failed" }]),
-		).toBe(false);
-		expect(
-			hasPostQuantumTlsVerification([{ ...check, status: "passed" }]),
-		).toBe(true);
+	it("does not gate listings while only a warning", () => {
+		expect(POST_QUANTUM_TLS_REQUIRED).toBe(false);
+		expect(hasPostQuantumTlsVerification([])).toBe(true);
 	});
 });

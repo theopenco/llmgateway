@@ -76,6 +76,7 @@ export const minimaxModels = [
 			{
 				providerId: "novita",
 				externalId: "minimax/minimax-m3.1-flash",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.15e-6",
 				cachedInputPrice: "0.015e-6",
 				outputPrice: "0.6e-6",
@@ -276,6 +277,7 @@ export const minimaxModels = [
 			{
 				providerId: "novita",
 				externalId: "minimax/minimax-m3",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.06e-6",
 				outputPrice: "1.2e-6",
@@ -387,7 +389,7 @@ export const minimaxModels = [
 				providerId: "novita",
 				externalId: "minimax/minimax-m2.7",
 				deprecatedAt: new Date("2026-12-03"),
-				deactivatedAt: new Date("2026-12-10T00:00:00Z"),
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.06e-6",
 				outputPrice: "1.2e-6",
@@ -499,7 +501,7 @@ export const minimaxModels = [
 				providerId: "novita",
 				externalId: "minimax/minimax-m2.5",
 				deprecatedAt: new Date("2026-12-03"),
-				deactivatedAt: new Date("2026-12-10T00:00:00Z"),
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.03e-6",
 				outputPrice: "1.2e-6",
@@ -695,6 +697,7 @@ export const minimaxModels = [
 			{
 				providerId: "minimax",
 				externalId: "MiniMax-Text-01",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.2e-6",
 				outputPrice: "1.1e-6",
 				requestPrice: "0",

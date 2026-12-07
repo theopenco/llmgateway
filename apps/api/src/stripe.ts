@@ -42,6 +42,7 @@ import { devPlanInvoiceLine } from "./lib/dev-plan-invoice-line.js";
 import {
 	ENTERPRISE_LICENSE_FEE_PRODUCT_METADATA_KEY,
 	ENTERPRISE_LICENSE_FEE_TYPE,
+	ENTERPRISE_LICENSE_FEE_PRODUCT_NAME,
 } from "./lib/enterprise-license-fee.js";
 import { computeReferralBonus } from "./lib/referral-bonus.js";
 import { clawBackReferralEarnings } from "./lib/referral-eligibility.js";
@@ -85,6 +86,7 @@ import {
 import { recordProviderListingPayment } from "./utils/provider-listing-payment.js";
 import { sendReceiptEmail } from "./utils/receipt.js";
 
+import type { InvoiceLineItem } from "./utils/invoice.js";
 import type { ServerTypes } from "./vars.js";
 
 export async function ensureStripeCustomer(
@@ -3803,6 +3805,9 @@ function refundProductLabel(type: string): string {
 	if (type === "credit_topup") {
 		return "Credits";
 	}
+	if (type === "enterprise_license_fee") {
+		return "Enterprise";
+	}
 	if (type.startsWith("dev_plan")) {
 		return "DevPass";
 	}
@@ -3810,6 +3815,27 @@ function refundProductLabel(type: string): string {
 		return "Lounge";
 	}
 	return "Subscription";
+}
+
+/**
+ * Every refund on a charge, newest first. Webhook events do not expand them.
+ */
+async function listChargeRefunds(chargeId: string): Promise<Stripe.Refund[]> {
+	const refunds: Stripe.Refund[] = [];
+	let startingAfter: string | undefined;
+	for (;;) {
+		const page = await getStripe().refunds.list({
+			charge: chargeId,
+			limit: 100,
+			...(startingAfter ? { starting_after: startingAfter } : {}),
+		});
+		refunds.push(...page.data);
+		const last = page.data.at(-1);
+		if (!page.has_more || !last) {
+			return refunds;
+		}
+		startingAfter = last.id;
+	}
 }
 
 export async function handleChargeRefunded(
@@ -3969,11 +3995,13 @@ export async function handleChargeRefunded(
 
 	if (!originalTransaction) {
 		// Enterprise license fees charged by Stripe invoice granted no credits,
-		// so a refund has nothing to claw back. Their revenue row is left for
-		// an admin to adjust (Edit enterprise deal).
-		const enterpriseFee = await db.query.transaction.findFirst({
+		// so the refund below only records the credit_refund row and emails the
+		// credit note, as for a top-up. Their revenue row is left for an admin
+		// to adjust (Edit enterprise deal).
+		originalTransaction = await db.query.transaction.findFirst({
 			where: {
 				type: { eq: "enterprise_license_fee" },
+				status: { eq: "completed" },
 				// A fee settled by several payments stores only the first
 				// PaymentIntent, so also match on the invoice.
 				OR: [
@@ -3981,22 +4009,22 @@ export async function handleChargeRefunded(
 					...(invoiceId ? [{ stripeInvoiceId: { eq: invoiceId } }] : []),
 				],
 			},
-			columns: { id: true, organizationId: true, amount: true },
 		});
-		if (enterpriseFee) {
+		if (originalTransaction) {
 			logger.warn(
 				"Refund on a Stripe-paid enterprise license fee; no credits changed, adjust the enterprise deal in admin if needed",
 				{
-					transactionId: enterpriseFee.id,
-					organizationId: enterpriseFee.organizationId,
-					amount: enterpriseFee.amount,
+					transactionId: originalTransaction.id,
+					organizationId: originalTransaction.organizationId,
+					amount: originalTransaction.amount,
 					amountRefunded: charge.amount_refunded / 100,
 					paymentIntentId: payment_intent as string,
 				},
 			);
-			return;
 		}
+	}
 
+	if (!originalTransaction) {
 		logger.error(
 			`Original transaction not found for payment intent: ${payment_intent}${
 				invoiceId ? ` (invoice: ${invoiceId})` : ""
@@ -4019,27 +4047,42 @@ export async function handleChargeRefunded(
 		return;
 	}
 
-	// Fetch refunds for this charge since they're not expanded in webhook events
-	const refundsResponse = await getStripe().refunds.list({
-		charge: charge.id,
-		limit: 1,
-	});
-
-	const latestRefund = refundsResponse.data[0];
-	if (!latestRefund) {
+	const refunds = await listChargeRefunds(charge.id);
+	// Failed and canceled refunds returned no money.
+	const activeRefunds = refunds.filter(
+		(refund) => refund.status !== "failed" && refund.status !== "canceled",
+	);
+	const newestRefund = activeRefunds[0];
+	if (!newestRefund) {
 		logger.error(
 			`No refund data found for charge ${charge.id} despite charge.refunded event`,
 		);
 		return;
 	}
 
-	// Use the latest refund's amount, not charge.amount_refunded, which is the
-	// cumulative total refunded on the charge and over-counts on every refund
-	// after the first.
-	const refundAmountInDollars = latestRefund.amount / 100;
-	const originalAmount = Number.parseFloat(originalTransaction.amount ?? "0");
-	const originalCreditAmount = Number.parseFloat(
-		originalTransaction.creditAmount ?? "0",
+	// Refund rows written before they carried a Stripe refund id cannot be
+	// matched by id, so treat every refund created by the newest of them as
+	// already booked.
+	const legacyRefund = await db.query.transaction.findFirst({
+		where: {
+			stripePaymentIntentId: { eq: payment_intent as string },
+			type: { eq: "credit_refund" },
+			stripeRefundId: { isNull: true },
+		},
+		orderBy: { createdAt: "desc" },
+		columns: { createdAt: true },
+	});
+	const legacyBookedUntil = legacyRefund
+		? Math.floor(legacyRefund.createdAt.getTime() / 1000)
+		: undefined;
+	const unbookedRefunds =
+		legacyBookedUntil === undefined
+			? activeRefunds
+			: activeRefunds.filter((refund) => refund.created > legacyBookedUntil);
+
+	const originalAmount = new Decimal(originalTransaction.amount ?? 0);
+	const originalCreditAmount = new Decimal(
+		originalTransaction.creditAmount ?? 0,
 	);
 
 	// Only credit_topup purchases add to organization.credits, so only those
@@ -4048,82 +4091,125 @@ export async function handleChargeRefunded(
 	// plan credits, and the subscription cancel/end webhooks handle the plan
 	// state changes separately.
 	const isCreditTopup = originalTransaction.type === "credit_topup";
+	const isEnterpriseFee = originalTransaction.type === "enterprise_license_fee";
 
-	// Calculate proportional credit refund
-	const refundRatio =
-		originalAmount > 0 ? refundAmountInDollars / originalAmount : 0;
-	const creditRefundAmount = isCreditTopup
-		? originalCreditAmount * refundRatio
-		: 0;
-
-	// Dedupe by the Stripe refund id (unique per individual refund). Earlier
-	// we keyed on amount, but charge.refunded retries on the same refund carry
-	// the same amount as legitimate subsequent partial refunds, so amount is
-	// not a reliable key.
-	const existingRefund = await db.query.transaction.findFirst({
-		where: {
-			stripeRefundId: { eq: latestRefund.id },
-			type: { eq: "credit_refund" },
-		},
-	});
-
-	if (existingRefund) {
-		logger.info(
-			`Refund already processed for transaction ${originalTransaction.id} (refund ${latestRefund.id})`,
+	// A delayed or retried event can arrive after later refunds on the same
+	// charge, so book every refund not yet recorded, oldest first, not only the
+	// newest. Each refund uses its own amount, not charge.amount_refunded,
+	// which is cumulative.
+	const booked: {
+		refund: Stripe.Refund;
+		refundTransaction: typeof tables.transaction.$inferSelect;
+		refundAmount: Decimal;
+		refundRatio: Decimal;
+		creditRefundAmount: Decimal;
+	}[] = [];
+	for (const refund of [...unbookedRefunds].reverse()) {
+		// Enterprise fees may be in a zero- or three-decimal currency.
+		const refundAmount = stripeMinorUnitsToDecimal(
+			refund.amount,
+			refund.currency ?? originalTransaction.currency,
 		);
+		const refundRatio = originalAmount.gt(0)
+			? refundAmount.div(originalAmount)
+			: new Decimal(0);
+		const creditRefundAmount =
+			isCreditTopup && originalAmount.gt(0)
+				? originalCreditAmount.times(refundAmount).div(originalAmount)
+				: new Decimal(0);
+
+		// The refund row, the credit deduction and the referral clawback commit
+		// together, and only when this delivery inserted the row: the Stripe
+		// refund id is unique, so a retried or concurrent delivery books nothing.
+		const refundTransaction = await db.transaction(async (tx) => {
+			const [inserted] = await tx
+				.insert(tables.transaction)
+				.values({
+					organizationId: originalTransaction.organizationId,
+					type: "credit_refund",
+					amount: refundAmount.toString(),
+					creditAmount: creditRefundAmount.neg().toString(),
+					currency: originalTransaction.currency,
+					status: "completed",
+					stripePaymentIntentId: payment_intent as string,
+					stripeRefundId: refund.id,
+					relatedTransactionId: originalTransaction.id,
+					refundReason: refund.reason ?? null,
+					description: `${isEnterpriseFee ? "Enterprise license fee refund" : "Credit refund"}: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`,
+				})
+				.onConflictDoNothing({
+					target: tables.transaction.stripeRefundId,
+					where: sql`${tables.transaction.stripeRefundId} IS NOT NULL`,
+				})
+				.returning();
+			if (!inserted) {
+				return undefined;
+			}
+
+			// Deduct credits from organization (allow negative) — only for
+			// credit_topup refunds, since dev plan / subscription purchases don't
+			// add to credits.
+			if (isCreditTopup && !creditRefundAmount.isZero()) {
+				await tx
+					.update(tables.organization)
+					.set({
+						credits: sql`${tables.organization.credits} - ${creditRefundAmount.toString()}::numeric`,
+					})
+					.where(
+						eq(tables.organization.id, originalTransaction.organizationId),
+					);
+			}
+
+			// The referrer earned 1% on usage this payment funded; a refund means
+			// that usage was never paid for, so take the matching earnings back. An
+			// enterprise license fee funds no usage, so there is nothing to take.
+			if (!isEnterpriseFee) {
+				await clawBackReferralEarnings(
+					originalTransaction.organizationId,
+					refundAmount.toNumber(),
+					tx,
+				);
+			}
+
+			return inserted;
+		});
+
+		if (!refundTransaction) {
+			logger.info(
+				`Refund already processed for transaction ${originalTransaction.id} (refund ${refund.id})`,
+			);
+			continue;
+		}
+		booked.push({
+			refund,
+			refundTransaction,
+			refundAmount,
+			refundRatio,
+			creditRefundAmount,
+		});
+	}
+
+	if (booked.length === 0) {
 		return;
 	}
 
-	// The refund row, the credit deduction and the referral clawback commit
-	// together: the row is also the dedupe key for webhook retries, so a
-	// clawback that failed after it committed would never be retried.
-	const refundTransaction = await db.transaction(async (tx) => {
-		const [inserted] = await tx
-			.insert(tables.transaction)
-			.values({
-				organizationId: originalTransaction.organizationId,
-				type: "credit_refund",
-				amount: refundAmountInDollars.toString(),
-				creditAmount: (-creditRefundAmount).toString(),
-				currency: originalTransaction.currency,
-				status: "completed",
-				stripePaymentIntentId: payment_intent as string,
-				stripeRefundId: latestRefund.id,
-				relatedTransactionId: originalTransaction.id,
-				refundReason: latestRefund.reason ?? null,
-				description: `Credit refund: $${refundAmountInDollars.toFixed(2)} (${(refundRatio * 100).toFixed(1)}% of original purchase)`,
-			})
-			.returning();
-
-		// Deduct credits from organization (allow negative) — only for
-		// credit_topup refunds, since dev plan / subscription purchases don't
-		// add to credits.
-		if (isCreditTopup && creditRefundAmount !== 0) {
-			await tx
-				.update(tables.organization)
-				.set({
-					credits: sql`${tables.organization.credits} - ${creditRefundAmount}`,
-				})
-				.where(eq(tables.organization.id, originalTransaction.organizationId));
-		}
-
-		// The referrer earned 1% on usage this payment funded; a refund means
-		// that usage was never paid for, so take the matching earnings back.
-		await clawBackReferralEarnings(
-			originalTransaction.organizationId,
-			refundAmountInDollars,
-			tx,
-		);
-
-		return inserted;
-	});
+	// Full-refund side effects run once: in the delivery that booked the newest
+	// refund, judged by the refunds on the charge now rather than the event's
+	// possibly stale snapshot.
+	const refundedMinorUnits = activeRefunds.reduce(
+		(sum, refund) => sum + refund.amount,
+		0,
+	);
+	const fullyRefunded =
+		booked.some(({ refund }) => refund.id === newestRefund.id) &&
+		(charge.refunded || refundedMinorUnits >= charge.amount_captured);
 
 	// A full refund of a Reset Pass claws back one unredeemed pass from the
 	// tier-bound inventory the purchase granted, clamped at zero when the pass
 	// was already redeemed — a refunded purchase must not leave a free pass
 	// behind. The tier comes from the PaymentIntent metadata stamped by the
 	// purchase route.
-	if (originalTransaction.type === "dev_plan_reset_pass" && charge.refunded) {
+	if (originalTransaction.type === "dev_plan_reset_pass" && fullyRefunded) {
 		const refundedIntent = await getStripe().paymentIntents.retrieve(
 			payment_intent as string,
 		);
@@ -4169,7 +4255,7 @@ export async function handleChargeRefunded(
 	// *_plan_end transaction. Gated on a full refund so a partial refund doesn't
 	// tear down the whole plan. A refunded Reset Pass is a one-off purchase, not
 	// a plan payment — it must never cancel the underlying subscription.
-	if (charge.refunded) {
+	if (fullyRefunded) {
 		const planSubscriptionId =
 			originalTransaction.type.startsWith("dev_plan") &&
 			originalTransaction.type !== "dev_plan_reset_pass"
@@ -4192,67 +4278,82 @@ export async function handleChargeRefunded(
 		}
 	}
 
-	// Last, so the credit and Reset Pass side effects never wait on email delivery.
-	try {
-		const billingDetails = await resolveInvoiceBillingDetails(organization);
-		await generateAndEmailInvoice(
-			buildInvoiceDataForTransaction(
-				refundTransaction,
-				{ id: organization.id, name: organization.name, ...billingDetails },
-				originalTransaction,
-			),
-		);
-	} catch (e) {
-		logger.error(
-			"Credit note email failed (refund); suppressing failure",
-			e as Error,
-		);
-	}
+	const billingEmail = organization.billingEmail;
+	const refundUser = billingEmail
+		? await db.query.user.findFirst({
+				where: { email: { eq: billingEmail } },
+			})
+		: undefined;
 
-	// Notify the internal Discord channel, mirroring the purchase notification.
-	// Runs after the transaction insert (which is guarded by the stripeRefundId
-	// dedupe check above), so webhook retries won't double-notify.
-	if (organization.billingEmail) {
-		const refundUser = await db.query.user.findFirst({
-			where: { email: { eq: organization.billingEmail } },
+	for (const {
+		refund,
+		refundTransaction,
+		refundAmount,
+		refundRatio,
+		creditRefundAmount,
+	} of booked) {
+		// After the credit and Reset Pass side effects, so they never wait on
+		// email delivery.
+		try {
+			const billingDetails = await resolveInvoiceBillingDetails(organization);
+			await generateAndEmailInvoice(
+				buildInvoiceDataForTransaction(
+					refundTransaction,
+					{ id: organization.id, name: organization.name, ...billingDetails },
+					originalTransaction,
+				),
+			);
+		} catch (e) {
+			logger.error(
+				"Credit note email failed (refund); suppressing failure",
+				e as Error,
+			);
+		}
+
+		// Notify the internal Discord channel, mirroring the purchase
+		// notification. Only booked refunds reach here, so webhook retries won't
+		// double-notify.
+		if (billingEmail) {
+			await notifyRefund(
+				billingEmail,
+				refundUser?.name,
+				refundAmount.toNumber(),
+				refundProductLabel(originalTransaction.type),
+			);
+		}
+
+		// Track in PostHog
+		posthog.groupIdentify({
+			groupType: "organization",
+			groupKey: originalTransaction.organizationId,
+			properties: {
+				name: organization.name,
+			},
 		});
-		await notifyRefund(
-			organization.billingEmail,
-			refundUser?.name,
-			refundAmountInDollars,
-			refundProductLabel(originalTransaction.type),
+		posthog.capture({
+			distinctId: "organization",
+			event: "credits_refunded",
+			groups: {
+				organization: originalTransaction.organizationId,
+			},
+			properties: {
+				refundAmount: refundAmount.toNumber(),
+				creditRefundAmount: creditRefundAmount.toNumber(),
+				refundRatio: refundRatio.toNumber(),
+				originalTransactionId: originalTransaction.id,
+				organization: originalTransaction.organizationId,
+				reason: refund.reason,
+			},
+		});
+
+		logger.info(
+			`Processed refund ${refund.id} for organization ${originalTransaction.organizationId} ` +
+				`(${originalTransaction.type}): refunded $${refundAmount.toString()}` +
+				(isCreditTopup
+					? ` (${creditRefundAmount.toString()} credits deducted)`
+					: ""),
 		);
 	}
-
-	// Track in PostHog
-	posthog.groupIdentify({
-		groupType: "organization",
-		groupKey: originalTransaction.organizationId,
-		properties: {
-			name: organization.name,
-		},
-	});
-	posthog.capture({
-		distinctId: "organization",
-		event: "credits_refunded",
-		groups: {
-			organization: originalTransaction.organizationId,
-		},
-		properties: {
-			refundAmount: refundAmountInDollars,
-			creditRefundAmount: creditRefundAmount,
-			refundRatio: refundRatio,
-			originalTransactionId: originalTransaction.id,
-			organization: originalTransaction.organizationId,
-			reason: latestRefund.reason,
-		},
-	});
-
-	logger.info(
-		`Processed refund for organization ${originalTransaction.organizationId} ` +
-			`(${originalTransaction.type}): refunded $${refundAmountInDollars}` +
-			(isCreditTopup ? ` (${creditRefundAmount} credits deducted)` : ""),
-	);
 }
 
 async function handleSetupIntentSucceeded(
@@ -4596,7 +4697,7 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 		);
 		return;
 	}
-	const { organizationId } = result;
+	const { organizationId, organization } = result;
 
 	// Only money that settled through Stripe is booked here. An invoice marked
 	// paid out of band has no paid PaymentIntent; record it from the admin.
@@ -4716,6 +4817,30 @@ async function handleEnterpriseLicenseFeeInvoicePaid(
 		amount,
 		currency,
 	});
+
+	// Email our own invoice, as for top-ups; the Stripe invoice is not sent.
+	// Only the delivery that inserted the fee gets here, so it is sent once.
+	try {
+		const billingDetails = await resolveInvoiceBillingDetails(organization);
+		await generateAndEmailInvoice({
+			invoiceNumber: fee.id,
+			invoiceDate: paidAt ? new Date(paidAt * 1000) : new Date(),
+			organizationName: organization.name,
+			organizationId,
+			...billingDetails,
+			lineItems: await buildEnterpriseLicenseFeeLineItems(
+				invoice,
+				stripePayment.amountPaid,
+				description,
+			),
+			currency,
+		});
+	} catch (e) {
+		logger.error(
+			"Invoice email failed (enterprise license fee); suppressing webhook failure",
+			e as Error,
+		);
+	}
 }
 
 export async function handleInvoicePaymentSucceeded(event: {
@@ -6444,4 +6569,49 @@ export async function handleSubscriptionCreated(
 		);
 		throw error;
 	}
+}
+/**
+ * Invoice lines for the emailed enterprise fee invoice, taken from the Stripe
+ * invoice. Falls back to one line for the amount paid when the Stripe lines do
+ * not add up to it (discounts, tax, partial payment).
+ */
+async function buildEnterpriseLicenseFeeLineItems(
+	invoice: Stripe.Invoice,
+	amountPaid: number,
+	fallbackDescription: string,
+): Promise<InvoiceLineItem[]> {
+	const lines = [...(invoice.lines?.data ?? [])];
+	if (invoice.lines?.has_more && invoice.id) {
+		lines.length = 0;
+		for await (const line of getStripe().invoices.listLineItems(invoice.id, {
+			limit: 100,
+		})) {
+			lines.push(line);
+		}
+	}
+	const linesAddUp =
+		lines.length > 0 &&
+		lines.every(
+			(line) => typeof line.amount === "number" && line.amount >= 0,
+		) &&
+		lines.reduce((sum, line) => sum + line.amount, 0) === amountPaid;
+	if (linesAddUp) {
+		return lines.map((line) => ({
+			description:
+				line.description?.trim() || ENTERPRISE_LICENSE_FEE_PRODUCT_NAME,
+			amount: stripeMinorUnitsToDecimal(
+				line.amount,
+				invoice.currency,
+			).toNumber(),
+		}));
+	}
+	return [
+		{
+			description: fallbackDescription,
+			amount: stripeMinorUnitsToDecimal(
+				amountPaid,
+				invoice.currency,
+			).toNumber(),
+		},
+	];
 }
