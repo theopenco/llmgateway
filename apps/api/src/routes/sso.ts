@@ -28,7 +28,7 @@ import { createRoute } from "@/utils/create-route.js";
 import { CONSUMER_EMAIL_DOMAINS } from "@/utils/sso-domain.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { and, db, eq, isNull, shortid, tables } from "@llmgateway/db";
+import { and, db, eq, isNull, shortid, sql, tables } from "@llmgateway/db";
 import { SSO_TEAM_DEFAULT_DEVELOPER_BUDGET } from "@llmgateway/shared";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
@@ -328,6 +328,21 @@ interface ProviderRow {
 	domainVerificationToken: string | null;
 	enforced: boolean;
 	createdAt: Date;
+}
+
+/** Matches a provider row whose domain state still equals `state`. */
+function matchesDomainState(state: {
+	domain: string;
+	domainVerified: boolean;
+	pendingDomains: string | null;
+}) {
+	return and(
+		eq(tables.ssoProvider.domain, state.domain),
+		eq(tables.ssoProvider.domainVerified, state.domainVerified),
+		state.pendingDomains === null
+			? isNull(tables.ssoProvider.pendingDomains)
+			: eq(tables.ssoProvider.pendingDomains, state.pendingDomains),
+	);
 }
 
 // Never expose the token on its own; it only appears inside the TXT records
@@ -767,9 +782,18 @@ sso.openapi(updateProvider, async (c) => {
 			and(
 				eq(tables.ssoProvider.providerId, providerId),
 				eq(tables.ssoProvider.organizationId, organizationId),
+				// The plan was computed from `current`; a verification that landed
+				// in between must not be overwritten by a stale plan.
+				domainState === undefined ? undefined : matchesDomainState(current),
 			),
 		)
 		.returning(providerColumns);
+	if (!provider) {
+		throw new HTTPException(409, {
+			message:
+				"The SSO connection changed while it was being saved. Reload and try again.",
+		});
+	}
 
 	if (normalizedDomain !== undefined) {
 		await verifyProvisionedMembersOnDomains(organizationId, provider.domain);
@@ -890,26 +914,25 @@ sso.openapi(verifyDomain, async (c) => {
 		});
 	}
 
-	// Another org may have proven the same domain since this one was claimed.
-	await assertSsoDomainsUnclaimed(awaiting, organizationId);
-
 	const next = completeSsoDomainVerification(current);
-	// Guard on the state we verified so a concurrent domain edit can't slip an
-	// unproven domain in under this verification.
-	const [provider] = await db
-		.update(tables.ssoProvider)
-		.set(next)
-		.where(
-			and(
-				eq(tables.ssoProvider.id, current.id),
-				eq(tables.ssoProvider.domain, current.domain),
-				eq(tables.ssoProvider.domainVerified, current.domainVerified),
-				current.pendingDomains === null
-					? isNull(tables.ssoProvider.pendingDomains)
-					: eq(tables.ssoProvider.pendingDomains, current.pendingDomains),
-			),
-		)
-		.returning(providerColumns);
+	// Serialize verifications so two orgs proving the same domain at once can't
+	// both pass the claim check, then guard on the state we verified so a
+	// concurrent domain edit can't slip an unproven domain in.
+	const provider = await db.transaction(async (tx) => {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext('sso-domain-verification'))`,
+		);
+		// Another org may have proven the same domain since this one was claimed.
+		await assertSsoDomainsUnclaimed(awaiting, organizationId);
+		const [updated] = await tx
+			.update(tables.ssoProvider)
+			.set(next)
+			.where(
+				and(eq(tables.ssoProvider.id, current.id), matchesDomainState(current)),
+			)
+			.returning(providerColumns);
+		return updated;
+	});
 	if (!provider) {
 		throw new HTTPException(409, {
 			message:
