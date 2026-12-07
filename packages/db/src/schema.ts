@@ -2480,6 +2480,13 @@ export const providerKey = snakeCase.table(
 		// only those for its credits-mode traffic, and a dedicated credential
 		// never serves any other organization. NULL = shared fleet.
 		dedicatedOrganizationIds: text().array(),
+		// Dedicated only: when true, its organizations still fall back to the
+		// shared fleet (shared managed credentials, else the `LLM_*` env vars)
+		// for requests no dedicated credential can serve — down, capped, or a
+		// model it does not cover. Dedicated credentials are always tried first.
+		// False locks the organizations to their dedicated credentials, and any
+		// one locked dedicated credential locks the provider for them.
+		dedicatedFallback: boolean().notNull().default(false),
 		// Region a managed credential is scoped to, mirroring the
 		// `{ENV_VAR}__{REGION}` overrides. NULL means it serves every region the
 		// provider's credential covers.
@@ -3403,13 +3410,21 @@ export const ssoProvider = snakeCase.table(
 		// When true, users whose email domain matches this connection may only
 		// sign in via SSO; password/social/passkey sessions are rejected.
 		enforced: boolean().notNull().default(false),
-		// Better Auth's SSO domain-verification flag. The SAML callback only
-		// implicitly links an SSO login to an existing user (e.g. one
-		// pre-provisioned via SCIM) when the provider's domain is verified and
-		// the asserted email is on that domain; otherwise such logins fail with
-		// `account_not_linked`. We stamp it true at registration instead of
-		// running the plugin's DNS-TXT verification flow.
+		// Better Auth's SSO domain-verification flag. The plugin refuses SAML
+		// sign-in through an unverified provider, and only implicitly links an
+		// SSO login to an existing user (e.g. one pre-provisioned via SCIM) when
+		// the provider's domain is verified and the asserted email is on it. On
+		// the hosted service it is set only after DNS TXT proof of every domain
+		// in `domain` (see lib/sso-domain-verification.ts); self-hosted installs
+		// trust their org admins and set it at registration.
 		domainVerified: boolean().notNull().default(false),
+		// Domains an already-verified connection added that still await DNS
+		// proof (comma-separated). They are kept out of `domain` so they grant
+		// no trust and existing logins keep working until they are verified.
+		pendingDomains: text(),
+		// Random value the org publishes as a DNS TXT record to prove it owns
+		// the connection's domains.
+		domainVerificationToken: text(),
 	},
 	(table) => [
 		index("sso_provider_organization_id_idx").on(table.organizationId),
@@ -5211,6 +5226,7 @@ export const auditLogActions = [
 	"sso_provider.create",
 	"sso_provider.update",
 	"sso_provider.delete",
+	"sso_provider.verify_domain",
 	"sso_role_mapping.create",
 	"sso_role_mapping.delete",
 	"sso_team_mapping.create",

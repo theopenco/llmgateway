@@ -198,6 +198,12 @@ const credentialSchema = z.object({
 	 * dedicated credentials for the provider; empty means the shared fleet.
 	 */
 	dedicatedOrganizations: z.array(dedicatedOrganizationSchema),
+	/**
+	 * Dedicated only: whether its organizations fall back to the shared fleet
+	 * (shared credentials, else the env vars) when no dedicated credential can
+	 * serve a request. False locks them to their dedicated credentials.
+	 */
+	dedicatedFallback: z.boolean(),
 });
 
 /**
@@ -475,6 +481,7 @@ function toCredential(row: CredentialRow, context: CredentialContext) {
 			(id) =>
 				context.organizations.get(id) ?? { id, name: null, billingEmail: null },
 		),
+		dedicatedFallback: row.dedicatedFallback,
 	};
 }
 
@@ -2298,6 +2305,11 @@ const createCredential = createRoute({
 						/** Organizations this credential is dedicated to; empty or null = shared. */
 						dedicatedOrganizationIds: dedicatedOrganizationIdsSchema,
 						/**
+						 * Let the dedicated organizations fall back to the shared fleet
+						 * when this credential cannot serve a request. Default false.
+						 */
+						dedicatedFallback: z.boolean().optional(),
+						/**
 						 * Custom carriers only: serve the carrier with this key,
 						 * retiring its current provider key. A carrier without one
 						 * always gets the new credential linked.
@@ -2380,6 +2392,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				comment: body.comment?.trim() || null,
 				variant: body.variant ?? "default",
 				dedicatedOrganizationIds,
+				dedicatedFallback: body.dedicatedFallback ?? false,
 				selectionStrategy: body.selectionStrategy ?? "ordered",
 				region,
 				config,
@@ -2412,6 +2425,9 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		provider: created.provider,
 		variant: created.variant,
 		dedicatedOrganizationIds: created.dedicatedOrganizationIds ?? undefined,
+		dedicatedFallback: created.dedicatedOrganizationIds
+			? created.dedicatedFallback
+			: undefined,
 		region: created.region ?? undefined,
 		userId: user.id,
 	});
@@ -2453,6 +2469,11 @@ const updateCredential = createRoute({
 						skipValidation: z.boolean().optional(),
 						/** Organizations this credential is dedicated to; empty or null = shared. */
 						dedicatedOrganizationIds: dedicatedOrganizationIdsSchema,
+						/**
+						 * Let the dedicated organizations fall back to the shared fleet
+						 * when this credential cannot serve a request. Default false.
+						 */
+						dedicatedFallback: z.boolean().optional(),
 					}),
 				},
 			},
@@ -2635,6 +2656,9 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 				: existing.dedicatedOrganizationIds,
 			updates.variant ?? existing.variant,
 		);
+	}
+	if (body.dedicatedFallback !== undefined) {
+		updates.dedicatedFallback = body.dedicatedFallback;
 	}
 	if (body.selectionStrategy !== undefined) {
 		updates.selectionStrategy = body.selectionStrategy;
