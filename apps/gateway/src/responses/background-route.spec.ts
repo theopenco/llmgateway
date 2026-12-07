@@ -534,6 +534,31 @@ describe("stale background responses", () => {
 		);
 	});
 
+	it("keeps a stale response pending while its failure cannot be claimed", async () => {
+		const storage = new MemoryResponsesStorage();
+		vi.spyOn(storage, "setIfAbsent").mockRejectedValue(
+			new Error("Redis unavailable"),
+		);
+		setResponsesStorageForTesting(storage);
+		await storeResponse(
+			"resp_stale",
+			{
+				id: "resp_stale",
+				input: [],
+				output: [],
+				model: "gpt-4o",
+				status: "queued",
+				created_at: Math.floor(Date.now() / 1000) - DAY_SECONDS,
+				response: { id: "resp_stale", status: "queued", background: true },
+			},
+			"project",
+		);
+
+		const read = await call("/resp_stale");
+		expect(read.status).toBe(200);
+		expect(read.body).toMatchObject({ status: "queued", error: null });
+	});
+
 	it("reads a running response whose heartbeat stopped as failed", async () => {
 		const run = heldChatCompletion();
 		const queued = await createBackground();

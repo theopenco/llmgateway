@@ -332,7 +332,23 @@ async function backgroundStatus(
 	}
 	// Claim the failure, so the response stays failed: a run that was alive
 	// after all cannot store an outcome later, and stops at its next poll.
-	if (await storage.setIfAbsent(outcomeKey, failure, RESPONSES_TTL_SECONDS)) {
+	let claimed: boolean;
+	try {
+		claimed = await storage.setIfAbsent(
+			outcomeKey,
+			failure,
+			RESPONSES_TTL_SECONDS,
+		);
+	} catch (error) {
+		// Not a terminal failure until the claim holds; a later read retries it.
+		logger.warn("Failed to claim stale background response", {
+			responseId,
+			projectId,
+			error,
+		});
+		return { status: started ? "in_progress" : "queued", error: null };
+	}
+	if (claimed) {
 		return { status: "failed", error: BACKGROUND_FAILURE_ERRORS[failure] };
 	}
 	return await backgroundStatus(storage, record, projectId, responseId);

@@ -102,7 +102,7 @@ spec:
       enabled (they drain for up to maxSessionSeconds plus a minute), so the
       default scales with them rather than silently truncating calls.
       */}}
-      {{- $httpDrain := add (div (int (.Values.gateway.config.shutdownGracePeriodMs | default 480000)) 1000) 120 }}
+      {{- $httpDrain := add (div (int ((.Values.gateway.config | default dict).shutdownGracePeriodMs | default 480000)) 1000) 120 }}
       {{- $realtimeDrain := ternary (add (int (.Values.realtime.config.maxSessionSeconds | default 3600)) 120) 0 .Values.realtime.enabled }}
       terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default (max $httpDrain $realtimeDrain) }}
       {{- with .Values.gateway.nodeSelector }}
