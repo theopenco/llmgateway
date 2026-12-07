@@ -91,16 +91,20 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	therefore held for up to 30 days. Send `store: false` with the request to opt
 	out, or delete a stored response early with `DELETE /v1/responses/:id` (its
 	input and output items stay until they expire, since later turns of the
-	conversation reuse them). When an Enterprise organization's
-	[zero-data-retention policy](/features/compliance) is active, the gateway
-	rejects Responses API requests unless `store: false` is set, does not retain
-	compaction state, bypasses the gateway response cache, strips provider
-	prompt-cache markers, and prevents payload retention or project response
-	caching from being enabled until ZDR is disabled. ZDR cannot be enabled until
-	both settings are off. These configuration prerequisites apply to
-	organization-wide ZDR. A key-level ZDR policy instead forces metadata-only
-	logging and disables caching only for requests through that key, without
-	changing other keys or organization settings.
+	conversation reuse them). Background responses (`background: true`) are always
+	stored, so they require `store` to be true and cannot be streamed: the request
+	returns a `queued` response to poll with `GET /v1/responses/:id`, and `POST
+	/v1/responses/:id/cancel` stops one that is still queued or in progress. When
+	an Enterprise organization's [zero-data-retention
+	policy](/features/compliance) is active, the gateway rejects Responses API
+	requests unless `store: false` is set, does not retain compaction state,
+	bypasses the gateway response cache, strips provider prompt-cache markers, and
+	prevents payload retention or project response caching from being enabled
+	until ZDR is disabled. ZDR cannot be enabled until both settings are off.
+	These configuration prerequisites apply to organization-wide ZDR. A key-level
+	ZDR policy instead forces metadata-only logging and disables caching only for
+	requests through that key, without changing other keys or organization
+	settings.
 </Callout>
 
 <Callout type="info">

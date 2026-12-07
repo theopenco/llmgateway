@@ -125,7 +125,13 @@ export interface ResponsesApiResponse {
 	object: "response";
 	created_at: number;
 	completed_at: number | null;
-	status: "completed" | "incomplete" | "failed" | "in_progress";
+	status:
+		| "completed"
+		| "incomplete"
+		| "failed"
+		| "in_progress"
+		| "queued"
+		| "cancelled";
 	incomplete_details: { reason: string } | null;
 	model: string;
 	previous_response_id: string | null;

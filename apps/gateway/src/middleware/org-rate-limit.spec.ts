@@ -223,6 +223,33 @@ describe("orgRateLimitMiddleware", () => {
 		expect(next).toHaveBeenCalledOnce();
 	});
 
+	it("takes a concurrency slot, but no RPM, for a detached internal forward", async () => {
+		vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+		const c = makeContext(
+			"/v1/chat/completions",
+			internalApiOriginHeaders("responses", { detached: true }),
+		);
+		const next = vi.fn(async () => undefined) as unknown as Next;
+
+		await orgRateLimitMiddleware(c, next);
+
+		expect(lib.checkOrgRateLimit).not.toHaveBeenCalled();
+		expect(lib.acquireOrgInflightSlot).toHaveBeenCalledOnce();
+		expect(next).toHaveBeenCalledOnce();
+	});
+
+	it("ignores a detached marker without the internal token", async () => {
+		vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+		const c = makeContext("/v1/chat/completions", {
+			"x-internal-detached": "true",
+		});
+		const next = vi.fn(async () => undefined) as unknown as Next;
+
+		await orgRateLimitMiddleware(c, next);
+
+		expect(lib.checkOrgRateLimit).toHaveBeenCalledOnce();
+	});
+
 	it("does not let a spoofed internal-forward header bypass the limiter", async () => {
 		vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
 		const c = makeContext("/v1/chat/completions", {

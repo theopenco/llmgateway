@@ -1,5 +1,7 @@
 import crypto from "crypto";
 
+import { getGatewayTimeoutMs } from "@/lib/timeout-config.js";
+
 import { swrWrap } from "@llmgateway/cache";
 import {
 	and,
@@ -13,7 +15,24 @@ import {
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
-import { getResponsesStorage } from "./response-storage.js";
+import {
+	getResponsesStorage,
+	type ResponsesStorage,
+} from "./response-storage.js";
+
+export type StoredResponseStatus =
+	| "completed"
+	| "incomplete"
+	| "failed"
+	// Background responses that have not finished.
+	| "queued"
+	| "in_progress"
+	| "cancelled";
+
+export interface StoredResponseError {
+	code: string;
+	message: string;
+}
 
 export interface StoredResponseData {
 	id: string;
@@ -21,7 +40,8 @@ export interface StoredResponseData {
 	output: unknown[];
 	instructions?: string;
 	model: string;
-	status: "completed" | "incomplete" | "failed";
+	status: StoredResponseStatus;
+	error?: StoredResponseError | null;
 	incomplete_details?: { reason: string } | null;
 	reasoning?: {
 		effort: string | null;
@@ -78,7 +98,8 @@ const LEGACY_FALLBACK_TTL_SECONDS = 300;
 interface StoredResponseRecord {
 	model: string;
 	instructions?: string;
-	status: "completed" | "incomplete" | "failed";
+	status: StoredResponseStatus;
+	error?: StoredResponseError | null;
 	incomplete_details?: { reason: string } | null;
 	reasoning?: {
 		effort: string | null;
@@ -115,6 +136,118 @@ function responseStorageKey(projectId: string, responseId: string): string {
 
 function toolsStorageKey(projectId: string, toolsRef: string): string {
 	return `${RESPONSES_STORAGE_KEY_PREFIX}tools:${projectId}:${toolsRef}`;
+}
+
+// A background response's record is written twice: queued, then the outcome,
+// by whichever of the run and a cancel claims `outcome` first. Progress,
+// cancellation and deletion live in these keys so no late write can overwrite
+// a cancelled or deleted record.
+type BackgroundField = "started" | "outcome" | "deleted";
+
+function backgroundStorageKey(
+	field: BackgroundField,
+	projectId: string,
+	responseId: string,
+): string {
+	return `${RESPONSES_STORAGE_KEY_PREFIX}bg:${field}:${projectId}:${responseId}`;
+}
+
+/**
+ * How long a background run may take. A foreground request cannot outlive the
+ * gateway timeout (the request ceiling behind the load balancer, which also
+ * bounds retries across providers), so a background run gets the same budget;
+ * the runner aborts and fails the response at this deadline.
+ */
+export function backgroundRunTimeoutMs(): number {
+	return getGatewayTimeoutMs();
+}
+
+// Slack for the runner's final write after its deadline. A record still
+// pending past both belongs to a run whose pod died, so it reads as failed.
+const BACKGROUND_STALE_SLACK_MS = 60_000;
+
+export const BACKGROUND_TIMEOUT_ERROR: StoredResponseError = {
+	code: "server_error",
+	message: "The background response did not finish in time.",
+};
+
+/**
+ * Claim a background response's outcome. Only the first claim wins, so a run
+ * that finishes after a cancel (or a cancel after the run finished) is a no-op.
+ */
+export async function claimBackgroundOutcome(
+	responseId: string,
+	projectId: string,
+	outcome: "cancelled" | "finished",
+): Promise<boolean> {
+	return await getResponsesStorage().setIfAbsent(
+		backgroundStorageKey("outcome", projectId, responseId),
+		outcome,
+		RESPONSES_TTL_SECONDS,
+	);
+}
+
+export async function isBackgroundCancelled(
+	responseId: string,
+	projectId: string,
+): Promise<boolean> {
+	return (
+		(await getResponsesStorage().get(
+			backgroundStorageKey("outcome", projectId, responseId),
+		)) === "cancelled"
+	);
+}
+
+export async function markBackgroundStarted(
+	responseId: string,
+	projectId: string,
+): Promise<void> {
+	await getResponsesStorage().set(
+		backgroundStorageKey("started", projectId, responseId),
+		String(Date.now()),
+		RESPONSES_TTL_SECONDS,
+	);
+}
+
+/**
+ * Re-delete a background response whose outcome was written after a DELETE
+ * that raced the run's claim.
+ */
+export async function reapplyBackgroundDeletion(
+	responseId: string,
+	projectId: string,
+): Promise<void> {
+	const storage = getResponsesStorage();
+	if (
+		await storage.get(backgroundStorageKey("deleted", projectId, responseId))
+	) {
+		await writeTombstone(responseId, projectId);
+	}
+}
+
+/** Live status of a background record that was stored as queued. */
+async function backgroundStatus(
+	storage: ResponsesStorage,
+	record: StoredResponseRecord,
+	projectId: string,
+	responseId: string,
+): Promise<{
+	status: StoredResponseStatus;
+	error: StoredResponseError | null;
+}> {
+	const [started, outcome] = await storage.getMany([
+		backgroundStorageKey("started", projectId, responseId),
+		backgroundStorageKey("outcome", projectId, responseId),
+	]);
+	if (outcome === "cancelled") {
+		return { status: "cancelled", error: null };
+	}
+	const createdAtMs = (record.created_at ?? 0) * 1000;
+	const ageMs = Date.now() - createdAtMs;
+	if (ageMs > backgroundRunTimeoutMs() + BACKGROUND_STALE_SLACK_MS) {
+		return { status: "failed", error: BACKGROUND_TIMEOUT_ERROR };
+	}
+	return { status: started ? "in_progress" : "queued", error: null };
 }
 
 function contentHash(value: string): string {
@@ -263,7 +396,7 @@ export async function storeResponse(
 	responseId: string,
 	data: StoredResponseData,
 	projectId: string,
-): Promise<void> {
+): Promise<boolean> {
 	const entriesByKey = new Map<string, string>();
 	const refsFor = (items: unknown[]) =>
 		items.map((item) => {
@@ -297,6 +430,7 @@ export async function storeResponse(
 		model: data.model,
 		instructions: data.instructions,
 		status: data.status,
+		...(data.error && { error: data.error }),
 		incomplete_details: data.incomplete_details ?? null,
 		reasoning: data.reasoning ?? null,
 		usage: data.usage,
@@ -318,8 +452,10 @@ export async function storeResponse(
 			JSON.stringify(record),
 			RESPONSES_TTL_SECONDS,
 		);
+		return true;
 	} catch (error) {
 		logger.warn("Failed to store response", { responseId, projectId, error });
+		return false;
 	}
 }
 
@@ -372,6 +508,14 @@ export async function getStoredResponse(
 					return [ref];
 				});
 
+			const { status, error } =
+				record.status === "queued" || record.status === "in_progress"
+					? await backgroundStatus(storage, record, projectId, responseId)
+					: {
+							status: record.status ?? "completed",
+							error: record.error ?? null,
+						};
+
 			const inputItemIds = resolveRefs(record.inputRefs);
 			let response = record.response;
 			if (response) {
@@ -391,7 +535,8 @@ export async function getStoredResponse(
 				),
 				instructions: record.instructions,
 				model: record.model ?? "",
-				status: record.status ?? "completed",
+				status,
+				error,
 				incomplete_details: record.incomplete_details ?? null,
 				reasoning: record.reasoning ?? null,
 				usage: record.usage,
@@ -482,14 +627,32 @@ export async function deleteStoredResponse(
 	responseId: string,
 	projectId: string,
 ): Promise<boolean> {
-	if (!(await getStoredResponse(responseId, projectId))) {
+	const stored = await getStoredResponse(responseId, projectId);
+	if (!stored) {
 		return false;
 	}
+	if (stored.status === "queued" || stored.status === "in_progress") {
+		// Stop the run (it polls for the cancel) and keep its outcome from
+		// bringing the record back.
+		await getResponsesStorage().set(
+			backgroundStorageKey("deleted", projectId, responseId),
+			"1",
+			RESPONSES_TTL_SECONDS,
+		);
+		await claimBackgroundOutcome(responseId, projectId, "cancelled");
+	}
+	await writeTombstone(responseId, projectId);
+	return true;
+}
+
+async function writeTombstone(
+	responseId: string,
+	projectId: string,
+): Promise<void> {
 	const tombstone: DeletedResponseRecord = { deleted: true };
 	await getResponsesStorage().set(
 		responseStorageKey(projectId, responseId),
 		JSON.stringify(tombstone),
 		TOMBSTONE_TTL_SECONDS,
 	);
-	return true;
 }

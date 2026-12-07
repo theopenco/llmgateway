@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { MemoryResponsesStorage } from "@/test-utils/memory-responses-storage.js";
+
 import { responses } from "./responses.js";
 import { storeResponse } from "./tools/response-state.js";
-import {
-	setResponsesStorageForTesting,
-	type ResponsesStorage,
-} from "./tools/response-storage.js";
+import { setResponsesStorageForTesting } from "./tools/response-storage.js";
 
 vi.mock("@/lib/gateway-read-access.js", () => ({
 	getAuthenticatedReadAccess: vi.fn(),
@@ -66,30 +65,6 @@ vi.mock("@llmgateway/cache", () => ({
 vi.mock("@llmgateway/logger", () => ({
 	logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() },
 }));
-
-class MemoryResponsesStorage implements ResponsesStorage {
-	public store = new Map<string, string>();
-
-	public async set(key: string, value: string): Promise<void> {
-		this.store.set(key, value);
-	}
-
-	public async setMany(
-		entries: { key: string; value: string }[],
-	): Promise<void> {
-		for (const entry of entries) {
-			this.store.set(entry.key, entry.value);
-		}
-	}
-
-	public async get(key: string): Promise<string | null> {
-		return this.store.get(key) ?? null;
-	}
-
-	public async getMany(keys: string[]): Promise<(string | null)[]> {
-		return keys.map((key) => this.store.get(key) ?? null);
-	}
-}
 
 function call(path: string, method = "GET") {
 	return responses.request(path, {

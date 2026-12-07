@@ -267,6 +267,19 @@ export function createResponseCreatedEvent(state: StreamingState): SSEEvent {
 }
 
 /**
+ * The response object a background request answers with before it runs.
+ */
+export function createQueuedResponse(
+	state: StreamingState,
+): Record<string, unknown> {
+	return {
+		...buildResponsePayload(state, { status: "in_progress" }),
+		status: "queued",
+		usage: null,
+	};
+}
+
+/**
  * Process a chat completion chunk and convert to Responses API streaming events.
  */
 export function processStreamChunk(

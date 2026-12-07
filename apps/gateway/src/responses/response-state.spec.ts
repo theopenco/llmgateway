@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+import { MemoryResponsesStorage } from "@/test-utils/memory-responses-storage.js";
+
 import {
 	deleteStoredResponse,
 	storeResponse,
@@ -10,7 +12,6 @@ import {
 import {
 	getResponsesStorage,
 	setResponsesStorageForTesting,
-	type ResponsesStorage,
 } from "./tools/response-storage.js";
 
 const dbSelectLimit = vi.fn().mockResolvedValue([]);
@@ -55,34 +56,6 @@ vi.mock("@llmgateway/logger", () => ({
 		error: vi.fn(),
 	},
 }));
-
-class MemoryResponsesStorage implements ResponsesStorage {
-	public store = new Map<string, string>();
-	public writes = 0;
-
-	public async set(key: string, value: string): Promise<void> {
-		this.writes++;
-		this.store.set(key, value);
-	}
-
-	public async setMany(
-		entries: { key: string; value: string }[],
-	): Promise<void> {
-		for (const entry of entries) {
-			this.writes++;
-			this.store.set(entry.key, entry.value);
-		}
-	}
-
-	public async get(key: string): Promise<string | null> {
-		return this.store.get(key) ?? null;
-	}
-
-	public async getMany(keys: string[]): Promise<(string | null)[]> {
-		return keys.map((key) => this.store.get(key) ?? null);
-	}
-}
-
 let memory: MemoryResponsesStorage;
 
 beforeEach(() => {

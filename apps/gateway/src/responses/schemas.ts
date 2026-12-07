@@ -473,6 +473,13 @@ export const responsesRequestSchema = z
 			.transform((val) => (val === null ? undefined : val)),
 		text: z.record(z.string(), z.any()).optional(),
 		store: z.boolean().optional(),
+		// Run the request asynchronously; the reply is a queued response to
+		// poll with GET /v1/responses/:id. Requires store.
+		background: z
+			.boolean()
+			.nullable()
+			.optional()
+			.transform((val) => (val === null ? undefined : val)),
 		// Additional output data to include. Only "reasoning.encrypted_content" has
 		// gateway-level behavior (returns encrypted reasoning payloads on reasoning
 		// output items so they can be replayed statelessly); other values are
