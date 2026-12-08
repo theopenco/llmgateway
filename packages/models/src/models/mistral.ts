@@ -55,6 +55,7 @@ export const mistralModels = [
 		description:
 			"Mistral's 124B multimodal model for text, documents, charts and images.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-04-08"),
 		providers: [
 			{
@@ -82,6 +83,7 @@ export const mistralModels = [
 		description:
 			"Mistral's 675B-parameter Mixture-of-Experts flagship from December 2025.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-02"),
 		providers: [
 			{
@@ -106,6 +108,7 @@ export const mistralModels = [
 		name: "Mistral Small 3.2",
 		description: "Lightweight 24B model for fast, efficient tasks.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-06-20"),
 		providers: [
 			{
@@ -129,6 +132,7 @@ export const mistralModels = [
 		description:
 			"Largest Ministral model optimized for edge and local deployment.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-02"),
 		providers: [
 			{
@@ -151,6 +155,7 @@ export const mistralModels = [
 		name: "Ministral 8B",
 		description: "Mid-size Ministral model for edge and local deployment.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-02"),
 		providers: [
 			{
@@ -173,6 +178,7 @@ export const mistralModels = [
 		name: "Ministral 3B",
 		description: "Smallest Ministral model for efficient edge deployment.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-02"),
 		providers: [
 			{
@@ -218,6 +224,7 @@ export const mistralModels = [
 		name: "Devstral 2",
 		description: "Frontier code agents model for software engineering tasks.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-09"),
 		providers: [
 			{
@@ -241,6 +248,7 @@ export const mistralModels = [
 		description:
 			"Compact code model for codebase exploration and multi-file editing.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-07-21"),
 		providers: [
 			{
@@ -296,6 +304,7 @@ export const mistralModels = [
 		description:
 			"Mistral's hybrid MoE small model (119B total, 6.5B active) unifying instruction, reasoning, and coding with image input.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2026-03-17"),
 		providers: [
 			{
@@ -346,6 +355,7 @@ export const mistralModels = [
 		description:
 			"Mistral's open-weight multimodal flagship: a granular Mixture-of-Experts model with 49B active and 1.05T total parameters, plus a 1.6B vision encoder.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2026-10-06"),
 		providers: [
 			{

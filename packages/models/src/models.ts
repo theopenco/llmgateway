@@ -1113,6 +1113,11 @@ export interface ModelDefinition {
 	 */
 	providers: ProviderModelMapping[];
 	/**
+	 * Whether the creator publishes the model's weights for download.
+	 * Unset means proprietary.
+	 */
+	openWeights?: boolean;
+	/**
 	 * Whether this model is free to use
 	 */
 	free?: boolean;

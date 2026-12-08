@@ -7,6 +7,7 @@ export const tencentModels = [
 		description:
 			"Tencent's 295B Mixture-of-Experts model with 21B active parameters, native 256K context support, and three reasoning modes for complex reasoning and agentic tasks.",
 		family: "tencent",
+		openWeights: true,
 		releasedAt: new Date("2026-07-06"),
 		providers: [
 			{
@@ -111,6 +112,7 @@ export const tencentModels = [
 		description:
 			"Tencent's preview release of Hy4, its next-generation Hunyuan reasoning model, with a 1M context window and preserved thinking.",
 		family: "tencent",
+		openWeights: true,
 		releasedAt: new Date("2026-08-28"),
 		providers: [
 			{
@@ -203,6 +205,7 @@ export const tencentModels = [
 		description:
 			"Tencent's Hy4 Hunyuan reasoning model, the general release of Hy4 Preview with stronger agentic and long-horizon performance, image understanding, and a 1M context window.",
 		family: "tencent",
+		openWeights: true,
 		releasedAt: new Date("2026-11-02"),
 		providers: [
 			{
@@ -280,6 +283,7 @@ export const tencentModels = [
 		description:
 			"Tencent's fast, low-cost Hy4 tier: a 224B-parameter MoE with 12B active parameters, multimodal input and a 1M context window, built for high-volume coding, agentic and everyday workloads.",
 		family: "tencent",
+		openWeights: true,
 		releasedAt: new Date("2026-11-16"),
 		providers: [
 			{
