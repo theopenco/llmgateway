@@ -144,7 +144,7 @@ export function ContactFormEnterprise() {
 	const api = useApi();
 	const posthog = usePostHog();
 	const submitContact = api.useMutation("post", "/public/contact/enterprise");
-	const [isSubmitting, setIsSubmitting] = useState(false);
+	const isSubmitting = submitContact.isPending;
 	const [isSuccess, setIsSuccess] = useState(false);
 	const [submittedEmail, setSubmittedEmail] = useState("");
 	const [formLoadTime] = useState(() => Date.now());
@@ -176,11 +176,6 @@ export function ContactFormEnterprise() {
 		needs: form.watch("needs"),
 	});
 
-	// Update timestamp when form loads
-	useEffect(() => {
-		form.setValue("timestamp", formLoadTime);
-	}, [form, formLoadTime]);
-
 	const trackStart = () => {
 		if (startedRef.current) {
 			return;
@@ -198,7 +193,6 @@ export function ContactFormEnterprise() {
 			seats: data.seats,
 			needs: data.needs,
 		});
-		setIsSubmitting(true);
 		try {
 			const result = await submitContact.mutateAsync({
 				body: { ...data, message: data.message?.trim() || undefined },
@@ -223,8 +217,6 @@ export function ContactFormEnterprise() {
 				(error as { message?: string } | undefined)?.message ??
 				"Please try again later or contact us directly.";
 			toast.error("Failed to send message", { description });
-		} finally {
-			setIsSubmitting(false);
 		}
 	};
 
