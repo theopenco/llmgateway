@@ -18,6 +18,7 @@ export const DECISION_LISTING_CHAT_FIELDS = {
 	audio: false,
 	tools: false,
 	supportedToolChoices: null,
+	requiresBase64Images: false,
 	jsonOutput: false,
 	jsonOutputSchema: false,
 	reasoning: false,
