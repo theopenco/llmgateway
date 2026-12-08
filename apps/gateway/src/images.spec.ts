@@ -891,6 +891,25 @@ describe("image generation upstream streaming", () => {
 				"Too many concurrent image generations for this organization (limit: 1)",
 			);
 		}
+		// Streamed Anthropic errors keep the retry guidance too.
+		const streamed = await app.request("/v1/messages", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer test-token",
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({
+				model: "openai/gpt-image-2",
+				max_tokens: 1024,
+				stream: true,
+				messages: [{ role: "user", content: "A blue circle" }],
+			}),
+		});
+		expect(streamed.headers.get("Retry-After")).toBe("1");
+		expect(await streamed.text()).toContain(
+			"Too many concurrent image generations",
+		);
 		expect(upstreamRequests).toHaveLength(0);
 
 		await redisClient.zrem(key, "running-elsewhere");
