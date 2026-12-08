@@ -5038,8 +5038,8 @@ export const contentFilterHourlyErrorStats = snakeCase.table(
 // per (hour, request, classifier, role, model, provider), so the hourly content
 // filter rollups never rescan `log`. The worker copies only rows logged since
 // its last pass, recopies the hour once after it settles to pick up late rows,
-// then deletes the hour. Verdict fields are the same on every retry of a
-// request; createdAt is the latest attempt on that model.
+// then deletes it a couple of hours later. Verdict fields are the same on
+// every retry of a request; createdAt is the latest attempt on that model.
 export const contentFilterVerdict = snakeCase.table(
 	"content_filter_verdict",
 	{
@@ -5053,9 +5053,6 @@ export const contentFilterVerdict = snakeCase.table(
 		usedProvider: text().notNull(),
 		apiKeyId: text().notNull(),
 		createdAt: timestamp().notNull(),
-		// One row per request, classifier and role in the hour; per-request
-		// counts read only these.
-		firstForRequest: boolean().notNull(),
 		internalScope: text().notNull(),
 		level: text().notNull(),
 		violation: boolean().notNull(),
@@ -5067,8 +5064,8 @@ export const contentFilterVerdict = snakeCase.table(
 		imageDurationMs: doublePrecision(),
 		// Set on violations only.
 		matchedCategories: jsonb().$type<string[]>(),
-		// Set on firstForRequest rows only.
 		categoryScores: jsonb().$type<Record<string, unknown>>(),
+		// Set when the verdict recorded any.
 		moderationErrors: jsonb().$type<Record<string, unknown>[]>(),
 	},
 	(table) => [

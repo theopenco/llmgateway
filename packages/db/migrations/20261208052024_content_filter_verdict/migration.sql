@@ -9,7 +9,6 @@ CREATE TABLE "content_filter_verdict" (
 	"used_provider" text NOT NULL,
 	"api_key_id" text NOT NULL,
 	"created_at" timestamp NOT NULL,
-	"first_for_request" boolean NOT NULL,
 	"internal_scope" text NOT NULL,
 	"level" text NOT NULL,
 	"violation" boolean NOT NULL,

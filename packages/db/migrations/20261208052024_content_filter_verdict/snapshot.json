@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "5b146a54-40d6-4fa7-aa22-930332923ffe",
+  "id": "50d06633-c3a1-4d15-a7c5-44a9b400084f",
   "prevIds": [
     "d248f4f7-22c6-410f-9dcc-7de099fa38a1"
   ],
@@ -214,22 +214,6 @@
         "table": "content_filter_verdict",
         "name": "created_at",
         "type": "timestamp",
-        "typeSchema": null,
-        "notNull": true,
-        "dimensions": 0,
-        "default": null,
-        "generated": null,
-        "identity": null,
-        "entityType": "columns"
-      }
-    },
-    {
-      "op": "create",
-      "row": {
-        "schema": "public",
-        "table": "content_filter_verdict",
-        "name": "first_for_request",
-        "type": "boolean",
         "typeSchema": null,
         "notNull": true,
         "dimensions": 0,
