@@ -3426,6 +3426,22 @@ describe("stats-calculator", () => {
 			).toBe(true);
 		});
 
+		it("stops recovery when another replica holds the hour", async () => {
+			await db.insert(modelHistory).values({
+				modelId: "gpt-4",
+				minuteTimestamp: new Date("2024-01-01T11:30:00Z"),
+			});
+			const guard = vi.fn(async () => false);
+			expect(await backfillHourlyHistoryIfNeeded(undefined, guard)).toBe(false);
+			expect(guard).toHaveBeenCalledTimes(1);
+			expect(
+				await db
+					.select()
+					.from(aggregationProgress)
+					.where(eq(aggregationProgress.job, "hourly-usage")),
+			).toEqual([]);
+		});
+
 		it("leaves an unsettled hour's diagnostics to the minutely pass", async () => {
 			vi.setSystemTime(new Date("2024-01-01T12:02:00Z"));
 			await db.insert(modelHistory).values({

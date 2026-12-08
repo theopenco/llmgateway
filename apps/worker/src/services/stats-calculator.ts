@@ -1916,9 +1916,20 @@ export async function calculateHourlyHistory() {
 	}
 }
 
+/** Runs one hour's rollup; resolves false when it cannot run now. */
+export type HourlyRollupGuard = (
+	work: () => Promise<unknown>,
+) => Promise<boolean>;
+
+const runNow: HourlyRollupGuard = async (work) => {
+	await work();
+	return true;
+};
+
 /** Recover individual buckets; current refreshes never serve as a watermark. */
 export async function backfillHourlyHistoryIfNeeded(
 	maxBuckets = HOURLY_BACKFILL_MAX_ITERATIONS,
+	guard: HourlyRollupGuard = runNow,
 ) {
 	const cutoff = getModelHistoryRetentionCutoff();
 	const [mapping, models, progress] = await Promise.all([
@@ -2054,12 +2065,18 @@ export async function backfillHourlyHistoryIfNeeded(
 			usageComplete = false;
 			continue;
 		}
-		await calculateHistoryForHour(new Date(ms), {
-			usage,
-			diagnostics,
-			routing,
-			contentFilter,
-		});
+		const ran = await guard(() =>
+			calculateHistoryForHour(new Date(ms), {
+				usage,
+				diagnostics,
+				routing,
+				contentFilter,
+			}),
+		);
+		if (!ran) {
+			// Another replica holds the hour; retry on the next pass.
+			return false;
+		}
 		computed++;
 	}
 	return usageComplete;
