@@ -130,6 +130,7 @@ import {
 	parseStrictPrice,
 	PRICE_UNIT_FIELDS,
 } from "./pricing-schedule";
+import { normalizeSearchText } from "./search-normalize";
 import { isVisibleMapping } from "./status-filters";
 import {
 	applyUseCaseFilter,
@@ -1700,17 +1701,10 @@ export function AllModels({
 				)
 			: baseModels;
 
-		// Fuzzy search: token-based, accent-insensitive, ignores punctuation,
-		// and keeps non-Latin letters, marks (e.g. Devanagari vowel signs) and
-		// digits searchable. Only the Latin combining accents are stripped.
+		// Fuzzy search: token-based, accent-insensitive for Latin letters, and
+		// ignores punctuation (see normalizeSearchText).
 		// The query only needs tokenizing once, not once per model.
-		const nonAlphanumeric = new RegExp("[^\\p{L}\\p{M}\\p{N}]", "gu");
-		const normalize = (str: string) =>
-			str
-				.toLowerCase()
-				.normalize("NFD")
-				.replace(/[\u0300-\u036f]/g, "") // strip accents
-				.replace(nonAlphanumeric, "");
+		const normalize = normalizeSearchText;
 		const queryTokens = deferredSearchQuery
 			.trim()
 			.toLowerCase()
