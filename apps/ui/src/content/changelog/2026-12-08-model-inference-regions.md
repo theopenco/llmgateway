@@ -46,7 +46,7 @@ Gemini models on `google-vertex` and Claude models on `vertex-anthropic` gain EU
 
 ## Pin a Region
 
-Without a pin, routing chooses among a model's providers, and providers such as AWS Bedrock and Vertex AI serve from their default `global` region. An EU deployment on those providers is used only when you ask for it. To keep a request on one deployment, put the provider and region in the model id and turn fallback off:
+Without a pin, routing chooses among a model's providers, and providers such as AWS Bedrock and Vertex AI serve from their default `global` region when the model has one. An EU deployment on those providers is used only when you ask for it. To keep a request on one deployment, put the provider and region in the model id and turn fallback off:
 
 ```bash
 curl https://api.llmgateway.io/v1/chat/completions \
@@ -59,7 +59,7 @@ curl https://api.llmgateway.io/v1/chat/completions \
   }'
 ```
 
-The response's `metadata.used_region` reports the region the gateway called.
+The response's `metadata.used_region` reports the region the gateway called. If response caching is on for the project, add `x-no-cache: true`: a cached reply is returned without calling any region.
 
 **What a pin covers:** a region pin decides where the model provider runs inference. Request handling, logging and billing still involve LLM Gateway itself, so read the [sub-processors list](https://llmgateway.io/legal/sub-processors) alongside your own obligations.
 

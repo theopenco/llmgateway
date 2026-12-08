@@ -80,7 +80,7 @@ curl -s https://api.llmgateway.io/v1/models \
 
 ## Pin a request to an EU region
 
-Finding an EU deployment is half of it. By default, LLM Gateway routes each request to the best provider by uptime, throughput, latency and price, and providers such as AWS Bedrock and Vertex AI serve from their default global region unless you ask for another one. A model with an EU deployment is therefore usually served from somewhere else. To keep a request on one deployment, pin the provider and the region in the model ID and turn fallback off:
+Finding an EU deployment is half of it. By default, LLM Gateway routes each request to the best provider by uptime, throughput, latency and price, and providers such as AWS Bedrock and Vertex AI serve from their default global region, when the model has one, unless you ask for another. A model with an EU deployment is therefore usually served from somewhere else. To keep a request on one deployment, pin the provider and the region in the model ID and turn fallback off:
 
 ```bash
 curl https://api.llmgateway.io/v1/chat/completions \
@@ -107,6 +107,8 @@ The response reports the region the gateway called:
 
 `X-No-Fallback: true` matters. Without it, a failed request can be retried on another provider or region. With it, the request fails instead, which is what a residency rule needs.
 
+If response caching is enabled for your project, also send `x-no-cache: true`. A cached reply is returned without calling any region, and the cache does not tell regions of the same provider apart.
+
 Regional deployments often cost more than global ones. `GET /v1/models` lists prices per region, so compare before you move a workload. Gemini and Claude models on Vertex AI now have EU regions in the catalogue, next to the EU regions on AWS Bedrock and other providers. Each model page lists which regions it has.
 
 ## What a region pin does not cover
@@ -123,7 +125,7 @@ A region pin decides where the model provider runs inference. It is not a full d
 2. Look up the inference location of each deployment on the model page or in `/v1/models`.
 3. Pin `provider/model:region` with `X-No-Fallback: true` for workloads that must stay in a region.
 4. Check each provider's retention and training policy, not only its location.
-5. Log `metadata.used_region` from responses as a record of the region the gateway called, and keep the provider account's region settings with it when you use your own keys.
+5. Log `metadata.used_region` from chat completions responses as a record of the region the gateway called, and keep the provider account's region settings with it when you use your own keys. A background response read back with `GET /v1/responses/{id}` does not carry that field, so use your request logs for those.
 
 ## Check where your models run
 

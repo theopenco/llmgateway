@@ -29,7 +29,7 @@ curl https://api.llmgateway.io/v1/responses \
   }'
 ```
 
-Poll `GET /v1/responses/{id}` until `status` moves from `queued` or `in_progress` to `completed`, `incomplete` or `failed`. To stop a run, call `POST /v1/responses/{id}/cancel`: the response ends as `cancelled` and the gateway tries to stop the model call. Cancelling a response that already finished returns it unchanged. If the run finishes at the same moment, the reply can still say `in_progress`, so check its `status` and read the response again.
+Poll `GET /v1/responses/{id}` until `status` moves from `queued` or `in_progress` to `completed`, `incomplete`, `failed` or `cancelled`. To stop a run, call `POST /v1/responses/{id}/cancel`: the response ends as `cancelled` and the gateway tries to stop the model call. Cancelling a response that already finished returns it unchanged. If the run finishes at the same moment, the reply can still say `in_progress`, so check its `status` and keep polling until it is final.
 
 - Background responses are always stored, so `store: false` and `stream: true` are rejected with `400`.
 - A model call that already started is still billed, as a cancelled request or in full if it finished first.
