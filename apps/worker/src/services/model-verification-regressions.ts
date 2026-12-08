@@ -47,6 +47,7 @@ const verifications = tables.providerModelVerification;
 const CHECK_FIELDS: Record<string, (keyof ProviderModelVerificationTarget)[]> =
 	{
 		tools: ["supportedToolChoices"],
+		vision: ["requiresBase64Images"],
 		reasoning: ["reasoningEfforts"],
 		reasoning_budget: ["reasoningEfforts"],
 		context_size: ["contextSize"],

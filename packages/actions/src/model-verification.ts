@@ -41,7 +41,7 @@ import {
 	encryptProviderKey,
 } from "./provider-key/crypto.js";
 import { redactToken } from "./provider-key/redact.js";
-import { RED_IMAGE_DATA_URL } from "./verification-image.js";
+import { RED_IMAGE_DATA_URL, RED_IMAGE_URL } from "./verification-image.js";
 import {
 	promptTokensShowSearchContext,
 	reportedWebSearchCount,
@@ -175,6 +175,7 @@ export function createStreamingVerificationRequest(
 
 export function createVisionVerificationRequest(
 	model: string,
+	imageUrl: string = RED_IMAGE_DATA_URL,
 ): ModelVerificationRequest {
 	return {
 		model,
@@ -185,7 +186,7 @@ export function createVisionVerificationRequest(
 					{ type: "text", text: "What color is this image?" },
 					{
 						type: "image_url",
-						image_url: { url: RED_IMAGE_DATA_URL },
+						image_url: { url: imageUrl },
 					},
 				],
 			},
@@ -1498,6 +1499,68 @@ function probeResult(
 		: { label, status: "passed" };
 }
 
+/** Probe labels of the vision check; regression history matches on them. */
+export const INLINE_IMAGE_PROBE = "image: data URL";
+export const IMAGE_URL_PROBE = "image: https URL";
+
+/**
+ * Proves vision with an inline image, then probes whether the endpoint also
+ * fetches an https image URL. A refused URL does not fail the check: the
+ * listing is marked `requiresBase64Images` and the gateway inlines images.
+ */
+async function runVisionCheck(
+	definition: ModelVerificationDefinition,
+	options: RunModelVerificationOptions,
+	context: CheckContext,
+	reportProbes: ProbeReporter,
+	onTimeout: TimeoutReporter,
+): Promise<CheckOutcome> {
+	const inline = await attemptCheck(definition, options, context, onTimeout);
+	if (options.target.requiresBase64Images) {
+		return { failure: inline };
+	}
+	const probes = [probeResult(INLINE_IMAGE_PROBE, inline)];
+	await reportProbes(probes);
+	if (inline) {
+		return { failure: inline, probes };
+	}
+	const remote = await attemptCheck(
+		{
+			...definition,
+			request: createVisionVerificationRequest(
+				options.target.modelName,
+				RED_IMAGE_URL,
+			),
+		},
+		options,
+		context,
+		onTimeout,
+	);
+	probes.push(probeResult(IMAGE_URL_PROBE, remote));
+	await reportProbes(probes);
+	return remote
+		? {
+				failure: null,
+				probes,
+				feedback:
+					"Passed with inline images only: the endpoint refused an https image URL, so the gateway sends images as data URLs.",
+			}
+		: { failure: null, probes };
+}
+
+/** A vision check that passed inline but refused an image URL. */
+export function requiresInlineImages(
+	checks: ProviderModelVerificationCheck[],
+): boolean {
+	const vision = checks.find((check) => check.id === "vision");
+	return (
+		vision?.status === "passed" &&
+		(vision.probes ?? []).some(
+			(probe) => probe.label === IMAGE_URL_PROBE && probe.status === "failed",
+		)
+	);
+}
+
 /**
  * Walk the effort ladder so a tier the deployment refuses narrows the listing's
  * declared tiers instead of disproving reasoning altogether.
@@ -1739,6 +1802,15 @@ async function runCheck(
 			options,
 			context,
 			knownUnsupportedReasoningEfforts,
+			reportProbes,
+			onTimeout,
+		);
+	}
+	if (definition.id === "vision") {
+		return await runVisionCheck(
+			definition,
+			options,
+			context,
 			reportProbes,
 			onTimeout,
 		);
@@ -2443,6 +2515,8 @@ export async function prepareProviderModelVerificationRequest(
 		supportedToolChoices:
 			options.target.supportedToolChoices ??
 			catalogueMapping?.supportedToolChoices,
+		// The image URL probe must reach the endpoint as a URL.
+		requiresBase64Images: options.target.requiresBase64Images ?? false,
 		webSearch: options.target.webSearch,
 		webSearchFormat:
 			options.target.webSearchFormat ?? catalogueMapping?.webSearchFormat,

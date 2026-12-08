@@ -5,6 +5,7 @@ import {
 	managedCredentialOptions,
 	readProviderKey,
 	redactToken,
+	requiresInlineImages,
 	runProviderModelVerification,
 	modelVerificationEnvironmentToken,
 	createAirsideGatewayFetch,
@@ -363,6 +364,51 @@ async function narrowToolChoiceSupport(
 }
 
 /**
+ * The vision check proved inline images but the endpoint refused an https
+ * image URL, so the gateway must inline images for this listing. Only ever
+ * turned on: it costs a fetch, never a capability, and daily runs apply it too.
+ */
+async function requireInlineImages(
+	job: VerificationRow,
+	checks: ProviderModelVerificationCheck[],
+): Promise<void> {
+	if (!job.draftModelId || !requiresInlineImages(checks)) {
+		return;
+	}
+	const model = await db.query.providerDraftModel.findFirst({
+		where: { id: { eq: job.draftModelId } },
+	});
+	if (!model || model.status === "delisted" || model.requiresBase64Images) {
+		return;
+	}
+	// cdb: the gateway caches listing resolution off both tables.
+	await cdb.transaction(async (tx) => {
+		await tx
+			.update(tables.providerDraftModel)
+			.set({ requiresBase64Images: true })
+			.where(eq(tables.providerDraftModel.id, model.id));
+		if (model.status !== "active") {
+			return;
+		}
+		await tx
+			.update(tables.modelProviderMapping)
+			.set({ requiresBase64Images: true })
+			.where(
+				and(
+					eq(tables.modelProviderMapping.modelId, model.modelName),
+					eq(tables.modelProviderMapping.providerId, model.providerId),
+					eq(tables.modelProviderMapping.source, "airside"),
+				),
+			);
+	});
+	logger.info("Airside listing now inlines images", {
+		verificationId: job.id,
+		draftModelId: model.id,
+		providerId: model.providerId,
+	});
+}
+
+/**
  * An effort tier the reasoning check probed and the upstream refused, where
  * another tier then worked. Reasoning itself is proven, so the listing keeps it
  * and drops only the refused tiers. The gateway forwards an effort as-is, so
@@ -609,6 +655,7 @@ export async function processNextModelVerification(
 				capabilities: disprovedCapabilities(result.checks),
 			});
 		}
+		await requireInlineImages(job, result.checks);
 		if (!isDailyModelVerification(job)) {
 			await narrowToolChoiceSupport(job, result.unsupportedToolChoices);
 			await narrowReasoningEfforts(job, result.unsupportedReasoningEfforts);
