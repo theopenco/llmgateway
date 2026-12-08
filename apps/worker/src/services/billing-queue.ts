@@ -15,8 +15,16 @@ export const LOG_SETTLEMENT_RETENTION_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const LOG_SETTLEMENT_RETENTION_MS =
 	LOG_SETTLEMENT_RETENTION_DAYS * DAY_MS;
-// A day of margin, so no requeued row's settlement can have been pruned.
-const REQUEUE_MAX_AGE_MS = LOG_SETTLEMENT_RETENTION_MS - DAY_MS;
+// A day of margin, so no queued row's settlement can have been pruned.
+const QUEUED_LOG_MAX_AGE_MS = LOG_SETTLEMENT_RETENTION_MS - DAY_MS;
+
+/**
+ * Queued rows created before this are never settled from the queue: their
+ * settlement row may be pruned, so a long-stuck redelivery could bill twice.
+ */
+export function oldestSettleableQueuedLog(now = new Date()): Date {
+	return new Date(now.getTime() - QUEUED_LOG_MAX_AGE_MS);
+}
 
 /**
  * Whether the log queue consumer hands billable rows to the Redis billing
@@ -43,10 +51,18 @@ export async function enqueueForBilling(ids: string[]): Promise<void> {
 			"Failed to enqueue logs for billing; settling them from the log table",
 			error instanceof Error ? error : new Error(String(error)),
 		);
+		// Only rows still waiting on the queue: a real timestamp or a
+		// settlement row means the log was already billed.
 		await db
 			.update(log)
 			.set({ processedAt: null })
-			.where(sql`${log.id} = ANY(${sql.param(ids)}::text[])`);
+			.where(
+				and(
+					sql`${log.id} = ANY(${sql.param(ids)}::text[])`,
+					eq(log.processedAt, BILLING_QUEUED_AT),
+					sql`NOT EXISTS (SELECT 1 FROM ${tables.logSettlement} WHERE ${tables.logSettlement.logId} = ${log.id})`,
+				),
+			);
 	}
 }
 
@@ -95,24 +111,26 @@ export async function requeueUnsettledLogs({
 	apply,
 	now = new Date(),
 }: RequeueUnsettledLogsOptions): Promise<{ found: number; requeued: number }> {
-	const earliest = new Date(now.getTime() - REQUEUE_MAX_AGE_MS);
+	const earliest = oldestSettleableQueuedLog(now);
 	if (from < earliest) {
 		throw new Error(
 			`from must be after ${earliest.toISOString()}: settlement rows older than ${LOG_SETTLEMENT_RETENTION_DAYS} days are pruned`,
 		);
 	}
-	if (to <= from) {
-		throw new Error("to must be after from");
+	// Future windows hold no rows; don't scan them.
+	const until = to > now ? now : to;
+	if (until <= from) {
+		throw new Error("to must be after from, and from must be in the past");
 	}
 
 	let found = 0;
 	let requeued = 0;
 	for (
 		let start = from.getTime();
-		start < to.getTime();
+		start < until.getTime();
 		start += REQUEUE_WINDOW_MS
 	) {
-		const end = new Date(Math.min(start + REQUEUE_WINDOW_MS, to.getTime()));
+		const end = new Date(Math.min(start + REQUEUE_WINDOW_MS, until.getTime()));
 		const rows = await db
 			.select({ id: log.id })
 			.from(log)

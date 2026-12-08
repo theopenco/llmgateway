@@ -41,6 +41,7 @@ import type { LogInsertData } from "@llmgateway/db";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PAST_RETENTION_MS = LOG_SETTLEMENT_RETENTION_MS + DAY_MS;
+const YEAR_MS = 365 * DAY_MS;
 
 describe("billing queue", () => {
 	const suffix = randomUUID();
@@ -287,6 +288,72 @@ describe("billing queue", () => {
 				apply: false,
 			}),
 		).rejects.toThrow(/settlement rows older/);
+	});
+
+	it("does not bill a queued id the scan already billed", async () => {
+		const id = randomUUID();
+		logIds.push(id);
+		await db
+			.insert(log)
+			.values({ ...baseLog(), id, cost: 0.01, processedAt: new Date() });
+		const before = await credits();
+		await storageRedisClient.rpush(BILLING_QUEUE, id);
+
+		expect(await processBillingQueue(0)).toBe(1);
+
+		expect((await credits()).toNumber()).toBe(before.toNumber());
+		expect(await storageRedisClient.llen(BILLING_QUEUE)).toBe(0);
+	});
+
+	it("does not settle queued rows older than settlement retention", async () => {
+		const id = randomUUID();
+		logIds.push(id);
+		await db.insert(log).values({
+			...baseLog(),
+			id,
+			cost: 0.01,
+			processedAt: BILLING_QUEUED_AT,
+			createdAt: new Date(Date.now() - PAST_RETENTION_MS),
+		});
+		const before = await credits();
+		await storageRedisClient.rpush(BILLING_QUEUE, id);
+
+		expect(await processBillingQueue(0)).toBe(1);
+
+		expect((await credits()).toNumber()).toBe(before.toNumber());
+	});
+
+	it("keeps a billed row's processed_at when a redelivery cannot be queued", async () => {
+		const id = randomUUID();
+		logIds.push(id);
+		const processedAt = new Date();
+		await db.insert(log).values({ ...baseLog(), id, cost: 0.01, processedAt });
+		await publishToQueue(LOG_QUEUE, { ...baseLog(), id, cost: 0.01 });
+		const rpush = vi
+			.spyOn(storageRedisClient, "rpush")
+			.mockRejectedValueOnce(new Error("OOM"));
+		try {
+			expect(await processLogQueue()).toBe(1);
+		} finally {
+			rpush.mockRestore();
+		}
+
+		const row = await db.query.log.findFirst({ where: { id } });
+		expect(row?.processedAt?.getTime()).toBe(processedAt.getTime());
+	});
+
+	it("does not scan future windows when re-enqueueing", async () => {
+		await queuedLog({ cost: 0.01 });
+		await processLogQueue();
+		await clearQueues();
+
+		expect(
+			await requeueUnsettledLogs({
+				from: new Date(Date.now() - 60_000),
+				to: new Date(Date.now() + YEAR_MS),
+				apply: false,
+			}),
+		).toEqual({ found: 1, requeued: 0 });
 	});
 
 	it("prunes settlement rows past retention", async () => {

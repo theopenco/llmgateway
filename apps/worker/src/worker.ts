@@ -36,6 +36,7 @@ import {
 	db,
 	enqueueWebhookDeliveries,
 	eq,
+	gte,
 	inArray,
 	invalidateOrganizationsCache,
 	isNotNull,
@@ -90,6 +91,7 @@ import {
 	BILLING_QUEUED_AT,
 	enqueueForBilling,
 	isBillingQueueEnabled,
+	oldestSettleableQueuedLog,
 	pruneLogSettlements,
 } from "./services/billing-queue.js";
 import {
@@ -2822,10 +2824,19 @@ export async function processBillingQueue(now = Date.now()): Promise<number> {
 
 	const uniqueIds = [...new Set(ids)];
 	const settled = await settleLogs({
+		// Only rows still marked as queued: a real `processed_at` means the scan
+		// billed the row. Oldest first, since API key period usage replays
+		// events in order.
 		load: async (tx) =>
-			await selectSettlementRows(tx).where(
-				sql`${log.id} = ANY(${sql.param(uniqueIds)}::text[])`,
-			),
+			await selectSettlementRows(tx)
+				.where(
+					and(
+						sql`${log.id} = ANY(${sql.param(uniqueIds)}::text[])`,
+						eq(log.processedAt, BILLING_QUEUED_AT),
+						gte(log.createdAt, oldestSettleableQueuedLog()),
+					),
+				)
+				.orderBy(sql`${log.createdAt} ASC`),
 	});
 	if (settled === null) {
 		return 0;
