@@ -1348,7 +1348,14 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 			// Rows we could not even read. They are stamped processed instead of
 			// throwing, because a single unreadable row would otherwise roll back
 			// every batch it lands in — forever. The reason goes to the infra logs
-			// only, never to a column on this table.
+			// only, never to a column on this table. Budget slots are claimed
+			// only after the rest of the batch succeeded, so a rolled-back batch
+			// that narrowing retries does not spend the window on one row.
+			const unreadableLogs: Array<{
+				id: string;
+				organizationId: string;
+				error: z.ZodError;
+			}> = [];
 			const unreadableLogIds: string[] = [];
 
 			// Accepts both the current and the pre-move Lounge host: logs written
@@ -1376,29 +1383,11 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 			for (const raw of unprocessedLogs.rows) {
 				const parsed = schema.safeParse(raw);
 				if (!parsed.success) {
-					if (!(await claimQuarantineBudget())) {
-						logger.error(
-							"Credit quarantine budget unavailable; leaving unreadable log queued",
-							{
-								kind: "log-quarantine-budget-spent",
-								logId: raw.id,
-								organizationId: raw.organization_id,
-							},
-						);
-						continue;
-					}
-					unreadableLogIds.push(raw.id);
-					logger.error(
-						`Quarantining unreadable log ${raw.id}: its cost will not be billed`,
-						parsed.error,
-						{
-							kind: "log-quarantine",
-							logId: raw.id,
-							organizationId: raw.organization_id,
-							cause: "unparseable",
-							reason: parsed.error.message,
-						},
-					);
+					unreadableLogs.push({
+						id: raw.id,
+						organizationId: raw.organization_id,
+						error: parsed.error,
+					});
 					continue;
 				}
 				const row = parsed.data;
@@ -2194,6 +2183,31 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 			// on `kind: "log-quarantine"`: more than the occasional row means this
 			// schema has drifted from what the gateway writes, and the ids in
 			// those log lines are what a re-queue would run against.
+			for (const unreadable of unreadableLogs) {
+				if (!(await claimQuarantineBudget())) {
+					logger.error(
+						"Credit quarantine budget unavailable; leaving unreadable log queued",
+						{
+							kind: "log-quarantine-budget-spent",
+							logId: unreadable.id,
+							organizationId: unreadable.organizationId,
+						},
+					);
+					continue;
+				}
+				unreadableLogIds.push(unreadable.id);
+				logger.error(
+					`Quarantining unreadable log ${unreadable.id}: its cost will not be billed`,
+					unreadable.error,
+					{
+						kind: "log-quarantine",
+						logId: unreadable.id,
+						organizationId: unreadable.organizationId,
+						cause: "unparseable",
+						reason: unreadable.error.message,
+					},
+				);
+			}
 			if (unreadableLogIds.length > 0) {
 				logger.error(
 					`Quarantined ${unreadableLogIds.length} of ${unprocessedLogs.rows.length} logs in this batch`,

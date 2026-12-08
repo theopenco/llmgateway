@@ -2236,5 +2236,62 @@ describe("Log Processing", () => {
 			});
 			expect(Number(org!.credits)).toBeCloseTo(99.97, 8);
 		});
+
+		test("does not spend the quarantine budget on rolled-back batches", async () => {
+			const previous = process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW;
+			process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW = "1";
+			const faultOrgId = "budget-fault-org";
+			await db.delete(organization).where(eq(organization.id, faultOrgId));
+			await db.insert(organization).values({
+				id: faultOrgId,
+				name: "Budget Fault Org",
+				billingEmail: "budget-fault@example.com",
+				credits: "50.00",
+			});
+			const bad = await insertLog({
+				createdAt: new Date(Date.now() - 2000),
+			});
+			await db.execute(
+				sql`update "log" set used_mode = 'bogus' where id = ${bad.id}`,
+			);
+			const faulty = await insertLog({
+				organizationId: faultOrgId,
+				createdAt: new Date(Date.now() - 1000),
+			});
+			try {
+				await db.execute(
+					sql`drop trigger if exists budget_fault_guard on "organization"`,
+				);
+				await db.execute(
+					sql`create or replace function budget_fault_guard() returns trigger as $$ begin if new.id = 'budget-fault-org' then raise exception 'update fault'; end if; return new; end; $$ language plpgsql`,
+				);
+				await db.execute(
+					sql`create trigger budget_fault_guard before update on "organization" for each row execute function budget_fault_guard()`,
+				);
+				// The two-row batch rolls back; the narrowed batch holds only the
+				// unreadable row and must still find the single slot unspent.
+				expect(await batchProcessLogs()).toBe(1);
+				expect(
+					(await db.query.log.findFirst({ where: { id: { eq: bad.id } } }))!
+						.processedAt,
+				).toBeTruthy();
+				expect(
+					(await db.query.log.findFirst({ where: { id: { eq: faulty.id } } }))!
+						.processedAt,
+				).toBeNull();
+			} finally {
+				await db.execute(
+					sql`drop trigger if exists budget_fault_guard on "organization"`,
+				);
+				await db.execute(sql`drop function if exists budget_fault_guard()`);
+				await db.delete(log).where(eq(log.organizationId, faultOrgId));
+				await db.delete(organization).where(eq(organization.id, faultOrgId));
+				if (previous === undefined) {
+					delete process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW;
+				} else {
+					process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW = previous;
+				}
+			}
+		});
 	});
 });
