@@ -5,6 +5,7 @@ import {
 	buildComment,
 	existingKey,
 	openHighFindings,
+	postReview,
 	selectNew,
 } from "./security-review-comment.mjs";
 
@@ -126,5 +127,66 @@ const alt = buildComment(
 assert.equal(alt.path, "d.ts");
 assert.equal(alt.line, 7);
 assert.ok(alt.body.includes("Security Issue: m**"));
+
+// postReview: a 422 falls back to line, then file-level comments; any other
+// error propagates so the step fails instead of passing without a thread.
+const apiError = (status) =>
+	Object.assign(new Error(`HTTP ${status}`), { status });
+const fakeGithub = ({ review, line, file }) => {
+	const calls = [];
+	return {
+		calls,
+		rest: {
+			pulls: {
+				createReview: async () => {
+					calls.push("review");
+					if (review) {
+						throw review;
+					}
+				},
+				createReviewComment: async (args) => {
+					const kind = args.subject_type === "file" ? "file" : "line";
+					calls.push(kind);
+					const err = kind === "file" ? file : line;
+					if (err) {
+						throw err;
+					}
+				},
+			},
+		},
+	};
+};
+const quietCore = { warning: () => {} };
+const post = (github) =>
+	postReview(github, "o", "r", 1, "sha", [built], quietCore);
+
+const ok = fakeGithub({});
+await post(ok);
+assert.deepEqual(ok.calls, ["review"]);
+
+const outsideDiff = fakeGithub({ review: apiError(422), line: apiError(422) });
+await post(outsideDiff);
+assert.deepEqual(outsideDiff.calls, ["review", "line", "file"]);
+
+const fileRejected = fakeGithub({
+	review: apiError(422),
+	line: apiError(422),
+	file: apiError(422),
+});
+await post(fileRejected);
+assert.deepEqual(fileRejected.calls, ["review", "line", "file"]);
+
+for (const github of [
+	fakeGithub({ review: apiError(502) }),
+	fakeGithub({ review: apiError(422), line: apiError(403) }),
+	fakeGithub({
+		review: apiError(422),
+		line: apiError(422),
+		file: apiError(500),
+	}),
+	fakeGithub({ review: new Error("network") }),
+]) {
+	await assert.rejects(post(github));
+}
 
 console.log("security-review-comment: all assertions passed");

@@ -204,7 +204,22 @@ export async function postFindings({ github, context, core }) {
 	}
 }
 
-async function postReview(github, owner, repo, number, head, comments, core) {
+// Only a 422 means GitHub rejected the anchor (line or file outside the diff).
+// Anything else (5xx, rate limit, network) is rethrown so the step fails
+// instead of letting a high-severity finding pass without a thread.
+function isRejectedAnchor(error) {
+	return error?.status === 422;
+}
+
+export async function postReview(
+	github,
+	owner,
+	repo,
+	number,
+	head,
+	comments,
+	core,
+) {
 	try {
 		await github.rest.pulls.createReview({
 			owner,
@@ -220,6 +235,9 @@ async function postReview(github, owner, repo, number, head, comments, core) {
 			})),
 		});
 	} catch (error) {
+		if (!isRejectedAnchor(error)) {
+			throw error;
+		}
 		// A line outside the diff fails the whole review; post one by one and
 		// keep the rest. A line GitHub still rejects gets a file-level comment
 		// so the finding has a thread the author can resolve.
@@ -239,6 +257,9 @@ async function postReview(github, owner, repo, number, head, comments, core) {
 					body,
 				});
 			} catch (lineError) {
+				if (!isRejectedAnchor(lineError)) {
+					throw lineError;
+				}
 				core.warning(
 					`could not comment on ${path}:${line} (${lineError.message}); posting a file-level comment`,
 				);
@@ -253,9 +274,10 @@ async function postReview(github, owner, repo, number, head, comments, core) {
 						body: `${body}\n_Reported at line ${line}, outside this PR's diff._\n`,
 					});
 				} catch (fileError) {
-					core.warning(
-						`could not comment on ${path}: ${fileError.message}`,
-					);
+					if (!isRejectedAnchor(fileError)) {
+						throw fileError;
+					}
+					core.warning(`could not comment on ${path}: ${fileError.message}`);
 				}
 			}
 		}

@@ -7,6 +7,10 @@ name: security-review
 #
 # The reviewer is not hardened against prompt injection, so it runs only for
 # branches in this repository, never for forks.
+#
+# Never make this job a required check: it is path-filtered, skipped for forks
+# and Dependabot, and has no merge_group trigger, so a required check would
+# wait forever on those PRs and in the merge queue. The threads gate merges.
 
 on:
   pull_request:
@@ -50,7 +54,7 @@ jobs:
       CLAUDE_CODE_SUBAGENT_MODEL: smart
     steps:
       # An LLM Gateway API key. Until the secret is set the job warns and
-      # passes, so it can be made a required check without blocking PRs.
+      # passes.
       - name: Check for the reviewer key
         id: key
         env:
@@ -153,7 +157,7 @@ jobs:
       # posted. This one deduplicates per finding instead.
       - name: Comment findings
         if: steps.key.outputs.present == 'true'
-        uses: actions/github-script@d746ffe35508b1917358783b479e04febd2b8f71 # v9.0.0
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const { postFindings } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/security-review-comment.mjs`);
