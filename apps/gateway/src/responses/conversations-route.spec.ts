@@ -897,3 +897,44 @@ describe("POST /v1/responses with conversation", () => {
 		expect(state.forward).not.toHaveBeenCalled();
 	});
 });
+
+describe("deeply nested bodies", () => {
+	// Parses fine, but JSON.stringify overflows the stack on it.
+	const DEPTH = 20_000;
+	const deepItem = `{"type":"web_search_call","action":${"[".repeat(DEPTH)}${"]".repeat(DEPTH)}}`;
+
+	async function postRaw(
+		router: typeof conversations,
+		path: string,
+		body: string,
+	) {
+		const response = await router.request(path, {
+			method: "POST",
+			headers: {
+				Authorization: "Bearer test-token",
+				"Content-Type": "application/json",
+			},
+			body,
+		});
+		return {
+			status: response.status,
+			body: (await response.json()) as Body,
+		};
+	}
+
+	it("rejects them on create, add items and responses with a 400", async () => {
+		const id = await createConversation();
+		for (const [router, path, body] of [
+			[conversations, "/", `{"items":[${deepItem}]}`],
+			[conversations, `/${id}/items`, `{"items":[${deepItem}]}`],
+			[responses, "/", `{"model":"gpt-4o","input":[${deepItem}]}`],
+			[responses, "/compact", `{"model":"gpt-4o","input":[${deepItem}]}`],
+		] as const) {
+			const response = await postRaw(router, path, body);
+			expect(response.status).toBe(400);
+			expect(response.body.error?.code).toBe("invalid_request");
+		}
+		expect((await listItems(id)).data).toEqual([]);
+		expect(state.forward).not.toHaveBeenCalled();
+	});
+});
