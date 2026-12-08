@@ -102,9 +102,10 @@ export function refundCommentsRequired(reason: RefundReason): boolean {
  * Partial refunds carry the returned fraction; full refunds omit it. Used both
  * when the charge.refunded webhook stores the row and by the display endpoints
  * to rebuild the text for rows stored before this wording existed.
+ * The partial percentage rounds down, so it never reads 100.0%.
  */
 export function buildRefundDescription(
-	refundAmountDollars: number,
+	refundAmount: string | number,
 	original:
 		{ amount: string | null; description: string | null } | null | undefined,
 	fallback?: string | null,
@@ -115,12 +116,12 @@ export function buildRefundDescription(
 	const label = original.description?.trim() || "original purchase";
 	const originalAmount = new Decimal(original.amount ?? 0);
 	const ratio = originalAmount.gt(0)
-		? new Decimal(refundAmountDollars).div(originalAmount)
+		? new Decimal(refundAmount).div(originalAmount)
 		: new Decimal(1);
 	if (ratio.gte(1)) {
 		return `Refund: ${label}`;
 	}
-	return `Partial refund (${ratio.mul(100).toFixed(1)}%): ${label}`;
+	return `Partial refund (${ratio.mul(100).toFixed(1, Decimal.ROUND_DOWN)}%): ${label}`;
 }
 
 // One rule for "is this answer usable?", shared by the dialogs (to gate the

@@ -29,15 +29,19 @@ describe("refund descriptions", () => {
 	});
 });
 describe("refund completion boundary", () => {
-	it.each([99.95, 99.96, 99.99])(
-		"keeps a %s refund partial when the displayed percentage rounds up",
-		(refund) => {
+	it.each([
+		[99.95, "99.9"],
+		[99.96, "99.9"],
+		["99.99", "99.9"],
+	])(
+		"keeps a %s refund partial and rounds its percentage down",
+		(refund, percent) => {
 			expect(
 				buildRefundDescription(refund, {
 					amount: "100.00",
 					description: "Test purchase",
 				}),
-			).toBe("Partial refund (100.0%): Test purchase");
+			).toBe(`Partial refund (${percent}%): Test purchase`);
 		},
 	);
 	it("marks only an entire purchase as fully refunded", () => {

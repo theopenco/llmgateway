@@ -213,7 +213,7 @@ export function describeTransaction(
 		return transaction.description ?? null;
 	}
 	return buildRefundDescription(
-		Number.parseFloat(transaction.amount ?? "0"),
+		transaction.amount ?? "0",
 		transaction.relatedTransactionId
 			? refundOriginals.get(transaction.relatedTransactionId)
 			: null,
