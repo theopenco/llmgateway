@@ -146,6 +146,38 @@ describe("api", () => {
 		expect(JSON.stringify(json)).toContain("/v1/audio/speech");
 	});
 
+	test.each([
+		["openai/gpt-4o-transcribe", "/v1/realtime"],
+		["elevenlabs/scribe-v3-live", "/v1/realtime"],
+		["xai/grok-stt-1-0", "/v1/audio/transcriptions"],
+	])(
+		"/v1/chat/completions rejects transcription model %s with a pointer to %s",
+		async (model, endpoint) => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model,
+					messages: [{ role: "user", content: "Hello there" }],
+				}),
+			});
+
+			expect(res.status).toBe(400);
+			expect(JSON.stringify(await res.json())).toContain(`${endpoint} `);
+		},
+	);
+
 	test("/v1/images/generations is blocked for dev-plan orgs", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
@@ -9170,6 +9202,155 @@ describe("api", () => {
 		expect(rejectionLog?.errorDetails?.statusCode).toBe(429);
 		expect(rejectionLog?.errorDetails?.responseText).toContain(
 			"Rate limit exceeded",
+		);
+	});
+
+	test("/v1/chat/completions pinned no-fallback provider-cap 429 carries rate-limit headers", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-id",
+			...encryptProviderKeyForStorage(
+				"studio-db-key",
+				"provider-key-id",
+				"org-id",
+			),
+			provider: "google-ai-studio",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		await db.insert(tables.rateLimit).values({
+			id: "rate-limit-studio-no-fallback",
+			organizationId: "org-id",
+			provider: "google-ai-studio",
+			model: "gemini-3.1-flash-lite",
+			maxRpm: 1,
+		});
+
+		const makeRequest = (content: string) =>
+			app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"x-no-fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "google-ai-studio/gemini-3.1-flash-lite",
+					messages: [{ role: "user", content }],
+				}),
+			});
+
+		const firstRes = await makeRequest("Provider cap slot one");
+		expect(firstRes.status).toBe(200);
+
+		const secondRes = await makeRequest("Provider cap slot two");
+		expect(secondRes.status).toBe(429);
+
+		const retryAfter = Number(secondRes.headers.get("Retry-After"));
+		expect(retryAfter).toBeGreaterThanOrEqual(1);
+		expect(retryAfter).toBeLessThanOrEqual(60);
+		// Draft RateLimit-* fields (Reset is delta-seconds) plus legacy X-
+		// variants (epoch reset), matching the org limiter's header set.
+		expect(secondRes.headers.get("RateLimit-Limit")).toBe("1");
+		expect(secondRes.headers.get("RateLimit-Remaining")).toBe("0");
+		expect(secondRes.headers.get("RateLimit-Reset")).toBe(String(retryAfter));
+		expect(secondRes.headers.get("X-RateLimit-Limit")).toBe("1");
+		expect(secondRes.headers.get("X-RateLimit-Remaining")).toBe("0");
+		expect(Number(secondRes.headers.get("X-RateLimit-Reset"))).toBeGreaterThan(
+			Math.floor(Date.now() / 1000),
+		);
+		// Provider-scoped quota headers stay hidden (see #3959).
+		for (const name of secondRes.headers.keys()) {
+			expect(name).not.toMatch(/ratelimit-.*-provider/);
+		}
+
+		const json = await secondRes.json();
+		expect(json.error.type).toBe("rate_limit_error");
+	});
+
+	// When both RPM and RPD are exhausted, the headers must describe a single
+	// window: the one with the longest wait (RPD), not RPM's limit with RPD's
+	// reset. Both sliding windows are pre-seeded to full because a live request
+	// blocked by RPM never increments RPD.
+	test("/v1/chat/completions provider-cap 429 with both windows blocked describes the slowest window", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("real-token"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-id",
+			...encryptProviderKeyForStorage(
+				"studio-db-key",
+				"provider-key-id",
+				"org-id",
+			),
+			provider: "google-ai-studio",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		await db.insert(tables.rateLimit).values({
+			id: "rate-limit-studio-both-windows",
+			organizationId: "org-id",
+			provider: "google-ai-studio",
+			model: "gemini-3.1-flash-lite",
+			maxRpm: 1,
+			maxRpd: 3,
+		});
+
+		const now = Date.now();
+		const rpmKey =
+			"rate_limit:provider_cap:rpm:org-id:google-ai-studio:gemini-3.1-flash-lite";
+		const rpdKey =
+			"rate_limit:provider_cap:rpd:org-id:google-ai-studio:gemini-3.1-flash-lite";
+		await redisClient.zadd(rpmKey, now, `${now}:rpm-1`);
+		for (let i = 0; i < 3; i++) {
+			await redisClient.zadd(rpdKey, now, `${now}:rpd-${i}`);
+		}
+
+		const res = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({
+				model: "google-ai-studio/gemini-3.1-flash-lite",
+				messages: [{ role: "user", content: "Both windows blocked" }],
+			}),
+		});
+		expect(res.status).toBe(429);
+
+		// RPD's wait (~1 day) dominates RPM's (~60s), so every header pair must
+		// come from the RPD window: limit 3, reset ~86400s.
+		const retryAfter = Number(res.headers.get("Retry-After"));
+		expect(retryAfter).toBeGreaterThan(60);
+		expect(retryAfter).toBeLessThanOrEqual(86400);
+		expect(res.headers.get("RateLimit-Limit")).toBe("3");
+		expect(res.headers.get("RateLimit-Reset")).toBe(String(retryAfter));
+		expect(res.headers.get("X-RateLimit-Limit")).toBe("3");
+		expect(Number(res.headers.get("X-RateLimit-Reset"))).toBeGreaterThan(
+			Math.floor(Date.now() / 1000) + 60,
+		);
+		expect(res.headers.get("X-RateLimit-Remaining")).toBe("0");
+
+		const json = await res.json();
+		expect(json.error.type).toBe("rate_limit_error");
+		expect(json.error.message).toContain(
+			"1 requests per minute and 3 requests per day",
 		);
 	});
 
