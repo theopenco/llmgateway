@@ -35,6 +35,7 @@ export const stepfunModels = [
 		description:
 			"StepFun's multimodal reasoning preview model with a 1M-token context window, structured output, and function calling.",
 		family: "stepfun",
+		openWeights: true,
 		releasedAt: new Date("2026-09-23"),
 		providers: [
 			{
