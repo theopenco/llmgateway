@@ -38,6 +38,7 @@ export type ModelCategoryFilter =
 	| "math"
 	| "cyber-security"
 	| "reverse-engineering"
+	| "healthcare"
 	| "long-context"
 	| "cheapest"
 	| "open-source"
@@ -54,7 +55,8 @@ export const curatedCategoryModelIds: Record<
 	| "translation"
 	| "math"
 	| "cyber-security"
-	| "reverse-engineering",
+	| "reverse-engineering"
+	| "healthcare",
 	ReadonlySet<string>
 > = {
 	roleplay: new Set([
@@ -238,6 +240,26 @@ export const curatedCategoryModelIds: Record<
 		"gpt-5.3-codex",
 		"claude-opus-4-8",
 	]),
+	// Clinical and life-science text work: frontier models for reasoning over
+	// long records and literature, small models for high-volume summarising,
+	// and open-weight models for teams that must run inference themselves.
+	healthcare: new Set([
+		"claude-opus-4-8",
+		"claude-sonnet-5-5",
+		"claude-haiku-5-5",
+		"gpt-5.5",
+		"gpt-6-sol",
+		"gpt-5.4-mini",
+		"gemini-3.1-pro-preview",
+		"gemini-3.6-flash",
+		"gemini-3.5-flash",
+		"gemma-4-31b-it",
+		"gemma-4-26b-a4b-it",
+		"gpt-oss-120b",
+		"deepseek-v4-pro",
+		"qwen3.7-max",
+		"mistral-large-2512",
+	]),
 };
 
 export const OPEN_SOURCE_FAMILIES: ReadonlySet<string> = new Set([
@@ -367,6 +389,7 @@ export function applyCategoryFilter(
 		case "math":
 		case "cyber-security":
 		case "reverse-engineering":
+		case "healthcare":
 			return curatedCategoryModelIds[categoryFilter].has(model.id);
 		case "long-context":
 			return (

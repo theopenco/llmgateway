@@ -17,6 +17,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	hasInternalClientCacheMarkers,
@@ -90,6 +91,7 @@ import {
 	getVertexAnthropicProjectId,
 	usesServiceAccountAccessToken,
 } from "@/lib/gcp-token.js";
+import { trackHopLogWrite } from "@/lib/hop-log.js";
 import {
 	evaluateProviderAccessRestriction,
 	findRequestIamRules,
@@ -526,10 +528,50 @@ import type {
 import type { OriginalRequestParams } from "./tools/resolve-provider-context.js";
 import type { ServerTypes } from "@/vars.js";
 import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
+import type { Context } from "hono";
 
 const _derivedProjectId = getVertexAnthropicProjectId();
 if (_derivedProjectId && !process.env.LLM_VERTEX_ANTHROPIC_PROJECT) {
 	process.env.LLM_VERTEX_ANTHROPIC_PROJECT = _derivedProjectId;
+}
+
+/**
+ * Emit the full rate-limit-exceeded header set for a provider-cap 429,
+ * matching the org limiter (middleware/org-rate-limit.ts): Retry-After plus
+ * the legacy RateLimit-* fields (Reset is delta-seconds) alongside the
+ * X- variants (epoch reset). The structured RateLimit-Policy/RateLimit fields
+ * keep describing the organization RPM quota and are left untouched.
+ */
+function setProviderRateLimitExceededHeaders(
+	c: Context<ServerTypes>,
+	result: ProviderRateLimitResult,
+): void {
+	// When several windows are blocked, describe the one with the longest wait
+	// so limit and reset headers refer to the same policy.
+	const primaryWindow = result.blockedBy.reduce(
+		(slowest, window) =>
+			(result.limits[window].retryAfter ?? 0) >
+			(result.limits[slowest].retryAfter ?? 0)
+				? window
+				: slowest,
+		result.blockedBy[0] ?? "rpm",
+	);
+	const retryAfter =
+		result.limits[primaryWindow].retryAfter ??
+		result.retryAfter ??
+		providerRateLimitWindows[primaryWindow].seconds;
+	const limit = result.limits[primaryWindow].limit;
+
+	c.header("Retry-After", String(retryAfter));
+	c.header("RateLimit-Limit", String(limit));
+	c.header("RateLimit-Remaining", "0");
+	c.header("RateLimit-Reset", String(retryAfter));
+	c.header("X-RateLimit-Limit", String(limit));
+	c.header("X-RateLimit-Remaining", "0");
+	c.header(
+		"X-RateLimit-Reset",
+		String(Math.floor(Date.now() / 1000) + retryAfter),
+	);
 }
 
 /**
@@ -2733,20 +2775,11 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	// Models whose sole output capability isn’t text or image are served by
-	// dedicated endpoints (/v1/audio/speech, /v1/videos, /v1/ocr,
-	// /v1/embeddings). validateModelCapabilities() rejects them later, but only
-	// after the dev/chat-plan restriction checks below, which would surface a
-	// misleading "not available for coding plans" error first. Reject them here
-	// with the correct endpoint pointer. Image-only models (e.g.
-	// grok-image) are intentionally allowed — they are served by the
-	// chat-completions image flow.
-	validateModelOutput(modelInfo, requestedModel, ["text", "image"]);
-
-	// Realtime models and the ASR models that transcribe their input audio
-	// declare text output but are only served over the dedicated WebSocket
-	// endpoint, so the output-based gate above doesn't catch them. Reject them
-	// here with the correct endpoint pointer.
+	// Realtime models and the ASR models that transcribe their input audio are
+	// only served over the dedicated WebSocket endpoint. Check them before the
+	// output-based gate below: transcription-only ASR models declare
+	// "transcription" output, whose dedicated endpoint is /v1/audio/transcriptions
+	// — the wrong pointer for models served over /v1/realtime.
 	if (
 		modelInfo.providers.length > 0 &&
 		modelInfo.providers.every(
@@ -2757,6 +2790,16 @@ chat.openapi(completions, async (c) => {
 			message: `Model ${requestedModel} is a realtime model and cannot be used with /v1/chat/completions. Connect to the /v1/realtime WebSocket endpoint instead.`,
 		});
 	}
+
+	// Models whose sole output capability isn't text or image are served by
+	// dedicated endpoints (/v1/audio/speech, /v1/videos, /v1/ocr,
+	// /v1/embeddings). validateModelCapabilities() rejects them later, but only
+	// after the dev/chat-plan restriction checks below, which would surface a
+	// misleading "not available for coding plans" error first. Reject them here
+	// with the correct endpoint pointer. Image-only models (e.g.
+	// grok-image) are intentionally allowed — they are served by the
+	// chat-completions image flow.
+	validateModelOutput(modelInfo, requestedModel, ["text", "image"]);
 
 	// Validate that models requiring image input have at least one image in the request
 	if (
@@ -2821,6 +2864,7 @@ chat.openapi(completions, async (c) => {
 	} else {
 		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
 		assertApiKeyWithinUsageLimits(apiKey);
+		await assertProjectWithinBudget(project, apiKey);
 	}
 
 	// End-user sessions always bill via wallet credits through llmgateway's own
@@ -3457,15 +3501,7 @@ chat.openapi(completions, async (c) => {
 	const rejectProviderRateLimit = async (
 		result: ProviderRateLimitResult,
 	): Promise<never> => {
-		if (result.retryAfter) {
-			c.header("Retry-After", result.retryAfter.toString());
-			c.header("RateLimit-Reset", result.retryAfter.toString());
-			c.header(
-				"X-RateLimit-Reset",
-				(Math.floor(Date.now() / 1000) + result.retryAfter).toString(),
-			);
-		}
-		c.header("RateLimit-Remaining", "0");
+		setProviderRateLimitExceededHeaders(c, result);
 		const blockedLimits = result.blockedBy
 			.map(
 				(window) =>
@@ -7058,6 +7094,7 @@ chat.openapi(completions, async (c) => {
 			free: zeroCostRoute,
 		});
 		assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute });
+		await assertProjectWithinBudget(project, apiKey, { free: zeroCostRoute });
 	}
 
 	// Set when the mapping declares how its endpoint takes web search. Such a
@@ -7877,16 +7914,17 @@ chat.openapi(completions, async (c) => {
 		}
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
-		void trackPendingWork(
-			pendingTieredContentFilter
-				.then((tiered) => publishLog(tiered, logData, options))
-				.catch((error: unknown) => {
-					logger.error("Failed to insert log after content filter", {
-						requestId,
-						error: toError(error),
-					});
-				}),
-		);
+		const deferredWrite = pendingTieredContentFilter
+			.then((tiered) => publishLog(tiered, logData, options))
+			.catch((error: unknown) => {
+				logger.error("Failed to insert log after content filter", {
+					requestId,
+					error: toError(error),
+				});
+			});
+		// A background response waits for this row to learn what it billed.
+		trackHopLogWrite(logData.id, deferredWrite);
+		void trackPendingWork(deferredWrite);
 	};
 
 	if (contentFilterBlocked || tierContentFilterBlocked) {
@@ -15599,6 +15637,10 @@ chat.openapi(completions, async (c) => {
 					type: "upstream_error",
 					param: null,
 					code: "all_providers_failed",
+					requestedProvider,
+					usedProvider,
+					requestedModel: initialRequestedModel,
+					usedInternalModel,
 				},
 			},
 			502,

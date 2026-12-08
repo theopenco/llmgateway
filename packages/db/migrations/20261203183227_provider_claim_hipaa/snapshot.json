@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "7b133f35-7f02-4c79-a4ab-87e857352c29",
+  "prevIds": [
+    "da2155ba-5d8e-4054-9e36-e6e49f596dc8"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_claim",
+        "hipaa"
+      ],
+      "writes": [
+        "s|col|public.provider_claim.hipaa",
+        "n|col|public.provider_claim.hipaa",
+        "e|col|public.provider_claim.hipaa"
+      ],
+      "reads": [
+        "n|tbl|public.provider_claim",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_claim",
+        "name": "hipaa",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

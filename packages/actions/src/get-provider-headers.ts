@@ -155,6 +155,7 @@ export function getProviderHeaders(
 		case "canopywave":
 		case "atria":
 		case "cloudflare":
+		case "hetzner":
 		case "deepinfra":
 		case "custom":
 		default:
