@@ -1166,7 +1166,7 @@ const imageEditsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Seedream 5.5 applies it natively; `transparent` requires `png`. Gemini Nano Banana 3 applies it natively and returns a PNG. Other providers only receive it as a prompt hint.",
+				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Seedream 5.5 applies it natively; `transparent` requires `png`. Gemini Nano Banana 3 applies it natively: `transparent` returns a PNG, `auto` a PNG or JPEG. Other providers only receive it as a prompt hint.",
 			example: "transparent",
 		}),
 		input_fidelity: z.enum(["high", "low"]).optional().openapi({

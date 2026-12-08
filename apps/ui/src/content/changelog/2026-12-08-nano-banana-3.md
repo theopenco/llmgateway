@@ -14,6 +14,11 @@ image:
 
 Image models have been good at making a picture and bad at changing one: ask for a new headline and the layout shifts, ask for a cut-out and you get a white box to mask by hand. **Gemini Nano Banana 3**, released by Google today, is built for the edit. It is available now as `gemini-nano-banana-3` on every image endpoint and in the Lounge Image Studio.
 
+<video src="/changelog/nano-banana-3-demo.webm" poster="/changelog/nano-banana-3.png" controls playsinline preload="metadata" style="width: 100%; border-radius: 12px; margin: 1.5rem 0;">
+</video>
+
+Every image in the video came from `gemini-nano-banana-3` through the gateway API or the Image Studio.
+
 ## What Is New
 
 | Capability               | What you get                                                                                   |
