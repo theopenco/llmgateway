@@ -93,7 +93,7 @@ const plain = (v: unknown) => {
 	const s = v === null || v === undefined ? "" : String(v);
 	return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
-// Free-text fields (rule, reasons, tags) get a spreadsheet formula guard;
+// Free-text fields (rule, reasons, tags, stage 2) get a spreadsheet formula guard;
 // hashes and base64 stay raw, since a guard would change their value.
 const text = (v: string) => (/^[=+@\t\r-]/.test(v) ? `'${v}` : v);
 const vendorRows = checks.map((c) => {
@@ -123,10 +123,10 @@ const vendorRows = checks.map((c) => {
 		c.modelScore === null ? null : c.modelScore.toFixed(4),
 		c.minor,
 		c.english,
-		c.stage2Outcome,
+		c.stage2Outcome === null ? null : text(c.stage2Outcome),
 		c.stage2Score === null ? null : c.stage2Score.toFixed(4),
 		c.stage2Enforced,
-		c.stage2Reason,
+		c.stage2Reason === null ? null : text(c.stage2Reason),
 	]
 		.map(plain)
 		.join(",");
