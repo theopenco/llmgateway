@@ -160,6 +160,67 @@ function ReadOnlyField({ label, value }: { label: string; value: string }) {
 	);
 }
 
+interface AutoJoinDomainStatus {
+	verificationRequired: boolean;
+	recordNamePrefix: string;
+	recordValue: string;
+	verifiedConnectionDomains: string[];
+}
+
+// Mirrors the API's suffix rule: a domain verified on an SSO connection also
+// proves its subdomains.
+function isCoveredByVerifiedConnection(
+	domain: string,
+	status: AutoJoinDomainStatus,
+): boolean {
+	const target = domain.trim().toLowerCase().replace(/^@/, "");
+	return status.verifiedConnectionDomains.some(
+		(verified) => target === verified || target.endsWith(`.${verified}`),
+	);
+}
+
+// On the hosted service an auto-join domain must be proven before it can be
+// saved: a DNS TXT record with this organization's token, or the domain is
+// already verified on one of the organization's SSO connections.
+function AutoJoinDomainProof({
+	domain,
+	status,
+}: {
+	domain: string;
+	status: AutoJoinDomainStatus | undefined;
+}) {
+	if (!status?.verificationRequired) {
+		return null;
+	}
+	const target = domain.trim().toLowerCase().replace(/^@/, "");
+	const verifiedList = status.verifiedConnectionDomains.join(", ");
+	if (target && isCoveredByVerifiedConnection(target, status)) {
+		return (
+			<p className="text-sm text-muted-foreground">
+				<strong>{target}</strong> is verified on one of your SSO connections, so
+				no DNS record is needed. Auto-join stops if that connection is removed
+				or loses verification.
+			</p>
+		);
+	}
+	return (
+		<div className="space-y-2 rounded-md border border-dashed p-3">
+			<p className="text-sm text-muted-foreground">
+				Prove you own {target ? <strong>{target}</strong> : "the domain"} before
+				saving: add this DNS TXT record at your DNS provider and wait for it to
+				propagate.
+				{verifiedList &&
+					` Domains verified on your SSO connections (${verifiedList}) and their subdomains need no record.`}
+			</p>
+			<ReadOnlyField
+				label="TXT record name"
+				value={`${status.recordNamePrefix}.${target || "<your-domain>"}`}
+			/>
+			<ReadOnlyField label="TXT record value" value={status.recordValue} />
+		</div>
+	);
+}
+
 export function SsoClient() {
 	const params = useParams();
 	const organizationId = params.orgId as string;
@@ -265,6 +326,13 @@ export function SsoClient() {
 		{ enabled: !!organizationId && isEnterprise },
 	);
 
+	const autoJoinQuery = api.useQuery(
+		"get",
+		"/sso/auto-join-domain",
+		{ params: { query: { organizationId } } },
+		{ enabled: !!organizationId && isEnterprise },
+	);
+
 	const registerMutation = api.useMutation("post", "/sso/providers");
 	const deleteMutation = api.useMutation(
 		"delete",
@@ -293,6 +361,17 @@ export function SsoClient() {
 	function invalidateProviders() {
 		void queryClient.invalidateQueries({
 			queryKey: api.queryOptions("get", "/sso/providers", {
+				params: { query: { organizationId } },
+			}).queryKey,
+		});
+		invalidateAutoJoin();
+	}
+
+	// Auto-join can be proven by a verified SSO connection, so connection
+	// changes refresh it too.
+	function invalidateAutoJoin() {
+		void queryClient.invalidateQueries({
+			queryKey: api.queryOptions("get", "/sso/auto-join-domain", {
 				params: { query: { organizationId } },
 			}).queryKey,
 		});
@@ -566,6 +645,7 @@ export function SsoClient() {
 			setProviderType("");
 			setDomain("");
 			setGoogleEdit(null);
+			invalidateAutoJoin();
 		} catch (error) {
 			toast({
 				title: getApiErrorMessage(
@@ -650,6 +730,12 @@ export function SsoClient() {
 	);
 	const googleDomainBlocked =
 		!!googleDomain && enforcedSamlDomains.has(googleDomain.toLowerCase());
+	// Saved, but no longer proven (e.g. the SSO connection that proved it was
+	// removed), so the API skips auto-join for it.
+	const googleDomainInactive =
+		!!googleDomain &&
+		autoJoinQuery.data?.domain === googleDomain &&
+		!autoJoinQuery.data.trusted;
 	// Google Workspace can't SCIM-provision custom apps, and group mappings ride
 	// on SCIM-pushed groups — with a Google-only setup they are inert, so
 	// their cards render disabled with an explanation instead of dead controls.
@@ -826,7 +912,12 @@ export function SsoClient() {
 										<span className="text-sm text-muted-foreground">
 											Auto-join domain:
 										</span>
-										<Badge variant="secondary">{googleDomain}</Badge>
+										<Badge
+											variant={googleDomainInactive ? "outline" : "secondary"}
+										>
+											{googleDomain}
+											{googleDomainInactive && " (not verified)"}
+										</Badge>
 										<Button
 											variant="ghost"
 											size="icon"
@@ -861,6 +952,24 @@ export function SsoClient() {
 								notified by email. No IdP setup needed — it uses the standard
 								“Sign in with Google” button.
 							</p>
+							{googleDomainInactive && (
+								<Alert variant="destructive">
+									<AlertDescription>
+										<p>
+											Auto-join is off: this organization has not proven it owns{" "}
+											<strong>{googleDomain}</strong>. Publish the DNS TXT
+											record below (or verify the domain on an SSO connection),
+											then save the domain again with the pencil icon.
+										</p>
+									</AlertDescription>
+								</Alert>
+							)}
+							{googleDomainInactive && (
+								<AutoJoinDomainProof
+									domain={googleDomain}
+									status={autoJoinQuery.data}
+								/>
+							)}
 							{googleDomainBlocked && (
 								<Alert variant="destructive">
 									<AlertDescription>
@@ -930,6 +1039,10 @@ export function SsoClient() {
 											(gmail.com, outlook.com, …) are not allowed, and a domain
 											can only be claimed by one organization.
 										</p>
+										<AutoJoinDomainProof
+											domain={domain}
+											status={autoJoinQuery.data}
+										/>
 									</div>
 								)}
 								{isSamlType && (
@@ -1469,6 +1582,14 @@ export function SsoClient() {
 								required
 							/>
 						</div>
+						{googleEdit !== null &&
+							(googleEdit.trim().toLowerCase() !== googleDomain ||
+								googleDomainInactive) && (
+								<AutoJoinDomainProof
+									domain={googleEdit}
+									status={autoJoinQuery.data}
+								/>
+							)}
 						<DialogFooter>
 							<Button
 								type="button"

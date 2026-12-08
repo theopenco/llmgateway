@@ -355,6 +355,10 @@ export const organization = snakeCase.table(
 		// "developer". Stored lowercase, no leading "@". Unique so a domain can
 		// only be claimed by one organization.
 		ssoAutoJoinDomain: text(),
+		// The org proved control of ssoAutoJoinDomain with a DNS TXT record (or
+		// set it while SSO domain verification was not required). A domain on one
+		// of the org's verified SSO connections counts as proven without this.
+		ssoAutoJoinDomainVerified: boolean().notNull().default(false),
 		// Engine the gateway searches with for providers without native web
 		// search (GATEWAY_WEB_SEARCH_ENGINES). Null = the default engine.
 		webSearchEngine: text(),

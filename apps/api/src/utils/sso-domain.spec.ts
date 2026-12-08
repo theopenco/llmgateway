@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { db, eq, tables } from "@llmgateway/db";
 
 import {
 	CONSUMER_EMAIL_DOMAINS,
+	autoJoinByEmailDomain,
 	autoJoinSsoProviderOrganization,
 	extractEmailDomain,
 	isConfigurableDomain,
@@ -154,6 +155,116 @@ describe("autoJoinSsoProviderOrganization", () => {
 			where: { userId: { eq: USER_ID }, organizationId: { eq: ORG_ID } },
 		});
 		expect(membership).toBeUndefined();
+	});
+});
+
+describe("autoJoinByEmailDomain", () => {
+	const USER_ID = "sso-domain-join-user";
+	const ORG_ID = "sso-domain-join-org";
+	const DOMAIN = "sso-domain-join.example.com";
+	const EMAIL = `jane@${DOMAIN}`;
+	const PROVIDER_ID = "sso-domain-join-saml";
+
+	async function cleanup() {
+		const memberships = await db.query.userOrganization.findMany({
+			where: { userId: { eq: USER_ID } },
+		});
+		for (const membership of memberships) {
+			await db
+				.delete(tables.userProject)
+				.where(eq(tables.userProject.userOrganizationId, membership.id));
+		}
+		await db
+			.delete(tables.userOrganization)
+			.where(eq(tables.userOrganization.userId, USER_ID));
+		await db
+			.delete(tables.ssoProvider)
+			.where(eq(tables.ssoProvider.providerId, PROVIDER_ID));
+		await db
+			.delete(tables.auditLog)
+			.where(eq(tables.auditLog.organizationId, ORG_ID));
+		await db
+			.delete(tables.organization)
+			.where(eq(tables.organization.id, ORG_ID));
+		await db.delete(tables.user).where(eq(tables.user.id, USER_ID));
+	}
+
+	async function seed(ssoAutoJoinDomainVerified: boolean) {
+		await db.insert(tables.user).values({ id: USER_ID, email: EMAIL });
+		await db.insert(tables.organization).values({
+			id: ORG_ID,
+			name: "Domain Join Org",
+			billingEmail: `owner@${DOMAIN}`,
+			plan: "enterprise",
+			// The hosted service grants only the org's listed features.
+			enterpriseFeatures: ["sso"],
+			ssoAutoJoinDomain: DOMAIN,
+			ssoAutoJoinDomainVerified,
+		});
+	}
+
+	async function addConnection(domainVerified: boolean) {
+		await db.insert(tables.ssoProvider).values({
+			issuer: "https://idp.example.com",
+			domain: "example.com",
+			providerId: PROVIDER_ID,
+			organizationId: ORG_ID,
+			domainVerified,
+		});
+	}
+
+	const join = async () =>
+		await autoJoinByEmailDomain({ userId: USER_ID, email: EMAIL });
+
+	beforeEach(async () => {
+		vi.stubEnv("HOSTED", "true");
+		await cleanup();
+	});
+
+	afterEach(async () => {
+		vi.unstubAllEnvs();
+		await cleanup();
+	});
+
+	it("skips an unproven domain when verification is required", async () => {
+		await seed(false);
+		expect(await join()).toBeNull();
+		const membership = await db.query.userOrganization.findFirst({
+			where: { userId: { eq: USER_ID }, organizationId: { eq: ORG_ID } },
+		});
+		expect(membership).toBeUndefined();
+	});
+
+	it("skips a domain only on an unverified SSO connection", async () => {
+		await seed(false);
+		await addConnection(false);
+		expect(await join()).toBeNull();
+	});
+
+	it("joins a DNS-proven domain", async () => {
+		await seed(true);
+		expect(await join()).toBe(ORG_ID);
+	});
+
+	it("joins via a verified SSO connection and stops once it is removed", async () => {
+		await seed(false);
+		await addConnection(true);
+		expect(await join()).toBe(ORG_ID);
+
+		await db
+			.delete(tables.userOrganization)
+			.where(eq(tables.userOrganization.userId, USER_ID));
+		await db
+			.delete(tables.ssoProvider)
+			.where(eq(tables.ssoProvider.providerId, PROVIDER_ID));
+		expect(await join()).toBeNull();
+	});
+
+	it("keeps trusting admins when verification is not required", async () => {
+		vi.stubEnv("HOSTED", "false");
+		vi.stubEnv("SSO_REQUIRE_DOMAIN_VERIFICATION", "");
+		await seed(false);
+		expect(await join()).toBe(ORG_ID);
 	});
 });
 

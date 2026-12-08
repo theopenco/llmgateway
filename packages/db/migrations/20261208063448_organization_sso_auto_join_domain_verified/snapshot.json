@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "76e3908c-a5b4-4dca-8842-7a474835cf1d",
+  "prevIds": [
+    "7cf47897-3b70-4cc7-98e6-3b474908df93"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "organization",
+        "sso_auto_join_domain_verified"
+      ],
+      "writes": [
+        "s|col|public.organization.sso_auto_join_domain_verified",
+        "n|col|public.organization.sso_auto_join_domain_verified",
+        "e|col|public.organization.sso_auto_join_domain_verified"
+      ],
+      "reads": [
+        "n|tbl|public.organization",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization",
+        "name": "sso_auto_join_domain_verified",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

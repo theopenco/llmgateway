@@ -5,6 +5,11 @@ import { z } from "zod";
 
 import { apiAuth } from "@/auth/config.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import {
+	autoJoinVerificationToken,
+	isAutoJoinDomainTrusted,
+	verifiedConnectionDomains,
+} from "@/lib/sso-auto-join-domain.js";
 import { getOrgProjectsOldestFirst } from "@/lib/sso-default-projects.js";
 import {
 	completeSsoDomainVerification,
@@ -13,7 +18,9 @@ import {
 	hasVerificationRecord,
 	isSsoDomainVerificationRequired,
 	planSsoDomains,
+	SSO_VERIFICATION_RECORD_PREFIX,
 	verificationRecordName,
+	verificationRecordValue,
 	verificationRecordsFor,
 } from "@/lib/sso-domain-verification.js";
 import {
@@ -1046,6 +1053,75 @@ sso.openapi(verifyDomain, async (c) => {
 	});
 
 	return c.json({ provider: toProviderResponse(provider) });
+});
+
+const autoJoinDomainStatus = createRoute({
+	method: "get",
+	path: "/auto-join-domain",
+	request: { query: listQuerySchema },
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						domain: z.string().nullable(),
+						trusted: z.boolean().openapi({
+							description:
+								"Whether Google sign-ins on `domain` currently auto-join the organization.",
+						}),
+						verificationRequired: z.boolean(),
+						recordNamePrefix: z.string().openapi({
+							description:
+								"The TXT record is named `<recordNamePrefix>.<domain>`.",
+						}),
+						recordValue: z.string().openapi({
+							description:
+								"Value of the TXT record that proves an auto-join domain for this organization.",
+						}),
+						verifiedConnectionDomains: z.array(z.string()).openapi({
+							description:
+								"Domains proven on this organization's SSO connections; they and their subdomains need no TXT record.",
+						}),
+					}),
+				},
+			},
+			description: "Google Workspace auto-join domain and how to prove it.",
+		},
+	},
+});
+
+sso.openapi(autoJoinDomainStatus, async (c) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { organizationId } = c.req.valid("query");
+
+	await assertEnterpriseOrgAccess(user.id, organizationId);
+
+	const organization = await db.query.organization.findFirst({
+		where: { id: { eq: organizationId } },
+		columns: {
+			id: true,
+			ssoAutoJoinDomain: true,
+			ssoAutoJoinDomainVerified: true,
+		},
+	});
+	if (!organization) {
+		throw new HTTPException(404, { message: "Organization not found" });
+	}
+
+	return c.json({
+		domain: organization.ssoAutoJoinDomain,
+		trusted: await isAutoJoinDomainTrusted(organization),
+		verificationRequired: isSsoDomainVerificationRequired(),
+		recordNamePrefix: SSO_VERIFICATION_RECORD_PREFIX,
+		recordValue: verificationRecordValue(
+			autoJoinVerificationToken(organizationId),
+		),
+		verifiedConnectionDomains: await verifiedConnectionDomains(organizationId),
+	});
 });
 
 const roleMappingSchema = z.object({

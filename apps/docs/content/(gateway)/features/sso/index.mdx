@@ -75,6 +75,8 @@ Add the records at your DNS provider, wait for them to propagate (usually a few 
 - Domains you add to a verified connection stay **pending** and grant nothing until they're verified; sign-in keeps working for the domains you already verified.
 - You can remove the TXT records after verification succeeds.
 
+A [Google Workspace auto-join](/features/sso/google#prove-you-own-the-domain) domain needs the same proof: a TXT record with your organization's token, or the domain verified on one of your connections.
+
 Self-hosted installs trust their own organization admins and skip this step unless `SSO_REQUIRE_DOMAIN_VERIFICATION=true` is set.
 
 ## Provider guides
