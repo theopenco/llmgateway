@@ -42,6 +42,11 @@ export const inclusionaiModels = [
 				vision: false,
 				tools: true,
 				jsonOutput: true,
+				// DeepInfra deprecates this model on 2026-12-15 and then redirects
+				// requests to inclusionAI/Ling-3.2-flash, so stop routing to it on
+				// that date instead of serving a different model under this id.
+				deprecatedAt: new Date("2026-12-08"),
+				deactivatedAt: new Date("2026-12-15"),
 			},
 			{
 				providerId: "novita",
