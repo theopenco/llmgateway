@@ -1480,7 +1480,8 @@ export function AllModels({
 	});
 
 	// Same-page links (e.g. the Lounge plan lists on /models) change the query
-	// without remounting, so follow the URL for the Lounge plan and panel.
+	// without remounting, so follow the URL for the Lounge plan, region and
+	// panel.
 	const urlLoungePlan = showLoungePlanFilter
 		? (searchParams.get("lounge") ?? "all")
 		: "all";
@@ -1492,6 +1493,12 @@ export function AllModels({
 				: { ...prev, loungePlan: urlLoungePlan },
 		);
 	}, [urlLoungePlan]);
+	const urlRegion = parseRegionFilter(searchParams.get("region"));
+	useEffect(() => {
+		setFilters((prev) =>
+			prev.region === urlRegion ? prev : { ...prev, region: urlRegion },
+		);
+	}, [urlRegion]);
 	useEffect(() => {
 		if (urlShowFilters) {
 			setShowFilters(true);

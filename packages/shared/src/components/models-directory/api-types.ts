@@ -94,7 +94,12 @@ export interface ApiModelProviderMapping {
 	providerId: string;
 	externalId: string;
 	region?: string | null;
-	/** Where the mapping runs inference; absent on surfaces built locally. */
+	/**
+	 * Where the catalogue deployment runs inference; absent on surfaces built
+	 * locally. Not a per-request guarantee: a request on the customer's own key
+	 * can run elsewhere (e.g. an Alibaba `eu-frankfurt` key on a Global-scope
+	 * workspace).
+	 */
 	inferenceLocation?: InferenceLocation;
 	regionLabel?: string | null;
 	inputPrice: string | null;

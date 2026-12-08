@@ -53,7 +53,7 @@ import {
 	signAirsideInferenceResponse,
 	extractAssistantText,
 	billedServerToolUseCount,
-	isEuResidentUpstreamUrl,
+	isEuResidentUpstreamRequest,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { db, shortid } from "@llmgateway/db";
@@ -410,8 +410,12 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		streaming: target.streaming,
 	};
 	assertEuResidentCandidate(target.modelName, mapping);
-	// Checked before the nonce is reserved, so a refusal never consumes it.
-	if (isEuGatewayMode() && !isEuResidentUpstreamUrl(payload.endpoint)) {
+	// Checked before the nonce is reserved, so a refusal never consumes it. The
+	// body is forwarded as is, so its Bedrock model (profile prefix) counts too.
+	if (
+		isEuGatewayMode() &&
+		!isEuResidentUpstreamRequest(payload.endpoint, payload.body)
+	) {
 		throw modelNotAvailableInRegionError(target.modelName);
 	}
 	const model: ModelDefinition = {
