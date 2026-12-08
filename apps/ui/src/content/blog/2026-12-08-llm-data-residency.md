@@ -80,7 +80,7 @@ curl -s https://api.llmgateway.io/v1/models \
 
 ## Pin a request to an EU region
 
-Finding an EU deployment is half of it. By default, LLM Gateway routes each request to the best provider and region by uptime, throughput, latency and price, so a model with an EU deployment can still be served from somewhere else. To keep a request on one deployment, pin the provider and the region in the model ID and turn fallback off:
+Finding an EU deployment is half of it. By default, LLM Gateway routes each request to the best provider by uptime, throughput, latency and price, and providers such as AWS Bedrock and Vertex AI serve from their default global region unless you ask for another one. A model with an EU deployment is therefore usually served from somewhere else. To keep a request on one deployment, pin the provider and the region in the model ID and turn fallback off:
 
 ```bash
 curl https://api.llmgateway.io/v1/chat/completions \

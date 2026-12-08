@@ -24,22 +24,22 @@ After you create a connection, or add a domain to an existing one, its card on t
 | Name  | `_llmgateway-sso.<your-domain>`       |
 | Value | `llmgateway-sso-verification=<token>` |
 
-Add the records at your DNS provider, wait for them to propagate, then click **Verify domains**. The connection shows **Awaiting DNS verification** until every domain passes. You can remove the records afterwards.
+Add the records at your DNS provider, wait for them to propagate, then click **Verify domains**. Until every domain passes, the connection card shows **Verify your email domains to enable SSO**, or **Verify new email domains** for domains added to a verified connection. You can remove the records afterwards.
 
 ## What Changes
 
 - **New connections start unverified.** SSO sign-in, **Require SSO** and account linking stay off until the domains are verified.
 - **Existing connections keep working.** Connections created before this change stay verified, so nobody is locked out.
 - **Added domains are pending.** A domain you add to a verified connection grants nothing until it is verified. Sign-in continues for the domains you already proved.
-- **A domain you cannot prove is not reserved.** An unverified claim no longer stops the real owner from connecting that domain.
-- **Asserted emails must match.** On an SSO sign-in or a SCIM push, an email is marked verified and its pending invites are accepted only when it is on one of the connection's verified domains.
+- **An unverified SSO connection does not reserve a domain.** Only verified connections stop another organization from registering the same domain for SSO. A domain another organization uses for Google Workspace auto-join still counts as taken.
+- **Asserted emails must match.** On the hosted service, an SSO sign-in or a SCIM push marks an email as verified only when it is on one of the connection's verified domains. Pending invites are accepted for those emails and for emails that were already verified another way.
 - **Deleting a connection removes its sign-in links.** The stored SAML account links for that connection are deleted with it, and the audit log records how many were removed.
 
 ## Self-Hosted
 
 Self-hosted installs trust their own organization admins and verify at registration, as before. Set `SSO_REQUIRE_DOMAIN_VERIFICATION=true` to require DNS verification there too.
 
-SSO and SCIM are available on the **Enterprise plan** and are configured by an organization owner or admin.
+SSO and SCIM are available on the **Enterprise plan**. Owners and admins manage SSO connections. Generating a SCIM token needs an owner.
 
 ---
 
