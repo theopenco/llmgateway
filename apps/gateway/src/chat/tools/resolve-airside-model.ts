@@ -385,10 +385,14 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 		audio: listed.mapping.audio ?? undefined,
 		tools: listed.mapping.tools ?? undefined,
 		supportedToolChoices: listed.mapping.supportedToolChoices ?? undefined,
-		// prepareRequestBody inlines remote image URLs for this deployment.
+		// prepareRequestBody inlines remote image URLs for this deployment. A
+		// catalogue entry that inlines keeps doing so for listings imported
+		// from it, whose rows predate the column and carry false.
 		requiresBase64Images:
-			listed.mapping.requiresBase64Images ??
-			staticMapping?.requiresBase64Images,
+			listed.mapping.requiresBase64Images === true ||
+			staticMapping?.requiresBase64Images === true
+				? true
+				: (listed.mapping.requiresBase64Images ?? undefined),
 		jsonOutput: listed.mapping.jsonOutput,
 		jsonOutputSchema: listed.mapping.jsonOutputSchema,
 		reasoning: listed.mapping.reasoning ?? undefined,

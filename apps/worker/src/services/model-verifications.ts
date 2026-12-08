@@ -383,11 +383,14 @@ async function requireInlineImages(
 	}
 	// cdb: the gateway caches listing resolution off both tables.
 	await cdb.transaction(async (tx) => {
-		await tx
+		// The status as of this update: an approval may have activated the
+		// draft since it was read.
+		const [current] = await tx
 			.update(tables.providerDraftModel)
 			.set({ requiresBase64Images: true })
-			.where(eq(tables.providerDraftModel.id, model.id));
-		if (model.status !== "active") {
+			.where(eq(tables.providerDraftModel.id, model.id))
+			.returning({ status: tables.providerDraftModel.status });
+		if (current?.status !== "active") {
 			return;
 		}
 		await tx

@@ -384,6 +384,20 @@ describe("airside-listed models", () => {
 		},
 	);
 
+	test("keeps inlining images for a listing imported from an inlining catalogue entry", async () => {
+		await materializeTestMapping({
+			providerId: "meta",
+			modelId: "muse-wonder-1.0",
+			inputPrice: "4e-6",
+			outputPrice: "20e-6",
+			vision: true,
+			requiresBase64Images: false,
+		});
+		const listed = await findAirsideModel("meta", "muse-wonder-1.0");
+		const { mapping } = airsideListingToModelDefinition(listed!);
+		expect(mapping.requiresBase64Images).toBe(true);
+	});
+
 	test("resolves an Airside listing registered under a static alias", async () => {
 		await materializeTestMapping({
 			providerId: "quartz",

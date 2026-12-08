@@ -222,6 +222,21 @@ const CAPABILITIES = [
 ] as const;
 
 type Verification = NonNullable<AirsideModel["latestVerification"]>;
+
+/** Mirrors `requiresInlineImages` in @llmgateway/actions: the run proved
+ *  vision inline but the endpoint refused an image URL. */
+function runRequiresInlineImages(verification?: Verification): boolean {
+	const vision = verification?.checks.find((check) => check.id === "vision");
+	return (
+		vision?.status === "passed" &&
+		(vision.probes ?? []).some(
+			(probe) =>
+				probe.label === "image: https URL" &&
+				probe.status === "failed" &&
+				!probe.inconclusive,
+		)
+	);
+}
 type VerificationProbe = NonNullable<Verification["checks"][number]["probes"]>;
 
 /**
@@ -1120,6 +1135,10 @@ export function RegisterModelDialog({
 	const verification = verificationQuery.data?.verification;
 	const verificationInProgress =
 		verification?.status === "queued" || verification?.status === "running";
+	// Registration takes the flag from a preflight that saw an image URL
+	// refused, so the form shows it too.
+	const effectiveInlineImages =
+		inlineImages || runRequiresInlineImages(verification);
 	const resetVerification = () => {
 		if (verificationId) {
 			setVerificationId("");
@@ -1200,7 +1219,7 @@ export function RegisterModelDialog({
 				supportedToolChoices: capabilities.tools
 					? toolChoicePayload(toolChoices)
 					: null,
-				requiresBase64Images: capabilities.vision && inlineImages,
+				requiresBase64Images: capabilities.vision && effectiveInlineImages,
 				reasoningEfforts:
 					capabilities.reasoning && reasoningEfforts.length > 0
 						? reasoningEfforts
@@ -1595,7 +1614,7 @@ export function RegisterModelDialog({
 							setToolChoices(next);
 							resetVerification();
 						}}
-						inlineImages={inlineImages}
+						inlineImages={effectiveInlineImages}
 						onInlineImagesChange={(next) => {
 							setInlineImages(next);
 							resetVerification();
@@ -2059,25 +2078,6 @@ export function EditModelDialog({
 		setRateLimitMode(proposed.rateLimitMode);
 	}
 
-	// The proposed capabilities, preflighted before they are filed. The pair
-	// itself never changes here, so the server takes it from the saved row.
-	const proposedCapabilities = {
-		contextSize: contextSize ? Number(contextSize) : null,
-		maxOutput: maxOutput ? Number(maxOutput) : null,
-		...capabilities,
-		supportedToolChoices: capabilities.tools
-			? toolChoicePayload(toolChoices)
-			: null,
-		requiresBase64Images: capabilities.vision && inlineImages,
-		reasoningEfforts:
-			capabilities.reasoning && reasoningEfforts.length > 0
-				? reasoningEfforts
-				: null,
-		webSearchFormat: capabilities.webSearch
-			? (webSearchFormat ?? undefined)
-			: undefined,
-	};
-
 	const [verificationId, setVerificationId] = useState("");
 	const verificationQuery = api.useQuery(
 		"get",
@@ -2094,6 +2094,30 @@ export function EditModelDialog({
 	const verification = verificationQuery.data?.verification;
 	const verificationInProgress =
 		verification?.status === "queued" || verification?.status === "running";
+	// A preflight that saw an image URL refused already switched the saved
+	// listing on; the form follows until the run is reset.
+	const effectiveInlineImages =
+		inlineImages || runRequiresInlineImages(verification);
+
+	// The proposed capabilities, preflighted before they are filed. The pair
+	// itself never changes here, so the server takes it from the saved row.
+	const proposedCapabilities = {
+		contextSize: contextSize ? Number(contextSize) : null,
+		maxOutput: maxOutput ? Number(maxOutput) : null,
+		...capabilities,
+		supportedToolChoices: capabilities.tools
+			? toolChoicePayload(toolChoices)
+			: null,
+		requiresBase64Images: capabilities.vision && effectiveInlineImages,
+		reasoningEfforts:
+			capabilities.reasoning && reasoningEfforts.length > 0
+				? reasoningEfforts
+				: null,
+		webSearchFormat: capabilities.webSearch
+			? (webSearchFormat ?? undefined)
+			: undefined,
+	};
+
 	const queueVerification = api.useMutation(
 		"post",
 		"/airside/models/{id}/verifications",
@@ -2312,7 +2336,7 @@ export function EditModelDialog({
 							setToolChoices(next);
 							resetVerification();
 						}}
-						inlineImages={inlineImages}
+						inlineImages={effectiveInlineImages}
 						onInlineImagesChange={(next) => {
 							setInlineImages(next);
 							resetVerification();
