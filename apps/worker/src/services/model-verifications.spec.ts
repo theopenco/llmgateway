@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	encryptModelVerificationCredential,
 	encryptProviderKeyForStorage,
+	IMAGE_URL_PROBE,
+	INLINE_IMAGE_PROBE,
 	openAirsideInference,
 	signAirsideInferenceResponse,
 	providerVerificationCredentialFingerprint,
@@ -582,6 +584,41 @@ describe("model verification worker", () => {
 		});
 		expect(mapping?.supportedToolChoices).toEqual(["auto", "none", "function"]);
 	});
+
+	it.each([
+		{ urlProbe: "failed" as const, inlines: true },
+		{ urlProbe: "passed" as const, inlines: false },
+	])(
+		"inlines images when the image URL probe $urlProbe",
+		async ({ urlProbe, inlines }) => {
+			const { draftModelId, modelName, providerId } = await seedActiveListing();
+			await processNextModelVerification(async () => ({
+				passed: true,
+				checks: [
+					{ id: "basic", label: "Basic completion", status: "passed" },
+					{
+						id: "vision",
+						label: "Vision input",
+						status: "passed",
+						probes: [
+							{ label: INLINE_IMAGE_PROBE, status: "passed" },
+							{ label: IMAGE_URL_PROBE, status: urlProbe },
+						],
+					},
+				],
+				summary: "2 verification checks passed.",
+			}));
+
+			const listing = await db.query.providerDraftModel.findFirst({
+				where: { id: { eq: draftModelId } },
+			});
+			expect(listing?.requiresBase64Images).toBe(inlines);
+			const mapping = await db.query.modelProviderMapping.findFirst({
+				where: { modelId: { eq: modelName }, providerId: { eq: providerId } },
+			});
+			expect(mapping?.requiresBase64Images ?? false).toBe(inlines);
+		},
+	);
 
 	it("keeps a carrier's own tool_choice narrowing", async () => {
 		const { draftModelId } = await seedActiveListing({
