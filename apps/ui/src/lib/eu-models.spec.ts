@@ -65,6 +65,10 @@ describe("mapping location", () => {
 		);
 	});
 
+	it("uses the provider location for fixed-location providers", () => {
+		expect(isEuMapping(mapping({ providerId: "hetzner" }))).toBe(true);
+	});
+
 	it("labels regions from the provider config", () => {
 		expect(
 			mappingRegionLabel(

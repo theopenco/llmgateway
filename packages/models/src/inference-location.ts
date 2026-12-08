@@ -109,12 +109,34 @@ export const REGION_INFERENCE_LOCATIONS = {
 	},
 } as const satisfies InferenceLocationTable;
 
+/** Provider id → location, for providers without a regionConfig. */
+export type ProviderInferenceLocationTable = Readonly<
+	Record<string, InferenceLocationEntry>
+>;
+
+// Providers that run every request in one place. Unlisted region-less
+// providers are "global"; inference-location.spec.ts rejects a provider listed
+// here that also has a regionConfig.
+export const PROVIDER_INFERENCE_LOCATIONS = {
+	// Models run only in Hetzner's own data centers; no key or account scope
+	// changes that, so customer keys are EU too.
+	hetzner: {
+		location: "eu",
+		evidenceUrl: "https://www.hetzner.com/ai/inference-api/",
+		verifiedAt: "2026-12-08",
+	},
+} as const satisfies ProviderInferenceLocationTable;
+
 function getInferenceLocationEntry(
 	providerId: string,
 	region: string | null | undefined,
 ): InferenceLocationEntry | undefined {
 	const table: InferenceLocationTable = REGION_INFERENCE_LOCATIONS;
-	if (!region || !Object.hasOwn(table, providerId)) {
+	if (!Object.hasOwn(table, providerId)) {
+		const fixed: ProviderInferenceLocationTable = PROVIDER_INFERENCE_LOCATIONS;
+		return Object.hasOwn(fixed, providerId) ? fixed[providerId] : undefined;
+	}
+	if (!region) {
 		return undefined;
 	}
 	const regions = table[providerId];
@@ -122,8 +144,9 @@ function getInferenceLocationEntry(
 }
 
 /**
- * Where a provider mapping runs inference. Region-less mappings and regions
- * that are not classified return "global".
+ * Where a provider mapping runs inference. Providers without a regionConfig
+ * use `PROVIDER_INFERENCE_LOCATIONS`; region-less mappings of regional
+ * providers and unclassified regions or providers return "global".
  */
 export function getInferenceLocation(
 	providerId: string,

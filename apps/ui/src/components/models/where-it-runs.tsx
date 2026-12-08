@@ -31,8 +31,8 @@ interface ProviderLocations {
  * Inference locations per provider, for the routable mappings passed in.
  * Every declared region is listed, "global" ones with an explicit Global tag,
  * so the list matches the region count in the providers table. Region-less
- * deployments carry no location and are left out instead of guessed; a model
- * with none renders nothing.
+ * deployments are listed only when their provider has a fixed location
+ * (`PROVIDER_INFERENCE_LOCATIONS`); a model with none renders nothing.
  */
 export function WhereItRuns({
 	modelId,
@@ -46,7 +46,7 @@ export function WhereItRuns({
 	const byProvider = new Map<string, ProviderLocations>();
 	for (const mapping of mappings) {
 		const location = mappingInferenceLocation(mapping);
-		if (!mapping.region) {
+		if (!mapping.region && location === "global") {
 			continue;
 		}
 		let entry = byProvider.get(mapping.providerId);
@@ -58,11 +58,15 @@ export function WhereItRuns({
 			};
 			byProvider.set(mapping.providerId, entry);
 		}
-		entry.deployments.push({
-			region: mapping.region,
-			label: mappingRegionLabel(mapping) ?? mapping.region,
-			location,
-		});
+		entry.deployments.push(
+			mapping.region
+				? {
+						region: mapping.region,
+						label: mappingRegionLabel(mapping) ?? mapping.region,
+						location,
+					}
+				: { region: "all", label: "All requests", location },
+		);
 	}
 	const providers = Array.from(byProvider.values());
 	if (providers.length === 0) {
@@ -80,8 +84,9 @@ export function WhereItRuns({
 			<p className="mb-4 mt-1 max-w-3xl text-sm text-muted-foreground">
 				Inference regions per provider, from each provider&apos;s region
 				configuration. Global means the provider may run the request in any of
-				its regions; deployments without a declared region are not listed. To
-				keep a request in one region, call{" "}
+				its regions; deployments without a declared region are listed only when
+				the provider runs every request in one place. To keep a request in one
+				region, call{" "}
 				<code className="rounded bg-muted px-1 py-0.5 text-xs">
 					provider/{modelId}:region
 				</code>{" "}
