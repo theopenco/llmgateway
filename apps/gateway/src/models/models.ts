@@ -220,6 +220,10 @@ const modelSchema = z.object({
 				description:
 					"Whether `last_frame` (an ending frame) is accepted alongside `image`.",
 			}),
+			supports_video_draft: z.boolean().optional().openapi({
+				description:
+					"Whether `draft: true` renders a 480p draft that `draft_id` can render again at 1080p or 4K.",
+			}),
 			supported_image_sizes: z.array(z.string()).optional().openapi({
 				description:
 					"`WIDTHxHEIGHT` values accepted as image `size`. Exhaustive unless `supports_custom_image_size` is true, in which case these are presets covering common aspect ratios.",
@@ -886,6 +890,7 @@ function serializeProviderMapping(
 			provider.supportedVideoDurationsSecondsImageToVideo,
 		supports_video_start_frame: provider.supportsVideoStartFrame,
 		supports_video_end_frame: provider.supportsVideoEndFrame,
+		supports_video_draft: provider.supportsVideoDraft,
 		supported_image_sizes: provider.supportedImageSizes,
 		supports_custom_image_size: provider.supportsCustomImageSize,
 		supported_aspect_ratios: provider.supportedAspectRatios,

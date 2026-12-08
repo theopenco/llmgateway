@@ -22,6 +22,8 @@ describe("Seedance pricing", () => {
 				default_with_video: "6.4e-6",
 				"1080p_without_video": "11.7e-6",
 				"1080p_with_video": "7e-6",
+				"4k_without_video": "4.7e-6",
+				"4k_with_video": "2.9e-6",
 			},
 		],
 		[
@@ -57,6 +59,7 @@ describe("Seedance pricing", () => {
 			default_audio: "0.23112",
 			"480p_audio": "0.10280025",
 			"1080p_audio": "0.56862",
+			"4k_audio": "0.91368",
 		});
 		expect(mapping("seedance-2-0").perSecondPrice?.["1080p_audio"]).toBe(
 			"0.37422",

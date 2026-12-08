@@ -1079,6 +1079,11 @@ export interface ProviderModelMapping {
 	 * `seconds`, so per-second billing uses the measured output duration.
 	 */
 	videoDurationFollowsAudio?: boolean;
+	/**
+	 * Draft mode: `draft: true` renders a 480p draft, and `draft_id` later
+	 * renders it again at 1080p or 4K from the same seed and inputs.
+	 */
+	supportsVideoDraft?: boolean;
 }
 
 export type StabilityLevel = "stable" | "beta" | "unstable" | "experimental";

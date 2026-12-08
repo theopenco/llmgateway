@@ -1189,7 +1189,7 @@ describe("videos", () => {
 		]);
 	});
 
-	test("/v1/videos rejects 4K and over-30s durations on Seedance 2.5", async () => {
+	test("/v1/videos rejects over-30s durations on Seedance 2.5", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
 			...hashApiKeyForStorage("real-token"),
@@ -1210,21 +1210,6 @@ describe("videos", () => {
 			baseUrl: mockServerUrl,
 		});
 
-		const fourKRes = await app.request("/v1/videos", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer real-token",
-			},
-			body: JSON.stringify({
-				model: "bytedance/seedance-2-5",
-				prompt: "A night market",
-				size: "3840x2160",
-				seconds: 4,
-			}),
-		});
-		expect(fourKRes.status).toBe(400);
-
 		const tooLongRes = await app.request("/v1/videos", {
 			method: "POST",
 			headers: {
@@ -1239,6 +1224,195 @@ describe("videos", () => {
 			}),
 		});
 		expect(tooLongRes.status).toBe(400);
+	});
+
+	describe("Seedance 2.5 draft mode", () => {
+		const request = (body: Record<string, unknown>) =>
+			app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify(body),
+			});
+
+		beforeEach(async () => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"sk-bytedance-key",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "bytedance",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+		});
+
+		async function createCompletedDraft() {
+			const draftRes = await request({
+				model: "seedance-2-5",
+				prompt: "A paper lantern drifting over a night harbour",
+				seconds: 5,
+				audio: false,
+				draft: true,
+			});
+			expect(draftRes.status).toBe(200);
+			const draft = await draftRes.json();
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed" })
+				.where(eq(tables.videoJob.id, draft.id));
+			await clearCache();
+			return (await db.query.videoJob.findFirst({
+				where: { id: { eq: draft.id } },
+			}))!;
+		}
+
+		test("renders a 480p draft, then renders it again at 4K on the same credential", async () => {
+			const draftJob = await createCompletedDraft();
+			expect(getMockVideo(draftJob.upstreamId)?.requestBody).toMatchObject({
+				model: "dreamina-seedance-2-5-260628",
+				resolution: "480p",
+				ratio: "16:9",
+				duration: 5,
+				generate_audio: false,
+				draft: true,
+			});
+			expect(draftJob.upstreamCreateResponse).toMatchObject({
+				llmgateway_video_draft: true,
+			});
+
+			const finalRes = await request({
+				model: "seedance-2-5",
+				draft_id: draftJob.id,
+				size: "3840x2160",
+			});
+			expect(finalRes.status).toBe(200);
+			const final = await finalRes.json();
+			const finalJob = await db.query.videoJob.findFirst({
+				where: { id: { eq: final.id } },
+			});
+			expect(getMockVideo(finalJob!.upstreamId)?.requestBody).toEqual({
+				model: "dreamina-seedance-2-5-260628",
+				content: [
+					{ type: "draft_task", draft_task: { id: draftJob.upstreamId } },
+				],
+				resolution: "4k",
+			});
+			expect(finalJob?.providerKeyId).toBe("provider-key-id");
+			expect(finalJob?.upstreamCreateResponse).toMatchObject({
+				llmgateway_draft_id: draftJob.id,
+				llmgateway_requested_duration_seconds: 5,
+				llmgateway_video_token_pricing: {
+					resolution: "4k",
+					includeAudio: false,
+					hasVideoInput: false,
+				},
+			});
+			expect(finalJob?.upstreamCreateResponse).not.toHaveProperty(
+				"llmgateway_video_draft",
+			);
+		});
+
+		test.each([
+			[
+				"a draft above 480p",
+				{ prompt: "A harbour", seconds: 5, draft: true, size: "1280x720" },
+				"Drafts render at 480p",
+			],
+			[
+				"a draft on a model without draft mode",
+				{
+					model: "seedance-2-5-flash",
+					prompt: "A harbour",
+					seconds: 5,
+					draft: true,
+				},
+				"does not support draft mode",
+			],
+			["a request without prompt", { seconds: 5 }, "prompt is required"],
+			[
+				"draft_id with new inputs",
+				{
+					draft_id: "any",
+					size: "3840x2160",
+					reference_videos: ["https://example.com/motion.mp4"],
+				},
+				"draft_id reuses the draft's inputs",
+			],
+			[
+				"an unknown draft",
+				{ draft_id: "missing", size: "3840x2160" },
+				"Video not found",
+			],
+		])("rejects %s", async (_name, body, message) => {
+			const res = await request({ model: "seedance-2-5", ...body });
+			expect(res.status).toBeGreaterThanOrEqual(400);
+			expect(await res.text()).toContain(message);
+		});
+
+		test("rejects rendering a draft again below 1080p, before it completes, or from a non-draft", async () => {
+			const draftJob = await createCompletedDraft();
+			const lowRes = await request({
+				model: "seedance-2-5",
+				draft_id: draftJob.id,
+				size: "1280x720",
+			});
+			expect(lowRes.status).toBe(400);
+			expect(await lowRes.text()).toContain("1080p or 4K");
+
+			await db
+				.update(tables.videoJob)
+				.set({ status: "in_progress" })
+				.where(eq(tables.videoJob.id, draftJob.id));
+			await clearCache();
+			const pendingRes = await request({
+				model: "seedance-2-5",
+				draft_id: draftJob.id,
+				size: "1920x1080",
+			});
+			expect(pendingRes.status).toBe(400);
+			expect(await pendingRes.text()).toContain("only a completed draft");
+
+			const normalRes = await request({
+				model: "seedance-2-5",
+				prompt: "A harbour",
+				seconds: 5,
+			});
+			const normal = await normalRes.json();
+			const notDraftRes = await request({
+				model: "seedance-2-5",
+				draft_id: normal.id,
+				size: "1920x1080",
+			});
+			expect(notDraftRes.status).toBe(400);
+			expect(await notDraftRes.text()).toContain("is not a draft");
+		});
+
+		test("renders 4K without draft mode", async () => {
+			const res = await request({
+				model: "bytedance/seedance-2-5",
+				prompt: "A night market",
+				size: "3840x2160",
+				seconds: 4,
+			});
+			expect(res.status).toBe(200);
+			const created = await res.json();
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id } },
+			});
+			expect(getMockVideo(job!.upstreamId)?.resolution).toBe("4k");
+		});
 	});
 
 	test("/v1/videos rejects more than nine reference images on Seedance 2.0 Fast", async () => {
