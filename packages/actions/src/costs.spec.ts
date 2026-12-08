@@ -2138,6 +2138,26 @@ describe("calculateCosts", () => {
 		expect(result.outputCost).toBeCloseTo(expectedTextCost + expectedImageCost);
 	});
 
+	it("bills Nano Banana 3 8K output at 11,340 image tokens", async () => {
+		const result = await calculateCosts(
+			"gemini-nano-banana-3",
+			"google-ai-studio",
+			null,
+			1000,
+			11440,
+			null,
+			undefined,
+			null,
+			1,
+			"8K",
+			0,
+		);
+
+		expect(result.imageOutputTokens).toBe(11340);
+		expect(result.imageOutputCost).toBeCloseTo(0.3402);
+		expect(result.outputCost).toBeCloseTo(0.00075 + 0.3402);
+	});
+
 	it("should fall back to default resolution when no imageSize is provided", async () => {
 		// gemini-3.1-flash-image-preview default = 1120 tokens/image
 		const result = await calculateCosts(

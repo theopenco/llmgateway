@@ -1001,6 +1001,7 @@ describe("Models API", () => {
 			"gemini-3.1-flash-image",
 			"gemini-3.1-flash-image-preview",
 			"gemini-nano-banana-2.1",
+			"gemini-nano-banana-3",
 		]) {
 			const imageModel = json.data.find((model: any) => model.id === modelId);
 

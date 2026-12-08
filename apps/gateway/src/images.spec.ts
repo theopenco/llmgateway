@@ -1542,3 +1542,113 @@ describe("image key rotation", () => {
 		expect(usedKeys).toEqual(["revoked-key", "live-key"]);
 	});
 });
+
+describe("Nano Banana 3 native output options", () => {
+	const harness = createGatewayApiTestHarness();
+	const upstreamBodies: any[] = [];
+
+	beforeEach(async () => {
+		upstreamBodies.length = 0;
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("test-token"),
+			projectId: "project-id",
+			createdBy: "user-id",
+			description: "Test API Key",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-google",
+			...encryptProviderKeyForStorage(
+				"google-key",
+				"provider-key-google",
+				"org-id",
+			),
+			provider: "google-ai-studio",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+
+		const originalFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = new URL(
+				typeof input === "string" || input instanceof URL ? input : input.url,
+			);
+			if (!url.href.startsWith(harness.mockServerUrl)) {
+				return await originalFetch(input, init);
+			}
+			const body = JSON.parse(String(init?.body));
+			upstreamBodies.push(body);
+			const parts = [
+				{
+					inlineData: {
+						mimeType: "image/png",
+						data: pngBytes.toString("base64"),
+					},
+				},
+			];
+			if (body.generationConfig?.imageConfig?.task === "SVG_LAYERING") {
+				parts.push({
+					inlineData: { mimeType: "image/svg+xml", data: svgBase64 },
+				});
+			}
+			return Response.json({
+				candidates: [
+					{
+						content: { parts, role: "model" },
+						finishReason: "STOP",
+						index: 0,
+					},
+				],
+				usageMetadata: {
+					promptTokenCount: 10,
+					candidatesTokenCount: 1120,
+					totalTokenCount: 1130,
+				},
+			});
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const generate = async (body: Record<string, unknown>) => {
+		const res = await app.request("/v1/images/generations", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer test-token",
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({
+				model: "google-ai-studio/gemini-nano-banana-3",
+				prompt: "A jazz festival poster",
+				...body,
+			}),
+		});
+		return { res, json: await res.json() };
+	};
+
+	test("asks Google for a transparent background", async () => {
+		const { res, json } = await generate({
+			background: "transparent",
+			size: "8K",
+		});
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(upstreamBodies[0].generationConfig.imageConfig).toEqual({
+			imageSize: "8K",
+			background: "TRANSPARENT",
+		});
+	});
+
+	test("returns the layered SVG document, not its raster preview", async () => {
+		const { res, json } = await generate({ output_format: "svg" });
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(upstreamBodies[0].generationConfig.imageConfig).toEqual({
+			task: "SVG_LAYERING",
+		});
+		expect(json.output_format).toBe("svg");
+		expect(json.data).toHaveLength(1);
+		expect(json.data[0].b64_json).toBe(svgBase64);
+	});
+});

@@ -2696,7 +2696,8 @@ chat.openapi(completions, async (c) => {
 		requestedModel === "gemini-3.1-flash-image" ||
 		requestedModel === "gemini-3.1-flash-image-preview" ||
 		requestedModel === "gemini-3.1-flash-lite-image" ||
-		requestedModel === "gemini-nano-banana-2.1";
+		requestedModel === "gemini-nano-banana-2.1" ||
+		requestedModel === "gemini-nano-banana-3";
 	// Models priced per reference image (Seedream 5.5) are matched on the routed
 	// model, so auto routing bills them too. They only forward the last user
 	// message's images upstream.
