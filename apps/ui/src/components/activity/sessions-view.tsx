@@ -294,7 +294,7 @@ export function SessionsView({
 			enabled: !!projectId,
 			refetchOnWindowFocus: false,
 			staleTime: 5 * 60 * 1000,
-			initialPageParam: undefined,
+			initialPageParam: "",
 			getNextPageParam: (lastPage) => {
 				return lastPage?.pagination?.hasMore
 					? lastPage.pagination.nextCursor
