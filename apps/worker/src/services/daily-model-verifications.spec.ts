@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	encryptProviderKeyForStorage,
+	IMAGE_URL_PROBE,
+	INLINE_IMAGE_PROBE,
 	mappingTarget,
 	modelVerificationEnvironmentToken,
 } from "@llmgateway/actions";
@@ -634,6 +636,36 @@ describe("verification regression delivery", () => {
 		expect(regressedVerificationChecks(current, [current, previous])).toEqual(
 			[],
 		);
+	});
+
+	it("does not alert on a refused image URL while vision passes", async () => {
+		const { id } = await seed();
+		await scheduleDailyModelVerifications(now);
+		const base = await job(id);
+		const vision = (imageUrl: "passed" | "failed", status = "passed") => ({
+			...base,
+			target: { ...base.target, vision: true },
+			checks: [
+				{
+					id: "vision",
+					label: "Vision input",
+					status: status as "passed" | "failed",
+					probes: [
+						{ label: INLINE_IMAGE_PROBE, status: "passed" as const },
+						{ label: IMAGE_URL_PROBE, status: imageUrl },
+					],
+				},
+			],
+		});
+		expect(
+			regressedVerificationChecks(vision("failed"), [vision("passed")]),
+		).toEqual([]);
+		// Runs stored before the flag existed compare as inline-images off.
+		const legacy = vision("passed", "passed");
+		delete legacy.target.requiresBase64Images;
+		expect(
+			regressedVerificationChecks(vision("passed", "failed"), [legacy]),
+		).toEqual(["vision"]);
 	});
 
 	async function secondKey(providerId: string) {
