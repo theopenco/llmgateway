@@ -19,14 +19,13 @@ services:
       redis-storage:
         condition: service_healthy
     healthcheck:
+      # The runtime image has no wget or curl; Node's fetch is always there.
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -71,11 +70,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -158,11 +155,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -194,11 +189,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -231,11 +224,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -263,11 +254,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -298,11 +287,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -332,11 +319,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -367,7 +352,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ../packages/db/init:/docker-entrypoint-initdb.d
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
       interval: 10s
@@ -393,7 +378,7 @@ services:
     volumes:
       - redis_data:/data
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     environment:
       CI: ${CI}
     healthcheck:
@@ -421,7 +406,7 @@ services:
     volumes:
       - redis_storage_data:/data
     ports:
-      - "${STORAGE_REDIS_PORT:-6479}:6379"
+      - "127.0.0.1:${STORAGE_REDIS_PORT:-6479}:6379"
     environment:
       CI: ${CI}
     healthcheck:
