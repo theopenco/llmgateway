@@ -62,6 +62,7 @@ import { moderationsRoute } from "./moderations/route.js";
 import { ocrRoute } from "./ocr/route.js";
 import { realtimeClientSecretsRoute } from "./realtime/client-secrets-route.js";
 import { rerankRoute } from "./rerank/route.js";
+import { conversations } from "./responses/conversations.js";
 import { responses } from "./responses/responses.js";
 import { searchRoute } from "./search/route.js";
 import { speechRoute } from "./speech/route.js";
@@ -160,7 +161,8 @@ app.use("*", requestDecompressionMiddleware);
 // Excludes /oauth endpoints which accept form-urlencoded or JSON
 // Excludes /v1/images endpoints which accept multipart/form-data for file uploads
 // Excludes /v1/audio/transcriptions which accepts multipart/form-data audio uploads
-// Excludes /v1/files (multipart uploads) and batch cancellation (no body)
+// Excludes /v1/files (multipart uploads), batch and response cancellation
+// (no body) and conversation creation (optional body)
 app.use("*", async (c, next) => {
 	if (
 		c.req.method === "POST" &&
@@ -169,7 +171,8 @@ app.use("*", async (c, next) => {
 		!c.req.path.startsWith("/v1/images") &&
 		!c.req.path.startsWith("/v1/audio/transcriptions") &&
 		c.req.path !== "/v1/files" &&
-		!/^\/v1\/batches\/[^/]+\/cancel$/.test(c.req.path)
+		c.req.path !== "/v1/conversations" &&
+		!/^\/v1\/(batches|responses)\/[^/]+\/cancel$/.test(c.req.path)
 	) {
 		const contentType = c.req.header("Content-Type");
 		if (!contentType || !contentType.includes("application/json")) {
@@ -415,6 +418,7 @@ v1.route("/decisions", decisionsRoute);
 v1.route("/systemone", systemoneRoute);
 v1.route("/messages", anthropic);
 v1.route("/responses", responses);
+v1.route("/conversations", conversations);
 v1.route("/audio/speech", speechRoute);
 v1.route("/audio/transcriptions", transcriptionsRoute);
 v1.route("/realtime", realtimeClientSecretsRoute);

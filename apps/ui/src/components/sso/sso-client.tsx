@@ -274,6 +274,10 @@ export function SsoClient() {
 		"patch",
 		"/sso/providers/{providerId}",
 	);
+	const verifyDomain = api.useMutation(
+		"post",
+		"/sso/providers/{providerId}/verify-domain",
+	);
 	const generateScim = api.useMutation("post", "/sso/scim");
 	const revokeScim = api.useMutation("delete", "/sso/scim");
 	const createMapping = api.useMutation("post", "/sso/role-mappings");
@@ -385,16 +389,38 @@ export function SsoClient() {
 			return;
 		}
 		try {
-			await updateProvider.mutateAsync({
+			const updated = await updateProvider.mutateAsync({
 				params: { path: { providerId: domainEdit.providerId } },
 				body: { organizationId, domain: domainEdit.value.trim() },
 			});
-			toast({ title: "Email domains updated" });
+			toast({
+				title: "Email domains updated",
+				description:
+					updated.provider.verificationRecords.length > 0
+						? "New domains take effect once their DNS TXT records are verified."
+						: undefined,
+			});
 			setDomainEdit(null);
 			invalidateProviders();
 		} catch (error) {
 			toast({
 				title: getApiErrorMessage(error, "Failed to update domains"),
+				variant: "destructive",
+			});
+		}
+	}
+
+	async function handleVerifyDomains(providerId: string) {
+		try {
+			await verifyDomain.mutateAsync({
+				params: { path: { providerId } },
+				body: { organizationId },
+			});
+			toast({ title: "Domains verified" });
+			invalidateProviders();
+		} catch (error) {
+			toast({
+				title: getApiErrorMessage(error, "Failed to verify domains"),
 				variant: "destructive",
 			});
 		}
@@ -477,7 +503,7 @@ export function SsoClient() {
 			return;
 		}
 		try {
-			await registerMutation.mutateAsync({
+			const created = await registerMutation.mutateAsync({
 				body: {
 					organizationId,
 					providerId: effectiveSlug,
@@ -488,7 +514,13 @@ export function SsoClient() {
 					enforced,
 				},
 			});
-			toast({ title: "SSO connection created" });
+			toast({
+				title: "SSO connection created",
+				description:
+					created.provider.verificationRecords.length > 0
+						? "Publish the DNS TXT records shown on the connection, then verify your domains to enable sign-in."
+						: undefined,
+			});
 			setProviderType("");
 			setProviderId("");
 			setProviderIdEdited(false);
@@ -611,7 +643,7 @@ export function SsoClient() {
 	const googleDomain = selectedOrganization.ssoAutoJoinDomain ?? null;
 	const enforcedSamlDomains = new Set(
 		providers
-			.filter((provider) => provider.enforced)
+			.filter((provider) => provider.enforced && provider.domainVerified)
 			.flatMap((provider) =>
 				splitDomains(provider.domain).map((d) => d.toLowerCase()),
 			),
@@ -662,10 +694,23 @@ export function SsoClient() {
 													Email domains:
 												</span>
 												{splitDomains(provider.domain).map((d) => (
-													<Badge key={d} variant="secondary">
+													<Badge
+														key={d}
+														variant={
+															provider.domainVerified ? "secondary" : "outline"
+														}
+													>
 														{d}
+														{!provider.domainVerified && " (unverified)"}
 													</Badge>
 												))}
+												{splitDomains(provider.pendingDomains ?? "").map(
+													(d) => (
+														<Badge key={d} variant="outline">
+															{d} (pending verification)
+														</Badge>
+													),
+												)}
 												<Button
 													variant="ghost"
 													size="icon"
@@ -673,7 +718,11 @@ export function SsoClient() {
 													onClick={() =>
 														setDomainEdit({
 															providerId: provider.providerId,
-															value: formatDomains(provider.domain),
+															value: formatDomains(
+																[provider.domain, provider.pendingDomains]
+																	.filter(Boolean)
+																	.join(","),
+															),
 														})
 													}
 												>
@@ -699,6 +748,45 @@ export function SsoClient() {
 											<span className="sr-only">Delete connection</span>
 										</Button>
 									</div>
+									{provider.verificationRecords.length > 0 && (
+										<div className="space-y-3 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+											<div className="space-y-1">
+												<p className="text-sm font-medium">
+													{provider.domainVerified
+														? "Verify new email domains"
+														: "Verify your email domains to enable SSO"}
+												</p>
+												<p className="text-xs text-muted-foreground">
+													{provider.domainVerified
+														? "Sign-in keeps working for your verified domains. Users on the domains below can use SSO once you add these DNS TXT records and verify them."
+														: "SSO sign-in, Require SSO and account linking stay off until you prove you own these domains. Add a DNS TXT record for each domain at your DNS provider, then click Verify."}
+												</p>
+											</div>
+											{provider.verificationRecords.map((record) => (
+												<div key={record.domain} className="space-y-2">
+													<ReadOnlyField
+														label={`TXT record name (${record.domain})`}
+														value={record.name}
+													/>
+													<ReadOnlyField
+														label={`TXT record value (${record.domain})`}
+														value={record.value}
+													/>
+												</div>
+											))}
+											<Button
+												type="button"
+												size="sm"
+												onClick={() => handleVerifyDomains(provider.providerId)}
+												disabled={verifyDomain.isPending}
+											>
+												{verifyDomain.isPending && (
+													<Loader2 className="mr-2 h-4 w-4 animate-spin" />
+												)}
+												Verify domains
+											</Button>
+										</div>
+									)}
 									<ReadOnlyField
 										label={endpointLabels(provider.providerType).entityId}
 										value={provider.metadataUrl}

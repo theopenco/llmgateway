@@ -7,6 +7,14 @@ import {
 } from "@llmgateway/shared/gateway-url";
 
 async function proxy(request: Request) {
+	const target = URL.parse(new URL(request.url).searchParams.get("url") ?? "");
+	// Fetch rejects URLs with userinfo; answer 400 instead of throwing a 500.
+	if (target && (target.username || target.password)) {
+		return Response.json(
+			"[Proxy] The `url` parameter must not include credentials.",
+			{ status: 400 },
+		);
+	}
 	const gatewayBase = new URL(getGatewayPublicBaseUrl());
 	const gatewayOrigin = gatewayBase.origin;
 	// Skip Fumadocs' buffering path; the override forwards the original stream.

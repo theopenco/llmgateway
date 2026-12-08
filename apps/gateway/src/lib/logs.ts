@@ -17,6 +17,7 @@ import {
 	getLogInferenceLocation,
 	isEuGatewayMode,
 } from "./eu-mode.js";
+import { recordHopLog, recordUnpublishedHopLog } from "./hop-log.js";
 import { getLogErrorCategory } from "./log-error-category.js";
 import { recordProviderKeyUsage } from "./provider-key-rate-limit.js";
 import { recordProviderTokenUsage } from "./provider-rate-limit.js";
@@ -593,7 +594,17 @@ export async function insertLog(
 	await recordRateLimitUsage(logData);
 
 	const queued: QueuedLogData = { ...logData, enqueuedAt: Date.now() };
-	await publishToQueue(LOG_QUEUE, queued);
+	try {
+		await publishToQueue(LOG_QUEUE, queued);
+	} catch (error) {
+		// The queue may have taken the row before the reply was lost, so a
+		// background response treats its hop's billed usage as unknown.
+		recordUnpublishedHopLog(queued);
+		throw error;
+	}
 	markRequestLogged();
+	// Published, so the worker bills it: a background response records its
+	// hop's billed usage from this row (see hop-log.ts).
+	recordHopLog(queued);
 	return 1; // Return 1 to match test expectations
 }
