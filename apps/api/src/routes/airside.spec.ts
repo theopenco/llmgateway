@@ -9,6 +9,8 @@ import * as emailUtils from "@/utils/email.js";
 
 import {
 	encryptProviderKeyForStorage,
+	IMAGE_URL_PROBE,
+	INLINE_IMAGE_PROBE,
 	readProviderKey,
 	openAirsideInference,
 	signAirsideInferenceResponse,
@@ -31,6 +33,8 @@ import {
 	type ToolChoiceMode,
 	type WebSearchFormat,
 } from "@llmgateway/models";
+
+import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 
 // Website verification resolves a real TXT record; the zone under test is
 // this map. An unlisted name behaves like NXDOMAIN, which is what an
@@ -230,7 +234,7 @@ async function createModel(
 	overrides: Record<string, unknown> = {},
 	verifiedPromptCaching?: boolean,
 ) {
-	const { providerApiKey, ...metadata } = overrides;
+	const { providerApiKey, proofChecks, ...metadata } = overrides;
 	const body: Record<string, unknown> = {
 		providerCompanyId,
 		providerId: "mistral",
@@ -303,6 +307,7 @@ async function createModel(
 				label: "Post-quantum TLS",
 				status: "passed" as const,
 			},
+			...((proofChecks as ProviderModelVerificationCheck[] | undefined) ?? []),
 		],
 		status: "passed" as const,
 		completedAt: new Date(),
@@ -1672,6 +1677,46 @@ describe("airside provider portal", () => {
 			modelName: "mistral-large-3",
 		});
 	});
+
+	it.each([
+		{ urlProbe: "failed" as const, declared: false, inlines: true },
+		{ urlProbe: "passed" as const, declared: false, inlines: false },
+		{ urlProbe: "passed" as const, declared: true, inlines: true },
+	])(
+		"registers inline images from the preflight (URL probe $urlProbe, declared $declared)",
+		async ({ urlProbe, declared, inlines }) => {
+			await setUserEmail("ops@mistral.ai");
+			const company = await createCompany(cookie);
+			await claimProvider(cookie, company.id);
+			await activateClaim();
+			const created = await createModel(cookie, company.id, {
+				vision: true,
+				requiresBase64Images: declared,
+				proofChecks: [
+					{
+						id: "vision",
+						label: "Vision input",
+						status: "passed",
+						probes: [
+							{ label: INLINE_IMAGE_PROBE, status: "passed" },
+							{ label: IMAGE_URL_PROBE, status: urlProbe },
+						],
+					},
+				],
+			});
+			expect(created.status).toBe(201);
+			const { model } = await created.json();
+			expect(model.requiresBase64Images).toBe(inlines);
+
+			// Turning it off needs no preflight: it is not a capability claim.
+			const patched = await app.request(
+				`/airside/models/${model.id}`,
+				json(cookie, { requiresBase64Images: false }, "PATCH"),
+			);
+			expect(patched.status).toBe(200);
+			expect((await patched.json()).model.requiresBase64Images).toBe(false);
+		},
+	);
 
 	it("requires a passing preflight to widen a listing or relist it", async () => {
 		await setUserEmail("ops@mistral.ai");

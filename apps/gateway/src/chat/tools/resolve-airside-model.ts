@@ -385,6 +385,10 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 		audio: listed.mapping.audio ?? undefined,
 		tools: listed.mapping.tools ?? undefined,
 		supportedToolChoices: listed.mapping.supportedToolChoices ?? undefined,
+		// prepareRequestBody inlines remote image URLs for this deployment.
+		requiresBase64Images:
+			listed.mapping.requiresBase64Images ??
+			staticMapping?.requiresBase64Images,
 		jsonOutput: listed.mapping.jsonOutput,
 		jsonOutputSchema: listed.mapping.jsonOutputSchema,
 		reasoning: listed.mapping.reasoning ?? undefined,

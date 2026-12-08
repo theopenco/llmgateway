@@ -58,6 +58,7 @@ const CAPABILITY_KEYS = [
 	"audio",
 	"tools",
 	"supportedToolChoices",
+	"requiresBase64Images",
 	"jsonOutput",
 	"jsonOutputSchema",
 	"reasoning",
