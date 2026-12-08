@@ -7,6 +7,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	EuResidencyError,
 	InvalidFileContentError,
 	RequestError,
 	UnsupportedAudioFormatError,
@@ -51,6 +52,7 @@ import { ProviderKeyRateLimitError } from "./lib/provider-key-rate-limit.js";
 import { mcpHandler } from "./mcp/mcp.js";
 import { registerMcpOAuthRoutes } from "./mcp/oauth.js";
 import { corsMiddleware } from "./middleware/cors.js";
+import { euRegionMiddleware } from "./middleware/eu-region.js";
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
 import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
@@ -60,6 +62,7 @@ import { moderationsRoute } from "./moderations/route.js";
 import { ocrRoute } from "./ocr/route.js";
 import { realtimeClientSecretsRoute } from "./realtime/client-secrets-route.js";
 import { rerankRoute } from "./rerank/route.js";
+import { conversations } from "./responses/conversations.js";
 import { responses } from "./responses/responses.js";
 import { searchRoute } from "./search/route.js";
 import { speechRoute } from "./speech/route.js";
@@ -129,6 +132,7 @@ app.use("*", tracingMiddleware);
 app.use("*", requestLifecycleMiddleware);
 app.use("*", honoRequestLogger);
 app.use("*", corsMiddleware);
+app.use("*", euRegionMiddleware);
 
 // Shed excess inference load early so each pod fast-fails with a retryable
 // 529 instead of piling up unbounded connections. Only inference endpoints
@@ -157,7 +161,8 @@ app.use("*", requestDecompressionMiddleware);
 // Excludes /oauth endpoints which accept form-urlencoded or JSON
 // Excludes /v1/images endpoints which accept multipart/form-data for file uploads
 // Excludes /v1/audio/transcriptions which accepts multipart/form-data audio uploads
-// Excludes /v1/files (multipart uploads) and batch cancellation (no body)
+// Excludes /v1/files (multipart uploads), batch and response cancellation
+// (no body) and conversation creation (optional body)
 app.use("*", async (c, next) => {
 	if (
 		c.req.method === "POST" &&
@@ -166,7 +171,8 @@ app.use("*", async (c, next) => {
 		!c.req.path.startsWith("/v1/images") &&
 		!c.req.path.startsWith("/v1/audio/transcriptions") &&
 		c.req.path !== "/v1/files" &&
-		!/^\/v1\/batches\/[^/]+\/cancel$/.test(c.req.path)
+		c.req.path !== "/v1/conversations" &&
+		!/^\/v1\/(batches|responses)\/[^/]+\/cancel$/.test(c.req.path)
 	) {
 		const contentType = c.req.header("Content-Type");
 		if (!contentType || !contentType.includes("application/json")) {
@@ -201,6 +207,19 @@ app.onError((error, c) => {
 			providerTarget: error.providerTarget,
 		});
 		return renderGatewayError(c, 400, error.message);
+	}
+
+	// EU mode refused a non-EU upstream on a path without its own mapping.
+	if (error instanceof EuResidencyError) {
+		logger.warn("EU residency gate refused an upstream", {
+			message: error.message,
+		});
+		return renderGatewayError(
+			c,
+			400,
+			"The requested model has no EU-hosted deployment available on eu.llmgateway.io",
+			"model_not_available_in_region",
+		);
 	}
 
 	if (error instanceof RequestError) {
@@ -399,6 +418,7 @@ v1.route("/decisions", decisionsRoute);
 v1.route("/systemone", systemoneRoute);
 v1.route("/messages", anthropic);
 v1.route("/responses", responses);
+v1.route("/conversations", conversations);
 v1.route("/audio/speech", speechRoute);
 v1.route("/audio/transcriptions", transcriptionsRoute);
 v1.route("/realtime", realtimeClientSecretsRoute);

@@ -175,7 +175,7 @@ export default function CodingAgents({
 					</p>
 				</div>
 				{agentStats.length > 0 && (
-					<div className="hidden items-center gap-2 text-xs text-muted-foreground sm:flex">
+					<div className="hidden shrink-0 items-center gap-2 whitespace-nowrap text-xs text-muted-foreground sm:flex">
 						<span>{agentStats.length} active</span>
 						<span className="text-border">·</span>
 						<span>{formatNumber(totalRequests)} requests</span>
@@ -187,7 +187,7 @@ export default function CodingAgents({
 				)}
 			</div>
 			{isLoading ? (
-				<div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+				<div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
 					{[0, 1, 2].map((i) => (
 						<div
 							key={i}
@@ -198,7 +198,7 @@ export default function CodingAgents({
 			) : agentStats.length === 0 ? (
 				<AgentsEmpty hadError={!!error} />
 			) : (
-				<div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+				<div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
 					{agentStats.map((stats) => (
 						<AgentCard
 							key={stats.agent.id}

@@ -72,6 +72,7 @@ function draftModelTarget(
 		audio: model.audio,
 		tools: model.tools,
 		supportedToolChoices: model.supportedToolChoices,
+		requiresBase64Images: model.requiresBase64Images,
 		jsonOutput: model.jsonOutput,
 		jsonOutputSchema: model.jsonOutputSchema,
 		reasoning: model.reasoning,

@@ -28,7 +28,7 @@ Each row has actions to:
 - Add personal IAM rules
 - Remove them from the organization
 
-Personal IAM rules apply to every key created by that member. A key can narrow those rules, but cannot expand access beyond them. See [Member-level IAM rules](/features/api-keys#member-level-iam-rules) for rule behavior and [Member IAM rules](/features/master-keys#member-iam-rules) for the management API.
+Personal IAM rules apply to every key created by that member. A key can narrow those rules, but cannot expand access beyond them. See [Member-level IAM rules](/features/api-keys#member-level-iam-rules) for rule behavior and [Member IAM rules](/features/master-keys#member-iam-rules) for the management API. Member and team budgets can also be managed with [master keys](/features/master-keys#member-and-team-budgets).
 
 ### Roles
 
@@ -90,6 +90,8 @@ Click **Create team**, give it a unique name, then click **Open** to configure i
 | **Per-developer budget ceilings** | Caps each developer's active keys, lifetime spend, and recurring spend. Personal and API-key limits may be stricter.                         |
 | **Developers**                    | Assigns, moves, or unassigns Developers. A move replaces the previous team's policy immediately.                                             |
 | **IAM policy**                    | Adds shared model, provider, pricing, or IP rules. Member and API-key rules run afterward and can only narrow access.                        |
+
+Team budgets can also be read and changed through the [master key API](/features/master-keys#member-and-team-budgets).
 
 Unassigning a developer restores their personal project, IAM, and budget settings. Unassign every developer before deleting a team.
 

@@ -402,7 +402,7 @@ function AgentDetailBody({
 		{
 			refetchOnWindowFocus: false,
 			staleTime: 60_000,
-			initialPageParam: undefined,
+			initialPageParam: "",
 			getNextPageParam: (lastPage) => {
 				return lastPage?.pagination?.hasMore
 					? lastPage.pagination.nextCursor
