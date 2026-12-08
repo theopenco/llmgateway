@@ -252,6 +252,20 @@ describe("Responses principals", () => {
 			expect(state.forward).not.toHaveBeenCalled();
 		},
 	);
+	it("rejects SDK background responses because they need storage", async () => {
+		session();
+		const response = await request(
+			"/",
+			{ model: "gpt-4o", input: "hi", background: true },
+			"https://allowed.example",
+		);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error: { code: "invalid_request" },
+		});
+		expect(state.forward).not.toHaveBeenCalled();
+		expect(state.store).not.toHaveBeenCalled();
+	});
 	it("does not store SDK responses that omit store", async () => {
 		session();
 		state.forward.mockResolvedValueOnce(chatCompletion());
@@ -473,7 +487,19 @@ describe("Responses principals", () => {
 						]),
 					}),
 					"project",
+					expect.any(Object),
 				);
+				// Only the compaction item is the gateway's; the echoed user
+				// message is the caller's own and is not stored by its id.
+				const { isGeneratedOutput } = state.store.mock.calls[0]![3] as {
+					isGeneratedOutput: (item: unknown) => boolean;
+				};
+				expect(isGeneratedOutput({ type: "compaction", id: "cmp_1" })).toBe(
+					true,
+				);
+				expect(
+					isGeneratedOutput({ type: "message", id: "msg_1", role: "user" }),
+				).toBe(false);
 			}
 		},
 	);
