@@ -135,7 +135,14 @@ We keep personal data only as long as necessary for the purposes it was collecte
 - **Flagged content** (see [Section 2c](#c-ai-request-data-customer-data)): kept encrypted and generally deleted automatically **90 days** after it was flagged. When we report it to NCMEC, we keep it for **one year after the report**, as 18 U.S.C. § 2258A requires. We may keep a copy longer where the law requires it, or where reasonably necessary to investigate abuse, to protect the Service, our AI providers, or others from harm, or to establish, exercise, or defend legal claims. This applies even if you delete your account.
 - **Billing and accounting records** (purchases of credits, payments, invoices, and the transaction history of credits bought and spent): retained for **10 years** to comply with applicable tax and accounting law, even after account deletion, after which they are deleted or anonymized.
 
-Where we retain billing records after account deletion, we restrict processing of that data to what the law requires and anonymize personal identifiers not needed for the accounting record.
+Where we retain billing records after account deletion, we restrict processing of that data to what the law requires and anonymize personal identifiers not needed for the accounting record. Concretely, when you delete your account:
+
+- Your user record, sessions, API keys, passkeys and chats are **hard-deleted**.
+- Any organization you were the last member of is **closed**: its subscriptions are cancelled, its Stripe customer record — including the name, email and billing address Stripe held — is **deleted at Stripe**, and its display name, billing contact email and logo are **overwritten with placeholders**.
+- The current email address on your account is **removed** from failed-payment entries. For organizations closed with your account, historical contact addresses are removed too. Historical addresses in organizations that remain active may need a separate review to identify the records; contact us if this applies to your request.
+- For these retained billing entries, the accounting record is kept for the statutory period described above: the amounts, dates and currencies of the transactions, and the "bill to" identity that appears on the invoices we issued — the billing company name, billing address and tax identifier you supplied. Invoice law requires the recipient's identity on the document, so these are retained rather than anonymized.
+
+Processor-side cleanup can fail independently of local deletion. Unresolved processor records and historical address attribution require separately verified follow-up; the account action alone does not confirm completion of every erasure request. These implementation limits do not remove the applicable legal obligations.
 
 ---
 
@@ -166,7 +173,12 @@ Depending on your location, you may have the right to:
 - Object to or restrict certain processing activities
 - Opt out of marketing and other optional email
 
-You can exercise these rights by emailing **[contact@llmgateway.io](mailto:contact@llmgateway.io)**. We will respond within the timeframe required by applicable law and may need to verify your identity first. You will not be discriminated against for exercising your rights.
+Two of these are self-serve and take effect immediately, without waiting on us:
+
+- **Download your data.** Go to **Settings → Account → Download Your Data** for a machine-readable JSON copy of your profile, organization memberships, API key details, chats, playground history and preferences. For your own safety the file never contains credentials, and it lists everything that was withheld and why.
+- **Delete your account.** Go to **Settings → Account → Delete Account**. See [Data Retention](#7-data-retention) for exactly what is deleted and what we are legally required to keep.
+
+For anything else, email **[contact@llmgateway.io](mailto:contact@llmgateway.io)**. We will respond within the timeframe required by applicable law and may need to verify your identity first. You will not be discriminated against for exercising your rights.
 
 ### EU/UK (GDPR)
 
@@ -204,7 +216,13 @@ If you do not want your requests routed through stealth or undisclosed providers
 
 ## 11. International Transfers
 
-Data may be processed and stored on servers located in the **European Union or the United States**, and may be transferred to AI providers and sub-processors in other countries. Where we transfer personal data internationally, we use appropriate safeguards required by applicable law, such as the **Standard Contractual Clauses (SCCs)** or equivalent mechanisms, to protect your data.
+Data may be processed and stored on servers located in the **European Union or the United States**, and may be transferred to AI providers and sub-processors in other countries.
+
+**The safeguard depends on the recipient and processing.** Operational sub-processors require an applicable transfer mechanism, such as the **Standard Contractual Clauses (SCCs)** where needed. A published agreement alone does not establish that it is in force for our account. We do not represent that contractual safeguards have been confirmed for every operational sub-processor. Encryption in transit does not replace the required transfer mechanism.
+
+For the **AI providers you route to, this is provider-specific and in several cases unresolved.** Several are headquartered in countries with no EU adequacy decision, and we do not have SCCs executed with them. We are not representing that an Article 46 safeguard is in place for every provider you can select, because it is not. Each provider's headquarters and GDPR posture is shown on our [Provider Information page](https://llmgateway.io/legal/providers), and the current position is described on our [Sub-processor page](https://llmgateway.io/legal/sub-processors).
+
+You can restrict where your requests are allowed to go under **Compliance** in your organization dashboard: require GDPR-compliant providers, block providers that train on or log prompts, block undisclosed providers, and limit routing to chosen provider headquarters. Requests that no compliant provider can serve are rejected rather than routed elsewhere. **These controls are available on every plan**, and they are off until you enable them. **If you submit personal data of EU/UK data subjects, send it only to providers whose documented safeguard you have reviewed and accepted — set a compliance policy so that is enforced rather than left to convention.**
 
 ---
 

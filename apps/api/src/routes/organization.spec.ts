@@ -579,7 +579,7 @@ describe("organization route", () => {
 		expect((await patchCountries()).status).toBe(200);
 	});
 
-	test("non-enterprise orgs can clear a leftover compliance policy but not enable one", async () => {
+	test("non-enterprise orgs can clear a leftover compliance policy and enable only data-protection controls", async () => {
 		// The gateway enforces enabled policies fail-closed regardless of plan,
 		// so a downgraded org must still be able to turn its policy off.
 		await db
@@ -597,10 +597,47 @@ describe("organization route", () => {
 				Cookie: token,
 			},
 			body: JSON.stringify({
-				providerCompliancePolicy: { enabled: true, requireGdpr: true },
+				providerCompliancePolicy: { enabled: true, requireSoc2: true },
 			}),
 		});
 		expect(enableResponse.status).toBe(403);
+
+		// The data-protection subset is configurable on every plan.
+		const dataProtectionResponse = await app.request("/orgs/test-org-id", {
+			method: "PATCH",
+			headers: {
+				"Content-Type": "application/json",
+				Cookie: token,
+			},
+			body: JSON.stringify({
+				providerCompliancePolicy: {
+					enabled: true,
+					requireGdpr: true,
+					allowedCountries: ["US"],
+				},
+			}),
+		});
+		expect(dataProtectionResponse.status).toBe(200);
+		expect(
+			(
+				await db.query.organization.findFirst({
+					where: { id: { eq: "test-org-id" } },
+				})
+			)?.providerCompliancePolicy,
+		).toMatchObject({ enabled: true, requireGdpr: true });
+
+		// Disabling a policy that still carries enterprise-only keys stays allowed.
+		const disableResponse = await app.request("/orgs/test-org-id", {
+			method: "PATCH",
+			headers: {
+				"Content-Type": "application/json",
+				Cookie: token,
+			},
+			body: JSON.stringify({
+				providerCompliancePolicy: { enabled: false, requireSoc2: true },
+			}),
+		});
+		expect(disableResponse.status).toBe(200);
 
 		const clearResponse = await app.request("/orgs/test-org-id", {
 			method: "PATCH",
@@ -618,6 +655,35 @@ describe("organization route", () => {
 				})
 			)?.providerCompliancePolicy,
 		).toBeNull();
+	});
+
+	test("enterprise orgs without the compliance feature keep only data-protection controls", async () => {
+		vi.stubEnv("HOSTED", "true");
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise", enterpriseFeatures: ["sso"] })
+			.where(eq(tables.organization.id, "test-org-id"));
+		const patch = async (providerCompliancePolicy: object) =>
+			await app.request("/orgs/test-org-id", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify({ providerCompliancePolicy }),
+			});
+
+		expect((await patch({ enabled: true, requireGdpr: true })).status).toBe(
+			200,
+		);
+		const denied = await patch({ enabled: true, requireSoc2: true });
+		expect(denied.status).toBe(403);
+		expect((await denied.json()).message).toContain("requireSoc2");
+
+		await db
+			.update(tables.organization)
+			.set({ enterpriseFeatures: ["sso", "compliance"] })
+			.where(eq(tables.organization.id, "test-org-id"));
+		expect((await patch({ enabled: true, requireSoc2: true })).status).toBe(
+			200,
+		);
 	});
 
 	test("DevPass organizations reject other compliance settings even on an enterprise plan", async () => {
