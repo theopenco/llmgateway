@@ -91,7 +91,7 @@ GPT Image 2.6 Sunburst and Flare support `output_format: "gif"` on generations a
 
 ### SVG output
 
-GPT Image 2.6 (`openai/gpt-image-2.6-sunburst` and `openai/gpt-image-2.6-flare`) returns vector graphics when you set `output_format: "svg"`. Use it for icons, logos, stickers, and illustrations that need editable paths, shapes, and colors.
+GPT Image 2.6 (`openai/gpt-image-2.6-sunburst` and `openai/gpt-image-2.6-flare`) returns vector graphics when you set `output_format: "svg"`. `gemini-nano-banana-3` returns a layered SVG with editable text for the same field; see [gemini-nano-banana-3](#gemini-nano-banana-3). Use it for icons, logos, stickers, and illustrations that need editable paths, shapes, and colors.
 
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/images/generations" \
@@ -225,6 +225,8 @@ Use a PNG under the current image upload limit, with the same dimensions as the 
 ### Transparency
 
 On `/v1/images/edits` and in chat `image_config`, `background`, `output_format`, and `output_compression` are sent to OpenAI and Azure, which return a `4xx` for values the model does not support. `/v1/images/generations` accepts `output_format` and `output_compression` but not `background`. For a transparent image, use `openai/gpt-image-2.5-sunburst` or `openai/gpt-image-2.5-flare` with `background: "transparent"` and `output_format: "png"` or `"webp"`.
+
+`gemini-nano-banana-3` also takes `background` natively, on every image endpoint and in chat `image_config`.
 
 Other providers do not receive these as parameters. `/v1/images/edits` adds them to the prompt instead, so their output can be opaque. When a request sets `output_format`, the response reports the format the provider returned if the gateway can detect it, and otherwise omits the field.
 
@@ -689,12 +691,13 @@ Each image provider entry in [`GET /v1/models`](/v1_models) lists what that mapp
 
 Available Google models:
 
-| Model                    | Description                                                                                    |
-| ------------------------ | ---------------------------------------------------------------------------------------------- |
-| `gemini-3-pro-image`     | Gemini 3 Pro with native image generation. Supports aspect ratios and 1K–4K sizes.             |
-| `gemini-3.1-flash-image` | Gemini 3.1 Flash with native image generation. Supports 0.5K–4K sizes (default 1K).            |
-| `gemini-nano-banana-2.1` | Nano Banana 2.1, the Flash-tier successor to Nano Banana 2. Supports 1K–4K sizes (default 1K). |
-| `gemini-2.5-flash-image` | Gemini 2.5 Flash Image (Nano Banana). Supports aspect ratios; always 1K, `image_size` ignored. |
+| Model                    | Description                                                                                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `gemini-3-pro-image`     | Gemini 3 Pro with native image generation. Supports aspect ratios and 1K–4K sizes.                                             |
+| `gemini-3.1-flash-image` | Gemini 3.1 Flash with native image generation. Supports 0.5K–4K sizes (default 1K).                                            |
+| `gemini-nano-banana-3`   | Nano Banana 3. Transparent backgrounds, layered SVG with editable text, consistent multi-turn edits, 1K–8K sizes (default 1K). |
+| `gemini-nano-banana-2.1` | Nano Banana 2.1, the Flash-tier successor to Nano Banana 2. Supports 1K–4K sizes (default 1K).                                 |
+| `gemini-2.5-flash-image` | Gemini 2.5 Flash Image (Nano Banana). Supports aspect ratios; always 1K, `image_size` ignored.                                 |
 
 #### gemini-3-pro-image
 
@@ -721,6 +724,38 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 | -------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `aspect_ratio` | string | The aspect ratio of the generated image. Options: `"1:1"`, `"2:3"`, `"3:2"`, `"3:4"`, `"4:3"`, `"4:5"`, `"5:4"`, `"9:16"`, `"16:9"`, `"21:9"` |
 | `image_size`   | string | The resolution of the generated image. Options: `"1K"` (1024x1024), `"2K"` (2048x2048), `"4K"` (4096x4096)                                    |
+
+#### gemini-nano-banana-3
+
+```bash
+curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-nano-banana-3",
+    "messages": [
+      {
+        "role": "user",
+        "content": "A die-cut sticker of an origami fox, bold outline"
+      }
+    ],
+    "image_config": {
+      "background": "transparent",
+      "image_size": "2K"
+    }
+  }'
+```
+
+| Parameter       | Type   | Description                                                                                                                                                                       |
+| --------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aspect_ratio`  | string | The aspect ratio of the generated image. Options: `"1:1"`, `"1:4"`, `"1:8"`, `"2:3"`, `"3:2"`, `"3:4"`, `"4:1"`, `"4:3"`, `"4:5"`, `"5:4"`, `"8:1"`, `"9:16"`, `"16:9"`, `"21:9"` |
+| `image_size`    | string | The resolution of the generated image. Options: `"1K"` (default), `"2K"`, `"4K"`, `"8K"`                                                                                          |
+| `background`    | string | `"transparent"` returns an RGBA PNG, `"opaque"` forces a solid background, `"auto"` (default) lets the model decide from the prompt and input                                     |
+| `output_format` | string | `"svg"` returns a layered SVG with editable text — see below                                                                                                                      |
+
+Send up to 14 input images to edit or combine them. Object isolation, layer decomposition, recoloring by hex code and font changes are driven by the prompt: describe the object to cut out, the layers to split a flat image into, or the color and font to apply.
+
+**Layered SVG.** Set `output_format: "svg"` on `/v1/images/generations` or `/v1/images/edits` (or `image_config.output_format` in chat) to get a self-contained SVG whose copy stays live `<text>` and whose elements are grouped in `<g>` layers, so you can rewrite, restyle or move each one. `data[0].b64_json` holds the SVG document; in chat completions the message carries both the SVG and a flattened PNG preview. `n` must be 1, the `svg` author options do not apply, and web search is not available for SVG requests. Layered SVG is billed at the model's normal text and image output rates.
 
 #### gemini-3.1-flash-image
 
