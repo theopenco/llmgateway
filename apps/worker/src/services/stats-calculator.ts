@@ -36,6 +36,7 @@ import { getLogRetentionCutoff } from "@llmgateway/shared/log-retention";
 
 import { calculateContentFilterErrorStatsForHour } from "./content-filter-error-stats-aggregator.js";
 import { calculateContentFilterStatsForHour } from "./content-filter-stats-aggregator.js";
+import { dropContentFilterVerdicts } from "./content-filter-verdicts.js";
 import {
 	excludeAirsideInference,
 	excludeGatewayContentFilterBlocks,
@@ -1824,10 +1825,17 @@ async function refreshHour(
 	try {
 		if (options.contentFilter !== false) {
 			await beginProgress("content-filter", targetHour);
-			contentFilterResult =
-				await calculateContentFilterStatsForHour(targetHour);
-			await calculateContentFilterErrorStatsForHour(targetHour);
+			contentFilterResult = await calculateContentFilterStatsForHour(
+				targetHour,
+				{ final: finalized },
+			);
+			await calculateContentFilterErrorStatsForHour(targetHour, {
+				final: finalized,
+			});
 			await recordProgress("content-filter", targetHour, finalized);
+			if (finalized) {
+				await dropContentFilterVerdicts(targetHour);
+			}
 		}
 	} catch (error) {
 		logger.error(

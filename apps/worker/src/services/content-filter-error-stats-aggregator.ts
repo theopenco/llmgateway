@@ -1,13 +1,14 @@
 import {
 	contentFilterHourlyErrorStats,
+	contentFilterVerdict,
 	db,
 	eq,
-	log,
 	sql,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getLogRetentionCutoff } from "@llmgateway/shared/log-retention";
 
+import { syncContentFilterVerdicts } from "./content-filter-verdicts.js";
 import { formatUTCTimestamp } from "./project-stats-aggregator.js";
 
 const UPSERT_CHUNK_SIZE = 1000;
@@ -34,12 +35,12 @@ type ContentFilterErrorStatsInsert =
  * Roll up one hour of failed moderation calls from
  * log.gatewayContentFilterEvaluation.moderationErrors into
  * contentFilterHourlyErrorStats, shadow classifiers' errors under their own
- * classifier. Scans a single hour of `log`, bounded by
- * created_at like the sibling content filter rollup. Provider retries copy the
- * evaluation onto every attempt, so each request's errors are counted once.
+ * classifier. Reads the hour's contentFilterVerdict rows like the sibling
+ * content filter rollup; each request's errors are counted once.
  */
 export async function calculateContentFilterErrorStatsForHour(
 	targetHour: Date,
+	options: { final?: boolean } = {},
 ) {
 	const start = new Date(targetHour);
 	start.setUTCMinutes(0, 0, 0);
@@ -48,56 +49,27 @@ export async function calculateContentFilterErrorStatsForHour(
 	}
 	const startUtc = formatUTCTimestamp(start);
 
+	await syncContentFilterVerdicts(start, options);
+
 	const result = await db.execute<ContentFilterErrorStatsRow>(sql`
-		with evaluations as (
-			select distinct on (${log.requestId}, ${log.organizationId}, ${log.projectId})
-				${log.requestId} as request_id,
-				${log.organizationId} as organization_id,
-				${log.projectId} as project_id,
-				${log.createdAt} as created_at,
-				${log.gatewayContentFilterEvaluation} as evaluation
-			from ${log}
-			where ${log.createdAt} >= ${startUtc}::timestamp
-				and ${log.createdAt} < ${startUtc}::timestamp + interval '1 hour'
-				and ${log.gatewayContentFilterEvaluation} is not null
-				and (
-					jsonb_typeof(${log.gatewayContentFilterEvaluation} -> 'moderationErrors') = 'array'
-					or jsonb_typeof(${log.gatewayContentFilterEvaluation} -> 'shadows') = 'array'
-				)
-			order by ${log.requestId}, ${log.organizationId}, ${log.projectId}, ${log.createdAt} desc
-		),
-		errors as (
+		with errors as (
 			select
 				organization_id,
 				project_id,
 				request_id,
 				created_at,
-				verdict.classifier,
-				coalesce(error ->> 'source', verdict.classifier) as source,
+				classifier,
+				coalesce(error ->> 'source', classifier) as source,
 				coalesce(error ->> 'kind', 'unexpected') as kind,
 				coalesce(error ->> 'inputType', '') as input_type,
 				coalesce((error ->> 'status')::int, 0) as status,
 				coalesce(error ->> 'code', '') as code,
 				coalesce(error ->> 'message', '') as message
-			from evaluations
-			-- The deciding classifier's errors, then each shadow classifier's.
-			cross join lateral (
-				select
-					coalesce(evaluation ->> 'classifier', 'openai') as classifier,
-					evaluation -> 'moderationErrors' as errors
-				union all
-				select shadow ->> 'classifier', shadow -> 'moderationErrors'
-				from jsonb_array_elements(
-					case
-						when jsonb_typeof(evaluation -> 'shadows') = 'array' then evaluation -> 'shadows'
-						else '[]'::jsonb
-					end
-				) as shadow
-				where shadow ->> 'classifier' is not null
-			) as verdict
-			cross join lateral jsonb_array_elements(
-				case when jsonb_typeof(verdict.errors) = 'array' then verdict.errors else '[]'::jsonb end
-			) as error
+			from ${contentFilterVerdict}
+			cross join lateral jsonb_array_elements(moderation_errors) as error
+			where ${contentFilterVerdict.hourTimestamp} = ${startUtc}::timestamp
+				and first_for_request
+				and moderation_errors is not null
 		)
 		select
 			organization_id,

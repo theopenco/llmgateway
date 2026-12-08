@@ -6,14 +6,15 @@ import {
 	contentFilterHourlyModelStats,
 	contentFilterHourlyScoreStats,
 	contentFilterHourlyStats,
+	contentFilterVerdict,
 	db,
 	eq,
-	log,
 	sql,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getLogRetentionCutoff } from "@llmgateway/shared/log-retention";
 
+import { syncContentFilterVerdicts } from "./content-filter-verdicts.js";
 import { formatUTCTimestamp } from "./project-stats-aggregator.js";
 
 const ONE_HOUR_MS = 60 * 60 * 1000;
@@ -95,6 +96,41 @@ const SCORE_BUCKET_COUNTS_SQL = sql.raw(
 	).join(", ")}]`,
 );
 
+// The three breakdowns of the counts. Per-request ones read the request's
+// first verdict row (`firsts`), the per-model one every row.
+const GRAINS = [
+	{
+		source: "firsts",
+		keys: "organization_id, project_id, classifier, role, internal_scope",
+		apiKey: "null::text",
+		model: "null::text",
+		provider: "null::text",
+		scope: "internal_scope",
+		byApiKey: false,
+		byModel: false,
+	},
+	{
+		source: "verdicts",
+		keys: "organization_id, project_id, used_model, used_provider, classifier, role, internal_scope",
+		apiKey: "null::text",
+		model: "used_model",
+		provider: "used_provider",
+		scope: "internal_scope",
+		byApiKey: false,
+		byModel: true,
+	},
+	{
+		source: "firsts",
+		keys: "organization_id, project_id, api_key_id, classifier, role",
+		apiKey: "api_key_id",
+		model: "null::text",
+		provider: "null::text",
+		scope: "null::text",
+		byApiKey: true,
+		byModel: false,
+	},
+] as const;
+
 function hourWindow(targetHour: Date) {
 	const start = new Date(targetHour);
 	start.setUTCMinutes(0, 0, 0);
@@ -109,9 +145,10 @@ function hourWindow(targetHour: Date) {
  * Roll up one hour of tiered content filter evaluations from
  * log.gatewayContentFilterEvaluation into per-(org, project) totals plus one
  * row per violated moderation category, and the same broken out by the model
- * that served the request and by the API key that sent it. Scans a single
- * hour of `log`, like the routing
- * telemetry rollup; the admin dashboard only reads the hourly rows.
+ * that served the request and by the API key that sent it. Reads the hour's
+ * contentFilterVerdict rows, copying only the `log` rows logged since the last
+ * pass (`final` recopies the hour once); the admin dashboard only reads the
+ * hourly rows.
  * Provider retries write one row per attempt under the same request id with
  * the evaluation copied onto each, so counts are per request id. Evaluations
  * whose moderation call failed never scored anything, so they are left out of
@@ -125,189 +162,79 @@ function hourWindow(targetHour: Date) {
  * `shadow` verdict is ignored.
  * The "all" rows also carry classifier durations, failed checks included.
  *
- * The same scan feeds contentFilterHourlyLatencyStats: the classifier's own
+ * The same rows feed contentFilterHourlyLatencyStats: the classifier's own
  * duration per classifier and internal scope, platform wide, once per request,
  * and contentFilterHourlyScoreStats: each verdict's highest score per category,
  * bucketed, platform wide, once per request.
  */
-export async function calculateContentFilterStatsForHour(targetHour: Date) {
+export async function calculateContentFilterStatsForHour(
+	targetHour: Date,
+	options: { final?: boolean } = {},
+) {
 	const { start, startUtc } = hourWindow(targetHour);
 	if (start < getLogRetentionCutoff()) {
 		return { rows: 0, modelRows: 0, apiKeyRows: 0 };
 	}
 
-	// One scan of the hour: both branches read the CTE, so Postgres materializes
-	// it, and each branch groups by (org, project), by the model and provider
-	// that served the request, and by the API key that sent it, via grouping
-	// sets. used_model and api_key_id are null on the rows not grouped by them.
-	// A retried request is counted once per model it touched; its retries share
-	// one API key.
+	await syncContentFilterVerdicts(start, options);
+
+	// Per-request counts read the request's first verdict row; per-model counts
+	// read every row, one per model the request touched. A retried request is
+	// counted once per model; its retries share one API key.
 	const result = await db.execute<ContentFilterStatsRow>(sql`
-		with evaluations as (
-			select
-				${log.requestId} as request_id,
-				${log.organizationId} as organization_id,
-				${log.projectId} as project_id,
-				${log.apiKeyId} as api_key_id,
-				${log.usedModel} as used_model,
-				${log.usedProvider} as used_provider,
-				evaluation.classifier,
-				evaluation.violation,
-				evaluation.action,
-				coalesce(evaluation.level, '') as level,
-				evaluation."categoryScores" as category_scores,
-				evaluation."matchedCategories" as matched_categories,
-				coalesce(evaluation."moderationFailed", false) as moderation_failed,
-				evaluation."durationMs" as duration_ms,
-				evaluation."internalScope" as internal_scope,
-				evaluation."classifierDurationMs" as classifier_duration_ms,
-				evaluation."classifierRequests" as classifier_requests,
-				evaluation."imageDurationMs" as image_duration_ms,
-				evaluation.shadows
-			from ${log}
-			cross join lateral jsonb_to_record(${log.gatewayContentFilterEvaluation}) as evaluation(
-				classifier text,
-				violation boolean,
-				action text,
-				level text,
-				"categoryScores" jsonb,
-				"matchedCategories" jsonb,
-				"moderationFailed" boolean,
-				"durationMs" double precision,
-				"internalScope" text,
-				"classifierDurationMs" double precision,
-				"classifierRequests" integer,
-				"imageDurationMs" double precision,
-				shadows jsonb
-			)
-			where ${log.createdAt} >= ${startUtc}::timestamp
-				and ${log.createdAt} < ${startUtc}::timestamp + interval '1 hour'
-				and ${log.gatewayContentFilterEvaluation} is not null
+		with verdicts as (
+			select * from ${contentFilterVerdict}
+			where ${contentFilterVerdict.hourTimestamp} = ${startUtc}::timestamp
 		),
-		verdicts as (
-			select
-				request_id,
-				organization_id,
-				project_id,
-				api_key_id,
-				used_model,
-				used_provider,
-				level,
-				case
-					when verdict.classifier = 'internal' then coalesce(verdict.scope, 'full')
-					else ''
-				end as internal_scope,
-				verdict.*,
-				-- Retries copy the evaluation onto every attempt: sum each request's
-				-- duration once overall and once per model it touched.
-				row_number() over (
-					partition by organization_id, project_id, request_id, verdict.role,
-						verdict.classifier
-				) = 1 as first_for_request,
-				row_number() over (
-					partition by organization_id, project_id, request_id, verdict.role,
-						verdict.classifier, used_model, used_provider
-				) = 1 as first_for_model
-			from evaluations
+		firsts as (
+			select * from verdicts where first_for_request
+		),
+		violations as (
+			select verdicts.*, category
+			from verdicts
 			cross join lateral (
-				select
-					coalesce(classifier, 'openai') as classifier,
-					'deciding' as role,
-					coalesce(violation, false) as violation,
-					action = 'blocked' as blocked,
-					matched_categories,
-					category_scores,
-					moderation_failed,
-					round(duration_ms)::bigint as duration_ms,
-					internal_scope as scope,
-					classifier_duration_ms,
-					classifier_requests,
-					image_duration_ms
-				union all
-				select
-					shadow ->> 'classifier',
-					'shadow',
-					coalesce((shadow ->> 'violation')::boolean, false),
-					false,
-					shadow -> 'matchedCategories',
-					shadow -> 'categoryScores',
-					coalesce((shadow ->> 'moderationFailed')::boolean, false),
-					round((shadow ->> 'durationMs')::double precision)::bigint,
-					shadow ->> 'internalScope',
-					(shadow ->> 'classifierDurationMs')::double precision,
-					(shadow ->> 'classifierRequests')::integer,
-					(shadow ->> 'imageDurationMs')::double precision
-				from jsonb_array_elements(
-					case when jsonb_typeof(shadows) = 'array' then shadows else '[]'::jsonb end
-				) as shadow
-				where shadow ->> 'classifier' is not null
-			) as verdict
+				select distinct category
+				from jsonb_array_elements_text(
+					case when jsonb_typeof(matched_categories) = 'array' then matched_categories else '[]'::jsonb end
+				) as category
+			) as categories
+			where violation
 		)
-		select
-			organization_id,
-			project_id,
-			api_key_id,
-			used_model,
-			used_provider,
-			${CONTENT_FILTER_STATS_ALL_CATEGORY} as category,
-			classifier,
-			role,
-			internal_scope,
-			count(distinct request_id) filter (where violation or not moderation_failed)::int as sampled_count,
-			count(distinct request_id) filter (where violation)::int as violation_count,
-			count(distinct request_id) filter (where blocked)::int as blocked_count,
-			coalesce(
-				case when grouping(used_model) = 1
-					then sum(duration_ms) filter (where first_for_request)
-					else sum(duration_ms) filter (where first_for_model)
-				end,
-				0
-			)::bigint as duration_sum_ms,
-			count(distinct request_id) filter (where duration_ms is not null)::int as duration_count,
-			max(duration_ms)::int as duration_max_ms,
-			grouping(api_key_id) = 0 as by_api_key,
-			grouping(used_model) = 0 as by_model,
-			null::jsonb as latency,
-			null::text as level,
-			null::int[] as score_buckets
-		from verdicts
-		group by grouping sets (
-			(organization_id, project_id, classifier, role, internal_scope),
-			(organization_id, project_id, used_model, used_provider, classifier, role, internal_scope),
-			(organization_id, project_id, api_key_id, classifier, role)
-		)
-		union all
-		select
-			organization_id,
-			project_id,
-			api_key_id,
-			used_model,
-			used_provider,
-			category,
-			classifier,
-			role,
-			internal_scope,
-			0 as sampled_count,
-			count(distinct request_id)::int as violation_count,
-			0 as blocked_count,
-			0::bigint as duration_sum_ms,
-			0 as duration_count,
-			null::int as duration_max_ms,
-			grouping(api_key_id) = 0 as by_api_key,
-			grouping(used_model) = 0 as by_model,
-			null::jsonb as latency,
-			null::text as level,
-			null::int[] as score_buckets
-		from verdicts
-		cross join lateral jsonb_array_elements_text(
-			coalesce(matched_categories, '[]'::jsonb)
-		) as category
-		where violation
-		group by grouping sets (
-			(organization_id, project_id, classifier, role, internal_scope, category),
-			(organization_id, project_id, used_model, used_provider, classifier, role, internal_scope, category),
-			(organization_id, project_id, api_key_id, classifier, role, category)
-		)
+		${sql.join(
+			GRAINS.flatMap((grain) => [
+				sql.raw(`
+					select
+						organization_id, project_id, ${grain.apiKey} as api_key_id,
+						${grain.model} as used_model, ${grain.provider} as used_provider,
+						'${CONTENT_FILTER_STATS_ALL_CATEGORY}' as category, classifier, role,
+						${grain.scope} as internal_scope,
+						count(*) filter (where violation or not moderation_failed)::int as sampled_count,
+						count(*) filter (where violation)::int as violation_count,
+						count(*) filter (where blocked)::int as blocked_count,
+						coalesce(sum(duration_ms), 0)::bigint as duration_sum_ms,
+						count(duration_ms)::int as duration_count,
+						max(duration_ms)::int as duration_max_ms,
+						${grain.byApiKey} as by_api_key, ${grain.byModel} as by_model,
+						null::jsonb as latency, null::text as level, null::int[] as score_buckets
+					from ${grain.source}
+					group by ${grain.keys}
+				`),
+				sql.raw(`
+					select
+						organization_id, project_id, ${grain.apiKey} as api_key_id,
+						${grain.model} as used_model, ${grain.provider} as used_provider,
+						category, classifier, role, ${grain.scope} as internal_scope,
+						0 as sampled_count, count(*)::int as violation_count, 0 as blocked_count,
+						0::bigint as duration_sum_ms, 0 as duration_count, null::int as duration_max_ms,
+						${grain.byApiKey} as by_api_key, ${grain.byModel} as by_model,
+						null::jsonb as latency, null::text as level, null::int[] as score_buckets
+					from violations
+					${grain.source === "firsts" ? "where first_for_request" : ""}
+					group by ${grain.keys}, category
+				`),
+			]),
+			sql.raw(" union all "),
+		)}
 		union all
 		select
 			'' as organization_id,
@@ -345,8 +272,8 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 			) as latency,
 			null::text as level,
 			null::int[] as score_buckets
-		from verdicts
-		where first_for_request and classifier_duration_ms is not null
+		from firsts
+		where classifier_duration_ms is not null
 		-- Not split by role: a classifier never both decides and shadows a request.
 		group by classifier, internal_scope
 		union all
@@ -375,7 +302,7 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 		from (
 			select score.category, classifier, role, internal_scope, level, score.bucket,
 				count(*) as scores
-			from verdicts
+			from firsts
 			cross join lateral (
 				select entry.key as category, ${SCORE_BUCKET_SQL} as bucket
 				from jsonb_each(
@@ -383,7 +310,6 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 				) as entry
 				where jsonb_typeof(entry.value) = 'number'
 			) as score
-			where first_for_request
 			group by score.category, classifier, role, internal_scope, level, score.bucket
 		) as score_counts
 		group by category, classifier, role, internal_scope, level
