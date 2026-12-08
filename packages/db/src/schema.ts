@@ -4,6 +4,7 @@ import {
 	boolean,
 	check,
 	decimal,
+	doublePrecision,
 	index,
 	integer,
 	json,
@@ -5029,6 +5030,57 @@ export const contentFilterHourlyErrorStats = snakeCase.table(
 		index("content_filter_hourly_error_stats_org_ts_idx").on(
 			table.organizationId,
 			table.hourTimestamp,
+		),
+	],
+);
+
+// Staging copy of the verdicts in log.gatewayContentFilterEvaluation, one row
+// per (hour, request, classifier, role, model, provider), so the hourly content
+// filter rollups never rescan `log`. The worker copies only rows logged since
+// its last pass, recopies the hour once after it settles to pick up late rows,
+// then deletes the hour. Verdict fields are the same on every retry of a
+// request; createdAt is the latest attempt on that model.
+export const contentFilterVerdict = snakeCase.table(
+	"content_filter_verdict",
+	{
+		hourTimestamp: timestamp().notNull(),
+		organizationId: text().notNull(),
+		projectId: text().notNull(),
+		requestId: text().notNull(),
+		classifier: text().notNull(),
+		role: text({ enum: contentFilterStatsRoles }).notNull(),
+		usedModel: text().notNull(),
+		usedProvider: text().notNull(),
+		apiKeyId: text().notNull(),
+		createdAt: timestamp().notNull(),
+		// One row per request, classifier and role in the hour; per-request
+		// counts read only these.
+		firstForRequest: boolean().notNull(),
+		internalScope: text().notNull(),
+		level: text().notNull(),
+		violation: boolean().notNull(),
+		blocked: boolean().notNull(),
+		moderationFailed: boolean().notNull(),
+		durationMs: bigint({ mode: "number" }),
+		classifierDurationMs: doublePrecision(),
+		classifierRequests: integer(),
+		imageDurationMs: doublePrecision(),
+		// Set on violations only.
+		matchedCategories: jsonb().$type<string[]>(),
+		// Set on firstForRequest rows only.
+		categoryScores: jsonb().$type<Record<string, unknown>>(),
+		moderationErrors: jsonb().$type<Record<string, unknown>[]>(),
+	},
+	(table) => [
+		uniqueIndex("content_filter_verdict_key_idx").on(
+			table.hourTimestamp,
+			table.organizationId,
+			table.projectId,
+			table.requestId,
+			table.classifier,
+			table.role,
+			table.usedModel,
+			table.usedProvider,
 		),
 	],
 );
