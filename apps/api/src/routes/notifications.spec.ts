@@ -38,7 +38,7 @@ describe("notifications API", () => {
 		expect(response.status).toBe(200);
 		const { email, preferences } = await response.json();
 		expect(email).toBe("admin@example.com");
-		expect(preferences).toHaveLength(10);
+		expect(preferences).toHaveLength(11);
 		expect(
 			preferences
 				.filter((p: { inApp: boolean | null }) => p.inApp)
