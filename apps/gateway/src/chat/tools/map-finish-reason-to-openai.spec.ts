@@ -21,4 +21,12 @@ describe("mapFinishReasonToOpenai", () => {
 		);
 		expect(mapFinishReasonToOpenai(null, "aws-bedrock")).toBe("stop");
 	});
+
+	test.each([
+		["mistral", "model_length", "length"],
+		["zai", "sensitive", "content_filter"],
+		["novita", "sensitive", "content_filter"],
+	])("maps %s %s to %s", (provider, raw, expected) => {
+		expect(mapFinishReasonToOpenai(raw, provider)).toBe(expected);
+	});
 });
