@@ -647,6 +647,42 @@ describe("streaming conversion", () => {
 		return parts;
 	}
 
+	test("keeps two calls apart when the second reuses the first's index", () => {
+		const call = (id: string, args: string) => ({
+			choices: [
+				{
+					delta: {
+						tool_calls: [
+							{ index: 0, id, function: { name: "weather", arguments: args } },
+						],
+					},
+				},
+			],
+		});
+		const parts = run([
+			call("call_first", '{"city":"Rome"}'),
+			call("call_second", ""),
+			{
+				choices: [
+					{
+						delta: {
+							tool_calls: [
+								{ index: 0, function: { arguments: '{"city":"Oslo"}' } },
+							],
+						},
+					},
+				],
+			},
+		]);
+
+		expect(
+			parts.filter((part) => "type" in part && part.type === "tool-call"),
+		).toMatchObject([
+			{ toolCallId: "call_first", input: '{"city":"Rome"}' },
+			{ toolCallId: "call_second", input: '{"city":"Oslo"}' },
+		]);
+	});
+
 	test("brackets text with start/end and emits a terminal finish part", () => {
 		const parts = run([
 			{ id: "cmpl-1", model: "claude-sonnet-5", created: 1, choices: [{}] },

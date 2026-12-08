@@ -2772,3 +2772,29 @@ describe("Gemini signature deltas in Responses streams", () => {
 		});
 	});
 });
+
+describe("streaming tool calls with a reused index", () => {
+	it("keeps the second call as its own function_call item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const send = (toolCall: object) =>
+			processStreamChunk(
+				{ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] },
+				state,
+			);
+
+		send({
+			id: "call_first",
+			function: { name: "get_weather", arguments: '{"city":"Rome"}' },
+		});
+		send({
+			id: "call_second",
+			function: { name: "get_weather", arguments: "" },
+		});
+		send({ function: { arguments: '{"city":"Oslo"}' } });
+
+		expect(buildFinalOutputItems(state)).toMatchObject([
+			{ call_id: "call_first", arguments: '{"city":"Rome"}' },
+			{ call_id: "call_second", arguments: '{"city":"Oslo"}' },
+		]);
+	});
+});

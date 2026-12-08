@@ -1524,6 +1524,7 @@ anthropic.openapi(messages, async (c) => {
 				let currentTextBlockIndex: number | null = null;
 				let currentThinkingBlockIndex: number | null = null;
 				const toolCallBlockIndex = new Map<number, number>();
+				const toolCallUpstreamId = new Map<number, string>();
 				let currentEventType: string | null = null;
 				let stopReason: string | null = null;
 				// Routing metadata from the inner final usage chunk.
@@ -2136,7 +2137,19 @@ anthropic.openapi(messages, async (c) => {
 										}
 
 										let blockIndex = toolCallBlockIndex.get(toolCall.index);
-										if (blockIndex === undefined) {
+										// Some upstreams reuse an index for another call,
+										// announced by a new id and its function name.
+										const upstreamId = toolCallUpstreamId.get(toolCall.index);
+										const reusesIndex =
+											!!toolCall.id &&
+											!!toolCall.function?.name &&
+											!!upstreamId &&
+											toolCall.id !== upstreamId;
+										if (toolCall.id && (reusesIndex || !upstreamId)) {
+											toolCallUpstreamId.set(toolCall.index, toolCall.id);
+										}
+
+										if (blockIndex === undefined || reusesIndex) {
 											blockIndex = contentBlocks.length;
 											toolCallBlockIndex.set(toolCall.index, blockIndex);
 											const id = toolCall.id ?? `tool_${toolCall.index}`;

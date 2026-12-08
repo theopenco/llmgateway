@@ -44,6 +44,7 @@ interface ChatStreamChunk {
 
 interface ToolCallState {
 	id: string;
+	upstreamId?: string;
 	name: string;
 	args: string;
 	started: boolean;
@@ -56,7 +57,10 @@ export interface StreamingPartsState {
 	responseMetadataSent: boolean;
 	textBlockId: string | null;
 	reasoningBlockId: string | null;
-	toolCalls: Map<number, ToolCallState>;
+	/** Every tool call of the stream, in the order it was opened. */
+	toolCalls: ToolCallState[];
+	/** The call that currently owns each upstream `index`. */
+	toolCallsByIndex: Map<number, ToolCallState>;
 	seenSourceUrls: Set<string>;
 	collectedSources: SourcePart[];
 	webSearchToolCallId: string | null;
@@ -86,7 +90,8 @@ export function createStreamingPartsState({
 		responseMetadataSent: false,
 		textBlockId: null,
 		reasoningBlockId: null,
-		toolCalls: new Map(),
+		toolCalls: [],
+		toolCallsByIndex: new Map(),
 		seenSourceUrls: new Set(),
 		collectedSources: [],
 		webSearchToolCallId: null,
@@ -235,19 +240,29 @@ export function processChatChunk(
 
 	for (const [position, toolCall] of (delta.tool_calls ?? []).entries()) {
 		const index = toolCall.index ?? position;
-		let existing = state.toolCalls.get(index);
+		let existing = state.toolCallsByIndex.get(index);
 
-		if (!existing) {
+		// Some upstreams reuse an index for another call, announced by a new id
+		// and its function name.
+		const reusesIndex =
+			!!toolCall.id &&
+			!!toolCall.function?.name &&
+			!!existing?.upstreamId &&
+			toolCall.id !== existing.upstreamId;
+
+		if (!existing || reusesIndex) {
 			existing = {
 				id: toolCall.id ?? shortid(24),
 				name: toolCall.function?.name ?? "",
 				args: "",
 				started: false,
 			};
-			state.toolCalls.set(index, existing);
+			state.toolCalls.push(existing);
+			state.toolCallsByIndex.set(index, existing);
 		}
 		if (toolCall.id) {
 			existing.id = toolCall.id;
+			existing.upstreamId = toolCall.id;
 		}
 		if (toolCall.function?.name) {
 			existing.name = toolCall.function.name;
@@ -297,7 +312,7 @@ export function finalizeStream(state: StreamingPartsState): Part[] {
 	closeReasoning(state, parts);
 	closeText(state, parts);
 
-	for (const toolCall of state.toolCalls.values()) {
+	for (const toolCall of state.toolCalls) {
 		if (!toolCall.started) {
 			// Name never arrived (truncated stream); there is nothing the client
 			// could execute, so the call is dropped rather than emitted nameless.
