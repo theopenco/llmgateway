@@ -1,8 +1,8 @@
-import { imageFormatFromBase64, imageMimeType } from "@/lib/image-format.js";
-
 import {
 	billedServerToolUseCount,
 	fromConverseReasoningContent,
+	imageFormatFromBase64,
+	imageMimeType,
 	pairedServerToolBlocks,
 	sealAnthropicThinkingBlock,
 	toAnthropicReasoningDetail,

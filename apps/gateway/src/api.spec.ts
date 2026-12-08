@@ -146,6 +146,38 @@ describe("api", () => {
 		expect(JSON.stringify(json)).toContain("/v1/audio/speech");
 	});
 
+	test.each([
+		["openai/gpt-4o-transcribe", "/v1/realtime"],
+		["elevenlabs/scribe-v3-live", "/v1/realtime"],
+		["xai/grok-stt-1-0", "/v1/audio/transcriptions"],
+	])(
+		"/v1/chat/completions rejects transcription model %s with a pointer to %s",
+		async (model, endpoint) => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model,
+					messages: [{ role: "user", content: "Hello there" }],
+				}),
+			});
+
+			expect(res.status).toBe(400);
+			expect(JSON.stringify(await res.json())).toContain(`${endpoint} `);
+		},
+	);
+
 	test("/v1/images/generations is blocked for dev-plan orgs", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "token-id",

@@ -27,6 +27,7 @@ const state = vi.hoisted(() => ({
 	wallet: { id: "wallet", status: "active", balance: "1", mode: "live" },
 	stored: vi.fn(),
 	store: vi.fn(),
+	deleted: vi.fn(),
 	zdr: false,
 	readAccess: vi.fn(),
 	forward: vi.fn(),
@@ -45,6 +46,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertMemberProjectAccess: vi.fn(),
 	assertMemberWithinBudget: state.budget,
 	assertApiKeyWithinUsageLimits: state.limits,
+	assertProjectWithinBudget: vi.fn(),
 }));
 vi.mock("@/lib/compliance.js", () => ({
 	isZeroDataRetentionEnabled: vi.fn(() => state.zdr),
@@ -68,6 +70,7 @@ vi.mock("@llmgateway/logger", () => ({
 vi.mock("./tools/response-state.js", () => ({
 	getStoredResponse: state.stored,
 	storeResponse: state.store,
+	deleteStoredResponse: state.deleted,
 	resolveItemReferences: vi.fn((items) => items),
 }));
 
@@ -198,6 +201,23 @@ describe("Responses principals", () => {
 		expect(state.readAccess).not.toHaveBeenCalled();
 		expect(state.stored).not.toHaveBeenCalled();
 	});
+	it.each([
+		["GET", "/saved/input_items"],
+		["DELETE", "/saved"],
+	])(
+		"rejects SDK %s %s because storage is project scoped",
+		async (method, path) => {
+			session();
+			const response = await responses.request(path, {
+				method,
+				headers: { Authorization: "Bearer test-token" },
+			});
+			expect(response.status).toBe(403);
+			expect(state.readAccess).not.toHaveBeenCalled();
+			expect(state.stored).not.toHaveBeenCalled();
+			expect(state.deleted).not.toHaveBeenCalled();
+		},
+	);
 	it.each(["/", "/compact"])(
 		"allows SDK generation without stored history through %s",
 		async (path) => {
@@ -232,6 +252,20 @@ describe("Responses principals", () => {
 			expect(state.forward).not.toHaveBeenCalled();
 		},
 	);
+	it("rejects SDK background responses because they need storage", async () => {
+		session();
+		const response = await request(
+			"/",
+			{ model: "gpt-4o", input: "hi", background: true },
+			"https://allowed.example",
+		);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error: { code: "invalid_request" },
+		});
+		expect(state.forward).not.toHaveBeenCalled();
+		expect(state.store).not.toHaveBeenCalled();
+	});
 	it("does not store SDK responses that omit store", async () => {
 		session();
 		state.forward.mockResolvedValueOnce(chatCompletion());
@@ -453,7 +487,19 @@ describe("Responses principals", () => {
 						]),
 					}),
 					"project",
+					expect.any(Object),
 				);
+				// Only the compaction item is the gateway's; the echoed user
+				// message is the caller's own and is not stored by its id.
+				const { isGeneratedOutput } = state.store.mock.calls[0]![3] as {
+					isGeneratedOutput: (item: unknown) => boolean;
+				};
+				expect(isGeneratedOutput({ type: "compaction", id: "cmp_1" })).toBe(
+					true,
+				);
+				expect(
+					isGeneratedOutput({ type: "message", id: "msg_1", role: "user" }),
+				).toBe(false);
 			}
 		},
 	);

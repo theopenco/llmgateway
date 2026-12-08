@@ -468,7 +468,7 @@ export function CensusRegistry({
 				) : (
 					<>
 						{/* Desktop table */}
-						<div className="hidden overflow-x-auto md:block">
+						<div className="relative hidden overflow-x-auto md:block">
 							<table className="w-full min-w-[56rem] border-collapse text-[#ece7d9]">
 								<caption className="sr-only">
 									The {year} DevPass Model Census registry. Scores are 1–5

@@ -2,7 +2,13 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	assertApiKeyExpiryChangeAllowed,
+	assertApiKeyReactivationAllowed,
+	loadApiKeyLifetimePolicy,
+} from "@/lib/api-key-lifetime.js";
 import { readApiKeyMask } from "@/lib/api-key-mask.js";
+import { rollApiKey } from "@/lib/api-key-roll.js";
 import {
 	MAX_ORG_ACTIVITY_RANGE_DAYS,
 	rangeDaysInclusive,
@@ -15,8 +21,35 @@ import {
 	iamRuleValueSchema,
 	validateIamRuleInput,
 } from "@/lib/iam-rules.js";
+import {
+	budgetFromRow,
+	budgetPatchSchema,
+	computeMemberSpend,
+	effectiveBudgetFrom,
+	EMPTY_SPEND,
+	getMemberTeamPolicy,
+	memberBudgetSchema,
+	memberSpendSchema,
+	mergeBudgetPatch,
+	normalizeBudgetInput,
+	orgDefaultsFrom,
+	requireOrganizationTeamsFeature,
+	saveMemberBudget,
+	saveTeamBudget,
+} from "@/lib/member-budgets.js";
 import { getOrgProjectIds } from "@/lib/org-projects.js";
 import { assertOrganizationProviderKey } from "@/lib/organization-provider-key.js";
+import {
+	getProjectBudgetUsage,
+	logProjectBudgetUpdate,
+	projectBudgetConflictMessage,
+	projectBudgetResponseFields,
+	projectBudgetUnchanged,
+	projectBudgetUpdateFields,
+	resolveProjectBudgetUpdate,
+	withEmptyProjectBudget,
+	withProjectBudget,
+} from "@/lib/project-budget.js";
 import {
 	providerCompliancePolicySchema,
 	assertCanManageCompliancePolicy,
@@ -39,6 +72,8 @@ import {
 	updateCustomModelSchema,
 } from "@/routes/custom-models.js";
 import {
+	apiKeyActivationGuard,
+	apiKeyChangedOrMissingError,
 	assertApiKeyIsUserManaged,
 	buildApiKeyLimitAuditChanges,
 	createApiKeyForProject,
@@ -78,6 +113,7 @@ import {
 import { encryptProviderKey, readProviderKey } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
 import {
+	and,
 	cdb,
 	db,
 	eq,
@@ -229,6 +265,7 @@ interface SerializableApiKey {
 	periodUsageDurationUnit: "hour" | "day" | "week" | "month" | null;
 	currentPeriodUsage: string;
 	currentPeriodStartedAt: Date | null;
+	expiresAt: Date | null;
 	creator?: { email: string } | null;
 	project: { name: string } | null;
 }
@@ -266,6 +303,7 @@ function serializeApiKeyForMaster(apiKey: SerializableApiKey) {
 		currentPeriodUsage: currentPeriod.usage,
 		currentPeriodStartedAt: currentPeriod.startedAt,
 		currentPeriodResetAt: currentPeriod.resetAt,
+		expiresAt: apiKey.expiresAt,
 	};
 }
 
@@ -285,6 +323,7 @@ const projectSchema = z.object({
 	providerCacheControlEnabled: z.boolean(),
 	mode: projectModeEnum,
 	status: z.enum(["active", "inactive", "deleted"]).nullable(),
+	...projectBudgetResponseFields,
 });
 
 const createProjectBody = z.object({
@@ -351,8 +390,16 @@ v1Master.openapi(listProjects, async (c) => {
 			status: { ne: "deleted" },
 		},
 	});
+	const budgets = await getProjectBudgetUsage(projects);
 
-	return c.json({ projects: projects.map(withLegacyProviderCacheControl) });
+	return c.json({
+		projects: projects.map((project) =>
+			withLegacyProviderCacheControl({
+				...project,
+				...budgets.get(project.id)!,
+			}),
+		),
+	});
 });
 
 v1Master.openapi(createProject, async (c) => {
@@ -370,7 +417,12 @@ v1Master.openapi(createProject, async (c) => {
 		{ skipAccessCheck: true },
 	);
 
-	return c.json({ project: withLegacyProviderCacheControl(project) }, 201);
+	return c.json(
+		{
+			project: withLegacyProviderCacheControl(withEmptyProjectBudget(project)),
+		},
+		201,
+	);
 });
 
 const apiKeyPeriodUnit = z.enum(["hour", "day", "week", "month"]);
@@ -389,6 +441,10 @@ const createApiKeyBody = z.object({
 		.optional(),
 	periodUsageDurationValue: z.number().int().positive().nullable().optional(),
 	periodUsageDurationUnit: apiKeyPeriodUnit.nullable().optional(),
+	expiresAt: z.string().datetime().nullable().optional().openapi({
+		description:
+			"ISO 8601 time the key expires. Omit or null for no expiry; under an organization maximum key lifetime it defaults to that maximum and a later time is rejected.",
+	}),
 });
 
 const apiKeyResponseSchema = z.object({
@@ -401,6 +457,7 @@ const apiKeyResponseSchema = z.object({
 	status: z.enum(["active", "inactive", "deleted"]).nullable(),
 	projectId: z.string(),
 	createdBy: z.string(),
+	expiresAt: z.date().nullable(),
 });
 
 const createApiKey = createRoute({
@@ -471,6 +528,7 @@ v1Master.openapi(createApiKey, async (c) => {
 				status: apiKey.status,
 				projectId: apiKey.projectId,
 				createdBy: apiKey.createdBy,
+				expiresAt: apiKey.expiresAt,
 			},
 		},
 		201,
@@ -487,6 +545,8 @@ const updateProjectBody = z
 		providerCacheControlEnabled: z.boolean().optional(),
 		mode: projectModeEnum.optional(),
 		status: z.enum(["active", "inactive"]).optional(),
+		// Hard spend budget, validated like API key limits. Null clears.
+		...projectBudgetUpdateFields,
 	})
 	.refine((v) => Object.keys(v).length > 0, {
 		message: "At least one field must be provided",
@@ -528,16 +588,18 @@ v1Master.openapi(updateProject, async (c) => {
 	const { id } = c.req.param();
 	// The legacy boolean is not a column any more; fold it into the mode so
 	// `.set(updates)` and the audit diff below only ever see real columns.
-	const { providerCacheControlEnabled: _legacy, ...rest } = c.req.valid("json");
+	// Budget fields are validated, written and audited on their own below.
+	const {
+		providerCacheControlEnabled: _legacy,
+		usageLimit,
+		periodUsageLimit,
+		periodUsageDurationValue,
+		periodUsageDurationUnit,
+		...rest
+	} = c.req.valid("json");
 	const providerCacheControlMode = resolveProviderCacheControlMode(
 		c.req.valid("json"),
 	);
-	const updates = {
-		...rest,
-		...(providerCacheControlMode !== undefined
-			? { providerCacheControlMode }
-			: {}),
-	};
 
 	const existing = await db.query.project.findFirst({
 		where: { id: { eq: id } },
@@ -552,6 +614,21 @@ v1Master.openapi(updateProject, async (c) => {
 			message: "Project not found in this organization",
 		});
 	}
+
+	// Master keys are always issued by an owner or admin (checked per request
+	// in the middleware), which is what changing a project budget requires.
+	const budget = resolveProjectBudgetUpdate(existing, {
+		usageLimit,
+		periodUsageLimit,
+		periodUsageDurationValue,
+		periodUsageDurationUnit,
+	});
+	const updates = {
+		...rest,
+		...(providerCacheControlMode !== undefined
+			? { providerCacheControlMode }
+			: {}),
+	};
 
 	const providerCachingChanged =
 		providerCacheControlMode !== undefined &&
@@ -575,9 +652,18 @@ v1Master.openapi(updateProject, async (c) => {
 
 	const [updated] = await cdb
 		.update(tables.project)
-		.set(updates)
-		.where(eq(tables.project.id, id))
+		.set({ ...updates, ...budget?.next })
+		.where(
+			budget ? projectBudgetUnchanged(existing) : eq(tables.project.id, id),
+		)
 		.returning();
+	if (!updated) {
+		throw budget
+			? new HTTPException(409, { message: projectBudgetConflictMessage })
+			: new HTTPException(404, {
+					message: "Project not found in this organization",
+				});
+	}
 
 	const changes: Record<string, { old: unknown; new: unknown }> = {};
 	for (const [key, value] of Object.entries(updates)) {
@@ -596,8 +682,13 @@ v1Master.openapi(updateProject, async (c) => {
 			metadata: { changes, resourceName: existing.name },
 		});
 	}
+	if (budget) {
+		await logProjectBudgetUpdate(existing, budget.changes, masterKey.createdBy);
+	}
 
-	return c.json({ project: withLegacyProviderCacheControl(updated) });
+	return c.json({
+		project: withLegacyProviderCacheControl(await withProjectBudget(updated)),
+	});
 });
 
 const deleteProject = createRoute({
@@ -697,6 +788,8 @@ const apiKeyDetailSchema = z.object({
 	currentPeriodUsage: z.string(),
 	currentPeriodStartedAt: z.date().nullable(),
 	currentPeriodResetAt: z.date().nullable(),
+	// When the key expires; null = never.
+	expiresAt: z.date().nullable(),
 });
 
 const updateApiKeyBody = z
@@ -710,6 +803,10 @@ const updateApiKeyBody = z
 			.optional(),
 		periodUsageDurationValue: z.number().int().positive().nullable().optional(),
 		periodUsageDurationUnit: apiKeyPeriodUnit.nullable().optional(),
+		expiresAt: z.string().datetime().nullable().optional().openapi({
+			description:
+				"ISO 8601 time the key expires; null removes the expiry. Under an organization maximum key lifetime it cannot be removed or set beyond that maximum. Reactivating a key whose expiry passed requires a future value, or null when no maximum lifetime is set.",
+		}),
 	})
 	.refine((v) => Object.keys(v).length > 0, {
 		message: "At least one field must be provided",
@@ -803,6 +900,30 @@ v1Master.openapi(updateApiKey, async (c) => {
 	if (updates.description !== undefined) {
 		setPayload.description = updates.description;
 	}
+	// An explicit value (or null) overrides; otherwise keep the existing expiry.
+	const expiresAtProvided = updates.expiresAt !== undefined;
+	const nextExpiresAt = expiresAtProvided
+		? updates.expiresAt
+			? new Date(updates.expiresAt)
+			: null
+		: existing.expiresAt;
+	const reactivating =
+		updates.status === "active" && existing.status !== "active";
+	if (expiresAtProvided || updates.status === "active") {
+		const lifetimePolicy = await loadApiKeyLifetimePolicy(
+			masterKey.organizationId,
+		);
+		if (expiresAtProvided) {
+			assertApiKeyExpiryChangeAllowed(lifetimePolicy, nextExpiresAt);
+			setPayload.expiresAt = nextExpiresAt;
+		}
+		if (updates.status === "active") {
+			assertApiKeyReactivationAllowed(
+				reactivating ? lifetimePolicy : null,
+				nextExpiresAt,
+			);
+		}
+	}
 	if (updates.status !== undefined) {
 		setPayload.status = updates.status;
 	}
@@ -822,8 +943,18 @@ v1Master.openapi(updateApiKey, async (c) => {
 	const [updated] = await cdb
 		.update(tables.apiKey)
 		.set(setPayload)
-		.where(eq(tables.apiKey.id, id))
+		.where(
+			and(
+				eq(tables.apiKey.id, id),
+				updates.status === "active"
+					? apiKeyActivationGuard(existing, !expiresAtProvided)
+					: undefined,
+			),
+		)
 		.returning();
+	if (!updated) {
+		throw await apiKeyChangedOrMissingError(id);
+	}
 
 	const statusChanged =
 		updates.status !== undefined && updates.status !== existing.status;
@@ -834,6 +965,10 @@ v1Master.openapi(updateApiKey, async (c) => {
 		? buildApiKeyLimitAuditChanges(existing, nextLimitConfig)
 		: {};
 	const limitChanged = Object.keys(limitChanges).length > 0;
+	const expiryChanged =
+		expiresAtProvided &&
+		(existing.expiresAt?.getTime() ?? null) !==
+			(nextExpiresAt?.getTime() ?? null);
 
 	const compliancePolicyChanged =
 		updates.providerCompliancePolicy !== undefined &&
@@ -843,11 +978,18 @@ v1Master.openapi(updateApiKey, async (c) => {
 		limitChanged ||
 		descriptionChanged ||
 		statusChanged ||
+		expiryChanged ||
 		compliancePolicyChanged
 	) {
 		const changes: Record<string, { old: unknown; new: unknown }> = {
 			...limitChanges,
 		};
+		if (expiryChanged) {
+			changes.expiresAt = {
+				old: existing.expiresAt?.toISOString() ?? null,
+				new: nextExpiresAt?.toISOString() ?? null,
+			};
+		}
 		if (compliancePolicyChanged) {
 			changes.providerCompliancePolicy = {
 				old: existing.providerCompliancePolicy,
@@ -1043,6 +1185,59 @@ v1Master.openapi(deleteApiKey, async (c) => {
 	});
 
 	return c.json({ message: "API key deleted successfully" });
+});
+
+const rollApiKeyRoute = createRoute({
+	method: "post",
+	path: "/keys/{id}/roll",
+	request: {
+		params: z.object({ id: z.string() }),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						apiKey: apiKeyDetailSchema
+							.extend({ token: z.string() })
+							.openapi({}),
+					}),
+				},
+			},
+			description:
+				"API key secret regenerated via master key. Name, limits, usage, IAM rules and expiry are kept; the old secret stops working immediately. The new plain token is returned only once.",
+		},
+	},
+});
+
+v1Master.openapi(rollApiKeyRoute, async (c) => {
+	const masterKey = c.get("masterKey");
+	if (!masterKey) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { id } = c.req.param();
+
+	const existing = await loadApiKeyForOrg(id, masterKey.organizationId);
+
+	assertApiKeyIsUserManaged(existing);
+
+	const { apiKey, token } = await rollApiKey(
+		existing,
+		existing.project.organizationId,
+		masterKey.createdBy,
+	);
+
+	return c.json({
+		apiKey: {
+			...serializeApiKeyForMaster({
+				...apiKey,
+				creator: existing.creator,
+				project: existing.project,
+			}),
+			token,
+		},
+	});
 });
 
 const updateIamRuleBody = z
@@ -1305,17 +1500,7 @@ v1Master.openapi(deleteIamRule, async (c) => {
 // ids never do). Email lookups still require the user to be a member of the
 // master key's organization.
 async function loadMemberForOrg(memberRef: string, organizationId: string) {
-	// Personal orgs have no team management (mirrors the team routes); the
-	// master-key middleware only checks plan, not kind, so guard here too.
-	const organization = await db.query.organization.findFirst({
-		where: { id: { eq: organizationId } },
-		columns: { kind: true },
-	});
-	if (organization?.kind === "devpass" || organization?.kind === "chat") {
-		throw new HTTPException(403, {
-			message: "Team management is not available for personal organizations.",
-		});
-	}
+	const organization = await loadTeamManagedOrganization(organizationId);
 
 	let membership;
 	if (memberRef.includes("@")) {
@@ -1347,18 +1532,35 @@ async function loadMemberForOrg(memberRef: string, organizationId: string) {
 		});
 	}
 
-	return membership;
+	return { ...membership, organization };
 }
 
-// Mirror requireMemberIamAccess (team.ts): admins cannot touch owner IAM rules.
+// Personal orgs have no team management (mirrors the team routes); the
+// master-key middleware only checks plan, not kind, so guard here too.
+async function loadTeamManagedOrganization(organizationId: string) {
+	const organization = await db.query.organization.findFirst({
+		where: { id: { eq: organizationId } },
+	});
+	if (!organization) {
+		throw new HTTPException(404, { message: "Organization not found" });
+	}
+	if (organization.kind === "devpass" || organization.kind === "chat") {
+		throw new HTTPException(403, {
+			message: "Team management is not available for personal organizations.",
+		});
+	}
+	return organization;
+}
+
+// Mirror requireMemberIamAccess / the budget route (team.ts): admins cannot
+// modify owners.
 function assertIssuerCanManageMember(
 	masterKey: AuthenticatedMasterKey,
 	membership: { role: string },
+	message = "Admin-issued master keys cannot access owner IAM rules",
 ) {
 	if (masterKey.issuerRole === "admin" && membership.role === "owner") {
-		throw new HTTPException(403, {
-			message: "Admin-issued master keys cannot access owner IAM rules",
-		});
+		throw new HTTPException(403, { message });
 	}
 }
 
@@ -1621,6 +1823,292 @@ v1Master.openapi(deleteMemberIamRule, async (c) => {
 	});
 
 	return c.json({ message: "Member IAM rule deleted successfully" });
+});
+
+const masterMemberBudgetResponseSchema = z.object({
+	member: z.object({
+		id: z.string(),
+		userId: z.string(),
+		email: z.string().nullable(),
+		role: z.enum(["owner", "admin", "project_admin", "developer"]),
+		team: z.object({ id: z.string(), name: z.string() }).nullable(),
+	}),
+	// The member's own limits; null fields are unset.
+	budget: memberBudgetSchema,
+	// What the gateway enforces after applying the org's default developer budget.
+	effectiveBudget: memberBudgetSchema,
+	// The member's team budget, enforced in addition to their own.
+	teamBudget: memberBudgetSchema.nullable(),
+	spend: memberSpendSchema,
+});
+
+type MemberForBudget = Awaited<ReturnType<typeof loadMemberForOrg>>;
+
+async function serializeMemberBudget(
+	membership: MemberForBudget,
+): Promise<z.infer<typeof masterMemberBudgetResponseSchema>> {
+	const teamPolicy = await getMemberTeamPolicy(membership.teamId);
+	const effectiveBudget = effectiveBudgetFrom(
+		membership,
+		orgDefaultsFrom(membership.organization),
+	);
+	const spend =
+		(
+			await computeMemberSpend(membership.organizationId, [
+				{
+					userId: membership.userId,
+					budgets: [effectiveBudget, teamPolicy?.budget ?? null],
+				},
+			])
+		).get(membership.userId) ?? EMPTY_SPEND;
+	return {
+		member: {
+			id: membership.id,
+			userId: membership.userId,
+			email: membership.user?.email ?? null,
+			role: membership.role,
+			team: teamPolicy?.identity ?? null,
+		},
+		budget: budgetFromRow(membership),
+		effectiveBudget,
+		teamBudget: teamPolicy?.budget ?? null,
+		spend,
+	};
+}
+
+const getMemberBudget = createRoute({
+	method: "get",
+	path: "/members/{member}/budget",
+	request: {
+		params: z.object({
+			member: z.string().openapi({ description: memberParamDescription }),
+		}),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: masterMemberBudgetResponseSchema },
+			},
+			description: "Member budget, team budget and current spend.",
+		},
+	},
+});
+
+v1Master.openapi(getMemberBudget, async (c) => {
+	const masterKey = c.get("masterKey");
+	if (!masterKey) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { member } = c.req.param();
+	const membership = await loadMemberForOrg(member, masterKey.organizationId);
+
+	return c.json(await serializeMemberBudget(membership));
+});
+
+const updateMemberBudget = createRoute({
+	method: "patch",
+	path: "/members/{member}/budget",
+	request: {
+		params: z.object({
+			member: z.string().openapi({ description: memberParamDescription }),
+		}),
+		body: {
+			content: {
+				"application/json": { schema: budgetPatchSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: masterMemberBudgetResponseSchema },
+			},
+			description:
+				"Member budget updated. Omitted fields are kept, null clears a limit.",
+		},
+	},
+});
+
+v1Master.openapi(updateMemberBudget, async (c) => {
+	const masterKey = c.get("masterKey");
+	if (!masterKey) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { member } = c.req.param();
+	const patch = c.req.valid("json");
+
+	const membership = await loadMemberForOrg(member, masterKey.organizationId);
+	// A 0 budget would break an owner's gateway requests and key creation.
+	const ownerBudgetMessage =
+		"Admin-issued master keys cannot modify owner budgets";
+	assertIssuerCanManageMember(masterKey, membership, ownerBudgetMessage);
+
+	const updated = await saveMemberBudget({
+		organizationId: masterKey.organizationId,
+		actorUserId: masterKey.createdBy,
+		memberId: membership.id,
+		targetUserEmail: membership.user?.email,
+		resolve: (current, row) => {
+			// Re-check on the locked row in case the role changed meanwhile.
+			assertIssuerCanManageMember(masterKey, row, ownerBudgetMessage);
+			return normalizeBudgetInput(mergeBudgetPatch(current, patch));
+		},
+	});
+
+	return c.json(await serializeMemberBudget({ ...membership, ...updated }));
+});
+
+const masterTeamSchema = z.object({
+	id: z.string(),
+	name: z.string(),
+	isDefault: z.boolean(),
+	memberCount: z.number().int(),
+	createdAt: z.date(),
+	updatedAt: z.date(),
+	budget: memberBudgetSchema,
+});
+
+const teamWithMemberIds = { members: { columns: { id: true } } } as const;
+
+async function loadTeamForOrg(teamId: string, organizationId: string) {
+	const team = await db.query.organizationTeam.findFirst({
+		where: { id: { eq: teamId }, organizationId: { eq: organizationId } },
+		with: teamWithMemberIds,
+	});
+	if (!team) {
+		throw new HTTPException(404, {
+			message: "Team not found in this organization",
+		});
+	}
+	return team;
+}
+
+function serializeTeamForMaster(
+	team: Awaited<ReturnType<typeof loadTeamForOrg>>,
+): z.infer<typeof masterTeamSchema> {
+	return {
+		id: team.id,
+		name: team.name,
+		isDefault: team.isDefault,
+		memberCount: team.members.length,
+		createdAt: team.createdAt,
+		updatedAt: team.updatedAt,
+		budget: budgetFromRow(team),
+	};
+}
+
+const listTeams = createRoute({
+	method: "get",
+	path: "/teams",
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({ teams: z.array(masterTeamSchema) }),
+				},
+			},
+			description: "List organization teams with their budgets.",
+		},
+	},
+});
+
+v1Master.openapi(listTeams, async (c) => {
+	const masterKey = c.get("masterKey");
+	if (!masterKey) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	await loadTeamManagedOrganization(masterKey.organizationId);
+	const teams = await db.query.organizationTeam.findMany({
+		where: { organizationId: { eq: masterKey.organizationId } },
+		orderBy: { name: "asc" },
+		with: teamWithMemberIds,
+	});
+
+	return c.json({ teams: teams.map(serializeTeamForMaster) });
+});
+
+const teamIdParams = z.object({
+	id: z.string().openapi({ description: "Team id" }),
+});
+
+const getTeamBudget = createRoute({
+	method: "get",
+	path: "/teams/{id}/budget",
+	request: { params: teamIdParams },
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: z.object({ team: masterTeamSchema }) },
+			},
+			description: "Team with its budget.",
+		},
+	},
+});
+
+v1Master.openapi(getTeamBudget, async (c) => {
+	const masterKey = c.get("masterKey");
+	if (!masterKey) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { id } = c.req.param();
+	await loadTeamManagedOrganization(masterKey.organizationId);
+	const team = await loadTeamForOrg(id, masterKey.organizationId);
+
+	return c.json({ team: serializeTeamForMaster(team) });
+});
+
+const updateTeamBudget = createRoute({
+	method: "patch",
+	path: "/teams/{id}/budget",
+	request: {
+		params: teamIdParams,
+		body: {
+			content: {
+				"application/json": { schema: budgetPatchSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: z.object({ team: masterTeamSchema }) },
+			},
+			description:
+				"Team budget updated. Omitted fields are kept, null clears a limit.",
+		},
+	},
+});
+
+v1Master.openapi(updateTeamBudget, async (c) => {
+	const masterKey = c.get("masterKey");
+	if (!masterKey) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { id } = c.req.param();
+	const patch = c.req.valid("json");
+
+	const organization = await loadTeamManagedOrganization(
+		masterKey.organizationId,
+	);
+	requireOrganizationTeamsFeature(masterKey.organizationId, organization);
+	const updated = await saveTeamBudget({
+		organizationId: masterKey.organizationId,
+		actorUserId: masterKey.createdBy,
+		teamId: id,
+		resolve: (current) =>
+			normalizeBudgetInput(mergeBudgetPatch(current, patch)),
+	});
+	const members = await db.query.userOrganization.findMany({
+		where: { teamId: { eq: id } },
+		columns: { id: true },
+	});
+
+	return c.json({ team: serializeTeamForMaster({ ...updated, members }) });
 });
 
 // Custom providers are BYOK provider keys with `provider: "custom"`, addressed

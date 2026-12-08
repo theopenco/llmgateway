@@ -160,4 +160,48 @@ describe("backpressure middleware", () => {
 		await Promise.all([r1, r2]);
 		held.emit("close");
 	});
+
+	test("a detached hop takes its own slot and is shed at the cap", async () => {
+		process.env.GATEWAY_MAX_INFLIGHT_REQUESTS = "1";
+
+		const app = new Hono();
+		app.use("*", backpressureMiddleware);
+
+		const gate: Array<() => void> = [];
+		app.post("/v1/chat/completions", async (c) => {
+			await new Promise<void>((resolve) => gate.push(resolve));
+			return c.text("ok");
+		});
+		const detached = {
+			method: "POST",
+			headers: internalApiOriginHeaders("responses", { detached: true }),
+		};
+
+		// A background response's hop outlives the request that queued it, so
+		// it holds the pod's only slot itself...
+		const hop = app.request("/v1/chat/completions", detached);
+		await tick();
+		expect(gate).toHaveLength(1);
+
+		// ...a client request is shed while it runs...
+		const client = await app.request(
+			"/v1/chat/completions",
+			{ method: "POST" },
+			{ outgoing: new EventEmitter() },
+		);
+		expect(client.status).toBe(529);
+
+		// ...and so is another detached hop.
+		const shed = await app.request("/v1/chat/completions", detached);
+		expect(shed.status).toBe(529);
+
+		// The hop frees its slot when it settles.
+		gate[0]();
+		expect((await hop).status).toBe(200);
+		const after = app.request("/v1/chat/completions", detached);
+		await tick();
+		expect(gate).toHaveLength(2);
+		gate[1]();
+		expect((await after).status).toBe(200);
+	});
 });

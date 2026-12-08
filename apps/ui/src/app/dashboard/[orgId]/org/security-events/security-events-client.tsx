@@ -1,9 +1,10 @@
 "use client";
 
+import { keepPreviousData } from "@tanstack/react-query";
 import { format } from "date-fns";
 import { AlertTriangle, ShieldAlert, ShieldCheck, Eye } from "lucide-react";
 import { useParams } from "next/navigation";
-import { useState, useEffect, useCallback } from "react";
+import { useMemo, useState } from "react";
 
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
@@ -26,7 +27,7 @@ import {
 	SelectValue,
 } from "@/lib/components/select";
 import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
-import { useFetchClient } from "@/lib/fetch-client";
+import { useApi } from "@/lib/fetch-client";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
@@ -34,14 +35,9 @@ import { ContactSalesCard } from "./contact-sales-card";
 
 import type { paths } from "@/lib/api/v1";
 
-type ViolationsResponse =
-	paths["/guardrails/violations/{organizationId}"]["get"]["responses"][200]["content"]["application/json"];
-type Violation = ViolationsResponse["violations"][number];
 type ViolationsQuery = NonNullable<
 	paths["/guardrails/violations/{organizationId}"]["get"]["parameters"]["query"]
 >;
-type Stats =
-	paths["/guardrails/stats/{organizationId}"]["get"]["responses"][200]["content"]["application/json"];
 
 function getActionBadgeVariant(
 	action: string,
@@ -68,7 +64,7 @@ function getActionIcon(action: string) {
 export function SecurityEventsClient() {
 	const params = useParams();
 	const organizationId = params.orgId as string;
-	const fetchClient = useFetchClient();
+	const api = useApi();
 	const isMobile = useIsMobile();
 	const { selectedOrganization } = useDashboardNavigation();
 	const { user } = useUser();
@@ -79,14 +75,6 @@ export function SecurityEventsClient() {
 		(member) => member.userId === user?.id,
 	)?.role;
 
-	const [violations, setViolations] = useState<Violation[]>([]);
-	const [stats, setStats] = useState<Stats | null>(null);
-	const [isLoading, setIsLoading] = useState(true);
-	const [isLoadingMore, setIsLoadingMore] = useState(false);
-	const [error, setError] = useState<string | null>(null);
-	const [nextCursor, setNextCursor] = useState<string | null>(null);
-	const [hasMore, setHasMore] = useState(false);
-
 	// Filters
 	const [actionFilter, setActionFilter] = useState<string>("all");
 	const [categoryFilter, setCategoryFilter] = useState<string>("all");
@@ -96,100 +84,70 @@ export function SecurityEventsClient() {
 		hasEnterpriseFeature(selectedOrganization, "guardrails") &&
 		isOrganizationAdmin(currentUserRole);
 
-	const fetchStats = useCallback(async () => {
-		try {
-			const response = await fetchClient.GET(
-				"/guardrails/stats/{organizationId}",
-				{
-					params: {
-						path: { organizationId },
-						query: { days: statsDays },
-					},
-				},
-			);
-
-			if (response.data) {
-				setStats(response.data);
-			}
-		} catch {
-			// Silently fail for stats
-		}
-	}, [fetchClient, organizationId, statsDays]);
-
-	const fetchViolations = useCallback(
-		async (cursor?: string) => {
-			try {
-				const isInitialLoad = !cursor;
-				if (isInitialLoad) {
-					setIsLoading(true);
-				} else {
-					setIsLoadingMore(true);
-				}
-
-				const queryParams: ViolationsQuery = {};
-				if (cursor) {
-					queryParams.cursor = cursor;
-				}
-				if (actionFilter !== "all") {
-					queryParams.actionTaken = actionFilter;
-				}
-				if (categoryFilter !== "all") {
-					queryParams.category = categoryFilter;
-				}
-
-				const response = await fetchClient.GET(
-					"/guardrails/violations/{organizationId}",
-					{
-						params: {
-							path: { organizationId },
-							query: queryParams,
-						},
-					},
-				);
-
-				if (!response.data) {
-					setError("Failed to load security events");
-					return;
-				}
-
-				const data = response.data;
-
-				if (isInitialLoad) {
-					setViolations(data.violations);
-				} else {
-					setViolations((prev) => [...prev, ...data.violations]);
-				}
-
-				setNextCursor(data.pagination.nextCursor);
-				setHasMore(data.pagination.hasMore);
-				setError(null);
-			} catch {
-				setError("Failed to load security events");
-			} finally {
-				setIsLoading(false);
-				setIsLoadingMore(false);
-			}
+	const { data: stats } = api.useQuery(
+		"get",
+		"/guardrails/stats/{organizationId}",
+		{ params: { path: { organizationId }, query: { days: statsDays } } },
+		{
+			enabled: canViewEvents,
+			placeholderData: keepPreviousData,
+			// Revalidate on every page entry, as the old mount fetch did.
+			staleTime: 0,
 		},
-		[fetchClient, organizationId, actionFilter, categoryFilter],
 	);
 
-	// Reset and refetch the violations list when filters or permissions change
-	useEffect(() => {
-		if (canViewEvents) {
-			setViolations([]);
-			setNextCursor(null);
-			void fetchViolations();
-		} else {
-			setIsLoading(false);
-		}
-	}, [canViewEvents, fetchViolations, actionFilter, categoryFilter]);
+	const violationsQuery: ViolationsQuery = {};
+	if (actionFilter !== "all") {
+		violationsQuery.actionTaken = actionFilter;
+	}
+	if (categoryFilter !== "all") {
+		violationsQuery.category = categoryFilter;
+	}
 
-	// Refetch stats when the time window or permissions change
-	useEffect(() => {
-		if (canViewEvents) {
-			void fetchStats();
-		}
-	}, [canViewEvents, fetchStats]);
+	const {
+		data,
+		isLoading,
+		error: violationsError,
+		refetch,
+		fetchNextPage,
+		hasNextPage,
+		isFetching,
+		isFetchingNextPage,
+		isFetchNextPageError,
+	} = api.useInfiniteQuery(
+		"get",
+		"/guardrails/violations/{organizationId}",
+		{ params: { path: { organizationId }, query: violationsQuery } },
+		{
+			enabled: canViewEvents,
+			refetchOnWindowFocus: false,
+			// Revalidate on every page entry, as the old mount fetch did.
+			staleTime: 0,
+			// "" survives openapi-react-query's `pageParam = 0` default. It goes out
+			// as an empty `cursor=`, which the endpoint reads as no cursor.
+			initialPageParam: "",
+			getNextPageParam: (lastPage) =>
+				lastPage?.pagination?.hasMore
+					? lastPage.pagination.nextCursor
+					: undefined,
+		},
+	);
+
+	const violations = useMemo(
+		() => data?.pages.flatMap((page) => page?.violations ?? []) ?? [],
+		[data],
+	);
+	const error =
+		violationsError && violations.length === 0
+			? "Failed to load security events"
+			: null;
+	const loadMoreError = isFetchNextPageError
+		? "Failed to load security events"
+		: null;
+	const refreshError =
+		violationsError && violations.length > 0 && !isFetchNextPageError
+			? "Failed to refresh security events"
+			: null;
 
 	if (!hasEnterpriseFeature(selectedOrganization, "guardrails")) {
 		return <ContactSalesCard />;
@@ -205,19 +163,21 @@ export function SecurityEventsClient() {
 
 	if (!isOrganizationAdmin(currentUserRole)) {
 		return (
-			<Card>
-				<CardHeader>
-					<CardTitle>Access Denied</CardTitle>
-					<CardDescription>
-						Only organization owners and admins can view security events.
-					</CardDescription>
-				</CardHeader>
-			</Card>
+			<div className="p-4 pt-6 md:p-8">
+				<Card>
+					<CardHeader>
+						<CardTitle>Access Denied</CardTitle>
+						<CardDescription>
+							Only organization owners and admins can view security events.
+						</CardDescription>
+					</CardHeader>
+				</Card>
+			</div>
 		);
 	}
 
 	return (
-		<div className="space-y-6">
+		<div className="space-y-6 p-4 pt-6 md:p-8">
 			{/* Stats overview */}
 			<div className="space-y-4">
 				<div className="flex items-center justify-between gap-2">
@@ -347,6 +307,20 @@ export function SecurityEventsClient() {
 						</div>
 					)}
 
+					{/* Background refresh failed; cached rows are still shown */}
+					{refreshError && (
+						<div className="flex flex-wrap items-center justify-between gap-3 p-4 mb-4 text-sm text-red-800 bg-red-100 rounded-lg dark:bg-red-900/20 dark:text-red-400">
+							<span>{refreshError}</span>
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => void refetch()}
+							>
+								Retry
+							</Button>
+						</div>
+					)}
+
 					{/* Loading state */}
 					{isLoading && (
 						<div className="flex items-center justify-center py-12">
@@ -469,14 +443,25 @@ export function SecurityEventsClient() {
 									</table>
 								</div>
 							)}
-							{hasMore && (
-								<div className="flex justify-center pt-4">
+							{hasNextPage && (
+								<div className="flex flex-col items-center gap-2 pt-4">
+									{loadMoreError && (
+										<p className="text-sm text-red-800 dark:text-red-400">
+											{loadMoreError}
+										</p>
+									)}
 									<Button
-										onClick={() => fetchViolations(nextCursor ?? undefined)}
-										disabled={isLoadingMore}
+										onClick={() => void fetchNextPage()}
+										// isFetching also blocks paginating during the entry
+										// refresh, which would cancel it (cancelRefetch).
+										disabled={isFetching || refreshError !== null}
 										variant="outline"
 									>
-										{isLoadingMore ? "Loading..." : "Load More"}
+										{isFetchingNextPage
+											? "Loading..."
+											: loadMoreError
+												? "Retry"
+												: "Load More"}
 									</Button>
 								</div>
 							)}

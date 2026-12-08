@@ -137,7 +137,7 @@ export default async function ContentFilterErrorsPage({
 								network failing.
 							</CardDescription>
 						</div>
-						<div className="flex flex-col items-end gap-2">
+						<div className="flex flex-col items-start gap-2 sm:items-end">
 							<div className="flex flex-wrap items-center gap-1">
 								{WINDOWS.map((option) => (
 									<Button
@@ -152,7 +152,7 @@ export default async function ContentFilterErrorsPage({
 									</Button>
 								))}
 							</div>
-							<div className="flex flex-wrap items-center justify-end gap-1">
+							<div className="flex flex-wrap items-center gap-1 sm:justify-end">
 								<Button
 									asChild
 									variant={kind === undefined ? "default" : "outline"}

@@ -121,6 +121,7 @@ import {
 	DAILY_MODEL_VERIFICATION_PREFIX,
 	autoApprovedFilingFields,
 	materializeAirsideModel,
+	requiresInlineImages,
 	setAirsideModelServing,
 	staticCatalogueHasActiveMapping,
 	syncAirsideModelMetadata,
@@ -276,6 +277,7 @@ const verificationMappingSchema = z.object({
 	audio: z.boolean().optional(),
 	tools: z.boolean().optional(),
 	supportedToolChoices: supportedToolChoicesValue.nullish(),
+	requiresBase64Images: z.boolean().optional(),
 	jsonOutput: z.boolean().optional(),
 	jsonOutputSchema: z.boolean().optional(),
 	reasoning: z.boolean().optional(),
@@ -296,6 +298,7 @@ const proposedCapabilitiesSchema = z.object({
 	audio: z.boolean().optional(),
 	tools: z.boolean().optional(),
 	supportedToolChoices: supportedToolChoicesValue.nullish(),
+	requiresBase64Images: z.boolean().optional(),
 	jsonOutput: z.boolean().optional(),
 	jsonOutputSchema: z.boolean().optional(),
 	reasoning: z.boolean().optional(),
@@ -447,6 +450,8 @@ const modelSchema = z.object({
 	tools: z.boolean(),
 	// Accepted tool_choice modes; null = all of them.
 	supportedToolChoices: supportedToolChoicesValue.nullable(),
+	// Images go upstream as data URLs; the gateway inlines image URLs.
+	requiresBase64Images: z.boolean(),
 	jsonOutput: z.boolean(),
 	jsonOutputSchema: z.boolean(),
 	reasoning: z.boolean(),
@@ -681,6 +686,8 @@ function draftVerificationTarget(
 			proposed.supportedToolChoices === undefined
 				? model.supportedToolChoices
 				: proposed.supportedToolChoices,
+		requiresBase64Images:
+			proposed.requiresBase64Images ?? model.requiresBase64Images,
 		jsonOutput: proposed.jsonOutput ?? model.jsonOutput,
 		jsonOutputSchema: proposed.jsonOutputSchema ?? model.jsonOutputSchema,
 		reasoning: proposed.reasoning ?? model.reasoning,
@@ -763,6 +770,7 @@ function serializeModel(
 		audio: row.audio,
 		tools: row.tools,
 		supportedToolChoices: row.supportedToolChoices ?? null,
+		requiresBase64Images: row.requiresBase64Images,
 		jsonOutput: row.jsonOutput,
 		jsonOutputSchema: row.jsonOutputSchema,
 		reasoning: row.reasoning,
@@ -3119,6 +3127,7 @@ const createModel = createRoute({
 							audio: z.boolean().optional(),
 							tools: z.boolean().optional(),
 							supportedToolChoices: supportedToolChoicesValue.nullish(),
+							requiresBase64Images: z.boolean().optional(),
 							jsonOutput: z.boolean().optional(),
 							jsonOutputSchema: z.boolean().optional(),
 							reasoning: z.boolean().optional(),
@@ -3265,6 +3274,13 @@ airside.openapi(createModel, async (c) => {
 					audio: body.audio ?? false,
 					tools: body.tools ?? false,
 					supportedToolChoices: body.supportedToolChoices ?? null,
+					// Also set when the preflight ran inline-only or its vision
+					// check saw an image URL refused: neither proved URLs work.
+					requiresBase64Images:
+						!body.decisions &&
+						(body.requiresBase64Images === true ||
+							verification.target.requiresBase64Images === true ||
+							requiresInlineImages(verification.checks)),
 					jsonOutput: body.jsonOutput ?? false,
 					jsonOutputSchema: body.jsonOutputSchema ?? false,
 					reasoning: body.reasoning ?? false,
@@ -3483,6 +3499,7 @@ airside.openapi(importCatalogueModels, async (c) => {
 					audio: Boolean(mapping.audio),
 					tools: mapping.tools ?? false,
 					supportedToolChoices: mapping.supportedToolChoices ?? null,
+					requiresBase64Images: mapping.requiresBase64Images ?? false,
 					jsonOutput: mapping.jsonOutput ?? false,
 					jsonOutputSchema: mapping.jsonOutputSchema ?? false,
 					reasoning: mapping.reasoning ?? false,

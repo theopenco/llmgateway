@@ -1,6 +1,10 @@
 import { getConfig } from "@/lib/config-server";
 
-import { discountFraction, isCodingModel } from "@llmgateway/shared";
+import {
+	discountFraction,
+	isCodingModel,
+	mappingSupportsCoding,
+} from "@llmgateway/shared";
 import {
 	effectiveUnitPrice,
 	fetchModelsFromApi,
@@ -81,7 +85,9 @@ export async function getCodingModelCards(): Promise<CodingModelCard[]> {
 
 	return codingModels.map((model) => {
 		const provider = getCheapestProvider(
-			model.mappings.filter(isActiveMapping),
+			model.mappings.filter(
+				(mapping) => isActiveMapping(mapping) && mappingSupportsCoding(mapping),
+			),
 		);
 		return {
 			id: model.id,
