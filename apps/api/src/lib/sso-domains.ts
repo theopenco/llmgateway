@@ -1,7 +1,18 @@
 import { HTTPException } from "hono/http-exception";
 import { getPublicSuffix } from "tldts";
 
-import { and, db, eq, isNotNull, isNull, ne, or, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	inArray,
+	isNotNull,
+	isNull,
+	ne,
+	notExists,
+	or,
+	tables,
+} from "@llmgateway/db";
 
 // An SSO connection's `domain` column holds one or more email domains as a
 // comma-separated list. Every consumer (the SSO plugin's sign-in resolution and
@@ -12,16 +23,108 @@ export function isPublicSuffix(domain: string): boolean {
 	return getPublicSuffix(domain, { allowPrivateDomains: true }) === domain;
 }
 
+/**
+ * Whether the email's domain is covered by a comma-separated SSO domain list,
+ * using the same suffix semantics as Better Auth's `domainMatches`: an exact
+ * match, or the email domain is a subdomain of a listed domain.
+ */
+export function isEmailOnSsoDomains(
+	email: string,
+	domainList: string,
+): boolean {
+	const at = email.lastIndexOf("@");
+	if (at < 0) {
+		return false;
+	}
+	const emailDomain = email
+		.slice(at + 1)
+		.trim()
+		.toLowerCase();
+	if (!emailDomain) {
+		return false;
+	}
+	return domainList
+		.split(",")
+		.map((domain) => domain.trim().toLowerCase())
+		.filter(Boolean)
+		.some(
+			(domain) => emailDomain === domain || emailDomain.endsWith(`.${domain}`),
+		);
+}
+
+/**
+ * Whether an SSO connection may vouch for an IdP-asserted email. An org runs
+ * its own IdP, which can assert any address; only addresses on the connection's
+ * DNS-verified domains are the org's to vouch for. Anything else must not be
+ * treated as verified or used to accept invites addressed to that email.
+ */
+export function isSsoAssertedEmailTrusted(
+	provider: { domain: string; domainVerified: boolean } | null | undefined,
+	email: string | null | undefined,
+): boolean {
+	return (
+		!!provider &&
+		!!email &&
+		provider.domainVerified &&
+		isEmailOnSsoDomains(email, provider.domain)
+	);
+}
+
 // Better Auth's SSO plugin matches a connection's domains by suffix, so a claim
 // on acme.com also captures users at eu.acme.com and vice versa.
+/**
+ * Marks members of the organization verified once their email domain is on a
+ * verified SSO connection, when they have no login method of their own yet.
+ * SCIM can provision users before the connection exists (or is verified);
+ * they are created unverified, and Better Auth refuses to implicitly link a
+ * first SAML login to an unverified local user, so they could never sign in.
+ * Users with an existing account row (password, social, passkey, SSO) are
+ * left alone: verifying someone else's pre-registered account would let the
+ * IdP link into an account a third party may control.
+ */
+export async function verifyProvisionedMembersOnDomains(
+	organizationId: string,
+	domainList: string,
+): Promise<number> {
+	const candidates = await db
+		.select({ id: tables.user.id, email: tables.user.email })
+		.from(tables.userOrganization)
+		.innerJoin(tables.user, eq(tables.user.id, tables.userOrganization.userId))
+		.where(
+			and(
+				eq(tables.userOrganization.organizationId, organizationId),
+				eq(tables.user.emailVerified, false),
+				notExists(
+					db
+						.select({ id: tables.account.id })
+						.from(tables.account)
+						.where(eq(tables.account.userId, tables.user.id)),
+				),
+			),
+		);
+	const ids = candidates
+		.filter((user) => isEmailOnSsoDomains(user.email, domainList))
+		.map((user) => user.id);
+	if (ids.length === 0) {
+		return 0;
+	}
+	await db
+		.update(tables.user)
+		.set({ emailVerified: true })
+		.where(inArray(tables.user.id, ids));
+	return ids.length;
+}
+
 export function ssoDomainsOverlap(a: string, b: string): boolean {
 	return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
 }
 
 /**
  * Rejects with 409 when any domain equals, contains or is contained in a domain
- * claimed by another non-deleted organization's SSO connection or auto-join
- * setting. A domain may belong to only one organization.
+ * held by another non-deleted organization's verified SSO connection or its
+ * auto-join setting. A domain may belong to only one organization. Unverified
+ * claims (and domains pending DNS proof) don't count, so nobody can squat a
+ * domain they can't prove and lock its real owner out of SSO.
  */
 export async function assertSsoDomainsUnclaimed(
 	domains: string[],
@@ -44,6 +147,7 @@ export async function assertSsoDomainsUnclaimed(
 					isNull(tables.ssoProvider.organizationId),
 					ne(tables.ssoProvider.organizationId, organizationId),
 				),
+				eq(tables.ssoProvider.domainVerified, true),
 				liveOrganization,
 			),
 		);

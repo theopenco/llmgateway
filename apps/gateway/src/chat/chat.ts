@@ -91,6 +91,7 @@ import {
 	getVertexAnthropicProjectId,
 	usesServiceAccountAccessToken,
 } from "@/lib/gcp-token.js";
+import { trackHopLogWrite } from "@/lib/hop-log.js";
 import {
 	evaluateProviderAccessRestriction,
 	findRequestIamRules,
@@ -7880,16 +7881,17 @@ chat.openapi(completions, async (c) => {
 		}
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
-		void trackPendingWork(
-			pendingTieredContentFilter
-				.then((tiered) => publishLog(tiered, logData, options))
-				.catch((error: unknown) => {
-					logger.error("Failed to insert log after content filter", {
-						requestId,
-						error: toError(error),
-					});
-				}),
-		);
+		const deferredWrite = pendingTieredContentFilter
+			.then((tiered) => publishLog(tiered, logData, options))
+			.catch((error: unknown) => {
+				logger.error("Failed to insert log after content filter", {
+					requestId,
+					error: toError(error),
+				});
+			});
+		// A background response waits for this row to learn what it billed.
+		trackHopLogWrite(logData.id, deferredWrite);
+		void trackPendingWork(deferredWrite);
 	};
 
 	if (contentFilterBlocked || tierContentFilterBlocked) {
