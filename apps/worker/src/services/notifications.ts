@@ -45,6 +45,7 @@ import {
 } from "./model-error-rate-alerts.js";
 import { processModelPriceAlerts } from "./model-price-alerts.js";
 import { canReadEvent } from "./notification-scope.js";
+import { processProviderKeyAlerts } from "./provider-key-alerts.js";
 
 import type {
 	MappingErrorCounts,
@@ -398,6 +399,14 @@ export async function processNotifications(now = new Date()): Promise<void> {
 	} catch (error) {
 		logger.error(
 			"Model price alert processing failed",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+	}
+	try {
+		await processProviderKeyAlerts(now);
+	} catch (error) {
+		logger.error(
+			"Provider key alert processing failed",
 			error instanceof Error ? error : new Error(String(error)),
 		);
 	}

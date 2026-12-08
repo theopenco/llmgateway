@@ -68,6 +68,11 @@ const DESCRIPTIONS: Record<
 		description:
 			"Hear when a provider changes the base token, image input, request or web search price of a model.",
 	},
+	provider_key_errors: {
+		title: "Provider key errors",
+		description:
+			"As an owner or admin, hear when a provider key your organization relies on fails above the error rate set in organization preferences.",
+	},
 	marketing: {
 		title: "Product tips and offers",
 		description:
