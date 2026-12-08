@@ -87,6 +87,20 @@ describe("resolveTieredContentFilterPlan", () => {
 		).toBeNull();
 	});
 
+	test("never runs in EU mode, whose classifiers are outside the EU", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		try {
+			expect(
+				await resolveTieredContentFilterPlan(org(), "aws-bedrock", {
+					...enabledSettings,
+					enforceProviderIds: ["aws-bedrock"],
+				}),
+			).toBeNull();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	test("carries the configured classifier", async () => {
 		expect(
 			await resolveTieredContentFilterPlan(org(), "openai", {

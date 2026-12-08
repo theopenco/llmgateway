@@ -2999,6 +2999,13 @@ export const log = snakeCase.table(
 		upstreamRequestId: text(),
 		dataRetentionCleanedUp: boolean().default(false),
 		dataStorageCost: decimal().notNull().default("0"),
+		// Gateway deployment that served the request: "eu" on the EU endpoint,
+		// NULL on the default gateway.
+		gatewayRegion: text(),
+		// Where the serving deployment runs inference ("eu", "us", "global", …),
+		// from the packages/models classification. NULL when no catalogue
+		// provider served the request.
+		inferenceLocation: text(),
 		params: json().$type<{
 			safety_identifier?: string;
 			image_config?: {

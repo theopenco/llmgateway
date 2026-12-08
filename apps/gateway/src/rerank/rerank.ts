@@ -52,6 +52,7 @@ import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -407,6 +408,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 		modelDefId,
 		explicitProvider,
 	} = result;
+	assertEuResidentCandidate(requestedModel, rerankMapping);
 	const providerId = rerankMapping.providerId;
 	const upstreamModel = rerankMapping.externalId;
 	const responseModel = formatUsedModelForDisplay(
