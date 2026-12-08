@@ -363,6 +363,8 @@ Response (200): the updated API key, including its configured limits, consumed `
 
 Reactivating a key (`"status": "active"` on an inactive key) whose expiry has passed requires, in the same request, a future `expiresAt` or `null` to remove the expiry. Under a [maximum key lifetime](/features/api-keys#maximum-key-lifetime) of _N_ days, `expiresAt` cannot be `null` or more than _N_ days away, and reactivation requires an expiry within that window. An expiry-only change is audit-logged as `api_key.update_status`; when the same request changes limits or the description, the expiry change is recorded in that event (`api_key.update_limit` or `api_key.update_description`). Use a date within your organization's maximum lifetime in the examples below.
 
+A master key acts with organization admin authority: it can reactivate any key, and a key it deactivates can then be reactivated in the dashboard only by an owner or admin.
+
 ```bash
 curl -X PATCH https://internal.llmgateway.io/v1/master/keys/ak_... \
   -H "Authorization: Bearer $MASTER_KEY" \

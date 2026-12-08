@@ -201,7 +201,8 @@ confirmation first:
 - **Reactivate** skips keys that are already active, and keys whose expiration
   (TTL) has passed or that exceed the organization's maximum key lifetime;
   reactivate those one at a time with a new expiration.
-  It stops once the organization reaches its active API key limit.
+  It also skips keys an admin deactivated that your role cannot reactivate, and
+  stops once the organization reaches its active API key limit.
 - **Delete** permanently deletes the keys.
 
 Developers can only change keys they created. The managed Lounge key cannot be
@@ -233,7 +234,11 @@ The actions menu on each key offers:
 - **Manage IAM Rules**: Restrict which models, providers, or pricing tiers the key can use
 - **Rename Key**: Change the key's label without touching its secret or history
 - **Activate / Deactivate Key**: Pause usage without deleting the key (reactivating
-  an expired key prompts for a new expiration)
+  an expired key prompts for a new expiration). A key deactivated by an
+  organization owner or admin can only be reactivated by an owner or admin, and
+  one deactivated by a project admin by a project or organization admin; the
+  menu shows who deactivated it. Developers can reactivate keys they
+  deactivated themselves.
 - **Set Expiration**: Shown on active keys flagged **Exceeds max lifetime**; sets
   an expiration within the organization's limit
 - **Roll Key**: Generate a new secret for the key and invalidate the old one (see below)

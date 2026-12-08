@@ -2109,6 +2109,10 @@ export const apiKey = snakeCase.table(
 		status: text({
 			enum: ["active", "inactive", "deleted"],
 		}).default("active"),
+		// Lowest role that may reactivate an inactive key, set when an
+		// organization owner/admin (or master key) or a project admin deactivates
+		// it. Null when the creator, the expiry worker or a legacy write did.
+		deactivatedByRole: text({ enum: ["admin", "project_admin"] }),
 		// Discriminates normal developer keys from embeddable-SDK principals.
 		// `platform_secret` is a long-lived secret on a hidden per-org project.
 		// `platform_publishable` is an intentionally public browser identifier and

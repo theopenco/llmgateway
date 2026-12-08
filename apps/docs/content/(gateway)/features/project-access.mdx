@@ -15,6 +15,8 @@ Use **Project admin** to let someone manage specific projects without giving the
 
 Project admin and Developer assignments require Enterprise access and at least one project grant. Existing feature and preview requirements still apply. Project admins cannot create or archive projects, change [project budgets](/features/project-budgets), change organization settings or provider keys, manage membership, or access organization billing controls. Archiving projects and deleting organizations require an Owner.
 
+A deactivation holds at the deactivator's role: a key deactivated by a project admin can be reactivated only by a project admin or organization admin, and one deactivated by an owner or admin only by an owner or admin. Developers can reactivate their own keys only when they deactivated them.
+
 ## Assign project access
 
 In **Team → Members**, choose **Add Member** or an existing member's **Manage access** action. Select **Project admin**, choose the allowed projects, and save. Invitations carry the selected grants through acceptance. Removing a grant removes access to that project's settings, keys, and usage; the gateway also checks the creator's project access when a key is used, subject to normal cache propagation.
