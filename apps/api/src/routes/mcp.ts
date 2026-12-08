@@ -14,6 +14,10 @@ import {
 	mcpUsageBreakdownSchema,
 } from "@llmgateway/shared";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
+import {
+	getClientIpFromRequest,
+	isIpAllowedByIamRules,
+} from "@llmgateway/shared/client-ip";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { z } from "zod";
@@ -56,18 +60,42 @@ mcp.use("*", async (c, next) => {
 			message: "The API key no longer has project access.",
 		});
 	}
-	const member = await db.query.userOrganization.findFirst({
-		where: { userId: key.createdBy, organizationId: organization.id },
-	});
-	const user = await db.query.user.findFirst({
-		where: { id: key.createdBy },
-		columns: { id: true, name: true },
-	});
+	const [member, user] = await Promise.all([
+		db.query.userOrganization.findFirst({
+			where: { userId: key.createdBy, organizationId: organization.id },
+		}),
+		db.query.user.findFirst({
+			where: { id: key.createdBy },
+			columns: { id: true, name: true },
+		}),
+	]);
 	if (!member || !user) {
 		throw new HTTPException(403, {
 			message: "Organization membership required.",
 		});
 	}
+	const clientIp = getClientIpFromRequest(c);
+	const ruleGroups = await Promise.all([
+		member.role === "developer" && member.teamId
+			? db.query.organizationTeamIamRule.findMany({
+					where: { teamId: member.teamId, status: "active" },
+				})
+			: Promise.resolve([]),
+		db.query.userIamRule.findMany({
+			where: { userOrganizationId: member.id, status: "active" },
+		}),
+		db.query.apiKeyIamRule.findMany({
+			where: { apiKeyId: key.id, status: "active" },
+		}),
+	]);
+	for (const rules of ruleGroups) {
+		if (!isIpAllowedByIamRules(rules, clientIp)) {
+			throw new HTTPException(403, {
+				message: "Access denied by an IP restriction",
+			});
+		}
+	}
+
 	const period = getApiKeyCurrentPeriodState(key);
 	c.set("mcpAccount", {
 		user,

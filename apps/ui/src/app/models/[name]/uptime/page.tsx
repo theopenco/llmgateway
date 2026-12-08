@@ -12,6 +12,9 @@ import { notFound } from "next/navigation";
 
 import Footer from "@/components/landing/footer";
 import { Navbar } from "@/components/landing/navbar";
+import { ModelCtaButton } from "@/components/models/model-cta-button";
+import { VirtualModelBanner } from "@/components/models/virtual-model-banner";
+import { JsonLd } from "@/components/seo/json-ld";
 import { findPublicModelDefinition } from "@/lib/airside-model-fallback";
 import { Badge } from "@/lib/components/badge";
 import {
@@ -22,6 +25,7 @@ import {
 	CardTitle,
 } from "@/lib/components/card";
 import { fetchModelDiscounts, fetchProviders } from "@/lib/fetch-models";
+import { buildFaqSchema } from "@/lib/model-faq";
 import { getCheapestOgMapping } from "@/lib/model-og";
 
 import {
@@ -138,68 +142,33 @@ export default async function ModelUptimePage({ params }: PageProps) {
 		],
 	};
 
-	const faqSchema = {
-		"@context": "https://schema.org",
-		"@type": "FAQPage",
-		mainEntity: [
-			{
-				"@type": "Question",
-				name: `How is ${modelLabel} uptime measured?`,
-				acceptedAnswer: {
-					"@type": "Answer",
-					text: `Uptime is the share of valid requests that completed successfully over the last 24 hours. Client errors (4xx from your request) are excluded so the number reflects service reliability, not invalid requests.`,
-				},
-			},
-			{
-				"@type": "Question",
-				name: `Which providers serve ${modelLabel}?`,
-				acceptedAnswer: {
-					"@type": "Answer",
-					text: `${modelLabel} is currently served by ${providerCount} provider${providerCount === 1 ? "" : "s"}: ${providerNames.join(", ")}. LLM Gateway routes requests to the best healthy provider in real time.`,
-				},
-			},
-			{
-				"@type": "Question",
-				name: `What is TTFT and why does it matter?`,
-				acceptedAnswer: {
-					"@type": "Answer",
-					text: `TTFT (time to first token) is the latency between the request and the first streamed token. Lower TTFT means the model starts responding faster — critical for chat UIs and agent loops.`,
-				},
-			},
-			{
-				"@type": "Question",
-				name: `How often does this page update?`,
-				acceptedAnswer: {
-					"@type": "Answer",
-					text: `Charts refresh every minute and aggregate the most recent 24 hours of traffic across all LLM Gateway projects, bucketed by hour. The current hour fills in as traffic arrives.`,
-				},
-			},
-		],
-	};
+	const faqs = [
+		{
+			question: `How is ${modelLabel} uptime measured?`,
+			answer: `Uptime is the share of valid requests that completed successfully over the last 24 hours. Client errors (4xx from your request) are excluded so the number reflects service reliability, not invalid requests.`,
+		},
+		{
+			question: `Which providers serve ${modelLabel}?`,
+			answer: `${modelLabel} is currently served by ${providerCount} provider${providerCount === 1 ? "" : "s"}: ${providerNames.join(", ")}. LLM Gateway routes requests to the best healthy provider in real time.`,
+		},
+		{
+			question: "What is TTFT and why does it matter?",
+			answer:
+				"TTFT (time to first token) is the latency between the request and the first streamed token. Lower TTFT means the model starts responding faster — critical for chat UIs and agent loops.",
+		},
+		{
+			question: "How often does this page update?",
+			answer:
+				"Charts refresh every minute and aggregate the most recent 24 hours of traffic across all LLM Gateway projects, bucketed by hour. The current hour fills in as traffic arrives.",
+		},
+	];
+	const faqSchema = buildFaqSchema(faqs);
 
 	return (
 		<>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: JSON.stringify(breadcrumbSchema),
-				}}
-			/>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: JSON.stringify(datasetSchema),
-				}}
-			/>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: JSON.stringify(faqSchema),
-				}}
-			/>
+			<JsonLd data={breadcrumbSchema} />
+			<JsonLd data={datasetSchema} />
+			<JsonLd data={faqSchema} />
 			<Navbar />
 			<div className="min-h-screen bg-background pt-24 md:pt-32 pb-16">
 				<div className="container mx-auto px-4 py-8">
@@ -213,6 +182,7 @@ export default async function ModelUptimePage({ params }: PageProps) {
 						</Link>
 					</div>
 
+					<VirtualModelBanner target={modelDef.virtualModelTarget} />
 					<header className="mb-8 max-w-3xl">
 						<div className="flex items-center gap-2 mb-3">
 							<Badge variant="outline" className="gap-1.5">
@@ -276,7 +246,9 @@ export default async function ModelUptimePage({ params }: PageProps) {
 								</p>
 							</div>
 						</div>
-						<ModelUptimeCharts modelId={decodedName} />
+						<ModelUptimeCharts
+							modelId={modelDef.virtualModelTarget ?? decodedName}
+						/>
 					</section>
 
 					<section className="mb-12">
@@ -302,6 +274,20 @@ export default async function ModelUptimePage({ params }: PageProps) {
 									Use this page to verify SLA performance, debug regressions, or
 									pick a primary provider for a self-hosted deployment.
 								</p>
+								<div className="flex flex-wrap items-center gap-x-5 gap-y-3 pt-2">
+									<ModelCtaButton
+										modelId={modelDef.virtualModelTarget ?? decodedName}
+										output={modelDef.output}
+										className="gap-2 font-semibold group/cta"
+										location="model_uptime"
+									/>
+									<Link
+										href="/reliability"
+										className="underline underline-offset-4 transition-colors hover:text-foreground"
+									>
+										How failover works
+									</Link>
+								</div>
 							</CardContent>
 						</Card>
 					</section>
@@ -311,22 +297,13 @@ export default async function ModelUptimePage({ params }: PageProps) {
 							Frequently asked questions
 						</h2>
 						<div className="grid gap-4 md:grid-cols-2">
-							<FaqItem
-								question={`How is ${modelLabel} uptime measured?`}
-								answer={`Uptime is the share of valid requests that completed successfully over the last 24 hours. Client errors (4xx from your request) are excluded so the number reflects service reliability, not invalid requests.`}
-							/>
-							<FaqItem
-								question={`Which providers serve ${modelLabel}?`}
-								answer={`${modelLabel} is currently served by ${providerCount} provider${providerCount === 1 ? "" : "s"}: ${providerNames.join(", ")}. LLM Gateway routes requests to the best healthy provider in real time.`}
-							/>
-							<FaqItem
-								question="What is TTFT and why does it matter?"
-								answer="TTFT (time to first token) is the latency between the request and the first streamed token. Lower TTFT means the model starts responding faster — critical for chat UIs and agent loops."
-							/>
-							<FaqItem
-								question="How often does this page update?"
-								answer="Charts refresh every minute and aggregate the most recent 24 hours of traffic across all LLM Gateway projects, bucketed by hour. The current hour fills in as traffic arrives."
-							/>
+							{faqs.map((faq) => (
+								<FaqItem
+									key={faq.question}
+									question={faq.question}
+									answer={faq.answer}
+								/>
+							))}
 						</div>
 					</section>
 				</div>

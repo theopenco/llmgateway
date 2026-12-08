@@ -1,10 +1,11 @@
 /**
  * Placeholder inside a `regionConfig.endpointMap` entry for a region whose
  * host is not a fixed domain but is derived from a per-credential workspace
- * identifier. Alibaba's Frankfurt region is only reachable through the
- * workspace-dedicated `{WorkspaceId}.eu-central-1.maas.aliyuncs.com` host —
- * it has no shared DashScope domain — so the endpoint can only be completed
- * once the credential's workspace id is known.
+ * identifier. Alibaba's Frankfurt, Hong Kong and Tokyo regions are only
+ * reachable through a workspace-dedicated
+ * `{WorkspaceId}.<region>.maas.aliyuncs.com` host — they have no shared
+ * DashScope domain — so the endpoint can only be completed once the
+ * credential's workspace id is known.
  */
 export const REGION_WORKSPACE_ID_PLACEHOLDER = "{workspaceId}";
 
@@ -21,6 +22,12 @@ export interface ProviderEnvConfig {
 	 * Validated when a credential is saved and surfaced in the admin form.
 	 */
 	exclusive?: ProviderEnvExclusiveGroup[];
+	/**
+	 * Env var holding an API key this provider also accepts, read only when
+	 * its own `apiKey` var is unset (one AWS Bedrock key serves both Bedrock
+	 * providers). Managed and BYOK credentials are never shared.
+	 */
+	fallbackApiKey?: string;
 }
 
 export interface ProviderEnvExclusiveGroup {
@@ -45,7 +52,7 @@ export interface ProviderRegionConfig {
 	endpointMap: Record<string, string>;
 	/**
 	 * Base URL to use for a workspace-scoped region when no workspace id is
-	 * configured. Alibaba's Frankfurt region has such a shared entry point, so
+	 * configured. Alibaba's workspace-scoped regions have such an entry point, so
 	 * the region stays usable from an API key alone; the workspace-dedicated
 	 * host remains the better path because the shared one is documented as
 	 * trial-only (1000 RPM, no SLA, "not recommended for production").
@@ -110,6 +117,11 @@ export interface ProviderDataPolicy {
 	soc2?: 1 | 2 | null;
 	iso27001?: boolean | null;
 	gdpr?: boolean | null;
+	/**
+	 * The provider states it supports HIPAA workloads and signs a business
+	 * associate agreement. Display only: it does not feed compliance routing.
+	 */
+	hipaa?: boolean | null;
 }
 
 /**
@@ -120,6 +132,7 @@ export interface DeclaredCompliance {
 	gdpr: boolean | null;
 	soc2: number | null;
 	iso27001: boolean | null;
+	hipaa?: boolean | null;
 }
 
 /** `policy` with the provider's own declared certifications layered on top. */
@@ -129,11 +142,13 @@ export function applyDeclaredCompliance<
 	policy: T,
 	declared: DeclaredCompliance | null | undefined,
 ): T | ProviderDataPolicy {
+	const declaredHipaa = declared?.hipaa ?? null;
 	if (
 		!declared ||
 		(declared.gdpr === null &&
 			declared.soc2 === null &&
-			declared.iso27001 === null)
+			declared.iso27001 === null &&
+			declaredHipaa === null)
 	) {
 		return policy;
 	}
@@ -145,6 +160,7 @@ export function applyDeclaredCompliance<
 		...base,
 		gdpr: declared.gdpr ?? base.gdpr,
 		iso27001: declared.iso27001 ?? base.iso27001,
+		hipaa: declaredHipaa ?? base.hipaa,
 		soc2:
 			declared.soc2 === null
 				? base.soc2
@@ -245,7 +261,7 @@ export interface ProviderDefinition {
 	name: string;
 	description: string;
 	/**
-	 * Whether LLM Gateway forwards its opaque per-API-key safety identifier
+	 * Whether LLM Gateway forwards its opaque per-organization safety identifier
 	 * to this provider. Informational only; request preparation does not use it.
 	 */
 	forwardsSafetyIdentifier: boolean;
@@ -258,7 +274,10 @@ export interface ProviderDefinition {
 	env: ProviderEnvConfig;
 	// Whether the provider supports request cancellation
 	cancellation?: boolean;
-	/** The gateway can forward Anthropic server-side safeguard review on this provider. */
+	/**
+	 * The gateway can forward Anthropic server-side safeguard review on this
+	 * provider's Claude mappings.
+	 */
 	anthropicSafeguards?: boolean;
 	// Color used for UI representation (hex code)
 	color?: string;
@@ -274,9 +293,6 @@ export interface ProviderDefinition {
 	apiKeyInstructions?: string;
 	// Learn more URL for API key creation
 	learnMore?: string;
-	// Priority weight for routing (default: 1). Lower values deprioritize the provider.
-	// e.g., 0.8 means 20% lower priority (score multiplied by 1/0.8 = 1.25)
-	priority?: number;
 	// Whether requests that match the gateway content filter should avoid this provider
 	// when an alternative provider is available.
 	contentFilter?: boolean;
@@ -328,6 +344,24 @@ export interface ProviderDefinition {
 }
 
 export const providers: ProviderDefinition[] = [
+	{
+		id: "fal-ai",
+		name: "fal",
+		forwardsSafetyIdentifier: false,
+		description: "fal is a platform for generative media inference.",
+		env: {
+			required: { apiKey: "LLM_FAL_AI_API_KEY" },
+			optional: { baseUrl: "LLM_FAL_AI_BASE_URL" },
+		},
+		website: "https://fal.ai",
+		apiKeyInstructions: "Create an API key in the fal dashboard.",
+		learnMore: "https://fal.ai/dashboard/keys",
+		termsUrl: "https://fal.ai/legal/terms-of-service",
+		privacyPolicyUrl: "https://fal.ai/legal/privacy-policy",
+		usagePolicyUrl: "https://fal.ai/legal/acceptable-use-policy",
+		legalEntity: "Features & Labels, Inc.",
+		dataPolicy: null,
+	},
 	{
 		id: "llmgateway",
 		name: "LLM Gateway",
@@ -467,7 +501,6 @@ export const providers: ProviderDefinition[] = [
 		website: "https://ai.google.com",
 		statusPageUrl: "https://aistudio.google.com/status",
 		announcement: null,
-		priority: 0.8,
 		serviceTiers: [
 			{
 				id: "flex",
@@ -506,30 +539,6 @@ export const providers: ProviderDefinition[] = [
 		],
 	},
 	{
-		id: "glacier",
-		name: "Glacier",
-		forwardsSafetyIdentifier: false,
-		description:
-			"Glacier is a stealth provider with Google AI Studio-compatible Gemini endpoints.",
-		env: {
-			required: {
-				apiKey: "LLM_GLACIER_API_KEY",
-				baseUrl: "LLM_GLACIER_BASE_URL",
-			},
-		},
-		cancellation: true,
-		color: "#4285f4",
-		website: null,
-		statusPageUrl: null,
-		announcement: null,
-		termsUrl: null,
-		privacyPolicyUrl: null,
-		legalEntity: null,
-		headquarters: null,
-		dataPolicy: null,
-		priority: 1.2,
-	},
-	{
 		id: "google-vertex",
 		name: "Google Vertex AI",
 		forwardsSafetyIdentifier: false,
@@ -552,6 +561,20 @@ export const providers: ProviderDefinition[] = [
 		website: "https://cloud.google.com/vertex-ai",
 		statusPageUrl: "https://status.cloud.google.com",
 		announcement: null,
+		regionConfig: {
+			optionsKey: "google_vertex_region",
+			defaultRegion: "global",
+			pinDefaultRegion: true,
+			sharedCredentialAcrossRegions: true,
+			regions: [
+				{ id: "global", label: "Global (default)" },
+				{ id: "eu", label: "EU (multi-region)" },
+			],
+			endpointMap: {
+				global: "https://aiplatform.googleapis.com",
+				eu: "https://aiplatform.eu.rep.googleapis.com",
+			},
+		},
 		serviceTiers: [
 			{
 				id: "flex",
@@ -576,8 +599,8 @@ export const providers: ProviderDefinition[] = [
 		headquarters: "US",
 		dataPolicy: {
 			apiTraining: false,
-			promptLogging: false,
-			retentionPeriod: "0 days",
+			promptLogging: true,
+			retentionPeriod: "90 days",
 			soc2: 2,
 			iso27001: true,
 			gdpr: true,
@@ -610,7 +633,6 @@ export const providers: ProviderDefinition[] = [
 		website: "https://cloud.google.com/vertex-ai",
 		statusPageUrl: "https://status.cloud.google.com",
 		announcement: null,
-		priority: 0.2,
 		regionConfig: {
 			optionsKey: "vertex_openai_region",
 			defaultRegion: "global",
@@ -627,8 +649,8 @@ export const providers: ProviderDefinition[] = [
 		headquarters: "US",
 		dataPolicy: {
 			apiTraining: false,
-			promptLogging: false,
-			retentionPeriod: "0 days",
+			promptLogging: true,
+			retentionPeriod: "90 days",
 			soc2: 2,
 			iso27001: true,
 			gdpr: true,
@@ -671,7 +693,24 @@ export const providers: ProviderDefinition[] = [
 		website: "https://cloud.google.com/vertex-ai",
 		statusPageUrl: "https://status.cloud.google.com",
 		announcement: null,
-		priority: 0.2,
+		// Claude 4.7+ runs in the `eu` multi-region; older Claude models only in
+		// europe-west1. No Claude model is served from europe-west4.
+		regionConfig: {
+			optionsKey: "vertex_anthropic_region",
+			defaultRegion: "global",
+			pinDefaultRegion: true,
+			sharedCredentialAcrossRegions: true,
+			regions: [
+				{ id: "global", label: "Global (default)" },
+				{ id: "eu", label: "EU (multi-region)" },
+				{ id: "europe-west1", label: "EU (Belgium)" },
+			],
+			endpointMap: {
+				global: "https://aiplatform.googleapis.com",
+				eu: "https://aiplatform.eu.rep.googleapis.com",
+				"europe-west1": "https://europe-west1-aiplatform.googleapis.com",
+			},
+		},
 		termsUrl: "https://cloud.google.com/terms/service-terms",
 		privacyPolicyUrl: "https://cloud.google.com/terms/cloud-privacy-notice",
 		usagePolicyUrl:
@@ -680,8 +719,8 @@ export const providers: ProviderDefinition[] = [
 		headquarters: "US",
 		dataPolicy: {
 			apiTraining: false,
-			promptLogging: false,
-			retentionPeriod: "0 days",
+			promptLogging: true,
+			retentionPeriod: "90 days",
 			soc2: 2,
 			iso27001: true,
 			gdpr: true,
@@ -714,7 +753,6 @@ export const providers: ProviderDefinition[] = [
 		website: null,
 		statusPageUrl: null,
 		announcement: null,
-		priority: 0.9,
 		termsUrl: null,
 		privacyPolicyUrl: null,
 		legalEntity: null,
@@ -835,7 +873,6 @@ export const providers: ProviderDefinition[] = [
 			promptLogging: true,
 			retentionPeriod: null,
 		},
-		priority: 1.2,
 	},
 	{
 		id: "alibaba",
@@ -868,24 +905,30 @@ export const providers: ProviderDefinition[] = [
 				{ id: "eu-frankfurt", label: "EU (Frankfurt)" },
 				{ id: "us-virginia", label: "US (Virginia)" },
 				{ id: "cn-beijing", label: "China (Beijing)" },
+				{ id: "cn-hongkong", label: "China (Hong Kong)" },
+				{ id: "ap-tokyo", label: "Japan (Tokyo)" },
 			],
 			endpointMap: {
 				singapore: "https://dashscope-intl.aliyuncs.com",
-				// Frankfurt is the one Model Studio region with no shared DashScope
-				// domain: `dashscope-eu`/`dashscope-de` do not exist and aliasing
-				// another region's host would silently execute EU-designated traffic
-				// elsewhere. It is served only by the workspace-dedicated host, whose
-				// workspace id comes from the credential (see the placeholder docs).
+				// Frankfurt, Hong Kong and Tokyo have no shared DashScope domain, and
+				// aliasing another region's host would silently execute traffic
+				// elsewhere. They are served only by the workspace-dedicated host,
+				// whose workspace id comes from the credential (see the placeholder
+				// docs).
 				"eu-frankfurt": `https://${REGION_WORKSPACE_ID_PLACEHOLDER}.eu-central-1.maas.aliyuncs.com`,
 				"us-virginia": "https://dashscope-us.aliyuncs.com",
 				"cn-beijing": "https://dashscope.aliyuncs.com",
+				"cn-hongkong": `https://${REGION_WORKSPACE_ID_PLACEHOLDER}.cn-hongkong.maas.aliyuncs.com`,
+				"ap-tokyo": `https://${REGION_WORKSPACE_ID_PLACEHOLDER}.ap-northeast-1.maas.aliyuncs.com`,
 			},
 			endpointFallbackMap: {
-				// Resolves the workspace from the API key, so Frankfurt still works
-				// without one being configured. Alibaba caps it at 1000 RPM with no
-				// SLA and advises against production use, so a credential that
+				// Resolves the workspace from the API key, so these regions still
+				// work without one being configured. Alibaba caps it at 1000 RPM with
+				// no SLA and advises against production use, so a credential that
 				// supplies a workspace id gets the dedicated host instead.
 				"eu-frankfurt": "https://trial.eu-central-1.maas.aliyuncs.com",
+				"cn-hongkong": "https://trial.cn-hongkong.maas.aliyuncs.com",
+				"ap-tokyo": "https://trial.ap-northeast-1.maas.aliyuncs.com",
 			},
 		},
 		termsUrl:
@@ -1023,8 +1066,8 @@ export const providers: ProviderDefinition[] = [
 				region: "LLM_AWS_BEDROCK_REGION",
 			},
 		},
-		priority: 2,
 		cancellation: true,
+		anthropicSafeguards: true,
 		color: "#FF9900",
 		website: "https://aws.amazon.com/bedrock",
 		statusPageUrl: "https://health.aws.amazon.com/health/status",
@@ -1126,10 +1169,12 @@ export const providers: ProviderDefinition[] = [
 	},
 	{
 		id: "aws-mantle",
-		name: "AWS Mantle",
+		// Kept separate from aws-bedrock so OpenAI models on Bedrock can be
+		// blocked, allowed and rate limited as one provider.
+		name: "AWS Bedrock (OpenAI)",
 		forwardsSafetyIdentifier: false,
 		description:
-			"OpenAI frontier models on Amazon Bedrock's Mantle and Runtime Responses APIs",
+			"OpenAI models on Amazon Bedrock, served through the Mantle and Runtime OpenAI-compatible APIs",
 		env: {
 			required: {
 				apiKey: "LLM_AWS_MANTLE_API_KEY",
@@ -1138,8 +1183,8 @@ export const providers: ProviderDefinition[] = [
 				baseUrl: "LLM_AWS_MANTLE_BASE_URL",
 				region: "LLM_AWS_MANTLE_REGION",
 			},
+			fallbackApiKey: "LLM_AWS_BEDROCK_API_KEY",
 		},
-		priority: 2,
 		cancellation: true,
 		color: "#FF9900",
 		website: "https://aws.amazon.com/bedrock",
@@ -1154,6 +1199,11 @@ export const providers: ProviderDefinition[] = [
 				{ id: "us-east-1", label: "US East (N. Virginia)" },
 				{ id: "us-east-2", label: "US East (Ohio)" },
 				{ id: "us-west-2", label: "US West (Oregon)" },
+				{ id: "eu-north-1", label: "EU (Stockholm)" },
+				{ id: "eu-central-1", label: "EU (Frankfurt)" },
+				{ id: "eu-west-1", label: "EU (Ireland)" },
+				{ id: "eu-west-2", label: "EU (London)" },
+				{ id: "ap-northeast-1", label: "Asia Pacific (Tokyo)" },
 			],
 			endpointMap: {
 				global: "https://bedrock-runtime.us-east-1.amazonaws.com",
@@ -1161,6 +1211,11 @@ export const providers: ProviderDefinition[] = [
 				"us-east-1": "https://bedrock-mantle.us-east-1.api.aws",
 				"us-east-2": "https://bedrock-mantle.us-east-2.api.aws",
 				"us-west-2": "https://bedrock-mantle.us-west-2.api.aws",
+				"eu-north-1": "https://bedrock-mantle.eu-north-1.api.aws",
+				"eu-central-1": "https://bedrock-mantle.eu-central-1.api.aws",
+				"eu-west-1": "https://bedrock-mantle.eu-west-1.api.aws",
+				"eu-west-2": "https://bedrock-mantle.eu-west-2.api.aws",
+				"ap-northeast-1": "https://bedrock-mantle.ap-northeast-1.api.aws",
 			},
 			modelPrefixMap: { global: "global.", us: "us." },
 			// Bedrock long-term API keys are IAM-global: one ABSK key authenticates
@@ -1188,7 +1243,7 @@ export const providers: ProviderDefinition[] = [
 		id: "azure",
 		name: "Azure",
 		forwardsSafetyIdentifier: true,
-		description: "Microsoft Azure - enterprise-grade OpenAI models",
+		description: "Microsoft Azure - enterprise-grade OpenAI-compatible models",
 		encryptedReasoning: true,
 		env: {
 			required: {
@@ -1224,7 +1279,6 @@ export const providers: ProviderDefinition[] = [
 		apiKeyInstructions:
 			"The resource name can be found in your Azure base URL: https://<resource-name>.openai.azure.com",
 		learnMore: "https://docs.llmgateway.io/integrations/azure",
-		priority: 2,
 		serviceTiers: [
 			{
 				id: "priority",
@@ -1234,44 +1288,6 @@ export const providers: ProviderDefinition[] = [
 					"Premium low-latency tier at a 100% premium. Requires a Global Standard or Data Zone (US) deployment.",
 			},
 		],
-		termsUrl: "https://www.microsoft.com/licensing/terms",
-		privacyPolicyUrl: "https://privacy.microsoft.com/privacystatement",
-		usagePolicyUrl: "https://www.microsoft.com/en-us/legal/terms-of-use",
-		legalEntity: "Microsoft Corporation",
-		headquarters: "US",
-		dataPolicy: {
-			apiTraining: false,
-			promptLogging: false,
-			retentionPeriod: "0 days",
-			soc2: 2,
-			iso27001: true,
-			gdpr: true,
-		},
-	},
-	{
-		id: "azure-ai-foundry",
-		name: "Azure AI Foundry",
-		forwardsSafetyIdentifier: false,
-		description:
-			"Microsoft Azure AI Foundry - third-party models (Grok, Llama, Mistral, ...) via the Azure Models inference endpoint",
-		env: {
-			required: {
-				apiKey: "LLM_AZURE_AI_FOUNDRY_API_KEY",
-				resource: "LLM_AZURE_AI_FOUNDRY_RESOURCE",
-			},
-			optional: {
-				apiVersion: "LLM_AZURE_AI_FOUNDRY_API_VERSION",
-			},
-		},
-		cancellation: true,
-		color: "#0078D4",
-		website: "https://azure.microsoft.com/en-us/products/ai-foundry",
-		statusPageUrl: "https://status.ai.azure.com",
-		announcement: null,
-		apiKeyInstructions:
-			"The resource name can be found in your Azure AI Foundry base URL: https://<resource-name>.services.ai.azure.com",
-		learnMore: "https://docs.llmgateway.io/integrations/azure",
-		priority: 1.5,
 		termsUrl: "https://www.microsoft.com/licensing/terms",
 		privacyPolicyUrl: "https://privacy.microsoft.com/privacystatement",
 		usagePolicyUrl: "https://www.microsoft.com/en-us/legal/terms-of-use",
@@ -1352,7 +1368,6 @@ export const providers: ProviderDefinition[] = [
 			promptLogging: false,
 			retentionPeriod: "0 days",
 		},
-		priority: 1.2,
 	},
 	{
 		id: "moonshot",
@@ -1380,7 +1395,6 @@ export const providers: ProviderDefinition[] = [
 			promptLogging: false,
 			retentionPeriod: "0 days",
 		},
-		priority: 1.2,
 	},
 	{
 		id: "baidu",
@@ -1431,18 +1445,27 @@ export const providers: ProviderDefinition[] = [
 		website: "https://perplexity.ai",
 		statusPageUrl: "https://status.perplexity.com",
 		announcement: null,
-		termsUrl: "https://www.perplexity.ai/hub/legal/terms-of-service",
+		termsUrl:
+			"https://www.perplexity.ai/hub/legal/perplexity-api-terms-of-service",
 		privacyPolicyUrl: "https://www.perplexity.ai/hub/legal/privacy-policy",
 		usagePolicyUrl: "https://www.perplexity.ai/hub/legal/aup",
 		legalEntity: "Perplexity AI, Inc.",
 		headquarters: "US",
+		// The API terms rule out training; zero data retention needs a written
+		// agreement with Perplexity.
 		dataPolicy: {
 			apiTraining: false,
-			promptLogging: false,
-			retentionPeriod: "0 days",
+			promptLogging: null,
+			retentionPeriod: "varies by API and model; ZDR by written agreement",
 			soc2: 2,
 			gdpr: true,
 		},
+		additionalLinks: [
+			{
+				desc: "API privacy and data retention",
+				link: "https://docs.perplexity.ai/guides/privacy-security",
+			},
+		],
 	},
 	{
 		id: "nebius",
@@ -1589,67 +1612,6 @@ export const providers: ProviderDefinition[] = [
 		},
 	},
 	{
-		id: "scx-ai",
-		managedInAirside: true,
-		name: "SCX.ai (Turbo)",
-		forwardsSafetyIdentifier: false,
-		description:
-			"SCX.ai is an Australian sovereign AI platform providing OpenAI-compatible Turbo inference endpoints — up to 4x faster than comparable providers — for a range of open models and SCX's own models, hosted on renewable-powered infrastructure.",
-		env: {
-			required: {
-				apiKey: "LLM_SCX_AI_API_KEY",
-			},
-		},
-		cancellation: true,
-		color: "#1a1a2e",
-		modelCardBadge: "Up to 4x faster",
-		website: "https://scx.ai",
-		statusPageUrl: null,
-		announcement: null,
-		termsUrl: "https://scx.ai/terms",
-		privacyPolicyUrl: "https://scx.ai/privacy",
-		usagePolicyUrl: "https://scx.ai/terms",
-		legalEntity: "SCX.ai Holdings Limited",
-		headquarters: "AU",
-		dataPolicy: {
-			apiTraining: false,
-			promptLogging: false,
-			retentionPeriod: "0 days",
-			soc2: 1,
-			iso27001: true,
-		},
-	},
-	{
-		id: "scx-ai-gp",
-		managedInAirside: true,
-		name: "SCX.ai",
-		forwardsSafetyIdentifier: false,
-		description:
-			"SCX.ai is an Australian sovereign AI platform providing OpenAI-compatible general-purpose inference endpoints for a range of open models and SCX's own models, hosted on renewable-powered infrastructure.",
-		env: {
-			required: {
-				apiKey: "LLM_SCX_AI_API_KEY",
-			},
-		},
-		cancellation: true,
-		color: "#1a1a2e",
-		website: "https://scx.ai",
-		statusPageUrl: null,
-		announcement: null,
-		termsUrl: "https://scx.ai/terms",
-		privacyPolicyUrl: "https://scx.ai/privacy",
-		usagePolicyUrl: "https://scx.ai/terms",
-		legalEntity: "SCX.ai Holdings Limited",
-		headquarters: "AU",
-		dataPolicy: {
-			apiTraining: false,
-			promptLogging: false,
-			retentionPeriod: "0 days",
-			soc2: 1,
-			iso27001: true,
-		},
-	},
-	{
 		id: "custom",
 		name: "Custom",
 		forwardsSafetyIdentifier: false,
@@ -1667,32 +1629,6 @@ export const providers: ProviderDefinition[] = [
 		legalEntity: null,
 		headquarters: null,
 		dataPolicy: null,
-	},
-	{
-		id: "nanogpt",
-		name: "NanoGPT",
-		forwardsSafetyIdentifier: false,
-		description: "NanoGPT offers a large selection of models",
-		env: {
-			required: {
-				apiKey: "LLM_NANO_GPT_API_KEY",
-			},
-		},
-		cancellation: true,
-		color: "#10b981",
-		website: "https://nano-gpt.com",
-		statusPageUrl: "https://status.nano-gpt.com",
-		announcement: null,
-		termsUrl: "https://nano-gpt.com/legal/terms-of-service",
-		privacyPolicyUrl: "https://nano-gpt.com/legal/privacy-policy",
-		usagePolicyUrl: "https://nano-gpt.com/legal/terms-of-service",
-		legalEntity: "NanoGPT LLC",
-		headquarters: "US",
-		dataPolicy: {
-			apiTraining: false,
-			promptLogging: null,
-			retentionPeriod: null,
-		},
 	},
 	{
 		id: "bytedance",
@@ -1751,34 +1687,6 @@ export const providers: ProviderDefinition[] = [
 		usagePolicyUrl: "https://www.minimax.io/audio/doc/terms-of-service.html",
 		legalEntity: "Nanonoble Pte. Ltd.",
 		headquarters: "CN",
-		dataPolicy: {
-			apiTraining: false,
-			promptLogging: true,
-			retentionPeriod: null,
-		},
-		priority: 1.2,
-	},
-	{
-		id: "embercloud",
-		name: "EmberCloud",
-		forwardsSafetyIdentifier: false,
-		description:
-			"EmberCloud provides access to a variety of large language models via an OpenAI-compatible API",
-		env: {
-			required: {
-				apiKey: "LLM_EMBERCLOUD_API_KEY",
-			},
-		},
-		cancellation: true,
-		color: "#FF6047",
-		website: "https://www.embercloud.ai",
-		statusPageUrl: "https://www.embercloud.ai/status",
-		announcement: null,
-		termsUrl: "https://www.embercloud.ai/terms",
-		privacyPolicyUrl: "https://www.embercloud.ai/privacy",
-		usagePolicyUrl: "https://www.embercloud.ai/terms",
-		legalEntity: "EmberCloud Systems",
-		headquarters: "US",
 		dataPolicy: {
 			apiTraining: false,
 			promptLogging: true,
@@ -1960,37 +1868,11 @@ export const providers: ProviderDefinition[] = [
 		},
 	},
 	{
-		id: "reve",
-		name: "Reve",
-		forwardsSafetyIdentifier: false,
-		description:
-			"Reve's image generation models with native 4K resolution and code-based controllable image creation.",
-		env: {
-			required: {
-				apiKey: "LLM_REVE_API_KEY",
-			},
-		},
-		cancellation: false,
-		color: "#1a1a2e",
-		website: "https://reve.com",
-		statusPageUrl: "https://status.reve.com",
-		announcement: null,
-		termsUrl:
-			"https://help.reve.com/hc/en-us/articles/46731550696468-Terms-of-service",
-		privacyPolicyUrl:
-			"https://help.reve.com/hc/en-us/articles/46731763484692-Privacy-policy",
-		usagePolicyUrl:
-			"https://help.reve.com/hc/en-us/articles/46731490142484-Usage-policy",
-		legalEntity: "Reve AI, Inc.",
-		headquarters: "US",
-		dataPolicy: null,
-	},
-	{
 		id: "elevenlabs",
 		name: "ElevenLabs",
 		forwardsSafetyIdentifier: false,
 		description:
-			"ElevenLabs provides lifelike, low-latency text-to-speech models in 70+ languages.",
+			"ElevenLabs provides lifelike, low-latency text-to-speech and speech-to-text models in 70+ languages.",
 		env: {
 			required: {
 				apiKey: "LLM_ELEVENLABS_API_KEY",
@@ -2017,30 +1899,6 @@ export const providers: ProviderDefinition[] = [
 			iso27001: false,
 			gdpr: true,
 		},
-	},
-	{
-		id: "gonka24",
-		managedInAirside: true,
-		name: "Gonka24",
-		forwardsSafetyIdentifier: false,
-		description:
-			"Gonka24 serves open-weight large language models via an OpenAI-compatible inference gateway.",
-		env: {
-			required: {
-				apiKey: "LLM_GONKA_24_API_KEY",
-			},
-		},
-		cancellation: true,
-		color: "#000000",
-		website: "https://gonka24.com",
-		statusPageUrl: null,
-		announcement: null,
-		termsUrl: "https://gonka24.com/terms",
-		privacyPolicyUrl: "https://gonka24.com/privacy",
-		usagePolicyUrl: "https://gonka24.com/terms",
-		legalEntity: "Investment company Temir LLC",
-		headquarters: "KZ",
-		dataPolicy: null,
 	},
 	{
 		id: "fireworks",
@@ -2086,67 +1944,6 @@ export const providers: ProviderDefinition[] = [
 		},
 	},
 	{
-		id: "ranoai",
-		name: "RanoAI",
-		forwardsSafetyIdentifier: false,
-		description:
-			"RanoAI serves open-weight large language models on Furiosa RNGD NPU hardware via an OpenAI-compatible inference API.",
-		env: {
-			required: {
-				apiKey: "LLM_RANOAI_API_KEY",
-			},
-		},
-		cancellation: true,
-		color: "#000000",
-		website: "https://ranoai.com",
-		statusPageUrl: null,
-		announcement: null,
-		termsUrl: "https://ranoai.com/terms",
-		privacyPolicyUrl: "https://ranoai.com/privacy",
-		usagePolicyUrl: "https://ranoai.com/terms",
-		legalEntity: "Always With You, LLC",
-		headquarters: "US",
-		dataPolicy: {
-			apiTraining: false,
-			promptLogging: false,
-			retentionPeriod: "0 days",
-		},
-	},
-	{
-		id: "consensusprotocol",
-		managedInAirside: true,
-		name: "Consensus Protocol",
-		forwardsSafetyIdentifier: false,
-		description:
-			"Consensus Protocol serves open-weight large language models on dedicated GPU hardware it operates, via an OpenAI-compatible inference API.",
-		env: {
-			required: {
-				apiKey: "LLM_CONSENSUSPROTOCOL_API_KEY",
-			},
-		},
-		cancellation: true,
-		color: "#dc2626",
-		website: "https://consensusprotocol.org",
-		statusPageUrl: null,
-		announcement: null,
-		termsUrl: "https://consensusprotocol.org/terms",
-		privacyPolicyUrl: "https://consensusprotocol.org/privacy",
-		usagePolicyUrl: "https://consensusprotocol.org/terms",
-		legalEntity: "Consensus Protocol LLC",
-		headquarters: "US",
-		dataPolicy: {
-			apiTraining: false,
-			promptLogging: false,
-			retentionPeriod: "0 days",
-		},
-		additionalLinks: [
-			{
-				desc: "Inference data handling",
-				link: "https://consensusprotocol.org/data-policy",
-			},
-		],
-	},
-	{
 		id: "tencent",
 		name: "Tencent Cloud",
 		forwardsSafetyIdentifier: false,
@@ -2178,7 +1975,6 @@ export const providers: ProviderDefinition[] = [
 			promptLogging: false,
 			retentionPeriod: null,
 		},
-		priority: 1.2,
 	},
 	{
 		id: "atria",
@@ -2243,6 +2039,72 @@ export const providers: ProviderDefinition[] = [
 			},
 		],
 	},
+	{
+		id: "cloudflare",
+		name: "Cloudflare",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Cloudflare Workers AI runs open-weight models on Cloudflare's global GPU network through an OpenAI-compatible API.",
+		env: {
+			required: {
+				apiKey: "LLM_CLOUDFLARE_API_KEY",
+				accountId: "LLM_CLOUDFLARE_ACCOUNT_ID",
+			},
+		},
+		cancellation: true,
+		color: "#F38020",
+		website: "https://developers.cloudflare.com/workers-ai",
+		statusPageUrl: "https://www.cloudflarestatus.com",
+		announcement: null,
+		apiKeyInstructions:
+			"Use a Cloudflare API token with Workers AI permissions, plus the 32-character account ID from your Cloudflare dashboard.",
+		termsUrl: "https://www.cloudflare.com/terms/",
+		privacyPolicyUrl: "https://www.cloudflare.com/privacypolicy/",
+		usagePolicyUrl:
+			"https://www.cloudflare.com/service-specific-terms-developer-platform/",
+		legalEntity: "Cloudflare, Inc.",
+		headquarters: "US",
+		dataPolicy: {
+			apiTraining: false,
+			promptLogging: false,
+			retentionPeriod: "0 days",
+			soc2: 2,
+			iso27001: true,
+			gdpr: true,
+		},
+	},
+	{
+		id: "hetzner",
+		name: "Hetzner",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Hetzner Inference API serves open-weight models from Hetzner's own EU data centers through an OpenAI-compatible API, with zero data retention.",
+		env: {
+			required: {
+				apiKey: "LLM_HETZNER_API_KEY",
+			},
+		},
+		cancellation: true,
+		color: "#D50C2D",
+		website: "https://www.hetzner.com/ai/inference-api/",
+		statusPageUrl: "https://status.hetzner.com",
+		announcement: null,
+		apiKeyInstructions: "Create an Inference Token in the Hetzner Console.",
+		learnMore: "https://docs.hetzner.com/ai/inference-api/overview/",
+		termsUrl: "https://www.hetzner.com/legal/terms-and-conditions/",
+		privacyPolicyUrl: "https://www.hetzner.com/legal/privacy-policy/",
+		usagePolicyUrl: "https://www.hetzner.com/legal/system-policies/",
+		legalEntity: "Hetzner Online GmbH",
+		headquarters: "DE",
+		dataPolicy: {
+			apiTraining: false,
+			promptLogging: false,
+			retentionPeriod: "0 days",
+			soc2: null,
+			iso27001: true,
+			gdpr: true,
+		},
+	},
 ] as const satisfies ProviderDefinition[];
 
 export type ProviderId = (typeof providers)[number]["id"];
@@ -2258,11 +2120,14 @@ export function getProviderDefinition(
  * replay, so moving a conversation to another provider fails upstream.
  */
 export function usesEncryptedReasoning(
-	mapping: { providerId: string; reasoning?: boolean } | undefined,
+	mapping:
+		| { providerId: string; reasoning?: boolean; encryptedReasoning?: boolean }
+		| undefined,
 ): boolean {
 	return (
 		mapping?.reasoning === true &&
-		getProviderDefinition(mapping.providerId)?.encryptedReasoning === true
+		(mapping.encryptedReasoning ??
+			getProviderDefinition(mapping.providerId)?.encryptedReasoning) === true
 	);
 }
 
@@ -2286,6 +2151,19 @@ export function getRegionScopedDefaultRegion(
 		return undefined;
 	}
 	return regionConfig.defaultRegion;
+}
+
+/**
+ * The region a platform credential actually serves. A provider with no global
+ * region (Alibaba) sends an unpinned credential's traffic to its default
+ * region, so such a credential is treated as pinned there; elsewhere an
+ * unpinned credential stays region-agnostic (null).
+ */
+export function getEffectiveCredentialRegion(
+	providerId: ProviderId | string,
+	region: string | null | undefined,
+): string | null {
+	return region || getRegionScopedDefaultRegion(providerId) || null;
 }
 
 /**
@@ -2610,8 +2488,25 @@ export function getProviderComplianceFailures(
 	];
 }
 
+/** Data-policy fields a single model mapping can override on its provider. */
+export type MappingDataPolicy = Partial<
+	Pick<ProviderDataPolicy, "apiTraining" | "promptLogging" | "retentionPeriod">
+>;
+
+/** `provider` with a mapping's data-policy overrides layered on top. */
+export function withMappingDataPolicy(
+	provider: ProviderDefinition,
+	override: MappingDataPolicy | undefined,
+): ProviderDefinition {
+	if (!override || !provider.dataPolicy) {
+		return provider;
+	}
+	return { ...provider, dataPolicy: { ...provider.dataPolicy, ...override } };
+}
+
 export interface ModelMappingAvailability {
 	providerId: string;
+	dataPolicy?: MappingDataPolicy;
 	deprecatedAt?: Date | null;
 	deactivatedAt?: Date | null;
 }
@@ -2625,6 +2520,50 @@ export function isLiveMapping(
 		(mapping.deprecatedAt && mapping.deprecatedAt <= now) ||
 		(mapping.deactivatedAt && mapping.deactivatedAt <= now)
 	);
+}
+
+export const BATCH_ENDPOINTS = [
+	"/v1/chat/completions",
+	"/v1/responses",
+	"/v1/embeddings",
+] as const;
+
+export type BatchEndpoint = (typeof BATCH_ENDPOINTS)[number];
+
+export interface BatchEndpointMapping extends ModelMappingAvailability {
+	streaming?: boolean | "only" | null;
+	realtime?: boolean | null;
+	realtimeTranscription?: boolean | null;
+	embeddings?: boolean | null;
+}
+
+/**
+ * Batch API endpoints that can run a mapping's requests. Batches replay each
+ * line as a non-streaming request, so realtime and streaming-only mappings run
+ * none. /v1/responses bridges every request to chat completions, so it accepts
+ * every chat model.
+ */
+export function getBatchEndpoints(
+	mapping: BatchEndpointMapping,
+	model: { output?: readonly string[] | null },
+	now: Date = new Date(),
+): BatchEndpoint[] {
+	if (
+		!isLiveMapping(mapping, now) ||
+		mapping.realtime ||
+		mapping.realtimeTranscription ||
+		mapping.streaming === "only"
+	) {
+		return [];
+	}
+	const output = model.output;
+	if (output?.includes("embedding")) {
+		return mapping.embeddings ? ["/v1/embeddings"] : [];
+	}
+	if (!output || output.length === 0 || output.includes("text")) {
+		return ["/v1/chat/completions", "/v1/responses"];
+	}
+	return [];
 }
 
 /**
@@ -2653,7 +2592,10 @@ export function getCompliantProvidersForModel(
 		);
 		if (
 			provider &&
-			getProviderComplianceFailures(provider, policy).length === 0
+			getProviderComplianceFailures(
+				withMappingDataPolicy(provider, mapping.dataPolicy),
+				policy,
+			).length === 0
 		) {
 			compliant.add(provider.id);
 		}
@@ -2724,9 +2666,8 @@ export const PROVIDER_COUNTRY_NAMES: Record<string, string> = {
 	CN: "China",
 	NL: "Netherlands",
 	FR: "France",
+	DE: "Germany",
 	JP: "Japan",
-	KZ: "Kazakhstan",
-	AU: "Australia",
 };
 
 /** Convert an ISO 3166-1 alpha-2 country code to its Unicode flag emoji. */
@@ -2737,11 +2678,16 @@ export function countryCodeToFlag(code: string): string {
 		.replace(/./g, (char) => String.fromCodePoint(127397 + char.charCodeAt(0)));
 }
 
-const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
+// Created on first use: Hermes (the iOS app) has no Intl.DisplayNames.
+let regionNames: Intl.DisplayNames | null | undefined;
 
 /** English name for an ISO 3166-1 alpha-2 country code. */
 export function countryName(code: string): string {
-	return PROVIDER_COUNTRY_NAMES[code] ?? regionNames.of(code) ?? code;
+	regionNames ??=
+		typeof Intl.DisplayNames === "function"
+			? new Intl.DisplayNames(["en"], { type: "region" })
+			: null;
+	return PROVIDER_COUNTRY_NAMES[code] ?? regionNames?.of(code) ?? code;
 }
 
 /** Distinct provider-headquarters countries, sorted by name. */

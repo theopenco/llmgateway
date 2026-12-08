@@ -33,9 +33,9 @@ test("registration reuses canonical metadata and lets providers copy a tariff", 
 	await expect(page.getByLabel("Family", { exact: true })).toHaveCount(0);
 	await page.getByTestId("cached-input-price").fill("9");
 	await page.getByRole("button", { name: "Use catalog price" }).click();
-	await expect(page.getByTestId("input-price")).toHaveValue("0.1");
-	await expect(page.getByTestId("output-price")).toHaveValue("0.5");
-	await expect(page.getByTestId("cached-input-price")).toHaveValue("");
+	await expect(page.getByTestId("input-price")).toHaveValue("0.17");
+	await expect(page.getByTestId("output-price")).toHaveValue("0.36");
+	await expect(page.getByTestId("cached-input-price")).toHaveValue("0.09");
 	await expect(page.getByTestId("request-price")).toHaveValue("0");
 	await page.getByTestId("model-name-input").fill("new-provider-model");
 	await expect(page.getByLabel("Display name", { exact: true })).toHaveValue(
@@ -104,7 +104,12 @@ test("provider resources render indexable content and link every guide and tool"
 		const json = await page
 			.locator('script[type="application/ld+json"]')
 			.textContent();
-		expect(JSON.parse(json!).url).toBe(`https://airside.llmgateway.io${path}`);
+		const graph = JSON.parse(json!)["@graph"] as Array<{
+			"@type": string;
+			url?: string;
+		}>;
+		expect(graph.map((node) => node["@type"])).toContain("BreadcrumbList");
+		expect(graph[0].url).toBe(`https://airside.llmgateway.io${path}`);
 		expect(
 			await page.evaluate(
 				() => document.documentElement.scrollWidth <= window.innerWidth,

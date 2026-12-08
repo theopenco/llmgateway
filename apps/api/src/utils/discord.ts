@@ -486,11 +486,23 @@ export async function notifyEnterpriseContact(args: {
 	email: string;
 	country: string;
 	size: string;
+	seats?: string | null;
+	needs?: string | null;
 	deployment?: string | null;
 	message: string;
 	ipAddress?: string | null;
 }): Promise<void> {
-	const { name, email, country, size, deployment, message, ipAddress } = args;
+	const {
+		name,
+		email,
+		country,
+		size,
+		seats,
+		needs,
+		deployment,
+		message,
+		ipAddress,
+	} = args;
 	const truncatedMessage =
 		message.length > 1000 ? `${message.slice(0, 1000)}…` : message;
 
@@ -506,6 +518,10 @@ export async function notifyEnterpriseContact(args: {
 						{ name: "Email", value: email, inline: true },
 						{ name: "Country", value: country, inline: true },
 						{ name: "Company Size", value: size, inline: true },
+						...(seats ? [{ name: "Seats", value: seats, inline: true }] : []),
+						...(needs
+							? [{ name: "Looking For", value: needs, inline: false }]
+							: []),
 						...(deployment
 							? [{ name: "Deployment", value: deployment, inline: true }]
 							: []),
@@ -524,22 +540,26 @@ export async function notifyEnterpriseContact(args: {
 }
 
 /**
- * A carrier asking to be added to its shared channel with our crew. Lands in
- * the provider-request channel so whoever handles listings can send the
- * invite to the address the carrier verified.
+ * A carrier clicked "Request an invite" for its shared channel with our crew.
+ * Nothing is sent to the carrier; whoever handles listings adds the verified
+ * address by hand. The fields carry dates so an established carrier does not
+ * read as a new signup.
  */
 export async function notifyAirsideCrewInvite(args: {
 	companyName: string;
 	email: string;
 	website?: string | null;
+	registered: string;
 	carriers: string[];
 	listingFee: string;
 }): Promise<void> {
-	const { companyName, email, website, carriers, listingFee } = args;
+	const { companyName, email, website, registered, carriers, listingFee } =
+		args;
 
 	await sendDiscordNotification(
 		{
-			content: "\u{1F6E9}\uFE0F Airside carrier wants a crew channel invite.",
+			content:
+				"\u{1F6E9}\uFE0F An Airside carrier asked to join its crew channel. Add the address below by hand.",
 			embeds: [
 				{
 					title: "Airside Crew Invite Request",
@@ -550,6 +570,7 @@ export async function notifyAirsideCrewInvite(args: {
 						...(website
 							? [{ name: "Website", value: website, inline: false }]
 							: []),
+						{ name: "Registered", value: registered, inline: true },
 						{ name: "Listing fee", value: listingFee, inline: true },
 						{
 							name: "Carriers",
@@ -563,6 +584,69 @@ export async function notifyAirsideCrewInvite(args: {
 		},
 		process.env.DISCORD_ENTERPRISE_NOTIFICATION_URL ??
 			process.env.DISCORD_NOTIFICATION_URL,
+	);
+}
+
+/**
+ * A carrier paid the one-time Airside listing fee. Lands in the enterprise
+ * channel next to crew invite requests so the team can follow up with the
+ * new carrier.
+ */
+export async function notifyAirsideListingPaid(args: {
+	companyName: string;
+	companyId: string;
+	email: string | null;
+	website?: string | null;
+	amount: number;
+	currency: string;
+	checkoutSessionId: string;
+	paymentUrl?: string | null;
+}): Promise<void> {
+	const {
+		companyName,
+		companyId,
+		email,
+		website,
+		amount,
+		currency,
+		checkoutSessionId,
+		paymentUrl,
+	} = args;
+
+	await sendDiscordNotification(
+		{
+			content: "\u{1F4B8} An Airside carrier paid the listing fee.",
+			embeds: [
+				{
+					title: "Airside Listing Fee Paid",
+					url: paymentUrl ?? undefined,
+					color: 0x10b981, // Green
+					fields: [
+						{ name: "Company", value: companyName, inline: true },
+						{
+							name: "Amount",
+							value: formatAmount(amount, currency),
+							inline: true,
+						},
+						{ name: "Payer", value: email ?? "Unknown", inline: true },
+						...(website
+							? [{ name: "Website", value: website, inline: false }]
+							: []),
+						{ name: "Company ID", value: companyId, inline: true },
+						{
+							name: "Checkout session",
+							value: checkoutSessionId,
+							inline: false,
+						},
+					],
+					timestamp: new Date().toISOString(),
+				},
+			],
+		},
+		process.env.DISCORD_ENTERPRISE_NOTIFICATION_URL ??
+			process.env.DISCORD_NOTIFICATION_URL,
+		// Awaited inside the Stripe webhook; a hung Discord call must not stall it.
+		DISCORD_ALERT_TIMEOUT_MS,
 	);
 }
 
@@ -815,6 +899,69 @@ export async function notifyOrgLimitReached(args: {
 		},
 		process.env.DISCORD_ORG_LIMIT_NOTIFICATION_URL ??
 			process.env.DISCORD_NOTIFICATION_URL,
+		DISCORD_ALERT_TIMEOUT_MS,
+	);
+}
+
+export async function notifyAirsideFiling(args: {
+	kind:
+		| "claim"
+		| "branding"
+		| "provider-key"
+		| "initial"
+		| "update"
+		| "metadata"
+		| "routing"
+		| "relist";
+	id: string;
+	providerId: string;
+	modelName?: string | null;
+}): Promise<void> {
+	const webhookUrl = process.env.DISCORD_AIRSIDE_NOTIFICATION_URL;
+	if (!webhookUrl) {
+		return;
+	}
+	const labels = {
+		claim: "Carrier claim",
+		branding: "Branding change",
+		"provider-key": "Provider key",
+		initial: "New listing",
+		update: "Price change",
+		metadata: "Listing change",
+		routing: "Fare change",
+		relist: "Relist request",
+	};
+	await sendDiscordNotification(
+		{
+			embeds: [
+				{
+					title: `Airside filing: ${labels[args.kind]}`,
+					url: process.env.ADMIN_URL
+						? `${process.env.ADMIN_URL.replace(/\/$/, "")}/airside-filings`
+						: undefined,
+					color: 0xf5a623,
+					fields: [
+						{
+							name: "Carrier",
+							value: args.providerId.slice(0, 1024),
+							inline: true,
+						},
+						...(args.modelName
+							? [
+									{
+										name: "Model",
+										value: args.modelName.slice(0, 1024),
+										inline: true,
+									},
+								]
+							: []),
+						{ name: "Filing", value: args.id.slice(0, 1024) },
+					],
+					timestamp: new Date().toISOString(),
+				},
+			],
+		},
+		webhookUrl,
 		DISCORD_ALERT_TIMEOUT_MS,
 	);
 }

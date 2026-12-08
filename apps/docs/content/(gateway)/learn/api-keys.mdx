@@ -40,7 +40,9 @@ Use this page to:
 Click **Create API Key** and configure:
 
 - **Name**: A label such as `production`, `staging`, or `ci`
-- **Expiration (TTL)**: An optional time-to-live after which the key disables itself
+- **Expiration (TTL)**: A time-to-live after which the key disables itself;
+  optional unless your organization sets a [maximum key
+  lifetime](/features/api-keys#maximum-key-lifetime)
 - **All-time usage limit**: An optional lifetime spend cap for the key
 - **Recurring usage limit**: An optional spend cap that resets on a schedule
 
@@ -67,10 +69,21 @@ expiration**:
 - **Activate** an expired key and you'll be prompted to set a fresh TTL before it
   comes back online
 - Keys with no TTL, or whose TTL is still in the future, can be enabled and
-  disabled without setting a new expiration
+  disabled without setting a new expiration, unless a maximum key lifetime
+  requires a compliant one
+
+To set or change an expiration from your own backend, pass `expiresAt` to the
+[master key API](/features/master-keys#create-a-gateway-api-key).
 
 This makes TTL keys ideal for temporary access — short-lived demos, CI runs, or
 contractor keys that should not linger.
+
+When your organization sets a [maximum key
+lifetime](/features/api-keys#maximum-key-lifetime), the expiration is required
+and capped at that limit. Keys that predate the limit and expire later, or
+never, show an **Exceeds max lifetime** badge. For an active key, use **Set
+Expiration** in the key's menu; for an inactive one, **Activate Key** prompts
+for a compliant expiration before reactivating it.
 
 ## Usage Limits
 
@@ -89,6 +102,9 @@ Examples:
 
 If a key hits either limit, requests using that key are rejected until the key
 is updated or, for recurring limits, the next window begins.
+
+To cap the combined spend of every key in a project, set a [project
+budget](/learn/preferences#budget) in the project's **Settings → Preferences**.
 
 Low-spend active keys without a limit get a [suggested cap](#limit-suggestions)
 you can apply in one click.
@@ -132,7 +148,8 @@ Each key in the list shows:
 
 The period selector next to the search box switches the **Usage** column
 between **All time** (the default), **Last 24 hours**, **Last 7 days**, **Last
-30 days**, and **Last 90 days**. The choice is kept in the page URL. Limits and
+30 days**, **Last 90 days**, and a **Custom range** of calendar days picked in
+your display timezone. The choice is kept in the page URL. Limits and
 their gauges always measure against all-time and current-window spend,
 whatever period is selected. Period usage comes from hourly rollups, so the
 latest requests can take a few minutes to appear.
@@ -182,7 +199,8 @@ confirmation first:
 
 - **Deactivate** skips keys that are already inactive.
 - **Reactivate** skips keys that are already active, and keys whose expiration
-  (TTL) has passed, which you reactivate one at a time with a new expiration.
+  (TTL) has passed or that exceed the organization's maximum key lifetime;
+  reactivate those one at a time with a new expiration.
   It stops once the organization reaches its active API key limit.
 - **Delete** permanently deletes the keys.
 
@@ -216,6 +234,8 @@ The actions menu on each key offers:
 - **Rename Key**: Change the key's label without touching its secret or history
 - **Activate / Deactivate Key**: Pause usage without deleting the key (reactivating
   an expired key prompts for a new expiration)
+- **Set Expiration**: Shown on active keys flagged **Exceeds max lifetime**; sets
+  an expiration within the organization's limit
 - **Roll Key**: Generate a new secret for the key and invalidate the old one (see below)
 - **Update limits**: Change all-time or recurring limits
 - **Delete**: Permanently remove the key
@@ -241,6 +261,10 @@ its spend tracking.
 1. Open the key's actions menu and choose **Roll Key**
 2. Confirm in the dialog
 3. Copy the new secret and update every client using the old one
+
+To roll from your own backend, use [`POST
+/v1/master/keys/{id}/roll`](/features/master-keys#roll-a-gateway-api-key) with a
+master key.
 
 <Callout type="warning">
 	The previous secret stops working immediately, and the new one is shown only
@@ -300,12 +324,17 @@ The page also shows how many API keys you are using relative to your plan
 allowance. The cap counts **active** keys across every project in the
 organization, so deactivated and deleted keys do not count against it.
 
-- **Free**: Standard API key count limit
-- **Pro**: A larger allowance
-- **Enterprise**: Custom limits
+- **Free**: 5 active keys
+- **Pro (legacy)**: 20 active keys
+- **Enterprise**: 500 active keys
+
+A custom per-organization limit set by LLM Gateway overrides these defaults —
+except for an Enterprise-plan organization whose Enterprise access has lapsed,
+which stays at 5 active keys.
 
 Owners and admins can also set a per-member key cap on the [Team
 page](/learn/team), which applies on top of the organization-wide allowance.
 
 If you reach the limit, the **Create API Key** button is disabled until you
-delete or deactivate unused keys, or upgrade.
+delete or deactivate unused keys. Contact
+[contact@llmgateway.io](mailto:contact@llmgateway.io) to raise the limit.

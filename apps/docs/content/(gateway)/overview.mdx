@@ -38,7 +38,9 @@ curl -X POST https://api.llmgateway.io/v1/chat/completions \
 }'
 ```
 
-LLM Gateway maintains compatibility with the OpenAI API format, making migration seamless. Note that unknown or unsupported request parameters (for example `stop`, `seed`, `logprobs`, or `logit_bias`) are accepted and silently ignored rather than rejected, so a request carrying them still succeeds — the parameter just has no effect.
+LLM Gateway maintains compatibility with the OpenAI API format, making migration seamless. Note that unknown or unsupported request parameters (for example `max_completion_tokens`, `stream_options`, `logprobs`, or `logit_bias`) are accepted and silently ignored rather than rejected, so a request carrying them still succeeds — the parameter just has no effect. Use `max_tokens` to limit completion length.
+
+`stop` (a string or up to 4 strings) and `seed` (an integer) are forwarded in each provider's native form where the selected mapping accepts them, and dropped otherwise: `seed` never reaches Anthropic, AWS Bedrock or the Responses API, `stop` never reaches the Responses API or OpenAI o-series models, and Anthropic drops whitespace-only stop sequences. A mapping that declares `supported_parameters` without them does not receive them.
 
 ## Hosted vs. Self-Hosted
 

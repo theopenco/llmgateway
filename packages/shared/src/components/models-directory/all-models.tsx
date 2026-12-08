@@ -1,5 +1,6 @@
 "use client";
 
+import { useWindowVirtualizer } from "@tanstack/react-virtual";
 import {
 	AlertCircle,
 	AlertTriangle,
@@ -13,6 +14,7 @@ import {
 	Eye,
 	Gift,
 	Globe,
+	Layers,
 	MessageSquare,
 	Wrench,
 	Zap,
@@ -43,6 +45,11 @@ import {
 	ListOrdered,
 	SlidersHorizontal,
 	Clock,
+	AudioLines,
+	FileText,
+	Radio,
+	ScanText,
+	Rows3,
 } from "lucide-react";
 import Link from "next/link.js";
 import { usePathname, useRouter, useSearchParams } from "next/navigation.js";
@@ -52,6 +59,8 @@ import React, {
 	useCallback,
 	useEffect,
 	useDeferredValue,
+	useLayoutEffect,
+	useRef,
 } from "react";
 
 import { getProviderIcon } from "@/components/provider-icons";
@@ -87,8 +96,11 @@ import {
 	shouldShowDeactivationNotice,
 	type ModelMappingStatus,
 } from "@/deactivation";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { discountFraction } from "@/lib/discount";
 import { cn } from "@/lib/utils";
+
+import { expandVirtualModels } from "@llmgateway/models";
 
 import {
 	matchesCapability,
@@ -100,6 +112,15 @@ import {
 	formatPerSecondPriceLabel,
 	formatPerUnitPrice,
 } from "./format";
+import {
+	InferenceLocationBadge,
+	isEuMapping,
+	mappingInferenceLocation,
+	parseRegionFilter,
+	REGION_FILTER_LABELS,
+	REGION_FILTERS,
+} from "./inference-location";
+import { hasBatchSupport } from "./mapping-capabilities";
 import { ModelCard } from "./model-card";
 import { applyCategoryFilter } from "./model-category-filters";
 import {
@@ -117,6 +138,7 @@ import {
 	parseStrictPrice,
 	PRICE_UNIT_FIELDS,
 } from "./pricing-schedule";
+import { normalizeSearchText } from "./search-normalize";
 import { isVisibleMapping } from "./status-filters";
 import {
 	applyUseCaseFilter,
@@ -125,7 +147,6 @@ import {
 	isUseCaseCategory,
 	providerRowPassesFilters,
 } from "./use-case-filters";
-import { useIsMobile } from "./use-mobile";
 
 import type {
 	ApiModel,
@@ -186,6 +207,11 @@ interface AllModelsProps {
 	 * Embedding surfaces like the dashboard render their own header instead.
 	 */
 	hideHeader?: boolean;
+	/**
+	 * Offer the "All" list mode: every result on one window-virtualized page
+	 * instead of numbered pages. Only for surfaces that scroll the window.
+	 */
+	allowShowAll?: boolean;
 }
 
 type SortField =
@@ -298,6 +324,20 @@ function computeCapabilities(
 	if (provider.vision) {
 		capabilities.push({ icon: Eye, label: "Vision", color: "text-green-500" });
 	}
+	if (provider.audio) {
+		capabilities.push({
+			icon: AudioLines,
+			label: "Audio Input",
+			color: "text-rose-500",
+		});
+	}
+	if (provider.document) {
+		capabilities.push({
+			icon: FileText,
+			label: "Documents",
+			color: "text-slate-500",
+		});
+	}
 	if (provider.tools) {
 		capabilities.push({
 			icon: Wrench,
@@ -361,6 +401,20 @@ function computeCapabilities(
 			color: "text-sky-500",
 		});
 	}
+	if (provider.realtime || provider.realtimeTranscription) {
+		capabilities.push({
+			icon: Radio,
+			label: "Realtime",
+			color: "text-emerald-500",
+		});
+	}
+	if (model?.output?.includes("ocr")) {
+		capabilities.push({
+			icon: ScanText,
+			label: "OCR",
+			color: "text-lime-600",
+		});
+	}
 	if (model?.output?.includes("embedding")) {
 		capabilities.push({
 			icon: Boxes,
@@ -396,6 +450,13 @@ function computeCapabilities(
 			color: "text-sky-500",
 		});
 	}
+	if (hasBatchSupport(provider)) {
+		capabilities.push({
+			icon: Layers,
+			label: "Batch API",
+			color: "text-fuchsia-500",
+		});
+	}
 	return capabilities;
 }
 
@@ -405,6 +466,10 @@ function computeCapabilities(
 const CAPABILITY_LABEL_BY_FILTER_KEY: Record<string, string> = {
 	streaming: "Streaming",
 	vision: "Vision",
+	audioInput: "Audio Input",
+	document: "Documents",
+	realtime: "Realtime",
+	ocr: "OCR",
 	tools: "Tools",
 	reasoning: "Reasoning",
 	reasoningBudget: "Reasoning Budget",
@@ -419,6 +484,7 @@ const CAPABILITY_LABEL_BY_FILTER_KEY: Record<string, string> = {
 	decisions: "Decisions",
 	searchApi: "Search API",
 	webSearch: "Web Search",
+	batch: "Batch API",
 };
 
 function shouldShowStabilityWarning(
@@ -444,8 +510,8 @@ function formatPrice(
 	if (discountNum > 0) {
 		const discountedPrice = (priceNum * 1e6 * (1 - discountNum)).toFixed(2);
 		return (
-			<div className="flex flex-col items-end">
-				<div className="flex items-center gap-1">
+			<div className="flex max-w-full flex-col items-end">
+				<div className="flex flex-wrap items-center justify-end gap-x-1">
 					<span className="line-through text-muted-foreground text-xs">
 						${originalPrice}
 					</span>
@@ -590,6 +656,9 @@ const ModelTableRow = React.memo(
 									)}
 								</Link>
 							)}
+							{isEuMapping(row.provider) && (
+								<InferenceLocationBadge location="eu" />
+							)}
 							{isCustom && (
 								<Badge
 									variant="outline"
@@ -683,6 +752,25 @@ const ModelTableRow = React.memo(
 								>
 									{row.model.id}
 								</Link>
+							)}
+							{row.model.virtualModelTarget && (
+								<Tooltip>
+									<TooltipTrigger asChild>
+										<Badge
+											variant="outline"
+											className="shrink-0 text-[10px]"
+											tabIndex={0}
+										>
+											Virtual
+										</Badge>
+									</TooltipTrigger>
+									<TooltipContent>
+										<p>
+											Currently {row.model.virtualModelTarget}. The served
+											version and pricing may change.
+										</p>
+									</TooltipContent>
+								</Tooltip>
 							)}
 							{row.model.premium && (
 								<Tooltip>
@@ -1020,12 +1108,239 @@ const GridModelCard = React.memo(
 	),
 );
 
+// Distance from the top of the document to the list, which the window
+// virtualizer needs to map the page scroll offset onto list items. It moves
+// whenever content above the list changes height (filter panel, banners).
+function useDocumentOffset<T extends HTMLElement>() {
+	const ref = useRef<T>(null);
+	const [offset, setOffset] = useState(0);
+	useLayoutEffect(() => {
+		const update = () => {
+			if (ref.current) {
+				setOffset(
+					Math.round(ref.current.getBoundingClientRect().top + window.scrollY),
+				);
+			}
+		};
+		update();
+		const observer = new ResizeObserver(update);
+		observer.observe(document.body);
+		window.addEventListener("resize", update);
+		return () => {
+			observer.disconnect();
+			window.removeEventListener("resize", update);
+		};
+	}, []);
+	return [ref, offset] as const;
+}
+
+// Each item renders into its own <tbody> so a row plus its expanded detail
+// row is measured as one unit; spacer bodies stand in for off-screen rows.
+function VirtualTableBodies<T>({
+	items,
+	getKey,
+	colSpan,
+	renderItem,
+}: {
+	items: T[];
+	getKey: (item: T) => string;
+	colSpan: number;
+	renderItem: (item: T) => React.ReactNode;
+}) {
+	const [anchorRef, scrollMargin] =
+		useDocumentOffset<HTMLTableSectionElement>();
+	const virtualizer = useWindowVirtualizer({
+		count: items.length,
+		estimateSize: () => 57,
+		overscan: 12,
+		scrollMargin,
+		getItemKey: (index) => getKey(items[index]),
+	});
+	const virtualItems = virtualizer.getVirtualItems();
+	const first = virtualItems[0];
+	const last = virtualItems[virtualItems.length - 1];
+	const paddingTop = first ? first.start - scrollMargin : 0;
+	const paddingBottom = last
+		? virtualizer.getTotalSize() - (last.end - scrollMargin)
+		: 0;
+
+	return (
+		<>
+			<tbody ref={anchorRef} aria-hidden="true">
+				{paddingTop > 0 && (
+					<tr>
+						<td colSpan={colSpan} style={{ height: paddingTop, padding: 0 }} />
+					</tr>
+				)}
+			</tbody>
+			{virtualItems.map((virtualItem) => (
+				<tbody
+					key={virtualItem.key}
+					data-index={virtualItem.index}
+					ref={virtualizer.measureElement}
+				>
+					{renderItem(items[virtualItem.index])}
+				</tbody>
+			))}
+			{paddingBottom > 0 && (
+				<tbody aria-hidden="true">
+					<tr>
+						<td
+							colSpan={colSpan}
+							style={{ height: paddingBottom, padding: 0 }}
+						/>
+					</tr>
+				</tbody>
+			)}
+		</>
+	);
+}
+
+const GRID_COLUMN_QUERIES = [
+	{ query: "(min-width: 1024px)", columns: 3 },
+	{ query: "(min-width: 768px)", columns: 2 },
+];
+
+// Mirrors the grid's md:grid-cols-2 lg:grid-cols-3 breakpoints.
+function useGridColumns(): number {
+	const [columns, setColumns] = useState(1);
+	useEffect(() => {
+		const lists = GRID_COLUMN_QUERIES.map(({ query }) =>
+			window.matchMedia(query),
+		);
+		const update = () => {
+			const match = GRID_COLUMN_QUERIES.find((_, i) => lists[i].matches);
+			setColumns(match?.columns ?? 1);
+		};
+		update();
+		for (const list of lists) {
+			list.addEventListener("change", update);
+		}
+		return () => {
+			for (const list of lists) {
+				list.removeEventListener("change", update);
+			}
+		};
+	}, []);
+	return columns;
+}
+
+function VirtualGrid<T>({
+	items,
+	getKey,
+	renderItem,
+}: {
+	items: T[];
+	getKey: (item: T) => string;
+	renderItem: (item: T) => React.ReactNode;
+}) {
+	const columns = useGridColumns();
+	const [containerRef, scrollMargin] = useDocumentOffset<HTMLDivElement>();
+	const rowCount = Math.ceil(items.length / columns);
+	const virtualizer = useWindowVirtualizer({
+		count: rowCount,
+		estimateSize: () => 440,
+		overscan: 3,
+		scrollMargin,
+	});
+
+	useEffect(() => {
+		virtualizer.measure();
+	}, [columns, virtualizer]);
+
+	return (
+		<div
+			ref={containerRef}
+			className="relative"
+			style={{ height: virtualizer.getTotalSize() }}
+		>
+			{virtualizer.getVirtualItems().map((virtualRow) => (
+				<div
+					key={virtualRow.key}
+					data-index={virtualRow.index}
+					ref={virtualizer.measureElement}
+					className="absolute left-0 top-0 grid w-full gap-6 pb-6"
+					style={{
+						gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+						transform: `translateY(${virtualRow.start - scrollMargin}px)`,
+					}}
+				>
+					{items
+						.slice(virtualRow.index * columns, (virtualRow.index + 1) * columns)
+						.map((item) => (
+							<React.Fragment key={getKey(item)}>
+								{renderItem(item)}
+							</React.Fragment>
+						))}
+				</div>
+			))}
+		</div>
+	);
+}
+
+const CAPABILITY_TOGGLE_KEYS = [
+	"streaming",
+	"vision",
+	"audioInput",
+	"document",
+	"tools",
+	"reasoning",
+	"reasoningBudget",
+	"jsonOutput",
+	"jsonOutputSchema",
+	"imageGeneration",
+	"videoGeneration",
+	"audioGeneration",
+	"transcription",
+	"realtime",
+	"embedding",
+	"rerank",
+	"ocr",
+	"decisions",
+	"searchApi",
+	"webSearch",
+	"batch",
+	"free",
+	"discounted",
+] as const;
+
+type CapabilityToggles = Record<
+	(typeof CAPABILITY_TOGGLE_KEYS)[number],
+	boolean
+>;
+
+const SHOW_ALL_STORAGE_KEY = "llmgateway-models-show-all";
+
+// Storage access throws when the browser blocks site data; the list mode then
+// simply is not remembered.
+// Docs and gateway error messages link to `?features=tools,webSearch`.
+function parseFeaturesParam(value: string | null) {
+	const requested = (value ?? "").split(",");
+	return CAPABILITY_TOGGLE_KEYS.filter((key) => requested.includes(key));
+}
+
+function readShowAllPreference(): boolean {
+	try {
+		return window.localStorage.getItem(SHOW_ALL_STORAGE_KEY) === "1";
+	} catch {
+		return false;
+	}
+}
+
+function writeShowAllPreference(showAll: boolean): boolean {
+	try {
+		window.localStorage.setItem(SHOW_ALL_STORAGE_KEY, showAll ? "1" : "0");
+		return true;
+	} catch {
+		return false;
+	}
+}
 const TABLE_ROWS_PER_PAGE = 50;
 const GRID_MODELS_PER_PAGE = 12;
 
 export function AllModels({
 	children,
-	models,
+	models: catalogue,
 	providers,
 	title,
 	description,
@@ -1039,7 +1354,9 @@ export function AllModels({
 	defaultCategory = "all",
 	hideUseCaseFilter = false,
 	hideHeader = false,
+	allowShowAll = false,
 }: AllModelsProps) {
+	const models = useMemo(() => expandVirtualModels(catalogue), [catalogue]);
 	const router = useRouter();
 	const pathname = usePathname();
 	const searchParams = useSearchParams();
@@ -1063,6 +1380,9 @@ export function AllModels({
 		}
 	}, [isMobile, searchParams, viewMode]);
 
+	const [showAll, setShowAll] = useState(
+		allowShowAll && searchParams.get("all") === "1",
+	);
 	const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
 	const [copiedModel, setCopiedModel] = useState<string | null>(null);
 
@@ -1091,8 +1411,8 @@ export function AllModels({
 	const urlCategory = searchParams.get("category");
 
 	// The status chips are single-select: `?status=` holds at most one value.
-	// Legacy `?deactivated=true` links map onto the Deactivated chip so old
-	// URLs keep working. No param means the default view (no status filter).
+	// A legacy `?deactivated=true` link keeps its inclusive "show deactivated
+	// too" view unless an explicit status chip is also set.
 	function getStatusFilterFromUrl(
 		searchParams: URLSearchParams,
 	): ModelMappingStatus | null {
@@ -1100,7 +1420,7 @@ export function AllModels({
 		if (status && isModelMappingStatus(status) && status !== "active") {
 			return status;
 		}
-		return searchParams.get("deactivated") === "true" ? "deactivated" : null;
+		return null;
 	}
 
 	const [filters, setFilters] = useState(() => {
@@ -1114,26 +1434,13 @@ export function AllModels({
 			: isUseCaseCategory(urlCategory)
 				? urlCategory
 				: defaultCategory;
-		const capabilities = {
-			streaming: searchParams.get("streaming") === "true",
-			vision: searchParams.get("vision") === "true",
-			tools: searchParams.get("tools") === "true",
-			reasoning: searchParams.get("reasoning") === "true",
-			reasoningBudget: searchParams.get("reasoningBudget") === "true",
-			jsonOutput: searchParams.get("jsonOutput") === "true",
-			jsonOutputSchema: searchParams.get("jsonOutputSchema") === "true",
-			imageGeneration: searchParams.get("imageGeneration") === "true",
-			videoGeneration: searchParams.get("videoGeneration") === "true",
-			audioGeneration: searchParams.get("audioGeneration") === "true",
-			transcription: searchParams.get("transcription") === "true",
-			embedding: searchParams.get("embedding") === "true",
-			rerank: searchParams.get("rerank") === "true",
-			decisions: searchParams.get("decisions") === "true",
-			searchApi: searchParams.get("searchApi") === "true",
-			webSearch: searchParams.get("webSearch") === "true",
-			free: searchParams.get("free") === "true",
-			discounted: searchParams.get("discounted") === "true",
-		};
+		const linkedFeatures = parseFeaturesParam(searchParams.get("features"));
+		const capabilities = Object.fromEntries(
+			CAPABILITY_TOGGLE_KEYS.map((key) => [
+				key,
+				searchParams.get(key) === "true" || linkedFeatures.includes(key),
+			]),
+		) as CapabilityToggles;
 		// A deep link can pair the category with a capability it excludes; the
 		// toggle renders disabled, so drop the filter rather than emptying the
 		// directory through a control that cannot be cleared.
@@ -1151,7 +1458,11 @@ export function AllModels({
 			capabilities,
 			selectedProvider: searchParams.get("provider") ?? "all",
 			status: getStatusFilterFromUrl(searchParams),
+			showDeactivated:
+				searchParams.get("deactivated") === "true" &&
+				getStatusFilterFromUrl(searchParams) === null,
 			source: searchParams.get("source") ?? "all",
+			region: parseRegionFilter(searchParams.get("region")),
 			eligibleOnly: searchParams.get("eligibility") === "eligible",
 			inputPrice: {
 				min: searchParams.get("inputPriceMin") ?? "",
@@ -1173,7 +1484,8 @@ export function AllModels({
 	});
 
 	// Same-page links (e.g. the Lounge plan lists on /models) change the query
-	// without remounting, so follow the URL for the Lounge plan and panel.
+	// without remounting, so follow the URL for the Lounge plan, region and
+	// panel.
 	const urlLoungePlan = showLoungePlanFilter
 		? (searchParams.get("lounge") ?? "all")
 		: "all";
@@ -1185,6 +1497,12 @@ export function AllModels({
 				: { ...prev, loungePlan: urlLoungePlan },
 		);
 	}, [urlLoungePlan]);
+	const urlRegion = parseRegionFilter(searchParams.get("region"));
+	useEffect(() => {
+		setFilters((prev) =>
+			prev.region === urlRegion ? prev : { ...prev, region: urlRegion },
+		);
+	}, [urlRegion]);
 	useEffect(() => {
 		if (urlShowFilters) {
 			setShowFilters(true);
@@ -1246,9 +1564,44 @@ export function AllModels({
 		[],
 	);
 
+	// Paginated stays the server-rendered default; a returning visitor's
+	// stored choice is applied after hydration.
+	useEffect(() => {
+		if (allowShowAll && readShowAllPreference()) {
+			setShowAll(true);
+			updateUrlWithFilters({ all: "1", page: undefined });
+		}
+	}, [allowShowAll, updateUrlWithFilters]);
+
+	// Rewrite a `?features=` deep link into the per-capability params the
+	// toggles maintain, so turning one off also removes it from the URL.
+	useEffect(() => {
+		const params = new URLSearchParams(window.location.search);
+		if (params.has("features")) {
+			updateUrlWithFilters({
+				features: undefined,
+				...Object.fromEntries(
+					parseFeaturesParam(params.get("features")).map((key) => [
+						key,
+						"true",
+					]),
+				),
+			});
+		}
+	}, [updateUrlWithFilters]);
+
+	const changeShowAll = useCallback(
+		(next: boolean) => {
+			setShowAll(next);
+			writeShowAllPreference(next);
+			updateUrlWithFilters({ all: next ? "1" : undefined, page: undefined });
+		},
+		[updateUrlWithFilters],
+	);
+
 	const setStatusFilter = useCallback(
 		(status: ModelMappingStatus | null) => {
-			setFilters((prev) => ({ ...prev, status }));
+			setFilters((prev) => ({ ...prev, status, showDeactivated: false }));
 			updateUrlWithFilters({
 				status: status ?? undefined,
 				deactivated: undefined,
@@ -1269,7 +1622,7 @@ export function AllModels({
 					mapping,
 					{
 						status: filters.status,
-						showDeactivated: false,
+						showDeactivated: filters.showDeactivated,
 						eligibleOnly: filters.eligibleOnly,
 					},
 					now,
@@ -1281,10 +1634,17 @@ export function AllModels({
 			totalModelCount: visibleModelCount,
 			totalProviderCount: providers.length,
 		};
-	}, [models, providers, filters.status, filters.eligibleOnly]);
+	}, [
+		models,
+		providers,
+		filters.status,
+		filters.showDeactivated,
+		filters.eligibleOnly,
+	]);
 
 	const modelsWithProviders: ModelWithProviders[] = useMemo(() => {
 		const now = new Date();
+		const providerById = new Map(providers.map((p) => [p.id, p]));
 
 		const baseModels = models
 			.filter((model) => {
@@ -1299,24 +1659,56 @@ export function AllModels({
 			.map((model) => {
 				// Filter out deprecated provider mappings, plus deactivated ones
 				// unless the visitor opted into seeing them; with a status chip
-				// active only mappings of exactly that status remain
-				const visibleMappings = model.mappings.filter((mapping) =>
-					isVisibleMapping(
-						mapping,
-						{
-							status: filters.status,
-							showDeactivated: false,
-							eligibleOnly: filters.eligibleOnly,
-						},
-						now,
-					),
+				// active only mappings of exactly that status remain.
+				// The region filter and the EU category keep only deployments in
+				// that location, so a model stays listed, and a provider counted,
+				// only through a mapping that runs there.
+				const visibleMappings = model.mappings.filter(
+					(mapping) =>
+						providerRowPassesFilters(model, mapping, {
+							providerFilter:
+								filters.selectedProvider === "all"
+									? null
+									: filters.selectedProvider,
+							capabilities: filters.capabilities,
+							categoryFilter,
+							category: filters.category,
+						}) &&
+						withinBounds(
+							inputPriceInUnit(mapping, priceUnit),
+							filters.inputPrice.min,
+							filters.inputPrice.max,
+						) &&
+						withinBounds(
+							outputPriceInUnit(mapping, priceUnit),
+							filters.outputPrice.min,
+							filters.outputPrice.max,
+						) &&
+						withinBounds(
+							mapping.contextSize ?? null,
+							filters.contextSize.min,
+							filters.contextSize.max,
+						) &&
+						(!priceUnit || minUnitPrice(mapping, priceUnit) !== null) &&
+						isVisibleMapping(
+							mapping,
+							{
+								status: filters.status,
+								showDeactivated: filters.showDeactivated,
+								eligibleOnly: filters.eligibleOnly,
+							},
+							now,
+						) &&
+						(filters.region === "all" ||
+							mappingInferenceLocation(mapping) === filters.region) &&
+						(categoryFilter !== "eu" || isEuMapping(mapping)),
 				);
 
 				return {
 					...model,
 					providerDetails: visibleMappings.map((mapping) => ({
 						provider: mapping,
-						providerInfo: providers.find((p) => p.id === mapping.providerId)!,
+						providerInfo: providerById.get(mapping.providerId)!,
 					})),
 				};
 			})
@@ -1334,23 +1726,20 @@ export function AllModels({
 				)
 			: baseModels;
 
+		// Fuzzy search: token-based, accent-insensitive for Latin letters, and
+		// ignores punctuation (see normalizeSearchText).
+		// The query only needs tokenizing once, not once per model.
+		const normalize = normalizeSearchText;
+		const queryTokens = deferredSearchQuery
+			.trim()
+			.toLowerCase()
+			.split(/\s+/)
+			.map(normalize)
+			.filter(Boolean);
+		const normalizedQuery = normalize(deferredSearchQuery);
+
 		const filteredModels = preFilteredModels.filter((model) => {
-			// Improved fuzzy search: token-based, accent-insensitive, ignores punctuation
 			if (deferredSearchQuery) {
-				const normalize = (str: string) =>
-					str
-						.toLowerCase()
-						.normalize("NFD")
-						.replace(/[\u0300-\u036f]/g, "") // strip accents
-						.replace(/[^a-z0-9]/g, "");
-
-				const queryTokens = deferredSearchQuery
-					.trim()
-					.toLowerCase()
-					.split(/\s+/)
-					.map((t: string) => t.replace(/[^a-z0-9]/g, ""))
-					.filter(Boolean);
-
 				const providerStrings = (model.providerDetails ?? []).flatMap((p) => [
 					p.provider.providerId,
 					p.providerInfo?.name ?? "",
@@ -1363,16 +1752,17 @@ export function AllModels({
 					...providerStrings,
 				];
 				const haystack = normalize(haystackParts.join(" "));
-				const normalizedQuery = normalize(deferredSearchQuery);
 
 				const containsAllTokens = queryTokens.every((t: string) =>
 					haystack.includes(t),
 				);
 				const containsPhrase = normalizedQuery
 					? haystack.includes(normalizedQuery)
-					: true;
+					: false;
 
-				if (!(containsAllTokens || containsPhrase)) {
+				// A query with nothing searchable in it (only spaces or punctuation)
+				// filters nothing.
+				if (normalizedQuery && !(containsAllTokens || containsPhrase)) {
 					return false;
 				}
 			}
@@ -1410,71 +1800,31 @@ export function AllModels({
 			}
 
 			// Capability filters
-			if (
-				filters.capabilities.streaming &&
-				!model.providerDetails.some((p) =>
-					matchesCapability("streaming", p.provider),
-				)
-			) {
-				return false;
-			}
-			if (
-				filters.capabilities.vision &&
-				!model.providerDetails.some((p) =>
-					matchesCapability("vision", p.provider),
-				)
-			) {
-				return false;
-			}
-			if (
-				filters.capabilities.tools &&
-				!model.providerDetails.some((p) =>
-					matchesCapability("tools", p.provider),
-				)
-			) {
-				return false;
-			}
-			if (
-				filters.capabilities.reasoning &&
-				!model.providerDetails.some((p) =>
-					matchesCapability("reasoning", p.provider),
-				)
-			) {
-				return false;
-			}
-			if (
-				filters.capabilities.reasoningBudget &&
-				!model.providerDetails.some((p) =>
-					matchesCapability("reasoningMaxTokens", p.provider),
-				)
-			) {
-				return false;
-			}
-			if (
-				filters.capabilities.jsonOutput &&
-				!model.providerDetails.some((p) =>
-					matchesCapability("jsonOutput", p.provider),
-				)
-			) {
-				return false;
-			}
-			if (
-				filters.capabilities.jsonOutputSchema &&
-				!model.providerDetails.some((p) =>
-					matchesCapability("jsonOutputSchema", p.provider),
-				)
-			) {
-				return false;
+			for (const [toggleKey, capability] of [
+				["streaming", "streaming"],
+				["vision", "vision"],
+				["tools", "tools"],
+				["audioInput", "audioInput"],
+				["document", "document"],
+				["realtime", "realtime"],
+				["reasoning", "reasoning"],
+				["reasoningBudget", "reasoningMaxTokens"],
+				["jsonOutput", "jsonOutput"],
+				["jsonOutputSchema", "jsonOutputSchema"],
+				["webSearch", "webSearch"],
+				["batch", "batch"],
+				["discounted", "discounted"],
+			] as const) {
+				if (
+					filters.capabilities[toggleKey] &&
+					!model.providerDetails.some((p) =>
+						matchesCapability(capability, p.provider),
+					)
+				) {
+					return false;
+				}
 			}
 			if (!matchesOutputCapabilities(filters.capabilities, model.output)) {
-				return false;
-			}
-			if (
-				filters.capabilities.webSearch &&
-				!model.providerDetails.some((p) =>
-					matchesCapability("webSearch", p.provider),
-				)
-			) {
 				return false;
 			}
 			if (filters.capabilities.free) {
@@ -1493,14 +1843,6 @@ export function AllModels({
 				if (!model.free || hasNonTokenPrice) {
 					return false;
 				}
-			}
-			if (
-				filters.capabilities.discounted &&
-				!model.providerDetails.some((p) =>
-					matchesCapability("discounted", p.provider),
-				)
-			) {
-				return false;
 			}
 
 			// Provider filter
@@ -1636,6 +1978,25 @@ export function AllModels({
 		return uniqueProviders.size;
 	}, [modelsWithProviders]);
 
+	// Stat card counts in one pass instead of three filters per render.
+	const statCounts = useMemo(() => {
+		let vision = 0;
+		let tools = 0;
+		let free = 0;
+		for (const model of modelsWithProviders) {
+			if (model.providerDetails.some((p) => p.provider.vision)) {
+				vision += 1;
+			}
+			if (model.providerDetails.some((p) => p.provider.tools)) {
+				tools += 1;
+			}
+			if (model.free) {
+				free += 1;
+			}
+		}
+		return { vision, tools, free };
+	}, [modelsWithProviders]);
+
 	// Flattened rows for table view (one row per provider-model combination)
 	// Pre-compute capabilities and provider icons for performance
 	const flattenedRows: FlattenedModelRow[] = useMemo(() => {
@@ -1738,7 +2099,9 @@ export function AllModels({
 		Object.values(filters.capabilities).some(Boolean) ||
 		(filters.selectedProvider && filters.selectedProvider !== "all") ||
 		filters.status !== null ||
+		filters.showDeactivated ||
 		(filters.source && filters.source !== "all") ||
+		filters.region !== "all" ||
 		filters.eligibleOnly ||
 		filters.inputPrice.min ||
 		filters.inputPrice.max ||
@@ -1757,7 +2120,11 @@ export function AllModels({
 	const totalGridPages = Math.ceil(
 		modelsWithProviders.length / GRID_MODELS_PER_PAGE,
 	);
-	const totalPages = viewMode === "table" ? totalTablePages : totalGridPages;
+	const totalPages = showAll
+		? 1
+		: viewMode === "table"
+			? totalTablePages
+			: totalGridPages;
 	const safePage = Math.min(currentPage, Math.max(1, totalPages));
 
 	useEffect(() => {
@@ -1767,6 +2134,22 @@ export function AllModels({
 			});
 		}
 	}, [currentPage, safePage, updateUrlWithFilters]);
+
+	const renderTableRow = (row: FlattenedModelRow) => (
+		<ModelTableRow
+			key={row.rowKey}
+			row={row}
+			isExpanded={expandedRows.has(row.rowKey)}
+			copiedModel={copiedModel}
+			onToggleExpand={toggleRowExpanded}
+			onCopy={copyToClipboard}
+			onNavigate={navigateToRow}
+			formatPrice={formatPrice}
+			modelHref={modelHref}
+			pinnedCapabilityKeys={pinnedCapabilityKeys}
+			showLoungePlan={showLoungePlanFilter}
+		/>
+	);
 
 	const paginatedFlattenedRows = flattenedRows.slice(
 		(safePage - 1) * TABLE_ROWS_PER_PAGE,
@@ -1864,11 +2247,15 @@ export function AllModels({
 		if (sortField === field) {
 			const newDir: SortDirection = sortDirection === "asc" ? "desc" : "asc";
 			setSortDirection(newDir);
-			updateUrlWithFilters({ sortDir: newDir });
+			updateUrlWithFilters({ sortDir: newDir, page: undefined });
 		} else {
 			setSortField(field);
 			setSortDirection("asc");
-			updateUrlWithFilters({ sortField: field, sortDir: "asc" });
+			updateUrlWithFilters({
+				sortField: field,
+				sortDir: "asc",
+				page: undefined,
+			});
 		}
 	};
 
@@ -1889,29 +2276,14 @@ export function AllModels({
 			category: defaultCategory,
 			tier: "all",
 			loungePlan: "all",
-			capabilities: {
-				streaming: false,
-				vision: false,
-				tools: false,
-				reasoning: false,
-				reasoningBudget: false,
-				jsonOutput: false,
-				jsonOutputSchema: false,
-				imageGeneration: false,
-				videoGeneration: false,
-				audioGeneration: false,
-				transcription: false,
-				embedding: false,
-				rerank: false,
-				decisions: false,
-				searchApi: false,
-				webSearch: false,
-				free: false,
-				discounted: false,
-			},
+			capabilities: Object.fromEntries(
+				CAPABILITY_TOGGLE_KEYS.map((key) => [key, false]),
+			) as CapabilityToggles,
 			selectedProvider: "all",
 			status: null,
+			showDeactivated: false,
 			source: "all",
+			region: "all",
 			eligibleOnly: false,
 			inputPrice: { min: "", max: "" },
 			outputPrice: { min: "", max: "" },
@@ -1926,29 +2298,15 @@ export function AllModels({
 			category: undefined,
 			tier: undefined,
 			lounge: undefined,
-			streaming: undefined,
-			vision: undefined,
-			tools: undefined,
-			reasoning: undefined,
-			reasoningBudget: undefined,
-			jsonOutput: undefined,
-			jsonOutputSchema: undefined,
-			imageGeneration: undefined,
-			videoGeneration: undefined,
-			audioGeneration: undefined,
-			transcription: undefined,
-			embedding: undefined,
-			rerank: undefined,
-			decisions: undefined,
-			searchApi: undefined,
-			webSearch: undefined,
-			free: undefined,
-			discounted: undefined,
+			...Object.fromEntries(
+				CAPABILITY_TOGGLE_KEYS.map((key) => [key, undefined]),
+			),
 			page: undefined,
 			provider: undefined,
 			status: undefined,
 			deactivated: undefined,
 			source: undefined,
+			region: undefined,
 			eligibility: undefined,
 			inputPriceMin: undefined,
 			inputPriceMax: undefined,
@@ -2001,6 +2359,7 @@ export function AllModels({
 										});
 										const urlUpdates: Record<string, string | undefined> = {
 											category: value !== defaultCategory ? value : undefined,
+											page: undefined,
 										};
 										for (const key of staleKeys) {
 											urlUpdates[key] = undefined;
@@ -2079,6 +2438,7 @@ export function AllModels({
 										setFilters((prev) => ({ ...prev, tier: value }));
 										updateUrlWithFilters({
 											tier: value !== "all" ? value : undefined,
+											page: undefined,
 										});
 									}}
 								>
@@ -2168,6 +2528,18 @@ export function AllModels({
 									color: "text-green-500",
 								},
 								{
+									key: "audioInput",
+									label: "Audio Input",
+									icon: AudioLines,
+									color: "text-rose-500",
+								},
+								{
+									key: "document",
+									label: "Documents",
+									icon: FileText,
+									color: "text-slate-500",
+								},
+								{
 									key: "tools",
 									label: "Tools",
 									icon: Wrench,
@@ -2222,6 +2594,18 @@ export function AllModels({
 									color: "text-sky-500",
 								},
 								{
+									key: "realtime",
+									label: "Realtime",
+									icon: Radio,
+									color: "text-emerald-500",
+								},
+								{
+									key: "ocr",
+									label: "OCR",
+									icon: ScanText,
+									color: "text-lime-600",
+								},
+								{
 									key: "embedding",
 									label: "Embeddings",
 									icon: Boxes,
@@ -2250,6 +2634,12 @@ export function AllModels({
 									label: "Web Search",
 									icon: Globe,
 									color: "text-sky-500",
+								},
+								{
+									key: "batch",
+									label: "Batch API",
+									icon: Layers,
+									color: "text-fuchsia-500",
 								},
 								{
 									key: "free",
@@ -2295,6 +2685,7 @@ export function AllModels({
 														[key]: "true",
 														sortField: "discount",
 														sortDir: "desc",
+														page: undefined,
 													});
 												} else {
 													setSortField(null);
@@ -2303,11 +2694,13 @@ export function AllModels({
 														[key]: undefined,
 														sortField: undefined,
 														sortDir: undefined,
+														page: undefined,
 													});
 												}
 											} else {
 												updateUrlWithFilters({
 													[key]: pressed ? "true" : undefined,
+													page: undefined,
 												});
 											}
 										}}
@@ -2351,6 +2744,7 @@ export function AllModels({
 								}));
 								updateUrlWithFilters({
 									provider: value === "all" ? undefined : value,
+									page: undefined,
 								});
 							}}
 						>
@@ -2373,6 +2767,36 @@ export function AllModels({
 										</SelectItem>
 									);
 								})}
+							</SelectContent>
+						</Select>
+
+						<div className="font-medium text-sm">Region</div>
+						<Select
+							value={filters.region}
+							onValueChange={(value) => {
+								const region = parseRegionFilter(value);
+								setFilters((prev) => ({ ...prev, region }));
+								updateUrlWithFilters({
+									region: region === "all" ? undefined : region,
+									page: undefined,
+								});
+							}}
+						>
+							<SelectTrigger className="w-full" aria-label="Region">
+								<SelectValue placeholder="All regions" />
+							</SelectTrigger>
+							<SelectContent>
+								<SelectItem value="all">
+									<div className="flex items-center gap-2">
+										<Globe className="h-4 w-4 text-muted-foreground" />
+										All regions
+									</div>
+								</SelectItem>
+								{REGION_FILTERS.map((region) => (
+									<SelectItem key={region} value={region}>
+										{REGION_FILTER_LABELS[region]}
+									</SelectItem>
+								))}
 							</SelectContent>
 						</Select>
 
@@ -2524,7 +2948,10 @@ export function AllModels({
 										...prev,
 										inputPrice: { ...prev.inputPrice, min: value },
 									}));
-									updateUrlWithFilters({ inputPriceMin: value ?? undefined });
+									updateUrlWithFilters({
+										inputPriceMin: value ?? undefined,
+										page: undefined,
+									});
 								}}
 								className="h-8"
 							/>
@@ -2538,7 +2965,10 @@ export function AllModels({
 										...prev,
 										inputPrice: { ...prev.inputPrice, max: value },
 									}));
-									updateUrlWithFilters({ inputPriceMax: value ?? undefined });
+									updateUrlWithFilters({
+										inputPriceMax: value ?? undefined,
+										page: undefined,
+									});
 								}}
 								className="h-8"
 							/>
@@ -2601,7 +3031,10 @@ export function AllModels({
 										...prev,
 										outputPrice: { ...prev.outputPrice, min: value },
 									}));
-									updateUrlWithFilters({ outputPriceMin: value ?? undefined });
+									updateUrlWithFilters({
+										outputPriceMin: value ?? undefined,
+										page: undefined,
+									});
 								}}
 								className="h-8"
 							/>
@@ -2615,7 +3048,10 @@ export function AllModels({
 										...prev,
 										outputPrice: { ...prev.outputPrice, max: value },
 									}));
-									updateUrlWithFilters({ outputPriceMax: value ?? undefined });
+									updateUrlWithFilters({
+										outputPriceMax: value ?? undefined,
+										page: undefined,
+									});
 								}}
 								className="h-8"
 							/>
@@ -2635,7 +3071,10 @@ export function AllModels({
 										...prev,
 										contextSize: { ...prev.contextSize, min: value },
 									}));
-									updateUrlWithFilters({ contextSizeMin: value ?? undefined });
+									updateUrlWithFilters({
+										contextSizeMin: value ?? undefined,
+										page: undefined,
+									});
 								}}
 								className="h-8"
 							/>
@@ -2649,7 +3088,10 @@ export function AllModels({
 										...prev,
 										contextSize: { ...prev.contextSize, max: value },
 									}));
-									updateUrlWithFilters({ contextSizeMax: value ?? undefined });
+									updateUrlWithFilters({
+										contextSizeMax: value ?? undefined,
+										page: undefined,
+									});
 								}}
 								className="h-8"
 							/>
@@ -2691,10 +3133,17 @@ export function AllModels({
 		return (
 			<div className="rounded-md border">
 				<div className="relative w-full overflow-x-auto">
-					<Table>
+					{/* Virtualized rows come and go while scrolling, so the column
+					    widths are fixed instead of following the rendered rows. */}
+					<Table className={cn(showAll && "min-w-[1100px] table-fixed")}>
 						<TableHeader className="top-0 z-10 bg-background/95 backdrop-blur">
 							<TableRow>
-								<TableHead className="w-[180px] bg-background/95 backdrop-blur-sm border-b">
+								<TableHead
+									className={cn(
+										"bg-background/95 backdrop-blur-sm border-b",
+										showAll ? "w-[290px]" : "w-[180px]",
+									)}
+								>
 									<Button
 										variant="ghost"
 										onClick={() => handleSort("provider")}
@@ -2704,7 +3153,12 @@ export function AllModels({
 										{getSortIcon("provider")}
 									</Button>
 								</TableHead>
-								<TableHead className="w-[280px] bg-background/95 backdrop-blur-sm border-b">
+								<TableHead
+									className={cn(
+										"bg-background/95 backdrop-blur-sm border-b",
+										showAll ? "w-[340px]" : "w-[280px]",
+									)}
+								>
 									<Button
 										variant="ghost"
 										onClick={() => handleSort("name")}
@@ -2749,41 +3203,46 @@ export function AllModels({
 								</TableHead>
 							</TableRow>
 						</TableHeader>
-						<TableBody>
-							{paginatedFlattenedRows.map((row) => (
-								<ModelTableRow
-									key={row.rowKey}
-									row={row}
-									isExpanded={expandedRows.has(row.rowKey)}
-									copiedModel={copiedModel}
-									onToggleExpand={toggleRowExpanded}
-									onCopy={copyToClipboard}
-									onNavigate={navigateToRow}
-									formatPrice={formatPrice}
-									modelHref={modelHref}
-									pinnedCapabilityKeys={pinnedCapabilityKeys}
-									showLoungePlan={showLoungePlanFilter}
-								/>
-							))}
-						</TableBody>
+						{showAll ? (
+							<VirtualTableBodies
+								items={flattenedRows}
+								getKey={(row) => row.rowKey}
+								colSpan={6}
+								renderItem={renderTableRow}
+							/>
+						) : (
+							<TableBody>
+								{paginatedFlattenedRows.map(renderTableRow)}
+							</TableBody>
+						)}
 					</Table>
 				</div>
 			</div>
 		);
 	};
 
-	const renderGridView = () => (
-		<div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
-			{paginatedModels.map((model) => (
-				<GridModelCard
-					key={`${model.id}-${model.providerDetails[0].provider.providerId}-${model.providerDetails[0].provider.region ?? ""}`}
-					model={model}
-					onNavigate={navigateToModel}
-					renderCta={renderCta}
-				/>
-			))}
-		</div>
+	const gridModelKey = (model: ModelWithProviders) =>
+		`${model.id}-${model.providerDetails[0].provider.providerId}-${model.providerDetails[0].provider.region ?? ""}`;
+	const renderGridCard = (model: ModelWithProviders) => (
+		<GridModelCard
+			key={gridModelKey(model)}
+			model={model}
+			onNavigate={navigateToModel}
+			renderCta={renderCta}
+		/>
 	);
+	const renderGridView = () =>
+		showAll ? (
+			<VirtualGrid
+				items={modelsWithProviders}
+				getKey={gridModelKey}
+				renderItem={renderGridCard}
+			/>
+		) : (
+			<div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
+				{paginatedModels.map(renderGridCard)}
+			</div>
+		);
 
 	return (
 		<div className="min-h-screen text-foreground bg-background">
@@ -2802,10 +3261,15 @@ export function AllModels({
 				<div
 					className={cn("container mx-auto px-4 pb-8 space-y-6", {
 						"pt-40": children,
+						"px-0 sm:px-4": hideHeader,
 					})}
 				>
 					<TooltipProvider delayDuration={300} skipDelayDuration={100}>
-						<div className="container mx-auto py-8 space-y-6">
+						<div
+							className={cn("container mx-auto py-8 space-y-6", {
+								"py-4 sm:py-8": hideHeader,
+							})}
+						>
 							{!hideHeader && (
 								<div className="flex items-start md:items-center justify-between flex-col md:flex-row gap-4">
 									<div>
@@ -2839,8 +3303,8 @@ export function AllModels({
 							)}
 
 							<div className="flex flex-col gap-4">
-								<div className="flex items-center gap-4">
-									<div className="relative flex-1 max-w-sm">
+								<div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+									<div className="relative min-w-48 flex-1 max-w-sm">
 										<Search className="absolute left-2 top-2.5 h-4 w-4 text-muted-foreground" />
 										<Input
 											placeholder="Search models..."
@@ -2888,7 +3352,9 @@ export function AllModels({
 													Object.values(filters.capabilities).filter(Boolean)
 														.length,
 													filters.status ? 1 : 0,
+													filters.showDeactivated ? 1 : 0,
 													filters.source && filters.source !== "all" ? 1 : 0,
+													filters.region !== "all" ? 1 : 0,
 													filters.eligibleOnly ? 1 : 0,
 													[
 														filters.inputPrice.min,
@@ -2907,6 +3373,39 @@ export function AllModels({
 											</Badge>
 										)}
 									</Button>
+									{allowShowAll && (
+										<div
+											role="group"
+											aria-label="List length"
+											className="flex h-8 shrink-0 items-center gap-0.5 rounded-md border bg-muted/30 p-0.5"
+										>
+											{[
+												{ all: false, label: "Pages", Icon: ListOrdered },
+												{ all: true, label: "All", Icon: Rows3 },
+											].map(({ all, label, Icon }) => (
+												<button
+													key={label}
+													type="button"
+													aria-pressed={showAll === all}
+													title={
+														all
+															? "Show every result on one page"
+															: "Split results into pages"
+													}
+													onClick={() => changeShowAll(all)}
+													className={cn(
+														"inline-flex h-6.5 items-center gap-1 rounded-sm px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+														showAll === all
+															? "border bg-background text-foreground shadow-sm"
+															: "text-muted-foreground hover:text-foreground",
+													)}
+												>
+													<Icon className="h-3.5 w-3.5" />
+													{label}
+												</button>
+											))}
+										</div>
+									)}
 									{hasActiveFilters && (
 										<Button variant="ghost" size="sm" onClick={clearFilters}>
 											<X className="h-4 w-4 mr-1" />
@@ -2944,11 +3443,7 @@ export function AllModels({
 								<Card>
 									<CardContent>
 										<div className="text-2xl font-bold">
-											{
-												modelsWithProviders.filter((m) =>
-													m.providerDetails.some((p) => p.provider.vision),
-												).length
-											}
+											{statCounts.vision}
 										</div>
 										<div className="text-sm text-muted-foreground">
 											Vision Models{hasActiveFilters ? " (filtered)" : ""}
@@ -2957,13 +3452,7 @@ export function AllModels({
 								</Card>
 								<Card>
 									<CardContent>
-										<div className="text-2xl font-bold">
-											{
-												modelsWithProviders.filter((m) =>
-													m.providerDetails.some((p) => p.provider.tools),
-												).length
-											}
-										</div>
+										<div className="text-2xl font-bold">{statCounts.tools}</div>
 										<div className="text-sm text-muted-foreground">
 											Tool-enabled{hasActiveFilters ? " (filtered)" : ""}
 										</div>
@@ -2971,9 +3460,7 @@ export function AllModels({
 								</Card>
 								<Card>
 									<CardContent>
-										<div className="text-2xl font-bold">
-											{modelsWithProviders.filter((m) => m.free).length}
-										</div>
+										<div className="text-2xl font-bold">{statCounts.free}</div>
 										<div className="text-sm text-muted-foreground">
 											Free Models{hasActiveFilters ? " (filtered)" : ""}
 										</div>
@@ -3003,6 +3490,12 @@ export function AllModels({
 									<Grid className="h-4 w-4 mr-1" />
 									Grid
 								</Button>
+								<span className="ml-auto text-sm text-muted-foreground tabular-nums">
+									{viewMode === "table"
+										? `${flattenedRows.length} provider offers`
+										: `${modelsWithProviders.length} models`}
+									{totalPages > 1 && ` · page ${safePage} of ${totalPages}`}
+								</span>
 							</div>
 
 							{viewMode === "table" ? renderTableView() : renderGridView()}

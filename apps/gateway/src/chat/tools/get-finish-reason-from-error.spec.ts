@@ -33,6 +33,8 @@ describe("getFinishReasonFromError", () => {
 			"The model foo-bar was not found",
 			"Model not found",
 			"No such model: foo-bar",
+			"Invalid value for 'model'. Please select a valid text model.",
+			"Unable to access non-serverless model zai-org/GLM-4.7. Please visit https://api.together.ai/models/zai-org/GLM-4.7 to create and start a new dedicated endpoint for the model.",
 		]) {
 			expect(
 				getFinishReasonFromError(
@@ -238,6 +240,24 @@ describe("getFinishReasonFromError", () => {
 		expect(getFinishReasonFromError(400, alibabaError)).toBe("content_filter");
 	});
 
+	it.each([
+		"input content failed safety check: prompt (1026)",
+		"no image generated: all 2 images failed content safety check (1027)",
+	])(
+		"returns content_filter for MiniMax safety check errors: %s",
+		(message) => {
+			expect(
+				getFinishReasonFromError(
+					422,
+					JSON.stringify({
+						type: "error",
+						error: { type: "unprocessable_entity_error", message },
+					}),
+				),
+			).toBe("content_filter");
+		},
+	);
+
 	it("returns content_filter for OpenAI cyber_policy errors", () => {
 		const openAiError = JSON.stringify({
 			error: {
@@ -382,4 +402,30 @@ describe("getFinishReasonFromError", () => {
 			"gateway_error",
 		);
 	});
+});
+
+describe("Mistral guardrail classification", () => {
+	const guardrailError =
+		'{"object":"error","message":"Request blocked by guardrail policy","type":"guardrail_violation","param":null,"code":"1920","raw_status_code":403}';
+	it("normalizes a guardrail 403 instead of treating it as a credential failure", () => {
+		expect(getFinishReasonFromError(403, guardrailError)).toBe(
+			"content_filter",
+		);
+	});
+	it("preserves server-error precedence", () => {
+		expect(getFinishReasonFromError(503, guardrailError)).toBe(
+			"upstream_error",
+		);
+	});
+	it.each([401, 403])(
+		"preserves unrelated Mistral authentication and permission failures on %i",
+		(status) => {
+			expect(
+				getFinishReasonFromError(
+					status,
+					'{"object":"error","message":"Access to guardrail_violation is disabled","type":"permission_error","code":"1920"}',
+				),
+			).toBe("gateway_error");
+		},
+	);
 });

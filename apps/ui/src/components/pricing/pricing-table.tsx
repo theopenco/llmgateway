@@ -1,5 +1,3 @@
-"use client";
-
 import { Check, Minus } from "lucide-react";
 import Link from "next/link";
 
@@ -23,7 +21,7 @@ interface PricingFeature {
 const pricingFeatures: PricingFeature[] = [
 	{
 		name: "Platform Fees",
-		free: "5% on credit usage",
+		free: `${MARKETING_STATS.platformFee} on credit usage`,
 		enterprise: "Volume discounts",
 	},
 	{
@@ -73,7 +71,7 @@ const pricingFeatures: PricingFeature[] = [
 			"https://docs.llmgateway.io/features/data-retention#storage-pricing",
 		learnMoreText: "See storage pricing →",
 		free: "Metadata only",
-		enterprise: "Full payload retention, 30 days",
+		enterprise: "Full payload retention, you choose how long",
 	},
 	{
 		name: "Auto-routing & Vendor Selection",
@@ -140,9 +138,33 @@ const pricingFeatures: PricingFeature[] = [
 		enterprise: true,
 	},
 	{
+		name: "Dynamic Routes",
+		description: "Versioned routing flows with conditions and A/B splits",
+		learnMoreLink: "/enterprise/dynamic-routes",
+		learnMoreText: "Learn more →",
+		free: false,
+		enterprise: true,
+	},
+	{
 		name: "Provider Compliance Policies",
 		description: "Route only to SOC 2 / ISO 27001 / GDPR providers",
 		learnMoreLink: "/enterprise/compliance",
+		learnMoreText: "Learn more →",
+		free: false,
+		enterprise: true,
+	},
+	{
+		name: "Zero Data Retention",
+		description: "No payload storage, caching, or retaining providers",
+		learnMoreLink: "/enterprise/zero-data-retention",
+		learnMoreText: "Learn more →",
+		free: false,
+		enterprise: true,
+	},
+	{
+		name: "Data Streams",
+		description: "Audit and request logs to your SIEM or warehouse",
+		learnMoreLink: "/enterprise/data-streams",
 		learnMoreText: "Learn more →",
 		free: false,
 		enterprise: true,
@@ -159,6 +181,30 @@ const pricingFeatures: PricingFeature[] = [
 		name: "SSO/SAML",
 		description: "SAML 2.0 & OIDC with SCIM provisioning",
 		learnMoreLink: "/enterprise/sso-saml",
+		learnMoreText: "Learn more →",
+		free: false,
+		enterprise: true,
+	},
+	{
+		name: "Teams & Directory Sync",
+		description: "Shared team policy with Entra SCIM group sync",
+		learnMoreLink: "/enterprise/organization-teams",
+		learnMoreText: "Learn more →",
+		free: false,
+		enterprise: true,
+	},
+	{
+		name: "Master Keys API",
+		description: "Provision projects and API keys programmatically",
+		learnMoreLink: "/enterprise/master-keys",
+		learnMoreText: "Learn more →",
+		free: false,
+		enterprise: true,
+	},
+	{
+		name: "Organization Skills",
+		description: "Shared agent skills for every developer",
+		learnMoreLink: "/enterprise/organization-skills",
 		learnMoreText: "Learn more →",
 		free: false,
 		enterprise: true,
@@ -189,10 +235,10 @@ const pricingFeatures: PricingFeature[] = [
 	},
 	{
 		name: "Token Pricing",
-		description: "Model pricing details. Non-US cards: +1.5% intl fee",
+		description: `Model pricing details. Non-US cards: +${MARKETING_STATS.internationalCardFee} intl fee`,
 		learnMoreLink: "/models",
 		learnMoreText: "See model prices →",
-		free: "Pay per token + 5% fee",
+		free: `Pay per token + ${MARKETING_STATS.platformFee} fee`,
 		enterprise: "Volume discounts",
 	},
 	{

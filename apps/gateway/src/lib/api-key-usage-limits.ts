@@ -7,16 +7,49 @@ import {
 	type ApiKey,
 } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
+import {
+	API_KEY_USAGE_LIMIT_ERROR_CODE,
+	MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
+	PROJECT_USAGE_LIMIT_ERROR_CODE,
+} from "@llmgateway/shared/batch";
 
 import {
 	findOrganizationById,
 	findUserOrganizationBudget,
 	getMemberKeyUsage,
 	getMemberPeriodSpend,
+	getProjectLifetimeSpend,
+	getProjectPeriodSpend,
 	memberHasEffectiveProjectAccess,
 } from "./cached-queries.js";
+import { CodedHTTPException } from "./error-response.js";
 
-export function assertApiKeyWithinUsageLimits(
+import type { InferSelectModel, project as projectTable } from "@llmgateway/db";
+
+export type ProjectBudget = Pick<
+	InferSelectModel<typeof projectTable>,
+	| "id"
+	| "usageLimit"
+	| "periodUsageLimit"
+	| "periodUsageDurationValue"
+	| "periodUsageDurationUnit"
+>;
+
+export interface UsageLimitExemption {
+	/**
+	 * True when the routed model costs nothing (catalog `free: true`, or a custom
+	 * provider on a zero-price mapping). Such a request adds nothing to the key's
+	 * usage or the member's spend, so the usage limits must not reject it.
+	 */
+	free?: boolean;
+}
+
+/**
+ * Enforce only the key's TTL. Callers that cannot know the routed model yet
+ * (chat resolves it after routing) keep this check early and defer the usage
+ * limits to `assertApiKeyWithinUsageLimits` once the mapping is known.
+ */
+export function assertApiKeyNotExpired(
 	apiKey: ApiKey,
 	now: Date = new Date(),
 ): void {
@@ -33,23 +66,105 @@ export function assertApiKeyWithinUsageLimits(
 				"Unauthorized: LLMGateway API key has expired. Set a new expiration date to reactivate it.",
 		});
 	}
+}
+
+export function assertApiKeyWithinUsageLimits(
+	apiKey: ApiKey,
+	optionsOrNow: UsageLimitExemption | Date = {},
+	now: Date = new Date(),
+): void {
+	// Callers that predate the exemption pass the clock as the second argument.
+	const options = optionsOrNow instanceof Date ? {} : optionsOrNow;
+	const at = optionsOrNow instanceof Date ? optionsOrNow : now;
+	assertApiKeyNotExpired(apiKey, at);
+
+	// A zero-cost request never counts against the limit, so reaching it must not
+	// block the request that would not move it.
+	if (options.free) {
+		return;
+	}
 
 	if (apiKey.usageLimit && Number(apiKey.usage) >= Number(apiKey.usageLimit)) {
-		throw new HTTPException(401, {
+		throw new CodedHTTPException(401, {
 			message: "Unauthorized: LLMGateway API key reached its usage limit.",
+			code: API_KEY_USAGE_LIMIT_ERROR_CODE,
 		});
 	}
 
-	const currentPeriod = getApiKeyCurrentPeriodState(apiKey, now);
+	const currentPeriod = getApiKeyCurrentPeriodState(apiKey, at);
 
 	if (
 		apiKey.periodUsageLimit &&
 		Number(currentPeriod.usage) >= Number(apiKey.periodUsageLimit)
 	) {
-		throw new HTTPException(401, {
+		throw new CodedHTTPException(401, {
 			message:
 				"Unauthorized: LLMGateway API key reached its current period usage limit.",
+			code: API_KEY_USAGE_LIMIT_ERROR_CODE,
 		});
+	}
+}
+
+/**
+ * Enforce the project's hard spend budget (all-time and recurring). Spend is
+ * read from the per-key aggregates through the SWR cache, so like the member
+ * budget it can lag by about a minute and fails OPEN when the read fails; only
+ * a confirmed over-budget read rejects. Uses the same 401 as the per-key
+ * limits. End-user session traffic is wallet-funded and capped per session, so
+ * it neither counts toward nor is blocked by the project budget.
+ */
+export async function assertProjectWithinBudget(
+	project: ProjectBudget,
+	apiKey: Pick<ApiKey, "keyType">,
+	optionsOrNow: UsageLimitExemption | Date = {},
+	now: Date = new Date(),
+): Promise<void> {
+	const options = optionsOrNow instanceof Date ? {} : optionsOrNow;
+	const at = optionsOrNow instanceof Date ? optionsOrNow : now;
+	if (options.free || apiKey.keyType === "end_user_customer") {
+		return;
+	}
+
+	const hasPeriodLimit = isApiKeyPeriodLimitConfigured(project);
+	if (!project.usageLimit && !hasPeriodLimit) {
+		return;
+	}
+
+	try {
+		if (project.usageLimit) {
+			const lifetime = await getProjectLifetimeSpend(project.id);
+			if (lifetime >= Number(project.usageLimit)) {
+				throw new CodedHTTPException(401, {
+					message: "Unauthorized: LLMGateway project reached its usage limit.",
+					code: PROJECT_USAGE_LIMIT_ERROR_CODE,
+				});
+			}
+		}
+
+		if (isApiKeyPeriodLimitConfigured(project)) {
+			const spend = await getProjectPeriodSpend(
+				project.id,
+				project.periodUsageDurationUnit,
+				project.periodUsageDurationValue,
+				at,
+			);
+			if (spend >= Number(project.periodUsageLimit)) {
+				throw new CodedHTTPException(401, {
+					message:
+						"Unauthorized: LLMGateway project reached its current period usage limit.",
+					code: PROJECT_USAGE_LIMIT_ERROR_CODE,
+				});
+			}
+		}
+	} catch (e) {
+		if (e instanceof HTTPException) {
+			throw e;
+		}
+		logger.error(
+			"project budget check unavailable, allowing request",
+			toError(e),
+			{ projectId: project.id },
+		);
 	}
 }
 
@@ -106,8 +221,17 @@ export async function assertMemberProjectAccess(
 export async function assertMemberWithinBudget(
 	userId: string,
 	organizationId: string,
+	optionsOrNow: UsageLimitExemption | Date = {},
 	now: Date = new Date(),
 ): Promise<void> {
+	// Callers that predate the exemption pass the clock as the third argument.
+	const options = optionsOrNow instanceof Date ? {} : optionsOrNow;
+	const at = optionsOrNow instanceof Date ? optionsOrNow : now;
+	// A zero-cost route never adds to the member's spend, so an exhausted
+	// budget must not refuse it either.
+	if (options.free) {
+		return;
+	}
 	try {
 		const memberBudget = await findUserOrganizationBudget(
 			userId,
@@ -151,8 +275,9 @@ export async function assertMemberWithinBudget(
 
 		for (const { source, budget } of policies) {
 			if (budget.usageLimit && lifetimeUsage >= Number(budget.usageLimit)) {
-				throw new HTTPException(403, {
+				throw new CodedHTTPException(403, {
 					message: `Member has reached their ${source} total spend budget.`,
+					code: MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
 				});
 			}
 
@@ -163,11 +288,12 @@ export async function assertMemberWithinBudget(
 					keyIds,
 					budget.periodUsageDurationUnit,
 					budget.periodUsageDurationValue,
-					now,
+					at,
 				);
 				if (spend >= Number(budget.periodUsageLimit)) {
-					throw new HTTPException(403, {
+					throw new CodedHTTPException(403, {
 						message: `Member has reached their ${source} period spend budget.`,
+						code: MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
 					});
 				}
 			}

@@ -6,6 +6,7 @@ import { HeroRSC } from "@/components/landing/hero-rsc";
 import { AllModels } from "@/components/models/all-models";
 import { JsonLd } from "@/components/seo/json-ld";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { pageTitle } from "@/lib/page-title";
 
 const CATEGORY_LINKS: ReadonlyArray<{ href: string; label: string }> = [
 	{ href: "/models/coding", label: "Best models for coding" },
@@ -19,10 +20,12 @@ const CATEGORY_LINKS: ReadonlyArray<{ href: string; label: string }> = [
 		href: "/models/reverse-engineering",
 		label: "Best models for reverse engineering",
 	},
+	{ href: "/models/healthcare", label: "Best models for healthcare" },
 	{ href: "/models/long-context", label: "Long context models" },
 	{ href: "/models/cheapest", label: "Cheapest models" },
 	{ href: "/models/premium", label: "Premium models" },
 	{ href: "/models/open-source", label: "Open source models" },
+	{ href: "/models/eu", label: "EU-hosted models" },
 	{ href: "/models/vision", label: "Vision models" },
 	{ href: "/models/tools", label: "Tool-calling models" },
 	{ href: "/models/web-search", label: "Web search models" },
@@ -39,7 +42,7 @@ export const metadata = {
 	alternates: {
 		canonical: "https://llmgateway.io/models",
 	},
-	title: "LLM Models List — Compare 250+ AI Models & Live Prices",
+	title: pageTitle("LLM Models List — Compare 250+ AI Models & Live Prices"),
 	description:
 		"Browse the full LLM models list: 250+ AI models from OpenAI, Anthropic, Google, and 40+ providers with live prices, context size and capabilities. Call any model via one API.",
 	openGraph: {

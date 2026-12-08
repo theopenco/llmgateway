@@ -53,7 +53,7 @@ describe("insertLog stealth provider error redaction", () => {
 		async (retentionLevel) => {
 			await insertLog(
 				baseLogData({
-					usedProvider: "glacier",
+					usedProvider: "quartz",
 					errorDetails: { ...rawErrorDetails },
 				}),
 				{ retentionLevel },
@@ -90,7 +90,7 @@ describe("insertLog stealth provider error redaction", () => {
 	it("does nothing when there are no error details", async () => {
 		await insertLog(
 			baseLogData({
-				usedProvider: "glacier",
+				usedProvider: "quartz",
 				hasError: false,
 				finishReason: "stop",
 				errorDetails: null,
@@ -101,5 +101,50 @@ describe("insertLog stealth provider error redaction", () => {
 		const published = publishToQueue.mock.calls[0][1] as LogInsertData;
 		expect(published.errorDetails).toBeNull();
 		expect(published.internalErrorDetails).toBeUndefined();
+	});
+});
+
+describe("insertLog in EU mode", () => {
+	beforeEach(() => {
+		publishToQueue.mockClear();
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		return () => {
+			vi.unstubAllEnvs();
+		};
+	});
+
+	const promptEcho = {
+		statusCode: 400,
+		statusText: "Bad Request",
+		responseText: '{"error":{"message":"Invalid prompt: my secret prompt"}}',
+		cause: "my secret prompt",
+	};
+	const statusOnly = {
+		statusCode: 400,
+		statusText: "Bad Request",
+		responseText: "Upstream provider error (400 Bad Request)",
+	};
+
+	it("keeps only the status of a regular provider's error", async () => {
+		await insertLog(
+			baseLogData({ usedProvider: "openai", errorDetails: { ...promptEcho } }),
+			{ retentionLevel: "retain" },
+		);
+
+		const published = publishToQueue.mock.calls[0][1] as LogInsertData;
+		expect(published.errorDetails).toEqual(statusOnly);
+		expect(published.internalErrorDetails).toBeUndefined();
+	});
+
+	it("keeps only the status in a stealth provider's internal details", async () => {
+		await insertLog(
+			baseLogData({ usedProvider: "quartz", errorDetails: { ...promptEcho } }),
+			{ retentionLevel: "retain" },
+		);
+
+		const published = publishToQueue.mock.calls[0][1] as LogInsertData;
+		expect(published.errorDetails).toEqual(statusOnly);
+		expect(published.internalErrorDetails).toEqual(statusOnly);
+		expect(JSON.stringify(published)).not.toContain("my secret prompt");
 	});
 });

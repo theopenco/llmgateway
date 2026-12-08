@@ -1,6 +1,3 @@
-import { promisify } from "node:util";
-import { zstdDecompress } from "node:zlib";
-
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 
@@ -10,6 +7,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
 import {
@@ -19,6 +17,14 @@ import {
 } from "@/lib/cached-queries.js";
 import { logGatewayClientError } from "@/lib/client-error-log.js";
 import { isZeroDataRetentionEnabled } from "@/lib/compliance.js";
+import {
+	assertOriginAllowed,
+	loadEndUserWallet,
+} from "@/lib/end-user-session.js";
+import { CodedHTTPException } from "@/lib/error-response.js";
+import { parseApiToken } from "@/lib/extract-api-token.js";
+import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
+import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { streamSSE } from "@/lib/pending-work.js";
 import {
@@ -29,74 +35,215 @@ import {
 	setResponsesContext,
 	deleteResponsesContext,
 } from "@/lib/responses-context.js";
+import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
 
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 
+import {
+	BackgroundResponseError,
+	cancelBackgroundResponse,
+	startBackgroundResponse,
+} from "./background.js";
+import {
+	includesEncryptedReasoning,
+	pageItems,
+	toListItem,
+} from "./item-list.js";
 import {
 	compactRequestSchema,
 	formatValidationError,
 	responsesRequestSchema,
 } from "./schemas.js";
+import {
+	appendConversationItems,
+	CONVERSATION_MAX_ITEMS,
+	getConversationItems,
+	releaseConversationTurn,
+	reserveConversationTurn,
+} from "./tools/conversation-state.js";
 import { convertChatResponseToCompaction } from "./tools/convert-chat-to-compaction.js";
 import {
 	convertChatResponseToResponses,
 	stripEncryptedReasoningContent,
 	type ResponsesApiOutput,
 	type ResponsesApiResponse,
+	type ResponsesApiUsage,
 } from "./tools/convert-chat-to-responses.js";
 import { convertResponsesInputToMessages } from "./tools/convert-responses-to-chat.js";
 import {
 	createStreamingState,
+	createQueuedResponse,
 	createResponseCreatedEvent,
 	processStreamChunk,
 	createCompletionEvents,
 	createFailedEvent,
+	getChatStreamError,
 	buildFinalOutputItems,
 } from "./tools/convert-streaming-to-responses.js";
 import {
+	backgroundRunTimeoutMs,
+	deleteStoredResponse,
 	storeResponse,
 	getStoredResponse,
 	resolveItemReferences,
+	type ItemToStore,
+	type StoredResponseData,
+	type StoredResponseError,
+	type StoredResponseStatus,
 } from "./tools/response-state.js";
 import { extractAdditionalTools } from "./tools/tool-registry.js";
 
+import type { ResponsesError } from "./tools/convert-streaming-to-responses.js";
+import type { GatewayApiKey } from "@/lib/cached-queries.js";
 import type { ServerTypes } from "@/vars.js";
+import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
-const zstdDecompressAsync = promisify(zstdDecompress);
-
 export const responses = new Hono<ServerTypes>();
+
+/**
+ * Headers forwarded onto the internal chat completions call. Mirrors the
+ * `/v1/messages` and `/v4/ai` hops: presence-sensitive opt-outs (x-no-cache,
+ * x-no-fallback) and the sticky-session headers the chat handler reads are
+ * only set when the caller actually sent them.
+ */
+function forwardedHeaders(c: Context<ServerTypes>): Record<string, string> {
+	const optional = [
+		"x-no-fallback",
+		"x-no-cache",
+		"x-session-id",
+		"x-session-affinity",
+		"session_id",
+		"session-id",
+	];
+
+	return {
+		"Content-Type": "application/json",
+		Authorization: c.req.header("Authorization") ?? "",
+		"x-api-key": c.req.header("x-api-key") ?? "",
+		"User-Agent": c.req.header("User-Agent") ?? "",
+		"x-request-id": c.req.header("x-request-id") ?? "",
+		"x-source": c.req.header("x-source") ?? "",
+		"x-debug": c.req.header("x-debug") ?? "",
+		"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
+		...internalApiOriginHeaders("responses"),
+		...internalPrincipalHeaders(c.req.raw.headers),
+		...forwardedCustomHeaders(c.req.raw.headers),
+		...Object.fromEntries(
+			optional
+				.map((name) => [name, c.req.header(name)])
+				.filter((entry): entry is [string, string] => entry[1] !== undefined),
+		),
+	};
+}
+
+/**
+ * Run a Responses request's chat completions call in-process. The context key
+ * makes the chat handler log the request under the response id; it exists in
+ * this process only for the duration of the call, so clients cannot set it.
+ */
+async function requestChatCompletion(
+	headers: Record<string, string>,
+	chatRequest: Record<string, unknown>,
+	logId: string,
+	options: { contextKey?: string; signal?: AbortSignal } = {},
+): Promise<Response> {
+	const contextKey = options.contextKey ?? logId;
+	setResponsesContext(contextKey, { logId });
+	try {
+		return await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: { ...headers, "x-responses-context-key": contextKey },
+			body: JSON.stringify(chatRequest),
+			...(options.signal && { signal: options.signal }),
+		});
+	} finally {
+		deleteResponsesContext(contextKey);
+	}
+}
+
+/** The stored form of a converted non-streaming response. */
+function storedResponseData(
+	responsesResponse: ResponsesApiResponse,
+	inputItems: unknown[],
+	req: { instructions?: string; metadata?: Record<string, string> },
+): StoredResponseData {
+	return {
+		id: responsesResponse.id,
+		input: inputItems,
+		output: responsesResponse.output,
+		instructions: req.instructions,
+		model: responsesResponse.model,
+		status: responsesResponse.status,
+		incomplete_details: responsesResponse.incomplete_details,
+		reasoning: responsesResponse.reasoning,
+		usage: (responsesResponse.usage ?? undefined) as
+			Record<string, unknown> | undefined,
+		created_at: responsesResponse.created_at,
+		// The reply's metadata also carries this request's routing metadata; a
+		// stored response keeps only the caller's own.
+		response: { ...responsesResponse, metadata: req.metadata ?? {} },
+	};
+}
+
+/** The `error` object of a failed chat completions reply. */
+async function chatErrorDetails(
+	response: Response,
+): Promise<StoredResponseError> {
+	const fallback = `Request failed with status ${response.status}`;
+	try {
+		const { error } = JSON.parse(await response.text()) as {
+			error?: { code?: unknown; message?: unknown };
+		};
+		return {
+			code: typeof error?.code === "string" ? error.code : "server_error",
+			message: typeof error?.message === "string" ? error.message : fallback,
+		};
+	} catch {
+		return { code: "server_error", message: fallback };
+	}
+}
+
+function isFinished(status: StoredResponseStatus): boolean {
+	return status === "completed" || status === "incomplete";
+}
+
+function previousResponseUnfinished(
+	c: Context<ServerTypes>,
+	responseId: string,
+	status: StoredResponseStatus,
+) {
+	return invalidQuery(
+		c,
+		`Previous response '${responseId}' has status '${status}'; only a completed or incomplete response can be continued.`,
+	);
+}
+
+/**
+ * Surface gateway response-cache replays: copy the inner handler's
+ * x-llmgateway-cache marker onto the outgoing response so callers can tell a
+ * replay from a fresh sample.
+ */
+function forwardCacheStatusHeader(c: Context<ServerTypes>, response: Response) {
+	const innerCacheStatus = response.headers.get("x-llmgateway-cache");
+	if (innerCacheStatus) {
+		c.header("x-llmgateway-cache", innerCacheStatus);
+	}
+}
 
 /**
  * Extract and validate the API token from request headers.
  * Returns the token, apiKey, project, and organization.
  */
 async function authenticateRequest(
-	c: {
-		req: { header: (name: string) => string | undefined };
-	},
+	c: Pick<Context<ServerTypes>, "req">,
 	// Only the billable POST handlers enforce spend limits; the GET retrieval
 	// reads a stored response and must stay accessible even when over budget.
 	enforceSpendLimits = false,
 ) {
-	const auth = c.req.header("Authorization");
-	const xApiKey = c.req.header("x-api-key");
-
-	let token: string | undefined;
-
-	if (auth) {
-		const split = auth.split("Bearer ");
-		if (split.length === 2 && split[1]) {
-			token = split[1];
-		}
-	}
-
-	if (!token && xApiKey) {
-		token = xApiKey;
-	}
+	const token = parseApiToken(c);
 
 	if (!token) {
 		return { error: "No API key provided", status: 401 as const };
@@ -111,9 +258,34 @@ async function authenticateRequest(
 		return { error: "API key is not active", status: 401 as const };
 	}
 
+	if (apiKey.keyType === "platform_publishable") {
+		return {
+			error:
+				"Publishable keys cannot call the Responses API directly. Mint an end-user session token first.",
+			status: 401 as const,
+		};
+	}
+	if (
+		apiKey.keyType === "user" &&
+		apiKey.expiresAt &&
+		apiKey.expiresAt.getTime() <= Date.now()
+	) {
+		return {
+			error: "Unauthorized: LLMGateway API key has expired.",
+			status: 401 as const,
+		};
+	}
+
 	const project = await findProjectById(apiKey.projectId);
 	if (!project) {
 		return { error: "Could not find project", status: 500 as const };
+	}
+
+	if (project.status === "deleted") {
+		return {
+			error: "Project has been archived and is no longer accessible",
+			status: 410 as const,
+		};
 	}
 
 	const organization = await findOrganizationById(project.organizationId);
@@ -137,14 +309,28 @@ async function authenticateRequest(
 	// Project access gates every authenticated path, including retrieval of
 	// stored responses; spend limits only apply where new usage is generated.
 	try {
+		const wallet = await loadEndUserWallet(apiKey);
+		if (wallet) {
+			assertOriginAllowed(c, project);
+			if (!enforceSpendLimits) {
+				assertResponsesHistoryAccess(apiKey);
+			}
+		}
 		await assertMemberProjectAccess(apiKey, project.organizationId);
 		if (enforceSpendLimits) {
 			await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
 			assertApiKeyWithinUsageLimits(apiKey);
+			await assertProjectWithinBudget(project, apiKey);
 		}
 	} catch (e) {
 		if (e instanceof HTTPException) {
-			return { error: e.message, status: e.status };
+			// Keep spend-limit codes so clients and the batch worker can tell a
+			// reached limit from a bad key.
+			return {
+				error: e.message,
+				status: e.status,
+				code: e instanceof CodedHTTPException ? e.code : "unauthorized",
+			};
 		}
 		throw e;
 	}
@@ -162,14 +348,7 @@ async function authenticateRequest(
 responses.post("/", async (c) => {
 	let rawBody: unknown;
 	try {
-		const contentEncoding = c.req.header("content-encoding");
-		if (contentEncoding === "zstd") {
-			const compressed = await c.req.arrayBuffer();
-			const decompressed = await zstdDecompressAsync(Buffer.from(compressed));
-			rawBody = JSON.parse(decompressed.toString("utf8"));
-		} else {
-			rawBody = await c.req.json();
-		}
+		rawBody = await c.req.json();
 	} catch {
 		const message = "Invalid JSON in request body";
 		logger.warn("Invalid Responses API JSON", {
@@ -222,6 +401,20 @@ responses.post("/", async (c) => {
 
 	const req = validation.data;
 
+	if (req.background && req.stream) {
+		return invalidQuery(
+			c,
+			"Background responses cannot be streamed. Set stream to false and poll GET /v1/responses/{id}.",
+		);
+	}
+
+	if (req.conversation && req.previous_response_id) {
+		return invalidQuery(
+			c,
+			"conversation and previous_response_id cannot be used together.",
+		);
+	}
+
 	// Authenticate and check data retention
 	const authResult = await authenticateRequest(c, true);
 	if ("error" in authResult) {
@@ -230,7 +423,7 @@ responses.post("/", async (c) => {
 				error: {
 					message: authResult.error,
 					type: "invalid_request_error",
-					code: "unauthorized",
+					code: "code" in authResult ? authResult.code : "unauthorized",
 				},
 			},
 			authResult.status,
@@ -239,8 +432,14 @@ responses.post("/", async (c) => {
 
 	const { project, organization } = authResult;
 
-	const zeroDataRetentionEnabled = isZeroDataRetentionEnabled(organization);
-	if (zeroDataRetentionEnabled && req.store !== false) {
+	const zeroDataRetentionEnabled = isZeroDataRetentionEnabled(
+		organization,
+		authResult.apiKey,
+	);
+	// SDK state is wallet-scoped; Responses storage is project-scoped.
+	const shouldStore = req.store !== false && !authResult.apiKey.endUserSession;
+	req.store = shouldStore;
+	if (zeroDataRetentionEnabled && shouldStore) {
 		return c.json(
 			{
 				error: {
@@ -253,7 +452,28 @@ responses.post("/", async (c) => {
 			400,
 		);
 	}
-	const shouldStore = req.store !== false;
+	if (req.conversation) {
+		assertResponsesHistoryAccess(authResult.apiKey);
+		if (!shouldStore) {
+			return invalidQuery(
+				c,
+				"Responses in a conversation must be stored. Set store to true.",
+			);
+		}
+		await getAuthenticatedReadAccess(c);
+	}
+	if (req.background && !shouldStore) {
+		return invalidQuery(
+			c,
+			"Background responses must be stored. Set store to true; end-user sessions cannot create them.",
+		);
+	}
+	if (req.background) {
+		// The result is only readable with read access (key type, IP rules).
+		// Check it now: denied inside the run, it would surface as a failed
+		// response instead of an error.
+		await getAuthenticatedReadAccess(c);
+	}
 	const includeEncryptedReasoning =
 		req.include?.includes("reasoning.encrypted_content") ?? false;
 
@@ -264,6 +484,20 @@ responses.post("/", async (c) => {
 		inputItems = [{ role: "user", content: req.input }];
 	} else {
 		inputItems = req.input ?? [];
+	}
+
+	if (
+		req.previous_response_id ||
+		inputItems.some(
+			(item) =>
+				item &&
+				typeof item === "object" &&
+				"type" in item &&
+				item.type === "item_reference",
+		)
+	) {
+		assertResponsesHistoryAccess(authResult.apiKey);
+		await getAuthenticatedReadAccess(c);
 	}
 
 	// Handle previous_response_id for conversation chaining
@@ -279,6 +513,13 @@ responses.post("/", async (c) => {
 					},
 				},
 				404,
+			);
+		}
+		if (!isFinished(stored.status)) {
+			return previousResponseUnfinished(
+				c,
+				req.previous_response_id,
+				stored.status,
 			);
 		}
 
@@ -299,6 +540,73 @@ responses.post("/", async (c) => {
 	// in a prior response that a stateful client references instead of resending)
 	// back to their concrete stored items before conversion.
 	inputItems = await resolveItemReferences(inputItems, projectId);
+
+	// This turn's own items, appended to its conversation once it finishes;
+	// tool declarations are not conversation content.
+	const turnItems = inputItems.filter(
+		(item) =>
+			!(
+				item &&
+				typeof item === "object" &&
+				(item as { type?: unknown }).type === "additional_tools"
+			),
+	);
+	if (req.conversation) {
+		const conversationId = req.conversation.id;
+		const conversationItems = await getConversationItems(
+			projectId,
+			conversationId,
+		);
+		if (!conversationItems) {
+			return conversationNotFound(c, conversationId);
+		}
+		inputItems = [
+			...conversationItems.map((entry) => entry.item),
+			...inputItems,
+		];
+	}
+	// The room reserved for this turn in its conversation, taken right before
+	// the model call. Settling it once appends the finished turn (consuming the
+	// reservation) or releases the reservation.
+	let conversationReservation: string | undefined;
+	let conversationTurnSettled = false;
+	const settleConversationTurn = async (finishedOutput: unknown[] | null) => {
+		if (
+			!req.conversation ||
+			conversationReservation === undefined ||
+			conversationTurnSettled
+		) {
+			return;
+		}
+		conversationTurnSettled = true;
+		const conversationId = req.conversation.id;
+		if (finishedOutput === null) {
+			try {
+				await releaseConversationTurn(
+					projectId,
+					conversationId,
+					conversationReservation,
+				);
+			} catch (error) {
+				// It lapses on its own.
+				logger.warn("Failed to release a conversation turn reservation", {
+					conversationId,
+					error,
+				});
+			}
+			return;
+		}
+		await appendTurnToConversation(
+			projectId,
+			conversationId,
+			[
+				// The turn's input is caller content; its output the gateway's.
+				...turnItems.map((item) => ({ item, generated: false })),
+				...finishedOutput.map((item) => ({ item, generated: true })),
+			],
+			conversationReservation,
+		);
+	};
 
 	// Clients using the Responses tool registry (Codex 0.144+) declare their
 	// tools as an `additional_tools` input item instead of the top-level `tools`
@@ -386,6 +694,11 @@ responses.post("/", async (c) => {
 	const chatRequest: Record<string, unknown> = {
 		messages,
 		stream: req.stream,
+		// Logged by the chat handler; never forwarded upstream.
+		...getClientSafetyIdentifierParams({
+			safety_identifier: req.safety_identifier,
+			user: req.user,
+		}),
 	};
 	if (req.model !== undefined) {
 		chatRequest.model = req.model;
@@ -482,40 +795,107 @@ responses.post("/", async (c) => {
 	const state = createStreamingState(responseModel, logId, req, toolRegistry);
 
 	// Make internal request to the existing chat completions endpoint
-	const internalHeaders: Record<string, string> = {
-		"Content-Type": "application/json",
-		Authorization: c.req.header("Authorization") ?? "",
-		"x-api-key": c.req.header("x-api-key") ?? "",
-		"User-Agent": c.req.header("User-Agent") ?? "",
-		"x-request-id": c.req.header("x-request-id") ?? "",
-		"x-source": c.req.header("x-source") ?? "",
-		"x-debug": c.req.header("x-debug") ?? "",
-		...(c.req.header("x-no-fallback") !== undefined && {
-			"x-no-fallback": c.req.header("x-no-fallback") ?? "",
-		}),
-		"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
-		...internalApiOriginHeaders("responses"),
-		...forwardedIpHeaders(c.req.raw.headers),
-		...forwardedCustomHeaders(c.req.raw.headers),
-	};
+	const internalHeaders: Record<string, string> = forwardedHeaders(c);
+
+	// Reserve the turn's room in its conversation before it is billed, so the
+	// finished turn is never refused for size: its input items and at least
+	// one output item. A turn with more output items may overshoot the cap by
+	// those; the next turn is then refused.
+	if (req.conversation) {
+		const conversationId = req.conversation.id;
+		const reserved = await reserveConversationTurn(
+			projectId,
+			conversationId,
+			turnItems.length + 1,
+			backgroundRunTimeoutMs() + CONVERSATION_RESERVATION_SLACK_MS,
+		);
+		if (reserved.result !== "reserved") {
+			return reserved.result === "missing"
+				? conversationNotFound(c, conversationId)
+				: conversationFull(c, conversationId);
+		}
+		conversationReservation = reserved.reservation;
+	}
+
+	if (req.background) {
+		const queued = createQueuedResponse(state);
+		const queuedData: StoredResponseData = {
+			id: logId,
+			input: inputItems,
+			output: [],
+			instructions: req.instructions,
+			model: responseModel,
+			status: "queued",
+			created_at: state.createdAt,
+			response: queued,
+		};
+		if (!(await storeResponse(logId, queuedData, projectId))) {
+			await settleConversationTurn(null);
+			return c.json(
+				{
+					error: {
+						message: "The background response could not be stored",
+						type: "api_error",
+						code: "internal_error",
+					},
+				},
+				500,
+			);
+		}
+		void startBackgroundResponse({
+			responseId: logId,
+			projectId,
+			queuedAtMs: Date.now(),
+			// The same chat completions call as a foreground request, so it is
+			// routed, logged and billed once by the chat handler.
+			execute: async (signal) => {
+				// A fresh context key: the response id is already public.
+				const response = await requestChatCompletion(
+					// This request's in-flight slot is released once it returns, so the
+					// run takes its own.
+					{
+						...internalHeaders,
+						...internalApiOriginHeaders("responses", { detached: true }),
+					},
+					chatRequest,
+					logId,
+					{ contextKey: shortid(24), signal },
+				);
+				if (!response.ok) {
+					throw new BackgroundResponseError(await chatErrorDetails(response));
+				}
+				const completed = convertChatResponseToResponses(
+					await response.json(),
+					responseModel,
+					logId,
+					req,
+					toolRegistry,
+				);
+				return storedResponseData(completed, inputItems, req);
+			},
+			onFinished: async (outcome) =>
+				await settleConversationTurn(outcome.output),
+			onEnd: async () => await settleConversationTurn(null),
+			failed: (error) => ({
+				...queuedData,
+				status: "failed",
+				error,
+				response: { ...queued, status: "failed", error },
+			}),
+		});
+		return c.json(queued);
+	}
 
 	// Pass Responses API context via in-memory Map (not headers) so the chat
 	// handler logs this request under the resp_ id the client sees. Response
 	// state itself is persisted to the dedicated responses storage via
 	// storeResponse(), not the log entry.
-	const contextKey = logId;
-	setResponsesContext(contextKey, { logId });
-	internalHeaders["x-responses-context-key"] = contextKey;
-
 	let response: Response;
 	try {
-		response = await app.request("/v1/chat/completions", {
-			method: "POST",
-			headers: internalHeaders,
-			body: JSON.stringify(chatRequest),
-		});
-	} finally {
-		deleteResponsesContext(contextKey);
+		response = await requestChatCompletion(internalHeaders, chatRequest, logId);
+	} catch (error) {
+		await settleConversationTurn(null);
+		throw error;
 	}
 
 	for (const name of PROMPT_RESPONSE_HEADERS) {
@@ -526,6 +906,7 @@ responses.post("/", async (c) => {
 	}
 
 	if (!response.ok) {
+		await settleConversationTurn(null);
 		logger.warn("Responses API -> chat completions request failed", {
 			status: response.status,
 			statusText: response.statusText,
@@ -548,9 +929,12 @@ responses.post("/", async (c) => {
 		}
 	}
 
+	forwardCacheStatusHeader(c, response);
+
 	// Handle streaming response
 	if (req.stream) {
 		if (!response.body) {
+			await settleConversationTurn(null);
 			return c.json(
 				{
 					error: {
@@ -600,40 +984,68 @@ responses.post("/", async (c) => {
 				});
 			}, KEEPALIVE_INTERVAL_MS);
 
-			const processLine = async (line: string) => {
+			// The chat stream reports upstream failures as `event: error` with an
+			// `{ error }` payload followed by [DONE]; track the event name so the
+			// failure ends this stream as response.failed, not response.completed.
+			let currentEventType: string | null = null;
+			let terminalSent = false;
+			const sendFailed = async (error?: ResponsesError) => {
+				terminalSent = true;
+				await sendCreated();
+				const failedEvent = createFailedEvent(state, error);
+				await stream.writeSSE({
+					event: failedEvent.event,
+					data: failedEvent.data,
+				});
+			};
+
+			const processLine = async (rawLine: string) => {
+				const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+				if (line === "") {
+					currentEventType = null;
+					return false;
+				}
+				if (line.startsWith("event: ")) {
+					currentEventType = line.slice(7).trim();
+					return false;
+				}
 				if (!line.startsWith("data: ")) {
 					return false;
 				}
 				const data = line.slice(6).trim();
 
 				if (data === "[DONE]") {
+					terminalSent = true;
 					await sendCreated();
 					// Send completion events
 					const completionEvents = createCompletionEvents(
 						state,
 						includeEncryptedReasoning,
 					);
-					for (const event of completionEvents) {
+					const finalEvent = completionEvents.at(-1)!;
+					for (const event of completionEvents.slice(0, -1)) {
 						await stream.writeSSE({
 							event: event.event,
 							data: event.data,
 						});
 					}
 
-					// Store for previous_response_id. Storage always keeps encrypted
-					// reasoning payloads (even when the wire response strips them) so
-					// chaining preserves reasoning like OpenAI's stored responses do.
+					// Store for previous_response_id, and append the turn to its
+					// conversation, before the final event: a client that sends its
+					// next turn as soon as it sees the response finish must find this
+					// one. Storage always keeps encrypted reasoning payloads (even when
+					// the wire response strips them) so chaining preserves reasoning
+					// like OpenAI's stored responses do.
 					if (shouldStore) {
-						const completedData = JSON.parse(
-							completionEvents[completionEvents.length - 1]!.data,
-						);
+						const completedData = JSON.parse(finalEvent.data);
 						const completedResponse = completedData.response;
+						const output = buildFinalOutputItems(state);
 						await storeResponse(
 							logId,
 							{
 								id: logId,
 								input: inputItems,
-								output: buildFinalOutputItems(state),
+								output,
 								instructions: req.instructions,
 								model: state.model,
 								status: completedResponse?.status ?? "completed",
@@ -642,10 +1054,23 @@ responses.post("/", async (c) => {
 								reasoning: completedResponse?.reasoning ?? null,
 								usage: completedResponse?.usage,
 								created_at: completedResponse?.created_at,
+								response: {
+									...completedResponse,
+									metadata: req.metadata ?? {},
+								},
 							},
 							projectId,
 						);
+						await settleConversationTurn(
+							isFinished(completedResponse?.status ?? "completed")
+								? output
+								: null,
+						);
 					}
+					await stream.writeSSE({
+						event: finalEvent.event,
+						data: finalEvent.data,
+					});
 					return true;
 				}
 
@@ -658,6 +1083,15 @@ responses.post("/", async (c) => {
 					chunk = JSON.parse(data);
 				} catch {
 					return false;
+				}
+
+				const upstreamError = getChatStreamError(chunk, currentEventType);
+				if (upstreamError) {
+					logger.warn("Responses stream received an upstream error", {
+						code: upstreamError.code,
+					});
+					await sendFailed(upstreamError);
+					return true;
 				}
 
 				await sendCreated(chunk);
@@ -691,8 +1125,18 @@ responses.post("/", async (c) => {
 				}
 
 				// Process any remaining data in the buffer
-				if (buffer.trim()) {
-					await processLine(buffer);
+				if (buffer.trim() && (await processLine(buffer))) {
+					return;
+				}
+
+				// The chat stream always ends with [DONE]; ending without it means
+				// the response is incomplete, so it must not look successful.
+				if (!terminalSent && !stream.aborted) {
+					logger.warn("Responses stream ended without a terminal event");
+					await sendFailed({
+						code: "server_error",
+						message: "The response stream ended before completion",
+					});
 				}
 			} catch (error) {
 				// A client-side abort needs no terminal event — the socket is
@@ -709,12 +1153,9 @@ responses.post("/", async (c) => {
 						error,
 					});
 					try {
-						await sendCreated();
-						const failedEvent = createFailedEvent(state);
-						await stream.writeSSE({
-							event: failedEvent.event,
-							data: failedEvent.data,
-						});
+						if (!terminalSent) {
+							await sendFailed();
+						}
 					} catch (sseError) {
 						logger.error("Failed to send response.failed event", {
 							error: sseError,
@@ -724,6 +1165,9 @@ responses.post("/", async (c) => {
 			} finally {
 				clearInterval(keepaliveInterval);
 				reader.releaseLock();
+				// A stream that failed or was aborted adds nothing to its
+				// conversation; a finished one was already appended.
+				await settleConversationTurn(null);
 			}
 		});
 	}
@@ -744,23 +1188,13 @@ responses.post("/", async (c) => {
 	if (shouldStore) {
 		await storeResponse(
 			logId,
-			{
-				id: logId,
-				input: inputItems,
-				output: responsesResponse.output,
-				instructions: req.instructions,
-				model: responsesResponse.model,
-				status: responsesResponse.status as
-					"completed" | "incomplete" | "failed",
-				incomplete_details: responsesResponse.incomplete_details,
-				reasoning: responsesResponse.reasoning,
-				usage: (responsesResponse.usage ?? undefined) as
-					Record<string, unknown> | undefined,
-				created_at: responsesResponse.created_at,
-			},
+			storedResponseData(responsesResponse, inputItems, req),
 			projectId,
 		);
 	}
+	await settleConversationTurn(
+		isFinished(responsesResponse.status) ? responsesResponse.output : null,
+	);
 
 	if (!includeEncryptedReasoning) {
 		responsesResponse.output = stripEncryptedReasoningContent(
@@ -781,14 +1215,7 @@ responses.post("/", async (c) => {
 responses.post("/compact", async (c) => {
 	let rawBody: unknown;
 	try {
-		const contentEncoding = c.req.header("content-encoding");
-		if (contentEncoding === "zstd") {
-			const compressed = await c.req.arrayBuffer();
-			const decompressed = await zstdDecompressAsync(Buffer.from(compressed));
-			rawBody = JSON.parse(decompressed.toString("utf8"));
-		} else {
-			rawBody = await c.req.json();
-		}
+		rawBody = await c.req.json();
 	} catch {
 		const message = "Invalid JSON in request body";
 		logger.warn("Invalid Responses compact JSON", {
@@ -848,7 +1275,7 @@ responses.post("/compact", async (c) => {
 				error: {
 					message: authResult.error,
 					type: "invalid_request_error",
-					code: "unauthorized",
+					code: "code" in authResult ? authResult.code : "unauthorized",
 				},
 			},
 			authResult.status,
@@ -856,13 +1283,30 @@ responses.post("/compact", async (c) => {
 	}
 
 	const { project, organization } = authResult;
-	const zeroDataRetentionEnabled = isZeroDataRetentionEnabled(organization);
+	const zeroDataRetentionEnabled = isZeroDataRetentionEnabled(
+		organization,
+		authResult.apiKey,
+	);
 
 	let inputItems: unknown[] = [];
 	if (typeof req.input === "string") {
 		inputItems = [{ type: "message", role: "user", content: req.input }];
 	} else if (Array.isArray(req.input)) {
 		inputItems = req.input;
+	}
+
+	if (
+		req.previous_response_id ||
+		inputItems.some(
+			(item) =>
+				item &&
+				typeof item === "object" &&
+				"type" in item &&
+				item.type === "item_reference",
+		)
+	) {
+		assertResponsesHistoryAccess(authResult.apiKey);
+		await getAuthenticatedReadAccess(c);
 	}
 
 	if (req.previous_response_id) {
@@ -880,6 +1324,13 @@ responses.post("/compact", async (c) => {
 					},
 				},
 				404,
+			);
+		}
+		if (!isFinished(stored.status)) {
+			return previousResponseUnfinished(
+				c,
+				req.previous_response_id,
+				stored.status,
 			);
 		}
 		inputItems = [
@@ -931,6 +1382,7 @@ responses.post("/compact", async (c) => {
 		model: req.model,
 		messages,
 		stream: false,
+		safety_identifier: req.safety_identifier,
 	};
 	if (req.prompt_cache_key !== undefined) {
 		chatRequest.prompt_cache_key = req.prompt_cache_key;
@@ -938,22 +1390,7 @@ responses.post("/compact", async (c) => {
 
 	const compactionId = `resp_${shortid(24)}`;
 
-	const internalHeaders: Record<string, string> = {
-		"Content-Type": "application/json",
-		Authorization: c.req.header("Authorization") ?? "",
-		"x-api-key": c.req.header("x-api-key") ?? "",
-		"User-Agent": c.req.header("User-Agent") ?? "",
-		"x-request-id": c.req.header("x-request-id") ?? "",
-		"x-source": c.req.header("x-source") ?? "",
-		"x-debug": c.req.header("x-debug") ?? "",
-		...(c.req.header("x-no-fallback") !== undefined && {
-			"x-no-fallback": c.req.header("x-no-fallback") ?? "",
-		}),
-		"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
-		...internalApiOriginHeaders("responses"),
-		...forwardedIpHeaders(c.req.raw.headers),
-		...forwardedCustomHeaders(c.req.raw.headers),
-	};
+	const internalHeaders: Record<string, string> = forwardedHeaders(c);
 
 	const contextKey = compactionId;
 	setResponsesContext(contextKey, { logId: compactionId });
@@ -993,6 +1430,8 @@ responses.post("/compact", async (c) => {
 		}
 	}
 
+	forwardCacheStatusHeader(c, response);
+
 	const chatJson = await response.json();
 	const createdAt = Math.floor(Date.now() / 1000);
 	const compactionResponse = convertChatResponseToCompaction(
@@ -1010,12 +1449,15 @@ responses.post("/compact", async (c) => {
 			? chatJson.model
 			: req.model;
 
-	if (!zeroDataRetentionEnabled) {
+	// SDK state is wallet-scoped; this cache is project-scoped.
+	if (!zeroDataRetentionEnabled && !authResult.apiKey.endUserSession) {
 		await storeResponse(
 			compactionId,
 			{
 				id: compactionId,
-				input: inputItems,
+				// The compacted output replaces the history, so chaining from it
+				// must not replay the original input.
+				input: [],
 				output: compactionResponse.output,
 				instructions: req.instructions,
 				model: responseModel,
@@ -1024,68 +1466,186 @@ responses.post("/compact", async (c) => {
 				created_at: createdAt,
 			},
 			project.id,
+			// The echoed user messages are the caller's own items; only the
+			// compaction item is the gateway's.
+			{
+				isGeneratedOutput: (item) =>
+					(item as { type?: unknown }).type === "compaction",
+			},
 		);
 	}
 
 	return c.json(compactionResponse);
 });
 
+function responseNotFound(c: Context<ServerTypes>, responseId: string) {
+	return c.json(
+		{
+			error: {
+				message: `Response '${responseId}' not found`,
+				type: "invalid_request_error",
+				code: "response_not_found",
+			},
+		},
+		404,
+	);
+}
+
+export function invalidQuery(c: Context<ServerTypes>, message: string) {
+	return c.json(
+		{
+			error: {
+				message,
+				type: "invalid_request_error",
+				code: "invalid_request",
+			},
+		},
+		400,
+	);
+}
+
 /**
- * GET /v1/responses/:response_id - Retrieve a stored response
+ * Authenticate a request on a stored response and resolve the project that
+ * owns it. Returns the error response to send when that fails.
  */
-responses.get("/:response_id", async (c) => {
-	// Authenticate for project scoping
+export async function authenticateStoredResponseRequest(
+	c: Context<ServerTypes>,
+) {
 	const authResult = await authenticateRequest(c);
 	if ("error" in authResult) {
-		return c.json(
-			{
-				error: {
-					message: authResult.error,
-					type: "invalid_request_error",
-					code: "unauthorized",
+		return {
+			error: c.json(
+				{
+					error: {
+						message: authResult.error,
+						type: "invalid_request_error",
+						code: "unauthorized",
+					},
 				},
-			},
-			authResult.status,
-		);
+				authResult.status,
+			),
+		};
 	}
+	await getAuthenticatedReadAccess(c);
+	return {
+		projectId: authResult.project.id,
+		zeroDataRetention: isZeroDataRetentionEnabled(
+			authResult.organization,
+			authResult.apiKey,
+		),
+	};
+}
 
-	const { project } = authResult;
-	const responseId = c.req.param("response_id");
-	const stored = await getStoredResponse(responseId, project.id);
+// Keys the chat completions reply adds to `metadata` (its routing metadata).
+const ROUTING_METADATA_KEYS = [
+	"request_id",
+	"requested_model",
+	"requested_provider",
+	"used_model",
+	"used_provider",
+	"used_region",
+	"underlying_used_model",
+	"log_id",
+	"organization_id",
+	"project_id",
+	"discount",
+	"cached",
+	"routing",
+	"requested_service_tier",
+	"used_service_tier",
+];
 
-	if (!stored) {
-		return c.json(
-			{
-				error: {
-					message: `Response '${responseId}' not found`,
-					type: "invalid_request_error",
-					code: "response_not_found",
-				},
-			},
-			404,
-		);
+/**
+ * The caller's own metadata of a stored response. Responses stored for a
+ * while had the routing metadata merged in; caller metadata values are
+ * strings, so an array `routing` marks such a record.
+ */
+function callerMetadata(metadata: unknown): Record<string, unknown> {
+	if (!metadata || typeof metadata !== "object") {
+		return {};
 	}
+	const record = metadata as Record<string, unknown>;
+	if (!Array.isArray(record.routing)) {
+		return record;
+	}
+	return Object.fromEntries(
+		Object.entries(record).filter(
+			([key]) => !ROUTING_METADATA_KEYS.includes(key),
+		),
+	);
+}
+
+// How long a conversation turn's reservation outlives the longest a turn may
+// run, for its final writes.
+const CONVERSATION_RESERVATION_SLACK_MS = 5 * 60_000;
+
+// How long a cancel waits for the cancelled run's billed usage, and how often
+// it looks.
+const CANCEL_USAGE_WAIT_MS = 10_000;
+const CANCEL_USAGE_POLL_MS = 200;
+
+/**
+ * The response object for a stored response, as GET and cancel return it.
+ */
+function storedResponseBody(
+	c: Context<ServerTypes>,
+	stored: StoredResponseData,
+): Record<string, unknown> {
+	// Stored output keeps encrypted reasoning payloads for chaining; like
+	// OpenAI's, the read returns them only when `include` asks for them.
+	const output = includesEncryptedReasoning(c)
+		? (stored.output as ResponsesApiOutput[])
+		: stripEncryptedReasoningContent(stored.output as ResponsesApiOutput[]);
 
 	const createdAt = stored.created_at ?? Math.floor(Date.now() / 1000);
-	const status = stored.status as ResponsesApiResponse["status"];
+	const status = stored.status;
 	const storedUsage = stored.usage as Record<string, unknown> | undefined;
 
-	const usage: ResponsesApiResponse["usage"] = {
-		input_tokens: (storedUsage?.input_tokens as number) ?? 0,
-		output_tokens: (storedUsage?.output_tokens as number) ?? 0,
-		total_tokens: (storedUsage?.total_tokens as number) ?? 0,
-		input_tokens_details: {
-			cached_tokens:
-				((storedUsage?.input_tokens_details as Record<string, unknown>)
-					?.cached_tokens as number) ?? 0,
-		},
-		output_tokens_details: {
-			reasoning_tokens:
-				((storedUsage?.output_tokens_details as Record<string, unknown>)
-					?.reasoning_tokens as number) ?? 0,
-		},
-	};
+	// A background response reports usage once it is terminal: what its chat
+	// call was billed (zero when it never started), with the cost and its
+	// breakdown. Usage that is not known yet, or a pending response's, is null.
+	const usage: ResponsesApiResponse["usage"] =
+		storedUsage === undefined && !isFinished(status)
+			? null
+			: {
+					input_tokens: (storedUsage?.input_tokens as number) ?? 0,
+					output_tokens: (storedUsage?.output_tokens as number) ?? 0,
+					total_tokens: (storedUsage?.total_tokens as number) ?? 0,
+					input_tokens_details: {
+						cached_tokens:
+							((storedUsage?.input_tokens_details as Record<string, unknown>)
+								?.cached_tokens as number) ?? 0,
+					},
+					output_tokens_details: {
+						reasoning_tokens:
+							((storedUsage?.output_tokens_details as Record<string, unknown>)
+								?.reasoning_tokens as number) ?? 0,
+					},
+					...(typeof storedUsage?.cost === "number" && {
+						cost: storedUsage.cost,
+					}),
+					...(storedUsage?.cost_details !== undefined && {
+						cost_details:
+							storedUsage.cost_details as ResponsesApiUsage["cost_details"],
+					}),
+				};
 
+	if (stored.response) {
+		return {
+			...stored.response,
+			id: stored.id,
+			object: "response",
+			// A background response's live status, not the one it was queued with.
+			status,
+			error: stored.error ?? stored.response.error ?? null,
+			output,
+			usage,
+			metadata: callerMetadata(stored.response.metadata),
+			store: true,
+		};
+	}
+
+	// Responses stored before their request fields were kept.
 	const responsePayload: ResponsesApiResponse = {
 		id: stored.id,
 		object: "response",
@@ -1099,12 +1659,8 @@ responses.get("/:response_id", async (c) => {
 		model: stored.model,
 		previous_response_id: null,
 		instructions: stored.instructions ?? null,
-		// Stored output keeps encrypted reasoning payloads for chaining; the
-		// retrieval endpoint (like OpenAI's without include) never returns them.
-		output: stripEncryptedReasoningContent(
-			stored.output as ResponsesApiOutput[],
-		),
-		error: null,
+		output,
+		error: stored.error ?? null,
 		tools: [],
 		tool_choice: "auto",
 		truncation: "disabled",
@@ -1127,5 +1683,228 @@ responses.get("/:response_id", async (c) => {
 		prompt_cache_key: null,
 	};
 
-	return c.json(responsePayload);
+	return { ...responsePayload };
+}
+
+/**
+ * GET /v1/responses/:response_id - Retrieve a stored response
+ */
+responses.get("/:response_id", async (c) => {
+	const auth = await authenticateStoredResponseRequest(c);
+	if ("error" in auth) {
+		return auth.error;
+	}
+
+	const responseId = c.req.param("response_id");
+	const stored = await getStoredResponse(responseId, auth.projectId);
+	if (!stored) {
+		return responseNotFound(c, responseId);
+	}
+
+	return c.json(storedResponseBody(c, stored));
 });
+
+/**
+ * POST /v1/responses/:response_id/cancel - Cancel a queued or running
+ * background response. A finished response is returned unchanged.
+ */
+responses.post("/:response_id/cancel", async (c) => {
+	const auth = await authenticateStoredResponseRequest(c);
+	if ("error" in auth) {
+		return auth.error;
+	}
+
+	const responseId = c.req.param("response_id");
+	let stored = await getStoredResponse(responseId, auth.projectId);
+	if (!stored) {
+		return responseNotFound(c, responseId);
+	}
+	if (stored.response?.background !== true) {
+		return invalidQuery(
+			c,
+			"Only responses created with background set to true can be cancelled.",
+		);
+	}
+
+	if (stored.status === "queued" || stored.status === "in_progress") {
+		await cancelBackgroundResponse(responseId, auth.projectId);
+		// When the cancel loses the claim, the run has just finished and is
+		// still writing its outcome, so this read can say in_progress. That is
+		// accurate: the cancel did not take, and the next read returns the
+		// finished response.
+		const reread = await getStoredResponse(responseId, auth.projectId);
+		// Deleted in the meantime.
+		if (!reread) {
+			return responseNotFound(c, responseId);
+		}
+		stored = reread;
+		// A cancel aborts a running chat call, which the chat handler still logs
+		// and bills; its run records that usage once the call settles (a run on
+		// another instance notices the cancel within its poll interval). Wait
+		// for it so the reply carries it; past the wait it reads as null
+		// (unknown) and a later GET returns it.
+		const deadline = Date.now() + CANCEL_USAGE_WAIT_MS;
+		while (
+			stored.status === "cancelled" &&
+			stored.usage === undefined &&
+			Date.now() < deadline
+		) {
+			await new Promise((resolve) => setTimeout(resolve, CANCEL_USAGE_POLL_MS));
+			const latest = await getStoredResponse(responseId, auth.projectId);
+			if (!latest) {
+				return responseNotFound(c, responseId);
+			}
+			stored = latest;
+		}
+	}
+
+	return c.json(storedResponseBody(c, stored));
+});
+
+/**
+ * GET /v1/responses/:response_id/input_items - List the input items a stored
+ * response was generated from, including earlier turns of its conversation.
+ */
+responses.get("/:response_id/input_items", async (c) => {
+	const auth = await authenticateStoredResponseRequest(c);
+	if ("error" in auth) {
+		return auth.error;
+	}
+
+	const responseId = c.req.param("response_id");
+	const stored = await getStoredResponse(responseId, auth.projectId);
+	if (!stored) {
+		return responseNotFound(c, responseId);
+	}
+
+	const includeEncryptedReasoning = includesEncryptedReasoning(c);
+	const ids = stored.inputItemIds ?? [];
+	// Identical id-less items share a content-hash id; number the repeats so
+	// every entry, and so every `after` cursor, is unique.
+	const seen = new Map<string, number>();
+	const items = stored.input.map((item, index) => {
+		const id = ids[index] ?? `item_${index}`;
+		const repeat = seen.get(id) ?? 0;
+		seen.set(id, repeat + 1);
+		return toListItem(
+			item,
+			repeat === 0 ? id : `${id}_${repeat}`,
+			includeEncryptedReasoning,
+		);
+	});
+
+	const page = pageItems(
+		c,
+		items,
+		(after) => `No input item '${after}' in this response`,
+	);
+	if ("error" in page) {
+		return invalidQuery(c, page.error);
+	}
+	return c.json(page);
+});
+
+/**
+ * DELETE /v1/responses/:response_id - Delete a stored response
+ */
+responses.delete("/:response_id", async (c) => {
+	const auth = await authenticateStoredResponseRequest(c);
+	if ("error" in auth) {
+		return auth.error;
+	}
+
+	const responseId = c.req.param("response_id");
+	if (
+		!(await deleteStoredResponse(responseId, auth.projectId, {
+			cancelBackground: cancelBackgroundResponse,
+		}))
+	) {
+		return responseNotFound(c, responseId);
+	}
+
+	return c.json({ id: responseId, object: "response", deleted: true });
+});
+
+function assertResponsesHistoryAccess(apiKey: GatewayApiKey): void {
+	// Stored responses and item references have project ownership, not wallet ownership.
+	if (apiKey.endUserSession) {
+		throw new HTTPException(403, {
+			message:
+				"Stored Responses history is not available to end-user sessions. Send conversation input directly instead.",
+		});
+	}
+}
+
+export function conversationNotFound(
+	c: Context<ServerTypes>,
+	conversationId: string,
+) {
+	return c.json(
+		{
+			error: {
+				message: `Conversation '${conversationId}' not found`,
+				type: "invalid_request_error",
+				code: "conversation_not_found",
+			},
+		},
+		404,
+	);
+}
+
+export function conversationFull(
+	c: Context<ServerTypes>,
+	conversationId: string,
+) {
+	return invalidQuery(
+		c,
+		`Conversation '${conversationId}' has reached its limit of ${CONVERSATION_MAX_ITEMS} items. Start a new conversation.`,
+	);
+}
+
+/**
+ * Append a finished turn's input and output items to its conversation, with
+ * the room reserved for it. The response is already billed and still names
+ * its conversation, so a failure is not raised but logged as an error: the
+ * conversation is then missing a turn the client was told it holds.
+ */
+async function appendTurnToConversation(
+	projectId: string,
+	conversationId: string,
+	items: ItemToStore[],
+	reservation: string,
+): Promise<void> {
+	try {
+		const { result } = await appendConversationItems(
+			projectId,
+			conversationId,
+			items,
+			{ reservation },
+		);
+		if (result !== "appended") {
+			// "missing": the conversation was deleted while the turn ran. "full":
+			// the turn outlived its reservation, which then no longer holds room.
+			logger.error("Billed response not appended to its conversation", {
+				projectId,
+				conversationId,
+				result,
+			});
+		}
+	} catch (error) {
+		logger.error("Failed to append a billed response to its conversation", {
+			projectId,
+			conversationId,
+			error,
+		});
+		// The append may have failed before it reached the list; free the room
+		// it held rather than leave it reserved until it lapses. A no-op when
+		// the append consumed it.
+		try {
+			await releaseConversationTurn(projectId, conversationId, reservation);
+		} catch (releaseError) {
+			logger.warn("Failed to release a conversation turn reservation", {
+				conversationId,
+				error: releaseError,
+			});
+		}
+	}
+}

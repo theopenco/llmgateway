@@ -10,6 +10,10 @@ import {
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
 import {
+	buildByokKeyFilter,
+	getAvailableCredits,
+} from "@/chat/tools/resolve-provider-context.js";
+import {
 	getErrorType,
 	isRetryableErrorType,
 	shouldRetryAlternateKey,
@@ -26,6 +30,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -46,6 +51,7 @@ import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -53,8 +59,10 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
+import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
 import {
 	getProviderDefaultBaseUrl,
@@ -109,6 +117,7 @@ const ocrDocumentSchema = z
 
 const ocrRequestSchema = z
 	.object({
+		...clientSafetyIdentifierFields,
 		model: z.string().openapi({
 			description: "ID of the OCR model to use.",
 			example: "mistral-ocr-latest",
@@ -128,8 +137,8 @@ const ocrRequestSchema = z
 		}),
 		image_limit: z.number().int().optional(),
 		image_min_size: z.number().int().optional(),
-		bbox_annotation_format: z.record(z.unknown()).optional(),
-		document_annotation_format: z.record(z.unknown()).optional(),
+		bbox_annotation_format: z.record(z.string(), z.unknown()).optional(),
+		document_annotation_format: z.record(z.string(), z.unknown()).optional(),
 	})
 	.passthrough();
 
@@ -137,8 +146,8 @@ const ocrPageSchema = z
 	.object({
 		index: z.number().int().optional(),
 		markdown: z.string().optional(),
-		images: z.array(z.record(z.unknown())).optional(),
-		dimensions: z.record(z.unknown()).nullable().optional(),
+		images: z.array(z.record(z.string(), z.unknown())).optional(),
+		dimensions: z.record(z.string(), z.unknown()).nullable().optional(),
 	})
 	.passthrough();
 
@@ -155,6 +164,7 @@ const ocrResponseSchema = z
 		model: z.string().optional(),
 		document_annotation: z.string().nullable().optional(),
 		usage_info: ocrUsageInfoSchema.optional(),
+		usage: usageWithCostSchema.optional(),
 	})
 	.passthrough()
 	.openapi({
@@ -232,29 +242,6 @@ function findOcrMapping(modelId: string): {
 		}
 	}
 	return null;
-}
-
-function getAvailableCredits(
-	organization: InferSelectModel<typeof tables.organization>,
-) {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-
-	return {
-		devPlanCreditsRemaining,
-		chatPlanCreditsRemaining,
-		totalAvailableCredits:
-			regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining,
-	};
 }
 
 async function assertCreditsAvailableForOcr(
@@ -372,7 +359,13 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 		);
 	}
 
-	const { model: requestedModel, ...ocrParams } = validationResult.data;
+	// The end-user identifier is only logged (from the raw body), never sent.
+	const {
+		model: requestedModel,
+		safety_identifier: _safetyIdentifier,
+		user: _user,
+		...ocrParams
+	} = validationResult.data;
 
 	// Authenticate before model resolution so unauthenticated callers get a
 	// 401 instead of catalogue-dependent errors.
@@ -409,6 +402,7 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 	}
 
 	const { mapping, modelDef, modelDefId, explicitProvider } = match;
+	assertEuResidentCandidate(requestedModel, mapping);
 	const upstreamModel = mapping.externalId;
 	const providerId = mapping.providerId;
 	const responseModel = formatUsedModelForDisplay(
@@ -452,6 +446,7 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 	await assertMemberProjectAccess(apiKey, baseProject.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(baseProject, apiKey);
 
 	const baseOrganization = await findOrganizationById(
 		baseProject.organizationId,
@@ -484,7 +479,7 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 		});
 	}
 
-	const retentionLevel = getEffectiveRetentionLevel(organization);
+	const retentionLevel = getEffectiveRetentionLevel(organization, apiKey);
 
 	const iamValidation = await validateRequestModelAccess({
 		apiKey,
@@ -502,12 +497,17 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 	// Enterprise provider compliance policy: OCR resolves to a single provider,
 	// so block the request before any data is sent if that provider doesn't meet
 	// the org's required certifications/data policies.
-	await assertProviderCompliant(organization, providerId, {
-		organizationId: project.organizationId,
-		modelId: modelDefId,
-		apiKeyId: apiKey.id,
-		model: requestedModel,
-	});
+	await assertProviderCompliant(
+		organization,
+		providerId,
+		{
+			organizationId: project.organizationId,
+			modelId: modelDefId,
+			apiKeyId: apiKey.id,
+			model: requestedModel,
+		},
+		apiKey,
+	);
 
 	const finalLogId = shortid();
 	const failedKeys = createFailedKeyTracker();
@@ -584,6 +584,7 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 				providerId,
 				upstreamModel,
 				excludedProviderKeyIds,
+				buildByokKeyFilter(modelDefId),
 			);
 			if (!providerKey) {
 				throw new HTTPException(400, {
@@ -603,7 +604,9 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 
 			const platformCredential = await resolvePlatformCredential(providerId, {
 				selectionScope: upstreamModel,
+				model: modelDefId,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
 				excludedEnvIndices: excludedEnvKeyIndices,
@@ -619,6 +622,7 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 				providerId,
 				upstreamModel,
 				excludedProviderKeyIds,
+				buildByokKeyFilter(modelDefId),
 			);
 			if (providerKey) {
 				usedToken = readProviderKey(providerKey);
@@ -634,7 +638,9 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 
 				const platformCredential = await resolvePlatformCredential(providerId, {
 					selectionScope: upstreamModel,
+					model: modelDefId,
 					variant: envVariant,
+					organizationId: project.organizationId,
 					region: undefined,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
@@ -1195,10 +1201,17 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 				{ retentionLevel },
 			);
 
-			return c.json({
-				...(upstreamJson as z.infer<typeof ocrResponseSchema>),
-				model: responseModel,
-			});
+			return c.json(
+				withUsageCost(
+					{
+						...(upstreamJson as z.infer<typeof ocrResponseSchema>),
+						model: responseModel,
+					},
+					cost,
+					{ page_cost: pageCost, request_cost: requestCost },
+					pagesProcessed !== null ? { pages_processed: pagesProcessed } : {},
+				),
+			);
 		}
 	} finally {
 		c.req.raw.signal.removeEventListener("abort", onAbort);

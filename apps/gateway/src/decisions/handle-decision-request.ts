@@ -13,7 +13,10 @@ import {
 	getCredentialSetting,
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
-import { getAvailableCredits } from "@/chat/tools/resolve-provider-context.js";
+import {
+	buildByokKeyFilter,
+	getAvailableCredits,
+} from "@/chat/tools/resolve-provider-context.js";
 import {
 	getErrorType,
 	isRetryableErrorType,
@@ -31,6 +34,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findAirsidePairsByBareName,
@@ -50,6 +54,11 @@ import {
 	assertTestWalletModelAllowed,
 } from "@/lib/end-user-session.js";
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
+import {
+	assertEuResidentCandidate,
+	isEuGatewayMode,
+	isEuResidentCandidate,
+} from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -59,6 +68,7 @@ import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 import { providerRateLimitWindows } from "@/lib/rate-limit-windows.js";
+import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
 	clientFacingUpstreamFailureMessage,
@@ -66,17 +76,27 @@ import {
 	shouldRedactProviderError,
 } from "@/lib/stealth-provider-errors.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
+import { withUsageCost } from "@/lib/usage-cost.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 
 import {
 	getAzureFoundryBaseUrl,
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
+	getUpstreamRequestId,
+	createUpstreamClientRequestId,
 	providerKeyLabel,
 	readProviderKey,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
-import { models as modelDefinitions, type Provider } from "@llmgateway/models";
+import {
+	expandProviderRegions,
+	getProviderDefinition,
+	getRequestedModelAlias,
+	models as modelDefinitions,
+	REGION_WORKSPACE_ID_PLACEHOLDER,
+	type Provider,
+} from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -87,12 +107,25 @@ import type { ModelDefinition, ProviderModelMapping } from "@llmgateway/models";
 import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
 import type { Context } from "hono";
 
+/** Deadline for loading remote request input, such as image downloads. */
+const LOAD_BODY_TIMEOUT_MS = 30_000;
+
 /**
- * The wire format a decision mapping speaks upstream. OpenAI and every Airside
- * carrier serve the OpenAI-compatible `POST /v1/decisions`; TypeSafe and Azure
- * (Microsoft-Decision-1) speak TypeSafe's System One.
+ * The wire format a decision mapping speaks upstream. OpenAI, Azure's OpenAI
+ * models and every Airside carrier serve the OpenAI-compatible Decisions API;
+ * TypeSafe and Azure's Microsoft-Decision-1 speak TypeSafe's System One.
  */
 export type DecisionWireFormat = "openai" | "system-one";
+
+function staticDecisionWireFormat(
+	providerId: string,
+	model: ModelDefinition,
+): DecisionWireFormat {
+	return providerId === "openai" ||
+		(providerId === "azure" && model.family === "openai")
+		? "openai"
+		: "system-one";
+}
 
 interface DecisionMappingMatch {
 	mapping: ProviderModelMapping;
@@ -174,7 +207,7 @@ function staticDecisionCandidates(
 				mapping: candidate,
 				modelDef: model,
 				modelDefId: model.id,
-				wireFormat: candidate.providerId === "openai" ? "openai" : "system-one",
+				wireFormat: staticDecisionWireFormat(candidate.providerId, model),
 				airside: false,
 			});
 		}
@@ -232,14 +265,44 @@ export async function resolveDecisionMapping(
 				airside: true,
 			};
 		});
-	return pickDecisionMatch(
-		[
-			...staticDecisionCandidates(modelKey, airsideOwnedPairs),
-			...airsideCandidates,
-		],
-		requestedProvider,
-		supportsProvider,
-	);
+	const candidates = [
+		...staticDecisionCandidates(modelKey, airsideOwnedPairs),
+		...airsideCandidates,
+	];
+	// EU mode: an EU-resident deployment wins over an earlier non-EU one. Each
+	// regional deployment is judged by its own region, so a listing whose only
+	// EU deployment is a regional row still resolves. With none, the caller's
+	// residency assertion rejects the match.
+	if (isEuGatewayMode()) {
+		const euPick = pickDecisionMatch(
+			candidates
+				.flatMap(expandDecisionCandidateRegions)
+				.filter((candidate) => isEuResidentCandidate(candidate.mapping)),
+			requestedProvider,
+			supportsProvider,
+		);
+		if (euPick.match) {
+			return euPick;
+		}
+	}
+	return pickDecisionMatch(candidates, requestedProvider, supportsProvider);
+}
+
+/**
+ * One candidate per routable deployment: the region rows, plus the root when
+ * it is a real deployment (`routableRoot`, set on Airside listings).
+ */
+function expandDecisionCandidateRegions(
+	candidate: Omit<DecisionMappingMatch, "explicitProvider">,
+): Omit<DecisionMappingMatch, "explicitProvider">[] {
+	if (!candidate.mapping.regions?.length) {
+		return [candidate];
+	}
+	const [root, ...regional] = expandProviderRegions(candidate.mapping);
+	const deployments = candidate.mapping.routableRoot
+		? [root, ...regional]
+		: regional;
+	return deployments.map((mapping) => ({ ...candidate, mapping }));
 }
 
 /** Flat token estimate per input image: one high-detail 512px tile. */
@@ -253,7 +316,11 @@ const ESTIMATED_TOKENS_PER_IMAGE = 765;
 export function estimateInputTokens(body: Record<string, unknown>): number {
 	let images = 0;
 	const text = JSON.stringify(body, (key, value: unknown) => {
-		if (key === "image_url" && typeof value === "string") {
+		// `image_url` on the OpenAI shape, `data_base64` on a System One asset.
+		if (
+			(key === "image_url" || key === "data_base64") &&
+			typeof value === "string"
+		) {
 			images++;
 			return "";
 		}
@@ -295,6 +362,14 @@ export interface DecisionUpstreamRequest {
 	/** Path appended to the provider base URL, e.g. `/v1/decisions`. */
 	path: string;
 	body: Record<string, unknown>;
+	/** Extra request headers, e.g. TypeSafe's image opt-in. */
+	headers?: Record<string, string>;
+	/**
+	 * Loads remote input, such as image downloads, merged into `body`. Runs only
+	 * once the request passed the rate-limit, credit and credential gates, and
+	 * must stop when `signal` aborts (client disconnect or load deadline).
+	 */
+	loadBody?: (signal: AbortSignal) => Promise<Record<string, unknown>>;
 }
 
 export interface NormalizedDecisionResponse {
@@ -302,6 +377,10 @@ export interface NormalizedDecisionResponse {
 	body: Record<string, unknown>;
 	inputTokens: number | null;
 	outputTokens: number | null;
+	/** Input tokens read from the prompt cache, part of `inputTokens`. */
+	cachedTokens?: number | null;
+	/** Input tokens written to the prompt cache, part of `inputTokens`. */
+	cacheWriteTokens?: number | null;
 	/** Answers kept on the log entry. */
 	logContent: unknown;
 }
@@ -327,9 +406,11 @@ export interface DecisionEndpoint {
 	unsupportedModelHint?: string;
 	/** The request carries image input. */
 	hasImageInput?: boolean;
+	/** The request asks a `box` question. */
+	hasBoxQuestion?: boolean;
 	/**
 	 * Throw an HTTPException(400) for input the provider can't take.
-	 * `safetyIdentifier` is the authenticating API key's abuse-attribution id.
+	 * `safetyIdentifier` is the organization's abuse-attribution id.
 	 */
 	buildUpstreamRequest: (
 		providerId: string,
@@ -394,6 +475,7 @@ export async function handleDecisionRequest(
 	await assertMemberProjectAccess(apiKey, baseProject.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(baseProject, apiKey);
 
 	const baseOrganization = await findOrganizationById(
 		baseProject.organizationId,
@@ -413,7 +495,7 @@ export async function handleDecisionRequest(
 		baseOrganization,
 	);
 
-	const retentionLevel = getEffectiveRetentionLevel(organization);
+	const retentionLevel = getEffectiveRetentionLevel(organization, apiKey);
 
 	const { match, unsupported } = await resolveDecisionMapping(
 		requestedModel,
@@ -447,13 +529,16 @@ export async function handleDecisionRequest(
 		wireFormat,
 		airside,
 	} = match;
+	assertEuResidentCandidate(requestedModel, decisionMapping);
 	const providerId = decisionMapping.providerId;
 	const upstreamModel = decisionMapping.externalId;
+	// A regional deployment: its credential scope and endpoint follow it.
+	const decisionRegion = decisionMapping.region;
 	const responseModel = formatUsedModelForDisplay(
 		providerId,
 		modelDefId,
 		undefined,
-		decisionMapping.region,
+		decisionRegion,
 	);
 
 	validateModelOutput(modelDef, requestedModel, ["decision"]);
@@ -473,6 +558,7 @@ export async function handleDecisionRequest(
 		providerAccessRestriction: organization.providerAccessRestriction,
 		requestedModel: modelDefId,
 		requestedProvider: providerId,
+		requestedModelAlias: getRequestedModelAlias(requestedModel, modelDefId),
 		activeModelInfo: modelDef,
 		clientIp: getClientIpFromRequest(c),
 	});
@@ -480,31 +566,48 @@ export async function handleDecisionRequest(
 		throwIamException(iamValidation.reason ?? "Model access denied");
 	}
 
-	await assertProviderCompliant(organization, providerId, {
-		organizationId: project.organizationId,
-		modelId: modelDefId,
-		apiKeyId: apiKey.id,
-		model: requestedModel,
-	});
+	await assertProviderCompliant(
+		organization,
+		providerId,
+		{
+			organizationId: project.organizationId,
+			modelId: modelDefId,
+			apiKeyId: apiKey.id,
+			model: requestedModel,
+		},
+		apiKey,
+	);
 
-	if (
-		endpoint.hasImageInput &&
-		wireFormat === "openai" &&
-		!decisionMapping.vision
-	) {
+	if (endpoint.hasImageInput && !decisionMapping.vision) {
 		throw new HTTPException(400, {
 			message: `Model ${requestedModel} accepts text input only; remove the input_image parts.`,
 		});
 	}
 
+	if (endpoint.hasBoxQuestion) {
+		if (!decisionMapping.decisionBoxQuestions) {
+			throw new HTTPException(400, {
+				message: `Model ${requestedModel} does not answer box questions.`,
+			});
+		}
+		if (!endpoint.hasImageInput) {
+			throw new HTTPException(400, {
+				message: "A box question needs an image in the request.",
+			});
+		}
+	}
+
 	// Translate only once the caller is allowed to use the model, so a denied
-	// caller sees the access error rather than an input error.
+	// caller sees the access error rather than an input error. Translation runs
+	// before the rate-limit check, so an invalid request uses no slot.
+	const organizationSafetyIdentifier = organization.safetyIdentifier;
 	const upstreamRequest = endpoint.buildUpstreamRequest(
 		providerId,
 		upstreamModel,
-		apiKey.safetyIdentifier,
+		organizationSafetyIdentifier,
 		wireFormat,
 	);
+	let upstreamBody = upstreamRequest.body;
 
 	// Carrier-set and admin caps for the pair apply as they do on chat.
 	const rateLimit = await checkProviderRateLimit(
@@ -541,6 +644,16 @@ export async function handleDecisionRequest(
 	const airsideBaseUrl = airside
 		? await resolveAirsideProviderBaseUrl(providerId)
 		: undefined;
+	const regionBaseUrl = decisionRegion
+		? getProviderDefinition(providerId)?.regionConfig?.endpointMap[
+				decisionRegion
+			]
+		: undefined;
+	if (regionBaseUrl?.includes(REGION_WORKSPACE_ID_PLACEHOLDER)) {
+		throw new HTTPException(400, {
+			message: `Region '${decisionRegion}' of provider ${providerId} is not available for decisions.`,
+		});
+	}
 
 	const failedKeys = createFailedKeyTracker();
 	const routingAttempts: RoutingAttempt[] = [];
@@ -568,6 +681,21 @@ export async function handleDecisionRequest(
 		...(routingAttempts.length > 0 ? { routing: routingAttempts } : {}),
 	});
 
+	// The body carries the organization's safety identifier; a managed
+	// credential with forwarding turned off gets it without one.
+	function bodyForCredential(
+		managedKey: InferSelectModel<typeof tables.providerKey> | undefined,
+	): Record<string, unknown> {
+		if (
+			forwardedSafetyIdentifier(managedKey, organizationSafetyIdentifier) !==
+			undefined
+		) {
+			return upstreamBody;
+		}
+		const { safety_identifier: _safetyIdentifier, ...body } = upstreamBody;
+		return body;
+	}
+
 	interface DecisionAttempt {
 		providerKey: InferSelectModel<typeof tables.providerKey> | undefined;
 		/** Platform-managed credential when one served this attempt. */
@@ -592,11 +720,11 @@ export async function handleDecisionRequest(
 
 		const excludedProviderKeyIds = failedKeys.providerKeyIdsFor(
 			providerId,
-			undefined,
+			decisionRegion,
 		);
 		const excludedEnvKeyIndices = failedKeys.envKeyIndicesFor(
 			providerId,
-			undefined,
+			decisionRegion,
 		);
 
 		const resolveCredits = async () => {
@@ -605,7 +733,8 @@ export async function handleDecisionRequest(
 				{
 					selectionScope: upstreamModel,
 					variant: envVariant,
-					region: undefined,
+					organizationId: project.organizationId,
+					region: decisionRegion,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
 					excludedProviderKeyIds,
@@ -624,6 +753,7 @@ export async function handleDecisionRequest(
 				providerId,
 				upstreamModel,
 				excludedProviderKeyIds,
+				buildByokKeyFilter(modelDefId),
 			);
 			if (!providerKeyInner) {
 				throw new HTTPException(400, {
@@ -646,6 +776,7 @@ export async function handleDecisionRequest(
 				providerId,
 				upstreamModel,
 				excludedProviderKeyIds,
+				buildByokKeyFilter(modelDefId),
 			);
 			if (providerKeyInner) {
 				usedToken = readProviderKey(providerKeyInner);
@@ -675,8 +806,8 @@ export async function handleDecisionRequest(
 			providerKey: providerKeyInner,
 			managedKey: managedKeyInner,
 		};
-		// Azure has no fixed host: a credential names its resource, and the
-		// decision route lives on that resource's Foundry host.
+		// Azure has no fixed host: a credential names its resource, and both
+		// decision routes live on that resource's Foundry host.
 		const azureResource =
 			providerId === "azure"
 				? (providerKeyInner?.options?.azure_resource ??
@@ -685,8 +816,8 @@ export async function handleDecisionRequest(
 						variant: envVariant,
 					}))
 				: undefined;
-		// The decision route only exists on the Foundry host, so a resource wins
-		// over an Azure base URL, which points at the OpenAI-compatible surface.
+		// System One only exists on the Foundry host, so a resource wins over an
+		// Azure base URL, which points at the OpenAI-compatible surface.
 		const resolvedBaseUrl =
 			(azureResource ? toAzureFoundryBaseUrl(azureResource) : undefined) ??
 			providerKeyInner?.baseUrl ??
@@ -695,6 +826,7 @@ export async function handleDecisionRequest(
 				configIndex,
 				variant: envVariant,
 			}) ??
+			regionBaseUrl ??
 			getProviderDefaultBaseUrl(providerId);
 		if (!resolvedBaseUrl) {
 			throw new HTTPException(500, {
@@ -710,14 +842,14 @@ export async function handleDecisionRequest(
 			envVarName,
 			upstreamUrl: `${resolvedBaseUrl.replace(/\/+$/, "")}${upstreamRequest.path}`,
 			tenantBaseUrl: providerKeyInner?.baseUrl ?? airsideBaseUrl ?? null,
-			requestBody: upstreamRequest.body,
+			requestBody: bodyForCredential(managedKeyInner),
 		};
 	}
 
 	async function resolveNextAttempt(
 		failedAttempt: DecisionAttempt,
 	): Promise<DecisionAttempt | null> {
-		failedKeys.remember(providerId, undefined, {
+		failedKeys.remember(providerId, decisionRegion, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
 			providerKeyId:
@@ -742,6 +874,23 @@ export async function handleDecisionRequest(
 
 	let attempt: DecisionAttempt = await resolveAttempt();
 
+	// Remote input (image downloads) loads only after the first attempt passed
+	// the credit and credential gates; retries reuse the loaded body.
+	if (upstreamRequest.loadBody) {
+		const loadSignal = AbortSignal.any([
+			c.req.raw.signal,
+			AbortSignal.timeout(LOAD_BODY_TIMEOUT_MS),
+		]);
+		upstreamBody = {
+			...upstreamBody,
+			...(await upstreamRequest.loadBody(loadSignal)),
+		};
+		attempt = {
+			...attempt,
+			requestBody: bodyForCredential(attempt.managedKey),
+		};
+	}
+
 	const controller = new AbortController();
 	const onAbort = () => {
 		controller.abort();
@@ -750,6 +899,10 @@ export async function handleDecisionRequest(
 
 	try {
 		while (true) {
+			attempt.requestBody = { ...attempt.requestBody };
+			if (attempt.providerKey) {
+				delete attempt.requestBody.safety_identifier;
+			}
 			const attemptLogId = shortid();
 			const usedApiKeyHash = getApiKeyFingerprint(attempt.usedToken);
 			const credentialSource: RoutingCredentialSource = attempt.providerKey
@@ -758,13 +911,14 @@ export async function handleDecisionRequest(
 			const providerKeyId = attempt.providerKey?.id;
 			const keyLabel = providerKeyLabel(attempt.providerKey);
 			const usedProviderKey = { id: providerKeyId, label: keyLabel };
+			const upstreamClientRequestId = createUpstreamClientRequestId(providerId);
 			const baseLogEntry = createLogEntry({
 				requestId,
 				project,
 				apiKey,
 				organizationProviderKeyId: attempt.providerKey?.id,
 				usedProviderKeyId: attempt.providerKey?.id ?? attempt.managedKey?.id,
-				usedModel: `${providerId}/${modelDefId}`,
+				usedModel: responseModel,
 				usedModelMapping: upstreamModel,
 				usedProvider: providerId,
 				requestedModel,
@@ -782,6 +936,7 @@ export async function handleDecisionRequest(
 				userAgent,
 				rawRequest: rawBody,
 				upstreamRequest: attempt.requestBody,
+				upstreamClientRequestId,
 			});
 
 			let upstreamResponse: Response;
@@ -797,8 +952,10 @@ export async function handleDecisionRequest(
 						redirect: "error",
 						headers: {
 							"Content-Type": "application/json",
+							...upstreamRequest.headers,
 							...getProviderHeaders(providerId, attempt.usedToken, {
 								requestId,
+								clientRequestId: upstreamClientRequestId,
 							}),
 						},
 						body: JSON.stringify(attempt.requestBody),
@@ -989,6 +1146,11 @@ export async function handleDecisionRequest(
 				}
 			}
 
+			const upstreamRequestId = getUpstreamRequestId(
+				providerId,
+				upstreamResponse.headers,
+			);
+
 			if (!upstreamResponse.ok) {
 				const status = upstreamResponse.status;
 				if (attempt.envVarName !== undefined) {
@@ -1042,6 +1204,7 @@ export async function handleDecisionRequest(
 					{
 						...baseLogEntry,
 						id: willRetry ? attemptLogId : finalLogId,
+						upstreamRequestId,
 						routingMetadata: buildRoutingMetadata(
 							usedApiKeyHash,
 							credentialSource,
@@ -1171,14 +1334,41 @@ export async function handleDecisionRequest(
 			);
 			const inputPrice = pricingTier?.inputPrice ?? decisionMapping.inputPrice;
 			const priceMultiplier = new Decimal(1).minus(discount);
+			// Cache reads and writes are part of the input count. A mapping without
+			// a cache price bills them at the input rate.
+			const cachedPrice =
+				pricingTier?.cachedInputPrice ?? decisionMapping.cachedInputPrice;
+			const cacheWritePrice =
+				pricingTier?.cacheWriteInputPrice ??
+				decisionMapping.cacheWriteInputPrice;
+			const cachedTokens =
+				cachedPrice !== undefined && !estimatedInput
+					? Math.min(normalized.cachedTokens ?? 0, inputTokens)
+					: 0;
+			const cacheWriteTokens =
+				cacheWritePrice !== undefined && !estimatedInput
+					? Math.min(
+							normalized.cacheWriteTokens ?? 0,
+							inputTokens - cachedTokens,
+						)
+					: 0;
+			const uncachedTokens = inputTokens - cachedTokens - cacheWriteTokens;
+			const cachedInputCost = new Decimal(cachedPrice ?? "0")
+				.times(cachedTokens)
+				.times(priceMultiplier)
+				.toNumber();
 			const inputCost = new Decimal(inputPrice ?? "0")
-				.times(inputTokens)
+				.times(uncachedTokens)
+				.plus(new Decimal(cacheWritePrice ?? "0").times(cacheWriteTokens))
 				.times(priceMultiplier)
 				.toNumber();
 			const requestCostNum = new Decimal(decisionMapping.requestPrice ?? "0")
 				.times(priceMultiplier)
 				.toNumber();
-			const cost = new Decimal(inputCost).plus(requestCostNum).toNumber();
+			const cost = new Decimal(inputCost)
+				.plus(cachedInputCost)
+				.plus(requestCostNum)
+				.toNumber();
 
 			routingAttempts.push(
 				buildRoutingAttempt(
@@ -1201,6 +1391,7 @@ export async function handleDecisionRequest(
 				{
 					...baseLogEntry,
 					id: finalLogId,
+					upstreamRequestId,
 					routingMetadata: buildRoutingMetadata(
 						usedApiKeyHash,
 						credentialSource,
@@ -1218,14 +1409,14 @@ export async function handleDecisionRequest(
 						outputTokens !== null ? outputTokens.toString() : null,
 					totalTokens: (inputTokens + (outputTokens ?? 0)).toString(),
 					reasoningTokens: null,
-					cachedTokens: null,
+					cachedTokens: cachedTokens > 0 ? cachedTokens.toString() : null,
 					hasError: false,
 					streamed: false,
 					canceled: false,
 					errorDetails: null,
 					inputCost,
 					outputCost: 0,
-					cachedInputCost: 0,
+					cachedInputCost,
 					requestCost: requestCostNum,
 					webSearchCost: 0,
 					imageInputTokens: null,
@@ -1249,7 +1440,13 @@ export async function handleDecisionRequest(
 				{ retentionLevel },
 			);
 
-			return c.json(normalized.body);
+			return c.json(
+				withUsageCost(normalized.body, cost, {
+					input_cost: inputCost,
+					cached_input_cost: cachedInputCost,
+					request_cost: requestCostNum,
+				}),
+			);
 		}
 	} finally {
 		c.req.raw.signal.removeEventListener("abort", onAbort);

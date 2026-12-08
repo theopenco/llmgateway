@@ -11,6 +11,10 @@ const MODEL_DOES_NOT_EXIST_PATTERNS = [
 	/(?:^|")\s*(?:the\s+)?(?:requested\s+)?model(?:\s+[`'"\\]*[\w.:@/-]+[`'"\\]*)?\s+(?:does not exist|doesn't exist|(?:is |was )?not found)\b/i,
 	/(?:^|")\s*no such model\b/i,
 	/"model_not_found"/,
+	// Runware's 400 for a model id it does not serve on the requested task.
+	/Invalid value for 'model'\. Please select a valid text model\b/i,
+	// Together AI's 400 once a model is only offered on dedicated endpoints.
+	/Unable to access non-serverless model\b/i,
 ];
 
 /**

@@ -37,7 +37,7 @@ export const nvidiaModels = [
 		id: "nemotron-3-ultra-550b",
 		name: "Nemotron 3 Ultra 550B",
 		description:
-			"NVIDIA's most capable model with 550B parameters for complex reasoning, coding, and multimodal tasks.",
+			"NVIDIA's most capable model with 550B parameters for complex reasoning and coding.",
 		family: "nvidia",
 		releasedAt: new Date("2026-06-01"),
 		providers: [
@@ -52,7 +52,7 @@ export const nvidiaModels = [
 				maxOutput: undefined,
 				quantization: "fp4",
 				streaming: true,
-				vision: true,
+				vision: false,
 				tools: true,
 				jsonOutput: true,
 				healStreamingJsonOutput: true,

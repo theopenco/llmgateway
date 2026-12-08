@@ -1,36 +1,33 @@
 import {
 	ArrowRight,
 	ArrowUpRight,
-	BarChart3,
-	Globe2,
 	Handshake,
 	Leaf,
 	MapPin,
-	Plug,
-	ShieldCheck,
 	Zap,
 } from "lucide-react";
 import Link from "next/link";
 
 import Footer from "@/components/landing/footer";
 import { Navbar } from "@/components/landing/navbar";
+import { BecomePartner } from "@/components/partners/become-partner";
 import { JsonLd } from "@/components/seo/json-ld";
 import { Badge } from "@/lib/components/badge";
-import { Button } from "@/lib/components/button";
-import { fetchModels } from "@/lib/fetch-models";
+import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import {
+	getPartnerModels,
+	getPolicyChips,
+	rankPartnerModels,
+} from "@/lib/partners";
 import { fetchServerData } from "@/lib/server-api";
 
-import { providers as providerDefinitions } from "@llmgateway/models";
 import { MARKETING_STATS } from "@llmgateway/shared";
-import {
-	getModelFamilyIcon,
-	isMappingDeactivated,
-	ScxIcon,
-} from "@llmgateway/shared/components";
+import { CarrierMark } from "@llmgateway/shared/carrier-mark";
+import { getModelFamilyIcon } from "@llmgateway/shared/components";
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
 
 import type { paths } from "@/lib/api/v1";
-import type { ApiModel } from "@/lib/fetch-models";
+import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Metadata } from "next";
 
 export const revalidate = 300;
@@ -39,7 +36,7 @@ const BASE_URL = "https://llmgateway.io";
 
 const title = "Partners — Infrastructure Behind LLM Gateway";
 const description =
-	"Meet the inference partners powering LLM Gateway, starting with launch partner SCX.ai — Australian sovereign AI serving open models from Sydney.";
+	"Meet the inference partners powering LLM Gateway: launch partner SCX.ai, serving open models from Sydney, and Morph, inference built for coding agents.";
 
 export const metadata: Metadata = {
 	title,
@@ -62,58 +59,13 @@ const SCX_TURBO_ID = "scx-ai";
 const SCX_GP_ID = "scx-ai-gp";
 const SCX_PROVIDER_IDS: readonly string[] = [SCX_GP_ID, SCX_TURBO_ID];
 
-const scxTurbo = providerDefinitions.find((p) => p.id === SCX_TURBO_ID);
-const scxGp = providerDefinitions.find((p) => p.id === SCX_GP_ID);
-
-interface ScxModelEntry {
-	id: string;
-	name: string;
-	family: string;
-	turbo: boolean;
-	contextSize: number | null;
-	inputPerM: string | null;
-	outputPerM: string | null;
-	releasedAt: number;
-}
-
-function formatPerMillion(perTokenPrice: string | null): string | null {
-	if (!perTokenPrice) {
-		return null;
-	}
-	const perMillion = Number.parseFloat(perTokenPrice) * 1_000_000;
-	if (!Number.isFinite(perMillion)) {
-		return null;
-	}
-	return `$${perMillion % 1 === 0 ? perMillion.toFixed(0) : perMillion.toFixed(2)}`;
-}
-
-// SCX serves its models as Airside listings, which only the API catalogue
-// carries. isMappingDeactivated() is time-based, so derive per render.
-function getScxCatalog(apiModels: ApiModel[]) {
-	const scxModels: ScxModelEntry[] = apiModels.flatMap((model) => {
-		const mapping = model.mappings.find(
-			(p) =>
-				SCX_PROVIDER_IDS.includes(p.providerId) &&
-				!p.region &&
-				p.status === "active" &&
-				!isMappingDeactivated(p),
-		);
-		if (!mapping) {
-			return [];
-		}
-		return [
-			{
-				id: model.id,
-				name: model.name ?? model.id,
-				family: model.family,
-				turbo: mapping.providerId === SCX_TURBO_ID,
-				contextSize: mapping.contextSize,
-				inputPerM: formatPerMillion(mapping.inputPrice),
-				outputPerM: formatPerMillion(mapping.outputPrice),
-				releasedAt: model.releasedAt ? Date.parse(model.releasedAt) : 0,
-			},
-		];
-	});
+function getScxCatalog(apiModels: ApiModel[], apiProviders: ApiProvider[]) {
+	const scxTurbo = apiProviders.find((p) => p.id === SCX_TURBO_ID);
+	const scxGp = apiProviders.find((p) => p.id === SCX_GP_ID);
+	const scxModels = getPartnerModels(apiModels, SCX_PROVIDER_IDS);
+	const turboCount = scxModels.filter(
+		(m) => m.providerId === SCX_TURBO_ID,
+	).length;
 
 	const scxEndpoints = [
 		{
@@ -121,58 +73,26 @@ function getScxCatalog(apiModels: ApiModel[]) {
 			title: "General purpose",
 			blurb:
 				"Standard OpenAI-compatible inference for open models — the default SCX deployment.",
-			modelCount: scxModels.filter((m) => !m.turbo).length,
+			modelCount: scxModels.length - turboCount,
 		},
 		{
 			provider: scxTurbo,
 			title: "Turbo",
 			blurb:
 				"SCX's accelerated deployment tier for latency-sensitive workloads, served from the same Sydney infrastructure.",
-			modelCount: scxModels.filter((m) => m.turbo).length,
+			modelCount: turboCount,
 		},
 	];
 
-	return { scxModels, scxEndpoints };
+	return { scxModels, scxEndpoints, scxTurbo, scxGp };
 }
 
-const scxPolicy = scxTurbo?.dataPolicy;
-const trustChips = [
-	{ icon: Leaf, label: "Renewable-powered infrastructure" },
-	scxPolicy?.apiTraining === false
-		? { icon: ShieldCheck, label: "No training on API data" }
-		: null,
-	scxPolicy?.retentionPeriod === "0 days"
-		? { icon: ShieldCheck, label: "Zero data retention" }
-		: null,
-	scxPolicy?.soc2
-		? {
-				icon: ShieldCheck,
-				label: `SOC 2 Type ${scxPolicy.soc2 === 2 ? "II" : "I"}`,
-			}
-		: null,
-	scxPolicy?.iso27001 ? { icon: ShieldCheck, label: "ISO 27001" } : null,
-].filter((chip): chip is { icon: typeof Leaf; label: string } => chip !== null);
-
-const partnerBenefits = [
-	{
-		icon: Globe2,
-		title: "Distribution",
-		blurb:
-			"Your deployment is listed across the models directory, provider pages, and rankings — in front of every developer already routing through the gateway.",
-	},
-	{
-		icon: Plug,
-		title: "One integration",
-		blurb:
-			"An OpenAI-compatible endpoint is all it takes. Routing, failover, caching, and billing are handled by the gateway.",
-	},
-	{
-		icon: BarChart3,
-		title: "Transparent performance",
-		blurb:
-			"Uptime, time-to-first-token, and throughput are measured on real traffic and published live on your provider page.",
-	},
-];
+function getTrustChips(provider: ApiProvider | undefined) {
+	return [
+		{ icon: Leaf, label: "Renewable-powered infrastructure" },
+		...getPolicyChips(provider),
+	];
+}
 
 // Positions echo the Crux constellation on the Australian flag.
 const crossStars = [
@@ -205,22 +125,33 @@ export default async function PartnersPage() {
 	// Server-side stats snapshot used to order the partner's models by real
 	// traffic; the page degrades to release order when stats are unavailable.
 	// Independent of the model catalogue, so both are fetched in parallel.
-	const [apiModels, stats] = await Promise.all([
+	const [apiModels, apiProviders, stats] = await Promise.all([
 		fetchModels(),
+		fetchProviders(),
 		fetchServerData<PublicModelStats>("GET", "/public/models/stats", {
 			params: { query: { window: "30d" } },
 		}),
 	]);
-	const { scxModels, scxEndpoints } = getScxCatalog(apiModels);
+	const { scxModels, scxEndpoints, scxTurbo, scxGp } = getScxCatalog(
+		apiModels,
+		apiProviders,
+	);
+	// The card speaks for both deployments, whose claims hold separate
+	// profiles: only show what both declare.
+	const turboChipLabels = new Set(
+		getTrustChips(scxTurbo).map((chip) => chip.label),
+	);
+	const trustChips = getTrustChips(scxGp).filter((chip) =>
+		turboChipLabels.has(chip.label),
+	);
+	const morph = apiProviders.find((p) => p.id === "morph");
+	const scxWebsite = scxGp?.airsideProfile?.website ?? scxGp?.website ?? null;
+	const scxLogo = scxGp?.airsideLogoUrl ?? scxTurbo?.airsideLogoUrl ?? null;
 	const tokensByModelId = new Map<string, number>(
 		(stats?.models ?? []).map((m) => [m.modelId, m.totalTokens]),
 	);
 	const hasUsage = scxModels.some((m) => (tokensByModelId.get(m.id) ?? 0) > 0);
-	const rankedModels = [...scxModels].sort((a, b) => {
-		const usage =
-			(tokensByModelId.get(b.id) ?? 0) - (tokensByModelId.get(a.id) ?? 0);
-		return usage !== 0 ? usage : b.releasedAt - a.releasedAt;
-	});
+	const rankedModels = rankPartnerModels(scxModels, tokensByModelId);
 	const topModels = rankedModels.slice(0, 6);
 
 	const collectionSchema = {
@@ -231,13 +162,19 @@ export default async function PartnersPage() {
 		url: `${BASE_URL}/partners`,
 		mainEntity: {
 			"@type": "ItemList",
-			numberOfItems: 1,
+			numberOfItems: 2,
 			itemListElement: [
 				{
 					"@type": "ListItem",
 					position: 1,
 					name: "SCX.ai",
 					url: `${BASE_URL}/providers/${SCX_GP_ID}`,
+				},
+				{
+					"@type": "ListItem",
+					position: 2,
+					name: "Morph",
+					url: `${BASE_URL}/partners/morph`,
 				},
 			],
 		},
@@ -247,7 +184,7 @@ export default async function PartnersPage() {
 		"@context": "https://schema.org",
 		"@type": "Organization",
 		name: "SCX.ai",
-		url: scxTurbo?.website ?? `${BASE_URL}/providers/${SCX_GP_ID}`,
+		url: scxWebsite ?? `${BASE_URL}/providers/${SCX_GP_ID}`,
 		description: scxGp?.description,
 		location: {
 			"@type": "Place",
@@ -377,7 +314,18 @@ export default async function PartnersPage() {
 										Sydney, Australia
 									</div>
 
-									<ScxIcon className="h-10 w-auto text-white md:h-12" />
+									{/* The card is dark, so the uploaded mark is painted white. */}
+									{scxLogo ? (
+										<CarrierMark
+											src={scxLogo}
+											alt="SCX.ai"
+											className="h-10 w-28 object-contain object-left text-white brightness-0 invert md:h-12 md:w-36"
+										/>
+									) : (
+										<span className="font-display text-3xl font-bold">
+											SCX.ai
+										</span>
+									)}
 
 									<p className="max-w-xl text-sm leading-relaxed text-white/70 md:text-base">
 										SCX.ai is an Australian sovereign AI platform serving open
@@ -403,9 +351,9 @@ export default async function PartnersPage() {
 										))}
 									</ul>
 
-									{scxTurbo?.website ? (
+									{scxWebsite ? (
 										<a
-											href={scxTurbo.website}
+											href={scxWebsite}
 											target="_blank"
 											rel="noopener noreferrer"
 											className="inline-flex items-center gap-1.5 text-sm font-medium text-teal-300 transition-colors hover:text-teal-200"
@@ -495,7 +443,7 @@ export default async function PartnersPage() {
 										</div>
 
 										<div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-											{model.turbo ? (
+											{model.providerId === SCX_TURBO_ID ? (
 												<span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
 													<Zap className="h-3 w-3" />
 													Turbo
@@ -539,49 +487,54 @@ export default async function PartnersPage() {
 					</div>
 				</section>
 
-				{/* Become a partner */}
-				<section>
+				{/* More partners */}
+				<section className="border-b border-border/60">
 					<div className="container mx-auto px-4 py-14 md:py-20">
-						<div className="mx-auto mb-10 max-w-3xl space-y-3 text-center">
+						<div className="mx-auto mb-8 max-w-3xl space-y-3 text-center">
 							<h2 className="font-display text-2xl font-bold tracking-tight md:text-3xl">
-								Run your models on LLM Gateway
+								Also in the program
 							</h2>
 							<p className="text-sm text-muted-foreground md:text-base">
-								Inference providers join the catalogue with one integration and
-								get measured the same way as everyone else.
+								Partners that joined through Airside, the self-serve provider
+								console.
 							</p>
 						</div>
 
-						<div className="mx-auto grid max-w-4xl gap-4 md:grid-cols-3">
-							{partnerBenefits.map((benefit) => (
-								<div
-									key={benefit.title}
-									className="rounded-2xl border border-border/60 bg-muted/30 p-5"
-								>
-									<benefit.icon className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-									<h3 className="mt-3 font-display text-sm font-semibold">
-										{benefit.title}
-									</h3>
-									<p className="mt-1.5 text-sm text-muted-foreground">
-										{benefit.blurb}
-									</p>
+						<Link
+							href="/partners/morph"
+							className="group relative mx-auto flex max-w-5xl flex-col gap-6 overflow-hidden rounded-3xl border border-white/10 bg-[#070a08] p-8 text-white transition-colors hover:border-[#00eb81]/40 md:flex-row md:items-center md:justify-between md:p-10"
+						>
+							<div
+								aria-hidden
+								className="pointer-events-none absolute inset-0 bg-[radial-gradient(50%_90%_at_100%_50%,rgba(0,235,129,0.16)_0%,transparent_70%)]"
+							/>
+							<div className="relative space-y-3">
+								<div className="flex items-center gap-3">
+									{morph?.airsideIconUrl ? (
+										<CarrierMark
+											src={morph.airsideIconUrl}
+											className="size-9 object-contain"
+										/>
+									) : null}
+									<span className="font-display text-2xl font-bold tracking-tight">
+										Morph
+									</span>
 								</div>
-							))}
-						</div>
-
-						<div className="mt-10 flex flex-col items-center justify-center gap-3 sm:flex-row">
-							<Button asChild size="lg" className="rounded-xl">
-								<Link href="https://airside.llmgateway.io">
-									List your provider
-									<ArrowRight className="ml-1.5 h-4 w-4" />
-								</Link>
-							</Button>
-							<Button asChild size="lg" variant="ghost" className="rounded-xl">
-								<Link href="/providers">Browse all providers</Link>
-							</Button>
-						</div>
+								<p className="max-w-xl text-sm leading-relaxed text-white/70 md:text-base">
+									Inference built for coding agents: frontier open-weight models
+									on a stack tuned for long agent runs, routed through the
+									gateway as one OpenAI-compatible provider.
+								</p>
+							</div>
+							<span className="relative inline-flex shrink-0 items-center gap-1.5 text-sm font-medium text-[#00eb81] transition-transform group-hover:translate-x-0.5">
+								Meet Morph
+								<ArrowRight className="h-3.5 w-3.5" />
+							</span>
+						</Link>
 					</div>
 				</section>
+
+				<BecomePartner />
 			</main>
 
 			<Footer />

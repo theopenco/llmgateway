@@ -258,15 +258,16 @@ export function ModelSearch({ hotkey = true }: { hotkey?: boolean }) {
 					<span className="truncate">
 						Search models by provider, name, ID, or alias…
 					</span>
-					<span className="ml-auto hidden rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground sm:inline-flex">
+					<span className="ml-auto hidden rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground/70 sm:inline-flex">
 						⌘K
 					</span>
 				</button>
 			</PopoverTrigger>
 			<PopoverContent
-				className="w-[min(480px,90vw)] p-0"
+				className="w-[min(480px,calc(100vw-1rem))] p-0"
 				side="bottom"
 				align="center"
+				collisionPadding={8}
 			>
 				<Command shouldFilter={false}>
 					<CommandInput

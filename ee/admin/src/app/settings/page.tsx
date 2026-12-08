@@ -1,13 +1,13 @@
 import { ShieldAlert } from "lucide-react";
-import Link from "next/link";
 
 import { BlockedSignupCountriesForm } from "@/components/blocked-signup-countries-form";
 import { BlockedSignupEmailDomainsForm } from "@/components/blocked-signup-email-domains-form";
 import { CreditPurchaseBlockToggle } from "@/components/credit-purchase-block-toggle";
+import { DailyVerificationScopeToggle } from "@/components/daily-verification-scope-toggle";
 import { ForceThreeDSecureForm } from "@/components/force-three-d-secure-form";
 import { ModelErrorRateAlertsForm } from "@/components/model-error-rate-alerts-form";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { SystemBannerForm } from "@/components/system-banner-form";
-import { Button } from "@/components/ui/button";
 import {
 	Card,
 	CardContent,
@@ -19,30 +19,11 @@ import {
 	getBlockedSignupCountries,
 	getBlockedSignupEmailDomains,
 	getCreditPurchaseBlock,
+	getDailyVerificationScope,
 	getForceThreeDSecure,
 	getModelErrorRateAlerts,
 	getSystemBanner,
 } from "@/lib/admin-settings";
-
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<div className="mb-8">
-					<h1 className="text-3xl font-semibold tracking-tight">
-						Admin Dashboard
-					</h1>
-					<p className="mt-2 text-sm text-muted-foreground">
-						Sign in to access the admin dashboard
-					</p>
-				</div>
-				<Button asChild size="lg" className="w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
-}
 
 export default async function SettingsPage() {
 	const [
@@ -52,6 +33,7 @@ export default async function SettingsPage() {
 		forceThreeDSecure,
 		systemBanner,
 		modelErrorRateAlerts,
+		dailyVerificationScope,
 	] = await Promise.all([
 		getCreditPurchaseBlock(),
 		getBlockedSignupCountries(),
@@ -59,6 +41,7 @@ export default async function SettingsPage() {
 		getForceThreeDSecure(),
 		getSystemBanner(),
 		getModelErrorRateAlerts(),
+		getDailyVerificationScope(),
 	]);
 
 	if (
@@ -67,7 +50,8 @@ export default async function SettingsPage() {
 		blockedSignupEmailDomains === null ||
 		forceThreeDSecure === null ||
 		systemBanner === null ||
-		modelErrorRateAlerts === null
+		modelErrorRateAlerts === null ||
+		dailyVerificationScope === null
 	) {
 		return <SignInPrompt />;
 	}
@@ -112,6 +96,23 @@ export default async function SettingsPage() {
 				</CardHeader>
 				<CardContent>
 					<ModelErrorRateAlertsForm settings={modelErrorRateAlerts} />
+				</CardContent>
+			</Card>
+
+			<Card>
+				<CardHeader>
+					<CardTitle>Daily model verification</CardTitle>
+					<CardDescription>
+						With AIRSIDE_DAILY_VERIFICATION_ENABLED=true on the worker, active
+						Airside listings are re-verified once per UTC day through the
+						gateway, billed to the operator project. Turn this on to also verify
+						catalogue models, which adds their inference cost every day.
+					</CardDescription>
+				</CardHeader>
+				<CardContent>
+					<DailyVerificationScopeToggle
+						includeCatalogue={dailyVerificationScope.includeCatalogue}
+					/>
 				</CardContent>
 			</Card>
 

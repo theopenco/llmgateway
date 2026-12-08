@@ -2,8 +2,13 @@ import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import {
+	getGatewayErrorMessage,
+	readGatewayResponseBody,
+} from "@/app/api/video/utils";
 import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
+import { readJsonBody } from "@/lib/read-json-body";
 
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 import {
@@ -92,27 +97,6 @@ const requestSchema = z.object({
 	questions: z.array(questionSchema).min(1).max(MAX_DECISION_QUESTIONS),
 });
 
-function getDecisionErrorMessage(body: unknown, fallback: string): string {
-	if (typeof body === "string" && body.length > 0) {
-		return body;
-	}
-	if (body && typeof body === "object" && "error" in body) {
-		const error = (body as { error: unknown }).error;
-		if (typeof error === "string" && error.length > 0) {
-			return error;
-		}
-		if (
-			error &&
-			typeof error === "object" &&
-			"message" in error &&
-			typeof (error as { message: unknown }).message === "string"
-		) {
-			return (error as { message: string }).message;
-		}
-	}
-	return fallback;
-}
-
 type DecisionInput = z.infer<typeof requestSchema>["input"];
 
 function inputIsEmpty(input: DecisionInput): boolean {
@@ -139,6 +123,7 @@ function imageCount(input: DecisionInput): number {
 }
 
 export async function POST(req: Request) {
+	const bodyPromise = readJsonBody(req);
 	const user = await getUser();
 	if (!user) {
 		return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -151,15 +136,14 @@ export async function POST(req: Request) {
 		return NextResponse.json({ error: "Missing API key" }, { status: 400 });
 	}
 
-	let raw: unknown;
-	try {
-		raw = await req.json();
-	} catch {
+	const bodyResult = await bodyPromise;
+	if (!bodyResult.ok) {
 		return NextResponse.json(
 			{ error: "Invalid JSON payload" },
 			{ status: 400 },
 		);
 	}
+	const raw: unknown = bodyResult.body;
 
 	const parsedRequest = requestSchema.safeParse(raw);
 	if (!parsedRequest.success) {
@@ -230,19 +214,11 @@ export async function POST(req: Request) {
 		clearTimeout(timeout);
 	}
 
-	const text = await response.text();
-	let parsed: unknown = null;
-	if (text) {
-		try {
-			parsed = JSON.parse(text);
-		} catch {
-			parsed = text;
-		}
-	}
+	const parsed = await readGatewayResponseBody(response);
 
 	if (!response.ok) {
 		return NextResponse.json(
-			{ error: getDecisionErrorMessage(parsed, "The decision request failed") },
+			{ error: getGatewayErrorMessage(parsed, "The decision request failed") },
 			{ status: response.status },
 		);
 	}
