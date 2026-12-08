@@ -6525,6 +6525,8 @@ export interface ProviderModelVerificationProbe {
 	label: string;
 	status: "passed" | "failed";
 	feedback?: string;
+	/** A failure that proves nothing (timeout, 5xx), so it narrows nothing. */
+	inconclusive?: boolean;
 }
 
 export interface ProviderModelVerificationCheck {

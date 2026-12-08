@@ -1024,6 +1024,32 @@ describe("model verification", () => {
 			expect(imageUrlOf(fetchImplementation.mock.calls[2])).toBe(RED_IMAGE_URL);
 		});
 
+		it("does not mark a listing on an inconclusive image URL probe", async () => {
+			const fetchImplementation = vi
+				.fn<typeof fetch>()
+				.mockResolvedValueOnce(Response.json(chatBody({ content: "OK" })))
+				.mockResolvedValueOnce(red())
+				.mockResolvedValueOnce(
+					Response.json({ error: { message: "upstream" } }, { status: 502 }),
+				);
+			const result = await runProviderModelVerification({
+				target: visionOnly,
+				token: "provider-key",
+				baseUrl: "https://carrier.example",
+				fetchImplementation,
+			});
+
+			expect(result.passed).toBe(true);
+			expect(
+				result.checks.find((check) => check.id === "vision")?.probes?.[1],
+			).toMatchObject({
+				label: IMAGE_URL_PROBE,
+				status: "failed",
+				inconclusive: true,
+			});
+			expect(requiresInlineImages(result.checks)).toBe(false);
+		});
+
 		it("needs nothing when the endpoint fetches the image URL", async () => {
 			const fetchImplementation = vi
 				.fn<typeof fetch>()

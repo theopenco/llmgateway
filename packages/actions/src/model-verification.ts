@@ -1536,16 +1536,24 @@ async function runVisionCheck(
 		context,
 		onTimeout,
 	);
-	probes.push(probeResult(IMAGE_URL_PROBE, remote));
+	// A timeout or 5xx says nothing about URL support, so it never marks the
+	// listing; only a refusal or a wrong answer does.
+	const inconclusive = Boolean(remote?.transient || remote?.configuration);
+	probes.push({
+		...probeResult(IMAGE_URL_PROBE, remote),
+		...(inconclusive ? { inconclusive: true } : {}),
+	});
 	await reportProbes(probes);
-	return remote
-		? {
-				failure: null,
-				probes,
-				feedback:
-					"Passed with inline images only: the endpoint refused an https image URL, so the gateway sends images as data URLs.",
-			}
-		: { failure: null, probes };
+	if (!remote) {
+		return { failure: null, probes };
+	}
+	return {
+		failure: null,
+		probes,
+		feedback: inconclusive
+			? "Passed with an inline image; the image URL probe was inconclusive."
+			: "Passed with inline images only: the endpoint refused an https image URL, so the gateway sends images as data URLs.",
+	};
 }
 
 /** A vision check that passed inline but refused an image URL. */
@@ -1556,7 +1564,10 @@ export function requiresInlineImages(
 	return (
 		vision?.status === "passed" &&
 		(vision.probes ?? []).some(
-			(probe) => probe.label === IMAGE_URL_PROBE && probe.status === "failed",
+			(probe) =>
+				probe.label === IMAGE_URL_PROBE &&
+				probe.status === "failed" &&
+				!probe.inconclusive,
 		)
 	);
 }
