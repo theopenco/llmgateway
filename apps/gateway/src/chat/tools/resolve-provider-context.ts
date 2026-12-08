@@ -221,6 +221,7 @@ export interface ProviderContextOptions {
 	clientRequestedServiceTier?: "flex" | "priority" | null;
 	verbosity?: "low" | "medium" | "high";
 	parallel_tool_calls?: boolean;
+	keepUnsetToolStrict?: boolean;
 }
 
 interface ProjectInfo {
@@ -1155,6 +1156,7 @@ export async function resolveProviderContext(
 		options.parallel_tool_calls,
 		providerMappingForSelected?.webSearchFormat,
 		providerKey?.forwardCacheControl,
+		options.keepUnsetToolStrict,
 	);
 
 	// Post-validation of max_tokens in request body

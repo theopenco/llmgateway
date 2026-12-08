@@ -1967,6 +1967,11 @@ export async function prepareRequestBody(
 	 * markers. Only read when `usedProvider` is `custom`.
 	 */
 	forwardCacheControl = false,
+	/**
+	 * The caller used `/v1/responses`, where an unset tool `strict` means true,
+	 * so it stays unset upstream.
+	 */
+	keepUnsetToolStrict = false,
 ): Promise<ProviderRequestBody | FormData> {
 	// Check before provider transforms can strip a caller's markers.
 	const hasCacheMarker = (part: object) =>
@@ -3359,15 +3364,23 @@ export async function prepareRequestBody(
 					const functionTools = tools.filter(isFunctionTool);
 					if (functionTools.length > 0) {
 						// Transform tools from chat completions format to responses API format
-						responsesBody.tools = functionTools.map((tool) => ({
-							type: "function" as const,
-							name: tool.function.name,
-							description: tool.function.description,
-							parameters: tool.function.parameters as FunctionParameter,
-							...(typeof tool.function.strict === "boolean" && {
-								strict: tool.function.strict,
-							}),
-						}));
+						// Chat Completions treats an unset `strict` as false, the
+						// Responses API as true.
+						const defaultStrict =
+							!keepUnsetToolStrict &&
+							(usedProvider === "openai" || usedProvider === "azure")
+								? false
+								: undefined;
+						responsesBody.tools = functionTools.map((tool) => {
+							const strict = tool.function.strict ?? defaultStrict;
+							return {
+								type: "function" as const,
+								name: tool.function.name,
+								description: tool.function.description,
+								parameters: tool.function.parameters as FunctionParameter,
+								...(typeof strict === "boolean" && { strict }),
+							};
+						});
 					}
 				}
 
