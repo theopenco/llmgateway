@@ -1,6 +1,7 @@
 import {
 	DAILY_KEY_CHECK_PREFIX,
 	createQueuedModelVerificationChecks,
+	IMAGE_URL_PROBE,
 	isDailyModelVerification,
 	providerVerificationCredentialFingerprint,
 } from "@llmgateway/actions";
@@ -55,6 +56,16 @@ const CHECK_FIELDS: Record<string, (keyof ProviderModelVerificationTarget)[]> =
 		web_search: ["webSearchFormat"],
 	};
 
+// Targets stored before requiresBase64Images existed read as false.
+function targetField(
+	target: ProviderModelVerificationTarget,
+	key: keyof ProviderModelVerificationTarget,
+): unknown {
+	return key === "requiresBase64Images"
+		? Boolean(target[key])
+		: (target[key] ?? null);
+}
+
 function failingDeclaredChecks(
 	current: Verification,
 ): { id: string; labels: string[] }[] {
@@ -72,7 +83,13 @@ function failingDeclaredChecks(
 			labels: [
 				...(check.status === "failed" ? [""] : []),
 				...(check.probes ?? [])
-					.filter((probe) => probe.status === "failed")
+					// A refused image URL leaves vision passing and is repaired by
+					// switching the listing to inline images, so it is no regression.
+					.filter(
+						(probe) =>
+							probe.status === "failed" &&
+							!(check.status === "passed" && probe.label === IMAGE_URL_PROBE),
+					)
 					.map((probe) => probe.label),
 			],
 		}));
@@ -91,8 +108,8 @@ function lastObservedStatus(
 		if (
 			(CHECK_FIELDS[checkId] ?? []).some(
 				(key) =>
-					JSON.stringify(current.target[key] ?? null) !==
-					JSON.stringify(previous.target[key] ?? null),
+					JSON.stringify(targetField(current.target, key)) !==
+					JSON.stringify(targetField(previous.target, key)),
 			)
 		) {
 			continue;

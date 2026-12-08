@@ -1708,7 +1708,7 @@ describe("airside provider portal", () => {
 			const { model } = await created.json();
 			expect(model.requiresBase64Images).toBe(inlines);
 
-			// Turning it off needs no preflight: it is not a capability claim.
+			// The carrier can turn it off after a run that proved image URLs.
 			const patched = await app.request(
 				`/airside/models/${model.id}`,
 				json(cookie, { requiresBase64Images: false }, "PATCH"),

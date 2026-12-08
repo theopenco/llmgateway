@@ -3274,10 +3274,12 @@ airside.openapi(createModel, async (c) => {
 					audio: body.audio ?? false,
 					tools: body.tools ?? false,
 					supportedToolChoices: body.supportedToolChoices ?? null,
-					// Also set when the preflight's vision check refused an image URL.
+					// Also set when the preflight ran inline-only or its vision
+					// check saw an image URL refused: neither proved URLs work.
 					requiresBase64Images:
 						!body.decisions &&
 						(body.requiresBase64Images === true ||
+							verification.target.requiresBase64Images === true ||
 							requiresInlineImages(verification.checks)),
 					jsonOutput: body.jsonOutput ?? false,
 					jsonOutputSchema: body.jsonOutputSchema ?? false,
