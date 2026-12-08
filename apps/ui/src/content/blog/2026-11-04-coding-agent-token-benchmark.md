@@ -13,7 +13,7 @@ faqs:
   - question: "How were tokens counted?"
     answer: "All three agents sent their traffic to https://api.llmgateway.io through a local proxy that forwards each request unchanged and records the usage block the gateway returned. The same code counted every agent. The computed cost of the 594 runs was $104.70; the API key was billed $104.81 while the suite ran."
   - question: "Can I reproduce this coding agent benchmark?"
-    answer: "Yes. The harness, task definitions, prices, raw per-request logs, patches and grading logs are in scripts/agent-benchmark in the LLM Gateway repository. You need Node 24, Bun, the three CLIs and an LLM Gateway API key."
+    answer: "Yes. The harness, task definitions, prices and the per-run results summary are in scripts/agent-benchmark in the LLM Gateway repository. You need Node 24, Bun, the three CLIs and an LLM Gateway API key."
 image:
   src: "/blog/coding-agent-token-benchmark.png"
   alt: "Three glowing agent pods racing on a light track on the central chip of a dark circuit board, each trailing a different length of token cubes, surrounded by terminal, stopwatch, coin, chart and bug icons, representing a coding agent token benchmark"
@@ -109,7 +109,7 @@ On a cheap model a long run costs cents, so these differences barely move the bi
 
 ## Reproduce it
 
-The harness, task definitions, prices, per-request logs, patches and grading logs are in [`scripts/agent-benchmark`](https://github.com/theopenco/llmgateway/tree/main/scripts/agent-benchmark):
+The harness, task definitions, prices and a per-run results summary are in [`scripts/agent-benchmark`](https://github.com/theopenco/llmgateway/tree/main/scripts/agent-benchmark):
 
 ```bash
 export LLM_GATEWAY_API_KEY=your_key

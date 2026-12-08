@@ -85,3 +85,6 @@ Each run directory keeps `result.json`, `requests.jsonl` (one line per model cal
 prompt bodies), the agent's `patch.diff`, the grading log and the tail of the agent's output.
 Local paths in those files are written as `$BENCH_HOME` and `~`; `node scripts/agent-benchmark/redact.mjs <suite>`
 applies the same redaction to an existing suite.
+
+Only each suite's `summary.json` (every run's tokens, cost, result and version) and
+`summary.md` are committed; run directories and `key-usage.jsonl` stay local (`.gitignore`).
