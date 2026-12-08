@@ -7,13 +7,17 @@ import {
 	INFERENCE_LOCATIONS,
 	isEuEligibleMapping,
 	isEuInferenceLocation,
+	PROVIDER_INFERENCE_LOCATIONS,
 	REGION_INFERENCE_LOCATIONS,
 } from "./inference-location.js";
 import { models } from "./models.js";
 import { getProviderDefinition, providers } from "./providers.js";
 import { expandAllProviderRegions } from "./region-helpers.js";
 
-import type { InferenceLocationTable } from "./inference-location.js";
+import type {
+	InferenceLocationTable,
+	ProviderInferenceLocationTable,
+} from "./inference-location.js";
 import type { ProviderModelMapping } from "./models.js";
 
 describe("REGION_INFERENCE_LOCATIONS", () => {
@@ -111,6 +115,36 @@ describe("REGION_INFERENCE_LOCATIONS", () => {
 	});
 });
 
+describe("PROVIDER_INFERENCE_LOCATIONS", () => {
+	it("lists only known providers without a regionConfig", () => {
+		for (const providerId of Object.keys(PROVIDER_INFERENCE_LOCATIONS)) {
+			const provider = getProviderDefinition(providerId);
+			expect(provider, providerId).toBeDefined();
+			expect(provider?.regionConfig, providerId).toBeUndefined();
+		}
+	});
+
+	it("rejects eu entries without evidence at compile time", () => {
+		// @ts-expect-error eu entries need evidenceUrl and verifiedAt
+		const bare: ProviderInferenceLocationTable = { hetzner: "eu" };
+		expect(bare).toBeDefined();
+	});
+
+	it("cites evidence for every eu entry", () => {
+		const table: ProviderInferenceLocationTable = PROVIDER_INFERENCE_LOCATIONS;
+		for (const entry of Object.values(table)) {
+			if (typeof entry === "string") {
+				expect(INFERENCE_LOCATIONS).toContain(entry);
+				expect(entry).not.toBe("eu");
+				continue;
+			}
+			expect(entry.location).toBe("eu");
+			expect(entry.evidenceUrl).toMatch(/^https:\/\//);
+			expect(entry.verifiedAt).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+		}
+	});
+});
+
 describe("getInferenceLocation", () => {
 	it.each([
 		["aws-bedrock", "global", "global"],
@@ -142,6 +176,8 @@ describe("getInferenceLocation", () => {
 		["vertex-anthropic", "global", "global"],
 		["vertex-anthropic", "eu", "eu"],
 		["vertex-anthropic", "europe-west1", "eu"],
+		["hetzner", undefined, "eu"],
+		["hetzner", null, "eu"],
 	])("%s:%s is %s", (providerId, region, location) => {
 		expect(getInferenceLocation(providerId, region)).toBe(location);
 	});
@@ -153,6 +189,10 @@ describe("getInferenceLocation", () => {
 		expect(getInferenceLocation("openai", "eu")).toBe("global");
 		expect(getInferenceLocation("unknown-provider", "eu")).toBe("global");
 		expect(getInferenceLocation("aws-bedrock", "toString")).toBe("global");
+		expect(getInferenceLocation("mistral")).toBe("global");
+		expect(getInferenceLocation("openai", null)).toBe("global");
+		expect(getInferenceLocation("unknown-provider")).toBe("global");
+		expect(getInferenceLocation("toString")).toBe("global");
 	});
 });
 
@@ -187,6 +227,15 @@ describe("getCredentialInferenceLocation", () => {
 		).toBe("eu");
 	});
 
+	it("reports Hetzner keys as eu, customer keys included", () => {
+		expect(
+			getCredentialInferenceLocation("hetzner", null, { source: "byok" }),
+		).toBe("eu");
+		expect(
+			getCredentialInferenceLocation("hetzner", null, { source: "platform" }),
+		).toBe("eu");
+	});
+
 	it("follows the region for other providers' customer keys", () => {
 		expect(
 			getCredentialInferenceLocation("aws-bedrock", "eu-central-1", {
@@ -212,6 +261,7 @@ describe("helpers", () => {
 		expect(isEuEligibleMapping({ providerId: "mistral", region: null })).toBe(
 			false,
 		);
+		expect(isEuEligibleMapping({ providerId: "hetzner" })).toBe(true);
 	});
 
 	it("getRegionLabel reads regionConfig labels", () => {

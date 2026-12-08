@@ -3148,6 +3148,131 @@ describe("videos", () => {
 			}
 		});
 
+		test("sends HappyWan with the Wan 3.0 request shape", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const res = await createVideo({
+					model: "alibaba/happywan-prime",
+					size: "1280x720",
+					seconds: 45,
+					image,
+					last_frame: image,
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				const body = mock.requests[0].body as {
+					model: string;
+					input: { media: Array<{ type: string }> };
+					parameters: Record<string, unknown>;
+				};
+				expect(body.model).toBe("happywan-prime");
+				expect(body.input.media.map((item) => item.type)).toEqual([
+					"first_frame",
+					"last_frame",
+				]);
+				expect(body.parameters).toEqual({
+					resolution: "720P",
+					ratio: "16:9",
+					duration: 45,
+					audio: true,
+				});
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("routes HappyHorse to its text, image and reference models", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const t2v = await createVideo({
+					model: "alibaba/happyhorse-1-1",
+					size: "480x854",
+					seconds: 3,
+				});
+				expect(t2v.status, await t2v.clone().text()).toBe(200);
+				const i2v = await createVideo({
+					model: "alibaba/happyhorse-1-1",
+					size: "1280x720",
+					seconds: 15,
+					image,
+				});
+				expect(i2v.status, await i2v.clone().text()).toBe(200);
+				const r2v = await createVideo({
+					model: "alibaba/happyhorse-1-0",
+					size: "1920x1080",
+					seconds: 5,
+					reference_images: Array.from({ length: 9 }, () => image),
+				});
+				expect(r2v.status, await r2v.clone().text()).toBe(200);
+
+				expect(mock.requests[0].body).toEqual({
+					model: "happyhorse-1.1-t2v",
+					input: { prompt: "A paper boat drifting on a pond" },
+					parameters: {
+						resolution: "480P",
+						ratio: "9:16",
+						duration: 3,
+						watermark: false,
+					},
+				});
+				const i2vBody = mock.requests[1].body as {
+					model: string;
+					input: { media: Array<{ type: string }> };
+					parameters: Record<string, unknown>;
+				};
+				expect(i2vBody.model).toBe("happyhorse-1.1-i2v");
+				expect(i2vBody.input.media.map((item) => item.type)).toEqual([
+					"first_frame",
+				]);
+				expect(i2vBody.parameters).toEqual({
+					resolution: "720P",
+					duration: 15,
+					watermark: false,
+				});
+				const r2vBody = mock.requests[2].body as {
+					model: string;
+					input: { media: Array<{ type: string }> };
+					parameters: Record<string, unknown>;
+				};
+				expect(r2vBody.model).toBe("happyhorse-1.0-r2v");
+				expect(r2vBody.input.media).toHaveLength(9);
+				expect(r2vBody.parameters).toEqual({
+					resolution: "1080P",
+					ratio: "16:9",
+					duration: 5,
+					watermark: false,
+				});
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("rejects HappyHorse inputs it cannot serve", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const cases = [
+					{ model: "alibaba/happyhorse-1-1", image, last_frame: image },
+					{
+						model: "alibaba/happyhorse-1-1",
+						reference_images: Array.from({ length: 10 }, () => image),
+					},
+					{ model: "alibaba/happyhorse-1-1", audio: false },
+					{ model: "alibaba/happyhorse-1-0", size: "854x480" },
+					{ model: "alibaba/happyhorse-1-1", seconds: 2 },
+				];
+				for (const body of cases) {
+					const res = await createVideo({
+						size: "1280x720",
+						seconds: 5,
+						...body,
+					});
+					expect(res.status, JSON.stringify(body)).toBe(400);
+				}
+				expect(mock.requests).toHaveLength(0);
+			} finally {
+				await mock.close();
+			}
+		});
+
 		test("rejects image inputs on Wan 2.6 and reference videos on Wan 3.0", async () => {
 			const mock = await startAlibabaVideoMock();
 			try {

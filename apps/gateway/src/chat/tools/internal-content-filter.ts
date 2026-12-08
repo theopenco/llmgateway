@@ -25,8 +25,9 @@ import type { BaseMessage } from "@llmgateway/models";
 import type { ContentFilterInternalScope } from "@llmgateway/shared";
 
 const INTERNAL_CLASSIFY_PATH = "/v1/classify";
-// In-cluster and CPU-bound (a few ms per prompt), so a slow answer means the
-// service is unhealthy; fail open quickly instead of holding the request.
+// In-cluster: a few ms per prompt, and a second-opinion review of a block is
+// capped at 3.5 s on the service side. Slower means the service is unhealthy;
+// fail open instead of holding the request.
 const INTERNAL_MODERATION_TIMEOUT_MS = 5_000;
 /** The service refuses prompts above this many UTF-8 bytes (HTTP 413). */
 export const INTERNAL_MODERATION_MAX_PROMPT_BYTES = 65_536;

@@ -62,8 +62,10 @@ raise the misclassification risk and confirm first.
 
 The self-hosted classifier (`LLM_CONTENT_FILTER_INTERNAL_URL`) is stateless and
 receives only the prompt. Every verdict, passes included, is stored on the log's
-content filter response, the only record; it carries the prompt fingerprint
-while the classifier runs with its hash-all option. Exports, including the
+content filter response, the only record, with the raw verdict: harm score,
+`minor`/`english` flags, the `stage2` second-opinion review on reviewed
+blocks, the unsalted `prompt_fingerprint`, and the salted `fingerprint` while
+the classifier runs with its hash-all option. Exports, including the
 pseudonymized vendor sample, are in the `internal-classifier` skill.
 Customer-facing log APIs never return the content filter log columns.
 
