@@ -216,7 +216,7 @@ export function AirsidePayoutsClient() {
 						you approve it. Wire the payout, then mark it paid.
 					</p>
 				</div>
-				<div className="flex gap-1">
+				<div className="flex flex-wrap gap-1">
 					{isAdmin ? (
 						<Button
 							size="sm"

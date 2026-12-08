@@ -30,6 +30,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -50,6 +51,7 @@ import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -424,6 +426,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 	}
 
 	const { mapping, modelDef, modelDefId, explicitProvider } = match;
+	assertEuResidentCandidate(requestedModel, mapping);
 	const upstreamModel = mapping.externalId;
 	const providerId = mapping.providerId;
 	const transcriptionOptions: TranscriptionOptions = {
@@ -505,6 +508,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 	await assertMemberProjectAccess(apiKey, baseProject.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(baseProject, apiKey);
 
 	const baseOrganization = await findOrganizationById(
 		baseProject.organizationId,

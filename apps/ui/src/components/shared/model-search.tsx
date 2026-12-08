@@ -264,9 +264,10 @@ export function ModelSearch({ hotkey = true }: { hotkey?: boolean }) {
 				</button>
 			</PopoverTrigger>
 			<PopoverContent
-				className="w-[min(480px,90vw)] p-0"
+				className="w-[min(480px,calc(100vw-1rem))] p-0"
 				side="bottom"
 				align="center"
+				collisionPadding={8}
 			>
 				<Command shouldFilter={false}>
 					<CommandInput

@@ -247,11 +247,14 @@ describe("admin provider credentials", () => {
 		const { credential } = (await res.json()) as {
 			credential: Credential & {
 				dedicatedOrganizations: { id: string; name: string | null }[];
+				dedicatedFallback: boolean;
 			};
 		};
 		expect(credential.dedicatedOrganizations).toEqual([
 			{ id: "org-dedicated-a", name: "Acme Corp", billingEmail: "a@acme.test" },
 		]);
+		// Locked to the dedicated credentials unless asked otherwise.
+		expect(credential.dedicatedFallback).toBe(false);
 
 		const patch = async (body: Record<string, unknown>) =>
 			await app.request(`/admin/provider-credentials/${credential.id}`, {
@@ -273,6 +276,17 @@ describe("admin provider credentials", () => {
 			"org-dedicated-a",
 			"org-dedicated-b",
 		]);
+		expect(row?.dedicatedFallback).toBe(false);
+
+		const fallbackRes = await patch({ dedicatedFallback: true });
+		expect(fallbackRes.status).toBe(200);
+		expect(
+			(
+				(await fallbackRes.json()) as {
+					credential: { dedicatedFallback: boolean };
+				}
+			).credential.dedicatedFallback,
+		).toBe(true);
 
 		expect(
 			(await patch({ dedicatedOrganizationIds: ["org-missing"] })).status,
@@ -525,6 +539,17 @@ describe("admin provider credentials", () => {
 		});
 		expect(res.status).toBe(400);
 		expect(await res.text()).toContain("projeckt");
+	});
+
+	test("rejects a resource that is not a hostname label", async () => {
+		const res = await create({
+			provider: "azure",
+			token: "azure-key",
+			config: { resource: "my-resource.openai.azure.com" },
+			skipValidation: true,
+		});
+		expect(res.status).toBe(400);
+		expect(await res.text()).toContain("resource");
 	});
 
 	test("rejects a malformed Cloudflare account id", async () => {

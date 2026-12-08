@@ -81,12 +81,12 @@ function MobileMenu({
 					variant="ghost"
 					size="icon"
 					aria-label="Open menu"
-					className="lg:hidden"
+					className="xl:hidden"
 				>
 					<Menu className="size-5" />
 				</Button>
 			</SheetTrigger>
-			<SheetContent side="right" className="w-72 gap-0 p-0">
+			<SheetContent side="right" className="w-72 gap-0 overflow-y-auto p-0">
 				<SheetHeader className="border-b px-5 py-4">
 					<SheetTitle className="flex items-center gap-2.5">
 						<Logo className="size-6" />
@@ -152,7 +152,7 @@ export function Header() {
 	return (
 		<header className="border-border/60 bg-background/85 supports-backdrop-filter:bg-background/70 sticky top-0 z-40 border-b backdrop-blur">
 			<div className="mx-auto flex h-16 max-w-6xl items-center gap-4 px-4 sm:px-6">
-				<div className="flex min-w-0 items-center gap-3">
+				<div className="flex shrink-0 items-center gap-3">
 					<Link
 						href="/"
 						aria-label="Airside home"
@@ -165,7 +165,7 @@ export function Header() {
 					</Link>
 					<a
 						href={config.uiUrl}
-						className="text-muted-foreground hover:text-foreground hidden items-center gap-0.5 whitespace-nowrap font-mono text-[0.7rem] tracking-wider uppercase transition-colors md:inline-flex"
+						className="text-muted-foreground hover:text-foreground hidden items-center gap-0.5 whitespace-nowrap font-mono text-[0.7rem] tracking-wider uppercase transition-colors md:inline-flex xl:hidden"
 					>
 						by LLM Gateway
 						<ArrowUpRight className="size-3" />
@@ -174,18 +174,18 @@ export function Header() {
 
 				<nav
 					aria-label="Main navigation"
-					className="hidden flex-1 items-center justify-center gap-1 lg:flex"
+					className="hidden flex-1 items-center justify-center gap-1 xl:flex"
 				>
 					{links.map((link) => (
 						<HeaderNavLink
 							key={link.href}
 							link={link}
-							className="text-muted-foreground hover:text-foreground hover:bg-accent/60 whitespace-nowrap rounded-md px-3 py-2 text-sm transition-colors"
+							className="text-muted-foreground hover:text-foreground hover:bg-accent/60 whitespace-nowrap rounded-md px-2.5 py-2 text-sm transition-colors"
 						/>
 					))}
 				</nav>
 
-				<div className="ml-auto flex shrink-0 items-center gap-2 lg:ml-0">
+				<div className="ml-auto flex shrink-0 items-center gap-2 xl:ml-0">
 					<ThemeToggle size="compact" className="hidden md:inline-flex" />
 					{user ? (
 						<>

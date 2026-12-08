@@ -1,5 +1,6 @@
 "use client";
 
+import { OrganizationApiKeyLifetimeSettings } from "@/components/settings/organization-api-key-lifetime-settings";
 import { OrganizationRetentionSettings } from "@/components/settings/organization-retention-settings";
 import {
 	Card,
@@ -26,6 +27,17 @@ export default function PoliciesPage() {
 						</CardHeader>
 						<CardContent className="space-y-6">
 							<OrganizationRetentionSettings />
+						</CardContent>
+					</Card>
+					<Card>
+						<CardHeader>
+							<CardTitle>Maximum API Key Lifetime</CardTitle>
+							<CardDescription>
+								The longest an API key in this organization may stay valid.
+							</CardDescription>
+						</CardHeader>
+						<CardContent>
+							<OrganizationApiKeyLifetimeSettings />
 						</CardContent>
 					</Card>
 				</div>
