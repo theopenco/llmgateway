@@ -26,6 +26,7 @@ import {
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { extractAnthropicSessionId } from "@/lib/session-id.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
@@ -1385,6 +1386,7 @@ anthropic.openapi(messages, async (c) => {
 		},
 		body: JSON.stringify(openaiRequest),
 	});
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		logger.warn("Anthropic -> OpenAI request failed", {

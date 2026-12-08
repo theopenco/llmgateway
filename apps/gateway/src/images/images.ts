@@ -28,6 +28,7 @@ import { imageFormatFromBase64 } from "@/lib/image-format.js";
 import { openInProcessJsonSlot } from "@/lib/in-process-json.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import {
 	clientSafetyIdentifierFields,
 	getClientSafetyIdentifierParams,
@@ -875,6 +876,7 @@ async function forwardToChatCompletions(
 	} finally {
 		captured = slot.take();
 	}
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		const errorData = await response.text();
