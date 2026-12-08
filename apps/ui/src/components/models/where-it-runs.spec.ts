@@ -36,7 +36,18 @@ describe("WhereItRuns", () => {
 		expect(html).toContain(">EU</span>");
 	});
 
-	test("renders nothing for region-less deployments", () => {
+	test("lists region-less deployments of fixed-location providers", () => {
+		const html = render([
+			{ providerId: "hetzner", providerName: "Hetzner", region: null },
+			{ providerId: "openai", providerName: "OpenAI", region: null },
+		]);
+		expect(html).toContain("Hetzner");
+		expect(html).toContain("All requests");
+		expect(html).toContain(">EU</span>");
+		expect(html).not.toContain("OpenAI");
+	});
+
+	test("renders nothing for region-less global deployments", () => {
 		expect(render([alibaba()])).toBe("");
 		expect(
 			render([{ providerId: "openai", providerName: "OpenAI", region: null }]),
