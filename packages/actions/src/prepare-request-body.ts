@@ -54,6 +54,7 @@ import {
 	toAnthropicWebFetchTool,
 	usesAnthropicMessagesApi,
 } from "./anthropic-tool-search.js";
+import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
 import { parseDataUrl } from "./parse-data-url.js";
@@ -1983,6 +1984,15 @@ export async function prepareRequestBody(
 					message.anthropic_native_blocks?.some(hasCacheMarker),
 			));
 	tools = normalizeToolParameters(tools);
+	const unnamedToolCalls = dropUnnamedToolCalls(messages);
+	if (unnamedToolCalls.droppedToolCalls > 0) {
+		logger.warn("Dropping unnamed tool calls from conversation history", {
+			usedProvider,
+			usedInternalModel,
+			droppedToolCalls: unnamedToolCalls.droppedToolCalls,
+		});
+		messages = unnamedToolCalls.messages;
+	}
 	// Claude on AWS Bedrock's Messages API is shaped as Anthropic from its
 	// Bedrock mapping. The gateway passes the `anthropic` transport; callers
 	// that pass `aws-bedrock` itself (key validation) land here the same way.
