@@ -83,6 +83,16 @@ describe("scim audit logging", () => {
 			organizationId: ORG_ID,
 			createdBy: "test-user-id",
 		});
+
+		// The org's verified SSO domain: SCIM only vouches for emails on it.
+		await db.insert(tables.ssoProvider).values({
+			issuer: "https://idp.example.com",
+			domain: "example.com",
+			providerId: "scim-test-sso",
+			organizationId: ORG_ID,
+			enforced: false,
+			domainVerified: true,
+		});
 	});
 
 	afterEach(async () => {
@@ -1083,5 +1093,137 @@ describe("scim audit logging", () => {
 		});
 		expect(invite?.status).toBe("accepted");
 		expect(invite?.acceptedByUserId).toBe(id);
+	});
+
+	async function insertInvite(email: string) {
+		await db.insert(tables.organization).values({
+			id: "invite-org",
+			name: "Inviting Org",
+			billingEmail: "inviting@example.com",
+			autoTopUpEnabled: false,
+			autoTopUpThreshold: "10",
+			autoTopUpAmount: "10",
+		});
+		await db.insert(tables.organizationInvite).values({
+			id: "scim-invite-id",
+			organizationId: "invite-org",
+			email,
+			role: "owner",
+			expiresAt: new Date(Date.now() + 86_400_000),
+		});
+	}
+
+	function postUser(email: string) {
+		return app.request("/scim/v2/Users", {
+			method: "POST",
+			headers: scimHeaders(),
+			body: JSON.stringify({
+				userName: email,
+				emails: [{ value: email, primary: true }],
+				active: true,
+			}),
+		});
+	}
+
+	test("POST /Users trusts emails on a subdomain of the verified SSO domain", async () => {
+		await insertInvite("dana@eu.example.com");
+
+		const response = await postUser("dana@eu.example.com");
+		expect(response.status).toBe(201);
+		const { id } = (await response.json()) as { id: string };
+
+		const user = await db.query.user.findFirst({ where: { id: { eq: id } } });
+		expect(user?.emailVerified).toBe(true);
+		const invite = await db.query.organizationInvite.findFirst({
+			where: { id: { eq: "scim-invite-id" } },
+		});
+		expect(invite?.status).toBe("accepted");
+	});
+
+	test("POST /Users does not trust the unproven Google auto-join domain", async () => {
+		await db
+			.update(tables.organization)
+			.set({ ssoAutoJoinDomain: "autojoin.test" })
+			.where(eq(tables.organization.id, ORG_ID));
+
+		const response = await postUser("erin@autojoin.test");
+		expect(response.status).toBe(201);
+		const { id } = (await response.json()) as { id: string };
+
+		const user = await db.query.user.findFirst({ where: { id: { eq: id } } });
+		expect(user?.emailVerified).toBe(false);
+	});
+
+	test("POST /Users creates an off-domain user unverified and leaves their invites pending", async () => {
+		await insertInvite("ceo@victim.test");
+
+		const response = await postUser("ceo@victim.test");
+		expect(response.status).toBe(201);
+		const { id } = (await response.json()) as { id: string };
+
+		const user = await db.query.user.findFirst({ where: { id: { eq: id } } });
+		expect(user?.emailVerified).toBe(false);
+
+		// Still provisioned into the token's own org...
+		const memberships = await db.query.userOrganization.findMany({
+			where: { userId: { eq: id } },
+		});
+		expect(memberships.map((m) => m.organizationId)).toEqual([ORG_ID]);
+
+		// ...but cannot claim another org's invite for that address.
+		const invite = await db.query.organizationInvite.findFirst({
+			where: { id: { eq: "scim-invite-id" } },
+		});
+		expect(invite?.status).toBe("pending");
+		expect(invite?.acceptedByUserId).toBeNull();
+	});
+
+	test("POST /Users ignores SSO domains that are not verified", async () => {
+		await db.insert(tables.ssoProvider).values({
+			issuer: "https://idp.unverified.test",
+			domain: "unverified.test",
+			providerId: "scim-test-sso-unverified",
+			organizationId: ORG_ID,
+			domainVerified: false,
+		});
+
+		const response = await postUser("finn@unverified.test");
+		expect(response.status).toBe(201);
+		const { id } = (await response.json()) as { id: string };
+
+		const user = await db.query.user.findFirst({ where: { id: { eq: id } } });
+		expect(user?.emailVerified).toBe(false);
+	});
+
+	test("POST /Users adopts an existing on-domain user", async () => {
+		await db.insert(tables.user).values({
+			id: "existing-on-domain",
+			name: "Gail",
+			email: "gail@example.com",
+			emailVerified: true,
+		});
+
+		const response = await postUser("gail@example.com");
+		expect(response.status).toBe(201);
+		const { id } = (await response.json()) as { id: string };
+		expect(id).toBe("existing-on-domain");
+		expect(await getMembership(id)).toBeDefined();
+	});
+
+	test("POST /Users still adopts an existing off-domain user without touching the account", async () => {
+		await db.insert(tables.user).values({
+			id: "existing-off-domain",
+			name: "Contractor",
+			email: "contractor@other.test",
+			emailVerified: false,
+		});
+
+		const response = await postUser("contractor@other.test");
+		expect(response.status).toBe(201);
+		expect(await getMembership("existing-off-domain")).toBeDefined();
+		const user = await db.query.user.findFirst({
+			where: { id: { eq: "existing-off-domain" } },
+		});
+		expect(user?.emailVerified).toBe(false);
 	});
 });

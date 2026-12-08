@@ -19,6 +19,7 @@ import {
 	apiKey,
 	eq,
 	and,
+	inArray,
 	user,
 	getTableColumns,
 	sql,
@@ -36,7 +37,6 @@ import {
 	backfillHistoryIfNeeded,
 	initializeMinuteRecovery,
 	backfillHourlyHistoryIfNeeded,
-	resetHourlyHistoryState,
 	resetMinuteWriteCache,
 } from "./stats-calculator.js";
 
@@ -47,7 +47,6 @@ describe("stats-calculator", () => {
 	beforeEach(async () => {
 		// Mock Date to have consistent time-based tests
 		vi.setSystemTime(mockDate);
-		resetHourlyHistoryState();
 		resetMinuteWriteCache();
 
 		// Clean up test data before each test
@@ -381,6 +380,7 @@ describe("stats-calculator", () => {
 					totalTokens: "320",
 					reasoningTokens: "15",
 					cachedTokens: "0",
+					cacheWriteTokens: "40",
 					unifiedFinishReason: "completed",
 					mode: "api-keys",
 					usedMode: "api-keys",
@@ -388,6 +388,7 @@ describe("stats-calculator", () => {
 					inputCost: 0.2,
 					outputCost: 0.3,
 					cachedInputCost: 0,
+					cacheWriteInputCost: 0.05,
 					createdAt: new Date(previousMinuteStart.getTime() + 30000), // 30 seconds in
 				},
 			]);
@@ -450,6 +451,9 @@ describe("stats-calculator", () => {
 			expect(claudeRecord?.totalInputCost).toBeCloseTo(0.2);
 			expect(claudeRecord?.totalOutputCost).toBeCloseTo(0.3);
 			expect(claudeRecord?.totalCachedInputCost).toBeCloseTo(0);
+			expect(claudeRecord?.totalCacheWriteTokens).toBe(40);
+			expect(claudeRecord?.totalCacheWriteInputCost).toBeCloseTo(0.05);
+			expect(gptRecord?.totalCacheWriteTokens).toBe(0);
 		});
 
 		it("stores Credits and BYOK history separately", async () => {
@@ -2962,6 +2966,82 @@ describe("stats-calculator", () => {
 			await calculateHourlyHistory();
 			expect(await elections()).toHaveLength(1);
 		});
+
+		const insertRoutedLog = (id: string, createdAt: Date) =>
+			db.insert(log).values({
+				id,
+				requestId: `req-${id}`,
+				organizationId: "org-1",
+				projectId: "proj-1",
+				apiKeyId: "key-1",
+				duration: 1000,
+				requestedModel: "gpt-4",
+				usedModel: "openai/gpt-4",
+				usedProvider: "openai",
+				responseSize: 100,
+				mode: "credits",
+				usedMode: "credits",
+				createdAt,
+				routingMetadata: {
+					selectionReason: "weighted-score",
+					availableProviders: ["openai", "anthropic"],
+				},
+			});
+
+		it("honours a recent refresh persisted by another process", async () => {
+			await insertRoutedLog("log-1", new Date("2024-01-01T12:29:00.000Z"));
+			const currentHour = new Date("2024-01-01T12:00:00.000Z");
+			const refreshedAt = new Date("2024-01-01T12:28:00.000Z");
+			await db.insert(aggregationProgress).values([
+				{ job: "routing", bucketTimestamp: currentHour, refreshedAt },
+				{ job: "content-filter", bucketTimestamp: currentHour, refreshedAt },
+			]);
+			const elections = () => db.select().from(routingElectionHourly);
+
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(0);
+
+			vi.setSystemTime(new Date("2024-01-01T12:33:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(1);
+		});
+
+		it("runs the closed hour's diagnostics once, after it settles", async () => {
+			const previousHour = new Date("2024-01-01T11:00:00.000Z");
+			await insertRoutedLog("log-1", new Date("2024-01-01T11:50:00.000Z"));
+			const elections = () =>
+				db
+					.select()
+					.from(routingElectionHourly)
+					.where(eq(routingElectionHourly.hourTimestamp, previousHour));
+			const diagnosticsProgress = () =>
+				db
+					.select()
+					.from(aggregationProgress)
+					.where(
+						and(
+							eq(aggregationProgress.bucketTimestamp, previousHour),
+							inArray(aggregationProgress.job, ["routing", "content-filter"]),
+						),
+					);
+
+			vi.setSystemTime(new Date("2024-01-01T12:02:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(0);
+			expect(await diagnosticsProgress()).toHaveLength(0);
+
+			vi.setSystemTime(new Date("2024-01-01T12:05:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(1);
+			const progress = await diagnosticsProgress();
+			expect(progress).toHaveLength(2);
+			expect(progress.every((row) => row.finalizedAt !== null)).toBe(true);
+
+			await db.delete(routingElectionHourly);
+			vi.setSystemTime(new Date("2024-01-01T12:06:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(0);
+		});
 	});
 
 	describe("calculateAggregatedStatistics row churn", () => {
@@ -3261,7 +3341,6 @@ describe("stats-calculator", () => {
 			expect(before).toHaveLength(6);
 			expect(before.every((row) => row.finalizedAt !== null)).toBe(true);
 			vi.setSystemTime(new Date("2024-01-01T12:31:00Z"));
-			resetHourlyHistoryState();
 			await backfillHourlyHistoryIfNeeded();
 			expect(
 				await db
@@ -3350,6 +3429,41 @@ describe("stats-calculator", () => {
 					(row) => row.finalizedAt !== null,
 				),
 			).toBe(true);
+		});
+
+		it("stops recovery when another replica holds the hour", async () => {
+			await db.insert(modelHistory).values({
+				modelId: "gpt-4",
+				minuteTimestamp: new Date("2024-01-01T11:30:00Z"),
+			});
+			const guard = vi.fn(async () => false);
+			expect(await backfillHourlyHistoryIfNeeded(undefined, guard)).toBe(false);
+			expect(guard).toHaveBeenCalledTimes(1);
+			expect(
+				await db
+					.select()
+					.from(aggregationProgress)
+					.where(eq(aggregationProgress.job, "hourly-usage")),
+			).toEqual([]);
+		});
+
+		it("leaves an unsettled hour's diagnostics to the minutely pass", async () => {
+			vi.setSystemTime(new Date("2024-01-01T12:02:00Z"));
+			await db.insert(modelHistory).values({
+				modelId: "gpt-4",
+				minuteTimestamp: new Date("2024-01-01T11:30:00Z"),
+			});
+			const routing = vi.spyOn(
+				routingTelemetry,
+				"calculateRoutingTelemetryForHour",
+			);
+			const content = vi.spyOn(
+				contentFilterStats,
+				"calculateContentFilterStatsForHour",
+			);
+			await backfillHourlyHistoryIfNeeded();
+			expect(routing).not.toHaveBeenCalled();
+			expect(content).not.toHaveBeenCalled();
 		});
 
 		it("resets aged-out catalogue counters without repeating idle updates", async () => {

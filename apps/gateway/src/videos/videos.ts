@@ -1314,8 +1314,19 @@ function isAtlasCloudLumaRayModel(externalId: string): boolean {
 const KLING_OMNI_MAX_REFERENCE_IMAGES = 7;
 const KLING_OMNI_MAX_REFERENCE_IMAGES_WITH_VIDEO = 4;
 
+// HappyWan shares the Wan 3.0 request shape.
 function isAlibabaWan3VideoModel(externalId: string): boolean {
-	return externalId === "wan3.0-video" || externalId === "wan3.0-video-prime";
+	return (
+		externalId === "wan3.0-video" ||
+		externalId === "wan3.0-video-prime" ||
+		externalId === "happywan" ||
+		externalId === "happywan-prime"
+	);
+}
+
+// HappyHorse serves each input mode from its own -t2v/-i2v/-r2v model.
+function isAlibabaHappyHorseVideoModel(externalId: string): boolean {
+	return externalId === "happyhorse-1.1" || externalId === "happyhorse-1.0";
 }
 
 function isAtlasCloudFabricModel(externalId: string): boolean {
@@ -1435,9 +1446,13 @@ function getVideoProviderConstraintReasons(
 	}
 
 	if (provider.providerId === "alibaba") {
-		if (inputMode !== "none" && !isAlibabaWan3VideoModel(provider.externalId)) {
+		if (
+			inputMode !== "none" &&
+			!isAlibabaWan3VideoModel(provider.externalId) &&
+			!isAlibabaHappyHorseVideoModel(provider.externalId)
+		) {
 			reasons.push(
-				"image inputs are only supported on Alibaba Wan 3.0 video models (wan-3-0-video, wan-3-0-video-prime)",
+				"image inputs are only supported on Alibaba Wan 3.0, HappyWan and HappyHorse video models",
 			);
 		}
 		if (referenceVideoCount > 0 || referenceAudioCount > 0) {
@@ -1449,7 +1464,7 @@ function getVideoProviderConstraintReasons(
 				(provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES)
 		) {
 			reasons.push(
-				`Wan 3.0 supports at most ${provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
+				`${modelId} supports at most ${provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
 			);
 		}
 		return reasons;
@@ -1904,13 +1919,13 @@ function getManagedVideoCredentialFilter(
 		if (baseUrl && !allowedBaseUrls.has(baseUrl)) {
 			return false;
 		}
-		if (storageProjectId) {
-			const project = key.config?.project;
-			if (project && project !== storageProjectId) {
-				return false;
-			}
+		// Vertex video needs a project; a projectless credential must not win
+		// selection over one that can serve the request.
+		const project = key.config?.project;
+		if (!project) {
+			return false;
 		}
-		return true;
+		return !storageProjectId || project === storageProjectId;
 	};
 }
 
@@ -2160,18 +2175,17 @@ async function resolveProviderContext(
 
 	// A provider with any managed credential is served only by those: its
 	// `LLM_*` vars are superseded and no longer count, even when no managed
-	// credential is video-eligible.
-	const platformCanServe = (await hasManagedProviderCredential(
-		providerId,
-		organizationId,
-	))
-		? await hasManagedVideoCredential(
-				providerId,
-				defaultBaseUrl,
-				organizationId,
-				envVariant,
-			)
-		: hasProviderEnvironmentToken(providerId);
+	// credential is video-eligible — unless the organization's only ones are
+	// dedicated credentials that fall back to an env-only shared fleet.
+	const platformCanServe =
+		(await hasManagedVideoCredential(
+			providerId,
+			defaultBaseUrl,
+			organizationId,
+			envVariant,
+		)) ||
+		(!(await hasManagedProviderCredential(providerId, organizationId)) &&
+			hasProviderEnvironmentToken(providerId));
 	if (!platformCanServe) {
 		throw new HTTPException(400, {
 			message: `No provider key or environment token set for provider: ${providerId}. Please add the provider key in the settings or switch the project mode to credits or hybrid.`,
@@ -2376,17 +2390,24 @@ async function hasPlatformVideoConfiguration(
 	defaultBaseUrl: string | null,
 	organizationId: string,
 ): Promise<boolean> {
-	if (await hasManagedProviderCredential(providerId, organizationId)) {
-		const organization = await findOrganizationById(organizationId);
-		const variant = getLicensedOrganizationEnvVariant(organization);
-		return await hasManagedVideoCredential(
+	const organization = await findOrganizationById(organizationId);
+	const variant = getLicensedOrganizationEnvVariant(organization);
+	if (
+		await hasManagedVideoCredential(
 			providerId,
 			defaultBaseUrl,
 			organizationId,
 			variant,
-		);
+		)
+	) {
+		return true;
 	}
-	return hasVideoEnvConfiguration(providerId, defaultBaseUrl);
+	// The env vars count only when no managed credential supersedes them, which
+	// includes dedicated credentials that fall back to an env-only shared fleet.
+	return (
+		!(await hasManagedProviderCredential(providerId, organizationId)) &&
+		hasVideoEnvConfiguration(providerId, defaultBaseUrl)
+	);
 }
 
 function hasVideoEnvConfiguration(
@@ -4628,6 +4649,88 @@ function buildAlibabaWan3VideoRequest(
 	};
 }
 
+function buildAlibabaHappyHorseVideoRequest(
+	baseModelName: string,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	processedFirstFrame: ProcessedVideoImageInput | null,
+	processedReferenceImages: ProcessedVideoImageInput[],
+): Record<string, unknown> {
+	const task = processedFirstFrame
+		? "i2v"
+		: processedReferenceImages.length > 0
+			? "r2v"
+			: "t2v";
+	const media = processedFirstFrame
+		? [{ type: "first_frame", url: toDataUrl(processedFirstFrame) }]
+		: processedReferenceImages.map((image) => ({
+				type: "reference_image",
+				url: toDataUrl(image),
+			}));
+	return {
+		model: `${baseModelName}-${task}`,
+		input: {
+			prompt,
+			...(media.length > 0 && { media }),
+		},
+		parameters: {
+			resolution: videoSize.resolution.toUpperCase(),
+			// Image-to-video follows the first frame's aspect ratio.
+			...(task !== "i2v" && {
+				ratio: videoSize.orientation === "portrait" ? "9:16" : "16:9",
+			}),
+			duration: durationSeconds,
+			watermark: false,
+		},
+	};
+}
+
+function buildAlibabaVideoRequest(
+	upstreamModelName: string,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	includeAudio: boolean,
+	processedFirstFrame: ProcessedVideoImageInput | null,
+	processedLastFrame: ProcessedVideoImageInput | null,
+	processedReferenceImages: ProcessedVideoImageInput[],
+): Record<string, unknown> {
+	if (isAlibabaHappyHorseVideoModel(upstreamModelName)) {
+		return buildAlibabaHappyHorseVideoRequest(
+			upstreamModelName,
+			videoSize,
+			prompt,
+			durationSeconds,
+			processedFirstFrame,
+			processedReferenceImages,
+		);
+	}
+	// Wan 3.0 takes a resolution tier and ratio; older Wan models take a pixel size.
+	if (isAlibabaWan3VideoModel(upstreamModelName)) {
+		return buildAlibabaWan3VideoRequest(
+			upstreamModelName,
+			videoSize,
+			prompt,
+			durationSeconds,
+			includeAudio,
+			processedFirstFrame,
+			processedLastFrame,
+			processedReferenceImages,
+		);
+	}
+	return {
+		model: upstreamModelName,
+		input: {
+			prompt,
+		},
+		parameters: {
+			size: `${videoSize.width}*${videoSize.height}`,
+			duration: durationSeconds,
+		},
+	};
+}
+
 async function createAlibabaVideoJob(
 	providerContext: ProviderContext,
 	providerMapping: ProviderModelMapping,
@@ -4644,30 +4747,16 @@ async function createAlibabaVideoJob(
 	upstreamResponse: Record<string, unknown>;
 }> {
 	const upstreamModelName = providerMapping.externalId;
-	// Wan 3.0 takes a resolution tier and ratio; older Wan models take a pixel size.
-	const upstreamRequest: Record<string, unknown> = isAlibabaWan3VideoModel(
+	const upstreamRequest = buildAlibabaVideoRequest(
 		upstreamModelName,
-	)
-		? buildAlibabaWan3VideoRequest(
-				upstreamModelName,
-				videoSize,
-				prompt,
-				durationSeconds,
-				includeAudio,
-				processedFirstFrame,
-				processedLastFrame,
-				processedReferenceImages,
-			)
-		: {
-				model: upstreamModelName,
-				input: {
-					prompt,
-				},
-				parameters: {
-					size: `${videoSize.width}*${videoSize.height}`,
-					duration: durationSeconds,
-				},
-			};
+		videoSize,
+		prompt,
+		durationSeconds,
+		includeAudio,
+		processedFirstFrame,
+		processedLastFrame,
+		processedReferenceImages,
+	);
 
 	const upstreamUrl = joinUrl(
 		providerContext.baseUrl,
@@ -4713,7 +4802,7 @@ async function createAlibabaVideoJob(
 		{
 			...rawResponse,
 			task_id: taskId,
-			model: upstreamModelName,
+			model: upstreamRequest.model,
 			status: "queued",
 			duration: durationSeconds,
 		},

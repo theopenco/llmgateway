@@ -46,6 +46,7 @@ import { ModelUsageStats } from "@/components/models/model-usage-stats";
 import { ProviderComparisonTable } from "@/components/models/provider-comparison-table";
 import { RelatedModels } from "@/components/models/related-models";
 import { VirtualModelBanner } from "@/components/models/virtual-model-banner";
+import { WhereItRuns } from "@/components/models/where-it-runs";
 import { DataAsOf } from "@/components/seo/data-as-of";
 import { JsonLd } from "@/components/seo/json-ld";
 import { findPublicModelDefinition } from "@/lib/airside-model-fallback";
@@ -641,6 +642,14 @@ export default async function ModelPage({ params }: PageProps) {
 						size and parameters.
 					</p>
 					<ProviderComparisonTable model={adaptedModel} />
+					<WhereItRuns
+						modelId={canonicalName}
+						mappings={activeProviders.map((p) => ({
+							providerId: p.providerId,
+							providerName: p.providerInfo?.name ?? p.providerId,
+							region: p.region,
+						}))}
+					/>
 				</section>
 			),
 		},

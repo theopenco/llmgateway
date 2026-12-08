@@ -47,6 +47,8 @@ export const airsideModelMetadataSchema = z.object({
 	audio: z.boolean().optional(),
 	tools: z.boolean().optional(),
 	supportedToolChoices: supportedToolChoicesValue.nullish(),
+	// Inline image URLs as data URLs; request shaping, not a capability claim.
+	requiresBase64Images: z.boolean().optional(),
 	// Changes what is sent upstream, so a change on a listing with web search
 	// needs a passing preflight in the new format.
 	webSearchFormat: webSearchFormatValue.nullish(),
