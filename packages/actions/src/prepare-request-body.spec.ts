@@ -4330,6 +4330,104 @@ describe("prepareRequestBody - Google AI Studio", () => {
 		]);
 	});
 
+	test.each([
+		["gemini-nano-banana-3", { imageSize: "8K", background: "TRANSPARENT" }],
+		["gemini-nano-banana-2.1", { imageSize: "8K" }],
+	])(
+		"forwards background to Google only for native-alpha mappings (%s)",
+		async (model, expected) => {
+			const requestBody = (await prepareRequestBody(
+				"google-ai-studio",
+				model,
+				null,
+				model,
+				[{ role: "user", content: "A sticker of a paper crane" }],
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+				false,
+				20,
+				null,
+				undefined,
+				{ image_size: "8K", background: "transparent" },
+			)) as any;
+
+			expect(requestBody.generationConfig.imageConfig).toEqual(expected);
+		},
+	);
+
+	test("requests a layered SVG from Nano Banana 3 for svg output", async () => {
+		const requestBody = (await prepareRequestBody(
+			"google-ai-studio",
+			"gemini-nano-banana-3",
+			null,
+			"gemini-nano-banana-3",
+			[{ role: "user", content: "A jazz festival poster" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			{ output_format: "svg" },
+		)) as any;
+
+		expect(requestBody.generationConfig.imageConfig).toEqual({
+			task: "SVG_LAYERING",
+		});
+	});
+
+	test("enables image output for a background-only Nano Banana 3 request", async () => {
+		const requestBody = (await prepareRequestBody(
+			"google-ai-studio",
+			"gemini-nano-banana-3",
+			null,
+			"gemini-nano-banana-3",
+			[{ role: "user", content: "A sticker of a paper crane" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			{ background: "opaque" },
+		)) as any;
+
+		expect(requestBody.generationConfig.imageConfig).toEqual({
+			background: "OPAQUE",
+		});
+		expect(requestBody.generationConfig.responseModalities).toEqual([
+			"TEXT",
+			"IMAGE",
+		]);
+	});
+
 	test("converts json_schema with array type (nullable) to Google schema", async () => {
 		const requestBody = (await prepareRequestBody(
 			"quartz",

@@ -5397,20 +5397,42 @@ export async function prepareRequestBody(
 			}
 
 			// Add image generation config if provided
+			// Only mappings with native alpha output take imageConfig.background;
+			// the others 400 on the field.
+			const googleBackground =
+				providerMappingForOptions?.supportsTransparentBackground === true &&
+				(image_config?.background === "auto" ||
+					image_config?.background === "opaque" ||
+					image_config?.background === "transparent")
+					? image_config.background.toUpperCase()
+					: undefined;
+			// Layered SVG: an editable image/svg+xml document plus a PNG preview.
+			const googleSvgLayering =
+				providerMappingForOptions?.svgOutput === true &&
+				image_config?.output_format === "svg";
 			if (
 				image_config?.aspect_ratio !== undefined ||
-				image_config?.image_size !== undefined
+				image_config?.image_size !== undefined ||
+				googleBackground !== undefined ||
+				googleSvgLayering
 			) {
 				// Set responseModalities to enable image output
 				requestBody.generationConfig.responseModalities = ["TEXT", "IMAGE"];
 				requestBody.generationConfig.imageConfig = {};
-				if (image_config.aspect_ratio !== undefined) {
+				if (image_config?.aspect_ratio !== undefined) {
 					requestBody.generationConfig.imageConfig.aspectRatio =
 						image_config.aspect_ratio;
 				}
-				if (image_config.image_size !== undefined) {
+				if (image_config?.image_size !== undefined) {
 					requestBody.generationConfig.imageConfig.imageSize =
 						mapGoogleImageSize(image_config.image_size);
+				}
+				if (googleBackground !== undefined) {
+					requestBody.generationConfig.imageConfig.background =
+						googleBackground;
+				}
+				if (googleSvgLayering) {
+					requestBody.generationConfig.imageConfig.task = "SVG_LAYERING";
 				}
 			}
 
