@@ -64,6 +64,7 @@ import { isLoungeChatModel } from "@/lib/model-utils";
 import { pageTitle } from "@/lib/page-title";
 import { uploadedMarksByProvider } from "@/lib/providers-catalog";
 import { buildRatingSchema, type ModelRatingsData } from "@/lib/rating-schema";
+import { decodeRouteParam } from "@/lib/route-params";
 import { fetchServerData } from "@/lib/server-api";
 
 import {
@@ -94,7 +95,7 @@ export const revalidate = 60;
 
 export default async function ModelPage({ params }: PageProps) {
 	const { name } = await params;
-	const decodedName = decodeURIComponent(name);
+	const decodedName = decodeRouteParam(name);
 	const canonicalName = getVirtualModelTarget(decodedName)?.id ?? decodedName;
 
 	// Fetchers resolve to fallbacks, so an early notFound can leave them pending.
@@ -870,7 +871,7 @@ export async function generateMetadata({
 	params,
 }: PageProps): Promise<Metadata> {
 	const { name } = await params;
-	const decodedName = decodeURIComponent(name);
+	const decodedName = decodeRouteParam(name);
 	const [model, discounts] = await Promise.all([
 		findPublicModelDefinition(decodedName),
 		fetchModelDiscounts(decodedName),
