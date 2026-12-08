@@ -142,14 +142,51 @@ export function isEuResidentUpstreamUrl(input: string | URL): boolean {
 	}
 	const bedrockModel = /\/model\/([^/]+)\//.exec(url.pathname)?.[1];
 	if (bedrockModel !== undefined) {
-		const prefix = BEDROCK_PROFILE_PREFIX.exec(
-			decodeURIComponent(bedrockModel),
-		)?.[0];
-		if (!isEuBedrockModelPrefix(prefix)) {
+		let modelId: string;
+		try {
+			modelId = decodeURIComponent(bedrockModel);
+		} catch {
+			return false;
+		}
+		if (!isEuBedrockModelId(modelId)) {
 			return false;
 		}
 	}
 	return true;
+}
+
+// `arn:<partition>:bedrock:<region>:<account>:<resource-type>/<id>`
+const BEDROCK_ARN = /^arn:aws[a-z-]*:bedrock:([a-z0-9-]+):\d*:([a-z-]+)\/(.+)$/;
+
+// ARN resources that run inference in their own Region.
+const IN_REGION_BEDROCK_RESOURCES = new Set([
+	"foundation-model",
+	"provisioned-model",
+	"custom-model",
+	"custom-model-deployment",
+	"imported-model",
+]);
+
+/**
+ * Whether a Bedrock model id keeps inference in the EU: an unprefixed id or
+ * an `eu.` profile, or an ARN in an EU Region of an in-Region resource or an
+ * `eu.` inference profile. Application inference profiles can wrap any
+ * profile, and unknown ARNs are not EU.
+ */
+export function isEuBedrockModelId(modelId: string): boolean {
+	const id = modelId.toLowerCase();
+	if (!id.startsWith("arn:")) {
+		return isEuBedrockModelPrefix(BEDROCK_PROFILE_PREFIX.exec(id)?.[0]);
+	}
+	const arn = BEDROCK_ARN.exec(id);
+	if (!arn || !EU_AWS_REGIONS.has(arn[1])) {
+		return false;
+	}
+	const [, , resource, resourceId] = arn;
+	if (resource === "inference-profile") {
+		return BEDROCK_PROFILE_PREFIX.exec(resourceId)?.[0] === "eu.";
+	}
+	return IN_REGION_BEDROCK_RESOURCES.has(resource);
 }
 
 const AWS_BEDROCK_HOST =
@@ -158,16 +195,20 @@ const AWS_BEDROCK_HOST =
 /**
  * `isEuResidentUpstreamUrl` plus the Bedrock model in a JSON body, which picks
  * the inference profile on paths without `/model/<id>/` (Messages and
- * OpenAI-compatible APIs). An unparseable Bedrock body is not EU.
+ * OpenAI-compatible APIs). An unparseable Bedrock body is not EU; without a
+ * body only the URL is checked.
  */
 export function isEuResidentUpstreamRequest(
 	input: string | URL,
-	body: string,
+	body: string | undefined,
 ): boolean {
 	if (!isEuResidentUpstreamUrl(input)) {
 		return false;
 	}
-	if (!AWS_BEDROCK_HOST.test(new URL(input).hostname.toLowerCase())) {
+	if (
+		body === undefined ||
+		!AWS_BEDROCK_HOST.test(new URL(input).hostname.toLowerCase())
+	) {
 		return true;
 	}
 	let model: unknown;
@@ -186,22 +227,36 @@ export function isEuResidentUpstreamRequest(
 	if (typeof model !== "string") {
 		return false;
 	}
-	return isEuBedrockModelPrefix(
-		BEDROCK_PROFILE_PREFIX.exec(model.toLowerCase())?.[0],
-	);
+	return isEuBedrockModelId(model);
+}
+
+/** Request body as text; "" (not JSON) when it cannot be read synchronously. */
+function readableBody(body: RequestInit["body"]): string | undefined {
+	if (body === undefined || body === null) {
+		return undefined;
+	}
+	if (typeof body === "string") {
+		return body;
+	}
+	if (body instanceof Uint8Array || body instanceof ArrayBuffer) {
+		return new TextDecoder().decode(body);
+	}
+	return "";
 }
 
 /**
- * Final gate before any upstream call in EU mode. No-op outside EU mode.
+ * Final gate before any upstream call in EU mode: the URL and, on Bedrock,
+ * the body's model. No-op outside EU mode.
  */
 export function assertEuResidentUpstreamUrl(
 	input: string | URL | Request,
+	body?: RequestInit["body"],
 ): void {
 	if (!isEuGatewayMode()) {
 		return;
 	}
 	const url = input instanceof Request ? input.url : input;
-	if (!isEuResidentUpstreamUrl(url)) {
+	if (!isEuResidentUpstreamRequest(url, readableBody(body))) {
 		let host = "invalid URL";
 		try {
 			host = new URL(url).host;
