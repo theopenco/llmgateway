@@ -13,7 +13,7 @@ faqs:
   - question: "Am I billed for a cancelled background response?"
     answer: "A model call that already started is still billed, as a cancelled request, or in full if it finished before the cancel arrived. Cancelling a response that already finished returns it unchanged."
   - question: "How long are background responses and conversations stored?"
-    answer: "Stored responses are kept for 30 days. Conversations are kept for 30 days after their last use. Both are independent of your organization's data retention level and are not billed as storage. Send store false to opt out, which also rules out background mode and conversations."
+    answer: "Stored responses are kept for 30 days. Conversations are kept for 30 days after their last use. Both are independent of your organization's data retention level and are not billed as storage. Send store false to opt out, which also rules out background mode and conversations. Organizations with a zero data retention policy must send store false, so neither feature is available to them."
 image:
   src: "/blog/responses-api-background-mode.png"
   alt: "Responses API background mode concept: a glowing hourglass with a looping arrow on a circuit board chip, surrounded by chat bubbles, a clock, a queue of cards and a stop button"
@@ -25,7 +25,7 @@ Some requests take minutes. A reasoning model working through a migration plan, 
 
 OpenAI's answer is **Responses API background mode**: start the request, get an id, come back for the result. **LLM Gateway** now supports it on every chat model, with cancel, input items and the Conversations API. You can use it with the OpenAI SDK you already have.
 
-## Start a background response
+## Start a request in Responses API background mode
 
 Add `background: true` to a normal Responses request:
 
@@ -96,7 +96,7 @@ The id is all a client needs. A worker can start the response, store the id on a
 
 ## Cancel a run
 
-`POST /v1/responses/{id}/cancel`, or `client.responses.cancel(id)`, stops a response that is queued or in progress. The response ends as `cancelled`, and the gateway tries to stop the model call at the provider. Cancelling a response that already finished returns it unchanged, so a cancel that arrives late is safe.
+`POST /v1/responses/{id}/cancel`, or `client.responses.cancel(id)`, stops a response that is queued or in progress. The response ends as `cancelled`, and the gateway tries to stop the model call at the provider. Cancelling a response that already finished returns it unchanged, so a cancel that arrives late is safe. Read the `status` in the reply: when the run finishes at the same moment, the reply can still say `in_progress`, and the next read returns the finished result.
 
 A call that already reached a provider is still billed: as a cancelled request, or in full if it finished first.
 
@@ -132,7 +132,7 @@ You can also list a conversation's items, add or delete single items, and list t
 
 - **Retention.** Stored responses are kept for 30 days, conversations for 30 days after their last use. This is independent of your organization's data retention level and is not billed as storage.
 - **Opting out.** `store: false` keeps a response out of storage. Background mode and conversations need storage, so they are rejected with it. Organizations with a zero data retention policy must send `store: false` and cannot use either.
-- **Deleting early.** `DELETE /v1/responses/{id}` removes a stored response, and deleting one that is still running cancels it.
+- **Deleting early.** `DELETE /v1/responses/{id}` removes a stored response so it can no longer be read or chained from, and deleting one that is still running cancels it. Its input and output items stay in storage until they expire, because later turns of a conversation reuse them.
 - **Billing.** A background response costs what the same foreground request costs. The conversation routes themselves generate no usage.
 - **Limits.** Background responses cannot be streamed. A conversation holds up to 1,000 items. These routes need a regular API key and are scoped to its project.
 

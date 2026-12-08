@@ -29,7 +29,7 @@ curl https://api.llmgateway.io/v1/responses \
   }'
 ```
 
-Poll `GET /v1/responses/{id}` until `status` moves from `queued` or `in_progress` to `completed`, `incomplete` or `failed`. To stop a run, call `POST /v1/responses/{id}/cancel`: the response ends as `cancelled` and the gateway tries to stop the model call. Cancelling a response that already finished returns it unchanged.
+Poll `GET /v1/responses/{id}` until `status` moves from `queued` or `in_progress` to `completed`, `incomplete` or `failed`. To stop a run, call `POST /v1/responses/{id}/cancel`: the response ends as `cancelled` and the gateway tries to stop the model call. Cancelling a response that already finished returns it unchanged. If the run finishes at the same moment, the reply can still say `in_progress`, so check its `status` and read the response again.
 
 - Background responses are always stored, so `store: false` and `stream: true` are rejected with `400`.
 - A model call that already started is still billed, as a cancelled request or in full if it finished first.
@@ -68,7 +68,7 @@ curl https://api.llmgateway.io/v1/responses \
 
 ## Storage
 
-Stored responses are kept for 30 days, and conversations for 30 days after their last use, independent of your organization's data retention level. Neither is billed as storage, and the conversation routes generate no usage. All of these routes need a regular API key and are scoped to its project. Organizations with a zero data retention policy must send `store: false`, so background mode and conversations are not available to them.
+Stored responses are kept for 30 days, and conversations for 30 days after their last use, independent of your organization's data retention level. Neither is billed as storage, and the conversation routes generate no usage. All of these routes need a regular API key and are scoped to its project. Deleting a response does not erase its input and output items early: they stay until they expire, because later turns reuse them. Organizations with a zero data retention policy must send `store: false`, so background mode and conversations are not available to them.
 
 ---
 

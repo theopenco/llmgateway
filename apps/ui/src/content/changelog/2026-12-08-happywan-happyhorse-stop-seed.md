@@ -3,7 +3,7 @@ id: "137"
 slug: "happywan-happyhorse-stop-seed"
 date: "2026-12-08"
 title: "HappyWan and HappyHorse Video, stop and seed"
-summary: "Alibaba's HappyWan and HappyHorse video models join the catalogue with per-second pricing by resolution. Chat completions now forward stop and seed to providers instead of dropping them, and Airside carriers whose endpoints only take inline images can list vision models."
+summary: "Alibaba's HappyWan and HappyHorse video models join the catalogue with per-second pricing by resolution. Chat completions now forward stop and seed to the providers that support them instead of dropping them, and Airside carriers whose endpoints only take inline images can list vision models."
 tags: ["llmgateway", "airside"]
 image:
   src: "/changelog/happywan-happyhorse-stop-seed.png"
@@ -16,16 +16,12 @@ Three smaller additions this week: four video models from Alibaba, two request p
 
 ## HappyWan and HappyHorse Video
 
-All four models run on `alibaba` and are billed per second of generated video:
+Alibaba's two new video families are available through `alibaba` and billed per second of generated video, with the price set by resolution.
 
-| Model            | Resolutions       | Length          | Audio     | Price per second (480p / 720p / 1080p) |
-| ---------------- | ----------------- | --------------- | --------- | -------------------------------------- |
-| `happywan`       | 480p, 720p, 1080p | 2 to 45 seconds | On or off | $0.05 / $0.10 / $0.20                  |
-| `happywan-prime` | 480p, 720p, 1080p | 2 to 45 seconds | On or off | $0.068 / $0.14 / $0.28                 |
-| `happyhorse-1-1` | 480p, 720p, 1080p | 3 to 15 seconds | Always on | $0.07 / $0.14 / $0.18                  |
-| `happyhorse-1-0` | 720p, 1080p       | 3 to 15 seconds | Always on | n/a / $0.14 / $0.24                    |
+- **HappyWan** generates clips of 2 to 45 seconds at up to 1080p, with audio on or off. It takes first and last frames and up to 10 reference images.
+- **HappyHorse** generates clips of 3 to 15 seconds, always with audio. It takes a first frame or up to 9 reference images, the gateway picks the matching text, image or reference mode from your request, and videos come back without the provider's watermark.
 
-HappyWan takes first and last frames and up to 10 reference images. HappyHorse takes a first frame or up to 9 reference images, and the gateway picks the matching text, image or reference mode from your request. HappyHorse videos come back without the provider's watermark.
+The [video generation docs](https://docs.llmgateway.io/features/video-generation) list each model's sizes and durations, and the [models page](https://llmgateway.io/models?filters=1&videoGeneration=true) shows current prices.
 
 ```bash
 curl https://api.llmgateway.io/v1/videos \
@@ -41,7 +37,7 @@ curl https://api.llmgateway.io/v1/videos \
 
 ## stop and seed Are Forwarded
 
-`/v1/chat/completions` used to drop `stop` and `seed` for every provider, so stop sequences and seeded sampling did nothing. Both now reach the provider in its own format:
+`/v1/chat/completions` used to drop `stop` and `seed` for every provider, so stop sequences and seeded sampling did nothing. Both are now forwarded in the provider's own format, where the provider mapping that serves the request supports them:
 
 | Provider format        | `stop`                           | `seed`                  |
 | ---------------------- | -------------------------------- | ----------------------- |
@@ -50,7 +46,9 @@ curl https://api.llmgateway.io/v1/videos \
 | AWS Bedrock Converse   | `inferenceConfig.stopSequences`  | Not supported           |
 | Google                 | `generationConfig.stopSequences` | `generationConfig.seed` |
 
-`stop` takes a string or up to 4 strings. `/v1/messages` maps `stop_sequences` the same way. `GET /v1/models` lists `stop` and `seed` under `supported_parameters` for the models that accept them. Models served through a provider's Responses API receive neither.
+`stop` takes a string or up to 4 strings. `/v1/messages` maps `stop_sequences` the same way.
+
+Forwarding depends on the mapping, not only on the format. A provider mapping that declares its supported parameters without `stop` or `seed` does not receive them, and models served through a provider's Responses API receive neither. Check `supported_parameters` in `GET /v1/models` before you rely on either one.
 
 ## Airside: Inline-Only Image Listings
 

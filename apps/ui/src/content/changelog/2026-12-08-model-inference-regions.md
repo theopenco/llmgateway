@@ -21,7 +21,9 @@ A provider's headquarters does not tell you where a request is processed. A US c
 - **Provider pages**: a **Regions** section for providers with selectable regions.
 - **[EU-hosted LLMs](https://llmgateway.io/models/eu)**: every model with at least one EU deployment, computed from the live catalogue on each render.
 
-A deployment counts as EU only when the provider places inference in an EU member-state region. UK and Swiss regions get their own labels. A deployment without a declared region is **Global**, which means no geographic guarantee. Each EU classification is backed by the provider's own documentation.
+A deployment counts as EU only when the provider places inference in an EU member-state region. UK and Swiss regions get their own labels. On a provider that offers regions, a deployment without a declared region is **Global**, which means no geographic guarantee. A provider that runs every request in one place carries that location for all of its deployments. Each EU classification is backed by the provider's own documentation.
+
+The labels describe the deployments LLM Gateway manages. With your own provider keys, the provider account matters too: an Alibaba Cloud workspace in Frankfurt with a global deployment scope can run inference outside the EU, so check the workspace scope as well.
 
 ## Inference Locations in /v1/models
 
@@ -57,7 +59,7 @@ curl https://api.llmgateway.io/v1/chat/completions \
   }'
 ```
 
-The response's `metadata.used_region` reports the region that served it.
+The response's `metadata.used_region` reports the region the gateway called.
 
 **What a pin covers:** a region pin decides where the model provider runs inference. Request handling, logging and billing still involve LLM Gateway itself, so read the [sub-processors list](https://llmgateway.io/legal/sub-processors) alongside your own obligations.
 

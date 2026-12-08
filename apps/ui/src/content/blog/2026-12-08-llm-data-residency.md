@@ -47,7 +47,7 @@ Regional options differ in what they promise:
 | Single region        | Stays in one region, such as `europe-west1`                                   |
 | Single-site provider | The provider runs every request in one place, with no regions to choose       |
 
-Two details matter for EU reviews. UK and Swiss regions are not EU regions, so LLM Gateway labels them separately. And a deployment with no declared region is treated as global, never as EU.
+Two details matter for EU reviews. UK and Swiss regions are not EU regions, so LLM Gateway labels them separately. And on a provider that offers regions, a deployment with no declared region is treated as global, never as EU. Only a provider that runs every request in one place carries a single location for all of its deployments.
 
 ## Read the inference location of any model
 
@@ -93,7 +93,7 @@ curl https://api.llmgateway.io/v1/chat/completions \
   }'
 ```
 
-The response tells you where it ran:
+The response reports the region the gateway called:
 
 ```json
 {
@@ -115,15 +115,15 @@ A region pin decides where the model provider runs inference. It is not a full d
 
 - **The gateway itself.** Your request passes through LLM Gateway for routing, logging and billing. Logs are metadata only by default. Our [sub-processors list](https://llmgateway.io/legal/sub-processors) says where that runs.
 - **The provider's data policy.** Where a model runs and whether the provider keeps or trains on your prompts are separate questions. On the Enterprise plan, [compliance policies](https://docs.llmgateway.io/features/compliance) restrict routing to providers that meet your retention requirements.
-- **Your own provider keys.** A pin controls which region the gateway calls. With some providers, the scope configured on your own account also decides where inference can run.
+- **Your own provider keys.** A pin controls which region the gateway calls, and `used_region` reports that region. It is not an attestation from the provider. With some providers, the scope configured on your own account also decides where inference can run: an Alibaba Cloud workspace in Frankfurt with a global deployment scope can run inference outside the EU. Check the account as well as the pin.
 
-## A short checklist for a residency review
+## An LLM data residency checklist
 
 1. List the models and providers your application calls, including fallbacks.
 2. Look up the inference location of each deployment on the model page or in `/v1/models`.
 3. Pin `provider/model:region` with `X-No-Fallback: true` for workloads that must stay in a region.
 4. Check each provider's retention and training policy, not only its location.
-5. Log `metadata.used_region` from responses, so you can show where requests ran.
+5. Log `metadata.used_region` from responses as a record of the region the gateway called, and keep the provider account's region settings with it when you use your own keys.
 
 ## Check where your models run
 
