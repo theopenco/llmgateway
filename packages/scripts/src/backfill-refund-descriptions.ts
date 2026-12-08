@@ -9,17 +9,21 @@
  * or a plan payment. `buildRefundDescription` (packages/shared) now produces
  * `Refund: DevPass Reset Pass (LITE)` instead, and the display endpoints already
  * rebuild the text on read, so this backfill is about making the *stored* data
- * match what users and admins see.
+ * match what users and admins see. Only rows still carrying the generic
+ * "Credit refund…" wording are rewritten.
  *
  * Reads Postgres only — no Stripe calls — and is a pure UPDATE of the
  * `description` column. Amounts, refund ids, links and statuses are never
  * touched, so re-running is safe and idempotent: rows already carrying the
  * target text are counted as up-to-date and skipped.
  *
+ * `--commit` requires `--out`: the report lists every row's `before` text and
+ * is the rollback record (restore `before` where the row still reads `after`).
+ *
  * Usage:
  *   pnpm --filter @llmgateway/scripts backfill-refund-descriptions                   # dry run
  *   pnpm --filter @llmgateway/scripts backfill-refund-descriptions --out=report.json # dry run + JSON report on disk
- *   pnpm --filter @llmgateway/scripts backfill-refund-descriptions --commit          # apply
+ *   pnpm --filter @llmgateway/scripts backfill-refund-descriptions --commit --out=report.json # apply
  *   pnpm --filter @llmgateway/scripts backfill-refund-descriptions --org=<id>        # scope to one organization
  *   pnpm --filter @llmgateway/scripts backfill-refund-descriptions --limit=50        # cap rows examined
  *
@@ -41,6 +45,9 @@ import { parseRefundBackfillOptions } from "./refund-backfill-options.js";
 // Rows inserted by backfill-stripe-refunds carry this marker. It is preserved
 // so a description rewrite does not erase the provenance of those rows.
 const BACKFILL_MARKER = " [backfilled]";
+// Generic wording the webhook and backfill-stripe-refunds stored before
+// buildRefundDescription; only rows starting with it are rewritten.
+const LEGACY_PREFIX = "Credit refund";
 
 type TransactionRow = typeof tables.transaction.$inferSelect;
 
@@ -69,7 +76,8 @@ interface SkippedRow {
 	reason:
 		| "no_related_transaction"
 		| "original_missing"
-		| "original_organization_mismatch";
+		| "original_organization_mismatch"
+		| "custom_description";
 }
 
 function money(amount: string | null): string {
@@ -85,10 +93,7 @@ function targetDescription(
 	refund: TransactionRow,
 	original: Pick<TransactionRow, "amount" | "description">,
 ): string {
-	const rebuilt = buildRefundDescription(
-		Number.parseFloat(refund.amount ?? "0"),
-		original,
-	);
+	const rebuilt = buildRefundDescription(refund.amount ?? "0", original);
 	return refund.description?.endsWith(BACKFILL_MARKER)
 		? `${rebuilt}${BACKFILL_MARKER}`
 		: rebuilt;
@@ -194,6 +199,20 @@ async function main(): Promise<void> {
 			continue;
 		}
 
+		// Only the generic wording is rewritten; any other text (enterprise fee
+		// refunds, manual notes) was written on purpose and is left alone.
+		if (!row.description?.startsWith(LEGACY_PREFIX)) {
+			skipped.push({
+				id: row.id,
+				organizationId: row.organizationId,
+				amount: row.amount,
+				description: row.description,
+				relatedTransactionId: row.relatedTransactionId,
+				reason: "custom_description",
+			});
+			continue;
+		}
+
 		changes.push({
 			id: row.id,
 			organizationId: row.organizationId,
@@ -270,20 +289,37 @@ async function main(): Promise<void> {
 		}
 	}
 
+	const notApplied: string[] = [];
 	if (commit && changes.length > 0) {
-		// Chunked so one oversized statement cannot lock the table for long.
+		// Chunked so one oversized statement cannot lock the table for long. Each
+		// update matches the reported `before`, so a row edited since the read is
+		// left alone and the report stays an exact rollback record.
 		const CHUNK = 100;
 		for (let i = 0; i < changes.length; i += CHUNK) {
 			const chunk = changes.slice(i, i + CHUNK);
 			await db.transaction(async (tx) => {
 				for (const c of chunk) {
-					await tx
+					const updated = await tx
 						.update(tables.transaction)
 						.set({ description: c.after })
-						.where(eq(tables.transaction.id, c.id));
+						.where(
+							and(
+								eq(tables.transaction.id, c.id),
+								eq(tables.transaction.description, c.before ?? ""),
+							),
+						)
+						.returning({ id: tables.transaction.id });
+					if (updated.length === 0) {
+						notApplied.push(c.id);
+					}
 				}
 			});
 			log(`  Applied ${Math.min(i + CHUNK, changes.length)}/${changes.length}`);
+		}
+		if (notApplied.length > 0) {
+			console.error(
+				`${notApplied.length} row(s) changed since the read and were left alone: ${notApplied.join(", ")}`,
+			);
 		}
 	}
 
@@ -293,7 +329,9 @@ async function main(): Promise<void> {
 			`  ${changes.length} description(s) ${commit ? "updated" : "would be updated"}`,
 		);
 		console.log(`  ${upToDate} row(s) already correct`);
-		console.log(`  ${skipped.length} row(s) skipped (no usable original)`);
+		console.log(
+			`  ${skipped.length} row(s) skipped (no usable original or custom wording)`,
+		);
 
 		if (!commit) {
 			console.log(`\n(Dry run — re-run with --commit to apply)`);

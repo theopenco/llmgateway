@@ -27,6 +27,10 @@ export function parseRefundBackfillOptions(args: string[]) {
 	if (outPath !== undefined && outPath.trim() === "") {
 		throw new Error("--out must be a non-empty path");
 	}
+	// The report is the rollback record for a committed run.
+	if (values.has("--commit") && outPath === undefined) {
+		throw new Error("--commit requires --out=<path> for the rollback report");
+	}
 	return {
 		commit: values.has("--commit"),
 		asJson: values.has("--json"),

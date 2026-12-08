@@ -1,4 +1,7 @@
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -41,7 +44,9 @@ function runBackfill(...args: string[]): Report {
 }
 
 describe("refund description backfill CLI", () => {
+	let reportDir: string;
 	beforeEach(async () => {
+		reportDir = mkdtempSync(join(tmpdir(), "refund-backfill-"));
 		await db.insert(tables.organization).values(
 			ORGS.map((id) => ({
 				id,
@@ -81,6 +86,14 @@ describe("refund description backfill CLI", () => {
 				relatedTransactionId: "backfill-original",
 			},
 			{
+				id: "backfill-custom",
+				organizationId: ORGS[0],
+				type: "credit_refund",
+				amount: "5",
+				description: "Enterprise license fee refund: $5.00",
+				relatedTransactionId: "backfill-original",
+			},
+			{
 				id: "backfill-no-link",
 				organizationId: ORGS[0],
 				type: "credit_refund",
@@ -114,6 +127,7 @@ describe("refund description backfill CLI", () => {
 		]);
 	});
 	afterEach(async () => {
+		rmSync(reportDir, { recursive: true, force: true });
 		await db
 			.delete(tables.transaction)
 			.where(inArray(tables.transaction.organizationId, ORGS));
@@ -143,6 +157,10 @@ describe("refund description backfill CLI", () => {
 					id: "backfill-cross-org",
 					reason: "original_organization_mismatch",
 				}),
+				expect.objectContaining({
+					id: "backfill-custom",
+					reason: "custom_description",
+				}),
 			]),
 		);
 		expect(
@@ -151,7 +169,12 @@ describe("refund description backfill CLI", () => {
 				orderBy: { id: "asc" },
 			}),
 		).toEqual(before);
-		const applied = runBackfill("--commit");
+		expect(() => runBackfill("--commit")).toThrow();
+		const reportPath = join(reportDir, "applied.json");
+		const applied = runBackfill("--commit", `--out=${reportPath}`);
+		expect(JSON.parse(readFileSync(reportPath, "utf8"))).toEqual(
+			expect.objectContaining({ commit: true, changes: applied.changes }),
+		);
 		expect(applied.changes).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
@@ -185,7 +208,10 @@ describe("refund description backfill CLI", () => {
 				change.after,
 			);
 		}
-		const repeated = runBackfill("--commit");
+		const repeated = runBackfill(
+			"--commit",
+			`--out=${join(reportDir, "repeated.json")}`,
+		);
 		expect(repeated.changes).toEqual([]);
 		expect(repeated.upToDate).toBe(2);
 	}, 120000);

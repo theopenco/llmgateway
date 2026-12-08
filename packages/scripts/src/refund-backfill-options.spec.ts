@@ -42,6 +42,8 @@ describe("refund backfill options", () => {
 		["--limit=Infinity"],
 		["--limit=9007199254740992"],
 		["--out="],
+		["--commit"],
+		["--commit", "--json"],
 		["--comit"],
 		["--commit=false"],
 	])("rejects unsafe arguments %j", (...args) => {
