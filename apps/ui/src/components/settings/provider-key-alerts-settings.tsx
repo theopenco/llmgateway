@@ -22,6 +22,7 @@ import { Skeleton } from "@/lib/components/skeleton";
 import { Switch } from "@/lib/components/switch";
 import { toast } from "@/lib/components/use-toast";
 import { useDashboardContext } from "@/lib/dashboard-context";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import {
@@ -130,10 +131,11 @@ export function ProviderKeyAlertsSettings() {
 	const slackConfigured = !!channelsQuery.data?.channels.some(
 		(c) => c.kind === "slack",
 	);
-	// Slack delivery is an enterprise feature: a lapsed plan keeps its webhook
-	// row but the worker drops Slack, so the form must not offer it either.
+	// Slack belongs to the enterprise compliance feature: without it the org
+	// keeps its webhook row but the worker drops Slack, so the form must not
+	// offer it either.
 	const slackEligible =
-		slackConfigured && selectedOrganization?.enterpriseAccess === true;
+		slackConfigured && hasEnterpriseFeature(selectedOrganization, "compliance");
 	const [settings, setSettings] = useState<ProviderKeyAlertSettings>(
 		DEFAULT_PROVIDER_KEY_ALERT_SETTINGS,
 	);

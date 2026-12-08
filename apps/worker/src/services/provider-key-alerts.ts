@@ -15,7 +15,7 @@ import {
 import { logger } from "@llmgateway/logger";
 import { getProviderDefinition } from "@llmgateway/models";
 import { deriveStabilityMetrics } from "@llmgateway/shared";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { providerKeyAlertSettingsSchema } from "@llmgateway/shared/provider-key-alerts";
 
 import { emitOrgAlert } from "./compliance-alerts.js";
@@ -280,7 +280,119 @@ async function queryByokErrorCounts(
 	return rows.map((row) => ({ targetId: row.targetId, ...toCounts(row) }));
 }
 
+// An hour this long past its end is settled: its log rows have been written,
+// so its counts are cached instead of re-read from `log` on every pass.
+const ENV_COUNTS_SETTLE_MS = 15 * MINUTE_MS;
+// Outlives the longest rule window (24h) plus its widening to the hour.
+const ENV_COUNTS_CACHE_TTL_SECONDS = 26 * 60 * 60;
+
+type ProviderErrorCounts = Record<string, ErrorCounts>;
+
+export function envCountsCacheKey(organizationId: string, hour: Date): string {
+	return `provider_key_alert_env:${organizationId}:${hour.toISOString()}`;
+}
+
+async function readEnvCountsByHour(
+	projectIds: string[],
+	from: Date,
+	to: Date,
+): Promise<Map<number, ProviderErrorCounts>> {
+	const hourEpoch = sql<string>`extract(epoch from date_trunc('hour', ${log.createdAt}))::bigint`;
+	const rows = await db
+		.select({
+			hour: hourEpoch,
+			providerId: log.usedProvider,
+			...logErrorCountColumns,
+		})
+		.from(log)
+		.where(
+			and(
+				inArray(log.projectId, projectIds),
+				isNull(log.providerKeyId),
+				eq(log.usedMode, "credits"),
+				gte(log.createdAt, from),
+				lt(log.createdAt, to),
+			),
+		)
+		.groupBy(hourEpoch, log.usedProvider);
+	const byHour = new Map<number, ProviderErrorCounts>();
+	for (const row of rows) {
+		if (!row.providerId) {
+			continue;
+		}
+		const hour = Number(row.hour) * 1000;
+		const counts = byHour.get(hour) ?? {};
+		counts[row.providerId] = toCounts(row);
+		byHour.set(hour, counts);
+	}
+	return byHour;
+}
+
+/**
+ * Credit traffic on credentials configured through environment variables, per
+ * hour and provider. Those have no `provider_key` row, so their traffic is
+ * logged with a null key id and never reaches the hourly rollup; it is read
+ * from `log`, bounded by `log_project_id_created_at_idx`. Settled hours come
+ * from Redis, so a pass reads `log` only for the last hour or two.
+ */
+async function queryEnvCredentialCounts(
+	organizationId: string,
+	projectIds: string[],
+	since: Date,
+	now: Date,
+): Promise<ProviderErrorCounts[]> {
+	const settledEnd =
+		Math.floor((now.getTime() - ENV_COUNTS_SETTLE_MS) / HOUR_MS) * HOUR_MS;
+	const hours: ProviderErrorCounts[] = [];
+	const settled: number[] = [];
+	for (let hour = since.getTime(); hour < settledEnd; hour += HOUR_MS) {
+		settled.push(hour);
+	}
+	if (settled.length) {
+		const cached = await redisClient.mget(
+			...settled.map((hour) =>
+				envCountsCacheKey(organizationId, new Date(hour)),
+			),
+		);
+		const firstMissing = cached.indexOf(null);
+		for (const value of firstMissing === -1
+			? cached
+			: cached.slice(0, firstMissing)) {
+			hours.push(JSON.parse(value!) as ProviderErrorCounts);
+		}
+		if (firstMissing !== -1) {
+			const read = await readEnvCountsByHour(
+				projectIds,
+				new Date(settled[firstMissing]),
+				new Date(settledEnd),
+			);
+			const writes = redisClient.pipeline();
+			for (const hour of settled.slice(firstMissing)) {
+				const counts = read.get(hour) ?? {};
+				hours.push(counts);
+				writes.set(
+					envCountsCacheKey(organizationId, new Date(hour)),
+					JSON.stringify(counts),
+					"EX",
+					ENV_COUNTS_CACHE_TTL_SECONDS,
+				);
+			}
+			await writes.exec();
+		}
+	}
+	const freshFrom = Math.max(since.getTime(), settledEnd);
+	if (freshFrom < now.getTime()) {
+		hours.push(
+			...(
+				await readEnvCountsByHour(projectIds, new Date(freshFrom), now)
+			).values(),
+		);
+	}
+	return hours;
+}
+
 async function queryPlatformErrorCounts(
+	organizationId: string,
 	projectIds: string[],
 	since: Date,
 	now: Date,
@@ -290,7 +402,7 @@ async function queryPlatformErrorCounts(
 	const add = (providerId: string, counts: ErrorCounts) => {
 		const current = byProvider.get(providerId);
 		if (!current) {
-			byProvider.set(providerId, counts);
+			byProvider.set(providerId, { ...counts });
 			return;
 		}
 		for (const key of Object.keys(counts) as (keyof ErrorCounts)[]) {
@@ -312,26 +424,14 @@ async function queryPlatformErrorCounts(
 	for (const row of managedRows) {
 		add(row.providerId, toCounts(row));
 	}
-	// Credentials configured through environment variables have no
-	// `provider_key` row, so their traffic is logged with a null key id and
-	// never reaches the hourly rollup. Read it from `log`, bounded by
-	// `log_project_id_created_at_idx`.
-	const envRows = await db
-		.select({ providerId: log.usedProvider, ...logErrorCountColumns })
-		.from(log)
-		.where(
-			and(
-				inArray(log.projectId, projectIds),
-				isNull(log.providerKeyId),
-				eq(log.usedMode, "credits"),
-				gte(log.createdAt, since),
-				lt(log.createdAt, now),
-			),
-		)
-		.groupBy(log.usedProvider);
-	for (const row of envRows) {
-		if (row.providerId) {
-			add(row.providerId, toCounts(row));
+	for (const hour of await queryEnvCredentialCounts(
+		organizationId,
+		projectIds,
+		since,
+		now,
+	)) {
+		for (const [providerId, counts] of Object.entries(hour)) {
+			add(providerId, counts);
 		}
 	}
 	return [...byProvider.entries()].map(([providerId, counts]) => ({
@@ -459,7 +559,12 @@ async function alertRule(
 		);
 	}
 	if (source !== "byok" && projectIds.length) {
-		for (const row of await queryPlatformErrorCounts(projectIds, since, now)) {
+		for (const row of await queryPlatformErrorCounts(
+			org.id,
+			projectIds,
+			since,
+			now,
+		)) {
 			targets.set(row.targetId, {
 				kind: "platform",
 				id: row.targetId,
@@ -550,12 +655,12 @@ export async function processProviderKeyAlerts(
 		if (!keys.length && !projectIds.length) {
 			continue;
 		}
-		// Slack channels are an enterprise feature, as for compliance alerts: a
-		// lapsed plan keeps its channel row but stops receiving posts.
+		// The Slack channel belongs to the enterprise compliance feature: an org
+		// without it keeps its channel row but stops receiving posts.
 		const delivery: Delivery = {
 			inApp: settings.inApp,
 			email: settings.email,
-			channels: hasOrganizationEnterpriseAccess(org.id, org.plan, now)
+			channels: hasOrganizationEnterpriseFeature(org, "compliance", now)
 				? settings.channels
 				: [],
 		};

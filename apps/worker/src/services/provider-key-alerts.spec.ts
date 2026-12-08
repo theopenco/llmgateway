@@ -7,6 +7,7 @@ import {
 	alertEventKey,
 	buildAlertMessage,
 	cooldownKey,
+	envCountsCacheKey,
 	findTargetsOverThreshold,
 	metricsForRule,
 	platformTargetId,
@@ -425,6 +426,62 @@ describe("processProviderKeyAlerts", () => {
 		});
 		expect(alert.message).toContain("75.0% of 20 credit requests");
 		expect(alert.message).toContain("gpt-4o 75% (15/20)");
+	});
+
+	it("serves settled hours of environment-credential traffic from the cache", async () => {
+		const rule = { ...longRule, minRequests: 10 };
+		await db.update(tables.organization).set({
+			providerKeyAlertSettings: {
+				...settings,
+				keySource: "platform",
+				rules: [rule],
+			},
+		});
+		await db.delete(tables.providerKeyHourlyStats);
+		const now = new Date();
+		const hourMs = 3_600_000;
+		const twoHoursMs = 2 * hourMs;
+		const currentHourMs = Math.floor(now.getTime() / hourMs) * hourMs;
+		const settledHour = new Date(currentHourMs - twoHoursMs);
+		const fiveMinutesMs = 5 * 60_000;
+		const cooldown = cooldownKey(ORG, rule.id, platformTargetId("openai"));
+		await redisClient.del(envCountsCacheKey(ORG, settledHour), cooldown);
+		await db.insert(tables.log).values(
+			Array.from({ length: 20 }, (_, i) => ({
+				requestId: `pka-settled-${i}`,
+				organizationId: ORG,
+				projectId: "pka-project",
+				apiKeyId: "pka-api-key",
+				providerKeyId: null,
+				createdAt: new Date(settledHour.getTime() + fiveMinutesMs),
+				duration: 100,
+				requestedModel: "gpt-4o",
+				usedModel: "gpt-4o",
+				usedProvider: "openai",
+				responseSize: 0,
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+				unifiedFinishReason: i < 15 ? "upstream_error" : "completed",
+			})),
+		);
+		const openaiTitle =
+			"LLM Gateway's OpenAI credentials are failing your requests";
+
+		await processProviderKeyAlerts(now);
+		expect(await alertTitles()).toEqual([openaiTitle]);
+		const cached = await redisClient.get(envCountsCacheKey(ORG, settledHour));
+		expect(JSON.parse(cached ?? "null")).toMatchObject({
+			openai: { requestCount: 20, upstreamErrorCount: 15 },
+		});
+
+		// The next pass judges the settled hour without reading its log rows.
+		await db.delete(tables.log);
+		await db.delete(tables.notification);
+		await db.delete(tables.organizationAlert);
+		await redisClient.del(cooldown);
+		await processProviderKeyAlerts(now);
+		expect(await alertTitles()).toEqual([openaiTitle]);
+		await redisClient.del(envCountsCacheKey(ORG, settledHour), cooldown);
 	});
 
 	it("judges both kinds when the source is any", async () => {
