@@ -55,6 +55,14 @@ Read the two or three most recent files in `apps/ui/src/content/blog/` before wr
 - **SEO conventions** (this is the main difference from changelog): work the primary keyword into the title, the `summary`, the first 1–2 paragraphs, and a header. Add 2–4 concise `faqs` frontmatter entries when the topic supports real search questions; the blog page renders these and their FAQ structured data. Link to related internal posts/docs with root-relative links (e.g. `/blog/soc2-type-ii`, `https://docs.llmgateway.io/...`).
 - **Close with a CTA block**: 2–3 bullets linking to signup, the relevant docs, and one related post — e.g. `**[Try LLM Gateway free](https://llmgateway.io/signup)**`.
 - Plain Markdown only — **no MDX/JSX components**.
+- Never name customers, draft case studies, logos or quotes, or cite revenue, spend, signup or traffic figures (AGENTS.md "Public repository").
+
+### Quarterly roundups
+
+- **Derive shipped items from history, not memory.** Run `git log --since=<first day>T00:00:00Z --until=<last day>T23:59:59Z --oneline` (date-only bounds take the current time of day) and read the entries in `apps/ui/src/content/changelog/` dated within the quarter; every shipped launch and behaviour change, moderation and safety included, must appear.
+- **No model lists.** Link once to [all models](https://llmgateway.io/models) instead of naming a shortlist (AGENTS.md).
+- **Numbers come only from `MARKETING_STATS`**; never request or traffic totals, signups, org counts or financial figures.
+- **Show shipped launches** with their videos or screenshots where available.
 
 ### Frontmatter
 
@@ -100,7 +108,7 @@ A 2–4 sentence prompt in the **house image style** — a glossy 3D-rendered ci
 
 ### Generate it (LLM Gateway Images API, gpt-image-2)
 
-Requires `LLM_GATEWAY_API_KEY` in the environment. Generate to a temp file first — the logo is composited in the next step:
+Read `LLM_GATEWAY_API_KEY` from the environment (the gitignored `.envrc`). Never ask the user to paste a key into chat; if it is unset, say how to set it. Generate to a temp file first — the logo is composited in the next step:
 
 ```bash
 curl -s https://api.llmgateway.io/v1/images/generations \
@@ -141,4 +149,4 @@ pnpm format
 pnpm exec turbo run build --filter=ui
 ```
 
-`pnpm format` normalizes the markdown; the `ui` build fails if the frontmatter doesn't match the content-collections schema. Then commit (conventional commit, ≤50-char title), e.g. `docs(blog): add api key rotation post`.
+`pnpm format` normalizes the markdown; the `ui` build fails if the frontmatter doesn't match the content-collections schema. Commit only when asked (conventional commit, ≤50-char title), e.g. `docs(blog): add api key rotation post`.

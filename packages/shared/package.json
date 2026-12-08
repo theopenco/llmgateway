@@ -55,6 +55,11 @@
 			"import": "./dist/enterprise-license.js",
 			"default": "./dist/enterprise-license.js"
 		},
+		"./enterprise-contact": {
+			"types": "./dist/enterprise-contact.d.ts",
+			"import": "./dist/enterprise-contact.js",
+			"default": "./dist/enterprise-contact.js"
+		},
 		"./enterprise-features": {
 			"types": "./dist/enterprise-features.d.ts",
 			"import": "./dist/enterprise-features.js",
@@ -94,6 +99,11 @@
 			"types": "./dist/components/carrier-mark.d.ts",
 			"import": "./dist/components/carrier-mark.js",
 			"default": "./dist/components/carrier-mark.js"
+		},
+		"./inference-location": {
+			"types": "./dist/components/models-directory/inference-location.d.ts",
+			"import": "./dist/components/models-directory/inference-location.js",
+			"default": "./dist/components/models-directory/inference-location.js"
 		},
 		"./email": {
 			"types": "./dist/email.d.ts",
@@ -406,7 +416,7 @@
 		"zod": "4.6.7"
 	},
 	"devDependencies": {
-		"@types/react": "^19.3.0",
+		"@types/react": "^19.3.3",
 		"@types/react-dom": "^19.3.0",
 		"@types/three": "0.185.1"
 	}

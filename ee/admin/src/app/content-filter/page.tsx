@@ -33,6 +33,7 @@ import {
 	type ContentFilterViolationsSort,
 	type ContentFilterViolationsWindow,
 } from "@/lib/content-filter-ranking";
+import { requireSession } from "@/lib/require-session";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
 
@@ -168,6 +169,7 @@ export default async function ContentFilterPage({
 		focusModel?: string;
 	}>;
 }) {
+	await requireSession();
 	const params = await searchParams;
 	const window = parseWindow(params?.window);
 	const sort = parseSort(params?.sort);
@@ -193,6 +195,7 @@ export default async function ContentFilterPage({
 			: null,
 	]);
 
+	// requireSession only checks the cookie; the API may still reject it.
 	if (settings === null || violations === null) {
 		return <SignInPrompt />;
 	}
@@ -240,6 +243,11 @@ export default async function ContentFilterPage({
 					<Button asChild variant="outline" size="sm">
 						<Link href={`/content-filter/classifiers?window=${window}`}>
 							Classifier comparison
+						</Link>
+					</Button>
+					<Button asChild variant="outline" size="sm">
+						<Link href={`/content-filter/scores?window=${window}`}>
+							Score distribution
 						</Link>
 					</Button>
 					<Button asChild variant="outline" size="sm">

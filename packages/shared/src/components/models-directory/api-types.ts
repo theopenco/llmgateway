@@ -6,7 +6,7 @@ import {
 
 import { expandVirtualModels } from "@llmgateway/models";
 
-import type { BatchEndpoint } from "@llmgateway/models";
+import type { BatchEndpoint, InferenceLocation } from "@llmgateway/models";
 
 export interface TimeBasedTokenPrices {
 	inputPrice: string;
@@ -54,6 +54,7 @@ export interface ApiAirsideCertification {
 		gdpr: boolean | null;
 		soc2: 0 | 1 | 2 | null;
 		iso27001: boolean | null;
+		hipaa: boolean | null;
 	};
 }
 
@@ -73,6 +74,7 @@ export interface ApiAirsideProfile {
 		/** 0 = none, 1 = Type I, 2 = Type II, null = not stated. */
 		soc2: 0 | 1 | 2 | null;
 		iso27001: boolean | null;
+		hipaa: boolean | null;
 	} | null;
 	/** Certifications a catalogue provider declared over its reviewed policy;
 	 *  null fields keep the reviewed value. Null for custom carriers. */
@@ -81,6 +83,7 @@ export interface ApiAirsideProfile {
 		/** 0 = none, 1 = Type I, 2 = Type II, null = keep the reviewed value. */
 		soc2: 0 | 1 | 2 | null;
 		iso27001: boolean | null;
+		hipaa: boolean | null;
 	} | null;
 }
 
@@ -91,6 +94,14 @@ export interface ApiModelProviderMapping {
 	providerId: string;
 	externalId: string;
 	region?: string | null;
+	/**
+	 * Where the catalogue deployment runs inference; absent on surfaces built
+	 * locally. Not a per-request guarantee: a request on the customer's own key
+	 * can run elsewhere (e.g. an Alibaba `eu-frankfurt` key on a Global-scope
+	 * workspace).
+	 */
+	inferenceLocation?: InferenceLocation;
+	regionLabel?: string | null;
 	inputPrice: string | null;
 	outputPrice: string | null;
 	cachedInputPrice: string | null;
@@ -245,6 +256,8 @@ const API_MAPPING_KEYS = {
 	providerId: true,
 	externalId: true,
 	region: true,
+	inferenceLocation: true,
+	regionLabel: true,
 	inputPrice: true,
 	outputPrice: true,
 	cachedInputPrice: true,

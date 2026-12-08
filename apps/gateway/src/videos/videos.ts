@@ -26,6 +26,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -82,6 +83,10 @@ import {
 	videoProxyResponse,
 	videoRangeHeaders,
 } from "@/videos/video-content.js";
+import {
+	getDefaultVideoAudio,
+	getDefaultVideoSize,
+} from "@/videos/video-request-defaults.js";
 
 import {
 	getCheapestFromAvailableProviders,
@@ -183,7 +188,6 @@ const TERMINAL_VIDEO_STATUSES = new Set([
 	"expired",
 ]);
 const MIN_VIDEO_GENERATION_BALANCE = 1;
-const DEFAULT_VIDEO_SIZE = "1280x720";
 const SUPPORTED_VIDEO_SIZES = {
 	"640x360": {
 		size: "640x360",
@@ -450,7 +454,7 @@ const createVideoRequestSchema = z
 		}),
 		size: z.string().optional().openapi({
 			description:
-				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model and provider mapping.",
+				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model. Defaults to 1280x720, or to the model's closest supported landscape size when it does not offer 1280x720.",
 			example: "1280x720",
 		}),
 		callback_url: z.string().url().optional().openapi({
@@ -479,12 +483,12 @@ const createVideoRequestSchema = z
 		}),
 		seconds: z.number().int().min(1).openapi({
 			description:
-				"Output duration in seconds. Supported values depend on the selected model and provider mapping.",
+				"Output duration in seconds. Supported values depend on the selected model.",
 			example: 8,
 		}),
-		audio: z.boolean().optional().default(true).openapi({
+		audio: z.boolean().optional().openapi({
 			description:
-				"Whether the generated video should include audio. Support depends on the selected model and provider mapping.",
+				"Whether the generated video should include audio. Defaults to true when the model can generate audio, otherwise false.",
 			example: true,
 		}),
 		reasoning_effort: z.enum(["low", "high"]).optional().openapi({
@@ -1089,7 +1093,12 @@ function extractToken(c: Context): string {
 	});
 }
 
-async function requireRequestContext(c: Context): Promise<RequestContext> {
+async function requireRequestContext(
+	c: Context,
+	// Retrieving a job adds no spend, so an exhausted project budget must not
+	// lock its owner out of videos already paid for.
+	{ enforceProjectBudget = true }: { enforceProjectBudget?: boolean } = {},
+): Promise<RequestContext> {
 	const token = extractToken(c);
 	const apiKey = await findApiKeyByToken(token);
 
@@ -1130,6 +1139,9 @@ async function requireRequestContext(c: Context): Promise<RequestContext> {
 	await assertMemberProjectAccess(apiKey, baseProject.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	if (enforceProjectBudget) {
+		await assertProjectWithinBudget(baseProject, apiKey);
+	}
 
 	const baseOrganization = await findOrganizationById(
 		baseProject.organizationId,
@@ -1247,14 +1259,17 @@ function getVideoModel(model: string): {
 	});
 }
 
-function getVideoSizeConfig(size: string | undefined): VideoSizeConfig {
-	const normalizedSize = size ?? DEFAULT_VIDEO_SIZE;
-	if (!Object.hasOwn(SUPPORTED_VIDEO_SIZES, normalizedSize)) {
+function isSupportedVideoSize(size: string): size is SupportedVideoSize {
+	return Object.hasOwn(SUPPORTED_VIDEO_SIZES, size);
+}
+
+function getVideoSizeConfig(size: string): VideoSizeConfig {
+	if (!isSupportedVideoSize(size)) {
 		throw new HTTPException(400, {
 			message: `size must be one of ${Object.keys(SUPPORTED_VIDEO_SIZES).join(", ")}`,
 		});
 	}
-	return SUPPORTED_VIDEO_SIZES[normalizedSize as SupportedVideoSize];
+	return SUPPORTED_VIDEO_SIZES[size];
 }
 
 function isSoraVideoModelName(externalId: string): boolean {
@@ -1299,8 +1314,19 @@ function isAtlasCloudLumaRayModel(externalId: string): boolean {
 const KLING_OMNI_MAX_REFERENCE_IMAGES = 7;
 const KLING_OMNI_MAX_REFERENCE_IMAGES_WITH_VIDEO = 4;
 
+// HappyWan shares the Wan 3.0 request shape.
 function isAlibabaWan3VideoModel(externalId: string): boolean {
-	return externalId === "wan3.0-video" || externalId === "wan3.0-video-prime";
+	return (
+		externalId === "wan3.0-video" ||
+		externalId === "wan3.0-video-prime" ||
+		externalId === "happywan" ||
+		externalId === "happywan-prime"
+	);
+}
+
+// HappyHorse serves each input mode from its own -t2v/-i2v/-r2v model.
+function isAlibabaHappyHorseVideoModel(externalId: string): boolean {
+	return externalId === "happyhorse-1.1" || externalId === "happyhorse-1.0";
 }
 
 function isAtlasCloudFabricModel(externalId: string): boolean {
@@ -1310,6 +1336,7 @@ function isAtlasCloudFabricModel(externalId: string): boolean {
 }
 
 function getVideoProviderConstraintReasons(
+	modelId: string,
 	provider: ProviderModelMapping,
 	videoSize: VideoSizeConfig,
 	videoDurationSeconds: number,
@@ -1323,11 +1350,13 @@ function getVideoProviderConstraintReasons(
 
 	if (includeAudio) {
 		if (provider.supportsVideoAudio === false) {
-			reasons.push("audio output is unsupported for this provider mapping");
+			reasons.push(
+				`audio output is not supported by ${modelId}, which generates silent video; set audio to false`,
+			);
 		}
 	} else if (provider.supportsVideoWithoutAudio !== true) {
 		reasons.push(
-			"audio=false is unsupported because this provider mapping only supports audio-enabled output",
+			`audio=false is unsupported: ${modelId} always generates audio`,
 		);
 	}
 
@@ -1352,6 +1381,18 @@ function getVideoProviderConstraintReasons(
 		);
 	}
 
+	// MiniMax Hailuo serves 10s only at 768P; 1080P is 6s only.
+	if (
+		provider.providerId === "minimax" &&
+		!isMinimaxV2VideoModel(provider.externalId) &&
+		videoSize.resolution === "1080p" &&
+		videoDurationSeconds !== 6
+	) {
+		reasons.push(
+			`duration ${videoDurationSeconds}s is unsupported at ${videoSize.size} (1080p supports 6s only; use 1366x768 for longer videos)`,
+		);
+	}
+
 	// Frame mode counts the start frame plus an optional last_frame.
 	if (
 		inputMode === "frames" &&
@@ -1359,7 +1400,7 @@ function getVideoProviderConstraintReasons(
 		provider.supportsVideoStartFrame === true &&
 		provider.supportsVideoEndFrame === false
 	) {
-		reasons.push("last_frame is unsupported for this provider mapping");
+		reasons.push(`last_frame is not supported by ${modelId}`);
 	}
 
 	if (inputMode === "source") {
@@ -1405,9 +1446,13 @@ function getVideoProviderConstraintReasons(
 	}
 
 	if (provider.providerId === "alibaba") {
-		if (inputMode !== "none" && !isAlibabaWan3VideoModel(provider.externalId)) {
+		if (
+			inputMode !== "none" &&
+			!isAlibabaWan3VideoModel(provider.externalId) &&
+			!isAlibabaHappyHorseVideoModel(provider.externalId)
+		) {
 			reasons.push(
-				"image inputs are only supported on Alibaba Wan 3.0 video models (wan-3-0-video, wan-3-0-video-prime)",
+				"image inputs are only supported on Alibaba Wan 3.0, HappyWan and HappyHorse video models",
 			);
 		}
 		if (referenceVideoCount > 0 || referenceAudioCount > 0) {
@@ -1419,7 +1464,7 @@ function getVideoProviderConstraintReasons(
 				(provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES)
 		) {
 			reasons.push(
-				`Wan 3.0 supports at most ${provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
+				`${modelId} supports at most ${provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
 			);
 		}
 		return reasons;
@@ -1433,7 +1478,7 @@ function getVideoProviderConstraintReasons(
 			provider.maxInputImages ?? DEFAULT_MAX_REFERENCE_IMAGES;
 		if (inputImageCount > maxReferenceImages) {
 			reasons.push(
-				`this provider mapping supports at most ${maxReferenceImages} reference images`,
+				`${modelId} supports at most ${maxReferenceImages} reference images`,
 			);
 		}
 		return reasons;
@@ -1576,7 +1621,7 @@ function getVideoProviderConstraintReasons(
 
 		if (inputImageCount > DEFAULT_MAX_REFERENCE_IMAGES) {
 			reasons.push(
-				`this provider mapping supports at most ${DEFAULT_MAX_REFERENCE_IMAGES} reference images`,
+				`${modelId} supports at most ${DEFAULT_MAX_REFERENCE_IMAGES} reference images`,
 			);
 		}
 
@@ -1613,8 +1658,10 @@ function formatVideoProviderConstraintSummary(
 	referenceAudioCount: number,
 	includeAudio: boolean,
 ): string {
-	const providerSummaries = providers.map((provider) => {
-		const reasons = getVideoProviderConstraintReasons(
+	const providerReasons = providers.map((provider) => ({
+		providerId: provider.providerId,
+		reasons: getVideoProviderConstraintReasons(
+			modelId,
 			provider,
 			videoSize,
 			videoDurationSeconds,
@@ -1623,16 +1670,38 @@ function formatVideoProviderConstraintSummary(
 			referenceVideoCount,
 			referenceAudioCount,
 			includeAudio,
-		);
-		return `${provider.providerId}: ${reasons.join("; ")}`;
-	});
+		),
+	}));
 
-	if (providers.length === 1) {
-		const provider = providers[0];
-		return `Requested parameters are not supported for ${provider.providerId}/${modelId}. ${providerSummaries[0]}.`;
+	if (providerReasons.length === 1) {
+		return `Requested parameters are not supported by ${modelId}: ${providerReasons[0].reasons.join("; ")}.`;
 	}
 
-	return `Requested parameters are not supported for model ${modelId}. ${providerSummaries.join(". ")}.`;
+	return `Requested parameters are not supported by ${modelId}. ${providerReasons
+		.map(({ providerId, reasons }) => `${providerId}: ${reasons.join("; ")}`)
+		.join(". ")}.`;
+}
+
+function getCandidateVideoProviderMappings(
+	modelInfo: ModelDefinition,
+	requestedProvider: string | undefined,
+): ProviderModelMapping[] {
+	const now = new Date();
+	return (modelInfo.providers as ProviderModelMapping[]).filter((provider) => {
+		if (!provider.videoGenerations) {
+			return false;
+		}
+
+		if (provider.deactivatedAt && now > provider.deactivatedAt) {
+			return false;
+		}
+
+		if (requestedProvider && provider.providerId !== requestedProvider) {
+			return false;
+		}
+
+		return true;
+	});
 }
 
 function getEligibleVideoProviderMappings(
@@ -1646,29 +1715,15 @@ function getEligibleVideoProviderMappings(
 	referenceAudioCount: number,
 	includeAudio: boolean,
 ): ProviderModelMapping[] {
-	const now = new Date();
-	const candidateProviders = modelInfo.providers.filter((provider) => {
-		if (!provider.videoGenerations) {
-			return false;
-		}
-
-		if (
-			(provider as ProviderModelMapping).deactivatedAt &&
-			now > (provider as ProviderModelMapping).deactivatedAt!
-		) {
-			return false;
-		}
-
-		if (requestedProvider && provider.providerId !== requestedProvider) {
-			return false;
-		}
-
-		return true;
-	});
+	const candidateProviders = getCandidateVideoProviderMappings(
+		modelInfo,
+		requestedProvider,
+	);
 
 	const matchingProviders = candidateProviders.filter((provider) => {
 		return (
 			getVideoProviderConstraintReasons(
+				modelInfo.id,
 				provider,
 				videoSize,
 				videoDurationSeconds,
@@ -1864,13 +1919,13 @@ function getManagedVideoCredentialFilter(
 		if (baseUrl && !allowedBaseUrls.has(baseUrl)) {
 			return false;
 		}
-		if (storageProjectId) {
-			const project = key.config?.project;
-			if (project && project !== storageProjectId) {
-				return false;
-			}
+		// Vertex video needs a project; a projectless credential must not win
+		// selection over one that can serve the request.
+		const project = key.config?.project;
+		if (!project) {
+			return false;
 		}
-		return true;
+		return !storageProjectId || project === storageProjectId;
 	};
 }
 
@@ -2120,18 +2175,17 @@ async function resolveProviderContext(
 
 	// A provider with any managed credential is served only by those: its
 	// `LLM_*` vars are superseded and no longer count, even when no managed
-	// credential is video-eligible.
-	const platformCanServe = (await hasManagedProviderCredential(
-		providerId,
-		organizationId,
-	))
-		? await hasManagedVideoCredential(
-				providerId,
-				defaultBaseUrl,
-				organizationId,
-				envVariant,
-			)
-		: hasProviderEnvironmentToken(providerId);
+	// credential is video-eligible — unless the organization's only ones are
+	// dedicated credentials that fall back to an env-only shared fleet.
+	const platformCanServe =
+		(await hasManagedVideoCredential(
+			providerId,
+			defaultBaseUrl,
+			organizationId,
+			envVariant,
+		)) ||
+		(!(await hasManagedProviderCredential(providerId, organizationId)) &&
+			hasProviderEnvironmentToken(providerId));
 	if (!platformCanServe) {
 		throw new HTTPException(400, {
 			message: `No provider key or environment token set for provider: ${providerId}. Please add the provider key in the settings or switch the project mode to credits or hybrid.`,
@@ -2336,17 +2390,24 @@ async function hasPlatformVideoConfiguration(
 	defaultBaseUrl: string | null,
 	organizationId: string,
 ): Promise<boolean> {
-	if (await hasManagedProviderCredential(providerId, organizationId)) {
-		const organization = await findOrganizationById(organizationId);
-		const variant = getLicensedOrganizationEnvVariant(organization);
-		return await hasManagedVideoCredential(
+	const organization = await findOrganizationById(organizationId);
+	const variant = getLicensedOrganizationEnvVariant(organization);
+	if (
+		await hasManagedVideoCredential(
 			providerId,
 			defaultBaseUrl,
 			organizationId,
 			variant,
-		);
+		)
+	) {
+		return true;
 	}
-	return hasVideoEnvConfiguration(providerId, defaultBaseUrl);
+	// The env vars count only when no managed credential supersedes them, which
+	// includes dedicated credentials that fall back to an env-only shared fleet.
+	return (
+		!(await hasManagedProviderCredential(providerId, organizationId)) &&
+		hasVideoEnvConfiguration(providerId, defaultBaseUrl)
+	);
 }
 
 function hasVideoEnvConfiguration(
@@ -4588,6 +4649,88 @@ function buildAlibabaWan3VideoRequest(
 	};
 }
 
+function buildAlibabaHappyHorseVideoRequest(
+	baseModelName: string,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	processedFirstFrame: ProcessedVideoImageInput | null,
+	processedReferenceImages: ProcessedVideoImageInput[],
+): Record<string, unknown> {
+	const task = processedFirstFrame
+		? "i2v"
+		: processedReferenceImages.length > 0
+			? "r2v"
+			: "t2v";
+	const media = processedFirstFrame
+		? [{ type: "first_frame", url: toDataUrl(processedFirstFrame) }]
+		: processedReferenceImages.map((image) => ({
+				type: "reference_image",
+				url: toDataUrl(image),
+			}));
+	return {
+		model: `${baseModelName}-${task}`,
+		input: {
+			prompt,
+			...(media.length > 0 && { media }),
+		},
+		parameters: {
+			resolution: videoSize.resolution.toUpperCase(),
+			// Image-to-video follows the first frame's aspect ratio.
+			...(task !== "i2v" && {
+				ratio: videoSize.orientation === "portrait" ? "9:16" : "16:9",
+			}),
+			duration: durationSeconds,
+			watermark: false,
+		},
+	};
+}
+
+function buildAlibabaVideoRequest(
+	upstreamModelName: string,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	includeAudio: boolean,
+	processedFirstFrame: ProcessedVideoImageInput | null,
+	processedLastFrame: ProcessedVideoImageInput | null,
+	processedReferenceImages: ProcessedVideoImageInput[],
+): Record<string, unknown> {
+	if (isAlibabaHappyHorseVideoModel(upstreamModelName)) {
+		return buildAlibabaHappyHorseVideoRequest(
+			upstreamModelName,
+			videoSize,
+			prompt,
+			durationSeconds,
+			processedFirstFrame,
+			processedReferenceImages,
+		);
+	}
+	// Wan 3.0 takes a resolution tier and ratio; older Wan models take a pixel size.
+	if (isAlibabaWan3VideoModel(upstreamModelName)) {
+		return buildAlibabaWan3VideoRequest(
+			upstreamModelName,
+			videoSize,
+			prompt,
+			durationSeconds,
+			includeAudio,
+			processedFirstFrame,
+			processedLastFrame,
+			processedReferenceImages,
+		);
+	}
+	return {
+		model: upstreamModelName,
+		input: {
+			prompt,
+		},
+		parameters: {
+			size: `${videoSize.width}*${videoSize.height}`,
+			duration: durationSeconds,
+		},
+	};
+}
+
 async function createAlibabaVideoJob(
 	providerContext: ProviderContext,
 	providerMapping: ProviderModelMapping,
@@ -4604,30 +4747,16 @@ async function createAlibabaVideoJob(
 	upstreamResponse: Record<string, unknown>;
 }> {
 	const upstreamModelName = providerMapping.externalId;
-	// Wan 3.0 takes a resolution tier and ratio; older Wan models take a pixel size.
-	const upstreamRequest: Record<string, unknown> = isAlibabaWan3VideoModel(
+	const upstreamRequest = buildAlibabaVideoRequest(
 		upstreamModelName,
-	)
-		? buildAlibabaWan3VideoRequest(
-				upstreamModelName,
-				videoSize,
-				prompt,
-				durationSeconds,
-				includeAudio,
-				processedFirstFrame,
-				processedLastFrame,
-				processedReferenceImages,
-			)
-		: {
-				model: upstreamModelName,
-				input: {
-					prompt,
-				},
-				parameters: {
-					size: `${videoSize.width}*${videoSize.height}`,
-					duration: durationSeconds,
-				},
-			};
+		videoSize,
+		prompt,
+		durationSeconds,
+		includeAudio,
+		processedFirstFrame,
+		processedLastFrame,
+		processedReferenceImages,
+	);
 
 	const upstreamUrl = joinUrl(
 		providerContext.baseUrl,
@@ -4673,7 +4802,7 @@ async function createAlibabaVideoJob(
 		{
 			...rawResponse,
 			task_id: taskId,
-			model: upstreamModelName,
+			model: upstreamRequest.model,
 			status: "queued",
 			duration: durationSeconds,
 		},
@@ -5340,7 +5469,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		});
 	}
 
-	const videoSize = getVideoSizeConfig(request.size);
+	const requestedVideoSize =
+		request.size === undefined ? undefined : getVideoSizeConfig(request.size);
 	const videoDurationSeconds = getVideoDurationSeconds(
 		modelInfo,
 		request.seconds,
@@ -5441,6 +5571,20 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		complianceModelInfo = { ...complianceModelInfo, providers };
 	}
 
+	// Omitted size and audio default to what the model's mappings can serve,
+	// so a minimal request works on every video model.
+	const defaultCandidateMappings = getCandidateVideoProviderMappings(
+		complianceModelInfo,
+		requestedProvider,
+	);
+	const videoSize =
+		requestedVideoSize ??
+		getVideoSizeConfig(
+			getDefaultVideoSize(defaultCandidateMappings, isSupportedVideoSize),
+		);
+	const includeAudio =
+		request.audio ?? getDefaultVideoAudio(defaultCandidateMappings);
+
 	const {
 		providerMapping,
 		providerContext,
@@ -5456,7 +5600,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		inputImageCount,
 		referenceVideoInputs.length,
 		referenceAudioInputs.length,
-		request.audio,
+		includeAudio,
 		project,
 		organization.id,
 		requestId,
@@ -5798,7 +5942,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					videoSize,
 					request.prompt,
 					videoDurationSeconds,
-					request.audio,
+					includeAudio,
 					inputMode,
 					firstFrameInput,
 					lastFrameInput,
@@ -6157,7 +6301,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 });
 
 videos.openapi(getVideo, async (c): Promise<any> => {
-	const context = await requireRequestContext(c);
+	const context = await requireRequestContext(c, {
+		enforceProjectBudget: false,
+	});
 	const { video_id: videoId } = c.req.valid("param");
 	const job = await requireVideoJobForProject(context, videoId);
 	return c.json(await serializeVideoJob(job));
@@ -6247,7 +6393,9 @@ videos.openapi(getVideoLogContent, async (c) => {
 });
 
 videos.openapi(getVideoContent, async (c) => {
-	const context = await requireRequestContext(c);
+	const context = await requireRequestContext(c, {
+		enforceProjectBudget: false,
+	});
 	const { video_id: videoId } = c.req.valid("param");
 	const job = await requireVideoJobForProject(context, videoId);
 	return await streamVideoJobContent(job, c.req.raw.headers);

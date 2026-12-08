@@ -12,6 +12,7 @@ export * from "./models-directory/all-models";
 export * from "./models-directory/api-types";
 export * from "./models-directory/default-provider-mapping";
 export * from "./models-directory/format";
+export * from "./models-directory/inference-location";
 export * from "./models-directory/model-card";
 export * from "./models-directory/model-category-filters";
 export * from "./models-directory/model-code-example-dialog";

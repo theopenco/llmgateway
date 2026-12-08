@@ -1,3 +1,4 @@
+import { alephAlphaModels } from "./models/aleph-alpha.js";
 import { alibabaModels } from "./models/alibaba.js";
 import { amazonModels } from "./models/amazon.js";
 import { anthropicModels } from "./models/anthropic.js";
@@ -245,6 +246,16 @@ export interface ProviderRegion {
 	 * When unset, 1-hour writes fall back to `cacheWriteInputPrice`.
 	 */
 	cacheWriteInputPrice1h?: Price;
+	/**
+	 * Price per audio input token in USD for this region.
+	 * When absent, falls back to the mapping-level inputAudioPrice.
+	 */
+	inputAudioPrice?: Price;
+	/**
+	 * Price per cached audio input token in USD for this region.
+	 * When absent, falls back to the mapping-level cachedInputAudioPrice.
+	 */
+	cachedInputAudioPrice?: Price;
 	/**
 	 * Context-length based pricing tiers for this region.
 	 * When absent, falls back to the mapping-level pricingTiers.
@@ -1175,6 +1186,7 @@ export const models = [
 	...minimaxModels,
 	...moonshotModels,
 	...alibabaModels,
+	...alephAlphaModels,
 	...atlascloudModels,
 	...atriaModels,
 	...baaiModels,

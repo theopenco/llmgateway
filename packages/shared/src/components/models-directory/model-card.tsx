@@ -68,6 +68,12 @@ import {
 	formatPerUnitPrice,
 } from "./format";
 import {
+	InferenceLocationBadge,
+	isEuMapping,
+	mappingInferenceLocation,
+	mappingRegionLabel,
+} from "./inference-location";
+import {
 	BATCH_DOCS_URL,
 	batchSupportDescription,
 	getMappingCapabilities,
@@ -441,6 +447,14 @@ export function ModelCard({
 									<Gem className="h-2.5 w-2.5" />
 									Premium
 								</Badge>
+							)}
+							{model.providerDetails.some(({ provider }) =>
+								isEuMapping(provider),
+							) && (
+								<InferenceLocationBadge
+									location="eu"
+									className="h-5 px-1.5 text-[10px]"
+								/>
 							)}
 							{bestDiscount > 0 && (
 								<Badge className="text-[10px] px-2 py-0.5 font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
@@ -965,28 +979,44 @@ export function ProviderSection({
 			</div>
 
 			{/* Region tabs (if applicable) */}
-			{hasRegions && mappings.length > 1 && (
+			{hasRegions && (
 				<div className="flex items-center gap-0.5 px-3 py-1.5 border-b border-border/30 bg-muted/30 overflow-x-auto">
 					<Globe className="h-3 w-3 text-muted-foreground/50 shrink-0 mr-1" />
-					{mappings.map((mapping, idx) => (
-						<button
-							key={`${mapping.providerId}-${mapping.region ?? "default"}-${idx}`}
-							type="button"
-							aria-pressed={activeMapping === mapping}
-							onClick={(e) => {
-								e.stopPropagation();
-								setSelectedRegion(mapping.region ?? null);
-							}}
-							className={cn(
-								"px-2 py-1 rounded text-[10px] font-medium transition-colors whitespace-nowrap",
-								activeMapping === mapping
-									? "bg-background text-foreground shadow-sm border border-border/50"
-									: "text-muted-foreground hover:text-foreground",
-							)}
+					{mappings.length > 1 ? (
+						mappings.map((mapping, idx) => (
+							<button
+								key={`${mapping.providerId}-${mapping.region ?? "default"}-${idx}`}
+								type="button"
+								aria-pressed={activeMapping === mapping}
+								title={mapping.region ?? undefined}
+								onClick={(e) => {
+									e.stopPropagation();
+									setSelectedRegion(mapping.region ?? null);
+								}}
+								className={cn(
+									"inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium transition-colors whitespace-nowrap",
+									activeMapping === mapping
+										? "bg-background text-foreground shadow-sm border border-border/50"
+										: "text-muted-foreground hover:text-foreground",
+								)}
+							>
+								{mappingRegionLabel(mapping) ?? "Default"}
+								<InferenceLocationBadge
+									location={mappingInferenceLocation(mapping)}
+								/>
+							</button>
+						))
+					) : (
+						<span
+							className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium text-foreground whitespace-nowrap"
+							title={activeMapping.region ?? undefined}
 						>
-							{mapping.region ?? "Default"}
-						</button>
-					))}
+							{mappingRegionLabel(activeMapping)}
+							<InferenceLocationBadge
+								location={mappingInferenceLocation(activeMapping)}
+							/>
+						</span>
+					)}
 				</div>
 			)}
 

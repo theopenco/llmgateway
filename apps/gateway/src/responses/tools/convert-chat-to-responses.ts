@@ -125,10 +125,17 @@ export interface ResponsesApiResponse {
 	object: "response";
 	created_at: number;
 	completed_at: number | null;
-	status: "completed" | "incomplete" | "failed" | "in_progress";
+	status:
+		| "completed"
+		| "incomplete"
+		| "failed"
+		| "in_progress"
+		| "queued"
+		| "cancelled";
 	incomplete_details: { reason: string } | null;
 	model: string;
 	previous_response_id: string | null;
+	conversation?: { id: string };
 	instructions: string | null;
 	output: ResponsesApiOutput[];
 	error: { code: string; message: string } | null;
@@ -165,6 +172,7 @@ export interface ResponsesApiResponse {
  */
 export interface ResponsesEchoRequest {
 	previous_response_id?: string;
+	conversation?: { id: string };
 	instructions?: string;
 	tools?: unknown[];
 	tool_choice?: unknown;
@@ -362,6 +370,22 @@ export function buildWebSearchCallItem(
 	};
 }
 
+const DATA_IMAGE_HEADER = /^data:image\/[\w+.-]+;base64$/;
+
+/**
+ * The base64 payload of an image data URL, or null. Generated images run to
+ * several megabytes, so split on the comma rather than capturing the payload
+ * with a regex, which exhausts the stack on inputs that size.
+ */
+export function getDataImageBase64(url: string): string | null {
+	const comma = url.indexOf(",");
+	if (comma === -1 || !DATA_IMAGE_HEADER.test(url.slice(0, comma))) {
+		return null;
+	}
+	const base64 = url.slice(comma + 1);
+	return base64.length > 0 ? base64 : null;
+}
+
 /**
  * Converts a chat completions response to Responses API format.
  */
@@ -523,15 +547,15 @@ export function convertChatResponseToResponses(
 		if (typeof url !== "string") {
 			continue;
 		}
-		const match = url.match(/^data:image\/[\w+.-]+;base64,(.+)$/s);
-		if (!match) {
+		const base64 = getDataImageBase64(url);
+		if (!base64) {
 			continue;
 		}
 		output.push({
 			type: "image_generation_call",
 			id: `ig_${shortid(24)}`,
 			status: "completed",
-			result: match[1],
+			result: base64,
 		});
 	}
 
@@ -586,6 +610,9 @@ export function convertChatResponseToResponses(
 				: null,
 		model: chatResponse.model ?? requestedModel,
 		previous_response_id: request?.previous_response_id ?? null,
+		...(request?.conversation && {
+			conversation: { id: request.conversation.id },
+		}),
 		instructions: request?.instructions ?? null,
 		output,
 		error: null,

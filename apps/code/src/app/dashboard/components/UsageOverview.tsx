@@ -359,7 +359,7 @@ export default function UsageOverview({
 
 			{/* Metrics strip — scoped to the current billing cycle so they
 			    reconcile with the usage bar above. */}
-			<div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+			<div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
 				<MetricCard
 					label={`Spend ${cycleLengthLabel}`}
 					value={`$${creditsUsed.toFixed(2)}`}

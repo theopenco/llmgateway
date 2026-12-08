@@ -22,6 +22,8 @@ export interface PathRateLimitConfig {
 	 * catch-all entry for the same prefix.
 	 */
 	method?: "POST";
+	/** Only the prefix itself matches, not the paths below it. */
+	exact?: boolean;
 	/** Default requests per minute for regular (pay-as-you-go) orgs. */
 	defaultRpm: number;
 	/** Default requests per minute for dev ("devpass") plan orgs. */
@@ -50,9 +52,38 @@ export const PATH_RATE_LIMITS: readonly PathRateLimitConfig[] = [
 		devDefaultRpm: 120,
 		chatDefaultRpm: 60,
 	},
+	// Only creating a response (or compacting one) is inference. Reads, input
+	// item listings, deletes and cancels of stored responses get their own
+	// bucket, so polling a background response does not spend the inference
+	// budget and an org at its concurrency limit can still cancel.
 	{
 		key: "responses",
 		prefix: "/v1/responses",
+		method: "POST",
+		exact: true,
+		defaultRpm: 600,
+		devDefaultRpm: 120,
+		chatDefaultRpm: 60,
+	},
+	{
+		key: "responses",
+		prefix: "/v1/responses/compact",
+		method: "POST",
+		exact: true,
+		defaultRpm: 600,
+		devDefaultRpm: 120,
+		chatDefaultRpm: 60,
+	},
+	{
+		key: "responses_stored",
+		prefix: "/v1/responses",
+		defaultRpm: 1200,
+		devDefaultRpm: 120,
+		chatDefaultRpm: 120,
+	},
+	{
+		key: "conversations",
+		prefix: "/v1/conversations",
 		defaultRpm: 600,
 		devDefaultRpm: 120,
 		chatDefaultRpm: 60,
@@ -646,7 +677,10 @@ export function resolvePathRateLimit(
 		if (config.method && config.method !== method) {
 			continue;
 		}
-		if (path === config.prefix || path.startsWith(`${config.prefix}/`)) {
+		if (
+			path === config.prefix ||
+			(!config.exact && path.startsWith(`${config.prefix}/`))
+		) {
 			return config;
 		}
 	}

@@ -112,6 +112,14 @@ import {
 	formatPerSecondPriceLabel,
 	formatPerUnitPrice,
 } from "./format";
+import {
+	InferenceLocationBadge,
+	isEuMapping,
+	mappingInferenceLocation,
+	parseRegionFilter,
+	REGION_FILTER_LABELS,
+	REGION_FILTERS,
+} from "./inference-location";
 import { hasBatchSupport } from "./mapping-capabilities";
 import { ModelCard } from "./model-card";
 import { applyCategoryFilter } from "./model-category-filters";
@@ -502,8 +510,8 @@ function formatPrice(
 	if (discountNum > 0) {
 		const discountedPrice = (priceNum * 1e6 * (1 - discountNum)).toFixed(2);
 		return (
-			<div className="flex flex-col items-end">
-				<div className="flex items-center gap-1">
+			<div className="flex max-w-full flex-col items-end">
+				<div className="flex flex-wrap items-center justify-end gap-x-1">
 					<span className="line-through text-muted-foreground text-xs">
 						${originalPrice}
 					</span>
@@ -647,6 +655,9 @@ const ModelTableRow = React.memo(
 										</span>
 									)}
 								</Link>
+							)}
+							{isEuMapping(row.provider) && (
+								<InferenceLocationBadge location="eu" />
 							)}
 							{isCustom && (
 								<Badge
@@ -1451,6 +1462,7 @@ export function AllModels({
 				searchParams.get("deactivated") === "true" &&
 				getStatusFilterFromUrl(searchParams) === null,
 			source: searchParams.get("source") ?? "all",
+			region: parseRegionFilter(searchParams.get("region")),
 			eligibleOnly: searchParams.get("eligibility") === "eligible",
 			inputPrice: {
 				min: searchParams.get("inputPriceMin") ?? "",
@@ -1472,7 +1484,8 @@ export function AllModels({
 	});
 
 	// Same-page links (e.g. the Lounge plan lists on /models) change the query
-	// without remounting, so follow the URL for the Lounge plan and panel.
+	// without remounting, so follow the URL for the Lounge plan, region and
+	// panel.
 	const urlLoungePlan = showLoungePlanFilter
 		? (searchParams.get("lounge") ?? "all")
 		: "all";
@@ -1484,6 +1497,12 @@ export function AllModels({
 				: { ...prev, loungePlan: urlLoungePlan },
 		);
 	}, [urlLoungePlan]);
+	const urlRegion = parseRegionFilter(searchParams.get("region"));
+	useEffect(() => {
+		setFilters((prev) =>
+			prev.region === urlRegion ? prev : { ...prev, region: urlRegion },
+		);
+	}, [urlRegion]);
 	useEffect(() => {
 		if (urlShowFilters) {
 			setShowFilters(true);
@@ -1640,7 +1659,10 @@ export function AllModels({
 			.map((model) => {
 				// Filter out deprecated provider mappings, plus deactivated ones
 				// unless the visitor opted into seeing them; with a status chip
-				// active only mappings of exactly that status remain
+				// active only mappings of exactly that status remain.
+				// The region filter and the EU category keep only deployments in
+				// that location, so a model stays listed, and a provider counted,
+				// only through a mapping that runs there.
 				const visibleMappings = model.mappings.filter(
 					(mapping) =>
 						providerRowPassesFilters(model, mapping, {
@@ -1676,7 +1698,10 @@ export function AllModels({
 								eligibleOnly: filters.eligibleOnly,
 							},
 							now,
-						),
+						) &&
+						(filters.region === "all" ||
+							mappingInferenceLocation(mapping) === filters.region) &&
+						(categoryFilter !== "eu" || isEuMapping(mapping)),
 				);
 
 				return {
@@ -2076,6 +2101,7 @@ export function AllModels({
 		filters.status !== null ||
 		filters.showDeactivated ||
 		(filters.source && filters.source !== "all") ||
+		filters.region !== "all" ||
 		filters.eligibleOnly ||
 		filters.inputPrice.min ||
 		filters.inputPrice.max ||
@@ -2257,6 +2283,7 @@ export function AllModels({
 			status: null,
 			showDeactivated: false,
 			source: "all",
+			region: "all",
 			eligibleOnly: false,
 			inputPrice: { min: "", max: "" },
 			outputPrice: { min: "", max: "" },
@@ -2279,6 +2306,7 @@ export function AllModels({
 			status: undefined,
 			deactivated: undefined,
 			source: undefined,
+			region: undefined,
 			eligibility: undefined,
 			inputPriceMin: undefined,
 			inputPriceMax: undefined,
@@ -2739,6 +2767,36 @@ export function AllModels({
 										</SelectItem>
 									);
 								})}
+							</SelectContent>
+						</Select>
+
+						<div className="font-medium text-sm">Region</div>
+						<Select
+							value={filters.region}
+							onValueChange={(value) => {
+								const region = parseRegionFilter(value);
+								setFilters((prev) => ({ ...prev, region }));
+								updateUrlWithFilters({
+									region: region === "all" ? undefined : region,
+									page: undefined,
+								});
+							}}
+						>
+							<SelectTrigger className="w-full" aria-label="Region">
+								<SelectValue placeholder="All regions" />
+							</SelectTrigger>
+							<SelectContent>
+								<SelectItem value="all">
+									<div className="flex items-center gap-2">
+										<Globe className="h-4 w-4 text-muted-foreground" />
+										All regions
+									</div>
+								</SelectItem>
+								{REGION_FILTERS.map((region) => (
+									<SelectItem key={region} value={region}>
+										{REGION_FILTER_LABELS[region]}
+									</SelectItem>
+								))}
 							</SelectContent>
 						</Select>
 
@@ -3203,10 +3261,15 @@ export function AllModels({
 				<div
 					className={cn("container mx-auto px-4 pb-8 space-y-6", {
 						"pt-40": children,
+						"px-0 sm:px-4": hideHeader,
 					})}
 				>
 					<TooltipProvider delayDuration={300} skipDelayDuration={100}>
-						<div className="container mx-auto py-8 space-y-6">
+						<div
+							className={cn("container mx-auto py-8 space-y-6", {
+								"py-4 sm:py-8": hideHeader,
+							})}
+						>
 							{!hideHeader && (
 								<div className="flex items-start md:items-center justify-between flex-col md:flex-row gap-4">
 									<div>
@@ -3291,6 +3354,7 @@ export function AllModels({
 													filters.status ? 1 : 0,
 													filters.showDeactivated ? 1 : 0,
 													filters.source && filters.source !== "all" ? 1 : 0,
+													filters.region !== "all" ? 1 : 0,
 													filters.eligibleOnly ? 1 : 0,
 													[
 														filters.inputPrice.min,

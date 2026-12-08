@@ -8,6 +8,11 @@ import {
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
 import {
+	filterEuResidentCandidates,
+	isEuGatewayMode,
+	isEuResidentCandidate,
+} from "@/lib/eu-mode.js";
+import {
 	filterAccessibleModels,
 	getModelsAccess,
 } from "@/models/model-access.js";
@@ -27,10 +32,17 @@ import {
 	type PricingTier,
 	type ProviderModelMapping,
 	type ModelDefinition,
+	getInferenceLocation,
+	INFERENCE_LOCATIONS,
 } from "@llmgateway/models";
 
 import type { ServerTypes } from "@/vars.js";
 import type { RouteConfig } from "@hono/zod-openapi";
+
+const inferenceLocationSchema = z.enum(INFERENCE_LOCATIONS).openapi({
+	description:
+		"Where the deployment runs inference. `global` means no geographic guarantee.",
+});
 
 export const modelsApi = new OpenAPIHono<ServerTypes>();
 
@@ -127,6 +139,7 @@ const regionSchema = z.object({
 	context_length: z.number().optional(),
 	max_output: z.number().optional(),
 	streaming: z.union([z.boolean(), z.literal("only")]),
+	inference_location: inferenceLocationSchema,
 });
 
 const serviceTierSchema = z.object({
@@ -247,6 +260,10 @@ const modelSchema = z.object({
 			regions: z.array(regionSchema).optional().openapi({
 				description:
 					"Regional deployments with their effective pricing and limits, which replace the base values on this entry when that region serves the request.",
+			}),
+			inference_locations: z.array(inferenceLocationSchema).openapi({
+				description:
+					"Distinct inference locations of this entry and its `regions`. A request without a region suffix counts as `global`.",
 			}),
 			service_tiers: z.array(serviceTierSchema).optional(),
 			service_tier_regions: z.array(z.string()).optional().openapi({
@@ -490,8 +507,21 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 				}))
 			: allCatalogueModels;
 
+		// EU mode lists only mappings with an EU-resident deployment (their
+		// non-EU regions are dropped in serializeProviderMapping).
+		const regionFilteredModels = isEuGatewayMode()
+			? trainingFilteredModels.map((model: ModelDefinition) => ({
+					...model,
+					providers: model.providers.filter((provider) =>
+						expandProviderRegions(provider).some((mapping) =>
+							isEuResidentCandidate(mapping),
+						),
+					),
+				}))
+			: trainingFilteredModels;
+
 		// Filter models based on deactivation and deprecation status of their provider mappings
-		let filteredModels = trainingFilteredModels.filter(
+		let filteredModels = regionFilteredModels.filter(
 			(model: ModelDefinition) => {
 				// Every mapping belonged to a listing that is out of service.
 				if (model.providers.length === 0) {
@@ -840,7 +870,10 @@ function serializeProviderMapping(
 			multiplier: provider.serviceTierMultipliers?.[tier.id] ?? tier.multiplier,
 			description: tier.description,
 		}));
-	const regions = expandProviderRegions(provider).slice(1);
+	const allExpanded = expandProviderRegions(provider);
+	const regions = filterEuResidentCandidates(allExpanded.slice(1));
+	// EU mode: only EU-resident deployments (the region-less root never is).
+	const expanded = filterEuResidentCandidates(allExpanded);
 
 	return {
 		providerId: provider.providerId,
@@ -875,8 +908,19 @@ function serializeProviderMapping(
 						context_length: region.contextSize,
 						max_output: region.maxOutput,
 						streaming: region.streaming,
+						inference_location: getInferenceLocation(
+							region.providerId,
+							region.region,
+						),
 					}))
 				: undefined,
+		inference_locations: [
+			...new Set(
+				expanded.map((entry) =>
+					getInferenceLocation(entry.providerId, entry.region),
+				),
+			),
+		],
 		service_tiers: serviceTiers.length > 0 ? serviceTiers : undefined,
 		service_tier_regions:
 			serviceTiers.length > 0 && provider.serviceTierRegions?.length
@@ -1167,12 +1211,13 @@ function getSupportedParametersFromModel(model: ModelDefinition): string[] {
 	const isAnthropicModel = model.family === "anthropic";
 
 	// Default common parameters that most models support
-	// Note: frequency_penalty and presence_penalty are NOT supported by Anthropic's Messages API
+	// Note: frequency_penalty, presence_penalty and seed are NOT supported by Anthropic's Messages API
 	const defaultCommonParams = isAnthropicModel
 		? [
 				"temperature",
 				"max_tokens",
 				"top_p",
+				"stop",
 				"response_format",
 				"tools",
 				"tool_choice",
@@ -1183,13 +1228,22 @@ function getSupportedParametersFromModel(model: ModelDefinition): string[] {
 				"top_p",
 				"frequency_penalty",
 				"presence_penalty",
+				"stop",
+				"seed",
 				"response_format",
 				"tools",
 				"tool_choice",
 			];
 
+	// The Responses API has no stop/seed, so mappings routed there drop them.
+	const routesToResponsesApi = model.providers.some(
+		(p) => p?.supportsResponsesApi === true,
+	);
+
 	// If no provider has explicit supported parameters, return defaults
-	const params = [...defaultCommonParams];
+	const params = defaultCommonParams.filter(
+		(param) => !routesToResponsesApi || (param !== "stop" && param !== "seed"),
+	);
 	if (model.providers.some((p) => p?.reasoning)) {
 		params.push("reasoning");
 	}

@@ -1,5 +1,7 @@
 import { discountFraction } from "@/lib/discount";
 
+import { isEuMapping } from "./inference-location";
+
 import type { ApiModel, ApiModelProviderMapping } from "./api-types";
 
 export type CategoryFilterModel = Pick<
@@ -9,6 +11,8 @@ export type CategoryFilterModel = Pick<
 
 export type CategoryFilterMapping = Pick<
 	ApiModelProviderMapping,
+	| "providerId"
+	| "region"
 	| "vision"
 	| "webSearch"
 	| "reasoning"
@@ -17,7 +21,8 @@ export type CategoryFilterMapping = Pick<
 	| "contextSize"
 	| "inputPrice"
 	| "outputPrice"
->;
+> &
+	Partial<Pick<ApiModelProviderMapping, "inferenceLocation">>;
 
 export type ModelCategoryFilter =
 	| "text"
@@ -38,10 +43,12 @@ export type ModelCategoryFilter =
 	| "math"
 	| "cyber-security"
 	| "reverse-engineering"
+	| "healthcare"
 	| "long-context"
 	| "cheapest"
 	| "open-source"
-	| "premium";
+	| "premium"
+	| "eu";
 
 export const LONG_CONTEXT_MIN_TOKENS = 200_000;
 export const CHEAPEST_MAX_INPUT_PRICE_PER_M = 0.2;
@@ -54,7 +61,8 @@ export const curatedCategoryModelIds: Record<
 	| "translation"
 	| "math"
 	| "cyber-security"
-	| "reverse-engineering",
+	| "reverse-engineering"
+	| "healthcare",
 	ReadonlySet<string>
 > = {
 	roleplay: new Set([
@@ -72,10 +80,8 @@ export const curatedCategoryModelIds: Record<
 		"glm-5",
 		"glm-5.2",
 		"minimax-m3",
-		"minimax-text-01",
 		"mistral-large-2512",
 		"mistral-small-2506",
-		"llama-4-maverick-17b-instruct",
 		"claude-sonnet-5-5",
 		"claude-sonnet-5",
 		"claude-opus-4-8",
@@ -103,7 +109,6 @@ export const curatedCategoryModelIds: Record<
 		"gemini-pro-latest",
 		"gemini-3.1-pro-preview",
 		"gemini-3.5-flash",
-		"grok-build-0-1",
 		"grok-4-3",
 		"kimi-k3.1-pro",
 		"kimi-k3.1-pro-highspeed",
@@ -144,7 +149,6 @@ export const curatedCategoryModelIds: Record<
 		"glm-5.2",
 		"mistral-large-2512",
 		"grok-4-3",
-		"llama-4-maverick-17b-instruct",
 		"qwen3.7-max",
 	]),
 	translation: new Set([
@@ -205,7 +209,6 @@ export const curatedCategoryModelIds: Record<
 		"gemini-3.1-pro-preview",
 		"gemini-3.5-flash",
 		"grok-4-3",
-		"grok-build-0-1",
 		"deepseek-v4-pro",
 		"deepseek-v4.1-flash",
 		"deepseek-v4.1-flash-1017",
@@ -239,10 +242,29 @@ export const curatedCategoryModelIds: Record<
 		"minimax-m2.7",
 		"mimo-v2.6-pro",
 		"grok-4-3",
-		"grok-build-0-1",
 		"gemini-3.1-pro-preview",
 		"gpt-5.3-codex",
 		"claude-opus-4-8",
+	]),
+	// Clinical and life-science text work: frontier models for reasoning over
+	// long records and literature, small models for high-volume summarising,
+	// and open-weight models for teams that must run inference themselves.
+	healthcare: new Set([
+		"claude-opus-4-8",
+		"claude-sonnet-5-5",
+		"claude-haiku-5-5",
+		"gpt-5.5",
+		"gpt-6-sol",
+		"gpt-5.4-mini",
+		"gemini-3.1-pro-preview",
+		"gemini-3.6-flash",
+		"gemini-3.5-flash",
+		"gemma-4-31b-it",
+		"gemma-4-26b-a4b-it",
+		"gpt-oss-120b",
+		"deepseek-v4-pro",
+		"qwen3.7-max",
+		"mistral-large-2512",
 	]),
 };
 
@@ -374,6 +396,7 @@ export function applyCategoryFilter(
 		case "math":
 		case "cyber-security":
 		case "reverse-engineering":
+		case "healthcare":
 			return curatedCategoryModelIds[categoryFilter].has(model.id);
 		case "long-context":
 			return (
@@ -394,6 +417,8 @@ export function applyCategoryFilter(
 			);
 		case "premium":
 			return model.premium;
+		case "eu":
+			return mappings.some(isEuMapping);
 		default:
 			return true;
 	}

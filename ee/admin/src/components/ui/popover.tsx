@@ -14,6 +14,7 @@ const PopoverContent = ({
 	className,
 	align = "center",
 	sideOffset = 4,
+	collisionPadding = 8,
 	...props
 }: React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Content> & {
 	ref?: React.RefObject<React.ElementRef<
@@ -25,8 +26,9 @@ const PopoverContent = ({
 			ref={ref}
 			align={align}
 			sideOffset={sideOffset}
+			collisionPadding={collisionPadding}
 			className={cn(
-				"z-50 w-72 rounded-md border bg-popover p-2 text-popover-foreground shadow-md outline-none",
+				"z-50 w-72 max-w-[calc(100vw-1rem)] rounded-md border bg-popover p-2 text-popover-foreground shadow-md outline-none",
 				"data-[state=open]:animate-in data-[state=closed]:animate-out",
 				"data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
 				"data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",

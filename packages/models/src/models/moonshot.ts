@@ -559,6 +559,8 @@ export const moonshotModels = [
 			{
 				providerId: "tencent",
 				externalId: "kimi-k2.6",
+				deprecatedAt: new Date("2026-12-07"),
+				deactivatedAt: new Date("2027-01-06T16:00:00Z"),
 				inputPrice: "0.858e-6",
 				cachedInputPrice: "0.145e-6",
 				outputPrice: "3.566e-6",
@@ -623,6 +625,7 @@ export const moonshotModels = [
 			{
 				providerId: "novita",
 				externalId: "moonshotai/kimi-k2.7-code",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.95e-6",
 				cachedInputPrice: "0.19e-6",
 				outputPrice: "4.0e-6",
@@ -666,6 +669,8 @@ export const moonshotModels = [
 			{
 				providerId: "tencent",
 				externalId: "kimi-k2.7-code",
+				deprecatedAt: new Date("2026-12-07"),
+				deactivatedAt: new Date("2027-01-06T16:00:00Z"),
 				inputPrice: "0.95e-6",
 				cachedInputPrice: "0.19e-6",
 				outputPrice: "4.0e-6",
@@ -774,6 +779,8 @@ export const moonshotModels = [
 			{
 				providerId: "tencent",
 				externalId: "kimi-k2.7-code-highspeed",
+				deprecatedAt: new Date("2026-12-07"),
+				deactivatedAt: new Date("2027-01-06T16:00:00Z"),
 				inputPrice: "1.9e-6",
 				cachedInputPrice: "0.38e-6",
 				outputPrice: "8e-6",
