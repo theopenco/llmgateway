@@ -2403,7 +2403,10 @@ describe("handleChargeRefunded — dev plan refund tracking", () => {
 		);
 
 		const refunds = await db.query.transaction.findMany({
-			where: { organizationId: { eq: ORG_ID }, type: { eq: "credit_refund" } },
+			where: {
+				organizationId: { eq: ORG_ID },
+				type: { eq: "subscription_refund" },
+			},
 			orderBy: { createdAt: "asc" },
 		});
 		expect(refunds.map((r) => [r.stripeRefundId, r.amount])).toEqual([
