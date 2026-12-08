@@ -21,6 +21,11 @@ import {
 import { metricsApp } from "./metrics-app.js";
 import { posthog } from "./posthog.js";
 import { attachRealtimeServer } from "./realtime/server.js";
+import {
+	abortBackgroundRuns,
+	backgroundRunCount,
+	waitForBackgroundRuns,
+} from "./responses/background.js";
 
 import type { RealtimeServer } from "./realtime/server.js";
 import type { ServerType } from "@hono/node-server";
@@ -268,6 +273,25 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 			logger.info("Closing metrics server");
 			await closeServer(metricsServer, remainingDrainMs());
 			logger.info("Metrics server closed");
+		}
+
+		// Background responses outlive the request that queued them and may run
+		// for the whole gateway timeout, past the pod's termination grace period.
+		// Let them run until the drain deadline, then interrupt the rest while
+		// the grace period still leaves a minute: the chat handler logs and bills
+		// each interrupted call as cancelled, and the run stores its response as
+		// failed, before the pending-work drain below waits for both. Waiting
+		// any longer would let the orchestrator's SIGKILL lose that work.
+		if (backgroundRunCount() > 0) {
+			logger.info("Waiting for background responses", {
+				running: backgroundRunCount(),
+				waitMs: remainingDrainMs(),
+			});
+			if ((await waitForBackgroundRuns(remainingDrainMs())) > 0) {
+				logger.warn("Interrupting background responses", {
+					interrupted: abortBackgroundRuns(),
+				});
+			}
 		}
 
 		// Handlers whose client disconnected (or hung up right after [DONE])

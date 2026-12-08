@@ -205,6 +205,7 @@ function buildResponsePayload(
 				: null,
 		model: state.model,
 		previous_response_id: req?.previous_response_id ?? null,
+		...(req?.conversation && { conversation: { id: req.conversation.id } }),
 		instructions: req?.instructions ?? null,
 		output,
 		error: overrides.error ?? null,
@@ -264,6 +265,19 @@ export function createResponseCreatedEvent(state: StreamingState): SSEEvent {
 		type: "response.created",
 		response: buildResponsePayload(state, { status: "in_progress" }),
 	});
+}
+
+/**
+ * The response object a background request answers with before it runs.
+ */
+export function createQueuedResponse(
+	state: StreamingState,
+): Record<string, unknown> {
+	return {
+		...buildResponsePayload(state, { status: "in_progress" }),
+		status: "queued",
+		usage: null,
+	};
 }
 
 /**
