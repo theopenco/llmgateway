@@ -2028,7 +2028,11 @@ export async function backfillHourlyHistoryIfNeeded(
 	let usageComplete = true;
 	for (const ms of hours) {
 		const usage = !done.has(`hourly-usage:${ms}`);
-		const diagnostics = ms >= getLogRetentionCutoff().getTime();
+		// An unsettled hour's diagnostics wait for the minutely pass to run them
+		// once, so a restart does not rescan it early.
+		const diagnostics =
+			ms >= getLogRetentionCutoff().getTime() &&
+			ms + ONE_HOUR_MS + HOURLY_SETTLE_MS <= Date.now();
 		const routing = diagnostics && !done.has(`routing:${ms}`);
 		const contentFilter = diagnostics && !done.has(`content-filter:${ms}`);
 		if (!usage && !routing && !contentFilter) {

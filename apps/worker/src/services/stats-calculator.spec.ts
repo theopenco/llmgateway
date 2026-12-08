@@ -3426,6 +3426,25 @@ describe("stats-calculator", () => {
 			).toBe(true);
 		});
 
+		it("leaves an unsettled hour's diagnostics to the minutely pass", async () => {
+			vi.setSystemTime(new Date("2024-01-01T12:02:00Z"));
+			await db.insert(modelHistory).values({
+				modelId: "gpt-4",
+				minuteTimestamp: new Date("2024-01-01T11:30:00Z"),
+			});
+			const routing = vi.spyOn(
+				routingTelemetry,
+				"calculateRoutingTelemetryForHour",
+			);
+			const content = vi.spyOn(
+				contentFilterStats,
+				"calculateContentFilterStatsForHour",
+			);
+			await backfillHourlyHistoryIfNeeded();
+			expect(routing).not.toHaveBeenCalled();
+			expect(content).not.toHaveBeenCalled();
+		});
+
 		it("resets aged-out catalogue counters without repeating idle updates", async () => {
 			await insertRequest("expiring", new Date("2024-01-01T12:29:00Z"));
 			await calculateMinutelyHistory();

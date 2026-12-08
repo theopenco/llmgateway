@@ -185,6 +185,7 @@ const TENANT_STATS_BYOK_SPLIT_BACKFILL_LOCK_KEY =
 	"tenant_stats_byok_split_backfill";
 const PROJECT_STATS_LOCK_KEY = "project_stats_refresh";
 const HOURLY_HISTORY_LOCK_KEY = "hourly_history";
+const HOURLY_HISTORY_LEASE_RENEW_MS = 60 * 1000;
 const LOCK_DURATION_MINUTES = 5;
 const MODEL_SYNC_LOCK_WAIT_MS = LOCK_DURATION_MINUTES * 60 * 1000;
 // LLM SDK: emit a wallet.low_balance webhook when a wallet's balance
@@ -2574,9 +2575,26 @@ async function calculateHourlyHistoryExclusive() {
 	if (!leaseId) {
 		return;
 	}
+	// A pass over a busy hour can outlive the lock duration.
+	const renew = setInterval(() => {
+		touchLease(leaseId).then(
+			(held) => {
+				if (!held) {
+					logger.warn("Lost the hourly history lease mid-pass");
+				}
+			},
+			(error: unknown) => {
+				logger.error(
+					"Failed to renew the hourly history lease",
+					error instanceof Error ? error : new Error(String(error)),
+				);
+			},
+		);
+	}, HOURLY_HISTORY_LEASE_RENEW_MS);
 	try {
 		await calculateHourlyHistory();
 	} finally {
+		clearInterval(renew);
 		await releaseLease(leaseId);
 	}
 }
