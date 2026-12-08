@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LOG_QUEUE, publishToQueue, redisClient } from "@llmgateway/cache";
 import { db, inArray, log } from "@llmgateway/db";
 import { logPersistLag } from "@llmgateway/instrumentation";
+import { logger } from "@llmgateway/logger";
 
 import { logInsertCircuit, processLogQueue } from "./worker.js";
 
@@ -87,6 +88,77 @@ describe("processLogQueue", () => {
 		expect(rows.find((row) => row.id === unsetId)).toMatchObject({
 			maxTokens: null,
 			reasoningMaxTokens: null,
+		});
+	});
+
+	it("inserts non-billable logs already processed and still emits their log-process line", async () => {
+		const baseLog: LogInsertData = {
+			requestId: "request-id",
+			organizationId: "org-id",
+			projectId: "project-id",
+			apiKeyId: "api-key-id",
+			duration: 0,
+			requestedModel: "unknown",
+			usedModel: "unknown",
+			usedProvider: "llmgateway",
+			responseSize: 0,
+			mode: "credits",
+			usedMode: "credits",
+		};
+		const rejectedId = randomUUID();
+		const billedId = randomUUID();
+		const storageId = randomUUID();
+		const realtimeId = randomUUID();
+		logIds.push(rejectedId, billedId, storageId, realtimeId);
+		await publishToQueue(LOG_QUEUE, {
+			...baseLog,
+			id: rejectedId,
+			cost: 0,
+			hasError: true,
+			unifiedFinishReason: "client_error",
+		});
+		await publishToQueue(LOG_QUEUE, { ...baseLog, id: billedId, cost: 0.01 });
+		await publishToQueue(LOG_QUEUE, {
+			...baseLog,
+			id: storageId,
+			cost: 0,
+			dataStorageCost: "0.0001",
+		});
+		await publishToQueue(LOG_QUEUE, {
+			...baseLog,
+			id: realtimeId,
+			cost: 0,
+			realtimeSessionId: "session-id",
+		});
+		const info = vi.spyOn(logger, "info");
+		try {
+			expect(await processLogQueue()).toBe(4);
+			const events = info.mock.calls.filter(
+				([message]) => message === "processing log",
+			);
+			expect(events).toHaveLength(1);
+			expect(events[0][1]).toMatchObject({
+				kind: "log-process",
+				status: "error",
+				error: true,
+				logId: rejectedId,
+				usedProvider: "llmgateway",
+				unifiedFinishReason: "client_error",
+			});
+		} finally {
+			info.mockRestore();
+		}
+		const rows = await db.query.log.findMany({
+			where: { id: { in: logIds } },
+		});
+		const processed = Object.fromEntries(
+			rows.map((row) => [row.id, row.processedAt !== null]),
+		);
+		expect(processed).toEqual({
+			[rejectedId]: true,
+			[billedId]: false,
+			[storageId]: false,
+			[realtimeId]: false,
 		});
 	});
 
