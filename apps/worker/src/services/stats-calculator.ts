@@ -65,7 +65,7 @@ export function getModelHistoryRetentionCutoff(): Date {
 // The in-progress hour's usage rollups refresh every minute, but the two
 // diagnostics that read `log` for the whole hour (routing telemetry and content
 // filter stats) are far heavier and only feed admin dashboards, so they refresh
-// this often instead. Closed hours and backfills always run them.
+// this often instead. A closed hour runs them once after it settles.
 const CURRENT_HOUR_DIAGNOSTICS_INTERVAL_MS =
 	(Number(process.env.CURRENT_HOUR_DIAGNOSTICS_INTERVAL_SECONDS) || 300) * 1000;
 
@@ -1851,12 +1851,6 @@ function calculateHistoryForHour(
 // still being inserted from the queue are counted, then once more and never
 // again. Persisted progress also skips finalized work after a restart.
 const HOURLY_SETTLE_MS = 5 * 60 * 1000;
-let currentHourDiagnosticsAt: number | undefined;
-
-/** Forget when current-hour diagnostics last ran (tests). */
-export function resetHourlyHistoryState() {
-	currentHourDiagnosticsAt = undefined;
-}
 
 /**
  * Calculate the hourly summary for the previous (now-complete) hour until it
@@ -1873,26 +1867,45 @@ export async function calculateHourlyHistory() {
 			.from(aggregationProgress)
 			.where(
 				and(
-					eq(aggregationProgress.bucketTimestamp, previousHourStart),
-					isNotNull(aggregationProgress.finalizedAt),
+					inArray(aggregationProgress.job, [
+						"hourly-usage",
+						"routing",
+						"content-filter",
+					] satisfies AggregationJob[]),
+					inArray(aggregationProgress.bucketTimestamp, [
+						previousHourStart,
+						currentHourStart,
+					]),
 				),
 			);
-		const done = new Set(progress.map((row) => row.job));
-		await calculateHistoryForHour(previousHourStart, {
-			usage: !done.has("hourly-usage"),
-			routing: !done.has("routing"),
-			contentFilter: !done.has("content-filter"),
-		});
+		const row = (job: AggregationJob, bucket: Date) =>
+			progress.find(
+				(entry) =>
+					entry.job === job &&
+					entry.bucketTimestamp.getTime() === bucket.getTime(),
+			);
+		const done = (job: AggregationJob) =>
+			Boolean(row(job, previousHourStart)?.finalizedAt);
 		const now = Date.now();
-		const diagnostics =
-			currentHourDiagnosticsAt === undefined ||
-			now - currentHourDiagnosticsAt >= CURRENT_HOUR_DIAGNOSTICS_INTERVAL_MS;
-		const result = await calculateHistoryForHour(currentHourStart, {
-			diagnostics,
+		// The closed hour's diagnostics rescan its `log` rows, so run them once,
+		// after the settle window, instead of every minute until then. Until then
+		// the hour keeps its last in-progress snapshot.
+		const settled = now >= currentHourStart.getTime() + HOURLY_SETTLE_MS;
+		await calculateHistoryForHour(previousHourStart, {
+			usage: !done("hourly-usage"),
+			routing: settled && !done("routing"),
+			contentFilter: settled && !done("content-filter"),
 		});
-		if (diagnostics && result.routingResult && result.contentFilterResult) {
-			currentHourDiagnosticsAt = now;
-		}
+		// Throttle on the persisted refresh time, so a restart or a second
+		// replica does not rescan the in-progress hour early.
+		const lastDiagnostics = Math.min(
+			row("routing", currentHourStart)?.refreshedAt?.getTime() ?? 0,
+			row("content-filter", currentHourStart)?.refreshedAt?.getTime() ?? 0,
+		);
+		await calculateHistoryForHour(currentHourStart, {
+			diagnostics:
+				now - lastDiagnostics >= CURRENT_HOUR_DIAGNOSTICS_INTERVAL_MS,
+		});
 
 		logger.debug(
 			`Recorded hourly history for ${previousHourStart.toISOString()} and ${currentHourStart.toISOString()}`,
@@ -1903,9 +1916,20 @@ export async function calculateHourlyHistory() {
 	}
 }
 
+/** Runs one hour's rollup; resolves false when it cannot run now. */
+export type HourlyRollupGuard = (
+	work: () => Promise<unknown>,
+) => Promise<boolean>;
+
+const runNow: HourlyRollupGuard = async (work) => {
+	await work();
+	return true;
+};
+
 /** Recover individual buckets; current refreshes never serve as a watermark. */
 export async function backfillHourlyHistoryIfNeeded(
 	maxBuckets = HOURLY_BACKFILL_MAX_ITERATIONS,
+	guard: HourlyRollupGuard = runNow,
 ) {
 	const cutoff = getModelHistoryRetentionCutoff();
 	const [mapping, models, progress] = await Promise.all([
@@ -2015,7 +2039,11 @@ export async function backfillHourlyHistoryIfNeeded(
 	let usageComplete = true;
 	for (const ms of hours) {
 		const usage = !done.has(`hourly-usage:${ms}`);
-		const diagnostics = ms >= getLogRetentionCutoff().getTime();
+		// An unsettled hour's diagnostics wait for the minutely pass to run them
+		// once, so a restart does not rescan it early.
+		const diagnostics =
+			ms >= getLogRetentionCutoff().getTime() &&
+			ms + ONE_HOUR_MS + HOURLY_SETTLE_MS <= Date.now();
 		const routing = diagnostics && !done.has(`routing:${ms}`);
 		const contentFilter = diagnostics && !done.has(`content-filter:${ms}`);
 		if (!usage && !routing && !contentFilter) {
@@ -2037,12 +2065,18 @@ export async function backfillHourlyHistoryIfNeeded(
 			usageComplete = false;
 			continue;
 		}
-		await calculateHistoryForHour(new Date(ms), {
-			usage,
-			diagnostics,
-			routing,
-			contentFilter,
-		});
+		const ran = await guard(() =>
+			calculateHistoryForHour(new Date(ms), {
+				usage,
+				diagnostics,
+				routing,
+				contentFilter,
+			}),
+		);
+		if (!ran) {
+			// Another replica holds the hour; retry on the next pass.
+			return false;
+		}
 		computed++;
 	}
 	return usageComplete;
