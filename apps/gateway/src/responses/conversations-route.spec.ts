@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { exceedsJsonDepth, MAX_JSON_DEPTH } from "@/lib/json-depth.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { MemoryResponsesStorage } from "@/test-utils/memory-responses-storage.js";
 
@@ -936,5 +937,55 @@ describe("deeply nested bodies", () => {
 		}
 		expect((await listItems(id)).data).toEqual([]);
 		expect(state.forward).not.toHaveBeenCalled();
+	});
+});
+
+describe("deep bodies within the limit", () => {
+	function nestedArrays(depth: number): unknown {
+		return JSON.parse(`${"[".repeat(depth)}${"]".repeat(depth)}`);
+	}
+
+	/** A tool schema nesting `levels` objects, as a real client could send. */
+	function nestedSchema(levels: number): Record<string, unknown> {
+		let schema: Record<string, unknown> = { type: "string" };
+		for (let i = 0; i < levels; i++) {
+			schema = { type: "object", properties: { a: schema } };
+		}
+		return schema;
+	}
+
+	it("forwards a Responses request nested exactly to the limit", async () => {
+		// body > tools > tool > parameters: the innermost schema sits at 4 + 2 × 62.
+		const parameters = nestedSchema(62);
+		const body = {
+			model: "gpt-4o",
+			input: "hi",
+			tools: [{ type: "function", name: "deep", parameters }],
+		};
+		expect(exceedsJsonDepth(body)).toBe(false);
+		expect(exceedsJsonDepth(body, MAX_JSON_DEPTH - 1)).toBe(true);
+
+		const response = await resp(body);
+		expect(response.status).toBe(200);
+		const init = state.forward.mock.calls[0]![1] as { body: string };
+		const forwarded = JSON.parse(init.body) as {
+			tools: { function: { parameters: unknown } }[];
+		};
+		expect(forwarded.tools[0]!.function.parameters).toEqual(parameters);
+	});
+
+	it("stores a conversation item nested exactly to the limit", async () => {
+		// body > items > item > action: the innermost array sits at 3 + 125.
+		const item = { type: "web_search_call", action: nestedArrays(125) };
+		const body = { items: [item] };
+		expect(exceedsJsonDepth(body)).toBe(false);
+		expect(exceedsJsonDepth(body, MAX_JSON_DEPTH - 1)).toBe(true);
+
+		const id = await createConversation();
+		const added = await conv(`/${id}/items`, "POST", body);
+		expect(added.status).toBe(200);
+		const items = await listItems(id);
+		expect(items.data).toHaveLength(1);
+		expect(items.data[0]!.action).toEqual(item.action);
 	});
 });
