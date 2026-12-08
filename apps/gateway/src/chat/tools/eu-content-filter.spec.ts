@@ -23,6 +23,9 @@ import { resolveTieredContentFilterPlan } from "./tiered-content-filter.js";
 import type { BaseMessage } from "@llmgateway/models";
 
 const INTERNAL_URL = "https://classifier.test";
+const INTERNAL_ORIGIN = new URL(INTERNAL_URL).origin;
+const isInternal = (url: string): boolean =>
+	new URL(url).origin === INTERNAL_ORIGIN;
 
 const context = {
 	requestId: "eu-cf-request",
@@ -93,7 +96,7 @@ describe("EU content filter", () => {
 						? input.toString()
 						: input.url;
 			fetched.push(url);
-			if (url.startsWith(INTERNAL_URL)) {
+			if (isInternal(url)) {
 				return Response.json({
 					tags: ["sexual_content"],
 					block: true,
@@ -189,7 +192,7 @@ describe("EU content filter", () => {
 		});
 		expect(started.outcome?.evaluation.shadows).toBeUndefined();
 		expect(fetched.length).toBeGreaterThan(0);
-		expect(fetched.every((url) => url.startsWith(INTERNAL_URL))).toBe(true);
+		expect(fetched.every(isInternal)).toBe(true);
 		// The stored verdict carries no prompt fingerprint or minhash.
 		const stored = JSON.stringify(started.outcome?.results[0].responses);
 		expect(stored).toContain("sexual_content");
@@ -220,7 +223,7 @@ describe("EU content filter", () => {
 		await runContentFilterClassifier("internal", messages, context, undefined, {
 			imagesAllowed: true,
 		});
-		expect(fetched.every((url) => url.startsWith(INTERNAL_URL))).toBe(true);
+		expect(fetched.every(isInternal)).toBe(true);
 		expect(isContentFilterClassifierCompliant("openai", undefined)).toBe(false);
 		expect(isContentFilterClassifierCompliant("jev", undefined)).toBe(false);
 		expect(isContentFilterClassifierCompliant("internal", undefined)).toBe(
