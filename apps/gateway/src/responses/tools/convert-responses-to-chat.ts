@@ -408,12 +408,19 @@ function decodeGatewayCompaction(item: unknown): string | undefined {
 
 function serializeFunctionCallOutput(
 	output: string | Array<Record<string, unknown>>,
-): string {
+): string | Array<Record<string, unknown>> | null {
 	if (typeof output === "string") {
 		return output;
 	}
 
-	return JSON.stringify(output);
+	// A screenshot has to stay an image part, otherwise the model gets its
+	// base64 as text. Other arrays keep the stringified form.
+	const hasImage = output.some(
+		(part) =>
+			part.type === "input_image" &&
+			typeof (part.image_url ?? part.url) === "string",
+	);
+	return hasImage ? convertContent(output) : JSON.stringify(output);
 }
 
 /**
