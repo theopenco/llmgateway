@@ -3251,6 +3251,7 @@ export const googleModels = [
 		name: "Gemma 3n E2B IT",
 		description: "Compact Gemma 3N instruction-tuned model (2B effective).",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-06-26"),
 		providers: [
 			{
@@ -3274,6 +3275,7 @@ export const googleModels = [
 		name: "Gemma 3n E4B IT",
 		description: "Gemma 3N instruction-tuned model (4B effective).",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-06-26"),
 		providers: [
 			{
@@ -3297,6 +3299,7 @@ export const googleModels = [
 		name: "Gemma 3 1B IT",
 		description: "Tiny 1B Gemma 3 model for edge deployment.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-03-12"),
 		providers: [
 			{
@@ -3320,6 +3323,7 @@ export const googleModels = [
 		name: "Gemma 3 4B IT",
 		description: "Small 4B Gemma 3 model for efficient inference.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-03-10"),
 		providers: [
 			{
@@ -3343,6 +3347,7 @@ export const googleModels = [
 		name: "Gemma 3 12B IT",
 		description: "Medium 12B Gemma 3 model balancing size and capability.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-03-10"),
 		providers: [
 			{
@@ -3366,6 +3371,7 @@ export const googleModels = [
 		name: "Gemma2 9B IT",
 		description: "Gemma 2 9B instruction model via Groq inference.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2024-06-27"),
 		providers: [
 			{
@@ -3390,6 +3396,7 @@ export const googleModels = [
 		name: "Gemma 3 27B",
 		description: "Large 27B Gemma 3 model with vision support.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-03-12"),
 		providers: [
 			{
@@ -3419,6 +3426,7 @@ export const googleModels = [
 		name: "Gemma 4 31B IT",
 		description: "Large 31B Gemma 4 instruction-tuned model with reasoning.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2026-04-02"),
 		providers: [
 			{
@@ -3504,6 +3512,7 @@ export const googleModels = [
 		description:
 			"Gemma 4 26B mixture-of-experts instruction-tuned model (4B active) with reasoning.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2026-04-02"),
 		providers: [
 			{

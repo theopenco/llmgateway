@@ -7,6 +7,7 @@ export const stepfunModels = [
 		description:
 			"StepFun's flagship sparse MoE reasoning model (600B total, 27B active) for agentic work, with image understanding and a 1M-token context window.",
 		family: "stepfun",
+		openWeights: true,
 		releasedAt: new Date("2026-11-30"),
 		providers: [
 			{
@@ -64,6 +65,7 @@ export const stepfunModels = [
 		description:
 			"StepFun's high-efficiency multimodal MoE model (196B language backbone, ~11B active) with native image understanding.",
 		family: "stepfun",
+		openWeights: true,
 		releasedAt: new Date("2026-05-28"),
 		providers: [
 			{

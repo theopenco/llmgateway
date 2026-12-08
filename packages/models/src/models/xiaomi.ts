@@ -7,6 +7,7 @@ export const xiaomiModels = [
 		description:
 			"Xiaomi's flagship trillion-parameter omni-modal reasoning model with 1M context, built for complex, long-horizon agentic work.",
 		family: "xiaomi",
+		openWeights: true,
 		releasedAt: new Date("2026-09-22"),
 		providers: [
 			{
@@ -82,6 +83,7 @@ export const xiaomiModels = [
 		description:
 			"High-speed edition of Xiaomi's flagship MiMo V2.6 Pro, built from the same checkpoint with matching quality and much faster generation for latency-sensitive workloads, with 1M context.",
 		family: "xiaomi",
+		openWeights: true,
 		releasedAt: new Date("2026-09-22"),
 		providers: [
 			{
@@ -111,6 +113,7 @@ export const xiaomiModels = [
 		description:
 			"Xiaomi's low-cost omni-modal reasoning model with 1M context, balancing intelligence and price for high-volume workloads.",
 		family: "xiaomi",
+		openWeights: true,
 		releasedAt: new Date("2026-09-22"),
 		providers: [
 			{
@@ -186,6 +189,7 @@ export const xiaomiModels = [
 		description:
 			"Xiaomi's flagship 1T-parameter model with 42B activations, 1M ultra-long context, and deep thinking capabilities. Performs comparably to Claude Opus 4.6 in agent scenarios.",
 		family: "xiaomi",
+		openWeights: true,
 		releasedAt: new Date("2026-04-23"),
 		providers: [
 			{
@@ -321,6 +325,7 @@ export const xiaomiModels = [
 		description:
 			"Xiaomi's full-modal perception model supporting native understanding of images, videos, audio, and text with 1M context. Agent performance comparable to MiMo V2.5 Pro.",
 		family: "xiaomi",
+		openWeights: true,
 		releasedAt: new Date("2026-04-23"),
 		providers: [
 			{
@@ -433,6 +438,7 @@ export const xiaomiModels = [
 		description:
 			"Xiaomi's high-efficiency inference model with hybrid architecture, 3 MTP layers for 2.5-3.7x faster inference, and 256K context.",
 		family: "xiaomi",
+		openWeights: true,
 		releasedAt: new Date("2025-12-16"),
 		providers: [
 			{

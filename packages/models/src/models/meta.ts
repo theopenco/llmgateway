@@ -299,6 +299,7 @@ export const metaModels = [
 		description:
 			"Meta's open-weight multimodal MoE model (816B total, 42B active) trained for agentic coding, with reliable tool calling and image understanding.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2026-10-15"),
 		providers: [
 			{
@@ -347,6 +348,7 @@ export const metaModels = [
 		description:
 			"Meta Superintelligence Labs' dense open-weight multimodal model distilled from Muse Spark, optimized for autonomous agents.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2026-08-10"),
 		providers: [
 			{
@@ -393,6 +395,7 @@ export const metaModels = [
 		name: "Llama 3.1 8B Instruct",
 		description: "Compact Llama 3.1 for efficient text generation.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-07-23"),
 		providers: [
 			{
@@ -497,6 +500,7 @@ export const metaModels = [
 		name: "Llama 3.1 70B Instruct",
 		description: "Mid-size Llama 3.1 with balanced performance.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-07-23"),
 		providers: [
 			{
@@ -526,6 +530,7 @@ export const metaModels = [
 		name: "Llama 3.2 11B Instruct",
 		description: "Llama 3.2 with improved instruction following.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-09-25"),
 		providers: [
 			{
@@ -550,6 +555,7 @@ export const metaModels = [
 		name: "Llama 3.1 Nemotron Ultra 253B",
 		description: "NVIDIA-tuned Llama 3.1 253B for maximum capability.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-07"),
 		providers: [
 			{
@@ -574,6 +580,7 @@ export const metaModels = [
 		name: "Llama Guard 4 12B",
 		description: "Safety-focused model for content moderation.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-30"),
 		providers: [
 			{
@@ -598,6 +605,7 @@ export const metaModels = [
 		name: "Llama 3.3 70B Instruct",
 		description: "Latest Llama 3.3 70B with enhanced capabilities.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-12-06"),
 		providers: [
 			{
@@ -671,6 +679,7 @@ export const metaModels = [
 		name: "Llama 3.1 405B Instruct",
 		description: "Largest Llama 3.1 model with 405B parameters.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-07-23"),
 		providers: [
 			{
@@ -717,6 +726,7 @@ export const metaModels = [
 		name: "Llama 4 Scout",
 		description: "Llama 4 Scout for efficient multi-turn conversations.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-05"),
 		providers: [
 			{
@@ -741,6 +751,7 @@ export const metaModels = [
 		name: "Llama 4 Scout 17B Instruct",
 		description: "Compact Llama 4 Scout with vision support.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-05"),
 		providers: [
 			{
@@ -786,6 +797,7 @@ export const metaModels = [
 		name: "Llama 4 Maverick 17B Instruct",
 		description: "Llama 4 Maverick variant with vision capabilities.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-05"),
 		providers: [
 			{
@@ -830,6 +842,7 @@ export const metaModels = [
 		name: "Llama 3 8B Instruct",
 		description: "Llama 3 8B instruction-following model.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-03"),
 		providers: [
 			{
@@ -853,6 +866,7 @@ export const metaModels = [
 		name: "Llama 3 70B Instruct",
 		description: "Llama 3 70B instruction-following model.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-04-18"),
 		providers: [
 			{
@@ -877,6 +891,7 @@ export const metaModels = [
 		name: "Llama 3.2 3B Instruct",
 		description: "Compact Llama 3.2 3B for efficient inference.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-09-18"),
 		providers: [
 			{

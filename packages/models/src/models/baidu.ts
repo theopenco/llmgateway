@@ -7,6 +7,7 @@ export const baiduModels = [
 		description:
 			"Baidu's multimodal Mixture-of-Experts model (424B total, 47B active) jointly trained on text and images, with an optional thinking mode.",
 		family: "baidu",
+		openWeights: true,
 		releasedAt: new Date("2025-06-30"),
 		providers: [
 			{

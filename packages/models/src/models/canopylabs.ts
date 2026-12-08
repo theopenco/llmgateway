@@ -25,6 +25,7 @@ export const canopylabsModels = [
 		description:
 			"Canopy Labs' expressive English text-to-speech model with six voices and bracketed vocal directions such as [cheerful] or [whisper]. Generates WAV audio via the /v1/audio/speech endpoint; input is limited to 200 characters per request.",
 		family: "canopylabs",
+		openWeights: true,
 		output: ["audio"],
 		releasedAt: new Date("2025-12-19"),
 		providers: [
@@ -50,6 +51,7 @@ export const canopylabsModels = [
 		description:
 			"Canopy Labs' Orpheus text-to-speech model for authentic Saudi-dialect Arabic speech with six voices. Generates WAV audio via the /v1/audio/speech endpoint; input is limited to 200 characters per request.",
 		family: "canopylabs",
+		openWeights: true,
 		output: ["audio"],
 		releasedAt: new Date("2025-12-16"),
 		providers: [

@@ -715,6 +715,7 @@ export const openaiModels = [
 		description:
 			"Open-source 120B parameter model with reasoning capabilities via Groq inference.",
 		family: "openai",
+		openWeights: true,
 		releasedAt: new Date("2025-08-05"),
 		providers: [
 			{
@@ -894,6 +895,7 @@ export const openaiModels = [
 		description:
 			"Lightweight open-source 20B model with reasoning support for efficient inference.",
 		family: "openai",
+		openWeights: true,
 		releasedAt: new Date("2025-08-05"),
 		providers: [
 			{
