@@ -1,4 +1,4 @@
-import { apiErrorMessage } from "./api-error";
+import { apiErrorMessage, isSessionRejected } from "./api-error";
 import { createServerApiClient } from "./server-api";
 
 import type { SystemBannerSeverity } from "@llmgateway/shared";
@@ -70,6 +70,9 @@ export async function getContentFilterSettings() {
 	const { data, error, response } = await $api.GET(
 		"/admin/settings/content-filter",
 	);
+	if (isSessionRejected(response)) {
+		return null;
+	}
 	if (!response.ok || !data) {
 		throw new Error(
 			apiErrorMessage(

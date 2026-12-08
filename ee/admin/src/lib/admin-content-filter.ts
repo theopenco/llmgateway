@@ -1,4 +1,4 @@
-import { apiErrorMessage } from "./api-error";
+import { apiErrorMessage, isSessionRejected } from "./api-error";
 import { MIN_SAMPLED_FOR_RATE } from "./content-filter-ranking";
 import { createServerApiClient } from "./server-api";
 
@@ -24,6 +24,9 @@ export async function getContentFilterViolations(
 			},
 		},
 	);
+	if (isSessionRejected(response)) {
+		return null;
+	}
 	if (!response.ok || !data) {
 		throw new Error(
 			apiErrorMessage(error, "Failed to load content filter data", response),
@@ -99,6 +102,9 @@ export async function getContentFilterFocusOrganizations(
 			params: { query: { window, usedProvider, usedModel } },
 		},
 	);
+	if (isSessionRejected(response)) {
+		return null;
+	}
 	if (!response.ok || !data) {
 		throw new Error(
 			apiErrorMessage(error, "Failed to load content filter data", response),

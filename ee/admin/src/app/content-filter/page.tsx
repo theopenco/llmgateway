@@ -3,6 +3,7 @@ import Link from "next/link";
 
 import { ContentFilterSettingsForm } from "@/components/content-filter-settings-form";
 import { InternalClassifierCheckExport } from "@/components/internal-classifier-check-export";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -193,6 +194,11 @@ export default async function ContentFilterPage({
 				)
 			: null,
 	]);
+
+	// requireSession only checks the cookie; the API may still reject it.
+	if (settings === null || violations === null) {
+		return <SignInPrompt />;
+	}
 
 	const focusLabel = focus?.usedModel ?? focus?.usedProvider;
 
