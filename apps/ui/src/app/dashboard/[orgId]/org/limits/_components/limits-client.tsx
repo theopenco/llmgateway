@@ -37,6 +37,8 @@ import type { ReactNode } from "react";
 
 const usd = (n: number) => currencyFormatter.format(n);
 const concurrencyValue = (n: number) => (n > 0 ? formatNumber(n) : "Unlimited");
+// 0 means the budget is not enforced.
+const limitText = (n: number) => (n > 0 ? formatNumber(n) : "unlimited");
 const pct = (used: number, cap: number) =>
 	cap > 0 ? Math.min(100, (used / cap) * 100) : 0;
 
@@ -109,11 +111,15 @@ export function LimitsClient() {
 								</CardTitle>
 								<CardDescription>
 									Enterprise organizations have no per-organization rate limits
-									or spend caps. Throughput is bounded only by your credit
-									balance and upstream provider limits.
+									or spend caps. Only the number of concurrent requests is
+									capped, as shown below.
 								</CardDescription>
 							</CardHeader>
 						</Card>
+					)}
+
+					{data?.enterprise && data.rateLimitsApply && (
+						<ConcurrencyCard concurrency={data.concurrency} textOnly={false} />
 					)}
 
 					{data && !data.enterprise && (
@@ -262,55 +268,24 @@ export function LimitsClient() {
 												<span className="text-foreground font-medium">
 													{data.nextTier.rpmMultiplier}×
 												</span>{" "}
-												rate multiplier, and up to{" "}
+												rate multiplier, and{" "}
 												<span className="text-foreground font-medium">
-													{formatNumber(data.nextTier.concurrency.requests)}
+													{limitText(data.nextTier.concurrency.requests)}
 												</span>{" "}
 												concurrent requests (
-												{formatNumber(data.nextTier.concurrency.images)} image,{" "}
-												{formatNumber(data.nextTier.concurrency.videos)} video).
+												{limitText(data.nextTier.concurrency.images)} image,{" "}
+												{limitText(data.nextTier.concurrency.videos)} video).
 											</div>
 										</CardContent>
 									)}
 								</Card>
 							)}
 
-							{/* Concurrency — Dev plans cover text inference only. */}
 							{data.rateLimitsApply && (
-								<Card>
-									<CardHeader>
-										<CardTitle>Concurrent requests</CardTitle>
-										<CardDescription>
-											How many requests can run at once across your
-											organization. Image and video generation have their own,
-											smaller limits; a video counts until its job finishes.
-										</CardDescription>
-									</CardHeader>
-									<CardContent>
-										<div className="grid gap-6 sm:grid-cols-3">
-											<Metric
-												label="All requests"
-												value={concurrencyValue(data.concurrency.requests)}
-											/>
-											<Metric
-												label="Image generations"
-												value={
-													data.planClass === "dev"
-														? "Not included"
-														: concurrencyValue(data.concurrency.images)
-												}
-											/>
-											<Metric
-												label="Video generations"
-												value={
-													data.planClass === "dev"
-														? "Not included"
-														: concurrencyValue(data.concurrency.videos)
-												}
-											/>
-										</div>
-									</CardContent>
-								</Card>
+								<ConcurrencyCard
+									concurrency={data.concurrency}
+									textOnly={data.planClass === "dev"}
+								/>
 							)}
 
 							{/* Per-endpoint RPM */}
@@ -393,6 +368,48 @@ function growUsageDetail(nextTier: {
 	return days > 0
 		? `Spend met — ${days} more ${dayWord(days)} of account age`
 		: "Spend requirement met";
+}
+
+function ConcurrencyCard({
+	concurrency,
+	textOnly,
+}: {
+	concurrency: { requests: number; images: number; videos: number };
+	// Dev plans cover text inference only.
+	textOnly: boolean;
+}) {
+	return (
+		<Card>
+			<CardHeader>
+				<CardTitle>Concurrent requests</CardTitle>
+				<CardDescription>
+					How many requests can run at once across your organization. Image and
+					video generation have their own, smaller limits; a video counts until
+					its job finishes.
+				</CardDescription>
+			</CardHeader>
+			<CardContent>
+				<div className="grid gap-6 sm:grid-cols-3">
+					<Metric
+						label="All requests"
+						value={concurrencyValue(concurrency.requests)}
+					/>
+					<Metric
+						label="Image generations"
+						value={
+							textOnly ? "Not included" : concurrencyValue(concurrency.images)
+						}
+					/>
+					<Metric
+						label="Video generations"
+						value={
+							textOnly ? "Not included" : concurrencyValue(concurrency.videos)
+						}
+					/>
+				</div>
+			</CardContent>
+		</Card>
+	);
 }
 
 function Metric({ label, value }: { label: string; value: string }) {

@@ -80,7 +80,6 @@ const ENV_KEYS = [
 	"GATEWAY_SPEND_TIER_3_VIDEO_INFLIGHT_LIMIT",
 	"GATEWAY_ORG_IMAGES_INFLIGHT_LIMIT_CHATPLAN",
 	"GATEWAY_ORG_VIDEOS_INFLIGHT_LIMIT_ENTERPRISE",
-	"GATEWAY_ORG_MEDIA_INFLIGHT_STALE_SECONDS",
 ];
 
 beforeEach(() => {
@@ -767,7 +766,7 @@ describe("acquireOrgInflightSlot", () => {
 		expect(redis.pipeline).not.toHaveBeenCalled();
 	});
 
-	it("uses the media budget's own key and stale window", async () => {
+	it("uses the media budget's own key", async () => {
 		const pipeline = stubPipeline();
 		vi.mocked(redis.eval).mockResolvedValue([1, 0]);
 
@@ -783,7 +782,7 @@ describe("acquireOrgInflightSlot", () => {
 			.calls[0];
 		expect(key).toBe(`rate_limit:org_inflight_images:${orgId}`);
 		expect(limit).toBe(2);
-		expect(ttl).toBe(600);
+		expect(ttl).toBe(1800);
 		acquisition.release!();
 		expect(pipeline.zrem).toHaveBeenCalledWith(
 			`rate_limit:org_inflight_images:${orgId}`,
@@ -791,22 +790,61 @@ describe("acquireOrgInflightSlot", () => {
 		);
 	});
 
-	it("subtracts occupied work from the ceiling", async () => {
-		vi.mocked(redis.eval).mockResolvedValue([0, 0]);
+	it("reads occupied work after taking the slot and gives the slot back when over", async () => {
+		const pipeline = stubPipeline();
+		vi.mocked(redis.eval).mockResolvedValue([1, 0]);
+		const getOccupied = vi.fn(async () => {
+			// The slot is already held when running work is counted.
+			expect(redis.eval).toHaveBeenCalledOnce();
+			return 2;
+		});
 
 		const acquisition = await acquireOrgInflightSlot(
 			orgId,
 			1,
 			maxOf(2),
 			"videos",
-			{ mediaClass: "videos", occupied: 2 },
+			{ mediaClass: "videos", getOccupied },
 		);
 
+		// Base 1, then tier 2: two running jobs plus this one is still over.
 		expect(acquisition.allowed).toBe(false);
 		expect(acquisition.limit).toBe(2);
-		// Base 1 and tier 2 both leave no room next to two running jobs.
-		expect(vi.mocked(redis.eval).mock.calls[0][4]).toBe(0);
-		expect(vi.mocked(redis.eval).mock.calls[1][4]).toBe(0);
+		expect(acquisition.release).toBeUndefined();
+		expect(pipeline.zrem).toHaveBeenCalledOnce();
+	});
+
+	it("admits next to occupied work that fits the tier ceiling", async () => {
+		stubPipeline();
+		vi.mocked(redis.eval).mockResolvedValue([1, 0]);
+
+		const acquisition = await acquireOrgInflightSlot(
+			orgId,
+			1,
+			maxOf(5),
+			"videos",
+			{ mediaClass: "videos", getOccupied: async () => 3 },
+		);
+
+		expect(acquisition.allowed).toBe(true);
+		expect(acquisition.limit).toBe(5);
+		expect(acquisition.release).toBeDefined();
+	});
+
+	it("treats a tier ceiling of 0 as disabled", async () => {
+		vi.mocked(redis.eval).mockResolvedValue([0, 1]);
+
+		const acquisition = await acquireOrgInflightSlot(
+			orgId,
+			1,
+			maxOf(0),
+			"images",
+			{ mediaClass: "images" },
+		);
+
+		expect(acquisition.allowed).toBe(true);
+		expect(acquisition.limit).toBe(0);
+		expect(redis.eval).toHaveBeenCalledOnce();
 	});
 
 	it("fails open on Redis errors", async () => {

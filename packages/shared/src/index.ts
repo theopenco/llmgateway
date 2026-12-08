@@ -458,7 +458,6 @@ export {
 	getOrgInflightLimit,
 	getOrgInflightStaleSeconds,
 	getOrgMediaInflightLimit,
-	getOrgMediaInflightStaleSeconds,
 	getOrgSpendTier,
 	getTierMediaInflightLimit,
 	getPlanClass,

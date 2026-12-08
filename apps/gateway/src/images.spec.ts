@@ -868,17 +868,25 @@ describe("image generation upstream streaming", () => {
 				},
 				body: JSON.stringify({
 					model: "openai/gpt-image-2",
-					...(path === "/v1/chat/completions"
-						? { messages: [{ role: "user", content: "A blue circle" }] }
-						: { prompt: "A blue circle" }),
+					...(path === "/v1/images/generations"
+						? { prompt: "A blue circle" }
+						: {
+								max_tokens: 1024,
+								messages: [{ role: "user", content: "A blue circle" }],
+							}),
 				}),
 			});
 
 		// Another image request of this tier-0 org is running.
 		await redisClient.zadd(key, Date.now(), "running-elsewhere");
-		for (const path of ["/v1/images/generations", "/v1/chat/completions"]) {
+		for (const path of [
+			"/v1/images/generations",
+			"/v1/chat/completions",
+			"/v1/messages",
+		]) {
 			const res = await request(path);
 			expect(res.status).toBe(429);
+			expect(res.headers.get("Retry-After")).toBe("1");
 			expect((await res.json()).error.message).toContain(
 				"Too many concurrent image generations for this organization (limit: 1)",
 			);

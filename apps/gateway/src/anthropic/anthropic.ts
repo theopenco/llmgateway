@@ -1452,6 +1452,12 @@ anthropic.openapi(messages, async (c) => {
 			});
 		}
 
+		// Keep retry guidance (e.g. an image concurrency 429) for the client.
+		for (const [name, value] of response.headers) {
+			if (/^(retry-after|(x-)?ratelimit)/i.test(name)) {
+				c.header(name, value);
+			}
+		}
 		return c.json(
 			buildAnthropicErrorBody({
 				message: innerMessage,

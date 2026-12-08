@@ -66,7 +66,7 @@ export function releaseInflightScope(scope: InflightScope): void {
 export async function acquireMediaSlot(
 	scope: InflightScope,
 	mediaClass: MediaInflightClass,
-	occupied = 0,
+	getOccupied?: () => Promise<number>,
 ): Promise<InflightAcquisition> {
 	if (scope.held.has(mediaClass)) {
 		return { allowed: true, limit: 0 };
@@ -84,7 +84,7 @@ export async function acquireMediaSlot(
 				? baseLimit
 				: getTierMediaInflightLimit(await scope.resolveTier(), mediaClass),
 		scope.endpointKey,
-		{ mediaClass, occupied },
+		{ mediaClass, getOccupied },
 	);
 	if (acquisition.allowed) {
 		scope.held.add(mediaClass);

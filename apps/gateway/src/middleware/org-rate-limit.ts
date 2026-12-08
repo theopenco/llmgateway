@@ -21,7 +21,6 @@ import {
 	checkOrgRateLimit,
 	getMediaInflightClass,
 	getOrganizationLifetimeSpend,
-	getOrgMediaInflightLimit,
 	getOrgInflightLimit,
 	getOrgSpendTier,
 	getPlanClass,
@@ -186,14 +185,6 @@ export async function orgRateLimitMiddleware(
 	// the tier-0 base; dev/chat/enterprise stay flat.
 	if (c.req.method === "POST" && INFLIGHT_LIMITED_KEYS.has(config.key)) {
 		const mediaClass = getMediaInflightClass(config.key);
-		// A video submission returns once the job is queued; its job keeps
-		// running upstream and still counts against the video budget.
-		const occupied =
-			mediaClass === "videos" &&
-			getOrgMediaInflightLimit("videos", planClass, isEnterprise) > 0
-				? await countActiveVideoJobs(organizationId)
-				: 0;
-
 		let tierPromise: Promise<ResolvedSpendTier> | undefined;
 		const resolveTier = async () => {
 			tierPromise ??= getOrganizationLifetimeSpend(organizationId).then(
@@ -229,7 +220,15 @@ export async function orgRateLimitMiddleware(
 		}
 
 		if (mediaClass) {
-			const media = await acquireMediaSlot(scope, mediaClass, occupied);
+			// A video submission returns once the job is queued; its job keeps
+			// running upstream and still counts against the video budget.
+			const media = await acquireMediaSlot(
+				scope,
+				mediaClass,
+				mediaClass === "videos"
+					? async () => await countActiveVideoJobs(organizationId)
+					: undefined,
+			);
 			if (!media.allowed) {
 				releaseInflightScope(scope);
 				return renderConcurrencyLimit(c, media.limit, mediaClass);

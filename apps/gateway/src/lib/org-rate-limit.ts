@@ -20,7 +20,6 @@ import {
 	getOrgInflightLimit,
 	getOrgInflightStaleSeconds,
 	getOrgMediaInflightLimit,
-	getOrgMediaInflightStaleSeconds,
 	getOrgSpendTier,
 	getPlanClass,
 	getRateLimitEnvNumber,
@@ -313,9 +312,14 @@ export interface InflightAcquisition {
  * its base. Tiers can only raise the limit, so under-base admits are always
  * correct.
  *
- * With `mediaClass` the slot is taken in that class's separate budget, and
- * `occupied` counts work already running outside the sorted set (video jobs
- * after their submission returned) against the ceiling.
+ * With `mediaClass` the slot is taken in that class's separate budget.
+ * `getOccupied` (must not throw) counts work running outside the sorted set,
+ * such as video jobs whose submission already returned. It is read only after
+ * the slot is held: a submission writes its job row before releasing its
+ * slot, so every running job is seen in one of the two and none slips
+ * through between the read and the admission.
+ *
+ * A resolved tier ceiling of 0 disables the budget, like a 0 base.
  *
  * Mirrors `checkOrgRateLimit`'s failure policy: any Redis error fails open so
  * limiter outages never block traffic.
@@ -325,7 +329,10 @@ export async function acquireOrgInflightSlot(
 	baseLimit: number,
 	getMaxLimit: () => Promise<number>,
 	endpointKey: string,
-	options: { mediaClass?: MediaInflightClass; occupied?: number } = {},
+	options: {
+		mediaClass?: MediaInflightClass;
+		getOccupied?: () => Promise<number>;
+	} = {},
 ): Promise<InflightAcquisition> {
 	// A non-positive limit means concurrency is unlimited for this org class
 	// (e.g. an operator set the override to 0). Skip enforcement.
@@ -333,14 +340,11 @@ export async function acquireOrgInflightSlot(
 		return { allowed: true, limit: 0 };
 	}
 
-	const { mediaClass } = options;
-	const occupied = Math.max(0, options.occupied ?? 0);
+	const { mediaClass, getOccupied } = options;
 	const key = mediaClass
 		? orgMediaInflightKey(organizationId, mediaClass)
 		: orgInflightKey(organizationId);
-	const staleSeconds = mediaClass
-		? getOrgMediaInflightStaleSeconds()
-		: getOrgInflightStaleSeconds();
+	const staleSeconds = getOrgInflightStaleSeconds();
 
 	// The release below runs in the response-close/finally context, where a
 	// bare command can wedge ioredis's auto-pipelining (the queued command's
@@ -356,25 +360,38 @@ export async function acquireOrgInflightSlot(
 			admitSortedSetEntry(key, {
 				// eslint-disable-next-line no-mixed-operators
 				trimBefore: now - staleSeconds * 1000,
-				limit: Math.max(0, ceiling - occupied),
+				limit: ceiling,
 				score: now,
 				member,
 				ttlSeconds: staleSeconds,
 			});
 
 		let limit = baseLimit;
-		let admission = await admit(baseLimit);
+		let tierResolved = false;
 		// Only resolve the tier-elevated ceiling (an extra cached lookup) once
 		// the base limit is reached; below it the request is admitted without it.
+		// Returns false when the tier disables the budget.
+		const raiseToTier = async () => {
+			tierResolved = true;
+			const max = await getMaxLimit();
+			if (max <= 0) {
+				return false;
+			}
+			limit = Math.max(baseLimit, max);
+			return true;
+		};
+
+		let admission = await admit(baseLimit);
 		if (!admission.allowed) {
-			limit = Math.max(baseLimit, await getMaxLimit());
+			if (!(await raiseToTier())) {
+				return { allowed: true, limit: 0 };
+			}
 			if (limit > baseLimit) {
 				admission = await admit(limit);
 			}
 		}
-		const { currentCount } = admission;
 
-		if (!admission.allowed) {
+		const reject = async (currentCount: number, occupied = 0) => {
 			logger.info("Org inflight limit exceeded", {
 				organizationId,
 				endpointKey,
@@ -383,29 +400,41 @@ export async function acquireOrgInflightSlot(
 				occupied,
 				limit,
 			});
-
 			await recordLimitHit({
 				organizationId,
 				limitType: "concurrency",
 				endpointKey,
 			});
-
 			return { allowed: false, limit };
+		};
+
+		if (!admission.allowed) {
+			return await reject(admission.currentCount);
 		}
 
-		return {
-			allowed: true,
-			limit,
-			release: () => {
-				redisClient
-					.pipeline()
-					.zrem(key, member)
-					.exec()
-					.catch((error: unknown) => {
-						logger.error("Error releasing org inflight slot:", error as Error);
-					});
-			},
+		const release = () => {
+			redisClient
+				.pipeline()
+				.zrem(key, member)
+				.exec()
+				.catch((error: unknown) => {
+					logger.error("Error releasing org inflight slot:", error as Error);
+				});
 		};
+
+		if (getOccupied) {
+			const occupied = await getOccupied();
+			const total = occupied + admission.currentCount + 1;
+			if (total > limit && !tierResolved && !(await raiseToTier())) {
+				return { allowed: true, limit: 0, release };
+			}
+			if (total > limit) {
+				release();
+				return await reject(admission.currentCount, occupied);
+			}
+		}
+
+		return { allowed: true, limit, release };
 	} catch (error) {
 		logger.error("Error acquiring org inflight slot:", error as Error);
 		// Fail open so Redis issues never block users.

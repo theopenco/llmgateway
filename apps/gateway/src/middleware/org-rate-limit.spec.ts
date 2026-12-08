@@ -494,7 +494,10 @@ describe("orgRateLimitMiddleware", () => {
 			const calls = vi.mocked(lib.acquireOrgInflightSlot).mock.calls;
 			expect(calls).toHaveLength(2);
 			expect(calls[1][1]).toBe(1);
-			expect(calls[1][4]).toEqual({ mediaClass: "images", occupied: 0 });
+			expect(calls[1][4]).toEqual({
+				mediaClass: "images",
+				getOccupied: undefined,
+			});
 			// Regular orgs resolve the tier's image ceiling lazily.
 			await expect(calls[1][2]()).resolves.toBe(1);
 			expect(generalRelease).toHaveBeenCalledOnce();
@@ -538,21 +541,12 @@ describe("orgRateLimitMiddleware", () => {
 
 			await orgRateLimitMiddleware(makeContext("/v1/videos"), next);
 
-			expect(countActiveVideoJobs).toHaveBeenCalledWith("org-1");
-			const calls = vi.mocked(lib.acquireOrgInflightSlot).mock.calls;
-			expect(calls[1][4]).toEqual({ mediaClass: "videos", occupied: 3 });
-		});
-
-		it("skips the running-job count when the video budget is disabled", async () => {
-			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
-			vi.mocked(lib.resolvePathRateLimit).mockReturnValue(videosConfig);
-			vi.mocked(lib.getOrgMediaInflightLimit).mockReturnValue(0);
-			const next = vi.fn(async () => undefined) as unknown as Next;
-
-			await orgRateLimitMiddleware(makeContext("/v1/videos"), next);
-
+			const options = vi.mocked(lib.acquireOrgInflightSlot).mock.calls[1][4];
+			expect(options?.mediaClass).toBe("videos");
+			// The limiter reads the count itself, after it holds the slot.
 			expect(countActiveVideoJobs).not.toHaveBeenCalled();
-			expect(next).toHaveBeenCalledOnce();
+			await expect(options?.getOccupied?.()).resolves.toBe(3);
+			expect(countActiveVideoJobs).toHaveBeenCalledWith("org-1");
 		});
 
 		it("lets the chat handler take an image slot inside the request scope, once", async () => {

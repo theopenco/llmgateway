@@ -823,15 +823,6 @@ export function getTierMediaInflightLimit(
 		: tier.videoInflightLimit;
 }
 
-/**
- * Stale window for media slots. Shorter than the general one: a slot leaked by
- * a crashed pod would otherwise lock a tier-0 org out of images or videos for
- * the full window, and image calls and video submissions finish well within it.
- */
-export function getOrgMediaInflightStaleSeconds(): number {
-	return getRateLimitEnvNumber("GATEWAY_ORG_MEDIA_INFLIGHT_STALE_SECONDS", 600);
-}
-
 const MEDIA_FLAT_DEFAULTS: Record<
 	MediaInflightClass,
 	{ enterprise: number; dev: number; chat: number }
