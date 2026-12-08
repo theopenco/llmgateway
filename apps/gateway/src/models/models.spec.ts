@@ -868,6 +868,13 @@ describe("Models API", () => {
 		const plainProvider = await listedProvider(plain.definition, plain.mapping);
 		expect(plainProvider.regions).toBeUndefined();
 		expect(plainProvider.inference_locations).toEqual(["global"]);
+
+		const hetzner = findMapping((p) => p.providerId === "hetzner");
+		const hetznerProvider = await listedProvider(
+			hetzner.definition,
+			hetzner.mapping,
+		);
+		expect(hetznerProvider.inference_locations).toEqual(["eu"]);
 	});
 
 	test.each([

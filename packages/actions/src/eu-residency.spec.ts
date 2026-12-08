@@ -148,6 +148,9 @@ describe("isEuResidentUpstreamUrl", () => {
 		"https://ws-abc.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
 		"https://europe-west4-aiplatform.googleapis.com/v1/projects/p/locations/europe-west4/publishers/google/models/m:generateContent",
 		"https://aiplatform.eu.rep.googleapis.com/v1/projects/p/locations/eu/publishers/google/models/m:generateContent",
+		// Provider-level EU location (PROVIDER_INFERENCE_LOCATIONS).
+		"https://inference.hetzner.com/v1/chat/completions",
+		"https://inference.hetzner.com/v1/embeddings",
 	])("accepts %s", (url) => {
 		expect(isEuResidentUpstreamUrl(url)).toBe(true);
 	});
@@ -172,6 +175,7 @@ describe("isEuResidentUpstreamUrl", () => {
 		"https://my-resource.openai.azure.com/openai/deployments/x/chat/completions",
 		// Plain HTTP and junk.
 		"http://bedrock-runtime.eu-central-1.amazonaws.com/model/anthropic.claude/converse",
+		"http://inference.hetzner.com/v1/chat/completions",
 		"not a url",
 	])("rejects %s", (url) => {
 		expect(isEuResidentUpstreamUrl(url)).toBe(false);

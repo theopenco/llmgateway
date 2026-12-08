@@ -184,50 +184,64 @@ const alibabaHeaders = {
 	"x-no-fallback": "true",
 };
 
-// Paid Wan cases run only when TEST_MODELS names the Alibaba video mapping.
+interface AlibabaVideoCase {
+	model: string;
+	mapping: ProviderModelMapping;
+	seconds: number;
+	size: string;
+	audio: boolean;
+	image?: boolean;
+	last_frame?: boolean;
+	reference?: boolean;
+}
+
+// Paid Alibaba cases run only when TEST_MODELS names the Alibaba video mapping.
 const alibabaVideoCases =
 	specifiedModels === null
 		? []
 		: models.flatMap((model) =>
-				(model.providers as ProviderModelMapping[]).flatMap((mapping) => {
-					const modelId = `alibaba/${model.id}`;
-					if (
-						mapping.providerId !== "alibaba" ||
-						!mapping.videoGenerations ||
-						!supportsVideoFrameInput(modelId) ||
-						!matchesTestModel("alibaba", model.id, mapping.region)
-					) {
-						return [];
-					}
-					return [
-						{ model: modelId, mapping, size: "854x480", audio: true },
-						{ model: modelId, mapping, size: "480x854", audio: false },
-						{ model: modelId, mapping, size: "1280x720", audio: true },
-						{ model: modelId, mapping, size: "1920x1080", audio: true },
-						{
+				(model.providers as ProviderModelMapping[]).flatMap(
+					(mapping): AlibabaVideoCase[] => {
+						const modelId = `alibaba/${model.id}`;
+						if (
+							mapping.providerId !== "alibaba" ||
+							!mapping.videoGenerations ||
+							!supportsVideoFrameInput(modelId) ||
+							!matchesTestModel("alibaba", model.id, mapping.region)
+						) {
+							return [];
+						}
+						const sizes = mapping.supportedVideoSizes ?? [];
+						const smallest = sizes[0];
+						const base = {
 							model: modelId,
 							mapping,
-							size: "854x480",
-							audio: true,
-							image: true,
-						},
-						{
-							model: modelId,
-							mapping,
-							size: "854x480",
-							audio: true,
-							image: true,
-							last_frame: true,
-						},
-						{
-							model: modelId,
-							mapping,
-							size: "854x480",
-							audio: true,
-							reference: true,
-						},
-					];
-				}),
+							seconds: Math.min(
+								...(mapping.supportedVideoDurationsSeconds ?? [5]),
+							),
+						};
+						return [
+							...sizes.map((size, index) => ({
+								...base,
+								size,
+								audio: !(index === 1 && mapping.supportsVideoWithoutAudio),
+							})),
+							{ ...base, size: smallest, audio: true, image: true },
+							...(mapping.supportsVideoEndFrame
+								? [
+										{
+											...base,
+											size: smallest,
+											audio: true,
+											image: true,
+											last_frame: true,
+										},
+									]
+								: []),
+							{ ...base, size: smallest, audio: true, reference: true },
+						];
+					},
+				),
 			);
 
 const BYTEDANCE_PROJECT_ID = "bytedance-video-e2e-project";
@@ -393,7 +407,7 @@ describe.runIf(bytedanceVideoCases.length > 0)(
 	},
 );
 
-describe.runIf(alibabaVideoCases.length > 0)("Alibaba Wan live video", () => {
+describe.runIf(alibabaVideoCases.length > 0)("Alibaba live video", () => {
 	beforeAll(async () => {
 		expect(process.env.LLM_ALIBABA_API_KEY).toBeTruthy();
 		await beforeAllHook();
@@ -422,9 +436,18 @@ describe.runIf(alibabaVideoCases.length > 0)("Alibaba Wan live video", () => {
 	test.each(alibabaVideoCases)(
 		"$model $size audio=$audio image=$image last_frame=$last_frame reference=$reference",
 		{ timeout: 660_000, retry: 0 },
-		async ({ model, mapping, size, audio, image, last_frame, reference }) => {
-			const fixture = readFixtureImageDataUrl();
-			const seconds = 2;
+		async ({
+			model,
+			mapping,
+			seconds,
+			size,
+			audio,
+			image,
+			last_frame,
+			reference,
+		}) => {
+			// HappyHorse needs reference images with a short side of at least 400px.
+			const fixture = readLargeFixtureImageDataUrl();
 			const response = await app.request("/v1/videos", {
 				method: "POST",
 				headers: alibabaHeaders,

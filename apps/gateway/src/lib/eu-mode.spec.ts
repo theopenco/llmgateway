@@ -128,6 +128,17 @@ describe("isEuCompliantProviderKey", () => {
 		[{ provider: "azure", options: {} }, false],
 		[{ provider: "openai", options: {} }, false],
 		[{ provider: "custom", options: {} }, false],
+		// Provider-level EU location; Hetzner keys have no region or scope.
+		[{ provider: "hetzner", options: {} }, true],
+		[{ provider: "hetzner" }, true],
+		[
+			{
+				provider: "hetzner",
+				options: {},
+				baseUrl: "https://proxy.example.com",
+			},
+			false,
+		],
 	] as [EuProviderKeyLike, boolean][])("%o → %s", (key, expected) => {
 		expect(isEuCompliantProviderKey(key)).toBe(expected);
 	});
@@ -144,6 +155,14 @@ describe("isEuResidentProviderKey", () => {
 			true,
 		);
 		expect(isEuResidentProviderKey({ provider: "openai" })).toBe(false);
+	});
+
+	it("passes managed and customer Hetzner keys in EU mode", () => {
+		euMode();
+		expect(
+			isEuResidentProviderKey({ provider: "hetzner", managed: true }),
+		).toBe(true);
+		expect(isEuResidentProviderKey({ provider: "hetzner" })).toBe(true);
 	});
 });
 
@@ -168,10 +187,26 @@ describe("isEuResidentCandidate", () => {
 		[{ providerId: "vertex-anthropic", region: "europe-west1" }, true],
 		[{ providerId: "vertex-anthropic", region: "global" }, false],
 		[{ providerId: "openai" }, false],
+		[{ providerId: "hetzner" }, true],
 		[{ providerId: "custom", customProviderName: "mine" }, false],
 	])("%o → %s in EU mode", (mapping, expected) => {
 		euMode();
 		expect(isEuResidentCandidate(mapping)).toBe(expected);
+	});
+
+	it("accepts Hetzner with a managed or customer key in EU mode", () => {
+		euMode();
+		const hetzner = { providerId: "hetzner" };
+		expect(
+			isEuResidentCandidate(hetzner, { provider: "hetzner", managed: true }),
+		).toBe(true);
+		expect(isEuResidentCandidate(hetzner, { provider: "hetzner" })).toBe(true);
+		expect(
+			isEuResidentCandidate(hetzner, {
+				provider: "hetzner",
+				baseUrl: "https://proxy.example.com",
+			}),
+		).toBe(false);
 	});
 });
 
