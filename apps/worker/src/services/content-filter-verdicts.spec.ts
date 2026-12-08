@@ -114,7 +114,7 @@ describe("content filter verdicts", () => {
 		});
 	});
 
-	it("keeps one row per model and one first row per request across passes", async () => {
+	it("keeps one row per model across passes and counts the request once", async () => {
 		vi.setSystemTime(new Date("2026-08-07T11:06:00Z"));
 		await db
 			.insert(log)
@@ -135,7 +135,6 @@ describe("content filter verdicts", () => {
 			await db
 				.select({
 					usedProvider: contentFilterVerdict.usedProvider,
-					firstForRequest: contentFilterVerdict.firstForRequest,
 					createdAt: contentFilterVerdict.createdAt,
 				})
 				.from(contentFilterVerdict)
@@ -143,18 +142,18 @@ describe("content filter verdicts", () => {
 		expect(rows).toEqual([
 			{
 				usedProvider: "anthropic",
-				firstForRequest: false,
 				createdAt: new Date("2026-08-07T10:15:10Z"),
 			},
 			{
 				usedProvider: "openai",
-				firstForRequest: true,
 				createdAt: new Date("2026-08-07T10:15:05Z"),
 			},
 		]);
+		await calculateContentFilterStatsForHour(HOUR);
+		expect(await sampledCount()).toBe(1);
 	});
 
-	it("drops the hour and earlier finalized hours only", async () => {
+	it("drops finalized hours that ended over an hour earlier", async () => {
 		vi.setSystemTime(new Date("2026-08-07T11:06:00Z"));
 		const EARLIER = new Date("2026-08-07T08:00:00.000Z");
 		await db
@@ -173,19 +172,29 @@ describe("content filter verdicts", () => {
 				bucketTimestamp: EARLIER,
 				finalizedAt: new Date(),
 			},
-			{ job: "content-filter", bucketTimestamp: PREVIOUS_HOUR },
+			// Finalized, but too recent to drop.
+			{
+				job: "content-filter",
+				bucketTimestamp: PREVIOUS_HOUR,
+				finalizedAt: new Date(),
+			},
 		]);
 
 		await dropContentFilterVerdicts(HOUR);
 
-		const hours = await db
-			.select({ hour: contentFilterVerdict.hourTimestamp })
-			.from(contentFilterVerdict);
-		expect(hours).toEqual([{ hour: PREVIOUS_HOUR }]);
-		const watermarks = await db
-			.select({ hour: aggregationProgress.bucketTimestamp })
-			.from(aggregationProgress)
-			.where(eq(aggregationProgress.job, "content-filter-verdicts"));
-		expect(watermarks).toEqual([{ hour: PREVIOUS_HOUR }]);
+		const kept = [{ hour: PREVIOUS_HOUR }, { hour: HOUR }];
+		expect(
+			await db
+				.selectDistinct({ hour: contentFilterVerdict.hourTimestamp })
+				.from(contentFilterVerdict)
+				.orderBy(contentFilterVerdict.hourTimestamp),
+		).toEqual(kept);
+		expect(
+			await db
+				.select({ hour: aggregationProgress.bucketTimestamp })
+				.from(aggregationProgress)
+				.where(eq(aggregationProgress.job, "content-filter-verdicts"))
+				.orderBy(aggregationProgress.bucketTimestamp),
+		).toEqual(kept);
 	});
 });

@@ -3335,7 +3335,8 @@ describe("stats-calculator", () => {
 				.select()
 				.from(aggregationProgress)
 				.orderBy(aggregationProgress.job, aggregationProgress.bucketTimestamp);
-			expect(before).toHaveLength(6);
+			// Usage, routing, content filter and its verdict copy, for two hours.
+			expect(before).toHaveLength(8);
 			expect(before.every((row) => row.finalizedAt !== null)).toBe(true);
 			vi.setSystemTime(new Date("2024-01-01T12:31:00Z"));
 			await backfillHourlyHistoryIfNeeded();

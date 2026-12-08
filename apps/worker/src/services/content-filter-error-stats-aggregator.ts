@@ -65,11 +65,15 @@ export async function calculateContentFilterErrorStatsForHour(
 				coalesce((error ->> 'status')::int, 0) as status,
 				coalesce(error ->> 'code', '') as code,
 				coalesce(error ->> 'message', '') as message
-			from ${contentFilterVerdict}
+			-- One row per request, classifier and role: the first model it touched.
+			from (
+				select distinct on (organization_id, project_id, request_id, classifier, role) *
+				from ${contentFilterVerdict}
+				where ${contentFilterVerdict.hourTimestamp} = ${startUtc}::timestamp
+					and moderation_errors is not null
+				order by organization_id, project_id, request_id, classifier, role, used_model, used_provider
+			) as verdicts
 			cross join lateral jsonb_array_elements(moderation_errors) as error
-			where ${contentFilterVerdict.hourTimestamp} = ${startUtc}::timestamp
-				and first_for_request
-				and moderation_errors is not null
 		)
 		select
 			organization_id,

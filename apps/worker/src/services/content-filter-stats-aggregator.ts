@@ -96,8 +96,8 @@ const SCORE_BUCKET_COUNTS_SQL = sql.raw(
 	).join(", ")}]`,
 );
 
-// The three breakdowns of the counts. Per-request ones read the request's
-// first verdict row (`firsts`), the per-model one every row.
+// The three breakdowns of the counts. Per-request ones read one row per
+// request (`firsts`), the per-model one every row.
 const GRAINS = [
 	{
 		source: "firsts",
@@ -186,8 +186,11 @@ export async function calculateContentFilterStatsForHour(
 			select * from ${contentFilterVerdict}
 			where ${contentFilterVerdict.hourTimestamp} = ${startUtc}::timestamp
 		),
+		-- One row per request, classifier and role: the first model it touched.
 		firsts as (
-			select * from verdicts where first_for_request
+			select distinct on (organization_id, project_id, request_id, classifier, role) *
+			from verdicts
+			order by organization_id, project_id, request_id, classifier, role, used_model, used_provider
 		),
 		violations as (
 			select verdicts.*, category
@@ -199,6 +202,11 @@ export async function calculateContentFilterStatsForHour(
 				) as category
 			) as categories
 			where violation
+		),
+		first_violations as (
+			select distinct on (organization_id, project_id, request_id, classifier, role, category) *
+			from violations
+			order by organization_id, project_id, request_id, classifier, role, category, used_model, used_provider
 		)
 		${sql.join(
 			GRAINS.flatMap((grain) => [
@@ -228,8 +236,7 @@ export async function calculateContentFilterStatsForHour(
 						0::bigint as duration_sum_ms, 0 as duration_count, null::int as duration_max_ms,
 						${grain.byApiKey} as by_api_key, ${grain.byModel} as by_model,
 						null::jsonb as latency, null::text as level, null::int[] as score_buckets
-					from violations
-					${grain.source === "firsts" ? "where first_for_request" : ""}
+					from ${grain.source === "firsts" ? "first_violations" : "violations"}
 					group by ${grain.keys}, category
 				`),
 			]),

@@ -70,7 +70,7 @@ export async function syncContentFilterVerdicts(
 			insert into ${contentFilterVerdict} (
 				hour_timestamp, organization_id, project_id, request_id, classifier,
 				role, used_model, used_provider, api_key_id, created_at,
-				first_for_request, internal_scope, level, violation, blocked,
+				internal_scope, level, violation, blocked,
 				moderation_failed, duration_ms, classifier_duration_ms,
 				classifier_requests, image_duration_ms, matched_categories,
 				category_scores, moderation_errors
@@ -158,25 +158,6 @@ export async function syncContentFilterVerdicts(
 				from verdicts
 				order by organization_id, project_id, request_id, classifier, role,
 					used_model, used_provider, created_at desc
-			),
-			ranked as (
-				select
-					latest.*,
-					row_number() over (
-						partition by organization_id, project_id, request_id, classifier, role
-						order by used_model, used_provider
-					) = 1
-					and not exists (
-						select 1
-						from ${contentFilterVerdict} copied
-						where copied.hour_timestamp = ${hour}::timestamp
-							and copied.organization_id = latest.organization_id
-							and copied.project_id = latest.project_id
-							and copied.request_id = latest.request_id
-							and copied.classifier = latest.classifier
-							and copied.role = latest.role
-					) as first_for_request
-				from latest
 			)
 			select
 				${hour}::timestamp,
@@ -189,7 +170,6 @@ export async function syncContentFilterVerdicts(
 				used_provider,
 				api_key_id,
 				created_at,
-				first_for_request,
 				case when classifier = 'internal' then coalesce(scope, 'full') else '' end,
 				level,
 				violation,
@@ -200,14 +180,13 @@ export async function syncContentFilterVerdicts(
 				classifier_requests,
 				image_duration_ms,
 				case when violation then matched_categories end,
-				case when first_for_request then category_scores end,
+				category_scores,
 				case
-					when first_for_request
-						and jsonb_typeof(moderation_errors) = 'array'
+					when jsonb_typeof(moderation_errors) = 'array'
 						and jsonb_array_length(moderation_errors) > 0
 					then moderation_errors
 				end
-			from ranked
+			from latest
 			on conflict (
 				hour_timestamp, organization_id, project_id, request_id, classifier,
 				role, used_model, used_provider
@@ -248,12 +227,14 @@ export async function syncContentFilterVerdicts(
 }
 
 /**
- * Delete a rolled-up hour's verdicts and its copy watermark, plus any earlier
- * hour already finalized, so the table holds only hours still being rolled up.
- * A later rollup of a deleted hour copies it from `log` again.
+ * Delete the verdicts and copy watermarks of hours whose content filter rollup
+ * was finalized and that ended over an hour before `targetHour` started, so the
+ * table holds only the last few hours. Waiting that long keeps a rollup still
+ * running on another replica from reading an hour that was just deleted. A
+ * later rollup of a deleted hour copies it from `log` again.
  */
 export async function dropContentFilterVerdicts(targetHour: Date) {
-	const start = hourStart(targetHour);
+	const cutoff = new Date(hourStart(targetHour).getTime() - ONE_HOUR_MS);
 	await db.transaction(async (tx) => {
 		const finalized = tx
 			.select({ hour: aggregationProgress.bucketTimestamp })
@@ -261,21 +242,19 @@ export async function dropContentFilterVerdicts(targetHour: Date) {
 			.where(
 				and(
 					eq(aggregationProgress.job, "content-filter"),
-					lt(aggregationProgress.bucketTimestamp, start),
+					lt(aggregationProgress.bucketTimestamp, cutoff),
 					isNotNull(aggregationProgress.finalizedAt),
 				),
 			);
 		await tx
 			.delete(contentFilterVerdict)
-			.where(
-				sql`${contentFilterVerdict.hourTimestamp} = ${formatUTCTimestamp(start)}::timestamp or ${inArray(contentFilterVerdict.hourTimestamp, finalized)}`,
-			);
+			.where(inArray(contentFilterVerdict.hourTimestamp, finalized));
 		await tx
 			.delete(aggregationProgress)
 			.where(
 				and(
 					eq(aggregationProgress.job, VERDICT_PROGRESS_JOB),
-					sql`(${aggregationProgress.bucketTimestamp} = ${formatUTCTimestamp(start)}::timestamp or ${inArray(aggregationProgress.bucketTimestamp, finalized)})`,
+					inArray(aggregationProgress.bucketTimestamp, finalized),
 				),
 			);
 	});
