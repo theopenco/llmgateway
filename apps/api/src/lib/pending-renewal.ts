@@ -191,7 +191,7 @@ export async function repriceDraftRenewalInvoice(params: {
 			newPrice.currency !== draft.currency
 		) {
 			logger.warn(
-				"Skipping draft renewal invoice re-price: new price has no unit_amount",
+				"Skipping draft renewal invoice re-price: new price has no unit_amount or a different currency",
 				{ subscriptionId: params.subscriptionId, priceId: params.newPriceId },
 			);
 			return;
