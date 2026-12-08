@@ -199,12 +199,41 @@ export function getLogInferenceLocation(
 const LOCAL_REDIS_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
 const CONTENT_FILTER_OFF_VALUES = new Set(["", "off", "disabled"]);
+const CONTENT_FILTER_ON_VALUES = new Set(["monitor", "enabled"]);
+
+/**
+ * Whether a host names an in-cluster Kubernetes service: a bare service name
+ * or a `*.svc` / `*.svc.cluster.local` name. Public hosts and IPs are not.
+ */
+/**
+ * Whether a host names an in-cluster Kubernetes service: a bare service name
+ * or a `*.svc` / `*.svc.cluster.local` name. Public hosts and IPs are not.
+ * An absolute name (trailing dot) skips the pod's DNS search domains, so it
+ * must be fully cluster-qualified: `ws.` would resolve on the public internet.
+ */
+export function isClusterLocalHost(host: string): boolean {
+	const lower = host.toLowerCase();
+	const absolute = lower.endsWith(".");
+	const name = absolute ? lower.slice(0, -1) : lower;
+	if (!/^[a-z0-9.-]+$/.test(name) || name === "localhost") {
+		return false;
+	}
+	if (absolute) {
+		return name.endsWith(".svc.cluster.local");
+	}
+	if (!name.includes(".")) {
+		return true;
+	}
+	return name.endsWith(".svc") || name.endsWith(".svc.cluster.local");
+}
 
 /**
  * EU startup check: both Redis instances must be configured explicitly (and
  * not on localhost outside test and development, where a default would hide a
- * missing EU instance), and the content filter, whose classifiers run outside
- * the EU, must be off. Throws so startup logs the error and exits.
+ * missing EU instance). The content filter may only use the self-hosted
+ * classifier: the env filter is off or `internal`, and the classifier the
+ * admin `content_filter_eu` setting relies on must be an in-cluster service.
+ * Throws so startup logs the error and exits.
  */
 export function assertEuGatewayInfraConfig(
 	env: NodeJS.ProcessEnv = process.env,
@@ -222,13 +251,42 @@ export function assertEuGatewayInfraConfig(
 			throw new Error(`${name} must not point at localhost in EU mode`);
 		}
 	}
-	const contentFilterMode = env.LLM_CONTENT_FILTER_MODE;
+	// Compared verbatim, as `getContentFilterMode`/`getContentFilterMethod` read
+	// them: "ENABLED" with " internal " would pass here but run keywords.
+	const mode = env.LLM_CONTENT_FILTER_MODE ?? "";
+	const method = env.LLM_CONTENT_FILTER_METHOD ?? "";
+	if (method !== "" && method !== "internal") {
+		throw new Error(
+			`LLM_CONTENT_FILTER_METHOD must be unset or "internal" in EU mode (got "${method}")`,
+		);
+	}
 	if (
-		contentFilterMode !== undefined &&
-		!CONTENT_FILTER_OFF_VALUES.has(contentFilterMode.trim().toLowerCase())
+		!CONTENT_FILTER_OFF_VALUES.has(mode) &&
+		!(CONTENT_FILTER_ON_VALUES.has(mode) && method === "internal")
 	) {
 		throw new Error(
-			`LLM_CONTENT_FILTER_MODE must be unset or "off" in EU mode (got "${contentFilterMode}")`,
+			`LLM_CONTENT_FILTER_MODE must be unset or "off" in EU mode, or "monitor"/"enabled" with LLM_CONTENT_FILTER_METHOD=internal (got "${mode}")`,
+		);
+	}
+	if (allowLocal) {
+		return;
+	}
+	const internalUrl = env.LLM_CONTENT_FILTER_INTERNAL_URL?.trim();
+	if (!internalUrl) {
+		throw new Error("LLM_CONTENT_FILTER_INTERNAL_URL must be set in EU mode");
+	}
+	let parsed: URL;
+	try {
+		parsed = new URL(internalUrl);
+	} catch {
+		throw new Error("LLM_CONTENT_FILTER_INTERNAL_URL must be a valid URL");
+	}
+	if (
+		(parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+		!isClusterLocalHost(parsed.hostname)
+	) {
+		throw new Error(
+			`LLM_CONTENT_FILTER_INTERNAL_URL must point at an in-cluster service in EU mode (got host "${parsed.hostname}")`,
 		);
 	}
 }

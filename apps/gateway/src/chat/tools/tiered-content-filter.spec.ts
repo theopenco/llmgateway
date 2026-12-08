@@ -87,12 +87,29 @@ describe("resolveTieredContentFilterPlan", () => {
 		).toBeNull();
 	});
 
-	test("never runs in EU mode, whose classifiers are outside the EU", async () => {
+	test("EU mode plans only the internal classifier, whatever the settings say", async () => {
 		vi.stubEnv("GATEWAY_REGION", "eu");
 		try {
 			expect(
 				await resolveTieredContentFilterPlan(org(), "aws-bedrock", {
 					...enabledSettings,
+					classifier: "openai",
+					shadowClassifiers: ["jev", "internal"],
+					moderateImages: true,
+					preserveFlaggedPayloads: true,
+					enforceProviderIds: ["aws-bedrock"],
+				}),
+			).toMatchObject({
+				enforce: true,
+				classifier: "internal",
+				shadowClassifiers: [],
+				moderateImages: false,
+				preserveFlaggedPayloads: false,
+			});
+			expect(
+				await resolveTieredContentFilterPlan(org(), "aws-bedrock", {
+					...enabledSettings,
+					enabled: false,
 					enforceProviderIds: ["aws-bedrock"],
 				}),
 			).toBeNull();

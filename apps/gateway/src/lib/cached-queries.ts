@@ -65,8 +65,11 @@ import {
 } from "@llmgateway/models";
 import {
 	CONTENT_FILTER_SETTING_ID,
+	EU_CONTENT_FILTER_SETTING_ID,
 	isProviderBaseUrlOverrideAllowed,
 	parseContentFilterSettings,
+	parseEuContentFilterSettings,
+	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
 
@@ -495,25 +498,32 @@ const CONTENT_FILTER_SETTINGS_TTL_SECONDS = 60;
  * Admin-managed tiered content filter settings. Pinned to a fixed TTL: the
  * admin API writes the row through the uncached client, so table-level
  * auto-invalidation would never fire, and a minute of staleness is fine.
+ * The EU gateway reads its own row, normalized to the internal classifier.
  */
 export async function getContentFilterSettings(): Promise<ContentFilterSettings> {
-	return await swrWrap(
-		`systemSetting:${CONTENT_FILTER_SETTING_ID}`,
+	const eu = isEuGatewayMode();
+	const id = eu ? EU_CONTENT_FILTER_SETTING_ID : CONTENT_FILTER_SETTING_ID;
+	const settings = await swrWrap(
+		`systemSetting:${id}`,
 		[systemSettingTableName],
 		async () => {
 			const rows = await db
 				.select({ value: systemSettingTable.value })
 				.from(systemSettingTable)
-				.where(eq(systemSettingTable.id, CONTENT_FILTER_SETTING_ID))
+				.where(eq(systemSettingTable.id, id))
 				.limit(1)
 				.$withCache({
-					tag: `system-setting:${CONTENT_FILTER_SETTING_ID}`,
+					tag: `system-setting:${id}`,
 					autoInvalidate: false,
 					config: { ex: CONTENT_FILTER_SETTINGS_TTL_SECONDS },
 				});
-			return parseContentFilterSettings(rows[0]?.value);
+			return eu
+				? parseEuContentFilterSettings(rows[0]?.value)
+				: parseContentFilterSettings(rows[0]?.value);
 		},
 	);
+	// Normalized on every read, whatever the cache holds.
+	return eu ? toEuContentFilterSettings(settings) : settings;
 }
 
 /**

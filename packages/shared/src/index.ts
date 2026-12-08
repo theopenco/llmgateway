@@ -305,16 +305,22 @@ export {
 	contentFilterSettingsSchema,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
+	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
+	EU_CONTENT_FILTER_SETTING_ID,
+	euContentFilterSettingsInputSchema,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
 	INTERNAL_CLASSIFIER_MODEL,
 	isContentFilterErrorText,
 	parseContentFilterSettings,
+	parseEuContentFilterSettings,
+	toEuContentFilterSettings,
 	type ContentFilterBlockGroup,
 	type ContentFilterClassifier,
 	type ContentFilterInternalScope,
 	type ContentFilterSettings,
+	type EuContentFilterSettingsInput,
 } from "./content-filter.js";
 
 export { FAILURE_LABELS, failureLabel } from "./compliance-failure-labels.js";
