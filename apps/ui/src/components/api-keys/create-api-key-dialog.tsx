@@ -1,8 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Copy } from "lucide-react";
-import { usePostHog } from "posthog-js/react";
 import { useState } from "react";
 
+import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
 import { useMyMemberBudget } from "@/hooks/useTeam";
 import { getApiErrorMessage } from "@/lib/api-error";
 import { Button } from "@/lib/components/button";
@@ -31,6 +31,7 @@ import {
 } from "@/lib/components/tooltip";
 import { toast } from "@/lib/components/use-toast";
 import { useApi } from "@/lib/fetch-client";
+import { usePostHog } from "@/lib/posthog";
 
 import {
 	ApiKeyLimitFields,
@@ -66,6 +67,8 @@ export function CreateApiKeyDialog({
 }: CreateApiKeyDialogProps) {
 	const queryClient = useQueryClient();
 	const posthog = usePostHog();
+	const { selectedOrganization } = useDashboardNavigation();
+	const maxLifetimeDays = selectedOrganization?.maxApiKeyLifetimeDays ?? null;
 	const [open, setOpen] = useState(false);
 	const [pickedProjectId, setPickedProjectId] = useState(
 		() => projects?.[0]?.id ?? "",
@@ -123,7 +126,10 @@ export function CreateApiKeyDialog({
 			return;
 		}
 
-		const { error: ttlError, expiresAt } = buildApiKeyTtlExpiresAt(ttlValue);
+		const { error: ttlError, expiresAt } = buildApiKeyTtlExpiresAt(
+			ttlValue,
+			maxLifetimeDays,
+		);
 		if (ttlError) {
 			toast({ title: ttlError, variant: "destructive" });
 			return;
@@ -207,6 +213,7 @@ export function CreateApiKeyDialog({
 								return;
 							}
 
+							setTtlValue(createApiKeyTtlFormValue(false, maxLifetimeDays));
 							setOpen(true);
 						}
 			}
@@ -269,6 +276,7 @@ export function CreateApiKeyDialog({
 							</div>
 							<ApiKeyTtlFields
 								idPrefix="create-api-key"
+								maxLifetimeDays={maxLifetimeDays}
 								value={ttlValue}
 								onChange={setTtlValue}
 							/>

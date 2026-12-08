@@ -25,6 +25,10 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { apiErrorMessage } from "@/lib/api-error";
+import {
+	ENTERPRISE_PAYMENT_METHOD_LABELS as PAYMENT_METHOD_LABELS,
+	type EnterprisePaymentMethod,
+} from "@/lib/enterprise-deals";
 import { useApi } from "@/lib/fetch-client";
 
 interface EnterpriseDeal {
@@ -36,13 +40,13 @@ interface EnterpriseDeal {
 	description: string | null;
 }
 
-type EnterprisePaymentMethod = "wire" | "crypto" | "other";
-
-const PAYMENT_METHOD_LABELS: Record<EnterprisePaymentMethod, string> = {
-	wire: "Wire transfer",
-	crypto: "Crypto",
-	other: "Other",
-};
+// Card deals are booked by the Stripe invoice webhook; they can be edited but
+// not recorded by hand.
+const MANUAL_PAYMENT_METHODS: EnterprisePaymentMethod[] = [
+	"wire",
+	"crypto",
+	"other",
+];
 
 interface EnterpriseDealDialogProps {
 	orgId: string;
@@ -128,7 +132,10 @@ export function EnterpriseDealDialog({
 		const body = {
 			amount: parsedAmount,
 			paymentMethod,
-			transactionDate: transactionDate || undefined,
+			transactionDate:
+				transactionDate && transactionDate !== deal?.createdAt.slice(0, 10)
+					? transactionDate
+					: undefined,
 			externalReference: externalReference.trim() || undefined,
 			comment: comment.trim() || undefined,
 		};
@@ -137,8 +144,11 @@ export function EnterpriseDealDialog({
 				params: { path: { orgId, transactionId: deal.id } },
 				body,
 			});
-		} else {
-			addMutation.mutate({ params: { path: { orgId } }, body });
+		} else if (paymentMethod !== "card") {
+			addMutation.mutate({
+				params: { path: { orgId } },
+				body: { ...body, paymentMethod },
+			});
 		}
 	};
 
@@ -224,10 +234,9 @@ export function EnterpriseDealDialog({
 								<SelectValue />
 							</SelectTrigger>
 							<SelectContent>
-								{(
-									Object.keys(
-										PAYMENT_METHOD_LABELS,
-									) as EnterprisePaymentMethod[]
+								{(deal?.paymentMethod === "card"
+									? [...MANUAL_PAYMENT_METHODS, "card" as const]
+									: MANUAL_PAYMENT_METHODS
 								).map((method) => (
 									<SelectItem key={method} value={method}>
 										{PAYMENT_METHOD_LABELS[method]}

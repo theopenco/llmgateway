@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	getInvalidManagedCredentialHostnameLabels,
 	getManagedCredentialConfigKeys,
 	getMissingManagedCredentialKeys,
 	getUnknownManagedCredentialKeys,
@@ -24,6 +25,21 @@ describe("getManagedCredentialConfigKeys", () => {
 		});
 	});
 
+	it("offers an optional baseUrl for every provider", () => {
+		expect(getManagedCredentialConfigKeys("meta")).toContainEqual({
+			key: "baseUrl",
+			envVar: "",
+			required: false,
+		});
+		expect(
+			getManagedCredentialConfigKeys("anthropic").filter(
+				(entry) => entry.key === "baseUrl",
+			),
+		).toEqual([
+			{ key: "baseUrl", envVar: "LLM_ANTHROPIC_BASE_URL", required: false },
+		]);
+	});
+
 	it("returns nothing for an unknown provider", () => {
 		expect(getManagedCredentialConfigKeys("not-a-provider")).toEqual([]);
 	});
@@ -34,8 +50,10 @@ describe("getMissingManagedCredentialKeys", () => {
 		expect(getMissingManagedCredentialKeys("google-vertex", {})).toEqual([]);
 	});
 
-	it("requires the base URL for providers whose endpoint comes from env", () => {
-		expect(getMissingManagedCredentialKeys("glacier", {})).toEqual(["baseUrl"]);
+	it("requires the settings a provider's endpoint cannot default", () => {
+		expect(getMissingManagedCredentialKeys("vertex-openai", {})).toEqual([
+			"project",
+		]);
 	});
 
 	it("requires nothing for providers with a static endpoint", () => {
@@ -63,6 +81,26 @@ describe("getUnknownManagedCredentialKeys", () => {
 		expect(getUnknownManagedCredentialKeys("openai", { apiKey: "sk" })).toEqual(
 			["apiKey"],
 		);
+	});
+});
+
+describe("getInvalidManagedCredentialHostnameLabels", () => {
+	it("flags a resource or workspace id that is not a hostname label", () => {
+		expect(
+			getInvalidManagedCredentialHostnameLabels({
+				resource: "my-resource.openai.azure.com",
+				workspaceId: "ws/../x",
+			}),
+		).toEqual(["resource", "workspaceId"]);
+	});
+
+	it("accepts plain labels and ignores other settings", () => {
+		expect(
+			getInvalidManagedCredentialHostnameLabels({
+				resource: "my-resource",
+				baseUrl: "https://example.com/v1",
+			}),
+		).toEqual([]);
 	});
 });
 

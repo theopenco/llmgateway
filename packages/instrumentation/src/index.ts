@@ -13,6 +13,7 @@ import { BatchSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { createLogger } from "@llmgateway/logger";
 
 import { getSamplerConfig } from "./samplers/config.js";
+import { FinalStatusSpanProcessor } from "./samplers/final-status-processor.js";
 
 const logger = createLogger({ name: "instrumentation" });
 
@@ -32,9 +33,16 @@ export function initializeInstrumentation(
 	});
 
 	// Use BatchSpanProcessor as recommended by Google Cloud documentation
-	const spanProcessor = new BatchSpanProcessor(traceExporter);
+	const batchProcessor = new BatchSpanProcessor(traceExporter);
 
-	const { sampler, description: samplingDescription } = getSamplerConfig();
+	const {
+		sampler,
+		completionSampler,
+		description: samplingDescription,
+	} = getSamplerConfig();
+	const spanProcessor = completionSampler
+		? new FinalStatusSpanProcessor(batchProcessor, completionSampler)
+		: batchProcessor;
 
 	// Configure composite propagator to support both W3C and Google Cloud formats
 	const propagator = new CompositePropagator({
@@ -88,14 +96,39 @@ export function initializeInstrumentation(
 	return sdk;
 }
 
-export async function shutdownInstrumentation(sdk: NodeSDK): Promise<void> {
+// sdk.shutdown() can hang on the final span export, which kept terminating
+// pods alive until Kubernetes killed them at the end of their grace period.
+const SHUTDOWN_TIMEOUT_MS = 10_000;
+
+export async function shutdownInstrumentation(
+	sdk: NodeSDK,
+	timeoutMs = SHUTDOWN_TIMEOUT_MS,
+): Promise<void> {
+	logger.info("Shutting down OpenTelemetry SDK");
+	let timer: NodeJS.Timeout | undefined;
+	const timedOut = new Promise<"timeout">((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	});
 	try {
-		logger.info("Shutting down OpenTelemetry SDK");
-		await sdk.shutdown();
+		const result = await Promise.race([
+			sdk.shutdown().then(() => "done" as const),
+			timedOut,
+		]);
+		if (result === "timeout") {
+			logger.warn(
+				"OpenTelemetry SDK shutdown timed out, unexported spans dropped",
+				{
+					timeoutMs,
+				},
+			);
+			return;
+		}
 		logger.info("OpenTelemetry SDK shut down successfully");
 	} catch (error) {
 		logger.error("Error shutting down OpenTelemetry SDK", error as Error);
 		throw error;
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
@@ -126,18 +159,19 @@ export {
 	chatCompletionErrors,
 	finishReasonTotal,
 	tokenUsage,
-	requestsInFlight,
 	gatewayInflightRequests,
 	gatewayRequestsShedTotal,
 	clientIpMissingTotal,
 	recordChatCompletionMetrics,
-	recordRequestStarted,
-	recordRequestCompleted,
 	getMetrics,
 	getMetricsContentType,
 	setMetricsServiceName,
 	registerDbPoolMetrics,
+	logPersistLag,
+	recordLogPersistLag,
 	startMetricsServer,
 	type ChatCompletionMetrics,
 	type DbPoolStats,
+	managedKeySelectionsTotal,
+	managedKeySelectionDegradedTotal,
 } from "./metrics.js";

@@ -32,6 +32,12 @@ each with its own page:
 | [Provider keys](/learn/provider-keys)                 | Bring your own upstream provider credentials so requests bill to your provider account |
 | [Platform secret keys](/features/embeddable-payments) | Mint end-user sessions from your backend when using the Payments SDK (`sk_…`)          |
 
+## Enterprise compliance policies
+
+Owners and admins can open a key’s **Compliance** action to configure [provider compliance requirements](/features/compliance#api-key-policies), headquarters restrictions, and provider/model lists. Key policies can narrow access but never relax enabled organization policies or bypass IAM rules. They also work independently when organization policies are disabled.
+
+The organization **Settings → Compliance** page lists active, unexpired keys with explicit policies across all projects. Removing a key policy restores organization-only enforcement.
+
 ## Creating API Keys
 
 ### Via Dashboard
@@ -71,10 +77,11 @@ curl -X POST https://internal.llmgateway.io/v1/master/keys \
   }'
 ```
 
-Usage limits and IAM rules can be configured through the master key API as well.
-Expiration (TTL) and rotation are currently dashboard-only. See the [master key
-API reference](/features/master-keys#create-a-gateway-api-key) for the full
-endpoint list.
+Usage limits, IAM rules, expiration (`expiresAt`) and
+[rolling](/features/master-keys#roll-a-gateway-api-key) are available through
+the master key API as well. See the [master key API
+reference](/features/master-keys#create-a-gateway-api-key) for the full endpoint
+list.
 
 ## Using API Keys
 
@@ -135,6 +142,15 @@ without losing the key's spend tracking or access rules.
 2. Choose **Roll Key** and confirm
 3. Copy the new secret and update every client that used the old one
 
+To roll from your own backend, call [`POST
+/v1/master/keys/{id}/roll`](/features/master-keys#roll-a-gateway-api-key) with
+a master key; it returns the new secret once:
+
+```bash
+curl -X POST https://internal.llmgateway.io/v1/master/keys/ak_.../roll \
+  -H "Authorization: Bearer $MASTER_KEY"
+```
+
 <Callout type="warning">
 	The old secret stops working the moment the key is rolled, and the new secret
 	is shown only once. Roll during a window where you can update your clients
@@ -157,19 +173,61 @@ integrations, demos, CI jobs, and temporary access.
 - Once expired, the gateway rejects requests with that key with a `401 Unauthorized`
 - A background job marks expired keys as **inactive**, so the dashboard reflects
   the disabled state
-- Keys created without a TTL never expire (the default)
+- Keys created without a TTL never expire (the default), unless the
+  organization sets a [maximum key lifetime](#maximum-key-lifetime)
+
+With a master key, pass `expiresAt` (ISO 8601) to [`POST
+/v1/master/keys`](/features/master-keys#create-a-gateway-api-key) or [`PATCH
+/v1/master/keys/{id}`](/features/master-keys#update-a-gateway-api-key); `null`
+on `PATCH` removes the expiry unless a [maximum key
+lifetime](#maximum-key-lifetime) is set.
 
 ### Reactivating an Expired Key
 
 An expired key is paused, not deleted. To bring it back online you must reactivate
 it **with a new future expiration** — an expired key cannot be re-enabled while its
 TTL is still in the past. Keys that have no TTL, or whose TTL is still in the
-future, can be enabled and disabled freely without setting a new expiration.
+future, can be enabled and disabled freely without setting a new expiration,
+unless a maximum key lifetime requires a compliant one.
 
 <Callout type="info">
 	Expiration is independent of usage limits. A key can hit its TTL before, or
 	instead of, reaching a spend cap.
 </Callout>
+
+### Maximum key lifetime
+
+<Callout type="info">
+	A maximum key lifetime is part of the Enterprise **access control** feature.
+	Contact us at contact@llmgateway.io to enable it for your organization.
+</Callout>
+
+Owners and admins can require every API key in the organization to expire on
+**Settings → Policies → Maximum API Key Lifetime**, or with
+`maxApiKeyLifetimeDays` (1–3650, `null` to remove) on `PATCH /orgs/{id}`. Every
+change is recorded in the [audit log](/features/audit-logs) as
+`organization.api_key_lifetime.update`. While a limit of _N_ days is set:
+
+- New keys must expire within _N_ days; a later expiration is rejected with a
+  `400`. API requests that omit the expiration (CLI login, [master key
+  API](/features/master-keys), `POST /keys/api`) default to _N_ days. The
+  dashboard dialog requires an expiration and pre-fills the lesser of 30 days
+  and _N_.
+- An expiration change cannot remove the expiration or move it more than _N_
+  days into the future.
+- Reactivating a key requires an expiration at most _N_ days away, from the
+  dashboard, bulk actions, or the master key API.
+- Rolling a key keeps its current expiration.
+
+Existing keys are **not** changed or disabled when you set or lower the limit. A
+key that never expires, or expires more than _N_ days from now, keeps working and
+is flagged **Exceeds max lifetime** on the API Keys page (`exceedsMaxLifetime` on
+`GET /keys/api`). The Policies page shows how many active keys are affected. Fix
+an active key with its **Set Expiration** action; an inactive one prompts for a
+compliant expiration when you choose **Activate Key**. The auto-managed Lounge
+key is exempt.
+
+Clearing the limit is always allowed, including after an Enterprise downgrade.
 
 ## Usage Limits
 
@@ -183,9 +241,9 @@ You can set two independent limits for each key:
 - **Recurring usage limit**: A spend cap that resets every configured hour, day, week, or month
 
 When a key reaches either limit, requests using that key return `401
-Unauthorized` until the key is updated or, for recurring limits, the next
-usage window starts. This is separate from IAM rule violations, which return
-`403 Forbidden`.
+Unauthorized` (error code `api_key_usage_limit_exceeded`) until the key is
+updated or, for recurring limits, the next usage window starts. This is
+separate from IAM rule violations, which return `403 Forbidden`.
 
 Recurring windows support:
 
@@ -194,11 +252,26 @@ Recurring windows support:
 - Units: **hour**, **day**, **week**, **month**
 
 For the dashboard walkthrough and field-by-field details, see [API Keys in
-Learn](/learn/api-keys).
+Learn](/learn/api-keys). To cap the combined spend of all keys in a project,
+set a [project budget](/features/project-budgets).
 
 ## IAM Rules
 
 IAM (Identity Access Management) rules provide fine-grained access control over what models, providers, and pricing tiers an API key can access.
+
+### Endpoint coverage
+
+Applicable IAM and compliance checks cover every inference path: chat completions, Responses and compaction, Messages, all AI SDK protocol versions, image generation and edits, embeddings, moderation, OCR, rerank, search, typed decisions, speech, transcription, video creation, and realtime. Internal adapters preserve credentials and the configured trusted client IP; retries and fallback cannot widen access. Realtime also checks transcription models before receiving audio and revalidates access when a session enables transcription.
+
+Moderation intentionally ignores model and pricing IAM rules for compatibility. It still enforces provider/IP ceilings and organization/API-key compliance policies.
+
+Authenticated model discovery and AI SDK config omit models blocked by organization/key compliance or IAM. The unauthenticated model catalogue and public MCP discovery remain public metadata.
+
+Behind an edge that overwrites the trusted IP header, configure `GATEWAY_BACKEND_URL` and `API_BACKEND_URL` with trusted private service URLs for MCP hops. Going back through the public edge can replace the caller’s IP with the gateway’s address; do not work around that by trusting alternate headers.
+
+Private key/credit metadata and MCP account/usage reads validate the credential, expiry, current membership, project, organization, and applicable IP restrictions. They remain readable after quota exhaustion. Historical outputs keep their ownership and signed-download checks; model/provider rules do not retroactively turn a public catalogue or an already-authorized historical read into new inference.
+
+`GET /v1/credits` retains the AI SDK account-credit contract: any authorized regular project key can read organization-wide credit figures. This is separate from role-scoped MCP analytics; end-user wallet sessions cannot use the account-credit endpoint.
 
 ### Rule Types
 
@@ -255,6 +328,15 @@ When an `allow_ip_cidrs` rule is configured and the gateway cannot determine the
 - **Deny rules always apply**: a request matching any deny rule is rejected, regardless of allow rules.
 - **Moderation is special-cased**: `/v1/moderations` runs a fixed moderation model that cannot appear in model allowlists, so only provider and IP rules apply to it — model and pricing rules are skipped.
 
+### Virtual model aliases
+
+A [virtual model](/learn/models#virtual-models) alias resolves to the versioned model it currently names before rules run:
+
+- A rule naming the versioned ID covers requests through the alias.
+- `deny_models` naming an alias blocks the model it currently resolves to, through the alias or its versioned ID.
+- `allow_models` naming an alias admits only requests that use the alias. Add the versioned ID to allow pinned requests too.
+- The same applies to end-user session model scopes. When the alias moves to a new version, these rules follow it.
+
 ## Member-Level IAM Rules
 
 The same rule types can also be configured **per organization member** by owners and admins on the [Team page](/learn/team) (admins cannot modify an owner's rules). Member-level rules act as an organization-wide ceiling for that member:
@@ -287,15 +369,21 @@ When API keys encounter IAM rule violations, the API returns a `403` with the st
 }
 ```
 
-Common error scenarios:
+Common `403` scenarios:
 
 - Model not allowed by IAM rules
 - Provider blocked by IAM rules
 - Pricing limits exceeded
+- The key's creator reached their member or team spend budget, set on the [Team page](/learn/team) or through the [master key API](/features/master-keys#member-and-team-budgets) (error code `member_budget_exceeded`)
+- The key's creator no longer has access to the key's project
+
+Key-validity failures return a `401` instead:
+
 - API key disabled or deleted
 - API key expired (TTL passed)
 - API key rolled, so the old secret is no longer valid
 - Usage limit reached
+- The key's project reached its [project budget](/features/project-budgets) (error code `project_usage_limit_exceeded`)
 
 ## Migration from Legacy Keys
 

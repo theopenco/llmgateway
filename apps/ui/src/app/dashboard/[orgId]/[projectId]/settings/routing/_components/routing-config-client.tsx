@@ -18,6 +18,7 @@ import {
 import { Input } from "@/lib/components/input";
 import { Label } from "@/lib/components/label";
 import { Switch } from "@/lib/components/switch";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useFetchClient } from "@/lib/fetch-client";
 
 import { canManageProject } from "@llmgateway/shared/organization-roles";
@@ -324,7 +325,8 @@ export function RoutingConfigClient({
 
 	const role = teamData?.members.find((m) => m.userId === user?.id)?.role;
 	const canManage =
-		selectedOrganization?.enterpriseAccess === true && canManageProject(role);
+		hasEnterpriseFeature(selectedOrganization, "advanced_routing") &&
+		canManageProject(role);
 
 	const [state, setState] = useState<RoutingConfigState>(emptyState());
 	const [defaults, setDefaults] = useState<DefaultsResponse | null>(null);
@@ -492,10 +494,20 @@ export function RoutingConfigClient({
 						: { enabled: state.session.enabled },
 				providerPriorities: compact(state.providerPriorities),
 			};
-			await fetchClient.PUT("/routing-config/config/{projectId}", {
-				params: { path: { projectId } },
-				body: body as never,
-			});
+			const { error: apiError } = await fetchClient.PUT(
+				"/routing-config/config/{projectId}",
+				{
+					params: { path: { projectId } },
+					body: body as never,
+				},
+			);
+			if (apiError) {
+				setError(
+					(apiError as { message?: string }).message ??
+						"Failed to save routing configuration",
+				);
+				return;
+			}
 			setSuccess("Routing configuration saved");
 		} catch {
 			setError("Failed to save routing configuration");
@@ -509,9 +521,19 @@ export function RoutingConfigClient({
 		setError(null);
 		setSuccess(null);
 		try {
-			await fetchClient.POST("/routing-config/config/{projectId}/reset", {
-				params: { path: { projectId } },
-			});
+			const { error: apiError } = await fetchClient.POST(
+				"/routing-config/config/{projectId}/reset",
+				{
+					params: { path: { projectId } },
+				},
+			);
+			if (apiError) {
+				setError(
+					(apiError as { message?: string }).message ??
+						"Failed to reset routing configuration",
+				);
+				return;
+			}
 			setState(emptyState());
 			setSuccess("Routing configuration reset to defaults");
 		} catch {

@@ -4,7 +4,7 @@ import { ArrowRight, ArrowUpRight } from "lucide-react";
 
 import {
 	AnthropicIcon,
-	AnvilIcon,
+	MezairIcon,
 	CodexIcon,
 	DevPassCodeIcon,
 	EmpryoIcon,
@@ -52,10 +52,10 @@ const integrations: Integration[] = [
 		icon: EmpryoIcon,
 	},
 	{
-		name: "Anvil",
+		name: "Mezair",
 		description: "Repo-aware desktop workspace",
-		path: "/guides/anvil",
-		icon: AnvilIcon,
+		path: "/guides/mezair",
+		icon: MezairIcon,
 	},
 	{
 		name: "SoulForge",
@@ -93,7 +93,7 @@ export default function DashboardIntegrations({ uiUrl }: { uiUrl: string }) {
 					<ArrowRight className="h-3 w-3 transition-transform duration-300 group-hover:translate-x-0.5" />
 				</a>
 			</div>
-			<div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+			<div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
 				{integrations.map((integration) => {
 					const Icon = integration.icon;
 					const href = integration.external ?? `${uiUrl}${integration.path}`;

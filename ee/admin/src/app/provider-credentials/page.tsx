@@ -1,41 +1,27 @@
-import Link from "next/link";
-
 import { ProviderCredentialsManager } from "@/components/provider-credentials-manager";
-import { Button } from "@/components/ui/button";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import {
 	getProviderCredentialCatalog,
 	getProviderCredentials,
 } from "@/lib/admin-provider-credentials";
-import { parseErrorWindow } from "@/lib/provider-key-error-window";
-
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<div className="mb-8">
-					<h1 className="text-3xl font-semibold tracking-tight">
-						Admin Dashboard
-					</h1>
-					<p className="mt-2 text-sm text-muted-foreground">
-						Sign in to access the admin dashboard
-					</p>
-				</div>
-				<Button asChild size="lg" className="w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
-}
+import { resolveCredentialPeriod } from "@/lib/provider-key-usage-window";
 
 export default async function ProviderCredentialsPage({
 	searchParams,
 }: {
-	searchParams: Promise<{ deleted?: string; errors?: string }>;
+	searchParams: Promise<{
+		deleted?: string;
+		period?: string;
+		errors?: string;
+		usage?: string;
+	}>;
 }) {
-	const { deleted, errors } = await searchParams;
+	const params = await searchParams;
 	const [credentialsData, catalogData] = await Promise.all([
-		getProviderCredentials(deleted === "1", parseErrorWindow(errors)),
+		getProviderCredentials(
+			params.deleted === "1",
+			resolveCredentialPeriod(params),
+		),
 		getProviderCredentialCatalog(),
 	]);
 

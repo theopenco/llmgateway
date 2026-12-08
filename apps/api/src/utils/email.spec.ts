@@ -65,6 +65,21 @@ describe("sendTransactionalEmail", () => {
 		expect(resendSendMock).toHaveBeenCalledOnce();
 	});
 
+	test("strips line breaks from the subject", async () => {
+		await sendTransactionalEmail({
+			to: "user@llmgateway.io",
+			subject: "You've been invited to Acme\r\n Corp\n on LLM Gateway",
+			text: "Join",
+			strict: true,
+		});
+
+		expect(resendSendMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				subject: "You've been invited to Acme Corp on LLM Gateway",
+			}),
+		);
+	});
+
 	test("rejects when Resend exceeds timeoutMs", async () => {
 		resendSendMock.mockReturnValue(new Promise(() => {}));
 		await expect(

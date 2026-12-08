@@ -1,10 +1,11 @@
-import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
 	attestedFromProfile,
 	attestedProfileSchema,
+	attestedSnapshot,
 	certificationExpiry,
 	certificationState,
 	describeAttestedKeys,
@@ -18,6 +19,7 @@ import {
 	effectiveClaimKind,
 } from "@/lib/airside-profile.js";
 import { adminMiddleware } from "@/middleware/admin.js";
+import { createRoute } from "@/utils/create-route.js";
 
 import { and, db, eq, tables } from "@llmgateway/db";
 import { providers as catalogueProviders } from "@llmgateway/models";
@@ -42,6 +44,7 @@ const attestedKeySchema = z.enum([
 	"gdpr",
 	"soc2",
 	"iso27001",
+	"hipaa",
 ]);
 
 const adminCertificationSchema = z.object({
@@ -111,7 +114,7 @@ function serializeCertification(
 			row.status === "revoked"
 				? ("revoked" as const)
 				: certificationState(row, profile),
-		attested: row.attested,
+		attested: attestedSnapshot(row.attested),
 		driftedKeys:
 			row.status === "active" ? driftedKeys(row.attested, profile) : [],
 		reviewNote: row.reviewNote,
@@ -225,7 +228,10 @@ const certifyClaim = createRoute({
 						reviewNote: z.string().trim().min(1).max(4000),
 						// The claim values the reviewer checked. Issuing fails if the
 						// live profile no longer matches them.
-						attested: attestedProfileSchema,
+						// A review opened before carriers could declare HIPAA omits it.
+						attested: attestedProfileSchema.extend({
+							hipaa: z.boolean().nullable().optional(),
+						}),
 					}),
 				},
 			},

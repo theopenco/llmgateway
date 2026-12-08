@@ -15,6 +15,7 @@ import { Footer } from "@/components/Footer";
 import { Header } from "@/components/Header";
 import { Button } from "@/components/ui/button";
 import { getConfig } from "@/lib/config-server";
+import { pageTitle } from "@/lib/page-title";
 
 import { countryCodeToFlag } from "@llmgateway/models";
 import {
@@ -32,10 +33,10 @@ const INSPECTION_MAILTO =
 
 const TITLE = "Airworthy: the certificate for LLM inference providers";
 const DESCRIPTION =
-	"Airworthy (standard AW-1) certifies that an inference provider's claims on AI training, prompt logging, data retention, headquarters and audits were checked against evidence by LLM Gateway.";
+	"Airworthy (AW-1) certifies an inference provider's claims on AI training, prompt logging, data retention, headquarters and audits against evidence.";
 
 export const metadata: Metadata = {
-	title: TITLE,
+	title: pageTitle(TITLE),
 	description: DESCRIPTION,
 	alternates: { canonical: "/airworthy" },
 	openGraph: { title: TITLE, url: "/airworthy", description: DESCRIPTION },
@@ -110,6 +111,12 @@ const DOMAINS = [
 				evidence:
 					"A published DPA with standard contractual clauses, or an EU establishment.",
 			},
+			{
+				id: "AW-1.A4",
+				claim: "HIPAA support, if claimed.",
+				evidence:
+					"A published BAA or HIPAA statement, backed by a third-party assessment.",
+			},
 		],
 	},
 ];
@@ -178,7 +185,7 @@ const COMPARISON = {
 const FAQ = [
 	{
 		q: "What does Airworthy certify?",
-		a: "That the provider's public claims about AI training on API data, prompt logging, data retention, legal entity, headquarters, GDPR, SOC 2 and ISO 27001 match the evidence LLM Gateway reviewed. Each certificate lists exactly which claims it attests.",
+		a: "That the provider's public claims about AI training on API data, prompt logging, data retention, legal entity, headquarters, GDPR, SOC 2, ISO 27001 and HIPAA match the evidence LLM Gateway reviewed. Each certificate lists exactly which claims it attests.",
 	},
 	{
 		q: "Does the stamp mean zero retention and no training?",

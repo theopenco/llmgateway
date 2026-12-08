@@ -2,6 +2,7 @@ import { format } from "date-fns";
 import { ShieldAlert } from "lucide-react";
 import Link from "next/link";
 
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -86,24 +87,6 @@ function formatSeen(value: string): string {
 	return value ? format(new Date(value), "MMM d HH:mm") : "—";
 }
 
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<h1 className="text-3xl font-semibold tracking-tight">
-					Admin Dashboard
-				</h1>
-				<p className="mt-2 text-sm text-muted-foreground">
-					Sign in to access the admin dashboard
-				</p>
-				<Button asChild size="lg" className="mt-8 w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
-}
-
 export default async function ContentFilterErrorsPage({
 	searchParams,
 }: {
@@ -154,7 +137,7 @@ export default async function ContentFilterErrorsPage({
 								network failing.
 							</CardDescription>
 						</div>
-						<div className="flex flex-col items-end gap-2">
+						<div className="flex flex-col items-start gap-2 sm:items-end">
 							<div className="flex flex-wrap items-center gap-1">
 								{WINDOWS.map((option) => (
 									<Button
@@ -169,7 +152,7 @@ export default async function ContentFilterErrorsPage({
 									</Button>
 								))}
 							</div>
-							<div className="flex flex-wrap items-center justify-end gap-1">
+							<div className="flex flex-wrap items-center gap-1 sm:justify-end">
 								<Button
 									asChild
 									variant={kind === undefined ? "default" : "outline"}

@@ -1,11 +1,16 @@
 import { shortid } from "@llmgateway/db";
 
+/** Id prefix of compaction items this gateway creates and can decode. */
+export const GATEWAY_COMPACTION_ID_PREFIX = "cmp_gw_";
+
 interface ChatCompletionUsage {
 	prompt_tokens?: number;
 	completion_tokens?: number;
 	total_tokens?: number;
 	prompt_tokens_details?: { cached_tokens?: number };
 	completion_tokens_details?: { reasoning_tokens?: number };
+	cost?: number;
+	cost_details?: Record<string, unknown>;
 }
 
 interface ChatCompletionResponse {
@@ -27,6 +32,9 @@ export interface CompactionUsage {
 	total_tokens: number;
 	input_tokens_details: { cached_tokens: number };
 	output_tokens_details: { reasoning_tokens: number };
+	/** What the request was billed, the same figure as chat's `usage.cost`. */
+	cost?: number;
+	cost_details?: Record<string, unknown>;
 }
 
 export interface CompactionResponse {
@@ -157,10 +165,10 @@ export function normalizeOutputItem(item: unknown): Record<string, unknown> {
 
 /**
  * Build a CompactResource payload from the raw chat-completions summary call.
- * The compacted output is the original input items (normalized to the spec's
- * Message shape) with a trailing `compaction` item whose `encrypted_content`
- * carries the summary text (base64-wrapped — the spec only types this field
- * as a string).
+ * The compacted output keeps only the user messages (normalized to the spec's
+ * Message shape), like OpenAI's compact, followed by a `compaction` item whose
+ * `encrypted_content` carries the summary text (base64-wrapped — the spec only
+ * types this field as a string). Everything else is covered by the summary.
  */
 export function convertChatResponseToCompaction(
 	chat: ChatCompletionResponse,
@@ -172,13 +180,15 @@ export function convertChatResponseToCompaction(
 	const encryptedContent = Buffer.from(summaryText, "utf8").toString("base64");
 
 	const compactionItem: CompactionItem = {
-		id: `cmp_${shortid(24)}`,
+		id: `${GATEWAY_COMPACTION_ID_PREFIX}${shortid(24)}`,
 		type: "compaction",
 		encrypted_content: encryptedContent,
 	};
 
-	const normalized = inputItems.map((item) => normalizeOutputItem(item));
-	const output = [...normalized, compactionItem];
+	const userMessages = inputItems
+		.map((item) => normalizeOutputItem(item))
+		.filter((item) => item.type === "message" && item.role === "user");
+	const output = [...userMessages, compactionItem];
 
 	const usage: CompactionUsage = {
 		input_tokens: chat.usage?.prompt_tokens ?? 0,
@@ -191,6 +201,10 @@ export function convertChatResponseToCompaction(
 			reasoning_tokens:
 				chat.usage?.completion_tokens_details?.reasoning_tokens ?? 0,
 		},
+		...(typeof chat.usage?.cost === "number" && { cost: chat.usage.cost }),
+		...(chat.usage?.cost_details && {
+			cost_details: chat.usage.cost_details,
+		}),
 	};
 
 	return {

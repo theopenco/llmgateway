@@ -1,6 +1,5 @@
-// Shared by pr-risk.yml. Pure functions only: the workflow does the GitHub
-// API calls so this file can be exercised with plain node
-// (node .github/scripts/pr-risk.test.mjs).
+// Shared by pr-risk.yml. GitHub calls go through an injected client so this
+// file can be exercised with plain node (node .github/scripts/pr-risk.test.mjs).
 
 // Maintainers whose changes take the lighter review path. Everyone else needs
 // a maintainer approval regardless of tier.
@@ -46,6 +45,8 @@ export const GENERATED =
 
 export const STATUS_CONTEXT = "risk-gate";
 
+export const CODERABBIT_LOGIN = "coderabbitai[bot]";
+
 export function isTrusted(login) {
 	return TRUSTED_AUTHORS.includes(String(login ?? "").toLowerCase());
 }
@@ -69,9 +70,12 @@ export function parseCodeRabbitLevel(body) {
 	return "high";
 }
 
-// files: [{ filename, additions, deletions }]
+// files: [{ filename, previous_filename?, additions, deletions }]
 export function classifyRisk({ files, codeRabbitLevel, author }) {
-	const paths = files.map((f) => f.filename);
+	// A rename out of a high-risk path still counts as touching it.
+	const paths = files.flatMap((f) =>
+		f.previous_filename ? [f.filename, f.previous_filename] : [f.filename],
+	);
 	const changedLines = files
 		.filter((f) => !GENERATED.test(f.filename))
 		.reduce((sum, f) => sum + f.additions + f.deletions, 0);
@@ -110,8 +114,8 @@ export function pickReviewer(number, author) {
 }
 
 // Tier a label carries, if any. Labels are advisory: the gate recomputes risk
-// from the files itself and lets a label only raise the tier, so a missing,
-// stale or removed label never lowers it.
+// from the files and CodeRabbit's rating and lets a label only raise the
+// tier, so a missing, stale or removed label never lowers it.
 export function labelRisk(labels) {
 	return Object.entries(LABELS).find(([, l]) => labels.includes(l.name))?.[0];
 }
@@ -166,4 +170,101 @@ export function gateDecision({ risk, author, reviews, headSha }) {
 		state: "failure",
 		description: `${why}: needs a maintainer approval of the latest commit`,
 	};
+}
+
+// CodeRabbit's newest Merge Risk rating among the PR's comments. The gate
+// reads it itself so that removing a risk label cannot lower the tier.
+export function latestCodeRabbitLevel(comments) {
+	const rated = comments
+		.filter(
+			(c) => c.user?.login === CODERABBIT_LOGIN && parseCodeRabbitLevel(c.body),
+		)
+		.sort(
+			(a, b) =>
+				Date.parse(a.updated_at ?? a.created_at ?? 0) -
+				Date.parse(b.updated_at ?? b.created_at ?? 0),
+		);
+	return parseCodeRabbitLevel(rated.at(-1)?.body);
+}
+
+// Tier the gate enforces: files, author and CodeRabbit's rating set it, and a
+// label can only raise it.
+export function gateRisk({ files, author, codeRabbitLevel, labels }) {
+	const computed = classifyRisk({ files, codeRabbitLevel, author }).risk;
+	const fromLabel = labelRisk(labels);
+	const risk =
+		fromLabel && RANK[fromLabel] > RANK[computed] ? fromLabel : computed;
+	return { risk, computed, fromLabel };
+}
+
+export function postGateStatus({
+	github,
+	owner,
+	repo,
+	sha,
+	state,
+	description,
+	targetUrl,
+}) {
+	return github.rest.repos.createCommitStatus({
+		owner,
+		repo,
+		sha,
+		state,
+		context: STATUS_CONTEXT,
+		description: description.slice(0, 140),
+		target_url: targetUrl,
+	});
+}
+
+// Recomputes risk-gate for a PR and posts it on the head commit. Posts
+// pending first, so a failure part-way never leaves an earlier success.
+// github: an Octokit client (actions/github-script's `github`).
+export async function publishGate({
+	github,
+	owner,
+	repo,
+	number,
+	targetUrl,
+	log = () => {},
+}) {
+	const { data: pr } = await github.rest.pulls.get({
+		owner,
+		repo,
+		pull_number: number,
+	});
+	const sha = pr.head.sha;
+	const post = (state, description) =>
+		postGateStatus({
+			github,
+			owner,
+			repo,
+			sha,
+			state,
+			description,
+			targetUrl,
+		});
+	await post("pending", "computing the risk tier");
+
+	const list = (method, params) =>
+		github.paginate(method, { owner, repo, per_page: 100, ...params });
+	const [files, reviews, comments] = await Promise.all([
+		list(github.rest.pulls.listFiles, { pull_number: number }),
+		list(github.rest.pulls.listReviews, { pull_number: number }),
+		list(github.rest.issues.listComments, { issue_number: number }),
+	]);
+	const author = pr.user.login;
+	const codeRabbitLevel = latestCodeRabbitLevel(comments);
+	const { risk, computed, fromLabel } = gateRisk({
+		files,
+		author,
+		codeRabbitLevel,
+		labels: pr.labels.map((l) => l.name),
+	});
+	const decision = gateDecision({ risk, author, reviews, headSha: sha });
+	log(
+		`${STATUS_CONTEXT} ${decision.state} @ ${sha} (computed: ${computed}, CodeRabbit: ${codeRabbitLevel ?? "none"}, label: ${fromLabel ?? "none"}): ${decision.description}`,
+	);
+	await post(decision.state, decision.description);
+	return decision;
 }

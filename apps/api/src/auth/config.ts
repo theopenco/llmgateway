@@ -12,10 +12,15 @@ import {
 	MIN_PASSWORD_LENGTH,
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
+import { getAuthSecret } from "@/auth/secret.js";
+import { resolveSignupMethod } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
+import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import { posthog } from "@/posthog.js";
 import {
 	getBlockedSignupCountries,
 	isCountryBlocked,
@@ -41,8 +46,7 @@ import {
 	getClientIpFromHeaders,
 	getClientIpHeaderName,
 } from "@llmgateway/shared/client-ip";
-import { getResendClient, resendAudienceId } from "@llmgateway/shared/email";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 const apiUrl = getApiBaseUrl();
 const cookieDomain = process.env.COOKIE_DOMAIN ?? "localhost";
@@ -71,8 +75,10 @@ async function isSSOEnforcedForEmail(
 	if (!domain) {
 		return false;
 	}
+	// Only a connection that proved it owns the domain may lock its users out of
+	// password, social and passkey sign-in.
 	const providers = await db.query.ssoProvider.findMany({
-		where: { enforced: { eq: true } },
+		where: { enforced: { eq: true }, domainVerified: { eq: true } },
 		columns: { domain: true, organizationId: true },
 	});
 	const matching = providers.filter(
@@ -94,12 +100,11 @@ async function isSSOEnforcedForEmail(
 		where: {
 			id: { in: [...new Set(matching.map((p) => p.organizationId as string))] },
 		},
-		columns: { id: true, status: true, plan: true },
+		columns: { id: true, status: true, plan: true, enterpriseFeatures: true },
 	});
 	return orgs.some(
 		(org) =>
-			org.status !== "deleted" &&
-			hasOrganizationEnterpriseAccess(org.id, org.plan),
+			org.status !== "deleted" && hasOrganizationEnterpriseFeature(org, "sso"),
 	);
 }
 
@@ -521,162 +526,6 @@ export async function checkRateLimit(
 	}
 }
 
-export async function createResendContact(
-	email: string,
-	name?: string,
-	attributes?: Record<string, string | number | boolean>,
-): Promise<void> {
-	const client = getResendClient();
-
-	if (!client) {
-		logger.debug("RESEND_API_KEY not configured, skipping contact creation");
-		return;
-	}
-
-	try {
-		const firstName = name?.split(" ")[0];
-		const lastName = name?.split(" ").slice(1).join(" ");
-
-		const properties: Record<string, string | number | null> = {};
-		if (attributes) {
-			for (const [key, value] of Object.entries(attributes)) {
-				// Resend expects string | number | null, so convert booleans to strings
-				properties[key] = typeof value === "boolean" ? String(value) : value;
-			}
-		}
-
-		logger.debug("Attempting to create Resend contact", {
-			email,
-			firstName,
-			lastName,
-			properties,
-		});
-
-		const { data, error } = await client.contacts.create({
-			audienceId: resendAudienceId,
-			email,
-			firstName: firstName ?? undefined,
-			lastName: lastName ?? undefined,
-			unsubscribed: false,
-			...(Object.keys(properties).length > 0 && { properties }),
-		});
-
-		if (error) {
-			throw new Error(`Resend API error: ${error.message}`);
-		}
-
-		logger.info("Successfully created Resend contact", {
-			email,
-			contactId: data?.id,
-		});
-	} catch (error) {
-		logger.error("Failed to create Resend contact", {
-			...(error instanceof Error ? { err: error } : { error }),
-			email,
-			name,
-			attributes,
-		});
-	}
-}
-
-export async function deleteResendContact(email: string): Promise<void> {
-	const client = getResendClient();
-
-	if (!client) {
-		logger.debug("RESEND_API_KEY not configured, skipping contact deletion");
-		return;
-	}
-
-	try {
-		const { error } = await client.contacts.remove({
-			audienceId: resendAudienceId,
-			email,
-		});
-
-		if (error) {
-			logger.warn("Resend API error during contact deletion", {
-				email,
-				errorMessage: error.message,
-			});
-			return;
-		}
-
-		logger.info("Successfully deleted Resend contact", { email });
-	} catch (error) {
-		logger.error("Failed to delete Resend contact", {
-			...(error instanceof Error ? { err: error } : { error }),
-			email,
-		});
-	}
-}
-
-export async function updateResendContact(
-	email: string,
-	options?: {
-		name?: string | null;
-		attributes?: Record<string, string | number | boolean>;
-	},
-): Promise<void> {
-	const client = getResendClient();
-
-	if (!client) {
-		logger.debug("RESEND_API_KEY not configured, skipping contact update");
-		return;
-	}
-
-	try {
-		const firstName = options?.name?.split(" ")[0];
-		const lastName = options?.name?.split(" ").slice(1).join(" ");
-
-		const properties: Record<string, string | number | null> = {};
-		if (options?.attributes) {
-			for (const [key, value] of Object.entries(options.attributes)) {
-				// Resend expects string | number | null, so convert booleans to strings
-				properties[key] = typeof value === "boolean" ? String(value) : value;
-			}
-		}
-
-		logger.debug("Attempting to update Resend contact", {
-			email,
-			firstName,
-			lastName,
-			properties,
-		});
-
-		const { data, error } = await client.contacts.update({
-			audienceId: resendAudienceId,
-			email,
-			...(firstName && { firstName }),
-			...(lastName && { lastName }),
-			...(Object.keys(properties).length > 0 && { properties }),
-		});
-
-		if (error) {
-			if (error.message?.includes("not found")) {
-				logger.warn("Resend contact not found, skipping update", {
-					email,
-				});
-				return;
-			}
-			logger.error("Resend API error during contact update", {
-				email,
-				errorMessage: error.message,
-			});
-			return;
-		}
-
-		logger.info("Successfully updated Resend contact", {
-			email,
-			contactId: data?.id,
-		});
-	} catch (error) {
-		logger.error("Failed to update Resend contact", {
-			...(error instanceof Error ? { err: error } : { error }),
-			email,
-		});
-	}
-}
-
 /**
  * Malformed JSON request bodies (almost always bot/scanner traffic hitting the
  * auth endpoints) make Better Auth throw a SyntaxError while parsing the body.
@@ -703,13 +552,58 @@ export function isClientJsonError(message: string, args: unknown[]): boolean {
  * with `disableImplicitSignUp: true` — and the UI turns it into a "sign up
  * instead?" prompt. `account_not_linked` is emitted when an OAuth or SSO email
  * matches an existing user that cannot be implicitly linked; the UI shows a
- * "sign in with your original method" message. Logging either at error
- * severity only trips production alerting.
+ * "sign in with your original method" message. `Change email is disabled.` is
+ * a client calling Better Auth's built-in `/change-email`, which no app uses
+ * (email changes go through `PATCH /user/me`). `State not found` and a
+ * `state_not_found` parse failure mean the OAuth/SSO callback had no `state`
+ * param at all (bots, hand-built URLs, provider errors without state).
+ * Replayed or expired callbacks still carry `state` and surface as
+ * `state_mismatch`, which stays at error. `Invalid callbackURL: <url>` (and
+ * the redirect/errorCallback/newUserCallback variants) is the origin check
+ * rejecting an untrusted redirect target with a 403 — open-redirect probes.
+ * `Invalid origin` stays at error, since a missing trustedOrigins entry
+ * breaks every sign-in, except for retired hosts that no longer serve an app:
+ * only stale clients send those. Logging any of these at error severity only
+ * trips production alerting.
  */
-const clientAuthErrorCodes = new Set(["signup_disabled", "account_not_linked"]);
+const clientAuthErrorMessages = new Set([
+	"signup_disabled",
+	"account_not_linked",
+	"Change email is disabled.",
+	"State not found",
+]);
 
-export function isClientAuthError(message: string): boolean {
-	return clientAuthErrorCodes.has(message.trim());
+const untrustedRedirectUrlMessage =
+	/^Invalid (?:callbackURL|redirectURL|errorCallbackURL|newUserCallbackURL): /;
+
+const retiredOrigins = new Set([
+	"https://playground.llmgateway.io",
+	"https://code.llmgateway.io",
+]);
+
+const invalidOriginMessage = /^Invalid origin: (\S+)$/;
+
+export function isClientAuthError(
+	message: string,
+	args: unknown[] = [],
+): boolean {
+	const text = message.trim();
+	const rejectedOrigin = invalidOriginMessage.exec(text)?.[1];
+	if (
+		clientAuthErrorMessages.has(text) ||
+		untrustedRedirectUrlMessage.test(text) ||
+		(rejectedOrigin !== undefined && retiredOrigins.has(rejectedOrigin))
+	) {
+		return true;
+	}
+	return (
+		text === "Failed to parse state" &&
+		args.some(
+			(arg) =>
+				arg instanceof Error &&
+				(arg as Error & { code?: unknown }).code === "state_not_found",
+		)
+	);
 }
 
 function extractLogExtra(args: unknown[]): object | undefined {
@@ -717,8 +611,13 @@ function extractLogExtra(args: unknown[]): object | undefined {
 	if (errArg) {
 		return errArg as Error;
 	}
-	return args.find((arg) => arg && typeof arg === "object") as
-		object | undefined;
+	const objArg = args.find((arg) => arg && typeof arg === "object");
+	if (objArg) {
+		return objArg as object;
+	}
+	// Keep scalar details such as the provider's `?error=` code.
+	const rest = args.filter((arg) => arg !== undefined && arg !== null);
+	return rest.length ? { details: rest } : undefined;
 }
 
 export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
@@ -733,7 +632,8 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					const text = `[Better Auth] ${message}`;
 					const effectiveLevel =
 						level === "error" &&
-						(isClientJsonError(message, args) || isClientAuthError(message))
+						(isClientJsonError(message, args) ||
+							isClientAuthError(message, args))
 							? "warn"
 							: level;
 					switch (effectiveLevel) {
@@ -766,6 +666,28 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					domain: cookieDomain,
 				},
 			},
+			databaseHooks: {
+				user: {
+					create: {
+						// Counted here, not in the browser: the client event is lost
+						// to blockers and OAuth redirects. The user id joins it to the
+						// browser's person once the dashboard identifies them.
+						after: async (
+							user: { id: string },
+							ctx?: { path?: string; headers?: Headers } | null,
+						) => {
+							posthog.capture({
+								distinctId: user.id,
+								event: "account_created",
+								properties: {
+									method: resolveSignupMethod(ctx?.path),
+									country: getCountryFromHeaders(ctx?.headers),
+								},
+							});
+						},
+					},
+				},
+			},
 			session: {
 				cookieCache: {
 					enabled: false,
@@ -775,6 +697,13 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 			},
 			basePath: "/auth",
 			trustedOrigins: originUrls.split(","),
+			// Callbacks whose state carries no per-flow errorCallbackURL (missing or
+			// unreadable state) land here; the login page shows `?error=` as a
+			// toast. Better Auth's default `/auth/error` redirects to this API's
+			// root in production.
+			onAPIError: {
+				errorURL: `${uiUrl}/login`,
+			},
 			rateLimit: {
 				customStorage: {
 					consume: async (
@@ -909,7 +838,7 @@ If you didn't request this, you can safely ignore this email. Your password won'
 				},
 			},
 			baseURL: apiUrl || "http://localhost:4002",
-			secret: process.env.AUTH_SECRET ?? "dev-secret-key-must-be-32-chars!",
+			secret: getAuthSecret(),
 			database: createAuthDatabase(db),
 			socialProviders: {
 				// Social sign-in must never silently create an account: the login
@@ -942,18 +871,6 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							},
 							request?: Request,
 						) => {
-							// Fetch the user's onboarding status to include in Resend
-							const dbUser = await db.query.user.findFirst({
-								where: {
-									id: {
-										eq: user.id,
-									},
-								},
-								columns: {
-									onboardingCompleted: true,
-								},
-							});
-
 							// The email is now proven to belong to this user, so honor any
 							// team invitations that were waiting on the address.
 							await acceptPendingInvitesForUser({
@@ -968,11 +885,6 @@ If you didn't request this, you can safely ignore this email. Your password won'
 								userId: user.id,
 								source: "email_verification",
 								headers: request?.headers,
-							});
-
-							// Add verified email to Resend contacts with onboarding status
-							await createResendContact(user.email, user.name ?? undefined, {
-								onboarding_completed: dbUser?.onboardingCompleted ?? false,
 							});
 
 							// Send Discord notification for new verified signup
@@ -1095,6 +1007,31 @@ The LLM Gateway Team`.trim();
 										headers: { "Content-Type": "application/json" },
 									},
 								);
+							}
+						}
+					}
+
+					// SP-initiated SSO by email: Better Auth resolves the connection by
+					// the email's domain and takes the first row that matches, verified
+					// or not. Pin it to the verified connection that owns the domain so
+					// an unverified claim on the same domain can't shadow it.
+					if (
+						ctx.path === "/sign-in/sso" &&
+						ctx.body &&
+						typeof ctx.body === "object"
+					) {
+						const body = ctx.body as {
+							email?: string;
+							domain?: string;
+							providerId?: string;
+							organizationSlug?: string;
+						};
+						const domain = body.domain ?? body.email?.split("@")[1];
+						if (!body.providerId && !body.organizationSlug && domain) {
+							const providerId =
+								await findVerifiedSsoProviderIdForDomain(domain);
+							if (providerId) {
+								body.providerId = providerId;
 							}
 						}
 					}
@@ -1319,18 +1256,28 @@ The LLM Gateway Team`.trim();
 					// whose slug matches one of the user's linked accounts (the same
 					// derivation used for `isSsoUser`). Logged before the org
 					// auto-creation early-returns below so every SSO login is recorded.
-					// The resolved provider is reused below to JIT-join its org.
+					// The resolved provider is reused below to JIT-join its org and to
+					// decide whether the IdP-asserted email can be trusted.
 					let ssoProvider: {
 						id: string;
 						providerId: string;
 						organizationId: string | null;
+						domain: string;
+						domainVerified: boolean;
 					} | null = null;
 					if (ctx.path.startsWith("/sso/")) {
 						const linkedAccounts = await db.query.account.findMany({
 							where: { userId: { eq: userId } },
 							columns: { providerId: true },
 						});
-						const providerIds = linkedAccounts.map((a) => a.providerId);
+						// Per-provider callback paths name the provider that signed the
+						// user in; bind to it so another linked connection's org cannot
+						// stand in for the SSO feature check.
+						const callbackProviderId: unknown = ctx.params?.providerId;
+						const providerIds =
+							typeof callbackProviderId === "string"
+								? [callbackProviderId]
+								: linkedAccounts.map((a) => a.providerId);
 						const provider = providerIds.length
 							? await db.query.ssoProvider.findFirst({
 									where: { providerId: { in: providerIds } },
@@ -1338,6 +1285,8 @@ The LLM Gateway Team`.trim();
 										id: true,
 										providerId: true,
 										organizationId: true,
+										domain: true,
+										domainVerified: true,
 									},
 								})
 							: null;
@@ -1345,15 +1294,17 @@ The LLM Gateway Team`.trim();
 						if (provider?.organizationId) {
 							const organization = await db.query.organization.findFirst({
 								where: { id: { eq: provider.organizationId } },
-								columns: { id: true, plan: true, status: true },
+								columns: {
+									id: true,
+									plan: true,
+									status: true,
+									enterpriseFeatures: true,
+								},
 							});
 							if (
 								!organization ||
 								organization.status === "deleted" ||
-								!hasOrganizationEnterpriseAccess(
-									organization.id,
-									organization.plan,
-								)
+								!hasOrganizationEnterpriseFeature(organization, "sso")
 							) {
 								await db
 									.delete(tables.session)
@@ -1361,7 +1312,7 @@ The LLM Gateway Team`.trim();
 								return new Response(
 									JSON.stringify({
 										error: "enterprise_license_required",
-										message: "A valid Enterprise license is required",
+										message: "SSO is not included in this enterprise plan",
 									}),
 									{
 										status: 403,
@@ -1382,6 +1333,23 @@ The LLM Gateway Team`.trim();
 								},
 							});
 						}
+					}
+
+					// An org runs its own IdP, which can assert any email (including
+					// one at another company's domain). Only emails on the connection's
+					// DNS-verified domains are the org's to vouch for; an off-domain
+					// assertion must not verify the email or accept invites sent to
+					// it, or a later social sign-in by the real owner would link into
+					// this IdP-created account.
+					const ssoEmailTrusted = isSsoAssertedEmailTrusted(
+						ssoProvider,
+						newSession.user.email,
+					);
+					if (ssoProvider && !ssoEmailTrusted) {
+						logger.warn(
+							"SSO login asserted an email outside the connection's verified domains",
+							{ userId, providerId: ssoProvider.providerId },
+						);
 					}
 
 					// SSO-only enforcement catch-all: reject any session created through
@@ -1412,14 +1380,41 @@ The LLM Gateway Team`.trim();
 						return ssoRequiredResponse();
 					}
 
+					// Runs before the early returns below so returning users are covered
+					// too. Enterprise SSO logins arrive on the plugin's `/sso/...` callback
+					// paths. When the asserted email is on the connection's verified
+					// domain the org controls that mailbox, so treat it as verified —
+					// otherwise they'd be stuck behind the "verify your email" banner
+					// despite never using a password. The plugin defaults
+					// `emailVerified` to false because Entra/Okta don't send an
+					// email-verified claim. Off-domain emails stay unverified: the IdP
+					// can assert any address, and a verified email would let the real
+					// owner's later social sign-in implicitly link into this account.
+					if (
+						ctx.path.startsWith("/sso/") &&
+						ssoEmailTrusted &&
+						!newSession.user.emailVerified
+					) {
+						await db
+							.update(tables.user)
+							.set({ emailVerified: true })
+							.where(eq(tables.user.id, userId));
+						newSession.user.emailVerified = true;
+
+						logger.info("Automatically verified email for SSO user", {
+							userId,
+						});
+					}
+
 					// Auto-accept pending team invites once the email is trustworthy:
-					// verified (email/social flows), asserted by the IdP (SSO callback
-					// paths), or self-hosted (emails are auto-verified below). Runs
-					// before the default-org logic so invited users join their team's
-					// org instead of getting a personal default org.
+					// verified (email/social flows), asserted by the IdP on one of the
+					// connection's verified domains (SSO callback paths), or self-hosted
+					// (emails are auto-verified below). Runs before the default-org
+					// logic so invited users join their team's org instead of getting a
+					// personal default org.
 					if (
 						newSession.user.emailVerified ||
-						ctx.path.startsWith("/sso/") ||
+						(ctx.path.startsWith("/sso/") && ssoEmailTrusted) ||
 						!isHosted
 					) {
 						await acceptPendingInvitesForUser({
@@ -1451,8 +1446,11 @@ The LLM Gateway Team`.trim();
 					// Enterprise SSO JIT join: a user signing in through an org's SSO
 					// connection was vouched for by that org's IdP, so add them to the
 					// org as a developer instead of stranding them in a fresh personal
-					// "Default Organization". Orgs using SCIM already have the
-					// membership, making this a no-op. Never fatal to login.
+					// "Default Organization". This holds for off-domain emails too: the
+					// org decides who joins its own org; only trust in the email itself
+					// (verification, other orgs' invites) is gated on `ssoEmailTrusted`.
+					// Orgs using SCIM already have the membership, making this a no-op.
+					// Never fatal to login.
 					let autoJoinedOrgId: string | null = null;
 					if (ssoProvider?.organizationId && dbUser?.email) {
 						try {
@@ -1538,6 +1536,9 @@ The LLM Gateway Team`.trim();
 									referralOrganizationId: referralMatch
 										? decodeURIComponent(referralMatch[1])
 										: null,
+									referralIpAddress:
+										newSession.session.ipAddress ||
+										getClientIpFromHeaders(ctx.headers),
 								},
 							);
 						}
@@ -1559,24 +1560,6 @@ The LLM Gateway Team`.trim();
 						});
 					}
 
-					// Enterprise SSO logins arrive on the plugin's `/sso/...` callback
-					// paths. The IdP (whose domain the org controls) has authenticated
-					// the user, so their email is verified — otherwise they'd be stuck
-					// behind the "verify your email" banner despite never using a
-					// password. The plugin defaults `emailVerified` to false because
-					// Entra/Okta don't send an email-verified claim.
-					if (ctx.path.startsWith("/sso/") && !newSession.user.emailVerified) {
-						await db
-							.update(tables.user)
-							.set({ emailVerified: true })
-							.where(eq(tables.user.id, userId));
-						newSession.user.emailVerified = true;
-
-						logger.info("Automatically verified email for SSO user", {
-							userId,
-						});
-					}
-
 					// Only brand-new users reach this point (everyone else returned
 					// above), so this is the sign-up moment for both the email and the
 					// social flow. Enterprise SSO logins are exempt: those users were
@@ -1591,7 +1574,7 @@ The LLM Gateway Team`.trim();
 					}
 
 					// Check if this is a social login by querying the account table
-					// For OAuth signups, we need to send notifications and create Resend contacts
+					// OAuth signups are announced here; email signups on verification.
 					if (isHosted) {
 						const account = await db.query.account.findFirst({
 							where: {
@@ -1612,11 +1595,6 @@ The LLM Gateway Team`.trim();
 								newSession.user.name,
 								providerName,
 								getCountryFromHeaders(ctx.headers),
-							);
-
-							await createResendContact(
-								newSession.user.email,
-								newSession.user.name || undefined,
 							);
 						}
 					}

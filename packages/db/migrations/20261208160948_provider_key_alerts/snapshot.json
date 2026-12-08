@@ -1,0 +1,117 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "6d66ac0e-f4aa-4815-b6ba-7d657bedd0f9",
+  "prevIds": [
+    "7cf47897-3b70-4cc7-98e6-3b474908df93",
+    "775dc9ea-e45b-4907-adb9-e1ee74a0f07f",
+    "f87f5f70-be8d-4652-a331-3e1d2a7cdcd4"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "organization",
+        "provider_key_alert_settings"
+      ],
+      "writes": [
+        "s|col|public.organization.provider_key_alert_settings",
+        "n|col|public.organization.provider_key_alert_settings",
+        "e|col|public.organization.provider_key_alert_settings"
+      ],
+      "reads": [
+        "n|tbl|public.organization",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_key_hourly_stats",
+        "retried_gateway_error_count"
+      ],
+      "writes": [
+        "s|col|public.provider_key_hourly_stats.retried_gateway_error_count",
+        "n|col|public.provider_key_hourly_stats.retried_gateway_error_count",
+        "e|col|public.provider_key_hourly_stats.retried_gateway_error_count"
+      ],
+      "reads": [
+        "n|tbl|public.provider_key_hourly_stats",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_key_hourly_stats",
+        "retried_upstream_error_count"
+      ],
+      "writes": [
+        "s|col|public.provider_key_hourly_stats.retried_upstream_error_count",
+        "n|col|public.provider_key_hourly_stats.retried_upstream_error_count",
+        "e|col|public.provider_key_hourly_stats.retried_upstream_error_count"
+      ],
+      "reads": [
+        "n|tbl|public.provider_key_hourly_stats",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization",
+        "name": "provider_key_alert_settings",
+        "type": "json",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_key_hourly_stats",
+        "name": "retried_gateway_error_count",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_key_hourly_stats",
+        "name": "retried_upstream_error_count",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

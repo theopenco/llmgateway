@@ -3,7 +3,7 @@ import { getConfig } from "@/lib/config-server";
 import {
 	discountFraction,
 	isCodingModel,
-	isPremiumModel,
+	mappingSupportsCoding,
 } from "@llmgateway/shared";
 import {
 	effectiveUnitPrice,
@@ -85,13 +85,15 @@ export async function getCodingModelCards(): Promise<CodingModelCard[]> {
 
 	return codingModels.map((model) => {
 		const provider = getCheapestProvider(
-			model.mappings.filter(isActiveMapping),
+			model.mappings.filter(
+				(mapping) => isActiveMapping(mapping) && mappingSupportsCoding(mapping),
+			),
 		);
 		return {
 			id: model.id,
 			name: model.name ?? model.id,
 			family: model.family,
-			premium: isPremiumModel(model.id),
+			premium: model.premium,
 			recommended: recommendedIds.has(model.id),
 			contextSize: provider?.contextSize ?? null,
 			inputPrice: effectiveUnitPrice(provider?.inputPrice, provider?.discount),

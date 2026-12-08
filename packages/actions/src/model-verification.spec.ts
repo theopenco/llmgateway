@@ -1,15 +1,29 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { ProviderConfigError } from "./get-provider-endpoint.js";
 import {
 	createQueuedModelVerificationChecks,
 	disprovedCapabilities,
 	decryptModelVerificationCredential,
 	encryptModelVerificationCredential,
+	IMAGE_URL_PROBE,
+	INLINE_IMAGE_PROBE,
+	requiresInlineImages,
 	runProviderKeySmokeTest,
 	runProviderModelVerification,
+	prepareProviderModelVerificationRequest,
 } from "./model-verification.js";
+import { RED_IMAGE_URL } from "./verification-image.js";
 
 import type { ProviderModelVerificationTarget } from "@llmgateway/db";
+
+// Capability fixtures isolate their checks; the content baseline has its own suite.
+vi.mock("./model-verification-compatibility.js", () => ({
+	requiresMessageContentVerification: (target: {
+		apiFormat?: string;
+		decisions?: boolean;
+	}) => !target.decisions && target.apiFormat === "openai-chat-completions",
+}));
 
 vi.mock("./gcp-access-token.js", () => ({
 	getGcpServiceAccountAccessToken: vi.fn(async () => "derived-access-token"),
@@ -45,6 +59,167 @@ const chatStream = (usage: Record<string, unknown> | null = chatUsage) =>
 		.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
 		.join("") + "data: [DONE]\n\n";
 const responsesUsage = { input_tokens: 20, output_tokens: 2, total_tokens: 22 };
+
+it.each([
+	{ provider: "anthropic", reasoning: true },
+	{ provider: "anthropic", reasoning: false },
+	{ provider: "openai", reasoning: true },
+])(
+	"replays unpublished snapshot thinking only on its declared native protocol ($provider, $reasoning)",
+	async ({ provider, reasoning }) => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		try {
+			const native = await prepareProviderModelVerificationRequest(
+				{
+					model: "unpublished-replay-fixture",
+					messages: [
+						{ role: "user", content: "start" },
+						{
+							role: "assistant",
+							content: "",
+							reasoning_details: [
+								{
+									type: "reasoning.text",
+									format: "anthropic-claude-v1",
+									text: "thinking fixture",
+									signature: "anthropic:anthropic-signature-fixture",
+									block_index: 0,
+								},
+							],
+							tool_calls: [
+								{
+									id: "call-fixture",
+									type: "function",
+									function: { name: "ping", arguments: "{}" },
+								},
+							],
+						},
+						{ role: "tool", tool_call_id: "call-fixture", content: "pong" },
+					],
+				},
+				{
+					target: {
+						...target,
+						providerId: provider,
+						modelName: "unpublished-replay-fixture",
+						reasoning,
+						apiFormat: "provider-native",
+					},
+					token: "provider-fixture",
+					baseUrl: "https://provider.example",
+					skipEnvVars: true,
+				},
+			);
+			const serialized = JSON.stringify(native.payload);
+			if (provider === "anthropic" && reasoning) {
+				expect(serialized).toContain("anthropic-signature-fixture");
+				expect(native.payload).toMatchObject({
+					messages: expect.arrayContaining([
+						expect.objectContaining({
+							role: "assistant",
+							content: expect.arrayContaining([
+								{
+									type: "thinking",
+									thinking: "thinking fixture",
+									signature: "anthropic-signature-fixture",
+								},
+							]),
+						}),
+					]),
+				});
+			} else {
+				expect(serialized).not.toContain("anthropic-signature-fixture");
+			}
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	},
+);
+
+it("treats an unregistered provider without a base URL as a permanent configuration failure", async () => {
+	const fetchImplementation = vi.fn<typeof fetch>();
+	const options = {
+		target: { ...target, providerId: "unregistered-provider-fixture" },
+		token: "verification-key-fixture",
+		skipEnvVars: true,
+		fetchImplementation,
+	};
+	await expect(
+		prepareProviderModelVerificationRequest(
+			{
+				model: options.target.modelName,
+				messages: [{ role: "user", content: "fixture" }],
+			},
+			options,
+		),
+	).rejects.toBeInstanceOf(ProviderConfigError);
+	const result = await runProviderModelVerification(options);
+	expect(result.passed).toBe(false);
+	expect(result.checks[0]).toMatchObject({
+		id: "basic",
+		status: "failed",
+		feedback:
+			"Provider unregistered-provider-fixture has no registered endpoint.",
+	});
+	expect(
+		result.checks
+			.slice(1)
+			.every(
+				(check) =>
+					check.status === "skipped" &&
+					check.feedback ===
+						"Skipped because provider configuration is incomplete.",
+			),
+	).toBe(true);
+	expect(result.unsupportedToolChoices).toBeUndefined();
+	expect(result.unsupportedReasoningEfforts).toBeUndefined();
+	expect(fetchImplementation).not.toHaveBeenCalled();
+});
+
+it.each(["configuration", "network"])(
+	"does not confuse %s failures with unsupported tool modes",
+	async (kind) => {
+		const error =
+			kind === "configuration"
+				? new ProviderConfigError("Missing provider workspace.")
+				: new TypeError("fetch failed");
+		const fetchImplementation = vi
+			.fn<typeof fetch>()
+			.mockRejectedValue(error)
+			.mockResolvedValueOnce(Response.json(chatBody({ content: "OK" })));
+		const result = await runProviderModelVerification({
+			target: {
+				...target,
+				providerId: "openai",
+				streaming: false,
+				vision: false,
+				audio: false,
+				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: false,
+				reasoning: false,
+				reasoningMaxTokens: false,
+				reasoningEfforts: null,
+				webSearch: false,
+			},
+			token: "provider-fixture",
+			fetchImplementation,
+		});
+		expect(result.passed).toBe(false);
+		expect(result.checks.find((check) => check.id === "tools")).toMatchObject({
+			status: "failed",
+			feedback: error.message,
+		});
+		expect(result.unsupportedToolChoices).toBeUndefined();
+		expect(
+			result.checks.find((check) => check.id === "json_output")?.status,
+		).toBe(kind === "configuration" ? "skipped" : "failed");
+		expect(fetchImplementation).toHaveBeenCalledTimes(
+			kind === "configuration" ? 2 : 3,
+		);
+	},
+);
+
 const googleUsage = {
 	promptTokenCount: 20,
 	candidatesTokenCount: 2,
@@ -71,7 +246,9 @@ describe("model verification", () => {
 	it("keeps Chat Completions payloads when the base URL contains /responses", async () => {
 		const fetchImplementation = vi
 			.fn<typeof fetch>()
-			.mockResolvedValue(Response.json(chatBody({ content: "OK" })));
+			.mockImplementation(async () =>
+				Response.json(chatBody({ content: "OK" })),
+			);
 		const result = await runProviderModelVerification({
 			target: {
 				...target,
@@ -93,7 +270,7 @@ describe("model verification", () => {
 		});
 
 		expect(result.passed).toBe(true);
-		expect(fetchImplementation).toHaveBeenCalledOnce();
+		expect(fetchImplementation).toHaveBeenCalledTimes(4);
 		const [endpoint, request] = fetchImplementation.mock.calls[0];
 		expect(endpoint).toBe(
 			"https://carrier.example/responses-proxy/v1/chat/completions",
@@ -321,7 +498,10 @@ describe("model verification", () => {
 						],
 					}),
 				)
-				.mockResolvedValueOnce(Response.json(body));
+				.mockResolvedValueOnce(Response.json(body))
+				.mockImplementation(async () =>
+					Response.json(chatBody({ content: "OK" })),
+				);
 
 			const result = await runProviderModelVerification({
 				target: {
@@ -346,6 +526,7 @@ describe("model verification", () => {
 			expect(result.checks.map((check) => check.id)).toEqual([
 				"basic",
 				"tools",
+				...(apiFormat === "openai-chat-completions" ? ["message_content"] : []),
 			]);
 			expect(result.passed).toBe(true);
 			const [toolEndpoint, toolRequest] = fetchImplementation.mock.calls[1];
@@ -783,6 +964,147 @@ describe("model verification", () => {
 		const png = Buffer.from(url.split(",")[1], "base64");
 		expect(png.readUInt32BE(16)).toBeGreaterThan(1);
 		expect(png.readUInt32BE(20)).toBeGreaterThan(1);
+	});
+
+	describe("vision image URL probe", () => {
+		const visionOnly: ProviderModelVerificationTarget = {
+			...target,
+			providerId: "custom-carrier",
+			streaming: false,
+			vision: true,
+			audio: false,
+			tools: false,
+			jsonOutput: false,
+			jsonOutputSchema: false,
+			reasoning: false,
+			reasoningMaxTokens: false,
+			webSearch: false,
+		};
+		const red = () => Response.json(chatBody({ content: "It is red." }));
+		const imageUrlOf = (call: Parameters<typeof fetch>) =>
+			JSON.parse(String(call[1]?.body)).messages[0].content[1].image_url.url;
+
+		it("passes on inline images when the endpoint refuses an image URL", async () => {
+			const fetchImplementation = vi
+				.fn<typeof fetch>()
+				.mockResolvedValueOnce(Response.json(chatBody({ content: "OK" })))
+				.mockResolvedValueOnce(red())
+				.mockResolvedValueOnce(
+					Response.json(
+						{
+							error: {
+								message:
+									"Remote media URLs are not supported; provide media inline as a data URL.",
+							},
+						},
+						{ status: 400 },
+					),
+				);
+			const result = await runProviderModelVerification({
+				target: visionOnly,
+				token: "provider-key",
+				baseUrl: "https://carrier.example",
+				fetchImplementation,
+			});
+
+			expect(result.passed).toBe(true);
+			const vision = result.checks.find((check) => check.id === "vision");
+			expect(vision).toMatchObject({
+				status: "passed",
+				feedback: expect.stringContaining("inline images only"),
+				probes: [
+					{ label: INLINE_IMAGE_PROBE, status: "passed" },
+					{ label: IMAGE_URL_PROBE, status: "failed" },
+				],
+			});
+			expect(requiresInlineImages(result.checks)).toBe(true);
+			expect(imageUrlOf(fetchImplementation.mock.calls[1])).toMatch(
+				/^data:image\/png;base64,/,
+			);
+			expect(imageUrlOf(fetchImplementation.mock.calls[2])).toBe(RED_IMAGE_URL);
+		});
+
+		it("does not mark a listing on an inconclusive image URL probe", async () => {
+			const fetchImplementation = vi
+				.fn<typeof fetch>()
+				.mockResolvedValueOnce(Response.json(chatBody({ content: "OK" })))
+				.mockResolvedValueOnce(red())
+				.mockResolvedValueOnce(
+					Response.json({ error: { message: "upstream" } }, { status: 502 }),
+				);
+			const result = await runProviderModelVerification({
+				target: visionOnly,
+				token: "provider-key",
+				baseUrl: "https://carrier.example",
+				fetchImplementation,
+			});
+
+			expect(result.passed).toBe(true);
+			expect(
+				result.checks.find((check) => check.id === "vision")?.probes?.[1],
+			).toMatchObject({
+				label: IMAGE_URL_PROBE,
+				status: "failed",
+				inconclusive: true,
+			});
+			expect(requiresInlineImages(result.checks)).toBe(false);
+		});
+
+		it("needs nothing when the endpoint fetches the image URL", async () => {
+			const fetchImplementation = vi
+				.fn<typeof fetch>()
+				.mockResolvedValueOnce(Response.json(chatBody({ content: "OK" })))
+				.mockResolvedValueOnce(red())
+				.mockResolvedValueOnce(red());
+			const result = await runProviderModelVerification({
+				target: visionOnly,
+				token: "provider-key",
+				baseUrl: "https://carrier.example",
+				fetchImplementation,
+			});
+
+			expect(result.passed).toBe(true);
+			expect(requiresInlineImages(result.checks)).toBe(false);
+			expect(fetchImplementation).toHaveBeenCalledTimes(3);
+		});
+
+		it("skips the image URL probe for a listing that inlines images", async () => {
+			const fetchImplementation = vi
+				.fn<typeof fetch>()
+				.mockResolvedValueOnce(Response.json(chatBody({ content: "OK" })))
+				.mockResolvedValueOnce(red());
+			const result = await runProviderModelVerification({
+				target: { ...visionOnly, requiresBase64Images: true },
+				token: "provider-key",
+				baseUrl: "https://carrier.example",
+				fetchImplementation,
+			});
+
+			expect(result.passed).toBe(true);
+			expect(
+				result.checks.find((check) => check.id === "vision")?.probes,
+			).toBeUndefined();
+			expect(fetchImplementation).toHaveBeenCalledTimes(2);
+		});
+
+		it("fails without probing a URL when the inline image fails", async () => {
+			const fetchImplementation = vi
+				.fn<typeof fetch>()
+				.mockResolvedValueOnce(Response.json(chatBody({ content: "OK" })))
+				.mockResolvedValueOnce(
+					Response.json(chatBody({ content: "I cannot see images." })),
+				);
+			const result = await runProviderModelVerification({
+				target: visionOnly,
+				token: "provider-key",
+				baseUrl: "https://carrier.example",
+				fetchImplementation,
+			});
+
+			expect(result.passed).toBe(false);
+			expect(requiresInlineImages(result.checks)).toBe(false);
+			expect(fetchImplementation).toHaveBeenCalledTimes(2);
+		});
 	});
 
 	it("derives queued checks from mapping-level capabilities", () => {
@@ -1489,6 +1811,9 @@ describe("model verification", () => {
 			.mockResolvedValueOnce(
 				response(chatBody({ content: "The image is red." })),
 			)
+			.mockResolvedValueOnce(
+				response(chatBody({ content: "The image is red." })),
+			)
 			.mockResolvedValueOnce(response(chatBody({ content: "I hear a tone." })))
 			.mockResolvedValueOnce(
 				response(
@@ -1561,7 +1886,7 @@ describe("model verification", () => {
 		expect(result.checks.every((check) => check.status === "passed")).toBe(
 			true,
 		);
-		expect(fetchImplementation).toHaveBeenCalledTimes(10);
+		expect(fetchImplementation).toHaveBeenCalledTimes(11);
 	});
 
 	it("runs completion and streaming checks without the gateway test runner", async () => {
@@ -1772,7 +2097,7 @@ describe("model verification", () => {
 			expect(result.checks[0]).toMatchObject({
 				status: "failed",
 				feedback:
-					"The operation was aborted due to timeout (timed out on all 3 attempts)",
+					"The provider endpoint did not respond within 120 seconds (timed out on all 3 attempts).",
 			});
 			expect(result.checks[0]).not.toHaveProperty("warning");
 		});
@@ -1954,7 +2279,10 @@ describe("model verification - declared web search format", () => {
 		const fetchImplementation = vi
 			.fn<typeof fetch>()
 			.mockResolvedValueOnce(Response.json(chatBody({ content: "OK" })))
-			.mockResolvedValueOnce(Response.json(searchResponse));
+			.mockResolvedValueOnce(Response.json(searchResponse))
+			.mockImplementation(async () =>
+				Response.json(chatBody({ content: "OK" })),
+			);
 		const result = await runProviderModelVerification({
 			target: searchTarget(webSearchFormat),
 			token: "provider-key",
@@ -2004,6 +2332,9 @@ describe("model verification - declared web search format", () => {
 					}),
 				),
 			);
+		fetchImplementation.mockImplementation(async () =>
+			Response.json(chatBody({ content: "OK" })),
+		);
 		const result = await runProviderModelVerification({
 			target: {
 				...searchTarget("web_search_tool"),

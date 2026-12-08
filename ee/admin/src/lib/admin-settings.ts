@@ -1,3 +1,4 @@
+import { apiErrorMessage, isSessionRejected } from "./api-error";
 import { createServerApiClient } from "./server-api";
 
 import type { SystemBannerSeverity } from "@llmgateway/shared";
@@ -5,6 +6,12 @@ import type { SystemBannerSeverity } from "@llmgateway/shared";
 export async function getCreditPurchaseBlock() {
 	const $api = await createServerApiClient();
 	const { data } = await $api.GET("/admin/settings/credit-purchase-block");
+	return data ?? null;
+}
+
+export async function getDailyVerificationScope() {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/settings/daily-verification-scope");
 	return data ?? null;
 }
 
@@ -41,16 +48,41 @@ export interface ContentFilterSettingsInput {
 	providerIds: string[];
 	sampleRatePercent: number;
 	enforce: boolean;
+	enforceProviderIds: string[];
+	devPassEnforceProviderIds: string[];
+	enforceSampleRatePercent: number;
 	enforceEnterprise: boolean;
 	classifier: "openai" | "jev" | "internal";
+	shadowClassifiers: ("openai" | "jev" | "internal")[];
 	internalScope: "full" | "latest_turn";
+	openaiScope: "full" | "latest_turn";
 	moderateImages: boolean;
+	moderateEmbeddings: boolean;
+	blockGroups: ("csam" | "sexual" | "cyber")[] | null;
+	csamScoreThreshold: number;
+	preserveFlaggedPayloads: boolean;
+	preserveFlaggedPayloadsEnterprise: boolean;
+	preserveFlaggedGroups: ("csam" | "sexual" | "cyber")[];
 }
 
 export async function getContentFilterSettings() {
 	const $api = await createServerApiClient();
-	const { data } = await $api.GET("/admin/settings/content-filter");
-	return data ?? null;
+	const { data, error, response } = await $api.GET(
+		"/admin/settings/content-filter",
+	);
+	if (isSessionRejected(response)) {
+		return null;
+	}
+	if (!response.ok || !data) {
+		throw new Error(
+			apiErrorMessage(
+				error,
+				"Failed to load content filter settings",
+				response,
+			),
+		);
+	}
+	return data;
 }
 
 export async function getBlockedSignupEmailDomains() {

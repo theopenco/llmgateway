@@ -2,7 +2,7 @@
 
 import { Check, Copy } from "lucide-react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { useState, useEffect, useCallback } from "react";
+import { useCallback, useMemo, useState } from "react";
 
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
@@ -24,7 +24,8 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
-import { useFetchClient } from "@/lib/fetch-client";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
+import { useApi } from "@/lib/fetch-client";
 
 import { Time } from "@llmgateway/shared";
 
@@ -94,7 +95,7 @@ export function AuditLogsClient() {
 	const router = useRouter();
 	const searchParams = useSearchParams();
 	const organizationId = params.orgId as string;
-	const fetchClient = useFetchClient();
+	const api = useApi();
 	const isMobile = useIsMobile();
 	const { selectedOrganization } = useDashboardNavigation();
 	const { user } = useUser();
@@ -106,12 +107,6 @@ export function AuditLogsClient() {
 		(member) => member.userId === user?.id,
 	)?.role;
 
-	const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
-	const [isLoading, setIsLoading] = useState(true);
-	const [isLoadingMore, setIsLoadingMore] = useState(false);
-	const [error, setError] = useState<string | null>(null);
-	const [nextCursor, setNextCursor] = useState<string | null>(null);
-	const [hasMore, setHasMore] = useState(false);
 	const [copiedId, setCopiedId] = useState<string | null>(null);
 
 	const copyToClipboard = useCallback(async (text: string) => {
@@ -127,9 +122,6 @@ export function AuditLogsClient() {
 	// Filters from URL query params
 	const actionFilter = searchParams.get("action") ?? "";
 	const resourceTypeFilter = searchParams.get("resourceType") ?? "";
-	const [filterOptions, setFilterOptions] = useState<FilterOptions | null>(
-		null,
-	);
 
 	// Update URL query params
 	const updateFilters = useCallback(
@@ -149,102 +141,74 @@ export function AuditLogsClient() {
 
 	// Check if user can view audit logs (enterprise plan + owner/admin)
 	const canViewAuditLogs =
-		selectedOrganization?.enterpriseAccess === true &&
+		hasEnterpriseFeature(selectedOrganization, "audit_logs") &&
 		(currentUserRole === "owner" || currentUserRole === "admin");
 
-	// Fetch filter options
-	const fetchFilterOptions = useCallback(async () => {
-		try {
-			const response = await fetchClient.GET(
-				"/audit-logs/{organizationId}/filters",
-				{
-					params: { path: { organizationId } },
-				},
-			);
+	const { data: filterData } = api.useQuery(
+		"get",
+		"/audit-logs/{organizationId}/filters",
+		{ params: { path: { organizationId } } },
+		{ enabled: canViewAuditLogs },
+	);
+	const filterOptions = (filterData ?? null) as FilterOptions | null;
 
-			if (response.data) {
-				setFilterOptions(response.data as FilterOptions);
-			}
-		} catch {
-			// Silently fail for filter options
-		}
-	}, [fetchClient, organizationId]);
+	const auditLogsQuery: { action?: string; resourceType?: string } = {};
+	if (actionFilter) {
+		auditLogsQuery.action = actionFilter;
+	}
+	if (resourceTypeFilter) {
+		auditLogsQuery.resourceType = resourceTypeFilter;
+	}
 
-	// Fetch audit logs with pagination
-	const fetchAuditLogs = useCallback(
-		async (cursor?: string) => {
-			try {
-				const isInitialLoad = !cursor;
-				if (isInitialLoad) {
-					setIsLoading(true);
-				} else {
-					setIsLoadingMore(true);
-				}
-
-				const queryParams: Record<string, string> = {};
-				if (cursor) {
-					queryParams.cursor = cursor;
-				}
-				if (actionFilter) {
-					queryParams.action = actionFilter;
-				}
-				if (resourceTypeFilter) {
-					queryParams.resourceType = resourceTypeFilter;
-				}
-
-				const response = await fetchClient.GET("/audit-logs/{organizationId}", {
-					params: {
-						path: { organizationId },
-						query: queryParams,
-					},
-				});
-
-				if (!response.data) {
-					setError("Failed to load audit logs");
-					return;
-				}
-
-				const data = response.data as AuditLogsResponse;
-
-				if (isInitialLoad) {
-					setAuditLogs(data.auditLogs);
-				} else {
-					setAuditLogs((prev) => [...prev, ...data.auditLogs]);
-				}
-
-				setNextCursor(data.pagination.nextCursor);
-				setHasMore(data.pagination.hasMore);
-				setError(null);
-			} catch {
-				setError("Failed to load audit logs");
-			} finally {
-				setIsLoading(false);
-				setIsLoadingMore(false);
-			}
+	const {
+		data,
+		isLoading,
+		error: auditLogsError,
+		refetch,
+		fetchNextPage,
+		hasNextPage,
+		isFetching,
+		isFetchingNextPage,
+		isFetchNextPageError,
+	} = api.useInfiniteQuery(
+		"get",
+		"/audit-logs/{organizationId}",
+		{ params: { path: { organizationId }, query: auditLogsQuery } },
+		{
+			enabled: canViewAuditLogs,
+			refetchOnWindowFocus: false,
+			// Revalidate on every page entry, as the old mount fetch did.
+			staleTime: 0,
+			// "" survives openapi-react-query's `pageParam = 0` default. It goes out
+			// as an empty `cursor=`, which the endpoint reads as no cursor.
+			initialPageParam: "",
+			getNextPageParam: (lastPage) =>
+				lastPage?.pagination?.hasMore
+					? lastPage.pagination.nextCursor
+					: undefined,
 		},
-		[fetchClient, organizationId, actionFilter, resourceTypeFilter],
 	);
 
-	// Fetch filter options on mount
-	useEffect(() => {
-		if (canViewAuditLogs) {
-			void fetchFilterOptions();
-		}
-	}, [canViewAuditLogs, fetchFilterOptions]);
-
-	// Fetch audit logs when filters change
-	useEffect(() => {
-		if (canViewAuditLogs) {
-			setAuditLogs([]);
-			setNextCursor(null);
-			void fetchAuditLogs();
-		} else {
-			setIsLoading(false);
-		}
-	}, [canViewAuditLogs, fetchAuditLogs]);
+	const auditLogs = useMemo(
+		() =>
+			data?.pages.flatMap((page) => (page as AuditLogsResponse).auditLogs) ??
+			[],
+		[data],
+	);
+	const error =
+		auditLogsError && auditLogs.length === 0
+			? "Failed to load audit logs"
+			: null;
+	const loadMoreError = isFetchNextPageError
+		? "Failed to load audit logs"
+		: null;
+	const refreshError =
+		auditLogsError && auditLogs.length > 0 && !isFetchNextPageError
+			? "Failed to refresh audit logs"
+			: null;
 
 	// If not enterprise plan, show contact sales
-	if (selectedOrganization?.enterpriseAccess !== true) {
+	if (!hasEnterpriseFeature(selectedOrganization, "audit_logs")) {
 		return <ContactSalesCard />;
 	}
 
@@ -260,19 +224,21 @@ export function AuditLogsClient() {
 	// If not owner or admin, show access denied
 	if (currentUserRole !== "owner" && currentUserRole !== "admin") {
 		return (
-			<Card>
-				<CardHeader>
-					<CardTitle>Access Denied</CardTitle>
-					<CardDescription>
-						Only organization owners and admins can view audit logs.
-					</CardDescription>
-				</CardHeader>
-			</Card>
+			<div className="p-4 pt-6 md:p-8">
+				<Card>
+					<CardHeader>
+						<CardTitle>Access Denied</CardTitle>
+						<CardDescription>
+							Only organization owners and admins can view audit logs.
+						</CardDescription>
+					</CardHeader>
+				</Card>
+			</div>
 		);
 	}
 
 	return (
-		<div className="space-y-6">
+		<div className="space-y-6 p-4 pt-6 md:p-8">
 			<Card>
 				<CardHeader>
 					<CardTitle>Audit Logs</CardTitle>
@@ -342,6 +308,20 @@ export function AuditLogsClient() {
 					{error && (
 						<div className="p-4 mb-4 text-sm text-red-800 bg-red-100 rounded-lg dark:bg-red-900/20 dark:text-red-400">
 							{error}
+						</div>
+					)}
+
+					{/* Background refresh failed; cached rows are still shown */}
+					{refreshError && (
+						<div className="flex flex-wrap items-center justify-between gap-3 p-4 mb-4 text-sm text-red-800 bg-red-100 rounded-lg dark:bg-red-900/20 dark:text-red-400">
+							<span>{refreshError}</span>
+							<Button
+								variant="outline"
+								size="sm"
+								onClick={() => void refetch()}
+							>
+								Retry
+							</Button>
 						</div>
 					)}
 
@@ -543,14 +523,25 @@ export function AuditLogsClient() {
 									</table>
 								</div>
 							)}
-							{hasMore && (
-								<div className="flex justify-center pt-4">
+							{hasNextPage && (
+								<div className="flex flex-col items-center gap-2 pt-4">
+									{loadMoreError && (
+										<p className="text-sm text-red-800 dark:text-red-400">
+											{loadMoreError}
+										</p>
+									)}
 									<Button
-										onClick={() => fetchAuditLogs(nextCursor ?? undefined)}
-										disabled={isLoadingMore}
+										onClick={() => void fetchNextPage()}
+										// isFetching also blocks paginating during the entry
+										// refresh, which would cancel it (cancelRefetch).
+										disabled={isFetching || refreshError !== null}
 										variant="outline"
 									>
-										{isLoadingMore ? "Loading..." : "Load More"}
+										{isFetchingNextPage
+											? "Loading..."
+											: loadMoreError
+												? "Retry"
+												: "Load More"}
 									</Button>
 								</div>
 							)}

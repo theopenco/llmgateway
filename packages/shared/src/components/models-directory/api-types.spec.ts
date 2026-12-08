@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { fetchModelsResponseFromApi } from "./api-types";
+import { fetchModelsFromApi, fetchModelsResponseFromApi } from "./api-types";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -28,5 +28,48 @@ describe("fetchModelsResponseFromApi", () => {
 			{ cache: "no-store" },
 		);
 		expect(await response.text()).toBe(body);
+	});
+});
+
+describe("fetchModelsFromApi", () => {
+	it("keeps only the declared model and mapping fields", async () => {
+		const body = JSON.stringify({
+			models: [
+				{
+					id: "spec-model",
+					name: "Spec Model",
+					status: "active",
+					logsCount: 12,
+					statsUpdatedAt: "2026-01-01T00:00:00.000Z",
+					mappings: [
+						{
+							id: "spec-mapping",
+							providerId: "openai",
+							inputPrice: "0.000001",
+							discount: null,
+							status: "active",
+							avgTimeToFirstToken: 250,
+							supportsDeveloperRole: true,
+						},
+					],
+				},
+			],
+		});
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body));
+
+		const [model] = await fetchModelsFromApi("https://pick.example.com");
+
+		expect(Object.keys(model).sort()).toEqual(
+			["id", "loungePlan", "mappings", "name", "premium", "status"].sort(),
+		);
+		expect(model.mappings).toEqual([
+			{
+				id: "spec-mapping",
+				providerId: "openai",
+				inputPrice: "0.000001",
+				discount: null,
+				status: "active",
+			},
+		]);
 	});
 });
