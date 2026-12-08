@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
 	buildComment,
+	buildComments,
 	existingKey,
 	openHighFindings,
 	postReview,
@@ -118,6 +119,30 @@ assert.deepEqual(
 		["c.ts", 1],
 	],
 );
+
+// The same finding on identical code at two lines in one scan: two keys, two
+// threads, and resolving one leaves the other open.
+const twice = [
+	finding("a.ts", 20, "SQL injection"),
+	finding("a.ts", 10, "SQL injection"),
+];
+const [second, first] = buildComments(twice, read);
+assert.equal(first.key, built.key);
+assert.notEqual(second.key, first.key);
+assert.deepEqual(
+	selectNew(twice, [thread(built.body)], changed, read).map((c) => c.line),
+	[20],
+);
+const both = openHighFindings(
+	twice,
+	[thread(first.body, true), thread(second.body, false)],
+	read,
+);
+assert.deepEqual(
+	both.open.map((c) => c.line),
+	[20],
+);
+assert.deepEqual(both.unanchored, []);
 
 // Fallback field shapes from the scanner.
 const alt = buildComment(
