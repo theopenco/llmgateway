@@ -118,7 +118,7 @@ Never ask for or echo API keys or OAuth secrets. Keys for local e2e, demos or be
 - To review, sync or resolve conflicts on an existing PR, follow the `pull-request` skill's Review loop and push to the same branch, never a new PR.
 - Write pull request links in full (`https://github.com/theopenco/llmgateway/pull/<n>`) in every PR status, summary and handoff, never as a bare `#<n>`; a commit hash does not replace the PR link.
 - PRs are ready for review (not drafts) unless the user asks otherwise, and their title and description always reflect the final scope. Split independently reviewable layers into native stacked PRs with `gh stack`.
-- Review is layered, not a single gate: self-review before the PR (`pull-request` skill), CodeRabbit on every PR, a maintainer review requested on `risk: high` (`pr-risk`), then the merge queue. `REVIEW.md` is the brief every reviewer loads; when a finding repeats, fix it at the source (ESLint rule, skill line, `REVIEW.md`) instead of re-explaining it.
+- Review is layered, not a single gate: self-review before the PR (`pull-request` skill), CodeRabbit on every PR, `risk-gate` approval scaled by risk, then the merge queue. `REVIEW.md` is the brief every reviewer loads; when a finding repeats, fix it at the source (ESLint rule, skill line, `REVIEW.md`) instead of re-explaining it.
 
 ## License
 

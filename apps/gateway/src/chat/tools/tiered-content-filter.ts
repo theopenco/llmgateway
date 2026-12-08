@@ -1,3 +1,4 @@
+import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { getOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
 
 import {
@@ -150,6 +151,11 @@ export async function resolveTieredContentFilterPlan(
 	settings: ContentFilterSettings,
 	random: () => number = randomFloat,
 ): Promise<TieredContentFilterPlan | null> {
+	// EU mode: every classifier (OpenAI moderation, jev, the internal one) runs
+	// outside the EU, so prompts never reach them.
+	if (isEuGatewayMode()) {
+		return null;
+	}
 	// Optional: settings cached by an older release lack these fields.
 	const providerEnforced =
 		(settings.enforceProviderIds?.includes(providerId) ?? false) ||

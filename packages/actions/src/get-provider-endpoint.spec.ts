@@ -465,6 +465,34 @@ describe("getProviderEndpoint", () => {
 			);
 		});
 
+		it("uses the multi-region host for an env or credential `eu` region", () => {
+			process.env.LLM_GOOGLE_CLOUD_PROJECT = "project-a";
+			process.env.LLM_GOOGLE_VERTEX_REGION = "eu";
+			process.env.LLM_GOOGLE_VERTEX_TOKEN_TYPE = "oauth";
+
+			expect(
+				getProviderEndpoint("google-vertex", undefined, "gemini-2.5-pro"),
+			).toBe(
+				"https://aiplatform.eu.rep.googleapis.com/v1/projects/project-a/locations/eu/publishers/google/models/gemini-2.5-pro:generateContent",
+			);
+
+			delete process.env.LLM_GOOGLE_VERTEX_REGION;
+			expect(
+				getProviderEndpoint(
+					"google-vertex",
+					undefined,
+					"gemini-2.5-pro",
+					undefined,
+					false,
+					false,
+					false,
+					{ env_config: { project: "project-b", region: "eu" } },
+				),
+			).toBe(
+				"https://aiplatform.eu.rep.googleapis.com/v1/projects/project-b/locations/eu/publishers/google/models/gemini-2.5-pro:generateContent",
+			);
+		});
+
 		it("honors per-key providerKeyOptions over env var", () => {
 			process.env.LLM_GOOGLE_CLOUD_PROJECT = "project-a";
 			process.env.LLM_GOOGLE_VERTEX_TOKEN_TYPE = "api-key";
