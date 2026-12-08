@@ -77,14 +77,21 @@ type ContentFilterLatencyStatsInsert =
 type ContentFilterScoreStatsInsert =
 	typeof contentFilterHourlyScoreStats.$inferInsert;
 
-const SCORE_BUCKET_EDGES_SQL = sql.raw(
-	`array[${CONTENT_FILTER_SCORE_BUCKET_EDGES.join(", ")}]::double precision[]`,
+// Bucket of a score as a plain CASE. Postgres inlines a lateral bucket into
+// every SCORE_BUCKET_COUNTS_SQL filter, so the histogram groups by bucket
+// first; evaluating it once per bucket per score was most of the rollup's CPU.
+const SCORE_BUCKET_SQL = sql.raw(
+	`case ${CONTENT_FILTER_SCORE_BUCKET_EDGES.map(
+		(edge, bucket) =>
+			`when entry.value::double precision <= ${edge} then ${bucket}`,
+	).join(" ")} else ${CONTENT_FILTER_SCORE_BUCKET_EDGES.length} end`,
 );
 // One count per bucket, bucket 0 first; see CONTENT_FILTER_SCORE_BUCKET_EDGES.
 const SCORE_BUCKET_COUNTS_SQL = sql.raw(
 	`array[${Array.from(
 		{ length: CONTENT_FILTER_SCORE_BUCKET_EDGES.length + 1 },
-		(_, bucket) => `count(*) filter (where score.bucket = ${bucket})::int`,
+		(_, bucket) =>
+			`coalesce(sum(scores) filter (where bucket = ${bucket}), 0)::int`,
 	).join(", ")}]`,
 );
 
@@ -349,7 +356,7 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 			null::text as api_key_id,
 			null::text as used_model,
 			null::text as used_provider,
-			score.category,
+			category,
 			classifier,
 			role,
 			internal_scope,
@@ -364,22 +371,22 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 			null::jsonb as latency,
 			level,
 			${SCORE_BUCKET_COUNTS_SQL} as score_buckets
-		from verdicts
-		cross join lateral (
-			select
-				entry.key as category,
-				(
-					select count(*)
-					from unnest(${SCORE_BUCKET_EDGES_SQL}) as edge
-					where edge < entry.value::double precision
-				)::int as bucket
-			from jsonb_each(
-				case when jsonb_typeof(category_scores) = 'object' then category_scores else '{}'::jsonb end
-			) as entry
-			where jsonb_typeof(entry.value) = 'number'
-		) as score
-		where first_for_request
-		group by score.category, classifier, role, internal_scope, level
+		-- Count per bucket first, so the bucket is computed once per score.
+		from (
+			select score.category, classifier, role, internal_scope, level, score.bucket,
+				count(*) as scores
+			from verdicts
+			cross join lateral (
+				select entry.key as category, ${SCORE_BUCKET_SQL} as bucket
+				from jsonb_each(
+					case when jsonb_typeof(category_scores) = 'object' then category_scores else '{}'::jsonb end
+				) as entry
+				where jsonb_typeof(entry.value) = 'number'
+			) as score
+			where first_for_request
+			group by score.category, classifier, role, internal_scope, level, score.bucket
+		) as score_counts
+		group by category, classifier, role, internal_scope, level
 	`);
 
 	const values: ContentFilterStatsInsert[] = [];
