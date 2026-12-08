@@ -144,7 +144,8 @@ Probe the deployment. The same model differs between providers, and an
   `model-metadata.spec.ts`.
 - `openWeights: true` (model level) — only when the creator publishes the
   weights for download; cite the release in the PR. Leave it unset on hosted
-  speed tiers, routers and fine-tunes of an open model. It drives the
+  speed tiers and routers of an open model, and on any variant whose own
+  weights are not published. It drives the
   `/rankings` open-weight filter.
 
 Follow the comment rule in [Catalogue rules](#catalogue-rules).
