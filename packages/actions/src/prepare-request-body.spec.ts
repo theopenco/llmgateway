@@ -7424,6 +7424,121 @@ describe("prepareRequestBody - reasoning.max_tokens forwarding", () => {
 	});
 });
 
+describe("prepareRequestBody - Claude thinking budget fits maxOutput", () => {
+	async function prepareClaude(
+		provider: "anthropic" | "vertex-anthropic" | "aws-bedrock",
+		model: string,
+		options: {
+			maxTokens?: number;
+			effort?: "low" | "high" | "xhigh" | "max";
+			reasoningMaxTokens?: number;
+		},
+	) {
+		return (await prepareRequestBody(
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "What is 2/3 + 1/4 + 5/6?" }],
+			false, // stream
+			undefined, // temperature
+			options.maxTokens,
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			options.effort,
+			true, // supportsReasoning
+			false, // isProd
+			20, // maxImageSizeMB
+			null, // userPlan
+			undefined, // sensitive_word_check
+			undefined, // image_config
+			undefined, // effort
+			undefined, // imageGenerations
+			undefined, // webSearchTool
+			options.reasoningMaxTokens,
+		)) as any;
+	}
+
+	test("effort max on a 32K-output model keeps max_tokens at maxOutput", async () => {
+		// claude-opus-4-5-20251101 on Vertex: maxOutput 32000, budget thinking.
+		const requestBody = await prepareClaude(
+			"vertex-anthropic",
+			"claude-opus-4-5-20251101",
+			{ effort: "max" },
+		);
+
+		expect(requestBody.thinking).toEqual({
+			type: "enabled",
+			budget_tokens: 31000,
+		});
+		expect(requestBody.max_tokens).toBe(32000);
+	});
+
+	test("a caller max_tokens is raised no further than maxOutput", async () => {
+		const requestBody = await prepareClaude(
+			"vertex-anthropic",
+			"claude-opus-4-5-20251101",
+			{ effort: "max", maxTokens: 4000 },
+		);
+
+		expect(requestBody.thinking.budget_tokens).toBe(31000);
+		expect(requestBody.max_tokens).toBe(32000);
+	});
+
+	test("reasoning.max_tokens above maxOutput is capped below it", async () => {
+		// claude-sonnet-4-6: maxOutput 64000.
+		const requestBody = await prepareClaude("anthropic", "claude-sonnet-4-6", {
+			reasoningMaxTokens: 100000,
+		});
+
+		expect(requestBody.thinking).toEqual({
+			type: "enabled",
+			budget_tokens: 63000,
+		});
+		expect(requestBody.max_tokens).toBe(64000);
+	});
+
+	test("adaptive models default max_tokens to maxOutput for any reasoning.max_tokens", async () => {
+		// claude-opus-4-7: adaptive, maxOutput 128000.
+		const requestBody = await prepareClaude("anthropic", "claude-opus-4-7", {
+			reasoningMaxTokens: 128000,
+		});
+
+		expect(requestBody.thinking.type).toBe("adaptive");
+		expect(requestBody.max_tokens).toBe(128000);
+	});
+
+	test("efforts that fit maxOutput are unchanged", async () => {
+		const requestBody = await prepareClaude("anthropic", "claude-sonnet-4-6", {
+			effort: "max",
+		});
+
+		expect(requestBody.thinking.budget_tokens).toBe(32000);
+		expect(requestBody.max_tokens).toBe(64000);
+	});
+
+	test("aws-bedrock Converse caps the budget and maxTokens at maxOutput", async () => {
+		// claude-sonnet-4-5 on Bedrock Converse: maxOutput 8192.
+		const requestBody = await prepareClaude(
+			"aws-bedrock",
+			"claude-sonnet-4-5",
+			{
+				effort: "xhigh",
+			},
+		);
+
+		expect(requestBody.additionalModelRequestFields?.thinking).toEqual({
+			type: "enabled",
+			budget_tokens: 7192,
+		});
+		expect(requestBody.inferenceConfig.maxTokens).toBe(8192);
+	});
+});
+
 describe("prepareRequestBody - Alibaba Wan 2.7 image size", () => {
 	async function prepareWanImageRequest(
 		content: BaseMessage["content"],
