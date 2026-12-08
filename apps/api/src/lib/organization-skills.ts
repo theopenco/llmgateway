@@ -3,7 +3,7 @@ import { parseDocument } from "yaml";
 import { z } from "zod";
 
 import { db } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import type { ServerTypes } from "@/vars.js";
 import type { organizationSkill } from "@llmgateway/db";
@@ -187,14 +187,9 @@ export async function assertOrganizationSkillAccess(
 			message: "Only organization owners and admins can manage skills",
 		});
 	}
-	if (
-		!hasOrganizationEnterpriseAccess(
-			organizationId,
-			membership.organization.plan,
-		)
-	) {
+	if (!hasOrganizationEnterpriseFeature(membership.organization, "skills")) {
 		throw new HTTPException(403, {
-			message: "Organization skills require an enterprise plan",
+			message: "Organization skills are not included in your enterprise plan",
 		});
 	}
 	return user;

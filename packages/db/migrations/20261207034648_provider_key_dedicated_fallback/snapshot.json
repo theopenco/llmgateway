@@ -1,0 +1,48 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "7a295c93-b770-4239-a1bb-97aed0c57fd6",
+  "prevIds": [
+    "b70e01d1-4983-4f64-8e86-2b53340dac16",
+    "082e799d-6acc-4436-8ff8-dceb37e48ec1"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_key",
+        "dedicated_fallback"
+      ],
+      "writes": [
+        "s|col|public.provider_key.dedicated_fallback",
+        "n|col|public.provider_key.dedicated_fallback",
+        "e|col|public.provider_key.dedicated_fallback"
+      ],
+      "reads": [
+        "n|tbl|public.provider_key",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_key",
+        "name": "dedicated_fallback",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

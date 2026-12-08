@@ -22,6 +22,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertApiKeyWithinUsageLimits: vi.fn(),
 	assertMemberProjectAccess: vi.fn(async () => {}),
 	assertMemberWithinBudget: vi.fn(async () => {}),
+	assertProjectWithinBudget: vi.fn(async () => {}),
 }));
 
 vi.mock("@/lib/cached-queries.js", () => ({
@@ -70,8 +71,8 @@ vi.mock("./leases.js", () => ({
 }));
 
 vi.mock("./preflight.js", () => ({
-	getAvailableCredits: (org: { credits?: string }) =>
-		parseFloat(org.credits ?? "0"),
+	getRealtimeCreditBalance: (org: { credits?: string }) =>
+		new Decimal(org.credits ?? "0"),
 }));
 
 class FakeSocket extends EventEmitter {

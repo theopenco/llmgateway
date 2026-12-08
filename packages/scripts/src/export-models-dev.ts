@@ -26,6 +26,11 @@ import { fileURLToPath } from "url";
 
 import { models, type ModelDefinition } from "@llmgateway/models";
 
+function formatCost(n: number): string {
+	const [integer, decimals = ""] = n.toFixed(6).replace(/0+$/, "").split(".");
+	return `${integer}.${decimals.padEnd(2, "0")}`;
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
@@ -89,7 +94,7 @@ function generateLogo(outputPath: string): void {
 	// Wrap in a normalized 24x24 / viewBox 0 0 40 40 SVG with currentColor
 	// Original viewBox is 0 0 218 232, scale to fit 40x40 (scale by 40/232, center horizontally)
 	const scale = 40 / 232;
-	const xOffset = (40 - 218 * scale) / 2;
+	const xOffset = (40 - (218 * scale)) / 2;
 	const lines = [
 		`<svg width="24" height="24" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">`,
 		`<g transform="translate(${xOffset.toFixed(2)}, 0) scale(${scale.toFixed(5)})">`,
@@ -101,8 +106,8 @@ function generateLogo(outputPath: string): void {
 }
 
 function isOpenWeights(modelId: string, family: string): boolean {
-	const openWeightsFamilies = ["meta", "mistral", "deepseek", "alibaba", "minimax"];
-	const openWeightsPatterns = [/llama/i, /gemma/i, /qwen/i, /mixtral/i, /deepseek/i, /nous/i, /minimax/i];
+	const openWeightsFamilies = ["mistral", "deepseek", "alibaba", "minimax"];
+	const openWeightsPatterns = [/llama/i, /gemma/i, /qwen/i, /mixtral/i, /deepseek/i, /nous/i, /minimax/i, /muse-glimmer/i, /muse-spark-open/i];
 
 	if (openWeightsFamilies.includes(family)) {return true;}
 
@@ -237,9 +242,9 @@ function generateModelToml(model: ModelDefinition): string | null {
 		open_weights: isOpenWeights(model.id, model.family),
 		status,
 		cost: {
-			input: Math.round(inputCost * 100) / 100,
-			output: Math.round(outputCost * 100) / 100,
-			cache_read: cacheReadCost ? Math.round(cacheReadCost * 100) / 100 : undefined,
+			input: Number(inputCost.toFixed(6)),
+			output: Number(outputCost.toFixed(6)),
+			cache_read: cacheReadCost ? Number(cacheReadCost.toFixed(6)) : undefined,
 		},
 		limit: {
 			context: activeProvider.contextSize ?? 128000,
@@ -275,10 +280,10 @@ function generateModelToml(model: ModelDefinition): string | null {
 
 	// Cost section
 	lines.push("[cost]");
-	lines.push(`input = ${modelData.cost.input.toFixed(2)}`);
-	lines.push(`output = ${modelData.cost.output.toFixed(2)}`);
+	lines.push(`input = ${formatCost(modelData.cost.input)}`);
+	lines.push(`output = ${formatCost(modelData.cost.output)}`);
 	if (modelData.cost.cache_read !== undefined) {
-		lines.push(`cache_read = ${modelData.cost.cache_read.toFixed(2)}`);
+		lines.push(`cache_read = ${formatCost(modelData.cost.cache_read)}`);
 	}
 	lines.push("");
 

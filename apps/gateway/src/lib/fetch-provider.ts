@@ -1,7 +1,11 @@
 import { buildOpenAIErrorBody } from "@/lib/error-response.js";
 import { getTenantUpstreamDispatcher } from "@/lib/upstream-dispatcher.js";
 
-import { fetchNoRedirect, RedirectError } from "@llmgateway/actions";
+import {
+	assertEuResidentUpstreamUrl,
+	fetchNoRedirect,
+	RedirectError,
+} from "@llmgateway/actions";
 import {
 	assertSafeUserUrl,
 	isProviderUrlGuardEnabled,
@@ -17,6 +21,9 @@ export async function fetchProvider(
 	init?: RequestInit,
 	tenantBaseUrl?: string | null,
 ): Promise<Response> {
+	// EU mode: never reach a non-EU deployment, whichever route built the URL
+	// or the Bedrock model in the body.
+	assertEuResidentUpstreamUrl(input, init?.body);
 	const requestInit =
 		tenantBaseUrl && isProviderUrlGuardEnabled()
 			? ({

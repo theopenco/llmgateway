@@ -39,7 +39,10 @@ describe("provider keys route", () => {
 	async function setPlan(plan: "free" | "pro" | "enterprise") {
 		await db
 			.update(tables.organization)
-			.set({ plan })
+			.set({
+				plan,
+				enterpriseFeatures: plan === "enterprise" ? ["custom_providers"] : null,
+			})
 			.where(eq(tables.organization.id, "test-org-id"));
 	}
 
@@ -83,6 +86,20 @@ describe("provider keys route", () => {
 			provider: "openai",
 			organizationId: "test-org-id",
 		});
+	});
+
+	test("rejects the removed azure-ai-foundry provider", async () => {
+		const res = await app.request("/keys/provider", {
+			method: "POST",
+			headers: { Cookie: token, "Content-Type": "application/json" },
+			body: JSON.stringify({
+				provider: "azure-ai-foundry",
+				token: "test-token",
+				organizationId: "test-org-id",
+				allowedModels: ["grok-4-3"],
+			}),
+		});
+		expect(res.status).toBe(400);
 	});
 
 	test("does not expose or accept managed selection strategy on BYOK keys", async () => {
@@ -551,6 +568,30 @@ describe("provider keys route", () => {
 		test("accepts regions served by a shared host without a workspace id", async () => {
 			const res = await postAlibabaKey({ alibaba_region: "singapore" });
 			expect(res.status).not.toBe(400);
+		});
+	});
+
+	describe("POST /keys/provider aws bedrock regions", () => {
+		const bedrockRegions =
+			providers
+				.find((provider) => provider.id === "aws-bedrock")
+				?.regionConfig?.regions.map(({ id }) => id) ?? [];
+
+		test.each(bedrockRegions)("accepts the %s region", async (region) => {
+			const res = await app.request("/keys/provider", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: token,
+				},
+				body: JSON.stringify({
+					provider: "aws-bedrock",
+					token: "ABSK-test-key",
+					organizationId: "test-org-id",
+					options: { aws_bedrock_region: region },
+				}),
+			});
+			expect(res.status).toBe(200);
 		});
 	});
 
@@ -1050,6 +1091,52 @@ describe("provider keys route", () => {
 		});
 	});
 
+	test("refuses to re-enable a key whose stored options are invalid", async () => {
+		// A row stored before the Azure resource was validated on create.
+		await db
+			.update(tables.providerKey)
+			.set({
+				provider: "azure",
+				status: "inactive",
+				options: { azure_resource: "my-resource.openai.azure.com" },
+			})
+			.where(eq(tables.providerKey.id, "test-provider-key-id"));
+
+		const patchKey = async (body: Record<string, unknown>) =>
+			await app.request("/keys/provider/test-provider-key-id", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify(body),
+			});
+
+		const rejected = await patchKey({ status: "active" });
+		expect(rejected.status).toBe(400);
+		expect(await rejected.text()).toContain("azure_resource");
+
+		// Other edits, including deactivation, stay possible.
+		expect((await patchKey({ status: "inactive" })).status).toBe(200);
+	});
+
+	test("re-enables a key whose stored options predate the create schema", async () => {
+		// Create stores the Vertex project number it detects from the key, which
+		// the user-facing project ID format rejects; the gateway accepts it.
+		await db
+			.update(tables.providerKey)
+			.set({
+				provider: "google-vertex",
+				status: "inactive",
+				options: { google_vertex_project_id: "123456789012" },
+			})
+			.where(eq(tables.providerKey.id, "test-provider-key-id"));
+
+		const res = await app.request("/keys/provider/test-provider-key-id", {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({ status: "active" }),
+		});
+		expect(res.status).toBe(200);
+	});
+
 	describe("rate limits", () => {
 		async function patchKey(body: Record<string, unknown>) {
 			return await app.request("/keys/provider/test-provider-key-id", {
@@ -1102,6 +1189,77 @@ describe("provider keys route", () => {
 		test("PATCH rejects caps below 1", async () => {
 			const res = await patchKey({ maxRpm: 0 });
 			expect(res.status).toBe(400);
+		});
+
+		describe("per model", () => {
+			const [first, second] = getProviderModelIds("openai");
+
+			test("PATCH sets, normalizes and clears per-model caps", async () => {
+				const valid = await patchKey({
+					modelRateLimits: {
+						[second]: { maxRpm: 12, maxTpd: null },
+						[first]: { maxTpm: 5000 },
+						// A model with no cap left is dropped before validation.
+						"not-an-openai-model": { maxRpm: null },
+					},
+				});
+				expect(valid.status).toBe(200);
+				const json = await valid.json();
+				expect(json.providerKey.modelRateLimits).toEqual({
+					[first]: { maxTpm: 5000 },
+					[second]: { maxRpm: 12 },
+				});
+				// Key-wide caps are untouched.
+				expect(json.providerKey.maxRpm).toBeNull();
+
+				const emptied = await patchKey({
+					modelRateLimits: { [first]: { maxRpm: null } },
+				});
+				expect((await emptied.json()).providerKey.modelRateLimits).toBeNull();
+
+				await patchKey({ modelRateLimits: { [first]: { maxRpm: 1 } } });
+				const cleared = await patchKey({ modelRateLimits: null });
+				expect(cleared.status).toBe(200);
+				expect((await cleared.json()).providerKey.modelRateLimits).toBeNull();
+			});
+
+			test("PATCH rejects models the provider does not serve and invalid caps", async () => {
+				const unknown = await patchKey({
+					modelRateLimits: { "not-an-openai-model": { maxRpm: 1 } },
+				});
+				expect(unknown.status).toBe(400);
+				expect(await unknown.text()).toContain("not-an-openai-model");
+
+				expect(
+					(await patchKey({ modelRateLimits: { [first]: { maxRpm: 0 } } }))
+						.status,
+				).toBe(400);
+				expect(
+					(await patchKey({ modelRateLimits: { [first]: { maxRpx: 1 } } }))
+						.status,
+				).toBe(400);
+			});
+
+			test("PATCH audits per-model cap changes", async () => {
+				const res = await patchKey({
+					modelRateLimits: { [first]: { maxRpm: 12 } },
+				});
+				expect(res.status).toBe(200);
+
+				const entry = await db.query.auditLog.findFirst({
+					where: {
+						resourceId: { eq: "test-provider-key-id" },
+						action: { eq: "provider_key.update" },
+					},
+				});
+				expect(
+					(
+						entry?.metadata as {
+							changes?: { modelRateLimits?: { old: unknown; new: unknown } };
+						}
+					)?.changes?.modelRateLimits,
+				).toEqual({ old: null, new: { [first]: { maxRpm: 12 } } });
+			});
 		});
 	});
 

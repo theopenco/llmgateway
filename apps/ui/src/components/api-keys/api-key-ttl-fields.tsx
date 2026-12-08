@@ -41,20 +41,45 @@ export interface ApiKeyTtlFormValue {
 	value: string;
 }
 
-export function createApiKeyTtlFormValue(enabled = false): ApiKeyTtlFormValue {
-	return { enabled, value: "30", unit: "day" };
+/**
+ * Largest TTL for a unit. An organization maximum key lifetime (in days)
+ * replaces the default one-year cap.
+ */
+function ttlMaxValue(
+	unit: ApiKeyTtlUnit,
+	maxLifetimeDays?: number | null,
+): number {
+	if (!maxLifetimeDays) {
+		return ttlMaxValues[unit];
+	}
+	return Math.floor((maxLifetimeDays * ttlUnitMs.day) / ttlUnitMs[unit]);
 }
 
-export function buildApiKeyTtlExpiresAt(value: ApiKeyTtlFormValue): {
+export function createApiKeyTtlFormValue(
+	enabled = false,
+	maxLifetimeDays?: number | null,
+): ApiKeyTtlFormValue {
+	const days = maxLifetimeDays ? Math.min(30, maxLifetimeDays) : 30;
+	return {
+		enabled: enabled || !!maxLifetimeDays,
+		value: String(days),
+		unit: "day",
+	};
+}
+
+export function buildApiKeyTtlExpiresAt(
+	value: ApiKeyTtlFormValue,
+	maxLifetimeDays?: number | null,
+): {
 	error: string | null;
 	expiresAt: string | null;
 } {
-	if (!value.enabled) {
+	if (!value.enabled && !maxLifetimeDays) {
 		return { error: null, expiresAt: null };
 	}
 
 	const numeric = Number(value.value);
-	const maxValue = ttlMaxValues[value.unit];
+	const maxValue = ttlMaxValue(value.unit, maxLifetimeDays);
 	if (!Number.isInteger(numeric) || numeric < 1 || numeric > maxValue) {
 		return {
 			error: `Expiration must be between 1 and ${maxValue} ${value.unit}${maxValue === 1 ? "" : "s"}.`,
@@ -89,6 +114,8 @@ interface ApiKeyTtlFieldsProps {
 	idPrefix: string;
 	/** Hide the on/off switch and always treat the TTL as enabled. */
 	lockEnabled?: boolean;
+	/** Organization maximum key lifetime in days: requires and caps the TTL. */
+	maxLifetimeDays?: number | null;
 	onChange: (value: ApiKeyTtlFormValue) => void;
 	value: ApiKeyTtlFormValue;
 }
@@ -96,9 +123,12 @@ interface ApiKeyTtlFieldsProps {
 export function ApiKeyTtlFields({
 	idPrefix,
 	lockEnabled = false,
+	maxLifetimeDays,
 	onChange,
 	value,
 }: ApiKeyTtlFieldsProps) {
+	const required = lockEnabled || !!maxLifetimeDays;
+	const enabled = value.enabled || required;
 	const updateValue = <K extends keyof ApiKeyTtlFormValue>(
 		key: K,
 		fieldValue: ApiKeyTtlFormValue[K],
@@ -109,15 +139,15 @@ export function ApiKeyTtlFields({
 		});
 	};
 
-	const preview = buildApiKeyTtlExpiresAt(value);
+	const preview = buildApiKeyTtlExpiresAt(value, maxLifetimeDays);
 	const previewLabel =
-		value.enabled && preview.expiresAt
+		enabled && preview.expiresAt
 			? expiryDateFormat.format(new Date(preview.expiresAt))
 			: null;
 
 	return (
 		<div className="rounded-md border p-4 space-y-3">
-			{!lockEnabled && (
+			{!required && (
 				<div className="flex items-center gap-2">
 					<Switch
 						id={`${idPrefix}-ttl-enabled`}
@@ -135,7 +165,13 @@ export function ApiKeyTtlFields({
 				The key is automatically disabled once it expires. You can reactivate it
 				later by setting a new expiration.
 			</div>
-			{value.enabled && (
+			{maxLifetimeDays ? (
+				<div className="text-muted-foreground text-sm">
+					Your organization requires API keys to expire within {maxLifetimeDays}{" "}
+					{maxLifetimeDays === 1 ? "day" : "days"}.
+				</div>
+			) : null}
+			{enabled && (
 				<>
 					<div className="grid gap-3 grid-cols-[1fr_132px]">
 						<div className="space-y-2">
@@ -146,7 +182,7 @@ export function ApiKeyTtlFields({
 								onChange={(event) => updateValue("value", event.target.value)}
 								type="number"
 								min={1}
-								max={ttlMaxValues[value.unit]}
+								max={ttlMaxValue(value.unit, maxLifetimeDays)}
 								step={1}
 							/>
 						</div>

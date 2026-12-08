@@ -39,6 +39,9 @@ describe("Tencent Singapore catalogue", () => {
 		expect(tencentMapping("deepseek-v4-flash")?.externalId).toBe(
 			"deepseek-v4-flash-202605",
 		);
+		expect(tencentMapping("deepseek-v4-flash-0731")?.externalId).toBe(
+			"deepseek-v4-flash-202605",
+		);
 	});
 
 	it("never duplicates a provider mapping within a model", () => {
@@ -146,5 +149,17 @@ describe("Tencent sampling metadata", () => {
 			"tool_choice",
 			"reasoning_effort",
 		]);
+	});
+});
+
+describe("Tencent hy3 decommission", () => {
+	it("deactivates only the TokenHub mapping at Beijing midnight 2026-12-30", () => {
+		const hy3 = catalogue.find((model) => model.id === "hy3");
+		const novita = hy3?.providers.find((m) => m.providerId === "novita");
+		expect(tencentMapping("hy3")?.deactivatedAt?.toISOString()).toBe(
+			"2026-12-29T16:00:00.000Z",
+		);
+		expect(novita).toBeDefined();
+		expect(novita && "deactivatedAt" in novita).toBe(false);
 	});
 });

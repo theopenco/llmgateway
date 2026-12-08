@@ -22,7 +22,17 @@ import {
 	CLOUDFLARE_ACCOUNT_ID_REGEX,
 } from "@llmgateway/shared";
 
-import { getBedrockProfilePrefix } from "./provider-api-format.js";
+import {
+	assertEuResidentUpstreamUrl,
+	EuResidencyError,
+	isEuBedrockModelPrefix,
+	isEuGatewayMode,
+} from "./eu-residency.js";
+import {
+	getAwsBedrockModelPrefix,
+	getBedrockProfilePrefix,
+} from "./provider-api-format.js";
+import { getProviderDefaultBaseUrl } from "./provider-default-base-urls.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 
@@ -49,6 +59,17 @@ function appendPath(url: string, path: string): string {
 	}
 
 	return `${url.slice(0, urlEnd)}/${path.slice(pathStart)}`;
+}
+
+function trimTrailingSlashes(url: string | undefined): string | undefined {
+	if (!url) {
+		return undefined;
+	}
+	let end = url.length;
+	while (end > 0 && url[end - 1] === "/") {
+		end--;
+	}
+	return url.slice(0, end) || undefined;
 }
 
 function isChatCompletionsUrl(url: string): boolean {
@@ -78,7 +99,7 @@ function getBedrockMantleBaseUrl(url: string, region?: string): string {
 
 /**
  * Fill the workspace placeholder of a workspace-scoped region endpoint
- * (Alibaba Frankfurt), falling back to the region's shared entry point when no
+ * (Alibaba Frankfurt, Hong Kong, Tokyo), falling back to the region's shared entry point when no
  * workspace id is configured. The workspace id becomes part of the hostname,
  * so it is validated against the character set Model Studio issues (`ws-…`)
  * rather than interpolated blindly.
@@ -106,6 +127,13 @@ function resolveWorkspaceScopedEndpoint(
 		// host is unroutable.
 		const providerDef = providers.find((p) => p.id === provider) as
 			ProviderDefinition | undefined;
+		// EU mode never uses the shared trial host (no SLA): the region needs
+		// its workspace-dedicated endpoint.
+		if (isEuGatewayMode()) {
+			throw new EuResidencyError(
+				`Provider ${provider} region ${region} requires a workspace id in EU mode`,
+			);
+		}
 		const fallback = region
 			? providerDef?.regionConfig?.endpointFallbackMap?.[region]
 			: undefined;
@@ -125,6 +153,47 @@ function resolveWorkspaceScopedEndpoint(
 	return baseUrl.replace(REGION_WORKSPACE_ID_PLACEHOLDER, workspaceId);
 }
 
+const VERTEX_GLOBAL_BASE_URL = "https://aiplatform.googleapis.com";
+
+// Multi-region locations are served only by their REP host.
+const VERTEX_MULTI_REGIONS = new Set(["eu", "us"]);
+
+/**
+ * Vertex AI host of a location: the global host, a multi-region REP host
+ * (`https://aiplatform.eu.rep.googleapis.com`) or a regional host
+ * (`https://europe-west4-aiplatform.googleapis.com`).
+ */
+export function getVertexLocationBaseUrl(location: string): string {
+	if (location === "global") {
+		return VERTEX_GLOBAL_BASE_URL;
+	}
+	if (!isProviderHostnameLabel(location)) {
+		throw new ProviderConfigError(
+			`Vertex AI location "${location}" is invalid - must be 1-64 chars of letters, digits, or hyphens`,
+		);
+	}
+	return VERTEX_MULTI_REGIONS.has(location)
+		? `https://aiplatform.${location}.rep.googleapis.com`
+		: `https://${location}-aiplatform.googleapis.com`;
+}
+
+/**
+ * The location a Vertex mapping region pins. The default (`global`) pins
+ * nothing, so default traffic keeps the credential's or environment's own
+ * location.
+ */
+function getVertexMappingRegion(
+	provider: ProviderId,
+	region: string | undefined,
+): string | undefined {
+	if (provider !== "google-vertex" && provider !== "vertex-anthropic") {
+		return undefined;
+	}
+	const defaultRegion =
+		getProviderDefinition(provider)?.regionConfig?.defaultRegion;
+	return region && region !== defaultRegion ? region : undefined;
+}
+
 function buildVertexCompatibleEndpoint(
 	provider: "google-vertex" | "quartz",
 	url: string,
@@ -136,6 +205,7 @@ function buildVertexCompatibleEndpoint(
 	skipEnvVars?: boolean,
 	vertexTokenType?: VertexTokenType,
 	variant?: EnvVarVariant,
+	mappingRegion?: string,
 ): string {
 	const endpoint = stream ? "streamGenerateContent" : "generateContent";
 	const model = externalId ?? "gemini-3.1-flash-lite";
@@ -154,7 +224,11 @@ function buildVertexCompatibleEndpoint(
 					variant,
 				));
 	const region =
+		mappingRegion ??
 		credentialConfig?.region ??
+		(provider === "google-vertex"
+			? providerKeyOptions?.google_vertex_region
+			: undefined) ??
 		(skipEnvVars
 			? undefined
 			: getProviderEnvValue(
@@ -215,60 +289,24 @@ export function getGoogleVertexPublisherModelPath(
 }
 
 /**
- * Static fallback URLs when no key or env override is configured. Providers
- * absent from this map derive endpoints from env vars, key options, or regions.
+ * Path of a provider's typed-decision API, relative to its base URL. The
+ * OpenAI-compatible Decisions API is `/v1/decisions`, which Azure serves for
+ * its OpenAI models under `/openai`. System One: Azure serves
+ * Microsoft-Decision-1 on the Foundry resource behind a TypeSafe-compatible
+ * route; TypeSafe serves it at the root.
  */
-const PROVIDER_DEFAULT_BASE_URLS: Partial<Record<ProviderId, string>> = {
-	openai: "https://api.openai.com",
-	anthropic: "https://api.anthropic.com",
-	"google-ai-studio": "https://generativelanguage.googleapis.com",
-	"google-vertex": "https://aiplatform.googleapis.com",
-	"inference.net": "https://api.inference.net",
-	"together-ai": "https://api.together.ai",
-	mistral: "https://api.mistral.ai",
-	xai: "https://api.x.ai",
-	groq: "https://api.groq.com/openai",
-	cerebras: "https://api.cerebras.ai",
-	deepseek: "https://api.deepseek.com",
-	perplexity: "https://api.perplexity.ai",
-	novita: "https://api.novita.ai/v3/openai",
-	runpod: "https://api.runpod.ai",
-	moonshot: "https://api.moonshot.ai",
-	meta: "https://api.meta.ai",
-	"meta-contributor": "https://api.meta.ai",
-	nebius: "https://api.tokenfactory.nebius.com",
-	zai: "https://api.z.ai",
-	bytedance: "https://ark.ap-southeast.bytepluses.com/api/v3",
-	minimax: "https://api.minimax.io",
-	sakana: "https://api.sakana.ai",
-	reve: "https://api.reve.com",
-	xiaomi: "https://api.xiaomimimo.com",
-	canopywave: "https://inference.canopywave.io",
-	deepinfra: "https://api.deepinfra.com/v1/openai",
-	fireworks: "https://api.fireworks.ai/inference",
-	ranoai: "https://api.ranoai.com",
-	baidu: "https://api.baiduqianfan.ai",
-	atria: "https://api.atria-asi.ai",
-	tencent: "https://tokenhub-intl.tencentcloudmaas.com",
-	typesafe: "https://api.typesafe.ai",
-	"fal-ai": "https://queue.fal.run",
-};
-
-/**
- * Path of a provider's typed-decision API, relative to its base URL. OpenAI
- * serves its own Decisions API; Azure serves Microsoft-Decision-1 on the
- * Foundry resource behind a TypeSafe-compatible System One route; TypeSafe
- * serves System One at the root.
- */
-export function getDecisionsUpstreamPath(provider: ProviderId): string {
-	switch (provider) {
-		case "openai":
-			return "/v1/decisions";
-		case "azure":
-			return "/providers/microsoft/v1/systemone";
-		default:
-			return "/v1/systemone";
+export function getDecisionsUpstreamPath(
+	provider: string,
+	wireFormat: "openai" | "system-one" = provider === "openai"
+		? "openai"
+		: "system-one",
+): string {
+	if (wireFormat === "openai") {
+		return provider === "azure" ? "/openai/v1/decisions" : "/v1/decisions";
 	}
+	return provider === "azure"
+		? "/providers/microsoft/v1/systemone"
+		: "/v1/systemone";
 }
 
 /**
@@ -282,6 +320,73 @@ export function getAzureFoundryBaseUrl(resource: string): string {
 		);
 	}
 	return `https://${resource}.services.ai.azure.com`;
+}
+
+/** OpenAI-compatible host of an Azure resource; see getOpenAiV1Prefix. */
+export function getAzureOpenAiBaseUrl(resource: string): string {
+	if (!isProviderHostnameLabel(resource)) {
+		throw new ProviderConfigError(
+			"Azure resource is invalid - must be 1-64 chars of letters, digits, or hyphens",
+		);
+	}
+	return `https://${resource}.openai.azure.com`;
+}
+
+/**
+ * Path prefix of the OpenAI v1 API on a provider's base URL, for endpoints
+ * that build their own URL. Azure serves it under /openai/v1.
+ */
+export function getOpenAiV1Prefix(provider: ProviderId): string {
+	return provider === "azure" ? "/openai/v1" : "/v1";
+}
+
+/**
+ * Host of the Azure credential serving a request, shared by every Azure route
+ * (chat, images, embeddings, speech, realtime, key validation) so they agree.
+ * An explicit base URL wins over the resource: it is the only way to reach a
+ * deployment serving the Azure surface from a host other than
+ * <resource>.openai.azure.com. Exactly one of the two belongs on a credential,
+ * but they can arrive from different layers — a managed credential's base URL
+ * must override a deployment-wide LLM_AZURE_RESOURCE. A caller holding a BYOK
+ * key's own base URL applies it before this. Returns undefined when neither is
+ * set.
+ */
+export function resolveAzureBaseUrl(options: {
+	providerKeyOptions?: ProviderKeyOptions;
+	skipEnvVars?: boolean;
+	configIndex?: number;
+	variant?: EnvVarVariant;
+}): string | undefined {
+	const { providerKeyOptions, skipEnvVars, configIndex, variant } = options;
+	const credentialConfig = providerKeyOptions?.env_config;
+	const envValue = (key: string) =>
+		skipEnvVars
+			? undefined
+			: getProviderEnvValue("azure", key, configIndex, undefined, variant);
+
+	const baseUrl = credentialConfig?.baseUrl ?? envValue("baseUrl");
+	if (baseUrl) {
+		let end = baseUrl.length;
+		while (end > 0 && baseUrl[end - 1] === "/") {
+			end--;
+		}
+		return baseUrl.slice(0, end);
+	}
+
+	const resource =
+		credentialConfig?.resource ??
+		providerKeyOptions?.azure_resource ??
+		envValue("resource");
+	if (!resource) {
+		return undefined;
+	}
+	if (!isProviderHostnameLabel(resource)) {
+		const azureEnv = getProviderEnvConfig("azure");
+		throw new ProviderConfigError(
+			`Azure resource is invalid - must be 1-64 chars of letters, digits, or hyphens (set via provider options or the ${azureEnv?.optional?.resource ?? "LLM_AZURE_RESOURCE"} env var)`,
+		);
+	}
+	return getAzureOpenAiBaseUrl(resource);
 }
 
 /** Workers AI's OpenAI-compatible base URL is scoped to the account. */
@@ -301,10 +406,59 @@ export function getCloudflareWorkersAiBaseUrl(
 	return `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai`;
 }
 
-export function getProviderDefaultBaseUrl(
+export { getProviderDefaultBaseUrl };
+
+function assertEuBedrockBodyPrefix(prefix: string | undefined): void {
+	if (!isEuBedrockModelPrefix(prefix)) {
+		throw new EuResidencyError(
+			`AWS Bedrock inference profile "${prefix}" is not EU; refusing to call it in EU mode`,
+		);
+	}
+}
+
+/**
+ * Get the endpoint URL for a provider API call. In EU mode the resolved URL
+ * must be an EU deployment, or this throws `EuResidencyError` before any
+ * request is made. See resolveProviderEndpoint for the parameters.
+ */
+export function getProviderEndpoint(
 	provider: ProviderId,
-): string | undefined {
-	return PROVIDER_DEFAULT_BASE_URLS[provider];
+	baseUrl?: string,
+	model?: string,
+	token?: string,
+	stream?: boolean,
+	supportsReasoning?: boolean,
+	hasExistingToolCalls?: boolean,
+	providerKeyOptions?: ProviderKeyOptions,
+	configIndex?: number,
+	imageGenerations?: boolean,
+	region?: string,
+	skipEnvVars?: boolean,
+	modelId?: string,
+	vertexTokenType?: VertexTokenType,
+	variant?: EnvVarVariant,
+	apiFormat?: RequestApiFormat,
+): string {
+	const url = resolveProviderEndpoint(
+		provider,
+		baseUrl,
+		model,
+		token,
+		stream,
+		supportsReasoning,
+		hasExistingToolCalls,
+		providerKeyOptions,
+		configIndex,
+		imageGenerations,
+		region,
+		skipEnvVars,
+		modelId,
+		vertexTokenType,
+		variant,
+		apiFormat,
+	);
+	assertEuResidentUpstreamUrl(url);
+	return url;
 }
 
 /**
@@ -319,7 +473,7 @@ export function getProviderDefaultBaseUrl(
  *   capability info (e.g. supportsResponsesApi). When omitted, falls back to
  *   `model` — but pass the canonical model id explicitly whenever you have it.
  */
-export function getProviderEndpoint(
+function resolveProviderEndpoint(
 	provider: ProviderId,
 	baseUrl?: string,
 	model?: string,
@@ -392,8 +546,31 @@ export function getProviderEndpoint(
 		regionBaseUrl = endpointMap?.[region];
 	}
 
-	if (baseUrl) {
-		url = baseUrl;
+	// Vertex location: a non-default mapping region first, then the
+	// credential's or key's region, then the environment.
+	const vertexMappingRegion = getVertexMappingRegion(provider, region);
+	const vertexAnthropicRegion =
+		provider === "vertex-anthropic"
+			? (vertexMappingRegion ??
+				credentialConfig?.region ??
+				providerKeyOptions?.vertex_anthropic_region ??
+				getProviderEnvValue(
+					"vertex-anthropic",
+					"region",
+					configIndex,
+					"global",
+					variant,
+				) ??
+				"global")
+			: undefined;
+
+	// A credential's base URL (e.g. a proxy) replaces any provider's default
+	// endpoint, exactly like an explicit one.
+	const explicitBaseUrl =
+		baseUrl ?? trimTrailingSlashes(credentialConfig?.baseUrl);
+
+	if (explicitBaseUrl) {
+		url = explicitBaseUrl;
 	} else {
 		switch (provider) {
 			case "llmgateway":
@@ -407,10 +584,10 @@ export function getProviderEndpoint(
 			case "anthropic":
 			case "openai":
 			case "google-ai-studio":
-			case "google-vertex":
 			case "xiaomi":
 			case "runpod":
 			case "fal-ai":
+			case "atlascloud":
 				url =
 					envValueOrDefault(
 						provider,
@@ -418,6 +595,35 @@ export function getProviderEndpoint(
 						getProviderDefaultBaseUrl(provider),
 					) ?? getProviderDefaultBaseUrl(provider);
 				break;
+			case "google-vertex": {
+				// A mapping or key region needs that location's own host, as does a
+				// credential or env multi-region (served only by its REP host).
+				// Other credential and env regions keep the global host as before.
+				const configuredRegion =
+					credentialConfig?.region ??
+					(skipEnvVars
+						? undefined
+						: getProviderEnvValue(
+								"google-vertex",
+								"region",
+								configIndex,
+								undefined,
+								variant,
+							));
+				const hostRegion =
+					vertexMappingRegion ??
+					providerKeyOptions?.google_vertex_region ??
+					(configuredRegion && VERTEX_MULTI_REGIONS.has(configuredRegion)
+						? configuredRegion
+						: undefined);
+				const vertexDefaultHost = hostRegion
+					? getVertexLocationBaseUrl(hostRegion)
+					: getProviderDefaultBaseUrl("google-vertex");
+				url =
+					envValueOrDefault("google-vertex", "baseUrl", vertexDefaultHost) ??
+					vertexDefaultHost;
+				break;
+			}
 			case "vertex-openai": {
 				const vertexOpenaiDefaultHost =
 					regionBaseUrl ?? "https://aiplatform.googleapis.com";
@@ -430,21 +636,9 @@ export function getProviderEndpoint(
 				break;
 			}
 			case "vertex-anthropic": {
-				const vaDefaultRegion =
-					credentialConfig?.region ??
-					providerKeyOptions?.vertex_anthropic_region ??
-					getProviderEnvValue(
-						"vertex-anthropic",
-						"region",
-						configIndex,
-						"global",
-						variant,
-					) ??
-					"global";
-				const vaDefaultHost =
-					vaDefaultRegion === "global"
-						? "https://aiplatform.googleapis.com"
-						: `https://${vaDefaultRegion}-aiplatform.googleapis.com`;
+				const vaDefaultHost = getVertexLocationBaseUrl(
+					vertexAnthropicRegion ?? "global",
+				);
 				url =
 					envValueOrDefault("vertex-anthropic", "baseUrl", vaDefaultHost) ??
 					vaDefaultHost;
@@ -538,87 +732,18 @@ export function getProviderEndpoint(
 				break;
 			}
 			case "azure": {
-				// An explicit base URL wins over the resource: it is the only way to
-				// reach a deployment that serves the Azure surface from a host other
-				// than <resource>.openai.azure.com.
-				//
-				// Exactly one of the two belongs on any single credential, which is
-				// enforced where credentials are authored. Precedence still matters
-				// here because the two can arrive from different layers — a managed
-				// credential supplying a base URL must override a deployment-wide
-				// LLM_AZURE_RESOURCE rather than conflict with it.
-				const azureBaseUrl =
-					credentialConfig?.baseUrl ??
-					(skipEnvVars
-						? undefined
-						: getProviderEnvValue(
-								"azure",
-								"baseUrl",
-								configIndex,
-								undefined,
-								variant,
-							));
-
-				if (azureBaseUrl) {
-					url = azureBaseUrl;
-					break;
-				}
-
-				const resource =
-					credentialConfig?.resource ??
-					providerKeyOptions?.azure_resource ??
-					(skipEnvVars
-						? undefined
-						: getProviderEnvValue(
-								"azure",
-								"resource",
-								configIndex,
-								undefined,
-								variant,
-							));
-
-				if (!resource) {
+				url = resolveAzureBaseUrl({
+					providerKeyOptions,
+					skipEnvVars,
+					configIndex,
+					variant,
+				});
+				if (!url) {
 					const azureEnv = getProviderEnvConfig("azure");
 					throw new ProviderConfigError(
 						`Azure requires a resource or a base URL - set either via provider options or the ${azureEnv?.optional?.resource ?? "LLM_AZURE_RESOURCE"} / ${azureEnv?.optional?.baseUrl ?? "LLM_AZURE_BASE_URL"} env vars`,
 					);
 				}
-				if (!isProviderHostnameLabel(resource)) {
-					const azureEnv = getProviderEnvConfig("azure");
-					throw new ProviderConfigError(
-						`Azure resource is invalid - must be 1-64 chars of letters, digits, or hyphens (set via provider options or the ${azureEnv?.optional?.resource ?? "LLM_AZURE_RESOURCE"} env var)`,
-					);
-				}
-				url = `https://${resource}.openai.azure.com`;
-				break;
-			}
-			case "azure-ai-foundry": {
-				const resource =
-					credentialConfig?.resource ??
-					providerKeyOptions?.azure_ai_foundry_resource ??
-					(skipEnvVars
-						? undefined
-						: getProviderEnvValue(
-								"azure-ai-foundry",
-								"resource",
-								configIndex,
-								undefined,
-								variant,
-							));
-
-				if (!resource) {
-					const azureFoundryEnv = getProviderEnvConfig("azure-ai-foundry");
-					throw new ProviderConfigError(
-						`Azure AI Foundry resource is required - set via provider options or ${azureFoundryEnv?.required.resource ?? "LLM_AZURE_AI_FOUNDRY_RESOURCE"} env var`,
-					);
-				}
-				if (!isProviderHostnameLabel(resource)) {
-					const azureFoundryEnv = getProviderEnvConfig("azure-ai-foundry");
-					throw new ProviderConfigError(
-						`Azure AI Foundry resource is invalid - must be 1-64 chars of letters, digits, or hyphens (set via provider options or ${azureFoundryEnv?.required.resource ?? "LLM_AZURE_AI_FOUNDRY_RESOURCE"} env var)`,
-					);
-				}
-				url = `https://${resource}.services.ai.azure.com`;
 				break;
 			}
 			case "azure-anthropic": {
@@ -693,7 +818,11 @@ export function getProviderEndpoint(
 			((!apiFormat || apiFormat === "provider-native") &&
 				providerMapping?.apiFormat === "openai-chat-completions"))
 	) {
-		if (getBedrockProfilePrefix(providerMapping, region)) {
+		const profilePrefix = getBedrockProfilePrefix(providerMapping, region);
+		if (isEuGatewayMode()) {
+			assertEuBedrockBodyPrefix(profilePrefix);
+		}
+		if (profilePrefix) {
 			return appendPath(
 				url.includes("/openai/v1") ? url : appendPath(url, "/openai/v1"),
 				"/chat/completions",
@@ -721,10 +850,22 @@ export function getProviderEndpoint(
 		return appendPath(url, "/v1/responses");
 	}
 	if (apiFormat === "anthropic-messages") {
-		// DeepSeek serves its Anthropic-compatible API under `/anthropic`.
+		if (provider === "aws-bedrock" && isEuGatewayMode()) {
+			assertEuBedrockBodyPrefix(
+				getAwsBedrockModelPrefix(region, {
+					providerKeyOptions,
+					skipEnvVars,
+					configIndex,
+					variant,
+				}),
+			);
+		}
+		// DeepSeek and AWS Bedrock serve it under `/anthropic`.
 		return appendPath(
 			url,
-			provider === "deepseek" ? "/anthropic/v1/messages" : "/v1/messages",
+			provider === "deepseek" || provider === "aws-bedrock"
+				? "/anthropic/v1/messages"
+				: "/v1/messages",
 		);
 	}
 	if (apiFormat === "google-vertex") {
@@ -739,11 +880,27 @@ export function getProviderEndpoint(
 			skipEnvVars,
 			vertexTokenType ?? (provider === "google-vertex" ? undefined : "api-key"),
 			variant,
+			vertexMappingRegion,
 		);
 	}
 
 	switch (provider) {
 		case "fal-ai":
+			// Images use fal's synchronous host; video keeps the queue root.
+			if (imageGenerations && externalId) {
+				const trimSlash = (value: string | undefined) => {
+					let end = value?.length ?? 0;
+					while (end > 0 && value?.[end - 1] === "/") {
+						end--;
+					}
+					return value?.slice(0, end);
+				};
+				const syncUrl =
+					trimSlash(url) === trimSlash(getProviderDefaultBaseUrl("fal-ai"))
+						? "https://fal.run"
+						: url;
+				return appendPath(syncUrl, `/${externalId}`);
+			}
 			return url;
 		case "anthropic":
 			return `${url}/v1/messages`;
@@ -776,6 +933,7 @@ export function getProviderEndpoint(
 				skipEnvVars,
 				vertexTokenType,
 				variant,
+				vertexMappingRegion,
 			);
 		case "vertex-openai": {
 			let projectId =
@@ -821,29 +979,28 @@ export function getProviderEndpoint(
 			return `${url}/v1/projects/${projectId}/locations/${vertexRegion}/endpoints/openapi/chat/completions`;
 		}
 		case "vertex-anthropic": {
-			// A managed credential states its project outright: by the time a
-			// request is built its service-account JSON has already been exchanged
-			// for an access token, so nothing downstream can derive one from it.
-			let vaProjectId = credentialConfig?.project;
-			// BYOK provider keys hold the customer's service-account JSON; derive
-			// the project from it so requests hit their project, not the server's.
+			// A managed credential states its project outright; env credentials
+			// keep LLM_VERTEX_ANTHROPIC_PROJECT first.
+			let vaProjectId =
+				credentialConfig?.project ??
+				(skipEnvVars
+					? undefined
+					: getProviderEnvValue(
+							"vertex-anthropic",
+							"project",
+							configIndex,
+							undefined,
+							variant,
+						));
+			// Otherwise derive it from the selected service-account JSON, so a
+			// BYOK key hits the customer's project, not the server's.
 			if (!vaProjectId && token) {
 				try {
 					const sa = JSON.parse(token) as { project_id?: string };
 					vaProjectId = sa.project_id;
 				} catch {
-					// token is not service-account JSON (e.g. an OAuth access token);
-					// fall back to env-based resolution below
+					// not service-account JSON; fall back to the env JSON below
 				}
-			}
-			if (!vaProjectId) {
-				vaProjectId = getProviderEnvValue(
-					"vertex-anthropic",
-					"project",
-					configIndex,
-					undefined,
-					variant,
-				);
 			}
 			if (!vaProjectId) {
 				const saJson =
@@ -862,20 +1019,9 @@ export function getProviderEndpoint(
 					}
 				}
 			}
-			// Same precedence as vaDefaultRegion above, which picks the host: the
-			// two must agree or the request goes to one region's host with another
-			// region in its path.
-			const vaRegion =
-				credentialConfig?.region ??
-				providerKeyOptions?.vertex_anthropic_region ??
-				getProviderEnvValue(
-					"vertex-anthropic",
-					"region",
-					configIndex,
-					"global",
-					variant,
-				) ??
-				"global";
+			// The host was picked from the same region: the two must agree or the
+			// request goes to one region's host with another region in its path.
+			const vaRegion = vertexAnthropicRegion ?? "global";
 
 			if (!vaProjectId) {
 				throw new Error(
@@ -911,20 +1057,29 @@ export function getProviderEndpoint(
 			}
 			return `${url}/api/paas/v4/chat/completions`;
 		case "aws-bedrock": {
-			const awsRegionPrefix = region
-				? (
-						providers.find((p) => p.id === "aws-bedrock") as
-							ProviderDefinition | undefined
-					)?.regionConfig?.modelPrefixMap?.[region]
-				: undefined;
-			// envValueOrDefault honors skipEnvVars (BYOK), so the server's
-			// LLM_AWS_BEDROCK_REGION can't silently affect provider-key routing.
-			const prefix =
-				providerKeyOptions?.aws_bedrock_region_prefix ??
-				awsRegionPrefix ??
-				envValueOrDefault("aws-bedrock", "region", "global.") ??
-				"global.";
-
+			// Callers that pass no format (key validation) still reach Claude's
+			// Messages API; the model id goes in its body.
+			if (providerMapping?.apiFormat === "anthropic-messages") {
+				if (isEuGatewayMode()) {
+					assertEuBedrockBodyPrefix(
+						getAwsBedrockModelPrefix(region, {
+							providerKeyOptions,
+							skipEnvVars,
+							configIndex,
+							variant,
+						}),
+					);
+				}
+				return appendPath(url, "/anthropic/v1/messages");
+			}
+			// skipEnvVars (BYOK) keeps the server's LLM_AWS_BEDROCK_REGION from
+			// silently affecting provider-key routing.
+			const prefix = getAwsBedrockModelPrefix(region, {
+				providerKeyOptions,
+				skipEnvVars,
+				configIndex,
+				variant,
+			});
 			const endpoint = stream ? "converse-stream" : "converse";
 			return `${url}/model/${prefix}${externalId}/${endpoint}`;
 		}
@@ -990,35 +1145,15 @@ export function getProviderEndpoint(
 						variant,
 					);
 
-				if (model && useResponsesApiEnv !== "false") {
-					const modelDef = models.find((m) => m.id === (modelId ?? model));
-					const providerMapping = modelDef?.providers.find(
-						(p) => p.providerId === "azure",
-					);
-					const supportsResponsesApi =
-						(providerMapping as ProviderModelMapping)?.supportsResponsesApi ===
-						true;
-
-					if (supportsResponsesApi) {
-						return `${url}/openai/v1/responses?api-version=preview`;
-					}
+				if (
+					model &&
+					useResponsesApiEnv !== "false" &&
+					providerMapping?.supportsResponsesApi === true
+				) {
+					return `${url}/openai/v1/responses?api-version=preview`;
 				}
 				return `${url}/openai/v1/chat/completions`;
 			}
-		}
-		case "azure-ai-foundry": {
-			const apiVersion =
-				providerKeyOptions?.azure_ai_foundry_api_version ??
-				credentialConfig?.apiVersion ??
-				getProviderEnvValue(
-					"azure-ai-foundry",
-					"apiVersion",
-					configIndex,
-					"2024-05-01-preview",
-					variant,
-				) ??
-				"2024-05-01-preview";
-			return `${url}/models/chat/completions?api-version=${encodeURIComponent(apiVersion)}`;
 		}
 		case "azure-anthropic":
 			// Claude models on Microsoft Foundry are only served through the
@@ -1029,18 +1164,8 @@ export function getProviderEndpoint(
 				return `${url}/v1/images/generations`;
 			}
 			// Use responses endpoint for models that support responses API
-			if (model) {
-				const modelDef = models.find((m) => m.id === (modelId ?? model));
-				const providerMapping = modelDef?.providers.find(
-					(p) => p.providerId === "openai",
-				);
-				const supportsResponsesApi =
-					(providerMapping as ProviderModelMapping)?.supportsResponsesApi ===
-					true;
-
-				if (supportsResponsesApi) {
-					return `${url}/v1/responses`;
-				}
+			if (model && providerMapping?.supportsResponsesApi === true) {
+				return `${url}/v1/responses`;
 			}
 			return `${url}/v1/chat/completions`;
 		}
@@ -1064,11 +1189,6 @@ export function getProviderEndpoint(
 				return `${url}/v1/wand/hunyuan-image/v35-generation`;
 			}
 			return `${url}/v1/chat/completions`;
-		case "reve":
-			if (imageGenerations) {
-				return `${url}/v1/image/create`;
-			}
-			return `${url}/v1/image/create`;
 		case "deepinfra":
 			return `${url}/chat/completions`;
 		case "sakana": {
@@ -1077,17 +1197,8 @@ export function getProviderEndpoint(
 			// completion. So use the Responses API only for non-streaming requests
 			// (where reasoning matters and chunking doesn't); stream over the Chat
 			// Completions endpoint, which emits incremental content deltas.
-			if (!stream && model) {
-				const modelDef = models.find((m) => m.id === (modelId ?? model));
-				const providerMapping = modelDef?.providers.find(
-					(p) => p.providerId === "sakana",
-				);
-				const supportsResponsesApi =
-					(providerMapping as ProviderModelMapping)?.supportsResponsesApi ===
-					true;
-				if (supportsResponsesApi) {
-					return `${url}/v1/responses`;
-				}
+			if (!stream && model && providerMapping?.supportsResponsesApi === true) {
+				return `${url}/v1/responses`;
 			}
 			return `${url}/v1/chat/completions`;
 		}
@@ -1099,31 +1210,25 @@ export function getProviderEndpoint(
 		case "meta": {
 			// Muse Spark only exposes reasoning (as summaries) through the
 			// Responses API — Chat Completions redacts reasoning_content entirely.
-			if (model) {
-				const modelDef = models.find((m) => m.id === (modelId ?? model));
-				const providerMapping = modelDef?.providers.find(
-					(p) => p.providerId === provider,
-				);
-				const supportsResponsesApi =
-					(providerMapping as ProviderModelMapping)?.supportsResponsesApi ===
-					true;
-
-				if (supportsResponsesApi) {
-					return `${url}/v1/responses`;
-				}
+			if (model && providerMapping?.supportsResponsesApi === true) {
+				return `${url}/v1/responses`;
 			}
 			return `${url}/v1/chat/completions`;
 		}
+		case "minimax":
+			if (imageGenerations) {
+				return `${url}/v1/images/generations`;
+			}
+			return `${url}/v1/chat/completions`;
 		case "baidu":
 		case "deepseek":
 		case "moonshot":
 		case "nebius":
 		case "canopywave":
-		case "minimax":
 		case "xiaomi":
-		case "ranoai":
 		case "atria":
 		case "cloudflare":
+		case "hetzner":
 		case "custom":
 		default:
 			return `${url}/v1/chat/completions`;

@@ -199,3 +199,19 @@ test.each([
 		expect(forwarded.url).toBe(expected);
 	},
 );
+test.each([
+	"https://user@api.llmgateway.io/v1/models",
+	"https://user:pass@api.llmgateway.io/v1/models",
+])("rejects credentials in %s with 400", async (target: string) => {
+	vi.stubEnv("NODE_ENV", "production");
+	vi.stubEnv("GATEWAY_URL", undefined);
+	const upstream = vi.spyOn(globalThis, "fetch");
+	const response = await POST(
+		new Request(
+			`http://localhost/api/proxy?url=${encodeURIComponent(target)}`,
+			{ method: "GET" },
+		),
+	);
+	expect(response.status).toBe(400);
+	expect(upstream).not.toHaveBeenCalled();
+});

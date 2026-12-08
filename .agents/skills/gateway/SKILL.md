@@ -62,14 +62,37 @@ raise the misclassification risk and confirm first.
 
 The self-hosted classifier (`LLM_CONTENT_FILTER_INTERNAL_URL`) is stateless and
 receives only the prompt. Every verdict, passes included, is stored on the log's
-content filter response, the only record; it carries the prompt fingerprint
-while the classifier runs with its hash-all option. Exports, including the
+content filter response, the only record, with the raw verdict: harm score,
+`minor`/`english` flags, the `stage2` second-opinion review on reviewed
+blocks, the unsalted `prompt_fingerprint`, and the salted `fingerprint` while
+the classifier runs with its hash-all option. Exports, including the
 pseudonymized vendor sample, are in the `internal-classifier` skill.
 Customer-facing log APIs never return the content filter log columns.
 
+Shadow classifiers (`shadowClassifiers` setting) score the same requests
+detached from the client and never block or delay a request; the log row waits
+for them. Their verdicts land in the evaluation's `shadows` and in the hourly
+stats under role `shadow`. Compare classifiers by grouping on `classifier`,
+not role.
+
+With `preserveFlaggedPayloads` on, a deciding verdict matching a `preserveFlaggedGroups` group (default `csam`, `sexual`; only `csam` under ZDR; Enterprise
+orgs only with `preserveFlaggedPayloadsEnterprise`, since their agreements
+promise metadata-only logging) stores
+an encrypted, media-hashed copy of the request (capped at 1 MiB, oldest messages
+dropped first) in `content_filter_flagged_payload`, never in
+`log`, detached from the request (`chat/tools/flagged-payload.ts`). Every
+`startTieredContentFilter` caller passes an `origin`. Only full-access admins
+read the table, through `/admin/content-filter/flagged-payloads`, and each
+access writes `platform_audit_log`.
+
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
-once and logs the retried attempt at `warn`. Final failures log at
-`contentFilterErrorLogLevel`: `warn` for a 4xx other than 401/403, else `error`.
+once, and a 429 twice on another key when one exists, logging retried attempts
+at `warn`. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx
+other than 401/403, else `error`. Each moderation call rotates over every
+managed OpenAI key (`rotateEveryCall`), whatever its selection strategy; text
+verdicts are cached per chunk in Redis
+(`apps/gateway/src/chat/tools/moderation-cache.ts`),
+keyed by an org-scoped HMAC, never the text.
 
 ## Logging, streaming, shutdown
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	getInvalidManagedCredentialHostnameLabels,
 	getManagedCredentialConfigKeys,
 	getMissingManagedCredentialKeys,
 	getUnknownManagedCredentialKeys,
@@ -22,6 +23,21 @@ describe("getManagedCredentialConfigKeys", () => {
 			envVar: "LLM_GOOGLE_VERTEX_REGION",
 			required: false,
 		});
+	});
+
+	it("offers an optional baseUrl for every provider", () => {
+		expect(getManagedCredentialConfigKeys("meta")).toContainEqual({
+			key: "baseUrl",
+			envVar: "",
+			required: false,
+		});
+		expect(
+			getManagedCredentialConfigKeys("anthropic").filter(
+				(entry) => entry.key === "baseUrl",
+			),
+		).toEqual([
+			{ key: "baseUrl", envVar: "LLM_ANTHROPIC_BASE_URL", required: false },
+		]);
 	});
 
 	it("returns nothing for an unknown provider", () => {
@@ -65,6 +81,26 @@ describe("getUnknownManagedCredentialKeys", () => {
 		expect(getUnknownManagedCredentialKeys("openai", { apiKey: "sk" })).toEqual(
 			["apiKey"],
 		);
+	});
+});
+
+describe("getInvalidManagedCredentialHostnameLabels", () => {
+	it("flags a resource or workspace id that is not a hostname label", () => {
+		expect(
+			getInvalidManagedCredentialHostnameLabels({
+				resource: "my-resource.openai.azure.com",
+				workspaceId: "ws/../x",
+			}),
+		).toEqual(["resource", "workspaceId"]);
+	});
+
+	it("accepts plain labels and ignores other settings", () => {
+		expect(
+			getInvalidManagedCredentialHostnameLabels({
+				resource: "my-resource",
+				baseUrl: "https://example.com/v1",
+			}),
+		).toEqual([]);
 	});
 });
 

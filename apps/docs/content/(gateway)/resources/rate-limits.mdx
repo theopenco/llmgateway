@@ -18,27 +18,33 @@ Every API endpoint is rate limited per organization using a rolling 60-second wi
 
 The default limits (requests per minute, per organization) are:
 
-| Endpoint                                           | Path                       | Requests / min |
-| -------------------------------------------------- | -------------------------- | -------------- |
-| Chat completions                                   | `/v1/chat/completions`     | 600            |
-| Messages (Anthropic)                               | `/v1/messages`             | 600            |
-| Responses                                          | `/v1/responses`            | 600            |
-| Embeddings                                         | `/v1/embeddings`           | 1200           |
-| Moderations                                        | `/v1/moderations`          | 1200           |
-| Rerank                                             | `/v1/rerank`               | 1200           |
-| Decisions                                          | `/v1/decisions`            | 600            |
-| System One                                         | `/v1/systemone`            | 600            |
-| Search                                             | `/v1/search`               | 600            |
-| Models                                             | `/v1/models`               | 1200           |
-| OCR                                                | `/v1/ocr`                  | 300            |
-| Images                                             | `/v1/images`               | 300            |
-| Speech                                             | `/v1/audio/speech`         | 300            |
-| Transcriptions                                     | `/v1/audio/transcriptions` | 300            |
-| Videos                                             | `/v1/videos`               | 120            |
-| Realtime (mint)                                    | `/v1/realtime`             | 120            |
-| [Key and DevPass usage](/developers/devpass-usage) | `/v1/key`                  | 1200           |
-| Credits                                            | `/v1/credits`              | 300            |
-| AI SDK protocol                                    | `/v*/ai`                   | 600            |
+| Endpoint                                             | Path                       | Requests / min |
+| ---------------------------------------------------- | -------------------------- | -------------- |
+| Chat completions                                     | `/v1/chat/completions`     | 600            |
+| Messages (Anthropic)                                 | `/v1/messages`             | 600            |
+| Responses (create, compact)                          | `POST /v1/responses`       | 600            |
+| Stored responses (read, input items, delete, cancel) | `/v1/responses/{id}`       | 1200           |
+| Conversations                                        | `/v1/conversations`        | 600            |
+| Embeddings                                           | `/v1/embeddings`           | 1200           |
+| Moderations                                          | `/v1/moderations`          | 1200           |
+| Rerank                                               | `/v1/rerank`               | 1200           |
+| Decisions                                            | `/v1/decisions`            | 600            |
+| System One                                           | `/v1/systemone`            | 600            |
+| Search                                               | `/v1/search`               | 600            |
+| Models                                               | `/v1/models`               | 1200           |
+| OCR                                                  | `/v1/ocr`                  | 300            |
+| Images                                               | `/v1/images`               | 300            |
+| Speech                                               | `/v1/audio/speech`         | 300            |
+| Transcriptions                                       | `/v1/audio/transcriptions` | 300            |
+| Videos                                               | `/v1/videos`               | 120            |
+| Realtime (mint)                                      | `/v1/realtime`             | 120            |
+| [Key and DevPass usage](/developers/devpass-usage)   | `/v1/key`                  | 1200           |
+| Credits                                              | `/v1/credits`              | 300            |
+| AI SDK protocol                                      | `/v*/ai`                   | 600            |
+| [Batch](/features/batch) file uploads                | `POST /v1/files`           | 30             |
+| Batch files (list, read, download, delete)           | `/v1/files`                | 300            |
+| Batch creation and cancellation                      | `POST /v1/batches`         | 60             |
+| Batches (list, read)                                 | `/v1/batches`              | 600            |
 
 <Callout type="info">
 	**[Enterprise](https://llmgateway.io/enterprise) organizations are exempt**
@@ -95,6 +101,8 @@ Dev plans cover text inference only: **chat completions (including the AI SDK pr
 | Chat completions     | 120            | 60              |
 | Messages (Anthropic) | 120            | 60              |
 | Responses            | 120            | 60              |
+| Stored responses     | 120            | 120             |
+| Conversations        | 120            | 60              |
 | Models               | 120            | 120             |
 | Moderations          | 120            | 120             |
 | Embeddings           | —              | 120             |
@@ -111,6 +119,10 @@ Dev plans cover text inference only: **chat completions (including the AI SDK pr
 | Key                  | 120            | 120             |
 | Credits              | 120            | 30              |
 | AI SDK protocol      | 120            | 60              |
+| Batch file uploads   | 10             | 5               |
+| Batch files          | 60             | 30              |
+| Batch creation       | 20             | 10              |
+| Batches              | 120            | 60              |
 
 ### Enterprise
 
@@ -123,7 +135,7 @@ Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have 
 
 ## Concurrent Request Limits
 
-Separately from the per-minute request limits above, each organization has one fleet-wide budget of **concurrent in-flight requests** across all inference endpoints (chat completions, messages, responses, embeddings, moderations, rerank, Decisions, System One, search, OCR, images, speech, transcriptions, videos, and the AI SDK surface). A slot is held for a request's full lifetime — including the entire duration of a streamed response — and freed when the response finishes or the connection closes.
+Separately from the per-minute request limits above, each organization has one fleet-wide budget of **concurrent in-flight requests** across all inference endpoints (chat completions, messages, creating or compacting a response, embeddings, moderations, rerank, Decisions, System One, search, OCR, images, speech, transcriptions, videos, and the AI SDK surface) and batch file uploads. A slot is held for a request's full lifetime — including the entire duration of a streamed response — and freed when the response finishes or the connection closes. A [background response](/features/data-retention) holds its own slot until it finishes, after its request has returned. Reading, deleting, or cancelling a stored response never takes a slot, so you can still cancel a background response while your organization is at its limit.
 
 This bounds what a per-minute limit cannot: long-running requests. Six hundred requests per minute that each stream for two minutes hold 1,200 connections open; the concurrency budget is what keeps that pile-up from exhausting shared gateway capacity.
 
@@ -172,10 +184,12 @@ For organizations with **zero credits**:
 
 ### Elevated Rate Limits
 
-For organizations that have **purchased at least some credits**:
+For organizations with a **positive credit balance**:
 
 - **20 requests per minute** per free model
 - Resets every minute
+
+The check is on the current balance, not purchase history: an organization that spends its balance down to $0 drops back to the base limits until it tops up again.
 
 <Callout type="info">
 	When using free models with elevated limits, your credits will **not** be
@@ -290,5 +304,6 @@ How `529` differs from `429`:
 <Callout type="success">
 	Adding even a small amount of credits to your account (e.g., $10) will
 	immediately upgrade your free model rate limits from 5 requests per 10 minutes
-	to 20 requests per minute (free-model use still requires a verified email).
+	to 20 requests per minute, for as long as your credit balance stays above zero
+	(free-model use still requires a verified email).
 </Callout>

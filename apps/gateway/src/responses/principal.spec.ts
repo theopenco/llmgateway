@@ -27,11 +27,13 @@ const state = vi.hoisted(() => ({
 	wallet: { id: "wallet", status: "active", balance: "1", mode: "live" },
 	stored: vi.fn(),
 	store: vi.fn(),
+	deleted: vi.fn(),
 	zdr: false,
 	readAccess: vi.fn(),
 	forward: vi.fn(),
 	budget: vi.fn(),
 	limits: vi.fn(),
+	streamSSE: vi.fn(),
 }));
 vi.mock("@/app.js", () => ({ app: { request: state.forward } }));
 vi.mock("@/lib/cached-queries.js", () => ({
@@ -44,6 +46,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertMemberProjectAccess: vi.fn(),
 	assertMemberWithinBudget: state.budget,
 	assertApiKeyWithinUsageLimits: state.limits,
+	assertProjectWithinBudget: vi.fn(),
 }));
 vi.mock("@/lib/compliance.js", () => ({
 	isZeroDataRetentionEnabled: vi.fn(() => state.zdr),
@@ -51,7 +54,7 @@ vi.mock("@/lib/compliance.js", () => ({
 vi.mock("@/lib/client-error-log.js", () => ({
 	logGatewayClientError: vi.fn(),
 }));
-vi.mock("@/lib/pending-work.js", () => ({ streamSSE: vi.fn() }));
+vi.mock("@/lib/pending-work.js", () => ({ streamSSE: state.streamSSE }));
 vi.mock("@/lib/responses-context.js", () => ({
 	setResponsesContext: vi.fn(),
 	deleteResponsesContext: vi.fn(),
@@ -67,6 +70,7 @@ vi.mock("@llmgateway/logger", () => ({
 vi.mock("./tools/response-state.js", () => ({
 	getStoredResponse: state.stored,
 	storeResponse: state.store,
+	deleteStoredResponse: state.deleted,
 	resolveItemReferences: vi.fn((items) => items),
 }));
 
@@ -83,6 +87,19 @@ function session() {
 		projectStatus: "active",
 	};
 	return state.key.endUserSession;
+}
+function chatCompletion() {
+	return Response.json({
+		id: "chat",
+		model: "gpt-4o",
+		choices: [
+			{
+				message: { role: "assistant", content: "Hello" },
+				finish_reason: "stop",
+			},
+		],
+		usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+	});
 }
 function request(
 	path = "/saved",
@@ -103,6 +120,8 @@ function request(
 beforeEach(() => {
 	vi.clearAllMocks();
 	state.readAccess.mockReset();
+	state.forward.mockReset();
+	state.streamSSE.mockReset();
 	state.key.keyType = "user";
 	state.key.expiresAt = null;
 	state.key.endUserSession = undefined;
@@ -182,6 +201,23 @@ describe("Responses principals", () => {
 		expect(state.readAccess).not.toHaveBeenCalled();
 		expect(state.stored).not.toHaveBeenCalled();
 	});
+	it.each([
+		["GET", "/saved/input_items"],
+		["DELETE", "/saved"],
+	])(
+		"rejects SDK %s %s because storage is project scoped",
+		async (method, path) => {
+			session();
+			const response = await responses.request(path, {
+				method,
+				headers: { Authorization: "Bearer test-token" },
+			});
+			expect(response.status).toBe(403);
+			expect(state.readAccess).not.toHaveBeenCalled();
+			expect(state.stored).not.toHaveBeenCalled();
+			expect(state.deleted).not.toHaveBeenCalled();
+		},
+	);
 	it.each(["/", "/compact"])(
 		"allows SDK generation without stored history through %s",
 		async (path) => {
@@ -216,6 +252,130 @@ describe("Responses principals", () => {
 			expect(state.forward).not.toHaveBeenCalled();
 		},
 	);
+	it("rejects SDK background responses because they need storage", async () => {
+		session();
+		const response = await request(
+			"/",
+			{ model: "gpt-4o", input: "hi", background: true },
+			"https://allowed.example",
+		);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error: { code: "invalid_request" },
+		});
+		expect(state.forward).not.toHaveBeenCalled();
+		expect(state.store).not.toHaveBeenCalled();
+	});
+	it("does not store SDK responses that omit store", async () => {
+		session();
+		state.forward.mockResolvedValueOnce(chatCompletion());
+		const response = await request(
+			"/",
+			{ model: "gpt-4o", input: "hi" },
+			"https://allowed.example",
+		);
+		expect(response.status).toBe(200);
+		expect(state.forward).toHaveBeenCalledOnce();
+		expect(state.store).not.toHaveBeenCalled();
+	});
+	it("stores regular-key responses that omit store", async () => {
+		state.forward.mockResolvedValueOnce(chatCompletion());
+		const response = await request("/", { model: "gpt-4o", input: "hi" });
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ store: true });
+		expect(state.store).toHaveBeenCalledOnce();
+		expect(state.store).toHaveBeenCalledWith(
+			"resp_response-id",
+			expect.anything(),
+			"project",
+		);
+	});
+	it.each([
+		[false, undefined],
+		[false, true],
+		[true, undefined],
+		[true, true],
+	])(
+		"echoes store false for unstored SDK responses with ZDR=%s and store=%s",
+		async (zdr, store) => {
+			session();
+			state.zdr = zdr;
+			state.forward.mockResolvedValueOnce(chatCompletion());
+			const response = await request(
+				"/",
+				{ model: "gpt-4o", input: "hi", ...(store !== undefined && { store }) },
+				"https://allowed.example",
+			);
+			expect(response.status).toBe(200);
+			expect(await response.json()).toMatchObject({
+				object: "response",
+				store: false,
+			});
+			expect(state.forward).toHaveBeenCalledOnce();
+			expect(state.store).not.toHaveBeenCalled();
+		},
+	);
+	it.each([false, true])(
+		"echoes store false in streamed SDK responses with ZDR=%s",
+		async (zdr) => {
+			session();
+			state.zdr = zdr;
+			const events: { event?: string; data: string }[] = [];
+			state.streamSSE.mockImplementationOnce(
+				async (
+					c: { body: (body: null) => Response },
+					callback: (stream: unknown) => Promise<void>,
+				) => {
+					await callback({
+						aborted: false,
+						write: vi.fn(async () => undefined),
+						writeSSE: vi.fn(async (event: { event?: string; data: string }) => {
+							events.push(event);
+						}),
+					});
+					return c.body(null);
+				},
+			);
+			const chunk = {
+				id: "chat",
+				model: "gpt-4o",
+				choices: [
+					{ index: 0, delta: { content: "Hello" }, finish_reason: "stop" },
+				],
+				usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+			};
+			state.forward.mockResolvedValueOnce(
+				new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+			);
+			const response = await request(
+				"/",
+				{ model: "gpt-4o", input: "hi", stream: true },
+				"https://allowed.example",
+			);
+			expect(response.status).toBe(200);
+			const lifecycle = events
+				.filter(
+					(event) =>
+						event.event === "response.created" ||
+						event.event === "response.completed",
+				)
+				.map((event) => JSON.parse(event.data).response.store);
+			expect(lifecycle).toEqual([false, false]);
+			expect(state.store).not.toHaveBeenCalled();
+		},
+	);
+	it("still rejects regular-key responses that omit store under ZDR", async () => {
+		state.zdr = true;
+		const response = await request("/", { model: "gpt-4o", input: "hi" });
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error: { code: "zdr_storage_conflict" },
+		});
+		expect(state.forward).not.toHaveBeenCalled();
+		expect(state.store).not.toHaveBeenCalled();
+	});
 	it.each(["/", "/compact"])(
 		"rejects SDK item references through %s",
 		async (path) => {
@@ -320,16 +480,26 @@ describe("Responses principals", () => {
 				expect(state.store).toHaveBeenCalledWith(
 					expect.any(String),
 					expect.objectContaining({
-						input: [
-							{
-								type: "message",
-								role: "user",
-								content: "Regular conversation",
-							},
-						],
+						input: [],
+						output: expect.arrayContaining([
+							expect.objectContaining({ type: "message", role: "user" }),
+							expect.objectContaining({ type: "compaction" }),
+						]),
 					}),
 					"project",
+					expect.any(Object),
 				);
+				// Only the compaction item is the gateway's; the echoed user
+				// message is the caller's own and is not stored by its id.
+				const { isGeneratedOutput } = state.store.mock.calls[0]![3] as {
+					isGeneratedOutput: (item: unknown) => boolean;
+				};
+				expect(isGeneratedOutput({ type: "compaction", id: "cmp_1" })).toBe(
+					true,
+				);
+				expect(
+					isGeneratedOutput({ type: "message", id: "msg_1", role: "user" }),
+				).toBe(false);
 			}
 		},
 	);

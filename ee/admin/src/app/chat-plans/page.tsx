@@ -21,6 +21,7 @@ import { ChatPlansUsage } from "@/components/chat-plans-usage";
 import { DateRangePicker } from "@/components/date-range-picker";
 import { RenewalCell } from "@/components/renewal-cell";
 import { SearchForm } from "@/components/search-form";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,7 +37,7 @@ import {
 	TooltipContent,
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { canWrite } from "@/lib/admin-role";
+import { canReadFinancials } from "@/lib/admin-role";
 import { resolveDateRange } from "@/lib/date-range";
 import { getSessionAdminRole } from "@/lib/get-admin-role";
 import { formatSubscriberStatus } from "@/lib/renewal-state";
@@ -290,26 +291,6 @@ function ToggleLink({
 	);
 }
 
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<div className="mb-8">
-					<h1 className="text-3xl font-semibold tracking-tight">
-						Admin Dashboard
-					</h1>
-					<p className="mt-2 text-sm text-muted-foreground">
-						Sign in to access the admin dashboard
-					</p>
-				</div>
-				<Button asChild size="lg" className="w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
-}
-
 export default async function ChatPlansPage({
 	searchParams,
 }: {
@@ -329,7 +310,7 @@ export default async function ChatPlansPage({
 	}>;
 }) {
 	await requireSession();
-	const isAdmin = canWrite(await getSessionAdminRole());
+	const showFinancials = canReadFinancials(await getSessionAdminRole());
 
 	const params = await searchParams;
 	const range = typeof params?.range === "string" ? params?.range : undefined;
@@ -369,8 +350,8 @@ export default async function ChatPlansPage({
 				tier: tier || undefined,
 				status: status || undefined,
 				utilization: utilization || undefined,
-				marginNegative: marginNegative || undefined,
-				showChurned,
+				marginNegative: marginNegative ? "true" : undefined,
+				showChurned: showChurned ? "true" : undefined,
 				sortBy,
 				sortOrder,
 			},
@@ -424,9 +405,9 @@ export default async function ChatPlansPage({
 	});
 	searchFormParams.push({ name: "page", value: "1" });
 
-	// The API strips the plan-wide KPIs for non-admin roles.
+	// The API strips the plan-wide KPIs for support.
 	const kpis = data.kpis;
-	const grossMrrAfterRefunds = isAdmin
+	const grossMrrAfterRefunds = showFinancials
 		? kpis.grossMrr - kpis.refundedAmountThisMonth
 		: 0;
 
@@ -442,14 +423,14 @@ export default async function ChatPlansPage({
 						utilization, real provider cost, and margin.
 					</p>
 				</div>
-				{isAdmin && (
+				{showFinancials && (
 					<Suspense>
 						<DateRangePicker />
 					</Suspense>
 				)}
 			</header>
 
-			{isAdmin && (
+			{showFinancials && (
 				<section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
 					<div className="rounded-lg border border-border/60 bg-card p-4">
 						<div className="flex items-center gap-2 text-xs uppercase tracking-wide text-muted-foreground">
@@ -478,7 +459,7 @@ export default async function ChatPlansPage({
 							<Wallet className="h-3.5 w-3.5" />
 							Gross MRR
 						</div>
-						<div className="mt-2 flex items-baseline gap-2">
+						<div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
 							<span className="text-2xl font-semibold tabular-nums">
 								{currencyFormatter.format(kpis.grossMrr)}
 							</span>
@@ -584,7 +565,7 @@ export default async function ChatPlansPage({
 							)}
 							Cycle margin
 						</div>
-						<div className="mt-2 flex items-baseline gap-2">
+						<div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
 							<span
 								className={cn(
 									"text-2xl font-semibold tabular-nums",
@@ -617,7 +598,7 @@ export default async function ChatPlansPage({
 				</section>
 			)}
 
-			{isAdmin && (
+			{showFinancials && (
 				<>
 					<ChatPlansTimeseriesChart from={from} to={to} />
 

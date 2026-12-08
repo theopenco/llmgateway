@@ -2,15 +2,24 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	assertApiKeyExpiryChangeAllowed,
+	assertApiKeyReactivationAllowed,
+	isApiKeyLifetimeCompliant,
+	resolveNewApiKeyExpiry,
+} from "@/lib/api-key-lifetime.js";
 import { readApiKeyMask } from "@/lib/api-key-mask.js";
+import { generateApiKeyToken, rollApiKey } from "@/lib/api-key-roll.js";
 import {
 	apiKeyUsagePeriods,
+	apiKeyUsagePeriodWindow,
 	getApiKeyUsageStats,
 } from "@/lib/api-key-usage-stats.js";
 import {
 	CLI_CODE_CHALLENGE_PATTERN,
 	issueCliAuthCode,
 } from "@/lib/cli-auth-code.js";
+import { dayKeyField, resolveDateRange } from "@/lib/date-range.js";
 import {
 	assertEnterpriseForIpCidrRule,
 	createIamRuleSchema,
@@ -32,6 +41,7 @@ import {
 	userHasProjectAccess,
 } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
+import { timezoneQueryField } from "@/utils/timezone.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
@@ -40,6 +50,7 @@ import {
 	apiKeyPeriodDurationUnits,
 	cdb,
 	db,
+	deleteBatchCredentialsForApiKeys,
 	eq,
 	getApiKeyCurrentPeriodState,
 	isValidApiKeyPeriodDuration,
@@ -52,6 +63,10 @@ import {
 	type InferSelectModel,
 	type MemberBudgetOwner,
 	inArray,
+	isNull,
+	ne,
+	sql,
+	type SQL,
 } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
@@ -63,6 +78,47 @@ import {
 
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderCompliancePolicy } from "@llmgateway/models";
+
+/**
+ * Error for a status-guarded key write that matched no row: 409 when the key
+ * still exists (another request changed its status), else 404.
+ */
+export async function apiKeyChangedOrMissingError(
+	id: string,
+): Promise<HTTPException> {
+	const current = await db.query.apiKey.findFirst({
+		where: { id: { eq: id }, status: { ne: "deleted" } },
+		columns: { id: true },
+	});
+	return current
+		? new HTTPException(409, {
+				message:
+					"The API key was changed by another request. Reload it and try again.",
+			})
+		: new HTTPException(404, { message: "API key not found" });
+}
+
+/**
+ * Write condition for an activation validated against a key snapshot: the
+ * status, and the expiry when the request keeps it, must still match so a
+ * concurrent change cannot slip past the expiry and lifetime checks.
+ */
+export function apiKeyActivationGuard(
+	snapshot: { status: string | null; expiresAt: Date | null },
+	keepsExpiry: boolean,
+): SQL | undefined {
+	const expiryColumn = tables.apiKey.expiresAt;
+	return and(
+		snapshot.status
+			? sql`${tables.apiKey.status} = ${snapshot.status}`
+			: undefined,
+		keepsExpiry
+			? snapshot.expiresAt
+				? sql`date_trunc('milliseconds', ${expiryColumn}) = ${snapshot.expiresAt.toISOString()}::timestamp`
+				: isNull(expiryColumn)
+			: undefined,
+	);
+}
 
 export const keysApi = new OpenAPIHono<ServerTypes>();
 
@@ -248,12 +304,7 @@ function validateApiKeyPeriodConfig(
 }
 
 function serializeApiKey<T extends ApiKeyResponseRecord>(apiKey: T) {
-	const {
-		token: _token,
-		tokenHash: _tokenHash,
-		safetyIdentifier: _safetyIdentifier,
-		...publicApiKey
-	} = apiKey;
+	const { token: _token, tokenHash: _tokenHash, ...publicApiKey } = apiKey;
 	const currentPeriod = getApiKeyCurrentPeriodState(apiKey);
 
 	return {
@@ -421,7 +472,7 @@ const createApiKeyFieldsSchema = z.object({
 	usageLimit: createNullableLimitSchema("Usage limit").optional().default(null),
 	expiresAt: z.string().datetime().nullable().optional().default(null).openapi({
 		description:
-			"ISO 8601 timestamp when the key expires (TTL). The worker disables the key once this time passes; the gateway also rejects it immediately. Omit or null for a key that never expires.",
+			"ISO 8601 timestamp when the key expires (TTL). The worker disables the key once this time passes; the gateway also rejects it immediately. Omit or null for a key that never expires; when the organization sets a maximum key lifetime, omitting it defaults to that maximum and a later date is rejected.",
 	}),
 	providerCompliancePolicy: providerCompliancePolicySchema
 		.nullable()
@@ -458,6 +509,10 @@ const listedApiKeySchema = apiKeySchema.omit({ token: true }).extend({
 	lastUsedAt: z.date().nullable().openapi({
 		description: "Start of the latest hour in which the key served a request.",
 	}),
+	exceedsMaxLifetime: z.boolean().openapi({
+		description:
+			"True when the organization sets a maximum key lifetime and this key expires later than it allows, or never. Such keys keep working; give them a compliant expiry.",
+	}),
 });
 
 // Schema for listing API keys
@@ -471,7 +526,18 @@ const listApiKeysQuerySchema = z.object({
 	}),
 	period: z.enum(apiKeyUsagePeriods).optional().openapi({
 		description:
-			"Usage window for periodUsage and periodRequestCount. Defaults to 'all'.",
+			"Usage window for periodUsage and periodRequestCount. Defaults to 'all'. Ignored when from and to are set.",
+	}),
+	from: dayKeyField.optional().openapi({
+		description:
+			"First day (YYYY-MM-DD) of a custom usage window, in timezone. Requires to.",
+	}),
+	to: dayKeyField.optional().openapi({
+		description:
+			"Last day (YYYY-MM-DD, inclusive) of a custom usage window, in timezone. Requires from.",
+	}),
+	timezone: timezoneQueryField.openapi({
+		description: "IANA timezone for from and to. Defaults to UTC.",
 	}),
 	filter: z.enum(["mine", "all"]).optional().openapi({
 		description:
@@ -491,7 +557,7 @@ const updateApiKeyStatusSchema = z.object({
 		}),
 	expiresAt: z.string().datetime().nullable().optional().openapi({
 		description:
-			"ISO 8601 timestamp when the key expires (TTL). Required to reactivate a key whose TTL has already passed; pass null to remove the TTL. Omit to leave the existing expiry unchanged.",
+			"ISO 8601 timestamp when the key expires (TTL). Required to reactivate a key whose TTL has already passed; pass null to remove the TTL. Omit to leave the existing expiry unchanged. Under an organization maximum key lifetime, the expiry cannot be removed or set beyond that maximum, and reactivation requires a compliant expiry.",
 	}),
 	description: z.string().trim().min(1).max(255).optional().openapi({
 		description: "New display name for the API key. Omit to leave unchanged.",
@@ -856,25 +922,44 @@ type ApiKeyPlanOrganization = Pick<
 	"id" | "plan" | "apiKeyLimit"
 >;
 
-/** Active developer keys across all of an organization's projects. */
-async function countOrgActiveApiKeys(organizationId: string): Promise<number> {
+/**
+ * An organization's non-deleted projects and the active developer keys across
+ * them. Platform, LLM SDK aggregate, and playground session keys are excluded.
+ */
+async function getOrgActiveApiKeyUsage(
+	organizationId: string,
+): Promise<{ projectIds: string[]; activeKeyCount: number }> {
 	const orgProjects = await db.query.project.findMany({
-		where: { organizationId: { eq: organizationId } },
+		where: {
+			organizationId: { eq: organizationId },
+			status: { ne: "deleted" },
+		},
 		columns: { id: true },
 	});
-	if (!orgProjects.length) {
-		return 0;
+	const projectIds = orgProjects.map((p) => p.id);
+	if (!projectIds.length) {
+		return { projectIds, activeKeyCount: 0 };
 	}
 	const orgActiveKeys = await db.query.apiKey.findMany({
 		where: {
-			projectId: { in: orgProjects.map((p) => p.id) },
+			projectId: { in: projectIds },
 			status: { eq: "active" },
 			keyType: { eq: "user" },
 			kind: { ne: "playground" },
 		},
 		columns: { id: true },
 	});
-	return orgActiveKeys.length;
+	return { projectIds, activeKeyCount: orgActiveKeys.length };
+}
+
+async function countOrgActiveApiKeys(organizationId: string): Promise<number> {
+	return (await getOrgActiveApiKeyUsage(organizationId)).activeKeyCount;
+}
+
+function apiKeyLimitReachedError(maxApiKeys: number): HTTPException {
+	return new HTTPException(400, {
+		message: `API key limit reached. Maximum ${maxApiKeys} active API keys per organization. Contact us at contact@llmgateway.io to unlock more.`,
+	});
 }
 
 // The cap is org-wide, so currentCount counts active developer keys across ALL
@@ -1131,16 +1216,10 @@ export async function createApiKeyForProject(
 		periodUsageDurationUnit,
 	} = input;
 
-	const expiresAt =
+	const requestedExpiresAt =
 		input.expiresAt === undefined || input.expiresAt === null
 			? null
 			: new Date(input.expiresAt);
-
-	if (expiresAt && expiresAt.getTime() <= Date.now()) {
-		throw new HTTPException(400, {
-			message: "Expiration date must be in the future.",
-		});
-	}
 
 	if (!options.skipAccessCheck) {
 		const projectIds = await getUserProjectIds(userId);
@@ -1170,28 +1249,17 @@ export async function createApiKeyForProject(
 	}
 
 	assertOrgAllowsManualApiKeys(project.organization);
+	const expiresAt = resolveNewApiKeyExpiry(
+		project.organization,
+		requestedExpiresAt,
+	);
 	assertEnterpriseForCompliancePolicy(
 		input.providerCompliancePolicy,
 		project.organization,
 	);
 
-	const orgProjects = await db.query.project.findMany({
-		where: { organizationId: { eq: project.organization.id } },
-		columns: { id: true },
-	});
-	const orgProjectIds = orgProjects.map((p) => p.id);
-
-	// Org-wide cap on active developer API keys across all of the org's projects.
-	// Platform, LLM SDK aggregate, and playground session keys are excluded.
-	const orgActiveApiKeys = await db.query.apiKey.findMany({
-		where: {
-			projectId: { in: orgProjectIds },
-			status: { eq: "active" },
-			keyType: { eq: "user" },
-			kind: { ne: "playground" },
-		},
-		columns: { id: true },
-	});
+	const { projectIds: orgProjectIds, activeKeyCount: orgActiveApiKeyCount } =
+		await getOrgActiveApiKeyUsage(project.organization.id);
 
 	const maxApiKeys = resolveApiKeyLimit(
 		project.organization.id,
@@ -1199,15 +1267,13 @@ export async function createApiKeyForProject(
 		project.organization.apiKeyLimit,
 	);
 
-	if (orgActiveApiKeys.length >= maxApiKeys) {
+	if (orgActiveApiKeyCount >= maxApiKeys) {
 		await notifyOrgLimit(project.organization.id, {
 			limit: "api_keys",
 			projectId: project.id,
 			maxApiKeys,
 		});
-		throw new HTTPException(400, {
-			message: `API key limit reached. Maximum ${maxApiKeys} active API keys per organization. Contact us at contact@llmgateway.io to unlock more.`,
-		});
+		throw apiKeyLimitReachedError(maxApiKeys);
 	}
 
 	// Enforce the per-member active-key cap. The creator's own per-member cap
@@ -1290,9 +1356,7 @@ export async function createApiKeyForProject(
 		}
 	}
 
-	const prefix =
-		process.env.NODE_ENV === "development" ? `llmgdev_` : "llmgtwy_";
-	const token = prefix + shortid(40);
+	const token = generateApiKeyToken();
 
 	const [apiKey] = await cdb
 		.insert(tables.apiKey)
@@ -1432,7 +1496,9 @@ const list = createRoute({
 								plan: z.enum(["free", "pro", "enterprise"]),
 							})
 							.optional(),
-						period: z.enum(apiKeyUsagePeriods).optional(),
+						period: z
+							.enum([...apiKeyUsagePeriods, "custom"] as const)
+							.optional(),
 						userRole: z.enum(["owner", "admin", "project_admin", "developer"]),
 					}),
 				},
@@ -1458,6 +1524,23 @@ keysApi.openapi(list, async (c) => {
 			message: "Pass either projectId or organizationId, not both",
 		});
 	}
+
+	if (Boolean(query.from) !== Boolean(query.to)) {
+		throw new HTTPException(400, {
+			message: "from and to must be provided together",
+		});
+	}
+	if (query.from && query.to && query.from > query.to) {
+		throw new HTTPException(400, { message: "from must not be after to" });
+	}
+	const customRange =
+		query.from && query.to
+			? resolveDateRange(query.from, query.to, query.timezone ?? "UTC")
+			: null;
+	const usagePeriod = customRange ? "custom" : period;
+	const usageWindow = customRange
+		? { start: customRange.startDate, end: customRange.endDate }
+		: apiKeyUsagePeriodWindow(period);
 
 	// Get the user's projects and role
 	const userOrgs = await db.query.userOrganization.findMany({
@@ -1583,10 +1666,20 @@ keysApi.openapi(list, async (c) => {
 		resolveApiKeyOwnerBudgets(apiKeys, userOrgs),
 		getApiKeyUsageStats(
 			apiKeys.filter((key) => key.status !== "deleted").map((key) => key.id),
-			period,
+			usageWindow,
 		),
 		planOrganization ? getApiKeyPlanLimits(planOrganization) : undefined,
 	]);
+
+	const organizationByProjectId = new Map(
+		userOrgs.flatMap((userOrg) =>
+			userOrg.organization
+				? userOrg.organization.projects.map(
+						(project) => [project.id, userOrg.organization!] as const,
+					)
+				: [],
+		),
+	);
 
 	return c.json({
 		apiKeys: apiKeys.map((key) => {
@@ -1594,17 +1687,21 @@ keysApi.openapi(list, async (c) => {
 			return {
 				...serializeApiKey(key),
 				maskedToken: readApiKeyMask(key),
+				exceedsMaxLifetime: !isApiKeyLifetimeCompliant(
+					organizationByProjectId.get(key.projectId),
+					key,
+				),
 				ownerBudget: isPlaygroundApiKey(key)
 					? null
 					: (ownerBudgets.get(key.id) ?? null),
-				periodUsage: stats?.periodUsage ?? (period === "all" ? null : "0"),
+				periodUsage: stats?.periodUsage ?? (usageWindow ? "0" : null),
 				periodRequestCount:
-					stats?.periodRequestCount ?? (period === "all" ? null : 0),
+					stats?.periodRequestCount ?? (usageWindow ? 0 : null),
 				lastUsedAt: stats?.lastUsedAt ?? null,
 			};
 		}),
 		planLimits,
-		period,
+		period: usagePeriod,
 		userRole,
 	});
 });
@@ -1621,7 +1718,8 @@ interface MutableApiKeyAccess {
 /**
  * Load the keys a user can reach (RBAC-aware project access) together with the
  * permission to change them. Shared by the single and bulk mutation routes so
- * both apply the same rules. Keys outside the user's projects are omitted.
+ * both apply the same rules. Keys outside the user's projects and deleted keys
+ * are omitted.
  */
 async function loadMutableApiKeys(
 	userId: string,
@@ -1648,6 +1746,7 @@ async function loadMutableApiKeys(
 		where: {
 			id: { in: uniqueIds },
 			projectId: { in: projectIds },
+			status: { ne: "deleted" },
 		},
 		with: { project: true },
 	});
@@ -1659,6 +1758,9 @@ async function loadMutableApiKeys(
 		const userOrg = userOrgs.find(
 			(org) => org.organizationId === project.organizationId,
 		);
+		if (!userOrg) {
+			continue;
+		}
 		access.set(apiKey.id, {
 			apiKey,
 			organizationId: project.organizationId,
@@ -1682,6 +1784,8 @@ const bulkApiKeyFailureMessages = {
 	forbidden: "You don't have permission to modify this API key",
 	expired:
 		"Its TTL has passed. Reactivate it individually with a new expiration date.",
+	lifetime_policy:
+		"It expires later than the organization's maximum key lifetime allows, or never. Reactivate it individually with a compliant expiration date.",
 	devpass:
 		"DevPass includes a single API key. Roll it from the DevPass dashboard instead.",
 	limit_reached: "The organization's active API key limit is reached.",
@@ -1801,6 +1905,10 @@ keysApi.openapi(bulkAction, async (c) => {
 				fail(id, entry.organization ? "devpass" : "not_found");
 				continue;
 			}
+			if (!isApiKeyLifetimeCompliant(entry.organization, entry.apiKey)) {
+				fail(id, "lifetime_policy");
+				continue;
+			}
 		}
 		eligible.push(entry);
 	}
@@ -1845,15 +1953,34 @@ keysApi.openapi(bulkAction, async (c) => {
 	if (eligible.length) {
 		// Write through the cached client so onMutate busts the gateway's cached
 		// token lookups; otherwise the change only applies once the cache expires.
-		await cdb
-			.update(tables.apiKey)
-			.set({ status: targetStatus })
-			.where(
-				inArray(
-					tables.apiKey.id,
-					eligible.map((entry) => entry.apiKey.id),
-				),
+		const updatedIds = new Set(
+			(
+				await cdb
+					.update(tables.apiKey)
+					.set({ status: targetStatus })
+					.where(
+						and(
+							inArray(
+								tables.apiKey.id,
+								eligible.map((entry) => entry.apiKey.id),
+							),
+							ne(tables.apiKey.status, "deleted"),
+						),
+					)
+					.returning({ id: tables.apiKey.id })
+			).map((row) => row.id),
+		);
+		for (const { apiKey } of eligible) {
+			if (!updatedIds.has(apiKey.id)) {
+				fail(apiKey.id, "not_found");
+			}
+		}
+		eligible = eligible.filter(({ apiKey }) => updatedIds.has(apiKey.id));
+		if (targetStatus !== "active") {
+			await deleteBatchCredentialsForApiKeys(
+				eligible.map((entry) => entry.apiKey.id),
 			);
+		}
 
 		await Promise.all(
 			eligible.map(({ apiKey, organizationId }) =>
@@ -2066,6 +2193,7 @@ keysApi.openapi(deleteKey, async (c) => {
 			status: "deleted",
 		})
 		.where(eq(tables.apiKey.id, id));
+	await deleteBatchCredentialsForApiKeys([id]);
 
 	await logAuditEvent({
 		organizationId: projectOrgId,
@@ -2189,6 +2317,27 @@ keysApi.openapi(updateStatus, async (c) => {
 		});
 	}
 
+	if (
+		status === "active" &&
+		apiKey.status !== "active" &&
+		apiKey.keyType === "user" &&
+		organization
+	) {
+		const maxApiKeys = resolveApiKeyLimit(
+			organization.id,
+			organization.plan,
+			organization.apiKeyLimit,
+		);
+		if ((await countOrgActiveApiKeys(projectOrgId)) >= maxApiKeys) {
+			await notifyOrgLimit(projectOrgId, {
+				limit: "api_keys",
+				projectId: apiKey.projectId,
+				maxApiKeys,
+			});
+			throw apiKeyLimitReachedError(maxApiKeys);
+		}
+	}
+
 	assertCanManageCompliancePolicy(
 		providerCompliancePolicy,
 		access.organizationRole,
@@ -2205,17 +2354,18 @@ keysApi.openapi(updateStatus, async (c) => {
 			: new Date(expiresAtInput)
 		: (apiKey.expiresAt ?? null);
 
+	if (expiresAtProvided) {
+		assertApiKeyExpiryChangeAllowed(organization, nextExpiresAt);
+	}
+
 	// Reactivating a key requires its TTL (if any) to point to a future date,
-	// so an expired key can only come back online with a fresh expiry.
-	if (
-		status === "active" &&
-		nextExpiresAt &&
-		nextExpiresAt.getTime() <= Date.now()
-	) {
-		throw new HTTPException(400, {
-			message:
-				"Set a future expiration date to reactivate this API key. Its TTL has already passed.",
-		});
+	// so an expired key can only come back online with a fresh expiry, and one
+	// within the organization's maximum key lifetime.
+	if (status === "active") {
+		assertApiKeyReactivationAllowed(
+			apiKey.status === "active" ? null : organization,
+			nextExpiresAt,
+		);
 	}
 
 	// Update the API key status
@@ -2235,8 +2385,22 @@ keysApi.openapi(updateStatus, async (c) => {
 				? { providerCompliancePolicy }
 				: {}),
 		})
-		.where(eq(tables.apiKey.id, id))
+		.where(
+			and(
+				eq(tables.apiKey.id, id),
+				ne(tables.apiKey.status, "deleted"),
+				status === "active"
+					? apiKeyActivationGuard(apiKey, !expiresAtProvided)
+					: undefined,
+			),
+		)
 		.returning();
+	if (!updatedApiKey) {
+		throw await apiKeyChangedOrMissingError(id);
+	}
+	if (status !== undefined && status !== "active") {
+		await deleteBatchCredentialsForApiKeys([id]);
+	}
 
 	const statusChanged = status !== undefined && apiKey.status !== status;
 	const expiryChanged =
@@ -2364,51 +2528,13 @@ keysApi.openapi(roll, async (c) => {
 
 	const { id } = c.req.param();
 
-	// Get the user's projects
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: {
-				eq: user.id,
-			},
-		},
-		with: {
-			organization: {
-				with: {
-					projects: true,
-				},
-			},
-		},
-	});
-
-	// Get all project IDs the user has access to
-	const projectIds = await getUserProjectIds(user.id);
-
-	// Find the API key
-	const apiKey = await db.query.apiKey.findFirst({
-		where: {
-			id: {
-				eq: id,
-			},
-			projectId: {
-				in: projectIds,
-			},
-		},
-		with: {
-			project: true,
-		},
-	});
-
-	if (!apiKey) {
+	const access = (await loadMutableApiKeys(user.id, [id])).get(id);
+	if (!access) {
 		throw new HTTPException(404, {
 			message: "API key not found",
 		});
 	}
-
-	if (!apiKey.project) {
-		throw new HTTPException(404, {
-			message: "Project not found for API key",
-		});
-	}
+	const { apiKey, organizationId: projectOrgId } = access;
 
 	assertApiKeyIsUserManaged(apiKey);
 
@@ -2420,43 +2546,17 @@ keysApi.openapi(roll, async (c) => {
 		});
 	}
 
-	// Check user role and permissions
-	const projectOrgId = apiKey.project.organizationId;
-	const userOrg = userOrgs.find((org) => org.organizationId === projectOrgId);
-	const userRole = userOrg?.role as
-		"owner" | "admin" | "project_admin" | "developer" | undefined;
-
-	// Developers can only modify their own API keys
-	// Owners and admins can modify any API key
-	if (userRole === "developer" && apiKey.createdBy !== user.id) {
+	if (!access.canMutate) {
 		throw new HTTPException(403, {
 			message: "You don't have permission to modify this API key",
 		});
 	}
 
-	const prefix =
-		process.env.NODE_ENV === "development" ? `llmgdev_` : "llmgtwy_";
-	const token = prefix + shortid(40);
-
-	// Roll through the cached client so its onMutate invalidates the gateway's
-	// cached token lookups (Drizzle cache + SWR mirror) for the api_key table.
-	// Otherwise the old secret would keep authenticating until the cache expired.
-	const [updatedApiKey] = await cdb
-		.update(tables.apiKey)
-		.set(hashApiKeyForStorage(token))
-		.where(eq(tables.apiKey.id, id))
-		.returning();
-
-	await logAuditEvent({
-		organizationId: projectOrgId,
-		userId: user.id,
-		action: "api_key.roll",
-		resourceType: "api_key",
-		resourceId: id,
-		metadata: {
-			resourceName: apiKey.description,
-		},
-	});
+	const { apiKey: updatedApiKey, token } = await rollApiKey(
+		apiKey,
+		projectOrgId,
+		user.id,
+	);
 
 	return c.json({
 		message: "API key secret regenerated successfully.",
@@ -2534,63 +2634,19 @@ keysApi.openapi(updateUsageLimit, async (c) => {
 	const { id } = c.req.param();
 	const limitUpdate = c.req.valid("json");
 
-	// Get the user's projects
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: {
-				eq: user.id,
-			},
-		},
-		with: {
-			organization: {
-				with: {
-					projects: true,
-				},
-			},
-		},
-	});
-
-	// Get all project IDs the user has access to
-	const projectIds = await getUserProjectIds(user.id);
-
-	// Find the API key
-	const apiKey = await db.query.apiKey.findFirst({
-		where: {
-			id: {
-				eq: id,
-			},
-			projectId: {
-				in: projectIds,
-			},
-		},
-		with: {
-			project: true,
-		},
-	});
-
-	if (!apiKey) {
+	const access = (await loadMutableApiKeys(user.id, [id])).get(id);
+	if (!access) {
 		throw new HTTPException(404, {
 			message: "API key not found",
 		});
 	}
-
-	if (!apiKey.project) {
-		throw new HTTPException(404, {
-			message: "Project not found for API key",
-		});
-	}
+	const { apiKey, organizationId: projectOrgId } = access;
 
 	assertApiKeyIsUserManaged(apiKey);
 
-	// Check user role and permissions
-	const projectOrgId = apiKey.project.organizationId;
-	const userOrg = userOrgs.find((org) => org.organizationId === projectOrgId);
-	const userRole = userOrg?.role as
-		"owner" | "admin" | "project_admin" | "developer" | undefined;
-
 	// Developers can only modify their own API keys
 	// Owners and admins can modify any API key
-	if (userRole === "developer" && apiKey.createdBy !== user.id) {
+	if (!access.canMutate) {
 		throw new HTTPException(403, {
 			message: "You don't have permission to modify this API key",
 		});
@@ -2601,41 +2657,43 @@ keysApi.openapi(updateUsageLimit, async (c) => {
 
 	// The key's limits must stay at or below the key owner's effective member
 	// budget (their own caps, or the org-wide default developer caps).
-	const ownerMembership = await db.query.userOrganization.findFirst({
-		where: {
-			userId: { eq: apiKey.createdBy },
-			organizationId: { eq: projectOrgId },
-		},
-		columns: {
-			role: true,
-			maxApiKeys: true,
-			usageLimit: true,
-			periodUsageLimit: true,
-			periodUsageDurationValue: true,
-			periodUsageDurationUnit: true,
-		},
-		with: {
-			team: {
-				columns: {
-					maxApiKeys: true,
-					usageLimit: true,
-					periodUsageLimit: true,
-					periodUsageDurationValue: true,
-					periodUsageDurationUnit: true,
+	const [ownerMembership, ownerOrg] = await Promise.all([
+		db.query.userOrganization.findFirst({
+			where: {
+				userId: { eq: apiKey.createdBy },
+				organizationId: { eq: projectOrgId },
+			},
+			columns: {
+				role: true,
+				maxApiKeys: true,
+				usageLimit: true,
+				periodUsageLimit: true,
+				periodUsageDurationValue: true,
+				periodUsageDurationUnit: true,
+			},
+			with: {
+				team: {
+					columns: {
+						maxApiKeys: true,
+						usageLimit: true,
+						periodUsageLimit: true,
+						periodUsageDurationValue: true,
+						periodUsageDurationUnit: true,
+					},
 				},
 			},
-		},
-	});
-	const ownerOrg = await db.query.organization.findFirst({
-		where: { id: { eq: projectOrgId } },
-		columns: {
-			defaultDeveloperMaxApiKeys: true,
-			defaultDeveloperUsageLimit: true,
-			defaultDeveloperPeriodUsageLimit: true,
-			defaultDeveloperPeriodUsageDurationValue: true,
-			defaultDeveloperPeriodUsageDurationUnit: true,
-		},
-	});
+		}),
+		db.query.organization.findFirst({
+			where: { id: { eq: projectOrgId } },
+			columns: {
+				defaultDeveloperMaxApiKeys: true,
+				defaultDeveloperUsageLimit: true,
+				defaultDeveloperPeriodUsageLimit: true,
+				defaultDeveloperPeriodUsageDurationValue: true,
+				defaultDeveloperPeriodUsageDurationUnit: true,
+			},
+		}),
+	]);
 	if (ownerOrg) {
 		assertApiKeyLimitsWithinMemberBudget(
 			ownerMembership,
@@ -2731,75 +2789,25 @@ keysApi.openapi(createIamRule, async (c) => {
 
 	validateIamRuleInput(ruleData);
 
-	// Verify user has access to the API key
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: {
-				eq: user.id,
-			},
-		},
-		with: {
-			organization: {
-				with: {
-					projects: true,
-				},
-			},
-		},
-	});
-
-	const projectIds = await getUserProjectIds(user.id);
-
-	const apiKey = await db.query.apiKey.findFirst({
-		where: {
-			id: {
-				eq: id,
-			},
-			projectId: {
-				in: projectIds,
-			},
-		},
-		with: {
-			project: {
-				with: {
-					organization: true,
-				},
-			},
-		},
-	});
-
-	if (!apiKey) {
+	const access = (await loadMutableApiKeys(user.id, [id])).get(id);
+	if (!access) {
 		throw new HTTPException(404, {
 			message: "API key not found",
 		});
 	}
-
-	if (!apiKey.project) {
-		throw new HTTPException(404, {
-			message: "Project not found for API key",
-		});
-	}
+	const { apiKey, organization, organizationId: projectOrgId } = access;
 
 	assertApiKeyIsUserManaged(apiKey);
 
-	// Check user role and permissions
-	const projectOrgId = apiKey.project.organizationId;
-	const userOrg = userOrgs.find((org) => org.organizationId === projectOrgId);
-	const userRole = userOrg?.role as
-		"owner" | "admin" | "project_admin" | "developer" | undefined;
-
 	// Developers can only manage IAM rules for their own API keys
 	// Owners and admins can manage IAM rules for any API key
-	if (userRole === "developer" && apiKey.createdBy !== user.id) {
+	if (!access.canMutate) {
 		throw new HTTPException(403, {
 			message: "You don't have permission to manage IAM rules for this API key",
 		});
 	}
 
-	assertEnterpriseForIpCidrRule(
-		ruleData.ruleType,
-		apiKey.project.organization?.id,
-		apiKey.project.organization?.plan,
-	);
+	assertEnterpriseForIpCidrRule(ruleData.ruleType, organization);
 
 	// Create the IAM rule
 	const [rule] = await cdb
@@ -2951,65 +2959,19 @@ keysApi.openapi(updateIamRule, async (c) => {
 	// existing rule below.
 	validateIamRuleInput(updateData);
 
-	// Verify user has access to the API key and rule
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: {
-				eq: user.id,
-			},
-		},
-		with: {
-			organization: {
-				with: {
-					projects: true,
-				},
-			},
-		},
-	});
-
-	const projectIds = await getUserProjectIds(user.id);
-
-	const apiKey = await db.query.apiKey.findFirst({
-		where: {
-			id: {
-				eq: id,
-			},
-			projectId: {
-				in: projectIds,
-			},
-		},
-		with: {
-			project: {
-				with: {
-					organization: true,
-				},
-			},
-		},
-	});
-
-	if (!apiKey) {
+	const access = (await loadMutableApiKeys(user.id, [id])).get(id);
+	if (!access) {
 		throw new HTTPException(404, {
 			message: "API key not found",
 		});
 	}
-
-	if (!apiKey.project) {
-		throw new HTTPException(404, {
-			message: "Project not found for API key",
-		});
-	}
+	const { apiKey, organization, organizationId: projectOrgId } = access;
 
 	assertApiKeyIsUserManaged(apiKey);
 
-	// Check user role and permissions
-	const projectOrgId = apiKey.project.organizationId;
-	const userOrg = userOrgs.find((org) => org.organizationId === projectOrgId);
-	const userRole = userOrg?.role as
-		"owner" | "admin" | "project_admin" | "developer" | undefined;
-
 	// Developers can only manage IAM rules for their own API keys
 	// Owners and admins can manage IAM rules for any API key
-	if (userRole === "developer" && apiKey.createdBy !== user.id) {
+	if (!access.canMutate) {
 		throw new HTTPException(403, {
 			message: "You don't have permission to manage IAM rules for this API key",
 		});
@@ -3045,11 +3007,7 @@ keysApi.openapi(updateIamRule, async (c) => {
 	}
 
 	const effectiveRuleType = updateData.ruleType ?? existingRule.ruleType;
-	assertEnterpriseForIpCidrRule(
-		effectiveRuleType,
-		apiKey.project.organization?.id,
-		apiKey.project.organization?.plan,
-	);
+	assertEnterpriseForIpCidrRule(effectiveRuleType, organization);
 
 	// An empty PATCH body is a valid no-op; drizzle throws "No values to set"
 	// on an empty update, so skip the query and return the rule unchanged.
@@ -3088,6 +3046,16 @@ keysApi.openapi(updateIamRule, async (c) => {
 							ruleType: {
 								old: existingRule.ruleType,
 								new: updateData.ruleType,
+							},
+						}
+					: {}),
+				...(updateData.ruleValue !== undefined &&
+				JSON.stringify(existingRule.ruleValue) !==
+					JSON.stringify(updateData.ruleValue)
+					? {
+							ruleValue: {
+								old: existingRule.ruleValue,
+								new: updateData.ruleValue,
 							},
 						}
 					: {}),
@@ -3139,61 +3107,19 @@ keysApi.openapi(deleteIamRule, async (c) => {
 
 	const { id, ruleId } = c.req.param();
 
-	// Verify user has access to the API key
-	const userOrgs = await db.query.userOrganization.findMany({
-		where: {
-			userId: {
-				eq: user.id,
-			},
-		},
-		with: {
-			organization: {
-				with: {
-					projects: true,
-				},
-			},
-		},
-	});
-
-	const projectIds = await getUserProjectIds(user.id);
-
-	const apiKey = await db.query.apiKey.findFirst({
-		where: {
-			id: {
-				eq: id,
-			},
-			projectId: {
-				in: projectIds,
-			},
-		},
-		with: {
-			project: true,
-		},
-	});
-
-	if (!apiKey) {
+	const access = (await loadMutableApiKeys(user.id, [id])).get(id);
+	if (!access) {
 		throw new HTTPException(404, {
 			message: "API key not found",
 		});
 	}
-
-	if (!apiKey.project) {
-		throw new HTTPException(404, {
-			message: "Project not found for API key",
-		});
-	}
+	const { apiKey, organizationId: projectOrgId } = access;
 
 	assertApiKeyIsUserManaged(apiKey);
 
-	// Check user role and permissions
-	const projectOrgId = apiKey.project.organizationId;
-	const userOrg = userOrgs.find((org) => org.organizationId === projectOrgId);
-	const userRole = userOrg?.role as
-		"owner" | "admin" | "project_admin" | "developer" | undefined;
-
 	// Developers can only manage IAM rules for their own API keys
 	// Owners and admins can manage IAM rules for any API key
-	if (userRole === "developer" && apiKey.createdBy !== user.id) {
+	if (!access.canMutate) {
 		throw new HTTPException(403, {
 			message: "You don't have permission to manage IAM rules for this API key",
 		});

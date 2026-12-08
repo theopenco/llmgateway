@@ -193,7 +193,7 @@ function StatCell({
 	isLoading?: boolean;
 }) {
 	return (
-		<div className="min-w-0 lg:px-6 lg:first:pl-0 lg:last:pr-0">
+		<div className="min-w-0 xl:px-6 xl:first:pl-0 xl:last:pr-0">
 			<div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
 				<Icon className="h-3.5 w-3.5" />
 				<span className="truncate">{label}</span>
@@ -557,7 +557,7 @@ export function DashboardClient() {
 		return (
 			<div className="flex flex-col">
 				<div className="flex-1 space-y-4 p-4 pt-6 md:p-8">
-					<div className="flex flex-col md:flex-row items-center justify-between space-y-2">
+					<div className="flex flex-col items-start justify-between gap-3 md:flex-row md:items-center">
 						<div>
 							<h1 className="text-3xl font-bold tracking-tight">Dashboard</h1>
 							<div className="h-5 w-48 bg-muted animate-pulse rounded mt-1" />
@@ -587,7 +587,7 @@ export function DashboardClient() {
 	return (
 		<div className="flex flex-col">
 			<div className="flex-1 space-y-4 p-4 pt-6 md:p-8">
-				<div className="flex flex-col md:flex-row items-center justify-between space-y-2">
+				<div className="flex flex-col items-start justify-between gap-3 md:flex-row md:items-center">
 					<div>
 						<h1 className="text-3xl font-bold tracking-tight">Dashboard</h1>
 						{currentProject && (
@@ -601,7 +601,7 @@ export function DashboardClient() {
 							</p>
 						)}
 					</div>
-					<div className="flex items-center space-x-2">
+					<div className="flex flex-wrap items-center gap-2">
 						{selectedOrganization && currentProject && (
 							<>
 								<CreateApiKeyDialog
@@ -655,7 +655,7 @@ export function DashboardClient() {
 					<div
 						className={cn(
 							"grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4",
-							isOrgAdmin ? "lg:grid-cols-4" : "lg:grid-cols-3",
+							isOrgAdmin ? "xl:grid-cols-4" : "xl:grid-cols-3",
 						)}
 					>
 						{isOrgAdmin && (
@@ -731,7 +731,7 @@ export function DashboardClient() {
 					</div>
 
 					<Card>
-						<CardContent className="grid grid-cols-2 gap-x-4 gap-y-5 lg:grid-cols-4 lg:gap-0 lg:divide-x lg:divide-border/60">
+						<CardContent className="grid grid-cols-2 gap-x-4 gap-y-5 xl:grid-cols-4 xl:gap-0 xl:divide-x xl:divide-border/60">
 							<StatCell
 								icon={ArrowDownToLine}
 								label="Input tokens"
@@ -766,7 +766,7 @@ export function DashboardClient() {
 					</Card>
 
 					{!isLoading && totalRequests < 5 ? (
-						<div className="grid gap-4 md:grid-cols-2 lg:grid-cols-7">
+						<div className="grid gap-4 lg:grid-cols-7">
 							{(() => {
 								const credits = selectedOrganization
 									? Number(selectedOrganization.credits)
@@ -939,7 +939,7 @@ export function DashboardClient() {
 							/>
 						</div>
 					) : (
-						<div className="grid gap-4 md:grid-cols-2 lg:grid-cols-7">
+						<div className="grid gap-4 lg:grid-cols-7">
 							<Card className="min-w-0 lg:col-span-4">
 								<CardHeader>
 									<div className="flex flex-wrap items-start justify-between gap-3">
@@ -1042,7 +1042,7 @@ export function DashboardClient() {
 						</div>
 					)}
 
-					<div className="grid gap-4 md:grid-cols-2 lg:grid-cols-7">
+					<div className="grid gap-4 lg:grid-cols-7">
 						<div className="min-w-0 lg:col-span-4 space-y-4">
 							<CostBreakdownCard />
 							<RecentActivityCard

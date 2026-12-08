@@ -1,6 +1,10 @@
 import { createAdaptorServer, serve } from "@hono/node-server";
 
-import { startProviderEnvInventoryPublisher } from "@llmgateway/actions";
+import {
+	assertGatewayRegionConfig,
+	isEuGatewayMode,
+	startProviderEnvInventoryPublisher,
+} from "@llmgateway/actions";
 import { redisClient, storageRedisClient } from "@llmgateway/cache";
 import { closeDatabase, getPoolStats, setQueryTags } from "@llmgateway/db";
 import {
@@ -12,15 +16,22 @@ import { logger, toError } from "@llmgateway/logger";
 import { assertClientIpHeaderConfigured } from "@llmgateway/shared/client-ip";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
-import { app } from "./app.js";
+import { app, healthChecker } from "./app.js";
+import { assertEuGatewayInfraConfig } from "./lib/eu-mode.js";
 import { drainPendingWork, pendingWorkCount } from "./lib/pending-work.js";
 import {
 	closeUpstreamDispatcher,
 	installUpstreamDispatcher,
 } from "./lib/upstream-dispatcher.js";
+import { getMcpGatewayUrl } from "./mcp/request-url.js";
 import { metricsApp } from "./metrics-app.js";
 import { posthog } from "./posthog.js";
 import { attachRealtimeServer } from "./realtime/server.js";
+import {
+	abortBackgroundRuns,
+	backgroundRunCount,
+	waitForBackgroundRuns,
+} from "./responses/background.js";
 
 import type { RealtimeServer } from "./realtime/server.js";
 import type { ServerType } from "@hono/node-server";
@@ -46,17 +57,30 @@ const keepAliveTimeoutS = Number(process.env.KEEP_ALIVE_TIMEOUT_S) || 620;
 // sessions are served on the gateway port with no extra deployment to operate.
 // Opt-in because a process that mints client secrets without an attached
 // listener would hand out credentials for a path nothing serves.
-const realtimeInline = process.env.REALTIME_INLINE === "true";
+// Realtime is not served in EU mode.
+const realtimeInline =
+	process.env.REALTIME_INLINE === "true" && !isEuGatewayMode();
 
 let sdk: NodeSDK | null = null;
 let metricsServer: ServerType | null = null;
 let realtime: RealtimeServer | null = null;
 let stopEnvInventoryPublisher: (() => void) | null = null;
+let stopReadinessGate: (() => void) | null = null;
 
 async function startServer() {
 	// IAM IP allow-lists fail closed without a client IP, so refuse to serve
 	// at all rather than deny customer keys once traffic arrives.
 	assertClientIpHeaderConfigured();
+	// An unknown GATEWAY_REGION or a non-EU Vertex region in EU mode must not
+	// serve traffic.
+	assertGatewayRegionConfig();
+	// EU mode needs explicit EU Redis instances and no content filter.
+	assertEuGatewayInfraConfig();
+	if (isEuGatewayMode()) {
+		// Throws when MCP would send prompts to the US gateway.
+		getMcpGatewayUrl();
+		logger.info("Gateway running in EU region mode");
+	}
 
 	// Tag every DB query with the originating service for Cloud SQL Query Insights
 	setQueryTags({ application: "gateway" });
@@ -100,6 +124,10 @@ async function startServer() {
 	// instead of being dropped. The kernel caps the effective value at
 	// net.core.somaxconn (4096 on modern COS nodes), so 1024 is honored.
 	const listenBacklog = Number(process.env.LISTEN_BACKLOG) || 1024;
+
+	// Hold readiness closed until Postgres and Redis answer once, so a release
+	// that cannot reach them never replaces healthy pods.
+	stopReadinessGate = healthChecker.gateReadiness();
 
 	logger.info("Server starting", { port, backlog: listenBacklog });
 
@@ -224,6 +252,7 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 	// expires on its own once no gateway is publishing.
 	stopEnvInventoryPublisher?.();
 	stopEnvInventoryPublisher = null;
+	stopReadinessGate?.();
 
 	try {
 		// Stop accepting new realtime sessions, then let the live calls hang up
@@ -262,6 +291,25 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 			logger.info("Closing metrics server");
 			await closeServer(metricsServer, remainingDrainMs());
 			logger.info("Metrics server closed");
+		}
+
+		// Background responses outlive the request that queued them and may run
+		// for the whole gateway timeout, past the pod's termination grace period.
+		// Let them run until the drain deadline, then interrupt the rest while
+		// the grace period still leaves a minute: the chat handler logs and bills
+		// each interrupted call as cancelled, and the run stores its response as
+		// failed, before the pending-work drain below waits for both. Waiting
+		// any longer would let the orchestrator's SIGKILL lose that work.
+		if (backgroundRunCount() > 0) {
+			logger.info("Waiting for background responses", {
+				running: backgroundRunCount(),
+				waitMs: remainingDrainMs(),
+			});
+			if ((await waitForBackgroundRuns(remainingDrainMs())) > 0) {
+				logger.warn("Interrupting background responses", {
+					interrupted: abortBackgroundRuns(),
+				});
+			}
 		}
 
 		// Handlers whose client disconnected (or hung up right after [DONE])

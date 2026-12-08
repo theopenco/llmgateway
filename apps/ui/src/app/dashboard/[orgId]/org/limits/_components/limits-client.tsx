@@ -43,6 +43,8 @@ const ENDPOINT_LABELS: Record<string, string> = {
 	chat_completions: "Chat completions",
 	messages: "Messages (Anthropic)",
 	responses: "Responses",
+	responses_stored: "Stored responses",
+	conversations: "Conversations",
 	embeddings: "Embeddings",
 	moderations: "Moderations",
 	rerank: "Rerank",

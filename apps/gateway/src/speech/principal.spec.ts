@@ -53,6 +53,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertMemberProjectAccess: vi.fn(),
 	assertMemberWithinBudget: vi.fn(),
 	assertApiKeyWithinUsageLimits: vi.fn(),
+	assertProjectWithinBudget: vi.fn(),
 }));
 vi.mock("@/lib/api-key-health.js", () => ({
 	reportKeyError: vi.fn(),
@@ -104,8 +105,12 @@ vi.mock("@/chat/tools/retry-with-fallback.js", () => ({
 }));
 vi.mock("@llmgateway/actions", () => ({
 	RedirectError: class extends Error {},
+	createUpstreamClientRequestId: vi.fn(() => null),
 	getGoogleVertexPublisherModelPath: vi.fn(),
+	getOpenAiV1Prefix: vi.fn(() => "/v1"),
 	getProviderHeaders: vi.fn(() => ({})),
+	getUpstreamRequestId: vi.fn(() => null),
+	isEuGatewayMode: vi.fn(() => false),
 	managedCredentialOptions: vi.fn(),
 	providerKeyLabel: vi.fn(),
 	readProviderKey: vi.fn(() => "byok-test-key"),
@@ -213,17 +218,21 @@ describe("speech principals", () => {
 		async (mode) => {
 			state.project.mode = mode;
 			state.organization.credits = "0";
-			expect((await request("https://allowed.example")).status).toBe(200);
+			const response = await request("https://allowed.example");
+			expect(response.status).toBe(200);
+			await response.arrayBuffer();
 			expect(state.byok).not.toHaveBeenCalled();
 			expect(state.platform).toHaveBeenCalled();
 			expect(state.spend).not.toHaveBeenCalled();
-			expect(state.log).toHaveBeenCalledWith(
-				expect.objectContaining({
-					endCustomerWalletId: "wallet",
-					endUserSessionId: "session",
-					usedMode: "credits",
-				}),
-				expect.anything(),
+			await vi.waitFor(() =>
+				expect(state.log).toHaveBeenCalledWith(
+					expect.objectContaining({
+						endCustomerWalletId: "wallet",
+						endUserSessionId: "session",
+						usedMode: "credits",
+					}),
+					expect.anything(),
+				),
 			);
 		},
 	);

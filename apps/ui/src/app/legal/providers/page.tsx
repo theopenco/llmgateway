@@ -229,6 +229,9 @@ function Compliance({
 			<Fact label="SOC 2">{policy?.soc2 ? `Type ${policy.soc2}` : "No"}</Fact>
 			<BooleanFact label="ISO 27001" value={policy?.iso27001 ?? false} />
 			<BooleanFact label="GDPR" value={policy?.gdpr} />
+			{typeof policy?.hipaa === "boolean" ? (
+				<BooleanFact label="HIPAA" value={policy.hipaa} />
+			) : null}
 		</div>
 	);
 }

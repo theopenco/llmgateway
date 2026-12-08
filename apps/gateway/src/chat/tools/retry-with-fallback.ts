@@ -1,5 +1,3 @@
-import { hasInvalidProviderCredentialError } from "@/lib/provider-auth-errors.js";
-
 import { compareProviderOrder } from "@llmgateway/actions";
 import { DEFAULT_ROUTING_RETRY } from "@llmgateway/shared/routing-config";
 
@@ -75,22 +73,16 @@ export function isRetryableErrorType(errorType: string): boolean {
  * Determines whether a failed request should be retried against another key
  * for the same provider.
  *
- * Auth failures (401/403) are not eligible for cross-provider fallback, but
- * they should still rotate to another configured key for the current provider
- * because the failure is often isolated to a single credential.
+ * Every retryable error type rotates to another configured key, including
+ * gateway_error (auth, config and payment failures), which is often isolated
+ * to a single credential. The status code and error text are not consulted.
  */
 export function shouldRetryAlternateKey(
 	errorType: string,
-	statusCode?: number,
-	errorText?: string,
+	_statusCode?: number,
+	_errorText?: string,
 ): boolean {
-	return (
-		isRetryableErrorType(errorType) ||
-		(errorType === "gateway_error" &&
-			((statusCode !== undefined &&
-				(statusCode === 401 || statusCode === 403)) ||
-				hasInvalidProviderCredentialError(errorText)))
-	);
+	return isRetryableErrorType(errorType);
 }
 
 /**
@@ -252,6 +244,7 @@ export function selectNextProvider(
 		providerId: string;
 		externalId: string;
 		region?: string;
+		regions?: readonly { id: string }[];
 	}>,
 	providerOrder?: readonly string[],
 ): { providerId: string; externalId: string; region?: string } | null {
@@ -274,6 +267,20 @@ export function selectNextProvider(
 		);
 		if (mapping) {
 			return mapping;
+		}
+		// Unpinned routing keeps region-less mappings, while a regional score
+		// names one of their `regions`.
+		const regionalRoot = score.region
+			? modelProviders.find(
+					(p) =>
+						p.providerId === score.providerId &&
+						!p.region &&
+						p.regions?.some(({ id }) => id === score.region),
+				)
+			: undefined;
+		if (regionalRoot) {
+			const { regions: _regions, ...root } = regionalRoot;
+			return { ...root, region: score.region };
 		}
 	}
 	return null;

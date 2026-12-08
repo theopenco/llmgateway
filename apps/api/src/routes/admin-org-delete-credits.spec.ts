@@ -306,9 +306,9 @@ describe("admin organization deletion credit guard", () => {
 		expect(await getStatus("disabled-block-org")).toBe("deleted");
 	});
 
-	it("blocks members even when they belong to another active organization", async () => {
+	it("blocks the member's other organizations they are the only member of", async () => {
 		await insertOrg("block-member-org", "0");
-		await insertOrg("other-active-org", "0");
+		await insertOrg("other-solo-org", "0");
 		await db.insert(tables.user).values({
 			id: "block-member",
 			name: "Block Member",
@@ -323,18 +323,83 @@ describe("admin organization deletion credit guard", () => {
 			},
 			{
 				userId: "block-member",
-				organizationId: "other-active-org",
+				organizationId: "other-solo-org",
 				role: "owner",
 			},
 		]);
 
-		expect((await block("block-member-org", cookie)).status).toBe(200);
+		const res = await app.request(
+			"/admin/organizations/block-member-org/block",
+			{
+				method: "POST",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ reason: "Payment fraud" }),
+			},
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			alsoBlockedOrganizationIds: ["other-solo-org"],
+			skippedOrganizationIds: [],
+		});
 
 		const member = await db.query.user.findFirst({
 			where: { id: { eq: "block-member" } },
 		});
 		expect(member?.status).toBe("deactivated");
-		expect(await getStatus("other-active-org")).toBe("active");
+		expect(
+			await db.query.organization.findFirst({
+				where: { id: { eq: "other-solo-org" } },
+			}),
+		).toMatchObject({ status: "deleted", blockReason: "Payment fraud" });
+		const audit = await db.query.auditLog.findFirst({
+			where: {
+				organizationId: { eq: "other-solo-org" },
+				action: { eq: "organization.block" },
+			},
+		});
+		expect(audit?.metadata).toMatchObject({
+			blockedWithOrganizationId: "block-member-org",
+		});
+	});
+
+	it("keeps shared organizations and ones holding credits active", async () => {
+		await insertOrg("block-member-org", "0");
+		await insertOrg("shared-org", "0");
+		await insertOrg("credit-solo-org", "5.00");
+		await db.insert(tables.user).values([
+			{
+				id: "block-member",
+				name: "Block Member",
+				email: "block-member@credits.test",
+				emailVerified: true,
+			},
+			{
+				id: "teammate",
+				name: "Teammate",
+				email: "teammate@credits.test",
+				emailVerified: true,
+			},
+		]);
+		await db.insert(tables.userOrganization).values([
+			{ userId: "block-member", organizationId: "block-member-org" },
+			{ userId: "block-member", organizationId: "shared-org" },
+			{ userId: "teammate", organizationId: "shared-org" },
+			{ userId: "block-member", organizationId: "credit-solo-org" },
+		]);
+
+		const res = await block("block-member-org", cookie);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			alsoBlockedOrganizationIds: [],
+			skippedOrganizationIds: ["credit-solo-org"],
+		});
+
+		expect(await getStatus("shared-org")).toBe("active");
+		expect(await getStatus("credit-solo-org")).toBe("active");
+		const teammate = await db.query.user.findFirst({
+			where: { id: { eq: "teammate" } },
+		});
+		expect(teammate?.status).toBe("active");
 	});
 
 	it.each([

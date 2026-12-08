@@ -67,9 +67,11 @@ export function getThreeDSecureEnvOverride():
  * once here makes later off-session charges more likely to succeed, not less.
  *
  * Never apply it to a charge itself:
- *   - Off-session charges (auto top-up, DevPass PAYG top-ups, Reset Passes)
- *     have nobody present to answer a challenge, so requesting one would turn
- *     them into `authentication_required` declines.
+ *   - Off-session charges (auto top-up, and DevPass PAYG top-ups and Reset
+ *     Passes on their first, off-session attempt) have nobody present to
+ *     answer a challenge, so requesting one would turn them into
+ *     `authentication_required` declines. When a DevPass card needs its
+ *     holder anyway, those purchases go on-session and Stripe decides.
  *   - Subscription `payment_settings`: Stripe copies them onto every invoice
  *     the subscription creates, so a level set there challenges each
  *     off-session renewal and fails it the same way.
