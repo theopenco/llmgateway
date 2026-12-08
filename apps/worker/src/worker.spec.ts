@@ -19,6 +19,7 @@ import {
 	releaseLease,
 	touchLease,
 	enforceRetentionPlanGating,
+	LeaseLostError,
 } from "./worker.js";
 
 const stripeMock = vi.hoisted(() => ({
@@ -582,6 +583,58 @@ describe("worker", () => {
 				},
 			});
 			expect(transactions).toHaveLength(0);
+		});
+
+		test("stops before charging once another worker takes the lease over", async () => {
+			vi.clearAllMocks();
+
+			await db.insert(tables.organization).values({
+				id: "org-topup-lease-lost",
+				name: "Lease Lost",
+				billingEmail: "billing@example.com",
+				kind: "devpass",
+				devPlan: "pro",
+				devPlanPaygEnabled: true,
+				devPlanStripeSubscriptionId: "sub_lease_lost",
+				credits: "2",
+				autoTopUpEnabled: true,
+				autoTopUpThreshold: "10",
+				autoTopUpAmount: "25",
+				stripeCustomerId: "cus_lease_lost",
+			});
+
+			stripeMock.subscriptions.retrieve.mockResolvedValue({
+				default_payment_method: "pm_lease_lost",
+			});
+			// The Stripe lookups outlast the lock TTL and another replica takes
+			// the pass over; it would charge the same org from its own pass.
+			let takeover: string | null = null;
+			stripeMock.paymentMethods.retrieve.mockImplementation(async () => {
+				// eslint-disable-next-line no-mixed-operators
+				const expired = new Date(Date.now() - 15 * 60 * 1000);
+				await db
+					.update(tables.lock)
+					.set({ updatedAt: expired })
+					.where(eq(tables.lock.key, "auto_topup_check"));
+				takeover = await acquireLease("auto_topup_check");
+				return { customer: "cus_lease_lost", card: { country: "US" } };
+			});
+
+			await expect(processAutoTopUp()).rejects.toBeInstanceOf(LeaseLostError);
+
+			expect(takeover).toBeTruthy();
+			expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+			const transactions = await db.query.transaction.findMany({
+				where: {
+					organizationId: { eq: "org-topup-lease-lost" },
+				},
+			});
+			expect(transactions).toHaveLength(0);
+			// The stale pass must not release the new holder's lease.
+			const held = await db.query.lock.findMany({
+				where: { key: { eq: "auto_topup_check" } },
+			});
+			expect(held.map((lock) => lock.id)).toEqual([takeover]);
 		});
 
 		test("skips the charge when the top-up velocity cap is reached", async () => {
