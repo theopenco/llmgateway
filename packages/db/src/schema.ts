@@ -4105,6 +4105,9 @@ export const modelProviderMapping = snakeCase.table(
 		// of them. Populated for Airside-materialized mappings only — static
 		// rows keep their catalogue definition.
 		supportedToolChoices: json().$type<ToolChoiceMode[]>(),
+		// Inline remote image URLs as data URLs before the upstream call. Like
+		// supportedToolChoices, populated for Airside-materialized mappings only.
+		requiresBase64Images: boolean(),
 		jsonOutput: boolean().default(false).notNull(),
 		jsonOutputSchema: boolean().default(false).notNull(),
 		webSearch: boolean().default(false).notNull(),
@@ -6370,6 +6373,7 @@ export interface AirsideModelMetadataChanges {
 	audio?: boolean;
 	tools?: boolean;
 	supportedToolChoices?: ToolChoiceMode[] | null;
+	requiresBase64Images?: boolean;
 	jsonOutput?: boolean;
 	jsonOutputSchema?: boolean;
 	reasoning?: boolean;
@@ -6436,6 +6440,9 @@ export const providerDraftModel = snakeCase.table(
 		// serving stack mishandles a mode, e.g. answering "required" with the
 		// raw tool markup as assistant content.
 		supportedToolChoices: jsonb().$type<ToolChoiceMode[]>(),
+		// The endpoint takes images only as data URLs, so the gateway fetches
+		// remote image URLs and inlines them before the request goes upstream.
+		requiresBase64Images: boolean().notNull().default(false),
 		jsonOutput: boolean().notNull().default(false),
 		jsonOutputSchema: boolean().notNull().default(false),
 		reasoning: boolean().notNull().default(false),
@@ -6556,6 +6563,8 @@ export interface ProviderModelVerificationTarget {
 	tools: boolean;
 	/** Declared `tool_choice` modes; null/empty means all of them. */
 	supportedToolChoices?: ToolChoiceMode[] | null;
+	/** Images go upstream inlined only, so preflight skips the image URL probe. */
+	requiresBase64Images?: boolean;
 	jsonOutput: boolean;
 	jsonOutputSchema: boolean;
 	reasoning: boolean;

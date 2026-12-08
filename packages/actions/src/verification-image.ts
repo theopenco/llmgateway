@@ -1,4 +1,9 @@
 // A 64x64 solid red PNG. Deliberately not a 1x1 pixel: several OpenAI-compatible
+
+// The same PNG served from apps/ui/public, for probing whether an endpoint
+// fetches remote image URLs itself.
+export const RED_IMAGE_URL = "https://llmgateway.io/verification/red.png";
+
 // serving stacks reject a degenerate image before the model ever sees it, which
 // fails the check on endpoints whose vision support is fine.
 export const RED_IMAGE_DATA_URL =
