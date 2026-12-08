@@ -7,11 +7,14 @@ name: pr-risk
 #   review the high-risk ones.
 #
 # gate — publishes the `risk-gate` commit status on the PR head. It
-#   recomputes the tier from the changed files (labels can only raise it) and
-#   fails while a high-risk PR, or any PR from an outside author, lacks a
-#   maintainer approval of the current head commit. Runs on PR open/sync,
-#   after classify, and after a review. Make it a required status check on
-#   main so the approval is enforced, not advisory.
+#   recomputes the tier from the changed files and CodeRabbit's latest rating
+#   (labels can only raise it) and fails while a high-risk PR, or any PR from
+#   an outside author, lacks a maintainer approval of the current head commit.
+#   Runs on PR open/sync, after classify (even when it failed), and after a
+#   review. Every gate run of a PR shares one concurrency group, keyed on the
+#   number `resolve` finds, so a late run cannot overwrite a newer status.
+#   classify and gate post `pending` first, so a failed run never leaves an
+#   earlier success standing.
 #
 # Reviews arrive through workflow_run from pr-review-relay.yml: the
 #   pull_request_review event itself has a read-only token for forks.
@@ -65,6 +68,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
+      statuses: write
     concurrency:
       group: pr-risk-classify-${{ github.event.issue.number }}
       cancel-in-progress: false
@@ -78,13 +82,26 @@ jobs:
       - uses: actions/github-script@v9.0.0
         with:
           script: |
-            const { HIGH_PATHS, LABELS, classifyRisk, parseCodeRabbitLevel, pickReviewer } =
+            const { HIGH_PATHS, LABELS, classifyRisk, parseCodeRabbitLevel, pickReviewer, postGateStatus } =
               await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-risk.mjs`);
             const MARKER = "<!-- pr-risk-review -->";
 
             const { owner, repo } = context.repo;
             const number = context.issue.number;
             const author = context.payload.issue.user.login;
+
+            // An earlier risk-gate success may predate this rating. Hold it at
+            // pending before touching labels; the gate job below replaces it.
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            await postGateStatus({
+              github,
+              owner,
+              repo,
+              sha: pr.head.sha,
+              state: "pending",
+              description: "classifying the risk tier",
+              targetUrl: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+            });
 
             const codeRabbitLevel = parseCodeRabbitLevel(context.payload.comment.body);
             if (!codeRabbitLevel) {
@@ -120,7 +137,6 @@ jobs:
             // The review request and the explanation comment are tracked separately:
             // a failed request is retried on the next CodeRabbit update even after
             // the comment has been posted.
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
             const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: number, per_page: 100 });
             const alreadyAsked =
               pr.requested_reviewers.some((u) => u.login.toLowerCase() === reviewer) ||
@@ -149,36 +165,27 @@ jobs:
               body: `${MARKER}\n@${reviewer} this PR is labelled **risk: high** (${reasons.join("; ")}). The \`risk-gate\` check stays red until a maintainer approves the latest commit.`,
             });
 
-  gate:
+  # Finds the PR number for every gate trigger, so the gate can key its
+  # concurrency group on it: fork workflow_run payloads carry no number.
+  resolve:
     needs: classify
     if: >-
       always() &&
       (
         github.event_name == 'pull_request_target' ||
-        (github.event_name == 'issue_comment' && needs.classify.result == 'success') ||
+        (github.event_name == 'issue_comment' && needs.classify.result != 'skipped') ||
         github.event_name == 'workflow_run'
       )
     runs-on: ubuntu-latest
     permissions:
-      contents: read
       pull-requests: read
-      statuses: write
-    concurrency:
-      group: pr-risk-gate-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || github.event.issue.number }}
-      cancel-in-progress: false
+    outputs:
+      number: ${{ steps.find.outputs.number }}
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ github.event.repository.default_branch }}
-          sparse-checkout: .github/scripts
-
-      - uses: actions/github-script@v9.0.0
+      - id: find
+        uses: actions/github-script@v9.0.0
         with:
           script: |
-            const { STATUS_CONTEXT, classifyRisk, gateDecision, labelRisk, RANK } =
-              await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-risk.mjs`);
-
             const { owner, repo } = context.repo;
             let number = context.payload.pull_request?.number ?? context.payload.issue?.number;
             if (!number && context.eventName === "workflow_run") {
@@ -198,29 +205,45 @@ jobs:
                 number = prs.find((p) => p.head.sha === run.head_sha)?.number;
               }
             }
-            if (!number) {
-              core.info("No pull request for this event; nothing to gate.");
-              return;
-            }
+            if (!number) core.info("No pull request for this event; nothing to gate.");
+            core.setOutput("number", number ? String(number) : "");
 
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
-            const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: number, per_page: 100 });
-            const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: number, per_page: 100 });
+  gate:
+    needs: resolve
+    if: always() && needs.resolve.outputs.number != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    # One group per PR for every trigger: runs queue in order, so a late run
+    # cannot overwrite a newer status.
+    concurrency:
+      group: pr-risk-gate-${{ needs.resolve.outputs.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
 
-            const fromFiles = classifyRisk({ files, author: pr.user.login }).risk;
-            const fromLabel = labelRisk(pr.labels.map((l) => l.name));
-            const risk = fromLabel && RANK[fromLabel] > RANK[fromFiles] ? fromLabel : fromFiles;
-
-            const decision = gateDecision({ risk, author: pr.user.login, reviews, headSha: pr.head.sha });
-            core.info(`${STATUS_CONTEXT} ${decision.state} @ ${pr.head.sha} (files: ${fromFiles}, label: ${fromLabel ?? "none"}): ${decision.description}`);
-            await github.rest.repos.createCommitStatus({
+      - uses: actions/github-script@v9.0.0
+        env:
+          PR_NUMBER: ${{ needs.resolve.outputs.number }}
+        with:
+          script: |
+            const { publishGate } =
+              await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-risk.mjs`);
+            const { owner, repo } = context.repo;
+            await publishGate({
+              github,
               owner,
               repo,
-              sha: pr.head.sha,
-              state: decision.state,
-              context: STATUS_CONTEXT,
-              description: decision.description.slice(0, 140),
-              target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+              number: Number(process.env.PR_NUMBER),
+              targetUrl: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+              log: core.info,
             });
 
   merge-queue:

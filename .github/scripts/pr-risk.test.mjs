@@ -1,12 +1,16 @@
 // node .github/scripts/pr-risk.test.mjs
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
 	classifyRisk,
 	gateDecision,
+	gateRisk,
 	labelRisk,
+	latestCodeRabbitLevel,
 	parseCodeRabbitLevel,
 	pickReviewer,
+	publishGate,
 } from "./pr-risk.mjs";
 
 const file = (filename, additions = 1, deletions = 1) => ({
@@ -104,5 +108,124 @@ assert.equal(
 	]),
 	"failure",
 );
+
+const rabbit = (level, updated_at, login = "coderabbitai[bot]") => ({
+	user: { login },
+	body: `**Merge Risk:** **${level}**`,
+	updated_at,
+});
+assert.equal(latestCodeRabbitLevel([]), undefined);
+assert.equal(
+	latestCodeRabbitLevel([
+		rabbit("🔵 Low", "2026-01-02T00:00:00Z"),
+		rabbit("🔴 High", "2026-01-01T00:00:00Z"),
+	]),
+	"low",
+);
+assert.equal(
+	latestCodeRabbitLevel([rabbit("🔴 High", "2026-01-01T00:00:00Z", "someone")]),
+	undefined,
+);
+
+// Removing a risk label cannot lower CodeRabbit's tier; a low rating keeps the
+// trusted-author low path.
+const tier = (codeRabbitLevel, labels) =>
+	gateRisk({
+		files: [file("README.md")],
+		author: "smakosh",
+		codeRabbitLevel,
+		labels,
+	}).risk;
+assert.equal(tier("high", []), "high");
+assert.equal(tier("low", []), "low");
+assert.equal(tier(undefined, []), "low");
+assert.equal(tier("low", ["risk: high"]), "high");
+assert.equal(
+	gateRisk({
+		files: [file(".github/workflows/x.yml")],
+		author: "smakosh",
+		codeRabbitLevel: "low",
+		labels: ["risk: low"],
+	}).risk,
+	"high",
+);
+
+// publishGate against a fake Octokit client.
+function fakeGitHub({ comments = [], labels = [], failOn } = {}) {
+	const statuses = [];
+	const list = (name, data) => async () => {
+		if (failOn === name) {
+			throw new Error(`${name} failed`);
+		}
+		return data;
+	};
+	return {
+		statuses,
+		paginate: (method, params) => method(params),
+		rest: {
+			pulls: {
+				get: async () => ({
+					data: {
+						head: { sha },
+						user: { login: "smakosh" },
+						labels: labels.map((name) => ({ name })),
+					},
+				}),
+				listFiles: list("listFiles", [file("README.md")]),
+				listReviews: list("listReviews", []),
+			},
+			issues: { listComments: list("listComments", comments) },
+			repos: {
+				createCommitStatus: async ({ sha: at, state, context }) => {
+					assert.equal(at, sha);
+					assert.equal(context, "risk-gate");
+					statuses.push(state);
+				},
+			},
+		},
+	};
+}
+const publish = async (github) => {
+	await publishGate({ github, owner: "o", repo: "r", number: 1 });
+	return github.statuses;
+};
+assert.deepEqual(await publish(fakeGitHub()), ["pending", "success"]);
+// CodeRabbit rated it high and the label was removed: still red.
+assert.deepEqual(
+	await publish(
+		fakeGitHub({ comments: [rabbit("🔴 High", "2026-01-01T00:00:00Z")] }),
+	),
+	["pending", "failure"],
+);
+// A failure part-way leaves pending, never an earlier success.
+const failing = fakeGitHub({ failOn: "listComments" });
+await assert.rejects(publish(failing), /listComments failed/);
+assert.deepEqual(failing.statuses, ["pending"]);
+
+// Workflow wiring the functions above rely on.
+const workflow = readFileSync(
+	new URL("../workflows/pr-risk.yml", import.meta.url),
+	"utf8",
+);
+const job = (name, next) =>
+	workflow.slice(
+		workflow.indexOf(`\n  ${name}:\n`),
+		workflow.indexOf(`\n  ${next}:\n`),
+	);
+// One concurrency group per PR for every gate trigger.
+assert.match(
+	job("gate", "merge-queue"),
+	/group: pr-risk-gate-\$\{\{ needs\.resolve\.outputs\.number \}\}\n/,
+);
+assert.equal(workflow.match(/group: pr-risk-gate-/g).length, 1);
+// The gate still runs when classify fails.
+assert.match(job("resolve", "gate"), /needs\.classify\.result != 'skipped'/);
+// classify holds the gate at pending before it changes any label.
+const classify = job("classify", "resolve");
+assert.ok(classify.includes('state: "pending"'));
+assert.ok(
+	classify.indexOf('state: "pending"') < classify.indexOf("removeLabel"),
+);
+assert.ok(classify.indexOf('state: "pending"') < classify.indexOf("addLabels"));
 
 console.log("pr-risk: all assertions passed");
