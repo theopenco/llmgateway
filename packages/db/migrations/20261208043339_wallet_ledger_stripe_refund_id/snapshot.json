@@ -1,0 +1,116 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "bb62f17e-455c-45f9-a2ea-dbde6a9254c5",
+  "prevIds": [
+    "d248f4f7-22c6-410f-9dcc-7de099fa38a1"
+  ],
+  "footprints": [
+    {
+      "statementType": "drop_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "wallet_ledger",
+        "wallet_ledger_reversal_payment_intent_unique"
+      ],
+      "writes": [
+        "s|idx|public.wallet_ledger_reversal_payment_intent_unique",
+        "n|idx|public.wallet_ledger_reversal_payment_intent_unique",
+        "e|idx|public.wallet_ledger_reversal_payment_intent_unique",
+        "n|rel|public.wallet_ledger_reversal_payment_intent_unique"
+      ],
+      "reads": [
+        "e|tbl|public.wallet_ledger",
+        "n|sch|public",
+        "e|col|public.wallet_ledger.stripe_payment_intent_id"
+      ],
+      "sharedWrites": []
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "wallet_ledger",
+        "stripe_refund_id"
+      ],
+      "writes": [
+        "s|col|public.wallet_ledger.stripe_refund_id",
+        "n|col|public.wallet_ledger.stripe_refund_id",
+        "e|col|public.wallet_ledger.stripe_refund_id"
+      ],
+      "reads": [
+        "n|tbl|public.wallet_ledger",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "wallet_ledger",
+        "wallet_ledger_reversal_refund_unique"
+      ],
+      "writes": [
+        "s|idx|public.wallet_ledger_reversal_refund_unique",
+        "n|idx|public.wallet_ledger_reversal_refund_unique",
+        "e|idx|public.wallet_ledger_reversal_refund_unique",
+        "n|rel|public.wallet_ledger_reversal_refund_unique"
+      ],
+      "reads": [
+        "n|tbl|public.wallet_ledger",
+        "n|sch|public",
+        "n|col|public.wallet_ledger.stripe_refund_id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "wallet_ledger",
+        "name": "stripe_refund_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "wallet_ledger",
+        "name": "wallet_ledger_reversal_refund_unique",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "stripe_refund_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "\"type\" = 'reversal'",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "drop",
+      "key": "indexes\u0000[\"public\",\"wallet_ledger_reversal_payment_intent_unique\"]"
+    }
+  ]
+}

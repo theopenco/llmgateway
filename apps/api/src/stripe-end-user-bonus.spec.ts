@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { Decimal } from "decimal.js";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { db, eq, tables } from "@llmgateway/db";
 
@@ -9,7 +10,21 @@ import {
 } from "./stripe.js";
 import { deleteAll } from "./testing.js";
 
+import type * as PaymentsModule from "./routes/payments.js";
 import type Stripe from "stripe";
+
+const stripeMock = vi.hoisted(() => ({
+	refunds: { list: vi.fn() },
+}));
+const getStripeMock = vi.hoisted(() => vi.fn());
+
+vi.mock("./routes/payments.js", async (importOriginal) => {
+	const original = await importOriginal<typeof PaymentsModule>();
+	return {
+		...original,
+		getStripe: getStripeMock,
+	};
+});
 
 const ORG_ID = "bonus-org-id";
 const PROJECT_ID = "bonus-project-id";
@@ -75,8 +90,49 @@ async function getWalletBalance(walletId: string): Promise<number> {
 	return Number(wallet?.balance ?? "0");
 }
 
+async function getMarginBalance(): Promise<string> {
+	const org = await db.query.organization.findFirst({
+		where: { id: { eq: ORG_ID } },
+	});
+	return new Decimal(org?.endUserMarginBalance ?? 0).toString();
+}
+
+/** Refunds on the charge, newest first, as Stripe lists them. */
+function mockChargeRefunds(refunds: { id: string; amount: number }[]) {
+	stripeMock.refunds.list.mockResolvedValue({
+		data: refunds.map((refund) => ({
+			...refund,
+			currency: "usd",
+			status: "succeeded",
+		})),
+		has_more: false,
+	});
+}
+
+function chargeRefundedEvent(
+	paymentIntentId: string,
+	amount: number,
+	amountRefunded: number,
+): Stripe.ChargeRefundedEvent {
+	return {
+		data: {
+			object: {
+				id: `ch_${paymentIntentId}`,
+				payment_intent: paymentIntentId,
+				amount,
+				amount_refunded: amountRefunded,
+				currency: "usd",
+			},
+		},
+	} as unknown as Stripe.ChargeRefundedEvent;
+}
+
 describe("end-user top-up bonus", () => {
 	beforeEach(async () => {
+		stripeMock.refunds.list.mockReset();
+		getStripeMock.mockReset();
+		getStripeMock.mockReturnValue(stripeMock);
+
 		await db.insert(tables.organization).values({
 			id: ORG_ID,
 			name: "Bonus Org",
@@ -267,11 +323,140 @@ describe("end-user top-up bonus", () => {
 		});
 		expect(topUpRow).toBeDefined();
 
-		await handleEndUserTopUpRefunded(topUpRow!);
+		await handleEndUserTopUpRefunded(topUpRow!, {
+			id: "re_bonus_refund",
+			amount: new Decimal(10),
+		});
 
 		// Both the paid top-up and the developer-funded bonus are pulled back.
 		expect(await getWalletBalance("wallet-refund")).toBe(0);
 		// The $5 bonus is returned to the org's credit balance.
 		expect(await getOrgCredits()).toBe(100);
+	});
+
+	test("a partial refund reverses only its share, and later refunds the rest", async () => {
+		await seedWallet({
+			walletId: "wallet-partial",
+			customerId: "cust-partial",
+			externalId: "ext-partial",
+			mode: "live",
+		});
+
+		// $12 paid: $10 credited, $1.50 developer margin, $0.50 platform fee, plus
+		// a $5 developer-funded bonus.
+		await handleEndUserTopUpSucceeded(
+			makeTopUpIntent("pi_partial", 1200, {
+				walletId: "wallet-partial",
+				netCredited: "10",
+				developerMargin: "1.5",
+				platformFee: "0.5",
+				bonusCredited: "5",
+			}),
+		);
+		expect(await getWalletBalance("wallet-partial")).toBe(15);
+		expect(await getOrgCredits()).toBe(95);
+		expect(await getMarginBalance()).toBe("1.5");
+
+		// A quarter of the payment is refunded.
+		mockChargeRefunds([{ id: "re_partial_1", amount: 300 }]);
+		await handleChargeRefunded(chargeRefundedEvent("pi_partial", 1200, 300));
+
+		// A quarter of the credited amount and of the bonus comes back out.
+		expect(await getWalletBalance("wallet-partial")).toBe(11.25);
+		expect(await getOrgCredits()).toBe(96.25);
+		expect(await getMarginBalance()).toBe("1.125");
+
+		const revenueRows = await db.query.transaction.findMany({
+			where: {
+				organizationId: { eq: ORG_ID },
+				type: { eq: "end_user_topup" },
+			},
+		});
+		const revenueReversal = revenueRows.find((row) =>
+			new Decimal(row.amount ?? 0).isNeg(),
+		);
+		expect(revenueReversal?.amount).toBe("-3");
+		expect(revenueReversal?.creditAmount).toBe("-2.5");
+
+		// The rest is refunded; the redelivered first refund books nothing.
+		mockChargeRefunds([
+			{ id: "re_partial_2", amount: 900 },
+			{ id: "re_partial_1", amount: 300 },
+		]);
+		await handleChargeRefunded(chargeRefundedEvent("pi_partial", 1200, 1200));
+		await handleChargeRefunded(chargeRefundedEvent("pi_partial", 1200, 1200));
+
+		expect(await getWalletBalance("wallet-partial")).toBe(0);
+		expect(await getOrgCredits()).toBe(100);
+		expect(await getMarginBalance()).toBe("0");
+
+		const reversals = await db.query.walletLedger.findMany({
+			where: { walletId: { eq: "wallet-partial" }, type: { eq: "reversal" } },
+		});
+		expect(
+			reversals.map((row) => [row.stripeRefundId, row.amount]).sort(),
+		).toEqual([
+			["re_partial_1", "-3.75"],
+			["re_partial_2", "-11.25"],
+		]);
+	});
+
+	test("skips a top-up already reversed in full before per-refund booking", async () => {
+		await seedWallet({
+			walletId: "wallet-legacy",
+			customerId: "cust-legacy",
+			externalId: "ext-legacy",
+			mode: "live",
+		});
+		await handleEndUserTopUpSucceeded(
+			makeTopUpIntent("pi_legacy", 1000, {
+				walletId: "wallet-legacy",
+				netCredited: "10",
+			}),
+		);
+		// A reversal booked by the previous release carries no refund id.
+		await db.insert(tables.walletLedger).values({
+			walletId: "wallet-legacy",
+			endCustomerId: "cust-legacy",
+			organizationId: ORG_ID,
+			type: "reversal",
+			amount: "-10",
+			balanceAfter: "0",
+			stripePaymentIntentId: "pi_legacy",
+		});
+		await db
+			.update(tables.wallet)
+			.set({ balance: "4" })
+			.where(eq(tables.wallet.id, "wallet-legacy"));
+
+		mockChargeRefunds([{ id: "re_legacy", amount: 1000 }]);
+		await handleChargeRefunded(chargeRefundedEvent("pi_legacy", 1000, 1000));
+
+		expect(await getWalletBalance("wallet-legacy")).toBe(4);
+	});
+
+	test("lists a sandbox charge's refunds with the sandbox key", async () => {
+		await seedWallet({
+			walletId: "wallet-sandbox-refund",
+			customerId: "cust-sandbox-refund",
+			externalId: "ext-sandbox-refund",
+			mode: "test",
+		});
+		await handleEndUserTopUpSucceeded(
+			makeTopUpIntent("pi_sandbox_refund", 1000, {
+				walletId: "wallet-sandbox-refund",
+				netCredited: "10",
+			}),
+			"test",
+		);
+
+		mockChargeRefunds([{ id: "re_sandbox", amount: 400 }]);
+		await handleChargeRefunded(
+			chargeRefundedEvent("pi_sandbox_refund", 1000, 400),
+			{ endUserOnly: true },
+		);
+
+		expect(getStripeMock).toHaveBeenCalledWith("test");
+		expect(await getWalletBalance("wallet-sandbox-refund")).toBe(6);
 	});
 });
