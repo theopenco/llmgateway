@@ -378,6 +378,7 @@ describe("assertEuGatewayInfraConfig", () => {
 		"http://safety-classifier:8080",
 		"http://safety-classifier.default.svc",
 		"https://safety-classifier.default.svc.cluster.local/",
+		"http://safety-classifier.default.svc.cluster.local./",
 	])("accepts the in-cluster classifier URL %s", (url) => {
 		expect(() =>
 			assertEuGatewayInfraConfig({
@@ -390,6 +391,8 @@ describe("assertEuGatewayInfraConfig", () => {
 	it.each([
 		"https://classifier.example.com",
 		"http://classifier.default.svc.cluster.local.example.com",
+		"http://ws./",
+		"http://safety-classifier.default.svc./",
 		"http://10.0.0.5",
 		"http://localhost:8080",
 		"ftp://safety-classifier",

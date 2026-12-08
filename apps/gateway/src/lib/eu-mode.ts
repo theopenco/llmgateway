@@ -205,10 +205,21 @@ const CONTENT_FILTER_ON_VALUES = new Set(["monitor", "enabled"]);
  * Whether a host names an in-cluster Kubernetes service: a bare service name
  * or a `*.svc` / `*.svc.cluster.local` name. Public hosts and IPs are not.
  */
+/**
+ * Whether a host names an in-cluster Kubernetes service: a bare service name
+ * or a `*.svc` / `*.svc.cluster.local` name. Public hosts and IPs are not.
+ * An absolute name (trailing dot) skips the pod's DNS search domains, so it
+ * must be fully cluster-qualified: `ws.` would resolve on the public internet.
+ */
 export function isClusterLocalHost(host: string): boolean {
-	const name = host.toLowerCase().replace(/\.$/, "");
+	const lower = host.toLowerCase();
+	const absolute = lower.endsWith(".");
+	const name = absolute ? lower.slice(0, -1) : lower;
 	if (!/^[a-z0-9.-]+$/.test(name) || name === "localhost") {
 		return false;
+	}
+	if (absolute) {
+		return name.endsWith(".svc.cluster.local");
 	}
 	if (!name.includes(".")) {
 		return true;
