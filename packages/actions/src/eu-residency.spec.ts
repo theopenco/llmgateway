@@ -7,6 +7,7 @@ import {
 	assertGatewayRegionConfig,
 	EuResidencyError,
 	getLogGatewayRegion,
+	isEuBedrockModelId,
 	isEuGatewayMode,
 	isEuResidentUpstreamRequest,
 	isEuResidentUpstreamUrl,
@@ -238,6 +239,73 @@ describe("assertEuResidentUpstreamUrl", () => {
 		expect(() =>
 			assertEuResidentUpstreamUrl("https://api.openai.com/v1/chat/completions"),
 		).toThrow(EuResidencyError);
+	});
+
+	it("checks the Bedrock body model in EU mode", () => {
+		euMode();
+		const url =
+			"https://bedrock-mantle.eu-central-1.api.aws/anthropic/v1/messages";
+		const body = (model: string) => JSON.stringify({ model });
+		expect(() =>
+			assertEuResidentUpstreamUrl(url, body("global.anthropic.claude")),
+		).toThrow(EuResidencyError);
+		expect(() =>
+			assertEuResidentUpstreamUrl(
+				url,
+				new TextEncoder().encode(body("us.anthropic.claude")),
+			),
+		).toThrow(EuResidencyError);
+		expect(() =>
+			assertEuResidentUpstreamUrl(url, body("eu.anthropic.claude")),
+		).not.toThrow();
+		expect(() => assertEuResidentUpstreamUrl(url)).not.toThrow();
+	});
+});
+
+describe("isEuBedrockModelId", () => {
+	it.each([
+		["anthropic.claude-opus-5-5", true],
+		["eu.anthropic.claude-opus-5-5", true],
+		["global.anthropic.claude-opus-5-5", false],
+		[
+			"arn:aws:bedrock:eu-central-1:123456789012:inference-profile/eu.anthropic.claude-opus-5-5",
+			true,
+		],
+		[
+			"arn:aws:bedrock:eu-central-1:123456789012:inference-profile/global.anthropic.claude-opus-5-5",
+			false,
+		],
+		[
+			"arn:aws:bedrock:eu-central-1::foundation-model/anthropic.claude-opus-5-5",
+			true,
+		],
+		[
+			"arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-5-5",
+			false,
+		],
+		[
+			"arn:aws:bedrock:eu-central-1:123456789012:application-inference-profile/abc123",
+			false,
+		],
+		["arn:aws:bedrock:eu-central-1", false],
+	])("%s → %s", (modelId, expected) => {
+		expect(isEuBedrockModelId(modelId)).toBe(expected);
+	});
+
+	it("checks an ARN in the URL path and the body", () => {
+		const arn =
+			"arn:aws:bedrock:eu-central-1:123456789012:inference-profile/global.anthropic.claude-opus-5-5";
+		expect(
+			isEuResidentUpstreamUrl(
+				`https://bedrock-runtime.eu-central-1.amazonaws.com/model/${encodeURIComponent(arn)}/converse`,
+			),
+		).toBe(false);
+		expect(
+			isEuResidentUpstreamRequest(
+				"https://bedrock-mantle.eu-central-1.api.aws/anthropic/v1/messages",
+				JSON.stringify({ model: arn }),
+			),
+		).toBe(false);
 	});
 });
 

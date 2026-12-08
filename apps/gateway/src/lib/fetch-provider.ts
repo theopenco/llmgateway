@@ -21,8 +21,9 @@ export async function fetchProvider(
 	init?: RequestInit,
 	tenantBaseUrl?: string | null,
 ): Promise<Response> {
-	// EU mode: never reach a non-EU deployment, whichever route built the URL.
-	assertEuResidentUpstreamUrl(input);
+	// EU mode: never reach a non-EU deployment, whichever route built the URL
+	// or the Bedrock model in the body.
+	assertEuResidentUpstreamUrl(input, init?.body);
 	const requestInit =
 		tenantBaseUrl && isProviderUrlGuardEnabled()
 			? ({
