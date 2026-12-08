@@ -61,6 +61,40 @@ describe("password reset recipient limit", () => {
 		).toHaveLength(PASSWORD_RESET_EMAILS_PER_HOUR);
 	});
 
+	test("a capped recipient can still reset with the last link before the window expires", async () => {
+		vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue(undefined);
+		for (let i = 0; i <= PASSWORD_RESET_EMAILS_PER_HOUR; i++) {
+			await requestReset("admin@example.com");
+		}
+		const ttl = await redisClient.ttl(
+			getPasswordResetRecipientRateLimitKey("admin@example.com"),
+		);
+		expect(ttl).toBeGreaterThan(0);
+		expect(ttl).toBeLessThanOrEqual(60 * 60);
+
+		const tokens = await db.query.verification.findMany({
+			orderBy: { createdAt: "desc" },
+		});
+		const latest = tokens.find((row) =>
+			row.identifier.startsWith("reset-password:"),
+		);
+		// The link outlives the cap window, so the lockout never strands the user.
+		const ttlMs = ttl * 1000;
+		const windowEndsAt = Date.now() + ttlMs;
+		expect(latest!.expiresAt.getTime()).toBeGreaterThanOrEqual(
+			windowEndsAt - 1000,
+		);
+		const reset = await app.request("/auth/reset-password", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Origin: origin },
+			body: JSON.stringify({
+				token: latest!.identifier.slice("reset-password:".length),
+				newPassword: "new-test-password1A",
+			}),
+		});
+		expect(reset.status).toBe(200);
+	});
+
 	test("unknown addresses get the same response once throttled", async () => {
 		const accepted = await (await requestReset("nobody@example.com")).json();
 		for (let i = 1; i < PASSWORD_RESET_EMAILS_PER_HOUR; i++) {
