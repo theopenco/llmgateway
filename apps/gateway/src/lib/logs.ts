@@ -501,6 +501,18 @@ export async function insertLog(
 		logData.internalErrorDetails = logData.errorDetails;
 		logData.errorDetails = redactErrorDetails(logData.errorDetails);
 	}
+	// EU mode: an upstream error body can echo the prompt, so both error
+	// fields keep only the status code.
+	if (euMode) {
+		if (logData.errorDetails) {
+			logData.errorDetails = redactErrorDetails(logData.errorDetails);
+		}
+		if (logData.internalErrorDetails) {
+			logData.internalErrorDetails = redactErrorDetails(
+				logData.internalErrorDetails,
+			);
+		}
+	}
 
 	if (logData.unifiedFinishReason === undefined) {
 		if (logData.canceled) {

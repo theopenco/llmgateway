@@ -56,6 +56,7 @@ import {
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
 import {
 	assertEuResidentCandidate,
+	isEuGatewayMode,
 	isEuResidentCandidate,
 } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
@@ -89,8 +90,11 @@ import {
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import {
+	expandProviderRegions,
+	getProviderDefinition,
 	getRequestedModelAlias,
 	models as modelDefinitions,
+	REGION_WORKSPACE_ID_PLACEHOLDER,
 	type Provider,
 } from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
@@ -265,14 +269,15 @@ export async function resolveDecisionMapping(
 		...staticDecisionCandidates(modelKey, airsideOwnedPairs),
 		...airsideCandidates,
 	];
-	// EU mode: an EU-resident deployment wins over an earlier non-EU one. With
-	// none, the caller's residency assertion rejects the match.
-	const euResident = candidates.filter((candidate) =>
-		isEuResidentCandidate(candidate.mapping),
-	);
-	if (euResident.length < candidates.length) {
+	// EU mode: an EU-resident deployment wins over an earlier non-EU one. Each
+	// regional deployment is judged by its own region, so a listing whose only
+	// EU deployment is a regional row still resolves. With none, the caller's
+	// residency assertion rejects the match.
+	if (isEuGatewayMode()) {
 		const euPick = pickDecisionMatch(
-			euResident,
+			candidates
+				.flatMap(expandDecisionCandidateRegions)
+				.filter((candidate) => isEuResidentCandidate(candidate.mapping)),
 			requestedProvider,
 			supportsProvider,
 		);
@@ -281,6 +286,23 @@ export async function resolveDecisionMapping(
 		}
 	}
 	return pickDecisionMatch(candidates, requestedProvider, supportsProvider);
+}
+
+/**
+ * One candidate per routable deployment: the region rows, plus the root when
+ * it is a real deployment (`routableRoot`, set on Airside listings).
+ */
+function expandDecisionCandidateRegions(
+	candidate: Omit<DecisionMappingMatch, "explicitProvider">,
+): Omit<DecisionMappingMatch, "explicitProvider">[] {
+	if (!candidate.mapping.regions?.length) {
+		return [candidate];
+	}
+	const [root, ...regional] = expandProviderRegions(candidate.mapping);
+	const deployments = candidate.mapping.routableRoot
+		? [root, ...regional]
+		: regional;
+	return deployments.map((mapping) => ({ ...candidate, mapping }));
 }
 
 /** Flat token estimate per input image: one high-detail 512px tile. */
@@ -510,11 +532,13 @@ export async function handleDecisionRequest(
 	assertEuResidentCandidate(requestedModel, decisionMapping);
 	const providerId = decisionMapping.providerId;
 	const upstreamModel = decisionMapping.externalId;
+	// A regional deployment: its credential scope and endpoint follow it.
+	const decisionRegion = decisionMapping.region;
 	const responseModel = formatUsedModelForDisplay(
 		providerId,
 		modelDefId,
 		undefined,
-		decisionMapping.region,
+		decisionRegion,
 	);
 
 	validateModelOutput(modelDef, requestedModel, ["decision"]);
@@ -620,6 +644,16 @@ export async function handleDecisionRequest(
 	const airsideBaseUrl = airside
 		? await resolveAirsideProviderBaseUrl(providerId)
 		: undefined;
+	const regionBaseUrl = decisionRegion
+		? getProviderDefinition(providerId)?.regionConfig?.endpointMap[
+				decisionRegion
+			]
+		: undefined;
+	if (regionBaseUrl?.includes(REGION_WORKSPACE_ID_PLACEHOLDER)) {
+		throw new HTTPException(400, {
+			message: `Region '${decisionRegion}' of provider ${providerId} is not available for decisions.`,
+		});
+	}
 
 	const failedKeys = createFailedKeyTracker();
 	const routingAttempts: RoutingAttempt[] = [];
@@ -686,11 +720,11 @@ export async function handleDecisionRequest(
 
 		const excludedProviderKeyIds = failedKeys.providerKeyIdsFor(
 			providerId,
-			undefined,
+			decisionRegion,
 		);
 		const excludedEnvKeyIndices = failedKeys.envKeyIndicesFor(
 			providerId,
-			undefined,
+			decisionRegion,
 		);
 
 		const resolveCredits = async () => {
@@ -700,7 +734,7 @@ export async function handleDecisionRequest(
 					selectionScope: upstreamModel,
 					variant: envVariant,
 					organizationId: project.organizationId,
-					region: undefined,
+					region: decisionRegion,
 					requiresServiceTier: false,
 					excludedEnvIndices: excludedEnvKeyIndices,
 					excludedProviderKeyIds,
@@ -792,6 +826,7 @@ export async function handleDecisionRequest(
 				configIndex,
 				variant: envVariant,
 			}) ??
+			regionBaseUrl ??
 			getProviderDefaultBaseUrl(providerId);
 		if (!resolvedBaseUrl) {
 			throw new HTTPException(500, {
@@ -814,7 +849,7 @@ export async function handleDecisionRequest(
 	async function resolveNextAttempt(
 		failedAttempt: DecisionAttempt,
 	): Promise<DecisionAttempt | null> {
-		failedKeys.remember(providerId, undefined, {
+		failedKeys.remember(providerId, decisionRegion, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
 			providerKeyId:
@@ -883,7 +918,7 @@ export async function handleDecisionRequest(
 				apiKey,
 				organizationProviderKeyId: attempt.providerKey?.id,
 				usedProviderKeyId: attempt.providerKey?.id ?? attempt.managedKey?.id,
-				usedModel: `${providerId}/${modelDefId}`,
+				usedModel: responseModel,
 				usedModelMapping: upstreamModel,
 				usedProvider: providerId,
 				requestedModel,
