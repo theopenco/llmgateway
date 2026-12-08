@@ -15,9 +15,14 @@ import {
 import { AdminOnly } from "@/components/role-gate";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+	CatalogDetailUsageMode,
+	useUsageMode,
+} from "@/components/usage-mode-selector";
 import { useApi } from "@/lib/fetch-client";
 import { useHistoryClient } from "@/lib/history-client";
 import { publicModelUrl } from "@/lib/public-urls";
+import { CATALOG_USAGE_MODE_DEFAULT } from "@/lib/usage-mode";
 
 import { getProviderIcon } from "@llmgateway/shared";
 import { formatNumber } from "@llmgateway/shared/number-format";
@@ -64,7 +69,9 @@ export function MappingDetailClient({
 	const router = useRouter();
 	const pathname = usePathname();
 	const window = parseHistoryWindow(searchParams.get("window"));
-	// The server rendered the stats for the initial window; only refetch for others.
+	const mode = useUsageMode(CATALOG_USAGE_MODE_DEFAULT);
+	// The server renders the stats for the current mode and the initial
+	// window; only refetch for other windows.
 	const [initialWindow] = useState(window);
 	const $api = useApi();
 	const detailQuery = $api.useQuery(
@@ -73,7 +80,7 @@ export function MappingDetailClient({
 		{
 			params: {
 				path: { providerId, modelId: encodeURIComponent(modelId) },
-				query: { window, ...(region ? { region } : {}) },
+				query: { window, ...(region ? { region } : {}), mode },
 			},
 		},
 		{ enabled: window !== initialWindow, placeholderData: keepPreviousData },
@@ -91,9 +98,10 @@ export function MappingDetailClient({
 				w,
 				undefined,
 				region,
+				mode,
 			);
 		},
-		[history, providerId, modelId, region],
+		[history, providerId, modelId, region, mode],
 	);
 
 	const verificationsQuery = $api.useQuery(
@@ -121,20 +129,20 @@ export function MappingDetailClient({
 			? mapping.externalId
 			: mapping.modelId;
 
-	// Match the history chart's scope: it counts BYOK traffic, and a region-less
-	// mapping's history also rolls up its regional rows, which only the
-	// model-wide filter covers.
+	// Match the history chart's scope: BYOK traffic unless the credits view is
+	// selected, and a region-less mapping's history also rolls up its regional
+	// rows, which only the model-wide filter covers.
 	const recentErrorsScope = mapping.region
 		? `mapping=${encodeURIComponent(`${mapping.providerId}/${mapping.modelId}:${mapping.region}`)}`
 		: `modelId=${encodeURIComponent(mapping.modelId)}`;
-	const recentErrorsHref = `/unstable-mappings?${recentErrorsScope}&includeByok=true`;
+	const recentErrorsHref = `/unstable-mappings?${recentErrorsScope}${mode === "credits" ? "" : "&includeByok=true"}`;
 
 	return (
 		<>
-			<header className="flex items-start gap-3">
+			<header className="flex flex-wrap items-start gap-3">
 				<ProviderIcon className="mt-1 h-8 w-8 shrink-0 dark:text-white" />
-				<div className="flex-1">
-					<h1 className="text-3xl font-semibold tracking-tight">
+				<div className="min-w-0 flex-1">
+					<h1 className="text-3xl font-semibold tracking-tight break-words">
 						{mapping.providerId}/{mapping.modelId}
 					</h1>
 					<p className="mt-1 text-sm text-muted-foreground">
@@ -153,34 +161,38 @@ export function MappingDetailClient({
 						<VerificationStatusBadge verification={latestVerification} />
 					</div>
 				</div>
-				<Button asChild variant="outline" size="sm">
-					<a
-						href={publicModelUrl(mapping.modelId, mapping.providerId)}
-						target="_blank"
-						rel="noopener noreferrer"
-					>
-						<ExternalLink className="mr-1 h-4 w-4" />
-						Model card
-					</a>
-				</Button>
-				<Button asChild variant="outline" size="sm">
-					<Link href={recentErrorsHref}>
-						<AlertTriangle className="mr-1 h-4 w-4" />
-						Recent errors
-					</Link>
-				</Button>
-				<ModelVerificationDialog
-					title={`${mapping.providerId}/${mapping.modelId}${mapping.region ? `:${mapping.region}` : ""}`}
-					mappingId={mapping.id}
-					latest={latestVerification}
-					onSettled={() => void verificationsQuery.refetch()}
-				>
-					<Button variant="outline" size="sm" data-testid="verify-mapping">
-						<ShieldCheck className="mr-1 h-4 w-4" />
-						<AdminOnly fallback="Verification">Verify</AdminOnly>
+				<div className="flex w-full flex-wrap gap-3 sm:w-auto">
+					<Button asChild variant="outline" size="sm">
+						<a
+							href={publicModelUrl(mapping.modelId, mapping.providerId)}
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							<ExternalLink className="mr-1 h-4 w-4" />
+							Model card
+						</a>
 					</Button>
-				</ModelVerificationDialog>
+					<Button asChild variant="outline" size="sm">
+						<Link href={recentErrorsHref}>
+							<AlertTriangle className="mr-1 h-4 w-4" />
+							Recent errors
+						</Link>
+					</Button>
+					<ModelVerificationDialog
+						title={`${mapping.providerId}/${mapping.modelId}${mapping.region ? `:${mapping.region}` : ""}`}
+						mappingId={mapping.id}
+						latest={latestVerification}
+						onSettled={() => void verificationsQuery.refetch()}
+					>
+						<Button variant="outline" size="sm" data-testid="verify-mapping">
+							<ShieldCheck className="mr-1 h-4 w-4" />
+							<AdminOnly fallback="Verification">Verify</AdminOnly>
+						</Button>
+					</ModelVerificationDialog>
+				</div>
 			</header>
+
+			<CatalogDetailUsageMode />
 
 			<div className="flex flex-wrap items-center gap-1">
 				{windowOptions.map((opt) => (

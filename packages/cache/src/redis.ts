@@ -2,19 +2,14 @@ import { Redis } from "ioredis";
 
 import { logger } from "@llmgateway/logger";
 
+import { closeCacheInvalidationClients } from "./invalidation-fanout.js";
+import { baseRedisOptions } from "./redis-options.js";
+
 export const redisClient = new Redis({
+	...baseRedisOptions(),
 	host: process.env.REDIS_HOST ?? "localhost",
 	port: Number(process.env.REDIS_PORT) || 6379,
 	password: process.env.REDIS_PASSWORD,
-	// Logical database index. Deployments leave this at 0; the unit suite gives
-	// every vitest worker its own so the files can run in parallel.
-	db: Number(process.env.REDIS_DB) || 0,
-	// Batch commands issued in the same event-loop tick into one round trip.
-	// The gateway hot path issues dozens of independent commands per request
-	// (rate-limit peeks, discount lookups, cached queries) on this single
-	// connection; without pipelining they serialize RTT-by-RTT. No consumer
-	// of this client uses blocking commands or subscriptions.
-	enableAutoPipelining: true,
 });
 
 redisClient.on("error", (err) => logger.error("Redis Client Error", err));
@@ -43,26 +38,9 @@ export async function publishToQueue(
 	}
 }
 
-export async function consumeFromQueue(
-	queue: string,
-	count = 100,
-): Promise<string[] | null> {
-	try {
-		const result = await redisClient.lpop(queue, count);
-
-		if (!result) {
-			return null;
-		}
-
-		return result;
-	} catch (error) {
-		logger.error("Error consuming from queue", error);
-		throw error;
-	}
-}
-
 export async function closeRedisClient(): Promise<void> {
 	try {
+		await closeCacheInvalidationClients();
 		await redisClient.disconnect();
 		logger.info("Redis client disconnected");
 	} catch (error) {

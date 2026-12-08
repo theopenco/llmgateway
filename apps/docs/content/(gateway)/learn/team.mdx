@@ -18,7 +18,7 @@ The Team page has two views: **Members** for organization membership and persona
 
 ## Members
 
-The Members view shows each person's role, assigned organization team, projects, and limits. Enterprise owners and admins can also compare cost, tokens, requests, and API-key counts for the selected period.
+The Members view shows each person's role, assigned organization team, projects, and limits. Enterprise owners and admins can also compare cost, tokens, requests, and API-key counts for the selected period. Click a column header (name, email, role, team, or a usage column) to sort by it; click again to reverse the order.
 
 Each row has actions to:
 
@@ -28,16 +28,16 @@ Each row has actions to:
 - Add personal IAM rules
 - Remove them from the organization
 
-Personal IAM rules apply to every key created by that member. A key can narrow those rules, but cannot expand access beyond them. See [Member-level IAM rules](/features/api-keys#member-level-iam-rules) for rule behavior and [Member IAM rules](/features/master-keys#member-iam-rules) for the management API.
+Personal IAM rules apply to every key created by that member. A key can narrow those rules, but cannot expand access beyond them. See [Member-level IAM rules](/features/api-keys#member-level-iam-rules) for rule behavior and [Member IAM rules](/features/master-keys#member-iam-rules) for the management API. Member and team budgets can also be managed with [master keys](/features/master-keys#member-and-team-budgets).
 
 ### Roles
 
-| Role              | Permissions                                                                                                     |
-| ----------------- | --------------------------------------------------------------------------------------------------------------- |
-| **Owner**         | Full access, including team management, billing, and organization settings                                      |
-| **Admin**         | Can manage members, projects, and API keys, but cannot change billing controls or modify owners                 |
-| **Project admin** | Manages settings, routing, guardrails, keys, and usage in assigned projects; cannot administer the organization |
-| **Developer**     | Creates and manages their own API keys and views their own usage in assigned projects                           |
+| Role              | Permissions                                                                                                                                                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Owner**         | Full access, including team management, billing, and organization settings                                                                                                                                               |
+| **Admin**         | Can manage members, projects, and API keys, and can top up credits and manage payment methods — but cannot change owner-only billing and policy settings (auto top-up, billing details, data retention) or modify owners |
+| **Project admin** | Manages settings, routing, guardrails, keys, and usage in assigned projects; cannot administer the organization                                                                                                          |
+| **Developer**     | Creates and manages their own API keys and views their own usage in assigned projects                                                                                                                                    |
 
 ### Invite a member
 
@@ -52,7 +52,7 @@ Use **Project admin** for someone who needs to manage a project's settings and a
 	height={900}
 />
 
-Pending invitations reserve a seat. The Members card shows the current seat count and plan limit, and **Add Member** is disabled when the limit is reached.
+Pending invitations reserve a seat. The Members card shows the current seat count and plan limit, and **Add Member** is disabled when the limit is reached. The default limit is **5 seats**, raised to **100** with [Enterprise](https://llmgateway.io/enterprise) access (an organization-specific override may apply; [contact us](mailto:contact@llmgateway.io) if you need more).
 
 ## Organization teams
 
@@ -90,6 +90,8 @@ Click **Create team**, give it a unique name, then click **Open** to configure i
 | **Per-developer budget ceilings** | Caps each developer's active keys, lifetime spend, and recurring spend. Personal and API-key limits may be stricter.                         |
 | **Developers**                    | Assigns, moves, or unassigns Developers. A move replaces the previous team's policy immediately.                                             |
 | **IAM policy**                    | Adds shared model, provider, pricing, or IP rules. Member and API-key rules run afterward and can only narrow access.                        |
+
+Team budgets can also be read and changed through the [master key API](/features/master-keys#member-and-team-budgets).
 
 Unassigning a developer restores their personal project, IAM, and budget settings. Unassign every developer before deleting a team.
 

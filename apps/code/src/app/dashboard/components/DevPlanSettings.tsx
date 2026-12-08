@@ -1,8 +1,10 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import { invalidateDevPlanStatus } from "@/app/dashboard/useDevPlanStatus";
 import { Label } from "@/components/ui/label";
 import {
 	Select,
@@ -82,6 +84,7 @@ export default function DevPlanSettings({
 	zeroDataRetentionEnabled,
 }: DevPlanSettingsProps) {
 	const api = useApi();
+	const queryClient = useQueryClient();
 
 	const [routingStrategy, setRoutingStrategy] = useState<RoutingStrategy>(
 		initialRoutingStrategy,
@@ -121,6 +124,7 @@ export default function DevPlanSettings({
 			await updateSettingsMutation.mutateAsync({
 				body: { defaultRoutingStrategy: strategy },
 			});
+			await invalidateDevPlanStatus(queryClient);
 			toast.success("Routing strategy updated");
 		} catch {
 			setRoutingStrategy(previous);
@@ -138,6 +142,7 @@ export default function DevPlanSettings({
 			await updateSettingsMutation.mutateAsync({
 				body: { blockApiTraining: enabled },
 			});
+			await invalidateDevPlanStatus(queryClient);
 			toast.success(
 				enabled ? "No-training routing enabled" : "Standard routing enabled",
 			);
@@ -161,6 +166,7 @@ export default function DevPlanSettings({
 			await updateSettingsMutation.mutateAsync({
 				body: { devPlanServiceTier: tier },
 			});
+			await invalidateDevPlanStatus(queryClient);
 			toast.success(
 				tier === "flex"
 					? "Requests default to flex processing"
@@ -186,6 +192,7 @@ export default function DevPlanSettings({
 			await updateSettingsMutation.mutateAsync({
 				body: { providerCacheControlMode: option.value },
 			});
+			await invalidateDevPlanStatus(queryClient);
 			toast.success(option.toast);
 		} catch {
 			setProviderCacheControlMode(previous);
@@ -209,6 +216,7 @@ export default function DevPlanSettings({
 			await updateSettingsMutation.mutateAsync({
 				body: { providerCacheAutoTtl: option.value },
 			});
+			await invalidateDevPlanStatus(queryClient);
 			toast.success("Automatic cache duration updated");
 		} catch {
 			setProviderCacheAutoTtl(previous);
@@ -252,7 +260,7 @@ export default function DevPlanSettings({
 				</div>
 
 				<div className="rounded-xl border p-5 space-y-4">
-					<div className="flex items-center justify-between gap-4">
+					<div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
 						<div className="space-y-0.5">
 							<Label htmlFor="routing-strategy" className="text-sm font-medium">
 								Default routing strategy
@@ -280,7 +288,7 @@ export default function DevPlanSettings({
 							<SelectTrigger
 								id="routing-strategy"
 								size="sm"
-								className="w-[180px]"
+								className="w-[180px] shrink-0"
 							>
 								<SelectValue />
 							</SelectTrigger>
@@ -300,7 +308,7 @@ export default function DevPlanSettings({
 				</div>
 
 				<div className="rounded-xl border p-5">
-					<div className="flex items-start justify-between gap-4">
+					<div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
 						<div className="space-y-0.5">
 							<Label
 								htmlFor="provider-cache-writes"
@@ -326,7 +334,7 @@ export default function DevPlanSettings({
 							<SelectTrigger
 								id="provider-cache-writes"
 								size="sm"
-								className="w-[180px]"
+								className="w-[180px] shrink-0"
 							>
 								<SelectValue />
 							</SelectTrigger>
@@ -393,7 +401,7 @@ export default function DevPlanSettings({
 				</div>
 
 				<div className="rounded-xl border p-5 space-y-4">
-					<div className="flex items-center justify-between gap-4">
+					<div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
 						<div className="space-y-0.5">
 							<Label htmlFor="service-tier" className="text-sm font-medium">
 								Default service tier
@@ -418,7 +426,11 @@ export default function DevPlanSettings({
 							onValueChange={handleServiceTierChange}
 							disabled={isUpdatingServiceTier}
 						>
-							<SelectTrigger id="service-tier" size="sm" className="w-[180px]">
+							<SelectTrigger
+								id="service-tier"
+								size="sm"
+								className="w-[180px] shrink-0"
+							>
 								<SelectValue />
 							</SelectTrigger>
 							<SelectContent>

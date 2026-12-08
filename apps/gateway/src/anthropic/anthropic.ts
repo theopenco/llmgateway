@@ -24,19 +24,23 @@ import {
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
+import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
+import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { extractAnthropicSessionId } from "@/lib/session-id.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
 
 import {
+	adoptAnthropicThinkingBlock,
+	type AnthropicThinkingBlock,
+	exposeAnthropicThinkingBlock,
 	fromAnthropicReasoningDetail,
-	isToolSearchBlock,
 	leadingAnthropicThinking,
+	pairedServerToolBlocks,
 	toAnthropicReasoningDetail,
 	TOOL_SEARCH_TOOL_TYPE_PREFIX,
 } from "@llmgateway/actions";
 import { logger, toError } from "@llmgateway/logger";
-import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 
 import {
 	anthropicContentBlockInputSchema,
@@ -78,17 +82,26 @@ async function shouldRetainPayloadLogs(c: Context): Promise<boolean> {
 		? await findOrganizationById(project.organizationId)
 		: null;
 
-	return getEffectiveRetentionLevel(organization) === "retain";
+	return getEffectiveRetentionLevel(organization, apiKey) === "retain";
 }
 
 function flattenZodIssues(issues: z.ZodIssue[], depth = 0): string[] {
 	const flattened: string[] = [];
 	for (const issue of issues) {
 		if (issue.code === "invalid_union" && depth < 3) {
-			for (const unionError of issue.unionErrors) {
-				flattened.push(...flattenZodIssues(unionError.issues, depth + 1));
+			const nested = issue.errors.flatMap((unionIssues) =>
+				flattenZodIssues(
+					unionIssues.map((nestedIssue) => ({
+						...nestedIssue,
+						path: [...issue.path, ...nestedIssue.path],
+					})),
+					depth + 1,
+				),
+			);
+			if (nested.length > 0) {
+				flattened.push(...nested);
+				continue;
 			}
-			continue;
 		}
 		flattened.push(`${issue.path.join(".")}: ${issue.message}`);
 	}
@@ -183,7 +196,7 @@ const anthropicMessageSchema = z.object({
 		.object({
 			id: z.string().optional(),
 			name: z.string(),
-			arguments: z.union([z.string(), z.record(z.unknown())]),
+			arguments: z.union([z.string(), z.record(z.string(), z.unknown())]),
 		})
 		.optional(),
 });
@@ -196,7 +209,7 @@ const anthropicToolSearchToolSchema = z.object({
 	name: z.string().optional(),
 });
 
-// Anthropic server-side tools (e.g. web_search_20250305, code_execution_*).
+// Anthropic server-side tools (e.g. web_search_20250305, web_fetch_20250910).
 // These are executed by Anthropic, carry a versioned `type` instead of an
 // `input_schema`, and must not be validated as custom tools.
 const anthropicServerToolSchema = z.object({
@@ -205,6 +218,9 @@ const anthropicServerToolSchema = z.object({
 	max_uses: z.number().optional(),
 	allowed_domains: z.array(z.string()).optional(),
 	blocked_domains: z.array(z.string()).optional(),
+	// web_fetch only
+	citations: z.object({ enabled: z.boolean() }).optional(),
+	max_content_tokens: z.number().int().positive().optional(),
 	user_location: z
 		.object({
 			type: z.literal("approximate").optional(),
@@ -263,6 +279,9 @@ const anthropicRequestSchema = z.object({
 	temperature: z.number().min(0).max(1).optional().openapi({
 		description: "Sampling temperature between 0 and 1",
 		example: 0.7,
+	}),
+	stop_sequences: z.array(z.string()).optional().openapi({
+		description: "Custom text sequences that stop generation",
 	}),
 	tools: z.array(anthropicToolSchema).optional().openapi({
 		description: "Available tools for the model to use",
@@ -351,18 +370,25 @@ const anthropicContentBlockSchema = z.object({
 		"text",
 		"tool_use",
 		"thinking",
+		"redacted_thinking",
 		"server_tool_use",
 		"web_search_tool_result",
+		"web_fetch_tool_result",
 		"tool_search_tool_result",
 	]),
 	text: z.string().optional(),
+	citations: z.array(z.record(z.string(), z.unknown())).nullish(),
 	thinking: z.string().optional(),
+	signature: z.string().optional(),
+	data: z.string().optional(),
 	id: z.string().optional(),
 	name: z.string().optional(),
-	input: z.record(z.unknown()).optional(),
+	input: z.record(z.string(), z.unknown()).optional(),
 	tool_use_id: z.string().optional(),
 	// An array for web search results, an object for tool search results.
-	content: z.union([z.array(z.unknown()), z.record(z.unknown())]).optional(),
+	content: z
+		.union([z.array(z.unknown()), z.record(z.string(), z.unknown())])
+		.optional(),
 });
 
 const anthropicResponseSchema = z.object({
@@ -400,6 +426,20 @@ const anthropicResponseSchema = z.object({
 				ephemeral_1h_input_tokens: z.number(),
 			})
 			.optional(),
+		server_tool_use: z
+			.object({
+				web_search_requests: z.number(),
+				web_fetch_requests: z.number().optional(),
+			})
+			.optional(),
+		cost: z.number().optional().openapi({
+			description:
+				"What the request was billed, in USD at list price: the same figure as `usage.cost` on chat completions. On streams it rides on the message_delta event.",
+		}),
+		cost_details: z.record(z.string(), z.unknown()).optional().openapi({
+			description:
+				"The components of `cost`, the same object as `usage.cost_details` on chat completions.",
+		}),
 	}),
 	metadata: z.record(z.string(), z.unknown()).optional().openapi({
 		description:
@@ -425,31 +465,59 @@ interface AnthropicWebSearchResult {
 
 // Response-only Anthropic content blocks. Clients replay the assistant turn
 // verbatim on the next request, so these arrive back here; none of them has an
-// OpenAI-format equivalent, so they're dropped from the lowered content. The
-// tool search pair is carried separately on `anthropic_native_blocks` and
-// spliced back in for Anthropic upstreams — see collectToolSearchBlocks.
-// Thinking rides on `reasoning_details` — see collectThinkingDetails.
+// OpenAI-format equivalent, so they're dropped from the lowered content. Server
+// tool blocks are carried separately on `anthropic_native_blocks` and spliced
+// back in for Anthropic upstreams — see collectServerToolBlocks. Thinking
+// rides on `reasoning_details` — see collectThinkingDetails.
 const NON_FORWARDABLE_CONTENT_BLOCK_TYPES = new Set([
 	"thinking",
 	"redacted_thinking",
 	"server_tool_use",
 	"web_search_tool_result",
+	"web_fetch_tool_result",
 	"tool_search_tool_result",
 ]);
 
-// The tool search pair out of an assistant turn. `server_tool_use` is matched
-// on its name because the web-search variant shares the block type and must
-// stay dropped: replaying it needs an `encrypted_content` the gateway cannot
-// reconstruct from url_citation annotations.
-function collectToolSearchBlocks(
-	content: Array<{ type: string; name?: string }>,
-): AnthropicNativeBlock[] {
-	return content.filter(isToolSearchBlock) as AnthropicNativeBlock[];
+// A web search pair rebuilt from a non-Anthropic provider's citations has no
+// `encrypted_content`, and Anthropic rejects one replayed without it.
+function isSynthesizedWebSearchResult(block: {
+	type: string;
+	content?: unknown;
+}): boolean {
+	return (
+		block.type === "web_search_tool_result" &&
+		Array.isArray(block.content) &&
+		block.content.some(
+			(entry) =>
+				!!entry &&
+				typeof entry === "object" &&
+				(entry as { encrypted_content?: unknown }).encrypted_content === "",
+		)
+	);
 }
 
-// Thinking blocks the gateway returned carry provider-sealed signatures.
-// prepareRequestBody replays the ones the serving provider issued, which keeps
-// a thinking-enabled tool loop's cached prefix intact.
+// The replayable server tool blocks of an assistant turn, as Anthropic
+// returned them.
+function collectServerToolBlocks(
+	content: Array<{ type: string; content?: unknown }>,
+): AnthropicNativeBlock[] {
+	const blocks = pairedServerToolBlocks(content) as Array<
+		AnthropicNativeBlock & { id?: unknown; tool_use_id?: unknown }
+	>;
+	const synthesizedIds = new Set(
+		blocks.filter(isSynthesizedWebSearchResult).map((b) => b.tool_use_id),
+	);
+	return blocks.filter((block) =>
+		block.type === "server_tool_use"
+			? !synthesizedIds.has(block.id)
+			: !synthesizedIds.has(block.tool_use_id),
+	);
+}
+
+// Thinking blocks the gateway returned carry provider-sealed signatures,
+// except the Anthropic API's own, which go out as issued and are sealed again
+// here. prepareRequestBody replays the ones the serving provider issued, which
+// keeps a thinking-enabled tool loop's cached prefix intact.
 function collectThinkingDetails(
 	content: Array<{
 		type: string;
@@ -462,11 +530,11 @@ function collectThinkingDetails(
 		if (block.type === "thinking" && block.signature) {
 			return [
 				toAnthropicReasoningDetail(
-					{
+					adoptAnthropicThinkingBlock({
 						type: "thinking",
 						thinking: block.thinking ?? "",
 						signature: block.signature,
-					},
+					}),
 					index,
 				),
 			];
@@ -474,7 +542,10 @@ function collectThinkingDetails(
 		if (block.type === "redacted_thinking" && block.data) {
 			return [
 				toAnthropicReasoningDetail(
-					{ type: "redacted_thinking", data: block.data },
+					adoptAnthropicThinkingBlock({
+						type: "redacted_thinking",
+						data: block.data,
+					}),
 					index,
 				),
 			];
@@ -483,8 +554,55 @@ function collectThinkingDetails(
 	});
 }
 
+// A thinking block or content block the inner response carries, as the
+// Messages API client sees it.
+function exposeThinking<T extends { type: string }>(block: T): T {
+	if (
+		(block.type === "thinking" &&
+			typeof (block as { signature?: unknown }).signature === "string") ||
+		(block.type === "redacted_thinking" &&
+			typeof (block as { data?: unknown }).data === "string")
+	) {
+		return exposeAnthropicThinkingBlock(
+			block as unknown as AnthropicThinkingBlock,
+		) as unknown as T;
+	}
+	return block;
+}
+
+// `usage.server_tool_use` for a turn: its successful web search and web fetch
+// results, which is what Anthropic and the gateway's billing count.
+function serverToolUsage(
+	blocks: Array<{ type: string; content?: unknown }>,
+): Record<string, number> | undefined {
+	let webSearchRequests = 0;
+	let webFetchRequests = 0;
+	for (const block of blocks) {
+		if (
+			block.type === "web_search_tool_result" &&
+			Array.isArray(block.content)
+		) {
+			webSearchRequests++;
+		} else if (
+			block.type === "web_fetch_tool_result" &&
+			(block.content as { type?: unknown } | undefined)?.type ===
+				"web_fetch_result"
+		) {
+			webFetchRequests++;
+		}
+	}
+	if (webSearchRequests === 0 && webFetchRequests === 0) {
+		return undefined;
+	}
+	return {
+		web_search_requests: webSearchRequests,
+		...(webFetchRequests > 0 && { web_fetch_requests: webFetchRequests }),
+	};
+}
+
+// Shaped like Anthropic's ids (no hyphens) for clients that validate them.
 function generateServerToolUseId(): string {
-	return `srvtoolu_${randomUUID()}`;
+	return `srvtoolu_${randomUUID().replaceAll("-", "")}`;
 }
 
 // Anthropic message ids are `msg_`-prefixed and SDK clients key on that prefix.
@@ -800,15 +918,15 @@ anthropic.openapi(messages, async (c) => {
 				.map((block) => block.text)
 				.join("");
 
-			const toolSearchBlocks = collectToolSearchBlocks(message.content);
+			const serverToolBlocks = collectServerToolBlocks(message.content);
 			const thinkingDetails = collectThinkingDetails(message.content);
 
 			openaiMessages.push({
 				role: message.role,
 				content: textContent || "",
 				tool_calls: toolCalls,
-				...(toolSearchBlocks.length > 0 && {
-					anthropic_native_blocks: toolSearchBlocks,
+				...(serverToolBlocks.length > 0 && {
+					anthropic_native_blocks: serverToolBlocks,
 				}),
 				...(thinkingDetails.length > 0 && {
 					reasoning_details: thinkingDetails,
@@ -910,7 +1028,7 @@ anthropic.openapi(messages, async (c) => {
 				});
 			}
 
-			// Handle any remaining text content as a user message, preserving
+			// Handle any remaining text and documents as a user message, preserving
 			// cache_control markers the same way the generic text path below does.
 			const textBlocks = message.content.filter(
 				(block) => block.type === "text",
@@ -920,16 +1038,34 @@ anthropic.openapi(messages, async (c) => {
 			);
 			const textContent = textBlocks.map((block) => block.text).join("");
 
-			if (hasAnyCacheControl) {
+			const hasDocument = message.content.some(
+				(block) => block.type === "document",
+			);
+			const hasImage = message.content.some((block) => block.type === "image");
+
+			if (hasAnyCacheControl || hasDocument || hasImage) {
 				openaiMessages.push({
 					role: "user",
-					content: textBlocks.map((block) => ({
-						type: "text",
-						text: block.text,
-						...(block.cache_control && {
-							cache_control: block.cache_control,
-						}),
-					})),
+					content: message.content.flatMap((block): unknown[] => {
+						if (block.type === "document") {
+							return [documentBlockToFilePart(block)];
+						}
+						if (block.type === "image") {
+							return [anthropicImageSourceToOpenAIPart(block.source)];
+						}
+						if (block.type !== "text" || (hasDocument && !block.text)) {
+							return [];
+						}
+						return [
+							{
+								type: "text",
+								text: block.text,
+								...(block.cache_control && {
+									cache_control: block.cache_control,
+								}),
+							},
+						];
+					}),
 				});
 			} else if (textContent) {
 				openaiMessages.push({
@@ -949,9 +1085,9 @@ anthropic.openapi(messages, async (c) => {
 			const forwardableBlocks = message.content.filter(
 				(block) => !NON_FORWARDABLE_CONTENT_BLOCK_TYPES.has(block.type),
 			);
-			const toolSearchBlocks =
+			const serverToolBlocks =
 				message.role === "assistant"
-					? collectToolSearchBlocks(message.content)
+					? collectServerToolBlocks(message.content)
 					: [];
 			const thinkingDetails =
 				message.role === "assistant"
@@ -964,11 +1100,11 @@ anthropic.openapi(messages, async (c) => {
 			// its blocks still have to reach Anthropic, so it is forwarded with
 			// empty content and dropped again for providers that can't take them.
 			if (forwardableBlocks.length === 0) {
-				if (toolSearchBlocks.length > 0) {
+				if (serverToolBlocks.length > 0) {
 					openaiMessages.push({
 						role: message.role,
 						content: "",
-						anthropic_native_blocks: toolSearchBlocks,
+						anthropic_native_blocks: serverToolBlocks,
 					});
 				}
 				continue;
@@ -993,8 +1129,8 @@ anthropic.openapi(messages, async (c) => {
 				openaiMessages.push({
 					role: message.role,
 					content: textContent,
-					...(toolSearchBlocks.length > 0 && {
-						anthropic_native_blocks: toolSearchBlocks,
+					...(serverToolBlocks.length > 0 && {
+						anthropic_native_blocks: serverToolBlocks,
 					}),
 					...(thinkingDetails.length > 0 && {
 						reasoning_details: thinkingDetails,
@@ -1015,12 +1151,10 @@ anthropic.openapi(messages, async (c) => {
 						};
 					}
 					if (block.type === "image" && block.source) {
-						return {
-							type: "image_url",
-							image_url: {
-								url: `data:${block.source.media_type};base64,${block.source.data}`,
-							},
-						};
+						return anthropicImageSourceToOpenAIPart(block.source);
+					}
+					if (block.type === "document") {
+						return documentBlockToFilePart(block);
 					}
 					return block;
 				});
@@ -1028,8 +1162,8 @@ anthropic.openapi(messages, async (c) => {
 				openaiMessages.push({
 					role: message.role,
 					content,
-					...(toolSearchBlocks.length > 0 && {
-						anthropic_native_blocks: toolSearchBlocks,
+					...(serverToolBlocks.length > 0 && {
+						anthropic_native_blocks: serverToolBlocks,
 					}),
 					...(thinkingDetails.length > 0 && {
 						reasoning_details: thinkingDetails,
@@ -1086,6 +1220,9 @@ anthropic.openapi(messages, async (c) => {
 						...(tool.allowed_callers && {
 							allowed_callers: tool.allowed_callers,
 						}),
+						...(tool.eager_input_streaming !== undefined && {
+							eager_input_streaming: tool.eager_input_streaming,
+						}),
 					};
 				}
 
@@ -1118,6 +1255,28 @@ anthropic.openapi(messages, async (c) => {
 					};
 				}
 
+				if (tool.type.startsWith("web_fetch_")) {
+					const fetchTool = tool as z.infer<typeof anthropicServerToolSchema>;
+					return {
+						type: "web_fetch",
+						web_fetch_type: fetchTool.type,
+						name: fetchTool.name,
+						...(fetchTool.max_uses !== undefined && {
+							max_uses: fetchTool.max_uses,
+						}),
+						...(fetchTool.allowed_domains && {
+							allowed_domains: fetchTool.allowed_domains,
+						}),
+						...(fetchTool.blocked_domains && {
+							blocked_domains: fetchTool.blocked_domains,
+						}),
+						...(fetchTool.citations && { citations: fetchTool.citations }),
+						...(fetchTool.max_content_tokens !== undefined && {
+							max_content_tokens: fetchTool.max_content_tokens,
+						}),
+					};
+				}
+
 				logger.warn("Dropping unsupported Anthropic server tool", {
 					type: tool.type,
 					name: tool.name,
@@ -1130,6 +1289,9 @@ anthropic.openapi(messages, async (c) => {
 	// Build OpenAI request
 	const openaiRequest: Record<string, unknown> = {
 		model: anthropicRequest.model,
+		...getClientSafetyIdentifierParams({
+			user: anthropicRequest.metadata?.user_id,
+		}),
 		messages: openaiMessages,
 		max_tokens: anthropicRequest.max_tokens,
 		temperature: anthropicRequest.temperature,
@@ -1145,6 +1307,14 @@ anthropic.openapi(messages, async (c) => {
 		if (anthropicToolChoiceDisablesParallelUse(anthropicRequest.tool_choice)) {
 			openaiRequest.parallel_tool_calls = false;
 		}
+	}
+
+	// The inner chat completions schema caps `stop` at 4 entries (OpenAI
+	// semantics). Forward the first 4 rather than rejecting: before stop
+	// sequences were threaded through at all, extra entries were silently
+	// dropped, so a 400 here would break previously-working requests.
+	if (anthropicRequest.stop_sequences?.length) {
+		openaiRequest.stop = anthropicRequest.stop_sequences.slice(0, 4);
 	}
 
 	// Translate Anthropic reasoning controls (extended `thinking` and adaptive
@@ -1199,7 +1369,7 @@ anthropic.openapi(messages, async (c) => {
 			"x-debug": c.req.header("x-debug") ?? "",
 			"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
 			...internalApiOriginHeaders("messages", { hasClientCacheMarkers }),
-			...forwardedIpHeaders(c.req.raw.headers),
+			...internalPrincipalHeaders(c.req.raw.headers),
 			...forwardedCustomHeaders(c.req.raw.headers),
 			...(sessionId ? { "x-session-id": sessionId } : {}),
 			// Forward the fallback opt-out (presence-sensitive: the inner handler
@@ -1334,12 +1504,17 @@ anthropic.openapi(messages, async (c) => {
 					id?: string;
 					name?: string;
 					input?: string;
+					// Server tool results, for usage.server_tool_use.
+					content?: unknown;
 					// Web-search blocks are emitted complete (start + stop in one
 					// go), so the end-of-stream stop flush must skip them.
 					stopped?: boolean;
 				}> = [];
 				// Dedupe web-search citations across annotation chunks.
 				const seenCitationKeys = new Set<string>();
+				// Server tool blocks the upstream returned verbatim. Once one
+				// arrives, the annotation-based web search rebuild is redundant.
+				let sawNativeServerToolBlocks = false;
 				let usage: {
 					input_tokens: number;
 					output_tokens: number;
@@ -1349,6 +1524,8 @@ anthropic.openapi(messages, async (c) => {
 						ephemeral_5m_input_tokens: number;
 						ephemeral_1h_input_tokens: number;
 					};
+					cost?: number;
+					cost_details?: Record<string, unknown>;
 				} = {
 					input_tokens: 0,
 					output_tokens: 0,
@@ -1405,7 +1582,49 @@ anthropic.openapi(messages, async (c) => {
 										breakdown.ephemeral_1h_input_tokens ?? 0,
 								},
 							}),
+						...(typeof chunk.usage.cost === "number" && {
+							cost: chunk.usage.cost,
+						}),
+						...(chunk.usage.cost_details && {
+							cost_details: chunk.usage.cost_details,
+						}),
 					};
+				};
+
+				// The text block new text lands in. Blocks already closed (e.g. a
+				// preamble text block stopped when web-search blocks were
+				// emitted) are skipped — text after the search results must open
+				// a new block.
+				const findOpenTextBlock = (): number | null => {
+					if (currentTextBlockIndex !== null) {
+						return currentTextBlockIndex;
+					}
+					for (let i = contentBlocks.length - 1; i >= 0; i--) {
+						if (contentBlocks[i].type === "text" && !contentBlocks[i].stopped) {
+							return i;
+						}
+					}
+					return null;
+				};
+
+				const ensureTextBlock = async (): Promise<number> => {
+					const openIndex = findOpenTextBlock();
+					if (openIndex !== null) {
+						currentTextBlockIndex = openIndex;
+						return openIndex;
+					}
+					const index = contentBlocks.length;
+					currentTextBlockIndex = index;
+					contentBlocks.push({ type: "text", text: "" });
+					await stream.writeSSE({
+						data: JSON.stringify({
+							type: "content_block_start",
+							index,
+							content_block: { type: "text", text: "" },
+						}),
+						event: "content_block_start",
+					});
+					return index;
 				};
 
 				const sendContentBlockStops = async () => {
@@ -1432,6 +1651,7 @@ anthropic.openapi(messages, async (c) => {
 						return;
 					}
 					messageDeltaSent = true;
+					const serverToolUseUsage = serverToolUsage(contentBlocks);
 					await stream.writeSSE({
 						data: JSON.stringify({
 							type: "message_delta",
@@ -1442,7 +1662,12 @@ anthropic.openapi(messages, async (c) => {
 									safeguard_results: safeguardResults,
 								}),
 							},
-							usage: usage,
+							usage: {
+								...usage,
+								...(serverToolUseUsage && {
+									server_tool_use: serverToolUseUsage,
+								}),
+							},
 							...(responseMetadata && { metadata: responseMetadata }),
 						}),
 						event: "message_delta",
@@ -1628,9 +1853,10 @@ anthropic.openapi(messages, async (c) => {
 								// prefix.
 								const thinkingBlocks = (
 									(delta.reasoning_details ?? []) as ReasoningDetail[]
-								).flatMap(
-									(detail) => fromAnthropicReasoningDetail(detail) ?? [],
-								);
+								).flatMap((detail) => {
+									const block = fromAnthropicReasoningDetail(detail);
+									return block ? [exposeAnthropicThinkingBlock(block)] : [];
+								});
 								for (const block of thinkingBlocks) {
 									if (block.type === "redacted_thinking") {
 										const index = contentBlocks.length;
@@ -1715,7 +1941,12 @@ anthropic.openapi(messages, async (c) => {
 								// web_search_tool_result content in the start event.
 								if (
 									Array.isArray(delta.annotations) &&
-									delta.annotations.length > 0
+									delta.annotations.length > 0 &&
+									!sawNativeServerToolBlocks &&
+									!(
+										Array.isArray(delta.anthropic_native_blocks) &&
+										delta.anthropic_native_blocks.length > 0
+									)
 								) {
 									const webSearchResults = mapAnnotationsToWebSearchResults(
 										delta.annotations,
@@ -1772,6 +2003,7 @@ anthropic.openapi(messages, async (c) => {
 										const toolResultIndex = contentBlocks.length;
 										contentBlocks.push({
 											type: "web_search_tool_result",
+											content: webSearchResults,
 											stopped: true,
 										});
 										await stream.writeSSE({
@@ -1796,11 +2028,12 @@ anthropic.openapi(messages, async (c) => {
 									}
 								}
 
-								// Handle Anthropic's server-side tool search blocks, which
-								// the inner stream forwards verbatim. Emitted complete
-								// (start + stop) like the web-search pair above, and for
-								// the same reason: they carry no incremental deltas by the
-								// time they reach here.
+								// Handle Anthropic's server tool blocks (tool search, web
+								// search, web fetch), which the inner stream forwards
+								// verbatim. Emitted complete (start + stop) like the
+								// rebuilt web-search pair above, and for the same reason:
+								// they carry no incremental deltas by the time they reach
+								// here.
 								if (
 									Array.isArray(delta.anthropic_native_blocks) &&
 									delta.anthropic_native_blocks.length > 0
@@ -1821,9 +2054,11 @@ anthropic.openapi(messages, async (c) => {
 									}
 
 									for (const block of delta.anthropic_native_blocks) {
+										sawNativeServerToolBlocks = true;
 										const blockIndex = contentBlocks.length;
 										contentBlocks.push({
 											type: block.type,
+											content: block.content,
 											stopped: true,
 										});
 										await stream.writeSSE({
@@ -1844,44 +2079,51 @@ anthropic.openapi(messages, async (c) => {
 									}
 								}
 
+								// Upstream text block boundary after a server tool call:
+								// each block carries its own citations, so close the open
+								// one unless nothing was written to it yet.
+								if (delta.anthropic_text_block_start === true) {
+									const openIndex = findOpenTextBlock();
+									if (
+										openIndex !== null &&
+										(contentBlocks[openIndex].text ?? "").length > 0
+									) {
+										contentBlocks[openIndex].stopped = true;
+										await stream.writeSSE({
+											data: JSON.stringify({
+												type: "content_block_stop",
+												index: openIndex,
+											}),
+											event: "content_block_stop",
+										});
+										currentTextBlockIndex = null;
+									}
+								}
+
+								// Anthropic sends a cited text block's citations ahead of
+								// its text.
+								if (
+									delta.anthropic_citation &&
+									typeof delta.anthropic_citation === "object"
+								) {
+									const textIndex = await ensureTextBlock();
+									await stream.writeSSE({
+										data: JSON.stringify({
+											type: "content_block_delta",
+											index: textIndex,
+											delta: {
+												type: "citations_delta",
+												citation: delta.anthropic_citation,
+											},
+										}),
+										event: "content_block_delta",
+									});
+								}
+
 								// Handle content delta
 								if (delta.content) {
-									// Find or create a text block
-									if (currentTextBlockIndex === null) {
-										// Look for existing text block (search from end). Skip
-										// blocks already closed (e.g. a preamble text block
-										// stopped when web-search blocks were emitted) — text
-										// after the search results must open a new block.
-										let lastTextBlockIndex = -1;
-										for (let i = contentBlocks.length - 1; i >= 0; i--) {
-											if (
-												contentBlocks[i].type === "text" &&
-												!contentBlocks[i].stopped
-											) {
-												lastTextBlockIndex = i;
-												break;
-											}
-										}
-
-										if (lastTextBlockIndex !== -1) {
-											currentTextBlockIndex = lastTextBlockIndex;
-										} else {
-											// Create new text block
-											currentTextBlockIndex = contentBlocks.length;
-											contentBlocks.push({ type: "text", text: "" });
-											// Send content_block_start event
-											await stream.writeSSE({
-												data: JSON.stringify({
-													type: "content_block_start",
-													index: currentTextBlockIndex,
-													content_block: { type: "text", text: "" },
-												}),
-												event: "content_block_start",
-											});
-										}
-									}
-
-									const textBlock = contentBlocks[currentTextBlockIndex];
+									const textIndex = await ensureTextBlock();
+									const textBlock = contentBlocks[textIndex];
 									if (textBlock && textBlock.text !== undefined) {
 										textBlock.text += delta.content;
 									}
@@ -1890,7 +2132,7 @@ anthropic.openapi(messages, async (c) => {
 									await stream.writeSSE({
 										data: JSON.stringify({
 											type: "content_block_delta",
-											index: currentTextBlockIndex,
+											index: textIndex,
 											delta: { type: "text_delta", text: delta.content },
 										}),
 										event: "content_block_delta",
@@ -2076,7 +2318,7 @@ anthropic.openapi(messages, async (c) => {
 		openaiResponse.choices?.[0]?.message?.reasoning ??
 		openaiResponse.choices?.[0]?.message?.reasoning_content;
 	if (responseThinkingBlocks.length > 0) {
-		content.push(...responseThinkingBlocks);
+		content.push(...responseThinkingBlocks.map(exposeAnthropicThinkingBlock));
 	} else if (
 		typeof responseReasoning === "string" &&
 		responseReasoning.length > 0
@@ -2093,9 +2335,16 @@ anthropic.openapi(messages, async (c) => {
 	// the response direction dropped the citations entirely and native
 	// Anthropic SDK clients saw no sources. Anthropic places server_tool_use +
 	// web_search_tool_result before the text that cites them.
-	const responseWebSearchResults = mapAnnotationsToWebSearchResults(
-		openaiResponse.choices?.[0]?.message?.annotations,
-	);
+	// Anthropic upstreams return the real blocks on `anthropic_native_blocks`.
+	const responseNativeBlocks =
+		openaiResponse.choices?.[0]?.message?.anthropic_native_blocks;
+	const hasNativeBlocks =
+		Array.isArray(responseNativeBlocks) && responseNativeBlocks.length > 0;
+	const responseWebSearchResults = hasNativeBlocks
+		? []
+		: mapAnnotationsToWebSearchResults(
+				openaiResponse.choices?.[0]?.message?.annotations,
+			);
 	if (responseWebSearchResults.length > 0) {
 		const serverToolUseId = generateServerToolUseId();
 		content.push({
@@ -2111,14 +2360,11 @@ anthropic.openapi(messages, async (c) => {
 		});
 	}
 
-	// Anthropic's server-side tool search blocks come back verbatim from the
-	// inner response. They precede the text and tool_use blocks they led to, and
-	// the client has to replay them for Anthropic to keep expanding the
-	// tool_reference entries they carry.
-	const responseToolSearchBlocks =
-		openaiResponse.choices?.[0]?.message?.anthropic_native_blocks;
-	if (Array.isArray(responseToolSearchBlocks)) {
-		content.push(...responseToolSearchBlocks);
+	// Anthropic's server tool blocks come back verbatim from the inner response.
+	// They precede the text and tool_use blocks they led to, and the client has
+	// to replay them for Anthropic to see the results on a later turn.
+	if (hasNativeBlocks) {
+		content.push(...responseNativeBlocks);
 	}
 
 	if (openaiResponse.choices?.[0]?.message?.content) {
@@ -2171,12 +2417,19 @@ anthropic.openapi(messages, async (c) => {
 		  }
 		| undefined;
 
+	// A turn with server tool blocks or citations comes back as Anthropic sent
+	// it: the rebuild above loses the block order and the citations.
+	const nativeContent = openaiResponse.choices?.[0]?.message?.anthropic_content;
+	const responseContent: Array<{ type: string; name?: unknown }> =
+		Array.isArray(nativeContent) ? nativeContent.map(exposeThinking) : content;
+	const serverToolUseUsage = serverToolUsage(responseContent);
+
 	const anthropicResponse = {
 		id: toAnthropicMessageId(openaiResponse.id),
 		type: "message" as const,
 		role: "assistant" as const,
 		model: openaiResponse.model,
-		content,
+		content: responseContent,
 		stop_reason: determineStopReason(
 			openaiResponse.choices?.[0]?.finish_reason,
 		),
@@ -2201,6 +2454,13 @@ anthropic.openapi(messages, async (c) => {
 							cacheCreationBreakdown.ephemeral_1h_input_tokens ?? 0,
 					},
 				}),
+			...(serverToolUseUsage && { server_tool_use: serverToolUseUsage }),
+			...(typeof openaiResponse.usage?.cost === "number" && {
+				cost: openaiResponse.usage.cost,
+			}),
+			...(openaiResponse.usage?.cost_details && {
+				cost_details: openaiResponse.usage.cost_details,
+			}),
 		},
 		...(openaiResponse.metadata &&
 			typeof openaiResponse.metadata === "object" && {
@@ -2216,6 +2476,38 @@ anthropic.openapi(messages, async (c) => {
 
 	return c.json(anthropicResponse);
 });
+
+/**
+ * Lower a document block to the internal `file` part. A url or file-id
+ * source would have the provider fetch content the gateway never saw, so only
+ * inline sources are accepted.
+ */
+function documentBlockToFilePart(block: {
+	source: { type: string; media_type?: unknown; data?: unknown };
+	title?: string | null;
+}) {
+	const { source } = block;
+	let fileData: string | undefined;
+	if (typeof source.data === "string") {
+		if (source.type === "base64" && typeof source.media_type === "string") {
+			fileData = `data:${source.media_type};base64,${source.data}`;
+		} else if (source.type === "text") {
+			fileData = `data:text/plain;base64,${Buffer.from(source.data, "utf8").toString("base64")}`;
+		}
+	}
+	if (!fileData) {
+		throw new HTTPException(400, {
+			message: `Document source type "${source.type}" is not supported. Send the document inline with a "base64" or "text" source.`,
+		});
+	}
+	return {
+		type: "file",
+		file: {
+			...(block.title && { filename: block.title }),
+			file_data: fileData,
+		},
+	};
+}
 
 interface AnthropicImageBlock {
 	type: "image";
@@ -2236,6 +2528,16 @@ function isAnthropicImageBlock(block: unknown): block is AnthropicImageBlock {
 	return source.type === "base64" || source.type === "url";
 }
 
+function anthropicImageSourceToOpenAIPart(
+	source: AnthropicImageBlock["source"],
+): { type: "image_url"; image_url: { url: string } } {
+	const url =
+		source.type === "base64"
+			? `data:${source.media_type};base64,${source.data}`
+			: source.url;
+	return { type: "image_url", image_url: { url } };
+}
+
 /**
  * Lower a tool_result content array to OpenAI content parts. Text and image
  * blocks map one to one; anything else keeps the stringified form the
@@ -2252,11 +2554,7 @@ function toolResultToOpenAIParts(
 	}
 	return (content ?? []).map((block) => {
 		if (isAnthropicImageBlock(block)) {
-			const url =
-				block.source.type === "base64"
-					? `data:${block.source.media_type};base64,${block.source.data}`
-					: block.source.url;
-			return { type: "image_url", image_url: { url } };
+			return anthropicImageSourceToOpenAIPart(block.source);
 		}
 		const text = block as { type?: unknown; text?: unknown };
 		if (text.type === "text" && typeof text.text === "string") {

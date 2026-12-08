@@ -141,6 +141,10 @@ export function BlockOrgButton({
 								<li>
 									Deactivate all members and sign them out of every session.
 								</li>
+								<li>
+									Block every other organization that only these members belong
+									to, unless it still holds credits.
+								</li>
 							</ul>
 							<p>
 								This action is intended for confirmed abuse (duplicate cards,

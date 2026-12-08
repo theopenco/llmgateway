@@ -1,5 +1,7 @@
-import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
+
+import { createRoute } from "@/utils/create-route.js";
 
 import {
 	decryptNotificationChannelConfig,
@@ -20,7 +22,7 @@ import {
 	shortid,
 	tables,
 } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import {
 	alertAudiences,
 	isInAlertAudience,
@@ -91,13 +93,10 @@ async function assertOrgAccess(
 	}
 	if (
 		options.enterprise &&
-		!hasOrganizationEnterpriseAccess(
-			organizationId,
-			membership.organization.plan,
-		)
+		!hasOrganizationEnterpriseFeature(membership.organization, "compliance")
 	) {
 		throw new HTTPException(403, {
-			message: "Compliance alerts require an enterprise plan",
+			message: "Compliance alerts are not included in your enterprise plan",
 		});
 	}
 	return { user, organization: membership.organization };

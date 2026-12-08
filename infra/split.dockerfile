@@ -38,15 +38,9 @@ ENV CACHE_PLATFORM=docker-${TARGETPLATFORM}
 WORKDIR /app
 
 COPY .tool-versions ./
+COPY infra/install-tools.sh /tmp/install-tools.sh
 
-# Install asdf plugins and tools
-RUN cat .tool-versions | cut -d' ' -f1 | grep "^[^\#]" | xargs -i asdf plugin add  {} && \
-    asdf install && \
-    asdf reshim && \
-    # Verify installations
-    echo "Final versions installed:" && \
-    node -v && \
-    pnpm -v
+RUN bash /tmp/install-tools.sh && rm /tmp/install-tools.sh
 
 # verify that pnpm store path
 RUN STORE_PATH="/root/.local/share/pnpm/store" && \
@@ -255,6 +249,9 @@ FROM runtime AS worker
 WORKDIR /app
 COPY --from=worker-prep /app/worker-dist ./
 COPY --from=base-builder /app/.tool-versions ./
+# The weekly new-models newsletter lists the changelog entries of its week.
+COPY --from=worker-builder /app/apps/ui/src/content/changelog ./changelog
+ENV CHANGELOG_DIR=/app/changelog
 ENV NODE_ENV=production
 CMD ["node", "--enable-source-maps", "dist/index.js"]
 

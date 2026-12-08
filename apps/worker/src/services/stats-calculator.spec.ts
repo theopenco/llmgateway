@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
+import { AIRSIDE_INFERENCE_LOG_SOURCE } from "@llmgateway/actions";
 import {
 	db,
 	provider,
@@ -18,6 +19,7 @@ import {
 	apiKey,
 	eq,
 	and,
+	inArray,
 	user,
 	getTableColumns,
 	sql,
@@ -35,7 +37,6 @@ import {
 	backfillHistoryIfNeeded,
 	initializeMinuteRecovery,
 	backfillHourlyHistoryIfNeeded,
-	resetHourlyHistoryState,
 	resetMinuteWriteCache,
 } from "./stats-calculator.js";
 
@@ -46,7 +47,6 @@ describe("stats-calculator", () => {
 	beforeEach(async () => {
 		// Mock Date to have consistent time-based tests
 		vi.setSystemTime(mockDate);
-		resetHourlyHistoryState();
 		resetMinuteWriteCache();
 
 		// Clean up test data before each test
@@ -380,6 +380,7 @@ describe("stats-calculator", () => {
 					totalTokens: "320",
 					reasoningTokens: "15",
 					cachedTokens: "0",
+					cacheWriteTokens: "40",
 					unifiedFinishReason: "completed",
 					mode: "api-keys",
 					usedMode: "api-keys",
@@ -387,6 +388,7 @@ describe("stats-calculator", () => {
 					inputCost: 0.2,
 					outputCost: 0.3,
 					cachedInputCost: 0,
+					cacheWriteInputCost: 0.05,
 					createdAt: new Date(previousMinuteStart.getTime() + 30000), // 30 seconds in
 				},
 			]);
@@ -449,6 +451,9 @@ describe("stats-calculator", () => {
 			expect(claudeRecord?.totalInputCost).toBeCloseTo(0.2);
 			expect(claudeRecord?.totalOutputCost).toBeCloseTo(0.3);
 			expect(claudeRecord?.totalCachedInputCost).toBeCloseTo(0);
+			expect(claudeRecord?.totalCacheWriteTokens).toBe(40);
+			expect(claudeRecord?.totalCacheWriteInputCost).toBeCloseTo(0.05);
+			expect(gptRecord?.totalCacheWriteTokens).toBe(0);
 		});
 
 		it("stores Credits and BYOK history separately", async () => {
@@ -508,6 +513,87 @@ describe("stats-calculator", () => {
 				{ mode: "api-keys", requests: 1, tokens: 20, cost: 0.2 },
 				{ mode: "credits", requests: 1, tokens: 30, cost: 0.3 },
 			]);
+		});
+
+		it("splits routing metrics by requested service tier", async () => {
+			const previousMinuteStart = new Date("2024-01-01T12:29:00.000Z");
+			const base = {
+				organizationId: "org-1",
+				projectId: "proj-1",
+				apiKeyId: "key-1",
+				duration: 1000,
+				requestedModel: "gpt-4",
+				requestedProvider: "openai",
+				usedModel: "openai/gpt-4",
+				usedProvider: "openai",
+				responseSize: 100,
+				hasError: false,
+				cached: false,
+				promptTokens: "10",
+				completionTokens: "100",
+				totalTokens: "110",
+				unifiedFinishReason: "completed",
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+				createdAt: new Date(previousMinuteStart.getTime() + 30000),
+			};
+			await db.insert(log).values([
+				{ ...base, id: "standard-log", requestId: "standard" },
+				{
+					...base,
+					id: "flex-error-log",
+					requestId: "flex-error",
+					requestedServiceTier: "flex",
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+					completionTokens: "0",
+					duration: 500,
+				},
+				{
+					...base,
+					id: "flex-ok-log",
+					requestId: "flex-ok",
+					requestedServiceTier: "flex",
+					duration: 4000,
+				},
+				{
+					...base,
+					id: "priority-log",
+					requestId: "priority",
+					requestedServiceTier: "priority",
+					streamed: true,
+					timeToFirstToken: 150,
+				},
+			]);
+
+			await calculateMinutelyHistory();
+
+			const [row] = await db
+				.select()
+				.from(modelProviderMappingHistory)
+				.where(
+					and(
+						eq(modelProviderMappingHistory.modelId, "gpt-4"),
+						eq(modelProviderMappingHistory.providerId, "openai"),
+						eq(modelProviderMappingHistory.usedMode, "credits"),
+					),
+				);
+			expect(row).toMatchObject({
+				logsCount: 4,
+				upstreamErrorsCount: 1,
+				flexLogsCount: 2,
+				flexUpstreamErrorsCount: 1,
+				flexClientErrorsCount: 0,
+				flexTotalDuration: 4500,
+				flexTotalOutputTokens: 100,
+				flexTimeToFirstTokenCount: 0,
+				priorityLogsCount: 1,
+				priorityUpstreamErrorsCount: 0,
+				priorityTotalDuration: 1000,
+				priorityTotalOutputTokens: 100,
+				priorityTotalTimeToFirstToken: 150,
+				priorityTimeToFirstTokenCount: 1,
+			});
 		});
 
 		it("should only count requests that recorded a time to first token", async () => {
@@ -1085,6 +1171,135 @@ describe("stats-calculator", () => {
 			);
 			expect(gpt4ModelHistory?.logsCount).toBe(2);
 			expect(gpt4ModelHistory?.errorsCount).toBe(2);
+		});
+
+		it("should exclude internal Airside inference from health stats", async () => {
+			const previousMinuteStart = new Date("2024-01-01T12:29:00.000Z");
+			const base = {
+				organizationId: "org-1",
+				projectId: "proj-1",
+				apiKeyId: "key-1",
+				duration: 300,
+				requestedModel: "gpt-4",
+				requestedProvider: "openai",
+				usedModel: "openai/gpt-4",
+				usedProvider: "openai",
+				responseSize: 0,
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+				createdAt: new Date(previousMinuteStart.getTime() + 5000),
+			};
+			await db.insert(log).values([
+				{
+					...base,
+					id: "log-airside-probe",
+					requestId: "req-airside-probe",
+					source: AIRSIDE_INFERENCE_LOG_SOURCE,
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				},
+				{
+					...base,
+					id: "log-customer",
+					requestId: "req-customer",
+					hasError: false,
+					unifiedFinishReason: "completed",
+				},
+			]);
+
+			await calculateMinutelyHistory();
+
+			const openaiHistory = (
+				await db
+					.select()
+					.from(modelProviderMappingHistory)
+					.where(
+						eq(
+							modelProviderMappingHistory.minuteTimestamp,
+							previousMinuteStart,
+						),
+					)
+			).find(
+				(record) =>
+					record.modelProviderMappingId === "mapping-1" &&
+					record.usedMode === "credits",
+			);
+			expect(openaiHistory?.logsCount).toBe(1);
+			expect(openaiHistory?.errorsCount).toBe(0);
+
+			const gpt4ModelHistory = (await db.select().from(modelHistory)).find(
+				(record) =>
+					record.modelId === "gpt-4" &&
+					record.usedMode === "credits" &&
+					record.minuteTimestamp.getTime() === previousMinuteStart.getTime(),
+			);
+			expect(gpt4ModelHistory?.logsCount).toBe(1);
+			expect(gpt4ModelHistory?.errorsCount).toBe(0);
+		});
+
+		it("should exclude gateway content filter blocks from health stats", async () => {
+			const previousMinuteStart = new Date("2024-01-01T12:29:00.000Z");
+			const base = {
+				organizationId: "org-1",
+				projectId: "proj-1",
+				apiKeyId: "key-1",
+				requestedModel: "gpt-4",
+				requestedProvider: "openai",
+				usedModel: "openai/gpt-4",
+				usedProvider: "openai",
+				responseSize: 0,
+				hasError: false,
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+				createdAt: new Date(previousMinuteStart.getTime() + 5000),
+			};
+			await db.insert(log).values([
+				{
+					...base,
+					id: "log-blocked",
+					requestId: "req-blocked",
+					duration: 0,
+					finishReason: "llmgateway_content_filter",
+					unifiedFinishReason: "content_filter",
+				},
+				{
+					...base,
+					id: "log-served",
+					requestId: "req-served",
+					duration: 300,
+					unifiedFinishReason: "completed",
+				},
+			]);
+
+			await calculateMinutelyHistory();
+
+			const openaiHistory = (
+				await db
+					.select()
+					.from(modelProviderMappingHistory)
+					.where(
+						eq(
+							modelProviderMappingHistory.minuteTimestamp,
+							previousMinuteStart,
+						),
+					)
+			).find(
+				(record) =>
+					record.modelProviderMappingId === "mapping-1" &&
+					record.usedMode === "credits",
+			);
+			expect(openaiHistory?.logsCount).toBe(1);
+			expect(openaiHistory?.contentFilterCount).toBe(0);
+			expect(openaiHistory?.totalDuration).toBe(300);
+
+			const gpt4ModelHistory = (await db.select().from(modelHistory)).find(
+				(record) =>
+					record.modelId === "gpt-4" &&
+					record.usedMode === "credits" &&
+					record.minuteTimestamp.getTime() === previousMinuteStart.getTime(),
+			);
+			expect(gpt4ModelHistory?.logsCount).toBe(1);
+			expect(gpt4ModelHistory?.totalDuration).toBe(300);
 		});
 
 		it("should handle cached requests correctly by ignoring tokens but counting requests", async () => {
@@ -2751,6 +2966,82 @@ describe("stats-calculator", () => {
 			await calculateHourlyHistory();
 			expect(await elections()).toHaveLength(1);
 		});
+
+		const insertRoutedLog = (id: string, createdAt: Date) =>
+			db.insert(log).values({
+				id,
+				requestId: `req-${id}`,
+				organizationId: "org-1",
+				projectId: "proj-1",
+				apiKeyId: "key-1",
+				duration: 1000,
+				requestedModel: "gpt-4",
+				usedModel: "openai/gpt-4",
+				usedProvider: "openai",
+				responseSize: 100,
+				mode: "credits",
+				usedMode: "credits",
+				createdAt,
+				routingMetadata: {
+					selectionReason: "weighted-score",
+					availableProviders: ["openai", "anthropic"],
+				},
+			});
+
+		it("honours a recent refresh persisted by another process", async () => {
+			await insertRoutedLog("log-1", new Date("2024-01-01T12:29:00.000Z"));
+			const currentHour = new Date("2024-01-01T12:00:00.000Z");
+			const refreshedAt = new Date("2024-01-01T12:28:00.000Z");
+			await db.insert(aggregationProgress).values([
+				{ job: "routing", bucketTimestamp: currentHour, refreshedAt },
+				{ job: "content-filter", bucketTimestamp: currentHour, refreshedAt },
+			]);
+			const elections = () => db.select().from(routingElectionHourly);
+
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(0);
+
+			vi.setSystemTime(new Date("2024-01-01T12:33:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(1);
+		});
+
+		it("runs the closed hour's diagnostics once, after it settles", async () => {
+			const previousHour = new Date("2024-01-01T11:00:00.000Z");
+			await insertRoutedLog("log-1", new Date("2024-01-01T11:50:00.000Z"));
+			const elections = () =>
+				db
+					.select()
+					.from(routingElectionHourly)
+					.where(eq(routingElectionHourly.hourTimestamp, previousHour));
+			const diagnosticsProgress = () =>
+				db
+					.select()
+					.from(aggregationProgress)
+					.where(
+						and(
+							eq(aggregationProgress.bucketTimestamp, previousHour),
+							inArray(aggregationProgress.job, ["routing", "content-filter"]),
+						),
+					);
+
+			vi.setSystemTime(new Date("2024-01-01T12:02:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(0);
+			expect(await diagnosticsProgress()).toHaveLength(0);
+
+			vi.setSystemTime(new Date("2024-01-01T12:05:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(1);
+			const progress = await diagnosticsProgress();
+			expect(progress).toHaveLength(2);
+			expect(progress.every((row) => row.finalizedAt !== null)).toBe(true);
+
+			await db.delete(routingElectionHourly);
+			vi.setSystemTime(new Date("2024-01-01T12:06:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(0);
+		});
 	});
 
 	describe("calculateAggregatedStatistics row churn", () => {
@@ -3050,7 +3341,6 @@ describe("stats-calculator", () => {
 			expect(before).toHaveLength(6);
 			expect(before.every((row) => row.finalizedAt !== null)).toBe(true);
 			vi.setSystemTime(new Date("2024-01-01T12:31:00Z"));
-			resetHourlyHistoryState();
 			await backfillHourlyHistoryIfNeeded();
 			expect(
 				await db
@@ -3139,6 +3429,41 @@ describe("stats-calculator", () => {
 					(row) => row.finalizedAt !== null,
 				),
 			).toBe(true);
+		});
+
+		it("stops recovery when another replica holds the hour", async () => {
+			await db.insert(modelHistory).values({
+				modelId: "gpt-4",
+				minuteTimestamp: new Date("2024-01-01T11:30:00Z"),
+			});
+			const guard = vi.fn(async () => false);
+			expect(await backfillHourlyHistoryIfNeeded(undefined, guard)).toBe(false);
+			expect(guard).toHaveBeenCalledTimes(1);
+			expect(
+				await db
+					.select()
+					.from(aggregationProgress)
+					.where(eq(aggregationProgress.job, "hourly-usage")),
+			).toEqual([]);
+		});
+
+		it("leaves an unsettled hour's diagnostics to the minutely pass", async () => {
+			vi.setSystemTime(new Date("2024-01-01T12:02:00Z"));
+			await db.insert(modelHistory).values({
+				modelId: "gpt-4",
+				minuteTimestamp: new Date("2024-01-01T11:30:00Z"),
+			});
+			const routing = vi.spyOn(
+				routingTelemetry,
+				"calculateRoutingTelemetryForHour",
+			);
+			const content = vi.spyOn(
+				contentFilterStats,
+				"calculateContentFilterStatsForHour",
+			);
+			await backfillHourlyHistoryIfNeeded();
+			expect(routing).not.toHaveBeenCalled();
+			expect(content).not.toHaveBeenCalled();
 		});
 
 		it("resets aged-out catalogue counters without repeating idle updates", async () => {

@@ -19,11 +19,13 @@ import {
 	getApiKeyFingerprint,
 	hashApiKeyForStorage,
 } from "@llmgateway/shared/api-key-hash";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 import { maskToken } from "@llmgateway/shared/mask-token";
 import { encryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 
 import { and, closeDatabase, db, eq, isNull, tables } from "./index.js";
 import { logs } from "./logs.js";
+import { seedByokSplit } from "./seed-byok-split.js";
 
 import type { ModelDefinition, ProviderModelMapping } from "@llmgateway/models";
 import type { PgTable } from "drizzle-orm/pg-core";
@@ -35,11 +37,17 @@ import type { PgTable } from "drizzle-orm/pg-core";
  * @param uniqueKey The column name that serves as the unique identifier (usually 'id')
  * @returns The result of the insert operation
  */
+// Every seeded project goes through `upsert`; the BYOK split is scoped to them.
+const seededProjectIds = new Set<string>();
+
 async function upsert<T extends Record<string, any>>(
 	table: PgTable<any>,
 	values: T,
 	uniqueKey = "id",
 ) {
+	if (table === tables.project) {
+		seededProjectIds.add(String(values.id));
+	}
 	return await db
 		.insert(table)
 		.values(values)
@@ -202,7 +210,7 @@ const MODELS = [
 		outputPrice: 0.006,
 	},
 	{
-		model: "deepseek-chat",
+		model: "deepseek-v3.2",
 		provider: "deepseek",
 		inputPrice: 0.00014,
 		outputPrice: 0.00028,
@@ -1059,10 +1067,12 @@ function generateProjectHourlyModelStats(projects: ProjectDef[]) {
 					continue;
 				}
 				const reqCount = randomInt(1, isHighVolume ? 30 : 10);
-				const errCount = secureRandom() < 0.1 ? randomInt(1, 3) : 0;
+				const errCount =
+					secureRandom() < 0.1 ? Math.min(reqCount, randomInt(1, 3)) : 0;
 				const inputTok = reqCount * randomInt(100, 1500);
 				const outputTok = reqCount * randomInt(50, 1000);
 				const streamedReqs = Math.floor(reqCount * 0.6);
+				const creditsReqs = Math.floor(reqCount * 0.6);
 				const avgDurationMs = Math.round(
 					modelBaseDurationMs(modelDef) * randomFloat(0.75, 1.35),
 				);
@@ -1082,8 +1092,8 @@ function generateProjectHourlyModelStats(projects: ProjectDef[]) {
 					requestCount: reqCount,
 					errorCount: errCount,
 					cacheCount: randomInt(0, Math.floor(reqCount * 0.2)),
-					streamedCount: Math.floor(reqCount * 0.6),
-					nonStreamedCount: Math.floor(reqCount * 0.4),
+					streamedCount: streamedReqs,
+					nonStreamedCount: reqCount - streamedReqs,
 					completedCount: reqCount - errCount,
 					lengthLimitCount: 0,
 					contentFilterCount: 0,
@@ -1115,8 +1125,8 @@ function generateProjectHourlyModelStats(projects: ProjectDef[]) {
 					imageInputCost: 0,
 					imageOutputCost: 0,
 					cachedInputCost: 0,
-					creditsRequestCount: Math.floor(reqCount * 0.6),
-					apiKeysRequestCount: Math.floor(reqCount * 0.4),
+					creditsRequestCount: creditsReqs,
+					apiKeysRequestCount: reqCount - creditsReqs,
 					creditsCost: Number((costVal * 0.6).toFixed(6)),
 					apiKeysCost: Number((costVal * 0.4).toFixed(6)),
 					creditsDataStorageCost: 0,
@@ -1137,7 +1147,7 @@ const AGENT_SOURCES: Array<{ source: string; weight: number }> = [
 	{ source: "codex", weight: 0.1 },
 	{ source: "opencode", weight: 0.1 },
 	{ source: "empryo", weight: 0.08 },
-	{ source: "anvil", weight: 0.07 },
+	{ source: "mezair", weight: 0.07 },
 	{ source: "autohand", weight: 0.06 },
 	{ source: "n8n", weight: 0.04 },
 ];
@@ -1164,7 +1174,10 @@ function generateProjectHourlySourceStats(projects: ProjectDef[]) {
 					continue;
 				}
 				const reqCount = randomInt(1, isHighVolume ? 25 : 8);
-				const errCount = secureRandom() < 0.1 ? randomInt(1, 3) : 0;
+				const errCount =
+					secureRandom() < 0.1 ? Math.min(reqCount, randomInt(1, 3)) : 0;
+				const streamedReqs = Math.floor(reqCount * 0.6);
+				const creditsReqs = Math.floor(reqCount * 0.6);
 				const inputTok = reqCount * randomInt(200, 4000);
 				const outputTok = reqCount * randomInt(100, 2500);
 				const costPerReq = randomFloat(0.002, 0.06);
@@ -1178,8 +1191,8 @@ function generateProjectHourlySourceStats(projects: ProjectDef[]) {
 					requestCount: reqCount,
 					errorCount: errCount,
 					cacheCount: randomInt(0, Math.floor(reqCount * 0.2)),
-					streamedCount: Math.floor(reqCount * 0.6),
-					nonStreamedCount: Math.floor(reqCount * 0.4),
+					streamedCount: streamedReqs,
+					nonStreamedCount: reqCount - streamedReqs,
 					completedCount: reqCount - errCount,
 					lengthLimitCount: 0,
 					contentFilterCount: 0,
@@ -1208,8 +1221,8 @@ function generateProjectHourlySourceStats(projects: ProjectDef[]) {
 					videoOutputCost: 0,
 					cachedInputCost: 0,
 					cacheWriteInputCost: 0,
-					creditsRequestCount: Math.floor(reqCount * 0.6),
-					apiKeysRequestCount: Math.floor(reqCount * 0.4),
+					creditsRequestCount: creditsReqs,
+					apiKeysRequestCount: reqCount - creditsReqs,
 					creditsCost: Number((costVal * 0.6).toFixed(6)),
 					apiKeysCost: Number((costVal * 0.4).toFixed(6)),
 					creditsDataStorageCost: 0,
@@ -1404,6 +1417,7 @@ function generateSeedModelProviderMappingHistory(
 				totalTokens: logs * randomInt(150, 2500),
 				totalReasoningTokens: 0,
 				totalCachedTokens: randomInt(0, logs * 50),
+				totalCacheWriteTokens: randomInt(0, logs * 20),
 				totalDuration: logs * randomInt(200, 5000),
 				totalTimeToFirstToken: logs * randomInt(50, 500),
 				totalTimeToFirstReasoningToken: 0,
@@ -1439,6 +1453,7 @@ function generateSeedModelHistory() {
 				totalTokens: logCount * randomInt(150, 2500),
 				totalReasoningTokens: 0,
 				totalCachedTokens: randomInt(0, logCount * 50),
+				totalCacheWriteTokens: randomInt(0, logCount * 20),
 				totalDuration: logCount * randomInt(200, 5000),
 				totalTimeToFirstToken: logCount * randomInt(50, 500),
 				totalTimeToFirstReasoningToken: 0,
@@ -1498,6 +1513,7 @@ function generateSeedModelHistoryHourly() {
 				totalTokens,
 				totalReasoningTokens: totalTokens - inputTokens - outputTokens,
 				totalCachedTokens: randomInt(0, Math.floor(inputTokens * 0.3)),
+				totalCacheWriteTokens: randomInt(0, Math.floor(inputTokens * 0.05)),
 				totalDuration: logs * randomInt(500, 5000),
 				totalTimeToFirstToken: logs * randomInt(100, 800),
 				totalTimeToFirstReasoningToken: 0,
@@ -1542,6 +1558,7 @@ function generateSeedModelProviderMappingHistoryHourly(
 				totalTokens,
 				totalReasoningTokens: totalTokens - inputTokens - outputTokens,
 				totalCachedTokens: randomInt(0, Math.floor(inputTokens * 0.3)),
+				totalCacheWriteTokens: randomInt(0, Math.floor(inputTokens * 0.05)),
 				totalDuration: logs * randomInt(500, 5000),
 				totalTimeToFirstToken: logs * randomInt(100, 800),
 				totalTimeToFirstReasoningToken: 0,
@@ -1758,7 +1775,7 @@ async function seed() {
 			models: [
 				{ model: "claude-3.5-sonnet", provider: "anthropic", weight: 0.7 },
 				{ model: "gpt-4o", provider: "openai", weight: 0.2 },
-				{ model: "deepseek-chat", provider: "deepseek", weight: 0.1 },
+				{ model: "deepseek-v3.2", provider: "deepseek", weight: 0.1 },
 			],
 		},
 		{
@@ -1785,7 +1802,7 @@ async function seed() {
 			models: [
 				{ model: "claude-3.5-sonnet", provider: "anthropic", weight: 0.55 },
 				{ model: "gpt-4o", provider: "openai", weight: 0.3 },
-				{ model: "deepseek-chat", provider: "deepseek", weight: 0.15 },
+				{ model: "deepseek-v3.2", provider: "deepseek", weight: 0.15 },
 			],
 		},
 		{
@@ -1794,7 +1811,7 @@ async function seed() {
 			models: [
 				{ model: "claude-3.5-sonnet", provider: "anthropic", weight: 0.5 },
 				{ model: "gpt-4o-mini", provider: "openai", weight: 0.3 },
-				{ model: "deepseek-chat", provider: "deepseek", weight: 0.2 },
+				{ model: "deepseek-v3.2", provider: "deepseek", weight: 0.2 },
 			],
 		},
 		{
@@ -1819,7 +1836,7 @@ async function seed() {
 			source: "kilo-code",
 			weight: 0.03,
 			models: [
-				{ model: "deepseek-chat", provider: "deepseek", weight: 0.6 },
+				{ model: "deepseek-v3.2", provider: "deepseek", weight: 0.6 },
 				{ model: "claude-3.5-sonnet", provider: "anthropic", weight: 0.25 },
 				{ model: "gpt-4o-mini", provider: "openai", weight: 0.15 },
 			],
@@ -1864,18 +1881,18 @@ async function seed() {
 			source: "autohand",
 			weight: 0.02,
 			models: [
-				{ model: "deepseek-chat", provider: "deepseek", weight: 0.55 },
+				{ model: "deepseek-v3.2", provider: "deepseek", weight: 0.55 },
 				{ model: "claude-3.5-sonnet", provider: "anthropic", weight: 0.3 },
 				{ model: "gpt-4o-mini", provider: "openai", weight: 0.15 },
 			],
 		},
 		{
-			source: "anvil",
+			source: "mezair",
 			weight: 0.02,
 			models: [
 				{ model: "claude-3.5-sonnet", provider: "anthropic", weight: 0.6 },
 				{ model: "gpt-4o", provider: "openai", weight: 0.25 },
-				{ model: "deepseek-chat", provider: "deepseek", weight: 0.15 },
+				{ model: "deepseek-v3.2", provider: "deepseek", weight: 0.15 },
 			],
 		},
 		{
@@ -1929,7 +1946,6 @@ async function seed() {
 		0,
 	);
 	const devpassLogs: Array<Record<string, any>> = [];
-	let devpassRunningCost = 0;
 	for (let i = 0; i < DEVPASS_LOG_COUNT; i++) {
 		const r = secureRandom() * DEVPASS_WEIGHT_TOTAL;
 		let acc = 0;
@@ -1963,12 +1979,14 @@ async function seed() {
 		const inputCost = (promptTokens / 1000) * modelDef.inputPrice;
 		const outputCost = (completionTokens / 1000) * modelDef.outputPrice;
 		const cost = Number((inputCost + outputCost).toFixed(6));
-		devpassRunningCost += cost;
 		devpassLogs.push({
 			id: `devpass-log-${i}`,
 			requestId: `devpass-req-${i}`,
 			createdAt,
 			updatedAt: createdAt,
+			// Already counted in the workspace's used credits below; left
+			// unprocessed, the worker would bill this spend a second time.
+			processedAt: createdAt,
 			organizationId: "test-personal-org-id",
 			projectId: "test-personal-project-id",
 			apiKeyId: "test-devpass-api-key-id",
@@ -2228,12 +2246,10 @@ async function seed() {
 	}
 	await bulkInsert(tables.projectHourlySourceStats, devpassHourlySourceStats);
 
-	// Sync the personal org's used-credits to roughly match the seeded spend
-	// so the usage bar in the dashboard reflects this activity.
-	const usedCredits = Math.min(
-		devpassRunningCost,
-		getDevPlanCreditsLimit("pro") * 0.65,
-	);
+	// A fixed share of the allowance, close to the seeded spend (which is
+	// random), so the usage bar reflects this activity and browser tests see the
+	// same state on every seed.
+	const usedCredits = getDevPlanCreditsLimit("pro") * 0.64;
 	await upsert(tables.organization, {
 		id: "test-personal-org-id",
 		name: "Test User's Workspace",
@@ -2327,6 +2343,7 @@ async function seed() {
 		credits: 1000,
 		retentionLevel: "retain",
 		plan: "enterprise",
+		enterpriseFeatures: [...ENTERPRISE_FEATURES],
 		planStartedAt: daysAgo(300),
 		planExpiresAt: daysFromNow(65),
 	});
@@ -2605,7 +2622,7 @@ async function seed() {
 		createdAt: devpassRenewalCreatedAt,
 		updatedAt: devpassRenewalCreatedAt,
 		type: "dev_plan_renewal",
-		amount: "79",
+		amount: String(DEV_PLAN_PRICES.pro),
 		creditAmount: String(getDevPlanCreditsLimit("pro")),
 		currency: "USD",
 		status: "completed",
@@ -2719,6 +2736,8 @@ async function seed() {
 							: "none",
 			status: org.status,
 			kind: org.kind,
+			enterpriseFeatures:
+				org.plan === "enterprise" ? [...ENTERPRISE_FEATURES] : null,
 			planStartedAt: org.planTermDays
 				? daysAgo(org.planTermDays.started)
 				: null,
@@ -2730,15 +2749,13 @@ async function seed() {
 			trialEndDate: org.trialDays ? daysFromNow(org.trialDays.endsIn) : null,
 			devPlan: org.devPlan,
 			devPlanCreditsUsed:
-				org.devPlan !== "none" ? String(randomFloat(0, 20)) : "0",
+				org.devPlan !== "none"
+					? String(randomFloat(0, getDevPlanCreditsLimit(org.devPlan) * 0.9))
+					: "0",
 			devPlanCreditsLimit:
-				org.devPlan === "lite"
-					? "15"
-					: org.devPlan === "pro"
-						? "50"
-						: org.devPlan === "max"
-							? "200"
-							: "0",
+				org.devPlan !== "none"
+					? String(getDevPlanCreditsLimit(org.devPlan))
+					: "0",
 			createdAt: org.createdAt,
 		});
 	}
@@ -3245,6 +3262,7 @@ async function seed() {
 	});
 
 	await seedAirside();
+	await seedByokSplit([...seededProjectIds]);
 
 	await closeDatabase();
 	await Promise.all([redisClient.quit(), storageRedisClient.quit()]);
@@ -3352,9 +3370,47 @@ async function seedAirside() {
 		matchedDomain: "mistral.ai",
 		claimedBy: "airside-user-mistral",
 		status: "active",
+		billingMode: "payout",
 		reviewedBy: "test-user-id",
 		reviewedAt: daysAgo(20),
 		createdAt: daysAgo(21),
+	});
+
+	// Payout statements: last month's preview and a paid one before it.
+	const monthStart = (monthsAgo: number) => {
+		const now = new Date();
+		return new Date(
+			Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - monthsAgo, 1),
+		);
+	};
+	await upsert(tables.airsidePayoutStatement, {
+		id: "airside-payout-mistral-previous",
+		providerCompanyId: "airside-company-mistral",
+		providerId: "mistral",
+		periodStart: monthStart(1),
+		periodEnd: monthStart(0),
+		requestCount: 18240,
+		grossAmount: "1284.50",
+		gatewayFeeAmount: "385.35",
+		status: "draft",
+	});
+	await upsert(tables.airsidePayoutStatement, {
+		id: "airside-payout-mistral-older",
+		providerCompanyId: "airside-company-mistral",
+		providerId: "mistral",
+		periodStart: monthStart(2),
+		periodEnd: monthStart(1),
+		requestCount: 9120,
+		grossAmount: "642.10",
+		gatewayFeeAmount: "192.63",
+		adjustmentAmount: "-12.00",
+		adjustmentNote: "Credit for a degraded-capacity window",
+		status: "paid",
+		approvedAt: daysAgo(8),
+		approvedBy: "test-user-id",
+		paidAt: daysAgo(6),
+		paidBy: "test-user-id",
+		paymentReference: "WIRE-0001",
 	});
 
 	// A second carrier whose claim is still pending review, so the admin

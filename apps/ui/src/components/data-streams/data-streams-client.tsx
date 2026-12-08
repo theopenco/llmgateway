@@ -48,6 +48,7 @@ import {
 	SelectValue,
 } from "@/lib/components/select";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import { Time } from "@llmgateway/shared";
@@ -540,7 +541,7 @@ export function DataStreamsClient() {
 	const { data: teamData } = useTeamMembers(organizationId);
 	const role = teamData?.members.find((m) => m.userId === user?.id)?.role;
 	const isAdmin = role === "owner" || role === "admin";
-	const enterprise = selectedOrganization?.enterpriseAccess === true;
+	const enterprise = hasEnterpriseFeature(selectedOrganization, "data_streams");
 	const opened = selectedOrganization?.dataStreamsEnabled === true;
 
 	const list = api.useQuery(

@@ -141,8 +141,7 @@ describe("shouldRetryRequest", () => {
 	});
 
 	it("does not fall back to another provider for provider-pinned requests", () => {
-		// Sticky sessions pin to one provider to keep the upstream prompt cache
-		// warm; switching providers mid-session would break the pin. Same-provider
+		// Non-portable reasoning prevents changing providers. Same-provider
 		// retries handle transient failures instead.
 		expect(shouldRetryRequest({ ...defaultOpts, providerPinned: true })).toBe(
 			false,
@@ -200,7 +199,7 @@ describe("shouldRetrySameKey", () => {
 	});
 
 	it("retries the pinned provider even when others exist", () => {
-		// Cross-provider fallback is disabled for sticky sessions, so the pinned
+		// Cross-provider fallback is disabled for non-portable reasoning, so the pinned
 		// provider is retried on the same key even when alternatives exist.
 		expect(
 			shouldRetrySameKey({
@@ -524,6 +523,35 @@ describe("selectNextProvider", () => {
 		).toMatchObject({ providerId: "openai", region: "a" });
 	});
 
+	it("resolves a regional score against a region-less root mapping", () => {
+		const candidates = [
+			{ providerId: "anthropic", externalId: "claude" },
+			{
+				providerId: "vertex-anthropic",
+				externalId: "claude-v",
+				regions: [{ id: "global" }, { id: "eu" }],
+			},
+		];
+		const scores = [
+			{ providerId: "anthropic", score: 0 },
+			{ providerId: "vertex-anthropic", region: "global", score: 1 },
+		];
+		expect(
+			selectNextProvider(scores, new Set(["anthropic"]), candidates),
+		).toEqual({
+			providerId: "vertex-anthropic",
+			externalId: "claude-v",
+			region: "global",
+		});
+		expect(
+			selectNextProvider(
+				[{ providerId: "vertex-anthropic", region: "us", score: 1 }],
+				new Set(),
+				candidates,
+			),
+		).toBeNull();
+	});
+
 	it("returns null when all providers have failed", () => {
 		const providerScores = [
 			{ providerId: "openai", score: 0.5 },
@@ -595,12 +623,12 @@ describe("selectNextProvider", () => {
 
 	it("does not retry back to providers excluded by content filter routing", () => {
 		const providerScores = [
-			{ providerId: "glacier", score: -1, excludedByContentFilter: true },
+			{ providerId: "quartz", score: -1, excludedByContentFilter: true },
 			{ providerId: "google", score: 0.1 },
 			{ providerId: "openai", score: 0.2 },
 		];
 		const reroutedModelProviders = [
-			{ providerId: "glacier", externalId: "gemini-3-pro-image-preview" },
+			{ providerId: "quartz", externalId: "gemini-3-pro-image-preview" },
 			{ providerId: "google", externalId: "gemini-3-pro-image-preview" },
 			{ providerId: "openai", externalId: "gemini-3-pro-image-preview" },
 		];

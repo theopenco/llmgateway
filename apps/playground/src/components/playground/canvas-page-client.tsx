@@ -110,7 +110,7 @@ function isRenderableSpec(value: unknown): value is Spec {
 	);
 }
 
-const DEFAULT_CANVAS_MODEL = "anthropic/claude-sonnet-4-20250514";
+const DEFAULT_CANVAS_MODEL = "anthropic/claude-sonnet-5-5";
 
 const EMPTY_SPEC_JSON = JSON.stringify(emptySpec, null, 2);
 const EMPTY_SPEC_COMPACT_JSON = JSON.stringify(emptySpec);
@@ -155,6 +155,63 @@ function CanvasSpecSkeleton() {
 	);
 }
 
+function CanvasSpecEditor({
+	title,
+	headerClassName,
+	parseError,
+	onApply,
+	showGenerationLoading,
+	editorValue,
+	onChange,
+	onKeyDown,
+	isGenerating,
+}: {
+	title: React.ReactNode;
+	headerClassName?: string;
+	parseError: string | null;
+	onApply: () => void;
+	showGenerationLoading: boolean;
+	editorValue: string;
+	onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => void;
+	onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+	isGenerating: boolean;
+}) {
+	return (
+		<>
+			<div
+				className={`flex items-center justify-between border-b px-4 py-2 ${headerClassName ?? ""}`}
+			>
+				{title}
+				<div className="flex items-center gap-2">
+					{parseError && (
+						<span className="max-w-[180px] truncate text-xs text-destructive">
+							{parseError}
+						</span>
+					)}
+					<Button size="sm" variant="secondary" onClick={onApply}>
+						<Play className="mr-1.5 h-3 w-3" />
+						Apply
+					</Button>
+				</div>
+			</div>
+			{showGenerationLoading ? (
+				<CanvasSpecSkeleton />
+			) : (
+				<textarea
+					value={editorValue}
+					onChange={onChange}
+					onKeyDown={onKeyDown}
+					readOnly={isGenerating}
+					spellCheck={false}
+					className={`flex-1 resize-none bg-muted/30 p-4 font-mono text-xs leading-relaxed outline-none ${
+						isGenerating ? "cursor-wait select-none" : ""
+					}`}
+				/>
+			)}
+		</>
+	);
+}
+
 function CanvasPreviewSkeleton() {
 	return (
 		<div className="mx-auto flex w-full max-w-4xl flex-col gap-5">
@@ -187,7 +244,7 @@ function CanvasEmptyState({
 	useEffect(() => setSuggestions(sampleSuggestions(canvasSuggestions, 6)), []);
 
 	return (
-		<div className="flex h-full flex-col items-center justify-center py-20 text-center">
+		<div className="flex h-full flex-col items-center justify-center-safe py-20 text-center">
 			<PenTool className="h-16 w-16 text-muted-foreground/30 mb-6" />
 			<h3 className="text-lg font-medium mb-2">No canvas yet</h3>
 			<p className="text-sm text-muted-foreground mb-8 max-w-md">
@@ -694,10 +751,13 @@ export default function CanvasPageClient({
 									value={selectedTemplateName}
 									onValueChange={handleTemplateSelect}
 								>
-									<SelectTrigger className="h-9 w-auto min-w-[120px] max-w-[220px]">
+									<SelectTrigger
+										aria-label="Templates"
+										className="h-9 w-auto max-w-[220px] sm:min-w-[120px]"
+									>
 										<div className="flex min-w-0 items-center gap-2 overflow-hidden">
 											<LayoutTemplate className="h-4 w-4 shrink-0" />
-											<span className="truncate text-sm">
+											<span className="hidden truncate text-sm sm:inline">
 												{selectedTemplateName || "Templates"}
 											</span>
 										</div>
@@ -749,80 +809,41 @@ export default function CanvasPageClient({
 										className="flex flex-col gap-0 p-0"
 										aria-describedby={undefined}
 									>
-										<div className="flex items-center justify-between border-b px-4 py-2 pr-12">
-											<SheetTitle className="text-sm font-medium text-muted-foreground">
-												JSON Spec
-											</SheetTitle>
-											<div className="flex items-center gap-2">
-												{parseError && (
-													<span className="max-w-[180px] truncate text-xs text-destructive">
-														{parseError}
-													</span>
-												)}
-												<Button
-													size="sm"
-													variant="secondary"
-													onClick={handleApply}
-												>
-													<Play className="mr-1.5 h-3 w-3" />
-													Apply
-												</Button>
-											</div>
-										</div>
-										{showGenerationLoading ? (
-											<CanvasSpecSkeleton />
-										) : (
-											<textarea
-												value={editorValue}
-												onChange={handleEditorChange}
-												onKeyDown={handleEditorKeyDown}
-												readOnly={isGenerating}
-												spellCheck={false}
-												className={`flex-1 resize-none bg-muted/30 p-4 font-mono text-xs leading-relaxed outline-none ${
-													isGenerating ? "cursor-wait select-none" : ""
-												}`}
-											/>
-										)}
+										<CanvasSpecEditor
+											title={
+												<SheetTitle className="text-sm font-medium text-muted-foreground">
+													JSON Spec
+												</SheetTitle>
+											}
+											headerClassName="pr-12"
+											parseError={parseError}
+											onApply={handleApply}
+											showGenerationLoading={showGenerationLoading}
+											editorValue={editorValue}
+											onChange={handleEditorChange}
+											onKeyDown={handleEditorKeyDown}
+											isGenerating={isGenerating}
+										/>
 									</SheetContent>
 								</Sheet>
 							) : (
 								showEditor &&
 								!previewExpanded && (
 									<div className="flex w-[400px] flex-col border-r">
-										<div className="flex items-center justify-between border-b px-4 py-2">
-											<span className="text-sm font-medium text-muted-foreground">
-												JSON Spec
-											</span>
-											<div className="flex items-center gap-2">
-												{parseError && (
-													<span className="max-w-[180px] truncate text-xs text-destructive">
-														{parseError}
-													</span>
-												)}
-												<Button
-													size="sm"
-													variant="secondary"
-													onClick={handleApply}
-												>
-													<Play className="mr-1.5 h-3 w-3" />
-													Apply
-												</Button>
-											</div>
-										</div>
-										{showGenerationLoading ? (
-											<CanvasSpecSkeleton />
-										) : (
-											<textarea
-												value={editorValue}
-												onChange={handleEditorChange}
-												onKeyDown={handleEditorKeyDown}
-												readOnly={isGenerating}
-												spellCheck={false}
-												className={`flex-1 resize-none bg-muted/30 p-4 font-mono text-xs leading-relaxed outline-none ${
-													isGenerating ? "cursor-wait select-none" : ""
-												}`}
-											/>
-										)}
+										<CanvasSpecEditor
+											title={
+												<span className="text-sm font-medium text-muted-foreground">
+													JSON Spec
+												</span>
+											}
+											parseError={parseError}
+											onApply={handleApply}
+											showGenerationLoading={showGenerationLoading}
+											editorValue={editorValue}
+											onChange={handleEditorChange}
+											onKeyDown={handleEditorKeyDown}
+											isGenerating={isGenerating}
+										/>
 									</div>
 								)
 							)}

@@ -2,6 +2,19 @@ import Link from "next/link";
 
 import { LegalSummary } from "@/components/LegalSummary";
 
+import {
+	DEV_PLAN_DAILY_PERCENT,
+	DEV_PLAN_INCLUDED_RESET_PASSES,
+	DEV_PLAN_PREMIUM_WEEKLY_PERCENT,
+	DEV_PLAN_RENEWAL_ROLLOVER_PERCENT,
+	DEV_PLAN_RESET_PASS_PRICES,
+	getDevPlanCreditsLimit,
+	getDevPlanRenewalRolloverCap,
+	SELF_REFUND_USAGE_PERCENT,
+	SELF_REFUND_WINDOW_DAYS,
+	type DevPlanTier,
+} from "@llmgateway/shared";
+
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
@@ -18,14 +31,53 @@ export const metadata: Metadata = {
 	},
 };
 
+const TIERS: DevPlanTier[] = ["lite", "pro", "max"];
+
+function percent(fraction: number): string {
+	return `${Math.round(fraction * 100)}%`;
+}
+
 export default function TermsPage() {
+	const rolloverPercent = percent(DEV_PLAN_RENEWAL_ROLLOVER_PERCENT);
+	const allowanceRows: { label: string; values: string[] }[] = [
+		{
+			label: "Standard monthly allowance (provider-rate usage)",
+			values: TIERS.map((tier) => `$${getDevPlanCreditsLimit(tier)}`),
+		},
+		{
+			label: `Maximum carry-over at renewal (${rolloverPercent})`,
+			values: TIERS.map(
+				(tier) =>
+					`$${getDevPlanRenewalRolloverCap(getDevPlanCreditsLimit(tier))}`,
+			),
+		},
+		{
+			label: "Daily cap across all models (rolling 24 hours)",
+			values: TIERS.map((tier) => percent(DEV_PLAN_DAILY_PERCENT[tier])),
+		},
+		{
+			label: "Premium weekly cap",
+			values: TIERS.map((tier) =>
+				percent(DEV_PLAN_PREMIUM_WEEKLY_PERCENT[tier]),
+			),
+		},
+		{
+			label: "Price per Reset Pass",
+			values: TIERS.map((tier) => `$${DEV_PLAN_RESET_PASS_PRICES[tier]}`),
+		},
+		{
+			label: "Included Reset Passes per billing cycle",
+			values: TIERS.map((tier) => String(DEV_PLAN_INCLUDED_RESET_PASSES[tier])),
+		},
+	];
+
 	return (
 		<>
 			<h1>DevPass Supplemental Terms of Use</h1>
 			<p>
 				<strong>Effective Date:</strong> April 26, 2026
 				<br />
-				<strong>Last Updated:</strong> October 18, 2026
+				<strong>Last Updated:</strong> November 30, 2026
 			</p>
 			<LegalSummary variant="terms" />
 			<p>
@@ -147,10 +199,10 @@ export default function TermsPage() {
 					model-usage allowance, denominated in dollars of provider cost
 				</li>
 				<li>
-					Allowances reset at the start of each billing cycle and{" "}
-					<strong>do not roll over</strong> at renewal; the only exception is an
-					immediate mid-cycle upgrade, which rolls your unused allowance into
-					the new cycle (see &ldquo;Plan changes&rdquo; below)
+					Usage resets at the start of each billing cycle. Allowance left unused
+					when a cycle renews <strong>carries over</strong> into the next cycle,
+					up to 50% of the standard monthly allowance of the tier the new cycle
+					is billed at (see &ldquo;Allowances and limits&rdquo; below)
 				</li>
 				<li>
 					Allowances are paced. Each tier publishes a{" "}
@@ -181,20 +233,23 @@ export default function TermsPage() {
 				processed request causes us to incur real, non-recoverable AI provider
 				costs. As a limited goodwill exception, we may make a full self-service
 				refund available for an eligible DevPass plan payment if you request it
-				from your billing dashboard within 14 days of purchase and have used
-				less than 10% of the monthly allowance. The payment and account must
-				also meet the eligibility requirements shown in the billing dashboard.
-				Once usage reaches the applicable limit, a refund is not available. Any
-				reference to a &ldquo;first-month guarantee&rdquo; means only this
-				limited goodwill option and does not create a broader right to a refund.
+				from your billing dashboard within {SELF_REFUND_WINDOW_DAYS} days of
+				purchase and have used less than {SELF_REFUND_USAGE_PERCENT}% of the
+				monthly allowance. The payment and account must also meet the
+				eligibility requirements shown in the billing dashboard. Once usage
+				reaches the applicable limit, a refund is not available. Any reference
+				to a &ldquo;first-month guarantee&rdquo; means only this limited
+				goodwill option and does not create a broader right to a refund.
 			</p>
 			<p>
-				The limit is measured against the applicable monthly allowance, not the
-				payment amount. Usage must remain below 10%; usage at or above 10% is
-				ineligible. Plan payments made before October 15, 2026, at 00:00 UTC,
-				retain a 20% limit for their existing 14-day refund window. Eligible
-				renewals, upgrades, and subscription restarts remain subject to the same
-				checks; a later payment does not automatically qualify for a refund.
+				The limit is measured against the applicable monthly allowance,
+				including any carried-over or rolled-over allowance, not the payment
+				amount. Usage must remain below {SELF_REFUND_USAGE_PERCENT}%; usage at
+				or above {SELF_REFUND_USAGE_PERCENT}% is ineligible. Plan payments made
+				before October 15, 2026, at 00:00 UTC, retain a 20% limit for their
+				existing 14-day refund window. Eligible renewals, upgrades, and
+				subscription restarts remain subject to the same checks; a later payment
+				does not automatically qualify for a refund.
 			</p>
 			<p>
 				If the refund option is available, select <strong>Refund</strong> on the
@@ -209,16 +264,18 @@ export default function TermsPage() {
 				upgrade, your billing cycle restarts on that day, and you receive the
 				new tier&rsquo;s full monthly allowance. Any unused allowance from the
 				cycle being replaced <strong>rolls over</strong> into the new
-				cycle&rsquo;s allowance; rolled-over allowance expires at your next
-				renewal and is not refunded, credited, or deducted from the upgrade
-				price. You may instead schedule an upgrade for your next renewal: no
-				charge is due when scheduling, you keep your current tier and allowance
-				until the renewal, and the new tier is billed from the renewal onward
-				(no allowance rolls over at renewal). <strong>Downgrades</strong> are
-				scheduled for your next renewal: you keep your current tier and its
-				allowance until the end of the period you have already paid for, the
-				lower tier is billed from the next renewal onward, and no charge or
-				refund is issued when you schedule the downgrade.
+				cycle&rsquo;s allowance; rolled-over allowance is not refunded,
+				credited, or deducted from the upgrade price, and at your next renewal
+				it is subject to the carry-over limit below. You may instead schedule an
+				upgrade for your next renewal: no charge is due when scheduling, you
+				keep your current tier and allowance until the renewal, and the new tier
+				is billed from the renewal onward (unused allowance carries over within
+				the carry-over limit below). <strong>Downgrades</strong> are scheduled
+				for your next renewal: you keep your current tier and its allowance
+				until the end of the period you have already paid for, the lower tier is
+				billed from the next renewal onward (unused allowance carries over
+				within the carry-over limit below, measured against the lower tier), and
+				no charge or refund is issued when you schedule the downgrade.
 			</p>
 			<p>
 				DevPass is intended for private, personal use by an individual developer
@@ -229,18 +286,31 @@ export default function TermsPage() {
 			</p>
 			<h3 id="october-2026-plan-changes">Allowances and limits</h3>
 			<p>
-				Each billing cycle includes a monthly allowance of 2&times; your plan
-				price, subject to the upgrade rollover rule above. A subscription that
-				started before October 15, 2026, keeps its 3&times; allowance until its
-				first renewal on or after that date.
+				Each billing cycle includes a standard monthly allowance of 2&times;
+				your plan price, plus any allowance rolled over from an upgrade or
+				carried over at renewal. A subscription that started before October 15,
+				2026, keeps its 3&times; allowance until its first renewal on or after
+				that date.
 			</p>
 			<p>
-				The daily and premium weekly percentages below use the standard monthly
-				allowance for your tier, even if your current cycle has a different
-				monthly allowance. Max includes two Reset Passes per billing cycle; Lite
-				and Pro include none.
+				<strong>Carry-over at renewal.</strong> When a paid renewal starts a new
+				billing cycle, allowance left unused in the cycle that ended is added to
+				the new cycle&rsquo;s allowance, up to {rolloverPercent} of the standard
+				monthly allowance of the tier the new cycle is billed at, including
+				after a scheduled upgrade or downgrade. The amount is recalculated at
+				every renewal from the allowance unused at that time, so carried-over
+				allowance never exceeds that limit and anything above it expires.
+				Carried-over allowance has no cash value, is not refundable or
+				transferable, and is forfeited when your subscription ends or is
+				refunded.
 			</p>
-			<div className="overflow-x-auto">
+			<p>
+				The daily and premium weekly percentages below apply to your current
+				cycle&rsquo;s monthly allowance, including any carried-over or
+				rolled-over allowance. Max includes two Reset Passes per billing cycle;
+				Lite and Pro include none.
+			</p>
+			<div className="relative overflow-x-auto">
 				<table className="w-full text-left [&_th]:px-3 [&_th]:py-2 [&_td]:px-3 [&_td]:py-2 [&_tr]:border-b [&_tr]:border-border">
 					<caption className="mb-3 text-left font-medium text-foreground">
 						DevPass allowances and Reset Pass benefits
@@ -254,40 +324,14 @@ export default function TermsPage() {
 						</tr>
 					</thead>
 					<tbody>
-						<tr>
-							<th scope="row">
-								Standard monthly allowance (provider-rate usage)
-							</th>
-							<td>$58</td>
-							<td>$158</td>
-							<td>$358</td>
-						</tr>
-						<tr>
-							<th scope="row">
-								Daily cap across all models (rolling 24 hours)
-							</th>
-							<td>8%</td>
-							<td>9%</td>
-							<td>10%</td>
-						</tr>
-						<tr>
-							<th scope="row">Premium weekly cap</th>
-							<td>10%</td>
-							<td>12%</td>
-							<td>15%</td>
-						</tr>
-						<tr>
-							<th scope="row">Price per Reset Pass</th>
-							<td>$5</td>
-							<td>$15</td>
-							<td>$45</td>
-						</tr>
-						<tr>
-							<th scope="row">Included Reset Passes per billing cycle</th>
-							<td>0</td>
-							<td>0</td>
-							<td>2</td>
-						</tr>
+						{allowanceRows.map((row) => (
+							<tr key={row.label}>
+								<th scope="row">{row.label}</th>
+								{row.values.map((value, index) => (
+									<td key={TIERS[index]}>{value}</td>
+								))}
+							</tr>
+						))}
 					</tbody>
 				</table>
 			</div>
@@ -450,7 +494,10 @@ export default function TermsPage() {
 				information — is stored to power your dashboard, usage reporting, and
 				per-tool insights. Request payloads and responses are not retained on
 				DevPass, except for stateful Responses API requests, which are stored
-				for up to 30 days so response chaining works.
+				for up to 30 days so response chaining works, and requests our content
+				filter flags for abuse, such as child sexual exploitation, sexual
+				content, or cyber abuse, which may be preserved as described in
+				Section&nbsp;6 of the Base Terms.
 			</p>
 			<hr />
 			<h2>6. Contact</h2>

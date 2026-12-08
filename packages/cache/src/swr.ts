@@ -6,7 +6,10 @@ import {
 	recordDbFailure,
 	recordDbSuccess,
 } from "./db-circuit-breaker.js";
+import { fanOutCacheInvalidation } from "./invalidation-fanout.js";
 import { redisClient } from "./redis.js";
+
+import type { Redis } from "ioredis";
 
 export const SWR_PREFIX = "swr:v2:";
 export const SWR_TABLE_INDEX_PREFIX = "swr:v2:tables:";
@@ -22,23 +25,56 @@ export const SWR_BATCH_SIZE = 500;
 // load. We instead refresh a given key's mirror at most once per throttle
 // window, collapsing the per-request pipeline to a single conditional SET.
 //
-// The throttle marker lives in Redis (not in process memory) on purpose: the
-// thing it gates — the mirror — also lives in Redis and can disappear out from
-// under us (eviction, TTL, FLUSHDB, failover). An in-memory marker would
-// desync from that and suppress re-priming for a full window even though the
-// mirror is gone, silently removing the disaster fallback. A Redis-side marker
-// is cleared by the same events that drop the mirror, so the next request
-// re-primes immediately.
+// The throttle marker lives in Redis on purpose: the thing it gates — the
+// mirror — also lives in Redis and can disappear out from under us (eviction,
+// TTL, FLUSHDB, failover). A purely in-memory marker would desync from that and
+// suppress re-priming for a full window even though the mirror is gone,
+// silently removing the disaster fallback. A Redis-side marker is cleared by
+// the same events that drop the mirror; the short local skip below bounds the
+// re-priming delay to SWR_MIRROR_LOCAL_SKIP_MS.
 export const SWR_MIRROR_WRITE_THROTTLE_SECONDS = 30;
+
+// On top of the Redis marker, each process skips the SET NX for a key it
+// checked within the last SWR_MIRROR_LOCAL_SKIP_MS. Without this every cached
+// query costs one Redis write per request (~35 per chat completion). The
+// bound: when Redis loses a mirror (eviction, flush, failover, or an
+// invalidation from another process) this process re-primes it up to
+// SWR_MIRROR_LOCAL_SKIP_MS later. Request results never depend on it.
+export const SWR_MIRROR_LOCAL_SKIP_MS = 5_000;
+// Insertion order is claim order, so expired entries sit at the front.
+const localMirrorClaims = new Map<string, number>();
+
+function rememberLocalMirrorClaim(throttleKey: string, now: number): void {
+	for (const [claimKey, claimedAt] of localMirrorClaims) {
+		if (now - claimedAt < SWR_MIRROR_LOCAL_SKIP_MS) {
+			break;
+		}
+		localMirrorClaims.delete(claimKey);
+	}
+	localMirrorClaims.delete(throttleKey);
+	localMirrorClaims.set(throttleKey, now);
+}
+
+/** Forget the per-process throttle state; the next fetch re-checks Redis. */
+export function resetSwrLocalMirrorClaims(): void {
+	localMirrorClaims.clear();
+}
 
 // Returns true if this caller won the throttle slot and should (re)write the
 // mirror. Uses SET NX so exactly one caller per window per key wins. Fails open
 // (returns true) on Redis error so an unavailable Redis never suppresses a
 // write the caller would otherwise make.
 async function claimMirrorWrite(key: string): Promise<boolean> {
+	const throttleKey = swrThrottleKey(key);
+	const now = Date.now();
+	const lastClaim = localMirrorClaims.get(throttleKey);
+	if (lastClaim !== undefined && now - lastClaim < SWR_MIRROR_LOCAL_SKIP_MS) {
+		return false;
+	}
+	rememberLocalMirrorClaim(throttleKey, now);
 	try {
 		const result = await redisClient.set(
-			swrThrottleKey(key),
+			throttleKey,
 			"1",
 			"EX",
 			SWR_MIRROR_WRITE_THROTTLE_SECONDS,
@@ -143,6 +179,7 @@ async function writeMirror<T>(
 // claimed write fails, so a transient Redis write error does not suppress the
 // mirror (and weaken the stale fallback) for the whole throttle window.
 async function releaseMirrorThrottle(key: string): Promise<void> {
+	localMirrorClaims.delete(swrThrottleKey(key));
 	try {
 		await redisClient.del(swrThrottleKey(key));
 	} catch {
@@ -259,26 +296,29 @@ export async function waitForSwrMirrorWrites(): Promise<void> {
 	}
 }
 
-export async function invalidateSwrByTables(tables: string[]): Promise<void> {
+/**
+ * Evict the SWR mirrors indexed under `tables` from one Redis. Throws on Redis
+ * errors; callers go through `invalidateSwrByTables` or, when batching it
+ * with other evictions, `fanOutCacheInvalidation`.
+ */
+export async function evictSwrMirrors(
+	client: Redis,
+	tables: string[],
+): Promise<void> {
 	if (tables.length === 0) {
 		return;
 	}
-	try {
-		const allKeysToDelete = new Set<string>();
-		for (const table of tables) {
-			const members = await redisClient.smembers(tableIndexKey(table));
-			for (const member of members) {
-				allKeysToDelete.add(member);
-			}
-		}
+	const allKeysToDelete = new Set<string>();
+	// Issued together so auto-pipelining sends them in one round trip, which
+	// matters for a cross-region fan-out host.
+	const memberSets = await Promise.all(
+		tables.map(async (table) => await client.smembers(tableIndexKey(table))),
+	);
+	for (const member of memberSets.flat()) {
+		allKeysToDelete.add(member);
+	}
 
-		if (allKeysToDelete.size === 0) {
-			for (const table of tables) {
-				await redisClient.del(tableIndexKey(table));
-			}
-			return;
-		}
-
+	if (allKeysToDelete.size > 0) {
 		// Also drop the write-throttle markers for the invalidated keys so the
 		// next fetch repopulates the mirror immediately instead of waiting out
 		// the throttle window.
@@ -292,18 +332,32 @@ export async function invalidateSwrByTables(tables: string[]): Promise<void> {
 		for (let i = 0; i < allUnlinkKeys.length; i += SWR_BATCH_SIZE) {
 			const batch = allUnlinkKeys.slice(i, i + SWR_BATCH_SIZE);
 			if (batch.length > 0) {
-				await redisClient.unlink(...batch);
+				await client.unlink(...batch);
 			}
 		}
+	}
 
-		for (const table of tables) {
-			await redisClient.del(tableIndexKey(table));
-		}
+	await client.del(...tables.map(tableIndexKey));
+}
+
+export async function invalidateSwrByTables(tables: string[]): Promise<void> {
+	if (tables.length === 0) {
+		return;
+	}
+	try {
+		await fanOutCacheInvalidation(
+			"swr.invalidateByTables",
+			redisClient,
+			async (client) => await evictSwrMirrors(client, tables),
+		);
 	} catch (error) {
 		logger.error(
 			"Error invalidating SWR mirrors by tables",
 			error instanceof Error ? error : new Error(String(error)),
 			{ tables },
 		);
+	} finally {
+		// Re-prime the invalidated mirrors from this process on the next fetch.
+		resetSwrLocalMirrorClaims();
 	}
 }

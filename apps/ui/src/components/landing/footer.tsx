@@ -3,6 +3,7 @@ import Link from "next/link";
 
 import Newsletter from "@/components/landing/newsletter";
 import { getConfig } from "@/lib/config-server";
+import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
 import { XIcon } from "@/lib/icons/XIcon";
 import { listedProviders } from "@/lib/providers-catalog";
 
@@ -124,6 +125,15 @@ export default function Footer() {
 								</li>
 								<li>
 									<Link
+										href="/products/image-generation"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch={true}
+									>
+										Image Generation
+									</Link>
+								</li>
+								<li>
+									<Link
 										href="/models"
 										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
 										prefetch={true}
@@ -142,11 +152,28 @@ export default function Footer() {
 								</li>
 								<li>
 									<Link
+										href="/status"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch={true}
+									>
+										Provider status
+									</Link>
+								</li>
+								<li>
+									<Link
 										href="/rankings"
 										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
 										prefetch={true}
 									>
 										Rankings
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/state-of-llm-usage"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+									>
+										State of LLM Usage
 									</Link>
 								</li>
 								<li>
@@ -212,6 +239,17 @@ export default function Footer() {
 										Enterprise
 									</Link>
 								</li>
+								{isEuEndpointEnabled() && (
+									<li>
+										<Link
+											href="/eu"
+											className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+											prefetch={true}
+										>
+											EU data residency
+										</Link>
+									</li>
+								)}
 							</ul>
 						</div>
 
@@ -342,6 +380,49 @@ export default function Footer() {
 										prefetch
 									>
 										Copilot Cost Calculator
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/token-counter"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch
+									>
+										Token Counter
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/context-window-checker"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch
+									>
+										Context Window Checker
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/glossary"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch
+									>
+										Glossary
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/savings-audit"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+									>
+										Savings Audit
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/badges"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+									>
+										Status & Pricing Badges
 									</Link>
 								</li>
 								<li>
@@ -742,6 +823,33 @@ export default function Footer() {
 								</li>
 								<li>
 									<Link
+										href="/models/cyber-security"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch={true}
+									>
+										Best for Cyber Security
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/models/reverse-engineering"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch={true}
+									>
+										Best for Reverse Engineering
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/models/healthcare"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch={true}
+									>
+										Best for Healthcare
+									</Link>
+								</li>
+								<li>
+									<Link
 										href="/models/long-context"
 										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
 										prefetch={true}
@@ -765,6 +873,15 @@ export default function Footer() {
 										prefetch={true}
 									>
 										Open Source
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/models/eu"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch={true}
+									>
+										EU-hosted
 									</Link>
 								</li>
 							</ul>

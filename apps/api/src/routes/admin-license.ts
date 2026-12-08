@@ -1,10 +1,14 @@
-import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { OpenAPIHono } from "@hono/zod-openapi";
 import { z } from "zod";
 
 import { adminAuthMiddleware } from "@/middleware/admin.js";
+import { createRoute } from "@/utils/create-route.js";
 
 import { and, countDistinct, db, eq, tables } from "@llmgateway/db";
-import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
+import {
+	ENTERPRISE_FEATURES,
+	getEnterpriseLicenseStatus,
+} from "@llmgateway/shared/enterprise-license";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -39,6 +43,8 @@ const getLicense = createRoute({
 						maxSeats: z.number().int().nullable(),
 						seatsUsed: z.number().int(),
 						seatsRemaining: z.number().int().nullable(),
+						// Enterprise features the licence grants.
+						features: z.array(z.enum(ENTERPRISE_FEATURES)),
 					}),
 				},
 			},
@@ -86,5 +92,6 @@ adminLicense.openapi(getLicense, async (c) => {
 			license.maxSeats === null
 				? null
 				: Math.max(0, license.maxSeats - seatsUsed),
+		features: license.features,
 	});
 });

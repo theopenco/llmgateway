@@ -1,6 +1,5 @@
 "use client";
 import { useQueryClient } from "@tanstack/react-query";
-import { usePostHog } from "posthog-js/react";
 import React, { useMemo, useState } from "react";
 
 import { Button } from "@/lib/components/button";
@@ -22,8 +21,11 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { Switch } from "@/lib/components/switch";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
+import { usePostHog } from "@/lib/posthog";
 
 import {
 	providers,
@@ -33,6 +35,8 @@ import {
 	type ProviderDefinition,
 } from "@llmgateway/models";
 import {
+	CLOUDFLARE_ACCOUNT_ID_MESSAGE,
+	CLOUDFLARE_ACCOUNT_ID_REGEX,
 	getProviderModelIds,
 	isProviderHostnameLabel,
 	PROVIDER_HOSTNAME_LABEL_MESSAGE,
@@ -62,6 +66,7 @@ export function CreateProviderKeyDialog({
 	);
 	const [baseUrl, setBaseUrl] = useState("");
 	const [customName, setCustomName] = useState("");
+	const [forwardCacheControl, setForwardCacheControl] = useState(true);
 	const [token, setToken] = useState("");
 	const [description, setDescription] = useState("");
 	const [azureResource, setAzureResource] = useState("");
@@ -71,10 +76,8 @@ export function CreateProviderKeyDialog({
 	>("ai-foundry");
 	const [azureValidationModel, setAzureValidationModel] =
 		useState("gpt-4o-mini");
-	const [azureAiFoundryResource, setAzureAiFoundryResource] = useState("");
 	const [azureAnthropicResource, setAzureAnthropicResource] = useState("");
-	const [azureAiFoundryApiVersion, setAzureAiFoundryApiVersion] =
-		useState("2024-05-01-preview");
+	const [cloudflareAccountId, setCloudflareAccountId] = useState("");
 	const [selectedRegion, setSelectedRegion] = useState("");
 	const [alibabaWorkspaceId, setAlibabaWorkspaceId] = useState("");
 	const [googleVertexProjectId, setGoogleVertexProjectId] = useState("");
@@ -129,7 +132,8 @@ export function CreateProviderKeyDialog({
 				: selectedProviderDef?.regionConfig?.defaultRegion)) ??
 		"";
 
-	// Regions with a workspace-dedicated host (Alibaba Frankfurt) offer the
+	// Regions with a workspace-dedicated host (Alibaba Frankfurt, Hong Kong,
+	// Tokyo) offer the
 	// field so a credential can use its own endpoint instead of the shared,
 	// trial-grade one. It is only mandatory where no shared host exists.
 	const workspaceIdRegion =
@@ -148,7 +152,10 @@ export function CreateProviderKeyDialog({
 	// Exclude the gateway itself and stealth providers (no default base URL):
 	// users can't configure a stealth provider key because the platform behind
 	// it is undisclosed, so hide them from the selector entirely.
-	const isEnterprise = selectedOrganization.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"custom_providers",
+	);
 	const availableProviders = providerChoices
 		.filter(
 			(provider) =>
@@ -238,6 +245,7 @@ export function CreateProviderKeyDialog({
 			organizationId: string;
 			usageLimit?: string;
 			allowedModels?: string[];
+			forwardCacheControl?: boolean;
 		} = {
 			provider: selectedProvider,
 			token: trimmedToken,
@@ -254,6 +262,9 @@ export function CreateProviderKeyDialog({
 		}
 		if (selectedProvider === "custom" && customName) {
 			payload.name = customName;
+		}
+		if (selectedProvider === "custom") {
+			payload.forwardCacheControl = forwardCacheControl;
 		}
 		// A custom provider's models live in the organization's own catalogue, so
 		// there is nothing for a canonical-id restriction to match; the API rejects
@@ -325,32 +336,6 @@ export function CreateProviderKeyDialog({
 			};
 		}
 
-		if (selectedProvider === "azure-ai-foundry") {
-			if (!azureAiFoundryResource) {
-				toast({
-					title: "Error",
-					description: "Azure AI Foundry resource name is required",
-					variant: "destructive",
-				});
-				return;
-			}
-			if (!isProviderHostnameLabel(azureAiFoundryResource)) {
-				toast({
-					title: "Error",
-					description: `Resource name: ${PROVIDER_HOSTNAME_LABEL_MESSAGE}`,
-					variant: "destructive",
-				});
-				return;
-			}
-			payload.options = {
-				...payload.options,
-				azure_ai_foundry_resource: azureAiFoundryResource,
-				...(azureAiFoundryApiVersion
-					? { azure_ai_foundry_api_version: azureAiFoundryApiVersion }
-					: {}),
-			};
-		}
-
 		if (selectedProvider === "azure-anthropic") {
 			if (!azureAnthropicResource) {
 				toast({
@@ -371,6 +356,22 @@ export function CreateProviderKeyDialog({
 			payload.options = {
 				...payload.options,
 				azure_anthropic_resource: azureAnthropicResource,
+			};
+		}
+
+		if (selectedProvider === "cloudflare") {
+			const accountId = cloudflareAccountId.trim().toLowerCase();
+			if (!CLOUDFLARE_ACCOUNT_ID_REGEX.test(accountId)) {
+				toast({
+					title: "Error",
+					description: CLOUDFLARE_ACCOUNT_ID_MESSAGE,
+					variant: "destructive",
+				});
+				return;
+			}
+			payload.options = {
+				...payload.options,
+				cloudflare_account_id: accountId,
 			};
 		}
 
@@ -401,7 +402,7 @@ export function CreateProviderKeyDialog({
 						description: "The provider key has been validated and saved.",
 					});
 					void queryClient.invalidateQueries({ queryKey });
-					setOpen(false);
+					handleClose();
 				},
 				onError: (error: unknown) => {
 					setIsValidating(false);
@@ -443,14 +444,15 @@ export function CreateProviderKeyDialog({
 			setSelectedProvider(preselectedProvider ?? "");
 			setBaseUrl("");
 			setCustomName("");
+			setForwardCacheControl(true);
 			setToken("");
 			setDescription("");
 			setAzureResource("");
+			setAzureAnthropicResource("");
 			setAzureApiVersion("2024-10-21");
 			setAzureDeploymentType("ai-foundry");
 			setAzureValidationModel("gpt-4o-mini");
-			setAzureAiFoundryResource("");
-			setAzureAiFoundryApiVersion("2024-05-01-preview");
+			setCloudflareAccountId("");
 			setSelectedRegion("");
 			setAlibabaWorkspaceId("");
 			setGoogleVertexProjectId("");
@@ -461,7 +463,10 @@ export function CreateProviderKeyDialog({
 	};
 
 	return (
-		<Dialog open={open} onOpenChange={setOpen}>
+		<Dialog
+			open={open}
+			onOpenChange={(next) => (next ? setOpen(true) : handleClose())}
+		>
 			<DialogTrigger asChild>{children}</DialogTrigger>
 			<DialogContent className="sm:max-w-[500px]">
 				<DialogHeader>
@@ -652,47 +657,6 @@ export function CreateProviderKeyDialog({
 								</>
 							)}
 
-							{selectedProvider === "azure-ai-foundry" && (
-								<>
-									<div className="space-y-2">
-										<Label htmlFor="azure-ai-foundry-resource">
-											Resource Name
-										</Label>
-										<Input
-											id="azure-ai-foundry-resource"
-											type="text"
-											placeholder="my-resource"
-											value={azureAiFoundryResource}
-											onChange={(e) =>
-												setAzureAiFoundryResource(e.target.value)
-											}
-											required
-										/>
-										<p className="text-sm text-muted-foreground">
-											Your Azure AI Foundry resource name from the base URL:
-											https://&lt;resource-name&gt;.services.ai.azure.com
-										</p>
-									</div>
-									<div className="space-y-2">
-										<Label htmlFor="azure-ai-foundry-api-version">
-											API Version
-										</Label>
-										<Input
-											id="azure-ai-foundry-api-version"
-											type="text"
-											placeholder="2024-05-01-preview"
-											value={azureAiFoundryApiVersion}
-											onChange={(e) =>
-												setAzureAiFoundryApiVersion(e.target.value)
-											}
-										/>
-										<p className="text-sm text-muted-foreground">
-											Azure AI Foundry API version (default: 2024-05-01-preview)
-										</p>
-									</div>
-								</>
-							)}
-
 							{selectedProvider === "azure-anthropic" && (
 								<div className="space-y-2">
 									<Label htmlFor="azure-anthropic-resource">
@@ -709,6 +673,23 @@ export function CreateProviderKeyDialog({
 									<p className="text-sm text-muted-foreground">
 										Your Microsoft Foundry resource name from the base URL:
 										https://&lt;resource-name&gt;.services.ai.azure.com
+									</p>
+								</div>
+							)}
+
+							{selectedProvider === "cloudflare" && (
+								<div className="space-y-2">
+									<Label htmlFor="cloudflare-account-id">Account ID</Label>
+									<Input
+										id="cloudflare-account-id"
+										type="text"
+										placeholder="0123456789abcdef0123456789abcdef"
+										value={cloudflareAccountId}
+										onChange={(e) => setCloudflareAccountId(e.target.value)}
+										required
+									/>
+									<p className="text-sm text-muted-foreground">
+										The 32-character account ID from your Cloudflare dashboard.
 									</p>
 								</div>
 							)}
@@ -843,6 +824,23 @@ export function CreateProviderKeyDialog({
 											onChange={(e) => setBaseUrl(e.target.value)}
 											required
 										/>
+									</div>
+									<div className="flex items-start gap-3">
+										<Switch
+											id="custom-forward-cache-control"
+											checked={forwardCacheControl}
+											onCheckedChange={setForwardCacheControl}
+										/>
+										<div className="space-y-1">
+											<Label htmlFor="custom-forward-cache-control">
+												Forward prompt-cache markers
+											</Label>
+											<p className="text-sm text-muted-foreground">
+												Sends your requests' <code>cache_control</code> markers
+												to this provider instead of stripping them. Turn off if
+												its API rejects unknown fields.
+											</p>
+										</div>
 									</div>
 								</>
 							)}

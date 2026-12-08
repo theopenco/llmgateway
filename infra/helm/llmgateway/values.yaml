@@ -8,6 +8,11 @@ fullnameOverride: ""
 # -- Use an existing Kubernetes Secret instead of creating one (must contain all required keys)
 existingSecret: ""
 
+# Operator project key for Airside inference; inject only into API and worker.
+airsideVerification:
+  existingSecret: ""
+  apiKeyKey: AIRSIDE_GATEWAY_API_KEY
+
 # =============================================================================
 # Global settings
 # =============================================================================
@@ -50,7 +55,7 @@ urls:
 # =============================================================================
 auth:
   # -- (required) Secret used for signing auth tokens (32+ characters)
-  authSecret: "change-me-to-a-random-32-char-secret"
+  authSecret: ""
   # -- (required) HMAC secret for hashing API keys and deriving the BYOK
   # encryption-at-rest data key
   gatewayApiKeyHashSecret: "change-me-to-a-random-secret"
@@ -144,18 +149,29 @@ gateway:
     gatewayTimeoutMs: 1500000
     aiStreamingTimeoutMs: 1200000
     aiTimeoutMs: 600000
+    imageFetchTimeoutMs: 15000
     keepAliveTimeoutS: 620
     shutdownGracePeriodMs: 480000
-    healthCheckSkipDatabase: ""
-    healthCheckTimeoutMs: 15000
     maxStreamingBufferMb: 50
     # Upstream dispatcher tuning for the gateway→provider hop. Both default in
     # code (300s DNS cache, 60s keep-alive); set here only to override.
     upstreamDnsCacheTtlMs: ""
     upstreamKeepaliveTimeoutMs: ""
+    # Offer providers only post-quantum hybrid TLS key exchanges. Providers
+    # without one become unreachable and routing falls back to the others.
+    upstreamTlsPostQuantumOnly: false
   # Hard deadline for pod shutdown; caps every in-process drain above. Defaults
-  # to 120s, or realtime.config.maxSessionSeconds + 120 when realtime.enabled.
-  # Set explicitly only to override that.
+  # to config.shutdownGracePeriodMs (or a literal extraEnv
+  # SHUTDOWN_GRACE_PERIOD_MS, which overrides it) + 120s (600s), or
+  # realtime.config.maxSessionSeconds + 120 when realtime.enabled and longer.
+  # The gateway drains HTTP requests until shutdownGracePeriodMs, then
+  # interrupts background responses still running; the remaining time lets the
+  # chat handler bill those calls and store the responses as failed. Set it
+  # explicitly only to override that, and keep it at least the longer drain
+  # plus 60s (plus any preStop sleep), in seconds: shutdownGracePeriodMs /
+  # 1000 + 60, or, when realtime.enabled, realtime.config.maxSessionSeconds +
+  # 120 if longer (realtime drains for maxSessionSeconds + 60; 3,720 with the
+  # defaults).
   terminationGracePeriodSeconds: ""
   # -- Per-organization rate-limit, spend-cap and top-up-velocity overrides, as
   # raw env vars, e.g. GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM,
@@ -464,6 +480,8 @@ externalStorageRedis:
   host: ""
   port: 6379
   password: ""
+  # -- Connect over TLS 1.3
+  tls: false
 
 # =============================================================================
 # Ingress
@@ -510,8 +528,6 @@ llmProviders:
   # LLM_MISTRAL_API_KEY: ""
   # LLM_PERPLEXITY_API_KEY: ""
   # LLM_TOGETHER_AI_API_KEY: ""
-  # LLM_SCX_AI_API_KEY: ""
-  # LLM_RANOAI_API_KEY: ""
   # LLM_BAIDU_API_KEY: ""
   # LLM_ALIBABA_API_KEY: ""
   # LLM_NEBIUS_API_KEY: ""
@@ -522,7 +538,6 @@ llmProviders:
   # LLM_AWS_MANTLE_API_KEY: ""
   # LLM_AZURE_API_KEY: ""
   # LLM_INFERENCE_NET_API_KEY: ""
-  # LLM_NANO_GPT_API_KEY: ""
 
 # =============================================================================
 # Stripe / Billing (optional)
@@ -549,7 +564,6 @@ billing:
 # =============================================================================
 email:
   resendApiKey: ""
-  resendAudienceId: ""
 
 # =============================================================================
 # Notifications (optional)

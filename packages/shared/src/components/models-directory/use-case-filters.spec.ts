@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { applyCategoryFilter } from "./model-category-filters";
+import { applyCategoryFilter, isTextOutput } from "./model-category-filters";
 import {
 	applyUseCaseFilter,
 	getExcludedCapabilityKeys,
@@ -129,6 +129,7 @@ describe("use case per-row re-check in the flatten loop", () => {
 				jsonOutput: false,
 				jsonOutputSchema: false,
 				webSearch: false,
+				batch: false,
 				discounted: false,
 			},
 			category,
@@ -299,6 +300,7 @@ describe("providerRowPassesFilters: full production row-filter path", () => {
 				jsonOutput: false,
 				jsonOutputSchema: false,
 				webSearch: false,
+				batch: false,
 				discounted: false,
 			},
 		};
@@ -537,9 +539,16 @@ describe("category → capability implication tables", () => {
 
 		test("curated and price-based category pages imply nothing", () => {
 			expect(getImpliedCapabilityKeys(null, "coding")).toEqual([]);
+			expect(getImpliedCapabilityKeys(null, "cyber-security")).toEqual([]);
+			expect(getImpliedCapabilityKeys(null, "reverse-engineering")).toEqual([]);
 			expect(getImpliedCapabilityKeys(null, "cheapest")).toEqual([]);
 			expect(getImpliedCapabilityKeys(null, "long-context")).toEqual([]);
 			expect(getImpliedCapabilityKeys(null, "text")).toEqual([]);
 		});
 	});
+});
+
+test("text output excludes audio-only models while preserving text and audio", () => {
+	expect(isTextOutput(["audio"])).toBe(false);
+	expect(isTextOutput(["text", "audio"])).toBe(true);
 });

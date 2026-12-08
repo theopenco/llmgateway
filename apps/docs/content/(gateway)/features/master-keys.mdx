@@ -1,12 +1,12 @@
 ---
 title: Master Keys
-description: Provision projects, gateway API keys, and custom providers/models — and pull per-member usage and cost data — programmatically with org-scoped bearer tokens (Enterprise only)
+description: Provision projects, gateway API keys, member and team budgets, and custom providers/models — and pull per-member usage and cost data — programmatically with org-scoped bearer tokens (Enterprise only)
 icon: KeyRound
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-Master keys are org-scoped bearer tokens that let you create projects, gateway API keys, IAM rules (both per key and per organization member), and your organization's custom providers and custom models programmatically — without going through the dashboard. They are intended for server-to-server provisioning (e.g. multi-tenant onboarding from your own backend).
+Master keys are org-scoped bearer tokens that let you create projects, gateway API keys, IAM rules (both per key and per organization member), [member and team budgets](#member-and-team-budgets), and your organization's custom providers and custom models programmatically — without going through the dashboard. They are intended for server-to-server provisioning (e.g. multi-tenant onboarding from your own backend).
 
 They also expose [usage and cost reporting](#usage-and-cost-reporting), so you can pull per-member and per-model spend into your own dashboards, data warehouse, or chargeback process.
 
@@ -24,7 +24,7 @@ They also expose [usage and cost reporting](#usage-and-cost-reporting), so you c
 
 ## Limits
 
-- Maximum **10 active master keys per organization**.
+- Maximum **10 master keys per organization**, counting active and inactive keys — only deleting a key frees a slot.
 - Programmatic project and API-key creation enforces the same per-org and per-project limits as the dashboard flow.
 
 ## Managing master keys
@@ -43,7 +43,7 @@ All programmatic endpoints live under `/v1/master/*` and require a master key in
 Authorization: Bearer llmgmk_...
 ```
 
-A request with a missing, invalid, inactive, or non-enterprise master key receives a 401 / 403 response.
+A request with a missing, invalid, inactive, or non-enterprise master key receives a 401 / 403 response. A master key is also rejected with `403` when its creator is no longer an owner or admin of the organization (keys are effectively revoked on demotion) or when the organization has been deactivated or deleted.
 
 ## Endpoints
 
@@ -71,12 +71,21 @@ Response (200):
 			"cacheDurationSeconds": 60,
 			"mode": "hybrid",
 			"status": "active",
+			"usageLimit": "500.00",
+			"periodUsageLimit": "50.00",
+			"periodUsageDurationValue": 1,
+			"periodUsageDurationUnit": "week",
+			"usage": "123.45",
+			"currentPeriodUsage": "12.5",
+			"currentPeriodStartedAt": "...",
 			"createdAt": "...",
 			"updatedAt": "..."
 		}
 	]
 }
 ```
+
+Every project response carries its [project budget](/features/project-budgets): the four limit fields (`null` when unset), `usage` (all-time spend), `currentPeriodUsage` (spend in the current period window, `"0"` without a period limit) and `currentPeriodStartedAt` (start of that window).
 
 ### Create a project
 
@@ -95,12 +104,14 @@ curl -X POST https://internal.llmgateway.io/v1/master/projects \
 
 Body parameters:
 
-| Field                  | Type                                             | Description                |
-| ---------------------- | ------------------------------------------------ | -------------------------- |
-| `name`                 | string                                           | Project name (1–255 chars) |
-| `cachingEnabled`       | boolean (optional)                               | Default `false`            |
-| `cacheDurationSeconds` | number (optional)                                | 10–31536000, default 60    |
-| `mode`                 | `"api-keys" \| "credits" \| "hybrid"` (optional) | Default `"hybrid"`         |
+| Field                      | Type                                             | Description                                                       |
+| -------------------------- | ------------------------------------------------ | ----------------------------------------------------------------- |
+| `name`                     | string                                           | Project name (1–255 chars)                                        |
+| `cachingEnabled`           | boolean (optional)                               | Default `false`                                                   |
+| `cacheDurationSeconds`     | number (optional)                                | 10–31536000, default 60                                           |
+| `providerCacheControlMode` | `"auto" \| "passthrough" \| "off"` (optional)    | [Provider cache writes](/features/caching/provider-cache-control) |
+| `providerCacheAutoTtl`     | `"5m" \| "1h"` (optional)                        | TTL for auto-injected cache markers                               |
+| `mode`                     | `"api-keys" \| "credits" \| "hybrid"` (optional) | Default `"hybrid"`                                                |
 
 Response (201): the created project.
 
@@ -123,14 +134,33 @@ curl -X PATCH https://internal.llmgateway.io/v1/master/projects/proj_... \
 
 Body parameters (all optional, at least one required):
 
-| Field                      | Type                                  | Description                                                       |
-| -------------------------- | ------------------------------------- | ----------------------------------------------------------------- |
-| `name`                     | string                                | 1–255 chars                                                       |
-| `cachingEnabled`           | boolean                               |                                                                   |
-| `cacheDurationSeconds`     | number                                | 10–31536000                                                       |
-| `providerCacheControlMode` | `"auto" \| "passthrough" \| "off"`    | [Provider cache writes](/features/caching/provider-cache-control) |
-| `mode`                     | `"api-keys" \| "credits" \| "hybrid"` |                                                                   |
-| `status`                   | `"active" \| "inactive"`              | Toggle the project without deleting                               |
+| Field                      | Type                                   | Description                                                       |
+| -------------------------- | -------------------------------------- | ----------------------------------------------------------------- |
+| `name`                     | string                                 | 1–255 chars                                                       |
+| `cachingEnabled`           | boolean                                |                                                                   |
+| `cacheDurationSeconds`     | number                                 | 10–31536000                                                       |
+| `providerCacheControlMode` | `"auto" \| "passthrough" \| "off"`     | [Provider cache writes](/features/caching/provider-cache-control) |
+| `providerCacheAutoTtl`     | `"5m" \| "1h"`                         | TTL for auto-injected cache markers                               |
+| `mode`                     | `"api-keys" \| "credits" \| "hybrid"`  |                                                                   |
+| `status`                   | `"active" \| "inactive"`               | Toggle the project without deleting                               |
+| `usageLimit`               | string \| null                         | All-time [project budget](/features/project-budgets) in USD       |
+| `periodUsageLimit`         | string \| null                         | Recurring budget in USD per period                                |
+| `periodUsageDurationValue` | number \| null                         | Required if `periodUsageLimit` is set                             |
+| `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` | Required if `periodUsageLimit` is set                             |
+
+Budget fields follow the same rules as API key limits; `null` clears a limit. Set a recurring budget:
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/projects/proj_... \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "usageLimit": "500.00",
+    "periodUsageLimit": "50.00",
+    "periodUsageDurationValue": 1,
+    "periodUsageDurationUnit": "week"
+  }'
+```
 
 Response (200): the updated project. It carries both `providerCacheControlMode` and the older `providerCacheControlEnabled` boolean, which reports `false` only for `"off"`.
 
@@ -175,7 +205,7 @@ Response (200):
 			"projectName": "Customer ACME",
 			"createdBy": "usr_...",
 			"createdByEmail": "member@example.com",
-			"maskedToken": "llmgtwy_...abcd",
+			"maskedToken": "llmgtwy_AbCd•••••",
 			"usageLimit": "100.00",
 			"usage": "42.13",
 			"periodUsageLimit": "10.00",
@@ -184,6 +214,7 @@ Response (200):
 			"currentPeriodUsage": "3.50",
 			"currentPeriodStartedAt": "2025-01-15T00:00:00.000Z",
 			"currentPeriodResetAt": "2025-01-16T00:00:00.000Z",
+			"expiresAt": "2030-01-01T00:00:00.000Z",
 			"createdAt": "...",
 			"updatedAt": "..."
 		}
@@ -203,6 +234,7 @@ Limit and usage fields:
 | `currentPeriodUsage`       | Spend accrued in the current window (`"0"` when unconfigured or the window lapsed) |
 | `currentPeriodStartedAt`   | When the current window began (`null` when unconfigured or lapsed)                 |
 | `currentPeriodResetAt`     | When the windowed limit resets (`null` when unconfigured or lapsed)                |
+| `expiresAt`                | When the key expires (`null` when it never expires)                                |
 
 The plain token is never returned by this endpoint — only a masked form for identification.
 
@@ -229,7 +261,7 @@ Response (200):
 		"projectName": "Customer ACME",
 		"createdBy": "usr_...",
 		"createdByEmail": "member@example.com",
-		"maskedToken": "llmgtwy_...abcd",
+		"maskedToken": "llmgtwy_AbCd•••••",
 		"usageLimit": "100.00",
 		"usage": "42.13",
 		"periodUsageLimit": "10.00",
@@ -238,6 +270,7 @@ Response (200):
 		"currentPeriodUsage": "3.50",
 		"currentPeriodStartedAt": "2025-01-15T00:00:00.000Z",
 		"currentPeriodResetAt": "2025-01-16T00:00:00.000Z",
+		"expiresAt": "2030-01-01T00:00:00.000Z",
 		"createdAt": "...",
 		"updatedAt": "..."
 	}
@@ -254,7 +287,8 @@ curl -X POST https://internal.llmgateway.io/v1/master/keys \
   -H "Content-Type: application/json" \
   -d '{
     "projectId": "proj_...",
-    "description": "Customer ACME — production key"
+    "description": "Customer ACME — production key",
+    "expiresAt": "2030-01-01T00:00:00Z"
   }'
 ```
 
@@ -268,6 +302,7 @@ Body parameters:
 | `periodUsageLimit`         | string (optional)                                 | Recurring period usage limit                 |
 | `periodUsageDurationValue` | number (optional)                                 | Required if `periodUsageLimit` is set        |
 | `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` (optional) | Required if `periodUsageLimit` is set        |
+| `expiresAt`                | ISO 8601 datetime \| null (optional)              | When the key expires; omit for no expiry     |
 
 <Callout type="warning">
 	The created gateway API key's plain token is returned in the response **only
@@ -285,11 +320,16 @@ Response (201):
 		"status": "active",
 		"projectId": "proj_...",
 		"createdBy": "usr_...",
+		"expiresAt": "2030-01-01T00:00:00.000Z",
 		"createdAt": "...",
 		"updatedAt": "..."
 	}
 }
 ```
+
+API-key create and update requests also accept `providerCompliancePolicy`: a [compliance policy](/features/compliance#api-key-policies) object, or `null` to remove key-specific settings. Key responses include the saved policy. Enabled organization policies remain mandatory; key policies can only add restrictions.
+
+`expiresAt` must be in the future. The gateway rejects an expired key at once, and a background job marks it inactive. When the organization sets a [maximum key lifetime](/features/api-keys#maximum-key-lifetime) of _N_ days, an omitted or `null` `expiresAt` defaults to _N_ days from now, and a later one is rejected with a `400`.
 
 ### Update a gateway API key
 
@@ -317,15 +357,49 @@ Body parameters (all optional, at least one required):
 | `periodUsageLimit`         | string \| null                         | Recurring period limit (null to clear) |
 | `periodUsageDurationValue` | number \| null                         | Required if `periodUsageLimit` is set  |
 | `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` | Required if `periodUsageLimit` is set  |
+| `expiresAt`                | ISO 8601 datetime \| null              | New expiry (null removes it)           |
 
 Response (200): the updated API key, including its configured limits, consumed `usage` / `currentPeriodUsage`, and the `currentPeriodResetAt` window-reset time (same fields as the [list endpoint](#list-gateway-api-keys)). The plain token is **not** included — it is only returned at creation.
 
-<Callout type="info">
-	Two dashboard-only key features have no master API equivalent yet: [expiration
-	(TTL)](/features/api-keys#expiration-ttl) and [rolling a key's
-	secret](/features/api-keys#rotating-rolling-api-keys). To replace a key
-	programmatically, create a new one and delete the old one once your clients
-	have switched over.
+Reactivating a key (`"status": "active"` on an inactive key) whose expiry has passed requires, in the same request, a future `expiresAt` or `null` to remove the expiry. Under a [maximum key lifetime](/features/api-keys#maximum-key-lifetime) of _N_ days, `expiresAt` cannot be `null` or more than _N_ days away, and reactivation requires an expiry within that window. An expiry-only change is audit-logged as `api_key.update_status`; when the same request changes limits or the description, the expiry change is recorded in that event (`api_key.update_limit` or `api_key.update_description`). Use a date within your organization's maximum lifetime in the examples below.
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/keys/ak_... \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "status": "active", "expiresAt": "2030-01-01T00:00:00Z" }'
+```
+
+### Roll a gateway API key
+
+`POST /v1/master/keys/{id}/roll`
+
+Replaces the key's secret in place, like [rolling in the dashboard](/features/api-keys#rotating-rolling-api-keys). The old secret stops working immediately; name, limits, usage, IAM rules, compliance policy and expiry are kept. Recorded in the audit log as `api_key.roll`. The managed Lounge key cannot be rolled.
+
+```bash
+curl -X POST https://internal.llmgateway.io/v1/master/keys/ak_.../roll \
+  -H "Authorization: Bearer $MASTER_KEY"
+```
+
+Response (200): the key with the same fields as the [get endpoint](#get-a-gateway-api-key), plus the new plain `token`.
+
+```json
+{
+	"apiKey": {
+		"id": "ak_...",
+		"token": "llmgtwy_...",
+		"description": "Customer ACME — production key",
+		"status": "active",
+		"maskedToken": "llmgtwy_XyZw•••••",
+		"expiresAt": "2030-01-01T00:00:00.000Z",
+		"...": "..."
+	}
+}
+```
+
+<Callout type="warning">
+	The new token is returned **only once**. Update every client that used the old
+	secret.
 </Callout>
 
 ### Delete a gateway API key
@@ -701,6 +775,163 @@ Response (200):
 { "message": "Member IAM rule deleted successfully" }
 ```
 
+## Member and team budgets
+
+Manage the same spend and key limits as the dashboard's [member budgets and team policy](/learn/team). For developers, the organization's default developer budget fills any field the member leaves unset; an explicit member value replaces the default. The member's team budget and each API key's own limits apply as additional ceilings. Each change evicts the gateway's cached budget and applies once the gateway next reads it. Changes are recorded in the [audit log](/learn/audit-logs) as `team_member.budget_update` or `organization_team.budget_update`, attributed to the master key's creator.
+
+Both resources use the same budget fields:
+
+| Field                      | Type                                           | Description                                                    |
+| -------------------------- | ---------------------------------------------- | -------------------------------------------------------------- |
+| `maxApiKeys`               | integer ≥ 0 \| null                            | Maximum active API keys per developer                          |
+| `usageLimit`               | string \| null                                 | Lifetime spend limit in USD, e.g. `"250.00"`                   |
+| `periodUsageLimit`         | string \| null                                 | Recurring spend limit in USD                                   |
+| `periodUsageDurationValue` | integer \| null                                | Window length: up to 8760 hours, 365 days, 52 weeks, 12 months |
+| `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` \| null | Window unit                                                    |
+
+`PATCH` bodies are partial: omitted fields are kept, `null` clears a limit, and at least one field is required. The recurring limit needs all three `period*` fields; `periodUsageLimit: null` with the duration fields omitted or `null` clears the whole recurring limit. Invalid values return `400` without changing anything.
+
+### Get a member budget
+
+`GET /v1/master/members/{member}/budget`
+
+`{member}` is a membership id or email address, as for [member IAM rules](#member-iam-rules).
+
+```bash
+curl https://internal.llmgateway.io/v1/master/members/jane@example.com/budget \
+  -H "Authorization: Bearer $MASTER_KEY"
+```
+
+Response (200):
+
+```json
+{
+	"member": {
+		"id": "uo_...",
+		"userId": "user_...",
+		"email": "jane@example.com",
+		"role": "developer",
+		"team": { "id": "team_...", "name": "Inference" }
+	},
+	"budget": {
+		"maxApiKeys": null,
+		"usageLimit": "250.00",
+		"periodUsageLimit": "50.00",
+		"periodUsageDurationValue": 1,
+		"periodUsageDurationUnit": "month"
+	},
+	"effectiveBudget": {
+		"maxApiKeys": 3,
+		"usageLimit": "250.00",
+		"periodUsageLimit": "50.00",
+		"periodUsageDurationValue": 1,
+		"periodUsageDurationUnit": "month"
+	},
+	"teamBudget": {
+		"maxApiKeys": null,
+		"usageLimit": "1000.00",
+		"periodUsageLimit": null,
+		"periodUsageDurationValue": null,
+		"periodUsageDurationUnit": null
+	},
+	"spend": {
+		"lifetime": 112.4,
+		"currentPeriods": [
+			{ "durationValue": 1, "durationUnit": "month", "usage": 18.75 }
+		],
+		"activeApiKeys": 2
+	}
+}
+```
+
+- `budget` is the member's own configuration; `effectiveBudget` adds the organization's default developer budget for any field the member leaves unset.
+- `teamBudget` is the member's team ceiling, or `null` without a team.
+- `spend.lifetime` is the member's lifetime spend across all their keys; `spend.currentPeriods` is spend in each configured recurring window (member and team).
+
+### Update a member budget
+
+`PATCH /v1/master/members/{member}/budget`
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/members/jane@example.com/budget \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "usageLimit": "250.00",
+    "periodUsageLimit": "50.00",
+    "periodUsageDurationValue": 1,
+    "periodUsageDurationUnit": "month"
+  }'
+```
+
+Remove the recurring limit and keep the rest:
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/members/uo_.../budget \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "periodUsageLimit": null }'
+```
+
+Response (200): same shape as [Get a member budget](#get-a-member-budget). Master keys created by an admin cannot change an owner's budget (`403`), matching the dashboard.
+
+### List teams
+
+`GET /v1/master/teams`
+
+```bash
+curl https://internal.llmgateway.io/v1/master/teams \
+  -H "Authorization: Bearer $MASTER_KEY"
+```
+
+Response (200):
+
+```json
+{
+	"teams": [
+		{
+			"id": "team_...",
+			"name": "Inference",
+			"isDefault": false,
+			"memberCount": 4,
+			"createdAt": "...",
+			"updatedAt": "...",
+			"budget": {
+				"maxApiKeys": 2,
+				"usageLimit": "1000.00",
+				"periodUsageLimit": null,
+				"periodUsageDurationValue": null,
+				"periodUsageDurationUnit": null
+			}
+		}
+	]
+}
+```
+
+A team budget is a per-developer ceiling: it applies to each developer in the team individually.
+
+### Get a team budget
+
+`GET /v1/master/teams/{id}/budget`
+
+Response (200): `{ "team": { ... } }` with the same fields as a [list](#list-teams) entry.
+
+### Update a team budget
+
+`PATCH /v1/master/teams/{id}/budget`
+
+```bash
+curl -X PATCH https://internal.llmgateway.io/v1/master/teams/team_.../budget \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "maxApiKeys": 2,
+    "usageLimit": null
+  }'
+```
+
+Response (200): `{ "team": { ... } }` with the updated budget. Changing team budgets requires Enterprise access control, as in the dashboard; reading them does not. A team id from another organization returns `404`.
+
 ## Custom providers
 
 Custom providers are your own OpenAI-compatible endpoints, registered as BYOK provider keys with `provider: "custom"`. The gateway routes to them with the model string `<name>/<model>` (e.g. `acme/acme-large`). See [Custom Providers](/features/custom-providers) for the dashboard flow and routing semantics.
@@ -733,7 +964,7 @@ Response (200):
 			"provider": "custom",
 			"name": "acme",
 			"baseUrl": "https://llm.acme.example.com",
-			"maskedToken": "sk-a...cret",
+			"maskedToken": "sk-abc123def•••••",
 			"status": "active",
 			"customModelsOnly": true,
 			"complianceAttestation": null,
@@ -775,6 +1006,7 @@ Body parameters:
 | `baseUrl`               | string             | OpenAI-compatible base URL. Internal/reserved addresses are rejected                         |
 | `token`                 | string             | Upstream API key. Stored server-side, never returned                                         |
 | `customModelsOnly`      | boolean (optional) | Restrict the provider to models defined in your custom catalog. Default `false`              |
+| `forwardCacheControl`   | boolean (optional) | Forward `cache_control` markers to the provider instead of stripping them. Default `true`    |
 | `complianceAttestation` | object (optional)  | Self-attested compliance posture. `attestedAt` / `attestedByUserId` are stamped server-side  |
 
 Response (201): the created custom provider.
@@ -803,6 +1035,7 @@ Body parameters (all optional, at least one required):
 | `token`                 | string                   | Rotate the upstream API key                    |
 | `status`                | `"active" \| "inactive"` | Disable the provider without deleting it       |
 | `customModelsOnly`      | boolean                  | Toggle the custom-catalog restriction          |
+| `forwardCacheControl`   | boolean                  | Toggle forwarding of `cache_control` markers   |
 | `complianceAttestation` | object \| null           | Replace the attestation, or `null` to clear it |
 
 The provider `name` cannot be changed through the master API — it is the routing segment your model strings reference. Owners and admins can rename a custom provider from the dashboard, which changes the `<name>/<model>` prefix clients must use.

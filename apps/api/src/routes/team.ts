@@ -1,4 +1,4 @@
-import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -10,28 +10,35 @@ import {
 	iamRuleValueSchema,
 	validateIamRuleInput,
 } from "@/lib/iam-rules.js";
+import {
+	budgetFromRow,
+	budgetInputSchema,
+	computeMemberSpend,
+	effectiveBudgetFrom,
+	EMPTY_SPEND,
+	getMemberTeamPolicy,
+	memberBudgetSchema,
+	memberSpendSchema,
+	normalizeBudgetInput,
+	orgDefaultsFrom,
+	saveMemberBudget,
+} from "@/lib/member-budgets.js";
 import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
+import { createRoute } from "@/utils/create-route.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
-	addApiKeyPeriodDuration,
 	and,
-	apiKeyPeriodDurationUnits,
 	cdb,
 	db,
 	eq,
-	gte,
-	inArray,
-	isValidApiKeyPeriodDuration,
-	resolveEffectiveMemberBudget,
-	sql,
 	tables,
 	type OrgDefaultDeveloperBudget,
 } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
 
 import type { ServerTypes } from "@/vars.js";
@@ -42,28 +49,6 @@ const roleSchema = z.enum(["owner", "admin", "project_admin", "developer"]);
 
 const INVITE_EXPIRY_DAYS = 30;
 const INVITE_EXPIRY_MS = INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000;
-
-const periodDurationUnitSchema = z.enum(apiKeyPeriodDurationUnits);
-
-const memberBudgetSchema = z.object({
-	maxApiKeys: z.number().int().nullable(),
-	usageLimit: z.string().nullable(),
-	periodUsageLimit: z.string().nullable(),
-	periodUsageDurationValue: z.number().int().nullable(),
-	periodUsageDurationUnit: periodDurationUnitSchema.nullable(),
-});
-
-const memberSpendSchema = z.object({
-	lifetime: z.number(),
-	currentPeriods: z.array(
-		z.object({
-			durationValue: z.number().int(),
-			durationUnit: periodDurationUnitSchema,
-			usage: z.number(),
-		}),
-	),
-	activeApiKeys: z.number(),
-});
 
 const memberProjectSchema = z.object({
 	id: z.string(),
@@ -183,62 +168,6 @@ async function invitesWithProjects(
 	}));
 }
 
-interface MemberBudgetRow {
-	maxApiKeys: number | null;
-	usageLimit: string | null;
-	periodUsageLimit: string | null;
-	periodUsageDurationValue: number | null;
-	periodUsageDurationUnit: (typeof apiKeyPeriodDurationUnits)[number] | null;
-}
-
-function budgetFromRow(
-	row: MemberBudgetRow,
-): z.infer<typeof memberBudgetSchema> {
-	return {
-		maxApiKeys: row.maxApiKeys,
-		usageLimit: row.usageLimit,
-		periodUsageLimit: row.periodUsageLimit,
-		periodUsageDurationValue: row.periodUsageDurationValue,
-		periodUsageDurationUnit: row.periodUsageDurationUnit,
-	};
-}
-
-async function getMemberTeamPolicy(teamId: string | null) {
-	if (!teamId) {
-		return null;
-	}
-	const team = await db.query.organizationTeam.findFirst({
-		where: { id: { eq: teamId } },
-		with: { projects: { with: { project: { columns: { status: true } } } } },
-	});
-	return team
-		? {
-				identity: { id: team.id, name: team.name },
-				budget: budgetFromRow(team),
-				projectIds: new Set(
-					team.projects
-						.filter((grant) => grant.project?.status !== "deleted")
-						.map((grant) => grant.projectId),
-				),
-			}
-		: null;
-}
-
-function orgDefaultsFrom(
-	org: Partial<OrgDefaultDeveloperBudget> | null | undefined,
-): OrgDefaultDeveloperBudget {
-	return {
-		defaultDeveloperMaxApiKeys: org?.defaultDeveloperMaxApiKeys ?? null,
-		defaultDeveloperUsageLimit: org?.defaultDeveloperUsageLimit ?? null,
-		defaultDeveloperPeriodUsageLimit:
-			org?.defaultDeveloperPeriodUsageLimit ?? null,
-		defaultDeveloperPeriodUsageDurationValue:
-			org?.defaultDeveloperPeriodUsageDurationValue ?? null,
-		defaultDeveloperPeriodUsageDurationUnit:
-			org?.defaultDeveloperPeriodUsageDurationUnit ?? null,
-	};
-}
-
 // The org default developer budget, expressed as the member-budget shape (used
 // by the "Default developer limits" editor).
 function defaultBudgetFrom(
@@ -253,146 +182,41 @@ function defaultBudgetFrom(
 	};
 }
 
-function effectiveBudgetFrom(
-	row: MemberBudgetRow & { role: z.infer<typeof roleSchema> },
-	defaults: OrgDefaultDeveloperBudget,
-): z.infer<typeof memberBudgetSchema> {
-	return resolveEffectiveMemberBudget(row.role, budgetFromRow(row), defaults);
-}
-
-const EMPTY_SPEND: z.infer<typeof memberSpendSchema> = {
-	lifetime: 0,
-	currentPeriods: [],
-	activeApiKeys: 0,
-};
-
-interface MemberSpendInput {
-	userId: string;
-	budgets: Array<z.infer<typeof memberBudgetSchema> | null>;
-}
-
-/**
- * Compute live per-member spend/key display values from the durable per-key
- * sources (apiKey.usage + apiKeyHourlyStats.cost) — the same SUM queries the
- * gateway uses, but off the hot path here. Returns a map keyed by userId.
- */
-async function computeMemberSpend(
+// Caller must be an owner/admin of a non-personal org.
+async function requireTeamManager(
+	userId: string,
 	organizationId: string,
-	members: MemberSpendInput[],
-): Promise<Map<string, z.infer<typeof memberSpendSchema>>> {
-	const spendByUser = new Map<string, z.infer<typeof memberSpendSchema>>();
-	if (members.length === 0) {
-		return spendByUser;
-	}
-
-	const orgProjects = await db.query.project.findMany({
-		where: { organizationId: { eq: organizationId } },
-		columns: { id: true },
+	forbiddenMessage: string,
+) {
+	const userOrganization = await db.query.userOrganization.findFirst({
+		where: {
+			userId: { eq: userId },
+			organizationId: { eq: organizationId },
+		},
+		with: { organization: true },
 	});
-	const orgProjectIds = orgProjects.map((p) => p.id);
 
-	const orgKeys = orgProjectIds.length
-		? await db.query.apiKey.findMany({
-				where: { projectId: { in: orgProjectIds } },
-				columns: {
-					id: true,
-					createdBy: true,
-					usage: true,
-					status: true,
-					keyType: true,
-					kind: true,
-				},
-			})
-		: [];
-
-	const keysByUser = new Map<
-		string,
-		{ keyIds: string[]; lifetime: number; activeApiKeys: number }
-	>();
-	for (const key of orgKeys) {
-		const entry = keysByUser.get(key.createdBy) ?? {
-			keyIds: [],
-			lifetime: 0,
-			activeApiKeys: 0,
-		};
-		entry.keyIds.push(key.id);
-		entry.lifetime += Number(key.usage ?? 0);
-		if (
-			key.status === "active" &&
-			key.keyType === "user" &&
-			key.kind !== "playground"
-		) {
-			entry.activeApiKeys += 1;
-		}
-		keysByUser.set(key.createdBy, entry);
-	}
-
-	const now = new Date();
-	for (const member of members) {
-		const keys = keysByUser.get(member.userId);
-		const uniquePeriods = new Map<
-			string,
-			{
-				durationValue: number;
-				durationUnit: (typeof apiKeyPeriodDurationUnits)[number];
-			}
-		>();
-		for (const budget of member.budgets) {
-			if (
-				budget &&
-				budget.periodUsageLimit !== null &&
-				budget.periodUsageDurationValue !== null &&
-				budget.periodUsageDurationUnit !== null
-			) {
-				uniquePeriods.set(
-					`${budget.periodUsageDurationValue}:${budget.periodUsageDurationUnit}`,
-					{
-						durationValue: budget.periodUsageDurationValue,
-						durationUnit: budget.periodUsageDurationUnit,
-					},
-				);
-			}
-		}
-
-		const currentPeriods: z.infer<typeof memberSpendSchema>["currentPeriods"] =
-			[];
-		for (const period of uniquePeriods.values()) {
-			let usage = 0;
-			if (keys?.keyIds.length) {
-				const flooredHour = new Date(now);
-				flooredHour.setMinutes(0, 0, 0);
-				const windowStart = addApiKeyPeriodDuration(
-					flooredHour,
-					-period.durationValue,
-					period.durationUnit,
-				);
-				// Match the gateway's getMemberPeriodSpend window: exactly the
-				// period's worth of hourly buckets ending at the current hour.
-				windowStart.setHours(windowStart.getHours() + 1);
-				const rows = await db
-					// cost is float4; SUM(real) accumulates in float4 too, so cast first.
-					.select({
-						total: sql<string>`coalesce(sum(cast(${tables.apiKeyHourlyStats.cost} as double precision)), 0)`,
-					})
-					.from(tables.apiKeyHourlyStats)
-					.where(
-						and(
-							inArray(tables.apiKeyHourlyStats.apiKeyId, keys.keyIds),
-							gte(tables.apiKeyHourlyStats.hourTimestamp, windowStart),
-						),
-					);
-				usage = Number(rows[0]?.total ?? 0);
-			}
-			currentPeriods.push({ ...period, usage });
-		}
-		spendByUser.set(member.userId, {
-			lifetime: keys?.lifetime ?? 0,
-			currentPeriods,
-			activeApiKeys: keys?.activeApiKeys ?? 0,
+	if (!userOrganization) {
+		throw new HTTPException(403, {
+			message: "You do not have access to this organization",
 		});
 	}
 
-	return spendByUser;
+	if (
+		userOrganization.organization?.kind === "devpass" ||
+		userOrganization.organization?.kind === "chat"
+	) {
+		throw new HTTPException(403, {
+			message:
+				"Team management is not available for personal organizations. Please create a regular organization to invite team members.",
+		});
+	}
+
+	if (userOrganization.role !== "owner" && userOrganization.role !== "admin") {
+		throw new HTTPException(403, { message: forbiddenMessage });
+	}
+
+	return userOrganization;
 }
 
 const updateMemberSchema = z.object({
@@ -771,47 +595,28 @@ team.openapi(addMember, async (c) => {
 	const { organizationId } = c.req.param();
 	const { email, role, projectIds } = c.req.valid("json");
 
-	const userOrganization = await db.query.userOrganization.findFirst({
-		where: {
-			userId: {
-				eq: authUser.id,
-			},
-			organizationId: {
-				eq: organizationId,
-			},
-		},
-		with: {
-			organization: true,
-		},
-	});
+	const userOrganization = await requireTeamManager(
+		authUser.id,
+		organizationId,
+		"Only owners and admins can add members",
+	);
 
-	if (!userOrganization) {
+	if (userOrganization.role === "admin" && role === "owner") {
 		throw new HTTPException(403, {
-			message: "You do not have access to this organization",
-		});
-	}
-
-	// Block team management for personal orgs (dev plan only)
-	if (
-		userOrganization.organization?.kind === "devpass" ||
-		userOrganization.organization?.kind === "chat"
-	) {
-		throw new HTTPException(403, {
-			message:
-				"Team management is not available for personal organizations. Please create a regular organization to invite team members.",
+			message: "Only owners can add other owners",
 		});
 	}
 
 	// Project-scoped access is an Enterprise feature.
 	if (
 		isProjectScopedRole(role) &&
-		!hasOrganizationEnterpriseAccess(
-			userOrganization.organization?.id,
-			userOrganization.organization?.plan,
+		!hasOrganizationEnterpriseFeature(
+			userOrganization.organization,
+			"access_control",
 		)
 	) {
 		throw new HTTPException(403, {
-			message: "Project-scoped access requires the Enterprise plan.",
+			message: "Project-scoped access is not included in your enterprise plan.",
 		});
 	}
 
@@ -843,18 +648,6 @@ team.openapi(addMember, async (c) => {
 	if (currentMembers.length + pendingInvites.length >= memberLimit) {
 		throw new HTTPException(403, {
 			message: `Your organization has reached the maximum of ${memberLimit} team members. Contact us at contact@llmgateway.io to unlock more seats.`,
-		});
-	}
-
-	if (userOrganization.role !== "owner" && userOrganization.role !== "admin") {
-		throw new HTTPException(403, {
-			message: "Only owners and admins can add members",
-		});
-	}
-
-	if (userOrganization.role === "admin" && role === "owner") {
-		throw new HTTPException(403, {
-			message: "Only owners can add other owners",
 		});
 	}
 
@@ -1091,53 +884,22 @@ team.openapi(updateMember, async (c) => {
 	const { organizationId, memberId } = c.req.param();
 	const { role, projectIds } = c.req.valid("json");
 
-	const userOrganization = await db.query.userOrganization.findFirst({
-		where: {
-			userId: {
-				eq: authUser.id,
-			},
-			organizationId: {
-				eq: organizationId,
-			},
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	if (!userOrganization) {
-		throw new HTTPException(403, {
-			message: "You do not have access to this organization",
-		});
-	}
-
-	// Block team management for personal orgs (dev plan only)
-	if (
-		userOrganization.organization?.kind === "devpass" ||
-		userOrganization.organization?.kind === "chat"
-	) {
-		throw new HTTPException(403, {
-			message:
-				"Team management is not available for personal organizations. Please create a regular organization to invite team members.",
-		});
-	}
-
-	if (userOrganization.role !== "owner" && userOrganization.role !== "admin") {
-		throw new HTTPException(403, {
-			message: "Only owners and admins can update member roles",
-		});
-	}
+	const userOrganization = await requireTeamManager(
+		authUser.id,
+		organizationId,
+		"Only owners and admins can update member roles",
+	);
 
 	// Project-scoped access is an Enterprise feature.
 	if (
 		isProjectScopedRole(role) &&
-		!hasOrganizationEnterpriseAccess(
-			userOrganization.organization?.id,
-			userOrganization.organization?.plan,
+		!hasOrganizationEnterpriseFeature(
+			userOrganization.organization,
+			"access_control",
 		)
 	) {
 		throw new HTTPException(403, {
-			message: "Project-scoped access requires the Enterprise plan.",
+			message: "Project-scoped access is not included in your enterprise plan.",
 		});
 	}
 
@@ -1301,31 +1063,6 @@ team.openapi(updateMember, async (c) => {
 		},
 	});
 });
-
-const updateBudgetSchema = z.object({
-	maxApiKeys: z.number().int().min(0).nullable(),
-	usageLimit: z.string().nullable(),
-	periodUsageLimit: z.string().nullable(),
-	periodUsageDurationValue: z.number().int().nullable(),
-	periodUsageDurationUnit: periodDurationUnitSchema.nullable(),
-});
-
-function normalizeLimit(value: string | null): string | null {
-	if (value === null || value.trim() === "") {
-		return null;
-	}
-	const trimmed = value.trim();
-	// Validate as a non-negative decimal string WITHOUT coercing through Number:
-	// the column is a Postgres numeric, and Number() would round very large or
-	// high-precision values before they are stored.
-	if (!/^\d+(\.\d+)?$/.test(trimmed)) {
-		throw new HTTPException(400, {
-			message: "Spend limits must be non-negative numbers.",
-		});
-	}
-	return trimmed;
-}
-
 const updateMemberBudget = createRoute({
 	method: "patch",
 	path: "/{organizationId}/members/{memberId}/budget",
@@ -1337,7 +1074,7 @@ const updateMemberBudget = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: updateBudgetSchema,
+					schema: budgetInputSchema,
 				},
 			},
 		},
@@ -1368,42 +1105,11 @@ team.openapi(updateMemberBudget, async (c) => {
 	const { organizationId, memberId } = c.req.param();
 	const body = c.req.valid("json");
 
-	const userOrganization = await db.query.userOrganization.findFirst({
-		where: {
-			userId: {
-				eq: authUser.id,
-			},
-			organizationId: {
-				eq: organizationId,
-			},
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	if (!userOrganization) {
-		throw new HTTPException(403, {
-			message: "You do not have access to this organization",
-		});
-	}
-
-	// Block team management for personal orgs (dev plan only)
-	if (
-		userOrganization.organization?.kind === "devpass" ||
-		userOrganization.organization?.kind === "chat"
-	) {
-		throw new HTTPException(403, {
-			message:
-				"Team management is not available for personal organizations. Please create a regular organization to invite team members.",
-		});
-	}
-
-	if (userOrganization.role !== "owner" && userOrganization.role !== "admin") {
-		throw new HTTPException(403, {
-			message: "Only owners and admins can update member budgets",
-		});
-	}
+	const userOrganization = await requireTeamManager(
+		authUser.id,
+		organizationId,
+		"Only owners and admins can update member budgets",
+	);
 
 	const targetMember = await db.query.userOrganization.findFirst({
 		where: {
@@ -1432,78 +1138,26 @@ team.openapi(updateMemberBudget, async (c) => {
 	}
 
 	// Mirror the role/remove endpoints: admins may not touch owners (a 0 budget
-	// would break an owner's gateway requests and key creation).
-	if (userOrganization.role === "admin" && targetMember.role === "owner") {
-		throw new HTTPException(403, {
-			message: "Admins cannot modify owner budgets",
-		});
-	}
-
-	const usageLimit = normalizeLimit(body.usageLimit);
-	const periodUsageLimit = normalizeLimit(body.periodUsageLimit);
-
-	// Period config is all-or-nothing: a limit needs a duration and vice versa.
-	const hasPeriodParts =
-		periodUsageLimit !== null ||
-		body.periodUsageDurationValue !== null ||
-		body.periodUsageDurationUnit !== null;
-
-	if (hasPeriodParts) {
-		if (
-			periodUsageLimit === null ||
-			body.periodUsageDurationValue === null ||
-			body.periodUsageDurationUnit === null
-		) {
-			throw new HTTPException(400, {
-				message:
-					"A period spend limit requires both a duration value and unit.",
+	// would break an owner's gateway requests and key creation). Re-checked on
+	// the locked row in case the role changed meanwhile.
+	const assertCanManage = (member: { role: string }) => {
+		if (userOrganization.role === "admin" && member.role === "owner") {
+			throw new HTTPException(403, {
+				message: "Admins cannot modify owner budgets",
 			});
 		}
-		if (
-			!isValidApiKeyPeriodDuration(
-				body.periodUsageDurationValue,
-				body.periodUsageDurationUnit,
-			)
-		) {
-			throw new HTTPException(400, {
-				message: "Invalid period duration.",
-			});
-		}
-	}
-
-	const nextBudget = {
-		maxApiKeys: body.maxApiKeys,
-		usageLimit,
-		periodUsageLimit,
-		periodUsageDurationValue: hasPeriodParts
-			? body.periodUsageDurationValue
-			: null,
-		periodUsageDurationUnit: hasPeriodParts
-			? body.periodUsageDurationUnit
-			: null,
 	};
+	assertCanManage(targetMember);
 
-	const [updatedMember] = await cdb
-		.update(tables.userOrganization)
-		.set(nextBudget)
-		.where(eq(tables.userOrganization.id, memberId))
-		.returning();
-
-	await logAuditEvent({
+	const nextBudget = normalizeBudgetInput(body);
+	const updatedMember = await saveMemberBudget({
 		organizationId,
-		userId: authUser.id,
-		action: "team_member.budget_update",
-		resourceType: "team_member",
-		resourceId: memberId,
-		metadata: {
-			targetUserId: targetMember.userId,
-			targetUserEmail: targetMember.user?.email,
-			changes: {
-				budget: {
-					old: budgetFromRow(targetMember),
-					new: budgetFromRow(updatedMember),
-				},
-			},
+		actorUserId: authUser.id,
+		memberId,
+		targetUserEmail: targetMember.user?.email,
+		resolve: (_current, row) => {
+			assertCanManage(row);
+			return nextBudget;
 		},
 	});
 
@@ -1568,7 +1222,7 @@ const updateDefaultDeveloperBudget = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: updateBudgetSchema,
+					schema: budgetInputSchema,
 				},
 			},
 		},
@@ -1599,77 +1253,19 @@ team.openapi(updateDefaultDeveloperBudget, async (c) => {
 	const { organizationId } = c.req.param();
 	const body = c.req.valid("json");
 
-	const userOrganization = await db.query.userOrganization.findFirst({
-		where: {
-			userId: { eq: authUser.id },
-			organizationId: { eq: organizationId },
-		},
-		with: { organization: true },
-	});
+	const userOrganization = await requireTeamManager(
+		authUser.id,
+		organizationId,
+		"Only owners and admins can update the default developer budget",
+	);
 
-	if (!userOrganization) {
-		throw new HTTPException(403, {
-			message: "You do not have access to this organization",
-		});
-	}
-
-	if (
-		userOrganization.organization?.kind === "devpass" ||
-		userOrganization.organization?.kind === "chat"
-	) {
-		throw new HTTPException(403, {
-			message:
-				"Team management is not available for personal organizations. Please create a regular organization to invite team members.",
-		});
-	}
-
-	if (userOrganization.role !== "owner" && userOrganization.role !== "admin") {
-		throw new HTTPException(403, {
-			message: "Only owners and admins can update the default developer budget",
-		});
-	}
-
-	const usageLimit = normalizeLimit(body.usageLimit);
-	const periodUsageLimit = normalizeLimit(body.periodUsageLimit);
-
-	const hasPeriodParts =
-		periodUsageLimit !== null ||
-		body.periodUsageDurationValue !== null ||
-		body.periodUsageDurationUnit !== null;
-
-	if (hasPeriodParts) {
-		if (
-			periodUsageLimit === null ||
-			body.periodUsageDurationValue === null ||
-			body.periodUsageDurationUnit === null
-		) {
-			throw new HTTPException(400, {
-				message:
-					"A period spend limit requires both a duration value and unit.",
-			});
-		}
-		if (
-			!isValidApiKeyPeriodDuration(
-				body.periodUsageDurationValue,
-				body.periodUsageDurationUnit,
-			)
-		) {
-			throw new HTTPException(400, {
-				message: "Invalid period duration.",
-			});
-		}
-	}
-
+	const budget = normalizeBudgetInput(body);
 	const nextDefaults = {
-		defaultDeveloperMaxApiKeys: body.maxApiKeys,
-		defaultDeveloperUsageLimit: usageLimit,
-		defaultDeveloperPeriodUsageLimit: periodUsageLimit,
-		defaultDeveloperPeriodUsageDurationValue: hasPeriodParts
-			? body.periodUsageDurationValue
-			: null,
-		defaultDeveloperPeriodUsageDurationUnit: hasPeriodParts
-			? body.periodUsageDurationUnit
-			: null,
+		defaultDeveloperMaxApiKeys: budget.maxApiKeys,
+		defaultDeveloperUsageLimit: budget.usageLimit,
+		defaultDeveloperPeriodUsageLimit: budget.periodUsageLimit,
+		defaultDeveloperPeriodUsageDurationValue: budget.periodUsageDurationValue,
+		defaultDeveloperPeriodUsageDurationUnit: budget.periodUsageDurationUnit,
 	};
 
 	await cdb
@@ -1736,42 +1332,11 @@ team.openapi(removeMember, async (c) => {
 
 	const { organizationId, memberId } = c.req.param();
 
-	const userOrganization = await db.query.userOrganization.findFirst({
-		where: {
-			userId: {
-				eq: authUser.id,
-			},
-			organizationId: {
-				eq: organizationId,
-			},
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	if (!userOrganization) {
-		throw new HTTPException(403, {
-			message: "You do not have access to this organization",
-		});
-	}
-
-	// Block team management for personal orgs (dev plan only)
-	if (
-		userOrganization.organization?.kind === "devpass" ||
-		userOrganization.organization?.kind === "chat"
-	) {
-		throw new HTTPException(403, {
-			message:
-				"Team management is not available for personal organizations. Please create a regular organization to invite team members.",
-		});
-	}
-
-	if (userOrganization.role !== "owner" && userOrganization.role !== "admin") {
-		throw new HTTPException(403, {
-			message: "Only owners and admins can remove members",
-		});
-	}
+	const userOrganization = await requireTeamManager(
+		authUser.id,
+		organizationId,
+		"Only owners and admins can remove members",
+	);
 
 	const targetMember = await db.query.userOrganization.findFirst({
 		where: {
@@ -1877,41 +1442,11 @@ async function requireMemberIamAccess(
 	organizationId: string,
 	memberId: string,
 ) {
-	const userOrganization = await db.query.userOrganization.findFirst({
-		where: {
-			userId: {
-				eq: authUserId,
-			},
-			organizationId: {
-				eq: organizationId,
-			},
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	if (!userOrganization) {
-		throw new HTTPException(403, {
-			message: "You do not have access to this organization",
-		});
-	}
-
-	if (
-		userOrganization.organization?.kind === "devpass" ||
-		userOrganization.organization?.kind === "chat"
-	) {
-		throw new HTTPException(403, {
-			message:
-				"Team management is not available for personal organizations. Please create a regular organization to invite team members.",
-		});
-	}
-
-	if (userOrganization.role !== "owner" && userOrganization.role !== "admin") {
-		throw new HTTPException(403, {
-			message: "Only owners and admins can manage member IAM rules",
-		});
-	}
+	const userOrganization = await requireTeamManager(
+		authUserId,
+		organizationId,
+		"Only owners and admins can manage member IAM rules",
+	);
 
 	const targetMember = await db.query.userOrganization.findFirst({
 		where: {
@@ -2073,8 +1608,7 @@ team.openapi(createMemberIamRule, async (c) => {
 	validateIamRuleInput(ruleData);
 	assertEnterpriseForIpCidrRule(
 		ruleData.ruleType,
-		organizationId,
-		userOrganization.organization?.plan,
+		userOrganization.organization,
 	);
 
 	const [rule] = await cdb
@@ -2243,8 +1777,7 @@ team.openapi(updateMemberIamRule, async (c) => {
 
 	assertEnterpriseForIpCidrRule(
 		updateData.ruleType ?? existingRule.ruleType,
-		organizationId,
-		userOrganization.organization?.plan,
+		userOrganization.organization,
 	);
 
 	// An empty PATCH body is a valid no-op; drizzle throws "No values to set"

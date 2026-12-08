@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import {
 	AlertTriangle,
 	ArrowLeft,
@@ -6,11 +7,16 @@ import {
 	Wrench,
 	MessageSquare,
 	Sliders,
+	SlidersHorizontal,
 	Braces,
 	FileJson2,
 	Globe,
 	ListOrdered,
 	ImagePlus,
+	Video,
+	Volume2,
+	Mic,
+	Boxes,
 	Search,
 } from "lucide-react";
 import Link from "next/link";
@@ -25,16 +31,25 @@ import {
 	GlobalDiscountBanner,
 	type DiscountData,
 } from "@/components/models/global-discount-banner";
-import { ModelCtaButton } from "@/components/models/model-cta-button";
+import {
+	ModelCtaButton,
+	TryInLoungeLink,
+} from "@/components/models/model-cta-button";
 import { ModelRating } from "@/components/models/model-rating";
 import { ModelStatusBadgeAuto } from "@/components/models/model-status-badge-auto";
 import { buildProviderTabBranding } from "@/components/models/provider-tab-branding";
 import { ProviderTabs } from "@/components/models/provider-tabs";
+import { VirtualModelBanner } from "@/components/models/virtual-model-banner";
+import { WhereItRuns } from "@/components/models/where-it-runs";
+import { JsonLd } from "@/components/seo/json-ld";
 import { findPublicModelDefinition } from "@/lib/airside-model-fallback";
 import { Badge } from "@/lib/components/badge";
-import { findEffectiveProviderDiscount, applyDiscount } from "@/lib/discount";
+import {
+	discountFraction,
+	findEffectiveProviderDiscount,
+} from "@/lib/discount";
 import { fetchProviders } from "@/lib/fetch-models";
-import { serializeJsonLd } from "@/lib/json-ld";
+import { isLoungeChatModel } from "@/lib/model-utils";
 import { buildRatingSchema, type ModelRatingsData } from "@/lib/rating-schema";
 import { fetchServerData } from "@/lib/server-api";
 
@@ -43,6 +58,7 @@ import {
 	providers as providerDefinitions,
 	expandAllProviderRegions,
 	type StabilityLevel,
+	getVirtualModelTarget,
 } from "@llmgateway/models";
 import {
 	getDefaultProviderMapping,
@@ -67,6 +83,7 @@ async function findProviderInfo(providerId: string) {
 export default async function ModelProviderPage({ params }: PageProps) {
 	const { name, provider } = await params;
 	const decodedName = decodeURIComponent(name);
+	const canonicalName = getVirtualModelTarget(decodedName)?.id ?? decodedName;
 	const decodedProvider = decodeURIComponent(provider);
 
 	// fetchServerData resolves to null on failure, including after an early 404.
@@ -74,10 +91,10 @@ export default async function ModelProviderPage({ params }: PageProps) {
 		fetchServerData<{ discounts: DiscountData[] }>(
 			"GET",
 			"/public/discounts/model/{modelId}",
-			{ params: { path: { modelId: decodedName } } },
+			{ params: { path: { modelId: canonicalName } } },
 		),
 		fetchServerData<ModelRatingsData>("GET", "/public/model-ratings", {
-			params: { query: { modelId: decodedName } },
+			params: { query: { modelId: canonicalName } },
 		}),
 	]);
 	const providerInfoPromise = findProviderInfo(decodedProvider);
@@ -115,7 +132,7 @@ export default async function ModelProviderPage({ params }: PageProps) {
 		(mapping) => !isMappingDeactivated(mapping),
 	);
 	const bannerDiscount = hasRoutableMapping
-		? findEffectiveProviderDiscount(discounts, decodedProvider, decodedName)
+		? findEffectiveProviderDiscount(discounts, decodedProvider, canonicalName)
 		: null;
 
 	const providerMapping = {
@@ -190,12 +207,19 @@ export default async function ModelProviderPage({ params }: PageProps) {
 	};
 
 	// OCR bills per page; its zero token prices must not advertise a free offer.
-	const ocrPagePrice = Number(providerMapping.ocrPagePrice ?? 0);
-	const offerPrice =
-		ocrPagePrice > 0
-			? applyDiscount(ocrPagePrice, bannerDiscount?.discountPercent)
-			: (providerMapping.inputPrice ?? 0);
-	const offerUnit = ocrPagePrice > 0 ? "per page" : "per 1M input tokens";
+	const ocrPagePrice = new Decimal(providerMapping.ocrPagePrice ?? 0);
+	const isPerPage = ocrPagePrice.greaterThan(0);
+	const listPrice = isPerPage
+		? ocrPagePrice
+		: new Decimal(providerMapping.inputPrice || 0).times(1_000_000);
+	const offerPrice = Number(
+		listPrice
+			.times(
+				new Decimal(1).minus(discountFraction(bannerDiscount?.discountPercent)),
+			)
+			.toFixed(6),
+	);
+	const offerUnit = isPerPage ? "per page" : "per 1M input tokens";
 
 	const productSchema = {
 		"@context": "https://schema.org",
@@ -238,20 +262,8 @@ export default async function ModelProviderPage({ params }: PageProps) {
 
 	return (
 		<>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: serializeJsonLd(breadcrumbSchema),
-				}}
-			/>
-			<script
-				type="application/ld+json"
-				// eslint-disable-next-line @eslint-react/dom/no-dangerously-set-innerhtml
-				dangerouslySetInnerHTML={{
-					__html: serializeJsonLd(productSchema),
-				}}
-			/>
+			<JsonLd data={breadcrumbSchema} />
+			<JsonLd data={productSchema} />
 			<Navbar />
 			<div className="min-h-screen bg-background pt-24 md:pt-32 pb-16">
 				<div className="container mx-auto px-4 py-8">
@@ -264,6 +276,13 @@ export default async function ModelProviderPage({ params }: PageProps) {
 							Back to {modelDef.name}
 						</Link>
 					</div>
+					<VirtualModelBanner
+						target={modelDef.virtualModelTarget}
+						providers={modelDef.providers.filter(
+							(p) => p.providerId === decodedProvider,
+						)}
+						discounts={discounts}
+					/>
 					<div className="mb-8">
 						<div className="flex items-center gap-3 mb-2 flex-wrap">
 							<h1 className="text-3xl md:text-4xl font-bold tracking-tight">
@@ -317,12 +336,21 @@ export default async function ModelProviderPage({ params }: PageProps) {
 							/>
 
 							<ModelCtaButton
-								modelId={decodedName}
+								modelId={canonicalName}
 								output={modelDef.output}
 								size="sm"
 								className="gap-2"
 								iconClassName="h-3 w-3"
+								location="model_provider_page"
 							/>
+
+							{isLoungeChatModel(modelDef, providerMappings) && (
+								<TryInLoungeLink
+									modelId={canonicalName}
+									location="model_provider_page"
+									className="inline-flex items-center gap-1.5 rounded-md border border-border/60 px-2.5 py-1 text-xs md:text-sm text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors"
+								/>
+							)}
 						</div>
 
 						{/* Capabilities */}
@@ -402,6 +430,61 @@ export default async function ModelProviderPage({ params }: PageProps) {
 										color: "text-pink-500",
 									});
 								}
+								const hasVideoGen = Array.isArray(modelDef.output)
+									? modelDef.output.includes("video")
+									: false;
+								if (hasVideoGen) {
+									items.push({
+										key: "video",
+										icon: Video,
+										label: "Video Generation",
+										color: "text-violet-500",
+									});
+								}
+								const hasAudio = Array.isArray(modelDef.output)
+									? modelDef.output.includes("audio")
+									: false;
+								if (hasAudio) {
+									items.push({
+										key: "audio",
+										icon: Volume2,
+										label: "Speech Generation",
+										color: "text-rose-500",
+									});
+								}
+								const hasTranscription = Array.isArray(modelDef.output)
+									? modelDef.output.includes("transcription")
+									: false;
+								if (hasTranscription) {
+									items.push({
+										key: "transcription",
+										icon: Mic,
+										label: "Transcription",
+										color: "text-sky-500",
+									});
+								}
+								const hasEmbedding = Array.isArray(modelDef.output)
+									? modelDef.output.includes("embedding")
+									: false;
+								if (hasEmbedding) {
+									items.push({
+										key: "embedding",
+										icon: Boxes,
+										label: "Embeddings",
+										color: "text-indigo-500",
+									});
+								}
+								const hasDecision = Array.isArray(modelDef.output)
+									? modelDef.output.includes("decision")
+									: false;
+								if (hasDecision) {
+									items.push({
+										key: "decision",
+										icon: SlidersHorizontal,
+										label: "Decisions",
+										color: "text-teal-500",
+									});
+								}
 								if (
 									Array.isArray(modelDef.output) &&
 									modelDef.output.includes("search")
@@ -443,7 +526,7 @@ export default async function ModelProviderPage({ params }: PageProps) {
 						</div>
 
 						<ModelRating
-							modelId={decodedName}
+							modelId={canonicalName}
 							initialData={ratingsData ?? undefined}
 						/>
 					</div>
@@ -499,6 +582,17 @@ export default async function ModelProviderPage({ params }: PageProps) {
 										: bannerDiscount?.discountPercent,
 								})),
 							)}
+						/>
+						<WhereItRuns
+							modelId={canonicalName}
+							showProviderLinks={false}
+							mappings={providerMappings
+								.filter((p) => !isMappingDeactivated(p))
+								.map((p) => ({
+									providerId: p.providerId,
+									providerName: providerInfo?.name ?? p.providerId,
+									region: p.region,
+								}))}
 						/>
 					</div>
 				</div>

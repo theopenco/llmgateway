@@ -11,11 +11,26 @@ import {
 	type WebSearchTool,
 	providers,
 } from "@llmgateway/models";
-import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
+import {
+	assertSafeProviderUrl,
+	safeOutboundLookup,
+} from "@llmgateway/shared/url-safety-node";
 
+import {
+	createQueuedDecisionVerificationChecks,
+	runDecisionKeySmokeTest,
+	runDecisionVerification,
+	decisionsEndpoint,
+} from "./decision-verification.js";
 import { getGcpServiceAccountAccessToken } from "./gcp-access-token.js";
-import { getProviderEndpoint } from "./get-provider-endpoint.js";
+import {
+	getProviderEndpoint,
+	ProviderConfigError,
+} from "./get-provider-endpoint.js";
 import { getProviderHeaders } from "./get-provider-headers.js";
+import { requiresMessageContentVerification } from "./model-verification-compatibility.js";
+import { catalogueMappingFor } from "./model-verification-target.js";
+import { probePostQuantumTls } from "./post-quantum-tls-probe.js";
 import { prepareRequestBody } from "./prepare-request-body.js";
 import {
 	getProviderApiTransport,
@@ -26,6 +41,11 @@ import {
 	encryptProviderKey,
 } from "./provider-key/crypto.js";
 import { redactToken } from "./provider-key/redact.js";
+import { RED_IMAGE_DATA_URL, RED_IMAGE_URL } from "./verification-image.js";
+import {
+	promptTokensShowSearchContext,
+	reportedWebSearchCount,
+} from "./web-search-format.js";
 
 import type {
 	ProviderKeyOptions,
@@ -33,9 +53,22 @@ import type {
 	ProviderModelVerificationProbe,
 	ProviderModelVerificationTarget,
 } from "@llmgateway/db";
+import type { Provider } from "@llmgateway/models";
+
+/**
+ * While false, a carrier endpoint without post-quantum TLS only gets a warning.
+ * Set to true to fail the check and gate listings, claims and relists on it.
+ */
+export const POST_QUANTUM_TLS_REQUIRED = false;
+
+export const POST_QUANTUM_TLS_CHECK = {
+	id: "post_quantum_tls",
+	label: "Post-quantum TLS",
+} as const;
 
 export type ModelVerificationCheckId =
 	| "basic"
+	| "message_content"
 	| "streaming"
 	| "vision"
 	| "audio"
@@ -80,6 +113,12 @@ export interface RunModelVerificationOptions {
 	fetchImplementation?: typeof fetch;
 	/** Overrides OPTIONAL_CHECKS_REQUIRED for this run. */
 	requireOptionalChecks?: boolean;
+	/**
+	 * Adds the post-quantum TLS check for an endpoint without a hybrid ML-KEM
+	 * key exchange: a failure while POST_QUANTUM_TLS_REQUIRED, else a warning.
+	 * Carrier runs set it.
+	 */
+	checkPostQuantumTls?: boolean;
 }
 
 export interface ModelVerificationRunResult {
@@ -101,12 +140,6 @@ export interface ModelVerificationRunResult {
 	 */
 	unsupportedReasoningEfforts?: ReasoningEffort[];
 }
-
-// A 64x64 solid red PNG. Deliberately not a 1x1 pixel: several OpenAI-compatible
-// serving stacks reject a degenerate image before the model ever sees it, which
-// fails the check on endpoints whose vision support is fine.
-const RED_IMAGE_DATA_URL =
-	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC";
 
 const COUNTRY_SCHEMA = {
 	type: "object",
@@ -142,6 +175,7 @@ export function createStreamingVerificationRequest(
 
 export function createVisionVerificationRequest(
 	model: string,
+	imageUrl: string = RED_IMAGE_DATA_URL,
 ): ModelVerificationRequest {
 	return {
 		model,
@@ -152,7 +186,7 @@ export function createVisionVerificationRequest(
 					{ type: "text", text: "What color is this image?" },
 					{
 						type: "image_url",
-						image_url: { url: RED_IMAGE_DATA_URL },
+						image_url: { url: imageUrl },
 					},
 				],
 			},
@@ -577,7 +611,9 @@ function verificationDefinitions(
 	if (target.webSearch) {
 		definitions.push({
 			id: "web_search",
-			label: "Web search",
+			label: target.webSearchFormat
+				? `Web search (${target.webSearchFormat})`
+				: "Web search",
 			request: createWebSearchVerificationRequest(target.modelName),
 		});
 	}
@@ -615,6 +651,13 @@ function verificationDefinitions(
 				target.modelName,
 				target.maxOutput,
 			),
+		});
+	}
+	if (requiresMessageContentVerification(target)) {
+		definitions.push({
+			id: "message_content",
+			label: "Message content compatibility",
+			request: createBasicVerificationRequest(target.modelName),
 		});
 	}
 	return definitions;
@@ -661,14 +704,26 @@ export function disprovedCapabilities(
 	return capabilities;
 }
 
+function queuedCheck({
+	id,
+	label,
+}: {
+	id: string;
+	label: string;
+}): ProviderModelVerificationCheck {
+	return { id, label, status: "queued" };
+}
+
 export function createQueuedModelVerificationChecks(
 	target: ProviderModelVerificationTarget,
+	options: { postQuantumTls?: boolean } = {},
 ): ProviderModelVerificationCheck[] {
-	return verificationDefinitions(target).map(({ id, label }) => ({
-		id,
-		label,
-		status: "queued",
-	}));
+	return [
+		...(target.decisions
+			? createQueuedDecisionVerificationChecks(target)
+			: verificationDefinitions(target).map(queuedCheck)),
+		...(options.postQuantumTls ? [queuedCheck(POST_QUANTUM_TLS_CHECK)] : []),
+	];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -711,7 +766,7 @@ function textFromContent(value: unknown): string {
 		.join("");
 }
 
-function extractAssistantText(body: unknown): string {
+export function extractAssistantText(body: unknown): string {
 	const candidates = [
 		atPath(body, ["choices", "0", "message", "content"]),
 		atPath(body, ["candidates", "0", "content", "parts"]),
@@ -1112,6 +1167,8 @@ function validateResponse(
 	id: ModelVerificationCheckId,
 	body: unknown,
 	target: ProviderModelVerificationTarget,
+	/** The prompt grew past what the request could encode to: see `promptTokensShowSearchContext`. */
+	searchContext = false,
 ): string | null {
 	const assistantText = extractAssistantText(body);
 	switch (id) {
@@ -1156,7 +1213,9 @@ function validateResponse(
 			if (!assistantText) {
 				return "The provider returned no assistant content.";
 			}
-			return containsWebSearchEvidence(body)
+			return containsWebSearchEvidence(body) ||
+				reportedWebSearchCount(body) > 0 ||
+				searchContext
 				? null
 				: "The response did not contain evidence of a web search.";
 		default:
@@ -1277,7 +1336,10 @@ function upstreamErrorMessage(body: string, status: number): string {
 	return body.trim().slice(0, 500) || `Provider returned HTTP ${status}.`;
 }
 
-function splitTools(tools: OpenAIToolInput[] | undefined): {
+function splitTools(
+	tools: OpenAIToolInput[] | undefined,
+	toolChoice: ModelVerificationRequest["tool_choice"],
+): {
 	functionTools: OpenAIToolInput[] | undefined;
 	webSearchTool: WebSearchTool | undefined;
 } {
@@ -1294,6 +1356,10 @@ function splitTools(tools: OpenAIToolInput[] | undefined): {
 						type: "web_search",
 						search_context_size: search.search_context_size,
 						max_uses: search.max_uses,
+						// As the gateway does: a web_search tool_choice demands the search.
+						forced:
+							typeof toolChoice === "object" &&
+							toolChoice?.type === "web_search",
 					}
 				: undefined,
 	};
@@ -1302,7 +1368,6 @@ function splitTools(tools: OpenAIToolInput[] | undefined): {
 function isGoogleQueryTokenProvider(provider: ProviderId): boolean {
 	return [
 		"google-ai-studio",
-		"glacier",
 		"google-vertex",
 		"quartz",
 		"vertex-anthropic",
@@ -1327,6 +1392,8 @@ interface CheckFailure {
 	rejected: boolean;
 	/** Not the upstream's verdict (timeout, 5xx, auth): never narrows a listing. */
 	transient?: boolean;
+	/** A local configuration defect cannot be fixed by another probe. */
+	configuration?: boolean;
 	/**
 	 * The response was served but carries a protocol defect no other probe
 	 * variant would fix, so a ladder stops instead of narrowing the listing.
@@ -1362,6 +1429,12 @@ function isTimeoutError(error: unknown): boolean {
 	return error instanceof Error && error.name === "TimeoutError";
 }
 
+function checkTimeoutMs(definition: ModelVerificationDefinition): number {
+	return definition.id === "web_search" || definition.id === "context_size"
+		? 300_000
+		: 120_000;
+}
+
 async function attemptCheck(
 	definition: ModelVerificationDefinition,
 	options: RunModelVerificationOptions,
@@ -1373,6 +1446,7 @@ async function attemptCheck(
 			return await executeCheck(definition, options, context);
 		} catch (error) {
 			const timedOut = isTimeoutError(error);
+			const configuration = error instanceof ProviderConfigError;
 			if (timedOut && attempt < CHECK_TIMEOUT_ATTEMPTS) {
 				await onTimeout?.(attempt);
 				continue;
@@ -1386,10 +1460,11 @@ async function attemptCheck(
 			);
 			return {
 				message: timedOut
-					? `${message} (timed out on all ${CHECK_TIMEOUT_ATTEMPTS} attempts)`
+					? `The provider endpoint did not respond within ${checkTimeoutMs(definition) / 1000} seconds (timed out on all ${CHECK_TIMEOUT_ATTEMPTS} attempts).`
 					: message,
 				rejected: false,
-				transient: true,
+				transient: !configuration,
+				...(configuration ? { configuration: true } : {}),
 			};
 		}
 	}
@@ -1422,6 +1497,79 @@ function probeResult(
 	return failure
 		? { label, status: "failed", feedback: failure.message }
 		: { label, status: "passed" };
+}
+
+/** Probe labels of the vision check; regression history matches on them. */
+export const INLINE_IMAGE_PROBE = "image: data URL";
+export const IMAGE_URL_PROBE = "image: https URL";
+
+/**
+ * Proves vision with an inline image, then probes whether the endpoint also
+ * fetches an https image URL. A refused URL does not fail the check: the
+ * listing is marked `requiresBase64Images` and the gateway inlines images.
+ */
+async function runVisionCheck(
+	definition: ModelVerificationDefinition,
+	options: RunModelVerificationOptions,
+	context: CheckContext,
+	reportProbes: ProbeReporter,
+	onTimeout: TimeoutReporter,
+): Promise<CheckOutcome> {
+	const inline = await attemptCheck(definition, options, context, onTimeout);
+	if (options.target.requiresBase64Images) {
+		return { failure: inline };
+	}
+	const probes = [probeResult(INLINE_IMAGE_PROBE, inline)];
+	await reportProbes(probes);
+	if (inline) {
+		return { failure: inline, probes };
+	}
+	const remote = await attemptCheck(
+		{
+			...definition,
+			request: createVisionVerificationRequest(
+				options.target.modelName,
+				RED_IMAGE_URL,
+			),
+		},
+		options,
+		context,
+		onTimeout,
+	);
+	// A timeout or 5xx says nothing about URL support, so it never marks the
+	// listing; only a refusal or a wrong answer does.
+	const inconclusive = Boolean(remote?.transient || remote?.configuration);
+	probes.push({
+		...probeResult(IMAGE_URL_PROBE, remote),
+		...(inconclusive ? { inconclusive: true } : {}),
+	});
+	await reportProbes(probes);
+	if (!remote) {
+		return { failure: null, probes };
+	}
+	return {
+		failure: null,
+		probes,
+		feedback: inconclusive
+			? "Passed with an inline image; the image URL probe was inconclusive."
+			: "Passed with inline images only: the endpoint refused an https image URL, so the gateway sends images as data URLs.",
+	};
+}
+
+/** A vision check that passed inline but refused an image URL. */
+export function requiresInlineImages(
+	checks: ProviderModelVerificationCheck[],
+): boolean {
+	const vision = checks.find((check) => check.id === "vision");
+	return (
+		vision?.status === "passed" &&
+		(vision.probes ?? []).some(
+			(probe) =>
+				probe.label === IMAGE_URL_PROBE &&
+				probe.status === "failed" &&
+				!probe.inconclusive,
+		)
+	);
 }
 
 /**
@@ -1650,12 +1798,30 @@ async function runCheck(
 	reportProbes: ProbeReporter,
 	onTimeout: TimeoutReporter,
 ): Promise<CheckOutcome> {
+	if (definition.id === "message_content") {
+		return await runMessageContentCheck(
+			definition,
+			options,
+			context,
+			reportProbes,
+			onTimeout,
+		);
+	}
 	if (definition.id === "reasoning" || definition.id === "reasoning_budget") {
 		return await runReasoningCheck(
 			definition,
 			options,
 			context,
 			knownUnsupportedReasoningEfforts,
+			reportProbes,
+			onTimeout,
+		);
+	}
+	if (definition.id === "vision") {
+		return await runVisionCheck(
+			definition,
+			options,
+			context,
 			reportProbes,
 			onTimeout,
 		);
@@ -1715,7 +1881,7 @@ async function runCheck(
 		if (!failure) {
 			return { failure: null, unsupportedToolChoices, probes };
 		}
-		if (failure.transient) {
+		if (failure.transient || failure.configuration) {
 			return { failure, probes };
 		}
 		if (failure.conclusive) {
@@ -1731,135 +1897,19 @@ async function executeCheck(
 	options: RunModelVerificationOptions,
 	context: CheckContext,
 ): Promise<CheckFailure | null> {
-	const knownProvider = providers.some(
-		(provider) => provider.id === options.target.providerId,
-	);
-	if (!knownProvider && !options.baseUrl) {
-		return {
-			message: `Provider ${options.target.providerId} has no registered endpoint.`,
-			rejected: false,
-		};
-	}
-	if (options.baseUrl) {
-		await assertSafeProviderUrl(options.baseUrl);
-	}
-	const provider = (
-		knownProvider ? options.target.providerId : "custom"
-	) as ProviderId;
-	const transportProvider = getProviderApiTransport(
-		provider,
-		options.target.apiFormat,
-	);
-	let requestToken = options.token;
-	if (
-		provider === "vertex-anthropic" ||
-		provider === "vertex-openai" ||
-		(provider === "google-vertex" && options.token.trim().startsWith("{"))
-	) {
-		requestToken = await getGcpServiceAccountAccessToken(options.token);
-	}
+	const { endpoint, headers, payload, requestToken } =
+		await prepareProviderModelVerificationRequest(
+			definition.request,
+			options,
+			definition.id === "reasoning_budget" ? 256 : undefined,
+		);
 	context.secrets.add(requestToken);
-	const endpoint = getProviderEndpoint(
-		provider,
-		options.baseUrl,
-		options.target.externalId,
-		isGoogleQueryTokenProvider(provider) ||
-			transportProvider === "google-vertex"
-			? requestToken
-			: undefined,
-		definition.request.stream ?? false,
-		options.target.reasoning,
-		false,
-		options.providerKeyOptions,
-		undefined,
-		false,
-		options.target.region ?? undefined,
-		options.skipEnvVars,
-		options.target.modelName,
-		transportProvider === "google-vertex" && provider !== "google-vertex"
-			? "api-key"
-			: undefined,
-		undefined,
-		options.target.apiFormat,
-	);
-	const useResponsesApi = options.target.apiFormat === "openai-responses";
-	const { functionTools, webSearchTool } = splitTools(definition.request.tools);
-	let payload = await prepareRequestBody(
-		transportProvider,
-		options.target.modelName,
-		null,
-		getUpstreamModelId(
-			provider,
-			options.target.modelName,
-			options.target.externalId,
-			options.target.region,
-		),
-		definition.request.messages,
-		definition.request.stream ?? false,
-		definition.request.temperature,
-		definition.request.max_tokens,
-		undefined,
-		undefined,
-		undefined,
-		definition.request.response_format,
-		functionTools,
-		definition.request.tool_choice,
-		definition.request.reasoning_effort,
-		options.target.reasoning,
-		false,
-		20,
-		null,
-		undefined,
-		undefined,
-		undefined,
-		false,
-		webSearchTool,
-		definition.id === "reasoning_budget" ? 256 : undefined,
-		useResponsesApi,
-	);
-	// The OpenAI Responses body always carries a reasoning block (every OpenAI
-	// model on that surface reasons). A carrier listing that declares no
-	// reasoning runs against an endpoint that rejects it, so drop it — and the
-	// encrypted reasoning payload it would return — from the preflight.
-	if (
-		useResponsesApi &&
-		!options.target.reasoning &&
-		!(payload instanceof FormData)
-	) {
-		const {
-			reasoning: _reasoning,
-			include: _include,
-			...withoutReasoning
-		} = payload as OpenAIResponsesRequestBody;
-		payload = withoutReasoning as ProviderRequestBody;
-	}
-	const headers = getProviderHeaders(transportProvider, requestToken, {
-		providerKeyOptions: options.providerKeyOptions,
-		skipEnvVars: options.skipEnvVars,
-		tokenType:
-			transportProvider === "google-vertex" && provider !== "google-vertex"
-				? "api-key"
-				: undefined,
-	});
-	if (!(payload instanceof FormData)) {
-		headers["Content-Type"] = "application/json";
-	}
-	if (
-		provider === "anthropic" &&
-		definition.request.response_format?.type === "json_schema"
-	) {
-		headers["anthropic-beta"] = "structured-outputs-2025-11-13";
-	}
 	const response = await (options.fetchImplementation ?? fetch)(endpoint, {
 		method: "POST",
 		redirect: "error",
 		headers,
 		body: payload instanceof FormData ? payload : JSON.stringify(payload),
-		signal: AbortSignal.timeout(
-			definition.id === "web_search" || definition.id === "context_size"
-				? 300_000
-				: 120_000,
-		),
+		signal: AbortSignal.timeout(checkTimeoutMs(definition)),
 	});
 	const bodyText = await response.text();
 	if (!response.ok) {
@@ -1903,7 +1953,13 @@ async function executeCheck(
 	if (definition.calibration) {
 		return null;
 	}
-	const invalid = validateResponse(definition.id, body, options.target);
+	const invalid = validateResponse(
+		definition.id,
+		body,
+		options.target,
+		definition.id === "web_search" &&
+			promptTokensShowSearchContext(reportedInputTokens(body), payload),
+	);
 	if (invalid) {
 		return { message: invalid, rejected: false };
 	}
@@ -1932,11 +1988,11 @@ function optionalDefect(
 	return null;
 }
 
-export async function runProviderModelVerification(
+async function runModelChecks(
 	options: RunModelVerificationOptions,
 ): Promise<ModelVerificationRunResult> {
 	const definitions = verificationDefinitions(options.target);
-	const checks = createQueuedModelVerificationChecks(options.target);
+	const checks = definitions.map(queuedCheck);
 	const context: CheckContext = {
 		secrets: new Set([options.token]),
 		optionalWarnings: new Set(),
@@ -2014,13 +2070,19 @@ export async function runProviderModelVerification(
 		await options.onCheck?.(completed);
 		// A missed optional check means the endpoint served the request, so the
 		// capability checks still have something to verify.
-		if (definition.id === "basic" && failure && !failure.conclusive) {
+		if (
+			failure &&
+			(failure.configuration ||
+				(definition.id === "basic" && !failure.conclusive))
+		) {
 			for (let rest = index + 1; rest < definitions.length; rest++) {
 				const skipped: ProviderModelVerificationCheck = {
 					id: definitions[rest].id,
 					label: definitions[rest].label,
 					status: "skipped",
-					feedback: "Skipped because the basic completion failed.",
+					feedback: failure.configuration
+						? "Skipped because provider configuration is incomplete."
+						: "Skipped because the basic completion failed.",
 				};
 				checks[rest] = skipped;
 				await options.onCheck?.(skipped);
@@ -2055,6 +2117,9 @@ export async function runProviderModelVerification(
 export async function runProviderKeySmokeTest(
 	options: Omit<RunModelVerificationOptions, "onCheck">,
 ): Promise<string | null> {
+	if (options.target.decisions) {
+		return await runDecisionKeySmokeTest(options);
+	}
 	const outcome = await runCheck(
 		{
 			id: "basic",
@@ -2076,6 +2141,118 @@ export async function runProviderKeySmokeTest(
 
 function verificationCredentialRowId(id: string): string {
 	return `model-verification:${id}`;
+}
+
+async function verificationEndpoint(
+	options: RunModelVerificationOptions,
+): Promise<string> {
+	if (options.target.decisions) {
+		if (options.baseUrl) {
+			await assertSafeProviderUrl(options.baseUrl);
+		}
+		return decisionsEndpoint(options).url;
+	}
+	const { endpoint } = await prepareProviderModelVerificationRequest(
+		createBasicVerificationRequest(options.target.modelName),
+		options,
+	);
+	return endpoint;
+}
+
+async function runPostQuantumTlsCheck(
+	options: RunModelVerificationOptions,
+): Promise<ProviderModelVerificationCheck> {
+	const { id, label } = POST_QUANTUM_TLS_CHECK;
+	let feedback = "Passed";
+	let failure: string | undefined;
+	try {
+		const probe = await probePostQuantumTls(
+			await verificationEndpoint(options),
+			// A tenant-supplied host stays pinned to public addresses.
+			options.baseUrl ? { lookup: safeOutboundLookup } : {},
+		);
+		switch (probe.status) {
+			case "post-quantum":
+				feedback = `${probe.host} negotiated ${probe.group}.`;
+				break;
+			case "classical":
+				failure = `${probe.host} negotiated only ${probe.group} over ${probe.protocol} and refused every post-quantum hybrid key exchange. Enable X25519MLKEM768 on TLS 1.3, for example with OpenSSL 3.5 or later, or a CDN or load balancer that offers it.`;
+				break;
+			case "unreachable":
+				failure = `Could not complete a TLS handshake with ${probe.host} (${probe.error}).`;
+				break;
+			case "insecure":
+				failure = `${probe.host} is not served over HTTPS.`;
+				break;
+		}
+	} catch (error) {
+		failure = redactSecrets(
+			(error instanceof Error
+				? error.message
+				: "The endpoint could not be resolved."
+			).slice(0, 500),
+			new Set([options.token]),
+		);
+	}
+	if (!failure) {
+		return { id, label, status: "passed", feedback };
+	}
+	return POST_QUANTUM_TLS_REQUIRED
+		? { id, label, status: "failed", feedback: failure }
+		: {
+				id,
+				label,
+				status: "passed",
+				feedback: "Not required yet.",
+				warning: failure,
+			};
+}
+
+export async function runProviderModelVerification(
+	options: RunModelVerificationOptions,
+): Promise<ModelVerificationRunResult> {
+	const result = options.target.decisions
+		? await runDecisionVerification(options)
+		: await runModelChecks(options);
+	if (!options.checkPostQuantumTls) {
+		return result;
+	}
+	await options.onCheck?.({ ...POST_QUANTUM_TLS_CHECK, status: "running" });
+	const postQuantum = await runPostQuantumTlsCheck(options);
+	await options.onCheck?.(postQuantum);
+	const checks = [...result.checks, postQuantum];
+	const allPassed = result.passed && postQuantum.status === "passed";
+	const failed = checks.filter((check) => check.status === "failed").length;
+	const passed = checks.filter((check) => check.status === "passed").length;
+	const warned = checks.filter(
+		(check) =>
+			check.status === "passed" &&
+			(check.warning || check.optionalWarnings?.length),
+	).length;
+	return {
+		...result,
+		passed: allPassed,
+		checks,
+		summary: allPassed
+			? `${passed} verification check${passed === 1 ? "" : "s"} passed${warned ? ` (${warned} with a warning)` : ""}.`
+			: `${failed} of ${checks.length} verification checks failed.`,
+	};
+}
+
+/** Gates listings once required; older runs without the check must then be repeated. */
+export function hasPostQuantumTlsVerification(
+	checks: ProviderModelVerificationCheck[],
+): boolean {
+	return (
+		!POST_QUANTUM_TLS_REQUIRED ||
+		checks.some(
+			(check) =>
+				// A warning-only pass from before the requirement does not count.
+				check.id === POST_QUANTUM_TLS_CHECK.id &&
+				check.status === "passed" &&
+				!check.warning,
+		)
+	);
 }
 
 // Admin-initiated runs belong to no carrier, so they get their own fixed
@@ -2140,4 +2317,257 @@ export function decryptClaimVerificationKey(
 		claimVerificationKeyRowId(claimId),
 		verificationCredentialScope(providerCompanyId),
 	);
+}
+async function runMessageContentCheck(
+	definition: ModelVerificationDefinition,
+	options: RunModelVerificationOptions,
+	context: CheckContext,
+	reportProbes: ProbeReporter,
+	onTimeout: TimeoutReporter,
+): Promise<CheckOutcome> {
+	const probes: ProviderModelVerificationProbe[] = [];
+	let firstFailure: CheckFailure | null = null;
+	for (const stream of options.target.streaming ? [false, true] : [false]) {
+		for (const role of ["system", "assistant", "user"] as const) {
+			const label = `${role} text array (${stream ? "streaming" : "non-streaming"})`;
+			const messages: BaseMessage[] =
+				role === "assistant"
+					? [
+							{ role: "user", content: "Reply with exactly OK." },
+							{
+								role,
+								content: [
+									{ type: "text", text: "O" },
+									{ type: "text", text: "K" },
+								],
+							},
+							{ role: "user", content: "Repeat your previous answer." },
+						]
+					: [
+							{
+								role,
+								content: [
+									{ type: "text", text: "Reply with " },
+									{ type: "text", text: "exactly OK." },
+								],
+							},
+							...(role === "system"
+								? [{ role: "user" as const, content: "Proceed." }]
+								: []),
+						];
+			const failure = await attemptCheck(
+				{
+					...definition,
+					request: { model: options.target.modelName, messages, stream },
+				},
+				options,
+				{ ...context, basicUsage: undefined },
+				onTimeout,
+			);
+			probes.push(probeResult(label, failure));
+			await reportProbes(probes);
+			if (failure) {
+				firstFailure ??= {
+					...failure,
+					message: `${label}: ${failure.message}`,
+				};
+				if (failure.transient || failure.configuration) {
+					return { failure: firstFailure, probes };
+				}
+			}
+		}
+	}
+	return { failure: firstFailure, probes };
+}
+export function hasMessageContentVerification(
+	target: ProviderModelVerificationTarget,
+	checks: ProviderModelVerificationCheck[],
+): boolean {
+	return (
+		!requiresMessageContentVerification(target) ||
+		checks.some(
+			(check) => check.id === "message_content" && check.status === "passed",
+		)
+	);
+}
+export async function prepareProviderModelVerificationRequest(
+	request: ModelVerificationRequest,
+	options: RunModelVerificationOptions,
+	reasoningBudget?: number,
+) {
+	const knownProvider = providers.some(
+		(provider) => provider.id === options.target.providerId,
+	);
+	if (!knownProvider && !options.baseUrl) {
+		throw new ProviderConfigError(
+			`Provider ${options.target.providerId} has no registered endpoint.`,
+		);
+	}
+	if (options.baseUrl) {
+		await assertSafeProviderUrl(options.baseUrl);
+	}
+	const provider = (
+		knownProvider ? options.target.providerId : "custom"
+	) as ProviderId;
+	const transportProvider = getProviderApiTransport(
+		provider,
+		options.target.apiFormat,
+	);
+	let requestToken = options.token;
+	if (
+		provider === "vertex-anthropic" ||
+		provider === "vertex-openai" ||
+		(provider === "google-vertex" && options.token.trim().startsWith("{"))
+	) {
+		requestToken = await getGcpServiceAccountAccessToken(options.token);
+	}
+	const endpoint = getProviderEndpoint(
+		provider,
+		options.baseUrl,
+		options.target.externalId,
+		isGoogleQueryTokenProvider(provider) ||
+			transportProvider === "google-vertex"
+			? requestToken
+			: undefined,
+		request.stream ?? false,
+		options.target.reasoning,
+		false,
+		options.providerKeyOptions,
+		undefined,
+		false,
+		options.target.region ?? undefined,
+		options.skipEnvVars,
+		"__airside_verification_snapshot__",
+		transportProvider === "google-vertex" && provider !== "google-vertex"
+			? "api-key"
+			: undefined,
+		undefined,
+		options.target.apiFormat,
+	);
+	const useResponsesApi = options.target.apiFormat === "openai-responses";
+	const { functionTools, webSearchTool } = splitTools(
+		request.tools,
+		request.tool_choice,
+	);
+	// The gateway forces the tool shape with "required"; a listing that does not
+	// take that mode is probed the way it will be served, unforced.
+	const declaredToolChoices = options.target.supportedToolChoices;
+	if (
+		webSearchTool?.forced &&
+		options.target.webSearchFormat === "web_search_tool" &&
+		declaredToolChoices?.length &&
+		!declaredToolChoices.includes("required")
+	) {
+		webSearchTool.forced = false;
+	}
+	// Claude on AWS Bedrock is shaped as Anthropic from its own mapping, and
+	// its Messages API takes the inference profile in the body.
+	const awsBedrockMessages =
+		provider === "aws-bedrock" &&
+		options.target.apiFormat === "anthropic-messages";
+	const requestOptions: Parameters<typeof prepareRequestBody> = [
+		transportProvider,
+		options.target.modelName,
+		options.target.region ?? null,
+		awsBedrockMessages
+			? getUpstreamModelId(
+					provider,
+					options.target.modelName,
+					options.target.externalId,
+					options.target.region,
+					{
+						providerKeyOptions: options.providerKeyOptions,
+						skipEnvVars: options.skipEnvVars,
+					},
+				)
+			: options.target.externalId,
+		request.messages,
+		request.stream ?? false,
+		request.temperature,
+		request.max_tokens,
+		undefined,
+		undefined,
+		undefined,
+		request.response_format,
+		functionTools,
+		request.tool_choice,
+		request.reasoning_effort,
+		options.target.reasoning,
+		false,
+		20,
+		null,
+	];
+	requestOptions[23] = webSearchTool;
+	requestOptions[24] = reasoningBudget;
+	requestOptions[25] = useResponsesApi;
+	// Catalogue flags the target does not freeze (reasoningMode, …) shape the
+	// probe exactly as the gateway serves the mapping.
+	const catalogueMapping = knownProvider
+		? catalogueMappingFor({
+				modelId: options.target.modelName,
+				providerId: options.target.providerId,
+				region: options.target.region,
+			})
+		: undefined;
+	requestOptions[36] = {
+		...catalogueMapping,
+		providerId: awsBedrockMessages ? provider : (transportProvider as Provider),
+		externalId: options.target.externalId,
+		streaming: options.target.streaming,
+		vision: options.target.vision,
+		tools: options.target.tools,
+		jsonOutput: options.target.jsonOutput,
+		jsonOutputSchema: options.target.jsonOutputSchema,
+		reasoning: options.target.reasoning,
+		reasoningMaxTokens: options.target.reasoningMaxTokens,
+		reasoningEfforts:
+			(options.target.reasoningEfforts as ReasoningEffort[] | null) ??
+			catalogueMapping?.reasoningEfforts,
+		supportedToolChoices:
+			options.target.supportedToolChoices ??
+			catalogueMapping?.supportedToolChoices,
+		// The image URL probe must reach the endpoint as a URL.
+		requiresBase64Images: options.target.requiresBase64Images ?? false,
+		webSearch: options.target.webSearch,
+		webSearchFormat:
+			options.target.webSearchFormat ?? catalogueMapping?.webSearchFormat,
+		region: options.target.region ?? undefined,
+	};
+	requestOptions[40] =
+		options.target.webSearchFormat ?? catalogueMapping?.webSearchFormat;
+	let payload = await prepareRequestBody(...requestOptions);
+	// The OpenAI Responses body always carries a reasoning block (every OpenAI
+	// model on that surface reasons). A carrier listing that declares no
+	// reasoning runs against an endpoint that rejects it, so drop it — and the
+	// encrypted reasoning payload it would return — from the preflight.
+	if (
+		useResponsesApi &&
+		!options.target.reasoning &&
+		!(payload instanceof FormData)
+	) {
+		const {
+			reasoning: _reasoning,
+			include: _include,
+			...withoutReasoning
+		} = payload as OpenAIResponsesRequestBody;
+		payload = withoutReasoning as ProviderRequestBody;
+	}
+	const headers = getProviderHeaders(transportProvider, requestToken, {
+		providerKeyOptions: options.providerKeyOptions,
+		skipEnvVars: options.skipEnvVars,
+		tokenType:
+			transportProvider === "google-vertex" && provider !== "google-vertex"
+				? "api-key"
+				: undefined,
+	});
+	if (!(payload instanceof FormData)) {
+		headers["Content-Type"] = "application/json";
+	}
+	if (
+		provider === "anthropic" &&
+		request.response_format?.type === "json_schema"
+	) {
+		headers["anthropic-beta"] = "structured-outputs-2025-11-13";
+	}
+	return { endpoint, headers, payload, requestToken };
 }

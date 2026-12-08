@@ -1,4 +1,4 @@
-import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -8,21 +8,34 @@ import {
 } from "@/lib/account-deletion.js";
 import { isUserHighRisk } from "@/lib/account-risk.js";
 import {
+	countNonCompliantApiKeys,
+	MAX_API_KEY_LIFETIME_DAYS,
+	MIN_API_KEY_LIFETIME_DAYS,
+} from "@/lib/api-key-lifetime.js";
+import {
 	getOrganizationDeletionBlockers,
 	ORGANIZATION_DELETE_IDLE_DAYS,
 	ORGANIZATION_DELETE_MAX_CREDITS,
 } from "@/lib/organization-deletion.js";
+import { projectBudgetResponseFields } from "@/lib/project-budget.js";
+import { providerCompliancePolicySchema } from "@/lib/provider-compliance-policy.js";
+import {
+	getNetPaidTopUps,
+	REFERRAL_MIN_NET_TOP_UPS_USD,
+} from "@/lib/referral-eligibility.js";
 import {
 	computeSelfRefundEligibility,
 	executeSelfRefund,
 	hasRefundAction,
 	refundFeedbackBodySchema,
 } from "@/lib/self-refund.js";
+import { assertSsoDomainsUnclaimed } from "@/lib/sso-domains.js";
 import {
 	getUserProjectIds,
 	getAdminOrganizationIds,
 	userHasOrganizationAccess,
 } from "@/utils/authorization.js";
+import { createRoute } from "@/utils/create-route.js";
 import { getOrCreateDefaultOrganization } from "@/utils/default-org.js";
 import {
 	buildInvoiceDataForTransaction,
@@ -30,6 +43,7 @@ import {
 	isInvoiceableTransaction,
 	isRefundTransaction,
 } from "@/utils/invoice.js";
+import { resolveInvoiceBillingDetails } from "@/utils/plan-billing.js";
 import {
 	providerCacheAutoTtlSchema,
 	providerCacheControlModeSchema,
@@ -51,7 +65,10 @@ import {
 } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
 import { redisClient } from "@llmgateway/cache";
-import { organizationBillingFields } from "@llmgateway/db";
+import {
+	organizationBillingFields,
+	transactionPaymentMethods,
+} from "@llmgateway/db";
 import {
 	and,
 	cdb,
@@ -65,11 +82,14 @@ import {
 	tables,
 	projectHourlyStats,
 	getEffectiveProviders,
+	invalidateOrganizationsCache,
 } from "@llmgateway/db";
-import { getProviderCountries, models, providers } from "@llmgateway/models";
+import {
+	GATEWAY_WEB_SEARCH_ENGINE_IDS,
+	getProviderCountries,
+} from "@llmgateway/models";
 import {
 	CREDIT_TOP_UP_MAX_AMOUNT,
-	CUSTOM_PROVIDER_NAME_REGEX,
 	getBaseLimit,
 	getNextSpendTier,
 	getOrgSpendTier,
@@ -84,7 +104,12 @@ import {
 	spendDailyKey,
 	spendMonthlyKey,
 } from "@llmgateway/shared";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import {
+	ENTERPRISE_FEATURES,
+	getOrganizationEnterpriseFeatures,
+	hasOrganizationEnterpriseAccess,
+	hasOrganizationEnterpriseFeature,
+} from "@llmgateway/shared/enterprise-license";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { isSmartRoutingAvailable } from "@llmgateway/shared/smart-routing";
 
@@ -93,65 +118,9 @@ import type { SmartRoutingConfig } from "@llmgateway/shared/smart-routing";
 
 export const organization = new OpenAPIHono<ServerTypes>();
 
-// Closed sets for the compliance policy's fine-grained restriction lists.
-// Custom providers are addressed as `custom:<name>` and their models as
-// `<name>/<model>`; the names are only format-validated because provider keys
-// can be created/renamed independently of the stored policy.
-const catalogueProviderIds = new Set<string>(
-	providers.map((provider) => provider.id),
-);
-const catalogueModelIds = new Set<string>(models.map((model) => model.id));
-const customProviderRefRegex = new RegExp(
-	`^custom:${CUSTOM_PROVIDER_NAME_REGEX.source.slice(1, -1)}$`,
-);
-const customModelRefRegex = new RegExp(
-	`^${CUSTOM_PROVIDER_NAME_REGEX.source.slice(1, -1)}/.+$`,
-);
-
 const zdrRetentionConflictMessage =
 	"Zero data retention requires Metadata Only. Disable payload retention before enabling ZDR, or disable ZDR before enabling payload retention.";
-
-const complianceProviderRefSchema = z
-	.string()
-	.max(256)
-	.refine(
-		(ref) => catalogueProviderIds.has(ref) || customProviderRefRegex.test(ref),
-		{ message: "Unknown provider" },
-	);
-
-const complianceModelRefSchema = z
-	.string()
-	.max(256)
-	.refine(
-		(ref) => catalogueModelIds.has(ref) || customModelRefRegex.test(ref),
-		{
-			message: "Unknown model",
-		},
-	);
-
 // Define schemas directly with Zod instead of using createSelectSchema
-const providerCompliancePolicySchema = z.object({
-	enabled: z.boolean(),
-	requireSoc2: z.boolean().optional(),
-	requireSoc2Type2: z.boolean().optional(),
-	requireIso27001: z.boolean().optional(),
-	requireSoc2OrIso27001: z.boolean().optional(),
-	requireGdpr: z.boolean().optional(),
-	blockApiTraining: z.boolean().optional(),
-	blockPromptLogging: z.boolean().optional(),
-	zeroDataRetention: z.boolean().optional(),
-	blockStealthProviders: z.boolean().optional(),
-	allowedCountries: z
-		.array(
-			z.string().regex(/^[A-Z]{2}$/, "Use an ISO 3166-1 alpha-2 country code"),
-		)
-		.optional(),
-	blockedProviders: z.array(complianceProviderRefSchema).max(500).optional(),
-	allowedProviders: z.array(complianceProviderRefSchema).max(500).optional(),
-	blockedModels: z.array(complianceModelRefSchema).max(500).optional(),
-	allowedModels: z.array(complianceModelRefSchema).max(500).optional(),
-});
-
 const organizationSchema = z
 	.object({
 		id: z.string(),
@@ -184,6 +153,9 @@ const organizationSchema = z
 		providerCompliancePolicy: providerCompliancePolicySchema.nullable(),
 		smartRoutingConfig: smartRoutingConfigInputSchema.nullable(),
 		ssoAutoJoinDomain: z.string().nullable(),
+		// Engine for web search on providers without native search; null = the
+		// default engine.
+		webSearchEngine: z.string().nullable(),
 		status: z.enum(["active", "inactive", "deleted"]).nullable(),
 		blockReason: z.string().nullable(),
 		autoTopUpEnabled: z.boolean(),
@@ -229,11 +201,15 @@ const organizationSchema = z
 		defaultDeveloperPeriodUsageDurationUnit: z
 			.enum(["hour", "day", "week", "month"])
 			.nullable(),
+		// Maximum API key lifetime in days; null = no limit.
+		maxApiKeyLifetimeDays: z.number().int().nullable(),
 		// The authenticated user's role in this org. Populated by GET /orgs so the
 		// dashboard can gate org-level UI (e.g. hide org nav from project-scoped
 		// "developer" members). Omitted by single-org endpoints.
 		role: z.enum(["owner", "admin", "project_admin", "developer"]).optional(),
 		enterpriseAccess: z.boolean().optional(),
+		// Enterprise features the org may use; empty without enterprise access.
+		enterpriseFeatures: z.array(z.enum(ENTERPRISE_FEATURES)).optional(),
 	})
 	.partial(organizationBillingFields);
 
@@ -259,10 +235,22 @@ const projectSchema = z.object({
 	endUserSupportEmail: z.string().nullable(),
 	endUserStatementDescriptorSuffix: z.string().nullable(),
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable(),
+	usageLimit: projectBudgetResponseFields.usageLimit,
+	periodUsageLimit: projectBudgetResponseFields.periodUsageLimit,
+	periodUsageDurationValue:
+		projectBudgetResponseFields.periodUsageDurationValue,
+	periodUsageDurationUnit: projectBudgetResponseFields.periodUsageDurationUnit,
 });
 
+// Names land in email subjects and headers, so control characters are refused.
+const organizationNameSchema = z
+	.string()
+	.min(1)
+	.max(255)
+	.regex(/^\P{Cc}*$/u, "Name cannot contain control characters");
+
 const createOrganizationSchema = z.object({
-	name: z.string().min(1).max(255),
+	name: organizationNameSchema,
 });
 
 // Logos are stored inline as small base64 data URLs (no object storage).
@@ -274,7 +262,7 @@ const LOGO_DATA_URL_REGEX =
 	/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
 
 const updateOrganizationSchema = z.object({
-	name: z.string().min(1).max(255).optional(),
+	name: organizationNameSchema.optional(),
 	logo: z
 		.string()
 		.max(LOGO_MAX_CHARS)
@@ -294,6 +282,18 @@ const updateOrganizationSchema = z.object({
 		.optional(),
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable().optional(),
 	ssoAutoJoinDomain: z.string().max(253).nullable().optional(),
+	webSearchEngine: z.enum(GATEWAY_WEB_SEARCH_ENGINE_IDS).nullable().optional(),
+	maxApiKeyLifetimeDays: z
+		.number()
+		.int()
+		.min(MIN_API_KEY_LIFETIME_DAYS)
+		.max(MAX_API_KEY_LIFETIME_DAYS)
+		.nullable()
+		.optional()
+		.openapi({
+			description:
+				"Maximum API key lifetime in days. New keys default to and must expire within it; existing keys are left unchanged. Null removes the limit. Setting a value requires the access control enterprise feature.",
+		}),
 	autoTopUpEnabled: z.boolean().optional(),
 	autoTopUpThreshold: z.number().min(5).optional(),
 	autoTopUpAmount: z
@@ -373,6 +373,11 @@ const transactionSchema = z.object({
 	description: z.string().nullable(),
 	relatedTransactionId: z.string().nullable(),
 	refundReason: z.string().nullable(),
+	// Payment channel and its reference, set on manual payments and
+	// enterprise license fees (`card` = enterprise fee charged through a Stripe
+	// invoice).
+	paymentMethod: z.enum(transactionPaymentMethods).nullable(),
+	externalReference: z.string().nullable(),
 	// Self-refund eligibility, present only on refund-candidate purchase types.
 	refund: refundEligibilitySchema.optional(),
 });
@@ -433,6 +438,7 @@ organization.openapi(getOrganizations, async (c) => {
 				uo.organization?.id,
 				uo.organization?.plan,
 			),
+			enterpriseFeatures: getOrganizationEnterpriseFeatures(uo.organization),
 		}))
 		.filter((org) => org.status !== "deleted")
 		// Personal and chat orgs are hidden from the regular dashboard. The
@@ -459,6 +465,8 @@ organization.openapi(getOrganizations, async (c) => {
 						defaultOrganization.id,
 						defaultOrganization.plan,
 					),
+					enterpriseFeatures:
+						getOrganizationEnterpriseFeatures(defaultOrganization),
 				},
 			];
 		}
@@ -590,26 +598,32 @@ organization.openapi(createOrganization, async (c) => {
 		});
 	}
 
-	const [newOrganization] = await db
-		.insert(tables.organization)
-		.values({
-			name,
-			billingEmail: user.email,
-			// A flagged user cannot escape the block by creating a fresh org.
-			riskFlagged: await isUserHighRisk(user.id),
-		})
-		.returning();
+	// A flagged user cannot escape the block by creating a fresh org.
+	const riskFlagged = await isUserHighRisk(user.id);
 
-	await db.insert(tables.userOrganization).values({
-		userId: user.id,
-		organizationId: newOrganization.id,
-		role: "owner",
-	});
+	const newOrganization = await db.transaction(async (tx) => {
+		const [org] = await tx
+			.insert(tables.organization)
+			.values({
+				name,
+				billingEmail: user.email,
+				riskFlagged,
+			})
+			.returning();
 
-	await db.insert(tables.project).values({
-		name: "Default Project",
-		organizationId: newOrganization.id,
-		mode: "hybrid",
+		await tx.insert(tables.userOrganization).values({
+			userId: user.id,
+			organizationId: org.id,
+			role: "owner",
+		});
+
+		await tx.insert(tables.project).values({
+			name: "Default Project",
+			organizationId: org.id,
+			mode: "hybrid",
+		});
+
+		return org;
 	});
 
 	await logAuditEvent({
@@ -697,6 +711,8 @@ organization.openapi(updateOrganization, async (c) => {
 		providerCompliancePolicy,
 		smartRoutingConfig,
 		ssoAutoJoinDomain,
+		webSearchEngine,
+		maxApiKeyLifetimeDays,
 		autoTopUpEnabled,
 		autoTopUpThreshold,
 		autoTopUpAmount,
@@ -741,7 +757,9 @@ organization.openapi(updateOrganization, async (c) => {
 		retentionLevel !== undefined ||
 		autoTopUpEnabled !== undefined ||
 		autoTopUpThreshold !== undefined ||
-		autoTopUpAmount !== undefined;
+		autoTopUpAmount !== undefined ||
+		// The engine sets the per-search price.
+		webSearchEngine !== undefined;
 
 	// Only owners can update billing and policy settings
 	if (isBillingOrPolicyUpdate && userOrganization.role !== "owner") {
@@ -764,9 +782,9 @@ organization.openapi(updateOrganization, async (c) => {
 	// Payload retention is Enterprise-only. Turning it off, or re-saving a
 	// setting kept from before a downgrade, stays allowed until the transition
 	// window closes.
-	const retentionEnterpriseAccess = hasOrganizationEnterpriseAccess(
-		userOrganization.organization?.id,
-		userOrganization.organization?.plan,
+	const retentionEnterpriseAccess = hasOrganizationEnterpriseFeature(
+		userOrganization.organization,
+		"data_retention",
 	);
 	if (
 		retentionLevel === "retain" &&
@@ -836,13 +854,14 @@ organization.openapi(updateOrganization, async (c) => {
 			// so a downgraded org must be able to turn a leftover policy off.
 			providerCompliancePolicy !== null &&
 			providerCompliancePolicy.enabled &&
-			!hasOrganizationEnterpriseAccess(
-				userOrganization.organization?.id,
-				userOrganization.organization?.plan,
+			!hasOrganizationEnterpriseFeature(
+				userOrganization.organization,
+				"compliance",
 			)
 		) {
 			throw new HTTPException(403, {
-				message: "Provider compliance policies require an enterprise plan",
+				message:
+					"Provider compliance policies are not included in your enterprise plan",
 			});
 		}
 	}
@@ -906,13 +925,10 @@ organization.openapi(updateOrganization, async (c) => {
 	let normalizedSsoDomain: string | null | undefined;
 	if (ssoAutoJoinDomain !== undefined) {
 		if (
-			!hasOrganizationEnterpriseAccess(
-				userOrganization.organization?.id,
-				userOrganization.organization?.plan,
-			)
+			!hasOrganizationEnterpriseFeature(userOrganization.organization, "sso")
 		) {
 			throw new HTTPException(403, {
-				message: "SSO auto-join requires an enterprise plan",
+				message: "SSO auto-join is not included in your enterprise plan",
 			});
 		}
 		if (
@@ -933,8 +949,25 @@ organization.openapi(updateOrganization, async (c) => {
 						"Invalid or disallowed domain. Use a corporate domain like acme.com (consumer email domains are not allowed).",
 				});
 			}
+			await assertSsoDomainsUnclaimed([normalized], id);
 			normalizedSsoDomain = normalized;
 		}
+	}
+
+	// Key lifetime limits are an access control feature. Clearing stays allowed
+	// so a downgraded organization can drop a leftover limit.
+	if (
+		maxApiKeyLifetimeDays !== undefined &&
+		maxApiKeyLifetimeDays !== null &&
+		!hasOrganizationEnterpriseFeature(
+			userOrganization.organization,
+			"access_control",
+		)
+	) {
+		throw new HTTPException(403, {
+			message:
+				"A maximum API key lifetime is not included in your enterprise plan",
+		});
 	}
 
 	const updateData: any = {};
@@ -970,6 +1003,12 @@ organization.openapi(updateOrganization, async (c) => {
 	}
 	if (normalizedSsoDomain !== undefined) {
 		updateData.ssoAutoJoinDomain = normalizedSsoDomain;
+	}
+	if (webSearchEngine !== undefined) {
+		updateData.webSearchEngine = webSearchEngine;
+	}
+	if (maxApiKeyLifetimeDays !== undefined) {
+		updateData.maxApiKeyLifetimeDays = maxApiKeyLifetimeDays;
 	}
 	if (autoTopUpEnabled !== undefined) {
 		updateData.autoTopUpEnabled = autoTopUpEnabled;
@@ -1116,6 +1155,15 @@ organization.openapi(updateOrganization, async (c) => {
 		};
 	}
 	if (
+		webSearchEngine !== undefined &&
+		webSearchEngine !== oldOrg.webSearchEngine
+	) {
+		changes.webSearchEngine = {
+			old: oldOrg.webSearchEngine,
+			new: webSearchEngine,
+		};
+	}
+	if (
 		autoTopUpEnabled !== undefined &&
 		autoTopUpEnabled !== oldOrg.autoTopUpEnabled
 	) {
@@ -1171,6 +1219,27 @@ organization.openapi(updateOrganization, async (c) => {
 			resourceType: "organization",
 			resourceId: id,
 			metadata: { changes: autoTopUpChanges },
+		});
+	}
+
+	if (
+		maxApiKeyLifetimeDays !== undefined &&
+		maxApiKeyLifetimeDays !== oldOrg.maxApiKeyLifetimeDays
+	) {
+		await logAuditEvent({
+			organizationId: id,
+			userId: user.id,
+			action: "organization.api_key_lifetime.update",
+			resourceType: "organization",
+			resourceId: id,
+			metadata: {
+				changes: {
+					maxApiKeyLifetimeDays: {
+						old: oldOrg.maxApiKeyLifetimeDays,
+						new: maxApiKeyLifetimeDays,
+					},
+				},
+			},
 		});
 	}
 
@@ -1395,6 +1464,10 @@ organization.openapi(deleteOrganization, async (c) => {
 				"The organization changed while it was being deleted. Refresh and try again.",
 		});
 	}
+
+	// The write above bypasses the query cache; evict the gateway's cached org
+	// row so deletion takes effect on the next request.
+	await invalidateOrganizationsCache([id]);
 
 	await logAuditEvent({
 		organizationId: id,
@@ -1777,8 +1850,13 @@ organization.openapi(downloadTransactionInvoice, async (c) => {
 				})
 			: null;
 
+	const billingDetails = await resolveInvoiceBillingDetails(org);
 	const pdf = await generateInvoicePDF(
-		buildInvoiceDataForTransaction(transaction, org, originalTransaction),
+		buildInvoiceDataForTransaction(
+			transaction,
+			{ id: org.id, name: org.name, ...billingDetails },
+			originalTransaction,
+		),
 	);
 
 	const prefix = isRefundTransaction(transaction.type)
@@ -1806,6 +1884,9 @@ const getReferralStats = createRoute({
 				"application/json": {
 					schema: z.object({
 						referredCount: z.number(),
+						netPaidTopUps: z.string(),
+						minNetTopUps: z.number(),
+						eligible: z.boolean(),
 					}),
 				},
 			},
@@ -1831,16 +1912,22 @@ organization.openapi(getReferralStats, async (c) => {
 		});
 	}
 
-	const referrals = await db.query.referral.findMany({
-		where: {
-			referrerOrganizationId: {
-				eq: id,
+	const [referrals, netPaidTopUps] = await Promise.all([
+		db.query.referral.findMany({
+			where: {
+				referrerOrganizationId: {
+					eq: id,
+				},
 			},
-		},
-	});
+		}),
+		getNetPaidTopUps(id),
+	]);
 
 	return c.json({
 		referredCount: referrals.length,
+		netPaidTopUps: netPaidTopUps.toFixed(2),
+		minNetTopUps: REFERRAL_MIN_NET_TOP_UPS_USD,
+		eligible: netPaidTopUps.greaterThanOrEqualTo(REFERRAL_MIN_NET_TOP_UPS_USD),
 	});
 });
 
@@ -2023,6 +2110,63 @@ organization.openapi(getCreditsRunway, async (c) => {
 	});
 });
 
+const getApiKeyLifetimeCompliance = createRoute({
+	method: "get",
+	path: "/{id}/api-key-lifetime",
+	request: {
+		params: z.object({ id: z.string() }),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						maxApiKeyLifetimeDays: z.number().int().nullable(),
+						nonCompliantKeyCount: z.number().int().openapi({
+							description:
+								"Active API keys that expire later than the maximum lifetime allows, or never. They keep working until changed.",
+						}),
+					}),
+				},
+			},
+			description: "API key lifetime policy and its compliance.",
+		},
+	},
+});
+
+organization.openapi(getApiKeyLifetimeCompliance, async (c) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { id } = c.req.param();
+	const membership = await db.query.userOrganization.findFirst({
+		where: { userId: { eq: user.id }, organizationId: { eq: id } },
+		with: { organization: true },
+	});
+	if (
+		!membership?.organization ||
+		membership.organization.status === "deleted"
+	) {
+		throw new HTTPException(404, { message: "Organization not found" });
+	}
+	if (!isOrganizationAdmin(membership.role)) {
+		throw new HTTPException(403, {
+			message:
+				"Only organization owners and admins can view API key lifetime compliance",
+		});
+	}
+
+	return c.json({
+		maxApiKeyLifetimeDays: membership.organization.maxApiKeyLifetimeDays,
+		nonCompliantKeyCount: await countNonCompliantApiKeys(
+			id,
+			membership.organization,
+		),
+	});
+});
+
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
 const getOrganizationLimits = createRoute({
@@ -2164,7 +2308,11 @@ organization.openapi(getOrganizationLimits, async (c) => {
 		// Only regular orgs get the spend-tier multiplier; dev/chat stay flat.
 		const rpm =
 			planClass === "regular" ? Math.floor(base * tier.rpmMultiplier) : base;
-		return { key: cfg.key, path: cfg.prefix, rpm };
+		return {
+			key: cfg.key,
+			path: cfg.method ? `${cfg.method} ${cfg.prefix}` : cfg.prefix,
+			rpm,
+		};
 	});
 
 	// Rolling-24h top-up allowance (windowed transaction sum + in-flight

@@ -1,9 +1,20 @@
-import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
+import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	hasProjectBudgetUpdate,
+	logProjectBudgetUpdate,
+	projectBudgetConflictMessage,
+	projectBudgetResponseFields,
+	projectBudgetUnchanged,
+	projectBudgetUpdateFields,
+	resolveProjectBudgetUpdate,
+	withProjectBudget,
+} from "@/lib/project-budget.js";
 import { resolveProjectLimit } from "@/lib/project-limit.js";
 import { userHasProjectAccess } from "@/utils/authorization.js";
+import { createRoute } from "@/utils/create-route.js";
 import {
 	providerCacheAutoTtlSchema,
 	providerCacheControlModeSchema,
@@ -22,7 +33,10 @@ import {
 import { logAuditEvent } from "@llmgateway/audit";
 import { cdb, db, eq, tables } from "@llmgateway/db";
 import { normalizeStatementDescriptorSuffix } from "@llmgateway/shared";
-import { canManageProject } from "@llmgateway/shared/organization-roles";
+import {
+	canManageProject,
+	isOrganizationAdmin,
+} from "@llmgateway/shared/organization-roles";
 import { isSmartRoutingAvailable } from "@llmgateway/shared/smart-routing";
 
 import type { ServerTypes } from "@/vars.js";
@@ -58,6 +72,19 @@ const projectSchema = z.object({
 	endUserSupportEmail: z.string().nullable(),
 	endUserStatementDescriptorSuffix: z.string().nullable(),
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable(),
+	usageLimit: projectBudgetResponseFields.usageLimit,
+	periodUsageLimit: projectBudgetResponseFields.periodUsageLimit,
+	periodUsageDurationValue:
+		projectBudgetResponseFields.periodUsageDurationValue,
+	periodUsageDurationUnit: projectBudgetResponseFields.periodUsageDurationUnit,
+});
+
+// Single-project reads and updates also return the budget's current spend,
+// null for members who cannot manage the project.
+const projectWithBudgetSchema = projectSchema.extend({
+	usage: projectBudgetResponseFields.usage.nullable(),
+	currentPeriodUsage: projectBudgetResponseFields.currentPeriodUsage.nullable(),
+	currentPeriodStartedAt: projectBudgetResponseFields.currentPeriodStartedAt,
 });
 
 const createProjectSchema = z.object({
@@ -98,6 +125,8 @@ const updateProjectSchema = z.object({
 		.optional(),
 	// Null clears the override so the project inherits the organization default.
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable().optional(),
+	// Hard spend budget; organization owners and admins only.
+	...projectBudgetUpdateFields,
 });
 
 function normalizeAllowedOrigins(origins: string[]) {
@@ -138,7 +167,7 @@ const getProject = createRoute({
 			content: {
 				"application/json": {
 					schema: z.object({
-						project: projectSchema.openapi({}),
+						project: projectWithBudgetSchema.openapi({}),
 					}),
 				},
 			},
@@ -168,7 +197,7 @@ const updateProject = createRoute({
 				"application/json": {
 					schema: z.object({
 						message: z.string(),
-						project: projectSchema.openapi({}),
+						project: projectWithBudgetSchema.openapi({}),
 					}),
 				},
 			},
@@ -227,8 +256,28 @@ projects.openapi(getProject, async (c) => {
 		});
 	}
 
+	// Project-wide spend is for members who manage the project; developers
+	// only see their own usage.
+	const membership = await db.query.userOrganization.findFirst({
+		where: {
+			userId: { eq: user.id },
+			organizationId: { eq: project.organizationId },
+		},
+		columns: { role: true },
+	});
+	if (!canManageProject(membership?.role)) {
+		return c.json({
+			project: {
+				...project,
+				usage: null,
+				currentPeriodUsage: null,
+				currentPeriodStartedAt: null,
+			},
+		});
+	}
+
 	return c.json({
-		project,
+		project: await withProjectBudget(project),
 	});
 });
 
@@ -256,7 +305,17 @@ projects.openapi(updateProject, async (c) => {
 		endUserSupportEmail,
 		endUserStatementDescriptorSuffix,
 		smartRoutingConfig,
+		usageLimit,
+		periodUsageLimit,
+		periodUsageDurationValue,
+		periodUsageDurationUnit,
 	} = c.req.valid("json");
+	const budgetInput = {
+		usageLimit,
+		periodUsageLimit,
+		periodUsageDurationValue,
+		periodUsageDurationUnit,
+	};
 	const providerCacheControlMode = resolveProviderCacheControlMode(
 		c.req.valid("json"),
 	);
@@ -317,6 +376,18 @@ projects.openapi(updateProject, async (c) => {
 			message: "Only project admins can update project settings",
 		});
 	}
+
+	// A project budget caps the organization's spend, so only organization
+	// owners and admins may change it; project admins cannot lift their own cap.
+	if (
+		hasProjectBudgetUpdate(budgetInput) &&
+		!isOrganizationAdmin(projectUserOrg?.role)
+	) {
+		throw new HTTPException(403, {
+			message: "Only organization owners and admins can change project budgets",
+		});
+	}
+	const budget = resolveProjectBudgetUpdate(project, budgetInput);
 
 	// The Payments SDK is a preview feature that must be opted into directly in
 	// the database. Until then the dashboard only renders a preview, so reject
@@ -427,12 +498,16 @@ projects.openapi(updateProject, async (c) => {
 		updateData.smartRoutingConfig = normalizedSmartRoutingConfig;
 	}
 
+	if (budget) {
+		Object.assign(updateData, budget.next);
+	}
+
 	// An empty PATCH body is a valid no-op; drizzle throws "No values to set"
 	// on an empty update, so skip the query and return the project unchanged.
 	if (Object.keys(updateData).length === 0) {
 		return c.json({
 			message: "Project settings updated successfully",
-			project,
+			project: await withProjectBudget(project),
 		});
 	}
 
@@ -458,8 +533,13 @@ projects.openapi(updateProject, async (c) => {
 	const [updatedProject] = await cdb
 		.update(tables.project)
 		.set(updateData)
-		.where(eq(tables.project.id, id))
+		.where(budget ? projectBudgetUnchanged(project) : eq(tables.project.id, id))
 		.returning();
+	if (!updatedProject) {
+		throw budget
+			? new HTTPException(409, { message: projectBudgetConflictMessage })
+			: new HTTPException(404, { message: "Project not found" });
+	}
 
 	// Build changes metadata for audit log
 	const changes: Record<string, { old: unknown; new: unknown }> = {};
@@ -603,10 +683,13 @@ projects.openapi(updateProject, async (c) => {
 			metadata: { changes, resourceName: project.name },
 		});
 	}
+	if (budget) {
+		await logProjectBudgetUpdate(project, budget.changes, user.id);
+	}
 
 	return c.json({
 		message: "Project settings updated successfully",
-		project: updatedProject,
+		project: await withProjectBudget(updatedProject),
 	});
 });
 
@@ -893,7 +976,7 @@ projects.openapi(deleteProject, async (c) => {
 		});
 	}
 
-	await db
+	await cdb
 		.update(tables.project)
 		.set({
 			status: "deleted",
