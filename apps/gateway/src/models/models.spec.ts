@@ -880,6 +880,39 @@ describe("Models API", () => {
 		}
 	});
 
+	test("GET /v1/models exposes inference locations", async () => {
+		const bedrock = findMapping(
+			(p) =>
+				p.providerId === "aws-bedrock" &&
+				!p.deactivatedAt &&
+				!!p.regions?.some(({ id }) => id === "eu") &&
+				!!p.regions?.some(({ id }) => id === "us"),
+		);
+		const provider = await listedProvider(bedrock.definition, bedrock.mapping);
+		const locationOf = (id: string) =>
+			provider.regions?.find((region) => region.id === id)?.inference_location;
+		expect(locationOf("eu")).toBe("eu");
+		expect(locationOf("us")).toBe("us");
+		expect(provider.inference_locations).toEqual(
+			expect.arrayContaining(["global", "eu", "us"]),
+		);
+		expect(new Set(provider.inference_locations).size).toBe(
+			provider.inference_locations.length,
+		);
+
+		const plain = findMapping((p) => p.providerId === "openai" && !p.regions);
+		const plainProvider = await listedProvider(plain.definition, plain.mapping);
+		expect(plainProvider.regions).toBeUndefined();
+		expect(plainProvider.inference_locations).toEqual(["global"]);
+
+		const hetzner = findMapping((p) => p.providerId === "hetzner");
+		const hetznerProvider = await listedProvider(
+			hetzner.definition,
+			hetzner.mapping,
+		);
+		expect(hetznerProvider.inference_locations).toEqual(["eu"]);
+	});
+
 	test("GET /v1/models exposes active global discounts", async () => {
 		const definition = (modelsList as readonly ModelDefinition[]).find(
 			(m) =>

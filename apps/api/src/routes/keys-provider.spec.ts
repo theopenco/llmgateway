@@ -571,6 +571,30 @@ describe("provider keys route", () => {
 		});
 	});
 
+	describe("POST /keys/provider aws bedrock regions", () => {
+		const bedrockRegions =
+			providers
+				.find((provider) => provider.id === "aws-bedrock")
+				?.regionConfig?.regions.map(({ id }) => id) ?? [];
+
+		test.each(bedrockRegions)("accepts the %s region", async (region) => {
+			const res = await app.request("/keys/provider", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: token,
+				},
+				body: JSON.stringify({
+					provider: "aws-bedrock",
+					token: "ABSK-test-key",
+					organizationId: "test-org-id",
+					options: { aws_bedrock_region: region },
+				}),
+			});
+			expect(res.status).toBe(200);
+		});
+	});
+
 	describe("POST /keys/provider cloudflare account id", () => {
 		const postCloudflareKey = (options?: Record<string, string>) =>
 			app.request("/keys/provider", {

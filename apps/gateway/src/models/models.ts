@@ -27,10 +27,17 @@ import {
 	type PricingTier,
 	type ProviderModelMapping,
 	type ModelDefinition,
+	getInferenceLocation,
+	INFERENCE_LOCATIONS,
 } from "@llmgateway/models";
 
 import type { ServerTypes } from "@/vars.js";
 import type { RouteConfig } from "@hono/zod-openapi";
+
+const inferenceLocationSchema = z.enum(INFERENCE_LOCATIONS).openapi({
+	description:
+		"Where the deployment runs inference. `global` means no geographic guarantee.",
+});
 
 export const modelsApi = new OpenAPIHono<ServerTypes>();
 
@@ -127,6 +134,7 @@ const regionSchema = z.object({
 	context_length: z.number().optional(),
 	max_output: z.number().optional(),
 	streaming: z.union([z.boolean(), z.literal("only")]),
+	inference_location: inferenceLocationSchema,
 });
 
 const serviceTierSchema = z.object({
@@ -247,6 +255,10 @@ const modelSchema = z.object({
 			regions: z.array(regionSchema).optional().openapi({
 				description:
 					"Regional deployments with their effective pricing and limits, which replace the base values on this entry when that region serves the request.",
+			}),
+			inference_locations: z.array(inferenceLocationSchema).openapi({
+				description:
+					"Distinct inference locations of this entry and its `regions`. A request without a region suffix counts as `global`.",
 			}),
 			service_tiers: z.array(serviceTierSchema).optional(),
 			service_tier_regions: z.array(z.string()).optional().openapi({
@@ -840,7 +852,8 @@ function serializeProviderMapping(
 			multiplier: provider.serviceTierMultipliers?.[tier.id] ?? tier.multiplier,
 			description: tier.description,
 		}));
-	const regions = expandProviderRegions(provider).slice(1);
+	const expanded = expandProviderRegions(provider);
+	const regions = expanded.slice(1);
 
 	return {
 		providerId: provider.providerId,
@@ -875,8 +888,19 @@ function serializeProviderMapping(
 						context_length: region.contextSize,
 						max_output: region.maxOutput,
 						streaming: region.streaming,
+						inference_location: getInferenceLocation(
+							region.providerId,
+							region.region,
+						),
 					}))
 				: undefined,
+		inference_locations: [
+			...new Set(
+				expanded.map((entry) =>
+					getInferenceLocation(entry.providerId, entry.region),
+				),
+			),
+		],
 		service_tiers: serviceTiers.length > 0 ? serviceTiers : undefined,
 		service_tier_regions:
 			serviceTiers.length > 0 && provider.serviceTierRegions?.length
