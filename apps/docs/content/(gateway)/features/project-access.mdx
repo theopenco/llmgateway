@@ -33,7 +33,7 @@ Send this body to `POST /team/{organizationId}/members`. Use `PATCH /team/{organ
 
 ## Budgets, teams, and SSO
 
-Personal member budgets and IAM rules still apply to the member's keys. Organization teams and default developer budgets apply only to Developers; promoting a Developer clears their team assignment.
+Personal member budgets and IAM rules still apply to the member's keys. A project admin can roll only keys they created, since a rolled secret keeps its creator's budget and IAM rules. Organization teams and default developer budgets apply only to Developers; promoting a Developer clears their team assignment.
 
 [SSO group mappings](/features/sso) can assign `project_admin`. Role priority is Owner, Admin, Project admin, then Developer. Project-scoped roles still require explicit project grants: a role mapping does not grant every project.
 

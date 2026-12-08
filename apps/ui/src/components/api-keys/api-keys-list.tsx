@@ -22,6 +22,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
+import { useUser } from "@/hooks/useUser";
 import { getApiErrorMessage } from "@/lib/api-error";
 import {
 	AlertDialog,
@@ -332,6 +333,13 @@ export function ApiKeysList({
 	const { selectedOrganization } = useDashboardNavigation();
 	// Developers only ever see their own keys, so the All/Mine selector is hidden.
 	const isDeveloper = selectedOrganization?.role === "developer";
+	const { user } = useUser();
+	// Mirrors the API: a rolled secret belongs to the key's creator, so only
+	// they or an organization owner/admin may roll it.
+	const canRollKey = (key: ApiKey) =>
+		key.createdBy === user?.id ||
+		selectedOrganization?.role === "owner" ||
+		selectedOrganization?.role === "admin";
 	const { orgId } = useMemo(
 		() => extractOrgAndProjectFromPath(pathname),
 		[pathname],
@@ -1119,10 +1127,12 @@ export function ApiKeysList({
 						Set Expiration
 					</DropdownMenuItem>
 				) : null}
-				<DropdownMenuItem onClick={() => setRollKey(key)}>
-					<RefreshCwIcon className="mr-2 h-4 w-4" />
-					Roll Key
-				</DropdownMenuItem>
+				{canRollKey(key) ? (
+					<DropdownMenuItem onClick={() => setRollKey(key)}>
+						<RefreshCwIcon className="mr-2 h-4 w-4" />
+						Roll Key
+					</DropdownMenuItem>
+				) : null}
 				<DropdownMenuSeparator />
 				<AlertDialog>
 					<AlertDialogTrigger asChild>
