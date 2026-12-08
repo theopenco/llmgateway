@@ -1996,7 +1996,8 @@ export const walletLedger = snakeCase.table(
 		// Signed amount in wallet currency (post-markup): +topup, -usage_debit.
 		amount: decimal().notNull(),
 		balanceAfter: decimal().notNull(),
-		// Economic split, populated on topup/refund rows (all in USD):
+		// Economic split (all in USD), populated on topup rows. A `reversal` row
+		// with a stripeRefundId holds the positive share that refund returned.
 		grossPaid: decimal(),
 		platformFee: decimal(),
 		developerMargin: decimal(),
