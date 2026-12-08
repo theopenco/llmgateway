@@ -17,6 +17,8 @@ export interface FakeContacts {
 	failure?: "down" | "rate-limited";
 	/** Only calls with this method fail; every call when unset. */
 	failOn?: string;
+	/** How many calls fail before the list answers again; all when unset. */
+	failures?: number;
 	/** Changes what a contact lookup answers. */
 	tamper?: (contact: Record<string, unknown>) => unknown;
 	/** When set, a create with a property outside this list is refused. */
@@ -34,10 +36,14 @@ interface CreateBody {
 	segments?: { id: string }[];
 }
 
-function json(data: unknown, status = 200): Response {
+function json(
+	data: unknown,
+	status = 200,
+	headers: Record<string, string> = {},
+): Response {
 	return new Response(JSON.stringify(data), {
 		status,
-		headers: { "Content-Type": "application/json" },
+		headers: { "Content-Type": "application/json", ...headers },
 	});
 }
 
@@ -56,7 +62,14 @@ export function fakeResendContacts(passThrough: typeof fetch): FakeContacts {
 				return await passThrough(input, init);
 			}
 			const method = init?.method ?? "GET";
-			if (fake.failure && (!fake.failOn || fake.failOn === method)) {
+			if (
+				fake.failure &&
+				(!fake.failOn || fake.failOn === method) &&
+				fake.failures !== 0
+			) {
+				if (fake.failures !== undefined) {
+					fake.failures--;
+				}
 				if (fake.failure === "down") {
 					throw new TypeError("fetch failed");
 				}
@@ -67,6 +80,8 @@ export function fakeResendContacts(passThrough: typeof fetch): FakeContacts {
 						message: "Too many requests",
 					},
 					429,
+					// Resend says 1; no wait keeps tests fast.
+					{ "retry-after": "0" },
 				);
 			}
 			const [, resource, rawEmail, child] = url.pathname.split("/");

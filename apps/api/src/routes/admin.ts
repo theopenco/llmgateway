@@ -10593,7 +10593,10 @@ async function blockOrganizationById(
 			columns: { email: true, emailVerified: true },
 		});
 
-		await Promise.all(members.map((member) => deleteResendContact(member)));
+		// One at a time: Resend rate-limits a team to a few requests per second.
+		for (const member of members) {
+			await deleteResendContact(member);
+		}
 	}
 
 	await logAuditEvent({
