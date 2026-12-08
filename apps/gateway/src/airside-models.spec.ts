@@ -289,6 +289,7 @@ describe("airside-listed models", () => {
 		tools?: boolean;
 		supportedToolChoices?: ToolChoiceMode[];
 		vision?: boolean;
+		requiresBase64Images?: boolean;
 		apiFormat?: ProviderApiFormat;
 	}) {
 		await db
@@ -319,6 +320,7 @@ describe("airside-listed models", () => {
 			tools: options.tools ?? false,
 			supportedToolChoices: options.supportedToolChoices ?? null,
 			vision: options.vision ?? false,
+			requiresBase64Images: options.requiresBase64Images ?? false,
 			status: "active" as const,
 			deactivatedAt: null,
 		};
@@ -363,6 +365,37 @@ describe("airside-listed models", () => {
 			reasoningMode: "adaptive",
 			supportedParameters: ["max_tokens", "effort"],
 		});
+	});
+
+	test.each([true, false])(
+		"carries the listing's inline-images flag (%s) into its mapping",
+		async (requiresBase64Images) => {
+			await materializeTestMapping({
+				providerId: "mistral",
+				modelId: "inline-carrier-vision",
+				inputPrice: "1e-6",
+				outputPrice: "2e-6",
+				vision: true,
+				requiresBase64Images,
+			});
+			const listed = await findAirsideModel("mistral", "inline-carrier-vision");
+			const { mapping } = airsideListingToModelDefinition(listed!);
+			expect(mapping.requiresBase64Images).toBe(requiresBase64Images);
+		},
+	);
+
+	test("keeps inlining images for a listing imported from an inlining catalogue entry", async () => {
+		await materializeTestMapping({
+			providerId: "meta",
+			modelId: "muse-wonder-1.0",
+			inputPrice: "4e-6",
+			outputPrice: "20e-6",
+			vision: true,
+			requiresBase64Images: false,
+		});
+		const listed = await findAirsideModel("meta", "muse-wonder-1.0");
+		const { mapping } = airsideListingToModelDefinition(listed!);
+		expect(mapping.requiresBase64Images).toBe(true);
 	});
 
 	test("resolves an Airside listing registered under a static alias", async () => {
