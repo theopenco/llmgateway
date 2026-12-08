@@ -1,3 +1,4 @@
+import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { logger } from "@llmgateway/logger";
@@ -310,14 +311,19 @@ export async function checkInternalContentFilter(
 	const flagged = results.some((result) => result.flagged === true);
 	// The raw verdicts (tags, score, reasons, fingerprint) ride along on the
 	// stored response so reviewers see what fired, not just the block
-	// decision; the admin classifier export reads them from there.
+	// decision; the admin classifier export reads them from there. EU mode
+	// keeps the verdict only: no prompt fingerprint or minhash leaves the EU.
+	const euMode = isEuGatewayMode();
 	const responses: ModerationApiPayload[] = [
 		{
 			model: INTERNAL_CLASSIFIER_MODEL,
-			results: results.map((result, index) => ({
-				...result,
-				...succeeded[index],
-			})),
+			results: results.map((result, index) => {
+				const { tags, block, score, reasons } = succeeded[index];
+				return {
+					...result,
+					...(euMode ? { tags, block, score, reasons } : succeeded[index]),
+				};
+			}),
 		},
 	];
 

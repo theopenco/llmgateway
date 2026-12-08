@@ -22,8 +22,10 @@ import {
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import {
 	getContentFilterSettings,
+	getEuContentFilterSettings,
 	listContentFilterProviders,
 	setContentFilterSettings,
+	setEuContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
 import {
 	CREDIT_PURCHASE_BLOCK_SETTING_ID,
@@ -188,6 +190,7 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	contentFilterSettingsSchema,
+	euContentFilterSettingsInputSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
@@ -216,7 +219,7 @@ import {
 } from "@llmgateway/shared/enterprise-features";
 
 import type { ServerTypes } from "@/vars.js";
-import type { SystemBanner } from "@llmgateway/shared";
+import type { ContentFilterSettings, SystemBanner } from "@llmgateway/shared";
 
 function escapeHtml(text: string): string {
 	const htmlEscapeMap: Record<string, string> = {
@@ -6742,9 +6745,8 @@ const updateContentFilterSettingsRoute = createRoute({
 	},
 });
 
-admin.openapi(getContentFilterSettingsRoute, async (c) => {
-	const settings = await getContentFilterSettings();
-	return c.json({
+function contentFilterSettingsResponse(settings: ContentFilterSettings) {
+	return {
 		enabled: settings.enabled,
 		sampleRatePercent: settings.sampleRatePercent,
 		enforce: settings.enforce,
@@ -6763,7 +6765,13 @@ admin.openapi(getContentFilterSettingsRoute, async (c) => {
 			settings.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups: settings.preserveFlaggedGroups,
 		providers: listContentFilterProviders(settings),
-	});
+	};
+}
+
+admin.openapi(getContentFilterSettingsRoute, async (c) => {
+	return c.json(
+		contentFilterSettingsResponse(await getContentFilterSettings()),
+	);
 });
 
 admin.openapi(updateContentFilterSettingsRoute, async (c) => {
@@ -6780,26 +6788,57 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		preserveFlaggedGroups:
 			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
 	});
-	return c.json({
-		enabled: settings.enabled,
-		sampleRatePercent: settings.sampleRatePercent,
-		enforce: settings.enforce,
-		enforceSampleRatePercent: settings.enforceSampleRatePercent,
-		enforceEnterprise: settings.enforceEnterprise,
-		classifier: settings.classifier,
-		shadowClassifiers: settings.shadowClassifiers,
-		internalScope: settings.internalScope,
-		openaiScope: settings.openaiScope,
-		moderateImages: settings.moderateImages,
-		moderateEmbeddings: settings.moderateEmbeddings,
-		blockGroups: settings.blockGroups,
-		csamScoreThreshold: settings.csamScoreThreshold,
-		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
-		preserveFlaggedPayloadsEnterprise:
-			settings.preserveFlaggedPayloadsEnterprise,
-		preserveFlaggedGroups: settings.preserveFlaggedGroups,
-		providers: listContentFilterProviders(settings),
-	});
+	return c.json(contentFilterSettingsResponse(settings));
+});
+
+// The EU gateway's settings (`content_filter_eu`): internal classifier only,
+// so the classifier, shadows, image moderation and flagged payload copies are
+// fixed and not accepted here.
+const getEuContentFilterSettingsRoute = createRoute({
+	method: "get",
+	path: "/settings/content-filter/eu",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: contentFilterSettingsResponseSchema },
+			},
+			description:
+				"EU gateway content filter settings and every provider's enabled state.",
+		},
+	},
+});
+
+const updateEuContentFilterSettingsRoute = createRoute({
+	method: "put",
+	path: "/settings/content-filter/eu",
+	request: {
+		body: {
+			content: {
+				// Omitted fields keep the stored value.
+				"application/json": { schema: euContentFilterSettingsInputSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: contentFilterSettingsResponseSchema },
+			},
+			description: "Updated EU gateway content filter settings.",
+		},
+	},
+});
+
+admin.openapi(getEuContentFilterSettingsRoute, async (c) => {
+	return c.json(
+		contentFilterSettingsResponse(await getEuContentFilterSettings()),
+	);
+});
+
+admin.openapi(updateEuContentFilterSettingsRoute, async (c) => {
+	const settings = await setEuContentFilterSettings(c.req.valid("json"));
+	return c.json(contentFilterSettingsResponse(settings));
 });
 
 // --- Signup Country Blocking ---
