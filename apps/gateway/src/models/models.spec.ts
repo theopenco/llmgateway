@@ -913,6 +913,27 @@ describe("Models API", () => {
 		expect(hetznerProvider.inference_locations).toEqual(["eu"]);
 	});
 
+	test.each([
+		["google-vertex", "eu"],
+		["vertex-anthropic", "eu"],
+		["vertex-anthropic", "europe-west1"],
+	])("GET /v1/models marks %s %s as EU", async (providerId, region) => {
+		const vertex = findMapping(
+			(p) =>
+				p.providerId === providerId &&
+				!p.deactivatedAt &&
+				!!p.regions?.some(({ id }) => id === region),
+		);
+		const provider = await listedProvider(vertex.definition, vertex.mapping);
+		const locationOf = (id: string) =>
+			provider.regions?.find((r) => r.id === id)?.inference_location;
+		expect(locationOf("global")).toBe("global");
+		expect(locationOf(region)).toBe("eu");
+		expect(provider.inference_locations).toEqual(
+			expect.arrayContaining(["global", "eu"]),
+		);
+	});
+
 	test("GET /v1/models exposes active global discounts", async () => {
 		const definition = (modelsList as readonly ModelDefinition[]).find(
 			(m) =>

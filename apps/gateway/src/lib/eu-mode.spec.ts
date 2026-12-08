@@ -98,6 +98,33 @@ describe("isEuCompliantProviderKey", () => {
 			},
 			false,
 		],
+		[
+			{
+				provider: "vertex-anthropic",
+				options: { vertex_anthropic_region: "eu" },
+			},
+			true,
+		],
+		[
+			{
+				provider: "vertex-anthropic",
+				options: { vertex_anthropic_region: "global" },
+			},
+			false,
+		],
+		[{ provider: "vertex-anthropic", options: {} }, false],
+		[
+			{ provider: "google-vertex", options: { google_vertex_region: "eu" } },
+			true,
+		],
+		[
+			{
+				provider: "google-vertex",
+				options: { google_vertex_region: "global" },
+			},
+			false,
+		],
+		[{ provider: "google-vertex", options: {} }, false],
 		[{ provider: "azure", options: {} }, false],
 		[{ provider: "openai", options: {} }, false],
 		[{ provider: "custom", options: {} }, false],
@@ -153,6 +180,12 @@ describe("isEuResidentCandidate", () => {
 		[{ providerId: "aws-mantle", region: "eu-north-1" }, true],
 		[{ providerId: "alibaba", region: "eu-frankfurt" }, true],
 		[{ providerId: "alibaba", region: "singapore" }, false],
+		[{ providerId: "google-vertex", region: "eu" }, true],
+		[{ providerId: "google-vertex", region: "global" }, false],
+		[{ providerId: "google-vertex" }, false],
+		[{ providerId: "vertex-anthropic", region: "eu" }, true],
+		[{ providerId: "vertex-anthropic", region: "europe-west1" }, true],
+		[{ providerId: "vertex-anthropic", region: "global" }, false],
 		[{ providerId: "openai" }, false],
 		[{ providerId: "hetzner" }, true],
 		[{ providerId: "custom", customProviderName: "mine" }, false],
@@ -214,6 +247,35 @@ describe("candidate lists in EU mode", () => {
 			),
 		).toBe(true);
 	});
+});
+
+describe("Vertex candidate lists", () => {
+	const vertexMappings = (modelId: string) =>
+		expandAllProviderRegions(
+			models.find((model) => model.id === modelId)!
+				.providers as ProviderModelMapping[],
+		).filter(
+			(m) =>
+				m.providerId === "google-vertex" || m.providerId === "vertex-anthropic",
+		);
+
+	it.each([
+		["gemini-3.5-flash", "eu"],
+		["claude-opus-4-7", "eu"],
+		["claude-sonnet-4-6", "europe-west1"],
+	])("%s keeps only %s in EU mode", (modelId, region) => {
+		euMode();
+		const pinned = applyPinnedDefaultRegions(vertexMappings(modelId));
+		expect(pinned.map((m) => m.region)).toEqual([region]);
+	});
+
+	it.each(["gemini-3.5-flash", "claude-opus-4-7", "claude-sonnet-4-6"])(
+		"%s keeps the root and global outside EU mode",
+		(modelId) => {
+			const pinned = applyPinnedDefaultRegions(vertexMappings(modelId));
+			expect(pinned.map((m) => m.region)).toEqual([undefined, "global"]);
+		},
+	);
 });
 
 describe("isEuUnavailableRoute", () => {

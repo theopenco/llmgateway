@@ -167,6 +167,16 @@ describe("EU gateway mode", () => {
 				expect(region.inference_location).toBe("eu");
 			}
 		}
+		const regionsOf = (modelId: string, providerId: string) =>
+			json.data
+				.find((model) => model.id === modelId)
+				?.providers.find((p) => p.providerId === providerId)
+				?.regions?.map((region) => region.id);
+		expect(regionsOf("gemini-3.5-flash", "google-vertex")).toEqual(["eu"]);
+		expect(regionsOf("claude-opus-4-7", "vertex-anthropic")).toEqual(["eu"]);
+		expect(regionsOf("claude-sonnet-4-6", "vertex-anthropic")).toEqual([
+			"europe-west1",
+		]);
 	});
 
 	test.each([
