@@ -117,6 +117,14 @@ describe("processLogQueue", () => {
 			hasError: true,
 			unifiedFinishReason: "client_error",
 		});
+		// A redelivered duplicate persists once and must log once.
+		await publishToQueue(LOG_QUEUE, {
+			...baseLog,
+			id: rejectedId,
+			cost: 0,
+			hasError: true,
+			unifiedFinishReason: "client_error",
+		});
 		await publishToQueue(LOG_QUEUE, { ...baseLog, id: billedId, cost: 0.01 });
 		await publishToQueue(LOG_QUEUE, {
 			...baseLog,
@@ -132,7 +140,7 @@ describe("processLogQueue", () => {
 		});
 		const info = vi.spyOn(logger, "info");
 		try {
-			expect(await processLogQueue()).toBe(4);
+			expect(await processLogQueue()).toBe(5);
 			const events = info.mock.calls.filter(
 				([message]) => message === "processing log",
 			);

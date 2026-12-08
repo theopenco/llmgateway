@@ -2524,18 +2524,18 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 				);
 				// The billing pass never sees pre-processed rows, so they emit
 				// their log-process line here.
-				const createdAtById = new Map(
-					inserted.map((row) => [row.id, row.createdAt]),
+				// Duplicate ids in one batch persist once, so emit per inserted row.
+				const dataById = new Map(
+					logData.flatMap((data) =>
+						data.id ? [[data.id, data] as const] : [],
+					),
 				);
-				for (const data of logData) {
-					if (
-						data.id &&
-						preProcessedIds.has(data.id) &&
-						createdAtById.has(data.id)
-					) {
+				for (const row of inserted) {
+					const data = dataById.get(row.id);
+					if (data && preProcessedIds.has(row.id)) {
 						logProcessEvent({
-							logId: data.id,
-							createdAt: createdAtById.get(data.id),
+							logId: row.id,
+							createdAt: row.createdAt,
 							requestId: data.requestId,
 							organizationId: data.organizationId,
 							projectId: data.projectId,
