@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { db, tables } from "@llmgateway/db";
+import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
@@ -232,6 +232,23 @@ describe("EU gateway mode", () => {
 			);
 		},
 	);
+
+	test("routes smart only to the EU deployment", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		await addBedrockKey({ aws_bedrock_region: "eu" });
+		await db
+			.update(tables.project)
+			.set({
+				smartRoutingConfig: { classifier: "none", models: ["claude-opus-5-5"] },
+			})
+			.where(eq(tables.project.id, "project-id"));
+		const res = await chat("smart");
+		expect(res.status).toBe(200);
+		expect(upstreamUrls).toHaveLength(1);
+		expect(new URL(upstreamUrls[0]).hostname).toMatch(
+			/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
+		);
+	});
 
 	test("routes /v1/messages only to the EU deployment", async () => {
 		vi.stubEnv("GATEWAY_REGION", "eu");
