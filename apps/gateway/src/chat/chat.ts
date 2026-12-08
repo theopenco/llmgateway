@@ -3744,7 +3744,9 @@ chat.openapi(completions, async (c) => {
 		// it in the activity feed as a client_error — the raw capability error is
 		// OpenAI-flavored (mentions a field the native client never sent) and isn't
 		// logged otherwise, so the user never sees the rejected request in history.
+		// Only the gateway's own hop sets this signal; external callers cannot.
 		const usedAnthropicBudgetThinking =
+			isInternalApiOrigin(c) &&
 			c.req.header("x-llmgateway-thinking-type") === "enabled";
 		if (
 			usedAnthropicBudgetThinking &&
