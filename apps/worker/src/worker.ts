@@ -191,6 +191,10 @@ const MODEL_STATS_BYOK_ERRORS_BACKFILL_LOCK_KEY =
 const TENANT_STATS_BYOK_SPLIT_BACKFILL_LOCK_KEY =
 	"tenant_stats_byok_split_backfill";
 const PROJECT_STATS_LOCK_KEY = "project_stats_refresh";
+const HOURLY_HISTORY_LOCK_KEY = "hourly_history";
+const HOURLY_HISTORY_LEASE_RENEW_MS = 60 * 1000;
+const HOURLY_HISTORY_LEASE_RETRY_MS = 5 * 1000;
+const HOURLY_HISTORY_LEASE_WAIT_MS = 5 * 60 * 1000;
 const LOCK_DURATION_MINUTES = 5;
 const MODEL_SYNC_LOCK_WAIT_MS = LOCK_DURATION_MINUTES * 60 * 1000;
 // LLM SDK: emit a wallet.low_balance webhook when a wallet's balance
@@ -2703,6 +2707,63 @@ async function runBatchProcessLoop() {
 	}
 }
 
+// The hourly rollups rescan `log` for their diagnostics. During a rollout the
+// old replica finishes its pass while the new one starts, and recovery runs
+// alongside, so both take this lease to keep from scanning an hour at once. A
+// skipped minutely pass runs next minute; recovery waits for the lease.
+async function withHourlyHistoryLease(
+	work: () => Promise<unknown>,
+): Promise<boolean> {
+	const leaseId = await acquireLease(HOURLY_HISTORY_LOCK_KEY);
+	if (!leaseId) {
+		return false;
+	}
+	// A pass over a busy hour can outlive the lock duration. Each hour's rollup
+	// replaces its rows, so a pass that loses the lease only duplicates work.
+	const renew = setInterval(() => {
+		touchLease(leaseId).then(
+			(held) => {
+				if (!held) {
+					logger.error(
+						"Lost the hourly history lease mid-pass",
+						new Error("hourly history lease lost"),
+					);
+				}
+			},
+			(error: unknown) => {
+				logger.error(
+					"Failed to renew the hourly history lease",
+					error instanceof Error ? error : new Error(String(error)),
+				);
+			},
+		);
+	}, HOURLY_HISTORY_LEASE_RENEW_MS);
+	try {
+		await work();
+		return true;
+	} finally {
+		clearInterval(renew);
+		await releaseLease(leaseId);
+	}
+}
+
+// Recovery waits for the minutely pass to release the lease between passes.
+async function waitForHourlyHistoryLease(
+	work: () => Promise<unknown>,
+): Promise<boolean> {
+	const deadline = Date.now() + HOURLY_HISTORY_LEASE_WAIT_MS;
+	while (!isStopRequested()) {
+		if (await withHourlyHistoryLease(work)) {
+			return true;
+		}
+		if (Date.now() >= deadline) {
+			return false;
+		}
+		await interruptibleSleep(HOURLY_HISTORY_LEASE_RETRY_MS);
+	}
+	return false;
+}
+
 async function runMinutelyHistoryLoop() {
 	activeLoops++;
 	logger.info(
@@ -2721,7 +2782,7 @@ async function runMinutelyHistoryLoop() {
 		}
 
 		try {
-			await calculateHourlyHistory();
+			await withHourlyHistoryLease(calculateHourlyHistory);
 		} catch (error) {
 			logger.error(
 				"Error in initial hourly history calculation",
@@ -2759,7 +2820,7 @@ async function runMinutelyHistoryLoop() {
 			}
 
 			try {
-				await calculateHourlyHistory();
+				await withHourlyHistoryLease(calculateHourlyHistory);
 			} catch (error) {
 				logger.error(
 					"Error in hourly history calculation",
@@ -3165,7 +3226,10 @@ async function runModelHistoryRetentionLoop() {
 				// Retry capped recovery and diagnostics before allowing minute pruning.
 				hourlyBackfillComplete =
 					(await backfillHistoryIfNeeded()) &&
-					(await backfillHourlyHistoryIfNeeded());
+					(await backfillHourlyHistoryIfNeeded(
+						undefined,
+						waitForHourlyHistoryLease,
+					));
 
 				if (hourlyBackfillComplete) {
 					await cleanupExpiredModelHistory();
