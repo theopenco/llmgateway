@@ -58,6 +58,12 @@ describe("videos", () => {
 		process.env.LLM_GOOGLE_VERTEX_BASE_URL = mockServerUrl;
 	});
 
+	// Tests here submit several jobs for one fresh (tier-0) org; the video
+	// concurrency budget is covered in video-credit-gate.spec.ts.
+	beforeEach(() => {
+		vi.stubEnv("GATEWAY_SPEND_TIER_0_VIDEO_INFLIGHT_LIMIT", "0");
+	});
+
 	afterAll(() => {
 		if (originalGoogleVertexBaseUrl !== undefined) {
 			process.env.LLM_GOOGLE_VERTEX_BASE_URL = originalGoogleVertexBaseUrl;

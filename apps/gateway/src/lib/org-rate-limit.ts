@@ -16,16 +16,22 @@ import { logger } from "@llmgateway/logger";
 import {
 	baseLimitEnvVar,
 	getBaseLimit,
+	getMediaInflightClass,
 	getOrgInflightLimit,
 	getOrgInflightStaleSeconds,
+	getOrgMediaInflightLimit,
+	getOrgMediaInflightStaleSeconds,
 	getOrgSpendTier,
 	getPlanClass,
 	getRateLimitEnvNumber,
+	getTierMediaInflightLimit,
 	INFLIGHT_LIMITED_KEYS,
 	isOrgRateLimitEnabled,
 	orgInflightKey,
+	orgMediaInflightKey,
 	PATH_RATE_LIMITS,
 	resolvePathRateLimit,
+	type MediaInflightClass,
 	type PathRateLimitConfig,
 	type PlanClass,
 	type ResolvedSpendTier,
@@ -52,14 +58,22 @@ import {
 export {
 	baseLimitEnvVar,
 	getBaseLimit,
+	getMediaInflightClass,
 	getOrgInflightLimit,
+	getOrgMediaInflightLimit,
 	getOrgSpendTier,
+	getTierMediaInflightLimit,
 	getPlanClass,
 	INFLIGHT_LIMITED_KEYS,
 	PATH_RATE_LIMITS,
 	resolvePathRateLimit,
 };
-export type { PathRateLimitConfig, PlanClass, ResolvedSpendTier };
+export type {
+	MediaInflightClass,
+	PathRateLimitConfig,
+	PlanClass,
+	ResolvedSpendTier,
+};
 
 // isOrgRateLimitEnabled moved to @llmgateway/shared so the API's limits
 // display honors the same switch as enforcement; re-exported for imports.
@@ -299,6 +313,10 @@ export interface InflightAcquisition {
  * its base. Tiers can only raise the limit, so under-base admits are always
  * correct.
  *
+ * With `mediaClass` the slot is taken in that class's separate budget, and
+ * `occupied` counts work already running outside the sorted set (video jobs
+ * after their submission returned) against the ceiling.
+ *
  * Mirrors `checkOrgRateLimit`'s failure policy: any Redis error fails open so
  * limiter outages never block traffic.
  */
@@ -307,6 +325,7 @@ export async function acquireOrgInflightSlot(
 	baseLimit: number,
 	getMaxLimit: () => Promise<number>,
 	endpointKey: string,
+	options: { mediaClass?: MediaInflightClass; occupied?: number } = {},
 ): Promise<InflightAcquisition> {
 	// A non-positive limit means concurrency is unlimited for this org class
 	// (e.g. an operator set the override to 0). Skip enforcement.
@@ -314,8 +333,14 @@ export async function acquireOrgInflightSlot(
 		return { allowed: true, limit: 0 };
 	}
 
-	const key = orgInflightKey(organizationId);
-	const staleSeconds = getOrgInflightStaleSeconds();
+	const { mediaClass } = options;
+	const occupied = Math.max(0, options.occupied ?? 0);
+	const key = mediaClass
+		? orgMediaInflightKey(organizationId, mediaClass)
+		: orgInflightKey(organizationId);
+	const staleSeconds = mediaClass
+		? getOrgMediaInflightStaleSeconds()
+		: getOrgInflightStaleSeconds();
 
 	// The release below runs in the response-close/finally context, where a
 	// bare command can wedge ioredis's auto-pipelining (the queued command's
@@ -331,7 +356,7 @@ export async function acquireOrgInflightSlot(
 			admitSortedSetEntry(key, {
 				// eslint-disable-next-line no-mixed-operators
 				trimBefore: now - staleSeconds * 1000,
-				limit: ceiling,
+				limit: Math.max(0, ceiling - occupied),
 				score: now,
 				member,
 				ttlSeconds: staleSeconds,
@@ -353,7 +378,9 @@ export async function acquireOrgInflightSlot(
 			logger.info("Org inflight limit exceeded", {
 				organizationId,
 				endpointKey,
+				mediaClass,
 				currentCount,
+				occupied,
 				limit,
 			});
 

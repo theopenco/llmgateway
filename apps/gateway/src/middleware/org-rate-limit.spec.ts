@@ -22,7 +22,27 @@ vi.mock("@/lib/org-rate-limit.js", () => ({
 	checkOrgRateLimit: vi.fn(),
 	acquireOrgInflightSlot: vi.fn(),
 	getOrgInflightLimit: vi.fn(),
-	INFLIGHT_LIMITED_KEYS: new Set(["chat_completions", "responses"]),
+	getOrgMediaInflightLimit: vi.fn(),
+	getMediaInflightClass: vi.fn(),
+	getTierMediaInflightLimit: vi.fn(
+		(
+			tier: { imageInflightLimit: number; videoInflightLimit: number },
+			mediaClass: string,
+		) =>
+			mediaClass === "images"
+				? tier.imageInflightLimit
+				: tier.videoInflightLimit,
+	),
+	INFLIGHT_LIMITED_KEYS: new Set([
+		"chat_completions",
+		"responses",
+		"images",
+		"videos",
+	]),
+}));
+
+vi.mock("@/lib/active-video-jobs.js", () => ({
+	countActiveVideoJobs: vi.fn(),
 }));
 
 const { orgRateLimitMiddleware } = await import("./org-rate-limit.js");
@@ -31,6 +51,8 @@ const { findOrganizationCachedById } = await import("@/lib/cached-queries.js");
 const { API_ORIGIN_HEADER, internalApiOriginHeaders } =
 	await import("@/lib/api-origin.js");
 const lib = await import("@/lib/org-rate-limit.js");
+const { countActiveVideoJobs } = await import("@/lib/active-video-jobs.js");
+const { acquireCurrentMediaSlot } = await import("@/lib/inflight-scope.js");
 
 const chatConfig: PathRateLimitConfig = {
 	key: "chat_completions",
@@ -75,7 +97,9 @@ describe("orgRateLimitMiddleware", () => {
 		vi.mocked(lib.getOrgSpendTier).mockReturnValue({
 			tier: 0,
 			rpmMultiplier: 1,
-			inflightLimit: 100,
+			inflightLimit: 5,
+			imageInflightLimit: 1,
+			videoInflightLimit: 1,
 			dailyCapUsd: 25,
 			monthlyCapUsd: 250,
 			topUpDailyCapUsd: 100,
@@ -86,6 +110,11 @@ describe("orgRateLimitMiddleware", () => {
 			limit: 600,
 		});
 		vi.mocked(lib.getOrgInflightLimit).mockReturnValue(500);
+		vi.mocked(lib.getOrgMediaInflightLimit).mockReturnValue(1);
+		vi.mocked(lib.getMediaInflightClass).mockImplementation((key) =>
+			key === "images" || key === "videos" ? key : null,
+		);
+		vi.mocked(countActiveVideoJobs).mockResolvedValue(0);
 		vi.mocked(lib.acquireOrgInflightSlot).mockResolvedValue({
 			allowed: true,
 			limit: 500,
@@ -317,6 +346,8 @@ describe("orgRateLimitMiddleware", () => {
 			tier: 2,
 			rpmMultiplier: 4,
 			inflightLimit: 400,
+			imageInflightLimit: 5,
+			videoInflightLimit: 2,
 			dailyCapUsd: 500,
 			monthlyCapUsd: 5000,
 			topUpDailyCapUsd: 2500,
@@ -422,5 +453,139 @@ describe("orgRateLimitMiddleware", () => {
 
 		expect(lib.acquireOrgInflightSlot).not.toHaveBeenCalled();
 		expect(next).toHaveBeenCalledOnce();
+	});
+	describe("media concurrency", () => {
+		const imagesConfig: PathRateLimitConfig = {
+			key: "images",
+			prefix: "/v1/images",
+			defaultRpm: 300,
+			devDefaultRpm: 120,
+			chatDefaultRpm: 30,
+		};
+		const videosConfig: PathRateLimitConfig = {
+			key: "videos",
+			prefix: "/v1/videos",
+			defaultRpm: 120,
+			devDefaultRpm: 120,
+			chatDefaultRpm: 12,
+		};
+
+		it("takes a general and an image slot for image generation", async () => {
+			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+			vi.mocked(lib.resolvePathRateLimit).mockReturnValue(imagesConfig);
+			const generalRelease = vi.fn();
+			const imageRelease = vi.fn();
+			vi.mocked(lib.acquireOrgInflightSlot)
+				.mockResolvedValueOnce({
+					allowed: true,
+					limit: 5,
+					release: generalRelease,
+				})
+				.mockResolvedValueOnce({
+					allowed: true,
+					limit: 1,
+					release: imageRelease,
+				});
+			const next = vi.fn(async () => undefined) as unknown as Next;
+
+			await orgRateLimitMiddleware(makeContext("/v1/images/generations"), next);
+
+			expect(next).toHaveBeenCalledOnce();
+			const calls = vi.mocked(lib.acquireOrgInflightSlot).mock.calls;
+			expect(calls).toHaveLength(2);
+			expect(calls[1][1]).toBe(1);
+			expect(calls[1][4]).toEqual({ mediaClass: "images", occupied: 0 });
+			// Regular orgs resolve the tier's image ceiling lazily.
+			await expect(calls[1][2]()).resolves.toBe(1);
+			expect(generalRelease).toHaveBeenCalledOnce();
+			expect(imageRelease).toHaveBeenCalledOnce();
+			expect(countActiveVideoJobs).not.toHaveBeenCalled();
+		});
+
+		it("rejects with a 429 and frees the general slot when the image budget is full", async () => {
+			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+			vi.mocked(lib.resolvePathRateLimit).mockReturnValue(imagesConfig);
+			const generalRelease = vi.fn();
+			vi.mocked(lib.acquireOrgInflightSlot)
+				.mockResolvedValueOnce({
+					allowed: true,
+					limit: 5,
+					release: generalRelease,
+				})
+				.mockResolvedValueOnce({ allowed: false, limit: 1 });
+			const c = makeContext("/v1/images/generations");
+			const next = vi.fn(async () => undefined) as unknown as Next;
+
+			await orgRateLimitMiddleware(c, next);
+
+			expect(next).not.toHaveBeenCalled();
+			expect(generalRelease).toHaveBeenCalledOnce();
+			const [body, status] = vi.mocked(c.json).mock.calls[0] as unknown as [
+				{ error: { message: string } },
+				number,
+			];
+			expect(status).toBe(429);
+			expect(body.error.message).toContain(
+				"Too many concurrent image generations",
+			);
+		});
+
+		it("counts running video jobs against the video budget", async () => {
+			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+			vi.mocked(lib.resolvePathRateLimit).mockReturnValue(videosConfig);
+			vi.mocked(countActiveVideoJobs).mockResolvedValue(3);
+			const next = vi.fn(async () => undefined) as unknown as Next;
+
+			await orgRateLimitMiddleware(makeContext("/v1/videos"), next);
+
+			expect(countActiveVideoJobs).toHaveBeenCalledWith("org-1");
+			const calls = vi.mocked(lib.acquireOrgInflightSlot).mock.calls;
+			expect(calls[1][4]).toEqual({ mediaClass: "videos", occupied: 3 });
+		});
+
+		it("skips the running-job count when the video budget is disabled", async () => {
+			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+			vi.mocked(lib.resolvePathRateLimit).mockReturnValue(videosConfig);
+			vi.mocked(lib.getOrgMediaInflightLimit).mockReturnValue(0);
+			const next = vi.fn(async () => undefined) as unknown as Next;
+
+			await orgRateLimitMiddleware(makeContext("/v1/videos"), next);
+
+			expect(countActiveVideoJobs).not.toHaveBeenCalled();
+			expect(next).toHaveBeenCalledOnce();
+		});
+
+		it("lets the chat handler take an image slot inside the request scope, once", async () => {
+			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+			const imageRelease = vi.fn();
+			vi.mocked(lib.acquireOrgInflightSlot)
+				.mockResolvedValueOnce({ allowed: true, limit: 5 })
+				.mockResolvedValueOnce({
+					allowed: true,
+					limit: 1,
+					release: imageRelease,
+				});
+			const results: boolean[] = [];
+			const next = vi.fn(async () => {
+				results.push((await acquireCurrentMediaSlot("images")).allowed);
+				// A second image call in the same request reuses the slot.
+				results.push((await acquireCurrentMediaSlot("images")).allowed);
+				expect(imageRelease).not.toHaveBeenCalled();
+			}) as unknown as Next;
+
+			await orgRateLimitMiddleware(makeContext(), next);
+
+			expect(results).toEqual([true, true]);
+			expect(lib.acquireOrgInflightSlot).toHaveBeenCalledTimes(2);
+			expect(imageRelease).toHaveBeenCalledOnce();
+		});
+
+		it("allows image slots outside any limiter scope", async () => {
+			await expect(acquireCurrentMediaSlot("images")).resolves.toEqual({
+				allowed: true,
+				limit: 0,
+			});
+			expect(lib.acquireOrgInflightSlot).not.toHaveBeenCalled();
+		});
 	});
 });

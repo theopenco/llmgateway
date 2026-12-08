@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
 import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
@@ -853,6 +854,45 @@ describe("image generation upstream streaming", () => {
 			}),
 		]);
 		expect(json.output_format).toBe("webp");
+	});
+
+	test("holds image models to the org's image concurrency budget on every endpoint", async () => {
+		const key = "rate_limit:org_inflight_images:org-id";
+		const request = (path: string) =>
+			app.request(path, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer test-token",
+					"x-no-fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "openai/gpt-image-2",
+					...(path === "/v1/chat/completions"
+						? { messages: [{ role: "user", content: "A blue circle" }] }
+						: { prompt: "A blue circle" }),
+				}),
+			});
+
+		// Another image request of this tier-0 org is running.
+		await redisClient.zadd(key, Date.now(), "running-elsewhere");
+		for (const path of ["/v1/images/generations", "/v1/chat/completions"]) {
+			const res = await request(path);
+			expect(res.status).toBe(429);
+			expect((await res.json()).error.message).toContain(
+				"Too many concurrent image generations for this organization (limit: 1)",
+			);
+		}
+		expect(upstreamRequests).toHaveLength(0);
+
+		await redisClient.zrem(key, "running-elsewhere");
+		// /v1/images forwards to chat completions in its own slot, not a second one.
+		for (const path of ["/v1/images/generations", "/v1/chat/completions"]) {
+			const res = await request(path);
+			expect(res.status).toBe(200);
+		}
+		expect(upstreamRequests).toHaveLength(2);
+		expect(await redisClient.zcard(key)).toBe(0);
 	});
 
 	describe.each(["openai", "azure"])("%s moderation", (provider) => {

@@ -1,3 +1,4 @@
+import { countActiveVideoJobs } from "@/lib/active-video-jobs.js";
 import {
 	isDetachedInternalRequest,
 	isInternalApiOrigin,
@@ -9,9 +10,18 @@ import {
 } from "@/lib/error-response.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import {
+	acquireMediaSlot,
+	createInflightScope,
+	releaseInflightScope,
+	renderConcurrencyLimit,
+	runInInflightScope,
+} from "@/lib/inflight-scope.js";
+import {
 	acquireOrgInflightSlot,
 	checkOrgRateLimit,
+	getMediaInflightClass,
 	getOrganizationLifetimeSpend,
+	getOrgMediaInflightLimit,
 	getOrgInflightLimit,
 	getOrgSpendTier,
 	getPlanClass,
@@ -20,11 +30,10 @@ import {
 	isOrgRateLimitEnabled,
 	resolveOrganizationIdForToken,
 	resolvePathRateLimit,
+	type ResolvedSpendTier,
 } from "@/lib/org-rate-limit.js";
 import { getRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import { runWithResponseCleanup } from "@/lib/response-cleanup.js";
-
-import { gatewayRequestsShedTotal } from "@llmgateway/instrumentation";
 
 import type { ServerTypes } from "@/vars.js";
 import type { Context, Next } from "hono";
@@ -45,6 +54,8 @@ import type { Context, Next } from "hono";
  * In-flight concurrency (fleet-wide, inference endpoints only):
  * - One budget per org across all inference POSTs; a slot is held for the
  *   response's full lifetime (including streaming) and released on close.
+ * - Image and video generation also hold a slot in a per-class budget; video
+ *   jobs still running upstream count against it.
  * - Regular (pay-as-you-go) org ceilings scale with the trust tier; dev and
  *   chat plans stay on a flat, tight limit.
  * - Enterprise organizations are NOT exempt — they get an elevated ceiling.
@@ -168,9 +179,36 @@ export async function orgRateLimitMiddleware(
 	// open for the duration of a model call. Unlike the RPM window, a slot is
 	// released when the response settles, so the count tracks live concurrency
 	// (Little's law: it binds throughput × duration, which RPM alone cannot).
-	// Regular (PAYG) orgs get a trust-tier-elevated ceiling, resolved lazily
-	// only once the org reaches the base; dev/chat/enterprise stay flat.
+	// Image and video generation also take a slot in their own, much tighter
+	// budget: they are expensive per request, so a small balance must not fan
+	// out into many of them before billing catches up. Regular (PAYG) orgs get
+	// trust-tier-elevated ceilings, resolved lazily only once the org reaches
+	// the tier-0 base; dev/chat/enterprise stay flat.
 	if (c.req.method === "POST" && INFLIGHT_LIMITED_KEYS.has(config.key)) {
+		const mediaClass = getMediaInflightClass(config.key);
+		// A video submission returns once the job is queued; its job keeps
+		// running upstream and still counts against the video budget.
+		const occupied =
+			mediaClass === "videos" &&
+			getOrgMediaInflightLimit("videos", planClass, isEnterprise) > 0
+				? await countActiveVideoJobs(organizationId)
+				: 0;
+
+		let tierPromise: Promise<ResolvedSpendTier> | undefined;
+		const resolveTier = async () => {
+			tierPromise ??= getOrganizationLifetimeSpend(organizationId).then(
+				(lifetimeSpend) => getOrgSpendTier(organization, lifetimeSpend),
+			);
+			return await tierPromise;
+		};
+		const scope = createInflightScope({
+			organizationId,
+			endpointKey: config.key,
+			planClass,
+			isEnterprise,
+			resolveTier,
+		});
+
 		const baseLimit = getOrgInflightLimit(planClass, isEnterprise);
 		const acquisition = await acquireOrgInflightSlot(
 			organizationId,
@@ -179,43 +217,30 @@ export async function orgRateLimitMiddleware(
 				if (isEnterprise || planClass !== "regular") {
 					return baseLimit;
 				}
-				const lifetimeSpend =
-					await getOrganizationLifetimeSpend(organizationId);
-				return getOrgSpendTier(organization, lifetimeSpend).inflightLimit;
+				return (await resolveTier()).inflightLimit;
 			},
 			config.key,
 		);
-
 		if (!acquisition.allowed) {
-			gatewayRequestsShedTotal.inc({ scope: "org" });
-			const message = `Too many concurrent requests for this organization (limit: ${acquisition.limit}). Retry shortly, or reduce request concurrency.`;
-			const headers: Record<string, string> = {
-				"Retry-After": "1",
-				...getRateLimitHeaders({
-					policy: "concurrency",
-					limit: acquisition.limit,
-					remaining: 0,
-					reset: 1,
-				}),
-			};
-
-			if (c.req.path.startsWith("/v1/messages")) {
-				return c.json(
-					buildAnthropicErrorBody({ message, status: 429 }),
-					429,
-					headers,
-				);
-			}
-			return c.json(
-				buildOpenAIErrorBody({ message, status: 429 }),
-				429,
-				headers,
-			);
+			return renderConcurrencyLimit(c, acquisition.limit);
 		}
-
 		if (acquisition.release) {
-			return await runWithResponseCleanup(c, next, acquisition.release);
+			scope.releases.push(acquisition.release);
 		}
+
+		if (mediaClass) {
+			const media = await acquireMediaSlot(scope, mediaClass, occupied);
+			if (!media.allowed) {
+				releaseInflightScope(scope);
+				return renderConcurrencyLimit(c, media.limit, mediaClass);
+			}
+		}
+
+		return await runWithResponseCleanup(
+			c,
+			async () => await runInInflightScope(scope, next),
+			() => releaseInflightScope(scope),
+		);
 	}
 
 	return await next();

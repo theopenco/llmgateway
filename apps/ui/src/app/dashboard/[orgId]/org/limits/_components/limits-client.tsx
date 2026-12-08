@@ -36,6 +36,7 @@ import { formatNumber } from "@llmgateway/shared/number-format";
 import type { ReactNode } from "react";
 
 const usd = (n: number) => currencyFormatter.format(n);
+const concurrencyValue = (n: number) => (n > 0 ? formatNumber(n) : "Unlimited");
 const pct = (used: number, cap: number) =>
 	cap > 0 ? Math.min(100, (used / cap) * 100) : 0;
 
@@ -257,14 +258,58 @@ export function LimitsClient() {
 												<span className="text-foreground font-medium">
 													{usd(data.nextTier.topUpDailyCapUsd)}/24h
 												</span>{" "}
-												top-up allowance, plus a{" "}
+												top-up allowance, a{" "}
 												<span className="text-foreground font-medium">
 													{data.nextTier.rpmMultiplier}×
 												</span>{" "}
-												rate multiplier.
+												rate multiplier, and up to{" "}
+												<span className="text-foreground font-medium">
+													{formatNumber(data.nextTier.concurrency.requests)}
+												</span>{" "}
+												concurrent requests (
+												{formatNumber(data.nextTier.concurrency.images)} image,{" "}
+												{formatNumber(data.nextTier.concurrency.videos)} video).
 											</div>
 										</CardContent>
 									)}
+								</Card>
+							)}
+
+							{/* Concurrency — Dev plans cover text inference only. */}
+							{data.rateLimitsApply && (
+								<Card>
+									<CardHeader>
+										<CardTitle>Concurrent requests</CardTitle>
+										<CardDescription>
+											How many requests can run at once across your
+											organization. Image and video generation have their own,
+											smaller limits; a video counts until its job finishes.
+										</CardDescription>
+									</CardHeader>
+									<CardContent>
+										<div className="grid gap-6 sm:grid-cols-3">
+											<Metric
+												label="All requests"
+												value={concurrencyValue(data.concurrency.requests)}
+											/>
+											<Metric
+												label="Image generations"
+												value={
+													data.planClass === "dev"
+														? "Not included"
+														: concurrencyValue(data.concurrency.images)
+												}
+											/>
+											<Metric
+												label="Video generations"
+												value={
+													data.planClass === "dev"
+														? "Not included"
+														: concurrencyValue(data.concurrency.videos)
+												}
+											/>
+										</div>
+									</CardContent>
 								</Card>
 							)}
 
