@@ -6,6 +6,7 @@ import {
 	EuResidencyError,
 	getLogGatewayRegion,
 	isEuGatewayMode,
+	isEuResidentUpstreamRequest,
 	isEuResidentUpstreamUrl,
 } from "./eu-residency.js";
 import { getProviderEndpoint } from "./get-provider-endpoint.js";
@@ -127,6 +128,55 @@ describe("isEuResidentUpstreamUrl", () => {
 		"not a url",
 	])("rejects %s", (url) => {
 		expect(isEuResidentUpstreamUrl(url)).toBe(false);
+	});
+});
+
+describe("isEuResidentUpstreamRequest", () => {
+	const messages =
+		"https://bedrock-mantle.eu-central-1.api.aws/anthropic/v1/messages";
+
+	it.each([
+		["anthropic.claude-opus-5-5", true],
+		["eu.anthropic.claude-opus-5-5", true],
+		["global.anthropic.claude-opus-5-5", false],
+		["us.anthropic.claude-opus-5-5", false],
+		["GLOBAL.anthropic.claude-opus-5-5", false],
+	])("checks the Bedrock body model %s", (model, expected) => {
+		expect(
+			isEuResidentUpstreamRequest(messages, JSON.stringify({ model })),
+		).toBe(expected);
+	});
+
+	it("accepts a Bedrock body without a model", () => {
+		expect(
+			isEuResidentUpstreamRequest(
+				"https://bedrock-runtime.eu-central-1.amazonaws.com/model/eu.anthropic.claude/invoke",
+				JSON.stringify({ anthropic_version: "bedrock-2023-05-31" }),
+			),
+		).toBe(true);
+	});
+
+	it.each(["not json", JSON.stringify({ model: 42 })])(
+		"rejects an unreadable Bedrock body model: %s",
+		(body) => {
+			expect(isEuResidentUpstreamRequest(messages, body)).toBe(false);
+		},
+	);
+
+	it("ignores the body outside Bedrock and still checks the URL", () => {
+		const body = JSON.stringify({ model: "global.x" });
+		expect(
+			isEuResidentUpstreamRequest(
+				"https://ws-abc.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+				body,
+			),
+		).toBe(true);
+		expect(
+			isEuResidentUpstreamRequest(
+				"https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages",
+				JSON.stringify({ model: "anthropic.claude" }),
+			),
+		).toBe(false);
 	});
 });
 

@@ -152,6 +152,45 @@ export function isEuResidentUpstreamUrl(input: string | URL): boolean {
 	return true;
 }
 
+const AWS_BEDROCK_HOST =
+	/^bedrock-(?:runtime\.[a-z0-9-]+\.amazonaws\.com|mantle\.[a-z0-9-]+\.api\.aws)$/;
+
+/**
+ * `isEuResidentUpstreamUrl` plus the Bedrock model in a JSON body, which picks
+ * the inference profile on paths without `/model/<id>/` (Messages and
+ * OpenAI-compatible APIs). An unparseable Bedrock body is not EU.
+ */
+export function isEuResidentUpstreamRequest(
+	input: string | URL,
+	body: string,
+): boolean {
+	if (!isEuResidentUpstreamUrl(input)) {
+		return false;
+	}
+	if (!AWS_BEDROCK_HOST.test(new URL(input).hostname.toLowerCase())) {
+		return true;
+	}
+	let model: unknown;
+	try {
+		const parsed: unknown = JSON.parse(body);
+		model =
+			parsed !== null && typeof parsed === "object"
+				? (parsed as { model?: unknown }).model
+				: undefined;
+	} catch {
+		return false;
+	}
+	if (model === undefined) {
+		return true;
+	}
+	if (typeof model !== "string") {
+		return false;
+	}
+	return isEuBedrockModelPrefix(
+		BEDROCK_PROFILE_PREFIX.exec(model.toLowerCase())?.[0],
+	);
+}
+
 /**
  * Final gate before any upstream call in EU mode. No-op outside EU mode.
  */
