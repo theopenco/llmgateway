@@ -2410,7 +2410,6 @@ export const deepseekModels = [
 		description:
 			"DeepSeek V4.1 Flash 1017 served on Fireworks' Ultra-fast router, trading a higher token price for several times faster generation.",
 		family: "deepseek",
-		openWeights: true,
 		releasedAt: new Date("2026-12-03"),
 		providers: [
 			{
@@ -2448,7 +2447,6 @@ export const deepseekModels = [
 		description:
 			"Abliterated DeepSeek V4.1 Flash 1017 for security tooling and agents, with fewer refusals, vision, tool calling, and a 1M-token context window. Enterprise plan only.",
 		family: "deepseek",
-		openWeights: true,
 		enterpriseOnly: true,
 		releasedAt: new Date("2026-10-29"),
 		providers: [

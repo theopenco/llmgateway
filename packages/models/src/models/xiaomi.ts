@@ -83,7 +83,6 @@ export const xiaomiModels = [
 		description:
 			"High-speed edition of Xiaomi's flagship MiMo V2.6 Pro, built from the same checkpoint with matching quality and much faster generation for latency-sensitive workloads, with 1M context.",
 		family: "xiaomi",
-		openWeights: true,
 		releasedAt: new Date("2026-09-22"),
 		providers: [
 			{

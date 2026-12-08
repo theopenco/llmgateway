@@ -676,7 +676,6 @@ export const zaiModels = [
 		description:
 			"High-speed variant of Zhipu GLM-5.3 with the same capabilities and 1.5-2x the output throughput, with a 1M context window.",
 		family: "zai",
-		openWeights: true,
 		releasedAt: new Date("2026-09-23"),
 		providers: [
 			{

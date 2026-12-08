@@ -465,7 +465,6 @@ export const minimaxModels = [
 		description:
 			"Highspeed MiniMax M2.7 variant with the same model quality and lower latency.",
 		family: "minimax",
-		openWeights: true,
 		releasedAt: new Date("2026-03-18"),
 		providers: [
 			{
@@ -577,7 +576,6 @@ export const minimaxModels = [
 		description:
 			"Highspeed MiniMax M2.5 variant with the same model quality and lower latency.",
 		family: "minimax",
-		openWeights: true,
 		releasedAt: new Date("2026-02-15"),
 		providers: [
 			{
@@ -687,7 +685,6 @@ export const minimaxModels = [
 		description:
 			"MiniMax M2.1 Lightning is a faster variant of M2.1 with lower latency for coding tasks.",
 		family: "minimax",
-		openWeights: true,
 		releasedAt: new Date("2025-12-23"),
 		providers: [
 			{

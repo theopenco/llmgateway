@@ -239,7 +239,6 @@ export const moonshotModels = [
 		name: "Kimi K2 Thinking Turbo",
 		description: "Faster turbo variant of Kimi K2 with extended thinking.",
 		family: "moonshot",
-		openWeights: true,
 		releasedAt: new Date("2025-11-06"),
 		providers: [
 			{
@@ -753,7 +752,6 @@ export const moonshotModels = [
 		description:
 			"High-speed inference variant of Kimi's most intelligent coding model with a native multimodal architecture supporting text, image, and video input, thinking modes, and agent tasks.",
 		family: "moonshot",
-		openWeights: true,
 		releasedAt: new Date("2026-06-12"),
 		providers: [
 			{
@@ -1169,7 +1167,6 @@ export const moonshotModels = [
 		description:
 			"Kimi K3 served on Fireworks' low-latency Fast router, trading a higher token price for faster generation.",
 		family: "moonshot",
-		openWeights: true,
 		releasedAt: new Date("2026-07-16"),
 		providers: [
 			{
@@ -1410,7 +1407,6 @@ export const moonshotModels = [
 		description:
 			"High-speed inference variant of Kimi K3.1 Pro with always-on thinking, vision input, tool calling, and a 1M-token context window.",
 		family: "moonshot",
-		openWeights: true,
 		releasedAt: new Date("2026-10-23"),
 		providers: [
 			{
