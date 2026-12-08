@@ -3,3 +3,7 @@
 // fails the check on endpoints whose vision support is fine.
 export const RED_IMAGE_DATA_URL =
 	"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC";
+
+// The same PNG served from apps/ui/public, for probing whether an endpoint
+// fetches remote image URLs itself.
+export const RED_IMAGE_URL = "https://llmgateway.io/verification/red.png";
