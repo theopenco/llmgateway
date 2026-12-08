@@ -12,7 +12,6 @@ export const mistralModels = [
 				providerId: "mistral",
 				externalId: "mistral-large-latest",
 				inputPrice: "0.7e-6",
-				cachedInputPrice: "0.07e-6",
 				outputPrice: "2.1e-6",
 				requestPrice: "0",
 				contextSize: 1000000,

@@ -33,13 +33,16 @@ describe("documented catalogue corrections", () => {
 		expect(mapping("mistral-large-latest", "mistral")).toMatchObject({
 			contextSize: 1000000,
 			inputPrice: "0.7e-6",
-			cachedInputPrice: "0.07e-6",
 			outputPrice: "2.1e-6",
 			reasoning: true,
 			reasoningEfforts: ["low", "medium", "high"],
 			tools: true,
 			maxTemperature: 1.5,
 		});
+		// The alias never reports cache hits, so caching is not advertised.
+		expect(
+			mapping("mistral-large-latest", "mistral").cachedInputPrice,
+		).toBeUndefined();
 	});
 	it("models both MiniMax long-context price bands", () => {
 		const provider = mapping("minimax-m3", "minimax");
