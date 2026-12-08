@@ -443,7 +443,7 @@ export const modelCategoryContent = {
 			{
 				question: "Does every request to these models run in the EU?",
 				answer:
-					"No. A model listed here has an EU deployment, but default routing chooses among all of its providers and regions. To keep a request on an EU deployment, pin the provider and region in the model ID (provider/model:region) and send X-No-Fallback: true so the gateway never falls back to another region.",
+					"No. A model listed here has an EU deployment, but default routing chooses among all of its providers and regions. To keep a request on an EU deployment, pin the provider and region in the model ID (provider/model:region) and send X-No-Fallback: true so the gateway never falls back to another region. That holds for managed, region-bound deployments. With your own Alibaba key, the workspace must also use a verified region-bound (not Global) deployment scope: X-No-Fallback stops gateway fallback but cannot limit where the provider runs inference within your workspace.",
 			},
 			{
 				question: "Is an EU-hosted model enough for GDPR?",
