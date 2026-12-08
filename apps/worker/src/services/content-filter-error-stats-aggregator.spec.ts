@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+	aggregationProgress,
 	apiKey,
 	contentFilterHourlyErrorStats,
+	contentFilterVerdict,
 	db,
 	log,
 	organization,
@@ -110,6 +112,8 @@ describe("content filter error stats aggregator", () => {
 	beforeEach(async () => {
 		vi.setSystemTime(new Date("2026-08-08T00:00:00Z"));
 		await db.delete(contentFilterHourlyErrorStats);
+		await db.delete(contentFilterVerdict);
+		await db.delete(aggregationProgress);
 		await db.delete(log);
 		await db.delete(apiKey);
 		await db.delete(project);
@@ -255,6 +259,9 @@ describe("content filter error stats aggregator", () => {
 		await calculateContentFilterErrorStatsForHour(HOUR);
 		expect(await rows()).toHaveLength(1);
 
+		// A finalized hour's verdicts are dropped, so a recount copies it again.
+		await db.delete(contentFilterVerdict);
+		await db.delete(aggregationProgress);
 		await db.delete(log);
 		await db
 			.insert(log)

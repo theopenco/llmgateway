@@ -12,6 +12,7 @@ import {
 	modelHistoryHourly,
 	routingElectionHourly,
 	aggregationProgress,
+	contentFilterVerdict,
 	routingExclusionHourly,
 	log,
 	organization,
@@ -51,6 +52,7 @@ describe("stats-calculator", () => {
 
 		// Clean up test data before each test
 		await db.delete(aggregationProgress);
+		await db.delete(contentFilterVerdict);
 		await db.delete(log);
 		await db.delete(routingElectionHourly);
 		await db.delete(routingExclusionHourly);

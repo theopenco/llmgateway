@@ -8,6 +8,8 @@ import {
 	contentFilterHourlyLatencyStats,
 	contentFilterHourlyModelStats,
 	contentFilterHourlyStats,
+	contentFilterVerdict,
+	aggregationProgress,
 	db,
 	log,
 	organization,
@@ -161,6 +163,8 @@ describe("content filter stats aggregator", () => {
 		await db.delete(contentFilterHourlyApiKeyStats);
 		await db.delete(contentFilterHourlyModelStats);
 		await db.delete(contentFilterHourlyStats);
+		await db.delete(contentFilterVerdict);
+		await db.delete(aggregationProgress);
 		await db.delete(log);
 		await db.delete(apiKey);
 		await db.delete(project);
