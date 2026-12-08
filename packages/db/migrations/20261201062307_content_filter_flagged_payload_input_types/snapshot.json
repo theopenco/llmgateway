@@ -1,0 +1,77 @@
+{
+	"type": "diff",
+	"version": "9",
+	"dialect": "postgres",
+	"id": "d83d3030-3a4b-402c-9d09-8c3fb5245ce4",
+	"prevIds": [
+		"91b93c2c-d39c-4db0-a8f4-be0394174611",
+		"ea8afb76-87a7-428a-8144-9ed6c00f8e04",
+		"d29324ab-237a-43c5-81f6-274270bbe482"
+	],
+	"footprints": [
+		{
+			"statementType": "add_column",
+			"statementTarget": [
+				"column",
+				"public",
+				"content_filter_flagged_payload",
+				"matched_input_types"
+			],
+			"writes": [
+				"s|col|public.content_filter_flagged_payload.matched_input_types",
+				"n|col|public.content_filter_flagged_payload.matched_input_types",
+				"e|col|public.content_filter_flagged_payload.matched_input_types"
+			],
+			"reads": ["n|tbl|public.content_filter_flagged_payload", "n|sch|public"]
+		},
+		{
+			"statementType": "add_column",
+			"statementTarget": [
+				"column",
+				"public",
+				"content_filter_flagged_payload",
+				"category_input_types"
+			],
+			"writes": [
+				"s|col|public.content_filter_flagged_payload.category_input_types",
+				"n|col|public.content_filter_flagged_payload.category_input_types",
+				"e|col|public.content_filter_flagged_payload.category_input_types"
+			],
+			"reads": ["n|tbl|public.content_filter_flagged_payload", "n|sch|public"]
+		}
+	],
+	"deltas": [
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "content_filter_flagged_payload",
+				"name": "matched_input_types",
+				"type": "jsonb",
+				"typeSchema": null,
+				"notNull": false,
+				"dimensions": 0,
+				"default": null,
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "content_filter_flagged_payload",
+				"name": "category_input_types",
+				"type": "jsonb",
+				"typeSchema": null,
+				"notNull": false,
+				"dimensions": 0,
+				"default": null,
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		}
+	]
+}

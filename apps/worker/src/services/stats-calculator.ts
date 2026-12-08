@@ -36,7 +36,11 @@ import { getLogRetentionCutoff } from "@llmgateway/shared/log-retention";
 
 import { calculateContentFilterErrorStatsForHour } from "./content-filter-error-stats-aggregator.js";
 import { calculateContentFilterStatsForHour } from "./content-filter-stats-aggregator.js";
-import { excludeRecoveredSameProviderRegionRetry } from "./log-filters.js";
+import {
+	excludeAirsideInference,
+	excludeGatewayContentFilterBlocks,
+	excludeRecoveredSameProviderRegionRetry,
+} from "./log-filters.js";
 import { formatUTCTimestamp } from "./project-stats-aggregator.js";
 import { calculateRoutingTelemetryForHour } from "./routing-telemetry-aggregator.js";
 
@@ -61,7 +65,7 @@ export function getModelHistoryRetentionCutoff(): Date {
 // The in-progress hour's usage rollups refresh every minute, but the two
 // diagnostics that read `log` for the whole hour (routing telemetry and content
 // filter stats) are far heavier and only feed admin dashboards, so they refresh
-// this often instead. Closed hours and backfills always run them.
+// this often instead. A closed hour runs them once after it settles.
 const CURRENT_HOUR_DIAGNOSTICS_INTERVAL_MS =
 	(Number(process.env.CURRENT_HOUR_DIAGNOSTICS_INTERVAL_SECONDS) || 300) * 1000;
 
@@ -172,6 +176,7 @@ interface MappingMinuteStats extends Record<TierRoutingMetricColumn, number> {
 	totalTokens: number;
 	totalReasoningTokens: number;
 	totalCachedTokens: number;
+	totalCacheWriteTokens: number;
 	totalDuration: number;
 	totalTimeToFirstToken: number;
 	totalTimeToFirstReasoningToken: number;
@@ -181,6 +186,7 @@ interface MappingMinuteStats extends Record<TierRoutingMetricColumn, number> {
 	totalInputCost: number;
 	totalOutputCost: number;
 	totalCachedInputCost: number;
+	totalCacheWriteInputCost: number;
 	serviceTierExplicitCount: number;
 	serviceTierImplicitCount: number;
 	serviceTierServedCount: number;
@@ -216,6 +222,7 @@ function createEmptyMappingMinuteStats(
 		totalTokens: 0,
 		totalReasoningTokens: 0,
 		totalCachedTokens: 0,
+		totalCacheWriteTokens: 0,
 		totalDuration: 0,
 		totalTimeToFirstToken: 0,
 		totalTimeToFirstReasoningToken: 0,
@@ -225,6 +232,7 @@ function createEmptyMappingMinuteStats(
 		totalInputCost: 0,
 		totalOutputCost: 0,
 		totalCachedInputCost: 0,
+		totalCacheWriteInputCost: 0,
 		serviceTierExplicitCount: 0,
 		serviceTierImplicitCount: 0,
 		serviceTierServedCount: 0,
@@ -256,6 +264,7 @@ function mergeMappingMinuteStats(
 	target.totalTokens += source.totalTokens;
 	target.totalReasoningTokens += source.totalReasoningTokens;
 	target.totalCachedTokens += source.totalCachedTokens;
+	target.totalCacheWriteTokens += source.totalCacheWriteTokens;
 	target.totalDuration += source.totalDuration;
 	target.totalTimeToFirstToken += source.totalTimeToFirstToken;
 	target.totalTimeToFirstReasoningToken +=
@@ -267,6 +276,7 @@ function mergeMappingMinuteStats(
 	target.totalInputCost += source.totalInputCost;
 	target.totalOutputCost += source.totalOutputCost;
 	target.totalCachedInputCost += source.totalCachedInputCost;
+	target.totalCacheWriteInputCost += source.totalCacheWriteInputCost;
 	target.serviceTierExplicitCount += source.serviceTierExplicitCount;
 	target.serviceTierImplicitCount += source.serviceTierImplicitCount;
 	target.serviceTierServedCount += source.serviceTierServedCount;
@@ -296,6 +306,7 @@ const HISTORY_METRIC_COLUMNS = [
 	"totalTokens",
 	"totalReasoningTokens",
 	"totalCachedTokens",
+	"totalCacheWriteTokens",
 	"totalDuration",
 	"totalTimeToFirstToken",
 	"totalTimeToFirstReasoningToken",
@@ -305,6 +316,7 @@ const HISTORY_METRIC_COLUMNS = [
 	"totalInputCost",
 	"totalOutputCost",
 	"totalCachedInputCost",
+	"totalCacheWriteInputCost",
 	"serviceTierExplicitCount",
 	"serviceTierImplicitCount",
 	"serviceTierServedCount",
@@ -563,6 +575,10 @@ async function calculateModelHistoryForMinute(
 				sql<number>`coalesce(sum(case when ${log.cached} = false then cast(${log.cachedTokens} as integer) else 0 end), 0)::int`.as(
 					"totalCachedTokens",
 				),
+			totalCacheWriteTokens:
+				sql<number>`coalesce(sum(case when ${log.cached} = false then cast(${log.cacheWriteTokens} as integer) else 0 end), 0)::int`.as(
+					"totalCacheWriteTokens",
+				),
 			totalDuration: sql<number>`coalesce(sum(${log.duration}), 0)::int`.as(
 				"totalDuration",
 			),
@@ -601,6 +617,10 @@ async function calculateModelHistoryForMinute(
 				sql<number>`coalesce(sum(cast(${log.cachedInputCost} as double precision)), 0)`.as(
 					"totalCachedInputCost",
 				),
+			totalCacheWriteInputCost:
+				sql<number>`coalesce(sum(cast(${log.cacheWriteInputCost} as double precision)), 0)`.as(
+					"totalCacheWriteInputCost",
+				),
 			// Service-tier coverage. `requestedServiceTier` holds the tier the gateway
 			// actually asked for, which for a coding-plan org may be a default the
 			// client never sent — `routingMetadata.serviceTierSource` is the only
@@ -632,6 +652,8 @@ async function calculateModelHistoryForMinute(
 				gte(log.createdAt, roundedTargetMinute),
 				lt(log.createdAt, minuteEnd),
 				excludeRecoveredSameProviderRegionRetry(),
+				excludeAirsideInference(),
+				excludeGatewayContentFilterBlocks(),
 			),
 		)
 		.groupBy(usedBaseModelSql, log.usedMode);
@@ -688,6 +710,7 @@ async function calculateModelHistoryForMinute(
 			const totalTokens = stat?.totalTokens ?? 0;
 			const totalReasoningTokens = stat?.totalReasoningTokens ?? 0;
 			const totalCachedTokens = stat?.totalCachedTokens ?? 0;
+			const totalCacheWriteTokens = stat?.totalCacheWriteTokens ?? 0;
 			const totalDuration = stat?.totalDuration ?? 0;
 			const totalTimeToFirstToken = stat?.totalTimeToFirstToken ?? 0;
 			const totalTimeToFirstReasoningToken =
@@ -699,6 +722,7 @@ async function calculateModelHistoryForMinute(
 			const totalInputCost = stat?.totalInputCost ?? 0;
 			const totalOutputCost = stat?.totalOutputCost ?? 0;
 			const totalCachedInputCost = stat?.totalCachedInputCost ?? 0;
+			const totalCacheWriteInputCost = stat?.totalCacheWriteInputCost ?? 0;
 			const serviceTierExplicitCount = stat?.serviceTierExplicitCount ?? 0;
 			const serviceTierImplicitCount = stat?.serviceTierImplicitCount ?? 0;
 			const serviceTierServedCount = stat?.serviceTierServedCount ?? 0;
@@ -728,6 +752,7 @@ async function calculateModelHistoryForMinute(
 				totalTokens,
 				totalReasoningTokens,
 				totalCachedTokens,
+				totalCacheWriteTokens,
 				totalDuration,
 				totalTimeToFirstToken,
 				totalTimeToFirstReasoningToken,
@@ -737,6 +762,7 @@ async function calculateModelHistoryForMinute(
 				totalInputCost,
 				totalOutputCost,
 				totalCachedInputCost,
+				totalCacheWriteInputCost,
 				serviceTierExplicitCount,
 				serviceTierImplicitCount,
 				serviceTierServedCount,
@@ -785,9 +811,10 @@ async function calculateModelHistoryForMinute(
 	const presentKeys = modelHistoryValues.map(
 		(row) => `${row.modelId}|${row.usedMode}`,
 	);
+	const presentKeySet = new Set(presentKeys);
 	if (
 		!minuteAlreadyWritten ||
-		[...(writeCache?.keys() ?? [])].some((key) => !presentKeys.includes(key))
+		[...(writeCache?.keys() ?? [])].some((key) => !presentKeySet.has(key))
 	) {
 		await database.delete(modelHistory).where(
 			and(
@@ -808,7 +835,7 @@ async function calculateModelHistoryForMinute(
 	}
 	if (writeCache) {
 		for (const key of writeCache.keys()) {
-			if (!presentKeys.includes(key)) {
+			if (!presentKeySet.has(key)) {
 				writeCache.delete(key);
 			}
 		}
@@ -927,6 +954,10 @@ async function calculateHistoryForMinute(
 				sql<number>`coalesce(sum(case when ${log.cached} = false then cast(${log.cachedTokens} as integer) else 0 end), 0)::int`.as(
 					"totalCachedTokens",
 				),
+			totalCacheWriteTokens:
+				sql<number>`coalesce(sum(case when ${log.cached} = false then cast(${log.cacheWriteTokens} as integer) else 0 end), 0)::int`.as(
+					"totalCacheWriteTokens",
+				),
 			totalDuration: sql<number>`coalesce(sum(${log.duration}), 0)::int`.as(
 				"totalDuration",
 			),
@@ -965,6 +996,10 @@ async function calculateHistoryForMinute(
 				sql<number>`coalesce(sum(cast(${log.cachedInputCost} as double precision)), 0)`.as(
 					"totalCachedInputCost",
 				),
+			totalCacheWriteInputCost:
+				sql<number>`coalesce(sum(cast(${log.cacheWriteInputCost} as double precision)), 0)`.as(
+					"totalCacheWriteInputCost",
+				),
 			// Service-tier coverage. `requestedServiceTier` holds the tier the gateway
 			// actually asked for, which for a coding-plan org may be a default the
 			// client never sent — `routingMetadata.serviceTierSource` is the only
@@ -997,6 +1032,8 @@ async function calculateHistoryForMinute(
 				gte(log.createdAt, roundedTargetMinute),
 				lt(log.createdAt, minuteEnd),
 				excludeRecoveredSameProviderRegionRetry(),
+				excludeAirsideInference(),
+				excludeGatewayContentFilterBlocks(),
 			),
 		)
 		.groupBy(usedBaseModelSql, log.usedProvider, usedRegionSql, log.usedMode);
@@ -1120,6 +1157,7 @@ async function calculateHistoryForMinute(
 			const totalTokens = stat?.totalTokens ?? 0;
 			const totalReasoningTokens = stat?.totalReasoningTokens ?? 0;
 			const totalCachedTokens = stat?.totalCachedTokens ?? 0;
+			const totalCacheWriteTokens = stat?.totalCacheWriteTokens ?? 0;
 			const totalDuration = stat?.totalDuration ?? 0;
 			const totalTimeToFirstToken = stat?.totalTimeToFirstToken ?? 0;
 			const totalTimeToFirstReasoningToken =
@@ -1131,6 +1169,7 @@ async function calculateHistoryForMinute(
 			const totalInputCost = stat?.totalInputCost ?? 0;
 			const totalOutputCost = stat?.totalOutputCost ?? 0;
 			const totalCachedInputCost = stat?.totalCachedInputCost ?? 0;
+			const totalCacheWriteInputCost = stat?.totalCacheWriteInputCost ?? 0;
 			const serviceTierExplicitCount = stat?.serviceTierExplicitCount ?? 0;
 			const serviceTierImplicitCount = stat?.serviceTierImplicitCount ?? 0;
 			const serviceTierServedCount = stat?.serviceTierServedCount ?? 0;
@@ -1168,6 +1207,7 @@ async function calculateHistoryForMinute(
 				totalTokens,
 				totalReasoningTokens,
 				totalCachedTokens,
+				totalCacheWriteTokens,
 				totalDuration,
 				totalTimeToFirstToken,
 				totalTimeToFirstReasoningToken,
@@ -1177,6 +1217,7 @@ async function calculateHistoryForMinute(
 				totalInputCost,
 				totalOutputCost,
 				totalCachedInputCost,
+				totalCacheWriteInputCost,
 				serviceTierExplicitCount,
 				serviceTierImplicitCount,
 				serviceTierServedCount,
@@ -1223,9 +1264,10 @@ async function calculateHistoryForMinute(
 	const presentKeys = mappingHistoryValues.map(
 		(row) => `${row.modelProviderMappingId}|${row.usedMode}`,
 	);
+	const presentKeySet = new Set(presentKeys);
 	if (
 		!minuteAlreadyWritten ||
-		[...(writeCache?.keys() ?? [])].some((key) => !presentKeys.includes(key))
+		[...(writeCache?.keys() ?? [])].some((key) => !presentKeySet.has(key))
 	) {
 		await database.delete(modelProviderMappingHistory).where(
 			and(
@@ -1246,7 +1288,7 @@ async function calculateHistoryForMinute(
 	}
 	if (writeCache) {
 		for (const key of writeCache.keys()) {
-			if (!presentKeys.includes(key)) {
+			if (!presentKeySet.has(key)) {
 				writeCache.delete(key);
 			}
 		}
@@ -1511,6 +1553,7 @@ async function calculateModelHistoryForHour(targetHour: Date) {
 			totalTokens: sql<number>`coalesce(sum(${modelHistory.totalTokens}), 0)::bigint`,
 			totalReasoningTokens: sql<number>`coalesce(sum(${modelHistory.totalReasoningTokens}), 0)::bigint`,
 			totalCachedTokens: sql<number>`coalesce(sum(${modelHistory.totalCachedTokens}), 0)::bigint`,
+			totalCacheWriteTokens: sql<number>`coalesce(sum(${modelHistory.totalCacheWriteTokens}), 0)::bigint`,
 			totalDuration: sql<number>`coalesce(sum(${modelHistory.totalDuration}), 0)::int`,
 			totalTimeToFirstToken: sql<number>`coalesce(sum(${modelHistory.totalTimeToFirstToken}), 0)::int`,
 			totalTimeToFirstReasoningToken: sql<number>`coalesce(sum(${modelHistory.totalTimeToFirstReasoningToken}), 0)::int`,
@@ -1520,6 +1563,7 @@ async function calculateModelHistoryForHour(targetHour: Date) {
 			totalInputCost: sql<number>`coalesce(sum(cast(${modelHistory.totalInputCost} as double precision)), 0)`,
 			totalOutputCost: sql<number>`coalesce(sum(cast(${modelHistory.totalOutputCost} as double precision)), 0)`,
 			totalCachedInputCost: sql<number>`coalesce(sum(cast(${modelHistory.totalCachedInputCost} as double precision)), 0)`,
+			totalCacheWriteInputCost: sql<number>`coalesce(sum(cast(${modelHistory.totalCacheWriteInputCost} as double precision)), 0)`,
 			serviceTierExplicitCount: sql<number>`coalesce(sum(${modelHistory.serviceTierExplicitCount}), 0)::int`,
 			serviceTierImplicitCount: sql<number>`coalesce(sum(${modelHistory.serviceTierImplicitCount}), 0)::int`,
 			serviceTierServedCount: sql<number>`coalesce(sum(${modelHistory.serviceTierServedCount}), 0)::int`,
@@ -1634,6 +1678,7 @@ async function calculateMappingHistoryForHour(targetHour: Date) {
 			totalTokens: sql<number>`coalesce(sum(${modelProviderMappingHistory.totalTokens}), 0)::bigint`,
 			totalReasoningTokens: sql<number>`coalesce(sum(${modelProviderMappingHistory.totalReasoningTokens}), 0)::bigint`,
 			totalCachedTokens: sql<number>`coalesce(sum(${modelProviderMappingHistory.totalCachedTokens}), 0)::bigint`,
+			totalCacheWriteTokens: sql<number>`coalesce(sum(${modelProviderMappingHistory.totalCacheWriteTokens}), 0)::bigint`,
 			totalDuration: sql<number>`coalesce(sum(${modelProviderMappingHistory.totalDuration}), 0)::int`,
 			totalTimeToFirstToken: sql<number>`coalesce(sum(${modelProviderMappingHistory.totalTimeToFirstToken}), 0)::int`,
 			totalTimeToFirstReasoningToken: sql<number>`coalesce(sum(${modelProviderMappingHistory.totalTimeToFirstReasoningToken}), 0)::int`,
@@ -1643,6 +1688,7 @@ async function calculateMappingHistoryForHour(targetHour: Date) {
 			totalInputCost: sql<number>`coalesce(sum(cast(${modelProviderMappingHistory.totalInputCost} as double precision)), 0)`,
 			totalOutputCost: sql<number>`coalesce(sum(cast(${modelProviderMappingHistory.totalOutputCost} as double precision)), 0)`,
 			totalCachedInputCost: sql<number>`coalesce(sum(cast(${modelProviderMappingHistory.totalCachedInputCost} as double precision)), 0)`,
+			totalCacheWriteInputCost: sql<number>`coalesce(sum(cast(${modelProviderMappingHistory.totalCacheWriteInputCost} as double precision)), 0)`,
 			serviceTierExplicitCount: sql<number>`coalesce(sum(${modelProviderMappingHistory.serviceTierExplicitCount}), 0)::int`,
 			serviceTierImplicitCount: sql<number>`coalesce(sum(${modelProviderMappingHistory.serviceTierImplicitCount}), 0)::int`,
 			serviceTierServedCount: sql<number>`coalesce(sum(${modelProviderMappingHistory.serviceTierServedCount}), 0)::int`,
@@ -1841,12 +1887,6 @@ function calculateHistoryForHour(
 // still being inserted from the queue are counted, then once more and never
 // again. Persisted progress also skips finalized work after a restart.
 const HOURLY_SETTLE_MS = 5 * 60 * 1000;
-let currentHourDiagnosticsAt: number | undefined;
-
-/** Forget when current-hour diagnostics last ran (tests). */
-export function resetHourlyHistoryState() {
-	currentHourDiagnosticsAt = undefined;
-}
 
 /**
  * Calculate the hourly summary for the previous (now-complete) hour until it
@@ -1863,26 +1903,45 @@ export async function calculateHourlyHistory() {
 			.from(aggregationProgress)
 			.where(
 				and(
-					eq(aggregationProgress.bucketTimestamp, previousHourStart),
-					isNotNull(aggregationProgress.finalizedAt),
+					inArray(aggregationProgress.job, [
+						"hourly-usage",
+						"routing",
+						"content-filter",
+					] satisfies AggregationJob[]),
+					inArray(aggregationProgress.bucketTimestamp, [
+						previousHourStart,
+						currentHourStart,
+					]),
 				),
 			);
-		const done = new Set(progress.map((row) => row.job));
-		await calculateHistoryForHour(previousHourStart, {
-			usage: !done.has("hourly-usage"),
-			routing: !done.has("routing"),
-			contentFilter: !done.has("content-filter"),
-		});
+		const row = (job: AggregationJob, bucket: Date) =>
+			progress.find(
+				(entry) =>
+					entry.job === job &&
+					entry.bucketTimestamp.getTime() === bucket.getTime(),
+			);
+		const done = (job: AggregationJob) =>
+			Boolean(row(job, previousHourStart)?.finalizedAt);
 		const now = Date.now();
-		const diagnostics =
-			currentHourDiagnosticsAt === undefined ||
-			now - currentHourDiagnosticsAt >= CURRENT_HOUR_DIAGNOSTICS_INTERVAL_MS;
-		const result = await calculateHistoryForHour(currentHourStart, {
-			diagnostics,
+		// The closed hour's diagnostics rescan its `log` rows, so run them once,
+		// after the settle window, instead of every minute until then. Until then
+		// the hour keeps its last in-progress snapshot.
+		const settled = now >= currentHourStart.getTime() + HOURLY_SETTLE_MS;
+		await calculateHistoryForHour(previousHourStart, {
+			usage: !done("hourly-usage"),
+			routing: settled && !done("routing"),
+			contentFilter: settled && !done("content-filter"),
 		});
-		if (diagnostics && result.routingResult && result.contentFilterResult) {
-			currentHourDiagnosticsAt = now;
-		}
+		// Throttle on the persisted refresh time, so a restart or a second
+		// replica does not rescan the in-progress hour early.
+		const lastDiagnostics = Math.min(
+			row("routing", currentHourStart)?.refreshedAt?.getTime() ?? 0,
+			row("content-filter", currentHourStart)?.refreshedAt?.getTime() ?? 0,
+		);
+		await calculateHistoryForHour(currentHourStart, {
+			diagnostics:
+				now - lastDiagnostics >= CURRENT_HOUR_DIAGNOSTICS_INTERVAL_MS,
+		});
 
 		logger.debug(
 			`Recorded hourly history for ${previousHourStart.toISOString()} and ${currentHourStart.toISOString()}`,
@@ -1893,9 +1952,20 @@ export async function calculateHourlyHistory() {
 	}
 }
 
+/** Runs one hour's rollup; resolves false when it cannot run now. */
+export type HourlyRollupGuard = (
+	work: () => Promise<unknown>,
+) => Promise<boolean>;
+
+const runNow: HourlyRollupGuard = async (work) => {
+	await work();
+	return true;
+};
+
 /** Recover individual buckets; current refreshes never serve as a watermark. */
 export async function backfillHourlyHistoryIfNeeded(
 	maxBuckets = HOURLY_BACKFILL_MAX_ITERATIONS,
+	guard: HourlyRollupGuard = runNow,
 ) {
 	const cutoff = getModelHistoryRetentionCutoff();
 	const [mapping, models, progress] = await Promise.all([
@@ -2005,7 +2075,11 @@ export async function backfillHourlyHistoryIfNeeded(
 	let usageComplete = true;
 	for (const ms of hours) {
 		const usage = !done.has(`hourly-usage:${ms}`);
-		const diagnostics = ms >= getLogRetentionCutoff().getTime();
+		// An unsettled hour's diagnostics wait for the minutely pass to run them
+		// once, so a restart does not rescan it early.
+		const diagnostics =
+			ms >= getLogRetentionCutoff().getTime() &&
+			ms + ONE_HOUR_MS + HOURLY_SETTLE_MS <= Date.now();
 		const routing = diagnostics && !done.has(`routing:${ms}`);
 		const contentFilter = diagnostics && !done.has(`content-filter:${ms}`);
 		if (!usage && !routing && !contentFilter) {
@@ -2027,12 +2101,18 @@ export async function backfillHourlyHistoryIfNeeded(
 			usageComplete = false;
 			continue;
 		}
-		await calculateHistoryForHour(new Date(ms), {
-			usage,
-			diagnostics,
-			routing,
-			contentFilter,
-		});
+		const ran = await guard(() =>
+			calculateHistoryForHour(new Date(ms), {
+				usage,
+				diagnostics,
+				routing,
+				contentFilter,
+			}),
+		);
+		if (!ran) {
+			// Another replica holds the hour; retry on the next pass.
+			return false;
+		}
 		computed++;
 	}
 	return usageComplete;
@@ -2074,6 +2154,63 @@ function rollingStatsChanged(
 	stats: RollingStats,
 ): SQL {
 	return sql`(${table.logsCount}, ${table.errorsCount}, ${table.clientErrorsCount}, ${table.gatewayErrorsCount}, ${table.upstreamErrorsCount}, ${table.cachedCount}) is distinct from (${stats.totalLogs}::int, ${stats.totalErrors}::int, ${stats.totalClientErrors}::int, ${stats.totalGatewayErrors}::int, ${stats.totalUpstreamErrors}::int, ${stats.totalCached}::int)`;
+}
+
+const ROLLING_STATS_UPDATE_CHUNK_SIZE = 1000;
+
+const ROLLING_STATS_COLUMNS = [
+	["logsCount", "logs"],
+	["errorsCount", "errors"],
+	["clientErrorsCount", "client_errors"],
+	["gatewayErrorsCount", "gateway_errors"],
+	["upstreamErrorsCount", "upstream_errors"],
+	["cachedCount", "cached"],
+] as const;
+
+async function updateRollingStats(
+	table: typeof provider | typeof model | typeof modelProviderMapping,
+	rows: Array<[string, RollingStats]>,
+	onlyChanged: boolean,
+	updatedAt: Date,
+): Promise<void> {
+	const timestamp = sql`${formatUTCTimestamp(updatedAt)}::timestamp`;
+	const assignments = sql.join(
+		ROLLING_STATS_COLUMNS.map(
+			([key, alias]) =>
+				sql`${sql.identifier(table[key].name)} = v.${sql.identifier(alias)}`,
+		),
+		sql`, `,
+	);
+	const changed = onlyChanged
+		? sql` and (${sql.join(
+				ROLLING_STATS_COLUMNS.map(([key]) => table[key]),
+				sql`, `,
+			)}) is distinct from (${sql.join(
+				ROLLING_STATS_COLUMNS.map(
+					([, alias]) => sql`v.${sql.identifier(alias)}`,
+				),
+				sql`, `,
+			)})`
+		: sql``;
+	const sortedRows = [...rows].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	for (
+		let offset = 0;
+		offset < sortedRows.length;
+		offset += ROLLING_STATS_UPDATE_CHUNK_SIZE
+	) {
+		const values = sql.join(
+			sortedRows
+				.slice(offset, offset + ROLLING_STATS_UPDATE_CHUNK_SIZE)
+				.map(
+					([id, stats]) =>
+						sql`(${id}::text, ${stats.totalLogs}::int, ${stats.totalErrors}::int, ${stats.totalClientErrors}::int, ${stats.totalGatewayErrors}::int, ${stats.totalUpstreamErrors}::int, ${stats.totalCached}::int)`,
+				),
+			sql`, `,
+		);
+		await db.execute(
+			sql`update ${table} set ${assignments}, ${sql.identifier(table.statsUpdatedAt.name)} = ${timestamp}, ${sql.identifier(table.updatedAt.name)} = ${timestamp} from (values ${values}) as v(id, logs, errors, client_errors, gateway_errors, upstream_errors, cached) where ${table.id} = v.id${changed}`,
+		);
+	}
 }
 
 export async function calculateAggregatedStatistics() {
@@ -2202,85 +2339,39 @@ export async function calculateAggregatedStatistics() {
 			}
 		}
 
-		for (const [providerId, agg] of providerMap) {
-			await database
-				.update(provider)
-				.set({
-					logsCount: agg.totalLogs,
-					errorsCount: agg.totalErrors,
-					clientErrorsCount: agg.totalClientErrors,
-					gatewayErrorsCount: agg.totalGatewayErrors,
-					upstreamErrorsCount: agg.totalUpstreamErrors,
-					cachedCount: agg.totalCached,
-					statsUpdatedAt: new Date(),
-					updatedAt: new Date(),
-				})
-				.where(eq(provider.id, providerId));
-		}
+		await updateRollingStats(provider, [...providerMap], false, new Date());
 
 		logger.debug(`Updated statistics for ${providerMap.size} providers`);
 
-		for (const [modelId, agg] of modelMap) {
-			await database
-				.update(model)
-				.set({
-					logsCount: agg.totalLogs,
-					errorsCount: agg.totalErrors,
-					clientErrorsCount: agg.totalClientErrors,
-					gatewayErrorsCount: agg.totalGatewayErrors,
-					upstreamErrorsCount: agg.totalUpstreamErrors,
-					cachedCount: agg.totalCached,
-					statsUpdatedAt: new Date(),
-					updatedAt: new Date(),
-				})
-				.where(and(eq(model.id, modelId), rollingStatsChanged(model, agg)));
-		}
+		await updateRollingStats(model, [...modelMap], true, new Date());
 
 		logger.debug(`Updated statistics for ${modelMap.size} models`);
 
-		let mappingUpdateCount = 0;
-
+		const mappingRows: Array<[string, RollingStats]> = [];
 		for (const row of mappingAggregates) {
 			const mappingId = row.modelProviderMappingId;
 			if (!mappingId) {
 				continue;
 			}
-
-			const totalLogs = Number(row.totalLogs ?? 0);
-			const totalErrors = Number(row.totalErrors ?? 0);
-			const totalClientErrors = Number(row.totalClientErrors ?? 0);
-			const totalGatewayErrors = Number(row.totalGatewayErrors ?? 0);
-			const totalUpstreamErrors = Number(row.totalUpstreamErrors ?? 0);
-			const totalCached = Number(row.totalCached ?? 0);
-
-			await database
-				.update(modelProviderMapping)
-				.set({
-					logsCount: totalLogs,
-					errorsCount: totalErrors,
-					clientErrorsCount: totalClientErrors,
-					gatewayErrorsCount: totalGatewayErrors,
-					upstreamErrorsCount: totalUpstreamErrors,
-					cachedCount: totalCached,
-					statsUpdatedAt: new Date(),
-					updatedAt: new Date(),
-				})
-				.where(
-					and(
-						eq(modelProviderMapping.id, mappingId),
-						rollingStatsChanged(modelProviderMapping, {
-							totalLogs,
-							totalErrors,
-							totalClientErrors,
-							totalGatewayErrors,
-							totalUpstreamErrors,
-							totalCached,
-						}),
-					),
-				);
-
-			mappingUpdateCount++;
+			mappingRows.push([
+				mappingId,
+				{
+					totalLogs: Number(row.totalLogs ?? 0),
+					totalErrors: Number(row.totalErrors ?? 0),
+					totalClientErrors: Number(row.totalClientErrors ?? 0),
+					totalGatewayErrors: Number(row.totalGatewayErrors ?? 0),
+					totalUpstreamErrors: Number(row.totalUpstreamErrors ?? 0),
+					totalCached: Number(row.totalCached ?? 0),
+				},
+			]);
 		}
+		await updateRollingStats(
+			modelProviderMapping,
+			mappingRows,
+			true,
+			new Date(),
+		);
+		const mappingUpdateCount = mappingRows.length;
 
 		const idle: RollingStats = {
 			totalLogs: 0,

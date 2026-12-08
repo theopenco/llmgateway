@@ -18,7 +18,7 @@ import {
 	type ProviderAccessRestriction,
 	type ProviderId,
 } from "@llmgateway/models";
-import { anyCidrMatches } from "@llmgateway/shared/client-ip";
+import { isIpAllowedByIamRule } from "@llmgateway/shared/client-ip";
 
 import type { GatewayApiKey } from "@/lib/cached-queries.js";
 
@@ -450,19 +450,10 @@ export async function validateRequestModelAccess(params: {
 	// Member rules only bind normal developer keys: platform keys are org
 	// infrastructure whose `createdBy` is merely whoever clicked create, and
 	// end-user sessions were already handled above.
-	const memberRules =
-		iamRules?.member ??
-		(apiKey.keyType === "user"
-			? await findActiveUserIamRules(apiKey.createdBy, organizationId)
-			: []);
-	const teamRules =
-		iamRules?.team ??
-		(apiKey.keyType === "user"
-			? await findActiveTeamIamRules(apiKey.createdBy, organizationId)
-			: []);
+	const rules = iamRules ?? (await findRequestIamRules(apiKey, organizationId));
 
 	const teamResult = await evaluateIamRuleSet(
-		filterRules(teamRules),
+		filterRules(rules.team),
 		modelDef,
 		requestedProvider,
 		new Set(modelDef.providers.map((p) => p.providerId)),
@@ -476,7 +467,7 @@ export async function validateRequestModelAccess(params: {
 	}
 
 	const memberResult = await evaluateIamRuleSet(
-		filterRules(memberRules),
+		filterRules(rules.member),
 		modelDef,
 		requestedProvider,
 		new Set(teamResult.allowedProviders),
@@ -489,9 +480,8 @@ export async function validateRequestModelAccess(params: {
 		return memberResult;
 	}
 
-	const keyRules = iamRules?.key ?? (await findActiveIamRules(apiKey.id));
 	return await evaluateIamRuleSet(
-		filterRules(keyRules),
+		filterRules(rules.key),
 		modelDef,
 		requestedProvider,
 		new Set(memberResult.allowedProviders),
@@ -748,7 +738,9 @@ async function evaluateRule(
 							"Client IP could not be determined but an IP allow-list rule is configured",
 					};
 				}
-				if (!anyCidrMatches(clientIp, ruleValue.ipCidrs)) {
+				if (
+					!isIpAllowedByIamRule("allow_ip_cidrs", ruleValue.ipCidrs, clientIp)
+				) {
 					return {
 						allowed: false,
 						reason: `Client IP ${clientIp} is not in the allowed CIDR ranges`,
@@ -758,12 +750,7 @@ async function evaluateRule(
 			break;
 
 		case "deny_ip_cidrs":
-			if (
-				ruleValue.ipCidrs &&
-				ruleValue.ipCidrs.length > 0 &&
-				clientIp &&
-				anyCidrMatches(clientIp, ruleValue.ipCidrs)
-			) {
+			if (!isIpAllowedByIamRule("deny_ip_cidrs", ruleValue.ipCidrs, clientIp)) {
 				return {
 					allowed: false,
 					reason: `Client IP ${clientIp} is in the denied CIDR ranges`,

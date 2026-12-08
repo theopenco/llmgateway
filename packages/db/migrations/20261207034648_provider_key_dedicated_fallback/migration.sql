@@ -1,0 +1,1 @@
+ALTER TABLE "provider_key" ADD COLUMN "dedicated_fallback" boolean DEFAULT false NOT NULL;

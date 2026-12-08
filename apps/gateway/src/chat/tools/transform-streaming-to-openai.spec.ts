@@ -169,6 +169,38 @@ describe("transformStreamingToOpenai", () => {
 		]);
 	});
 
+	it("streams only the final Google image, not Vertex thought images", () => {
+		const chunk = (part: Record<string, unknown>) => ({
+			candidates: [{ content: { role: "model", parts: [part] } }],
+		});
+		const thought = transformStreamingToOpenai(
+			"google-vertex",
+			"gemini-3-pro-image-preview",
+			chunk({
+				inlineData: { mimeType: "image/png", data: "aW50ZXJpbQ==" },
+				thought: true,
+			}),
+			[],
+		) as any;
+		const final = transformStreamingToOpenai(
+			"google-vertex",
+			"gemini-3-pro-image-preview",
+			chunk({
+				inlineData: { mimeType: "image/png", data: "ZmluYWw=" },
+				thoughtSignature: "sig",
+			}),
+			[],
+		) as any;
+
+		expect(thought?.choices?.[0]?.delta?.images).toBeUndefined();
+		expect(final.choices[0].delta.images).toEqual([
+			{
+				type: "image_url",
+				image_url: { url: "data:image/png;base64,ZmluYWw=" },
+			},
+		]);
+	});
+
 	it("generates a unique id per streamed google tool call", () => {
 		// The id is the `thought_signature:<id>` Redis key. A name+timestamp id
 		// collided whenever two callers invoked the same tool within the same
@@ -1135,6 +1167,32 @@ describe("transformStreamingToOpenai", () => {
 		expect(error).not.toHaveBeenCalled();
 	});
 
+	it("does not double-count Gemini thoughts already included in candidates when tool use is present", () => {
+		const result = transformStreamingToOpenai(
+			"google-ai-studio",
+			"gemini-2.5-flash",
+			{
+				usageMetadata: {
+					promptTokenCount: 100,
+					candidatesTokenCount: 150,
+					thoughtsTokenCount: 50,
+					toolUsePromptTokenCount: 25,
+					totalTokenCount: 275,
+				},
+				modelVersion: "gemini-2.5-flash",
+				responseId: "resp_thoughts_tool",
+			},
+			[],
+		);
+
+		expect(result?.usage).toMatchObject({
+			prompt_tokens: 100,
+			completion_tokens: 150,
+			total_tokens: 275,
+			reasoning_tokens: 50,
+		});
+	});
+
 	it("logs error for Google chunk with no candidates and no usage", () => {
 		warn.mockClear();
 		error.mockClear();
@@ -1249,6 +1307,8 @@ describe("perplexity agent api streaming", () => {
 				url_citation: {
 					url: "https://www.nasa.gov/artemis",
 					title: "Artemis News",
+					start_index: 0,
+					end_index: 0,
 					date: "2026-09-16",
 					last_updated: "2026-09-17",
 				},
@@ -1301,6 +1361,72 @@ describe("perplexity agent api streaming", () => {
 		// Top-level passthrough is how Sonar callers already receive sources.
 		expect(result.search_results).toEqual([
 			{ url: "https://example.com", date: "2026-09-01" },
+		]);
+	});
+});
+
+describe("web search sources", () => {
+	it("emits the sources of a finished OpenAI web_search_call", () => {
+		const result = transformStreamingToOpenai(
+			"openai",
+			"openai/gpt-5",
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: {
+					type: "web_search_call",
+					status: "completed",
+					action: {
+						type: "search",
+						sources: [
+							{ type: "url", url: "https://example.com/a" },
+							{ type: "api", name: "oai-sports" },
+						],
+					},
+				},
+			},
+			[],
+		);
+
+		expect(result.choices[0].delta.annotations).toEqual([
+			{
+				type: "url_citation",
+				url_citation: {
+					url: "https://example.com/a",
+					title: "https://example.com/a",
+					start_index: 0,
+					end_index: 0,
+				},
+			},
+		]);
+	});
+
+	it("emits ZAI's top-level web_search results", () => {
+		const result = transformStreamingToOpenai(
+			"zai",
+			"zai/glm-5",
+			{
+				id: "chunk-1",
+				object: "chat.completion.chunk",
+				created: 1234567890,
+				model: "glm-5",
+				choices: [{ index: 0, delta: { content: "hi" }, finish_reason: null }],
+				web_search: [{ title: "A", link: "https://example.com/a" }],
+			},
+			[],
+		);
+
+		expect(result.choices[0].delta.content).toBe("hi");
+		expect(result.choices[0].delta.annotations).toEqual([
+			{
+				type: "url_citation",
+				url_citation: {
+					url: "https://example.com/a",
+					title: "A",
+					start_index: 0,
+					end_index: 0,
+				},
+			},
 		]);
 	});
 });

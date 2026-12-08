@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import type { tables } from "./index.js";
+import type { IamRuleType } from "./schema.js";
 import type { InferSelectModel, InferInsertModel } from "drizzle-orm";
 
 export const errorDetails = z.object({
@@ -159,28 +160,12 @@ export type Organization = Omit<
 export type User = UserBase;
 
 export type ApiKeyIamRule = Omit<ApiKeyIamRuleBase, "status" | "ruleType"> & {
-	ruleType:
-		| "allow_models"
-		| "deny_models"
-		| "allow_pricing"
-		| "deny_pricing"
-		| "allow_providers"
-		| "deny_providers"
-		| "allow_ip_cidrs"
-		| "deny_ip_cidrs";
+	ruleType: IamRuleType;
 	status: "active" | "inactive";
 };
 
 export type UserIamRule = Omit<UserIamRuleBase, "status" | "ruleType"> & {
-	ruleType:
-		| "allow_models"
-		| "deny_models"
-		| "allow_pricing"
-		| "deny_pricing"
-		| "allow_providers"
-		| "deny_providers"
-		| "allow_ip_cidrs"
-		| "deny_ip_cidrs";
+	ruleType: IamRuleType;
 	status: "active" | "inactive";
 };
 
@@ -189,6 +174,12 @@ export type LogInsertData = Omit<
 	"id" | "createdAt" | "updatedAt"
 > & {
 	id?: string;
+};
+
+/** A LOG_QUEUE message: the row plus queue metadata that is not a column. */
+export type QueuedLogData = LogInsertData & {
+	/** Epoch ms when the gateway published the row; absent on older publishers. */
+	enqueuedAt?: number;
 };
 
 type SerializedOrganizationBase = Omit<
@@ -240,6 +231,8 @@ type SerializedOrganizationBase = Omit<
 	// Internal abuse-review state, surfaced in the admin dashboard only. The
 	// enforcement messages on top-up and inference already explain the block.
 	| "riskFlagged"
+	// GET /orgs returns the effective list instead.
+	| "enterpriseFeatures"
 > & {
 	createdAt: string;
 	updatedAt: string;

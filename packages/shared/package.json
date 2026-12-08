@@ -11,6 +11,11 @@
 			"import": "./dist/account-block.js",
 			"default": "./dist/account-block.js"
 		},
+		"./auth-redirect": {
+			"types": "./dist/auth-redirect.d.ts",
+			"import": "./dist/auth-redirect.js",
+			"default": "./dist/auth-redirect.js"
+		},
 		"./image-generation-config": {
 			"types": "./dist/image-generation-config.d.ts",
 			"import": "./dist/image-generation-config.js",
@@ -25,6 +30,10 @@
 			"types": "./dist/airside-billing.d.ts",
 			"import": "./dist/airside-billing.js",
 			"default": "./dist/airside-billing.js"
+		},
+		"./batch": {
+			"types": "./dist/batch.d.ts",
+			"import": "./dist/batch.js"
 		},
 		"./gcs": {
 			"types": "./dist/gcs.d.ts",
@@ -46,6 +55,16 @@
 			"import": "./dist/enterprise-license.js",
 			"default": "./dist/enterprise-license.js"
 		},
+		"./enterprise-contact": {
+			"types": "./dist/enterprise-contact.d.ts",
+			"import": "./dist/enterprise-contact.js",
+			"default": "./dist/enterprise-contact.js"
+		},
+		"./enterprise-features": {
+			"types": "./dist/enterprise-features.d.ts",
+			"import": "./dist/enterprise-features.js",
+			"default": "./dist/enterprise-features.js"
+		},
 		"./deactivation": {
 			"types": "./dist/deactivation.d.ts",
 			"import": "./dist/deactivation.js",
@@ -66,6 +85,11 @@
 			"import": "./dist/components/system-banner.js",
 			"default": "./dist/components/system-banner.js"
 		},
+		"./system-banner-loader": {
+			"types": "./dist/system-banner-loader.d.ts",
+			"import": "./dist/system-banner-loader.js",
+			"default": "./dist/system-banner-loader.js"
+		},
 		"./json-ld": {
 			"types": "./dist/components/json-ld.d.ts",
 			"import": "./dist/components/json-ld.js",
@@ -75,6 +99,11 @@
 			"types": "./dist/components/carrier-mark.d.ts",
 			"import": "./dist/components/carrier-mark.js",
 			"default": "./dist/components/carrier-mark.js"
+		},
+		"./inference-location": {
+			"types": "./dist/components/models-directory/inference-location.d.ts",
+			"import": "./dist/components/models-directory/inference-location.js",
+			"default": "./dist/components/models-directory/inference-location.js"
 		},
 		"./email": {
 			"types": "./dist/email.d.ts",
@@ -86,10 +115,20 @@
 			"import": "./dist/api-key-hash.js",
 			"default": "./dist/api-key-hash.js"
 		},
+		"./provider-issue-alerts": {
+			"types": "./dist/provider-issue-alerts.d.ts",
+			"import": "./dist/provider-issue-alerts.js",
+			"default": "./dist/provider-issue-alerts.js"
+		},
 		"./email-unsubscribe": {
 			"types": "./dist/email-unsubscribe.d.ts",
 			"import": "./dist/email-unsubscribe.js",
 			"default": "./dist/email-unsubscribe.js"
+		},
+		"./resend-api": {
+			"types": "./dist/resend-api.d.ts",
+			"import": "./dist/resend-api.js",
+			"default": "./dist/resend-api.js"
 		},
 		"./security-txt": {
 			"types": "./dist/security-txt.d.ts",
@@ -101,6 +140,16 @@
 			"import": "./dist/mask-token.js",
 			"default": "./dist/mask-token.js"
 		},
+		"./flagged-payload": {
+			"types": "./dist/flagged-payload.d.ts",
+			"import": "./dist/flagged-payload.js",
+			"default": "./dist/flagged-payload.js"
+		},
+		"./flagged-payload-crypto": {
+			"types": "./dist/flagged-payload-crypto.d.ts",
+			"import": "./dist/flagged-payload-crypto.js",
+			"default": "./dist/flagged-payload-crypto.js"
+		},
 		"./provider-key-crypto": {
 			"types": "./dist/provider-key-crypto.d.ts",
 			"import": "./dist/provider-key-crypto.js",
@@ -110,6 +159,11 @@
 			"types": "./dist/random.d.ts",
 			"import": "./dist/random.js",
 			"default": "./dist/random.js"
+		},
+		"./dashboard-assistant": {
+			"types": "./dist/dashboard-assistant.d.ts",
+			"import": "./dist/dashboard-assistant.js",
+			"default": "./dist/dashboard-assistant.js"
 		},
 		"./lounge-source": {
 			"types": "./dist/lounge-source.d.ts",
@@ -170,6 +224,11 @@
 			"import": "./dist/url-safety-node.js",
 			"default": "./dist/url-safety-node.js"
 		},
+		"./post-quantum-tls": {
+			"types": "./dist/post-quantum-tls.d.ts",
+			"import": "./dist/post-quantum-tls.js",
+			"default": "./dist/post-quantum-tls.js"
+		},
 		"./prompt-template": {
 			"types": "./dist/prompt-template.d.ts",
 			"import": "./dist/prompt-template.js",
@@ -190,6 +249,11 @@
 			"import": "./dist/lounge-stream.js",
 			"default": "./dist/lounge-stream.js"
 		},
+		"./ai-sdk-download": {
+			"types": "./dist/ai-sdk-download.d.ts",
+			"import": "./dist/ai-sdk-download.js",
+			"default": "./dist/ai-sdk-download.js"
+		},
 		"./lounge-tool-approval": {
 			"types": "./dist/lounge-tool-approval.d.ts",
 			"import": "./dist/lounge-tool-approval.js",
@@ -199,6 +263,11 @@
 			"types": "./dist/lounge-connectors.d.ts",
 			"import": "./dist/lounge-connectors.js",
 			"default": "./dist/lounge-connectors.js"
+		},
+		"./video-token-pricing": {
+			"types": "./dist/video-token-pricing.d.ts",
+			"import": "./dist/video-token-pricing.js",
+			"default": "./dist/video-token-pricing.js"
 		},
 		"./video-generation-config": {
 			"types": "./dist/video-generation-config.d.ts",
@@ -240,10 +309,20 @@
 			"import": "./dist/cost-breakdown.js",
 			"default": "./dist/cost-breakdown.js"
 		},
+		"./ai-crawlers": {
+			"types": "./dist/ai-crawlers.d.ts",
+			"import": "./dist/ai-crawlers.js",
+			"default": "./dist/ai-crawlers.js"
+		},
 		"./seo-title": {
 			"types": "./dist/seo-title.d.ts",
 			"import": "./dist/seo-title.js",
 			"default": "./dist/seo-title.js"
+		},
+		"./working-days": {
+			"types": "./dist/working-days.d.ts",
+			"import": "./dist/working-days.js",
+			"default": "./dist/working-days.js"
 		},
 		"./number-format": {
 			"types": "./dist/number-format.d.ts",
@@ -310,6 +389,7 @@
 		"@radix-ui/react-toggle": "1.1.10",
 		"@radix-ui/react-tooltip": "^1.2.8",
 		"@radix-ui/react-use-controllable-state": "1.2.2",
+		"@tanstack/react-virtual": "3.13.26",
 		"class-variance-authority": "0.7.1",
 		"clsx": "^2.1.1",
 		"cmdk": "^1.1.1",
@@ -319,7 +399,7 @@
 		"ipaddr.js": "2.2.0",
 		"lucide-react": "0.561.0",
 		"motion": "12.23.24",
-		"next": "16.4.3",
+		"next": "16.5.0",
 		"next-themes": "^0.4.6",
 		"pretty-bytes": "7.1.0",
 		"prism-react-renderer": "2.4.1",
@@ -336,7 +416,7 @@
 		"zod": "4.6.7"
 	},
 	"devDependencies": {
-		"@types/react": "^19.3.0",
+		"@types/react": "^19.3.3",
 		"@types/react-dom": "^19.3.0",
 		"@types/three": "0.185.1"
 	}

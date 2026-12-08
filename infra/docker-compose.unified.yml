@@ -13,8 +13,6 @@ services:
       - "3007:3007" # Airside
       - "4001:4001" # Gateway
       - "4002:4002" # API
-      - "5432:5432" # PostgreSQL
-      - "6379:6379" # Redis
     volumes:
       - llmgateway_postgres:/var/lib/postgresql/data
       - llmgateway_redis:/var/lib/redis
@@ -32,8 +30,10 @@ services:
       # Authentication
       - PASSKEY_RP_ID=${PASSKEY_RP_ID:-localhost}
       - PASSKEY_RP_NAME=${PASSKEY_RP_NAME:-LLMGateway}
-      - AUTH_SECRET=${AUTH_SECRET:-your-secret-key}
+      - AUTH_SECRET=${AUTH_SECRET:?set AUTH_SECRET to a random 32+ character secret}
       - GATEWAY_API_KEY_HASH_SECRET=${GATEWAY_API_KEY_HASH_SECRET:-}
+      - AIRSIDE_GATEWAY_API_KEY=${AIRSIDE_GATEWAY_API_KEY:-}
+      - GATEWAY_URL
       - LLMGATEWAY_ENTERPRISE_LICENSE=${LLMGATEWAY_ENTERPRISE_LICENSE:-}
       - ONBOARDING_SPONSOR_SECRET=${ONBOARDING_SPONSOR_SECRET:-}
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-your-github-client-id}

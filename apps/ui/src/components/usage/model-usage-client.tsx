@@ -19,7 +19,10 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
+
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import {
 	isModelGroupBy,
@@ -75,16 +78,14 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 	// The per-member breakdown exposes every member's spend, so it carries the
 	// same entitlement as the organization-wide member analytics. This only hides
 	// the option — the API enforces it independently.
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
 	const { data: teamData } = useTeamMembers(orgId, undefined, {
 		enabled: isEnterprise,
 	});
 	const currentUserRole = teamData?.members.find(
 		(member) => member.userId === user?.id,
 	)?.role;
-	const canGroupByUser =
-		isEnterprise &&
-		(currentUserRole === "owner" || currentUserRole === "admin");
+	const canGroupByUser = isEnterprise && isOrganizationAdmin(currentUserRole);
 
 	// Get groupBy, apiKeyId and timeRange from URL.
 	const groupBy = resolveGroupBy(
@@ -92,7 +93,7 @@ export function ModelUsageClient({ projectId }: ModelUsageClientProps) {
 		canGroupByUser,
 	);
 	const apiKeyId = searchParams.get("apiKeyId") ?? undefined;
-	const timeRange = (searchParams.get("timeRange") as TimeRangeValue) ?? "24h";
+	const timeRange = (searchParams.get("timeRange") as TimeRangeValue) || "24h";
 
 	// Function to update apiKeyId in URL
 	const updateApiKeyIdInUrl = (newApiKeyId: string | undefined) => {

@@ -31,12 +31,6 @@ export function createTracingMiddleware(options: TracingMiddlewareOptions) {
 			]),
 		);
 
-		// Add support for X-Cloud-Trace-Context header
-		const cloudTraceContext = c.req.header("x-cloud-trace-context");
-		if (cloudTraceContext) {
-			headers["x-cloud-trace-context"] = cloudTraceContext;
-		}
-
 		const parentContext = propagation.extract(context.active(), headers);
 
 		// Check for force-trace header
@@ -53,12 +47,6 @@ export function createTracingMiddleware(options: TracingMiddlewareOptions) {
 		// Add force-trace header as attribute for the sampler
 		if (forceTrace) {
 			attributes["http.header.x-force-trace"] = forceTrace;
-		}
-
-		// Check for error-indicating headers or patterns
-		const ua = (c.req.header("user-agent") ?? "").toLowerCase();
-		if (/error|test/.test(ua)) {
-			attributes["sampling.likely_error"] = true;
 		}
 
 		return await tracer.startActiveSpan(

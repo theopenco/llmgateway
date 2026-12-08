@@ -8,6 +8,7 @@ import {
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
+import { isEmailOnSsoDomains } from "@/lib/sso-domains.js";
 import { recomputeUserRole as applyUserRole } from "@/lib/sso-roles.js";
 import { recomputeUserTeam as applyUserTeam } from "@/lib/sso-teams.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
@@ -25,7 +26,7 @@ import {
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import type { Context } from "hono";
 
@@ -188,14 +189,14 @@ scim.use("/*", async (c, next) => {
 
 	const organization = await db.query.organization.findFirst({
 		where: { id: { eq: row.organizationId } },
-		columns: { plan: true, status: true },
+		columns: { id: true, plan: true, status: true, enterpriseFeatures: true },
 	});
 	if (
 		!organization ||
 		organization.status === "deleted" ||
-		!hasOrganizationEnterpriseAccess(row.organizationId, organization.plan)
+		!hasOrganizationEnterpriseFeature(organization, "sso")
 	) {
-		return scimError(403, "A valid Enterprise license is required");
+		return scimError(403, "SCIM is not included in your enterprise plan");
 	}
 
 	c.set("scimOrgId", row.organizationId);
@@ -351,13 +352,18 @@ function parseEqFilter(
 	return match ? match[1] : null;
 }
 
+function parseCount(raw: string | undefined): number {
+	const n = Number(raw);
+	if (raw === undefined || raw === "" || !Number.isFinite(n)) {
+		return 100;
+	}
+	return Math.min(200, Math.max(0, Math.floor(n)));
+}
+
 scim.get("/Users", async (c) => {
 	const orgId = c.get("scimOrgId");
 	const startIndex = Math.max(1, Number(c.req.query("startIndex")) || 1);
-	const perPage = Math.min(
-		200,
-		Math.max(0, Number(c.req.query("count")) || 100),
-	);
+	const perPage = parseCount(c.req.query("count"));
 	const filter = c.req.query("filter");
 	const emailFilter = parseEqFilter(filter, "userName");
 	const externalIdFilter = parseEqFilter(filter, "externalId");
@@ -378,12 +384,13 @@ scim.get("/Users", async (c) => {
 			user && membership
 				? [toScimUser(user, true, membership.scimExternalId)]
 				: [];
+		const page = perPage > 0 ? resources : [];
 		return scimJson({
 			schemas: [SCHEMA_LIST],
 			totalResults: resources.length,
 			startIndex,
-			itemsPerPage: resources.length,
-			Resources: resources,
+			itemsPerPage: page.length,
+			Resources: page,
 		});
 	}
 
@@ -399,12 +406,13 @@ scim.get("/Users", async (c) => {
 		const resources = membership?.user
 			? [toScimUser(membership.user, true, membership.scimExternalId)]
 			: [];
+		const page = perPage > 0 ? resources : [];
 		return scimJson({
 			schemas: [SCHEMA_LIST],
 			totalResults: resources.length,
 			startIndex,
-			itemsPerPage: resources.length,
-			Resources: resources,
+			itemsPerPage: page.length,
+			Resources: page,
 		});
 	}
 
@@ -413,14 +421,17 @@ scim.get("/Users", async (c) => {
 		.from(tables.userOrganization)
 		.where(eq(tables.userOrganization.organizationId, orgId));
 
-	const memberships = await db.query.userOrganization.findMany({
-		where: { organizationId: { eq: orgId } },
-		columns: { scimExternalId: true },
-		with: { user: { columns: { id: true, email: true, name: true } } },
-		orderBy: { createdAt: "asc" },
-		limit: perPage,
-		offset: startIndex - 1,
-	});
+	const memberships =
+		perPage > 0
+			? await db.query.userOrganization.findMany({
+					where: { organizationId: { eq: orgId } },
+					columns: { scimExternalId: true },
+					with: { user: { columns: { id: true, email: true, name: true } } },
+					orderBy: { createdAt: "asc" },
+					limit: perPage,
+					offset: startIndex - 1,
+				})
+			: [];
 
 	const rows = memberships
 		.filter((m) => m.user)
@@ -493,6 +504,25 @@ function resolveName(payload: ScimUserPayload): string | null {
 	return parts.length ? parts.join(" ") : null;
 }
 
+// Whether the email is on one of the org's verified SSO connection domains. A
+// SCIM token belongs to the org's IdP, which can assert any address; only
+// on-domain addresses are the org's to vouch for. The Google auto-join domain
+// doesn't count: it has no ownership proof of its own and is only safe because
+// Google verifies the mailbox at sign-in.
+async function isEmailOnOrganizationDomains(
+	email: string,
+	organizationId: string,
+): Promise<boolean> {
+	const providers = await db.query.ssoProvider.findMany({
+		where: {
+			organizationId: { eq: organizationId },
+			domainVerified: { eq: true },
+		},
+		columns: { domain: true },
+	});
+	return providers.some((p) => isEmailOnSsoDomains(email, p.domain));
+}
+
 scim.post("/Users", async (c) => {
 	const orgId = c.get("scimOrgId");
 	const payload = await c.req.json<ScimUserPayload>().catch(() => null);
@@ -515,6 +545,10 @@ scim.post("/Users", async (c) => {
 		return await rejectProvisioning(c, user, "create", null);
 	}
 
+	// Existing accounts are still adopted as before (membership in this org
+	// grants nothing over the account itself); only new accounts depend on it.
+	const onDomain = await isEmailOnOrganizationDomains(email, orgId);
+
 	const isNewUser = !user;
 
 	if (!user) {
@@ -523,7 +557,10 @@ scim.post("/Users", async (c) => {
 			.values({
 				email,
 				name: resolveName(payload),
-				emailVerified: true,
+				// Only on-domain emails are vouched for by the org; an off-domain
+				// address stays unverified so it can't later be implicitly linked to
+				// the real owner's social sign-in.
+				emailVerified: onDomain,
 			})
 			.returning({
 				id: tables.user.id,
@@ -533,7 +570,7 @@ scim.post("/Users", async (c) => {
 		user = created;
 
 		// No `account` row is created here: SCIM has no way to know the id the
-		// IdP will assert at SAML login (e.g. Entra's objectidentifier claim vs
+		// IdP will assert at SAML login (the signed NameID, e.g. Entra's UPN, vs
 		// SCIM's externalId), so a pre-created link can never match. The SSO
 		// provider's domain is verified (see routes/sso.ts), which lets Better
 		// Auth implicitly link the correct account on the user's first SAML
@@ -586,9 +623,11 @@ scim.post("/Users", async (c) => {
 
 	// A SCIM-created user may never go through a signup flow, so honor any
 	// pending team invites (typically to other organizations) right away. The
-	// email is IdP-asserted, so it's trustworthy. Independent of `active`, since
-	// invites are to other orgs and don't depend on this org's membership state.
-	if (isNewUser) {
+	// email is IdP-asserted, so it's only trustworthy on the org's verified
+	// domains — otherwise the IdP could claim invites (including owner invites)
+	// sent to any address. Independent of `active`, since invites are to other
+	// orgs and don't depend on this org's membership state.
+	if (isNewUser && onDomain) {
 		await acceptPendingInvitesForUser(user);
 	}
 
@@ -709,7 +748,11 @@ async function recomputeUserAccess(
 		},
 		columns: { teamId: true },
 	});
-	const roleChange = await applyUserRole(userId, organizationId);
+	const roleChange = await applyUserRole(
+		userId,
+		organizationId,
+		c.get("scimActorUserId"),
+	);
 	await applyUserTeam(userId, organizationId);
 	const after = await db.query.userOrganization.findFirst({
 		where: {
@@ -983,14 +1026,24 @@ async function groupMemberUserIds(groupId: string): Promise<string[]> {
 	return rows.map((r) => r.userId);
 }
 
-async function toScimGroup(group: ScimGroupRow) {
-	const userIds = await groupMemberUserIds(group.id);
-	const users = userIds.length
+async function findUsersByIds(userIds: string[]) {
+	return userIds.length
 		? await db.query.user.findMany({
 				where: { id: { in: userIds } },
 				columns: { id: true, email: true },
 			})
 		: [];
+}
+
+async function toScimGroup(group: ScimGroupRow) {
+	const users = await findUsersByIds(await groupMemberUserIds(group.id));
+	return formatScimGroup(group, users);
+}
+
+function formatScimGroup(
+	group: ScimGroupRow,
+	users: { id: string; email: string }[],
+) {
 	return {
 		schemas: [SCHEMA_GROUP],
 		id: group.id,
@@ -1112,10 +1165,7 @@ function memberValues(members: { value?: string }[] | undefined): string[] {
 scim.get("/Groups", async (c) => {
 	const orgId = c.get("scimOrgId");
 	const startIndex = Math.max(1, Number(c.req.query("startIndex")) || 1);
-	const perPage = Math.min(
-		200,
-		Math.max(0, Number(c.req.query("count")) || 100),
-	);
+	const perPage = parseCount(c.req.query("count"));
 	const filter = c.req.query("filter");
 	const nameMatch = filter?.match(/displayName\s+eq\s+"([^"]+)"/i);
 
@@ -1129,12 +1179,13 @@ scim.get("/Groups", async (c) => {
 			},
 			columns: { id: true, displayName: true, externalId: true },
 		});
+		const page = group && perPage > 0 ? [await toScimGroup(group)] : [];
 		return scimJson({
 			schemas: [SCHEMA_LIST],
 			totalResults: group ? 1 : 0,
 			startIndex,
-			itemsPerPage: group ? 1 : 0,
-			Resources: group ? [await toScimGroup(group)] : [],
+			itemsPerPage: page.length,
+			Resources: page,
 		});
 	}
 
@@ -1143,20 +1194,46 @@ scim.get("/Groups", async (c) => {
 		.from(tables.scimGroup)
 		.where(eq(tables.scimGroup.organizationId, orgId));
 
-	const groups = await db.query.scimGroup.findMany({
-		where: { organizationId: { eq: orgId } },
-		columns: { id: true, displayName: true, externalId: true },
-		orderBy: { createdAt: "desc" },
-		limit: perPage,
-		offset: startIndex - 1,
-	});
+	const groups =
+		perPage > 0
+			? await db.query.scimGroup.findMany({
+					where: { organizationId: { eq: orgId } },
+					columns: { id: true, displayName: true, externalId: true },
+					orderBy: { createdAt: "desc" },
+					limit: perPage,
+					offset: startIndex - 1,
+				})
+			: [];
+
+	const memberships = groups.length
+		? await db.query.scimGroupMember.findMany({
+				where: { scimGroupId: { in: groups.map((g) => g.id) } },
+				columns: { scimGroupId: true, userId: true },
+			})
+		: [];
+	const users = await findUsersByIds([
+		...new Set(memberships.map((m) => m.userId)),
+	]);
+	const usersById = new Map(users.map((u) => [u.id, u]));
+	const membersByGroup = new Map<string, { id: string; email: string }[]>();
+	for (const m of memberships) {
+		const member = usersById.get(m.userId);
+		if (!member) {
+			continue;
+		}
+		const list = membersByGroup.get(m.scimGroupId) ?? [];
+		list.push(member);
+		membersByGroup.set(m.scimGroupId, list);
+	}
 
 	return scimJson({
 		schemas: [SCHEMA_LIST],
 		totalResults: total,
 		startIndex,
 		itemsPerPage: groups.length,
-		Resources: await Promise.all(groups.map((g) => toScimGroup(g))),
+		Resources: groups.map((g) =>
+			formatScimGroup(g, membersByGroup.get(g.id) ?? []),
+		),
 	});
 });
 
@@ -1250,18 +1327,14 @@ interface ScimGroupPatchOp {
 }
 
 function patchMemberValues(value: unknown): string[] {
-	if (Array.isArray(value)) {
-		return value
-			.map((v) =>
-				v && typeof v === "object" && "value" in v
-					? (v as { value?: string }).value
-					: typeof v === "string"
-						? v
-						: undefined,
-			)
-			.filter((v): v is string => !!v);
-	}
-	return [];
+	const entries = Array.isArray(value) ? value : [value];
+	return entries
+		.map((v) =>
+			v && typeof v === "object" && "value" in v
+				? (v as { value?: unknown }).value
+				: v,
+		)
+		.filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 
 // Renames a group after checking displayName uniqueness. Returns a 409 SCIM
@@ -1334,7 +1407,14 @@ scim.patch("/Groups/:id", async (c) => {
 			if (single) {
 				await removeGroupMembers(c, group.id, orgId, [single[1]]);
 			} else if (path === "members") {
-				await replaceGroupMembers(c, group.id, orgId, []);
+				// Entra removes specific members via a value list; only a valueless
+				// remove clears the whole group.
+				const ids = patchMemberValues(op.value);
+				if (ids.length > 0) {
+					await removeGroupMembers(c, group.id, orgId, ids);
+				} else if (op.value === undefined || op.value === null) {
+					await replaceGroupMembers(c, group.id, orgId, []);
+				}
 			}
 			continue;
 		}

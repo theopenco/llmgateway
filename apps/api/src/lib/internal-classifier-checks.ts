@@ -23,6 +23,14 @@ const fingerprintSchema = z.object({
 	band_keys: z.array(z.string()).nullish(),
 });
 
+// Second-opinion review of a block; present only on reviewed tiers.
+const stage2Schema = z.object({
+	outcome: z.string().nullish(),
+	score: z.number().nullish(),
+	enforced: z.boolean().nullish(),
+	reason: z.string().nullish(),
+});
+
 const verdictSchema = z.object({
 	block: z.boolean().nullish(),
 	decision: z.string().nullish(),
@@ -30,7 +38,13 @@ const verdictSchema = z.object({
 	tags: z.array(z.string()).nullish(),
 	reasons: z.array(z.string()).nullish(),
 	score: z.number().nullish(),
+	model_score: z.number().nullish(),
+	minor: z.boolean().nullish(),
+	english: z.boolean().nullish(),
+	stage2: stage2Schema.nullish(),
 	fingerprint: fingerprintSchema.nullish(),
+	// Kept verbatim: the vendor's API takes this object unchanged.
+	prompt_fingerprint: z.record(z.string(), z.unknown()).nullish(),
 });
 
 export interface ContentFilteredLogRow {
@@ -74,6 +88,15 @@ export interface InternalClassifierCheck {
 	conversationKey: string | null;
 	minhashB64: string | null;
 	bandKeys: string[] | null;
+	modelScore: number | null;
+	minor: boolean | null;
+	english: boolean | null;
+	stage2Outcome: string | null;
+	stage2Score: number | null;
+	stage2Enforced: boolean | null;
+	stage2Reason: string | null;
+	// JSON of the unsalted prompt fingerprint.
+	promptFingerprint: string | null;
 }
 
 /**
@@ -85,6 +108,12 @@ export function internalClassifierChecksFromLog(
 	row: ContentFilteredLogRow,
 ): InternalClassifierCheck[] {
 	const evaluation = row.evaluation;
+	// The internal classifier either decided or ran as a shadow.
+	const internalScope =
+		evaluation?.internalScope ??
+		evaluation?.shadows?.find((shadow) => shadow.classifier === "internal")
+			?.internalScope ??
+		"";
 	const verdicts = (row.response ?? [])
 		.filter((response) => response.model === INTERNAL_CLASSIFIER_MODEL)
 		.flatMap((response) => response.results ?? []);
@@ -112,7 +141,7 @@ export function internalClassifierChecksFromLog(
 			apiKeyId: row.apiKeyId,
 			usedModel: row.usedModel,
 			usedProvider: row.usedProvider,
-			internalScope: evaluation?.internalScope ?? "",
+			internalScope,
 			tier: evaluation?.tier ?? null,
 			level: evaluation?.level ?? null,
 			action: evaluation?.action ?? null,
@@ -131,6 +160,16 @@ export function internalClassifierChecksFromLog(
 			conversationKey: fingerprint?.conversation_key ?? null,
 			minhashB64: fingerprint?.minhash_b64 ?? null,
 			bandKeys: fingerprint?.band_keys ?? null,
+			modelScore: verdict.model_score ?? null,
+			minor: verdict.minor ?? null,
+			english: verdict.english ?? null,
+			stage2Outcome: verdict.stage2?.outcome ?? null,
+			stage2Score: verdict.stage2?.score ?? null,
+			stage2Enforced: verdict.stage2?.enforced ?? null,
+			stage2Reason: verdict.stage2?.reason ?? null,
+			promptFingerprint: verdict.prompt_fingerprint
+				? JSON.stringify(verdict.prompt_fingerprint)
+				: null,
 		});
 	}
 	return checks;

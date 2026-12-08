@@ -3,6 +3,7 @@ import Link from "next/link";
 
 import { ContentFilterSettingsForm } from "@/components/content-filter-settings-form";
 import { InternalClassifierCheckExport } from "@/components/internal-classifier-check-export";
+import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,12 +26,14 @@ import {
 	getContentFilterViolations,
 } from "@/lib/admin-content-filter";
 import { getContentFilterSettings } from "@/lib/admin-settings";
+import { contentFilterModelLabel } from "@/lib/content-filter-model";
 import {
 	MIN_SAMPLED_FOR_RATE,
 	type ContentFilterViolationsGroupBy,
 	type ContentFilterViolationsSort,
 	type ContentFilterViolationsWindow,
 } from "@/lib/content-filter-ranking";
+import { requireSession } from "@/lib/require-session";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
 
@@ -131,6 +134,9 @@ function isFocused(
 // usedModel is stored as "<provider>/<model>", and the provider already has its
 // own column here, so drop the redundant prefix to keep the row scannable.
 function shortModelName(usedModel: string, usedProvider: string): string {
+	if (!usedModel) {
+		return contentFilterModelLabel(usedModel);
+	}
 	const prefix = `${usedProvider}/`;
 	return usedModel.startsWith(prefix)
 		? usedModel.slice(prefix.length)
@@ -152,26 +158,6 @@ function formatUsd(value: number): string {
 	return value === 0 ? "—" : usdFormatter.format(value);
 }
 
-function SignInPrompt() {
-	return (
-		<div className="flex min-h-screen items-center justify-center px-4">
-			<div className="w-full max-w-md text-center">
-				<div className="mb-8">
-					<h1 className="text-3xl font-semibold tracking-tight">
-						Admin Dashboard
-					</h1>
-					<p className="mt-2 text-sm text-muted-foreground">
-						Sign in to access the admin dashboard
-					</p>
-				</div>
-				<Button asChild size="lg" className="w-full">
-					<Link href="/login">Sign In</Link>
-				</Button>
-			</div>
-		</div>
-	);
-}
-
 export default async function ContentFilterPage({
 	searchParams,
 }: {
@@ -183,6 +169,7 @@ export default async function ContentFilterPage({
 		focusModel?: string;
 	}>;
 }) {
+	await requireSession();
 	const params = await searchParams;
 	const window = parseWindow(params?.window);
 	const sort = parseSort(params?.sort);
@@ -208,6 +195,7 @@ export default async function ContentFilterPage({
 			: null,
 	]);
 
+	// requireSession only checks the cookie; the API may still reject it.
 	if (settings === null || violations === null) {
 		return <SignInPrompt />;
 	}
@@ -251,11 +239,28 @@ export default async function ContentFilterPage({
 						</p>
 					</div>
 				</div>
-				<Button asChild variant="outline" size="sm">
-					<Link href={`/content-filter/errors?window=${window}`}>
-						Moderation errors
-					</Link>
-				</Button>
+				<div className="flex flex-wrap items-center gap-2">
+					<Button asChild variant="outline" size="sm">
+						<Link href={`/content-filter/classifiers?window=${window}`}>
+							Classifier comparison
+						</Link>
+					</Button>
+					<Button asChild variant="outline" size="sm">
+						<Link href={`/content-filter/scores?window=${window}`}>
+							Score distribution
+						</Link>
+					</Button>
+					<Button asChild variant="outline" size="sm">
+						<Link href={`/content-filter/errors?window=${window}`}>
+							Moderation errors
+						</Link>
+					</Button>
+					<Button asChild variant="outline" size="sm">
+						<Link href="/content-filter/flagged-payloads">
+							Flagged payloads
+						</Link>
+					</Button>
+				</div>
 			</header>
 
 			<Card>
@@ -506,7 +511,8 @@ export default async function ContentFilterPage({
 																key={`${m.usedProvider}/${m.usedModel}`}
 																className="whitespace-nowrap"
 															>
-																{m.usedModel} ({formatNumber(m.violationCount)})
+																{contentFilterModelLabel(m.usedModel)} (
+																{formatNumber(m.violationCount)})
 															</span>
 														))}
 													</div>

@@ -1,5 +1,10 @@
 "use client";
 
+import {
+	useMutation,
+	useMutationState,
+	useQueryClient,
+} from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { useUser } from "@/hooks/useUser";
@@ -11,10 +16,12 @@ import {
 } from "@/lib/components/card";
 import { Skeleton } from "@/lib/components/skeleton";
 import { Switch } from "@/lib/components/switch";
-import { useApi } from "@/lib/fetch-client";
+import { useApi, useFetchClient } from "@/lib/fetch-client";
 
 import { PriceChangeScope } from "./price-change-scope";
+import { ProviderIssueSettings } from "./provider-issue-settings";
 
+import type { paths } from "@/lib/api/v1";
 import type { EmailCategory } from "@llmgateway/shared/email-unsubscribe";
 
 const DESCRIPTIONS: Record<
@@ -34,7 +41,7 @@ const DESCRIPTIONS: Record<
 	provider_issue: {
 		title: "Provider issues",
 		description:
-			"Hear about elevated errors from providers you used in the last 30 days.",
+			"Hear when a model you recently used has a high error rate on its provider.",
 	},
 	model_available: {
 		title: "Compliance: models available",
@@ -75,18 +82,83 @@ const DESCRIPTIONS: Record<
 
 const THRESHOLDS = [50, 60, 70, 80, 90, 95, 100];
 
+type Data =
+	paths["/notifications/preferences"]["get"]["responses"][200]["content"]["application/json"];
+type Preference = Data["preferences"][number];
+interface Change {
+	category: Preference["category"];
+	changes: Partial<Omit<Preference, "category">>;
+}
+
+// Null fields keep the saved value, so they never overwrite one.
+function applyChange(preference: Preference, change: Change): Preference {
+	if (preference.category !== change.category) {
+		return preference;
+	}
+	const set = Object.entries(change.changes).filter(([, v]) => v !== null);
+	return { ...preference, ...Object.fromEntries(set) };
+}
+
 export default function NotificationsPage() {
 	const api = useApi();
 	const { user } = useUser();
+	const queryClient = useQueryClient();
 	const preferences = api.useQuery("get", "/notifications/preferences", {});
-	const save = api.useMutation("put", "/notifications/preferences", {
-		onSuccess: () => {
-			void preferences.refetch();
+	const queryKey = api.queryOptions(
+		"get",
+		"/notifications/preferences",
+		{},
+	).queryKey;
+	const fetchClient = useFetchClient();
+	const mutationKey = ["put", "/notifications/preferences"];
+	const save = useMutation({
+		mutationKey,
+		// Saves run in order, each on top of the last confirmed row, so a failed
+		// or reordered save never persists another save's value.
+		scope: { id: "notification-preferences" },
+		mutationFn: async ({ category, changes }: Change) => {
+			const saved = queryClient
+				.getQueryData<Data>(queryKey)
+				?.preferences.find((p) => p.category === category);
+			if (!saved) {
+				throw new Error("Notification preferences are not loaded");
+			}
+			const { error } = await fetchClient.PUT("/notifications/preferences", {
+				body: { ...saved, ...changes },
+			});
+			if (error) {
+				throw new Error("Could not save notification preference");
+			}
+		},
+		onSuccess: async (_data, change) => {
+			// A refetch that started before this save commits would undo it.
+			await queryClient.cancelQueries({ queryKey });
+			queryClient.setQueryData<Data>(
+				queryKey,
+				(data) =>
+					data && {
+						...data,
+						preferences: data.preferences.map((p) => applyChange(p, change)),
+					},
+			);
 			toast.success("Notification preference saved");
 		},
 		onError: () => toast.error("Could not save your notification preference"),
+		onSettled: () => {
+			// Reconcile with the server once the last queued save settles.
+			if (queryClient.isMutating({ mutationKey }) === 1) {
+				void queryClient.invalidateQueries({ queryKey });
+			}
+		},
 	});
-	const busy = save.isPending || preferences.isFetching;
+	// Show queued saves on top of the confirmed rows; a failed one drops out.
+	const pending = useMutationState({
+		filters: { mutationKey, status: "pending" },
+		select: (mutation) => mutation.state.variables as Change,
+	});
+	const shown = preferences.data?.preferences.map((preference) =>
+		pending.reduce(applyChange, preference),
+	);
 
 	return (
 		<div className="flex flex-col">
@@ -113,12 +185,12 @@ export default function NotificationsPage() {
 								</p>
 							) : (
 								<div className="divide-y">
-									<div className="text-muted-foreground grid grid-cols-[1fr_60px_60px] gap-3 pb-3 text-center text-xs">
+									<div className="text-muted-foreground grid grid-cols-[minmax(0,1fr)_52px_52px] gap-2 pb-3 sm:grid-cols-[minmax(0,1fr)_60px_60px] sm:gap-3 text-center text-xs">
 										<span />
 										<span>In-app</span>
 										<span>Email</span>
 									</div>
-									{preferences.data?.preferences.map((preference) => {
+									{shown?.map((preference) => {
 										const copy = DESCRIPTIONS[preference.category];
 										// A bundle older than the API has no copy for new categories.
 										if (!copy) {
@@ -127,7 +199,7 @@ export default function NotificationsPage() {
 										return (
 											<div
 												key={preference.category}
-												className="grid grid-cols-[1fr_60px_60px] items-start gap-3 py-4"
+												className="grid grid-cols-[minmax(0,1fr)_52px_52px] items-start gap-2 py-4 sm:grid-cols-[minmax(0,1fr)_60px_60px] sm:gap-3"
 											>
 												<div className="space-y-1">
 													<p className="text-sm font-medium">{copy.title}</p>
@@ -141,11 +213,10 @@ export default function NotificationsPage() {
 																aria-label="Budget alert threshold"
 																className="bg-background rounded-md border px-2 py-1"
 																value={preference.budgetThreshold}
-																disabled={busy}
 																onChange={(e) =>
 																	save.mutate({
-																		body: {
-																			...preference,
+																		category: preference.category,
+																		changes: {
 																			budgetThreshold: Number(e.target.value),
 																		},
 																	})
@@ -159,15 +230,40 @@ export default function NotificationsPage() {
 															</select>
 														</label>
 													)}
+													{typeof preference.issueWindowMinutes === "number" &&
+														typeof preference.issueErrorRatePercent ===
+															"number" &&
+														typeof preference.issueUsageHours === "number" && (
+															<ProviderIssueSettings
+																value={{
+																	issueWindowMinutes:
+																		preference.issueWindowMinutes,
+																	issueErrorRatePercent:
+																		preference.issueErrorRatePercent,
+																	issueUsageHours: preference.issueUsageHours,
+																}}
+																onSave={(value) =>
+																	save.mutate({
+																		category: preference.category,
+																		// Send only the edited setting; null keeps the saved one.
+																		changes: {
+																			issueWindowMinutes: null,
+																			issueErrorRatePercent: null,
+																			issueUsageHours: null,
+																			...value,
+																		},
+																	})
+																}
+															/>
+														)}
 													{preference.modelScope && (
 														<PriceChangeScope
-															key={preference.modelIds?.join(",")}
 															scope={preference.modelScope}
 															modelIds={preference.modelIds ?? []}
-															disabled={busy}
 															onSave={(value) =>
 																save.mutate({
-																	body: { ...preference, ...value },
+																	category: preference.category,
+																	changes: value,
 																})
 															}
 														/>
@@ -185,9 +281,11 @@ export default function NotificationsPage() {
 														<Switch
 															aria-label={`${copy.title} in-app`}
 															checked={preference.inApp}
-															disabled={busy}
 															onCheckedChange={(inApp) =>
-																save.mutate({ body: { ...preference, inApp } })
+																save.mutate({
+																	category: preference.category,
+																	changes: { inApp },
+																})
 															}
 														/>
 													)}
@@ -196,9 +294,12 @@ export default function NotificationsPage() {
 													<Switch
 														aria-label={`${copy.title} email`}
 														checked={preference.email}
-														disabled={busy || !user?.emailVerified}
+														disabled={!user?.emailVerified}
 														onCheckedChange={(email) =>
-															save.mutate({ body: { ...preference, email } })
+															save.mutate({
+																category: preference.category,
+																changes: { email },
+															})
 														}
 													/>
 												</div>
