@@ -3664,6 +3664,22 @@ export const lock = snakeCase.table("lock", {
 	key: text().notNull().unique(),
 });
 
+/**
+ * Exactly-once guard for credit settlement: a log is billed only in the
+ * transaction that inserts its row here. Redis billing queue deliveries are
+ * at-least-once, so a redelivered or recovered id finds its row and is
+ * skipped. Rows are pruned after a few days; redeliveries arrive within
+ * minutes.
+ */
+export const logSettlement = snakeCase.table(
+	"log_settlement",
+	{
+		logId: text().primaryKey(),
+		settledAt: timestamp().notNull().defaultNow(),
+	},
+	(table) => [index("log_settlement_settled_at_idx").on(table.settledAt)],
+);
+
 export const chatProject = snakeCase.table(
 	"chat_project",
 	{

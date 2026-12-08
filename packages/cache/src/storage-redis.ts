@@ -38,6 +38,14 @@ export const storageRedisClient = new Redis({
 	lazyConnect: true,
 });
 
+/**
+ * Log ids awaiting credit settlement (worker `BILLING_QUEUE_ENABLED`). On the
+ * storage instance because it is replicated, snapshotted and evicts only keys
+ * with a TTL, so the queue is never evicted. A lost entry leaves its log
+ * unbilled until `requeue-unsettled-logs` re-enqueues it.
+ */
+export const BILLING_QUEUE = "billing_queue_" + process.env.NODE_ENV;
+
 storageRedisClient.on("error", (err) =>
 	logger.error("Storage Redis Client Error", err),
 );
