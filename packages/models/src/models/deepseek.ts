@@ -356,6 +356,7 @@ export const deepseekModels = [
 			{
 				providerId: "together-ai",
 				externalId: "deepseek-ai/DeepSeek-V4-Pro-0813",
+				deactivatedAt: new Date("2026-12-09"),
 				// Together also lists an undated `deepseek-ai/DeepSeek-V4-Pro` slug at
 				// its own (higher input, lower output) rate; this mapping must stay on
 				// the dated -0813 slug's own live pricing, not that one.
