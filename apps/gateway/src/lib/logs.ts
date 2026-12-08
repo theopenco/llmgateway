@@ -6,6 +6,7 @@ import {
 	UnifiedFinishReason,
 	type LogInsertData,
 	type QueuedLogData,
+	shortid,
 } from "@llmgateway/db";
 import { recordChatCompletionMetrics } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
@@ -605,7 +606,13 @@ export async function insertLog(
 	await recordSpend(logData.organizationId, organizationBilledCost(logData));
 	await recordRateLimitUsage(logData);
 
-	const queued: QueuedLogData = { ...logData, enqueuedAt: Date.now() };
+	// A stable id makes the worker's insert idempotent: a retried or redelivered
+	// message hits ON CONFLICT (id) DO NOTHING instead of billing twice.
+	const queued: QueuedLogData = {
+		...logData,
+		id: logData.id ?? shortid(),
+		enqueuedAt: Date.now(),
+	};
 	try {
 		await publishToQueue(LOG_QUEUE, queued);
 	} catch (error) {
