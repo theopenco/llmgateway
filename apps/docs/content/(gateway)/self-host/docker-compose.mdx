@@ -49,6 +49,8 @@ docker compose -f infra/docker-compose.split.yml up -d
 
 Pin to a specific version by replacing the `latest` image tags with the [latest release](https://github.com/theopenco/llmgateway/releases). To build the images from source, use the `*.local.yml` compose files in the `infra` directory.
 
+PostgreSQL and both Redis instances are published on `127.0.0.1` only (`POSTGRES_PORT`, `REDIS_PORT` and `STORAGE_REDIS_PORT`, default 5432, 6379 and 6479), so the host can connect but other machines cannot. Set `POSTGRES_PASSWORD`, `REDIS_PASSWORD` and `STORAGE_REDIS_PASSWORD` in `.env` before the first start; the defaults are public development values.
+
 ## Accessing your instance
 
 - **Web Interface**: http://localhost:3002
