@@ -105,6 +105,10 @@ import {
 	runSourceModelStatsBackfillStep,
 	runTenantStatsByokSplitBackfillStep,
 } from "./services/hourly-stats-backfill.js";
+import {
+	isNonBillableLog,
+	logProcessEvent,
+} from "./services/log-process-event.js";
 import { checkModelErrorRateAlerts } from "./services/model-error-rate-alerts.js";
 import { deliverModelVerificationRegressions } from "./services/model-verification-regressions.js";
 import { processNextModelVerification } from "./services/model-verifications.js";
@@ -1311,10 +1315,7 @@ export async function batchProcessLogs(): Promise<number> {
 			for (const raw of unprocessedLogs.rows) {
 				const row = schema.parse(raw);
 
-				// Log each processed log with JSON format
-				logger.info("processing log", {
-					kind: "log-process",
-					status: row.hasError ? "error" : row.cached ? "cached" : "success",
+				logProcessEvent({
 					logId: row.id,
 					createdAt: row.created_at,
 					requestId: row.request_id,
@@ -1326,7 +1327,7 @@ export async function batchProcessLogs(): Promise<number> {
 					cachedInputCost: row.cached_input_cost,
 					cacheWriteInputCost: row.cache_write_input_cost,
 					estimatedCost: row.estimated_cost,
-					error: !!row.hasError,
+					hasError: row.hasError,
 					cached: row.cached,
 					apiKeyId: row.api_key_id,
 					endUserSessionId: row.end_user_session_id,
@@ -2482,6 +2483,7 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// fields before publishing for orgs that don't retain data, so the worker
 		// inserts the queued rows with no per-batch org retention lookup.
 		const enqueuedAts: number[] = [];
+		const preProcessedIds = new Set<string>();
 		const logData = queued.map((row): LogInsertData => {
 			const { enqueuedAt, ...data } = row;
 			if (typeof enqueuedAt === "number") {
@@ -2493,6 +2495,12 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			}
 			if (typeof data.reasoningMaxTokens === "number") {
 				data.reasoningMaxTokens = Math.ceil(data.reasoningMaxTokens);
+			}
+			// Nothing to bill: skip the billing pass, whose processed_at update
+			// is the most expensive write on `log`.
+			if (data.id && isNonBillableLog(data)) {
+				data.processedAt = new Date();
+				preProcessedIds.add(data.id);
 			}
 			return data;
 		});
@@ -2506,7 +2514,7 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 					.insert(log)
 					.values(logData)
 					.onConflictDoNothing({ target: log.id })
-					.returning({ id: log.id });
+					.returning({ id: log.id, createdAt: log.createdAt });
 				const persistedAt = Date.now();
 				const insertMs = persistedAt - insertStart;
 				recordLogInsertSuccess();
@@ -2514,6 +2522,53 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 				logger.info(
 					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
 				);
+				// The billing pass never sees pre-processed rows, so they emit
+				// their log-process line here.
+				// Duplicate ids in one batch persist once, so emit per inserted row.
+				const dataById = new Map(
+					logData.flatMap((data) =>
+						data.id ? [[data.id, data] as const] : [],
+					),
+				);
+				for (const row of inserted) {
+					const data = dataById.get(row.id);
+					if (data && preProcessedIds.has(row.id)) {
+						logProcessEvent({
+							logId: row.id,
+							createdAt: row.createdAt,
+							requestId: data.requestId,
+							organizationId: data.organizationId,
+							projectId: data.projectId,
+							cost: data.cost,
+							inputCost: data.inputCost,
+							outputCost: data.outputCost,
+							cachedInputCost: data.cachedInputCost,
+							cacheWriteInputCost: data.cacheWriteInputCost,
+							estimatedCost: data.estimatedCost,
+							hasError: data.hasError,
+							cached: data.cached,
+							apiKeyId: data.apiKeyId,
+							endUserSessionId: data.endUserSessionId,
+							usedMode: data.usedMode,
+							duration: data.duration,
+							requestedModel: data.requestedModel,
+							requestedProvider: data.requestedProvider,
+							usedModel: data.usedModel,
+							usedModelMapping: data.usedModelMapping,
+							usedProvider: data.usedProvider,
+							responseSize: data.responseSize,
+							promptTokens: data.promptTokens,
+							completionTokens: data.completionTokens,
+							totalTokens: data.totalTokens,
+							reasoningTokens: data.reasoningTokens,
+							cachedTokens: data.cachedTokens,
+							cacheWriteTokens: data.cacheWriteTokens,
+							errorDetails: data.errorDetails,
+							traceId: data.traceId,
+							unifiedFinishReason: data.unifiedFinishReason,
+						});
+					}
+				}
 				await ackLogBatch(consumerId);
 				return logData.length; // Success, exit function
 			} catch (insertError) {
