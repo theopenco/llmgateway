@@ -10,6 +10,8 @@
  *
  * See: packages/db/src/cdb-resilience.spec.ts for documentation of this behavior.
  */
+import { isEuGatewayMode, isEuResidentProviderKey } from "@/lib/eu-mode.js";
+
 import { narrowManagedKeysToRegion } from "@llmgateway/actions";
 import { swrWrap } from "@llmgateway/cache";
 import {
@@ -32,6 +34,7 @@ import {
 	getEffectiveDiscount,
 	getEffectiveRateLimit,
 	addApiKeyPeriodDuration,
+	getHourlyBudgetWindowStart,
 	organizationCacheTag,
 	organizationTeam as organizationTeamTable,
 	organizationTeamIamRule as organizationTeamIamRuleTable,
@@ -55,7 +58,11 @@ import {
 } from "@llmgateway/db";
 import { managedKeySelectionsTotal } from "@llmgateway/instrumentation/metrics";
 import { logger } from "@llmgateway/logger";
-import { providers, getRegionScopedDefaultRegion } from "@llmgateway/models";
+import {
+	getEffectiveCredentialRegion,
+	getRegionScopedDefaultRegion,
+	providers,
+} from "@llmgateway/models";
 import {
 	CONTENT_FILTER_SETTING_ID,
 	isProviderBaseUrlOverrideAllowed,
@@ -72,9 +79,13 @@ import {
 	getTrackedKeyMetrics,
 	isTrackedKeyHealthy,
 } from "./api-key-health.js";
-import { selectManagedProviderKey } from "./managed-key-selection.js";
+import {
+	selectManagedProviderKey,
+	selectRotatedManagedKey,
+} from "./managed-key-selection.js";
 import {
 	getRateLimitedProviderKeyIds,
+	withModelRateLimitedProviderKeyIds,
 	type ProviderKeyRateLimitExemption,
 	type ProviderKeyRateLimits,
 } from "./provider-key-rate-limit.js";
@@ -224,10 +235,12 @@ async function selectAvailableProviderKey(
 	selectionScope?: string,
 	excludedKeyIds: ReadonlySet<string> = new Set(),
 	rateLimitExemption?: ProviderKeyRateLimitExemption,
+	model?: string,
 ): Promise<ProviderKey | undefined> {
 	const rateLimited = await getRateLimitedProviderKeyIds(
 		items.filter((item) => !excludedKeyIds.has(item.id)),
 		rateLimitExemption,
+		model,
 	);
 	return selectProviderKeyWithFailover(
 		items,
@@ -270,6 +283,7 @@ export async function findApiKeyByToken(
 						inArray(apiKeyTable.tokenHash, tokenHashes),
 						ne(apiKeyTable.keyType, "end_user_customer"),
 						ne(apiKeyTable.keyType, "platform_secret"),
+						ne(apiKeyTable.keyType, "platform_publishable"),
 					),
 				)
 				.limit(1);
@@ -277,7 +291,8 @@ export async function findApiKeyByToken(
 		},
 	);
 
-	if (key) {
+	// Re-check after the cache: a stale mirror entry can predate the filter.
+	if (key && key.keyType !== "platform_publishable") {
 		return key;
 	}
 
@@ -574,6 +589,10 @@ export async function listCustomProviderKeys(
 	organizationId: string,
 	customProviderName: string,
 ): Promise<ProviderKey[]> {
+	// Custom providers are never EU-resident, so EU mode lists none.
+	if (isEuGatewayMode()) {
+		return [];
+	}
 	return await swrWrap(
 		`providerKey:custom:${organizationId}:${customProviderName}`,
 		[providerKeyTableName],
@@ -914,6 +933,11 @@ function providerKeyBaseUrlAllowed(key: ProviderKey): boolean {
 	return false;
 }
 
+/** Base URL policy, plus EU residency of organization keys in EU mode. */
+function providerKeyUsable(key: ProviderKey): boolean {
+	return providerKeyBaseUrlAllowed(key) && isEuResidentProviderKey(key);
+}
+
 /**
  * The organization's own keys for a provider that can serve this request, in
  * selection order (index 0 is the primary). This is exactly the candidate set
@@ -950,12 +974,13 @@ export async function listEligibleProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
-	const usable = results.filter(providerKeyBaseUrlAllowed);
+	const usable = results.filter(providerKeyUsable);
 	return filter ? usable.filter(filter) : usable;
 }
 
 /**
- * Find a provider key by organization and provider (cacheable)
+ * Find a provider key by organization and provider (cacheable). `model` is
+ * the canonical model id served, whose per-model key caps then apply.
  */
 export async function findProviderKey(
 	organizationId: string,
@@ -964,6 +989,7 @@ export async function findProviderKey(
 	excludedKeyIds?: ReadonlySet<string>,
 	filter?: (key: ProviderKey) => boolean,
 	rateLimitExemption?: ProviderKeyRateLimitExemption,
+	model?: string,
 ): Promise<ProviderKey | undefined> {
 	const eligible = await listEligibleProviderKeys(
 		organizationId,
@@ -975,6 +1001,7 @@ export async function findProviderKey(
 		selectionScope,
 		excludedKeyIds,
 		rateLimitExemption,
+		model,
 	);
 }
 
@@ -1007,7 +1034,7 @@ export async function findActiveProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
-	return results.filter(providerKeyBaseUrlAllowed);
+	return results.filter(providerKeyUsable);
 }
 
 /**
@@ -1045,7 +1072,7 @@ export async function findProviderKeysByProviders(
 					asc(providerKeyTable.id),
 				),
 	);
-	return results.filter(providerKeyBaseUrlAllowed);
+	return results.filter(providerKeyUsable);
 }
 
 /**
@@ -1071,7 +1098,8 @@ export async function findPinnableProviderKey(
 				)
 				.limit(1),
 	);
-	return rows[0];
+	const key = rows[0];
+	return key && isEuResidentProviderKey(key) ? key : undefined;
 }
 
 export interface FindManagedProviderKeyOptions {
@@ -1091,20 +1119,147 @@ export interface FindManagedProviderKeyOptions {
 	excludedKeyIds?: ReadonlySet<string>;
 	filter?: (key: ProviderKey) => boolean;
 	rateLimitExemption?: ProviderKeyRateLimitExemption;
+	/** Canonical model id served; the credentials' caps for it apply too. */
+	model?: string;
 	/** Availability checks never reserve a round-robin turn. */
 	advanceRoundRobin?: boolean;
+	/**
+	 * Rotate over every eligible credential on each call, whatever its
+	 * selection strategy. Gateway-internal calls (moderation) only; customer
+	 * traffic keeps the configured strategy.
+	 */
+	rotateEveryCall?: boolean;
+	/**
+	 * Organization the request serves. Selection is scoped to its dedicated
+	 * credentials when it has any (followed by the shared fleet when they all
+	 * have `dedicatedFallback`); omitted means the shared fleet only.
+	 */
+	organizationId?: string;
+}
+
+interface DedicatedScope {
+	provider: string;
+	dedicatedOrganizationIds: string[] | null;
+	dedicatedFallback: boolean;
+}
+
+function isDedicatedTo(
+	key: Pick<DedicatedScope, "dedicatedOrganizationIds">,
+	organizationId: string | undefined,
+): boolean {
+	return (
+		organizationId !== undefined &&
+		(key.dedicatedOrganizationIds?.includes(organizationId) ?? false)
+	);
 }
 
 /**
- * Every active platform-managed credential for a provider (cacheable). These
- * rows are the database-backed replacement for the `LLM_*` environment
- * variables: they are not owned by any organization and carry their own base
- * URL, project, region and other provider settings.
+ * Whether a credential from {@link scopeManagedKeysToOrganization}'s result is
+ * one of the organization's dedicated ones rather than a shared one.
+ */
+export function isDedicatedManagedKey(
+	key: Pick<DedicatedScope, "dedicatedOrganizationIds">,
+): boolean {
+	return Boolean(key.dedicatedOrganizationIds?.length);
+}
+
+/**
+ * Whether a credential from {@link scopeManagedKeysToOrganization}'s result
+ * supersedes the provider's `LLM_*` env vars for the organization: a shared
+ * credential, or a dedicated one that locks the organization to the dedicated
+ * credentials. Dedicated credentials that fall back leave the env vars as the
+ * fallback when the provider has no shared credential.
+ */
+export function managedKeySupersedesEnvironment(
+	key: Pick<DedicatedScope, "dedicatedOrganizationIds" | "dedicatedFallback">,
+): boolean {
+	return !isDedicatedManagedKey(key) || !key.dedicatedFallback;
+}
+
+/**
+ * The managed credentials an organization may use, per provider: those
+ * dedicated to it when it has any, otherwise the shared ones. A dedicated
+ * credential never serves another organization. An organization with one is
+ * locked to its dedicated credentials (no shared credentials, no env vars)
+ * unless every one of them has `dedicatedFallback`, in which case the shared
+ * credentials follow the dedicated ones as a fallback.
+ */
+export function scopeManagedKeysToOrganization<T extends DedicatedScope>(
+	keys: T[],
+	organizationId: string | undefined,
+): T[] {
+	const lockedProviders = new Set<string>();
+	const dedicated: T[] = [];
+	for (const key of keys) {
+		if (isDedicatedTo(key, organizationId)) {
+			dedicated.push(key);
+			if (!key.dedicatedFallback) {
+				lockedProviders.add(key.provider);
+			}
+		}
+	}
+	return [
+		...dedicated,
+		...keys.filter(
+			(key) =>
+				!isDedicatedManagedKey(key) && !lockedProviders.has(key.provider),
+		),
+	];
+}
+
+/**
+ * Narrows managed credentials to the request's env-var variant, per tier: the
+ * organization's dedicated credentials and the shared fleet each fall back
+ * from the variant to `default` on their own, dedicated ones first.
+ */
+export function narrowManagedKeysToVariant<
+	T extends { variant: string; dedicatedOrganizationIds: string[] | null },
+>(keys: T[], variant: EnvVarVariant | undefined): T[] {
+	const effectiveVariant = variant ?? "default";
+	const narrow = (tier: T[]) => {
+		const variantMatches = tier.filter(
+			(key) => key.variant === effectiveVariant,
+		);
+		return variantMatches.length > 0
+			? variantMatches
+			: tier.filter((key) => key.variant === "default");
+	};
+	return [
+		...narrow(keys.filter(isDedicatedManagedKey)),
+		...narrow(keys.filter((key) => !isDedicatedManagedKey(key))),
+	];
+}
+
+/**
+ * Whether a managed credential may serve the organization, including one that
+ * is no longer active (a reasoning pin to a key pending deletion).
+ */
+export async function managedKeyServesOrganization(
+	key: Pick<DedicatedScope, "provider" | "dedicatedOrganizationIds">,
+	organizationId: string,
+): Promise<boolean> {
+	if (isDedicatedManagedKey(key)) {
+		return isDedicatedTo(key, organizationId);
+	}
+	const keys = await listManagedProviderKeys(key.provider, organizationId);
+	return !keys.some(
+		(candidate) =>
+			isDedicatedManagedKey(candidate) && !candidate.dedicatedFallback,
+	);
+}
+
+/**
+ * Every active platform-managed credential for a provider the organization may
+ * use (cacheable; see {@link scopeManagedKeysToOrganization}). These rows are
+ * the database-backed replacement for the `LLM_*` environment variables: they
+ * are not owned by any organization and carry their own base URL, project,
+ * region and other provider settings.
  */
 export async function listManagedProviderKeys(
 	provider: string,
+	organizationId: string | undefined,
 ): Promise<ProviderKey[]> {
-	return await swrWrap(
+	const keys = await swrWrap(
 		`providerKey:managed:${provider}`,
 		[providerKeyTableName],
 		async () =>
@@ -1128,6 +1283,7 @@ export async function listManagedProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
+	return scopeManagedKeysToOrganization(keys, organizationId);
 }
 
 /**
@@ -1139,11 +1295,18 @@ export async function listManagedProviderKeys(
  * ignored for that provider everywhere — routing, credential selection and
  * every fallback. A request no managed credential can serve therefore fails
  * instead of quietly spending an env key the operator has already superseded.
+ *
+ * The exception is an organization whose only credentials for the provider are
+ * dedicated ones with `dedicatedFallback`: its fallback is the shared fleet,
+ * which for a provider without shared credentials is the env vars.
  */
 export async function hasManagedProviderCredential(
 	provider: string,
+	organizationId: string | undefined,
 ): Promise<boolean> {
-	return (await listManagedProviderKeys(provider)).length > 0;
+	return (await listManagedProviderKeys(provider, organizationId)).some(
+		managedKeySupersedesEnvironment,
+	);
 }
 
 /**
@@ -1159,35 +1322,79 @@ export async function findManagedProviderKey(
 	options: FindManagedProviderKeyOptions = {},
 ): Promise<ProviderKey | undefined> {
 	const candidates = await listManagedProviderKeyCandidates(provider, options);
-	if (!candidates.some((key) => key.selectionStrategy === "round_robin")) {
-		const selected = await selectAvailableProviderKey(
+	const dedicated = candidates.filter(isDedicatedManagedKey);
+	if (dedicated.length === 0 || dedicated.length === candidates.length) {
+		return recordManagedKeySelection(
+			await selectManagedCandidate(provider, candidates, options),
+			options,
+		);
+	}
+	// Dedicated credentials that fall back to the shared fleet: a healthy
+	// dedicated credential first, then the shared fleet, and an unhealthy
+	// dedicated credential only as the last resort.
+	const unhealthyDedicated = dedicated
+		.filter((key) => !isTrackedKeyHealthy(key.id, options.selectionScope))
+		.map((key) => key.id);
+	const selected =
+		(await selectManagedCandidate(provider, dedicated, {
+			...options,
+			excludedKeyIds: new Set([
+				...(options.excludedKeyIds ?? []),
+				...unhealthyDedicated,
+			]),
+		})) ??
+		(await selectManagedCandidate(
+			provider,
+			candidates.filter((key) => !isDedicatedManagedKey(key)),
+			options,
+		)) ??
+		(await selectManagedCandidate(provider, dedicated, options));
+	return recordManagedKeySelection(selected, options);
+}
+
+async function selectManagedCandidate(
+	provider: string,
+	candidates: ProviderKey[],
+	options: FindManagedProviderKeyOptions,
+): Promise<ProviderKey | undefined> {
+	const rotateEveryCall = options.rotateEveryCall === true;
+	if (
+		!rotateEveryCall &&
+		!candidates.some((key) => key.selectionStrategy === "round_robin")
+	) {
+		return await selectAvailableProviderKey(
 			candidates,
 			options.selectionScope,
 			options.excludedKeyIds,
 			options.rateLimitExemption,
+			options.model,
 		);
-		return recordManagedKeySelection(selected, options);
 	}
 	const rateLimited = await getRateLimitedProviderKeyIds(
 		candidates.filter((key) => !options.excludedKeyIds?.has(key.id)),
 		options.rateLimitExemption,
+		options.model,
 	);
-	const selected = await selectManagedProviderKey(
-		candidates,
-		{
-			provider,
-			variant: candidates[0]?.variant ?? "default",
-			region: candidates[0]?.region ?? null,
-			selectionScope: options.selectionScope,
-			excludedKeyIds: new Set([
-				...(options.excludedKeyIds ?? []),
-				...rateLimited,
-			]),
-			advanceRoundRobin: options.advanceRoundRobin,
-		},
-		(items) => selectProviderKeyWithFailover(items, options.selectionScope),
-	);
-	return recordManagedKeySelection(selected, options);
+	const selectionOptions = {
+		provider,
+		variant: candidates[0]?.variant ?? "default",
+		region: candidates[0]?.region ?? null,
+		selectionScope: options.selectionScope,
+		excludedKeyIds: new Set([
+			...(options.excludedKeyIds ?? []),
+			...rateLimited,
+		]),
+		advanceRoundRobin: options.advanceRoundRobin,
+	};
+	const selectOrdered = (items: ProviderKey[]) =>
+		selectProviderKeyWithFailover(items, options.selectionScope);
+	return rotateEveryCall
+		? await selectRotatedManagedKey(candidates, selectionOptions, selectOrdered)
+		: await selectManagedProviderKey(
+				candidates,
+				selectionOptions,
+				selectOrdered,
+			);
 }
 
 /**
@@ -1199,24 +1406,34 @@ export async function listManagedProviderKeyCandidates(
 	provider: string,
 	options: Pick<
 		FindManagedProviderKeyOptions,
-		"variant" | "region" | "filter"
+		"variant" | "region" | "filter" | "organizationId"
 	> = {},
 ): Promise<ProviderKey[]> {
-	const results = await listManagedProviderKeys(provider);
+	const results = await listManagedProviderKeys(
+		provider,
+		options.organizationId,
+	);
 
 	const candidates = options.filter ? results.filter(options.filter) : results;
 	if (candidates.length === 0) {
 		return [];
 	}
 
-	const variant = options.variant ?? "default";
-	const variantMatches = candidates.filter((key) => key.variant === variant);
-	const byVariant =
-		variantMatches.length > 0
-			? variantMatches
-			: candidates.filter((key) => key.variant === "default");
-
-	return narrowManagedKeysToRegion(byVariant, provider, options.region);
+	// Each tier is narrowed on its own, so the dedicated credentials stay
+	// ahead of the shared fleet they fall back to.
+	const byVariant = narrowManagedKeysToVariant(candidates, options.variant);
+	return [
+		...narrowManagedKeysToRegion(
+			byVariant.filter(isDedicatedManagedKey),
+			provider,
+			options.region,
+		),
+		...narrowManagedKeysToRegion(
+			byVariant.filter((key) => !isDedicatedManagedKey(key)),
+			provider,
+			options.region,
+		),
+	];
 }
 
 /**
@@ -1267,7 +1484,9 @@ export interface ManagedProviderAvailability {
 	 */
 	defaultRegionUsable: ReadonlySet<string>;
 	/**
-	 * Regions each provider has a region-pinned managed credential for. Variant-
+	 * Regions each provider has a region-pinned managed credential for, by
+	 * `getEffectiveCredentialRegion` (Alibaba's unpinned ones count as its
+	 * default region). Variant-
 	 * and model-agnostic, matching how `hasRegionSpecificEnvKey` reads the
 	 * environment: the region filter runs before either is known.
 	 */
@@ -1287,6 +1506,8 @@ function listManagedProviderScopes() {
 					id: providerKeyTable.id,
 					provider: providerKeyTable.provider,
 					variant: providerKeyTable.variant,
+					dedicatedOrganizationIds: providerKeyTable.dedicatedOrganizationIds,
+					dedicatedFallback: providerKeyTable.dedicatedFallback,
 					region: providerKeyTable.region,
 					allowedModels: providerKeyTable.allowedModels,
 					maxRpm: providerKeyTable.maxRpm,
@@ -1294,6 +1515,7 @@ function listManagedProviderScopes() {
 					maxTpm: providerKeyTable.maxTpm,
 					maxTpd: providerKeyTable.maxTpd,
 					rateLimitMode: providerKeyTable.rateLimitMode,
+					modelRateLimits: providerKeyTable.modelRateLimits,
 				})
 				.from(providerKeyTable)
 				.where(
@@ -1306,25 +1528,55 @@ function listManagedProviderScopes() {
 }
 
 /**
- * Ids of every managed credential currently at one of its own caps. Lets a
- * caller that checks availability for several models read the caps once.
+ * Ids of every managed credential currently at one of its own caps, including
+ * its caps for `modelId` when given. Without a model, lets a caller that checks
+ * availability for several models read the key-wide caps once and add each
+ * model's with {@link withModelRateLimitedManagedKeyIds}.
  */
 export async function findRateLimitedManagedKeyIds(
 	rateLimitExemption?: ProviderKeyRateLimitExemption,
+	modelId?: string,
 ): Promise<Set<string>> {
 	return await getRateLimitedProviderKeyIds(
 		await listManagedProviderScopes(),
 		rateLimitExemption,
+		modelId,
 	);
 }
 
+/**
+ * Key-wide capped managed credential ids (from a model-less
+ * {@link findRateLimitedManagedKeyIds}) plus those capped for `modelId`.
+ */
+export async function withModelRateLimitedManagedKeyIds(
+	keyWideLimited: ReadonlySet<string>,
+	modelId: string,
+	rateLimitExemption?: ProviderKeyRateLimitExemption,
+): Promise<ReadonlySet<string>> {
+	return await withModelRateLimitedProviderKeyIds(
+		keyWideLimited,
+		await listManagedProviderScopes(),
+		modelId,
+		rateLimitExemption,
+	);
+}
+
+/**
+ * `rateLimitedKeyIds`, when given, replaces the cap check and must already
+ * include the credentials capped for `modelId`. `organizationId` scopes the
+ * fleet to that organization's dedicated credentials; omitted means shared only.
+ */
 export async function findManagedProviderAvailability(
 	variant?: EnvVarVariant,
 	modelId?: string,
 	rateLimitedKeyIds?: ReadonlySet<string>,
 	rateLimitExemption?: ProviderKeyRateLimitExemption,
+	organizationId?: string,
 ): Promise<ManagedProviderAvailability> {
-	const rows = await listManagedProviderScopes();
+	const rows = scopeManagedKeysToOrganization(
+		await listManagedProviderScopes(),
+		organizationId,
+	);
 
 	// A credential at one of its own caps cannot serve this request, so a
 	// provider whose every credential is capped is not advertised as usable.
@@ -1337,25 +1589,26 @@ export async function findManagedProviderAvailability(
 					)
 				: rows,
 			rateLimitExemption,
+			modelId,
 		));
 
 	const configured = new Set<string>();
 	const pinnedRegions = new Map<string, Set<string>>();
 	const byProvider = new Map<string, typeof rows>();
 	for (const row of rows) {
-		configured.add(row.provider);
-		if (row.region) {
+		if (managedKeySupersedesEnvironment(row)) {
+			configured.add(row.provider);
+		}
+		const rowRegion = getEffectiveCredentialRegion(row.provider, row.region);
+		if (rowRegion) {
 			const regions = pinnedRegions.get(row.provider);
 			if (regions) {
-				regions.add(row.region);
+				regions.add(rowRegion);
 			} else {
-				pinnedRegions.set(row.provider, new Set([row.region]));
+				pinnedRegions.set(row.provider, new Set([rowRegion]));
 			}
 		}
 		if (modelId && !providerKeyAllowsModel(row.allowedModels, modelId)) {
-			continue;
-		}
-		if (rateLimited.has(row.id)) {
 			continue;
 		}
 		const existing = byProvider.get(row.provider);
@@ -1366,26 +1619,23 @@ export async function findManagedProviderAvailability(
 		}
 	}
 
-	const effectiveVariant = variant ?? "default";
 	const usable = new Set<string>();
 	const defaultRegionUsable = new Set<string>();
 	for (const [provider, candidates] of byProvider) {
-		const variantMatches = candidates.filter(
-			(key) => key.variant === effectiveVariant,
+		// Pick the variant before dropping capped credentials, as selection
+		// does, so a capped variant is not reported as served by another.
+		const byVariant = narrowManagedKeysToVariant(candidates, variant).filter(
+			(key) => !rateLimited.has(key.id),
 		);
-		const byVariant =
-			variantMatches.length > 0
-				? variantMatches
-				: candidates.filter((key) => key.variant === "default");
 
-		if (byVariant.some((key) => !key.region)) {
+		const regions = byVariant.map((key) =>
+			getEffectiveCredentialRegion(provider, key.region),
+		);
+		if (regions.includes(null)) {
 			usable.add(provider);
 		}
 		const defaultRegion = getRegionScopedDefaultRegion(provider);
-		if (
-			defaultRegion &&
-			byVariant.some((key) => key.region === defaultRegion)
-		) {
+		if (defaultRegion && regions.includes(defaultRegion)) {
 			defaultRegionUsable.add(provider);
 		}
 	}
@@ -1412,6 +1662,7 @@ export async function findProviderKeyRateLimits(
 					maxRpd: providerKeyTable.maxRpd,
 					maxTpm: providerKeyTable.maxTpm,
 					maxTpd: providerKeyTable.maxTpd,
+					modelRateLimits: providerKeyTable.modelRateLimits,
 				})
 				.from(providerKeyTable)
 				.where(eq(providerKeyTable.id, id))
@@ -1818,6 +2069,75 @@ export async function getMemberPeriodSpend(
 }
 
 /**
+ * Lifetime spend of a project's developer keys (cacheable): SUM(apiKey.usage)
+ * over every status, so deleting a key cannot reset the project's spend.
+ * End-user aggregate keys are excluded; that traffic is wallet-funded and
+ * capped per session instead.
+ */
+export async function getProjectLifetimeSpend(
+	projectId: string,
+): Promise<number> {
+	const results = await swrWrap(
+		`projectSpend:${projectId}`,
+		[apiKeyTableName],
+		async () =>
+			await db
+				.select({
+					total: sql<string>`coalesce(sum(${apiKeyTable.usage}), 0)`,
+				})
+				.from(apiKeyTable)
+				.where(
+					and(
+						eq(apiKeyTable.projectId, projectId),
+						ne(apiKeyTable.keyType, "end_user_customer"),
+					),
+				),
+	);
+
+	return Number(results[0]?.total ?? 0);
+}
+
+/**
+ * A project's spend over its current budget period (cacheable), summed from
+ * apiKeyHourlyStats with the same hour-aligned window as
+ * {@link getMemberPeriodSpend}. End-user aggregate keys are excluded, matching
+ * {@link getProjectLifetimeSpend}.
+ */
+export async function getProjectPeriodSpend(
+	projectId: string,
+	unit: ApiKeyPeriodDurationUnit,
+	value: number,
+	now: Date = new Date(),
+): Promise<number> {
+	const windowStart = getHourlyBudgetWindowStart(value, unit, now);
+
+	const results = await swrWrap(
+		`projectPeriod:${projectId}:${unit}:${value}:${windowStart.getTime()}`,
+		[apiKeyHourlyStatsTableName, apiKeyTableName],
+		async () =>
+			await db
+				// cost is float4; SUM(real) accumulates in float4 too, so cast first.
+				.select({
+					total: sql<string>`coalesce(sum(cast(${apiKeyHourlyStatsTable.cost} as double precision)), 0)`,
+				})
+				.from(apiKeyHourlyStatsTable)
+				.innerJoin(
+					apiKeyTable,
+					eq(apiKeyTable.id, apiKeyHourlyStatsTable.apiKeyId),
+				)
+				.where(
+					and(
+						eq(apiKeyHourlyStatsTable.projectId, projectId),
+						gte(apiKeyHourlyStatsTable.hourTimestamp, windowStart),
+						ne(apiKeyTable.keyType, "end_user_customer"),
+					),
+				),
+	);
+
+	return Number(results[0]?.total ?? 0);
+}
+
+/**
  * Find the first user organization entry for an organization (cacheable)
  * Returns user organization with user data via a join
  */
@@ -1848,7 +2168,9 @@ function recordManagedKeySelection(
 ): ProviderKey | undefined {
 	if (key && options.advanceRoundRobin !== false) {
 		managedKeySelectionsTotal.inc({
-			strategy: key.selectionStrategy ?? "ordered",
+			strategy: options.rotateEveryCall
+				? "rotated"
+				: (key.selectionStrategy ?? "ordered"),
 			attempt: options.excludedKeyIds?.size ? "retry" : "initial",
 		});
 	}

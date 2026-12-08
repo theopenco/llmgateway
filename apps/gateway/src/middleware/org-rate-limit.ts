@@ -1,4 +1,7 @@
-import { isInternalApiOrigin } from "@/lib/api-origin.js";
+import {
+	isDetachedInternalRequest,
+	isInternalApiOrigin,
+} from "@/lib/api-origin.js";
 import { findOrganizationCachedById } from "@/lib/cached-queries.js";
 import {
 	buildAnthropicErrorBody,
@@ -61,12 +64,15 @@ export async function orgRateLimitMiddleware(
 	// Trusted internal forwards (e.g. images/responses/messages handlers calling
 	// `/v1/chat/completions`) already counted against their own endpoint budget;
 	// don't double-count them against the forwarded endpoint's bucket. Detected
-	// via the internal api-origin token those handlers stamp on the hop.
-	if (isInternalApiOrigin(c)) {
+	// via the internal api-origin token those handlers stamp on the hop. A
+	// detached hop (a background response) outlives its caller's in-flight slot,
+	// so it still takes one below.
+	const detached = isDetachedInternalRequest(c);
+	if (isInternalApiOrigin(c) && !detached) {
 		return await next();
 	}
 
-	const config = resolvePathRateLimit(c.req.path);
+	const config = resolvePathRateLimit(c.req.path, c.req.method);
 	if (!config) {
 		return await next();
 	}
@@ -96,7 +102,7 @@ export async function orgRateLimitMiddleware(
 	// still get the (elevated) in-flight concurrency check below — unbounded
 	// concurrency from a single tenant can exhaust shared gateway capacity
 	// regardless of plan.
-	if (!isEnterprise) {
+	if (!isEnterprise && !detached) {
 		// Only regular (pay-as-you-go) orgs get a spend-tier boost; dev/chat plans
 		// stay on their flat, tight limit.
 		const result = await checkOrgRateLimit(

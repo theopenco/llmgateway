@@ -157,6 +157,63 @@ describe("v1/master cache invalidation", () => {
 		expect(res.status).toBe(200);
 	});
 
+	test.each(["removed", "demoted"] as const)(
+		"rejects keys whose issuer was %s from the organization",
+		async (change) => {
+			if (change === "removed") {
+				await db
+					.delete(tables.userOrganization)
+					.where(eq(tables.userOrganization.id, "test-user-org-id"));
+			} else {
+				await db
+					.update(tables.userOrganization)
+					.set({ role: "developer" })
+					.where(eq(tables.userOrganization.id, "test-user-org-id"));
+			}
+			const jsonHeaders = authHeaders({ "Content-Type": "application/json" });
+
+			const create = await app.request("/v1/master/projects", {
+				method: "POST",
+				headers: jsonHeaders,
+				body: JSON.stringify({ name: "Issuer Gone" }),
+			});
+			expect(create.status).toBe(403);
+
+			const update = await app.request("/v1/master/projects/test-project-id", {
+				method: "PATCH",
+				headers: jsonHeaders,
+				body: JSON.stringify({ name: "Renamed" }),
+			});
+			expect(update.status).toBe(403);
+
+			const remove = await app.request("/v1/master/projects/test-project-id", {
+				method: "DELETE",
+				headers: authHeaders(),
+			});
+			expect(remove.status).toBe(403);
+
+			const keyUpdate = await app.request("/v1/master/keys/test-api-key-id", {
+				method: "PATCH",
+				headers: jsonHeaders,
+				body: JSON.stringify({ description: "Renamed" }),
+			});
+			expect(keyUpdate.status).toBe(403);
+
+			const projects = await db.query.project.findMany({
+				where: { organizationId: { eq: "test-org-id" } },
+			});
+			expect(projects).toHaveLength(1);
+			expect(projects[0]).toMatchObject({
+				name: "Test Project",
+				status: "active",
+			});
+			const apiKey = await db.query.apiKey.findFirst({
+				where: { id: { eq: "test-api-key-id" } },
+			});
+			expect(apiKey?.description).toBe("Test API Key");
+		},
+	);
+
 	test("GET /keys hides playground session keys", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "playground-session-key",
@@ -522,6 +579,111 @@ describe("v1/master cache invalidation", () => {
 			body: JSON.stringify({ providerCacheAutoTtl: "2h" }),
 		});
 		expect(invalid.status).toBe(400);
+	});
+
+	test("PATCH /projects/{id} sets a project budget and reports usage", async () => {
+		await db
+			.update(tables.apiKey)
+			.set({ usage: "3.5" })
+			.where(eq(tables.apiKey.id, "test-api-key-id"));
+		const swrCacheKey = "project:test-project-id";
+		await primeSwrEntry(swrCacheKey, getTableName(tables.project), {
+			id: "test-project-id",
+			usageLimit: null,
+		});
+
+		const res = await app.request("/v1/master/projects/test-project-id", {
+			method: "PATCH",
+			headers: authHeaders({ "Content-Type": "application/json" }),
+			body: JSON.stringify({
+				usageLimit: "50",
+				periodUsageLimit: "5",
+				periodUsageDurationValue: 1,
+				periodUsageDurationUnit: "week",
+			}),
+		});
+		expect(res.status).toBe(200);
+		expect((await res.json()).project).toMatchObject({
+			usageLimit: "50",
+			periodUsageLimit: "5",
+			periodUsageDurationValue: 1,
+			periodUsageDurationUnit: "week",
+			usage: "3.5",
+			currentPeriodUsage: "0",
+		});
+
+		await assertSwrCleared(swrCacheKey);
+		const [fresh] = await cdb
+			.select()
+			.from(tables.project)
+			.where(eq(tables.project.id, "test-project-id"));
+		expect(fresh?.usageLimit).toBe("50");
+
+		const audit = await db.query.auditLog.findMany({
+			where: { action: { eq: "project.budget_update" } },
+		});
+		expect(audit).toHaveLength(1);
+		expect(audit[0]).toMatchObject({
+			userId: "test-user-id",
+			resourceId: "test-project-id",
+			metadata: {
+				changes: { usageLimit: { old: null, new: "50" } },
+			},
+		});
+
+		const list = await app.request("/v1/master/projects", {
+			headers: authHeaders(),
+		});
+		const { projects } = await list.json();
+		expect(
+			projects.find((p: { id: string }) => p.id === "test-project-id"),
+		).toMatchObject({ usageLimit: "50", usage: "3.5" });
+
+		const cleared = await app.request("/v1/master/projects/test-project-id", {
+			method: "PATCH",
+			headers: authHeaders({ "Content-Type": "application/json" }),
+			body: JSON.stringify({ usageLimit: null }),
+		});
+		expect((await cleared.json()).project).toMatchObject({
+			usageLimit: null,
+			periodUsageLimit: "5",
+		});
+	});
+
+	test("PATCH /projects/{id} validates the budget like key limits", async () => {
+		const invalid = await app.request("/v1/master/projects/test-project-id", {
+			method: "PATCH",
+			headers: authHeaders({ "Content-Type": "application/json" }),
+			body: JSON.stringify({ periodUsageLimit: "5" }),
+		});
+		expect(invalid.status).toBe(400);
+		expect((await invalid.json()).message).toContain(
+			"Both a duration value and unit",
+		);
+
+		await db.insert(tables.organization).values({
+			id: "other-org-id",
+			name: "Other Organization",
+			billingEmail: "other@example.com",
+		});
+		await db.insert(tables.project).values({
+			id: "other-project-id",
+			name: "Other Project",
+			organizationId: "other-org-id",
+		});
+		const foreign = await app.request("/v1/master/projects/other-project-id", {
+			method: "PATCH",
+			headers: authHeaders({ "Content-Type": "application/json" }),
+			body: JSON.stringify({ usageLimit: "1" }),
+		});
+		expect(foreign.status).toBe(404);
+		expect(
+			(
+				await db.query.project.findFirst({
+					where: { id: { eq: "other-project-id" } },
+				})
+			)?.usageLimit,
+		).toBeNull();
 	});
 
 	test("DELETE /projects/{id} invalidates the gateway project cache", async () => {

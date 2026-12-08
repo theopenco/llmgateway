@@ -9,6 +9,10 @@ import {
 	getCredentialSetting,
 	resolvePlatformCredential,
 } from "@/chat/tools/resolve-platform-credential.js";
+import {
+	buildDevPlanCreditLimitError,
+	getAvailableCredits,
+} from "@/chat/tools/resolve-provider-context.js";
 import { shouldRetryAlternateKey } from "@/chat/tools/retry-with-fallback.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import {
@@ -21,6 +25,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -42,18 +47,23 @@ import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
+import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
 import {
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
+	getUpstreamRequestId,
+	createUpstreamClientRequestId,
 	readProviderKey,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
@@ -72,6 +82,11 @@ import type { Context } from "hono";
  */
 export const MODERATION_REQUEST_PRICE = 0.00001;
 const MODERATION_MODEL_ID = "openai-moderation";
+
+// Moderation runs a fixed pseudo-model outside the catalogue that no
+// allowedModels list can name (see applicableRuleTypes in lib/iam.ts), so a
+// model-restricted key is not excluded from it.
+const moderationKeyFilter = (): boolean => true;
 const DEFAULT_UPSTREAM_MODERATION_MODEL = "omni-moderation-latest";
 const CANONICAL_MODERATION_MODEL = formatUsedModelForDisplay(
 	"openai",
@@ -172,6 +187,7 @@ const moderationResponseSchema = z
 		results: z.array(moderationResultSchema).optional().openapi({
 			description: "Moderation results for the submitted input.",
 		}),
+		usage: usageWithCostSchema.optional(),
 	})
 	.passthrough()
 	.openapi({
@@ -179,6 +195,7 @@ const moderationResponseSchema = z
 	});
 
 const moderationRequestSchema = z.object({
+	...clientSafetyIdentifierFields,
 	input: moderationInputSchema,
 	model: z
 		.string()
@@ -215,29 +232,6 @@ function getResponseContent(responseJson: unknown): string | null {
 	return JSON.stringify(responseJson);
 }
 
-function getAvailableCredits(
-	organization: InferSelectModel<typeof tables.organization>,
-) {
-	const regularCredits = parseFloat(organization.credits ?? "0");
-	const devPlanCreditsRemaining =
-		organization.devPlan !== "none"
-			? parseFloat(organization.devPlanCreditsLimit ?? "0") -
-				parseFloat(organization.devPlanCreditsUsed ?? "0")
-			: 0;
-	const chatPlanCreditsRemaining =
-		organization.chatPlan !== "none"
-			? parseFloat(organization.chatPlanCreditsLimit ?? "0") -
-				parseFloat(organization.chatPlanCreditsUsed ?? "0")
-			: 0;
-
-	return {
-		devPlanCreditsRemaining,
-		chatPlanCreditsRemaining,
-		totalAvailableCredits:
-			regularCredits + devPlanCreditsRemaining + chatPlanCreditsRemaining,
-	};
-}
-
 /**
  * Moderation is billed per request, so a request that would be served with our
  * credentials needs a credit balance behind it. Mirrors the credit gate on the
@@ -248,7 +242,7 @@ async function assertCreditsAvailableForModeration(
 	c: Context,
 	organization: InferSelectModel<typeof tables.organization>,
 	insufficientCreditsMessage: string,
-	devPlanCreditLimitMessage: (renewalDate: string) => string,
+	devPlanMessagePrefix: string,
 ) {
 	// Moderation is always billed, so it is never free-model exempt.
 	await assertSpendLimit(c, organization, false);
@@ -264,12 +258,7 @@ async function assertCreditsAvailableForModeration(
 	}
 
 	if (organization.devPlan !== "none" && devPlanCreditsRemaining <= 0) {
-		const renewalDate = organization.devPlanExpiresAt
-			? new Date(organization.devPlanExpiresAt).toLocaleDateString()
-			: "your next billing date";
-		throw new HTTPException(402, {
-			message: devPlanCreditLimitMessage(renewalDate),
-		});
+		throw buildDevPlanCreditLimitError(organization, devPlanMessagePrefix);
 	}
 
 	if (organization.chatPlan !== "none" && chatPlanCreditsRemaining <= 0) {
@@ -411,6 +400,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 	await assertMemberProjectAccess(apiKey, baseProject.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(baseProject, apiKey);
 
 	const baseOrganization = await findOrganizationById(
 		baseProject.organizationId,
@@ -441,55 +431,63 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		wallet,
 		models.find((m) => m.id === moderationModelId),
 	);
+	// Moderation runs on OpenAI only, which has no EU deployment.
+	assertEuResidentCandidate(moderationModelId, { providerId: "openai" });
 
 	// IAM rules (member-level ceiling + key rules) apply to moderation like any
 	// other endpoint, but only provider and IP rule types: the moderation model
 	// is a fixed pseudo-model outside the catalogue, so model/pricing allowlists
 	// can never name it and evaluating them would deny existing keys with no way
 	// to allowlist it. deny/allow_providers ["openai"] and IP CIDR rules still
-	// gate moderation. End-user sessions are exempt: their model allowlists
-	// target chat models and must not block the moderation endpoint.
-	if (!apiKey.endUserSession) {
-		const iamValidation = await validateRequestModelAccess({
-			apiKey,
-			organizationId: project.organizationId,
-			providerAccessRestriction: organization.providerAccessRestriction,
-			requestedModel: "openai-moderation",
-			activeModelInfo: {
-				id: "openai-moderation",
-				family: "openai",
-				free: false,
-				providers: [
-					{
-						providerId: "openai",
-						externalId: upstreamModel,
-						streaming: false,
-					},
-				],
-			},
-			clientIp: getClientIpFromRequest(c),
-			applicableRuleTypes: [
-				"allow_providers",
-				"deny_providers",
-				"allow_ip_cidrs",
-				"deny_ip_cidrs",
+	// gate moderation. Ignore only the chat model scope of end-user sessions;
+	// the organization provider ceiling and key provider/IP rules still apply.
+	const iamValidation = await validateRequestModelAccess({
+		apiKey: apiKey.endUserSession
+			? { ...apiKey, endUserSession: undefined }
+			: apiKey,
+		organizationId: project.organizationId,
+		providerAccessRestriction: organization.providerAccessRestriction,
+		requestedModel: "openai-moderation",
+		requestedProvider: "openai",
+		activeModelInfo: {
+			id: "openai-moderation",
+			family: "openai",
+			free: false,
+			providers: [
+				{
+					providerId: "openai",
+					externalId: upstreamModel,
+					streaming: false,
+				},
 			],
-		});
-		if (!iamValidation.allowed) {
-			throwIamException(iamValidation.reason ?? "Model access denied");
-		}
+		},
+		clientIp: getClientIpFromRequest(c),
+		applicableRuleTypes: [
+			"allow_providers",
+			"deny_providers",
+			"allow_ip_cidrs",
+			"deny_ip_cidrs",
+		],
+	});
+	if (!iamValidation.allowed) {
+		throwIamException(iamValidation.reason ?? "Model access denied");
 	}
 
 	// Enterprise provider compliance policy: moderation runs on OpenAI, so block
 	// before sending if the org's policy doesn't permit it.
-	await assertProviderCompliant(organization, "openai", {
-		organizationId: project.organizationId,
-		modelId: moderationModelId,
-		apiKeyId: apiKey.id,
-		model: upstreamModel,
-	});
+	await assertProviderCompliant(
+		organization,
+		"openai",
+		{
+			organizationId: project.organizationId,
+			modelId: moderationModelId,
+			apiKeyId: apiKey.id,
+			model: upstreamModel,
+		},
+		apiKey,
+	);
 
-	const retentionLevel = getEffectiveRetentionLevel(organization);
+	const retentionLevel = getEffectiveRetentionLevel(organization, apiKey);
 
 	// Which env-var variant (`__ENTERPRISE` / `__PLANS` overrides) applies to
 	// this org's env-credential reads. Undefined = base vars only.
@@ -506,6 +504,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			project.organizationId,
 			"openai",
 			upstreamModel,
+			undefined,
+			moderationKeyFilter,
 		);
 		if (!providerKey) {
 			throw new HTTPException(400, {
@@ -519,13 +519,13 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			c,
 			organization,
 			`Organization ${organization.id} has insufficient credits`,
-			(renewalDate) =>
-				`Dev Plan credit limit reached. Upgrade your plan or wait for renewal on ${renewalDate}.`,
+			"",
 		);
 
 		const platformCredential = await resolvePlatformCredential("openai", {
 			selectionScope: upstreamModel,
 			variant: envVariant,
+			organizationId: project.organizationId,
 			region: undefined,
 			requiresServiceTier: false,
 		});
@@ -538,6 +538,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			project.organizationId,
 			"openai",
 			upstreamModel,
+			undefined,
+			moderationKeyFilter,
 		);
 		if (providerKey) {
 			usedToken = readProviderKey(providerKey);
@@ -546,13 +548,13 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				c,
 				organization,
 				"No API key set for provider and organization has insufficient credits",
-				(renewalDate) =>
-					`No API key set for provider. Dev Plan credit limit reached. Upgrade your plan or wait for renewal on ${renewalDate}.`,
+				"No API key set for provider. ",
 			);
 
 			const platformCredential = await resolvePlatformCredential("openai", {
 				selectionScope: upstreamModel,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
 			});
@@ -648,6 +650,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			const next = await resolvePlatformCredential("openai", {
 				selectionScope: upstreamModel,
 				variant: envVariant,
+				organizationId: project.organizationId,
 				region: undefined,
 				requiresServiceTier: false,
 				excludedProviderKeyIds: triedManagedKeyIds,
@@ -684,6 +687,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 
 	try {
 		while (true) {
+			const upstreamClientRequestId = createUpstreamClientRequestId("openai");
 			let upstreamResponse: Response;
 			let upstreamText: string;
 			let duration: number;
@@ -700,7 +704,10 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 						redirect: "error",
 						headers: {
 							"Content-Type": "application/json",
-							...getProviderHeaders("openai", usedToken, { requestId }),
+							...getProviderHeaders("openai", usedToken, {
+								requestId,
+								clientRequestId: upstreamClientRequestId,
+							}),
 						},
 						body: JSON.stringify(requestBody),
 						signal: fetchSignal,
@@ -729,6 +736,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 					{
 						...baseLogEntry,
 						id: willRetry ? shortid() : finalLogId,
+						upstreamClientRequestId,
 						duration,
 						timeToFirstToken: null,
 						timeToFirstReasoningToken: null,
@@ -829,6 +837,11 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				}
 			}
 
+			const upstreamRequestId = getUpstreamRequestId(
+				"openai",
+				upstreamResponse.headers,
+			);
+
 			if (!upstreamResponse.ok) {
 				if (envVarName !== undefined) {
 					reportKeyError(
@@ -862,6 +875,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 					{
 						...baseLogEntry,
 						id: willRetry ? shortid() : finalLogId,
+						upstreamClientRequestId,
+						upstreamRequestId,
 						duration,
 						timeToFirstToken: null,
 						timeToFirstReasoningToken: null,
@@ -942,6 +957,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				{
 					...baseLogEntry,
 					id: finalLogId,
+					upstreamClientRequestId,
+					upstreamRequestId,
 					duration,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
@@ -984,10 +1001,16 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				{ retentionLevel },
 			);
 
-			return c.json({
-				...(upstreamJson as Record<string, unknown>),
-				model: CANONICAL_MODERATION_MODEL,
-			});
+			return c.json(
+				withUsageCost(
+					{
+						...(upstreamJson as Record<string, unknown>),
+						model: CANONICAL_MODERATION_MODEL,
+					},
+					MODERATION_REQUEST_PRICE,
+					{ request_cost: MODERATION_REQUEST_PRICE },
+				),
+			);
 		}
 	} finally {
 		c.req.raw.signal.removeEventListener("abort", onAbort);

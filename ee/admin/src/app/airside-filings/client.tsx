@@ -1,6 +1,7 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
+import Decimal from "decimal.js";
 import {
 	AlertTriangle,
 	Check,
@@ -45,7 +46,7 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/components/ui/table";
-import { canWrite } from "@/lib/admin-role";
+import { canWrite, canReadFinancials } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
@@ -164,7 +165,9 @@ const STATUS_BADGE: Record<
 export function AirsideFilingsClient() {
 	const $api = useApi();
 	const queryClient = useQueryClient();
-	const isAdmin = canWrite(useAdminRole());
+	const role = useAdminRole();
+	const isAdmin = canWrite(role);
+	const showFinancials = canReadFinancials(role);
 	const [status, setStatus] = useState<FilingStatus | "all">("pending");
 	const [filingsPage, setFilingsPage] = useState(1);
 	const [routingPage, setRoutingPage] = useState(1);
@@ -489,7 +492,12 @@ export function AirsideFilingsClient() {
 					</CardDescription>
 				</CardHeader>
 				<CardContent>
-					{pendingClaims.length === 0 ? (
+					{claimsQuery.isError && !claimsQuery.data ? (
+						<FilingQueryError
+							message="Could not load carrier claims."
+							onRetry={() => void claimsQuery.refetch()}
+						/>
+					) : pendingClaims.length === 0 ? (
 						<p className="text-muted-foreground py-4 text-center text-sm">
 							No carriers awaiting review.
 						</p>
@@ -655,6 +663,20 @@ export function AirsideFilingsClient() {
 				</CardContent>
 			</Card>
 
+			{brandingQuery.isError && !brandingQuery.data ? (
+				<Card>
+					<CardHeader>
+						<CardTitle>Branding changes</CardTitle>
+					</CardHeader>
+					<CardContent>
+						<FilingQueryError
+							message="Could not load branding changes."
+							onRetry={() => void brandingQuery.refetch()}
+						/>
+					</CardContent>
+				</Card>
+			) : null}
+
 			{(brandingQuery.data?.total ?? 0) > 0 ? (
 				<Card>
 					<CardHeader>
@@ -776,6 +798,20 @@ export function AirsideFilingsClient() {
 							total={brandingQuery.data?.total ?? 0}
 							onPageChange={setBrandingPage}
 							testId="branding-pager"
+						/>
+					</CardContent>
+				</Card>
+			) : null}
+
+			{providerKeyQuery.isError && !providerKeyQuery.data ? (
+				<Card>
+					<CardHeader>
+						<CardTitle>Provider key changes</CardTitle>
+					</CardHeader>
+					<CardContent>
+						<FilingQueryError
+							message="Could not load provider key changes."
+							onRetry={() => void providerKeyQuery.refetch()}
 						/>
 					</CardContent>
 				</Card>
@@ -1014,14 +1050,22 @@ export function AirsideFilingsClient() {
 													<>
 														<div>
 															in:{" "}
-															{filing.currentPricing
+															{filing.currentPricing &&
+															hasPriceChanged(
+																filing.currentPricing.inputPrice,
+																filing.inputPrice,
+															)
 																? `${formatPerMillion(filing.currentPricing.inputPrice)} → `
 																: ""}
 															{formatPerMillion(filing.inputPrice)}
 														</div>
 														<div>
 															out:{" "}
-															{filing.currentPricing
+															{filing.currentPricing &&
+															hasPriceChanged(
+																filing.currentPricing.outputPrice,
+																filing.outputPrice,
+															)
 																? `${formatPerMillion(filing.currentPricing.outputPrice)} → `
 																: ""}
 															{formatPerMillion(filing.outputPrice)}
@@ -1031,8 +1075,10 @@ export function AirsideFilingsClient() {
 															<div>
 																cached:{" "}
 																{filing.currentPricing &&
-																filing.currentPricing.cachedInputPrice !==
-																	filing.cachedInputPrice
+																hasPriceChanged(
+																	filing.currentPricing.cachedInputPrice,
+																	filing.cachedInputPrice,
+																)
 																	? `${filing.currentPricing.cachedInputPrice ? formatPerMillion(filing.currentPricing.cachedInputPrice) : "none"} → `
 																	: ""}
 																{filing.cachedInputPrice
@@ -1111,9 +1157,14 @@ export function AirsideFilingsClient() {
 												</div>
 											</TableCell>
 											<TableCell>
-												<Badge variant={STATUS_BADGE[filing.status]}>
-													{filing.status}
-												</Badge>
+												<div className="flex items-center gap-1">
+													<Badge variant={STATUS_BADGE[filing.status]}>
+														{filing.status}
+													</Badge>
+													{filing.autoApproved ? (
+														<Badge variant="outline">auto</Badge>
+													) : null}
+												</div>
 											</TableCell>
 											<TableCell className="text-right">
 												{filing.status === "pending" ? (
@@ -1223,7 +1274,7 @@ export function AirsideFilingsClient() {
 				<CardHeader>
 					<CardTitle>Fare changes</CardTitle>
 					<CardDescription>
-						{isAdmin
+						{showFinancials
 							? "Carrier requests to move their routing discount or accepted gateway margin. Approving writes the values into the live routing settings."
 							: "Carrier requests to move their routing discount. Approving writes the values into the live routing settings."}
 						{query.data ? ` ${query.data.routingPendingCount} pending.` : ""}
@@ -1250,8 +1301,8 @@ export function AirsideFilingsClient() {
 									<TableHead>Provider</TableHead>
 									<TableHead>Scope</TableHead>
 									<TableHead>Discount</TableHead>
-									{isAdmin && <TableHead>Margin</TableHead>}
-									{isAdmin && <TableHead>Adjustment</TableHead>}
+									{showFinancials && <TableHead>Margin</TableHead>}
+									{showFinancials && <TableHead>Adjustment</TableHead>}
 									<TableHead>Status</TableHead>
 									<TableHead className="text-right">Actions</TableHead>
 								</TableRow>
@@ -1283,13 +1334,13 @@ export function AirsideFilingsClient() {
 											{Math.round(filing.currentDiscountPercent * 100)}% →{" "}
 											{Math.round(filing.discountPercent * 100)}%
 										</TableCell>
-										{isAdmin && (
+										{showFinancials && (
 											<TableCell className="font-mono text-xs">
 												{Math.round(filing.currentMarginPercent * 100)}% →{" "}
 												{Math.round(filing.marginPercent * 100)}%
 											</TableCell>
 										)}
-										{isAdmin && (
+										{showFinancials && (
 											<TableCell className="font-mono text-xs">
 												{filing.routingAdjustment > 0 ? "+" : ""}
 												{Math.round(filing.routingAdjustment * 100)}%
@@ -1302,6 +1353,9 @@ export function AirsideFilingsClient() {
 												</Badge>
 												{filing.initiatedBy === "admin" ? (
 													<Badge variant="outline">by admin</Badge>
+												) : null}
+												{filing.autoApproved ? (
+													<Badge variant="outline">auto</Badge>
 												) : null}
 											</div>
 										</TableCell>
@@ -1405,7 +1459,12 @@ export function AirsideFilingsClient() {
 							</Button>
 						</form>
 					)}
-					{inviteCodes.length === 0 ? (
+					{codesQuery.isError && !codesQuery.data ? (
+						<FilingQueryError
+							message="Could not load invite codes."
+							onRetry={() => void codesQuery.refetch()}
+						/>
+					) : inviteCodes.length === 0 ? (
 						<p className="text-muted-foreground py-4 text-center text-sm">
 							No invite codes minted yet.
 						</p>
@@ -1508,6 +1567,7 @@ export function AirsideFilingsClient() {
 				onOpenChange={(open) => {
 					if (!open) {
 						setRejecting(null);
+						setRejectNote("");
 					}
 				}}
 			>
@@ -1583,4 +1643,13 @@ export function AirsideFilingsClient() {
 			</Dialog>
 		</div>
 	);
+}
+function hasPriceChanged(
+	current: string | null,
+	filed: string | null,
+): boolean {
+	if (current === null || filed === null) {
+		return current !== filed;
+	}
+	return !new Decimal(current).equals(filed);
 }

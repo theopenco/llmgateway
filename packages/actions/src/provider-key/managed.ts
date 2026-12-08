@@ -1,7 +1,12 @@
-import { getProviderEnvKeys, providers } from "@llmgateway/models";
+import {
+	getProviderDefinition,
+	getProviderEnvKeys,
+	providers,
+} from "@llmgateway/models";
+import { isProviderHostnameLabel } from "@llmgateway/shared";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
-import type { ProviderDefinition } from "@llmgateway/models";
+import type { ProviderDefinition, ProviderEnvKey } from "@llmgateway/models";
 
 /**
  * Columns of a managed provider-key row that describe the credential beyond
@@ -69,9 +74,22 @@ export function managedCredentialValidationOptions(
 /**
  * The credential settings a provider accepts, excluding the API key itself
  * (which is stored encrypted in the token columns rather than in `config`).
+ * Every provider accepts an optional `baseUrl`, even one without an env var
+ * for it, so a credential can route through a proxy or alternate endpoint.
  */
-export function getManagedCredentialConfigKeys(provider: string) {
-	return getProviderEnvKeys(provider).filter((entry) => entry.key !== "apiKey");
+export function getManagedCredentialConfigKeys(
+	provider: string,
+): ProviderEnvKey[] {
+	if (!getProviderDefinition(provider)) {
+		return [];
+	}
+	const keys = getProviderEnvKeys(provider).filter(
+		(entry) => entry.key !== "apiKey",
+	);
+	if (!keys.some((entry) => entry.key === "baseUrl")) {
+		keys.push({ key: "baseUrl", envVar: "", required: false });
+	}
+	return keys;
 }
 
 /**
@@ -105,4 +123,21 @@ export function getUnknownManagedCredentialKeys(
 		getManagedCredentialConfigKeys(provider).map((entry) => entry.key),
 	);
 	return Object.keys(config).filter((key) => !known.has(key));
+}
+
+// Settings the gateway interpolates into an upstream hostname, e.g.
+// https://<resource>.openai.azure.com.
+const HOSTNAME_LABEL_CONFIG_KEYS = ["resource", "workspaceId"];
+
+/**
+ * Settings whose value cannot be used as a hostname label. Checked at save
+ * time so a malformed resource fails the admin form, not every request.
+ */
+export function getInvalidManagedCredentialHostnameLabels(
+	config: Record<string, string> | null | undefined,
+): string[] {
+	return HOSTNAME_LABEL_CONFIG_KEYS.filter((key) => {
+		const value = config?.[key];
+		return value !== undefined && !isProviderHostnameLabel(value);
+	});
 }

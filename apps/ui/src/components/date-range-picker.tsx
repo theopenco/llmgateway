@@ -1,26 +1,16 @@
 "use client";
 
-import {
-	endOfMonth,
-	endOfQuarter,
-	endOfWeek,
-	endOfYear,
-	format,
-	getQuarter,
-	startOfMonth,
-	startOfQuarter,
-	startOfWeek,
-	startOfYear,
-	subDays,
-	subMonths,
-	subQuarters,
-	subWeeks,
-	subYears,
-} from "date-fns";
+import { format, startOfWeek } from "date-fns";
 import { ChevronDownIcon } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useMemo, useState } from "react";
 
+import { parseDay } from "@/components/dashboard/usage-comparison";
+import {
+	buildDatePresets,
+	findMatchingPreset,
+	type DatePreset,
+} from "@/components/date-presets";
 import { GENERATED_RANGE_PARAM } from "@/hooks/useZonedRangeDefaults";
 import { Button } from "@/lib/components/button";
 import { Calendar } from "@/lib/components/calendar";
@@ -34,25 +24,17 @@ import { cn } from "@/lib/utils";
 
 import {
 	formatDayKey,
-	shiftDayKey,
+	thisWeekDayKeyRange,
 	useDisplayTimeZone,
 } from "@llmgateway/shared";
 
 import type { DateRange } from "react-day-picker";
 
-interface DatePreset {
-	label: string;
-	value: string;
-	getRange: () => { from: Date; to: Date };
-}
+const DEFAULT_PRESET = "this_week";
 
 interface DateRangePickerProps {
 	buildUrl: (path?: string) => string;
 	path?: string;
-}
-
-function getQuarterLabel(date: Date): string {
-	return `Q${getQuarter(date)} ${format(date, "yyyy")}`;
 }
 
 /** `timeZone` anchors every preset on that zone's calendar day. The calendar
@@ -62,132 +44,10 @@ function buildPresets(timeZone: string): DatePreset[] {
 	// Local midnight of the display zone's today: a Date whose *calendar* fields
 	// are the ones the presets should reason about.
 	const today = new Date(`${formatDayKey(new Date(), timeZone)}T00:00:00`);
-	return [
-		{
-			label: "Custom",
-			value: "custom",
-			getRange: () => ({ from: subDays(today, 6), to: today }),
-		},
-		{
-			label: "Today",
-			value: "today",
-			getRange: () => ({ from: today, to: today }),
-		},
-		{
-			label: "This week",
-			value: "this_week",
-			getRange: () => ({
-				from: startOfWeek(today, { weekStartsOn: 1 }),
-				to: today,
-			}),
-		},
-		{
-			label: "This month",
-			value: "this_month",
-			getRange: () => ({ from: startOfMonth(today), to: today }),
-		},
-		{
-			label: "This year",
-			value: "this_year",
-			getRange: () => ({ from: startOfYear(today), to: today }),
-		},
-		{
-			label: "Last week",
-			value: "last_week",
-			getRange: () => {
-				const lw = subWeeks(today, 1);
-				return {
-					from: startOfWeek(lw, { weekStartsOn: 1 }),
-					to: endOfWeek(lw, { weekStartsOn: 1 }),
-				};
-			},
-		},
-		{
-			label: "Last month",
-			value: "last_month",
-			getRange: () => {
-				const lm = subMonths(today, 1);
-				return { from: startOfMonth(lm), to: endOfMonth(lm) };
-			},
-		},
-		{
-			label: "Last year",
-			value: "last_year",
-			getRange: () => {
-				const ly = subYears(today, 1);
-				return { from: startOfYear(ly), to: endOfYear(ly) };
-			},
-		},
-		{
-			label: "Last 30 days",
-			value: "last_30_days",
-			getRange: () => ({ from: subDays(today, 29), to: today }),
-		},
-		{
-			label: "Last 90 days",
-			value: "last_90_days",
-			getRange: () => ({ from: subDays(today, 89), to: today }),
-		},
-		{
-			label: "Last 6 months",
-			value: "last_6_months",
-			getRange: () => ({ from: subMonths(today, 6), to: today }),
-		},
-		{
-			label: `This quarter (${getQuarterLabel(today)})`,
-			value: "this_quarter",
-			getRange: () => ({ from: startOfQuarter(today), to: today }),
-		},
-		{
-			label: `Last quarter (${getQuarterLabel(subQuarters(today, 1))})`,
-			value: "last_quarter",
-			getRange: () => {
-				const lq = subQuarters(today, 1);
-				return { from: startOfQuarter(lq), to: endOfQuarter(lq) };
-			},
-		},
-		{
-			label: `2 quarters ago (${getQuarterLabel(subQuarters(today, 2))})`,
-			value: "2_quarters_ago",
-			getRange: () => {
-				const q = subQuarters(today, 2);
-				return { from: startOfQuarter(q), to: endOfQuarter(q) };
-			},
-		},
-		{
-			label: `3 quarters ago (${getQuarterLabel(subQuarters(today, 3))})`,
-			value: "3_quarters_ago",
-			getRange: () => {
-				const q = subQuarters(today, 3);
-				return { from: startOfQuarter(q), to: endOfQuarter(q) };
-			},
-		},
-		{
-			label: "All time",
-			value: "all_time",
-			getRange: () => ({ from: new Date(2020, 0, 1), to: today }),
-		},
-	];
-}
-
-function findMatchingPreset(
-	from: Date,
-	to: Date,
-	presets: DatePreset[],
-): string {
-	for (const preset of presets) {
-		if (preset.value === "custom") {
-			continue;
-		}
-		const range = preset.getRange();
-		if (
-			format(from, "yyyy-MM-dd") === format(range.from, "yyyy-MM-dd") &&
-			format(to, "yyyy-MM-dd") === format(range.to, "yyyy-MM-dd")
-		) {
-			return preset.value;
-		}
-	}
-	return "custom";
+	return buildDatePresets(today, () => ({
+		from: startOfWeek(today, { weekStartsOn: 1 }),
+		to: today,
+	}));
 }
 
 /** `timeZone` anchors the *default* window on that zone's calendar day. The
@@ -199,20 +59,17 @@ function getDateRangeFromParams(
 	searchParams: URLSearchParams,
 	timeZone: string,
 ) {
-	const fromParam = searchParams.get("from");
-	const toParam = searchParams.get("to");
+	const from = parseDay(searchParams.get("from"));
+	const to = parseDay(searchParams.get("to"));
 
-	if (fromParam && toParam) {
-		return {
-			from: new Date(fromParam + "T00:00:00"),
-			to: new Date(toParam + "T00:00:00"),
-		};
+	if (from && to && from <= to) {
+		return { from, to };
 	}
 
-	const todayKey = formatDayKey(new Date(), timeZone);
+	const defaults = thisWeekDayKeyRange(new Date(), timeZone);
 	return {
-		from: new Date(shiftDayKey(todayKey, -6) + "T00:00:00"),
-		to: new Date(todayKey + "T00:00:00"),
+		from: new Date(defaults.from + "T00:00:00"),
+		to: new Date(defaults.to + "T00:00:00"),
 	};
 }
 
@@ -308,7 +165,7 @@ export function DateRangePicker({ buildUrl, path }: DateRangePickerProps) {
 		[displayTimeZone],
 	);
 	const activePreset = useMemo(
-		() => findMatchingPreset(from, to, presets),
+		() => findMatchingPreset(from, to, presets, DEFAULT_PRESET),
 		[from, to, presets],
 	);
 
@@ -371,7 +228,7 @@ export function DateRangePicker({ buildUrl, path }: DateRangePickerProps) {
 			<PopoverTrigger asChild>
 				<button
 					type="button"
-					className="border-input hover:bg-accent hover:text-accent-foreground flex h-9 items-center gap-2 rounded-md border px-3 py-2 text-sm transition-colors"
+					className="border-input hover:bg-accent hover:text-accent-foreground flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-md border px-3 py-2 text-sm transition-colors"
 				>
 					{triggerLabel}
 					<ChevronDownIcon className="h-4 w-4 opacity-50" />
@@ -393,7 +250,9 @@ export function DateRangePicker({ buildUrl, path }: DateRangePickerProps) {
 								autoFocus
 								value={search}
 								onChange={(e) => setSearch(e.target.value)}
-								className="h-8 rounded-none border-0 border-b-2 border-primary bg-transparent px-0 shadow-none focus-visible:ring-0"
+								placeholder="Search ranges"
+								aria-label="Search date ranges"
+								className="h-8 rounded-none border-0 border-b-2 border-primary bg-transparent px-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
 							/>
 						</div>
 						<div className="max-h-72 overflow-y-auto pb-1">

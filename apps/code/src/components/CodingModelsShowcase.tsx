@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 
@@ -38,9 +39,6 @@ function formatPrice(price: number): string {
 	const perMillion = price * 1e6;
 	if (perMillion < 0.01) {
 		return perMillion.toFixed(4);
-	}
-	if (perMillion < 1) {
-		return perMillion.toFixed(2);
 	}
 	return perMillion.toFixed(2);
 }
@@ -103,7 +101,12 @@ export function CodingModelsShowcase({
 	});
 
 	const copyToClipboard = async (modelId: string) => {
-		await navigator.clipboard.writeText(modelId);
+		try {
+			await navigator.clipboard.writeText(modelId);
+		} catch {
+			toast.error("Could not copy model ID");
+			return;
+		}
 		setCopiedModel(modelId);
 		setTimeout(() => setCopiedModel(null), 2000);
 	};
@@ -111,7 +114,7 @@ export function CodingModelsShowcase({
 	const activeTab = TAB_DEFINITIONS.find((t) => t.value === view);
 
 	return (
-		<div className={`rounded-lg border p-6 ${className ?? ""}`}>
+		<div className={`rounded-lg border p-4 sm:p-6 ${className ?? ""}`}>
 			<div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 				<div className="flex items-center gap-2">
 					<Code className="h-5 w-5" aria-hidden="true" />
@@ -121,7 +124,7 @@ export function CodingModelsShowcase({
 				</div>
 				{showTabs && (
 					<div
-						className="inline-flex items-center gap-1 rounded-lg border bg-muted/30 p-1"
+						className="grid grid-cols-2 gap-1 rounded-lg border bg-muted/30 p-1 sm:inline-flex sm:items-center"
 						role="tablist"
 						aria-label="Filter coding models"
 					>
@@ -135,7 +138,7 @@ export function CodingModelsShowcase({
 									role="tab"
 									aria-selected={active}
 									onClick={() => setView(tab.value)}
-									className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+									className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-medium transition-colors sm:py-1.5 ${
 										active
 											? "bg-background text-foreground shadow-sm"
 											: "text-muted-foreground hover:text-foreground"
@@ -164,7 +167,7 @@ export function CodingModelsShowcase({
 						: "No models in this category. Browse the full directory below."}
 				</p>
 			)}
-			<div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+			<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
 				{visibleModels.map((model) => {
 					const FamilyIcon = getModelFamilyIcon(model.family);
 
@@ -273,7 +276,7 @@ export function CodingModelsShowcase({
 					);
 				})}
 			</div>
-			<div className="mt-4 flex items-center justify-between">
+			<div className="mt-4 flex flex-wrap items-center justify-between gap-3">
 				<Link
 					href="/models"
 					className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition-colors"

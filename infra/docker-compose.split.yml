@@ -16,14 +16,13 @@ services:
       redis-storage:
         condition: service_healthy
     healthcheck:
+      # The runtime image has no wget or curl; Node's fetch is always there.
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -63,11 +62,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -80,6 +77,12 @@ services:
       - RUN_MIGRATIONS=true
       - PORT=80
       - DATABASE_URL=postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-llmgateway_dev_password}@postgres:5432/${POSTGRES_DB:-llmgateway}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-redis_dev_password}
+      - STORAGE_REDIS_HOST=redis-storage
+      - STORAGE_REDIS_PORT=6379
+      - STORAGE_REDIS_PASSWORD=${STORAGE_REDIS_PASSWORD:-redis_dev_password}
       - UI_URL=${UI_URL:-http://localhost:3002}
       - PLAYGROUND_URL=${PLAYGROUND_URL:-http://localhost:3003}
       - API_URL=${API_URL:-http://localhost:4002}
@@ -125,6 +128,8 @@ services:
       - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
       - AIRSIDE_LISTING_PRICE_ID=${AIRSIDE_LISTING_PRICE_ID:-}
       - GATEWAY_API_KEY_HASH_SECRET=${GATEWAY_API_KEY_HASH_SECRET}
+      - AIRSIDE_GATEWAY_API_KEY=${AIRSIDE_GATEWAY_API_KEY:-}
+      - GATEWAY_URL
       - LLMGATEWAY_ENTERPRISE_LICENSE=${LLMGATEWAY_ENTERPRISE_LICENSE:-}
       - ONBOARDING_SPONSOR_SECRET=${ONBOARDING_SPONSOR_SECRET:-}
       - CI=${CI}
@@ -140,11 +145,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -173,11 +176,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -206,11 +207,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -235,11 +234,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -267,11 +264,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -298,11 +293,9 @@ services:
       test:
         [
           "CMD",
-          "wget",
-          "--no-verbose",
-          "--tries=1",
-          "--spider",
-          "http://localhost:80/",
+          "node",
+          "-e",
+          "fetch('http://localhost:80/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 10s
@@ -333,7 +326,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ../packages/db/init:/docker-entrypoint-initdb.d
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
       interval: 10s
@@ -359,7 +352,7 @@ services:
     volumes:
       - redis_data:/data
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     environment:
       CI: ${CI}
     healthcheck:
@@ -387,7 +380,7 @@ services:
     volumes:
       - redis_storage_data:/data
     ports:
-      - "${STORAGE_REDIS_PORT:-6479}:6379"
+      - "127.0.0.1:${STORAGE_REDIS_PORT:-6479}:6379"
     environment:
       CI: ${CI}
     healthcheck:

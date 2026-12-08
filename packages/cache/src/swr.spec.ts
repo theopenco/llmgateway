@@ -3,10 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { redisClient } from "./redis.js";
 import {
 	SWR_PREFIX,
+	SWR_MIRROR_LOCAL_SKIP_MS,
 	SWR_TABLE_INDEX_PREFIX,
 	SWR_THROTTLE_PREFIX,
 	getSwrStaleTtlSeconds,
 	invalidateSwrByTables,
+	resetSwrLocalMirrorClaims,
 	setSwrSchemaVersion,
 	swrMirrorKey,
 	swrThrottleKey,
@@ -29,10 +31,12 @@ async function swrWrapFlushed<T>(
 describe("swrWrap", () => {
 	beforeEach(async () => {
 		await redisClient.flushdb();
+		resetSwrLocalMirrorClaims();
 		delete process.env.SWR_STALE_TTL_SECONDS;
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		delete process.env.SWR_STALE_TTL_SECONDS;
 		setSwrSchemaVersion("unversioned");
 		await redisClient.flushdb();
@@ -259,6 +263,48 @@ describe("swrWrap", () => {
 		expect(
 			await redisClient.get(swrMirrorKey("test:key:reinv")),
 		).not.toBeNull();
+	});
+
+	it("claims the Redis throttle once per key within the local window", async () => {
+		const setSpy = vi.spyOn(redisClient, "set");
+		const throttleClaims = () =>
+			setSpy.mock.calls.filter(([key]) =>
+				String(key).startsWith(SWR_THROTTLE_PREFIX),
+			).length;
+
+		for (let i = 0; i < 5; i++) {
+			await swrWrapFlushed("test:key:local", ["table_a"], () =>
+				Promise.resolve({ v: i }),
+			);
+		}
+		expect(throttleClaims()).toBe(1);
+	});
+
+	it("re-primes a lost mirror once the local window has passed", async () => {
+		const start = Date.now();
+		const now = vi.spyOn(Date, "now").mockReturnValue(start);
+		await swrWrapFlushed("test:key:lost", ["table_a"], () =>
+			Promise.resolve({ v: 1 }),
+		);
+		// Redis lost the mirror and its throttle marker (eviction, failover).
+		await redisClient.del(
+			swrMirrorKey("test:key:lost"),
+			swrThrottleKey("test:key:lost"),
+		);
+
+		now.mockReturnValue(start + SWR_MIRROR_LOCAL_SKIP_MS - 1);
+		await swrWrapFlushed("test:key:lost", ["table_a"], () =>
+			Promise.resolve({ v: 2 }),
+		);
+		expect(await redisClient.get(swrMirrorKey("test:key:lost"))).toBeNull();
+
+		now.mockReturnValue(start + SWR_MIRROR_LOCAL_SKIP_MS);
+		await swrWrapFlushed("test:key:lost", ["table_a"], () =>
+			Promise.resolve({ v: 3 }),
+		);
+		expect(
+			JSON.parse((await redisClient.get(swrMirrorKey("test:key:lost")))!),
+		).toEqual({ v: 3 });
 	});
 
 	it("honors SWR_STALE_TTL_SECONDS env var", async () => {

@@ -68,6 +68,15 @@ export interface ImageContent {
 	};
 }
 
+/** Anthropic Messages API document block, lowered from a `file` part. */
+export interface DocumentContent {
+	type: "document";
+	source:
+		| { type: "base64"; media_type: string; data: string }
+		| { type: "text"; media_type: "text/plain"; data: string };
+	title?: string;
+}
+
 export interface InputAudioContent {
 	type: "input_audio";
 	input_audio: {
@@ -136,6 +145,7 @@ export type MessageContent =
 	| TextContent
 	| ImageUrlContent
 	| ImageContent
+	| DocumentContent
 	| InputAudioContent
 	| FileContent
 	| ToolUseContent
@@ -449,6 +459,8 @@ export interface OpenAIRequestBody extends BaseRequestBody {
 		"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	verbosity?: "low" | "medium" | "high";
 	n?: number;
+	stop?: string | string[];
+	seed?: number;
 	extra_body?: Record<string, unknown>;
 }
 
@@ -488,7 +500,7 @@ export interface OpenAIResponsesRequestBody {
 	safety_identifier?: string;
 	reasoning: {
 		effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-		summary: "auto" | "detailed";
+		summary?: "auto" | "detailed";
 		context?: "auto" | "current_turn" | "all_turns";
 		mode?: "standard" | "pro";
 	};
@@ -550,9 +562,15 @@ export interface AnthropicSystemContent {
 	};
 }
 
+/** Sent only with the `thinking-binding-controls-2026-08-01` beta. */
+export interface AnthropicThinkingBinding {
+	prefix_mismatch_behavior: "drop_block";
+}
+
 export interface AnthropicRequestBody extends BaseRequestBody {
 	messages: AnthropicMessage[];
 	system?: string | AnthropicSystemContent[];
+	stop_sequences?: string[];
 	tools?: AnthropicTool[];
 	tool_choice?: AnthropicToolChoice;
 	thinking?:
@@ -560,10 +578,12 @@ export interface AnthropicRequestBody extends BaseRequestBody {
 				type: "enabled";
 				budget_tokens: number;
 				display?: "summarized" | "omitted";
+				block_binding?: AnthropicThinkingBinding;
 		  }
 		| {
 				type: "adaptive";
 				display?: "summarized" | "omitted";
+				block_binding?: AnthropicThinkingBinding;
 		  };
 	output_config?: {
 		effort?: "low" | "medium" | "high" | "xhigh" | "max";
@@ -591,6 +611,8 @@ export interface GoogleRequestBody {
 		temperature?: number;
 		maxOutputTokens?: number;
 		topP?: number;
+		stopSequences?: string[];
+		seed?: number;
 		thinkingConfig?: {
 			includeThoughts: boolean;
 		};
@@ -719,6 +741,10 @@ export type RequestBodyPreparer = (
 		image_size?: string;
 		image_quality?: string;
 		moderation?: string;
+		frame_count?: number;
+		frame_duration_ms?: number;
+		markup?: { image_url: string };
+		complexity?: "low" | "medium" | "high";
 		n?: number;
 		seed?: number;
 	},

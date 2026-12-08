@@ -1,7 +1,7 @@
 "use client";
 
 import { format } from "date-fns";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
 	Area,
 	AreaChart,
@@ -74,9 +74,11 @@ export interface HistoryDataPoint {
 	totalCost: number;
 	inputTokens: number;
 	cachedTokens: number;
+	cacheWriteTokens: number;
 	outputTokens: number;
 	inputCost: number;
 	cachedInputCost: number;
+	cacheWriteInputCost: number;
 	outputCost: number;
 }
 
@@ -85,6 +87,7 @@ export interface HistoryDataPoint {
 const TOKEN_COST_KEY: Record<string, keyof HistoryDataPoint> = {
 	inputTokens: "inputCost",
 	cachedTokens: "cachedInputCost",
+	cacheWriteTokens: "cacheWriteInputCost",
 	outputTokens: "outputCost",
 };
 
@@ -108,6 +111,7 @@ const chartConfigs: Record<ActiveMetric, ChartConfig> = {
 	tokens: {
 		inputTokens: { label: "Input", color: "hsl(221 83% 53%)" },
 		cachedTokens: { label: "Cached", color: "hsl(142 71% 45%)" },
+		cacheWriteTokens: { label: "Cache write", color: "hsl(330 81% 60%)" },
 		outputTokens: { label: "Output", color: "hsl(32 95% 44%)" },
 	},
 	providerCacheRate: {
@@ -186,34 +190,40 @@ export function HistoryChart({
 	const [data, setData] = useState<HistoryDataPoint[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
+	const [reloadKey, setReloadKey] = useState(0);
 	const [internalWindow, setInternalWindow] = useState<HistoryWindow>("4h");
 	const window = externalWindow ?? internalWindow;
 	const [activeMetric, setActiveMetric] = useState<ActiveMetric>("requests");
 	const [chartType, setChartType] = useState<ChartType>("line");
 	const ChartRoot = chartType === "line" ? AreaChart : BarChart;
 
-	const loadData = useCallback(
-		async (w: HistoryWindow) => {
-			setLoading(true);
-			setError(null);
-			try {
-				const result = await fetchData(w);
-				setData(result ?? []);
-			} catch (err) {
-				setData([]);
-				setError(
-					err instanceof Error ? err.message : "Failed to load history data",
-				);
-			} finally {
-				setLoading(false);
-			}
-		},
-		[fetchData],
-	);
-
 	useEffect(() => {
-		void loadData(window);
-	}, [loadData, window]);
+		let cancelled = false;
+		setLoading(true);
+		setError(null);
+		fetchData(window)
+			.then((result) => {
+				if (!cancelled) {
+					setData(result ?? []);
+				}
+			})
+			.catch((err: unknown) => {
+				if (!cancelled) {
+					setData([]);
+					setError(
+						err instanceof Error ? err.message : "Failed to load history data",
+					);
+				}
+			})
+			.finally(() => {
+				if (!cancelled) {
+					setLoading(false);
+				}
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [fetchData, window, reloadKey]);
 
 	const config = chartConfigs[activeMetric];
 	const dataKeys = Object.keys(config);
@@ -269,10 +279,18 @@ export function HistoryChart({
 		breakdown: {
 			inputTokens: data.reduce((sum, d) => sum + (d.inputTokens ?? 0), 0),
 			cachedTokens: data.reduce((sum, d) => sum + (d.cachedTokens ?? 0), 0),
+			cacheWriteTokens: data.reduce(
+				(sum, d) => sum + (d.cacheWriteTokens ?? 0),
+				0,
+			),
 			outputTokens: data.reduce((sum, d) => sum + (d.outputTokens ?? 0), 0),
 			inputCost: data.reduce((sum, d) => sum + (d.inputCost ?? 0), 0),
 			cachedInputCost: data.reduce(
 				(sum, d) => sum + (d.cachedInputCost ?? 0),
+				0,
+			),
+			cacheWriteInputCost: data.reduce(
+				(sum, d) => sum + (d.cacheWriteInputCost ?? 0),
 				0,
 			),
 			outputCost: data.reduce((sum, d) => sum + (d.outputCost ?? 0), 0),
@@ -438,7 +456,7 @@ export function HistoryChart({
 							variant="outline"
 							size="sm"
 							className="h-7 px-2 text-xs"
-							onClick={() => void loadData(window)}
+							onClick={() => setReloadKey((key) => key + 1)}
 						>
 							Retry
 						</Button>

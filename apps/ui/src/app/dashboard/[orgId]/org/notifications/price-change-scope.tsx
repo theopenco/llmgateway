@@ -18,14 +18,14 @@ const SCOPES: { value: Scope; label: string }[] = [
 interface PriceChangeScopeProps {
 	scope: Scope;
 	modelIds: string[];
-	disabled: boolean;
+	disabled?: boolean;
 	onSave: (value: { modelScope: Scope; modelIds: string[] }) => void;
 }
 
 export function PriceChangeScope({
 	scope,
 	modelIds,
-	disabled,
+	disabled = false,
 	onSave,
 }: PriceChangeScopeProps) {
 	const [selected, setSelected] = useState(modelIds);
@@ -45,7 +45,7 @@ export function PriceChangeScope({
 				Notify me about
 				<select
 					aria-label="Models covered by price change alerts"
-					className="bg-background rounded-md border px-2 py-1"
+					className="bg-background max-w-full min-w-0 rounded-md border px-2 py-1"
 					value={scope}
 					disabled={disabled}
 					onChange={(e) =>

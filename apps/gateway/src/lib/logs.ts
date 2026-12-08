@@ -1,14 +1,24 @@
+import { Decimal } from "decimal.js";
+
 import { publishToQueue, LOG_QUEUE } from "@llmgateway/cache";
 import {
 	stripRetentionSensitiveLogFields,
 	UnifiedFinishReason,
 	type LogInsertData,
+	type QueuedLogData,
+	shortid,
 } from "@llmgateway/db";
 import { recordChatCompletionMetrics } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
 
 import { getAirsideRoutingSnapshot } from "./airside-routing-snapshot.js";
 import { findProviderKeyRateLimits } from "./cached-queries.js";
+import {
+	getLogGatewayRegion,
+	getLogInferenceLocation,
+	isEuGatewayMode,
+} from "./eu-mode.js";
+import { recordHopLog, recordUnpublishedHopLog } from "./hop-log.js";
 import { getLogErrorCategory } from "./log-error-category.js";
 import { recordProviderKeyUsage } from "./provider-key-rate-limit.js";
 import { recordProviderTokenUsage } from "./provider-rate-limit.js";
@@ -104,22 +114,36 @@ export function getUnifiedFinishReason(
 		case "anthropic":
 		case "vertex-anthropic":
 		case "azure-anthropic":
-			if (finishReason === "stop_sequence") {
+			// Cache entries and OpenAI-compatible transports can carry normalized reasons.
+			if (finishReason === "stop" || finishReason === "stop_sequence") {
 				return UnifiedFinishReason.COMPLETED;
 			}
-			if (finishReason === "max_tokens") {
+			if (finishReason === "max_tokens" || finishReason === "length") {
 				return UnifiedFinishReason.LENGTH_LIMIT;
 			}
 			if (finishReason === "end_turn") {
 				return UnifiedFinishReason.COMPLETED;
 			}
-			if (finishReason === "tool_use") {
+			if (finishReason === "tool_use" || finishReason === "tool_calls") {
 				return UnifiedFinishReason.TOOL_CALLS;
 			}
-			if (finishReason === "refusal") {
+			if (finishReason === "content_filter") {
 				return UnifiedFinishReason.CONTENT_FILTER;
 			}
 			break;
+		case "aws-bedrock":
+			// Claude on Bedrock's Messages API reports Anthropic's raw stop
+			// reasons; Converse and OpenAI-compatible responses are OpenAI-shaped.
+			if (finishReason === "end_turn" || finishReason === "stop_sequence") {
+				return UnifiedFinishReason.COMPLETED;
+			}
+			if (finishReason === "max_tokens") {
+				return UnifiedFinishReason.LENGTH_LIMIT;
+			}
+			if (finishReason === "tool_use") {
+				return UnifiedFinishReason.TOOL_CALLS;
+			}
+			return getUnifiedFinishReason(finishReason, null);
 		case "google-ai-studio":
 		case "google-vertex":
 		case "quartz":
@@ -289,11 +313,12 @@ export function calculateDataStorageCost(
 	const prompt = Number(promptTokens) || 0;
 	const completion = Number(completionTokens) || 0;
 
-	const totalTokens = prompt + completion;
-
 	// $0.01 per 1M tokens
-	const cost = (totalTokens / 1_000_000) * 0.01;
-	return cost.toString();
+	return new Decimal(prompt)
+		.plus(completion)
+		.div(1_000_000)
+		.mul("0.01")
+		.toFixed();
 }
 
 /**
@@ -335,6 +360,10 @@ export function errorFinishReasonDetails(
 	};
 }
 
+function toDecimalOrZero(value: number | string | null | undefined): Decimal {
+	return new Decimal(Number(value ?? 0) || 0);
+}
+
 /**
  * The portion of a log's cost that actually drains `organization.credits`, which
  * is what the per-org spend caps are meant to bound. Mirrors the worker's debit
@@ -351,7 +380,7 @@ export function errorFinishReasonDetails(
  * filling a cap it can never be blocked by.
  */
 export function organizationBilledCost(logData: LogInsertData): number {
-	const storage = Number(logData.dataStorageCost ?? 0) || 0;
+	const storage = toDecimalOrZero(logData.dataStorageCost);
 
 	const chargesOrgForInference =
 		!logData.endCustomerWalletId &&
@@ -359,11 +388,12 @@ export function organizationBilledCost(logData: LogInsertData): number {
 		!logData.cached;
 
 	if (!chargesOrgForInference) {
-		return storage;
+		return storage.toNumber();
 	}
 
-	const inference = Number(logData.billingCost ?? logData.cost ?? 0) || 0;
-	return inference + storage;
+	return toDecimalOrZero(logData.billingCost ?? logData.cost)
+		.plus(storage)
+		.toNumber();
 }
 
 /**
@@ -402,12 +432,41 @@ async function recordRateLimitUsage(logData: LogInsertData): Promise<void> {
 		try {
 			const keyLimits = await findProviderKeyRateLimits(logData.providerKeyId);
 			if (keyLimits) {
-				await recordProviderKeyUsage(keyLimits, tokens);
+				await recordProviderKeyUsage(
+					keyLimits,
+					tokens,
+					logData.usedModel
+						? rootModelIdFromUsedModel(logData.usedModel)
+						: undefined,
+				);
 			}
 		} catch (error) {
 			logger.error("Error loading provider key rate limits:", error as Error);
 		}
 	}
+}
+
+/**
+ * Inference location of the deployment in `usedModel`
+ * (`provider/model[:region]`), or null without a catalogue provider.
+ * `api-keys` requests ran on the organization's own key.
+ */
+export function inferenceLocationOfUsedModel(
+	usedProvider: string | null | undefined,
+	usedModel: string | null | undefined,
+	usedMode: LogInsertData["usedMode"],
+): string | null {
+	const source = usedMode === "api-keys" ? "byok" : "platform";
+	if (!usedProvider || !usedModel?.startsWith(`${usedProvider}/`)) {
+		return getLogInferenceLocation(usedProvider, undefined, source);
+	}
+	const rest = usedModel.slice(usedProvider.length + 1);
+	const colon = rest.indexOf(":");
+	return getLogInferenceLocation(
+		usedProvider,
+		colon === -1 ? undefined : rest.slice(colon + 1),
+		source,
+	);
 }
 
 export async function insertLog(
@@ -420,9 +479,20 @@ export async function insertLog(
 	// tool payloads never travel through Redis. Any omitted, null, or unresolved
 	// retention level is treated as non-retaining, since the worker no longer
 	// performs a fallback strip and this is the last chance to withhold payloads.
-	if (options?.retentionLevel !== "retain") {
+	// EU mode never stores content, whatever the organization's setting.
+	const euMode = isEuGatewayMode();
+	if (euMode || options?.retentionLevel !== "retain") {
 		logData = stripRetentionSensitiveLogFields(logData);
 	}
+	if (euMode) {
+		logData.dataStorageCost = "0";
+	}
+	logData.gatewayRegion ??= getLogGatewayRegion();
+	logData.inferenceLocation ??= inferenceLocationOfUsedModel(
+		logData.usedProvider,
+		logData.usedModel,
+		logData.usedMode,
+	);
 
 	// Stealth providers: the raw upstream error may reveal the underlying
 	// platform, so it survives only in internalErrorDetails — a column excluded
@@ -431,6 +501,18 @@ export async function insertLog(
 	if (logData.errorDetails && shouldRedactProviderError(logData.usedProvider)) {
 		logData.internalErrorDetails = logData.errorDetails;
 		logData.errorDetails = redactErrorDetails(logData.errorDetails);
+	}
+	// EU mode: an upstream error body can echo the prompt, so both error
+	// fields keep only the status code.
+	if (euMode) {
+		if (logData.errorDetails) {
+			logData.errorDetails = redactErrorDetails(logData.errorDetails);
+		}
+		if (logData.internalErrorDetails) {
+			logData.internalErrorDetails = redactErrorDetails(
+				logData.internalErrorDetails,
+			);
+		}
 	}
 
 	if (logData.unifiedFinishReason === undefined) {
@@ -477,7 +559,11 @@ export async function insertLog(
 		provider: logData.usedProvider || "unknown",
 		finishReason: logData.finishReason ?? null,
 		streaming: logData.streamed ?? false,
-		durationMs: logData.duration || 0,
+		// A content filter block never reached the provider: no latency sample.
+		durationMs:
+			logData.finishReason === "llmgateway_content_filter"
+				? undefined
+				: logData.duration || 0,
 		// Reasoning models stream thinking before any content, so the first
 		// reasoning token is the real first-token latency when present.
 		ttftMs:
@@ -520,7 +606,24 @@ export async function insertLog(
 	await recordSpend(logData.organizationId, organizationBilledCost(logData));
 	await recordRateLimitUsage(logData);
 
-	await publishToQueue(LOG_QUEUE, logData);
+	// A stable id makes the worker's insert idempotent: a retried or redelivered
+	// message hits ON CONFLICT (id) DO NOTHING instead of billing twice.
+	const queued: QueuedLogData = {
+		...logData,
+		id: logData.id ?? shortid(),
+		enqueuedAt: Date.now(),
+	};
+	try {
+		await publishToQueue(LOG_QUEUE, queued);
+	} catch (error) {
+		// The queue may have taken the row before the reply was lost, so a
+		// background response treats its hop's billed usage as unknown.
+		recordUnpublishedHopLog(queued);
+		throw error;
+	}
 	markRequestLogged();
+	// Published, so the worker bills it: a background response records its
+	// hop's billed usage from this row (see hop-log.ts).
+	recordHopLog(queued);
 	return 1; // Return 1 to match test expectations
 }

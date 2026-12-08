@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { formatDistanceToNow } from "date-fns";
 import {
 	BarChart3Icon,
+	CalendarClockIcon,
 	ChevronLeftIcon,
 	ChevronRightIcon,
 	EditIcon,
@@ -69,11 +70,13 @@ import {
 	TooltipTrigger,
 } from "@/lib/components/tooltip";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { extractOrgAndProjectFromPath } from "@/lib/navigation-utils";
 import { cn } from "@/lib/utils";
 
-import { Time } from "@llmgateway/shared";
+import { Time, useDisplayTimeZone } from "@llmgateway/shared";
+import { ASSISTANT_KEY_DESCRIPTION } from "@llmgateway/shared/dashboard-assistant";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import {
@@ -107,8 +110,10 @@ import {
 } from "./api-key-selection";
 import { formatApiKeyExpiry } from "./api-key-ttl-fields";
 import {
-	apiKeyUsagePeriodLabel,
-	parseApiKeyUsagePeriod,
+	apiKeyUsageQuery,
+	apiKeyUsageSelectionLabel,
+	isSameApiKeyUsageQuery,
+	parseApiKeyUsageSelection,
 } from "./api-key-usage-period";
 import { ApiKeyUsagePeriodSelect } from "./api-key-usage-period-select";
 import {
@@ -125,7 +130,10 @@ import type {
 	ApiKeyLimitSuggestion,
 } from "./api-key-insights";
 import type { ApiKeyLimitStatus } from "./api-key-limit-status";
-import type { ApiKeyUsagePeriod } from "./api-key-usage-period";
+import type {
+	ApiKeyUsageQuery,
+	ApiKeyUsageSelection,
+} from "./api-key-usage-period";
 import type { paths } from "@/lib/api/v1";
 import type { ApiKey, Project } from "@/lib/types";
 import type { Route } from "next";
@@ -143,8 +151,8 @@ export type ApiKeysResponse =
 interface ApiKeysListProps {
 	scope: ApiKeysScope;
 	initialData: ApiKeysResponse | undefined;
-	/** Period the SSR `initialData` was fetched for. */
-	initialPeriod: ApiKeyUsagePeriod;
+	/** Usage query the SSR `initialData` was fetched with. */
+	initialUsageQuery: ApiKeyUsageQuery;
 }
 
 type StatusFilter = "all" | "active" | "inactive";
@@ -207,6 +215,12 @@ function renderLastUsed(key: ApiKey) {
 	);
 }
 
+function managedKeyLabel(apiKey: { description: string }) {
+	return apiKey.description === ASSISTANT_KEY_DESCRIPTION
+		? "Autopilot"
+		: "Playground";
+}
+
 function ManagedPlaygroundTableRow({
 	apiKey,
 	statisticsUrl,
@@ -225,7 +239,7 @@ function ManagedPlaygroundTableRow({
 			<TableCell />
 			<TableCell>
 				<div className="flex items-center gap-2">
-					<span className="font-medium">Playground</span>
+					<span className="font-medium">{managedKeyLabel(apiKey)}</span>
 					<Badge variant="outline">Managed</Badge>
 				</div>
 			</TableCell>
@@ -277,15 +291,15 @@ function ManagedPlaygroundCard({
 	return (
 		<div className="border rounded-lg p-3 space-y-3">
 			<div className="flex items-start justify-between gap-3">
-				<div className="flex items-center gap-2">
-					<h3 className="font-medium text-sm">Playground</h3>
+				<div className="flex min-w-0 flex-wrap items-center gap-2">
+					<h3 className="font-medium text-sm">{managedKeyLabel(apiKey)}</h3>
 					<Badge variant="outline">Managed</Badge>
 					<StatusBadge status={apiKey.status} />
 				</div>
-				<Button variant="ghost" size="sm" asChild>
+				<Button variant="ghost" size="sm" className="shrink-0" asChild>
 					<Link href={statisticsUrl} prefetch={true}>
-						<BarChart3Icon className="mr-2 h-4 w-4" />
-						Statistics
+						<BarChart3Icon className="h-4 w-4 sm:mr-2" />
+						<span className="sr-only sm:not-sr-only">Statistics</span>
 					</Link>
 				</Button>
 			</div>
@@ -308,7 +322,7 @@ function ManagedPlaygroundCard({
 export function ApiKeysList({
 	scope,
 	initialData,
-	initialPeriod,
+	initialUsageQuery,
 }: ApiKeysListProps) {
 	const queryClient = useQueryClient();
 	const api = useApi();
@@ -323,7 +337,14 @@ export function ApiKeysList({
 		[pathname],
 	);
 	const isOrgScope = scope.type === "organization";
-	const period = parseApiKeyUsagePeriod(searchParams.get("period"));
+	const { timeZone } = useDisplayTimeZone();
+	const usageSelection = parseApiKeyUsageSelection({
+		period: searchParams.get("period"),
+		from: searchParams.get("from"),
+		to: searchParams.get("to"),
+	});
+	const period = usageSelection.period;
+	const usageQuery = apiKeyUsageQuery(usageSelection, timeZone);
 	const [statusFilter, setStatusFilter] = useState<StatusFilter>("active");
 	const [creatorFilter, setCreatorFilter] = useState<CreatorFilter>("all");
 	const [usageFilter, setUsageFilter] = useState<UsageFilter>("all");
@@ -332,6 +353,10 @@ export function ApiKeysList({
 	const [page, setPage] = useState(0);
 	const [selected, setSelected] = useState<Set<string>>(() => new Set());
 	const [reactivateKey, setReactivateKey] = useState<ApiKey | null>(null);
+	const [expiryDialogMode, setExpiryDialogMode] = useState<
+		"reactivate" | "expiry"
+	>("reactivate");
+	const maxLifetimeDays = selectedOrganization?.maxApiKeyLifetimeDays ?? null;
 	const [rollKey, setRollKey] = useState<ApiKey | null>(null);
 	const [renameKey, setRenameKey] = useState<ApiKey | null>(null);
 	const [now] = useState(() => new Date());
@@ -350,6 +375,9 @@ export function ApiKeysList({
 	const getIamRulesUrl = (key: ApiKey) =>
 		`/dashboard/${orgId}/${key.projectId}/api-keys/${key.id}/iam` as Route;
 
+	const getComplianceUrl = (key: ApiKey) =>
+		`/dashboard/${orgId}/${key.projectId}/api-keys/${key.id}/compliance` as Route;
+
 	const getStatisticsUrl = (key: ApiKey) =>
 		`/dashboard/${orgId}/${key.projectId}/api-keys/${key.id}` as Route;
 
@@ -360,12 +388,16 @@ export function ApiKeysList({
 		setPage(0);
 	};
 
-	const setPeriod = (next: ApiKeyUsagePeriod) => {
+	const setPeriod = (next: ApiKeyUsageSelection) => {
 		const params = new URLSearchParams(searchParams.toString());
-		if (next === "all") {
-			params.delete("period");
-		} else {
-			params.set("period", next);
+		params.delete("period");
+		params.delete("from");
+		params.delete("to");
+		if (next.period === "custom") {
+			params.set("from", next.from);
+			params.set("to", next.to);
+		} else if (next.period !== "all") {
+			params.set("period", next.period);
 		}
 		const query = params.toString();
 		resetView();
@@ -383,7 +415,7 @@ export function ApiKeysList({
 				query: {
 					...apiKeysScopeQuery(scope),
 					filter: creatorFilter,
-					period,
+					...usageQuery,
 				},
 			},
 		},
@@ -394,7 +426,7 @@ export function ApiKeysList({
 			refetchInterval: false,
 			// Only use initialData for the query the server rendered
 			...(creatorFilter === "all" &&
-				period === initialPeriod &&
+				isSameApiKeyUsageQuery(usageQuery, initialUsageQuery) &&
 				initialData && { initialData }),
 		},
 	);
@@ -425,6 +457,9 @@ export function ApiKeysList({
 		[data],
 	);
 	const planLimits = data?.planLimits;
+	const nonCompliantActiveKeys = allKeys.filter(
+		(key) => key.status === "active" && key.exceedsMaxLifetime,
+	);
 
 	const limitStatuses = useMemo(
 		() =>
@@ -614,11 +649,13 @@ export function ApiKeysList({
 	};
 
 	const toggleStatus = (key: ApiKey) => {
-		// Reactivating a key whose TTL has already passed requires a fresh future
+		// Reactivating a key whose TTL has already passed, or that exceeds the
+		// organization's maximum key lifetime, requires a fresh compliant
 		// expiration, so prompt for one instead of toggling directly.
 		if (key.status !== "active") {
 			const expiry = formatApiKeyExpiry(key.expiresAt);
-			if (expiry?.expired) {
+			if (expiry?.expired || key.exceedsMaxLifetime) {
+				setExpiryDialogMode("reactivate");
 				setReactivateKey(key);
 				return;
 			}
@@ -653,27 +690,31 @@ export function ApiKeysList({
 			return;
 		}
 
+		const reactivating = expiryDialogMode === "reactivate";
 		try {
 			await toggleKeyStatusAsync({
 				params: {
 					path: { id: reactivateKey.id },
 				},
-				body: {
-					status: "active",
-					expiresAt,
-				},
+				body: reactivating ? { status: "active", expiresAt } : { expiresAt },
 			});
 
 			invalidateApiKeys();
 			setReactivateKey(null);
 
-			toast({
-				title: "API Key Reactivated",
-				description: "The API key is active again with a new expiration.",
-			});
+			toast(
+				reactivating
+					? {
+							title: "API Key Reactivated",
+							description: "The API key is active again with a new expiration.",
+						}
+					: { title: "API key expiration updated." },
+			);
 		} catch (error) {
 			toast({
-				title: "Failed to reactivate API key.",
+				title: reactivating
+					? "Failed to reactivate API key."
+					: "Failed to update API key expiration.",
 				description: getApiErrorMessage(error, "Please try again."),
 				variant: "destructive",
 			});
@@ -945,16 +986,38 @@ export function ApiKeysList({
 
 	const renderExpiry = (key: ApiKey) => {
 		const expiry = formatApiKeyExpiry(key.expiresAt);
+		const lifetimeBadge = key.exceedsMaxLifetime ? (
+			<Tooltip>
+				<TooltipTrigger asChild>
+					<Badge
+						variant="outline"
+						className="mt-1 border-amber-500/50 text-amber-700 dark:text-amber-400 text-xs"
+					>
+						Exceeds max lifetime
+					</Badge>
+				</TooltipTrigger>
+				<TooltipContent>
+					<p>
+						{expiry ? "Expires later" : "Never expires, later"} than your
+						organization's {maxLifetimeDays}-day maximum key lifetime allows. It
+						keeps working; set a compliant expiration.
+					</p>
+				</TooltipContent>
+			</Tooltip>
+		) : null;
 		if (!expiry) {
-			return null;
+			return lifetimeBadge;
 		}
 
 		return (
-			<div
-				className={`text-xs ${expiry.expired ? "text-destructive" : "text-muted-foreground"}`}
-			>
-				{expiry.expired ? "Expired" : "Expires"} {expiry.label}
-			</div>
+			<>
+				<div
+					className={`text-xs ${expiry.expired ? "text-destructive" : "text-muted-foreground"}`}
+				>
+					{expiry.expired ? "Expired" : "Expires"} {expiry.label}
+				</div>
+				{lifetimeBadge}
+			</>
 		);
 	};
 
@@ -1025,6 +1088,17 @@ export function ApiKeysList({
 						Manage IAM Rules
 					</Link>
 				</DropdownMenuItem>
+				{(selectedOrganization?.role === "owner" ||
+					selectedOrganization?.role === "admin") &&
+				(hasEnterpriseFeature(selectedOrganization, "compliance") ||
+					key.providerCompliancePolicy) ? (
+					<DropdownMenuItem asChild>
+						<Link href={getComplianceUrl(key)}>
+							<Shield className="mr-2 h-4 w-4" />
+							Manage Compliance
+						</Link>
+					</DropdownMenuItem>
+				) : null}
 				<DropdownMenuSeparator />
 				<DropdownMenuItem onClick={() => setRenameKey(key)}>
 					<PencilIcon className="mr-2 h-4 w-4" />
@@ -1034,6 +1108,17 @@ export function ApiKeysList({
 					<PowerIcon className="mr-2 h-4 w-4" />
 					{key.status === "active" ? "Deactivate" : "Activate"} Key
 				</DropdownMenuItem>
+				{key.status === "active" && key.exceedsMaxLifetime ? (
+					<DropdownMenuItem
+						onClick={() => {
+							setExpiryDialogMode("expiry");
+							setReactivateKey(key);
+						}}
+					>
+						<CalendarClockIcon className="mr-2 h-4 w-4" />
+						Set Expiration
+					</DropdownMenuItem>
+				) : null}
 				<DropdownMenuItem onClick={() => setRollKey(key)}>
 					<RefreshCwIcon className="mr-2 h-4 w-4" />
 					Roll Key
@@ -1117,7 +1202,7 @@ export function ApiKeysList({
 		</Badge>
 	);
 
-	const usageLabel = apiKeyUsagePeriodLabel(period);
+	const usageLabel = apiKeyUsageSelectionLabel(usageSelection);
 
 	return (
 		<div className="space-y-3">
@@ -1240,7 +1325,10 @@ export function ApiKeysList({
 							className="h-8 w-full pl-8 md:w-48"
 						/>
 					</div>
-					<ApiKeyUsagePeriodSelect value={period} onChange={setPeriod} />
+					<ApiKeyUsagePeriodSelect
+						value={usageSelection}
+						onChange={setPeriod}
+					/>
 				</div>
 			</div>
 
@@ -1256,6 +1344,17 @@ export function ApiKeysList({
 							Limit reached — contact us at contact@llmgateway.io to unlock more
 						</span>
 					)}
+				</div>
+			)}
+
+			{nonCompliantActiveKeys.length > 0 && (
+				<div className="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm text-amber-800 dark:text-amber-300">
+					{formatNumber(nonCompliantActiveKeys.length)} active{" "}
+					{nonCompliantActiveKeys.length === 1 ? "key expires" : "keys expire"}{" "}
+					later than your organization's {maxLifetimeDays}-day maximum key
+					lifetime allows, or never.{" "}
+					{nonCompliantActiveKeys.length === 1 ? "It keeps" : "They keep"}{" "}
+					working; set a compliant expiration from the key's menu.
 				</div>
 			)}
 
@@ -1612,6 +1711,8 @@ export function ApiKeysList({
 
 			<ReactivateApiKeyDialog
 				apiKey={reactivateKey}
+				maxLifetimeDays={maxLifetimeDays}
+				mode={expiryDialogMode}
 				open={reactivateKey !== null}
 				onOpenChange={(open) => {
 					if (!open) {

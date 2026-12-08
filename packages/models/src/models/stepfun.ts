@@ -2,6 +2,34 @@ import type { ModelDefinition } from "@/models.js";
 
 export const stepfunModels = [
 	{
+		id: "step-5",
+		name: "Step 5",
+		description:
+			"StepFun's flagship sparse MoE reasoning model (600B total, 27B active) for agentic work, with image understanding and a 1M-token context window.",
+		family: "stepfun",
+		releasedAt: new Date("2026-11-30"),
+		providers: [
+			{
+				providerId: "together-ai",
+				externalId: "stepfun-ai/Step-5",
+				inputPrice: "1e-6",
+				cachedInputPrice: "0.1e-6",
+				outputPrice: "2.7e-6",
+				requestPrice: "0",
+				minCacheableTokens: 2048,
+				contextSize: 1048576,
+				maxOutput: 943718,
+				streaming: true,
+				reasoning: true,
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
 		id: "step-5-preview",
 		name: "Step 5 Preview",
 		description:
@@ -12,9 +40,11 @@ export const stepfunModels = [
 			{
 				providerId: "tencent",
 				externalId: "step-5-preview",
+				deprecatedAt: new Date("2026-12-07"),
+				deactivatedAt: new Date("2027-01-02T16:00:00Z"),
 				inputPrice: "1e-6",
 				outputPrice: "2.7e-6",
-				cachedInputPrice: "0.05e-6",
+				cachedInputPrice: "0.1e-6",
 				requestPrice: "0",
 				contextSize: 1000000,
 				maxOutput: 65536,
@@ -32,7 +62,7 @@ export const stepfunModels = [
 		id: "step-3.7-flash",
 		name: "Step 3.7 Flash",
 		description:
-			"StepFun's high-efficiency multimodal MoE model (196B language backbone, ~11B active) with native image and video understanding.",
+			"StepFun's high-efficiency multimodal MoE model (196B language backbone, ~11B active) with native image understanding.",
 		family: "stepfun",
 		releasedAt: new Date("2026-05-28"),
 		providers: [

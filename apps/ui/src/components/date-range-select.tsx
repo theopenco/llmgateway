@@ -129,6 +129,12 @@ const RELATIVE_TIME_OPTIONS: RelativeTimeOption[] = [
 	},
 ];
 
+export function getRelativeTimeRange(value: string): DateRange | undefined {
+	return RELATIVE_TIME_OPTIONS.find(
+		(option) => option.value === value,
+	)?.getRange();
+}
+
 interface DateRangeSelectProps {
 	value?: string;
 	onChange: (value: string, range: DateRange) => void;
@@ -195,7 +201,9 @@ export function DateRangeSelect({
 						autoFocus
 						value={search}
 						onChange={(e) => setSearch(e.target.value)}
-						className="h-8 rounded-none border-0 border-b-2 border-primary bg-transparent px-0 shadow-none focus-visible:ring-0"
+						placeholder="Search ranges"
+						aria-label="Search time ranges"
+						className="h-8 rounded-none border-0 border-b-2 border-primary bg-transparent px-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
 					/>
 				</div>
 				<div className="max-h-72 overflow-y-auto pb-1">

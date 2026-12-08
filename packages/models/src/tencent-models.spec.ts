@@ -20,7 +20,7 @@ describe("Tencent Singapore catalogue", () => {
 		["kimi-k2.8-preview", "1e-6", "4e-6", "0.25e-6"],
 		["mimo-v2.6-pro", "0.435e-6", "0.87e-6", "0.0036e-6"],
 		["mimo-v2.6-flash", "0.14e-6", "0.28e-6", "0.0028e-6"],
-		["step-5-preview", "1e-6", "2.7e-6", "0.05e-6"],
+		["step-5-preview", "1e-6", "2.7e-6", "0.1e-6"],
 	])(
 		"uses Singapore token rates for %s",
 		(id, inputPrice, outputPrice, cachedInputPrice) => {
@@ -37,6 +37,9 @@ describe("Tencent Singapore catalogue", () => {
 			"deepseek-v4-pro-202606",
 		);
 		expect(tencentMapping("deepseek-v4-flash")?.externalId).toBe(
+			"deepseek-v4-flash-202605",
+		);
+		expect(tencentMapping("deepseek-v4-flash-0731")?.externalId).toBe(
 			"deepseek-v4-flash-202605",
 		);
 	});
@@ -146,5 +149,17 @@ describe("Tencent sampling metadata", () => {
 			"tool_choice",
 			"reasoning_effort",
 		]);
+	});
+});
+
+describe("Tencent hy3 decommission", () => {
+	it("deactivates only the TokenHub mapping at Beijing midnight 2026-12-30", () => {
+		const hy3 = catalogue.find((model) => model.id === "hy3");
+		const novita = hy3?.providers.find((m) => m.providerId === "novita");
+		expect(tencentMapping("hy3")?.deactivatedAt?.toISOString()).toBe(
+			"2026-12-29T16:00:00.000Z",
+		);
+		expect(novita).toBeDefined();
+		expect(novita && "deactivatedAt" in novita).toBe(false);
 	});
 });

@@ -208,6 +208,11 @@ function DealStrip({ detail, m }: { detail: CrmAccountDetail; m: Mutations }) {
 					onChange={(e) => setDeal(e.target.value.replace(/[^\d.]/g, ""))}
 					onBlur={() => {
 						const next = deal ? Number(deal) : null;
+						if (next !== null && !Number.isFinite(next)) {
+							toast.error("Enter a valid amount");
+							setDeal(a.dealValue?.toString() ?? "");
+							return;
+						}
 						if (next !== a.dealValue) {
 							m.update.mutate({ ...path, body: { dealValue: next } });
 						}
@@ -521,18 +526,22 @@ function ActivityFeed({
 										) : null}
 										{item.a.subject}
 									</p>
-									<button
-										type="button"
-										aria-label="Delete"
-										onClick={() =>
-											m.deleteActivity.mutate({
-												params: { path: { activityId: item.a.id } },
-											})
-										}
-										className="opacity-0 transition group-hover:opacity-100"
-									>
-										<Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-rose-600" />
-									</button>
+									{/* An inquiry's follow-up is its record of being answered;
+									    the API refuses to delete it. */}
+									{item.a.externalRef?.startsWith("lead:") ? null : (
+										<button
+											type="button"
+											aria-label="Delete"
+											onClick={() =>
+												m.deleteActivity.mutate({
+													params: { path: { activityId: item.a.id } },
+												})
+											}
+											className="opacity-0 transition group-hover:opacity-100"
+										>
+											<Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-rose-600" />
+										</button>
+									)}
 								</div>
 								{item.a.body ? (
 									<p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">
@@ -967,8 +976,11 @@ function UsagePanel({ detail }: { detail: CrmAccountDetail }) {
 					Top models · 30d
 				</p>
 				<ul>
-					{detail.usage.topModels.map((mdl) => {
-						const max = detail.usage.topModels[0]?.requests ?? 1;
+					{detail.usage.topModels.map((mdl, _index, topModels) => {
+						const max = Math.max(
+							1,
+							...topModels.map((model) => Number(model.requests)),
+						);
 						return (
 							<li
 								key={`${mdl.provider}/${mdl.model}`}
@@ -1293,7 +1305,7 @@ export function CrmAccountView({ id }: { id: string }) {
 
 			<DealStrip detail={data} m={m} />
 
-			<div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
+			<div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
 				<Tabs defaultValue="activity" className="min-w-0">
 					<TabsList>
 						<TabsTrigger value="activity">Activity</TabsTrigger>

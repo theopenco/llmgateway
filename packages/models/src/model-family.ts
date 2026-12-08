@@ -7,11 +7,16 @@ import { getProviderDefinition } from "./providers.js";
  * map and fall back to the provider definition, then the slug.
  */
 const MODEL_FAMILY_LABELS: Record<string, string> = {
+	"aleph-alpha": "Aleph Alpha",
 	alibaba: "Alibaba",
+	amazon: "Amazon",
 	anthropic: "Anthropic",
 	atlascloud: "AtlasCloud",
+	luma: "Luma",
 	"black-forest-labs": "Black Forest Labs",
 	bytedance: "ByteDance",
+	recraft: "Recraft",
+	canopylabs: "Canopy Labs",
 	deepseek: "DeepSeek",
 	elevenlabs: "ElevenLabs",
 	google: "Google",
@@ -23,7 +28,6 @@ const MODEL_FAMILY_LABELS: Record<string, string> = {
 	nvidia: "NVIDIA",
 	openai: "OpenAI",
 	perplexity: "Perplexity",
-	reve: "Reve",
 	sakana: "Sakana AI",
 	xai: "xAI",
 	xiaomi: "Xiaomi",

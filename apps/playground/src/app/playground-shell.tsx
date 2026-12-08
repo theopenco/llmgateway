@@ -8,6 +8,7 @@ import { LoungeLandingSections } from "@/components/seo/lounge-landing-sections"
 import { PlaygroundSeoSection } from "@/components/seo/playground-seo-section";
 import { CHAT_CONTEXT_COOKIE } from "@/lib/constants";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { isChatPickerModel } from "@/lib/model-studio";
 import { findFallbackOrganization } from "@/lib/organization-fallback";
 import { fetchServerData } from "@/lib/server-api";
 
@@ -71,13 +72,36 @@ export async function renderPlaygroundShell({
 	const modelsPromise = fetchModels();
 	const providersPromise = fetchProviders();
 
+	// The chat-org lookup is independent of the org/plan lookups below, and the
+	// plan-redirect path re-runs this same request with an orgId anyway, so
+	// sequencing it after the redirect check saved nothing. fetchServerData
+	// never rejects, so an abandoned promise on the redirect path is harmless.
+	const chatOrgPromise = fetchServerData("GET", "/playground/chat-org");
+
+	// Personal context (no orgId): the projects list hangs off the chat org, so
+	// chain it to start the moment the chat org resolves instead of after every
+	// other await in this component.
+	const chatProjectsPromise = orgId
+		? null
+		: chatOrgPromise.then((data) =>
+				data && typeof data === "object" && "organizationId" in data
+					? fetchServerData("GET", "/orgs/{id}/projects", {
+							params: {
+								path: {
+									id: (data as { organizationId: string }).organizationId,
+								},
+							},
+						})
+					: null,
+			);
+
 	const shouldCheckChatPlan =
 		!orgId && !orgShareView && !cookieStore.get(CHAT_CONTEXT_COOKIE);
 
 	// /orgs, the chat-plan status, and the orgId-scoped projects list are
 	// mutually independent (the projects fetch only happens with an orgId, the
-	// plan check only without one), so resolve them in one round trip. Only the
-	// chat-org fetch below must stay sequenced after the plan-redirect check.
+	// plan check only without one), so resolve them in one round trip, next to
+	// the chat-org fetch already in flight.
 	const [initialOrganizationsData, chatPlanStatusData, eagerProjectsData] =
 		await Promise.all([
 			fetchServerData("GET", "/orgs"),
@@ -143,7 +167,7 @@ export async function renderPlaygroundShell({
 	// (selectedOrganization === null): generation, billing, and top-ups all run
 	// under it. It is created on demand and never appears in the org switcher,
 	// which lists real dashboard orgs for shared-chat views only.
-	const chatOrgData = await fetchServerData("GET", "/playground/chat-org");
+	const chatOrgData = await chatOrgPromise;
 	const chatOrg =
 		chatOrgData &&
 		typeof chatOrgData === "object" &&
@@ -186,25 +210,16 @@ export async function renderPlaygroundShell({
 		selectedOrganization?.id ?? chatOrg?.organizationId ?? null;
 
 	if (!initialProjectsData && projectOrgId) {
-		try {
-			initialProjectsData = (await fetchServerData(
-				"GET",
-				"/orgs/{id}/projects",
-				{
-					params: {
-						path: {
-							id: projectOrgId,
-						},
+		// The chained personal-context fetch covers the common path; the direct
+		// fetch remains for the rare retry (an orgId-scoped fetch that failed).
+		initialProjectsData = (await (chatProjectsPromise ??
+			fetchServerData("GET", "/orgs/{id}/projects", {
+				params: {
+					path: {
+						id: projectOrgId,
 					},
 				},
-			)) as { projects: Project[] };
-		} catch (error) {
-			console.warn(
-				"Failed to fetch projects for organization:",
-				projectOrgId,
-				error,
-			);
-		}
+			}))) as { projects: Project[] } | null;
 	}
 
 	const projects = (initialProjectsData?.projects ?? []) as Project[];
@@ -263,13 +278,7 @@ export async function renderPlaygroundShell({
 					!cookieStore.has("better-auth.session_token") &&
 					!cookieStore.has("__Secure-better-auth.session_token")
 				}
-				models={models.filter(
-					(m) =>
-						!m.output?.includes("embedding") &&
-						!m.output?.includes("rerank") &&
-						!m.output?.includes("decision") &&
-						!m.output?.includes("search"),
-				)}
+				models={models.filter(isChatPickerModel)}
 				providers={providers}
 				organizations={organizations}
 				selectedOrganization={selectedOrganization}
