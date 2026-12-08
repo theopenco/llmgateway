@@ -787,6 +787,8 @@ function CapabilitiesFields({
 	onCapabilitiesChange,
 	toolChoices,
 	onToolChoicesChange,
+	inlineImages,
+	onInlineImagesChange,
 	reasoningEfforts,
 	onReasoningEffortsChange,
 	webSearchFormat,
@@ -799,6 +801,8 @@ function CapabilitiesFields({
 	onCapabilitiesChange: (capabilities: Record<CapabilityKey, boolean>) => void;
 	toolChoices: ToolChoiceModeOption[];
 	onToolChoicesChange: (toolChoices: ToolChoiceModeOption[]) => void;
+	inlineImages: boolean;
+	onInlineImagesChange: (inlineImages: boolean) => void;
 	reasoningEfforts: ReasoningEffortOption[];
 	onReasoningEffortsChange: (reasoningEfforts: ReasoningEffortOption[]) => void;
 	webSearchFormat: WebSearchFormatOption | null;
@@ -826,6 +830,25 @@ function CapabilitiesFields({
 					</label>
 				))}
 			</div>
+			{!decisions && capabilities.vision ? (
+				<label className="border-border flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-sm">
+					<span className="space-y-0.5">
+						<span className="block">Inline images only</span>
+						<span className="text-muted-foreground block text-xs">
+							Turn on if your endpoint cannot fetch image URLs. The gateway
+							downloads them and sends data URLs instead. Preflight turns it on
+							when the image URL probe fails.
+						</span>
+					</span>
+					<Switch
+						checked={inlineImages}
+						disabled={disabled}
+						data-testid={`${testIdPrefix}inline-images`}
+						aria-label="Inline images only"
+						onCheckedChange={onInlineImagesChange}
+					/>
+				</label>
+			) : null}
 			{!decisions && capabilities.tools ? (
 				<div className="space-y-1 pt-1">
 					<Label className="text-muted-foreground text-xs">
@@ -1068,6 +1091,7 @@ export function RegisterModelDialog({
 	const [toolChoices, setToolChoices] = useState<ToolChoiceModeOption[]>([
 		...TOOL_CHOICE_MODES,
 	]);
+	const [inlineImages, setInlineImages] = useState(false);
 	const [webSearchFormat, setWebSearchFormat] =
 		useState<WebSearchFormatOption>("web_search_options");
 	const sortedProviderIds = [...providerIds].sort();
@@ -1176,6 +1200,7 @@ export function RegisterModelDialog({
 				supportedToolChoices: capabilities.tools
 					? toolChoicePayload(toolChoices)
 					: null,
+				requiresBase64Images: capabilities.vision && inlineImages,
 				reasoningEfforts:
 					capabilities.reasoning && reasoningEfforts.length > 0
 						? reasoningEfforts
@@ -1568,6 +1593,11 @@ export function RegisterModelDialog({
 						toolChoices={toolChoices}
 						onToolChoicesChange={(next) => {
 							setToolChoices(next);
+							resetVerification();
+						}}
+						inlineImages={inlineImages}
+						onInlineImagesChange={(next) => {
+							setInlineImages(next);
 							resetVerification();
 						}}
 						reasoningEfforts={reasoningEfforts}
@@ -1981,6 +2011,9 @@ export function EditModelDialog({
 	const [toolChoices, setToolChoices] = useState<ToolChoiceModeOption[]>(
 		toolChoiceSelection(proposed.supportedToolChoices),
 	);
+	const [inlineImages, setInlineImages] = useState(
+		proposed.requiresBase64Images,
+	);
 	const [webSearchFormat, setWebSearchFormat] =
 		useState<WebSearchFormatOption | null>(proposed.webSearchFormat ?? null);
 	const [maxRpm, setMaxRpm] = useState(
@@ -2018,6 +2051,7 @@ export function EditModelDialog({
 			(proposed.reasoningEfforts ?? []) as ReasoningEffortOption[],
 		);
 		setToolChoices(toolChoiceSelection(proposed.supportedToolChoices));
+		setInlineImages(proposed.requiresBase64Images);
 		setWebSearchFormat(proposed.webSearchFormat ?? null);
 		setMaxRpm(proposed.maxRpm ? String(proposed.maxRpm) : "");
 		setMaxRpd(proposed.maxRpd ? String(proposed.maxRpd) : "");
@@ -2034,6 +2068,7 @@ export function EditModelDialog({
 		supportedToolChoices: capabilities.tools
 			? toolChoicePayload(toolChoices)
 			: null,
+		requiresBase64Images: capabilities.vision && inlineImages,
 		reasoningEfforts:
 			capabilities.reasoning && reasoningEfforts.length > 0
 				? reasoningEfforts
@@ -2275,6 +2310,11 @@ export function EditModelDialog({
 						toolChoices={toolChoices}
 						onToolChoicesChange={(next) => {
 							setToolChoices(next);
+							resetVerification();
+						}}
+						inlineImages={inlineImages}
+						onInlineImagesChange={(next) => {
+							setInlineImages(next);
 							resetVerification();
 						}}
 						reasoningEfforts={reasoningEfforts}
