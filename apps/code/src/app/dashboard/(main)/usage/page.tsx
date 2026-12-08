@@ -1,7 +1,7 @@
 "use client";
 
 import UsageOverview from "@/app/dashboard/components/UsageOverview";
-import { usePlans } from "@/app/dashboard/plans";
+import { usePlans, getCycleCarriedIn } from "@/app/dashboard/plans";
 import { useDevPlanStatus } from "@/app/dashboard/useDevPlanStatus";
 
 export default function UsagePage() {
@@ -37,6 +37,7 @@ export default function UsagePage() {
 				renewalRollover={parseFloat(
 					devPlanStatus.devPlanRenewalRollover ?? "0",
 				)}
+				carriedIn={getCycleCarriedIn(plans, devPlanStatus)}
 				premiumCreditsUsed={premiumCreditsUsed}
 				premiumWeeklyLimit={premiumWeeklyLimit}
 				premiumWeekResetsAt={devPlanStatus.devPlanPremiumWeekResetsAt ?? null}

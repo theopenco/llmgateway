@@ -8,6 +8,7 @@ import { useEffect } from "react";
 
 import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
+import { formatUsd } from "@/lib/utils";
 
 import {
 	formatBucketLabel,
@@ -47,6 +48,8 @@ interface UsageOverviewProps {
 	creditsUsed: number;
 	creditsLimit: number;
 	renewalRollover: number;
+	// Carry-over or upgrade rollover already included in creditsLimit.
+	carriedIn: number;
 	premiumCreditsUsed: number;
 	premiumWeeklyLimit: number;
 	premiumWeekResetsAt: string | null;
@@ -104,6 +107,7 @@ export default function UsageOverview({
 	creditsUsed,
 	creditsLimit,
 	renewalRollover,
+	carriedIn,
 	premiumCreditsUsed,
 	premiumWeeklyLimit,
 	premiumWeekResetsAt,
@@ -314,6 +318,7 @@ export default function UsageOverview({
 					limit: creditsLimit,
 					resetsAt: cancelledAtPeriodEnd ? null : renewAt,
 					carryOver: cancelledAtPeriodEnd ? undefined : renewalRollover,
+					carriedIn,
 					exhaustedMessage: paygAvailable
 						? "Allowance reached — pay-as-you-go overflow is active, so requests keep flowing from your credits balance below."
 						: paygEnabled
@@ -365,7 +370,7 @@ export default function UsageOverview({
 					value={`$${creditsUsed.toFixed(2)}`}
 					hint={
 						creditsLimit > 0
-							? `of $${creditsLimit.toFixed(0)} allowance`
+							? `of ${formatUsd(creditsLimit)} allowance`
 							: undefined
 					}
 					icon={Coins}
