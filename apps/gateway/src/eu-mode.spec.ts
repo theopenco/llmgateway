@@ -19,22 +19,55 @@ describe("EU gateway mode", () => {
 	const realFetch = globalThis.fetch;
 	let upstreamUrls: string[] = [];
 	let upstreamBodies: Record<string, unknown>[] = [];
+	let upstreamAuthorizations: (string | null)[] = [];
 
 	beforeEach(async () => {
 		upstreamUrls = [];
 		upstreamBodies = [];
+		upstreamAuthorizations = [];
 		vi.stubGlobal(
 			"fetch",
 			async (input: string | URL | Request, init?: RequestInit) => {
 				const url =
 					input instanceof Request ? input.url : new URL(input).toString();
-				if (!new URL(url).hostname.endsWith(".amazonaws.com")) {
+				const { hostname } = new URL(url);
+				const hetzner = hostname === "inference.hetzner.com";
+				if (!hetzner && !hostname.endsWith(".amazonaws.com")) {
 					return await realFetch(input, init);
 				}
 				upstreamUrls.push(url);
 				upstreamBodies.push(
 					JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
 				);
+				upstreamAuthorizations.push(
+					new Headers(init?.headers).get("authorization"),
+				);
+				if (hetzner) {
+					return new Response(
+						JSON.stringify({
+							id: "chatcmpl-eu-1",
+							object: "chat.completion",
+							created: 1765200000,
+							model: "zai-org/GLM-5.3",
+							choices: [
+								{
+									index: 0,
+									message: {
+										role: "assistant",
+										content: "Hallo aus Falkenstein",
+									},
+									finish_reason: "stop",
+								},
+							],
+							usage: {
+								prompt_tokens: 9,
+								completion_tokens: 4,
+								total_tokens: 13,
+							},
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					);
+				}
 				return new Response(
 					JSON.stringify({
 						id: "msg_eu_1",
@@ -248,6 +281,50 @@ describe("EU gateway mode", () => {
 		expect(new URL(upstreamUrls[0]).hostname).toMatch(
 			/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
 		);
+	});
+
+	test.each(["hetzner/glm-5.3", "glm-5.3"])(
+		"serves %s with a customer's Hetzner key",
+		async (model) => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await harness.setProjectMode("api-keys");
+			await db.insert(tables.providerKey).values({
+				id: "eu-hetzner-key-id",
+				...encryptProviderKeyForStorage(
+					"hetzner-byok-token",
+					"eu-hetzner-key-id",
+					"org-id",
+				),
+				provider: "hetzner",
+				organizationId: "org-id",
+			});
+			const res = await chat(model);
+			expect(res.status).toBe(200);
+			expect(upstreamUrls).toEqual([
+				"https://inference.hetzner.com/v1/chat/completions",
+			]);
+			expect(upstreamAuthorizations).toEqual(["Bearer hetzner-byok-token"]);
+
+			const [log] = await waitForLogs(1);
+			expect(log.usedProvider).toBe("hetzner");
+			expect(log.gatewayRegion).toBe("eu");
+			expect(log.inferenceLocation).toBe("eu");
+		},
+	);
+
+	test("serves Hetzner with the managed key", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		vi.stubEnv("LLM_HETZNER_API_KEY", "hetzner-managed-token");
+		await harness.setProjectMode("credits");
+		const res = await chat("hetzner/glm-5.3");
+		expect(res.status).toBe(200);
+		expect(upstreamUrls).toEqual([
+			"https://inference.hetzner.com/v1/chat/completions",
+		]);
+		expect(upstreamAuthorizations).toEqual(["Bearer hetzner-managed-token"]);
+
+		const [log] = await waitForLogs(1);
+		expect(log.inferenceLocation).toBe("eu");
 	});
 
 	test("routes /v1/messages only to the EU deployment", async () => {
