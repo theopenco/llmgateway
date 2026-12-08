@@ -146,6 +146,8 @@ export async function isDecidingClassifierAvailable(options: {
 interface ContentFilterRunOptions {
 	/** Whether the organization's policy permits OpenAI (image delegation). */
 	imagesAllowed: boolean;
+	/** False when an admin turned image moderation off: images skip it by design. */
+	moderateImages?: boolean;
 	/** What the internal classifier reads. Defaults to the whole conversation. */
 	internalScope?: ContentFilterInternalScope;
 	/** What OpenAI moderation reads of the text. Defaults to the latest turn. */
@@ -156,9 +158,9 @@ interface ContentFilterRunOptions {
  * Run one classifier over a request's content.
  *
  * Jev and the internal classifier are text-only, so image parts are moderated
- * through OpenAI and merged in — but only when `imagesAllowed` says image
- * delegation is on, the organization's compliance policy permits OpenAI, and
- * a credential exists.
+ * through OpenAI and merged in — but only when image moderation is on, the
+ * organization's compliance policy permits OpenAI (`imagesAllowed`), and a
+ * credential exists.
  * Without that, such a request carries no image coverage at all rather than
  * silently sending image data to a provider the policy excluded.
  */
@@ -202,10 +204,12 @@ async function runClassifierChecks(
 
 	// The image delegation runs alongside the text check, not after it, so a
 	// request with images waits for the slower of the two rather than both.
+	const moderateImages =
+		options.moderateImages !== false &&
+		buildOpenAIContentFilterImageInputs(messages).length > 0;
 	const [text, image] = await Promise.all([
 		runTextCheck(classifier, messages, context, requestSignal, options),
-		options.imagesAllowed &&
-		buildOpenAIContentFilterImageInputs(messages).length > 0
+		moderateImages && options.imagesAllowed
 			? runImageCheck(messages, context, requestSignal)
 			: null,
 	]);
@@ -220,7 +224,14 @@ async function runClassifierChecks(
 	};
 
 	if (!image) {
-		return { ...textResult, ...timings, classifier };
+		return {
+			...textResult,
+			...timings,
+			classifier,
+			// Images that should be moderated but cannot be (policy excludes
+			// OpenAI, or no credential) leave the check incomplete.
+			...(moderateImages ? { partialModerationFailed: true } : {}),
+		};
 	}
 	const { durationMs: imageDurationMs, ...imageResult } = image;
 
@@ -301,7 +312,8 @@ export async function evaluateContentFilterWithClassifiers(options: {
 			context,
 			signal,
 			{
-				imagesAllowed: options.imagesAllowed && plan.moderateImages,
+				imagesAllowed: options.imagesAllowed,
+				moderateImages: plan.moderateImages,
 				internalScope: plan.internalScope,
 				openaiScope: plan.openaiScope,
 			},
@@ -362,7 +374,8 @@ export async function runShadowContentFilters(
 				context,
 				undefined,
 				{
-					imagesAllowed: options.imagesAllowed && plan.moderateImages,
+					imagesAllowed: options.imagesAllowed,
+					moderateImages: plan.moderateImages,
 					internalScope: plan.internalScope,
 					openaiScope: plan.openaiScope,
 				},
