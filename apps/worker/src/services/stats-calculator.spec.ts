@@ -19,6 +19,7 @@ import {
 	apiKey,
 	eq,
 	and,
+	inArray,
 	user,
 	getTableColumns,
 	sql,
@@ -36,7 +37,6 @@ import {
 	backfillHistoryIfNeeded,
 	initializeMinuteRecovery,
 	backfillHourlyHistoryIfNeeded,
-	resetHourlyHistoryState,
 	resetMinuteWriteCache,
 } from "./stats-calculator.js";
 
@@ -47,7 +47,6 @@ describe("stats-calculator", () => {
 	beforeEach(async () => {
 		// Mock Date to have consistent time-based tests
 		vi.setSystemTime(mockDate);
-		resetHourlyHistoryState();
 		resetMinuteWriteCache();
 
 		// Clean up test data before each test
@@ -2962,6 +2961,82 @@ describe("stats-calculator", () => {
 			await calculateHourlyHistory();
 			expect(await elections()).toHaveLength(1);
 		});
+
+		const insertRoutedLog = (id: string, createdAt: Date) =>
+			db.insert(log).values({
+				id,
+				requestId: `req-${id}`,
+				organizationId: "org-1",
+				projectId: "proj-1",
+				apiKeyId: "key-1",
+				duration: 1000,
+				requestedModel: "gpt-4",
+				usedModel: "openai/gpt-4",
+				usedProvider: "openai",
+				responseSize: 100,
+				mode: "credits",
+				usedMode: "credits",
+				createdAt,
+				routingMetadata: {
+					selectionReason: "weighted-score",
+					availableProviders: ["openai", "anthropic"],
+				},
+			});
+
+		it("honours a recent refresh persisted by another process", async () => {
+			await insertRoutedLog("log-1", new Date("2024-01-01T12:29:00.000Z"));
+			const currentHour = new Date("2024-01-01T12:00:00.000Z");
+			const refreshedAt = new Date("2024-01-01T12:28:00.000Z");
+			await db.insert(aggregationProgress).values([
+				{ job: "routing", bucketTimestamp: currentHour, refreshedAt },
+				{ job: "content-filter", bucketTimestamp: currentHour, refreshedAt },
+			]);
+			const elections = () => db.select().from(routingElectionHourly);
+
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(0);
+
+			vi.setSystemTime(new Date("2024-01-01T12:33:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(1);
+		});
+
+		it("runs the closed hour's diagnostics once, after it settles", async () => {
+			const previousHour = new Date("2024-01-01T11:00:00.000Z");
+			await insertRoutedLog("log-1", new Date("2024-01-01T11:50:00.000Z"));
+			const elections = () =>
+				db
+					.select()
+					.from(routingElectionHourly)
+					.where(eq(routingElectionHourly.hourTimestamp, previousHour));
+			const diagnosticsProgress = () =>
+				db
+					.select()
+					.from(aggregationProgress)
+					.where(
+						and(
+							eq(aggregationProgress.bucketTimestamp, previousHour),
+							inArray(aggregationProgress.job, ["routing", "content-filter"]),
+						),
+					);
+
+			vi.setSystemTime(new Date("2024-01-01T12:02:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(0);
+			expect(await diagnosticsProgress()).toHaveLength(0);
+
+			vi.setSystemTime(new Date("2024-01-01T12:05:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(1);
+			const progress = await diagnosticsProgress();
+			expect(progress).toHaveLength(2);
+			expect(progress.every((row) => row.finalizedAt !== null)).toBe(true);
+
+			await db.delete(routingElectionHourly);
+			vi.setSystemTime(new Date("2024-01-01T12:06:00.000Z"));
+			await calculateHourlyHistory();
+			expect(await elections()).toHaveLength(0);
+		});
 	});
 
 	describe("calculateAggregatedStatistics row churn", () => {
@@ -3261,7 +3336,6 @@ describe("stats-calculator", () => {
 			expect(before).toHaveLength(6);
 			expect(before.every((row) => row.finalizedAt !== null)).toBe(true);
 			vi.setSystemTime(new Date("2024-01-01T12:31:00Z"));
-			resetHourlyHistoryState();
 			await backfillHourlyHistoryIfNeeded();
 			expect(
 				await db

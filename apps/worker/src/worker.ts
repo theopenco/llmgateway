@@ -184,6 +184,7 @@ const MODEL_STATS_BYOK_ERRORS_BACKFILL_LOCK_KEY =
 const TENANT_STATS_BYOK_SPLIT_BACKFILL_LOCK_KEY =
 	"tenant_stats_byok_split_backfill";
 const PROJECT_STATS_LOCK_KEY = "project_stats_refresh";
+const HOURLY_HISTORY_LOCK_KEY = "hourly_history";
 const LOCK_DURATION_MINUTES = 5;
 const MODEL_SYNC_LOCK_WAIT_MS = LOCK_DURATION_MINUTES * 60 * 1000;
 // LLM SDK: emit a wallet.low_balance webhook when a wallet's balance
@@ -2565,6 +2566,21 @@ async function runBatchProcessLoop() {
 	}
 }
 
+// The hourly pass rescans `log` for its diagnostics. During a rollout the old
+// replica finishes its pass while the new one starts, so take a lease to keep
+// them from scanning the same hour at once; a skipped pass runs next minute.
+async function calculateHourlyHistoryExclusive() {
+	const leaseId = await acquireLease(HOURLY_HISTORY_LOCK_KEY);
+	if (!leaseId) {
+		return;
+	}
+	try {
+		await calculateHourlyHistory();
+	} finally {
+		await releaseLease(leaseId);
+	}
+}
+
 async function runMinutelyHistoryLoop() {
 	activeLoops++;
 	logger.info(
@@ -2583,7 +2599,7 @@ async function runMinutelyHistoryLoop() {
 		}
 
 		try {
-			await calculateHourlyHistory();
+			await calculateHourlyHistoryExclusive();
 		} catch (error) {
 			logger.error(
 				"Error in initial hourly history calculation",
@@ -2621,7 +2637,7 @@ async function runMinutelyHistoryLoop() {
 			}
 
 			try {
-				await calculateHourlyHistory();
+				await calculateHourlyHistoryExclusive();
 			} catch (error) {
 				logger.error(
 					"Error in hourly history calculation",

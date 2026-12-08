@@ -77,8 +77,14 @@ type ContentFilterLatencyStatsInsert =
 type ContentFilterScoreStatsInsert =
 	typeof contentFilterHourlyScoreStats.$inferInsert;
 
-const SCORE_BUCKET_EDGES_SQL = sql.raw(
-	`array[${CONTENT_FILTER_SCORE_BUCKET_EDGES.join(", ")}]::double precision[]`,
+// Bucket of a score as a plain CASE. The `count(*) from unnest(edges)`
+// subquery it replaces was inlined into every SCORE_BUCKET_COUNTS_SQL filter,
+// so it ran once per bucket per score: most of the rollup's CPU time.
+const SCORE_BUCKET_SQL = sql.raw(
+	`case ${CONTENT_FILTER_SCORE_BUCKET_EDGES.map(
+		(edge, bucket) =>
+			`when entry.value::double precision <= ${edge} then ${bucket}`,
+	).join(" ")} else ${CONTENT_FILTER_SCORE_BUCKET_EDGES.length} end`,
 );
 // One count per bucket, bucket 0 first; see CONTENT_FILTER_SCORE_BUCKET_EDGES.
 const SCORE_BUCKET_COUNTS_SQL = sql.raw(
@@ -366,13 +372,7 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 			${SCORE_BUCKET_COUNTS_SQL} as score_buckets
 		from verdicts
 		cross join lateral (
-			select
-				entry.key as category,
-				(
-					select count(*)
-					from unnest(${SCORE_BUCKET_EDGES_SQL}) as edge
-					where edge < entry.value::double precision
-				)::int as bucket
+			select entry.key as category, ${SCORE_BUCKET_SQL} as bucket
 			from jsonb_each(
 				case when jsonb_typeof(category_scores) = 'object' then category_scores else '{}'::jsonb end
 			) as entry
