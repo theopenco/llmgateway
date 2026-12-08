@@ -40,6 +40,7 @@ import { ModelStatusBadgeAuto } from "@/components/models/model-status-badge-aut
 import { buildProviderTabBranding } from "@/components/models/provider-tab-branding";
 import { ProviderTabs } from "@/components/models/provider-tabs";
 import { VirtualModelBanner } from "@/components/models/virtual-model-banner";
+import { WhereItRuns } from "@/components/models/where-it-runs";
 import { JsonLd } from "@/components/seo/json-ld";
 import { findPublicModelDefinition } from "@/lib/airside-model-fallback";
 import { Badge } from "@/lib/components/badge";
@@ -582,6 +583,17 @@ export default async function ModelProviderPage({ params }: PageProps) {
 										: bannerDiscount?.discountPercent,
 								})),
 							)}
+						/>
+						<WhereItRuns
+							modelId={canonicalName}
+							showProviderLinks={false}
+							mappings={providerMappings
+								.filter((p) => !isMappingDeactivated(p))
+								.map((p) => ({
+									providerId: p.providerId,
+									providerName: providerInfo?.name ?? p.providerId,
+									region: p.region,
+								}))}
 						/>
 					</div>
 				</div>

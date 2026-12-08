@@ -24,7 +24,6 @@ import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
 import { ExpectedHTTPException } from "@/lib/expected-http-exception.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
-import { imageFormatFromBase64 } from "@/lib/image-format.js";
 import { openInProcessJsonSlot } from "@/lib/in-process-json.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
@@ -35,7 +34,11 @@ import {
 } from "@/lib/safety-identifier.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 
-import { parseDataUrl, processImageUrl } from "@llmgateway/actions";
+import {
+	imageFormatFromBase64,
+	parseDataUrl,
+	processImageUrl,
+} from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import { models, providers } from "@llmgateway/models";
@@ -44,8 +47,8 @@ import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
 import { isValidBase64ImageDataUrl } from "./data-url.js";
 import { getImageConstraintError } from "./image-constraints.js";
 
-import type { ImageFormat } from "@/lib/image-format.js";
 import type { ServerTypes } from "@/vars.js";
+import type { ImageFormat } from "@llmgateway/actions";
 import type { ProviderModelMapping } from "@llmgateway/models";
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";

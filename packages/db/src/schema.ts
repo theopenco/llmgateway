@@ -2330,12 +2330,18 @@ export interface ProviderKeyOptions {
 		| "us"
 		| "eu"
 		| "apac"
+		| "au"
+		| "jp"
 		| "us-east-1"
 		| "us-east-2"
 		| "us-west-2"
 		| "eu-central-1"
+		| "eu-north-1"
 		| "eu-west-1"
+		| "eu-west-2"
+		| "eu-west-3"
 		| "ap-northeast-1"
+		| "ap-northeast-2"
 		| "ap-southeast-1"
 		| "ap-southeast-2";
 	azure_resource?: string;
@@ -2369,6 +2375,7 @@ export interface ProviderKeyOptions {
 		| "ap-northeast-1";
 	google_vertex_project_id?: string;
 	google_vertex_token_type?: "api-key" | "oauth";
+	google_vertex_region?: string;
 	vertex_openai_project_id?: string;
 	vertex_openai_region?: "global";
 	vertex_anthropic_region?: string;
@@ -2993,6 +3000,13 @@ export const log = snakeCase.table(
 		upstreamRequestId: text(),
 		dataRetentionCleanedUp: boolean().default(false),
 		dataStorageCost: decimal().notNull().default("0"),
+		// Gateway deployment that served the request: "eu" on the EU endpoint,
+		// NULL on the default gateway.
+		gatewayRegion: text(),
+		// Where the serving deployment runs inference ("eu", "us", "global", …),
+		// from the packages/models classification. NULL when no catalogue
+		// provider served the request.
+		inferenceLocation: text(),
 		params: json().$type<{
 			safety_identifier?: string;
 			image_config?: {
@@ -4105,6 +4119,9 @@ export const modelProviderMapping = snakeCase.table(
 		// of them. Populated for Airside-materialized mappings only — static
 		// rows keep their catalogue definition.
 		supportedToolChoices: json().$type<ToolChoiceMode[]>(),
+		// Inline remote image URLs as data URLs before the upstream call. Like
+		// supportedToolChoices, populated for Airside-materialized mappings only.
+		requiresBase64Images: boolean(),
 		jsonOutput: boolean().default(false).notNull(),
 		jsonOutputSchema: boolean().default(false).notNull(),
 		webSearch: boolean().default(false).notNull(),
@@ -4211,6 +4228,7 @@ export const modelProviderMappingHistory = snakeCase.table(
 		totalTokens: integer().notNull().default(0),
 		totalReasoningTokens: integer().notNull().default(0),
 		totalCachedTokens: integer().notNull().default(0),
+		totalCacheWriteTokens: integer().notNull().default(0),
 		totalDuration: integer().notNull().default(0),
 		totalTimeToFirstToken: integer().notNull().default(0),
 		totalTimeToFirstReasoningToken: integer().notNull().default(0),
@@ -4222,12 +4240,13 @@ export const modelProviderMappingHistory = snakeCase.table(
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
 		totalCost: real().notNull().default(0),
 		// Per-token-type slices of totalCost, so the admin dashboard can attribute
-		// spend to input/cached/output tokens instead of only showing one lump sum.
-		// They do not necessarily add up to totalCost, which also covers per-request,
-		// image, audio, video and cache-write charges.
+		// spend to input/cached/cache-write/output tokens instead of only showing one
+		// lump sum. They do not necessarily add up to totalCost, which also covers
+		// per-request, image, audio and video charges.
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// Service-tier coverage. `explicit` counts requests that asked for a
 		// premium tier themselves; `implicit` counts the dev-plan default the
 		// gateway applies on the org's behalf, which still narrows routing to
@@ -4358,6 +4377,7 @@ export const modelHistory = snakeCase.table(
 		totalTokens: integer().notNull().default(0),
 		totalReasoningTokens: integer().notNull().default(0),
 		totalCachedTokens: integer().notNull().default(0),
+		totalCacheWriteTokens: integer().notNull().default(0),
 		totalDuration: integer().notNull().default(0),
 		totalTimeToFirstToken: integer().notNull().default(0),
 		totalTimeToFirstReasoningToken: integer().notNull().default(0),
@@ -4370,6 +4390,7 @@ export const modelHistory = snakeCase.table(
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// See model_provider_mapping_history: service-tier coverage counters. These
 		// are the model-level totals, i.e. the denominator for "what share of this
 		// model's traffic carries a service tier".
@@ -4434,6 +4455,7 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		totalTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
+		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalDuration: integer().notNull().default(0),
 		totalTimeToFirstToken: integer().notNull().default(0),
 		totalTimeToFirstReasoningToken: integer().notNull().default(0),
@@ -4446,6 +4468,7 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// See model_provider_mapping_history: service-tier coverage counters.
 		serviceTierExplicitCount: integer().notNull().default(0),
 		serviceTierImplicitCount: integer().notNull().default(0),
@@ -4572,6 +4595,7 @@ export const modelHistoryHourly = snakeCase.table(
 		totalTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
+		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalDuration: integer().notNull().default(0),
 		totalTimeToFirstToken: integer().notNull().default(0),
 		totalTimeToFirstReasoningToken: integer().notNull().default(0),
@@ -4584,6 +4608,7 @@ export const modelHistoryHourly = snakeCase.table(
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// See model_provider_mapping_history: service-tier coverage counters.
 		serviceTierExplicitCount: integer().notNull().default(0),
 		serviceTierImplicitCount: integer().notNull().default(0),
@@ -6370,6 +6395,7 @@ export interface AirsideModelMetadataChanges {
 	audio?: boolean;
 	tools?: boolean;
 	supportedToolChoices?: ToolChoiceMode[] | null;
+	requiresBase64Images?: boolean;
 	jsonOutput?: boolean;
 	jsonOutputSchema?: boolean;
 	reasoning?: boolean;
@@ -6436,6 +6462,9 @@ export const providerDraftModel = snakeCase.table(
 		// serving stack mishandles a mode, e.g. answering "required" with the
 		// raw tool markup as assistant content.
 		supportedToolChoices: jsonb().$type<ToolChoiceMode[]>(),
+		// The endpoint takes images only as data URLs, so the gateway fetches
+		// remote image URLs and inlines them before the request goes upstream.
+		requiresBase64Images: boolean().notNull().default(false),
 		jsonOutput: boolean().notNull().default(false),
 		jsonOutputSchema: boolean().notNull().default(false),
 		reasoning: boolean().notNull().default(false),
@@ -6518,6 +6547,8 @@ export interface ProviderModelVerificationProbe {
 	label: string;
 	status: "passed" | "failed";
 	feedback?: string;
+	/** A failure that proves nothing (timeout, 5xx), so it narrows nothing. */
+	inconclusive?: boolean;
 }
 
 export interface ProviderModelVerificationCheck {
@@ -6556,6 +6587,8 @@ export interface ProviderModelVerificationTarget {
 	tools: boolean;
 	/** Declared `tool_choice` modes; null/empty means all of them. */
 	supportedToolChoices?: ToolChoiceMode[] | null;
+	/** Images go upstream inlined only, so preflight skips the image URL probe. */
+	requiresBase64Images?: boolean;
 	jsonOutput: boolean;
 	jsonOutputSchema: boolean;
 	reasoning: boolean;
