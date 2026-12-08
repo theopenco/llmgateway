@@ -32,6 +32,7 @@ import {
 	resolvePromptModel,
 } from "@/lib/prompt-template.js";
 import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { resolveRequestId } from "@/lib/request-id.js";
 import {
 	setResponsesContext,
 	deleteResponsesContext,
@@ -125,7 +126,7 @@ function forwardedHeaders(c: Context<ServerTypes>): Record<string, string> {
 		Authorization: c.req.header("Authorization") ?? "",
 		"x-api-key": c.req.header("x-api-key") ?? "",
 		"User-Agent": c.req.header("User-Agent") ?? "",
-		"x-request-id": c.req.header("x-request-id") ?? "",
+		"x-request-id": resolveRequestId(c),
 		"x-source": c.req.header("x-source") ?? "",
 		"x-debug": c.req.header("x-debug") ?? "",
 		"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",

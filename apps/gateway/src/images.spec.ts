@@ -1352,6 +1352,7 @@ describe("image service tiers", () => {
 			);
 			const json = await res.json();
 			expect(res.status, JSON.stringify(json)).toBe(200);
+			expect(res.headers.get("x-request-id")).toBe(requestId);
 			expect(json.data).toHaveLength(1);
 			expect(upstreamBodies).toHaveLength(1);
 			expect(upstreamBodies[0].service_tier).toBe("flex");

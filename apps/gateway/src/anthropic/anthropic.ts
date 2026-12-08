@@ -27,6 +27,7 @@ import { parseApiToken } from "@/lib/extract-api-token.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
 import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { resolveRequestId } from "@/lib/request-id.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { extractAnthropicSessionId } from "@/lib/session-id.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
@@ -1354,7 +1355,7 @@ anthropic.openapi(messages, async (c) => {
 			Authorization: c.req.header("Authorization") ?? "",
 			"x-api-key": c.req.header("x-api-key") ?? "",
 			"User-Agent": userAgent,
-			"x-request-id": c.req.header("x-request-id") ?? "",
+			"x-request-id": resolveRequestId(c),
 			"x-source": c.req.header("x-source") ?? "",
 			"x-debug": c.req.header("x-debug") ?? "",
 			"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",

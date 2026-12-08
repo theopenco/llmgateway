@@ -29,6 +29,7 @@ import { openInProcessJsonSlot } from "@/lib/in-process-json.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { resolveRequestId } from "@/lib/request-id.js";
 import {
 	clientSafetyIdentifierFields,
 	getClientSafetyIdentifierParams,
@@ -37,7 +38,6 @@ import {
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 
 import { parseDataUrl, processImageUrl } from "@llmgateway/actions";
-import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import { models, providers } from "@llmgateway/models";
 import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
@@ -495,7 +495,7 @@ function forwardHeaders(c: Context): Record<string, string> {
 		Authorization: c.req.header("Authorization") ?? "",
 		"x-api-key": c.req.header("x-api-key") ?? "",
 		"User-Agent": c.req.header("User-Agent") ?? "",
-		"x-request-id": c.req.header("x-request-id") ?? "",
+		"x-request-id": resolveRequestId(c),
 		"x-source": c.req.header("x-source") ?? "",
 		"x-debug": c.req.header("x-debug") ?? "",
 		...(noFallbackHeader !== null ? { "x-no-fallback": noFallbackHeader } : {}),
@@ -605,8 +605,7 @@ async function resolveImageClientErrorLogContext(
 
 	const organization = await findOrganizationById(project.organizationId);
 
-	const requestId = c.req.header("x-request-id")?.trim() || shortid(40);
-	c.header("x-request-id", requestId);
+	const requestId = resolveRequestId(c);
 
 	return {
 		apiKey,

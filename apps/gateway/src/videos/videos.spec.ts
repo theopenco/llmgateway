@@ -350,6 +350,8 @@ describe("videos", () => {
 		});
 		expect(videoJob?.usedProvider).toBe("atlascloud");
 		expect(videoJob?.usedModel).toBe("kwaivgi/kling-v3.0-std/text-to-video");
+		expect(videoJob?.requestId).toBeTruthy();
+		expect(createRes.headers.get("x-request-id")).toBe(videoJob?.requestId);
 
 		const mockVideo = getMockVideo(videoJob!.upstreamId);
 		expect(mockVideo?.requestBody).toMatchObject({

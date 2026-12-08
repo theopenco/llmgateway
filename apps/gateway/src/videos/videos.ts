@@ -5331,6 +5331,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	const { rawBody, request } = await parseJsonBody(c);
 	const { apiKey, project, organization, wallet, requestId, routingCfg } =
 		await requireRequestContext(c);
+	c.header("x-request-id", requestId);
 
 	if (organization.kind === "devpass" && organization.devPlan !== "none") {
 		throw new HTTPException(403, {
