@@ -1,7 +1,7 @@
 ---
 id: "1"
 slug: "terms"
-date: "2026-11-30"
+date: "2026-12-09"
 title: "Terms Of Use"
 description: "Terms of Use for LLM Gateway: account eligibility, billing and credits, AI outputs, acceptable use, warranties, liability, and dispute resolution."
 ---
@@ -9,7 +9,7 @@ description: "Terms of Use for LLM Gateway: account eligibility, billing and cre
 # Terms of Use
 
 **Effective Date:** June 11, 2026  
-**Last Updated:** November 30, 2026
+**Last Updated:** December 9, 2026
 
 Welcome to **LLM Gateway** (“we”, “our”, or “us”), operated by **Polar Lights LLC**, 16192 Coastal Highway, Lewes, DE 19958, United States. These Terms of Use (“Terms”) form a binding legal agreement between you (“you” or “Customer”) and LLM Gateway and govern your access to and use of the LLM Gateway platform, including our website **[llmgateway.io](https://llmgateway.io)**, APIs, SDKs, dashboards, and any related products or services (collectively, the “Service”).
 
@@ -83,6 +83,8 @@ Any service levels, support commitments, or uptime targets apply **only** if exp
 Your data is processed in accordance with our [Privacy Policy](https://llmgateway.io/privacy). Request data is stored as **Metadata Only** (usage statistics and pricing data) by default. Organizations on an Enterprise plan can additionally choose **Retain All Data** (request payloads and responses) under **Settings → Policies**. Organizations that are not on an Enterprise plan and that enabled Retain All Data before October 9, 2026 keep that setting until **November 8, 2026**, after which the hosted Service switches them to Metadata Only; it cannot be re-enabled without an Enterprise plan. Independently of this setting, we may keep an encrypted copy of requests our content filter flags for abuse, as described in Section 6 and the Privacy Policy.
 
 By using the Service, you consent to the collection, processing, and transfer of data as described in the Privacy Policy. You are solely responsible for the data, prompts, and content you submit to the Service (“Customer Data”), including ensuring you have all rights and consents necessary to submit it and to have it processed by us and by the AI providers you select.
+
+**EU endpoint.** Requests you send to our EU endpoint (`eu.llmgateway.io`) are processed in the EU and routed only to model deployments in EU regions; billing metadata is stored in the United States, as described in the Privacy Policy. Requests that cannot be served in an EU region are rejected rather than routed elsewhere, and some features are not available on the EU endpoint, as described in our [documentation](https://docs.llmgateway.io/features/eu-endpoint). The EU endpoint does not change the parties to, or the law governing, these Terms.
 
 ---
 

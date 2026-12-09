@@ -59,6 +59,8 @@ The selector only offers countries that are referenced by a catalogue provider o
 
 The country filter composes with the certification and data-policy requirements above — a provider must satisfy all active requirements to be allowed.
 
+A provider's headquarters is not where its models run: a provider headquartered in one country can serve a model from data centers in another. To keep inference in EU regions, send requests to the [EU endpoint](/features/eu-endpoint) instead.
+
 ## Provider & model restrictions
 
 Beyond attribute-based requirements, the **Provider & Model Restrictions** card lets you block or allow individual providers and models:
@@ -242,6 +244,7 @@ Project-scoped **developer** members cannot see the policy itself, but they can 
 - [Notifications](/features/notifications) — per-user in-app and email delivery preferences, including compliance alerts.
 - [Org Models Directory](/features/models-directory) — see per-model eligibility under the active policy in the dashboard.
 - [Data Retention](/features/data-retention) — control whether request and response payloads are stored (Retain All Data is Enterprise only).
+- [EU Endpoint](/features/eu-endpoint) — process prompts and responses in the EU and run models in EU regions.
 - [Guardrails](/features/guardrails) — detect and block harmful or sensitive content.
 
 ## Get Started
