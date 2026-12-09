@@ -1,7 +1,7 @@
 ---
-id: "134"
+id: "139"
 slug: "eu-endpoint"
-date: "2026-12-03"
+date: "2026-12-09"
 title: "EU Endpoint for Data Residency"
 summary: "Send requests to eu.llmgateway.io to process prompts and responses in the EU and run models only in EU regions. Same API keys, same billing; requests never fall back outside the EU."
 tags: ["llmgateway"]
@@ -42,7 +42,7 @@ Every response carries `x-llmgateway-data-region: eu`.
 - **The gateway logs and caches no content.** Data retention is always metadata only on the EU endpoint, even if your organization enabled **Retain All Data**, and gateway response caching is off.
 - **No fallback outside the EU.** A model without an EU deployment is rejected with `400` and `code: "model_not_available_in_region"` instead of being routed elsewhere. Automatic and smart routing pick only among EU deployments.
 - **Google Vertex AI in EU regions.** Pin a regional deployment with `provider/model:region`, for example `google-vertex/your-model-id:eu`, on either endpoint.
-- **Bring your own key** works with EU-region Bedrock and Vertex keys. The platform content filter screens text with our self-hosted classifier in the EU. Realtime, video generation, batches, files, the Search API, moderations and gateway-run web search are not available on the EU endpoint, and ML classifier guardrail rules run only with a classifier model that has an EU deployment.
+- **Bring your own key** works with EU-region Bedrock and Vertex keys, and with keys for providers that run only in the EU. The platform content filter screens text with our self-hosted classifier in the EU. Realtime, video generation, batches, files, the Search API, moderations and gateway-run web search are not available on the EU endpoint, and ML classifier guardrail rules run only with a classifier model that has an EU deployment.
 
 Find the models with an EU deployment on the [models page](https://llmgateway.io/models?region=eu).
 

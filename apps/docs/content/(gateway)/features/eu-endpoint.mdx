@@ -90,7 +90,7 @@ The EU endpoint does not log request or response content:
 
 - **Data retention is always off.** Requests are logged as metadata only, even if your organization has enabled **Retain All Data**. See [Data Retention](/features/data-retention).
 - **No response caching.** [Gateway caching](/features/caching/gateway-caching) is not used on the EU endpoint, even if it is enabled for your project.
-- **Error details.** For a failed request, the log entry can include the error details returned by the provider or gateway, as it does today for organizations with retention off.
+- **Error details keep only the status code.** For a failed request, the log entry records the HTTP status code of the provider or gateway error, not the error body, since an error body can echo the prompt.
 - **Telemetry carries no content.** Product analytics and tracing for EU requests contain no prompt or response content.
 
 <Callout type="warn">
@@ -143,11 +143,11 @@ These endpoints store content or job state outside the EU, or send content to se
 | Endpoint                                        | Docs                                           |
 | ----------------------------------------------- | ---------------------------------------------- |
 | Realtime (`/v1/realtime`)                       | [Realtime](/features/realtime)                 |
-| Videos (`/v1/videos`)                           | [Video Generation](/features/video-generation) |
+| Videos (`/v1/videos`, `/v1/video-assets`)       | [Video Generation](/features/video-generation) |
 | Batches (`/v1/batches`) and files (`/v1/files`) | [Batch API](/features/batch)                   |
 | Search (`/v1/search`)                           | [Search API](/features/search)                 |
 
-[Gateway-run web search](/features/web-search#gateway-run-search) is not available either: it sends search queries to an external search engine. A request with a web search tool that the serving deployment cannot run natively is rejected with `code: "endpoint_not_available_in_region"` instead of being searched by the gateway.
+[Gateway-run web search](/features/web-search#gateway-run-search) is not available either: it sends search queries to an external search engine. A request with a web search tool that the serving deployment cannot run natively is rejected with HTTP `400` and `code: "endpoint_not_available_in_region"` instead of being searched by the gateway.
 
 The [moderations](/features/moderations) endpoint (`/v1/moderations`) has no EU deployment and returns `400` with `code: "model_not_available_in_region"`.
 
@@ -157,7 +157,8 @@ In API keys and hybrid mode, the EU endpoint uses a provider key only when it st
 
 - **AWS Bedrock:** the key must specify an EU region. Leave the inference profile prefix empty to run in that region, or set it to `eu.`; any other prefix is not used.
 - **Google Vertex AI:** the key's **Region** must be an EU region the key offers, such as the `eu` multi-region. Keys set to **Any region** or `global` are not used.
-- **Alibaba Cloud:** your own keys are not accepted on the EU endpoint.
+- **Providers that run every request in the EU,** such as Hetzner: your own keys work as on `api.llmgateway.io`.
+- **Alibaba Cloud and Azure:** your own keys are not accepted on the EU endpoint.
 - Keys with a custom base URL are not used.
 - Providers without a verified EU-only deployment, including [custom providers](/features/custom-providers), are not available on the EU endpoint.
 
