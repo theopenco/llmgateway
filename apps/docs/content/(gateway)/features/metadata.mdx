@@ -53,7 +53,9 @@ To identify an end user, prefer a `safety_identifier` in the request body. LLM G
 <Callout type="info">
 	Browser clients on an origin allowed by `GATEWAY_CORS_ORIGINS` can send every
 	request header in the [reference](#header-reference) below and read the
-	response headers it lists.
+	response headers it lists. A browser preflight allows `X-LLMGateway-*` names
+	made of letters, digits, and hyphens (no underscores), up to 32 per request;
+	server-side requests have no such limit.
 </Callout>
 
 ## Example: Multi-tenant Application
