@@ -57,7 +57,8 @@ const VERTEX_REGION_OPTION: Record<string, keyof ProviderKeyOptions> = {
  * Whether an organization's own (BYOK) key keeps inference in the EU. Its
  * region option must name an EU region; Bedrock's prefix override must be
  * `eu.` or empty. A region-less provider passes only when its provider-level
- * location is EU (`PROVIDER_INFERENCE_LOCATIONS`, e.g. Hetzner). Custom
+ * location is EU (`PROVIDER_INFERENCE_LOCATIONS`, e.g. Hetzner, Mistral):
+ * without a base URL override it calls the default, EU host. Custom
  * providers, base URL overrides, Azure (no EU attestation yet), keys whose
  * location depends on an unrecorded workspace scope (Alibaba, see
  * `getCredentialInferenceLocation`) and unclassified providers are denied.

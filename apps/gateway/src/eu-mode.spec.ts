@@ -42,9 +42,13 @@ describe("EU gateway mode", () => {
 						expires_in: 3600,
 					});
 				}
-				const hetzner = hostname === "inference.hetzner.com";
+				// OpenAI-compatible upstreams.
+				const openAiCompatible =
+					hostname === "inference.hetzner.com" ||
+					hostname === "api.mistral.ai" ||
+					hostname === "api.us.mistral.ai";
 				if (
-					!hetzner &&
+					!openAiCompatible &&
 					!hostname.endsWith(".amazonaws.com") &&
 					!hostname.endsWith(".googleapis.com") &&
 					!hostname.endsWith(".example.com")
@@ -73,7 +77,7 @@ describe("EU gateway mode", () => {
 						},
 					});
 				}
-				if (hetzner) {
+				if (openAiCompatible) {
 					return new Response(
 						JSON.stringify({
 							id: "chatcmpl-eu-1",
@@ -208,6 +212,13 @@ describe("EU gateway mode", () => {
 		expect(regionsOf("claude-sonnet-4-6", "vertex-anthropic")).toEqual([
 			"europe-west1",
 		]);
+		for (const modelId of ["mistral-small-2603", "mistral-ocr-latest"]) {
+			expect(
+				json.data
+					.find((model) => model.id === modelId)
+					?.providers.map((p) => p.providerId),
+			).toContain("mistral");
+		}
 	});
 
 	test.each([
@@ -368,6 +379,77 @@ describe("EU gateway mode", () => {
 		expect(log.inferenceLocation).toBe("eu");
 	});
 
+	test.each(["mistral/mistral-small-2603", "mistral-small-2603"])(
+		"serves %s with a customer's Mistral key on the EEA host",
+		async (model) => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await harness.setProjectMode("api-keys");
+			await db.insert(tables.providerKey).values({
+				id: "eu-mistral-key-id",
+				...encryptProviderKeyForStorage(
+					"mistral-byok-token",
+					"eu-mistral-key-id",
+					"org-id",
+				),
+				provider: "mistral",
+				organizationId: "org-id",
+			});
+			const res = await chat(model);
+			expect(res.status).toBe(200);
+			expect(upstreamUrls).toEqual([
+				"https://api.mistral.ai/v1/chat/completions",
+			]);
+			expect(upstreamAuthorizations).toEqual(["Bearer mistral-byok-token"]);
+
+			const [log] = await waitForLogs(1);
+			expect(log.usedProvider).toBe("mistral");
+			expect(log.gatewayRegion).toBe("eu");
+			expect(log.inferenceLocation).toBe("eu");
+		},
+	);
+
+	test("rejects a customer's Mistral key with a base URL override", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		await harness.setProjectMode("api-keys");
+		await db.insert(tables.providerKey).values({
+			id: "eu-mistral-us-key-id",
+			...encryptProviderKeyForStorage(
+				"mistral-us-token",
+				"eu-mistral-us-key-id",
+				"org-id",
+			),
+			provider: "mistral",
+			organizationId: "org-id",
+			baseUrl: "https://api.us.mistral.ai",
+		});
+		const res = await chat("mistral/mistral-small-2603");
+		// The key is filtered out, so the project has no usable Mistral key.
+		expect(res.status).toBe(400);
+		expect(upstreamUrls).toEqual([]);
+	});
+
+	test("refuses gateway-run web search on Mistral", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		await harness.setProjectMode("api-keys");
+		await db.insert(tables.providerKey).values({
+			id: "eu-mistral-search-key-id",
+			...encryptProviderKeyForStorage(
+				"mistral-search-token",
+				"eu-mistral-search-key-id",
+				"org-id",
+			),
+			provider: "mistral",
+			organizationId: "org-id",
+		});
+		const res = await chat("mistral/mistral-small-2603", {
+			tools: [{ type: "web_search" }],
+		});
+		expect(res.status).toBe(400);
+		const json = (await res.json()) as ErrorBody;
+		expect(json.error.code).toBe("endpoint_not_available_in_region");
+		expect(upstreamUrls).toEqual([]);
+	});
+
 	test("routes /v1/messages only to the EU deployment", async () => {
 		vi.stubEnv("GATEWAY_REGION", "eu");
 		await addBedrockKey({ aws_bedrock_region: "eu" });
@@ -478,6 +560,23 @@ describe("EU gateway mode", () => {
 				/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
 			);
 			expect(String(upstreamBodies[0].model)).toMatch(/^eu\.anthropic\./);
+		});
+
+		test("skips a managed Mistral credential on the US endpoint", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await addManagedKey(
+				"mistral",
+				"mistral-us-managed",
+				{ baseUrl: "https://api.us.mistral.ai" },
+				0,
+			);
+			await addManagedKey("mistral", "mistral-eu-managed", {});
+			const res = await chat("mistral/mistral-small-2603");
+			expect(res.status).toBe(200);
+			expect(upstreamUrls).toEqual([
+				"https://api.mistral.ai/v1/chat/completions",
+			]);
+			expect(upstreamAuthorizations).toEqual(["Bearer mistral-eu-managed"]);
 		});
 
 		test("never calls a managed credential's non-EU base URL", async () => {
