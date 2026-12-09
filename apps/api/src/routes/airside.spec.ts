@@ -897,6 +897,19 @@ describe("airside provider portal", () => {
 		expect((await queued.json()).message).toContain("mistral-large-3");
 	});
 
+	it("rejects listings named after a virtual model alias", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+
+		const listed = await createModel(cookie, company.id, {
+			modelName: "deepseek-v4.1-flash-latest",
+		});
+		expect(listed.status).toBe(400);
+		expect((await listed.json()).message).toContain("deepseek-v4.1-flash-1017");
+	});
+
 	it("requires a verified email for company creation", async () => {
 		await db
 			.update(tables.user)

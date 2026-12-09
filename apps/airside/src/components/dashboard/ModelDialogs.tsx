@@ -50,8 +50,9 @@ import { useInvalidateFleet } from "@/lib/use-invalidate-fleet";
 import {
 	CONTEXT_TIER_TOLERANCE,
 	getContextSizeDeviation,
+	getVirtualModelTarget,
 	isValidModelId,
-	modelIdProblem,
+	listingModelIdProblem,
 	suggestModelId,
 } from "@llmgateway/models";
 import { formatNumber } from "@llmgateway/shared/number-format";
@@ -1048,20 +1049,23 @@ export function RegisterModelDialog({
 	const canonicalModel = catalogue.data?.models.find(
 		(entry) => entry.id === trimmedModelName,
 	);
-	const modelIdValid = isValidModelId(trimmedModelName);
+	const virtualTarget = getVirtualModelTarget(trimmedModelName);
+	const modelIdValid = isValidModelId(trimmedModelName) && !virtualTarget;
 	const modelIdError =
 		trimmedModelName && !modelIdValid
-			? (modelIdProblem(trimmedModelName) ?? "").replace(
+			? (listingModelIdProblem(trimmedModelName) ?? "").replace(
 					/ Did you mean ".*"\?$/,
 					"",
 				)
 			: null;
-	const modelIdSuggestion = modelIdError
-		? suggestModelId(
-				trimmedModelName,
-				catalogue.data?.models.map((entry) => entry.id),
-			)
-		: null;
+	const modelIdSuggestion = virtualTarget
+		? virtualTarget.id
+		: modelIdError
+			? suggestModelId(
+					trimmedModelName,
+					catalogue.data?.models.map((entry) => entry.id),
+				)
+			: null;
 
 	const [externalId, setExternalId] = useState("");
 	const [apiFormat, setApiFormat] =
