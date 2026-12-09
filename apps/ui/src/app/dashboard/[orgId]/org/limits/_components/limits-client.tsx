@@ -112,14 +112,14 @@ export function LimitsClient() {
 								<CardDescription>
 									Enterprise organizations have no per-organization rate limits
 									or spend caps.
-									{data.rateLimitsApply &&
+									{enterpriseConcurrencyCapped(data) &&
 										" Only the number of concurrent requests is capped, as shown below."}
 								</CardDescription>
 							</CardHeader>
 						</Card>
 					)}
 
-					{data?.enterprise && data.rateLimitsApply && (
+					{data?.enterprise && enterpriseConcurrencyCapped(data) && (
 						<ConcurrencyCard concurrency={data.concurrency} textOnly={false} />
 					)}
 
@@ -369,6 +369,17 @@ function growUsageDetail(nextTier: {
 	return days > 0
 		? `Spend met — ${days} more ${dayWord(days)} of account age`
 		: "Spend requirement met";
+}
+
+// Enterprise concurrency is enforced unless rate limits are off or every
+// ceiling is 0 (unlimited).
+function enterpriseConcurrencyCapped(data: {
+	rateLimitsApply: boolean;
+	concurrency: { requests: number; images: number; videos: number };
+}): boolean {
+	return (
+		data.rateLimitsApply && Object.values(data.concurrency).some((n) => n > 0)
+	);
 }
 
 function ConcurrencyCard({
