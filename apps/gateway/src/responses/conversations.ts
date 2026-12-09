@@ -1,5 +1,7 @@
 import { Hono } from "hono";
 
+import { exceedsJsonDepth, JSON_TOO_DEEP_MESSAGE } from "@/lib/json-depth.js";
+
 import {
 	includesEncryptedReasoning,
 	pageItems,
@@ -102,6 +104,10 @@ async function readBody<T extends z.ZodTypeAny>(
 				),
 			};
 		}
+	}
+	// Items are stored with JSON.stringify, which overflows on deep nesting.
+	if (exceedsJsonDepth(raw)) {
+		return { error: invalidQuery(c, JSON_TOO_DEEP_MESSAGE) };
 	}
 	const validation = schema.safeParse(raw);
 	if (!validation.success) {

@@ -4,6 +4,7 @@ import { discountFraction, getEffectiveProviderDiscount } from "@/lib/discount";
 import Logo from "@/lib/icons/Logo";
 import { getCheapestOgMapping, getModelOgData } from "@/lib/model-og";
 import { getOgModelFamilyIcon, getOgProviderIcon } from "@/lib/og-icons";
+import { safeDecodeURIComponent } from "@/lib/route-params";
 import { formatContextSize } from "@/lib/utils";
 
 import {
@@ -63,8 +64,8 @@ function getEffectivePricePerMillion(
 export default async function ModelProviderOgImage({ params }: ImageProps) {
 	try {
 		const { name, provider } = await params;
-		const decodedName = decodeURIComponent(name);
-		const decodedProvider = decodeURIComponent(provider);
+		const decodedName = safeDecodeURIComponent(name) ?? name;
+		const decodedProvider = safeDecodeURIComponent(provider) ?? provider;
 
 		const {
 			model,
