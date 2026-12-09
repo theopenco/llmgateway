@@ -927,7 +927,7 @@ organization.openapi(updateOrganization, async (c) => {
 	// admins. The value is normalized and validated before storage, and must be
 	// a domain the org has proven it controls (proveAutoJoinDomain).
 	let normalizedSsoDomain: string | null | undefined;
-	let ssoAutoJoinDomainVerified = false;
+	let ssoAutoJoinVerifiedDomain: string | null = null;
 	if (ssoAutoJoinDomain !== undefined) {
 		if (
 			!hasOrganizationEnterpriseFeature(userOrganization.organization, "sso")
@@ -955,13 +955,13 @@ organization.openapi(updateOrganization, async (c) => {
 				});
 			}
 			await assertSsoDomainsUnclaimed([normalized], id);
-			ssoAutoJoinDomainVerified = await proveAutoJoinDomain(
+			ssoAutoJoinVerifiedDomain = await proveAutoJoinDomain(
 				{
 					id,
 					ssoAutoJoinDomain:
 						userOrganization.organization?.ssoAutoJoinDomain ?? null,
-					ssoAutoJoinDomainVerified:
-						userOrganization.organization?.ssoAutoJoinDomainVerified ?? false,
+					ssoAutoJoinVerifiedDomain:
+						userOrganization.organization?.ssoAutoJoinVerifiedDomain ?? null,
 				},
 				normalized,
 			);
@@ -1018,7 +1018,7 @@ organization.openapi(updateOrganization, async (c) => {
 	}
 	if (normalizedSsoDomain !== undefined) {
 		updateData.ssoAutoJoinDomain = normalizedSsoDomain;
-		updateData.ssoAutoJoinDomainVerified = ssoAutoJoinDomainVerified;
+		updateData.ssoAutoJoinVerifiedDomain = ssoAutoJoinVerifiedDomain;
 	}
 	if (webSearchEngine !== undefined) {
 		updateData.webSearchEngine = webSearchEngine;
@@ -1275,9 +1275,9 @@ organization.openapi(updateOrganization, async (c) => {
 						old: oldOrg.ssoAutoJoinDomain,
 						new: normalizedSsoDomain,
 					},
-					ssoAutoJoinDomainVerified: {
-						old: oldOrg.ssoAutoJoinDomainVerified,
-						new: ssoAutoJoinDomainVerified,
+					ssoAutoJoinVerifiedDomain: {
+						old: oldOrg.ssoAutoJoinVerifiedDomain,
+						new: ssoAutoJoinVerifiedDomain,
 					},
 				},
 			},

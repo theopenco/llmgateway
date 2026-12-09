@@ -60,12 +60,13 @@ export async function verifiedConnectionDomains(
 export interface AutoJoinDomainState {
 	id: string;
 	ssoAutoJoinDomain: string | null;
-	ssoAutoJoinDomainVerified: boolean;
+	ssoAutoJoinVerifiedDomain: string | null;
 }
 
 /**
  * Whether sign-ins may auto-join the organization by its auto-join domain.
- * Connection-based proof is evaluated live, so unverifying or removing the
+ * Stored proof counts only for the exact domain it was made for, and
+ * connection-based proof is evaluated live, so unverifying or removing the
  * connection stops auto-join.
  */
 export async function isAutoJoinDomainTrusted(
@@ -77,7 +78,7 @@ export async function isAutoJoinDomainTrusted(
 	}
 	if (
 		!isSsoDomainVerificationRequired() ||
-		organization.ssoAutoJoinDomainVerified
+		organization.ssoAutoJoinVerifiedDomain === domain
 	) {
 		return true;
 	}
@@ -88,23 +89,20 @@ export async function isAutoJoinDomainTrusted(
 }
 
 /**
- * The `ssoAutoJoinDomainVerified` value to store when the organization sets
+ * The `ssoAutoJoinVerifiedDomain` value to store when the organization sets
  * `domain` as its auto-join domain. Throws 400 when the domain is unproven.
- * Returns false for a domain proven by a verified SSO connection: that proof
+ * Returns null for a domain proven by a verified SSO connection: that proof
  * stays live (isAutoJoinDomainTrusted) instead of being stored.
  */
 export async function proveAutoJoinDomain(
 	organization: AutoJoinDomainState,
 	domain: string,
-): Promise<boolean> {
-	if (!isSsoDomainVerificationRequired()) {
-		return true;
-	}
+): Promise<string | null> {
 	if (
-		organization.ssoAutoJoinDomain === domain &&
-		organization.ssoAutoJoinDomainVerified
+		!isSsoDomainVerificationRequired() ||
+		organization.ssoAutoJoinVerifiedDomain === domain
 	) {
-		return true;
+		return domain;
 	}
 	if (
 		isDomainOnSsoDomains(
@@ -112,7 +110,7 @@ export async function proveAutoJoinDomain(
 			(await verifiedConnectionDomains(organization.id)).join(","),
 		)
 	) {
-		return false;
+		return null;
 	}
 	if (
 		await hasVerificationRecord(
@@ -120,7 +118,7 @@ export async function proveAutoJoinDomain(
 			autoJoinVerificationToken(organization.id),
 		)
 	) {
-		return true;
+		return domain;
 	}
 	const record = autoJoinVerificationRecord(organization.id, domain);
 	throw new HTTPException(400, {

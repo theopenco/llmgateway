@@ -189,7 +189,7 @@ describe("autoJoinByEmailDomain", () => {
 		await db.delete(tables.user).where(eq(tables.user.id, USER_ID));
 	}
 
-	async function seed(ssoAutoJoinDomainVerified: boolean) {
+	async function seed(verified: boolean) {
 		await db.insert(tables.user).values({ id: USER_ID, email: EMAIL });
 		await db.insert(tables.organization).values({
 			id: ORG_ID,
@@ -199,7 +199,7 @@ describe("autoJoinByEmailDomain", () => {
 			// The hosted service grants only the org's listed features.
 			enterpriseFeatures: ["sso"],
 			ssoAutoJoinDomain: DOMAIN,
-			ssoAutoJoinDomainVerified,
+			ssoAutoJoinVerifiedDomain: verified ? DOMAIN : null,
 		});
 	}
 
@@ -244,6 +244,16 @@ describe("autoJoinByEmailDomain", () => {
 	it("joins a DNS-proven domain", async () => {
 		await seed(true);
 		expect(await join()).toBe(ORG_ID);
+	});
+
+	it("ignores stored proof for a different domain", async () => {
+		await seed(false);
+		// e.g. the domain was changed by a release that did not track proof.
+		await db
+			.update(tables.organization)
+			.set({ ssoAutoJoinVerifiedDomain: `old-${DOMAIN}` })
+			.where(eq(tables.organization.id, ORG_ID));
+		expect(await join()).toBeNull();
 	});
 
 	it("joins via a verified SSO connection and stops once it is removed", async () => {

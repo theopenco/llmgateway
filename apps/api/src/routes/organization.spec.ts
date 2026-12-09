@@ -36,7 +36,7 @@ vi.mock("node:dns/promises", () => ({
 
 const internalOrganizationFields = [
 	// Served by GET /sso/auto-join-domain as the effective `trusted` state.
-	"ssoAutoJoinDomainVerified",
+	"ssoAutoJoinVerifiedDomain",
 	"stripeCustomerId",
 	"stripeSubscriptionId",
 	"subscriptionCancelled",
@@ -1380,9 +1380,9 @@ describe("organization route", () => {
 				(
 					await db.query.organization.findFirst({
 						where: { id: { eq: "test-org-id" } },
-						columns: { ssoAutoJoinDomainVerified: true },
+						columns: { ssoAutoJoinVerifiedDomain: true },
 					})
-				)?.ssoAutoJoinDomainVerified;
+				)?.ssoAutoJoinVerifiedDomain;
 
 			beforeEach(async () => {
 				vi.stubEnv("HOSTED", "true");
@@ -1443,7 +1443,21 @@ describe("organization route", () => {
 
 				expect((await patchAutoJoin("acme.example.com")).status).toBe(200);
 				expect(await storedAutoJoinDomain()).toBe("acme.example.com");
-				expect(await storedVerified()).toBe(true);
+				expect(await storedVerified()).toBe("acme.example.com");
+			});
+
+			test("does not carry stored proof over to a different domain", async () => {
+				await db
+					.update(tables.organization)
+					.set({
+						ssoAutoJoinDomain: "acme.example.com",
+						ssoAutoJoinVerifiedDomain: "acme.example.com",
+					})
+					.where(eq(tables.organization.id, "test-org-id"));
+
+				expect((await patchAutoJoin("acme.example.com")).status).toBe(200);
+				expect((await patchAutoJoin("other.example.com")).status).toBe(400);
+				expect(await storedAutoJoinDomain()).toBe("acme.example.com");
 			});
 
 			test("rejects another organization's TXT token", async () => {
@@ -1464,7 +1478,7 @@ describe("organization route", () => {
 				expect((await patchAutoJoin("eu.acme.example.com")).status).toBe(200);
 				expect(await storedAutoJoinDomain()).toBe("eu.acme.example.com");
 				// Proven live by the connection, not stored as DNS-verified.
-				expect(await storedVerified()).toBe(false);
+				expect(await storedVerified()).toBeNull();
 				expect(resolveTxt).not.toHaveBeenCalled();
 			});
 		});

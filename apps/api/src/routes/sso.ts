@@ -1105,7 +1105,7 @@ sso.openapi(autoJoinDomainStatus, async (c) => {
 		columns: {
 			id: true,
 			ssoAutoJoinDomain: true,
-			ssoAutoJoinDomainVerified: true,
+			ssoAutoJoinVerifiedDomain: true,
 		},
 	});
 	if (!organization) {
