@@ -36,8 +36,9 @@ const walletTable = tables.wallet;
 
 // `reversal` ledger rows carry no economic split, so a refunded top-up has to be
 // identified by its PaymentIntent and the split read off the original `topup`
-// row. Both types are unique per PaymentIntent (partial unique indexes), so this
-// stays 1:1.
+// row. A top-up is unique per PaymentIntent, so this stays 1:1 even when several
+// partial refunds each wrote a reversal; a partially refunded top-up counts as
+// refunded in full.
 const isRefunded = sql`${ledger.stripePaymentIntentId} IN (SELECT r.stripe_payment_intent_id FROM wallet_ledger r WHERE r.type = 'reversal' AND r.stripe_payment_intent_id IS NOT NULL)`;
 
 const modeFilterSchema = z.enum(["all", "live", "test"]);

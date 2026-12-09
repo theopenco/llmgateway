@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { db, eq, tables } from "@llmgateway/db";
@@ -181,7 +182,10 @@ describe("end-user top-up receipt", () => {
 				type: { eq: "topup" },
 			},
 		});
-		await handleEndUserTopUpRefunded(topUpRow!);
+		await handleEndUserTopUpRefunded(topUpRow!, {
+			id: "re_receipt_5",
+			amount: new Decimal("10.5"),
+		});
 
 		expect(sendEmailMock).toHaveBeenCalledTimes(1);
 		const call = sendEmailMock.mock.calls[0][0];
@@ -203,7 +207,10 @@ describe("end-user top-up receipt", () => {
 		});
 		// Stripe returned less than the full payment; the document must say so
 		// rather than quoting the original charge.
-		await handleEndUserTopUpRefunded(topUpRow!, 4.25);
+		await handleEndUserTopUpRefunded(topUpRow!, {
+			id: "re_receipt_7",
+			amount: new Decimal("4.25"),
+		});
 
 		const call = sendEmailMock.mock.calls[0][0];
 		// Credit notes render the returned amount as a negative total.
