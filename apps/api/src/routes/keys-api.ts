@@ -76,7 +76,6 @@ import {
 	canManageProject,
 	canReactivateApiKey,
 	isOrganizationAdmin,
-	strongerApiKeyDeactivatorRole,
 	type ApiKeyDeactivatorRole,
 } from "@llmgateway/shared/organization-roles";
 
@@ -140,6 +139,24 @@ export function apiKeyReactivationRoleGuard(
 			return sql`${column} IS DISTINCT FROM 'admin'`;
 		case null:
 			return isNull(column);
+	}
+}
+
+/**
+ * Recorded deactivation for a write by `actor`, computed at write time so a
+ * concurrent stronger deactivation is never weakened.
+ */
+export function apiKeyDeactivationRoleValue(
+	actor: ApiKeyDeactivatorRole | null,
+): SQL {
+	const column = tables.apiKey.deactivatedByRole;
+	switch (actor) {
+		case "admin":
+			return sql`'admin'`;
+		case "project_admin":
+			return sql`CASE WHEN ${column} = 'admin' THEN 'admin' ELSE 'project_admin' END`;
+		case null:
+			return sql`${column}`;
 	}
 }
 
@@ -2018,7 +2035,10 @@ keysApi.openapi(bulkAction, async (c) => {
 					...(targetStatus === "deleted"
 						? {}
 						: {
-								deactivatedByRole: targetStatus === "inactive" ? actor : null,
+								deactivatedByRole:
+									targetStatus === "inactive"
+										? apiKeyDeactivationRoleValue(actor)
+										: null,
 							}),
 				})
 				.where(
@@ -2460,10 +2480,8 @@ keysApi.openapi(updateStatus, async (c) => {
 			...(status === "active" ? { deactivatedByRole: null } : {}),
 			...(status === "inactive"
 				? {
-						deactivatedByRole: strongerApiKeyDeactivatorRole(
-							apiKey.deactivatedByRole,
-							actorDeactivatorRole,
-						),
+						deactivatedByRole:
+							apiKeyDeactivationRoleValue(actorDeactivatorRole),
 					}
 				: {}),
 			...(expiresAtProvided ? { expiresAt: nextExpiresAt } : {}),

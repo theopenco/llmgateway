@@ -129,6 +129,22 @@ describe("admin API key deactivation", () => {
 		});
 	});
 
+	test("a deactivation never weakens a lock recorded at write time", async () => {
+		// Stands in for an admin deactivation committed after the route read the key.
+		await db
+			.update(tables.apiKey)
+			.set({ deactivatedByRole: "admin" })
+			.where(eq(tables.apiKey.id, keyId));
+
+		await setRole("project_admin");
+		expect((await bulk("deactivate")).status).toBe(200);
+		expect(await readKey()).toEqual({
+			status: "inactive",
+			deactivatedByRole: "admin",
+		});
+		expect((await setStatus("active")).status).toBe(403);
+	});
+
 	test("a developer can toggle a key they deactivated themselves", async () => {
 		expect((await setStatus("inactive")).status).toBe(200);
 		expect(await readKey()).toEqual({
