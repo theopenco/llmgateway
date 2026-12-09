@@ -51,6 +51,7 @@ import {
 import { fetchProviders } from "@/lib/fetch-models";
 import { isLoungeChatModel } from "@/lib/model-utils";
 import { buildRatingSchema, type ModelRatingsData } from "@/lib/rating-schema";
+import { decodeRouteParam } from "@/lib/route-params";
 import { fetchServerData } from "@/lib/server-api";
 
 import {
@@ -82,9 +83,9 @@ async function findProviderInfo(providerId: string) {
 
 export default async function ModelProviderPage({ params }: PageProps) {
 	const { name, provider } = await params;
-	const decodedName = decodeURIComponent(name);
+	const decodedName = decodeRouteParam(name);
 	const canonicalName = getVirtualModelTarget(decodedName)?.id ?? decodedName;
-	const decodedProvider = decodeURIComponent(provider);
+	const decodedProvider = decodeRouteParam(provider);
 
 	// fetchServerData resolves to null on failure, including after an early 404.
 	const modelDataPromise = Promise.all([
@@ -624,8 +625,8 @@ export async function generateMetadata({
 	params,
 }: PageProps): Promise<Metadata> {
 	const { name, provider } = await params;
-	const decodedName = decodeURIComponent(name);
-	const decodedProvider = decodeURIComponent(provider);
+	const decodedName = decodeRouteParam(name);
+	const decodedProvider = decodeRouteParam(provider);
 
 	const providerInfoPromise = findProviderInfo(decodedProvider);
 	const model = await findPublicModelDefinition(decodedName);
