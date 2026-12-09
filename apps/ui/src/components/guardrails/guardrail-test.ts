@@ -108,8 +108,8 @@ export function isDeepEqual(a: unknown, b: unknown): boolean {
 		);
 	}
 	if (isPlainObject(a) && isPlainObject(b)) {
-		return [...Object.keys(a), ...Object.keys(b)].every((key) =>
-			isDeepEqual(a[key], b[key]),
+		return Array.from(new Set([...Object.keys(a), ...Object.keys(b)])).every(
+			(key) => isDeepEqual(a[key], b[key]),
 		);
 	}
 	return false;
