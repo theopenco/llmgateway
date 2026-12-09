@@ -1425,6 +1425,14 @@ anthropic.openapi(messages, async (c) => {
 				? parsedError.error.message
 				: errorData || response.statusText;
 
+		// Keep retry guidance (e.g. an image concurrency 429) for the client,
+		// streamed or not.
+		for (const [name, value] of response.headers) {
+			if (/^(retry-after|(x-)?ratelimit)/i.test(name)) {
+				c.header(name, value);
+			}
+		}
+
 		// Keep safeguard preflight rejections as HTTP 400s, including for
 		// streaming clients: no successful stream without the requested review.
 		if (

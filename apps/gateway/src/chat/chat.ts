@@ -108,6 +108,10 @@ import {
 } from "@/lib/iam.js";
 import { captureInProcessJson } from "@/lib/in-process-json.js";
 import {
+	acquireCurrentMediaSlot,
+	renderConcurrencyLimit,
+} from "@/lib/inflight-scope.js";
+import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
 	getUnifiedFinishReason,
@@ -3705,6 +3709,16 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
+	// Image models called directly (or through messages/responses) draw from
+	// the same image concurrency budget as /v1/images, which already holds
+	// the slot when it forwards here.
+	if (modelEmitsImages) {
+		const imageSlot = await acquireCurrentMediaSlot("images");
+		if (!imageSlot.allowed) {
+			return renderConcurrencyLimit(c, imageSlot.limit, "images");
+		}
+	}
+
 	// Source restriction is gated behind DEVPASS_ENFORCE_SOURCE_RESTRICTION so it
 	// can be enabled later. While disabled (default), all sources are allowed —
 	// the `source` value is still normalized and recorded in logs above, so we
@@ -7141,6 +7155,19 @@ chat.openapi(completions, async (c) => {
 		getRequestApiFormat(imageGenProviderMapping, !!webSearchTool),
 	);
 	let isImageGeneration = imageGenProviderMapping?.imageGenerations === true;
+	// A route or model list can resolve to an image model the request did not
+	// name; it draws from the same image budget (a no-op when already held).
+	if (
+		isImageGeneration ||
+		((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+			"image",
+		) === true
+	) {
+		const imageSlot = await acquireCurrentMediaSlot("images");
+		if (!imageSlot.allowed) {
+			return renderConcurrencyLimit(c, imageSlot.limit, "images");
+		}
+	}
 	const usesAwsBedrockConverse = () =>
 		isAwsBedrockConverse(usedProvider, getUsedProviderMapping()?.apiFormat);
 	// Claude on Bedrock signs thinking for Bedrock, not the Anthropic transport.
