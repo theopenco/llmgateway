@@ -401,6 +401,38 @@ describe("end-user top-up bonus", () => {
 		]);
 	});
 
+	test("partial refunds that add up to the payment reverse it exactly", async () => {
+		await seedWallet({
+			walletId: "wallet-thirds",
+			customerId: "cust-thirds",
+			externalId: "ext-thirds",
+			mode: "live",
+		});
+		await handleEndUserTopUpSucceeded(
+			makeTopUpIntent("pi_thirds", 300, {
+				walletId: "wallet-thirds",
+				netCredited: "1",
+				developerMargin: "1.9",
+				platformFee: "0.1",
+				bonusCredited: "1",
+			}),
+		);
+		expect(await getWalletBalance("wallet-thirds")).toBe(2);
+
+		// Three equal refunds, each a third of the payment; rounding each third
+		// on its own would leave a remainder behind.
+		mockChargeRefunds([
+			{ id: "re_thirds_3", amount: 100 },
+			{ id: "re_thirds_2", amount: 100 },
+			{ id: "re_thirds_1", amount: 100 },
+		]);
+		await handleChargeRefunded(chargeRefundedEvent("pi_thirds", 300, 300));
+
+		expect(await getWalletBalance("wallet-thirds")).toBe(0);
+		expect(await getOrgCredits()).toBe(100);
+		expect(await getMarginBalance()).toBe("0");
+	});
+
 	test("skips a top-up already reversed in full before per-refund booking", async () => {
 		await seedWallet({
 			walletId: "wallet-legacy",

@@ -2026,6 +2026,14 @@ export const walletLedger = snakeCase.table(
 		uniqueIndex("wallet_ledger_reversal_refund_unique")
 			.on(table.stripeRefundId)
 			.where(sql`${table.type} = 'reversal'`),
+		// Reversals without a refund id (written by the release before per-refund
+		// booking) stay unique per PaymentIntent, so that release can't
+		// double-reverse while it still serves webhooks during a rollout.
+		uniqueIndex("wallet_ledger_reversal_legacy_payment_intent_unique")
+			.on(table.stripePaymentIntentId)
+			.where(
+				sql`${table.type} = 'reversal' AND ${table.stripeRefundId} IS NULL`,
+			),
 	],
 );
 

@@ -2933,8 +2933,9 @@ async function sendEndUserTopUpReceipt(input: {
 export async function handleEndUserTopUpRefunded(
 	topUp: typeof tables.walletLedger.$inferSelect,
 	// The Stripe refund to book; `amount` is what it returned to the card, in
-	// dollars.
-	refund: { id: string; amount: Decimal },
+	// dollars. `previouslyRefunded` is the sum of the charge's earlier refunds,
+	// so the shares of all refunds add up to exactly the full top-up.
+	refund: { id: string; amount: Decimal; previouslyRefunded?: Decimal },
 ) {
 	const paymentIntentId = topUp.stripePaymentIntentId;
 	if (!paymentIntentId) {
@@ -2961,18 +2962,26 @@ export async function handleEndUserTopUpRefunded(
 		return;
 	}
 
-	// The share of the top-up this refund returns. A top-up without a recorded
-	// gross amount can only be reversed in full.
+	// The share of the top-up this refund returns: the cumulative refunded share
+	// through this refund minus the share through the earlier ones, so rounding
+	// never leaves a remainder once the charge is refunded in full. A top-up
+	// without a recorded gross amount can only be reversed in full.
 	const grossPaid = new Decimal(topUp.grossPaid ?? 0);
-	const refundShare = grossPaid.gt(0)
-		? Decimal.min(refund.amount.div(grossPaid), 1)
-		: new Decimal(1);
-	const isFullRefund = refundShare.eq(1);
+	const previouslyRefunded = refund.previouslyRefunded ?? new Decimal(0);
+	const shareThrough = (refunded: Decimal): Decimal =>
+		grossPaid.gt(0) ? Decimal.min(refunded.div(grossPaid), 1) : new Decimal(1);
+	const priorShare = previouslyRefunded.gt(0)
+		? shareThrough(previouslyRefunded)
+		: new Decimal(0);
+	const throughShare = shareThrough(previouslyRefunded.plus(refund.amount));
+	const isFullRefund = priorShare.eq(0) && throughShare.eq(1);
+	const portion = (total: Decimal, share: Decimal): Decimal =>
+		share.eq(1)
+			? total
+			: total.times(share).toDecimalPlaces(6, Decimal.ROUND_DOWN);
 	const shareOf = (value: string | null | undefined): Decimal => {
 		const total = new Decimal(value ?? 0);
-		return isFullRefund
-			? total
-			: total.times(refundShare).toDecimalPlaces(6, Decimal.ROUND_DOWN);
+		return portion(total, throughShare).minus(portion(total, priorShare));
 	};
 
 	const creditedShare = shareOf(topUp.netCredited);
@@ -3918,14 +3927,18 @@ export async function handleChargeRefunded(
 			);
 			return;
 		}
+		let previouslyRefunded = new Decimal(0);
 		for (const refund of [...activeRefunds].reverse()) {
+			const amount = stripeMinorUnitsToDecimal(
+				refund.amount,
+				refund.currency ?? charge.currency,
+			);
 			await handleEndUserTopUpRefunded(walletTopUp, {
 				id: refund.id,
-				amount: stripeMinorUnitsToDecimal(
-					refund.amount,
-					refund.currency ?? charge.currency,
-				),
+				amount,
+				previouslyRefunded,
 			});
+			previouslyRefunded = previouslyRefunded.plus(amount);
 		}
 		return;
 	}
