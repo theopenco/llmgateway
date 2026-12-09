@@ -37,7 +37,7 @@ Headers are recorded on chat completions, Messages (`/v1/messages`), Responses, 
 
 Send an `x-request-id` header to use your own ID for a request; otherwise the gateway generates one. Surrounding whitespace is trimmed. The ID is stored on the log entry, shown as **Request ID** in the log details, and searchable with the [Activity](/learn/activity) request ID filter. IDs need not be unique: a search returns every request that used the ID.
 
-Most endpoints return the ID in an `x-request-id` response header. Messages, Responses, the AI SDK protocol, and videos record your ID without echoing it.
+Responses return the ID in an `x-request-id` header, streaming or not.
 
 ## Viewing and Filtering
 
@@ -51,12 +51,11 @@ Custom headers are request metadata, not payload: they are recorded under the de
 To identify an end user, prefer a `safety_identifier` in the request body. LLM Gateway records it separately as `params.safety_identifier`; it does not override the fixed organization identifier used with providers. See [Safety identifiers](/features/compliance#safety-identifiers) for an example, endpoint-specific fields, and credits/BYOK forwarding rules.
 
 <Callout type="info">
-	Browser clients on an origin allowed by `GATEWAY_CORS_ORIGINS` cannot send
-	`X-LLMGateway-*`, `x-request-id`, or `x-source`: the gateway's CORS preflight
-	allows only `Content-Type`, `Authorization`, `Cache-Control`, `x-api-key`,
-	`x-no-cache`, `x-no-fallback`, the session headers, `mcp-session-id`, and
-	`MCP-Protocol-Version`, and does not expose `x-request-id` to scripts. Send
-	metadata from a server instead.
+	Browser clients on an origin allowed by `GATEWAY_CORS_ORIGINS` can send every
+	request header in the [reference](#header-reference) below and read the
+	response headers it lists. A browser preflight allows `X-LLMGateway-*` names
+	made of letters, digits, and hyphens (no underscores), up to 32 per request;
+	server-side requests have no such limit.
 </Callout>
 
 ## Example: Multi-tenant Application
