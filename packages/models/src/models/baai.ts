@@ -7,6 +7,7 @@ export const baaiModels = [
 		description:
 			"BAAI's multilingual embedding model supporting dense, sparse, and multi-vector retrieval across 100+ languages. 8K context, 1024-dim output.",
 		family: "baai",
+		openWeights: true,
 		output: ["embedding"],
 		releasedAt: new Date("2024-01-29"),
 		providers: [

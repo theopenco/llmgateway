@@ -39,6 +39,9 @@ import {
 	providers as providerDefinitions,
 	type PeakPricing,
 	type ProviderModelMapping,
+	getInferenceLocation,
+	getRegionLabel,
+	INFERENCE_LOCATIONS,
 } from "@llmgateway/models";
 import {
 	deriveStabilityMetrics,
@@ -137,6 +140,9 @@ const modelProviderMappingSchema = z.object({
 	providerId: z.string(),
 	externalId: z.string(),
 	region: z.string().nullable(),
+	// Derived from the region via packages/models; "global" when region-less.
+	inferenceLocation: z.enum(INFERENCE_LOCATIONS),
+	regionLabel: z.string().nullable(),
 	inputPrice: z.string().nullable(),
 	outputPrice: z.string().nullable(),
 	cachedInputPrice: z.string().nullable(),
@@ -307,6 +313,11 @@ internalModels.openapi(getModelsRoute, async (c) => {
 					: getPublicDiscount(mapping.providerId, model.id);
 			return {
 				...mapping,
+				inferenceLocation: getInferenceLocation(
+					mapping.providerId,
+					mapping.region,
+				),
+				regionLabel: getRegionLabel(mapping.providerId, mapping.region) ?? null,
 				discount: publicDiscount?.discountPercent ?? null,
 				discountExcludedCostTypes: publicDiscount?.excludedCostTypes ?? [],
 				quantization:

@@ -1,3 +1,4 @@
+import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { logger } from "@llmgateway/logger";
@@ -24,8 +25,9 @@ import type { BaseMessage } from "@llmgateway/models";
 import type { ContentFilterInternalScope } from "@llmgateway/shared";
 
 const INTERNAL_CLASSIFY_PATH = "/v1/classify";
-// In-cluster and CPU-bound (a few ms per prompt), so a slow answer means the
-// service is unhealthy; fail open quickly instead of holding the request.
+// In-cluster: a few ms per prompt, and a second-opinion review of a block is
+// capped at 3.5 s on the service side. Slower means the service is unhealthy;
+// fail open instead of holding the request.
 const INTERNAL_MODERATION_TIMEOUT_MS = 5_000;
 /** The service refuses prompts above this many UTF-8 bytes (HTTP 413). */
 export const INTERNAL_MODERATION_MAX_PROMPT_BYTES = 65_536;
@@ -309,14 +311,19 @@ export async function checkInternalContentFilter(
 	const flagged = results.some((result) => result.flagged === true);
 	// The raw verdicts (tags, score, reasons, fingerprint) ride along on the
 	// stored response so reviewers see what fired, not just the block
-	// decision; the admin classifier export reads them from there.
+	// decision; the admin classifier export reads them from there. EU mode
+	// keeps the verdict only: no prompt fingerprint or minhash leaves the EU.
+	const euMode = isEuGatewayMode();
 	const responses: ModerationApiPayload[] = [
 		{
 			model: INTERNAL_CLASSIFIER_MODEL,
-			results: results.map((result, index) => ({
-				...result,
-				...succeeded[index],
-			})),
+			results: results.map((result, index) => {
+				const { tags, block, score, reasons } = succeeded[index];
+				return {
+					...result,
+					...(euMode ? { tags, block, score, reasons } : succeeded[index]),
+				};
+			}),
 		},
 	];
 

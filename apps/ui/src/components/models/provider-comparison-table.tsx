@@ -36,6 +36,8 @@ import {
 	getMinPerImagePrice,
 	getMinPerSecondPrice,
 	getProviderIcon,
+	InferenceLocationBadge,
+	isEuMapping,
 	isMappingDeactivated,
 } from "@llmgateway/shared/components";
 import { formatNumber } from "@llmgateway/shared/number-format";
@@ -618,6 +620,9 @@ export function ProviderComparisonTable({
 														)}
 														{regionCount > 1 && (
 															<span>{regionCount} regions</span>
+														)}
+														{mappings.some(isEuMapping) && (
+															<InferenceLocationBadge location="eu" />
 														)}
 														{discount > 0 && (
 															<span className="font-medium text-green-600">
