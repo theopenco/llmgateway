@@ -5,6 +5,7 @@ import { forwardedCustomHeaders } from "@/chat/tools/extract-custom-headers.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import {
 	filterAccessibleModels,
 	getModelsAccess,
@@ -149,6 +150,7 @@ aisdk.post("/language-model", async (c) => {
 	});
 
 	if (!response.ok) {
+		forwardRateLimitHeaders(c, response);
 		const text = await response.text();
 		const message = extractInnerErrorMessage(text, response.statusText);
 		logger.warn("AI SDK -> chat completions request failed", {

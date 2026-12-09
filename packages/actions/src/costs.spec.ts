@@ -1617,7 +1617,7 @@ describe("calculateCosts", () => {
 			const result = await calculateCosts(
 				"gemini-3.5-flash",
 				"google-vertex",
-				"us-central1",
+				"eu",
 				1000,
 				700,
 				null,
@@ -1633,8 +1633,9 @@ describe("calculateCosts", () => {
 				null,
 				{ servedServiceTier: "priority" },
 			);
-			expect(result.inputCost).toBeCloseTo(0.0015);
-			expect(result.outputCost).toBeCloseTo(0.0063);
+			// EU regional rates (1.65 / 9.9 per 1M), no Priority multiplier.
+			expect(result.inputCost).toBeCloseTo(0.00165);
+			expect(result.outputCost).toBeCloseTo(0.00693);
 		});
 	});
 
@@ -2135,6 +2136,26 @@ describe("calculateCosts", () => {
 		const expectedTextCost = textTokens * (12 / 1e6);
 		const expectedImageCost = 2000 * (120 / 1e6);
 		expect(result.outputCost).toBeCloseTo(expectedTextCost + expectedImageCost);
+	});
+
+	it("bills Nano Banana 3 8K output at 11,340 image tokens", async () => {
+		const result = await calculateCosts(
+			"gemini-nano-banana-3",
+			"google-ai-studio",
+			null,
+			1000,
+			11440,
+			null,
+			undefined,
+			null,
+			1,
+			"8K",
+			0,
+		);
+
+		expect(result.imageOutputTokens).toBe(11340);
+		expect(result.imageOutputCost).toBeCloseTo(0.3402);
+		expect(result.outputCost).toBeCloseTo(0.00075 + 0.3402);
 	});
 
 	it("should fall back to default resolution when no imageSize is provided", async () => {
@@ -3653,5 +3674,51 @@ describe("Baidu exact pricing", () => {
 		expect(costs.inputCost).toBeCloseTo(0.3);
 		expect(costs.outputCost).toBeCloseTo(1.2);
 		expect(costs.cachedInputCost).toBeCloseTo(0.006);
+	});
+});
+
+describe("Vertex EU regional pricing", () => {
+	beforeEach(() => {
+		vi.mocked(mockGetEffectiveDiscount).mockImplementation(async () => ({
+			discount: "0",
+			source: "none",
+		}));
+	});
+
+	it.each([
+		["claude-opus-4-7", "vertex-anthropic", null, 5, 25, 0.5],
+		["claude-opus-4-7", "vertex-anthropic", "global", 5, 25, 0.5],
+		["claude-opus-4-7", "vertex-anthropic", "eu", 5.5, 27.5, 0.55],
+		["claude-sonnet-4-6", "vertex-anthropic", "europe-west1", 3.3, 16.5, 0.33],
+		["gemini-4-neon", "google-vertex", null, 3, 15, 0.15],
+		["gemini-4-neon", "google-vertex", "global", 3, 15, 0.15],
+		["gemini-4-neon", "google-vertex", "eu", 3.3, 16.5, 0.165],
+	])(
+		"bills %s on %s:%s at %s / %s (cached %s) per 1M",
+		async (model, provider, region, input, output, cached) => {
+			const costs = await calculateCosts(
+				model,
+				provider,
+				region,
+				2_000_000,
+				1_000_000,
+				1_000_000,
+			);
+			expect(costs.inputCost).toBeCloseTo(input);
+			expect(costs.outputCost).toBeCloseTo(output);
+			expect(costs.cachedInputCost).toBeCloseTo(cached);
+		},
+	);
+
+	it("bills the Claude Haiku 5.5 EU long-context tier", async () => {
+		const costs = await calculateCosts(
+			"claude-haiku-5-5",
+			"vertex-anthropic",
+			"eu",
+			1_000_000,
+			1_000_000,
+		);
+		expect(costs.inputCost).toBeCloseTo(0.55);
+		expect(costs.outputCost).toBeCloseTo(2.75);
 	});
 });

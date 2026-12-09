@@ -105,7 +105,8 @@ Never ask for or echo API keys or OAuth secrets. Keys for local e2e, demos or be
 ### Git and pull requests
 
 - Before starting any task, including read-only analysis, run `git fetch origin` and work from `origin/main` (or the PR branch): a stale checkout gives a wrong model catalogue, schema, and code. Branch new work off `origin/main`; read current state with `git show origin/main:<path>` when the checkout is shared and behind.
-- Start every task in its own worktree off `origin/main`; never edit in a checkout holding another task's uncommitted files. Before finishing, run `git status` and confirm every changed path belongs to the task.
+- Start every task in its own worktree off `origin/main` (`git worktree add --no-track .worktrees/<name> -b <branch> origin/main`); never edit in a checkout holding another task's uncommitted files. Before finishing, run `git status` and confirm every changed path belongs to the task.
+- NEVER push to `main`, not even a one-line fix: every change lands through a PR. Without `--no-track`, a branch started from `origin/main` tracks it, and with `push.default=upstream` `git push -u origin <branch>` updates `main`. Push a new branch with an explicit refspec: `git push -u origin HEAD:refs/heads/<branch>`. The `.husky/pre-push` hook rejects pushes to `main`.
 - Use conventional commit format for commits and PR titles; commit bodies are short one-line bullets, one change each, one topic per commit. Count the PR title before creating or editing it: at most 50 characters, `type(scope): ` included.
 - Do not `--amend` commits after pushing. Force-push only feature branches, never main. Never use `--no-verify`, `reset --hard` or `git clean` on a shared checkout.
 - When checking out an existing PR or remote branch, set its upstream (`gh pr checkout <n>`, or `git checkout -B <branch> FETCH_HEAD && git branch --set-upstream-to=origin/<branch>`).
@@ -118,7 +119,7 @@ Never ask for or echo API keys or OAuth secrets. Keys for local e2e, demos or be
 - To review, sync or resolve conflicts on an existing PR, follow the `pull-request` skill's Review loop and push to the same branch, never a new PR.
 - Write pull request links in full (`https://github.com/theopenco/llmgateway/pull/<n>`) in every PR status, summary and handoff, never as a bare `#<n>`; a commit hash does not replace the PR link.
 - PRs are ready for review (not drafts) unless the user asks otherwise, and their title and description always reflect the final scope. Split independently reviewable layers into native stacked PRs with `gh stack`.
-- Review is layered, not a single gate: self-review before the PR (`pull-request` skill), CodeRabbit on every PR, a maintainer review requested on `risk: high` (`pr-risk`), then the merge queue. `REVIEW.md` is the brief every reviewer loads; when a finding repeats, fix it at the source (ESLint rule, skill line, `REVIEW.md`) instead of re-explaining it.
+- Review is layered, not a single gate: self-review before the PR (`pull-request` skill), CodeRabbit on every PR, `risk-gate` approval scaled by risk, then the merge queue. `REVIEW.md` is the brief every reviewer loads; when a finding repeats, fix it at the source (ESLint rule, skill line, `REVIEW.md`) instead of re-explaining it.
 
 ## License
 

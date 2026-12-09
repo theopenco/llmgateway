@@ -1,3 +1,4 @@
+import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { getProviderHeaders } from "@llmgateway/actions";
@@ -164,6 +165,10 @@ function logJevError(
  * Whether Jev moderation can run at all (a TypeSafe credential is configured).
  */
 export async function hasJevContentFilterCredential(): Promise<boolean> {
+	// EU mode: Jev runs outside the EU.
+	if (isEuGatewayMode()) {
+		return false;
+	}
 	return await hasContentFilterCredential("typesafe");
 }
 
@@ -182,6 +187,13 @@ export async function checkJevContentFilter(
 	context: GatewayContentFilterContext,
 	requestSignal?: AbortSignal,
 ): Promise<OpenAIContentFilterCheckResult> {
+	// Last line of defence: request content never leaves the EU.
+	if (isEuGatewayMode()) {
+		logger.error("Jev content filter refused in EU mode", {
+			requestId: context.requestId,
+		});
+		return createFailedJevResult();
+	}
 	const startTime = Date.now();
 	const textInput = buildOpenAIContentFilterTextInput(messages);
 
