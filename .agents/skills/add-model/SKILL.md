@@ -229,7 +229,9 @@ Image and video are the one docs exception to never enumerating models: update
 Every `regionConfig` region needs an entry in `REGION_INFERENCE_LOCATIONS`
 (`packages/models/src/inference-location.ts`); an `eu` entry cites the
 provider's own docs. A region is `eu` only if inference cannot leave the EU: UK
-and Switzerland are `uk` and `ch`. A provider without a `regionConfig` that
+and Switzerland are `uk` and `ch`. The one exception is EEA-only residency
+(Norway, Iceland, Liechtenstein apply the GDPR directly), accepted for Mistral;
+say so in the entry's comment and in `eu-endpoint.mdx`. A provider without a `regionConfig` that
 runs every request in one place, whatever the key, goes in
 `PROVIDER_INFERENCE_LOCATIONS`; unlisted providers, and listed providers'
 mappings that carry a region (Airside listings), are `global`. An `eu` entry here also passes the
