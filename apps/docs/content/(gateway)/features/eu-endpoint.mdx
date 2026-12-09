@@ -106,7 +106,7 @@ When the platform [content filter](/resources/error-handling#gateway-content-fil
 
 ## Model availability
 
-The EU endpoint routes only to deployments that run in an EU region. Regions in the UK and Switzerland are not included. Browse the models that have an EU deployment, including Google Vertex AI models in EU regions, on the [models page](https://llmgateway.io/models?region=eu).
+The EU endpoint routes only to deployments that run in an EU region. Regions in the UK and Switzerland are not included. Browse the models that have an EU deployment, including Google Vertex AI models in EU regions, on the [models page](https://llmgateway.io/models?region=eu). Mistral deployments run in the European Economic Area (EEA), which may include Norway.
 
 `GET https://eu.llmgateway.io/v1/models` lists only EU deployments. On both endpoints, each entry in a provider's `regions` carries an `inference_location`, and each provider entry carries `inference_locations`.
 
