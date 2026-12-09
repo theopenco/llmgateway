@@ -170,6 +170,8 @@ function getStripe(): Stripe {
 }
 
 const AUTO_TOPUP_LOCK_KEY = "auto_topup_check";
+// A pending auto top-up younger than this blocks another one for the org.
+const PENDING_TOP_UP_WINDOW_MS = 60 * 60 * 1000;
 const CREDIT_PROCESSING_LOCK_KEY = "credit_processing";
 // Provider-key statuses that can still spend, so the spend fuse covers them.
 const SPEND_FUSE_STATUSES = ["active", "pending_deletion"] as const;
@@ -811,27 +813,62 @@ export async function processAutoTopUp(): Promise<void> {
 					continue;
 				}
 
-				// Insert pending transaction before creating payment intent
+				// Claim the top-up by inserting its pending transaction before
+				// creating the payment intent. The claim is serialized per org and
+				// re-checks the pending row and balance, so a pass that stalled past
+				// the lease TTL loses to the replica that took over instead of
+				// charging the org a second time.
 				let pendingTransaction;
 				try {
-					pendingTransaction = await db
-						.insert(tables.transaction)
-						.values({
-							organizationId: org.id,
-							type: "credit_topup",
-							creditAmount: feeBreakdown.baseAmount.toString(),
-							amount: feeBreakdown.totalAmount.toString(),
-							currency: "USD",
-							status: "pending",
-							description: `Auto top-up for ${topUpAmount} USD (total: ${feeBreakdown.totalAmount} including fees)`,
-						})
-						.returning()
-						.then((rows) => rows[0]);
+					pendingTransaction = await db.transaction(async (tx) => {
+						await tx.execute(
+							sql`SELECT pg_advisory_xact_lock(hashtext(${`auto-topup-claim:${org.id}`}))`,
+						);
+						const latestTopUp = await tx.query.transaction.findFirst({
+							where: {
+								organizationId: { eq: org.id },
+								type: { eq: "credit_topup" },
+							},
+							orderBy: { createdAt: "desc" },
+						});
+						const current = await tx.query.organization.findFirst({
+							where: { id: { eq: org.id } },
+						});
+						if (
+							(latestTopUp?.status === "pending" &&
+								latestTopUp.createdAt.getTime() >
+									Date.now() - PENDING_TOP_UP_WINDOW_MS) ||
+							!current ||
+							Number(current.credits || 0) >=
+								Number(current.autoTopUpThreshold ?? 10)
+						) {
+							return undefined;
+						}
+						const [inserted] = await tx
+							.insert(tables.transaction)
+							.values({
+								organizationId: org.id,
+								type: "credit_topup",
+								creditAmount: feeBreakdown.baseAmount.toString(),
+								amount: feeBreakdown.totalAmount.toString(),
+								currency: "USD",
+								status: "pending",
+								description: `Auto top-up for ${topUpAmount} USD (total: ${feeBreakdown.totalAmount} including fees)`,
+							})
+							.returning();
+						return inserted;
+					});
 				} finally {
 					// The pending row now counts in the gate's DB window sum, so the
 					// bridging reservation must go either way (kept on success it
 					// would double-count; kept on failure it would leak headroom).
 					await releaseTopUpReservation(org.id, feeBreakdown.totalAmount);
+				}
+				if (!pendingTransaction) {
+					logger.info(
+						`Skipping auto top-up for organization ${org.id}: another pass already topped it up`,
+					);
+					continue;
 				}
 
 				logger.info(
