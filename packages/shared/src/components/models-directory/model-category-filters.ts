@@ -1,5 +1,7 @@
 import { discountFraction } from "@/lib/discount";
 
+import { isEuMapping } from "./inference-location";
+
 import type { ApiModel, ApiModelProviderMapping } from "./api-types";
 
 export type CategoryFilterModel = Pick<
@@ -9,6 +11,8 @@ export type CategoryFilterModel = Pick<
 
 export type CategoryFilterMapping = Pick<
 	ApiModelProviderMapping,
+	| "providerId"
+	| "region"
 	| "vision"
 	| "webSearch"
 	| "reasoning"
@@ -17,7 +21,8 @@ export type CategoryFilterMapping = Pick<
 	| "contextSize"
 	| "inputPrice"
 	| "outputPrice"
->;
+> &
+	Partial<Pick<ApiModelProviderMapping, "inferenceLocation">>;
 
 export type ModelCategoryFilter =
 	| "text"
@@ -42,7 +47,8 @@ export type ModelCategoryFilter =
 	| "long-context"
 	| "cheapest"
 	| "open-source"
-	| "premium";
+	| "premium"
+	| "eu";
 
 export const LONG_CONTEXT_MIN_TOKENS = 200_000;
 export const CHEAPEST_MAX_INPUT_PRICE_PER_M = 0.2;
@@ -337,7 +343,8 @@ export function isTextOutput(output: string[] | null | undefined): boolean {
 		!output?.includes("embedding") &&
 		!output?.includes("rerank") &&
 		!output?.includes("decision") &&
-		!output?.includes("search")
+		!output?.includes("search") &&
+		(!output?.includes("audio") || output.includes("text"))
 	);
 }
 
@@ -410,6 +417,8 @@ export function applyCategoryFilter(
 			);
 		case "premium":
 			return model.premium;
+		case "eu":
+			return mappings.some(isEuMapping);
 		default:
 			return true;
 	}

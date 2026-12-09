@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
 import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
@@ -855,6 +856,86 @@ describe("image generation upstream streaming", () => {
 		expect(json.output_format).toBe("webp");
 	});
 
+	test("holds image models to the org's image concurrency budget on every endpoint", async () => {
+		const key = "rate_limit:org_inflight_images:org-id";
+		const bodies: Record<string, Record<string, unknown>> = {
+			"/v1/images/generations": { prompt: "A blue circle" },
+			"/v1/responses": { input: "A blue circle", store: false },
+			"/v4/ai/language-model": {
+				prompt: [
+					{ role: "user", content: [{ type: "text", text: "A blue circle" }] },
+				],
+			},
+		};
+		const request = (path: string) =>
+			app.request(path, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer test-token",
+					"x-no-fallback": "true",
+					"ai-gateway-protocol-version": "0.0.1",
+					"ai-language-model-specification-version": "4",
+					"ai-language-model-id": "openai/gpt-image-2",
+					"ai-language-model-streaming": "false",
+				},
+				body: JSON.stringify({
+					model: "openai/gpt-image-2",
+					...(bodies[path] ?? {
+						max_tokens: 1024,
+						messages: [{ role: "user", content: "A blue circle" }],
+					}),
+				}),
+			});
+
+		// Another image request of this tier-0 org is running.
+		await redisClient.zadd(key, Date.now(), "running-elsewhere");
+		for (const path of [
+			"/v1/images/generations",
+			"/v1/chat/completions",
+			"/v1/messages",
+			"/v1/responses",
+			"/v4/ai/language-model",
+		]) {
+			const res = await request(path);
+			expect(res.status, path).toBe(429);
+			expect(res.headers.get("Retry-After"), path).toBe("1");
+			expect(res.headers.get("RateLimit-Limit"), path).toBe("1");
+			expect((await res.json()).error.message).toContain(
+				"Too many concurrent image generations for this organization (limit: 1)",
+			);
+		}
+		// Streamed Anthropic errors keep the retry guidance too.
+		const streamed = await app.request("/v1/messages", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer test-token",
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({
+				model: "openai/gpt-image-2",
+				max_tokens: 1024,
+				stream: true,
+				messages: [{ role: "user", content: "A blue circle" }],
+			}),
+		});
+		expect(streamed.headers.get("Retry-After")).toBe("1");
+		expect(await streamed.text()).toContain(
+			"Too many concurrent image generations",
+		);
+		expect(upstreamRequests).toHaveLength(0);
+
+		await redisClient.zrem(key, "running-elsewhere");
+		// /v1/images forwards to chat completions in its own slot, not a second one.
+		for (const path of ["/v1/images/generations", "/v1/chat/completions"]) {
+			const res = await request(path);
+			expect(res.status).toBe(200);
+		}
+		expect(upstreamRequests).toHaveLength(2);
+		expect(await redisClient.zcard(key)).toBe(0);
+	});
+
 	describe.each(["openai", "azure"])("%s moderation", (provider) => {
 		describe.each(["generations", "edits", "chat"])("%s", (endpoint) => {
 			test.each(["auto", "low"])(
@@ -1540,5 +1621,115 @@ describe("image key rotation", () => {
 		expect(res.status, JSON.stringify(json)).toBe(200);
 		expect(json.data).toHaveLength(1);
 		expect(usedKeys).toEqual(["revoked-key", "live-key"]);
+	});
+});
+
+describe("Nano Banana 3 native output options", () => {
+	const harness = createGatewayApiTestHarness();
+	const upstreamBodies: any[] = [];
+
+	beforeEach(async () => {
+		upstreamBodies.length = 0;
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("test-token"),
+			projectId: "project-id",
+			createdBy: "user-id",
+			description: "Test API Key",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-google",
+			...encryptProviderKeyForStorage(
+				"google-key",
+				"provider-key-google",
+				"org-id",
+			),
+			provider: "google-ai-studio",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+
+		const originalFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = new URL(
+				typeof input === "string" || input instanceof URL ? input : input.url,
+			);
+			if (!url.href.startsWith(harness.mockServerUrl)) {
+				return await originalFetch(input, init);
+			}
+			const body = JSON.parse(String(init?.body));
+			upstreamBodies.push(body);
+			const parts = [
+				{
+					inlineData: {
+						mimeType: "image/png",
+						data: pngBytes.toString("base64"),
+					},
+				},
+			];
+			if (body.generationConfig?.imageConfig?.task === "SVG_LAYERING") {
+				parts.push({
+					inlineData: { mimeType: "image/svg+xml", data: svgBase64 },
+				});
+			}
+			return Response.json({
+				candidates: [
+					{
+						content: { parts, role: "model" },
+						finishReason: "STOP",
+						index: 0,
+					},
+				],
+				usageMetadata: {
+					promptTokenCount: 10,
+					candidatesTokenCount: 1120,
+					totalTokenCount: 1130,
+				},
+			});
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const generate = async (body: Record<string, unknown>) => {
+		const res = await app.request("/v1/images/generations", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer test-token",
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({
+				model: "google-ai-studio/gemini-nano-banana-3",
+				prompt: "A jazz festival poster",
+				...body,
+			}),
+		});
+		return { res, json: await res.json() };
+	};
+
+	test("asks Google for a transparent background", async () => {
+		const { res, json } = await generate({
+			background: "transparent",
+			size: "8K",
+		});
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(upstreamBodies[0].generationConfig.imageConfig).toEqual({
+			imageSize: "8K",
+			background: "TRANSPARENT",
+		});
+	});
+
+	test("returns the layered SVG document, not its raster preview", async () => {
+		const { res, json } = await generate({ output_format: "svg" });
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(upstreamBodies[0].generationConfig.imageConfig).toEqual({
+			task: "SVG_LAYERING",
+		});
+		expect(json.output_format).toBe("svg");
+		expect(json.data).toHaveLength(1);
+		expect(json.data[0].b64_json).toBe(svgBase64);
 	});
 });

@@ -1,0 +1,285 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "775dc9ea-e45b-4907-adb9-e1ee74a0f07f",
+  "prevIds": [
+    "da2155ba-5d8e-4054-9e36-e6e49f596dc8"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_history",
+        "total_cache_write_tokens"
+      ],
+      "writes": [
+        "s|col|public.model_history.total_cache_write_tokens",
+        "n|col|public.model_history.total_cache_write_tokens",
+        "e|col|public.model_history.total_cache_write_tokens"
+      ],
+      "reads": [
+        "n|tbl|public.model_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_history",
+        "total_cache_write_input_cost"
+      ],
+      "writes": [
+        "s|col|public.model_history.total_cache_write_input_cost",
+        "n|col|public.model_history.total_cache_write_input_cost",
+        "e|col|public.model_history.total_cache_write_input_cost"
+      ],
+      "reads": [
+        "n|tbl|public.model_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_history_hourly",
+        "total_cache_write_tokens"
+      ],
+      "writes": [
+        "s|col|public.model_history_hourly.total_cache_write_tokens",
+        "n|col|public.model_history_hourly.total_cache_write_tokens",
+        "e|col|public.model_history_hourly.total_cache_write_tokens"
+      ],
+      "reads": [
+        "n|tbl|public.model_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_history_hourly",
+        "total_cache_write_input_cost"
+      ],
+      "writes": [
+        "s|col|public.model_history_hourly.total_cache_write_input_cost",
+        "n|col|public.model_history_hourly.total_cache_write_input_cost",
+        "e|col|public.model_history_hourly.total_cache_write_input_cost"
+      ],
+      "reads": [
+        "n|tbl|public.model_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "total_cache_write_tokens"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.total_cache_write_tokens",
+        "n|col|public.model_provider_mapping_history.total_cache_write_tokens",
+        "e|col|public.model_provider_mapping_history.total_cache_write_tokens"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "total_cache_write_input_cost"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.total_cache_write_input_cost",
+        "n|col|public.model_provider_mapping_history.total_cache_write_input_cost",
+        "e|col|public.model_provider_mapping_history.total_cache_write_input_cost"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "total_cache_write_tokens"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.total_cache_write_tokens",
+        "n|col|public.model_provider_mapping_history_hourly.total_cache_write_tokens",
+        "e|col|public.model_provider_mapping_history_hourly.total_cache_write_tokens"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "total_cache_write_input_cost"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.total_cache_write_input_cost",
+        "n|col|public.model_provider_mapping_history_hourly.total_cache_write_input_cost",
+        "e|col|public.model_provider_mapping_history_hourly.total_cache_write_input_cost"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_history",
+        "name": "total_cache_write_tokens",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_history",
+        "name": "total_cache_write_input_cost",
+        "type": "real",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_history_hourly",
+        "name": "total_cache_write_tokens",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_history_hourly",
+        "name": "total_cache_write_input_cost",
+        "type": "real",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "total_cache_write_tokens",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "total_cache_write_input_cost",
+        "type": "real",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "total_cache_write_tokens",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "total_cache_write_input_cost",
+        "type": "real",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

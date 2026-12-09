@@ -40,6 +40,7 @@ import { ModelStatusBadgeAuto } from "@/components/models/model-status-badge-aut
 import { buildProviderTabBranding } from "@/components/models/provider-tab-branding";
 import { ProviderTabs } from "@/components/models/provider-tabs";
 import { VirtualModelBanner } from "@/components/models/virtual-model-banner";
+import { WhereItRuns } from "@/components/models/where-it-runs";
 import { JsonLd } from "@/components/seo/json-ld";
 import { findPublicModelDefinition } from "@/lib/airside-model-fallback";
 import { Badge } from "@/lib/components/badge";
@@ -50,6 +51,7 @@ import {
 import { fetchProviders } from "@/lib/fetch-models";
 import { isLoungeChatModel } from "@/lib/model-utils";
 import { buildRatingSchema, type ModelRatingsData } from "@/lib/rating-schema";
+import { decodeRouteParam } from "@/lib/route-params";
 import { fetchServerData } from "@/lib/server-api";
 
 import {
@@ -81,9 +83,9 @@ async function findProviderInfo(providerId: string) {
 
 export default async function ModelProviderPage({ params }: PageProps) {
 	const { name, provider } = await params;
-	const decodedName = decodeURIComponent(name);
+	const decodedName = decodeRouteParam(name);
 	const canonicalName = getVirtualModelTarget(decodedName)?.id ?? decodedName;
-	const decodedProvider = decodeURIComponent(provider);
+	const decodedProvider = decodeRouteParam(provider);
 
 	// fetchServerData resolves to null on failure, including after an early 404.
 	const modelDataPromise = Promise.all([
@@ -582,6 +584,17 @@ export default async function ModelProviderPage({ params }: PageProps) {
 								})),
 							)}
 						/>
+						<WhereItRuns
+							modelId={canonicalName}
+							showProviderLinks={false}
+							mappings={providerMappings
+								.filter((p) => !isMappingDeactivated(p))
+								.map((p) => ({
+									providerId: p.providerId,
+									providerName: providerInfo?.name ?? p.providerId,
+									region: p.region,
+								}))}
+						/>
 					</div>
 				</div>
 			</div>
@@ -612,8 +625,8 @@ export async function generateMetadata({
 	params,
 }: PageProps): Promise<Metadata> {
 	const { name, provider } = await params;
-	const decodedName = decodeURIComponent(name);
-	const decodedProvider = decodeURIComponent(provider);
+	const decodedName = decodeRouteParam(name);
+	const decodedProvider = decodeRouteParam(provider);
 
 	const providerInfoPromise = findProviderInfo(decodedProvider);
 	const model = await findPublicModelDefinition(decodedName);

@@ -47,6 +47,30 @@ describe.each([
 	);
 });
 
+describe("EU mode", () => {
+	beforeEach(() => vi.stubEnv("GATEWAY_REGION", "eu"));
+
+	test("defaults to the EU gateway in production", () => {
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("GATEWAY_URL", undefined);
+		expect(getMcpGatewayUrl()).toBe("https://eu.llmgateway.io");
+	});
+
+	test.each([
+		["GATEWAY_URL", "https://api.llmgateway.io"],
+		["GATEWAY_BACKEND_URL", "https://API.llmgateway.io/"],
+		["MCP_GATEWAY_URL", "https://api.llmgateway.io"],
+	])("refuses the US gateway from %s", (name, url) => {
+		vi.stubEnv(name, url);
+		expect(getMcpGatewayUrl).toThrow("must not call the US gateway");
+	});
+
+	test("keeps a configured EU gateway", () => {
+		vi.stubEnv("GATEWAY_URL", "https://eu.llmgateway.io");
+		expect(getMcpGatewayUrl()).toBe("https://eu.llmgateway.io");
+	});
+});
+
 test("an explicit MCP override remains HTTPS-only and takes precedence", () => {
 	vi.stubEnv("GATEWAY_BACKEND_URL", "http://localhost:4301");
 	vi.stubEnv("MCP_GATEWAY_URL", "https://override.example.com/");

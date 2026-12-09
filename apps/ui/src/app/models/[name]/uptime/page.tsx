@@ -27,6 +27,7 @@ import {
 import { fetchModelDiscounts, fetchProviders } from "@/lib/fetch-models";
 import { buildFaqSchema } from "@/lib/model-faq";
 import { getCheapestOgMapping } from "@/lib/model-og";
+import { decodeRouteParam } from "@/lib/route-params";
 
 import {
 	models as modelDefinitions,
@@ -50,7 +51,7 @@ interface PageProps {
 
 export default async function ModelUptimePage({ params }: PageProps) {
 	const { name } = await params;
-	const decodedName = decodeURIComponent(name);
+	const decodedName = decodeRouteParam(name);
 
 	// fetchProviders resolves to a fallback, including after an early 404.
 	const providersPromise = fetchProviders();
@@ -355,7 +356,7 @@ export async function generateMetadata({
 	params,
 }: PageProps): Promise<Metadata> {
 	const { name } = await params;
-	const decodedName = decodeURIComponent(name);
+	const decodedName = decodeRouteParam(name);
 	const [model, discounts] = await Promise.all([
 		findPublicModelDefinition(decodedName),
 		fetchModelDiscounts(decodedName),
