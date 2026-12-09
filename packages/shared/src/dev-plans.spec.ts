@@ -16,6 +16,7 @@ import {
 	getRemainingDailyAllowance,
 	getRemainingPremiumWeeklyAllowance,
 	isDailyWindowExpired,
+	getDevPlanCarriedInCredits,
 } from "./dev-plans.js";
 
 describe("getDevPlanCreditsLimit", () => {
@@ -233,5 +234,23 @@ describe("getDevPlanCycleUsageFraction", () => {
 			DEV_PLAN_RESET_PASS_REDEEM_MAX_CYCLE_USAGE,
 		);
 		expect(DEV_PLAN_RESET_PASS_PURCHASE_MAX_CYCLE_USAGE).toBeLessThan(1);
+	});
+});
+
+describe("getDevPlanCarriedInCredits", () => {
+	it("returns the stored limit above the tier allotment", () => {
+		expect(getDevPlanCarriedInCredits(158, "237.00")).toBe(79);
+		expect(getDevPlanCarriedInCredits(158, "232.5")).toBe(74.5);
+	});
+
+	it("avoids float artifacts", () => {
+		expect(getDevPlanCarriedInCredits(58, "58.3")).toBe(0.3);
+	});
+
+	it("is zero at or below the allotment and for missing limits", () => {
+		expect(getDevPlanCarriedInCredits(158, "158")).toBe(0);
+		expect(getDevPlanCarriedInCredits(158, "100")).toBe(0);
+		expect(getDevPlanCarriedInCredits(158, null)).toBe(0);
+		expect(getDevPlanCarriedInCredits(158, "not-a-number")).toBe(0);
 	});
 });

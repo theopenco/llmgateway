@@ -1397,6 +1397,7 @@ anthropic.openapi(messages, async (c) => {
 		},
 		body: JSON.stringify(openaiRequest),
 	});
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		logger.warn("Anthropic -> OpenAI request failed", {
@@ -1425,9 +1426,6 @@ anthropic.openapi(messages, async (c) => {
 			typeof parsedError.error.message === "string"
 				? parsedError.error.message
 				: errorData || response.statusText;
-
-		// Keep retry guidance (e.g. an image concurrency 429), streamed or not.
-		forwardRateLimitHeaders(c, response);
 
 		// Keep safeguard preflight rejections as HTTP 400s, including for
 		// streaming clients: no successful stream without the requested review.

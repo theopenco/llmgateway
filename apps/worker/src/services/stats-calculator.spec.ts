@@ -2109,6 +2109,50 @@ describe("stats-calculator", () => {
 			expect(archivedModel.logsCount).toBe(17);
 		});
 
+		it("rolls up an hour whose latency totals exceed the int range", async () => {
+			const minuteTotals = {
+				logsCount: 1000,
+				totalDuration: 1_500_000_000,
+				totalTimeToFirstToken: 1_500_000_000,
+				totalTimeToFirstReasoningToken: 1_500_000_000,
+			};
+			const minutes = [300_000, 600_000].map(
+				(offsetMs) => new Date(currentHour.getTime() + offsetMs),
+			);
+			await db.insert(modelProviderMappingHistory).values(
+				minutes.map((minuteTimestamp) => ({
+					modelProviderMappingId: "mapping-1",
+					modelId: "gpt-4",
+					providerId: "openai",
+					usedMode: "credits" as const,
+					minuteTimestamp,
+					...minuteTotals,
+				})),
+			);
+			await db.insert(modelHistory).values(
+				minutes.map((minuteTimestamp) => ({
+					modelId: "gpt-4",
+					usedMode: "credits" as const,
+					minuteTimestamp,
+					...minuteTotals,
+				})),
+			);
+
+			await calculateHourlyHistory();
+
+			const expected = {
+				totalDuration: 3_000_000_000,
+				totalTimeToFirstToken: 3_000_000_000,
+				totalTimeToFirstReasoningToken: 3_000_000_000,
+			};
+			const [mappingRow] = await db
+				.select()
+				.from(modelProviderMappingHistoryHourly);
+			expect(mappingRow).toMatchObject(expected);
+			const [modelRow] = await db.select().from(modelHistoryHourly);
+			expect(modelRow).toMatchObject(expected);
+		});
+
 		it("should roll up minute history into hourly summaries", async () => {
 			await db.insert(modelHistory).values([
 				{

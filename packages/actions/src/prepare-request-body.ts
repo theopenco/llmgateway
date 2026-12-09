@@ -1886,30 +1886,65 @@ function extractLastUserPromptAndImages(messages: BaseMessage[]): {
 	return { prompt, imageUrls };
 }
 
+const CLAUDE_MIN_THINKING_BUDGET = 1024;
+const CLAUDE_MAX_THINKING_BUDGET = 128000;
+// Reply allowance kept above the thinking budget in max_tokens.
+const CLAUDE_MIN_RESPONSE_TOKENS = 1000;
+
+/**
+ * Claude thinking budget for an effort or explicit `reasoning.max_tokens`,
+ * capped so budget plus a reply allowance fits the mapping's `maxOutput`:
+ * Anthropic needs max_tokens > budget_tokens, and the gateway rejects an
+ * effective max_tokens above `maxOutput` (e.g. effort "max" on a 32K model).
+ */
 function claudeThinkingBudget(
 	effort: string | undefined,
 	reasoningMaxTokens: number | undefined,
 	noEffortBudget: number,
+	maxOutput: number | undefined,
 ): number {
+	let budget: number;
 	if (reasoningMaxTokens !== undefined) {
-		// Claude thinking budgets range from 1024 to 128000 tokens
-		return Math.max(Math.min(reasoningMaxTokens, 128000), 1024);
+		budget = Math.max(
+			Math.min(reasoningMaxTokens, CLAUDE_MAX_THINKING_BUDGET),
+			CLAUDE_MIN_THINKING_BUDGET,
+		);
+	} else if (!effort) {
+		budget = noEffortBudget;
+	} else {
+		switch (effort) {
+			case "low":
+				budget = 1024;
+				break;
+			case "high":
+				budget = 4000;
+				break;
+			case "xhigh":
+				budget = 16000;
+				break;
+			case "max":
+				budget = 32000;
+				break;
+			default:
+				budget = 2000;
+		}
 	}
-	if (!effort) {
-		return noEffortBudget;
+	if (maxOutput === undefined) {
+		return budget;
 	}
-	switch (effort) {
-		case "low":
-			return 1024;
-		case "high":
-			return 4000;
-		case "xhigh":
-			return 16000;
-		case "max":
-			return 32000;
-		default:
-			return 2000;
-	}
+	return Math.max(
+		Math.min(budget, maxOutput - CLAUDE_MIN_RESPONSE_TOKENS),
+		Math.min(budget, CLAUDE_MIN_THINKING_BUDGET),
+	);
+}
+
+/** Smallest max_tokens leaving a reply allowance above the budget, capped at `maxOutput`. */
+function claudeThinkingMaxTokensFloor(
+	budget: number,
+	maxOutput: number | undefined,
+): number {
+	const floor = budget + CLAUDE_MIN_RESPONSE_TOKENS;
+	return maxOutput === undefined ? floor : Math.min(floor, maxOutput);
 }
 
 export async function prepareRequestBody(
@@ -3965,20 +4000,25 @@ export async function prepareRequestBody(
 			const thinkingEffort =
 				reasoning_effort === "none" ? undefined : reasoning_effort;
 
-			// Set max_tokens, ensuring it's higher than thinking budget when reasoning is enabled
-			// Use reasoning_max_tokens if provided, otherwise fall back to reasoning_effort mapping
-			const thinkingBudget = supportsReasoning
-				? claudeThinkingBudget(thinkingEffort, reasoning_max_tokens, 0)
-				: 0;
 			// Anthropic's Messages API requires max_tokens to be set. When the
 			// caller didn't specify one, fall back to the model's full advertised
 			// maxOutput (e.g. 128000 for Opus 4.7) rather than Anthropic's
 			// historical 1024 default — that default silently truncates large
 			// responses and mid-emission tool calls, breaking agent loops.
 			const modelMaxOutput = providerMappingForOptions?.maxOutput;
+			// Set max_tokens, ensuring it's higher than thinking budget when reasoning is enabled
+			// Use reasoning_max_tokens if provided, otherwise fall back to reasoning_effort mapping
+			const thinkingBudget = supportsReasoning
+				? claudeThinkingBudget(
+						thinkingEffort,
+						reasoning_max_tokens,
+						0,
+						modelMaxOutput,
+					)
+				: 0;
 			const fallbackMaxTokens = Math.max(
 				modelMaxOutput ?? 4096,
-				thinkingBudget + 1000,
+				claudeThinkingMaxTokensFloor(thinkingBudget, modelMaxOutput),
 			);
 			requestBody.max_tokens = max_tokens ?? fallbackMaxTokens;
 
@@ -4375,12 +4415,15 @@ export async function prepareRequestBody(
 						budget_tokens: thinkingBudget,
 					};
 					// Anthropic rejects the request outright when `max_tokens` is not
-					// strictly greater than `thinking.budget_tokens`. The budget cannot
-					// be lowered to fit (1024 is Anthropic's minimum), so a caller-
-					// supplied max_tokens that leaves no room for a reply is raised to
-					// the budget plus a minimum response allowance — mirroring the
-					// aws-bedrock branch.
-					const reasoningFloor = thinkingBudget + 1000;
+					// strictly greater than `thinking.budget_tokens`. The budget is only
+					// lowered to fit `maxOutput` (1024 is Anthropic's minimum), so a
+					// caller-supplied max_tokens that leaves no room for a reply is
+					// raised to the budget plus a minimum response allowance, capped at
+					// `maxOutput` — mirroring the aws-bedrock branch.
+					const reasoningFloor = claudeThinkingMaxTokensFloor(
+						thinkingBudget,
+						modelMaxOutput,
+					);
 					if (requestBody.max_tokens < reasoningFloor) {
 						requestBody.max_tokens = reasoningFloor;
 					}
@@ -5097,10 +5140,12 @@ export async function prepareRequestBody(
 			) {
 				// Claude models on Converse all use budget thinking; adaptive ones are
 				// on the Messages API.
+				const bedrockMaxOutput = providerMappingForOptions?.maxOutput;
 				const thinkingBudget = claudeThinkingBudget(
 					bedrockThinkingEffort,
 					reasoning_max_tokens,
 					2000,
+					bedrockMaxOutput,
 				);
 				requestBody.additionalModelRequestFields ??= {};
 				requestBody.additionalModelRequestFields.thinking = {
@@ -5109,7 +5154,10 @@ export async function prepareRequestBody(
 				};
 				// Ensure maxTokens leaves room for the thinking budget plus a
 				// minimum response.
-				const reasoningFloor = thinkingBudget + 1000;
+				const reasoningFloor = claudeThinkingMaxTokensFloor(
+					thinkingBudget,
+					bedrockMaxOutput,
+				);
 				inferenceConfig.maxTokens ??= reasoningFloor;
 				if (inferenceConfig.maxTokens < reasoningFloor) {
 					inferenceConfig.maxTokens = reasoningFloor;

@@ -78,3 +78,17 @@ describe("dashboard daily cap", () => {
 		expect(html).not.toContain("Daily usage cap reached");
 	});
 });
+
+describe("monthly allowance carry-over", () => {
+	test("names the carried-over part of an allowance above the plan base", () => {
+		const html = renderToStaticMarkup(
+			createElement(UsageSummaryCard, { ...props, carriedIn: 74.5 }),
+		);
+		expect(html).toContain("includes $74.50 carried over");
+	});
+
+	test("omits the note when nothing was carried over", () => {
+		const html = renderToStaticMarkup(createElement(UsageSummaryCard, props));
+		expect(html).not.toContain("carried over");
+	});
+});

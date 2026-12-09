@@ -41,6 +41,7 @@ import {
 import { useOrganization } from "@/hooks/useOrganization";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useUser } from "@/hooks/useUser";
+import { createChatSettingsPersister } from "@/lib/chat-settings";
 import { organizationCreditErrorMessage } from "@/lib/credit-error";
 import { useApi } from "@/lib/fetch-client";
 import { getModelImageConfig } from "@/lib/image-gen";
@@ -927,22 +928,6 @@ export default function ChatPageClient({
 		[addToolApprovalResponse, sendMessage, buildRequestOptions],
 	);
 
-	const regenerateWithHeaders = useCallback(
-		(options?: any) => {
-			const lastUserMessage = [...messagesRef.current]
-				.reverse()
-				.find((m) => m.role === "user");
-			const hasImageAttachments = lastUserMessage?.parts?.some(
-				(p: any) =>
-					(p.type === "file" && p.mediaType?.startsWith("image/")) ||
-					p.type === "image_url",
-			);
-			streamingChatIdRef.current = chatIdRef.current;
-			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
-		},
-		[regenerate, buildRequestOptions],
-	);
-
 	// Additional comparison chat windows (primary + up to two comparison panels)
 	const [comparisonEnabled, setComparisonEnabled] = useState(
 		() => searchParams.get("compare") === "1",
@@ -994,6 +979,47 @@ export default function ChatPageClient({
 	const forkChat = useForkChat();
 	const { data: currentChatData, isLoading: isChatLoading } = useDataChat(
 		currentChatId ?? "",
+	);
+	const { mutateAsync: updateChatAsync } = updateChat;
+	const saveChatSettings = useMemo(
+		() =>
+			createChatSettingsPersister((id, body) =>
+				updateChatAsync({ params: { path: { id } }, body }),
+			),
+		[updateChatAsync],
+	);
+
+	// Chats reopen with their stored model and web search setting, so save a
+	// switch made mid-conversation when the chat is next used.
+	const persistChatSettings = useCallback(
+		(chatId: string) => {
+			const storedChat =
+				currentChatData?.chat?.id === chatId ? currentChatData.chat : undefined;
+			saveChatSettings(chatId, storedChat, {
+				model: selectedModel,
+				webSearch: webSearchEnabled,
+			});
+		},
+		[currentChatData?.chat, selectedModel, webSearchEnabled, saveChatSettings],
+	);
+
+	const regenerateWithHeaders = useCallback(
+		(options?: any) => {
+			const lastUserMessage = [...messagesRef.current]
+				.reverse()
+				.find((m) => m.role === "user");
+			const hasImageAttachments = lastUserMessage?.parts?.some(
+				(p: any) =>
+					(p.type === "file" && p.mediaType?.startsWith("image/")) ||
+					p.type === "image_url",
+			);
+			streamingChatIdRef.current = chatIdRef.current;
+			if (chatIdRef.current) {
+				persistChatSettings(chatIdRef.current);
+			}
+			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
+		},
+		[regenerate, buildRequestOptions, persistChatSettings],
 	);
 
 	// Keep the project context in sync: an existing chat's own projectId wins;
@@ -1424,6 +1450,9 @@ export default function ChatPageClient({
 					},
 				});
 				savedUserMessage = savedMessage.message;
+				if (!isNewChat) {
+					persistChatSettings(chatId);
+				}
 			} catch (error: any) {
 				// If chat not found, it means the chat was deleted or is stale
 				if (
@@ -1709,6 +1738,8 @@ export default function ChatPageClient({
 					...(audios.length ? { audios: JSON.stringify(audios) } : {}),
 				},
 			});
+
+			persistChatSettings(chatId);
 
 			const current = messagesRef.current;
 			const messageIndex = current.findIndex((m) => m.id === message.id);
@@ -2585,6 +2616,36 @@ function ExtraChatPanel({
 	const addMessage = useAddMessage();
 	const forkChatMutation = useForkChat();
 	const { data: comparisonChatData } = useDataChat(comparisonChatId ?? "");
+	const { mutateAsync: updateComparisonChatAsync } = useUpdateChat({
+		silent: true,
+	});
+	const savePanelSettings = useMemo(
+		() =>
+			createChatSettingsPersister((id, body) =>
+				updateComparisonChatAsync({ params: { path: { id } }, body }),
+			),
+		[updateComparisonChatAsync],
+	);
+
+	// Comparison chats reopen with their stored settings too.
+	const persistPanelSettings = useCallback(
+		(chatId: string) => {
+			const storedChat =
+				comparisonChatData?.chat?.id === chatId
+					? comparisonChatData.chat
+					: undefined;
+			savePanelSettings(chatId, storedChat, {
+				model: selectedModel,
+				webSearch: webSearchEnabled,
+			});
+		},
+		[
+			comparisonChatData?.chat,
+			selectedModel,
+			webSearchEnabled,
+			savePanelSettings,
+		],
+	);
 
 	const ensureComparisonChat = useCallback(
 		async (content: string): Promise<string> => {
@@ -2602,6 +2663,7 @@ function ExtraChatPanel({
 				body: {
 					title,
 					model: selectedModel,
+					webSearch: webSearchEnabled,
 					// Child comparison chats are never listed in history, so they
 					// don't need an organization context.
 					parentChatId: parentId,
@@ -2616,6 +2678,7 @@ function ExtraChatPanel({
 		[
 			createChat,
 			selectedModel,
+			webSearchEnabled,
 			primaryChatId,
 			primaryChatIdRef,
 			onComparisonChatCreated,
@@ -2914,9 +2977,12 @@ function ExtraChatPanel({
 					(p.type === "file" && p.mediaType?.startsWith("image/")) ||
 					p.type === "image_url",
 			);
+			if (comparisonChatIdRef.current) {
+				persistPanelSettings(comparisonChatIdRef.current);
+			}
 			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
 		},
-		[regenerate, buildRequestOptions],
+		[regenerate, buildRequestOptions, persistPanelSettings],
 	);
 
 	const effectiveText = syncInput ? syncedText : text;
@@ -2943,12 +3009,19 @@ function ExtraChatPanel({
 					params: { path: { id: chatId } },
 					body: { role: "user", content: trimmed },
 				});
+				persistPanelSettings(chatId);
 				return savedMessage.message;
 			} catch {
 				return undefined;
 			}
 		},
-		[syncInput, onSyncedSubmitFromPanel, ensureComparisonChat, addMessage],
+		[
+			syncInput,
+			onSyncedSubmitFromPanel,
+			ensureComparisonChat,
+			addMessage,
+			persistPanelSettings,
+		],
 	);
 
 	// When the primary chat is reset (New Chat), clear this panel's messages,
@@ -2985,6 +3058,7 @@ function ExtraChatPanel({
 			setSelectedModel(comparisonChatData.chat.model);
 			onModelChange?.(comparisonChatData.chat.model);
 		}
+		setWebSearchEnabled(comparisonChatData.chat.webSearch);
 
 		const filteredMessages = comparisonChatData.messages.filter(
 			(msg, index, arr) =>
@@ -3058,6 +3132,8 @@ function ExtraChatPanel({
 				body: { role: "user", content: trimmed },
 			});
 
+			persistPanelSettings(chatId);
+
 			const parts: any[] = [{ type: "text", text: trimmed }];
 
 			await sendMessageWithHeaders(
@@ -3081,6 +3157,7 @@ function ExtraChatPanel({
 		selectedModel,
 		ensureComparisonChat,
 		addMessage,
+		persistPanelSettings,
 	]);
 
 	return (
