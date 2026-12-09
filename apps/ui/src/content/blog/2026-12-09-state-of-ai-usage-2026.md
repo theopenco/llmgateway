@@ -32,6 +32,12 @@ The short version: there was no single race this year. One group of models won t
 - **Caching is now the default shape of a prompt.** 88% of input tokens were cache reads, up from 2%.
 - **Nobody runs old models.** 86% of November tokens went to models released in the previous 90 days.
 
+The year in 30 seconds, with each lab as a cat. The video was made with image, video, speech and music models on LLM Gateway.
+
+<video src="/blog/state-of-ai-usage-2026/state-of-ai-2026.webm" poster="/blog/state-of-ai-usage-2026/state-of-ai-2026-poster.jpg" controls playsInline preload="metadata" aria-label="Animated bar chart of each lab's share of tokens on LLM Gateway through 2026, with the labs shown as cartoon cats" style="width: 100%; border-radius: 12px; margin: 1.5rem 0;">
+Your browser does not support embedded video. [Watch the video](/blog/state-of-ai-usage-2026/state-of-ai-2026.webm).
+</video>
+
 Most of the charts below are also available in an [interactive version](/state-of-ai/2026) with exact monthly values.
 
 All figures are shares and ratios. Early months had far less traffic than later ones, so read December through March as a starting point, not a precise measurement.
