@@ -50,6 +50,7 @@ import {
 	NavigationMenuTrigger,
 } from "@/lib/components/navigation-menu";
 import { useAppConfig } from "@/lib/config";
+import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
 import { LogoLockup } from "@/lib/icons/Logo";
 import { usePostHog } from "@/lib/posthog";
 import { useSystemBanner } from "@/lib/system-banner-context";
@@ -171,6 +172,19 @@ export const Navbar = ({
 			gradient:
 				"hover:from-violet-500/20 hover:to-purple-600/30 hover:shadow-violet-500/10 group-hover/product:text-violet-500 dark:group-hover/product:text-violet-400",
 		},
+		...(isEuEndpointEnabled()
+			? [
+					{
+						title: "EU Endpoint",
+						href: "/eu",
+						description:
+							"Process prompts in the EU and route only to models running in EU regions.",
+						icon: ShieldCheck,
+						gradient:
+							"hover:from-sky-500/20 hover:to-blue-600/30 hover:shadow-sky-500/10 group-hover/product:text-sky-500 dark:group-hover/product:text-sky-400",
+					},
+				]
+			: []),
 		{
 			title: "DevPass",
 			href: "/products/devpass",

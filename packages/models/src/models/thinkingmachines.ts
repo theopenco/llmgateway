@@ -7,6 +7,7 @@ export const thinkingmachinesModels = [
 		description:
 			"Thinking Machines Lab's open-weight multimodal MoE model (975B total, 41B active) for reasoning, coding, and agentic tool use.",
 		family: "thinkingmachines",
+		openWeights: true,
 		releasedAt: new Date("2026-07-18"),
 		providers: [
 			{
@@ -67,6 +68,7 @@ export const thinkingmachinesModels = [
 		description:
 			"Thinking Machines Lab's open-weight multimodal looped MoE model (26.4B total, 3.4B active) with a 1M-token context, for agentic tool use, coding, and chat.",
 		family: "thinkingmachines",
+		openWeights: true,
 		releasedAt: new Date("2026-11-20"),
 		providers: [
 			{
@@ -104,6 +106,7 @@ export const thinkingmachinesModels = [
 		description:
 			"Smaller, more efficient member of Thinking Machines Lab's open-weight multimodal Inkling family (276B total, 12B active).",
 		family: "thinkingmachines",
+		openWeights: true,
 		releasedAt: new Date("2026-07-31"),
 		providers: [
 			{

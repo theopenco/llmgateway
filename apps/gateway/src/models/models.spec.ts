@@ -662,6 +662,42 @@ describe("Models API", () => {
 		}
 	});
 
+	test("GET /v1/models advertises stop and seed only where they are forwarded", async () => {
+		const res = await app.request("/v1/models");
+		expect(res.status).toBe(200);
+		const json = (await res.json()) as ListModelsResponse;
+		const entryById = new Map(json.data.map((m) => [m.id, m]));
+		// Default parameter lists apply only when no mapping declares its own.
+		const defaultsOnly = modelsList.filter((m) =>
+			(m.providers as ProviderModelMapping[]).every(
+				(p) => !p.supportedParameters?.length && !p.deactivatedAt,
+			),
+		);
+		const responses = defaultsOnly.find((m) =>
+			(m.providers as ProviderModelMapping[]).some(
+				(p) => p.supportsResponsesApi === true,
+			),
+		);
+		const chatOnly = defaultsOnly.find(
+			(m) =>
+				m.family !== "anthropic" &&
+				entryById.has(m.id) &&
+				(m.providers as ProviderModelMapping[]).every(
+					(p) => p.supportsResponsesApi !== true,
+				),
+		);
+		expect(responses).toBeDefined();
+		expect(chatOnly).toBeDefined();
+
+		const responsesParams = entryById.get(responses!.id)?.supported_parameters;
+		expect(responsesParams).toBeDefined();
+		expect(responsesParams).not.toContain("stop");
+		expect(responsesParams).not.toContain("seed");
+		expect(entryById.get(chatOnly!.id)?.supported_parameters).toEqual(
+			expect.arrayContaining(["stop", "seed"]),
+		);
+	});
+
 	test("GET /v1/models tells native web search apart from gateway-run search", async () => {
 		const res = await app.request("/v1/models?include_deactivated=true");
 		expect(res.status).toBe(200);
@@ -844,6 +880,60 @@ describe("Models API", () => {
 		}
 	});
 
+	test("GET /v1/models exposes inference locations", async () => {
+		const bedrock = findMapping(
+			(p) =>
+				p.providerId === "aws-bedrock" &&
+				!p.deactivatedAt &&
+				!!p.regions?.some(({ id }) => id === "eu") &&
+				!!p.regions?.some(({ id }) => id === "us"),
+		);
+		const provider = await listedProvider(bedrock.definition, bedrock.mapping);
+		const locationOf = (id: string) =>
+			provider.regions?.find((region) => region.id === id)?.inference_location;
+		expect(locationOf("eu")).toBe("eu");
+		expect(locationOf("us")).toBe("us");
+		expect(provider.inference_locations).toEqual(
+			expect.arrayContaining(["global", "eu", "us"]),
+		);
+		expect(new Set(provider.inference_locations).size).toBe(
+			provider.inference_locations.length,
+		);
+
+		const plain = findMapping((p) => p.providerId === "openai" && !p.regions);
+		const plainProvider = await listedProvider(plain.definition, plain.mapping);
+		expect(plainProvider.regions).toBeUndefined();
+		expect(plainProvider.inference_locations).toEqual(["global"]);
+
+		const hetzner = findMapping((p) => p.providerId === "hetzner");
+		const hetznerProvider = await listedProvider(
+			hetzner.definition,
+			hetzner.mapping,
+		);
+		expect(hetznerProvider.inference_locations).toEqual(["eu"]);
+	});
+
+	test.each([
+		["google-vertex", "eu"],
+		["vertex-anthropic", "eu"],
+		["vertex-anthropic", "europe-west1"],
+	])("GET /v1/models marks %s %s as EU", async (providerId, region) => {
+		const vertex = findMapping(
+			(p) =>
+				p.providerId === providerId &&
+				!p.deactivatedAt &&
+				!!p.regions?.some(({ id }) => id === region),
+		);
+		const provider = await listedProvider(vertex.definition, vertex.mapping);
+		const locationOf = (id: string) =>
+			provider.regions?.find((r) => r.id === id)?.inference_location;
+		expect(locationOf("global")).toBe("global");
+		expect(locationOf(region)).toBe("eu");
+		expect(provider.inference_locations).toEqual(
+			expect.arrayContaining(["global", "eu"]),
+		);
+	});
+
 	test("GET /v1/models exposes active global discounts", async () => {
 		const definition = (modelsList as readonly ModelDefinition[]).find(
 			(m) =>
@@ -911,6 +1001,7 @@ describe("Models API", () => {
 			"gemini-3.1-flash-image",
 			"gemini-3.1-flash-image-preview",
 			"gemini-nano-banana-2.1",
+			"gemini-nano-banana-3",
 		]) {
 			const imageModel = json.data.find((model: any) => model.id === modelId);
 
