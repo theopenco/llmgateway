@@ -1,7 +1,12 @@
+import { generateKeyPairSync } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { db, eq, tables } from "@llmgateway/db";
+import {
+	encryptProviderKeyForStorage,
+	GOOGLE_OAUTH_TOKEN_URI,
+} from "@llmgateway/actions";
+import { cdb, db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
@@ -31,8 +36,19 @@ describe("EU gateway mode", () => {
 				const url =
 					input instanceof Request ? input.url : new URL(input).toString();
 				const { hostname } = new URL(url);
+				if (url === GOOGLE_OAUTH_TOKEN_URI) {
+					return Response.json({
+						access_token: "vertex-access-token",
+						expires_in: 3600,
+					});
+				}
 				const hetzner = hostname === "inference.hetzner.com";
-				if (!hetzner && !hostname.endsWith(".amazonaws.com")) {
+				if (
+					!hetzner &&
+					!hostname.endsWith(".amazonaws.com") &&
+					!hostname.endsWith("googleapis.com") &&
+					!hostname.endsWith(".example.com")
+				) {
 					return await realFetch(input, init);
 				}
 				upstreamUrls.push(url);
@@ -42,6 +58,21 @@ describe("EU gateway mode", () => {
 				upstreamAuthorizations.push(
 					new Headers(init?.headers).get("authorization"),
 				);
+				if (url.includes(":generateContent")) {
+					return Response.json({
+						candidates: [
+							{
+								content: { role: "model", parts: [{ text: "Hallo" }] },
+								finishReason: "STOP",
+							},
+						],
+						usageMetadata: {
+							promptTokenCount: 9,
+							candidatesTokenCount: 4,
+							totalTokenCount: 13,
+						},
+					});
+				}
 				if (hetzner) {
 					return new Response(
 						JSON.stringify({
@@ -358,5 +389,103 @@ describe("EU gateway mode", () => {
 		expect(new URL(upstreamUrls[0]).hostname).toMatch(
 			/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
 		);
+	});
+
+	describe("platform-managed credentials", () => {
+		// A primary credential that calls a non-EU proxy, as the US gateway may
+		// use; EU mode has to skip it for its EU-capable sibling.
+		const PROXY_CONFIG = { baseUrl: "https://llm-proxy.example.com" };
+		function serviceAccountJson(): string {
+			const { privateKey } = generateKeyPairSync("rsa", {
+				modulusLength: 2048,
+				privateKeyEncoding: { type: "pkcs8", format: "pem" },
+				publicKeyEncoding: { type: "spki", format: "pem" },
+			});
+			return JSON.stringify({
+				type: "service_account",
+				project_id: "managed-project",
+				client_email: "managed@managed-project.iam.gserviceaccount.test",
+				private_key: privateKey,
+			});
+		}
+
+		async function addManagedKey(
+			provider: string,
+			token: string,
+			config: Record<string, string>,
+			sortOrder = 1,
+		) {
+			const id = `eu-managed-${provider}-${sortOrder}`;
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values({
+				id,
+				provider,
+				...encryptProviderKeyForStorage(token, id, null),
+				managed: true,
+				organizationId: null,
+				config,
+				sortOrder,
+			});
+		}
+
+		async function addManagedKeys(provider: string, token: string) {
+			await addManagedKey(provider, token, PROXY_CONFIG, 0);
+			await addManagedKey(
+				provider,
+				token,
+				provider === "aws-bedrock" ? {} : { project: "managed-project" },
+			);
+		}
+
+		test.each(["gemini-3.5-flash", "google-vertex/gemini-3.5-flash:eu"])(
+			"serves %s from the Vertex EU multi-region",
+			async (model) => {
+				vi.stubEnv("GATEWAY_REGION", "eu");
+				await addManagedKeys("google-vertex", "vertex-managed-key");
+				const res = await chat(model);
+				expect(res.status).toBe(200);
+				expect(upstreamUrls).toHaveLength(1);
+				const url = new URL(upstreamUrls[0]);
+				expect(url.hostname).toBe("aiplatform.eu.rep.googleapis.com");
+				expect(url.pathname).toContain("/locations/eu/");
+			},
+		);
+
+		test.each(["claude-haiku-4-5", "vertex-anthropic/claude-haiku-4-5"])(
+			"serves %s from Vertex europe-west1",
+			async (model) => {
+				vi.stubEnv("GATEWAY_REGION", "eu");
+				await addManagedKeys("vertex-anthropic", serviceAccountJson());
+				const res = await chat(model);
+				expect(res.status).toBe(200);
+				expect(upstreamUrls).toHaveLength(1);
+				const url = new URL(upstreamUrls[0]);
+				expect(url.hostname).toBe("europe-west1-aiplatform.googleapis.com");
+				expect(url.pathname).toContain("/locations/europe-west1/");
+			},
+		);
+
+		test.each([
+			"aws-bedrock/claude-haiku-4-5:eu",
+			"aws-bedrock/claude-haiku-4-5",
+		])("serves %s from the Bedrock eu profile", async (model) => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await addManagedKeys("aws-bedrock", "bedrock-managed-key");
+			const res = await chat(model);
+			expect(res.status).toBe(200);
+			expect(upstreamUrls).toHaveLength(1);
+			expect(new URL(upstreamUrls[0]).hostname).toMatch(
+				/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
+			);
+			expect(String(upstreamBodies[0].model)).toMatch(/^eu\.anthropic\./);
+		});
+
+		test("never calls a managed credential's non-EU base URL", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await addManagedKey("google-vertex", "vertex-managed-key", PROXY_CONFIG);
+			const res = await chat("google-vertex/gemini-3.5-flash:eu");
+			expect(res.status).toBeGreaterThanOrEqual(400);
+			expect(upstreamUrls).toEqual([]);
+		});
 	});
 });
