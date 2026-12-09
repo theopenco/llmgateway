@@ -42,7 +42,7 @@ Most endpoints return the ID in an `x-request-id` response header. Messages, Res
 ## Viewing and Filtering
 
 - **Log details**: the **Custom Headers** section of an [Activity](/learn/activity) entry lists every recorded key and value.
-- **Activity filter**: enter a key and a value under **Custom header key/value**. Use the stored key, in lowercase and without the prefix (`user-id`, not `X-LLMGateway-User-ID`). Both fields are required, and the value must match exactly, including case. Like other attribute filters, it searches the last 7 days unless you pick a time range.
+- **Activity filter**: enter a key and a value under **Custom header key/value**. Use the stored key, in lowercase and without the prefix (`user-id`, not `X-LLMGateway-User-ID`). Both fields are required, and the value must match exactly, including case; a key or value of `all` is treated as no filter. Like other attribute filters, it searches the last 7 days unless you pick a time range.
 
 ## Privacy and Retention
 
@@ -54,8 +54,9 @@ To identify an end user, prefer a `safety_identifier` in the request body. LLM G
 	Browser clients on an origin allowed by `GATEWAY_CORS_ORIGINS` cannot send
 	`X-LLMGateway-*`, `x-request-id`, or `x-source`: the gateway's CORS preflight
 	allows only `Content-Type`, `Authorization`, `Cache-Control`, `x-api-key`,
-	`x-no-cache`, `x-no-fallback`, and the session headers, and does not expose
-	`x-request-id` to scripts. Send metadata from a server instead.
+	`x-no-cache`, `x-no-fallback`, the session headers, `mcp-session-id`, and
+	`MCP-Protocol-Version`, and does not expose `x-request-id` to scripts. Send
+	metadata from a server instead.
 </Callout>
 
 ## Example: Multi-tenant Application
