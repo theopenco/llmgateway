@@ -4460,9 +4460,13 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
@@ -4600,9 +4604,13 @@ export const modelHistoryHourly = snakeCase.table(
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),

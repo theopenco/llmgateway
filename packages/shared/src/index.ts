@@ -62,6 +62,7 @@ export {
 	DEV_PLAN_RESET_PASS_REDEEM_MAX_CYCLE_USAGE,
 	type DevPlanCycle,
 	type DevPlanTier,
+	getDevPlanCarriedInCredits,
 	getDevPlanCreditsLimit,
 	getDevPlanCycleUsageFraction,
 	getDevPlanDailyLimit,
