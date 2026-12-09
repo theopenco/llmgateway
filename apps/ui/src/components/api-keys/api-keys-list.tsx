@@ -79,6 +79,7 @@ import { cn } from "@/lib/utils";
 import { Time, useDisplayTimeZone } from "@llmgateway/shared";
 import { ASSISTANT_KEY_DESCRIPTION } from "@llmgateway/shared/dashboard-assistant";
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import {
 	ApiKeyInsightsSummary,
@@ -338,8 +339,7 @@ export function ApiKeysList({
 	// they or an organization owner/admin may roll it.
 	const canRollKey = (key: ApiKey) =>
 		key.createdBy === user?.id ||
-		selectedOrganization?.role === "owner" ||
-		selectedOrganization?.role === "admin";
+		isOrganizationAdmin(selectedOrganization?.role);
 	const { orgId } = useMemo(
 		() => extractOrgAndProjectFromPath(pathname),
 		[pathname],
