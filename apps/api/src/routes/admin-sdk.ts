@@ -1,4 +1,5 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { z } from "zod";
 
 import { adminMiddleware } from "@/middleware/admin.js";
@@ -11,6 +12,7 @@ import {
 	eq,
 	gte,
 	inArray,
+	isNotNull,
 	ne,
 	or,
 	sql,
@@ -34,12 +36,52 @@ adminSdk.use("/*", adminMiddleware);
 const ledger = tables.walletLedger;
 const walletTable = tables.wallet;
 
-// `reversal` ledger rows carry no economic split, so a refunded top-up has to be
-// identified by its PaymentIntent and the split read off the original `topup`
-// row. A top-up is unique per PaymentIntent, so this stays 1:1 even when several
-// partial refunds each wrote a reversal; a partially refunded top-up counts as
-// refunded in full.
-const isRefunded = sql`${ledger.stripePaymentIntentId} IN (SELECT r.stripe_payment_intent_id FROM wallet_ledger r WHERE r.type = 'reversal' AND r.stripe_payment_intent_id IS NOT NULL)`;
+// Refunds of each top-up, grouped to one row per PaymentIntent (a top-up is
+// unique per PaymentIntent, so joining stays 1:1). A reversal with a Stripe
+// refund id carries the share of the split that refund returned; a legacy one
+// (no refund id) reversed the whole top-up. A reversal with a refund id but no
+// split was booked before shares were recorded; with no share to sum, its
+// top-up counts as refunded in full, as it did then.
+function reversalTotals() {
+	return db
+		.select({
+			paymentIntentId: sql<string>`${ledger.stripePaymentIntentId}`.as(
+				"reversal_payment_intent_id",
+			),
+			full: sql<boolean>`BOOL_OR(${ledger.stripeRefundId} IS NULL OR ${ledger.grossPaid} IS NULL)`.as(
+				"reversal_full",
+			),
+			grossPaid: sql<string>`SUM(CAST(${ledger.grossPaid} AS NUMERIC))`.as(
+				"reversal_gross_paid",
+			),
+			platformFee: sql<string>`SUM(CAST(${ledger.platformFee} AS NUMERIC))`.as(
+				"reversal_platform_fee",
+			),
+			developerMargin:
+				sql<string>`SUM(CAST(${ledger.developerMargin} AS NUMERIC))`.as(
+					"reversal_developer_margin",
+				),
+			netCredited: sql<string>`SUM(CAST(${ledger.netCredited} AS NUMERIC))`.as(
+				"reversal_net_credited",
+			),
+		})
+		.from(ledger)
+		.where(
+			and(eq(ledger.type, "reversal"), isNotNull(ledger.stripePaymentIntentId)),
+		)
+		.groupBy(ledger.stripePaymentIntentId)
+		.as("reversals");
+}
+
+type Reversals = ReturnType<typeof reversalTotals>;
+type SplitKey = "grossPaid" | "platformFee" | "developerMargin" | "netCredited";
+
+// The refunded part of one top-up split column: all of it after a legacy full
+// reversal, otherwise what its refunds returned, capped at the top-up.
+function refundedShare(reversals: Reversals, key: SplitKey) {
+	const paid = sql`COALESCE(CAST(${ledger[key]} AS NUMERIC), 0)`;
+	return sql`CASE WHEN ${reversals.full} THEN ${paid} ELSE LEAST(${paid}, COALESCE(${reversals[key]}, 0)) END`;
+}
 
 const modeFilterSchema = z.enum(["all", "live", "test"]);
 
@@ -122,7 +164,10 @@ const sdkRecentTopUpSchema = z.object({
 	platformFee: z.number(),
 	developerMargin: z.number(),
 	netCredited: z.number(),
+	/** True once any refund, partial or full, was booked for this top-up. */
 	refunded: z.boolean(),
+	/** Part of `grossPaid` refunded so far. */
+	grossPaidRefunded: z.number(),
 	stripePaymentIntentId: z.string().nullable(),
 });
 
@@ -208,23 +253,32 @@ adminSdk.openapi(getSdkOverview, async (c) => {
 	const since = windowMs === null ? null : new Date(Date.now() - windowMs);
 	const modeCondition = mode === "all" ? undefined : eq(walletTable.mode, mode);
 
+	const reversals = reversalTotals();
+	const isRefunded = sql`${reversals.paymentIntentId} IS NOT NULL`;
+	const joinReversals = eq(
+		reversals.paymentIntentId,
+		ledger.stripePaymentIntentId,
+	);
+
 	const topUpQuery = db
 		.select({
 			organizationId: ledger.organizationId,
 			grossPaid: sql<string>`COALESCE(SUM(CAST(${ledger.grossPaid} AS NUMERIC)), 0)`,
-			grossPaidRefunded: sql<string>`COALESCE(SUM(CAST(${ledger.grossPaid} AS NUMERIC)) FILTER (WHERE ${isRefunded}), 0)`,
+			grossPaidRefunded: sql<string>`COALESCE(SUM(${refundedShare(reversals, "grossPaid")}), 0)`,
 			platformFee: sql<string>`COALESCE(SUM(CAST(${ledger.platformFee} AS NUMERIC)), 0)`,
-			platformFeeRefunded: sql<string>`COALESCE(SUM(CAST(${ledger.platformFee} AS NUMERIC)) FILTER (WHERE ${isRefunded}), 0)`,
+			platformFeeRefunded: sql<string>`COALESCE(SUM(${refundedShare(reversals, "platformFee")}), 0)`,
 			developerMargin: sql<string>`COALESCE(SUM(CAST(${ledger.developerMargin} AS NUMERIC)), 0)`,
-			developerMarginRefunded: sql<string>`COALESCE(SUM(CAST(${ledger.developerMargin} AS NUMERIC)) FILTER (WHERE ${isRefunded}), 0)`,
+			developerMarginRefunded: sql<string>`COALESCE(SUM(${refundedShare(reversals, "developerMargin")}), 0)`,
 			netCredited: sql<string>`COALESCE(SUM(CAST(${ledger.netCredited} AS NUMERIC)), 0)`,
-			netCreditedRefunded: sql<string>`COALESCE(SUM(CAST(${ledger.netCredited} AS NUMERIC)) FILTER (WHERE ${isRefunded}), 0)`,
+			netCreditedRefunded: sql<string>`COALESCE(SUM(${refundedShare(reversals, "netCredited")}), 0)`,
 			topUps: sql<number>`COUNT(*)::int`,
+			// Top-ups with at least one refund, partial or full.
 			refunds: sql<number>`(COUNT(*) FILTER (WHERE ${isRefunded}))::int`,
 			lastTopUpAt: sql<Date | null>`MAX(${ledger.createdAt})`,
 		})
 		.from(ledger)
 		.innerJoin(walletTable, eq(walletTable.id, ledger.walletId))
+		.leftJoin(reversals, joinReversals)
 		.where(
 			and(
 				eq(ledger.type, "topup"),
@@ -327,10 +381,12 @@ adminSdk.openapi(getSdkOverview, async (c) => {
 			developerMargin: ledger.developerMargin,
 			netCredited: ledger.netCredited,
 			refunded: sql<boolean>`${isRefunded}`,
+			grossPaidRefunded: sql<string>`${refundedShare(reversals, "grossPaid")}`,
 			stripePaymentIntentId: ledger.stripePaymentIntentId,
 		})
 		.from(ledger)
 		.innerJoin(walletTable, eq(walletTable.id, ledger.walletId))
+		.leftJoin(reversals, joinReversals)
 		.innerJoin(
 			tables.organization,
 			eq(tables.organization.id, ledger.organizationId),
@@ -463,10 +519,10 @@ adminSdk.openapi(getSdkOverview, async (c) => {
 	});
 
 	const totals = emptyTotals();
-	for (const org of organizations) {
-		for (const key of TOTALS_KEYS) {
-			totals[key] += org[key];
-		}
+	for (const key of TOTALS_KEYS) {
+		totals[key] = organizations
+			.reduce((sum, org) => sum.plus(org[key]), new Decimal(0))
+			.toNumber();
 	}
 
 	organizations.sort(
@@ -491,6 +547,7 @@ adminSdk.openapi(getSdkOverview, async (c) => {
 			developerMargin: num(row.developerMargin),
 			netCredited: num(row.netCredited),
 			refunded: Boolean(row.refunded),
+			grossPaidRefunded: num(row.grossPaidRefunded),
 			stripePaymentIntentId: row.stripePaymentIntentId,
 		})),
 		days,

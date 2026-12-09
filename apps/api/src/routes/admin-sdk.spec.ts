@@ -47,6 +47,7 @@ interface SdkResponse {
 		organizationId: string;
 		mode: string;
 		refunded: boolean;
+		grossPaidRefunded: number;
 	}[];
 	days: number | null;
 	mode: string;
@@ -348,6 +349,120 @@ describe("admin /sdk", () => {
 		const body = await getSdk(cookie);
 
 		expect(body.recentTopUps).toHaveLength(3);
-		expect(body.recentTopUps.filter((t) => t.refunded)).toHaveLength(1);
+		const refunded = body.recentTopUps.filter((t) => t.refunded);
+		expect(refunded).toHaveLength(1);
+		// A legacy reversal without a refund id reversed the whole top-up.
+		expect(refunded[0].grossPaidRefunded).toBeCloseTo(26.25, 2);
+	});
+
+	describe("partial refunds", () => {
+		// Org B: $105 paid, $5 platform fee, $100 credited, no markup.
+		const topUp = {
+			walletId: "sdk-wallet-b",
+			endCustomerId: "sdk-customer-b",
+			organizationId: ORG_B,
+			balanceAfter: "0",
+			stripePaymentIntentId: "pi_sdk_b_partial",
+		};
+
+		// A reversal row booking `share` of the top-up for one Stripe refund.
+		function partialReversal(refundId: string, share: number) {
+			return {
+				...topUp,
+				type: "reversal" as const,
+				amount: String(-100 * share),
+				stripeRefundId: refundId,
+				grossPaid: String(105 * share),
+				platformFee: String(5 * share),
+				developerMargin: "0",
+				netCredited: String(100 * share),
+			};
+		}
+
+		beforeEach(async () => {
+			await db.insert(tables.walletLedger).values({
+				...topUp,
+				type: "topup",
+				amount: "100",
+				grossPaid: "105",
+				platformFee: "5",
+				developerMargin: "0",
+				netCredited: "100",
+			});
+		});
+
+		test("counts only the refunded share of a partly refunded top-up", async () => {
+			await db
+				.insert(tables.walletLedger)
+				.values(partialReversal("re_sdk_b_1", 0.25));
+
+			const body = await getSdk(cookie);
+			const orgB = body.organizations.find((o) => o.organizationId === ORG_B);
+
+			expect(orgB?.grossPaid).toBeCloseTo(105, 2);
+			expect(orgB?.grossPaidRefunded).toBeCloseTo(26.25, 2);
+			expect(orgB?.platformFeeRefunded).toBeCloseTo(1.25, 2);
+			expect(orgB?.netCreditedRefunded).toBeCloseTo(25, 2);
+			expect(orgB?.developerMarginRefunded).toBe(0);
+			expect(orgB?.refunds).toBe(1);
+			// Org A's legacy full reversal still counts in full.
+			expect(body.totals.grossPaidRefunded).toBeCloseTo(52.5, 2);
+			expect(body.totals.platformFeeRefunded).toBeCloseTo(2.5, 2);
+
+			const recent = body.recentTopUps.find((t) => t.organizationId === ORG_B);
+			expect(recent?.refunded).toBe(true);
+			expect(recent?.grossPaidRefunded).toBeCloseTo(26.25, 2);
+		});
+
+		test("adds up several partial refunds of one top-up", async () => {
+			await db
+				.insert(tables.walletLedger)
+				.values([
+					partialReversal("re_sdk_b_1", 0.25),
+					partialReversal("re_sdk_b_2", 0.5),
+				]);
+
+			const body = await getSdk(cookie);
+			const orgB = body.organizations.find((o) => o.organizationId === ORG_B);
+
+			expect(orgB?.grossPaidRefunded).toBeCloseTo(78.75, 2);
+			expect(orgB?.platformFeeRefunded).toBeCloseTo(3.75, 2);
+			expect(orgB?.netCreditedRefunded).toBeCloseTo(75, 2);
+			// Still one refunded top-up, not one per refund.
+			expect(orgB?.refunds).toBe(1);
+			expect(orgB?.topUps).toBe(1);
+		});
+
+		test("counts a legacy full reversal next to refund rows in full", async () => {
+			await db.insert(tables.walletLedger).values([
+				partialReversal("re_sdk_b_1", 0.25),
+				{
+					...topUp,
+					type: "reversal",
+					amount: "-75",
+				},
+			]);
+
+			const body = await getSdk(cookie);
+			const orgB = body.organizations.find((o) => o.organizationId === ORG_B);
+
+			expect(orgB?.grossPaidRefunded).toBeCloseTo(105, 2);
+			expect(orgB?.netCreditedRefunded).toBeCloseTo(100, 2);
+		});
+
+		test("counts a refund booked before shares were recorded in full", async () => {
+			await db.insert(tables.walletLedger).values({
+				...topUp,
+				type: "reversal",
+				amount: "-25",
+				stripeRefundId: "re_sdk_b_unsplit",
+			});
+
+			const body = await getSdk(cookie);
+			const orgB = body.organizations.find((o) => o.organizationId === ORG_B);
+
+			expect(orgB?.grossPaidRefunded).toBeCloseTo(105, 2);
+			expect(orgB?.platformFeeRefunded).toBeCloseTo(5, 2);
+		});
 	});
 });

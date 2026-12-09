@@ -399,6 +399,23 @@ describe("end-user top-up bonus", () => {
 			["re_partial_1", "-3.75"],
 			["re_partial_2", "-11.25"],
 		]);
+
+		// Each reversal records the share of the split its refund returned, so
+		// SDK totals can net out partial refunds.
+		const splits = reversals
+			.map((row) =>
+				[
+					row.grossPaid,
+					row.platformFee,
+					row.developerMargin,
+					row.netCredited,
+				].map((value) => new Decimal(value ?? 0).toNumber()),
+			)
+			.sort((a, b) => a[0] - b[0]);
+		expect(splits).toEqual([
+			[3, 0.125, 0.375, 2.5],
+			[9, 0.375, 1.125, 7.5],
+		]);
 	});
 
 	test("partial refunds that add up to the payment reverse it exactly", async () => {

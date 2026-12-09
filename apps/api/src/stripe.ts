@@ -2987,6 +2987,7 @@ export async function handleEndUserTopUpRefunded(
 	const creditedShare = shareOf(topUp.netCredited);
 	const marginShare = shareOf(topUp.developerMargin);
 	const grossShare = shareOf(topUp.grossPaid);
+	const platformFeeShare = shareOf(topUp.platformFee);
 
 	// The developer-funded bonus (if any) shares this PaymentIntent. Reverse the
 	// same share of it so a refunded top-up can't leave gifted, developer-funded
@@ -3089,6 +3090,12 @@ export async function handleEndUserTopUpRefunded(
 					balanceAfter: updated.balance,
 					stripePaymentIntentId: paymentIntentId,
 					stripeRefundId: refund.id,
+					// The share of the top-up's economic split this refund returned
+					// (positive), so totals net out partial refunds exactly.
+					grossPaid: grossShare.toString(),
+					platformFee: platformFeeShare.toString(),
+					developerMargin: marginShare.toString(),
+					netCredited: creditedShare.toString(),
 					description: bonusReversed.gt(0)
 						? `${description} (incl. bonus claw-back)`
 						: description,
