@@ -10,7 +10,11 @@
  *
  * See: packages/db/src/cdb-resilience.spec.ts for documentation of this behavior.
  */
-import { isEuGatewayMode, isEuResidentProviderKey } from "@/lib/eu-mode.js";
+import {
+	isEuGatewayMode,
+	isEuResidentManagedKey,
+	isEuResidentProviderKey,
+} from "@/lib/eu-mode.js";
 
 import { narrowManagedKeysToRegion } from "@llmgateway/actions";
 import { swrWrap } from "@llmgateway/cache";
@@ -1424,7 +1428,9 @@ export async function listManagedProviderKeyCandidates(
 		options.organizationId,
 	);
 
-	const candidates = options.filter ? results.filter(options.filter) : results;
+	const candidates = (
+		options.filter ? results.filter(options.filter) : results
+	).filter(isEuResidentManagedKey);
 	if (candidates.length === 0) {
 		return [];
 	}
@@ -1519,6 +1525,8 @@ function listManagedProviderScopes() {
 					dedicatedOrganizationIds: providerKeyTable.dedicatedOrganizationIds,
 					dedicatedFallback: providerKeyTable.dedicatedFallback,
 					region: providerKeyTable.region,
+					baseUrl: providerKeyTable.baseUrl,
+					config: providerKeyTable.config,
 					allowedModels: providerKeyTable.allowedModels,
 					maxRpm: providerKeyTable.maxRpm,
 					maxRpd: providerKeyTable.maxRpd,
@@ -1608,6 +1616,10 @@ export async function findManagedProviderAvailability(
 	for (const row of rows) {
 		if (managedKeySupersedesEnvironment(row)) {
 			configured.add(row.provider);
+		}
+		// Still supersedes the env vars, but cannot serve EU traffic.
+		if (!isEuResidentManagedKey(row)) {
+			continue;
 		}
 		const rowRegion = getEffectiveCredentialRegion(row.provider, row.region);
 		if (rowRegion) {

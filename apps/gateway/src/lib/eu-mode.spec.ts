@@ -164,6 +164,32 @@ describe("isEuResidentProviderKey", () => {
 		).toBe(true);
 		expect(isEuResidentProviderKey({ provider: "hetzner" })).toBe(true);
 	});
+
+	it.each([
+		[{ baseUrl: "https://llm-proxy.example.com" }, null, false],
+		[null, "https://llm-proxy.example.com", false],
+		[{ baseUrl: "https://aiplatform.googleapis.com" }, null, false],
+		[
+			{ baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com" },
+			null,
+			false,
+		],
+		[
+			{ baseUrl: "https://bedrock-runtime.eu-central-1.amazonaws.com" },
+			null,
+			true,
+		],
+		[{ baseUrl: "https://aiplatform.eu.rep.googleapis.com" }, null, true],
+		[{ project: "managed-project" }, null, true],
+	])(
+		"managed key config %o, base URL %s → %s in EU mode",
+		(config, baseUrl, expected) => {
+			const key = { provider: "google-vertex", managed: true, config, baseUrl };
+			expect(isEuResidentProviderKey(key)).toBe(true);
+			euMode();
+			expect(isEuResidentProviderKey(key)).toBe(expected);
+		},
+	);
 });
 
 describe("isEuResidentCandidate", () => {

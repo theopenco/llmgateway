@@ -148,9 +148,9 @@ aisdk.post("/language-model", async (c) => {
 		headers: forwardedHeaders(c),
 		body: JSON.stringify(body),
 	});
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
-		forwardRateLimitHeaders(c, response);
 		const text = await response.text();
 		const message = extractInnerErrorMessage(text, response.statusText);
 		logger.warn("AI SDK -> chat completions request failed", {

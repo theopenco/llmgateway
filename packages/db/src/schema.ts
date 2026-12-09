@@ -2121,6 +2121,10 @@ export const apiKey = snakeCase.table(
 		status: text({
 			enum: ["active", "inactive", "deleted"],
 		}).default("active"),
+		// Lowest role that may reactivate an inactive key, set when an
+		// organization owner/admin (or master key) or a project admin deactivates
+		// it. Null when the creator, the expiry worker or a legacy write did.
+		deactivatedByRole: text({ enum: ["admin", "project_admin"] }),
 		// Discriminates normal developer keys from embeddable-SDK principals.
 		// `platform_secret` is a long-lived secret on a hidden per-org project.
 		// `platform_publishable` is an intentionally public browser identifier and
@@ -4468,9 +4472,13 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
@@ -4608,9 +4616,13 @@ export const modelHistoryHourly = snakeCase.table(
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),

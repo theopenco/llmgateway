@@ -1756,7 +1756,10 @@ const listCrew = createRoute({
 				"application/json": {
 					schema: z.object({
 						members: z.array(crewMemberSchema),
+						// Pending invitee emails; owners only (they manage the crew).
 						invites: z.array(crewInviteSchema),
+						// Pending invites reserve seats; visible to every member.
+						pendingInviteCount: z.number().int(),
 						viewerRole: z.enum(["owner", "member"]),
 						limit: z.number(),
 					}),
@@ -1790,11 +1793,15 @@ airside.openapi(listCrew, async (c) => {
 			name: member.user?.name ?? null,
 			createdAt: member.createdAt.toISOString(),
 		})),
-		invites: invites.map((invite) => ({
-			id: invite.id,
-			email: invite.email,
-			createdAt: invite.createdAt.toISOString(),
-		})),
+		invites:
+			membership.role === "owner"
+				? invites.map((invite) => ({
+						id: invite.id,
+						email: invite.email,
+						createdAt: invite.createdAt.toISOString(),
+					}))
+				: [],
+		pendingInviteCount: invites.length,
 		viewerRole: membership.role,
 		limit: AIRSIDE_CREW_MAX,
 	});
