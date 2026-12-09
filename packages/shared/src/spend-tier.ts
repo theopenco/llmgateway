@@ -827,14 +827,15 @@ const MEDIA_FLAT_DEFAULTS: Record<
 	MediaInflightClass,
 	{ enterprise: number; dev: number; chat: number }
 > = {
-	images: { enterprise: 500, dev: 1, chat: 2 },
-	videos: { enterprise: 200, dev: 1, chat: 1 },
+	images: { enterprise: 0, dev: 1, chat: 2 },
+	videos: { enterprise: 0, dev: 1, chat: 1 },
 };
 
 /**
  * Base media concurrency ceiling by plan class, mirroring
  * {@link getOrgInflightLimit}: regular orgs start at tier 0 and the gateway
- * raises it lazily by trust tier; dev, chat and enterprise are flat. Env:
+ * raises it lazily by trust tier; dev and chat are flat; enterprise is
+ * unlimited by default. Env:
  * `GATEWAY_ORG_{IMAGES|VIDEOS}_INFLIGHT_LIMIT_{ENTERPRISE|DEV|CHATPLAN}`.
  * 0 disables the check.
  */
@@ -874,10 +875,8 @@ export function getOrgInflightStaleSeconds(): number {
 
 /**
  * Base fleet-wide cap on an organization's concurrent in-flight inference
- * requests, by plan class. Unlike the per-path RPM limits, enterprise orgs
- * are not exempt — they get an elevated ceiling instead, since unbounded
- * concurrency from a single tenant can still exhaust shared gateway capacity.
- * For regular (PAYG) orgs this is tier 0's `inflightLimit`; higher trust
+ * requests, by plan class. Enterprise orgs are unlimited by default; set
+ * `GATEWAY_ORG_INFLIGHT_LIMIT_ENTERPRISE` to cap them. For regular (PAYG) orgs this is tier 0's `inflightLimit`; higher trust
  * tiers raise it, resolved lazily by the gateway only once an org reaches
  * this base (mirroring the RPM multiplier). Dev/chat plans stay flat. A
  * value of 0 disables the check for that class (matching `getBaseLimit`
@@ -888,7 +887,7 @@ export function getOrgInflightLimit(
 	isEnterprise: boolean,
 ): number {
 	if (isEnterprise) {
-		return getRateLimitEnvNumber("GATEWAY_ORG_INFLIGHT_LIMIT_ENTERPRISE", 2000);
+		return getRateLimitEnvNumber("GATEWAY_ORG_INFLIGHT_LIMIT_ENTERPRISE", 0);
 	}
 	switch (planClass) {
 		case "dev":

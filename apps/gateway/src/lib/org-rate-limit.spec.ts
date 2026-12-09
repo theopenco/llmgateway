@@ -563,9 +563,9 @@ describe("getOrgInflightLimit", () => {
 		expect(getOrgInflightLimit("chat", false)).toBe(10);
 	});
 
-	it("elevates enterprise orgs regardless of plan class", () => {
-		expect(getOrgInflightLimit("regular", true)).toBe(2000);
-		expect(getOrgInflightLimit("dev", true)).toBe(2000);
+	it("leaves enterprise orgs unlimited regardless of plan class", () => {
+		expect(getOrgInflightLimit("regular", true)).toBe(0);
+		expect(getOrgInflightLimit("dev", true)).toBe(0);
 	});
 
 	it("honors env overrides per class", () => {
@@ -631,8 +631,9 @@ describe("media inflight limits", () => {
 		expect(getOrgMediaInflightLimit("images", "regular", false)).toBe(1);
 		expect(getOrgMediaInflightLimit("videos", "regular", false)).toBe(1);
 		expect(getOrgMediaInflightLimit("images", "chat", false)).toBe(2);
-		expect(getOrgMediaInflightLimit("images", "regular", true)).toBe(500);
-		expect(getOrgMediaInflightLimit("videos", "dev", true)).toBe(200);
+		// Enterprise is unlimited.
+		expect(getOrgMediaInflightLimit("images", "regular", true)).toBe(0);
+		expect(getOrgMediaInflightLimit("videos", "dev", true)).toBe(0);
 	});
 
 	it("honors env overrides per class", () => {

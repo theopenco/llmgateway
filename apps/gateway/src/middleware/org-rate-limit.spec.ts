@@ -121,7 +121,7 @@ describe("orgRateLimitMiddleware", () => {
 		});
 	});
 
-	it("exempts enterprise orgs from RPM but still applies the elevated concurrency check", async () => {
+	it("exempts enterprise orgs from RPM and passes their concurrency base to the limiter", async () => {
 		vi.mocked(findOrganizationCachedById).mockResolvedValue(
 			orgWith("enterprise"),
 		);
@@ -366,7 +366,7 @@ describe("orgRateLimitMiddleware", () => {
 		expect(lib.getOrganizationLifetimeSpend).toHaveBeenCalledOnce();
 	});
 
-	it("enterprise orgs' resolver returns the elevated base without a tier lookup", async () => {
+	it("enterprise orgs' resolver returns the base without a tier lookup", async () => {
 		vi.mocked(findOrganizationCachedById).mockResolvedValue(
 			orgWith("enterprise"),
 		);

@@ -26,6 +26,7 @@ import {
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { extractAnthropicSessionId } from "@/lib/session-id.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
@@ -1425,13 +1426,8 @@ anthropic.openapi(messages, async (c) => {
 				? parsedError.error.message
 				: errorData || response.statusText;
 
-		// Keep retry guidance (e.g. an image concurrency 429) for the client,
-		// streamed or not.
-		for (const [name, value] of response.headers) {
-			if (/^(retry-after|(x-)?ratelimit)/i.test(name)) {
-				c.header(name, value);
-			}
-		}
+		// Keep retry guidance (e.g. an image concurrency 429), streamed or not.
+		forwardRateLimitHeaders(c, response);
 
 		// Keep safeguard preflight rejections as HTTP 400s, including for
 		// streaming clients: no successful stream without the requested review.

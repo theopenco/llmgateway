@@ -27,6 +27,7 @@ import { parseApiToken } from "@/lib/extract-api-token.js";
 import { openInProcessJsonSlot } from "@/lib/in-process-json.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import {
 	clientSafetyIdentifierFields,
 	getClientSafetyIdentifierParams,
@@ -880,6 +881,8 @@ async function forwardToChatCompletions(
 	}
 
 	if (!response.ok) {
+		// app.onError renders the thrown error on this context, keeping these.
+		forwardRateLimitHeaders(c, response);
 		const errorData = await response.text();
 		let errorMessage = `Image generation failed with status ${response.status}`;
 		let errorType: string | undefined;

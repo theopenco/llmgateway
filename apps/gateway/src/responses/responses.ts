@@ -31,6 +31,7 @@ import {
 	PROMPT_RESPONSE_HEADERS,
 	resolvePromptModel,
 } from "@/lib/prompt-template.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import {
 	setResponsesContext,
 	deleteResponsesContext,
@@ -906,6 +907,7 @@ responses.post("/", async (c) => {
 	}
 
 	if (!response.ok) {
+		forwardRateLimitHeaders(c, response);
 		await settleConversationTurn(null);
 		logger.warn("Responses API -> chat completions request failed", {
 			status: response.status,
@@ -1408,6 +1410,7 @@ responses.post("/compact", async (c) => {
 	}
 
 	if (!response.ok) {
+		forwardRateLimitHeaders(c, response);
 		logger.warn("Compaction -> chat completions request failed", {
 			status: response.status,
 			statusText: response.statusText,

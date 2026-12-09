@@ -858,6 +858,15 @@ describe("image generation upstream streaming", () => {
 
 	test("holds image models to the org's image concurrency budget on every endpoint", async () => {
 		const key = "rate_limit:org_inflight_images:org-id";
+		const bodies: Record<string, Record<string, unknown>> = {
+			"/v1/images/generations": { prompt: "A blue circle" },
+			"/v1/responses": { input: "A blue circle", store: false },
+			"/v4/ai/language-model": {
+				prompt: [
+					{ role: "user", content: [{ type: "text", text: "A blue circle" }] },
+				],
+			},
+		};
 		const request = (path: string) =>
 			app.request(path, {
 				method: "POST",
@@ -865,15 +874,17 @@ describe("image generation upstream streaming", () => {
 					"Content-Type": "application/json",
 					Authorization: "Bearer test-token",
 					"x-no-fallback": "true",
+					"ai-gateway-protocol-version": "0.0.1",
+					"ai-language-model-specification-version": "4",
+					"ai-language-model-id": "openai/gpt-image-2",
+					"ai-language-model-streaming": "false",
 				},
 				body: JSON.stringify({
 					model: "openai/gpt-image-2",
-					...(path === "/v1/images/generations"
-						? { prompt: "A blue circle" }
-						: {
-								max_tokens: 1024,
-								messages: [{ role: "user", content: "A blue circle" }],
-							}),
+					...(bodies[path] ?? {
+						max_tokens: 1024,
+						messages: [{ role: "user", content: "A blue circle" }],
+					}),
 				}),
 			});
 
@@ -883,10 +894,13 @@ describe("image generation upstream streaming", () => {
 			"/v1/images/generations",
 			"/v1/chat/completions",
 			"/v1/messages",
+			"/v1/responses",
+			"/v4/ai/language-model",
 		]) {
 			const res = await request(path);
-			expect(res.status).toBe(429);
-			expect(res.headers.get("Retry-After")).toBe("1");
+			expect(res.status, path).toBe(429);
+			expect(res.headers.get("Retry-After"), path).toBe("1");
+			expect(res.headers.get("RateLimit-Limit"), path).toBe("1");
 			expect((await res.json()).error.message).toContain(
 				"Too many concurrent image generations for this organization (limit: 1)",
 			);
