@@ -5,6 +5,7 @@ import { forwardedCustomHeaders } from "@/chat/tools/extract-custom-headers.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import {
 	filterAccessibleModels,
 	getModelsAccess,
@@ -147,6 +148,7 @@ aisdk.post("/language-model", async (c) => {
 		headers: forwardedHeaders(c),
 		body: JSON.stringify(body),
 	});
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		const text = await response.text();

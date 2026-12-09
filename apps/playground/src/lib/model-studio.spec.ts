@@ -29,7 +29,11 @@ describe("getModelStudio", () => {
 			"/realtime?model=gpt-realtime",
 		],
 		[
-			model("scribe-v3-live", ["text"], [{ realtimeTranscription: true }]),
+			model(
+				"scribe-v3-live",
+				["transcription"],
+				[{ realtimeTranscription: true }],
+			),
 			"Voice Calls",
 			"/realtime?mode=transcribe&model=scribe-v3-live",
 		],

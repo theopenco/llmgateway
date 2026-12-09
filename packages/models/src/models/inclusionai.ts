@@ -7,6 +7,7 @@ export const inclusionaiModels = [
 		description:
 			"InclusionAI's native hybrid-reasoning MoE model (124B total, 5.1B active) with strong agentic and coding performance.",
 		family: "inclusionai",
+		openWeights: true,
 		releasedAt: new Date("2026-08-02"),
 		providers: [
 			{
@@ -88,6 +89,7 @@ export const inclusionaiModels = [
 		description:
 			"InclusionAI's hybrid-reasoning MoE model (560B total, 25B active) with tool calling and a 1M context window.",
 		family: "inclusionai",
+		openWeights: true,
 		releasedAt: new Date("2026-10-02"),
 		providers: [
 			{
@@ -133,6 +135,7 @@ export const inclusionaiModels = [
 		description:
 			"InclusionAI's Ling 3.0 Flash MoE with native image and video understanding added on top of its language capabilities.",
 		family: "inclusionai",
+		openWeights: true,
 		releasedAt: new Date("2026-09-10"),
 		providers: [
 			{

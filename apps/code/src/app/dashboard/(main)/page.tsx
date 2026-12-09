@@ -8,7 +8,7 @@ import { toast } from "sonner";
 
 import ApiKeySection from "@/app/dashboard/components/ApiKeySection";
 import UsageSummaryCard from "@/app/dashboard/components/UsageSummaryCard";
-import { usePlans } from "@/app/dashboard/plans";
+import { getCycleCarriedIn, usePlans } from "@/app/dashboard/plans";
 import { useDevPlanStatus } from "@/app/dashboard/useDevPlanStatus";
 import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
@@ -130,6 +130,7 @@ export default function OverviewPage() {
 				planPrice={currentPlanData?.price}
 				creditsUsed={creditsUsed}
 				creditsLimit={creditsLimit}
+				carriedIn={getCycleCarriedIn(plans, devPlanStatus)}
 				dailyCreditsUsed={parseFloat(
 					devPlanStatus.devPlanDailyCreditsUsed ?? "0",
 				)}

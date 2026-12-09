@@ -1,16 +1,16 @@
 ---
 title: Metadata
-description: Send additional context and metadata to LLM Gateway using custom headers.
+description: Tag requests with X-LLMGateway-* headers and your own request IDs, then find them in the activity log.
 icon: Braces
 ---
 
-LLM Gateway supports sending additional metadata with your requests using custom headers. This allows you to include information like user sessions, application versions, tenant IDs, or other contextual data that can be useful for analytics and monitoring.
+import { Callout } from "fumadocs-ui/components/callout";
 
-Later, you can filter by specific values to return, such as for a specific user or session. Additionally, in the future, you will be able to segment your analytics and monitoring based on this metadata. For example, you could show cost and latency breakdowns per user, application, country, feature, or any other dimension you want to track.
+Attach your own metadata, such as a user, tenant, app version, or feature, to a request with `X-LLMGateway-*` headers. The gateway records them on the request's log entry so you can inspect and filter those requests in the dashboard. They are never sent to the provider.
 
 ## Custom Headers
 
-You can include custom headers with the `X-LLMGateway-` prefix to send metadata alongside your LLM requests:
+Add headers with the `X-LLMGateway-` prefix:
 
 ```bash
 curl -X POST https://api.llmgateway.io/v1/chat/completions \
@@ -29,33 +29,39 @@ curl -X POST https://api.llmgateway.io/v1/chat/completions \
   }'
 ```
 
-## End-user safety identifiers
+Every request header whose name starts with `X-LLMGateway-` (in any letter case) is recorded. The key is stored in lowercase without the prefix, and the value as sent: the request above is logged with `country: US` and `user-id: 9403f741-…`.
 
-To correlate requests for an end user, send a `safety_identifier` in the request body. LLM Gateway records it separately as `params.safety_identifier`; it does not override the fixed organization identifier used with providers. See [Safety identifiers](/features/compliance#safety-identifiers) for an example, endpoint-specific fields, and credits/BYOK forwarding rules.
+Headers are recorded on chat completions, Messages (`/v1/messages`), Responses, the AI SDK protocol, embeddings, images, speech, transcriptions, moderations, rerank, OCR, search, Decisions, and System One requests, including [rejected requests](/resources/error-handling#rejected-request-logs) that are logged. Video generation logs do not record them.
 
-## Best Practices
+## Request IDs
 
-### Header Naming
+Send an `x-request-id` header to use your own ID for a request; otherwise the gateway generates one. Surrounding whitespace is trimmed. The ID is stored on the log entry, shown as **Request ID** in the log details, and searchable with the [Activity](/learn/activity) request ID filter. IDs need not be unique: a search returns every request that used the ID.
 
-- Use the `X-LLMGateway-` prefix for all custom metadata
-- Use descriptive, consistent naming conventions
-- Avoid special characters; use hyphens to separate words
+Most endpoints return the ID in an `x-request-id` response header. Messages, Responses, the AI SDK protocol, and videos record your ID without echoing it.
 
-### Data Privacy
+## Viewing and Filtering
 
-- Be mindful of sensitive data in headers
-- Consider hashing or anonymizing user identifiers
-- Follow your organization's data privacy policies
+- **Log details**: the **Custom Headers** section of an [Activity](/learn/activity) entry lists every recorded key and value.
+- **Activity filter**: enter a key and a value under **Custom header key/value**. Use the stored key, in lowercase and without the prefix (`user-id`, not `X-LLMGateway-User-ID`). Both fields are required, and the value must match exactly, including case; a key or value of `all` is treated as no filter. Like other attribute filters, it searches the last 7 days unless you pick a time range.
 
-### Performance
+## Privacy and Retention
 
-- Keep header values reasonably short
-- Avoid sending unnecessary metadata that won't be used for analytics
-- Consider the impact on request size, especially for high-volume applications
+Custom headers are request metadata, not payload: they are recorded under the default **Metadata Only** [retention level](/features/data-retention) too, and cleared with stored payloads when the log's retention period ends. Do not send secrets, and hash or pseudonymize user identifiers.
+
+To identify an end user, prefer a `safety_identifier` in the request body. LLM Gateway records it separately as `params.safety_identifier`; it does not override the fixed organization identifier used with providers. See [Safety identifiers](/features/compliance#safety-identifiers) for an example, endpoint-specific fields, and credits/BYOK forwarding rules.
+
+<Callout type="info">
+	Browser clients on an origin allowed by `GATEWAY_CORS_ORIGINS` cannot send
+	`X-LLMGateway-*`, `x-request-id`, or `x-source`: the gateway's CORS preflight
+	allows only `Content-Type`, `Authorization`, `Cache-Control`, `x-api-key`,
+	`x-no-cache`, `x-no-fallback`, the session headers, `mcp-session-id`, and
+	`MCP-Protocol-Version`, and does not expose `x-request-id` to scripts. Send
+	metadata from a server instead.
+</Callout>
 
 ## Example: Multi-tenant Application
 
-For a multi-tenant application, you might use metadata headers like this:
+Tag each request with the tenant, user, app version, and feature:
 
 ```bash
 curl -X POST https://api.llmgateway.io/v1/chat/completions \
@@ -76,4 +82,29 @@ curl -X POST https://api.llmgateway.io/v1/chat/completions \
   }'
 ```
 
-This allows you to track usage and costs per tenant, user, application version, and feature, providing detailed insights into how your LLM integration is being used across your platform.
+Filtering Activity by `tenant-id` = `acme-corp` then lists that tenant's requests with their models, costs, and latency. For a conversation that should stay on one provider, use a [session id](/features/sessions) instead.
+
+## Header Reference
+
+Request headers the gateway reads:
+
+| Header                                                  | Purpose                                                                                              |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `Authorization: Bearer <key>` or `x-api-key: <key>`     | Your [API key](/features/api-keys)                                                                   |
+| `X-LLMGateway-*`                                        | Custom metadata (above)                                                                              |
+| `x-request-id`                                          | Your own request ID (above)                                                                          |
+| `x-source`, with `HTTP-Referer` and `X-Title` fallbacks | [Source attribution](/features/source)                                                               |
+| `x-session-id`, `x-session-affinity`, `session-id`      | [Sticky sessions](/features/sessions)                                                                |
+| `x-no-fallback: true`                                   | [Disable provider fallback](/features/routing#disabling-fallback-with-x-no-fallback-header)          |
+| `x-no-cache: true`                                      | [Skip the gateway cache](/features/caching/gateway-caching#bypassing-the-cache-for-a-single-request) |
+| `Content-Encoding`                                      | [Compressed request bodies](/resources/error-handling#compressed-request-bodies)                     |
+
+Response headers the gateway sets:
+
+| Header                                                                               | Meaning                                                                                         |
+| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `x-request-id`                                                                       | The request's ID (above)                                                                        |
+| `x-llmgateway-cache: HIT`                                                            | [Served from the gateway cache](/features/caching/gateway-caching#identifying-cached-responses) |
+| `x-llmgateway-prompt-id`, `x-llmgateway-prompt-version`, `x-llmgateway-prompt-label` | The [managed prompt](/features/prompt-management) version used                                  |
+| `x-llmgateway-smart-model`, `x-llmgateway-smart-effort`, `x-llmgateway-smart-change` | The [smart routing](/features/routing#smart-routing) decision                                   |
+| `RateLimit`, `RateLimit-Policy`, `Retry-After`, and legacy rate-limit fields         | [Rate limits](/resources/rate-limits#rate-limit-headers)                                        |

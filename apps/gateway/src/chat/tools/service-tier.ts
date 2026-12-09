@@ -18,11 +18,12 @@ type ProviderKeyRow = InferSelectModel<typeof tables.providerKey>;
 
 /**
  * The region a service-tier decision must be evaluated against for a resolved
- * attempt. Google Vertex mappings carry no region of their own — the endpoint's
- * location comes from the credential (`LLM_GOOGLE_VERTEX_REGION` for the env
- * path, `config.region` / `options.env_config.region` for a database-backed
- * credential) — so the effective region has to be read from there. Every other
- * provider uses the mapping's own region.
+ * attempt. A Google Vertex mapping without a region, or on the default
+ * `global` region, runs in the credential's location
+ * (`LLM_GOOGLE_VERTEX_REGION` for the env path, `config.region` /
+ * `options.env_config.region` for a database-backed credential), so the
+ * effective region has to be read from there, as `getProviderEndpoint` does.
+ * Every other provider uses the mapping's own region.
  */
 export function resolveServiceTierRegion(
 	provider: Provider,
@@ -34,7 +35,7 @@ export function resolveServiceTierRegion(
 		return region;
 	}
 	return (
-		region ??
+		(region !== "global" ? region : undefined) ??
 		getProviderEnvValue(
 			"google-vertex",
 			"region",
@@ -160,14 +161,14 @@ export function isFlexUnavailableError(errorText: string | undefined): boolean {
  * `getProviderEndpoint` reads. A platform-managed credential carries its
  * settings in `config` — surfaced to the endpoint builder as `env_config`, and
  * read here in both shapes so a row works whether or not it has been through
- * `managedCredentialOptions` — plus the `region` scoping column. BYOK keys never
- * set any of these for Vertex; their location comes from the environment, which
- * `resolveServiceTierRegion` reads instead.
+ * `managedCredentialOptions` — plus the `region` scoping column, or a BYOK
+ * key's Vertex region option.
  */
 function providerKeyRegion(key: ProviderKeyRow): string | undefined {
 	return (
 		key.config?.region ??
 		key.options?.env_config?.region ??
+		key.options?.google_vertex_region ??
 		key.region ??
 		undefined
 	);

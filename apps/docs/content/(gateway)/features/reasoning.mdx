@@ -186,7 +186,7 @@ When using auto-routing or canonical models with `reasoning.max_tokens`, only pr
 
 ### Provider-Specific Constraints
 
-- **Anthropic**: Reasoning budget must be between 1,024 and 128,000 tokens. Values outside this range are automatically clamped.
+- **Anthropic**: Reasoning budget must be between 1,024 and 128,000 tokens. Values outside this range are automatically clamped. The budget is also capped 1,000 tokens below the model's maximum output so a reply still fits, and a `max_tokens` too small for the budget is raised, never past that maximum. Effort tiers follow the same cap.
 - **Google**: No specific constraints on the reasoning budget.
 
 ### Error Handling

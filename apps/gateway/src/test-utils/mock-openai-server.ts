@@ -2673,6 +2673,7 @@ mockOpenAIServer.post("/contents/generations/tasks", async (c) => {
 		ratio: typeof body.ratio === "string" ? body.ratio : undefined,
 		resolution:
 			typeof body.resolution === "string" ? body.resolution : undefined,
+		requestBody: body,
 		created_at: Math.floor(Date.now() / 1000),
 		completed_at: null,
 		expires_at: null,

@@ -380,6 +380,7 @@ describe("stats-calculator", () => {
 					totalTokens: "320",
 					reasoningTokens: "15",
 					cachedTokens: "0",
+					cacheWriteTokens: "40",
 					unifiedFinishReason: "completed",
 					mode: "api-keys",
 					usedMode: "api-keys",
@@ -387,6 +388,7 @@ describe("stats-calculator", () => {
 					inputCost: 0.2,
 					outputCost: 0.3,
 					cachedInputCost: 0,
+					cacheWriteInputCost: 0.05,
 					createdAt: new Date(previousMinuteStart.getTime() + 30000), // 30 seconds in
 				},
 			]);
@@ -449,6 +451,9 @@ describe("stats-calculator", () => {
 			expect(claudeRecord?.totalInputCost).toBeCloseTo(0.2);
 			expect(claudeRecord?.totalOutputCost).toBeCloseTo(0.3);
 			expect(claudeRecord?.totalCachedInputCost).toBeCloseTo(0);
+			expect(claudeRecord?.totalCacheWriteTokens).toBe(40);
+			expect(claudeRecord?.totalCacheWriteInputCost).toBeCloseTo(0.05);
+			expect(gptRecord?.totalCacheWriteTokens).toBe(0);
 		});
 
 		it("stores Credits and BYOK history separately", async () => {
@@ -2102,6 +2107,50 @@ describe("stats-calculator", () => {
 				.from(model)
 				.where(eq(model.id, "claude-3-5-sonnet"));
 			expect(archivedModel.logsCount).toBe(17);
+		});
+
+		it("rolls up an hour whose latency totals exceed the int range", async () => {
+			const minuteTotals = {
+				logsCount: 1000,
+				totalDuration: 1_500_000_000,
+				totalTimeToFirstToken: 1_500_000_000,
+				totalTimeToFirstReasoningToken: 1_500_000_000,
+			};
+			const minutes = [300_000, 600_000].map(
+				(offsetMs) => new Date(currentHour.getTime() + offsetMs),
+			);
+			await db.insert(modelProviderMappingHistory).values(
+				minutes.map((minuteTimestamp) => ({
+					modelProviderMappingId: "mapping-1",
+					modelId: "gpt-4",
+					providerId: "openai",
+					usedMode: "credits" as const,
+					minuteTimestamp,
+					...minuteTotals,
+				})),
+			);
+			await db.insert(modelHistory).values(
+				minutes.map((minuteTimestamp) => ({
+					modelId: "gpt-4",
+					usedMode: "credits" as const,
+					minuteTimestamp,
+					...minuteTotals,
+				})),
+			);
+
+			await calculateHourlyHistory();
+
+			const expected = {
+				totalDuration: 3_000_000_000,
+				totalTimeToFirstToken: 3_000_000_000,
+				totalTimeToFirstReasoningToken: 3_000_000_000,
+			};
+			const [mappingRow] = await db
+				.select()
+				.from(modelProviderMappingHistoryHourly);
+			expect(mappingRow).toMatchObject(expected);
+			const [modelRow] = await db.select().from(modelHistoryHourly);
+			expect(modelRow).toMatchObject(expected);
 		});
 
 		it("should roll up minute history into hourly summaries", async () => {
