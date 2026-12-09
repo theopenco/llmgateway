@@ -7,6 +7,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax M3.1 Flash is a multimodal M-series model for agentic reasoning, tool use, coding, and long-context tasks, with a 1M token context window and tunable thinking depth.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2026-10-19"),
 		providers: [
 			{
@@ -176,18 +177,35 @@ export const minimaxModels = [
 		id: "minimax-m3",
 		name: "MiniMax M3",
 		description:
-			"MiniMax M3 is a multimodal foundation model with 512K token context, native multimodal understanding, and MiniMax Sparse Attention (MSA) for efficient long-context inference.",
+			"MiniMax M3 is a multimodal foundation model with 1M token context, native multimodal understanding, and MiniMax Sparse Attention (MSA) for efficient long-context inference.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2026-06-01"),
 		providers: [
 			{
 				providerId: "minimax",
 				externalId: "MiniMax-M3",
-				inputPrice: "0.6e-6",
-				cachedInputPrice: "0.12e-6",
-				outputPrice: "2.4e-6",
+				inputPrice: "0.3e-6",
+				cachedInputPrice: "0.06e-6",
+				outputPrice: "1.2e-6",
+				pricingTiers: [
+					{
+						name: "Up to 512K",
+						upToTokens: 512000,
+						inputPrice: "0.3e-6",
+						outputPrice: "1.2e-6",
+						cachedInputPrice: "0.06e-6",
+					},
+					{
+						name: "Over 512K",
+						upToTokens: Infinity,
+						inputPrice: "0.6e-6",
+						outputPrice: "2.4e-6",
+						cachedInputPrice: "0.12e-6",
+					},
+				],
 				requestPrice: "0",
-				contextSize: 512000,
+				contextSize: 1000000,
 				maxOutput: 131072,
 				streaming: true,
 				reasoning: true,
@@ -363,6 +381,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax M2.7 with stronger reasoning and coding performance for complex tasks.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2026-03-18"),
 		providers: [
 			{
@@ -475,6 +494,7 @@ export const minimaxModels = [
 		name: "MiniMax M2.5",
 		description: "MiniMax M2.5 with enhanced reasoning and tool support.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2026-02-15"),
 		providers: [
 			{
@@ -585,6 +605,7 @@ export const minimaxModels = [
 		name: "MiniMax M2",
 		description: "MiniMax M2 model with reasoning and tool support.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2025-10-27"),
 		providers: [
 			{
@@ -615,6 +636,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax M2.1 is a 10B-activated open-source coding and agent model with function calling, structured output, and reasoning support.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2025-12-23"),
 		providers: [
 			{
@@ -692,6 +714,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax-Text-01 is a 456B parameter model with 4M token context using Lightning Attention.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2025-01-15"),
 		providers: [
 			{
@@ -842,6 +865,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax's open-weight image generation and editing model, with built-in prompt enhancement, 1 to 16 reference images, and output up to 4K.",
 		family: "minimax",
+		openWeights: true,
 		output: ["image"],
 		releasedAt: new Date("2026-11-10"),
 		providers: [

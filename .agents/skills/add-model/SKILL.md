@@ -142,6 +142,11 @@ Probe the deployment. The same model differs between providers, and an
   when the model's retention differs (Fable on Bedrock needs `aws_review`).
 - `releasedAt`, plus an `output` entry per capability flag — both enforced by
   `model-metadata.spec.ts`.
+- `openWeights: true` (model level) — only when the creator publishes the
+  weights for download; cite the release in the PR. Leave it unset on hosted
+  speed tiers and routers of an open model, and on any variant whose own
+  weights are not published. It drives the
+  `/rankings` open-weight filter.
 
 Follow the comment rule in [Catalogue rules](#catalogue-rules).
 
@@ -218,6 +223,22 @@ Image and video are the one docs exception to never enumerating models: update
 
 - Azure mapping or deployment limits: read `references/azure.md`.
 - Alibaba mapping, 401s or regional keys: read `references/alibaba.md`.
+
+## Inference locations
+
+Every `regionConfig` region needs an entry in `REGION_INFERENCE_LOCATIONS`
+(`packages/models/src/inference-location.ts`); an `eu` entry cites the
+provider's own docs. A region is `eu` only if inference cannot leave the EU: UK
+and Switzerland are `uk` and `ch`. A provider without a `regionConfig` that
+runs every request in one place, whatever the key, goes in
+`PROVIDER_INFERENCE_LOCATIONS`; unlisted ones are `global`.
+
+- Bedrock `eu` profile: destinations differ per model. Before adding an `eu`
+  region, check the model card's "Geo: EU" table: the eu-central-1 source row
+  must list EU regions only. Then add the model to the verified list in
+  `inference-location.spec.ts`.
+- Alibaba `eu-frankfurt` is EU only when the Frankfurt workspace uses the EU
+  service deployment scope; the Global scope can run anywhere.
 
 ## 7. Verify
 

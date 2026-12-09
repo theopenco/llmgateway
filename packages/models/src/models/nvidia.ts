@@ -7,6 +7,7 @@ export const nvidiaModels = [
 		description:
 			"NVIDIA's open MoE model (30B total, 3B active) for high-throughput agentic workloads.",
 		family: "nvidia",
+		openWeights: true,
 		releasedAt: new Date("2026-08-11"),
 		providers: [
 			{
@@ -39,6 +40,7 @@ export const nvidiaModels = [
 		description:
 			"NVIDIA's most capable model with 550B parameters for complex reasoning and coding.",
 		family: "nvidia",
+		openWeights: true,
 		releasedAt: new Date("2026-06-01"),
 		providers: [
 			{
@@ -81,6 +83,7 @@ export const nvidiaModels = [
 		description:
 			"NVIDIA's mid-size Nemotron 3 MoE model with 120B total and 12B active parameters, built for efficient reasoning and multi-agent applications.",
 		family: "nvidia",
+		openWeights: true,
 		releasedAt: new Date("2026-03-11"),
 		providers: [
 			{
@@ -110,6 +113,7 @@ export const nvidiaModels = [
 		description:
 			"NVIDIA's compact Nemotron 3 MoE model with 30B total and 3B active parameters, offering toggleable reasoning and long context at low cost.",
 		family: "nvidia",
+		openWeights: true,
 		releasedAt: new Date("2025-12-15"),
 		providers: [
 			{
@@ -136,6 +140,7 @@ export const nvidiaModels = [
 		description:
 			"NVIDIA's omni-modal Nemotron 3 Nano model unifying vision, audio, and language understanding for efficient AI agents.",
 		family: "nvidia",
+		openWeights: true,
 		releasedAt: new Date("2026-04-28"),
 		providers: [
 			{
@@ -162,6 +167,7 @@ export const nvidiaModels = [
 		description:
 			"NVIDIA's Cosmos 3 vision-language reasoning model for physical AI, built for understanding real-world environments and multi-step reasoning over visual input.",
 		family: "nvidia",
+		openWeights: true,
 		releasedAt: new Date("2026-06-01"),
 		providers: [
 			{
