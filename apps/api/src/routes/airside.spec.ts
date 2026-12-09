@@ -7328,6 +7328,18 @@ describe("airside provider portal", () => {
 		);
 		expect(overflow.status).toBe(400);
 
+		// Members see the pending count but not invitee emails.
+		const memberCrew = await app.request(
+			`/airside/companies/${company.id}/members`,
+			{ headers: { Cookie: teammateCookie } },
+		);
+		expect(memberCrew.status).toBe(200);
+		const memberCrewBody = await memberCrew.json();
+		expect(memberCrewBody.viewerRole).toBe("member");
+		expect(memberCrewBody.invites).toEqual([]);
+		expect(memberCrewBody.pendingInviteCount).toBe(7);
+		expect(JSON.stringify(memberCrewBody)).not.toContain("crew0@mistral.ai");
+
 		// Owners can revoke pending invites and remove members — not owners.
 		const crewNow = await app.request(
 			`/airside/companies/${company.id}/members`,
