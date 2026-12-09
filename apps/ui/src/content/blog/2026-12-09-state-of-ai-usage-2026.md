@@ -32,7 +32,7 @@ The short version: there was no single race this year. One group of models won t
 - **Caching is now the default shape of a prompt.** 88% of input tokens were cache reads, up from 2%.
 - **Nobody runs old models.** 86% of November tokens went to models released in the previous 90 days.
 
-Every chart below is also available as an [interactive version](/state-of-ai/2026), with exact monthly values and a tokens or requests view.
+Most of the charts below are also available in an [interactive version](/state-of-ai/2026) with exact monthly values.
 
 All figures are shares and ratios. Early months had far less traffic than later ones, so read December through March as a starting point, not a precise measurement.
 
@@ -114,7 +114,7 @@ Teams are not standardizing on a model and leaving it in place. When a lab ships
 
 This is the strongest argument for keeping the model a configuration value instead of a code dependency. The model you ship with this quarter is unlikely to be the one you run next quarter.
 
-## What This Means for Teams
+## What the State of AI Usage in 2026 Means for Teams
 
 - **Measure in both tokens and requests.** A dashboard that shows only one will mislead you about where your volume and your quality-critical calls go.
 - **Treat the host as a separate decision from the model.** For open-weight models, the provider decides price, speed, region and data handling. Check the [providers page](/providers) for who serves a model before you commit to one.
@@ -136,6 +136,5 @@ The live version of this data is on the [rankings page](/rankings), which update
 ---
 
 - **[Try LLM Gateway free](/signup)**
-- **[Explore the interactive charts](/state-of-ai/2026)**
-- **[See live model rankings](/rankings)**
 - **[Read how routing and fallback work](https://docs.llmgateway.io/features/routing)**
+- **[Prompt caching explained](/blog/prompt-caching-explained)**

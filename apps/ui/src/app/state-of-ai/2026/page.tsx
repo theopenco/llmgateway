@@ -341,13 +341,26 @@ const chapters: Chapter[] = [
 			kind: "bar",
 			unit: "percent",
 			max: 100,
-			ariaLabel: "Cached share of input tokens, by month",
+			ariaLabel:
+				"Cached share of input tokens and input tokens per output token, by month",
 			views: [
 				{
 					id: "cached",
 					label: "Cached input",
 					series: [
 						{ key: "cachedInput", label: "Cached share of input", ...SKY },
+					],
+				},
+				{
+					id: "ratio",
+					label: "Input per output",
+					unit: "ratio",
+					series: [
+						{
+							key: "inputPerOutput",
+							label: "Input tokens per output token",
+							...TEAL,
+						},
 					],
 				},
 			],
@@ -656,7 +669,7 @@ export default function StateOfAi2026Page() {
 																>
 																	{formatCell(
 																		row[entry.key],
-																		chapter.chart.unit,
+																		view.unit ?? chapter.chart.unit,
 																	)}
 																</td>
 															))}

@@ -37,6 +37,9 @@ export interface ReportView {
 	id: string;
 	label: string;
 	series: ReportSeries[];
+	/** Set together to give this view its own unit and axis maximum. */
+	unit?: ReportUnit;
+	max?: number;
 }
 
 export type ReportUnit = "percent" | "multiple" | "ratio";
@@ -76,6 +79,8 @@ export function ReportChart({
 	const [pinnedKey, setPinnedKey] = useState<StateOfAi2026Key | null>(null);
 
 	const view = views.find((entry) => entry.id === viewId) ?? views[0];
+	const viewUnit = view.unit ?? unit;
+	const viewMax = view.unit ? view.max : max;
 	const requestedKey = hoveredKey ?? pinnedKey;
 	const activeKey = view.series.some((entry) => entry.key === requestedKey)
 		? requestedKey
@@ -111,16 +116,16 @@ export function ReportChart({
 			tickLine={false}
 			axisLine={false}
 			width={44}
-			domain={max ? [0, max] : [0, "auto"]}
-			ticks={max === 100 ? [0, 25, 50, 75, 100] : undefined}
-			tickFormatter={(value: number) => formatValue(value, unit, false)}
+			domain={viewMax ? [0, viewMax] : [0, "auto"]}
+			ticks={viewMax === 100 ? [0, 25, 50, 75, 100] : undefined}
+			tickFormatter={(value: number) => formatValue(value, viewUnit, false)}
 		/>,
 		<ChartTooltip
 			key="tooltip"
 			content={
 				<ChartTooltipContent
 					className="min-w-36 [&_.tabular-nums]:pl-3"
-					valueFormatter={(value) => formatValue(value, unit, true)}
+					valueFormatter={(value) => formatValue(value, viewUnit, true)}
 				/>
 			}
 		/>,
@@ -248,7 +253,7 @@ export function ReportChart({
 									/>
 									{entry.label}
 									<span className="font-mono tabular-nums text-foreground">
-										{formatValue(last[entry.key], unit, false)}
+										{formatValue(last[entry.key], viewUnit, false)}
 									</span>
 								</button>
 							</li>
