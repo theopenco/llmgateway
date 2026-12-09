@@ -26,6 +26,7 @@ const baseApiKey = {
 	tokenMasked: "token•••••",
 	description: "Test key",
 	status: "active" as const,
+	deactivatedByRole: null,
 	keyType: "user" as const,
 	kind: "regular" as const,
 	endCustomerWalletId: null,

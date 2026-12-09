@@ -1119,6 +1119,7 @@ function makeApiKey(overrides: Partial<GatewayApiKey> = {}): GatewayApiKey {
 		tokenMasked: "test-token•••••",
 		description: "test key",
 		status: "active",
+		deactivatedByRole: null,
 		keyType: "user",
 		kind: "regular",
 		endCustomerWalletId: null,

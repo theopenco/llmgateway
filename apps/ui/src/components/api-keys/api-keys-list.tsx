@@ -79,7 +79,10 @@ import { cn } from "@/lib/utils";
 import { Time, useDisplayTimeZone } from "@llmgateway/shared";
 import { ASSISTANT_KEY_DESCRIPTION } from "@llmgateway/shared/dashboard-assistant";
 import { formatNumber } from "@llmgateway/shared/number-format";
-import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
+import {
+	canReactivateApiKey,
+	isOrganizationAdmin,
+} from "@llmgateway/shared/organization-roles";
 
 import {
 	ApiKeyInsightsSummary,
@@ -1112,10 +1115,29 @@ export function ApiKeysList({
 					<PencilIcon className="mr-2 h-4 w-4" />
 					Rename Key
 				</DropdownMenuItem>
-				<DropdownMenuItem onClick={() => toggleStatus(key)}>
-					<PowerIcon className="mr-2 h-4 w-4" />
-					{key.status === "active" ? "Deactivate" : "Activate"} Key
-				</DropdownMenuItem>
+				{key.status !== "active" &&
+				!canReactivateApiKey(
+					selectedOrganization?.role,
+					key.deactivatedByRole,
+				) ? (
+					// Mirrors the API: an admin deactivation needs that role to undo.
+					<DropdownMenuItem disabled>
+						<PowerIcon className="mr-2 h-4 w-4" />
+						<span className="flex flex-col">
+							<span>Activate Key</span>
+							<span className="text-xs text-muted-foreground">
+								{key.deactivatedByRole === "admin"
+									? "Deactivated by an organization admin"
+									: "Deactivated by a project admin"}
+							</span>
+						</span>
+					</DropdownMenuItem>
+				) : (
+					<DropdownMenuItem onClick={() => toggleStatus(key)}>
+						<PowerIcon className="mr-2 h-4 w-4" />
+						{key.status === "active" ? "Deactivate" : "Activate"} Key
+					</DropdownMenuItem>
+				)}
 				{key.status === "active" && key.exceedsMaxLifetime ? (
 					<DropdownMenuItem
 						onClick={() => {

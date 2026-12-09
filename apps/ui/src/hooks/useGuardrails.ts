@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { getApiErrorMessage } from "@/lib/api-error";
 import { useFetchClient } from "@/lib/fetch-client";
 
 import type { paths } from "@/lib/api/v1";
@@ -255,5 +256,39 @@ export function useDeleteGuardrailRule(scope: GuardrailsScope) {
 			queryClient.invalidateQueries({
 				queryKey: [...scopeKey(scope), "rules"],
 			}),
+	});
+}
+
+export type GuardrailTestResult =
+	paths["/guardrails/test/{organizationId}"]["post"]["responses"][200]["content"]["application/json"];
+
+// Checks text against the scope's saved guardrails. Nothing is logged and no
+// model is called, so classifier rules come back as skipped.
+export function useTestGuardrails(scope: GuardrailsScope) {
+	const fetchClient = useFetchClient();
+
+	return useMutation({
+		mutationFn: async (content: string) => {
+			const { data, error } =
+				scope.kind === "project"
+					? await fetchClient.POST("/guardrails/projects/{projectId}/test", {
+							params: { path: { projectId: scope.projectId } },
+							body: { content },
+						})
+					: await fetchClient.POST("/guardrails/test/{organizationId}", {
+							params: { path: { organizationId: scope.organizationId } },
+							body: { content },
+						});
+
+			if (error || !data) {
+				throw new Error(
+					getApiErrorMessage(error, "Failed to test the guardrails"),
+				);
+			}
+
+			return data as GuardrailTestResult;
+		},
+		// The test card renders the error inline instead of the global toast.
+		onError: () => undefined,
 	});
 }
