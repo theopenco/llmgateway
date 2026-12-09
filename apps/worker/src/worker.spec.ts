@@ -609,9 +609,10 @@ describe("worker", () => {
 			// The Stripe lookups outlast the lock TTL and another replica takes
 			// the pass over; it would charge the same org from its own pass.
 			let takeover: string | null = null;
-			stripeMock.paymentMethods.retrieve.mockImplementation(async () => {
-				// eslint-disable-next-line no-mixed-operators
-				const expired = new Date(Date.now() - 15 * 60 * 1000);
+			// Older than the worker's lock TTL.
+			const lockExpiredMs = 15 * 60_000;
+			stripeMock.paymentMethods.retrieve.mockImplementationOnce(async () => {
+				const expired = new Date(Date.now() - lockExpiredMs);
 				await db
 					.update(tables.lock)
 					.set({ updatedAt: expired })
