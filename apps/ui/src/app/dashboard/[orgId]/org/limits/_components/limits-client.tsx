@@ -111,8 +111,9 @@ export function LimitsClient() {
 								</CardTitle>
 								<CardDescription>
 									Enterprise organizations have no per-organization rate limits
-									or spend caps. Only the number of concurrent requests is
-									capped, as shown below.
+									or spend caps.
+									{data.rateLimitsApply &&
+										" Only the number of concurrent requests is capped, as shown below."}
 								</CardDescription>
 							</CardHeader>
 						</Card>
