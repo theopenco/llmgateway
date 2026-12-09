@@ -54,6 +54,7 @@ import {
 	toAnthropicWebFetchTool,
 	usesAnthropicMessagesApi,
 } from "./anthropic-tool-search.js";
+import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
 import { parseDataUrl } from "./parse-data-url.js";
@@ -2021,7 +2022,17 @@ export async function prepareRequestBody(
 	stop?: string | string[],
 	seed?: number,
 ): Promise<ProviderRequestBody | FormData> {
-	// Check before provider transforms can strip a caller's markers.
+	const unnamedToolCalls = dropUnnamedToolCalls(messages);
+	if (unnamedToolCalls.droppedToolCalls > 0) {
+		logger.warn("Dropping unnamed tool calls from conversation history", {
+			usedProvider,
+			usedInternalModel,
+			droppedToolCalls: unnamedToolCalls.droppedToolCalls,
+		});
+		messages = unnamedToolCalls.messages;
+	}
+	// Check after dropping unnamed calls, so a marker on a dropped result does
+	// not count, and before provider transforms can strip a caller's markers.
 	const hasCacheMarker = (part: object) =>
 		"cache_control" in part && part.cache_control !== undefined;
 	const hasCallerCacheMarkers =
