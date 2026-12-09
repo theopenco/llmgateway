@@ -29,6 +29,7 @@ import {
 	hasRefundAction,
 	refundFeedbackBodySchema,
 } from "@/lib/self-refund.js";
+import { proveAutoJoinDomain } from "@/lib/sso-auto-join-domain.js";
 import { assertSsoDomainsUnclaimed } from "@/lib/sso-domains.js";
 import {
 	getUserProjectIds,
@@ -923,8 +924,10 @@ organization.openapi(updateOrganization, async (c) => {
 	}
 
 	// Google SSO domain auto-join is an enterprise feature managed by owners and
-	// admins. The value is normalized and validated before storage.
+	// admins. The value is normalized and validated before storage, and must be
+	// a domain the org has proven it controls (proveAutoJoinDomain).
 	let normalizedSsoDomain: string | null | undefined;
+	let ssoAutoJoinVerifiedDomain: string | null = null;
 	if (ssoAutoJoinDomain !== undefined) {
 		if (
 			!hasOrganizationEnterpriseFeature(userOrganization.organization, "sso")
@@ -952,6 +955,16 @@ organization.openapi(updateOrganization, async (c) => {
 				});
 			}
 			await assertSsoDomainsUnclaimed([normalized], id);
+			ssoAutoJoinVerifiedDomain = await proveAutoJoinDomain(
+				{
+					id,
+					ssoAutoJoinDomain:
+						userOrganization.organization?.ssoAutoJoinDomain ?? null,
+					ssoAutoJoinVerifiedDomain:
+						userOrganization.organization?.ssoAutoJoinVerifiedDomain ?? null,
+				},
+				normalized,
+			);
 			normalizedSsoDomain = normalized;
 		}
 	}
@@ -1005,6 +1018,7 @@ organization.openapi(updateOrganization, async (c) => {
 	}
 	if (normalizedSsoDomain !== undefined) {
 		updateData.ssoAutoJoinDomain = normalizedSsoDomain;
+		updateData.ssoAutoJoinVerifiedDomain = ssoAutoJoinVerifiedDomain;
 	}
 	if (webSearchEngine !== undefined) {
 		updateData.webSearchEngine = webSearchEngine;
@@ -1260,6 +1274,10 @@ organization.openapi(updateOrganization, async (c) => {
 					ssoAutoJoinDomain: {
 						old: oldOrg.ssoAutoJoinDomain,
 						new: normalizedSsoDomain,
+					},
+					ssoAutoJoinVerifiedDomain: {
+						old: oldOrg.ssoAutoJoinVerifiedDomain,
+						new: ssoAutoJoinVerifiedDomain,
 					},
 				},
 			},
