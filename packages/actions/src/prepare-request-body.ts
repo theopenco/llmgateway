@@ -438,6 +438,22 @@ function applyDashScopeWebSearch(requestBody: Record<string, any>): void {
 	requestBody.search_options = { forced_search: true };
 }
 
+/**
+ * Anthropic (and Claude on Bedrock) reject stop sequences that are empty or
+ * whitespace-only. Returns the usable entries, or undefined when none remain.
+ */
+function toNonWhitespaceStopSequences(
+	stop: string | string[] | undefined,
+): string[] | undefined {
+	if (stop === undefined) {
+		return undefined;
+	}
+	const sequences = (Array.isArray(stop) ? stop : [stop]).filter(
+		(sequence) => sequence.trim() !== "",
+	);
+	return sequences.length > 0 ? sequences : undefined;
+}
+
 /** Providers whose `prepareRequestBody` branch builds a Chat Completions body. */
 const OPENAI_CHAT_BODY_PROVIDERS: ReadonlySet<string> = new Set([
 	"zai",
@@ -1967,6 +1983,8 @@ export async function prepareRequestBody(
 	 * markers. Only read when `usedProvider` is `custom`.
 	 */
 	forwardCacheControl = false,
+	stop?: string | string[],
+	seed?: number,
 ): Promise<ProviderRequestBody | FormData> {
 	// Check before provider transforms can strip a caller's markers.
 	const hasCacheMarker = (part: object) =>
@@ -2049,6 +2067,19 @@ export async function prepareRequestBody(
 		optionsProvider,
 		usedRegion,
 	);
+	// `supportedParameters` lists are partial, so their silence never gates
+	// long-standing fields — but stop/seed were never forwarded before this
+	// existed, so when a mapping declares a non-empty list omitting them, keep
+	// the pre-existing omission instead of risking a 4xx from strict upstreams.
+	const stopSeedParams = providerMappingForOptions?.supportedParameters;
+	if (stopSeedParams && stopSeedParams.length > 0) {
+		if (!stopSeedParams.includes("stop")) {
+			stop = undefined;
+		}
+		if (!stopSeedParams.includes("seed")) {
+			seed = undefined;
+		}
+	}
 	// Cache-only search (`external_web_access: false`) exists only on OpenAI's
 	// Responses API. Anywhere else the tool would run a live, billed search the
 	// caller did not ask for, so it is dropped.
@@ -2082,7 +2113,10 @@ export async function prepareRequestBody(
 	};
 	const applySamplingParams = (
 		body: Record<string, any>,
-		opts?: { maxTokensField?: "max_tokens" | "max_completion_tokens" },
+		opts?: {
+			maxTokensField?: "max_tokens" | "max_completion_tokens";
+			omitStop?: boolean;
+		},
 	) => {
 		if (temperature !== undefined) {
 			body.temperature = temperature;
@@ -2098,6 +2132,12 @@ export async function prepareRequestBody(
 		}
 		if (presence_penalty !== undefined) {
 			body.presence_penalty = presence_penalty;
+		}
+		if (stop !== undefined && !opts?.omitStop) {
+			body.stop = stop;
+		}
+		if (seed !== undefined) {
+			body.seed = seed;
 		}
 	};
 	// Mappings that can turn thinking off declare `none` in `reasoningEfforts`;
@@ -3595,11 +3635,14 @@ export async function prepareRequestBody(
 					}
 				}
 
-				// GPT-5 models use max_completion_tokens instead of max_tokens
+				// GPT-5 models use max_completion_tokens instead of max_tokens.
+				// OpenAI's o-series reasoning models reject `stop` on Chat
+				// Completions ("Unsupported parameter: 'stop'").
 				applySamplingParams(requestBody, {
 					maxTokensField: usedInternalModel.startsWith("gpt-5")
 						? "max_completion_tokens"
 						: "max_tokens",
+					omitStop: /^o\d/.test(usedInternalModel),
 				});
 				if (reasoning_effort !== undefined) {
 					if (usedProvider === "sakana") {
@@ -4362,7 +4405,13 @@ export async function prepareRequestBody(
 			if (top_p !== undefined) {
 				requestBody.top_p = top_p;
 			}
-			// Note: frequency_penalty and presence_penalty are NOT supported by Anthropic's Messages API
+			// Anthropic rejects whitespace-only stop sequences (e.g. "\n", common
+			// in OpenAI clients), so drop them rather than 400ing.
+			const anthropicStopSequences = toNonWhitespaceStopSequences(stop);
+			if (anthropicStopSequences) {
+				requestBody.stop_sequences = anthropicStopSequences;
+			}
+			// Note: frequency_penalty, presence_penalty and seed are NOT supported by Anthropic's Messages API
 			if (effort !== undefined) {
 				requestBody.output_config ??= {};
 				requestBody.output_config.effort = effort;
@@ -4454,6 +4503,9 @@ export async function prepareRequestBody(
 				}
 				if (top_p !== undefined) {
 					requestBody.top_p = top_p;
+				}
+				if (stop !== undefined) {
+					requestBody.stop = stop;
 				}
 				if (reasoning_effort !== undefined) {
 					// Bedrock's chat completions surface ignores the nested
@@ -4993,6 +5045,18 @@ export async function prepareRequestBody(
 			if (top_p !== undefined) {
 				inferenceConfig.topP = top_p;
 			}
+			if (stop !== undefined) {
+				// Claude on Bedrock applies Anthropic's non-whitespace rule.
+				const stopSequences =
+					modelDef?.family === "anthropic"
+						? toNonWhitespaceStopSequences(stop)
+						: Array.isArray(stop)
+							? stop
+							: [stop];
+				if (stopSequences) {
+					inferenceConfig.stopSequences = stopSequences;
+				}
+			}
 
 			if (Object.keys(inferenceConfig).length > 0) {
 				requestBody.inferenceConfig = inferenceConfig;
@@ -5240,6 +5304,14 @@ export async function prepareRequestBody(
 			if (top_p !== undefined) {
 				requestBody.generationConfig.topP = top_p;
 			}
+			if (stop !== undefined) {
+				requestBody.generationConfig.stopSequences = Array.isArray(stop)
+					? stop
+					: [stop];
+			}
+			if (seed !== undefined) {
+				requestBody.generationConfig.seed = seed;
+			}
 			// Google's equivalent of OpenAI's n: candidateCount (1-8, non-streaming
 			// only). Gated upstream by the mapping's supportsN/maxN/supportsNStreaming.
 			if (n !== undefined && n > 1) {
@@ -5325,20 +5397,42 @@ export async function prepareRequestBody(
 			}
 
 			// Add image generation config if provided
+			// Only mappings with native alpha output take imageConfig.background;
+			// the others 400 on the field.
+			const googleBackground =
+				providerMappingForOptions?.supportsTransparentBackground === true &&
+				(image_config?.background === "auto" ||
+					image_config?.background === "opaque" ||
+					image_config?.background === "transparent")
+					? image_config.background.toUpperCase()
+					: undefined;
+			// Layered SVG: an editable image/svg+xml document plus a PNG preview.
+			const googleSvgLayering =
+				providerMappingForOptions?.svgOutput === true &&
+				image_config?.output_format === "svg";
 			if (
 				image_config?.aspect_ratio !== undefined ||
-				image_config?.image_size !== undefined
+				image_config?.image_size !== undefined ||
+				googleBackground !== undefined ||
+				googleSvgLayering
 			) {
 				// Set responseModalities to enable image output
 				requestBody.generationConfig.responseModalities = ["TEXT", "IMAGE"];
 				requestBody.generationConfig.imageConfig = {};
-				if (image_config.aspect_ratio !== undefined) {
+				if (image_config?.aspect_ratio !== undefined) {
 					requestBody.generationConfig.imageConfig.aspectRatio =
 						image_config.aspect_ratio;
 				}
-				if (image_config.image_size !== undefined) {
+				if (image_config?.image_size !== undefined) {
 					requestBody.generationConfig.imageConfig.imageSize =
 						mapGoogleImageSize(image_config.image_size);
+				}
+				if (googleBackground !== undefined) {
+					requestBody.generationConfig.imageConfig.background =
+						googleBackground;
+				}
+				if (googleSvgLayering) {
+					requestBody.generationConfig.imageConfig.task = "SVG_LAYERING";
 				}
 			}
 
