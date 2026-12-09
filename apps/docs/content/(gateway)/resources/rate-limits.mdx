@@ -126,7 +126,7 @@ Dev plans cover text inference only: **chat completions (including the AI SDK pr
 
 ### Enterprise
 
-Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have no per-organization requests-per-minute, concurrency, spend, or top-up limits**. Your request rate is limited only by your credit balance and any upstream provider limits.
+Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have no per-organization requests-per-minute, spend, or top-up limits**. Your request rate is limited only by your credit balance and any upstream provider limits. The only gateway limit that still applies is a greatly elevated [concurrent-request ceiling](#concurrent-request-limits).
 
 <Callout type="info">
 	Need unlimited gateway throughput? [Contact us](mailto:contact@llmgateway.io)
@@ -152,11 +152,11 @@ For regular (pay-as-you-go) organizations the ceilings scale with the same [trus
 | Regular (PAYG) — Tier 4 | 2,000        | 50                | 10                |
 | Dev plan                | 50           | —                 | —                 |
 | Chat plan               | 10           | 2                 | 1                 |
-| Enterprise              | Unlimited    | Unlimited         | Unlimited         |
+| Enterprise              | 2,000        | 500               | 200               |
 
 Your organization's current limits are on the Settings → Limits page.
 
-Requests over the limit receive a retryable `429`:
+Unlike the per-minute limits, **Enterprise organizations are not exempt** — they get the elevated ceiling instead. Requests over the limit receive a retryable `429`:
 
 ```http
 HTTP/1.1 429 Too Many Requests
