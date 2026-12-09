@@ -1,0 +1,181 @@
+---
+title: EU Endpoint
+description: Send requests to eu.llmgateway.io to process prompts and responses in the EU and run models in EU regions.
+icon: MapPin
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { Tabs, Tab } from "fumadocs-ui/components/tabs";
+
+`eu.llmgateway.io` is a separate gateway endpoint for workloads that need EU data residency. On it, prompts and responses are processed in the EU and models run in EU regions; billing metadata (timestamps, token counts, cost, model, provider, ids, status) is stored in the US.
+
+It uses the same API, the same API keys and the same billing as `api.llmgateway.io`. Nothing changes for requests you keep sending to `api.llmgateway.io`.
+
+## Switch the base URL
+
+Replace `https://api.llmgateway.io/v1` with `https://eu.llmgateway.io/v1`:
+
+<Tabs items={["cURL", "OpenAI SDK (JS)", "OpenAI SDK (Python)"]}>
+<Tab value="cURL">
+
+```bash
+curl https://eu.llmgateway.io/v1/chat/completions \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "your-model-id",
+    "messages": [{ "role": "user", "content": "Hello!" }]
+  }'
+```
+
+</Tab>
+<Tab value="OpenAI SDK (JS)">
+
+```typescript
+import OpenAI from "openai";
+
+const client = new OpenAI({
+	baseURL: "https://eu.llmgateway.io/v1",
+	apiKey: process.env.LLM_GATEWAY_API_KEY,
+});
+
+const completion = await client.chat.completions.create({
+	model: "your-model-id",
+	messages: [{ role: "user", content: "Hello!" }],
+});
+```
+
+</Tab>
+<Tab value="OpenAI SDK (Python)">
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://eu.llmgateway.io/v1",
+    api_key=os.environ["LLM_GATEWAY_API_KEY"],
+)
+
+completion = client.chat.completions.create(
+    model="your-model-id",
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+```
+
+</Tab>
+</Tabs>
+
+Replace `your-model-id` with a model that has an EU deployment; see [Model availability](#model-availability).
+
+Every response from the EU endpoint carries the header:
+
+```http
+x-llmgateway-data-region: eu
+```
+
+## What stays in the EU
+
+| Data                                                                            | Where it is processed or stored |
+| ------------------------------------------------------------------------------- | ------------------------------- |
+| TLS termination and request handling                                            | EU                              |
+| Responses API storage (`previous_response_id`, `GET /v1/responses/:id`)         | EU                              |
+| Model inference and the provider's prompt cache                                 | EU regions                      |
+| Billing metadata (timestamps, token counts, cost, model, provider, ids, status) | US                              |
+| Account and billing data (users, organizations, API keys, payments)             | US                              |
+
+### What is stored
+
+The EU endpoint does not log request or response content:
+
+- **Data retention is always off.** Requests are logged as metadata only, even if your organization has enabled **Retain All Data**. See [Data Retention](/features/data-retention).
+- **No response caching.** [Gateway caching](/features/caching/gateway-caching) is not used on the EU endpoint, even if it is enabled for your project.
+- **Error details keep only the status code.** For a failed request, the log entry records the HTTP status code of the provider or gateway error, not the error body, since an error body can echo the prompt.
+- **Telemetry carries no content.** Product analytics and tracing for EU requests contain no prompt or response content.
+
+<Callout type="warn">
+	The EU endpoint is not a promise that no data leaves the EU: billing metadata
+	and account data are stored in the US, as listed above.
+</Callout>
+
+### Content filter and guardrails
+
+When the platform [content filter](/resources/error-handling#gateway-content-filter) is on for the EU endpoint, it screens text only, with our self-hosted classifier running in the EU. Prompts are never sent to a third-party moderation service, images are not screened, and no copies of flagged requests are kept. The verdict (rules and categories, no prompt text) is stored with the request's billing metadata in the US.
+
+[Guardrail](/features/guardrails) ML classifier rules send their check to the configured classifier model through the EU endpoint, so they run only when that model has an EU deployment. Otherwise the check fails with `model_not_available_in_region` and those rules are skipped. Pattern-based rules always apply.
+
+## Model availability
+
+The EU endpoint routes only to deployments that run in an EU region. Regions in the UK and Switzerland are not included. Browse the models that have an EU deployment, including Google Vertex AI models in EU regions, on the [models page](https://llmgateway.io/models?region=eu).
+
+`GET https://eu.llmgateway.io/v1/models` lists only EU deployments. On both endpoints, each entry in a provider's `regions` carries an `inference_location`, and each provider entry carries `inference_locations`.
+
+You can also pin an EU region on either endpoint with `provider/model:region`, for example `google-vertex/your-model-id:eu`. On `api.llmgateway.io` this keeps inference in that region but does not change where the request is processed; see [Regions](/features/routing#regions).
+
+### Automatic and smart routing
+
+`auto` and [smart routing](/features/routing#smart-routing) choose only among EU deployments. Smart routing does not call its external request classifier on the EU endpoint: the request is served by the configured fallback model, or the cheapest eligible model on your list when none is set.
+
+### MCP
+
+[MCP](/developers/mcp) tools used through the EU endpoint send their model requests back to `eu.llmgateway.io`, so they follow the same rules.
+
+### No fallback outside the EU
+
+The EU endpoint never falls back to a deployment outside the EU — not on retries, provider fallback, automatic routing or [low-uptime protection](/features/routing#low-uptime-protection). If a model has no EU deployment available, or you pin a provider or region (`provider/model:region`) that is not in the EU, the request fails with HTTP `400`:
+
+```json
+{
+	"error": {
+		"message": "Model \"your-model-id\" has no EU-hosted deployment available on eu.llmgateway.io",
+		"type": "invalid_request_error",
+		"code": "model_not_available_in_region"
+	}
+}
+```
+
+Send the request to `api.llmgateway.io` instead if EU residency is not required for it.
+
+## Unsupported features
+
+These endpoints store content or job state outside the EU, or send content to services outside the EU, and are not available on `eu.llmgateway.io`. They return HTTP `404` with `code: "endpoint_not_available_in_region"`:
+
+| Endpoint                                        | Docs                                           |
+| ----------------------------------------------- | ---------------------------------------------- |
+| Realtime (`/v1/realtime`)                       | [Realtime](/features/realtime)                 |
+| Videos (`/v1/videos`, `/v1/video-assets`)       | [Video Generation](/features/video-generation) |
+| Batches (`/v1/batches`) and files (`/v1/files`) | [Batch API](/features/batch)                   |
+| Search (`/v1/search`)                           | [Search API](/features/search)                 |
+
+[Gateway-run web search](/features/web-search#gateway-run-search) is not available either: it sends search queries to an external search engine. A request with a web search tool that the serving deployment cannot run natively is rejected with HTTP `400` and `code: "endpoint_not_available_in_region"` instead of being searched by the gateway.
+
+The [moderations](/features/moderations) endpoint (`/v1/moderations`) has no EU deployment and returns `400` with `code: "model_not_available_in_region"`.
+
+## Bring your own key
+
+In API keys and hybrid mode, the EU endpoint uses a provider key only when it stays in the EU:
+
+- **AWS Bedrock:** the key must specify an EU region. Leave the inference profile prefix empty to run in that region, or set it to `eu.`; any other prefix is not used.
+- **Google Vertex AI:** the key's **Region** must be an EU region the key offers, such as the `eu` multi-region. Keys set to **Any region** or `global` are not used.
+- **Providers that run every request in the EU,** such as Hetzner: your own keys work as on `api.llmgateway.io`.
+- **Alibaba Cloud and Azure:** your own keys are not accepted on the EU endpoint.
+- Keys with a custom base URL are not used.
+- Providers without a verified EU-only deployment, including [custom providers](/features/custom-providers), are not available on the EU endpoint.
+
+A request that cannot be served by an EU deployment fails with `model_not_available_in_region` as above.
+
+## Limits and billing
+
+- **Same API keys and billing.** Requests to both endpoints are billed to the same organization and credits, and appear in the same usage dashboard.
+- **Rate limits are tracked per endpoint.** [Rate limits](/resources/rate-limits) are counted separately on each endpoint, so an organization that uses both can reach the limit on each.
+- **Usage limits apply across both endpoints.** API key and organization usage limits count settled usage from both endpoints. Short-term counters are kept per endpoint, so traffic sent to both endpoints at once can briefly exceed a limit before usage settles.
+
+## Legal entity and data location
+
+LLM Gateway is operated by a US-based company. The EU endpoint controls where data is processed and stored; it does not change the entity that provides the Service or the terms that govern it. For details, see the [Privacy Policy](https://llmgateway.io/legal/privacy), the [sub-processor list](https://llmgateway.io/legal/sub-processors) and the [Terms of Use](https://llmgateway.io/legal/terms). Enterprise customers can request a Data Processing Addendum (DPA) at [contact@llmgateway.io](mailto:contact@llmgateway.io).
+
+## Related
+
+- [Routing](/features/routing#regions) — how regions are selected.
+- [Compliance](/features/compliance) — restrict routing by certifications and provider headquarters.
+- [Data Retention](/features/data-retention) — retention levels on `api.llmgateway.io`.
