@@ -1,10 +1,13 @@
 import { Suspense } from "react";
 
+import { EuEndpointCallout } from "@/components/eu/eu-endpoint-callout";
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { AllModels } from "@/components/models/all-models";
 import { CategorySeoContent } from "@/components/models/category-seo-content";
 import { JsonLd } from "@/components/seo/json-ld";
+import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
+import { isLiveApiMapping } from "@/lib/eu-models";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import {
 	modelCategoryContent,
@@ -55,8 +58,14 @@ export async function ModelCategoryPage({ slug }: { slug: ModelCategorySlug }) {
 		}),
 	]);
 
+	// Rank and list only what the directory shows: a retired mapping must
+	// not qualify a model (e.g. a retired EU region).
 	const categoryModels = models.filter((model) =>
-		applyCategoryFilter(slug, model, model.mappings),
+		applyCategoryFilter(
+			slug,
+			model,
+			model.mappings.filter((mapping) => isLiveApiMapping(mapping)),
+		),
 	);
 	const tokensByModel = new Map(
 		(stats?.models ?? []).map((model) => [model.modelId, model.totalTokens]),
@@ -152,6 +161,11 @@ export async function ModelCategoryPage({ slug }: { slug: ModelCategorySlug }) {
 							intro={content.intro}
 							faqs={content.faqs}
 							ranking={ranking}
+							aside={
+								slug === "eu" && isEuEndpointEnabled() ? (
+									<EuEndpointCallout />
+								) : undefined
+							}
 						/>
 					}
 				>

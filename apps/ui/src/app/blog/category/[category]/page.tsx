@@ -6,6 +6,7 @@ import {
 	findBlogCategoryLabel,
 	getBlogCategories,
 } from "@/lib/blog-categories";
+import { decodeRouteParam } from "@/lib/route-params";
 import { slugify } from "@/lib/slugify";
 
 import { allBlogs } from "content-collections";
@@ -27,7 +28,7 @@ interface CategoryPageProps {
 
 export default async function BlogCategoryPage({ params }: CategoryPageProps) {
 	const { category } = await params;
-	const slug = slugify(decodeURIComponent(category));
+	const slug = slugify(decodeRouteParam(category));
 
 	if (!findBlogCategoryLabel(slug)) {
 		notFound();
@@ -66,7 +67,7 @@ export async function generateMetadata({
 	params,
 }: CategoryPageProps): Promise<Metadata> {
 	const { category } = await params;
-	const slug = slugify(decodeURIComponent(category));
+	const slug = slugify(decodeRouteParam(category));
 	const label = findBlogCategoryLabel(slug);
 
 	if (!label) {

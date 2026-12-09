@@ -21,11 +21,15 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
 	getContentFilterFocusOrganizations,
 	getContentFilterViolations,
 } from "@/lib/admin-content-filter";
-import { getContentFilterSettings } from "@/lib/admin-settings";
+import {
+	getContentFilterSettings,
+	getEuContentFilterSettings,
+} from "@/lib/admin-settings";
 import { contentFilterModelLabel } from "@/lib/content-filter-model";
 import {
 	MIN_SAMPLED_FOR_RATE,
@@ -33,6 +37,7 @@ import {
 	type ContentFilterViolationsSort,
 	type ContentFilterViolationsWindow,
 } from "@/lib/content-filter-ranking";
+import { requireSession } from "@/lib/require-session";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
 
@@ -168,6 +173,7 @@ export default async function ContentFilterPage({
 		focusModel?: string;
 	}>;
 }) {
+	await requireSession();
 	const params = await searchParams;
 	const window = parseWindow(params?.window);
 	const sort = parseSort(params?.sort);
@@ -181,18 +187,21 @@ export default async function ContentFilterPage({
 					groupBy === "model" ? (params.focusModel ?? undefined) : undefined,
 			}
 		: undefined;
-	const [settings, violations, focusedOrganizations] = await Promise.all([
-		getContentFilterSettings(),
-		getContentFilterViolations(window, sort),
-		focus
-			? getContentFilterFocusOrganizations(
-					window,
-					focus.usedProvider,
-					focus.usedModel,
-				)
-			: null,
-	]);
+	const [settings, euSettings, violations, focusedOrganizations] =
+		await Promise.all([
+			getContentFilterSettings(),
+			getEuContentFilterSettings(),
+			getContentFilterViolations(window, sort),
+			focus
+				? getContentFilterFocusOrganizations(
+						window,
+						focus.usedProvider,
+						focus.usedModel,
+					)
+				: null,
+		]);
 
+	// requireSession only checks the cookie; the API may still reject it.
 	if (settings === null || violations === null) {
 		return <SignInPrompt />;
 	}
@@ -272,7 +281,37 @@ export default async function ContentFilterPage({
 					</CardDescription>
 				</CardHeader>
 				<CardContent>
-					<ContentFilterSettingsForm settings={settings} />
+					<Tabs defaultValue="us">
+						<TabsList>
+							<TabsTrigger value="us">US</TabsTrigger>
+							<TabsTrigger value="eu">EU</TabsTrigger>
+						</TabsList>
+						{/* Mounted while hidden, so drafts and pending saves survive a tab switch. */}
+						<TabsContent
+							value="us"
+							forceMount
+							className="pt-4 data-[state=inactive]:hidden"
+						>
+							<ContentFilterSettingsForm settings={settings} />
+						</TabsContent>
+						<TabsContent
+							value="eu"
+							forceMount
+							className="space-y-4 pt-4 data-[state=inactive]:hidden"
+						>
+							<p className="text-sm text-muted-foreground">
+								Applies to the EU endpoint only, separately from the US
+								settings. Off until enabled here.
+							</p>
+							{euSettings ? (
+								<ContentFilterSettingsForm settings={euSettings} region="eu" />
+							) : (
+								<p className="text-sm text-destructive">
+									Failed to load the EU settings.
+								</p>
+							)}
+						</TabsContent>
+					</Tabs>
 				</CardContent>
 			</Card>
 
