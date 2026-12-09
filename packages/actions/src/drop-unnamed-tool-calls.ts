@@ -1,7 +1,13 @@
 import type { BaseMessage, MessageContent } from "@llmgateway/models";
 
 function hasAssistantOutput(message: BaseMessage): boolean {
-	if (message.anthropic_native_blocks?.length) {
+	// Replayable reasoning and phased message items count as output; the
+	// provider transform decides whether to keep them.
+	if (
+		message.anthropic_native_blocks?.length ||
+		message.reasoning_details?.length ||
+		message.message_items?.length
+	) {
 		return true;
 	}
 	// `content` is nullable on the wire although the type says otherwise.
@@ -87,11 +93,27 @@ export function dropUnnamedToolCalls(messages: readonly BaseMessage[]): {
 		);
 		keptIds = new Set(kept.map((call) => call.id));
 
+		// A phased message item's position counts the calls before it; recount
+		// it over the surviving calls so replay keeps the original order.
+		const messageItems = message.message_items?.map((item) =>
+			item.preceding_tool_calls === undefined
+				? item
+				: {
+						...item,
+						preceding_tool_calls: toolCalls
+							.slice(0, item.preceding_tool_calls)
+							.filter((call) => kept.includes(call)).length,
+					},
+		);
+		const filtered: BaseMessage = messageItems
+			? { ...message, message_items: messageItems }
+			: message;
+
 		if (kept.length > 0) {
-			result.push({ ...message, tool_calls: kept });
+			result.push({ ...filtered, tool_calls: kept });
 			continue;
 		}
-		const { tool_calls: _dropped, ...withoutToolCalls } = message;
+		const { tool_calls: _dropped, ...withoutToolCalls } = filtered;
 		if (hasAssistantOutput(withoutToolCalls)) {
 			result.push(withoutToolCalls);
 		}

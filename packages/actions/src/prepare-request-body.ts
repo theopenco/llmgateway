@@ -1987,7 +1987,17 @@ export async function prepareRequestBody(
 	stop?: string | string[],
 	seed?: number,
 ): Promise<ProviderRequestBody | FormData> {
-	// Check before provider transforms can strip a caller's markers.
+	const unnamedToolCalls = dropUnnamedToolCalls(messages);
+	if (unnamedToolCalls.droppedToolCalls > 0) {
+		logger.warn("Dropping unnamed tool calls from conversation history", {
+			usedProvider,
+			usedInternalModel,
+			droppedToolCalls: unnamedToolCalls.droppedToolCalls,
+		});
+		messages = unnamedToolCalls.messages;
+	}
+	// Check after dropping unnamed calls, so a marker on a dropped result does
+	// not count, and before provider transforms can strip a caller's markers.
 	const hasCacheMarker = (part: object) =>
 		"cache_control" in part && part.cache_control !== undefined;
 	const hasCallerCacheMarkers =
@@ -2002,15 +2012,6 @@ export async function prepareRequestBody(
 					message.anthropic_native_blocks?.some(hasCacheMarker),
 			));
 	tools = normalizeToolParameters(tools);
-	const unnamedToolCalls = dropUnnamedToolCalls(messages);
-	if (unnamedToolCalls.droppedToolCalls > 0) {
-		logger.warn("Dropping unnamed tool calls from conversation history", {
-			usedProvider,
-			usedInternalModel,
-			droppedToolCalls: unnamedToolCalls.droppedToolCalls,
-		});
-		messages = unnamedToolCalls.messages;
-	}
 	// Claude on AWS Bedrock's Messages API is shaped as Anthropic from its
 	// Bedrock mapping. The gateway passes the `anthropic` transport; callers
 	// that pass `aws-bedrock` itself (key validation) land here the same way.

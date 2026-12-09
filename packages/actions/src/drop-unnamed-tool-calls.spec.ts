@@ -85,6 +85,45 @@ describe("dropUnnamedToolCalls", () => {
 		]);
 	});
 
+	test("keeps a reasoning-only turn when its only tool call is unnamed", () => {
+		const reasoning_details = [{ type: "reasoning.encrypted", data: "opaque" }];
+		const result = dropUnnamedToolCalls([
+			user,
+			{
+				role: "assistant",
+				content: null as unknown as string,
+				reasoning_details,
+				tool_calls: [call("", "")],
+			},
+		]);
+
+		expect(result.messages).toEqual([
+			user,
+			{ role: "assistant", content: null, reasoning_details },
+		]);
+	});
+
+	test("recounts phased message positions over the surviving calls", () => {
+		const result = dropUnnamedToolCalls([
+			user,
+			{
+				role: "assistant",
+				content: "",
+				tool_calls: [call("", ""), call("call_1", "ls")],
+				message_items: [
+					{ text: "Listing.", phase: "commentary", preceding_tool_calls: 1 },
+					{ text: "Done.", phase: "final_answer" },
+				],
+			},
+		]);
+
+		expect(result.messages[1]?.tool_calls).toEqual([call("call_1", "ls")]);
+		expect(result.messages[1]?.message_items).toEqual([
+			{ text: "Listing.", phase: "commentary", preceding_tool_calls: 0 },
+			{ text: "Done.", phase: "final_answer" },
+		]);
+	});
+
 	test("only matches results directly after the turn", () => {
 		const laterResult: BaseMessage = {
 			role: "tool",
