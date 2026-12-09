@@ -185,6 +185,7 @@ describe("isEuResidentUpstreamUrl", () => {
 		"https://api.us.mistral.ai/v1/chat/completions",
 		"https://codestral.mistral.ai/v1/fim/completions",
 		"https://mistral.ai/v1/chat/completions",
+		"https://api.mistral.ai.example.com/v1/chat/completions",
 		"not a url",
 	])("rejects %s", (url) => {
 		expect(isEuResidentUpstreamUrl(url)).toBe(false);

@@ -231,8 +231,8 @@ Every `regionConfig` region needs an entry in `REGION_INFERENCE_LOCATIONS`
 provider's own docs. A region is `eu` only if inference cannot leave the EU: UK
 and Switzerland are `uk` and `ch`. A provider without a `regionConfig` that
 runs every request in one place, whatever the key, goes in
-`PROVIDER_INFERENCE_LOCATIONS`; unlisted ones, and its mappings that carry a
-region (Airside listings), are `global`. An `eu` entry here also passes the
+`PROVIDER_INFERENCE_LOCATIONS`; unlisted providers, and listed providers'
+mappings that carry a region (Airside listings), are `global`. An `eu` entry here also passes the
 provider's default base URL host in `eu-residency.ts`, and only that host.
 
 - Bedrock `eu` profile: destinations differ per model. Before adding an `eu`

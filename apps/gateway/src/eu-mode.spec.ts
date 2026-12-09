@@ -562,22 +562,27 @@ describe("EU gateway mode", () => {
 			expect(String(upstreamBodies[0].model)).toMatch(/^eu\.anthropic\./);
 		});
 
-		test("skips a managed Mistral credential on the US endpoint", async () => {
-			vi.stubEnv("GATEWAY_REGION", "eu");
-			await addManagedKey(
-				"mistral",
-				"mistral-us-managed",
-				{ baseUrl: "https://api.us.mistral.ai" },
-				0,
-			);
-			await addManagedKey("mistral", "mistral-eu-managed", {});
-			const res = await chat("mistral/mistral-small-2603");
-			expect(res.status).toBe(200);
-			expect(upstreamUrls).toEqual([
-				"https://api.mistral.ai/v1/chat/completions",
-			]);
-			expect(upstreamAuthorizations).toEqual(["Bearer mistral-eu-managed"]);
-		});
+		test.each([
+			// Control: outside EU mode the first credential, on the US host, wins.
+			["us", "https://api.us.mistral.ai", "mistral-us-managed"],
+			["eu", "https://api.mistral.ai", "mistral-eu-managed"],
+		])(
+			"picks the managed Mistral credential on %s mode",
+			async (region, host, token) => {
+				vi.stubEnv("GATEWAY_REGION", region);
+				await addManagedKey(
+					"mistral",
+					"mistral-us-managed",
+					{ baseUrl: "https://api.us.mistral.ai" },
+					0,
+				);
+				await addManagedKey("mistral", "mistral-eu-managed", {});
+				const res = await chat("mistral/mistral-small-2603");
+				expect(res.status).toBe(200);
+				expect(upstreamUrls).toEqual([`${host}/v1/chat/completions`]);
+				expect(upstreamAuthorizations).toEqual([`Bearer ${token}`]);
+			},
+		);
 
 		test("never calls a managed credential's non-EU base URL", async () => {
 			vi.stubEnv("GATEWAY_REGION", "eu");
