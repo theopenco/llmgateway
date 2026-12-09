@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { getChatSettingsUpdate } from "./chat-settings";
+import {
+	createChatSettingsPersister,
+	getChatSettingsUpdate,
+} from "./chat-settings";
 
 describe("getChatSettingsUpdate", () => {
 	it("returns null when the stored chat is unknown", () => {
@@ -61,5 +64,50 @@ describe("getChatSettingsUpdate", () => {
 				{ model: "", webSearch: true },
 			),
 		).toEqual({ webSearch: true });
+	});
+});
+
+describe("createChatSettingsPersister", () => {
+	const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+	it("saves a switch back while the first PATCH is in flight", async () => {
+		const calls: unknown[] = [];
+		let release: () => void = () => {};
+		const first = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const persist = createChatSettingsPersister(async (_id, update) => {
+			calls.push(update);
+			if (calls.length === 1) {
+				await first;
+			}
+		});
+		const stored = { model: "a", webSearch: false };
+
+		persist("chat", stored, { model: "b", webSearch: false });
+		persist("chat", stored, { model: "a", webSearch: false });
+		await flush();
+		expect(calls).toEqual([{ model: "b" }]);
+
+		release();
+		await flush();
+		expect(calls).toEqual([{ model: "b" }, { model: "a" }]);
+	});
+
+	it("retries against the stored chat after a failed PATCH", async () => {
+		const calls: unknown[] = [];
+		const persist = createChatSettingsPersister(async (_id, update) => {
+			calls.push(update);
+			if (calls.length === 1) {
+				throw new Error("network");
+			}
+		});
+		const stored = { model: "a", webSearch: false };
+
+		persist("chat", stored, { model: "b", webSearch: false });
+		await flush();
+		persist("chat", stored, { model: "b", webSearch: false });
+		await flush();
+		expect(calls).toEqual([{ model: "b" }, { model: "b" }]);
 	});
 });

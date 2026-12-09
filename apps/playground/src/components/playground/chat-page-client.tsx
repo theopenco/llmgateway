@@ -41,7 +41,7 @@ import {
 import { useOrganization } from "@/hooks/useOrganization";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useUser } from "@/hooks/useUser";
-import { getChatSettingsUpdate } from "@/lib/chat-settings";
+import { createChatSettingsPersister } from "@/lib/chat-settings";
 import { organizationCreditErrorMessage } from "@/lib/credit-error";
 import { useApi } from "@/lib/fetch-client";
 import { getModelImageConfig } from "@/lib/image-gen";
@@ -980,7 +980,14 @@ export default function ChatPageClient({
 	const { data: currentChatData, isLoading: isChatLoading } = useDataChat(
 		currentChatId ?? "",
 	);
-	const { mutate: updateChatMutate } = updateChat;
+	const { mutateAsync: updateChatAsync } = updateChat;
+	const saveChatSettings = useMemo(
+		() =>
+			createChatSettingsPersister((id, body) =>
+				updateChatAsync({ params: { path: { id } }, body }),
+			),
+		[updateChatAsync],
+	);
 
 	// Chats reopen with their stored model and web search setting, so save a
 	// switch made mid-conversation when the chat is next used.
@@ -988,15 +995,12 @@ export default function ChatPageClient({
 		(chatId: string) => {
 			const storedChat =
 				currentChatData?.chat?.id === chatId ? currentChatData.chat : undefined;
-			const update = getChatSettingsUpdate(storedChat, {
+			saveChatSettings(chatId, storedChat, {
 				model: selectedModel,
 				webSearch: webSearchEnabled,
 			});
-			if (update) {
-				updateChatMutate({ params: { path: { id: chatId } }, body: update });
-			}
 		},
-		[currentChatData?.chat, selectedModel, webSearchEnabled, updateChatMutate],
+		[currentChatData?.chat, selectedModel, webSearchEnabled, saveChatSettings],
 	);
 
 	const regenerateWithHeaders = useCallback(
@@ -2612,7 +2616,16 @@ function ExtraChatPanel({
 	const addMessage = useAddMessage();
 	const forkChatMutation = useForkChat();
 	const { data: comparisonChatData } = useDataChat(comparisonChatId ?? "");
-	const { mutate: updateComparisonChat } = useUpdateChat({ silent: true });
+	const { mutateAsync: updateComparisonChatAsync } = useUpdateChat({
+		silent: true,
+	});
+	const savePanelSettings = useMemo(
+		() =>
+			createChatSettingsPersister((id, body) =>
+				updateComparisonChatAsync({ params: { path: { id } }, body }),
+			),
+		[updateComparisonChatAsync],
+	);
 
 	// Comparison chats reopen with their stored settings too.
 	const persistPanelSettings = useCallback(
@@ -2621,22 +2634,16 @@ function ExtraChatPanel({
 				comparisonChatData?.chat?.id === chatId
 					? comparisonChatData.chat
 					: undefined;
-			const update = getChatSettingsUpdate(storedChat, {
+			savePanelSettings(chatId, storedChat, {
 				model: selectedModel,
 				webSearch: webSearchEnabled,
 			});
-			if (update) {
-				updateComparisonChat({
-					params: { path: { id: chatId } },
-					body: update,
-				});
-			}
 		},
 		[
 			comparisonChatData?.chat,
 			selectedModel,
 			webSearchEnabled,
-			updateComparisonChat,
+			savePanelSettings,
 		],
 	);
 
