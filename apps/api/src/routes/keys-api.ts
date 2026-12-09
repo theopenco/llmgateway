@@ -2615,6 +2615,17 @@ const roll = createRoute({
 			},
 			description: "Unauthorized.",
 		},
+		403: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						message: z.string(),
+					}),
+				},
+			},
+			description:
+				"Only the key's creator or an organization owner or admin can roll it.",
+		},
 		404: {
 			content: {
 				"application/json": {
@@ -2656,9 +2667,15 @@ keysApi.openapi(roll, async (c) => {
 		});
 	}
 
-	if (!access.canMutate) {
+	// The new secret authenticates as the key's creator, under that member's
+	// IAM rules and budget, so only the creator or an organization owner/admin
+	// may receive it. Project admins manage other keys without holding them.
+	if (
+		apiKey.createdBy !== user.id &&
+		!isOrganizationAdmin(access.organizationRole)
+	) {
 		throw new HTTPException(403, {
-			message: "You don't have permission to modify this API key",
+			message: "Only the key's creator or an organization admin can roll it",
 		});
 	}
 
