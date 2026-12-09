@@ -30,3 +30,43 @@ describe("Google Gemini API retirements", () => {
 		expect(vertex?.deactivatedAt).toBeUndefined();
 	});
 });
+
+describe("Google Vertex TTS retirements", () => {
+	const mapping = (modelId: string, providerId: string) =>
+		(googleModels as readonly ModelDefinition[])
+			.find((entry) => entry.id === modelId)
+			?.providers.find((entry) => entry.providerId === providerId);
+
+	it.each([
+		[
+			"gemini-3.1-flash-tts-preview",
+			"gemini-3.1-flash-tts-preview",
+			"2027-02-28",
+		],
+		["gemini-2.5-pro-preview-tts", "gemini-2.5-pro-tts", "2027-06-15"],
+	])(
+		"retires google-vertex/%s (%s) on %s",
+		(modelId, externalId, retirement) => {
+			const vertex = mapping(modelId, "google-vertex");
+			const deactivatedAt = new Date(retirement);
+
+			expect(vertex?.externalId).toBe(externalId);
+			expect(vertex?.deprecatedAt).toEqual(new Date("2026-12-09"));
+			expect(vertex?.deactivatedAt).toEqual(deactivatedAt);
+			expect(isLiveMapping(vertex!, new Date("2026-12-08"))).toBe(true);
+			expect(isLiveMapping(vertex!, deactivatedAt)).toBe(false);
+		},
+	);
+
+	it("keeps the google-vertex migration targets active", () => {
+		for (const modelId of [
+			"gemini-3.8-flash-tts",
+			"gemini-3.8-flash-lite-tts",
+		]) {
+			const vertex = mapping(modelId, "google-vertex");
+
+			expect(vertex).toBeDefined();
+			expect(vertex?.deactivatedAt).toBeUndefined();
+		}
+	});
+});
