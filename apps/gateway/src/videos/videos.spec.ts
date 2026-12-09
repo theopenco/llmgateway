@@ -58,6 +58,12 @@ describe("videos", () => {
 		process.env.LLM_GOOGLE_VERTEX_BASE_URL = mockServerUrl;
 	});
 
+	// Tests here submit several jobs for one fresh (tier-0) org; the video
+	// concurrency budget is covered in video-credit-gate.spec.ts.
+	beforeEach(() => {
+		vi.stubEnv("GATEWAY_SPEND_TIER_0_VIDEO_INFLIGHT_LIMIT", "0");
+	});
+
 	afterAll(() => {
 		if (originalGoogleVertexBaseUrl !== undefined) {
 			process.env.LLM_GOOGLE_VERTEX_BASE_URL = originalGoogleVertexBaseUrl;
@@ -350,6 +356,8 @@ describe("videos", () => {
 		});
 		expect(videoJob?.usedProvider).toBe("atlascloud");
 		expect(videoJob?.usedModel).toBe("kwaivgi/kling-v3.0-std/text-to-video");
+		expect(videoJob?.requestId).toBeTruthy();
+		expect(createRes.headers.get("x-request-id")).toBe(videoJob?.requestId);
 
 		const mockVideo = getMockVideo(videoJob!.upstreamId);
 		expect(mockVideo?.requestBody).toMatchObject({
@@ -1189,7 +1197,7 @@ describe("videos", () => {
 		]);
 	});
 
-	test("/v1/videos rejects 4K and over-30s durations on Seedance 2.5", async () => {
+	test("/v1/videos rejects over-30s durations on Seedance 2.5", async () => {
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
 			...hashApiKeyForStorage("real-token"),
@@ -1210,21 +1218,6 @@ describe("videos", () => {
 			baseUrl: mockServerUrl,
 		});
 
-		const fourKRes = await app.request("/v1/videos", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer real-token",
-			},
-			body: JSON.stringify({
-				model: "bytedance/seedance-2-5",
-				prompt: "A night market",
-				size: "3840x2160",
-				seconds: 4,
-			}),
-		});
-		expect(fourKRes.status).toBe(400);
-
 		const tooLongRes = await app.request("/v1/videos", {
 			method: "POST",
 			headers: {
@@ -1239,6 +1232,195 @@ describe("videos", () => {
 			}),
 		});
 		expect(tooLongRes.status).toBe(400);
+	});
+
+	describe("Seedance 2.5 draft mode", () => {
+		const request = (body: Record<string, unknown>) =>
+			app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify(body),
+			});
+
+		beforeEach(async () => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"sk-bytedance-key",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "bytedance",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+		});
+
+		async function createCompletedDraft() {
+			const draftRes = await request({
+				model: "seedance-2-5",
+				prompt: "A paper lantern drifting over a night harbour",
+				seconds: 5,
+				audio: false,
+				draft: true,
+			});
+			expect(draftRes.status).toBe(200);
+			const draft = await draftRes.json();
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed" })
+				.where(eq(tables.videoJob.id, draft.id));
+			await clearCache();
+			return (await db.query.videoJob.findFirst({
+				where: { id: { eq: draft.id } },
+			}))!;
+		}
+
+		test("renders a 480p draft, then renders it again at 4K on the same credential", async () => {
+			const draftJob = await createCompletedDraft();
+			expect(getMockVideo(draftJob.upstreamId)?.requestBody).toMatchObject({
+				model: "dreamina-seedance-2-5-260628",
+				resolution: "480p",
+				ratio: "16:9",
+				duration: 5,
+				generate_audio: false,
+				draft: true,
+			});
+			expect(draftJob.upstreamCreateResponse).toMatchObject({
+				llmgateway_video_draft: true,
+			});
+
+			const finalRes = await request({
+				model: "seedance-2-5",
+				draft_id: draftJob.id,
+				size: "3840x2160",
+			});
+			expect(finalRes.status).toBe(200);
+			const final = await finalRes.json();
+			const finalJob = await db.query.videoJob.findFirst({
+				where: { id: { eq: final.id } },
+			});
+			expect(getMockVideo(finalJob!.upstreamId)?.requestBody).toEqual({
+				model: "dreamina-seedance-2-5-260628",
+				content: [
+					{ type: "draft_task", draft_task: { id: draftJob.upstreamId } },
+				],
+				resolution: "4k",
+			});
+			expect(finalJob?.providerKeyId).toBe("provider-key-id");
+			expect(finalJob?.upstreamCreateResponse).toMatchObject({
+				llmgateway_draft_id: draftJob.id,
+				llmgateway_requested_duration_seconds: 5,
+				llmgateway_video_token_pricing: {
+					resolution: "4k",
+					includeAudio: false,
+					hasVideoInput: false,
+				},
+			});
+			expect(finalJob?.upstreamCreateResponse).not.toHaveProperty(
+				"llmgateway_video_draft",
+			);
+		});
+
+		test.each([
+			[
+				"a draft above 480p",
+				{ prompt: "A harbour", seconds: 5, draft: true, size: "1280x720" },
+				"Drafts render at 480p",
+			],
+			[
+				"a draft on a model without draft mode",
+				{
+					model: "seedance-2-5-flash",
+					prompt: "A harbour",
+					seconds: 5,
+					draft: true,
+				},
+				"does not support draft mode",
+			],
+			["a request without prompt", { seconds: 5 }, "prompt is required"],
+			[
+				"draft_id with new inputs",
+				{
+					draft_id: "any",
+					size: "3840x2160",
+					reference_videos: ["https://example.com/motion.mp4"],
+				},
+				"draft_id reuses the draft's inputs",
+			],
+			[
+				"an unknown draft",
+				{ draft_id: "missing", size: "3840x2160" },
+				"Video not found",
+			],
+		])("rejects %s", async (_name, body, message) => {
+			const res = await request({ model: "seedance-2-5", ...body });
+			expect(res.status).toBeGreaterThanOrEqual(400);
+			expect(await res.text()).toContain(message);
+		});
+
+		test("rejects rendering a draft again below 1080p, before it completes, or from a non-draft", async () => {
+			const draftJob = await createCompletedDraft();
+			const lowRes = await request({
+				model: "seedance-2-5",
+				draft_id: draftJob.id,
+				size: "1280x720",
+			});
+			expect(lowRes.status).toBe(400);
+			expect(await lowRes.text()).toContain("1080p or 4K");
+
+			await db
+				.update(tables.videoJob)
+				.set({ status: "in_progress" })
+				.where(eq(tables.videoJob.id, draftJob.id));
+			await clearCache();
+			const pendingRes = await request({
+				model: "seedance-2-5",
+				draft_id: draftJob.id,
+				size: "1920x1080",
+			});
+			expect(pendingRes.status).toBe(400);
+			expect(await pendingRes.text()).toContain("only a completed draft");
+
+			const normalRes = await request({
+				model: "seedance-2-5",
+				prompt: "A harbour",
+				seconds: 5,
+			});
+			const normal = await normalRes.json();
+			const notDraftRes = await request({
+				model: "seedance-2-5",
+				draft_id: normal.id,
+				size: "1920x1080",
+			});
+			expect(notDraftRes.status).toBe(400);
+			expect(await notDraftRes.text()).toContain("is not a draft");
+		});
+
+		test("renders 4K without draft mode", async () => {
+			const res = await request({
+				model: "bytedance/seedance-2-5",
+				prompt: "A night market",
+				size: "3840x2160",
+				seconds: 4,
+			});
+			expect(res.status).toBe(200);
+			const created = await res.json();
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id } },
+			});
+			expect(getMockVideo(job!.upstreamId)?.resolution).toBe("4k");
+		});
 	});
 
 	test("/v1/videos rejects more than nine reference images on Seedance 2.0 Fast", async () => {
@@ -3143,6 +3325,131 @@ describe("videos", () => {
 					input: { prompt: "A paper boat drifting on a pond" },
 					parameters: { size: "1280*720", duration: 5 },
 				});
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("sends HappyWan with the Wan 3.0 request shape", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const res = await createVideo({
+					model: "alibaba/happywan-prime",
+					size: "1280x720",
+					seconds: 45,
+					image,
+					last_frame: image,
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				const body = mock.requests[0].body as {
+					model: string;
+					input: { media: Array<{ type: string }> };
+					parameters: Record<string, unknown>;
+				};
+				expect(body.model).toBe("happywan-prime");
+				expect(body.input.media.map((item) => item.type)).toEqual([
+					"first_frame",
+					"last_frame",
+				]);
+				expect(body.parameters).toEqual({
+					resolution: "720P",
+					ratio: "16:9",
+					duration: 45,
+					audio: true,
+				});
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("routes HappyHorse to its text, image and reference models", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const t2v = await createVideo({
+					model: "alibaba/happyhorse-1-1",
+					size: "480x854",
+					seconds: 3,
+				});
+				expect(t2v.status, await t2v.clone().text()).toBe(200);
+				const i2v = await createVideo({
+					model: "alibaba/happyhorse-1-1",
+					size: "1280x720",
+					seconds: 15,
+					image,
+				});
+				expect(i2v.status, await i2v.clone().text()).toBe(200);
+				const r2v = await createVideo({
+					model: "alibaba/happyhorse-1-0",
+					size: "1920x1080",
+					seconds: 5,
+					reference_images: Array.from({ length: 9 }, () => image),
+				});
+				expect(r2v.status, await r2v.clone().text()).toBe(200);
+
+				expect(mock.requests[0].body).toEqual({
+					model: "happyhorse-1.1-t2v",
+					input: { prompt: "A paper boat drifting on a pond" },
+					parameters: {
+						resolution: "480P",
+						ratio: "9:16",
+						duration: 3,
+						watermark: false,
+					},
+				});
+				const i2vBody = mock.requests[1].body as {
+					model: string;
+					input: { media: Array<{ type: string }> };
+					parameters: Record<string, unknown>;
+				};
+				expect(i2vBody.model).toBe("happyhorse-1.1-i2v");
+				expect(i2vBody.input.media.map((item) => item.type)).toEqual([
+					"first_frame",
+				]);
+				expect(i2vBody.parameters).toEqual({
+					resolution: "720P",
+					duration: 15,
+					watermark: false,
+				});
+				const r2vBody = mock.requests[2].body as {
+					model: string;
+					input: { media: Array<{ type: string }> };
+					parameters: Record<string, unknown>;
+				};
+				expect(r2vBody.model).toBe("happyhorse-1.0-r2v");
+				expect(r2vBody.input.media).toHaveLength(9);
+				expect(r2vBody.parameters).toEqual({
+					resolution: "1080P",
+					ratio: "16:9",
+					duration: 5,
+					watermark: false,
+				});
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("rejects HappyHorse inputs it cannot serve", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				const cases = [
+					{ model: "alibaba/happyhorse-1-1", image, last_frame: image },
+					{
+						model: "alibaba/happyhorse-1-1",
+						reference_images: Array.from({ length: 10 }, () => image),
+					},
+					{ model: "alibaba/happyhorse-1-1", audio: false },
+					{ model: "alibaba/happyhorse-1-0", size: "854x480" },
+					{ model: "alibaba/happyhorse-1-1", seconds: 2 },
+				];
+				for (const body of cases) {
+					const res = await createVideo({
+						size: "1280x720",
+						seconds: 5,
+						...body,
+					});
+					expect(res.status, JSON.stringify(body)).toBe(400);
+				}
+				expect(mock.requests).toHaveLength(0);
 			} finally {
 				await mock.close();
 			}

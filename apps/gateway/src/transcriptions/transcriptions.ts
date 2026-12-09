@@ -51,6 +51,7 @@ import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -425,6 +426,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 	}
 
 	const { mapping, modelDef, modelDefId, explicitProvider } = match;
+	assertEuResidentCandidate(requestedModel, mapping);
 	const upstreamModel = mapping.externalId;
 	const providerId = mapping.providerId;
 	const transcriptionOptions: TranscriptionOptions = {

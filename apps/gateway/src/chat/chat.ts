@@ -84,6 +84,14 @@ import {
 } from "@/lib/enterprise.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
+import {
+	assertEuResidentCandidate,
+	filterEuResidentCandidates,
+	isEuGatewayMode,
+	isEuResidentCandidate,
+	modelNotAvailableInRegionError,
+	webSearchNotAvailableInRegionError,
+} from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
@@ -99,6 +107,10 @@ import {
 	validateRequestModelAccess,
 } from "@/lib/iam.js";
 import { captureInProcessJson } from "@/lib/in-process-json.js";
+import {
+	acquireCurrentMediaSlot,
+	renderConcurrencyLimit,
+} from "@/lib/inflight-scope.js";
 import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
@@ -213,9 +225,11 @@ import {
 	isToolSearchBlock,
 	preserveGoogleResponseText,
 	promptTokensShowSearchContext,
+	ProviderConfigError,
 	reportedWebSearchCount,
 	billedServerToolUseCount,
 	mappingSupportsToolChoice,
+	EuResidencyError,
 } from "@llmgateway/actions";
 import {
 	generateCacheKey,
@@ -263,7 +277,7 @@ import {
 	type ToolChoiceType,
 	type VertexTokenType,
 	type WebSearchTool,
-	expandAllProviderRegions,
+	expandAllProviderRegions as expandAllCatalogueProviderRegions,
 	expandProviderRegions,
 	getContextTierMinSize,
 	getProviderDefinition,
@@ -861,6 +875,18 @@ function resolveExplicitRegionFromProviderKey(
 }
 
 /**
+ * Every routing candidate list starts here: expands regional variants and, in
+ * EU mode, keeps only EU-resident ones (identity outside EU mode).
+ */
+function expandAllProviderRegions(
+	mappings: ProviderModelMapping[],
+): ProviderModelMapping[] {
+	return filterEuResidentCandidates(
+		expandAllCatalogueProviderRegions(mappings),
+	);
+}
+
+/**
  * Build a provider → locked-region map from DB provider keys. When a user sets
  * a region on their provider key (e.g. `aws_bedrock_region: "eu"`), only that
  * region should be a routing candidate for the provider.
@@ -939,6 +965,15 @@ function filterEligibleModelProviders(
 	effortDemoted?: ProviderModelMapping[],
 ): ProviderModelMapping[] {
 	const eligible = availableModelProviders.filter((provider) => {
+		if (!isEuResidentCandidate(provider)) {
+			if (filteredOut) {
+				recordFilteredProvider(filteredOut, provider.providerId, [
+					exclusionReason("data_region"),
+				]);
+			}
+			return false;
+		}
+
 		if (
 			options.availableProviders &&
 			!options.availableProviders.includes(provider.providerId)
@@ -2090,6 +2125,8 @@ chat.openapi(completions, async (c) => {
 		n,
 		user,
 		parallel_tool_calls,
+		stop,
+		seed,
 	} = validationResult.data;
 
 	// Mutable: dev-plan (DevPass) orgs can configure a default service tier in
@@ -2663,7 +2700,8 @@ chat.openapi(completions, async (c) => {
 		requestedModel === "gemini-3.1-flash-image" ||
 		requestedModel === "gemini-3.1-flash-image-preview" ||
 		requestedModel === "gemini-3.1-flash-lite-image" ||
-		requestedModel === "gemini-nano-banana-2.1";
+		requestedModel === "gemini-nano-banana-2.1" ||
+		requestedModel === "gemini-nano-banana-3";
 	// Models priced per reference image (Seedream 5.5) are matched on the routed
 	// model, so auto routing bills them too. They only forward the last user
 	// message's images upstream.
@@ -2729,26 +2767,39 @@ chat.openapi(completions, async (c) => {
 			(p) => p.region === requestedRegion,
 		);
 		if (regionProviders.length === 0) {
+			if (isEuGatewayMode()) {
+				throw modelNotAvailableInRegionError(requestedModel);
+			}
 			throw new HTTPException(400, {
 				message: `Region '${requestedRegion}' is not available for model ${requestedModel}`,
 			});
 		}
 	}
 
-	// Models whose sole output capability isn’t text or image are served by
-	// dedicated endpoints (/v1/audio/speech, /v1/videos, /v1/ocr,
-	// /v1/embeddings). validateModelCapabilities() rejects them later, but only
-	// after the dev/chat-plan restriction checks below, which would surface a
-	// misleading "not available for coding plans" error first. Reject them here
-	// with the correct endpoint pointer. Image-only models (e.g.
-	// grok-image) are intentionally allowed — they are served by the
-	// chat-completions image flow.
-	validateModelOutput(modelInfo, requestedModel, ["text", "image"]);
+	// EU mode: a model without any EU-resident deployment (or a custom
+	// provider), or an explicit provider without one, is rejected up front,
+	// never routed elsewhere. Auto and smart routing pick among EU-resident
+	// candidates further down.
+	if (
+		isEuGatewayMode() &&
+		modelInfoResult.modelInfo.id !== "auto" &&
+		modelInfoResult.modelInfo.id !== "smart" &&
+		(requestedProvider === "custom" ||
+			customProviderName !== undefined ||
+			expandedActiveModelProviders.length === 0 ||
+			(useExpandedRoutingProviders &&
+				!expandedActiveModelProviders.some(
+					(p) => p.providerId === requestedProvider,
+				)))
+	) {
+		throw modelNotAvailableInRegionError(requestedModel);
+	}
 
-	// Realtime models and the ASR models that transcribe their input audio
-	// declare text output but are only served over the dedicated WebSocket
-	// endpoint, so the output-based gate above doesn't catch them. Reject them
-	// here with the correct endpoint pointer.
+	// Realtime models and the ASR models that transcribe their input audio are
+	// only served over the dedicated WebSocket endpoint. Check them before the
+	// output-based gate below: transcription-only ASR models declare
+	// "transcription" output, whose dedicated endpoint is /v1/audio/transcriptions
+	// — the wrong pointer for models served over /v1/realtime.
 	if (
 		modelInfo.providers.length > 0 &&
 		modelInfo.providers.every(
@@ -2759,6 +2810,16 @@ chat.openapi(completions, async (c) => {
 			message: `Model ${requestedModel} is a realtime model and cannot be used with /v1/chat/completions. Connect to the /v1/realtime WebSocket endpoint instead.`,
 		});
 	}
+
+	// Models whose sole output capability isn't text or image are served by
+	// dedicated endpoints (/v1/audio/speech, /v1/videos, /v1/ocr,
+	// /v1/embeddings). validateModelCapabilities() rejects them later, but only
+	// after the dev/chat-plan restriction checks below, which would surface a
+	// misleading "not available for coding plans" error first. Reject them here
+	// with the correct endpoint pointer. Image-only models (e.g.
+	// grok-image) are intentionally allowed — they are served by the
+	// chat-completions image flow.
+	validateModelOutput(modelInfo, requestedModel, ["text", "image"]);
 
 	// Validate that models requiring image input have at least one image in the request
 	if (
@@ -3648,6 +3709,16 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
+	// Image models called directly (or through messages/responses) draw from
+	// the same image concurrency budget as /v1/images, which already holds
+	// the slot when it forwards here.
+	if (modelEmitsImages) {
+		const imageSlot = await acquireCurrentMediaSlot("images");
+		if (!imageSlot.allowed) {
+			return renderConcurrencyLimit(c, imageSlot.limit, "images");
+		}
+	}
+
 	// Source restriction is gated behind DEVPASS_ENFORCE_SOURCE_RESTRICTION so it
 	// can be enabled later. While disabled (default), all sources are allowed —
 	// the `source` value is still normalized and recorded in logs above, so we
@@ -3744,7 +3815,9 @@ chat.openapi(completions, async (c) => {
 		// it in the activity feed as a client_error — the raw capability error is
 		// OpenAI-flavored (mentions a field the native client never sent) and isn't
 		// logged otherwise, so the user never sees the rejected request in history.
+		// Only the gateway's own hop sets this signal; external callers cannot.
 		const usedAnthropicBudgetThinking =
+			isInternalApiOrigin(c) &&
 			c.req.header("x-llmgateway-thinking-type") === "enabled";
 		if (
 			usedAnthropicBudgetThinking &&
@@ -3929,6 +4002,9 @@ chat.openapi(completions, async (c) => {
 
 		const customTarget = parseCustomDynamicRouteModelRef(evaluation.model);
 		if (customTarget) {
+			if (isEuGatewayMode()) {
+				throw modelNotAvailableInRegionError(evaluation.model);
+			}
 			if (effectiveFreeModelsOnly) {
 				throw new HTTPException(400, {
 					message: `Dynamic route "${publishedRoute.name}" resolved to model "${evaluation.model}" which is not available with free_models_only`,
@@ -5249,9 +5325,11 @@ chat.openapi(completions, async (c) => {
 			// compliance policy disallows that provider must not have its prompts
 			// sent there — same fail-closed rule as the model-backed content
 			// filter below. Routing then falls back to the cheapest candidate.
+			// EU mode never sends prompts to it (it runs outside the EU).
 			classifierAllowed:
-				!compliancePolicy ||
-				isProviderIdCompliant("typesafe", compliancePolicy),
+				!isEuGatewayMode() &&
+				(!compliancePolicy ||
+					isProviderIdCompliant("typesafe", compliancePolicy)),
 			// The classifier is billed as credits before the credit check below
 			// runs, so an empty balance must never reach it: otherwise every
 			// rejected request still costs money and drives the balance negative.
@@ -6317,11 +6395,16 @@ chat.openapi(completions, async (c) => {
 			iamFilteredModelProviders.length === 1 &&
 			expandedIamFilteredModelProviders.length === 1
 		) {
-			usedProvider = iamFilteredModelProviders[0].providerId;
+			// In EU mode the raw entry may be a synthetic root whose only EU
+			// region survived expansion, so take the expanded candidate.
+			const singleCandidate = isEuGatewayMode()
+				? expandedIamFilteredModelProviders[0]
+				: iamFilteredModelProviders[0];
+			usedProvider = singleCandidate.providerId;
 			usedInternalModel = modelInfo.id;
-			usedExternalId = iamFilteredModelProviders[0].externalId;
-			usedRegion = iamFilteredModelProviders[0].region;
-			applySelectedCustomProvider(iamFilteredModelProviders[0]);
+			usedExternalId = singleCandidate.externalId;
+			usedRegion = singleCandidate.region;
+			applySelectedCustomProvider(singleCandidate);
 			// This shortcut bypasses provider selection (and with it the sticky
 			// pinning inside getCheapestFromAvailableProviders), but the session is
 			// now genuinely served by this provider — e.g. a service_tier request
@@ -7074,6 +7157,19 @@ chat.openapi(completions, async (c) => {
 		getRequestApiFormat(imageGenProviderMapping, !!webSearchTool),
 	);
 	let isImageGeneration = imageGenProviderMapping?.imageGenerations === true;
+	// A route or model list can resolve to an image model the request did not
+	// name; it draws from the same image budget (a no-op when already held).
+	if (
+		isImageGeneration ||
+		((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+			"image",
+		) === true
+	) {
+		const imageSlot = await acquireCurrentMediaSlot("images");
+		if (!imageSlot.allowed) {
+			return renderConcurrencyLimit(c, imageSlot.limit, "images");
+		}
+	}
 	const usesAwsBedrockConverse = () =>
 		isAwsBedrockConverse(usedProvider, getUsedProviderMapping()?.apiFormat);
 	// Claude on Bedrock signs thinking for Bedrock, not the Anthropic transport.
@@ -8101,6 +8197,17 @@ chat.openapi(completions, async (c) => {
 		);
 	}
 
+	// EU mode: last check on the elected deployment and credential before the
+	// endpoint is resolved. Candidate lists are already EU-only; this keeps any
+	// path that bypassed them from reaching a non-EU deployment.
+	if (usedProvider && isEuGatewayMode()) {
+		assertEuResidentCandidate(
+			requestedModel,
+			{ providerId: usedProvider, region: usedRegion, customProviderName },
+			providerKey,
+		);
+	}
+
 	try {
 		if (!usedProvider) {
 			throw new HTTPException(400, {
@@ -8146,11 +8253,19 @@ chat.openapi(completions, async (c) => {
 		);
 
 		// If region is still unset but the provider supports regions, resolve the
-		// default region so it appears in logs and metadata.
+		// default region so it appears in logs and metadata. A region-less Vertex
+		// mapping runs wherever its credential points, so it stays region-less.
 		if (!usedRegion) {
 			const providerDef = providers.find((p) => p.id === usedProvider) as
 				{ regionConfig?: { defaultRegion: string } } | undefined;
-			if (providerDef?.regionConfig) {
+			if (
+				providerDef?.regionConfig &&
+				(getRegionScopedDefaultRegion(usedProvider) !== undefined ||
+					modelHasRegionalMappingsForProvider(
+						finalModelInfo ?? modelInfo,
+						usedProvider,
+					))
+			) {
 				usedRegion = providerDef.regionConfig.defaultRegion;
 			}
 		}
@@ -8165,10 +8280,27 @@ chat.openapi(completions, async (c) => {
 			);
 		}
 	} catch (error) {
+		if (error instanceof EuResidencyError) {
+			throw modelNotAvailableInRegionError(requestedModel);
+		}
 		if (usedProvider === "llmgateway" && usedInternalModel !== "custom") {
 			throw new HTTPException(400, {
 				message: `Invalid model: ${usedInternalModel} for provider: ${usedProvider}`,
 			});
+		}
+
+		// A malformed setting on the organization's own provider key is a
+		// client configuration error, not a gateway fault. The same error from a
+		// managed credential or env var stays a 500: that is our config.
+		if (providerKey && error instanceof ProviderConfigError) {
+			const message = `Could not use provider: ${usedProvider}. ${error.message}. Replace the provider key with one whose settings are valid.`;
+			await logGatewayRejection({
+				message,
+				statusCode: 400,
+				statusText: "Bad Request",
+				cause: "invalid_provider_key_settings",
+			});
+			throw new HTTPException(400, { message });
 		}
 
 		throw new HTTPException(500, {
@@ -8204,8 +8336,12 @@ chat.openapi(completions, async (c) => {
 	// a caller bypass the response cache (both read and write) without turning
 	// the project setting off.
 	const noCache = c.req.header("x-no-cache") === "true";
+	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
-		organization.devPlan !== "none" || noCache || zeroDataRetentionEnabled
+		organization.devPlan !== "none" ||
+		noCache ||
+		zeroDataRetentionEnabled ||
+		isEuGatewayMode()
 			? false
 			: projectCachingEnabled;
 
@@ -8249,6 +8385,8 @@ chat.openapi(completions, async (c) => {
 			image_config,
 			sensitive_word_check,
 			plugins: plugins?.length ? plugins : undefined,
+			stop,
+			seed,
 		};
 
 		if (stream) {
@@ -9053,6 +9191,9 @@ chat.openapi(completions, async (c) => {
 		usedMappingForSearch &&
 		usesGatewayWebSearch(usedMappingForSearch)
 	) {
+		if (isEuGatewayMode()) {
+			throw webSearchNotAvailableInRegionError();
+		}
 		const engine = resolveGatewayWebSearchEngine(organization?.webSearchEngine);
 		const skip = internalWebSearchSkipReason({
 			toolChoice: tool_choice,
@@ -9294,6 +9435,8 @@ chat.openapi(completions, async (c) => {
 			parallel_tool_calls,
 			usedWebSearchFormat(),
 			providerKey?.forwardCacheControl,
+			stop,
+			seed,
 		);
 	} catch (e) {
 		// Surface typed pre-upstream input errors in the activity feed as a
@@ -9432,6 +9575,8 @@ chat.openapi(completions, async (c) => {
 		},
 		streamValue: boolean,
 	) {
+		// EU mode: a retry or fallback never leaves the EU.
+		assertEuResidentCandidate(requestedModel, providerMapping);
 		// A retry moves to another credential or provider, which cannot verify
 		// the encrypted reasoning another account produced, so it goes without.
 		const replay = stripAccountBoundReasoning(
@@ -9501,6 +9646,8 @@ chat.openapi(completions, async (c) => {
 				clientRequestedServiceTier: clientRequestedServiceTier(),
 				verbosity,
 				parallel_tool_calls,
+				stop,
+				seed,
 			},
 		);
 		if (replay.stripped) {

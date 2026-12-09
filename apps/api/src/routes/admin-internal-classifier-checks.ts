@@ -56,6 +56,14 @@ export const INTERNAL_CLASSIFIER_CHECK_CSV_HEADERS = [
 	"tier",
 	"level",
 	"action",
+	"model_score",
+	"minor",
+	"english",
+	"stage2_outcome",
+	"stage2_score",
+	"stage2_enforced",
+	"stage2_reason",
+	"prompt_fingerprint",
 ] as const;
 
 const exportQuerySchema = z.object({
@@ -74,7 +82,7 @@ const exportChecks = createRoute({
 				"text/csv": { schema: z.string() },
 			},
 			description:
-				"Internal classifier verdicts of requests logged in [from, to) as CSV, every verdict or blocks only: the classifier's audit CSV columns (fingerprints included) followed by the request's project, key, model and content filter outcome. Read from the log's content filter response, so only the 30-day payload retention window has data.",
+				"Internal classifier verdicts of requests logged in [from, to) as CSV, every verdict or blocks only: the classifier's audit CSV columns (fingerprints included) followed by the request's project, key, model and content filter outcome, then the verdict's harm score, minor and English flags, second-opinion review and unsalted prompt fingerprint. Read from the log's content filter response, so only the 30-day payload retention window has data.",
 		},
 	},
 });
@@ -128,6 +136,14 @@ export function internalClassifierCheckCsvLine(
 		row.tier,
 		row.level,
 		row.action,
+		row.modelScore === null ? null : row.modelScore.toFixed(4),
+		row.minor,
+		row.english,
+		row.stage2Outcome,
+		row.stage2Score === null ? null : row.stage2Score.toFixed(4),
+		row.stage2Enforced,
+		row.stage2Reason,
+		row.promptFingerprint,
 	]
 		.map(csvField)
 		.join(",");

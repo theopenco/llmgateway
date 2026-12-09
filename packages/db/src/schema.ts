@@ -355,6 +355,12 @@ export const organization = snakeCase.table(
 		// "developer". Stored lowercase, no leading "@". Unique so a domain can
 		// only be claimed by one organization.
 		ssoAutoJoinDomain: text(),
+		// The auto-join domain the org proved with a DNS TXT record (or set while
+		// SSO domain verification was not required). Proof counts only while it
+		// equals ssoAutoJoinDomain, so a domain changed without proof (e.g. by an
+		// older release) is not trusted. A domain on one of the org's verified SSO
+		// connections counts as proven without this.
+		ssoAutoJoinVerifiedDomain: text(),
 		// Engine the gateway searches with for providers without native web
 		// search (GATEWAY_WEB_SEARCH_ENGINES). Null = the default engine.
 		webSearchEngine: text(),
@@ -1996,12 +2002,16 @@ export const walletLedger = snakeCase.table(
 		// Signed amount in wallet currency (post-markup): +topup, -usage_debit.
 		amount: decimal().notNull(),
 		balanceAfter: decimal().notNull(),
-		// Economic split, populated on topup/refund rows (all in USD):
+		// Economic split (all in USD), populated on topup rows. A `reversal` row
+		// with a stripeRefundId holds the positive share that refund returned.
 		grossPaid: decimal(),
 		platformFee: decimal(),
 		developerMargin: decimal(),
 		netCredited: decimal(),
 		stripePaymentIntentId: text(),
+		// The Stripe refund a `reversal` row books. Null on reversals written
+		// before partial refunds were supported, which reversed the whole top-up.
+		stripeRefundId: text(),
 		gatewayLogId: text(),
 		description: text(),
 	},
@@ -2016,12 +2026,21 @@ export const walletLedger = snakeCase.table(
 		uniqueIndex("wallet_ledger_topup_payment_intent_unique")
 			.on(table.stripePaymentIntentId)
 			.where(sql`${table.type} = 'topup'`),
-		// Idempotency guard: at most one reversal row per PaymentIntent, so
+		// Idempotency guard: at most one reversal row per Stripe refund, so
 		// concurrent / re-delivered charge.refunded webhooks can't double-reverse a
-		// wallet (debit twice + claw back margin twice).
-		uniqueIndex("wallet_ledger_reversal_payment_intent_unique")
-			.on(table.stripePaymentIntentId)
+		// wallet (debit twice + claw back margin twice), while each partial refund
+		// of a top-up still books its own reversal.
+		uniqueIndex("wallet_ledger_reversal_refund_unique")
+			.on(table.stripeRefundId)
 			.where(sql`${table.type} = 'reversal'`),
+		// Reversals without a refund id (written by the release before per-refund
+		// booking) stay unique per PaymentIntent, so that release can't
+		// double-reverse while it still serves webhooks during a rollout.
+		uniqueIndex("wallet_ledger_reversal_legacy_payment_intent_unique")
+			.on(table.stripePaymentIntentId)
+			.where(
+				sql`${table.type} = 'reversal' AND ${table.stripeRefundId} IS NULL`,
+			),
 	],
 );
 
@@ -2109,6 +2128,10 @@ export const apiKey = snakeCase.table(
 		status: text({
 			enum: ["active", "inactive", "deleted"],
 		}).default("active"),
+		// Lowest role that may reactivate an inactive key, set when an
+		// organization owner/admin (or master key) or a project admin deactivates
+		// it. Null when the creator, the expiry worker or a legacy write did.
+		deactivatedByRole: text({ enum: ["admin", "project_admin"] }),
 		// Discriminates normal developer keys from embeddable-SDK principals.
 		// `platform_secret` is a long-lived secret on a hidden per-org project.
 		// `platform_publishable` is an intentionally public browser identifier and
@@ -2330,12 +2353,18 @@ export interface ProviderKeyOptions {
 		| "us"
 		| "eu"
 		| "apac"
+		| "au"
+		| "jp"
 		| "us-east-1"
 		| "us-east-2"
 		| "us-west-2"
 		| "eu-central-1"
+		| "eu-north-1"
 		| "eu-west-1"
+		| "eu-west-2"
+		| "eu-west-3"
 		| "ap-northeast-1"
+		| "ap-northeast-2"
 		| "ap-southeast-1"
 		| "ap-southeast-2";
 	azure_resource?: string;
@@ -2369,6 +2398,7 @@ export interface ProviderKeyOptions {
 		| "ap-northeast-1";
 	google_vertex_project_id?: string;
 	google_vertex_token_type?: "api-key" | "oauth";
+	google_vertex_region?: string;
 	vertex_openai_project_id?: string;
 	vertex_openai_region?: "global";
 	vertex_anthropic_region?: string;
@@ -2993,6 +3023,13 @@ export const log = snakeCase.table(
 		upstreamRequestId: text(),
 		dataRetentionCleanedUp: boolean().default(false),
 		dataStorageCost: decimal().notNull().default("0"),
+		// Gateway deployment that served the request: "eu" on the EU endpoint,
+		// NULL on the default gateway.
+		gatewayRegion: text(),
+		// Where the serving deployment runs inference ("eu", "us", "global", …),
+		// from the packages/models classification. NULL when no catalogue
+		// provider served the request.
+		inferenceLocation: text(),
 		params: json().$type<{
 			safety_identifier?: string;
 			image_config?: {
@@ -4214,6 +4251,7 @@ export const modelProviderMappingHistory = snakeCase.table(
 		totalTokens: integer().notNull().default(0),
 		totalReasoningTokens: integer().notNull().default(0),
 		totalCachedTokens: integer().notNull().default(0),
+		totalCacheWriteTokens: integer().notNull().default(0),
 		totalDuration: integer().notNull().default(0),
 		totalTimeToFirstToken: integer().notNull().default(0),
 		totalTimeToFirstReasoningToken: integer().notNull().default(0),
@@ -4225,12 +4263,13 @@ export const modelProviderMappingHistory = snakeCase.table(
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
 		totalCost: real().notNull().default(0),
 		// Per-token-type slices of totalCost, so the admin dashboard can attribute
-		// spend to input/cached/output tokens instead of only showing one lump sum.
-		// They do not necessarily add up to totalCost, which also covers per-request,
-		// image, audio, video and cache-write charges.
+		// spend to input/cached/cache-write/output tokens instead of only showing one
+		// lump sum. They do not necessarily add up to totalCost, which also covers
+		// per-request, image, audio and video charges.
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// Service-tier coverage. `explicit` counts requests that asked for a
 		// premium tier themselves; `implicit` counts the dev-plan default the
 		// gateway applies on the org's behalf, which still narrows routing to
@@ -4361,6 +4400,7 @@ export const modelHistory = snakeCase.table(
 		totalTokens: integer().notNull().default(0),
 		totalReasoningTokens: integer().notNull().default(0),
 		totalCachedTokens: integer().notNull().default(0),
+		totalCacheWriteTokens: integer().notNull().default(0),
 		totalDuration: integer().notNull().default(0),
 		totalTimeToFirstToken: integer().notNull().default(0),
 		totalTimeToFirstReasoningToken: integer().notNull().default(0),
@@ -4373,6 +4413,7 @@ export const modelHistory = snakeCase.table(
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// See model_provider_mapping_history: service-tier coverage counters. These
 		// are the model-level totals, i.e. the denominator for "what share of this
 		// model's traffic carries a service tier".
@@ -4437,9 +4478,14 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		totalTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
@@ -4449,6 +4495,7 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// See model_provider_mapping_history: service-tier coverage counters.
 		serviceTierExplicitCount: integer().notNull().default(0),
 		serviceTierImplicitCount: integer().notNull().default(0),
@@ -4575,9 +4622,14 @@ export const modelHistoryHourly = snakeCase.table(
 		totalTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
@@ -4587,6 +4639,7 @@ export const modelHistoryHourly = snakeCase.table(
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// See model_provider_mapping_history: service-tier coverage counters.
 		serviceTierExplicitCount: integer().notNull().default(0),
 		serviceTierImplicitCount: integer().notNull().default(0),

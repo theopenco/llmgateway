@@ -25,12 +25,15 @@ import { CodedHTTPException } from "@/lib/error-response.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
+import { exceedsJsonDepth, JSON_TOO_DEEP_MESSAGE } from "@/lib/json-depth.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { streamSSE } from "@/lib/pending-work.js";
 import {
 	PROMPT_RESPONSE_HEADERS,
 	resolvePromptModel,
 } from "@/lib/prompt-template.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { resolveRequestId } from "@/lib/request-id.js";
 import {
 	setResponsesContext,
 	deleteResponsesContext,
@@ -124,7 +127,7 @@ function forwardedHeaders(c: Context<ServerTypes>): Record<string, string> {
 		Authorization: c.req.header("Authorization") ?? "",
 		"x-api-key": c.req.header("x-api-key") ?? "",
 		"User-Agent": c.req.header("User-Agent") ?? "",
-		"x-request-id": c.req.header("x-request-id") ?? "",
+		"x-request-id": resolveRequestId(c),
 		"x-source": c.req.header("x-source") ?? "",
 		"x-debug": c.req.header("x-debug") ?? "",
 		"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
@@ -371,6 +374,11 @@ responses.post("/", async (c) => {
 			},
 			400,
 		);
+	}
+
+	const tooDeep = await rejectTooDeepBody(c, rawBody);
+	if (tooDeep) {
+		return tooDeep;
 	}
 
 	const validation = responsesRequestSchema.safeParse(rawBody);
@@ -904,6 +912,7 @@ responses.post("/", async (c) => {
 			c.header(name, value);
 		}
 	}
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		await settleConversationTurn(null);
@@ -1240,6 +1249,11 @@ responses.post("/compact", async (c) => {
 		);
 	}
 
+	const tooDeep = await rejectTooDeepBody(c, rawBody);
+	if (tooDeep) {
+		return tooDeep;
+	}
+
 	const validation = compactRequestSchema.safeParse(rawBody);
 	if (!validation.success) {
 		const message = `Invalid request: ${formatValidationError(validation.error)}`;
@@ -1406,6 +1420,7 @@ responses.post("/compact", async (c) => {
 	} finally {
 		deleteResponsesContext(contextKey);
 	}
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		logger.warn("Compaction -> chat completions request failed", {
@@ -1907,4 +1922,29 @@ async function appendTurnToConversation(
 			});
 		}
 	}
+}
+
+/**
+ * A 400 for a body nested too deeply to forward or store (`JSON.stringify`
+ * would overflow the stack), else null.
+ */
+async function rejectTooDeepBody(
+	c: Context<ServerTypes>,
+	rawBody: unknown,
+): Promise<Response | null> {
+	if (!exceedsJsonDepth(rawBody)) {
+		return null;
+	}
+	logger.warn("Responses API body nested too deeply", {
+		path: c.req.path,
+		method: c.req.method,
+	});
+	// Without the body: serializing it for the log would overflow too.
+	await logGatewayClientError(c, {
+		apiOrigin: "responses",
+		rawBody: null,
+		message: JSON_TOO_DEEP_MESSAGE,
+		cause: "invalid_request",
+	});
+	return invalidQuery(c, JSON_TOO_DEEP_MESSAGE);
 }

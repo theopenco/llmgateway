@@ -14,7 +14,8 @@ Generate, review, and commit the migration without adapting its SQL by default.
 
 Do not add `IF NOT EXISTS`, `IF EXISTS`, existence probes, or duplicate-object
 handlers for hypothetical reruns, partial application, or schema drift. The one
-exception is index changes on existing tables (see Locking).
+exception is index changes: every `CREATE INDEX` uses `IF NOT EXISTS` and every
+`DROP INDEX` uses `IF EXISTS` (see Locking).
 Regenerating an unmerged migration after syncing with `main` does not justify
 compatibility with its earlier branch version. A speculative review warning is
 not evidence that a migration ran outside the normal workflow.
@@ -54,7 +55,8 @@ Every `ALTER TABLE` takes ACCESS EXCLUSIVE until the migration commits, and
 queued app queries wait behind the request. `pnpm migrations:lint` (CI) checks
 migrations created since the lint was added:
 
-- Index changes on existing tables use `CREATE INDEX IF NOT EXISTS` / `DROP INDEX IF EXISTS`. With `MIGRATIONS_REQUIRE_PREBUILT_INDEXES=true` the deploy refuses until the index was built or dropped `CONCURRENTLY` and prints the commands; list them under "Manual steps" in the PR. Indexes on tables the migration creates are exempt; `-- migrate:allow-blocking-index` above a statement opts out for a small table.
+- Every `CREATE INDEX` uses `IF NOT EXISTS` and every `DROP INDEX` uses `IF EXISTS`, on new tables too; never `CONCURRENTLY` in `migration.sql` (it runs in a transaction). An index prebuilt `CONCURRENTLY` then makes the statement a no-op, and an install that skipped that step (self-hosted, dev, CI) still builds it inline.
+- With `MIGRATIONS_REQUIRE_PREBUILT_INDEXES=true` (production) the deploy refuses until each index change on an existing table was built or dropped `CONCURRENTLY`, and prints the commands. List them under "Manual steps" in the PR and run them before merging (see Editing generated migrations). `-- migrate:allow-blocking-index` above a statement opts out for a small table.
 - Flagged unless acknowledged: altering more than one existing table in one migration, `ALTER COLUMN ... TYPE`, `SET NOT NULL`, a `FOREIGN KEY` without `NOT VALID`, and `ADD COLUMN` with a volatile default. Prefer expand/contract (add, backfill in batches, then constrain in a later PR). Otherwise acknowledge with `-- migrate:reviewed <why this is safe or the manual step>` above the statement (anywhere in the file for the multi-table rule).
 
 ## Backward compatibility
@@ -92,10 +94,12 @@ release writes.
 - If the TypeScript schema is wrong, fix `packages/db/src/schema.ts` and regenerate instead of patching snapshots.
 - Use snake_case column names in SQL.
 
-For a large-table index change, run `CREATE INDEX CONCURRENTLY IF NOT EXISTS`
-manually, outside a transaction, before the deploy; the migration's
-`IF NOT EXISTS` statement is then a no-op. Keep the generated snapshots exactly
-as Drizzle wrote them.
+For an index change on an existing table, run the `CONCURRENTLY` form against
+production with psql in autocommit before the deploy (`CREATE [UNIQUE] INDEX
+CONCURRENTLY IF NOT EXISTS ...`, `DROP INDEX CONCURRENTLY IF EXISTS ...`), then
+confirm `pg_index.indisvalid`; drop an INVALID index `CONCURRENTLY` and retry.
+The migration's `IF [NOT] EXISTS` statement is then a no-op. Keep the generated
+snapshots exactly as Drizzle wrote them.
 
 ## Syncing with main
 

@@ -168,7 +168,9 @@ Describe what to detect in plain language, for example "The text asks for legal 
 
 ## Testing Rules
 
-Use the test endpoint in the dashboard API (`POST /guardrails/test/{organizationId}` or `POST /guardrails/projects/{projectId}/test`) to check text against the pattern rules. Classifier rules are reported as skipped there, because they run only on gateway requests.
+The **Test Guardrails** card at the bottom of the organization and project guardrails pages checks sample text against the saved settings and shows whether a request would be blocked, redacted or warned, and which rules matched. A project test covers the guardrails that project enforces, including inherited organization settings. Save your changes first: unsaved edits are not tested.
+
+The test sends nothing to a model and records no security event. Classifier rules are reported as skipped, because they run only on gateway requests. The same check is available in the dashboard API as `POST /guardrails/test/{organizationId}` and `POST /guardrails/projects/{projectId}/test`.
 
 ## Security Events Dashboard
 

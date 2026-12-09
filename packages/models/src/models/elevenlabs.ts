@@ -165,7 +165,7 @@ export const elevenlabsModels = [
 		description:
 			"ElevenLabs' most accurate realtime speech-to-text model, with turn prediction across 90+ languages. Served through the gateway's OpenAI-compatible /v1/realtime transcription sessions, billed per hour of audio sent.",
 		family: "elevenlabs",
-		output: ["text"],
+		output: ["transcription"],
 		releasedAt: new Date("2026-11-10"),
 		providers: [
 			{
