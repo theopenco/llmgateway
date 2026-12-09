@@ -3784,6 +3784,8 @@ export const googleModels = [
 				providerId: "google-vertex",
 				// GA model id on Vertex AI (the preview id is AI-Studio-only).
 				externalId: "gemini-2.5-pro-tts",
+				deprecatedAt: new Date("2026-12-09"),
+				deactivatedAt: new Date("2027-06-15"),
 				inputPrice: "1.0e-6",
 				outputPrice: "20.0e-6",
 				outputAudioPrice: "20.0e-6",
@@ -3827,6 +3829,8 @@ export const googleModels = [
 			{
 				providerId: "google-vertex",
 				externalId: "gemini-3.1-flash-tts-preview",
+				deprecatedAt: new Date("2026-12-09"),
+				deactivatedAt: new Date("2027-02-28"),
 				inputPrice: "1.0e-6",
 				outputPrice: "20.0e-6",
 				outputAudioPrice: "20.0e-6",
