@@ -150,8 +150,8 @@ import {
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
+	listingModelIdProblem,
 	models as catalogueModels,
-	modelIdProblem,
 	PROVIDER_API_FORMATS,
 	providers as catalogueProviders,
 } from "@llmgateway/models";
@@ -830,9 +830,9 @@ function requireVerifiedUser(user: SessionUserLike | null): SessionUserLike {
 	return resolved;
 }
 
-/** New listings must use a catalogue-style model id (see MODEL_ID_PATTERN). */
+/** New listings need a catalogue-style model id that is not a virtual alias. */
 function assertModelId(modelName: string) {
-	const problem = modelIdProblem(modelName);
+	const problem = listingModelIdProblem(modelName);
 	if (problem) {
 		throw new HTTPException(400, { message: problem });
 	}

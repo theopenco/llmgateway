@@ -9,6 +9,7 @@ import {
 	getRequestedModelAlias,
 	getVirtualAliasName,
 	getVirtualModelTarget,
+	listingModelIdProblem,
 } from "./virtual-models.js";
 
 describe("virtual models", () => {
@@ -121,4 +122,21 @@ it("keeps virtual policy checks tied to the current canonical cut", () => {
 			}),
 		).toBe(true);
 	}
+});
+
+describe("listingModelIdProblem", () => {
+	it.each(["deepseek-v4.1-flash-latest", "jev", "jev-latest", "jev-preview"])(
+		"rejects virtual alias %s",
+		(alias) => {
+			expect(listingModelIdProblem(alias)).toContain(
+				`"${getVirtualModelTarget(alias)?.id}"`,
+			);
+		},
+	);
+
+	it("accepts virtual targets and new ids", () => {
+		expect(listingModelIdProblem("deepseek-v4.1-flash-1017")).toBeNull();
+		expect(listingModelIdProblem("brand-new-model")).toBeNull();
+		expect(listingModelIdProblem("Brand New")).toEqual(expect.any(String));
+	});
 });
