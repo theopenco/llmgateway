@@ -3035,6 +3035,27 @@ export async function handleEndUserTopUpRefunded(
 				return { amount: new Decimal(0), reversalId: null, mode: null };
 			}
 
+			// Re-check under the wallet lock for a full reversal by the previous
+			// release: its rows carry no refund id, so neither unique index rejects
+			// it next to this refund's row while both releases serve webhooks.
+			const legacyReversal = await tx
+				.select({ id: tables.walletLedger.id })
+				.from(tables.walletLedger)
+				.where(
+					and(
+						eq(tables.walletLedger.stripePaymentIntentId, paymentIntentId),
+						eq(tables.walletLedger.type, "reversal"),
+						isNull(tables.walletLedger.stripeRefundId),
+					),
+				)
+				.limit(1);
+			if (legacyReversal.length > 0) {
+				logger.info(
+					`Skipping end-user refund ${refund.id} for wallet ${topUp.walletId}: top-up already reversed in full`,
+				);
+				return { amount: new Decimal(0), reversalId: null, mode: null };
+			}
+
 			// Reverse the paid share first, then the bonus share, each clamped to
 			// the balance still in the wallet (the end-user may have already spent
 			// some).
@@ -3141,6 +3162,10 @@ export async function handleEndUserTopUpRefunded(
 			return;
 		}
 		throw err;
+	}
+
+	if (!reversal.reversalId) {
+		return;
 	}
 
 	logger.info(
