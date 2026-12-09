@@ -90,6 +90,8 @@ export async function isAutoJoinDomainTrusted(
 /**
  * The `ssoAutoJoinDomainVerified` value to store when the organization sets
  * `domain` as its auto-join domain. Throws 400 when the domain is unproven.
+ * Returns false for a domain proven by a verified SSO connection: that proof
+ * stays live (isAutoJoinDomainTrusted) instead of being stored.
  */
 export async function proveAutoJoinDomain(
 	organization: AutoJoinDomainState,
