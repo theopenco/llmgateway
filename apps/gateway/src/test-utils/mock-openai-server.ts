@@ -2577,6 +2577,29 @@ mockOpenAIServer.post("/contents/generations/tasks", async (c) => {
 		return c.json(statusTrigger.errorResponse);
 	}
 
+	// ModelArk rejects any ratio but "adaptive" with a Seedance 2.5 first frame.
+	if (
+		typeof body.model === "string" &&
+		body.model.startsWith("dreamina-seedance-2-5") &&
+		body.ratio !== "adaptive" &&
+		content.some(
+			(entry: unknown) =>
+				!!entry &&
+				typeof entry === "object" &&
+				(entry as Record<string, unknown>).role === "first_frame",
+		)
+	) {
+		c.status(400);
+		return c.json({
+			error: {
+				code: "InvalidParameter.TaskTypeConstraint",
+				message:
+					"For first-frame or first-last-frame generation, the output ratio follows the first-frame image",
+				param: "ratio",
+			},
+		});
+	}
+
 	const parseFrameByRole = (role: string) => {
 		const item = content.find(
 			(entry: unknown): entry is Record<string, unknown> =>

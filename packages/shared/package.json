@@ -21,6 +21,11 @@
 			"import": "./dist/image-generation-config.js",
 			"default": "./dist/image-generation-config.js"
 		},
+		"./image-dimensions": {
+			"types": "./dist/image-dimensions.d.ts",
+			"import": "./dist/image-dimensions.js",
+			"default": "./dist/image-dimensions.js"
+		},
 		".": {
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js",
