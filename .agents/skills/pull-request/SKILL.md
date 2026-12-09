@@ -114,7 +114,10 @@ gh pr create --base main --title "<type>(<scope>): <summary>" --body-file .conte
 
 ## Pushing
 
-- Use `git push -u origin <branch>`. Do not assume a Conductor workspace's
+- Never push to `main`; every change lands through a PR. Push a new branch with
+  `git push -u origin HEAD:refs/heads/<branch>`: a plain `git push -u origin <branch>`
+  updates `main` when the branch tracks `origin/main` (created without
+  `--no-track`) and `push.default=upstream`. Do not assume a Conductor workspace's
   transport or authentication method; use the configured remote and diagnose an
   actual authentication failure if one occurs.
 - `gh pr create` needs the branch on the remote first, or an explicit `--head <branch>`.
