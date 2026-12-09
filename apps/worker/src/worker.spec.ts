@@ -19,6 +19,7 @@ import {
 	releaseLease,
 	touchLease,
 	enforceRetentionPlanGating,
+	LeaseLostError,
 } from "./worker.js";
 
 const stripeMock = vi.hoisted(() => ({
@@ -582,6 +583,107 @@ describe("worker", () => {
 				},
 			});
 			expect(transactions).toHaveLength(0);
+		});
+
+		test("stops before charging once another worker takes the lease over", async () => {
+			vi.clearAllMocks();
+
+			await db.insert(tables.organization).values({
+				id: "org-topup-lease-lost",
+				name: "Lease Lost",
+				billingEmail: "billing@example.com",
+				kind: "devpass",
+				devPlan: "pro",
+				devPlanPaygEnabled: true,
+				devPlanStripeSubscriptionId: "sub_lease_lost",
+				credits: "2",
+				autoTopUpEnabled: true,
+				autoTopUpThreshold: "10",
+				autoTopUpAmount: "25",
+				stripeCustomerId: "cus_lease_lost",
+			});
+
+			stripeMock.subscriptions.retrieve.mockResolvedValue({
+				default_payment_method: "pm_lease_lost",
+			});
+			// The Stripe lookups outlast the lock TTL and another replica takes
+			// the pass over; it would charge the same org from its own pass.
+			let takeover: string | null = null;
+			// Older than the worker's lock TTL.
+			const lockExpiredMs = 15 * 60_000;
+			stripeMock.paymentMethods.retrieve.mockImplementationOnce(async () => {
+				const expired = new Date(Date.now() - lockExpiredMs);
+				await db
+					.update(tables.lock)
+					.set({ updatedAt: expired })
+					.where(eq(tables.lock.key, "auto_topup_check"));
+				takeover = await acquireLease("auto_topup_check");
+				return { customer: "cus_lease_lost", card: { country: "US" } };
+			});
+
+			await expect(processAutoTopUp()).rejects.toBeInstanceOf(LeaseLostError);
+
+			expect(takeover).toBeTruthy();
+			expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+			const transactions = await db.query.transaction.findMany({
+				where: {
+					organizationId: { eq: "org-topup-lease-lost" },
+				},
+			});
+			expect(transactions).toHaveLength(0);
+			// The stale pass must not release the new holder's lease.
+			const held = await db.query.lock.findMany({
+				where: { key: { eq: "auto_topup_check" } },
+			});
+			expect(held.map((lock) => lock.id)).toEqual([takeover]);
+		});
+
+		test("skips the charge when another pass claimed the top-up meanwhile", async () => {
+			vi.clearAllMocks();
+
+			await db.insert(tables.organization).values({
+				id: "org-topup-claimed",
+				name: "Claimed",
+				billingEmail: "billing@example.com",
+				kind: "devpass",
+				devPlan: "pro",
+				devPlanPaygEnabled: true,
+				devPlanStripeSubscriptionId: "sub_claimed",
+				credits: "2",
+				autoTopUpEnabled: true,
+				autoTopUpThreshold: "10",
+				autoTopUpAmount: "25",
+				stripeCustomerId: "cus_claimed",
+			});
+
+			stripeMock.subscriptions.retrieve.mockResolvedValue({
+				default_payment_method: "pm_claimed",
+			});
+
+			// A pass that stalled past the lease TTL resumes after the replica
+			// that took over already claimed this org's top-up.
+			stripeMock.paymentMethods.retrieve.mockImplementationOnce(async () => {
+				await db.insert(tables.transaction).values({
+					id: "tx-claimed-by-other-pass",
+					organizationId: "org-topup-claimed",
+					type: "credit_topup",
+					creditAmount: "25",
+					amount: "26",
+					currency: "USD",
+					status: "pending",
+				});
+				return { customer: "cus_claimed", card: { country: "US" } };
+			});
+
+			await processAutoTopUp();
+
+			expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+			const transactions = await db.query.transaction.findMany({
+				where: { organizationId: { eq: "org-topup-claimed" } },
+			});
+			expect(transactions.map((row) => row.id)).toEqual([
+				"tx-claimed-by-other-pass",
+			]);
 		});
 
 		test("skips the charge when the top-up velocity cap is reached", async () => {

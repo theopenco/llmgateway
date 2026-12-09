@@ -10,6 +10,8 @@ interface UsageSummaryCardProps {
 	planPrice?: number;
 	creditsUsed: number;
 	creditsLimit: number;
+	// Carry-over or upgrade rollover already included in creditsLimit.
+	carriedIn?: number;
 	dailyCreditsUsed: number;
 	dailyLimit: number;
 	dayResetsAt: string | null;
@@ -28,6 +30,7 @@ export default function UsageSummaryCard({
 	planPrice,
 	creditsUsed,
 	creditsLimit,
+	carriedIn = 0,
 	dailyCreditsUsed,
 	dailyLimit,
 	dayResetsAt,
@@ -80,6 +83,7 @@ export default function UsageSummaryCard({
 					used: creditsUsed,
 					limit: creditsLimit,
 					resetsAt: renewsAt ? new Date(renewsAt) : null,
+					carriedIn,
 					exhaustedMessage: paygAvailable
 						? "Allowance reached — pay-as-you-go overflow is covering requests from your credits balance."
 						: paygEnabled

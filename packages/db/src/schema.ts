@@ -2008,6 +2008,9 @@ export const walletLedger = snakeCase.table(
 		developerMargin: decimal(),
 		netCredited: decimal(),
 		stripePaymentIntentId: text(),
+		// The Stripe refund a `reversal` row books. Null on reversals written
+		// before partial refunds were supported, which reversed the whole top-up.
+		stripeRefundId: text(),
 		gatewayLogId: text(),
 		description: text(),
 	},
@@ -2022,12 +2025,21 @@ export const walletLedger = snakeCase.table(
 		uniqueIndex("wallet_ledger_topup_payment_intent_unique")
 			.on(table.stripePaymentIntentId)
 			.where(sql`${table.type} = 'topup'`),
-		// Idempotency guard: at most one reversal row per PaymentIntent, so
+		// Idempotency guard: at most one reversal row per Stripe refund, so
 		// concurrent / re-delivered charge.refunded webhooks can't double-reverse a
-		// wallet (debit twice + claw back margin twice).
-		uniqueIndex("wallet_ledger_reversal_payment_intent_unique")
-			.on(table.stripePaymentIntentId)
+		// wallet (debit twice + claw back margin twice), while each partial refund
+		// of a top-up still books its own reversal.
+		uniqueIndex("wallet_ledger_reversal_refund_unique")
+			.on(table.stripeRefundId)
 			.where(sql`${table.type} = 'reversal'`),
+		// Reversals without a refund id (written by the release before per-refund
+		// booking) stay unique per PaymentIntent, so that release can't
+		// double-reverse while it still serves webhooks during a rollout.
+		uniqueIndex("wallet_ledger_reversal_legacy_payment_intent_unique")
+			.on(table.stripePaymentIntentId)
+			.where(
+				sql`${table.type} = 'reversal' AND ${table.stripeRefundId} IS NULL`,
+			),
 	],
 );
 
@@ -2115,6 +2127,10 @@ export const apiKey = snakeCase.table(
 		status: text({
 			enum: ["active", "inactive", "deleted"],
 		}).default("active"),
+		// Lowest role that may reactivate an inactive key, set when an
+		// organization owner/admin (or master key) or a project admin deactivates
+		// it. Null when the creator, the expiry worker or a legacy write did.
+		deactivatedByRole: text({ enum: ["admin", "project_admin"] }),
 		// Discriminates normal developer keys from embeddable-SDK principals.
 		// `platform_secret` is a long-lived secret on a hidden per-org project.
 		// `platform_publishable` is an intentionally public browser identifier and
@@ -4462,9 +4478,13 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
@@ -4602,9 +4622,13 @@ export const modelHistoryHourly = snakeCase.table(
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),

@@ -302,8 +302,11 @@ const getMembers = createRoute({
 				"application/json": {
 					schema: z.object({
 						members: z.array(teamMemberSchema).openapi({}),
-						// Pending invitations are accepted on verified sign-in or provisioning.
+						// Pending invitations (invitee emails); only owners/admins, who
+						// manage invites, see them. Empty for other roles.
 						invites: z.array(teamInviteSchema),
+						// Active pending invites; they reserve seats. Visible to every member.
+						pendingInviteCount: z.number().int(),
 						// The org-wide default developer budget (owner/admin only).
 						defaultDeveloperBudget: memberBudgetSchema.nullable(),
 						// Effective team-member seat cap (plan default or admin override).
@@ -408,8 +411,11 @@ team.openapi(getMembers, async (c) => {
 		: new Map<string, z.infer<typeof memberSpendSchema>>();
 	const seatLimit = resolveSeatLimit(organizationId, org?.plan, org?.seats);
 
+	// Invitee emails are only for those who can manage invites (owner/admin).
 	const pendingInvites = await listActivePendingInvites(organizationId);
-	const invites = await invitesWithProjects(organizationId, pendingInvites);
+	const invites = isPrivileged
+		? await invitesWithProjects(organizationId, pendingInvites)
+		: [];
 
 	return c.json({
 		members: members.map((m) => {
@@ -453,6 +459,7 @@ team.openapi(getMembers, async (c) => {
 			};
 		}),
 		invites,
+		pendingInviteCount: pendingInvites.length,
 		defaultDeveloperBudget: isPrivileged
 			? defaultBudgetFrom(orgDefaults)
 			: null,
