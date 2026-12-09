@@ -39,14 +39,16 @@ const walletTable = tables.wallet;
 // Refunds of each top-up, grouped to one row per PaymentIntent (a top-up is
 // unique per PaymentIntent, so joining stays 1:1). A reversal with a Stripe
 // refund id carries the share of the split that refund returned; a legacy one
-// (no refund id) reversed the whole top-up.
+// (no refund id) reversed the whole top-up. A reversal with a refund id but no
+// split was booked before shares were recorded; with no share to sum, its
+// top-up counts as refunded in full, as it did then.
 function reversalTotals() {
 	return db
 		.select({
 			paymentIntentId: sql<string>`${ledger.stripePaymentIntentId}`.as(
 				"reversal_payment_intent_id",
 			),
-			full: sql<boolean>`BOOL_OR(${ledger.stripeRefundId} IS NULL)`.as(
+			full: sql<boolean>`BOOL_OR(${ledger.stripeRefundId} IS NULL OR ${ledger.grossPaid} IS NULL)`.as(
 				"reversal_full",
 			),
 			grossPaid: sql<string>`SUM(CAST(${ledger.grossPaid} AS NUMERIC))`.as(

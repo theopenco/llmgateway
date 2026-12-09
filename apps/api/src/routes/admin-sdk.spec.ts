@@ -449,5 +449,20 @@ describe("admin /sdk", () => {
 			expect(orgB?.grossPaidRefunded).toBeCloseTo(105, 2);
 			expect(orgB?.netCreditedRefunded).toBeCloseTo(100, 2);
 		});
+
+		test("counts a refund booked before shares were recorded in full", async () => {
+			await db.insert(tables.walletLedger).values({
+				...topUp,
+				type: "reversal",
+				amount: "-25",
+				stripeRefundId: "re_sdk_b_unsplit",
+			});
+
+			const body = await getSdk(cookie);
+			const orgB = body.organizations.find((o) => o.organizationId === ORG_B);
+
+			expect(orgB?.grossPaidRefunded).toBeCloseTo(105, 2);
+			expect(orgB?.platformFeeRefunded).toBeCloseTo(5, 2);
+		});
 	});
 });
