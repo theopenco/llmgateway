@@ -9,6 +9,7 @@ import {
 	activeModelCounts,
 	streamingProviderIds,
 } from "@/lib/providers-catalog";
+import { safeDecodeURIComponent } from "@/lib/route-params";
 
 import {
 	getProviderCountries,
@@ -51,7 +52,7 @@ function toTagline(description: string) {
 
 export default async function ProviderOgImage({ params }: ImageProps) {
 	const { id } = await params;
-	const decodedId = decodeURIComponent(id);
+	const decodedId = safeDecodeURIComponent(id) ?? id;
 	const provider = providerDefinitions.find((p) => p.id === decodedId);
 
 	if (!provider || provider.name === "LLM Gateway") {

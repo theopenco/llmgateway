@@ -7,6 +7,7 @@ export const deepseekModels = [
 		description:
 			"Large-scale Chinese AI model with strong multilingual capabilities.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2024-12-26"),
 		providers: [
 			{
@@ -31,6 +32,7 @@ export const deepseekModels = [
 		name: "DeepSeek R1 (0528)",
 		description: "May 2025 version of DeepSeek R1 reasoning model.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2025-05-28"),
 		providers: [
 			{
@@ -55,6 +57,7 @@ export const deepseekModels = [
 		name: "DeepSeek R1 Distill Llama 70B",
 		description: "DeepSeek R1 distilled into Llama 70B architecture.",
 		family: "deepseek",
+		openWeights: true,
 		stability: "beta" as const,
 		releasedAt: new Date("2025-01-20"),
 		providers: [
@@ -79,6 +82,7 @@ export const deepseekModels = [
 		name: "DeepSeek V3.1",
 		description: "Updated DeepSeek V3 with tools and improved performance.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2025-08-21"),
 		providers: [
 			{
@@ -105,6 +109,7 @@ export const deepseekModels = [
 		name: "DeepSeek V3.2",
 		description: "Latest DeepSeek V3 with tools and improved performance.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2025-09-29"),
 		providers: [
 			{
@@ -281,6 +286,7 @@ export const deepseekModels = [
 		description:
 			"DeepSeek's most capable V4 model with extended context and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-04-24"),
 		providers: [
 			{
@@ -356,6 +362,7 @@ export const deepseekModels = [
 			{
 				providerId: "together-ai",
 				externalId: "deepseek-ai/DeepSeek-V4-Pro-0813",
+				deactivatedAt: new Date("2026-12-09"),
 				// Together also lists an undated `deepseek-ai/DeepSeek-V4-Pro` slug at
 				// its own (higher input, lower output) rate; this mapping must stay on
 				// the dated -0813 slug's own live pricing, not that one.
@@ -744,6 +751,7 @@ export const deepseekModels = [
 		description:
 			"DeepSeek's fast and cost-efficient V4 model with extended context and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-04-24"),
 		providers: [
 			{
@@ -1196,6 +1204,7 @@ export const deepseekModels = [
 		description:
 			"The July 31 snapshot of DeepSeek V4 Flash with extended context and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-07-31"),
 		providers: [
 			{
@@ -1486,6 +1495,7 @@ export const deepseekModels = [
 		description:
 			"Experimental multimodal DeepSeek V4 Flash model with vision, extended context, and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		stability: "beta",
 		releasedAt: new Date("2026-08-21"),
 		providers: [
@@ -1563,6 +1573,7 @@ export const deepseekModels = [
 		description:
 			"DeepSeek's V4.1 Flash model with native vision, extended context, and reasoning; succeeds V4 Flash and V4 Pro.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-09-10"),
 		providers: [
 			{
@@ -1938,6 +1949,7 @@ export const deepseekModels = [
 		description:
 			"DeepSeek's October 2026 update of V4.1 Flash, with native vision, 1M context, and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-10-17"),
 		providers: [
 			{

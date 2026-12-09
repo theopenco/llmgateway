@@ -52,6 +52,7 @@ export const blackForestLabsModels = [
 		description:
 			"Black Forest Labs' fastest FLUX.2 text-to-image model, a 4B-parameter distilled model for sub-second generation.",
 		family: "black-forest-labs",
+		openWeights: true,
 		output: ["image"],
 		releasedAt: new Date("2026-01-15"),
 		providers: [

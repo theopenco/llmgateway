@@ -52,6 +52,7 @@ export const moonshotModels = [
 		name: "Kimi K2",
 		description: "Moonshot's Kimi K2 model for general tasks.",
 		family: "moonshot",
+		openWeights: true,
 		releasedAt: new Date("2025-07-11"),
 		providers: [
 			{
@@ -158,6 +159,7 @@ export const moonshotModels = [
 		name: "Kimi K2 Thinking",
 		description: "Kimi K2 with extended thinking capabilities.",
 		family: "moonshot",
+		openWeights: true,
 		releasedAt: new Date("2025-11-06"),
 		providers: [
 			{
@@ -268,6 +270,7 @@ export const moonshotModels = [
 		description:
 			"Moonshot's native multimodal model with visual coding and agentic capabilities.",
 		family: "moonshot",
+		openWeights: true,
 		releasedAt: new Date("2026-01-26"),
 		providers: [
 			{
@@ -401,6 +404,7 @@ export const moonshotModels = [
 		description:
 			"Moonshot's latest native multimodal model with long-term code writing, thinking, and agentic capabilities.",
 		family: "moonshot",
+		openWeights: true,
 		releasedAt: new Date("2026-04-20"),
 		providers: [
 			{
@@ -592,6 +596,7 @@ export const moonshotModels = [
 		description:
 			"Kimi's most intelligent coding model with a native multimodal architecture supporting text, image, and video input, thinking modes, and agent tasks.",
 		family: "moonshot",
+		openWeights: true,
 		releasedAt: new Date("2026-06-12"),
 		providers: [
 			{
@@ -809,6 +814,7 @@ export const moonshotModels = [
 		description:
 			"Kimi's flagship model for long-horizon coding and end-to-end knowledge work with a 1M-token context window.",
 		family: "moonshot",
+		openWeights: true,
 		releasedAt: new Date("2026-07-16"),
 		providers: [
 			{
@@ -1189,6 +1195,7 @@ export const moonshotModels = [
 		description:
 			"Kimi's flagship reasoning model with vision input, tool calling, and a 1M-token context window.",
 		family: "moonshot",
+		openWeights: true,
 		releasedAt: new Date("2026-10-23"),
 		providers: [
 			{

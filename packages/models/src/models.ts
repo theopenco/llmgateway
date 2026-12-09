@@ -247,6 +247,16 @@ export interface ProviderRegion {
 	 */
 	cacheWriteInputPrice1h?: Price;
 	/**
+	 * Price per audio input token in USD for this region.
+	 * When absent, falls back to the mapping-level inputAudioPrice.
+	 */
+	inputAudioPrice?: Price;
+	/**
+	 * Price per cached audio input token in USD for this region.
+	 * When absent, falls back to the mapping-level cachedInputAudioPrice.
+	 */
+	cachedInputAudioPrice?: Price;
+	/**
 	 * Context-length based pricing tiers for this region.
 	 * When absent, falls back to the mapping-level pricingTiers.
 	 */
@@ -1069,6 +1079,11 @@ export interface ProviderModelMapping {
 	 * `seconds`, so per-second billing uses the measured output duration.
 	 */
 	videoDurationFollowsAudio?: boolean;
+	/**
+	 * Draft mode: `draft: true` renders a 480p draft, and `draft_id` later
+	 * renders it again at 1080p or 4K from the same seed and inputs.
+	 */
+	supportsVideoDraft?: boolean;
 }
 
 export type StabilityLevel = "stable" | "beta" | "unstable" | "experimental";
@@ -1097,6 +1112,11 @@ export interface ModelDefinition {
 	 * Mappings to provider models
 	 */
 	providers: ProviderModelMapping[];
+	/**
+	 * Whether the creator publishes the model's weights for download.
+	 * Unset means proprietary.
+	 */
+	openWeights?: boolean;
 	/**
 	 * Whether this model is free to use
 	 */

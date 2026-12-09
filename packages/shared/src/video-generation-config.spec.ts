@@ -232,6 +232,29 @@ describe("Alibaba Wan 3.0", () => {
 		},
 	);
 
+	test.each(["alibaba/happywan", "happywan-prime"])(
+		"offers HappyWan the Wan 3.0 inputs for %s",
+		(modelId) => {
+			expect(supportsVideoFrameInput(modelId)).toBe(true);
+			expect(supportsVideoEndFrameInput(modelId)).toBe(true);
+			expect(supportsVideoReferenceInput(modelId)).toBe(true);
+		},
+	);
+
+	test("offers HappyHorse a first frame and reference images only", () => {
+		const model = wan("happyhorse-1-1");
+		for (const mode of ["none", "frames", "reference"] as const) {
+			expect(
+				getSupportedVideoRequestOptions([model], ["happyhorse-1-1"], mode)
+					.sizes,
+			).toEqual(sizes);
+		}
+		expect(supportsVideoFrameInput("alibaba/happyhorse-1-1")).toBe(true);
+		expect(supportsVideoEndFrameInput("alibaba/happyhorse-1-1")).toBe(false);
+		expect(supportsVideoReferenceInput("happyhorse-1-0")).toBe(true);
+		expect(supportsVideoReferenceVideoInput("happyhorse-1-0")).toBe(false);
+	});
+
 	test("keeps Wan 2.6 text-only", () => {
 		expect(supportsVideoFrameInput("alibaba/wan-2-6-t2v")).toBe(false);
 		expect(supportsVideoReferenceInput("alibaba/wan-2-6-t2v")).toBe(false);

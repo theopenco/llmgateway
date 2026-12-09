@@ -134,6 +134,14 @@ describe("getModelImageConfig", () => {
 		expect(config.maxInputImages).toBe(14);
 	});
 
+	it("offers 1K–8K and 14 reference images for Nano Banana 3", () => {
+		const config = getModelImageConfig("google-ai-studio/gemini-nano-banana-3");
+
+		expect(config.availableSizes).toEqual(["1K", "2K", "4K", "8K"]);
+		expect(config.defaultSize).toBe("1K");
+		expect(config.maxInputImages).toBe(14);
+	});
+
 	it("offers only 1K for Gemini 2.5 Flash Image", () => {
 		const config = getModelImageConfig("google-vertex/gemini-2.5-flash-image");
 
