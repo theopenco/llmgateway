@@ -42,7 +42,7 @@ Responses return the ID in an `x-request-id` header, streaming or not.
 ## Viewing and Filtering
 
 - **Log details**: the **Custom Headers** section of an [Activity](/learn/activity) entry lists every recorded key and value.
-- **Activity filter**: enter a key and a value under **Custom header key/value**. Use the stored key, in lowercase and without the prefix (`user-id`, not `X-LLMGateway-User-ID`). Both fields are required, and the value must match exactly, including case. Like other attribute filters, it searches the last 7 days unless you pick a time range.
+- **Activity filter**: enter a key and a value under **Custom header key/value**. Use the stored key, in lowercase and without the prefix (`user-id`, not `X-LLMGateway-User-ID`). Both fields are required, and the value must match exactly, including case; a key or value of `all` is treated as no filter. Like other attribute filters, it searches the last 7 days unless you pick a time range.
 
 ## Privacy and Retention
 
