@@ -47,6 +47,17 @@ import { getVideoOutputTokenPrice } from "@llmgateway/shared/video-token-pricing
 import type { ProviderModelMapping } from "@llmgateway/models";
 import type { AddressInfo } from "node:net";
 
+// A PNG header declaring width x height, enough to read its dimensions.
+function pngHeaderDataUrl(width: number, height: number): string {
+	const bytes = Buffer.alloc(33);
+	Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes);
+	bytes.writeUInt32BE(13, 8);
+	bytes.write("IHDR", 12, "latin1");
+	bytes.writeUInt32BE(width, 16);
+	bytes.writeUInt32BE(height, 20);
+	return `data:image/png;base64,${bytes.toString("base64")}`;
+}
+
 describe("videos", () => {
 	const harness = createGatewayApiTestHarness();
 	let mockServerUrl: string;
@@ -1232,6 +1243,178 @@ describe("videos", () => {
 			}),
 		});
 		expect(tooLongRes.status).toBe(400);
+	});
+
+	describe("Seedance 2.x ModelArk parity", () => {
+		const request = (body: Record<string, unknown>) =>
+			app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({ prompt: "A harbour", seconds: 5, ...body }),
+			});
+		const upstreamBody = async (res: Response) => {
+			expect(res.status).toBe(200);
+			const created = await res.json();
+			const videoJob = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id } },
+			});
+			return getMockVideo(videoJob!.upstreamId)?.requestBody as Record<
+				string,
+				unknown
+			>;
+		};
+		const images = (count: number) =>
+			Array.from({ length: count }, (_, index) => ({
+				image_url: `data:image/png;base64,${Buffer.from(`ref-${index}`).toString("base64")}`,
+			}));
+		const urls = (count: number, extension: string) =>
+			Array.from(
+				{ length: count },
+				(_, index) => `https://example.com/ref-${index}.${extension}`,
+			);
+
+		beforeEach(async () => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"sk-bytedance-key",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "bytedance",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+		});
+
+		test.each([
+			["seedance-2-5", "4398x1886", "21:9", "4k"],
+			["seedance-2-5", "1440x1440", "1:1", "1080p"],
+			["seedance-2-5-flash", "1112x834", "4:3", "720p"],
+			["seedance-2-0", "854x480", "16:9", "480p"],
+			["seedance-2-0", "2160x3840", "9:16", "4k"],
+			["seedance-2-0-fast", "480x854", "9:16", "480p"],
+			["seedance-2-0-mini", "560x752", "3:4", "480p"],
+		])("%s renders %s as ratio %s at %s", async (model, size, ratio, res) => {
+			const body = await upstreamBody(await request({ model, size }));
+			expect(body).toMatchObject({ ratio, resolution: res });
+		});
+
+		test("forwards seed and rejects it where ModelArk has none", async () => {
+			const body = await upstreamBody(
+				await request({ model: "seedance-2-0", seed: 42 }),
+			);
+			expect(body.seed).toBe(42);
+			const random = await upstreamBody(
+				await request({ model: "seedance-2-5", seed: -1 }),
+			);
+			expect(random.seed).toBe(-1);
+			const unseeded = await upstreamBody(
+				await request({ model: "seedance-2-5" }),
+			);
+			expect(unseeded).not.toHaveProperty("seed");
+
+			const veo = await request({
+				model: "veo-3.1-generate-preview",
+				seed: 1,
+			});
+			expect(veo.status).toBe(400);
+			expect(await veo.text()).toContain("seed is only supported");
+			const outOfRange = await request({
+				model: "seedance-2-0",
+				seed: 2147483648,
+			});
+			expect(outOfRange.status).toBe(400);
+			const draftSeed = await request({
+				model: "seedance-2-5",
+				draft_id: "any",
+				size: "1920x1080",
+				seed: 1,
+			});
+			expect(draftSeed.status).toBe(400);
+			expect(await draftSeed.text()).toContain("draft_id reuses");
+		});
+
+		test("accepts each model's full reference limits", async () => {
+			const body = await upstreamBody(
+				await request({
+					model: "seedance-2-5",
+					reference_images: images(30),
+					reference_videos: urls(10, "mp4"),
+					reference_audios: urls(10, "mp3"),
+				}),
+			);
+			const content = body.content as Array<{ role?: string }>;
+			const count = (role: string) =>
+				content.filter((entry) => entry.role === role).length;
+			expect(count("reference_image")).toBe(30);
+			expect(count("reference_video")).toBe(10);
+			expect(count("reference_audio")).toBe(10);
+
+			const flash = await upstreamBody(
+				await request({
+					model: "seedance-2-5-flash",
+					reference_images: images(10),
+					reference_videos: urls(5, "mp4"),
+				}),
+			);
+			expect(flash.content).toHaveLength(16);
+
+			// Seedance 2.5 takes reference audio on its own.
+			const audioOnly = await upstreamBody(
+				await request({
+					model: "seedance-2-5",
+					reference_audios: urls(1, "mp3"),
+				}),
+			);
+			expect(audioOnly.content).toHaveLength(2);
+		});
+
+		test.each([
+			[
+				"seedance-2-5-flash",
+				"supports at most 10 reference images",
+				{ reference_images: images(11) },
+			],
+			[
+				"seedance-2-5-flash",
+				"supports at most 5 reference videos",
+				{ reference_videos: urls(6, "mp4") },
+			],
+			[
+				"seedance-2-0",
+				"supports at most 3 reference audio clips",
+				{ reference_images: images(1), reference_audios: urls(4, "mp3") },
+			],
+			[
+				"seedance-2-0",
+				"supports at most 9 reference images",
+				{ reference_images: images(10) },
+			],
+			[
+				"seedance-2-0-mini",
+				"needs a reference image or video alongside reference audio",
+				{ reference_audios: urls(1, "mp3") },
+			],
+			["seedance-2-0-fast", "size 1920x1080", { size: "1920x1080" }],
+			["seedance-2-5", "reference_images", { reference_images: images(31) }],
+		])("%s rejects: %s", async (model, message, inputs) => {
+			const before = getMockVideos().length;
+			const res = await request({ model, ...inputs });
+			expect(res.status).toBe(400);
+			expect(await res.text()).toContain(message);
+			expect(getMockVideos()).toHaveLength(before);
+		});
 	});
 
 	describe("Seedance 2.5 draft mode", () => {
@@ -2458,6 +2641,19 @@ describe("videos", () => {
 				{ type: "video", uri: "https://example.com/motion.mp4" },
 				{ type: "text", text: "A paper boat drifting on a pond" },
 			]);
+
+			const tooManyVideosRes = await createOmniVideo({
+				seconds: 5,
+				reference_videos: Array.from(
+					{ length: 4 },
+					(_, index) => `https://example.com/motion-${index}.mp4`,
+				),
+			});
+			expect(tooManyVideosRes.status).toBe(400);
+			expect(await tooManyVideosRes.text()).toContain(
+				"supports at most 3 reference videos",
+			);
+			expect(upstream.requests).toHaveLength(2);
 		} finally {
 			await upstream.close();
 		}
@@ -4247,7 +4443,101 @@ describe("videos", () => {
 				baseUrl: mockServerUrl,
 			});
 
-			const createRes = await app.request("/v1/videos", {
+			const create = async (size: string, imageUrl: string) => {
+				const res = await app.request("/v1/videos", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token",
+					},
+					body: JSON.stringify({
+						model,
+						prompt: "Animate the first frame",
+						size,
+						seconds: 5,
+						image: { image_url: imageUrl },
+					}),
+				});
+				expect(res.status).toBe(200);
+				const created = await res.json();
+				const videoJob = await db.query.videoJob.findFirst({
+					where: { id: { eq: created.id } },
+				});
+				return {
+					mockVideo: getMockVideo(videoJob!.upstreamId),
+					createResponse: videoJob!.upstreamCreateResponse as Record<
+						string,
+						unknown
+					>,
+				};
+			};
+
+			// A portrait frame on a landscape request: the output is portrait.
+			const portrait = await create("1280x720", pngHeaderDataUrl(720, 1280));
+			expect(portrait.mockVideo?.ratio).toBe("adaptive");
+			expect(portrait.mockVideo?.resolution).toBe("720p");
+			expect(portrait.createResponse).toMatchObject({
+				aspect_ratio: "9:16",
+				size: "720x1280",
+				width: 720,
+				height: 1280,
+				llmgateway_requested_size: "720x1280",
+				llmgateway_requested_resolution: "720p",
+				llmgateway_video_token_pricing: { resolution: "720p" },
+			});
+
+			// A square frame at 480p keeps the resolution at the square size.
+			const square = await create("480x854", pngHeaderDataUrl(1024, 1024));
+			expect(square.mockVideo?.ratio).toBe("adaptive");
+			expect(square.createResponse).toMatchObject({
+				aspect_ratio: "1:1",
+				llmgateway_requested_size: "640x640",
+			});
+
+			// Unreadable frame dimensions keep the requested size.
+			const unknown = await create(
+				"1280x720",
+				"data:image/png;base64,aGVsbG8=",
+			);
+			expect(unknown.mockVideo?.firstFrame).toEqual({
+				bytesBase64Encoded: "aGVsbG8=",
+				mimeType: "image/png",
+			});
+			expect(unknown.mockVideo?.ratio).toBe("adaptive");
+			expect(unknown.createResponse).toMatchObject({
+				aspect_ratio: "adaptive",
+				llmgateway_requested_size: "1280x720",
+			});
+		},
+	);
+
+	test.each([
+		["seedance-2-0", "1080x1920", "9:16", "1080p"],
+		["seedance-2-0-fast", "834x1112", "3:4", "720p"],
+		["seedance-2-0-mini", "992x432", "21:9", "480p"],
+	])(
+		"/v1/videos sends %s a first frame with the requested ratio",
+		async (model, size, ratio, resolution) => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"sk-bytedance-key",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "bytedance",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+
+			const res = await app.request("/v1/videos", {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
@@ -4256,26 +4546,23 @@ describe("videos", () => {
 				body: JSON.stringify({
 					model,
 					prompt: "Animate the first frame",
-					size: "1280x720",
+					size,
 					seconds: 5,
-					image: {
-						image_url: "data:image/png;base64,aGVsbG8=",
-					},
+					image: { image_url: pngHeaderDataUrl(1280, 720) },
 				}),
 			});
-
-			expect(createRes.status).toBe(200);
-			const created = await createRes.json();
-
+			expect(res.status).toBe(200);
+			const created = await res.json();
 			const videoJob = await db.query.videoJob.findFirst({
 				where: { id: { eq: created.id } },
 			});
 			const mockVideo = getMockVideo(videoJob!.upstreamId);
-			expect(mockVideo?.firstFrame).toEqual({
-				bytesBase64Encoded: "aGVsbG8=",
-				mimeType: "image/png",
+			expect(mockVideo?.ratio).toBe(ratio);
+			expect(mockVideo?.resolution).toBe(resolution);
+			expect(videoJob?.upstreamCreateResponse).toMatchObject({
+				aspect_ratio: ratio,
+				llmgateway_requested_size: size,
 			});
-			expect(mockVideo?.ratio).toBe("adaptive");
 		},
 	);
 
