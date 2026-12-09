@@ -5,6 +5,8 @@ import Link from "next/link";
 import { useState } from "react";
 
 import { ContactSalesCard } from "@/components/guardrails/contact-sales-card";
+import { isDeepEqual } from "@/components/guardrails/guardrail-test";
+import { GuardrailTestCard } from "@/components/guardrails/guardrail-test-card";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
 import {
 	useCreateGuardrailRule,
@@ -603,6 +605,12 @@ function GuardrailsForm({
 
 	const overrides = overridesQuery.data ?? [];
 
+	// While inheriting, Save Changes persists only the inheritance flag.
+	const savedDraft = toDraft(config);
+	const hasUnsavedChanges = inherits
+		? savedDraft.inheritOrganization !== true
+		: !isDeepEqual(draft, savedDraft);
+
 	// Starting an override from the organization's current settings rather than
 	// from the empty defaults — otherwise opting out would silently drop every
 	// protection the project had a moment earlier.
@@ -713,11 +721,14 @@ function GuardrailsForm({
 						<div className="flex items-center gap-4">
 							<div className="flex items-center gap-2">
 								<Switch
+									id="guardrails-enabled"
 									checked={shown.enabled}
 									disabled={readOnly}
 									onCheckedChange={(enabled) => setDraft({ ...draft, enabled })}
 								/>
-								<Label>{shown.enabled ? "Enabled" : "Disabled"}</Label>
+								<Label htmlFor="guardrails-enabled">
+									{shown.enabled ? "Enabled" : "Disabled"}
+								</Label>
 							</div>
 							<Button onClick={save} disabled={saveMutation.isPending}>
 								<Save className="h-4 w-4 mr-2" />
@@ -739,6 +750,7 @@ function GuardrailsForm({
 								</p>
 							</div>
 							<Switch
+								aria-label="Use organization guardrails"
 								checked={draft.inheritOrganization}
 								onCheckedChange={toggleInherit}
 							/>
@@ -1082,8 +1094,9 @@ function GuardrailsForm({
 										variant="ghost"
 										size="sm"
 										onClick={() => setShowAddRule(false)}
+										aria-label="Close new rule form"
 									>
-										<X className="h-4 w-4" />
+										<X className="h-4 w-4" aria-hidden="true" />
 									</Button>
 								</div>
 								<div className="flex flex-wrap gap-2">
@@ -1305,6 +1318,7 @@ function GuardrailsForm({
 							>
 								<div className="flex items-center gap-4">
 									<Switch
+										aria-label={`Enable ${rule.name}`}
 										checked={rule.enabled}
 										disabled={!rulesEditable}
 										onCheckedChange={() =>
@@ -1337,8 +1351,9 @@ function GuardrailsForm({
 										disabled={!rulesEditable}
 										onClick={() => deleteRuleMutation.mutate(rule.id)}
 										className="text-destructive hover:text-destructive"
+										aria-label={`Delete ${rule.name}`}
 									>
-										<Trash2 className="h-4 w-4" />
+										<Trash2 className="h-4 w-4" aria-hidden="true" />
 									</Button>
 								</div>
 							</div>
@@ -1346,6 +1361,8 @@ function GuardrailsForm({
 					</CardContent>
 				</Card>
 			</div>
+
+			<GuardrailTestCard scope={scope} hasUnsavedChanges={hasUnsavedChanges} />
 		</div>
 	);
 }
