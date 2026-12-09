@@ -7,6 +7,7 @@ export const amazonModels = [
 		description:
 			"Amazon's open-weight reasoning MoE model (1.1T total, 55B active) for software engineering and agentic workflows, with a 1M-token context window.",
 		family: "amazon",
+		openWeights: true,
 		output: ["text"],
 		releasedAt: new Date("2026-12-01"),
 		providers: [
