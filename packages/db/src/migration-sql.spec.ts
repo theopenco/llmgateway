@@ -174,6 +174,21 @@ describe("lintMigrationSql", () => {
 		expect(lintMigrationSql(sql)).toEqual([]);
 	});
 
+	it("requires IF NOT EXISTS on indexes of new tables with allIndexes", () => {
+		const sql = [
+			`CREATE TABLE "widget" ("id" text PRIMARY KEY NOT NULL, "org_id" text NOT NULL);`,
+			`CREATE INDEX "widget_org_idx" ON "widget" ("org_id");`,
+		].join(`\n${BP}\n`);
+		expect(
+			lintMigrationSql(sql, { allIndexes: true }).map((f) => f.rule),
+		).toEqual(["create-index-if-not-exists"]);
+		expect(
+			lintMigrationSql(sql.replace("INDEX", "INDEX IF NOT EXISTS"), {
+				allIndexes: true,
+			}),
+		).toEqual([]);
+	});
+
 	it("flags blocking ALTERs on existing tables", () => {
 		const cases: Array<[string, string]> = [
 			[
