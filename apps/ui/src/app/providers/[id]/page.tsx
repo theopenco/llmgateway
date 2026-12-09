@@ -7,6 +7,7 @@ import { Navbar } from "@/components/landing/navbar";
 import { adaptProviderMapping } from "@/components/models/adapt-model";
 import { Hero } from "@/components/providers/hero";
 import { ProviderModelsGrid } from "@/components/providers/provider-models-grid";
+import { ProviderRegions } from "@/components/providers/provider-regions";
 import { ProviderStatsRow } from "@/components/providers/provider-stats-row";
 import { DataAsOf } from "@/components/seo/data-as-of";
 import { JsonLd } from "@/components/seo/json-ld";
@@ -343,6 +344,7 @@ export default async function ProviderPage({ params }: ProviderPageProps) {
 				/>
 
 				<ProviderStatsRow providerId={provider.id} />
+				<ProviderRegions providerId={provider.id} />
 
 				<section className="py-12 bg-background">
 					<div className="container mx-auto px-4">

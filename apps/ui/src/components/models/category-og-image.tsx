@@ -6,7 +6,11 @@ import {
 	type ModelCategoryFilter,
 } from "@/lib/model-category-filters";
 
-import { models as modelDefinitions } from "@llmgateway/models";
+import {
+	expandAllProviderRegions,
+	models as modelDefinitions,
+} from "@llmgateway/models";
+import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 
 import type {
 	CategoryFilterMapping,
@@ -223,6 +227,15 @@ export const categoryConfigs: Record<ModelCategoryFilter, CategoryOgConfig> = {
 		iconSvgPath:
 			"M7.5 4.27l9 5.15 M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z M3.3 7l8.7 5 8.7-5 M12 22V12",
 	},
+	eu: {
+		title: "EU-hosted LLMs",
+		subtitle: "Models with a deployment in an EU region",
+		accentColor: "#3B82F6",
+		accentColorDim: "#1E3A8A",
+		// Lucide "MapPin" icon path
+		iconSvgPath:
+			"M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0 M12 13a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
+	},
 	premium: {
 		title: "Premium Models",
 		subtitle: "High-cost frontier models, classified by price",
@@ -242,6 +255,7 @@ function toCategoryFilterInput(definition: ModelDefinition): {
 	model: CategoryFilterModel;
 	mappings: CategoryFilterMapping[];
 } {
+	const now = new Date();
 	return {
 		model: {
 			id: definition.id,
@@ -250,16 +264,26 @@ function toCategoryFilterInput(definition: ModelDefinition): {
 			output: definition.output ?? null,
 			premium: false,
 		},
-		mappings: definition.providers.map((mapping) => ({
-			vision: mapping.vision ?? null,
-			webSearch: mapping.webSearch ?? null,
-			reasoning: mapping.reasoning ?? null,
-			tools: mapping.tools ?? null,
-			discount: null,
-			contextSize: mapping.contextSize ?? null,
-			inputPrice: mapping.inputPrice ?? null,
-			outputPrice: mapping.outputPrice ?? null,
-		})),
+		// Count the deployments the directory lists: regions expanded,
+		// past-deprecated and deactivated mappings dropped.
+		mappings: expandAllProviderRegions(definition.providers)
+			.filter(
+				(mapping) =>
+					!(mapping.deprecatedAt && new Date(mapping.deprecatedAt) <= now) &&
+					!isMappingDeactivated(mapping, now),
+			)
+			.map((mapping) => ({
+				providerId: mapping.providerId,
+				region: mapping.region ?? null,
+				vision: mapping.vision ?? null,
+				webSearch: mapping.webSearch ?? null,
+				reasoning: mapping.reasoning ?? null,
+				tools: mapping.tools ?? null,
+				discount: null,
+				contextSize: mapping.contextSize ?? null,
+				inputPrice: mapping.inputPrice ?? null,
+				outputPrice: mapping.outputPrice ?? null,
+			})),
 	};
 }
 

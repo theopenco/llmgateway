@@ -47,6 +47,7 @@ import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
@@ -430,6 +431,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		wallet,
 		models.find((m) => m.id === moderationModelId),
 	);
+	// Moderation runs on OpenAI only, which has no EU deployment.
+	assertEuResidentCandidate(moderationModelId, { providerId: "openai" });
 
 	// IAM rules (member-level ceiling + key rules) apply to moderation like any
 	// other endpoint, but only provider and IP rule types: the moderation model

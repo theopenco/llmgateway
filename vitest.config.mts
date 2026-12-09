@@ -1,7 +1,13 @@
+import { fileURLToPath } from "node:url";
+
 import tsconfigPaths from "vite-tsconfig-paths";
 import { defineConfig } from "vitest/config";
 
 import { TEST_WORKER_COUNT } from "./vitest/test-workers.js";
+
+// Absolute paths so specs also run when vitest is started from an app directory.
+const fromRoot = (path: string) =>
+	fileURLToPath(new URL(path, import.meta.url));
 
 export default defineConfig({
 	plugins: [tsconfigPaths()],
@@ -19,12 +25,12 @@ export default defineConfig({
 		hookTimeout: 20000, // Timeout for hooks
 		// Each worker owns a clone of the test database and a Redis logical
 		// database, so the files can run in parallel; see vitest/test-workers.ts.
-		globalSetup: ["./vitest/global-setup.ts"],
+		globalSetup: [fromRoot("./vitest/global-setup.ts")],
 		maxWorkers: TEST_WORKER_COUNT,
 		minWorkers: 1,
 		setupFiles: [
-			"./vitest/test-database-setup.ts",
-			"./vitest/unit-worker-setup.ts",
+			fromRoot("./vitest/test-database-setup.ts"),
+			fromRoot("./vitest/unit-worker-setup.ts"),
 		],
 		reporters: ["default"],
 		coverage: {
