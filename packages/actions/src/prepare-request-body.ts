@@ -4404,11 +4404,11 @@ export async function prepareRequestBody(
 						budget_tokens: thinkingBudget,
 					};
 					// Anthropic rejects the request outright when `max_tokens` is not
-					// strictly greater than `thinking.budget_tokens`. The budget cannot
-					// be lowered to fit (1024 is Anthropic's minimum), so a caller-
-					// supplied max_tokens that leaves no room for a reply is raised to
-					// the budget plus a minimum response allowance — mirroring the
-					// aws-bedrock branch.
+					// strictly greater than `thinking.budget_tokens`. The budget is only
+					// lowered to fit `maxOutput` (1024 is Anthropic's minimum), so a
+					// caller-supplied max_tokens that leaves no room for a reply is
+					// raised to the budget plus a minimum response allowance, capped at
+					// `maxOutput` — mirroring the aws-bedrock branch.
 					const reasoningFloor = claudeThinkingMaxTokensFloor(
 						thinkingBudget,
 						modelMaxOutput,
