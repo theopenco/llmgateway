@@ -911,9 +911,9 @@ responses.post("/", async (c) => {
 			c.header(name, value);
 		}
 	}
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
-		forwardRateLimitHeaders(c, response);
 		await settleConversationTurn(null);
 		logger.warn("Responses API -> chat completions request failed", {
 			status: response.status,
@@ -1419,9 +1419,9 @@ responses.post("/compact", async (c) => {
 	} finally {
 		deleteResponsesContext(contextKey);
 	}
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
-		forwardRateLimitHeaders(c, response);
 		logger.warn("Compaction -> chat completions request failed", {
 			status: response.status,
 			statusText: response.statusText,

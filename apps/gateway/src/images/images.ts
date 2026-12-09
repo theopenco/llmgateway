@@ -879,10 +879,9 @@ async function forwardToChatCompletions(
 	} finally {
 		captured = slot.take();
 	}
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
-		// app.onError renders the thrown error on this context, keeping these.
-		forwardRateLimitHeaders(c, response);
 		const errorData = await response.text();
 		let errorMessage = `Image generation failed with status ${response.status}`;
 		let errorType: string | undefined;
