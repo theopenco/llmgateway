@@ -124,6 +124,34 @@ describe("dropUnnamedToolCalls", () => {
 		]);
 	});
 
+	test("matches legacy function-role results by name", () => {
+		const functionResult = (name: string, content: string) =>
+			({ role: "function", name, content }) as unknown as BaseMessage;
+		const result = dropUnnamedToolCalls([
+			user,
+			{
+				role: "assistant",
+				content: "",
+				tool_calls: [call("call_1", "ls"), call("", "")],
+			},
+			functionResult("ls", "a.ts"),
+			functionResult("", "Tool  not found"),
+		]);
+
+		expect(result.messages).toEqual([
+			user,
+			{ role: "assistant", content: "", tool_calls: [call("call_1", "ls")] },
+			functionResult("ls", "a.ts"),
+		]);
+
+		const onlyUnnamed = dropUnnamedToolCalls([
+			user,
+			{ role: "assistant", content: "", tool_calls: [call("", "")] },
+			functionResult("", "Tool  not found"),
+		]);
+		expect(onlyUnnamed.messages).toEqual([user]);
+	});
+
 	test("only matches results directly after the turn", () => {
 		const laterResult: BaseMessage = {
 			role: "tool",

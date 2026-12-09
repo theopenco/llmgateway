@@ -25,9 +25,12 @@ function hasAssistantOutput(message: BaseMessage): boolean {
 }
 
 function isToolResult(message: BaseMessage): boolean {
+	// The legacy `function` role is accepted on the wire but not in the type.
+	const role: string = message.role;
 	return (
-		message.role === "tool" ||
-		(message.role === "user" && message.tool_call_id !== undefined)
+		role === "tool" ||
+		role === "function" ||
+		(role === "user" && message.tool_call_id !== undefined)
 	);
 }
 
@@ -51,14 +54,18 @@ export function dropUnnamedToolCalls(messages: readonly BaseMessage[]): {
 	// kept; only the tool results directly after that turn are matched.
 	let droppedIds: Set<string> | null = null;
 	let keptIds = new Set<string>();
+	let keptNames = new Set<string>();
 
 	for (const message of messages) {
 		if (isToolResult(message)) {
 			if (droppedIds) {
 				const id = message.tool_call_id ?? "";
+				// A result without an id (legacy `function` role) pairs by name.
 				const answersDropped =
-					!keptIds.has(id) &&
-					(droppedIds.has(id) || (id === "" && keptIds.size === 0));
+					message.tool_call_id === undefined && message.name
+						? !keptNames.has(message.name)
+						: !keptIds.has(id) &&
+							(droppedIds.has(id) || (id === "" && keptIds.size === 0));
 				if (answersDropped) {
 					continue;
 				}
@@ -69,6 +76,7 @@ export function dropUnnamedToolCalls(messages: readonly BaseMessage[]): {
 
 		droppedIds = null;
 		keptIds = new Set();
+		keptNames = new Set();
 		const toolCalls = message.tool_calls;
 		if (message.role !== "assistant" || !toolCalls?.length) {
 			result.push(message);
@@ -92,6 +100,7 @@ export function dropUnnamedToolCalls(messages: readonly BaseMessage[]): {
 				.map((call) => call.id ?? ""),
 		);
 		keptIds = new Set(kept.map((call) => call.id));
+		keptNames = new Set(kept.map((call) => call.function.name));
 
 		// A phased message item's position counts the calls before it; recount
 		// it over the surviving calls so replay keeps the original order.
