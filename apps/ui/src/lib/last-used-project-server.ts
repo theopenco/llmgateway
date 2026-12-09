@@ -1,6 +1,9 @@
 import { cookies } from "next/headers";
 
-const COOKIE_NAME = "llmgateway-last-used-project";
+import {
+	isValidCookieId,
+	lastUsedProjectCookieName,
+} from "@/lib/last-used-project-cookie";
 
 /**
  * Get the last used project ID from cookies (server-side)
@@ -8,7 +11,10 @@ const COOKIE_NAME = "llmgateway-last-used-project";
 export async function getLastUsedProjectId(
 	orgId: string,
 ): Promise<string | null> {
+	if (!isValidCookieId(orgId)) {
+		return null;
+	}
 	const cookieStore = await cookies();
-	const cookie = cookieStore.get(`${COOKIE_NAME}-${orgId}`);
-	return cookie?.value ?? null;
+	const value = cookieStore.get(lastUsedProjectCookieName(orgId))?.value;
+	return isValidCookieId(value) ? value : null;
 }

@@ -154,6 +154,7 @@ export const alibabaModels = [
 					},
 					{
 						id: "cn-beijing",
+						contextSize: 1000000,
 						inputPrice: "0.115e-6",
 						outputPrice: "0.287e-6",
 						cachedInputPrice: "0.023e-6",
@@ -558,6 +559,7 @@ export const alibabaModels = [
 		name: "Qwen QwQ 32B",
 		description: "Qwen 32B reasoning model.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-03-01"),
 		providers: [
 			{
@@ -581,6 +583,7 @@ export const alibabaModels = [
 		name: "Qwen3 235B A22B Instruct 2507",
 		description: "Large Qwen 3 MoE instruction model.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-07-21"),
 		providers: [
 			{
@@ -663,6 +666,7 @@ export const alibabaModels = [
 		name: "Qwen3 235B A22B Thinking 2507",
 		description: "Qwen 3 MoE with reasoning capabilities.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-07-25"),
 		providers: [
 			{
@@ -730,6 +734,7 @@ export const alibabaModels = [
 		name: "Qwen3 235B A22B FP8",
 		description: "Qwen 3 235B MoE with FP8 quantization.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-04-28"),
 		providers: [
 			{
@@ -756,6 +761,7 @@ export const alibabaModels = [
 		name: "Qwen3 14B",
 		description: "Mid-size Qwen 3 model.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-04-28"),
 		providers: [
 			{
@@ -780,6 +786,7 @@ export const alibabaModels = [
 		description:
 			"Compact natively multimodal Qwen3.5 hybrid-reasoning model with vision, tool calling and a 262K context window.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2026-06-01"),
 		providers: [
 			{
@@ -808,6 +815,7 @@ export const alibabaModels = [
 		name: "Qwen3 32B",
 		description: "Mid-size Qwen 3 model.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-04-28"),
 		providers: [
 			{
@@ -854,6 +862,7 @@ export const alibabaModels = [
 		name: "Qwen3 30B A3B",
 		description: "Mid-size Qwen 3 MoE model.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-04-28"),
 		providers: [
 			{
@@ -877,6 +886,7 @@ export const alibabaModels = [
 		name: "Qwen2.5 Coder 7B",
 		description: "Qwen 2.5 code model, 7B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2024-09-19"),
 		providers: [
 			{
@@ -900,6 +910,7 @@ export const alibabaModels = [
 		name: "Qwen2.5 32B Instruct",
 		description: "Qwen 2.5 instruction model, 32B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2024-09-19"),
 		providers: [
 			{
@@ -923,6 +934,7 @@ export const alibabaModels = [
 		name: "Qwen2.5 72B Instruct",
 		description: "Qwen 2.5 instruction model, 72B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2024-09-19"),
 		providers: [
 			{
@@ -946,6 +958,7 @@ export const alibabaModels = [
 		name: "Qwen2 VL 72B Instruct",
 		description: "Vision-language Qwen 2 model, 72B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2024-09-19"),
 		providers: [
 			{
@@ -969,6 +982,7 @@ export const alibabaModels = [
 		name: "Qwen2.5 VL 72B Instruct",
 		description: "Vision-language Qwen 2.5 model, 72B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-01-26"),
 		providers: [
 			{
@@ -993,6 +1007,7 @@ export const alibabaModels = [
 		name: "Qwen3 VL 8B Instruct",
 		description: "Vision-language Qwen 3 model, 8B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-10-14"),
 		providers: [
 			{
@@ -1016,6 +1031,7 @@ export const alibabaModels = [
 		name: "Qwen3 Coder 480B A35B Instruct",
 		description: "Code-specialized Qwen 3 MoE, 480B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-01-31"),
 		providers: [
 			{
@@ -1086,6 +1102,7 @@ export const alibabaModels = [
 		name: "Qwen3 Coder 30B A3B Instruct",
 		description: "Code-specialized Qwen 3 MoE, 30B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-07-31"),
 		providers: [
 			{
@@ -1124,6 +1141,7 @@ export const alibabaModels = [
 		name: "Qwen3 30B A3B Instruct 2507",
 		description: "Qwen 3 MoE instruction model, July 2025.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-07-30"),
 		providers: [
 			{
@@ -1160,6 +1178,7 @@ export const alibabaModels = [
 		name: "Qwen3 30B A3B Thinking 2507",
 		description: "Qwen 3 MoE with reasoning, July 2025.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-07-30"),
 		providers: [
 			{
@@ -1242,6 +1261,7 @@ export const alibabaModels = [
 		name: "Qwen3 Next 80B A3B Thinking",
 		description: "Preview Qwen 3 Next with reasoning.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-09-10"),
 		providers: [
 			{
@@ -1367,6 +1387,7 @@ export const alibabaModels = [
 		name: "Qwen3 Next 80B A3B Instruct",
 		description: "Preview Qwen 3 Next instruction model.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-09-10"),
 		providers: [
 			{
@@ -2255,6 +2276,7 @@ export const alibabaModels = [
 		description:
 			"Open-weight multimodal Qwen4 MoE model built on the Qwen4 Max architecture, for coding, tool-driven agents, and long-running knowledge work.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2026-12-04"),
 		providers: [
 			{
@@ -2329,6 +2351,7 @@ export const alibabaModels = [
 		description:
 			"Dense 27-billion-parameter Qwen3.8 model for coding, professional work, research, and long-horizon agentic tasks.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2026-08-14"),
 		providers: [
 			{
@@ -2433,6 +2456,7 @@ export const alibabaModels = [
 		description:
 			"Open-weight sparse MoE variant of Qwen3.8 Max with 95B active out of 2.4T total parameters.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2026-08-12"),
 		providers: [
 			{
@@ -2772,6 +2796,7 @@ export const alibabaModels = [
 		name: "Qwen3 VL 30B A3B Instruct",
 		description: "Vision-language Qwen 3 MoE model, 30B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-10-05"),
 		providers: [
 			{
@@ -2831,6 +2856,7 @@ export const alibabaModels = [
 		name: "Qwen3 VL 30B A3B Thinking",
 		description: "Vision-language Qwen 3 MoE with reasoning capabilities.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-10-11"),
 		providers: [
 			{
@@ -2855,6 +2881,7 @@ export const alibabaModels = [
 		name: "Qwen3 32B FP8",
 		description: "Qwen 3 32B with FP8 quantization.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-04-28"),
 		providers: [
 			{
@@ -2880,6 +2907,7 @@ export const alibabaModels = [
 		name: "Qwen3 30B A3B FP8",
 		description: "Qwen 3 30B MoE with FP8 quantization.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-04-28"),
 		providers: [
 			{
@@ -2905,6 +2933,7 @@ export const alibabaModels = [
 		name: "Qwen3 4B FP8",
 		description: "Lightweight Qwen 3 4B with FP8 quantization.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-04-28"),
 		providers: [
 			{
@@ -2931,6 +2960,7 @@ export const alibabaModels = [
 		description:
 			"Native multimodal MoE model with 397B total / 17B active parameters, reasoning, and agent capabilities.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2026-02-16"),
 		providers: [
 			{
@@ -3193,6 +3223,7 @@ export const alibabaModels = [
 		description:
 			"Tongyi-MAI's fast 6B-parameter text-to-image model with photorealistic output and bilingual text rendering.",
 		family: "alibaba",
+		openWeights: true,
 		output: ["image"],
 		releasedAt: new Date("2025-11-26"),
 		providers: [
@@ -3479,6 +3510,7 @@ export const alibabaModels = [
 		description:
 			"Alibaba's Qwen Image model for text-to-image generation with excellent text rendering capabilities.",
 		family: "alibaba",
+		openWeights: true,
 		output: ["text", "image"],
 		releasedAt: new Date("2025-08-04"),
 		providers: [
@@ -4108,6 +4140,7 @@ export const alibabaModels = [
 		name: "Qwen3 VL 235B A22B Instruct",
 		description: "Large Qwen 3 MoE vision-language instruction model.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-09-23"),
 		providers: [
 			{
@@ -4169,6 +4202,7 @@ export const alibabaModels = [
 		description:
 			"Large Qwen 3 MoE vision-language model with reasoning capabilities.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-09-23"),
 		providers: [
 			{
@@ -4209,6 +4243,7 @@ export const alibabaModels = [
 		name: "Qwen2.5 VL 32B Instruct",
 		description: "Vision-language Qwen 2.5 model, 32B size.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2025-02-19"),
 		providers: [
 			{
@@ -4644,6 +4679,7 @@ export const alibabaModels = [
 		description:
 			"Open-weight Qwen3.5 native vision-language MoE model (122B total, 10B active) with hybrid linear attention.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2026-02-26"),
 		providers: [
 			{
@@ -4780,6 +4816,7 @@ export const alibabaModels = [
 		description:
 			"Open-weight dense Qwen3.5 native vision-language model with linear attention for fast responses.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2026-02-26"),
 		providers: [
 			{
@@ -4868,6 +4905,7 @@ export const alibabaModels = [
 		description:
 			"Open-weight Qwen3.5 native vision-language MoE model (35B total, 3B active) with hybrid linear attention.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2026-02-26"),
 		providers: [
 			{
@@ -4975,6 +5013,7 @@ export const alibabaModels = [
 		description:
 			"Native vision-language MoE model with hybrid linear attention and sparse mixture-of-experts, improved agentic coding, math/code reasoning, and spatial intelligence.",
 		family: "alibaba",
+		openWeights: true,
 		releasedAt: new Date("2026-04-29"),
 		providers: [
 			{
@@ -5255,6 +5294,7 @@ export const alibabaModels = [
 		description:
 			"Compact Qwen3 embedding model with 32K context and configurable output dimensions (32–1024) via Matryoshka representation learning, supporting 100+ languages.",
 		family: "alibaba",
+		openWeights: true,
 		output: ["embedding"],
 		releasedAt: new Date("2025-06-05"),
 		providers: [
@@ -5278,6 +5318,7 @@ export const alibabaModels = [
 		description:
 			"Qwen3 embedding model with 32K context and configurable output dimensions (32–4096) via Matryoshka representation learning. No. 1 on the MTEB multilingual leaderboard as of June 2025 (score 70.58), supporting 100+ languages.",
 		family: "alibaba",
+		openWeights: true,
 		output: ["embedding"],
 		releasedAt: new Date("2025-06-05"),
 		providers: [
@@ -5450,6 +5491,198 @@ export const alibabaModels = [
 		],
 	},
 	{
+		id: "happywan",
+		name: "HappyWan",
+		description:
+			"Alibaba's all-in-one HappyWan video model for text-to-video, first/last-frame image-to-video, and reference-image video generation up to 45 seconds with optional synchronized audio.",
+		family: "alibaba",
+		output: ["video"],
+		maxVideoDurationSeconds: 45,
+		releasedAt: new Date("2026-12-07"),
+		providers: [
+			{
+				test: "skip",
+				providerId: "alibaba",
+				externalId: "happywan",
+				supportsVideoStartFrame: true,
+				supportsVideoEndFrame: true,
+				maxInputImages: 10,
+				inputPrice: "0",
+				outputPrice: "0",
+				requestPrice: "0",
+				perSecondPrice: {
+					default: "0.1",
+					"480p": "0.05",
+					"720p": "0.1",
+					"1080p": "0.2",
+				},
+				contextSize: 20000,
+				maxOutput: 1,
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				videoGenerations: true,
+				supportedVideoSizes: [
+					"854x480",
+					"480x854",
+					"1280x720",
+					"720x1280",
+					"1920x1080",
+					"1080x1920",
+				],
+				supportedVideoDurationsSeconds: [
+					2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+					21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+					38, 39, 40, 41, 42, 43, 44, 45,
+				],
+				supportsVideoAudio: true,
+				supportsVideoWithoutAudio: true,
+			},
+		],
+	},
+	{
+		id: "happywan-prime",
+		name: "HappyWan Prime",
+		description:
+			"Fast version of Alibaba's all-in-one HappyWan video model for text-to-video, first/last-frame image-to-video, and reference-image video generation up to 45 seconds with optional synchronized audio.",
+		family: "alibaba",
+		output: ["video"],
+		maxVideoDurationSeconds: 45,
+		releasedAt: new Date("2026-12-07"),
+		providers: [
+			{
+				test: "skip",
+				providerId: "alibaba",
+				externalId: "happywan-prime",
+				supportsVideoStartFrame: true,
+				supportsVideoEndFrame: true,
+				maxInputImages: 10,
+				inputPrice: "0",
+				outputPrice: "0",
+				requestPrice: "0",
+				perSecondPrice: {
+					default: "0.14",
+					"480p": "0.068",
+					"720p": "0.14",
+					"1080p": "0.28",
+				},
+				contextSize: 20000,
+				maxOutput: 1,
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				videoGenerations: true,
+				supportedVideoSizes: [
+					"854x480",
+					"480x854",
+					"1280x720",
+					"720x1280",
+					"1920x1080",
+					"1080x1920",
+				],
+				supportedVideoDurationsSeconds: [
+					2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+					21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+					38, 39, 40, 41, 42, 43, 44, 45,
+				],
+				supportsVideoAudio: true,
+				supportsVideoWithoutAudio: true,
+			},
+		],
+	},
+	{
+		id: "happyhorse-1-1",
+		name: "HappyHorse 1.1",
+		description:
+			"Alibaba's HappyHorse 1.1 video model for text-to-video, first-frame image-to-video, and reference-to-video generation with up to 9 reference images and synchronized audio.",
+		family: "alibaba",
+		output: ["video"],
+		maxVideoDurationSeconds: 15,
+		releasedAt: new Date("2026-06-16"),
+		providers: [
+			{
+				test: "skip",
+				providerId: "alibaba",
+				externalId: "happyhorse-1.1",
+				supportsVideoStartFrame: true,
+				supportsVideoEndFrame: false,
+				maxInputImages: 9,
+				inputPrice: "0",
+				outputPrice: "0",
+				requestPrice: "0",
+				perSecondPrice: {
+					default: "0.14",
+					"480p": "0.07",
+					"720p": "0.14",
+					"1080p": "0.18",
+				},
+				contextSize: 5000,
+				maxOutput: 1,
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				videoGenerations: true,
+				supportedVideoSizes: [
+					"854x480",
+					"480x854",
+					"1280x720",
+					"720x1280",
+					"1920x1080",
+					"1080x1920",
+				],
+				supportedVideoDurationsSeconds: [
+					3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+				],
+				supportsVideoAudio: true,
+				supportsVideoWithoutAudio: false,
+			},
+		],
+	},
+	{
+		id: "happyhorse-1-0",
+		name: "HappyHorse 1.0",
+		description:
+			"Alibaba's HappyHorse 1.0 video model for text-to-video, first-frame image-to-video, and reference-to-video generation with up to 9 reference images and synchronized audio.",
+		family: "alibaba",
+		output: ["video"],
+		maxVideoDurationSeconds: 15,
+		releasedAt: new Date("2026-04-22"),
+		providers: [
+			{
+				test: "skip",
+				providerId: "alibaba",
+				externalId: "happyhorse-1.0",
+				supportsVideoStartFrame: true,
+				supportsVideoEndFrame: false,
+				maxInputImages: 9,
+				inputPrice: "0",
+				outputPrice: "0",
+				requestPrice: "0",
+				perSecondPrice: {
+					default: "0.14",
+					"720p": "0.14",
+					"1080p": "0.24",
+				},
+				contextSize: 5000,
+				maxOutput: 1,
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				videoGenerations: true,
+				supportedVideoSizes: ["1280x720", "720x1280", "1920x1080", "1080x1920"],
+				supportedVideoDurationsSeconds: [
+					3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+				],
+				supportsVideoAudio: true,
+				supportsVideoWithoutAudio: false,
+			},
+		],
+	},
+	{
 		id: "qwen-audio-3.0-tts-plus",
 		name: "Qwen-Audio-3.0-TTS Plus",
 		description:
@@ -5481,6 +5714,7 @@ export const alibabaModels = [
 		description:
 			"Qwen3 cross-encoder reranker with 32K context for search and RAG pipelines. Delivers accurate relevance scoring by jointly encoding query-document pairs. 8B size.",
 		family: "alibaba",
+		openWeights: true,
 		output: ["rerank"],
 		releasedAt: new Date("2025-06-06"),
 		providers: [
@@ -5530,6 +5764,7 @@ export const alibabaModels = [
 		description:
 			"Mid-size Qwen3 cross-encoder reranker with 32K context, balancing speed and accuracy for document relevance scoring in search and RAG workloads. 4B size.",
 		family: "alibaba",
+		openWeights: true,
 		output: ["rerank"],
 		releasedAt: new Date("2025-06-06"),
 		providers: [
@@ -5557,6 +5792,7 @@ export const alibabaModels = [
 		description:
 			"Lightweight Qwen3 cross-encoder reranker with 32K context for latency-sensitive search and RAG applications. Fast scoring at minimal cost. 0.6B size.",
 		family: "alibaba",
+		openWeights: true,
 		output: ["rerank"],
 		releasedAt: new Date("2025-06-06"),
 		providers: [

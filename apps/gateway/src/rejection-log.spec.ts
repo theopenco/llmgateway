@@ -7,6 +7,7 @@ import { orgInflightKey } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { RATE_LIMIT_LOG_SAMPLE_SIZE } from "./lib/client-error-log.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
 
@@ -221,6 +222,32 @@ describe("gateway rejection logs", () => {
 			requestedModel: "unknown",
 			errorDetails: { statusCode: 429 },
 		});
+	});
+
+	test("samples repeated rate limit rejections per API key", async () => {
+		vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
+		vi.stubEnv("GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM", "1");
+		await redisClient.zadd(
+			"rate_limit:org_path:org-id:chat_completions",
+			Date.now(),
+			"previous-request",
+		);
+		const attempts = RATE_LIMIT_LOG_SAMPLE_SIZE + 5;
+		for (let i = 0; i < attempts; i++) {
+			const response = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers,
+				body: JSON.stringify(body),
+			});
+			expect(response.status).toBe(429);
+		}
+		const logs = await waitForLogs(RATE_LIMIT_LOG_SAMPLE_SIZE);
+		await processLogQueue();
+		expect(await db.query.log.findMany()).toHaveLength(logs.length);
+		expect(logs).toHaveLength(RATE_LIMIT_LOG_SAMPLE_SIZE);
+		expect(logs.every((log) => log.errorDetails?.statusCode === 429)).toBe(
+			true,
+		);
 	});
 
 	test("logs organization concurrency limits without consuming the body", async () => {
