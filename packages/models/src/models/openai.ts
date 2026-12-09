@@ -796,6 +796,7 @@ export const openaiModels = [
 			{
 				providerId: "together-ai",
 				externalId: "openai/gpt-oss-120b",
+				deactivatedAt: new Date("2026-12-09"),
 				inputPrice: "0.15e-6",
 				outputPrice: "0.6e-6",
 				requestPrice: "0",
