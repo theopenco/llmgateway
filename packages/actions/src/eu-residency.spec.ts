@@ -151,6 +151,10 @@ describe("isEuResidentUpstreamUrl", () => {
 		// Provider-level EU location (PROVIDER_INFERENCE_LOCATIONS).
 		"https://inference.hetzner.com/v1/chat/completions",
 		"https://inference.hetzner.com/v1/embeddings",
+		// Mistral's default (EEA) host: chat, FIM and OCR.
+		"https://api.mistral.ai/v1/chat/completions",
+		"https://api.mistral.ai/v1/fim/completions",
+		"https://api.mistral.ai/v1/ocr",
 	])("accepts %s", (url) => {
 		expect(isEuResidentUpstreamUrl(url)).toBe(true);
 	});
@@ -176,6 +180,12 @@ describe("isEuResidentUpstreamUrl", () => {
 		// Plain HTTP and junk.
 		"http://bedrock-runtime.eu-central-1.amazonaws.com/model/anthropic.claude/converse",
 		"http://inference.hetzner.com/v1/chat/completions",
+		"http://api.mistral.ai/v1/chat/completions",
+		// Mistral's US endpoint and any other Mistral host.
+		"https://api.us.mistral.ai/v1/chat/completions",
+		"https://codestral.mistral.ai/v1/fim/completions",
+		"https://mistral.ai/v1/chat/completions",
+		"https://api.mistral.ai.example.com/v1/chat/completions",
 		"not a url",
 	])("rejects %s", (url) => {
 		expect(isEuResidentUpstreamUrl(url)).toBe(false);

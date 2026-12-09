@@ -178,6 +178,8 @@ describe("getInferenceLocation", () => {
 		["vertex-anthropic", "europe-west1", "eu"],
 		["hetzner", undefined, "eu"],
 		["hetzner", null, "eu"],
+		["mistral", undefined, "eu"],
+		["mistral", null, "eu"],
 	])("%s:%s is %s", (providerId, region, location) => {
 		expect(getInferenceLocation(providerId, region)).toBe(location);
 	});
@@ -189,8 +191,10 @@ describe("getInferenceLocation", () => {
 		expect(getInferenceLocation("openai", "eu")).toBe("global");
 		expect(getInferenceLocation("unknown-provider", "eu")).toBe("global");
 		expect(getInferenceLocation("aws-bedrock", "toString")).toBe("global");
-		expect(getInferenceLocation("mistral")).toBe("global");
 		expect(getInferenceLocation("openai", null)).toBe("global");
+		// A region on a fixed-location provider is another deployment.
+		expect(getInferenceLocation("mistral", "au")).toBe("global");
+		expect(getInferenceLocation("hetzner", "us")).toBe("global");
 		expect(getInferenceLocation("unknown-provider")).toBe("global");
 		expect(getInferenceLocation("toString")).toBe("global");
 	});
@@ -236,6 +240,15 @@ describe("getCredentialInferenceLocation", () => {
 		).toBe("eu");
 	});
 
+	it("reports Mistral keys as eu, customer keys included", () => {
+		expect(
+			getCredentialInferenceLocation("mistral", null, { source: "byok" }),
+		).toBe("eu");
+		expect(
+			getCredentialInferenceLocation("mistral", null, { source: "platform" }),
+		).toBe("eu");
+	});
+
 	it("follows the region for other providers' customer keys", () => {
 		expect(
 			getCredentialInferenceLocation("aws-bedrock", "eu-central-1", {
@@ -259,8 +272,9 @@ describe("helpers", () => {
 		).toBe(false);
 		expect(isEuEligibleMapping({ providerId: "aws-bedrock" })).toBe(false);
 		expect(isEuEligibleMapping({ providerId: "mistral", region: null })).toBe(
-			false,
+			true,
 		);
+		expect(isEuEligibleMapping({ providerId: "openai" })).toBe(false);
 		expect(isEuEligibleMapping({ providerId: "hetzner" })).toBe(true);
 	});
 
