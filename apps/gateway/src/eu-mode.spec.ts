@@ -46,7 +46,7 @@ describe("EU gateway mode", () => {
 				if (
 					!hetzner &&
 					!hostname.endsWith(".amazonaws.com") &&
-					!hostname.endsWith("googleapis.com") &&
+					!hostname.endsWith(".googleapis.com") &&
 					!hostname.endsWith(".example.com")
 				) {
 					return await realFetch(input, init);
