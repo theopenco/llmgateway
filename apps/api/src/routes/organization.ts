@@ -93,6 +93,8 @@ import {
 	CREDIT_TOP_UP_MAX_AMOUNT,
 	getBaseLimit,
 	getNextSpendTier,
+	getOrgInflightLimit,
+	getOrgMediaInflightLimit,
 	getOrgSpendTier,
 	getPlanClass,
 	isCappedOrg,
@@ -2187,6 +2189,24 @@ organization.openapi(getApiKeyLifetimeCompliance, async (c) => {
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
+const concurrencySchema = z.object({
+	requests: z.number(),
+	images: z.number(),
+	videos: z.number(),
+});
+
+function concurrencyOf(tier: {
+	inflightLimit: number;
+	imageInflightLimit: number;
+	videoInflightLimit: number;
+}): z.infer<typeof concurrencySchema> {
+	return {
+		requests: tier.inflightLimit,
+		images: tier.imageInflightLimit,
+		videos: tier.videoInflightLimit,
+	};
+}
+
 const getOrganizationLimits = createRoute({
 	method: "get",
 	path: "/{id}/limits",
@@ -2211,6 +2231,9 @@ const getOrganizationLimits = createRoute({
 						plan: z.string(),
 						accountAgeDays: z.number(),
 						lifetimeSpendUsd: z.number(),
+						// Concurrent in-flight requests: all inference, and the
+						// image/video sub-budgets. 0 means unlimited.
+						concurrency: concurrencySchema,
 						tier: z.object({
 							tier: z.number(),
 							rpmMultiplier: z.number(),
@@ -2238,6 +2261,7 @@ const getOrganizationLimits = createRoute({
 								dailyCapUsd: z.number(),
 								monthlyCapUsd: z.number(),
 								topUpDailyCapUsd: z.number(),
+								concurrency: concurrencySchema,
 								ageDaysRequired: z.number(),
 								spendUsdRequired: z.number(),
 								daysUntilQualify: z.number(),
@@ -2315,6 +2339,16 @@ organization.openapi(getOrganizationLimits, async (c) => {
 		(now - new Date(org.createdAt).getTime()) / 86_400_000,
 	);
 
+	// Only regular orgs follow the tier ladder; dev, chat and enterprise are flat.
+	const tieredConcurrency = planClass === "regular" && !enterprise;
+	const concurrency = tieredConcurrency
+		? concurrencyOf(tier)
+		: {
+				requests: getOrgInflightLimit(planClass, enterprise),
+				images: getOrgMediaInflightLimit("images", planClass, enterprise),
+				videos: getOrgMediaInflightLimit("videos", planClass, enterprise),
+			};
+
 	// Entries sharing a key (the AI SDK spec-version prefixes) share one bucket
 	// — show them once.
 	const uniquePathConfigs = PATH_RATE_LIMITS.filter(
@@ -2365,6 +2399,7 @@ organization.openapi(getOrganizationLimits, async (c) => {
 		plan: org.plan,
 		accountAgeDays,
 		lifetimeSpendUsd: round2(lifetimeSpendUsd),
+		concurrency,
 		tier: {
 			tier: tier.tier,
 			rpmMultiplier: tier.rpmMultiplier,
@@ -2384,6 +2419,7 @@ organization.openapi(getOrganizationLimits, async (c) => {
 					dailyCapUsd: nextTier.dailyCapUsd,
 					monthlyCapUsd: nextTier.monthlyCapUsd,
 					topUpDailyCapUsd: nextTier.topUpDailyCapUsd,
+					concurrency: concurrencyOf(nextTier),
 					ageDaysRequired: nextTier.ageDaysRequired,
 					spendUsdRequired: nextTier.spendUsdRequired,
 					daysUntilQualify: nextTier.daysUntilQualify,

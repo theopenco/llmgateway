@@ -28,6 +28,7 @@ import {
 } from "@/lib/model-comparisons";
 import { buildFaqSchema } from "@/lib/model-faq";
 import { pageTitle } from "@/lib/page-title";
+import { safeDecodeURIComponent } from "@/lib/route-params";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
 
@@ -127,7 +128,10 @@ function specRows(
 }
 
 function resolvePair(pairParam: string) {
-	const slug = decodeURIComponent(pairParam);
+	const slug = safeDecodeURIComponent(pairParam);
+	if (slug === null) {
+		return null;
+	}
 	const pair = parseComparisonSlug(slug);
 	if (!pair) {
 		return null;

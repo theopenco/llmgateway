@@ -59,7 +59,7 @@ export const bytedanceModels = [
 		id: "seed-1-6-flash-250715",
 		name: "Seed 1.6 Flash (250715)",
 		description:
-			"ByteDance Seed 1.6 Flash - faster, cost-effective vision model released July 15, 2025",
+			"ByteDance Seed 1.6 Flash, a faster, cost-effective vision model",
 		family: "bytedance",
 		releasedAt: new Date("2025-07-26"),
 		providers: [
@@ -86,7 +86,7 @@ export const bytedanceModels = [
 		id: "seed-1-8-251228",
 		name: "Seed 1.8 (251228)",
 		description:
-			"ByteDance Seed 1.8 advanced vision model released December 28, 2025 with enhanced capabilities",
+			"ByteDance Seed 1.8 advanced vision model with enhanced agentic capabilities",
 		family: "bytedance",
 		releasedAt: new Date("2025-12-18"),
 		providers: [
@@ -194,6 +194,8 @@ export const bytedanceModels = [
 					default_with_video: "6.4e-6",
 					"1080p_without_video": "11.7e-6",
 					"1080p_with_video": "7e-6",
+					"4k_without_video": "4.7e-6",
+					"4k_with_video": "2.9e-6",
 				},
 				inputPrice: undefined,
 				outputPrice: undefined,
@@ -205,6 +207,8 @@ export const bytedanceModels = [
 					"480p_video": "0.10280025",
 					"1080p_audio": "0.56862",
 					"1080p_video": "0.56862",
+					"4k_audio": "0.91368",
+					"4k_video": "0.91368",
 				},
 				contextSize: 2000,
 				maxOutput: 1,
@@ -221,6 +225,8 @@ export const bytedanceModels = [
 					"720x1280",
 					"1920x1080",
 					"1080x1920",
+					"3840x2160",
+					"2160x3840",
 				],
 				supportedVideoDurationsSeconds: [
 					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
@@ -228,6 +234,7 @@ export const bytedanceModels = [
 				],
 				supportsVideoAudio: true,
 				supportsVideoWithoutAudio: true,
+				supportsVideoDraft: true,
 			},
 		],
 	},

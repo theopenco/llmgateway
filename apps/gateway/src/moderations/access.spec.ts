@@ -96,6 +96,7 @@ vi.mock("@llmgateway/actions", () => ({
 	getProviderDefaultBaseUrl: vi.fn(),
 	getProviderHeaders: vi.fn(),
 	getUpstreamRequestId: vi.fn(() => null),
+	isEuGatewayMode: vi.fn(() => false),
 	readProviderKey: vi.fn(),
 }));
 vi.mock("@llmgateway/db", () => ({ shortid: () => "request-id" }));

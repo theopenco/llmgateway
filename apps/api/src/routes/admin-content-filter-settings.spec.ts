@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
-import { getContentFilterSettings } from "@/lib/content-filter-settings.js";
+import {
+	getContentFilterSettings,
+	getEuContentFilterSettings,
+} from "@/lib/content-filter-settings.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
+import { db } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
+import { EU_CONTENT_FILTER_SETTING_ID } from "@llmgateway/shared";
 
 const originalAdminEmails = process.env.ADMIN_FULL_ACCESS_EMAILS;
 
@@ -246,5 +251,121 @@ describe("admin content filter settings", () => {
 		expect(rate.status).toBe(400);
 
 		expect((await getContentFilterSettings()).providerIds).toEqual([]);
+	});
+
+	describe("EU settings", () => {
+		const saveEu = (body: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter/eu", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+
+		test("default to off with the internal classifier only", async () => {
+			const res = await app.request("/admin/settings/content-filter/eu", {
+				headers: { Cookie: cookie },
+			});
+			expect(res.status).toBe(200);
+			const body = await res.json();
+			expect(body).toMatchObject({
+				enabled: false,
+				classifier: "internal",
+				shadowClassifiers: [],
+				moderateImages: false,
+				preserveFlaggedPayloads: false,
+				preserveFlaggedPayloadsEnterprise: false,
+			});
+			expect(body.providers).toHaveLength(providers.length);
+		});
+
+		test("requires authentication", async () => {
+			const res = await app.request("/admin/settings/content-filter/eu");
+			expect(res.status).toBe(401);
+		});
+
+		test("round-trip, normalized, without touching the US settings", async () => {
+			const res = await saveEu({
+				enabled: true,
+				providerIds: ["mistral", "mistral"],
+				sampleRatePercent: 40,
+				enforce: true,
+				enforceProviderIds: ["mistral"],
+				internalScope: "latest_turn",
+				moderateEmbeddings: true,
+				blockGroups: ["csam"],
+				// Not accepted for the EU: dropped, then forced.
+				classifier: "openai",
+				shadowClassifiers: ["jev"],
+				moderateImages: true,
+				preserveFlaggedPayloads: true,
+			});
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				enabled: true,
+				sampleRatePercent: 40,
+				enforce: true,
+				internalScope: "latest_turn",
+				moderateEmbeddings: true,
+				blockGroups: ["csam"],
+				classifier: "internal",
+				shadowClassifiers: [],
+				moderateImages: false,
+				preserveFlaggedPayloads: false,
+			});
+
+			const stored = await db.query.systemSetting.findFirst({
+				where: { id: EU_CONTENT_FILTER_SETTING_ID },
+			});
+			expect(stored?.enabled).toBe(true);
+			expect(JSON.parse(stored!.value!)).toMatchObject({
+				providerIds: ["mistral"],
+				enforceProviderIds: ["mistral"],
+				classifier: "internal",
+				shadowClassifiers: [],
+				moderateImages: false,
+				preserveFlaggedPayloads: false,
+				preserveFlaggedPayloadsEnterprise: false,
+			});
+			expect(await getEuContentFilterSettings()).toMatchObject({
+				providerIds: ["mistral"],
+				sampleRatePercent: 40,
+			});
+			// The US row is separate.
+			expect(await getContentFilterSettings()).toMatchObject({
+				enabled: true,
+				providerIds: [],
+				classifier: "openai",
+			});
+
+			// Omitted fields keep the stored value.
+			expect((await saveEu({ sampleRatePercent: 10 })).status).toBe(200);
+			expect(await getEuContentFilterSettings()).toMatchObject({
+				enabled: true,
+				providerIds: ["mistral"],
+				sampleRatePercent: 10,
+			});
+		});
+
+		test("concurrent saves of different fields both persist", async () => {
+			const results = await Promise.all([
+				saveEu({ enabled: true }),
+				saveEu({ sampleRatePercent: 10 }),
+				saveEu({ moderateEmbeddings: true }),
+			]);
+			expect(results.map((res) => res.status)).toEqual([200, 200, 200]);
+			expect(await getEuContentFilterSettings()).toMatchObject({
+				enabled: true,
+				sampleRatePercent: 10,
+				moderateEmbeddings: true,
+			});
+		});
+
+		test("rejects unknown providers and out-of-range rates", async () => {
+			expect((await saveEu({ providerIds: ["not-a-provider"] })).status).toBe(
+				400,
+			);
+			expect((await saveEu({ sampleRatePercent: 101 })).status).toBe(400);
+			expect((await getEuContentFilterSettings()).providerIds).toEqual([]);
+		});
 	});
 });

@@ -7,6 +7,7 @@ export const reflectionModels = [
 		description:
 			"Reflection's open-weight reasoning MoE model (501B total, 23B active) for coding and long-horizon agentic workflows, with a 1M-token context window.",
 		family: "reflection",
+		openWeights: true,
 		releasedAt: new Date("2026-10-16"),
 		providers: [
 			{
