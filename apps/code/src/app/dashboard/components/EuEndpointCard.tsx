@@ -17,7 +17,7 @@ const BASE_URLS = [
 	},
 	{
 		label: "OpenAI-compatible",
-		hint: "OpenCode, Cline, Autohand",
+		hint: "Tools that read OPENAI_BASE_URL",
 		envKey: "OPENAI_BASE_URL",
 		value: `https://${EU_HOST}/v1`,
 	},
@@ -101,8 +101,17 @@ export default function EuEndpointCard() {
 				))}
 			</div>
 			<p className="mt-3 text-xs text-muted-foreground">
-				Only models with an EU deployment are served there, such as Claude,
-				Gemini, GLM, Kimi, Qwen and Mistral; GPT models are not.
+				OpenCode, Cline and Kilo Code take the base URL in their provider
+				settings instead; their{" "}
+				<a
+					href={`${docsUrl}/guides`}
+					target="_blank"
+					rel="noopener noreferrer"
+					className="underline underline-offset-2 hover:text-foreground"
+				>
+					setup guides
+				</a>{" "}
+				show where. Only models with an EU deployment are served there.
 			</p>
 		</section>
 	);

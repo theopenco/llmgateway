@@ -58,19 +58,9 @@ x-llmgateway-data-region: eu
 
 ## Models
 
-The EU endpoint routes only to deployments in EU regions, so it serves the DevPass models that have one, including:
+The EU endpoint routes only to deployments in EU regions, so it serves only the DevPass models that have one. Browse them on the [models page](https://llmgateway.io/models?region=eu). Mistral deployments run in the European Economic Area (EEA), which may include Norway.
 
-| Family               | Served from                                       |
-| -------------------- | ------------------------------------------------- |
-| Claude               | AWS Bedrock and Google Vertex AI in EU regions    |
-| Gemini               | Google Vertex AI in EU regions                    |
-| GLM                  | Hetzner, Mistral and Alibaba Cloud in the EU      |
-| Kimi, Qwen, DeepSeek | Alibaba Cloud Frankfurt; some DeepSeek on Mistral |
-| Mistral              | Mistral in the EEA                                |
-
-GPT models, and with them Codex's default models, have no EU deployment. Browse the full list on the [models page](https://llmgateway.io/models?region=eu).
-
-A model without an EU deployment is never sent outside the EU. The request fails with HTTP `400` and `code: "model_not_available_in_region"`; switch to a model from the list or send that request to `api.llmgateway.io`.
+A model without an EU deployment is never sent outside the EU. The request fails with HTTP `400` and `code: "model_not_available_in_region"`; switch to a model from the models page or send that request to `api.llmgateway.io`.
 
 ## What stays the same
 
@@ -80,7 +70,8 @@ A model without an EU deployment is never sent outside the EU. The request fails
 
 ## What is different
 
-- **No content is stored.** Requests are logged as metadata only; prompts and responses are not kept.
+- **Request logs hold metadata only.** Prompts and responses are not kept in request logs, even if your organization retains data on `api.llmgateway.io`.
+- **Responses API storage stays in the EU.** Requests to `/v1/responses` store their input, output and response record in the EU for 30 days so that `previous_response_id` works. Send `"store": false` to opt out.
 - **Gateway-run web search is not available.** A web search tool on a model that cannot search natively is rejected with `endpoint_not_available_in_region`.
 - **Rate limits are counted per endpoint.**
 
