@@ -20,6 +20,12 @@ export function isLongErrorResponse(text: string): boolean {
  */
 export function ErrorResponseText({ text }: { text: string }) {
 	const [expanded, setExpanded] = useState(false);
+	// A reused row that receives a different response starts collapsed again.
+	const [shownText, setShownText] = useState(text);
+	if (shownText !== text) {
+		setShownText(text);
+		setExpanded(false);
+	}
 	const long = isLongErrorResponse(text);
 	const collapsed = long && !expanded;
 	return (
