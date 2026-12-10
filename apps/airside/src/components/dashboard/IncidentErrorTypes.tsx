@@ -4,6 +4,7 @@ import { keepPreviousData } from "@tanstack/react-query";
 import Link from "next/link";
 import { useState } from "react";
 
+import { ErrorResponseText } from "@/components/dashboard/ErrorResponseText";
 import {
 	ClassificationBadge,
 	IncidentsTableSkeleton,
@@ -76,9 +77,7 @@ function ErrorTypeItem({
 				</span>
 			</div>
 			{error.responseText ? (
-				<pre className="bg-muted/40 text-muted-foreground mt-2 max-h-40 overflow-auto rounded p-2 text-xs break-words whitespace-pre-wrap">
-					{error.responseText}
-				</pre>
+				<ErrorResponseText text={error.responseText} />
 			) : null}
 			{error.cause ? (
 				<p className="text-muted-foreground mt-1 text-xs">

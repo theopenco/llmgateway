@@ -11,6 +11,7 @@ import {
 import Link from "next/link";
 import { Fragment, useState } from "react";
 
+import { ErrorResponseText } from "@/components/error-response-text";
 import { ErrorShapeTimeline } from "@/components/error-shape-timeline";
 import { useFilterNavigation } from "@/components/filter-navigation";
 import { Badge } from "@/components/ui/badge";
@@ -245,11 +246,7 @@ function ErrorShapeItem({
 					<ErrorShapeTimeline timeline={timeline} buckets={error.buckets} />
 				</div>
 			)}
-			{error.responseText && (
-				<pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-muted/40 p-2 text-xs text-muted-foreground">
-					{error.responseText}
-				</pre>
-			)}
+			{error.responseText && <ErrorResponseText text={error.responseText} />}
 			{error.cause && (
 				<p className="mt-1 text-xs text-muted-foreground">
 					Cause: {error.cause}

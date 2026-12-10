@@ -5,6 +5,7 @@ import { BarChart3, Loader2 } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 
+import { ErrorResponseText } from "@/components/error-response-text";
 import { ErrorShapeTimeline } from "@/components/error-shape-timeline";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -123,11 +124,7 @@ export function ErrorTypeItem({
 					{error.models.length} model{error.models.length === 1 ? "" : "s"}
 				</span>
 			</div>
-			{error.responseText && (
-				<pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-muted/40 p-2 text-xs text-muted-foreground">
-					{error.responseText}
-				</pre>
-			)}
+			{error.responseText && <ErrorResponseText text={error.responseText} />}
 			{error.cause && (
 				<p className="mt-1 text-xs text-muted-foreground">
 					Cause: {error.cause}

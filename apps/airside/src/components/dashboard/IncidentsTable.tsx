@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { Fragment, useState } from "react";
 
+import { ErrorResponseText } from "@/components/dashboard/ErrorResponseText";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -224,9 +225,7 @@ function ErrorDetails({
 									</span>
 								</div>
 								{error.responseText ? (
-									<pre className="bg-muted/40 text-muted-foreground mt-2 max-h-40 overflow-auto rounded p-2 text-xs break-words whitespace-pre-wrap">
-										{error.responseText}
-									</pre>
+									<ErrorResponseText text={error.responseText} />
 								) : null}
 								{error.cause ? (
 									<p className="text-muted-foreground mt-1 text-xs">
