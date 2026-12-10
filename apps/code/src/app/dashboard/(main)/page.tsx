@@ -25,6 +25,9 @@ const CodingAgents = dynamic(
 const QuickStart = dynamic(
 	() => import("@/app/dashboard/components/QuickStart"),
 );
+const EuEndpointCard = dynamic(
+	() => import("@/app/dashboard/components/EuEndpointCard"),
+);
 const CapHitResetOfferDialog = dynamic(
 	() => import("@/app/dashboard/components/CapHitResetOfferDialog"),
 );
@@ -179,6 +182,9 @@ export default function OverviewPage() {
 					)}
 				</div>
 			</div>
+
+			{/* Same key on eu.llmgateway.io */}
+			<EuEndpointCard />
 
 			{/* Coding Agents */}
 			{devPlanStatus.organizationId && (
