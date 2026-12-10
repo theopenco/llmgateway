@@ -208,8 +208,8 @@ describe("dynamic routes request path", () => {
 					],
 					else: "basic",
 				},
-				modelNode("premium", "gpt-4o-mini"),
-				modelNode("basic", "gpt-5-nano"),
+				modelNode("premium", "gpt-5.5", ["openai"]),
+				modelNode("basic", "gpt-5.4-mini"),
 			],
 		} as DynamicRouteGraph);
 
@@ -223,7 +223,7 @@ describe("dynamic routes request path", () => {
 		);
 		expect(premium.status).toBe(200);
 		const premiumJson = await premium.json();
-		expect(premiumJson.metadata.used_model).toBe("gpt-4o-mini");
+		expect(premiumJson.metadata.used_model).toBe("gpt-5.5");
 		expect(premiumJson.metadata.requested_model).toBe(`dynamic/${routeName}`);
 
 		const basic = await chatCompletion(token, {
@@ -231,12 +231,12 @@ describe("dynamic routes request path", () => {
 			messages: [{ role: "user", content: "hi cond basic" }],
 		});
 		expect(basic.status).toBe(200);
-		expect((await basic.json()).metadata.used_model).toBe("gpt-5-nano");
+		expect((await basic.json()).metadata.used_model).toBe("gpt-5.4-mini");
 
 		// The log's routing metadata records the route and the evaluation path.
 		await waitForLogs(2);
 		const logs = await db.query.log.findMany({});
-		const premiumLog = logs.find((l) => l.usedModel.includes("gpt-4o-mini"));
+		const premiumLog = logs.find((l) => l.usedModel.includes("gpt-5.5"));
 		const dynamicRouteMeta = (
 			premiumLog?.routingMetadata as {
 				dynamicRoute?: { name: string; version: number; path: string[] };
@@ -249,8 +249,8 @@ describe("dynamic routes request path", () => {
 		});
 
 		// The cheap branch is priced against the priciest model in the route.
-		const basicLog = logs.find((l) => l.usedModel.includes("gpt-5-nano"));
-		expect(basicLog?.routingBaselineModel).toMatch(/\/gpt-4o-mini$/);
+		const basicLog = logs.find((l) => l.usedModel.includes("gpt-5.4-mini"));
+		expect(basicLog?.routingBaselineModel).toMatch(/\/gpt-5\.5$/);
 		expect(Number(basicLog?.routingBaselineCost)).toBeGreaterThan(
 			Number(basicLog?.cost),
 		);
@@ -277,7 +277,7 @@ describe("dynamic routes request path", () => {
 					else: "stable",
 				},
 				modelNode("beta", "gpt-4o-mini"),
-				modelNode("stable", "gpt-5-nano"),
+				modelNode("stable", "gpt-5.4-mini"),
 			],
 		} as DynamicRouteGraph);
 
@@ -294,7 +294,7 @@ describe("dynamic routes request path", () => {
 			messages: [{ role: "user", content: "hi body stable" }],
 		});
 		expect(stable.status).toBe(200);
-		expect((await stable.json()).metadata.used_model).toBe("gpt-5-nano");
+		expect((await stable.json()).metadata.used_model).toBe("gpt-5.4-mini");
 	});
 
 	test("model-node provider restriction overrides natural routing", async () => {
@@ -461,7 +461,7 @@ describe("dynamic routes request path", () => {
 					],
 				},
 				modelNode("a", "gpt-4o-mini"),
-				modelNode("b", "gpt-5-nano"),
+				modelNode("b", "gpt-5.4-mini"),
 			],
 		} as DynamicRouteGraph);
 
