@@ -5,7 +5,6 @@ import { BarChart3, Loader2 } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 
-import { ErrorResponseText } from "@/components/error-response-text";
 import { ErrorShapeTimeline } from "@/components/error-shape-timeline";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,6 +24,7 @@ import {
 import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
+import { ErrorResponseText } from "@llmgateway/shared/components";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { ErrorTimeline } from "@/components/error-shape-timeline";

@@ -8,7 +8,6 @@ import {
 } from "lucide-react";
 import { Fragment, useState } from "react";
 
-import { ErrorResponseText } from "@/components/dashboard/ErrorResponseText";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -25,6 +24,7 @@ import { formatCompact, formatPercent } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 import { ERROR_CLASSIFICATIONS } from "@llmgateway/shared";
+import { ErrorResponseText } from "@llmgateway/shared/components";
 
 import type { paths } from "@/lib/api/v1";
 

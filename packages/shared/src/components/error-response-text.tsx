@@ -3,10 +3,16 @@
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { useState } from "react";
 
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 const PREVIEW_CHARS = 240;
 const PREVIEW_LINES = 4;
+
+/** Whether an error's response excerpt is long enough to roll up. */
+export function isLongErrorResponse(text: string): boolean {
+	return text.length > PREVIEW_CHARS || text.split("\n").length > PREVIEW_LINES;
+}
 
 /**
  * An error's response excerpt, rolled up to a short preview when it is long
@@ -14,14 +20,13 @@ const PREVIEW_LINES = 4;
  */
 export function ErrorResponseText({ text }: { text: string }) {
 	const [expanded, setExpanded] = useState(false);
-	const long =
-		text.length > PREVIEW_CHARS || text.split("\n").length > PREVIEW_LINES;
+	const long = isLongErrorResponse(text);
 	const collapsed = long && !expanded;
 	return (
 		<div className="mt-2">
 			<pre
 				className={cn(
-					"bg-muted/40 text-muted-foreground rounded p-2 text-xs break-words whitespace-pre-wrap",
+					"whitespace-pre-wrap break-words rounded bg-muted/40 p-2 text-xs text-muted-foreground",
 					collapsed
 						? "max-h-16 overflow-hidden [mask-image:linear-gradient(to_bottom,black_50%,transparent)]"
 						: "max-h-96 overflow-auto",
@@ -29,10 +34,12 @@ export function ErrorResponseText({ text }: { text: string }) {
 			>
 				{text}
 			</pre>
-			{long ? (
-				<button
+			{long && (
+				<Button
 					type="button"
-					className="text-primary mt-1 inline-flex items-center gap-1 text-xs hover:underline"
+					size="sm"
+					variant="ghost"
+					className="mt-1 h-7 px-2 text-xs"
 					aria-expanded={expanded}
 					onClick={() => setExpanded(!expanded)}
 				>
@@ -42,8 +49,8 @@ export function ErrorResponseText({ text }: { text: string }) {
 						<ChevronDown className="h-3.5 w-3.5" />
 					)}
 					{expanded ? "Collapse response" : "Show full response"}
-				</button>
-			) : null}
+				</Button>
+			)}
 		</div>
 	);
 }

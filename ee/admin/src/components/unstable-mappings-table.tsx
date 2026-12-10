@@ -11,7 +11,6 @@ import {
 import Link from "next/link";
 import { Fragment, useState } from "react";
 
-import { ErrorResponseText } from "@/components/error-response-text";
 import { ErrorShapeTimeline } from "@/components/error-shape-timeline";
 import { useFilterNavigation } from "@/components/filter-navigation";
 import { Badge } from "@/components/ui/badge";
@@ -28,6 +27,7 @@ import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
 import { ERROR_CLASSIFICATIONS, getProviderIcon } from "@llmgateway/shared";
+import { ErrorResponseText } from "@llmgateway/shared/components";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { ErrorTimeline } from "@/components/error-shape-timeline";

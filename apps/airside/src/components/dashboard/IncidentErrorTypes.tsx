@@ -4,7 +4,6 @@ import { keepPreviousData } from "@tanstack/react-query";
 import Link from "next/link";
 import { useState } from "react";
 
-import { ErrorResponseText } from "@/components/dashboard/ErrorResponseText";
 import {
 	ClassificationBadge,
 	IncidentsTableSkeleton,
@@ -23,6 +22,8 @@ import {
 import { useApi } from "@/lib/fetch-client";
 import { formatCompact } from "@/lib/format";
 import { cn } from "@/lib/utils";
+
+import { ErrorResponseText } from "@llmgateway/shared/components";
 
 import type { paths } from "@/lib/api/v1";
 

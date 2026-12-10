@@ -524,8 +524,16 @@ describe("admin unstable mappings", () => {
 			hasError: true,
 			statusCode: 502,
 			responseText: page(
-				"2025-12-10T05:11:32.123Z",
-				"Wed, 10 Dec 2025 15:11:32 GMT",
+				"2025-12-10T23:59:59.123Z",
+				"Wed, 10 Dec 2025 23:59:59 GMT",
+			),
+		});
+		await seedLog({
+			hasError: true,
+			statusCode: 502,
+			responseText: page(
+				"2025-12-11 00:00:01",
+				"Thu, 11 Dec 2025 00:00:01 GMT",
 			),
 		});
 
@@ -539,8 +547,8 @@ describe("admin unstable mappings", () => {
 		};
 		expect(body.errors).toEqual([
 			expect.objectContaining({
-				responseText: page("<timestamp>", "Wed, 10 Dec <n> <time> GMT"),
-				count: 2,
+				responseText: page("<timestamp>", "<timestamp>"),
+				count: 3,
 			}),
 		]);
 	});

@@ -32,13 +32,19 @@ const VOLATILE_TOKEN_MASKS: [pattern: string, replacement: string][] = [
 	],
 	// Bare hashes, trace ids, and other long tokens with a digit.
 	["\\m(?=[A-Za-z0-9]{16})[A-Za-z]*[0-9][A-Za-z0-9]*", "<id>"],
+	// HTTP dates (`Wed, 10 Dec 2025 05:00:27 GMT`), whole so pages from either
+	// side of midnight still group together.
+	[
+		"\\m(Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9]{1,2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT\\M",
+		"<timestamp>",
+	],
 	// Dates with an optional time, e.g. `2025-12-10 05:00:27` on Cloudflare
 	// error pages; not dated model ids.
 	[
 		"(?<!-)\\m[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z?)?\\M",
 		"<timestamp>",
 	],
-	// Times of day, e.g. in HTTP dates (`Wed, 10 Dec 2025 05:00:27 GMT`).
+	// Other times of day, e.g. `05:00:27` in log lines.
 	["\\m[0-9]{1,2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?\\M", "<time>"],
 	// Standalone numbers (token counts, timestamps); not dated model ids.
 	["(?<!-)\\m[0-9]{4,}\\M", "<n>"],
