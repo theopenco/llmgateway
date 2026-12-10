@@ -19,9 +19,13 @@ export function isLongErrorResponse(text: string): boolean {
  * (e.g. an HTML error page) so a list of error types stays scannable.
  */
 export function ErrorResponseText({ text }: { text: string }) {
-	// Keyed by text so a reused row doesn't keep another response expanded.
-	const [expandedText, setExpandedText] = useState<string | null>(null);
-	const expanded = expandedText === text;
+	const [expanded, setExpanded] = useState(false);
+	// A reused row that receives a different response starts collapsed again.
+	const [shownText, setShownText] = useState(text);
+	if (shownText !== text) {
+		setShownText(text);
+		setExpanded(false);
+	}
 	const long = isLongErrorResponse(text);
 	const collapsed = long && !expanded;
 	return (
@@ -43,7 +47,7 @@ export function ErrorResponseText({ text }: { text: string }) {
 					variant="ghost"
 					className="mt-1 h-7 px-2 text-xs"
 					aria-expanded={expanded}
-					onClick={() => setExpandedText(expanded ? null : text)}
+					onClick={() => setExpanded(!expanded)}
 				>
 					{expanded ? (
 						<ChevronUp className="h-3.5 w-3.5" />
