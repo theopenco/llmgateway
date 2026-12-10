@@ -351,12 +351,19 @@ const anthropicRequestSchema = z.object({
 			effort: z
 				.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
 				.optional(),
+			format: z
+				.object({
+					type: z.string(),
+					schema: z.record(z.string(), z.any()).optional(),
+				})
+				.passthrough()
+				.nullish(),
 		})
 		.passthrough()
 		.optional()
 		.openapi({
 			description:
-				"Anthropic output configuration. `effort` controls adaptive reasoning depth on Opus 4.7+ models.",
+				"Anthropic output configuration. `effort` controls adaptive reasoning depth on Opus 4.7+ models. `format` requests structured output matching a JSON schema.",
 		}),
 	safeguards: z
 		.array(z.object({ type: z.string() }).passthrough())
@@ -1317,6 +1324,17 @@ anthropic.openapi(messages, async (c) => {
 	// dropped, so a 400 here would break previously-working requests.
 	if (anthropicRequest.stop_sequences?.length) {
 		openaiRequest.stop = anthropicRequest.stop_sequences.slice(0, 4);
+	}
+
+	// Anthropic structured outputs map onto chat completions `response_format`.
+	// `strict` stays unset: OpenAI strict mode rejects schemas with optional
+	// properties, which Anthropic accepts.
+	const outputFormat = anthropicRequest.output_config?.format;
+	if (outputFormat?.type === "json_schema" && outputFormat.schema) {
+		openaiRequest.response_format = {
+			type: "json_schema",
+			json_schema: { name: "response", schema: outputFormat.schema },
+		};
 	}
 
 	// Translate Anthropic reasoning controls (extended `thinking` and adaptive
