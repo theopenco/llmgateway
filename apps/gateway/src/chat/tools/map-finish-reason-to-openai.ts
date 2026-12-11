@@ -37,6 +37,18 @@ export function mapFinishReasonToOpenai(
 		return "length";
 	}
 
+	// Mistral stops with `model_length` and Z.ai (direct or through Novita) with
+	// `sensitive`. The provider parsers already map them, but `chat.ts` keeps the
+	// raw upstream reason for logging and passes it here for the final chunk
+	// of a healed JSON stream, so map them here as well.
+	if (finishReason === "model_length") {
+		return "length";
+	}
+
+	if (finishReason === "sensitive") {
+		return "content_filter";
+	}
+
 	switch (finishReason) {
 		case "stop":
 		case "length":

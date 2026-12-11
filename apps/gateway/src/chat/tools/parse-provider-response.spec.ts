@@ -1299,6 +1299,32 @@ describe("parseProviderResponse", () => {
 		});
 	});
 
+	describe("mistral finish reason mapping", () => {
+		it("maps 'model_length' finish reason to 'length'", () => {
+			const json = {
+				choices: [
+					{
+						message: { content: "Hello", role: "assistant" },
+						finish_reason: "model_length",
+					},
+				],
+				usage: {
+					prompt_tokens: 10,
+					completion_tokens: 5,
+					total_tokens: 15,
+				},
+			};
+
+			const result = parseProviderResponse(
+				"mistral",
+				"mistral-large-latest",
+				json,
+			);
+
+			expect(result.finishReason).toBe("length");
+		});
+	});
+
 	describe("novita finish reason mapping", () => {
 		it("maps 'abort' finish reason to 'upstream_error'", () => {
 			const json = {
@@ -1514,6 +1540,26 @@ describe("parseProviderResponse", () => {
 	});
 
 	describe("openai-format finish reason mapping", () => {
+		it("maps 'sensitive' finish reason to 'content_filter' for zai", () => {
+			const json = {
+				choices: [
+					{
+						message: { content: "", role: "assistant" },
+						finish_reason: "sensitive",
+					},
+				],
+				usage: {
+					prompt_tokens: 10,
+					completion_tokens: 0,
+					total_tokens: 10,
+				},
+			};
+
+			const result = parseProviderResponse("zai", "glm-5.2", json);
+
+			expect(result.finishReason).toBe("content_filter");
+		});
+
 		it("maps 'abort' finish reason to 'upstream_error' for minimax", () => {
 			const json = {
 				choices: [

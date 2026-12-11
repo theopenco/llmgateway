@@ -801,6 +801,10 @@ export function parseProviderResponse(
 				finishReason = "upstream_error";
 			} else if (finishReason === "tool_use") {
 				finishReason = "tool_calls";
+			} else if (finishReason === "model_length") {
+				finishReason = "length";
+			} else if (finishReason === "sensitive") {
+				finishReason = "content_filter";
 			}
 
 			// Extract tool calls from Mistral/Novita format (same as OpenAI)
@@ -1553,6 +1557,10 @@ export function parseProviderResponse(
 					finishReason = "upstream_error";
 				} else if (finishReason === "tool_use") {
 					finishReason = "tool_calls";
+				} else if (finishReason === "model_length") {
+					finishReason = "length";
+				} else if (finishReason === "sensitive") {
+					finishReason = "content_filter";
 				}
 
 				// ZAI-specific fix for incorrect finish_reason in tool response scenarios
