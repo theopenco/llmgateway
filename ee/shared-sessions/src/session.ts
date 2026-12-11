@@ -20,7 +20,6 @@ import {
 
 import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 
-const MAX_SESSION_ID_CHARS = 256;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** One request of a coding-agent session that shared sessions apply to. */
@@ -45,11 +44,7 @@ export function createSharedSessionRequest(input: {
 	config: SharedSessionsConfig;
 	snapshot: ConversationSnapshot;
 }): SharedSessionRequest {
-	return {
-		...input,
-		sessionId: input.sessionId.slice(0, MAX_SESSION_ID_CHARS),
-		id: sharedSessionId(input.ownerId, input.sessionId),
-	};
+	return { ...input, id: sharedSessionId(input.ownerId, input.sessionId) };
 }
 
 /**
@@ -105,7 +100,7 @@ export async function resolveSharedSessionContext(
 			generation,
 			scope,
 			context: context ?? { text: "", sessionCount: 0 },
-			sessionIds: quoted.map((session) => session.id),
+			sessions: quoted,
 			// Never past the retention of a session it quotes.
 			ttlSeconds: Math.max(
 				1,
@@ -116,7 +111,8 @@ export async function resolveSharedSessionContext(
 			),
 		},
 	);
-	return pinned.text ? pinned : null;
+	// Without a pin the settings changed underneath: nothing is shared now.
+	return pinned?.text ? pinned : null;
 }
 
 /** Stores what a served request adds to its session. */

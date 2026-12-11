@@ -357,6 +357,7 @@ describe("shared session store", () => {
 			now,
 		});
 		expect(context?.text).toContain("almost expired");
+		expect(await pinTtl()).toBeGreaterThan(0);
 		expect(await pinTtl()).toBeLessThanOrEqual(60);
 
 		// A source past the retention is not quoted at all.
@@ -405,11 +406,24 @@ describe("shared session store", () => {
 		expect(afterDelete?.text).not.toContain("first source");
 		expect(afterDelete?.text).toContain("second source");
 
+		// Deleted and stored again under the same session id before the next
+		// turn: what was deleted stays deleted.
+		const again = await resolveSharedSessionContext(request("reader"));
+		expect(again?.text).toContain("second source");
+		await deleteSharedSession(PROJECT, sharedSessionId("alice", "source-2"));
+		await record(conversation("second source, started over"), {
+			sessionId: "source-2",
+			now: now + 1,
+		});
+		const afterRestart = await resolveSharedSessionContext(request("reader"));
+		expect(afterRestart?.text).toContain("second source, started over");
+		expect(afterRestart).not.toEqual(again);
+
 		// Pushed out of a full index.
 		for (let index = 0; index < MAX_MEMBER_SESSIONS; index++) {
 			await record(conversation(`newer ${index}`), {
 				sessionId: `newer-${index}`,
-				now: now + index,
+				now: now + 2 + index,
 			});
 		}
 		const afterEviction = await resolveSharedSessionContext(request("reader"));
@@ -478,7 +492,7 @@ describe("shared session store", () => {
 		const pin = {
 			generation: empty.generation,
 			scope: "member" as const,
-			sessionIds: [],
+			sessions: [],
 			ttlSeconds: 600,
 		};
 		const first = {
@@ -507,6 +521,66 @@ describe("shared session store", () => {
 		);
 		expect(invalidated.pin).toBeUndefined();
 		expect(invalidated.generation).not.toBe(empty.generation);
+
+		// A request that built its context before the settings changed pins
+		// nothing, and does not replace what a current one pinned.
+		const current = { text: "built for the new settings", sessionCount: 1 };
+		await writeSharedSessionContextPin(PROJECT, id, {
+			...pin,
+			generation: invalidated.generation,
+			context: current,
+		});
+		expect(
+			await writeSharedSessionContextPin(PROJECT, id, {
+				...pin,
+				context: { text: "built for the old settings", sessionCount: 4 },
+			}),
+		).toBeUndefined();
+		expect(
+			(await readSharedSessionContextPin(PROJECT, id, "member")).pin,
+		).toEqual(current);
+	});
+
+	it("a request in flight writes under the retention saved since it started", async () => {
+		const now = Date.now();
+		const metaKey = `shared_sessions:s:${PROJECT}:${sharedSessionId("alice", "session-1")}:meta`;
+		await applySharedSessionRetention(PROJECT, 1, now);
+		// Started under thirty days, finished after one day was saved.
+		await record(conversation("late answer"), { retentionDays: 30, now });
+		const ttl = await storageRedisClient.ttl(metaKey);
+		expect(ttl).toBeGreaterThan(0);
+		expect(ttl).toBeLessThanOrEqual(DAY);
+
+		// A longer retention saved later applies to the next request.
+		await applySharedSessionRetention(PROJECT, 30, now);
+		await record(conversation("late answer", "next request"), {
+			retentionDays: 30,
+			now,
+		});
+		expect(await storageRedisClient.ttl(metaKey)).toBeGreaterThan(29 * DAY);
+	});
+
+	it("keeps sessions apart whatever the length of their client id", async () => {
+		const prefix = "s".repeat(256);
+		await record(conversation("long id one"), { sessionId: `${prefix}-one` });
+		await record(conversation("long id two"), { sessionId: `${prefix}-two` });
+		const { sessions } = await listSharedSessionSummaries({
+			projectId: PROJECT,
+			limit: 10,
+		});
+		expect(sessions.map((session) => session.title).sort()).toEqual([
+			"long id one",
+			"long id two",
+		]);
+		// The copy kept for display is capped.
+		expect(sessions.every((session) => session.sessionId === prefix)).toBe(
+			true,
+		);
+
+		// A session with a long id does not start with itself.
+		const context = await resolveSharedSessionContext(request(`${prefix}-one`));
+		expect(context?.text).toContain("long id two");
+		expect(context?.text).not.toContain("long id one");
 	});
 
 	it("stores no credential a developer pasted", async () => {
