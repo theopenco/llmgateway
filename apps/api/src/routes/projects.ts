@@ -38,6 +38,7 @@ import {
 	isOrganizationAdmin,
 } from "@llmgateway/shared/organization-roles";
 import { isSmartRoutingAvailable } from "@llmgateway/shared/smart-routing";
+import { deleteSharedSessions } from "@llmgateway/shared-sessions";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderCacheControlMode } from "@llmgateway/models";
@@ -975,6 +976,10 @@ projects.openapi(deleteProject, async (c) => {
 			message: "Only owners can delete projects",
 		});
 	}
+
+	// Shared session content must not outlive its project. First, so a storage
+	// failure leaves the project in place to retry.
+	await deleteSharedSessions(id);
 
 	await cdb
 		.update(tables.project)

@@ -58,6 +58,7 @@ import { isConfigurableDomain, normalizeDomain } from "@/utils/sso-domain.js";
 import {
 	isZeroDataRetentionEnabled,
 	zdrCachingConflictMessage,
+	zdrSharedSessionsConflictMessage,
 } from "@/utils/zdr-settings.js";
 
 import {
@@ -919,6 +920,23 @@ organization.openapi(updateOrganization, async (c) => {
 		if (cachedProject) {
 			throw new HTTPException(400, {
 				message: zdrCachingConflictMessage,
+			});
+		}
+		// Shared sessions store prompts and answers, like the response cache.
+		const [sharingProject] = await db
+			.select({ id: tables.project.id })
+			.from(tables.project)
+			.where(
+				and(
+					eq(tables.project.organizationId, id),
+					sql`${tables.project.status} is distinct from 'deleted'`,
+					sql`coalesce((${tables.project.sharedSessions}::jsonb ->> 'enabled')::boolean, false)`,
+				),
+			)
+			.limit(1);
+		if (sharingProject) {
+			throw new HTTPException(400, {
+				message: zdrSharedSessionsConflictMessage,
 			});
 		}
 	}

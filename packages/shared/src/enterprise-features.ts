@@ -13,6 +13,7 @@ export const ENTERPRISE_FEATURES = [
 	"custom_providers",
 	"advanced_routing",
 	"skills",
+	"shared_sessions",
 	"enterprise_models",
 ] as const;
 
@@ -69,6 +70,10 @@ export const ENTERPRISE_FEATURE_DETAILS: Readonly<
 	skills: {
 		label: "Organization skills",
 		description: "Shared skills for coding agents",
+	},
+	shared_sessions: {
+		label: "Shared sessions",
+		description: "Coding agents continue each other's sessions",
 	},
 	enterprise_models: {
 		label: "Enterprise models",

@@ -47,7 +47,7 @@ describe("MCP metadata and legacy session access", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	test.each(["key", "member", "team"])(
-		"%s IP rules block analytics before any backend request",
+		"%s IP rules block private reads before any backend request",
 		async (scope) => {
 			const access = await mocks.access();
 			access.iamRules[scope] = [
@@ -59,7 +59,13 @@ describe("MCP metadata and legacy session access", () => {
 				},
 			];
 			const fetch = vi.spyOn(globalThis, "fetch");
-			for (const name of ["get-account", "get-usage", "get-usage-breakdown"]) {
+			for (const name of [
+				"get-account",
+				"get-usage",
+				"get-usage-breakdown",
+				"list-shared-sessions",
+				"get-shared-session",
+			]) {
 				const response = await server().request("/mcp", {
 					method: "POST",
 					headers: { ...bearer("fixture"), "Content-Type": "application/json" },

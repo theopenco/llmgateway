@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "93c623f6-4cb9-4f5e-807c-103842696eae",
+  "prevIds": [
+    "bd6333d0-532e-4439-822b-8150ac9fb714"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "project",
+        "shared_sessions"
+      ],
+      "writes": [
+        "s|col|public.project.shared_sessions",
+        "n|col|public.project.shared_sessions",
+        "e|col|public.project.shared_sessions"
+      ],
+      "reads": [
+        "n|tbl|public.project",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "project",
+        "name": "shared_sessions",
+        "type": "json",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

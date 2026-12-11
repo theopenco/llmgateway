@@ -65,7 +65,7 @@ Keep scratch files (PR bodies, logs, reports) under the worktree's `.context/` a
 - **Docs** (`apps/docs`) - Documentation site (Next.js + Fumadocs)
 - **Admin** (`ee/admin`) - Internal admin dashboard (Enterprise License)
 - **Mobile** (`apps/mobile`) - React Native app; rules in `apps/mobile/AGENTS.md`
-- **Enterprise packages**: `ee/audit` (audit log), `ee/guardrails` (content guardrails)
+- **Enterprise packages**: `ee/audit` (audit log), `ee/guardrails` (content guardrails), `ee/shared-sessions` (sessions shared between coding agents)
 - **Packages**: `packages/db` (Drizzle schema and migrations), `packages/models` (model and provider catalogue), `packages/actions` (shared request/cost logic), `packages/shared` (shared utilities and components), `packages/cache` (Redis), `packages/logger`, `packages/instrumentation` (OpenTelemetry), `packages/canvas` (canvas chart specs), `packages/benchmarks` (model benchmarks), `packages/scripts` (one-off ops scripts)
 
 Production domain mapping (counterintuitive): `api.llmgateway.io` serves `apps/gateway`, and `internal.llmgateway.io` serves `apps/api`. Production runs entirely on GCP; see the `infrastructure` skill.
