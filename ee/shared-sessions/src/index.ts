@@ -15,13 +15,14 @@ export {
 } from "./session.js";
 export type { SharedSessionRequest } from "./session.js";
 export {
+	applySharedSessionRetention,
+	closeSharedSessions,
 	deleteSharedSession,
 	deleteSharedSessions,
 	getSharedSession,
 	invalidateSharedSessionContexts,
 	listRecentSharedSessions,
 	listSharedSessionSummaries,
-	shortenSharedSessionRetention,
 } from "./store.js";
 export type {
 	SharedSession,

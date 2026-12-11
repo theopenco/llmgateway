@@ -4,6 +4,10 @@ import { storageRedisClient } from "@llmgateway/cache";
 
 import { analyzeConversation, sharedSessionId } from "./extract.js";
 import {
+	createSharedSessionRequest,
+	resolveSharedSessionContext,
+} from "./session.js";
+import {
 	MAX_SESSION_TURNS,
 	deleteSharedSession,
 	deleteSharedSessions,
@@ -13,14 +17,23 @@ import {
 	listSharedSessionSummaries,
 	readSharedSessionContextPin,
 	recordSharedSessionTurn,
-	shortenSharedSessionRetention,
 	writeSharedSessionContextPin,
+	applySharedSessionRetention,
+	closeSharedSessions,
+	CONTEXT_PIN_TTL_SECONDS,
+	MAX_MEMBER_SESSIONS,
 } from "./store.js";
 
 import type { BaseMessage } from "@llmgateway/models";
 
 const PROJECT = "project-store-spec";
 const DAY = 24 * 60 * 60;
+
+/** The timestamp `days` days before `now`. */
+function daysBefore(now: number, days: number): number {
+	const elapsed = days * DAY * 1000;
+	return now - elapsed;
+}
 
 async function clearSharedSessions() {
 	const keys = await storageRedisClient.keys("shared_sessions:*");
@@ -227,18 +240,138 @@ describe("shared session store", () => {
 		).toEqual([]);
 	});
 
-	it("expires sessions and applies a shorter retention to stored ones", async () => {
-		await record(conversation("alice one"), { retentionDays: 30 });
-		const key = `shared_sessions:s:${PROJECT}:${sharedSessionId("alice", "session-1")}:meta`;
-		const initial = await storageRedisClient.ttl(key);
+	it("expires sessions and counts a new retention from the last request", async () => {
+		const now = Date.now();
+		const metaKey = (sessionId: string) =>
+			`shared_sessions:s:${PROJECT}:${sharedSessionId("alice", sessionId)}:meta`;
+		await record(conversation("fresh"), { sessionId: "fresh", now });
+		await record(conversation("two days old"), {
+			sessionId: "recent",
+			now: daysBefore(now, 2),
+		});
+		await record(conversation("ten days old"), {
+			sessionId: "old",
+			now: daysBefore(now, 10),
+		});
+		const initial = await storageRedisClient.ttl(metaKey("fresh"));
 		expect(initial).toBeGreaterThan(29 * DAY);
 		expect(initial).toBeLessThanOrEqual(30 * DAY);
 
-		await shortenSharedSessionRetention(PROJECT, 7);
-		expect(await storageRedisClient.ttl(key)).toBeLessThanOrEqual(7 * DAY);
-		// Never raises a TTL.
-		await shortenSharedSessionRetention(PROJECT, 14);
-		expect(await storageRedisClient.ttl(key)).toBeLessThanOrEqual(7 * DAY);
+		await applySharedSessionRetention(PROJECT, 7, now);
+		// Past the new retention: gone at once, content and index entry.
+		expect(await storageRedisClient.exists(metaKey("old"))).toBe(0);
+		expect(
+			(
+				await listSharedSessionSummaries({ projectId: PROJECT, limit: 10 })
+			).sessions.map((session) => session.title),
+		).toEqual(["fresh", "two days old"]);
+		// Inside it: what is left of seven days since its last request.
+		const fiveDays = 5 * DAY;
+		const recent = await storageRedisClient.ttl(metaKey("recent"));
+		expect(recent).toBeGreaterThan(fiveDays - 60);
+		expect(recent).toBeLessThanOrEqual(fiveDays);
+		expect(await storageRedisClient.ttl(metaKey("fresh"))).toBeLessThanOrEqual(
+			7 * DAY,
+		);
+
+		// A longer retention never raises a TTL, and repeating changes nothing.
+		await applySharedSessionRetention(PROJECT, 14, now);
+		await applySharedSessionRetention(PROJECT, 7, now);
+		expect(await storageRedisClient.ttl(metaKey("recent"))).toBeLessThanOrEqual(
+			5 * DAY,
+		);
+	});
+
+	it("deletes the content of a session pushed out of a full index", async () => {
+		for (let index = 0; index <= MAX_MEMBER_SESSIONS; index++) {
+			await record(conversation(`task ${index}`), {
+				sessionId: `session-${index}`,
+				now: 1000 + index,
+			});
+		}
+		const oldest = sharedSessionId("alice", "session-0");
+		expect(await getSharedSession(PROJECT, oldest)).toBeNull();
+		expect(
+			await storageRedisClient.keys(`shared_sessions:s:${PROJECT}:${oldest}:*`),
+		).toEqual([]);
+		const listed = await listSharedSessionSummaries({
+			projectId: PROJECT,
+			limit: 100,
+		});
+		expect(listed.total).toBe(MAX_MEMBER_SESSIONS);
+		// Everything still stored is listed, so deleting all leaves nothing.
+		expect(await deleteSharedSessions(PROJECT, "alice")).toBe(
+			MAX_MEMBER_SESSIONS,
+		);
+		expect(
+			await storageRedisClient.keys(`shared_sessions:s:${PROJECT}:*`),
+		).toEqual([]);
+	});
+
+	it("a closed project takes no late write", async () => {
+		await record(conversation("before deletion"));
+		expect(await closeSharedSessions(PROJECT)).toBe(1);
+		// A request that was in flight when the project was deleted.
+		expect(await record(conversation("late write"))).toBe(false);
+		expect(
+			await storageRedisClient.keys(`shared_sessions:s:${PROJECT}:*`),
+		).toEqual([]);
+	});
+
+	it("a pin never outlives the sessions it quotes", async () => {
+		const now = Date.now();
+		const request = (sessionId: string) =>
+			createSharedSessionRequest({
+				projectId: PROJECT,
+				ownerId: "alice",
+				apiKeyId: "key-alice",
+				sessionId,
+				agent: "codex",
+				config: {
+					enabled: true,
+					scope: "member",
+					injectContext: true,
+					retentionDays: 30,
+				},
+				snapshot: analyzeConversation(conversation("continue"))!,
+			});
+		const pinTtl = async (sessionId: string) =>
+			await storageRedisClient.ttl(
+				`shared_sessions:ctx:${PROJECT}:${sharedSessionId("alice", sessionId)}`,
+			);
+
+		// One source expires in a minute: the pin goes with it.
+		await record(conversation("almost expired"), {
+			sessionId: "source",
+			now: daysBefore(now, 30) + 60_000,
+		});
+		const context = await resolveSharedSessionContext(request("reader"), now);
+		expect(context?.text).toContain("almost expired");
+		expect(await pinTtl("reader")).toBeLessThanOrEqual(60);
+
+		// A source past the retention is not quoted at all.
+		await clearSharedSessions();
+		await record(conversation("already expired"), {
+			sessionId: "source",
+			now: daysBefore(now, 31),
+		});
+		expect(
+			await resolveSharedSessionContext(request("reader"), now),
+		).toBeNull();
+
+		// Fresh sources: two hours, and reading does not extend it.
+		await clearSharedSessions();
+		await record(conversation("fresh"), { sessionId: "source", now });
+		await resolveSharedSessionContext(request("reader"), now);
+		const first = await pinTtl("reader");
+		expect(first).toBeLessThanOrEqual(CONTEXT_PIN_TTL_SECONDS);
+		expect(first).toBeGreaterThan(CONTEXT_PIN_TTL_SECONDS - 60);
+		await storageRedisClient.expire(
+			`shared_sessions:ctx:${PROJECT}:${sharedSessionId("alice", "reader")}`,
+			100,
+		);
+		await resolveSharedSessionContext(request("reader"), now);
+		expect(await pinTtl("reader")).toBeLessThanOrEqual(100);
 	});
 
 	it("pins a session's context until the project's generation changes", async () => {
@@ -246,10 +379,13 @@ describe("shared session store", () => {
 		const empty = await readSharedSessionContextPin(PROJECT, id);
 		expect(empty.pin).toBeUndefined();
 
-		await writeSharedSessionContextPin(PROJECT, id, empty.generation, {
-			text: "<shared_sessions>…</shared_sessions>",
-			sessionCount: 2,
-		});
+		await writeSharedSessionContextPin(
+			PROJECT,
+			id,
+			empty.generation,
+			{ text: "<shared_sessions>…</shared_sessions>", sessionCount: 2 },
+			600,
+		);
 		expect((await readSharedSessionContextPin(PROJECT, id)).pin).toEqual({
 			text: "<shared_sessions>…</shared_sessions>",
 			sessionCount: 2,
@@ -257,10 +393,13 @@ describe("shared session store", () => {
 
 		// A request that opened the session at the same moment keeps the first pin.
 		expect(
-			await writeSharedSessionContextPin(PROJECT, id, empty.generation, {
-				text: "built a moment later",
-				sessionCount: 3,
-			}),
+			await writeSharedSessionContextPin(
+				PROJECT,
+				id,
+				empty.generation,
+				{ text: "built a moment later", sessionCount: 3 },
+				600,
+			),
 		).toEqual({
 			text: "<shared_sessions>…</shared_sessions>",
 			sessionCount: 2,
@@ -273,10 +412,13 @@ describe("shared session store", () => {
 
 		// Deleting a session drops every pin that may quote it.
 		await record(conversation("alice one"), { sessionId: "session-2" });
-		await writeSharedSessionContextPin(PROJECT, id, invalidated.generation, {
-			text: "quotes session-2",
-			sessionCount: 1,
-		});
+		await writeSharedSessionContextPin(
+			PROJECT,
+			id,
+			invalidated.generation,
+			{ text: "quotes session-2", sessionCount: 1 },
+			600,
+		);
 		await deleteSharedSession(PROJECT, sharedSessionId("alice", "session-2"));
 		expect(
 			(await readSharedSessionContextPin(PROJECT, id)).pin,

@@ -10,6 +10,7 @@ import {
 	type ConversationSnapshot,
 } from "./extract.js";
 import {
+	CONTEXT_PIN_TTL_SECONDS,
 	listRecentSharedSessions,
 	readSharedSessionContextPin,
 	recordSharedSessionTurn,
@@ -20,6 +21,7 @@ import {
 import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 
 const MAX_SESSION_ID_CHARS = 256;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** One request of a coding-agent session that shared sessions apply to. */
 export interface SharedSessionRequest {
@@ -53,10 +55,13 @@ export function createSharedSessionRequest(input: {
 /**
  * The earlier sessions this session starts with. Built on the session's
  * first request and pinned, so every later turn sends the same text and the
- * provider's prompt cache stays warm. Null with nothing to share.
+ * provider's prompt cache stays warm. The pin copies other sessions' text, so
+ * it lapses after two hours, or sooner when one of them reaches the end of
+ * its retention, and is then rebuilt. Null with nothing to share.
  */
 export async function resolveSharedSessionContext(
 	request: SharedSessionRequest,
+	now = Date.now(),
 ): Promise<SharedSessionContext | null> {
 	const { pin, generation } = await readSharedSessionContextPin(
 		request.projectId,
@@ -65,24 +70,36 @@ export async function resolveSharedSessionContext(
 	if (pin) {
 		return pin.text ? pin : null;
 	}
+	const retentionMs = request.config.retentionDays * DAY_MS;
 	const candidates = await listRecentSharedSessions({
 		projectId: request.projectId,
 		ownerId: request.config.scope === "member" ? request.ownerId : undefined,
 		limit: CONTEXT_CANDIDATE_SESSIONS,
 		turns: CONTEXT_TURNS_PER_SESSION,
 	});
-	const context = renderSharedSessionContext(
-		selectSharedSessions(candidates, {
-			id: request.id,
-			workspace: request.snapshot.workspace,
-		}),
-		request.ownerId,
+	const selected = selectSharedSessions(
+		// A session past the current retention is gone, whatever its key says.
+		candidates.filter((session) => session.updatedAt + retentionMs > now),
+		{ id: request.id, workspace: request.snapshot.workspace },
+	);
+	const context = renderSharedSessionContext(selected, request.ownerId);
+	const firstExpiry = Math.min(
+		...selected.map((session) => session.updatedAt + retentionMs),
 	);
 	const pinned = await writeSharedSessionContextPin(
 		request.projectId,
 		request.id,
 		generation,
 		context ?? { text: "", sessionCount: 0 },
+		context
+			? Math.max(
+					1,
+					Math.min(
+						CONTEXT_PIN_TTL_SECONDS,
+						Math.floor((firstExpiry - now) / 1000),
+					),
+				)
+			: CONTEXT_PIN_TTL_SECONDS,
 	);
 	return pinned.text ? pinned : null;
 }

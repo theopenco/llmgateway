@@ -17,11 +17,15 @@ const PREFIX = "shared_sessions";
 const DAY_SECONDS = 24 * 60 * 60;
 export const MAX_SESSION_TURNS = 30;
 export const MAX_SESSION_FILES = 40;
-const MAX_PROJECT_SESSIONS = 1000;
-const MAX_MEMBER_SESSIONS = 200;
-// Sliding: an active session keeps the context it started with.
-const CONTEXT_PIN_TTL_SECONDS = 2 * 60 * 60;
+const DAY_MS = DAY_SECONDS * 1000;
+export const MAX_PROJECT_SESSIONS = 1000;
+export const MAX_MEMBER_SESSIONS = 200;
+// Not refreshed: a pin copies other sessions' text, so it must not outlive
+// them. A long session rebuilds its context when the pin lapses.
+export const CONTEXT_PIN_TTL_SECONDS = 2 * 60 * 60;
 const GENERATION_TTL_SECONDS = 31 * DAY_SECONDS;
+// Longer than any request can stay in flight.
+const CLOSED_TTL_SECONDS = 6 * 60 * 60;
 
 export interface SharedSessionTurn {
 	kind: "prompt" | "answer";
@@ -88,19 +92,32 @@ const keys = {
 	context: (projectId: string, id: string) =>
 		`${PREFIX}:ctx:${projectId}:${id}`,
 	generation: (projectId: string) => `${PREFIX}:gen:${projectId}`,
+	closed: (projectId: string) => `${PREFIX}:closed:${projectId}`,
+	// Prefixes the record script completes with a session or owner id.
+	sessionBase: (projectId: string) => `${PREFIX}:s:${projectId}:`,
+	memberIndexBase: (projectId: string) => `${PREFIX}:idx:m:${projectId}:`,
+	contextBase: (projectId: string) => `${PREFIX}:ctx:${projectId}:`,
 };
 
-// KEYS: meta, turns, files, project index, member index.
+// KEYS: meta, turns, files, project index, member index, closed marker.
 // ARGV: threadKey, multiTurn, now, ttlSeconds, id, promptKey, promptEntry,
 // title, answerKey, answerEntry, maxTurns, maxFiles, maxProjectSessions,
 // maxMemberSessions, sessionId, ownerId, apiKeyId, agent, model, workspace,
-// then file paths. Returns 0 for a side thread, which is not recorded.
+// session key base, member index base, context key base, then file paths.
+// Returns 0 when nothing was recorded: a side thread, or a closed project.
 //
 // A session's first request claims its thread. A request from another thread
 // is a subagent or helper call, unless it holds several developer messages:
 // only the main conversation does, and after a compaction its first message
 // changes, so it re-anchors the thread.
+//
+// A session pushed out of a full index is deleted with its content, so the
+// indexes always list everything that is stored. Those keys are built from
+// the bases, which the standalone storage Redis allows.
 const RECORD_TURN_SCRIPT = `
+if redis.call('EXISTS', KEYS[6]) == 1 then
+	return 0
+end
 local thread = redis.call('HGET', KEYS[1], 'thread')
 if thread and thread ~= ARGV[1] and ARGV[2] ~= '1' then
 	return 0
@@ -124,14 +141,32 @@ if ARGV[10] ~= '' and redis.call('HGET', KEYS[1], 'answerKey') ~= ARGV[9] then
 	redis.call('RPUSH', KEYS[2], ARGV[10])
 end
 redis.call('LTRIM', KEYS[2], -tonumber(ARGV[11]), -1)
-for i = 21, #ARGV do
+for i = 24, #ARGV do
 	redis.call('ZADD', KEYS[3], ARGV[3], ARGV[i])
 end
 redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -(tonumber(ARGV[12]) + 1))
 redis.call('ZADD', KEYS[4], ARGV[3], ARGV[5])
 redis.call('ZADD', KEYS[5], ARGV[3], ARGV[5])
-redis.call('ZREMRANGEBYRANK', KEYS[4], 0, -(tonumber(ARGV[13]) + 1))
-redis.call('ZREMRANGEBYRANK', KEYS[5], 0, -(tonumber(ARGV[14]) + 1))
+local function drop(id)
+	local meta = ARGV[21] .. id .. ':meta'
+	local owner = redis.call('HGET', meta, 'ownerId')
+	redis.call('DEL', meta, ARGV[21] .. id .. ':turns', ARGV[21] .. id .. ':files', ARGV[23] .. id)
+	redis.call('ZREM', KEYS[4], id)
+	if owner then
+		redis.call('ZREM', ARGV[22] .. owner, id)
+	end
+end
+local function trim(index, max)
+	local extra = redis.call('ZCARD', index) - max
+	if extra > 0 then
+		for _, id in ipairs(redis.call('ZRANGE', index, 0, extra - 1)) do
+			drop(id)
+			redis.call('ZREM', index, id)
+		end
+	end
+end
+trim(KEYS[4], tonumber(ARGV[13]))
+trim(KEYS[5], tonumber(ARGV[14]))
 for i = 1, 5 do
 	redis.call('EXPIRE', KEYS[i], ARGV[4])
 end
@@ -302,12 +337,13 @@ export async function recordSharedSessionTurn(
 			.pipeline()
 			.eval(
 				RECORD_TURN_SCRIPT,
-				5,
+				6,
 				keys.meta(input.projectId, id),
 				keys.turns(input.projectId, id),
 				keys.files(input.projectId, id),
 				keys.projectIndex(input.projectId),
 				keys.memberIndex(input.projectId, input.ownerId),
+				keys.closed(input.projectId),
 				snapshot.threadKey,
 				snapshot.multiTurn ? "1" : "0",
 				now,
@@ -328,6 +364,9 @@ export async function recordSharedSessionTurn(
 				input.agent,
 				input.model ?? "",
 				snapshot.workspace ?? "",
+				keys.sessionBase(input.projectId),
+				keys.memberIndexBase(input.projectId),
+				keys.contextBase(input.projectId),
 				...input.files,
 			)
 			.exec(),
@@ -390,12 +429,20 @@ export async function invalidateSharedSessionContexts(
 ): Promise<void> {
 	await storageRedisClient.set(
 		keys.generation(projectId),
-		`${Date.now()}-${randomToken()}`,
+		newGeneration(),
 		"EX",
 		GENERATION_TTL_SECONDS,
 	);
 }
 
+function newGeneration(): string {
+	return `${Date.now()}-${randomToken()}`;
+}
+
+/**
+ * Deletes sessions and drops every pin that may quote them in one
+ * transaction: content never goes without the pins that copied it.
+ */
 async function removeSessions(
 	projectId: string,
 	sessions: readonly Pick<SharedSessionSummary, "id" | "ownerId">[],
@@ -403,19 +450,24 @@ async function removeSessions(
 	if (sessions.length === 0) {
 		return;
 	}
-	const pipeline = storageRedisClient.pipeline();
+	const transaction = storageRedisClient.multi();
 	for (const session of sessions) {
-		pipeline.del(
+		transaction.del(
 			keys.meta(projectId, session.id),
 			keys.turns(projectId, session.id),
 			keys.files(projectId, session.id),
 			keys.context(projectId, session.id),
 		);
-		pipeline.zrem(keys.projectIndex(projectId), session.id);
-		pipeline.zrem(keys.memberIndex(projectId, session.ownerId), session.id);
+		transaction.zrem(keys.projectIndex(projectId), session.id);
+		transaction.zrem(keys.memberIndex(projectId, session.ownerId), session.id);
 	}
-	pipelineValues(await pipeline.exec());
-	await invalidateSharedSessionContexts(projectId);
+	transaction.set(
+		keys.generation(projectId),
+		newGeneration(),
+		"EX",
+		GENERATION_TTL_SECONDS,
+	);
+	pipelineValues(await transaction.exec());
 }
 
 /** False when the session does not exist (or belongs to another project). */
@@ -444,30 +496,60 @@ export async function deleteSharedSessions(
 	return sessions.length;
 }
 
-/** Applies a shorter retention to sessions that are already stored. */
-export async function shortenSharedSessionRetention(
+/**
+ * Deletes a project's sessions for good: a request still in flight cannot
+ * write one back afterwards. For a project that is being deleted.
+ */
+export async function closeSharedSessions(projectId: string): Promise<number> {
+	await storageRedisClient.set(
+		keys.closed(projectId),
+		"1",
+		"EX",
+		CLOSED_TTL_SECONDS,
+	);
+	return await deleteSharedSessions(projectId);
+}
+
+/**
+ * Applies a retention to the sessions already stored, counted from each
+ * session's last request: one past it is deleted, the others never live
+ * longer than it allows. Safe to repeat.
+ */
+export async function applySharedSessionRetention(
 	projectId: string,
 	retentionDays: number,
+	now = Date.now(),
 ): Promise<void> {
-	const ids = await storageRedisClient.zrange(
-		keys.projectIndex(projectId),
-		0,
-		-1,
-	);
-	if (ids.length === 0) {
-		return;
+	const index = keys.projectIndex(projectId);
+	const ids = await storageRedisClient.zrange(index, 0, -1);
+	const sessions = await readSessions(projectId, ids, 0);
+	const retentionMs = retentionDays * DAY_MS;
+	const expired: SharedSession[] = [];
+	const pipeline = storageRedisClient.pipeline();
+	let shortened = 0;
+	for (const session of sessions) {
+		const remaining = Math.floor(
+			(session.updatedAt + retentionMs - now) / 1000,
+		);
+		if (remaining <= 0) {
+			expired.push(session);
+			continue;
+		}
+		shortened++;
+		pipeline.eval(
+			SHORTEN_TTL_SCRIPT,
+			3,
+			keys.meta(projectId, session.id),
+			keys.turns(projectId, session.id),
+			keys.files(projectId, session.id),
+			remaining,
+		);
 	}
-	const sessionKeys = ids.flatMap((id) => [
-		keys.meta(projectId, id),
-		keys.turns(projectId, id),
-		keys.files(projectId, id),
-	]);
-	await storageRedisClient.eval(
-		SHORTEN_TTL_SCRIPT,
-		sessionKeys.length,
-		...sessionKeys,
-		retentionDays * DAY_SECONDS,
-	);
+	if (shortened > 0) {
+		pipelineValues(await pipeline.exec());
+	}
+	await removeSessions(projectId, expired);
+	await pruneIndex(index, ids, sessions);
 }
 
 /**
@@ -478,15 +560,10 @@ export async function readSharedSessionContextPin(
 	projectId: string,
 	id: string,
 ): Promise<{ pin: SharedSessionContext | undefined; generation: string }> {
-	const key = keys.context(projectId, id);
-	const [pinned, stored] = pipelineValues(
-		await storageRedisClient
-			.pipeline()
-			.get(key)
-			.get(keys.generation(projectId))
-			.expire(key, CONTEXT_PIN_TTL_SECONDS)
-			.exec(),
-	) as [string | null, string | null, number];
+	const [pinned, stored] = await storageRedisClient.mget(
+		keys.context(projectId, id),
+		keys.generation(projectId),
+	);
 	const generation = stored ?? "";
 	return { pin: parsePin(pinned, generation), generation };
 }
@@ -516,15 +593,16 @@ function parsePin(
 }
 
 /**
- * Pins a session's context and returns the pinned one. The first writer
- * wins, so requests that open a session together all send the same text; a
- * pin left over from an older generation is replaced.
+ * Pins a session's context for `ttlSeconds` and returns the pinned one. The
+ * first writer wins, so requests that open a session together all send the
+ * same text; a pin left over from an older generation is replaced.
  */
 export async function writeSharedSessionContextPin(
 	projectId: string,
 	id: string,
 	generation: string,
 	context: SharedSessionContext,
+	ttlSeconds: number,
 ): Promise<SharedSessionContext> {
 	const key = keys.context(projectId, id);
 	const value = JSON.stringify({
@@ -532,13 +610,7 @@ export async function writeSharedSessionContextPin(
 		text: context.text,
 		n: context.sessionCount,
 	});
-	const won = await storageRedisClient.set(
-		key,
-		value,
-		"EX",
-		CONTEXT_PIN_TTL_SECONDS,
-		"NX",
-	);
+	const won = await storageRedisClient.set(key, value, "EX", ttlSeconds, "NX");
 	if (won) {
 		return context;
 	}
@@ -546,6 +618,6 @@ export async function writeSharedSessionContextPin(
 	if (existing) {
 		return existing;
 	}
-	await storageRedisClient.set(key, value, "EX", CONTEXT_PIN_TTL_SECONDS);
+	await storageRedisClient.set(key, value, "EX", ttlSeconds);
 	return context;
 }

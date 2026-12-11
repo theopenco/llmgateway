@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
 	analyzeConversation,
@@ -227,6 +227,20 @@ describe("stored text", () => {
 		expect(stored).toContain("release script");
 	});
 
+	it("redacts a PEM private key whole, closed or cut off", () => {
+		const body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+		const pem = `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----`;
+		const stored = redactForStorage(`key:\n${pem}\nuse it for deploys`);
+		expect(stored.includes(body)).toBe(false);
+		expect(stored).toContain("use it for deploys");
+		for (const cut of [
+			`-----BEGIN RSA PRIVATE KEY-----\n${body}`,
+			`-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n${body}`,
+		]) {
+			expect(redactForStorage(cut).includes(body)).toBe(false);
+		}
+	});
+
 	it("keeps the start and the conclusion of a long answer", () => {
 		const text = `START ${"x".repeat(5000)} END`;
 		const shortened = truncateMiddle(text, 200);
@@ -240,5 +254,16 @@ describe("stored text", () => {
 			sharedSessionId("bob", "s1"),
 		);
 		expect(sharedSessionId("alice", "s1")).toMatch(/^[a-f0-9]{32}$/);
+	});
+
+	it("keys stored ids with the deployment secret", () => {
+		const id = sharedSessionId("alice", "s1");
+		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", "another-deployment");
+		try {
+			expect(sharedSessionId("alice", "s1")).not.toBe(id);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		expect(sharedSessionId("alice", "s1")).toBe(id);
 	});
 });

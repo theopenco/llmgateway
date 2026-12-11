@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 
 import { redactSecrets } from "@llmgateway/guardrails";
+import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 
 import type { BaseMessage } from "@llmgateway/models";
 
@@ -97,9 +98,20 @@ export interface ConversationSnapshot {
 	workspace: string | null;
 }
 
+// A PEM private key is redacted whole, to its END line or the end of the
+// text: the secret detector matches only its BEGIN line.
+const PEM_PRIVATE_KEY =
+	/-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+BLOCK)?-----[\s\S]*?(?:-----END\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+BLOCK)?-----|$)/g;
+
+/**
+ * Keyed with the deployment secret and domain-separated from the other
+ * digests made with it, so a stored id reveals nothing about what it names.
+ * After the secret rotates, a running session continues under a new id; the
+ * sessions already stored stay readable under theirs.
+ */
 export function digest(...parts: string[]): string {
-	return createHash("sha256")
-		.update(parts.join("\n"))
+	return createHmac("sha256", getApiKeyHashSecret())
+		.update(`shared-sessions:${parts.join("\n")}`)
 		.digest("hex")
 		.slice(0, 32);
 }
@@ -125,7 +137,11 @@ export function truncateMiddle(text: string, max: number): string {
 
 /** Stored text never carries a credential the developer pasted. */
 export function redactForStorage(text: string): string {
-	return redactSecrets(text.slice(0, MAX_REDACT_CHARS)).redacted;
+	return redactSecrets(
+		text
+			.slice(0, MAX_REDACT_CHARS)
+			.replace(PEM_PRIVATE_KEY, "[SECRET_REDACTED]"),
+	).redacted;
 }
 
 function rawText(content: BaseMessage["content"]): string {
