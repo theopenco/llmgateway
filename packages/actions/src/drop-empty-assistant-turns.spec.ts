@@ -119,6 +119,44 @@ describe("dropEmptyAssistantTurns", () => {
 describe("prepareRequestBody with a replayed empty assistant turn", () => {
 	test.each([
 		["moonshot", "kimi-k3"],
+		["openai", "gpt-4o-mini"],
+	] as const)(
+		"drops a signed turn with blank content once %s/%s strips its signature",
+		async (provider, model) => {
+			const messages = [
+				{ role: "user", content: "Say hi." },
+				{
+					role: "assistant",
+					content: "",
+					reasoning_details: [
+						{ type: "reasoning.text", text: "", signature: "sig" },
+					],
+				},
+				{ role: "user", content: "Continue." },
+			] as BaseMessage[];
+			const body = (await prepareRequestBody(
+				provider as ProviderId,
+				model,
+				null,
+				model,
+				messages,
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+			)) as OpenAIRequestBody;
+			expect(body.messages.map((message) => message.role)).toEqual([
+				"user",
+				"user",
+			]);
+		},
+	);
+
+	test.each([
+		["moonshot", "kimi-k3"],
 		["alibaba", "kimi-k3"],
 		["openai", "gpt-4o-mini"],
 	] as const)("does not forward it to %s/%s", async (provider, model) => {

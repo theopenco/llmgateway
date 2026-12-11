@@ -23,8 +23,16 @@ function isEmptyAssistantTurn(message: BaseMessage): boolean {
 	) {
 		return false;
 	}
-	// `content` is nullable on the wire although the type says otherwise.
-	const content: BaseMessage["content"] | null = message.content;
+	return isBlankContent(message.content);
+}
+
+/**
+ * Whether message content says nothing: missing, blank, or only blank text
+ * parts. `content` is nullable on the wire although the type says otherwise.
+ */
+export function isBlankContent(
+	content: BaseMessage["content"] | null | undefined,
+): boolean {
 	if (typeof content === "string") {
 		return content.trim().length === 0;
 	}
