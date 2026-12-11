@@ -711,12 +711,15 @@ mockOpenAIServer.post("/v1/responses", async (c) => {
 
 	// Azure (and OpenAI) silently serve a premium request at standard when the
 	// tier is unavailable, echoing `service_tier: "default"`. The echoed tier,
-	// not the requested one, is what the gateway must bill.
+	// not the requested one, is what the gateway must bill. Models after
+	// GPT-5.6 echo Fast mode as `service_tier: "fast"`.
 	const servedServiceTier = userMessage.includes(
 		"TRIGGER_SERVICE_TIER_DOWNGRADE",
 	)
 		? "default"
-		: body.service_tier;
+		: userMessage.includes("TRIGGER_SERVICE_TIER_FAST")
+			? "fast"
+			: body.service_tier;
 
 	const shouldEndAfterDoneEvent = userMessage.includes(
 		"TRIGGER_RESPONSES_DONE_WITHOUT_COMPLETED",
