@@ -81,7 +81,10 @@ import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { models as modelDefinitions } from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
-import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
+import {
+	assertSafeUserContentUrl,
+	isTransientHostResolutionError,
+} from "@llmgateway/shared/url-safety-node";
 
 import {
 	buildTranscriptionBody,
@@ -463,6 +466,12 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 		try {
 			await assertSafeUserContentUrl(url);
 		} catch (error) {
+			// A resolver outage is ours to retry, not the caller's input to fix.
+			if (isTransientHostResolutionError(error)) {
+				throw new HTTPException(503, {
+					message: error instanceof Error ? error.message : String(error),
+				});
+			}
 			return c.json(
 				{
 					error: {
