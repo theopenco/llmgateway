@@ -1976,6 +1976,69 @@ mockOpenAIServer.post("/v1/speech-to-text", async (c) => {
 	});
 });
 
+// Gemini Transcribe: POST /v1beta/interactions with an audio input and a
+// transcription_config returns a transcript step with word_info annotations.
+let lastGeminiTranscriptionRequest:
+	| { apiKey: string | undefined; url: string; body: Record<string, unknown> }
+	| undefined;
+
+export function getLastGeminiTranscriptionRequest() {
+	return lastGeminiTranscriptionRequest;
+}
+
+mockOpenAIServer.post("/v1beta/interactions", async (c) => {
+	const apiKey = c.req.header("x-goog-api-key");
+	const body = await c.req.json();
+	lastGeminiTranscriptionRequest = { apiKey, url: c.req.url, body };
+	if (!apiKey) {
+		c.status(401);
+		return c.json({ error: { code: 401, message: "API key not valid" } });
+	}
+	return c.json({
+		id: "mock-interaction-id",
+		status: "completed",
+		model: body.model,
+		steps: [
+			{
+				type: "model_output",
+				content: [
+					{
+						type: "text",
+						text: "Hello world.",
+						annotations: [
+							{
+								type: "word_info",
+								text: "Hello",
+								speaker: "spk:0",
+								language_code: "en",
+								start_offset: "0.100s",
+								end_offset: "0.500s",
+							},
+							{
+								type: "word_info",
+								text: "world.",
+								speaker: "spk:1",
+								language_code: "en",
+								start_offset: "0.600s",
+								end_offset: "1.200s",
+							},
+						],
+					},
+				],
+			},
+		],
+		usage: {
+			total_input_tokens: 190,
+			input_tokens_by_modality: [
+				{ modality: "audio", tokens: 180 },
+				{ modality: "text", tokens: 10 },
+			],
+			total_output_tokens: 40,
+			total_tokens: 230,
+		},
+	});
+});
+
 // ElevenLabs text-to-speech: POST /v1/text-to-speech/{voice_id}?output_format=…
 // Returns the audio already encoded; the content type is derived from the
 // requested output_format query param.

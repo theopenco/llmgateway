@@ -1,4 +1,5 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import { buildRoutingAttempt } from "@/chat/tools/build-routing-attempt.js";
@@ -82,7 +83,9 @@ import { models as modelDefinitions } from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import {
-	buildTranscriptionForm,
+	buildTranscriptionBody,
+	extractTranscriptionTokenUsage,
+	getTranscriptionHeaders,
 	getTranscriptionUpstreamPath,
 	getUnsupportedTranscriptionParam,
 	normalizeTranscriptionResponse,
@@ -782,6 +785,11 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 	}
 
 	let attempt: TranscriptionAttempt = await resolveAttempt();
+	const upstreamBody = await buildTranscriptionBody(
+		providerId,
+		upstreamModel,
+		transcriptionOptions,
+	);
 
 	const controller = new AbortController();
 	const onAbort = () => {
@@ -832,8 +840,8 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 			let fetchError: Error | null = null;
 			try {
 				const fetchSignal = createCombinedSignal(controller);
-				// No explicit Content-Type: fetch derives the multipart boundary
-				// from the FormData body.
+				// Multipart bodies carry no explicit Content-Type: fetch derives
+				// the boundary from the FormData.
 				upstreamResponse = await fetchProvider(
 					attempt.upstreamUrl,
 					{
@@ -842,15 +850,14 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 						// tenant-supplied baseUrl could 3xx to an internal host at request
 						// time, and a redirect would also leak the upstream token.
 						redirect: "error",
-						headers: getProviderHeaders(providerId, attempt.usedToken, {
-							requestId,
-							clientRequestId: upstreamClientRequestId,
-						}),
-						body: buildTranscriptionForm(
-							providerId,
-							upstreamModel,
-							transcriptionOptions,
-						),
+						headers: {
+							...getProviderHeaders(providerId, attempt.usedToken, {
+								requestId,
+								clientRequestId: upstreamClientRequestId,
+							}),
+							...getTranscriptionHeaders(providerId, attempt.usedToken),
+						},
+						body: upstreamBody,
 						signal: fetchSignal,
 					},
 					attempt.tenantBaseUrl,
@@ -1202,15 +1209,45 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				});
 			}
 
-			// Billed on audio duration: inputAudioHourPrice is USD per hour of
-			// input audio, the upstream reports duration in seconds.
-			const hourPrice = Number(mapping.inputAudioHourPrice ?? "0");
+			const tokenUsage =
+				upstreamJson && typeof upstreamJson === "object"
+					? extractTranscriptionTokenUsage(
+							providerId,
+							upstreamJson as Record<string, unknown>,
+						)
+					: null;
 			const requestCost = Number(mapping.requestPrice ?? "0");
-			const audioCost =
-				audioDurationSeconds !== null
-					? (audioDurationSeconds / 3600) * hourPrice
-					: 0;
-			const cost = audioCost + requestCost;
+			let inputCost: number;
+			let outputCost = 0;
+			if (tokenUsage) {
+				// Billed per token: audio and text input at their own rates.
+				inputCost = new Decimal(tokenUsage.audioInputTokens)
+					.times(mapping.inputAudioPrice ?? mapping.inputPrice ?? "0")
+					.plus(
+						new Decimal(tokenUsage.textInputTokens).times(
+							mapping.inputPrice ?? "0",
+						),
+					)
+					.toNumber();
+				outputCost = new Decimal(tokenUsage.outputTokens)
+					.times(mapping.outputPrice ?? "0")
+					.toNumber();
+			} else {
+				// Billed on audio duration: inputAudioHourPrice is USD per hour of
+				// input audio, the upstream reports duration in seconds.
+				const hourPrice = Number(mapping.inputAudioHourPrice ?? "0");
+				inputCost =
+					audioDurationSeconds !== null
+						? (audioDurationSeconds / 3600) * hourPrice
+						: 0;
+			}
+			const cost = new Decimal(inputCost)
+				.plus(outputCost)
+				.plus(requestCost)
+				.toNumber();
+			const promptTokens = tokenUsage
+				? tokenUsage.audioInputTokens + tokenUsage.textInputTokens
+				: null;
 
 			routingAttempts.push(
 				buildRoutingAttempt(
@@ -1249,17 +1286,20 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 							: null,
 					reasoningContent: null,
 					finishReason: "stop",
-					promptTokens: null,
-					completionTokens: null,
-					totalTokens: null,
+					promptTokens: promptTokens !== null ? String(promptTokens) : null,
+					completionTokens: tokenUsage ? String(tokenUsage.outputTokens) : null,
+					totalTokens:
+						tokenUsage && promptTokens !== null
+							? String(promptTokens + tokenUsage.outputTokens)
+							: null,
 					reasoningTokens: null,
 					cachedTokens: null,
 					hasError: false,
 					streamed: false,
 					canceled: false,
 					errorDetails: null,
-					inputCost: audioCost,
-					outputCost: 0,
+					inputCost,
+					outputCost,
 					cachedInputCost: 0,
 					requestCost,
 					webSearchCost: 0,
@@ -1268,7 +1308,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 					imageInputCost: null,
 					imageOutputCost: null,
 					cost,
-					estimatedCost: audioDurationSeconds === null,
+					estimatedCost: tokenUsage === null && audioDurationSeconds === null,
 					discount: null,
 					pricingTier: null,
 					dataStorageCost: calculateDataStorageCost(
@@ -1292,9 +1332,16 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 						typeof transcriptionResponseSchema
 					>,
 					cost,
-					{ audio_input_cost: audioCost, request_cost: requestCost },
-					// OpenAI's usage shape for audio billed by duration.
-					audioDurationSeconds !== null
+					tokenUsage
+						? {
+								input_cost: inputCost,
+								output_cost: outputCost,
+								request_cost: requestCost,
+							}
+						: { audio_input_cost: inputCost, request_cost: requestCost },
+					// OpenAI's usage shape for audio billed by duration; token-billed
+					// providers already report theirs in `usage`.
+					!tokenUsage && audioDurationSeconds !== null
 						? { type: "duration", seconds: audioDurationSeconds }
 						: {},
 				),
