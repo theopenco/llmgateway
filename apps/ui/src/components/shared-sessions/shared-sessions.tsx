@@ -454,7 +454,7 @@ function SessionsCard({
 }: {
 	projectId: string;
 	canManage: boolean;
-	/** Sharing is off: show what is still stored, and nothing when none is. */
+	/** Sharing is off: show what is still stored, and no card when none is. */
 	retained?: boolean;
 }) {
 	const api = useApi();
@@ -513,7 +513,9 @@ function SessionsCard({
 		}
 	}
 
-	if (retained && sessions.length === 0) {
+	// Nothing is shown while loading either, so the card does not flash for a
+	// project that never stored a session. A failed load stays visible.
+	if (retained && !query.isError && sessions.length === 0) {
 		return null;
 	}
 
