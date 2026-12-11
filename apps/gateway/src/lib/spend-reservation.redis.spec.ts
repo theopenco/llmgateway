@@ -141,8 +141,14 @@ describe("spend hold scripts on Redis", () => {
 	});
 
 	it("renews a live hold and never recreates a released one", async () => {
+		const expiresAt = async () =>
+			Number((await redisClient.hget(KEY, "a"))?.split("|")[1]);
 		await reserve(redisClient, "a", 1, 100, 50);
+		const before = await expiresAt();
 		expect(await renew("a")).toBe(1);
+		// The renewal rewrote the field's lease (90s), not just left it alone.
+		expect((await expiresAt()) - before).toBeGreaterThan(80_000);
+		expect(await redisClient.pttl(KEY)).toBeGreaterThan(170_000);
 		await sleep(80);
 		expect(await redisClient.hexists(KEY, "a")).toBe(1);
 

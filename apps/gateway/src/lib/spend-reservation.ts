@@ -12,6 +12,7 @@ import {
 } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
 import {
+	getOrgInflightStaleSeconds,
 	getRateLimitEnvNumber,
 	isCappedOrg,
 	isSpendCapEnabled,
@@ -91,8 +92,10 @@ export type SpendHoldMode = "off" | "shadow" | "enforce";
 /**
  * `GATEWAY_SPEND_HOLD_MODE`: `enforce` rejects, `shadow` takes holds and
  * reports would-be rejections without rejecting, `off` skips everything.
- * Defaults to `enforce`, or `off` under a test runner, where unrelated tests
- * share the seeded org and Redis.
+ * Defaults to `shadow` so a deploy can be checked against real traffic
+ * (`gateway_spend_holds_total{result="shadow_rejected"}`) before enforcing,
+ * and to `off` under a test runner, where unrelated tests share the seeded
+ * org and Redis.
  */
 export function getSpendHoldMode(): SpendHoldMode {
 	const explicit = process.env.GATEWAY_SPEND_HOLD_MODE;
@@ -101,7 +104,7 @@ export function getSpendHoldMode(): SpendHoldMode {
 	}
 	return process.env.NODE_ENV === "test" || process.env.E2E_TEST === "true"
 		? "off"
-		: "enforce";
+		: "shadow";
 }
 
 /** Highest trust tier that takes holds. */
@@ -109,12 +112,13 @@ export function getSpendHoldMaxTier(): number {
 	return getRateLimitEnvNumber("GATEWAY_SPEND_HOLD_MAX_TIER", 2);
 }
 
+/** Whole milliseconds: PEXPIRE rejects fractions after HSET already ran. */
 function getLeaseMs(): number {
-	return (
+	return Math.round(
 		Math.max(
 			15,
 			getRateLimitEnvNumber("GATEWAY_SPEND_HOLD_LEASE_SECONDS", 90),
-		) * 1000
+		) * 1000,
 	);
 }
 
@@ -150,10 +154,47 @@ export function resolveMaxOutputTokens(options: {
 	return perChoice * Math.max(1, Math.floor(choices ?? 1));
 }
 
+function positiveInt(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? Math.floor(value)
+		: undefined;
+}
+
+/**
+ * The output limit a prepared upstream body actually sends, across the wire
+ * formats (`max_tokens`, `max_completion_tokens`, Responses
+ * `max_output_tokens`, Gemini `generationConfig.maxOutputTokens`, Bedrock
+ * `inferenceConfig.maxTokens`). Request preparation can raise the client's
+ * `max_tokens`, e.g. to fit an Anthropic thinking budget, so the hold must
+ * price the prepared value, not only the requested one.
+ */
+export function preparedMaxOutputTokens(body: unknown): number | undefined {
+	if (!body || typeof body !== "object" || body instanceof FormData) {
+		return undefined;
+	}
+	const b = body as Record<string, unknown>;
+	const nested = (key: string, field: string) => {
+		const value = b[key];
+		return value && typeof value === "object"
+			? (value as Record<string, unknown>)[field]
+			: undefined;
+	};
+	const values = [
+		b.max_tokens,
+		b.max_completion_tokens,
+		b.max_output_tokens,
+		nested("generationConfig", "maxOutputTokens"),
+		nested("inferenceConfig", "maxTokens"),
+	]
+		.map(positiveInt)
+		.filter((value): value is number => value !== undefined);
+	return values.length > 0 ? Math.max(...values) : undefined;
+}
+
 /**
  * Worst-case cost of a request: the estimated prompt plus the full output
- * budget, priced like the real bill (tiers, regions, org discounts). Null when
- * the model has no price.
+ * budget, priced like the real bill (tiers, regions, service tier, generated
+ * and reference images, org discounts). Null when the model has no price.
  */
 export async function estimateMaxRequestCostUsd(options: {
 	model: string;
@@ -163,6 +204,14 @@ export async function estimateMaxRequestCostUsd(options: {
 	promptTokens: number;
 	maxOutputTokens: number;
 	customPricing?: ProviderModelMapping;
+	/** The tier the request is forwarded at (priority costs more, flex less). */
+	serviceTier?: string | null;
+	/** Images an image-generation model may return. */
+	outputImageCount?: number;
+	/** Reference images billed per image. */
+	inputImageCount?: number;
+	imageSize?: string;
+	imageQuality?: string;
 }): Promise<number | null> {
 	const costs = await calculateCosts(
 		options.model,
@@ -173,15 +222,19 @@ export async function estimateMaxRequestCostUsd(options: {
 		null,
 		undefined,
 		null,
-		0,
-		undefined,
-		0,
+		options.outputImageCount ?? 0,
+		options.imageSize,
+		options.inputImageCount ?? 0,
 		null,
 		options.organizationId,
-		undefined,
+		options.imageQuality,
 		null,
 		null,
-		{ customPricing: options.customPricing, allowOutputEstimate: false },
+		{
+			customPricing: options.customPricing,
+			allowOutputEstimate: false,
+			servedServiceTier: options.serviceTier ?? null,
+		},
 	);
 	const total = costs.totalCost;
 	return typeof total === "number" && Number.isFinite(total) && total > 0
@@ -273,6 +326,22 @@ const liveHolds = new Map<string, ScopeSpendHold>();
 let renewTimer: NodeJS.Timeout | undefined;
 
 function renewLiveHolds(): void {
+	if (liveHolds.size === 0) {
+		return;
+	}
+	// Defence in depth: no hold outlives the longest legitimate request, even
+	// if its scope's release never runs. Same bound as the in-flight slots.
+	const maxAgeMs = getOrgInflightStaleSeconds() * 1000;
+	const now = Date.now();
+	for (const hold of liveHolds.values()) {
+		if (now - hold.createdAt > maxAgeMs) {
+			logger.warn("Dropping in-flight spend hold past its maximum age", {
+				key: hold.key,
+			});
+			gatewaySpendHoldsExpiredTotal.inc();
+			releaseSpendHold(hold);
+		}
+	}
 	if (liveHolds.size === 0) {
 		return;
 	}
@@ -384,6 +453,7 @@ function scopeHold(
 		key: spendHoldKey(organizationId),
 		field: randomUUID(),
 		state: "reserving",
+		createdAt: Date.now(),
 	};
 	scope.spendHold = hold;
 	scope.releases.push(() => releaseSpendHold(hold));
@@ -435,8 +505,9 @@ async function capHeadroom(
 	};
 }
 
+// Rounded like the amounts, so an exact fit is not lost to float error.
 function headroomArg(usd: number | undefined): string {
-	return usd === undefined ? "" : String(Math.floor(usd * MICROS_PER_USD));
+	return usd === undefined ? "" : String(toMicros(usd));
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -456,9 +527,8 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
- * Reserve `estimateUsd` for the scope's request. Throws on Redis errors and
- * timeouts (the caller fails open); a reservation that lands after a timeout
- * is still tracked and released with the scope.
+ * Reserve `estimateUsd` for the scope's request. Throws on Redis errors (the
+ * caller fails open and applies the deadline).
  */
 export async function reserveScopeSpend(
 	scope: InflightScope,
@@ -518,7 +588,7 @@ export async function reserveScopeSpend(
 	// an earlier one that timed out and may still write the field.
 	const previous = hold.pending;
 	hold.pending = Promise.all([previous, roundTrip.catch(() => undefined)]);
-	return await withTimeout(roundTrip, RESERVE_TIMEOUT_MS);
+	return await roundTrip;
 }
 
 function usd(value: number): string {
@@ -568,11 +638,16 @@ export async function assertSpendHold(
 			gatewaySpendHoldsTotal.inc({ result: "skipped", reason: "" });
 			return;
 		}
-		result = await reserveScopeSpend(scope, tier, {
-			...options,
-			estimateUsd,
-			enforce: mode === "enforce",
-		});
+		// One deadline over the cap read and the EVAL; a round trip that
+		// lands after it is still tracked and released with the scope.
+		result = await withTimeout(
+			reserveScopeSpend(scope, tier, {
+				...options,
+				estimateUsd,
+				enforce: mode === "enforce",
+			}),
+			RESERVE_TIMEOUT_MS,
+		);
 	} catch (error) {
 		gatewaySpendHoldsTotal.inc({ result: "fail_open", reason: "" });
 		logger.error("Error reserving in-flight spend:", error as Error);
@@ -601,7 +676,8 @@ export async function assertSpendHold(
 
 	gatewaySpendHoldsTotal.inc({ result: "rejected", reason });
 	logger.info("Org in-flight spend hold rejected", logFields);
-	await recordLimitHit({
+	// Not awaited: tracking must not delay the rejection (it never throws).
+	void recordLimitHit({
 		organizationId: org.id,
 		limitType:
 			result.limit === "daily"
@@ -609,7 +685,6 @@ export async function assertSpendHold(
 				: result.limit === "monthly"
 					? "spend_cap_monthly"
 					: "inflight_spend",
-		blockedUsd: estimateUsd,
 	});
 
 	c.header("Retry-After", String(SPEND_HOLD_RETRY_AFTER_SECONDS));

@@ -29,6 +29,9 @@ describe("in-flight spend holds", () => {
 	let releaseUpstream: () => void = () => undefined;
 	let upstreamGate: Promise<void> = Promise.resolve();
 	let failUpstream = false;
+	/** Upstream calls held open; later ones answer at once, so a request
+	 * that should have been rejected fails the test instead of hanging it. */
+	let holdOpenCalls = Number.POSITIVE_INFINITY;
 
 	beforeEach(async () => {
 		vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "enforce");
@@ -54,12 +57,15 @@ describe("in-flight spend holds", () => {
 
 		upstreamCalls = 0;
 		failUpstream = false;
+		holdOpenCalls = Number.POSITIVE_INFINITY;
 		upstreamGate = new Promise((resolve) => {
 			releaseUpstream = resolve;
 		});
 		vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
 			upstreamCalls++;
-			await upstreamGate;
+			if (upstreamCalls <= holdOpenCalls) {
+				await upstreamGate;
+			}
 			if (failUpstream) {
 				return new Response(
 					JSON.stringify({
@@ -133,6 +139,7 @@ describe("in-flight spend holds", () => {
 
 	test("rejects a request the balance cannot cover next to running ones", async () => {
 		await fundFor(2);
+		holdOpenCalls = 2;
 
 		const first = chat();
 		await untilUpstreamCalls(1);

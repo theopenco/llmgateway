@@ -48,6 +48,8 @@ export interface ScopeSpendHold {
 	field: string;
 	state: "reserving" | "held" | "released";
 	pending?: Promise<unknown>;
+	/** Epoch ms the hold was created; bounds how long it may be renewed. */
+	createdAt: number;
 }
 
 const storage = new AsyncLocalStorage<InflightScope>();

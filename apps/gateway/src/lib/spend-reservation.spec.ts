@@ -41,6 +41,8 @@ const { createInflightScope, releaseInflightScope, runInInflightScope } =
 const {
 	assertSpendHold,
 	estimateMaxRequestCostUsd,
+	getSpendHoldMode,
+	preparedMaxOutputTokens,
 	renewSpendHoldsForTests,
 	resetSpendHoldsForTests,
 	resolveMaxOutputTokens,
@@ -123,6 +125,9 @@ beforeEach(() => {
 	vi.clearAllMocks();
 	resetSpendHoldsForTests();
 	vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "enforce");
+	vi.stubEnv("GATEWAY_SPEND_HOLD_LEASE_SECONDS", "90");
+	vi.stubEnv("GATEWAY_SPEND_HOLD_MAX_TIER", "2");
+	vi.stubEnv("GATEWAY_ORG_INFLIGHT_STALE_SECONDS", "1800");
 	vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
 	vi.mocked(redisClient.mget).mockResolvedValue(["3", "40"]);
 	vi.mocked(redisClient.eval).mockResolvedValue([1, 0, 0, 0, 0]);
@@ -168,6 +173,39 @@ describe("resolveMaxOutputTokens", () => {
 	});
 });
 
+describe("getSpendHoldMode", () => {
+	it("defaults to shadow in production and off under test runners", () => {
+		vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", undefined as unknown as string);
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("E2E_TEST", undefined as unknown as string);
+		expect(getSpendHoldMode()).toBe("shadow");
+		vi.stubEnv("NODE_ENV", "test");
+		expect(getSpendHoldMode()).toBe("off");
+		vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "enforce");
+		expect(getSpendHoldMode()).toBe("enforce");
+	});
+});
+
+describe("preparedMaxOutputTokens", () => {
+	it.each([
+		[{ max_tokens: 2_024 }, 2_024],
+		[{ max_completion_tokens: 4_000 }, 4_000],
+		[{ max_output_tokens: 8_000 }, 8_000],
+		[{ generationConfig: { maxOutputTokens: 65_536 } }, 65_536],
+		[{ inferenceConfig: { maxTokens: 1_000 } }, 1_000],
+		[{ max_tokens: 10, max_completion_tokens: 500 }, 500],
+		[{ messages: [] }, undefined],
+		[{ max_tokens: 0 }, undefined],
+		[null, undefined],
+	])("reads %j as %s", (body, expected) => {
+		expect(preparedMaxOutputTokens(body)).toBe(expected);
+	});
+
+	it("ignores multipart bodies", () => {
+		expect(preparedMaxOutputTokens(new FormData())).toBeUndefined();
+	});
+});
+
 describe("estimateMaxRequestCostUsd", () => {
 	it("prices the prompt plus the full output budget without estimating", async () => {
 		vi.mocked(actions.calculateCosts).mockResolvedValue({
@@ -192,7 +230,35 @@ describe("estimateMaxRequestCostUsd", () => {
 			65_536,
 		]);
 		expect(args[12]).toBe(org.id);
-		expect(args[16]).toMatchObject({ allowOutputEstimate: false });
+		expect(args[16]).toMatchObject({
+			allowOutputEstimate: false,
+			servedServiceTier: null,
+		});
+	});
+
+	it("prices the service tier and generated and reference images", async () => {
+		vi.mocked(actions.calculateCosts).mockResolvedValue({
+			totalCost: 0.4,
+		} as Awaited<ReturnType<typeof actions.calculateCosts>>);
+		await estimateMaxRequestCostUsd({
+			model: "gpt-image-2",
+			provider: "openai",
+			region: null,
+			organizationId: org.id,
+			promptTokens: 100,
+			maxOutputTokens: 1_000,
+			serviceTier: "priority",
+			outputImageCount: 4,
+			inputImageCount: 2,
+			imageSize: "1024x1024",
+			imageQuality: "high",
+		});
+		const args = vi.mocked(actions.calculateCosts).mock.calls[0];
+		expect(args[8]).toBe(4);
+		expect(args[9]).toBe("1024x1024");
+		expect(args[10]).toBe(2);
+		expect(args[13]).toBe("high");
+		expect(args[16]).toMatchObject({ servedServiceTier: "priority" });
 	});
 
 	it("returns null for unpriced models", async () => {
@@ -335,7 +401,6 @@ describe("assertSpendHold admission", () => {
 		expect(actions.recordLimitHit).toHaveBeenCalledWith({
 			organizationId: org.id,
 			limitType: "inflight_spend",
-			blockedUsd: 1.64,
 		});
 		expect(scope.spendHold?.state).toBe("reserving");
 	});
@@ -523,6 +588,30 @@ describe("assertSpendHold release", () => {
 });
 
 describe("lease renewal", () => {
+	it("sends whole milliseconds for fractional lease seconds", async () => {
+		vi.stubEnv("GATEWAY_SPEND_HOLD_LEASE_SECONDS", "15.1251");
+		await hold(makeScope(0), 1).promise;
+		expect(reserveArgs()[5]).toBe("15125");
+	});
+
+	it("drops a hold whose scope never released it after the maximum age", async () => {
+		vi.useFakeTimers();
+		vi.stubEnv("GATEWAY_ORG_INFLIGHT_STALE_SECONDS", "60");
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+		expect(scope.spendHold?.state).toBe("held");
+
+		await vi.advanceTimersByTimeAsync(61_000);
+		renewSpendHoldsForTests();
+		await flush();
+
+		expect(scope.spendHold?.state).toBe("released");
+		expect(pipeline.hdel).toHaveBeenCalledTimes(1);
+		expect(
+			instrumentation.gatewaySpendHoldsExpiredTotal.inc,
+		).toHaveBeenCalled();
+	});
+
 	it("renews running holds and stops renewing released ones", async () => {
 		const scope = makeScope(0);
 		await hold(scope, 1).promise;

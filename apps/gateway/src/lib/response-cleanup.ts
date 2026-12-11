@@ -11,7 +11,7 @@ import type { ServerResponse } from "node:http";
  * middleware's `await next()` returns as soon as the streamed Response object
  * is produced, long before the stream finishes. Falls back to a `finally`
  * cleanup when the raw response is unavailable (e.g. internal `app.request()`
- * dispatches and tests).
+ * dispatches and tests) or already closed.
  */
 export async function runWithResponseCleanup(
 	c: Context<ServerTypes>,
@@ -30,7 +30,10 @@ export async function runWithResponseCleanup(
 	const outgoing = (c.env as { outgoing?: ServerResponse } | undefined)
 		?.outgoing;
 
-	if (outgoing) {
+	// 'close' is emitted once: a listener added after the client already
+	// disconnected (while earlier middleware awaited lookups) would never run
+	// and leak whatever the cleanup releases. Fall back to `finally` then.
+	if (outgoing && !outgoing.destroyed && !outgoing.closed) {
 		outgoing.once("close", runCleanup);
 		return await next();
 	}

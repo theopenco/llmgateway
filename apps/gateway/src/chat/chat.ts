@@ -170,6 +170,7 @@ import {
 	assertSpendHold,
 	estimateMaxRequestCostUsd,
 	resolveMaxOutputTokens,
+	preparedMaxOutputTokens,
 } from "@/lib/spend-reservation.js";
 import {
 	buildUpstreamErrorClientPayload,
@@ -9573,20 +9574,39 @@ chat.openapi(completions, async (c) => {
 			org: holdOrganization,
 			availableCreditsUsd:
 				getAvailableCredits(holdOrganization).totalAvailableCredits,
-			estimate: async () =>
-				await estimateMaxRequestCostUsd({
+			estimate: async () => {
+				// Model-aware, so image and file inputs count (the routing
+				// estimate is text-only).
+				let promptTokens = encodeChatMessages(messages, usedInternalModel);
+				if (tools && tools.length > 0) {
+					promptTokens += Math.round(JSON.stringify(tools).length / 4);
+				}
+				// The prepared body can send more than the client asked for
+				// (e.g. an Anthropic thinking budget raises max_tokens).
+				const prepared = preparedMaxOutputTokens(requestBody);
+				const requestedMaxTokens =
+					Math.max(max_tokens ?? 0, prepared ?? 0) || undefined;
+				return await estimateMaxRequestCostUsd({
 					model: usedInternalModel,
 					provider: holdProvider,
 					region: usedRegion ?? null,
 					organizationId: holdOrganization.id,
-					promptTokens: routingPromptTokens,
+					promptTokens,
 					maxOutputTokens: resolveMaxOutputTokens({
-						requestedMaxTokens: max_tokens,
+						requestedMaxTokens,
 						mappingMaxOutput: getUsedProviderMapping()?.maxOutput,
 						choices: n,
 					}),
 					customPricing: customPricingMapping,
-				}),
+					serviceTier: initialForwardedServiceTier,
+					outputImageCount: isImageGeneration
+						? Math.max(1, image_config?.n ?? n ?? 1)
+						: 0,
+					inputImageCount: inputImageCountFor(usedInternalModel),
+					imageSize: image_config?.image_size,
+					imageQuality: image_config?.image_quality,
+				});
+			},
 		});
 	}
 
