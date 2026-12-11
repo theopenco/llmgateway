@@ -488,8 +488,16 @@ export async function readSharedSessionContextPin(
 			.exec(),
 	) as [string | null, string | null, number];
 	const generation = stored ?? "";
+	return { pin: parsePin(pinned, generation), generation };
+}
+
+/** A stored pin of the given generation, else undefined. */
+function parsePin(
+	pinned: string | null,
+	generation: string,
+): SharedSessionContext | undefined {
 	if (!pinned) {
-		return { pin: undefined, generation };
+		return undefined;
 	}
 	try {
 		const stored = JSON.parse(pinned) as {
@@ -497,34 +505,47 @@ export async function readSharedSessionContextPin(
 			text?: unknown;
 			n?: unknown;
 		};
-		return {
-			pin:
-				stored.g === generation &&
-				typeof stored.text === "string" &&
-				typeof stored.n === "number"
-					? { text: stored.text, sessionCount: stored.n }
-					: undefined,
-			generation,
-		};
+		return stored.g === generation &&
+			typeof stored.text === "string" &&
+			typeof stored.n === "number"
+			? { text: stored.text, sessionCount: stored.n }
+			: undefined;
 	} catch {
-		return { pin: undefined, generation };
+		return undefined;
 	}
 }
 
+/**
+ * Pins a session's context and returns the pinned one. The first writer
+ * wins, so requests that open a session together all send the same text; a
+ * pin left over from an older generation is replaced.
+ */
 export async function writeSharedSessionContextPin(
 	projectId: string,
 	id: string,
 	generation: string,
 	context: SharedSessionContext,
-): Promise<void> {
-	await storageRedisClient.set(
-		keys.context(projectId, id),
-		JSON.stringify({
-			g: generation,
-			text: context.text,
-			n: context.sessionCount,
-		}),
+): Promise<SharedSessionContext> {
+	const key = keys.context(projectId, id);
+	const value = JSON.stringify({
+		g: generation,
+		text: context.text,
+		n: context.sessionCount,
+	});
+	const won = await storageRedisClient.set(
+		key,
+		value,
 		"EX",
 		CONTEXT_PIN_TTL_SECONDS,
+		"NX",
 	);
+	if (won) {
+		return context;
+	}
+	const existing = parsePin(await storageRedisClient.get(key), generation);
+	if (existing) {
+		return existing;
+	}
+	await storageRedisClient.set(key, value, "EX", CONTEXT_PIN_TTL_SECONDS);
+	return context;
 }

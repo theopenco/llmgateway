@@ -51,8 +51,11 @@ describe("developerText", () => {
 		);
 	});
 
-	it("stays linear on thousands of unclosed tags", () => {
-		const hostile = "<system-reminder>".repeat(10_000);
+	it.each([
+		["unclosed tags", "<system-reminder>".repeat(10_000)],
+		["tags that never end", "<system-reminder ".repeat(10_000)],
+		["long attributes", `<system-reminder ${"a".repeat(250)}`.repeat(700)],
+	])("stays linear on %s", (_name, hostile) => {
 		const started = performance.now();
 		developerText(hostile);
 		expect(performance.now() - started).toBeLessThan(500);

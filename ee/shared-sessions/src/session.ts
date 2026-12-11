@@ -78,13 +78,13 @@ export async function resolveSharedSessionContext(
 		}),
 		request.ownerId,
 	);
-	await writeSharedSessionContextPin(
+	const pinned = await writeSharedSessionContextPin(
 		request.projectId,
 		request.id,
 		generation,
 		context ?? { text: "", sessionCount: 0 },
 	);
-	return context;
+	return pinned.text ? pinned : null;
 }
 
 /** Stores what a served request adds to its session. */

@@ -24,9 +24,13 @@ export function sharedSessionAgentLabel(agent: string): string {
 	return agentLabels.get(agent) ?? agent;
 }
 
-// Stored text must not close (or reopen) the block it is quoted in.
+// Stored text must not close (or reopen) the block it is quoted in, nor
+// carry a tag an agent's harness gives system weight.
 function quote(text: string): string {
-	return text.replace(/<(?=\/?\s*(?:shared_sessions|session)\b)/gi, "&lt;");
+	return text.replace(
+		/<(?=\/?\s*(?:shared_sessions|session|system)\b)/gi,
+		"&lt;",
+	);
 }
 
 function attribute(value: string): string {

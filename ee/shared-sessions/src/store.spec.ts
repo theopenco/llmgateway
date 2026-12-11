@@ -255,6 +255,17 @@ describe("shared session store", () => {
 			sessionCount: 2,
 		});
 
+		// A request that opened the session at the same moment keeps the first pin.
+		expect(
+			await writeSharedSessionContextPin(PROJECT, id, empty.generation, {
+				text: "built a moment later",
+				sessionCount: 3,
+			}),
+		).toEqual({
+			text: "<shared_sessions>…</shared_sessions>",
+			sessionCount: 2,
+		});
+
 		await invalidateSharedSessionContexts(PROJECT);
 		const invalidated = await readSharedSessionContextPin(PROJECT, id);
 		expect(invalidated.pin).toBeUndefined();
