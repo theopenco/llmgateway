@@ -205,6 +205,16 @@ describe("shared sessions", () => {
 		const downgraded = await request("/settings", "PUT", enabled);
 		expect(downgraded.status).toBe(403);
 		expect((await (await request("/settings")).json()).available).toBe(false);
+		// An organization that lost the plan can still turn them off.
+		const turnedOff = await request("/settings", "PUT", {
+			...enabled,
+			enabled: false,
+		});
+		expect(turnedOff.status).toBe(200);
+		expect(await turnedOff.json()).toMatchObject({
+			settings: { enabled: false },
+			available: false,
+		});
 
 		await db
 			.update(tables.organization)
@@ -253,6 +263,20 @@ describe("shared sessions", () => {
 				.status,
 		).toBe(200);
 		expect(await storageRedisClient.ttl(key)).toBeLessThanOrEqual(DAY);
+	});
+
+	test("a shorter retention deletes sessions already past it", async () => {
+		const id = await seedSession(me, "session-1", "Add idempotency keys");
+		const key = `shared_sessions:s:${projectId}:${id}:meta`;
+		// Last request three days ago.
+		const threeDaysMs = 3 * DAY * 1000;
+		await storageRedisClient.hset(key, "updatedAt", Date.now() - threeDaysMs);
+		expect(
+			(await request("/settings", "PUT", { ...enabled, retentionDays: 1 }))
+				.status,
+		).toBe(200);
+		expect(await storageRedisClient.exists(key)).toBe(0);
+		expect((await listed()).sessions).toEqual([]);
 	});
 
 	test("developers see their own sessions until the project shares them", async () => {
@@ -401,6 +425,11 @@ describe("shared sessions", () => {
 				`shared_sessions:s:${projectId}:${id}:meta`,
 			),
 		).toBe(0);
+		// A request that was still in flight writes nothing back.
+		await seedSession(me, "late", "Late write");
+		expect(
+			await storageRedisClient.keys(`shared_sessions:s:${projectId}:*`),
+		).toEqual([]);
 	});
 
 	test("requires a signed-in user", async () => {

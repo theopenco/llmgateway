@@ -21,9 +21,9 @@ import {
 	deleteSharedSessions,
 	getSharedSession,
 	invalidateSharedSessionContexts,
+	applySharedSessionRetention,
 	listSharedSessionSummaries,
 	sharedSessionAgentLabel,
-	shortenSharedSessionRetention,
 	type SharedSessionSummary,
 } from "@llmgateway/shared-sessions";
 
@@ -210,15 +210,19 @@ sharedSessions.openapi(
 					"Only organization owners and admins or project admins can change shared session settings",
 			});
 		}
-		if (
-			!hasOrganizationEnterpriseFeature(access.organization, "shared_sessions")
-		) {
+		const settings = c.req.valid("json");
+		const available = hasOrganizationEnterpriseFeature(
+			access.organization,
+			"shared_sessions",
+		);
+		const zeroDataRetention = isZeroDataRetentionEnabled(access.organization);
+		// Sharing stays on only with the plan and without ZDR; an organization
+		// that lost either can always turn it off.
+		if (settings.enabled && !available) {
 			throw new HTTPException(403, {
 				message: "Shared sessions are not included in your enterprise plan",
 			});
 		}
-		const settings = c.req.valid("json");
-		const zeroDataRetention = isZeroDataRetentionEnabled(access.organization);
 		if (settings.enabled && zeroDataRetention) {
 			throw new HTTPException(400, {
 				message: zdrSharedSessionsConflictMessage,
@@ -230,15 +234,13 @@ sharedSessions.openapi(
 			.update(tables.project)
 			.set({ sharedSessions: settings })
 			.where(eq(tables.project.id, access.project.id));
-		// A session keeps the context it started with, so a change to who shares
-		// what has to drop every pinned context.
+		// Both repeat safely, so saving again repairs a failed attempt. A change
+		// to who shares what has to drop every pinned context.
 		await invalidateSharedSessionContexts(access.project.id);
-		if (settings.retentionDays < previous.retentionDays) {
-			await shortenSharedSessionRetention(
-				access.project.id,
-				settings.retentionDays,
-			);
-		}
+		await applySharedSessionRetention(
+			access.project.id,
+			settings.retentionDays,
+		);
 		await logAuditEvent({
 			organizationId: access.organization.id,
 			userId: access.user.id,
@@ -252,7 +254,7 @@ sharedSessions.openapi(
 		});
 		return c.json({
 			settings,
-			available: true,
+			available,
 			zeroDataRetention,
 			canManage: true,
 		});
