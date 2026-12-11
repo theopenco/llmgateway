@@ -54,6 +54,10 @@ import {
 	toAnthropicWebFetchTool,
 	usesAnthropicMessagesApi,
 } from "./anthropic-tool-search.js";
+import {
+	dropEmptyAssistantTurns,
+	isBlankContent,
+} from "./drop-empty-assistant-turns.js";
 import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
@@ -2031,6 +2035,15 @@ export async function prepareRequestBody(
 		});
 		messages = unnamedToolCalls.messages;
 	}
+	const emptyAssistantTurns = dropEmptyAssistantTurns(messages);
+	if (emptyAssistantTurns.droppedTurns > 0) {
+		logger.debug("Dropping empty assistant turns from conversation history", {
+			usedProvider,
+			usedInternalModel,
+			droppedTurns: emptyAssistantTurns.droppedTurns,
+		});
+		messages = emptyAssistantTurns.messages;
+	}
 	// Check after dropping unnamed calls, so a marker on a dropped result does
 	// not count, and before provider transforms can strip a caller's markers.
 	const hasCacheMarker = (part: object) =>
@@ -3060,8 +3073,8 @@ export async function prepareRequestBody(
 	// above and Claude's Messages/Converse transforms below, which rebuild each
 	// message and replay the provider's own thinking blocks from it. An
 	// assistant message that carried only reasoning (no content/tool_calls — an
-	// incomplete prior turn replayed for the Responses API) becomes empty here,
-	// so drop it.
+	// incomplete prior turn replayed for the Responses API, or a signed turn
+	// with blank content) becomes empty here, so drop it.
 	const replaysAnthropicThinking =
 		(modelDef?.family === "anthropic" ||
 			resolvedProviderMapping?.reasoning === true) &&
@@ -3089,7 +3102,7 @@ export async function prepareRequestBody(
 		if (
 			reasoningDetails !== undefined &&
 			m.role === "assistant" &&
-			(m.content === null || m.content === undefined) &&
+			isBlankContent(m.content) &&
 			(!m.tool_calls || m.tool_calls.length === 0)
 		) {
 			return [];
