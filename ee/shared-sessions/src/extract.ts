@@ -110,6 +110,9 @@ const PEM_PRIVATE_KEY =
  * sessions already stored stay readable under theirs.
  */
 export function digest(...parts: string[]): string {
+	// Keyed HMAC over user ids, session ids and message text, not password
+	// storage.
+	// lgtm[js/insufficient-password-hash]
 	return createHmac("sha256", getApiKeyHashSecret())
 		.update(`shared-sessions:${parts.join("\n")}`)
 		.digest("hex")
