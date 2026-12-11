@@ -302,6 +302,24 @@ describe("transcriptions", () => {
 		expect(json.error.param).toBe("url");
 	});
 
+	test("/v1/audio/transcriptions refuses data: audio URLs", async () => {
+		await seedKeys("real-token-stt-data-url", "token-id-stt-data-url");
+		await seedGeminiKey("token-id-stt-data-url");
+
+		const form = new FormData();
+		form.append("model", "gemini-transcribe-1");
+		form.append("url", "data:audio/wav;base64,AAAA");
+		const res = await app.request("/v1/audio/transcriptions", {
+			method: "POST",
+			headers: { Authorization: "Bearer real-token-stt-data-url" },
+			body: form,
+		});
+
+		expect(res.status).toBe(400);
+		const json = await res.json();
+		expect(json.error.code).toBe("invalid_url");
+	});
+
 	test("/v1/audio/transcriptions rejects unknown models", async () => {
 		await seedKeys("real-token-stt-unknown", "token-id-stt-unknown");
 

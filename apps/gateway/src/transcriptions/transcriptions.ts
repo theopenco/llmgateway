@@ -464,6 +464,10 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 	if (url) {
 		// The provider fetches the URL itself; still refuse internal targets.
 		try {
+			// The guard lets data: URLs through; the provider must fetch the URL.
+			if (!/^https?:\/\//i.test(url)) {
+				throw new Error("Content URL must use https");
+			}
 			await assertSafeUserContentUrl(url);
 		} catch (error) {
 			// A resolver outage is ours to retry, not the caller's input to fix.
