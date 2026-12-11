@@ -112,6 +112,15 @@ function errorMessage(error: unknown, fallback: string) {
 		: fallback;
 }
 
+function sameSettings(a: Settings, b: Settings) {
+	return (
+		a.enabled === b.enabled &&
+		a.scope === b.scope &&
+		a.injectContext === b.injectContext &&
+		a.retentionDays === b.retentionDays
+	);
+}
+
 function relativeTime(value: string) {
 	return formatDistanceToNow(new Date(value), { addSuffix: true });
 }
@@ -173,8 +182,11 @@ function SettingsCard({
 	// Without the plan the only change left is turning sharing off.
 	const frozen = locked || !data.available;
 	const scope = SCOPES.find((option) => option.value === settings.scope);
-	const update = (change: Partial<Settings>) =>
-		setDraft({ ...settings, ...change });
+	// A change back to what is saved leaves nothing to save.
+	const update = (change: Partial<Settings>) => {
+		const next = { ...settings, ...change };
+		setDraft(sameSettings(next, data.settings) ? null : next);
+	};
 
 	return (
 		<Card>
@@ -193,8 +205,7 @@ function SettingsCard({
 						<AlertTitle>Not included in your plan</AlertTitle>
 						<AlertDescription>
 							Nothing is recorded or shared on this project. Sessions already
-							stored are kept until their retention ends: delete them below,
-							then turn sharing off.
+							stored are kept until their retention ends or you delete them.
 						</AlertDescription>
 					</Alert>
 				)}
@@ -213,9 +224,11 @@ function SettingsCard({
 					title="Share sessions between coding agents"
 					description="Applies to recognized coding agents that send a session id on this project's API keys."
 					checked={settings.enabled}
+					// Judged by the saved setting, so an unsaved switch can be undone.
 					disabled={
 						locked ||
-						((data.zeroDataRetention || !data.available) && !settings.enabled)
+						((data.zeroDataRetention || !data.available) &&
+							!data.settings.enabled)
 					}
 					onChange={(enabled) => update({ enabled })}
 				/>
@@ -437,9 +450,12 @@ function SessionDialog({
 function SessionsCard({
 	projectId,
 	canManage,
+	retained = false,
 }: {
 	projectId: string;
 	canManage: boolean;
+	/** Sharing is off: show what is still stored, and nothing when none is. */
+	retained?: boolean;
 }) {
 	const api = useApi();
 	const queryClient = useQueryClient();
@@ -497,15 +513,21 @@ function SessionsCard({
 		}
 	}
 
+	if (retained && sessions.length === 0) {
+		return null;
+	}
+
 	return (
 		<Card>
 			<CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
 				<div className="flex flex-col gap-1.5">
 					<CardTitle>Sessions</CardTitle>
 					<CardDescription>
-						{query.data?.visibility === "member"
-							? "Your sessions on this project, newest first."
-							: "Every developer's sessions on this project, newest first."}
+						{retained
+							? "Stored while sharing was on. Kept until their retention ends or you delete them."
+							: query.data?.visibility === "member"
+								? "Your sessions on this project, newest first."
+								: "Every developer's sessions on this project, newest first."}
 					</CardDescription>
 				</div>
 				{deletable.length > 0 && (
@@ -671,8 +693,8 @@ export function SharedSessions({ projectId }: { projectId: string }) {
 		"shared_sessions",
 	);
 	const queryOptions = { params: { path: { id: projectId } } };
-	// Loaded without the plan too: a project that lost it while sharing can
-	// still be switched off and its stored sessions deleted.
+	// Loaded without the plan too: a project that lost it can still switch
+	// sharing off and delete the sessions it stored.
 	const settings = api.useQuery(
 		"get",
 		"/projects/{id}/shared-sessions/settings",
@@ -692,26 +714,35 @@ export function SharedSessions({ projectId }: { projectId: string }) {
 				</p>
 			</div>
 			{!manageable ? (
-				<EnterpriseFeatureCard
-					description="Shared sessions are available on the Enterprise plan"
-					features={[
-						"Sessions from Claude Code, Codex, OpenCode, Cursor and other coding agents in one place",
-						"A new session starts with the developer's earlier ones, whatever agent ran them",
-						"Share per developer or across the whole project",
-						"MCP tools for agents to look sessions up on demand",
-						"Credentials redacted, configurable retention, every change audited",
-					]}
-					actions={
-						<Button variant="outline" asChild>
-							<Link href={DOCS_URL}>Read the docs</Link>
-						</Button>
-					}
-				>
-					A developer who moves from one coding agent to another loses the
-					session: the plan, the decisions, the files already changed. Shared
-					sessions keep that context at the gateway and hand it to the next
-					agent.
-				</EnterpriseFeatureCard>
+				<>
+					<EnterpriseFeatureCard
+						description="Shared sessions are available on the Enterprise plan"
+						features={[
+							"Sessions from Claude Code, Codex, OpenCode, Cursor and other coding agents in one place",
+							"A new session starts with the developer's earlier ones, whatever agent ran them",
+							"Share per developer or across the whole project",
+							"MCP tools for agents to look sessions up on demand",
+							"Credentials redacted, configurable retention, every change audited",
+						]}
+						actions={
+							<Button variant="outline" asChild>
+								<Link href={DOCS_URL}>Read the docs</Link>
+							</Button>
+						}
+					>
+						A developer who moves from one coding agent to another loses the
+						session: the plan, the decisions, the files already changed. Shared
+						sessions keep that context at the gateway and hand it to the next
+						agent.
+					</EnterpriseFeatureCard>
+					{settings.data && (
+						<SessionsCard
+							projectId={projectId}
+							canManage={settings.data.canManage}
+							retained
+						/>
+					)}
+				</>
 			) : settings.isPending ? (
 				<Skeleton className="h-72" />
 			) : settings.isError ? (
