@@ -486,7 +486,9 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 		model: upstreamModel,
 		...(file ? { file: { name: file.name, size: file.size } } : {}),
 		...(url ? { url } : {}),
-		...(language ? { language, format: true } : {}),
+		...(language
+			? { language, ...(providerId === "xai" ? { format: true } : {}) }
+			: {}),
 		...(diarize ? { diarize: true } : {}),
 		...(fillerWords ? { filler_words: true } : {}),
 		...(keyterms.length > 0 ? { keyterm: keyterms } : {}),
