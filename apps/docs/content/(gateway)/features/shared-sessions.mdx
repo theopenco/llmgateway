@@ -31,7 +31,7 @@ The recording runs the same two commands with sharing off and then on: a plan ag
 2. On the session's first request, the gateway appends the most recent earlier sessions to the end of the system prompt, marked as reference data.
 3. When the request completes, the gateway stores what it added to the session.
 
-The same text is sent on every later turn, so provider prompt caches stay warm. The gateway rebuilds a session's context after two hours, or sooner when a session is deleted, the project's settings change, or a session it quotes reaches the end of its retention. Between rebuilds, sessions recorded later are reachable through the [MCP tools](#read-sessions-on-demand).
+The same text is sent on every later turn, so provider prompt caches stay warm. The gateway rebuilds a session's context after two hours, or sooner when a session it quotes is gone (deleted, expired or pushed out by newer ones) or the project's sharing settings change. Between rebuilds, sessions recorded later are reachable through the [MCP tools](#read-sessions-on-demand).
 
 It works on `/v1/chat/completions`, the [Anthropic Messages endpoint](/features/anthropic-endpoint) and the Responses endpoint, so agents that speak different API formats share with each other. When the gateway added sessions to a request, the response carries `x-llmgateway-shared-sessions` with their count.
 
