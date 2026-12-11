@@ -81,6 +81,7 @@ import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { models as modelDefinitions } from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
 
 import {
 	buildTranscriptionBody,
@@ -456,6 +457,24 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 			} satisfies TranscriptionErrorBody,
 			400,
 		);
+	}
+	if (url) {
+		// The provider fetches the URL itself; still refuse internal targets.
+		try {
+			await assertSafeUserContentUrl(url);
+		} catch (error) {
+			return c.json(
+				{
+					error: {
+						message: `Invalid audio URL: ${error instanceof Error ? error.message : String(error)}`,
+						type: "invalid_request_error",
+						param: "url",
+						code: "invalid_url",
+					},
+				} satisfies TranscriptionErrorBody,
+				400,
+			);
+		}
 	}
 	const responseModel = formatUsedModelForDisplay(
 		providerId,
