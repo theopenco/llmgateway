@@ -158,6 +158,15 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	`zdr_storage_conflict`.
 </Callout>
 
+<Callout type="info">
+	[Shared sessions](/features/shared-sessions) (Enterprise, off by default) keep
+	what a developer asked a coding agent and the agent's final answers in the
+	same dedicated storage, for 1 to 30 days after a session's last request,
+	regardless of your organization's data retention policy, and are not billed as
+	data storage. While zero data retention is active nothing is stored, and the
+	EU endpoint never stores sessions.
+</Callout>
+
 ## Flagged Content
 
 The [gateway content filter](/resources/error-handling#gateway-content-filter) keeps an encrypted copy of requests its deciding classifier flags for abuse categories LLM Gateway chooses to review (for example child safety, sexual content, or cyber abuse), whether or not the request was blocked. This happens on every plan except Enterprise (unless the Enterprise agreement provides for it) and independently of the retention level, so it also applies to Metadata Only, DevPass, and chat organizations.

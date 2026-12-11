@@ -22,7 +22,8 @@ export interface EnterpriseFeatureDefinition {
 		| "network"
 		| "radio"
 		| "key-round"
-		| "book-open";
+		| "book-open"
+		| "arrow-right-left";
 	accent: "indigo" | "amber" | "emerald" | "rose" | "sky" | "violet";
 	keywords: string[];
 	benefits: Array<{ title: string; description: string }>;
@@ -1532,6 +1533,122 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 			code: `npx @llmgateway/cli skills list
 npx @llmgateway/cli skills add code-review --agent claude
 npx @llmgateway/cli skills add --all --agent codex`,
+		},
+	},
+	{
+		slug: "shared-sessions",
+		title: "Shared Sessions",
+		subtitle: "Switch coding agents without starting over",
+		tagline:
+			"Every coding agent on a project starts with what the others already did.",
+		description:
+			"The gateway records each coding session and hands it to the next one, so a developer who moves from one coding agent to another keeps the plan, the decisions and the list of changed files.",
+		longDescription:
+			"A coding session lives in the agent that ran it. When a developer switches agents, or picks a different one for the next task, the new agent starts empty and has to be told everything again. Every one of those agents already sends its requests through LLM Gateway, so the gateway can carry the context across. With Shared Sessions on for a project, it stores what the developer asked, the agent's final answers and the files it changed, and adds the most recent sessions from the same working directory to the system prompt of a new session. It works across the OpenAI-compatible, Anthropic Messages and Responses endpoints, so agents that speak different API formats share with each other, and the same text is sent on every turn so prompt caches stay warm. Agents can also look sessions up through MCP tools. Sharing is per developer by default or across the whole project, credentials are redacted before anything is stored, and every setting change and deletion lands in [[audit-logs]]. It stays off under [[zero-data-retention]].",
+		iconName: "arrow-right-left",
+		accent: "violet",
+		keywords: [
+			"share coding agent sessions",
+			"switch coding agents keep context",
+			"Claude Code Codex shared context",
+			"coding agent memory for teams",
+			"cross-agent session handoff",
+		],
+		benefits: [
+			{
+				title: "No setup per agent",
+				description:
+					"Sessions are recorded and handed over at the gateway. Developers keep their API key and change nothing.",
+			},
+			{
+				title: "Across API formats",
+				description:
+					"A session run through the Anthropic Messages endpoint continues in an agent that uses chat completions or the Responses API.",
+			},
+			{
+				title: "Cache-friendly",
+				description:
+					"A session keeps the context it started with, appended after the agent's own system prompt, so provider prompt caches still hit.",
+			},
+			{
+				title: "Scoped and auditable",
+				description:
+					"Share per developer or per project, never across projects. Choose retention from 1 to 30 days and delete any session from the dashboard.",
+			},
+		],
+		useCases: [
+			{
+				title: "Switching agents mid-task",
+				description:
+					"Start in one agent, finish in another, and skip re-explaining the task.",
+			},
+			{
+				title: "The right agent for each step",
+				description:
+					"Plan in one tool and implement in another, with the plan carried over.",
+			},
+			{
+				title: "Team handoffs",
+				description:
+					"With project sharing, a teammate's agent starts with what was already tried on the same repository.",
+			},
+		],
+		howItWorks: [
+			{
+				step: "01",
+				title: "Enable",
+				description:
+					"Under Project → Settings → Shared Sessions, turn sharing on and choose who shares and how long sessions are kept.",
+			},
+			{
+				step: "02",
+				title: "Record",
+				description:
+					"As coding agents work, the gateway stores each session's requests, final answers and changed files, with credentials redacted.",
+			},
+			{
+				step: "03",
+				title: "Continue",
+				description:
+					"A new session in any agent starts with the latest sessions from the same working directory, and can read more through MCP tools.",
+			},
+		],
+		faq: [
+			{
+				question: "Which coding agents does it work with?",
+				answer:
+					"Any recognized coding agent that sends a session id and uses tool calling through LLM Gateway, on the OpenAI-compatible, Anthropic Messages or Responses endpoint.",
+			},
+			{
+				question: "What exactly is stored?",
+				answer:
+					"What the developer typed, the agent's final answer of each turn, paths of changed files, and the agent, model and working directory. Tool results and file contents are not stored, and credentials in known formats are redacted.",
+			},
+			{
+				question: "Can developers see each other's sessions?",
+				answer:
+					"Not by default: a developer's agents share that developer's own sessions. An admin can widen sharing to the whole project. Sessions never cross projects.",
+			},
+			{
+				question: "Does it work with zero data retention?",
+				answer:
+					"No. Shared sessions store prompts and answers, so nothing is recorded or shared while a zero data retention policy applies, and the EU endpoint never stores sessions.",
+			},
+		],
+		codeExample: {
+			title: "What a new session starts with",
+			language: "xml",
+			code: `<shared_sessions>
+Earlier coding sessions on this project, shared by LLM Gateway...
+
+<session agent="Claude Code" author="you" last_active="2026-12-11T10:30Z"
+         workspace="/Users/dev/payments-api">
+Task: Add idempotency keys to the refunds endpoint
+Later request: Store keys in Redis for 24 hours
+Last answer: Refund requests now reject a reused Idempotency-Key...
+Files changed: src/refunds.ts, src/idempotency.ts
+</session>
+</shared_sessions>`,
 		},
 	},
 	{
