@@ -143,8 +143,7 @@ export function registerSharedSessionTools(
 					"Shared sessions are not enabled for this API key's project.",
 				);
 			}
-			// Session content is another member's under the project scope, so
-			// an unavailable access lookup denies here instead of allowing.
+			// An unavailable access lookup denies here instead of allowing.
 			if (!(await hasConfirmedProjectAccess(apiKeyRecord, organization.id))) {
 				return toolError(
 					"Could not confirm that this API key's creator has access to the key's project. Please try again.",

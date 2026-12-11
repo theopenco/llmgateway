@@ -418,10 +418,14 @@ describe("shared coding-agent sessions", () => {
 		expect(shared).toContain('author=\\"you\\"');
 	});
 
-	test("project scope shares nothing while the key creator's access is unconfirmed", async () => {
-		await setSharedSessions({ scope: "project" });
+	test("shares nothing while the key creator's project access is unconfirmed", async () => {
 		const mine = await seedKey("unconfirmed-token");
 		const teammate = await seedTeammate();
+		await agentRequest({
+			token: mine,
+			sessionId: "my-earlier-session",
+			prompts: ["My earlier refactor"],
+		});
 		await agentRequest({
 			token: teammate,
 			sessionId: "teammate-session",
@@ -430,24 +434,29 @@ describe("shared coding-agent sessions", () => {
 
 		// The request path serves a request whose membership lookup failed.
 		projectAccess.unavailable = true;
-		const unconfirmed = await agentRequest({
-			token: mine,
-			agent: "codex",
-			sessionId: "my-session",
-			prompts: ["Continue"],
-		});
-		expect(unconfirmed.status).toBe(200);
-		expect(lastUpstream()).not.toContain("<shared_sessions>");
+		for (const scope of ["member", "project"] as const) {
+			await setSharedSessions({ scope });
+			const unconfirmed = await agentRequest({
+				token: mine,
+				agent: "codex",
+				sessionId: `unconfirmed-${scope}`,
+				prompts: ["Continue"],
+			});
+			expect(unconfirmed.status).toBe(200);
+			expect(lastUpstream()).not.toContain("<shared_sessions>");
+		}
 
 		// Nothing was pinned, so the session shares once access is confirmed.
 		projectAccess.unavailable = false;
 		await agentRequest({
 			token: mine,
 			agent: "codex",
-			sessionId: "my-session",
+			sessionId: "unconfirmed-project",
 			prompts: ["Continue"],
 		});
-		expect(lastUpstream()).toContain("Teammate rotates the signing keys");
+		const shared = lastUpstream();
+		expect(shared).toContain("Teammate rotates the signing keys");
+		expect(shared).toContain("My earlier refactor");
 	});
 
 	test("a request that takes part bypasses the response cache", async () => {

@@ -68,7 +68,7 @@ export function resolveSharedSessionParticipation(
 /**
  * Whether the key's creator can still reach the project, failing closed. The
  * request path lets a request through when this lookup is unavailable, which
- * must not hand a member their teammates' sessions.
+ * must not hand out stored sessions.
  */
 export async function hasConfirmedProjectAccess(
 	apiKey: { createdBy: string; projectId: string },
@@ -119,11 +119,8 @@ export async function prepareSharedSession(input: {
 		config,
 		snapshot,
 	});
-	if (!config.injectContext) {
-		return { request, context: null };
-	}
 	if (
-		config.scope === "project" &&
+		!config.injectContext ||
 		!(await hasConfirmedProjectAccess(apiKey, input.organizationId))
 	) {
 		return { request, context: null };
