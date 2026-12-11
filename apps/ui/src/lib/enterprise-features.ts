@@ -1568,7 +1568,7 @@ npx @llmgateway/cli skills add --all --agent codex`,
 			{
 				title: "Cache-friendly",
 				description:
-					"A session keeps the context it started with, appended after the agent's own system prompt, so provider prompt caches still hit.",
+					"The context is appended after the agent's own system prompt and stays the same for up to two hours, so provider prompt caches still hit.",
 			},
 			{
 				title: "Scoped and auditable",
@@ -1622,7 +1622,7 @@ npx @llmgateway/cli skills add --all --agent codex`,
 			{
 				question: "What exactly is stored?",
 				answer:
-					"What the developer typed, the agent's final answer of each turn, paths of changed files, and the agent, model and working directory. Tool results and file contents are not stored, and credentials in known formats are redacted.",
+					"What the developer typed, the agent's final answer of each turn, paths of changed files, and the agent, model and working directory. Tool results are not stored, and credentials in known formats are redacted.",
 			},
 			{
 				question: "Can developers see each other's sessions?",

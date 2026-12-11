@@ -24,7 +24,7 @@ The recording runs the same two commands twice in the same repository: a plan ag
 Every coding agent on a project already sends its requests through LLM Gateway. With Shared Sessions on, the gateway:
 
 1. Records each session: what the developer asked, the agent's final answers and the files it changed.
-2. Adds the most recent sessions from the same working directory to the system prompt of a new session, marked as reference data.
+2. Adds the most recent sessions from the same working directory to the system prompt of a new session, marked as reference data. Directories match by path or by name, and sessions whose directory is unknown are included.
 3. Sends the same text on every turn of that session, so provider prompt caches stay warm.
 
 It works across `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, so agents that speak different API formats share with each other. Developers keep their API key and change nothing. A response to a request that received sessions carries `x-llmgateway-shared-sessions` with their count.
@@ -37,7 +37,7 @@ It works across `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, so a
 | Retention         | 1 to 30 days after a session's last request                                                                                                                    |
 | Automatic context | On, or off to keep sessions reachable through MCP only                                                                                                         |
 
-Sessions never leave their project. Credentials in known formats are redacted before anything is stored, and tool results and file contents are not stored at all. Owners, admins and project admins read and delete sessions under **Settings → Shared Sessions**, and setting changes and deletions land in the audit log. Nothing is recorded or shared while a zero data retention policy applies, or on the EU endpoint.
+Sessions never leave their project. Credentials in known formats are redacted before anything is stored. Tool results are not stored; a file is kept only where a developer pasted it or the agent quoted it. Owners, admins and project admins read and delete sessions under **Settings → Shared Sessions**, and setting changes and deletions land in the audit log. Nothing is recorded or shared while a zero data retention policy applies, or on the EU endpoint.
 
 ## Read Sessions From an Agent
 

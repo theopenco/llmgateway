@@ -31,7 +31,7 @@ The recording runs the same two commands with sharing off and then on: a plan ag
 2. On the session's first request, the gateway appends the most recent earlier sessions to the end of the system prompt, marked as reference data.
 3. When the request completes, the gateway stores what it added to the session.
 
-The same text is sent on every later turn of the session, so provider prompt caches stay warm. A session keeps the context it started with; sessions recorded later reach it through the [MCP tools](#read-sessions-on-demand).
+The same text is sent on every later turn, so provider prompt caches stay warm. The gateway rebuilds a session's context after two hours, or sooner when a session is deleted, the project's settings change, or a session it quotes reaches the end of its retention. Between rebuilds, sessions recorded later are reachable through the [MCP tools](#read-sessions-on-demand).
 
 It works on `/v1/chat/completions`, the [Anthropic Messages endpoint](/features/anthropic-endpoint) and the Responses endpoint, so agents that speak different API formats share with each other. When the gateway added sessions to a request, the response carries `x-llmgateway-shared-sessions` with their count.
 
@@ -41,7 +41,7 @@ It works on `/v1/chat/completions`, the [Anthropic Messages endpoint](/features/
 - The request carries a session id and function tools. Title, summary and quota calls an agent makes without tools are ignored.
 - The key is a regular API key of an Enterprise organization.
 
-An agent that sends neither a session id nor tools takes no part.
+An agent that sends neither a session id nor tools takes no part. Requests that do take part bypass the project's [response cache](/features/caching/gateway-caching), since their answers draw on one member's sessions.
 
 ### What a new session receives
 
@@ -55,15 +55,16 @@ Only sessions from the same working directory are included: the same path, or th
 
 ## What is stored
 
-| Stored per session                            | Limit                              |
-| --------------------------------------------- | ---------------------------------- |
-| Agent, model, working directory, timestamps   |                                    |
-| What the developer typed                      | 2,000 characters per message       |
-| The agent's final answer of each turn         | 3,000 characters                   |
-| Paths of files changed by edit or patch calls | 40 paths                           |
-| Turns kept                                    | The latest 30 requests and answers |
+| Stored per session                            | Limit                                                                   |
+| --------------------------------------------- | ----------------------------------------------------------------------- |
+| Agent, model, working directory, timestamps   |                                                                         |
+| What the developer typed                      | 2,000 characters per message                                            |
+| The agent's final answer of each turn         | 3,000 characters                                                        |
+| Paths of files changed by edit or patch calls | 40 paths                                                                |
+| Turns kept                                    | The latest 30 requests and answers                                      |
+| Sessions kept                                 | The latest 1,000 per project and 200 per member; older ones are deleted |
 
-Tool results, file contents, reasoning and text an agent's harness adds around a message are not stored. Within a session only the main conversation is recorded: a thread that opens with a different message and holds a single request, such as a subagent task, is skipped. Credentials in known formats are redacted before anything is written.
+Tool results, reasoning and text an agent's harness adds around a message are not stored. Messages and answers are stored as written, so a file a developer pasted or an agent quoted is kept with them. Within a session only the main conversation is recorded: a thread that opens with a different message and holds a single request, such as a subagent task, is skipped. Credentials in known formats are redacted before anything is written.
 
 Sessions are kept in dedicated storage, apart from request logs, for the retention you choose: 1 to 30 days after a session's last request. This is independent of the organization's [data retention level](/features/data-retention) and is not billed as data storage.
 

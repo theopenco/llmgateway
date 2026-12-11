@@ -9,7 +9,7 @@ faqs:
   - question: "Can different coding agents share sessions?"
     answer: "Yes, when they send their requests through the same gateway project. LLM Gateway records each coding session and adds the most recent ones to the system prompt of a new session, across the chat completions, Anthropic Messages and Responses endpoints. A session planned in one agent can continue in another without copying anything."
   - question: "What does LLM Gateway store from a coding session?"
-    answer: "What the developer typed, the agent's final answer of each turn, the paths of files it changed, and the agent, model and working directory. Tool results, file contents and reasoning are not stored, and credentials in known formats are redacted first. Sessions are kept for 1 to 30 days after their last request."
+    answer: "What the developer typed, the agent's final answer of each turn, the paths of files it changed, and the agent, model and working directory. Tool results and reasoning are not stored, and credentials in known formats are redacted first. Sessions are kept for 1 to 30 days after their last request."
   - question: "Does sharing sessions break prompt caching?"
     answer: "No. The shared context is appended after the agent's own system prompt and stays the same for the whole session, so the agent's cached prefix is untouched and later turns keep hitting the cache."
   - question: "Can developers see each other's sessions?"
@@ -48,7 +48,7 @@ Nothing else changed between the two runs. No file was written by the first agen
 ## How shared sessions work
 
 1. A coding agent sends a tool-calling request with a session id. The gateway recognizes the agent and reads the session id it already sends.
-2. On the session's first request, the gateway appends the most recent earlier sessions from the same working directory to the end of the system prompt.
+2. On the session's first request, the gateway appends the most recent earlier sessions from the same working directory to the end of the system prompt. Directories match by path or by name, and sessions whose directory is unknown are included.
 3. When the request completes, the gateway stores what it added to the session.
 
 The appended block is plain text and marked as reference data:
@@ -72,11 +72,11 @@ It works on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, so an ag
 | Stored                                        | Not stored                               |
 | --------------------------------------------- | ---------------------------------------- |
 | What the developer typed, per message         | Tool results and command output          |
-| The agent's final answer of each turn         | File contents                            |
+| The agent's final answer of each turn         | Files the agent read                     |
 | Paths of files changed by edit or patch calls | Reasoning                                |
 | Agent, model, working directory, timestamps   | Text the agent's harness adds on its own |
 
-Credentials in known formats are redacted before anything is written. Sessions are kept for 1 to 30 days after their last request, in storage separate from request logs, and you can delete any of them from the dashboard. A deleted session is removed at once, and sessions that received it drop it on their next request.
+Messages and answers are stored as written, so a file the developer pasted or the agent quoted is kept with them. Credentials in known formats are redacted before anything is written. Sessions are kept for 1 to 30 days after their last request, in storage separate from request logs, and you can delete any of them from the dashboard. A deleted session is removed at once, and sessions that received it drop it on their next request.
 
 ## Who shares with whom
 
@@ -92,7 +92,7 @@ Sessions never leave their project. Only recognized coding agents take part, so 
 Coding agents depend on prompt caching, and a changing system prompt would break it. Two choices keep the cache intact:
 
 - The block goes **after** the agent's own system prompt, so the agent's cached prefix is untouched.
-- A session keeps the context it started with. The same text is sent on every turn, so later turns keep hitting the cache.
+- A session keeps its context for up to two hours before the gateway rebuilds it. The same text is sent on every turn in between, so later turns keep hitting the cache.
 
 The block adds at most about 2,000 input tokens. Sessions recorded after a session started reach it through MCP instead.
 
