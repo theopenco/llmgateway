@@ -67,6 +67,30 @@ describe("dropEmptyAssistantTurns", () => {
 			},
 		],
 		[
+			"encrypted reasoning",
+			{
+				role: "assistant",
+				content: null,
+				reasoning_details: [
+					{
+						type: "reasoning.encrypted",
+						data: "enc",
+						format: "openai-responses-v1",
+					},
+				],
+			},
+		],
+		[
+			"a reasoning signature",
+			{
+				role: "assistant",
+				content: "",
+				reasoning_details: [
+					{ type: "reasoning.text", text: "", signature: "sig" },
+				],
+			},
+		],
+		[
 			"message items",
 			{
 				role: "assistant",
