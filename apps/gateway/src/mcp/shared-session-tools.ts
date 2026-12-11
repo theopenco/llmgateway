@@ -2,7 +2,10 @@ import { z } from "zod";
 
 import { findOrganizationById, findProjectById } from "@/lib/cached-queries.js";
 import { isZeroDataRetentionEnabled } from "@/lib/compliance.js";
-import { resolveSharedSessionsAccess } from "@/lib/shared-sessions.js";
+import {
+	hasConfirmedProjectAccess,
+	resolveSharedSessionsAccess,
+} from "@/lib/shared-sessions.js";
 
 import { logger, toError } from "@llmgateway/logger";
 import { SHARED_SESSION_SCOPES } from "@llmgateway/shared/shared-sessions";
@@ -135,9 +138,16 @@ export function registerSharedSessionTools(
 					apiKeyRecord,
 				),
 			});
-			if (!config) {
+			if (!config || !organization) {
 				return toolError(
 					"Shared sessions are not enabled for this API key's project.",
+				);
+			}
+			// Session content is another member's under the project scope, so
+			// an unavailable access lookup denies here instead of allowing.
+			if (!(await hasConfirmedProjectAccess(apiKeyRecord, organization.id))) {
+				return toolError(
+					"Could not confirm that this API key's creator has access to the key's project. Please try again.",
 				);
 			}
 			return await run(config);

@@ -164,6 +164,7 @@ import {
 import {
 	captureSharedSession,
 	prepareSharedSession,
+	resolveSharedSessionParticipation,
 	type PreparedSharedSession,
 } from "@/lib/shared-sessions.js";
 import {
@@ -8349,11 +8350,24 @@ chat.openapi(completions, async (c) => {
 	// a caller bypass the response cache (both read and write) without turning
 	// the project setting off.
 	const noCache = c.req.header("x-no-cache") === "true";
+	// Shared sessions (enterprise): set when this request takes part. Its
+	// answer draws on one member's earlier sessions, so it is neither cached
+	// nor replayed for another caller.
+	const sharedSessionsConfig = resolveSharedSessionParticipation({
+		organization,
+		project,
+		apiKey,
+		source,
+		sessionId,
+		hasFunctionTools: tools?.some((tool) => tool.type === "function") === true,
+		zeroDataRetentionEnabled: zeroDataRetentionEnabled || sponsoredOnboarding,
+	});
 	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
 		organization.devPlan !== "none" ||
 		noCache ||
 		zeroDataRetentionEnabled ||
+		sharedSessionsConfig !== null ||
 		isEuGatewayMode()
 			? false
 			: projectCachingEnabled;
@@ -9382,18 +9396,16 @@ chat.openapi(completions, async (c) => {
 		);
 	}
 
-	// Shared sessions (enterprise): a coding agent's session starts with the
-	// developer's earlier sessions from other agents. Added last, after every
-	// classifier and filter has read the caller's own messages.
+	// Shared sessions: a coding agent's session starts with the developer's
+	// earlier sessions from other agents. Added last, after every classifier
+	// and filter has read the caller's own messages.
 	sharedSession.prepared = await prepareSharedSession({
-		organization,
-		project,
+		config: sharedSessionsConfig,
+		organizationId: project.organizationId,
 		apiKey,
 		source,
 		sessionId,
 		messages: messages as BaseMessage[],
-		hasFunctionTools: tools?.some((tool) => tool.type === "function") === true,
-		zeroDataRetentionEnabled: zeroDataRetentionEnabled || sponsoredOnboarding,
 	});
 	const sharedContext = sharedSession.prepared?.context;
 	if (sharedContext) {

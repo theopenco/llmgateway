@@ -1,3 +1,4 @@
+import { memberHasEffectiveProjectAccess } from "@/lib/cached-queries.js";
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
@@ -43,30 +44,66 @@ export function resolveSharedSessionsAccess(
 }
 
 /**
- * Decides whether a chat request belongs to a shared coding-agent session
- * and, on the session's first request, loads the earlier sessions it starts
- * with. Only tool-calling requests of a recognized coding agent qualify:
- * title, summary and quota helper calls carry no tools.
+ * The settings when a chat request takes part in shared sessions: a
+ * tool-calling request of a recognized coding agent with a session id.
+ * Title, summary and quota helper calls carry no tools.
  */
-export async function prepareSharedSession(input: {
-	organization: SharedSessionsAccessInput["organization"];
-	project: { id: string; sharedSessions: SharedSessionsConfig | null };
-	apiKey: { id: string; createdBy: string; keyType: string; kind: string };
-	source: string | undefined;
-	sessionId: string | undefined;
-	messages: readonly BaseMessage[];
-	hasFunctionTools: boolean;
-	zeroDataRetentionEnabled: boolean;
-}): Promise<PreparedSharedSession | undefined> {
+export function resolveSharedSessionParticipation(
+	input: Parameters<typeof resolveSharedSessionsAccess>[0] & {
+		source: string | undefined;
+		sessionId: string | undefined;
+		hasFunctionTools: boolean;
+	},
+): SharedSessionsConfig | null {
 	if (
 		!input.sessionId ||
 		!input.hasFunctionTools ||
 		!isSharedSessionAgent(input.source)
 	) {
-		return undefined;
+		return null;
 	}
-	const config = resolveSharedSessionsAccess(input);
-	if (!config) {
+	return resolveSharedSessionsAccess(input);
+}
+
+/**
+ * Whether the key's creator can still reach the project, failing closed. The
+ * request path lets a request through when this lookup is unavailable, which
+ * must not hand a member their teammates' sessions.
+ */
+export async function hasConfirmedProjectAccess(
+	apiKey: { createdBy: string; projectId: string },
+	organizationId: string,
+): Promise<boolean> {
+	try {
+		return await memberHasEffectiveProjectAccess(
+			apiKey.createdBy,
+			organizationId,
+			apiKey.projectId,
+		);
+	} catch (error) {
+		logger.error(
+			"Project access check unavailable, not sharing sessions",
+			toError(error),
+			{ projectId: apiKey.projectId },
+		);
+		return false;
+	}
+}
+
+/**
+ * Reads the developer's side of a participating request and, on the
+ * session's first request, loads the earlier sessions it starts with.
+ */
+export async function prepareSharedSession(input: {
+	config: SharedSessionsConfig | null;
+	organizationId: string;
+	apiKey: { id: string; createdBy: string; projectId: string };
+	source: string | undefined;
+	sessionId: string | undefined;
+	messages: readonly BaseMessage[];
+}): Promise<PreparedSharedSession | undefined> {
+	const { config, apiKey } = input;
+	if (!config || !input.sessionId || !input.source) {
 		return undefined;
 	}
 	const snapshot = analyzeConversation(input.messages);
@@ -74,15 +111,21 @@ export async function prepareSharedSession(input: {
 		return undefined;
 	}
 	const request = createSharedSessionRequest({
-		projectId: input.project.id,
-		ownerId: input.apiKey.createdBy,
-		apiKeyId: input.apiKey.id,
+		projectId: apiKey.projectId,
+		ownerId: apiKey.createdBy,
+		apiKeyId: apiKey.id,
 		sessionId: input.sessionId,
 		agent: input.source,
 		config,
 		snapshot,
 	});
 	if (!config.injectContext) {
+		return { request, context: null };
+	}
+	if (
+		config.scope === "project" &&
+		!(await hasConfirmedProjectAccess(apiKey, input.organizationId))
+	) {
 		return { request, context: null };
 	}
 	try {

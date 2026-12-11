@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
@@ -16,7 +18,27 @@ import { waitForPendingWork } from "./lib/pending-work.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { mockOpenAIServer } from "./test-utils/mock-openai-server.js";
 
+import type * as CachedQueries from "./lib/cached-queries.js";
 import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
+
+// Simulates the membership lookup failing, as it does on a cold cache during
+// a database outage.
+const projectAccess = vi.hoisted(() => ({ unavailable: false }));
+
+vi.mock("@/lib/cached-queries.js", async (importOriginal) => {
+	const original = await importOriginal<typeof CachedQueries>();
+	return {
+		...original,
+		memberHasEffectiveProjectAccess: async (
+			...args: Parameters<typeof original.memberHasEffectiveProjectAccess>
+		) => {
+			if (projectAccess.unavailable) {
+				throw new Error("membership lookup unavailable");
+			}
+			return await original.memberHasEffectiveProjectAccess(...args);
+		},
+	};
+});
 
 const MODEL = "openai/gpt-4o-mini";
 const PROJECT = "project-id";
@@ -208,6 +230,7 @@ describe("shared coding-agent sessions", () => {
 	});
 
 	afterEach(() => {
+		projectAccess.unavailable = false;
 		vi.restoreAllMocks();
 	});
 
@@ -393,6 +416,73 @@ describe("shared coding-agent sessions", () => {
 		expect(shared).toContain("Teammate migrates the billing tables");
 		expect(shared).toContain('author=\\"teammate\\"');
 		expect(shared).toContain('author=\\"you\\"');
+	});
+
+	test("project scope shares nothing while the key creator's access is unconfirmed", async () => {
+		await setSharedSessions({ scope: "project" });
+		const mine = await seedKey("unconfirmed-token");
+		const teammate = await seedTeammate();
+		await agentRequest({
+			token: teammate,
+			sessionId: "teammate-session",
+			prompts: ["Teammate rotates the signing keys"],
+		});
+
+		// The request path serves a request whose membership lookup failed.
+		projectAccess.unavailable = true;
+		const unconfirmed = await agentRequest({
+			token: mine,
+			agent: "codex",
+			sessionId: "my-session",
+			prompts: ["Continue"],
+		});
+		expect(unconfirmed.status).toBe(200);
+		expect(lastUpstream()).not.toContain("<shared_sessions>");
+
+		// Nothing was pinned, so the session shares once access is confirmed.
+		projectAccess.unavailable = false;
+		await agentRequest({
+			token: mine,
+			agent: "codex",
+			sessionId: "my-session",
+			prompts: ["Continue"],
+		});
+		expect(lastUpstream()).toContain("Teammate rotates the signing keys");
+	});
+
+	test("a request that takes part bypasses the response cache", async () => {
+		await cdb
+			.update(tables.project)
+			.set({ cachingEnabled: true })
+			.where(eq(tables.project.id, PROJECT));
+		const token = await seedKey("cache-token");
+		// An entry outlives the test, so the prompt is unique per run.
+		const prompt = `Same request ${randomUUID()}`;
+		// The cache stores nothing under NODE_ENV=test.
+		const send = async (tools: boolean) => {
+			const originalNodeEnv = process.env.NODE_ENV;
+			process.env.NODE_ENV = "development";
+			try {
+				return await agentRequest({
+					token,
+					sessionId: "cached",
+					prompts: [prompt],
+					tools,
+				});
+			} finally {
+				process.env.NODE_ENV = originalNodeEnv;
+			}
+		};
+
+		// Without tools a request takes no part, and the cache serves its repeat.
+		await send(false);
+		expect((await send(false)).headers.get("x-llmgateway-cache")).toBe("HIT");
+		const served = upstream.length;
+
+		// One that takes part reaches the provider every time.
+		expect((await send(true)).headers.get("x-llmgateway-cache")).toBeNull();
+		expect((await send(true)).headers.get("x-llmgateway-cache")).toBeNull();
+		expect(upstream.length).toBe(served + 2);
 	});
 
 	test("a client session id reused by a teammate reads nothing of the owner's", async () => {
@@ -778,6 +868,19 @@ describe("shared coding-agent sessions", () => {
 				(await callTool(teammate, "get-shared-session", { id: ownId }))
 					.structuredContent?.session?.title,
 			).toBe("My refactor");
+		});
+
+		test("refuse while the key creator's access is unconfirmed", async () => {
+			const token = await seedKey("mcp-unconfirmed-token");
+			await agentRequest({
+				token,
+				sessionId: "mine",
+				prompts: ["My refactor"],
+			});
+			projectAccess.unavailable = true;
+			const result = await callTool(token, "list-shared-sessions");
+			expect(result.isError).toBe(true);
+			expect(result.content[0].text).toContain("Could not confirm");
 		});
 
 		test("refuse when shared sessions are off", async () => {
