@@ -27,6 +27,7 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { getApiKeyFingerprints } from "./api-key-fingerprint.js";
 import {
+	confirmMemberProjectAccess,
 	findActiveIamRules,
 	findActiveCustomModels,
 	findActiveProviderKeys,
@@ -39,6 +40,7 @@ import {
 	findProviderKeysByProviders,
 	findEffectiveRoutingScoreMultiplier,
 	findUserFromOrganization,
+	memberHasEffectiveProjectAccess,
 } from "./cached-queries.js";
 
 const testUserId = "test-user-swr";
@@ -553,6 +555,52 @@ describe("cached-queries SWR integration", () => {
 			).toBe("swr-openai-unrestricted");
 
 			selectSpy.mockRestore();
+		});
+
+		it("a stale membership answer does not confirm project access", async () => {
+			expect(
+				await memberHasEffectiveProjectAccess(
+					testUserId,
+					testOrgId,
+					testProjectId,
+				),
+			).toBe(true);
+			await waitForSwrMirrorWrites();
+
+			const unavailable = () => {
+				throw new Error("postgres unavailable");
+			};
+			const selectSpy = vi.spyOn(cdb, "select").mockImplementation(unavailable);
+			const selectUncachedSpy = vi
+				.spyOn(db, "select")
+				.mockImplementation(unavailable);
+
+			// The request path keeps serving its last known answer.
+			expect(
+				await memberHasEffectiveProjectAccess(
+					testUserId,
+					testOrgId,
+					testProjectId,
+				),
+			).toBe(true);
+			// A confirmation has to come from Postgres.
+			await expect(
+				confirmMemberProjectAccess(testUserId, testOrgId, testProjectId),
+			).rejects.toThrow("postgres unavailable");
+
+			selectSpy.mockRestore();
+			selectUncachedSpy.mockRestore();
+			expect(
+				await confirmMemberProjectAccess(testUserId, testOrgId, testProjectId),
+			).toBe(true);
+
+			// A membership removed without the cached client being told.
+			await db
+				.delete(userOrganization)
+				.where(eq(userOrganization.userId, testUserId));
+			expect(
+				await confirmMemberProjectAccess(testUserId, testOrgId, testProjectId),
+			).toBe(false);
 		});
 
 		it("throws when SWR mirror is gone and DB errors", async () => {

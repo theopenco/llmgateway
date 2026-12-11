@@ -1,4 +1,4 @@
-import { memberHasEffectiveProjectAccess } from "@/lib/cached-queries.js";
+import { confirmMemberProjectAccess } from "@/lib/cached-queries.js";
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
@@ -66,16 +66,17 @@ export function resolveSharedSessionParticipation(
 }
 
 /**
- * Whether the key's creator can still reach the project, failing closed. The
- * request path lets a request through when this lookup is unavailable, which
- * must not hand out stored sessions.
+ * Whether the database confirms that the key's creator can still reach the
+ * project, failing closed. The request path serves a request from its last
+ * known answer while Postgres is unavailable, which must not hand out stored
+ * sessions.
  */
 export async function hasConfirmedProjectAccess(
 	apiKey: { createdBy: string; projectId: string },
 	organizationId: string,
 ): Promise<boolean> {
 	try {
-		return await memberHasEffectiveProjectAccess(
+		return await confirmMemberProjectAccess(
 			apiKey.createdBy,
 			organizationId,
 			apiKey.projectId,
@@ -119,14 +120,17 @@ export async function prepareSharedSession(input: {
 		config,
 		snapshot,
 	});
-	if (
-		!config.injectContext ||
-		!(await hasConfirmedProjectAccess(apiKey, input.organizationId))
-	) {
+	if (!config.injectContext) {
 		return { request, context: null };
 	}
 	try {
-		return { request, context: await resolveSharedSessionContext(request) };
+		return {
+			request,
+			context: await resolveSharedSessionContext(request, {
+				confirmAccess: async () =>
+					await hasConfirmedProjectAccess(apiKey, input.organizationId),
+			}),
+		};
 	} catch (error) {
 		// Fail open: the request is served without earlier sessions.
 		logger.error("Failed to load shared session context", toError(error), {

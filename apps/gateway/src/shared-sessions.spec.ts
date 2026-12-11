@@ -21,21 +21,21 @@ import { mockOpenAIServer } from "./test-utils/mock-openai-server.js";
 import type * as CachedQueries from "./lib/cached-queries.js";
 import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 
-// Simulates the membership lookup failing, as it does on a cold cache during
-// a database outage.
+// Simulates a database outage for the membership confirmation, while the
+// request path keeps serving from its last known answer.
 const projectAccess = vi.hoisted(() => ({ unavailable: false }));
 
 vi.mock("@/lib/cached-queries.js", async (importOriginal) => {
 	const original = await importOriginal<typeof CachedQueries>();
 	return {
 		...original,
-		memberHasEffectiveProjectAccess: async (
-			...args: Parameters<typeof original.memberHasEffectiveProjectAccess>
+		confirmMemberProjectAccess: async (
+			...args: Parameters<typeof original.confirmMemberProjectAccess>
 		) => {
 			if (projectAccess.unavailable) {
 				throw new Error("membership lookup unavailable");
 			}
-			return await original.memberHasEffectiveProjectAccess(...args);
+			return await original.confirmMemberProjectAccess(...args);
 		},
 	};
 });
@@ -432,8 +432,25 @@ describe("shared coding-agent sessions", () => {
 			prompts: ["Teammate rotates the signing keys"],
 		});
 
-		// The request path serves a request whose membership lookup failed.
+		const started = await agentRequest({
+			token: mine,
+			agent: "codex",
+			sessionId: "started-session",
+			prompts: ["Continue"],
+		});
+		expect(started.headers.get(SHARED_SESSIONS_RESPONSE_HEADER)).toBe("1");
+
+		// The request path serves a request while the database is unavailable.
 		projectAccess.unavailable = true;
+		// A session that already started repeats the context it was given.
+		await agentRequest({
+			token: mine,
+			agent: "codex",
+			sessionId: "started-session",
+			prompts: ["Continue"],
+		});
+		expect(lastUpstream()).toContain("My earlier refactor");
+		// A new one is given nothing.
 		for (const scope of ["member", "project"] as const) {
 			await setSharedSessions({ scope });
 			const unconfirmed = await agentRequest({
@@ -457,6 +474,38 @@ describe("shared coding-agent sessions", () => {
 		const shared = lastUpstream();
 		expect(shared).toContain("Teammate rotates the signing keys");
 		expect(shared).toContain("My earlier refactor");
+	});
+
+	test("narrowing the scope stops a started session from quoting teammates", async () => {
+		await setSharedSessions({ scope: "project" });
+		const mine = await seedKey("narrow-token");
+		const teammate = await seedTeammate();
+		await agentRequest({
+			token: mine,
+			sessionId: "my-earlier-session",
+			prompts: ["My earlier refactor"],
+		});
+		await agentRequest({
+			token: teammate,
+			sessionId: "teammate-session",
+			prompts: ["Teammate rotates the signing keys"],
+		});
+		const turn = () =>
+			agentRequest({
+				token: mine,
+				agent: "codex",
+				sessionId: "running-session",
+				prompts: ["Continue"],
+			});
+		await turn();
+		expect(lastUpstream()).toContain("Teammate rotates the signing keys");
+
+		// Only the setting changes, as when dropping the pinned contexts failed.
+		await setSharedSessions({ scope: "member" });
+		await turn();
+		const narrowed = lastUpstream();
+		expect(narrowed).not.toContain("Teammate rotates the signing keys");
+		expect(narrowed).toContain("My earlier refactor");
 	});
 
 	test("a request that takes part bypasses the response cache", async () => {
