@@ -59,8 +59,8 @@ For regular (pay-as-you-go) organizations, limits scale with a **trust tier**. A
 | Tier | Qualifies (age, or spend + min age) | RPM multiplier | Concurrent | Daily cap | Monthly cap |
 | ---- | ----------------------------------- | -------------- | ---------- | --------- | ----------- |
 | 0    | new / $0                            | 1×             | 5          | $25       | $250        |
-| 1    | 7 days **or** $10 (account ≥ 1 day) | 2×             | 25         | $100      | $1,000      |
-| 2    | 30 days **or** $100 (≥ 3 days)      | 4×             | 100        | $500      | $5,000      |
+| 1    | 7 days **or** $10 (account ≥ 1 day) | 2×             | 10         | $100      | $1,000      |
+| 2    | 30 days **or** $100 (≥ 3 days)      | 4×             | 50         | $500      | $5,000      |
 | 3    | 60 days **or** $1,000 (≥ 7 days)    | 10×            | 1,000      | $5,000    | $50,000     |
 | 4    | 90 days **or** $5,000 (≥ 14 days)   | 20×            | 2,000      | $15,000   | $200,000    |
 
@@ -75,6 +75,12 @@ Qualifying spend counts **usage billed to your credit balance only** — usage s
 ### Daily & Monthly Spend Caps
 
 Regular organizations also have hard **USD spend ceilings** — a daily and a monthly cap set by the trust tier above — so a brand-new account has a tight dollar velocity limit that rises as it ages or spends. Only real paid usage counts; **free models are exempt**, as are **enterprise** (no caps) and dev/chat plan orgs (which have their own plan limits). When a cap is reached, requests return `429` until the counter resets (UTC midnight for daily, first of the month for monthly).
+
+### In-Flight Spend
+
+For organizations in trust tiers 0–2, usage is billed when a request finishes, so while requests are running the gateway also holds each one's **worst-case cost**: the estimated prompt plus the full output budget (`max_tokens`, or the model's maximum output when unset) at the model's price. A new request billed to your credits is admitted only while your balance, and the remaining daily and monthly cap, covers every running request's hold plus its own. A request is always admitted when nothing else is running, so a small balance still works with a large `max_tokens`.
+
+A request over the limit receives a retryable `429` with `Retry-After: 5`. A hold is never charged: it is released as soon as its request finishes or fails, and expires on its own within 90 seconds if that release is lost. Setting `max_tokens` close to the output you expect keeps holds small and lets more requests run at once. Requests through your own provider keys (BYOK) and free models are not held. Tier 3 and 4 and Enterprise organizations are exempt.
 
 ### Top-Up Limits
 
@@ -146,8 +152,8 @@ For regular (pay-as-you-go) organizations the ceilings scale with the same [trus
 | Plan                    | All requests | Image generations | Video generations |
 | ----------------------- | ------------ | ----------------- | ----------------- |
 | Regular (PAYG) — Tier 0 | 5            | 1                 | 1                 |
-| Regular (PAYG) — Tier 1 | 25           | 2                 | 1                 |
-| Regular (PAYG) — Tier 2 | 100          | 5                 | 2                 |
+| Regular (PAYG) — Tier 1 | 10           | 2                 | 1                 |
+| Regular (PAYG) — Tier 2 | 50           | 5                 | 2                 |
 | Regular (PAYG) — Tier 3 | 1,000        | 20                | 5                 |
 | Regular (PAYG) — Tier 4 | 2,000        | 50                | 10                |
 | Dev plan                | 50           | —                 | —                 |

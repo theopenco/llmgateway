@@ -1,0 +1,569 @@
+import { HTTPException } from "hono/http-exception";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const pipeline = {
+	hdel: vi.fn().mockReturnThis(),
+	eval: vi.fn().mockReturnThis(),
+	exec: vi.fn(),
+};
+
+vi.mock("@llmgateway/cache", () => ({
+	setSwrSchemaVersion: vi.fn(),
+	redisClient: {
+		eval: vi.fn(),
+		mget: vi.fn(),
+		pipeline: vi.fn(() => pipeline),
+	},
+}));
+
+vi.mock("@llmgateway/logger", () => ({
+	logger: { info: vi.fn(), debug: vi.fn(), error: vi.fn(), warn: vi.fn() },
+}));
+
+vi.mock("@llmgateway/instrumentation", () => ({
+	gatewayRequestsShedTotal: { inc: vi.fn() },
+	gatewaySpendHoldsTotal: { inc: vi.fn() },
+	gatewaySpendHoldReleasesTotal: { inc: vi.fn() },
+	gatewaySpendHoldsExpiredTotal: { inc: vi.fn() },
+	gatewaySpendHoldsActive: { set: vi.fn() },
+}));
+
+vi.mock("@llmgateway/actions", () => ({
+	calculateCosts: vi.fn(),
+	recordLimitHit: vi.fn(),
+}));
+
+const { redisClient } = await import("@llmgateway/cache");
+const actions = await import("@llmgateway/actions");
+const instrumentation = await import("@llmgateway/instrumentation");
+const { createInflightScope, releaseInflightScope, runInInflightScope } =
+	await import("./inflight-scope.js");
+const {
+	assertSpendHold,
+	estimateMaxRequestCostUsd,
+	renewSpendHoldsForTests,
+	resetSpendHoldsForTests,
+	resolveMaxOutputTokens,
+	spendHoldKey,
+	UNKNOWN_MAX_OUTPUT_TOKENS,
+} = await import("./spend-reservation.js");
+
+function tier(n: number) {
+	return {
+		tier: n,
+		rpmMultiplier: 1,
+		inflightLimit: 5,
+		imageInflightLimit: 1,
+		videoInflightLimit: 1,
+		dailyCapUsd: 25,
+		monthlyCapUsd: 250,
+		topUpDailyCapUsd: 100,
+	};
+}
+
+const org = {
+	id: "org-1",
+	kind: "default",
+	plan: "free",
+	createdAt: new Date("2026-01-01T00:00:00Z"),
+};
+
+function makeScope(
+	trustTier = 0,
+	planClass: "regular" | "dev" | "chat" = "regular",
+) {
+	return createInflightScope({
+		organizationId: org.id,
+		endpointKey: "chat_completions",
+		planClass,
+		isEnterprise: false,
+		resolveTier: vi.fn(async () => tier(trustTier)),
+	});
+}
+
+type Scope = ReturnType<typeof makeScope>;
+
+function hold(
+	scope: Scope | undefined,
+	estimateUsd: number | null,
+	options: { availableCreditsUsd?: number; plan?: string } = {},
+) {
+	const headers: Record<string, string> = {};
+	const c = {
+		header: (name: string, value?: string) => {
+			if (value !== undefined) {
+				headers[name] = value;
+			}
+		},
+	};
+	const estimate = vi.fn(async () => estimateUsd);
+	const run = async () =>
+		await assertSpendHold(c, {
+			org: { ...org, plan: options.plan ?? org.plan },
+			availableCreditsUsd: options.availableCreditsUsd ?? 20,
+			estimate,
+		});
+	const promise = scope ? runInInflightScope(scope, run) : run();
+	return { promise, headers, estimate };
+}
+
+/** Args of the nth reserve EVAL: [script, 1, key, field, amount, lease, ...]. */
+function reserveArgs(n = 0) {
+	return vi.mocked(redisClient.eval).mock.calls[n];
+}
+
+/** Let queued promise callbacks (release chains) run. */
+async function flush() {
+	for (let i = 0; i < 5; i++) {
+		await Promise.resolve();
+	}
+}
+
+beforeEach(() => {
+	vi.clearAllMocks();
+	resetSpendHoldsForTests();
+	vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "enforce");
+	vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+	vi.mocked(redisClient.mget).mockResolvedValue(["3", "40"]);
+	vi.mocked(redisClient.eval).mockResolvedValue([1, 0, 0, 0, 0]);
+	pipeline.exec.mockResolvedValue([[null, 1]]);
+});
+
+afterEach(() => {
+	vi.useRealTimers();
+	vi.unstubAllEnvs();
+	resetSpendHoldsForTests();
+});
+
+describe("resolveMaxOutputTokens", () => {
+	it("bounds the requested max_tokens by the mapping maximum", () => {
+		expect(
+			resolveMaxOutputTokens({
+				requestedMaxTokens: 200_000,
+				mappingMaxOutput: 65_536,
+			}),
+		).toBe(65_536);
+		expect(
+			resolveMaxOutputTokens({
+				requestedMaxTokens: 1_000,
+				mappingMaxOutput: 65_536,
+			}),
+		).toBe(1_000);
+	});
+
+	it("falls back to the mapping maximum, then a fixed budget", () => {
+		expect(resolveMaxOutputTokens({ mappingMaxOutput: 8_192 })).toBe(8_192);
+		expect(resolveMaxOutputTokens({})).toBe(UNKNOWN_MAX_OUTPUT_TOKENS);
+		expect(resolveMaxOutputTokens({ requestedMaxTokens: 50_000 })).toBe(50_000);
+	});
+
+	it("multiplies by the number of choices", () => {
+		expect(
+			resolveMaxOutputTokens({
+				requestedMaxTokens: 1_000,
+				mappingMaxOutput: 8_192,
+				choices: 3,
+			}),
+		).toBe(3_000);
+	});
+});
+
+describe("estimateMaxRequestCostUsd", () => {
+	it("prices the prompt plus the full output budget without estimating", async () => {
+		vi.mocked(actions.calculateCosts).mockResolvedValue({
+			totalCost: 1.64,
+		} as Awaited<ReturnType<typeof actions.calculateCosts>>);
+		await expect(
+			estimateMaxRequestCostUsd({
+				model: "gemini-4-carbon",
+				provider: "google-vertex",
+				region: "global",
+				organizationId: org.id,
+				promptTokens: 1_200.4,
+				maxOutputTokens: 65_536,
+			}),
+		).resolves.toBe(1.64);
+		const args = vi.mocked(actions.calculateCosts).mock.calls[0];
+		expect(args.slice(0, 5)).toEqual([
+			"gemini-4-carbon",
+			"google-vertex",
+			"global",
+			1_200,
+			65_536,
+		]);
+		expect(args[12]).toBe(org.id);
+		expect(args[16]).toMatchObject({ allowOutputEstimate: false });
+	});
+
+	it("returns null for unpriced models", async () => {
+		vi.mocked(actions.calculateCosts).mockResolvedValue({
+			totalCost: null,
+		} as Awaited<ReturnType<typeof actions.calculateCosts>>);
+		await expect(
+			estimateMaxRequestCostUsd({
+				model: "x",
+				provider: "y",
+				region: null,
+				organizationId: org.id,
+				promptTokens: 1,
+				maxOutputTokens: 1,
+			}),
+		).resolves.toBeNull();
+	});
+});
+
+describe("assertSpendHold scope", () => {
+	it.each([0, 1, 2])("holds for trust tier %i", async (trustTier) => {
+		await hold(makeScope(trustTier), 1).promise;
+		expect(redisClient.eval).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([3, 4])(
+		"never estimates or calls Redis for trust tier %i",
+		async (trustTier) => {
+			const { promise, estimate } = hold(makeScope(trustTier), 1);
+			await promise;
+			expect(estimate).not.toHaveBeenCalled();
+			expect(redisClient.eval).not.toHaveBeenCalled();
+			expect(redisClient.mget).not.toHaveBeenCalled();
+		},
+	);
+
+	it("follows GATEWAY_SPEND_HOLD_MAX_TIER", async () => {
+		vi.stubEnv("GATEWAY_SPEND_HOLD_MAX_TIER", "1");
+		await hold(makeScope(2), 1).promise;
+		expect(redisClient.eval).not.toHaveBeenCalled();
+	});
+
+	it.each(["dev", "chat"] as const)(
+		"never holds for %s plan orgs",
+		async (planClass) => {
+			const scope = makeScope(0, planClass);
+			await hold(scope, 1).promise;
+			expect(scope.resolveTier).not.toHaveBeenCalled();
+			expect(redisClient.eval).not.toHaveBeenCalled();
+		},
+	);
+
+	it("takes no hold when the response closes while estimating", async () => {
+		const scope = makeScope(0);
+		const headers = { header: () => undefined };
+		await runInInflightScope(scope, async () => {
+			await assertSpendHold(headers, {
+				org,
+				availableCreditsUsd: 20,
+				estimate: async () => {
+					// The client disconnects mid-request.
+					releaseInflightScope(scope);
+					return 1;
+				},
+			});
+		});
+		expect(redisClient.eval).not.toHaveBeenCalled();
+		expect(scope.spendHold).toBeUndefined();
+	});
+
+	it("never resolves the tier for enterprise orgs", async () => {
+		const scope = makeScope(0);
+		await hold(scope, 1, { plan: "enterprise" }).promise;
+		expect(scope.resolveTier).not.toHaveBeenCalled();
+		expect(redisClient.eval).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["without an in-flight scope", undefined],
+		["when the response already closed", "closed"],
+	])("is a no-op %s", async (_label, variant) => {
+		const scope = variant ? makeScope(0) : undefined;
+		if (scope) {
+			scope.closed = true;
+		}
+		await hold(scope, 1).promise;
+		expect(redisClient.eval).not.toHaveBeenCalled();
+	});
+
+	it("is a no-op when off and skips unpriced models", async () => {
+		await hold(makeScope(0), null).promise;
+		vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "off");
+		await hold(makeScope(0), 1).promise;
+		expect(redisClient.eval).not.toHaveBeenCalled();
+		expect(instrumentation.gatewaySpendHoldsTotal.inc).toHaveBeenCalledWith({
+			result: "skipped",
+			reason: "",
+		});
+	});
+});
+
+describe("assertSpendHold admission", () => {
+	it("reserves micro-USD against balance and cap headroom", async () => {
+		const scope = makeScope(0);
+		await hold(scope, 1.5).promise;
+
+		const args = reserveArgs();
+		expect(args[2]).toBe(spendHoldKey(org.id));
+		expect(args[3]).toBe(scope.spendHold?.field);
+		expect(args.slice(4)).toEqual([
+			"1500000", // estimate
+			"90000", // lease
+			"20000000", // balance
+			"22000000", // daily headroom: 25 - 3
+			"210000000", // monthly headroom: 250 - 40
+			"1", // enforce
+		]);
+		expect(scope.spendHold?.state).toBe("held");
+		expect(scope.releases).toHaveLength(1);
+	});
+
+	it("leaves cap headroom unchecked when spend caps are off", async () => {
+		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "false");
+		await hold(makeScope(0), 1).promise;
+		expect(reserveArgs().slice(7, 9)).toEqual(["", ""]);
+		expect(redisClient.mget).not.toHaveBeenCalled();
+	});
+
+	it("rejects with a retryable 429 when running requests use the balance", async () => {
+		vi.mocked(redisClient.eval).mockResolvedValue([0, 1, 19_500_000, 4, 0]);
+		const scope = makeScope(0);
+		const { promise, headers } = hold(scope, 1.64);
+
+		const error = await promise.catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(HTTPException);
+		expect((error as HTTPException).status).toBe(429);
+		expect((error as HTTPException).message).toContain("4 running request");
+		expect((error as HTTPException).message).toContain("$19.50");
+		expect(headers["Retry-After"]).toBe("5");
+		expect(actions.recordLimitHit).toHaveBeenCalledWith({
+			organizationId: org.id,
+			limitType: "inflight_spend",
+			blockedUsd: 1.64,
+		});
+		expect(scope.spendHold?.state).toBe("reserving");
+	});
+
+	it("records cap rejections as spend cap hits", async () => {
+		vi.mocked(redisClient.eval).mockResolvedValue([0, 2, 20_000_000, 3, 0]);
+		const { promise } = hold(makeScope(0), 3);
+		await expect(promise).rejects.toThrow("remaining daily spend limit");
+		expect(actions.recordLimitHit).toHaveBeenCalledWith(
+			expect.objectContaining({ limitType: "spend_cap_daily" }),
+		);
+	});
+
+	it("admits in shadow mode and reports the would-be rejection", async () => {
+		vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "shadow");
+		vi.mocked(redisClient.eval).mockResolvedValue([1, 1, 19_500_000, 4, 0]);
+		await expect(hold(makeScope(0), 1).promise).resolves.toBeUndefined();
+		expect(reserveArgs().at(-1)).toBe("0");
+		expect(instrumentation.gatewaySpendHoldsTotal.inc).toHaveBeenCalledWith({
+			result: "shadow_rejected",
+			reason: "balance",
+		});
+		expect(actions.recordLimitHit).not.toHaveBeenCalled();
+	});
+
+	it("counts holds pruned after their lease expired", async () => {
+		vi.mocked(redisClient.eval).mockResolvedValue([1, 0, 0, 0, 2]);
+		await hold(makeScope(0), 1).promise;
+		expect(
+			instrumentation.gatewaySpendHoldsExpiredTotal.inc,
+		).toHaveBeenCalledWith(2);
+	});
+
+	it("fails open on Redis errors", async () => {
+		vi.mocked(redisClient.eval).mockRejectedValue(new Error("down"));
+		await expect(hold(makeScope(0), 1).promise).resolves.toBeUndefined();
+		expect(instrumentation.gatewaySpendHoldsTotal.inc).toHaveBeenCalledWith({
+			result: "fail_open",
+			reason: "",
+		});
+	});
+
+	it("fails open on a tier lookup error", async () => {
+		const scope = makeScope(0);
+		vi.mocked(scope.resolveTier).mockRejectedValue(new Error("db"));
+		await expect(hold(scope, 1).promise).resolves.toBeUndefined();
+		expect(redisClient.eval).not.toHaveBeenCalled();
+	});
+});
+
+describe("assertSpendHold release", () => {
+	it("deletes the hold once when the scope closes", async () => {
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+		const field = scope.spendHold?.field;
+
+		releaseInflightScope(scope);
+		releaseInflightScope(scope);
+		await flush();
+
+		expect(pipeline.hdel).toHaveBeenCalledTimes(1);
+		expect(pipeline.hdel).toHaveBeenCalledWith(spendHoldKey(org.id), field);
+		expect(scope.spendHold?.state).toBe("released");
+	});
+
+	it("releases a rejected request's (unwritten) hold harmlessly", async () => {
+		vi.mocked(redisClient.eval).mockResolvedValue([0, 1, 30_000_000, 2, 0]);
+		const scope = makeScope(0);
+		await hold(scope, 1).promise.catch(() => undefined);
+		releaseInflightScope(scope);
+		await flush();
+		expect(pipeline.hdel).toHaveBeenCalledTimes(1);
+	});
+
+	it("reuses one hold across internal hops and never rejects the second", async () => {
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+		await hold(scope, 2).promise;
+
+		expect(reserveArgs(1)[3]).toBe(reserveArgs(0)[3]);
+		expect(scope.releases).toHaveLength(1);
+	});
+
+	it("deletes a hold that lands after the response closed", async () => {
+		let resolveEval!: (value: unknown) => void;
+		vi.mocked(redisClient.eval).mockReturnValue(
+			new Promise((resolve) => {
+				resolveEval = resolve;
+			}) as ReturnType<typeof redisClient.eval>,
+		);
+		const scope = makeScope(0);
+		const { promise } = hold(scope, 1);
+		await flush();
+
+		// The client disconnects while the reservation is in flight.
+		releaseInflightScope(scope);
+		await flush();
+		expect(pipeline.hdel).not.toHaveBeenCalled();
+
+		resolveEval([1, 0, 0, 0, 0]);
+		await promise;
+		await flush();
+		expect(pipeline.hdel).toHaveBeenCalledTimes(1);
+		expect(scope.spendHold?.state).toBe("released");
+	});
+
+	it("fails open on a slow reservation and still releases it", async () => {
+		vi.useFakeTimers();
+		let resolveEval!: (value: unknown) => void;
+		vi.mocked(redisClient.eval).mockReturnValue(
+			new Promise((resolve) => {
+				resolveEval = resolve;
+			}) as ReturnType<typeof redisClient.eval>,
+		);
+		const scope = makeScope(0);
+		const { promise } = hold(scope, 1);
+		await vi.advanceTimersByTimeAsync(300);
+		await expect(promise).resolves.toBeUndefined();
+
+		resolveEval([1, 0, 0, 0, 0]);
+		await flush();
+		expect(scope.spendHold?.state).toBe("held");
+
+		releaseInflightScope(scope);
+		await flush();
+		expect(pipeline.hdel).toHaveBeenCalledTimes(1);
+	});
+
+	it("waits for every round trip of the scope before deleting", async () => {
+		vi.useFakeTimers();
+		let resolveFirst!: (value: unknown) => void;
+		vi.mocked(redisClient.eval)
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveFirst = resolve;
+				}) as ReturnType<typeof redisClient.eval>,
+			)
+			.mockResolvedValueOnce([1, 0, 0, 0, 0]);
+		const scope = makeScope(0);
+		const first = hold(scope, 1).promise;
+		await vi.advanceTimersByTimeAsync(300);
+		await first; // timed out, failed open
+		await hold(scope, 2).promise; // a later hop in the same request
+
+		releaseInflightScope(scope);
+		await flush();
+		expect(pipeline.hdel).not.toHaveBeenCalled();
+
+		resolveFirst([1, 0, 0, 0, 0]);
+		await flush();
+		expect(pipeline.hdel).toHaveBeenCalledTimes(1);
+	});
+
+	it("retries a failed delete, then leaves it to the lease", async () => {
+		vi.useFakeTimers();
+		pipeline.exec.mockRejectedValue(new Error("down"));
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+
+		releaseInflightScope(scope);
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		expect(pipeline.hdel).toHaveBeenCalledTimes(4);
+		expect(
+			instrumentation.gatewaySpendHoldReleasesTotal.inc,
+		).toHaveBeenCalledWith({ result: "gave_up" });
+	});
+
+	it("succeeds on a retry", async () => {
+		vi.useFakeTimers();
+		pipeline.exec
+			.mockRejectedValueOnce(new Error("blip"))
+			.mockResolvedValue([[null, 1]]);
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+
+		releaseInflightScope(scope);
+		await vi.advanceTimersByTimeAsync(500);
+
+		expect(pipeline.hdel).toHaveBeenCalledTimes(2);
+		expect(
+			instrumentation.gatewaySpendHoldReleasesTotal.inc,
+		).toHaveBeenCalledWith({ result: "retried" });
+	});
+});
+
+describe("lease renewal", () => {
+	it("renews running holds and stops renewing released ones", async () => {
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+
+		renewSpendHoldsForTests();
+		expect(pipeline.eval).toHaveBeenCalledTimes(1);
+		expect(pipeline.eval.mock.calls[0].slice(2, 5)).toEqual([
+			spendHoldKey(org.id),
+			scope.spendHold?.field,
+			"90000",
+		]);
+
+		releaseInflightScope(scope);
+		await flush();
+		pipeline.eval.mockClear();
+		renewSpendHoldsForTests();
+		expect(pipeline.eval).not.toHaveBeenCalled();
+	});
+
+	it("drops a hold Redis no longer has", async () => {
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+
+		pipeline.exec.mockResolvedValueOnce([[null, 0]]);
+		renewSpendHoldsForTests();
+		await flush();
+		pipeline.eval.mockClear();
+		renewSpendHoldsForTests();
+		expect(pipeline.eval).not.toHaveBeenCalled();
+	});
+
+	it("renews on a timer a third of the lease apart", async () => {
+		vi.useFakeTimers();
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(pipeline.eval).toHaveBeenCalledTimes(1);
+
+		releaseInflightScope(scope);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(pipeline.eval).toHaveBeenCalledTimes(1);
+	});
+});

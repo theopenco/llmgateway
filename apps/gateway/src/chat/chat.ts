@@ -167,6 +167,11 @@ import {
 } from "@/lib/smart-routing-session.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
+	assertSpendHold,
+	estimateMaxRequestCostUsd,
+	resolveMaxOutputTokens,
+} from "@/lib/spend-reservation.js";
+import {
 	buildUpstreamErrorClientPayload,
 	clientFacingUpstreamFailureMessage,
 	redactedProviderErrorText,
@@ -9548,6 +9553,42 @@ chat.openapi(completions, async (c) => {
 	// prepareRequestBody returns a FormData (multipart/form-data) only for the
 	// OpenAI/Azure edits flow.
 	url = resolveImageEditUrl(url, usedProvider, requestBody, isImageGeneration);
+
+	// Hold this request's worst-case cost while it runs, so a burst admitted
+	// together cannot outspend the balance or cap headroom before billing
+	// settles (see spend-reservation.ts). Only requests billed to org credits
+	// through a platform credential; BYOK, wallet-funded, sponsored and free
+	// requests never debit the org.
+	const holdProvider = usedProvider;
+	if (
+		holdProvider &&
+		project.mode !== "api-keys" &&
+		!providerKey &&
+		!endUserWallet &&
+		!sponsoredOnboarding &&
+		!isModelTrulyFree((finalModelInfo ?? modelInfo) as ModelDefinition)
+	) {
+		const holdOrganization = organization;
+		await assertSpendHold(c, {
+			org: holdOrganization,
+			availableCreditsUsd:
+				getAvailableCredits(holdOrganization).totalAvailableCredits,
+			estimate: async () =>
+				await estimateMaxRequestCostUsd({
+					model: usedInternalModel,
+					provider: holdProvider,
+					region: usedRegion ?? null,
+					organizationId: holdOrganization.id,
+					promptTokens: routingPromptTokens,
+					maxOutputTokens: resolveMaxOutputTokens({
+						requestedMaxTokens: max_tokens,
+						mappingMaxOutput: getUsedProviderMapping()?.maxOutput,
+						choices: n,
+					}),
+					customPricing: customPricingMapping,
+				}),
+		});
+	}
 
 	const startTime = Date.now();
 	const failedKeys = createFailedKeyTracker();
