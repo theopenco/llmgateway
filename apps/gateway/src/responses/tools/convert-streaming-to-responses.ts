@@ -34,6 +34,16 @@ interface MessageItemState {
 	annotations: Record<string, unknown>[];
 }
 
+interface StreamingToolCall {
+	id: string;
+	callId: string;
+	upstreamId?: string;
+	extraContent?: GoogleExtraContent;
+	name: string;
+	arguments: string;
+	outputIndex: number;
+}
+
 interface StreamingState {
 	responseId: string;
 	model: string;
@@ -82,17 +92,10 @@ interface StreamingState {
 	reasoningStarted: boolean;
 	finishReason: string | null;
 	sequenceNumber: number;
-	toolCalls: Map<
-		number,
-		{
-			id: string;
-			callId: string;
-			extraContent?: GoogleExtraContent;
-			name: string;
-			arguments: string;
-			outputIndex: number;
-		}
-	>;
+	// Every tool call of the stream, in the order it was opened.
+	toolCalls: StreamingToolCall[];
+	// The call that currently owns each upstream `index`.
+	toolCallsByIndex: Map<number, StreamingToolCall>;
 	request?: ResponsesEchoRequest;
 	toolRegistry?: ToolRegistry;
 	servedServiceTier?: string;
@@ -147,7 +150,8 @@ export function createStreamingState(
 		reasoningStarted: false,
 		finishReason: null,
 		sequenceNumber: 0,
-		toolCalls: new Map(),
+		toolCalls: [],
+		toolCallsByIndex: new Map(),
 		request,
 		toolRegistry,
 		usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
@@ -444,20 +448,30 @@ export function processStreamChunk(
 		closeWebSearchCall(state, events);
 
 		for (const tc of delta.tool_calls) {
-			const existing = state.toolCalls.get(tc.index);
-			if (!existing) {
+			const existing = state.toolCallsByIndex.get(tc.index);
+			// Some upstreams reuse an index for another call, announced by a new
+			// id and its function name.
+			const reusesIndex =
+				!!tc.id &&
+				!!tc.function?.name &&
+				!!existing?.upstreamId &&
+				tc.id !== existing.upstreamId;
+			if (!existing || reusesIndex) {
 				const callId = tc.id ?? `call_${shortid(24)}`;
 				const name = tc.function?.name ?? "";
 				const fcId = `fc_${shortid(24)}`;
 				const tcOutputIndex = state.outputItemIndex++;
-				state.toolCalls.set(tc.index, {
+				const call: StreamingToolCall = {
 					id: fcId,
 					callId,
+					upstreamId: tc.id,
 					extraContent: tc.extra_content,
 					name,
 					arguments: tc.function?.arguments ?? "",
 					outputIndex: tcOutputIndex,
-				});
+				};
+				state.toolCalls.push(call);
+				state.toolCallsByIndex.set(tc.index, call);
 				events.push(
 					emitEvent(state, "response.output_item.added", {
 						type: "response.output_item.added",
@@ -624,7 +638,7 @@ export function processStreamChunk(
 				state.webSearchUrls.push(url);
 			}
 		}
-		if (!current && state.toolCalls.size === 0) {
+		if (!current && state.toolCalls.length === 0) {
 			openWebSearchCall(state, events);
 		}
 		if (!current) {
@@ -847,7 +861,7 @@ export function buildFinalOutputItems(
 		});
 	}
 
-	for (const tc of state.toolCalls.values()) {
+	for (const tc of state.toolCalls) {
 		indexed.push({
 			index: tc.outputIndex,
 			item: toResponsesToolCallItem(state.toolRegistry, {
@@ -993,7 +1007,7 @@ export function createCompletionEvents(
 	}
 
 	// Emit output_item.done for each tool call
-	for (const tc of state.toolCalls.values()) {
+	for (const tc of state.toolCalls) {
 		const item = toResponsesToolCallItem(state.toolRegistry, {
 			id: tc.id,
 			callId: tc.callId,
