@@ -1339,6 +1339,9 @@ function resolveOpenAIServiceTier(
 		return undefined;
 	}
 	const normalized = serviceTier.toLowerCase();
+	if (normalized === "fast") {
+		return "priority";
+	}
 	if (normalized === "flex" || normalized === "priority") {
 		return normalized;
 	}

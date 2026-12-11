@@ -4209,7 +4209,7 @@ export const openaiModels = [
 				webSearchPrice: "0.01",
 				reasoning: true,
 				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-				reasoningModes: ["standard", "pro"],
+				reasoningModes: ["standard"],
 				reasoningOutput: "omit",
 				verbosity: true,
 				supportsResponsesApi: true,

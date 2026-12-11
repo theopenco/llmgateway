@@ -38,7 +38,7 @@ describe("GPT-6.3 Astra", () => {
 			reasoning: true,
 			reasoningOutput: "omit",
 			reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-			reasoningModes: ["standard", "pro"],
+			reasoningModes: ["standard"],
 			supportedToolChoices: ["auto", "none", "required", "function"],
 			serviceTiers: ["priority"],
 			serviceTierMultipliers: { priority: 2 },
