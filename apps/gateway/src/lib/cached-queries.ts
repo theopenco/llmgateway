@@ -1790,64 +1790,6 @@ export async function findActiveTeamIamRules(
 	);
 }
 
-async function queryMemberProjectAccess(
-	client: Pick<typeof db, "select">,
-	userId: string,
-	organizationId: string,
-	projectId: string,
-): Promise<boolean> {
-	const memberships = await client
-		.select({
-			id: userOrganizationTable.id,
-			role: userOrganizationTable.role,
-			teamId: userOrganizationTable.teamId,
-		})
-		.from(userOrganizationTable)
-		.where(
-			and(
-				eq(userOrganizationTable.userId, userId),
-				eq(userOrganizationTable.organizationId, organizationId),
-			),
-		)
-		.limit(1);
-	const membership = memberships[0];
-	if (!membership) {
-		return false;
-	}
-	if (!isProjectScopedRole(membership.role)) {
-		return true;
-	}
-
-	const personal = await client
-		.select({ id: userProjectTable.id })
-		.from(userProjectTable)
-		.where(
-			and(
-				eq(userProjectTable.userOrganizationId, membership.id),
-				eq(userProjectTable.projectId, projectId),
-			),
-		)
-		.limit(1);
-	if (!personal[0]) {
-		return false;
-	}
-	if (!membership.teamId) {
-		return true;
-	}
-
-	const team = await client
-		.select({ id: organizationTeamProjectTable.id })
-		.from(organizationTeamProjectTable)
-		.where(
-			and(
-				eq(organizationTeamProjectTable.teamId, membership.teamId),
-				eq(organizationTeamProjectTable.projectId, projectId),
-			),
-		)
-		.limit(1);
-	return !!team[0];
-}
-
 /**
  * Project authorization for normal user keys. Developers must retain both
  * their personal project grant and, when assigned, the team's project grant.
@@ -1865,14 +1807,80 @@ export async function memberHasEffectiveProjectAccess(
 			organizationTeamTableName,
 			organizationTeamProjectTableName,
 		],
-		async () =>
-			await queryMemberProjectAccess(db, userId, organizationId, projectId),
+		async () => {
+			const memberships = await db
+				.select({
+					id: userOrganizationTable.id,
+					role: userOrganizationTable.role,
+					teamId: userOrganizationTable.teamId,
+				})
+				.from(userOrganizationTable)
+				.where(
+					and(
+						eq(userOrganizationTable.userId, userId),
+						eq(userOrganizationTable.organizationId, organizationId),
+					),
+				)
+				.limit(1);
+			const membership = memberships[0];
+			if (!membership) {
+				return false;
+			}
+			if (!isProjectScopedRole(membership.role)) {
+				return true;
+			}
+
+			const personal = await db
+				.select({ id: userProjectTable.id })
+				.from(userProjectTable)
+				.where(
+					and(
+						eq(userProjectTable.userOrganizationId, membership.id),
+						eq(userProjectTable.projectId, projectId),
+					),
+				)
+				.limit(1);
+			if (!personal[0]) {
+				return false;
+			}
+			if (!membership.teamId) {
+				return true;
+			}
+
+			const team = await db
+				.select({ id: organizationTeamProjectTable.id })
+				.from(organizationTeamProjectTable)
+				.where(
+					and(
+						eq(organizationTeamProjectTable.teamId, membership.teamId),
+						eq(organizationTeamProjectTable.projectId, projectId),
+					),
+				)
+				.limit(1);
+			return !!team[0];
+		},
 	);
 }
 
+/** A Postgres read under the circuit breaker, with nothing to fall back on. */
+async function readFromPostgres<T>(read: () => Promise<T>): Promise<T> {
+	if (!dbCircuitAllowsRequest()) {
+		throw new DbCircuitOpenError();
+	}
+	try {
+		const value = await read();
+		recordDbSuccess();
+		return value;
+	} catch (error) {
+		recordDbFailure(error);
+		throw error;
+	}
+}
+
 /**
- * The same authorization answered by Postgres alone, past the query cache.
- * Where {@link memberHasEffectiveProjectAccess} serves its last answer while
+ * The same authorization answered by Postgres alone, past the query cache
+ * and in one statement, so every grant is read from the same snapshot. Where
+ * {@link memberHasEffectiveProjectAccess} serves its last answer while
  * Postgres is unavailable, this throws: for reads that must not rest on a
  * grant that may since have been removed.
  */
@@ -1881,24 +1889,52 @@ export async function confirmMemberProjectAccess(
 	organizationId: string,
 	projectId: string,
 ): Promise<boolean> {
-	if (!dbCircuitAllowsRequest()) {
-		throw new DbCircuitOpenError();
+	const [membership] = await readFromPostgres(
+		async () =>
+			await uncachedDb
+				.select({
+					role: userOrganizationTable.role,
+					teamId: userOrganizationTable.teamId,
+					personalGrant: userProjectTable.id,
+					teamGrant: organizationTeamProjectTable.id,
+				})
+				.from(userOrganizationTable)
+				.leftJoin(
+					userProjectTable,
+					and(
+						eq(userProjectTable.userOrganizationId, userOrganizationTable.id),
+						eq(userProjectTable.projectId, projectId),
+					),
+				)
+				.leftJoin(
+					organizationTeamProjectTable,
+					and(
+						eq(
+							organizationTeamProjectTable.teamId,
+							userOrganizationTable.teamId,
+						),
+						eq(organizationTeamProjectTable.projectId, projectId),
+					),
+				)
+				.where(
+					and(
+						eq(userOrganizationTable.userId, userId),
+						eq(userOrganizationTable.organizationId, organizationId),
+					),
+				)
+				.limit(1),
+	);
+	if (!membership) {
+		return false;
 	}
-	try {
-		const allowed = await queryMemberProjectAccess(
-			uncachedDb,
-			userId,
-			organizationId,
-			projectId,
-		);
-		recordDbSuccess();
-		return allowed;
-	} catch (error) {
-		recordDbFailure(error);
-		throw error;
+	if (!isProjectScopedRole(membership.role)) {
+		return true;
 	}
+	return (
+		membership.personalGrant !== null &&
+		(membership.teamId === null || membership.teamGrant !== null)
+	);
 }
-
 /**
  * Get the effective rate limits for an org/provider/model combination.
  *

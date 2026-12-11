@@ -16,12 +16,15 @@ import {
 	customModel,
 	discount,
 	organization,
+	organizationTeam,
+	organizationTeamProject,
 	project,
 	providerKey,
 	providerKeyAllowsModel,
 	routingScoreMultiplier,
 	user,
 	userOrganization,
+	userProject,
 } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
@@ -555,6 +558,65 @@ describe("cached-queries SWR integration", () => {
 			).toBe("swr-openai-unrestricted");
 
 			selectSpy.mockRestore();
+		});
+
+		it("confirms project access by the same rule as the request path", async () => {
+			const membership = "test-user-org-swr";
+			const access = async () => {
+				// The request path reads through the query cache.
+				await flushDrizzleCache();
+				const confirmed = await confirmMemberProjectAccess(
+					testUserId,
+					testOrgId,
+					testProjectId,
+				);
+				expect(
+					await memberHasEffectiveProjectAccess(
+						testUserId,
+						testOrgId,
+						testProjectId,
+					),
+				).toBe(confirmed);
+				return confirmed;
+			};
+
+			// An owner needs no grant.
+			expect(await access()).toBe(true);
+
+			// A developer needs their own.
+			await db
+				.update(userOrganization)
+				.set({ role: "developer" })
+				.where(eq(userOrganization.id, membership));
+			expect(await access()).toBe(false);
+			await db
+				.insert(userProject)
+				.values({ userOrganizationId: membership, projectId: testProjectId });
+			expect(await access()).toBe(true);
+
+			// On a team, the team needs one too.
+			await db.insert(organizationTeam).values({
+				id: "test-team-swr",
+				organizationId: testOrgId,
+				name: "SWR Team",
+			});
+			await db
+				.update(userOrganization)
+				.set({ teamId: "test-team-swr" })
+				.where(eq(userOrganization.id, membership));
+			expect(await access()).toBe(false);
+			await db
+				.insert(organizationTeamProject)
+				.values({ teamId: "test-team-swr", projectId: testProjectId });
+			expect(await access()).toBe(true);
+
+			expect(
+				await confirmMemberProjectAccess(
+					"not-a-member",
+					testOrgId,
+					testProjectId,
+				),
+			).toBe(false);
 		});
 
 		it("a stale membership answer does not confirm project access", async () => {
