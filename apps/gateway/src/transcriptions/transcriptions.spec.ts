@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -283,11 +283,18 @@ describe("transcriptions", () => {
 		const form = new FormData();
 		form.append("model", "gemini-transcribe-1");
 		form.append("url", "http://127.0.0.1/a.wav");
-		const res = await app.request("/v1/audio/transcriptions", {
-			method: "POST",
-			headers: { Authorization: "Bearer real-token-stt-url" },
-			body: form,
-		});
+		// The suite relaxes the URL guard for its http mock upstream.
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
+		let res: Response;
+		try {
+			res = await app.request("/v1/audio/transcriptions", {
+				method: "POST",
+				headers: { Authorization: "Bearer real-token-stt-url" },
+				body: form,
+			});
+		} finally {
+			vi.unstubAllEnvs();
+		}
 
 		expect(res.status).toBe(400);
 		const json = await res.json();
