@@ -843,6 +843,10 @@ function resolveProviderEndpoint(
 		return url;
 	}
 
+	// Every endpoint below appends a path, so a base URL saved with a trailing
+	// slash would otherwise produce `//v1/...`.
+	url = trimTrailingSlashes(url) ?? url;
+
 	if (apiFormat === "openai-chat-completions") {
 		return appendPath(url, "/v1/chat/completions");
 	}
