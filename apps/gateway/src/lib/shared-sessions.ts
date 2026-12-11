@@ -171,7 +171,8 @@ export function captureSharedSession(
 		captureSharedSessionTurn(prepared.request, {
 			model: loggedModelId(log.usedModel),
 			content: log.content ?? null,
-			toolCalls: log.toolResults,
+			// A streamed call sits at its content block index, which leaves gaps.
+			toolCalls: log.toolResults?.filter(Boolean),
 			completed: log.unifiedFinishReason === UnifiedFinishReason.COMPLETED,
 		}).catch((error: unknown) => {
 			logger.error("Failed to record shared session turn", toError(error), {
