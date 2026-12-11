@@ -108,11 +108,15 @@ export const mistralModels = [
 				outputPrice: "1.5e-6",
 				requestPrice: "0",
 				contextSize: 262144,
-				maxOutput: 209715,
+				// Also the default maxTokens on Converse, so it leaves room for the
+				// prompt in the shared 262K window.
+				maxOutput: 32768,
 				maxTemperature: 1,
 				streaming: true,
 				vision: true,
 				tools: true,
+				// Converse only forwards forced tool choices for Claude.
+				supportedToolChoices: ["auto"],
 				// Converse only forwards structured output for Claude.
 				jsonOutput: false,
 				// In-region only: no cross-region inference profile exists.
