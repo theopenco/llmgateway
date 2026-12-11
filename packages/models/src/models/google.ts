@@ -4146,4 +4146,31 @@ export const googleModels = [
 			},
 		],
 	},
+	{
+		id: "gemini-transcribe-1",
+		name: "Gemini Transcribe 1",
+		description:
+			"Google's speech-to-text model for recorded audio up to 8 hours, with word-level timestamps, speaker diarization, and custom vocabulary across up to 93 languages. Transcribes via the /v1/audio/transcriptions endpoint.",
+		family: "google",
+		output: ["transcription"],
+		releasedAt: new Date("2026-12-10"),
+		providers: [
+			{
+				providerId: "google-ai-studio",
+				externalId: "gemini-transcribe-1",
+				inputPrice: "1.25e-6",
+				inputAudioPrice: "1.25e-6",
+				outputPrice: "7.5e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 262144,
+				streaming: false,
+				vision: false,
+				audio: true,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];

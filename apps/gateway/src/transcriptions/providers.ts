@@ -7,9 +7,62 @@ export interface TranscriptionOptions {
 	file?: File;
 }
 
+/** Token counts for providers that bill transcription per token. */
+export interface TranscriptionTokenUsage {
+	audioInputTokens: number;
+	textInputTokens: number;
+	outputTokens: number;
+}
+
 const UPSTREAM_PATHS: Partial<Record<string, string>> = {
 	xai: "/v1/stt",
 	elevenlabs: "/v1/speech-to-text",
+	"google-ai-studio": "/v1beta/interactions",
+};
+
+// Gemini meters input audio at 25 tokens per second.
+const GEMINI_AUDIO_TOKENS_PER_SECOND = 25;
+
+const GEMINI_AUDIO_MIME_TYPES = new Set([
+	"audio/wav",
+	"audio/mp3",
+	"audio/aiff",
+	"audio/aac",
+	"audio/ogg",
+	"audio/flac",
+	"audio/mpeg",
+	"audio/m4a",
+	"audio/opus",
+	"audio/webm",
+]);
+
+const GEMINI_MIME_ALIASES: Record<string, string> = {
+	"audio/x-wav": "audio/wav",
+	"audio/wave": "audio/wav",
+	"audio/vnd.wave": "audio/wav",
+	"audio/x-aiff": "audio/aiff",
+	"audio/x-flac": "audio/flac",
+	"audio/x-m4a": "audio/m4a",
+	"audio/mp4": "audio/m4a",
+	"video/webm": "audio/webm",
+	"video/ogg": "audio/ogg",
+};
+
+const GEMINI_EXTENSION_MIME_TYPES: Record<string, string> = {
+	wav: "audio/wav",
+	mp3: "audio/mp3",
+	aif: "audio/aiff",
+	aiff: "audio/aiff",
+	aac: "audio/aac",
+	ogg: "audio/ogg",
+	oga: "audio/ogg",
+	flac: "audio/flac",
+	mpeg: "audio/mpeg",
+	mpga: "audio/mpeg",
+	m4a: "audio/m4a",
+	mp4: "audio/m4a",
+	opus: "audio/opus",
+	webm: "audio/webm",
 };
 
 export function getTranscriptionUpstreamPath(providerId: string): string {
@@ -33,6 +86,96 @@ export function getUnsupportedTranscriptionParam(
 		return "keyterm";
 	}
 	return null;
+}
+
+/**
+ * Provider auth and content headers on top of getProviderHeaders. Gemini
+ * takes its key as a header here so it never appears in the upstream URL.
+ */
+export function getTranscriptionHeaders(
+	providerId: string,
+	token: string,
+): Record<string, string> {
+	if (providerId === "google-ai-studio") {
+		return { "x-goog-api-key": token, "Content-Type": "application/json" };
+	}
+	return {};
+}
+
+/**
+ * The Gemini audio MIME type for an upload or URL, from its declared type or
+ * else its file extension. Undefined when neither names a supported format.
+ */
+export function getGeminiAudioMimeType(
+	declaredType: string | undefined,
+	name: string | undefined,
+): string | undefined {
+	const type = declaredType?.split(";")[0]?.trim().toLowerCase();
+	if (type) {
+		const mapped = GEMINI_MIME_ALIASES[type] ?? type;
+		if (GEMINI_AUDIO_MIME_TYPES.has(mapped)) {
+			return mapped;
+		}
+	}
+	const path = name?.split(/[?#]/)[0] ?? "";
+	const dot = path.lastIndexOf(".");
+	if (dot === -1) {
+		return undefined;
+	}
+	return GEMINI_EXTENSION_MIME_TYPES[path.slice(dot + 1).toLowerCase()];
+}
+
+async function buildGeminiTranscriptionBody(
+	upstreamModel: string,
+	options: TranscriptionOptions,
+): Promise<string> {
+	const { language, diarize, keyterms, url, file } = options;
+	const audio: Record<string, unknown> = { type: "audio" };
+	if (file) {
+		audio.data = Buffer.from(await file.arrayBuffer()).toString("base64");
+		const mimeType = getGeminiAudioMimeType(file.type, file.name);
+		if (mimeType) {
+			audio.mime_type = mimeType;
+		}
+	} else if (url) {
+		audio.uri = url;
+		const mimeType = getGeminiAudioMimeType(undefined, url);
+		if (mimeType) {
+			audio.mime_type = mimeType;
+		}
+	}
+	// Verbatim mode: Smart mode would apply spoken editing commands to the
+	// transcript and cannot return timestamps or speakers.
+	const transcriptionConfig: Record<string, unknown> = {
+		mode: {
+			type: "verbatim",
+			timestamp_granularities: ["word"],
+			...(diarize ? { diarization_mode: "speaker" } : {}),
+		},
+	};
+	if (language) {
+		transcriptionConfig.language_codes = [language];
+	}
+	if (keyterms.length > 0) {
+		transcriptionConfig.custom_vocabulary = keyterms;
+	}
+	return JSON.stringify({
+		model: upstreamModel,
+		input: [audio],
+		generation_config: { transcription_config: transcriptionConfig },
+		store: false,
+	});
+}
+
+export async function buildTranscriptionBody(
+	providerId: string,
+	upstreamModel: string,
+	options: TranscriptionOptions,
+): Promise<FormData | string> {
+	if (providerId === "google-ai-studio") {
+		return await buildGeminiTranscriptionBody(upstreamModel, options);
+	}
+	return buildTranscriptionForm(providerId, upstreamModel, options);
 }
 
 export function buildTranscriptionForm(
@@ -91,6 +234,31 @@ function finiteNumber(value: unknown): number | undefined {
 		: undefined;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function records(value: unknown): Record<string, unknown>[] {
+	return Array.isArray(value) ? value.filter(isRecord) : [];
+}
+
+/** Parse a protobuf duration string such as "1.250s" into seconds. */
+function parseDurationSeconds(value: unknown): number | undefined {
+	if (typeof value !== "string") {
+		return undefined;
+	}
+	const match = /^(\d+(?:\.\d+)?)s$/.exec(value.trim());
+	return match ? Number(match[1]) : undefined;
+}
+
+function parseSpeaker(value: unknown): number | undefined {
+	if (typeof value !== "string") {
+		return undefined;
+	}
+	const match = /(\d+)$/.exec(value);
+	return match ? Number(match[1]) : undefined;
+}
+
 /**
  * Map an ElevenLabs Scribe response onto the gateway's transcription shape
  * (`text`, `language`, `duration`, `words`). Spacing tokens are dropped and
@@ -131,11 +299,137 @@ function normalizeElevenLabsTranscription(
 	};
 }
 
+function sumModalityTokens(value: unknown, modality: string): number {
+	return records(value)
+		.filter(
+			(entry) =>
+				typeof entry.modality === "string" &&
+				entry.modality.toLowerCase() === modality,
+		)
+		.reduce((sum, entry) => sum + (finiteNumber(entry.tokens) ?? 0), 0);
+}
+
+/**
+ * Token usage of a Gemini Interactions response. Thought tokens bill at the
+ * output rate; null when the response reports no usage.
+ */
+function extractGeminiTokenUsage(
+	body: Record<string, unknown>,
+): TranscriptionTokenUsage | null {
+	const usage = body.usage;
+	if (!isRecord(usage)) {
+		return null;
+	}
+	const totalInput = finiteNumber(usage.total_input_tokens);
+	const totalOutput = finiteNumber(usage.total_output_tokens);
+	if (totalInput === undefined && totalOutput === undefined) {
+		return null;
+	}
+	const audioInputTokens = Math.min(
+		sumModalityTokens(usage.input_tokens_by_modality, "audio"),
+		totalInput ?? Number.POSITIVE_INFINITY,
+	);
+	return {
+		audioInputTokens,
+		textInputTokens: Math.max((totalInput ?? 0) - audioInputTokens, 0),
+		outputTokens:
+			(totalOutput ?? 0) + (finiteNumber(usage.total_thought_tokens) ?? 0),
+	};
+}
+
+/**
+ * Map a Gemini Interactions response onto the gateway's transcription shape.
+ * Gemini reports no audio duration, so it is derived from the metered audio
+ * tokens; `usage` follows OpenAI's token-billed transcription shape.
+ */
+function normalizeGeminiTranscription(
+	body: Record<string, unknown>,
+): Record<string, unknown> {
+	const texts: string[] = [];
+	const words: Record<string, unknown>[] = [];
+	let language: string | undefined;
+	for (const step of records(body.steps)) {
+		if (step.type !== undefined && step.type !== "model_output") {
+			continue;
+		}
+		for (const content of records(step.content)) {
+			if (content.type !== "text" || typeof content.text !== "string") {
+				continue;
+			}
+			texts.push(content.text);
+			for (const annotation of records(content.annotations)) {
+				if (
+					annotation.type !== "word_info" ||
+					typeof annotation.text !== "string"
+				) {
+					continue;
+				}
+				if (!language && typeof annotation.language_code === "string") {
+					language = annotation.language_code;
+				}
+				const speaker = parseSpeaker(annotation.speaker);
+				words.push({
+					text: annotation.text,
+					start: parseDurationSeconds(annotation.start_offset),
+					end: parseDurationSeconds(annotation.end_offset),
+					...(speaker !== undefined ? { speaker } : {}),
+				});
+			}
+		}
+	}
+	const tokenUsage = extractGeminiTokenUsage(body);
+	const audioTokens = tokenUsage?.audioInputTokens ?? 0;
+	return {
+		text: texts.join(""),
+		language,
+		duration:
+			audioTokens > 0
+				? audioTokens / GEMINI_AUDIO_TOKENS_PER_SECOND
+				: undefined,
+		words,
+		...(tokenUsage
+			? {
+					usage: {
+						type: "tokens",
+						input_tokens:
+							tokenUsage.audioInputTokens + tokenUsage.textInputTokens,
+						input_token_details: {
+							audio_tokens: tokenUsage.audioInputTokens,
+							text_tokens: tokenUsage.textInputTokens,
+						},
+						output_tokens: tokenUsage.outputTokens,
+						total_tokens:
+							tokenUsage.audioInputTokens +
+							tokenUsage.textInputTokens +
+							tokenUsage.outputTokens,
+					},
+				}
+			: {}),
+	};
+}
+
 export function normalizeTranscriptionResponse(
 	providerId: string,
 	body: Record<string, unknown>,
 ): Record<string, unknown> {
-	return providerId === "elevenlabs"
-		? normalizeElevenLabsTranscription(body)
-		: body;
+	if (providerId === "elevenlabs") {
+		return normalizeElevenLabsTranscription(body);
+	}
+	if (providerId === "google-ai-studio") {
+		return normalizeGeminiTranscription(body);
+	}
+	return body;
+}
+
+/**
+ * Token usage for providers that bill transcription per token; null for
+ * duration-billed providers or when the upstream reported none.
+ */
+export function extractTranscriptionTokenUsage(
+	providerId: string,
+	body: Record<string, unknown>,
+): TranscriptionTokenUsage | null {
+	return providerId === "google-ai-studio"
+		? extractGeminiTokenUsage(body)
+		: null;
 }
