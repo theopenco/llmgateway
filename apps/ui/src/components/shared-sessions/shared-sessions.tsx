@@ -170,6 +170,8 @@ function SettingsCard({
 		"/projects/{id}/shared-sessions/settings",
 	);
 	const locked = !data.canManage || save.isPending;
+	// Without the plan the only change left is turning sharing off.
+	const frozen = locked || !data.available;
 	const scope = SCOPES.find((option) => option.value === settings.scope);
 	const update = (change: Partial<Settings>) =>
 		setDraft({ ...settings, ...change });
@@ -180,11 +182,22 @@ function SettingsCard({
 				<CardTitle>Sharing</CardTitle>
 				<CardDescription>
 					The gateway keeps what the developer asked, the agent&apos;s final
-					answers and the files it changed, so the next agent starts with them.
-					Pasted credentials are redacted before anything is stored.
+					answers and the paths of files it changed, so the next agent starts
+					with them. Pasted credentials are redacted before anything is stored.
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="flex flex-col gap-6">
+				{!data.available && (
+					<Alert>
+						<ShieldAlert />
+						<AlertTitle>Not included in your plan</AlertTitle>
+						<AlertDescription>
+							Nothing is recorded or shared on this project. Sessions already
+							stored are kept until their retention ends: delete them below,
+							then turn sharing off.
+						</AlertDescription>
+					</Alert>
+				)}
 				{data.zeroDataRetention && (
 					<Alert>
 						<ShieldAlert />
@@ -200,7 +213,10 @@ function SettingsCard({
 					title="Share sessions between coding agents"
 					description="Applies to recognized coding agents that send a session id on this project's API keys."
 					checked={settings.enabled}
-					disabled={locked || (data.zeroDataRetention && !settings.enabled)}
+					disabled={
+						locked ||
+						((data.zeroDataRetention || !data.available) && !settings.enabled)
+					}
 					onChange={(enabled) => update({ enabled })}
 				/>
 				<div className="grid gap-6 md:grid-cols-2">
@@ -208,7 +224,7 @@ function SettingsCard({
 						<Label htmlFor="shared-sessions-scope">Who shares</Label>
 						<Select
 							value={settings.scope}
-							disabled={locked}
+							disabled={frozen}
 							onValueChange={(value) =>
 								update({ scope: value as Settings["scope"] })
 							}
@@ -232,7 +248,7 @@ function SettingsCard({
 						<Label htmlFor="shared-sessions-retention">Keep sessions for</Label>
 						<Select
 							value={String(settings.retentionDays)}
-							disabled={locked}
+							disabled={frozen}
 							onValueChange={(value) =>
 								update({ retentionDays: Number(value) })
 							}
@@ -263,13 +279,15 @@ function SettingsCard({
 					title="Start new sessions with earlier ones"
 					description="Adds the most recent sessions from the same workspace to a new session's system prompt. Off keeps them available through the MCP tools only."
 					checked={settings.injectContext}
-					disabled={locked}
+					disabled={frozen}
 					onChange={(injectContext) => update({ injectContext })}
 				/>
 			</CardContent>
 			<CardFooter className="flex flex-wrap items-center justify-between gap-3">
 				<p className="text-muted-foreground text-sm">
-					{data.canManage ? (
+					{!data.canManage ? (
+						"Organization owners, admins and project admins change these settings."
+					) : data.available ? (
 						<>
 							Agents can also read sessions on demand through the{" "}
 							<Link href={DOCS_URL} className="underline whitespace-nowrap">
@@ -278,7 +296,7 @@ function SettingsCard({
 							.
 						</>
 					) : (
-						"Organization owners, admins and project admins change these settings."
+						"Sharing can be turned back on with the Enterprise plan."
 					)}
 				</p>
 				{data.canManage && (
@@ -653,12 +671,14 @@ export function SharedSessions({ projectId }: { projectId: string }) {
 		"shared_sessions",
 	);
 	const queryOptions = { params: { path: { id: projectId } } };
+	// Loaded without the plan too: a project that lost it while sharing can
+	// still be switched off and its stored sessions deleted.
 	const settings = api.useQuery(
 		"get",
 		"/projects/{id}/shared-sessions/settings",
 		queryOptions,
-		{ enabled: enterprise },
 	);
+	const manageable = enterprise || settings.data?.settings.enabled === true;
 
 	return (
 		<div className="flex flex-col gap-6 p-4 pt-6 md:p-8">
@@ -671,7 +691,7 @@ export function SharedSessions({ projectId }: { projectId: string }) {
 					the others already did.
 				</p>
 			</div>
-			{!enterprise ? (
+			{!manageable ? (
 				<EnterpriseFeatureCard
 					description="Shared sessions are available on the Enterprise plan"
 					features={[
