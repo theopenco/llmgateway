@@ -52,6 +52,11 @@ export const PROJECT_SETTINGS: NavLink[] = [
 		enterprise: true,
 	},
 	{ href: "settings/guardrails", label: "Guardrails", enterprise: true },
+	{
+		href: "settings/shared-sessions",
+		label: "Shared Sessions",
+		enterprise: true,
+	},
 ];
 
 export const ORGANIZATION_NAVIGATION: NavLink[] = [
