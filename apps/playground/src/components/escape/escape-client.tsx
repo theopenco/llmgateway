@@ -44,7 +44,7 @@ import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Organization, Project } from "@/lib/types";
 import type { Direction, GameState } from "@llmgateway/shared/sandbox-escape";
 
-const DEFAULT_MODEL = "openai/gpt-5-mini";
+const DEFAULT_MODEL = "openai/gpt-6.1-terra";
 /** Pause between turns so a move is readable before the next one lands. */
 const TURN_DELAY_MS = 420;
 
