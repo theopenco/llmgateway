@@ -11,7 +11,7 @@ faqs:
   - question: "What does LLM Gateway store from a coding session?"
     answer: "What the developer typed, the agent's final answer of each turn, the paths of files it changed, and the agent, model and working directory. Tool results and reasoning are not stored, and credentials in known formats are redacted first. Sessions are kept for 1 to 30 days after their last request."
   - question: "Does sharing sessions break prompt caching?"
-    answer: "No. The shared context is appended after the agent's own system prompt and stays the same for the whole session, so the agent's cached prefix is untouched and later turns keep hitting the cache."
+    answer: "No. The shared context is appended after the agent's own system prompt and stays the same for up to two hours at a time, so the agent's cached prefix is untouched and later turns keep hitting the cache."
   - question: "Can developers see each other's sessions?"
     answer: "Not by default. A developer's agents share that developer's own sessions, based on who created the API key. An admin can widen sharing to the whole project. Sessions never cross projects, and nothing is stored while a zero data retention policy applies."
 image:

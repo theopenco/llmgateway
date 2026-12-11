@@ -25,7 +25,7 @@ Every coding agent on a project already sends its requests through LLM Gateway. 
 
 1. Records each session: what the developer asked, the agent's final answers and the files it changed.
 2. Adds the most recent sessions from the same working directory to the system prompt of a new session, marked as reference data. Directories match by path or by name, and sessions whose directory is unknown are included.
-3. Sends the same text on every turn of that session, so provider prompt caches stay warm.
+3. Sends the same text on every turn for up to two hours at a time, so provider prompt caches stay warm.
 
 It works across `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, so agents that speak different API formats share with each other. Developers keep their API key and change nothing. A response to a request that received sessions carries `x-llmgateway-shared-sessions` with their count.
 
