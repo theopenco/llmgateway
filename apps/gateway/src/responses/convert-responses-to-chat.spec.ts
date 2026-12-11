@@ -145,3 +145,38 @@ describe("compaction round trip", () => {
 		expect(item.id).toMatch(/^cmp_gw_/);
 	});
 });
+
+describe("convertResponsesInputToMessages tool output images", () => {
+	const url = "data:image/png;base64,iVBORw0KGgo=";
+	const toolContent = (output: Array<Record<string, unknown>>) =>
+		convertResponsesInputToMessages([
+			{
+				type: "function_call",
+				call_id: "call_1",
+				name: "screenshot",
+				arguments: "{}",
+			},
+			{ type: "function_call_output", call_id: "call_1", output },
+		] as Input)[1]!.content;
+
+	it("keeps an input_image part as an image", () => {
+		expect(
+			toolContent([
+				{ type: "input_text", text: "captured" },
+				{ type: "input_image", image_url: url, detail: "low" },
+			]),
+		).toEqual([
+			{ type: "text", text: "captured" },
+			{ type: "image_url", image_url: { url, detail: "low" } },
+		]);
+	});
+
+	it("keeps the stringified form for outputs without an image URL", () => {
+		for (const output of [
+			[{ type: "input_text", text: "done" }],
+			[{ type: "input_image", file_id: "file_1" }],
+		]) {
+			expect(toolContent(output)).toBe(JSON.stringify(output));
+		}
+	});
+});
