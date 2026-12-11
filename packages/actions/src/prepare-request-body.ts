@@ -54,6 +54,7 @@ import {
 	toAnthropicWebFetchTool,
 	usesAnthropicMessagesApi,
 } from "./anthropic-tool-search.js";
+import { dropEmptyAssistantTurns } from "./drop-empty-assistant-turns.js";
 import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
@@ -2030,6 +2031,15 @@ export async function prepareRequestBody(
 			droppedToolCalls: unnamedToolCalls.droppedToolCalls,
 		});
 		messages = unnamedToolCalls.messages;
+	}
+	const emptyAssistantTurns = dropEmptyAssistantTurns(messages);
+	if (emptyAssistantTurns.droppedTurns > 0) {
+		logger.debug("Dropping empty assistant turns from conversation history", {
+			usedProvider,
+			usedInternalModel,
+			droppedTurns: emptyAssistantTurns.droppedTurns,
+		});
+		messages = emptyAssistantTurns.messages;
 	}
 	// Check after dropping unnamed calls, so a marker on a dropped result does
 	// not count, and before provider transforms can strip a caller's markers.
