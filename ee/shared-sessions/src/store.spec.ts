@@ -25,6 +25,7 @@ import {
 } from "./store.js";
 
 import type { BaseMessage } from "@llmgateway/models";
+import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 
 const PROJECT = "project-store-spec";
 const DAY = 24 * 60 * 60;
@@ -75,6 +76,31 @@ async function record(
 		retentionDays: 30,
 		...overrides,
 	});
+}
+
+function request(
+	sessionId: string,
+	config: Partial<SharedSessionsConfig> = {},
+) {
+	return createSharedSessionRequest({
+		projectId: PROJECT,
+		ownerId: "alice",
+		apiKeyId: "key-alice",
+		sessionId,
+		agent: "codex",
+		config: {
+			enabled: true,
+			scope: "member",
+			injectContext: true,
+			retentionDays: 30,
+			...config,
+		},
+		snapshot: analyzeConversation(conversation("continue"))!,
+	});
+}
+
+function pinKey(sessionId: string): string {
+	return `shared_sessions:ctx:${PROJECT}:${sharedSessionId("alice", sessionId)}`;
 }
 
 describe("shared session store", () => {
@@ -320,34 +346,18 @@ describe("shared session store", () => {
 
 	it("a pin never outlives the sessions it quotes", async () => {
 		const now = Date.now();
-		const request = (sessionId: string) =>
-			createSharedSessionRequest({
-				projectId: PROJECT,
-				ownerId: "alice",
-				apiKeyId: "key-alice",
-				sessionId,
-				agent: "codex",
-				config: {
-					enabled: true,
-					scope: "member",
-					injectContext: true,
-					retentionDays: 30,
-				},
-				snapshot: analyzeConversation(conversation("continue"))!,
-			});
-		const pinTtl = async (sessionId: string) =>
-			await storageRedisClient.ttl(
-				`shared_sessions:ctx:${PROJECT}:${sharedSessionId("alice", sessionId)}`,
-			);
+		const pinTtl = async () => await storageRedisClient.ttl(pinKey("reader"));
 
 		// One source expires in a minute: the pin goes with it.
 		await record(conversation("almost expired"), {
 			sessionId: "source",
 			now: daysBefore(now, 30) + 60_000,
 		});
-		const context = await resolveSharedSessionContext(request("reader"), now);
+		const context = await resolveSharedSessionContext(request("reader"), {
+			now,
+		});
 		expect(context?.text).toContain("almost expired");
-		expect(await pinTtl("reader")).toBeLessThanOrEqual(60);
+		expect(await pinTtl()).toBeLessThanOrEqual(60);
 
 		// A source past the retention is not quoted at all.
 		await clearSharedSessions();
@@ -356,73 +366,147 @@ describe("shared session store", () => {
 			now: daysBefore(now, 31),
 		});
 		expect(
-			await resolveSharedSessionContext(request("reader"), now),
+			await resolveSharedSessionContext(request("reader"), { now }),
 		).toBeNull();
 
 		// Fresh sources: two hours, and reading does not extend it.
 		await clearSharedSessions();
 		await record(conversation("fresh"), { sessionId: "source", now });
-		await resolveSharedSessionContext(request("reader"), now);
-		const first = await pinTtl("reader");
+		await resolveSharedSessionContext(request("reader"), { now });
+		const first = await pinTtl();
 		expect(first).toBeLessThanOrEqual(CONTEXT_PIN_TTL_SECONDS);
 		expect(first).toBeGreaterThan(CONTEXT_PIN_TTL_SECONDS - 60);
-		await storageRedisClient.expire(
-			`shared_sessions:ctx:${PROJECT}:${sharedSessionId("alice", "reader")}`,
-			100,
+		await storageRedisClient.expire(pinKey("reader"), 100);
+		await resolveSharedSessionContext(request("reader"), { now });
+		expect(await pinTtl()).toBeLessThanOrEqual(100);
+	});
+
+	it("a context stops quoting a session once it is gone", async () => {
+		const now = Date.now();
+		await record(conversation("first source"), {
+			sessionId: "source-1",
+			now: now - 2000,
+		});
+		await record(conversation("second source"), {
+			sessionId: "source-2",
+			now: now - 1000,
+		});
+		const started = await resolveSharedSessionContext(request("reader"));
+		expect(started?.text).toContain("first source");
+		expect(started?.text).toContain("second source");
+		// The same text on the next turn.
+		expect(await resolveSharedSessionContext(request("reader"))).toEqual(
+			started,
 		);
-		await resolveSharedSessionContext(request("reader"), now);
-		expect(await pinTtl("reader")).toBeLessThanOrEqual(100);
+
+		// Deleted by a member.
+		await deleteSharedSession(PROJECT, sharedSessionId("alice", "source-1"));
+		const afterDelete = await resolveSharedSessionContext(request("reader"));
+		expect(afterDelete?.text).not.toContain("first source");
+		expect(afterDelete?.text).toContain("second source");
+
+		// Pushed out of a full index.
+		for (let index = 0; index < MAX_MEMBER_SESSIONS; index++) {
+			await record(conversation(`newer ${index}`), {
+				sessionId: `newer-${index}`,
+				now: now + index,
+			});
+		}
+		const afterEviction = await resolveSharedSessionContext(request("reader"));
+		expect(afterEviction?.text).not.toContain("second source");
+		expect(afterEviction?.text).toContain(`newer ${MAX_MEMBER_SESSIONS - 1}`);
+	});
+
+	it("a context built for one scope is not used for the other", async () => {
+		const now = Date.now();
+		await record(conversation("alice's own work"), {
+			sessionId: "alice-source",
+			now: now - 2000,
+		});
+		await record(conversation("bob's work"), {
+			sessionId: "bob-source",
+			ownerId: "bob",
+			apiKeyId: "key-bob",
+			now: now - 1000,
+		});
+		const shared = await resolveSharedSessionContext(
+			request("reader", { scope: "project" }),
+		);
+		expect(shared?.text).toContain("bob's work");
+
+		// Narrowed while the pins were not dropped, as when invalidation fails.
+		const narrowed = await resolveSharedSessionContext(
+			request("reader", { scope: "member" }),
+		);
+		expect(narrowed?.text).not.toContain("bob's work");
+		expect(narrowed?.text).toContain("alice's own work");
+	});
+
+	it("asks for access before building a context, not for a pinned one", async () => {
+		await record(conversation("source"), { sessionId: "source" });
+		let asked = 0;
+		const answer = (allowed: boolean) => () => {
+			asked++;
+			return Promise.resolve(allowed);
+		};
+
+		expect(
+			await resolveSharedSessionContext(request("reader"), {
+				confirmAccess: answer(false),
+			}),
+		).toBeNull();
+		// Nothing was pinned, so the session shares once access is confirmed.
+		expect(await storageRedisClient.exists(pinKey("reader"))).toBe(0);
+
+		const built = await resolveSharedSessionContext(request("reader"), {
+			confirmAccess: answer(true),
+		});
+		expect(built?.text).toContain("source");
+		expect(asked).toBe(2);
+		expect(
+			await resolveSharedSessionContext(request("reader"), {
+				confirmAccess: answer(false),
+			}),
+		).toEqual(built);
+		expect(asked).toBe(2);
 	});
 
 	it("pins a session's context until the project's generation changes", async () => {
 		const id = sharedSessionId("alice", "session-1");
-		const empty = await readSharedSessionContextPin(PROJECT, id);
+		const empty = await readSharedSessionContextPin(PROJECT, id, "member");
 		expect(empty.pin).toBeUndefined();
-
-		await writeSharedSessionContextPin(
-			PROJECT,
-			id,
-			empty.generation,
-			{ text: "<shared_sessions>…</shared_sessions>", sessionCount: 2 },
-			600,
-		);
-		expect((await readSharedSessionContextPin(PROJECT, id)).pin).toEqual({
+		const pin = {
+			generation: empty.generation,
+			scope: "member" as const,
+			sessionIds: [],
+			ttlSeconds: 600,
+		};
+		const first = {
 			text: "<shared_sessions>…</shared_sessions>",
 			sessionCount: 2,
-		});
+		};
+
+		await writeSharedSessionContextPin(PROJECT, id, { ...pin, context: first });
+		expect(
+			(await readSharedSessionContextPin(PROJECT, id, "member")).pin,
+		).toEqual(first);
 
 		// A request that opened the session at the same moment keeps the first pin.
 		expect(
-			await writeSharedSessionContextPin(
-				PROJECT,
-				id,
-				empty.generation,
-				{ text: "built a moment later", sessionCount: 3 },
-				600,
-			),
-		).toEqual({
-			text: "<shared_sessions>…</shared_sessions>",
-			sessionCount: 2,
-		});
+			await writeSharedSessionContextPin(PROJECT, id, {
+				...pin,
+				context: { text: "built a moment later", sessionCount: 3 },
+			}),
+		).toEqual(first);
 
 		await invalidateSharedSessionContexts(PROJECT);
-		const invalidated = await readSharedSessionContextPin(PROJECT, id);
-		expect(invalidated.pin).toBeUndefined();
-		expect(invalidated.generation).not.toBe(empty.generation);
-
-		// Deleting a session drops every pin that may quote it.
-		await record(conversation("alice one"), { sessionId: "session-2" });
-		await writeSharedSessionContextPin(
+		const invalidated = await readSharedSessionContextPin(
 			PROJECT,
 			id,
-			invalidated.generation,
-			{ text: "quotes session-2", sessionCount: 1 },
-			600,
+			"member",
 		);
-		await deleteSharedSession(PROJECT, sharedSessionId("alice", "session-2"));
-		expect(
-			(await readSharedSessionContextPin(PROJECT, id)).pin,
-		).toBeUndefined();
+		expect(invalidated.pin).toBeUndefined();
+		expect(invalidated.generation).not.toBe(empty.generation);
 	});
 
 	it("stores no credential a developer pasted", async () => {

@@ -13,19 +13,21 @@ import {
 	type ConversationSnapshot,
 } from "./extract.js";
 
+import type { SharedSessionScope } from "@llmgateway/shared/shared-sessions";
+
 const PREFIX = "shared_sessions";
 const DAY_SECONDS = 24 * 60 * 60;
+const DAY_MS = DAY_SECONDS * 1000;
 export const MAX_SESSION_TURNS = 30;
 export const MAX_SESSION_FILES = 40;
-const DAY_MS = DAY_SECONDS * 1000;
 export const MAX_PROJECT_SESSIONS = 1000;
 export const MAX_MEMBER_SESSIONS = 200;
 // Not refreshed: a pin copies other sessions' text, so it must not outlive
 // them. A long session rebuilds its context when the pin lapses.
 export const CONTEXT_PIN_TTL_SECONDS = 2 * 60 * 60;
 const GENERATION_TTL_SECONDS = 31 * DAY_SECONDS;
-// Longer than any request can stay in flight.
-const CLOSED_TTL_SECONDS = 6 * 60 * 60;
+// Outlasts any request still in flight, whatever timeout an operator sets.
+const CLOSED_TTL_SECONDS = 31 * DAY_SECONDS;
 
 export interface SharedSessionTurn {
 	kind: "prompt" | "answer";
@@ -99,6 +101,20 @@ const keys = {
 	contextBase: (projectId: string) => `${PREFIX}:ctx:${projectId}:`,
 };
 
+// drop(projectIndex, sessionBase, memberIndexBase, contextBase, id) deletes a
+// session with its content, its own pin and its index entries. The keys are
+// built from the bases, which the standalone storage Redis allows.
+const DROP_SESSION_LUA = `
+local function drop(projectIndex, sessionBase, memberIndexBase, contextBase, id)
+	local meta = sessionBase .. id .. ':meta'
+	local owner = redis.call('HGET', meta, 'ownerId')
+	redis.call('DEL', meta, sessionBase .. id .. ':turns', sessionBase .. id .. ':files', contextBase .. id)
+	redis.call('ZREM', projectIndex, id)
+	if owner then
+		redis.call('ZREM', memberIndexBase .. owner, id)
+	end
+end`;
+
 // KEYS: meta, turns, files, project index, member index, closed marker.
 // ARGV: threadKey, multiTurn, now, ttlSeconds, id, promptKey, promptEntry,
 // title, answerKey, answerEntry, maxTurns, maxFiles, maxProjectSessions,
@@ -112,9 +128,8 @@ const keys = {
 // changes, so it re-anchors the thread.
 //
 // A session pushed out of a full index is deleted with its content, so the
-// indexes always list everything that is stored. Those keys are built from
-// the bases, which the standalone storage Redis allows.
-const RECORD_TURN_SCRIPT = `
+// indexes always list everything that is stored.
+const RECORD_TURN_SCRIPT = `${DROP_SESSION_LUA}
 if redis.call('EXISTS', KEYS[6]) == 1 then
 	return 0
 end
@@ -147,20 +162,11 @@ end
 redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -(tonumber(ARGV[12]) + 1))
 redis.call('ZADD', KEYS[4], ARGV[3], ARGV[5])
 redis.call('ZADD', KEYS[5], ARGV[3], ARGV[5])
-local function drop(id)
-	local meta = ARGV[21] .. id .. ':meta'
-	local owner = redis.call('HGET', meta, 'ownerId')
-	redis.call('DEL', meta, ARGV[21] .. id .. ':turns', ARGV[21] .. id .. ':files', ARGV[23] .. id)
-	redis.call('ZREM', KEYS[4], id)
-	if owner then
-		redis.call('ZREM', ARGV[22] .. owner, id)
-	end
-end
 local function trim(index, max)
 	local extra = redis.call('ZCARD', index) - max
 	if extra > 0 then
 		for _, id in ipairs(redis.call('ZRANGE', index, 0, extra - 1)) do
-			drop(id)
+			drop(KEYS[4], ARGV[21], ARGV[22], ARGV[23], id)
 			redis.call('ZREM', index, id)
 		end
 	end
@@ -173,15 +179,51 @@ end
 return 1
 `;
 
-// KEYS: any. ARGV: ttlSeconds. Lowers a TTL, never raises it.
-const SHORTEN_TTL_SCRIPT = `
-for i = 1, #KEYS do
-	local ttl = redis.call('TTL', KEYS[i])
-	if ttl > tonumber(ARGV[1]) then
-		redis.call('EXPIRE', KEYS[i], ARGV[1])
+// KEYS: project index. ARGV: session key base, member index base, context key
+// base, retentionMs, now. Each session is judged by the updatedAt it holds at
+// that moment, so one a request has just refreshed is never deleted on an
+// older reading: past the retention it is deleted, otherwise its TTL is
+// lowered to what the retention leaves, never raised.
+const APPLY_RETENTION_SCRIPT = `${DROP_SESSION_LUA}
+for _, id in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+	local base = ARGV[1] .. id
+	local updatedAt = tonumber(redis.call('HGET', base .. ':meta', 'updatedAt'))
+	if not updatedAt then
+		redis.call('ZREM', KEYS[1], id)
+	else
+		local remaining = math.floor((updatedAt + tonumber(ARGV[4]) - tonumber(ARGV[5])) / 1000)
+		if remaining <= 0 then
+			drop(KEYS[1], ARGV[1], ARGV[2], ARGV[3], id)
+		else
+			for _, suffix in ipairs({ ':meta', ':turns', ':files' }) do
+				if redis.call('TTL', base .. suffix) > remaining then
+					redis.call('EXPIRE', base .. suffix, remaining)
+				end
+			end
+		end
 	end
 end
 return 1
+`;
+
+// KEYS: pin, generation. ARGV: session key base. Returns the pin and the
+// generation. A pin that quotes a session no longer stored is deleted, so
+// what an eviction, an expiry or a deletion removed is never sent again.
+const READ_PIN_SCRIPT = `
+local pin = redis.call('GET', KEYS[1])
+if pin then
+	local ok, stored = pcall(cjson.decode, pin)
+	if ok and type(stored) == 'table' and type(stored.q) == 'table' then
+		for _, id in ipairs(stored.q) do
+			if redis.call('EXISTS', ARGV[1] .. id .. ':meta') == 0 then
+				redis.call('DEL', KEYS[1])
+				pin = false
+				break
+			end
+		end
+	end
+end
+return { pin, redis.call('GET', KEYS[2]) }
 `;
 
 type PipelineResult = [Error | null, unknown][] | null;
@@ -421,27 +463,23 @@ export async function getSharedSession(
 }
 
 /**
- * Sessions pinned into a running session's prompt stay there until the pin
- * is rebuilt; bumping the generation discards every pin of the project.
+ * Discards every pinned context of the project, for a change to its
+ * settings. A pin of an older generation is rebuilt on its next request.
  */
 export async function invalidateSharedSessionContexts(
 	projectId: string,
 ): Promise<void> {
 	await storageRedisClient.set(
 		keys.generation(projectId),
-		newGeneration(),
+		`${Date.now()}-${randomToken()}`,
 		"EX",
 		GENERATION_TTL_SECONDS,
 	);
 }
 
-function newGeneration(): string {
-	return `${Date.now()}-${randomToken()}`;
-}
-
 /**
- * Deletes sessions and drops every pin that may quote them in one
- * transaction: content never goes without the pins that copied it.
+ * Deletes sessions with their content and index entries in one transaction.
+ * A pin that quotes one of them stops being valid with it.
  */
 async function removeSessions(
 	projectId: string,
@@ -461,12 +499,6 @@ async function removeSessions(
 		transaction.zrem(keys.projectIndex(projectId), session.id);
 		transaction.zrem(keys.memberIndex(projectId, session.ownerId), session.id);
 	}
-	transaction.set(
-		keys.generation(projectId),
-		newGeneration(),
-		"EX",
-		GENERATION_TTL_SECONDS,
-	);
 	pipelineValues(await transaction.exec());
 }
 
@@ -520,36 +552,24 @@ export async function applySharedSessionRetention(
 	retentionDays: number,
 	now = Date.now(),
 ): Promise<void> {
-	const index = keys.projectIndex(projectId);
-	const ids = await storageRedisClient.zrange(index, 0, -1);
-	const sessions = await readSessions(projectId, ids, 0);
-	const retentionMs = retentionDays * DAY_MS;
-	const expired: SharedSession[] = [];
-	const pipeline = storageRedisClient.pipeline();
-	let shortened = 0;
-	for (const session of sessions) {
-		const remaining = Math.floor(
-			(session.updatedAt + retentionMs - now) / 1000,
-		);
-		if (remaining <= 0) {
-			expired.push(session);
-			continue;
-		}
-		shortened++;
-		pipeline.eval(
-			SHORTEN_TTL_SCRIPT,
-			3,
-			keys.meta(projectId, session.id),
-			keys.turns(projectId, session.id),
-			keys.files(projectId, session.id),
-			remaining,
-		);
-	}
-	if (shortened > 0) {
-		pipelineValues(await pipeline.exec());
-	}
-	await removeSessions(projectId, expired);
-	await pruneIndex(index, ids, sessions);
+	await storageRedisClient.eval(
+		APPLY_RETENTION_SCRIPT,
+		1,
+		keys.projectIndex(projectId),
+		keys.sessionBase(projectId),
+		keys.memberIndexBase(projectId),
+		keys.contextBase(projectId),
+		retentionDays * DAY_MS,
+		now,
+	);
+}
+
+/** What makes a pinned context valid: it is rebuilt when either changes. */
+interface PinBinding {
+	/** Changes with the project's settings. */
+	generation: string;
+	/** The sharing scope the context was built for. */
+	scope: SharedSessionScope;
 }
 
 /**
@@ -559,19 +579,28 @@ export async function applySharedSessionRetention(
 export async function readSharedSessionContextPin(
 	projectId: string,
 	id: string,
+	scope: SharedSessionScope,
 ): Promise<{ pin: SharedSessionContext | undefined; generation: string }> {
-	const [pinned, stored] = await storageRedisClient.mget(
-		keys.context(projectId, id),
-		keys.generation(projectId),
-	);
+	const [[pinned, stored]] = pipelineValues(
+		await storageRedisClient
+			.pipeline()
+			.eval(
+				READ_PIN_SCRIPT,
+				2,
+				keys.context(projectId, id),
+				keys.generation(projectId),
+				keys.sessionBase(projectId),
+			)
+			.exec(),
+	) as [[string | null, string | null]];
 	const generation = stored ?? "";
-	return { pin: parsePin(pinned, generation), generation };
+	return { pin: parsePin(pinned, { generation, scope }), generation };
 }
 
-/** A stored pin of the given generation, else undefined. */
+/** A stored pin with the given binding, else undefined. */
 function parsePin(
 	pinned: string | null,
-	generation: string,
+	binding: PinBinding,
 ): SharedSessionContext | undefined {
 	if (!pinned) {
 		return undefined;
@@ -579,10 +608,12 @@ function parsePin(
 	try {
 		const stored = JSON.parse(pinned) as {
 			g?: unknown;
+			s?: unknown;
 			text?: unknown;
 			n?: unknown;
 		};
-		return stored.g === generation &&
+		return stored.g === binding.generation &&
+			stored.s === binding.scope &&
 			typeof stored.text === "string" &&
 			typeof stored.n === "number"
 			? { text: stored.text, sessionCount: stored.n }
@@ -593,31 +624,42 @@ function parsePin(
 }
 
 /**
- * Pins a session's context for `ttlSeconds` and returns the pinned one. The
- * first writer wins, so requests that open a session together all send the
- * same text; a pin left over from an older generation is replaced.
+ * Pins a session's context and returns the pinned one. The first writer
+ * wins, so requests that open a session together all send the same text; a
+ * pin left over from another binding is replaced. `sessionIds` are the
+ * sessions the text quotes: the pin stops being valid when one is gone.
  */
 export async function writeSharedSessionContextPin(
 	projectId: string,
 	id: string,
-	generation: string,
-	context: SharedSessionContext,
-	ttlSeconds: number,
+	pin: PinBinding & {
+		context: SharedSessionContext;
+		sessionIds: readonly string[];
+		ttlSeconds: number;
+	},
 ): Promise<SharedSessionContext> {
 	const key = keys.context(projectId, id);
 	const value = JSON.stringify({
-		g: generation,
-		text: context.text,
-		n: context.sessionCount,
+		g: pin.generation,
+		s: pin.scope,
+		q: pin.sessionIds,
+		text: pin.context.text,
+		n: pin.context.sessionCount,
 	});
-	const won = await storageRedisClient.set(key, value, "EX", ttlSeconds, "NX");
+	const won = await storageRedisClient.set(
+		key,
+		value,
+		"EX",
+		pin.ttlSeconds,
+		"NX",
+	);
 	if (won) {
-		return context;
+		return pin.context;
 	}
-	const existing = parsePin(await storageRedisClient.get(key), generation);
+	const existing = parsePin(await storageRedisClient.get(key), pin);
 	if (existing) {
 		return existing;
 	}
-	await storageRedisClient.set(key, value, "EX", ttlSeconds);
-	return context;
+	await storageRedisClient.set(key, value, "EX", pin.ttlSeconds);
+	return pin.context;
 }
