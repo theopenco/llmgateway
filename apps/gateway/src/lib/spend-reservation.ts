@@ -1,0 +1,719 @@
+import { randomUUID } from "node:crypto";
+
+import { HTTPException } from "hono/http-exception";
+
+import { calculateCosts, recordLimitHit } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
+import {
+	gatewaySpendHoldReleasesTotal,
+	gatewaySpendHoldsActive,
+	gatewaySpendHoldsExpiredTotal,
+	gatewaySpendHoldsTotal,
+} from "@llmgateway/instrumentation";
+import { logger } from "@llmgateway/logger";
+import {
+	getOrgInflightStaleSeconds,
+	getRateLimitEnvNumber,
+	isCappedOrg,
+	isSpendCapEnabled,
+	spendDailyKey,
+	spendMonthlyKey,
+	type SpendCapOrg,
+} from "@llmgateway/shared";
+
+import {
+	getCurrentInflightScope,
+	type InflightScope,
+	type ScopeSpendHold,
+} from "./inflight-scope.js";
+
+import type { ProviderModelMapping } from "@llmgateway/models";
+import type { Context } from "hono";
+
+/**
+ * In-flight spend holds: the worst-case cost of every running credits-funded
+ * request of a low-trust org, counted against its balance and spend caps
+ * before the next request is admitted.
+ *
+ * Billing is post-paid: the balance and the daily/monthly counters only move
+ * once a request finishes, so a burst admitted together is checked against a
+ * balance none of it has touched yet. A new org with a small top-up could run
+ * dozens of concurrent long reasoning requests and end several times its
+ * balance in debt. With holds, a request is admitted only while the balance
+ * (and the cap headroom) covers everything already running plus its own
+ * worst case.
+ *
+ * Scope: trust tiers 0 to `GATEWAY_SPEND_HOLD_MAX_TIER` (default 2), where
+ * throwaway accounts live. Enterprise orgs and higher tiers never touch it:
+ * no estimate, no Redis call.
+ *
+ * Admission rules (atomic, in one Lua script on Redis time):
+ * - nothing else in flight: always admitted, as before (the credit gate
+ *   already requires a positive balance), so a small balance keeps working
+ *   with a large `max_tokens` and one request overdraws by at most its own
+ *   cost;
+ * - the scope already holds: always admitted, raising the hold to the larger
+ *   estimate, so a fallback or an internal hop never rejects a running
+ *   request;
+ * - otherwise admitted only if other holds + this estimate fit the balance
+ *   and the cap headroom.
+ *
+ * A hold is virtual — nothing is debited — so "refunding" it only means the
+ * field disappears. That is guaranteed three ways:
+ * 1. Release: the scope's release (outer response close, or `finally` for an
+ *    in-process hop) deletes the field. It waits for an in-flight
+ *    reservation first, so a hold written after a client disconnect is still
+ *    deleted, and retries in the background on Redis errors.
+ * 2. Lease: each hold expires `GATEWAY_SPEND_HOLD_LEASE_SECONDS` (default 90)
+ *    after its last renewal; one timer per pod renews the holds of requests
+ *    still running. A crashed pod's holds lapse within one lease.
+ * 3. Key TTL: the per-org hash expires two leases after its last write.
+ *
+ * Every failure path fails open (Redis errors, a slow reservation, a missing
+ * price): the request runs without a hold, as before this feature.
+ */
+
+const MICROS_PER_USD = 1_000_000;
+
+/** Output budget assumed when neither the request nor the catalogue sets one. */
+export const UNKNOWN_MAX_OUTPUT_TOKENS = 32_768;
+
+/** Give up on a reservation round trip after this long and fail open. */
+const RESERVE_TIMEOUT_MS = 250;
+
+/** Release retry delays; after the last one the lease cleans up. */
+const RELEASE_RETRY_DELAYS_MS = [200, 1_000, 5_000];
+
+/** Retry once running requests settle; most finish within seconds. */
+const SPEND_HOLD_RETRY_AFTER_SECONDS = 5;
+
+export type SpendHoldMode = "off" | "shadow" | "enforce";
+
+/**
+ * `GATEWAY_SPEND_HOLD_MODE`: `enforce` rejects, `shadow` takes holds and
+ * reports would-be rejections without rejecting, `off` skips everything.
+ * Defaults to `shadow` so a deploy can be checked against real traffic
+ * (`gateway_spend_holds_total{result="shadow_rejected"}`) before enforcing,
+ * and to `off` under a test runner, where unrelated tests share the seeded
+ * org and Redis.
+ */
+export function getSpendHoldMode(): SpendHoldMode {
+	const explicit = process.env.GATEWAY_SPEND_HOLD_MODE;
+	if (explicit === "off" || explicit === "shadow" || explicit === "enforce") {
+		return explicit;
+	}
+	return process.env.NODE_ENV === "test" || process.env.E2E_TEST === "true"
+		? "off"
+		: "shadow";
+}
+
+/** Highest trust tier that takes holds. */
+export function getSpendHoldMaxTier(): number {
+	return getRateLimitEnvNumber("GATEWAY_SPEND_HOLD_MAX_TIER", 2);
+}
+
+/** Whole milliseconds: PEXPIRE rejects fractions after HSET already ran. */
+function getLeaseMs(): number {
+	return Math.round(
+		Math.max(
+			15,
+			getRateLimitEnvNumber("GATEWAY_SPEND_HOLD_LEASE_SECONDS", 90),
+		) * 1000,
+	);
+}
+
+export function spendHoldKey(organizationId: string): string {
+	return `spend_hold:${organizationId}`;
+}
+
+function toMicros(usd: number): number {
+	return Math.round(usd * MICROS_PER_USD);
+}
+
+function fromMicros(micros: number): number {
+	return micros / MICROS_PER_USD;
+}
+
+/**
+ * Output tokens a request may produce at most: the requested `max_tokens`
+ * bounded by the mapping's `maxOutput`, else the mapping's `maxOutput`, times
+ * the number of choices.
+ */
+export function resolveMaxOutputTokens(options: {
+	requestedMaxTokens?: number | null;
+	mappingMaxOutput?: number | null;
+	choices?: number | null;
+}): number {
+	const { requestedMaxTokens, mappingMaxOutput, choices } = options;
+	const ceiling =
+		mappingMaxOutput && mappingMaxOutput > 0 ? mappingMaxOutput : undefined;
+	const perChoice =
+		requestedMaxTokens && requestedMaxTokens > 0
+			? Math.min(requestedMaxTokens, ceiling ?? requestedMaxTokens)
+			: (ceiling ?? UNKNOWN_MAX_OUTPUT_TOKENS);
+	return perChoice * Math.max(1, Math.floor(choices ?? 1));
+}
+
+function positiveInt(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? Math.floor(value)
+		: undefined;
+}
+
+/**
+ * The output limit a prepared upstream body actually sends, across the wire
+ * formats (`max_tokens`, `max_completion_tokens`, Responses
+ * `max_output_tokens`, Gemini `generationConfig.maxOutputTokens`, Bedrock
+ * `inferenceConfig.maxTokens`). Request preparation can raise the client's
+ * `max_tokens`, e.g. to fit an Anthropic thinking budget, so the hold must
+ * price the prepared value, not only the requested one.
+ */
+export function preparedMaxOutputTokens(body: unknown): number | undefined {
+	if (!body || typeof body !== "object" || body instanceof FormData) {
+		return undefined;
+	}
+	const b = body as Record<string, unknown>;
+	const nested = (key: string, field: string) => {
+		const value = b[key];
+		return value && typeof value === "object"
+			? (value as Record<string, unknown>)[field]
+			: undefined;
+	};
+	const values = [
+		b.max_tokens,
+		b.max_completion_tokens,
+		b.max_output_tokens,
+		nested("generationConfig", "maxOutputTokens"),
+		nested("inferenceConfig", "maxTokens"),
+	]
+		.map(positiveInt)
+		.filter((value): value is number => value !== undefined);
+	return values.length > 0 ? Math.max(...values) : undefined;
+}
+
+/**
+ * Worst-case cost of a request: the estimated prompt plus the full output
+ * budget, priced like the real bill (tiers, regions, service tier, generated
+ * and reference images, org discounts). Null when the model has no price.
+ */
+export async function estimateMaxRequestCostUsd(options: {
+	model: string;
+	provider: string;
+	region: string | null;
+	organizationId: string;
+	promptTokens: number;
+	maxOutputTokens: number;
+	customPricing?: ProviderModelMapping;
+	/** The tier the request is forwarded at (priority costs more, flex less). */
+	serviceTier?: string | null;
+	/** Images an image-generation model may return. */
+	outputImageCount?: number;
+	/** Reference images billed per image. */
+	inputImageCount?: number;
+	imageSize?: string;
+	imageQuality?: string;
+}): Promise<number | null> {
+	const costs = await calculateCosts(
+		options.model,
+		options.provider,
+		options.region,
+		Math.max(0, Math.round(options.promptTokens)),
+		options.maxOutputTokens,
+		null,
+		undefined,
+		null,
+		options.outputImageCount ?? 0,
+		options.imageSize,
+		options.inputImageCount ?? 0,
+		null,
+		options.organizationId,
+		options.imageQuality,
+		null,
+		null,
+		{
+			customPricing: options.customPricing,
+			allowOutputEstimate: false,
+			servedServiceTier: options.serviceTier ?? null,
+		},
+	);
+	const total = costs.totalCost;
+	return typeof total === "number" && Number.isFinite(total) && total > 0
+		? total
+		: null;
+}
+
+// Redis time, so pods with skewed clocks agree on expiry. Effects replication
+// is the default from Redis 7; the call keeps TIME-then-write scripts legal on
+// older servers. Times are floats and numbers are written with
+// tostring(math.floor(...)), never string.format('%d'): Lua builds with
+// 32-bit integers would truncate millisecond timestamps.
+const REDIS_NOW = `
+if redis.replicate_commands then redis.replicate_commands() end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)
+`;
+
+// KEYS[1] hold hash. ARGV: field, amount (micro-USD), lease ms, balance,
+// daily, monthly headroom (micro-USD, '' = unchecked), enforce ('1'/'0').
+// Values are "amountMicros|expiresAtMs"; expired or malformed holds are
+// dropped. Returns {admitted, failed headroom (0 none, 1 balance, 2 daily,
+// 3 monthly), other holds' micro-USD, other holds, pruned}.
+const RESERVE_SPEND_HOLD = `${REDIS_NOW}
+local entries = redis.call('HGETALL', KEYS[1])
+local held = 0
+local others = 0
+local pruned = 0
+local own = nil
+for i = 1, #entries, 2 do
+  local value = entries[i + 1]
+  local sep = string.find(value, '|', 1, true)
+  local amount = nil
+  local expires = nil
+  if sep then
+    amount = tonumber(string.sub(value, 1, sep - 1))
+    expires = tonumber(string.sub(value, sep + 1))
+  end
+  if amount == nil or expires == nil or expires <= now then
+    redis.call('HDEL', KEYS[1], entries[i])
+    pruned = pruned + 1
+  elseif entries[i] == ARGV[1] then
+    own = amount
+  else
+    held = held + amount
+    others = others + 1
+  end
+end
+local amount = tonumber(ARGV[2])
+local lease = tonumber(ARGV[3])
+local reason = 0
+if own then
+  amount = math.max(own, amount)
+elseif others > 0 then
+  for i = 4, 6 do
+    if ARGV[i] ~= '' and held + amount > tonumber(ARGV[i]) then
+      reason = i - 3
+      break
+    end
+  end
+end
+if reason > 0 and ARGV[7] == '1' then
+  return {0, reason, held, others, pruned}
+end
+redis.call('HSET', KEYS[1], ARGV[1], tostring(math.floor(amount)) .. '|' .. tostring(math.floor(now + lease)))
+if redis.call('PTTL', KEYS[1]) < lease * 2 then
+  redis.call('PEXPIRE', KEYS[1], lease * 2)
+end
+return {1, reason, held, others, pruned}
+`;
+
+// KEYS[1] hold hash. ARGV: field, lease ms. Renews a hold that still exists;
+// never recreates a released one. Returns 1 when renewed, 0 when gone.
+const RENEW_SPEND_HOLD = `${REDIS_NOW}
+local value = redis.call('HGET', KEYS[1], ARGV[1])
+if not value then return 0 end
+local sep = string.find(value, '|', 1, true)
+if not sep then return 0 end
+local lease = tonumber(ARGV[2])
+redis.call('HSET', KEYS[1], ARGV[1], string.sub(value, 1, sep - 1) .. '|' .. tostring(math.floor(now + lease)))
+if redis.call('PTTL', KEYS[1]) < lease * 2 then
+  redis.call('PEXPIRE', KEYS[1], lease * 2)
+end
+return 1
+`;
+
+/** Holds this pod keeps alive, by field. */
+const liveHolds = new Map<string, ScopeSpendHold>();
+let renewTimer: NodeJS.Timeout | undefined;
+
+function renewLiveHolds(): void {
+	if (liveHolds.size === 0) {
+		return;
+	}
+	// Defence in depth: no hold outlives the longest legitimate request, even
+	// if its scope's release never runs. Same bound as the in-flight slots.
+	const maxAgeMs = getOrgInflightStaleSeconds() * 1000;
+	const now = Date.now();
+	for (const hold of liveHolds.values()) {
+		if (now - hold.createdAt > maxAgeMs) {
+			logger.warn("Dropping in-flight spend hold past its maximum age", {
+				key: hold.key,
+			});
+			gatewaySpendHoldsExpiredTotal.inc();
+			releaseSpendHold(hold);
+		}
+	}
+	if (liveHolds.size === 0) {
+		return;
+	}
+	const holds = [...liveHolds.values()];
+	const leaseMs = String(getLeaseMs());
+	const pipeline = redisClient.pipeline();
+	for (const hold of holds) {
+		pipeline.eval(RENEW_SPEND_HOLD, 1, hold.key, hold.field, leaseMs);
+	}
+	pipeline
+		.exec()
+		.then((results) => {
+			results?.forEach(([error, renewed], index) => {
+				const hold = holds[index];
+				// Gone from Redis while the request still runs: its lease lapsed
+				// (Redis or this pod stalled). The request finishes without a hold.
+				if (!error && renewed === 0 && hold.state === "held") {
+					logger.warn("In-flight spend hold lost before release", {
+						key: hold.key,
+					});
+					untrack(hold);
+				}
+			});
+		})
+		.catch((error: unknown) => {
+			logger.error("Error renewing spend holds:", error as Error);
+		});
+}
+
+function track(hold: ScopeSpendHold): void {
+	liveHolds.set(hold.field, hold);
+	gatewaySpendHoldsActive.set(liveHolds.size);
+	if (!renewTimer) {
+		renewTimer = setInterval(renewLiveHolds, getLeaseMs() / 3);
+		renewTimer.unref();
+	}
+}
+
+function untrack(hold: ScopeSpendHold): void {
+	liveHolds.delete(hold.field);
+	gatewaySpendHoldsActive.set(liveHolds.size);
+	if (liveHolds.size === 0 && renewTimer) {
+		clearInterval(renewTimer);
+		renewTimer = undefined;
+	}
+}
+
+function deleteHold(hold: ScopeSpendHold, attempt = 0): void {
+	// Runs from the response-close context: an explicit pipeline keeps the
+	// command from wedging ioredis's auto-pipelining (see the inflight slots).
+	redisClient
+		.pipeline()
+		.hdel(hold.key, hold.field)
+		.exec()
+		.then((results) => {
+			const [error, deleted] = results?.[0] ?? [];
+			if (error) {
+				throw error;
+			}
+			// Only count releases of holds that were written: rejected and
+			// skipped reservations also release, harmlessly.
+			if (deleted === 1) {
+				gatewaySpendHoldReleasesTotal.inc({
+					result: attempt === 0 ? "ok" : "retried",
+				});
+			}
+		})
+		.catch((error: unknown) => {
+			const delay = RELEASE_RETRY_DELAYS_MS[attempt];
+			if (delay === undefined) {
+				gatewaySpendHoldReleasesTotal.inc({ result: "gave_up" });
+				logger.error(
+					"Giving up releasing spend hold; its lease will expire",
+					error as Error,
+				);
+				return;
+			}
+			setTimeout(() => deleteHold(hold, attempt + 1), delay).unref();
+		});
+}
+
+/**
+ * Release a scope's hold exactly once. Waits for a reservation still in
+ * flight, so a hold written after the response closed is deleted too; the
+ * delete itself is idempotent and harmless when nothing was written.
+ */
+export function releaseSpendHold(hold: ScopeSpendHold): void {
+	if (hold.state === "released") {
+		return;
+	}
+	hold.state = "released";
+	untrack(hold);
+	const pending = hold.pending ?? Promise.resolve();
+	void pending.then(
+		() => deleteHold(hold),
+		() => deleteHold(hold),
+	);
+}
+
+/** The scope's hold, created and wired to the scope's release on first use. */
+function scopeHold(
+	scope: InflightScope,
+	organizationId: string,
+): ScopeSpendHold {
+	if (scope.spendHold) {
+		return scope.spendHold;
+	}
+	const hold: ScopeSpendHold = {
+		key: spendHoldKey(organizationId),
+		field: randomUUID(),
+		state: "reserving",
+		createdAt: Date.now(),
+	};
+	scope.spendHold = hold;
+	scope.releases.push(() => releaseSpendHold(hold));
+	return hold;
+}
+
+export type SpendHoldLimit = "balance" | "daily" | "monthly";
+
+const HEADROOM_LIMITS: readonly SpendHoldLimit[] = [
+	"balance",
+	"daily",
+	"monthly",
+];
+
+export interface SpendHoldResult {
+	allowed: boolean;
+	/** The headroom that did not fit; set when rejected or shadow-rejected. */
+	limit?: SpendHoldLimit;
+	/** USD held by the org's other in-flight requests. */
+	heldUsd: number;
+	/** The org's other in-flight requests holding spend. */
+	inflight: number;
+}
+
+interface SpendHoldOptions {
+	org: SpendCapOrg;
+	estimateUsd: number;
+	/** Credits the org may spend (balance plus plan pools). */
+	availableCreditsUsd: number;
+	enforce: boolean;
+}
+
+/** Remaining daily and monthly cap headroom, or undefined when uncapped. */
+async function capHeadroom(
+	org: SpendCapOrg,
+	tier: { dailyCapUsd: number; monthlyCapUsd: number },
+): Promise<{ daily: number; monthly: number } | undefined> {
+	if (!isSpendCapEnabled() || !isCappedOrg(org)) {
+		return undefined;
+	}
+	const now = Date.now();
+	const [dailyRaw, monthlyRaw] = await redisClient.mget(
+		spendDailyKey(org.id, now),
+		spendMonthlyKey(org.id, now),
+	);
+	return {
+		daily: tier.dailyCapUsd - (Number(dailyRaw ?? 0) || 0),
+		monthly: tier.monthlyCapUsd - (Number(monthlyRaw ?? 0) || 0),
+	};
+}
+
+// Rounded like the amounts, so an exact fit is not lost to float error.
+function headroomArg(usd: number | undefined): string {
+	return usd === undefined ? "" : String(toMicros(usd));
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(
+			() => reject(new Error(`spend hold reservation timed out after ${ms}ms`)),
+			ms,
+		);
+		timer.unref();
+	});
+	try {
+		return await Promise.race([promise, timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * Reserve `estimateUsd` for the scope's request. Throws on Redis errors (the
+ * caller fails open and applies the deadline).
+ */
+export async function reserveScopeSpend(
+	scope: InflightScope,
+	tier: { dailyCapUsd: number; monthlyCapUsd: number },
+	options: SpendHoldOptions,
+): Promise<SpendHoldResult> {
+	const { org, estimateUsd, availableCreditsUsd, enforce } = options;
+	const caps = await capHeadroom(org, tier);
+	// The response may have closed while this request awaited its tier,
+	// estimate or caps: its scope already ran its releases, so a hold written
+	// now would never be released. From here to the EVAL is synchronous, and a
+	// close after it releases through the scope, waiting for the round trip.
+	if (scope.closed) {
+		return { allowed: true, heldUsd: 0, inflight: 0 };
+	}
+	const hold = scopeHold(scope, org.id);
+
+	const roundTrip = redisClient
+		.eval(
+			RESERVE_SPEND_HOLD,
+			1,
+			hold.key,
+			hold.field,
+			String(Math.max(1, toMicros(estimateUsd))),
+			String(getLeaseMs()),
+			headroomArg(availableCreditsUsd),
+			headroomArg(caps?.daily),
+			headroomArg(caps?.monthly),
+			enforce ? "1" : "0",
+		)
+		.then((result): SpendHoldResult => {
+			if (
+				!Array.isArray(result) ||
+				result.length < 5 ||
+				(result[0] !== 0 && result[0] !== 1)
+			) {
+				throw new Error("Invalid spend hold result");
+			}
+			const [admitted, reason, held, others, pruned] = result.map(Number);
+			if (pruned > 0) {
+				gatewaySpendHoldsExpiredTotal.inc(pruned);
+			}
+			// Written: keep it alive until the scope releases it. A release
+			// that already ran waits on this promise and deletes it.
+			if (admitted === 1 && hold.state === "reserving") {
+				hold.state = "held";
+				track(hold);
+			}
+			return {
+				allowed: admitted === 1,
+				...(reason > 0 && { limit: HEADROOM_LIMITS[reason - 1] }),
+				heldUsd: fromMicros(held),
+				inflight: others,
+			};
+		});
+	// Chained, so a release waits for every round trip of this scope, including
+	// an earlier one that timed out and may still write the field.
+	const previous = hold.pending;
+	hold.pending = Promise.all([previous, roundTrip.catch(() => undefined)]);
+	return await roundTrip;
+}
+
+function usd(value: number): string {
+	return `$${Math.max(0, value).toFixed(2)}`;
+}
+
+/**
+ * Hold the current request's worst-case cost, rejecting with a retryable 429
+ * when the org's running requests already use the headroom. A no-op when holds
+ * are off, for enterprise orgs and trust tiers above the hold ceiling, without
+ * an in-flight scope (the org limiter is off or bypassed), and on any error.
+ */
+export async function assertSpendHold(
+	c: Pick<Context, "header">,
+	options: Omit<SpendHoldOptions, "estimateUsd" | "enforce"> & {
+		estimate: () => Promise<number | null>;
+	},
+): Promise<void> {
+	const mode = getSpendHoldMode();
+	const { org } = options;
+	if (mode === "off" || org.plan === "enterprise") {
+		return;
+	}
+	const scope = getCurrentInflightScope();
+	// Pay-as-you-go orgs only: Dev and Chat plans spend a fixed plan pool with
+	// its own caps, and enterprise is exempt.
+	if (
+		!scope ||
+		scope.planClass !== "regular" ||
+		scope.isEnterprise ||
+		scope.closed ||
+		scope.organizationId !== org.id ||
+		scope.spendHold?.state === "released"
+	) {
+		return;
+	}
+
+	let result: SpendHoldResult;
+	let estimateUsd: number | null;
+	try {
+		const tier = await scope.resolveTier();
+		if (tier.tier > getSpendHoldMaxTier()) {
+			return;
+		}
+		estimateUsd = await options.estimate();
+		if (estimateUsd === null) {
+			gatewaySpendHoldsTotal.inc({ result: "skipped", reason: "" });
+			return;
+		}
+		// One deadline over the cap read and the EVAL; a round trip that
+		// lands after it is still tracked and released with the scope.
+		result = await withTimeout(
+			reserveScopeSpend(scope, tier, {
+				...options,
+				estimateUsd,
+				enforce: mode === "enforce",
+			}),
+			RESERVE_TIMEOUT_MS,
+		);
+	} catch (error) {
+		gatewaySpendHoldsTotal.inc({ result: "fail_open", reason: "" });
+		logger.error("Error reserving in-flight spend:", error as Error);
+		return;
+	}
+
+	const reason = result.limit ?? "";
+	const logFields = {
+		organizationId: org.id,
+		mode,
+		limit: result.limit,
+		estimateUsd,
+		heldUsd: result.heldUsd,
+		inflight: result.inflight,
+		availableCreditsUsd: options.availableCreditsUsd,
+	};
+	if (result.allowed) {
+		if (result.limit) {
+			gatewaySpendHoldsTotal.inc({ result: "shadow_rejected", reason });
+			logger.info("Org in-flight spend hold would reject (shadow)", logFields);
+		} else {
+			gatewaySpendHoldsTotal.inc({ result: "admitted", reason });
+		}
+		return;
+	}
+
+	gatewaySpendHoldsTotal.inc({ result: "rejected", reason });
+	logger.info("Org in-flight spend hold rejected", logFields);
+	// Not awaited: tracking must not delay the rejection (it never throws).
+	void recordLimitHit({
+		organizationId: org.id,
+		limitType:
+			result.limit === "daily"
+				? "spend_cap_daily"
+				: result.limit === "monthly"
+					? "spend_cap_monthly"
+					: "inflight_spend",
+	});
+
+	c.header("Retry-After", String(SPEND_HOLD_RETRY_AFTER_SECONDS));
+	const room =
+		result.limit === "daily" || result.limit === "monthly"
+			? `its remaining ${result.limit} spend limit`
+			: `its ${usd(options.availableCreditsUsd)} credit balance`;
+	throw new HTTPException(429, {
+		message: `Organization ${org.id} has ${result.inflight} running request(s) that may cost up to ${usd(result.heldUsd)}, and this request may cost up to ${usd(estimateUsd)}; together they exceed ${room}. Retry when running requests finish, lower max_tokens, or add credits.`,
+	});
+}
+
+/** Test hook: forget this pod's live holds and stop the renewal timer. */
+export function resetSpendHoldsForTests(): void {
+	liveHolds.clear();
+	gatewaySpendHoldsActive.set(0);
+	if (renewTimer) {
+		clearInterval(renewTimer);
+		renewTimer = undefined;
+	}
+}
+
+/** Test hook: renew this pod's live holds now. */
+export function renewSpendHoldsForTests(): void {
+	renewLiveHolds();
+}
+
+/** Test hook: the Lua scripts, for running them against a real Redis. */
+export const spendHoldScripts = {
+	reserve: RESERVE_SPEND_HOLD,
+	renew: RENEW_SPEND_HOLD,
+};

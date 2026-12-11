@@ -167,6 +167,12 @@ import {
 } from "@/lib/smart-routing-session.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
+	assertSpendHold,
+	estimateMaxRequestCostUsd,
+	resolveMaxOutputTokens,
+	preparedMaxOutputTokens,
+} from "@/lib/spend-reservation.js";
+import {
 	buildUpstreamErrorClientPayload,
 	clientFacingUpstreamFailureMessage,
 	redactedProviderErrorText,
@@ -9551,6 +9557,61 @@ chat.openapi(completions, async (c) => {
 	// prepareRequestBody returns a FormData (multipart/form-data) only for the
 	// OpenAI/Azure edits flow.
 	url = resolveImageEditUrl(url, usedProvider, requestBody, isImageGeneration);
+
+	// Hold this request's worst-case cost while it runs, so a burst admitted
+	// together cannot outspend the balance or cap headroom before billing
+	// settles (see spend-reservation.ts). Only requests billed to org credits
+	// through a platform credential; BYOK, wallet-funded, sponsored and free
+	// requests never debit the org.
+	const holdProvider = usedProvider;
+	if (
+		holdProvider &&
+		project.mode !== "api-keys" &&
+		!providerKey &&
+		!endUserWallet &&
+		!sponsoredOnboarding &&
+		!isModelTrulyFree((finalModelInfo ?? modelInfo) as ModelDefinition)
+	) {
+		const holdOrganization = organization;
+		await assertSpendHold(c, {
+			org: holdOrganization,
+			availableCreditsUsd:
+				getAvailableCredits(holdOrganization).totalAvailableCredits,
+			estimate: async () => {
+				// Model-aware, so image and file inputs count (the routing
+				// estimate is text-only).
+				let promptTokens = encodeChatMessages(messages, usedInternalModel);
+				if (tools && tools.length > 0) {
+					promptTokens += Math.round(JSON.stringify(tools).length / 4);
+				}
+				// The prepared body can send more than the client asked for
+				// (e.g. an Anthropic thinking budget raises max_tokens).
+				const prepared = preparedMaxOutputTokens(requestBody);
+				const requestedMaxTokens =
+					Math.max(max_tokens ?? 0, prepared ?? 0) || undefined;
+				return await estimateMaxRequestCostUsd({
+					model: usedInternalModel,
+					provider: holdProvider,
+					region: usedRegion ?? null,
+					organizationId: holdOrganization.id,
+					promptTokens,
+					maxOutputTokens: resolveMaxOutputTokens({
+						requestedMaxTokens,
+						mappingMaxOutput: getUsedProviderMapping()?.maxOutput,
+						choices: n,
+					}),
+					customPricing: customPricingMapping,
+					serviceTier: initialForwardedServiceTier,
+					outputImageCount: isImageGeneration
+						? Math.max(1, image_config?.n ?? n ?? 1)
+						: 0,
+					inputImageCount: inputImageCountFor(usedInternalModel),
+					imageSize: image_config?.image_size,
+					imageQuality: image_config?.image_quality,
+				});
+			},
+		});
+	}
 
 	const startTime = Date.now();
 	const failedKeys = createFailedKeyTracker();

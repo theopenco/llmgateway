@@ -34,6 +34,22 @@ export interface InflightScope {
 	held: Set<MediaInflightClass>;
 	releases: Array<() => void>;
 	closed: boolean;
+	/** The scope's in-flight spend hold, once one is taken. */
+	spendHold?: ScopeSpendHold;
+}
+
+/**
+ * One in-flight spend hold per scope (see spend-reservation.ts). `pending` is
+ * the latest reservation round trip; a release waits for it, so a hold
+ * written after the response closed is still deleted.
+ */
+export interface ScopeSpendHold {
+	key: string;
+	field: string;
+	state: "reserving" | "held" | "released";
+	pending?: Promise<unknown>;
+	/** Epoch ms the hold was created; bounds how long it may be renewed. */
+	createdAt: number;
 }
 
 const storage = new AsyncLocalStorage<InflightScope>();
@@ -49,6 +65,11 @@ export async function runInInflightScope<T>(
 	fn: () => Promise<T>,
 ): Promise<T> {
 	return await storage.run(scope, fn);
+}
+
+/** The in-flight scope of the current request, if the org limiter set one. */
+export function getCurrentInflightScope(): InflightScope | undefined {
+	return storage.getStore();
 }
 
 export function releaseInflightScope(scope: InflightScope): void {

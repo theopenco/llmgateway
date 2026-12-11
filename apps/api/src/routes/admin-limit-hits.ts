@@ -26,6 +26,7 @@ const limitTypeSchema = z.enum([
 	"spend_cap_monthly",
 	"topup_velocity",
 	"concurrency",
+	"inflight_spend",
 ]);
 
 const t = tables.orgLimitHitDaily;

@@ -108,6 +108,16 @@ export async function orgRateLimitMiddleware(
 	const isEnterprise = organization.plan === "enterprise";
 	const planClass = getPlanClass(organization);
 
+	// One lazy, memoised trust-tier lookup per request, shared by the RPM
+	// multiplier, the concurrency ceiling and the spend hold.
+	let tierPromise: Promise<ResolvedSpendTier> | undefined;
+	const resolveTier = async () => {
+		tierPromise ??= getOrganizationLifetimeSpend(organizationId).then(
+			(lifetimeSpend) => getOrgSpendTier(organization, lifetimeSpend),
+		);
+		return await tierPromise;
+	};
+
 	// Enterprise organizations are excluded from the per-path RPM limits, but
 	// still get the (elevated) in-flight concurrency check below — unbounded
 	// concurrency from a single tenant can exhaust shared gateway capacity
@@ -123,9 +133,7 @@ export async function orgRateLimitMiddleware(
 				if (planClass !== "regular") {
 					return 1;
 				}
-				const lifetimeSpend =
-					await getOrganizationLifetimeSpend(organizationId);
-				return getOrgSpendTier(organization, lifetimeSpend).rpmMultiplier;
+				return (await resolveTier()).rpmMultiplier;
 			},
 		);
 
@@ -185,13 +193,6 @@ export async function orgRateLimitMiddleware(
 	// the tier-0 base; dev/chat/enterprise stay flat.
 	if (c.req.method === "POST" && INFLIGHT_LIMITED_KEYS.has(config.key)) {
 		const mediaClass = getMediaInflightClass(config.key);
-		let tierPromise: Promise<ResolvedSpendTier> | undefined;
-		const resolveTier = async () => {
-			tierPromise ??= getOrganizationLifetimeSpend(organizationId).then(
-				(lifetimeSpend) => getOrgSpendTier(organization, lifetimeSpend),
-			);
-			return await tierPromise;
-		};
 		const scope = createInflightScope({
 			organizationId,
 			endpointKey: config.key,
