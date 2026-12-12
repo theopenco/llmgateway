@@ -27,6 +27,7 @@ import {
 	endStreamOnError,
 	extractUrlCitations,
 	inspectGatewayStream,
+	LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 	withSseKeepalive,
 } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
@@ -36,9 +37,6 @@ import type { GatewaySourceCitation } from "@llmgateway/shared/lounge-stream";
 import type { ToolSet, UIMessageChunk } from "ai";
 
 export const loungeChat = new OpenAPIHono<ServerTypes>();
-
-const INCOMPLETE_RESPONSE_MESSAGE =
-	"The model could not complete this response. Please try again.";
 
 const errorResponse = {
 	description: "Chat request failed",
@@ -220,7 +218,7 @@ loungeChat.openapi(
 				onError: (error) => {
 					return APICallError.isInstance(error) && error.statusCode === 402
 						? "Your Lounge allowance is used up. Manage your membership on the website."
-						: INCOMPLETE_RESPONSE_MESSAGE;
+						: "The model could not complete this response. Please try again.";
 				},
 			})
 			.pipeThrough(
@@ -247,7 +245,10 @@ loungeChat.openapi(
 			logger.warn("Lounge chat stream interrupted", {
 				errorName: error instanceof Error ? error.name : "UnknownError",
 			});
-			return { type: "error" as const, errorText: INCOMPLETE_RESPONSE_MESSAGE };
+			return {
+				type: "error" as const,
+				errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+			};
 		}).pipeThrough(new JsonToSseTransformStream());
 		return new Response(withSseKeepalive(stream, 15_000), {
 			headers: {

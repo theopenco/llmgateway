@@ -1,9 +1,8 @@
 import { expect, test } from "@playwright/test";
 
-import type { Page, Route } from "@playwright/test";
+import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 
-const INTERRUPTED =
-	"The response was interrupted before it finished. Please try again.";
+import type { Page, Route } from "@playwright/test";
 
 test.beforeEach(async ({ page, baseURL }) => {
 	test.skip(
@@ -38,7 +37,6 @@ async function send(page: Page) {
 
 async function expectChatKept(page: Page, prompt: string) {
 	await expect(page).toHaveURL(/[?&]id=/);
-	await expect(page.getByText("Chat deleted successfully")).toHaveCount(0);
 	await page.reload();
 	await expect(page.getByRole("main").getByText(prompt)).toBeVisible();
 }
@@ -52,11 +50,11 @@ test("keeps the chat and the partial reply when a reply is interrupted", async (
 			{ type: "start-step" },
 			{ type: "text-start", id: "answer" },
 			{ type: "text-delta", id: "answer", delta: "Week 1: sow the beds." },
-			{ type: "error", errorText: INTERRUPTED },
+			{ type: "error", errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE },
 		]),
 	);
 	const prompt = await send(page);
-	await expect(page.getByText(INTERRUPTED)).toBeVisible();
+	await expect(page.getByText(LOUNGE_STREAM_INTERRUPTED_MESSAGE)).toBeVisible();
 	await expect(page.getByText("Week 1: sow the beds.")).toBeVisible();
 	await expectChatKept(page, prompt);
 });

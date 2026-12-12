@@ -43,6 +43,7 @@ import {
 	endStreamOnError,
 	extractUrlCitations,
 	inspectGatewayStream,
+	LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 	withSseKeepalive,
 	type GatewaySourceCitation,
 } from "@llmgateway/shared/lounge-stream";
@@ -292,9 +293,6 @@ interface ProjectRetrievalResponse {
 }
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
-
-const STREAM_INTERRUPTED_MESSAGE =
-	"The response was interrupted before it finished. Please try again.";
 
 export async function POST(req: Request) {
 	const bodyPromise = readJsonBody<ChatRequestBody>(req);
@@ -849,7 +847,10 @@ export async function POST(req: Request) {
 		);
 		const sseStream = endStreamOnError(uiStreamWithSources, (error) => {
 			console.error("Lounge chat stream interrupted", error);
-			return { type: "error" as const, errorText: STREAM_INTERRUPTED_MESSAGE };
+			return {
+				type: "error" as const,
+				errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+			};
 		}).pipeThrough(new JsonToSseTransformStream());
 
 		// Add SSE keepalive comments (`: ping`) to prevent proxy/load balancer

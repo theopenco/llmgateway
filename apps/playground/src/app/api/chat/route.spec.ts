@@ -3,6 +3,8 @@ import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
+import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
+
 import { POST } from "./route";
 
 const fixture = vi.hoisted(() => ({
@@ -316,7 +318,10 @@ describe("Lounge chat stream failures", () => {
 		const content = await response.text();
 		expect(content).toContain("Partial plan");
 		expect(content).toContain(
-			'"errorText":"The response was interrupted before it finished. Please try again."',
+			JSON.stringify({
+				type: "error",
+				errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+			}),
 		);
 		expect(content.trimEnd().endsWith("data: [DONE]")).toBe(true);
 	});
@@ -340,6 +345,7 @@ describe("Lounge chat stream failures", () => {
 				};
 			},
 		});
+		const consoleError = vi.spyOn(console, "error");
 		const browser = new AbortController();
 		const response = await POST(request({ connector_ids: [] }, browser.signal));
 		const reader = response.body!.getReader();
@@ -351,6 +357,8 @@ describe("Lounge chat stream failures", () => {
 		}
 		browser.abort();
 		await reader.cancel();
+		await new Promise((resolve) => setTimeout(resolve, 20));
 		expect(upstreamSignal?.aborted).toBe(true);
+		expect(consoleError).not.toHaveBeenCalled();
 	});
 });

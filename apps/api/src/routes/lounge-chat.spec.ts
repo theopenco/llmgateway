@@ -17,6 +17,7 @@ import * as playgroundKey from "@/utils/playground-key.js";
 
 import { db, tables } from "@llmgateway/db";
 import { deferDownloadsToGateway } from "@llmgateway/shared/ai-sdk-download";
+import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
@@ -524,8 +525,7 @@ describe("native Lounge chat proposals", () => {
 		);
 		expect(stream.at(-1)).toEqual({
 			type: "error",
-			errorText:
-				"The model could not complete this response. Please try again.",
+			errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 		});
 	});
 	it.each([402, 503])(
