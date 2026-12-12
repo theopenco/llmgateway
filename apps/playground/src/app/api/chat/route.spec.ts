@@ -362,3 +362,33 @@ describe("Lounge chat stream failures", () => {
 		expect(consoleError).not.toHaveBeenCalled();
 	});
 });
+
+describe("Lounge response speed", () => {
+	it.each([undefined, "priority"])(
+		"passes only an explicit priority tier to the gateway: %s",
+		async (tier) => {
+			const response = await POST(
+				request({
+					model: "openai/gpt-6.3-astra",
+					service_tier: tier,
+					reasoning_effort: "max",
+				}),
+			);
+			await response.text();
+			const { extraBody } = fixture.provider.mock.calls[0][0];
+			expect(extraBody.reasoning_effort).toBe("max");
+			if (tier) {
+				expect(extraBody.service_tier).toBe(tier);
+			} else {
+				expect(extraBody).not.toHaveProperty("service_tier");
+			}
+		},
+	);
+	it.each(["fast", "flex", null, 1])(
+		"rejects unsupported chat tiers before starting a request: %j",
+		async (service_tier) => {
+			expect((await POST(request({ service_tier }))).status).toBe(400);
+			expect(fixture.provider).not.toHaveBeenCalled();
+		},
+	);
+});

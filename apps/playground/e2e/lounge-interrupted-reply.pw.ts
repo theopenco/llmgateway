@@ -54,15 +54,38 @@ test("keeps the chat and the partial reply when a reply is interrupted", async (
 		]),
 	);
 	const prompt = await send(page);
-	await expect(page.getByText(LOUNGE_STREAM_INTERRUPTED_MESSAGE)).toBeVisible();
+	await expect(page.getByRole("log").getByRole("alert")).toHaveText(
+		LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+	);
 	await expect(page.getByText("Week 1: sow the beds.")).toBeVisible();
 	await expectChatKept(page, prompt);
 });
 
 test("keeps the chat when the connection drops", async ({ page }) => {
-	await page.route("**/api/chat", (route) => route.abort("connectionreset"));
+	await page.route("**/api/chat", (route) => route.abort("connectionreset"), {
+		times: 1,
+	});
 	const prompt = await send(page);
 	await expect(page.getByRole("main").getByText(prompt)).toBeVisible();
+	await expect(page.getByRole("log").getByRole("alert")).toContainText(
+		LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+	);
+	await page.route("**/api/chat", (route) =>
+		streamChunks(route, [
+			{ type: "start" },
+			{ type: "start-step" },
+			{ type: "text-start", id: "reply" },
+			{ type: "text-delta", id: "reply", delta: "Retry succeeded." },
+			{ type: "text-end", id: "reply" },
+			{ type: "finish-step" },
+			{ type: "finish", finishReason: "stop" },
+		]),
+	);
+	await page.getByRole("button", { name: "Retry", exact: true }).click();
+	await expect(
+		page.getByRole("log").getByText("Retry succeeded."),
+	).toBeVisible();
+	await expect(page.getByRole("log").getByRole("alert")).toHaveCount(0);
 	await expectChatKept(page, prompt);
 });
 
