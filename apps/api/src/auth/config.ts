@@ -2,7 +2,7 @@ import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
 import { instrumentBetterAuth } from "@kubiks/otel-better-auth";
 import { betterAuth } from "better-auth";
-import { createAuthMiddleware } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { bearer, deviceAuthorization } from "better-auth/plugins";
 import { Redis } from "ioredis";
 
@@ -321,6 +321,63 @@ export async function recordDailySignInAttempt(
 			error instanceof Error ? error : new Error(String(error)),
 		);
 		// Fail open so a Redis outage does not block every sign-in.
+		return { allowed: true, retryAfterSeconds: 0 };
+	}
+}
+
+/**
+ * Self-serve accounts one IP may create per window: email sign-ups and social
+ * (OAuth) sign-ups. SSO and SCIM provisioning are exempt, since a company's
+ * users legitimately arrive from one office address.
+ */
+export function getSignupAccountsPerIpLimit(): {
+	limit: number;
+	windowSeconds: number;
+} {
+	const limit = Number(process.env.SIGNUP_ACCOUNTS_PER_IP_LIMIT);
+	const hours = Number(process.env.SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS);
+	return {
+		limit: Number.isFinite(limit) && limit >= 0 ? limit : 3,
+		windowSeconds: (Number.isFinite(hours) && hours > 0 ? hours : 24) * 60 * 60,
+	};
+}
+
+const SELF_SERVE_SIGNUP_METHODS = new Set(["email", "google", "github"]);
+
+export function isSelfServeSignupMethod(method: string): boolean {
+	return SELF_SERVE_SIGNUP_METHODS.has(method);
+}
+
+/**
+ * Count one self-serve account creation for `ipAddress` in a fixed window and
+ * report whether it is within the per-IP limit. Unlike the exponential sign-up
+ * backoff (attempts on /sign-up only), this counts accounts actually being
+ * created, including OAuth sign-ups. A limit of 0 disables it.
+ */
+export async function recordAccountCreationForIp(
+	ipAddress: string,
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+	const { limit, windowSeconds } = getSignupAccountsPerIpLimit();
+	if (limit === 0) {
+		return { allowed: true, retryAfterSeconds: 0 };
+	}
+	try {
+		const [count, ttl] = (await redisClient.eval(
+			CONSUME_AUTH_RATE_LIMIT,
+			1,
+			`signup_accounts_per_ip:${ipAddress}`,
+			String(windowSeconds),
+		)) as [number, number];
+		return {
+			allowed: count <= limit,
+			retryAfterSeconds: ttl > 0 ? ttl : windowSeconds,
+		};
+	} catch (error) {
+		logger.error(
+			"Per-IP account creation limit check failed",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+		// Fail open so a Redis outage does not block every sign-up.
 		return { allowed: true, retryAfterSeconds: 0 };
 	}
 }
@@ -669,6 +726,37 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 			databaseHooks: {
 				user: {
 					create: {
+						// Caps self-serve accounts per client IP and window. Runs
+						// where the user row is created, so email and OAuth sign-ups
+						// are both covered; SSO/SCIM provisioning is exempt.
+						before: async (
+							_user: unknown,
+							ctx?: { path?: string; headers?: Headers } | null,
+						) => {
+							if (
+								process.env.NODE_ENV === "development" ||
+								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path)) ||
+								!ctx?.headers
+							) {
+								return;
+							}
+							const ipAddress = getClientIpFromHeaders(ctx.headers);
+							if (!ipAddress) {
+								return;
+							}
+							const result = await recordAccountCreationForIp(ipAddress);
+							if (!result.allowed) {
+								logger.warn("Per-IP account creation limit reached", {
+									ip: ipAddress,
+									path: ctx.path,
+									retryAfterSeconds: result.retryAfterSeconds,
+								});
+								throw new APIError("TOO_MANY_REQUESTS", {
+									message:
+										"Too many accounts have been created from your network recently. Please try again later or contact support.",
+								});
+							}
+						},
 						// Counted here, not in the browser: the client event is lost
 						// to blockers and OAuth redirects. The user id joins it to the
 						// browser's person once the dashboard identifies them.
