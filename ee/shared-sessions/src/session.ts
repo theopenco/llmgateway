@@ -64,11 +64,15 @@ export async function resolveSharedSessionContext(
 ): Promise<SharedSessionContext | null> {
 	const now = options.now ?? Date.now();
 	const { scope } = request.config;
-	const { pin, generation } = await readSharedSessionContextPin(
+	const { pin, generation, superseded } = await readSharedSessionContextPin(
 		request.projectId,
 		request.id,
 		scope,
 	);
+	// The request started under settings that were replaced since.
+	if (superseded) {
+		return null;
+	}
 	if (pin) {
 		return pin.text ? pin : null;
 	}

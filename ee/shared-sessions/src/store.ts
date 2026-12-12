@@ -13,7 +13,10 @@ import {
 	type ConversationSnapshot,
 } from "./extract.js";
 
-import type { SharedSessionScope } from "@llmgateway/shared/shared-sessions";
+import type {
+	SharedSessionScope,
+	SharedSessionsConfig,
+} from "@llmgateway/shared/shared-sessions";
 
 const PREFIX = "shared_sessions";
 const DAY_SECONDS = 24 * 60 * 60;
@@ -25,9 +28,9 @@ export const MAX_MEMBER_SESSIONS = 200;
 // Not refreshed: a pin copies other sessions' text, so it must not outlive
 // them. A long session rebuilds its context when the pin lapses.
 export const CONTEXT_PIN_TTL_SECONDS = 2 * 60 * 60;
-const GENERATION_TTL_SECONDS = 31 * DAY_SECONDS;
-// Outlasts any request still in flight: deploys and restarts end streams first.
-const RETENTION_MARK_TTL_SECONDS = 31 * DAY_SECONDS;
+// Outlasts any request still in flight (deploys and restarts end streams
+// first) and any session, which lives thirty days at most past its last write.
+const POLICY_TTL_SECONDS = 31 * DAY_SECONDS;
 // The client's session id is hashed whole; this caps the copy kept for display.
 const MAX_SESSION_ID_CHARS = 256;
 
@@ -95,10 +98,11 @@ const keys = {
 		`${PREFIX}:idx:m:${projectId}:${ownerId}`,
 	context: (projectId: string, id: string) =>
 		`${PREFIX}:ctx:${projectId}:${id}`,
-	generation: (projectId: string) => `${PREFIX}:gen:${projectId}`,
-	// The retention last saved for the project, in seconds, and 0 once the
-	// project is deleted. It caps what a request still in flight may write.
-	retention: (projectId: string) => `${PREFIX}:retention:${projectId}`,
+	// The sharing settings last saved for the project, for requests that
+	// started under older ones. A hash: `g` changes with every save, `scope`
+	// is the sharing scope, `ttl` the seconds a write may live, 0 while
+	// sharing is off or once the project is deleted.
+	policy: (projectId: string) => `${PREFIX}:policy:${projectId}`,
 	// Prefixes the record script completes with a session or owner id.
 	sessionBase: (projectId: string) => `${PREFIX}:s:${projectId}:`,
 	memberIndexBase: (projectId: string) => `${PREFIX}:idx:m:${projectId}:`,
@@ -119,15 +123,17 @@ local function drop(projectIndex, sessionBase, memberIndexBase, contextBase, id)
 	end
 end`;
 
-// KEYS: meta, turns, files, project index, member index, saved retention.
+// KEYS: meta, turns, files, project index, member index, saved policy.
 // ARGV: threadKey, multiTurn, now, ttlSeconds, id, promptKey, promptEntry,
 // title, answerKey, answerEntry, maxTurns, maxFiles, maxProjectSessions,
 // maxMemberSessions, sessionId, ownerId, apiKeyId, agent, model, workspace,
-// session key base, member index base, context key base, then file paths.
-// Returns 0 when nothing was recorded: a side thread, or a deleted project.
+// session key base, member index base, context key base, index ttlSeconds,
+// then file paths. Returns 0 when nothing was recorded: a side thread, or a
+// project that stopped sharing or was deleted since the request started.
 //
 // The request carries the retention it started under. A shorter one saved
-// since then wins, so a late write never outlives the current policy.
+// since then wins, so a late write never outlives the current policy. The
+// indexes expire on their own clock, after every session they can list.
 //
 // A session's first request claims its thread. A request from another thread
 // is a subagent or helper call, unless it holds several developer messages:
@@ -138,7 +144,7 @@ end`;
 // indexes always list everything that is stored.
 const RECORD_TURN_SCRIPT = `${DROP_SESSION_LUA}
 local ttl = tonumber(ARGV[4])
-local saved = tonumber(redis.call('GET', KEYS[6]))
+local saved = tonumber(redis.call('HGET', KEYS[6], 'ttl'))
 if saved == 0 then
 	return 0
 end
@@ -168,7 +174,7 @@ if ARGV[10] ~= '' and redis.call('HGET', KEYS[1], 'answerKey') ~= ARGV[9] then
 	redis.call('RPUSH', KEYS[2], ARGV[10])
 end
 redis.call('LTRIM', KEYS[2], -tonumber(ARGV[11]), -1)
-for i = 24, #ARGV do
+for i = 25, #ARGV do
 	redis.call('ZADD', KEYS[3], ARGV[3], ARGV[i])
 end
 redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -(tonumber(ARGV[12]) + 1))
@@ -185,20 +191,24 @@ local function trim(index, max)
 end
 trim(KEYS[4], tonumber(ARGV[13]))
 trim(KEYS[5], tonumber(ARGV[14]))
-for i = 1, 5 do
+for i = 1, 3 do
 	redis.call('EXPIRE', KEYS[i], ttl)
 end
+redis.call('EXPIRE', KEYS[4], ARGV[24])
+redis.call('EXPIRE', KEYS[5], ARGV[24])
 return 1
 `;
 
-// KEYS: project index, saved retention. ARGV: session key base, member index
-// base, context key base, retentionMs, now, seconds to keep the saved value.
-// Saves the retention for writes still in flight, then judges each session by
-// the updatedAt it holds at that moment, so one a request has just refreshed
-// is never deleted on an older reading: past the retention it is deleted,
-// otherwise its TTL is lowered to what the retention leaves, never raised.
-const APPLY_RETENTION_SCRIPT = `${DROP_SESSION_LUA}
-redis.call('SET', KEYS[2], math.floor(tonumber(ARGV[4]) / 1000), 'EX', ARGV[6])
+// KEYS: project index, saved policy. ARGV: session key base, member index
+// base, context key base, retentionMs, now, policy ttlSeconds, generation,
+// scope, write ttlSeconds. Saves the policy for requests still in flight,
+// then judges each session by the updatedAt it holds at that moment, so one
+// a request has just refreshed is never deleted on an older reading: past the
+// retention it is deleted, otherwise its TTL is lowered to what the retention
+// leaves, never raised.
+const SAVE_POLICY_SCRIPT = `${DROP_SESSION_LUA}
+redis.call('HSET', KEYS[2], 'g', ARGV[7], 'scope', ARGV[8], 'ttl', ARGV[9])
+redis.call('EXPIRE', KEYS[2], ARGV[6])
 for _, id in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
 	local base = ARGV[1] .. id
 	local updatedAt = tonumber(redis.call('HGET', base .. ':meta', 'updatedAt'))
@@ -220,10 +230,11 @@ end
 return 1
 `;
 
-// KEYS: pin, generation. ARGV: session key base. Returns the pin and the
-// generation. A pin quotes sessions as "id:startedAt". One whose session is
-// no longer stored, or was stored again since, is deleted, so what an
-// eviction, an expiry or a deletion removed is never sent again.
+// KEYS: pin, saved policy. ARGV: session key base. Returns the pin and the
+// policy's generation, scope and write ttl. A pin quotes sessions as
+// "id:startedAt". One whose session is no longer stored, or was stored again
+// since, is deleted, so what an eviction, an expiry or a deletion removed is
+// never sent again.
 const READ_PIN_SCRIPT = `
 local pin = redis.call('GET', KEYS[1])
 if pin then
@@ -239,16 +250,17 @@ if pin then
 		end
 	end
 end
-return { pin, redis.call('GET', KEYS[2]) }
+local policy = redis.call('HMGET', KEYS[2], 'g', 'scope', 'ttl')
+return { pin, policy[1], policy[2], policy[3] }
 `;
 
-// KEYS: pin, generation. ARGV: the writer's generation and scope, its pin,
+// KEYS: pin, saved policy. ARGV: the writer's generation and scope, its pin,
 // ttlSeconds. Returns the pin in force, or false when the settings changed
 // while the writer built its context: what it built is then not to be used.
 // A pin already written for the same binding wins, so requests that open a
 // session together all send the same text; any other is replaced.
 const WRITE_PIN_SCRIPT = `
-if (redis.call('GET', KEYS[2]) or '') ~= ARGV[1] then
+if (redis.call('HGET', KEYS[2], 'g') or '') ~= ARGV[1] then
 	return false
 end
 local existing = redis.call('GET', KEYS[1])
@@ -440,7 +452,7 @@ export async function recordSharedSessionTurn(
 				keys.files(input.projectId, id),
 				keys.projectIndex(input.projectId),
 				keys.memberIndex(input.projectId, input.ownerId),
-				keys.retention(input.projectId),
+				keys.policy(input.projectId),
 				snapshot.threadKey,
 				snapshot.multiTurn ? "1" : "0",
 				now,
@@ -464,6 +476,7 @@ export async function recordSharedSessionTurn(
 				keys.sessionBase(input.projectId),
 				keys.memberIndexBase(input.projectId),
 				keys.contextBase(input.projectId),
+				POLICY_TTL_SECONDS,
 				...input.files,
 			)
 			.exec(),
@@ -517,19 +530,9 @@ export async function getSharedSession(
 	return session ?? null;
 }
 
-/**
- * Discards every pinned context of the project, for a change to its
- * settings. A pin of an older generation is rebuilt on its next request.
- */
-export async function invalidateSharedSessionContexts(
-	projectId: string,
-): Promise<void> {
-	await storageRedisClient.set(
-		keys.generation(projectId),
-		`${Date.now()}-${randomToken()}`,
-		"EX",
-		GENERATION_TTL_SECONDS,
-	);
+/** A value no earlier save of the project's settings had. */
+function newGeneration(): string {
+	return `${Date.now()}-${randomToken()}`;
 }
 
 /**
@@ -588,37 +591,44 @@ export async function deleteSharedSessions(
  * write one back afterwards. For a project that is being deleted.
  */
 export async function closeSharedSessions(projectId: string): Promise<number> {
-	await storageRedisClient.set(
-		keys.retention(projectId),
-		0,
-		"EX",
-		RETENTION_MARK_TTL_SECONDS,
+	const key = keys.policy(projectId);
+	pipelineValues(
+		await storageRedisClient
+			.multi()
+			.hset(key, "g", newGeneration(), "ttl", 0)
+			.expire(key, POLICY_TTL_SECONDS)
+			.exec(),
 	);
 	return await deleteSharedSessions(projectId);
 }
 
 /**
- * Applies a retention to the sessions already stored, counted from each
- * session's last request: one past it is deleted, the others never live
- * longer than it allows. A request still in flight under a longer retention
- * writes under this one. Safe to repeat.
+ * Puts settings that were just saved into effect, in one step. Requests that
+ * started under the earlier ones are held to these: they record nothing once
+ * sharing is off, never write past the retention, and their pinned contexts
+ * are rebuilt. The retention is applied to the sessions already stored,
+ * counted from each session's last request: one past it is deleted, the
+ * others never live longer than it allows. Safe to repeat.
  */
-export async function applySharedSessionRetention(
+export async function saveSharedSessionPolicy(
 	projectId: string,
-	retentionDays: number,
+	config: SharedSessionsConfig,
 	now = Date.now(),
 ): Promise<void> {
 	await storageRedisClient.eval(
-		APPLY_RETENTION_SCRIPT,
+		SAVE_POLICY_SCRIPT,
 		2,
 		keys.projectIndex(projectId),
-		keys.retention(projectId),
+		keys.policy(projectId),
 		keys.sessionBase(projectId),
 		keys.memberIndexBase(projectId),
 		keys.contextBase(projectId),
-		retentionDays * DAY_MS,
+		config.retentionDays * DAY_MS,
 		now,
-		RETENTION_MARK_TTL_SECONDS,
+		POLICY_TTL_SECONDS,
+		newGeneration(),
+		config.scope,
+		config.enabled ? config.retentionDays * DAY_SECONDS : 0,
 	);
 }
 
@@ -633,26 +643,37 @@ interface PinBinding {
 /**
  * The context pinned for a session, or undefined when none is valid. An
  * empty text is a valid pin: the session started with nothing to share.
+ * `superseded` says the caller's settings were replaced since its request
+ * started: sharing was turned off, or the scope is no longer the one given.
  */
 export async function readSharedSessionContextPin(
 	projectId: string,
 	id: string,
 	scope: SharedSessionScope,
-): Promise<{ pin: SharedSessionContext | undefined; generation: string }> {
-	const [[pinned, stored]] = pipelineValues(
+): Promise<{
+	pin: SharedSessionContext | undefined;
+	generation: string;
+	superseded: boolean;
+}> {
+	const [[pinned, stored, savedScope, savedTtl]] = pipelineValues(
 		await storageRedisClient
 			.pipeline()
 			.eval(
 				READ_PIN_SCRIPT,
 				2,
 				keys.context(projectId, id),
-				keys.generation(projectId),
+				keys.policy(projectId),
 				keys.sessionBase(projectId),
 			)
 			.exec(),
-	) as [[string | null, string | null]];
+	) as [[string | null, string | null, string | null, string | null]];
 	const generation = stored ?? "";
-	return { pin: parsePin(pinned, { generation, scope }), generation };
+	return {
+		pin: parsePin(pinned, { generation, scope }),
+		generation,
+		superseded:
+			savedTtl === "0" || (savedScope !== null && savedScope !== scope),
+	};
 }
 
 /** A stored pin with the given binding, else undefined. */
@@ -705,7 +726,7 @@ export async function writeSharedSessionContextPin(
 				WRITE_PIN_SCRIPT,
 				2,
 				keys.context(projectId, id),
-				keys.generation(projectId),
+				keys.policy(projectId),
 				pin.generation,
 				pin.scope,
 				JSON.stringify({

@@ -12,14 +12,13 @@ import {
 	deleteSharedSession,
 	deleteSharedSessions,
 	getSharedSession,
-	invalidateSharedSessionContexts,
 	listRecentSharedSessions,
 	listSharedSessionSummaries,
 	readSharedSessionContextPin,
 	recordSharedSessionTurn,
 	writeSharedSessionContextPin,
-	applySharedSessionRetention,
 	closeSharedSessions,
+	saveSharedSessionPolicy,
 	CONTEXT_PIN_TTL_SECONDS,
 	MAX_MEMBER_SESSIONS,
 } from "./store.js";
@@ -78,6 +77,13 @@ async function record(
 	});
 }
 
+const settings: SharedSessionsConfig = {
+	enabled: true,
+	scope: "member",
+	injectContext: true,
+	retentionDays: 30,
+};
+
 function request(
 	sessionId: string,
 	config: Partial<SharedSessionsConfig> = {},
@@ -88,15 +94,14 @@ function request(
 		apiKeyId: "key-alice",
 		sessionId,
 		agent: "codex",
-		config: {
-			enabled: true,
-			scope: "member",
-			injectContext: true,
-			retentionDays: 30,
-			...config,
-		},
+		config: { ...settings, ...config },
 		snapshot: analyzeConversation(conversation("continue"))!,
 	});
+}
+
+/** Saves the project's settings, as the API does after writing them. */
+async function save(change: Partial<SharedSessionsConfig> = {}, now?: number) {
+	await saveSharedSessionPolicy(PROJECT, { ...settings, ...change }, now);
 }
 
 function pinKey(sessionId: string): string {
@@ -283,7 +288,7 @@ describe("shared session store", () => {
 		expect(initial).toBeGreaterThan(29 * DAY);
 		expect(initial).toBeLessThanOrEqual(30 * DAY);
 
-		await applySharedSessionRetention(PROJECT, 7, now);
+		await save({ retentionDays: 7 }, now);
 		// Past the new retention: gone at once, content and index entry.
 		expect(await storageRedisClient.exists(metaKey("old"))).toBe(0);
 		expect(
@@ -301,8 +306,8 @@ describe("shared session store", () => {
 		);
 
 		// A longer retention never raises a TTL, and repeating changes nothing.
-		await applySharedSessionRetention(PROJECT, 14, now);
-		await applySharedSessionRetention(PROJECT, 7, now);
+		await save({ retentionDays: 14 }, now);
+		await save({ retentionDays: 7 }, now);
 		expect(await storageRedisClient.ttl(metaKey("recent"))).toBeLessThanOrEqual(
 			5 * DAY,
 		);
@@ -513,7 +518,7 @@ describe("shared session store", () => {
 			}),
 		).toEqual(first);
 
-		await invalidateSharedSessionContexts(PROJECT);
+		await save();
 		const invalidated = await readSharedSessionContextPin(
 			PROJECT,
 			id,
@@ -544,7 +549,7 @@ describe("shared session store", () => {
 	it("a request in flight writes under the retention saved since it started", async () => {
 		const now = Date.now();
 		const metaKey = `shared_sessions:s:${PROJECT}:${sharedSessionId("alice", "session-1")}:meta`;
-		await applySharedSessionRetention(PROJECT, 1, now);
+		await save({ retentionDays: 1 }, now);
 		// Started under thirty days, finished after one day was saved.
 		await record(conversation("late answer"), { retentionDays: 30, now });
 		const ttl = await storageRedisClient.ttl(metaKey);
@@ -552,12 +557,79 @@ describe("shared session store", () => {
 		expect(ttl).toBeLessThanOrEqual(DAY);
 
 		// A longer retention saved later applies to the next request.
-		await applySharedSessionRetention(PROJECT, 30, now);
+		await save({ retentionDays: 30 }, now);
 		await record(conversation("late answer", "next request"), {
 			retentionDays: 30,
 			now,
 		});
 		expect(await storageRedisClient.ttl(metaKey)).toBeGreaterThan(29 * DAY);
+	});
+
+	it("a request in flight records nothing once sharing is off", async () => {
+		await record(conversation("before"));
+		await save({ enabled: false });
+		expect(
+			await record(conversation("before", "finished after it was turned off")),
+		).toBe(false);
+		// What was stored stays until it expires or is deleted.
+		const { sessions } = await listSharedSessionSummaries({
+			projectId: PROJECT,
+			limit: 5,
+		});
+		expect(sessions.map((session) => session.turnCount)).toEqual([1]);
+
+		await save({ enabled: true });
+		expect(
+			await record(conversation("before", "after it was turned on again")),
+		).toBe(true);
+	});
+
+	it("a request that still carries replaced settings starts with nothing", async () => {
+		const now = Date.now();
+		await record(conversation("alice's own work"), {
+			sessionId: "alice-source",
+			now: now - 2000,
+		});
+		await record(conversation("bob's work"), {
+			sessionId: "bob-source",
+			ownerId: "bob",
+			apiKeyId: "key-bob",
+			now: now - 1000,
+		});
+
+		// Member scope is saved while a request that read project scope is in
+		// flight.
+		await save({ scope: "member" });
+		expect(
+			await resolveSharedSessionContext(
+				request("reader", { scope: "project" }),
+			),
+		).toBeNull();
+		expect(await storageRedisClient.exists(pinKey("reader"))).toBe(0);
+
+		// One that carries the saved settings shares as usual.
+		const current = await resolveSharedSessionContext(request("reader"));
+		expect(current?.text).toContain("alice's own work");
+		expect(current?.text).not.toContain("bob's work");
+
+		// Turned off: nothing for a request that started while it was on.
+		await save({ enabled: false });
+		expect(await resolveSharedSessionContext(request("reader"))).toBeNull();
+	});
+
+	it("an index outlives every session it lists", async () => {
+		await record(conversation("kept thirty days"), { sessionId: "long" });
+		// A late write from a request that started under a one day retention.
+		await record(conversation("kept one day"), {
+			sessionId: "short",
+			retentionDays: 1,
+		});
+		for (const index of [
+			`shared_sessions:idx:p:${PROJECT}`,
+			`shared_sessions:idx:m:${PROJECT}:alice`,
+		]) {
+			expect(await storageRedisClient.ttl(index)).toBeGreaterThan(30 * DAY);
+		}
 	});
 
 	it("keeps sessions apart whatever the length of their client id", async () => {
