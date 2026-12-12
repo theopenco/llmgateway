@@ -14,6 +14,7 @@ import {
 } from "@llmgateway/actions";
 import {
 	ackClaimed,
+	BILLING_QUEUE,
 	claimFromQueue,
 	closeRedisClient,
 	closeStorageRedisClient,
@@ -24,6 +25,7 @@ import {
 	refreshConsumerHeartbeat,
 	replaceClaimed,
 	requeueClaimed,
+	storageRedisClient,
 } from "@llmgateway/cache";
 import {
 	addApiKeyPeriodDuration,
@@ -34,6 +36,7 @@ import {
 	db,
 	enqueueWebhookDeliveries,
 	eq,
+	gte,
 	inArray,
 	invalidateOrganizationsCache,
 	isNotNull,
@@ -84,6 +87,13 @@ import {
 	runBatchLoopIteration,
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
+import {
+	BILLING_QUEUED_AT,
+	enqueueForBilling,
+	isBillingQueueEnabled,
+	oldestSettleableQueuedLog,
+	pruneLogSettlements,
+} from "./services/billing-queue.js";
 import {
 	scheduleDailyModelVerifications,
 	modelVerificationConcurrency,
@@ -1231,13 +1241,101 @@ export async function cleanupExpiredModelHistory(): Promise<void> {
 	}
 }
 
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+// The columns credit settlement reads, with the project's mode.
+function selectSettlementRows(tx: DbTransaction) {
+	return tx
+		.select({
+			id: log.id,
+			created_at: log.createdAt,
+			request_id: log.requestId,
+			organization_id: log.organizationId,
+			project_id: log.projectId,
+			cost: log.cost,
+			billing_cost: log.billingCost,
+			cached: log.cached,
+			api_key_id: log.apiKeyId,
+			provider_key_id: log.providerKeyId,
+			end_user_session_id: log.endUserSessionId,
+			end_customer_wallet_id: log.endCustomerWalletId,
+			project_mode: tables.project.mode,
+			used_mode: log.usedMode,
+			duration: log.duration,
+			requested_model: log.requestedModel,
+			requested_provider: log.requestedProvider,
+			used_model: log.usedModel,
+			used_model_mapping: log.usedModelMapping,
+			used_provider: log.usedProvider,
+			response_size: log.responseSize,
+			hasError: log.hasError,
+			data_storage_cost: log.dataStorageCost,
+			web_search_cost: log.webSearchCost,
+			web_search_type: log.webSearchType,
+			prompt_tokens: log.promptTokens,
+			completion_tokens: log.completionTokens,
+			total_tokens: log.totalTokens,
+			reasoning_tokens: log.reasoningTokens,
+			cached_tokens: log.cachedTokens,
+			cache_write_tokens: log.cacheWriteTokens,
+			input_cost: log.inputCost,
+			output_cost: log.outputCost,
+			cached_input_cost: log.cachedInputCost,
+			cache_write_input_cost: log.cacheWriteInputCost,
+			estimated_cost: log.estimatedCost,
+			error_details: log.errorDetails,
+			trace_id: log.traceId,
+			unified_finish_reason: log.unifiedFinishReason,
+			source: log.source,
+		})
+		.from(log)
+		.leftJoin(tables.project, eq(tables.project.id, log.projectId));
+}
+
+type SettlementRow = Awaited<ReturnType<typeof selectSettlementRows>>[number];
+
+interface SettlementSource {
+	/** Reads the rows to settle inside the settlement transaction. */
+	load: (tx: DbTransaction) => Promise<SettlementRow[]>;
+	/** Runs before commit with every loaded id, settled now or earlier. */
+	finish?: (tx: DbTransaction, ids: string[]) => Promise<void>;
+}
+
+// Rows the gateway left for the scan (`processed_at IS NULL`): direct inserts,
+// realtime rows, and everything while the billing queue is off.
+const unprocessedLogSource: SettlementSource = {
+	load: async (tx) =>
+		await selectSettlementRows(tx)
+			.where(sql`${log.processedAt} IS NULL`)
+			.orderBy(sql`${log.createdAt} ASC`)
+			.limit(CREDIT_BATCH_SIZE)
+			.for("update", { of: [log], skipLocked: true }),
+	// `= ANY($1)` keeps the query text constant across batch sizes; see the
+	// data-retention cleanup above for why this matters.
+	finish: async (tx, ids) => {
+		await tx
+			.update(log)
+			.set({ processedAt: new Date() })
+			.where(sql`${log.id} = ANY(${sql.param(ids)}::text[])`);
+	},
+};
+
 export async function batchProcessLogs(): Promise<number> {
+	return (await settleLogs(unprocessedLogSource)) ?? 0;
+}
+
+/**
+ * Settles one batch: credits, plan pools, wallets, API key and provider key
+ * usage. Returns the number of rows loaded once the batch commits, or null
+ * when another settlement holds the lock or the transaction failed.
+ */
+async function settleLogs(source: SettlementSource): Promise<number | null> {
 	const lockAcquired = await acquireLock(CREDIT_PROCESSING_LOCK_KEY);
 	if (!lockAcquired) {
-		return 0;
+		return null;
 	}
 
-	let processedCount = 0;
+	let processedCount: number | null = null;
 	const deductedOrgIds: string[] = [];
 	// Every org whose row was debited this batch (plan pools or regular
 	// credits). Their tagged cache entries are evicted after commit so the
@@ -1260,60 +1358,25 @@ export async function batchProcessLogs(): Promise<number> {
 		// rolled-back transaction leaves it at 0 and the loop backs off instead
 		// of hot-looping on a failing batch.
 		processedCount = await db.transaction(async (tx) => {
-			// Get unprocessed logs with row-level locking to prevent concurrent processing
-			const rows = await tx
-				.select({
-					id: log.id,
-					created_at: log.createdAt,
-					request_id: log.requestId,
-					organization_id: log.organizationId,
-					project_id: log.projectId,
-					cost: log.cost,
-					billing_cost: log.billingCost,
-					cached: log.cached,
-					api_key_id: log.apiKeyId,
-					provider_key_id: log.providerKeyId,
-					end_user_session_id: log.endUserSessionId,
-					end_customer_wallet_id: log.endCustomerWalletId,
-					project_mode: tables.project.mode,
-					used_mode: log.usedMode,
-					duration: log.duration,
-					requested_model: log.requestedModel,
-					requested_provider: log.requestedProvider,
-					used_model: log.usedModel,
-					used_model_mapping: log.usedModelMapping,
-					used_provider: log.usedProvider,
-					response_size: log.responseSize,
-					hasError: log.hasError,
-					data_storage_cost: log.dataStorageCost,
-					web_search_cost: log.webSearchCost,
-					web_search_type: log.webSearchType,
-					prompt_tokens: log.promptTokens,
-					completion_tokens: log.completionTokens,
-					total_tokens: log.totalTokens,
-					reasoning_tokens: log.reasoningTokens,
-					cached_tokens: log.cachedTokens,
-					cache_write_tokens: log.cacheWriteTokens,
-					input_cost: log.inputCost,
-					output_cost: log.outputCost,
-					cached_input_cost: log.cachedInputCost,
-					cache_write_input_cost: log.cacheWriteInputCost,
-					estimated_cost: log.estimatedCost,
-					error_details: log.errorDetails,
-					trace_id: log.traceId,
-					unified_finish_reason: log.unifiedFinishReason,
-					source: log.source,
-				})
-				.from(log)
-				.leftJoin(tables.project, eq(tables.project.id, log.projectId))
-				.where(sql`${log.processedAt} IS NULL`)
-				.orderBy(sql`${log.createdAt} ASC`)
-				.limit(CREDIT_BATCH_SIZE)
-				.for("update", { of: [log], skipLocked: true });
+			const loaded = await source.load(tx);
+			if (loaded.length === 0) {
+				return 0;
+			}
+			const loadedIds = [...new Set(loaded.map((row) => row.id))];
+			// A log is billed only by the transaction that records its
+			// settlement, so redelivered or doubly queued ids are skipped.
+			const claimed = await tx
+				.insert(tables.logSettlement)
+				.values(loadedIds.map((logId) => ({ logId })))
+				.onConflictDoNothing()
+				.returning({ logId: tables.logSettlement.logId });
+			const claimedIds = new Set(claimed.map((row) => row.logId));
+			const rows = loaded.filter((row) => claimedIds.has(row.id));
 			const unprocessedLogs = { rows };
 
 			if (unprocessedLogs.rows.length === 0) {
-				return 0;
+				await source.finish?.(tx, loadedIds);
+				return loaded.length;
 			}
 
 			logger.info(
@@ -1335,7 +1398,6 @@ export async function batchProcessLogs(): Promise<number> {
 			const orgCosts = new Map<string, OrgCostBuckets>();
 			const apiKeyEvents = new Map<string, ApiKeyUsageEvent[]>();
 			const endUserSessionEvents = new Map<string, ApiKeyUsageEvent[]>();
-			const logIds: string[] = [];
 			// LLM SDK: end-user wallet costs are accumulated separately and
 			// debited from wallet.balance (not organization.credits). Keyed by
 			// walletId; we keep a representative logId per wallet to link the
@@ -1517,7 +1579,6 @@ export async function batchProcessLogs(): Promise<number> {
 						if (!walletLogIds.has(row.end_customer_wallet_id)) {
 							walletLogIds.set(row.end_customer_wallet_id, row.id);
 						}
-						logIds.push(row.id);
 						continue;
 					}
 
@@ -1534,8 +1595,6 @@ export async function batchProcessLogs(): Promise<number> {
 						);
 					}
 				}
-
-				logIds.push(row.id);
 			}
 
 			// Batch update organization credits within the same transaction.
@@ -2143,19 +2202,9 @@ export async function batchProcessLogs(): Promise<number> {
 				overLimitProviderKeyIds = overLimitKeys.map((key) => key.id);
 			}
 
-			// Mark all logs as processed within the same transaction.
-			// `= ANY($1)` keeps the query text constant across batch sizes; see
-			// the data-retention cleanup above for why this matters.
-			await tx
-				.update(log)
-				.set({
-					processedAt: new Date(),
-				})
-				.where(sql`${log.id} = ANY(${sql.param(logIds)}::text[])`);
+			await source.finish?.(tx, loadedIds);
 
-			logger.debug(`Marked ${logIds.length} logs as processed`);
-
-			return unprocessedLogs.rows.length;
+			return loaded.length;
 		});
 
 		// Evict the debited orgs' tagged cache entries so the gateway's next
@@ -2542,6 +2591,8 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// inserts the queued rows with no per-batch org retention lookup.
 		const enqueuedAts: number[] = [];
 		const preProcessedIds = new Set<string>();
+		const billingQueueIds: string[] = [];
+		const billingQueueEnabled = isBillingQueueEnabled();
 		const logData = queued.map((row): LogInsertData => {
 			const { enqueuedAt, ...data } = row;
 			if (typeof enqueuedAt === "number") {
@@ -2559,6 +2610,12 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			if (data.id && isNonBillableLog(data)) {
 				data.processedAt = new Date();
 				preProcessedIds.add(data.id);
+			} else if (data.id && billingQueueEnabled && !data.realtimeSessionId) {
+				// Settled from the billing queue instead of the scan. Realtime
+				// rows stay on the scan: the realtime spend gate reads them
+				// while unprocessed.
+				data.processedAt = BILLING_QUEUED_AT;
+				billingQueueIds.push(data.id);
 			}
 			return data;
 		});
@@ -2627,6 +2684,9 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 						});
 					}
 				}
+				// Rows an earlier attempt already persisted are enqueued again;
+				// settlement skips ids it has billed.
+				await enqueueForBilling(billingQueueIds);
 				await ackLogBatch(consumerId);
 				return logData.length; // Success, exit function
 			} catch (insertError) {
@@ -2784,6 +2844,92 @@ async function runAutoTopUpLoop() {
 	} finally {
 		activeLoops--;
 		logger.info("Auto top-up loop stopped");
+	}
+}
+
+const BILLING_QUEUE_RECOVERY_INTERVAL_MS = 30_000;
+let nextBillingQueueRecoveryAt = 0;
+
+/**
+ * Settles one batch of log ids from the billing queue. The batch is acked
+ * only after its settlement commits; until then each claim redelivers it.
+ */
+export async function processBillingQueue(now = Date.now()): Promise<number> {
+	if (now >= nextBillingQueueRecoveryAt) {
+		nextBillingQueueRecoveryAt = now + BILLING_QUEUE_RECOVERY_INTERVAL_MS;
+		const recovered = await recoverAbandonedClaims(
+			BILLING_QUEUE,
+			storageRedisClient,
+		);
+		if (recovered > 0) {
+			logger.warn(
+				`Recovered ${recovered} billing queue entries from abandoned consumers`,
+			);
+		}
+	}
+
+	const consumerId = queueConsumerId(0);
+	const ids = await claimFromQueue(
+		BILLING_QUEUE,
+		consumerId,
+		CREDIT_BATCH_SIZE,
+		QUEUE_HEARTBEAT_TTL_MS,
+		storageRedisClient,
+	);
+	if (ids.length === 0) {
+		return 0;
+	}
+
+	const uniqueIds = [...new Set(ids)];
+	const settled = await settleLogs({
+		// Only rows still marked as queued: a real `processed_at` means the scan
+		// billed the row. Oldest first, since API key period usage replays
+		// events in order.
+		load: async (tx) =>
+			await selectSettlementRows(tx)
+				.where(
+					and(
+						sql`${log.id} = ANY(${sql.param(uniqueIds)}::text[])`,
+						eq(log.processedAt, BILLING_QUEUED_AT),
+						gte(log.createdAt, oldestSettleableQueuedLog()),
+					),
+				)
+				.orderBy(sql`${log.createdAt} ASC`),
+	});
+	if (settled === null) {
+		return 0;
+	}
+	await ackClaimed(BILLING_QUEUE, consumerId, storageRedisClient);
+	return ids.length;
+}
+
+// Runs whether or not BILLING_QUEUE_ENABLED is set, so turning the flag off
+// still drains what was queued.
+async function runBillingQueueLoop() {
+	activeLoops++;
+	const interval = BATCH_PROCESSING_INTERVAL_SECONDS * 1000;
+	logger.info(
+		`Starting billing queue loop (interval: ${BATCH_PROCESSING_INTERVAL_SECONDS} seconds)...`,
+	);
+
+	try {
+		while (!isStopRequested()) {
+			try {
+				const processed = await processBillingQueue();
+				if (processed < CREDIT_BATCH_SIZE) {
+					await interruptibleSleep(interval);
+				}
+			} catch (error) {
+				logger.error(
+					"Error in billing queue loop",
+					error instanceof Error ? error : new Error(String(error)),
+				);
+				await interruptibleSleep(5000);
+			}
+		}
+	} finally {
+		activeLoops--;
+		logger.info("Billing queue loop stopped");
 	}
 }
 
@@ -3305,6 +3451,17 @@ async function runDataRetentionLoop() {
 				} catch (error) {
 					logger.error(
 						"Error deleting expired flagged content filter payloads",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					const pruned = await pruneLogSettlements();
+					if (pruned > 0) {
+						logger.info(`Pruned ${pruned} log settlement rows`);
+					}
+				} catch (error) {
+					logger.error(
+						"Error pruning log settlement rows",
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}
@@ -4482,6 +4639,7 @@ export async function startWorker() {
 	startLogQueueLoops();
 	void runAutoTopUpLoop();
 	void runBatchProcessLoop();
+	void runBillingQueueLoop();
 	void runDataRetentionLoop();
 	void runEndUserSessionCleanupLoop();
 	void runApiKeyExpirationLoop();

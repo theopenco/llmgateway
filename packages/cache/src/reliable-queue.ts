@@ -2,6 +2,8 @@ import { hostname } from "node:os";
 
 import { redisClient } from "./redis.js";
 
+import type { Redis } from "ioredis";
+
 // At-least-once consumption for LPUSH/LPOP queues. A consumer atomically moves
 // a batch into its own processing list and deletes it (ack) only once the batch
 // is persisted or requeued. A heartbeat key marks the consumer alive; when it
@@ -91,8 +93,9 @@ export async function claimFromQueue(
 	consumerId: string,
 	count: number,
 	heartbeatTtlMs = QUEUE_HEARTBEAT_TTL_MS,
+	client: Redis = redisClient,
 ): Promise<string[]> {
-	const result = (await redisClient.eval(
+	const result = (await client.eval(
 		CLAIM_SCRIPT,
 		4,
 		queue,
@@ -128,8 +131,9 @@ export async function replaceClaimed(
 export async function ackClaimed(
 	queue: string,
 	consumerId: string,
+	client: Redis = redisClient,
 ): Promise<void> {
-	await redisClient.del(queueProcessingKey(queue, consumerId));
+	await client.del(queueProcessingKey(queue, consumerId));
 }
 
 /** Pushes `items` back onto the queue and acknowledges the claimed batch. */
@@ -156,8 +160,9 @@ export async function refreshConsumerHeartbeat(
 	queue: string,
 	consumerId: string,
 	heartbeatTtlMs = QUEUE_HEARTBEAT_TTL_MS,
+	client: Redis = redisClient,
 ): Promise<void> {
-	await redisClient.set(
+	await client.set(
 		queueHeartbeatKey(queue, consumerId),
 		"1",
 		"PX",
@@ -169,13 +174,16 @@ export async function refreshConsumerHeartbeat(
  * Moves the processing lists of consumers whose heartbeat expired back onto
  * the queue. Returns the number of recovered items.
  */
-export async function recoverAbandonedClaims(queue: string): Promise<number> {
+export async function recoverAbandonedClaims(
+	queue: string,
+	client: Redis = redisClient,
+): Promise<number> {
 	const consumersKey = queueConsumersKey(queue);
-	const consumerIds = await redisClient.smembers(consumersKey);
+	const consumerIds = await client.smembers(consumersKey);
 	let recovered = 0;
 	for (const consumerId of consumerIds) {
 		const moved = Number(
-			await redisClient.eval(
+			await client.eval(
 				RECOVER_SCRIPT,
 				4,
 				queueHeartbeatKey(queue, consumerId),
