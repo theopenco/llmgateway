@@ -40,8 +40,10 @@ import {
 } from "@llmgateway/shared/lounge-connectors";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
 import {
+	endStreamOnError,
 	extractUrlCitations,
 	inspectGatewayStream,
+	LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 	withSseKeepalive,
 	type GatewaySourceCitation,
 } from "@llmgateway/shared/lounge-stream";
@@ -519,6 +521,7 @@ export async function POST(req: Request) {
 			// connection while the gateway request still completes.
 			const generation = generateImage({
 				model: llmgateway.image(selectedModel),
+				abortSignal: req.signal,
 				prompt:
 					fileParts.length > 0
 						? { images: fileParts.map((fp) => fp.url), text: prompt }
@@ -751,6 +754,7 @@ export async function POST(req: Request) {
 				.join("\n\n") || undefined;
 		const result = streamText({
 			experimental_download: deferDownloadsToGateway,
+			abortSignal: req.signal,
 			model: llmgateway.chat(selectedModel, { usage: { include: true } }),
 			messages: modelMessages,
 			...(resolvedSystem ? { instructions: resolvedSystem } : {}),
@@ -841,9 +845,13 @@ export async function POST(req: Request) {
 				},
 			}),
 		);
-		const sseStream = uiStreamWithSources.pipeThrough(
-			new JsonToSseTransformStream(),
-		);
+		const sseStream = endStreamOnError(uiStreamWithSources, (error) => {
+			console.error("Lounge chat stream interrupted", error);
+			return {
+				type: "error" as const,
+				errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+			};
+		}).pipeThrough(new JsonToSseTransformStream());
 
 		// Add SSE keepalive comments (`: ping`) to prevent proxy/load balancer
 		// timeouts on long-running requests (e.g. tool calls, reasoning).
