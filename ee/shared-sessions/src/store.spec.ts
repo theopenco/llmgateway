@@ -101,7 +101,11 @@ function request(
 
 /** Saves the project's settings, as the API does after writing them. */
 async function save(change: Partial<SharedSessionsConfig> = {}, now?: number) {
-	await saveSharedSessionPolicy(PROJECT, { ...settings, ...change }, now);
+	return await saveSharedSessionPolicy(
+		PROJECT,
+		{ ...settings, ...change },
+		now,
+	);
 }
 
 function pinKey(sessionId: string): string {
@@ -347,6 +351,18 @@ describe("shared session store", () => {
 		expect(
 			await storageRedisClient.keys(`shared_sessions:s:${PROJECT}:*`),
 		).toEqual([]);
+	});
+
+	it("a save that raced the deletion leaves the project closed", async () => {
+		await record(conversation("before deletion"));
+		await closeSharedSessions(PROJECT);
+		// Its access was checked before the deletion, its policy lands after.
+		expect(await save({ retentionDays: 30 })).toBe(false);
+		expect(await record(conversation("late write"))).toBe(false);
+		expect(
+			await storageRedisClient.keys(`shared_sessions:s:${PROJECT}:*`),
+		).toEqual([]);
+		expect(await resolveSharedSessionContext(request("reader"))).toBeNull();
 	});
 
 	it("a pin never outlives the sessions it quotes", async () => {

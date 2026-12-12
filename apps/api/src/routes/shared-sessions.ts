@@ -240,7 +240,10 @@ sharedSessions.openapi(
 				.set({ sharedSessions: settings })
 				.where(eq(tables.project.id, access.project.id));
 			// Repeats safely, so saving again repairs a failed attempt.
-			await saveSharedSessionPolicy(access.project.id, settings);
+			if (!(await saveSharedSessionPolicy(access.project.id, settings))) {
+				// Deleted since its access was checked.
+				throw new HTTPException(404, { message: "Project not found" });
+			}
 		});
 		await logAuditEvent({
 			organizationId: access.organization.id,

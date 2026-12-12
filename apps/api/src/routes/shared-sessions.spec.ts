@@ -8,6 +8,7 @@ import { db, eq, sql, tables } from "@llmgateway/db";
 import {
 	analyzeConversation,
 	captureSharedSessionTurn,
+	closeSharedSessions,
 	createSharedSessionRequest,
 	sharedSessionId,
 } from "@llmgateway/shared-sessions";
@@ -287,6 +288,18 @@ describe("shared sessions", () => {
 		).toBe(200);
 		// Started while sharing was on, finished after it was turned off.
 		await seedSession(me, "late", "Finished after it was turned off");
+		expect(
+			await storageRedisClient.keys(`shared_sessions:s:${projectId}:*`),
+		).toEqual([]);
+	});
+
+	test("a save that raced the project's deletion is refused", async () => {
+		expect((await request("/settings", "PUT", enabled)).status).toBe(200);
+		// The deletion closes the sessions first, then marks the project
+		// deleted: this save passed its access check in between.
+		await closeSharedSessions(projectId);
+		expect((await request("/settings", "PUT", enabled)).status).toBe(404);
+		await seedSession(me, "late", "Finished after the project was deleted");
 		expect(
 			await storageRedisClient.keys(`shared_sessions:s:${projectId}:*`),
 		).toEqual([]);

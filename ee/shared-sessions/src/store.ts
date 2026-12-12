@@ -101,7 +101,8 @@ const keys = {
 	// The sharing settings last saved for the project, for requests that
 	// started under older ones. A hash: `g` changes with every save, `scope`
 	// is the sharing scope, `ttl` the seconds a write may live, 0 while
-	// sharing is off or once the project is deleted.
+	// sharing is off or once the project is deleted. `closed` marks a deleted
+	// project, whose policy no save replaces.
 	policy: (projectId: string) => `${PREFIX}:policy:${projectId}`,
 	// Prefixes the record script completes with a session or owner id.
 	sessionBase: (projectId: string) => `${PREFIX}:s:${projectId}:`,
@@ -201,12 +202,15 @@ return 1
 
 // KEYS: project index, saved policy. ARGV: session key base, member index
 // base, context key base, retentionMs, now, policy ttlSeconds, generation,
-// scope, write ttlSeconds. Saves the policy for requests still in flight,
-// then judges each session by the updatedAt it holds at that moment, so one
-// a request has just refreshed is never deleted on an older reading: past the
-// retention it is deleted, otherwise its TTL is lowered to what the retention
-// leaves, never raised.
+// scope, write ttlSeconds. Returns 0, changing nothing, for a closed project.
+// Saves the policy for requests still in flight, then judges each session by
+// the updatedAt it holds at that moment, so one a request has just refreshed
+// is never deleted on an older reading: past the retention it is deleted,
+// otherwise its TTL is lowered to what the retention leaves, never raised.
 const SAVE_POLICY_SCRIPT = `${DROP_SESSION_LUA}
+if redis.call('HEXISTS', KEYS[2], 'closed') == 1 then
+	return 0
+end
 redis.call('HSET', KEYS[2], 'g', ARGV[7], 'scope', ARGV[8], 'ttl', ARGV[9])
 redis.call('EXPIRE', KEYS[2], ARGV[6])
 for _, id in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
@@ -587,15 +591,16 @@ export async function deleteSharedSessions(
 }
 
 /**
- * Deletes a project's sessions for good: a request still in flight cannot
- * write one back afterwards. For a project that is being deleted.
+ * Deletes a project's sessions for good: neither a request still in flight
+ * nor a settings save that raced the deletion can write one back afterwards.
+ * For a project that is being deleted.
  */
 export async function closeSharedSessions(projectId: string): Promise<number> {
 	const key = keys.policy(projectId);
 	pipelineValues(
 		await storageRedisClient
 			.multi()
-			.hset(key, "g", newGeneration(), "ttl", 0)
+			.hset(key, "g", newGeneration(), "ttl", 0, "closed", 1)
 			.expire(key, POLICY_TTL_SECONDS)
 			.exec(),
 	);
@@ -608,14 +613,15 @@ export async function closeSharedSessions(projectId: string): Promise<number> {
  * sharing is off, never write past the retention, and their pinned contexts
  * are rebuilt. The retention is applied to the sessions already stored,
  * counted from each session's last request: one past it is deleted, the
- * others never live longer than it allows. Safe to repeat.
+ * others never live longer than it allows. Safe to repeat. Returns false,
+ * changing nothing, once the project's sessions are closed.
  */
 export async function saveSharedSessionPolicy(
 	projectId: string,
 	config: SharedSessionsConfig,
 	now = Date.now(),
-): Promise<void> {
-	await storageRedisClient.eval(
+): Promise<boolean> {
+	const saved = await storageRedisClient.eval(
 		SAVE_POLICY_SCRIPT,
 		2,
 		keys.projectIndex(projectId),
@@ -630,6 +636,7 @@ export async function saveSharedSessionPolicy(
 		config.scope,
 		config.enabled ? config.retentionDays * DAY_SECONDS : 0,
 	);
+	return saved === 1;
 }
 
 /** What makes a pinned context valid: it is rebuilt when either changes. */
