@@ -9,7 +9,7 @@ import {
 } from "@/utils/zdr-settings.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { cdb, db, eq, tables } from "@llmgateway/db";
+import { cdb, db, eq, sql, tables } from "@llmgateway/db";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { canManageProject } from "@llmgateway/shared/organization-roles";
 import {
@@ -20,9 +20,8 @@ import {
 	deleteSharedSession,
 	deleteSharedSessions,
 	getSharedSession,
-	invalidateSharedSessionContexts,
-	applySharedSessionRetention,
 	listSharedSessionSummaries,
+	saveSharedSessionPolicy,
 	sharedSessionAgentLabel,
 	type SharedSessionSummary,
 } from "@llmgateway/shared-sessions";
@@ -229,18 +228,20 @@ sharedSessions.openapi(
 			});
 		}
 		const previous = access.settings;
-		// Through the cached client, so the gateway's project row is evicted.
-		await cdb
-			.update(tables.project)
-			.set({ sharedSessions: settings })
-			.where(eq(tables.project.id, access.project.id));
-		// Both repeat safely, so saving again repairs a failed attempt. A change
-		// to who shares what has to drop every pinned context.
-		await invalidateSharedSessionContexts(access.project.id);
-		await applySharedSessionRetention(
-			access.project.id,
-			settings.retentionDays,
-		);
+		// One save at a time per project, so the stored sessions and the policy
+		// that requests in flight are held to follow the row written last.
+		await db.transaction(async (tx) => {
+			await tx.execute(
+				sql`SELECT pg_advisory_xact_lock(hashtext(${`shared-sessions:${access.project.id}`}))`,
+			);
+			// Through the cached client, so the gateway's project row is evicted.
+			await cdb
+				.update(tables.project)
+				.set({ sharedSessions: settings })
+				.where(eq(tables.project.id, access.project.id));
+			// Repeats safely, so saving again repairs a failed attempt.
+			await saveSharedSessionPolicy(access.project.id, settings);
+		});
 		await logAuditEvent({
 			organizationId: access.organization.id,
 			userId: access.user.id,

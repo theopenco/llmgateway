@@ -4,7 +4,7 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { storageRedisClient } from "@llmgateway/cache";
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 import {
 	analyzeConversation,
 	captureSharedSessionTurn,
@@ -277,6 +277,48 @@ describe("shared sessions", () => {
 		).toBe(200);
 		expect(await storageRedisClient.exists(key)).toBe(0);
 		expect((await listed()).sessions).toEqual([]);
+	});
+
+	test("turning sharing off stops a request still in flight from recording", async () => {
+		expect((await request("/settings", "PUT", enabled)).status).toBe(200);
+		expect(
+			(await request("/settings", "PUT", { ...enabled, enabled: false }))
+				.status,
+		).toBe(200);
+		// Started while sharing was on, finished after it was turned off.
+		await seedSession(me, "late", "Finished after it was turned off");
+		expect(
+			await storageRedisClient.keys(`shared_sessions:s:${projectId}:*`),
+		).toEqual([]);
+	});
+
+	test("a save waits for another save of the same project", async () => {
+		expect((await request("/settings", "PUT", enabled)).status).toBe(200);
+		const policyKey = `shared_sessions:policy:${projectId}`;
+		let pending: Promise<Response> | undefined;
+		await db.transaction(async (tx) => {
+			// Another save holds the project's lock.
+			await tx.execute(
+				sql`SELECT pg_advisory_xact_lock(hashtext(${`shared-sessions:${projectId}`}))`,
+			);
+			pending = Promise.resolve(
+				request("/settings", "PUT", { ...enabled, retentionDays: 1 }),
+			);
+			await new Promise((resolve) => {
+				setTimeout(resolve, 300);
+			});
+			// Nothing of the waiting save is written yet.
+			const [row] = await tx
+				.select({ sharedSessions: tables.project.sharedSessions })
+				.from(tables.project)
+				.where(eq(tables.project.id, projectId));
+			expect(row.sharedSessions?.retentionDays).toBe(30);
+			expect(await storageRedisClient.hget(policyKey, "ttl")).toBe(
+				String(30 * DAY),
+			);
+		});
+		expect((await pending)?.status).toBe(200);
+		expect(await storageRedisClient.hget(policyKey, "ttl")).toBe(String(DAY));
 	});
 
 	test("developers see their own sessions until the project shares them", async () => {
