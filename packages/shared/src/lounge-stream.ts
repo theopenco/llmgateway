@@ -139,3 +139,28 @@ export function withSseKeepalive(
 		},
 	});
 }
+
+export function endStreamOnError<T>(
+	stream: ReadableStream<T>,
+	toErrorChunk: (error: unknown) => T,
+): ReadableStream<T> {
+	const reader = stream.getReader();
+	return new ReadableStream<T>({
+		async pull(controller) {
+			try {
+				const { done, value } = await reader.read();
+				if (done) {
+					controller.close();
+					return;
+				}
+				controller.enqueue(value);
+			} catch (error) {
+				controller.enqueue(toErrorChunk(error));
+				controller.close();
+			}
+		},
+		cancel(reason) {
+			return reader.cancel(reason);
+		},
+	});
+}

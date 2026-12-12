@@ -79,10 +79,11 @@ beforeEach(() => {
 	});
 });
 
-function request(extra: Record<string, unknown> = {}) {
+function request(extra: Record<string, unknown> = {}, signal?: AbortSignal) {
 	return new Request("http://localhost/api/chat", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
+		signal,
 		body: JSON.stringify({
 			apiKey: "test-token",
 			model: "auto",
@@ -288,5 +289,68 @@ describe("Lounge connector chat", () => {
 		expect(response.status).toBe(400);
 		expect(await response.json()).toEqual({ error: "Invalid JSON body" });
 		expect(fixture.api).not.toHaveBeenCalled();
+	});
+});
+
+describe("Lounge chat stream failures", () => {
+	it("ends a reply whose upstream drops with an error event, not a broken response", async () => {
+		const parts = [
+			{ type: "text-start" as const, id: "answer" },
+			{ type: "text-delta" as const, id: "answer", delta: "Partial plan" },
+		];
+		fixture.model = new MockLanguageModelV4({
+			doStream: async () => ({
+				stream: new ReadableStream({
+					pull(controller) {
+						const part = parts.shift();
+						if (part) {
+							controller.enqueue(part);
+						} else {
+							controller.error(new TypeError("terminated"));
+						}
+					},
+				}),
+			}),
+		});
+		const response = await POST(request({ connector_ids: [] }));
+		const content = await response.text();
+		expect(content).toContain("Partial plan");
+		expect(content).toContain(
+			'"errorText":"The response was interrupted before it finished. Please try again."',
+		);
+		expect(content.trimEnd().endsWith("data: [DONE]")).toBe(true);
+	});
+
+	it("aborts the gateway request when the browser disconnects", async () => {
+		let upstreamSignal: AbortSignal | undefined;
+		fixture.model = new MockLanguageModelV4({
+			doStream: async ({ abortSignal }) => {
+				upstreamSignal = abortSignal;
+				return {
+					stream: new ReadableStream({
+						start(controller) {
+							controller.enqueue({ type: "text-start", id: "answer" });
+							controller.enqueue({
+								type: "text-delta",
+								id: "answer",
+								delta: "Thinking",
+							});
+						},
+					}),
+				};
+			},
+		});
+		const browser = new AbortController();
+		const response = await POST(request({ connector_ids: [] }, browser.signal));
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		let received = "";
+		while (!received.includes("Thinking")) {
+			const { value } = await reader.read();
+			received += decoder.decode(value, { stream: true });
+		}
+		browser.abort();
+		await reader.cancel();
+		expect(upstreamSignal?.aborted).toBe(true);
 	});
 });

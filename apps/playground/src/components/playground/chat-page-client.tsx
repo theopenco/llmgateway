@@ -114,6 +114,14 @@ function extractSourcePartsJson(parts: UIMessage["parts"]): string | undefined {
 	return sourceParts.length > 0 ? JSON.stringify(sourceParts) : undefined;
 }
 
+function hasAssistantOutput(message: UIMessage): boolean {
+	return message.parts.some((part) =>
+		part.type === "text" || part.type === "reasoning"
+			? part.text.trim().length > 0
+			: part.type !== "step-start",
+	);
+}
+
 function getFirstUserMessageText(
 	messages: { role: string; parts?: { type: string; text?: string }[] }[],
 ): string | null {
@@ -522,7 +530,7 @@ export default function ChatPageClient({
 		regenerate,
 		addToolApprovalResponse,
 	} = useChat({
-		onError: async (e) => {
+		onError: (e) => {
 			streamingChatIdRef.current = null;
 			isSendingRef.current = false;
 			errorOccurredRef.current = true;
@@ -534,28 +542,10 @@ export default function ChatPageClient({
 				: getErrorMessage(e);
 			setError(msg);
 			toast.error(msg);
-
-			// If it was a new chat and AI failed to respond, delete the chat
-			if (isNewChatRef.current && chatIdRef.current) {
-				try {
-					await deleteChat.mutateAsync({
-						params: { path: { id: chatIdRef.current } },
-					});
-					// Reset state
-					setCurrentChatId(null);
-					clearingChatRef.current = true;
-					chatIdRef.current = null;
-					setMessages([]);
-					isNewChatRef.current = false;
-				} catch (cleanupError) {
-					toast.error(
-						"Failed to cleanup chat: " + getErrorMessage(cleanupError),
-					);
-				}
-			}
 		},
-		onFinish: async ({ message, finishReason: reason }) => {
+		onFinish: async ({ message, finishReason: reason, isDisconnect }) => {
 			isSendingRef.current = false;
+			const newChatId = isNewChatRef.current ? chatIdRef.current : null;
 			isNewChatRef.current = false;
 
 			// Track finish reason for inline display
@@ -568,6 +558,21 @@ export default function ChatPageClient({
 			// If an error already occurred during streaming, skip saving the response
 			if (errorOccurredRef.current) {
 				errorOccurredRef.current = false;
+				if (newChatId && !isDisconnect && !hasAssistantOutput(message)) {
+					try {
+						await deleteChat.mutateAsync({
+							params: { path: { id: newChatId } },
+						});
+						setCurrentChatId(null);
+						clearingChatRef.current = true;
+						chatIdRef.current = null;
+						setMessages([]);
+					} catch (cleanupError) {
+						toast.error(
+							"Failed to cleanup chat: " + getErrorMessage(cleanupError),
+						);
+					}
+				}
 				return;
 			}
 			if (isTemporaryChat) {
