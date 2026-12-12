@@ -218,6 +218,15 @@ describe("getProviderEndpoint", () => {
 		).toBe(`${fullEndpoint}?region=eu`);
 	});
 
+	it("drops trailing slashes from a base URL before adding the path", () => {
+		expect(
+			getProviderEndpoint("custom", "https://api.example.com/", "custom"),
+		).toBe("https://api.example.com/v1/chat/completions");
+		expect(
+			getProviderEndpoint("custom", "https://api.example.com/llm//", "custom"),
+		).toBe("https://api.example.com/llm/v1/chat/completions");
+	});
+
 	it("honors an explicit OpenAI Chat Completions format", () => {
 		expect(getCustomEndpoint("openai-chat-completions")).toBe(
 			"https://carrier.example/api/v1/chat/completions",
