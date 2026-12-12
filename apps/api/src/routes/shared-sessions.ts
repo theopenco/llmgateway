@@ -9,7 +9,14 @@ import {
 } from "@/utils/zdr-settings.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { cdb, db, eq, sql, tables } from "@llmgateway/db";
+import {
+	db,
+	drizzleCache,
+	eq,
+	getTableName,
+	sql,
+	tables,
+} from "@llmgateway/db";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { canManageProject } from "@llmgateway/shared/organization-roles";
 import {
@@ -234,8 +241,7 @@ sharedSessions.openapi(
 			await tx.execute(
 				sql`SELECT pg_advisory_xact_lock(hashtext(${`shared-sessions:${access.project.id}`}))`,
 			);
-			// Through the cached client, so the gateway's project row is evicted.
-			await cdb
+			await tx
 				.update(tables.project)
 				.set({ sharedSessions: settings })
 				.where(eq(tables.project.id, access.project.id));
@@ -245,6 +251,8 @@ sharedSessions.openapi(
 				throw new HTTPException(404, { message: "Project not found" });
 			}
 		});
+		// Written through the plain client: evict the gateway's copy of the row.
+		await drizzleCache.onMutate({ tables: [getTableName(tables.project)] });
 		await logAuditEvent({
 			organizationId: access.organization.id,
 			userId: access.user.id,

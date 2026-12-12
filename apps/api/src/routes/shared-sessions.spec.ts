@@ -4,7 +4,7 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { storageRedisClient } from "@llmgateway/cache";
-import { db, eq, sql, tables } from "@llmgateway/db";
+import { db, eq, pool, sql, tables } from "@llmgateway/db";
 import {
 	analyzeConversation,
 	captureSharedSessionTurn,
@@ -332,6 +332,20 @@ describe("shared sessions", () => {
 		});
 		expect((await pending)?.status).toBe(200);
 		expect(await storageRedisClient.hget(policyKey, "ttl")).toBe(String(DAY));
+	});
+
+	test("a save holds one database connection", async () => {
+		// Every connection but one is busy, as under load.
+		const held = await Promise.all(
+			Array.from({ length: pool.options.max - 1 }, () => pool.connect()),
+		);
+		try {
+			expect((await request("/settings", "PUT", enabled)).status).toBe(200);
+		} finally {
+			for (const client of held) {
+				client.release();
+			}
+		}
 	});
 
 	test("developers see their own sessions until the project shares them", async () => {
