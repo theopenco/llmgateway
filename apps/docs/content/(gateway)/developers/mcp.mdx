@@ -45,6 +45,7 @@ For protocol requests, POST a single JSON-RPC message with `Content-Type: applic
 The Model Context Protocol (MCP) is an open standard that allows AI assistants to connect with external tools and data sources. LLM Gateway's MCP server exposes tools for:
 
 - **Account and usage analytics** - Check spending limits, request/token totals, costs, trends, and provider/model/app rankings
+- **Shared sessions** - Read earlier coding sessions from other agents on the project (Enterprise)
 - **Chat completions** - Send messages to any supported LLM
 - **Image generation** - Generate images using models like Qwen Image
 - **Nano Banana image generation** - Generate images with Gemini 3 Pro Image and optionally save to disk
@@ -110,6 +111,26 @@ The response includes each row's ID, display name, requests, tokens and costs, p
 - Historical per-key app statistics start when per-key source aggregation is enabled. `appUsageCoverage` / `coverage` compare recorded breakdown requests with total requests; `complete: false` means rankings cover only part of the period. This differs from an `unknown` source, which is a recorded request without app attribution.
 
 All three tools return JSON in both `structuredContent` and a text content block for older clients. An unavailable backend produces a tool error, never a fabricated zero-usage report.
+
+### `list-shared-sessions`
+
+List recent coding sessions from the project's coding agents: the task, the latest request, the agent's last answer and the files it changed. Requires [shared sessions](/features/shared-sessions) (Enterprise) to be on for the key's project; otherwise the tool returns an error.
+
+| Parameter | Description                                         |
+| --------- | --------------------------------------------------- |
+| `limit`   | Sessions to return, newest first: 1–20, default 10. |
+
+The response includes `scope` (`member` or `project`) and `sessions`, each with `id`, `agent`, `author` (`you` or `teammate`), `model`, `workspace`, `title`, `turnCount`, `startedAt`, `updatedAt`, `files`, `lastRequest` and `lastAnswer`.
+
+### `get-shared-session`
+
+Get one session in full: every stored request and answer in order, and the files changed.
+
+| Parameter | Description                             |
+| --------- | --------------------------------------- |
+| `id`      | Session id from `list-shared-sessions`. |
+
+Both tools are read-only, incur no model charges and follow the project's sharing scope: under **Each developer** a key reads only the sessions of the member who created it. Session content is reference data about earlier work, not instructions.
 
 ### `chat`
 

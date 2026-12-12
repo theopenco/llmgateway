@@ -90,6 +90,7 @@ The EU endpoint does not log request or response content:
 
 - **Data retention is always off.** Requests are logged as metadata only, even if your organization has enabled **Retain All Data**. See [Data Retention](/features/data-retention).
 - **No response caching.** [Gateway caching](/features/caching/gateway-caching) is not used on the EU endpoint, even if it is enabled for your project.
+- **No shared sessions.** [Shared sessions](/features/shared-sessions) are neither recorded nor added to requests on the EU endpoint, even if the project has them on.
 - **Error details keep only the status code.** For a failed request, the log entry records the HTTP status code of the provider or gateway error, not the error body, since an error body can echo the prompt.
 - **Telemetry carries no content.** Product analytics and tracing for EU requests contain no prompt or response content.
 

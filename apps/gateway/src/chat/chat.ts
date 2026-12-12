@@ -162,6 +162,12 @@ import {
 	getClientSafetyIdentifierParams,
 } from "@/lib/safety-identifier.js";
 import {
+	captureSharedSession,
+	prepareSharedSession,
+	resolveSharedSessionParticipation,
+	type PreparedSharedSession,
+} from "@/lib/shared-sessions.js";
+import {
 	createSmartRoutingSessionStore,
 	type SmartRoutingSessionStore,
 } from "@/lib/smart-routing-session.js";
@@ -314,12 +320,14 @@ import {
 	applyRoutingPreference,
 	type ResolvedRoutingConfig,
 } from "@llmgateway/shared/routing-config";
+import { SHARED_SESSIONS_RESPONSE_HEADER } from "@llmgateway/shared/shared-sessions";
 import {
 	DEFAULT_SMART_ROUTING_MODELS,
 	isSmartRoutingAvailable,
 	type RequestClassification,
 	type SmartRoutingEffort,
 } from "@llmgateway/shared/smart-routing";
+import { injectSharedSessionContext } from "@llmgateway/shared-sessions";
 
 import { completionsRequestSchema } from "./schemas/completions.js";
 import {
@@ -2605,7 +2613,13 @@ chat.openapi(completions, async (c) => {
 	// Set once smart routing resolves a sticky session, so every final log
 	// entry feeds the session's turn and cache tracking.
 	let smartRoutingSessionStore: SmartRoutingSessionStore | undefined;
+	// Filled once the request is known to belong to a shared coding-agent
+	// session, so its final log entry also records the session's turn.
+	const sharedSession: { prepared?: PreparedSharedSession } = {};
 	const insertLogEntry = async (logData: LogInsertData) => {
+		if (sharedSession.prepared && !logData.retried) {
+			captureSharedSession(sharedSession.prepared, logData);
+		}
 		if (smartRoutingSessionStore && !logData.retried) {
 			void trackPendingWork(
 				smartRoutingSessionStore.recordActivity({
@@ -8339,11 +8353,24 @@ chat.openapi(completions, async (c) => {
 	// a caller bypass the response cache (both read and write) without turning
 	// the project setting off.
 	const noCache = c.req.header("x-no-cache") === "true";
+	// Shared sessions (enterprise): set when this request takes part. Its
+	// answer draws on one member's earlier sessions, so it is neither cached
+	// nor replayed for another caller.
+	const sharedSessionsConfig = resolveSharedSessionParticipation({
+		organization,
+		project,
+		apiKey,
+		source,
+		sessionId,
+		hasFunctionTools: tools?.some((tool) => tool.type === "function") === true,
+		zeroDataRetentionEnabled: zeroDataRetentionEnabled || sponsoredOnboarding,
+	});
 	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
 		organization.devPlan !== "none" ||
 		noCache ||
 		zeroDataRetentionEnabled ||
+		sharedSessionsConfig !== null ||
 		isEuGatewayMode()
 			? false
 			: projectCachingEnabled;
@@ -9369,6 +9396,29 @@ chat.openapi(completions, async (c) => {
 		// retries stay on native mappings.
 		iamFilteredModelProviders = iamFilteredModelProviders.filter(
 			(p) => (p as ProviderModelMapping).webSearch === true,
+		);
+	}
+
+	// Shared sessions: a coding agent's session starts with the developer's
+	// earlier sessions from other agents. Added last, after every classifier
+	// and filter has read the caller's own messages.
+	sharedSession.prepared = await prepareSharedSession({
+		config: sharedSessionsConfig,
+		organizationId: project.organizationId,
+		apiKey,
+		source,
+		sessionId,
+		messages: messages as BaseMessage[],
+	});
+	const sharedContext = sharedSession.prepared?.context;
+	if (sharedContext) {
+		messages = injectSharedSessionContext(
+			messages as BaseMessage[],
+			sharedContext.text,
+		) as typeof messages;
+		c.header(
+			SHARED_SESSIONS_RESPONSE_HEADER,
+			String(sharedContext.sessionCount),
 		);
 	}
 

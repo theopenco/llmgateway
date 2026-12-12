@@ -46,6 +46,7 @@ import type {
 	NotificationCategory,
 } from "@llmgateway/shared/email-unsubscribe";
 import type { AlertAudience } from "@llmgateway/shared/organization-roles";
+import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 import type { SmartRoutingConfig } from "@llmgateway/shared/smart-routing";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import type z from "zod";
@@ -1786,6 +1787,9 @@ export const project = snakeCase.table(
 		// Per-project override of the organization's smart-routing configuration.
 		// Null = inherit the organization default.
 		smartRoutingConfig: json().$type<SmartRoutingConfig>(),
+		// Shared coding-agent sessions (enterprise). Null = never configured,
+		// which reads as disabled.
+		sharedSessions: json().$type<SharedSessionsConfig>(),
 		// Hard spend budget for the whole project, shaped like the API key
 		// limits. Spend is read from the per-key aggregates (api_key.usage and
 		// api_key_hourly_stats), so no usage counter lives on this row.
@@ -5206,6 +5210,9 @@ export const auditLogActions = [
 	"organization_skill.create",
 	"organization_skill.update",
 	"organization_skill.delete",
+	// Shared coding-agent sessions
+	"shared_sessions.update",
+	"shared_sessions.delete",
 	// Prompt management
 	"prompt.create",
 	"prompt.update",
@@ -5320,6 +5327,7 @@ export const auditLogResourceTypes = [
 	"custom_model",
 	"prompt",
 	"organization_skill",
+	"shared_session",
 	"notification_channel",
 	"compliance_alert",
 	"data_stream",

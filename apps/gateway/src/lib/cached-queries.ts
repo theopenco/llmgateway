@@ -17,7 +17,13 @@ import {
 } from "@/lib/eu-mode.js";
 
 import { narrowManagedKeysToRegion } from "@llmgateway/actions";
-import { swrWrap } from "@llmgateway/cache";
+import {
+	DbCircuitOpenError,
+	dbCircuitAllowsRequest,
+	recordDbFailure,
+	recordDbSuccess,
+	swrWrap,
+} from "@llmgateway/cache";
 import {
 	and,
 	asc,
@@ -29,6 +35,7 @@ import {
 	or,
 	sql,
 	cdb as db,
+	db as uncachedDb,
 	apiKey as apiKeyTable,
 	apiKeyHourlyStats as apiKeyHourlyStatsTable,
 	apiKeyIamRule as apiKeyIamRuleTable,
@@ -1855,6 +1862,79 @@ export async function memberHasEffectiveProjectAccess(
 	);
 }
 
+/** A Postgres read under the circuit breaker, with nothing to fall back on. */
+async function readFromPostgres<T>(read: () => Promise<T>): Promise<T> {
+	if (!dbCircuitAllowsRequest()) {
+		throw new DbCircuitOpenError();
+	}
+	try {
+		const value = await read();
+		recordDbSuccess();
+		return value;
+	} catch (error) {
+		recordDbFailure(error);
+		throw error;
+	}
+}
+
+/**
+ * The same authorization answered by Postgres alone, past the query cache
+ * and in one statement, so every grant is read from the same snapshot. Where
+ * {@link memberHasEffectiveProjectAccess} serves its last answer while
+ * Postgres is unavailable, this throws: for reads that must not rest on a
+ * grant that may since have been removed.
+ */
+export async function confirmMemberProjectAccess(
+	userId: string,
+	organizationId: string,
+	projectId: string,
+): Promise<boolean> {
+	const [membership] = await readFromPostgres(
+		async () =>
+			await uncachedDb
+				.select({
+					role: userOrganizationTable.role,
+					teamId: userOrganizationTable.teamId,
+					personalGrant: userProjectTable.id,
+					teamGrant: organizationTeamProjectTable.id,
+				})
+				.from(userOrganizationTable)
+				.leftJoin(
+					userProjectTable,
+					and(
+						eq(userProjectTable.userOrganizationId, userOrganizationTable.id),
+						eq(userProjectTable.projectId, projectId),
+					),
+				)
+				.leftJoin(
+					organizationTeamProjectTable,
+					and(
+						eq(
+							organizationTeamProjectTable.teamId,
+							userOrganizationTable.teamId,
+						),
+						eq(organizationTeamProjectTable.projectId, projectId),
+					),
+				)
+				.where(
+					and(
+						eq(userOrganizationTable.userId, userId),
+						eq(userOrganizationTable.organizationId, organizationId),
+					),
+				)
+				.limit(1),
+	);
+	if (!membership) {
+		return false;
+	}
+	if (!isProjectScopedRole(membership.role)) {
+		return true;
+	}
+	return (
+		membership.personalGrant !== null &&
+		(membership.teamId === null || membership.teamGrant !== null)
+	);
+}
 /**
  * Get the effective rate limits for an org/provider/model combination.
  *

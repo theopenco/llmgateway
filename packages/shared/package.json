@@ -204,6 +204,11 @@
 			"import": "./dist/smart-routing.js",
 			"default": "./dist/smart-routing.js"
 		},
+		"./shared-sessions": {
+			"types": "./dist/shared-sessions.d.ts",
+			"import": "./dist/shared-sessions.js",
+			"default": "./dist/shared-sessions.js"
+		},
 		"./smart-routing-policy": {
 			"types": "./dist/smart-routing-policy.d.ts",
 			"import": "./dist/smart-routing-policy.js",

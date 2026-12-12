@@ -1,4 +1,5 @@
 import {
+	ArrowRightLeft,
 	AudioLines,
 	Bell,
 	BookOpenText,
@@ -2058,6 +2059,68 @@ description: Review code changes against the team's standards.
 - Check correctness and error handling.
 - Explain the impact of each finding.
 - Suggest tests for important edge cases.`,
+		},
+	},
+	{
+		id: "shared-sessions",
+		slug: "shared-sessions",
+		title: "Shared Sessions",
+		subtitle: "Switch coding agents without starting over",
+		description:
+			"Coding agents continue each other's sessions: a new session starts with what the developer already did in another agent.",
+		longDescription:
+			"Every coding agent on a project already talks to the gateway. With shared sessions on, the gateway records what was asked, what the agent answered and which files it changed, and hands it to the next session, whichever agent runs it.",
+		icon: ArrowRightLeft,
+		category: "build",
+		docsPath: "/features/shared-sessions",
+		enterprise: true,
+		visual: {
+			kind: "flow",
+			source: "Claude Code session",
+			hub: "Shared sessions",
+			targets: [
+				{ label: "Codex", status: "active", note: "continues" },
+				{ label: "OpenCode", status: "active", note: "continues" },
+				{ label: "Cursor", status: "active", note: "continues" },
+			],
+			caption: "Switch agents, keep the context",
+		},
+		benefits: [
+			{
+				title: "No setup per agent",
+				description: "Same key, nothing to install.",
+			},
+			{
+				title: "Any API format",
+				description: "Messages, chat completions and Responses share.",
+			},
+			{
+				title: "Cache-friendly",
+				description: "Stable context keeps prompt caches warm.",
+			},
+			{
+				title: "Scoped",
+				description: "Per developer or per project, never across.",
+			},
+		],
+		useCases: [
+			{ title: "Switching agents", description: "Finish in another tool" },
+			{
+				title: "Plan, then build",
+				description: "Carry the plan across agents",
+			},
+			{ title: "Team handoffs", description: "Pick up a teammate's work" },
+		],
+		codeExample: {
+			title: "Added to a new session",
+			language: "xml",
+			code: `<shared_sessions>
+<session agent="Claude Code" author="you" workspace="/Users/dev/payments-api">
+Task: Add idempotency keys to the refunds endpoint
+Last answer: Refund requests now reject a reused Idempotency-Key...
+Files changed: src/refunds.ts, src/idempotency.ts
+</session>
+</shared_sessions>`,
 		},
 	},
 	{

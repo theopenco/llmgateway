@@ -27,11 +27,12 @@ LLM Gateway ships a hosted [Model Context Protocol](https://modelcontextprotocol
 
 ## What you get
 
-The MCP server exposes eight tools:
+The MCP server exposes ten tools:
 
 - **`get-account`** — inspect your connected account, project, access scope, and key spending limits
 - **`get-usage`** — get request/token totals, costs, trends, and your most-used provider, model, and coding app
 - **`get-usage-breakdown`** — rank providers, models, apps, or API keys by requests, cost, or tokens
+- **`list-shared-sessions`** / **`get-shared-session`** — read earlier coding sessions from other agents on the project (Enterprise, with [shared sessions](https://docs.llmgateway.io/features/shared-sessions) on)
 - **`chat`** — send messages to any supported LLM (`model`, `messages`, optional `temperature` / `max_tokens`)
 - **`generate-image`** — text-to-image with supported image models (`prompt`, optional `model`, `size`, `n`)
 - **`generate-nano-banana`** — image generation with the configured image model, with optional save-to-disk
