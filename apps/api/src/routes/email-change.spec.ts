@@ -6,7 +6,11 @@ import { createEmailVerificationToken } from "better-auth/api";
 import * as crypto from "better-auth/crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { apiAuth, redisClient } from "@/auth/config.js";
+import {
+	apiAuth,
+	getPasswordResetRecipientRateLimitKey,
+	redisClient,
+} from "@/auth/config.js";
 import { app } from "@/index.js";
 import {
 	getEmailChangeRateLimitKeys,
@@ -141,6 +145,17 @@ describe("email change confirmation", () => {
 		sendEmail.mockReset().mockResolvedValue();
 		checkIp.mockReset().mockResolvedValue(null);
 		cookie = await createTestUser();
+		// Cases request resets for these addresses; keep the hourly recipient
+		// cap from carrying over between them.
+		const resetKeys = [
+			"admin@example.com",
+			newEmail,
+			"unknown@example.com",
+		].map(getPasswordResetRecipientRateLimitKey);
+		await redisClient.del(...resetKeys);
+		for (const key of resetKeys) {
+			rateLimitKeys.add(key);
+		}
 	});
 
 	afterEach(async () => {
