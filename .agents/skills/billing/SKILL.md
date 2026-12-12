@@ -8,6 +8,7 @@ description: Organizations, plans, credits, and billing in LLM Gateway: org kind
 ## Money
 
 - Do all money, credit, and usage-threshold math with `Decimal` from `decimal.js`; convert DB decimal strings with `new Decimal(value ?? 0)`.
+- Refund-history replacement must cover each individual cumulative legacy row with verified succeeded Stripe refunds on its own payment intent. Never sum legacy snapshots or borrow another payment's evidence; preserve the entire payment on incomplete evidence.
 - Token extraction (`apps/gateway/src/chat/tools/extract-token-usage.ts`) treats completion tokens as including reasoning (it adds reasoning only when total = prompt + completion + reasoning shows it is separate); `calculateCosts` (`packages/actions/src/costs.ts`) bills completion, adding reasoning only when completion is missing, and reports `reasoningTokens` as detail. Verify a new reasoning provider's usage semantics live.
 
 ## Organization kinds and plans

@@ -4137,7 +4137,8 @@ export async function handleChargeRefunded(
 	const legacyRefund = await db.query.transaction.findFirst({
 		where: {
 			stripePaymentIntentId: { eq: payment_intent as string },
-			type: { eq: "credit_refund" },
+			// Backfills may have reclassified these as subscription_refund.
+			type: { in: ["credit_refund", "subscription_refund"] },
 			stripeRefundId: { isNull: true },
 		},
 		orderBy: { createdAt: "desc" },
@@ -4157,12 +4158,21 @@ export async function handleChargeRefunded(
 	);
 
 	// Only credit_topup purchases add to organization.credits, so only those
-	// refunds should deduct credits back. Dev plan, chat plan, and subscription
-	// refunds are recorded for revenue reporting only — those plans use virtual
+	// refunds should deduct credits back and be recorded as credit_refund. Dev
+	// plan, chat plan, and legacy subscription refunds are recorded as
+	// subscription_refund for revenue reporting only — those plans use virtual
 	// plan credits, and the subscription cancel/end webhooks handle the plan
 	// state changes separately.
 	const isCreditTopup = originalTransaction.type === "credit_topup";
 	const isEnterpriseFee = originalTransaction.type === "enterprise_license_fee";
+	// Enterprise license fees are not plans; their refunds stay credit_refund.
+	const refundType =
+		isCreditTopup || isEnterpriseFee ? "credit_refund" : "subscription_refund";
+	const refundLabel = isEnterpriseFee
+		? "Enterprise license fee refund"
+		: isCreditTopup
+			? "Credit refund"
+			: "Subscription refund";
 
 	// A delayed or retried event can arrive after later refunds on the same
 	// charge, so book every refund not yet recorded, oldest first, not only the
@@ -4197,7 +4207,7 @@ export async function handleChargeRefunded(
 				.insert(tables.transaction)
 				.values({
 					organizationId: originalTransaction.organizationId,
-					type: "credit_refund",
+					type: refundType,
 					amount: refundAmount.toString(),
 					creditAmount: creditRefundAmount.neg().toString(),
 					currency: originalTransaction.currency,
@@ -4206,7 +4216,7 @@ export async function handleChargeRefunded(
 					stripeRefundId: refund.id,
 					relatedTransactionId: originalTransaction.id,
 					refundReason: refund.reason ?? null,
-					description: `${isEnterpriseFee ? "Enterprise license fee refund" : "Credit refund"}: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`,
+					description: `${refundLabel}: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`,
 				})
 				.onConflictDoNothing({
 					target: tables.transaction.stripeRefundId,
