@@ -28,6 +28,7 @@ import {
 import { logger } from "@llmgateway/logger";
 import {
 	DEV_PLAN_RESET_PASS_PRICES,
+	buildRefundDescription,
 	getChatPlanCreditsLimit,
 	getDevPlanCreditsLimit,
 	getDevPlanRenewalCredits,
@@ -4206,7 +4207,14 @@ export async function handleChargeRefunded(
 					stripeRefundId: refund.id,
 					relatedTransactionId: originalTransaction.id,
 					refundReason: refund.reason ?? null,
-					description: `${isEnterpriseFee ? "Enterprise license fee refund" : "Credit refund"}: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`,
+					// Named after the refunded purchase; enterprise fees keep their own
+					// wording, which also carries a non-USD currency.
+					description: isEnterpriseFee
+						? `Enterprise license fee refund: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`
+						: buildRefundDescription(
+								refundAmount.toString(),
+								originalTransaction,
+							),
 				})
 				.onConflictDoNothing({
 					target: tables.transaction.stripeRefundId,
