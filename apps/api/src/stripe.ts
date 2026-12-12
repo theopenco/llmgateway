@@ -5358,8 +5358,12 @@ export async function handleInvoicePaymentSucceeded(event: {
 		// Record the renewal and apply it in one transaction. The invoice-id marker
 		// makes `handleInvoicePaymentSucceeded` return early on a Stripe retry, so
 		// committing the marker without the state update would strand the org
-		// `past_due` with a stale expiry, permanently — the
+		// `past_due` with a stale expiry and un-reset credits, permanently — the
 		// `subscription.updated` recovery that used to unstick it is gone.
+		// onConflictDoNothing on the unique stripeInvoiceId index makes the pair
+		// idempotent when Stripe's duplicate `invoice.paid` /
+		// `invoice.payment_succeeded` deliveries race past that early-return guard:
+		// only the insert winner applies the reset.
 		const renewal = await db.transaction(async (tx) => {
 			// The carry-over comes from the row as it is now, locked until the
 			// reset below: usage settled after the event's org snapshot, or between
@@ -5392,37 +5396,56 @@ export async function handleInvoicePaymentSucceeded(event: {
 					stripeInvoiceId: invoice.id,
 					description: `Dev Plan ${effectiveTier.toUpperCase()} renewed`,
 				})
+				.onConflictDoNothing({
+					target: tables.transaction.stripeInvoiceId,
+					where: sql`${tables.transaction.stripeInvoiceId} IS NOT NULL`,
+				})
 				.returning();
 
-			// Reset credits used and update billing cycle start. The limit becomes
-			// the tier's full allotment plus the capped carry-over, recomputed here
-			// from what the ended cycle left, so an earlier carry-over or upgrade
-			// rollover never outlives this renewal on its own. Persist the
-			// effective tier; a pending change is cleared when this renewal applied
-			// it, and kept when the invoice billed the old tier (it applies at the
-			// next renewal instead).
-			await tx
-				.update(tables.organization)
-				.set({
-					devPlan: effectiveTier,
-					devPlanPendingTier: remainingPendingTier,
-					devPlanCreditsLimit: creditsLimit.toString(),
-					devPlanCreditsUsed: "0",
-					devPlanPremiumCreditsUsed: "0",
-					devPlanPremiumWeekStart: new Date(),
-					devPlanDailyCreditsUsed: "0",
-					devPlanDayStart: null,
-					devPlanIncludedResetPassesUsed: 0,
-					devPlanBillingCycleStart: new Date(),
-					devPlanExpiresAt: renewedPeriodEnd ?? undefined,
-					devPlanCancelled: false,
-					subscriptionPaymentStatus: "current",
-				})
-				.where(eq(tables.organization.id, organizationId));
+			if (created) {
+				// Reset credits used and update billing cycle start. The limit
+				// becomes the tier's full allotment plus the capped carry-over,
+				// recomputed here from what the ended cycle left, so an earlier
+				// carry-over or upgrade rollover never outlives this renewal on its
+				// own. Persist the effective tier; a pending change is cleared when
+				// this renewal applied it, and kept when the invoice billed the old
+				// tier (it applies at the next renewal instead).
+				await tx
+					.update(tables.organization)
+					.set({
+						devPlan: effectiveTier,
+						devPlanPendingTier: remainingPendingTier,
+						devPlanCreditsLimit: creditsLimit.toString(),
+						devPlanCreditsUsed: "0",
+						devPlanPremiumCreditsUsed: "0",
+						devPlanPremiumWeekStart: new Date(),
+						devPlanDailyCreditsUsed: "0",
+						devPlanDayStart: null,
+						devPlanIncludedResetPassesUsed: 0,
+						devPlanBillingCycleStart: new Date(),
+						devPlanExpiresAt: renewedPeriodEnd ?? undefined,
+						devPlanCancelled: false,
+						subscriptionPaymentStatus: "current",
+					})
+					.where(eq(tables.organization.id, organizationId));
+			}
 
 			return { transaction: created, creditsLimit, rolloverCredits };
 		});
-		const { creditsLimit, rolloverCredits } = renewal;
+		const {
+			transaction: renewalTransaction,
+			creditsLimit,
+			rolloverCredits,
+		} = renewal;
+
+		// Row already existed (concurrent/duplicate event won the insert): the
+		// winning path reconciled state and emailed, so bail out here.
+		if (!renewalTransaction) {
+			logger.info(
+				`Skipping dev plan renewal for invoice ${invoice.id}: a concurrent delivery already recorded it`,
+			);
+			return;
+		}
 
 		logger.info(
 			`Dev plan ${effectiveTier} renewed for organization ${organizationId}, credits reset to 0/${creditsLimit} (${rolloverCredits} carried over)`,
@@ -5432,7 +5455,7 @@ export async function handleInvoicePaymentSucceeded(event: {
 			const billingDetails = await resolveDevPassBillingDetails(organization);
 			await generateAndEmailInvoice({
 				organizationId: organization.id,
-				invoiceNumber: renewal.transaction.id,
+				invoiceNumber: renewalTransaction.id,
 				invoiceDate: new Date(),
 				organizationName: organization.name,
 				...billingDetails,
