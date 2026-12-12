@@ -49,7 +49,9 @@ import {
 } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
 
-export const maxDuration = 300; // 5 minutes
+import type { ReasoningEffortOption } from "@/lib/fetch-models";
+
+export const maxDuration = 3600;
 
 interface PlaygroundMetadataFinishStepPart {
 	type: "finish-step";
@@ -268,7 +270,8 @@ interface ChatRequestBody {
 		moderation?: "auto" | "low";
 		n?: number;
 	};
-	reasoning_effort?: "minimal" | "low" | "medium" | "high";
+	reasoning_effort?: ReasoningEffortOption;
+	service_tier?: "priority";
 	web_search?: boolean;
 	connector_ids?: LoungeConnectorId[];
 	is_image_gen?: boolean;
@@ -318,6 +321,7 @@ export async function POST(req: Request) {
 		provider,
 		image_config,
 		reasoning_effort,
+		service_tier,
 		web_search,
 		connector_ids,
 		is_image_gen,
@@ -348,6 +352,13 @@ export async function POST(req: Request) {
 			JSON.stringify({ error: "Invalid skill_instructions" }),
 			{ status: 400 },
 		);
+	}
+
+	if (
+		service_tier !== undefined &&
+		(service_tier !== "priority" || is_image_gen)
+	) {
+		return Response.json({ error: "Invalid service_tier" }, { status: 400 });
 	}
 
 	if (project_id !== undefined && typeof project_id !== "string") {
@@ -433,6 +444,7 @@ export async function POST(req: Request) {
 			...(noFallbackHeader ? { "x-no-fallback": noFallbackHeader } : {}),
 		},
 		extraBody: {
+			...(service_tier && { service_tier }),
 			reasoning_effort,
 			image_config,
 			web_search,

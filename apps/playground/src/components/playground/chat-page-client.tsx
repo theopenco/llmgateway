@@ -57,6 +57,8 @@ import { shouldDisableFallback } from "@/lib/no-fallback";
 import { parseStoredImages } from "@/lib/stored-parts";
 import { getErrorMessage } from "@/lib/utils";
 
+import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
+import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type {
@@ -66,7 +68,7 @@ import type {
 	ReasoningEffortOption,
 } from "@/lib/fetch-models";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
-import type { UIMessage } from "ai";
+import type { UIMessage, ChatOnFinishCallback } from "ai";
 
 // Opened on demand only; lazy loading keeps the Stripe top-up dialog and
 // @stripe/react-stripe-js out of the page's initial bundle. It renders
@@ -373,6 +375,89 @@ function getSelectedReasoningEfforts(info: SelectedModelInfo | null) {
 	return getReasoningEffortOptions(info.mapping ? [info.mapping] : []);
 }
 
+function useResponseSpeed(
+	selectedModel: string,
+	info: SelectedModelInfo | null,
+	chatId: string | null,
+) {
+	const [fastModel, setFastModel] = useState<string | null>(null);
+	const previousChatId = useRef(chatId);
+	useEffect(() => {
+		if (previousChatId.current && previousChatId.current !== chatId) {
+			setFastModel(null);
+		}
+		previousChatId.current = chatId;
+	}, [chatId]);
+	useEffect(() => {
+		setFastModel(null);
+	}, [selectedModel]);
+	if (
+		!info ||
+		info.def.output?.includes("image") ||
+		info.def.output?.includes("ocr")
+	) {
+		return undefined;
+	}
+	const { region } = parseModelSelectorValue(selectedModel);
+	const supportsFast = info.def.mappings.some(
+		(mapping) =>
+			(!info.providerId || mapping === info.mapping) &&
+			(!region || mapping.region === region) &&
+			mapping.status === "active" &&
+			!isMappingDeactivated(mapping) &&
+			mapping.serviceTiers?.includes("priority"),
+	);
+	return supportsFast
+		? {
+				fast: fastModel === selectedModel,
+				setFast: (enabled: boolean) =>
+					setFastModel(enabled ? selectedModel : null),
+			}
+		: undefined;
+}
+
+type ChatFinish = Parameters<ChatOnFinishCallback<UIMessage>>[0];
+
+function useLoungeChat({
+	onError,
+	onFinish,
+}: {
+	onError: (error: Error) => void;
+	onFinish: (result: ChatFinish, interrupted: boolean) => void;
+}) {
+	const failure = useRef<Error | null>(null);
+	const [interruptedId, setInterruptedId] = useState<string | null>(null);
+	const chat = useChat({
+		onError: (error) => {
+			failure.current = error;
+		},
+		onFinish: (result) => {
+			const error = failure.current;
+			failure.current = null;
+			const interrupted =
+				!result.isAbort &&
+				(result.isDisconnect ||
+					(error instanceof TypeError && /load failed/i.test(error.message)) ||
+					error?.message === LOUNGE_STREAM_INTERRUPTED_MESSAGE ||
+					(!result.isError && result.finishReason === undefined));
+			setInterruptedId(
+				interrupted ? (result.messages.at(-1)?.id ?? null) : null,
+			);
+			if (error && !interrupted) {
+				onError(error);
+			}
+			onFinish(result, interrupted);
+		},
+	});
+	return {
+		...chat,
+		interrupted:
+			interruptedId === chat.messages.at(-1)?.id &&
+			chat.status !== "submitted" &&
+			chat.status !== "streaming",
+	};
+}
+
 export default function ChatPageClient({
 	initiallySignedOut = false,
 	models,
@@ -508,7 +593,6 @@ export default function ChatPageClient({
 	// delete, 404 recovery). Lets the model-sync effect distinguish "we just
 	// cleared a chat" from "we are navigating to a chat from blank state".
 	const clearingChatRef = useRef(false);
-	const errorOccurredRef = useRef(false);
 	const isSendingRef = useRef(false);
 	const panelIdCounterRef = useRef(1);
 	// Flag to indicate we should clear messages on next URL change (set by handleChatSelect)
@@ -529,11 +613,9 @@ export default function ChatPageClient({
 		stop,
 		regenerate,
 		addToolApprovalResponse,
-	} = useChat({
+		interrupted,
+	} = useLoungeChat({
 		onError: (e) => {
-			streamingChatIdRef.current = null;
-			isSendingRef.current = false;
-			errorOccurredRef.current = true;
 			const msg = selectedOrganization
 				? organizationCreditErrorMessage(
 						getErrorMessage(e),
@@ -543,10 +625,18 @@ export default function ChatPageClient({
 			setError(msg);
 			toast.error(msg);
 		},
-		onFinish: async ({ message, finishReason: reason, isDisconnect }) => {
+		onFinish: async (result, interrupted) => {
+			const { message, finishReason: reason, isError } = result;
+			const chatId = streamingChatIdRef.current;
+			streamingChatIdRef.current = null;
 			isSendingRef.current = false;
-			const newChatId = isNewChatRef.current ? chatIdRef.current : null;
+			const newChatId = isNewChatRef.current ? chatId : null;
 			isNewChatRef.current = false;
+
+			if (interrupted) {
+				setFinishReason(null);
+				return;
+			}
 
 			// Track finish reason for inline display
 			if (reason && reason !== "stop" && reason !== "tool-calls") {
@@ -556,17 +646,18 @@ export default function ChatPageClient({
 			}
 
 			// If an error already occurred during streaming, skip saving the response
-			if (errorOccurredRef.current) {
-				errorOccurredRef.current = false;
-				if (newChatId && !isDisconnect && !hasAssistantOutput(message)) {
+			if (isError) {
+				if (newChatId && !hasAssistantOutput(message)) {
 					try {
 						await deleteChat.mutateAsync({
 							params: { path: { id: newChatId } },
 						});
-						setCurrentChatId(null);
-						clearingChatRef.current = true;
-						chatIdRef.current = null;
-						setMessages([]);
+						if (chatIdRef.current === newChatId) {
+							setCurrentChatId(null);
+							clearingChatRef.current = true;
+							chatIdRef.current = null;
+							setMessages([]);
+						}
 					} catch (cleanupError) {
 						toast.error(
 							"Failed to cleanup chat: " + getErrorMessage(cleanupError),
@@ -578,12 +669,6 @@ export default function ChatPageClient({
 			if (isTemporaryChat) {
 				return;
 			}
-
-			// Use the chat ID captured at stream-start. This ref is set before
-			// sendMessage is called so it's always available here, even if the
-			// user navigated to a different chat while the stream was running.
-			const chatId = streamingChatIdRef.current;
-			streamingChatIdRef.current = null;
 
 			if (!chatId) {
 				toast.error(
@@ -731,6 +816,12 @@ export default function ChatPageClient({
 		[models, selectedModel],
 	);
 
+	const speed = useResponseSpeed(
+		selectedModel,
+		selectedModelInfo,
+		currentChatId,
+	);
+	const fast = speed?.fast;
 	const supportsImages = hasCapability(selectedModelInfo, "vision");
 
 	const supportsAudio = useMemo(() => {
@@ -825,6 +916,7 @@ export default function ChatPageClient({
 					...(options?.body ?? {}),
 					model: selectedModel,
 					...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+					...(fast && { service_tier: "priority" }),
 					...(imageConfig ? { image_config: imageConfig } : {}),
 					...(useImageGen ? { is_image_gen: true } : {}),
 					...(webSearchEnabled && supportsWebSearch
@@ -848,6 +940,7 @@ export default function ChatPageClient({
 		},
 		[
 			reasoningEffort,
+			fast,
 			supportsImageGen,
 			supportsImages,
 			imageAspectRatio,
@@ -964,7 +1057,7 @@ export default function ChatPageClient({
 	const sidebarRef = useRef<ChatSidebarHandle | null>(null);
 
 	// Chat API hooks
-	const createChat = useCreateChat();
+	const createChat = useCreateChat({ silent: true });
 	const addMessage = useAddMessage();
 	const api = useApi();
 	const { data: chatPlanStatus } = api.useQuery(
@@ -1022,6 +1115,8 @@ export default function ChatPageClient({
 			if (chatIdRef.current) {
 				persistChatSettings(chatIdRef.current);
 			}
+			setError(null);
+			setFinishReason(null);
 			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
 		},
 		[regenerate, buildRequestOptions, persistChatSettings],
@@ -1413,7 +1508,6 @@ export default function ChatPageClient({
 				has_documents: !!documents?.length,
 				web_search: webSearchEnabled,
 			});
-			errorOccurredRef.current = false;
 			if (isTemporaryChat) {
 				isNewChatRef.current = false;
 				setIsLoading(false);
@@ -1729,7 +1823,6 @@ export default function ChatPageClient({
 		const audios = getAudiosForStorage(message);
 		setError(null);
 		setFinishReason(null);
-		errorOccurredRef.current = false;
 		isSendingRef.current = true;
 		loadedChatIdRef.current = chatId;
 		streamingChatIdRef.current = chatId;
@@ -1770,6 +1863,7 @@ export default function ChatPageClient({
 
 	const clearMessages = () => {
 		void stop();
+		speed?.setFast(false);
 		setError(null);
 		setFinishReason(null);
 		shouldClearMessagesRef.current = true;
@@ -1810,6 +1904,7 @@ export default function ChatPageClient({
 
 	const handleNewChat = async () => {
 		void stop();
+		speed?.setFast(false);
 		setIsLoading(true);
 		setError(null);
 		setFinishReason(null);
@@ -1851,6 +1946,7 @@ export default function ChatPageClient({
 
 	const handleChatSelect = (chatId: string) => {
 		void stop();
+		speed?.setFast(false);
 		setError(null);
 		setFinishReason(null);
 		shouldClearMessagesRef.current = true; // Request message clear on URL change
@@ -2289,6 +2385,7 @@ export default function ChatPageClient({
 											status={status}
 											stop={stop}
 											regenerate={regenerateWithHeaders}
+											speed={speed}
 											reasoningEffort={reasoningEffort}
 											setReasoningEffort={setReasoningEffort}
 											supportsReasoning={supportsReasoning}
@@ -2313,6 +2410,7 @@ export default function ChatPageClient({
 											onOcrMessage={handleOcrMessage}
 											ocrPending={ocrPending}
 											isLoading={isLoading || isChatLoading}
+											interrupted={interrupted}
 											error={error}
 											finishReason={finishReason}
 											isTemporaryChat={isTemporaryChat}
@@ -2353,6 +2451,7 @@ export default function ChatPageClient({
 										status={status}
 										stop={stop}
 										regenerate={regenerateWithHeaders}
+										speed={speed}
 										reasoningEffort={reasoningEffort}
 										setReasoningEffort={setReasoningEffort}
 										supportsReasoning={supportsReasoning}
@@ -2381,6 +2480,7 @@ export default function ChatPageClient({
 										onOcrMessage={handleOcrMessage}
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatLoading}
+										interrupted={interrupted}
 										error={error}
 										finishReason={finishReason}
 										floatingInput
@@ -2690,55 +2790,66 @@ function ExtraChatPanel({
 		],
 	);
 
-	const { messages, setMessages, sendMessage, status, stop, regenerate } =
-		useChat({
-			onError: async (e) => {
-				const msg = organizationRole
-					? organizationCreditErrorMessage(getErrorMessage(e), organizationRole)
-					: getErrorMessage(e);
-				toast.error(msg);
-			},
-			onFinish: async ({ message }) => {
-				const chatId = comparisonChatIdRef.current;
-				if (!chatId) {
-					return;
-				}
+	const {
+		messages,
+		setMessages,
+		sendMessage,
+		status,
+		stop,
+		regenerate,
+		interrupted,
+	} = useLoungeChat({
+		onError: (e) => {
+			const msg = organizationRole
+				? organizationCreditErrorMessage(getErrorMessage(e), organizationRole)
+				: getErrorMessage(e);
+			toast.error(msg);
+		},
+		onFinish: async (result, interrupted) => {
+			const { message } = result;
+			if (interrupted || result.isError) {
+				return;
+			}
+			const chatId = comparisonChatIdRef.current;
+			if (!chatId) {
+				return;
+			}
 
-				const textContent = message.parts
-					.filter((p) => p.type === "text")
-					.map((p) => p.text)
-					.join("");
+			const textContent = message.parts
+				.filter((p) => p.type === "text")
+				.map((p) => p.text)
+				.join("");
 
-				const reasoningContent = message.parts
-					.filter((p) => p.type === "reasoning")
-					.map((p) => p.text)
-					.join("");
+			const reasoningContent = message.parts
+				.filter((p) => p.type === "reasoning")
+				.map((p) => p.text)
+				.join("");
 
-				const toolParts = message.parts.filter(isToolPart);
-				const metadata = parsePlaygroundMessageMetadata(message.metadata);
+			const toolParts = message.parts.filter(isToolPart);
+			const metadata = parsePlaygroundMessageMetadata(message.metadata);
 
-				const bodyToSave = {
-					id: message.id,
-					role: "assistant" as const,
-					content: textContent || undefined,
-					reasoning: reasoningContent || undefined,
-					tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
-					sources: extractSourcePartsJson(message.parts),
-					...(metadata ? { metadata } : {}),
-				};
+			const bodyToSave = {
+				id: message.id,
+				role: "assistant" as const,
+				content: textContent || undefined,
+				reasoning: reasoningContent || undefined,
+				tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
+				sources: extractSourcePartsJson(message.parts),
+				...(metadata ? { metadata } : {}),
+			};
 
-				try {
-					await addMessage.mutateAsync({
-						params: { path: { id: chatId } },
-						body: bodyToSave,
-					});
-				} catch (error) {
-					toast.error(
-						`Failed to save comparison response: ${getErrorMessage(error)}`,
-					);
-				}
-			},
-		});
+			try {
+				await addMessage.mutateAsync({
+					params: { path: { id: chatId } },
+					body: bodyToSave,
+				});
+			} catch (error) {
+				toast.error(
+					`Failed to save comparison response: ${getErrorMessage(error)}`,
+				);
+			}
+		},
+	});
 
 	const handleForkComparisonChat = useCallback(async () => {
 		if (
@@ -2773,6 +2884,12 @@ function ExtraChatPanel({
 		[models, selectedModel],
 	);
 
+	const speed = useResponseSpeed(
+		selectedModel,
+		selectedModelInfo,
+		comparisonChatId,
+	);
+	const fast = speed?.fast;
 	const supportsImages = hasCapability(selectedModelInfo, "vision");
 
 	const supportsImageGen = !!selectedModelInfo?.def.output?.includes("image");
@@ -2919,6 +3036,7 @@ function ExtraChatPanel({
 					...(options?.body ?? {}),
 					model: selectedModel,
 					...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+					...(fast && { service_tier: "priority" }),
 					...(imageConfig ? { image_config: imageConfig } : {}),
 					...(useImageGen ? { is_image_gen: true } : {}),
 					...(webSearchEnabled && supportsWebSearch
@@ -2937,6 +3055,7 @@ function ExtraChatPanel({
 		},
 		[
 			reasoningEffort,
+			fast,
 			supportsImageGen,
 			supportsImages,
 			imageAspectRatio,
@@ -3195,6 +3314,7 @@ function ExtraChatPanel({
 					status={status}
 					stop={stop}
 					regenerate={regenerateWithHeaders}
+					speed={speed}
 					reasoningEffort={reasoningEffort}
 					setReasoningEffort={setReasoningEffort}
 					supportsReasoning={supportsReasoning}
@@ -3225,7 +3345,7 @@ function ExtraChatPanel({
 					}
 					isForkingChat={forkChatMutation.isPending}
 					isLoading={isParentLoading && messages.length === 0}
-					error={null}
+					interrupted={interrupted}
 					activeSkills={
 						syncInput && syncedActiveSkills ? syncedActiveSkills : activeSkills
 					}
