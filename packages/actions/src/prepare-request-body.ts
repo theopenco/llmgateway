@@ -2886,10 +2886,13 @@ export async function prepareRequestBody(
 	// or not, so it gets the backfill on all assistant turns.
 	const isDeepseekV4 = usedInternalModel.startsWith("deepseek-v4");
 	const isReflectionBeam = usedInternalModel.startsWith("beam-");
+	const isMiniMaxM4 =
+		usedProvider === "minimax" && usedInternalModel === "minimax-m4";
 	if (
 		usedProvider === "deepseek" ||
 		usedProvider === "moonshot" ||
 		isDeepseekV4 ||
+		isMiniMaxM4 ||
 		isReflectionBeam
 	) {
 		const fallback = usedProvider === "deepseek" ? "" : " ";
@@ -2913,6 +2916,11 @@ export async function prepareRequestBody(
 					m.tool_calls.length === 0)
 			) {
 				return m;
+			}
+			// M4's adaptive thinking can omit reasoning on a tool call. Replay
+			// the actual reasoning when present and leave those turns alone.
+			if (isMiniMaxM4 && !reasoning) {
+				return rest;
 			}
 			return { ...rest, reasoning_content: reasoning || fallback };
 		});
@@ -3928,15 +3936,17 @@ export async function prepareRequestBody(
 				requestBody.response_format = response_format;
 			}
 
-			applySamplingParams(requestBody);
-			if (supportsReasoning) {
+			applySamplingParams(requestBody, {
+				maxTokensField: isMiniMaxM4 ? "max_completion_tokens" : "max_tokens",
+			});
+			if (supportsReasoning && !isMiniMaxM4) {
 				requestBody.extra_body = {
 					...(requestBody.extra_body ?? {}),
 					reasoning_split: true,
 				};
 			}
 			// Mappings listing `reasoning_effort` in supportedParameters
-			// (MiniMax-M3.1-Flash) take a graduated effort and reject disabling
+			// (MiniMax-M4 and MiniMax-M3.1-Flash) take a graduated effort and reject disabling
 			// thinking, so none/minimal collapse onto the lowest declared tier.
 			// The older thinking models ignore `reasoning_effort` and take a
 			// binary `thinking` parameter (`{ type: "adaptive" | "disabled" }`)

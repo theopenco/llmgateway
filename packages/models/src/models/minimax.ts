@@ -2,6 +2,43 @@ import type { ModelDefinition } from "@/models.js";
 
 export const minimaxModels = [
 	{
+		id: "minimax-m4",
+		name: "MiniMax M4",
+		description:
+			"MiniMax M4 is a multimodal reasoning model for long-context coding and tool use with a 1M token context window and tunable thinking depth.",
+		family: "minimax",
+		releasedAt: new Date("2026-12-03"),
+		providers: [
+			{
+				providerId: "minimax",
+				externalId: "MiniMax-M4",
+				inputPrice: "0.8e-6",
+				cachedInputPrice: "0.05e-6",
+				outputPrice: "3.1e-6",
+				requestPrice: "0",
+				contextSize: 1000000,
+				maxOutput: 262144,
+				streaming: true,
+				reasoning: true,
+				reasoningOutput: "omit",
+				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto"],
+				jsonOutput: false,
+				supportedParameters: [
+					"messages",
+					"model",
+					"stream",
+					"max_tokens",
+					"tools",
+					"tool_choice",
+					"reasoning_effort",
+				],
+			},
+		],
+	},
+	{
 		id: "minimax-m3.1-flash",
 		name: "MiniMax M3.1 Flash",
 		description:
