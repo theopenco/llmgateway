@@ -1,0 +1,5 @@
+!*.json
+# Commit only each suite's summary; run dirs and the key-usage ledger stay local.
+results/*/*
+!results/*/summary.json
+!results/*/summary.md
