@@ -4,6 +4,7 @@
 		"coding-agents",
 		"model-categories",
 		"reset-passes",
-		"payg-overflow"
+		"payg-overflow",
+		"eu-endpoint"
 	]
 }

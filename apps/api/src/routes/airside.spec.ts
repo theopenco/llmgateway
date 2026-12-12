@@ -9,6 +9,8 @@ import * as emailUtils from "@/utils/email.js";
 
 import {
 	encryptProviderKeyForStorage,
+	IMAGE_URL_PROBE,
+	INLINE_IMAGE_PROBE,
 	readProviderKey,
 	openAirsideInference,
 	signAirsideInferenceResponse,
@@ -31,6 +33,8 @@ import {
 	type ToolChoiceMode,
 	type WebSearchFormat,
 } from "@llmgateway/models";
+
+import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 
 // Website verification resolves a real TXT record; the zone under test is
 // this map. An unlisted name behaves like NXDOMAIN, which is what an
@@ -230,7 +234,7 @@ async function createModel(
 	overrides: Record<string, unknown> = {},
 	verifiedPromptCaching?: boolean,
 ) {
-	const { providerApiKey, ...metadata } = overrides;
+	const { providerApiKey, proofChecks, ...metadata } = overrides;
 	const body: Record<string, unknown> = {
 		providerCompanyId,
 		providerId: "mistral",
@@ -303,6 +307,7 @@ async function createModel(
 				label: "Post-quantum TLS",
 				status: "passed" as const,
 			},
+			...((proofChecks as ProviderModelVerificationCheck[] | undefined) ?? []),
 		],
 		status: "passed" as const,
 		completedAt: new Date(),
@@ -890,6 +895,19 @@ describe("airside provider portal", () => {
 		);
 		expect(queued.status).toBe(400);
 		expect((await queued.json()).message).toContain("mistral-large-3");
+	});
+
+	it("rejects listings named after a virtual model alias", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+
+		const listed = await createModel(cookie, company.id, {
+			modelName: "deepseek-v4.1-flash-latest",
+		});
+		expect(listed.status).toBe(400);
+		expect((await listed.json()).message).toContain("deepseek-v4.1-flash-1017");
 	});
 
 	it("requires a verified email for company creation", async () => {
@@ -1672,6 +1690,46 @@ describe("airside provider portal", () => {
 			modelName: "mistral-large-3",
 		});
 	});
+
+	it.each([
+		{ urlProbe: "failed" as const, declared: false, inlines: true },
+		{ urlProbe: "passed" as const, declared: false, inlines: false },
+		{ urlProbe: "passed" as const, declared: true, inlines: true },
+	])(
+		"registers inline images from the preflight (URL probe $urlProbe, declared $declared)",
+		async ({ urlProbe, declared, inlines }) => {
+			await setUserEmail("ops@mistral.ai");
+			const company = await createCompany(cookie);
+			await claimProvider(cookie, company.id);
+			await activateClaim();
+			const created = await createModel(cookie, company.id, {
+				vision: true,
+				requiresBase64Images: declared,
+				proofChecks: [
+					{
+						id: "vision",
+						label: "Vision input",
+						status: "passed",
+						probes: [
+							{ label: INLINE_IMAGE_PROBE, status: "passed" },
+							{ label: IMAGE_URL_PROBE, status: urlProbe },
+						],
+					},
+				],
+			});
+			expect(created.status).toBe(201);
+			const { model } = await created.json();
+			expect(model.requiresBase64Images).toBe(inlines);
+
+			// The carrier can turn it off after a run that proved image URLs.
+			const patched = await app.request(
+				`/airside/models/${model.id}`,
+				json(cookie, { requiresBase64Images: false }, "PATCH"),
+			);
+			expect(patched.status).toBe(200);
+			expect((await patched.json()).model.requiresBase64Images).toBe(false);
+		},
+	);
 
 	it("requires a passing preflight to widen a listing or relist it", async () => {
 		await setUserEmail("ops@mistral.ai");
@@ -7282,6 +7340,18 @@ describe("airside provider portal", () => {
 			json(cookie, { email: "one-too-many@mistral.ai" }),
 		);
 		expect(overflow.status).toBe(400);
+
+		// Members see the pending count but not invitee emails.
+		const memberCrew = await app.request(
+			`/airside/companies/${company.id}/members`,
+			{ headers: { Cookie: teammateCookie } },
+		);
+		expect(memberCrew.status).toBe(200);
+		const memberCrewBody = await memberCrew.json();
+		expect(memberCrewBody.viewerRole).toBe("member");
+		expect(memberCrewBody.invites).toEqual([]);
+		expect(memberCrewBody.pendingInviteCount).toBe(7);
+		expect(JSON.stringify(memberCrewBody)).not.toContain("crew0@mistral.ai");
 
 		// Owners can revoke pending invites and remove members — not owners.
 		const crewNow = await app.request(

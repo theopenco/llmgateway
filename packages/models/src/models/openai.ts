@@ -715,6 +715,7 @@ export const openaiModels = [
 		description:
 			"Open-source 120B parameter model with reasoning capabilities via Groq inference.",
 		family: "openai",
+		openWeights: true,
 		releasedAt: new Date("2025-08-05"),
 		providers: [
 			{
@@ -795,6 +796,7 @@ export const openaiModels = [
 			{
 				providerId: "together-ai",
 				externalId: "openai/gpt-oss-120b",
+				deactivatedAt: new Date("2026-12-09"),
 				inputPrice: "0.15e-6",
 				outputPrice: "0.6e-6",
 				requestPrice: "0",
@@ -894,6 +896,7 @@ export const openaiModels = [
 		description:
 			"Lightweight open-source 20B model with reasoning support for efficient inference.",
 		family: "openai",
+		openWeights: true,
 		releasedAt: new Date("2025-08-05"),
 		providers: [
 			{
@@ -4161,6 +4164,68 @@ export const openaiModels = [
 		],
 	},
 	{
+		id: "gpt-6.3-astra",
+		name: "GPT-6.3 Astra",
+		description:
+			"OpenAI's flagship reasoning model for complex coding, visual design, and research.",
+		family: "openai",
+		releasedAt: new Date("2026-12-11"),
+		providers: [
+			{
+				providerId: "openai",
+				externalId: "gpt-6.3-astra",
+				serviceTiers: ["priority"],
+				serviceTierMultipliers: { priority: 2 },
+				inputPrice: "8.0e-6",
+				outputPrice: "40.0e-6",
+				cachedInputPrice: "0.4e-6",
+				cacheWriteInputPrice: "10.0e-6",
+				pricingTiers: [
+					{
+						name: "Up to 272K",
+						upToTokens: 272000,
+						inputPrice: "8.0e-6",
+						outputPrice: "40.0e-6",
+						cachedInputPrice: "0.4e-6",
+						cacheWriteInputPrice: "10.0e-6",
+					},
+					{
+						name: "Over 272K",
+						upToTokens: Infinity,
+						inputPrice: "16.0e-6",
+						outputPrice: "60.0e-6",
+						cachedInputPrice: "0.8e-6",
+						cacheWriteInputPrice: "20.0e-6",
+					},
+				],
+				requestPrice: "0",
+				contextSize: 1050000,
+				maxOutput: 128000,
+				streaming: true,
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				webSearch: true,
+				webSearchPrice: "0.01",
+				reasoning: true,
+				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+				reasoningModes: ["standard"],
+				reasoningOutput: "omit",
+				verbosity: true,
+				supportsResponsesApi: true,
+				jsonOutputSchema: true,
+				supportedParameters: [
+					"max_tokens",
+					"response_format",
+					"verbosity",
+					"tools",
+					"tool_choice",
+				],
+				jsonOutput: true,
+			},
+		],
+	},
+	{
 		id: "gpt-6-luna",
 		name: "GPT-6 Luna",
 		description:
@@ -5541,7 +5606,7 @@ export const openaiModels = [
 		description:
 			"Cost-efficient token-metered OpenAI speech-to-text model. Used as the default input-audio transcription model for realtime sessions on the gateway's /v1/realtime WebSocket endpoint.",
 		family: "openai",
-		output: ["text"],
+		output: ["transcription"],
 		stability: "beta",
 		releasedAt: new Date("2025-03-20"),
 		providers: [
@@ -5590,7 +5655,7 @@ export const openaiModels = [
 		description:
 			"Token-metered OpenAI speech-to-text model. Used as the input-audio transcription model for realtime sessions on the gateway's /v1/realtime WebSocket endpoint.",
 		family: "openai",
-		output: ["text"],
+		output: ["transcription"],
 		stability: "beta",
 		releasedAt: new Date("2025-03-20"),
 		providers: [
@@ -5639,7 +5704,7 @@ export const openaiModels = [
 		description:
 			"OpenAI's low-latency streaming speech-to-text model. Served only through the gateway's /v1/realtime WebSocket endpoint as a transcription session (intent=transcription) or as the input-audio transcription model of a speech-to-speech session, billed per minute of audio.",
 		family: "openai",
-		output: ["text"],
+		output: ["transcription"],
 		stability: "beta",
 		releasedAt: new Date("2026-07-28"),
 		providers: [
@@ -5682,7 +5747,7 @@ export const openaiModels = [
 		description:
 			"OpenAI's speech-to-text model for completed audio, billed per minute. Served through the gateway's /v1/realtime WebSocket endpoint as a transcription session (intent=transcription) or as the input-audio transcription model of a speech-to-speech session, transcribing each turn once its audio is committed.",
 		family: "openai",
-		output: ["text"],
+		output: ["transcription"],
 		stability: "beta",
 		releasedAt: new Date("2026-07-28"),
 		providers: [

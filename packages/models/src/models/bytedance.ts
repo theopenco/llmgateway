@@ -1,5 +1,41 @@
 import type { ModelDefinition } from "@/models.js";
 
+// Seedance 2.x sizes per resolution: 16:9, 9:16, 4:3, 1:1, 3:4 and 21:9
+// (BytePlus ratio table), plus the legacy 848x480.
+const SEEDANCE_480P_SIZES = [
+	"848x480",
+	"854x480",
+	"480x854",
+	"752x560",
+	"640x640",
+	"560x752",
+	"992x432",
+];
+const SEEDANCE_720P_SIZES = [
+	"1280x720",
+	"720x1280",
+	"1112x834",
+	"960x960",
+	"834x1112",
+	"1470x630",
+];
+const SEEDANCE_1080P_SIZES = [
+	"1920x1080",
+	"1080x1920",
+	"1664x1248",
+	"1440x1440",
+	"1248x1664",
+	"2206x946",
+];
+const SEEDANCE_4K_SIZES = [
+	"3840x2160",
+	"2160x3840",
+	"3326x2494",
+	"2880x2880",
+	"2494x3326",
+	"4398x1886",
+];
+
 export const bytedanceModels = [
 	{
 		id: "seed-1-6-250615",
@@ -59,7 +95,7 @@ export const bytedanceModels = [
 		id: "seed-1-6-flash-250715",
 		name: "Seed 1.6 Flash (250715)",
 		description:
-			"ByteDance Seed 1.6 Flash - faster, cost-effective vision model released July 15, 2025",
+			"ByteDance Seed 1.6 Flash, a faster, cost-effective vision model",
 		family: "bytedance",
 		releasedAt: new Date("2025-07-26"),
 		providers: [
@@ -86,7 +122,7 @@ export const bytedanceModels = [
 		id: "seed-1-8-251228",
 		name: "Seed 1.8 (251228)",
 		description:
-			"ByteDance Seed 1.8 advanced vision model released December 28, 2025 with enhanced capabilities",
+			"ByteDance Seed 1.8 advanced vision model with enhanced agentic capabilities",
 		family: "bytedance",
 		releasedAt: new Date("2025-12-18"),
 		providers: [
@@ -184,7 +220,7 @@ export const bytedanceModels = [
 				externalId: "dreamina-seedance-2-5-260628",
 				supportsVideoStartFrame: true,
 				supportsVideoEndFrame: true,
-				maxInputImages: 9,
+				maxInputImages: 30,
 				supportedVideoDurationsSecondsImageToVideo: [
 					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
 					23, 24, 25, 26, 27, 28, 29, 30,
@@ -194,6 +230,8 @@ export const bytedanceModels = [
 					default_with_video: "6.4e-6",
 					"1080p_without_video": "11.7e-6",
 					"1080p_with_video": "7e-6",
+					"4k_without_video": "4.7e-6",
+					"4k_with_video": "2.9e-6",
 				},
 				inputPrice: undefined,
 				outputPrice: undefined,
@@ -205,6 +243,8 @@ export const bytedanceModels = [
 					"480p_video": "0.10280025",
 					"1080p_audio": "0.56862",
 					"1080p_video": "0.56862",
+					"4k_audio": "0.91368",
+					"4k_video": "0.91368",
 				},
 				contextSize: 2000,
 				maxOutput: 1,
@@ -214,13 +254,10 @@ export const bytedanceModels = [
 				jsonOutput: false,
 				videoGenerations: true,
 				supportedVideoSizes: [
-					"848x480",
-					"854x480",
-					"480x854",
-					"1280x720",
-					"720x1280",
-					"1920x1080",
-					"1080x1920",
+					...SEEDANCE_480P_SIZES,
+					...SEEDANCE_720P_SIZES,
+					...SEEDANCE_1080P_SIZES,
+					...SEEDANCE_4K_SIZES,
 				],
 				supportedVideoDurationsSeconds: [
 					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
@@ -228,6 +265,7 @@ export const bytedanceModels = [
 				],
 				supportsVideoAudio: true,
 				supportsVideoWithoutAudio: true,
+				supportsVideoDraft: true,
 			},
 		],
 	},
@@ -247,7 +285,7 @@ export const bytedanceModels = [
 				externalId: "dreamina-seedance-2-5-flash-261115",
 				supportsVideoStartFrame: true,
 				supportsVideoEndFrame: true,
-				maxInputImages: 9,
+				maxInputImages: 10,
 				supportedVideoDurationsSecondsImageToVideo: [
 					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
 					23, 24, 25, 26, 27, 28, 29, 30,
@@ -272,13 +310,7 @@ export const bytedanceModels = [
 				tools: false,
 				jsonOutput: false,
 				videoGenerations: true,
-				supportedVideoSizes: [
-					"848x480",
-					"854x480",
-					"480x854",
-					"1280x720",
-					"720x1280",
-				],
+				supportedVideoSizes: [...SEEDANCE_480P_SIZES, ...SEEDANCE_720P_SIZES],
 				supportedVideoDurationsSeconds: [
 					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
 					23, 24, 25, 26, 27, 28, 29, 30,
@@ -321,8 +353,12 @@ export const bytedanceModels = [
 				perSecondPrice: {
 					default_audio: "0.1512",
 					default_video: "0.1512",
+					"480p_audio": "0.070308",
+					"480p_video": "0.070308",
 					"1080p_audio": "0.37422",
 					"1080p_video": "0.37422",
+					"4k_audio": "0.7776",
+					"4k_video": "0.7776",
 				},
 				contextSize: 2000,
 				maxOutput: 1,
@@ -331,7 +367,12 @@ export const bytedanceModels = [
 				tools: false,
 				jsonOutput: false,
 				videoGenerations: true,
-				supportedVideoSizes: ["1280x720", "720x1280", "1920x1080", "1080x1920"],
+				supportedVideoSizes: [
+					...SEEDANCE_480P_SIZES,
+					...SEEDANCE_720P_SIZES,
+					...SEEDANCE_1080P_SIZES,
+					...SEEDANCE_4K_SIZES,
+				],
 				supportedVideoDurationsSeconds: [
 					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 				],
@@ -369,6 +410,8 @@ export const bytedanceModels = [
 				perSecondPrice: {
 					default_audio: "0.12096",
 					default_video: "0.12096",
+					"480p_audio": "0.0562464",
+					"480p_video": "0.0562464",
 				},
 				contextSize: 2000,
 				maxOutput: 1,
@@ -377,7 +420,7 @@ export const bytedanceModels = [
 				tools: false,
 				jsonOutput: false,
 				videoGenerations: true,
-				supportedVideoSizes: ["1280x720", "720x1280"],
+				supportedVideoSizes: [...SEEDANCE_480P_SIZES, ...SEEDANCE_720P_SIZES],
 				supportedVideoDurationsSeconds: [
 					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 				],
@@ -425,13 +468,7 @@ export const bytedanceModels = [
 				tools: false,
 				jsonOutput: false,
 				videoGenerations: true,
-				supportedVideoSizes: [
-					"1280x720",
-					"720x1280",
-					"848x480",
-					"854x480",
-					"480x854",
-				],
+				supportedVideoSizes: [...SEEDANCE_480P_SIZES, ...SEEDANCE_720P_SIZES],
 				supportedVideoDurationsSeconds: [
 					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 				],

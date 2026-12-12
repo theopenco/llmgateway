@@ -11,15 +11,18 @@ export const mistralModels = [
 			{
 				providerId: "mistral",
 				externalId: "mistral-large-latest",
-				inputPrice: "0.000004",
-				outputPrice: "0.000012",
+				inputPrice: "0.7e-6",
+				outputPrice: "2.1e-6",
 				requestPrice: "0",
-				contextSize: 128000,
+				contextSize: 1000000,
 				maxOutput: undefined,
+				maxTemperature: 1.5,
 				streaming: true,
-				vision: false,
-				tools: false,
-				jsonOutput: false,
+				reasoning: true,
+				reasoningEfforts: ["low", "medium", "high"],
+				vision: true,
+				tools: true,
+				jsonOutput: true,
 			},
 		],
 	},
@@ -52,6 +55,7 @@ export const mistralModels = [
 		description:
 			"Mistral's 124B multimodal model for text, documents, charts and images.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-04-08"),
 		providers: [
 			{
@@ -77,22 +81,50 @@ export const mistralModels = [
 		id: "mistral-large-2512",
 		name: "Mistral Large 3",
 		description:
-			"Mistral's latest flagship model with 675B parameters and MoE architecture.",
+			"Mistral's 675B-parameter Mixture-of-Experts flagship from December 2025.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-02"),
 		providers: [
 			{
 				providerId: "mistral",
 				externalId: "mistral-large-2512",
+				deactivatedAt: new Date("2027-04-30"),
 				inputPrice: "0.5e-6",
 				outputPrice: "1.5e-6",
 				requestPrice: "0",
 				contextSize: 262144,
 				maxOutput: undefined,
+				maxTemperature: 1.5,
 				streaming: true,
 				vision: true,
-				tools: false,
+				tools: true,
 				jsonOutput: true,
+			},
+			{
+				providerId: "aws-bedrock",
+				externalId: "mistral.mistral-large-3-675b-instruct",
+				inputPrice: "0.5e-6",
+				outputPrice: "1.5e-6",
+				requestPrice: "0",
+				contextSize: 262144,
+				// Also the default maxTokens on Converse, so it leaves room for the
+				// prompt in the shared 262K window.
+				maxOutput: 32768,
+				maxTemperature: 1,
+				streaming: true,
+				vision: true,
+				tools: true,
+				// Converse only forwards forced tool choices for Claude.
+				supportedToolChoices: ["auto"],
+				// Converse only forwards structured output for Claude.
+				jsonOutput: false,
+				// In-region only: no cross-region inference profile exists.
+				regions: [
+					{ id: "us-east-1" },
+					{ id: "us-east-2" },
+					{ id: "us-west-2" },
+				],
 			},
 		],
 	},
@@ -101,6 +133,7 @@ export const mistralModels = [
 		name: "Mistral Small 3.2",
 		description: "Lightweight 24B model for fast, efficient tasks.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-06-20"),
 		providers: [
 			{
@@ -124,6 +157,7 @@ export const mistralModels = [
 		description:
 			"Largest Ministral model optimized for edge and local deployment.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-02"),
 		providers: [
 			{
@@ -146,6 +180,7 @@ export const mistralModels = [
 		name: "Ministral 8B",
 		description: "Mid-size Ministral model for edge and local deployment.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-02"),
 		providers: [
 			{
@@ -168,6 +203,7 @@ export const mistralModels = [
 		name: "Ministral 3B",
 		description: "Smallest Ministral model for efficient edge deployment.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-02"),
 		providers: [
 			{
@@ -213,6 +249,7 @@ export const mistralModels = [
 		name: "Devstral 2",
 		description: "Frontier code agents model for software engineering tasks.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-12-09"),
 		providers: [
 			{
@@ -236,6 +273,7 @@ export const mistralModels = [
 		description:
 			"Compact code model for codebase exploration and multi-file editing.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2025-07-21"),
 		providers: [
 			{
@@ -291,6 +329,7 @@ export const mistralModels = [
 		description:
 			"Mistral's hybrid MoE small model (119B total, 6.5B active) unifying instruction, reasoning, and coding with image input.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2026-03-17"),
 		providers: [
 			{
@@ -341,6 +380,7 @@ export const mistralModels = [
 		description:
 			"Mistral's open-weight multimodal flagship: a granular Mixture-of-Experts model with 49B active and 1.05T total parameters, plus a 1.6B vision encoder.",
 		family: "mistral",
+		openWeights: true,
 		releasedAt: new Date("2026-10-06"),
 		providers: [
 			{

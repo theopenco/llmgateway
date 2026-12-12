@@ -4330,6 +4330,104 @@ describe("prepareRequestBody - Google AI Studio", () => {
 		]);
 	});
 
+	test.each([
+		["gemini-nano-banana-3", { imageSize: "8K", background: "TRANSPARENT" }],
+		["gemini-nano-banana-2.1", { imageSize: "8K" }],
+	])(
+		"forwards background to Google only for native-alpha mappings (%s)",
+		async (model, expected) => {
+			const requestBody = (await prepareRequestBody(
+				"google-ai-studio",
+				model,
+				null,
+				model,
+				[{ role: "user", content: "A sticker of a paper crane" }],
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+				false,
+				20,
+				null,
+				undefined,
+				{ image_size: "8K", background: "transparent" },
+			)) as any;
+
+			expect(requestBody.generationConfig.imageConfig).toEqual(expected);
+		},
+	);
+
+	test("requests a layered SVG from Nano Banana 3 for svg output", async () => {
+		const requestBody = (await prepareRequestBody(
+			"google-ai-studio",
+			"gemini-nano-banana-3",
+			null,
+			"gemini-nano-banana-3",
+			[{ role: "user", content: "A jazz festival poster" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			{ output_format: "svg" },
+		)) as any;
+
+		expect(requestBody.generationConfig.imageConfig).toEqual({
+			task: "SVG_LAYERING",
+		});
+	});
+
+	test("enables image output for a background-only Nano Banana 3 request", async () => {
+		const requestBody = (await prepareRequestBody(
+			"google-ai-studio",
+			"gemini-nano-banana-3",
+			null,
+			"gemini-nano-banana-3",
+			[{ role: "user", content: "A sticker of a paper crane" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			{ background: "opaque" },
+		)) as any;
+
+		expect(requestBody.generationConfig.imageConfig).toEqual({
+			background: "OPAQUE",
+		});
+		expect(requestBody.generationConfig.responseModalities).toEqual([
+			"TEXT",
+			"IMAGE",
+		]);
+	});
+
 	test("converts json_schema with array type (nullable) to Google schema", async () => {
 		const requestBody = (await prepareRequestBody(
 			"quartz",
@@ -7421,6 +7519,121 @@ describe("prepareRequestBody - reasoning.max_tokens forwarding", () => {
 		expect(requestBody.generationConfig?.thinkingConfig?.thinkingBudget).toBe(
 			budget,
 		);
+	});
+});
+
+describe("prepareRequestBody - Claude thinking budget fits maxOutput", () => {
+	async function prepareClaude(
+		provider: "anthropic" | "vertex-anthropic" | "aws-bedrock",
+		model: string,
+		options: {
+			maxTokens?: number;
+			effort?: "low" | "high" | "xhigh" | "max";
+			reasoningMaxTokens?: number;
+		},
+	) {
+		return (await prepareRequestBody(
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "What is 2/3 + 1/4 + 5/6?" }],
+			false, // stream
+			undefined, // temperature
+			options.maxTokens,
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			options.effort,
+			true, // supportsReasoning
+			false, // isProd
+			20, // maxImageSizeMB
+			null, // userPlan
+			undefined, // sensitive_word_check
+			undefined, // image_config
+			undefined, // effort
+			undefined, // imageGenerations
+			undefined, // webSearchTool
+			options.reasoningMaxTokens,
+		)) as any;
+	}
+
+	test("effort max on a 32K-output model keeps max_tokens at maxOutput", async () => {
+		// claude-opus-4-5-20251101 on Vertex: maxOutput 32000, budget thinking.
+		const requestBody = await prepareClaude(
+			"vertex-anthropic",
+			"claude-opus-4-5-20251101",
+			{ effort: "max" },
+		);
+
+		expect(requestBody.thinking).toEqual({
+			type: "enabled",
+			budget_tokens: 31000,
+		});
+		expect(requestBody.max_tokens).toBe(32000);
+	});
+
+	test("a caller max_tokens is raised no further than maxOutput", async () => {
+		const requestBody = await prepareClaude(
+			"vertex-anthropic",
+			"claude-opus-4-5-20251101",
+			{ effort: "max", maxTokens: 4000 },
+		);
+
+		expect(requestBody.thinking.budget_tokens).toBe(31000);
+		expect(requestBody.max_tokens).toBe(32000);
+	});
+
+	test("reasoning.max_tokens above maxOutput is capped below it", async () => {
+		// claude-sonnet-4-6: maxOutput 64000.
+		const requestBody = await prepareClaude("anthropic", "claude-sonnet-4-6", {
+			reasoningMaxTokens: 100000,
+		});
+
+		expect(requestBody.thinking).toEqual({
+			type: "enabled",
+			budget_tokens: 63000,
+		});
+		expect(requestBody.max_tokens).toBe(64000);
+	});
+
+	test("adaptive models default max_tokens to maxOutput for any reasoning.max_tokens", async () => {
+		// claude-opus-4-7: adaptive, maxOutput 128000.
+		const requestBody = await prepareClaude("anthropic", "claude-opus-4-7", {
+			reasoningMaxTokens: 128000,
+		});
+
+		expect(requestBody.thinking.type).toBe("adaptive");
+		expect(requestBody.max_tokens).toBe(128000);
+	});
+
+	test("efforts that fit maxOutput are unchanged", async () => {
+		const requestBody = await prepareClaude("anthropic", "claude-sonnet-4-6", {
+			effort: "max",
+		});
+
+		expect(requestBody.thinking.budget_tokens).toBe(32000);
+		expect(requestBody.max_tokens).toBe(64000);
+	});
+
+	test("aws-bedrock Converse caps the budget and maxTokens at maxOutput", async () => {
+		// claude-sonnet-4-5 on Bedrock Converse: maxOutput 8192.
+		const requestBody = await prepareClaude(
+			"aws-bedrock",
+			"claude-sonnet-4-5",
+			{
+				effort: "xhigh",
+			},
+		);
+
+		expect(requestBody.additionalModelRequestFields?.thinking).toEqual({
+			type: "enabled",
+			budget_tokens: 7192,
+		});
+		expect(requestBody.inferenceConfig.maxTokens).toBe(8192);
 	});
 });
 
@@ -11873,4 +12086,170 @@ describe("prepareRequestBody - Alibaba input_audio", () => {
 			expect(requestBody.messages[0].content[1].input_audio?.data).toBe(data);
 		},
 	);
+});
+
+describe("prepareRequestBody - stop and seed forwarding", () => {
+	async function buildBody(
+		provider: Parameters<typeof prepareRequestBody>[0],
+		model: string,
+		opts: {
+			stop?: string | string[];
+			seed?: number;
+			useResponsesApi?: boolean;
+		} = {},
+	) {
+		return (await prepareRequestBody(
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "hi" }],
+			false, // stream
+			undefined, // temperature
+			undefined, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			undefined, // reasoning_effort
+			false, // supportsReasoning
+			false, // isProd
+			20, // maxImageSizeMB
+			null, // userPlan
+			undefined, // sensitive_word_check
+			undefined, // image_config
+			undefined, // effort
+			undefined, // imageGenerations
+			undefined, // webSearchTool
+			undefined, // reasoning_max_tokens
+			opts.useResponsesApi, // useResponsesApi
+			undefined, // prompt_cache_key
+			undefined, // prompt_cache_retention
+			"auto", // providerCacheControlMode
+			undefined, // n
+			undefined, // service_tier
+			undefined, // verbosity
+			undefined, // prompt_cache_options
+			undefined, // session_id
+			undefined, // reasoning_context
+			undefined, // safety_identifier
+			undefined, // resolvedProviderMapping
+			undefined, // reasoning_mode
+			undefined, // providerCacheAutoTtl
+			undefined, // parallel_tool_calls
+			undefined, // webSearchFormat
+			undefined, // forwardCacheControl
+			undefined, // keepUnsetToolStrict
+			opts.stop,
+			opts.seed,
+		)) as Record<string, any>;
+	}
+
+	test("forwards stop and seed verbatim on the OpenAI chat completions path", async () => {
+		const body = await buildBody("openai", "gpt-4o", {
+			stop: ["END", "\n\n"],
+			seed: 42,
+			useResponsesApi: false,
+		});
+		expect(body.stop).toEqual(["END", "\n\n"]);
+		expect(body.seed).toBe(42);
+	});
+
+	test("omits stop and seed when not provided", async () => {
+		const body = await buildBody("openai", "gpt-4o", {
+			useResponsesApi: false,
+		});
+		expect("stop" in body).toBe(false);
+		expect("seed" in body).toBe(false);
+	});
+
+	test("omits stop and seed on the OpenAI Responses API path", async () => {
+		const body = await buildBody("openai", "gpt-4o", {
+			stop: ["END"],
+			seed: 42,
+			useResponsesApi: true,
+		});
+		expect("stop" in body).toBe(false);
+		expect("seed" in body).toBe(false);
+	});
+
+	test("maps stop to stop_sequences for Anthropic and omits seed", async () => {
+		const body = await buildBody("anthropic", "claude-3-5-sonnet-20241022", {
+			stop: "END",
+			seed: 42,
+		});
+		expect(body.stop_sequences).toEqual(["END"]);
+		expect("stop" in body).toBe(false);
+		expect("seed" in body).toBe(false);
+	});
+
+	test("keeps stop arrays intact for Anthropic stop_sequences", async () => {
+		const body = await buildBody("anthropic", "claude-3-5-sonnet-20241022", {
+			stop: ["END", "STOP"],
+		});
+		expect(body.stop_sequences).toEqual(["END", "STOP"]);
+	});
+
+	test("drops whitespace-only stop sequences for Anthropic", async () => {
+		const body = await buildBody("anthropic", "claude-3-5-sonnet-20241022", {
+			stop: ["\n", "END", "  "],
+		});
+		expect(body.stop_sequences).toEqual(["END"]);
+
+		const onlyWhitespace = await buildBody(
+			"anthropic",
+			"claude-3-5-sonnet-20241022",
+			{ stop: "\n\n" },
+		);
+		expect("stop_sequences" in onlyWhitespace).toBe(false);
+	});
+
+	test("omits stop for OpenAI o-series models on chat completions", async () => {
+		const body = await buildBody("openai", "o1", {
+			stop: "END",
+			seed: 42,
+			useResponsesApi: false,
+		});
+		expect("stop" in body).toBe(false);
+		expect(body.seed).toBe(42);
+	});
+
+	test("strips stop and seed when a non-empty supportedParameters omits them", async () => {
+		const body = await buildBody("cerebras", "gpt-oss-120b", {
+			stop: "END",
+			seed: 42,
+		});
+		expect("stop" in body).toBe(false);
+		expect("seed" in body).toBe(false);
+	});
+
+	test("forwards only the parameters a declared supportedParameters lists", async () => {
+		const body = await buildBody("deepseek", "deepseek-v4-pro", {
+			stop: "END",
+			seed: 7,
+		});
+		expect(body.stop).toBe("END");
+		expect("seed" in body).toBe(false);
+	});
+
+	test("forwards stop and seed when supportedParameters lists them", async () => {
+		const body = await buildBody("minimax", "minimax-m3.1-flash", {
+			stop: "END",
+			seed: 42,
+		});
+		expect(body.stop).toBe("END");
+		expect(body.seed).toBe(42);
+	});
+
+	test("maps stop and seed into Google generationConfig", async () => {
+		const body = await buildBody("google-ai-studio", "gemini-2.5-flash", {
+			stop: "END",
+			seed: 42,
+		});
+		expect(body.generationConfig.stopSequences).toEqual(["END"]);
+		expect(body.generationConfig.seed).toBe(42);
+		expect("stop" in body).toBe(false);
+	});
 });

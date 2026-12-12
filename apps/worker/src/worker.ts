@@ -13,11 +13,17 @@ import {
 	runDataStream,
 } from "@llmgateway/actions";
 import {
+	ackClaimed,
+	claimFromQueue,
 	closeRedisClient,
 	closeStorageRedisClient,
-	consumeFromQueue,
 	LOG_QUEUE,
-	publishToQueue,
+	QUEUE_HEARTBEAT_TTL_MS,
+	queueConsumerId,
+	recoverAbandonedClaims,
+	refreshConsumerHeartbeat,
+	replaceClaimed,
+	requeueClaimed,
 } from "@llmgateway/cache";
 import {
 	addApiKeyPeriodDuration,
@@ -43,6 +49,7 @@ import {
 	resolveVerifiedOrgRecipient,
 	sql,
 	tables,
+	shortid,
 } from "@llmgateway/db";
 import { recordLogPersistLag } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
@@ -98,6 +105,10 @@ import {
 	runSourceModelStatsBackfillStep,
 	runTenantStatsByokSplitBackfillStep,
 } from "./services/hourly-stats-backfill.js";
+import {
+	isNonBillableLog,
+	logProcessEvent,
+} from "./services/log-process-event.js";
 import { checkModelErrorRateAlerts } from "./services/model-error-rate-alerts.js";
 import { deliverModelVerificationRegressions } from "./services/model-verification-regressions.js";
 import { processNextModelVerification } from "./services/model-verifications.js";
@@ -159,6 +170,8 @@ function getStripe(): Stripe {
 }
 
 const AUTO_TOPUP_LOCK_KEY = "auto_topup_check";
+// A pending auto top-up younger than this blocks another one for the org.
+const PENDING_TOP_UP_WINDOW_MS = 60 * 60 * 1000;
 const CREDIT_PROCESSING_LOCK_KEY = "credit_processing";
 // Provider-key statuses that can still spend, so the spend fuse covers them.
 const SPEND_FUSE_STATUSES = ["active", "pending_deletion"] as const;
@@ -184,6 +197,10 @@ const MODEL_STATS_BYOK_ERRORS_BACKFILL_LOCK_KEY =
 const TENANT_STATS_BYOK_SPLIT_BACKFILL_LOCK_KEY =
 	"tenant_stats_byok_split_backfill";
 const PROJECT_STATS_LOCK_KEY = "project_stats_refresh";
+const HOURLY_HISTORY_LOCK_KEY = "hourly_history";
+const HOURLY_HISTORY_LEASE_RENEW_MS = 60 * 1000;
+const HOURLY_HISTORY_LEASE_RETRY_MS = 5 * 1000;
+const HOURLY_HISTORY_LEASE_WAIT_MS = 5 * 60 * 1000;
 const LOCK_DURATION_MINUTES = 5;
 const MODEL_SYNC_LOCK_WAIT_MS = LOCK_DURATION_MINUTES * 60 * 1000;
 // LLM SDK: emit a wallet.low_balance webhook when a wallet's balance
@@ -196,7 +213,7 @@ const AUTO_TOPUP_DISABLE_AFTER_MS =
 // Configuration for batch processing
 const LOG_QUEUE_BATCH_SIZE = Number(process.env.LOG_QUEUE_BATCH_SIZE) || 100;
 // Number of log-drain loops to run concurrently in-process. Each loop pulls an
-// independent batch (LPOP is atomic, so there is no double-processing) and
+// independent batch into its own processing list (claims are atomic) and
 // inserts on its own pool connection, multiplying drain throughput without
 // adding worker replicas. Bounded by the DB pool size and Postgres write
 // capacity.
@@ -391,6 +408,16 @@ async function releaseLock(key: string): Promise<void> {
 	await db.delete(tables.lock).where(eq(tables.lock.key, key));
 }
 
+/** A pass outlived the lock TTL and another worker took its lease over. */
+export class LeaseLostError extends Error {}
+
+/** Refreshes the lease; throws `LeaseLostError` once another worker holds it. */
+async function assertLeaseHeld(id: string, job: string): Promise<void> {
+	if (!(await touchLease(id))) {
+		throw new LeaseLostError(`${job} lease lost to another worker`);
+	}
+}
+
 async function recordAutoTopUpFailure(org: {
 	id: string;
 	paymentFailureCount: number | null;
@@ -483,8 +510,11 @@ export function isAutoTopUpEffective(org: {
 }
 
 export async function processAutoTopUp(): Promise<void> {
-	const lockAcquired = await acquireLock(AUTO_TOPUP_LOCK_KEY);
-	if (!lockAcquired) {
+	// A lease, not a plain lock: a pass makes several Stripe calls per org and
+	// can outlast the lock TTL, and a second replica taking over must never
+	// charge an org this pass is still charging.
+	const leaseId = await acquireLease(AUTO_TOPUP_LOCK_KEY);
+	if (!leaseId) {
 		return;
 	}
 
@@ -513,6 +543,7 @@ export async function processAutoTopUp(): Promise<void> {
 			if (isStopRequested()) {
 				break;
 			}
+			await assertLeaseHeld(leaseId, "Auto top-up");
 			try {
 				// Check if there's a recent pending transaction
 				const recentTransaction = await db.query.transaction.findFirst({
@@ -755,6 +786,10 @@ export async function processAutoTopUp(): Promise<void> {
 					continue;
 				}
 
+				// The Stripe lookups above can be slow; confirm no other replica
+				// took the pass over before this one creates a charge.
+				await assertLeaseHeld(leaseId, "Auto top-up");
+
 				// Tier-based top-up velocity cap. Reserving covers the gap between
 				// this check and the pending insert below: a concurrent manual
 				// top-up in that window would otherwise see neither a reservation
@@ -778,27 +813,62 @@ export async function processAutoTopUp(): Promise<void> {
 					continue;
 				}
 
-				// Insert pending transaction before creating payment intent
+				// Claim the top-up by inserting its pending transaction before
+				// creating the payment intent. The claim is serialized per org and
+				// re-checks the pending row and balance, so a pass that stalled past
+				// the lease TTL loses to the replica that took over instead of
+				// charging the org a second time.
 				let pendingTransaction;
 				try {
-					pendingTransaction = await db
-						.insert(tables.transaction)
-						.values({
-							organizationId: org.id,
-							type: "credit_topup",
-							creditAmount: feeBreakdown.baseAmount.toString(),
-							amount: feeBreakdown.totalAmount.toString(),
-							currency: "USD",
-							status: "pending",
-							description: `Auto top-up for ${topUpAmount} USD (total: ${feeBreakdown.totalAmount} including fees)`,
-						})
-						.returning()
-						.then((rows) => rows[0]);
+					pendingTransaction = await db.transaction(async (tx) => {
+						await tx.execute(
+							sql`SELECT pg_advisory_xact_lock(hashtext(${`auto-topup-claim:${org.id}`}))`,
+						);
+						const latestTopUp = await tx.query.transaction.findFirst({
+							where: {
+								organizationId: { eq: org.id },
+								type: { eq: "credit_topup" },
+							},
+							orderBy: { createdAt: "desc" },
+						});
+						const current = await tx.query.organization.findFirst({
+							where: { id: { eq: org.id } },
+						});
+						if (
+							(latestTopUp?.status === "pending" &&
+								latestTopUp.createdAt.getTime() >
+									Date.now() - PENDING_TOP_UP_WINDOW_MS) ||
+							!current ||
+							Number(current.credits || 0) >=
+								Number(current.autoTopUpThreshold ?? 10)
+						) {
+							return undefined;
+						}
+						const [inserted] = await tx
+							.insert(tables.transaction)
+							.values({
+								organizationId: org.id,
+								type: "credit_topup",
+								creditAmount: feeBreakdown.baseAmount.toString(),
+								amount: feeBreakdown.totalAmount.toString(),
+								currency: "USD",
+								status: "pending",
+								description: `Auto top-up for ${topUpAmount} USD (total: ${feeBreakdown.totalAmount} including fees)`,
+							})
+							.returning();
+						return inserted;
+					});
 				} finally {
 					// The pending row now counts in the gate's DB window sum, so the
 					// bridging reservation must go either way (kept on success it
 					// would double-count; kept on failure it would leak headroom).
 					await releaseTopUpReservation(org.id, feeBreakdown.totalAmount);
+				}
+				if (!pendingTransaction) {
+					logger.info(
+						`Skipping auto top-up for organization ${org.id}: another pass already topped it up`,
+					);
+					continue;
 				}
 
 				logger.info(
@@ -893,6 +963,9 @@ export async function processAutoTopUp(): Promise<void> {
 						.where(eq(tables.transaction.id, pendingTransaction.id));
 				}
 			} catch (error) {
+				if (error instanceof LeaseLostError) {
+					throw error;
+				}
 				logger.error(
 					`Error processing auto top-up for organization ${org.id}`,
 					error instanceof Error ? error : new Error(String(error)),
@@ -900,7 +973,7 @@ export async function processAutoTopUp(): Promise<void> {
 			}
 		}
 	} finally {
-		await releaseLock(AUTO_TOPUP_LOCK_KEY);
+		await releaseLease(leaseId);
 	}
 }
 
@@ -1300,10 +1373,7 @@ export async function batchProcessLogs(): Promise<number> {
 			for (const raw of unprocessedLogs.rows) {
 				const row = schema.parse(raw);
 
-				// Log each processed log with JSON format
-				logger.info("processing log", {
-					kind: "log-process",
-					status: row.hasError ? "error" : row.cached ? "cached" : "success",
+				logProcessEvent({
 					logId: row.id,
 					createdAt: row.created_at,
 					requestId: row.request_id,
@@ -1315,7 +1385,7 @@ export async function batchProcessLogs(): Promise<number> {
 					cachedInputCost: row.cached_input_cost,
 					cacheWriteInputCost: row.cache_write_input_cost,
 					estimatedCost: row.estimated_cost,
-					error: !!row.hasError,
+					hasError: row.hasError,
 					cached: row.cached,
 					apiKeyId: row.api_key_id,
 					endUserSessionId: row.end_user_session_id,
@@ -2351,29 +2421,129 @@ function recordPersistLag(enqueuedAts: number[], persistedAt: number): string {
 	return `, lag avg ${Math.round(total / enqueuedAts.length)}ms max ${max}ms`;
 }
 
+// An ack that fails leaves the batch in the processing list; the next claim
+// redelivers it and ON CONFLICT (id) DO NOTHING skips the persisted rows.
+async function ackLogBatch(consumerId: string): Promise<void> {
+	try {
+		await ackClaimed(LOG_QUEUE, consumerId);
+	} catch (error) {
+		logger.error(
+			"Failed to ack log batch; it will be redelivered",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+	}
+}
+
+const LOG_QUEUE_RECOVERY_INTERVAL_MS = 30_000;
+let nextLogQueueRecoveryAt = 0;
+
+// Requeues batches claimed by consumers that died without acking (SIGKILL,
+// OOM). Shared by every loop in the process, so it runs at most once per
+// interval per process.
+export async function recoverAbandonedLogBatches(
+	now = Date.now(),
+): Promise<number> {
+	if (now < nextLogQueueRecoveryAt) {
+		return 0;
+	}
+	nextLogQueueRecoveryAt = now + LOG_QUEUE_RECOVERY_INTERVAL_MS;
+	const recovered = await recoverAbandonedClaims(LOG_QUEUE);
+	if (recovered > 0) {
+		logger.warn(
+			`Recovered ${recovered} log queue messages from abandoned consumers`,
+		);
+	}
+	return recovered;
+}
+
 // Returns the number of messages successfully inserted, so the drain loop can
 // decide whether to sleep (partial batch) or immediately fetch the next batch
-// (full batch, queue likely still backed up).
-export async function processLogQueue(): Promise<number> {
+// (full batch, queue likely still backed up). `loopIndex` selects the drain
+// loop's own processing list.
+export async function processLogQueue(loopIndex = 0): Promise<number> {
 	if (Date.now() < logInsertCircuit.nextAttemptAt) {
 		return 0;
 	}
 
-	const message = await consumeFromQueue(LOG_QUEUE, LOG_QUEUE_BATCH_SIZE);
+	const consumerId = queueConsumerId(loopIndex);
+	const message = await claimFromQueue(
+		LOG_QUEUE,
+		consumerId,
+		LOG_QUEUE_BATCH_SIZE,
+	);
 
-	if (!message) {
+	if (message.length === 0) {
 		return 0;
 	}
 
+	// The batch stays in this consumer's processing list until it is acked, so
+	// keep the heartbeat alive while a slow insert or retry backoff runs.
+	const heartbeat = setInterval(() => {
+		refreshConsumerHeartbeat(LOG_QUEUE, consumerId).catch((error: unknown) => {
+			logger.warn(
+				"Failed to refresh log queue consumer heartbeat",
+				error instanceof Error ? error : new Error(String(error)),
+			);
+		});
+	}, QUEUE_HEARTBEAT_TTL_MS / 3);
+	heartbeat.unref();
+
 	const MAX_RETRIES = 5;
+	// What goes back on the queue if the batch cannot be inserted: the raw
+	// messages until every row carries its final id.
+	let requeueItems = message;
 
 	try {
+		// Every row needs a stable id before the first insert attempt: an insert
+		// that commits but reports an error is retried or redelivered, and
+		// ON CONFLICT (id) DO NOTHING then skips it instead of billing it twice.
+		// The gateway assigns ids; older queued messages may lack one.
+		// An unparseable message would otherwise be redelivered forever and stall
+		// this loop, so it is dropped.
+		const queued: QueuedLogData[] = [];
+		let rewriteClaim = false;
+		for (const item of message) {
+			try {
+				queued.push(JSON.parse(item) as QueuedLogData);
+			} catch (parseError) {
+				rewriteClaim = true;
+				logger.error(
+					"Dropping unparseable log queue message",
+					parseError instanceof Error
+						? parseError
+						: new Error(String(parseError)),
+				);
+			}
+		}
+		for (const row of queued) {
+			if (!row.id) {
+				row.id = shortid();
+				rewriteClaim = true;
+			}
+		}
+		if (rewriteClaim) {
+			requeueItems = queued.map((row) => JSON.stringify(row));
+			if (queued.length === 0) {
+				await ackLogBatch(consumerId);
+				return 0;
+			}
+			// The sweeper already requeued the raw batch, which another consumer
+			// will insert under its own ids; inserting ours too would duplicate it.
+			if (!(await replaceClaimed(LOG_QUEUE, consumerId, requeueItems))) {
+				logger.warn(
+					"Log batch was recovered by another consumer before ids were assigned; skipping it",
+				);
+				return 0;
+			}
+		}
+
 		// The gateway decides what to persist: it strips request/response payload
 		// fields before publishing for orgs that don't retain data, so the worker
 		// inserts the queued rows with no per-batch org retention lookup.
 		const enqueuedAts: number[] = [];
-		const logData = message.map((i): LogInsertData => {
-			const { enqueuedAt, ...data } = JSON.parse(i) as QueuedLogData;
+		const preProcessedIds = new Set<string>();
+		const logData = queued.map((row): LogInsertData => {
+			const { enqueuedAt, ...data } = row;
 			if (typeof enqueuedAt === "number") {
 				enqueuedAts.push(enqueuedAt);
 			}
@@ -2384,6 +2554,12 @@ export async function processLogQueue(): Promise<number> {
 			if (typeof data.reasoningMaxTokens === "number") {
 				data.reasoningMaxTokens = Math.ceil(data.reasoningMaxTokens);
 			}
+			// Nothing to bill: skip the billing pass, whose processed_at update
+			// is the most expensive write on `log`.
+			if (data.id && isNonBillableLog(data)) {
+				data.processedAt = new Date();
+				preProcessedIds.add(data.id);
+			}
 			return data;
 		});
 
@@ -2392,14 +2568,67 @@ export async function processLogQueue(): Promise<number> {
 		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
 			try {
 				const insertStart = Date.now();
-				await db.insert(log).values(logData);
+				const inserted = await db
+					.insert(log)
+					.values(logData)
+					.onConflictDoNothing({ target: log.id })
+					.returning({ id: log.id, createdAt: log.createdAt });
 				const persistedAt = Date.now();
 				const insertMs = persistedAt - insertStart;
 				recordLogInsertSuccess();
+				const skipped = logData.length - inserted.length;
 				logger.info(
-					`Processed log batch: ${message.length} rows (insert ${insertMs}ms${recordPersistLag(enqueuedAts, persistedAt)})`,
+					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
 				);
-				return message.length; // Success, exit function
+				// The billing pass never sees pre-processed rows, so they emit
+				// their log-process line here.
+				// Duplicate ids in one batch persist once, so emit per inserted row.
+				const dataById = new Map(
+					logData.flatMap((data) =>
+						data.id ? [[data.id, data] as const] : [],
+					),
+				);
+				for (const row of inserted) {
+					const data = dataById.get(row.id);
+					if (data && preProcessedIds.has(row.id)) {
+						logProcessEvent({
+							logId: row.id,
+							createdAt: row.createdAt,
+							requestId: data.requestId,
+							organizationId: data.organizationId,
+							projectId: data.projectId,
+							cost: data.cost,
+							inputCost: data.inputCost,
+							outputCost: data.outputCost,
+							cachedInputCost: data.cachedInputCost,
+							cacheWriteInputCost: data.cacheWriteInputCost,
+							estimatedCost: data.estimatedCost,
+							hasError: data.hasError,
+							cached: data.cached,
+							apiKeyId: data.apiKeyId,
+							endUserSessionId: data.endUserSessionId,
+							usedMode: data.usedMode,
+							duration: data.duration,
+							requestedModel: data.requestedModel,
+							requestedProvider: data.requestedProvider,
+							usedModel: data.usedModel,
+							usedModelMapping: data.usedModelMapping,
+							usedProvider: data.usedProvider,
+							responseSize: data.responseSize,
+							promptTokens: data.promptTokens,
+							completionTokens: data.completionTokens,
+							totalTokens: data.totalTokens,
+							reasoningTokens: data.reasoningTokens,
+							cachedTokens: data.cachedTokens,
+							cacheWriteTokens: data.cacheWriteTokens,
+							errorDetails: data.errorDetails,
+							traceId: data.traceId,
+							unifiedFinishReason: data.unifiedFinishReason,
+						});
+					}
+				}
+				await ackLogBatch(consumerId);
+				return logData.length; // Success, exit function
 			} catch (insertError) {
 				lastError =
 					insertError instanceof Error
@@ -2429,26 +2658,22 @@ export async function processLogQueue(): Promise<number> {
 			lastError,
 		);
 
-		// Re-add messages to queue
-		for (const msg of message) {
-			await publishToQueue(LOG_QUEUE, JSON.parse(msg));
-		}
+		await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
 
 		return 0;
 	} catch (error) {
-		// Opens the circuit when the pre-insert postgres read (cdb.select) throws,
-		// so we stop draining the queue while postgres is down.
+		// Opens the circuit on unexpected errors (a failed claim rewrite or
+		// requeue) so we stop draining the queue while storage is failing.
 		recordLogInsertFailure();
 		logger.error(
 			"Error processing log message",
 			error instanceof Error ? error : new Error(String(error)),
 		);
 
-		// Re-add messages to queue on unexpected errors
+		// Re-add messages to queue on unexpected errors. If this fails too, the
+		// batch stays in the processing list and is redelivered on the next claim.
 		try {
-			for (const msg of message) {
-				await publishToQueue(LOG_QUEUE, JSON.parse(msg));
-			}
+			await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
 		} catch (requeueError) {
 			logger.error(
 				"Failed to re-queue log messages",
@@ -2459,6 +2684,8 @@ export async function processLogQueue(): Promise<number> {
 		}
 
 		return 0;
+	} finally {
+		clearInterval(heartbeat);
 	}
 }
 
@@ -2480,14 +2707,15 @@ async function runLogQueueLoop(loopIndex = 0) {
 	try {
 		while (!isStopRequested()) {
 			try {
-				const drained = await processLogQueue();
+				await recoverAbandonedLogBatches();
+				const drained = await processLogQueue(loopIndex);
 				// Only idle-poll when the queue came back empty. As long as any
 				// messages were drained the queue is still backed up, so loop
 				// straight into the next batch instead of sleeping. Tying this to
 				// LOG_QUEUE_BATCH_SIZE was wrong: when the batch size is raised
 				// above the steady-state queue depth the sleep fired every cycle.
 				// 250ms keeps queue latency out of the billing settlement gap at
-				// the cost of four cheap LPOPs per idle second.
+				// the cost of four cheap claims per idle second.
 				if (drained === 0) {
 					await interruptibleSleep(250);
 				}
@@ -2503,6 +2731,33 @@ async function runLogQueueLoop(loopIndex = 0) {
 		activeLoops--;
 		logger.info(`Log queue loop ${loopIndex} stopped`);
 	}
+}
+
+function startLogQueueLoops(): void {
+	for (let i = 0; i < LOG_QUEUE_CONCURRENCY; i++) {
+		void runLogQueueLoop(i);
+	}
+}
+
+/** Loops started by `startWorker` that have not exited yet. */
+export function getActiveLoopCount(): number {
+	return activeLoops;
+}
+
+export type WorkerRole = "all" | "log-queue";
+
+/**
+ * `WORKER_ROLE`: unset or "all" runs every loop; "log-queue" runs only the
+ * log-queue drain loops. Any other value fails startup.
+ */
+export function getWorkerRole(value = process.env.WORKER_ROLE): WorkerRole {
+	const role = value?.trim() || "all";
+	if (role === "all" || role === "log-queue") {
+		return role;
+	}
+	throw new Error(
+		`Invalid WORKER_ROLE "${value}": expected "all" or "log-queue"`,
+	);
 }
 
 async function runAutoTopUpLoop() {
@@ -2565,6 +2820,63 @@ async function runBatchProcessLoop() {
 	}
 }
 
+// The hourly rollups rescan `log` for their diagnostics. During a rollout the
+// old replica finishes its pass while the new one starts, and recovery runs
+// alongside, so both take this lease to keep from scanning an hour at once. A
+// skipped minutely pass runs next minute; recovery waits for the lease.
+async function withHourlyHistoryLease(
+	work: () => Promise<unknown>,
+): Promise<boolean> {
+	const leaseId = await acquireLease(HOURLY_HISTORY_LOCK_KEY);
+	if (!leaseId) {
+		return false;
+	}
+	// A pass over a busy hour can outlive the lock duration. Each hour's rollup
+	// replaces its rows, so a pass that loses the lease only duplicates work.
+	const renew = setInterval(() => {
+		touchLease(leaseId).then(
+			(held) => {
+				if (!held) {
+					logger.error(
+						"Lost the hourly history lease mid-pass",
+						new Error("hourly history lease lost"),
+					);
+				}
+			},
+			(error: unknown) => {
+				logger.error(
+					"Failed to renew the hourly history lease",
+					error instanceof Error ? error : new Error(String(error)),
+				);
+			},
+		);
+	}, HOURLY_HISTORY_LEASE_RENEW_MS);
+	try {
+		await work();
+		return true;
+	} finally {
+		clearInterval(renew);
+		await releaseLease(leaseId);
+	}
+}
+
+// Recovery waits for the minutely pass to release the lease between passes.
+async function waitForHourlyHistoryLease(
+	work: () => Promise<unknown>,
+): Promise<boolean> {
+	const deadline = Date.now() + HOURLY_HISTORY_LEASE_WAIT_MS;
+	while (!isStopRequested()) {
+		if (await withHourlyHistoryLease(work)) {
+			return true;
+		}
+		if (Date.now() >= deadline) {
+			return false;
+		}
+		await interruptibleSleep(HOURLY_HISTORY_LEASE_RETRY_MS);
+	}
+	return false;
+}
+
 async function runMinutelyHistoryLoop() {
 	activeLoops++;
 	logger.info(
@@ -2583,7 +2895,7 @@ async function runMinutelyHistoryLoop() {
 		}
 
 		try {
-			await calculateHourlyHistory();
+			await withHourlyHistoryLease(calculateHourlyHistory);
 		} catch (error) {
 			logger.error(
 				"Error in initial hourly history calculation",
@@ -2621,7 +2933,7 @@ async function runMinutelyHistoryLoop() {
 			}
 
 			try {
-				await calculateHourlyHistory();
+				await withHourlyHistoryLease(calculateHourlyHistory);
 			} catch (error) {
 				logger.error(
 					"Error in hourly history calculation",
@@ -3027,7 +3339,10 @@ async function runModelHistoryRetentionLoop() {
 				// Retry capped recovery and diagnostics before allowing minute pruning.
 				hourlyBackfillComplete =
 					(await backfillHistoryIfNeeded()) &&
-					(await backfillHourlyHistoryIfNeeded());
+					(await backfillHourlyHistoryIfNeeded(
+						undefined,
+						waitForHourlyHistoryLease,
+					));
 
 				if (hourlyBackfillComplete) {
 					await cleanupExpiredModelHistory();
@@ -3329,8 +3644,10 @@ const WEBHOOK_DELIVERY_BATCH_SIZE = 50;
  * `@llmgateway/server`'s `webhooks.constructEvent` verifies.
  */
 export async function processWebhookDeliveries(): Promise<void> {
-	const lockAcquired = await acquireLock(WEBHOOK_DELIVERY_LOCK_KEY);
-	if (!lockAcquired) {
+	// A lease, not a plain lock: a batch against slow endpoints can outlast
+	// the lock TTL, and a replica taking over must not re-send its deliveries.
+	const leaseId = await acquireLease(WEBHOOK_DELIVERY_LOCK_KEY);
+	if (!leaseId) {
 		return;
 	}
 
@@ -3346,6 +3663,10 @@ export async function processWebhookDeliveries(): Promise<void> {
 		});
 
 		for (const delivery of pending) {
+			if (isStopRequested()) {
+				break;
+			}
+			await assertLeaseHeld(leaseId, "Webhook delivery");
 			if (!delivery.endpoint || delivery.endpoint.status !== "active") {
 				await db
 					.update(tables.platformWebhookDelivery)
@@ -3407,7 +3728,7 @@ export async function processWebhookDeliveries(): Promise<void> {
 			}
 		}
 	} finally {
-		await releaseLock(WEBHOOK_DELIVERY_LOCK_KEY);
+		await releaseLease(leaseId);
 	}
 }
 
@@ -3843,8 +4164,6 @@ async function runAirsidePayoutsLoop() {
 
 const DATA_STREAMS_LOCK_KEY = "data_streams";
 
-class DataStreamLeaseLost extends Error {}
-
 /** Keeps the lease fresh; false once it expired and another worker took it. */
 export async function touchLease(id: string): Promise<boolean> {
 	const touched = await db
@@ -3868,13 +4187,7 @@ export async function releaseLease(id: string): Promise<void> {
  * lost.
  */
 export async function processDataStreams(leaseId: string): Promise<void> {
-	const onProgress = async () => {
-		if (!(await touchLease(leaseId))) {
-			throw new DataStreamLeaseLost(
-				"Data streams lease lost to another worker",
-			);
-		}
-	};
+	const onProgress = () => assertLeaseHeld(leaseId, "Data streams");
 	const streams = await listActiveDataStreams();
 	for (const listed of streams) {
 		if (isStopRequested()) {
@@ -3903,7 +4216,7 @@ export async function processDataStreams(leaseId: string): Promise<void> {
 				});
 			}
 		} catch (error) {
-			if (error instanceof DataStreamLeaseLost) {
+			if (error instanceof LeaseLostError) {
 				throw error;
 			}
 			logger.error("Data stream run crashed", {
@@ -4022,9 +4335,20 @@ export async function startWorker() {
 		return;
 	}
 
+	const role = getWorkerRole();
 	isWorkerRunning = true;
 	resetShutdown();
-	logger.info("Starting worker application...");
+	logger.info(`Starting worker application (role: ${role})...`);
+
+	// A log-queue worker only drains LOG_QUEUE: no model sync, singleton
+	// loops or backfills, so it can run beside a full worker elsewhere.
+	if (role === "log-queue") {
+		logger.info(
+			`- Log queue: ${LOG_QUEUE_CONCURRENCY} concurrent loop(s), each dequeues up to ${LOG_QUEUE_BATCH_SIZE} logs per iteration`,
+		);
+		startLogQueueLoops();
+		return;
+	}
 
 	// Initialize providers and models sync - must complete before other stats syncs.
 	// Counted as a loop so a shutdown during startup waits for it before
@@ -4155,9 +4479,7 @@ export async function startWorker() {
 		TENANT_STATS_BYOK_SPLIT_BACKFILL_LOCK_KEY,
 		runTenantStatsByokSplitBackfillStep,
 	);
-	for (let i = 0; i < LOG_QUEUE_CONCURRENCY; i++) {
-		void runLogQueueLoop(i);
-	}
+	startLogQueueLoops();
 	void runAutoTopUpLoop();
 	void runBatchProcessLoop();
 	void runDataRetentionLoop();

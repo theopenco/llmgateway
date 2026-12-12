@@ -7,6 +7,7 @@ export const ibmModels = [
 		description:
 			"IBM's dense 8B reasoning model for math, code generation, multilingual dialogue, and agentic workflows.",
 		family: "ibm",
+		openWeights: true,
 		releasedAt: new Date("2026-09-01"),
 		providers: [
 			{

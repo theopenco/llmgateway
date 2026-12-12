@@ -46,6 +46,7 @@ import {
 	type ProviderModelMapping,
 	resolveVertexTokenType,
 	type VertexTokenType,
+	type ModelDefinition,
 } from "@llmgateway/models";
 import {
 	buildGatewayVideoLogContentUrl,
@@ -66,6 +67,7 @@ import {
 	isMinimaxV2VideoModel,
 	getGoogleAiStudioVideoFileName,
 	parseGoogleAiStudioFileName,
+	estimateVideoInputDurationSeconds,
 } from "@llmgateway/shared/video-generation-config";
 import { getVideoOutputTokenPrice } from "@llmgateway/shared/video-token-pricing";
 
@@ -1505,6 +1507,7 @@ function getVideoPerSecondOutputCost(
 	job: VideoJobRecord,
 	pricing: Record<string, string>,
 	trustedIncludesAudio: boolean | null = null,
+	inputVideoSeconds = 0,
 ): number | null {
 	const durationSeconds = extractVideoDurationSeconds(job);
 	if (durationSeconds === null) {
@@ -1577,7 +1580,11 @@ function getVideoPerSecondOutputCost(
 		return null;
 	}
 
-	return Number((durationSeconds * pricePerSecond).toFixed(6));
+	return new Decimal(durationSeconds)
+		.plus(inputVideoSeconds)
+		.mul(pricePerSecond)
+		.toDecimalPlaces(6)
+		.toNumber();
 }
 
 function calculateNextWebhookRetryAt(attempt: number): Date {
@@ -3291,7 +3298,8 @@ interface ByteDanceVideoBilling {
  * Exact cost from the reported `completion_tokens`. Once billing deferrals are
  * exhausted (`llmgateway_billing_fallback`), a job whose usage or pricing
  * context is still unusable bills the per-second list price for its requested
- * duration instead, so a delivered video is never left unbilled.
+ * duration, plus the reserved input-video seconds when it had reference videos,
+ * so a delivered video is never left unbilled or billed below its usage.
  */
 function getByteDanceVideoBilling(job: VideoJobRecord): ByteDanceVideoBilling {
 	try {
@@ -3326,6 +3334,7 @@ function getByteDanceVideoBilling(job: VideoJobRecord): ByteDanceVideoBilling {
 					job,
 					pricing,
 					getByteDanceRequestedAudio(job),
+					getByteDanceInputVideoSecondsUpperBound(job),
 				)
 			: null;
 		if (outputCost === null || outputCost <= 0) {
@@ -3373,6 +3382,53 @@ function getByteDanceRequestedAudio(job: VideoJobRecord): boolean | null {
 		}
 	}
 	return null;
+}
+
+/**
+ * Input-video seconds the list-price fallback adds for a request with
+ * reference videos: the maximum the gateway reserved at submission, since the
+ * provider bills their duration on top of the output's and the actual length
+ * is unknown without usage. Read only from gateway-written metadata.
+ */
+function getByteDanceInputVideoSecondsUpperBound(job: VideoJobRecord): number {
+	const createResponse = job.upstreamCreateResponse;
+	const record =
+		createResponse &&
+		typeof createResponse === "object" &&
+		!Array.isArray(createResponse)
+			? (createResponse as Record<string, unknown>)
+			: null;
+	const pricing = record?.llmgateway_video_token_pricing;
+	const request = record?.llmgateway_upstream_request;
+	const content =
+		request && typeof request === "object" && !Array.isArray(request)
+			? (request as Record<string, unknown>).content
+			: undefined;
+	const hasVideoInput =
+		videoHasReferenceVideoInput(job) ||
+		(!!pricing &&
+			typeof pricing === "object" &&
+			(pricing as Record<string, unknown>).hasVideoInput === true) ||
+		(Array.isArray(content) &&
+			content.some(
+				(entry: unknown) =>
+					entry !== null &&
+					typeof entry === "object" &&
+					"type" in entry &&
+					entry.type === "video_url",
+			));
+	const model = (models as readonly ModelDefinition[]).find(
+		(item) => item.id === job.model,
+	);
+	const mapping = getVideoMapping(job);
+	if (!model || !mapping) {
+		return 0;
+	}
+	return estimateVideoInputDurationSeconds(
+		mapping,
+		hasVideoInput,
+		model.maxVideoDurationSeconds,
+	);
 }
 
 function hasPendingVideoBilling(job: VideoJobRecord): boolean {

@@ -13,16 +13,18 @@ Currently available models:
 - **FLUX 3 Max** (`flux-3-max`) through `fal-ai` (720p, 1080p; 5–20 seconds; optional audio; first/last frames)
 - **Veo 3.1** through `google-vertex` (720p, 1080p, 4k)
 - **Gemini Omni 1.2 Flash** and **Gemini Omni 1.1 Flash** through `google-ai-studio` (360p, 720p, 1080p, 4k; up to 15 seconds on 1.2 and 10 on 1.1; frames, references, and source video edit/extend; always with audio)
-- **Seedance 2.5** through `bytedance` (480p, 720p, 1080p; clips up to 30 seconds)
+- **Seedance 2.5** through `bytedance` (480p, 720p, 1080p, 4k; clips up to 30 seconds; draft mode)
 - **Seedance 2.5 Flash** through `bytedance` (480p, 720p; clips up to 30 seconds)
-- **Seedance 2.0** and **Seedance 1.5 Pro** through `bytedance` (720p, 1080p), **Seedance 2.0 Fast** through `bytedance` (720p only)
-- **Seedance 2.0 Mini** through `bytedance` (480p, 720p)
+- **Seedance 2.0** through `bytedance` (480p, 720p, 1080p, 4k), **Seedance 2.0 Fast** and **Seedance 2.0 Mini** through `bytedance` (480p, 720p)
+- **Seedance 1.5 Pro** through `bytedance` (720p, 1080p)
 - **KLING v3.0** and **KLING v3.0 Turbo** through `atlascloud` (720p, 1080p; KLING v3.0 also 4k), **KLING v3.0 Pro** through `atlascloud` (1080p only)
 - **KLING 3.0 Omni** through `atlascloud` (720p, 1080p, 4k; 3–15 seconds; optional audio; first/last frames, reference images, and a reference video)
 - **Luma Ray 3.2** through `atlascloud` (540p, 720p, 1080p; 5 or 10 seconds, 5 with frames; silent video; first/last frames)
 - **MiniMax Hailuo 2.3** through `minimax` (720p, 768p, 1080p; 6 or 10 seconds, 1080p only 6; silent video; first frame)
 - **MiniMax H3** through `minimax` (768p, 2K; 4–15 seconds, always with audio) and **MiniMax H3 Max** through `minimax` (480p, 768p; 5–15 seconds, always with audio)
 - **Wan 3.0 Video** and **Wan 3.0 Video Prime** through `alibaba` (480p, 720p, 1080p; 2–30 seconds; optional audio; first/last frames and reference images), **Wan 2.6 Text-to-Video** through `alibaba` (720p, 1080p; text only, always with audio)
+- **HappyWan** and **HappyWan Prime** through `alibaba` (480p, 720p, 1080p; 2–45 seconds; optional audio; first/last frames and reference images)
+- **HappyHorse 1.1** (480p, 720p, 1080p) and **HappyHorse 1.0** (720p, 1080p) through `alibaba` (3–15 seconds; always with audio; first frame and reference images)
 - **VEED Fabric 1.0** and **VEED Fabric 1.0 Fast** through `atlascloud` (480p, 720p; lip-synced talking video from one image and one speech track, as long as the audio)
 
 You can find the current list of video-capable models on our [models page with the video filter enabled](https://llmgateway.io/models?filters=1&videoGeneration=true) or programmatically through the [/v1/models endpoint](/v1_models).
@@ -53,19 +55,22 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 | Field              | Type             | Required | Description                                                                                                                                                      |
 | ------------------ | ---------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `model`            | string           | yes      | Any video-capable model from the filtered models page                                                                                                            |
-| `prompt`           | string           | yes      | Text prompt for the video                                                                                                                                        |
-| `seconds`          | number           | yes      | Duration in seconds. Supported values depend on the model (see below)                                                                                            |
+| `prompt`           | string           | yes      | Text prompt for the video. Not needed with `draft_id`                                                                                                            |
+| `seconds`          | number           | yes      | Duration in seconds. Supported values depend on the model (see below). Not needed with `draft_id`                                                                |
 | `size`             | string           | no       | `widthxheight`, limited to the sizes supported by the selected model. Defaults to `1280x720`, or to the model's closest landscape size when it has no `1280x720` |
 | `audio`            | boolean          | no       | Whether to include audio in the output. Defaults to `true`, or `false` on models that only generate silent video                                                 |
 | `reasoning_effort` | string           | no       | FLUX 3 Max only: prompt reasoning effort, `low` or `high` (default `high`); not a visual-quality or resolution setting                                           |
+| `seed`             | integer          | no       | Seedance 2.x only: `-1` (random) to `2147483647`, for reproducible output                                                                                        |
 | `image`            | object           | no       | Optional first frame for image-to-video generation (see first/last frame inputs below)                                                                           |
 | `last_frame`       | object           | no       | Optional ending frame when `image` is provided (see first/last frame inputs below)                                                                               |
-| `reference_images` | array            | no       | One to three provider-specific image inputs (up to ten on Wan 3.0)                                                                                               |
+| `reference_images` | array            | no       | Provider-specific image inputs; the limit depends on the model (see below)                                                                                       |
 | `input_reference`  | object           | no       | Alias for one or more `reference_images`                                                                                                                         |
-| `reference_videos` | array            | no       | One to three reference video HTTPS URLs (Seedance 2.x and Gemini Omni, see below)                                                                                |
-| `reference_audios` | array            | no       | One to three reference audio HTTPS URLs (Seedance 2.x and VEED Fabric, see below)                                                                                |
+| `reference_videos` | array            | no       | Reference video HTTPS URLs (Seedance 2.x, Gemini Omni and KLING 3.0 Omni, see below)                                                                             |
+| `reference_audios` | array            | no       | Reference audio HTTPS URLs (Seedance 2.x and VEED Fabric, see below)                                                                                             |
 | `video`            | string or object | no       | LLMGateway extension: source video HTTPS URL to edit or extend (Gemini Omni only, see below)                                                                     |
 | `video_task`       | string           | no       | LLMGateway extension: `edit` (default) or `extend` for `video`                                                                                                   |
+| `draft`            | boolean          | no       | LLMGateway extension: render a 480p draft (Seedance 2.5, see draft mode below)                                                                                   |
+| `draft_id`         | string           | no       | LLMGateway extension: render a completed draft again at 1080p or 4K (see draft mode below)                                                                       |
 | `callback_url`     | string           | no       | LLMGateway extension for completion webhooks                                                                                                                     |
 | `callback_secret`  | string           | no       | LLMGateway extension used to sign webhook deliveries                                                                                                             |
 
@@ -77,11 +82,11 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 | Veo 3.1               | `google-vertex`    | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`, `3840x2160`, `2160x3840`                       | `4`, `6`, `8`, `10` |
 | Gemini Omni 1.2 Flash | `google-ai-studio` | `640x360`, `360x640`, `1280x720`, `720x1280`, `1920x1080`, `1080x1920`, `3840x2160`, `2160x3840` | `3`–`15`            |
 | Gemini Omni 1.1 Flash | `google-ai-studio` | `640x360`, `360x640`, `1280x720`, `720x1280`, `1920x1080`, `1080x1920`, `3840x2160`, `2160x3840` | `3`–`10`            |
-| Seedance 2.5          | `bytedance`        | `848x480`, `854x480`, `480x854`, `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                | `4`–`30`            |
-| Seedance 2.5 Flash    | `bytedance`        | `848x480`, `854x480`, `480x854`, `1280x720`, `720x1280`                                          | `4`–`30`            |
-| Seedance 2.0          | `bytedance`        | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                                                 | `4`–`15`            |
-| Seedance 2.0 Fast     | `bytedance`        | `1280x720`, `720x1280`                                                                           | `4`–`15`            |
-| Seedance 2.0 Mini     | `bytedance`        | `1280x720`, `720x1280`, `848x480`, `854x480`, `480x854`                                          | `4`–`15`            |
+| Seedance 2.5          | `bytedance`        | Seedance 2.x sizes (below) at 480p, 720p, 1080p, 4k                                              | `4`–`30`            |
+| Seedance 2.5 Flash    | `bytedance`        | Seedance 2.x sizes (below) at 480p, 720p                                                         | `4`–`30`            |
+| Seedance 2.0          | `bytedance`        | Seedance 2.x sizes (below) at 480p, 720p, 1080p, 4k                                              | `4`–`15`            |
+| Seedance 2.0 Fast     | `bytedance`        | Seedance 2.x sizes (below) at 480p, 720p                                                         | `4`–`15`            |
+| Seedance 2.0 Mini     | `bytedance`        | Seedance 2.x sizes (below) at 480p, 720p                                                         | `4`–`15`            |
 | Seedance 1.5 Pro      | `bytedance`        | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                                                 | `5`, `10`           |
 | KLING v3.0            | `atlascloud`       | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`, `3840x2160`, `2160x3840`                       | `5`, `10`           |
 | KLING v3.0 Turbo      | `atlascloud`       | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                                                 | `5`, `10`           |
@@ -93,13 +98,25 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 | MiniMax H3 Max        | `minimax`          | `848x480`, `854x480`, `480x854`, `1366x768`, `768x1366`                                          | `5`–`15`            |
 | Wan 3.0 Video, Prime  | `alibaba`          | `854x480`, `480x854`, `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                           | `2`–`30`            |
 | Wan 2.6 Text-to-Video | `alibaba`          | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                                                 | `2`–`15`            |
+| HappyWan, Prime       | `alibaba`          | `854x480`, `480x854`, `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                           | `2`–`45`            |
+| HappyHorse 1.1        | `alibaba`          | `854x480`, `480x854`, `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                           | `3`–`15`            |
+| HappyHorse 1.0        | `alibaba`          | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                                                 | `3`–`15`            |
 | VEED Fabric 1.0, Fast | `atlascloud`       | `854x480`, `480x854`, `1280x720`, `720x1280`                                                     | audio length, ≤ 300 |
 
-Requests return `400` when the selected provider cannot serve the requested `size` or `seconds`. Gemini Omni 1.2 Flash accepts `3`–`10` seconds with first/last frames. Seedance, KLING, Luma Ray, MiniMax H3, and Wan 3.0 derive the aspect ratio from the requested `size` (16:9 for landscape, 9:16 for portrait); Luma Ray and Seedance 2.5 frame requests instead follow the first frame's aspect ratio. MiniMax Hailuo 2.3 generates 10-second clips only below 1080p.
+Seedance 2.x sizes, by aspect ratio:
+
+| Resolution | 16:9                 | 9:16        | 4:3         | 1:1         | 3:4         | 21:9        |
+| ---------- | -------------------- | ----------- | ----------- | ----------- | ----------- | ----------- |
+| 480p       | `854x480`, `848x480` | `480x854`   | `752x560`   | `640x640`   | `560x752`   | `992x432`   |
+| 720p       | `1280x720`           | `720x1280`  | `1112x834`  | `960x960`   | `834x1112`  | `1470x630`  |
+| 1080p      | `1920x1080`          | `1080x1920` | `1664x1248` | `1440x1440` | `1248x1664` | `2206x946`  |
+| 4k         | `3840x2160`          | `2160x3840` | `3326x2494` | `2880x2880` | `2494x3326` | `4398x1886` |
+
+Requests return `400` when the selected provider cannot serve the requested `size` or `seconds`. Gemini Omni 1.2 Flash accepts `3`–`10` seconds with first/last frames. Seedance sends the requested `size`'s aspect ratio and resolution; the exact pixel size is the provider's (Seedance 2.0 renders 480p 16:9 as 864×496). KLING, Luma Ray, MiniMax H3, Wan 3.0, HappyWan, and HappyHorse derive the aspect ratio from the requested `size` (16:9 for landscape, 9:16 for portrait); Luma Ray, Seedance 2.5, Seedance 2.5 Flash, and HappyHorse frame requests instead follow the first frame's aspect ratio. MiniMax Hailuo 2.3 generates 10-second clips only below 1080p.
 
 On text-to-video models the smallest request is `model`, `prompt`, and a supported `seconds` (models that need an input image, and VEED Fabric, which also needs a reference audio clip, take those inputs as well): without `size` the gateway picks `1280x720`, or the model's closest landscape size when it has none (`1366x768` on MiniMax H3 and H3 Max, `1920x1080` on KLING v3.0 Pro), and without `audio` it generates audio wherever the model can.
 
-**KLING v3.0 Turbo**, **MiniMax H3**, **MiniMax H3 Max**, **Wan 2.6 Text-to-Video**, and **Gemini Omni** always generate audio and do not support `audio: false`; silent requests return a `400`. Use **KLING v3.0** (`kling-v3-0`) when you need silent output. **MiniMax Hailuo 2.3** and **Luma Ray 3.2** generate silent video only, so `audio: true` returns a `400` on them.
+**KLING v3.0 Turbo**, **MiniMax H3**, **MiniMax H3 Max**, **Wan 2.6 Text-to-Video**, **HappyHorse**, and **Gemini Omni** always generate audio and do not support `audio: false`; silent requests return a `400`. Use **KLING v3.0** (`kling-v3-0`) when you need silent output. **MiniMax Hailuo 2.3** and **Luma Ray 3.2** generate silent video only, so `audio: true` returns a `400` on them.
 
 ### FLUX 3 Max options
 
@@ -127,19 +144,21 @@ curl -X POST "https://api.llmgateway.io/v1/videos" \
 
 Frame inputs interpolate a video between a starting frame and an optional ending frame. You provide the first frame as `image` and, optionally, the ending frame as `last_frame`. The gateway tags each one with the correct role for the provider, so you don't set roles yourself.
 
-| Field        | Required           | Accepted input                   | Available on                                                                                                                                                                                                                                              |
-| ------------ | ------------------ | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `image`      | for frame mode     | HTTPS URL **or** base64 data URL | **FLUX 3 Max** (`fal-ai`), **Seedance 2.x** (`bytedance`), **KLING v3.0 / Pro / Turbo / Omni** and **Luma Ray 3.2** (`atlascloud`), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0 (`alibaba`), `minimax`, `xai`                    |
-| `last_frame` | no (needs `image`) | HTTPS URL **or** base64 data URL | **FLUX 3 Max** (`fal-ai`), **Seedance 2.x** (`bytedance`), **KLING v3.0 / Pro / Turbo / Omni** and **Luma Ray 3.2** (`atlascloud`), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0 (`alibaba`), **MiniMax H3 / H3 Max** (`minimax`) |
+| Field        | Required           | Accepted input                   | Available on                                                                                                                                                                                                                                                        |
+| ------------ | ------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `image`      | for frame mode     | HTTPS URL **or** base64 data URL | **FLUX 3 Max** (`fal-ai`), **Seedance 2.x** (`bytedance`), **KLING v3.0 / Pro / Turbo / Omni** and **Luma Ray 3.2** (`atlascloud`), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0, HappyWan, HappyHorse (`alibaba`), `minimax`, `xai`        |
+| `last_frame` | no (needs `image`) | HTTPS URL **or** base64 data URL | **FLUX 3 Max** (`fal-ai`), **Seedance 2.x** (`bytedance`), **KLING v3.0 / Pro / Turbo / Omni** and **Luma Ray 3.2** (`atlascloud`), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0, HappyWan (`alibaba`), **MiniMax H3 / H3 Max** (`minimax`) |
 
 #### Rules and limits
 
 - **Seedance scope.** Frame inputs are supported on **Seedance 2.5**, **Seedance 2.5 Flash**, **Seedance 2.0**, **Seedance 2.0 Fast**, and **Seedance 2.0 Mini** (`seedance-2-5`, `seedance-2-5-flash`, `seedance-2-0`, `seedance-2-0-fast`, `seedance-2-0-mini`). Sending `image`/`last_frame` to Seedance 1.5 Pro or any other ByteDance model returns a `400`.
+- **Seedance frame shape.** The 2.0 series crops the first frame from the center to the requested `size`'s aspect ratio. Seedance 2.5 and 2.5 Flash only accept the provider's `adaptive` ratio with a first frame, so the video keeps the first frame's aspect ratio at the requested resolution; send a frame already cropped to the shape you want. The job records the size it will deliver.
 - **KLING and Luma scope.** Frame inputs are supported on **KLING v3.0**, **Pro**, **Turbo**, and **3.0 Omni** (`kling-v3-0`, `kling-v3-0-pro`, `kling-v3-0-turbo`, `kling-v3-0-omni`) and **Luma Ray 3.2** (`luma-ray-3-2`). KLING v3.0, Pro, and Turbo need `5` or `10` seconds with frames; Omni accepts any listed duration and Luma only `5`. Luma image-to-video follows the first frame's aspect ratio. The gateway uploads base64 frames to AtlasCloud's media endpoint automatically, so both HTTPS URLs and base64 data URLs are accepted.
-- **Wan scope.** Frame inputs are supported on **Wan 3.0 Video** and **Wan 3.0 Video Prime** (`wan-3-0-video`, `wan-3-0-video-prime`). Wan 2.6 Text-to-Video accepts text only. Frames must be at least 240 pixels per side.
+- **Wan scope.** Frame inputs are supported on **Wan 3.0 Video**, **Wan 3.0 Video Prime**, **HappyWan**, and **HappyWan Prime** (`wan-3-0-video`, `wan-3-0-video-prime`, `happywan`, `happywan-prime`). Wan 2.6 Text-to-Video accepts text only. Frames must be at least 240 pixels per side.
+- **HappyHorse scope.** HappyHorse 1.1 and 1.0 (`happyhorse-1-1`, `happyhorse-1-0`) take a first frame only, at least 300 pixels per side.
 - **FLUX scope.** FLUX 3 Max (`fal-ai`) accepts first and last frames as HTTPS URLs or base64 data URLs; use `image` for the start and `last_frame` for the optional end.
 - **`last_frame` requires `image`.** Providing `last_frame` without `image` returns a `400`.
-- **`last_frame` needs end-frame support.** Grok Imagine Video (`xai`) and MiniMax Hailuo 2.3 take a start frame only; sending `last_frame` to them returns a `400`.
+- **`last_frame` needs end-frame support.** Grok Imagine Video (`xai`), MiniMax Hailuo 2.3, and HappyHorse take a start frame only; sending `last_frame` to them returns a `400`.
 - **Discover support per mapping.** Each active video provider entry in [`GET /v1/models`](/v1_models) has `supports_video_start_frame`, `supports_video_end_frame`, and `max_input_images` (the most `reference_images` it accepts, 0 when none). Retired mappings returned with `include_deactivated=true` may omit them.
 - **Not combinable with references.** First/last frame inputs (`image`, `last_frame`) cannot be combined with reference inputs (`reference_images`, `input_reference`, `reference_videos`, `reference_audios`).
 
@@ -178,11 +197,11 @@ curl -X POST "https://api.llmgateway.io/v1/videos" \
 
 Seedance 2.x (`seedance-2-5`, `seedance-2-5-flash`, `seedance-2-0`, `seedance-2-0-fast`, `seedance-2-0-mini`) can generate a video that is guided by reference **images**, **videos**, and **audio** — sometimes called omni-reference. You attach references as top-level fields in the same `POST /v1/videos` payload; the gateway forwards each one to the provider tagged with the correct role, so you don't set roles yourself.
 
-| Reference type | Payload field                                | Count | Accepted input                   | Available on                                                                                                                      |
-| -------------- | -------------------------------------------- | ----- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Image          | `reference_images` (`input_reference` alias) | 1–3   | HTTPS URL **or** base64 data URL | Seedance 2.x, Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0 (`alibaba`, up to 10), VEED Fabric (exactly 1) |
-| Video          | `reference_videos`                           | 1–3   | HTTPS URL only                   | Seedance 2.x, Gemini Omni (`google-ai-studio`)                                                                                    |
-| Audio          | `reference_audios`                           | 1–3   | HTTPS URL only                   | Seedance 2.x, VEED Fabric (exactly 1)                                                                                             |
+| Reference type | Payload field                                | Count | Accepted input                   | Available on                                                                                                                                                                                       |
+| -------------- | -------------------------------------------- | ----- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Image          | `reference_images` (`input_reference` alias) | 1–3   | HTTPS URL **or** base64 data URL | Seedance 2.x (see limits below), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0 and HappyWan (`alibaba`, up to 10), HappyHorse (`alibaba`, up to 9), VEED Fabric (exactly 1) |
+| Video          | `reference_videos`                           | 1–3   | HTTPS URL only                   | Seedance 2.x (see limits below), Gemini Omni (`google-ai-studio`)                                                                                                                                  |
+| Audio          | `reference_audios`                           | 1–3   | HTTPS URL only                   | Seedance 2.x (see limits below), VEED Fabric (exactly 1)                                                                                                                                           |
 
 Each list item accepts either a bare URL string or an object form:
 
@@ -196,10 +215,11 @@ You can mix all three reference types in one request. The `prompt` can be a ligh
 
 - **HTTPS only for video and audio.** `reference_videos` and `reference_audios` must be publicly reachable HTTPS URLs (the provider fetches them). base64 data URLs are rejected for video/audio; images may be HTTPS URLs or base64 data URLs.
 - **Reference video resolution.** Seedance requires reference video frames to be at least ~409,600 pixels (roughly 480p or larger). Low-resolution clips such as 360p are rejected with a `400`.
+- **Seedance limits.** Seedance 2.5 takes up to 30 reference images, 10 videos and 10 audio clips; Seedance 2.5 Flash up to 10 images, 5 videos and 5 audio clips; the 2.0 series up to 9 images, 3 videos and 3 audio clips. The 2.0 series needs a reference image or video alongside reference audio.
 - **Not combinable with frames.** Reference inputs (`reference_images`, `reference_videos`, `reference_audios`) cannot be combined with the first/last frame inputs (`image`, `last_frame`).
 - **Provider scope.** Reference videos are only supported on Seedance 2.x, Gemini Omni, and KLING 3.0 Omni (one video), and reference audio only on Seedance 2.x and VEED Fabric; sending them to other models returns a `400`. **KLING v3.0**, **Pro**, and **Turbo** and **Luma Ray 3.2** do not support any reference inputs; use first/last frame inputs instead.
 - **KLING 3.0 Omni references.** Up to 7 reference images, or one reference video plus up to 4 images; no reference audio and no references at 4k. Omni generates no audio with a reference video, so send `audio: false`.
-- **Wan 3.0 references.** Wan 3.0 Video and Prime accept up to 10 reference images and no reference video or audio. Refer to them in the prompt as "Image 1", "Image 2", and so on, in the order sent.
+- **Wan 3.0, HappyWan, and HappyHorse references.** Wan 3.0 and HappyWan accept up to 10 reference images, HappyHorse up to 9 with a short side of at least 400 pixels; none take reference video or audio. Refer to them in the prompt as "Image 1", "Image 2", and so on, in the order sent.
 - **Gemini Omni references.** Use up to 3 reference video clips of about 3 seconds each; their audio is ignored. Refer to references in the prompt as `<IMAGE_REF_0>` or `<VIDEO_REF_0>` to say how each one is used.
 - **Moderation still applies.** The output is subject to the provider's content moderation. Blocked generations finish as `failed` and are logged with a `content_filter` finish reason. The [gateway content filter](/resources/error-handling#gateway-content-filter) may also reject the request with a `403` before a job is created.
 
@@ -260,6 +280,27 @@ curl -X POST "https://api.llmgateway.io/v1/videos" \
     ]
   }'
 ```
+
+### Draft mode (Seedance 2.5)
+
+Render a cheap 480p draft first, then render the approved one at 1080p or 4K. The final reuses the draft's prompt, inputs, duration, aspect ratio, seed and audio, so it matches the draft closely; it is a new render, billed at the final resolution.
+
+1. Create the draft with `"draft": true`. It renders at 480p (`size` omitted or any 480p size) and is billed as a 480p clip.
+2. Once it is `completed`, send `draft_id` with the draft's `id`, the same `model`, and a 1080p or 4K `size`. Leave out `image`, `last_frame`, references, `seed` and `audio`; `prompt` and `seconds` are ignored.
+
+```bash
+curl -X POST "https://api.llmgateway.io/v1/videos" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "bytedance/seedance-2-5",
+    "draft_id": "<draft video id>",
+    "size": "3840x2160"
+  }'
+```
+
+- A draft can be rendered again for 14 days, only from the project that created it, and only by the credential that rendered it, so this request never falls back to another provider or key.
+- 1080p and 4K output use 10-bit H.265/HEVC; some players need an update or VLC.
 
 ### Talking video (VEED Fabric)
 
@@ -348,17 +389,19 @@ Seedance (ByteDance) bills the provider's `usage.completion_tokens`, not rounded
 | -------------------- | ---------- | ------------------------------------- | ---------------------------------- |
 | `seedance-2-5`       | 480p, 720p | $10.70                                | $6.40                              |
 | `seedance-2-5`       | 1080p      | $11.70                                | $7.00                              |
+| `seedance-2-5`       | 4k         | $4.70                                 | $2.90                              |
 | `seedance-2-5-flash` | 480p, 720p | $7.00                                 | $4.30                              |
-| `seedance-2-0`       | 720p       | $7.00                                 | $4.30                              |
+| `seedance-2-0`       | 480p, 720p | $7.00                                 | $4.30                              |
 | `seedance-2-0`       | 1080p      | $7.70                                 | $4.70                              |
-| `seedance-2-0-fast`  | 720p       | $5.60                                 | $3.30                              |
+| `seedance-2-0`       | 4k         | $4.00                                 | $2.40                              |
+| `seedance-2-0-fast`  | 480p, 720p | $5.60                                 | $3.30                              |
 | `seedance-2-0-mini`  | 480p, 720p | $3.50                                 | $2.10                              |
 
-Generated audio does not change these Seedance 2.x token rates. Reference images or audio alone use the **without video input** tier. Pixel dimensions, aspect ratio, input-video length, and output frames determine token consumption; a per-second estimate is not the final charge. For example, Seedance 2.0 Mini's 480p landscape output is 864×496, regardless of its nominal requested size.
+Generated audio does not change these Seedance 2.x token rates. Reference images or audio alone use the **without video input** tier. Pixel dimensions, aspect ratio, input-video length, and output frames determine token consumption; a per-second estimate is not the final charge. For example, the 2.0 series' 480p landscape output is 864×496, regardless of its nominal requested size.
 
 `seedance-1-5-pro` costs **$2.40 / 1M tokens with generated audio** or **$1.20 / 1M tokens without audio**, at either supported resolution. Its requested resolution is forwarded explicitly. This mapping retires on **November 11, 2026**. Offline/flex and Draft settings are not exposed by this API.
 
-A successful provider response without valid billing usage is retried up to 12 times before settlement and completion callbacks. If billing data is still missing, the job is billed once at the model's per-second list price for the requested duration and resolution (the figure shown on the models page), its log is marked as an estimated cost, and the job then reports `usage.cost` and sends its completion callback like any other. See the [official BytePlus pricing and billing rules](https://docs.byteplus.com/docs/modelark/model-pricing).
+A successful provider response without valid billing usage is retried up to 12 times before settlement and completion callbacks. If billing data is still missing, the job is billed once at the model's per-second list price for the requested duration and resolution (the figure shown on the models page), plus, for a request with reference videos, the maximum input-video duration reserved at submission, so the charge equals the reservation. Its log is marked as an estimated cost, and the job then reports `usage.cost` and sends its completion callback like any other. See the [official BytePlus pricing and billing rules](https://docs.byteplus.com/docs/modelark/model-pricing).
 
 KLING (AtlasCloud):
 
@@ -371,13 +414,17 @@ KLING (AtlasCloud):
 | `kling-v3-0-turbo` | `atlascloud` | 720p       | `$0.168 / second` | n/a (audio only)  |
 | `kling-v3-0-turbo` | `atlascloud` | 1080p      | `$0.21 / second`  | n/a (audio only)  |
 
-Wan (Alibaba), billed per second of generated video at the requested resolution; audio does not change the price:
+Wan and HappyHorse (Alibaba), billed per second of generated video at the requested resolution; audio does not change the price:
 
 | Model                 | Provider  | 480p              | 720p             | 1080p            |
 | --------------------- | --------- | ----------------- | ---------------- | ---------------- |
 | `wan-3-0-video`       | `alibaba` | `$0.05 / second`  | `$0.10 / second` | `$0.20 / second` |
 | `wan-3-0-video-prime` | `alibaba` | `$0.068 / second` | `$0.14 / second` | `$0.28 / second` |
 | `wan-2-6-t2v`         | `alibaba` | n/a               | `$0.10 / second` | `$0.15 / second` |
+| `happywan`            | `alibaba` | `$0.05 / second`  | `$0.10 / second` | `$0.20 / second` |
+| `happywan-prime`      | `alibaba` | `$0.068 / second` | `$0.14 / second` | `$0.28 / second` |
+| `happyhorse-1-1`      | `alibaba` | `$0.07 / second`  | `$0.14 / second` | `$0.18 / second` |
+| `happyhorse-1-0`      | `alibaba` | n/a               | `$0.14 / second` | `$0.24 / second` |
 
 KLING 3.0 Omni and Luma Ray 3.2 (AtlasCloud), billed per second of generated video:
 

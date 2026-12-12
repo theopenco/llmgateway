@@ -5,6 +5,8 @@ import { forwardedCustomHeaders } from "@/chat/tools/extract-custom-headers.js";
 import { internalApiOriginHeaders } from "@/lib/api-origin.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { resolveRequestId } from "@/lib/request-id.js";
 import {
 	filterAccessibleModels,
 	getModelsAccess,
@@ -67,11 +69,12 @@ function bearerToken(authorization: string | undefined): string | undefined {
  * set when the caller actually sent them.
  */
 function forwardedHeaders(c: Context<ServerTypes>): Record<string, string> {
-	const passthrough = ["x-request-id", "x-source", "x-debug", "x-session-id"];
+	const passthrough = ["x-source", "x-debug", "x-session-id"];
 	const optional = ["x-no-fallback", "x-no-cache"];
 
 	return {
 		"Content-Type": "application/json",
+		"x-request-id": resolveRequestId(c),
 		Authorization: c.req.header("Authorization") ?? "",
 		"User-Agent": c.req.header("User-Agent") ?? "",
 		"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
@@ -147,6 +150,7 @@ aisdk.post("/language-model", async (c) => {
 		headers: forwardedHeaders(c),
 		body: JSON.stringify(body),
 	});
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		const text = await response.text();

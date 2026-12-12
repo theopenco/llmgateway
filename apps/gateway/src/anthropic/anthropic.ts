@@ -26,6 +26,8 @@ import {
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { resolveRequestId } from "@/lib/request-id.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { extractAnthropicSessionId } from "@/lib/session-id.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
@@ -279,6 +281,9 @@ const anthropicRequestSchema = z.object({
 	temperature: z.number().min(0).max(1).optional().openapi({
 		description: "Sampling temperature between 0 and 1",
 		example: 0.7,
+	}),
+	stop_sequences: z.array(z.string()).optional().openapi({
+		description: "Custom text sequences that stop generation",
 	}),
 	tools: z.array(anthropicToolSchema).optional().openapi({
 		description: "Available tools for the model to use",
@@ -1306,6 +1311,14 @@ anthropic.openapi(messages, async (c) => {
 		}
 	}
 
+	// The inner chat completions schema caps `stop` at 4 entries (OpenAI
+	// semantics). Forward the first 4 rather than rejecting: before stop
+	// sequences were threaded through at all, extra entries were silently
+	// dropped, so a 400 here would break previously-working requests.
+	if (anthropicRequest.stop_sequences?.length) {
+		openaiRequest.stop = anthropicRequest.stop_sequences.slice(0, 4);
+	}
+
 	// Translate Anthropic reasoning controls (extended `thinking` and adaptive
 	// `output_config.effort`) onto the unified reasoning fields the inner
 	// /v1/chat/completions endpoint understands. Without this, native-Anthropic
@@ -1353,7 +1366,7 @@ anthropic.openapi(messages, async (c) => {
 			Authorization: c.req.header("Authorization") ?? "",
 			"x-api-key": c.req.header("x-api-key") ?? "",
 			"User-Agent": userAgent,
-			"x-request-id": c.req.header("x-request-id") ?? "",
+			"x-request-id": resolveRequestId(c),
 			"x-source": c.req.header("x-source") ?? "",
 			"x-debug": c.req.header("x-debug") ?? "",
 			"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
@@ -1385,6 +1398,7 @@ anthropic.openapi(messages, async (c) => {
 		},
 		body: JSON.stringify(openaiRequest),
 	});
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		logger.warn("Anthropic -> OpenAI request failed", {

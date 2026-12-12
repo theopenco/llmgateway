@@ -147,6 +147,7 @@ import {
 	getGoogleVertexVideoOutputPrefix,
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
+import { readImageInfo } from "@llmgateway/shared/image-dimensions";
 import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
 import {
 	buildSignedGatewayVideoLogContentUrl,
@@ -329,6 +330,119 @@ const SUPPORTED_VIDEO_SIZES = {
 		resolution: "hd",
 		orientation: "portrait",
 	},
+	// Seedance 4:3, 1:1, 3:4 and 21:9 frames (BytePlus ratio table).
+	"752x560": {
+		size: "752x560",
+		width: 752,
+		height: 560,
+		resolution: "480p",
+		orientation: "landscape",
+	},
+	"640x640": {
+		size: "640x640",
+		width: 640,
+		height: 640,
+		resolution: "480p",
+		orientation: "square",
+	},
+	"560x752": {
+		size: "560x752",
+		width: 560,
+		height: 752,
+		resolution: "480p",
+		orientation: "portrait",
+	},
+	"992x432": {
+		size: "992x432",
+		width: 992,
+		height: 432,
+		resolution: "480p",
+		orientation: "landscape",
+	},
+	"1112x834": {
+		size: "1112x834",
+		width: 1112,
+		height: 834,
+		resolution: "720p",
+		orientation: "landscape",
+	},
+	"960x960": {
+		size: "960x960",
+		width: 960,
+		height: 960,
+		resolution: "720p",
+		orientation: "square",
+	},
+	"834x1112": {
+		size: "834x1112",
+		width: 834,
+		height: 1112,
+		resolution: "720p",
+		orientation: "portrait",
+	},
+	"1470x630": {
+		size: "1470x630",
+		width: 1470,
+		height: 630,
+		resolution: "720p",
+		orientation: "landscape",
+	},
+	"1664x1248": {
+		size: "1664x1248",
+		width: 1664,
+		height: 1248,
+		resolution: "1080p",
+		orientation: "landscape",
+	},
+	"1440x1440": {
+		size: "1440x1440",
+		width: 1440,
+		height: 1440,
+		resolution: "1080p",
+		orientation: "square",
+	},
+	"1248x1664": {
+		size: "1248x1664",
+		width: 1248,
+		height: 1664,
+		resolution: "1080p",
+		orientation: "portrait",
+	},
+	"2206x946": {
+		size: "2206x946",
+		width: 2206,
+		height: 946,
+		resolution: "1080p",
+		orientation: "landscape",
+	},
+	"3326x2494": {
+		size: "3326x2494",
+		width: 3326,
+		height: 2494,
+		resolution: "4k",
+		orientation: "landscape",
+	},
+	"2880x2880": {
+		size: "2880x2880",
+		width: 2880,
+		height: 2880,
+		resolution: "4k",
+		orientation: "square",
+	},
+	"2494x3326": {
+		size: "2494x3326",
+		width: 2494,
+		height: 3326,
+		resolution: "4k",
+		orientation: "portrait",
+	},
+	"4398x1886": {
+		size: "4398x1886",
+		width: 4398,
+		height: 1886,
+		resolution: "4k",
+		orientation: "landscape",
+	},
 } as const;
 
 type SupportedVideoSize = keyof typeof SUPPORTED_VIDEO_SIZES;
@@ -352,11 +466,11 @@ const videoImageInputSchema = z
 const SEEDANCE_2_MAX_REFERENCE_IMAGES = 9;
 const DEFAULT_MAX_REFERENCE_IMAGES = 3;
 const ALIBABA_WAN3_MAX_REFERENCE_IMAGES = 10;
+// Seedance 2.5 takes 30 reference images and 10 videos and 10 audio clips.
 // Per-provider checks enforce lower limits.
-const MAX_REFERENCE_IMAGES = Math.max(
-	SEEDANCE_2_MAX_REFERENCE_IMAGES,
-	ALIBABA_WAN3_MAX_REFERENCE_IMAGES,
-);
+const MAX_REFERENCE_IMAGES = 30;
+const MAX_REFERENCE_MEDIA = 10;
+const DEFAULT_MAX_REFERENCE_VIDEOS = 3;
 const GEMINI_OMNI_MAX_SOURCE_VIDEO_SECONDS = 10;
 
 const videoReferenceImagesSchema = z
@@ -389,7 +503,7 @@ const videoReferenceVideoInputSchema = z
 const videoReferenceVideosSchema = z
 	.array(videoReferenceVideoInputSchema)
 	.min(1)
-	.max(3);
+	.max(MAX_REFERENCE_MEDIA);
 
 const referenceAudioUrlSchema = z
 	.string()
@@ -416,7 +530,7 @@ const videoReferenceAudioInputSchema = z
 const videoReferenceAudiosSchema = z
 	.array(videoReferenceAudioInputSchema)
 	.min(1)
-	.max(3);
+	.max(MAX_REFERENCE_MEDIA);
 
 const sourceVideoUrlSchema = z
 	.string()
@@ -447,8 +561,9 @@ const createVideoRequestSchema = z
 				"The video generation model to use. Supports current Veo and Sora video models, including provider-prefixed variants like openai/sora-2 or google-vertex/veo-3.1-generate-preview.",
 			example: "veo-3.1-generate-preview",
 		}),
-		prompt: z.string().min(1).openapi({
-			description: "Text prompt describing the video to generate.",
+		prompt: z.string().min(1).optional().openapi({
+			description:
+				"Text prompt describing the video to generate. Required unless draft_id is set.",
 			example:
 				"A cinematic drone shot flying through a neon-lit futuristic city at night",
 		}),
@@ -481,10 +596,20 @@ const createVideoRequestSchema = z
 				image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
 			},
 		}),
-		seconds: z.number().int().min(1).openapi({
+		seconds: z.number().int().min(1).optional().openapi({
 			description:
-				"Output duration in seconds. Supported values depend on the selected model.",
+				"Output duration in seconds. Supported values depend on the selected model. Required unless draft_id is set.",
 			example: 8,
+		}),
+		draft: z.boolean().optional().openapi({
+			description:
+				"LLMGateway extension. Renders a cheaper 480p draft that draft_id can later render at 1080p or 4K with the same seed and inputs. Seedance 2.5 only.",
+			example: true,
+		}),
+		draft_id: z.string().min(1).optional().openapi({
+			description:
+				"LLMGateway extension. ID of a completed draft video from this project to render at size (1080p or 4K). The draft's prompt, inputs, duration, aspect ratio, seed and audio are reused, so prompt and seconds are ignored and inputs, seed and audio must be omitted.",
+			example: "video_draft_id",
 		}),
 		audio: z.boolean().optional().openapi({
 			description:
@@ -494,11 +619,16 @@ const createVideoRequestSchema = z
 		reasoning_effort: z.enum(["low", "high"]).optional().openapi({
 			description: "FLUX 3 Max reasoning effort. Defaults to high.",
 		}),
+		seed: z.number().int().min(-1).max(2147483647).optional().openapi({
+			description:
+				"Seed for reproducible output; -1 picks a random one. ByteDance Seedance 2.x only.",
+			example: 42,
+		}),
 		n: z.number().int().optional(),
 		image: videoImageInputSchema.optional(),
 		reference_images: videoReferenceImagesSchema.optional().openapi({
 			description:
-				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.x models accept up to 9 and Alibaba Wan 3.0 up to 10; other providers accept up to 3.",
+				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 accepts up to 30, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
 			example: [
 				{
 					image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
@@ -507,7 +637,7 @@ const createVideoRequestSchema = z
 		}),
 		reference_videos: videoReferenceVideosSchema.optional().openapi({
 			description:
-				"One to three reference videos (HTTPS URLs) for omni-reference video generation. Currently supported on ByteDance Seedance 2.x and Gemini Omni models and can be combined with reference_images.",
+				"Reference videos (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x (up to 10 on Seedance 2.5, 5 on 2.5 Flash, 3 on the 2.0 series) and Gemini Omni (up to 3) and can be combined with reference_images.",
 			example: [
 				{
 					video_url: "https://example.com/reference-motion.mp4",
@@ -522,7 +652,7 @@ const createVideoRequestSchema = z
 		}),
 		reference_audios: videoReferenceAudiosSchema.optional().openapi({
 			description:
-				"One to three reference audio clips (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x models, where they can be combined with reference_images and reference_videos, and on VEED Fabric models, which take exactly one clip as the speech to lip-sync to one input_reference image.",
+				"Reference audio clips (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x models (up to 10 on Seedance 2.5, 5 on 2.5 Flash, 3 on the 2.0 series, which also need a reference image or video), where they can be combined with reference_images and reference_videos, and on VEED Fabric models, which take exactly one clip as the speech to lip-sync to one input_reference image.",
 			example: [
 				{
 					audio_url: "https://example.com/reference-track.mp3",
@@ -570,6 +700,40 @@ const createVideoRequestSchema = z
 			value.input_reference !== undefined ||
 			value.reference_videos !== undefined ||
 			value.reference_audios !== undefined;
+
+		if (value.draft_id === undefined) {
+			for (const field of ["prompt", "seconds"] as const) {
+				if (value[field] === undefined) {
+					ctx.addIssue({
+						code: z.ZodIssueCode.custom,
+						message: `${field} is required`,
+						path: [field],
+					});
+				}
+			}
+		} else {
+			if (value.draft === true) {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					message: "draft cannot be combined with draft_id",
+					path: ["draft"],
+				});
+			}
+			if (
+				hasFrameInput ||
+				hasReferenceInput ||
+				value.video !== undefined ||
+				value.audio !== undefined ||
+				value.seed !== undefined
+			) {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					message:
+						"draft_id reuses the draft's inputs, seed and audio; omit image, last_frame, references, video, seed and audio",
+					path: ["draft_id"],
+				});
+			}
+		}
 
 		if (value.last_frame !== undefined && value.image === undefined) {
 			ctx.addIssue({
@@ -922,6 +1086,37 @@ interface ResolvedVideoExecution {
 interface ParsedVideoRequest {
 	rawBody: unknown;
 	request: z.infer<typeof createVideoRequestSchema>;
+}
+
+/** A create request with the fields a draft_id request reuses filled in. */
+type CreateVideoRequest = z.infer<typeof createVideoRequestSchema> & {
+	prompt: string;
+	seconds: number;
+};
+
+/** Draft mode for ByteDance: render a 480p draft, or render a draft again. */
+type VideoDraftOptions =
+	| { mode: "draft" }
+	| {
+			mode: "finalize";
+			upstreamId: string;
+			durationSeconds: number;
+			includeAudio: boolean;
+			hasVideoInput: boolean;
+	  };
+
+/** Output resolutions a draft can be rendered at again. */
+const VIDEO_DRAFT_FINAL_RESOLUTIONS: ReadonlySet<string> = new Set([
+	"1080p",
+	"4k",
+]);
+
+interface VideoDraft {
+	job: VideoJobRecord;
+	durationSeconds: number;
+	includeAudio: boolean;
+	hasVideoInput: boolean;
+	referenceVideoCount: number;
 }
 
 type VideoImageInput = z.infer<typeof videoImageInputSchema>;
@@ -1281,9 +1476,28 @@ function isBytedanceSeedance2Model(externalId: string): boolean {
 		externalId === "dreamina-seedance-2-0-260128" ||
 		externalId === "dreamina-seedance-2-0-fast-260128" ||
 		externalId === "dreamina-seedance-2-0-mini-260615" ||
+		isBytedanceSeedance25Model(externalId)
+	);
+}
+
+// Seedance 2.5 series: only ratio "adaptive" with a first frame, more
+// references, and reference audio without an image or video.
+function isBytedanceSeedance25Model(externalId: string): boolean {
+	return (
 		externalId === "dreamina-seedance-2-5-260628" ||
 		externalId === "dreamina-seedance-2-5-flash-261115"
 	);
+}
+
+// BytePlus caps reference videos and audio clips separately per model.
+function getSeedanceMaxReferenceMedia(externalId: string): number {
+	if (externalId === "dreamina-seedance-2-5-260628") {
+		return 10;
+	}
+	if (externalId === "dreamina-seedance-2-5-flash-261115") {
+		return 5;
+	}
+	return 3;
 }
 
 function isGoogleVertexVideoProvider(providerId: string): boolean {
@@ -1314,8 +1528,19 @@ function isAtlasCloudLumaRayModel(externalId: string): boolean {
 const KLING_OMNI_MAX_REFERENCE_IMAGES = 7;
 const KLING_OMNI_MAX_REFERENCE_IMAGES_WITH_VIDEO = 4;
 
+// HappyWan shares the Wan 3.0 request shape.
 function isAlibabaWan3VideoModel(externalId: string): boolean {
-	return externalId === "wan3.0-video" || externalId === "wan3.0-video-prime";
+	return (
+		externalId === "wan3.0-video" ||
+		externalId === "wan3.0-video-prime" ||
+		externalId === "happywan" ||
+		externalId === "happywan-prime"
+	);
+}
+
+// HappyHorse serves each input mode from its own -t2v/-i2v/-r2v model.
+function isAlibabaHappyHorseVideoModel(externalId: string): boolean {
+	return externalId === "happyhorse-1.1" || externalId === "happyhorse-1.0";
 }
 
 function isAtlasCloudFabricModel(externalId: string): boolean {
@@ -1435,9 +1660,13 @@ function getVideoProviderConstraintReasons(
 	}
 
 	if (provider.providerId === "alibaba") {
-		if (inputMode !== "none" && !isAlibabaWan3VideoModel(provider.externalId)) {
+		if (
+			inputMode !== "none" &&
+			!isAlibabaWan3VideoModel(provider.externalId) &&
+			!isAlibabaHappyHorseVideoModel(provider.externalId)
+		) {
 			reasons.push(
-				"image inputs are only supported on Alibaba Wan 3.0 video models (wan-3-0-video, wan-3-0-video-prime)",
+				"image inputs are only supported on Alibaba Wan 3.0, HappyWan and HappyHorse video models",
 			);
 		}
 		if (referenceVideoCount > 0 || referenceAudioCount > 0) {
@@ -1449,7 +1678,7 @@ function getVideoProviderConstraintReasons(
 				(provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES)
 		) {
 			reasons.push(
-				`Wan 3.0 supports at most ${provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
+				`${modelId} supports at most ${provider.maxInputImages ?? ALIBABA_WAN3_MAX_REFERENCE_IMAGES} reference images`,
 			);
 		}
 		return reasons;
@@ -1458,6 +1687,11 @@ function getVideoProviderConstraintReasons(
 	if (isGoogleAiStudioVideoProvider(provider.providerId)) {
 		if (referenceAudioCount > 0) {
 			reasons.push("reference audio is unsupported on google-ai-studio");
+		}
+		if (referenceVideoCount > DEFAULT_MAX_REFERENCE_VIDEOS) {
+			reasons.push(
+				`${modelId} supports at most ${DEFAULT_MAX_REFERENCE_VIDEOS} reference videos`,
+			);
 		}
 		const maxReferenceImages =
 			provider.maxInputImages ?? DEFAULT_MAX_REFERENCE_IMAGES;
@@ -1580,12 +1814,36 @@ function getVideoProviderConstraintReasons(
 				reasons.push(
 					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
 				);
-			} else if (
-				inputImageCount >
-				(provider.maxInputImages ?? SEEDANCE_2_MAX_REFERENCE_IMAGES)
+				return reasons;
+			}
+			const maxReferenceImages =
+				provider.maxInputImages ?? SEEDANCE_2_MAX_REFERENCE_IMAGES;
+			if (inputImageCount > maxReferenceImages) {
+				reasons.push(
+					`${modelId} supports at most ${maxReferenceImages} reference images`,
+				);
+			}
+			const maxReferenceMedia = getSeedanceMaxReferenceMedia(
+				provider.externalId,
+			);
+			if (referenceVideoCount > maxReferenceMedia) {
+				reasons.push(
+					`${modelId} supports at most ${maxReferenceMedia} reference videos`,
+				);
+			}
+			if (referenceAudioCount > maxReferenceMedia) {
+				reasons.push(
+					`${modelId} supports at most ${maxReferenceMedia} reference audio clips`,
+				);
+			}
+			if (
+				referenceAudioCount > 0 &&
+				inputImageCount === 0 &&
+				referenceVideoCount === 0 &&
+				!isBytedanceSeedance25Model(provider.externalId)
 			) {
 				reasons.push(
-					`Seedance 2.x supports at most ${provider.maxInputImages ?? SEEDANCE_2_MAX_REFERENCE_IMAGES} reference images`,
+					`${modelId} needs a reference image or video alongside reference audio`,
 				);
 			}
 
@@ -3315,6 +3573,73 @@ async function resolveVideoJobProviderContext(job: VideoJobRecord): Promise<{
 	};
 }
 
+/**
+ * The completed draft a draft_id request renders again, with the settings the
+ * draft was billed with: the upstream reuses them, so billing must too.
+ */
+async function requireVideoDraft(
+	context: RequestContext,
+	draftId: string,
+): Promise<VideoDraft> {
+	const job = await requireVideoJobForProject(context, draftId);
+	const createResponse =
+		job.upstreamCreateResponse &&
+		typeof job.upstreamCreateResponse === "object" &&
+		!Array.isArray(job.upstreamCreateResponse)
+			? (job.upstreamCreateResponse as Record<string, unknown>)
+			: {};
+	if (createResponse.llmgateway_video_draft !== true) {
+		throw new HTTPException(400, {
+			message: `Video ${draftId} is not a draft; create one with draft: true`,
+		});
+	}
+	if (job.status !== "completed") {
+		throw new HTTPException(400, {
+			message: `Draft ${draftId} is ${job.status}; only a completed draft can be rendered again`,
+		});
+	}
+	const pricing = createResponse.llmgateway_video_token_pricing as
+		Record<string, unknown> | undefined;
+	const durationSeconds = createResponse.llmgateway_requested_duration_seconds;
+	if (
+		typeof durationSeconds !== "number" ||
+		typeof pricing?.includeAudio !== "boolean" ||
+		typeof pricing.hasVideoInput !== "boolean"
+	) {
+		throw new HTTPException(500, {
+			message: `Draft ${draftId} is missing its render settings`,
+		});
+	}
+	const referenceVideoCount = createResponse.llmgateway_reference_video_count;
+	return {
+		job,
+		durationSeconds,
+		includeAudio: pricing.includeAudio,
+		hasVideoInput: pricing.hasVideoInput,
+		referenceVideoCount:
+			typeof referenceVideoCount === "number" ? referenceVideoCount : 0,
+	};
+}
+
+/**
+ * The credential that rendered a draft: the upstream only renders a draft
+ * again on the account that created it, so this request never falls back.
+ */
+async function resolveVideoDraftProviderContext(
+	job: VideoJobRecord,
+	requestId: string,
+): Promise<ProviderContext> {
+	const context = await resolveVideoJobProviderContext(job);
+	return {
+		...context,
+		requestId,
+		usedMode: job.usedMode,
+		configIndex: job.providerConfigIndex,
+		managedProviderKeyId: job.managedProviderKeyId ?? undefined,
+		providerKeyId: job.providerKeyId ?? undefined,
+	};
+}
+
 async function streamDirectUpstreamVideoContent(
 	job: VideoJobRecord,
 	requestHeaders: Headers,
@@ -3841,11 +4166,71 @@ async function createGoogleVertexVideoJob(
 	};
 }
 
+const BYTEDANCE_VIDEO_RATIOS = [
+	{ ratio: "21:9", value: 21 / 9 },
+	{ ratio: "16:9", value: 16 / 9 },
+	{ ratio: "4:3", value: 4 / 3 },
+	{ ratio: "1:1", value: 1 },
+	{ ratio: "3:4", value: 3 / 4 },
+	{ ratio: "9:16", value: 9 / 16 },
+] as const;
+
+// The ModelArk ratio closest to width:height (854x480 is 16:9).
+function getBytedanceVideoRatio(width: number, height: number): string {
+	const target = Math.log(width / height);
+	const distance = (value: number) => Math.abs(Math.log(value) - target);
+	return BYTEDANCE_VIDEO_RATIOS.reduce((best, candidate) =>
+		distance(candidate.value) < distance(best.value) ? candidate : best,
+	).ratio;
+}
+
 function getBytedanceVideoAspectRatio(videoSize: VideoSizeConfig): string {
-	if (videoSize.orientation === "portrait") {
-		return "9:16";
+	return getBytedanceVideoRatio(videoSize.width, videoSize.height);
+}
+
+// Enough base64 for any image header the gateway reads (~256 KiB).
+const IMAGE_HEADER_BASE64_CHARS = 349_528;
+
+/**
+ * The size a Seedance 2.5 first-frame task delivers: the requested
+ * resolution at the ratio closest to the frame's. Null when the frame's
+ * dimensions are unreadable or the mapping lists no such size.
+ */
+function getBytedanceFirstFrameOutputSize(
+	providerMapping: ProviderModelMapping,
+	videoSize: VideoSizeConfig,
+	firstFrame: ProcessedVideoImageInput,
+): VideoSizeConfig | null {
+	const image = readImageInfo(
+		Buffer.from(
+			firstFrame.bytesBase64Encoded.slice(0, IMAGE_HEADER_BASE64_CHARS),
+			"base64",
+		),
+	);
+	if (!image) {
+		return null;
 	}
-	return "16:9";
+	const ratio = getBytedanceVideoRatio(image.width, image.height);
+	if (getBytedanceVideoAspectRatio(videoSize) === ratio) {
+		return videoSize;
+	}
+	const area = videoSize.width * videoSize.height;
+	const areaDistance = (candidate: VideoSizeConfig) => {
+		const candidateArea = candidate.width * candidate.height;
+		return Math.abs(candidateArea - area);
+	};
+	const candidates = Object.values(SUPPORTED_VIDEO_SIZES).filter(
+		(candidate) =>
+			candidate.resolution === videoSize.resolution &&
+			getBytedanceVideoAspectRatio(candidate) === ratio &&
+			(providerMapping.supportedVideoSizes?.includes(candidate.size) ?? true),
+	);
+	// 854x480 over 848x480: the same pixel count as the requested 480x854.
+	return candidates.length === 0
+		? null
+		: candidates.reduce((best, candidate) =>
+				areaDistance(candidate) < areaDistance(best) ? candidate : best,
+			);
 }
 
 function getAtlasCloudVideoAspectRatio(videoSize: VideoSizeConfig): string {
@@ -4226,12 +4611,23 @@ async function createBytedanceVideoJob(
 	processedReferenceImages: ProcessedVideoImageInput[],
 	referenceVideoUrls: string[],
 	referenceAudioUrls: string[],
+	draft: VideoDraftOptions | null,
+	seed: number | undefined,
 ): Promise<{
 	upstreamId: string;
 	upstreamRequest: Record<string, unknown>;
 	upstreamResponse: Record<string, unknown>;
+	outputVideoSize?: VideoSizeConfig;
 }> {
 	const upstreamModelName = providerMapping.externalId;
+	if (draft?.mode === "finalize") {
+		return await createBytedanceDraftFinalJob(
+			providerContext,
+			upstreamModelName,
+			videoSize,
+			draft,
+		);
+	}
 	const content: Array<Record<string, unknown>> = [
 		{
 			type: "text",
@@ -4291,14 +4687,24 @@ async function createBytedanceVideoJob(
 		});
 	}
 
-	// Seedance 2.5 and 2.5 Flash reject a fixed ratio alongside a first frame;
-	// "adaptive" keeps the image's aspect ratio.
-	const videoRatio =
-		processedFirstFrame &&
-		(upstreamModelName === "dreamina-seedance-2-5-260628" ||
-			upstreamModelName === "dreamina-seedance-2-5-flash-261115")
-			? "adaptive"
-			: getBytedanceVideoAspectRatio(videoSize);
+	// The 2.0 series crops a first frame to the requested ratio. Seedance 2.5
+	// and 2.5 Flash reject every ratio but "adaptive" with a first frame and
+	// follow the frame's shape, so the job records the frame's ratio and size.
+	const followsFirstFrame =
+		processedFirstFrame !== null &&
+		isBytedanceSeedance25Model(upstreamModelName);
+	const firstFrameOutputSize =
+		followsFirstFrame && processedFirstFrame
+			? getBytedanceFirstFrameOutputSize(
+					providerMapping,
+					videoSize,
+					processedFirstFrame,
+				)
+			: null;
+	const outputVideoSize = firstFrameOutputSize ?? videoSize;
+	const videoRatio = followsFirstFrame
+		? "adaptive"
+		: getBytedanceVideoAspectRatio(videoSize);
 	const upstreamRequest: Record<string, unknown> = {
 		model: upstreamModelName,
 		content,
@@ -4306,6 +4712,8 @@ async function createBytedanceVideoJob(
 		ratio: videoRatio,
 		generate_audio: includeAudio,
 		resolution: videoSize.resolution,
+		...(seed !== undefined ? { seed } : {}),
+		...(draft?.mode === "draft" ? { draft: true } : {}),
 	};
 
 	const upstreamUrl = joinUrl(
@@ -4332,14 +4740,16 @@ async function createBytedanceVideoJob(
 			...rawResponse,
 			status: rawResponse.status ?? "queued",
 			duration: durationSeconds,
-			aspect_ratio: videoRatio,
+			aspect_ratio: firstFrameOutputSize
+				? getBytedanceVideoAspectRatio(firstFrameOutputSize)
+				: videoRatio,
 			llmgateway_video_token_pricing: {
 				resolution: upstreamRequest.resolution,
 				includeAudio: upstreamRequest.generate_audio,
 				hasVideoInput: content.some((entry) => entry.type === "video_url"),
 			},
 		},
-		videoSize,
+		outputVideoSize,
 	);
 
 	const upstreamId = extractUpstreamVideoId(upstreamResponse);
@@ -4349,6 +4759,62 @@ async function createBytedanceVideoJob(
 		});
 	}
 
+	return { upstreamId, upstreamRequest, upstreamResponse, outputVideoSize };
+}
+
+/**
+ * Renders a ByteDance draft again at a higher resolution. The upstream reuses
+ * the draft's prompt, inputs, duration, ratio, seed and audio, and rejects
+ * them when sent again.
+ */
+async function createBytedanceDraftFinalJob(
+	providerContext: ProviderContext,
+	upstreamModelName: string,
+	videoSize: VideoSizeConfig,
+	draft: Extract<VideoDraftOptions, { mode: "finalize" }>,
+): Promise<{
+	upstreamId: string;
+	upstreamRequest: Record<string, unknown>;
+	upstreamResponse: Record<string, unknown>;
+}> {
+	const upstreamRequest: Record<string, unknown> = {
+		model: upstreamModelName,
+		content: [{ type: "draft_task", draft_task: { id: draft.upstreamId } }],
+		resolution: videoSize.resolution,
+	};
+	const rawResponse = await fetchUpstreamJson(
+		joinUrl(providerContext.baseUrl, "/contents/generations/tasks"),
+		{
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				...getProviderHeaders("bytedance", providerContext.token, {
+					requestId: providerContext.requestId,
+				}),
+			},
+			body: JSON.stringify(upstreamRequest),
+		},
+		providerContext,
+	);
+	const upstreamResponse = addRequestedVideoMetadata(
+		{
+			...rawResponse,
+			status: rawResponse.status ?? "queued",
+			duration: draft.durationSeconds,
+			llmgateway_video_token_pricing: {
+				resolution: videoSize.resolution,
+				includeAudio: draft.includeAudio,
+				hasVideoInput: draft.hasVideoInput,
+			},
+		},
+		videoSize,
+	);
+	const upstreamId = extractUpstreamVideoId(upstreamResponse);
+	if (!upstreamId) {
+		throw new HTTPException(502, {
+			message: "ByteDance video response did not include a task id",
+		});
+	}
 	return { upstreamId, upstreamRequest, upstreamResponse };
 }
 
@@ -4634,6 +5100,88 @@ function buildAlibabaWan3VideoRequest(
 	};
 }
 
+function buildAlibabaHappyHorseVideoRequest(
+	baseModelName: string,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	processedFirstFrame: ProcessedVideoImageInput | null,
+	processedReferenceImages: ProcessedVideoImageInput[],
+): Record<string, unknown> {
+	const task = processedFirstFrame
+		? "i2v"
+		: processedReferenceImages.length > 0
+			? "r2v"
+			: "t2v";
+	const media = processedFirstFrame
+		? [{ type: "first_frame", url: toDataUrl(processedFirstFrame) }]
+		: processedReferenceImages.map((image) => ({
+				type: "reference_image",
+				url: toDataUrl(image),
+			}));
+	return {
+		model: `${baseModelName}-${task}`,
+		input: {
+			prompt,
+			...(media.length > 0 && { media }),
+		},
+		parameters: {
+			resolution: videoSize.resolution.toUpperCase(),
+			// Image-to-video follows the first frame's aspect ratio.
+			...(task !== "i2v" && {
+				ratio: videoSize.orientation === "portrait" ? "9:16" : "16:9",
+			}),
+			duration: durationSeconds,
+			watermark: false,
+		},
+	};
+}
+
+function buildAlibabaVideoRequest(
+	upstreamModelName: string,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	includeAudio: boolean,
+	processedFirstFrame: ProcessedVideoImageInput | null,
+	processedLastFrame: ProcessedVideoImageInput | null,
+	processedReferenceImages: ProcessedVideoImageInput[],
+): Record<string, unknown> {
+	if (isAlibabaHappyHorseVideoModel(upstreamModelName)) {
+		return buildAlibabaHappyHorseVideoRequest(
+			upstreamModelName,
+			videoSize,
+			prompt,
+			durationSeconds,
+			processedFirstFrame,
+			processedReferenceImages,
+		);
+	}
+	// Wan 3.0 takes a resolution tier and ratio; older Wan models take a pixel size.
+	if (isAlibabaWan3VideoModel(upstreamModelName)) {
+		return buildAlibabaWan3VideoRequest(
+			upstreamModelName,
+			videoSize,
+			prompt,
+			durationSeconds,
+			includeAudio,
+			processedFirstFrame,
+			processedLastFrame,
+			processedReferenceImages,
+		);
+	}
+	return {
+		model: upstreamModelName,
+		input: {
+			prompt,
+		},
+		parameters: {
+			size: `${videoSize.width}*${videoSize.height}`,
+			duration: durationSeconds,
+		},
+	};
+}
+
 async function createAlibabaVideoJob(
 	providerContext: ProviderContext,
 	providerMapping: ProviderModelMapping,
@@ -4650,30 +5198,16 @@ async function createAlibabaVideoJob(
 	upstreamResponse: Record<string, unknown>;
 }> {
 	const upstreamModelName = providerMapping.externalId;
-	// Wan 3.0 takes a resolution tier and ratio; older Wan models take a pixel size.
-	const upstreamRequest: Record<string, unknown> = isAlibabaWan3VideoModel(
+	const upstreamRequest = buildAlibabaVideoRequest(
 		upstreamModelName,
-	)
-		? buildAlibabaWan3VideoRequest(
-				upstreamModelName,
-				videoSize,
-				prompt,
-				durationSeconds,
-				includeAudio,
-				processedFirstFrame,
-				processedLastFrame,
-				processedReferenceImages,
-			)
-		: {
-				model: upstreamModelName,
-				input: {
-					prompt,
-				},
-				parameters: {
-					size: `${videoSize.width}*${videoSize.height}`,
-					duration: durationSeconds,
-				},
-			};
+		videoSize,
+		prompt,
+		durationSeconds,
+		includeAudio,
+		processedFirstFrame,
+		processedLastFrame,
+		processedReferenceImages,
+	);
 
 	const upstreamUrl = joinUrl(
 		providerContext.baseUrl,
@@ -4719,7 +5253,7 @@ async function createAlibabaVideoJob(
 		{
 			...rawResponse,
 			task_id: taskId,
-			model: upstreamModelName,
+			model: upstreamRequest.model,
 			status: "queued",
 			duration: durationSeconds,
 		},
@@ -4806,10 +5340,13 @@ async function createUpstreamVideoJob(
 	projectId: string,
 	sourceVideo: VideoSourceInput | null,
 	reasoningEffort?: "low" | "high",
+	draft: VideoDraftOptions | null = null,
+	seed?: number,
 ): Promise<{
 	upstreamId: string;
 	upstreamRequest: Record<string, unknown>;
 	upstreamResponse: Record<string, unknown>;
+	outputVideoSize?: VideoSizeConfig;
 }> {
 	switch (providerContext.providerId) {
 		case "fal-ai":
@@ -4870,6 +5407,8 @@ async function createUpstreamVideoJob(
 				processedReferenceImages,
 				referenceVideoUrls,
 				referenceAudioUrls,
+				draft,
+				seed,
 			);
 		case "google-vertex":
 			return await createGoogleVertexVideoJob(
@@ -5179,7 +5718,7 @@ function buildVideoClientErrorRoutingMetadata(
 }
 
 async function insertVideoClientErrorLog(options: {
-	request: z.infer<typeof createVideoRequestSchema>;
+	request: CreateVideoRequest;
 	requestId: string;
 	apiKey: GatewayApiKey;
 	project: InferSelectModel<typeof tables.project>;
@@ -5328,9 +5867,11 @@ videoAssets.get("/jobs/:video_id/content", async (c) => {
 
 videos.openapi(createVideo, async (c): Promise<any> => {
 	const startedAt = Date.now();
-	const { rawBody, request } = await parseJsonBody(c);
+	const { rawBody, request: parsedRequest } = await parseJsonBody(c);
+	const requestContext = await requireRequestContext(c);
 	const { apiKey, project, organization, wallet, requestId, routingCfg } =
-		await requireRequestContext(c);
+		requestContext;
+	c.header("x-request-id", requestId);
 
 	if (organization.kind === "devpass" && organization.devPlan !== "none") {
 		throw new HTTPException(403, {
@@ -5344,6 +5885,22 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				"Video generation is unavailable while zero data retention is active because video jobs require temporary output storage.",
 		});
 	}
+
+	const videoDraft =
+		parsedRequest.draft_id === undefined
+			? null
+			: await requireVideoDraft(requestContext, parsedRequest.draft_id);
+	const request: CreateVideoRequest = videoDraft
+		? {
+				...parsedRequest,
+				prompt: videoDraft.job.prompt,
+				seconds: videoDraft.durationSeconds,
+			}
+		: {
+				...parsedRequest,
+				prompt: parsedRequest.prompt ?? "",
+				seconds: parsedRequest.seconds ?? 0,
+			};
 
 	const { normalizedModel, requestedProvider } = getVideoModel(request.model);
 	const firstFrameInput = getVideoFirstFrameInput(request);
@@ -5386,8 +5943,44 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		});
 	}
 
+	if (
+		videoDraft &&
+		(videoDraft.job.model !== normalizedModel ||
+			(requestedProvider !== undefined &&
+				requestedProvider !== videoDraft.job.usedProvider))
+	) {
+		throw new HTTPException(400, {
+			message: `Draft ${videoDraft.job.id} was rendered with ${videoDraft.job.usedProvider}/${videoDraft.job.model}; send that model`,
+		});
+	}
+
 	const requestedVideoSize =
 		request.size === undefined ? undefined : getVideoSizeConfig(request.size);
+	if (
+		videoDraft &&
+		!(
+			requestedVideoSize &&
+			VIDEO_DRAFT_FINAL_RESOLUTIONS.has(requestedVideoSize.resolution)
+		)
+	) {
+		throw new HTTPException(400, {
+			message:
+				"Rendering a draft again needs a 1080p or 4K size, such as 1920x1080 or 3840x2160",
+		});
+	}
+	if (
+		request.draft === true &&
+		requestedVideoSize &&
+		requestedVideoSize.resolution !== "480p"
+	) {
+		throw new HTTPException(400, {
+			message:
+				"Drafts render at 480p; omit size or send a 480p size such as 854x480",
+		});
+	}
+	// A draft rendered again bills the draft's reference videos too.
+	const billedReferenceVideoCount =
+		videoDraft?.referenceVideoCount ?? referenceVideoInputs.length;
 	const videoDurationSeconds = getVideoDurationSeconds(
 		modelInfo,
 		request.seconds,
@@ -5472,6 +6065,21 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		complianceModelInfo = { ...accessModelInfo, providers: compliantProviders };
 	}
 
+	if (request.seed !== undefined) {
+		const providers = complianceModelInfo.providers.filter(
+			(provider) =>
+				provider.providerId === "bytedance" &&
+				isBytedanceSeedance2Model(provider.externalId) &&
+				(!requestedProvider || requestedProvider === provider.providerId),
+		);
+		if (providers.length === 0) {
+			throw new HTTPException(400, {
+				message: "seed is only supported for bytedance Seedance 2.x models",
+			});
+		}
+		complianceModelInfo = { ...complianceModelInfo, providers };
+	}
+
 	if (request.reasoning_effort !== undefined) {
 		const providers = complianceModelInfo.providers.filter(
 			(provider) =>
@@ -5488,6 +6096,21 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		complianceModelInfo = { ...complianceModelInfo, providers };
 	}
 
+	if (request.draft === true || videoDraft) {
+		const providers = complianceModelInfo.providers.filter(
+			(provider) =>
+				(provider as ProviderModelMapping).supportsVideoDraft === true &&
+				(!requestedProvider || requestedProvider === provider.providerId) &&
+				(!videoDraft || videoDraft.job.usedProvider === provider.providerId),
+		);
+		if (providers.length === 0) {
+			throw new HTTPException(400, {
+				message: `Model ${normalizedModel} does not support draft mode`,
+			});
+		}
+		complianceModelInfo = { ...complianceModelInfo, providers };
+	}
+
 	// Omitted size and audio default to what the model's mappings can serve,
 	// so a minimal request works on every video model.
 	const defaultCandidateMappings = getCandidateVideoProviderMappings(
@@ -5497,10 +6120,25 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	const videoSize =
 		requestedVideoSize ??
 		getVideoSizeConfig(
-			getDefaultVideoSize(defaultCandidateMappings, isSupportedVideoSize),
+			request.draft === true
+				? "854x480"
+				: getDefaultVideoSize(defaultCandidateMappings, isSupportedVideoSize),
 		);
 	const includeAudio =
-		request.audio ?? getDefaultVideoAudio(defaultCandidateMappings);
+		videoDraft?.includeAudio ??
+		request.audio ??
+		getDefaultVideoAudio(defaultCandidateMappings);
+	const draftOptions: VideoDraftOptions | null = videoDraft
+		? {
+				mode: "finalize",
+				upstreamId: videoDraft.job.upstreamId,
+				durationSeconds: videoDraft.durationSeconds,
+				includeAudio: videoDraft.includeAudio,
+				hasVideoInput: videoDraft.hasVideoInput,
+			}
+		: request.draft === true
+			? { mode: "draft" }
+			: null;
 
 	const {
 		providerMapping,
@@ -5528,7 +6166,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 
 	const videoId = shortid();
 	let selectedProviderMapping = providerMapping;
-	let selectedProviderContext = providerContext;
+	let selectedProviderContext = videoDraft
+		? await resolveVideoDraftProviderContext(videoDraft.job, requestId)
+		: providerContext;
 	let selectedUpstreamModelName = upstreamModelName;
 	let enrichedRoutingMetadata = routingMetadata;
 	let processedFirstFrame: ProcessedVideoImageInput | null;
@@ -5566,11 +6206,14 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	let contentFilterEvaluation: GatewayContentFilterEvaluation | null = null;
 	let pendingContentFilterEvaluation: Promise<GatewayContentFilterEvaluation | null> | null =
 		null;
-	const contentFilterPlan = await resolveTieredContentFilterPlan(
-		organization,
-		selectedProviderContext.providerId,
-		await getContentFilterSettings(),
-	);
+	// A draft rendered again reuses inputs that were filtered with the draft.
+	const contentFilterPlan = videoDraft
+		? null
+		: await resolveTieredContentFilterPlan(
+				organization,
+				selectedProviderContext.providerId,
+				await getContentFilterSettings(),
+			);
 	if (contentFilterPlan) {
 		// Prompts must never reach a classifier's provider when the org's
 		// compliance policy excludes it.
@@ -5662,6 +6305,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	let upstreamId: string | undefined;
 	let upstreamRequest: Record<string, unknown> | undefined;
 	let upstreamResponse: Record<string, unknown> | undefined;
+	// The frame a provider delivers when it overrides the requested shape.
+	let outputVideoSize: VideoSizeConfig = videoSize;
 	// The credit gate and the job insert are not one statement, so a
 	// submission counts itself in the org's in-flight total before reading the
 	// pending sum of job rows, and only drops out of it after its own row
@@ -5689,7 +6334,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			getVideoInputDurationUpperBound(
 				mapping,
 				modelInfo,
-				referenceVideoInputs.length,
+				billedReferenceVideoCount,
 			),
 		);
 		await releaseInFlightVideoReservation();
@@ -5740,7 +6385,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				failedProviders.add(selectedProviderContext.providerId);
 
 				const nextProvider =
-					!requestedProvider && !noFallback
+					!requestedProvider && !noFallback && !videoDraft
 						? selectNextProvider(
 								enrichedRoutingMetadata?.providerScores ?? [],
 								failedProviders,
@@ -5801,7 +6446,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				failedProviders.add(selectedProviderContext.providerId);
 
 				const nextProvider =
-					!requestedProvider && !noFallback
+					!requestedProvider && !noFallback && !videoDraft
 						? selectNextProvider(
 								enrichedRoutingMetadata?.providerScores ?? [],
 								failedProviders,
@@ -5874,10 +6519,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					project.id,
 					sourceVideoInput,
 					request.reasoning_effort,
+					draftOptions,
+					request.seed,
 				);
 				upstreamId = upstreamJob.upstreamId;
 				upstreamRequest = upstreamJob.upstreamRequest;
 				upstreamResponse = upstreamJob.upstreamResponse;
+				outputVideoSize = upstreamJob.outputVideoSize ?? videoSize;
 				routingAttempts.push({
 					provider: selectedProviderContext.providerId,
 					model: modelInfo.id,
@@ -5920,6 +6568,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					error_type: getErrorType(statusCode),
 					succeeded: false,
 				});
+				// Only the draft's own credential can render it again.
+				if (videoDraft) {
+					throw error;
+				}
 				// Another key of the same provider first: a revoked or misconfigured
 				// credential fails on its own. A fal-ai submission that was not
 				// rejected outright may already have been charged.
@@ -6079,7 +6731,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						getVideoInputDurationUpperBound(
 							selectedProviderMapping,
 							modelInfo,
-							referenceVideoInputs.length,
+							billedReferenceVideoCount,
 						),
 					)
 				: 0;
@@ -6138,11 +6790,15 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				routingMetadata: enrichedRoutingMetadata ?? null,
 				upstreamCreateResponse: {
 					...upstreamResponse,
-					llmgateway_requested_size: videoSize.size,
+					llmgateway_requested_size: outputVideoSize.size,
 					llmgateway_requested_resolution: videoSize.resolution,
 					llmgateway_requested_duration_seconds: videoDurationSeconds,
 					llmgateway_input_image_count: inputImageCount,
-					llmgateway_reference_video_count: referenceVideoInputs.length,
+					llmgateway_reference_video_count: billedReferenceVideoCount,
+					...(draftOptions?.mode === "draft"
+						? { llmgateway_video_draft: true }
+						: {}),
+					...(videoDraft ? { llmgateway_draft_id: videoDraft.job.id } : {}),
 					llmgateway_reserved_spend_usd: reservedSpendUsd,
 					// Carried onto the job's log row (params) by the worker.
 					...(clientSafetyParams.safety_identifier !== undefined

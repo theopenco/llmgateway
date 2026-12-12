@@ -40,6 +40,13 @@ LLM Gateway supports two retention levels that can be configured per organizatio
 	payload storage on. The Responses API exception below still applies to them.
 </Callout>
 
+<Callout type="info">
+	On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), retention is
+	always **Metadata Only**, even if your organization has enabled **Retain All
+	Data**, and [flagged content](#flagged-content) is not kept. Stored Responses
+	API items stay in the EU.
+</Callout>
+
 ## Storage Pricing
 
 When full data retention is enabled, storage is billed at **$0.01 per 1 million tokens**. This rate applies to:

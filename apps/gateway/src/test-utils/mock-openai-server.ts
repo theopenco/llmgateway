@@ -711,12 +711,15 @@ mockOpenAIServer.post("/v1/responses", async (c) => {
 
 	// Azure (and OpenAI) silently serve a premium request at standard when the
 	// tier is unavailable, echoing `service_tier: "default"`. The echoed tier,
-	// not the requested one, is what the gateway must bill.
+	// not the requested one, is what the gateway must bill. Models after
+	// GPT-5.6 echo Fast mode as `service_tier: "fast"`.
 	const servedServiceTier = userMessage.includes(
 		"TRIGGER_SERVICE_TIER_DOWNGRADE",
 	)
 		? "default"
-		: body.service_tier;
+		: userMessage.includes("TRIGGER_SERVICE_TIER_FAST")
+			? "fast"
+			: body.service_tier;
 
 	const shouldEndAfterDoneEvent = userMessage.includes(
 		"TRIGGER_RESPONSES_DONE_WITHOUT_COMPLETED",
@@ -1976,6 +1979,69 @@ mockOpenAIServer.post("/v1/speech-to-text", async (c) => {
 	});
 });
 
+// Gemini Transcribe: POST /v1beta/interactions with an audio input and a
+// transcription_config returns a transcript step with word_info annotations.
+let lastGeminiTranscriptionRequest:
+	| { apiKey: string | undefined; url: string; body: Record<string, unknown> }
+	| undefined;
+
+export function getLastGeminiTranscriptionRequest() {
+	return lastGeminiTranscriptionRequest;
+}
+
+mockOpenAIServer.post("/v1beta/interactions", async (c) => {
+	const apiKey = c.req.header("x-goog-api-key");
+	const body = await c.req.json();
+	lastGeminiTranscriptionRequest = { apiKey, url: c.req.url, body };
+	if (!apiKey) {
+		c.status(401);
+		return c.json({ error: { code: 401, message: "API key not valid" } });
+	}
+	return c.json({
+		id: "mock-interaction-id",
+		status: "completed",
+		model: body.model,
+		steps: [
+			{
+				type: "model_output",
+				content: [
+					{
+						type: "text",
+						text: "Hello world.",
+						annotations: [
+							{
+								type: "word_info",
+								text: "Hello",
+								speaker: "spk:0",
+								language_code: "en",
+								start_offset: "0.100s",
+								end_offset: "0.500s",
+							},
+							{
+								type: "word_info",
+								text: "world.",
+								speaker: "spk:1",
+								language_code: "en",
+								start_offset: "0.600s",
+								end_offset: "1.200s",
+							},
+						],
+					},
+				],
+			},
+		],
+		usage: {
+			total_input_tokens: 190,
+			input_tokens_by_modality: [
+				{ modality: "audio", tokens: 180 },
+				{ modality: "text", tokens: 10 },
+			],
+			total_output_tokens: 40,
+			total_tokens: 230,
+		},
+	});
+});
+
 // ElevenLabs text-to-speech: POST /v1/text-to-speech/{voice_id}?output_format=…
 // Returns the audio already encoded; the content type is derived from the
 // requested output_format query param.
@@ -2577,6 +2643,29 @@ mockOpenAIServer.post("/contents/generations/tasks", async (c) => {
 		return c.json(statusTrigger.errorResponse);
 	}
 
+	// ModelArk rejects any ratio but "adaptive" with a Seedance 2.5 first frame.
+	if (
+		typeof body.model === "string" &&
+		body.model.startsWith("dreamina-seedance-2-5") &&
+		body.ratio !== "adaptive" &&
+		content.some(
+			(entry: unknown) =>
+				!!entry &&
+				typeof entry === "object" &&
+				(entry as Record<string, unknown>).role === "first_frame",
+		)
+	) {
+		c.status(400);
+		return c.json({
+			error: {
+				code: "InvalidParameter.TaskTypeConstraint",
+				message:
+					"For first-frame or first-last-frame generation, the output ratio follows the first-frame image",
+				param: "ratio",
+			},
+		});
+	}
+
 	const parseFrameByRole = (role: string) => {
 		const item = content.find(
 			(entry: unknown): entry is Record<string, unknown> =>
@@ -2673,6 +2762,7 @@ mockOpenAIServer.post("/contents/generations/tasks", async (c) => {
 		ratio: typeof body.ratio === "string" ? body.ratio : undefined,
 		resolution:
 			typeof body.resolution === "string" ? body.resolution : undefined,
+		requestBody: body,
 		created_at: Math.floor(Date.now() / 1000),
 		completed_at: null,
 		expires_at: null,
