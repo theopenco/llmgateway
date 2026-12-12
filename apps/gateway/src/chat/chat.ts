@@ -9438,6 +9438,7 @@ chat.openapi(completions, async (c) => {
 			parallel_tool_calls,
 			usedWebSearchFormat(),
 			providerKey?.forwardCacheControl,
+			apiOrigin === "responses",
 			stop,
 			seed,
 		);
@@ -9649,6 +9650,7 @@ chat.openapi(completions, async (c) => {
 				clientRequestedServiceTier: clientRequestedServiceTier(),
 				verbosity,
 				parallel_tool_calls,
+				keepUnsetToolStrict: apiOrigin === "responses",
 				stop,
 				seed,
 			},

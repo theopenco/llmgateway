@@ -11527,6 +11527,12 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 		model: string,
 		useResponsesApi = false,
 		stream = false,
+		tool: Omit<typeof strictTool, "function"> & {
+			function: Omit<typeof strictTool.function, "strict"> & {
+				strict?: boolean;
+			};
+		} = strictTool,
+		keepUnsetToolStrict = false,
 	) {
 		return (await prepareRequestBody(
 			provider,
@@ -11541,7 +11547,7 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			undefined,
 			undefined,
 			undefined,
-			[strictTool],
+			[tool],
 			undefined,
 			undefined,
 			false,
@@ -11555,6 +11561,23 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			undefined,
 			undefined,
 			useResponsesApi,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			keepUnsetToolStrict,
 		)) as unknown as Record<string, any>;
 	}
 
@@ -11580,6 +11603,35 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 		expect(body.tools[0]).toMatchObject({ name: "get_weather", strict: true });
 		expect(body.tools[0]).not.toHaveProperty("allowed_callers");
 		expect(body.tools[0]).not.toHaveProperty("eager_input_streaming");
+	});
+
+	const { strict: _strict, ...unsetStrictFunction } = strictTool.function;
+	const unsetStrictTool = { ...strictTool, function: unsetStrictFunction };
+
+	test.each(["openai", "azure"] as const)(
+		"%s Responses API sends strict false when a chat tool omits it",
+		async (provider) => {
+			const body = await prepare(
+				provider,
+				"gpt-5",
+				true,
+				false,
+				unsetStrictTool,
+			);
+			expect(body.tools[0].strict).toBe(false);
+		},
+	);
+
+	test("OpenAI Responses API leaves strict unset for /v1/responses callers", async () => {
+		const body = await prepare(
+			"openai",
+			"gpt-5",
+			true,
+			false,
+			unsetStrictTool,
+			true,
+		);
+		expect(body.tools[0]).not.toHaveProperty("strict");
 	});
 
 	test("Bedrock Converse turns eager_input_streaming into the fine-grained tool streaming beta", async () => {
@@ -12089,6 +12141,7 @@ describe("prepareRequestBody - stop and seed forwarding", () => {
 			undefined, // parallel_tool_calls
 			undefined, // webSearchFormat
 			undefined, // forwardCacheControl
+			undefined, // keepUnsetToolStrict
 			opts.stop,
 			opts.seed,
 		)) as Record<string, any>;
