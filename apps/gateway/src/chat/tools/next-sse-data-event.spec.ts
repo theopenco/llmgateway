@@ -241,6 +241,21 @@ describe("nextSseDataEvent", () => {
 		}
 	});
 
+	it("does not parse a comment as the rest of an unfinished JSON property", () => {
+		const start = 'data:{"choices"\n: []}\n';
+		const text = start + 'data::[{"delta":{"content":"ok"}}]}\n\n';
+		expect(nextSseDataEvent(start, 0)).toBeNull();
+		for (let split = 0; split <= text.length; split++) {
+			const events = frame(
+				[text.slice(0, split), text.slice(split)],
+				nextSseDataEvent,
+			);
+			expect(events.map((e) => e.parsed)).toEqual([
+				{ choices: [{ delta: { content: "ok" } }] },
+			]);
+		}
+	});
+
 	it("keeps a malformed event separate from the next JSON object", () => {
 		const text = 'data: {"broken":\n\n: ping\n\ndata:{"ok":true}\n\n';
 		expect(frame([text], nextSseDataEvent).map((e) => e.data)).toEqual([

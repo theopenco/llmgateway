@@ -147,6 +147,8 @@ describe("tencent hy image generation", () => {
 			":ping",
 			"data:" + JSON.stringify({ usage, tokenhub_usage }),
 			"",
+			"data:{}",
+			"",
 			"data:[DONE]",
 			"",
 			"",

@@ -96,7 +96,7 @@ export function nextSseDataEvent(
 		}
 		const eventEnd = boundary === -1 ? buffer.length : boundary;
 		const frame = buffer.slice(cursor, eventEnd);
-		if (!frame.includes("\ndata:")) {
+		if (!frame.includes("\ndata:") && !frame.includes("\n:")) {
 			const raw = frame.slice(5).trim();
 			const rawJson = parseJsonCandidate(raw, boundary === -1);
 			if (rawJson !== NOT_PARSED) {
