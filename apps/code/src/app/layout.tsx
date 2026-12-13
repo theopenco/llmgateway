@@ -43,7 +43,7 @@ export const metadata: Metadata = {
 		template: "%s | DevPass by LLM Gateway",
 	},
 	description:
-		"One subscription for AI coding. Fixed-price dev plans for Claude Code, Cursor, Cline, and any OpenAI-compatible tool. Live model catalog, a single API key.",
+		"One subscription for AI coding. Fixed-price dev plans for Claude Code, Grok Build, Cline, and any OpenAI-compatible tool. Live model catalog, a single API key.",
 	icons: {
 		icon: "/favicon/favicon.ico?v=2",
 	},
@@ -61,8 +61,7 @@ export const metadata: Metadata = {
 	openGraph: {
 		title: "DevPass by LLM Gateway - All-Access Dev Plans for AI Coding",
 		description:
-			"One subscription, every coding model. Fixed-price dev plans for Claude Code, Cursor, Cline, and any OpenAI-compatible tool.",
-
+			"One subscription, every coding model. Fixed-price dev plans for Claude Code, Grok Build, Cline, and any OpenAI-compatible tool.",
 		type: "website",
 		url: "https://devpass.llmgateway.io",
 		siteName: "DevPass by LLM Gateway",
@@ -72,7 +71,7 @@ export const metadata: Metadata = {
 		card: "summary_large_image",
 		title: "DevPass by LLM Gateway - All-Access Dev Plans for AI Coding",
 		description:
-			"One subscription, every coding model. Fixed-price dev plans for Claude Code, Cursor, and 100+ models.",
+			"One subscription, every coding model. Fixed-price dev plans for Claude Code, Grok Build, and 100+ models.",
 		creator: "@llmgateway",
 	},
 };
@@ -83,7 +82,7 @@ const webSiteSchema = {
 	name: "DevPass by LLM Gateway",
 	url: "https://devpass.llmgateway.io",
 	description:
-		"Fixed-price dev plans for AI-powered coding with Claude Code, Cursor, Cline, and any OpenAI-compatible tool. One subscription, every model.",
+		"Fixed-price dev plans for AI-powered coding with Claude Code, Grok Build, Cline, and any OpenAI-compatible tool. One subscription, every model.",
 	publisher: {
 		"@type": "Organization",
 		name: "LLM Gateway",

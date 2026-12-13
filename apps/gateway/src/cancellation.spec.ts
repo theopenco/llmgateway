@@ -163,6 +163,115 @@ describe("client cancellation logging", () => {
 		});
 	}
 
+	test("disconnect during initial stream inspection is canceled", async () => {
+		const requestId = crypto.randomUUID();
+		const controller = new AbortController();
+		const peek = waitForMockCheckpoint("TRIGGER_PEEK_ABORT");
+		const pending = postChat(
+			"TRIGGER_PEEK_ABORT",
+			controller.signal,
+			requestId,
+			{ stream: true },
+		);
+		await peek;
+		await settle();
+		controller.abort();
+		await pending.catch(() => {});
+		await expectCanceledLog(requestId);
+	}, 15000);
+
+	test.each([
+		["TRIGGER_NO_STREAM_BODY", 502, "upstream_error"],
+		["TRIGGER_5XX_BODY_HANG", 500, "upstream_error"],
+		["TRIGGER_5XX_BODY_DROP", 500, "upstream_error"],
+		["TRIGGER_4XX_BODY_DROP", 400, "client_error"],
+	] as const)(
+		"logs one failed attempt for %s",
+		async (trigger, statusCode, reason) => {
+			const requestId = crypto.randomUUID();
+			vi.stubEnv("AI_STREAMING_TIMEOUT_MS", "1000");
+			try {
+				const res = await postChat(
+					trigger,
+					new AbortController().signal,
+					requestId,
+					{ stream: true },
+				);
+				expect(res.status).toBe(200);
+				const body = await res.text();
+				expect(body).toContain("[DONE]");
+				const entry = await waitForLogByRequestId(requestId, 3000);
+				expect(entry).toMatchObject({
+					hasError: true,
+					canceled: false,
+					unifiedFinishReason: reason,
+					errorDetails: { statusCode },
+				});
+				expect(
+					await db.query.log.findMany({
+						where: { requestId: { eq: requestId } },
+					}),
+				).toHaveLength(1);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		},
+		15000,
+	);
+
+	test("preserves a non-streaming bad request when the provider drops its body", async () => {
+		const requestId = crypto.randomUUID();
+		const res = await postChat(
+			"TRIGGER_4XX_BODY_DROP",
+			new AbortController().signal,
+			requestId,
+		);
+		expect(res.status).toBe(400);
+		await res.text();
+		const entry = await waitForLogByRequestId(requestId);
+		expect(entry).toMatchObject({
+			unifiedFinishReason: "client_error",
+			errorDetails: { statusCode: 400 },
+			retried: false,
+		});
+	});
+
+	test("includes slow non-streaming error responses in attempt duration", async () => {
+		const requestId = crypto.randomUUID();
+		const res = await postChat(
+			"TRIGGER_DELAYED_5XX",
+			new AbortController().signal,
+			requestId,
+		);
+		expect(res.status).toBe(500);
+		await res.text();
+		const entry = await waitForLogByRequestId(requestId);
+		expect(entry.duration).toBeGreaterThanOrEqual(340);
+	});
+
+	test("a client disconnect after an explicit stream failure cannot erase it", async () => {
+		const requestId = crypto.randomUUID();
+		const controller = new AbortController();
+		const failed = waitForMockCheckpoint("TRIGGER_HOLD_AFTER_FAILURE");
+		const pending = postChat(
+			"TRIGGER_HOLD_AFTER_FAILURE",
+			controller.signal,
+			requestId,
+			{ stream: true },
+		);
+		await failed;
+		await settle();
+		controller.abort();
+		await Promise.allSettled([pending]);
+		const entry = await waitForLogByRequestId(requestId);
+		expect(entry).toMatchObject({
+			canceled: false,
+			hasError: true,
+			unifiedFinishReason: "upstream_error",
+		});
+		expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+	}, 30000);
+
 	test("includes a delayed success body in non-streaming duration", async () => {
 		const requestId = `timed-body-${crypto.randomUUID()}`;
 		const res = await postChat(

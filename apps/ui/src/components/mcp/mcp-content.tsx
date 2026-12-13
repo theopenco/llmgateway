@@ -317,7 +317,7 @@ codex mcp add llmgateway --url https://api.llmgateway.io/mcp \\
   --bearer-token-env-var LLM_GATEWAY_API_KEY
 \`\`\`
 
-### Cursor (~/.cursor/mcp.json)
+### Grok Build (~/.cursor/mcp.json)
 \`\`\`json
 {
   "mcpServers": {
@@ -389,7 +389,8 @@ export function McpContent() {
 						{
 							icon: Terminal,
 							title: "Easy Setup",
-							description: "Works with Claude Code, Cursor, and any MCP client",
+							description:
+								"Works with Claude Code, Grok Build, and any MCP client",
 						},
 					].map((feature) => (
 						<Card
@@ -610,12 +611,12 @@ export function McpContent() {
 							</details>
 						</Card>
 
-						{/* Cursor */}
+						{/* Grok Build */}
 						<Card className="p-6 border-0 shadow-xl bg-gradient-to-br from-background to-muted/30">
 							<div className="flex items-center justify-between mb-4">
 								<div className="flex items-center gap-2">
 									<Terminal className="h-5 w-5 text-primary" />
-									<span className="font-semibold">Cursor</span>
+									<span className="font-semibold">Grok Build</span>
 								</div>
 								<Button
 									variant="ghost"

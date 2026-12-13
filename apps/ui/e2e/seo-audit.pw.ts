@@ -32,7 +32,9 @@ test("titles that name the brand do not repeat it and stay in the snippet budget
 		"/enterprise",
 		"/open-source",
 		"/about",
-		"/guides/cursor",
+		"/guides/grok-build",
+		"/integrations",
+		`${code}/compare/grok-build`,
 		"/guides/claude-code",
 		"/guides/pi",
 		`${code}/compare/opencode-zen`,
@@ -45,6 +47,38 @@ test("titles that name the brand do not repeat it and stay in the snippet budget
 		expect(title.match(/LLM Gateway/g)?.length ?? 0, url).toBeLessThanOrEqual(
 			1,
 		);
+	}
+});
+
+test("Cursor links redirect permanently to Grok Build without losing the query", async ({
+	request,
+}) => {
+	for (const [from, to] of [
+		["/guides/cursor", "/guides/grok-build"],
+		["/guides/cursor/opengraph-image", "/guides/grok-build/opengraph-image"],
+		["/integrations/cursor", "/guides/grok-build"],
+		["/blog/cursor-alternatives", "/blog/grok-build-alternatives"],
+		["/blog/cursor-alternatives.png", "/blog/grok-build-alternatives.png"],
+		[`${docs}/guides/cursor`, "/guides/grok-build"],
+		[
+			`${docs}/docs-og/guides/cursor/image.png`,
+			"/docs-og/guides/grok-build/image.png",
+		],
+		[`${docs}/guides/cursor.mdx`, "/guides/grok-build.mdx"],
+		[`${docs}/llms.mdx/guides/cursor`, "/llms.mdx/guides/grok-build"],
+		[`${code}/compare/cursor`, "/compare/grok-build"],
+		[
+			`${code}/compare/cursor/opengraph-image`,
+			"/compare/grok-build/opengraph-image",
+		],
+		[`${code}/dashboard/agents/cursor`, "/dashboard/agents/grok-build"],
+	] as const) {
+		const response = await request.get(`${from}?ref=legacy`, {
+			maxRedirects: 0,
+		});
+		expect(response.status(), from).toBe(308);
+		const target = new URL(response.headers().location, response.url());
+		expect(target.href).toBe(new URL(`${to}?ref=legacy`, response.url()).href);
 	}
 });
 

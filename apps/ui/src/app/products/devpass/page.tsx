@@ -48,7 +48,7 @@ const features = [
 		icon: KeyRound,
 		title: "One key, every agent",
 		description:
-			"DevPass Code, Claude Code, OpenCode, Cursor, Cline, Aider, Continue — set two env vars and any OpenAI-compatible tool is stamped in.",
+			"Use your key with DevPass Code, Claude Code, OpenCode, Grok Build chat and other compatible coding tools.",
 	},
 	{
 		icon: Terminal,

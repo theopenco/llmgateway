@@ -41,13 +41,15 @@ Search matches model names, ids, aliases, and providers. The **Filters** panel o
 
 ### Provider performance
 
-Open a public model page to compare providers. **Performance** and **Live uptime** use the current hour and the previous 23 hours of requests made with LLM Gateway credentials. Regional traffic counts once, under its provider.
+Open a public model page to compare providers. **Performance** and **Live uptime** use the current hour and the previous 23 hours of requests made with LLM Gateway credentials. Regional traffic counts once, under its provider. Each provider is timed from its own attempt. A fallback does not inherit the previous provider’s latency or retry delay.
 
 - **Uptime** is the share of valid requests without a gateway or upstream error. **Error rate** is the remaining share. Neither includes client errors, cancellations or gateway cache hits.
 - **Time to first token (TTFT)** averages the time until the first content or reasoning token, whichever arrives first on each successful timed stream. Non-streaming responses don't contribute a sample.
-- **Duration** averages the full time of successful, uncached requests. **Throughput** divides total output tokens by total request seconds for responses with both a positive output count and a measured duration. This includes the wait for the first token.
+- **Duration** averages the full time of successful, uncached requests. **Throughput** divides total output tokens by total request seconds for responses with both a positive output count and a measured duration. This includes the wait for the first token. Buffered speech requests include the time to receive the audio.
 
 Summary metrics require more than 1,000 valid requests per provider. TTFT also requires more than 100 timed streams. A dash means there isn't enough data, not zero.
+
+The weekly token total and rank on the model page use the last 168 complete UTC hours. The trend compares those hours with the 168 hours immediately before them, excluding the current partial hour.
 
 ### Virtual models
 

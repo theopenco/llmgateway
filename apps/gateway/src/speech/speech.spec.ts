@@ -60,6 +60,55 @@ describe("speech", () => {
 		});
 	}
 
+	test.each([
+		["google-ai-studio", "gemini-2.5-flash-preview-tts", "Kore"],
+		["alibaba", "qwen-audio-3.0-tts-plus", "longanlingxin"],
+	] as const)(
+		"includes buffered audio reads in %s latency",
+		async (provider, model, voice) => {
+			await seedKeys("real-token-speech-wav", "token-id-speech-wav", provider);
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-speech-wav",
+				},
+				body: JSON.stringify({ model, voice, input: "TRIGGER_DELAYED_AUDIO" }),
+			});
+			expect(res.status).toBe(200);
+			await res.arrayBuffer();
+			const [entry] = await waitForLogs(1);
+			expect(entry.duration).toBeGreaterThanOrEqual(340);
+		},
+	);
+
+	test.each([
+		["TRIGGER_NO_AUDIO", "upstream_error"],
+		["TRIGGER_SAFETY", "content_filter"],
+	])("classifies Google speech without audio: %s", async (input, reason) => {
+		await seedKeys("real-token-speech-wav", "token-id-speech-wav");
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-wav",
+			},
+			body: JSON.stringify({
+				model: "gemini-2.5-flash-preview-tts",
+				voice: "Kore",
+				input,
+			}),
+		});
+		expect(res.status).toBe(500);
+		expect(await res.json()).toMatchObject({ error: { code: "no_audio" } });
+		const [entry] = await waitForLogs(1);
+		expect(entry.unifiedFinishReason).toBe(reason);
+		expect(entry.routingMetadata?.routing?.at(-1)).toMatchObject({
+			error_type: reason,
+			succeeded: false,
+		});
+	});
+
 	test("/v1/audio/speech returns a WAV file", async () => {
 		await seedKeys("real-token-speech-wav", "token-id-speech-wav");
 
@@ -758,6 +807,88 @@ describe("speech", () => {
 		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 20e-6, 12);
 		// The org retains payloads, so the audio summary survives insertLog.
 		expect(log?.content).toBeTruthy();
+	});
+
+	test("preserves a speech HTTP 400 when the error body breaks", async () => {
+		await seedKeys("real-token-speech-wav", "token-id-speech-wav");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			new Response(
+				new ReadableStream({
+					pull(controller) {
+						controller.error(new TypeError("terminated"));
+					},
+				}),
+				{ status: 400 },
+			),
+		);
+		try {
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-speech-wav",
+				},
+				body: JSON.stringify({
+					model: "gemini-2.5-flash-preview-tts",
+					voice: "Kore",
+					input: "Hello",
+				}),
+			});
+			expect(res.status).toBe(400);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				unifiedFinishReason: "client_error",
+				errorDetails: { statusCode: 400 },
+				retried: false,
+			});
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+
+	test("a disconnect during a speech download is a cancellation", async () => {
+		await seedKeys(
+			"test-token-speech-download",
+			"speech-download-key",
+			"alibaba",
+		);
+		const client = new AbortController();
+		const originalFetch = globalThis.fetch;
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation((input, init) => {
+				if (
+					String(input) === `${harness.mockServerUrl}/mock-dashscope-audio.wav`
+				) {
+					client.abort();
+					return Promise.reject(new TypeError("terminated"));
+				}
+				return originalFetch(input, init);
+			});
+		try {
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				signal: client.signal,
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer test-token-speech-download",
+				},
+				body: JSON.stringify({
+					model: "qwen-audio-3.0-tts-flash",
+					input: "Hello",
+				}),
+			});
+			expect(res.status).toBe(400);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				canceled: true,
+				hasError: false,
+				unifiedFinishReason: "canceled",
+				errorDetails: null,
+			});
+		} finally {
+			fetchSpy.mockRestore();
+		}
 	});
 
 	test.each([403, 500, 200])(

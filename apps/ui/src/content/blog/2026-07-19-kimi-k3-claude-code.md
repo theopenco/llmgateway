@@ -2,27 +2,28 @@
 id: "blog-kimi-k3-claude-code"
 slug: "kimi-k3-claude-code"
 date: "2026-07-19"
-title: "How to Use Kimi K3 with Claude Code, Cursor, and Cline"
-summary: "Kimi K3 in Claude Code takes three environment variables. This guide walks through the exact setup for Claude Code, Cursor, and Cline via LLM Gateway — plus what each tool does and doesn't route, and what K3 costs on a flat-rate DevPass plan."
+updatedAt: "2026-12-13"
+title: "How to Use Kimi K3 with Claude Code, Grok Build, and Cline"
+summary: "Kimi K3 in Claude Code takes three environment variables. This guide walks through the exact setup for Claude Code, Grok Build, and Cline via LLM Gateway — plus what each tool does and doesn't route, and what K3 costs on a flat-rate DevPass plan."
 categories: ["Guides", "Integrations"]
 model: kimi-k3
 faqs:
   - question: "Does Claude Code work with non-Anthropic models like Kimi K3?"
     answer: "Yes. Claude Code sends Anthropic-format requests to whatever `ANTHROPIC_BASE_URL` points at. LLM Gateway accepts that format and translates to each provider behind the scenes, so `ANTHROPIC_MODEL=kimi-k3` just works — as does any other model in the catalog."
-  - question: "Can Cursor's Composer or autocomplete use Kimi K3?"
-    answer: "No. Cursor only honors a custom endpoint for the chat / plan panel; Composer, inline edit, and autocomplete stay on Cursor's backend regardless of your settings. For a full agent loop on K3, use Claude Code, Cline, or OpenCode."
+  - question: "Does a Grok Build chat key change Tab completion?"
+    answer: "No. Grok Build uses its own models for Tab. Custom keys only cover compatible chat requests and don't guarantee support for every model or agent tool."
   - question: "Is Kimi K3 included in DevPass?"
     answer: "Yes, on every tier, as a premium-tier model with a weekly allowance on top of your monthly credit pool. Standard-tier models — including GLM-5.2 and DeepSeek V4 Pro — have no weekly cap."
   - question: "Which coding tool is best for Kimi K3?"
-    answer: "The ones that route their full agent loop through your endpoint: Claude Code, Cline, or OpenCode. Cursor is fine for K3-powered planning but keeps its agent features on its own models."
+    answer: "The ones that route their full agent loop through your endpoint: Claude Code, Cline, or OpenCode. Grok Build has stricter custom-key limits."
 image:
   src: "/blog/kimi-k3-claude-code.png"
-  alt: "Circuit board with cables plugging coding tool icons into a central glowing chip, representing Kimi K3 connected to Claude Code, Cursor, and Cline"
+  alt: "Circuit board with cables plugging coding tool icons into a central glowing chip, representing Kimi K3 connected to Claude Code, Grok Build, and Cline"
   width: 1536
   height: 1024
 ---
 
-Kimi K3 took first place in Arena's Frontend Code evaluation the week it launched, and it holds a 1M-token context — but Moonshot doesn't ship a coding agent, and your coding agent doesn't ship Kimi K3. Claude Code is locked to Anthropic's API by default, Cursor to its own backend, Cline to whatever key you hand it.
+Kimi K3 took first place in Arena's Frontend Code evaluation the week it launched, and it holds a 1M-token context — but Moonshot doesn't ship a coding agent, and your coding agent doesn't ship Kimi K3. Claude Code is locked to Anthropic's API by default, Grok Build to its own backend, Cline to whatever key you hand it.
 
 **LLM Gateway** bridges that gap. It speaks both the Anthropic and OpenAI API formats, so the tools you already use can run Kimi K3 — or any of [200+ models](https://llmgateway.io/models) — with a base-URL change. Here is the exact setup for each tool.
 
@@ -48,16 +49,11 @@ export ANTHROPIC_DEFAULT_HAIKU_MODEL=mimo-v2.5
 
 That puts K3 on the hard reasoning and a model priced from $0.14/M input and $0.28/M output on the housekeeping.
 
-## Kimi K3 in Cursor
+## Kimi K3 in Grok Build
 
-Cursor routes its **AI panel** (Cmd/Ctrl + L) — both plan mode and agent mode — through a custom OpenAI-compatible endpoint. Setup:
+Follow the [Grok Build desktop guide](/guides/grok-build) to enable **Override OpenAI Base URL** and set it to `https://api.llmgateway.io/v1`. Use your LLM Gateway key in **OpenAI API Key**. On The X Subscription, this requires Premium or higher.
 
-1. Open **Cursor Settings → Models**
-2. Add your LLM Gateway key under **OpenAI API Key**
-3. Enable **Override OpenAI Base URL** and set it to `https://api.llmgateway.io/v1`
-4. Add `kimi-k3` as a custom model and select it
-
-Be aware of the boundary: Cursor's inline edit (Cmd/Ctrl + K) and tab autocomplete are locked to Cursor's own backend and will not route through any external endpoint. Plan, chat, and run agent tasks with K3's full 1M context in Cursor; for completions and inline edits on K3, use Claude Code or Cline instead.
+If your version accepts custom model IDs, try `kimi-k3` and check the request in project Activity or DevPass Coding Agents. Grok Build documents the OpenAI key for standard, non-reasoning chat models. Don't assume Kimi K3 or every agent feature will work through this override. Tab completion stays on Grok Build. If the editor rejects the model, use the Claude Code or Cline setup in this guide instead.
 
 <BlogCta variant="devpass" location="mid_article" />
 

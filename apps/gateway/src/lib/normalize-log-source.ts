@@ -31,7 +31,7 @@ export function normalizeLogSource(
 
 	const normalized = source.replace(/^https?:\/\//, "").replace(/^www\./, "");
 	if (logSources.has(normalized)) {
-		return normalized;
+		return normalized === "grok-build" ? "cursor" : normalized;
 	}
 
 	// Keep wildcard agent recognition from creating unbounded aggregation keys.

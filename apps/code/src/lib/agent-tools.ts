@@ -16,7 +16,7 @@ export const marqueeTools = [
 	{ name: "SoulForge", icon: SoulForgeIcon },
 	{ name: "Autohand", icon: AutohandIcon },
 	{ name: "Cline", icon: ClineIcon },
-	{ name: "Cursor" },
+	{ name: "Grok Build" },
 	{ name: "Aider" },
 	{ name: "Continue" },
 ] as const;

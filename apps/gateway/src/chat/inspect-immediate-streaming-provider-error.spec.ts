@@ -128,29 +128,35 @@ describe("inspectImmediateStreamingProviderError", () => {
 		);
 	});
 
-	it("classifies stream read failures as upstream errors", async () => {
-		const response = new Response(
-			new ReadableStream<Uint8Array>({
-				pull() {
-					throw new Error("stream read failed");
-				},
-			}),
-		);
+	it.each([
+		new Error("stream read failed"),
+		new DOMException("stream read failed", "AbortError"),
+	])(
+		"classifies upstream reader rejection without a client abort: %s",
+		async (error) => {
+			const response = new Response(
+				new ReadableStream<Uint8Array>({
+					pull() {
+						throw error;
+					},
+				}),
+			);
 
-		const result = await inspectImmediateStreamingProviderError(
-			response,
-			"openai",
-		);
+			const result = await inspectImmediateStreamingProviderError(
+				response,
+				"openai",
+			);
 
-		expect(result.immediateError).toEqual({
-			errorCode: "stream_read_error",
-			errorMessage: "stream read failed",
-			errorResponseText: "",
-			errorType: "upstream_error",
-			inferredStatusCode: 502,
-			statusText: "stream_read_error",
-		});
-	});
+			expect(result.immediateError).toEqual({
+				errorCode: "stream_read_error",
+				errorMessage: "stream read failed",
+				errorResponseText: "",
+				errorType: "upstream_error",
+				inferredStatusCode: 502,
+				statusText: "stream_read_error",
+			});
+		},
+	);
 });
 
 it("detects a rate limit before streaming with CR-only event delimiters", async () => {

@@ -2,7 +2,7 @@
 id: "blog-what-is-an-ai-coding-plan"
 slug: "what-is-an-ai-coding-plan"
 date: "2026-08-15"
-updatedAt: "2026-11-10"
+updatedAt: "2026-12-13"
 title: "What Is an AI Coding Plan? Limits and Costs Explained"
 summary: "An AI coding plan is a flat monthly fee that covers model usage inside your coding agent. This explains what a coding plan actually includes, how monthly allowances and weekly premium caps work, and how to size one against your real usage."
 categories: ["Guides"]
@@ -12,7 +12,7 @@ faqs:
   - question: "What is a premium model on a coding plan?"
     answer: "The frontier flagships, the most expensive models per token. They draw on both the monthly allowance and a weekly ceiling. Standard models — the open-weight and mid-tier options — have no weekly cap."
   - question: "Can I use my own coding agent, or am I locked into theirs?"
-    answer: "That depends on the vendor, and it is worth checking. A plan built on an OpenAI- or Anthropic-compatible endpoint works across the approved coding and agent tools — Claude Code, Cline, OpenCode, Cursor — rather than only inside one vendor's editor, which stops being useful the day you switch editors. What a flat-rate plan does not cover is wiring the key into your own application or batch job: that is general API traffic, and it belongs on pay-as-you-go credits. Check the [DevPass terms](https://devpass.llmgateway.io/legal/terms) for the current approved-tool list."
+    answer: "That depends on the vendor, and it is worth checking. A plan built on an OpenAI- or Anthropic-compatible endpoint works across the approved coding and agent tools — Claude Code, Cline, OpenCode, Grok Build — rather than only inside one vendor's editor, which stops being useful the day you switch editors. What a flat-rate plan does not cover is wiring the key into your own application or batch job: that is general API traffic, and it belongs on pay-as-you-go credits. Check the [DevPass terms](https://devpass.llmgateway.io/legal/terms) for the current approved-tool list."
   - question: "What happens to unused allowance at the end of the month?"
     answer: "On most plans it expires at renewal rather than rolling over, so check before you subscribe. DevPass carries unused allowance into the next cycle, up to half of the plan's monthly allowance, and a mid-cycle upgrade carries the whole unused remainder onto the new tier because you already paid for it."
 image:
@@ -24,7 +24,7 @@ image:
 
 Everyone selling you an AI coding plan quotes a monthly price and a model list. Almost nobody tells you what happens in week three, when the allowance you did not know you had runs out mid-refactor. The price is the easy part. The limits are the product.
 
-An **AI coding plan** is a flat monthly fee that covers model usage inside a coding agent — Claude Code, Cursor, Cline, OpenCode and the like — instead of billing you per token. Flat-rate pricing works because the usage is interactive, so plans cover approved coding and agent tools rather than general API traffic. This is what that actually buys, and how to tell whether a given plan fits how you work.
+An **AI coding plan** is a flat monthly fee that covers model usage inside a coding agent — Claude Code, Grok Build, Cline, OpenCode and the like — instead of billing you per token. Flat-rate pricing works because the usage is interactive, so plans cover approved coding and agent tools rather than general API traffic. This is what that actually buys, and how to tell whether a given plan fits how you work.
 
 ## The three ways coding tools charge
 
@@ -87,6 +87,6 @@ If you mostly drive standard models and reach for a flagship on hard problems, L
 - **[Compare coding plans](https://devpass.llmgateway.io/pricing)** — allowance, weekly cap, and model list for each tier, in public numbers
 - **[Try LLM Gateway free](https://llmgateway.io/signup)** — measure a week of real usage on credits before committing to a tier
 - Shopping around? Read [10 Best AI Coding Plans](/blog/best-ai-coding-plans) for the head-to-head
-- Already have an agent? Point it at the gateway with the [Claude Code](/guides/claude-code), [Cursor](/guides/cursor), or [OpenCode](/guides/opencode) guide
+- Already have an agent? Point it at the gateway with the [Claude Code](/guides/claude-code), [Grok Build](/guides/grok-build), or [OpenCode](/guides/opencode) guide
 
 <BlogCta variant="devpass" location="bottom" />
