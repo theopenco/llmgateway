@@ -1622,6 +1622,7 @@ function isEmptyCompletion(
 interface ProviderStreamTiming {
 	arrivals: WeakMap<Uint8Array, number>;
 	finishedAt?: number;
+	backpressured?: boolean;
 }
 
 export async function inspectImmediateStreamingProviderError(
@@ -14442,9 +14443,13 @@ chat.openapi(completions, async (c) => {
 						...baseLogEntry,
 						providerKeyId: trackedKeyHealthId ?? null,
 						id: finalLogId,
-						duration,
-						timeToFirstToken,
-						timeToFirstReasoningToken,
+						duration: streamTiming.backpressured ? 0 : duration,
+						timeToFirstToken: streamTiming.backpressured
+							? null
+							: timeToFirstToken,
+						timeToFirstReasoningToken: streamTiming.backpressured
+							? null
+							: timeToFirstReasoningToken,
 						responseSize: fullContent.length,
 						content: fullContent,
 						reasoningContent: fullReasoningContent || null,

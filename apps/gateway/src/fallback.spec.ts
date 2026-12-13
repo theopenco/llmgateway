@@ -1336,23 +1336,26 @@ describe("fallback and error status code handling", () => {
 			},
 		);
 
-		test("Bedrock usage without a completion or stop reason is not successful", async () => {
-			await setupKeys("aws-bedrock");
-			const response = await complete(
-				Response.json({
-					output: { message: { role: "assistant", content: [] } },
-					usage: { inputTokens: 2, outputTokens: 5, totalTokens: 7 },
-				}),
-				{ model: "aws-bedrock/claude-sonnet-4-5" },
-			);
-			await response.text();
-			const [entry] = await waitForLogs(1);
-			expect(entry).toMatchObject({
-				hasError: true,
-				unifiedFinishReason: "upstream_error",
-			});
-			expect(Number(entry.cost)).toBe(0);
-		});
+		test.each([{ content: [] }, { content: [{ text: "" }] }])(
+			"Bedrock usage without a completion or stop reason is not successful: $content",
+			async ({ content }) => {
+				await setupKeys("aws-bedrock");
+				const response = await complete(
+					Response.json({
+						output: { message: { role: "assistant", content } },
+						usage: { inputTokens: 2, outputTokens: 5, totalTokens: 7 },
+					}),
+					{ model: "aws-bedrock/claude-sonnet-4-5" },
+				);
+				await response.text();
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(Number(entry.cost)).toBe(0);
+			},
+		);
 
 		test.each([
 			{ choices: undefined },

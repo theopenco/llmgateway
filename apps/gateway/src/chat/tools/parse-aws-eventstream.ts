@@ -219,19 +219,14 @@ interface TimedEventChunk {
 export function readAwsEventStream(
 	body: ReadableStream<Uint8Array>,
 	maxBufferSize: number,
-	timing: { finishedAt?: number },
+	timing: { finishedAt?: number; backpressured?: boolean },
 ) {
 	const reader = body.getReader();
 	let pending = new Uint8Array(0);
-	let backpressureStart: number | undefined;
-	let blockedMs = 0;
+
 	return new ReadableStream<TimedEventChunk | { error: unknown }>(
 		{
 			async pull(controller) {
-				if (backpressureStart !== undefined) {
-					blockedMs += Date.now() - backpressureStart;
-					backpressureStart = undefined;
-				}
 				let result;
 				try {
 					result = await reader.read();
@@ -241,7 +236,7 @@ export function readAwsEventStream(
 					return;
 				}
 				const { done, value } = result;
-				const receivedAt = Date.now() - blockedMs;
+				const receivedAt = Date.now();
 				if (done) {
 					timing.finishedAt = receivedAt;
 					controller.close();
@@ -260,7 +255,7 @@ export function readAwsEventStream(
 					pendingBytes: pending.length,
 				});
 				if ((controller.desiredSize ?? 0) <= 0) {
-					backpressureStart = Date.now();
+					timing.backpressured = true;
 				}
 				if (
 					invalid ||

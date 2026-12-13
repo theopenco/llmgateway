@@ -264,8 +264,14 @@ describe("AWS EventStream framing", () => {
 			expect(await res.text()).toContain("hello");
 			const upstreamElapsed = Date.now() - start - (resumedAt - pausedAt);
 			const [entry] = await waitForLogs(1);
-			expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
-			expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+			expect(entry.hasError).toBe(false);
+			if (bufferMb === 1) {
+				expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
+				expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+			} else {
+				expect(entry.timeToFirstToken).toBeNull();
+				expect(entry.duration).toBe(0);
+			}
 		},
 	);
 
