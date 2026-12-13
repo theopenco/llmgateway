@@ -12,6 +12,7 @@ import { isMappingDeactivated } from "@llmgateway/shared/components";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 const SEPARATOR = "-vs-";
+const COMPARISONS_LAUNCHED_AT = Date.parse("2026-11-20");
 const FLAGSHIP_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 const BLEND_INPUT_SHARE = 3;
 const TOKENS_PER_MILLION = 1e6;
@@ -150,11 +151,7 @@ function isFeaturedCandidate(model: ModelDefinition): boolean {
 
 // Per family: the flagship is the highest-priced text model released within
 // 90 days of the family's newest release; the runner-up is the newest other model.
-function familyLeaders(family: string): ComparisonModel[] {
-	const candidates = (modelDefinitions as readonly ModelDefinition[])
-		.filter((model) => model.family === family && isFeaturedCandidate(model))
-		.map((model) => comparisonModelById.get(model.id)!)
-		.sort((a, b) => b.releasedAt!.getTime() - a.releasedAt!.getTime());
+function familyLeaders(candidates: ComparisonModel[]): ComparisonModel[] {
 	const newest = candidates[0];
 	if (!newest) {
 		return [];
@@ -173,10 +170,21 @@ function comparisonSlug(leftId: string, rightId: string): string {
 	return `${leftId}${SEPARATOR}${rightId}`;
 }
 
-export const featuredComparisons: FeaturedComparison[] = (() => {
-	const leaders = COMPARISON_FAMILIES.map(familyLeaders).filter(
-		(family) => family.length > 0,
-	);
+const candidatesByFamily = COMPARISON_FAMILIES.map((family) =>
+	(modelDefinitions as readonly ModelDefinition[])
+		.filter((model) => model.family === family && isFeaturedCandidate(model))
+		.map((model) => comparisonModelById.get(model.id)!)
+		.sort((a, b) => b.releasedAt!.getTime() - a.releasedAt!.getTime()),
+);
+
+function comparisonsAt(asOf: number): FeaturedComparison[] {
+	const leaders = candidatesByFamily
+		.map((models) =>
+			familyLeaders(
+				models.filter((model) => model.releasedAt!.getTime() <= asOf),
+			),
+		)
+		.filter((family) => family.length > 0);
 	const pairs: FeaturedComparison[] = [];
 	for (let i = 0; i < leaders.length; i++) {
 		for (let j = i + 1; j < leaders.length; j++) {
@@ -195,13 +203,11 @@ export const featuredComparisons: FeaturedComparison[] = (() => {
 		}
 	}
 	return pairs;
-})();
+}
+
+export const featuredComparisons = comparisonsAt(Infinity);
 
 const featuredSlugs = new Set(featuredComparisons.map((pair) => pair.slug));
-
-export function isFeaturedComparison(slug: string): boolean {
-	return featuredSlugs.has(slug);
-}
 
 /** One URL per pair: the featured order when featured, otherwise sorted ids. */
 export function canonicalComparisonSlug(idA: string, idB: string): string {
@@ -215,6 +221,25 @@ export function canonicalComparisonSlug(idA: string, idB: string): string {
 	}
 	return idA.localeCompare(idB) <= 0 ? forward : reverse;
 }
+
+function publishedComparisonSlugs(): ReadonlySet<string> {
+	const releases = new Set(
+		candidatesByFamily
+			.flat()
+			.map((model) =>
+				Math.max(COMPARISONS_LAUNCHED_AT, model.releasedAt!.getTime()),
+			),
+	);
+	const slugs = new Set<string>();
+	for (const releasedAt of releases) {
+		for (const { left, right } of comparisonsAt(releasedAt)) {
+			slugs.add(canonicalComparisonSlug(left.id, right.id));
+		}
+	}
+	return slugs;
+}
+
+export const indexableComparisonSlugs = publishedComparisonSlugs();
 
 export function parseComparisonSlug(
 	slug: string,

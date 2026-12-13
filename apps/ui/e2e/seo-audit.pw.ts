@@ -97,3 +97,87 @@ test("airside llms.txt is dated and links every provider resource", async ({
 	expect(text).toContain("/airworthy");
 	expect(text).toContain("/resources");
 });
+
+test.describe("Search indexing", () => {
+	async function structuredData(page: Page) {
+		return await page
+			.locator('script[type="application/ld+json"]')
+			.evaluateAll((scripts) =>
+				scripts.flatMap(
+					(script) =>
+						JSON.parse(script.textContent ?? "[]") as
+							Record<string, unknown> | Record<string, unknown>[],
+				),
+			);
+	}
+
+	test("the usage dataset identifies its license", async ({ page }) => {
+		await page.goto("/state-of-ai/2026");
+		expect(await structuredData(page)).toContainEqual(
+			expect.objectContaining({
+				"@type": "Dataset",
+				license: "https://llmgateway.io/legal/terms",
+			}),
+		);
+	});
+
+	test("pricing distinguishes a free service plan from a custom quote", async ({
+		page,
+	}) => {
+		await page.goto("/pricing");
+		const service = (await structuredData(page)).find(
+			(node) => node["@type"] === "Service",
+		);
+		expect(service?.offers).toMatchObject([
+			{ name: "Free", price: "0" },
+			{ name: "Enterprise" },
+		]);
+		expect(service?.offers).not.toContainEqual(
+			expect.objectContaining({ name: "Enterprise", price: expect.anything() }),
+		);
+	});
+
+	test("previously featured comparisons stay indexable at one canonical URL", async ({
+		page,
+		request,
+	}) => {
+		const pair =
+			"/models/compare/deepseek-v4.1-flash-cyber-vs-deepseek-v4.1-flash-1017";
+		const response = await page.goto(pair);
+		expect(response?.status()).toBe(200);
+		const canonical = "https://llmgateway.io" + new URL(page.url()).pathname;
+		await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
+			"href",
+			canonical,
+		);
+		await expect(
+			page.locator('meta[name="robots"][content*="noindex"]'),
+		).toHaveCount(0);
+		expect(
+			(await structuredData(page)).map((node) => node["@type"]),
+		).not.toContain("Product");
+		const sitemap = await request.get("/sitemap.xml");
+		expect(await sitemap.text()).toContain(`<loc>${canonical}</loc>`);
+	});
+
+	test("crawlers can follow public dashboard entry URLs to a noindex login", async ({
+		request,
+	}) => {
+		for (const [site, paths] of [
+			["", ["/dashboard"]],
+			[code, ["/dashboard", "/dashboard/billing"]],
+		] as const) {
+			const robots = await request.get(`${site}/robots.txt`);
+			const [general] = (await robots.text()).split("\n\n");
+			expect(general).toContain("Disallow: /api");
+			for (const path of paths) {
+				expect(general).toContain(`Allow: ${path}$`);
+				const destination = await request.get(site + path);
+				expect(new URL(destination.url()).pathname).toBe("/login");
+				expect(await destination.text()).toContain(
+					'name="robots" content="noindex, nofollow"',
+				);
+			}
+		}
+	});
+});
