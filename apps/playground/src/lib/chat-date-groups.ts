@@ -16,9 +16,11 @@ export const DATE_GROUP_ORDER: DateGroupKey[] = [
 	"older",
 ];
 
-export function formatRelativeDate(dateString: string): string {
+export function formatRelativeDate(
+	dateString: string,
+	now: Date = new Date(),
+): string {
 	const date = new Date(dateString);
-	const now = new Date();
 	const days = differenceInCalendarDays(now, date);
 	if (days <= 0) {
 		const hours = Math.floor((now.getTime() - date.getTime()) / 3_600_000);
