@@ -21,13 +21,16 @@ function combine(...frames: Uint8Array[]): Uint8Array {
 	return buffer;
 }
 
-function mockUpstream(chunks: Uint8Array[]) {
+function mockUpstream(chunks: (Uint8Array | Error)[]) {
 	let reads = 0;
 	const cancel = vi.fn();
 	const body = new ReadableStream<Uint8Array>(
 		{
 			pull(controller) {
 				const chunk = chunks[reads++];
+				if (chunk instanceof Error) {
+					throw chunk;
+				}
 				if (chunk) {
 					controller.enqueue(chunk);
 				} else {
@@ -193,9 +196,47 @@ describe("AWS EventStream framing", () => {
 		}
 	});
 
+	it("a failed Bedrock read preserves frames queued behind the first write", async () => {
+		const first = buildAwsEventStreamMessage("contentBlockDelta", {
+			contentBlockIndex: 0,
+			delta: { text: "first" },
+		});
+		const second = buildAwsEventStreamMessage("contentBlockDelta", {
+			contentBlockIndex: 0,
+			delta: { text: "queued" },
+		});
+		const upstream = mockUpstream([first, second, new TypeError("terminated")]);
+		const response = await startStream();
+		await vi.waitFor(() => expect(upstream.reads()).toBe(3));
+		const body = await response.text();
+		expect(body).toContain("queued");
+		expectSingleErrorBeforeDone(body);
+	});
+
+	it("rejects Bedrock usage and messageStop without output or a stop reason", async () => {
+		mockUpstream([
+			buildAwsEventStreamMessage("messageStart", { role: "assistant" }),
+			buildAwsEventStreamMessage("messageStop", {}),
+			buildAwsEventStreamMessage("metadata", {
+				usage: { inputTokens: 2, outputTokens: 5, totalTokens: 7 },
+			}),
+		]);
+		expectSingleErrorBeforeDone(await requestStream());
+		const [log] = await waitForLogs(1);
+		expect(log.unifiedFinishReason).toBe("upstream_error");
+	});
+
 	it("timestamps Bedrock frames before a slow client drains the opening role", async () => {
 		const upstream = mockUpstream([
 			buildAwsEventStreamMessage("messageStart", { role: "assistant" }),
+			buildAwsEventStreamMessage("contentBlockStart", {
+				contentBlockIndex: 1,
+				start: { toolUse: { toolUseId: "tool-1", name: "search" } },
+			}),
+			buildAwsEventStreamMessage("contentBlockDelta", {
+				contentBlockIndex: 1,
+				delta: { toolUse: { input: "x".repeat(70 * 1024) } },
+			}),
 			buildAwsEventStreamMessage("contentBlockDelta", {
 				contentBlockIndex: 0,
 				delta: { text: "hello" },
@@ -204,7 +245,7 @@ describe("AWS EventStream framing", () => {
 		]);
 		const start = Date.now();
 		const res = await startStream();
-		await vi.waitFor(() => expect(upstream.reads()).toBe(4));
+		await vi.waitFor(() => expect(upstream.reads()).toBe(6));
 		const upstreamElapsed = Date.now() - start;
 		await new Promise((resolve) => setTimeout(resolve, 300));
 		expect(await res.text()).toContain("hello");

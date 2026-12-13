@@ -1881,15 +1881,19 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						},
 						onSettled: async (stats) => {
 							c.req.raw.signal.removeEventListener("abort", onAbort);
-							const timedOut =
+							const deadlineExpired =
 								stats.error !== null && isTimeoutError(stats.error);
+							const canceled =
+								stats.canceled ||
+								(deadlineExpired && stats.completedAt !== null);
+							const timedOut = deadlineExpired && !canceled;
 							const hasError =
 								stats.error !== null &&
-								(!stats.canceled ||
+								(!canceled ||
 									(useSse &&
 										(stats.inputTokens === null ||
 											stats.outputTokens === null)));
-							const finishReason = stats.canceled
+							const finishReason = canceled
 								? "canceled"
 								: timedOut
 									? "timeout"
@@ -1945,7 +1949,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 										credentialSource,
 										usedProviderKey,
 									),
-									duration: Date.now() - startedAt,
+									duration: (stats.completedAt ?? Date.now()) - startedAt,
 									timeToFirstToken:
 										stats.firstAudioAt === null
 											? null
@@ -1968,10 +1972,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 									cachedTokens: null,
 									hasError,
 									streamed: true,
-									canceled: stats.canceled,
+									canceled,
 									errorDetails: stats.error
 										? {
-												statusCode: timedOut ? 504 : stats.canceled ? 499 : 502,
+												statusCode: timedOut ? 504 : canceled ? 499 : 502,
 												statusText: finishReason,
 												responseText: stats.error.message.slice(0, 2000),
 											}

@@ -11960,6 +11960,9 @@ chat.openapi(completions, async (c) => {
 							receivedAt = streamTiming.arrivals.get(value) ?? Date.now();
 							chunk = streamTextDecoder.decode(value, { stream: true });
 						} else {
+							if ("error" in value) {
+								throw value.error;
+							}
 							receivedAt = value.receivedAt;
 							chunk = value.sse;
 							if (value.invalid) {
@@ -12586,8 +12589,9 @@ chat.openapi(completions, async (c) => {
 								}
 
 								if (
-									data?.type === "message_stop" &&
-									!data.stop_reason &&
+									((data?.type === "message_stop" && !data.stop_reason) ||
+										(data?.__aws_event_type === "messageStop" &&
+											!data.stopReason)) &&
 									!finishReason &&
 									isEmptyStream()
 								) {
@@ -15902,11 +15906,7 @@ chat.openapi(completions, async (c) => {
 		if (json === null || typeof json !== "object" || Array.isArray(json)) {
 			throw new TypeError("Provider response body must be a JSON object");
 		}
-		if (
-			json.error &&
-			!isImageGeneration &&
-			(forceStream || !json.choices?.length)
-		) {
+		if (json.error && !isImageGeneration) {
 			const text = JSON.stringify({ error: json.error });
 			const status = inferStreamingErrorStatusCode(json.error, text);
 			const type = getFinishReasonFromError(status, text);
@@ -15927,7 +15927,11 @@ chat.openapi(completions, async (c) => {
 							finish_reason: "content_filter",
 						},
 					],
-					usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+					usage: json.usage ?? {
+						prompt_tokens: 0,
+						completion_tokens: 0,
+						total_tokens: 0,
+					},
 				};
 			} else {
 				envelopeFailure = { type, text };

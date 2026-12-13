@@ -266,6 +266,39 @@ function speechStreamingTests() {
 		});
 		expect(Number(logs[0].outputCost)).toBeGreaterThan(0);
 	});
+	test("a delivery deadline after completed audio is not a provider timeout", async () => {
+		await seed();
+		const deadline = new AbortController();
+		vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+		const canceled = vi.fn();
+		upstream(
+			new ReadableStream({
+				start(controller) {
+					controller.enqueue(encode(delta("FIRST") + delta("LAST") + done));
+				},
+				cancel: canceled,
+			}),
+			true,
+		);
+		const start = Date.now();
+		const response = await speak();
+		const reader = response.body!.getReader();
+		await reader.read();
+		await vi.waitFor(() => expect(canceled).toHaveBeenCalledOnce());
+		const upstreamElapsed = Date.now() - start;
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		deadline.abort(new DOMException("Delivery deadline", "TimeoutError"));
+		await expect(reader.read()).rejects.toThrow("Delivery deadline");
+		const [entry] = await waitForLogs(1);
+		expect(entry).toMatchObject({
+			canceled: true,
+			unifiedFinishReason: "canceled",
+			completionTokens: "42",
+		});
+		expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+		expect(Number(entry.outputCost)).toBeGreaterThan(0);
+	});
+
 	test("a speech stream timeout counts as a provider failure", async () => {
 		await seed();
 		let source!: ReadableStreamDefaultController<Uint8Array>;

@@ -279,7 +279,7 @@ export function parseProviderResponse(
 				// (getUnifiedFinishReason maps it to content_filter for the log).
 				finishReason = "refusal";
 			} else {
-				finishReason = "stop"; // default fallback
+				finishReason = stopReason || contentBlocks.length ? "stop" : null;
 			}
 
 			// Extract usage tokens (including cached tokens for prompt caching)

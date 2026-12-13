@@ -223,11 +223,25 @@ export function readAwsEventStream(
 ) {
 	const reader = body.getReader();
 	let pending = new Uint8Array(0);
-	return new ReadableStream<TimedEventChunk>(
+	let backpressureStart: number | undefined;
+	let blockedMs = 0;
+	return new ReadableStream<TimedEventChunk | { error: unknown }>(
 		{
 			async pull(controller) {
-				const { done, value } = await reader.read();
-				const receivedAt = Date.now();
+				if (backpressureStart !== undefined) {
+					blockedMs += Date.now() - backpressureStart;
+					backpressureStart = undefined;
+				}
+				let result;
+				try {
+					result = await reader.read();
+				} catch (error) {
+					controller.enqueue({ error });
+					controller.close();
+					return;
+				}
+				const { done, value } = result;
+				const receivedAt = Date.now() - blockedMs;
 				if (done) {
 					timing.finishedAt = receivedAt;
 					controller.close();
@@ -245,6 +259,9 @@ export function readAwsEventStream(
 					invalid,
 					pendingBytes: pending.length,
 				});
+				if ((controller.desiredSize ?? 0) <= 0) {
+					backpressureStart = Date.now();
+				}
 				if (
 					invalid ||
 					pending.length > maxBufferSize ||
@@ -259,8 +276,8 @@ export function readAwsEventStream(
 			},
 		},
 		{
-			highWaterMark: Math.min(maxBufferSize, 64 * 1024),
-			size: (chunk) => Math.max(1, chunk.sse.length),
+			highWaterMark: maxBufferSize,
+			size: (chunk) => ("error" in chunk ? 1 : Math.max(256, chunk.sse.length)),
 		},
 	).getReader();
 }

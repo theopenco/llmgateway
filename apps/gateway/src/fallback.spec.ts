@@ -1314,40 +1314,77 @@ describe("fallback and error status code handling", () => {
 							code: "content_filter",
 							message: "Your request was rejected by the safety system",
 						},
+						usage: {
+							prompt_tokens: 100,
+							completion_tokens: 0,
+							total_tokens: 100,
+						},
 					}),
 					{ model },
 				);
 				expect(response.status).toBe(200);
 				expect(await response.json()).toMatchObject({
 					choices: [{ finish_reason: "content_filter" }],
+					usage: { prompt_tokens: 100 },
 				});
 				const [entry] = await waitForLogs(1);
 				expect(entry).toMatchObject({
 					hasError: false,
 					unifiedFinishReason: "content_filter",
+					promptTokens: "100",
 				});
 			},
 		);
 
-		test("an HTTP 200 error object is not a completion", async () => {
-			await setupKeys();
+		test("Bedrock usage without a completion or stop reason is not successful", async () => {
+			await setupKeys("aws-bedrock");
 			const response = await complete(
 				Response.json({
-					error: { message: "No capacity", type: "server_error" },
+					output: { message: { role: "assistant", content: [] } },
+					usage: { inputTokens: 2, outputTokens: 5, totalTokens: 7 },
 				}),
+				{ model: "aws-bedrock/claude-sonnet-4-5" },
 			);
-			expect(response.status).toBe(502);
-			expect(await response.json()).toMatchObject({
-				error: { type: "upstream_error" },
-			});
+			await response.text();
 			const [entry] = await waitForLogs(1);
 			expect(entry).toMatchObject({
 				hasError: true,
 				unifiedFinishReason: "upstream_error",
 			});
 			expect(Number(entry.cost)).toBe(0);
-			expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
 		});
+
+		test.each([
+			{ choices: undefined },
+			{
+				choices: [
+					{ index: 0, message: { content: null }, finish_reason: "stop" },
+				],
+			},
+		])(
+			"an HTTP 200 error object is not a completion (choices: $choices)",
+			async ({ choices }) => {
+				await setupKeys();
+				const response = await complete(
+					Response.json({
+						error: { message: "No capacity", type: "server_error" },
+						choices,
+						usage: { prompt_tokens: 2, completion_tokens: 5, total_tokens: 7 },
+					}),
+				);
+				expect(response.status).toBe(502);
+				expect(await response.json()).toMatchObject({
+					error: { type: "upstream_error" },
+				});
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(Number(entry.cost)).toBe(0);
+				expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+			},
+		);
 
 		test("an Anthropic message_stop cannot turn usage alone into output", async () => {
 			await setupKeys("anthropic");

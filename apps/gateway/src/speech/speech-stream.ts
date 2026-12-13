@@ -8,6 +8,7 @@ export interface SpeechStreamStats {
 	inputTokens: number | null;
 	outputTokens: number | null;
 	firstAudioAt: number | null;
+	completedAt: number | null;
 	canceled: boolean;
 	error: Error | null;
 }
@@ -179,6 +180,7 @@ class SpeechEventParser {
 				}
 			} else if (event.type === "speech.audio.done") {
 				this.completed = true;
+				this.stats.completedAt = Date.now();
 				this.stats.inputTokens = usageTokenCount(event.usage?.input_tokens);
 				this.stats.outputTokens = usageTokenCount(event.usage?.output_tokens);
 				if (this.completedUsage) {
@@ -232,6 +234,7 @@ export async function prepareSpeechStream(options: {
 		inputTokens: null,
 		outputTokens: null,
 		firstAudioAt: null,
+		completedAt: null,
 		canceled: false,
 		error: null,
 	};
