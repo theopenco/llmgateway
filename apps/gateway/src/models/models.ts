@@ -17,6 +17,7 @@ import {
 	getModelsAccess,
 } from "@/models/model-access.js";
 
+import { DbCircuitOpenError } from "@llmgateway/cache";
 import { getEffectiveProviders, loadDiscountResolver } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
@@ -801,7 +802,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 
 		return c.json({ data: modelData });
 	} catch (error) {
-		if (error instanceof HTTPException) {
+		if (error instanceof HTTPException || error instanceof DbCircuitOpenError) {
 			throw error;
 		}
 		logger.error("Error in models endpoint", toError(error));
