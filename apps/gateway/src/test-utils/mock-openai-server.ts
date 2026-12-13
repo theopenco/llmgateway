@@ -1196,6 +1196,10 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 				});
 			}
 
+			if (hasUserMessageTrigger(chatMessages, "TRIGGER_BAD_SSE_JSON")) {
+				await stream.writeSSE({ data: "{bad}" });
+			}
+
 			if (hasUserMessageTrigger(chatMessages, "TRIGGER_STALLED_STREAM")) {
 				await delay(4000);
 				return;

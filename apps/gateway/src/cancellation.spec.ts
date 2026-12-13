@@ -196,6 +196,20 @@ describe("client cancellation logging", () => {
 		}
 	}, 15000);
 
+	test("a stop event cannot hide malformed upstream stream data", async () => {
+		const requestId = `bad-sse-${crypto.randomUUID()}`;
+		const res = await postChat(
+			`TRIGGER_BAD_SSE_JSON ${randomToken()}`,
+			new AbortController().signal,
+			requestId,
+			{ stream: true },
+		);
+		expect(await res.text()).toContain("[DONE]");
+		const entry = await waitForLogByRequestId(requestId);
+		expect(entry.hasError).toBe(true);
+		expect(entry.unifiedFinishReason).toBe("upstream_error");
+	});
+
 	test("counts timeout after streaming starts as an upstream error", async () => {
 		vi.stubEnv("AI_STREAMING_TIMEOUT_MS", "1500");
 		try {

@@ -14393,6 +14393,15 @@ chat.openapi(completions, async (c) => {
 					const streamingErrorResponseTextDetail =
 						getStreamingErrorDetail("responseText");
 
+					if (
+						typeof streamingError === "object" &&
+						streamingError !== null &&
+						"type" in streamingError &&
+						streamingError.type === "json_parse_error"
+					) {
+						finishReason = "upstream_error";
+					}
+
 					await pinSuccessfulFallback({
 						failedProviders: failedProviderIds,
 						finishReason,
