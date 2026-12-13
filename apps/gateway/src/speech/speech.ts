@@ -1949,9 +1949,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 										credentialSource,
 										usedProviderKey,
 									),
-									duration: (stats.completedAt ?? Date.now()) - startedAt,
+									duration: stats.backpressured
+										? 0
+										: (stats.completedAt ?? Date.now()) - startedAt,
 									timeToFirstToken:
-										stats.firstAudioAt === null
+										stats.backpressured || stats.firstAudioAt === null
 											? null
 											: stats.firstAudioAt - startedAt,
 									timeToFirstReasoningToken: null,

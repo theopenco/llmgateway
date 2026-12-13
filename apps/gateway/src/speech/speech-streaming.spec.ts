@@ -266,6 +266,79 @@ function speechStreamingTests() {
 		});
 		expect(Number(logs[0].outputCost)).toBeGreaterThan(0);
 	});
+	test.each([false, true])(
+		"a saturated speech buffer preserves uptime but omits timing (SSE %s)",
+		async (sse) => {
+			await seed();
+			const audio = "x".repeat(256 * 1024);
+			upstream(
+				new ReadableStream({
+					start(controller) {
+						for (let i = 0; i < 6; i++) {
+							controller.enqueue(encode(sse ? delta(audio) : audio));
+						}
+						if (sse) {
+							controller.enqueue(encode(done));
+						}
+						controller.close();
+					},
+				}),
+				sse,
+			);
+			const response = await speak(
+				sse ? "azure/gpt-4o-mini-tts" : "azure/tts-1",
+			);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect((await response.arrayBuffer()).byteLength).toBe(6 * audio.length);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				duration: 0,
+				timeToFirstToken: null,
+				hasError: false,
+				canceled: false,
+				unifiedFinishReason: "completed",
+				responseSize: 6 * audio.length,
+			});
+		},
+	);
+
+	test.each([false, true])(
+		"a binary speech deadline while awaiting delivery is not an upstream timeout (full queue: %s)",
+		async (full) => {
+			await seed();
+			const deadline = new AbortController();
+			vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+			upstream(
+				new ReadableStream({
+					start(controller) {
+						const audio = encode(full ? "x".repeat(256 * 1024) : "sample");
+						for (let i = 0; i < 6; i++) {
+							controller.enqueue(audio);
+						}
+						controller.close();
+					},
+				}),
+				false,
+			);
+			const start = Date.now();
+			const response = await speak("azure/tts-1");
+			const reader = response.body!.getReader();
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			const upstreamElapsed = Date.now() - start;
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			deadline.abort(new DOMException("Delivery deadline", "TimeoutError"));
+			await expect(reader.read()).rejects.toThrow("Delivery deadline");
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				canceled: true,
+				unifiedFinishReason: "canceled",
+				responseSize: 0,
+			});
+			expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+			expect(Number(entry.cost)).toBeGreaterThan(0);
+		},
+	);
+
 	test("a delivery deadline after completed audio is not a provider timeout", async () => {
 		await seed();
 		const deadline = new AbortController();

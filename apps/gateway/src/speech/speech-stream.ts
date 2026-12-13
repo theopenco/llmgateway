@@ -9,6 +9,7 @@ export interface SpeechStreamStats {
 	outputTokens: number | null;
 	firstAudioAt: number | null;
 	completedAt: number | null;
+	backpressured: boolean;
 	canceled: boolean;
 	error: Error | null;
 }
@@ -235,6 +236,7 @@ export async function prepareSpeechStream(options: {
 		outputTokens: null,
 		firstAudioAt: null,
 		completedAt: null,
+		backpressured: false,
 		canceled: false,
 		error: null,
 	};
@@ -248,6 +250,7 @@ export async function prepareSpeechStream(options: {
 	const buffered: Uint8Array[] = [];
 	let bufferedBytes = 0;
 	let sourceDone = false;
+	let waitingForDelivery = false;
 	let outputClosed = false;
 	let output: ReadableStreamDefaultController<Uint8Array> | undefined;
 	let wake = () => {};
@@ -336,6 +339,10 @@ export async function prepareSpeechStream(options: {
 	 */
 	async function waitForBufferSpace(size: number): Promise<boolean> {
 		while (!outputClosed && bufferFull(size)) {
+			waitingForDelivery = true;
+			if (stats.completedAt === null) {
+				stats.backpressured = true;
+			}
 			const progressed = await new Promise<boolean>((resolve) => {
 				const timer = setTimeout(
 					() => resolve(false),
@@ -346,6 +353,7 @@ export async function prepareSpeechStream(options: {
 					resolve(true);
 				};
 			});
+			waitingForDelivery = false;
 			wake = () => {};
 			if (!progressed) {
 				return outputClosed || !bufferFull(size);
@@ -358,6 +366,8 @@ export async function prepareSpeechStream(options: {
 		// disconnect still closes the body instead of erroring it.
 		if (options.clientSignal.aborted) {
 			cancelDownstream();
+		} else if (waitingForDelivery) {
+			stats.canceled = true;
 		}
 		stats.error =
 			options.signal.reason instanceof Error
@@ -416,6 +426,9 @@ export async function prepareSpeechStream(options: {
 			const chunk = await reader.read();
 			checkAbort();
 			if (chunk.done) {
+				if (!options.upstreamSse) {
+					stats.completedAt = Date.now();
+				}
 				if (options.upstreamSse) {
 					const audio = parser.parse(new Uint8Array(), true);
 					yield* options.clientSse ? parser.takeFrames() : audio;
@@ -473,11 +486,7 @@ export async function prepareSpeechStream(options: {
 			pull() {
 				return new Promise<void>((resolve) => {
 					delivered = resolve;
-					if (options.upstreamSse) {
-						flush();
-					} else {
-						wake();
-					}
+					flush();
 				});
 			},
 			cancel() {
@@ -491,48 +500,29 @@ export async function prepareSpeechStream(options: {
 		try {
 			let chunk = first;
 			while (!chunk.done) {
-				if (options.upstreamSse) {
-					// A slow client paces the upstream through a bounded buffer. One that
-					// stops reading fails delivery while usage drains for billing.
-					if (!outputClosed) {
-						if (!(await waitForBufferSpace(chunk.value.length))) {
-							stats.canceled = true;
-							stats.error = new SpeechStreamError(
-								"Speech response exceeded the downstream buffer limit",
-							);
-							stopDelivery(stats.error);
-						} else if (!outputClosed) {
-							buffered.push(chunk.value);
-							bufferedBytes += chunk.value.length;
-							flush();
-						}
+				if (!outputClosed) {
+					if (!(await waitForBufferSpace(chunk.value.length))) {
+						stats.canceled = true;
+						stats.error = new SpeechStreamError(
+							"Speech response exceeded the downstream buffer limit",
+						);
+						stopDelivery(stats.error);
+					} else if (!outputClosed) {
+						buffered.push(chunk.value);
+						bufferedBytes += chunk.value.length;
+						flush();
 					}
-				} else {
-					if (!delivered && !stats.canceled && !options.signal.aborted) {
-						await new Promise<void>((resolve) => {
-							wake = resolve;
-						});
-					}
-					checkAbort();
-					if (!stats.canceled) {
-						stats.responseBytes += chunk.value.length;
-						output!.enqueue(chunk.value);
-					}
-					delivered?.();
-					delivered = undefined;
+				}
+				if (stats.canceled && !options.upstreamSse) {
+					break;
 				}
 				chunk = await source.next();
 			}
 			sourceDone = true;
 			cancelReader();
-			if (options.upstreamSse) {
-				flush();
-				await deliveryDone;
-				checkAbort();
-			} else if (!outputClosed) {
-				outputClosed = true;
-				output!.close();
-			}
+			flush();
+			await deliveryDone;
+			checkAbort();
 		} catch (error) {
 			stats.error = toError(error);
 			stopDelivery(stats.error);
