@@ -100,15 +100,10 @@ test("airside llms.txt is dated and links every provider resource", async ({
 
 test.describe("Search indexing", () => {
 	async function structuredData(page: Page) {
-		return await page
+		const scripts = await page
 			.locator('script[type="application/ld+json"]')
-			.evaluateAll((scripts) =>
-				scripts.flatMap(
-					(script) =>
-						JSON.parse(script.textContent ?? "[]") as
-							Record<string, unknown> | Record<string, unknown>[],
-				),
-			);
+			.allTextContents();
+		return scripts.flatMap<Record<string, unknown>>((text) => JSON.parse(text));
 	}
 
 	test("the usage dataset identifies its license", async ({ page }) => {
@@ -145,7 +140,9 @@ test.describe("Search indexing", () => {
 			"/models/compare/deepseek-v4.1-flash-cyber-vs-deepseek-v4.1-flash-1017";
 		const response = await page.goto(pair);
 		expect(response?.status()).toBe(200);
-		const canonical = "https://llmgateway.io" + new URL(page.url()).pathname;
+		const canonical =
+			"https://llmgateway.io/models/compare/deepseek-v4.1-flash-1017-vs-deepseek-v4.1-flash-cyber";
+		expect(new URL(page.url()).pathname).toBe(new URL(canonical).pathname);
 		await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
 			"href",
 			canonical,
@@ -157,7 +154,17 @@ test.describe("Search indexing", () => {
 			(await structuredData(page)).map((node) => node["@type"]),
 		).not.toContain("Product");
 		const sitemap = await request.get("/sitemap.xml");
-		expect(await sitemap.text()).toContain(`<loc>${canonical}</loc>`);
+		const xml = await sitemap.text();
+		expect(xml).toContain(`<loc>${canonical}</loc>`);
+		expect(xml).not.toContain(`<loc>https://llmgateway.io${pair}</loc>`);
+
+		const unlisted = "/models/compare/gpt-4.1-mini-vs-gpt-4.1-nano";
+		expect(xml).not.toContain(unlisted);
+		const control = await request.get(unlisted);
+		expect(control.status()).toBe(200);
+		expect(await control.text()).toContain(
+			'name="robots" content="noindex, follow"',
+		);
 	});
 
 	test("crawlers can follow public dashboard entry URLs to a noindex login", async ({
@@ -168,7 +175,10 @@ test.describe("Search indexing", () => {
 			[code, ["/dashboard", "/dashboard/billing"]],
 		] as const) {
 			const robots = await request.get(`${site}/robots.txt`);
-			const [general] = (await robots.text()).split("\n\n");
+			const [general, assistants] = (await robots.text()).split("\n\n");
+			expect(general).toContain("Disallow: /dashboard");
+			expect(assistants).toContain("Disallow: /dashboard");
+			expect(assistants).not.toContain("Allow: /dashboard");
 			expect(general).toContain("Disallow: /api");
 			for (const path of paths) {
 				expect(general).toContain(`Allow: ${path}$`);
