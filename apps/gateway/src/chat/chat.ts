@@ -1615,7 +1615,20 @@ export async function inspectImmediateStreamingProviderError(
 			};
 	  }
 > {
-	if (!response.body || provider === "aws-bedrock") {
+	if (!response.body) {
+		return {
+			response,
+			immediateError: {
+				errorCode: "missing_response_body",
+				errorMessage: "No response body from provider",
+				errorResponseText: "",
+				errorType: "upstream_error",
+				inferredStatusCode: 502,
+				statusText: "missing_response_body",
+			},
+		};
+	}
+	if (provider === "aws-bedrock") {
 		return {
 			response,
 			immediateError: null,
@@ -1703,6 +1716,9 @@ export async function inspectImmediateStreamingProviderError(
 			};
 		}
 	} catch (error) {
+		if (error instanceof Error && error.name === "AbortError") {
+			throw error;
+		}
 		try {
 			await reader.cancel();
 		} catch {
@@ -9607,7 +9623,7 @@ chat.openapi(completions, async (c) => {
 	// OpenAI/Azure edits flow.
 	url = resolveImageEditUrl(url, usedProvider, requestBody, isImageGeneration);
 
-	const startTime = Date.now();
+	let perAttemptStartTime = 0;
 	const failedKeys = createFailedKeyTracker();
 
 	function rememberFailedKey(
@@ -10260,9 +10276,7 @@ chat.openapi(completions, async (c) => {
 				// SSE events. Shared by the in-loop fetch-cancellation path and the
 				// error-body-read cancellation path so a client disconnect is always
 				// recorded as canceled rather than escaping as a stream error.
-				const respondCanceledStreaming = async (
-					perAttemptStartTime: number,
-				) => {
+				const respondCanceledStreaming = async () => {
 					// Extract plugin IDs for logging (canceled request)
 					const canceledPluginIds = plugins?.map((p) => p.id) ?? [];
 
@@ -10448,8 +10462,6 @@ chat.openapi(completions, async (c) => {
 					retryAttempt <= routingCfg.retry.maxRetries;
 					retryAttempt++
 				) {
-					const perAttemptStartTime = Date.now();
-
 					// Type guard: narrow variables that TypeScript widens due to loop reassignment
 					if (
 						!usedProvider ||
@@ -10539,6 +10551,11 @@ chat.openapi(completions, async (c) => {
 						region: usedRegion,
 					});
 
+					let rawErrorResponseText = "";
+					let immediateError: Awaited<
+						ReturnType<typeof inspectImmediateStreamingProviderError>
+					>["immediateError"] = null;
+					perAttemptStartTime = Date.now();
 					try {
 						// Clear any tier served by a previous attempt so a fallback
 						// that fails before fetch returns (timeout/connection error)
@@ -10638,11 +10655,28 @@ chat.openapi(completions, async (c) => {
 								forwardedServiceTier,
 								res?.ok ?? false,
 							);
+						if (res.ok) {
+							const inspected = await readBodyWithClientAbort(
+								inspectImmediateStreamingProviderError(
+									res,
+									getUsedProviderMapping()?.apiFormat === "anthropic-messages"
+										? transportProvider
+										: usedProvider,
+								),
+							);
+							res = inspected.response;
+							immediateError = inspected.immediateError;
+						} else {
+							rawErrorResponseText = await readBodyWithClientAbort(res.text());
+						}
 					} catch (error) {
-						// Clean up the event listeners
+						res = undefined;
 						c.req.raw.signal.removeEventListener("abort", onAbort);
+						if (error instanceof Error && isClientAbortError(error)) {
+							await respondCanceledStreaming();
+							return;
+						}
 
-						// Check for timeout error first (AbortSignal.timeout throws TimeoutError)
 						if (isTimeoutError(error)) {
 							// Handle timeout error
 							const errorMessage =
@@ -10838,9 +10872,6 @@ chat.openapi(completions, async (c) => {
 								id: String(eventId++),
 							});
 							clearKeepalive();
-							return;
-						} else if (error instanceof Error && error.name === "AbortError") {
-							await respondCanceledStreaming(perAttemptStartTime);
 							return;
 						} else if (error instanceof Error) {
 							// Handle fetch errors (timeout, connection failures, etc.)
@@ -11066,24 +11097,6 @@ chat.openapi(completions, async (c) => {
 					}
 
 					if (!res.ok) {
-						let rawErrorResponseText: string;
-						try {
-							rawErrorResponseText = await readBodyWithClientAbort(res.text());
-						} catch (bodyError) {
-							// Re-throw non-Error values (mirrors the fetch catch above).
-							if (!(bodyError instanceof Error)) {
-								throw bodyError;
-							}
-							// A client disconnect aborts the in-flight error-body read;
-							// record it as a canceled request (same log shape as the
-							// fetch-cancellation path) instead of escaping as a stream
-							// error.
-							if (isClientAbortError(bodyError)) {
-								await respondCanceledStreaming(perAttemptStartTime);
-								return;
-							}
-							throw bodyError;
-						}
 						const errorResponseText = usesAwsBedrockConverse()
 							? extractAwsBedrockHttpError(res, rawErrorResponseText)
 							: rawErrorResponseText;
@@ -11453,16 +11466,8 @@ chat.openapi(completions, async (c) => {
 						return;
 					}
 
-					const inspectedStreamingResponse =
-						await inspectImmediateStreamingProviderError(
-							res,
-							// Bedrock's Messages API streams plain SSE.
-							getUsedProviderMapping()?.apiFormat === "anthropic-messages"
-								? transportProvider
-								: usedProvider,
-						);
-					res = inspectedStreamingResponse.response;
-					if (inspectedStreamingResponse.immediateError) {
+					if (immediateError) {
+						res = undefined;
 						const {
 							errorCode,
 							errorMessage,
@@ -11470,7 +11475,7 @@ chat.openapi(completions, async (c) => {
 							errorType,
 							inferredStatusCode,
 							statusText,
-						} = inspectedStreamingResponse.immediateError;
+						} = immediateError;
 
 						logger.warn("Immediate streaming provider error", {
 							status: inferredStatusCode,
@@ -11750,7 +11755,7 @@ chat.openapi(completions, async (c) => {
 				}
 
 				// If all retries exhausted without a successful response
-				if (!res || !res.ok) {
+				if (!res?.body || !res.ok) {
 					await writeSSEAndCache({
 						event: "error",
 						data: JSON.stringify({
@@ -11780,28 +11785,6 @@ chat.openapi(completions, async (c) => {
 					!usedModelMapping
 				) {
 					throw new Error("Provider context not initialized");
-				}
-
-				if (!res.body) {
-					await writeSSEAndCache({
-						event: "error",
-						data: JSON.stringify({
-							error: {
-								message: "No response body from provider",
-								type: "gateway_error",
-								param: null,
-								code: "gateway_error",
-							},
-						}),
-						id: String(eventId++),
-					});
-					await writeSSEAndCache({
-						event: "done",
-						data: "[DONE]",
-						id: String(eventId++),
-					});
-					clearKeepalive();
-					return;
 				}
 
 				const reader = res.body.getReader();
@@ -12978,7 +12961,7 @@ chat.openapi(completions, async (c) => {
 
 									// Track time to first token if this is the first content chunk
 									if (!firstTokenReceived) {
-										timeToFirstToken = Date.now() - startTime;
+										timeToFirstToken = Date.now() - perAttemptStartTime;
 										firstTokenReceived = true;
 									}
 								}
@@ -13088,7 +13071,8 @@ chat.openapi(completions, async (c) => {
 
 									// Track time to first reasoning token if this is the first reasoning chunk
 									if (!firstReasoningTokenReceived) {
-										timeToFirstReasoningToken = Date.now() - startTime;
+										timeToFirstReasoningToken =
+											Date.now() - perAttemptStartTime;
 										firstReasoningTokenReceived = true;
 									}
 								}
@@ -13536,7 +13520,7 @@ chat.openapi(completions, async (c) => {
 					c.req.raw.signal.removeEventListener("abort", onAbort);
 
 					// Log the streaming request
-					const duration = Date.now() - startTime;
+					const duration = Date.now() - perAttemptStartTime;
 
 					// Calculate estimated tokens if not provided
 					let calculatedPromptTokens = promptTokens;
@@ -13710,7 +13694,8 @@ chat.openapi(completions, async (c) => {
 					// as an upstream error regardless of whether any partial content
 					// arrived, instead of inferring failure from an empty response.
 					const hasUpstreamErrorFinishReason =
-						!streamingError && finishReason === "error";
+						!streamingError &&
+						(upstreamErrorChunkRaw !== null || finishReason === "error");
 
 					// Check if the response finished successfully but has no content, tokens, or tool calls
 					// This indicates an empty response which should be marked as an error
@@ -13819,7 +13804,7 @@ chat.openapi(completions, async (c) => {
 
 					if (hasUpstreamErrorFinishReason || hasEmptyResponse) {
 						const errorMessage = hasUpstreamErrorFinishReason
-							? `Upstream provider terminated the stream with finish_reason "${finishReason}"`
+							? 'Upstream provider terminated the stream with finish_reason "error"'
 							: "Response finished successfully but returned no content or tool calls";
 						logger.warn(
 							hasUpstreamErrorFinishReason
@@ -14695,7 +14680,7 @@ chat.openapi(completions, async (c) => {
 			...baseLogEntry,
 			id: finalLogId,
 			providerKeyId: trackedKeyHealthId ?? null,
-			duration: Date.now() - startTime,
+			duration: Date.now() - perAttemptStartTime,
 			timeToFirstToken: null, // Not applicable for canceled request
 			timeToFirstReasoningToken: null, // Not applicable for canceled request
 			responseSize: 0,
@@ -14784,8 +14769,6 @@ chat.openapi(completions, async (c) => {
 		retryAttempt <= routingCfg.retry.maxRetries;
 		retryAttempt++
 	) {
-		const perAttemptStartTime = Date.now();
-
 		// Type guard: narrow variables that TypeScript widens due to loop reassignment
 		if (
 			!usedProvider ||
@@ -14882,6 +14865,7 @@ chat.openapi(completions, async (c) => {
 			region: usedRegion,
 		});
 
+		perAttemptStartTime = Date.now();
 		try {
 			const headers = getProviderHeaders(transportProvider, usedToken, {
 				requestId,
@@ -15985,7 +15969,7 @@ chat.openapi(completions, async (c) => {
 					...sseLogEntry,
 					id: finalLogId,
 					providerKeyId: trackedKeyHealthId ?? null,
-					duration: Date.now() - startTime,
+					duration: Date.now() - perAttemptStartTime,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
 					responseSize: text.length,
@@ -16233,7 +16217,7 @@ chat.openapi(completions, async (c) => {
 				...baseLogEntry,
 				id: finalLogId,
 				providerKeyId: trackedKeyHealthId ?? null,
-				duration: Date.now() - startTime,
+				duration: Date.now() - perAttemptStartTime,
 				timeToFirstToken: null,
 				timeToFirstReasoningToken: null,
 				responseSize: 0,
@@ -16293,7 +16277,7 @@ chat.openapi(completions, async (c) => {
 	} finally {
 		c.req.raw.signal.removeEventListener("abort", onAbort);
 	}
-	const duration = Date.now() - startTime;
+	const duration = Date.now() - perAttemptStartTime;
 	if (process.env.NODE_ENV !== "production" && retentionLevel === "retain") {
 		logger.debug("API response", { response: json });
 	}

@@ -71,6 +71,7 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import {
 	calculateDataStorageCost,
 	insertLog as _insertLog,
+	isContentFilterFinishReason,
 } from "@/lib/logs.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
@@ -192,6 +193,7 @@ interface GeminiPart {
 
 /** Minimal shape of the Gemini `generateContent` response we consume. */
 interface GeminiResponse {
+	promptFeedback?: { blockReason?: string };
 	candidates?: Array<{
 		content?: { parts?: GeminiPart[] };
 		finishReason?: string;
@@ -219,7 +221,7 @@ interface DashScopeTtsResponse {
 function hasInlineAudio(
 	part: GeminiPart,
 ): part is GeminiPart & { inlineData: { data: string; mimeType?: string } } {
-	return typeof part.inlineData?.data === "string";
+	return typeof part?.inlineData?.data === "string";
 }
 
 function extractUpstreamErrorMessage(value: unknown, fallback: string): string {
@@ -709,7 +711,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	const voice =
 		request.voice ?? supportedVoices[0] ?? (isOpenAI ? "alloy" : "Kore");
 
-	const startedAt = Date.now();
+	const requestStartedAt = Date.now();
 	const source = validateSource(
 		c.req.header("x-source"),
 		c.req.header("HTTP-Referer"),
@@ -1297,7 +1299,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						blocked.credentialSource,
 						blocked.usedProviderKey,
 					),
-					duration: Date.now() - startedAt,
+					duration: Date.now() - requestStartedAt,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
 					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
@@ -1377,6 +1379,8 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			let upstreamResponse: Response;
 			const fetchSignal = createCombinedSignal(controller);
 			let fetchError: Error | null = null;
+			let upstreamText = "";
+			const startedAt = Date.now();
 			try {
 				upstreamResponse = await fetchProvider(
 					attempt.upstreamUrl,
@@ -1399,6 +1403,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					},
 					attempt.tenantBaseUrl,
 				);
+				if (!upstreamResponse.ok || !isEncodedPassthrough) {
+					upstreamText = await upstreamResponse.text();
+				}
 			} catch (error) {
 				const isCanceled =
 					error instanceof Error && error.name === "AbortError";
@@ -1561,14 +1568,13 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				);
 			}
 
-			const duration = Date.now() - startedAt;
+			let duration = Date.now() - startedAt;
 			const upstreamRequestId = getUpstreamRequestId(
 				providerId,
 				upstreamResponse.headers,
 			);
 
 			if (!upstreamResponse.ok) {
-				const upstreamText = await upstreamResponse.text();
 				const responseSize = upstreamText.length;
 				let upstreamJson: unknown = null;
 				if (upstreamText) {
@@ -1954,7 +1960,6 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			// downloads and returns as binary. Billed by input characters like the
 			// other character-priced TTS models.
 			if (isAlibaba) {
-				const upstreamText = await upstreamResponse.text();
 				let dashScopeJson: DashScopeTtsResponse = {};
 				if (upstreamText) {
 					try {
@@ -1988,6 +1993,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					}
 				}
 
+				duration = Date.now() - startedAt;
 				if (out === null || out.length === 0) {
 					const errorStatusCode = redirectBlocked
 						? 400
@@ -2182,7 +2188,6 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			// Google (AI Studio or Vertex): parse the inline PCM audio from the
 			// JSON generateContent response — both return the same shape. Lyria
 			// returns encoded audio in a `:predict` or Interactions response.
-			const upstreamText = await upstreamResponse.text();
 			const responseSize = upstreamText.length;
 			let parsedJson: unknown = {};
 			if (upstreamText) {
@@ -2195,7 +2200,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			const upstreamJson = (parsedJson ?? {}) as GeminiResponse;
 
 			const parts = upstreamJson.candidates?.[0]?.content?.parts ?? [];
-			const audioPart = parts.find(hasInlineAudio);
+			const audioPart = Array.isArray(parts)
+				? parts.find(hasInlineAudio)
+				: undefined;
 			const musicAudio = musicFormat ? extractMusicAudio(parsedJson) : null;
 			const base64Audio: string | undefined = musicAudio
 				? musicAudio.data
@@ -2205,8 +2212,15 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				: audioPart?.inlineData.mimeType;
 
 			if (!base64Audio) {
-				const finishReason =
-					upstreamJson.candidates?.[0]?.finishReason ?? "error";
+				const providerReason =
+					upstreamJson.promptFeedback?.blockReason ??
+					upstreamJson.candidates?.[0]?.finishReason;
+				const finishReason = isContentFilterFinishReason(
+					providerReason,
+					providerId,
+				)
+					? "content_filter"
+					: "upstream_error";
 				logger.warn("Speech API - no audio in response", {
 					requestId,
 					model: upstreamModel,
@@ -2218,7 +2232,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						providerId,
 						modelDefId,
 						upstreamResponse.status,
-						"none",
+						finishReason,
 						false,
 						{
 							apiKeyHash: usedApiKeyHash,
@@ -2246,7 +2260,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						responseSize,
 						content: null,
 						reasoningContent: null,
-						finishReason: "content_filter",
+						finishReason,
 						promptTokens: null,
 						completionTokens: null,
 						totalTokens: null,
