@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+
 import { expect, test } from "@playwright/test";
 
 import type { Page } from "@playwright/test";
@@ -130,4 +132,145 @@ test("airside llms.txt is dated and links every provider resource", async ({
 	expect(text).toMatch(/Last updated: \d{4}-\d{2}-\d{2}/);
 	expect(text).toContain("/airworthy");
 	expect(text).toContain("/resources");
+});
+
+test.describe("Search indexing", () => {
+	async function structuredData(page: Page) {
+		const scripts = await page
+			.locator('script[type="application/ld+json"]')
+			.allTextContents();
+		return scripts.flatMap<Record<string, unknown>>((text) => JSON.parse(text));
+	}
+
+	test("the usage dataset identifies its license", async ({ page }) => {
+		await page.goto("/state-of-ai/2026");
+		expect(await structuredData(page)).toContainEqual(
+			expect.objectContaining({
+				"@type": "Dataset",
+				license: "https://llmgateway.io/legal/terms",
+			}),
+		);
+	});
+
+	test("pricing distinguishes a free service plan from a custom quote", async ({
+		page,
+	}) => {
+		await page.goto("/pricing");
+		const service = (await structuredData(page)).find(
+			(node) => node["@type"] === "Service",
+		);
+		expect(service?.offers).toMatchObject([
+			{ name: "Free", price: "0" },
+			{ name: "Enterprise" },
+		]);
+		expect(service?.offers).not.toContainEqual(
+			expect.objectContaining({ name: "Enterprise", price: expect.anything() }),
+		);
+	});
+
+	test("previously featured comparisons stay indexable at one canonical URL", async ({
+		page,
+		request,
+	}) => {
+		const pair =
+			"/models/compare/deepseek-v4.1-flash-cyber-vs-deepseek-v4.1-flash-1017";
+		const response = await page.goto(pair);
+		expect(response?.status()).toBe(200);
+		const canonical =
+			"https://llmgateway.io/models/compare/deepseek-v4.1-flash-1017-vs-deepseek-v4.1-flash-cyber";
+		expect(new URL(page.url()).pathname).toBe(new URL(canonical).pathname);
+		await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
+			"href",
+			canonical,
+		);
+		await expect(
+			page.locator('meta[name="robots"][content*="noindex"]'),
+		).toHaveCount(0);
+		const schemas = await structuredData(page);
+		const comparison = schemas.find((node) => node["@type"] === "WebPage");
+		expect(comparison?.about).toMatchObject([
+			{ "@type": "Thing" },
+			{ "@type": "Thing" },
+		]);
+		expect(schemas.map((node) => node["@type"])).not.toContain("Product");
+		const sitemap = await request.get("/sitemap.xml");
+		const xml = await sitemap.text();
+		expect(xml).toContain(`<loc>${canonical}</loc>`);
+		expect(xml).not.toContain(`<loc>https://llmgateway.io${pair}</loc>`);
+	});
+
+	test("the directory records featured URLs but not arbitrary combinations", async ({
+		page,
+		request,
+	}) => {
+		await page.goto("/models/compare");
+		const featured = await page
+			.locator('a[href^="/models/compare/"]')
+			.evaluateAll((anchors: HTMLAnchorElement[]) =>
+				anchors.map((a) =>
+					decodeURIComponent(a.pathname.slice("/models/compare/".length)),
+				),
+			);
+		expect(featured.length).toBeGreaterThan(0);
+		const publishedSlugs = JSON.parse(
+			execFileSync(
+				"git",
+				["show", "HEAD:apps/ui/src/lib/published-model-comparisons.json"],
+				{ encoding: "utf8" },
+			),
+		) as string[];
+		expect(publishedSlugs).toEqual(expect.arrayContaining(featured));
+		const [first, ...others] = Array.from(
+			new Set(featured.flatMap((slug) => slug.split("-vs-"))),
+		);
+		const other = others.find(
+			(id) =>
+				!publishedSlugs.includes(first + "-vs-" + id) &&
+				!publishedSlugs.includes(id + "-vs-" + first),
+		);
+		expect(other).toBeDefined();
+		const unlisted =
+			"/models/compare/" +
+			encodeURIComponent(first) +
+			"-vs-" +
+			encodeURIComponent(other!);
+		const control = await request.get(unlisted);
+		expect(control.status()).toBe(200);
+		expect(await control.text()).toContain(
+			'name="robots" content="noindex, follow"',
+		);
+	});
+
+	test("crawlers can follow public dashboard entry URLs to a noindex login", async ({
+		request,
+	}) => {
+		for (const [site, paths] of [
+			["", ["/dashboard"]],
+			[code, ["/dashboard", "/dashboard/billing"]],
+		] as const) {
+			const robots = await request.get(`${site}/robots.txt`);
+			const [general, assistants] = (await robots.text()).split("\n\n");
+			const generalRules = general.split("\n");
+			const assistantRules = assistants.split("\n");
+			expect(generalRules).toContain("User-Agent: *");
+			expect(generalRules).toContain("Disallow: /dashboard");
+			expect(generalRules).toContain("Disallow: /api/");
+			expect(generalRules.filter((line) => line.startsWith("Allow:"))).toEqual([
+				"Allow: /",
+				...paths.map((path) => `Allow: ${path}$`),
+			]);
+			expect(assistantRules).toContain("User-Agent: OAI-SearchBot");
+			expect(assistantRules).toContain("Disallow: /dashboard");
+			expect(
+				assistantRules.filter((line) => line.startsWith("Allow:")),
+			).toEqual(["Allow: /"]);
+			for (const path of paths) {
+				const destination = await request.get(site + path);
+				expect(new URL(destination.url()).pathname).toBe("/login");
+				expect(await destination.text()).toContain(
+					'name="robots" content="noindex, nofollow"',
+				);
+			}
+		}
+	});
 });
