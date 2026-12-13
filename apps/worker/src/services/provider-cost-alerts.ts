@@ -9,7 +9,8 @@ import type { DiscordWebhookPayload } from "@llmgateway/shared";
 
 /**
  * Alerts on unusual upstream cost per provider. Credits traffic only: that is
- * what the gateway pays providers for, BYOK spend is the customer's own.
+ * what the gateway pays providers for, BYOK spend is the customer's own. It is
+ * counted before customer discounts, which do not lower the provider's bill.
  *
  * Each minute a provider's cost over the last 60 minutes is compared with the
  * previous week. `project_hourly_model_stats` is hourly, so the window is this
@@ -264,6 +265,14 @@ function hourStartOf(now: Date): Date {
 	return new Date(Math.floor(now.getTime() / HOUR_MS) * HOUR_MS);
 }
 
+// What the traffic costs upstream, per stats row `s`: `credits_cost` is what
+// customers were charged, so the discount they got is added back
+// (`discount_savings` covers the row's whole cost, hence its credits share).
+// Requests discounted 100% carry no cost in the stats and stay invisible.
+const UPSTREAM_COST = sql`CAST(s.credits_cost AS DOUBLE PRECISION) * (1 + CASE
+	WHEN s.cost > 0 THEN CAST(s.discount_savings AS DOUBLE PRECISION) / s.cost
+	ELSE 0 END)`;
+
 // Timestamps go in as UTC ISO text cast to `timestamp`, as elsewhere in the
 // worker: the columns have no time zone, so a bound Date would be shifted by
 // the session time zone. The cast ignores the trailing "Z".
@@ -278,14 +287,14 @@ async function queryRecentCosts(
 		cost: string | null;
 		previous_cost: string | null;
 	}>(sql`
-		SELECT used_provider AS provider,
-			SUM(CAST(credits_cost AS DOUBLE PRECISION))
-				FILTER (WHERE hour_timestamp = ${hour}::timestamp) AS cost,
-			SUM(CAST(credits_cost AS DOUBLE PRECISION))
-				FILTER (WHERE hour_timestamp = ${previousHour}::timestamp) AS previous_cost
-		FROM project_hourly_model_stats
-		WHERE hour_timestamp IN (${previousHour}::timestamp, ${hour}::timestamp)
-		GROUP BY used_provider
+		SELECT s.used_provider AS provider,
+			SUM(${UPSTREAM_COST})
+				FILTER (WHERE s.hour_timestamp = ${hour}::timestamp) AS cost,
+			SUM(${UPSTREAM_COST})
+				FILTER (WHERE s.hour_timestamp = ${previousHour}::timestamp) AS previous_cost
+		FROM project_hourly_model_stats s
+		WHERE s.hour_timestamp IN (${previousHour}::timestamp, ${hour}::timestamp)
+		GROUP BY s.used_provider
 	`);
 	return result.rows.map((row) => ({
 		providerId: row.provider,
@@ -306,12 +315,11 @@ async function queryBaselines(
 	}
 	const since = new Date(hourStart.getTime() - BASELINE_MS);
 	const result = await db.execute<{ provider: string; cost: string }>(sql`
-		SELECT used_provider AS provider,
-			SUM(CAST(credits_cost AS DOUBLE PRECISION)) AS cost
-		FROM project_hourly_model_stats
-		WHERE hour_timestamp >= ${since.toISOString()}::timestamp
-			AND hour_timestamp < ${hourStart.toISOString()}::timestamp
-		GROUP BY used_provider, hour_timestamp
+		SELECT s.used_provider AS provider, SUM(${UPSTREAM_COST}) AS cost
+		FROM project_hourly_model_stats s
+		WHERE s.hour_timestamp >= ${since.toISOString()}::timestamp
+			AND s.hour_timestamp < ${hourStart.toISOString()}::timestamp
+		GROUP BY s.used_provider, s.hour_timestamp
 	`);
 	const hourlyCosts = new Map<string, number[]>();
 	for (const row of result.rows) {
@@ -329,12 +337,18 @@ async function queryBaselines(
 	return baselines;
 }
 
-/** Organizations with the most credits cost on a provider from `since` on. */
+/** Organizations with the most cost on a provider over the last 60 minutes. */
 async function queryTopOrgs(
 	providerId: string,
-	since: Date,
 	hourStart: Date,
+	previousHourStart: Date,
+	previousShare: number,
 ): Promise<ProviderCostOrg[]> {
+	const hour = hourStart.toISOString();
+	const previousHour = previousHourStart.toISOString();
+	// The same weighting as the anomaly's 60-minute cost.
+	const weight = sql`CASE WHEN s.hour_timestamp = ${previousHour}::timestamp
+		THEN ${previousShare}::double precision ELSE 1 END`;
 	const result = await db.execute<{
 		id: string;
 		name: string;
@@ -343,13 +357,12 @@ async function queryTopOrgs(
 		requests: string;
 	}>(sql`
 		SELECT o.id, o.name, o.created_at,
-			SUM(CAST(s.credits_cost AS DOUBLE PRECISION)) AS org_cost,
-			SUM(s.credits_request_count) AS requests
+			SUM(${UPSTREAM_COST} * ${weight}) AS org_cost,
+			ROUND(SUM(s.credits_request_count * ${weight})) AS requests
 		FROM project_hourly_model_stats s
 		JOIN project p ON p.id = s.project_id
 		JOIN organization o ON o.id = p.organization_id
-		WHERE s.hour_timestamp >= ${since.toISOString()}::timestamp
-			AND s.hour_timestamp <= ${hourStart.toISOString()}::timestamp
+		WHERE s.hour_timestamp IN (${previousHour}::timestamp, ${hour}::timestamp)
 			AND s.used_provider = ${providerId}
 		GROUP BY o.id, o.name, o.created_at
 		HAVING SUM(s.credits_request_count) > 0
@@ -384,12 +397,36 @@ function cooldownUnavailable(error: unknown): void {
 	);
 }
 
+const REDIS_TIMEOUT_MS = 2_000;
+
+/**
+ * Rejects when Redis has not answered in time: the shared client has no
+ * command timeout, and a hung connection must reach the local cooldown
+ * instead of stalling the alerts loop.
+ */
+async function withRedisTimeout<T>(command: Promise<T>): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			command,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(
+					() => reject(new Error("Redis command timed out")),
+					REDIS_TIMEOUT_MS,
+				);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 async function wasAlerted(key: string): Promise<boolean> {
 	if (alertedLocally.has(key)) {
 		return true;
 	}
 	try {
-		return (await redisClient.exists(key)) > 0;
+		return (await withRedisTimeout(redisClient.exists(key))) > 0;
 	} catch (error) {
 		cooldownUnavailable(error);
 		return false;
@@ -402,18 +439,16 @@ async function reserveAlert(key: string, hourStart: Date): Promise<boolean> {
 		return false;
 	}
 	try {
-		const reserved = await redisClient.set(
-			key,
-			"1",
-			"EX",
-			COOLDOWN_SECONDS,
-			"NX",
+		const reserved = await withRedisTimeout(
+			redisClient.set(key, "1", "EX", COOLDOWN_SECONDS, "NX"),
 		);
 		if (reserved !== "OK") {
 			return false;
 		}
 	} catch (error) {
-		// Alert anyway: paging once per worker beats missing the spike.
+		// Alert anyway: paging once per worker beats missing the spike. A SET
+		// that still lands after the timeout only makes the other workers skip
+		// the hour this one is about to report.
 		cooldownUnavailable(error);
 	}
 	alertedLocally.set(key, hourStart.getTime());
@@ -435,11 +470,12 @@ export async function checkProviderCostAlerts(now = new Date()): Promise<void> {
 
 	const hourStart = hourStartOf(now);
 	const previousHourStart = new Date(hourStart.getTime() - HOUR_MS);
+	const elapsedFraction = (now.getTime() - hourStart.getTime()) / HOUR_MS;
 	const anomalies = findProviderCostAnomalies(
 		await queryRecentCosts(hourStart, previousHourStart),
 		await queryBaselines(hourStart),
 		getProviderCostAlertConfig(),
-		(now.getTime() - hourStart.getTime()) / HOUR_MS,
+		elapsedFraction,
 	);
 
 	for (const [key, hour] of alertedLocally) {
@@ -465,8 +501,9 @@ export async function checkProviderCostAlerts(now = new Date()): Promise<void> {
 		}
 		const topOrgs = await queryTopOrgs(
 			anomaly.providerId,
-			anomaly.hourAloneAnomalous ? hourStart : previousHourStart,
 			hourStart,
+			previousHourStart,
+			Math.max(0, 1 - elapsedFraction),
 		).catch((error: unknown) => {
 			logger.error(
 				"Provider cost alert org lookup failed",

@@ -278,13 +278,37 @@ describe("checkProviderCostAlerts", () => {
 			);
 	}
 
-	/** Bound values of the n-th query (see the `sql` mock). */
-	function queryValues(call: number): unknown[] {
-		const query = vi.mocked(db.execute).mock.calls[call][0] as unknown as {
-			values: unknown[];
-		};
-		return query.values;
+	interface MockedSql {
+		strings: string[];
+		values: unknown[];
 	}
+
+	/** The n-th query as the `sql` mock built it. */
+	function query(call: number): MockedSql {
+		return vi.mocked(db.execute).mock.calls[call][0] as unknown as MockedSql;
+	}
+
+	/** Bound scalar values of the n-th query, nested fragments included. */
+	function queryValues(call: number): unknown[] {
+		const flatten = (fragment: MockedSql): unknown[] =>
+			fragment.values.flatMap((value) =>
+				typeof value === "object" ? flatten(value as MockedSql) : [value],
+			);
+		return flatten(query(call));
+	}
+
+	it("measures credits cost before customer discounts", async () => {
+		mockQueries();
+		await checkProviderCostAlerts(NOW);
+		for (const call of [0, 1, 2]) {
+			const cost = query(call).values.find(
+				(value) => typeof value === "object",
+			) as MockedSql;
+			const text = cost.strings.join("");
+			expect(text).toContain("s.credits_cost");
+			expect(text).toContain("s.discount_savings");
+		}
+	});
 
 	it("posts once per provider and hour", async () => {
 		mockQueries();
@@ -335,12 +359,16 @@ describe("checkProviderCostAlerts", () => {
 			thresholdUsd: 240,
 			topOrganizationIds: ["o1"],
 		});
-		// The hour alone is anomalous: list who drives this hour.
-		expect(queryValues(2).slice(0, 3)).toEqual([
-			HOUR.toISOString(),
-			HOUR.toISOString(),
-			"google-vertex",
-		]);
+		// The organizations are ranked over the same window: both hours, the
+		// previous one weighted by its 48 minutes.
+		expect(queryValues(2)).toEqual(
+			expect.arrayContaining([
+				PREVIOUS_HOUR.toISOString(),
+				0.8,
+				HOUR.toISOString(),
+				"google-vertex",
+			]),
+		);
 	});
 
 	it("alerts on a burst split across the hour boundary", async () => {
@@ -350,11 +378,6 @@ describe("checkProviderCostAlerts", () => {
 			PROVIDER_COST_ANOMALY_LOG,
 			expect.objectContaining({ hourCostUsd: 120, windowCostUsd: 261.67 }),
 		);
-		// The organizations of both hours drive it.
-		expect(queryValues(2).slice(0, 2)).toEqual([
-			PREVIOUS_HOUR.toISOString(),
-			HOUR.toISOString(),
-		]);
 	});
 
 	it("alerts on cost that landed after its hour closed", async () => {
@@ -411,6 +434,23 @@ describe("checkProviderCostAlerts", () => {
 			"Provider cost alert cooldown unavailable",
 			expect.any(Error),
 		);
+	});
+
+	it("pages when Redis hangs instead of stalling the loop", async () => {
+		vi.useFakeTimers();
+		try {
+			const never = new Promise<never>(() => undefined);
+			vi.mocked(redisClient.exists).mockReturnValue(never);
+			vi.mocked(redisClient.set).mockReturnValue(never);
+			mockQueries();
+			const check = checkProviderCostAlerts(NOW);
+			await vi.advanceTimersByTimeAsync(10_000);
+			await check;
+			expect(logger.warn).toHaveBeenCalledTimes(1);
+			expect(shared.postDiscordWebhook).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("does nothing when disabled", async () => {
