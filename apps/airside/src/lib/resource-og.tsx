@@ -1,16 +1,19 @@
+import { airsideOgImage } from "@/lib/og";
 import { RESOURCE_PAGES } from "@/lib/resources";
 
-import { socialCard } from "@llmgateway/shared/social-card";
-
 export function resourceOgImage(path: string) {
-	return socialCard({
-		brand: "airside",
+	const page = RESOURCE_PAGES.find((entry) => entry.href === path);
+	if (!page) {
+		throw new Error(`Unknown resource: ${path}`);
+	}
+	return airsideOgImage({
 		eyebrow: path.startsWith("/tools/")
 			? "Free provider tool"
 			: "Provider guide",
-		title: resourceOgAlt(path),
+		title: page.title,
 	});
 }
+
 export function resourceOgAlt(path: string) {
 	return (
 		RESOURCE_PAGES.find((entry) => entry.href === path)?.title ?? "Airside"

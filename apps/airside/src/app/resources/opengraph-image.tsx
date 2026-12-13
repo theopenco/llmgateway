@@ -1,14 +1,11 @@
-import { socialCard } from "@llmgateway/shared/social-card";
+import { airsideOgImage, ogSize, ogContentType } from "@/lib/og";
 
-export {
-	ogSize as size,
-	ogContentType as contentType,
-} from "@llmgateway/shared/social-card";
+export const size = ogSize;
+export const contentType = ogContentType;
 export const alt = "Airside: Guides & tools for providers";
 
 export default function Image() {
-	return socialCard({
-		brand: "airside",
+	return airsideOgImage({
 		eyebrow: "Provider resources",
 		title: "Guides & tools",
 		accent: "for providers",

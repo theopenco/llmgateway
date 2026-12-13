@@ -1,6 +1,5 @@
+import { ogContentType, ogSize } from "@/lib/og";
 import { resourceOgAlt, resourceOgImage } from "@/lib/resource-og";
-
-import { ogContentType, ogSize } from "@llmgateway/shared/social-card";
 
 const path = "/guides/list-your-llm-api";
 
