@@ -374,6 +374,11 @@ export const SIGNUP_IP_LIMIT_ERROR_CODE = "signup_ip_limit";
  * IPv6 counts per /64, the smallest block a subscriber controls. The window
  * starts at the first creation and is not extended by rejected attempts, so
  * retrying while over the cap cannot lock an address out for longer.
+ *
+ * The slot is taken before the INSERT so admission is atomic, and it is not
+ * handed back: the auth adapter runs without transactions, so a later failure
+ * leaves the user row in place, and only a failing INSERT itself (a same-email
+ * race, a database error) spends a slot without an account.
  */
 export async function recordAccountCreationForIp(
 	ipAddress: string,
