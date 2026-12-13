@@ -54,7 +54,7 @@ describe("project dashboard page", () => {
 		apiFetch.mockReset();
 	});
 
-	test("does not stream the activity prefetch without a session", async () => {
+	test("skips the activity request without a session", async () => {
 		getUserMe.mockResolvedValue(null);
 		getOrganizations.mockResolvedValue(null);
 		apiFetch.mockResolvedValue(jsonResponse(401, { message: "Unauthorized" }));
@@ -67,7 +67,26 @@ describe("project dashboard page", () => {
 		// answers 401, which Next.js logs as a server render error.
 		expect(result.type).toBe(DashboardClient);
 		expect(result.props).not.toHaveProperty("state");
+		expect(apiFetch).not.toHaveBeenCalled();
 	});
+
+	test.each([
+		{ lookup: "succeeds", userData: { user: { id: "user-1" } } },
+		{ lookup: "fails", userData: null },
+	])(
+		"redirects a developer before fetching activity when the user lookup $lookup",
+		async ({ userData }) => {
+			getUserMe.mockResolvedValue(userData);
+			getOrganizations.mockResolvedValue({
+				organizations: [{ id: "org-1", role: "developer" }],
+			});
+
+			await expect(Dashboard(props)).rejects.toThrow(
+				"redirect /dashboard/org-1/project-1/me",
+			);
+			expect(apiFetch).not.toHaveBeenCalled();
+		},
+	);
 
 	test("streams the pending activity query for a signed-in user", async () => {
 		getUserMe.mockResolvedValue({ user: { id: "user-1" } });

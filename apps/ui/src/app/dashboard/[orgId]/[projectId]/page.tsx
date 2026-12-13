@@ -19,8 +19,24 @@ export default async function Dashboard({
 		to?: string;
 	}>;
 }) {
-	const { orgId, projectId } = await params;
-	const searchParamsData = searchParams ? await searchParams : {};
+	const [{ orgId, projectId }, orgsData, userData] = await Promise.all([
+		params,
+		getOrganizations(),
+		getUserMe(),
+	]);
+
+	const role = orgsData?.organizations?.find((o) => o.id === orgId)?.role;
+	if (role === "developer") {
+		redirect(`/dashboard/${orgId}/${projectId}/me`);
+	}
+
+	// Layouts can redirect in parallel. On a failed user lookup, leave
+	// activity to the client instead of streaming a potential 401.
+	if (!userData?.user) {
+		return <DashboardClient />;
+	}
+
+	const searchParamsData = await searchParams;
 
 	// Bucket and default the range in the user's display zone, the same key the
 	// client query builds, so it picks up this prefetch instead of refetching.
@@ -28,8 +44,6 @@ export default async function Dashboard({
 	const defaults = thisWeekDayKeyRange(new Date(), timeZone);
 	const fromParam = searchParamsData?.from ?? defaults.from;
 	const toParam = searchParamsData?.to ?? defaults.to;
-
-	const orgsDataPromise = getOrganizations();
 
 	// Not awaited: the page renders its loading state immediately and the
 	// activity data streams in, instead of holding back the first paint.
@@ -46,29 +60,6 @@ export default async function Dashboard({
 			},
 		}),
 	);
-
-	// getUserMe() shares the dashboard layout's in-flight request.
-	const [orgsData, userData] = await Promise.all([
-		orgsDataPromise,
-		getUserMe(),
-	]);
-
-	// Layouts and pages render in parallel, so this page runs even when the
-	// dashboard layout sends a visitor without a session to /login. Streaming
-	// the prefetch then would hand the browser a query that fails with 401,
-	// which the server logs as an unhandled render error. Without a confirmed
-	// user (signed out, or the lookup failed) skip the streamed prefetch and
-	// let the client fetch the activity itself.
-	if (!userData?.user) {
-		return <DashboardClient />;
-	}
-
-	// Project-scoped "developer" members don't get the project-wide dashboard —
-	// send them to their personal usage view.
-	const role = orgsData?.organizations?.find((o) => o.id === orgId)?.role;
-	if (role === "developer") {
-		redirect(`/dashboard/${orgId}/${projectId}/me`);
-	}
 
 	// A failed server request reaches the browser as an error; retry once there
 	// with the client's own fetch, as the old null fallback did.
