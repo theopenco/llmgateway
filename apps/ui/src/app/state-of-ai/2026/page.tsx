@@ -508,6 +508,7 @@ export default function StateOfAi2026Page() {
 			name: title,
 			description,
 			url,
+			license: "https://llmgateway.io/legal/terms",
 			temporalCoverage: "2025-12-01/2026-11-30",
 			datePublished: published,
 			isAccessibleForFree: true,

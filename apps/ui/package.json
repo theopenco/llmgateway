@@ -13,7 +13,7 @@
 		"fonts:check": "python3 scripts/fonts/subset_fonts.py --check",
 		"fonts:subset": "python3 scripts/fonts/subset_fonts.py",
 		"format": "eslint --fix . && prettier --write .",
-		"generate": "openapi-typescript ../api/openapi.json -o ./src/lib/api/v1.d.ts && tsx src/scripts/generate-provider-sprites.ts",
+		"generate": "openapi-typescript ../api/openapi.json -o ./src/lib/api/v1.d.ts && tsx src/scripts/generate-provider-sprites.ts && tsx src/scripts/record-model-comparisons.ts",
 		"lint": "eslint . && prettier --check .",
 		"start": "next start",
 		"test:e2e": "playwright test"
