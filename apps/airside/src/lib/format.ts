@@ -1,3 +1,18 @@
+import Decimal from "decimal.js";
+
+const DECIMAL_PRICE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseFare(price: string | null | undefined) {
+	if (!price || !DECIMAL_PRICE.test(price) || !Number.isFinite(Number(price))) {
+		return null;
+	}
+	const Fare =
+		price.length > Decimal.precision
+			? Decimal.clone({ precision: price.length })
+			: Decimal;
+	return new Fare(price);
+}
+
 export { formatCompactNumber as formatCompact } from "@llmgateway/shared/number-format";
 
 export function formatUsd(value: number): string {
@@ -42,27 +57,20 @@ export function formatPercent(fraction: number): string {
  * take dollars per million tokens and convert on the way in and out.
  */
 export function perTokenToPerMillion(price: string | null | undefined): string {
-	if (!price) {
-		return "";
-	}
-	const value = Number(price);
-	if (!Number.isFinite(value)) {
-		return "";
-	}
-	// Round-trip through a fixed precision: 0.3e-6 * 1e6 is 0.30000000000000004
-	// in binary floating point, which would render as a nonsense edit value.
-	return String(Number((value * 1_000_000).toPrecision(12)));
+	return parseFare(price)?.times(1_000_000).toString() ?? "";
 }
 
 export function perMillionToPerToken(input: string): string {
-	const value = Number(input.trim());
-	if (!Number.isFinite(value)) {
-		return input.trim();
+	const price = input.trim();
+	const value = parseFare(price);
+	if (!value) {
+		return price;
 	}
-	if (value === 0) {
+	if (value.isZero()) {
 		return "0";
 	}
-	// Back to the catalogue's own notation, so a filing reads like the models
-	// package: the coefficient is the dollars-per-million the carrier typed.
-	return `${Number(value.toPrecision(12))}e-6`;
+	const coefficient = value.toString();
+	return coefficient.includes("e")
+		? value.div(1_000_000).toString()
+		: `${coefficient}e-6`;
 }

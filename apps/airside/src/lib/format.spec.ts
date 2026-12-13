@@ -32,3 +32,31 @@ describe("price notation", () => {
 		expect(perMillionToPerToken("abc")).toBe("abc");
 	});
 });
+
+describe("fare input", () => {
+	it.each(["1e-13", "0.0000000000001"])(
+		"converts %s without emitting two exponents",
+		(price) => {
+			const stored = perMillionToPerToken(price);
+			expect(stored).toBe("1e-19");
+			expect(perTokenToPerMillion(stored)).toBe("1e-13");
+		},
+	);
+	it.each(["0x1F", "0b11", "   "])(
+		"does not turn %s into a valid fare",
+		(price) => {
+			expect(perMillionToPerToken(price)).toBe(price.trim());
+		},
+	);
+	it("preserves precision when editing a filed price", () => {
+		const price = "1.23456789012345";
+		expect(perTokenToPerMillion(perMillionToPerToken(price))).toBe(price);
+	});
+});
+
+it.each(["1.234567890123456789012345", "1.234567890123456789012345e-13"])(
+	"keeps every digit of %s through a fare edit",
+	(price) => {
+		expect(perTokenToPerMillion(perMillionToPerToken(price))).toBe(price);
+	},
+);

@@ -69,17 +69,13 @@ export function CreditsDisplay({
 		);
 	}
 
-	const creditsBalance = organization
-		? Number(organization.credits).toFixed(2)
-		: "0.00";
+	const creditsBalance = Number(organization?.credits ?? 0);
 
 	const planRemaining = hasActivePlan
 		? Number(plan!.chatPlanCreditsRemaining)
 		: 0;
-	const totalAvailable = Number(creditsBalance) + planRemaining;
-
-	const isLowCredits = organization && totalAvailable < 1;
-	const hasNoCredits = organization && totalAvailable <= 0;
+	const isLowCredits = creditsBalance < 1;
+	const hasNoCredits = creditsBalance <= 0;
 
 	return (
 		<div className="px-2 py-1.5">
@@ -131,7 +127,7 @@ export function CreditsDisplay({
 								<span
 									className={`text-xs ${hasNoCredits ? "text-destructive" : isLowCredits ? "text-yellow-600" : "text-muted-foreground"}`}
 								>
-									${creditsBalance}
+									${formatCredits(creditsBalance)}
 								</span>
 							</div>
 						</div>
