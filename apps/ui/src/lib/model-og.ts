@@ -16,6 +16,16 @@ import {
 import { fetchModelDiscounts, fetchProviders } from "./fetch-models";
 import { prerenderedModelOgMappings } from "./model-og-params";
 
+function mappingPrice(
+	mapping: ProviderModelMapping,
+	amount: number,
+	discount?: string,
+) {
+	return isMappingDeactivated(mapping)
+		? amount
+		: applyDiscount(amount, discount);
+}
+
 export function getModelOgStaticParams() {
 	return prerenderedModelOgMappings.map((mapping) => ({ ...mapping }));
 }
@@ -57,7 +67,8 @@ export function getCheapestOgMapping(
 	const active = mappings.filter((mapping) => !isMappingDeactivated(mapping));
 	const candidates = active.length > 0 ? active : mappings;
 	const tokenCost = (mapping: ProviderModelMapping) =>
-		applyDiscount(
+		mappingPrice(
+			mapping,
 			Number(mapping.inputPrice ?? 0) + Number(mapping.outputPrice ?? 0),
 			getEffectiveProviderDiscount(discounts, mapping.providerId, model.id),
 		);
@@ -85,33 +96,56 @@ export function formatModelOgPricing(
 	discount?: string,
 ) {
 	const rate = (amount: number) =>
-		dollars.format(applyDiscount(amount, discount));
+		dollars.format(mappingPrice(mapping, amount, discount));
 	if (mapping.ocr && Number(mapping.ocrPagePrice) > 0) {
 		return `${rate(Number(mapping.ocrPagePrice) * 1000)} / 1K pages`;
 	}
 	if (Number(mapping.inputCharacterPrice) > 0) {
 		return `${rate(Number(mapping.inputCharacterPrice) * 1000)} / 1K chars`;
 	}
-	if (
-		Number(mapping.inputAudioHourPrice) > 0 &&
-		!Number(mapping.inputPrice) &&
-		!Number(mapping.outputPrice)
-	) {
-		return `${rate(Number(mapping.inputAudioHourPrice))} / hour`;
-	}
 	const prices: string[] = [];
+	if (Number(mapping.inputAudioHourPrice) > 0) {
+		prices.push(`${rate(Number(mapping.inputAudioHourPrice))} / hour`);
+	}
+	if (Number(mapping.inputTextItemPrice) > 0) {
+		prices.push(`${rate(Number(mapping.inputTextItemPrice))} / text input`);
+	}
 	const perSecond = mapping.videoGenerations && mapping.perSecondPrice;
 	const perImage = mapping.imageGenerations && mapping.perImagePrice;
 	const amounts = Object.values(perSecond || perImage || {})
 		.map(Number)
 		.filter(Number.isFinite);
+	const videoRates =
+		typeof mapping.videoOutputPrice === "string"
+			? [mapping.videoOutputPrice]
+			: Object.values(mapping.videoOutputPrice ?? {});
+	const videoAmounts = videoRates
+		.map(perMillion)
+		.filter((value) => value !== null);
 	if (amounts.length) {
-		prices.push(
-			`${amounts.length > 1 ? "From " : ""}${rate(Math.min(...amounts))} / ${perSecond ? "second" : "image"}`,
-		);
+		const unit = perSecond ? "second" : "image";
+		const prefix = videoAmounts.length
+			? amounts.length > 1
+				? "Estimate from "
+				: "Estimate "
+			: amounts.length > 1
+				? "From "
+				: "";
+		prices.push(`${prefix}${rate(Math.min(...amounts))} / ${unit}`);
 	}
 	if (Number(mapping.requestPrice) > 0) {
 		prices.push(`${rate(Number(mapping.requestPrice))} / request`);
+	}
+	if (videoAmounts.length) {
+		const min = Math.min(...videoAmounts);
+		const max = Math.max(...videoAmounts);
+		const outputPrice = min === max ? rate(min) : `${rate(min)}–${rate(max)}`;
+		const input = perMillion(mapping.inputPrice);
+		const inputLabel = input === null ? "" : `Input ${rate(input)} · `;
+		return [
+			...prices,
+			`${inputLabel}Video output ${outputPrice} / 1M tokens`,
+		].join("\n");
 	}
 	const prefix = (mapping.pricingTiers?.length ?? 0) > 1 ? "From " : "";
 	const schedule =

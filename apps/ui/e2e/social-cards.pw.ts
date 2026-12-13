@@ -53,6 +53,8 @@ test("aliases advertise the same prerendered PNG as the normalized path", async 
 	page,
 }) => {
 	for (const [alias, path] of [
+		["/blog/category/Guides", "/blog/category/guides"],
+		["/blog/category/GUIDES%21", "/blog/category/guides"],
 		["/providers/country/US", "/providers/country/us"],
 		["/providers/country/uS", "/providers/country/us"],
 		["/nano-banana-simulator/20.5", "/nano-banana-simulator/21"],

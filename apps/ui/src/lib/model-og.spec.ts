@@ -2,7 +2,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { findPublicModelDefinition } from "./airside-model-fallback";
 import { fetchModelDiscounts, fetchProviders } from "./fetch-models";
-import { getModelOgData, formatModelOgPricing } from "./model-og";
+import {
+	getModelOgData,
+	formatModelOgPricing,
+	getCheapestOgMapping,
+} from "./model-og";
 
 import type { ModelDefinition } from "@llmgateway/models";
 import type { ApiProvider } from "@llmgateway/shared/components";
@@ -231,5 +235,102 @@ describe("model card rates", () => {
 		expect(
 			formatModelOgPricing({ ...base, imageInputPrice: "0.00553" }, ["text"]),
 		).toBe("Input $4 · Output $16 / 1M tokens");
+	});
+});
+
+describe("video and session pricing", () => {
+	const base = {
+		providerId: "google-ai-studio",
+		externalId: "model",
+		streaming: true,
+		videoGenerations: true,
+		perSecondPrice: { "360p": "0.02", "720p": "0.04" },
+	} as const;
+	it.each([
+		["12e-6", "$12"],
+		["17.5e-6", "$17.5"],
+	])(
+		"shows video output rather than the text output rate for %s",
+		(videoOutputPrice, expected) => {
+			const prices = formatModelOgPricing(
+				{
+					...base,
+					inputPrice: "1.5e-6",
+					outputPrice: "9e-6",
+					videoOutputPrice,
+				},
+				["video"],
+			);
+			expect(prices).toContain("Estimate from $0.02 / second");
+			expect(prices).toContain("Input $1.5");
+			expect(prices).toContain(`Video output ${expected} / 1M tokens`);
+			expect(prices).not.toContain("$9");
+		},
+	);
+	it("shows the discounted range of resolution-specific video rates", () => {
+		const prices = formatModelOgPricing(
+			{
+				...base,
+				videoOutputPrice: {
+					default_with_video: "4e-6",
+					default_without_video: "8e-6",
+				},
+			},
+			["video"],
+			"0.25",
+		);
+		expect(prices).toContain("Video output $3–$6 / 1M tokens");
+	});
+	it("shows text items alongside the audio session rate, not as tokens", () => {
+		const mapping = {
+			...base,
+			videoGenerations: false,
+			inputAudioHourPrice: "4.80",
+			inputTextItemPrice: "0.004",
+			inputPrice: "0",
+			outputPrice: "0",
+		};
+		expect(formatModelOgPricing(mapping, ["text", "audio"])).toBe(
+			"$4.8 / hour · $0.004 / text input",
+		);
+	});
+});
+
+describe("model card availability", () => {
+	const retired = {
+		...liveModel.providers[0],
+		deactivatedAt: new Date("2020-01-01"),
+	};
+	it("does not apply discounts to retired deployments", () => {
+		expect(formatModelOgPricing(retired, ["text"], "0.1")).toBe(
+			"Input $9 · Output $18 / 1M tokens",
+		);
+	});
+	it("uses base rates to rank a fully deactivated fallback", () => {
+		const other = {
+			...retired,
+			providerId: "openai" as const,
+			inputPrice: "8e-6",
+		};
+		const discount = {
+			id: "test",
+			provider: retired.providerId,
+			model: null,
+			discountPercent: "0.50",
+			createdAt: "2026-01-01",
+			expiresAt: null,
+			reason: null,
+		};
+		expect(
+			getCheapestOgMapping({ ...liveModel, providers: [retired, other] }, [
+				discount,
+			])?.providerId,
+		).toBe(other.providerId);
+	});
+	it("keeps scheduled deployments eligible until the date passes", () => {
+		const future = { ...retired, deactivatedAt: new Date("2099-01-01") };
+		expect(formatModelOgPricing(future, ["text"], "0.1")).toBe(
+			"Input $8.1 · Output $16.2 / 1M tokens",
+		);
 	});
 });
