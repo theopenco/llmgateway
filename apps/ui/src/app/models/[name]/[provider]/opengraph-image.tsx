@@ -1,86 +1,23 @@
+import { getEffectiveProviderDiscount } from "@/lib/discount";
 import {
-	applyDiscount,
-	getEffectiveProviderDiscount,
-	perMillion,
-} from "@/lib/discount";
-import { getCheapestOgMapping, getModelOgData } from "@/lib/model-og";
+	formatModelOgPricing,
+	getCheapestOgMapping,
+	getModelOgData,
+} from "@/lib/model-og";
 import { getOgModelFamilyIcon } from "@/lib/og-icons";
 import { safeDecodeURIComponent } from "@/lib/route-params";
 import { formatContextSize } from "@/lib/utils";
 
-import { providers, type ProviderModelMapping } from "@llmgateway/models";
+import { providers } from "@llmgateway/models";
 import { ogIconSize } from "@llmgateway/shared/components";
 import { socialCard } from "@llmgateway/shared/social-card";
 
 export {
-	ogSize as size,
 	ogContentType as contentType,
+	ogSize as size,
 } from "@llmgateway/shared/social-card";
 export const alt = "Model pricing on LLM Gateway";
 export const revalidate = 60;
-
-const dollars = new Intl.NumberFormat("en-US", {
-	style: "currency",
-	currency: "USD",
-	minimumFractionDigits: 0,
-	maximumSignificantDigits: 5,
-});
-
-function pricing(mapping: ProviderModelMapping, discount?: string) {
-	const rate = (amount: number) =>
-		dollars.format(applyDiscount(amount, discount));
-	if (mapping.ocr && Number(mapping.ocrPagePrice) > 0) {
-		return `${rate(Number(mapping.ocrPagePrice) * 1000)} / 1K pages`;
-	}
-	if (Number(mapping.inputCharacterPrice) > 0) {
-		return `${rate(Number(mapping.inputCharacterPrice) * 1000)} / 1K chars`;
-	}
-	if (
-		Number(mapping.inputAudioHourPrice) > 0 &&
-		!Number(mapping.inputPrice) &&
-		!Number(mapping.outputPrice)
-	) {
-		return `${rate(Number(mapping.inputAudioHourPrice))} / hour`;
-	}
-	const prices: string[] = [];
-	const perSecond = mapping.videoGenerations && mapping.perSecondPrice;
-	const perImage = mapping.imageGenerations && mapping.perImagePrice;
-	const amounts = Object.values(perSecond || perImage || {})
-		.map(Number)
-		.filter(Number.isFinite);
-	if (amounts.length) {
-		prices.push(
-			`${amounts.length > 1 ? "From " : ""}${rate(Math.min(...amounts))} / ${perSecond ? "second" : "image"}`,
-		);
-	}
-	if (Number(mapping.requestPrice) > 0) {
-		prices.push(`${rate(Number(mapping.requestPrice))} / request`);
-	}
-	const tokenRates =
-		mapping.imageOutputPrice !== undefined && mapping.imageOutputPrice !== null
-			? {
-					"Text input": mapping.inputPrice,
-					"Text output":
-						Number(mapping.outputPrice) > 0 ? mapping.outputPrice : undefined,
-					"Image input": mapping.imageInputPrice,
-					"Image output": mapping.imageOutputPrice,
-				}
-			: { Input: mapping.inputPrice, Output: mapping.outputPrice };
-	const tokens = Object.entries(tokenRates).flatMap(([label, amount]) => {
-		const value = perMillion(amount);
-		return value === null ? [] : [`${label} ${rate(value)}`];
-	});
-	if (
-		tokens.length &&
-		!mapping.ocr &&
-		(!prices.length ||
-			Object.values(tokenRates).some((value) => Number(value) > 0))
-	) {
-		const tiered = (mapping.pricingTiers?.length ?? 0) > 1;
-		prices.push(`${tiered ? "From " : ""}${tokens.join(" · ")} / 1M tokens`);
-	}
-	return prices.join(" · ");
-}
 
 export default async function ModelProviderOgImage({
 	params,
@@ -116,7 +53,7 @@ export default async function ModelProviderOgImage({
 			mapping.providerId,
 			modelId,
 		);
-		const detail = pricing(mapping, discount);
+		const detail = formatModelOgPricing(mapping, model.output, discount);
 		return await socialCard({
 			title: model.name ?? model.id,
 			eyebrow: providerName + context,
@@ -127,7 +64,9 @@ export default async function ModelProviderOgImage({
 					style={{
 						fontSize: detail.length > 65 ? 26 : 31,
 						lineHeight: 1.28,
-						textWrap: "balance",
+						...(detail.includes("\n")
+							? { whiteSpace: "pre-wrap" as const }
+							: { textWrap: "balance" as const }),
 					}}
 				>
 					{detail}

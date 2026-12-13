@@ -11,6 +11,7 @@ import {
 	applyDiscount,
 	getEffectiveProviderDiscount,
 	type DiscountData,
+	perMillion,
 } from "./discount";
 import { fetchModelDiscounts, fetchProviders } from "./fetch-models";
 import { prerenderedModelOgMappings } from "./model-og-params";
@@ -69,4 +70,102 @@ export function getCheapestOgMapping(
 	return priced.reduce((cheapest, mapping) =>
 		tokenCost(mapping) < tokenCost(cheapest) ? mapping : cheapest,
 	);
+}
+
+const dollars = new Intl.NumberFormat("en-US", {
+	style: "currency",
+	currency: "USD",
+	minimumFractionDigits: 0,
+	maximumSignificantDigits: 5,
+});
+
+export function formatModelOgPricing(
+	mapping: ProviderModelMapping,
+	output: ModelDefinition["output"],
+	discount?: string,
+) {
+	const rate = (amount: number) =>
+		dollars.format(applyDiscount(amount, discount));
+	if (mapping.ocr && Number(mapping.ocrPagePrice) > 0) {
+		return `${rate(Number(mapping.ocrPagePrice) * 1000)} / 1K pages`;
+	}
+	if (Number(mapping.inputCharacterPrice) > 0) {
+		return `${rate(Number(mapping.inputCharacterPrice) * 1000)} / 1K chars`;
+	}
+	if (
+		Number(mapping.inputAudioHourPrice) > 0 &&
+		!Number(mapping.inputPrice) &&
+		!Number(mapping.outputPrice)
+	) {
+		return `${rate(Number(mapping.inputAudioHourPrice))} / hour`;
+	}
+	const prices: string[] = [];
+	const perSecond = mapping.videoGenerations && mapping.perSecondPrice;
+	const perImage = mapping.imageGenerations && mapping.perImagePrice;
+	const amounts = Object.values(perSecond || perImage || {})
+		.map(Number)
+		.filter(Number.isFinite);
+	if (amounts.length) {
+		prices.push(
+			`${amounts.length > 1 ? "From " : ""}${rate(Math.min(...amounts))} / ${perSecond ? "second" : "image"}`,
+		);
+	}
+	if (Number(mapping.requestPrice) > 0) {
+		prices.push(`${rate(Number(mapping.requestPrice))} / request`);
+	}
+	const prefix = (mapping.pricingTiers?.length ?? 0) > 1 ? "From " : "";
+	const schedule =
+		mapping.pricingTiers?.[0]?.peakPricing ?? mapping.peakPricing;
+	if (schedule) {
+		const pair = ({ inputPrice, outputPrice }: typeof schedule.peak) =>
+			`${prefix}${rate(Number(inputPrice) * 1e6)} in · ${rate(Number(outputPrice) * 1e6)} out / 1M tokens`;
+		return [
+			...prices,
+			`Off-peak: ${pair(schedule.offPeak)}`,
+			`Peak: ${pair(schedule.peak)}`,
+		].join("\n");
+	}
+	const audio =
+		mapping.inputAudioPrice !== undefined ||
+		mapping.outputAudioPrice !== undefined;
+	const image = mapping.imageOutputPrice !== undefined;
+	const speechOnly =
+		output?.length === 1 &&
+		output[0] === "audio" &&
+		mapping.outputAudioPrice !== undefined;
+	const tokenRow = (rates: Record<string, string | number | undefined>) =>
+		Object.entries(rates)
+			.flatMap(([label, amount]) => {
+				const value = perMillion(amount);
+				return value === null || (prices.length > 0 && value === 0)
+					? []
+					: [`${label} ${rate(value)}`];
+			})
+			.join(" · ");
+	const rows =
+		audio || image
+			? [
+					tokenRow({
+						"Text input": mapping.inputPrice,
+						"Text output":
+							!speechOnly && Number(mapping.outputPrice) > 0
+								? mapping.outputPrice
+								: undefined,
+					}),
+					tokenRow({
+						"Audio input": mapping.inputAudioPrice,
+						"Audio output": mapping.outputAudioPrice,
+					}),
+					tokenRow({
+						"Image input":
+							image || mapping.realtime ? mapping.imageInputPrice : undefined,
+						"Image output": mapping.imageOutputPrice,
+					}),
+				]
+			: [tokenRow({ Input: mapping.inputPrice, Output: mapping.outputPrice })];
+	const tokens = rows.filter(Boolean).join(audio ? "\n" : " · ");
+	if (tokens && !mapping.ocr) {
+		prices.push(`${prefix}${tokens} / 1M tokens`);
+	}
+	return prices.join(" · ");
 }

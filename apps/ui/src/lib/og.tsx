@@ -1,4 +1,8 @@
-import { socialCard } from "@llmgateway/shared/social-card";
+import {
+	socialCard,
+	ogContentType,
+	ogSize,
+} from "@llmgateway/shared/social-card";
 
 import type { SocialCardOptions } from "@llmgateway/shared/social-card";
 import type { Blog, Changelog } from "content-collections";
@@ -29,4 +33,10 @@ export function ogImage(entry: Blog | Changelog) {
 		eyebrow: `${update ? "Changelog" : "Blog"} / ${entry.date}`,
 		art: cover(entry),
 	});
+}
+
+export function socialCardImages(path: string, alt: string) {
+	return [
+		{ url: `${path}/opengraph-image`, ...ogSize, type: ogContentType, alt },
+	];
 }

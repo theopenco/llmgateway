@@ -48,3 +48,30 @@ for (const userAgent of [
 		});
 	});
 }
+
+test("aliases advertise the same prerendered PNG as the normalized path", async ({
+	page,
+}) => {
+	for (const [alias, path] of [
+		["/providers/country/US", "/providers/country/us"],
+		["/providers/country/uS", "/providers/country/us"],
+		["/nano-banana-simulator/20.5", "/nano-banana-simulator/21"],
+		["/nano-banana-simulator/100", "/nano-banana-simulator/20"],
+	]) {
+		const response = await page.goto(alias, { waitUntil: "domcontentloaded" });
+		expect(response?.ok(), alias).toBe(true);
+		const url = await page
+			.locator('meta[property="og:image"]')
+			.getAttribute("content");
+		expect(new URL(url!).pathname, alias).toBe(`${path}/opengraph-image`);
+		await expect(page.locator('meta[name="twitter:image"]')).toHaveAttribute(
+			"content",
+			url!,
+		);
+		const png = await page.request.get(
+			new URL(new URL(url!).pathname, page.url()).href,
+		);
+		expect(png.status(), alias).toBe(200);
+		expect(png.headers()["content-type"]).toContain("image/png");
+	}
+});
