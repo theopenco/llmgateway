@@ -88,6 +88,6 @@ Both models count as **premium-tier** on [DevPass](https://devpass.llmgateway.io
 
 - **[Try LLM Gateway free](https://llmgateway.io/signup)** — A/B Kimi K3 against Claude Opus 4.8 with one key
 - **[Get DevPass](https://devpass.llmgateway.io)** — both models on one flat rate, from $29/mo
-- Wire K3 into your editor with [How to Use Kimi K3 with Claude Code, Cursor, and Cline](/blog/kimi-k3-claude-code)
+- Wire K3 into your editor with [How to Use Kimi K3 with Claude Code, Grok Build, and Cline](/blog/kimi-k3-claude-code)
 
 <BlogCta variant="devpass" location="bottom" />

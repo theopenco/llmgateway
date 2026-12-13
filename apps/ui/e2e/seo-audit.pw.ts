@@ -30,7 +30,8 @@ test("titles that name the brand do not repeat it and stay in the snippet budget
 		"/enterprise",
 		"/open-source",
 		"/about",
-		"/guides/cursor",
+		"/guides/grok-build",
+		`${code}/compare/grok-build`,
 		"/guides/claude-code",
 		"/guides/pi",
 		`${code}/compare/opencode-zen`,
@@ -43,6 +44,28 @@ test("titles that name the brand do not repeat it and stay in the snippet budget
 		expect(title.match(/LLM Gateway/g)?.length ?? 0, url).toBeLessThanOrEqual(
 			1,
 		);
+	}
+});
+
+test("Cursor links redirect permanently to Grok Build without losing the query", async ({
+	request,
+}) => {
+	for (const url of [
+		"/guides/cursor",
+		"/blog/cursor-alternatives",
+		"/blog/cursor-alternatives.png",
+		`${docs}/guides/cursor`,
+		`${docs}/guides/cursor.mdx`,
+		`${docs}/llms.mdx/guides/cursor`,
+		`${code}/compare/cursor`,
+		`${code}/dashboard/agents/cursor`,
+	]) {
+		const response = await request.get(`${url}?ref=legacy`, {
+			maxRedirects: 0,
+		});
+		expect(response.status(), url).toBe(308);
+		const target = new URL(response.headers().location, response.url());
+		expect(target.href).toBe(response.url().replace("/cursor", "/grok-build"));
 	}
 });
 

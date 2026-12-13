@@ -2,7 +2,7 @@
 
 Last updated: 2026-11-11
 
-> DevPass is a flat-price subscription for AI coding tools. One API key connects the models in the live [DevPass catalogue](https://devpass.llmgateway.io/models) in any OpenAI-compatible coding agent — DevPass Code, Claude Code, opencode, GitHub Copilot, Cursor, Continue, and more — with a fixed monthly usage allowance instead of surprise token bills. Once the allowance is used, requests pause by default; users can optionally enable pay-as-you-go overflow and top up a credits balance to keep going at provider rates.
+> DevPass is a flat-price subscription for AI coding tools. One API key connects the models in the live [DevPass catalogue](https://devpass.llmgateway.io/models) in any OpenAI-compatible coding agent — DevPass Code, Claude Code, opencode, GitHub Copilot, Grok Build, Continue, and more — with a fixed monthly usage allowance instead of surprise token bills. Once the allowance is used, requests pause by default; users can optionally enable pay-as-you-go overflow and top up a credits balance to keep going at provider rates.
 
 ## Plans
 
@@ -20,7 +20,7 @@ Last updated: 2026-11-11
 - [DevPass in Korean](https://devpass.llmgateway.io/ko): The DevPass landing page in Korean, with the same plans.
 - [Pricing](https://devpass.llmgateway.io/pricing): Lite, Pro, and Max plans with included usage, premium fair-use limits, and Reset Passes.
 - [Pricing (machine-readable)](https://devpass.llmgateway.io/pricing.md): Plain-markdown DevPass pricing for AI agents.
-- [Compare](https://devpass.llmgateway.io/compare): DevPass vs Cursor, OpenCode, FirePass, the z.ai GLM Coding Plan, and Alibaba's Qwen plan.
+- [Compare](https://devpass.llmgateway.io/compare): DevPass vs Grok Build, OpenCode, FirePass, the z.ai GLM Coding Plan, and Alibaba's Qwen plan.
 - [Claude Code alternative](https://devpass.llmgateway.io/claude-code-alternative): Keep the Claude Code CLI, replace the Max subscription.
 - [Coding models](https://devpass.llmgateway.io/models): Every model on DevPass, filterable by tier, capability, provider, price, and context.
 - [Setup guides](https://devpass.llmgateway.io/guides): Step-by-step setup for each coding agent.

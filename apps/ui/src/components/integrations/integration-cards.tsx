@@ -92,13 +92,13 @@ export const integrations: Integration[] = [
 		comingSoon: false,
 	},
 	{
-		name: "Cursor",
+		name: "Grok Build",
 		description:
-			"Use LLM Gateway with Cursor IDE in plan and agent mode. Tab autocomplete and inline edit stay on Cursor's backend.",
-		href: "https://docs.llmgateway.io/guides/cursor",
+			"Route supported Grok Build chat through LLM Gateway. Tab completion stays on Grok Build.",
+		href: "https://docs.llmgateway.io/guides/grok-build",
 		icon: CursorIcon,
 		comingSoon: false,
-		badge: "Plan + Agent mode",
+		badge: "Chat",
 	},
 	{
 		name: "Codex CLI",
@@ -254,8 +254,8 @@ function DevPlansCta() {
 						</Badge>
 					</div>
 					<p className="max-w-lg text-[15px] leading-relaxed text-muted-foreground">
-						Fixed-price monthly plans for Claude Code, Cursor, Cline, and every
-						coding tool. One API key, 200+ models, predictable billing.
+						Fixed-price monthly plans for Claude Code, Grok Build, Cline, and
+						every coding tool. One API key, 200+ models, predictable billing.
 					</p>
 					<div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-sm text-muted-foreground">
 						<span className="flex items-center gap-1.5">

@@ -366,7 +366,7 @@ export function getIconForGuide(slug: string) {
 		"claude-code": AnthropicIcon,
 		opencode: OpenCodeIcon,
 		"opencode-desktop": OpenCodeIcon,
-		cursor: CursorIcon,
+		"grok-build": CursorIcon,
 		cline: ClineIcon,
 		n8n: N8nIcon,
 		vscode: VSCodeIcon,

@@ -25,6 +25,16 @@ const nextConfig: NextConfig = {
 	async redirects() {
 		return [
 			{
+				source: "/compare/cursor",
+				destination: "/compare/grok-build",
+				permanent: true,
+			},
+			{
+				source: "/dashboard/agents/cursor",
+				destination: "/dashboard/agents/grok-build",
+				permanent: true,
+			},
+			{
 				source: "/dashboard/agents/anvil",
 				destination: "/dashboard/agents/mezair",
 				permanent: true,

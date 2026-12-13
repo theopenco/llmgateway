@@ -133,8 +133,8 @@ export function BlogCta({
 					Every frontier model. One flat rate.
 				</h3>
 				<p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">
-					Run Claude, GPT-5.5, Gemini, and 200+ more through Claude Code,
-					Cursor, or whatever tool you already use. From $29/mo — no token math,
+					Run Claude, GPT-5.5, Gemini, and 200+ more through Claude Code, Grok
+					Build, or whatever tool you already use. From $29/mo — no token math,
 					no surprise invoices.
 				</p>
 				<div className="mt-5 flex flex-wrap items-center gap-3">

@@ -89,13 +89,13 @@ export const DEFAULT_INTEGRATION_GUIDES: IntegrationGuide[] = [
 		comingSoon: false,
 	},
 	{
-		name: "Cursor",
+		name: "Grok Build",
 		description:
-			"Use LLM Gateway with Cursor IDE in plan and agent mode. Tab autocomplete and inline edit stay on Cursor's backend.",
-		href: "https://docs.llmgateway.io/guides/cursor",
+			"Route supported Grok Build chat through LLM Gateway. Tab completion stays on Grok Build.",
+		href: "https://docs.llmgateway.io/guides/grok-build",
 		icon: CursorIcon,
 		comingSoon: false,
-		badge: "Plan + Agent mode",
+		badge: "Chat",
 	},
 	{
 		name: "Codex CLI",

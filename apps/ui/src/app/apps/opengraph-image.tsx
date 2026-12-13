@@ -9,6 +9,6 @@ export default function Image() {
 		eyebrow: "Apps",
 		title: "Apps Using LLM Gateway",
 		subtitle:
-			"Coding agents and tools ranked by real token volume — Claude Code, Cursor, Cline, OpenCode, Aider, and more.",
+			"Coding agents and tools ranked by real token volume — Claude Code, Grok Build, Cline, OpenCode, Aider, and more.",
 	});
 }

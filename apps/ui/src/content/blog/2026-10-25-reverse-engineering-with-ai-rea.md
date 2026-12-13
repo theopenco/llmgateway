@@ -21,7 +21,7 @@ image:
   height: 1024
 ---
 
-Reverse engineering with AI used to mean pasting Hex-Rays output into a chat window and hoping. [REA](https://github.com/morluto/rea), short for Reverse Engineer Anything, replaced that with an agent workflow: an MCP server that lets Claude Code, Codex, Cursor, Gemini CLI, OpenCode or Qwen Code open a binary, trace a feature through Ghidra or Hopper, and come back with evidence. It has 380,000+ GitHub stars and a Discord full of people recompiling games and porting apps.
+Reverse engineering with AI used to mean pasting Hex-Rays output into a chat window and hoping. [REA](https://github.com/morluto/rea), short for Reverse Engineer Anything, replaced that with an agent workflow: an MCP server that lets Claude Code, Codex, Grok Build, Gemini CLI, OpenCode or Qwen Code open a binary, trace a feature through Ghidra or Hopper, and come back with evidence. It has 380,000+ GitHub stars and a Discord full of people recompiling games and porting apps.
 
 Then, on October 21, 2026, the model most of them were using started stopping. This post covers what REA does, how to set it up, why Claude Opus 5.5 and ChatGPT now halt reverse-engineering requests, and which models you can put behind the same agent to keep the analysis going. **LLM Gateway** is the piece that makes the swap a one-line change.
 
@@ -111,7 +111,7 @@ env_key = "LLM_GATEWAY_API_KEY"
 wire_api = "responses"
 ```
 
-OpenCode, Cursor and Qwen Code take an OpenAI-compatible base URL of `https://api.llmgateway.io/v1` in their provider settings. Then run the same REA prompt that stopped yesterday.
+OpenCode, Grok Build and Qwen Code take an OpenAI-compatible base URL of `https://api.llmgateway.io/v1` in their provider settings. Then run the same REA prompt that stopped yesterday.
 
 Two gateway features matter for long RE sessions. Prompt caching means the fiftieth question about the same Ghidra export does not pay full price for the export again. And a model ID without a provider prefix can retry on another eligible provider during an outage, which only helps for models served by more than one provider, so check provider coverage on the models page before planning an overnight trace.
 

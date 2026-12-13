@@ -12,9 +12,9 @@ const IntegrationCards = dynamic(() =>
 const Footer = dynamic(() => import("@/components/landing/footer"));
 
 const PAGE_URL = "https://llmgateway.io/integrations";
-const TITLE = "Integrations — Claude Code, Cursor, Cline, n8n";
+const TITLE = "Integrations — Claude Code, Grok Build, Cline, n8n";
 const DESCRIPTION =
-	"Connect LLM Gateway with your favorite tools. Integrate with Claude Code, Cursor, Cline, n8n, and more.";
+	"Connect LLM Gateway with your favorite tools. Integrate with Claude Code, Grok Build, Cline, n8n, and more.";
 
 export const metadata = {
 	title: TITLE,

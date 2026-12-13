@@ -3,7 +3,7 @@ id: "blog-mcp-llm-usage-analytics-guide"
 slug: "mcp-llm-usage-analytics-guide"
 date: "2026-09-05"
 title: "Check LLM Usage and Costs From Your Coding Agent"
-summary: "A step-by-step guide to LLM usage and cost tracking without leaving the terminal: connect the LLM Gateway MCP server to Claude Code, Codex, or Cursor, then ask for spend, token totals, cache hits, and rankings by model, provider, app, or API key. The tools are read-only and free to call."
+summary: "A step-by-step guide to LLM usage and cost tracking without leaving the terminal: connect the LLM Gateway MCP server to Claude Code, Codex, or Grok Build, then ask for spend, token totals, cache hits, and rankings by model, provider, app, or API key. The tools are read-only and free to call."
 categories: ["Guides"]
 faqs:
   - question: "How do I see my LLM API costs inside Claude Code?"
@@ -23,7 +23,7 @@ image:
 
 You are three hours into an agent session and want to know one thing: what has this cost so far, and which model is doing the damage? Until now that meant tabbing out to the dashboard. With the LLM Gateway MCP server's new analytics tools, **LLM usage and costs** are one question away in the same terminal, and the answer comes from the same numbers the dashboard shows.
 
-This guide connects the MCP server to Claude Code, Codex, or Cursor and walks through the questions it can answer.
+This guide connects the MCP server to Claude Code, Codex, or Grok Build and walks through the questions it can answer.
 
 ## Step 1: Create an API key
 
@@ -45,7 +45,7 @@ codex mcp add llmgateway --url https://api.llmgateway.io/mcp \
   --bearer-token-env-var LLM_GATEWAY_API_KEY
 ```
 
-**Cursor** (`~/.cursor/mcp.json`, v0.48.0 or later)
+**Grok Build desktop** (still `~/.cursor/mcp.json`)
 
 ```json
 {

@@ -129,7 +129,7 @@ pnpm build
 
 ## Use the generated image-generation instructions
 
-After building, each skill generates an `AGENTS.md` file that can be used with AI coding agents like Claude, Cursor, or Copilot.
+After building, each skill generates an `AGENTS.md` file that can be used with AI coding agents like Claude, Grok Build, or Copilot.
 
 ### With Claude Code
 
@@ -139,12 +139,12 @@ Add the generated `AGENTS.md` content to your project's `CLAUDE.md` file:
 cat skills/image-generation/AGENTS.md >> CLAUDE.md
 ```
 
-### With Cursor
+### With Grok Build
 
-Add the skill content to your `.cursorrules` file:
+Grok Build reads [project instructions](https://docs.grok.com/build/agents-window/rules) from a root-level `AGENTS.md`. Review the generated content, then append it to the file in your project:
 
 ```bash
-cat skills/image-generation/AGENTS.md >> .cursorrules
+cat skills/image-generation/AGENTS.md >> AGENTS.md
 ```
 
 ### With Other AI Agents

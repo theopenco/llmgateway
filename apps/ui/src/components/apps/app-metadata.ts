@@ -1,3 +1,4 @@
+import { normalizeSourceToAgentId } from "@llmgateway/shared";
 import {
 	AnthropicIcon,
 	MezairIcon,
@@ -43,10 +44,10 @@ export const APP_METADATA: Record<string, AppMetadata> = {
 		Icon: AnthropicIcon,
 	},
 	cursor: {
-		displayName: "Cursor",
-		url: "https://cursor.com",
+		displayName: "Grok Build",
+		url: "https://grok.com/product/build",
 		description:
-			"AI code editor. Custom OpenAI base URL points Cursor at LLM Gateway for unified billing.",
+			"Desktop editor and coding agents. Route supported chat through LLM Gateway with a custom OpenAI base URL.",
 		category: "coding",
 		Icon: CursorIcon,
 	},
@@ -217,7 +218,8 @@ export const APP_METADATA: Record<string, AppMetadata> = {
 };
 
 export function getAppMetadata(source: string): AppMetadata {
-	const known = APP_METADATA[source === "anvil" ? "mezair" : source];
+	const known =
+		APP_METADATA[source] ?? APP_METADATA[normalizeSourceToAgentId(source)];
 	if (known) {
 		return known;
 	}
