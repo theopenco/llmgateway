@@ -423,15 +423,29 @@ function useLoungeChat({
 	onFinish,
 }: {
 	onError: (error: Error) => void;
-	onFinish: (result: ChatFinish, interrupted: boolean) => void;
+	onFinish: (result: ChatFinish, interrupted: boolean) => Promise<void>;
 }) {
 	const failure = useRef<Error | null>(null);
 	const [interruptedId, setInterruptedId] = useState<string | null>(null);
+	const activeTurn = useRef(false);
+	const [busy, setBusy] = useState(false);
+	const beginTurn = useCallback(() => {
+		if (activeTurn.current) {
+			return false;
+		}
+		activeTurn.current = true;
+		setBusy(true);
+		return true;
+	}, []);
+	const endTurn = useCallback(() => {
+		activeTurn.current = false;
+		setBusy(false);
+	}, []);
 	const chat = useChat({
 		onError: (error) => {
 			failure.current = error;
 		},
-		onFinish: (result) => {
+		onFinish: async (result) => {
 			const error = failure.current;
 			failure.current = null;
 			const interrupted =
@@ -446,15 +460,20 @@ function useLoungeChat({
 			if (error && !interrupted) {
 				onError(error);
 			}
-			onFinish(result, interrupted);
+			try {
+				await onFinish(result, interrupted);
+			} finally {
+				endTurn();
+			}
 		},
 	});
+	const streaming = chat.status === "submitted" || chat.status === "streaming";
 	return {
 		...chat,
-		interrupted:
-			interruptedId === chat.messages.at(-1)?.id &&
-			chat.status !== "submitted" &&
-			chat.status !== "streaming",
+		beginTurn,
+		endTurn,
+		turnPending: busy && !streaming,
+		interrupted: interruptedId === chat.messages.at(-1)?.id && !streaming,
 	};
 }
 
@@ -593,7 +612,6 @@ export default function ChatPageClient({
 	// delete, 404 recovery). Lets the model-sync effect distinguish "we just
 	// cleared a chat" from "we are navigating to a chat from blank state".
 	const clearingChatRef = useRef(false);
-	const isSendingRef = useRef(false);
 	const panelIdCounterRef = useRef(1);
 	// Flag to indicate we should clear messages on next URL change (set by handleChatSelect)
 	const shouldClearMessagesRef = useRef(false);
@@ -613,6 +631,9 @@ export default function ChatPageClient({
 		stop,
 		regenerate,
 		addToolApprovalResponse,
+		beginTurn,
+		endTurn,
+		turnPending,
 		interrupted,
 	} = useLoungeChat({
 		onError: (e) => {
@@ -629,11 +650,10 @@ export default function ChatPageClient({
 			const { message, finishReason: reason, isError } = result;
 			const chatId = streamingChatIdRef.current;
 			streamingChatIdRef.current = null;
-			isSendingRef.current = false;
 			const newChatId = isNewChatRef.current ? chatId : null;
 			isNewChatRef.current = false;
 
-			if (interrupted) {
+			if (interrupted || (result.isAbort && !hasAssistantOutput(message))) {
 				setFinishReason(null);
 				return;
 			}
@@ -1016,6 +1036,9 @@ export default function ChatPageClient({
 			) {
 				return;
 			}
+			if (!beginTurn()) {
+				return;
+			}
 			// Claim continuation before yielding so simultaneous answers send only once.
 			for (const pendingId of [...pendingIds, id]) {
 				continuedApprovals.current.add(pendingId);
@@ -1023,7 +1046,7 @@ export default function ChatPageClient({
 			streamingChatIdRef.current = chatIdRef.current;
 			await sendMessage(undefined, buildRequestOptions(false));
 		},
-		[addToolApprovalResponse, sendMessage, buildRequestOptions],
+		[addToolApprovalResponse, beginTurn, sendMessage, buildRequestOptions],
 	);
 
 	// Additional comparison chat windows (primary + up to two comparison panels)
@@ -1103,6 +1126,9 @@ export default function ChatPageClient({
 
 	const regenerateWithHeaders = useCallback(
 		(options?: any) => {
+			if (!beginTurn()) {
+				return;
+			}
 			const lastUserMessage = [...messagesRef.current]
 				.reverse()
 				.find((m) => m.role === "user");
@@ -1119,7 +1145,7 @@ export default function ChatPageClient({
 			setFinishReason(null);
 			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
 		},
-		[regenerate, buildRequestOptions, persistChatSettings],
+		[beginTurn, regenerate, buildRequestOptions, persistChatSettings],
 	);
 
 	// Keep the project context in sync: an existing chat's own projectId wins;
@@ -1140,7 +1166,7 @@ export default function ChatPageClient({
 	}, [currentChatId, currentChatData?.chat, projectIdFromUrl]);
 
 	useEffect(() => {
-		// Use `status` from useChat (reactive) instead of the isSendingRef ref so
+		// Use `status` from useChat (reactive) so
 		// the effect re-runs when a stream finishes and can pick up a chat the
 		// user navigated to mid-stream.
 		if (status === "submitted" || status === "streaming" || isTemporaryChat) {
@@ -1479,10 +1505,9 @@ export default function ChatPageClient({
 			name?: string;
 		}>,
 	) => {
-		if (isSendingRef.current) {
-			throw new Error("A message is already being sent.");
+		if (!beginTurn()) {
+			return undefined;
 		}
-		isSendingRef.current = true;
 		let readyToStream = false;
 		try {
 			if (!ensureBillableContext()) {
@@ -1524,7 +1549,8 @@ export default function ChatPageClient({
 						}
 					}
 				}
-				return undefined;
+				readyToStream = true;
+				return { id: crypto.randomUUID() };
 			}
 
 			const isNewChat = !chatIdRef.current;
@@ -1650,7 +1676,7 @@ export default function ChatPageClient({
 			return savedUserMessage;
 		} finally {
 			if (!readyToStream) {
-				isSendingRef.current = false;
+				endTurn();
 			}
 		}
 	};
@@ -1786,7 +1812,7 @@ export default function ChatPageClient({
 			}
 			toast.error(message);
 		} finally {
-			isSendingRef.current = false;
+			endTurn();
 			setOcrPending(false);
 		}
 	};
@@ -1807,27 +1833,29 @@ export default function ChatPageClient({
 		const chatId = chatIdRef.current;
 		if (!chatId) {
 			toast.error("No chat selected.");
-			return;
-		}
-
-		if (!ensureBillableContext()) {
-			return;
+			return false;
 		}
 
 		const editedMessage = buildEditedUserMessage(message, content);
-		if (editedMessage.parts.length === 0) {
-			return;
+		if (
+			!editedMessage.parts.length ||
+			!ensureBillableContext() ||
+			!beginTurn()
+		) {
+			return false;
 		}
 
-		const images = getImagesForStorage(message);
-		const audios = getAudiosForStorage(message);
+		const fail = (error: unknown) => {
+			endTurn();
+			const errorMessage = getErrorMessage(error);
+			setError(errorMessage);
+			toast.error(errorMessage);
+		};
 		setError(null);
 		setFinishReason(null);
-		isSendingRef.current = true;
-		loadedChatIdRef.current = chatId;
-		streamingChatIdRef.current = chatId;
-
 		try {
+			const images = getImagesForStorage(message);
+			const audios = getAudiosForStorage(message);
 			await updateMessage.mutateAsync({
 				params: { path: { id: chatId, messageId: message.id } },
 				body: {
@@ -1836,28 +1864,20 @@ export default function ChatPageClient({
 					...(audios.length ? { audios: JSON.stringify(audios) } : {}),
 				},
 			});
-
+			if (chatIdRef.current !== chatId) {
+				endTurn();
+				return false;
+			}
 			persistChatSettings(chatId);
-
-			const current = messagesRef.current;
-			const messageIndex = current.findIndex((m) => m.id === message.id);
-			const previousMessages =
-				messageIndex === -1 ? current : current.slice(0, messageIndex);
-			setMessages(previousMessages);
-			await new Promise<void>((resolve) => {
-				setTimeout(resolve, 0);
-			});
-
-			await sendMessageWithHeaders(editedMessage, {
-				body: {
-					model: selectedModel,
-				},
-			});
+			streamingChatIdRef.current = chatId;
+			void sendMessageWithHeaders({
+				...editedMessage,
+				messageId: message.id,
+			}).catch(fail);
+			return true;
 		} catch (error) {
-			isSendingRef.current = false;
-			const errorMessage = getErrorMessage(error);
-			setError(errorMessage);
-			toast.error(errorMessage);
+			fail(error);
+			return false;
 		}
 	};
 
@@ -2410,6 +2430,7 @@ export default function ChatPageClient({
 											onOcrMessage={handleOcrMessage}
 											ocrPending={ocrPending}
 											isLoading={isLoading || isChatLoading}
+											turnPending={turnPending}
 											interrupted={interrupted}
 											error={error}
 											finishReason={finishReason}
@@ -2480,6 +2501,7 @@ export default function ChatPageClient({
 										onOcrMessage={handleOcrMessage}
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatLoading}
+										turnPending={turnPending}
 										interrupted={interrupted}
 										error={error}
 										finishReason={finishReason}
@@ -2797,6 +2819,9 @@ function ExtraChatPanel({
 		status,
 		stop,
 		regenerate,
+		beginTurn,
+		endTurn,
+		turnPending,
 		interrupted,
 	} = useLoungeChat({
 		onError: (e) => {
@@ -2807,7 +2832,11 @@ function ExtraChatPanel({
 		},
 		onFinish: async (result, interrupted) => {
 			const { message } = result;
-			if (interrupted || result.isError) {
+			if (
+				interrupted ||
+				result.isError ||
+				(result.isAbort && !hasAssistantOutput(message))
+			) {
 				return;
 			}
 			const chatId = comparisonChatIdRef.current;
@@ -3093,6 +3122,9 @@ function ExtraChatPanel({
 
 	const regenerateWithHeaders = useCallback(
 		(options?: any) => {
+			if (!beginTurn()) {
+				return;
+			}
 			const lastUserMessage = [...messagesRef.current]
 				.reverse()
 				.find((m) => m.role === "user");
@@ -3106,7 +3138,7 @@ function ExtraChatPanel({
 			}
 			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
 		},
-		[regenerate, buildRequestOptions, persistPanelSettings],
+		[beginTurn, regenerate, buildRequestOptions, persistPanelSettings],
 	);
 
 	const effectiveText = syncInput ? syncedText : text;
@@ -3117,35 +3149,42 @@ function ExtraChatPanel({
 		setText(value);
 	};
 
-	const handlePanelUserMessage = useCallback(
-		async (content: string): Promise<{ id: string } | undefined> => {
-			if (syncInput && onSyncedSubmitFromPanel) {
-				await onSyncedSubmitFromPanel(content);
-				return undefined;
-			}
-			const trimmed = content.trim();
-			if (!trimmed) {
+	const savePanelMessage = useCallback(
+		async (content: string) => {
+			if (!content || !beginTurn()) {
 				return undefined;
 			}
 			try {
-				const chatId = await ensureComparisonChat(trimmed);
+				const chatId = await ensureComparisonChat(content);
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
-					body: { role: "user", content: trimmed },
+					body: { role: "user", content },
 				});
 				persistPanelSettings(chatId);
 				return savedMessage.message;
-			} catch {
-				return undefined;
+			} catch (error) {
+				endTurn();
+				throw error;
 			}
 		},
 		[
-			syncInput,
-			onSyncedSubmitFromPanel,
+			beginTurn,
+			endTurn,
 			ensureComparisonChat,
 			addMessage,
 			persistPanelSettings,
 		],
+	);
+
+	const handlePanelUserMessage = useCallback(
+		async (content: string) => {
+			if (syncInput && onSyncedSubmitFromPanel) {
+				await onSyncedSubmitFromPanel(content);
+				return undefined;
+			}
+			return await savePanelMessage(content.trim());
+		},
+		[syncInput, onSyncedSubmitFromPanel, savePanelMessage],
 	);
 
 	// When the primary chat is reset (New Chat), clear this panel's messages,
@@ -3245,24 +3284,15 @@ function ExtraChatPanel({
 
 		const submitFromPrimary = async (content: string) => {
 			const trimmed = content.trim();
-			if (!trimmed) {
+			const savedMessage = await savePanelMessage(trimmed);
+			if (!savedMessage) {
 				return;
 			}
-
-			const chatId = await ensureComparisonChat(trimmed);
-
-			const savedMessage = await addMessage.mutateAsync({
-				params: { path: { id: chatId } },
-				body: { role: "user", content: trimmed },
-			});
-
-			persistPanelSettings(chatId);
-
-			const parts: any[] = [{ type: "text", text: trimmed }];
+			const parts: UIMessage["parts"] = [{ type: "text", text: trimmed }];
 
 			await sendMessageWithHeaders(
 				{
-					id: savedMessage.message.id,
+					id: savedMessage.id,
 					role: "user",
 					parts,
 				},
@@ -3279,9 +3309,7 @@ function ExtraChatPanel({
 		onRegisterExternalSubmit,
 		sendMessageWithHeaders,
 		selectedModel,
-		ensureComparisonChat,
-		addMessage,
-		persistPanelSettings,
+		savePanelMessage,
 	]);
 
 	return (
@@ -3345,6 +3373,7 @@ function ExtraChatPanel({
 					}
 					isForkingChat={forkChatMutation.isPending}
 					isLoading={isParentLoading && messages.length === 0}
+					turnPending={turnPending}
 					interrupted={interrupted}
 					activeSkills={
 						syncInput && syncedActiveSkills ? syncedActiveSkills : activeSkills
