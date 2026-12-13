@@ -3328,6 +3328,10 @@ export async function prepareRequestBody(
 							: "high"
 						: (reasoning_effort ?? defaultEffort);
 
+				const useModelDefaultEffort =
+					reasoning_effort === undefined &&
+					optionsProvider === "openai" &&
+					providerMappingForOptions?.reasoningEfforts?.includes("none");
 				const reasoningSummary =
 					providerMappingForOptions?.reasoningSummary ?? "detailed";
 				const reasoningSummaryField =
@@ -3347,7 +3351,9 @@ export async function prepareRequestBody(
 									...reasoningSummaryField,
 								}
 							: {
-									effort: responsesReasoningEffort,
+									...(!useModelDefaultEffort && {
+										effort: responsesReasoningEffort,
+									}),
 									...reasoningSummaryField,
 									// reasoning.context is only documented on OpenAI's
 									// Responses API surface; other providers reject

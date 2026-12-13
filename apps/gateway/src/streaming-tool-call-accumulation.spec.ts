@@ -178,6 +178,36 @@ describe("streaming tool-call accumulation", () => {
 		},
 	);
 
+	it("preserves content and usage when a read ends on a JSON-shaped comment", async () => {
+		await addProviderKey("openai");
+		const encoder = new TextEncoder();
+		const body = openAiSse([
+			openAiChunk({ content: "kept" }, "stop"),
+			OPENAI_USAGE_CHUNK,
+		]);
+		const split = body.indexOf('"choices":') + '"choices"'.length;
+		mockUpstream(
+			"text/event-stream",
+			() =>
+				new ReadableStream({
+					start(controller) {
+						controller.enqueue(
+							encoder.encode(body.slice(0, split) + "\n: []}\n"),
+						);
+						controller.enqueue(encoder.encode("data:" + body.slice(split)));
+						controller.close();
+					},
+				}),
+		);
+		const events = extractSseEventData(await streamChat("openai/gpt-4o-mini"));
+		expect(events.filter((event) => event.includes("kept"))).toHaveLength(1);
+		expect(events.at(-1)).toBe("[DONE]");
+		const [log] = await waitForLogs(1);
+		expect(log.hasError).toBe(false);
+		expect(Number(log.completionTokens)).toBe(8);
+		expect(Number(log.cost)).toBeGreaterThan(0);
+	});
+
 	it("delivers a complete raw multiline chunk at EOF without a blank separator", async () => {
 		await addProviderKey("openai");
 		const chunk = openAiChunk({ content: "last token" }, "stop");
