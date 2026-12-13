@@ -57,11 +57,11 @@ function pricing(mapping: ProviderModelMapping, discount?: string) {
 		prices.push(`${rate(Number(mapping.requestPrice))} / request`);
 	}
 	const tokenRates =
-		mapping.imageGenerations &&
-		mapping.imageOutputPrice !== undefined &&
-		mapping.imageOutputPrice !== null
+		mapping.imageOutputPrice !== undefined && mapping.imageOutputPrice !== null
 			? {
 					"Text input": mapping.inputPrice,
+					"Text output":
+						Number(mapping.outputPrice) > 0 ? mapping.outputPrice : undefined,
 					"Image input": mapping.imageInputPrice,
 					"Image output": mapping.imageOutputPrice,
 				}
