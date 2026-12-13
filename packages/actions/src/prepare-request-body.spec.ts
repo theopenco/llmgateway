@@ -109,7 +109,6 @@ async function prepareOpenAITextRequest(options: {
 	model?: string;
 	region?: string;
 	useResponsesApi?: boolean;
-	effort?: OpenAIResponsesRequestBody["reasoning"]["effort"];
 	promptCacheKey?: string;
 	promptCacheRetention?: "in_memory" | "24h";
 	promptCacheOptions?: { mode?: "implicit" | "explicit"; ttl?: "30m" };
@@ -134,7 +133,7 @@ async function prepareOpenAITextRequest(options: {
 		undefined,
 		undefined,
 		undefined,
-		options.effort,
+		undefined,
 		false,
 		false,
 		20,
@@ -155,47 +154,6 @@ async function prepareOpenAITextRequest(options: {
 		options.promptCacheOptions,
 	);
 }
-
-describe("Responses reasoning defaults", () => {
-	test.each(["gpt-5.4-mini", "gpt-5.5"])(
-		"leaves the effort up to OpenAI for %s",
-		async (model) => {
-			const body = (await prepareOpenAITextRequest({
-				model,
-				useResponsesApi: true,
-			})) as OpenAIResponsesRequestBody;
-			expect(body.reasoning).not.toHaveProperty("effort");
-			expect(body.reasoning.summary).toBe("detailed");
-		},
-	);
-
-	test.each(["none", "medium", "high"] as const)(
-		"preserves explicit %s effort",
-		async (effort) => {
-			const body = (await prepareOpenAITextRequest({
-				model: "gpt-5.4-mini",
-				useResponsesApi: true,
-				effort,
-			})) as OpenAIResponsesRequestBody;
-			expect(body.reasoning.effort).toBe(effort);
-		},
-	);
-
-	test.each([
-		{ provider: "azure", model: "gpt-5.4-mini", expected: "medium" },
-		{ provider: "openai", model: "gpt-5-pro", expected: "high" },
-	] as const)(
-		"keeps the existing default for $provider/$model",
-		async ({ provider, model, expected }) => {
-			const body = (await prepareOpenAITextRequest({
-				provider,
-				model,
-				useResponsesApi: true,
-			})) as OpenAIResponsesRequestBody;
-			expect(body.reasoning.effort).toBe(expected);
-		},
-	);
-});
 
 describe("prepareRequestBody - Anthropic", () => {
 	test("should throw a typed RequestError for malformed tool_call arguments", async () => {

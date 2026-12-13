@@ -20,10 +20,10 @@ You can find all reasoning-enabled models on our [models page with reasoning fil
 - Z.AI's reasoning models
 
 <Callout type="info">
-	When OpenAI serves a request through its Responses API and the model supports
-	`none`, the gateway leaves an unspecified effort up to the model. For example,
-	GPT-5.4 mini defaults to `none`, while GPT-5.5 defaults to `medium`. Set
-	`reasoning.effort` to `"medium"` if you need that level on both.
+	When neither you nor the router selects an effort, OpenAI's Responses API uses
+	the model's default on mappings that support `none`. For example, GPT-5.4 mini
+	defaults to `none` and GPT-5.5 to `medium`. Set `reasoning.effort` to
+	`"medium"` to request that level on both.
 </Callout>
 
 ## Using the Reasoning Parameter
