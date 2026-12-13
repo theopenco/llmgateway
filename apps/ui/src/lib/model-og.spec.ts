@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { models } from "@llmgateway/models";
+
 import { findPublicModelDefinition } from "./airside-model-fallback";
 import { fetchModelDiscounts, fetchProviders } from "./fetch-models";
 import {
@@ -250,7 +252,7 @@ describe("video and session pricing", () => {
 		["12e-6", "$12"],
 		["17.5e-6", "$17.5"],
 	])(
-		"shows video output rather than the text output rate for %s",
+		"separates video, prompt and non-video output rates for %s",
 		(videoOutputPrice, expected) => {
 			const prices = formatModelOgPricing(
 				{
@@ -264,9 +266,50 @@ describe("video and session pricing", () => {
 			expect(prices).toContain("Estimate from $0.02 / second");
 			expect(prices).toContain("Input $1.5");
 			expect(prices).toContain(`Video output ${expected} / 1M tokens`);
-			expect(prices).not.toContain("$9");
+			expect(prices).toContain("Non-video output & reasoning $9 / 1M tokens");
 		},
 	);
+	it.each([
+		["grok-imagine-video-1-5", "$0.08", "required"],
+		["grok-imagine-video-1-5-preview", "$0.08", "required"],
+		["grok-imagine-video-1-5-lite", "$0.02", "optional"],
+	])(
+		"shows the per-image charge alongside duration pricing for %s",
+		(id, price, requirement) => {
+			const model: ModelDefinition = models.find((entry) => entry.id === id)!;
+			const mapping = model.providers.find(
+				(entry) => entry.providerId === "xai",
+			)!;
+			const prices = formatModelOgPricing(
+				mapping,
+				model.output,
+				undefined,
+				model.imageInputRequired,
+			);
+			expect(prices).toBe(
+				`From ${price} / second\n+ $0.01 / input image (${requirement})`,
+			);
+		},
+	);
+	it("discounts each video token rate without treating the estimate as a charge", () => {
+		const prices = formatModelOgPricing(
+			{
+				...base,
+				inputPrice: "1.5e-6",
+				outputPrice: "9e-6",
+				videoOutputPrice: "12e-6",
+			},
+			["video"],
+			"0.2",
+		);
+		expect(prices).toBe(
+			[
+				"Estimate from $0.016 / second",
+				"Input $1.2 · Video output $9.6 / 1M tokens",
+				"Non-video output & reasoning $7.2 / 1M tokens",
+			].join("\n"),
+		);
+	});
 	it("shows the discounted range of resolution-specific video rates", () => {
 		const prices = formatModelOgPricing(
 			{
@@ -280,6 +323,7 @@ describe("video and session pricing", () => {
 			"0.25",
 		);
 		expect(prices).toContain("Video output $3–$6 / 1M tokens");
+		expect(prices).not.toContain("Non-video output");
 	});
 	it("shows text items alongside the audio session rate, not as tokens", () => {
 		const mapping = {

@@ -94,6 +94,7 @@ export function formatModelOgPricing(
 	mapping: ProviderModelMapping,
 	output: ModelDefinition["output"],
 	discount?: string,
+	imageInputRequired?: boolean,
 ) {
 	const rate = (amount: number) =>
 		dollars.format(mappingPrice(mapping, amount, discount));
@@ -110,7 +111,8 @@ export function formatModelOgPricing(
 	if (Number(mapping.inputTextItemPrice) > 0) {
 		prices.push(`${rate(Number(mapping.inputTextItemPrice))} / text input`);
 	}
-	const perSecond = mapping.videoGenerations && mapping.perSecondPrice;
+	const video = mapping.videoGenerations ?? output?.includes("video");
+	const perSecond = video && mapping.perSecondPrice;
 	const perImage = mapping.imageGenerations && mapping.perImagePrice;
 	const amounts = Object.values(perSecond || perImage || {})
 		.map(Number)
@@ -133,6 +135,12 @@ export function formatModelOgPricing(
 				: "";
 		prices.push(`${prefix}${rate(Math.min(...amounts))} / ${unit}`);
 	}
+	if (video && Number(mapping.imageInputPrice) > 0) {
+		const requirement = imageInputRequired ? "required" : "optional";
+		prices.push(
+			`+ ${rate(Number(mapping.imageInputPrice))} / input image (${requirement})`,
+		);
+	}
 	if (Number(mapping.requestPrice) > 0) {
 		prices.push(`${rate(Number(mapping.requestPrice))} / request`);
 	}
@@ -142,10 +150,14 @@ export function formatModelOgPricing(
 		const outputPrice = min === max ? rate(min) : `${rate(min)}–${rate(max)}`;
 		const input = perMillion(mapping.inputPrice);
 		const inputLabel = input === null ? "" : `Input ${rate(input)} · `;
-		return [
-			...prices,
-			`${inputLabel}Video output ${outputPrice} / 1M tokens`,
-		].join("\n");
+		prices.push(`${inputLabel}Video output ${outputPrice} / 1M tokens`);
+		const otherOutput = perMillion(mapping.outputPrice);
+		if (otherOutput !== null && otherOutput > 0) {
+			prices.push(
+				`Non-video output & reasoning ${rate(otherOutput)} / 1M tokens`,
+			);
+		}
+		return prices.join("\n");
 	}
 	const prefix = (mapping.pricingTiers?.length ?? 0) > 1 ? "From " : "";
 	const schedule =
@@ -201,5 +213,5 @@ export function formatModelOgPricing(
 	if (tokens && !mapping.ocr) {
 		prices.push(`${prefix}${tokens} / 1M tokens`);
 	}
-	return prices.join(" · ");
+	return prices.join(video ? "\n" : " · ");
 }

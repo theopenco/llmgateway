@@ -53,7 +53,12 @@ export default async function ModelProviderOgImage({
 			mapping.providerId,
 			modelId,
 		);
-		const detail = formatModelOgPricing(mapping, model.output, discount);
+		const detail = formatModelOgPricing(
+			mapping,
+			model.output,
+			discount,
+			model.imageInputRequired,
+		);
 		return await socialCard({
 			title: model.name ?? model.id,
 			eyebrow: providerName + context,
