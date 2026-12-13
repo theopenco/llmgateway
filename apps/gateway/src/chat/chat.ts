@@ -10662,9 +10662,7 @@ chat.openapi(completions, async (c) => {
 							const inspected = await readBodyWithClientAbort(
 								inspectImmediateStreamingProviderError(
 									res,
-									getUsedProviderMapping()?.apiFormat === "anthropic-messages"
-										? transportProvider
-										: usedProvider,
+									transportProvider,
 									streamTiming,
 								),
 							);
@@ -15690,6 +15688,7 @@ chat.openapi(completions, async (c) => {
 	}
 
 	let json: any;
+	let responseFormatProvider = transportProvider;
 	let envelopeFailure: { type: string; text: string } | undefined;
 	// Upstream body length, used as the log's response size when the provider
 	// sends no Content-Length; re-serializing a multi-MB image response just to
@@ -15891,6 +15890,7 @@ chat.openapi(completions, async (c) => {
 				json.error.code === "content_filter" ||
 				json.error.type === "content_filter"
 			) {
+				responseFormatProvider = "openai";
 				json = {
 					id: json.id ?? `chatcmpl-${Date.now()}`,
 					object: "chat.completion",
@@ -16124,7 +16124,7 @@ chat.openapi(completions, async (c) => {
 
 	// Extract content and token usage based on provider
 	const parsedResponse = parseProviderResponse(
-		transportProvider,
+		responseFormatProvider,
 		usedInternalModel,
 		json,
 		messages,
@@ -16370,8 +16370,9 @@ chat.openapi(completions, async (c) => {
 		!isContentFilterResponse &&
 		!isLengthLimitResponse &&
 		!hasMeaningfulAssistantOutput({
-			completionTokens: calculatedCompletionTokens,
-			reasoningTokens: calculatedReasoningTokens,
+			completionTokens: finishReason ? calculatedCompletionTokens : null,
+			reasoningTokens:
+				finishReason || reasoningContent ? calculatedReasoningTokens : null,
 			content,
 			toolResults,
 			images: convertedImages,

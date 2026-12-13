@@ -1126,48 +1126,52 @@ describe("fallback and error status code handling", () => {
 			return `data: ${JSON.stringify({ id: "chatcmpl-test", object: "chat.completion.chunk", choices: [{ index, delta, finish_reason: reason }] })}\n\n`;
 		}
 
-		test("a slow reader does not delay provider content or reasoning timestamps", async () => {
-			await setupMultiProviderKeys();
-			const chunks = [
-				chunk({ role: "assistant" }),
-				chunk({ reasoning: "Thinking" }),
-				chunk({ content: "Hi" }) + chunk({}, "stop") + "data: [DONE]\n\n",
-			];
-			let finish!: () => void;
-			const delivered = new Promise<void>((resolve) => {
-				finish = resolve;
-			});
-			const upstream = new Response(
-				new ReadableStream({
-					pull(controller) {
-						const next = chunks.shift();
-						if (next) {
-							controller.enqueue(new TextEncoder().encode(next));
-						} else {
-							controller.close();
-							finish();
-						}
-					},
-				}),
-				{ headers: { "Content-Type": "text/event-stream" } },
-			);
-			const start = Date.now();
-			const response = await complete(upstream, {
-				model: "glm-4.7",
-				stream: true,
-			});
-			await delivered;
-			const upstreamElapsed = Date.now() - start;
-			await new Promise((resolve) => setTimeout(resolve, 300));
-			expect(await response.text()).toContain("Hi");
-			const [entry] = await waitForLogs(1);
-			expect(entry.hasError).toBe(false);
-			expect(entry.timeToFirstReasoningToken).toBeLessThanOrEqual(
-				upstreamElapsed,
-			);
-			expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
-			expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
-		});
+		test.each(["glm-4.7", "aws-bedrock/kimi-k3"])(
+			"a slow reader does not delay provider content or reasoning timestamps on %s",
+			async (model) => {
+				if (model.startsWith("aws-bedrock/")) {
+					await setupKeys("aws-bedrock");
+				} else {
+					await setupMultiProviderKeys();
+				}
+				const chunks = [
+					chunk({ role: "assistant" }),
+					chunk({ reasoning: "Thinking" }),
+					chunk({ content: "Hi" }) + chunk({}, "stop") + "data: [DONE]\n\n",
+				];
+				let delivered = false;
+				const upstream = new Response(
+					new ReadableStream({
+						pull(controller) {
+							const next = chunks.shift();
+							if (next) {
+								controller.enqueue(new TextEncoder().encode(next));
+							} else {
+								controller.close();
+								delivered = true;
+							}
+						},
+					}),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+				const start = Date.now();
+				const response = await complete(upstream, {
+					model,
+					stream: true,
+				});
+				await vi.waitFor(() => expect(delivered).toBe(true));
+				const upstreamElapsed = Date.now() - start;
+				await new Promise((resolve) => setTimeout(resolve, 300));
+				expect(await response.text()).toContain("Hi");
+				const [entry] = await waitForLogs(1);
+				expect(entry.hasError).toBe(false);
+				expect(entry.timeToFirstReasoningToken).toBeLessThanOrEqual(
+					upstreamElapsed,
+				);
+				expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
+				expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+			},
+		);
 
 		test.each([
 			["abort", chunk({}, "abort", 1)],
@@ -1296,26 +1300,34 @@ describe("fallback and error status code handling", () => {
 			expect(Number(entry.cost)).toBe(0);
 		});
 
-		test("an HTTP 200 policy block is still content filtering", async () => {
-			await setupKeys();
-			const response = await complete(
-				Response.json({
-					error: {
-						code: "content_filter",
-						message: "Your request was rejected by the safety system",
-					},
-				}),
-			);
-			expect(response.status).toBe(200);
-			expect(await response.json()).toMatchObject({
-				choices: [{ finish_reason: "content_filter" }],
-			});
-			const [entry] = await waitForLogs(1);
-			expect(entry).toMatchObject({
-				hasError: false,
-				unifiedFinishReason: "content_filter",
-			});
-		});
+		test.each([
+			["openai", "openai/gpt-4o-mini"],
+			["anthropic", "anthropic/claude-opus-4-8"],
+			["google-ai-studio", "google-ai-studio/gemini-3.1-flash-lite"],
+		])(
+			"an HTTP 200 policy block is still content filtering on %s",
+			async (provider, model) => {
+				await setupKeys(provider);
+				const response = await complete(
+					Response.json({
+						error: {
+							code: "content_filter",
+							message: "Your request was rejected by the safety system",
+						},
+					}),
+					{ model },
+				);
+				expect(response.status).toBe(200);
+				expect(await response.json()).toMatchObject({
+					choices: [{ finish_reason: "content_filter" }],
+				});
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: false,
+					unifiedFinishReason: "content_filter",
+				});
+			},
+		);
 
 		test("an HTTP 200 error object is not a completion", async () => {
 			await setupKeys();
@@ -1337,12 +1349,21 @@ describe("fallback and error status code handling", () => {
 			expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
 		});
 
-		test.each([null, "Hi"])(
-			"no finish reason with content %s",
-			async (content) => {
+		test.each([
+			[null, 0],
+			[null, 5],
+			["Hi", 0],
+		] as const)(
+			"no finish reason with content %s and %i reported tokens",
+			async (content, count) => {
 				await setupKeys();
 				const response = await complete(
 					Response.json({
+						usage: {
+							prompt_tokens: 2,
+							completion_tokens: count,
+							total_tokens: 2 + count,
+						},
 						choices: [
 							{
 								index: 0,
