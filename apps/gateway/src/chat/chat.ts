@@ -12585,6 +12585,17 @@ chat.openapi(completions, async (c) => {
 									break;
 								}
 
+								if (
+									data?.type === "message_stop" &&
+									!data.stop_reason &&
+									!finishReason &&
+									isEmptyStream()
+								) {
+									sawProviderTerminalEvent = true;
+									shouldTerminateStream = true;
+									break;
+								}
+
 								const rawFailure = failedChoiceReason(data?.choices);
 								// Transform streaming responses to OpenAI format for all providers
 								const transformedData = transformStreamingToOpenai(

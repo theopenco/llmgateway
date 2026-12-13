@@ -1349,6 +1349,38 @@ describe("fallback and error status code handling", () => {
 			expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
 		});
 
+		test("an Anthropic message_stop cannot turn usage alone into output", async () => {
+			await setupKeys("anthropic");
+			const events = [
+				{
+					type: "message_start",
+					message: {
+						id: "msg_test",
+						role: "assistant",
+						content: [],
+						usage: { input_tokens: 2, output_tokens: 5 },
+					},
+				},
+				{ type: "message_stop" },
+			];
+			const response = await complete(
+				new Response(
+					events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
+				{ model: "anthropic/claude-opus-4-8", stream: true },
+			);
+			const body = await response.text();
+			expect(body).toContain("event: error");
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		});
+
 		test.each([0, 5])(
 			"a DONE sentinel without output is not success even with %i reported tokens",
 			async (count) => {
