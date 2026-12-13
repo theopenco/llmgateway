@@ -1316,6 +1316,19 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 				});
 			}
 
+			if (hasUserMessageTrigger(chatMessages, "TRIGGER_HOLD_AFTER_FAILURE")) {
+				await stream.writeSSE({
+					data: JSON.stringify({
+						id: "chatcmpl-123",
+						object: "chat.completion.chunk",
+						choices: [{ index: 0, delta: {}, finish_reason: "error" }],
+					}),
+				});
+				notifyMockCheckpoint("TRIGGER_HOLD_AFTER_FAILURE");
+				await delay(2000);
+				return;
+			}
+
 			if (shouldTruncateStream) {
 				return;
 			}
@@ -1411,7 +1424,14 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 		});
 	}
 
-	if (hasUserMessageTrigger(chatMessages, "TRIGGER_DELAYED_BODY")) {
+	const delayedError = hasUserMessageTrigger(
+		chatMessages,
+		"TRIGGER_DELAYED_5XX",
+	);
+	if (
+		delayedError ||
+		hasUserMessageTrigger(chatMessages, "TRIGGER_DELAYED_BODY")
+	) {
 		const encoder = new TextEncoder();
 		return new Response(
 			new ReadableStream({
@@ -1419,12 +1439,21 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 					controller.enqueue(encoder.encode(" "));
 					await delay(350);
 					controller.enqueue(
-						encoder.encode(JSON.stringify(sampleChatCompletionResponse)),
+						encoder.encode(
+							JSON.stringify(
+								delayedError
+									? sampleErrorResponse
+									: sampleChatCompletionResponse,
+							),
+						),
 					);
 					controller.close();
 				},
 			}),
-			{ headers: { "Content-Type": "application/json" } },
+			{
+				status: delayedError ? 500 : 200,
+				headers: { "Content-Type": "application/json" },
+			},
 		);
 	}
 

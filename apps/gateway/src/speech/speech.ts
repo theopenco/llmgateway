@@ -49,6 +49,7 @@ import {
 	findProviderKey,
 	getContentFilterSettings,
 } from "@/lib/cached-queries.js";
+import { raceClientAbort, readErrorBody } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
 	getActiveCompliancePolicy,
@@ -216,6 +217,51 @@ interface DashScopeTtsResponse {
 	};
 	message?: string;
 	code?: string;
+}
+
+async function downloadDashScopeAudio(
+	upstreamText: string,
+	controller: AbortController,
+) {
+	let dashScopeJson: DashScopeTtsResponse = {};
+	if (upstreamText) {
+		try {
+			dashScopeJson = (JSON.parse(upstreamText) ?? {}) as DashScopeTtsResponse;
+		} catch {
+			dashScopeJson = {};
+		}
+	}
+
+	const audioUrl = dashScopeJson.output?.audio?.url;
+	let out: Buffer | null = null;
+	let downloadError: string | null = null;
+	let downloadStatusCode: number | null = null;
+	let redirectBlocked = false;
+	if (typeof audioUrl === "string" && audioUrl) {
+		try {
+			const audioResponse = await fetchProviderIssuedUrl(
+				toHttpsDashScopeResultUrl(audioUrl),
+				{ signal: createCombinedSignal(controller) },
+			);
+			if (audioResponse.ok) {
+				out = Buffer.from(await audioResponse.arrayBuffer());
+			} else {
+				downloadStatusCode = audioResponse.status;
+				downloadError = `Audio download failed with status ${audioResponse.status}`;
+			}
+		} catch (error) {
+			redirectBlocked = error instanceof RedirectError;
+			downloadError = error instanceof Error ? error.message : String(error);
+		}
+	}
+
+	return {
+		out,
+		downloadError,
+		downloadStatusCode,
+		redirectBlocked,
+		dashScopeJson,
+	};
 }
 
 function hasInlineAudio(
@@ -1380,6 +1426,8 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			const fetchSignal = createCombinedSignal(controller);
 			let fetchError: Error | null = null;
 			let upstreamText = "";
+			let dashScope:
+				Awaited<ReturnType<typeof downloadDashScopeAudio>> | undefined;
 			const startedAt = Date.now();
 			try {
 				upstreamResponse = await fetchProvider(
@@ -1403,14 +1451,37 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					},
 					attempt.tenantBaseUrl,
 				);
-				if (!upstreamResponse.ok || !isEncodedPassthrough) {
-					upstreamText = await upstreamResponse.text();
+				if (!upstreamResponse.ok) {
+					const errorBody = await readErrorBody(
+						upstreamResponse,
+						c.req.raw.signal,
+						controller,
+					);
+					if (errorBody === null) {
+						controller.signal.throwIfAborted();
+					}
+					upstreamText = errorBody ?? "";
+				} else if (!isEncodedPassthrough) {
+					upstreamText = await raceClientAbort(
+						upstreamResponse.text(),
+						c.req.raw.signal,
+						controller,
+					);
+					if (isAlibaba) {
+						dashScope = await raceClientAbort(
+							downloadDashScopeAudio(upstreamText, controller),
+							c.req.raw.signal,
+							controller,
+						);
+						controller.signal.throwIfAborted();
+					}
 				}
 			} catch (error) {
-				const isCanceled =
-					error instanceof Error && error.name === "AbortError";
+				const isCanceled = controller.signal.aborted;
 				const isTimeout = isTimeoutError(error);
-				const isNetworkError = error instanceof TypeError;
+				const isNetworkError =
+					error instanceof TypeError ||
+					(error instanceof Error && error.name === "AbortError");
 				if (!isCanceled && !isTimeout && !isNetworkError) {
 					throw error;
 				}
@@ -1419,7 +1490,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			}
 
 			if (fetchError !== null) {
-				const isCanceled = fetchError.name === "AbortError";
+				const isCanceled = controller.signal.aborted;
 				const isTimeout = isTimeoutError(fetchError);
 				const duration = Date.now() - startedAt;
 
@@ -1568,7 +1639,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				);
 			}
 
-			let duration = Date.now() - startedAt;
+			const duration = Date.now() - startedAt;
 			const upstreamRequestId = getUpstreamRequestId(
 				providerId,
 				upstreamResponse.headers,
@@ -1959,41 +2030,14 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			// short-lived URL to the synthesized WAV file, which the gateway
 			// downloads and returns as binary. Billed by input characters like the
 			// other character-priced TTS models.
-			if (isAlibaba) {
-				let dashScopeJson: DashScopeTtsResponse = {};
-				if (upstreamText) {
-					try {
-						dashScopeJson = JSON.parse(upstreamText) as DashScopeTtsResponse;
-					} catch {
-						dashScopeJson = {};
-					}
-				}
-
-				const audioUrl = dashScopeJson.output?.audio?.url;
-				let out: Buffer | null = null;
-				let downloadError: string | null = null;
-				let downloadStatusCode: number | null = null;
-				let redirectBlocked = false;
-				if (typeof audioUrl === "string" && audioUrl) {
-					try {
-						const audioResponse = await fetchProviderIssuedUrl(
-							toHttpsDashScopeResultUrl(audioUrl),
-							{ signal: createCombinedSignal(controller) },
-						);
-						if (audioResponse.ok) {
-							out = Buffer.from(await audioResponse.arrayBuffer());
-						} else {
-							downloadStatusCode = audioResponse.status;
-							downloadError = `Audio download failed with status ${audioResponse.status}`;
-						}
-					} catch (error) {
-						redirectBlocked = error instanceof RedirectError;
-						downloadError =
-							error instanceof Error ? error.message : String(error);
-					}
-				}
-
-				duration = Date.now() - startedAt;
+			if (dashScope) {
+				const {
+					out,
+					downloadError,
+					downloadStatusCode,
+					redirectBlocked,
+					dashScopeJson,
+				} = dashScope;
 				if (out === null || out.length === 0) {
 					const errorStatusCode = redirectBlocked
 						? 400

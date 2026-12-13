@@ -809,6 +809,88 @@ describe("speech", () => {
 		expect(log?.content).toBeTruthy();
 	});
 
+	test("preserves a speech HTTP 400 when the error body breaks", async () => {
+		await seedKeys("real-token-speech-wav", "token-id-speech-wav");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			new Response(
+				new ReadableStream({
+					pull(controller) {
+						controller.error(new TypeError("terminated"));
+					},
+				}),
+				{ status: 400 },
+			),
+		);
+		try {
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-speech-wav",
+				},
+				body: JSON.stringify({
+					model: "gemini-2.5-flash-preview-tts",
+					voice: "Kore",
+					input: "Hello",
+				}),
+			});
+			expect(res.status).toBe(400);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				unifiedFinishReason: "client_error",
+				errorDetails: { statusCode: 400 },
+				retried: false,
+			});
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+
+	test("a disconnect during a speech download is a cancellation", async () => {
+		await seedKeys(
+			"test-token-speech-download",
+			"speech-download-key",
+			"alibaba",
+		);
+		const client = new AbortController();
+		const originalFetch = globalThis.fetch;
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation((input, init) => {
+				if (
+					String(input) === `${harness.mockServerUrl}/mock-dashscope-audio.wav`
+				) {
+					client.abort();
+					return Promise.reject(new TypeError("terminated"));
+				}
+				return originalFetch(input, init);
+			});
+		try {
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				signal: client.signal,
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer test-token-speech-download",
+				},
+				body: JSON.stringify({
+					model: "qwen-audio-3.0-tts-flash",
+					input: "Hello",
+				}),
+			});
+			expect(res.status).toBe(400);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				canceled: true,
+				hasError: false,
+				unifiedFinishReason: "canceled",
+				errorDetails: null,
+			});
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+
 	test.each([403, 500, 200])(
 		"records failed speech downloads as upstream errors (download status %s)",
 		async (downloadStatus) => {
