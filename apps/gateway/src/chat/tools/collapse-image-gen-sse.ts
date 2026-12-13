@@ -51,7 +51,7 @@ export function collapseImageGenSse(text: string): CollapseImageGenSseResult {
 	let errorEvent: Record<string, unknown> | null = null;
 
 	for (const payload of bufferedSseData(text)) {
-		if (payload === "[DONE]" || isPartialImageEvent(payload)) {
+		if (isPartialImageEvent(payload)) {
 			continue;
 		}
 		let parsed: unknown;

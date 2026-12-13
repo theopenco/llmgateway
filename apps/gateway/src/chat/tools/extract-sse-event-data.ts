@@ -38,20 +38,26 @@ export function sseFrameData(frame: string): string {
 }
 
 export function* bufferedSseData(text: string) {
-	for (const frame of normalizeSseLines(text).split("\n\n")) {
-		const data = sseFrameData(frame);
-		if (!data) {
+	const fields: string[] = [];
+	for (const line of normalizeSseLines(text).split("\n")) {
+		if (line && !line.startsWith("data:")) {
 			continue;
 		}
-		if (data.includes("\n")) {
-			try {
-				JSON.parse(data);
-			} catch {
-				// Some providers separate complete JSON records with a single newline.
-				yield* data.split("\n").filter(Boolean);
-				continue;
-			}
+		const value = line.slice(5).trim();
+		const last = fields.at(-1);
+		const adjacentRecords =
+			last &&
+			(last.endsWith("}") || last.endsWith("]")) &&
+			(value.startsWith("{") || value.startsWith("["));
+		if (fields.length && (!line || value === "[DONE]" || adjacentRecords)) {
+			yield fields.join("\n");
+			fields.length = 0;
 		}
-		yield data;
+		if (value && value !== "[DONE]") {
+			fields.push(value);
+		}
+	}
+	if (fields.length) {
+		yield fields.join("\n");
 	}
 }

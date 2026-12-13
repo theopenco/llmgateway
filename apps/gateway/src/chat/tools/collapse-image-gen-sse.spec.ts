@@ -260,6 +260,28 @@ describe("collapseImageGenSse", () => {
 		},
 	);
 
+	test("does not parse or concatenate a partial image sent without a blank separator", () => {
+		const partial = JSON.stringify({
+			type: "image_generation.partial_image",
+			b64_json: "A".repeat(1_000_000),
+		});
+		const final = JSON.stringify({
+			type: "image_generation.completed",
+			b64_json: "DONE",
+		});
+		const parse = vi.spyOn(JSON, "parse");
+		try {
+			const result = collapseImageGenSse(
+				"data: " + partial + "\ndata: " + final,
+			);
+			expect(result).toMatchObject({ json: { data: [{ b64_json: "DONE" }] } });
+			expect(parse).toHaveBeenCalledTimes(1);
+			expect(parse).toHaveBeenCalledWith(final);
+		} finally {
+			parse.mockRestore();
+		}
+	});
+
 	test("still treats a partial event with an error field as an error", () => {
 		const text = `data: ${JSON.stringify({
 			type: "image_generation.partial_image",

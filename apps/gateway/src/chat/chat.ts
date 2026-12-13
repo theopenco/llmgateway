@@ -15857,9 +15857,6 @@ chat.openapi(completions, async (c) => {
 			let created = 0;
 
 			for (const payload of bufferedSseData(text)) {
-				if (payload === "[DONE]") {
-					continue;
-				}
 				try {
 					const chunk = JSON.parse(payload);
 					if (!responseId && chunk.id) {

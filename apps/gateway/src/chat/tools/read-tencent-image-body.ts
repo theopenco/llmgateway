@@ -22,9 +22,6 @@ export function readTencentImageBody(text: string): unknown {
 	let last: TencentImageFrame | null = null;
 	let result: TencentImageFrame | null = null;
 	for (const data of bufferedSseData(trimmed)) {
-		if (data === "[DONE]") {
-			continue;
-		}
 		const frame = JSON.parse(data) as TencentImageFrame;
 		last = frame;
 		if (frame.choices?.[0]?.delta?.image?.url || frame.error) {

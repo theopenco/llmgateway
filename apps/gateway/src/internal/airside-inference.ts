@@ -190,9 +190,6 @@ export function airsideInferenceUsage(
 		: [text];
 
 	for (const frame of frames) {
-		if (frame === "[DONE]") {
-			continue;
-		}
 		let data: unknown;
 		try {
 			data = JSON.parse(frame);
