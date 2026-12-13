@@ -37,6 +37,8 @@ On [The X Subscription](https://docs.grok.com/build/agents-window/models-and-pri
 | Pay as you go | Create a [project key](https://docs.llmgateway.io/learn/api-keys) for the editor. Choose a supported ID from the [model catalogue](https://llmgateway.io/models).                                                                 |
 | DevPass       | Use the single key from your [DevPass dashboard](https://devpass.llmgateway.io/dashboard). Pick an included [coding model](https://devpass.llmgateway.io/coding-models) by its canonical ID, without an upstream provider prefix. |
 
+**DevPass key masked?** Reuse the full key you saved when you set up DevPass. If you no longer have it, rotate the key once in the DevPass dashboard, save the new secret, and update every tool using the old key. Rotation invalidates the previous key.
+
 ## Verify the request
 
 Start a new chat, select the model explicitly instead of **Auto**, and send a short prompt such as “Reply with the word ready.” A reply alone doesn't prove the route. Match the timestamp and model to a request in the right dashboard:

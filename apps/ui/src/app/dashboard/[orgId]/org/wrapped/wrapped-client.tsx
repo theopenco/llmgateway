@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 
-import { getAppMetadata } from "@/components/apps/app-metadata";
+import { APP_METADATA } from "@/components/apps/app-metadata";
 import { Button } from "@/lib/components/button";
 import {
 	Card,
@@ -400,7 +400,7 @@ export function WrappedClient({
 													{data.topSources
 														.map(
 															({ source }) =>
-																getAppMetadata(source).displayName,
+																APP_METADATA[source]?.displayName ?? source,
 														)
 														.join(" · ")}
 												</dd>
