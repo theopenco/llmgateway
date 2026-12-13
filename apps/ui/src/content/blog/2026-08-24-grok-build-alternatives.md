@@ -12,7 +12,7 @@ faqs:
   - question: "Can I keep Grok Build and use my own key?"
     answer: "Yes, for supported desktop chat models on eligible plans. On The X Subscription, you need Premium or higher. A custom key does not power Tab completion."
   - question: "Which Grok Build alternatives work without changing editors?"
-    answer: "Try Cline or Continue in VS Code, GitHub Copilot in a supported IDE, or a terminal agent such as OpenCode or Aider alongside your editor. Model usage can still cost money even when the client is free."
+    answer: "Try Cline in VS Code, GitHub Copilot in a supported IDE, or a terminal agent such as OpenCode or Aider alongside your editor. Model usage can still cost money even when the client is free."
 image:
   src: "/blog/grok-build-alternatives.png"
   alt: "Editors and terminal agents connected to a central model gateway"
@@ -35,13 +35,13 @@ Still on Cursor Pro? [Legacy plans](https://docs.grok.com/build/agents-window/he
 | Tool           | What changes                              | Main trade-off                             |
 | -------------- | ----------------------------------------- | ------------------------------------------ |
 | LLM Gateway    | How you route and pay for models          | You still need an editor or agent          |
-| Windsurf       | The editor and agent                      | Move your workspace and relearn shortcuts  |
+| Devin Desktop  | The editor and agent workspace            | Move your workspace and relearn shortcuts  |
 | Zed            | The editor and collaboration workflow     | Check extension support first              |
 | GitHub Copilot | Completions and chat in your IDE          | Usage and features depend on the plan      |
 | Claude Code    | Agent tasks move to the terminal          | No inline completion replacement           |
 | OpenCode       | Terminal workflow and model choice        | Configure a provider and budget            |
 | Cline          | An agent runs inside VS Code              | Tool loops can consume many tokens         |
-| Continue       | Configure chat and completions separately | More setup per role                        |
+| Continue       | Configure chat and completions separately | Read-only project, no active maintenance   |
 | Aider          | Changes follow a Git workflow             | Best for developers comfortable in a shell |
 
 ## 1. LLM Gateway
@@ -52,9 +52,9 @@ If you use several coding tools, [DevPass](https://devpass.llmgateway.io) provid
 
 <BlogCta variant="devpass" location="mid_article" />
 
-## 2. Windsurf
+## 2. Devin Desktop (formerly Windsurf)
 
-Try [Windsurf](https://windsurf.com) if you like having a coding agent, editor and completions in one app. Ask its Cascade agent to make a small change across two files. Check the diff and the time you spend correcting it, not just how quickly the agent writes code.
+[Devin Desktop](https://devin.ai/blog/windsurf-is-now-devin-desktop) builds on the Windsurf editor. It puts local and cloud agents on one board. Try it if you want to track several tasks at once, and compare the time you spend reviewing the changes in each editor.
 
 ## 3. Zed
 
@@ -78,7 +78,7 @@ Try [Windsurf](https://windsurf.com) if you like having a coding agent, editor a
 
 ## 8. Continue
 
-[Continue](https://www.continue.dev) lets you configure different models for different roles, including autocomplete and chat. It's worth the extra setup if you want to change the model behind suggestions, something Grok Build's chat override doesn't do.
+[Continue](https://github.com/continuedev/continue) lets you configure autocomplete and chat separately, something Grok Build’s chat override doesn’t do. The repository is now read-only. This option is best for teams that already use the extension and can maintain their own configuration.
 
 ## 9. Aider
 
