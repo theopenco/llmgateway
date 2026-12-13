@@ -48,7 +48,7 @@ Still on Cursor Pro? [Legacy plans](https://docs.grok.com/build/agents-window/he
 
 We build **LLM Gateway**. It's a way to change the model connection, not a replacement editor. Follow the [Grok Build integration guide](/guides/grok-build) to set a custom OpenAI base URL and key for compatible desktop chat. Test a request in Activity before moving a whole workflow. Tab completion still uses Grok Build.
 
-If you use several coding tools, [DevPass](https://devpass.llmgateway.io) provides a monthly allowance for supported models, with weekly limits on premium usage. Compare [DevPass vs Grok Build](https://devpass.llmgateway.io/compare/grok-build) before paying for both. For occasional requests, compare the cost of pay-as-you-go access to the [live catalogue](/models).
+If you use several coding tools, [DevPass](https://devpass.llmgateway.io) provides a monthly allowance for supported models, with daily limits for all models and weekly limits on premium usage. Compare [DevPass vs Grok Build](https://devpass.llmgateway.io/compare/grok-build) before paying for both. For occasional requests, compare the cost of pay-as-you-go access to the [live catalogue](/models).
 
 <BlogCta variant="devpass" location="mid_article" />
 

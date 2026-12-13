@@ -17,7 +17,7 @@ features:
     devpass: "$29 Lite / $79 Pro / $179 Max"
     competitor: "Free / $8 Plus / $30 Premium / $100 Super / $200 Ultra"
   - label: "Included usage"
-    devpass: "Monthly allowance with weekly premium limits"
+    devpass: "Monthly allowance, daily limits and weekly premium limits"
     competitor: "Weekly pool shared across Grok products on paid plans"
   - label: "Third-party models"
     devpass: "Included for eligible coding models"
@@ -57,4 +57,4 @@ Teams and Enterprise can also pay the [Grok Build Token Rate](https://docs.grok.
 
 ## Compare the same workload
 
-If you mostly use Tab completion and built-in models, a Grok Build subscription may be all you need. If you switch between tools, compare your third-party usage with the [DevPass coding catalogue](/coding-models). New Lite, Pro and Max subscriptions include **$58, $158 and $358** of monthly model usage respectively, with separate weekly fair-use limits for premium models. [Pay-as-you-go overflow](/pricing) is optional.
+If you mostly use Tab completion and built-in models, a Grok Build subscription may be all you need. If you switch between tools, compare your third-party usage with the [DevPass coding catalogue](/coding-models). New Lite, Pro and Max subscriptions include **$58, $158 and $358** of monthly model usage respectively. All models share a rolling 24-hour limit. Premium models also have a weekly limit. [Pay-as-you-go overflow](/pricing) is optional.

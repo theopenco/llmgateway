@@ -50,22 +50,23 @@ test("titles that name the brand do not repeat it and stay in the snippet budget
 test("Cursor links redirect permanently to Grok Build without losing the query", async ({
 	request,
 }) => {
-	for (const url of [
-		"/guides/cursor",
-		"/blog/cursor-alternatives",
-		"/blog/cursor-alternatives.png",
-		`${docs}/guides/cursor`,
-		`${docs}/guides/cursor.mdx`,
-		`${docs}/llms.mdx/guides/cursor`,
-		`${code}/compare/cursor`,
-		`${code}/dashboard/agents/cursor`,
-	]) {
-		const response = await request.get(`${url}?ref=legacy`, {
+	for (const [from, to] of [
+		["/guides/cursor", "/guides/grok-build"],
+		["/integrations/cursor", "/guides/grok-build"],
+		["/blog/cursor-alternatives", "/blog/grok-build-alternatives"],
+		["/blog/cursor-alternatives.png", "/blog/grok-build-alternatives.png"],
+		[`${docs}/guides/cursor`, "/guides/grok-build"],
+		[`${docs}/guides/cursor.mdx`, "/guides/grok-build.mdx"],
+		[`${docs}/llms.mdx/guides/cursor`, "/llms.mdx/guides/grok-build"],
+		[`${code}/compare/cursor`, "/compare/grok-build"],
+		[`${code}/dashboard/agents/cursor`, "/dashboard/agents/grok-build"],
+	] as const) {
+		const response = await request.get(`${from}?ref=legacy`, {
 			maxRedirects: 0,
 		});
-		expect(response.status(), url).toBe(308);
+		expect(response.status(), from).toBe(308);
 		const target = new URL(response.headers().location, response.url());
-		expect(target.href).toBe(response.url().replace("/cursor", "/grok-build"));
+		expect(target.href).toBe(new URL(`${to}?ref=legacy`, response.url()).href);
 	}
 });
 

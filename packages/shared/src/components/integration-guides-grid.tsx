@@ -91,7 +91,7 @@ export const DEFAULT_INTEGRATION_GUIDES: IntegrationGuide[] = [
 	{
 		name: "Grok Build",
 		description:
-			"Route supported Grok Build chat through LLM Gateway. Tab completion stays on Grok Build.",
+			"Route supported chat in Grok Build (formerly Cursor) through LLM Gateway. Tab completion stays separate.",
 		href: "https://docs.llmgateway.io/guides/grok-build",
 		icon: CursorIcon,
 		comingSoon: false,

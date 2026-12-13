@@ -98,6 +98,7 @@ const nextConfig: NextConfig = {
 		const renamedContentRedirects: Record<string, string> = {
 			"/guides/anvil": "/guides/mezair",
 			"/guides/cursor": "/guides/grok-build",
+			"/integrations/cursor": "/guides/grok-build",
 			"/blog/cursor-alternatives": "/blog/grok-build-alternatives",
 			"/blog/cursor-alternatives.png": "/blog/grok-build-alternatives.png",
 			"/blog/perplexity-sonar-retirement":

@@ -94,7 +94,7 @@ export const integrations: Integration[] = [
 	{
 		name: "Grok Build",
 		description:
-			"Route supported Grok Build chat through LLM Gateway. Tab completion stays on Grok Build.",
+			"Route supported chat in Grok Build (formerly Cursor) through LLM Gateway. Tab completion stays separate.",
 		href: "https://docs.llmgateway.io/guides/grok-build",
 		icon: CursorIcon,
 		comingSoon: false,
@@ -254,8 +254,8 @@ function DevPlansCta() {
 						</Badge>
 					</div>
 					<p className="max-w-lg text-[15px] leading-relaxed text-muted-foreground">
-						Fixed-price monthly plans for Claude Code, Grok Build, Cline, and
-						every coding tool. One API key, 200+ models, predictable billing.
+						One monthly allowance across Claude Code, Cline, compatible Grok
+						Build chat models and other supported coding tools.
 					</p>
 					<div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-sm text-muted-foreground">
 						<span className="flex items-center gap-1.5">
@@ -265,7 +265,7 @@ function DevPlansCta() {
 						<span className="hidden sm:inline text-border">|</span>
 						<span className="flex items-center gap-1.5">
 							<Sparkles className="h-3.5 w-3.5" />
-							Every model included
+							One coding key
 						</span>
 					</div>
 				</div>

@@ -82,6 +82,8 @@ url = "https://api.llmgateway.io/mcp"
 bearer_token_env_var = "LLM_GATEWAY_API_KEY"
 ```
 
+<span id="cursor"></span>
+
 ### Grok Build
 
 The desktop app still reads `~/.cursor/mcp.json`. Add the server there using [Grok Build's MCP configuration](https://docs.grok.com/build/agents-window/mcp):

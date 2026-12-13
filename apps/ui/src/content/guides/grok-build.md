@@ -32,14 +32,20 @@ On [The X Subscription](https://docs.grok.com/build/agents-window/models-and-pri
 ## Add the gateway connection
 
 1. Enable **Override OpenAI Base URL** and enter `https://api.llmgateway.io/v1`. Don't append `/chat/completions`.
-2. Paste a [gateway API key](https://docs.llmgateway.io/learn/api-keys) into **OpenAI API Key**, enable it, and save. Use a separate key for the editor so you can identify its requests.
-3. Choose a compatible chat model. If you add a custom model, copy its exact ID from the [model catalogue](https://llmgateway.io/models).
+2. Paste the key for your billing method into **OpenAI API Key**, enable it, and save.
+3. Choose a compatible chat model. If you add a custom model, copy the exact ID.
 
-Using [DevPass](https://devpass.llmgateway.io)? Choose a model included in the [coding catalogue](https://devpass.llmgateway.io/coding-models). Use its canonical ID without an upstream provider prefix. Coding plans don't support pinned providers.
+| Billing       | Key and model                                                                                                                                                                                                                     |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pay as you go | Create a [project key](https://docs.llmgateway.io/learn/api-keys) for the editor. Choose a supported ID from the [model catalogue](https://llmgateway.io/models).                                                                 |
+| DevPass       | Use the single key from your [DevPass dashboard](https://devpass.llmgateway.io/dashboard). Pick an included [coding model](https://devpass.llmgateway.io/coding-models) by its canonical ID, without an upstream provider prefix. |
 
 ## Verify the request
 
-Start a new chat, select the model explicitly instead of **Auto**, and send a short prompt such as “Reply with the word ready.” In the [LLM Gateway dashboard](https://llmgateway.io/dashboard), open **Activity** for the project that issued your key. Match the timestamp and model to the message you just sent. A reply alone doesn't prove that the request went through the gateway.
+Start a new chat, select the model explicitly instead of **Auto**, and send a short prompt such as “Reply with the word ready.” A reply alone doesn't prove the route. Match the timestamp and model to a request in the right dashboard:
+
+- **Pay as you go:** Open **Activity** for the project that issued your key in the [LLM Gateway dashboard](https://llmgateway.io/dashboard).
+- **DevPass:** Open **Coding Agents → Grok Build** in the [DevPass dashboard](https://devpass.llmgateway.io/dashboard/agents/grok-build) and check **Requests**.
 
 ## Scope and billing
 
@@ -50,7 +56,7 @@ Start a new chat, select the model explicitly instead of **Auto**, and send a sh
 
 ## Troubleshooting
 
-**No request in Activity?** Check that the override and key are enabled, the URL ends in `/v1`, and you're looking at the project that owns the key.
+**No request listed?** Check that the override and key are enabled, the URL ends in `/v1`, and you're using the dashboard for that key.
 
 **Authentication failed?** Confirm the key is active and that you pasted it without a `Bearer` prefix.
 

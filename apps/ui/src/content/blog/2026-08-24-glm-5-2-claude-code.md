@@ -53,7 +53,7 @@ That puts GLM-5.2 on the real work and a model priced from $0.14/M input and $0.
 
 Follow the [Grok Build desktop guide](/guides/grok-build) to enable **Override OpenAI Base URL** and set it to `https://api.llmgateway.io/v1`. Use your LLM Gateway key in **OpenAI API Key**. On The X Subscription, this requires Premium or higher.
 
-If your version accepts custom model IDs, try `glm-5.2` and check for the request in Activity. Grok Build documents the OpenAI key for standard, non-reasoning chat models. Don't assume GLM-5.2 or every agent feature will work through this override. Tab completion stays on Grok Build. If the editor rejects the model, use the Claude Code or Cline setup in this guide instead.
+If your version accepts custom model IDs, try `glm-5.2` and check the request in project Activity or DevPass Coding Agents. Grok Build documents the OpenAI key for standard, non-reasoning chat models. Don't assume GLM-5.2 or every agent feature will work through this override. Tab completion stays on Grok Build. If the editor rejects the model, use the Claude Code or Cline setup in this guide instead.
 
 <BlogCta variant="devpass" location="mid_article" />
 
