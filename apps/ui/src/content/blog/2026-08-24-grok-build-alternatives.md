@@ -22,6 +22,10 @@ image:
 
 If you searched for Cursor alternatives, the name has changed. [Cursor is now Grok Build](https://grok.com/news/cursor-is-now-grok-build). The desktop editor still has Tab completion and agents, and the Grok Build TUI brings the same agent harness to your terminal. You don't have to migrate just to keep your old sessions.
 
+<span id="what-to-look-for-in-a-cursor-alternative" class="block scroll-mt-20"></span>
+
+## What to look for in a Grok Build alternative
+
 The reason to compare **Grok Build alternatives** is what you want to change. If you like the editor but want one model bill across several tools, start with the chat connection. If you want different completions or an agent you can run in a script, a new API key won't do it.
 
 ## What you pay for in Grok Build
@@ -31,6 +35,8 @@ New customers choose from [The X Subscription plans](https://docs.grok.com/x-sub
 You can set a [monthly limit on paid additional usage](https://docs.grok.com/build/agents-window/help/account-and-billing/overages), including third-party models. The limit is separate from the weekly pool and may take a moment to stop new charges.
 
 Still on Cursor Pro? [Legacy Pro, Pro+ and Ultra plans](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) support custom keys and include a monthly Other Models pool for third-party usage. Compare your own dashboard with a new plan before you switch.
+
+<span id="comparison-table" class="block scroll-mt-20"></span>
 
 ## Compare nine Grok Build alternatives
 
@@ -46,6 +52,8 @@ Still on Cursor Pro? [Legacy Pro, Pro+ and Ultra plans](https://docs.grok.com/bu
 | Continue       | Configure chat and completions separately | Read-only project, no active maintenance   |
 | Aider          | Changes follow a Git workflow             | Best for developers comfortable in a shell |
 
+<span id="1-llm-gateway--the-agent-of-your-choice" class="block scroll-mt-20"></span>
+
 ## 1. LLM Gateway
 
 We build **LLM Gateway**. It's a way to change the model connection, not a replacement editor. Follow the [Grok Build integration guide](/guides/grok-build) to set a custom OpenAI base URL and key for compatible desktop chat. Check your test request in project Activity for pay as you go, or under Coding Agents in the DevPass dashboard. Tab completion still uses Grok Build.
@@ -54,6 +62,8 @@ If you use several coding tools, [DevPass](https://devpass.llmgateway.io) provid
 
 [Check which models your DevPass key covers](https://devpass.llmgateway.io/coding-models)
 
+<span id="2-windsurf" class="block scroll-mt-20"></span>
+
 ## 2. Devin Desktop (formerly Windsurf)
 
 [Devin Desktop](https://devin.ai/blog/windsurf-is-now-devin-desktop) builds on the Windsurf editor. It puts local and cloud agents on one board. Try it if you want to track several tasks at once, and compare the time you spend reviewing the changes in each editor.
@@ -61,6 +71,8 @@ If you use several coding tools, [DevPass](https://devpass.llmgateway.io) provid
 ## 3. Zed
 
 [Zed](https://zed.dev) is an open-source editor with built-in collaboration and agent tools. It's a good fit if you want to pair with a teammate in the same project. Check your language server, debugger and essential extensions before switching.
+
+<span id="4-vs-code--github-copilot" class="block scroll-mt-20"></span>
 
 ## 4. GitHub Copilot
 
@@ -86,9 +98,15 @@ If you use several coding tools, [DevPass](https://devpass.llmgateway.io) provid
 
 [Aider](https://aider.chat) works in a terminal against your Git repository. Pick a few files, request a focused change and review the resulting commit. It's a better fit for small, reviewable patches than for someone who wants suggestions as they type.
 
+<span id="how-to-choose" class="block scroll-mt-20"></span>
+
 ## Try one task before switching
 
 Run the same bug fix on a clean branch in each tool. Record whether tests pass, how much of the patch you rewrote and what the requests cost. Test inline completion separately. It doesn't make sense to replace an editor you like if all you needed was a different chat model.
+
+<span id="try-the-top-pick" class="block scroll-mt-20"></span>
+
+## Get started with LLM Gateway
 
 - [Connect Grok Build to LLM Gateway](/guides/grok-build)
 - [Compare coding plans](/blog/best-ai-coding-plans)

@@ -49,6 +49,8 @@ export ANTHROPIC_DEFAULT_HAIKU_MODEL=mimo-v2.5
 
 That puts GLM-5.2 on the real work and a model priced from $0.14/M input and $0.28/M output on the housekeeping.
 
+<span id="glm-52-in-cursor" class="block scroll-mt-20"></span>
+
 ## GLM-5.2 in Grok Build
 
 Follow the [Grok Build desktop guide](/guides/grok-build) to enable **Override OpenAI Base URL** and set it to `https://api.llmgateway.io/v1`. Use your LLM Gateway key in **OpenAI API Key**. On The X Subscription, this requires Premium or higher.

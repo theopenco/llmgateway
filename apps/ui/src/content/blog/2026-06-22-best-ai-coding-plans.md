@@ -87,6 +87,8 @@ Anthropic's Claude Code is a terminal-native agent that many developers consider
 
 ---
 
+<span id="3-cursor" class="block scroll-mt-20"></span>
+
 ## 3. Grok Build (formerly Cursor)
 
 [Cursor is now Grok Build](https://grok.com/news/cursor-is-now-grok-build). Choose it for the desktop editor, Tab completion and agents. There is also a separate terminal app, so you can keep the same agent workflow outside the editor.

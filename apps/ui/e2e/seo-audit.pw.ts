@@ -82,6 +82,64 @@ test("Cursor links redirect permanently to Grok Build without losing the query",
 	}
 });
 
+const cursorComparison = `${code}/compare/cursor`;
+const cursorAlternatives = "/blog/cursor-alternatives";
+
+test("published section bookmarks still reach their Grok Build headings", async ({
+	page,
+}) => {
+	for (const [path, legacy, current] of [
+		[`${docs}/guides/agent-skills`, "with-cursor", "with-grok-build"],
+		["/blog/best-ai-coding-plans", "3-cursor", "3-grok-build-formerly-cursor"],
+		[
+			"/blog/github-copilot-alternatives",
+			"2-cursor",
+			"2-grok-build-formerly-cursor",
+		],
+		["/blog/kimi-k3-claude-code", "kimi-k3-in-cursor", "kimi-k3-in-grok-build"],
+		["/blog/glm-5-2-claude-code", "glm-52-in-cursor", "glm-52-in-grok-build"],
+		[
+			cursorComparison,
+			"cursor-pricing-has-more-than-one-usage-pool",
+			"what-changed-for-cursor-users",
+		],
+		[
+			cursorComparison,
+			"what-a-custom-key-replaces",
+			"what-does-a-custom-key-cover",
+		],
+		[
+			cursorComparison,
+			"devpass-pricing-and-limits",
+			"compare-the-same-workload",
+		],
+		[
+			cursorAlternatives,
+			"what-to-look-for-in-a-cursor-alternative",
+			"what-to-look-for-in-a-grok-build-alternative",
+		],
+		[
+			cursorAlternatives,
+			"comparison-table",
+			"compare-nine-grok-build-alternatives",
+		],
+		[
+			cursorAlternatives,
+			"1-llm-gateway--the-agent-of-your-choice",
+			"1-llm-gateway",
+		],
+		[cursorAlternatives, "2-windsurf", "2-devin-desktop-formerly-windsurf"],
+		[cursorAlternatives, "4-vs-code--github-copilot", "4-github-copilot"],
+		[cursorAlternatives, "how-to-choose", "try-one-task-before-switching"],
+		[cursorAlternatives, "try-the-top-pick", "get-started-with-llm-gateway"],
+	] as const) {
+		await page.goto(`${path}#${legacy}`, { waitUntil: "domcontentloaded" });
+		expect(new URL(page.url()).hash).toBe(`#${legacy}`);
+		await expect(page.locator(`[id="${legacy}"]`)).toHaveCount(1);
+		await expect(page.locator(`[id="${current}"]`)).toBeInViewport();
+	}
+});
+
 test("docs API reference pages carry real, unique metadata", async ({
 	page,
 }) => {
