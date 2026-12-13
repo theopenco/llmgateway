@@ -1,14 +1,10 @@
 import type { ModelDefinition } from "@/models.js";
 
 /**
- * Built-in ElevenLabs voices, mapped from a friendly name to the upstream
- * voice id used in the `/v1/text-to-speech/{voice_id}` path. The first entry
- * ("Sarah") is the default when the caller omits `voice`; it is a "premade"
- * voice available on every plan tier (including free), so the default never
- * fails for an arbitrary key. "Aria" and "Charlotte" are library voices that
- * require a paid ElevenLabs subscription, so they are offered but not the
- * default. The gateway resolves the friendly name to the id at request time,
- * and also accepts a raw voice id directly.
+ * When callers omit `voice`, the gateway uses the first alias, "Sarah",
+ * which maps to Talia. Using Voice Library voices via the ElevenLabs API
+ * requires a paid plan. Callers can set `voice` to the raw ID of another
+ * voice their API key can access.
  */
 export const ELEVENLABS_VOICE_IDS: Record<string, string> = {
 	Sarah: "OZ0L6eISlOejga3XjDFt",
