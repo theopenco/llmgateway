@@ -5,7 +5,6 @@ import { detectCodingAgentFromUserAgent } from "@/chat/tools/detect-coding-agent
 import {
 	extractSseEventData,
 	createSseLineNormalizer,
-	bufferedSseData,
 } from "@/chat/tools/extract-sse-event-data.js";
 import { applyPinnedDefaultRegions } from "@/chat/tools/pin-default-regions.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
@@ -187,6 +186,10 @@ import {
 	createStreamingCombinedSignal,
 	isTimeoutError,
 } from "@/lib/timeout-config.js";
+import {
+	failedChoiceReason,
+	isUpstreamFailure,
+} from "@/lib/upstream-finish-reason.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
 
@@ -355,6 +358,7 @@ import {
 } from "./tools/check-content-filter.js";
 import { chunkMayCompleteSseEvent } from "./tools/chunk-may-complete-sse-event.js";
 import { clampTemperature } from "./tools/clamp-temperature.js";
+import { collapseChatSse } from "./tools/collapse-chat-sse.js";
 import { collapseImageGenSse } from "./tools/collapse-image-gen-sse.js";
 import {
 	isContentFilterClassifierCompliant,
@@ -423,7 +427,7 @@ import {
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
 import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
-import { convertAwsEventStreamToSSE } from "./tools/parse-aws-eventstream.js";
+import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
 import { parseTrailingUpstreamError } from "./tools/parse-trailing-upstream-error.js";
@@ -1595,9 +1599,36 @@ function inferStreamingErrorStatusCode(
 	return 500;
 }
 
+function isEmptyCompletion(
+	provider: Provider,
+	reason: string | null,
+	output: Parameters<typeof hasMeaningfulAssistantOutput>[0] & {
+		reasoningContent?: string | null;
+	},
+) {
+	return (
+		reason !== "incomplete" &&
+		!isContentFilterFinishReason(reason, provider) &&
+		!isLengthLimitFinishReason(reason, provider) &&
+		!output.reasoningContent?.trim() &&
+		!hasMeaningfulAssistantOutput(
+			reason
+				? output
+				: { ...output, completionTokens: null, reasoningTokens: null },
+		)
+	);
+}
+
+interface ProviderStreamTiming {
+	arrivals: WeakMap<Uint8Array, number>;
+	finishedAt?: number;
+	backpressured?: boolean;
+}
+
 export async function inspectImmediateStreamingProviderError(
 	response: Response,
 	provider: Provider,
+	timing?: ProviderStreamTiming,
 ): Promise<
 	| {
 			response: Response;
@@ -1647,6 +1678,7 @@ export async function inspectImmediateStreamingProviderError(
 				break;
 			}
 
+			timing?.arrivals.set(value, Date.now());
 			replayChunks.push(value);
 			peekBuffer += decoder.decode(value, { stream: true });
 
@@ -1746,8 +1778,12 @@ export async function inspectImmediateStreamingProviderError(
 				while (true) {
 					const { done, value } = await reader.read();
 					if (done) {
+						if (timing) {
+							timing.finishedAt = Date.now();
+						}
 						break;
 					}
+					timing?.arrivals.set(value, Date.now());
 					controller.enqueue(value);
 				}
 
@@ -10046,6 +10082,7 @@ chat.openapi(completions, async (c) => {
 				let timeToFirstReasoningToken: number | null = null;
 				let firstTokenReceived = false;
 				let firstReasoningTokenReceived = false;
+				const streamTiming: ProviderStreamTiming = { arrivals: new WeakMap() };
 
 				// Helper function to write SSE and capture for cache
 				const writeSSEAndCache = async (sseData: {
@@ -10646,9 +10683,8 @@ chat.openapi(completions, async (c) => {
 							const inspected = await readBodyWithClientAbort(
 								inspectImmediateStreamingProviderError(
 									res,
-									getUsedProviderMapping()?.apiFormat === "anthropic-messages"
-										? transportProvider
-										: usedProvider,
+									transportProvider,
+									streamTiming,
 								),
 							);
 							res = inspected.response;
@@ -11781,12 +11817,14 @@ chat.openapi(completions, async (c) => {
 					throw new Error("Provider context not initialized");
 				}
 
-				const reader = res.body.getReader();
+				const reader = usesAwsBedrockConverse()
+					? readAwsEventStream(res.body, MAX_BUFFER_SIZE, streamTiming)
+					: res.body.getReader();
 				let fullContent = "";
 				let fullReasoningContent = "";
 				let finishReason: string | null = null;
 				let promptTokens = null;
-				let completionTokens = null;
+				let completionTokens: number | null = null;
 				let totalTokens = null;
 				let reasoningTokens: number | null = null;
 				let cachedTokens: number | null = null;
@@ -11836,19 +11874,25 @@ chat.openapi(completions, async (c) => {
 				let sawOpenAiResponsesCompletedStatus = false;
 				let sentDownstreamFinishReasonChunk = false;
 				let handledTerminalProviderEvent = false;
+				const isEmptyStream = () =>
+					imageByteSize === 0 &&
+					isEmptyCompletion(transportProvider, finishReason, {
+						completionTokens,
+						reasoningTokens,
+						content: fullContent,
+						reasoningContent: fullReasoningContent,
+						toolResults: streamingToolCalls,
+						images: null,
+					});
 				let buffer = ""; // Buffer for accumulating partial data across chunks (string for SSE)
-				let binaryBuffer = new Uint8Array(0); // Buffer for binary event streams (AWS Bedrock)
+
 				// Per-request decoder: decoding with { stream: true } keeps partial
 				// multibyte state between calls, so it must never be shared across
 				// concurrent streams
 				const streamTextDecoder = new TextDecoder();
 				const normalizeChunk = createSseLineNormalizer();
 				let rawUpstreamData = ""; // Raw data received from upstream provider
-				// Raw upstream chunk that carried a finish_reason signalling an upstream
-				// failure (e.g. "error"), preserved so the log shows the actual provider
-				// payload rather than only our synthesized error message.
-				let upstreamErrorChunkRaw: string | null = null;
-				const isAwsBedrock = usesAwsBedrockConverse();
+				let failedChoice: { reason: string; raw: string } | null = null;
 				const streamFormatProvider: Provider = transportProvider;
 				const taggedReasoningStreamState = {
 					inReasoning: false,
@@ -11910,45 +11954,29 @@ chat.openapi(completions, async (c) => {
 						if (done) {
 							break;
 						}
-
-						// For AWS Bedrock, convert binary event stream to SSE format
+						let receivedAt: number;
 						let chunk: string;
-						if (isAwsBedrock) {
-							// Append binary data to buffer
-							const newBuffer = new Uint8Array(
-								binaryBuffer.length + value.length,
-							);
-							newBuffer.set(binaryBuffer);
-							newBuffer.set(value, binaryBuffer.length);
-							binaryBuffer = newBuffer;
-
-							// Parse and convert available events
-							const { sse, bytesConsumed, invalid } =
-								convertAwsEventStreamToSSE(binaryBuffer);
-							chunk = sse;
-
-							// Remove consumed bytes from binary buffer
-							if (bytesConsumed > 0) {
-								binaryBuffer = binaryBuffer.slice(bytesConsumed);
+						let pendingBytes = 0;
+						if (value instanceof Uint8Array) {
+							receivedAt = streamTiming.arrivals.get(value) ?? Date.now();
+							chunk = streamTextDecoder.decode(value, { stream: true });
+						} else {
+							if ("error" in value) {
+								throw value.error;
 							}
-
-							// A frame that breaks the EventStream framing can never be
-							// consumed, however many bytes follow, so binaryBuffer would
-							// grow (and be re-copied) for the rest of the response while
-							// the client receives nothing. Flush what parsed, then abort.
-							if (invalid) {
+							receivedAt = value.receivedAt;
+							chunk = value.sse;
+							if (value.invalid) {
 								logger.error("Malformed AWS EventStream frame", {
 									provider: usedProvider,
 									model: usedInternalModel,
-									binaryBufferSize: binaryBuffer.length,
+									binaryBufferSize: value.pendingBytes,
 								});
 								malformedEventStreamFrame = true;
 								shouldTerminateStream = true;
-								binaryBuffer = new Uint8Array(0);
+							} else {
+								pendingBytes = value.pendingBytes;
 							}
-						} else {
-							// Convert the Uint8Array to a string for SSE
-							chunk = streamTextDecoder.decode(value, { stream: true });
 						}
 
 						// Log error on large chunks (1MB+) - should almost never happen
@@ -11965,12 +11993,9 @@ chat.openapi(completions, async (c) => {
 							rawUpstreamData += chunk;
 						}
 
-						// Check buffer size to prevent memory exhaustion. binaryBuffer is
-						// covered too: an incomplete AWS EventStream frame yields an empty
-						// chunk, so the decoded string buffer alone would never trip this.
 						if (
 							buffer.length > MAX_BUFFER_SIZE ||
-							binaryBuffer.length > MAX_BUFFER_SIZE
+							pendingBytes > MAX_BUFFER_SIZE
 						) {
 							const bufferSizeMB = MAX_BUFFER_SIZE / 1024 / 1024;
 							logger.error(
@@ -12083,6 +12108,10 @@ chat.openapi(completions, async (c) => {
 
 							if (eventData === "[DONE]") {
 								sawUpstreamDoneSentinel = true;
+								if (isEmptyStream()) {
+									shouldTerminateStream = true;
+									break;
+								}
 
 								// Set default finish_reason if not provided by the stream
 								// Some providers (like Novita) don't send finish_reason in streaming chunks
@@ -12403,15 +12432,9 @@ chat.openapi(completions, async (c) => {
 								) {
 									sawOpenAiResponsesDoneEvent = true;
 								}
-								const openAiCompatibleStreamError =
-									!awsBedrockStreamError &&
-									data &&
-									typeof data === "object" &&
-									"error" in data &&
-									data.error &&
-									typeof data.error === "object"
-										? (data.error as Record<string, unknown>)
-										: null;
+								const openAiCompatibleStreamError = awsBedrockStreamError
+									? null
+									: getImmediateStreamError(data);
 								if (openAiCompatibleStreamError) {
 									const errorResponseText = JSON.stringify(data);
 									if (
@@ -12566,6 +12589,19 @@ chat.openapi(completions, async (c) => {
 									break;
 								}
 
+								if (
+									((data?.type === "message_stop" && !data.stop_reason) ||
+										(data?.__aws_event_type === "messageStop" &&
+											!data.stopReason)) &&
+									!finishReason &&
+									isEmptyStream()
+								) {
+									sawProviderTerminalEvent = true;
+									shouldTerminateStream = true;
+									break;
+								}
+
+								const rawFailure = failedChoiceReason(data?.choices);
 								// Transform streaming responses to OpenAI format for all providers
 								const transformedData = transformStreamingToOpenai(
 									streamFormatProvider,
@@ -12584,6 +12620,22 @@ chat.openapi(completions, async (c) => {
 										thinkingProvider: thinkingProvider(),
 									},
 								);
+
+								const failure =
+									rawFailure ?? failedChoiceReason(transformedData?.choices);
+								if (failure) {
+									failedChoice = { reason: failure, raw: JSON.stringify(data) };
+									sawProviderTerminalEvent = true;
+									shouldTerminateStream = true;
+									const siblings = transformedData?.choices?.filter(
+										(choice: { finish_reason?: string | null }) =>
+											!isUpstreamFailure(choice?.finish_reason),
+									);
+									if (!siblings?.length) {
+										break;
+									}
+									transformedData.choices = siblings;
+								}
 
 								// Skip null events (some providers have non-data events)
 								if (!transformedData) {
@@ -12618,26 +12670,6 @@ chat.openapi(completions, async (c) => {
 										transformedData.choices?.[0]?.delta,
 										currentReasoningCredential(),
 									);
-								}
-
-								// A chunk whose finish_reason signals an upstream failure
-								// ("error") is not a valid OpenAI completion chunk —
-								// "error" is not a valid OpenAI finish_reason. Capture the
-								// terminal finish reason and raw payload for the error event and
-								// logging, but skip this chunk entirely otherwise: it is not
-								// forwarded to the client and must not feed content/token/cost
-								// accumulation, since the client never receives it.
-								const isUpstreamErrorChunk =
-									transformedData.choices?.some(
-										(choice: { finish_reason?: string | null }) =>
-											choice?.finish_reason === "error",
-									) ?? false;
-								if (isUpstreamErrorChunk) {
-									finishReason = "error";
-									sawProviderTerminalEvent = true;
-									upstreamErrorChunkRaw = JSON.stringify(data);
-									shouldTerminateStream = true;
-									break;
 								}
 
 								if (splitTaggedReasoning) {
@@ -12955,7 +12987,7 @@ chat.openapi(completions, async (c) => {
 
 									// Track time to first token if this is the first content chunk
 									if (!firstTokenReceived) {
-										timeToFirstToken = Date.now() - perAttemptStartTime;
+										timeToFirstToken = receivedAt - perAttemptStartTime;
 										firstTokenReceived = true;
 									}
 								}
@@ -13066,7 +13098,7 @@ chat.openapi(completions, async (c) => {
 									// Track time to first reasoning token if this is the first reasoning chunk
 									if (!firstReasoningTokenReceived) {
 										timeToFirstReasoningToken =
-											Date.now() - perAttemptStartTime;
+											receivedAt - perAttemptStartTime;
 										firstReasoningTokenReceived = true;
 									}
 								}
@@ -13282,6 +13314,9 @@ chat.openapi(completions, async (c) => {
 								}
 
 								processedLength = eventEnd;
+								if (failedChoice) {
+									break;
+								}
 							}
 
 							searchStart = eventEnd;
@@ -13512,12 +13547,14 @@ chat.openapi(completions, async (c) => {
 					}
 					// Clean up the event listeners
 					c.req.raw.signal.removeEventListener("abort", onAbort);
-					if (upstreamErrorChunkRaw !== null) {
+					if (failedChoice) {
 						canceled = false;
+						finishReason = failedChoice.reason;
 					}
 
 					// Log the streaming request
-					const duration = Date.now() - perAttemptStartTime;
+					const duration =
+						(streamTiming.finishedAt ?? Date.now()) - perAttemptStartTime;
 
 					// Calculate estimated tokens if not provided
 					let calculatedPromptTokens = promptTokens;
@@ -13557,7 +13594,8 @@ chat.openapi(completions, async (c) => {
 						!canceled &&
 						finishReason === null &&
 						sawOpenAiResponsesDoneEvent &&
-						sawOpenAiResponsesCompletedStatus
+						sawOpenAiResponsesCompletedStatus &&
+						!isEmptyStream()
 					) {
 						sawProviderTerminalEvent = true;
 						finishReason =
@@ -13692,34 +13730,13 @@ chat.openapi(completions, async (c) => {
 					// arrived, instead of inferring failure from an empty response.
 					const hasUpstreamErrorFinishReason =
 						!streamingError &&
-						(upstreamErrorChunkRaw !== null || finishReason === "error");
+						(failedChoice !== null || isUpstreamFailure(finishReason));
 
-					// Check if the response finished successfully but has no content, tokens, or tool calls
-					// This indicates an empty response which should be marked as an error
-					// Do this check BEFORE sending usage chunks to ensure proper event ordering
-					// Exclude content filter responses as they are intentionally empty.
-					const isContentFilterStreamingResponse = isContentFilterFinishReason(
-						finishReason,
-						transportProvider,
-					);
-					// A length-limit finish reason (e.g. a tiny `max_tokens`) can
-					// legitimately produce no content, so treat an empty response in
-					// that case as expected rather than an upstream error.
-					const isLengthLimitStreamingResponse = isLengthLimitFinishReason(
-						finishReason,
-						transportProvider,
-					);
 					const hasEmptyResponse =
 						!streamingError &&
+						!canceled &&
 						!hasUpstreamErrorFinishReason &&
-						finishReason &&
-						finishReason !== "incomplete" &&
-						!isContentFilterStreamingResponse &&
-						!isLengthLimitStreamingResponse &&
-						(!calculatedCompletionTokens || calculatedCompletionTokens === 0) &&
-						(!calculatedReasoningTokens || calculatedReasoningTokens === 0) &&
-						(!fullContent || fullContent.trim() === "") &&
-						(!streamingToolCalls || streamingToolCalls.length === 0);
+						isEmptyStream();
 
 					// A declared-format search that left no citation or usage counter
 					// in the stream still shows as a prompt larger than the request.
@@ -13801,7 +13818,7 @@ chat.openapi(completions, async (c) => {
 
 					if (hasUpstreamErrorFinishReason || hasEmptyResponse) {
 						const errorMessage = hasUpstreamErrorFinishReason
-							? 'Upstream provider terminated the stream with finish_reason "error"'
+							? `Upstream provider terminated the stream with finish_reason "${finishReason}"`
 							: "Response finished successfully but returned no content or tool calls";
 						logger.warn(
 							hasUpstreamErrorFinishReason
@@ -13826,22 +13843,27 @@ chat.openapi(completions, async (c) => {
 								),
 							},
 						);
-						// For an explicit upstream error finish_reason, preserve the raw
-						// provider chunk as responseText so the log reflects what the
-						// upstream actually sent, not just our synthesized message.
+
 						streamingError = hasUpstreamErrorFinishReason
 							? {
 									message: errorMessage,
 									type: "upstream_error",
 									code: "upstream_finish_reason_error",
-									details: {
-										statusCode: 502,
-										statusText: "Upstream Stream Error",
-										responseText: upstreamErrorChunkRaw ?? errorMessage,
-										timestamp: new Date().toISOString(),
-										provider: usedProvider,
-										model: usedInternalModel,
-									},
+									details:
+										finishReason !== "error"
+											? errorFinishReasonDetails(
+													finishReason,
+													transportProvider,
+													res.status,
+												)
+											: {
+													statusCode: 502,
+													statusText: "Upstream Stream Error",
+													responseText: failedChoice?.raw ?? errorMessage,
+													timestamp: new Date().toISOString(),
+													provider: usedProvider,
+													model: usedInternalModel,
+												},
 								}
 							: errorMessage;
 						finishReason = "upstream_error";
@@ -14422,8 +14444,18 @@ chat.openapi(completions, async (c) => {
 						providerKeyId: trackedKeyHealthId ?? null,
 						id: finalLogId,
 						duration,
-						timeToFirstToken,
-						timeToFirstReasoningToken,
+						...(streamTiming.backpressured && {
+							routingMetadata: {
+								...baseLogEntry.routingMetadata,
+								providerTimingUnavailable: true,
+							},
+						}),
+						timeToFirstToken: streamTiming.backpressured
+							? null
+							: timeToFirstToken,
+						timeToFirstReasoningToken: streamTiming.backpressured
+							? null
+							: timeToFirstReasoningToken,
 						responseSize: fullContent.length,
 						content: fullContent,
 						reasoningContent: fullReasoningContent || null,
@@ -15696,6 +15728,8 @@ chat.openapi(completions, async (c) => {
 	}
 
 	let json: any;
+	let responseFormatProvider = transportProvider;
+	let envelopeFailure: { type: string; text: string } | undefined;
 	// Upstream body length, used as the log's response size when the provider
 	// sends no Content-Length; re-serializing a multi-MB image response just to
 	// measure it dominated image request CPU.
@@ -15715,81 +15749,7 @@ chat.openapi(completions, async (c) => {
 			// Read the full stream and assemble a non-streaming response.
 			const text = await readBodyWithClientAbort(res.text());
 			upstreamBodyLength = text.length;
-			let content = "";
-			const toolCalls: any[] = [];
-			let finishReason: string | null = null;
-			let usage: any = null;
-			let responseId = "";
-			let model = "";
-			let created = 0;
-
-			for (const payload of bufferedSseData(text)) {
-				try {
-					const chunk = JSON.parse(payload);
-					if (!responseId && chunk.id) {
-						responseId = chunk.id;
-					}
-					if (!model && chunk.model) {
-						model = chunk.model;
-					}
-					if (!created && chunk.created) {
-						created = chunk.created;
-					}
-					const delta = chunk.choices?.[0]?.delta;
-					if (delta?.content) {
-						content += delta.content;
-					}
-					if (delta?.tool_calls) {
-						for (const tc of delta.tool_calls) {
-							const idx = tc.index ?? 0;
-							if (!toolCalls[idx]) {
-								toolCalls[idx] = {
-									id: tc.id ?? "",
-									type: tc.type ?? "function",
-									function: { name: tc.function?.name ?? "", arguments: "" },
-								};
-							} else {
-								if (tc.id) {
-									toolCalls[idx].id = tc.id;
-								}
-								if (tc.function?.name) {
-									toolCalls[idx].function.name = tc.function.name;
-								}
-							}
-							if (tc.function?.arguments) {
-								toolCalls[idx].function.arguments += tc.function.arguments;
-							}
-						}
-					}
-					if (chunk.choices?.[0]?.finish_reason) {
-						finishReason = chunk.choices[0].finish_reason;
-					}
-					if (chunk.usage) {
-						usage = chunk.usage;
-					}
-				} catch {
-					// skip unparseable lines
-				}
-			}
-
-			json = {
-				id: responseId,
-				object: "chat.completion",
-				created,
-				model,
-				choices: [
-					{
-						index: 0,
-						message: {
-							role: "assistant",
-							content: content || null,
-							...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
-						},
-						finish_reason: finishReason ?? "stop",
-					},
-				],
-				...(usage ? { usage } : {}),
-			};
+			json = collapseChatSse(text);
 		} else if (forceImageStreamUpstream && res.body) {
 			// Upstream is openai/azure gpt-image-* and we forced stream=true
 			// to dodge the 122s sync wall. Collapse the SSE back into the
@@ -15957,6 +15917,40 @@ chat.openapi(completions, async (c) => {
 		if (json === null || typeof json !== "object" || Array.isArray(json)) {
 			throw new TypeError("Provider response body must be a JSON object");
 		}
+		if (json.error && !isImageGeneration) {
+			const text = JSON.stringify({ error: json.error });
+			const status = inferStreamingErrorStatusCode(json.error, text);
+			const type = getFinishReasonFromError(status, text);
+			if (
+				type === "content_filter" ||
+				json.error.code === "content_filter" ||
+				json.error.type === "content_filter"
+			) {
+				responseFormatProvider = "openai";
+				json = {
+					id: json.id ?? `chatcmpl-${Date.now()}`,
+					object: "chat.completion",
+					created: Math.floor(Date.now() / 1000),
+					choices: [
+						{
+							index: 0,
+							message: { role: "assistant", content: null },
+							finish_reason: "content_filter",
+						},
+					],
+					usage: json.usage ?? {
+						prompt_tokens: 0,
+						completion_tokens: 0,
+						total_tokens: 0,
+					},
+				};
+			} else {
+				envelopeFailure = { type, text };
+				throw new TypeError(
+					"Provider returned an error instead of a completion",
+				);
+			}
+		}
 	} catch (bodyError) {
 		// Re-throw non-Error values (mirrors the fetch catch above).
 		if (!(bodyError instanceof Error)) {
@@ -15996,6 +15990,7 @@ chat.openapi(completions, async (c) => {
 		// them bubble to the global handler as an unhandled 500.
 		{
 			const isTimeoutBody = isTimeoutError(bodyError);
+			const failureReason = envelopeFailure?.type ?? "upstream_error";
 			const errorMessage = bodyError.message;
 			const bodyReadCause = extractErrorCause(bodyError);
 			logger.warn(
@@ -16009,46 +16004,21 @@ chat.openapi(completions, async (c) => {
 					initialRequestedModel,
 					cause: bodyReadCause,
 					unifiedFinishReason: getUnifiedFinishReason(
-						"upstream_error",
+						failureReason,
 						usedProvider,
 					),
 				},
 			);
 
-			// The provider returned response headers (2xx) but the body read
-			// failed, so the post-loop success attempt was already appended to
-			// `routing` as succeeded. Flip it to a failed attempt and re-derive
-			// routingMetadata so dashboards and stored traces don't show this
-			// provider as green for a request that ultimately errored.
-			const bodyErrorType = isTimeoutBody
-				? "upstream_timeout"
-				: "upstream_error";
-			for (let i = routingAttempts.length - 1; i >= 0; i--) {
-				if (
-					routingAttempts[i].provider === usedProvider &&
-					routingAttempts[i].succeeded
-				) {
-					routingAttempts[i] = buildRoutingAttempt(
-						usedProvider,
-						usedInternalModel,
-						res.status,
-						bodyErrorType,
-						false,
-						{
-							region: usedRegion,
-							apiKeyHash: usedApiKeyHash,
-							credentialSource: currentCredentialSource(),
-							...currentProviderKeyIdentity(),
-							logId: finalLogId,
-						},
-					);
-					break;
-				}
-			}
-			if (routingMetadata) {
-				routingMetadata = withRoutingAttempts(routingMetadata, routingAttempts);
-			}
-
+			const bodyErrorType = isTimeoutBody ? "upstream_timeout" : failureReason;
+			routingAttempts.pop();
+			recordFailedAttempt(
+				routingAttempts,
+				usedProvider,
+				res.status,
+				bodyErrorType,
+				false,
+			);
 			const bodyTimeoutPluginIds = plugins?.map((p) => p.id) ?? [];
 			const baseLogEntry = createLogEntry(
 				requestId,
@@ -16096,7 +16066,7 @@ chat.openapi(completions, async (c) => {
 				responseSize: 0,
 				content: null,
 				reasoningContent: null,
-				finishReason: "upstream_error",
+				finishReason: failureReason,
 				promptTokens: null,
 				completionTokens: null,
 				totalTokens: null,
@@ -16108,7 +16078,7 @@ chat.openapi(completions, async (c) => {
 				errorDetails: {
 					statusCode: res.status,
 					statusText: isTimeoutBody ? "TimeoutError" : bodyError.name,
-					responseText: errorMessage,
+					responseText: envelopeFailure?.text ?? errorMessage,
 					cause: bodyReadCause,
 				},
 				cachedInputCost: null,
@@ -16135,7 +16105,7 @@ chat.openapi(completions, async (c) => {
 								: "Failed to read response from provider",
 							errorMessage,
 						),
-						type: isTimeoutBody ? "upstream_timeout" : "upstream_error",
+						type: bodyErrorType,
 						param: null,
 						code: isTimeoutBody ? "timeout" : "fetch_failed",
 						requestedProvider,
@@ -16144,7 +16114,7 @@ chat.openapi(completions, async (c) => {
 						usedInternalModel,
 					},
 				},
-				isTimeoutBody ? 504 : 502,
+				isTimeoutBody ? 504 : failureReason === "client_error" ? 400 : 502,
 			);
 		}
 	} finally {
@@ -16192,13 +16162,9 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	// Read before parsing and transforming, which canonicalize it in place
-	// (e.g. "abort" -> "upstream_error").
-	const rawFinishReason: unknown = json?.choices?.[0]?.finish_reason;
-
 	// Extract content and token usage based on provider
 	const parsedResponse = parseProviderResponse(
-		transportProvider,
+		responseFormatProvider,
 		usedInternalModel,
 		json,
 		messages,
@@ -16426,37 +16392,38 @@ chat.openapi(completions, async (c) => {
 		zeroInferenceCosts(costs);
 	}
 
-	// Check if the non-streaming response is empty (no content, tokens, or tool
-	// calls). Exclude content filter responses as they are intentionally empty.
-	const isContentFilterResponse = isContentFilterFinishReason(
-		finishReason,
+	const hasEmptyNonStreamingResponse = isEmptyCompletion(
 		transportProvider,
-	);
-	// A length-limit finish reason (e.g. a tiny `max_tokens`) can legitimately
-	// produce no content at all, so an empty response in that case is expected
-	// behavior rather than an upstream error.
-	const isLengthLimitResponse = isLengthLimitFinishReason(
 		finishReason,
-		transportProvider,
-	);
-	const hasEmptyNonStreamingResponse =
-		!!finishReason &&
-		finishReason !== "incomplete" &&
-		!isContentFilterResponse &&
-		!isLengthLimitResponse &&
-		!hasMeaningfulAssistantOutput({
+		{
 			completionTokens: calculatedCompletionTokens,
 			reasoningTokens: calculatedReasoningTokens,
 			content,
+			reasoningContent,
 			toolResults,
 			images: convertedImages,
-		});
+		},
+	);
+	const loggedFinishReason = hasEmptyNonStreamingResponse
+		? "upstream_error"
+		: finishReason;
+	const unifiedFinishReason = getUnifiedFinishReason(
+		loggedFinishReason,
+		transportProvider,
+	);
+	const failedResponse =
+		unifiedFinishReason === "upstream_error" ||
+		unifiedFinishReason === "gateway_error";
+	if (failedResponse) {
+		routingAttempts.pop();
+		recordFailedAttempt(
+			routingAttempts,
+			usedProvider,
+			res.status,
+			unifiedFinishReason,
+			false,
+		);
 
-	// An empty response is recorded as an upstream error and hands the caller
-	// nothing usable, so it is not billed. Computed before
-	// transformResponseToOpenai so the cost echoed back to the client matches
-	// what the log is charged.
-	if (hasEmptyNonStreamingResponse) {
 		zeroInferenceCosts(costs);
 	}
 
@@ -16499,7 +16466,7 @@ chat.openapi(completions, async (c) => {
 		json,
 		content,
 		reasoningContent,
-		finishReason,
+		parsedResponse.firstChoiceFinishReason,
 		costs.promptTokens ?? calculatedPromptTokens,
 		costs.completionTokens ?? calculatedCompletionTokens,
 		(costs.promptTokens ?? calculatedPromptTokens ?? 0) +
@@ -16708,8 +16675,8 @@ chat.openapi(completions, async (c) => {
 
 	await pinSuccessfulFallback({
 		failedProviders: failedProviderIds,
-		finishReason,
-		hasError: hasEmptyNonStreamingResponse,
+		finishReason: loggedFinishReason,
+		hasError: failedResponse,
 	});
 
 	await insertLogEntry({
@@ -16722,13 +16689,8 @@ chat.openapi(completions, async (c) => {
 		responseSize,
 		content: logContent,
 		reasoningContent: reasoningContent,
-		finishReason: hasEmptyNonStreamingResponse
-			? "upstream_error"
-			: finishReason,
-		unifiedFinishReason: getUnifiedFinishReason(
-			hasEmptyNonStreamingResponse ? "upstream_error" : finishReason,
-			transportProvider,
-		),
+		finishReason: loggedFinishReason,
+		unifiedFinishReason,
 		promptTokens: calculatedPromptTokens?.toString() ?? null,
 		completionTokens: calculatedCompletionTokens?.toString() ?? null,
 		totalTokens:
@@ -16741,7 +16703,7 @@ chat.openapi(completions, async (c) => {
 		cacheWriteTokens: cacheCreationTokens?.toString() ?? null,
 		cacheWrite5mTokens: cacheCreation5mTokens?.toString() ?? null,
 		cacheWrite1hTokens: cacheCreation1hTokens?.toString() ?? null,
-		hasError: hasEmptyNonStreamingResponse,
+		hasError: failedResponse,
 		streamed: false,
 		canceled: false,
 		errorDetails: hasEmptyNonStreamingResponse
@@ -16755,7 +16717,7 @@ chat.openapi(completions, async (c) => {
 					finishReason,
 					transportProvider,
 					res.status,
-					typeof rawFinishReason === "string" ? rawFinishReason : finishReason,
+					parsedResponse.rawFinishReason,
 				),
 		inputCost: costs.inputCost,
 		outputCost: costs.outputCost,
@@ -16788,16 +16750,16 @@ chat.openapi(completions, async (c) => {
 		toolChoice: tool_choice,
 	});
 
-	// Report key health for the selected token source
-	// Note: We don't report empty responses as key errors since they're not upstream errors
-	if (envVarName !== undefined) {
-		reportKeySuccess(envVarName, configIndex, usedInternalModel);
-	}
-	if (trackedKeyHealthId) {
-		reportTrackedKeySuccess(trackedKeyHealthId, usedInternalModel);
+	if (!failedResponse) {
+		if (envVarName !== undefined) {
+			reportKeySuccess(envVarName, configIndex, usedInternalModel);
+		}
+		if (trackedKeyHealthId) {
+			reportTrackedKeySuccess(trackedKeyHealthId, usedInternalModel);
+		}
 	}
 
-	if (cachingEnabled && cacheKey && !stream && !hasEmptyNonStreamingResponse) {
+	if (cachingEnabled && cacheKey && !stream && !failedResponse) {
 		await setCache(
 			cacheKey,
 			stripRequestScopedMetadataFromOpenAiResponse(transformedResponse),

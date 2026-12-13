@@ -706,6 +706,11 @@ describe("stats-calculator", () => {
 				{ unifiedFinishReason: "client_error" },
 				{ canceled: true },
 				{ duration: 0 },
+				{
+					duration: 2500,
+					timeToFirstToken: null,
+					routingMetadata: { providerTimingUnavailable: true },
+				},
 			];
 			await db.insert(log).values(
 				samples.map((sample, i) => ({
@@ -727,7 +732,9 @@ describe("stats-calculator", () => {
 				expect(
 					rows.find((row) => row.modelProviderMappingId === "mapping-1"),
 				).toMatchObject({
-					performanceRequestCount: 9,
+					logsCount: 15,
+					totalDuration: 16500,
+					performanceRequestCount: 10,
 					performanceGatewayErrors: 1,
 					performanceUpstreamErrors: 1,
 					effectiveTtftMs: 750,

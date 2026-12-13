@@ -266,6 +266,144 @@ function speechStreamingTests() {
 		});
 		expect(Number(logs[0].outputCost)).toBeGreaterThan(0);
 	});
+	test.each([false, true])(
+		"a saturated speech buffer preserves uptime but omits timing (SSE %s)",
+		async (sse) => {
+			await seed();
+			const audio = "x".repeat(256 * 1024);
+			upstream(
+				new ReadableStream({
+					start(controller) {
+						for (let i = 0; i < 6; i++) {
+							controller.enqueue(encode(sse ? delta(audio) : audio));
+						}
+						if (sse) {
+							controller.enqueue(encode(done));
+						}
+						controller.close();
+					},
+				}),
+				sse,
+			);
+			const response = await speak(
+				sse ? "azure/gpt-4o-mini-tts" : "azure/tts-1",
+			);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect((await response.arrayBuffer()).byteLength).toBe(6 * audio.length);
+			const [entry] = await waitForLogs(1);
+			expect(entry.duration).toBeGreaterThanOrEqual(190);
+			expect(entry).toMatchObject({
+				routingMetadata: { providerTimingUnavailable: true },
+				timeToFirstToken: null,
+				hasError: false,
+				canceled: false,
+				unifiedFinishReason: "completed",
+				responseSize: 6 * audio.length,
+			});
+		},
+	);
+
+	test.each([false, true])(
+		"a binary speech deadline while awaiting delivery is not an upstream timeout (full queue: %s)",
+		async (full) => {
+			await seed();
+			const deadline = new AbortController();
+			vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+			upstream(
+				new ReadableStream({
+					start(controller) {
+						const audio = encode(full ? "x".repeat(256 * 1024) : "sample");
+						for (let i = 0; i < 6; i++) {
+							controller.enqueue(audio);
+						}
+						controller.close();
+					},
+				}),
+				false,
+			);
+			const start = Date.now();
+			const response = await speak("azure/tts-1");
+			const reader = response.body!.getReader();
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			const upstreamElapsed = Date.now() - start;
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			deadline.abort(new DOMException("Delivery deadline", "TimeoutError"));
+			await expect(reader.read()).rejects.toThrow("Delivery deadline");
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				canceled: true,
+				unifiedFinishReason: "canceled",
+				responseSize: 0,
+			});
+			if (full) {
+				expect(entry.duration).toBeGreaterThanOrEqual(190);
+			} else {
+				expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+			}
+			expect(Number(entry.cost)).toBeGreaterThan(0);
+		},
+	);
+
+	test("a delivery deadline after completed audio is not a provider timeout", async () => {
+		await seed();
+		const deadline = new AbortController();
+		vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+		const canceled = vi.fn();
+		upstream(
+			new ReadableStream({
+				start(controller) {
+					controller.enqueue(encode(delta("FIRST") + delta("LAST") + done));
+				},
+				cancel: canceled,
+			}),
+			true,
+		);
+		const start = Date.now();
+		const response = await speak();
+		const reader = response.body!.getReader();
+		await reader.read();
+		await vi.waitFor(() => expect(canceled).toHaveBeenCalledOnce());
+		const upstreamElapsed = Date.now() - start;
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		deadline.abort(new DOMException("Delivery deadline", "TimeoutError"));
+		await expect(reader.read()).rejects.toThrow("Delivery deadline");
+		const [entry] = await waitForLogs(1);
+		expect(entry).toMatchObject({
+			canceled: true,
+			unifiedFinishReason: "canceled",
+			completionTokens: "42",
+		});
+		expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+		expect(Number(entry.outputCost)).toBeGreaterThan(0);
+	});
+
+	test("a speech stream timeout counts as a provider failure", async () => {
+		await seed();
+		let source!: ReadableStreamDefaultController<Uint8Array>;
+		upstream(
+			new ReadableStream({
+				start(controller) {
+					source = controller;
+					controller.enqueue(encode(delta("FIRST")));
+				},
+			}),
+			true,
+		);
+		const response = await speak();
+		const reader = response.body!.getReader();
+		await reader.read();
+		source.error(new DOMException("Speech timed out", "TimeoutError"));
+		await expect(reader.read()).rejects.toThrow("Speech timed out");
+		const [log] = await waitForLogs(1);
+		expect(log).toMatchObject({
+			hasError: true,
+			canceled: false,
+			finishReason: "timeout",
+			unifiedFinishReason: "upstream_error",
+			errorDetails: { statusCode: 504 },
+		});
+	});
+
 	test("records truncated native usage as failed, estimated accounting", async () => {
 		await seed();
 		let source!: ReadableStreamDefaultController<Uint8Array>;
