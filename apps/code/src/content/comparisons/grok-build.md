@@ -43,6 +43,8 @@ faqs:
     answer: "Yes, for compatible desktop chat requests on a plan that supports your own key. It doesn't replace Tab completion. Teams and Enterprise may still pay a token fee."
 ---
 
+<span id="cursor-pricing-has-more-than-one-usage-pool" class="block scroll-mt-20"></span>
+
 ## What changed for Cursor users?
 
 [Cursor became Grok Build](https://grok.com/news/cursor-is-now-grok-build) on November 30, 2026. You can keep your existing editor, sessions and legacy subscription. Don't use an old Cursor Pro quote to estimate the cost of a new seat: the table above uses [The X Subscription](https://docs.grok.com/x-subscription/pricing).
@@ -51,11 +53,15 @@ Paid plans on The X Subscription share a weekly allowance for first-party models
 
 On The X Subscription, set a [monthly additional usage limit](https://docs.grok.com/build/agents-window/help/account-and-billing/overages) to cap paid usage, including third-party models. Extra usage pauses at the limit even if prepaid credit remains. Enforcement can lag, so a small overrun is possible.
 
+<span id="what-a-custom-key-replaces" class="block scroll-mt-20"></span>
+
 ## What does a custom key cover?
 
 Follow the [Grok Build setup guide](https://llmgateway.io/guides/grok-build) to route supported desktop chat through DevPass. An individual account doesn't draw on Grok Build's included usage for those requests. Tab completion still runs on Grok Build, and [custom keys](https://docs.grok.com/build/agents-window/help/models-and-usage/api-keys) pass through its servers.
 
 Teams and Enterprise can also pay the [Grok Build Token Rate](https://docs.grok.com/x-subscription/cursor-token-rate) of **$0.25 per million eligible tokens**, including cached tokens, even with their own key. Individual accounts don't pay that charge.
+
+<span id="devpass-pricing-and-limits" class="block scroll-mt-20"></span>
 
 ## Compare the same workload
 

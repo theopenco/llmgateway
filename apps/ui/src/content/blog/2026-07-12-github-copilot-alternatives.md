@@ -82,6 +82,8 @@ Four questions separate the options fast:
 
 <BlogCta variant="devpass" location="mid_article" />
 
+<span id="2-cursor" class="block scroll-mt-20"></span>
+
 ## 2. Grok Build (formerly Cursor)
 
 **For developers who want the editor and agents together.**
