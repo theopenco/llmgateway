@@ -1,6 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { execFileSync } from "node:child_process";
 
-import publishedSlugs from "@/lib/published-model-comparisons.json";
+import { expect, test } from "@playwright/test";
 
 import type { Page } from "@playwright/test";
 
@@ -178,6 +178,13 @@ test.describe("Search indexing", () => {
 				),
 			);
 		expect(featured.length).toBeGreaterThan(0);
+		const publishedSlugs = JSON.parse(
+			execFileSync(
+				"git",
+				["show", "HEAD:apps/ui/src/lib/published-model-comparisons.json"],
+				{ encoding: "utf8" },
+			),
+		) as string[];
 		expect(publishedSlugs).toEqual(expect.arrayContaining(featured));
 		const [first, ...others] = Array.from(
 			new Set(featured.flatMap((slug) => slug.split("-vs-"))),
