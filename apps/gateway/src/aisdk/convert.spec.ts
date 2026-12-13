@@ -925,3 +925,35 @@ test.each([false, true])(
 		}
 	},
 );
+
+test.each(["auto", "none"] as const)(
+	"respects toolChoice %s with gateway search options",
+	(type) => {
+		const gatewayOptions = {
+			web_search: true,
+			web_search_options: { search_context_size: "high" },
+			tools: [{ type: "web_search" }],
+			tool_choice: "required",
+			routing: "price",
+		};
+		const { body } = buildChatRequest({
+			options: {
+				prompt: [{ role: "user", content: "hi" }],
+				toolChoice: { type },
+				providerOptions: { llmgateway: gatewayOptions },
+			},
+			modelId: "openai/gpt-4o-mini",
+			specVersion: 4,
+			stream: true,
+		});
+		if (type === "auto") {
+			expect(body).toMatchObject(gatewayOptions);
+		} else {
+			expect(body.routing).toBe("price");
+			expect(body.web_search).toBeUndefined();
+			expect(body.web_search_options).toBeUndefined();
+			expect(body.tools).toBeUndefined();
+			expect(body.tool_choice).toBeUndefined();
+		}
+	},
+);
