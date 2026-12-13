@@ -21,10 +21,10 @@ import {
 	featuredComparisonsForModel,
 	formatReleaseDate,
 	formatUsd,
-	isFeaturedComparison,
 	parseComparisonSlug,
 	workloadCost,
 	type ComparisonModel,
+	indexableComparisonSlugs,
 } from "@/lib/model-comparisons";
 import { buildFaqSchema } from "@/lib/model-faq";
 import { pageTitle } from "@/lib/page-title";
@@ -464,7 +464,7 @@ export async function generateMetadata({
 		title: pageTitle(title),
 		description,
 		alternates: { canonical },
-		robots: isFeaturedComparison(canonicalSlug)
+		robots: indexableComparisonSlugs.has(canonicalSlug)
 			? undefined
 			: { index: false, follow: true },
 		openGraph: { title, description, type: "website", url: canonical },
