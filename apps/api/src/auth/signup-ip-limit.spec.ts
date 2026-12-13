@@ -6,17 +6,31 @@ import { randomInt } from "@llmgateway/shared/random";
 import {
 	apiAuth,
 	getSignupAccountsPerIpLimit,
-	isSelfServeSignupMethod,
 	redisClient,
+	SIGNUP_IP_LIMIT_ERROR_CODE,
 } from "./config.js";
+import {
+	isSelfServeSignupMethod,
+	resolveSignupMethod,
+} from "./signup-method.js";
 
-// Hoisted above the imports: the auth config names the header at module load.
+// Hoisted above the imports: the auth config names the header and registers
+// the social providers at module load.
 vi.hoisted(() => {
 	process.env.CLIENT_IP_HEADER = "X-Client-Ip";
+	process.env.GITHUB_CLIENT_ID ??= "test-github-client";
+	process.env.GITHUB_CLIENT_SECRET ??= "test-github-secret";
 });
 
 const created: string[] = [];
 const ip = `198.51.100.${randomInt(1, 254)}`;
+const counterKey = (bucket: string) => `signup_accounts_per_ip:${bucket}`;
+
+function newEmail() {
+	const email = `test-ip-limit-${Date.now()}-${randomInt(1, 1_000_000)}@example.com`;
+	created.push(email);
+	return email;
+}
 
 /** Clears the separate exponential per-IP sign-up backoff between sign-ups. */
 async function clearBackoff(address: string) {
@@ -26,10 +40,8 @@ async function clearBackoff(address: string) {
 	);
 }
 
-async function signUp(address: string) {
+async function signUp(address: string, email = newEmail()) {
 	await clearBackoff(address);
-	const email = `test-ip-limit-${Date.now()}-${randomInt(1, 1_000_000)}@example.com`;
-	created.push(email);
 	return await apiAuth.handler(
 		new Request("http://localhost:4002/auth/sign-up/email", {
 			method: "POST",
@@ -43,12 +55,90 @@ async function signUp(address: string) {
 	);
 }
 
+function jsonResponse(body: unknown) {
+	return new Response(JSON.stringify(body), {
+		headers: { "Content-Type": "application/json" },
+	});
+}
+
+/**
+ * Runs a GitHub sign-up through the real `/sign-in/social` and
+ * `/callback/github` routes, with GitHub's token and profile endpoints stubbed.
+ */
+async function signUpWithGithub(address: string, email = newEmail()) {
+	vi.stubGlobal(
+		"fetch",
+		vi.fn(async (input: string | URL | Request) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url.startsWith("https://github.com/login/oauth/access_token")) {
+				return jsonResponse({
+					access_token: "test-access-token",
+					token_type: "bearer",
+					scope: "read:user,user:email",
+				});
+			}
+			if (url === "https://api.github.com/user") {
+				return jsonResponse({
+					id: randomInt(1, 1_000_000_000),
+					login: "test-user",
+					name: "Test User",
+					email,
+				});
+			}
+			if (url === "https://api.github.com/user/emails") {
+				return jsonResponse([{ email, primary: true, verified: true }]);
+			}
+			return jsonResponse({});
+		}),
+	);
+
+	const start = await apiAuth.handler(
+		new Request("http://localhost:4002/auth/sign-in/social", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: "http://localhost:3002",
+				"X-Client-Ip": address,
+			},
+			body: JSON.stringify({
+				provider: "github",
+				requestSignUp: true,
+				disableRedirect: true,
+				callbackURL: "http://localhost:3002/dashboard",
+				errorCallbackURL: "http://localhost:3002/signup",
+			}),
+		}),
+	);
+	expect(start.status).toBe(200);
+	const { url } = (await start.json()) as { url: string };
+	const state = new URL(url).searchParams.get("state")!;
+	const cookie = start.headers
+		.getSetCookie()
+		.map((value) => value.split(";")[0])
+		.join("; ");
+
+	return await apiAuth.handler(
+		new Request(
+			`http://localhost:4002/auth/callback/github?code=test-code&state=${encodeURIComponent(state)}`,
+			{ headers: { Cookie: cookie, "X-Client-Ip": address } },
+		),
+	);
+}
+
+async function userExists(email: string) {
+	return (
+		(await db.query.user.findFirst({ where: { email: { eq: email } } })) !==
+		undefined
+	);
+}
+
 beforeEach(async () => {
-	await redisClient.del(`signup_accounts_per_ip:${ip}`);
+	await redisClient.del(counterKey(ip));
 });
 
 afterEach(async () => {
 	vi.unstubAllEnvs();
+	vi.unstubAllGlobals();
 	if (created.length > 0) {
 		await db
 			.delete(tables.user)
@@ -70,12 +160,46 @@ describe("per-IP account creation limit", () => {
 		});
 	});
 
-	test("covers email and social sign-ups, not SSO or SCIM", () => {
-		expect(isSelfServeSignupMethod("email")).toBe(true);
-		expect(isSelfServeSignupMethod("google")).toBe(true);
-		expect(isSelfServeSignupMethod("github")).toBe(true);
-		expect(isSelfServeSignupMethod("sso")).toBe(false);
-		expect(isSelfServeSignupMethod("scim")).toBe(false);
+	test("a blank or invalid setting keeps the default instead of disabling", () => {
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "");
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS", " ");
+		expect(getSignupAccountsPerIpLimit()).toEqual({
+			limit: 3,
+			windowSeconds: 86_400,
+		});
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "many");
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS", "-1");
+		expect(getSignupAccountsPerIpLimit()).toEqual({
+			limit: 3,
+			windowSeconds: 86_400,
+		});
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "2.9");
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS", "0.5");
+		expect(getSignupAccountsPerIpLimit()).toEqual({
+			limit: 2,
+			windowSeconds: 1800,
+		});
+	});
+
+	test("covers every sign-up route except SSO, SCIM and internal creations", () => {
+		for (const path of [
+			"/sign-up/email",
+			"/callback/google",
+			"/callback/github",
+			"/callback/microsoft",
+			// ID-token sign-in creates the user without a callback.
+			"/sign-in/social",
+		]) {
+			expect(isSelfServeSignupMethod(resolveSignupMethod(path))).toBe(true);
+		}
+		for (const path of [
+			"/sso/callback/acme",
+			"/sso/saml2/sp/acs/acme",
+			"/scim/v2/Users",
+			undefined,
+		]) {
+			expect(isSelfServeSignupMethod(resolveSignupMethod(path))).toBe(false);
+		}
 	});
 
 	test("rejects the fourth account from one IP and keeps others open", async () => {
@@ -85,18 +209,16 @@ describe("per-IP account creation limit", () => {
 
 		const blocked = await signUp(ip);
 		expect(blocked.status).toBe(429);
-		expect(JSON.stringify(await blocked.json())).toContain(
+		expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(0);
+		const body = (await blocked.json()) as { code: string; message: string };
+		expect(body.code).toBe(SIGNUP_IP_LIMIT_ERROR_CODE);
+		expect(body.message).toContain(
 			"Too many accounts have been created from your network",
 		);
-		const blockedEmail = created.at(-1)!;
-		expect(
-			await db.query.user.findFirst({
-				where: { email: { eq: blockedEmail } },
-			}),
-		).toBeUndefined();
+		expect(await userExists(created.at(-1)!)).toBe(false);
 
 		const otherIp = `203.0.113.${randomInt(1, 254)}`;
-		await redisClient.del(`signup_accounts_per_ip:${otherIp}`);
+		await redisClient.del(counterKey(otherIp));
 		expect((await signUp(otherIp)).status).toBe(200);
 	});
 
@@ -105,5 +227,57 @@ describe("per-IP account creation limit", () => {
 		for (let i = 0; i < 4; i++) {
 			expect((await signUp(ip)).status).toBe(200);
 		}
+	});
+
+	test("a sign-up for an existing email does not use up the allowance", async () => {
+		const email = newEmail();
+		expect((await signUp(ip, email)).status).toBe(200);
+		expect((await signUp(ip, email)).status).toBe(422);
+		expect(await redisClient.get(counterKey(ip))).toBe("1");
+	});
+
+	test("rejected attempts do not extend the window", async () => {
+		await redisClient.set(counterKey(ip), 3, "EX", 600);
+		expect((await signUp(ip)).status).toBe(429);
+		expect(await redisClient.ttl(counterKey(ip))).toBeLessThanOrEqual(600);
+	});
+
+	test("counts IPv6 addresses per /64", async () => {
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "1");
+		const subnet = `2001:db8:${randomInt(1, 0xffff).toString(16)}:1`;
+		const otherSubnet = `${subnet.slice(0, -1)}2`;
+		await redisClient.del(
+			counterKey(`${subnet}::/64`),
+			counterKey(`${otherSubnet}::/64`),
+		);
+
+		expect((await signUp(`${subnet}::1`)).status).toBe(200);
+		expect((await signUp(`${subnet}:aaaa:bbbb:cccc:dddd`)).status).toBe(429);
+		expect((await signUp(`${otherSubnet}::1`)).status).toBe(200);
+	});
+
+	test("counts a social sign-up on the OAuth callback", async () => {
+		const response = await signUpWithGithub(ip);
+
+		expect(response.status).toBe(302);
+		expect(response.headers.get("Location")).toBe(
+			"http://localhost:3002/dashboard",
+		);
+		expect(await userExists(created.at(-1)!)).toBe(true);
+		expect(await redisClient.get(counterKey(ip))).toBe("1");
+	});
+
+	test("sends a social sign-up over the cap back to the sign-up page", async () => {
+		await redisClient.set(counterKey(ip), 3, "EX", 600);
+
+		const response = await signUpWithGithub(ip);
+
+		expect(response.status).toBe(302);
+		const location = new URL(response.headers.get("Location")!);
+		expect(location.origin + location.pathname).toBe(
+			"http://localhost:3002/signup",
+		);
+		expect(location.searchParams.get("error")).toBe(SIGNUP_IP_LIMIT_ERROR_CODE);
+		expect(await userExists(created.at(-1)!)).toBe(false);
 	});
 });

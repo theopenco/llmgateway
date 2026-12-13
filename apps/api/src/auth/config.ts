@@ -13,7 +13,10 @@ import {
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
-import { resolveSignupMethod } from "@/auth/signup-method.js";
+import {
+	resolveSignupMethod,
+	isSelfServeSignupMethod,
+} from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
@@ -45,6 +48,7 @@ import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import {
 	getClientIpFromHeaders,
 	getClientIpHeaderName,
+	getIpRateLimitBucket,
 } from "@llmgateway/shared/client-ip";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
@@ -328,31 +332,48 @@ export async function recordDailySignInAttempt(
 /**
  * Self-serve accounts one IP may create per window: email sign-ups and social
  * (OAuth) sign-ups. SSO and SCIM provisioning are exempt, since a company's
- * users legitimately arrive from one office address.
+ * users legitimately arrive from one office address. `SIGNUP_ACCOUNTS_PER_IP_LIMIT`
+ * (default 3, 0 disables) and `SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS` (default 24).
  */
 export function getSignupAccountsPerIpLimit(): {
 	limit: number;
 	windowSeconds: number;
 } {
-	const limit = Number(process.env.SIGNUP_ACCOUNTS_PER_IP_LIMIT);
-	const hours = Number(process.env.SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS);
+	const limit = readEnvNumber("SIGNUP_ACCOUNTS_PER_IP_LIMIT");
+	const hours = readEnvNumber("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS");
 	return {
-		limit: Number.isFinite(limit) && limit >= 0 ? limit : 3,
-		windowSeconds: (Number.isFinite(hours) && hours > 0 ? hours : 24) * 60 * 60,
+		limit: limit !== undefined && limit >= 0 ? Math.floor(limit) : 3,
+		// Redis EXPIRE takes whole seconds.
+		windowSeconds: Math.max(
+			1,
+			Math.round((hours !== undefined && hours > 0 ? hours : 24) * 60 * 60),
+		),
 	};
 }
 
-const SELF_SERVE_SIGNUP_METHODS = new Set(["email", "google", "github"]);
-
-export function isSelfServeSignupMethod(method: string): boolean {
-	return SELF_SERVE_SIGNUP_METHODS.has(method);
+// A blank value is an unset variable, not 0: `Number("")` is 0, which would
+// switch the cap off for a deployment that templates the variable empty.
+function readEnvNumber(name: string): number | undefined {
+	const value = process.env[name]?.trim();
+	if (!value) {
+		return undefined;
+	}
+	const parsed = Number(value);
+	return Number.isFinite(parsed) ? parsed : undefined;
 }
+
+/** `?error=` code and JSON `code` of a sign-up rejected by the per-IP cap. */
+export const SIGNUP_IP_LIMIT_ERROR_CODE = "signup_ip_limit";
 
 /**
  * Count one self-serve account creation for `ipAddress` in a fixed window and
  * report whether it is within the per-IP limit. Unlike the exponential sign-up
  * backoff (attempts on /sign-up only), this counts accounts actually being
  * created, including OAuth sign-ups. A limit of 0 disables it.
+ *
+ * IPv6 counts per /64, the smallest block a subscriber controls. The window
+ * starts at the first creation and is not extended by rejected attempts, so
+ * retrying while over the cap cannot lock an address out for longer.
  */
 export async function recordAccountCreationForIp(
 	ipAddress: string,
@@ -365,7 +386,7 @@ export async function recordAccountCreationForIp(
 		const [count, ttl] = (await redisClient.eval(
 			CONSUME_AUTH_RATE_LIMIT,
 			1,
-			`signup_accounts_per_ip:${ipAddress}`,
+			`signup_accounts_per_ip:${getIpRateLimitBucket(ipAddress)}`,
 			String(windowSeconds),
 		)) as [number, number];
 		return {
@@ -727,20 +748,27 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 				user: {
 					create: {
 						// Caps self-serve accounts per client IP and window. Runs
-						// where the user row is created, so email and OAuth sign-ups
-						// are both covered; SSO/SCIM provisioning is exempt.
+						// where the user row is created, so every route that creates
+						// one is covered: the email form, the OAuth callback and an
+						// ID-token sign-in on /sign-in/social. SSO provisioning and
+						// creations outside an auth route are exempt.
 						before: async (
 							_user: unknown,
-							ctx?: { path?: string; headers?: Headers } | null,
+							ctx?: {
+								path?: string;
+								headers?: Headers;
+								request?: Request;
+							} | null,
 						) => {
 							if (
 								process.env.NODE_ENV === "development" ||
-								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path)) ||
-								!ctx?.headers
+								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))
 							) {
 								return;
 							}
-							const ipAddress = getClientIpFromHeaders(ctx.headers);
+							const ipAddress = getClientIpFromHeaders(
+								ctx?.headers ?? ctx?.request?.headers,
+							);
 							if (!ipAddress) {
 								return;
 							}
@@ -748,13 +776,22 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 							if (!result.allowed) {
 								logger.warn("Per-IP account creation limit reached", {
 									ip: ipAddress,
-									path: ctx.path,
+									path: ctx?.path,
 									retryAfterSeconds: result.retryAfterSeconds,
 								});
-								throw new APIError("TOO_MANY_REQUESTS", {
-									message:
-										"Too many accounts have been created from your network recently. Please try again later or contact support.",
-								});
+								// The OAuth callback is a browser navigation: Better Auth
+								// redirects to the page that started the flow with
+								// `?error=<code>` only when the error carries a code, and
+								// answers with bare JSON on the API host otherwise.
+								throw new APIError(
+									"TOO_MANY_REQUESTS",
+									{
+										code: SIGNUP_IP_LIMIT_ERROR_CODE,
+										message:
+											"Too many accounts have been created from your network recently. Please try again later or contact support.",
+									},
+									{ "Retry-After": String(result.retryAfterSeconds) },
+								);
 							}
 						},
 						// Counted here, not in the browser: the client event is lost
