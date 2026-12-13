@@ -6,6 +6,7 @@ import {
 	describe,
 	expect,
 	test,
+	vi,
 } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
@@ -161,6 +162,72 @@ describe("client cancellation logging", () => {
 			signal,
 		});
 	}
+
+	test("includes a delayed success body in non-streaming duration", async () => {
+		const requestId = `timed-body-${crypto.randomUUID()}`;
+		const res = await postChat(
+			`TRIGGER_DELAYED_BODY ${randomToken()}`,
+			new AbortController().signal,
+			requestId,
+		);
+		expect(res.status).toBe(200);
+		await res.text();
+		const entry = await waitForLogByRequestId(requestId);
+		expect(entry.hasError).toBe(false);
+		expect(entry.duration).toBeGreaterThanOrEqual(340);
+	});
+
+	test("counts a streaming buffer overflow as a gateway error", async () => {
+		vi.stubEnv("MAX_STREAMING_BUFFER_MB", "0.00001");
+		try {
+			const requestId = `overflow-${crypto.randomUUID()}`;
+			const res = await postChat(
+				randomToken(),
+				new AbortController().signal,
+				requestId,
+				{ stream: true },
+			);
+			expect(await res.text()).toContain("buffer_overflow");
+			const entry = await waitForLogByRequestId(requestId);
+			expect(entry.hasError).toBe(true);
+			expect(entry.unifiedFinishReason).toBe("gateway_error");
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	}, 15000);
+
+	test("a stop event cannot hide malformed upstream stream data", async () => {
+		const requestId = `bad-sse-${crypto.randomUUID()}`;
+		const res = await postChat(
+			`TRIGGER_BAD_SSE_JSON ${randomToken()}`,
+			new AbortController().signal,
+			requestId,
+			{ stream: true },
+		);
+		expect(await res.text()).toContain("[DONE]");
+		const entry = await waitForLogByRequestId(requestId);
+		expect(entry.hasError).toBe(true);
+		expect(entry.unifiedFinishReason).toBe("upstream_error");
+	});
+
+	test("counts timeout after streaming starts as an upstream error", async () => {
+		vi.stubEnv("AI_STREAMING_TIMEOUT_MS", "1500");
+		try {
+			const requestId = `timed-stream-${crypto.randomUUID()}`;
+			const res = await postChat(
+				`TRIGGER_STALLED_STREAM ${randomToken()}`,
+				new AbortController().signal,
+				requestId,
+				{ stream: true },
+			);
+			expect(await res.text()).toContain("upstream_timeout");
+			const entry = await waitForLogByRequestId(requestId);
+			expect(entry.hasError).toBe(true);
+			expect(entry.unifiedFinishReason).toBe("upstream_error");
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	}, 15000);
 
 	// Wait for this request's canceled log and assert its shape. The long
 	// deadline (well past waitForLogs' 10s default) absorbs slow CI runners and
