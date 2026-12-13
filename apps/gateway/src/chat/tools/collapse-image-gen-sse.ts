@@ -1,3 +1,5 @@
+import { normalizeSseLines } from "./extract-sse-event-data.js";
+
 /**
  * Collapses an OpenAI / Azure image-generation SSE stream into the same
  * non-streaming JSON shape the providers return when stream=false.
@@ -48,13 +50,14 @@ export function collapseImageGenSse(text: string): CollapseImageGenSseResult {
 	let completedSize = 0;
 	let errorEvent: Record<string, unknown> | null = null;
 
-	for (let start = 0; start < text.length;) {
-		let end = text.indexOf("\n", start);
+	const normalized = normalizeSseLines(text);
+	for (let start = 0; start < normalized.length;) {
+		let end = normalized.indexOf("\n", start);
 		if (end === -1) {
-			end = text.length;
+			end = normalized.length;
 		}
-		const isData = text.startsWith("data:", start);
-		const rawLine = isData ? text.slice(start, end) : "";
+		const isData = normalized.startsWith("data:", start);
+		const rawLine = isData ? normalized.slice(start, end) : "";
 		start = end + 1;
 		if (!isData) {
 			continue;

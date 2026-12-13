@@ -70,19 +70,34 @@ function toEvent(
 export function nextSseDataEvent(
 	buffer: string,
 	searchStart: number,
+	onKeepalive?: (end: number) => void,
 ): SseDataEvent | null {
+	let cursor = searchStart;
 	let dataIndex: number;
-	if (searchStart === 0 && buffer.startsWith("data:")) {
-		dataIndex = 0;
-	} else {
-		const newlineDataIndex = buffer.indexOf("\ndata:", searchStart);
-		if (newlineDataIndex === -1) {
-			return null;
+	while (true) {
+		if (cursor === 0 && buffer.startsWith("data:")) {
+			dataIndex = 0;
+		} else {
+			const newlineDataIndex = buffer.indexOf("\ndata:", cursor);
+			if (newlineDataIndex === -1) {
+				return null;
+			}
+			dataIndex = newlineDataIndex + 1;
 		}
-		dataIndex = newlineDataIndex + 1;
+		cursor = dataIndex + 5;
+		while (
+			buffer[cursor] === " " ||
+			buffer[cursor] === "\t" ||
+			buffer[cursor] === "\r"
+		) {
+			cursor++;
+		}
+		if (buffer[cursor] !== "\n") {
+			break;
+		}
+		onKeepalive?.(cursor + 1);
 	}
-
-	const dataStart = dataIndex + 5;
+	const dataStart = cursor;
 	const nextEventIndex = buffer.indexOf("\ndata:", dataStart);
 	if (
 		nextEventIndex !== -1 &&

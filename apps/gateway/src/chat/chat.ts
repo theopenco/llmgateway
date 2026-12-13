@@ -12062,12 +12062,19 @@ chat.openapi(completions, async (c) => {
 
 						// Process SSE events from buffer
 						let processedLength = 0;
+						const consumeKeepalive = (end: number) => {
+							processedLength = end;
+						};
 						const bufferCopy = buffer;
 
 						// Look for complete SSE events, handling events at buffer start
 						let searchStart = 0;
 						while (searchStart < bufferCopy.length) {
-							const sseEvent = nextSseDataEvent(bufferCopy, searchStart);
+							const sseEvent = nextSseDataEvent(
+								bufferCopy,
+								searchStart,
+								consumeKeepalive,
+							);
 							if (!sseEvent) {
 								break;
 							}
