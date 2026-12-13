@@ -1,3 +1,5 @@
+import { failedChoiceReason } from "@/lib/upstream-finish-reason.js";
+
 import {
 	billedServerToolUseCount,
 	fromConverseReasoningContent,
@@ -126,6 +128,12 @@ export function parseProviderResponse(
 	}> | null = null;
 	let reasoningContext: string | null = null;
 	let finishReason = null;
+	const failedChoice =
+		json.object === "image.chat.completion.chunk"
+			? null
+			: failedChoiceReason(json.choices);
+	const rawFinishReason: unknown =
+		failedChoice ?? json.choices?.[0]?.finish_reason;
 	let promptTokens = null;
 	let completionTokens = null;
 	let totalTokens = null;
@@ -1689,7 +1697,10 @@ export function parseProviderResponse(
 		messageBeforeToolCalls,
 		messageItems,
 		reasoningContext,
-		finishReason,
+		finishReason: failedChoice ? "upstream_error" : finishReason,
+		firstChoiceFinishReason: finishReason,
+		rawFinishReason:
+			typeof rawFinishReason === "string" ? rawFinishReason : finishReason,
 		promptTokens,
 		completionTokens,
 		totalTokens,

@@ -266,6 +266,33 @@ function speechStreamingTests() {
 		});
 		expect(Number(logs[0].outputCost)).toBeGreaterThan(0);
 	});
+	test("a speech stream timeout counts as a provider failure", async () => {
+		await seed();
+		let source!: ReadableStreamDefaultController<Uint8Array>;
+		upstream(
+			new ReadableStream({
+				start(controller) {
+					source = controller;
+					controller.enqueue(encode(delta("FIRST")));
+				},
+			}),
+			true,
+		);
+		const response = await speak();
+		const reader = response.body!.getReader();
+		await reader.read();
+		source.error(new DOMException("Speech timed out", "TimeoutError"));
+		await expect(reader.read()).rejects.toThrow("Speech timed out");
+		const [log] = await waitForLogs(1);
+		expect(log).toMatchObject({
+			hasError: true,
+			canceled: false,
+			finishReason: "timeout",
+			unifiedFinishReason: "upstream_error",
+			errorDetails: { statusCode: 504 },
+		});
+	});
+
 	test("records truncated native usage as failed, estimated accounting", async () => {
 		await seed();
 		let source!: ReadableStreamDefaultController<Uint8Array>;

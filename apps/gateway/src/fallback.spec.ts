@@ -1095,6 +1095,186 @@ describe("fallback and error status code handling", () => {
 		});
 	});
 
+	describe("provider measurements", () => {
+		afterEach(() => vi.restoreAllMocks());
+
+		function complete(
+			upstream: Response,
+			options: Record<string, unknown> = {},
+		) {
+			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(upstream);
+			return app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"X-No-Fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "openai/gpt-4o-mini",
+					messages: [{ role: "user", content: "Say hello" }],
+					...options,
+				}),
+			});
+		}
+
+		function chunk(
+			delta: Record<string, string>,
+			reason: string | null = null,
+			index = 0,
+		) {
+			return `data: ${JSON.stringify({ id: "chatcmpl-test", object: "chat.completion.chunk", choices: [{ index, delta, finish_reason: reason }] })}\n\n`;
+		}
+
+		test("a slow reader does not delay provider content or reasoning timestamps", async () => {
+			await setupMultiProviderKeys();
+			const chunks = [
+				chunk({ role: "assistant" }),
+				chunk({ reasoning: "Thinking" }),
+				chunk({ content: "Hi" }) + chunk({}, "stop") + "data: [DONE]\n\n",
+			];
+			let finish!: () => void;
+			const delivered = new Promise<void>((resolve) => {
+				finish = resolve;
+			});
+			const upstream = new Response(
+				new ReadableStream({
+					pull(controller) {
+						const next = chunks.shift();
+						if (next) {
+							controller.enqueue(new TextEncoder().encode(next));
+						} else {
+							controller.close();
+							finish();
+						}
+					},
+				}),
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+			const start = Date.now();
+			const response = await complete(upstream, {
+				model: "glm-4.7",
+				stream: true,
+			});
+			await delivered;
+			const upstreamElapsed = Date.now() - start;
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			expect(await response.text()).toContain("Hi");
+			const [entry] = await waitForLogs(1);
+			expect(entry.hasError).toBe(false);
+			expect(entry.timeToFirstReasoningToken).toBeLessThanOrEqual(
+				upstreamElapsed,
+			);
+			expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
+			expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+		});
+
+		test.each([
+			["abort", chunk({}, "abort", 1)],
+			["upstream_error", chunk({}, "upstream_error", 1)],
+			["normalized error", 'data: {"finish_reason":"error"}\n\n'],
+		])(
+			"a streamed %s is terminal before another choice stops",
+			async (_reason, failure) => {
+				await setupKeys();
+				const upstream = new Response(
+					chunk({ content: "partial" }) +
+						failure +
+						chunk({}, "stop") +
+						"data: [DONE]\n\n",
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+				const response = await complete(upstream, { stream: true, n: 2 });
+				const body = await response.text();
+				expect(body).toContain("partial");
+				expect(body).toContain("event: error");
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					canceled: false,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+			},
+		);
+
+		test.each(["error", "abort", "upstream_error"])(
+			"a buffered %s on a later choice fails the request, not choice zero",
+			async (reason) => {
+				await setupKeys();
+				const response = await complete(
+					Response.json({
+						choices: ["stop", reason].map((finish_reason, index) => ({
+							index,
+							message: { role: "assistant", content: "Hi" },
+							finish_reason,
+						})),
+					}),
+					{ n: 2 },
+				);
+				expect(await response.json()).toMatchObject({
+					choices: [{ finish_reason: "stop" }, { index: 1 }],
+				});
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+					errorDetails: { statusText: `finish_reason: ${reason}` },
+				});
+				expect(entry.routingMetadata?.routing?.at(-1)).toMatchObject({
+					succeeded: false,
+					logId: entry.id,
+				});
+			},
+		);
+
+		test("an HTTP 200 error object is not a completion", async () => {
+			await setupKeys();
+			const response = await complete(
+				Response.json({
+					error: { message: "No capacity", type: "server_error" },
+				}),
+			);
+			expect(response.status).toBe(502);
+			expect(await response.json()).toMatchObject({
+				error: { type: "upstream_error" },
+			});
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+			expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+		});
+
+		test.each([null, "Hi"])(
+			"no finish reason with content %s",
+			async (content) => {
+				await setupKeys();
+				const response = await complete(
+					Response.json({
+						choices: [
+							{
+								index: 0,
+								message: { role: "assistant", content },
+								finish_reason: null,
+							},
+						],
+					}),
+				);
+				await response.text();
+				const [entry] = await waitForLogs(1);
+				expect(entry.hasError).toBe(content === null);
+				if (content === null) {
+					expect(entry.unifiedFinishReason).toBe("upstream_error");
+					expect(Number(entry.cost)).toBe(0);
+				}
+			},
+		);
+	});
+
 	describe("streaming error handling", () => {
 		test("a second choice stopping cannot hide an explicit upstream error", async () => {
 			await setupSingleProviderWithMultipleKeys("openai");
