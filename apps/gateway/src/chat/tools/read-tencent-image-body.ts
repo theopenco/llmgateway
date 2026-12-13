@@ -1,3 +1,5 @@
+import { bufferedSseData } from "./extract-sse-event-data.js";
+
 /**
  * TokenHub's Hy Image API documents a single JSON body but describes its
  * frames as SSE deltas, with the image in the last frame. Accept both: a
@@ -19,13 +21,8 @@ export function readTencentImageBody(text: string): unknown {
 
 	let last: TencentImageFrame | null = null;
 	let result: TencentImageFrame | null = null;
-	for (const rawLine of trimmed.split("\n")) {
-		const line = rawLine.trim();
-		if (!line.startsWith("data:")) {
-			continue;
-		}
-		const data = line.slice(5).trim();
-		if (!data || data === "[DONE]") {
+	for (const data of bufferedSseData(trimmed)) {
+		if (data === "[DONE]") {
 			continue;
 		}
 		const frame = JSON.parse(data) as TencentImageFrame;

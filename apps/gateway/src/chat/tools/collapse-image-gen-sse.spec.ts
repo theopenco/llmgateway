@@ -197,6 +197,14 @@ describe("collapseImageGenSse", () => {
 		);
 	});
 
+	test("joins completed image data fields without including comments", () => {
+		const text =
+			'data:{"type":"image_edit.completed",\r:ping\rdata:"b64_json":"OK"}\r\r';
+		expect(collapseImageGenSse(text)).toMatchObject({
+			json: { data: [{ b64_json: "OK" }] },
+		});
+	});
+
 	test("ignores [DONE] sentinel and unparseable lines", () => {
 		const text = [
 			"data: not-json",

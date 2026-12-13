@@ -137,6 +137,34 @@ describe("tencent hy image generation", () => {
 		expect(Number(log.cost)).toBeCloseTo(0.032, 10);
 	});
 
+	test("returns the Tencent image and bills its trailing CR-only usage frame", async () => {
+		const { usage, tokenhub_usage, ...image } = await respond().json();
+		const body = [
+			"data:{}",
+			"",
+			"data:" + JSON.stringify(image),
+			"",
+			":ping",
+			"data:" + JSON.stringify({ usage, tokenhub_usage }),
+			"",
+			"data:[DONE]",
+			"",
+			"",
+		].join("\r");
+		respond = () =>
+			new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+		const { res, requestId } = await generate();
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.choices[0].message.images[0].image_url.url).toBe(
+			"data:image/png;base64," + imageBase64,
+		);
+		const log = await waitForLogByRequestId(requestId);
+		expect(log.hasError).toBe(false);
+		expect(Number(log.completionTokens)).toBe(20000);
+		expect(Number(log.cost)).toBeCloseTo(0.032, 10);
+	});
+
 	test("accepts an SSE body", async () => {
 		const frame = await respond().text();
 		respond = () =>

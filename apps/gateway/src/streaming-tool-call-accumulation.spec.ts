@@ -148,6 +148,36 @@ describe("streaming tool-call accumulation", () => {
 		expect(tokens.filter(Boolean)).toEqual(["first-token", "second-token"]);
 	});
 
+	it.each(["multiline JSON", "comments after DONE"])(
+		"keeps content and cost for %s",
+		async (kind) => {
+			await addProviderKey("openai");
+			const chunk = openAiChunk({ content: "nested-token" }, "stop");
+			const body = openAiSse([chunk, OPENAI_USAGE_CHUNK]);
+			mockUpstream("text/event-stream", () =>
+				kind === "multiline JSON"
+					? body
+							.replaceAll('"choices":', '"choices":\n: ping\ndata:')
+							.replace('"usage":', '"usage":\ndata: ')
+					: body.replace(
+							"data: [DONE]\n\n",
+							"data:[DONE]\n\n:ping\n\ndata:\n\n",
+						),
+			);
+			const events = extractSseEventData(
+				await streamChat("openai/gpt-4o-mini"),
+			);
+			expect(
+				events.filter((event) => event.includes("nested-token")),
+			).toHaveLength(1);
+			expect(events.filter((event) => event === "[DONE]")).toHaveLength(1);
+			const [log] = await waitForLogs(1);
+			expect(log.hasError).toBe(false);
+			expect(Number(log.completionTokens)).toBe(8);
+			expect(Number(log.cost)).toBeGreaterThan(0);
+		},
+	);
+
 	it("keeps usage billable when the provider sends an empty data keepalive", async () => {
 		await addProviderKey("openai");
 		mockUpstream(

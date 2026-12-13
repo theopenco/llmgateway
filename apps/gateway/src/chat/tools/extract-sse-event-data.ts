@@ -22,20 +22,36 @@ export function createSseLineNormalizer() {
 export function extractSseEventData(buffer: string): string[] {
 	const completeEvents = normalizeSseLines(buffer).split("\n\n");
 	completeEvents.pop();
+	return completeEvents.map(sseFrameData).filter(Boolean);
+}
 
-	const payloads: string[] = [];
-	for (const eventChunk of completeEvents) {
-		const eventData = eventChunk
-			.split("\n")
-			.filter((line) => line.startsWith("data:"))
-			.map((line) => line.slice(5).trimStart())
-			.join("\n")
-			.trim();
-
-		if (eventData.length > 0) {
-			payloads.push(eventData);
-		}
+export function sseFrameData(frame: string): string {
+	if (!frame.includes("\n")) {
+		return frame.startsWith("data:") ? frame.slice(5).trim() : "";
 	}
+	return frame
+		.split("\n")
+		.filter((line) => line.startsWith("data:"))
+		.map((line) => line.slice(5).trimStart())
+		.join("\n")
+		.trim();
+}
 
-	return payloads;
+export function* bufferedSseData(text: string) {
+	for (const frame of normalizeSseLines(text).split("\n\n")) {
+		const data = sseFrameData(frame);
+		if (!data) {
+			continue;
+		}
+		if (data.includes("\n")) {
+			try {
+				JSON.parse(data);
+			} catch {
+				// Some providers separate complete JSON records with a single newline.
+				yield* data.split("\n").filter(Boolean);
+				continue;
+			}
+		}
+		yield data;
+	}
 }

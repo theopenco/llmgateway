@@ -5,7 +5,7 @@ import { detectCodingAgentFromUserAgent } from "@/chat/tools/detect-coding-agent
 import {
 	extractSseEventData,
 	createSseLineNormalizer,
-	normalizeSseLines,
+	bufferedSseData,
 } from "@/chat/tools/extract-sse-event-data.js";
 import { applyPinnedDefaultRegions } from "@/chat/tools/pin-default-regions.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
@@ -15848,7 +15848,6 @@ chat.openapi(completions, async (c) => {
 			// Read the full stream and assemble a non-streaming response.
 			const text = await readBodyWithClientAbort(res.text());
 			upstreamBodyLength = text.length;
-			const lines = normalizeSseLines(text).split("\n");
 			let content = "";
 			const toolCalls: any[] = [];
 			let finishReason: string | null = null;
@@ -15857,12 +15856,8 @@ chat.openapi(completions, async (c) => {
 			let model = "";
 			let created = 0;
 
-			for (const line of lines) {
-				if (!line.startsWith("data:")) {
-					continue;
-				}
-				const payload = line.slice(5).trim();
-				if (!payload || payload === "[DONE]") {
+			for (const payload of bufferedSseData(text)) {
+				if (payload === "[DONE]") {
 					continue;
 				}
 				try {

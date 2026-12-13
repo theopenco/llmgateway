@@ -6,6 +6,11 @@ import { z } from "zod";
 import { createLogEntry } from "@/chat/tools/create-log-entry.js";
 import { extractContent } from "@/chat/tools/extract-content.js";
 import { extractReasoning } from "@/chat/tools/extract-reasoning.js";
+import {
+	bufferedSseData,
+	sseFrameData,
+	createSseLineNormalizer,
+} from "@/chat/tools/extract-sse-event-data.js";
 import { extractTokenUsage } from "@/chat/tools/extract-token-usage.js";
 import { extractToolCalls } from "@/chat/tools/extract-tool-calls.js";
 import { parseTrailingUpstreamError } from "@/chat/tools/parse-trailing-upstream-error.js";
@@ -181,13 +186,13 @@ export function airsideInferenceUsage(
 	let contentText = "";
 	let reasoningText = "";
 	const frames = contentType.includes("text/event-stream")
-		? text
-				.split(/\r?\n/)
-				.filter((line) => line.startsWith("data:"))
-				.map((line) => line.slice(5).trim())
-				.filter((line) => line && line !== "[DONE]")
+		? bufferedSseData(text)
 		: [text];
+
 	for (const frame of frames) {
+		if (frame === "[DONE]") {
+			continue;
+		}
 		let data: unknown;
 		try {
 			data = JSON.parse(frame);
@@ -775,6 +780,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	return streamSSE(c, async (stream) => {
 		const reader = response.body!.getReader();
 		const decoder = new TextDecoder();
+		const normalize = createSseLineNormalizer();
 		let buffer = "";
 		const toolIndices = new Set<number>();
 		const toolSearchState: AnthropicToolSearchState = new Map();
@@ -838,11 +844,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				});
 				return;
 			}
-			const data = safe
-				.split(/\r?\n/)
-				.filter((line) => line.startsWith("data:"))
-				.map((line) => line.slice(5).trim())
-				.join("\n");
+			const data = sseFrameData(safe);
 			if (!data || data === "[DONE]") {
 				return;
 			}
@@ -892,17 +894,17 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 					break;
 				}
 				responseSize += value.byteLength;
-				buffer += decoder.decode(value, { stream: true });
+				buffer += normalize(decoder.decode(value, { stream: true }));
 
-				let boundary = /\r?\n\r?\n/.exec(buffer);
-				while (boundary) {
-					const frame = buffer.slice(0, boundary.index);
+				let boundary = buffer.indexOf("\n\n");
+				while (boundary !== -1) {
+					const frame = buffer.slice(0, boundary);
 					if (Buffer.byteLength(frame) > 1024 * 1024) {
 						throw new AirsideInferenceInfrastructureFailure();
 					}
-					buffer = buffer.slice(boundary.index + boundary[0].length);
+					buffer = buffer.slice(boundary + 2);
 					await emit(frame);
-					boundary = /\r?\n\r?\n/.exec(buffer);
+					boundary = buffer.indexOf("\n\n");
 				}
 				if (Buffer.byteLength(buffer) > 1024 * 1024) {
 					throw new AirsideInferenceInfrastructureFailure();

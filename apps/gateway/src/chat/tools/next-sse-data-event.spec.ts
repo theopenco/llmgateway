@@ -221,9 +221,6 @@ const streams: Record<string, string> = {
 			([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
 		)
 		.join(""),
-	multiLine: 'data: {"a":\n1}\n\ndata: {"b":2}\n\n',
-	multiDataLines: 'data: {"a":\ndata: 1}\n\ndata: {"b":2}\n\n',
-	scalarAndText: 'data: 42\n\ndata: not json\n\ndata: {"ok":true}\n\n',
 	retryField: `data: ${openAiChunk("x")}\nretry: 1000\n\ndata: ${openAiChunk("y")}\n`,
 	noTrailingNewline: `data: ${openAiChunk("tail")}`,
 	large: `data: ${JSON.stringify({ image: "A".repeat(150_000), parts: [{ x: 1 }] })}\n\ndata: ${openAiChunk("after")}\n\n`,
@@ -232,6 +229,30 @@ const streams: Record<string, string> = {
 };
 
 describe("nextSseDataEvent", () => {
+	it("joins data fields only within their frame, even when a read splits a field", () => {
+		const text =
+			'data:{"a":\n: ping\nevent: update\ndata: [1,\ndata:\nid: 3\ndata:2]}\n\ndata:[DONE]\n\n:ping\n\ndata:\n\n';
+		for (let i = 0; i <= text.length; i++) {
+			const events = frame([text.slice(0, i), text.slice(i)], nextSseDataEvent);
+			expect(events.map((e) => e.data)).toEqual([
+				'{"a":\n[1,\n\n2]}',
+				"[DONE]",
+			]);
+		}
+	});
+
+	it("keeps a malformed event separate from the next JSON object", () => {
+		const text = 'data: {"broken":\n\n: ping\n\ndata:{"ok":true}\n\n';
+		expect(frame([text], nextSseDataEvent).map((e) => e.data)).toEqual([
+			'{"broken":',
+			'{"ok":true}',
+		]);
+	});
+
+	it("does not consume incomplete multiline JSON as a parse error", () => {
+		expect(nextSseDataEvent('data: {"a":\ndata: {"b":1}\n', 0)).toBeNull();
+	});
+
 	it("skips empty data keepalives before and between payloads", () => {
 		const keepalive = "data:\n\ndata: \t\n\n";
 		const text =
@@ -256,6 +277,35 @@ describe("nextSseDataEvent", () => {
 				openAiChunk(" world"),
 				"[DONE]",
 			]);
+		}
+	});
+
+	it.each([
+		[
+			"multiline data",
+			'data: {"a":\ndata: 1}\n\ndata: {"b":2}\n\n',
+			['{"a":\n1}', '{"b":2}'],
+		],
+		[
+			"scalar and text",
+			'data: 42\n\ndata: not json\n\ndata: {"ok":true}\n\n',
+			["42", "not json", '{"ok":true}'],
+		],
+		[
+			"consecutive JSON",
+			'data:{"a":1}\ndata:{"b":2}\n\n',
+			['{"a":1}', '{"b":2}'],
+		],
+	] as const)("frames %s consistently across reads", (_, text, expected) => {
+		for (const chunks of [
+			[text],
+			splitEvery(text, 1),
+			splitEvery(text, 7),
+			...Array.from({ length: 20 }, (_, seed) => randomSplits(text, seed)),
+		]) {
+			expect(frame(chunks, nextSseDataEvent).map((e) => e.data)).toEqual(
+				expected,
+			);
 		}
 	});
 
@@ -320,8 +370,16 @@ describe("nextSseDataEvent", () => {
 	});
 
 	it("keeps a JSON value that continues on the next line together", () => {
-		const events = frame([streams.multiLine], nextSseDataEvent);
-		expect(events[0]).toEqual({ data: '{"a":\n1}', end: 15 });
+		const text = 'data: {"a":\n1}\n\ndata: {"b":2}\n\n';
+		const events = frame([text], nextSseDataEvent);
+		expect(
+			frame(splitEvery(text, 1), nextSseDataEvent).map((e) => e.data),
+		).toEqual(['{"a":\n1}', '{"b":2}']);
+		expect(events[0]).toEqual({
+			data: '{"a":\n1}',
+			end: text.indexOf("\n\n"),
+			parsed: { a: 1 },
+		});
 		expect(events[1]).toEqual({ data: '{"b":2}', end: 29, parsed: { b: 2 } });
 	});
 });
