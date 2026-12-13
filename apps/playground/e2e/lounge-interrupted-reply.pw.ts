@@ -165,3 +165,39 @@ test("an open edit cannot start a second reply and survives Stop", async ({
 	await expect(log.getByText("Only the edited reply.")).toBeVisible();
 	await expect(log.locator(".message-item")).toHaveCount(2);
 });
+
+test("a synced draft waits for the slowest comparison panel", async ({
+	page,
+}) => {
+	await page.goto("/?orgId=test-org-id&model=auto,auto&compare=1");
+	const prompts: string[] = [];
+	const held = Promise.withResolvers<string>();
+	await page.route("**/api/chat", async (route) => {
+		const { messages } = route.request().postDataJSON();
+		prompts.push(messages.at(-1).parts[0].text);
+		await route.abort(await held.promise);
+	});
+	const input = page.getByPlaceholder("Message").first();
+	const stop = page.getByRole("button", { name: "Stop", exact: true });
+	const submit = page.getByRole("button", { name: "Submit", exact: true });
+	await input.fill("First question");
+	await input.press("Enter");
+	await expect.poll(() => prompts.length).toBe(2);
+	await stop.first().click();
+	await expect(submit).toBeDisabled();
+	await input.fill("Second question");
+	await input.press("Enter");
+	await stop.click();
+	await expect(submit.first()).toBeEnabled();
+	await expect(input).toHaveValue("Second question");
+	await submit.first().click();
+	await expect
+		.poll(() => prompts)
+		.toEqual([
+			"First question",
+			"First question",
+			"Second question",
+			"Second question",
+		]);
+	held.resolve("aborted");
+});

@@ -2216,15 +2216,22 @@ export const ChatUI = ({
 									</SelectContent>
 								</Select>
 							)}
-							<PromptInputSubmit
-								type={isActive ? "button" : "submit"}
-								aria-label={isActive ? "Stop" : "Submit"}
-								onClick={isActive ? stop : undefined}
-								status={
-									isActive ? "streaming" : ocrPending ? "submitted" : "ready"
-								}
-								disabled={isBusy && !isActive}
-							/>
+							{isActive ? (
+								<PromptInputSubmit
+									type="button"
+									aria-label="Stop"
+									status="streaming"
+									onClick={(event) => {
+										event.preventDefault();
+										stop();
+									}}
+								/>
+							) : (
+								<PromptInputSubmit
+									status={turnPending || ocrPending ? "submitted" : "ready"}
+									disabled={isBusy}
+								/>
+							)}
 						</div>
 					</PromptInputToolbar>
 				</PromptInput>
