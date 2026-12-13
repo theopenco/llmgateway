@@ -870,7 +870,16 @@ internalModels.openapi(getProviderMarksRoute, async (c) => {
 const providerBenchmarkSchema = z.object({
 	providerId: z.string(),
 	providerName: z.string(),
-	logsCount: z.number(),
+	logsCount: z
+		.number()
+		.describe(
+			"Measured attempts used for performance, also the display threshold for older clients",
+		),
+	totalRequests: z
+		.number()
+		.describe(
+			"All requests in the window, including cache hits, cancellations and unmeasured traffic",
+		),
 	errorsCount: z.number(),
 	cachedCount: z.number(),
 	avgTimeToFirstToken: z.number().nullable(),
@@ -935,7 +944,8 @@ internalModels.openapi(modelBenchmarksRoute, async (c) => {
 		({ providerId, providerName, totals, metrics }) => ({
 			providerId,
 			providerName,
-			logsCount: totals.logsCount,
+			logsCount: metrics.requestCount,
+			totalRequests: totals.logsCount,
 			requestCount: metrics.requestCount,
 			errorsCount: metrics.errorsCount,
 			cachedCount: totals.cachedCount,
@@ -995,9 +1005,23 @@ const uptimePointSchema = z.object({
 const uptimeProviderSchema = z.object({
 	providerId: z.string(),
 	providerName: z.string(),
-	logsCount: z.number(),
+	logsCount: z
+		.number()
+		.describe(
+			"Measured attempts used for performance, also the display threshold for older clients",
+		),
+	totalRequests: z
+		.number()
+		.describe(
+			"All requests in the window, including cache hits, cancellations and unmeasured traffic",
+		),
 	errorsCount: z.number(),
-	clientErrorsCount: z.number(),
+	clientErrorsCount: z
+		.number()
+		.describe(
+			"Always zero in the measured sample; older clients subtract this field",
+		),
+	totalClientErrors: z.number(),
 	gatewayErrorsCount: z.number(),
 	upstreamErrorsCount: z.number(),
 	requestCount: z.number(),
@@ -1054,8 +1078,10 @@ internalModels.openapi(modelUptimeRoute, async (c) => {
 			providerId,
 			providerName,
 			...metrics,
-			logsCount: totals.logsCount,
-			clientErrorsCount: totals.clientErrorsCount,
+			logsCount: metrics.requestCount,
+			totalRequests: totals.logsCount,
+			clientErrorsCount: 0,
+			totalClientErrors: totals.clientErrorsCount,
 			gatewayErrorsCount: totals.gatewayErrorsCount,
 			upstreamErrorsCount: totals.upstreamErrorsCount,
 			totalTokens: totals.totalTokens,

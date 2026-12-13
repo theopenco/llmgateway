@@ -177,7 +177,8 @@ describe("public model stats", () => {
 			expect(res.status).toBe(200);
 			const [provider] = (await res.json()).providers;
 			expect(provider).toMatchObject({
-				logsCount: 3500,
+				logsCount: 2500,
+				totalRequests: 3500,
 				requestCount: 2500,
 				errorsCount: 2,
 				uptime: 99.92,
@@ -189,11 +190,14 @@ describe("public model stats", () => {
 				expect(provider.avgTimeToFirstToken).toBe(175);
 			} else {
 				expect(provider).toMatchObject({
+					clientErrorsCount: 0,
+					totalClientErrors: 100,
 					avgTtft: 175,
 					avgDuration: 1250,
 					totalTokens: 225_000,
 				});
 				expect(provider.points.at(-2)).toMatchObject({
+					clientErrorsCount: 100,
 					avgTtft: 400,
 					avgDuration: 2000,
 					cachedCount: 800,
@@ -211,6 +215,7 @@ describe("public model stats", () => {
 		await seedHour("credits", new Date(now - HOUR_MS), {
 			logsCount: 2000,
 			gatewayErrorsCount: 150,
+			clientErrorsCount: 1500,
 			totalTokens: 10_000,
 			totalDuration: 30_000,
 			totalOutputTokens: 1200,
@@ -219,7 +224,8 @@ describe("public model stats", () => {
 			const res = await app.request(`/internal/models/${MODEL_ID}/${endpoint}`);
 			const [provider] = (await res.json()).providers;
 			expect(provider).toMatchObject({
-				logsCount: 2010,
+				logsCount: 10,
+				totalRequests: 2010,
 				requestCount: 10,
 				errorsCount: 1,
 				uptime: 90,
@@ -238,7 +244,7 @@ describe("public model stats", () => {
 		});
 		const res = await app.request(`/internal/models/${MODEL_ID}/uptime`);
 		const [provider] = (await res.json()).providers;
-		expect(provider.logsCount).toBe(14);
+		expect(provider.totalRequests).toBe(14);
 		expect(provider.points.at(-2)).toMatchObject({
 			logsCount: 4,
 			totalTokens: 300,
@@ -351,7 +357,12 @@ describe("public model stats", () => {
 				await seedHour(
 					"credits",
 					new Date(Math.floor(Date.now() / HOUR_MS) * HOUR_MS),
-					{ logsCount: 1, gatewayErrorsCount: 0, totalTokens: 10 },
+					{
+						logsCount: 1,
+						performanceRequestCount: 1,
+						gatewayErrorsCount: 0,
+						totalTokens: 10,
+					},
 				);
 				const historical = await app.request(
 					`/internal/models/${MODEL_ID}/benchmarks`,

@@ -40,7 +40,7 @@ export function ModelBenchmarks({
 
 	const providers = data?.providers ?? [];
 	const arena = data?.arena;
-	const hasProviderData = providers.some((p) => p.logsCount > 0);
+	const hasProviderData = providers.some((p) => p.totalRequests > 0);
 	const hasArenaData = Boolean(arena?.text ?? arena?.code);
 
 	if (isLoading) {
@@ -61,7 +61,7 @@ export function ModelBenchmarks({
 	}
 
 	const sorted = [...providers]
-		.filter((p) => p.logsCount > 0)
+		.filter((p) => p.totalRequests > 0)
 		.sort((a, b) => {
 			if (a.uptime === null && b.uptime === null) {
 				return b.logsCount - a.logsCount;

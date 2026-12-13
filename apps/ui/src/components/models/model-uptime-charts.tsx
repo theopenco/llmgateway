@@ -162,7 +162,7 @@ function ProviderUptimeCard({ provider }: { provider: UptimeProvider }) {
 						icon={Layers}
 						label="Tokens"
 						value={formatCompact(provider.totalTokens)}
-						sub={`${formatCompact(provider.logsCount)} requests`}
+						sub={`${formatCompact(provider.totalRequests ?? provider.logsCount)} requests`}
 					/>
 					<Stat
 						icon={Clock}
@@ -232,7 +232,8 @@ function ProviderUptimeCard({ provider }: { provider: UptimeProvider }) {
 				className="px-2 pb-4 sm:px-6"
 			>
 				{noLatency ||
-				(provider.logsCount === 0 && provider.totalTokens === 0) ? (
+				((provider.totalRequests ?? provider.logsCount) === 0 &&
+					provider.totalTokens === 0) ? (
 					<div className="flex h-[200px] items-center justify-center text-sm text-muted-foreground">
 						{noLatency
 							? "Not enough latency data"
