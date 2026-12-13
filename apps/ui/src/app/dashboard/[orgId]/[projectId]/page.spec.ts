@@ -1,6 +1,8 @@
 import createFetchClient from "openapi-fetch";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
+import { DashboardClient } from "@/components/dashboard/dashboard-client";
+
 import Dashboard from "./page.js";
 
 import type { DehydratedState } from "@tanstack/react-query";
@@ -57,11 +59,14 @@ describe("project dashboard page", () => {
 		getOrganizations.mockResolvedValue(null);
 		apiFetch.mockResolvedValue(jsonResponse(401, { message: "Unauthorized" }));
 
-		const result = await Dashboard(props);
+		const result = (await Dashboard(props)) as ReactElement<
+			Record<string, unknown>
+		>;
 
 		// Streaming it would hand React a promise that rejects once the API
 		// answers 401, which Next.js logs as a server render error.
-		expect(result).toBeNull();
+		expect(result.type).toBe(DashboardClient);
+		expect(result.props).not.toHaveProperty("state");
 	});
 
 	test("streams the pending activity query for a signed-in user", async () => {

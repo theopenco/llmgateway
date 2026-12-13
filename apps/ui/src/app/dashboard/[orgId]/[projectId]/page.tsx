@@ -56,9 +56,11 @@ export default async function Dashboard({
 	// Layouts and pages render in parallel, so this page runs even when the
 	// dashboard layout sends a visitor without a session to /login. Streaming
 	// the prefetch then would hand the browser a query that fails with 401,
-	// which the server logs as an unhandled render error.
+	// which the server logs as an unhandled render error. Without a confirmed
+	// user (signed out, or the lookup failed) skip the streamed prefetch and
+	// let the client fetch the activity itself.
 	if (!userData?.user) {
-		return null;
+		return <DashboardClient />;
 	}
 
 	// Project-scoped "developer" members don't get the project-wide dashboard —
