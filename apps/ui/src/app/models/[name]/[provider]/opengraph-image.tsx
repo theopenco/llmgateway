@@ -54,7 +54,7 @@ function pricing(mapping: ProviderModelMapping, discount?: string) {
 		);
 	}
 	if (Number(mapping.requestPrice) > 0) {
-		prices.push(`${dollars.format(Number(mapping.requestPrice))} / request`);
+		prices.push(`${rate(Number(mapping.requestPrice))} / request`);
 	}
 	const tokenRates =
 		mapping.imageGenerations &&

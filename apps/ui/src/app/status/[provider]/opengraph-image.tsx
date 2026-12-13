@@ -21,7 +21,7 @@ export default async function Image({
 	const { provider } = await params;
 	const Icon = getOgProviderIcon(provider);
 	return await socialCard({
-		eyebrow: "API status",
+		eyebrow: "Uptime & incidents",
 		title: findStatusProvider(provider)?.name ?? "Provider",
 		accent: "API status",
 		art: "chip",
