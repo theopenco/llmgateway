@@ -910,6 +910,55 @@ describe("signed exact Airside inference", () => {
 		},
 	);
 
+	test.each([false, true])(
+		"forwards CR-only frames and logs multiline usage (normalization %s)",
+		async (normalize) => {
+			installUpstream(
+				() =>
+					new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								for (const chunk of [
+									'data:{"id":"fixture","choices":[{"delta":{"content":"first token"}}]}\r',
+									'\rdata:{"id":"fixture","choices":[],\r',
+									'\ndata:"usage":{"prompt_tokens":100,"completion_tokens":20}}\r\rdata:[DONE]\r\r',
+								]) {
+									controller.enqueue(new TextEncoder().encode(chunk));
+								}
+								controller.close();
+							},
+						}),
+						{ headers: { "content-type": "text/event-stream" } },
+					),
+			);
+			const response = await createAirsideGatewayFetch({
+				...payload,
+				responseFormat: normalize ? "openai-chat-completions" : undefined,
+			})(payload.endpoint, {
+				method: "POST",
+				headers: payload.headers,
+				body: JSON.stringify({ ...JSON.parse(payload.body), stream: true }),
+			});
+			const body = await response.text();
+			expect(body).toContain("first token");
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			const log = await waitForLogByRequestId(
+				response.headers.get("x-request-id")!,
+			);
+			expect(log.hasError).toBe(false);
+			expect(log.promptTokens).toBe("100");
+			expect(log.completionTokens).toBe("20");
+		},
+	);
+
+	test("accounts for complete CR-delimited and unterminated multiline frames", () => {
+		const wire =
+			'data:{"usage":{"prompt_tokens":100}}\r\rdata:{"usage":\rdata:{"completion_tokens":20}}';
+		expect(
+			airsideInferenceUsage(wire, "openai", "text/event-stream"),
+		).toMatchObject({ input: 100, output: 20 });
+	});
+
 	test("streams beyond 32MiB of framing with bounded frames and numeric output accounting", async () => {
 		const frame = `data: ${JSON.stringify({ choices: [{ delta: { content: "x" } }], metadata: "m".repeat(300_000) })}\n\n`;
 		const batch = new TextEncoder().encode(frame.repeat(4));

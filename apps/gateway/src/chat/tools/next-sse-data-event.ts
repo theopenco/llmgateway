@@ -1,6 +1,5 @@
+import { sseFrameData } from "./extract-sse-event-data.js";
 import { mightBeCompleteJson } from "./might-be-complete-json.js";
-
-const SSE_FIELD_PATTERN = /^[a-zA-Z_-]+:\s*/;
 
 export interface SseDataEvent {
 	/** Offset of the event's `data:` prefix in the buffer. */
@@ -55,118 +54,61 @@ function toEvent(
 		: { dataIndex, eventEnd, data, hasParsed: true, parsed };
 }
 
-/**
- * Finds the next complete `data:` event in an SSE buffer at or after
- * `searchStart`, or returns null when the rest of the buffer holds no complete
- * event yet. An event ends at the next `\ndata:`, or at a newline when the
- * line is complete JSON or is followed by a blank line or another SSE field
- * (Anthropic sends `event:` lines between events).
- *
- * Like the loop it replaced, a line that is not complete JSON and is followed
- * by more text that is not an SSE field is treated as continuing to the end of
- * the buffer, so the returned data can be incomplete JSON (the caller's parse
- * then fails and logs it). A non-null result is not proof of completeness.
- */
+/** Only dispatch an unterminated event when its JSON is complete. */
 export function nextSseDataEvent(
 	buffer: string,
 	searchStart: number,
 	onKeepalive?: (end: number) => void,
 ): SseDataEvent | null {
 	let cursor = searchStart;
-	let dataIndex: number;
-	while (true) {
-		if (cursor === 0 && buffer.startsWith("data:")) {
-			dataIndex = 0;
-		} else {
-			const newlineDataIndex = buffer.indexOf("\ndata:", cursor);
-			if (newlineDataIndex === -1) {
+	while (cursor < buffer.length) {
+		const end = buffer.indexOf("\n", cursor);
+		if (!buffer.startsWith("data:", cursor)) {
+			if (end === -1) {
 				return null;
 			}
-			dataIndex = newlineDataIndex + 1;
+			if (buffer[cursor] === ":" || end === cursor) {
+				onKeepalive?.(end + 1);
+			}
+			cursor = end + 1;
+			continue;
 		}
-		cursor = dataIndex + 5;
-		while (
-			buffer[cursor] === " " ||
-			buffer[cursor] === "\t" ||
-			buffer[cursor] === "\r"
-		) {
-			cursor++;
+		const lineEnd = end === -1 ? buffer.length : end;
+		const candidate = buffer.slice(cursor + 5, lineEnd).trim();
+		if (!candidate) {
+			if (end === -1) {
+				return null;
+			}
+			onKeepalive?.(end + 1);
+			cursor = end + 1;
+			continue;
 		}
-		if (buffer[cursor] !== "\n") {
-			break;
+		const parsed = parseJsonCandidate(candidate, end === -1);
+		if (parsed !== NOT_PARSED) {
+			return toEvent(cursor, lineEnd, candidate, parsed);
 		}
-		onKeepalive?.(cursor + 1);
-	}
-	const dataStart = cursor;
-	const nextEventIndex = buffer.indexOf("\ndata:", dataStart);
-	if (
-		nextEventIndex !== -1 &&
-		nextEventIndex + "\ndata:".length < buffer.length
-	) {
-		const firstNewline = buffer.indexOf("\n", dataStart);
-		if (firstNewline < nextEventIndex) {
-			// SSE fields may sit between this line and the next event; end at the
-			// first newline when the line is complete JSON.
-			const candidate = buffer.slice(dataStart, firstNewline).trim();
-			const parsed = parseJsonCandidate(candidate, false);
-			if (parsed !== NOT_PARSED) {
-				return toEvent(dataIndex, firstNewline, candidate, parsed);
+		if (end === -1) {
+			return null;
+		}
+		const boundary = buffer.indexOf("\n\n", end);
+		if (end === boundary) {
+			return toEvent(cursor, end, candidate, NOT_PARSED);
+		}
+		const eventEnd = boundary === -1 ? buffer.length : boundary;
+		const frame = buffer.slice(cursor, eventEnd);
+		if (!frame.includes("\ndata:")) {
+			const raw = frame.slice(5).trim();
+			const rawJson = parseJsonCandidate(raw, boundary === -1);
+			if (rawJson !== NOT_PARSED) {
+				return toEvent(cursor, eventEnd, raw, rawJson);
 			}
 		}
-		return toEvent(
-			dataIndex,
-			nextEventIndex,
-			buffer.slice(dataStart, nextEventIndex).trim(),
-			NOT_PARSED,
-		);
-	}
-
-	const newlinePos = buffer.indexOf("\n", dataStart);
-	if (newlinePos === -1) {
-		// No newline yet: complete only if the tail is already valid JSON.
-		if (dataStart >= buffer.length) {
+		const data = sseFrameData(frame);
+		const json = parseJsonCandidate(data, boundary === -1);
+		if (boundary === -1 && json === NOT_PARSED) {
 			return null;
 		}
-		const candidate = buffer.slice(dataStart).trim();
-		const parsed = parseJsonCandidate(candidate, true);
-		if (parsed === NOT_PARSED) {
-			return null;
-		}
-		return toEvent(dataIndex, buffer.length, candidate, parsed);
+		return toEvent(cursor, eventEnd, data, json);
 	}
-
-	const candidate = buffer.slice(dataStart, newlinePos).trim();
-	const parsed = parseJsonCandidate(candidate, false);
-	if (parsed !== NOT_PARSED) {
-		return toEvent(dataIndex, newlinePos, candidate, parsed);
-	}
-	if (newlinePos + 1 >= buffer.length) {
-		// Newline at the end of the buffer: the event may continue.
-		return null;
-	}
-	const rest = buffer.slice(newlinePos + 1);
-	let trimStart = 0;
-	while (trimStart < rest.length && rest[trimStart] === "\n") {
-		trimStart++;
-	}
-	let endsHere: boolean;
-	if (rest.startsWith("\n") || rest.startsWith("data:")) {
-		endsHere = true;
-	} else if (trimStart > 0) {
-		const afterNewlines = rest.substring(trimStart);
-		endsHere =
-			afterNewlines.startsWith("event:") ||
-			afterNewlines.startsWith("id:") ||
-			afterNewlines.startsWith("retry:") ||
-			SSE_FIELD_PATTERN.test(afterNewlines);
-	} else {
-		endsHere = SSE_FIELD_PATTERN.test(rest);
-	}
-	const eventEnd = endsHere ? newlinePos : buffer.length;
-	return toEvent(
-		dataIndex,
-		eventEnd,
-		endsHere ? candidate : buffer.slice(dataStart, eventEnd).trim(),
-		NOT_PARSED,
-	);
+	return null;
 }

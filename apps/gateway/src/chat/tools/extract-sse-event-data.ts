@@ -22,20 +22,60 @@ export function createSseLineNormalizer() {
 export function extractSseEventData(buffer: string): string[] {
 	const completeEvents = normalizeSseLines(buffer).split("\n\n");
 	completeEvents.pop();
+	return completeEvents.map(sseFrameData).filter(Boolean);
+}
 
-	const payloads: string[] = [];
-	for (const eventChunk of completeEvents) {
-		const eventData = eventChunk
-			.split("\n")
-			.filter((line) => line.startsWith("data:"))
-			.map((line) => line.slice(5).trimStart())
-			.join("\n")
-			.trim();
+export function sseFrameData(frame: string): string {
+	if (!frame.includes("\n")) {
+		return frame.startsWith("data:") ? frame.slice(5).trim() : "";
+	}
+	return frame
+		.split("\n")
+		.filter((line) => line.startsWith("data:"))
+		.map((line) => line.slice(5).trimStart())
+		.join("\n")
+		.trim();
+}
 
-		if (eventData.length > 0) {
-			payloads.push(eventData);
+export function* bufferedSseData(text: string) {
+	const fields: string[] = [];
+	for (const line of normalizeSseLines(text).split("\n")) {
+		if (line && !line.startsWith("data:")) {
+			continue;
+		}
+		const value = line.slice(5).trim();
+		const last = fields.at(-1);
+		const nested =
+			last?.endsWith(":") || last?.endsWith("[") || last?.endsWith(",");
+		const startsRecord =
+			!nested && (value.startsWith("{") || value.startsWith("["));
+		if (fields.length && (!line || value === "[DONE]" || startsRecord)) {
+			yield* bufferedPayloads(fields);
+			fields.length = 0;
+		}
+		if (value && value !== "[DONE]") {
+			fields.push(value);
 		}
 	}
+	yield* bufferedPayloads(fields);
+}
 
-	return payloads;
+function bufferedPayloads(fields: string[]): string[] {
+	if (fields.length < 2) {
+		return fields;
+	}
+	const joined = fields.join("\n");
+	const hasStandaloneCandidate = fields.some(
+		(field) =>
+			(field.startsWith("{") && field.endsWith("}")) ||
+			(field.startsWith("[") && field.endsWith("]")),
+	);
+	if (hasStandaloneCandidate) {
+		try {
+			JSON.parse(joined);
+		} catch {
+			return fields;
+		}
+	}
+	return [joined];
 }

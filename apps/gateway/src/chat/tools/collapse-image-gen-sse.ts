@@ -1,4 +1,4 @@
-import { normalizeSseLines } from "./extract-sse-event-data.js";
+import { bufferedSseData } from "./extract-sse-event-data.js";
 
 /**
  * Collapses an OpenAI / Azure image-generation SSE stream into the same
@@ -50,20 +50,8 @@ export function collapseImageGenSse(text: string): CollapseImageGenSseResult {
 	let completedSize = 0;
 	let errorEvent: Record<string, unknown> | null = null;
 
-	const normalized = normalizeSseLines(text);
-	for (let start = 0; start < normalized.length;) {
-		let end = normalized.indexOf("\n", start);
-		if (end === -1) {
-			end = normalized.length;
-		}
-		const isData = normalized.startsWith("data:", start);
-		const rawLine = isData ? normalized.slice(start, end) : "";
-		start = end + 1;
-		if (!isData) {
-			continue;
-		}
-		const payload = rawLine.trimEnd().slice(5).trimStart();
-		if (!payload || payload === "[DONE]" || isPartialImageEvent(payload)) {
+	for (const payload of bufferedSseData(text)) {
+		if (isPartialImageEvent(payload)) {
 			continue;
 		}
 		let parsed: unknown;
