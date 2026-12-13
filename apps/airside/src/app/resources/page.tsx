@@ -20,6 +20,7 @@ export const metadata: Metadata = {
 			"Practical guides and free calculators for inference providers.",
 	},
 	twitter: {
+		card: "summary_large_image",
 		title: "LLM provider guides and free tools",
 		description:
 			"Practical guides and free calculators for inference providers.",
