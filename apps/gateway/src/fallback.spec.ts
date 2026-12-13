@@ -1349,6 +1349,41 @@ describe("fallback and error status code handling", () => {
 			expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
 		});
 
+		test.each([0, 5])(
+			"a DONE sentinel without output is not success even with %i reported tokens",
+			async (count) => {
+				await setupKeys();
+				const usage = {
+					choices: [],
+					usage: {
+						completion_tokens: count,
+						prompt_tokens: 2,
+						total_tokens: 2 + count,
+					},
+				};
+				const response = await complete(
+					new Response(
+						chunk({ role: "assistant" }) +
+							`data: ${JSON.stringify(usage)}\n\ndata: [DONE]\n\n`,
+						{ headers: { "Content-Type": "text/event-stream" } },
+					),
+					{ stream: true },
+				);
+				const body = await response.text();
+				expect(body).toContain("event: error");
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				expect(body.indexOf("event: error")).toBeLessThan(
+					body.indexOf("[DONE]"),
+				);
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(Number(entry.cost)).toBe(0);
+			},
+		);
+
 		test.each([
 			[null, 0],
 			[null, 5],

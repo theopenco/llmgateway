@@ -1599,6 +1599,26 @@ function inferStreamingErrorStatusCode(
 	return 500;
 }
 
+function isEmptyCompletion(
+	provider: Provider,
+	reason: string | null,
+	output: Parameters<typeof hasMeaningfulAssistantOutput>[0] & {
+		reasoningContent?: string | null;
+	},
+) {
+	return (
+		reason !== "incomplete" &&
+		!isContentFilterFinishReason(reason, provider) &&
+		!isLengthLimitFinishReason(reason, provider) &&
+		!output.reasoningContent?.trim() &&
+		!hasMeaningfulAssistantOutput(
+			reason
+				? output
+				: { ...output, completionTokens: null, reasoningTokens: null },
+		)
+	);
+}
+
 interface ProviderStreamTiming {
 	arrivals: WeakMap<Uint8Array, number>;
 	finishedAt?: number;
@@ -11803,7 +11823,7 @@ chat.openapi(completions, async (c) => {
 				let fullReasoningContent = "";
 				let finishReason: string | null = null;
 				let promptTokens = null;
-				let completionTokens = null;
+				let completionTokens: number | null = null;
 				let totalTokens = null;
 				let reasoningTokens: number | null = null;
 				let cachedTokens: number | null = null;
@@ -11853,6 +11873,16 @@ chat.openapi(completions, async (c) => {
 				let sawOpenAiResponsesCompletedStatus = false;
 				let sentDownstreamFinishReasonChunk = false;
 				let handledTerminalProviderEvent = false;
+				const isEmptyStream = () =>
+					imageByteSize === 0 &&
+					isEmptyCompletion(transportProvider, finishReason, {
+						completionTokens,
+						reasoningTokens,
+						content: fullContent,
+						reasoningContent: fullReasoningContent,
+						toolResults: streamingToolCalls,
+						images: null,
+					});
 				let buffer = ""; // Buffer for accumulating partial data across chunks (string for SSE)
 
 				// Per-request decoder: decoding with { stream: true } keeps partial
@@ -12074,6 +12104,10 @@ chat.openapi(completions, async (c) => {
 
 							if (eventData === "[DONE]") {
 								sawUpstreamDoneSentinel = true;
+								if (isEmptyStream()) {
+									shouldTerminateStream = true;
+									break;
+								}
 
 								// Set default finish_reason if not provided by the stream
 								// Some providers (like Novita) don't send finish_reason in streaming chunks
@@ -13544,7 +13578,8 @@ chat.openapi(completions, async (c) => {
 						!canceled &&
 						finishReason === null &&
 						sawOpenAiResponsesDoneEvent &&
-						sawOpenAiResponsesCompletedStatus
+						sawOpenAiResponsesCompletedStatus &&
+						!isEmptyStream()
 					) {
 						sawProviderTerminalEvent = true;
 						finishReason =
@@ -13681,32 +13716,11 @@ chat.openapi(completions, async (c) => {
 						!streamingError &&
 						(failedChoice !== null || isUpstreamFailure(finishReason));
 
-					// Check if the response finished successfully but has no content, tokens, or tool calls
-					// This indicates an empty response which should be marked as an error
-					// Do this check BEFORE sending usage chunks to ensure proper event ordering
-					// Exclude content filter responses as they are intentionally empty.
-					const isContentFilterStreamingResponse = isContentFilterFinishReason(
-						finishReason,
-						transportProvider,
-					);
-					// A length-limit finish reason (e.g. a tiny `max_tokens`) can
-					// legitimately produce no content, so treat an empty response in
-					// that case as expected rather than an upstream error.
-					const isLengthLimitStreamingResponse = isLengthLimitFinishReason(
-						finishReason,
-						transportProvider,
-					);
 					const hasEmptyResponse =
 						!streamingError &&
+						!canceled &&
 						!hasUpstreamErrorFinishReason &&
-						finishReason &&
-						finishReason !== "incomplete" &&
-						!isContentFilterStreamingResponse &&
-						!isLengthLimitStreamingResponse &&
-						(!calculatedCompletionTokens || calculatedCompletionTokens === 0) &&
-						(!calculatedReasoningTokens || calculatedReasoningTokens === 0) &&
-						(!fullContent || fullContent.trim() === "") &&
-						(!streamingToolCalls || streamingToolCalls.length === 0);
+						isEmptyStream();
 
 					// A declared-format search that left no citation or usage counter
 					// in the stream still shows as a prompt larger than the request.
@@ -16352,31 +16366,18 @@ chat.openapi(completions, async (c) => {
 		zeroInferenceCosts(costs);
 	}
 
-	// Check if the non-streaming response is empty (no content, tokens, or tool
-	// calls). Exclude content filter responses as they are intentionally empty.
-	const isContentFilterResponse = isContentFilterFinishReason(
-		finishReason,
+	const hasEmptyNonStreamingResponse = isEmptyCompletion(
 		transportProvider,
-	);
-	// A length-limit finish reason (e.g. a tiny `max_tokens`) can legitimately
-	// produce no content at all, so an empty response in that case is expected
-	// behavior rather than an upstream error.
-	const isLengthLimitResponse = isLengthLimitFinishReason(
 		finishReason,
-		transportProvider,
-	);
-	const hasEmptyNonStreamingResponse =
-		finishReason !== "incomplete" &&
-		!isContentFilterResponse &&
-		!isLengthLimitResponse &&
-		!hasMeaningfulAssistantOutput({
-			completionTokens: finishReason ? calculatedCompletionTokens : null,
-			reasoningTokens:
-				finishReason || reasoningContent ? calculatedReasoningTokens : null,
+		{
+			completionTokens: calculatedCompletionTokens,
+			reasoningTokens: calculatedReasoningTokens,
 			content,
+			reasoningContent,
 			toolResults,
 			images: convertedImages,
-		});
+		},
+	);
 	const loggedFinishReason = hasEmptyNonStreamingResponse
 		? "upstream_error"
 		: finishReason;

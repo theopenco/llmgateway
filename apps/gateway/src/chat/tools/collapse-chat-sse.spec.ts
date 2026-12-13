@@ -28,3 +28,10 @@ it("retains indexed choices, failed finishes and trailing usage on a buffered st
 		usage: { completion_tokens: 5 },
 	});
 });
+
+it("does not infer a stop from usage without output", () => {
+	const response = collapseChatSse(
+		'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}],"usage":{"completion_tokens":5}}\n\ndata: [DONE]\n\n',
+	);
+	expect(response.choices[0].finish_reason).toBeNull();
+});

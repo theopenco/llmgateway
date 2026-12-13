@@ -85,7 +85,11 @@ export function collapseChatSse(text: string) {
 							.map(([, tool]) => tool),
 					}),
 				},
-				finish_reason: choice.finishReason ?? "stop",
+				finish_reason:
+					choice.finishReason ??
+					(choice.content.trim() || choice.reasoning.trim() || choice.tools.size
+						? "stop"
+						: null),
 			})),
 		...(usage ? { usage } : {}),
 		...(error ? { error } : {}),
