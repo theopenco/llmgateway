@@ -44,7 +44,15 @@ export const metadata: Metadata = {
 		locale: "ko_KR",
 		type: "website",
 		siteName: "DevPass by LLM Gateway",
-		images: ["/opengraph.png?v=2"],
+		images: [
+			{
+				url: "/opengraph.png?v=3",
+				width: 1200,
+				height: 630,
+				type: "image/png",
+				alt: "DevPass: AI 코딩 구독",
+			},
+		],
 	},
 	twitter: {
 		card: "summary_large_image",

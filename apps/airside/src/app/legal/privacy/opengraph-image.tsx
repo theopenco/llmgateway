@@ -1,19 +1,17 @@
-import { airsideOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "Airside Supplemental Privacy Notice";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Airside: Privacy notice";
 
-export default function PrivacyOgImage() {
-	return airsideOgImage({
-		eyebrow: "Legal",
-		title: "Airside Supplemental Privacy Notice",
-		subtitle:
-			"What Airside collects from carriers, why, and how long it is kept.",
-		board: [
-			{ flight: "CLAIMS", carrier: "COMPANY EMAIL", status: "VERIFIED" },
-			{ flight: "TRAFFIC", carrier: "AGGREGATED", status: "NO TENANTS" },
-			{ flight: "PROMPTS", carrier: "NEVER SHOWN", status: "SEALED" },
-		],
+export default function Image() {
+	return socialCard({
+		brand: "airside",
+		eyebrow: "Airside · Legal",
+		title: "Privacy",
+		accent: "notice",
+		art: "guides",
 	});
 }

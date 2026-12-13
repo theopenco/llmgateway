@@ -1,5 +1,8 @@
 // Shared icon components for the guides OpenGraph images (index + [slug] routes).
 
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
 import { Terminal } from "lucide-react";
 
 import { MezairIcon } from "@llmgateway/shared/components";
@@ -332,17 +335,6 @@ export const GitHubCopilotIcon = ({ size = 100 }: OgIconProps) => (
 const MezairOgIcon = ({ size = 100 }: OgIconProps) => (
 	<MezairIcon width={size} height={size} />
 );
-
-export const EmpryoIcon = ({ size = 100 }: OgIconProps) => (
-	<img
-		src="https://llmgateway.io/integrations/empryo.png"
-		alt="Empryo"
-		width={size}
-		height={size}
-		style={{ objectFit: "contain" }}
-	/>
-);
-
 export const T3CodeIcon = ({ size = 100 }: OgIconProps) => (
 	<svg
 		xmlns="http://www.w3.org/2000/svg"
@@ -361,7 +353,22 @@ export const T3CodeIcon = ({ size = 100 }: OgIconProps) => (
 	</svg>
 );
 
-export function getIconForGuide(slug: string) {
+export async function getIconForGuide(slug: string) {
+	if (slug === "empryo") {
+		const bytes = await readFile(
+			join(process.cwd(), "public/integrations/empryo.png"),
+		);
+		return function EmpryoIcon({ size }: OgIconProps) {
+			return (
+				<img
+					src={`data:image/png;base64,${bytes.toString("base64")}`}
+					width={size}
+					height={size}
+					alt="Empryo"
+				/>
+			);
+		};
+	}
 	const iconMap: Record<string, (props: OgIconProps) => React.JSX.Element> = {
 		"claude-code": AnthropicIcon,
 		opencode: OpenCodeIcon,
@@ -382,7 +389,7 @@ export function getIconForGuide(slug: string) {
 		"kilo-code": KiloCodeIcon,
 		"devpass-code": DevPassCodeIcon,
 		mezair: MezairOgIcon,
-		empryo: EmpryoIcon,
+
 		reasonix: ({ size }) => <Terminal size={size} color="#ffffff" />,
 		"github-copilot": GitHubCopilotIcon,
 		t3codes: T3CodeIcon,

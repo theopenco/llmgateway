@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Live status and pricing badges";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Live prices and status.";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Free Tool",
-		title: "Live LLM Status & Pricing Badges",
-		subtitle:
-			"Embed measured provider uptime and current model prices in any README or website.",
+	return socialCard({
+		eyebrow: "Embeddable badges",
+		title: "Live prices",
+		accent: "and status.",
+		art: "pricing",
 	});
 }
