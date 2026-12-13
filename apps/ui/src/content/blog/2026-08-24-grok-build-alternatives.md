@@ -30,7 +30,7 @@ New customers choose from [The X Subscription plans](https://docs.grok.com/x-sub
 
 You can set a [monthly limit on paid additional usage](https://docs.grok.com/build/agents-window/help/account-and-billing/overages), including third-party models. The limit is separate from the weekly pool and may take a moment to stop new charges.
 
-Still on Cursor Pro? [Legacy plans](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) have different allowances. Compare your own dashboard with a new plan before you switch.
+Still on Cursor Pro? [Legacy Pro, Pro+ and Ultra plans](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) support custom keys and include a monthly Other Models pool for third-party usage. Compare your own dashboard with a new plan before you switch.
 
 ## Compare nine Grok Build alternatives
 
@@ -48,11 +48,11 @@ Still on Cursor Pro? [Legacy plans](https://docs.grok.com/build/agents-window/he
 
 ## 1. LLM Gateway
 
-We build **LLM Gateway**. It's a way to change the model connection, not a replacement editor. Follow the [Grok Build integration guide](/guides/grok-build) to set a custom OpenAI base URL and key for compatible desktop chat. Test a request in Activity before moving a whole workflow. Tab completion still uses Grok Build.
+We build **LLM Gateway**. It's a way to change the model connection, not a replacement editor. Follow the [Grok Build integration guide](/guides/grok-build) to set a custom OpenAI base URL and key for compatible desktop chat. Check your test request in project Activity for pay as you go, or under Coding Agents in the DevPass dashboard. Tab completion still uses Grok Build.
 
 If you use several coding tools, [DevPass](https://devpass.llmgateway.io) provides a monthly allowance for supported models, with daily limits for all models and weekly limits on premium usage. Compare [DevPass vs Grok Build](https://devpass.llmgateway.io/compare/grok-build) before paying for both. For occasional requests, compare the cost of pay-as-you-go access to the [live catalogue](/models).
 
-<BlogCta variant="devpass" location="mid_article" />
+[Check which models your DevPass key covers](https://devpass.llmgateway.io/coding-models)
 
 ## 2. Devin Desktop (formerly Windsurf)
 
@@ -93,5 +93,3 @@ Run the same bug fix on a clean branch in each tool. Record whether tests pass, 
 - [Connect Grok Build to LLM Gateway](/guides/grok-build)
 - [Compare coding plans](/blog/best-ai-coding-plans)
 - [Try LLM Gateway](https://llmgateway.io/signup)
-
-<BlogCta variant="devpass" location="bottom" />

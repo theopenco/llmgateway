@@ -21,13 +21,13 @@ features:
     competitor: "Weekly pool shared across Grok products on paid plans"
   - label: "Third-party models"
     devpass: "Included for eligible coding models"
-    competitor: "Premium and up, billed separately"
+    competitor: "The X Subscription: billed separately on Premium and up. Legacy Pro, Pro+ and Ultra: monthly Other Models pool."
   - label: "Editor and Tab completion"
     devpass: "Use your existing editor"
     competitor: "Built in"
   - label: "Use your own key"
     devpass: "Use a DevPass key in compatible tools"
-    competitor: "Supported chat models on Premium and up"
+    competitor: "Supported desktop chat on Premium and up with The X Subscription, or legacy Pro, Pro+ and Ultra"
   - label: "Team billing"
     devpass: "One developer per subscription"
     competitor: "$30 / $100 / $200 per seat, plus eligible token charges"
@@ -47,7 +47,7 @@ faqs:
 
 [Cursor became Grok Build](https://grok.com/news/cursor-is-now-grok-build) on November 30, 2026. You can keep your existing editor, sessions and legacy subscription. Don't use an old Cursor Pro quote to estimate the cost of a new seat: the table above uses [The X Subscription](https://docs.grok.com/x-subscription/pricing).
 
-Paid plans share a weekly allowance for first-party models across Grok products. Free and Plus don't support third-party models or your own API key. Premium, Super and Ultra let you use third-party models at API list prices from prepaid credit. [Legacy plans](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) use different monthly allowances.
+Paid plans on The X Subscription share a weekly allowance for first-party models across Grok products. Free and Plus don't support third-party models or your own API key. Premium, Super and Ultra let you use third-party models at API list prices from prepaid credit. [Legacy Pro, Pro+ and Ultra plans](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) include a separate monthly Other Models pool for third-party usage and also support custom keys.
 
 On The X Subscription, set a [monthly additional usage limit](https://docs.grok.com/build/agents-window/help/account-and-billing/overages) to cap paid usage, including third-party models. Extra usage pauses at the limit even if prepaid credit remains. Enforcement can lag, so a small overrun is possible.
 
