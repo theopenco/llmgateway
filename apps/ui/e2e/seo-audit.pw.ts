@@ -31,6 +31,7 @@ test("titles that name the brand do not repeat it and stay in the snippet budget
 		"/open-source",
 		"/about",
 		"/guides/grok-build",
+		"/integrations",
 		`${code}/compare/grok-build`,
 		"/guides/claude-code",
 		"/guides/pi",
@@ -52,13 +53,22 @@ test("Cursor links redirect permanently to Grok Build without losing the query",
 }) => {
 	for (const [from, to] of [
 		["/guides/cursor", "/guides/grok-build"],
+		["/guides/cursor/opengraph-image", "/guides/grok-build/opengraph-image"],
 		["/integrations/cursor", "/guides/grok-build"],
 		["/blog/cursor-alternatives", "/blog/grok-build-alternatives"],
 		["/blog/cursor-alternatives.png", "/blog/grok-build-alternatives.png"],
 		[`${docs}/guides/cursor`, "/guides/grok-build"],
+		[
+			`${docs}/docs-og/guides/cursor/image.png`,
+			"/docs-og/guides/grok-build/image.png",
+		],
 		[`${docs}/guides/cursor.mdx`, "/guides/grok-build.mdx"],
 		[`${docs}/llms.mdx/guides/cursor`, "/llms.mdx/guides/grok-build"],
 		[`${code}/compare/cursor`, "/compare/grok-build"],
+		[
+			`${code}/compare/cursor/opengraph-image`,
+			"/compare/grok-build/opengraph-image",
+		],
 		[`${code}/dashboard/agents/cursor`, "/dashboard/agents/grok-build"],
 	] as const) {
 		const response = await request.get(`${from}?ref=legacy`, {

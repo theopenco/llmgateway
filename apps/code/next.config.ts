@@ -25,6 +25,11 @@ const nextConfig: NextConfig = {
 	async redirects() {
 		return [
 			{
+				source: "/compare/cursor/opengraph-image",
+				destination: "/compare/grok-build/opengraph-image",
+				permanent: true,
+			},
+			{
 				source: "/compare/cursor",
 				destination: "/compare/grok-build",
 				permanent: true,

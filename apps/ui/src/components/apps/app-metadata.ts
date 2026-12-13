@@ -1,4 +1,3 @@
-import { normalizeSourceToAgentId } from "@llmgateway/shared";
 import {
 	AnthropicIcon,
 	MezairIcon,
@@ -217,9 +216,13 @@ export const APP_METADATA: Record<string, AppMetadata> = {
 	},
 };
 
+const renamedSources = new Map([
+	["anvil", "mezair"],
+	["grok-build", "cursor"],
+]);
+
 export function getAppMetadata(source: string): AppMetadata {
-	const known =
-		APP_METADATA[source] ?? APP_METADATA[normalizeSourceToAgentId(source)];
+	const known = APP_METADATA[renamedSources.get(source) ?? source];
 	if (known) {
 		return known;
 	}

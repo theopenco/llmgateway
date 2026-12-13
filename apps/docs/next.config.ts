@@ -62,6 +62,11 @@ const nextConfig: NextConfig = {
 		};
 		return [
 			{
+				source: "/docs-og/guides/cursor/image.png",
+				destination: "/docs-og/guides/grok-build/image.png",
+				permanent: true,
+			},
+			{
 				source: "/guides/cursor",
 				destination: "/guides/grok-build",
 				permanent: true,

@@ -3,6 +3,7 @@ import dynamic from "next/dynamic";
 import { integrations } from "@/components/integrations/integration-cards";
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { JsonLd } from "@/components/seo/json-ld";
+import { pageTitle } from "@/lib/page-title";
 
 const IntegrationCards = dynamic(() =>
 	import("@/components/integrations/integration-cards").then(
@@ -17,7 +18,7 @@ const DESCRIPTION =
 	"Connect LLM Gateway with your favorite tools. Integrate with Claude Code, Grok Build, Cline, n8n, and more.";
 
 export const metadata = {
-	title: TITLE,
+	title: pageTitle(TITLE),
 	description: DESCRIPTION,
 	alternates: { canonical: PAGE_URL },
 	openGraph: {

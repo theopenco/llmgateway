@@ -50,14 +50,14 @@ Four questions separate the options fast:
 
 ## Comparison Table
 
-| Feature                | LLM Gateway                    | Grok Build   | Windsurf   | Claude Code                 | Cline         | Continue      | Aider          | Codex CLI                |
-| ---------------------- | ------------------------------ | ------------ | ---------- | --------------------------- | ------------- | ------------- | -------------- | ------------------------ |
-| **Type**               | Gateway + any agent            | IDE + TUI    | IDE        | Terminal agent              | IDE agent     | IDE + CLI     | Terminal agent | Terminal agent           |
-| **Pricing model**      | Pass-through or flat (DevPass) | Plan + usage | Flat       | Flat plans                  | Free + tokens | Free + tokens | Free + tokens  | Free + tokens            |
-| **Model choice**       | 200+ models, 40+ providers     | Curated      | Curated    | Anthropic (any via gateway) | Any           | Any           | Any            | OpenAI (any via gateway) |
-| **Hard spend caps**    | Yes, per org/project/key       | Pool limit   | Plan limit | Plan limit                  | Via provider  | Via provider  | Via provider   | Via provider             |
-| **Open source**        | Yes (AGPLv3)                   | No           | No         | No                          | Yes           | Yes           | Yes            | Yes                      |
-| **Inline completions** | Via Continue/Cline             | Yes          | Yes        | No                          | Yes           | Yes           | No             | No                       |
+| Feature                | LLM Gateway                    | Grok Build                                           | Windsurf   | Claude Code                 | Cline         | Continue      | Aider          | Codex CLI                |
+| ---------------------- | ------------------------------ | ---------------------------------------------------- | ---------- | --------------------------- | ------------- | ------------- | -------------- | ------------------------ |
+| **Type**               | Gateway + any agent            | IDE + TUI                                            | IDE        | Terminal agent              | IDE agent     | IDE + CLI     | Terminal agent | Terminal agent           |
+| **Pricing model**      | Pass-through or flat (DevPass) | Plan + usage                                         | Flat       | Flat plans                  | Free + tokens | Free + tokens | Free + tokens  | Free + tokens            |
+| **Model choice**       | 200+ models, 40+ providers     | Curated                                              | Curated    | Anthropic (any via gateway) | Any           | Any           | Any            | OpenAI (any via gateway) |
+| **Hard spend caps**    | Yes, per org/project/key       | First-party pool only; third-party usage costs extra | Plan limit | Plan limit                  | Via provider  | Via provider  | Via provider   | Via provider             |
+| **Open source**        | Yes (AGPLv3)                   | No                                                   | No         | No                          | Yes           | Yes           | Yes            | Yes                      |
+| **Inline completions** | Via Continue/Cline             | Yes                                                  | Yes        | No                          | Yes           | Yes           | No             | No                       |
 
 ## 1. LLM Gateway (+ the coding agent of your choice)
 
