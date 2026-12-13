@@ -2,7 +2,11 @@ import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
 import { detectCodingAgentFromUserAgent } from "@/chat/tools/detect-coding-agent.js";
-import { extractSseEventData } from "@/chat/tools/extract-sse-event-data.js";
+import {
+	extractSseEventData,
+	createSseLineNormalizer,
+	normalizeSseLines,
+} from "@/chat/tools/extract-sse-event-data.js";
 import { applyPinnedDefaultRegions } from "@/chat/tools/pin-default-regions.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
@@ -11860,6 +11864,7 @@ chat.openapi(completions, async (c) => {
 				// multibyte state between calls, so it must never be shared across
 				// concurrent streams
 				const streamTextDecoder = new TextDecoder();
+				const normalizeChunk = createSseLineNormalizer();
 				let rawUpstreamData = ""; // Raw data received from upstream provider
 				// Raw upstream chunk that carried a finish_reason signalling an upstream
 				// failure (e.g. "error"), preserved so the log shows the actual provider
@@ -11975,7 +11980,8 @@ chat.openapi(completions, async (c) => {
 							);
 						}
 
-						buffer += chunk;
+						const normalizedChunk = normalizeChunk(chunk);
+						buffer += normalizedChunk;
 						// Collect raw upstream data for logging only in debug mode and within size limit
 						if (debugMode && rawUpstreamData.length < MAX_RAW_DATA_SIZE) {
 							rawUpstreamData += chunk;
@@ -12048,7 +12054,7 @@ chat.openapi(completions, async (c) => {
 						// the event can actually complete.
 						if (
 							buffer.length > SSE_SCAN_SKIP_MIN_BUFFER &&
-							!chunkMayCompleteSseEvent(chunk) &&
+							!chunkMayCompleteSseEvent(normalizedChunk) &&
 							!shouldTerminateStream
 						) {
 							continue;
@@ -12056,12 +12062,19 @@ chat.openapi(completions, async (c) => {
 
 						// Process SSE events from buffer
 						let processedLength = 0;
+						const consumeKeepalive = (end: number) => {
+							processedLength = end;
+						};
 						const bufferCopy = buffer;
 
 						// Look for complete SSE events, handling events at buffer start
 						let searchStart = 0;
 						while (searchStart < bufferCopy.length) {
-							const sseEvent = nextSseDataEvent(bufferCopy, searchStart);
+							const sseEvent = nextSseDataEvent(
+								bufferCopy,
+								searchStart,
+								consumeKeepalive,
+							);
 							if (!sseEvent) {
 								break;
 							}
@@ -15835,7 +15848,7 @@ chat.openapi(completions, async (c) => {
 			// Read the full stream and assemble a non-streaming response.
 			const text = await readBodyWithClientAbort(res.text());
 			upstreamBodyLength = text.length;
-			const lines = text.split("\n");
+			const lines = normalizeSseLines(text).split("\n");
 			let content = "";
 			const toolCalls: any[] = [];
 			let finishReason: string | null = null;
@@ -15845,11 +15858,15 @@ chat.openapi(completions, async (c) => {
 			let created = 0;
 
 			for (const line of lines) {
-				if (!line.startsWith("data: ") || line === "data: [DONE]") {
+				if (!line.startsWith("data:")) {
+					continue;
+				}
+				const payload = line.slice(5).trim();
+				if (!payload || payload === "[DONE]") {
 					continue;
 				}
 				try {
-					const chunk = JSON.parse(line.slice(6));
+					const chunk = JSON.parse(payload);
 					if (!responseId && chunk.id) {
 						responseId = chunk.id;
 					}

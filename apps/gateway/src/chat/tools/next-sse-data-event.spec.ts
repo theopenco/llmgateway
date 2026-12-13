@@ -232,6 +232,33 @@ const streams: Record<string, string> = {
 };
 
 describe("nextSseDataEvent", () => {
+	it("skips empty data keepalives before and between payloads", () => {
+		const keepalive = "data:\n\ndata: \t\n\n";
+		const text =
+			keepalive +
+			`event: message\ndata:${openAiChunk("hello")}\n\n` +
+			keepalive +
+			"data:[DONE]\n\n";
+		expect(nextSseDataEvent(keepalive, 0)).toBeNull();
+		for (const chunks of [[text], splitEvery(text, 1), splitEvery(text, 7)]) {
+			expect(frame(chunks, nextSseDataEvent).map((e) => e.data)).toEqual([
+				openAiChunk("hello"),
+				"[DONE]",
+			]);
+		}
+	});
+
+	it("keeps compact data fields and the terminal sentinel across arbitrary chunk boundaries", () => {
+		const text = `data:${openAiChunk("hello")}\n\nid: 2\ndata: ${openAiChunk(" world")}\n\ndata:[DONE]\n\n`;
+		for (const chunks of [[text], splitEvery(text, 1), splitEvery(text, 7)]) {
+			expect(frame(chunks, nextSseDataEvent).map((e) => e.data)).toEqual([
+				openAiChunk("hello"),
+				openAiChunk(" world"),
+				"[DONE]",
+			]);
+		}
+	});
+
 	for (const [name, text] of Object.entries(streams)) {
 		it(`matches the previous framing for ${name} in one chunk and split`, () => {
 			const splits = [
