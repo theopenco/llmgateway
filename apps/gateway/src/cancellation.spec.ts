@@ -181,12 +181,13 @@ describe("client cancellation logging", () => {
 	}, 15000);
 
 	test.each([
-		"TRIGGER_NO_STREAM_BODY",
-		"TRIGGER_5XX_BODY_HANG",
-		"TRIGGER_5XX_BODY_DROP",
-	])(
-		"logs one upstream failure for %s",
-		async (trigger) => {
+		["TRIGGER_NO_STREAM_BODY", 502, "upstream_error"],
+		["TRIGGER_5XX_BODY_HANG", 500, "upstream_error"],
+		["TRIGGER_5XX_BODY_DROP", 500, "upstream_error"],
+		["TRIGGER_4XX_BODY_DROP", 400, "client_error"],
+	] as const)(
+		"logs one failed attempt for %s",
+		async (trigger, statusCode, reason) => {
 			const requestId = crypto.randomUUID();
 			vi.stubEnv("AI_STREAMING_TIMEOUT_MS", "1000");
 			try {
@@ -203,7 +204,8 @@ describe("client cancellation logging", () => {
 				expect(entry).toMatchObject({
 					hasError: true,
 					canceled: false,
-					unifiedFinishReason: "upstream_error",
+					unifiedFinishReason: reason,
+					errorDetails: { statusCode },
 				});
 				expect(
 					await db.query.log.findMany({

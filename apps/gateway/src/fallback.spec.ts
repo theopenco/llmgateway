@@ -1112,11 +1112,19 @@ describe("fallback and error status code handling", () => {
 				}),
 			});
 			expect(res.status).toBe(200);
-			await res.text();
+			const body = await res.text();
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			expect(body).toContain("event: error");
+			expect(body.indexOf("event: error")).toBeLessThan(body.indexOf("[DONE]"));
 			const [entry] = await waitForLogs(1);
 			expect(entry).toMatchObject({
 				hasError: true,
 				unifiedFinishReason: "upstream_error",
+			});
+			expect(entry.routingMetadata?.routing?.at(-1)).toMatchObject({
+				succeeded: false,
+				error_type: "upstream_error",
+				logId: entry.id,
 			});
 		});
 

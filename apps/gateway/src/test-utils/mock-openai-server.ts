@@ -1117,10 +1117,12 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 	// upstream response is a plain (non-SSE) body in both modes. The trigger
 	// deliberately avoids the "TRIGGER_ERROR" substring so the generic-error
 	// handler above doesn't short-circuit it.
-	const dropErrorBody = hasUserMessageTrigger(
+	const clientError = hasUserMessageTrigger(
 		chatMessages,
-		"TRIGGER_5XX_BODY_DROP",
+		"TRIGGER_4XX_BODY_DROP",
 	);
+	const dropErrorBody =
+		clientError || hasUserMessageTrigger(chatMessages, "TRIGGER_5XX_BODY_DROP");
 	if (
 		dropErrorBody ||
 		hasUserMessageTrigger(chatMessages, "TRIGGER_5XX_BODY_HANG")
@@ -1147,7 +1149,7 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 			},
 		});
 		return new Response(hangingErrorBody, {
-			status: 500,
+			status: clientError ? 400 : 500,
 			headers: { "Content-Type": "application/json" },
 		});
 	}

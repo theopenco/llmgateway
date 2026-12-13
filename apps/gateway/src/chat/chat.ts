@@ -10551,7 +10551,6 @@ chat.openapi(completions, async (c) => {
 						region: usedRegion,
 					});
 
-					let rawErrorResponseText = "";
 					let immediateError: Awaited<
 						ReturnType<typeof inspectImmediateStreamingProviderError>
 					>["immediateError"] = null;
@@ -10666,8 +10665,6 @@ chat.openapi(completions, async (c) => {
 							);
 							res = inspected.response;
 							immediateError = inspected.immediateError;
-						} else {
-							rawErrorResponseText = await readBodyWithClientAbort(res.text());
 						}
 					} catch (error) {
 						res = undefined;
@@ -11097,6 +11094,18 @@ chat.openapi(completions, async (c) => {
 					}
 
 					if (!res.ok) {
+						let rawErrorResponseText: string;
+						try {
+							rawErrorResponseText = await readBodyWithClientAbort(res.text());
+						} catch (error) {
+							if (error instanceof Error && isClientAbortError(error)) {
+								await respondCanceledStreaming();
+								return;
+							}
+							rawErrorResponseText = isTimeoutError(error)
+								? "Timed out reading the error response body"
+								: "Failed to read the error response body";
+						}
 						const errorResponseText = usesAwsBedrockConverse()
 							? extractAwsBedrockHttpError(res, rawErrorResponseText)
 							: rawErrorResponseText;
@@ -12089,6 +12098,10 @@ chat.openapi(completions, async (c) => {
 
 							if (eventData === "[DONE]") {
 								sawUpstreamDoneSentinel = true;
+								if (upstreamErrorChunkRaw !== null) {
+									shouldTerminateStream = true;
+									break;
+								}
 								// Set default finish_reason if not provided by the stream
 								// Some providers (like Novita) don't send finish_reason in streaming chunks
 								if (finishReason === null) {
@@ -14300,6 +14313,41 @@ chat.openapi(completions, async (c) => {
 							? streamingPluginResults
 							: undefined;
 
+					if (
+						typeof streamingError === "object" &&
+						streamingError !== null &&
+						"type" in streamingError &&
+						streamingError.type === "json_parse_error"
+					) {
+						finishReason = "upstream_error";
+					}
+					const unifiedFinishReason = getUnifiedFinishReason(
+						canceled ? "canceled" : finishReason,
+						transportProvider,
+					);
+					if (canceled) {
+						routingAttempts.pop();
+						if (routingMetadata) {
+							routingMetadata = withRoutingAttempts(
+								routingMetadata,
+								routingAttempts,
+							);
+						}
+					} else if (
+						streamingError !== null ||
+						unifiedFinishReason === "upstream_error" ||
+						unifiedFinishReason === "gateway_error"
+					) {
+						routingAttempts.pop();
+						recordFailedAttempt(
+							routingAttempts,
+							usedProvider,
+							res.status,
+							unifiedFinishReason,
+							false,
+						);
+					}
+
 					const baseLogEntry = createLogEntry(
 						requestId,
 						project,
@@ -14378,15 +14426,6 @@ chat.openapi(completions, async (c) => {
 					const streamingErrorResponseTextDetail =
 						getStreamingErrorDetail("responseText");
 
-					if (
-						typeof streamingError === "object" &&
-						streamingError !== null &&
-						"type" in streamingError &&
-						streamingError.type === "json_parse_error"
-					) {
-						finishReason = "upstream_error";
-					}
-
 					await pinSuccessfulFallback({
 						failedProviders: failedProviderIds,
 						finishReason,
@@ -14405,10 +14444,7 @@ chat.openapi(completions, async (c) => {
 						content: fullContent,
 						reasoningContent: fullReasoningContent || null,
 						finishReason: canceled ? "canceled" : finishReason,
-						unifiedFinishReason: getUnifiedFinishReason(
-							canceled ? "canceled" : finishReason,
-							transportProvider,
-						),
+						unifiedFinishReason,
 						promptTokens: shouldIncludeTokensForBilling
 							? (calculatedPromptTokens?.toString() ?? null)
 							: null,
