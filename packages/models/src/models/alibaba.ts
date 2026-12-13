@@ -2343,6 +2343,27 @@ export const alibabaModels = [
 					"reasoning_effort",
 				],
 			},
+			{
+				providerId: "deepinfra",
+				externalId: "Qwen/Qwen4-35B-A3B",
+				inputPrice: "0.06e-6",
+				cachedInputPrice: "0.003e-6",
+				outputPrice: "0.36e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 1048576,
+				quantization: "fp4",
+				streaming: true,
+				reasoning: true,
+				// `none` turns thinking off; the other tiers are accepted but
+				// reason about the same.
+				reasoningEfforts: ["none", "low", "medium", "high"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
 		],
 	},
 	{
