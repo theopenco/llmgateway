@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Referral Program";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Refer a dev. Earn credits.";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Referrals",
-		title: "Earn 1% of Referred Spend",
-		subtitle:
-			"Refer developers to LLM Gateway and earn 1% of their LLM spending as credits, added directly to your balance.",
+	return socialCard({
+		eyebrow: "1% of referred spend",
+		title: "Refer a dev.",
+		accent: "Earn credits.",
+		art: "pricing",
 	});
 }

@@ -467,7 +467,21 @@ export async function generateMetadata({
 		robots: indexableComparisonSlugs.has(canonicalSlug)
 			? undefined
 			: { index: false, follow: true },
-		openGraph: { title, description, type: "website", url: canonical },
+		openGraph: {
+			title,
+			description,
+			type: "website",
+			url: canonical,
+			images: [
+				{
+					url: "/models/compare/opengraph-image",
+					width: 1200,
+					height: 630,
+					type: "image/png",
+					alt: "Compare AI models side by side",
+				},
+			],
+		},
 		twitter: { card: "summary_large_image", title, description },
 	};
 }

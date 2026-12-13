@@ -297,3 +297,25 @@ describe("virtual public model pages", () => {
 		expect(resolvePublicModelDefinition("unknown-latest", [])).toBeNull();
 	});
 });
+
+it("retains retirement for the same catalogue deployment, but not a replacement listing", () => {
+	const deactivatedAt = new Date("2025-01-01");
+	const model = {
+		id: "catalogue-model",
+		name: "Catalogue Model",
+		family: "catalogue",
+		providers: [
+			{
+				providerId: "openai",
+				externalId: "catalogue-model",
+				deactivatedAt,
+				streaming: true,
+			},
+		],
+	} satisfies ModelDefinition;
+	const merged = (source: "catalogue" | "airside") =>
+		mergeApiModelDefinition(apiModel([mapping({ source })]), model)
+			.providers[0];
+	expect(merged("catalogue").deactivatedAt).toEqual(deactivatedAt);
+	expect(merged("airside").deactivatedAt).toBeUndefined();
+});

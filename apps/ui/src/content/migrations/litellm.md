@@ -6,9 +6,6 @@ description: Switch from self-hosted LiteLLM to managed LLM Gateway. Same API fo
 date: 2026-01-20
 updatedAt: 2026-10-21
 fromProvider: LiteLLM
-ogImage:
-  src: /migration/litellm-og.png
-  label: LiteLLM compromised again
 ---
 
 Running your own LiteLLM proxy works—until it doesn't. Scaling, monitoring, and keeping it running becomes another job. LLM Gateway gives you the same unified API with built-in analytics, caching, and a dashboard—without the infrastructure overhead.

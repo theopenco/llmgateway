@@ -1,8 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { models } from "@llmgateway/models";
+
 import { findPublicModelDefinition } from "./airside-model-fallback";
 import { fetchModelDiscounts, fetchProviders } from "./fetch-models";
-import { getModelOgData } from "./model-og";
+import {
+	getModelOgData,
+	formatModelOgPricing,
+	getCheapestOgMapping,
+} from "./model-og";
 
 import type { ModelDefinition } from "@llmgateway/models";
 import type { ApiProvider } from "@llmgateway/shared/components";
@@ -126,5 +132,249 @@ describe("model OG data", () => {
 
 		expect(before.model?.providers[0]?.outputPrice).toBe("18e-6");
 		expect(after.model?.providers[0]?.outputPrice).toBe("12e-6");
+	});
+});
+
+describe("model card rates", () => {
+	const base = {
+		providerId: "openai",
+		externalId: "model",
+		streaming: true,
+		inputPrice: "4e-6",
+		outputPrice: "16e-6",
+	} as const;
+	it("distinguishes discounted audio, text and image tokens for realtime models", () => {
+		const prices = formatModelOgPricing(
+			{
+				realtime: true,
+				...base,
+				inputAudioPrice: "32e-6",
+				outputAudioPrice: "64e-6",
+				imageInputPrice: "5e-6",
+			},
+			["text", "audio"],
+			"0.25",
+		);
+		for (const label of [
+			"Audio input $24",
+			"Audio output $48",
+			"Text input $3",
+			"Text output $12",
+			"Image input $3.75",
+			"/ 1M tokens",
+		]) {
+			expect(prices).toContain(label);
+		}
+	});
+	it("distinguishes transcription inputs and does not invent an audio output", () => {
+		const prices = formatModelOgPricing({ ...base, inputAudioPrice: "6e-6" }, [
+			"transcription",
+		]);
+		expect(prices).toContain("Audio input $6");
+		expect(prices).toContain("Text output $16");
+		expect(prices).not.toContain("Audio output");
+	});
+	it("does not repeat the speech output price as a text price", () => {
+		const prices = formatModelOgPricing(
+			{ ...base, outputAudioPrice: base.outputPrice },
+			["audio"],
+		);
+		expect(prices).toContain("Audio output $16");
+		expect(prices).not.toContain("Text output");
+	});
+	it("keeps duration pricing for audio billed by the hour", () => {
+		expect(
+			formatModelOgPricing(
+				{
+					...base,
+					inputPrice: "0",
+					outputPrice: "0",
+					inputAudioHourPrice: "1.02",
+				},
+				["transcription"],
+			),
+		).toBe("$1.02 / hour");
+	});
+	it("shows both scheduled rates, not a time-sensitive snapshot or the flat base", () => {
+		const prices = formatModelOgPricing(
+			{
+				...base,
+				peakPricing: {
+					hoursUtc: [[1, 4]],
+					offPeakDaysUtc: [0, 6],
+					peak: { inputPrice: "2e-6", outputPrice: "6e-6" },
+					offPeak: { inputPrice: "1e-6", outputPrice: "3e-6" },
+				},
+			},
+			["text"],
+			"0.25",
+		);
+		expect(prices).toContain("Off-peak: $0.75 in · $2.25 out / 1M tokens");
+		expect(prices).toContain("Peak: $1.5 in · $4.5 out / 1M tokens");
+		expect(prices).not.toContain("$12");
+	});
+	it("preserves plain text and tiered prices", () => {
+		expect(formatModelOgPricing(base, ["text"])).toBe(
+			"Input $4 · Output $16 / 1M tokens",
+		);
+		const tier = {
+			name: "short",
+			upToTokens: 1024,
+			inputPrice: base.inputPrice,
+			outputPrice: base.outputPrice,
+		};
+		expect(
+			formatModelOgPricing(
+				{
+					...base,
+					pricingTiers: [tier, { ...tier, name: "long", upToTokens: Infinity }],
+				},
+				["text"],
+			),
+		).toMatch(/^From /);
+	});
+	it("does not convert a flat per-image charge into a token price", () => {
+		expect(
+			formatModelOgPricing({ ...base, imageInputPrice: "0.00553" }, ["text"]),
+		).toBe("Input $4 · Output $16 / 1M tokens");
+	});
+});
+
+describe("video and session pricing", () => {
+	const base = {
+		providerId: "google-ai-studio",
+		externalId: "model",
+		streaming: true,
+		videoGenerations: true,
+		perSecondPrice: { "360p": "0.02", "720p": "0.04" },
+	} as const;
+	it.each([
+		["12e-6", "$12"],
+		["17.5e-6", "$17.5"],
+	])(
+		"separates video, prompt and non-video output rates for %s",
+		(videoOutputPrice, expected) => {
+			const prices = formatModelOgPricing(
+				{
+					...base,
+					inputPrice: "1.5e-6",
+					outputPrice: "9e-6",
+					videoOutputPrice,
+				},
+				["video"],
+			);
+			expect(prices).toContain("Estimate from $0.02 / second");
+			expect(prices).toContain("Input $1.5");
+			expect(prices).toContain(`Video output ${expected} / 1M tokens`);
+			expect(prices).toContain("Non-video output & reasoning $9 / 1M tokens");
+		},
+	);
+	it.each([
+		["grok-imagine-video-1-5", "$0.08", "required"],
+		["grok-imagine-video-1-5-preview", "$0.08", "required"],
+		["grok-imagine-video-1-5-lite", "$0.02", "optional"],
+	])(
+		"shows the per-image charge alongside duration pricing for %s",
+		(id, price, requirement) => {
+			const model: ModelDefinition = models.find((entry) => entry.id === id)!;
+			const mapping = model.providers.find(
+				(entry) => entry.providerId === "xai",
+			)!;
+			const prices = formatModelOgPricing(
+				mapping,
+				model.output,
+				undefined,
+				model.imageInputRequired,
+			);
+			expect(prices).toBe(
+				`From ${price} / second\n+ $0.01 / input image (${requirement})`,
+			);
+		},
+	);
+	it("discounts each video token rate without treating the estimate as a charge", () => {
+		const prices = formatModelOgPricing(
+			{
+				...base,
+				inputPrice: "1.5e-6",
+				outputPrice: "9e-6",
+				videoOutputPrice: "12e-6",
+			},
+			["video"],
+			"0.2",
+		);
+		expect(prices).toBe(
+			[
+				"Estimate from $0.016 / second",
+				"Input $1.2 · Video output $9.6 / 1M tokens",
+				"Non-video output & reasoning $7.2 / 1M tokens",
+			].join("\n"),
+		);
+	});
+	it("shows the discounted range of resolution-specific video rates", () => {
+		const prices = formatModelOgPricing(
+			{
+				...base,
+				videoOutputPrice: {
+					default_with_video: "4e-6",
+					default_without_video: "8e-6",
+				},
+			},
+			["video"],
+			"0.25",
+		);
+		expect(prices).toContain("Video output $3–$6 / 1M tokens");
+		expect(prices).not.toContain("Non-video output");
+	});
+	it("shows text items alongside the audio session rate, not as tokens", () => {
+		const mapping = {
+			...base,
+			videoGenerations: false,
+			inputAudioHourPrice: "4.80",
+			inputTextItemPrice: "0.004",
+			inputPrice: "0",
+			outputPrice: "0",
+		};
+		expect(formatModelOgPricing(mapping, ["text", "audio"])).toBe(
+			"$4.8 / hour · $0.004 / text input",
+		);
+	});
+});
+
+describe("model card availability", () => {
+	const retired = {
+		...liveModel.providers[0],
+		deactivatedAt: new Date("2020-01-01"),
+	};
+	it("does not apply discounts to retired deployments", () => {
+		expect(formatModelOgPricing(retired, ["text"], "0.1")).toBe(
+			"Input $9 · Output $18 / 1M tokens",
+		);
+	});
+	it("uses base rates to rank a fully deactivated fallback", () => {
+		const other = {
+			...retired,
+			providerId: "openai" as const,
+			inputPrice: "8e-6",
+		};
+		const discount = {
+			id: "test",
+			provider: retired.providerId,
+			model: null,
+			discountPercent: "0.50",
+			createdAt: "2026-01-01",
+			expiresAt: null,
+			reason: null,
+		};
+		expect(
+			getCheapestOgMapping({ ...liveModel, providers: [retired, other] }, [
+				discount,
+			])?.providerId,
+		).toBe(other.providerId);
+	});
+	it("keeps scheduled deployments eligible until the date passes", () => {
+		const future = { ...retired, deactivatedAt: new Date("2099-01-01") };
+		expect(formatModelOgPricing(future, ["text"], "0.1")).toBe(
+			"Input $8.1 · Output $16.2 / 1M tokens",
+		);
 	});
 });
