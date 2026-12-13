@@ -26,7 +26,7 @@ If you searched for Cursor alternatives, the name has changed. [Cursor is now Gr
 
 ## What to look for in a Grok Build alternative
 
-Start with what you want to change. If you like the editor but want one model bill across several tools, start with the chat connection. If you want different completions or an agent you can run in a script, a new API key won't do it.
+The reason to compare **Grok Build alternatives** is what you want to change. If you like the editor but want one model bill across several tools, start with the chat connection. If you want different completions or an agent you can run in a script, a new API key won't do it.
 
 ## What you pay for in Grok Build
 
