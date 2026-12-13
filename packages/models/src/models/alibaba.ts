@@ -2355,9 +2355,15 @@ export const alibabaModels = [
 				quantization: "fp4",
 				streaming: true,
 				reasoning: true,
-				// `none` turns thinking off; the other tiers are accepted but
-				// reason about the same.
-				reasoningEfforts: ["none", "low", "medium", "high"],
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
 				vision: true,
 				tools: true,
 				supportedToolChoices: ["auto", "none", "required", "function"],
