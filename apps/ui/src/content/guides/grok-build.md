@@ -14,8 +14,8 @@ description: Connect Grok Build (formerly Cursor) to LLM Gateway for chat. Set t
 <div className="relative aspect-video">
 	<iframe
 		className="absolute inset-0 h-full w-full rounded-lg border-0"
-		src="https://www.youtube-nocookie.com/embed/4cxp5bDWYG0"
-		title="Grok Build desktop setup with LLM Gateway"
+		src="https://www.youtube-nocookie.com/embed/hpMetK4YNIU"
+		title="Grok Build desktop setup: DevPass and pay as you go"
 		loading="lazy"
 		allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
 		referrerPolicy="strict-origin-when-cross-origin"

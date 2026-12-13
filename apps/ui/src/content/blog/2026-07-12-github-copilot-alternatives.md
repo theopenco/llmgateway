@@ -50,14 +50,14 @@ Four questions separate the options fast:
 
 ## Comparison Table
 
-| Feature                | LLM Gateway                    | Grok Build                                           | Windsurf   | Claude Code                 | Cline         | Continue      | Aider          | Codex CLI                |
-| ---------------------- | ------------------------------ | ---------------------------------------------------- | ---------- | --------------------------- | ------------- | ------------- | -------------- | ------------------------ |
-| **Type**               | Gateway + any agent            | IDE + TUI                                            | IDE        | Terminal agent              | IDE agent     | IDE + CLI     | Terminal agent | Terminal agent           |
-| **Pricing model**      | Pass-through or flat (DevPass) | Plan + usage                                         | Flat       | Flat plans                  | Free + tokens | Free + tokens | Free + tokens  | Free + tokens            |
-| **Model choice**       | 200+ models, 40+ providers     | Curated                                              | Curated    | Anthropic (any via gateway) | Any           | Any           | Any            | OpenAI (any via gateway) |
-| **Hard spend caps**    | Yes, per org/project/key       | First-party pool only; third-party usage costs extra | Plan limit | Plan limit                  | Via provider  | Via provider  | Via provider   | Via provider             |
-| **Open source**        | Yes (AGPLv3)                   | No                                                   | No         | No                          | Yes           | Yes           | Yes            | Yes                      |
-| **Inline completions** | Via Continue/Cline             | Yes                                                  | Yes        | No                          | Yes           | Yes           | No             | No                       |
+| Feature                | LLM Gateway                    | Grok Build                                                        | Windsurf   | Claude Code                 | Cline         | Continue      | Aider          | Codex CLI                |
+| ---------------------- | ------------------------------ | ----------------------------------------------------------------- | ---------- | --------------------------- | ------------- | ------------- | -------------- | ------------------------ |
+| **Type**               | Gateway + any agent            | IDE + TUI                                                         | IDE        | Terminal agent              | IDE agent     | IDE + CLI     | Terminal agent | Terminal agent           |
+| **Pricing model**      | Pass-through or flat (DevPass) | Plan + usage                                                      | Flat       | Flat plans                  | Free + tokens | Free + tokens | Free + tokens  | Free + tokens            |
+| **Model choice**       | 200+ models, 40+ providers     | Curated                                                           | Curated    | Anthropic (any via gateway) | Any           | Any           | Any            | OpenAI (any via gateway) |
+| **Hard spend caps**    | Yes, per org/project/key       | Configurable monthly cap on additional usage; enforcement can lag | Plan limit | Plan limit                  | Via provider  | Via provider  | Via provider   | Via provider             |
+| **Open source**        | Yes (AGPLv3)                   | No                                                                | No         | No                          | Yes           | Yes           | Yes            | Yes                      |
+| **Inline completions** | Via Continue/Cline             | Yes                                                               | Yes        | No                          | Yes           | Yes           | No             | No                       |
 
 ## 1. LLM Gateway (+ the coding agent of your choice)
 
@@ -89,6 +89,8 @@ Four questions separate the options fast:
 [Cursor became Grok Build](https://grok.com/news/cursor-is-now-grok-build) on November 30. The desktop app combines Tab completion, chat and agents. The Grok Build TUI brings the agent harness to your terminal.
 
 **Pricing:** New customers can try Free or pay $8 per month for Plus. Neither supports third-party models or custom keys. Premium ($30), Super ($100) and Ultra ($200) include a weekly pool for first-party usage, with third-party usage billed separately. [Compare the current plans](https://docs.grok.com/build/agents-window/models-and-pricing) before moving off a legacy subscription.
+
+**Spending controls:** On The X Subscription, set a [monthly additional usage limit](https://docs.grok.com/build/agents-window/help/account-and-billing/overages) to cap paid usage, including third-party models. Extra usage pauses at the limit even if prepaid credit remains. Enforcement can lag, so a small overrun is possible.
 
 **Trade-off:** You switch editors to use its integrated completions. [Bring your own key](/guides/grok-build) for eligible desktop chat if you want to change the model connection without replacing the editor.
 

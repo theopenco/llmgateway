@@ -28,6 +28,8 @@ The reason to compare **Grok Build alternatives** is what you want to change. If
 
 New customers choose from [The X Subscription plans](https://docs.grok.com/x-subscription/pricing). Free offers limited usage. Plus costs $8 per month and doesn't support third-party models or your own key. Premium ($30), Super ($100) and Ultra ($200) include a shared weekly pool for first-party models. Third-party usage through Grok Build comes out of prepaid credit, not that weekly pool.
 
+You can set a [monthly limit on paid additional usage](https://docs.grok.com/build/agents-window/help/account-and-billing/overages), including third-party models. The limit is separate from the weekly pool and may take a moment to stop new charges.
+
 Still on Cursor Pro? [Legacy plans](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) have different allowances. Compare your own dashboard with a new plan before you switch.
 
 ## Compare nine Grok Build alternatives

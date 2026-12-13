@@ -33,7 +33,7 @@ features:
     competitor: "$30 / $100 / $200 per seat, plus eligible token charges"
   - label: "Extra usage"
     devpass: "Optional pay-as-you-go overflow"
-    competitor: "Prepaid credit on eligible plans"
+    competitor: "Prepaid credit with an optional monthly additional usage limit"
 faqs:
   - question: "Did Cursor become Grok Build?"
     answer: "Yes. Cursor became the Grok Build desktop app on November 30, 2026. The Grok Build TUI is the companion terminal app. Existing Cursor subscriptions can stay on their legacy plans."
@@ -48,6 +48,8 @@ faqs:
 [Cursor became Grok Build](https://grok.com/news/cursor-is-now-grok-build) on November 30, 2026. You can keep your existing editor, sessions and legacy subscription. Don't use an old Cursor Pro quote to estimate the cost of a new seat: the table above uses [The X Subscription](https://docs.grok.com/x-subscription/pricing).
 
 Paid plans share a weekly allowance for first-party models across Grok products. Free and Plus don't support third-party models or your own API key. Premium, Super and Ultra let you use third-party models at API list prices from prepaid credit. [Legacy plans](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) use different monthly allowances.
+
+On The X Subscription, set a [monthly additional usage limit](https://docs.grok.com/build/agents-window/help/account-and-billing/overages) to cap paid usage, including third-party models. Extra usage pauses at the limit even if prepaid credit remains. Enforcement can lag, so a small overrun is possible.
 
 ## What does a custom key cover?
 
