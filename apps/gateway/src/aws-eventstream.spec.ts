@@ -226,33 +226,48 @@ describe("AWS EventStream framing", () => {
 		expect(log.unifiedFinishReason).toBe("upstream_error");
 	});
 
-	it("timestamps Bedrock frames before a slow client drains the opening role", async () => {
-		const upstream = mockUpstream([
-			buildAwsEventStreamMessage("messageStart", { role: "assistant" }),
-			buildAwsEventStreamMessage("contentBlockStart", {
-				contentBlockIndex: 1,
-				start: { toolUse: { toolUseId: "tool-1", name: "search" } },
-			}),
-			buildAwsEventStreamMessage("contentBlockDelta", {
-				contentBlockIndex: 1,
-				delta: { toolUse: { input: "x".repeat(70 * 1024) } },
-			}),
-			buildAwsEventStreamMessage("contentBlockDelta", {
-				contentBlockIndex: 0,
-				delta: { text: "hello" },
-			}),
-			buildAwsEventStreamMessage("messageStop", { stopReason: "end_turn" }),
-		]);
-		const start = Date.now();
-		const res = await startStream();
-		await vi.waitFor(() => expect(upstream.reads()).toBe(6));
-		const upstreamElapsed = Date.now() - start;
-		await new Promise((resolve) => setTimeout(resolve, 300));
-		expect(await res.text()).toContain("hello");
-		const [entry] = await waitForLogs(1);
-		expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
-		expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
-	});
+	it.each([1, 0.1])(
+		"excludes stalled delivery from Bedrock timings with a %s MB queue",
+		async (bufferMb) => {
+			vi.stubEnv("MAX_STREAMING_BUFFER_MB", String(bufferMb));
+			const upstream = mockUpstream([
+				buildAwsEventStreamMessage("messageStart", { role: "assistant" }),
+				buildAwsEventStreamMessage("contentBlockStart", {
+					contentBlockIndex: 1,
+					start: { toolUse: { toolUseId: "tool-1", name: "search" } },
+				}),
+				...Array.from({ length: 2 }, () =>
+					buildAwsEventStreamMessage("contentBlockDelta", {
+						contentBlockIndex: 1,
+						delta: { toolUse: { input: "x".repeat(70 * 1024) } },
+					}),
+				),
+				buildAwsEventStreamMessage("contentBlockDelta", {
+					contentBlockIndex: 0,
+					delta: { text: "hello" },
+				}),
+				buildAwsEventStreamMessage("messageStop", { stopReason: "end_turn" }),
+			]);
+			const start = Date.now();
+			const res = await startStream();
+			await vi.waitFor(() =>
+				expect(upstream.reads()).toBeGreaterThanOrEqual(4),
+			);
+			if (bufferMb === 1) {
+				await vi.waitFor(() => expect(upstream.reads()).toBe(7));
+			} else {
+				expect(upstream.reads()).toBeLessThan(7);
+			}
+			const pausedAt = Date.now();
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			const resumedAt = Date.now();
+			expect(await res.text()).toContain("hello");
+			const upstreamElapsed = Date.now() - start - (resumedAt - pausedAt);
+			const [entry] = await waitForLogs(1);
+			expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
+			expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+		},
+	);
 
 	it("waits for incomplete frames and closes a valid stream normally", async () => {
 		const delta = buildAwsEventStreamMessage("contentBlockDelta", {
