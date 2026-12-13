@@ -9,6 +9,7 @@ import {
 } from "vitest";
 
 import { redisClient } from "@llmgateway/cache";
+import { spendDailyKey, spendMonthlyKey } from "@llmgateway/shared";
 
 import {
 	createInflightScope,
@@ -32,6 +33,8 @@ import type { HTTPException } from "hono/http-exception";
 const MICROS = 1_000_000;
 const ORG = "org-spend-hold-redis";
 const KEY = spendHoldKey(ORG);
+const DAILY_KEY = spendDailyKey(ORG, Date.now());
+const MONTHLY_KEY = spendMonthlyKey(ORG, Date.now());
 const other = redisClient.duplicate();
 
 async function reserve(
@@ -41,18 +44,28 @@ async function reserve(
 	balanceUsd: number,
 	leaseMs = 90_000,
 	enforce = true,
+	extra: {
+		dailyCapUsd?: number;
+		monthlyCapUsd?: number;
+		admittedBefore?: boolean;
+	} = {},
 ): Promise<number[]> {
+	const micros = (value?: number) =>
+		value === undefined ? "" : String(value * MICROS);
 	const result = (await client.eval(
 		spendHoldScripts.reserve,
-		1,
+		3,
 		KEY,
+		DAILY_KEY,
+		MONTHLY_KEY,
 		field,
-		String(usd * MICROS),
+		micros(usd),
 		String(leaseMs),
-		String(balanceUsd * MICROS),
-		"",
-		"",
+		micros(balanceUsd),
+		micros(extra.dailyCapUsd),
+		micros(extra.monthlyCapUsd),
 		enforce ? "1" : "0",
+		extra.admittedBefore ? "1" : "0",
 	)) as unknown[];
 	return result.map(Number);
 }
@@ -70,7 +83,7 @@ beforeEach(async () => {
 	resetSpendHoldsForTests();
 	vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "enforce");
 	vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "false");
-	await redisClient.del(KEY);
+	await redisClient.del(KEY, DAILY_KEY, MONTHLY_KEY);
 });
 
 afterEach(() => {
@@ -79,7 +92,7 @@ afterEach(() => {
 });
 
 afterAll(async () => {
-	await redisClient.del(KEY);
+	await redisClient.del(KEY, DAILY_KEY, MONTHLY_KEY);
 	other.disconnect();
 });
 
@@ -107,16 +120,78 @@ describe("spend hold scripts on Redis", () => {
 		);
 	});
 
-	it("shadow mode writes the hold and reports the limit", async () => {
-		await reserve(redisClient, "a", 10, 10);
+	it("shadow mode admits over the headroom without writing a hold", async () => {
+		await reserve(redisClient, "a", 6, 10);
 		expect(await reserve(redisClient, "b", 5, 10, 90_000, false)).toEqual([
 			1,
 			1,
-			10 * MICROS,
+			6 * MICROS,
 			1,
 			0,
+			0,
 		]);
-		expect(await redisClient.hexists(KEY, "b")).toBe(1);
+		expect(await redisClient.hexists(KEY, "b")).toBe(0);
+		// So the next request is judged as under enforce: it fits and is held.
+		expect(await reserve(redisClient, "c", 4, 10, 90_000, false)).toEqual([
+			1,
+			0,
+			6 * MICROS,
+			1,
+			0,
+			1,
+		]);
+		expect(await redisClient.hexists(KEY, "c")).toBe(1);
+	});
+
+	it("reads the day's and month's spend next to the holds", async () => {
+		await redisClient.set(DAILY_KEY, "7.5");
+		await redisClient.set(MONTHLY_KEY, "30");
+		const daily = { dailyCapUsd: 10, monthlyCapUsd: 1_000 };
+		await reserve(redisClient, "a", 1, 100, 90_000, true, daily);
+		// $7.50 spent + $1 held + $2 is over the $10 daily cap.
+		expect(
+			(await reserve(redisClient, "b", 2, 100, 90_000, true, daily)).slice(
+				0,
+				2,
+			),
+		).toEqual([0, 2]);
+		expect(
+			(await reserve(redisClient, "b", 1, 100, 90_000, true, daily))[0],
+		).toBe(1);
+
+		// $30 spent + $2 held + $69 is over the $100 monthly cap.
+		const monthly = { dailyCapUsd: 1_000, monthlyCapUsd: 100 };
+		expect(
+			(await reserve(redisClient, "c", 69, 100, 90_000, true, monthly)).slice(
+				0,
+				2,
+			),
+		).toEqual([0, 3]);
+
+		// $0.50 more fits the day exactly, until spend recorded in between
+		// takes the room: the script reads the counter, not an earlier copy.
+		await redisClient.incrbyfloat(DAILY_KEY, 1);
+		expect(
+			(await reserve(redisClient, "d", 0.5, 100, 90_000, true, daily)).slice(
+				0,
+				2,
+			),
+		).toEqual([0, 2]);
+		await redisClient.incrbyfloat(DAILY_KEY, -1);
+		expect(
+			(await reserve(redisClient, "d", 0.5, 100, 90_000, true, daily))[0],
+		).toBe(1);
+	});
+
+	it("never rejects a scope admitted before whose hold lapsed", async () => {
+		await reserve(redisClient, "other", 10, 10);
+		expect((await reserve(redisClient, "a", 5, 10))[0]).toBe(0);
+		expect(
+			await reserve(redisClient, "a", 5, 10, 90_000, true, {
+				admittedBefore: true,
+			}),
+		).toEqual([1, 0, 10 * MICROS, 1, 0, 1]);
+		expect(await redisClient.hexists(KEY, "a")).toBe(1);
 	});
 
 	it("prunes holds whose lease lapsed, without touching live ones", async () => {
@@ -222,6 +297,44 @@ describe("assertSpendHold on Redis", () => {
 		await hold(third, 2);
 		expect(await redisClient.hlen(KEY)).toBe(1);
 		releaseInflightScope(third);
+		await vi.waitFor(async () => {
+			expect(await redisClient.exists(KEY)).toBe(0);
+		});
+	});
+
+	it("rejects past the daily cap headroom left by recorded spend", async () => {
+		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+		// Tier 0 caps a day at $25; $24 of it is already spent.
+		await redisClient.set(DAILY_KEY, "24");
+		const first = scope();
+		const second = scope();
+		await hold(first, 0.6);
+
+		const error = await hold(second, 0.6).catch((e: unknown) => e);
+		expect((error as HTTPException).status).toBe(429);
+		expect((error as HTTPException).message).toContain(
+			"remaining daily spend limit",
+		);
+
+		releaseInflightScope(second);
+		releaseInflightScope(first);
+		await vi.waitFor(async () => {
+			expect(await redisClient.exists(KEY)).toBe(0);
+		});
+	});
+
+	it("shadow mode judges later requests as enforce would", async () => {
+		vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "shadow");
+		const scopes = [scope(), scope(), scope()];
+		await hold(scopes[0], 2);
+		// Over the $3 balance: runs, but holds nothing.
+		await hold(scopes[1], 2);
+		expect(await redisClient.hlen(KEY)).toBe(1);
+		// Fits next to the first, because the second took no room.
+		await hold(scopes[2], 1);
+		expect(await redisClient.hlen(KEY)).toBe(2);
+
+		scopes.forEach(releaseInflightScope);
 		await vi.waitFor(async () => {
 			expect(await redisClient.exists(KEY)).toBe(0);
 		});

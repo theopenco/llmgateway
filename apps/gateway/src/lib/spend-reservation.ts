@@ -52,11 +52,11 @@ import type { Context } from "hono";
  *   already requires a positive balance), so a small balance keeps working
  *   with a large `max_tokens` and one request overdraws by at most its own
  *   cost;
- * - the scope already holds: always admitted, raising the hold to the larger
- *   estimate, so a fallback or an internal hop never rejects a running
- *   request;
+ * - the scope already holds (or held before its lease lapsed): always
+ *   admitted, raising the hold to the larger estimate, so a fallback or an
+ *   internal hop never rejects a running request;
  * - otherwise admitted only if other holds + this estimate fit the balance
- *   and the cap headroom.
+ *   and the cap headroom, read from the spend counters in the same script.
  *
  * A hold is virtual — nothing is debited — so "refunding" it only means the
  * field disappears. That is guaranteed three ways:
@@ -90,8 +90,9 @@ const SPEND_HOLD_RETRY_AFTER_SECONDS = 5;
 export type SpendHoldMode = "off" | "shadow" | "enforce";
 
 /**
- * `GATEWAY_SPEND_HOLD_MODE`: `enforce` rejects, `shadow` takes holds and
- * reports would-be rejections without rejecting, `off` skips everything.
+ * `GATEWAY_SPEND_HOLD_MODE`: `enforce` rejects; `shadow` runs the same
+ * admission without rejecting (a request enforce would reject runs without a
+ * hold and is reported); `off` skips everything.
  * Defaults to `shadow` so a deploy can be checked against real traffic
  * (`gateway_spend_holds_total{result="shadow_rejected"}`) before enforcing,
  * and to `off` under a test runner, where unrelated tests share the seeded
@@ -253,11 +254,16 @@ local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000.0 + math.floor(tonumber(t[2]) / 1000)
 `;
 
-// KEYS[1] hold hash. ARGV: field, amount (micro-USD), lease ms, balance,
-// daily, monthly headroom (micro-USD, '' = unchecked), enforce ('1'/'0').
+// KEYS: hold hash, daily and monthly spend counters (read only when their cap
+// is set). ARGV: field, amount, lease ms, balance, daily cap, monthly cap
+// (micro-USD, '' = unchecked), enforce ('1'/'0'), admitted before ('1'/'0').
 // Values are "amountMicros|expiresAtMs"; expired or malformed holds are
-// dropped. Returns {admitted, failed headroom (0 none, 1 balance, 2 daily,
-// 3 monthly), other holds' micro-USD, other holds, pruned}.
+// dropped. The spend counters are read here, next to the holds, so a request
+// that settles between two commands is never missed by both. Over the
+// headroom nothing is written: enforce rejects, and shadow admits without a
+// hold, so later requests are judged as they would be under enforce.
+// Returns {admitted, failed headroom (0 none, 1 balance, 2 daily, 3 monthly),
+// other holds' micro-USD, other holds, pruned, written}.
 const RESERVE_SPEND_HOLD = `${REDIS_NOW}
 local entries = redis.call('HGETALL', KEYS[1])
 local held = 0
@@ -288,22 +294,29 @@ local lease = tonumber(ARGV[3])
 local reason = 0
 if own then
   amount = math.max(own, amount)
-elseif others > 0 then
-  for i = 4, 6 do
-    if ARGV[i] ~= '' and held + amount > tonumber(ARGV[i]) then
-      reason = i - 3
-      break
+elseif others > 0 and ARGV[8] ~= '1' then
+  for i = 1, 3 do
+    local room = tonumber(ARGV[i + 3])
+    if room then
+      if i > 1 then
+        local spent = tonumber(redis.call('GET', KEYS[i]) or '0') or 0
+        room = room - math.floor(spent * 1000000 + 0.5)
+      end
+      if held + amount > room then
+        reason = i
+        break
+      end
     end
   end
 end
-if reason > 0 and ARGV[7] == '1' then
-  return {0, reason, held, others, pruned}
+if reason > 0 then
+  return {ARGV[7] == '1' and 0 or 1, reason, held, others, pruned, 0}
 end
 redis.call('HSET', KEYS[1], ARGV[1], tostring(math.floor(amount)) .. '|' .. tostring(math.floor(now + lease)))
 if redis.call('PTTL', KEYS[1]) < lease * 2 then
   redis.call('PEXPIRE', KEYS[1], lease * 2)
 end
-return {1, reason, held, others, pruned}
+return {1, 0, held, others, pruned, 1}
 `;
 
 // KEYS[1] hold hash. ARGV: field, lease ms. Renews a hold that still exists;
@@ -357,7 +370,8 @@ function renewLiveHolds(): void {
 			results?.forEach(([error, renewed], index) => {
 				const hold = holds[index];
 				// Gone from Redis while the request still runs: its lease lapsed
-				// (Redis or this pod stalled). The request finishes without a hold.
+				// (Redis or this pod stalled). A later hop of the request writes it
+				// again; otherwise the request finishes without a hold.
 				if (!error && renewed === 0 && hold.state === "held") {
 					logger.warn("In-flight spend hold lost before release", {
 						key: hold.key,
@@ -486,27 +500,8 @@ interface SpendHoldOptions {
 	enforce: boolean;
 }
 
-/** Remaining daily and monthly cap headroom, or undefined when uncapped. */
-async function capHeadroom(
-	org: SpendCapOrg,
-	tier: { dailyCapUsd: number; monthlyCapUsd: number },
-): Promise<{ daily: number; monthly: number } | undefined> {
-	if (!isSpendCapEnabled() || !isCappedOrg(org)) {
-		return undefined;
-	}
-	const now = Date.now();
-	const [dailyRaw, monthlyRaw] = await redisClient.mget(
-		spendDailyKey(org.id, now),
-		spendMonthlyKey(org.id, now),
-	);
-	return {
-		daily: tier.dailyCapUsd - (Number(dailyRaw ?? 0) || 0),
-		monthly: tier.monthlyCapUsd - (Number(monthlyRaw ?? 0) || 0),
-	};
-}
-
 // Rounded like the amounts, so an exact fit is not lost to float error.
-function headroomArg(usd: number | undefined): string {
+function microsArg(usd: number | undefined): string {
 	return usd === undefined ? "" : String(toMicros(usd));
 }
 
@@ -536,44 +531,51 @@ export async function reserveScopeSpend(
 	options: SpendHoldOptions,
 ): Promise<SpendHoldResult> {
 	const { org, estimateUsd, availableCreditsUsd, enforce } = options;
-	const caps = await capHeadroom(org, tier);
-	// The response may have closed while this request awaited its tier,
-	// estimate or caps: its scope already ran its releases, so a hold written
-	// now would never be released. From here to the EVAL is synchronous, and a
-	// close after it releases through the scope, waiting for the round trip.
-	if (scope.closed) {
+	// The response may have closed, or the hold aged out, while this request
+	// awaited its tier or estimate: the release already ran, so a hold written
+	// now would never be deleted. From here to the EVAL is synchronous, and a
+	// release after it waits for the round trip.
+	if (scope.closed || scope.spendHold?.state === "released") {
 		return { allowed: true, heldUsd: 0, inflight: 0 };
 	}
 	const hold = scopeHold(scope, org.id);
+	const capped = isSpendCapEnabled() && isCappedOrg(org);
+	const now = Date.now();
 
 	const roundTrip = redisClient
 		.eval(
 			RESERVE_SPEND_HOLD,
-			1,
+			3,
 			hold.key,
+			spendDailyKey(org.id, now),
+			spendMonthlyKey(org.id, now),
 			hold.field,
 			String(Math.max(1, toMicros(estimateUsd))),
 			String(getLeaseMs()),
-			headroomArg(availableCreditsUsd),
-			headroomArg(caps?.daily),
-			headroomArg(caps?.monthly),
+			microsArg(availableCreditsUsd),
+			microsArg(capped ? tier.dailyCapUsd : undefined),
+			microsArg(capped ? tier.monthlyCapUsd : undefined),
 			enforce ? "1" : "0",
+			// Admitted before: a later hop is never rejected, even when the
+			// hold's lease lapsed in between (Redis or this pod stalled).
+			hold.state === "held" ? "1" : "0",
 		)
 		.then((result): SpendHoldResult => {
 			if (
 				!Array.isArray(result) ||
-				result.length < 5 ||
+				result.length < 6 ||
 				(result[0] !== 0 && result[0] !== 1)
 			) {
 				throw new Error("Invalid spend hold result");
 			}
-			const [admitted, reason, held, others, pruned] = result.map(Number);
+			const [admitted, reason, held, others, pruned, written] =
+				result.map(Number);
 			if (pruned > 0) {
 				gatewaySpendHoldsExpiredTotal.inc(pruned);
 			}
 			// Written: keep it alive until the scope releases it. A release
 			// that already ran waits on this promise and deletes it.
-			if (admitted === 1 && hold.state === "reserving") {
+			if (written === 1 && hold.state !== "released") {
 				hold.state = "held";
 				track(hold);
 			}
@@ -638,8 +640,8 @@ export async function assertSpendHold(
 			gatewaySpendHoldsTotal.inc({ result: "skipped", reason: "" });
 			return;
 		}
-		// One deadline over the cap read and the EVAL; a round trip that
-		// lands after it is still tracked and released with the scope.
+		// One round trip under a deadline; one that lands after it is still
+		// tracked and released with the scope.
 		result = await withTimeout(
 			reserveScopeSpend(scope, tier, {
 				...options,

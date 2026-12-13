@@ -11,7 +11,6 @@ vi.mock("@llmgateway/cache", () => ({
 	setSwrSchemaVersion: vi.fn(),
 	redisClient: {
 		eval: vi.fn(),
-		mget: vi.fn(),
 		pipeline: vi.fn(() => pipeline),
 	},
 }));
@@ -109,7 +108,10 @@ function hold(
 	return { promise, headers, estimate };
 }
 
-/** Args of the nth reserve EVAL: [script, 1, key, field, amount, lease, ...]. */
+/**
+ * Args of the nth reserve EVAL: [script, 3, hold key, daily key, monthly key,
+ * field, amount, lease, balance, daily cap, monthly cap, enforce, admitted].
+ */
 function reserveArgs(n = 0) {
 	return vi.mocked(redisClient.eval).mock.calls[n];
 }
@@ -129,8 +131,7 @@ beforeEach(() => {
 	vi.stubEnv("GATEWAY_SPEND_HOLD_MAX_TIER", "2");
 	vi.stubEnv("GATEWAY_ORG_INFLIGHT_STALE_SECONDS", "1800");
 	vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
-	vi.mocked(redisClient.mget).mockResolvedValue(["3", "40"]);
-	vi.mocked(redisClient.eval).mockResolvedValue([1, 0, 0, 0, 0]);
+	vi.mocked(redisClient.eval).mockResolvedValue([1, 0, 0, 0, 0, 1]);
 	pipeline.exec.mockResolvedValue([[null, 1]]);
 });
 
@@ -291,7 +292,6 @@ describe("assertSpendHold scope", () => {
 			await promise;
 			expect(estimate).not.toHaveBeenCalled();
 			expect(redisClient.eval).not.toHaveBeenCalled();
-			expect(redisClient.mget).not.toHaveBeenCalled();
 		},
 	);
 
@@ -361,34 +361,39 @@ describe("assertSpendHold scope", () => {
 });
 
 describe("assertSpendHold admission", () => {
-	it("reserves micro-USD against balance and cap headroom", async () => {
+	it("reserves micro-USD against the balance and the spend caps", async () => {
 		const scope = makeScope(0);
 		await hold(scope, 1.5).promise;
 
 		const args = reserveArgs();
-		expect(args[2]).toBe(spendHoldKey(org.id));
-		expect(args[3]).toBe(scope.spendHold?.field);
-		expect(args.slice(4)).toEqual([
+		expect(args.slice(1, 5)).toEqual([
+			3,
+			spendHoldKey(org.id),
+			expect.stringMatching(/^spend_cap:daily:org-1:\d{4}-\d{2}-\d{2}$/),
+			expect.stringMatching(/^spend_cap:monthly:org-1:\d{4}-\d{2}$/),
+		]);
+		expect(args[5]).toBe(scope.spendHold?.field);
+		expect(args.slice(6)).toEqual([
 			"1500000", // estimate
 			"90000", // lease
 			"20000000", // balance
-			"22000000", // daily headroom: 25 - 3
-			"210000000", // monthly headroom: 250 - 40
+			"25000000", // daily cap; the script subtracts the day's spend
+			"250000000", // monthly cap
 			"1", // enforce
+			"0", // not admitted before
 		]);
 		expect(scope.spendHold?.state).toBe("held");
 		expect(scope.releases).toHaveLength(1);
 	});
 
-	it("leaves cap headroom unchecked when spend caps are off", async () => {
+	it("leaves the caps unchecked when spend caps are off", async () => {
 		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "false");
 		await hold(makeScope(0), 1).promise;
-		expect(reserveArgs().slice(7, 9)).toEqual(["", ""]);
-		expect(redisClient.mget).not.toHaveBeenCalled();
+		expect(reserveArgs().slice(9, 11)).toEqual(["", ""]);
 	});
 
 	it("rejects with a retryable 429 when running requests use the balance", async () => {
-		vi.mocked(redisClient.eval).mockResolvedValue([0, 1, 19_500_000, 4, 0]);
+		vi.mocked(redisClient.eval).mockResolvedValue([0, 1, 19_500_000, 4, 0, 0]);
 		const scope = makeScope(0);
 		const { promise, headers } = hold(scope, 1.64);
 
@@ -406,7 +411,7 @@ describe("assertSpendHold admission", () => {
 	});
 
 	it("records cap rejections as spend cap hits", async () => {
-		vi.mocked(redisClient.eval).mockResolvedValue([0, 2, 20_000_000, 3, 0]);
+		vi.mocked(redisClient.eval).mockResolvedValue([0, 2, 20_000_000, 3, 0, 0]);
 		const { promise } = hold(makeScope(0), 3);
 		await expect(promise).rejects.toThrow("remaining daily spend limit");
 		expect(actions.recordLimitHit).toHaveBeenCalledWith(
@@ -414,20 +419,25 @@ describe("assertSpendHold admission", () => {
 		);
 	});
 
-	it("admits in shadow mode and reports the would-be rejection", async () => {
+	it("admits in shadow mode without a hold and reports the would-be rejection", async () => {
 		vi.stubEnv("GATEWAY_SPEND_HOLD_MODE", "shadow");
-		vi.mocked(redisClient.eval).mockResolvedValue([1, 1, 19_500_000, 4, 0]);
-		await expect(hold(makeScope(0), 1).promise).resolves.toBeUndefined();
-		expect(reserveArgs().at(-1)).toBe("0");
+		vi.mocked(redisClient.eval).mockResolvedValue([1, 1, 19_500_000, 4, 0, 0]);
+		const scope = makeScope(0);
+		await expect(hold(scope, 1).promise).resolves.toBeUndefined();
+		expect(reserveArgs().at(-2)).toBe("0");
 		expect(instrumentation.gatewaySpendHoldsTotal.inc).toHaveBeenCalledWith({
 			result: "shadow_rejected",
 			reason: "balance",
 		});
 		expect(actions.recordLimitHit).not.toHaveBeenCalled();
+		// Nothing was written, as under enforce, so there is nothing to renew.
+		expect(scope.spendHold?.state).toBe("reserving");
+		renewSpendHoldsForTests();
+		expect(pipeline.eval).not.toHaveBeenCalled();
 	});
 
 	it("counts holds pruned after their lease expired", async () => {
-		vi.mocked(redisClient.eval).mockResolvedValue([1, 0, 0, 0, 2]);
+		vi.mocked(redisClient.eval).mockResolvedValue([1, 0, 0, 0, 2, 1]);
 		await hold(makeScope(0), 1).promise;
 		expect(
 			instrumentation.gatewaySpendHoldsExpiredTotal.inc,
@@ -467,7 +477,7 @@ describe("assertSpendHold release", () => {
 	});
 
 	it("releases a rejected request's (unwritten) hold harmlessly", async () => {
-		vi.mocked(redisClient.eval).mockResolvedValue([0, 1, 30_000_000, 2, 0]);
+		vi.mocked(redisClient.eval).mockResolvedValue([0, 1, 30_000_000, 2, 0, 0]);
 		const scope = makeScope(0);
 		await hold(scope, 1).promise.catch(() => undefined);
 		releaseInflightScope(scope);
@@ -480,7 +490,10 @@ describe("assertSpendHold release", () => {
 		await hold(scope, 1).promise;
 		await hold(scope, 2).promise;
 
-		expect(reserveArgs(1)[3]).toBe(reserveArgs(0)[3]);
+		expect(reserveArgs(1)[5]).toBe(reserveArgs(0)[5]);
+		// The second hop tells the script the scope was admitted before.
+		expect(reserveArgs(0).at(-1)).toBe("0");
+		expect(reserveArgs(1).at(-1)).toBe("1");
 		expect(scope.releases).toHaveLength(1);
 	});
 
@@ -500,7 +513,7 @@ describe("assertSpendHold release", () => {
 		await flush();
 		expect(pipeline.hdel).not.toHaveBeenCalled();
 
-		resolveEval([1, 0, 0, 0, 0]);
+		resolveEval([1, 0, 0, 0, 0, 1]);
 		await promise;
 		await flush();
 		expect(pipeline.hdel).toHaveBeenCalledTimes(1);
@@ -520,7 +533,7 @@ describe("assertSpendHold release", () => {
 		await vi.advanceTimersByTimeAsync(300);
 		await expect(promise).resolves.toBeUndefined();
 
-		resolveEval([1, 0, 0, 0, 0]);
+		resolveEval([1, 0, 0, 0, 0, 1]);
 		await flush();
 		expect(scope.spendHold?.state).toBe("held");
 
@@ -538,7 +551,7 @@ describe("assertSpendHold release", () => {
 					resolveFirst = resolve;
 				}) as ReturnType<typeof redisClient.eval>,
 			)
-			.mockResolvedValueOnce([1, 0, 0, 0, 0]);
+			.mockResolvedValueOnce([1, 0, 0, 0, 0, 1]);
 		const scope = makeScope(0);
 		const first = hold(scope, 1).promise;
 		await vi.advanceTimersByTimeAsync(300);
@@ -549,7 +562,7 @@ describe("assertSpendHold release", () => {
 		await flush();
 		expect(pipeline.hdel).not.toHaveBeenCalled();
 
-		resolveFirst([1, 0, 0, 0, 0]);
+		resolveFirst([1, 0, 0, 0, 0, 1]);
 		await flush();
 		expect(pipeline.hdel).toHaveBeenCalledTimes(1);
 	});
@@ -591,7 +604,7 @@ describe("lease renewal", () => {
 	it("sends whole milliseconds for fractional lease seconds", async () => {
 		vi.stubEnv("GATEWAY_SPEND_HOLD_LEASE_SECONDS", "15.1251");
 		await hold(makeScope(0), 1).promise;
-		expect(reserveArgs()[5]).toBe("15125");
+		expect(reserveArgs()[7]).toBe("15125");
 	});
 
 	it("drops a hold whose scope never released it after the maximum age", async () => {
@@ -610,6 +623,32 @@ describe("lease renewal", () => {
 		expect(
 			instrumentation.gatewaySpendHoldsExpiredTotal.inc,
 		).toHaveBeenCalled();
+	});
+
+	it("writes nothing for a hop still pending when the hold aged out", async () => {
+		vi.useFakeTimers();
+		vi.stubEnv("GATEWAY_ORG_INFLIGHT_STALE_SECONDS", "60");
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+		await vi.advanceTimersByTimeAsync(61_000);
+
+		await runInInflightScope(scope, async () => {
+			await assertSpendHold(
+				{ header: () => undefined },
+				{
+					org,
+					availableCreditsUsd: 20,
+					estimate: async () => {
+						// The renewal timer ages the hold out while this hop estimates.
+						renewSpendHoldsForTests();
+						return 1;
+					},
+				},
+			);
+		});
+
+		expect(scope.spendHold?.state).toBe("released");
+		expect(redisClient.eval).toHaveBeenCalledTimes(1);
 	});
 
 	it("renews running holds and stops renewing released ones", async () => {
@@ -641,6 +680,21 @@ describe("lease renewal", () => {
 		pipeline.eval.mockClear();
 		renewSpendHoldsForTests();
 		expect(pipeline.eval).not.toHaveBeenCalled();
+	});
+
+	it("rewrites and renews a lost hold on the request's next hop", async () => {
+		const scope = makeScope(0);
+		await hold(scope, 1).promise;
+		pipeline.exec.mockResolvedValueOnce([[null, 0]]);
+		renewSpendHoldsForTests();
+		await flush();
+
+		await hold(scope, 1).promise;
+		// Admitted before, so the script cannot reject the running request.
+		expect(reserveArgs(1).at(-1)).toBe("1");
+		pipeline.eval.mockClear();
+		renewSpendHoldsForTests();
+		expect(pipeline.eval).toHaveBeenCalledTimes(1);
 	});
 
 	it("renews on a timer a third of the lease apart", async () => {
