@@ -219,6 +219,30 @@ describe("collapseImageGenSse", () => {
 		},
 	);
 
+	test.each([
+		'{"bad":,',
+		'{"bad":',
+		"[",
+		'{"type":"image_generation.partial_image",',
+	])("retains the completed image following %s", (invalid) => {
+		const completed = JSON.stringify({
+			type: "image_generation.completed",
+			b64_json: "OK",
+		});
+		const text = "data: " + invalid + "\ndata: " + completed;
+		expect(collapseImageGenSse(text)).toMatchObject({
+			json: { data: [{ b64_json: "OK" }] },
+		});
+	});
+
+	test("ignores trailing garbage without losing the completed image", () => {
+		const text =
+			'data:{"type":"image_edit.completed","b64_json":"OK"}\ndata: malformed';
+		expect(collapseImageGenSse(text)).toMatchObject({
+			json: { data: [{ b64_json: "OK" }] },
+		});
+	});
+
 	test("keeps nested objects and arrays in one completed event", () => {
 		const text = [
 			'data: {"type":"image_generation.completed","b64_json":"OK","usage":',

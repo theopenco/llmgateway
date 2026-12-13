@@ -50,14 +50,32 @@ export function* bufferedSseData(text: string) {
 		const startsRecord =
 			!nested && (value.startsWith("{") || value.startsWith("["));
 		if (fields.length && (!line || value === "[DONE]" || startsRecord)) {
-			yield fields.join("\n");
+			yield* bufferedPayloads(fields);
 			fields.length = 0;
 		}
 		if (value && value !== "[DONE]") {
 			fields.push(value);
 		}
 	}
-	if (fields.length) {
-		yield fields.join("\n");
+	yield* bufferedPayloads(fields);
+}
+
+function bufferedPayloads(fields: string[]): string[] {
+	if (fields.length < 2) {
+		return fields;
 	}
+	const joined = fields.join("\n");
+	const hasStandaloneCandidate = fields.some(
+		(field) =>
+			(field.startsWith("{") && field.endsWith("}")) ||
+			(field.startsWith("[") && field.endsWith("]")),
+	);
+	if (hasStandaloneCandidate) {
+		try {
+			JSON.parse(joined);
+		} catch {
+			return fields;
+		}
+	}
+	return [joined];
 }
