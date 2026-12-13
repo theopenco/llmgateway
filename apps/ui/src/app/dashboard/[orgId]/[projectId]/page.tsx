@@ -2,7 +2,7 @@ import { HydrationBoundary, dehydrate } from "@tanstack/react-query";
 import { redirect } from "next/navigation";
 
 import { DashboardClient } from "@/components/dashboard/dashboard-client";
-import { getOrganizations } from "@/lib/server-api";
+import { getOrganizations, getUserMe } from "@/lib/server-api";
 import { createServerQuery } from "@/lib/server-query";
 import { getTimeZonePreference } from "@/lib/timezone-server";
 
@@ -47,9 +47,22 @@ export default async function Dashboard({
 		}),
 	);
 
+	// getUserMe() shares the dashboard layout's in-flight request.
+	const [orgsData, userData] = await Promise.all([
+		orgsDataPromise,
+		getUserMe(),
+	]);
+
+	// Layouts and pages render in parallel, so this page runs even when the
+	// dashboard layout sends a visitor without a session to /login. Streaming
+	// the prefetch then would hand the browser a query that fails with 401,
+	// which the server logs as an unhandled render error.
+	if (!userData?.user) {
+		return null;
+	}
+
 	// Project-scoped "developer" members don't get the project-wide dashboard —
 	// send them to their personal usage view.
-	const orgsData = await orgsDataPromise;
 	const role = orgsData?.organizations?.find((o) => o.id === orgId)?.role;
 	if (role === "developer") {
 		redirect(`/dashboard/${orgId}/${projectId}/me`);
