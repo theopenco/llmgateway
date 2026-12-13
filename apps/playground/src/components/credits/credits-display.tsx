@@ -1,6 +1,7 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
+import Decimal from "decimal.js";
 import { ChevronRight, CreditCard, Sparkles, TrendingUp } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
@@ -69,13 +70,13 @@ export function CreditsDisplay({
 		);
 	}
 
-	const creditsBalance = Number(organization?.credits ?? 0);
+	const creditsBalance = new Decimal(organization?.credits ?? 0);
 
 	const planRemaining = hasActivePlan
 		? Number(plan!.chatPlanCreditsRemaining)
 		: 0;
-	const isLowCredits = creditsBalance < 1;
-	const hasNoCredits = creditsBalance <= 0;
+	const isLowCredits = creditsBalance.lt(1);
+	const hasNoCredits = creditsBalance.lte(0);
 
 	return (
 		<div className="px-2 py-1.5">
@@ -127,7 +128,7 @@ export function CreditsDisplay({
 								<span
 									className={`text-xs ${hasNoCredits ? "text-destructive" : isLowCredits ? "text-yellow-600" : "text-muted-foreground"}`}
 								>
-									${formatCredits(creditsBalance)}
+									${formatCredits(creditsBalance.toNumber())}
 								</span>
 							</div>
 						</div>

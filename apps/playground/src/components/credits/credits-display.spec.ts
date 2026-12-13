@@ -16,6 +16,7 @@ it.each([
 	["0", "$0.00", "No credits remaining"],
 	["0.00001", "$0.00001", "Low credits remaining"],
 	["0.999", "$0.999", "Low credits remaining"],
+	["0.99999999999999999", "$1.00", "Low credits remaining"],
 ] as const)(
 	"shows the balance and warning for %s credits",
 	(credits, label, warning) => {
