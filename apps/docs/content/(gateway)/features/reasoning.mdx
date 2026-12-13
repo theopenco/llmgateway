@@ -20,8 +20,10 @@ You can find all reasoning-enabled models on our [models page with reasoning fil
 - Z.AI's reasoning models
 
 <Callout type="info">
-	Some models may reason internally even if the `reasoning_effort` parameter is
-	not specified.
+	When OpenAI serves a request through its Responses API and the model supports
+	`none`, the gateway leaves an unspecified effort up to the model. For example,
+	GPT-5.4 mini defaults to `none`, while GPT-5.5 defaults to `medium`. Set
+	`reasoning.effort` to `"medium"` if you need that level on both.
 </Callout>
 
 ## Using the Reasoning Parameter

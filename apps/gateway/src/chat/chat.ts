@@ -3000,19 +3000,22 @@ chat.openapi(completions, async (c) => {
 	// - hybrid mode: providers with a DB key keep all regions (user chose their region);
 	//   providers without a DB key are filtered like credits mode
 	// - api-keys mode: no filtering (all regions available, user picks via DB key)
-	//
-	// Variant- and model-agnostic: this runs before the organization (and with
-	// it the env-var variant) is resolved, exactly like the env-var side.
-	const managedRegionAvailability =
-		project.mode === "api-keys"
-			? EMPTY_MANAGED_PROVIDER_AVAILABILITY
-			: await findManagedProviderAvailability(
-					undefined,
-					undefined,
-					undefined,
-					undefined,
-					project.organizationId,
-				);
+	const [managedRegionAvailability, dbProviderKeys, initialOrganization] =
+		await Promise.all([
+			project.mode === "api-keys"
+				? EMPTY_MANAGED_PROVIDER_AVAILABILITY
+				: findManagedProviderAvailability(
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						project.organizationId,
+					),
+			project.mode === "hybrid"
+				? findActiveProviderKeys(project.organizationId)
+				: [],
+			findOrganizationById(project.organizationId),
+		]);
 	if (project.mode === "credits") {
 		modelInfo = {
 			...modelInfo,
@@ -3030,7 +3033,6 @@ chat.openapi(completions, async (c) => {
 			managedRegionAvailability,
 		);
 	} else if (project.mode === "hybrid") {
-		const dbProviderKeys = await findActiveProviderKeys(project.organizationId);
 		const providersWithDbKeys = new Set(dbProviderKeys.map((k) => k.provider));
 		const filterHybridRegions = (
 			expanded: ProviderModelMapping[],
@@ -3052,8 +3054,7 @@ chat.openapi(completions, async (c) => {
 		allModelProviders = filterHybridRegions(allModelProviders);
 	}
 
-	// Fetch organization for coding model restriction check and credit validation
-	let organization = await findOrganizationById(project.organizationId);
+	let organization = initialOrganization;
 
 	if (!organization) {
 		throw new HTTPException(500, {
@@ -7873,21 +7874,6 @@ chat.openapi(completions, async (c) => {
 		currentCredentialSource(),
 		currentProviderKeyIdentity(),
 	);
-	if (routingMetadata) {
-		// Same resolver (and therefore the same model-aware filter) the retry
-		// path uses, so the list never changes shape just because a request
-		// fell back.
-		const eligibleProviderKeys = await resolveEligibleProviderKeys({
-			projectMode: project.mode,
-			organizationId: project.organizationId,
-			provider: usedProvider,
-			usedInternalModel,
-			serviceTierKeyFilter,
-		});
-		if (eligibleProviderKeys) {
-			routingMetadata = { ...routingMetadata, eligibleProviderKeys };
-		}
-	}
 
 	// The SA JSON is the long-lived credential (kept in usedApiKeyHash above
 	// for health tracking); the short-lived access token travels in the
@@ -7913,10 +7899,25 @@ chat.openapi(completions, async (c) => {
 	let tieredContentFilter: TieredContentFilterOutcome = null;
 	let pendingTieredContentFilter: Promise<TieredContentFilterOutcome> | null =
 		null;
+	const [contentFilterSettings, eligibleProviderKeys] = await Promise.all([
+		getContentFilterSettings(),
+		routingMetadata
+			? resolveEligibleProviderKeys({
+					projectMode: project.mode,
+					organizationId: project.organizationId,
+					provider: usedProvider,
+					usedInternalModel,
+					serviceTierKeyFilter,
+				})
+			: undefined,
+	]);
+	if (routingMetadata && eligibleProviderKeys) {
+		routingMetadata = { ...routingMetadata, eligibleProviderKeys };
+	}
 	const tieredContentFilterPlan = await resolveTieredContentFilterPlan(
 		organization,
 		usedProvider,
-		await getContentFilterSettings(),
+		contentFilterSettings,
 	);
 	if (tieredContentFilterPlan) {
 		const started = await startTieredContentFilter({
