@@ -2922,6 +2922,7 @@ export const log = snakeCase.table(
 		customHeaders: json().$type<{ [key: string]: string }>(),
 		routingMetadata: json().$type<
 			RoutingMetadataBase & {
+				providerTimingUnavailable?: boolean;
 				filteredProviders?: Array<{
 					providerId: string;
 					reasons: string[];

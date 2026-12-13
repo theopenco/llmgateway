@@ -270,7 +270,10 @@ describe("AWS EventStream framing", () => {
 				expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
 			} else {
 				expect(entry.timeToFirstToken).toBeNull();
-				expect(entry.duration).toBe(0);
+				expect(entry.duration).toBeGreaterThanOrEqual(290);
+				expect(entry.routingMetadata).toMatchObject({
+					providerTimingUnavailable: true,
+				});
 			}
 		},
 	);

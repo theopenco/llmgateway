@@ -14443,7 +14443,13 @@ chat.openapi(completions, async (c) => {
 						...baseLogEntry,
 						providerKeyId: trackedKeyHealthId ?? null,
 						id: finalLogId,
-						duration: streamTiming.backpressured ? 0 : duration,
+						duration,
+						...(streamTiming.backpressured && {
+							routingMetadata: {
+								...baseLogEntry.routingMetadata,
+								providerTimingUnavailable: true,
+							},
+						}),
 						timeToFirstToken: streamTiming.backpressured
 							? null
 							: timeToFirstToken,

@@ -1944,14 +1944,17 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 									...baseLogEntry,
 									id: finalLogId,
 									upstreamRequestId,
-									routingMetadata: buildSpeechRoutingMetadata(
-										usedApiKeyHash,
-										credentialSource,
-										usedProviderKey,
-									),
-									duration: stats.backpressured
-										? 0
-										: (stats.completedAt ?? Date.now()) - startedAt,
+									routingMetadata: {
+										...buildSpeechRoutingMetadata(
+											usedApiKeyHash,
+											credentialSource,
+											usedProviderKey,
+										),
+										...(stats.backpressured && {
+											providerTimingUnavailable: true,
+										}),
+									},
+									duration: (stats.completedAt ?? Date.now()) - startedAt,
 									timeToFirstToken:
 										stats.backpressured || stats.firstAudioAt === null
 											? null

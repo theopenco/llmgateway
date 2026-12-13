@@ -291,8 +291,9 @@ function speechStreamingTests() {
 			await new Promise((resolve) => setTimeout(resolve, 200));
 			expect((await response.arrayBuffer()).byteLength).toBe(6 * audio.length);
 			const [entry] = await waitForLogs(1);
+			expect(entry.duration).toBeGreaterThanOrEqual(190);
 			expect(entry).toMatchObject({
-				duration: 0,
+				routingMetadata: { providerTimingUnavailable: true },
 				timeToFirstToken: null,
 				hasError: false,
 				canceled: false,
@@ -334,7 +335,11 @@ function speechStreamingTests() {
 				unifiedFinishReason: "canceled",
 				responseSize: 0,
 			});
-			expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+			if (full) {
+				expect(entry.duration).toBeGreaterThanOrEqual(190);
+			} else {
+				expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+			}
 			expect(Number(entry.cost)).toBeGreaterThan(0);
 		},
 	);

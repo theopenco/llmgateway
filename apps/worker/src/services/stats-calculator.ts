@@ -167,7 +167,10 @@ const PERFORMANCE_COLUMNS = [
 function performanceSamplesSql() {
 	const eligible = sql`${log.cached} IS NOT TRUE AND ${log.canceled} IS NOT TRUE
 		AND coalesce(${log.unifiedFinishReason}, '') NOT IN ('client_error', 'canceled')`;
-	const success = sql`${eligible} AND ${log.hasError} IS NOT TRUE AND ${log.duration} > 0
+	const providerTimed = sql`case when ${log.streamed} and ${log.timeToFirstToken} is null and ${log.timeToFirstReasoningToken} is null
+		then (${log.routingMetadata} ->> 'providerTimingUnavailable') is distinct from 'true'
+		else true end`;
+	const success = sql`${eligible} AND ${log.hasError} IS NOT TRUE AND ${log.duration} > 0 AND ${providerTimed}
 		AND coalesce(${log.unifiedFinishReason}, '') NOT IN ('gateway_error', 'upstream_error')`;
 	const firstToken = sql`least(${log.timeToFirstToken}, ${log.timeToFirstReasoningToken})`;
 	const timedStream = sql`${success} AND ${log.streamed} AND ${firstToken} BETWEEN 0 AND ${log.duration}`;
