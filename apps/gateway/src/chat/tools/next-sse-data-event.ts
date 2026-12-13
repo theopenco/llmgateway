@@ -54,7 +54,7 @@ function toEvent(
 		: { dataIndex, eventEnd, data, hasParsed: true, parsed };
 }
 
-/** Complete JSON can arrive without a delimiter. Otherwise wait for the blank line before joining fields. */
+/** Only dispatch an unterminated event when its JSON is complete. */
 export function nextSseDataEvent(
 	buffer: string,
 	searchStart: number,
@@ -91,22 +91,24 @@ export function nextSseDataEvent(
 			return null;
 		}
 		const boundary = buffer.indexOf("\n\n", end);
-		if (boundary === -1) {
-			return null;
-		}
 		if (end === boundary) {
 			return toEvent(cursor, end, candidate, NOT_PARSED);
 		}
-		const frame = buffer.slice(cursor, boundary);
-		const data = sseFrameData(frame);
-		if (data === candidate && !frame.includes("\ndata:")) {
+		const eventEnd = boundary === -1 ? buffer.length : boundary;
+		const frame = buffer.slice(cursor, eventEnd);
+		if (!frame.includes("\ndata:")) {
 			const raw = frame.slice(5).trim();
-			const rawJson = parseJsonCandidate(raw, false);
+			const rawJson = parseJsonCandidate(raw, boundary === -1);
 			if (rawJson !== NOT_PARSED) {
-				return toEvent(cursor, boundary, raw, rawJson);
+				return toEvent(cursor, eventEnd, raw, rawJson);
 			}
 		}
-		return toEvent(cursor, boundary, data, NOT_PARSED);
+		const data = sseFrameData(frame);
+		const json = parseJsonCandidate(data, boundary === -1);
+		if (boundary === -1 && json === NOT_PARSED) {
+			return null;
+		}
+		return toEvent(cursor, eventEnd, data, json);
 	}
 	return null;
 }

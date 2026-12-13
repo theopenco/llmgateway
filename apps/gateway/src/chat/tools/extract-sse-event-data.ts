@@ -45,11 +45,11 @@ export function* bufferedSseData(text: string) {
 		}
 		const value = line.slice(5).trim();
 		const last = fields.at(-1);
-		const adjacentRecords =
-			last &&
-			(last.endsWith("}") || last.endsWith("]")) &&
-			(value.startsWith("{") || value.startsWith("["));
-		if (fields.length && (!line || value === "[DONE]" || adjacentRecords)) {
+		const nested =
+			last?.endsWith(":") || last?.endsWith("[") || last?.endsWith(",");
+		const startsRecord =
+			!nested && (value.startsWith("{") || value.startsWith("["));
+		if (fields.length && (!line || value === "[DONE]" || startsRecord)) {
 			yield fields.join("\n");
 			fields.length = 0;
 		}

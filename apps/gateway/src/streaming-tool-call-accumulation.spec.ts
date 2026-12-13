@@ -178,6 +178,26 @@ describe("streaming tool-call accumulation", () => {
 		},
 	);
 
+	it("delivers a complete raw multiline chunk at EOF without a blank separator", async () => {
+		await addProviderKey("openai");
+		const chunk = openAiChunk({ content: "last token" }, "stop");
+		mockUpstream(
+			"text/event-stream",
+			() =>
+				"data: " +
+				JSON.stringify({ ...chunk, usage: OPENAI_USAGE_CHUNK.usage }, null, 2),
+		);
+		const events = extractSseEventData(await streamChat("openai/gpt-4o-mini"));
+		expect(events.some((event) => event.includes("last token"))).toBe(true);
+		expect(
+			events.some((event) => event.includes('"finish_reason":"stop"')),
+		).toBe(true);
+		const [log] = await waitForLogs(1);
+		expect(log.hasError).toBe(false);
+		expect(Number(log.completionTokens)).toBe(8);
+		expect(Number(log.cost)).toBeGreaterThan(0);
+	});
+
 	it("keeps usage billable when the provider sends an empty data keepalive", async () => {
 		await addProviderKey("openai");
 		mockUpstream(

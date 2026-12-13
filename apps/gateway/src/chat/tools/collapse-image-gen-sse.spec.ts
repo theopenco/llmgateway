@@ -205,6 +205,32 @@ describe("collapseImageGenSse", () => {
 		});
 	});
 
+	test.each(["\n", "\n\n"])(
+		"recovers the completed image after a malformed record with %j",
+		(separator) => {
+			const completed = JSON.stringify({
+				type: "image_generation.completed",
+				b64_json: "OK",
+			});
+			const result = collapseImageGenSse(
+				"data: not-json" + separator + "data: " + completed,
+			);
+			expect(result).toMatchObject({ json: { data: [{ b64_json: "OK" }] } });
+		},
+	);
+
+	test("keeps nested objects and arrays in one completed event", () => {
+		const text = [
+			'data: {"type":"image_generation.completed","b64_json":"OK","usage":',
+			'data: {"items":[',
+			'data: {"n":1},',
+			'data: {"n":2}]}}',
+		].join("\n");
+		expect(collapseImageGenSse(text)).toMatchObject({
+			json: { usage: { items: [{ n: 1 }, { n: 2 }] } },
+		});
+	});
+
 	test("ignores [DONE] sentinel and unparseable lines", () => {
 		const text = [
 			"data: not-json",

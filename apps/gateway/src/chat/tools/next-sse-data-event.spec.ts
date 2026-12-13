@@ -369,6 +369,28 @@ describe("nextSseDataEvent", () => {
 		expect(nextSseDataEvent(event, 0)?.data).toBe(openAiChunk("split"));
 	});
 
+	it.each(["", "data: "])(
+		"validates multiline tails with %j continuations before a blank line",
+		(prefix) => {
+			const wire =
+				'data: {"choices":[\n' +
+				prefix +
+				'{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}\n' +
+				prefix +
+				"]}";
+			expect(nextSseDataEvent(wire.slice(0, -1), 0)).toBeNull();
+			for (const parts of [[wire], splitEvery(wire, 1), splitEvery(wire, 7)]) {
+				const events = frame(parts, nextSseDataEvent);
+				expect(events).toHaveLength(1);
+				expect(JSON.parse(events[0].data)).toEqual({
+					choices: [
+						{ index: 0, delta: { content: "hello" }, finish_reason: "stop" },
+					],
+				});
+			}
+		},
+	);
+
 	it("keeps a JSON value that continues on the next line together", () => {
 		const text = 'data: {"a":\n1}\n\ndata: {"b":2}\n\n';
 		const events = frame([text], nextSseDataEvent);
