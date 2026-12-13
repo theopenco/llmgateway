@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import * as cachedQueries from "@/lib/cached-queries.js";
@@ -12,8 +12,19 @@ vi.mock("@/lib/cached-queries.js", async (importOriginal) => ({
 }));
 
 describe("database circuit open without a stale fallback", () => {
+	const previousOpenMs = process.env.DB_CIRCUIT_OPEN_MS;
+
+	beforeEach(() => {
+		process.env.DB_CIRCUIT_OPEN_MS = "5000";
+	});
+
 	afterEach(() => {
 		vi.resetAllMocks();
+		if (previousOpenMs === undefined) {
+			delete process.env.DB_CIRCUIT_OPEN_MS;
+		} else {
+			process.env.DB_CIRCUIT_OPEN_MS = previousOpenMs;
+		}
 	});
 
 	test("GET /v1/models returns 503 with Retry-After", async () => {
