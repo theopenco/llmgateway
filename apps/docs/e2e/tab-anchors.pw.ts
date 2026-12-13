@@ -19,19 +19,27 @@ test("TOC link switches tab and scrolls to the heading", async ({ page }) => {
 		page.getByRole("tab", { name: "Claude Code", exact: true }),
 	).toHaveAttribute("aria-selected", "true");
 
-	await page.locator('#nd-toc a[href="#configure-cursor"]').click();
+	await page.locator('#nd-toc a[href="#configure-grok-build"]').click();
 
 	await expect(
-		page.getByRole("tab", { name: "Cursor", exact: true }),
+		page.getByRole("tab", { name: "Grok Build", exact: true }),
 	).toHaveAttribute("aria-selected", "true");
-	await expect(page.locator("#configure-cursor")).toBeInViewport();
-	await expect(page).toHaveURL(/#configure-cursor$/);
+	await expect(page.locator("#configure-grok-build")).toBeInViewport();
+	await expect(page).toHaveURL(/#configure-grok-build$/);
 
 	await page.locator('#nd-toc a[href="#configure-codex"]').click();
 	await expect(
 		page.getByRole("tab", { name: "Codex", exact: true }),
 	).toHaveAttribute("aria-selected", "true");
 	await expect(page.locator("#configure-codex")).toBeInViewport();
+});
+
+test("old Cursor bookmarks open the Grok Build tab", async ({ page }) => {
+	await page.goto(`${PAGE}#configure-cursor`);
+	await expect(
+		page.getByRole("tab", { name: "Grok Build", exact: true }),
+	).toHaveAttribute("aria-selected", "true");
+	await expect(page.locator("#configure-grok-build")).toBeInViewport();
 });
 
 test("tabs still switch manually", async ({ page }) => {

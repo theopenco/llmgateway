@@ -9,7 +9,7 @@ export default function GuidesOgImage() {
 		eyebrow: "Guides",
 		title: "Plug DevPass into your coding agent",
 		subtitle:
-			"Step-by-step setup for Claude Code, OpenCode, Cursor, Cline, and every OpenAI-compatible tool.",
+			"Step-by-step setup for Claude Code, OpenCode, Grok Build, Cline, and every OpenAI-compatible tool.",
 		path: "/guides",
 	});
 }

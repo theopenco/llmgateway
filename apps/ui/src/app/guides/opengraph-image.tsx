@@ -31,7 +31,7 @@ const AGENT_ROWS = [
 	[
 		{ key: "claude-code", Icon: AnthropicIcon },
 		{ key: "codex-cli", Icon: CodexCliIcon },
-		{ key: "cursor", Icon: CursorIcon },
+		{ key: "grok-build", Icon: CursorIcon },
 		{ key: "cline", Icon: ClineIcon },
 		{ key: "opencode", Icon: OpenCodeIcon },
 		{ key: "devpass-code", Icon: DevPassCodeIcon },

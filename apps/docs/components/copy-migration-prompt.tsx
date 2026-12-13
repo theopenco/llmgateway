@@ -79,8 +79,8 @@ export function CopyMigrationPrompt({
 						Let your AI agent do the migration
 					</p>
 					<p className="my-0 mt-1 text-[13px] leading-relaxed text-fd-muted-foreground">
-						Copy this prompt into Claude Code, Cursor, or any coding agent — it
-						reads our docs and handles the migration from {provider} for you.
+						Copy this prompt into Claude Code, Grok Build, or any coding agent —
+						it reads our docs and handles the migration from {provider} for you.
 					</p>
 				</div>
 				<button

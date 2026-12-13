@@ -9,6 +9,6 @@ export default function Image() {
 		eyebrow: "MCP",
 		title: "MCP Server for 200+ Models",
 		subtitle:
-			"Plug every model into Claude Code, Cursor, and any MCP client through one gateway.",
+			"Plug every model into Claude Code, Grok Build, and any MCP client through one gateway.",
 	});
 }
