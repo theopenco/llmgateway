@@ -1,8 +1,10 @@
 # DevPass by LLM Gateway — Pricing
 
-Last updated: 2026-11-10
+Last updated: 2026-12-13
 
-> DevPass is a flat-price monthly subscription for AI coding tools. One API key connects the models in the live [DevPass catalogue](https://devpass.llmgateway.io/models) in any OpenAI- or Anthropic-compatible coding agent (DevPass Code, Claude Code, OpenCode, Grok Build, Cline, and more). Usage is metered at provider list rates with no token markup.
+> DevPass is a flat-price monthly subscription for AI coding tools. Use one key for the [DevPass catalogue](https://devpass.llmgateway.io/models) in compatible tools such as Claude Code, OpenCode and Cline. Usage is metered at provider list rates with no token markup.
+
+[Grok Build](https://llmgateway.io/guides/grok-build) requires a plan that allows custom keys and a supported non-reasoning desktop chat model. Free and Plus do not support custom keys. Tab completion stays separate.
 
 ## Lite
 

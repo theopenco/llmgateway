@@ -111,7 +111,7 @@ env_key = "LLM_GATEWAY_API_KEY"
 wire_api = "responses"
 ```
 
-OpenCode, Grok Build and Qwen Code take an OpenAI-compatible base URL of `https://api.llmgateway.io/v1` in their provider settings. Then run the same REA prompt that stopped yesterday.
+OpenCode and Qwen Code take an OpenAI-compatible base URL of `https://api.llmgateway.io/v1` in their provider settings. Then run the same REA prompt that stopped yesterday.
 
 Two gateway features matter for long RE sessions. Prompt caching means the fiftieth question about the same Ghidra export does not pay full price for the export again. And a model ID without a provider prefix can retry on another eligible provider during an outage, which only helps for models served by more than one provider, so check provider coverage on the models page before planning an overnight trace.
 

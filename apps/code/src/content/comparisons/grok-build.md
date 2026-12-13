@@ -57,4 +57,4 @@ Teams and Enterprise can also pay the [Grok Build Token Rate](https://docs.grok.
 
 ## Compare the same workload
 
-If you mostly use Tab completion and built-in models, a Grok Build subscription may be all you need. If you switch between tools, compare your third-party usage with the [DevPass coding catalogue](/coding-models). New Lite, Pro and Max subscriptions include **$58, $158 and $358** of monthly model usage respectively. All models share a rolling 24-hour limit. Premium models also have a weekly limit. [Pay-as-you-go overflow](/pricing) is optional.
+If you mostly use Tab completion and built-in models, a Grok Build subscription may be all you need. If you switch between tools, compare your third-party usage with the [DevPass coding catalogue](/coding-models). New Lite, Pro and Max subscriptions include **$58, $158 and $358** of monthly model usage respectively. All models share a daily allowance. The first charge starts a fixed 24-hour window. The allowance resets when the window ends, and the next charge starts a new one. Premium models also have a weekly limit. [Pay-as-you-go overflow](/pricing) is optional.
