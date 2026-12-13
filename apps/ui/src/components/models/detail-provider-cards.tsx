@@ -8,10 +8,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ModelCtaButton } from "@/components/models/model-cta-button";
 import { Button } from "@/lib/components/button";
 import { TooltipProvider } from "@/lib/components/tooltip";
-import {
-	MIN_SIGNIFICANT_REQUESTS,
-	useModelBenchmarks,
-} from "@/lib/use-model-benchmarks";
+import { formatThroughput } from "@/lib/provider-stats";
+import { useModelBenchmarks } from "@/lib/use-model-benchmarks";
 import { cn } from "@/lib/utils";
 
 import {
@@ -19,7 +17,6 @@ import {
 	getProviderIcon,
 	isMappingDeactivated,
 } from "@llmgateway/shared/components";
-import { formatNumber } from "@llmgateway/shared/number-format";
 
 import { formatDetailPrice } from "./detail-price";
 import { ProviderSection } from "./model-card";
@@ -115,7 +112,13 @@ function groupSortValue(
 	}
 }
 
-export function DetailProviderCards({ model }: { model: ModelWithProviders }) {
+export function DetailProviderCards({
+	model,
+	performanceModelId,
+}: {
+	model: ModelWithProviders;
+	performanceModelId: string;
+}) {
 	const router = useRouter();
 	const pathname = usePathname();
 	const prefersReducedMotion = useReducedMotion();
@@ -126,7 +129,7 @@ export function DetailProviderCards({ model }: { model: ModelWithProviders }) {
 		data: benchmarks,
 		isFetched: benchmarksFetched,
 		isError: benchmarksErrored,
-	} = useModelBenchmarks(model.id);
+	} = useModelBenchmarks(performanceModelId);
 	const isImageGen = Array.isArray(model.output)
 		? model.output.includes("image")
 		: false;
@@ -225,10 +228,7 @@ export function DetailProviderCards({ model }: { model: ModelWithProviders }) {
 	const throughputByProvider = useMemo(() => {
 		const map = new Map<string, number>();
 		for (const p of benchmarks?.providers ?? []) {
-			if (
-				p.logsCount >= MIN_SIGNIFICANT_REQUESTS &&
-				p.tokensPerSecond !== null
-			) {
+			if (p.tokensPerSecond !== null) {
 				map.set(p.providerId, p.tokensPerSecond);
 			}
 		}
@@ -383,7 +383,7 @@ export function DetailProviderCards({ model }: { model: ModelWithProviders }) {
 										throughput !== undefined && (
 											<span className="inline-flex h-4 shrink-0 items-center gap-1 whitespace-nowrap rounded border border-border/50 bg-background/80 px-1.5 text-[10px] font-medium tabular-nums text-muted-foreground">
 												<Zap className="h-2.5 w-2.5 text-amber-500" />
-												{formatNumber(throughput)} tok/s
+												{formatThroughput(throughput)} tok/s
 											</span>
 										)
 									}

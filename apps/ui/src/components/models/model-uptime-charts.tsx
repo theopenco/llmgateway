@@ -31,13 +31,15 @@ import {
 import { useApi } from "@/lib/fetch-client";
 import {
 	formatCompact,
+	formatLatency,
+	formatPerformanceRate,
+	formatThroughput,
 	hasEnoughRequestsForStats,
 	hasEnoughTtftSamplesForStats,
 	MIN_REQUESTS_FOR_STATS,
 } from "@/lib/provider-stats";
 import { cn } from "@/lib/utils";
 
-import { deriveStabilityMetrics } from "@llmgateway/shared";
 import { getProviderIcon } from "@llmgateway/shared/components";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
@@ -89,31 +91,22 @@ function ProviderUptimeCard({ provider }: { provider: UptimeProvider }) {
 	const [activeMetric, setActiveMetric] = useState<ActiveMetric>("tokens");
 	const ProviderIcon = getProviderIcon(provider.providerId);
 	const config = chartConfigs[activeMetric];
-	const dataKeys = Object.keys(config);
+
 	const stacked = stackedMetrics.has(activeMetric);
 	// The newest bucket is the hour still in progress; it is drawn faded so a
 	// partial hour does not read as a drop in traffic.
 	const currentHourIndex = provider.points.length - 1;
 	const currentHourTimestamp = provider.points[currentHourIndex]?.timestamp;
 
-	const hasEnoughData = hasEnoughRequestsForStats(provider.logsCount);
-	// TTFT only has samples from streamed requests, so on top of the request
-	// threshold it also gates on its own streamed-sample count.
+	const hasEnoughData = hasEnoughRequestsForStats(provider.requestCount);
 	const hasEnoughTtftData =
 		hasEnoughData && hasEnoughTtftSamplesForStats(provider.ttftCount);
-
-	const stability = deriveStabilityMetrics({
-		logsCount: provider.logsCount,
-		clientErrorsCount: provider.clientErrorsCount,
-		gatewayErrorsCount: provider.gatewayErrorsCount,
-		upstreamErrorsCount: provider.upstreamErrorsCount,
-	});
-	// Same numerator and base as uptime (gateway + upstream errors over
-	// non-client-error requests), so the two headline numbers sum to 100%.
-	const errorRate =
-		stability.errorRate !== null
-			? Math.round(stability.errorRate * 10) / 10
-			: null;
+	const dataKeys = Object.keys(config).filter(
+		(key) => key !== "avgTtft" || hasEnoughTtftData,
+	);
+	const noLatency =
+		activeMetric === "latency" &&
+		(!hasEnoughData || provider.avgDuration === null);
 
 	const uptimeColor =
 		!hasEnoughData || provider.uptime === null
@@ -146,7 +139,7 @@ function ProviderUptimeCard({ provider }: { provider: UptimeProvider }) {
 							<CardDescription className="text-xs">
 								Last 24 hours · hourly
 								{!hasEnoughData &&
-									` · stats hidden until ${formatCompact(MIN_REQUESTS_FOR_STATS)} requests`}
+									` · stats require over ${formatNumber(MIN_REQUESTS_FOR_STATS)} valid requests`}
 							</CardDescription>
 						</div>
 					</div>
@@ -155,7 +148,7 @@ function ProviderUptimeCard({ provider }: { provider: UptimeProvider }) {
 							<span
 								className={cn("text-2xl font-bold tabular-nums", uptimeColor)}
 							>
-								{hasEnoughData ? `${provider.uptime.toFixed(1)}%` : "—"}
+								{hasEnoughData ? formatPerformanceRate(provider.uptime) : "—"}
 							</span>
 							<span className="text-[10px] uppercase tracking-wide text-muted-foreground">
 								Uptime
@@ -176,12 +169,12 @@ function ProviderUptimeCard({ provider }: { provider: UptimeProvider }) {
 						label="Avg TTFT"
 						value={
 							hasEnoughTtftData && provider.avgTtft !== null
-								? `${provider.avgTtft}ms`
+								? formatLatency(provider.avgTtft)
 								: "—"
 						}
 						sub={
 							hasEnoughData && provider.avgDuration !== null
-								? `${provider.avgDuration}ms duration`
+								? `${formatLatency(provider.avgDuration)} duration`
 								: undefined
 						}
 					/>
@@ -190,17 +183,17 @@ function ProviderUptimeCard({ provider }: { provider: UptimeProvider }) {
 						label="Throughput"
 						value={
 							hasEnoughData && provider.tokensPerSecond !== null
-								? `${formatNumber(provider.tokensPerSecond)} t/s`
+								? `${formatThroughput(provider.tokensPerSecond)} tok/s`
 								: "—"
 						}
 					/>
 					<Stat
 						icon={AlertTriangle}
 						label="Errors"
-						value={formatCompact(stability.errorsCount)}
+						value={formatCompact(provider.errorsCount)}
 						sub={
-							hasEnoughData && errorRate !== null
-								? `${errorRate.toFixed(1)}% rate`
+							hasEnoughData && provider.errorRate !== null
+								? `${formatPerformanceRate(provider.errorRate)} rate`
 								: undefined
 						}
 					/>
@@ -238,9 +231,12 @@ function ProviderUptimeCard({ provider }: { provider: UptimeProvider }) {
 				aria-labelledby={`metric-tab-${provider.providerId}-${activeMetric}`}
 				className="px-2 pb-4 sm:px-6"
 			>
-				{provider.logsCount === 0 && provider.totalTokens === 0 ? (
+				{noLatency ||
+				(provider.logsCount === 0 && provider.totalTokens === 0) ? (
 					<div className="flex h-[200px] items-center justify-center text-sm text-muted-foreground">
-						No traffic in the last 24 hours
+						{noLatency
+							? "Not enough latency data"
+							: "No traffic in the last 24 hours"}
 					</div>
 				) : (
 					<ChartContainer
@@ -283,7 +279,7 @@ function ProviderUptimeCard({ provider }: { provider: UptimeProvider }) {
 										}
 										valueFormatter={(value) =>
 											activeMetric === "latency"
-												? `${Math.round(value)}ms`
+												? formatLatency(value)
 												: formatNumber(value)
 										}
 									/>

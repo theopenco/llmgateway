@@ -152,7 +152,38 @@ function pickTierRoutingMetrics(
 	return metrics;
 }
 
-interface MappingMinuteStats extends Record<TierRoutingMetricColumn, number> {
+const PERFORMANCE_COLUMNS = [
+	"effectiveTtftMs",
+	"effectiveTtftCount",
+	"responseDurationMs",
+	"responseCount",
+	"throughputDurationMs",
+	"throughputOutputTokens",
+] as const;
+
+function performanceSamplesSql() {
+	const success = sql`${log.cached} IS NOT TRUE AND ${log.hasError} IS NOT TRUE AND ${log.canceled} IS NOT TRUE AND ${log.duration} > 0 AND coalesce(${log.unifiedFinishReason}, '') NOT IN ('client_error', 'gateway_error', 'upstream_error', 'canceled')`;
+	const firstToken = sql`least(${log.timeToFirstToken}, ${log.timeToFirstReasoningToken})`;
+	const timedStream = sql`${success} AND ${log.streamed} AND ${firstToken} BETWEEN 0 AND ${log.duration}`;
+	const generated = sql`${success} AND ${log.completionTokens} > 0`;
+	const sum = (value: Column | SQL, filter: SQL) =>
+		sql`coalesce(sum(${value}) filter (where ${filter}), 0)`.mapWith(Number);
+	const count = (filter: SQL) =>
+		sql`count(*) filter (where ${filter})`.mapWith(Number);
+	return {
+		effectiveTtftMs: sum(firstToken, timedStream),
+		effectiveTtftCount: count(timedStream),
+		responseDurationMs: sum(log.duration, success),
+		responseCount: count(success),
+		throughputDurationMs: sum(log.duration, generated),
+		throughputOutputTokens: sum(log.completionTokens, generated),
+	};
+}
+
+interface MappingMinuteStats extends Record<
+	TierRoutingMetricColumn | (typeof PERFORMANCE_COLUMNS)[number],
+	number
+> {
 	modelId: string | null;
 	providerId: string | null;
 	region: string | null;
@@ -237,6 +268,12 @@ function createEmptyMappingMinuteStats(
 		serviceTierImplicitCount: 0,
 		serviceTierServedCount: 0,
 		serviceTierUnconfirmedCount: 0,
+		effectiveTtftMs: 0,
+		effectiveTtftCount: 0,
+		responseDurationMs: 0,
+		responseCount: 0,
+		throughputDurationMs: 0,
+		throughputOutputTokens: 0,
 		...emptyTierRoutingMetrics(),
 	};
 }
@@ -281,6 +318,9 @@ function mergeMappingMinuteStats(
 	target.serviceTierImplicitCount += source.serviceTierImplicitCount;
 	target.serviceTierServedCount += source.serviceTierServedCount;
 	target.serviceTierUnconfirmedCount += source.serviceTierUnconfirmedCount;
+	for (const column of PERFORMANCE_COLUMNS) {
+		target[column] += source[column];
+	}
 	for (const column of TIER_ROUTING_METRIC_COLUMNS) {
 		target[column] += source[column];
 	}
@@ -323,18 +363,22 @@ const HISTORY_METRIC_COLUMNS = [
 	"serviceTierUnconfirmedCount",
 ] as const;
 
+const MAPPING_HOURLY_METRIC_COLUMNS = [
+	...HISTORY_METRIC_COLUMNS,
+	...PERFORMANCE_COLUMNS,
+] as const;
+
 // Only the minute mapping history tracks retried errors (error-rate alerts)
 // and the per-tier routing slices.
 const MAPPING_HISTORY_METRIC_COLUMNS = [
-	...HISTORY_METRIC_COLUMNS,
+	...MAPPING_HOURLY_METRIC_COLUMNS,
 	"retriedGatewayErrorsCount",
 	"retriedUpstreamErrorsCount",
 	...TIER_ROUTING_METRIC_COLUMNS,
 ] as const;
 
-// Chunk size for bulk upserts. Postgres caps a statement at 65535 bind
-// parameters; history rows have fewer than 40 columns.
-const HISTORY_UPSERT_CHUNK_SIZE = 1000;
+// Stay below the 65,535 bind limit even for the widest minute mapping rows.
+const HISTORY_UPSERT_CHUNK_SIZE = 800;
 
 // The current-minute loop recomputes the in-progress minute every few seconds,
 // but between ticks only the handful of rows that saw traffic change. The
@@ -1024,6 +1068,7 @@ async function calculateHistoryForMinute(
 				sql<number>`sum(case when ${log.requestedServiceTier} is not null and ${log.usedServiceTier} is null then 1 else 0 end)::int`.as(
 					"serviceTierUnconfirmedCount",
 				),
+			...performanceSamplesSql(),
 			...tierRoutingMetricsSql(),
 		})
 		.from(log)
@@ -1222,6 +1267,12 @@ async function calculateHistoryForMinute(
 				serviceTierImplicitCount,
 				serviceTierServedCount,
 				serviceTierUnconfirmedCount,
+				effectiveTtftMs: stat?.effectiveTtftMs ?? 0,
+				effectiveTtftCount: stat?.effectiveTtftCount ?? 0,
+				responseDurationMs: stat?.responseDurationMs ?? 0,
+				responseCount: stat?.responseCount ?? 0,
+				throughputDurationMs: stat?.throughputDurationMs ?? 0,
+				throughputOutputTokens: stat?.throughputOutputTokens ?? 0,
 				...pickTierRoutingMetrics(stat),
 			});
 		}
@@ -1660,6 +1711,28 @@ async function calculateMappingHistoryForHour(targetHour: Date) {
 			modelProviderMappingId:
 				modelProviderMappingHistory.modelProviderMappingId,
 			...mappingHistoryLabels,
+			effectiveTtftMs:
+				sql`sum(${modelProviderMappingHistory.effectiveTtftMs})`.mapWith(
+					Number,
+				),
+			effectiveTtftCount:
+				sql`sum(${modelProviderMappingHistory.effectiveTtftCount})`.mapWith(
+					Number,
+				),
+			responseDurationMs:
+				sql`sum(${modelProviderMappingHistory.responseDurationMs})`.mapWith(
+					Number,
+				),
+			responseCount:
+				sql`sum(${modelProviderMappingHistory.responseCount})`.mapWith(Number),
+			throughputDurationMs:
+				sql`sum(${modelProviderMappingHistory.throughputDurationMs})`.mapWith(
+					Number,
+				),
+			throughputOutputTokens:
+				sql`sum(${modelProviderMappingHistory.throughputOutputTokens})`.mapWith(
+					Number,
+				),
 			usedMode: modelProviderMappingHistory.usedMode,
 			logsCount: sql<number>`coalesce(sum(${modelProviderMappingHistory.logsCount}), 0)::int`,
 			errorsCount: sql<number>`coalesce(sum(${modelProviderMappingHistory.errorsCount}), 0)::int`,
@@ -1713,7 +1786,7 @@ async function calculateMappingHistoryForHour(targetHour: Date) {
 	}));
 	const historyUpsert = buildHistoryUpsert(
 		modelProviderMappingHistoryHourly,
-		HISTORY_METRIC_COLUMNS,
+		MAPPING_HOURLY_METRIC_COLUMNS,
 	);
 	for (let i = 0; i < historyValues.length; i += HISTORY_UPSERT_CHUNK_SIZE) {
 		await database

@@ -1,10 +1,7 @@
 "use client";
 
 import { useApi } from "@/lib/fetch-client";
-
-// Below this many requests in the window, throughput/uptime/error rates are too
-// noisy to be statistically meaningful, so we hide them rather than mislead.
-export const MIN_SIGNIFICANT_REQUESTS = 1000;
+import { gateProviderStats } from "@/lib/provider-stats";
 
 export function useModelBenchmarks(modelId: string) {
 	const api = useApi();
@@ -13,6 +10,28 @@ export function useModelBenchmarks(modelId: string) {
 		"get",
 		"/internal/models/{modelId}/benchmarks",
 		{ params: { path: { modelId } } },
-		{ staleTime: 5 * 60 * 1000 },
+		{
+			staleTime: 30_000,
+			refetchInterval: 60_000,
+			select: (data) => ({
+				...data,
+				providers: data.providers.map((p) => {
+					const gated = gateProviderStats({
+						logsCount: p.requestCount,
+						uptime: p.uptime,
+						throughput: p.tokensPerSecond,
+						avgTimeToFirstToken: p.avgTimeToFirstToken,
+						timeToFirstTokenCount: p.ttftCount,
+					});
+					return {
+						...p,
+						uptime: gated.uptime,
+						errorRate: gated.uptime === null ? null : p.errorRate,
+						tokensPerSecond: gated.throughput,
+						avgTimeToFirstToken: gated.avgTimeToFirstToken,
+					};
+				}),
+			}),
+		},
 	);
 }

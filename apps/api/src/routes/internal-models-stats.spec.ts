@@ -40,7 +40,8 @@ async function seedMinute(usedMode: "credits" | "api-keys", stats: SeedStats) {
 async function seedHour(
 	usedMode: "credits" | "api-keys",
 	hourTimestamp: Date,
-	stats: SeedStats,
+	stats: SeedStats &
+		Partial<typeof tables.modelProviderMappingHistoryHourly.$inferInsert>,
 ) {
 	await db.insert(tables.modelProviderMappingHistoryHourly).values({
 		modelId: MODEL_ID,
@@ -127,6 +128,101 @@ describe("public model stats", () => {
 		const busy = points.filter((p) => p.logsCount > 0);
 		expect(busy).toHaveLength(1);
 		expect(busy[0].totalTokens).toBe(4000);
+	});
+
+	test("benchmarks and uptime use the same weighted samples and valid attempts", async () => {
+		const now = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+		await db.delete(tables.modelProviderMappingHistoryHourly);
+		await seedHour("credits", new Date(now - HOUR_MS), {
+			logsCount: 2000,
+			gatewayErrorsCount: 1,
+			totalTokens: 150_000,
+			clientErrorsCount: 100,
+			cachedCount: 800,
+			canceledCount: 100,
+			effectiveTtftMs: 400,
+			effectiveTtftCount: 1,
+			responseDurationMs: 6000,
+			responseCount: 3,
+			throughputOutputTokens: 1,
+			throughputDurationMs: 3000,
+		});
+		await seedHour("credits", new Date(now), {
+			logsCount: 1500,
+			gatewayErrorsCount: 0,
+			totalTokens: 75_000,
+			upstreamErrorsCount: 1,
+			effectiveTtftMs: 300,
+			effectiveTtftCount: 3,
+			responseDurationMs: 4000,
+			responseCount: 5,
+			throughputOutputTokens: 2,
+			throughputDurationMs: 3000,
+		});
+		await seedHour("credits", new Date(now + HOUR_MS), {
+			logsCount: 800,
+			gatewayErrorsCount: 800,
+			totalTokens: 1000,
+		});
+		for (const endpoint of ["benchmarks", "uptime"]) {
+			const res = await app.request(`/internal/models/${MODEL_ID}/${endpoint}`);
+			expect(res.status).toBe(200);
+			const [provider] = (await res.json()).providers;
+			expect(provider).toMatchObject({
+				logsCount: 3500,
+				requestCount: 2500,
+				errorsCount: 2,
+				uptime: 99.92,
+				errorRate: 0.08,
+				ttftCount: 4,
+				tokensPerSecond: 0.5,
+			});
+			if (endpoint === "benchmarks") {
+				expect(provider.avgTimeToFirstToken).toBe(175);
+			} else {
+				expect(provider).toMatchObject({
+					avgTtft: 175,
+					avgDuration: 1250,
+					totalTokens: 225_000,
+				});
+				expect(provider.points.at(-2)).toMatchObject({
+					avgTtft: 400,
+					avgDuration: 2000,
+					cachedCount: 800,
+				});
+				expect(provider.points.at(-1)).toMatchObject({
+					avgTtft: 100,
+					avgDuration: 800,
+				});
+			}
+		}
+	});
+
+	test("does not report zero error rate or speed when nothing was measured", async () => {
+		await db.update(tables.modelProviderMappingHistoryHourly).set({
+			clientErrorsCount: 10,
+			gatewayErrorsCount: 0,
+			totalDuration: 100,
+			totalOutputTokens: 100,
+			totalTimeToFirstToken: 500,
+			timeToFirstTokenCount: 1,
+		});
+		for (const endpoint of ["benchmarks", "uptime"]) {
+			const res = await app.request(`/internal/models/${MODEL_ID}/${endpoint}`);
+			const [provider] = (await res.json()).providers;
+			expect(provider).toMatchObject({
+				requestCount: 0,
+				uptime: null,
+				errorRate: null,
+				tokensPerSecond: null,
+				ttftCount: 0,
+			});
+			expect(
+				endpoint === "benchmarks"
+					? provider.avgTimeToFirstToken
+					: provider.avgTtft,
+			).toBeNull();
+		}
 	});
 
 	test("benchmarks exclude bring-your-own-key traffic", async () => {

@@ -4,6 +4,7 @@ import {
 	Activity,
 	AlertTriangle,
 	CheckCircle2,
+	Clock,
 	Code,
 	ExternalLink,
 	MessageSquare,
@@ -15,9 +16,13 @@ import {
 
 import { Badge } from "@/lib/components/badge";
 import {
-	MIN_SIGNIFICANT_REQUESTS,
-	useModelBenchmarks,
-} from "@/lib/use-model-benchmarks";
+	formatLatency,
+	formatPerformanceRate,
+	formatThroughput,
+	MIN_REQUESTS_FOR_STATS,
+	MIN_TTFT_SAMPLES_FOR_STATS,
+} from "@/lib/provider-stats";
+import { useModelBenchmarks } from "@/lib/use-model-benchmarks";
 import { cn } from "@/lib/utils";
 
 import { CarrierMark, getProviderIcon } from "@llmgateway/shared/components";
@@ -73,14 +78,11 @@ export function ModelBenchmarks({
 			return b.logsCount - a.logsCount;
 		});
 
-	// Pick the most stable provider: highest uptime among those with meaningful
-	// traffic. Require a statistically significant request count to avoid
-	// awarding a provider that only handled a handful of calls.
-	const stabilityCandidates = sorted.filter(
-		(p) => p.uptime !== null && p.logsCount >= MIN_SIGNIFICANT_REQUESTS,
-	);
+	const candidates = sorted.filter((p) => p.uptime !== null);
 	const mostStableProviderId =
-		stabilityCandidates.length > 1 ? stabilityCandidates[0].providerId : null;
+		candidates.length > 1 && candidates[0].uptime !== candidates[1].uptime
+			? candidates[0].providerId
+			: null;
 
 	return (
 		<div className="space-y-8">
@@ -187,11 +189,10 @@ export function ModelBenchmarks({
 						</h2>
 					</div>
 					<p className="text-sm text-muted-foreground mb-4">
-						Real performance data from LLM Gateway over the last{" "}
-						{sorted[0]?.windowHours ?? 24} hours. Higher uptime and throughput
-						are better. Stats are hidden for providers with under{" "}
-						{formatNumber(MIN_SIGNIFICANT_REQUESTS)} requests, where the sample
-						is too small to be reliable.
+						Last {sorted[0].windowHours} hours. Metrics require more than{" "}
+						{formatNumber(MIN_REQUESTS_FOR_STATS)} valid provider requests. Time
+						to first token (TTFT) also requires more than{" "}
+						{formatNumber(MIN_TTFT_SAMPLES_FOR_STATS)} timed streams.
 					</p>
 
 					<div className="grid gap-3">
@@ -199,9 +200,12 @@ export function ModelBenchmarks({
 							const uploadedIcon = uploadedIcons[provider.providerId];
 							const ProviderIcon = getProviderIcon(provider.providerId);
 							const isMostStable = provider.providerId === mostStableProviderId;
-							const isSignificant =
-								provider.logsCount >= MIN_SIGNIFICANT_REQUESTS;
-							const insufficientDataTitle = `Not enough traffic for reliable stats (under ${formatNumber(MIN_SIGNIFICANT_REQUESTS)} requests)`;
+							const {
+								avgTimeToFirstToken,
+								tokensPerSecond,
+								uptime,
+								errorRate,
+							} = provider;
 
 							return (
 								<div
@@ -242,87 +246,64 @@ export function ModelBenchmarks({
 													)}
 												</div>
 												<span className="text-xs text-muted-foreground">
-													{formatNumber(provider.logsCount)} requests
+													{formatNumber(provider.requestCount)} valid requests
 												</span>
 											</div>
 										</div>
 
-										<div className="flex items-center gap-6 text-sm">
-											<div className="text-center">
-												<div className="flex items-center gap-1 text-muted-foreground mb-0.5">
-													<Zap className="h-3 w-3" />
-													<span className="text-xs">Throughput</span>
-												</div>
-												<span
-													className={cn(
-														"font-mono font-medium",
-														!isSignificant || provider.tokensPerSecond === null
-															? "text-muted-foreground"
-															: "",
-													)}
-													title={
-														isSignificant
-															? "Output tokens per second across all requests in the window"
-															: insufficientDataTitle
-													}
-												>
-													{isSignificant && provider.tokensPerSecond !== null
-														? `${formatNumber(provider.tokensPerSecond)} tok/s`
-														: "\u2014"}
-												</span>
-											</div>
-
-											<div className="text-center">
-												<div className="flex items-center gap-1 text-muted-foreground mb-0.5">
-													<CheckCircle2 className="h-3 w-3" />
-													<span className="text-xs">Uptime</span>
-												</div>
-												<span
-													className={cn(
-														"font-mono font-medium",
-														!isSignificant || provider.uptime === null
-															? "text-muted-foreground"
-															: provider.uptime >= 99
-																? "text-green-600"
-																: provider.uptime >= 95
-																	? "text-amber-500"
-																	: "text-red-500",
-													)}
-													title={
-														isSignificant
-															? `Uptime over last ${provider.windowHours}h`
-															: insufficientDataTitle
-													}
-												>
-													{isSignificant && provider.uptime !== null
-														? `${provider.uptime.toFixed(2)}%`
-														: "\u2014"}
-												</span>
-											</div>
-
-											<div className="text-center hidden sm:block">
-												<div className="flex items-center gap-1 text-muted-foreground mb-0.5">
-													<AlertTriangle className="h-3 w-3" />
-													<span className="text-xs">Errors</span>
-												</div>
-												<span
-													className={cn(
-														"font-mono font-medium",
-														!isSignificant
-															? "text-muted-foreground"
-															: provider.errorRate > 5
-																? "text-red-500"
-																: provider.errorRate > 1
-																	? "text-amber-500"
-																	: "text-green-600",
-													)}
-													title={
-														isSignificant ? undefined : insufficientDataTitle
-													}
-												>
-													{isSignificant ? `${provider.errorRate}%` : "—"}
-												</span>
-											</div>
+										<div className="grid w-full grid-cols-2 gap-3 text-sm sm:w-auto sm:grid-cols-4 sm:gap-6">
+											<PerformanceMetric
+												icon={Clock}
+												label="Avg TTFT"
+												title="Time to the first streamed content or reasoning token"
+												value={
+													avgTimeToFirstToken === null
+														? null
+														: formatLatency(avgTimeToFirstToken)
+												}
+											/>
+											<PerformanceMetric
+												icon={Zap}
+												label="Throughput"
+												title="Output tokens per second of end-to-end request time"
+												value={
+													tokensPerSecond === null
+														? null
+														: `${formatThroughput(tokensPerSecond)} tok/s`
+												}
+											/>
+											<PerformanceMetric
+												icon={CheckCircle2}
+												label="Uptime"
+												title="Share of valid requests without a gateway or upstream error"
+												value={
+													uptime === null ? null : formatPerformanceRate(uptime)
+												}
+												className={
+													uptime !== null && uptime >= 99.5
+														? "text-green-600"
+														: uptime !== null && uptime >= 95
+															? "text-amber-500"
+															: "text-red-500"
+												}
+											/>
+											<PerformanceMetric
+												icon={AlertTriangle}
+												label="Errors"
+												title="Gateway and upstream errors as a share of valid requests"
+												value={
+													errorRate === null
+														? null
+														: formatPerformanceRate(errorRate)
+												}
+												className={
+													errorRate !== null && errorRate > 5
+														? "text-red-500"
+														: errorRate !== null && errorRate > 1
+															? "text-amber-500"
+															: "text-green-600"
+												}
+											/>
 										</div>
 									</div>
 								</div>
@@ -331,6 +312,37 @@ export function ModelBenchmarks({
 					</div>
 				</div>
 			)}
+		</div>
+	);
+}
+
+function PerformanceMetric({
+	icon: Icon,
+	label,
+	value,
+	title,
+	className,
+}: {
+	icon: typeof Zap;
+	label: string;
+	value: string | null;
+	title: string;
+	className?: string;
+}) {
+	return (
+		<div className="text-center" title={title}>
+			<div className="mb-0.5 flex items-center justify-center gap-1 text-xs text-muted-foreground">
+				<Icon className="h-3 w-3" />
+				{label}
+			</div>
+			<span
+				className={cn(
+					"whitespace-nowrap font-mono font-medium",
+					value === null ? "text-muted-foreground" : className,
+				)}
+			>
+				{value ?? "—"}
+			</span>
 		</div>
 	);
 }

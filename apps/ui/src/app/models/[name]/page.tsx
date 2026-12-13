@@ -642,7 +642,10 @@ export default async function ModelPage({ params }: PageProps) {
 						routes each request to the best provider that can handle your prompt
 						size and parameters.
 					</p>
-					<ProviderComparisonTable model={adaptedModel} />
+					<ProviderComparisonTable
+						model={adaptedModel}
+						performanceModelId={canonicalName}
+					/>
 					<WhereItRuns
 						modelId={canonicalName}
 						mappings={activeProviders.map((p) => ({
