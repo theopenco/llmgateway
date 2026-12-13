@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 
+import publishedSlugs from "@/lib/published-model-comparisons.json";
+
 import type { Page } from "@playwright/test";
 
 const docs = process.env.DOCS_URL ?? "http://localhost:3005";
@@ -150,16 +152,47 @@ test.describe("Search indexing", () => {
 		await expect(
 			page.locator('meta[name="robots"][content*="noindex"]'),
 		).toHaveCount(0);
-		expect(
-			(await structuredData(page)).map((node) => node["@type"]),
-		).not.toContain("Product");
+		const schemas = await structuredData(page);
+		const comparison = schemas.find((node) => node["@type"] === "WebPage");
+		expect(comparison?.about).toMatchObject([
+			{ "@type": "Thing" },
+			{ "@type": "Thing" },
+		]);
+		expect(schemas.map((node) => node["@type"])).not.toContain("Product");
 		const sitemap = await request.get("/sitemap.xml");
 		const xml = await sitemap.text();
 		expect(xml).toContain(`<loc>${canonical}</loc>`);
 		expect(xml).not.toContain(`<loc>https://llmgateway.io${pair}</loc>`);
+	});
 
-		const unlisted = "/models/compare/gpt-4.1-mini-vs-gpt-4.1-nano";
-		expect(xml).not.toContain(unlisted);
+	test("the directory records featured URLs but not arbitrary combinations", async ({
+		page,
+		request,
+	}) => {
+		await page.goto("/models/compare");
+		const featured = await page
+			.locator('a[href^="/models/compare/"]')
+			.evaluateAll((anchors: HTMLAnchorElement[]) =>
+				anchors.map((a) =>
+					decodeURIComponent(a.pathname.slice("/models/compare/".length)),
+				),
+			);
+		expect(featured.length).toBeGreaterThan(0);
+		expect(publishedSlugs).toEqual(expect.arrayContaining(featured));
+		const [first, ...others] = Array.from(
+			new Set(featured.flatMap((slug) => slug.split("-vs-"))),
+		);
+		const other = others.find(
+			(id) =>
+				!publishedSlugs.includes(first + "-vs-" + id) &&
+				!publishedSlugs.includes(id + "-vs-" + first),
+		);
+		expect(other).toBeDefined();
+		const unlisted =
+			"/models/compare/" +
+			encodeURIComponent(first) +
+			"-vs-" +
+			encodeURIComponent(other!);
 		const control = await request.get(unlisted);
 		expect(control.status()).toBe(200);
 		expect(await control.text()).toContain(
@@ -176,12 +209,21 @@ test.describe("Search indexing", () => {
 		] as const) {
 			const robots = await request.get(`${site}/robots.txt`);
 			const [general, assistants] = (await robots.text()).split("\n\n");
-			expect(general).toContain("Disallow: /dashboard");
-			expect(assistants).toContain("Disallow: /dashboard");
-			expect(assistants).not.toContain("Allow: /dashboard");
-			expect(general).toContain("Disallow: /api");
+			const generalRules = general.split("\n");
+			const assistantRules = assistants.split("\n");
+			expect(generalRules).toContain("User-Agent: *");
+			expect(generalRules).toContain("Disallow: /dashboard");
+			expect(generalRules).toContain("Disallow: /api/");
+			expect(generalRules.filter((line) => line.startsWith("Allow:"))).toEqual([
+				"Allow: /",
+				...paths.map((path) => `Allow: ${path}$`),
+			]);
+			expect(assistantRules).toContain("User-Agent: OAI-SearchBot");
+			expect(assistantRules).toContain("Disallow: /dashboard");
+			expect(
+				assistantRules.filter((line) => line.startsWith("Allow:")),
+			).toEqual(["Allow: /"]);
 			for (const path of paths) {
-				expect(general).toContain(`Allow: ${path}$`);
 				const destination = await request.get(site + path);
 				expect(new URL(destination.url()).pathname).toBe("/login");
 				expect(await destination.text()).toContain(
