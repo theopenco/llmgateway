@@ -105,6 +105,46 @@ function isNoneSentinel(value: unknown): value is SwrNoneSentinel {
 	);
 }
 
+// Mirrors hold database rows, whose timestamp columns are Date objects. Plain
+// JSON turns them into ISO strings, so a row served as the stale fallback
+// would break every caller that does `row.expiresAt.getTime()`. Dates are
+// written as a tagged object and revived on read, so the fallback has the same
+// shape as the fetcher's result.
+const SWR_DATE_TAG = "__swrDate" as const;
+
+// Part of the mirror and throttle keys. Bump it whenever the serialized mirror
+// format changes, so a build never reads a mirror written in another format
+// (e.g. one with dates stored as plain strings).
+export const SWR_MIRROR_FORMAT = "f2";
+
+export function serializeSwrValue(value: unknown): string {
+	return JSON.stringify(value, function (this: unknown, key, replaced) {
+		// `replaced` has already been through Date#toJSON; read the original.
+		const original = (this as Record<string, unknown>)[key];
+		if (original instanceof Date) {
+			const time = original.getTime();
+			return { [SWR_DATE_TAG]: Number.isNaN(time) ? null : time };
+		}
+		return replaced as unknown;
+	});
+}
+
+export function deserializeSwrValue(serialized: string): unknown {
+	return JSON.parse(serialized, (_key, value: unknown) => {
+		if (
+			typeof value === "object" &&
+			value !== null &&
+			!Array.isArray(value) &&
+			SWR_DATE_TAG in value &&
+			Object.keys(value).length === 1
+		) {
+			const time = (value as Record<string, unknown>)[SWR_DATE_TAG];
+			return new Date(typeof time === "number" ? time : Number.NaN);
+		}
+		return value;
+	});
+}
+
 // Mirrors hold serialized database rows, so an entry written before a schema
 // change can be missing (or have renamed) columns the reader expects — served
 // during a Postgres outage, that reads as a row with fields silently gone.
@@ -134,11 +174,11 @@ export function getSwrStaleTtlSeconds(): number {
 }
 
 export function swrMirrorKey(key: string): string {
-	return `${SWR_PREFIX}${schemaVersion}:${key}`;
+	return `${SWR_PREFIX}${SWR_MIRROR_FORMAT}:${schemaVersion}:${key}`;
 }
 
 export function swrThrottleKey(key: string): string {
-	return `${SWR_THROTTLE_PREFIX}${schemaVersion}:${key}`;
+	return `${SWR_THROTTLE_PREFIX}${SWR_MIRROR_FORMAT}:${schemaVersion}:${key}`;
 }
 
 function tableIndexKey(table: string): string {
@@ -157,7 +197,7 @@ async function writeMirror<T>(
 			value === undefined ? ({ [SWR_NONE_SENTINEL]: true } as const) : value;
 
 		const pipeline = redisClient.pipeline();
-		pipeline.set(cacheKey, JSON.stringify(payload), "EX", ttl);
+		pipeline.set(cacheKey, serializeSwrValue(payload), "EX", ttl);
 		for (const table of tables) {
 			const indexKey = tableIndexKey(table);
 			pipeline.sadd(indexKey, cacheKey);
@@ -195,7 +235,7 @@ async function readMirror<T>(
 	if (cached === null) {
 		return { hit: false };
 	}
-	const parsed = JSON.parse(cached);
+	const parsed = deserializeSwrValue(cached);
 	if (isNoneSentinel(parsed)) {
 		return { hit: true, value: undefined as T };
 	}
