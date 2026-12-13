@@ -877,7 +877,7 @@ const providerBenchmarkSchema = z.object({
 	tokensPerSecond: z.number().nullable(),
 	requestCount: z.number(),
 	ttftCount: z.number(),
-	errorRate: z.number().nullable(),
+	errorRate: z.number(),
 	uptime: z.number().nullable(),
 	windowHours: z.number(),
 });
@@ -942,7 +942,7 @@ internalModels.openapi(modelBenchmarksRoute, async (c) => {
 			avgTimeToFirstToken: metrics.avgTtft,
 			ttftCount: metrics.ttftCount,
 			tokensPerSecond: metrics.tokensPerSecond,
-			errorRate: metrics.errorRate,
+			errorRate: metrics.errorRate ?? 0,
 			uptime: metrics.uptime,
 			windowHours: MODEL_WINDOW_HOURS,
 		}),

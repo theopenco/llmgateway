@@ -4217,6 +4217,9 @@ export const aggregationProgress = snakeCase.table(
 
 function mappingPerformanceColumns() {
 	return {
+		performanceRequestCount: integer().notNull().default(0),
+		performanceGatewayErrors: integer().notNull().default(0),
+		performanceUpstreamErrors: integer().notNull().default(0),
 		effectiveTtftMs: bigint({ mode: "number" }).notNull().default(0),
 		effectiveTtftCount: integer().notNull().default(0),
 		responseDurationMs: bigint({ mode: "number" }).notNull().default(0),
@@ -4225,6 +4228,7 @@ function mappingPerformanceColumns() {
 		throughputOutputTokens: bigint({ mode: "number" }).notNull().default(0),
 	};
 }
+
 export const modelProviderMappingHistory = snakeCase.table(
 	"model_provider_mapping_history",
 	{

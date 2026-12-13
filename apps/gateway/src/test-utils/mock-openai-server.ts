@@ -1196,6 +1196,11 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 				});
 			}
 
+			if (hasUserMessageTrigger(chatMessages, "TRIGGER_STALLED_STREAM")) {
+				await delay(4000);
+				return;
+			}
+
 			if (shouldReturnStreamedProviderError) {
 				await stream.writeSSE({
 					data: JSON.stringify({
@@ -1367,6 +1372,23 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 			status: 200,
 			headers: { "Content-Type": "application/json" },
 		});
+	}
+
+	if (hasUserMessageTrigger(chatMessages, "TRIGGER_DELAYED_BODY")) {
+		const encoder = new TextEncoder();
+		return new Response(
+			new ReadableStream({
+				async start(controller) {
+					controller.enqueue(encoder.encode(" "));
+					await delay(350);
+					controller.enqueue(
+						encoder.encode(JSON.stringify(sampleChatCompletionResponse)),
+					);
+					controller.close();
+				},
+			}),
+			{ headers: { "Content-Type": "application/json" } },
+		);
 	}
 
 	if (hasUserMessageTrigger(chatMessages, "TRIGGER_NULL_BODY")) {

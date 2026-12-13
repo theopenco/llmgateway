@@ -22,7 +22,7 @@ const emptyTotals = {
 	gatewayErrorsCount: 0,
 	upstreamErrorsCount: 0,
 	cachedCount: 0,
-	canceledCount: 0,
+	requestCount: 0,
 	totalTokens: 0,
 	effectiveTtftMs: 0,
 	effectiveTtftCount: 0,
@@ -43,8 +43,10 @@ function add(target: Totals, row: Totals) {
 
 function modelPerformance(totals: Totals) {
 	const stability = deriveStabilityMetrics({
-		...totals,
-		logsCount: totals.logsCount - totals.cachedCount - totals.canceledCount,
+		logsCount: totals.requestCount,
+		clientErrorsCount: 0,
+		gatewayErrorsCount: totals.gatewayErrorsCount,
+		upstreamErrorsCount: totals.upstreamErrorsCount,
 	});
 	return {
 		...stability,
@@ -91,10 +93,10 @@ export async function loadModelPerformance(modelId: string) {
 				hourTimestamp: history.hourTimestamp,
 				logsCount: history.logsCount,
 				clientErrorsCount: history.clientErrorsCount,
-				gatewayErrorsCount: history.gatewayErrorsCount,
-				upstreamErrorsCount: history.upstreamErrorsCount,
+				gatewayErrorsCount: history.performanceGatewayErrors,
+				upstreamErrorsCount: history.performanceUpstreamErrors,
 				cachedCount: history.cachedCount,
-				canceledCount: history.canceledCount,
+				requestCount: history.performanceRequestCount,
 				totalTokens: history.totalTokens,
 				effectiveTtftMs: history.effectiveTtftMs,
 				effectiveTtftCount: history.effectiveTtftCount,
@@ -109,7 +111,7 @@ export async function loadModelPerformance(modelId: string) {
 				and(
 					eq(history.modelId, modelId),
 					gte(history.hourTimestamp, new Date(since)),
-					lte(history.hourTimestamp, new Date(currentHour)),
+					lte(history.hourTimestamp, now),
 					eq(history.usedMode, "credits"),
 					excludeRegionalMappingRows(history),
 				),
@@ -137,7 +139,8 @@ export async function loadModelPerformance(modelId: string) {
 	}
 	for (const row of rows) {
 		const entry = providers.get(row.providerId)!;
-		const timestamp = row.hourTimestamp.getTime();
+		const timestamp =
+			Math.floor(row.hourTimestamp.getTime() / HOUR_MS) * HOUR_MS;
 		const hour = entry.hours.get(timestamp) ?? { ...emptyTotals };
 		add(hour, row);
 		entry.hours.set(timestamp, hour);

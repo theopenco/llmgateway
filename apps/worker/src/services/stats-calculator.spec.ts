@@ -699,7 +699,9 @@ describe("stats-calculator", () => {
 				{ streamed: false, duration: 2000, completionTokens: "24" },
 				{ streamed: false, completionTokens: null },
 				{ cached: true },
-				{ hasError: true },
+				{ cached: true, unifiedFinishReason: "upstream_error" },
+				{ cached: true, unifiedFinishReason: "client_error" },
+				{ hasError: true, unifiedFinishReason: "gateway_error" },
 				{ unifiedFinishReason: "upstream_error" },
 				{ unifiedFinishReason: "client_error" },
 				{ canceled: true },
@@ -725,6 +727,9 @@ describe("stats-calculator", () => {
 				expect(
 					rows.find((row) => row.modelProviderMappingId === "mapping-1"),
 				).toMatchObject({
+					performanceRequestCount: 9,
+					performanceGatewayErrors: 1,
+					performanceUpstreamErrors: 1,
 					effectiveTtftMs: 750,
 					effectiveTtftCount: 4,
 					responseDurationMs: 7000,
@@ -751,6 +756,7 @@ describe("stats-calculator", () => {
 					),
 				);
 			expect(root).toMatchObject({
+				hourTimestamp: new Date("2024-01-01T12:00:00Z"),
 				effectiveTtftMs: 700,
 				effectiveTtftCount: 3,
 			});

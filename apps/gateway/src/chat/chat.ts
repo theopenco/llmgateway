@@ -12029,6 +12029,7 @@ chat.openapi(completions, async (c) => {
 							}
 
 							// Set error for logging
+							finishReason = "gateway_error";
 							streamingError = {
 								message: `Streaming buffer exceeded ${bufferSizeMB}MB limit`,
 								type: "buffer_overflow",
@@ -13414,6 +13415,7 @@ chat.openapi(completions, async (c) => {
 							);
 						}
 
+						finishReason = "upstream_error";
 						streamingError = {
 							message: errorMessage,
 							type: "upstream_timeout",
@@ -14767,7 +14769,6 @@ chat.openapi(completions, async (c) => {
 	let fetchError: Error | null = null;
 	let isTimeoutFetchError = false;
 	let res: Response | undefined;
-	let duration = 0;
 	for (
 		let retryAttempt = 0;
 		retryAttempt <= routingCfg.retry.maxRetries;
@@ -14988,7 +14989,6 @@ chat.openapi(completions, async (c) => {
 		}
 
 		const perAttemptDuration = Date.now() - perAttemptStartTime;
-		duration = Date.now() - startTime;
 
 		// Handle fetch errors (timeout, connection failures, etc.)
 		if (fetchError) {
@@ -16283,6 +16283,7 @@ chat.openapi(completions, async (c) => {
 	} finally {
 		c.req.raw.signal.removeEventListener("abort", onAbort);
 	}
+	const duration = Date.now() - startTime;
 	if (process.env.NODE_ENV !== "production" && retentionLevel === "retain") {
 		logger.debug("API response", { response: json });
 	}

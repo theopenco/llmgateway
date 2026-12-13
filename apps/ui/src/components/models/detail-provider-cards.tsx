@@ -129,7 +129,7 @@ export function DetailProviderCards({
 		data: benchmarks,
 		isFetched: benchmarksFetched,
 		isError: benchmarksErrored,
-	} = useModelBenchmarks(performanceModelId);
+	} = useModelBenchmarks(performanceModelId, { live: false });
 	const isImageGen = Array.isArray(model.output)
 		? model.output.includes("image")
 		: false;

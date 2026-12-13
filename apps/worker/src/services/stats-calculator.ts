@@ -153,6 +153,9 @@ function pickTierRoutingMetrics(
 }
 
 const PERFORMANCE_COLUMNS = [
+	"performanceRequestCount",
+	"performanceGatewayErrors",
+	"performanceUpstreamErrors",
 	"effectiveTtftMs",
 	"effectiveTtftCount",
 	"responseDurationMs",
@@ -162,7 +165,10 @@ const PERFORMANCE_COLUMNS = [
 ] as const;
 
 function performanceSamplesSql() {
-	const success = sql`${log.cached} IS NOT TRUE AND ${log.hasError} IS NOT TRUE AND ${log.canceled} IS NOT TRUE AND ${log.duration} > 0 AND coalesce(${log.unifiedFinishReason}, '') NOT IN ('client_error', 'gateway_error', 'upstream_error', 'canceled')`;
+	const eligible = sql`${log.cached} IS NOT TRUE AND ${log.canceled} IS NOT TRUE
+		AND coalesce(${log.unifiedFinishReason}, '') NOT IN ('client_error', 'canceled')`;
+	const success = sql`${eligible} AND ${log.hasError} IS NOT TRUE AND ${log.duration} > 0
+		AND coalesce(${log.unifiedFinishReason}, '') NOT IN ('gateway_error', 'upstream_error')`;
 	const firstToken = sql`least(${log.timeToFirstToken}, ${log.timeToFirstReasoningToken})`;
 	const timedStream = sql`${success} AND ${log.streamed} AND ${firstToken} BETWEEN 0 AND ${log.duration}`;
 	const generated = sql`${success} AND ${log.completionTokens} > 0`;
@@ -171,6 +177,13 @@ function performanceSamplesSql() {
 	const count = (filter: SQL) =>
 		sql`count(*) filter (where ${filter})`.mapWith(Number);
 	return {
+		performanceRequestCount: count(eligible),
+		performanceGatewayErrors: count(
+			sql`${eligible} AND ${log.unifiedFinishReason} = 'gateway_error'`,
+		),
+		performanceUpstreamErrors: count(
+			sql`${eligible} AND ${log.unifiedFinishReason} = 'upstream_error'`,
+		),
 		effectiveTtftMs: sum(firstToken, timedStream),
 		effectiveTtftCount: count(timedStream),
 		responseDurationMs: sum(log.duration, success),
@@ -268,6 +281,9 @@ function createEmptyMappingMinuteStats(
 		serviceTierImplicitCount: 0,
 		serviceTierServedCount: 0,
 		serviceTierUnconfirmedCount: 0,
+		performanceRequestCount: 0,
+		performanceGatewayErrors: 0,
+		performanceUpstreamErrors: 0,
 		effectiveTtftMs: 0,
 		effectiveTtftCount: 0,
 		responseDurationMs: 0,
@@ -470,15 +486,7 @@ function buildHistoryUpsert<K extends string>(
  * Helper function to round any date to the start of its minute (00 seconds, 00 milliseconds)
  */
 function roundToMinuteStart(date: Date): Date {
-	return new Date(
-		date.getFullYear(),
-		date.getMonth(),
-		date.getDate(),
-		date.getHours(),
-		date.getMinutes(),
-		0,
-		0,
-	);
+	return new Date(Math.floor(date.getTime() / ONE_MINUTE_MS) * ONE_MINUTE_MS);
 }
 
 /**
@@ -499,19 +507,10 @@ function getPreviousMinuteStart(): Date {
 
 /**
  * Helper function to round any date to the start of its hour (00 minutes, 00
- * seconds, 00 milliseconds). Mirrors roundToMinuteStart so hourly buckets align
- * to the same wall-clock basis as the minute history they roll up.
+ * seconds, 00 milliseconds) in UTC, independent of the worker time zone.
  */
 function roundToHourStart(date: Date): Date {
-	return new Date(
-		date.getFullYear(),
-		date.getMonth(),
-		date.getDate(),
-		date.getHours(),
-		0,
-		0,
-		0,
-	);
+	return new Date(Math.floor(date.getTime() / ONE_HOUR_MS) * ONE_HOUR_MS);
 }
 
 /**
@@ -1267,6 +1266,9 @@ async function calculateHistoryForMinute(
 				serviceTierImplicitCount,
 				serviceTierServedCount,
 				serviceTierUnconfirmedCount,
+				performanceRequestCount: stat?.performanceRequestCount ?? 0,
+				performanceGatewayErrors: stat?.performanceGatewayErrors ?? 0,
+				performanceUpstreamErrors: stat?.performanceUpstreamErrors ?? 0,
 				effectiveTtftMs: stat?.effectiveTtftMs ?? 0,
 				effectiveTtftCount: stat?.effectiveTtftCount ?? 0,
 				responseDurationMs: stat?.responseDurationMs ?? 0,
@@ -1706,33 +1708,20 @@ async function calculateMappingHistoryForHour(targetHour: Date) {
 	const hourEnd = new Date(roundedHour.getTime() + ONE_HOUR_MS);
 	const database = db;
 
+	const hourlyPerformance = {} as Record<
+		(typeof PERFORMANCE_COLUMNS)[number],
+		SQL<number>
+	>;
+	for (const column of PERFORMANCE_COLUMNS) {
+		hourlyPerformance[column] =
+			sql`sum(${modelProviderMappingHistory[column]})`.mapWith(Number);
+	}
 	const hourlyStats = await database
 		.select({
 			modelProviderMappingId:
 				modelProviderMappingHistory.modelProviderMappingId,
 			...mappingHistoryLabels,
-			effectiveTtftMs:
-				sql`sum(${modelProviderMappingHistory.effectiveTtftMs})`.mapWith(
-					Number,
-				),
-			effectiveTtftCount:
-				sql`sum(${modelProviderMappingHistory.effectiveTtftCount})`.mapWith(
-					Number,
-				),
-			responseDurationMs:
-				sql`sum(${modelProviderMappingHistory.responseDurationMs})`.mapWith(
-					Number,
-				),
-			responseCount:
-				sql`sum(${modelProviderMappingHistory.responseCount})`.mapWith(Number),
-			throughputDurationMs:
-				sql`sum(${modelProviderMappingHistory.throughputDurationMs})`.mapWith(
-					Number,
-				),
-			throughputOutputTokens:
-				sql`sum(${modelProviderMappingHistory.throughputOutputTokens})`.mapWith(
-					Number,
-				),
+			...hourlyPerformance,
 			usedMode: modelProviderMappingHistory.usedMode,
 			logsCount: sql<number>`coalesce(sum(${modelProviderMappingHistory.logsCount}), 0)::int`,
 			errorsCount: sql<number>`coalesce(sum(${modelProviderMappingHistory.errorsCount}), 0)::int`,
