@@ -1205,6 +1205,11 @@ describe("fallback and error status code handling", () => {
 				await setupKeys();
 				const response = await complete(
 					Response.json({
+						usage: {
+							prompt_tokens: 10,
+							completion_tokens: 5,
+							total_tokens: 15,
+						},
 						choices: ["stop", reason].map((finish_reason, index) => ({
 							index,
 							message: { role: "assistant", content: "Hi" },
@@ -1215,12 +1220,14 @@ describe("fallback and error status code handling", () => {
 				);
 				expect(await response.json()).toMatchObject({
 					choices: [{ finish_reason: "stop" }, { index: 1 }],
+					usage: { cost: 0, completion_tokens: 5 },
 				});
 				const [entry] = await waitForLogs(1);
 				expect(entry).toMatchObject({
 					hasError: true,
 					unifiedFinishReason: "upstream_error",
 					errorDetails: { statusText: `finish_reason: ${reason}` },
+					completionTokens: "5",
 				});
 				expect(entry.routingMetadata?.routing?.at(-1)).toMatchObject({
 					succeeded: false,
@@ -1228,6 +1235,87 @@ describe("fallback and error status code handling", () => {
 				});
 			},
 		);
+
+		test("a failed choice preserves sibling deltas in the same frame", async () => {
+			await setupKeys();
+			const frame = {
+				id: "chatcmpl-mixed",
+				object: "chat.completion.chunk",
+				choices: [
+					{ index: 0, delta: { content: "discarded" }, finish_reason: "abort" },
+					{ index: 1, delta: { content: "sibling" }, finish_reason: "stop" },
+				],
+			};
+			const response = await complete(
+				new Response(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+				{ stream: true, n: 2 },
+			);
+			const body = await response.text();
+			expect(body).toContain('"index":1');
+			expect(body).toContain("sibling");
+			expect(body).not.toContain("discarded");
+			expect(body).toContain("event: error");
+			expect(body.indexOf("sibling")).toBeLessThan(
+				body.indexOf("event: error"),
+			);
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				content: "sibling",
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+		});
+
+		test("a midstream response.failed cannot be hidden by DONE", async () => {
+			await setupKeys();
+			const failed = {
+				type: "response.failed",
+				response: {
+					error: { type: "server_error", message: "Capacity exceeded" },
+				},
+			};
+			const response = await complete(
+				new Response(
+					chunk({ content: "partial" }) +
+						`data: ${JSON.stringify(failed)}\n\ndata: [DONE]\n\n`,
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
+				{ stream: true },
+			);
+			const body = await response.text();
+			expect(body).toContain("event: error");
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		});
+
+		test("an HTTP 200 policy block is still content filtering", async () => {
+			await setupKeys();
+			const response = await complete(
+				Response.json({
+					error: {
+						code: "content_filter",
+						message: "Your request was rejected by the safety system",
+					},
+				}),
+			);
+			expect(response.status).toBe(200);
+			expect(await response.json()).toMatchObject({
+				choices: [{ finish_reason: "content_filter" }],
+			});
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: false,
+				unifiedFinishReason: "content_filter",
+			});
+		});
 
 		test("an HTTP 200 error object is not a completion", async () => {
 			await setupKeys();

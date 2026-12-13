@@ -46,7 +46,7 @@ function mockUpstream(chunks: Uint8Array[]) {
 	return { cancel, reads: () => reads };
 }
 
-async function requestStream(): Promise<string> {
+async function startStream(): Promise<Response> {
 	const res = await app.request("/v1/chat/completions", {
 		method: "POST",
 		headers: {
@@ -62,7 +62,11 @@ async function requestStream(): Promise<string> {
 		}),
 	});
 	expect(res.status).toBe(200);
-	return await res.text();
+	return res;
+}
+
+async function requestStream(): Promise<string> {
+	return await (await startStream()).text();
 }
 
 function expectSingleErrorBeforeDone(text: string) {
@@ -187,6 +191,26 @@ describe("AWS EventStream framing", () => {
 		} finally {
 			vi.unstubAllEnvs();
 		}
+	});
+
+	it("timestamps Bedrock frames before a slow client drains the opening role", async () => {
+		const upstream = mockUpstream([
+			buildAwsEventStreamMessage("messageStart", { role: "assistant" }),
+			buildAwsEventStreamMessage("contentBlockDelta", {
+				contentBlockIndex: 0,
+				delta: { text: "hello" },
+			}),
+			buildAwsEventStreamMessage("messageStop", { stopReason: "end_turn" }),
+		]);
+		const start = Date.now();
+		const res = await startStream();
+		await vi.waitFor(() => expect(upstream.reads()).toBe(4));
+		const upstreamElapsed = Date.now() - start;
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(await res.text()).toContain("hello");
+		const [entry] = await waitForLogs(1);
+		expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
+		expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
 	});
 
 	it("waits for incomplete frames and closes a valid stream normally", async () => {

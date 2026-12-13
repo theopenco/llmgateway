@@ -208,3 +208,59 @@ export function convertAwsEventStreamToSSE(buffer: Uint8Array): {
 		invalid,
 	};
 }
+
+interface TimedEventChunk {
+	sse: string;
+	receivedAt: number;
+	invalid: boolean;
+	pendingBytes: number;
+}
+
+export function readAwsEventStream(
+	body: ReadableStream<Uint8Array>,
+	maxBufferSize: number,
+	timing: { finishedAt?: number },
+) {
+	const reader = body.getReader();
+	let pending = new Uint8Array(0);
+	return new ReadableStream<TimedEventChunk>(
+		{
+			async pull(controller) {
+				const { done, value } = await reader.read();
+				const receivedAt = Date.now();
+				if (done) {
+					timing.finishedAt = receivedAt;
+					controller.close();
+					return;
+				}
+				const bytes = new Uint8Array(pending.length + value.length);
+				bytes.set(pending);
+				bytes.set(value, pending.length);
+				const { sse, invalid, bytesConsumed } =
+					convertAwsEventStreamToSSE(bytes);
+				pending = bytes.slice(bytesConsumed);
+				controller.enqueue({
+					sse,
+					receivedAt,
+					invalid,
+					pendingBytes: pending.length,
+				});
+				if (
+					invalid ||
+					pending.length > maxBufferSize ||
+					sse.length > maxBufferSize
+				) {
+					controller.close();
+					await reader.cancel();
+				}
+			},
+			cancel(reason) {
+				return reader.cancel(reason);
+			},
+		},
+		{
+			highWaterMark: Math.min(maxBufferSize, 64 * 1024),
+			size: (chunk) => Math.max(1, chunk.sse.length),
+		},
+	).getReader();
+}
