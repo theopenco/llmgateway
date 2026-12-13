@@ -1096,6 +1096,38 @@ describe("fallback and error status code handling", () => {
 	});
 
 	describe("streaming error handling", () => {
+		test("a second choice stopping cannot hide an explicit upstream error", async () => {
+			await setupSingleProviderWithMultipleKeys("openai");
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "gpt-4o-mini",
+					stream: true,
+					n: 2,
+					messages: [{ role: "user", content: "TRIGGER_CHOICE_ERROR" }],
+				}),
+			});
+			expect(res.status).toBe(200);
+			const body = await res.text();
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			expect(body).toContain("event: error");
+			expect(body.indexOf("event: error")).toBeLessThan(body.indexOf("[DONE]"));
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(entry.routingMetadata?.routing?.at(-1)).toMatchObject({
+				succeeded: false,
+				error_type: "upstream_error",
+				logId: entry.id,
+			});
+		});
+
 		test("streaming 500 error returns error SSE event and logs upstream_error", async () => {
 			await setupCustomKeys();
 
@@ -2741,6 +2773,47 @@ describe("fallback and error status code handling", () => {
 				retried: false,
 			});
 		});
+
+		test.each([false, true])(
+			"times only the successful fallback attempt (stream: %s)",
+			async (stream) => {
+				await setupMultiProviderKeys();
+				const start = Date.now();
+				const res = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token",
+					},
+					body: JSON.stringify({
+						model: "glm-4.7",
+						stream,
+						messages: [
+							{
+								role: "user",
+								content: "TRIGGER_FAIL_ONCE_SLOW TRIGGER_REASONING",
+							},
+						],
+					}),
+				});
+				expect(res.status).toBe(200);
+				await res.text();
+				const elapsed = Date.now() - start;
+				const logs = await waitForLogs(2);
+				const failed = logs.find((row) => row.retried)!;
+				const success = logs.find((row) => !row.hasError)!;
+				expect(failed.duration).toBeGreaterThanOrEqual(390);
+				expect(success.duration).toBeLessThanOrEqual(elapsed - failed.duration);
+				if (stream) {
+					expect(success.timeToFirstToken).toBeLessThanOrEqual(
+						success.duration,
+					);
+					expect(success.timeToFirstReasoningToken).toBeLessThanOrEqual(
+						success.duration,
+					);
+				}
+			},
+		);
 
 		test("non-streaming: retries on 500 and succeeds on fallback provider with failed_attempts in metadata", async () => {
 			await setupMultiProviderKeys();
