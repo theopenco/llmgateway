@@ -1,4 +1,4 @@
-import { format } from "date-fns";
+import { format, differenceInCalendarDays } from "date-fns";
 
 export const DATE_GROUP_LABELS = {
 	today: "Today",
@@ -19,21 +19,12 @@ export const DATE_GROUP_ORDER: DateGroupKey[] = [
 export function formatRelativeDate(dateString: string): string {
 	const date = new Date(dateString);
 	const now = new Date();
-	const diffInHours = (now.getTime() - date.getTime()) / (1000 * 60 * 60);
-
-	if (diffInHours < 1) {
-		return "Just now";
+	const days = differenceInCalendarDays(now, date);
+	if (days <= 0) {
+		const hours = Math.floor((now.getTime() - date.getTime()) / 3_600_000);
+		return hours < 1 ? "Just now" : `${hours}h ago`;
 	}
-
-	if (diffInHours < 24) {
-		return `${Math.floor(diffInHours)}h ago`;
-	}
-
-	if (diffInHours < 48) {
-		return "Yesterday";
-	}
-
-	return format(date, "MMM d");
+	return days === 1 ? DATE_GROUP_LABELS.yesterday : format(date, "MMM d");
 }
 
 export function groupByDate<T extends { updatedAt: string }>(
