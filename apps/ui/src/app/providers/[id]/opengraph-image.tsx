@@ -1,5 +1,4 @@
 import { getOgProviderIcon } from "@/lib/og-icons";
-import { activeModelCounts } from "@/lib/providers-catalog";
 import { safeDecodeURIComponent } from "@/lib/route-params";
 
 import {
@@ -10,8 +9,8 @@ import { ogIconSize } from "@llmgateway/shared/components";
 import { socialCard } from "@llmgateway/shared/social-card";
 
 export {
-	ogSize as size,
 	ogContentType as contentType,
+	ogSize as size,
 } from "@llmgateway/shared/social-card";
 export const alt = "LLM Gateway provider profile";
 // Prerendered at build time: rendering these cards on demand runs satori inside
@@ -46,16 +45,13 @@ export default async function ProviderOgImage({ params }: ImageProps) {
 		});
 	}
 	const Icon = getOgProviderIcon(provider.id);
-	const count = activeModelCounts[provider.id] ?? 0;
+
 	const country =
 		provider.headquarters && countryNames.get(provider.headquarters);
 	return await socialCard({
 		eyebrow: country ? `Provider / ${country}` : "Provider",
 		title: provider.name,
-		detail:
-			"managedInAirside" in provider && provider.managedInAirside
-				? "Listed via Airside"
-				: `${count} ${count === 1 ? "model" : "models"}`,
+		detail: "Models & pricing",
 		art: "chip",
 		mark: <Icon {...ogIconSize(Icon, 114)} />,
 	});

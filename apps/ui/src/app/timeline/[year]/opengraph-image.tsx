@@ -31,20 +31,10 @@ interface ImageProps {
 export default async function TimelineYearOgImage({ params }: ImageProps) {
 	const { year } = await params;
 
-	const count = modelDefinitions.filter((model) => {
-		if (!("releasedAt" in model) || !model.releasedAt) {
-			return false;
-		}
-		const date = new Date(model.releasedAt);
-		return (
-			!Number.isNaN(date.getTime()) && String(date.getUTCFullYear()) === year
-		);
-	}).length;
-
 	return await socialCard({
 		eyebrow: "Model release timeline",
-		title: `${count} ${count === 1 ? "model" : "models"}`,
-		accent: `in ${year}`,
+		title: "What launched",
+		accent: `in ${year}?`,
 		art: "release",
 	});
 }
