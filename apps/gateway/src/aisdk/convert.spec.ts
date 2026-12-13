@@ -879,3 +879,49 @@ describe("config model listing", () => {
 		expect(buildConfigModels(future).length).toBeLessThan(entries.length);
 	});
 });
+
+test.each([false, true])(
+	"toolChoice none disables native search with function tools: %s",
+	(withFunction) => {
+		const { body, webSearchToolName, warnings } = buildChatRequest({
+			options: {
+				prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+				tools: [
+					{
+						type: "provider",
+						id: "openai.web_search",
+						name: "lookup",
+						args: {},
+					},
+					...(withFunction
+						? [
+								{
+									type: "function" as const,
+									name: "local",
+									inputSchema: { type: "object" },
+								},
+							]
+						: []),
+				],
+				toolChoice: { type: "none" },
+			},
+			modelId: "openai/gpt-4o-mini",
+			specVersion: 4,
+			stream: false,
+		});
+		expect(webSearchToolName).toBeUndefined();
+		expect(warnings).toEqual([]);
+		if (withFunction) {
+			expect(body.tools).toEqual([
+				{
+					type: "function",
+					function: { name: "local", parameters: { type: "object" } },
+				},
+			]);
+			expect(body.tool_choice).toBe("none");
+		} else {
+			expect(body.tools).toBeUndefined();
+			expect(body.tool_choice).toBeUndefined();
+		}
+	},
+);

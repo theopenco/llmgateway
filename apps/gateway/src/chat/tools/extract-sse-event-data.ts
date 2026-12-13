@@ -1,10 +1,26 @@
+export function normalizeSseLines(text: string) {
+	return text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
+}
+
+export function createSseLineNormalizer() {
+	let endedWithCr = false;
+	return (chunk: string) => {
+		if (!chunk) {
+			return chunk;
+		}
+		const start = endedWithCr && chunk.startsWith("\n") ? 1 : 0;
+		endedWithCr = chunk.endsWith("\r");
+		return normalizeSseLines(chunk.slice(start));
+	};
+}
+
 /**
  * Returns the non-empty `data:` payloads of every complete SSE event in the
  * buffer, in order. Comments, keepalives without data, and a trailing
  * incomplete event are skipped.
  */
 export function extractSseEventData(buffer: string): string[] {
-	const completeEvents = buffer.replace(/\r\n/g, "\n").split("\n\n");
+	const completeEvents = normalizeSseLines(buffer).split("\n\n");
 	completeEvents.pop();
 
 	const payloads: string[] = [];

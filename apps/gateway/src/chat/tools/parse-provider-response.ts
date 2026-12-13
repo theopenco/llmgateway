@@ -1273,17 +1273,11 @@ export function parseProviderResponse(
 					}
 				}
 
-				// Extract message content. With multiple phased messages, join
-				// them so nothing is dropped from the chat-completions surface.
-				if (allMessageOutputs.length > 1) {
-					content =
-						allMessageOutputs
-							.map((m: { text: string }) => m.text)
-							.filter(Boolean)
-							.join("\n\n") || content;
-				} else if (messageOutput?.content?.[0]?.text) {
-					content = messageOutput.content[0].text;
-				}
+				content =
+					allMessageOutputs
+						.map((message) => message.text)
+						.filter(Boolean)
+						.join("\n\n") || content;
 
 				// Preserve the per-item structure whenever position matters —
 				// multiple messages, or any message alongside function calls

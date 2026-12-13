@@ -3,7 +3,7 @@ import { mightBeCompleteJson } from "./might-be-complete-json.js";
 const SSE_FIELD_PATTERN = /^[a-zA-Z_-]+:\s*/;
 
 export interface SseDataEvent {
-	/** Offset of the event's `data: ` prefix in the buffer. */
+	/** Offset of the event's `data:` prefix in the buffer. */
 	dataIndex: number;
 	/** Offset where the event's data ends; the next scan starts here. */
 	eventEnd: number;
@@ -56,9 +56,9 @@ function toEvent(
 }
 
 /**
- * Finds the next complete `data: ` event in an SSE buffer at or after
+ * Finds the next complete `data:` event in an SSE buffer at or after
  * `searchStart`, or returns null when the rest of the buffer holds no complete
- * event yet. An event ends at the next `\ndata: `, or at a newline when the
+ * event yet. An event ends at the next `\ndata:`, or at a newline when the
  * line is complete JSON or is followed by a blank line or another SSE field
  * (Anthropic sends `event:` lines between events).
  *
@@ -72,19 +72,22 @@ export function nextSseDataEvent(
 	searchStart: number,
 ): SseDataEvent | null {
 	let dataIndex: number;
-	if (searchStart === 0 && buffer.startsWith("data: ")) {
+	if (searchStart === 0 && buffer.startsWith("data:")) {
 		dataIndex = 0;
 	} else {
-		const newlineDataIndex = buffer.indexOf("\ndata: ", searchStart);
+		const newlineDataIndex = buffer.indexOf("\ndata:", searchStart);
 		if (newlineDataIndex === -1) {
 			return null;
 		}
 		dataIndex = newlineDataIndex + 1;
 	}
 
-	const dataStart = dataIndex + 6;
-	const nextEventIndex = buffer.indexOf("\ndata: ", dataStart);
-	if (nextEventIndex !== -1) {
+	const dataStart = dataIndex + 5;
+	const nextEventIndex = buffer.indexOf("\ndata:", dataStart);
+	if (
+		nextEventIndex !== -1 &&
+		nextEventIndex + "\ndata:".length < buffer.length
+	) {
 		const firstNewline = buffer.indexOf("\n", dataStart);
 		if (firstNewline < nextEventIndex) {
 			// SSE fields may sit between this line and the next event; end at the
@@ -132,7 +135,7 @@ export function nextSseDataEvent(
 		trimStart++;
 	}
 	let endsHere: boolean;
-	if (rest.startsWith("\n") || rest.startsWith("data: ")) {
+	if (rest.startsWith("\n") || rest.startsWith("data:")) {
 		endsHere = true;
 	} else if (trimStart > 0) {
 		const afterNewlines = rest.substring(trimStart);

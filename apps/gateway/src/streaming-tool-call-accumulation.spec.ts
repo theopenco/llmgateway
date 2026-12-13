@@ -5,6 +5,7 @@ import { db, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { extractSseEventData } from "./chat/tools/extract-sse-event-data.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { buildAwsEventStreamMessage } from "./test-utils/mock-openai-server.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
@@ -121,6 +122,31 @@ describe("streaming tool-call accumulation", () => {
 			organizationId: "org-id",
 		});
 	}
+
+	it.each([
+		["compact data fields", "data:", "\n"],
+		["CR-only lines", "data: ", "\r"],
+		["CRLF lines", "data: ", "\r\n"],
+	])("delivers provider deltas with %s", async (_, prefix, newline) => {
+		await addProviderKey("openai");
+		const payloads = [
+			openAiChunk({ content: "first-token" }),
+			openAiChunk({ content: "second-token" }, "stop"),
+			OPENAI_USAGE_CHUNK,
+		].map((chunk) => JSON.stringify(chunk));
+		mockUpstream("text/event-stream", () =>
+			[...payloads, "[DONE]"]
+				.map((data) => prefix + data + newline + newline)
+				.join(""),
+		);
+		const sse = await streamChat("openai/gpt-4o-mini");
+		const data = extractSseEventData(sse);
+		expect(data.pop()).toBe("[DONE]");
+		const tokens = data.map(
+			(event) => JSON.parse(event).choices?.[0]?.delta?.content,
+		);
+		expect(tokens.filter(Boolean)).toEqual(["first-token", "second-token"]);
+	});
 
 	it("logs one OpenAI tool call with arguments joined across deltas", async () => {
 		await addProviderKey("openai");

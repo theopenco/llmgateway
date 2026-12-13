@@ -152,3 +152,14 @@ describe("inspectImmediateStreamingProviderError", () => {
 		});
 	});
 });
+
+it("detects a rate limit before streaming with CR-only event delimiters", async () => {
+	const result = await inspectImmediateStreamingProviderError(
+		new Response(
+			'data: {"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}\r\r',
+			{ headers: { "content-type": "text/event-stream" } },
+		),
+		"openai",
+	);
+	expect(result.immediateError?.inferredStatusCode).toBe(429);
+});
