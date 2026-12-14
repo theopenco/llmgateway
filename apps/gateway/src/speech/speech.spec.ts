@@ -116,50 +116,56 @@ describe("speech", () => {
 		},
 	);
 
-	test("Google PCM with an HTML-like first sample remains intact", async () => {
-		await seedKeys("real-token-speech-wav", "token-id-speech-wav");
-		const pcm = Buffer.from([0x3c, 0x61, 0x20, 0x00, 0xff, 0xff]);
-		const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-			Response.json({
-				candidates: [
-					{
-						finishReason: "STOP",
-						content: {
-							parts: [
-								{
-									inlineData: {
-										mimeType: "audio/pcm",
-										data: pcm.toString("base64"),
+	test.each([
+		{ bytes: [0x3c, 0x61, 0x20, 0x00, 0xff, 0xff] },
+		{ bytes: [0x3c, 0x61, 0x3e, 0x20, 0xff, 0xff] },
+	])(
+		"Google PCM with an HTML-like first sample remains intact: $bytes",
+		async ({ bytes }) => {
+			await seedKeys("real-token-speech-wav", "token-id-speech-wav");
+			const pcm = Buffer.from(bytes);
+			const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					candidates: [
+						{
+							finishReason: "STOP",
+							content: {
+								parts: [
+									{
+										inlineData: {
+											mimeType: "audio/pcm",
+											data: pcm.toString("base64"),
+										},
 									},
-								},
-							],
+								],
+							},
 						},
-					},
-				],
-			}),
-		);
-		try {
-			const response = await app.request("/v1/audio/speech", {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					Authorization: "Bearer real-token-speech-wav",
-				},
-				body: JSON.stringify({
-					model: "gemini-2.5-flash-preview-tts",
-					voice: "Kore",
-					input: "Hello",
-					response_format: "pcm",
+					],
 				}),
-			});
-			expect(response.status).toBe(200);
-			expect(Buffer.from(await response.arrayBuffer())).toEqual(pcm);
-			const [entry] = await waitForLogs(1);
-			expect(entry.hasError).toBe(false);
-		} finally {
-			spy.mockRestore();
-		}
-	});
+			);
+			try {
+				const response = await app.request("/v1/audio/speech", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token-speech-wav",
+					},
+					body: JSON.stringify({
+						model: "gemini-2.5-flash-preview-tts",
+						voice: "Kore",
+						input: "Hello",
+						response_format: "pcm",
+					}),
+				});
+				expect(response.status).toBe(200);
+				expect(Buffer.from(await response.arrayBuffer())).toEqual(pcm);
+				const [entry] = await waitForLogs(1);
+				expect(entry.hasError).toBe(false);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
 
 	test.each([
 		"!!!",
@@ -169,6 +175,9 @@ describe("speech", () => {
 		"   ",
 		Buffer.from("<html>Unavailable</html>").toString("base64"),
 		Buffer.from("<html>Erreur système</html>", "latin1").toString("base64"),
+		Buffer.from(
+			JSON.stringify({ error: "upstream \uFFFD unavailable" }),
+		).toString("base64"),
 		Buffer.from("<div>Erreur système</div>", "latin1").toString("base64"),
 		Buffer.from("<h1>Erreur système</h1>", "latin1").toString("base64"),
 	])("rejects invalid Google audio before billing: %s", async (data) => {

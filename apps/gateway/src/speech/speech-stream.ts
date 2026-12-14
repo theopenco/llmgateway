@@ -87,9 +87,17 @@ export function speechPayloadPrefix(
 	bytes: Uint8Array,
 	complete = false,
 ): "audio" | "invalid" | "pending" {
-	const prefix = new TextDecoder()
-		.decode(bytes.subarray(0, SPEECH_PREFIX_LIMIT), { stream: true })
-		.trimStart();
+	const sample = bytes.subarray(0, SPEECH_PREFIX_LIMIT);
+	let prefix: string;
+	let utf8 = true;
+	try {
+		prefix = new TextDecoder("utf-8", { fatal: true })
+			.decode(sample, { stream: !complete || bytes.length > sample.length })
+			.trimStart();
+	} catch {
+		utf8 = false;
+		prefix = Buffer.from(sample).toString("latin1").trimStart();
+	}
 	for (const char of prefix) {
 		if (char < " " && !"\t\r\n".includes(char)) {
 			return "audio";
@@ -99,11 +107,17 @@ export function speechPayloadPrefix(
 		if (!complete && bytes.length < SPEECH_PREFIX_LIMIT) {
 			return "pending";
 		}
-		if (/^<(?:!doctype\s|!--|\?xml\b|[a-z][\w:-]*[\s/>])/i.test(prefix)) {
+		const opening = /^<[a-z][\w:-]*(?:\s+[^<>]*)?>/i.exec(prefix);
+		const rest = opening ? prefix.slice(opening[0].length).trimStart() : "";
+		if (
+			/^<(?:!doctype\s|!--|\?xml\b)/i.test(prefix) ||
+			(rest && (utf8 || /<\/?[a-z]/i.test(rest)))
+		) {
 			return "invalid";
 		}
+		return "audio";
 	}
-	if (prefix.includes("\uFFFD")) {
+	if (!utf8) {
 		return "audio";
 	}
 	if (prefix && !prefix.startsWith("{") && !prefix.startsWith("[")) {

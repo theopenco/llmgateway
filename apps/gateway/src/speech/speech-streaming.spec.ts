@@ -118,6 +118,7 @@ function speechStreamingTests() {
 	test.each([
 		{ bytes: [0x7b, 0x22, 0xff, 0x02, 0x04, 0x00], contentType: "audio/pcm" },
 		{ bytes: [0x3c, 0x61, 0x3e, 0x00, 0xff, 0xff], contentType: "audio/pcm" },
+		{ bytes: [0x3c, 0x61, 0x3e, 0x20, 0xff, 0xff], contentType: "audio/pcm" },
 		{
 			bytes: [0x5b, 0x00, ...new Array<number>(62).fill(0)],
 			contentType: "audio/pcm",
@@ -216,11 +217,15 @@ function speechStreamingTests() {
 
 	test.each([
 		{ contentType: "audio/mpeg", payload: [{ error: "unavailable" }] },
+		{
+			contentType: "audio/pcm",
+			payload: { error: "upstream \uFFFD unavailable" },
+		},
 		{ contentType: "text/plain", payload: [{ error: "unavailable" }] },
 		{ contentType: "text/plain", payload: ["No audio"] },
 		{ contentType: "application/octet-stream", payload: [0, false, null] },
 	])(
-		"a JSON array labeled $contentType cannot be billed as audio: $payload",
+		"a JSON payload labeled $contentType cannot be billed as audio: $payload",
 		async ({ contentType, payload }) => {
 			await seed();
 			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
