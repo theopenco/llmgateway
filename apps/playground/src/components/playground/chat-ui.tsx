@@ -1093,17 +1093,16 @@ export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
 		overscan: 6,
 		// Without a rect the server renders an empty range and the share page
 		// ships no conversation text in its HTML. Bounded so a very long chat
-		// does not materialize entirely in the first render; the end-aligned
-		// offset keeps the bounded window on the latest messages.
+		// does not materialize entirely in the first render: the window holds
+		// the first messages. No initialOffset: on the share page the list
+		// takes its content height and never scrolls (the page does), so a
+		// seeded offset would never be replaced and would strand the window.
 		initialRect: {
 			width: 0,
 			height:
 				Math.min(messages.length, READONLY_INITIAL_MESSAGES) *
 				MESSAGE_ESTIMATE_SIZE,
 		},
-		initialOffset:
-			Math.max(0, messages.length - READONLY_INITIAL_MESSAGES) *
-			MESSAGE_ESTIMATE_SIZE,
 	});
 
 	return (
