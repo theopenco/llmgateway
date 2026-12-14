@@ -107,12 +107,11 @@ export function speechPayloadPrefix(
 		if (!complete && bytes.length < SPEECH_PREFIX_LIMIT) {
 			return "pending";
 		}
-		const opening = /^<[a-z][\w:-]*(?:\s+[^<>]*)?>/i.exec(prefix);
-		const rest = opening ? prefix.slice(opening[0].length).trimStart() : "";
+		const tag = /^<[a-z][\w:-]*(?:\s+[^<>]*)?(>|$)/i.exec(prefix);
+		const closed = tag?.[1] === ">";
+		const rest = closed ? prefix.slice(tag[0].length).trimStart() : "";
 		const truncatedTag =
-			bytes.length >= SPEECH_PREFIX_LIMIT &&
-			utf8 &&
-			/^<[a-z][\w:-]*(?:\s+[^<>]*)?>?\s*$/i.test(prefix);
+			tag !== null && !closed && bytes.length >= SPEECH_PREFIX_LIMIT && utf8;
 		if (
 			truncatedTag ||
 			/^<(?:!doctype\s|!--|\?xml\b)/i.test(prefix) ||

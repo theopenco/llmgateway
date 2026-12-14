@@ -119,6 +119,7 @@ describe("speech", () => {
 	test.each([
 		{ bytes: [0x3c, 0x61, 0x20, 0x00, 0xff, 0xff] },
 		{ bytes: [0x3c, 0x61, 0x3e, 0x20, 0xff, 0xff] },
+		{ bytes: [...Buffer.from("<a>".padEnd(64)), 0xff, 0xff] },
 	])(
 		"Google PCM with an HTML-like first sample remains intact: $bytes",
 		async ({ bytes }) => {

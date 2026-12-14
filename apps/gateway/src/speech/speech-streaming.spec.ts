@@ -120,6 +120,10 @@ function speechStreamingTests() {
 		{ bytes: [0x3c, 0x61, 0x3e, 0x00, 0xff, 0xff], contentType: "audio/pcm" },
 		{ bytes: [0x3c, 0x61, 0x3e, 0x20, 0xff, 0xff], contentType: "audio/pcm" },
 		{
+			bytes: [...Buffer.from("<a>".padEnd(64)), 0xff, 0xff],
+			contentType: "audio/pcm",
+		},
+		{
 			bytes: [0x5b, 0x00, ...new Array<number>(62).fill(0)],
 			contentType: "audio/pcm",
 		},
