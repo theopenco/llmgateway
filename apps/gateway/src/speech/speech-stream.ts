@@ -90,22 +90,26 @@ export function speechPayloadPrefix(
 	const prefix = new TextDecoder()
 		.decode(bytes.subarray(0, SPEECH_PREFIX_LIMIT), { stream: true })
 		.trimStart();
-	if (prefix.startsWith("<")) {
-		if (/^<(?:!doctype\s|!--|\?xml\b|[a-z][\w:-]*[\s/>])/i.test(prefix)) {
-			return "invalid";
-		}
-		if (
-			!complete &&
-			bytes.length < SPEECH_PREFIX_LIMIT &&
-			/^<[!?a-z0-9:-]*$/i.test(prefix)
-		) {
-			return "pending";
-		}
-	}
 	for (const char of prefix) {
-		if (char === "\uFFFD" || (char < " " && !"\t\r\n".includes(char))) {
+		if (char < " " && !"\t\r\n".includes(char)) {
 			return "audio";
 		}
+	}
+	if (prefix.startsWith("<")) {
+		if (!complete && bytes.length < SPEECH_PREFIX_LIMIT) {
+			return "pending";
+		}
+		if (
+			/^<(?:!doctype\s|!--|\?xml\b|(?:html|head|body|title)\b)/i.test(prefix)
+		) {
+			return "invalid";
+		}
+		if (!prefix.includes("\uFFFD") && /^<[a-z][\w:-]*[\s/>]/i.test(prefix)) {
+			return "invalid";
+		}
+	}
+	if (prefix.includes("\uFFFD")) {
+		return "audio";
 	}
 	if (prefix && !prefix.startsWith("{") && !prefix.startsWith("[")) {
 		return "audio";
