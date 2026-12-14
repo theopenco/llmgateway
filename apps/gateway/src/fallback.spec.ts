@@ -1240,6 +1240,149 @@ describe("fallback and error status code handling", () => {
 			},
 		);
 
+		test("a policy event cannot clear an earlier choice failure", async () => {
+			await setupKeys();
+			const data =
+				chunk({ content: "partial" }) +
+				chunk({}, "abort", 0) +
+				'data: {"error":{"code":"content_filter","message":"failed safety check"}}\n\ndata: [DONE]\n\n';
+			const res = await complete(
+				new Response(data, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+				{ stream: true, n: 2 },
+			);
+			const body = await res.text();
+			expect(body.match(/event: error/g)).toHaveLength(1);
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			expect(body.indexOf("event: error")).toBeLessThan(body.indexOf("[DONE]"));
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		});
+
+		test.each(["error", "abort", "upstream_error"])(
+			"flat %s with usage cannot be hidden by a later stop",
+			async (reason) => {
+				await setupKeys();
+				const failure = {
+					finish_reason: reason,
+					usage: { prompt_tokens: 7, completion_tokens: 12, total_tokens: 19 },
+				};
+				const stream =
+					chunk({ content: "partial" }) +
+					`data: ${JSON.stringify(failure)}\n\n` +
+					chunk({}, "stop") +
+					"data: [DONE]\n\n";
+				const response = await complete(
+					new Response(stream, {
+						headers: { "Content-Type": "text/event-stream" },
+					}),
+					{ stream: true },
+				);
+				const body = await response.text();
+				expect(body).toContain("partial");
+				expect(body.match(/event: error/g)).toHaveLength(1);
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				expect(body.indexOf("event: error")).toBeLessThan(
+					body.indexOf("[DONE]"),
+				);
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+					completionTokens: "12",
+					totalTokens: "19",
+				});
+				expect(Number(entry.cost)).toBe(0);
+			},
+		);
+
+		test("a malformed event after a failed choice still emits one error and DONE", async () => {
+			await setupKeys();
+			const body =
+				chunk({ content: "partial" }) +
+				chunk({}, "abort", 0) +
+				'data: {"broken":}\n\ndata: [DONE]\n\n';
+			const res = await complete(
+				new Response(body, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+				{ stream: true, n: 2 },
+			);
+			const text = await res.text();
+			expect(text.match(/event: error/g)).toHaveLength(1);
+			expect(text.match(/\[DONE\]/g)).toHaveLength(1);
+			expect(text.indexOf("event: error")).toBeLessThan(text.indexOf("[DONE]"));
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+		});
+
+		test.each([
+			{ count: 37, includeId: true },
+			{ count: 37, includeId: false },
+			{ count: 0, includeId: true },
+		])(
+			"a failed choice preserves later sibling output and terminal usage ($count, ID: $includeId)",
+			async ({ count, includeId }) => {
+				await setupKeys();
+				const frames = [
+					chunk({ content: "first" }),
+					chunk({}, "abort", 0),
+					chunk({ content: "discarded" }, null, 0),
+					includeId
+						? chunk({ content: "later" }, null, 1)
+						: 'data: {"choices":[{"index":1,"delta":{"content":"later"}}]}\n\n',
+					chunk({}, "stop", 1),
+					`data: {"id":"usage","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":${count},"total_tokens":${12 + count}}}\n\n`,
+					"data: [DONE]\n\n",
+				];
+				const response = await complete(
+					new Response(
+						new ReadableStream({
+							start(controller) {
+								for (const frame of frames) {
+									controller.enqueue(new TextEncoder().encode(frame));
+								}
+								controller.close();
+							},
+						}),
+						{ headers: { "Content-Type": "text/event-stream" } },
+					),
+					{ stream: true, n: 2 },
+				);
+				const body = await response.text();
+				expect(body).toContain("later");
+				expect(body).toContain(`"completion_tokens":${count}`);
+				expect(body).not.toContain("discarded");
+				expect(body.match(/event: error/g)).toHaveLength(1);
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				expect(body.indexOf("later")).toBeLessThan(
+					body.indexOf("event: error"),
+				);
+				expect(body.indexOf("event: error")).toBeLessThan(
+					body.indexOf("[DONE]"),
+				);
+				const logs = await waitForLogs(1);
+				expect(logs).toHaveLength(1);
+				expect(logs[0]).toMatchObject({
+					content: "firstlater",
+					promptTokens: "12",
+					completionTokens: String(count),
+					totalTokens: String(12 + count),
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(Number(logs[0].cost)).toBe(0);
+			},
+		);
+
 		test("a failed choice preserves sibling deltas in the same frame", async () => {
 			await setupKeys();
 			const frame = {
@@ -1273,14 +1416,17 @@ describe("fallback and error status code handling", () => {
 			});
 		});
 
-		test("a midstream response.failed cannot be hidden by DONE", async () => {
-			await setupKeys();
-			const failed = {
+		test.each([
+			{
 				type: "response.failed",
 				response: {
 					error: { type: "server_error", message: "Capacity exceeded" },
 				},
-			};
+			},
+			{ type: "error", code: "server_error", message: "Capacity exceeded" },
+			{ type: "error", code: "server_error", message: "failed safety check" },
+		])("a midstream $type cannot be hidden by DONE", async (failed) => {
+			await setupKeys();
 			const response = await complete(
 				new Response(
 					chunk({ content: "partial" }) +

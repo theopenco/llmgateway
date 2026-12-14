@@ -8,14 +8,21 @@ export function isUpstreamFailure(reason: unknown): boolean {
 	);
 }
 
-export function failedChoiceReason(choices: unknown): string | null {
-	if (Array.isArray(choices)) {
-		for (const choice of choices) {
-			const reason: unknown = choice?.finish_reason;
-			if (typeof reason === "string" && isUpstreamFailure(reason)) {
-				return reason;
-			}
+export function failedChoiceReason(
+	choices: unknown,
+	failedIndices?: Set<number>,
+): string | null {
+	if (!Array.isArray(choices)) {
+		return null;
+	}
+	let failure: string | null = null;
+	for (let position = 0; position < choices.length; position++) {
+		const choice = choices[position];
+		const reason: unknown = choice?.finish_reason;
+		if (typeof reason === "string" && isUpstreamFailure(reason)) {
+			failure ??= reason;
+			failedIndices?.add(choice.index ?? position);
 		}
 	}
-	return null;
+	return failure;
 }

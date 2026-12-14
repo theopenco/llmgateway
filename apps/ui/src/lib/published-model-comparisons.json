@@ -10,6 +10,7 @@
 	"claude-fable-5-1-vs-mistral-large-4",
 	"claude-fable-5-1-vs-muse-wonder-1.0",
 	"claude-fable-5-1-vs-qwen4-max",
+	"deepseek-v4.1-flash-1017-ultrafast-vs-deepseek-v4.1-flash-1214",
 	"deepseek-v4.1-flash-1017-ultrafast-vs-deepseek-v4.1-flash-cyber",
 	"deepseek-v4.1-flash-1017-ultrafast-vs-glm-5.3-prime",
 	"deepseek-v4.1-flash-1017-ultrafast-vs-gpt-6-astra",

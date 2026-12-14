@@ -55,7 +55,7 @@ import {
 import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider } from "@/lib/fetch-provider.js";
+import { fetchBufferedProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
@@ -66,7 +66,7 @@ import {
 	formSafetyIdentifierFields,
 } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
-import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
+import { isTimeoutError } from "@/lib/timeout-config.js";
 import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
 import {
@@ -93,6 +93,7 @@ import {
 	getTranscriptionUpstreamPath,
 	getUnsupportedTranscriptionParam,
 	normalizeTranscriptionResponse,
+	hasTranscriptOutput,
 } from "./providers.js";
 
 import type { TranscriptionOptions } from "./providers.js";
@@ -496,7 +497,6 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 		mapping.region,
 	);
 
-	const startedAt = Date.now();
 	const source = validateSource(
 		c.req.header("x-source"),
 		c.req.header("HTTP-Referer"),
@@ -829,6 +829,9 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 	const onAbort = () => {
 		controller.abort();
 	};
+	if (c.req.raw.signal.aborted) {
+		controller.abort();
+	}
 	c.req.raw.signal.addEventListener("abort", onAbort);
 
 	try {
@@ -870,48 +873,31 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				upstreamClientRequestId,
 			});
 
-			let upstreamResponse: Response;
-			let fetchError: Error | null = null;
-			try {
-				const fetchSignal = createCombinedSignal(controller);
-				// Multipart bodies carry no explicit Content-Type: fetch derives
-				// the boundary from the FormData.
-				upstreamResponse = await fetchProvider(
-					attempt.upstreamUrl,
-					{
-						method: "POST",
-						// SSRF: never follow redirects on an authenticated provider request. A
-						// tenant-supplied baseUrl could 3xx to an internal host at request
-						// time, and a redirect would also leak the upstream token.
-						redirect: "error",
-						headers: {
-							...getProviderHeaders(providerId, attempt.usedToken, {
-								requestId,
-								clientRequestId: upstreamClientRequestId,
-							}),
-							...getTranscriptionHeaders(providerId, attempt.usedToken),
-						},
-						body: upstreamBody,
-						signal: fetchSignal,
+			const result = await fetchBufferedProvider(
+				attempt.upstreamUrl,
+				{
+					method: "POST",
+					// SSRF: never follow redirects on an authenticated provider request. A
+					// tenant-supplied baseUrl could 3xx to an internal host at request
+					// time, and a redirect would also leak the upstream token.
+					redirect: "error",
+					headers: {
+						...getProviderHeaders(providerId, attempt.usedToken, {
+							requestId,
+							clientRequestId: upstreamClientRequestId,
+						}),
+						...getTranscriptionHeaders(providerId, attempt.usedToken),
 					},
-					attempt.tenantBaseUrl,
-				);
-			} catch (error) {
-				const isCanceled =
-					error instanceof Error && error.name === "AbortError";
-				const isTimeout = isTimeoutError(error);
-				const isNetworkError = error instanceof TypeError;
-				if (!isCanceled && !isTimeout && !isNetworkError) {
-					throw error;
-				}
-				fetchError = error instanceof Error ? error : new Error(String(error));
-				upstreamResponse = undefined as unknown as Response;
-			}
-
-			if (fetchError !== null) {
-				const isCanceled = fetchError.name === "AbortError";
+					body: upstreamBody,
+				},
+				attempt.tenantBaseUrl,
+				controller,
+				(body) => hasTranscriptOutput(providerId, body),
+			);
+			const { duration } = result;
+			if (result.error !== null) {
+				const { error: fetchError, canceled: isCanceled } = result;
 				const isTimeout = isTimeoutError(fetchError);
-				const duration = Date.now() - startedAt;
 
 				if (!isCanceled) {
 					if (attempt.envVarName !== undefined) {
@@ -1056,18 +1042,9 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				);
 			}
 
-			const upstreamText = await upstreamResponse.text();
-			const duration = Date.now() - startedAt;
+			const { response: upstreamResponse, json: upstreamJson } = result;
+			const upstreamText = result.text;
 			const responseSize = upstreamText.length;
-
-			let upstreamJson: unknown = null;
-			if (upstreamText) {
-				try {
-					upstreamJson = JSON.parse(upstreamText);
-				} catch {
-					upstreamJson = upstreamText;
-				}
-			}
 
 			const upstreamRequestId = getUpstreamRequestId(
 				providerId,

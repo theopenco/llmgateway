@@ -10,6 +10,21 @@ function sseResponse(...events: unknown[]): Response {
 }
 
 describe("inspectImmediateStreamingProviderError", () => {
+	it("recognizes a flat Responses API error before any output", async () => {
+		const result = await inspectImmediateStreamingProviderError(
+			sseResponse(
+				{ type: "response.created" },
+				{ type: "error", code: "server_error", message: "failed" },
+			),
+			"openai",
+		);
+		expect(result.immediateError).toMatchObject({
+			errorCode: "server_error",
+			errorType: "upstream_error",
+			errorMessage: "failed",
+		});
+	});
+
 	it("catches a Responses rate limit error after response.created", async () => {
 		const result = await inspectImmediateStreamingProviderError(
 			sseResponse(

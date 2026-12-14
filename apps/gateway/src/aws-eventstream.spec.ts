@@ -162,6 +162,60 @@ describe("AWS EventStream framing", () => {
 		},
 	);
 
+	it.each([5, 15])(
+		"rejects %i pending metadata bytes at EOF after messageStop",
+		async (size) => {
+			const metadata = buildAwsEventStreamMessage("metadata", {
+				usage: { inputTokens: 3, outputTokens: 4 },
+			});
+			mockUpstream([
+				buildAwsEventStreamMessage("contentBlockDelta", {
+					contentBlockIndex: 0,
+					delta: { text: "valid prefix" },
+				}),
+				buildAwsEventStreamMessage("messageStop", { stopReason: "end_turn" }),
+				metadata.slice(0, size),
+			]);
+			const body = await requestStream();
+			expect(body).toContain("valid prefix");
+			expectSingleErrorBeforeDone(body);
+			expect(body).toContain("malformed_event_stream");
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		},
+	);
+
+	it("a malformed JSON payload fails after a valid prefix even before messageStop", async () => {
+		const broken = buildAwsEventStreamMessage("contentBlockDelta", {
+			delta: { text: "lost" },
+		});
+		broken[broken.length - 5] = 123;
+		mockUpstream([
+			combine(
+				buildAwsEventStreamMessage("contentBlockDelta", {
+					contentBlockIndex: 0,
+					delta: { text: "valid prefix" },
+				}),
+				broken,
+				buildAwsEventStreamMessage("messageStop", { stopReason: "end_turn" }),
+			),
+		]);
+		const text = await requestStream();
+		expectSingleErrorBeforeDone(text);
+		expect(text).toContain("valid prefix");
+		expect(text).not.toContain('"finish_reason":"stop"');
+		const [entry] = await waitForLogs(1);
+		expect(entry).toMatchObject({
+			hasError: true,
+			unifiedFinishReason: "upstream_error",
+		});
+		expect(Number(entry.cost)).toBe(0);
+	});
+
 	it("preserves a provider exception without emitting errors after DONE", async () => {
 		mockUpstream([
 			combine(

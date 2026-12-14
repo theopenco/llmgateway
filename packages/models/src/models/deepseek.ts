@@ -2001,6 +2001,7 @@ export const deepseekModels = [
 			{
 				providerId: "deepseek",
 				externalId: "deepseek-flash",
+				deactivatedAt: new Date("2026-12-21"),
 				// DeepSeek fetches remote image URLs itself and fails on hosts it
 				// cannot reach, while the same bytes inline as a data URL work.
 				requiresBase64Images: true,
@@ -2038,9 +2039,10 @@ export const deepseekModels = [
 				tools: true,
 				// Hosted search runs only on DeepSeek's Anthropic Messages API for
 				// Flash (the Responses API accepts the tool but never searches).
-				// Searches and page fetches both bill per successful call.
+				// Model-triggered searches and fetches have no per-call fee since
+				// 2026-11-18; their results bill as input tokens.
 				webSearch: true,
-				webSearchPrice: "0.00075",
+				webSearchPrice: "0",
 				webSearchApiFormat: "anthropic-messages",
 				// DeepSeek's API 400s on the OpenAI-only `developer` role
 				// ("unknown variant `developer`, expected one of `system`, `user`,
@@ -2401,6 +2403,87 @@ export const deepseekModels = [
 				jsonOutput: true,
 				jsonOutputSchema: true,
 				regions: [{ id: "global" }],
+			},
+		],
+	},
+	{
+		id: "deepseek-v4.1-flash-1214",
+		name: "DeepSeek V4.1 Flash 1214",
+		description:
+			"DeepSeek's December 2026 update of V4.1 Flash, with stronger long-horizon agent and computer-use capabilities, native vision, 1M context, and reasoning.",
+		family: "deepseek",
+		openWeights: true,
+		releasedAt: new Date("2026-12-14"),
+		providers: [
+			{
+				providerId: "deepseek",
+				externalId: "deepseek-flash",
+				// DeepSeek fetches remote image URLs itself and fails on hosts it
+				// cannot reach, while the same bytes inline as a data URL work.
+				requiresBase64Images: true,
+				// Peak hours (01:00-04:00 and 06:00-10:00 UTC, Monday-Friday) bill
+				// at the peak rates below. All other hours and UTC weekends bill at
+				// the off-peak rates.
+				inputPrice: "0.15e-6",
+				outputPrice: "0.6e-6",
+				cachedInputPrice: "0.003e-6",
+				peakPricing: {
+					peak: {
+						inputPrice: "0.3e-6",
+						outputPrice: "1.2e-6",
+						cachedInputPrice: "0.006e-6",
+					},
+					offPeak: {
+						inputPrice: "0.15e-6",
+						outputPrice: "0.6e-6",
+						cachedInputPrice: "0.003e-6",
+					},
+					hoursUtc: [
+						[1, 4],
+						[6, 10],
+					],
+					offPeakDaysUtc: [0, 6],
+				},
+				requestPrice: "0",
+				contextSize: 1050000,
+				maxOutput: 393216,
+				jsonOutput: true,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["none", "low", "high", "max"],
+				vision: true,
+				tools: true,
+				// Hosted search runs only on DeepSeek's Anthropic Messages API for
+				// Flash (the Responses API accepts the tool but never searches).
+				// Model-triggered searches and fetches have no per-call fee since
+				// 2026-11-18; their results bill as input tokens.
+				webSearch: true,
+				webSearchPrice: "0",
+				webSearchApiFormat: "anthropic-messages",
+				// DeepSeek's API 400s on the OpenAI-only `developer` role
+				// ("unknown variant `developer`, expected one of `system`, `user`,
+				// `assistant`, `tool`, `latest_reminder`"), so it gets rewritten to
+				// `system` before the request goes out.
+				supportsDeveloperRole: false,
+				supportedParameters: [
+					"temperature",
+					"max_tokens",
+					"top_p",
+					"frequency_penalty",
+					"presence_penalty",
+					"stop",
+					"stream",
+					"response_format",
+					"tools",
+					"tool_choice",
+					"reasoning_effort",
+				],
+				// "required" and named-function tool_choice 400 with "Thinking mode
+				// does not support this tool_choice" until thinking is disabled
+				// (verified live 2026-11-01 on chat completions and the Anthropic
+				// API, which also accepts "required" with thinking on).
+				supportedToolChoices: ["auto", "none"],
+				supportedToolChoicesWithThinkingDisabled: ["required", "function"],
 			},
 		],
 	},

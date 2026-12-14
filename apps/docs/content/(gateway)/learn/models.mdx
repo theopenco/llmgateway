@@ -41,9 +41,9 @@ Search matches model names, ids, aliases, and providers. The **Filters** panel o
 
 ### Provider performance
 
-Open a public model page to compare providers. **Performance** and **Live uptime** use the current hour and the previous 23 hours of requests made with LLM Gateway credentials. Regional traffic counts once, under its provider. Each provider is timed from its own attempt. A fallback does not inherit the previous provider’s latency or retry delay.
+Open a public model page to compare providers. **Performance** and **Live uptime** use the current hour and the previous 23 hours of requests made with LLM Gateway credentials. Regional traffic counts once, under its provider. Each attempt is timed separately, from sending the request through reading the response. A retry on another key or provider does not inherit earlier delays.
 
-- **Uptime** is the share of valid requests without a gateway or upstream error. **Error rate** is the remaining share. An upstream timeout or a failed choice counts as one failed attempt, even if another choice finishes normally. Client errors, cancellations and gateway cache hits are excluded.
+- **Uptime** is the share of valid requests without a gateway or upstream error. **Error rate** is the remaining share. An upstream timeout, malformed response or failed choice counts as one failed attempt, even if the provider returned HTTP 200. Other choices can finish normally and still report token usage. Client errors, cancellations and gateway cache hits are excluded.
 - **Time to first token (TTFT)** averages the time until the first content or reasoning token, whichever reaches the gateway first on each successful timed stream. The time a client takes to read that token is not included. Non-streaming responses don't contribute a sample.
 - **Duration** averages the full time of successful, uncached requests. **Throughput** divides total output tokens by total request seconds for responses with both a positive output count and a measured duration. This includes the wait for the first token. Buffered speech requests include the time to receive the audio. If a slow reader fills the Bedrock or speech stream buffer, the gateway can no longer time the provider independently. That request still counts toward uptime, but not TTFT, duration or throughput.
 

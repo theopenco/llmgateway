@@ -79,3 +79,27 @@ function bufferedPayloads(fields: string[]): string[] {
 	}
 	return [joined];
 }
+
+export function getStreamError(event: unknown): Record<string, unknown> | null {
+	if (!event || typeof event !== "object") {
+		return null;
+	}
+	const payload = event as Record<string, unknown>;
+	if (payload.error && typeof payload.error === "object") {
+		return payload.error as Record<string, unknown>;
+	}
+	if (payload.type === "response.failed") {
+		const response = payload.response;
+		if (
+			response &&
+			typeof response === "object" &&
+			"error" in response &&
+			response.error &&
+			typeof response.error === "object"
+		) {
+			return response.error as Record<string, unknown>;
+		}
+		return payload;
+	}
+	return payload.type === "error" ? payload : null;
+}
