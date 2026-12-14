@@ -110,10 +110,10 @@ describe("getModelImageConfig", () => {
 		expect(config.availableQualities).toEqual([]);
 	});
 
-	it("allows Seedream 5.0 Pro reference images", () => {
+	it("offers Seedream 5.0 Pro's 1K, 1.5K, and 2K presets with reference images", () => {
 		const config = getModelImageConfig("bytedance/seedream-5-0-pro");
 
-		expect(config.availableSizes).toEqual(["1K", "2K"]);
+		expect(config.availableSizes).toEqual(["1K", "1.5K", "2K"]);
 		expect(config.defaultSize).toBe("2K");
 		expect(config.maxInputImages).toBe(10);
 	});

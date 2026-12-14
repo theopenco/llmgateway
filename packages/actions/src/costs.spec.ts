@@ -2439,6 +2439,44 @@ describe("calculateCosts", () => {
 		expect(large.imageOutputCost).toBeCloseTo(0.035);
 	});
 
+	it("bills Seedream 5.0 Pro per output image tier plus references after the first", async () => {
+		// $0.045 per image up to 2.61MP (1K, 1.5K), $0.09 above (2K);
+		// first reference image free, $0.003 each after.
+		const cost = (size: string | undefined, refs: number) =>
+			calculateCosts(
+				"seedream-5-0-pro",
+				"bytedance",
+				null,
+				0,
+				0,
+				null,
+				undefined,
+				null,
+				1,
+				size,
+				refs,
+			);
+
+		const at1k = await cost("1K", 0);
+		expect(at1k.imageOutputCost).toBeCloseTo(0.045);
+		expect(at1k.imageInputCost).toBeNull();
+		expect(at1k.totalCost).toBeCloseTo(0.045);
+
+		expect((await cost("1.5K", 0)).imageOutputCost).toBeCloseTo(0.045);
+		expect((await cost("2K", 0)).imageOutputCost).toBeCloseTo(0.09);
+		expect((await cost(undefined, 0)).imageOutputCost).toBeCloseTo(0.09);
+		expect((await cost("1024x1024", 0)).imageOutputCost).toBeCloseTo(0.045);
+		expect((await cost("2560x1440", 0)).imageOutputCost).toBeCloseTo(0.09);
+
+		const oneRef = await cost("1K", 1);
+		expect(oneRef.imageInputCost).toBeNull();
+		expect(oneRef.totalCost).toBeCloseTo(0.045);
+
+		const threeRefs = await cost("2K", 3);
+		expect(threeRefs.imageInputCost).toBeCloseTo(0.006);
+		expect(threeRefs.totalCost).toBeCloseTo(0.096);
+	});
+
 	it("falls back to the default perImagePrice tier for unknown or missing sizes", async () => {
 		// A raw pixel size that is not a tier key must not undercharge: it falls
 		// back to "default" ($0.075 for the pro model, the no-size 2K case).
