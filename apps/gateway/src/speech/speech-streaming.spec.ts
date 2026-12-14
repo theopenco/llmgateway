@@ -74,6 +74,44 @@ function speechStreamingTests() {
 		});
 	}
 
+	test("PCM is preserved when a complete JSON-looking sample precedes binary bytes", async () => {
+		await seed();
+		const body = new ReadableStream({
+			start(controller) {
+				controller.enqueue(encode("[12]"));
+				controller.enqueue(new Uint8Array([0xff, 0]));
+				controller.close();
+			},
+		});
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			new Response(body, { headers: { "Content-Type": "audio/pcm" } }),
+		);
+		const res = await speak("azure/tts-1", { response_format: "pcm" });
+		expect(res.status).toBe(200);
+		expect(new Uint8Array(await res.arrayBuffer())).toEqual(
+			new Uint8Array([0x5b, 0x31, 0x32, 0x5d, 0xff, 0]),
+		);
+		const [entry] = await waitForLogs(1);
+		expect(entry.responseSize).toBe(6);
+	});
+
+	test("a truncated JSON error labeled PCM is not billable", async () => {
+		await seed();
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			new Response('{"error":"No audio"', {
+				headers: { "Content-Type": "audio/pcm" },
+			}),
+		);
+		const res = await speak("azure/tts-1", { response_format: "pcm" });
+		expect(res.status).toBe(502);
+		const [entry] = await waitForLogs(1);
+		expect(entry).toMatchObject({
+			hasError: true,
+			unifiedFinishReason: "upstream_error",
+		});
+		expect(Number(entry.cost)).toBe(0);
+	});
+
 	test.each([
 		{ bytes: [0x7b, 0x22, 0xff, 0x02, 0x04, 0x00] },
 		{ bytes: [0x5b, 0x00, ...new Array<number>(62).fill(0)] },

@@ -80,14 +80,15 @@ export function isJsonSpeechResponse(response: Response): boolean {
 	);
 }
 
+const SPEECH_PREFIX_LIMIT = 64;
 export function speechPayloadPrefix(
 	bytes: Uint8Array,
+	complete = false,
 ): "audio" | "invalid" | "pending" {
-	const limit = 64;
 	let prefix: string;
 	try {
 		prefix = new TextDecoder("utf-8", { fatal: true })
-			.decode(bytes.subarray(0, limit), { stream: true })
+			.decode(bytes.subarray(0, SPEECH_PREFIX_LIMIT), { stream: true })
 			.trimStart();
 	} catch {
 		return "audio";
@@ -100,14 +101,19 @@ export function speechPayloadPrefix(
 			return "audio";
 		}
 	}
-	if (bytes.length >= limit) {
+	if (bytes.length >= SPEECH_PREFIX_LIMIT) {
 		return "invalid";
+	}
+	if (!complete) {
+		return "pending";
 	}
 	try {
 		JSON.parse(prefix);
 		return "invalid";
 	} catch {
-		return "pending";
+		return /^(?:\[\s*)?\{\s*"[^"]+"\s*:/.test(prefix) || /^\[\s*"/.test(prefix)
+			? "invalid"
+			: "audio";
 	}
 }
 
@@ -481,6 +487,7 @@ export async function prepareSpeechStream(options: {
 					stats.completedAt = Date.now();
 					if (
 						prefix &&
+						speechPayloadPrefix(prefix, true) === "audio" &&
 						options.response.headers
 							.get("content-type")
 							?.toLowerCase()
@@ -519,21 +526,27 @@ export async function prepareSpeechStream(options: {
 				}
 			} else if (chunk.value.length) {
 				firstBinaryAt ??= Date.now();
-				const audio = prefix
-					? Buffer.concat([prefix, chunk.value])
-					: chunk.value;
 				if (stats.audioBytes === 0) {
-					const kind = speechPayloadPrefix(audio);
+					const probe = prefix
+						? Buffer.concat([
+								prefix,
+								chunk.value.subarray(0, SPEECH_PREFIX_LIMIT - prefix.length),
+							])
+						: chunk.value;
+					const kind = speechPayloadPrefix(probe);
 					if (kind === "invalid") {
 						throw new SpeechStreamError("Expected audio from provider");
 					}
 					if (kind === "pending") {
-						prefix = audio;
+						prefix = probe;
 						continue;
 					}
-					prefix = undefined;
+					if (prefix) {
+						yield binaryAudio(prefix);
+						prefix = undefined;
+					}
 				}
-				yield binaryAudio(audio);
+				yield binaryAudio(chunk.value);
 			}
 		}
 	}
