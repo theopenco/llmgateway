@@ -701,6 +701,13 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 				defaultCookieAttributes: {
 					domain: cookieDomain,
 				},
+				// Better Auth keeps OAuth state for 10 minutes but its signed `state`
+				// cookie for 5: a provider round trip of 5 to 10 minutes then fails
+				// with "State not persisted correctly"
+				// (better-auth/better-auth#11012).
+				cookies: {
+					state: { attributes: { maxAge: 10 * 60 } },
+				},
 			},
 			databaseHooks: {
 				user: {
