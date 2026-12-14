@@ -38,7 +38,11 @@ export function PostHogProvider({ children }: { children: ReactNode }) {
 						app_section: "docs",
 					});
 				},
-			).catch(disablePostHog);
+			).catch((error) => {
+				// eslint-disable-next-line no-console
+				console.error("Failed to initialize PostHog", error);
+				disablePostHog();
+			});
 		};
 		// Calls made before init() wait in a queue, so the idle deferral is
 		// bounded: a busy main thread must not hold analytics back for long.

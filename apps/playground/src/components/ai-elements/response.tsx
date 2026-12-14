@@ -30,6 +30,10 @@ const TRUSTED_LINK_HOSTS = ["llmgateway.io"];
 // Trusted links open directly; everything else goes through Streamdown's
 // open/cancel confirmation gate.
 const isTrustedLink = (url: string): boolean => {
+	// Server-rendered chats (the share page) have no origin to compare against.
+	if (typeof window === "undefined") {
+		return false;
+	}
 	try {
 		const parsed = new URL(url, window.location.origin);
 		if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {

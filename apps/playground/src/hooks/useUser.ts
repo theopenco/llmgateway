@@ -4,7 +4,6 @@ import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 
 import { useApi } from "@/lib/fetch-client";
-import { clearPendingIdentity, identifyUser } from "@/lib/posthog-identity";
 
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
@@ -43,15 +42,12 @@ export function useUser(options?: UseUserOptions) {
 
 	useEffect(() => {
 		if (data?.user) {
-			// Queued rather than called directly: this effect fires once and can
-			// win the race against the deferred posthog.init(), which would drop
-			// the identify() and leave the whole session anonymous.
-			identifyUser(posthog, data.user.id, {
+			// The shim queues calls made before the deferred init and replays
+			// them in order, so identify/reset ordering survives the race.
+			posthog.identify(data.user.id, {
 				email: data.user.email,
 				name: data.user.name,
 			});
-		} else {
-			clearPendingIdentity();
 		}
 	}, [data?.user, posthog]);
 

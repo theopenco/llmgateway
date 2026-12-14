@@ -392,7 +392,7 @@ export async function generateMetadata({
 	const provider = providerDefinitions.find((p) => p.id === id);
 	// Started alongside fetchModels: the DB-only branch below awaits it, and a
 	// sequential await there would chain two independent fetches.
-	const apiProvidersPromise = fetchProviders();
+	const apiProvidersPromise = provider ? null : fetchProviders();
 	const apiModels = await fetchModels();
 	const activeModelCount = (providerId: string) =>
 		apiModels.filter((model) =>
@@ -413,7 +413,8 @@ export async function generateMetadata({
 	}
 
 	if (!provider) {
-		const apiProvider = (await apiProvidersPromise).find((p) => p.id === id);
+		const apiProviders = (await apiProvidersPromise) ?? [];
+		const apiProvider = apiProviders.find((p) => p.id === id);
 		if (!apiProvider) {
 			return {};
 		}

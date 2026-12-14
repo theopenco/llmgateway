@@ -62,7 +62,10 @@ export function Providers({ children, config, timeZone }: ProvidersProps) {
 				// The project runs no surveys, but posthog-js still downloads
 				// surveys.js unless they are disabled here.
 				disable_surveys: true,
-			}).catch(disablePostHog);
+			}).catch((error) => {
+				console.error("Failed to initialize PostHog", error);
+				disablePostHog();
+			});
 		};
 		// Calls made before init() wait in a queue, so the idle deferral is
 		// bounded: a busy main thread must not hold analytics back for long.

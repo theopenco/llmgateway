@@ -1076,6 +1076,7 @@ const VirtualUserMessageItem = memo(
 VirtualUserMessageItem.displayName = "VirtualUserMessageItem";
 
 const MESSAGE_ESTIMATE_SIZE = 74;
+const READONLY_INITIAL_MESSAGES = 150;
 const LOADER_HEIGHT = 52;
 const ERROR_BANNER_HEIGHT = 44;
 
@@ -1090,11 +1091,15 @@ export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
 		followOnAppend: false,
 		scrollEndThreshold: 80,
 		overscan: 6,
-		// Without a rect the server renders an empty range, so shared and org
-		// chat pages ship no conversation text in their HTML.
+		// Without a rect the server renders an empty range and the share page
+		// ships no conversation text in its HTML. Bounded so a very long chat
+		// does not materialize entirely in the first render; anchorTo "end"
+		// keeps it the latest messages.
 		initialRect: {
 			width: 0,
-			height: messages.length * MESSAGE_ESTIMATE_SIZE,
+			height:
+				Math.min(messages.length, READONLY_INITIAL_MESSAGES) *
+				MESSAGE_ESTIMATE_SIZE,
 		},
 	});
 

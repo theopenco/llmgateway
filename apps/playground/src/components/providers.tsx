@@ -7,7 +7,6 @@ import { useEffect, useState } from "react";
 
 import { Toaster } from "@/components/ui/sonner";
 import { AppConfigProvider } from "@/lib/config";
-import { flushPendingIdentity } from "@/lib/posthog-identity";
 
 import { ProviderMarksProvider } from "@llmgateway/shared/components";
 import { disablePostHog, initPostHog } from "@llmgateway/shared/posthog-lazy";
@@ -44,22 +43,21 @@ export function Providers({ children, config }: ProvidersProps) {
 		const key = config.posthogKey;
 		const host = config.posthogHost;
 		const init = () => {
-			initPostHog(
-				key,
-				{
-					// Ingest through our own origin (see the /ingest rewrites in
-					// next.config.ts) so ad blockers that block *.posthog.com don't
-					// silently drop client events.
-					api_host: "/ingest",
-					ui_host: host,
-					capture_pageview: "history_change",
-					autocapture: true,
-					// The project runs no surveys, but posthog-js still downloads
-					// surveys.js unless they are disabled here.
-					disable_surveys: true,
-				},
-				flushPendingIdentity,
-			).catch(disablePostHog);
+			initPostHog(key, {
+				// Ingest through our own origin (see the /ingest rewrites in
+				// next.config.ts) so ad blockers that block *.posthog.com don't
+				// silently drop client events.
+				api_host: "/ingest",
+				ui_host: host,
+				capture_pageview: "history_change",
+				autocapture: true,
+				// The project runs no surveys, but posthog-js still downloads
+				// surveys.js unless they are disabled here.
+				disable_surveys: true,
+			}).catch((error) => {
+				console.error("Failed to initialize PostHog", error);
+				disablePostHog();
+			});
 		};
 		// Calls made before init() wait in a queue, so the idle deferral is
 		// bounded: a busy main thread (e.g. the chat page) must not hold
