@@ -3,7 +3,6 @@
 import { useChat } from "@ai-sdk/react";
 import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import {
 	useEffect,
 	useMemo,
@@ -67,6 +66,7 @@ import { getErrorMessage } from "@/lib/utils";
 import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type {
 	ApiModel,

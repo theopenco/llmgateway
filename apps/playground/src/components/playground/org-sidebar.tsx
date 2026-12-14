@@ -13,7 +13,6 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { List, type RowComponentProps } from "react-window";
 
@@ -44,6 +43,8 @@ import { useUser } from "@/hooks/useUser";
 import { clearLastUsedProjectCookiesAction } from "@/lib/actions/project";
 import { useAuth } from "@/lib/auth-client";
 import { cn } from "@/lib/utils";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import { ChatSidebarSkeleton } from "./chat-sidebar-skeleton";
 import { OrgSearchDialog } from "./org-search-dialog";

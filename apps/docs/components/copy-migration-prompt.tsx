@@ -1,8 +1,9 @@
 "use client";
 
 import { Check, Copy } from "lucide-react";
-import { usePostHog } from "posthog-js/react";
 import { useState } from "react";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 const DOCS_LINKS = `Read these docs first:
 - Quick start: https://docs.llmgateway.io/quick-start
