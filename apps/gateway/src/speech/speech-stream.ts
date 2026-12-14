@@ -87,19 +87,9 @@ export function speechPayloadPrefix(
 	bytes: Uint8Array,
 	complete = false,
 ): "audio" | "invalid" | "pending" {
-	let prefix: string;
-	try {
-		prefix = new TextDecoder("utf-8", { fatal: true })
-			.decode(bytes.subarray(0, SPEECH_PREFIX_LIMIT), { stream: true })
-			.trimStart();
-	} catch {
-		return "audio";
-	}
-	for (const char of prefix) {
-		if (char < " " && !"\t\r\n".includes(char)) {
-			return "audio";
-		}
-	}
+	const prefix = new TextDecoder()
+		.decode(bytes.subarray(0, SPEECH_PREFIX_LIMIT), { stream: true })
+		.trimStart();
 	if (prefix.startsWith("<")) {
 		if (/^<(?:!doctype\s|!--|\?xml\b|[a-z][\w:-]*[\s/>])/i.test(prefix)) {
 			return "invalid";
@@ -110,6 +100,11 @@ export function speechPayloadPrefix(
 			/^<[!?a-z0-9:-]*$/i.test(prefix)
 		) {
 			return "pending";
+		}
+	}
+	for (const char of prefix) {
+		if (char === "\uFFFD" || (char < " " && !"\t\r\n".includes(char))) {
+			return "audio";
 		}
 	}
 	if (prefix && !prefix.startsWith("{") && !prefix.startsWith("[")) {

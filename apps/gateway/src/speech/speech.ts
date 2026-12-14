@@ -2288,7 +2288,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				!audio ||
 				wavPcm?.length === 0 ||
 				speechPayloadPrefix(audio, true) === "invalid" ||
-				(audioMimeType !== undefined && typeof audioMimeType !== "string")
+				(audioMimeType !== undefined &&
+					(typeof audioMimeType !== "string" ||
+						!/^(?:audio\/|application\/octet-stream\b)/i.test(audioMimeType)))
 			) {
 				const providerReason =
 					upstreamJson.promptFeedback?.blockReason ??
