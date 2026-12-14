@@ -1526,6 +1526,9 @@ function inferStreamingErrorStatusCode(
 			? openAiCompatibleStreamError.message.toLowerCase()
 			: "";
 	const errorText = errorResponseText.toLowerCase();
+	if (errorCode === "server_error" || errorType === "server_error") {
+		return 500;
+	}
 
 	if (
 		errorType === "authentication_error" ||
@@ -13277,7 +13280,11 @@ chat.openapi(completions, async (c) => {
 								}
 
 								// Estimate tokens if not provided and we have a finish reason
-								if (finishReason && (!promptTokens || !completionTokens)) {
+								if (
+									finishReason &&
+									!failedChoice &&
+									(!promptTokens || !completionTokens)
+								) {
 									if (!promptTokens) {
 										const estimation = estimateTokens(
 											usedProvider,
@@ -13548,12 +13555,18 @@ chat.openapi(completions, async (c) => {
 					let calculatedTotalTokens = totalTokens;
 
 					// Estimate tokens for providers that don't provide them during streaming
-					if (!promptTokens || !completionTokens) {
-						if (!promptTokens && messages && messages.length > 0) {
+					const estimatePrompt = failedChoice
+						? promptTokens === null
+						: !promptTokens;
+					const estimateCompletion = failedChoice
+						? completionTokens === null
+						: !completionTokens;
+					if (estimatePrompt || estimateCompletion) {
+						if (estimatePrompt && messages && messages.length > 0) {
 							calculatedPromptTokens = encodeChatMessages(messages);
 						}
 
-						if (!completionTokens && (fullContent || imageByteSize > 0)) {
+						if (estimateCompletion && (fullContent || imageByteSize > 0)) {
 							// For images, estimate ~258 tokens per image + 1 token per 750 bytes
 							let imageTokens = 0;
 							if (imageByteSize > 0) {

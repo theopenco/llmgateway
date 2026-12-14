@@ -1263,51 +1263,64 @@ describe("fallback and error status code handling", () => {
 			});
 		});
 
-		test("a failed choice preserves later sibling output and terminal usage", async () => {
-			await setupKeys();
-			const frames = [
-				chunk({ content: "first" }),
-				chunk({}, "abort", 0),
-				chunk({ content: "discarded" }, null, 0),
-				chunk({ content: "later" }, null, 1),
-				chunk({}, "stop", 1),
-				'data: {"id":"usage","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":37,"total_tokens":49}}\n\n',
-				"data: [DONE]\n\n",
-			];
-			const response = await complete(
-				new Response(
-					new ReadableStream({
-						start(controller) {
-							for (const frame of frames) {
-								controller.enqueue(new TextEncoder().encode(frame));
-							}
-							controller.close();
-						},
-					}),
-					{ headers: { "Content-Type": "text/event-stream" } },
-				),
-				{ stream: true, n: 2 },
-			);
-			const body = await response.text();
-			expect(body).toContain("later");
-			expect(body).toContain('"completion_tokens":37');
-			expect(body).not.toContain("discarded");
-			expect(body.match(/event: error/g)).toHaveLength(1);
-			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
-			expect(body.indexOf("later")).toBeLessThan(body.indexOf("event: error"));
-			expect(body.indexOf("event: error")).toBeLessThan(body.indexOf("[DONE]"));
-			const logs = await waitForLogs(1);
-			expect(logs).toHaveLength(1);
-			expect(logs[0]).toMatchObject({
-				content: "firstlater",
-				promptTokens: "12",
-				completionTokens: "37",
-				totalTokens: "49",
-				hasError: true,
-				unifiedFinishReason: "upstream_error",
-			});
-			expect(Number(logs[0].cost)).toBe(0);
-		});
+		test.each([
+			{ count: 37, includeId: true },
+			{ count: 37, includeId: false },
+			{ count: 0, includeId: true },
+		])(
+			"a failed choice preserves later sibling output and terminal usage ($count, ID: $includeId)",
+			async ({ count, includeId }) => {
+				await setupKeys();
+				const frames = [
+					chunk({ content: "first" }),
+					chunk({}, "abort", 0),
+					chunk({ content: "discarded" }, null, 0),
+					includeId
+						? chunk({ content: "later" }, null, 1)
+						: 'data: {"choices":[{"index":1,"delta":{"content":"later"}}]}\n\n',
+					chunk({}, "stop", 1),
+					`data: {"id":"usage","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":${count},"total_tokens":${12 + count}}}\n\n`,
+					"data: [DONE]\n\n",
+				];
+				const response = await complete(
+					new Response(
+						new ReadableStream({
+							start(controller) {
+								for (const frame of frames) {
+									controller.enqueue(new TextEncoder().encode(frame));
+								}
+								controller.close();
+							},
+						}),
+						{ headers: { "Content-Type": "text/event-stream" } },
+					),
+					{ stream: true, n: 2 },
+				);
+				const body = await response.text();
+				expect(body).toContain("later");
+				expect(body).toContain(`"completion_tokens":${count}`);
+				expect(body).not.toContain("discarded");
+				expect(body.match(/event: error/g)).toHaveLength(1);
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				expect(body.indexOf("later")).toBeLessThan(
+					body.indexOf("event: error"),
+				);
+				expect(body.indexOf("event: error")).toBeLessThan(
+					body.indexOf("[DONE]"),
+				);
+				const logs = await waitForLogs(1);
+				expect(logs).toHaveLength(1);
+				expect(logs[0]).toMatchObject({
+					content: "firstlater",
+					promptTokens: "12",
+					completionTokens: String(count),
+					totalTokens: String(12 + count),
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(Number(logs[0].cost)).toBe(0);
+			},
+		);
 
 		test("a failed choice preserves sibling deltas in the same frame", async () => {
 			await setupKeys();
@@ -1350,6 +1363,7 @@ describe("fallback and error status code handling", () => {
 				},
 			},
 			{ type: "error", code: "server_error", message: "Capacity exceeded" },
+			{ type: "error", code: "server_error", message: "failed safety check" },
 		])("a midstream $type cannot be hidden by DONE", async (failed) => {
 			await setupKeys();
 			const response = await complete(

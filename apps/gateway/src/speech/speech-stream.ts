@@ -91,10 +91,10 @@ export function speechPayloadPrefix(
 	)
 		.toString()
 		.trimStart();
-	if (/^\{\s*["}]/.test(prefix)) {
+	if (/^(?:\[\s*)?\{\s*["}]/.test(prefix) || /^\[\s*\]/.test(prefix)) {
 		return "invalid";
 	}
-	if (!prefix || /^\{\s*$/.test(prefix)) {
+	if (!prefix || /^(?:\[\s*)?\{?\s*$/.test(prefix)) {
 		return bytes.length < limit ? "pending" : "invalid";
 	}
 	return "audio";
@@ -495,13 +495,7 @@ export async function prepareSpeechStream(options: {
 				const audio = prefix
 					? Buffer.concat([prefix, chunk.value])
 					: chunk.value;
-				if (
-					stats.audioBytes === 0 &&
-					!options.response.headers
-						.get("content-type")
-						?.toLowerCase()
-						.startsWith("audio/")
-				) {
+				if (stats.audioBytes === 0) {
 					const kind = speechPayloadPrefix(audio);
 					if (kind === "invalid") {
 						throw new SpeechStreamError("Expected audio from provider");

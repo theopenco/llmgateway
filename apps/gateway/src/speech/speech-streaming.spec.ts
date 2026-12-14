@@ -76,6 +76,7 @@ function speechStreamingTests() {
 
 	test.each([
 		["text/plain", 1],
+		["audio/mpeg", 1],
 		[null, 1],
 		[null, 64],
 		["text/plain", 100],
@@ -93,6 +94,27 @@ function speechStreamingTests() {
 			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
 				new Response(body, {
 					headers: contentType ? { "Content-Type": contentType } : {},
+				}),
+			);
+			const res = await speak("azure/tts-1");
+			expect(res.status).toBe(502);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+				timeToFirstToken: null,
+			});
+			expect(Number(entry.cost)).toBe(0);
+		},
+	);
+
+	test.each(["audio/mpeg", "text/plain"])(
+		"a JSON array labeled %s cannot be billed as audio",
+		async (contentType) => {
+			await seed();
+			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json([{ error: "unavailable" }], {
+					headers: { "Content-Type": contentType },
 				}),
 			);
 			const res = await speak("azure/tts-1");

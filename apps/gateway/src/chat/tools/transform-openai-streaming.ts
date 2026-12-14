@@ -178,7 +178,7 @@ export function transformOpenaiStreaming(
 			: null;
 
 	// If we don't have proper structure, build it
-	if (!data.id || !transformedChoices) {
+	if (!transformedChoices) {
 		const delta = data.delta
 			? transformDelta(data.delta)
 			: transformDelta({
@@ -205,6 +205,9 @@ export function transformOpenaiStreaming(
 	// Return with transformed choices and ensure object field is set
 	return {
 		...data,
+		id: data.id ?? `chatcmpl-${Date.now()}`,
+		created: data.created ?? Math.floor(Date.now() / 1000),
+		model: data.model ?? usedModel,
 		object: "chat.completion.chunk",
 		choices: transformedChoices,
 		usage: normalizedUsage,
