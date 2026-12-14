@@ -2,7 +2,7 @@
 
 import { Copy, Code2 } from "lucide-react";
 import { useTheme } from "next-themes";
-import { lazy, Suspense, useState, useEffect } from "react";
+import { Component, lazy, Suspense, useState, useEffect } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -17,6 +17,7 @@ import {
 import { cn } from "@/lib/utils";
 
 import type { Language } from "prism-react-renderer";
+import type { ReactNode } from "react";
 
 // prism-react-renderer only paints inside the opened dialog, yet a static
 // import would ship it with every models-directory page.
@@ -28,6 +29,31 @@ const ModelCodeExampleHighlight = lazy(() =>
 
 function preloadHighlight() {
 	void import("./model-code-example-highlight");
+}
+
+function PlainCode({ code }: { code: string }) {
+	return (
+		<pre className="max-h-80 overflow-auto p-4 font-mono text-xs leading-relaxed">
+			{code}
+		</pre>
+	);
+}
+
+// Suspense only covers the pending chunk; this keeps the example readable
+// when the chunk download fails (e.g. the connection drops after page load).
+class HighlightErrorBoundary extends Component<
+	{ fallback: ReactNode; children: ReactNode },
+	{ failed: boolean }
+> {
+	public state = { failed: false };
+
+	public static getDerivedStateFromError() {
+		return { failed: true };
+	}
+
+	public render() {
+		return this.state.failed ? this.props.fallback : this.props.children;
+	}
 }
 
 interface ModelCodeExampleDialogProps {
@@ -189,19 +215,17 @@ const { text } = await generateText({
 							</Button>
 						</div>
 						<div className="bg-background">
-							<Suspense
-								fallback={
-									<pre className="max-h-80 overflow-auto p-4 font-mono text-xs leading-relaxed">
-										{currentExample.code}
-									</pre>
-								}
+							<HighlightErrorBoundary
+								fallback={<PlainCode code={currentExample.code} />}
 							>
-								<ModelCodeExampleHighlight
-									code={currentExample.code}
-									language={currentExample.language}
-									dark={mounted && resolvedTheme === "dark"}
-								/>
-							</Suspense>
+								<Suspense fallback={<PlainCode code={currentExample.code} />}>
+									<ModelCodeExampleHighlight
+										code={currentExample.code}
+										language={currentExample.language}
+										dark={mounted && resolvedTheme === "dark"}
+									/>
+								</Suspense>
+							</HighlightErrorBoundary>
 						</div>
 					</div>
 				</div>
