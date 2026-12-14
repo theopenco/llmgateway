@@ -240,6 +240,14 @@ export function readAwsEventStream(
 				const receivedAt = Date.now();
 				if (done) {
 					timing.finishedAt = receivedAt;
+					if (pending.length > 0) {
+						controller.enqueue({
+							sse: "",
+							receivedAt,
+							invalid: true,
+							pendingBytes: pending.length,
+						});
+					}
 					controller.close();
 					return;
 				}

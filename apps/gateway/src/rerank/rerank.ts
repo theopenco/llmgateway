@@ -763,6 +763,18 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 				},
 				attempt.tenantBaseUrl,
 				controller,
+				(body) =>
+					isDeepInfra
+						? Array.isArray(body.scores) &&
+							body.scores.length === documents.length &&
+							body.scores.every(Number.isFinite)
+						: Array.isArray(body.results) &&
+							body.results.length > 0 &&
+							body.results.every(
+								(item) =>
+									Number.isInteger(item?.index) &&
+									Number.isFinite(item?.relevance_score),
+							),
 			);
 			const { duration } = result;
 			if (result.error !== null) {

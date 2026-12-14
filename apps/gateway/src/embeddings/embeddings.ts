@@ -305,6 +305,11 @@ function findEmbeddingMapping(modelId: string): {
 	return null;
 }
 
+function validVector(value: unknown): boolean {
+	return (
+		Array.isArray(value) && value.length > 0 && value.every(Number.isFinite)
+	);
+}
 async function assertCreditsAvailableForEmbedding(
 	c: Pick<Context, "header">,
 	organization: InferSelectModel<typeof tables.organization>,
@@ -1246,6 +1251,35 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				},
 				attempt.tenantBaseUrl,
 				controller,
+				(body) => {
+					if (isGoogleAiStudio) {
+						const embeddings = Array.isArray(body.embeddings)
+							? body.embeddings
+							: [body.embedding];
+						return (
+							embeddings.length === googleInputs.length &&
+							embeddings.every((item) => validVector(item?.values))
+						);
+					}
+					if (isGoogleVertex) {
+						return (
+							Array.isArray(body.predictions) &&
+							body.predictions.length === googleInputs.length &&
+							body.predictions.every((item) =>
+								validVector(item?.embeddings?.values),
+							)
+						);
+					}
+					return (
+						Array.isArray(body.data) &&
+						body.data.length > 0 &&
+						body.data.every((item) =>
+							typeof item?.embedding === "string"
+								? item.embedding.length > 0
+								: validVector(item?.embedding),
+						)
+					);
+				},
 			);
 			const { duration } = result;
 			if (result.error !== null) {
@@ -1552,118 +1586,6 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 						? upstreamJson
 						: normalizedUpstreamError,
 					status as 400 | 401 | 403 | 404 | 410 | 429 | 500 | 502 | 503 | 504,
-				);
-			}
-
-			if (
-				upstreamJson === null ||
-				typeof upstreamJson !== "object" ||
-				Array.isArray(upstreamJson)
-			) {
-				const invalidStatus = 502;
-				if (attempt.envVarName !== undefined) {
-					reportKeyError(
-						attempt.envVarName,
-						attempt.configIndex,
-						invalidStatus,
-						upstreamText,
-						upstreamModel,
-					);
-				}
-				const invalidKeyHealthId =
-					attempt.providerKey?.id ?? attempt.managedKey?.id;
-				if (invalidKeyHealthId) {
-					reportTrackedKeyError(
-						invalidKeyHealthId,
-						invalidStatus,
-						upstreamText,
-						upstreamModel,
-					);
-				}
-
-				routingAttempts.push(
-					buildRoutingAttempt(
-						providerId,
-						modelDefId,
-						invalidStatus,
-						getErrorType(invalidStatus),
-						false,
-						{
-							apiKeyHash: usedApiKeyHash,
-							credentialSource,
-							providerKeyId,
-							providerKeyLabel: keyLabel,
-							logId: finalLogId,
-						},
-					),
-				);
-
-				await insertLog(
-					{
-						...baseLogEntry,
-						id: finalLogId,
-						upstreamRequestId,
-						routingMetadata: buildEmbeddingRoutingMetadata(
-							usedApiKeyHash,
-							credentialSource,
-							usedProviderKey,
-						),
-						duration,
-						timeToFirstToken: null,
-						timeToFirstReasoningToken: null,
-						responseSize,
-						content: null,
-						reasoningContent: null,
-						finishReason: "upstream_error",
-						promptTokens: null,
-						completionTokens: null,
-						totalTokens: null,
-						reasoningTokens: null,
-						cachedTokens: null,
-						hasError: true,
-						streamed: false,
-						canceled: false,
-						errorDetails: {
-							statusCode: upstreamResponse.status,
-							statusText: "Invalid upstream response",
-							responseText: upstreamText.slice(0, 2000),
-						},
-						inputCost: 0,
-						outputCost: 0,
-						cachedInputCost: 0,
-						requestCost: 0,
-						webSearchCost: 0,
-						imageInputTokens: null,
-						imageOutputTokens: null,
-						imageInputCost: null,
-						imageOutputCost: null,
-						cost: 0,
-						estimatedCost: false,
-						discount: null,
-						pricingTier: null,
-						dataStorageCost: calculateDataStorageCost(
-							null,
-							null,
-							null,
-							null,
-							retentionLevel,
-						),
-						cached: false,
-						toolResults: null,
-					},
-					{ retentionLevel },
-				);
-
-				return c.json(
-					{
-						error: {
-							message: "Invalid response from upstream provider",
-							type: "upstream_error",
-							param: null,
-							code: "upstream_error",
-						},
-					} satisfies z.infer<typeof openAIErrorSchema>,
-					invalidStatus,
 				);
 			}
 

@@ -40,10 +40,13 @@ export function collapseChatSse(text: string) {
 		error ??=
 			getStreamError(chunk) ??
 			(chunk.error || chunk.response?.error || undefined);
-		if (!Array.isArray(chunk.choices)) {
-			continue;
-		}
-		for (const [position, part] of chunk.choices.entries()) {
+		const parts =
+			Array.isArray(chunk.choices) && chunk.choices.length > 0
+				? chunk.choices
+				: chunk.finish_reason || chunk.delta
+					? [chunk]
+					: [];
+		for (const [position, part] of parts.entries()) {
 			const index = part?.index ?? position;
 			const choice: Choice = choices.get(index) ?? {
 				content: "",

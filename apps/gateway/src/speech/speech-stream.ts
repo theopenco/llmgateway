@@ -67,13 +67,15 @@ export function encodeSpeechEvents(
 
 export class SpeechStreamError extends Error {}
 
-export function isJsonSpeechResponse(response: Response): boolean {
+export function isNonAudioSpeechResponse(response: Response): boolean {
 	const type = response.headers
 		.get("content-type")
 		?.split(";", 1)[0]
 		.trim()
 		.toLowerCase();
 	return (
+		type === "text/html" ||
+		type === "application/xhtml+xml" ||
 		type === "application/json" ||
 		type === "text/json" ||
 		type?.endsWith("+json") === true
@@ -93,13 +95,25 @@ export function speechPayloadPrefix(
 	} catch {
 		return "audio";
 	}
-	if (prefix && !prefix.startsWith("{") && !prefix.startsWith("[")) {
-		return "audio";
-	}
 	for (const char of prefix) {
 		if (char < " " && !"\t\r\n".includes(char)) {
 			return "audio";
 		}
+	}
+	if (prefix.startsWith("<")) {
+		if (/^<(?:!doctype\s|!--|\?xml\b|[a-z][\w:-]*[\s/>])/i.test(prefix)) {
+			return "invalid";
+		}
+		if (
+			!complete &&
+			bytes.length < SPEECH_PREFIX_LIMIT &&
+			/^<[!?a-z0-9:-]*$/i.test(prefix)
+		) {
+			return "pending";
+		}
+	}
+	if (prefix && !prefix.startsWith("{") && !prefix.startsWith("[")) {
+		return "audio";
 	}
 	const next = prefix.slice(1).trimStart()[0];
 	if (

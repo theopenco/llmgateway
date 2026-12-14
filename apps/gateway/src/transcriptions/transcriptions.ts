@@ -891,6 +891,19 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				},
 				attempt.tenantBaseUrl,
 				controller,
+				(body) =>
+					providerId === "google-ai-studio"
+						? Array.isArray(body.steps) &&
+							body.steps.some(
+								(step) =>
+									Array.isArray(step?.content) &&
+									step.content.some(
+										(part: { type?: string; text?: unknown }) =>
+											part?.type === "text" && typeof part.text === "string",
+									),
+							)
+						: typeof body.text === "string" ||
+							(Array.isArray(body.channels) && body.channels.length > 0),
 			);
 			const { duration } = result;
 			if (result.error !== null) {

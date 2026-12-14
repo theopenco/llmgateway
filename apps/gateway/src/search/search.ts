@@ -859,6 +859,13 @@ search.openapi(createSearch, async (c): Promise<any> => {
 				},
 				attempt.tenantBaseUrl,
 				controller,
+				(body) =>
+					Array.isArray(body.results) &&
+					body.results.every(
+						(item) =>
+							typeof item?.url === "string" && typeof item?.title === "string",
+					),
+				"Invalid upstream search response",
 			);
 			const { duration } = result;
 			if (result.error !== null) {
@@ -1012,26 +1019,9 @@ search.openapi(createSearch, async (c): Promise<any> => {
 				);
 			}
 
-			let { response: upstreamResponse, json: upstreamJson } = result;
+			const { response: upstreamResponse, json: upstreamJson } = result;
 			const upstreamText = result.text;
 			const responseSize = upstreamText.length;
-
-			// A 2xx without a results array is not a usable search, so it takes the
-			// unbilled failure path instead of being charged as a success.
-			if (
-				upstreamResponse.ok &&
-				!(
-					upstreamJson &&
-					typeof upstreamJson === "object" &&
-					Array.isArray((upstreamJson as { results?: unknown }).results)
-				)
-			) {
-				upstreamResponse = new Response(null, {
-					status: 502,
-					statusText: "Invalid upstream search response",
-				});
-				upstreamJson = null;
-			}
 
 			if (!upstreamResponse.ok) {
 				const status = upstreamResponse.status;

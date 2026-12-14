@@ -45,3 +45,15 @@ it.each([
 	);
 	expect(response.error).toBeTruthy();
 });
+
+it("preserves a flat failure carrying usage in a buffered stream", () => {
+	const response = collapseChatSse(
+		'data: {"delta":{"content":"partial"}}\n\ndata: {"finish_reason":"error","usage":{"prompt_tokens":7,"completion_tokens":12,"total_tokens":19}}\n\ndata: {"finish_reason":"stop"}\n\ndata: [DONE]\n\n',
+	);
+	expect(response).toMatchObject({
+		choices: [
+			{ index: 0, message: { content: "partial" }, finish_reason: "error" },
+		],
+		usage: { completion_tokens: 12, total_tokens: 19 },
+	});
+});

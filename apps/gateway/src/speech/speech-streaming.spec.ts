@@ -178,6 +178,39 @@ function speechStreamingTests() {
 	);
 
 	test.each([
+		"text/html; charset=UTF-8",
+		"application/xhtml+xml",
+		"audio/mpeg",
+		null,
+	])("an HTML error is not binary audio (%s)", async (contentType) => {
+		await seed();
+		const body = new ReadableStream({
+			start(controller) {
+				controller.enqueue(encode("  <!DO"));
+				controller.enqueue(
+					encode("CTYPE html><html><body>Unavailable</body></html>"),
+				);
+				controller.close();
+			},
+		});
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			new Response(body, {
+				headers: contentType ? { "Content-Type": contentType } : {},
+			}),
+		);
+		const response = await speak("azure/tts-1");
+		expect(response.status).toBe(502);
+		const [entry] = await waitForLogs(1);
+		expect(entry).toMatchObject({
+			hasError: true,
+			unifiedFinishReason: "upstream_error",
+			timeToFirstToken: null,
+		});
+		expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+		expect(Number(entry.cost)).toBe(0);
+	});
+
+	test.each([
 		{ contentType: "audio/mpeg", payload: [{ error: "unavailable" }] },
 		{ contentType: "text/plain", payload: [{ error: "unavailable" }] },
 		{ contentType: "text/plain", payload: ["No audio"] },

@@ -50,11 +50,54 @@ export async function fetchProvider(
 	}
 }
 
+function isResponseObject(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function bufferedErrorStatus(body: Record<string, unknown>): number | null {
+	const error = isResponseObject(body.error) ? body.error : body;
+	for (const value of [
+		error.status,
+		error.status_code,
+		error.statusCode,
+		body.status,
+		body.status_code,
+		body.statusCode,
+		error.code,
+	]) {
+		const status =
+			typeof value === "string" && /^\d{3}$/.test(value)
+				? Number(value)
+				: value;
+		if (
+			typeof status === "number" &&
+			Number.isInteger(status) &&
+			status >= 400 &&
+			status <= 599
+		) {
+			return status;
+		}
+	}
+	for (const value of [error.type, error.code, error.status, body.type]) {
+		if (
+			typeof value === "string" &&
+			["invalid_request_error", "invalid_request", "invalid_argument"].includes(
+				value.toLowerCase(),
+			)
+		) {
+			return 400;
+		}
+	}
+	return body.error || body.type === "error" ? 502 : null;
+}
+
 export async function fetchBufferedProvider(
 	input: string,
 	init: RequestInit,
 	tenantBaseUrl: string | null | undefined,
 	controller: AbortController,
+	validResponse: (payload: Record<string, unknown>) => boolean,
+	invalidResponseMessage = "Invalid response from upstream provider",
 ) {
 	const signal = createCombinedSignal(controller);
 	const startedAt = Date.now();
@@ -75,19 +118,22 @@ export async function fetchBufferedProvider(
 				json = text;
 			}
 		}
-		if (
-			response.ok &&
-			json &&
-			typeof json === "object" &&
-			"error" in json &&
-			json.error
-		) {
-			response = new Response(null, {
-				status: 502,
-				statusText: "Invalid response from upstream provider",
-				headers: response.headers,
-			});
-			json = null;
+		if (response.ok) {
+			const payload = isResponseObject(json) ? json : null;
+			const errorStatus = payload && bufferedErrorStatus(payload);
+			if (!payload || errorStatus || !validResponse(payload)) {
+				const status = errorStatus ?? 502;
+				response = new Response(null, {
+					status,
+					statusText:
+						status === 400 ? "Invalid request" : invalidResponseMessage,
+					headers: response.headers,
+				});
+				json =
+					status === 400
+						? buildOpenAIErrorBody({ status, message: "Invalid request" })
+						: null;
+			}
 		}
 		return { response, text: text ?? "", json, duration, error: null };
 	} catch (error) {

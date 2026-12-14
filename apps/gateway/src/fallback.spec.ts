@@ -1264,6 +1264,43 @@ describe("fallback and error status code handling", () => {
 			expect(Number(entry.cost)).toBe(0);
 		});
 
+		test.each(["error", "abort", "upstream_error"])(
+			"flat %s with usage cannot be hidden by a later stop",
+			async (reason) => {
+				await setupKeys();
+				const failure = {
+					finish_reason: reason,
+					usage: { prompt_tokens: 7, completion_tokens: 12, total_tokens: 19 },
+				};
+				const stream =
+					chunk({ content: "partial" }) +
+					`data: ${JSON.stringify(failure)}\n\n` +
+					chunk({}, "stop") +
+					"data: [DONE]\n\n";
+				const response = await complete(
+					new Response(stream, {
+						headers: { "Content-Type": "text/event-stream" },
+					}),
+					{ stream: true },
+				);
+				const body = await response.text();
+				expect(body).toContain("partial");
+				expect(body.match(/event: error/g)).toHaveLength(1);
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				expect(body.indexOf("event: error")).toBeLessThan(
+					body.indexOf("[DONE]"),
+				);
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+					completionTokens: "12",
+					totalTokens: "19",
+				});
+				expect(Number(entry.cost)).toBe(0);
+			},
+		);
+
 		test("a malformed event after a failed choice still emits one error and DONE", async () => {
 			await setupKeys();
 			const body =

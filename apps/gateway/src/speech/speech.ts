@@ -85,6 +85,8 @@ import { buildMusicRequestBody, extractMusicAudio } from "@/speech/music.js";
 import {
 	encodeSpeechEvents,
 	prepareSpeechStream,
+	isNonAudioSpeechResponse,
+	speechPayloadPrefix,
 } from "@/speech/speech-stream.js";
 
 import { RedirectError } from "@llmgateway/actions";
@@ -107,8 +109,6 @@ import {
 } from "@llmgateway/models";
 import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
-
-import { isJsonSpeechResponse, speechPayloadPrefix } from "./speech-stream.js";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
 import type { ServerTypes } from "@/vars.js";
@@ -248,7 +248,7 @@ async function downloadDashScopeAudio(
 			if (audioResponse.ok) {
 				const bytes = Buffer.from(await audioResponse.arrayBuffer());
 				if (
-					isJsonSpeechResponse(audioResponse) ||
+					isNonAudioSpeechResponse(audioResponse) ||
 					speechPayloadPrefix(bytes) !== "audio"
 				) {
 					downloadStatusCode = 502;
@@ -279,6 +279,19 @@ function hasInlineAudio(
 	part: GeminiPart,
 ): part is GeminiPart & { inlineData: { data: string; mimeType?: string } } {
 	return typeof part?.inlineData?.data === "string";
+}
+
+function decodeInlineAudio(data: string | undefined): Buffer | undefined {
+	if (!data) {
+		return undefined;
+	}
+	const audio = Buffer.from(data, "base64");
+	const padded = data.endsWith("=")
+		? data
+		: data.padEnd(Math.ceil(data.length / 4) * 4, "=");
+	return audio.length > 0 && audio.toString("base64") === padded
+		? audio
+		: undefined;
 }
 
 function extractUpstreamErrorMessage(value: unknown, fallback: string): string {
@@ -1465,7 +1478,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				if (
 					upstreamResponse.ok &&
 					isEncodedPassthrough &&
-					isJsonSpeechResponse(upstreamResponse)
+					isNonAudioSpeechResponse(upstreamResponse)
 				) {
 					upstreamResponse = new Response(upstreamResponse.body, {
 						status: 502,
@@ -2287,7 +2300,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				? musicAudio.mimeType
 				: audioPart?.inlineData.mimeType;
 
-			if (!base64Audio) {
+			const audio = decodeInlineAudio(base64Audio);
+			const wavPcm = audio && extractWavPcm(audio);
+			if (!audio || wavPcm?.length === 0) {
 				const providerReason =
 					upstreamJson.promptFeedback?.blockReason ??
 					upstreamJson.candidates?.[0]?.finishReason;
@@ -2390,8 +2405,6 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				);
 			}
 
-			const audio = Buffer.from(base64Audio, "base64");
-			const wavPcm = extractWavPcm(audio);
 			const pcm = wavPcm ?? audio;
 			const sampleRate = parseSampleRate(audioMimeType);
 			const out =

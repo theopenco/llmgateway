@@ -88,6 +88,55 @@ describe("buffered provider attempts", () => {
 		);
 	}
 
+	for (const route of routes) {
+		test.each(['{"incomplete":', "", "null", "[]", "{}"])(
+			`${route.path} rejects an unusable 2xx response: %s`,
+			async (text) => {
+				await seed(route.provider);
+				vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+					new Response(text, {
+						headers: { "Content-Type": "application/json" },
+					}),
+				);
+				const res = await send(route);
+				expect(res.status).toBe(502);
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+					retried: false,
+				});
+				expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+				expect(Number(entry.cost)).toBe(0);
+			},
+		);
+
+		test.each([
+			{ error: { type: "invalid_request_error", message: "Invalid input" } },
+			{ error: { status: 400, message: "Invalid input" } },
+			{ status: 400, error: "Invalid input" },
+		])(
+			`${route.path} preserves client mistakes in 200 error envelopes: %j`,
+			async (payload) => {
+				await seed(route.provider, 2);
+				vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+					Response.json(payload),
+				);
+				const res = await send(route);
+				expect(res.status).toBe(400);
+				const logs = await waitForLogs(1);
+				expect(logs).toHaveLength(1);
+				expect(logs[0]).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "client_error",
+					retried: false,
+					errorDetails: { statusCode: 400 },
+				});
+				expect(Number(logs[0].cost)).toBe(0);
+			},
+		);
+	}
+
 	test.each(routes)("$path does not bill a 200 error object", async (route) => {
 		await seed(route.provider);
 		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
