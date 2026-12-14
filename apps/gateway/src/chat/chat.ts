@@ -14431,6 +14431,12 @@ chat.openapi(completions, async (c) => {
 						getStreamingErrorDetail("statusText");
 					const streamingErrorResponseTextDetail =
 						getStreamingErrorDetail("responseText");
+					// Lets key health tell an invalid credential (key-wide) from a
+					// model-scoped 403 such as a policy rejection.
+					const streamingErrorResponseText =
+						typeof streamingErrorResponseTextDetail === "string"
+							? streamingErrorResponseTextDetail
+							: undefined;
 
 					await pinSuccessfulFallback({
 						failedProviders: failedProviderIds,
@@ -14553,7 +14559,7 @@ chat.openapi(completions, async (c) => {
 								envVarName,
 								configIndex,
 								streamingErrorStatusCode,
-								undefined,
+								streamingErrorResponseText,
 								usedInternalModel,
 							);
 						} else {
@@ -14565,7 +14571,7 @@ chat.openapi(completions, async (c) => {
 							reportTrackedKeyError(
 								trackedKeyHealthId,
 								streamingErrorStatusCode,
-								undefined,
+								streamingErrorResponseText,
 								usedInternalModel,
 							);
 						} else {
