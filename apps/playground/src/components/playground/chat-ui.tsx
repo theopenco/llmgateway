@@ -1090,6 +1090,12 @@ export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
 		followOnAppend: false,
 		scrollEndThreshold: 80,
 		overscan: 6,
+		// Without a rect the server renders an empty range, so shared and org
+		// chat pages ship no conversation text in their HTML.
+		initialRect: {
+			width: 0,
+			height: messages.length * MESSAGE_ESTIMATE_SIZE,
+		},
 	});
 
 	return (

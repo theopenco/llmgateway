@@ -8,7 +8,16 @@ function currentMinute() {
 	return Math.floor(Date.now() / MINUTE) * MINUTE;
 }
 
-function subscribe(refresh: () => void) {
+// One timer and one listener pair shared by every subscriber, instead of a
+// set of each per mounted component.
+const listeners = new Set<() => void>();
+let stop: (() => void) | null = null;
+
+function refresh() {
+	listeners.forEach((listener) => listener());
+}
+
+function start() {
 	let timer: number;
 	function schedule() {
 		const elapsed = Date.now() % MINUTE;
@@ -24,6 +33,18 @@ function subscribe(refresh: () => void) {
 		window.clearTimeout(timer);
 		document.removeEventListener("visibilitychange", refresh);
 		window.removeEventListener("pageshow", refresh);
+	};
+}
+
+function subscribe(listener: () => void) {
+	listeners.add(listener);
+	stop ??= start();
+	return () => {
+		listeners.delete(listener);
+		if (listeners.size === 0 && stop) {
+			stop();
+			stop = null;
+		}
 	};
 }
 
