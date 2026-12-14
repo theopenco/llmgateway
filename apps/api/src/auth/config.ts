@@ -19,6 +19,7 @@ import { resolveSignupMethod } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
@@ -1560,9 +1561,6 @@ The LLM Gateway Team`.trim();
 						// so only create the fallback default org when they didn't join one.
 						if (!autoJoinedOrgId) {
 							const cookieHeader = ctx.request?.headers.get("cookie") ?? "";
-							const referralMatch = cookieHeader.match(
-								/llmgateway_referral=([^;]+)/,
-							);
 
 							await getOrCreateDefaultOrganization(
 								{
@@ -1570,9 +1568,7 @@ The LLM Gateway Team`.trim();
 									email: newSession.user.email,
 								},
 								{
-									referralOrganizationId: referralMatch
-										? decodeURIComponent(referralMatch[1])
-										: null,
+									referralOrganizationId: parseReferralCookie(cookieHeader),
 									referralIpAddress:
 										newSession.session.ipAddress ||
 										getClientIpFromHeaders(ctx.headers),
