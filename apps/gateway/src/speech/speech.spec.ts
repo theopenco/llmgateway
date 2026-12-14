@@ -169,6 +169,8 @@ describe("speech", () => {
 		"   ",
 		Buffer.from("<html>Unavailable</html>").toString("base64"),
 		Buffer.from("<html>Erreur système</html>", "latin1").toString("base64"),
+		Buffer.from("<div>Erreur système</div>", "latin1").toString("base64"),
+		Buffer.from("<h1>Erreur système</h1>", "latin1").toString("base64"),
 	])("rejects invalid Google audio before billing: %s", async (data) => {
 		await seedKeys("real-token-speech-wav", "token-id-speech-wav");
 		const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(

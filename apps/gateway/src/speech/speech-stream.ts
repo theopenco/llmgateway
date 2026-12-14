@@ -99,12 +99,7 @@ export function speechPayloadPrefix(
 		if (!complete && bytes.length < SPEECH_PREFIX_LIMIT) {
 			return "pending";
 		}
-		if (
-			/^<(?:!doctype\s|!--|\?xml\b|(?:html|head|body|title)\b)/i.test(prefix)
-		) {
-			return "invalid";
-		}
-		if (!prefix.includes("\uFFFD") && /^<[a-z][\w:-]*[\s/>]/i.test(prefix)) {
+		if (/^<(?:!doctype\s|!--|\?xml\b|[a-z][\w:-]*[\s/>])/i.test(prefix)) {
 			return "invalid";
 		}
 	}
