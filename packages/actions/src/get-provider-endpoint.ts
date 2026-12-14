@@ -61,7 +61,9 @@ function appendPath(url: string, path: string): string {
 	return `${url.slice(0, urlEnd)}/${path.slice(pathStart)}`;
 }
 
-function trimTrailingSlashes(url: string | undefined): string | undefined {
+export function trimTrailingSlashes(
+	url: string | undefined,
+): string | undefined {
 	if (!url) {
 		return undefined;
 	}
