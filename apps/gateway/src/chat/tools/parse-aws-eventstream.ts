@@ -197,8 +197,9 @@ export function convertAwsEventStreamToSSE(buffer: Uint8Array): {
 			// Convert to SSE format: "data: {...}\n\n"
 			sseEvents.push(`data: ${JSON.stringify(enrichedJson)}\n\n`);
 		} catch {
-			// Skip invalid JSON. The frame is still consumed: its framing is
-			// sound, so a following frame must still be processed.
+			sseEvents.push(
+				'data: {"error":{"code":"malformed_event_stream","message":"Invalid JSON in Bedrock event payload","status_code":502}}\n\n',
+			);
 		}
 	}
 

@@ -1451,6 +1451,24 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					},
 					attempt.tenantBaseUrl,
 				);
+				const mediaType = upstreamResponse.headers
+					.get("content-type")
+					?.split(";", 1)[0]
+					.trim()
+					.toLowerCase();
+				if (
+					upstreamResponse.ok &&
+					isEncodedPassthrough &&
+					(mediaType === "application/json" ||
+						mediaType === "text/json" ||
+						mediaType?.endsWith("+json"))
+				) {
+					upstreamResponse = new Response(upstreamResponse.body, {
+						status: 502,
+						statusText: "Expected an audio response from provider",
+						headers: upstreamResponse.headers,
+					});
+				}
 				if (!upstreamResponse.ok) {
 					const errorBody = await readErrorBody(
 						upstreamResponse,

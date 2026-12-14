@@ -5,6 +5,7 @@ import { detectCodingAgentFromUserAgent } from "@/chat/tools/detect-coding-agent
 import {
 	extractSseEventData,
 	createSseLineNormalizer,
+	getStreamError,
 } from "@/chat/tools/extract-sse-event-data.js";
 import { applyPinnedDefaultRegions } from "@/chat/tools/pin-default-regions.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
@@ -1480,33 +1481,6 @@ function findLastStreamingToolCall<T>(
 	return null;
 }
 
-function getImmediateStreamError(
-	parsedEvent: unknown,
-): Record<string, unknown> | null {
-	if (!parsedEvent || typeof parsedEvent !== "object") {
-		return null;
-	}
-	if ("error" in parsedEvent) {
-		return parsedEvent.error && typeof parsedEvent.error === "object"
-			? (parsedEvent.error as Record<string, unknown>)
-			: null;
-	}
-	// Responses API: {"type":"response.failed","response":{"error":{...}}}
-	if (
-		"type" in parsedEvent &&
-		parsedEvent.type === "response.failed" &&
-		"response" in parsedEvent &&
-		parsedEvent.response &&
-		typeof parsedEvent.response === "object" &&
-		"error" in parsedEvent.response &&
-		parsedEvent.response.error &&
-		typeof parsedEvent.response.error === "object"
-	) {
-		return parsedEvent.response.error as Record<string, unknown>;
-	}
-	return null;
-}
-
 function isStreamPreambleEvent(parsedEvent: unknown): boolean {
 	return (
 		!!parsedEvent &&
@@ -1691,7 +1665,7 @@ export async function inspectImmediateStreamingProviderError(
 					break peek;
 				}
 
-				openAiCompatibleStreamError = getImmediateStreamError(parsedEvent);
+				openAiCompatibleStreamError = getStreamError(parsedEvent);
 				if (openAiCompatibleStreamError) {
 					break;
 				}
@@ -11893,6 +11867,7 @@ chat.openapi(completions, async (c) => {
 				const normalizeChunk = createSseLineNormalizer();
 				let rawUpstreamData = ""; // Raw data received from upstream provider
 				let failedChoice: { reason: string; raw: string } | null = null;
+				const failedChoiceIndices = new Set<number>();
 				const streamFormatProvider: Provider = transportProvider;
 				const taggedReasoningStreamState = {
 					inReasoning: false,
@@ -12108,7 +12083,7 @@ chat.openapi(completions, async (c) => {
 
 							if (eventData === "[DONE]") {
 								sawUpstreamDoneSentinel = true;
-								if (isEmptyStream()) {
+								if (failedChoice || isEmptyStream()) {
 									shouldTerminateStream = true;
 									break;
 								}
@@ -12434,7 +12409,7 @@ chat.openapi(completions, async (c) => {
 								}
 								const openAiCompatibleStreamError = awsBedrockStreamError
 									? null
-									: getImmediateStreamError(data);
+									: getStreamError(data);
 								if (openAiCompatibleStreamError) {
 									const errorResponseText = JSON.stringify(data);
 									if (
@@ -12601,7 +12576,10 @@ chat.openapi(completions, async (c) => {
 									break;
 								}
 
-								const rawFailure = failedChoiceReason(data?.choices);
+								const rawFailure = failedChoiceReason(
+									data?.choices,
+									failedChoiceIndices,
+								);
 								// Transform streaming responses to OpenAI format for all providers
 								const transformedData = transformStreamingToOpenai(
 									streamFormatProvider,
@@ -12621,20 +12599,31 @@ chat.openapi(completions, async (c) => {
 									},
 								);
 
-								const failure =
-									rawFailure ?? failedChoiceReason(transformedData?.choices);
+								const transformedFailure = failedChoiceReason(
+									transformedData?.choices,
+									failedChoiceIndices,
+								);
+								const failure = rawFailure ?? transformedFailure;
 								if (failure) {
-									failedChoice = { reason: failure, raw: JSON.stringify(data) };
+									failedChoice ??= {
+										reason: failure,
+										raw: JSON.stringify(data),
+									};
 									sawProviderTerminalEvent = true;
-									shouldTerminateStream = true;
-									const siblings = transformedData?.choices?.filter(
-										(choice: { finish_reason?: string | null }) =>
-											!isUpstreamFailure(choice?.finish_reason),
+								}
+								if (failedChoice && Array.isArray(transformedData?.choices)) {
+									transformedData.choices = transformedData.choices.filter(
+										(choice: { index?: number }, position: number) =>
+											!failedChoiceIndices.has(choice?.index ?? position),
 									);
-									if (!siblings?.length) {
-										break;
+									if (
+										!transformedData.choices.length &&
+										!transformedData.usage
+									) {
+										processedLength = eventEnd;
+										searchStart = eventEnd;
+										continue;
 									}
-									transformedData.choices = siblings;
 								}
 
 								// Skip null events (some providers have non-data events)
@@ -13314,9 +13303,6 @@ chat.openapi(completions, async (c) => {
 								}
 
 								processedLength = eventEnd;
-								if (failedChoice) {
-									break;
-								}
 							}
 
 							searchStart = eventEnd;

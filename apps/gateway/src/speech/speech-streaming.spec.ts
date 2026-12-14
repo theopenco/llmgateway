@@ -74,6 +74,32 @@ function speechStreamingTests() {
 		});
 	}
 
+	test.each(["application/json; charset=utf-8", "application/problem+json"])(
+		"does not serve or bill a binary speech JSON error (%s)",
+		async (contentType) => {
+			await seed();
+			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json(
+					{ error: { code: "server_error", message: "No audio" } },
+					{ headers: { "Content-Type": contentType } },
+				),
+			);
+			const res = await speak("azure/tts-1");
+			expect(res.status).toBe(502);
+			expect(await res.json()).toMatchObject({
+				error: { type: "upstream_error" },
+			});
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+				timeToFirstToken: null,
+			});
+			expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+			expect(Number(entry.cost)).toBe(0);
+		},
+	);
+
 	test.each([false, true])(
 		"delivers audio before upstream completion (SSE %s)",
 		async (sse) => {

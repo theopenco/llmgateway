@@ -35,3 +35,13 @@ it("does not infer a stop from usage without output", () => {
 	);
 	expect(response.choices[0].finish_reason).toBeNull();
 });
+
+it.each([
+	"{invalid",
+	'{"type":"error","code":"server_error","message":"failed"}',
+])("keeps a buffered stream failure before a later stop: %s", (payload) => {
+	const response = collapseChatSse(
+		`data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\ndata: ${payload}\n\ndata: {"choices":[{"index":0,"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`,
+	);
+	expect(response.error).toBeTruthy();
+});

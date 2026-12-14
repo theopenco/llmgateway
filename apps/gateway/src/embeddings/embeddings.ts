@@ -49,7 +49,6 @@ import {
 	findProviderKey,
 	getContentFilterSettings,
 } from "@/lib/cached-queries.js";
-import { raceClientAbort } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
 	getActiveCompliancePolicy,
@@ -67,7 +66,7 @@ import {
 import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider } from "@/lib/fetch-provider.js";
+import { fetchBufferedProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import {
 	calculateDataStorageCost,
@@ -83,7 +82,7 @@ import {
 	redactedProviderErrorText,
 	shouldRedactProviderError,
 } from "@/lib/stealth-provider-errors.js";
-import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
+import { isTimeoutError } from "@/lib/timeout-config.js";
 import { usageCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
 import {
@@ -1227,81 +1226,51 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				baseLogEntry,
 			} = describeAttempt(attempt, upstreamClientRequestId);
 
-			let upstreamResponse: Response;
-			let upstreamText = "";
-			let fetchError: Error | null = null;
-			try {
-				const fetchSignal = createCombinedSignal(controller);
-				upstreamResponse = await fetchProvider(
-					attempt.upstreamUrl,
-					{
-						method: "POST",
-						// SSRF: never follow redirects on an authenticated provider request. A
-						// tenant-supplied baseUrl could 3xx to an internal host at request
-						// time, and a redirect would also leak the upstream token.
-						redirect: "error",
-						headers: {
-							"Content-Type": "application/json",
-							...getProviderHeaders(providerId, attempt.usedToken, {
-								requestId,
-								tokenType: attempt.vertexTokenType,
-								clientRequestId: upstreamClientRequestId,
-							}),
-						},
-						body: JSON.stringify(attempt.requestBody),
-						signal: fetchSignal,
+			const result = await fetchBufferedProvider(
+				attempt.upstreamUrl,
+				{
+					method: "POST",
+					// SSRF: never follow redirects on an authenticated provider request. A
+					// tenant-supplied baseUrl could 3xx to an internal host at request
+					// time, and a redirect would also leak the upstream token.
+					redirect: "error",
+					headers: {
+						"Content-Type": "application/json",
+						...getProviderHeaders(providerId, attempt.usedToken, {
+							requestId,
+							tokenType: attempt.vertexTokenType,
+							clientRequestId: upstreamClientRequestId,
+						}),
 					},
-					attempt.tenantBaseUrl,
-				);
-				// Settle the body read immediately on a client disconnect instead of
-				// relying on the fetch AbortSignal to propagate into undici's
-				// in-flight body machinery, where a late abort can be missed.
-				upstreamText = await raceClientAbort(
-					upstreamResponse.text(),
-					c.req.raw.signal,
-					controller,
-				);
-			} catch (error) {
-				// The abort can also surface as a generic failure (undici
-				// "terminated" TypeError, or a TimeoutError when the abort never
-				// reached the read), so any failure after the client already
-				// disconnected counts as canceled too.
-				const isCanceled =
-					error instanceof Error &&
-					(error.name === "AbortError" || c.req.raw.signal.aborted);
-				const isTimeout = isTimeoutError(error);
-				const isNetworkError = error instanceof TypeError;
-				if (!isCanceled && !isTimeout && !isNetworkError) {
-					throw error;
-				}
-				fetchError = error instanceof Error ? error : new Error(String(error));
-				upstreamResponse = undefined as unknown as Response;
-			}
-
-			if (fetchError !== null) {
-				const isCanceled =
-					fetchError.name === "AbortError" || c.req.raw.signal.aborted;
+					body: JSON.stringify(attempt.requestBody),
+				},
+				attempt.tenantBaseUrl,
+				controller,
+			);
+			const { duration } = result;
+			if (result.error !== null) {
+				const { error: fetchError, canceled: isCanceled } = result;
 				const isTimeout = isTimeoutError(fetchError);
-
-				const duration = Date.now() - startedAt;
-				if (attempt.envVarName !== undefined) {
-					reportKeyError(
-						attempt.envVarName,
-						attempt.configIndex,
-						0,
-						undefined,
-						upstreamModel,
-					);
-				}
-				const trackedKeyHealthId =
-					attempt.providerKey?.id ?? attempt.managedKey?.id;
-				if (trackedKeyHealthId) {
-					reportTrackedKeyError(
-						trackedKeyHealthId,
-						0,
-						undefined,
-						upstreamModel,
-					);
+				if (!isCanceled) {
+					if (attempt.envVarName !== undefined) {
+						reportKeyError(
+							attempt.envVarName,
+							attempt.configIndex,
+							0,
+							undefined,
+							upstreamModel,
+						);
+					}
+					const trackedKeyHealthId =
+						attempt.providerKey?.id ?? attempt.managedKey?.id;
+					if (trackedKeyHealthId) {
+						reportTrackedKeyError(
+							trackedKeyHealthId,
+							0,
+							undefined,
+							upstreamModel,
+						);
+					}
 				}
 
 				const networkErrorType = isTimeout
@@ -1429,17 +1398,9 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				);
 			}
 
-			const duration = Date.now() - startedAt;
+			const { response: upstreamResponse, json: upstreamJson } = result;
+			const upstreamText = result.text;
 			const responseSize = upstreamText.length;
-
-			let upstreamJson: unknown = null;
-			if (upstreamText) {
-				try {
-					upstreamJson = JSON.parse(upstreamText);
-				} catch {
-					upstreamJson = upstreamText;
-				}
-			}
 
 			const upstreamRequestId = getUpstreamRequestId(
 				providerId,
