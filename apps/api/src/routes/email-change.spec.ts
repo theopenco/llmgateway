@@ -6,17 +6,14 @@ import { createEmailVerificationToken } from "better-auth/api";
 import * as crypto from "better-auth/crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-	apiAuth,
-	getPasswordResetRecipientRateLimitKey,
-	redisClient,
-} from "@/auth/config.js";
+import { apiAuth, redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
 import {
 	getEmailChangeRateLimitKeys,
 	getEmailChangeProofRateLimitKeys,
 	getEmailChangeConfirmationRateLimitKey,
 } from "@/lib/email-change.js";
+import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
 import { fakeResendContacts, type FakeContact } from "@/testing-resend.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as abuseIp from "@/utils/abuse-ip.js";
@@ -141,21 +138,16 @@ function resetPassword(token: string, newPassword = "new-test-password1A") {
 }
 
 describe("email change confirmation", () => {
+	isolatePasswordResetQuota(
+		"admin@example.com",
+		newEmail,
+		"unknown@example.com",
+	);
+
 	beforeEach(async () => {
 		sendEmail.mockReset().mockResolvedValue();
 		checkIp.mockReset().mockResolvedValue(null);
 		cookie = await createTestUser();
-		// Cases request resets for these addresses; keep the hourly recipient
-		// cap from carrying over between them.
-		const resetKeys = [
-			"admin@example.com",
-			newEmail,
-			"unknown@example.com",
-		].map(getPasswordResetRecipientRateLimitKey);
-		await redisClient.del(...resetKeys);
-		for (const key of resetKeys) {
-			rateLimitKeys.add(key);
-		}
 	});
 
 	afterEach(async () => {

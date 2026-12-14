@@ -6,13 +6,13 @@ import {
 	redisClient,
 } from "@/auth/config.js";
 import { app } from "@/index.js";
+import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as email from "@/utils/email.js";
 
 import { db } from "@llmgateway/db";
 
 const origin = process.env.UI_URL ?? "http://localhost:3002";
-const recipients = ["admin@example.com", "nobody@example.com"];
 
 async function requestReset(address: string) {
 	return await app.request("/auth/request-password-reset", {
@@ -26,43 +26,51 @@ async function requestReset(address: string) {
 }
 
 describe("password reset recipient limit", () => {
+	isolatePasswordResetQuota("admin@example.com", "nobody@example.com");
+
 	beforeEach(async () => {
 		await createTestUser();
-		await redisClient.del(
-			...recipients.map(getPasswordResetRecipientRateLimitKey),
-		);
+		vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue(undefined);
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		await redisClient.del(
-			...recipients.map(getPasswordResetRecipientRateLimitKey),
-		);
 		await deleteAll();
 	});
 
 	test("stops mailing one recipient past the hourly cap with an unchanged response", async () => {
-		const sendEmail = vi
-			.spyOn(email, "sendTransactionalEmail")
-			.mockResolvedValue(undefined);
+		const key = getPasswordResetRecipientRateLimitKey("admin@example.com");
 		const accepted = await (await requestReset("admin@example.com")).json();
 		for (let i = 1; i < PASSWORD_RESET_EMAILS_PER_HOUR; i++) {
 			expect((await requestReset("ADMIN@example.com")).status).toBe(200);
 		}
-		expect(sendEmail).toHaveBeenCalledTimes(PASSWORD_RESET_EMAILS_PER_HOUR);
+		expect(email.sendTransactionalEmail).toHaveBeenCalledTimes(
+			PASSWORD_RESET_EMAILS_PER_HOUR,
+		);
 
+		await redisClient.expire(key, 60);
 		const throttled = await requestReset("admin@example.com");
 		expect(throttled.status).toBe(200);
 		expect(await throttled.json()).toEqual(accepted);
-		expect(sendEmail).toHaveBeenCalledTimes(PASSWORD_RESET_EMAILS_PER_HOUR);
+		expect(email.sendTransactionalEmail).toHaveBeenCalledTimes(
+			PASSWORD_RESET_EMAILS_PER_HOUR,
+		);
+		const remaining = await redisClient.ttl(key);
+		expect(remaining).toBeGreaterThan(0);
+		expect(remaining).toBeLessThanOrEqual(60);
 		const tokens = await db.query.verification.findMany();
 		expect(
 			tokens.filter((row) => row.identifier.startsWith("reset-password:")),
 		).toHaveLength(PASSWORD_RESET_EMAILS_PER_HOUR);
+
+		await redisClient.expire(key, 0);
+		expect((await requestReset("admin@example.com")).status).toBe(200);
+		expect(email.sendTransactionalEmail).toHaveBeenCalledTimes(
+			PASSWORD_RESET_EMAILS_PER_HOUR + 1,
+		);
 	});
 
 	test("a capped recipient can still reset with the last link before the window expires", async () => {
-		vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue(undefined);
 		for (let i = 0; i <= PASSWORD_RESET_EMAILS_PER_HOUR; i++) {
 			await requestReset("admin@example.com");
 		}
@@ -95,13 +103,32 @@ describe("password reset recipient limit", () => {
 		expect(reset.status).toBe(200);
 	});
 
-	test("unknown addresses get the same response once throttled", async () => {
-		const accepted = await (await requestReset("nobody@example.com")).json();
+	test("counts unknown recipients without affecting another address", async () => {
+		const address = "nobody@example.com";
+		const accepted = await (await requestReset(address)).json();
 		for (let i = 1; i < PASSWORD_RESET_EMAILS_PER_HOUR; i++) {
-			await requestReset("nobody@example.com");
+			await requestReset(address);
 		}
-		const throttled = await requestReset("nobody@example.com");
+		expect(
+			await redisClient.get(getPasswordResetRecipientRateLimitKey(address)),
+		).toBe(String(PASSWORD_RESET_EMAILS_PER_HOUR));
+		const throttled = await requestReset(address);
 		expect(throttled.status).toBe(200);
 		expect(await throttled.json()).toEqual(accepted);
+		expect(email.sendTransactionalEmail).not.toHaveBeenCalled();
+
+		const known = await requestReset("admin@example.com");
+		expect(await known.json()).toEqual(accepted);
+		expect(email.sendTransactionalEmail).toHaveBeenCalledOnce();
+	});
+
+	test("still sends the reset email when the recipient counter fails", async () => {
+		const counter = vi
+			.spyOn(redisClient, "eval")
+			.mockRejectedValueOnce(new Error("Redis unavailable"));
+		const response = await requestReset("admin@example.com");
+		expect(response.status).toBe(200);
+		expect(counter).toHaveBeenCalledOnce();
+		expect(email.sendTransactionalEmail).toHaveBeenCalledOnce();
 	});
 });
