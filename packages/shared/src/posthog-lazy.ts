@@ -22,9 +22,25 @@ function run(call: PendingCall) {
 }
 
 const analytics = {
-	capture: (...args: Parameters<PostHog["capture"]>) => {
+	capture: (
+		...[event, properties, options]: Parameters<PostHog["capture"]>
+	) => {
+		// A queued capture replays after init, when the page may have navigated:
+		// pin the page it happened on.
+		const page =
+			client || typeof window === "undefined"
+				? undefined
+				: {
+						$current_url: window.location.href,
+						$host: window.location.host,
+						$pathname: window.location.pathname,
+					};
 		run((posthog) => {
-			posthog.capture(...args);
+			posthog.capture(
+				event,
+				page ? { ...page, ...properties } : properties,
+				options,
+			);
 		});
 	},
 	identify: (...args: Parameters<PostHog["identify"]>) => {
