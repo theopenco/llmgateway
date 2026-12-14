@@ -1037,7 +1037,7 @@ Available ByteDance models (see the [models page](https://llmgateway.io/models?f
 | ------------------------------ | --------------------------------------------------------------- |
 | `bytedance/seedream-4-0`       | High-quality text-to-image generation with 2K default output    |
 | `bytedance/seedream-4-5`       | Enhanced quality and consistency with improved prompt adherence |
-| `bytedance/seedream-5-0-pro`   | Precise generation and reference-image editing at 1K or 2K      |
+| `bytedance/seedream-5-0-pro`   | Precise generation and reference-image editing up to 2K         |
 | `bytedance/seedream-5-0-flash` | Fast, low-cost generation and reference-image editing up to 2K  |
 | `bytedance/seedream-5-5`       | Consistent editing, accurate text, and transparent backgrounds  |
 
@@ -1045,9 +1045,9 @@ Available ByteDance models (see the [models page](https://llmgateway.io/models?f
 	Seedream models support up to 2-10 reference images for multi-image fusion and
 	generation. The default output resolution is 2048×2048 (2K). Seedream 4.0 and
 	4.5 support up to 4096×4096 (4K); Seedream 5.0 Pro, 5.0 Flash, and 5.5 top out
-	at 2K. Seedream 5.5 accepts the `1K`, `1.5K`, and `2K` presets or custom sizes
-	between 921,600 and 4,624,220 pixels, and bills each reference image
-	separately.
+	at 2K and accept the `1K`, `1.5K`, and `2K` presets. Seedream 5.5 also accepts
+	custom sizes between 921,600 and 4,624,220 pixels. Seedream 5.5 bills each
+	reference image separately; Seedream 5.0 Pro bills each one after the first.
 </Callout>
 
 ### Tencent Models
