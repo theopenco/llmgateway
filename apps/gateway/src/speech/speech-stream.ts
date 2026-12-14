@@ -67,6 +67,90 @@ export function encodeSpeechEvents(
 
 export class SpeechStreamError extends Error {}
 
+export function isNonAudioSpeechResponse(response: Response): boolean {
+	const type = response.headers
+		.get("content-type")
+		?.split(";", 1)[0]
+		.trim()
+		.toLowerCase();
+	return (
+		type === "text/html" ||
+		type === "application/xhtml+xml" ||
+		type === "application/json" ||
+		type === "text/json" ||
+		type?.endsWith("+json") === true
+	);
+}
+
+const SPEECH_PREFIX_LIMIT = 64;
+export function speechPayloadPrefix(
+	bytes: Uint8Array,
+	complete = false,
+): "audio" | "invalid" | "pending" {
+	const sample = bytes.subarray(0, SPEECH_PREFIX_LIMIT);
+	let prefix: string;
+	let utf8 = true;
+	try {
+		prefix = new TextDecoder("utf-8", { fatal: true })
+			.decode(sample, { stream: !complete || bytes.length > sample.length })
+			.trimStart();
+	} catch {
+		utf8 = false;
+		prefix = Buffer.from(sample).toString("latin1").trimStart();
+	}
+	for (const char of prefix) {
+		if (char < " " && !"\t\r\n".includes(char)) {
+			return "audio";
+		}
+	}
+	if (prefix.startsWith("<")) {
+		if (!complete && bytes.length < SPEECH_PREFIX_LIMIT) {
+			return "pending";
+		}
+		const tag = /^<[a-z][\w:-]*(?:\s+[^<>]*)?(>|$)/i.exec(prefix);
+		const closed = tag?.[1] === ">";
+		const rest = closed ? prefix.slice(tag[0].length).trimStart() : "";
+		const truncatedTag =
+			tag !== null && !closed && bytes.length >= SPEECH_PREFIX_LIMIT && utf8;
+		if (
+			truncatedTag ||
+			/^<(?:!doctype\s|!--|\?xml\b)/i.test(prefix) ||
+			(rest && (utf8 || /<\/?[a-z]/i.test(rest)))
+		) {
+			return "invalid";
+		}
+		return "audio";
+	}
+	if (!utf8) {
+		return "audio";
+	}
+	if (prefix && !prefix.startsWith("{") && !prefix.startsWith("[")) {
+		return "audio";
+	}
+	const next = prefix.slice(1).trimStart()[0];
+	if (
+		next &&
+		((prefix[0] === "{" && !'"}'.includes(next)) ||
+			(prefix[0] === "[" && !'"{}[]-0123456789tfn'.includes(next)))
+	) {
+		return "audio";
+	}
+	if ((complete && !prefix) || bytes.length >= SPEECH_PREFIX_LIMIT) {
+		return "invalid";
+	}
+	if (!complete) {
+		return "pending";
+	}
+	try {
+		JSON.parse(prefix);
+		return "invalid";
+	} catch {
+		return /^(?:\[\s*)?\{\s*"[^"]+"\s*:/.test(prefix) || /^\[\s*"/.test(prefix)
+			? "invalid"
+			: "audio";
+	}
+}
+
 const SPEECH_BUFFER_BYTES = 1024 * 1024;
 const SPEECH_BUFFER_CHUNKS = 1024;
 /** How long a full delivery buffer waits for a connected client to read. */
@@ -216,6 +300,7 @@ export async function prepareSpeechStream(options: {
 	response: Response;
 	upstreamSse: boolean;
 	clientSse: boolean;
+	pcm?: boolean;
 	signal: AbortSignal;
 	clientSignal: AbortSignal;
 	abort: () => void;
@@ -418,6 +503,13 @@ export async function prepareSpeechStream(options: {
 		}
 	}
 	async function* chunks(): AsyncGenerator<Uint8Array> {
+		let prefix: Uint8Array | undefined;
+		let firstBinaryAt: number | null = null;
+		function binaryAudio(audio: Uint8Array) {
+			stats.firstAudioAt ??= firstBinaryAt;
+			stats.audioBytes += audio.length;
+			return options.clientSse ? speechDeltaFrame(audio) : audio;
+		}
 		checkAbort();
 		if (!reader) {
 			throw new SpeechStreamError("The model did not return any audio.");
@@ -428,6 +520,17 @@ export async function prepareSpeechStream(options: {
 			if (chunk.done) {
 				if (!options.upstreamSse) {
 					stats.completedAt = Date.now();
+					if (
+						prefix &&
+						speechPayloadPrefix(prefix, true) === "audio" &&
+						(options.pcm ||
+							options.response.headers
+								.get("content-type")
+								?.toLowerCase()
+								.startsWith("audio/pcm"))
+					) {
+						yield binaryAudio(prefix);
+					}
 				}
 				if (options.upstreamSse) {
 					const audio = parser.parse(new Uint8Array(), true);
@@ -458,11 +561,28 @@ export async function prepareSpeechStream(options: {
 					return;
 				}
 			} else if (chunk.value.length) {
-				stats.firstAudioAt ??= Date.now();
-				stats.audioBytes += chunk.value.length;
-				// Audio from a binary upstream is re-framed as speech events for an
-				// SSE client.
-				yield options.clientSse ? speechDeltaFrame(chunk.value) : chunk.value;
+				firstBinaryAt ??= Date.now();
+				if (stats.audioBytes === 0) {
+					const probe = prefix
+						? Buffer.concat([
+								prefix,
+								chunk.value.subarray(0, SPEECH_PREFIX_LIMIT - prefix.length),
+							])
+						: chunk.value;
+					const kind = speechPayloadPrefix(probe);
+					if (kind === "invalid") {
+						throw new SpeechStreamError("Expected audio from provider");
+					}
+					if (kind === "pending") {
+						prefix = probe;
+						continue;
+					}
+					if (prefix) {
+						yield binaryAudio(prefix);
+						prefix = undefined;
+					}
+				}
+				yield binaryAudio(chunk.value);
 			}
 		}
 	}

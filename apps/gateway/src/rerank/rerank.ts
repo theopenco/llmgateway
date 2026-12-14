@@ -38,7 +38,6 @@ import {
 	findProjectById,
 	findProviderKey,
 } from "@/lib/cached-queries.js";
-import { raceClientAbort } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
 	getEffectiveRetentionLevel,
@@ -55,7 +54,7 @@ import {
 import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider } from "@/lib/fetch-provider.js";
+import { fetchBufferedProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
@@ -67,7 +66,7 @@ import {
 	redactedProviderErrorText,
 	shouldRedactProviderError,
 } from "@/lib/stealth-provider-errors.js";
-import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
+import { isTimeoutError } from "@/lib/timeout-config.js";
 import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 
@@ -272,7 +271,6 @@ const createRerank = createRoute({
 });
 
 rerank.openapi(createRerank, async (c): Promise<any> => {
-	const startedAt = Date.now();
 	const requestId = c.req.header("x-request-id")?.trim() || shortid(40);
 	c.header("x-request-id", requestId);
 
@@ -705,6 +703,9 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 	const onAbort = () => {
 		controller.abort();
 	};
+	if (c.req.raw.signal.aborted) {
+		controller.abort();
+	}
 	c.req.raw.signal.addEventListener("abort", onAbort);
 
 	try {
@@ -747,69 +748,58 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 				upstreamRequest: attempt.requestBody,
 			});
 
-			let upstreamResponse: Response;
-			let upstreamText = "";
-			let fetchError: Error | null = null;
-			try {
-				const fetchSignal = createCombinedSignal(controller);
-				upstreamResponse = await fetchProvider(
-					attempt.upstreamUrl,
-					{
-						method: "POST",
-						redirect: "error",
-						headers: {
-							"Content-Type": "application/json",
-							...getProviderHeaders(providerId, attempt.usedToken, {
-								requestId,
-							}),
-						},
-						body: JSON.stringify(attempt.requestBody),
-						signal: fetchSignal,
+			const result = await fetchBufferedProvider(
+				attempt.upstreamUrl,
+				{
+					method: "POST",
+					redirect: "error",
+					headers: {
+						"Content-Type": "application/json",
+						...getProviderHeaders(providerId, attempt.usedToken, {
+							requestId,
+						}),
 					},
-					attempt.tenantBaseUrl,
-				);
-				upstreamText = await raceClientAbort(
-					upstreamResponse.text(),
-					c.req.raw.signal,
-					controller,
-				);
-			} catch (error) {
-				const isCanceled =
-					error instanceof Error &&
-					(error.name === "AbortError" || c.req.raw.signal.aborted);
-				const isTimeout = isTimeoutError(error);
-				const isNetworkError = error instanceof TypeError;
-				if (!isCanceled && !isTimeout && !isNetworkError) {
-					throw error;
-				}
-				fetchError = error instanceof Error ? error : new Error(String(error));
-				upstreamResponse = undefined as unknown as Response;
-			}
-
-			if (fetchError !== null) {
-				const isCanceled =
-					fetchError.name === "AbortError" || c.req.raw.signal.aborted;
+					body: JSON.stringify(attempt.requestBody),
+				},
+				attempt.tenantBaseUrl,
+				controller,
+				(body) =>
+					isDeepInfra
+						? Array.isArray(body.scores) &&
+							body.scores.length === documents.length &&
+							body.scores.every(Number.isFinite)
+						: Array.isArray(body.results) &&
+							body.results.length > 0 &&
+							body.results.every(
+								(item) =>
+									Number.isInteger(item?.index) &&
+									Number.isFinite(item?.relevance_score),
+							),
+			);
+			const { duration } = result;
+			if (result.error !== null) {
+				const { error: fetchError, canceled: isCanceled } = result;
 				const isTimeout = isTimeoutError(fetchError);
-
-				const duration = Date.now() - startedAt;
-				if (attempt.envVarName !== undefined) {
-					reportKeyError(
-						attempt.envVarName,
-						attempt.configIndex,
-						0,
-						undefined,
-						upstreamModel,
-					);
-				}
-				const failedTrackedKeyId =
-					attempt.providerKey?.id ?? attempt.managedKey?.id;
-				if (failedTrackedKeyId) {
-					reportTrackedKeyError(
-						failedTrackedKeyId,
-						0,
-						undefined,
-						upstreamModel,
-					);
+				if (!isCanceled) {
+					if (attempt.envVarName !== undefined) {
+						reportKeyError(
+							attempt.envVarName,
+							attempt.configIndex,
+							0,
+							undefined,
+							upstreamModel,
+						);
+					}
+					const failedTrackedKeyId =
+						attempt.providerKey?.id ?? attempt.managedKey?.id;
+					if (failedTrackedKeyId) {
+						reportTrackedKeyError(
+							failedTrackedKeyId,
+							0,
+							undefined,
+							upstreamModel,
+						);
+					}
 				}
 
 				const networkErrorType = isTimeout
@@ -937,17 +927,9 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 				);
 			}
 
-			const duration = Date.now() - startedAt;
+			const { response: upstreamResponse, json: upstreamJson } = result;
+			const upstreamText = result.text;
 			const responseSize = upstreamText.length;
-
-			let upstreamJson: unknown = null;
-			if (upstreamText) {
-				try {
-					upstreamJson = JSON.parse(upstreamText);
-				} catch {
-					upstreamJson = upstreamText;
-				}
-			}
 
 			if (!upstreamResponse.ok) {
 				const status = upstreamResponse.status;

@@ -200,6 +200,40 @@ describe("transcriptions", () => {
 		expect(json.error.param).toBe("keyterm");
 	});
 
+	test.each([
+		{ model: "grok-stt-1-0", payload: { channels: [null], duration: 1 } },
+		{
+			model: "google-ai-studio/gemini-transcribe-1",
+			payload: {
+				steps: [
+					{ type: "user_input", content: [{ type: "text", text: "Input" }] },
+				],
+			},
+		},
+	])(
+		"rejects malformed transcript output for $model",
+		async ({ model, payload }) => {
+			await seedKeys("real-token-gemini-stt", "token-id-gemini-stt");
+			await seedGeminiKey("token-id-gemini-stt");
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValueOnce(Response.json(payload));
+			try {
+				const res = await app.request("/v1/audio/transcriptions", {
+					method: "POST",
+					headers: { Authorization: "Bearer real-token-gemini-stt" },
+					body: buildForm(model),
+				});
+				expect(res.status).toBe(502);
+				const [entry] = await waitForLogs(1);
+				expect(entry.unifiedFinishReason).toBe("upstream_error");
+				expect(Number(entry.cost)).toBe(0);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
 	test("/v1/audio/transcriptions maps Gemini Transcribe requests and bills tokens", async () => {
 		await seedKeys("real-token-gemini-stt", "token-id-gemini-stt");
 		await seedGeminiKey("token-id-gemini-stt");

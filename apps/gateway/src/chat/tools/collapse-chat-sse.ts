@@ -1,6 +1,6 @@
 import { isUpstreamFailure } from "@/lib/upstream-finish-reason.js";
 
-import { bufferedSseData } from "./extract-sse-event-data.js";
+import { bufferedSseData, getStreamError } from "./extract-sse-event-data.js";
 
 import type { ToolCall } from "./types.js";
 
@@ -23,6 +23,11 @@ export function collapseChatSse(text: string) {
 		try {
 			chunk = JSON.parse(payload);
 		} catch {
+			error ??= {
+				type: "upstream_error",
+				code: "invalid_stream_chunk",
+				message: "Invalid JSON in upstream stream",
+			};
 			continue;
 		}
 		if (!chunk || typeof chunk !== "object") {
@@ -32,11 +37,16 @@ export function collapseChatSse(text: string) {
 		model ||= chunk.model ?? "";
 		created ||= chunk.created ?? 0;
 		usage = chunk.usage ?? usage;
-		error ??= chunk.error ?? chunk.response?.error;
-		if (!Array.isArray(chunk.choices)) {
-			continue;
-		}
-		for (const [position, part] of chunk.choices.entries()) {
+		error ??=
+			getStreamError(chunk) ??
+			(chunk.error || chunk.response?.error || undefined);
+		const parts =
+			Array.isArray(chunk.choices) && chunk.choices.length > 0
+				? chunk.choices
+				: chunk.finish_reason || chunk.delta
+					? [chunk]
+					: [];
+		for (const [position, part] of parts.entries()) {
 			const index = part?.index ?? position;
 			const choice: Choice = choices.get(index) ?? {
 				content: "",

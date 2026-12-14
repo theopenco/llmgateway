@@ -55,6 +55,7 @@ import {
 	getActiveCompliancePolicy,
 	getEffectiveRetentionLevel,
 } from "@/lib/compliance.js";
+import { decodeBase64 } from "@/lib/decode-base64.js";
 import {
 	applyEndUserSession,
 	assertTestWalletModelAllowed,
@@ -75,6 +76,7 @@ import {
 	isContentFilterFinishReason,
 } from "@/lib/logs.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { parseBufferedResponse } from "@/lib/parse-buffered-response.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
@@ -85,6 +87,8 @@ import { buildMusicRequestBody, extractMusicAudio } from "@/speech/music.js";
 import {
 	encodeSpeechEvents,
 	prepareSpeechStream,
+	isNonAudioSpeechResponse,
+	speechPayloadPrefix,
 } from "@/speech/speech-stream.js";
 
 import { RedirectError } from "@llmgateway/actions";
@@ -220,18 +224,9 @@ interface DashScopeTtsResponse {
 }
 
 async function downloadDashScopeAudio(
-	upstreamText: string,
+	dashScopeJson: DashScopeTtsResponse,
 	controller: AbortController,
 ) {
-	let dashScopeJson: DashScopeTtsResponse = {};
-	if (upstreamText) {
-		try {
-			dashScopeJson = (JSON.parse(upstreamText) ?? {}) as DashScopeTtsResponse;
-		} catch {
-			dashScopeJson = {};
-		}
-	}
-
 	const audioUrl = dashScopeJson.output?.audio?.url;
 	let out: Buffer | null = null;
 	let downloadError: string | null = null;
@@ -244,7 +239,16 @@ async function downloadDashScopeAudio(
 				{ signal: createCombinedSignal(controller) },
 			);
 			if (audioResponse.ok) {
-				out = Buffer.from(await audioResponse.arrayBuffer());
+				const bytes = Buffer.from(await audioResponse.arrayBuffer());
+				if (
+					isNonAudioSpeechResponse(audioResponse) ||
+					speechPayloadPrefix(bytes) !== "audio"
+				) {
+					downloadStatusCode = 502;
+					downloadError = "Expected audio from provider";
+				} else {
+					out = bytes;
+				}
 			} else {
 				downloadStatusCode = audioResponse.status;
 				downloadError = `Audio download failed with status ${audioResponse.status}`;
@@ -1426,6 +1430,8 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			const fetchSignal = createCombinedSignal(controller);
 			let fetchError: Error | null = null;
 			let upstreamText = "";
+			let parsedJson: unknown;
+			let responseFinishedAt: number | undefined;
 			let dashScope:
 				Awaited<ReturnType<typeof downloadDashScopeAudio>> | undefined;
 			const startedAt = Date.now();
@@ -1451,29 +1457,50 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					},
 					attempt.tenantBaseUrl,
 				);
-				if (!upstreamResponse.ok) {
-					const errorBody = await readErrorBody(
-						upstreamResponse,
-						c.req.raw.signal,
-						controller,
-					);
-					if (errorBody === null) {
-						controller.signal.throwIfAborted();
+				const unexpectedAudioType =
+					isEncodedPassthrough && isNonAudioSpeechResponse(upstreamResponse);
+				if (
+					!upstreamResponse.ok ||
+					unexpectedAudioType ||
+					!isEncodedPassthrough
+				) {
+					if (!upstreamResponse.ok || unexpectedAudioType) {
+						const errorBody = await readErrorBody(
+							upstreamResponse,
+							c.req.raw.signal,
+							controller,
+						);
+						if (errorBody === null) {
+							controller.signal.throwIfAborted();
+						}
+						upstreamText = errorBody ?? "";
+					} else {
+						upstreamText = await raceClientAbort(
+							upstreamResponse.text(),
+							c.req.raw.signal,
+							controller,
+						);
 					}
-					upstreamText = errorBody ?? "";
-				} else if (!isEncodedPassthrough) {
-					upstreamText = await raceClientAbort(
-						upstreamResponse.text(),
-						c.req.raw.signal,
-						controller,
+					responseFinishedAt = Date.now();
+					const parsed = parseBufferedResponse(
+						upstreamResponse,
+						upstreamText,
+						() => !isEncodedPassthrough,
+						"Expected an audio response from provider",
 					);
-					if (isAlibaba) {
+					upstreamResponse = parsed.response;
+					parsedJson = parsed.json;
+					if (upstreamResponse.ok && isAlibaba) {
 						dashScope = await raceClientAbort(
-							downloadDashScopeAudio(upstreamText, controller),
+							downloadDashScopeAudio(
+								parsedJson as DashScopeTtsResponse,
+								controller,
+							),
 							c.req.raw.signal,
 							controller,
 						);
 						controller.signal.throwIfAborted();
+						responseFinishedAt = Date.now();
 					}
 				}
 			} catch (error) {
@@ -1639,7 +1666,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				);
 			}
 
-			const duration = Date.now() - startedAt;
+			const duration = (responseFinishedAt ?? Date.now()) - startedAt;
 			const upstreamRequestId = getUpstreamRequestId(
 				providerId,
 				upstreamResponse.headers,
@@ -1647,14 +1674,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 
 			if (!upstreamResponse.ok) {
 				const responseSize = upstreamText.length;
-				let upstreamJson: unknown = null;
-				if (upstreamText) {
-					try {
-						upstreamJson = JSON.parse(upstreamText);
-					} catch {
-						upstreamJson = upstreamText;
-					}
-				}
+				const upstreamJson = parsedJson;
 				const status = upstreamResponse.status;
 				// A voice the key cannot use is a request error, not a bad key.
 				const reportsKeyHealth = !(
@@ -1772,15 +1792,19 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					continue;
 				}
 
+				const errorType =
+					finishReason === "client_error"
+						? "invalid_request_error"
+						: "upstream_error";
 				const normalizedUpstreamError: SpeechErrorBody = {
 					error: {
 						message: extractUpstreamErrorMessage(
 							upstreamJson,
 							upstreamResponse.statusText || "Upstream error",
 						),
-						type: "upstream_error",
+						type: errorType,
 						param: null,
-						code: "upstream_error",
+						code: errorType,
 					},
 				};
 
@@ -1852,6 +1876,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					const body = await prepareSpeechStream({
 						response: upstreamResponse,
 						upstreamSse: useSse,
+						pcm: responseFormat === "pcm",
 						clientSse,
 						signal: fetchSignal,
 						clientSignal: c.req.raw.signal,
@@ -2242,14 +2267,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			// JSON generateContent response — both return the same shape. Lyria
 			// returns encoded audio in a `:predict` or Interactions response.
 			const responseSize = upstreamText.length;
-			let parsedJson: unknown = {};
-			if (upstreamText) {
-				try {
-					parsedJson = JSON.parse(upstreamText);
-				} catch {
-					parsedJson = {};
-				}
-			}
+
 			const upstreamJson = (parsedJson ?? {}) as GeminiResponse;
 
 			const parts = upstreamJson.candidates?.[0]?.content?.parts ?? [];
@@ -2264,7 +2282,16 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				? musicAudio.mimeType
 				: audioPart?.inlineData.mimeType;
 
-			if (!base64Audio) {
+			const audio = decodeBase64(base64Audio);
+			const wavPcm = audio && extractWavPcm(audio);
+			if (
+				!audio ||
+				wavPcm?.length === 0 ||
+				speechPayloadPrefix(audio, true) === "invalid" ||
+				(audioMimeType !== undefined &&
+					(typeof audioMimeType !== "string" ||
+						!/^(?:audio\/|application\/octet-stream\b)/i.test(audioMimeType)))
+			) {
 				const providerReason =
 					upstreamJson.promptFeedback?.blockReason ??
 					upstreamJson.candidates?.[0]?.finishReason;
@@ -2367,8 +2394,6 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				);
 			}
 
-			const audio = Buffer.from(base64Audio, "base64");
-			const wavPcm = extractWavPcm(audio);
 			const pcm = wavPcm ?? audio;
 			const sampleRate = parseSampleRate(audioMimeType);
 			const out =

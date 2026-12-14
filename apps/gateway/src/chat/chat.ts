@@ -5,6 +5,7 @@ import { detectCodingAgentFromUserAgent } from "@/chat/tools/detect-coding-agent
 import {
 	extractSseEventData,
 	createSseLineNormalizer,
+	getStreamError,
 } from "@/chat/tools/extract-sse-event-data.js";
 import { applyPinnedDefaultRegions } from "@/chat/tools/pin-default-regions.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
@@ -1480,33 +1481,6 @@ function findLastStreamingToolCall<T>(
 	return null;
 }
 
-function getImmediateStreamError(
-	parsedEvent: unknown,
-): Record<string, unknown> | null {
-	if (!parsedEvent || typeof parsedEvent !== "object") {
-		return null;
-	}
-	if ("error" in parsedEvent) {
-		return parsedEvent.error && typeof parsedEvent.error === "object"
-			? (parsedEvent.error as Record<string, unknown>)
-			: null;
-	}
-	// Responses API: {"type":"response.failed","response":{"error":{...}}}
-	if (
-		"type" in parsedEvent &&
-		parsedEvent.type === "response.failed" &&
-		"response" in parsedEvent &&
-		parsedEvent.response &&
-		typeof parsedEvent.response === "object" &&
-		"error" in parsedEvent.response &&
-		parsedEvent.response.error &&
-		typeof parsedEvent.response.error === "object"
-	) {
-		return parsedEvent.response.error as Record<string, unknown>;
-	}
-	return null;
-}
-
 function isStreamPreambleEvent(parsedEvent: unknown): boolean {
 	return (
 		!!parsedEvent &&
@@ -1552,6 +1526,9 @@ function inferStreamingErrorStatusCode(
 			? openAiCompatibleStreamError.message.toLowerCase()
 			: "";
 	const errorText = errorResponseText.toLowerCase();
+	if (errorCode === "server_error" || errorType === "server_error") {
+		return 500;
+	}
 
 	if (
 		errorType === "authentication_error" ||
@@ -1691,7 +1668,7 @@ export async function inspectImmediateStreamingProviderError(
 					break peek;
 				}
 
-				openAiCompatibleStreamError = getImmediateStreamError(parsedEvent);
+				openAiCompatibleStreamError = getStreamError(parsedEvent);
 				if (openAiCompatibleStreamError) {
 					break;
 				}
@@ -11893,6 +11870,7 @@ chat.openapi(completions, async (c) => {
 				const normalizeChunk = createSseLineNormalizer();
 				let rawUpstreamData = ""; // Raw data received from upstream provider
 				let failedChoice: { reason: string; raw: string } | null = null;
+				const failedChoiceIndices = new Set<number>();
 				const streamFormatProvider: Provider = transportProvider;
 				const taggedReasoningStreamState = {
 					inReasoning: false,
@@ -12108,7 +12086,7 @@ chat.openapi(completions, async (c) => {
 
 							if (eventData === "[DONE]") {
 								sawUpstreamDoneSentinel = true;
-								if (isEmptyStream()) {
+								if (failedChoice || streamingError || isEmptyStream()) {
 									shouldTerminateStream = true;
 									break;
 								}
@@ -12434,7 +12412,7 @@ chat.openapi(completions, async (c) => {
 								}
 								const openAiCompatibleStreamError = awsBedrockStreamError
 									? null
-									: getImmediateStreamError(data);
+									: getStreamError(data);
 								if (openAiCompatibleStreamError) {
 									const errorResponseText = JSON.stringify(data);
 									if (
@@ -12480,6 +12458,15 @@ chat.openapi(completions, async (c) => {
 										errorPayload: errorResponseText.substring(0, 5000),
 									});
 
+									if (
+										failedChoice &&
+										(errorType === "content_filter" ||
+											errorCode === "content_filter")
+									) {
+										processedLength = eventEnd;
+										searchStart = eventEnd;
+										continue;
+									}
 									finishReason = errorType;
 
 									if (errorType === "content_filter") {
@@ -12601,7 +12588,10 @@ chat.openapi(completions, async (c) => {
 									break;
 								}
 
-								const rawFailure = failedChoiceReason(data?.choices);
+								const rawFailure = failedChoiceReason(
+									data?.choices,
+									failedChoiceIndices,
+								);
 								// Transform streaming responses to OpenAI format for all providers
 								const transformedData = transformStreamingToOpenai(
 									streamFormatProvider,
@@ -12621,20 +12611,31 @@ chat.openapi(completions, async (c) => {
 									},
 								);
 
-								const failure =
-									rawFailure ?? failedChoiceReason(transformedData?.choices);
+								const transformedFailure = failedChoiceReason(
+									transformedData?.choices,
+									failedChoiceIndices,
+								);
+								const failure = rawFailure ?? transformedFailure;
 								if (failure) {
-									failedChoice = { reason: failure, raw: JSON.stringify(data) };
+									failedChoice ??= {
+										reason: failure,
+										raw: JSON.stringify(data),
+									};
 									sawProviderTerminalEvent = true;
-									shouldTerminateStream = true;
-									const siblings = transformedData?.choices?.filter(
-										(choice: { finish_reason?: string | null }) =>
-											!isUpstreamFailure(choice?.finish_reason),
+								}
+								if (failedChoice && Array.isArray(transformedData?.choices)) {
+									transformedData.choices = transformedData.choices.filter(
+										(choice: { index?: number }, position: number) =>
+											!failedChoiceIndices.has(choice?.index ?? position),
 									);
-									if (!siblings?.length) {
-										break;
+									if (
+										!transformedData.choices.length &&
+										!transformedData.usage
+									) {
+										processedLength = eventEnd;
+										searchStart = eventEnd;
+										continue;
 									}
-									transformedData.choices = siblings;
 								}
 
 								// Skip null events (some providers have non-data events)
@@ -13288,7 +13289,11 @@ chat.openapi(completions, async (c) => {
 								}
 
 								// Estimate tokens if not provided and we have a finish reason
-								if (finishReason && (!promptTokens || !completionTokens)) {
+								if (
+									finishReason &&
+									!failedChoice &&
+									(!promptTokens || !completionTokens)
+								) {
 									if (!promptTokens) {
 										const estimation = estimateTokens(
 											usedProvider,
@@ -13314,9 +13319,6 @@ chat.openapi(completions, async (c) => {
 								}
 
 								processedLength = eventEnd;
-								if (failedChoice) {
-									break;
-								}
 							}
 
 							searchStart = eventEnd;
@@ -13562,12 +13564,18 @@ chat.openapi(completions, async (c) => {
 					let calculatedTotalTokens = totalTokens;
 
 					// Estimate tokens for providers that don't provide them during streaming
-					if (!promptTokens || !completionTokens) {
-						if (!promptTokens && messages && messages.length > 0) {
+					const estimatePrompt = failedChoice
+						? promptTokens === null
+						: !promptTokens;
+					const estimateCompletion = failedChoice
+						? completionTokens === null
+						: !completionTokens;
+					if (estimatePrompt || estimateCompletion) {
+						if (estimatePrompt && messages && messages.length > 0) {
 							calculatedPromptTokens = encodeChatMessages(messages);
 						}
 
-						if (!completionTokens && (fullContent || imageByteSize > 0)) {
+						if (estimateCompletion && (fullContent || imageByteSize > 0)) {
 							// For images, estimate ~258 tokens per image + 1 token per 750 bytes
 							let imageTokens = 0;
 							if (imageByteSize > 0) {
@@ -13816,35 +13824,37 @@ chat.openapi(completions, async (c) => {
 							finishReason === "content_filter",
 						);
 
-					if (hasUpstreamErrorFinishReason || hasEmptyResponse) {
+					if (
+						!canceled &&
+						(hasUpstreamErrorFinishReason ||
+							hasEmptyResponse ||
+							(!doneSent && streamingError))
+					) {
 						const errorMessage = hasUpstreamErrorFinishReason
 							? `Upstream provider terminated the stream with finish_reason "${finishReason}"`
-							: "Response finished successfully but returned no content or tool calls";
-						logger.warn(
-							hasUpstreamErrorFinishReason
-								? "[streaming] Upstream error finish_reason"
-								: "[streaming] Empty response detected",
-							{
-								provider: usedProvider,
-								model: usedInternalModel,
-								finishReason,
-								calculatedCompletionTokens,
-								calculatedReasoningTokens,
-								fullContentLength: fullContent?.length ?? 0,
-								fullContentTrimmed: fullContent?.trim()?.length ?? 0,
-								streamingToolCallsCount: streamingToolCalls?.length ?? 0,
-								promptTokens,
-								completionTokens,
-								totalTokens,
-								reasoningTokens,
-								unifiedFinishReason: getUnifiedFinishReason(
-									"upstream_error",
-									usedProvider,
-								),
-							},
-						);
+							: hasEmptyResponse
+								? "Response finished successfully but returned no content or tool calls"
+								: "Malformed data in provider stream";
+						logger.warn(errorMessage, {
+							provider: usedProvider,
+							model: usedInternalModel,
+							finishReason,
+							calculatedCompletionTokens,
+							calculatedReasoningTokens,
+							fullContentLength: fullContent?.length ?? 0,
+							fullContentTrimmed: fullContent?.trim()?.length ?? 0,
+							streamingToolCallsCount: streamingToolCalls?.length ?? 0,
+							promptTokens,
+							completionTokens,
+							totalTokens,
+							reasoningTokens,
+							unifiedFinishReason: getUnifiedFinishReason(
+								"upstream_error",
+								usedProvider,
+							),
+						});
 
-						streamingError = hasUpstreamErrorFinishReason
+						streamingError ??= hasUpstreamErrorFinishReason
 							? {
 									message: errorMessage,
 									type: "upstream_error",
@@ -13868,34 +13878,35 @@ chat.openapi(completions, async (c) => {
 							: errorMessage;
 						finishReason = "upstream_error";
 
-						// Send error event to client using writeSSEAndCache to cache the error
-						try {
-							await writeSSEAndCache({
-								event: "error",
-								data: JSON.stringify({
-									error: {
-										message: errorMessage,
-										type: "upstream_error",
-										code: "upstream_error",
-										param: null,
-										responseText: errorMessage,
-									},
-								}),
-								id: String(eventId++),
-							});
-							await writeSSEAndCache({
-								event: "done",
-								data: "[DONE]",
-								id: String(eventId++),
-							});
-							doneSent = true;
-						} catch (sseError) {
-							logger.error(
-								"Failed to send upstream error SSE",
-								sseError instanceof Error
-									? sseError
-									: new Error(String(sseError)),
-							);
+						if (!doneSent) {
+							try {
+								await writeSSEAndCache({
+									event: "error",
+									data: JSON.stringify({
+										error: {
+											message: errorMessage,
+											type: "upstream_error",
+											code: "upstream_error",
+											param: null,
+											responseText: errorMessage,
+										},
+									}),
+									id: String(eventId++),
+								});
+								await writeSSEAndCache({
+									event: "done",
+									data: "[DONE]",
+									id: String(eventId++),
+								});
+								doneSent = true;
+							} catch (sseError) {
+								logger.error(
+									"Failed to send upstream error SSE",
+									sseError instanceof Error
+										? sseError
+										: new Error(String(sseError)),
+								);
+							}
 						}
 					} else if (!streamingError && !doneSent) {
 						if (

@@ -242,6 +242,32 @@ function records(value: unknown): Record<string, unknown>[] {
 	return Array.isArray(value) ? value.filter(isRecord) : [];
 }
 
+function geminiTranscriptParts(body: Record<string, unknown>) {
+	return records(body.steps)
+		.filter((step) => step.type === undefined || step.type === "model_output")
+		.flatMap((step) => records(step.content))
+		.filter(
+			(part): part is Record<string, unknown> & { text: string } =>
+				part.type === "text" && typeof part.text === "string",
+		);
+}
+
+export function hasTranscriptOutput(
+	providerId: string,
+	body: Record<string, unknown>,
+): boolean {
+	if (providerId === "google-ai-studio") {
+		return geminiTranscriptParts(body).length > 0;
+	}
+	return (
+		typeof body.text === "string" ||
+		(providerId === "xai" &&
+			Array.isArray(body.channels) &&
+			body.channels.length > 0 &&
+			body.channels.every((channel) => typeof channel?.text === "string"))
+	);
+}
+
 /** Parse a protobuf duration string such as "1.250s" into seconds. */
 function parseDurationSeconds(value: unknown): number | undefined {
 	if (typeof value !== "string") {
@@ -348,33 +374,25 @@ function normalizeGeminiTranscription(
 	const texts: string[] = [];
 	const words: Record<string, unknown>[] = [];
 	let language: string | undefined;
-	for (const step of records(body.steps)) {
-		if (step.type !== undefined && step.type !== "model_output") {
-			continue;
-		}
-		for (const content of records(step.content)) {
-			if (content.type !== "text" || typeof content.text !== "string") {
+	for (const content of geminiTranscriptParts(body)) {
+		texts.push(content.text);
+		for (const annotation of records(content.annotations)) {
+			if (
+				annotation.type !== "word_info" ||
+				typeof annotation.text !== "string"
+			) {
 				continue;
 			}
-			texts.push(content.text);
-			for (const annotation of records(content.annotations)) {
-				if (
-					annotation.type !== "word_info" ||
-					typeof annotation.text !== "string"
-				) {
-					continue;
-				}
-				if (!language && typeof annotation.language_code === "string") {
-					language = annotation.language_code;
-				}
-				const speaker = parseSpeaker(annotation.speaker);
-				words.push({
-					text: annotation.text,
-					start: parseDurationSeconds(annotation.start_offset),
-					end: parseDurationSeconds(annotation.end_offset),
-					...(speaker !== undefined ? { speaker } : {}),
-				});
+			if (!language && typeof annotation.language_code === "string") {
+				language = annotation.language_code;
 			}
+			const speaker = parseSpeaker(annotation.speaker);
+			words.push({
+				text: annotation.text,
+				start: parseDurationSeconds(annotation.start_offset),
+				end: parseDurationSeconds(annotation.end_offset),
+				...(speaker !== undefined ? { speaker } : {}),
+			});
 		}
 	}
 	const tokenUsage = extractGeminiTokenUsage(body);

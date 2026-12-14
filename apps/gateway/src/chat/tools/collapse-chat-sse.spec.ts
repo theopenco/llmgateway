@@ -35,3 +35,25 @@ it("does not infer a stop from usage without output", () => {
 	);
 	expect(response.choices[0].finish_reason).toBeNull();
 });
+
+it.each([
+	"{invalid",
+	'{"type":"error","code":"server_error","message":"failed"}',
+])("keeps a buffered stream failure before a later stop: %s", (payload) => {
+	const response = collapseChatSse(
+		`data: {"error":false,"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\ndata: ${payload}\n\ndata: {"choices":[{"index":0,"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`,
+	);
+	expect(response.error).toBeTruthy();
+});
+
+it("preserves a flat failure carrying usage in a buffered stream", () => {
+	const response = collapseChatSse(
+		'data: {"delta":{"content":"partial"}}\n\ndata: {"finish_reason":"error","usage":{"prompt_tokens":7,"completion_tokens":12,"total_tokens":19}}\n\ndata: {"finish_reason":"stop"}\n\ndata: [DONE]\n\n',
+	);
+	expect(response).toMatchObject({
+		choices: [
+			{ index: 0, message: { content: "partial" }, finish_reason: "error" },
+		],
+		usage: { completion_tokens: 12, total_tokens: 19 },
+	});
+});

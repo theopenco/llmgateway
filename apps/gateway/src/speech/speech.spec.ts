@@ -83,6 +83,150 @@ describe("speech", () => {
 	);
 
 	test.each([
+		["google-ai-studio", "gemini-2.5-flash-preview-tts", "Kore"],
+		["openai", "tts-1", "alloy"],
+	] as const)(
+		"keeps embedded speech request errors out of %s downtime",
+		async (provider, model, voice) => {
+			await seedKeys("real-token-speech-wav", "token-id-speech-wav", provider);
+			const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					error: { type: "invalid_request_error", message: "Invalid input" },
+				}),
+			);
+			try {
+				const res = await app.request("/v1/audio/speech", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token-speech-wav",
+					},
+					body: JSON.stringify({ model, voice, input: "Hello" }),
+				});
+				expect(res.status).toBe(400);
+				expect(await res.json()).toMatchObject({
+					error: { type: "invalid_request_error" },
+				});
+				const [entry] = await waitForLogs(1);
+				expect(entry.unifiedFinishReason).toBe("client_error");
+				expect(Number(entry.cost)).toBe(0);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([
+		{ bytes: [0x3c, 0x61, 0x20, 0x00, 0xff, 0xff] },
+		{ bytes: [0x3c, 0x61, 0x3e, 0x20, 0xff, 0xff] },
+		{ bytes: [...Buffer.from("<a>".padEnd(64)), 0xff, 0xff] },
+	])(
+		"Google PCM with an HTML-like first sample remains intact: $bytes",
+		async ({ bytes }) => {
+			await seedKeys("real-token-speech-wav", "token-id-speech-wav");
+			const pcm = Buffer.from(bytes);
+			const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					candidates: [
+						{
+							finishReason: "STOP",
+							content: {
+								parts: [
+									{
+										inlineData: {
+											mimeType: "audio/pcm",
+											data: pcm.toString("base64"),
+										},
+									},
+								],
+							},
+						},
+					],
+				}),
+			);
+			try {
+				const response = await app.request("/v1/audio/speech", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token-speech-wav",
+					},
+					body: JSON.stringify({
+						model: "gemini-2.5-flash-preview-tts",
+						voice: "Kore",
+						input: "Hello",
+						response_format: "pcm",
+					}),
+				});
+				expect(response.status).toBe(200);
+				expect(Buffer.from(await response.arrayBuffer())).toEqual(pcm);
+				const [entry] = await waitForLogs(1);
+				expect(entry.hasError).toBe(false);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([
+		"!!!",
+		"AA!!",
+		"A",
+		"AA=",
+		"   ",
+		Buffer.from("<html>Unavailable</html>").toString("base64"),
+		Buffer.from("<html>Erreur système</html>", "latin1").toString("base64"),
+		Buffer.from(
+			JSON.stringify({ error: "upstream \uFFFD unavailable" }),
+		).toString("base64"),
+		Buffer.from("<div>Erreur système</div>", "latin1").toString("base64"),
+		Buffer.from("<h1>Erreur système</h1>", "latin1").toString("base64"),
+	])("rejects invalid Google audio before billing: %s", async (data) => {
+		await seedKeys("real-token-speech-wav", "token-id-speech-wav");
+		const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			Response.json({
+				candidates: [
+					{
+						finishReason: "STOP",
+						content: {
+							parts: [{ inlineData: { mimeType: "audio/pcm", data } }],
+						},
+					},
+				],
+				usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 42 },
+			}),
+		);
+		try {
+			const response = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-speech-wav",
+				},
+				body: JSON.stringify({
+					model: "gemini-2.5-flash-preview-tts",
+					voice: "Kore",
+					input: "Hello",
+				}),
+			});
+			expect(response.status).toBe(500);
+			expect(await response.json()).toMatchObject({
+				error: { code: "no_audio", type: "upstream_error" },
+			});
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+				completionTokens: null,
+			});
+			expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+			expect(Number(entry.cost)).toBe(0);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test.each([
 		["TRIGGER_NO_AUDIO", "upstream_error"],
 		["TRIGGER_SAFETY", "content_filter"],
 	])("classifies Google speech without audio: %s", async (input, reason) => {
@@ -843,6 +987,44 @@ describe("speech", () => {
 			});
 		} finally {
 			fetchSpy.mockRestore();
+		}
+	});
+
+	test("a DashScope JSON audio download is an unbilled upstream failure", async () => {
+		await seedKeys(
+			"test-token-speech-download",
+			"speech-download-key",
+			"alibaba",
+		);
+		const originalFetch = globalThis.fetch;
+		const spy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation((input, init) =>
+				String(input) === `${harness.mockServerUrl}/mock-dashscope-audio.wav`
+					? Promise.resolve(Response.json({ error: { message: "No audio" } }))
+					: originalFetch(input, init),
+			);
+		try {
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer test-token-speech-download",
+				},
+				body: JSON.stringify({
+					model: "qwen-audio-3.0-tts-flash",
+					input: "Hello",
+				}),
+			});
+			expect(res.status).toBe(502);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		} finally {
+			spy.mockRestore();
 		}
 	});
 
