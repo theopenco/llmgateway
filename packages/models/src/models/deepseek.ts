@@ -2039,9 +2039,10 @@ export const deepseekModels = [
 				tools: true,
 				// Hosted search runs only on DeepSeek's Anthropic Messages API for
 				// Flash (the Responses API accepts the tool but never searches).
-				// Searches and page fetches both bill per successful call.
+				// Model-triggered searches and fetches have no per-call fee since
+				// 2026-11-18; their results bill as input tokens.
 				webSearch: true,
-				webSearchPrice: "0.00075",
+				webSearchPrice: "0",
 				webSearchApiFormat: "anthropic-messages",
 				// DeepSeek's API 400s on the OpenAI-only `developer` role
 				// ("unknown variant `developer`, expected one of `system`, `user`,
@@ -2454,9 +2455,10 @@ export const deepseekModels = [
 				tools: true,
 				// Hosted search runs only on DeepSeek's Anthropic Messages API for
 				// Flash (the Responses API accepts the tool but never searches).
-				// Searches and page fetches both bill per successful call.
+				// Model-triggered searches and fetches have no per-call fee since
+				// 2026-11-18; their results bill as input tokens.
 				webSearch: true,
-				webSearchPrice: "0.00075",
+				webSearchPrice: "0",
 				webSearchApiFormat: "anthropic-messages",
 				// DeepSeek's API 400s on the OpenAI-only `developer` role
 				// ("unknown variant `developer`, expected one of `system`, `user`,
