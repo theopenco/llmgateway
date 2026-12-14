@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
 import { instrumentBetterAuth } from "@kubiks/otel-better-auth";
@@ -181,6 +183,39 @@ if count == 1 or redis.call('ttl', KEYS[1]) < 0 then
 end
 return {count, redis.call('ttl', KEYS[1])}
 `;
+
+// Better Auth limits reset requests per IP only, so a flood spread across many
+// IPs could mail one inbox without bound and exhaust the Resend send rate.
+// Reset links live as long as the window (Better Auth's 1h default), so a
+// recipient capped by someone else's requests still holds a working link.
+export const PASSWORD_RESET_EMAILS_PER_HOUR = 5;
+const HOUR_SECONDS = 60 * 60;
+
+export function getPasswordResetRecipientRateLimitKey(email: string) {
+	const hash = createHash("sha256")
+		.update(email.trim().toLowerCase())
+		.digest("hex");
+	return `auth:password-reset:recipient:${hash}`;
+}
+
+export async function consumePasswordResetEmailQuota(
+	email: string,
+): Promise<boolean> {
+	try {
+		const [count] = (await redisClient.eval(
+			CONSUME_AUTH_RATE_LIMIT,
+			1,
+			getPasswordResetRecipientRateLimitKey(email),
+			String(HOUR_SECONDS),
+		)) as [number, number];
+		return count <= PASSWORD_RESET_EMAILS_PER_HOUR;
+	} catch (error) {
+		logger.warn("Password reset recipient rate limit unavailable", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return true;
+	}
+}
 
 export interface RateLimitConfig {
 	keyPrefix: string;
@@ -734,7 +769,9 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 				},
 			},
 			plugins: [
-				serializedPasswordReset(),
+				serializedPasswordReset({
+					consumeEmailQuota: consumePasswordResetEmailQuota,
+				}),
 				bearer(),
 				deviceAuthorization({
 					verificationUri: `${uiUrl}/connect/device`,
