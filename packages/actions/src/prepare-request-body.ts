@@ -5981,6 +5981,21 @@ function pinnableConstType(value: unknown): string | undefined {
 	return Number.isSafeInteger(value) ? "integer" : undefined;
 }
 
+const JSON_SCHEMA_SUBSCHEMA_KEYS = [
+	"items",
+	"prefixItems",
+	"additionalProperties",
+	"anyOf",
+	"oneOf",
+	"allOf",
+] as const;
+
+const JSON_SCHEMA_SUBSCHEMA_MAP_KEYS = [
+	"properties",
+	"$defs",
+	"definitions",
+] as const;
+
 function pinJsonSchemaConst(schema: any): any {
 	if (Array.isArray(schema)) {
 		return schema.map((item) => pinJsonSchemaConst(item));
@@ -5988,9 +6003,22 @@ function pinJsonSchemaConst(schema: any): any {
 	if (!schema || typeof schema !== "object") {
 		return schema;
 	}
-	const result: any = {};
-	for (const [key, value] of Object.entries(schema)) {
-		result[key] = pinJsonSchemaConst(value);
+	const result: any = { ...schema };
+	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
+		if (result[key] !== undefined) {
+			result[key] = pinJsonSchemaConst(result[key]);
+		}
+	}
+	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
+		const members = result[key];
+		if (members && typeof members === "object" && !Array.isArray(members)) {
+			result[key] = Object.fromEntries(
+				Object.entries(members).map(([name, member]) => [
+					name,
+					pinJsonSchemaConst(member),
+				]),
+			);
+		}
 	}
 	const constType = pinnableConstType(result.const);
 	const declaredTypes: unknown[] = [result.type ?? constType].flat();

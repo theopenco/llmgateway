@@ -4982,6 +4982,8 @@ describe("prepareRequestBody - Google AI Studio", () => {
 				note: { type: "string", const: "" },
 				count: { type: "string", const: 7 },
 				serial: { type: "integer", const: 2 ** 53 },
+				payload: { type: "object", enum: [{ const: "invoice" }] },
+				preset: { type: "object", default: { const: "v1" } },
 				const: { type: "string" },
 			};
 			const requestBody = (await prepareRequestBody(
