@@ -14,6 +14,10 @@ import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { Organization } from "@/lib/types";
 
+// Balances also refresh after each generation (useRefreshCredits); this
+// covers usage from another tab or device once the window is focused again.
+const BALANCE_STALE_MS = 30_000;
+
 // Every studio sidebar renders this component, so a static import here would
 // put the Stripe top-up dialog and @stripe/react-stripe-js back into each
 // page's initial bundle — exactly what the page clients' own lazy dialogs
@@ -42,15 +46,30 @@ export function CreditsDisplay({
 	// fetched for sidebars whose dialog is never opened, while closing keeps
 	// Radix's exit animation and the dialog's state.
 	const [topUpMounted, setTopUpMounted] = useState(false);
+	const showsBalance = isChatPlanOrg || isOrganizationAdmin(organization?.role);
 	const planQuery = useQuery({
 		...api.queryOptions("get", "/chat-plans/status"),
 		enabled: Boolean(organization) && isChatPlanOrg,
-		staleTime: 30_000,
+		staleTime: BALANCE_STALE_MS,
+		refetchOnWindowFocus: true,
 	});
 	const plan = planQuery.data;
 	const hasActivePlan = isChatPlanOrg && plan && plan.chatPlan !== "none";
+	// The organization prop can come from the server render, which never
+	// updates, so the balance is read from the client's copy when it has one.
+	const orgsQuery = useQuery({
+		...api.queryOptions("get", "/orgs", {
+			params: { query: { includeChat: "true" } },
+		}),
+		enabled: Boolean(organization) && showsBalance,
+		staleTime: BALANCE_STALE_MS,
+		refetchOnWindowFocus: true,
+	});
+	const credits =
+		orgsQuery.data?.organizations.find((org) => org.id === organization?.id)
+			?.credits ?? organization?.credits;
 
-	if (!isChatPlanOrg && !isOrganizationAdmin(organization?.role)) {
+	if (!showsBalance) {
 		return null;
 	}
 
@@ -70,7 +89,7 @@ export function CreditsDisplay({
 		);
 	}
 
-	const creditsBalance = new Decimal(organization?.credits ?? 0);
+	const creditsBalance = new Decimal(credits ?? 0);
 
 	const planRemaining = hasActivePlan
 		? Number(plan!.chatPlanCreditsRemaining)

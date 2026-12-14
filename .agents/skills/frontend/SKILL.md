@@ -15,6 +15,7 @@ description: Build and change LLM Gateway Next.js frontends — apps/ui, apps/pl
 - `api.useInfiniteQuery` cursor pagination: pass `initialPageParam: ""`, never `undefined` — openapi-react-query defaults an undefined page param to `0` and sends `cursor=0`, which some endpoints (e.g. guardrail violations) treat as a real id and answer with an empty first page. `""` goes out as an empty `cursor=`, so the endpoint must read an empty cursor as none.
 - Capability flags from the API are `false` when unset (non-null columns), while `@llmgateway/models` definitions leave them `undefined`. Use `||` for fallbacks between flags on API data.
 - Store user settings that are not in the database in cookies so SSR sees them.
+- In `apps/playground`, call the function from `useRefreshCredits()` after a request that bills usage, so the sidebar balance follows it. The history save hooks in `usePlaygroundHistory.ts` already do.
 - Frontend gates are UX only; the API endpoint enforces auth, verification, and permissions itself.
 
 ## Navigation and layout

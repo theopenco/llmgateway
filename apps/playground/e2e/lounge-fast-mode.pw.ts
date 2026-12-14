@@ -99,7 +99,13 @@ test("detects a stream cut off during reasoning and retries at the chosen speed"
 			json: { message: "Test message save failed" },
 		}),
 	);
-	await send(page);
+	// The composer stays busy until the reply before it has been saved.
+	const box = page.getByPlaceholder("Message");
+	await box.fill("List three vegetables.");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }),
+	).toBeEnabled();
+	await box.press("Enter");
 	await expect(
 		page.getByText("Test message save failed").first(),
 	).toBeVisible();

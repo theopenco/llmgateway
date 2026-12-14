@@ -1,5 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useApi } from "@/lib/fetch-client";
 
 import type { paths } from "@/lib/api/v1";
@@ -17,11 +18,15 @@ export function useImageHistory(enabled = true, organizationId?: string) {
 	);
 }
 
+// A run is saved once it has been generated, and so billed: each save hook
+// below also refreshes the balances in the sidebar.
 export function useSaveImageHistory() {
 	const queryClient = useQueryClient();
 	const api = useApi();
+	const refreshCredits = useRefreshCredits();
 	return api.useMutation("post", "/playground/image-history", {
 		onSuccess: () => {
+			refreshCredits();
 			void queryClient.invalidateQueries({
 				queryKey: api.queryOptions("get", "/playground/image-history").queryKey,
 			});
@@ -82,8 +87,10 @@ export function useAudioHistory(enabled = true, organizationId?: string) {
 export function useSaveAudioHistory() {
 	const queryClient = useQueryClient();
 	const api = useApi();
+	const refreshCredits = useRefreshCredits();
 	return api.useMutation("post", "/playground/audio-history", {
 		onSuccess: () => {
+			refreshCredits();
 			void queryClient.invalidateQueries({
 				queryKey: api.queryOptions("get", "/playground/audio-history").queryKey,
 			});
@@ -140,8 +147,10 @@ export function useDecisionHistoryItem(id: string | null) {
 export function useSaveDecisionHistory() {
 	const queryClient = useQueryClient();
 	const api = useApi();
+	const refreshCredits = useRefreshCredits();
 	return api.useMutation("post", "/playground/decision-history", {
 		onSuccess: (data) => {
+			refreshCredits();
 			// Seed the detail cache so opening the run that just finished does
 			// not download its input images again.
 			queryClient.setQueryData(
@@ -220,8 +229,10 @@ export function useRealtimeHistoryItem(id: string | null) {
 export function useSaveRealtimeHistory() {
 	const queryClient = useQueryClient();
 	const api = useApi();
+	const refreshCredits = useRefreshCredits();
 	return api.useMutation("post", "/playground/realtime-history", {
 		onSuccess: (data, variables) => {
+			refreshCredits();
 			// Seed the detail cache from the request body so opening the call
 			// that just ended doesn't round-trip for a transcript we already have.
 			if (variables?.body) {
@@ -251,8 +262,13 @@ export function useSaveRealtimeHistory() {
 export function useUpdateRealtimeHistory() {
 	const queryClient = useQueryClient();
 	const api = useApi();
+	const refreshCredits = useRefreshCredits();
 	return api.useMutation("patch", "/playground/realtime-history/{id}", {
 		onSuccess: (data, variables) => {
+			// A rename costs nothing; a continued call does.
+			if (variables.body?.appendTranscript?.length) {
+				refreshCredits();
+			}
 			void queryClient.invalidateQueries({
 				queryKey: api.queryOptions("get", "/playground/realtime-history")
 					.queryKey,
@@ -324,8 +340,10 @@ export function useVideoHistory(enabled = true, organizationId?: string) {
 export function useSaveVideoHistory() {
 	const queryClient = useQueryClient();
 	const api = useApi();
+	const refreshCredits = useRefreshCredits();
 	return api.useMutation("post", "/playground/video-history", {
 		onSuccess: () => {
+			refreshCredits();
 			void queryClient.invalidateQueries({
 				queryKey: api.queryOptions("get", "/playground/video-history").queryKey,
 			});
@@ -336,8 +354,13 @@ export function useSaveVideoHistory() {
 export function useUpdateVideoHistory() {
 	const queryClient = useQueryClient();
 	const api = useApi();
+	const refreshCredits = useRefreshCredits();
 	return api.useMutation("patch", "/playground/video-history/{id}", {
-		onSuccess: () => {
+		onSuccess: (_data, variables) => {
+			// A rename costs nothing; a finished video does.
+			if (variables.body?.models) {
+				refreshCredits();
+			}
 			void queryClient.invalidateQueries({
 				queryKey: api.queryOptions("get", "/playground/video-history").queryKey,
 			});

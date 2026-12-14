@@ -45,6 +45,7 @@ import {
 	useUpdateMessage,
 } from "@/hooks/useChats";
 import { useOrganization } from "@/hooks/useOrganization";
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useUser } from "@/hooks/useUser";
 import { createChatSettingsPersister } from "@/lib/chat-settings";
@@ -52,6 +53,14 @@ import { organizationCreditErrorMessage } from "@/lib/credit-error";
 import { useApi } from "@/lib/fetch-client";
 import { getModelImageConfig } from "@/lib/image-gen";
 import { parseImageFile } from "@/lib/image-utils";
+import { rememberChat } from "@/lib/last-chat";
+import {
+	createLoungeSession,
+	discardReply,
+	findLiveReply,
+	type ChatFinish,
+	type ReplyTarget,
+} from "@/lib/lounge-replies";
 import { mapModels } from "@/lib/mapmodels";
 import { parsePlaygroundMessageMetadata } from "@/lib/message-metadata";
 import { getModelStudio, type ModelStudio } from "@/lib/model-studio";
@@ -75,7 +84,7 @@ import type {
 	ReasoningEffortOption,
 } from "@/lib/fetch-models";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
-import type { UIMessage, ChatOnFinishCallback } from "ai";
+import type { UIMessage } from "ai";
 
 // Opened on demand only; lazy loading keeps the Stripe top-up dialog and
 // @stripe/react-stripe-js out of the page's initial bundle. It renders
@@ -424,7 +433,15 @@ function useResponseSpeed(
 }
 
 type PanelSubmit = (content: string) => Promise<void>;
-type ChatFinish = Parameters<ChatOnFinishCallback<UIMessage>>[0];
+
+interface ReplyFinish {
+	result: ChatFinish;
+	interrupted: boolean;
+	// The saved chat the reply belongs to; a temporary chat has none.
+	reply: ReplyTarget | null;
+	// False once the panel has moved on to another reply.
+	shown: boolean;
+}
 
 function useLoungeTurns() {
 	const [active, setActive] = useState<ReadonlySet<string>>(() => new Set());
@@ -453,56 +470,120 @@ function useLoungeTurns() {
 function useLoungeChat({
 	turns: { active, begin, end },
 	syncInput,
+	chatId,
+	userId,
 	onError,
 	onFinish,
 }: {
 	turns: ReturnType<typeof useLoungeTurns>;
 	syncInput: boolean;
-	onError: (error: Error) => void;
-	onFinish: (result: ChatFinish, interrupted: boolean) => Promise<void>;
+	// The saved chat the panel opens with.
+	chatId: string | null;
+	// Replies are resumed only by the user who asked for them.
+	userId: string | undefined;
+	onError: (error: Error, shown: boolean) => void;
+	onFinish: (finish: ReplyFinish) => Promise<void>;
 }) {
-	const failure = useRef<Error | null>(null);
 	const [interruptedId, setInterruptedId] = useState<string | null>(null);
 	const panel = useId();
+	const refreshCredits = useRefreshCredits();
+	// A reply this tab still owes the chat keeps its session, so the panel
+	// resumes it instead of loading the chat without it.
+	const [opened] = useState(() => {
+		const live = findLiveReply(chatId, userId);
+		return { session: live ?? createLoungeSession(), resumed: !!live };
+	});
+	const [session, setSession] = useState(opened.session);
+	const shownSession = useRef(session);
 	const beginTurn = useCallback(
 		(source: "local" | "mirror" = "local") =>
 			begin(panel, syncInput && source !== "mirror"),
 		[begin, panel, syncInput],
 	);
-	const endTurn = useCallback(() => end(panel), [end, panel]);
-	useEffect(() => endTurn, [endTurn]);
+	// What a session started before the panel moved on must not act on the
+	// session that took its place.
+	const isShown = useCallback(
+		() => shownSession.current === session,
+		[session],
+	);
+	const endTurn = useCallback(() => {
+		if (isShown()) {
+			end(panel);
+		}
+	}, [end, panel, isShown]);
 	const busy = syncInput ? active.size > 0 : active.has(panel);
-	const chat = useChat({
-		onError: (error) => {
-			failure.current = error;
-		},
-		onFinish: async (result) => {
-			const error = failure.current;
-			failure.current = null;
-			const interrupted =
-				!result.isAbort &&
-				(result.isDisconnect ||
-					(error instanceof TypeError && /load failed/i.test(error.message)) ||
-					error?.message === LOUNGE_STREAM_INTERRUPTED_MESSAGE ||
-					(!result.isError && result.finishReason === undefined));
-			setInterruptedId(
-				interrupted ? (result.messages.at(-1)?.id ?? null) : null,
-			);
-			if (error && !interrupted) {
-				onError(error);
-			}
-			try {
-				await onFinish(result, interrupted);
-			} finally {
-				endTurn();
-			}
-		},
+	const chat = useChat({ chat: session.chat });
+
+	// The session outlives this component, so it reports to whichever render
+	// showed it last.
+	useEffect(() => {
+		shownSession.current = session;
+		session.bind({
+			onEnd: async ({ result, reply, error }) => {
+				const shown = isShown();
+				const interrupted =
+					!result.isAbort &&
+					(result.isDisconnect ||
+						(error instanceof TypeError &&
+							/load failed/i.test(error.message)) ||
+						error?.message === LOUNGE_STREAM_INTERRUPTED_MESSAGE ||
+						(!result.isError && result.finishReason === undefined));
+				if (shown) {
+					setInterruptedId(
+						interrupted ? (result.messages.at(-1)?.id ?? null) : null,
+					);
+				}
+				if (error && !interrupted) {
+					onError(error, shown);
+				}
+				try {
+					await onFinish({ result, interrupted, reply, shown });
+				} finally {
+					endTurn();
+					refreshCredits();
+				}
+			},
+			onIdle: endTurn,
+		});
 	});
+
+	// A resumed reply occupies the panel until the session is idle again.
+	useEffect(() => {
+		if (session.replying()) {
+			begin(panel, false);
+		}
+		return () => end(panel);
+	}, [session, begin, end, panel]);
+
+	const trackReply = useCallback(
+		(id: string | null, isNewChat = false) =>
+			session.track(id ? { chatId: id, isNewChat } : null, userId),
+		[session, userId],
+	);
+	const resumeReply = useCallback(
+		(id: string | null) => {
+			const live = findLiveReply(id, userId);
+			if (live) {
+				setSession(live);
+			}
+			return !!live;
+		},
+		[userId],
+	);
+	// A session serves one chat. Moving the panel on leaves whatever the old
+	// session still owes to be saved, and resumed, from the background.
+	const newSession = useCallback(() => setSession(createLoungeSession()), []);
+
 	const streaming = chat.status === "submitted" || chat.status === "streaming";
 	return {
 		...chat,
 		beginTurn,
 		endTurn,
+		isShown,
+		trackReply,
+		resumeReply,
+		newSession,
+		resumed: opened.resumed,
 		turnPending: busy && !streaming,
 		interrupted: interruptedId === chat.messages.at(-1)?.id && !streaming,
 	};
@@ -523,6 +604,7 @@ export default function ChatPageClient({
 	// In the personal context selectedOrganization is null; billing + top-ups run
 	// under the dedicated Chat org resolved here.
 	const { organization: chatOrg } = useOrganization();
+	const refreshCredits = useRefreshCredits();
 	const posthog = usePostHog();
 	const router = useRouter();
 	const pathname = usePathname();
@@ -635,17 +717,11 @@ export default function ChatPageClient({
 		chatIdFromUrl,
 	);
 	const chatIdRef = useRef(currentChatId);
-	// Captures the chat ID at stream-start so onFinish always saves to the
-	// originating chat even if the user navigates to another chat mid-stream.
-	const streamingChatIdRef = useRef<string | null>(null);
-	const isNewChatRef = useRef(false);
 	// Set to true only when code explicitly clears away from a chat (New Chat,
 	// delete, 404 recovery). Lets the model-sync effect distinguish "we just
 	// cleared a chat" from "we are navigating to a chat from blank state".
 	const clearingChatRef = useRef(false);
 	const panelIdCounterRef = useRef(1);
-	// Flag to indicate we should clear messages on next URL change (set by handleChatSelect)
-	const shouldClearMessagesRef = useRef(false);
 	// Tracks which chat's messages are currently displayed in the useChat state,
 	// so we know when a navigation requires reloading from the server.
 	const loadedChatIdRef = useRef<string | null>(null);
@@ -666,38 +742,49 @@ export default function ChatPageClient({
 		addToolApprovalResponse,
 		beginTurn,
 		endTurn,
+		isShown,
+		trackReply,
+		resumeReply,
+		newSession,
+		resumed,
 		turnPending,
 		interrupted,
 	} = useLoungeChat({
 		turns,
 		syncInput,
-		onError: (e) => {
+		chatId: chatIdFromUrl,
+		userId: user?.id,
+		onError: (e, shown) => {
 			const msg = selectedOrganization
 				? organizationCreditErrorMessage(
 						getErrorMessage(e),
 						selectedOrganization.role,
 					)
 				: getErrorMessage(e);
-			setError(msg);
+			if (shown) {
+				setError(msg);
+			}
 			toast.error(msg);
 		},
-		onFinish: async (result, interrupted) => {
+		onFinish: async ({ result, interrupted, reply, shown }) => {
 			const { message, finishReason: reason, isError } = result;
-			const chatId = streamingChatIdRef.current;
-			streamingChatIdRef.current = null;
-			const newChatId = isNewChatRef.current ? chatId : null;
-			isNewChatRef.current = false;
+			const chatId = reply?.chatId ?? null;
+			const newChatId = reply?.isNewChat ? chatId : null;
 
 			if (interrupted || (result.isAbort && !hasAssistantOutput(message))) {
-				setFinishReason(null);
+				if (shown) {
+					setFinishReason(null);
+				}
 				return;
 			}
 
 			// Track finish reason for inline display
-			if (reason && reason !== "stop" && reason !== "tool-calls") {
-				setFinishReason(reason);
-			} else {
-				setFinishReason(null);
+			if (shown) {
+				setFinishReason(
+					reason && reason !== "stop" && reason !== "tool-calls"
+						? reason
+						: null,
+				);
 			}
 
 			// If an error already occurred during streaming, skip saving the response
@@ -721,7 +808,8 @@ export default function ChatPageClient({
 				}
 				return;
 			}
-			if (isTemporaryChat) {
+			// A reply stopped because its chat was deleted has nowhere to go.
+			if (isTemporaryChat || (!reply && result.isAbort)) {
 				return;
 			}
 
@@ -819,10 +907,12 @@ export default function ChatPageClient({
 					error?.status === 404 &&
 					error?.message?.includes("Chat not found")
 				) {
-					clearingChatRef.current = true;
-					chatIdRef.current = null;
-					setCurrentChatId(null);
-					setMessages([]);
+					if (chatIdRef.current === chatId) {
+						clearingChatRef.current = true;
+						chatIdRef.current = null;
+						setCurrentChatId(null);
+						setMessages([]);
+					}
 					toast.error("Chat was deleted. Please start a new conversation.");
 				} else {
 					toast.error(`Failed to save AI response: ${getErrorMessage(error)}`);
@@ -831,6 +921,9 @@ export default function ChatPageClient({
 			// Note: useAddMessage already invalidates /chats query on success
 		},
 	});
+	// A chat resumed mid-reply already shows its messages; only its stored
+	// settings are still applied when its data loads.
+	const resumedChatIdRef = useRef(resumed ? chatIdFromUrl : null);
 
 	// Sync currentChatId with URL param changes
 	useEffect(() => {
@@ -853,14 +946,25 @@ export default function ChatPageClient({
 			return;
 		}
 
-		if (shouldClearMessagesRef.current) {
-			setMessages([]);
-			// Release ownership so the next chat reloads from the server.
-			loadedChatIdRef.current = null;
-			shouldClearMessagesRef.current = false;
+		// Another chat gets the session that owes it a reply, with its messages,
+		// or a new one. Release ownership so the chat loads from the server.
+		const resumedReply = resumeReply(chatIdFromUrl);
+		if (!resumedReply) {
+			newSession();
 		}
+		resumedChatIdRef.current = resumedReply ? chatIdFromUrl : null;
+		loadedChatIdRef.current = null;
 		setCurrentChatId(chatIdFromUrl);
-	}, [chatIdFromUrl, currentChatId, setMessages]);
+	}, [chatIdFromUrl, currentChatId, resumeReply, newSession]);
+
+	// Who is signed in can load after the page does: a reply that could not
+	// be resumed without knowing who is asking is resumed then.
+	useEffect(() => {
+		const chatId = chatIdRef.current;
+		if (chatId && resumeReply(chatId) && loadedChatIdRef.current !== chatId) {
+			resumedChatIdRef.current = chatId;
+		}
+	}, [resumeReply]);
 
 	useEffect(() => {
 		chatIdRef.current = currentChatId;
@@ -1078,10 +1182,16 @@ export default function ChatPageClient({
 			for (const pendingId of [...pendingIds, id]) {
 				continuedApprovals.current.add(pendingId);
 			}
-			streamingChatIdRef.current = chatIdRef.current;
+			trackReply(chatIdRef.current);
 			await sendMessage(undefined, buildRequestOptions(false));
 		},
-		[addToolApprovalResponse, beginTurn, sendMessage, buildRequestOptions],
+		[
+			addToolApprovalResponse,
+			beginTurn,
+			trackReply,
+			sendMessage,
+			buildRequestOptions,
+		],
 	);
 
 	// Additional comparison chat windows (primary + up to two comparison panels)
@@ -1137,9 +1247,14 @@ export default function ChatPageClient({
 	const deleteChat = useDeleteChat();
 	const deleteComparisonChat = useDeleteChat({ silent: true });
 	const forkChat = useForkChat();
-	const { data: currentChatData, isLoading: isChatLoading } = useDataChat(
-		currentChatId ?? "",
-	);
+	const {
+		data: currentChatData,
+		isLoading: isChatLoading,
+		isRefreshing: isChatRefreshing,
+	} = useDataChat(currentChatId ?? "");
+	// A chat waiting for its refreshed copy has nothing to show yet.
+	const isChatOpening =
+		isChatLoading || (isChatRefreshing && messages.length === 0);
 	const { mutateAsync: updateChatAsync } = updateChat;
 	const saveChatSettings = useMemo(
 		() =>
@@ -1176,7 +1291,7 @@ export default function ChatPageClient({
 					(p.type === "file" && p.mediaType?.startsWith("image/")) ||
 					p.type === "image_url",
 			);
-			streamingChatIdRef.current = chatIdRef.current;
+			trackReply(chatIdRef.current);
 			if (chatIdRef.current) {
 				persistChatSettings(chatIdRef.current);
 			}
@@ -1184,7 +1299,13 @@ export default function ChatPageClient({
 			setFinishReason(null);
 			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
 		},
-		[beginTurn, regenerate, buildRequestOptions, persistChatSettings],
+		[
+			beginTurn,
+			trackReply,
+			regenerate,
+			buildRequestOptions,
+			persistChatSettings,
+		],
 	);
 
 	// Keep the project context in sync: an existing chat's own projectId wins;
@@ -1207,8 +1328,12 @@ export default function ChatPageClient({
 	useEffect(() => {
 		// Use `status` from useChat (reactive) so
 		// the effect re-runs when a stream finishes and can pick up a chat the
-		// user navigated to mid-stream.
-		if (status === "submitted" || status === "streaming" || isTemporaryChat) {
+		// user navigated to mid-stream. A reply resumed from an earlier visit
+		// already streams into this chat, so its settings load right away.
+		const streaming = status === "submitted" || status === "streaming";
+		const resumed =
+			!!currentChatId && resumedChatIdRef.current === currentChatId;
+		if (isTemporaryChat || (streaming && !resumed)) {
 			return;
 		}
 
@@ -1237,6 +1362,12 @@ export default function ChatPageClient({
 			return;
 		}
 
+		// A cached copy that a save has outdated would open the chat without
+		// its latest reply: wait for the copy replacing it.
+		if (isChatRefreshing) {
+			return;
+		}
+
 		loadedChatIdRef.current = fetchedChatId;
 
 		if (currentChatData.chat?.model) {
@@ -1262,6 +1393,11 @@ export default function ChatPageClient({
 			setComparisonChatIds([]);
 			setExtraPanelIds([]);
 			setExtraPanelModels([]);
+		}
+
+		if (resumed) {
+			resumedChatIdRef.current = null;
+			return;
 		}
 
 		const filteredMessages = currentChatData.messages.filter(
@@ -1365,6 +1501,7 @@ export default function ChatPageClient({
 	}, [
 		currentChatId,
 		currentChatData,
+		isChatRefreshing,
 		status,
 		setMessages,
 		setSelectedModel,
@@ -1379,6 +1516,20 @@ export default function ChatPageClient({
 		const search = searchParams.toString();
 		return search ? `${pathname}?${search}` : pathname;
 	}, [pathname, searchParams]);
+	// The chat id comes from state: a chat created a moment ago is not in the
+	// URL yet when the page is left right after sending.
+	useEffect(() => {
+		const params = new URLSearchParams(searchParams.toString());
+		if (currentChatId) {
+			params.set("id", currentChatId);
+			// The prompt the page was opened with is part of the chat by now.
+			params.delete("q");
+		} else {
+			params.delete("id");
+		}
+		const search = params.toString();
+		rememberChat(search ? `${pathname}?${search}` : pathname);
+	}, [pathname, searchParams, currentChatId]);
 
 	// Track which project has had its key ensured to prevent duplicate calls
 	const ensuredProjectRef = useRef<string | null>(null);
@@ -1544,9 +1695,13 @@ export default function ChatPageClient({
 			name?: string;
 		}>,
 	) => {
-		if (!beginTurn()) {
+		// A chat still loading has no history to send a prompt after.
+		if (isChatOpening || !beginTurn()) {
 			return undefined;
 		}
+		// Owed from here on: reopening the chat before the prompt is saved
+		// resumes this send instead of opening the chat without it.
+		trackReply(chatIdRef.current);
 		let readyToStream = false;
 		try {
 			if (!ensureBillableContext()) {
@@ -1558,6 +1713,11 @@ export default function ChatPageClient({
 				const errorMessage = getErrorMessage(error);
 				setError(errorMessage);
 				toast.error(errorMessage);
+				return undefined;
+			}
+			// The chat was left while credentials loaded: the prompt stays in the
+			// composer instead of landing in whichever chat is open now.
+			if (!isShown()) {
 				return undefined;
 			}
 
@@ -1573,7 +1733,7 @@ export default function ChatPageClient({
 				web_search: webSearchEnabled,
 			});
 			if (isTemporaryChat) {
-				isNewChatRef.current = false;
+				trackReply(null);
 				setIsLoading(false);
 				if (syncInput) {
 					const submitFns = Array.from(panelSubmits.current);
@@ -1593,13 +1753,10 @@ export default function ChatPageClient({
 			}
 
 			const isNewChat = !chatIdRef.current;
-			if (isNewChat) {
-				isNewChatRef.current = true;
-			}
 
 			try {
 				const chatId = await ensureCurrentChat(content);
-				streamingChatIdRef.current = chatId;
+				trackReply(chatId, isNewChat);
 
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
@@ -1631,8 +1788,7 @@ export default function ChatPageClient({
 					// Try again with a new chat
 					try {
 						const newChatId = await ensureCurrentChat(content);
-						streamingChatIdRef.current = newChatId;
-						isNewChatRef.current = true;
+						trackReply(newChatId, true);
 						const savedMessage = await addMessage.mutateAsync({
 							params: { path: { id: newChatId } },
 							body: {
@@ -1678,7 +1834,6 @@ export default function ChatPageClient({
 							clearingChatRef.current = true;
 							chatIdRef.current = null;
 							setMessages([]);
-							isNewChatRef.current = false;
 						} catch (cleanupError) {
 							toast.error(
 								"Failed to cleanup chat: " + getErrorMessage(cleanupError),
@@ -1716,6 +1871,7 @@ export default function ChatPageClient({
 		} finally {
 			if (!readyToStream) {
 				endTurn();
+				trackReply(null);
 			}
 		}
 	};
@@ -1852,7 +2008,9 @@ export default function ChatPageClient({
 			toast.error(message);
 		} finally {
 			endTurn();
+			trackReply(null);
 			setOcrPending(false);
+			refreshCredits();
 		}
 	};
 
@@ -1886,12 +2044,14 @@ export default function ChatPageClient({
 
 		const fail = (error: unknown) => {
 			endTurn();
+			trackReply(null);
 			const errorMessage = getErrorMessage(error);
 			setError(errorMessage);
 			toast.error(errorMessage);
 		};
 		setError(null);
 		setFinishReason(null);
+		trackReply(chatId);
 		try {
 			const images = getImagesForStorage(message);
 			const audios = getAudiosForStorage(message);
@@ -1905,10 +2065,10 @@ export default function ChatPageClient({
 			});
 			if (chatIdRef.current !== chatId) {
 				endTurn();
+				trackReply(null);
 				return false;
 			}
 			persistChatSettings(chatId);
-			streamingChatIdRef.current = chatId;
 			void sendMessageWithHeaders({
 				...editedMessage,
 				messageId: message.id,
@@ -1920,16 +2080,27 @@ export default function ChatPageClient({
 		}
 	};
 
-	const clearMessages = () => {
+	// Leaving a conversation stops its replies, comparison panels included.
+	// What already arrived is saved by the sessions left behind.
+	const stopReplies = () => {
 		void stop();
+		for (const childId of [
+			...comparisonChatIds,
+			...Object.values(extraPanelChatIdsRef.current),
+		]) {
+			void findLiveReply(childId, user?.id)?.chat.stop();
+		}
+	};
+
+	const clearMessages = () => {
+		stopReplies();
+		newSession();
 		speed?.setFast(false);
 		setError(null);
 		setFinishReason(null);
-		shouldClearMessagesRef.current = true;
 		setCurrentChatId(null);
 		clearingChatRef.current = true;
 		chatIdRef.current = null;
-		setMessages([]);
 		// Remove id param from URL
 		const params = new URLSearchParams(searchParams.toString());
 		params.delete("id");
@@ -1951,26 +2122,25 @@ export default function ChatPageClient({
 			setIsTemporaryChat(false);
 			return;
 		}
+		clearMessages();
 		setComparisonEnabled(false);
 		setExtraPanelIds([]);
 		setExtraPanelModels([]);
 		setComparisonResetToken((token) => token + 1);
 		extraPanelChatIdsRef.current = {};
-		clearMessages();
 		setIsTemporaryChat(true);
 	};
 
 	const handleNewChat = async () => {
-		void stop();
+		stopReplies();
+		newSession();
 		speed?.setFast(false);
 		setIsLoading(true);
 		setError(null);
 		setFinishReason(null);
 		try {
-			shouldClearMessagesRef.current = true;
 			clearingChatRef.current = true;
 			chatIdRef.current = null;
-			setMessages([]);
 			// Remove id and comparison params from URL
 			const params = new URLSearchParams(searchParams.toString());
 			params.delete("id");
@@ -2002,11 +2172,13 @@ export default function ChatPageClient({
 	};
 
 	const handleChatSelect = (chatId: string) => {
-		void stop();
-		speed?.setFast(false);
-		setError(null);
-		setFinishReason(null);
-		shouldClearMessagesRef.current = true; // Request message clear on URL change
+		// Reopening the chat on screen must not interrupt its reply.
+		if (chatId !== chatIdRef.current) {
+			stopReplies();
+			speed?.setFast(false);
+			setError(null);
+			setFinishReason(null);
+		}
 		// Update URL with chat ID - this will trigger the useEffect to update state
 		const params = new URLSearchParams(searchParams.toString());
 		params.set("id", chatId);
@@ -2025,6 +2197,7 @@ export default function ChatPageClient({
 		if (
 			forkChat.isPending ||
 			isTemporaryChat ||
+			turnPending ||
 			status === "submitted" ||
 			status === "streaming"
 		) {
@@ -2044,8 +2217,7 @@ export default function ChatPageClient({
 
 			setError(null);
 			setFinishReason(null);
-			shouldClearMessagesRef.current = false;
-			setMessages([]);
+			newSession();
 			loadedChatIdRef.current = null;
 			pendingNewChatRef.current = newChatId;
 			setCurrentChatId(newChatId);
@@ -2069,11 +2241,12 @@ export default function ChatPageClient({
 		currentChatId,
 		forkChat,
 		isTemporaryChat,
+		newSession,
 		pathname,
 		router,
 		searchParams,
-		setMessages,
 		status,
+		turnPending,
 	]);
 
 	const handleSelectModel = useCallback(
@@ -2375,6 +2548,8 @@ export default function ChatPageClient({
 											setComparisonChatIds((prev) => prev.slice(0, lastIndex));
 											setExtraPanelModels((prev) => prev.slice(0, -1));
 											if (removedChatId) {
+												// Its reply has nowhere left to go.
+												discardReply(removedChatId);
 												deleteComparisonChat.mutate({
 													params: { path: { id: removedChatId } },
 												});
@@ -2463,7 +2638,7 @@ export default function ChatPageClient({
 											isOcr={isOcrModel}
 											onOcrMessage={handleOcrMessage}
 											ocrPending={ocrPending}
-											isLoading={isLoading || isChatLoading}
+											isLoading={isLoading || isChatOpening}
 											turnPending={turnPending}
 											interrupted={interrupted}
 											error={error}
@@ -2534,7 +2709,7 @@ export default function ChatPageClient({
 										isOcr={isOcrModel}
 										onOcrMessage={handleOcrMessage}
 										ocrPending={ocrPending}
-										isLoading={isLoading || isChatLoading}
+										isLoading={isLoading || isChatOpening}
 										turnPending={turnPending}
 										interrupted={interrupted}
 										error={error}
@@ -2565,6 +2740,7 @@ export default function ChatPageClient({
 										>
 											<ExtraChatPanel
 												turns={turns}
+												userId={user?.id}
 												organizationRole={selectedOrganization?.role}
 												panelIndex={index + 2}
 												models={models}
@@ -2663,6 +2839,7 @@ export default function ChatPageClient({
 	);
 }
 interface ExtraChatPanelProps {
+	userId: string | undefined;
 	organizationRole?: string;
 	panelIndex: number;
 	models: ApiModel[];
@@ -2690,6 +2867,7 @@ interface ExtraChatPanelProps {
 
 function ExtraChatPanel({
 	turns,
+	userId,
 	organizationRole,
 	panelIndex,
 	models,
@@ -2775,7 +2953,11 @@ function ExtraChatPanel({
 	const createChat = useCreateChat({ silent: true });
 	const addMessage = useAddMessage();
 	const forkChatMutation = useForkChat();
-	const { data: comparisonChatData } = useDataChat(comparisonChatId ?? "");
+	const {
+		data: comparisonChatData,
+		isLoading: isComparisonChatLoading,
+		isRefreshing: isComparisonChatRefreshing,
+	} = useDataChat(comparisonChatId ?? "");
 	const { mutateAsync: updateComparisonChatAsync } = useUpdateChat({
 		silent: true,
 	});
@@ -2854,18 +3036,23 @@ function ExtraChatPanel({
 		regenerate,
 		beginTurn,
 		endTurn,
+		trackReply,
+		resumeReply,
+		resumed,
 		turnPending,
 		interrupted,
 	} = useLoungeChat({
 		turns,
 		syncInput,
+		chatId: initialChatId,
+		userId,
 		onError: (e) => {
 			const msg = organizationRole
 				? organizationCreditErrorMessage(getErrorMessage(e), organizationRole)
 				: getErrorMessage(e);
 			toast.error(msg);
 		},
-		onFinish: async (result, interrupted) => {
+		onFinish: async ({ result, interrupted, reply }) => {
 			const { message } = result;
 			if (
 				interrupted ||
@@ -2874,7 +3061,7 @@ function ExtraChatPanel({
 			) {
 				return;
 			}
-			const chatId = comparisonChatIdRef.current;
+			const chatId = reply?.chatId;
 			if (!chatId) {
 				return;
 			}
@@ -2914,6 +3101,30 @@ function ExtraChatPanel({
 			}
 		},
 	});
+	const resumedRef = useRef(resumed);
+	// A panel restored from history has nothing to send from until it loads.
+	// It holds a turn until then, so synced prompts wait for it too.
+	const isComparisonChatOpening =
+		!!initialChatId &&
+		(isComparisonChatLoading || isComparisonChatRefreshing) &&
+		messages.length === 0;
+	useEffect(() => {
+		if (!isComparisonChatOpening || !beginTurn("mirror")) {
+			return;
+		}
+		return endTurn;
+	}, [isComparisonChatOpening, beginTurn, endTurn]);
+	// Who is signed in can load after the panel does: resume then.
+	useEffect(() => {
+		const chatId = comparisonChatIdRef.current;
+		if (
+			chatId &&
+			resumeReply(chatId) &&
+			loadedComparisonChatIdRef.current !== chatId
+		) {
+			resumedRef.current = true;
+		}
+	}, [resumeReply]);
 
 	const handleForkComparisonChat = useCallback(async () => {
 		if (
@@ -3168,12 +3379,19 @@ function ExtraChatPanel({
 					(p.type === "file" && p.mediaType?.startsWith("image/")) ||
 					p.type === "image_url",
 			);
+			trackReply(comparisonChatIdRef.current);
 			if (comparisonChatIdRef.current) {
 				persistPanelSettings(comparisonChatIdRef.current);
 			}
 			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
 		},
-		[beginTurn, regenerate, buildRequestOptions, persistPanelSettings],
+		[
+			beginTurn,
+			trackReply,
+			regenerate,
+			buildRequestOptions,
+			persistPanelSettings,
+		],
 	);
 
 	const effectiveText = syncInput ? syncedText : text;
@@ -3191,6 +3409,7 @@ function ExtraChatPanel({
 			}
 			try {
 				const chatId = await ensureComparisonChat(content);
+				trackReply(chatId);
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
 					body: { role: "user", content },
@@ -3199,12 +3418,14 @@ function ExtraChatPanel({
 				return savedMessage.message;
 			} catch (error) {
 				endTurn();
+				trackReply(null);
 				throw error;
 			}
 		},
 		[
 			beginTurn,
 			endTurn,
+			trackReply,
 			ensureComparisonChat,
 			addMessage,
 			persistPanelSettings,
@@ -3246,7 +3467,9 @@ function ExtraChatPanel({
 			!initialChatId ||
 			!comparisonChatData?.messages ||
 			!comparisonChatId ||
-			loadedComparisonChatIdRef.current === comparisonChatId
+			loadedComparisonChatIdRef.current === comparisonChatId ||
+			// A copy that a save has outdated is about to be replaced.
+			isComparisonChatRefreshing
 		) {
 			return;
 		}
@@ -3257,6 +3480,12 @@ function ExtraChatPanel({
 			onModelChange?.(comparisonChatData.chat.model);
 		}
 		setWebSearchEnabled(comparisonChatData.chat.webSearch);
+
+		// A panel resumed mid-reply already shows its messages.
+		if (resumedRef.current) {
+			resumedRef.current = false;
+			return;
+		}
 
 		const filteredMessages = comparisonChatData.messages.filter(
 			(msg, index, arr) =>
@@ -3305,6 +3534,7 @@ function ExtraChatPanel({
 		initialChatId,
 		comparisonChatId,
 		comparisonChatData,
+		isComparisonChatRefreshing,
 		setMessages,
 		setSelectedModel,
 		onModelChange,
@@ -3403,7 +3633,10 @@ function ExtraChatPanel({
 							: undefined
 					}
 					isForkingChat={forkChatMutation.isPending}
-					isLoading={isParentLoading && messages.length === 0}
+					isLoading={
+						(isParentLoading && messages.length === 0) ||
+						isComparisonChatOpening
+					}
 					turnPending={turnPending}
 					interrupted={interrupted}
 					activeSkills={

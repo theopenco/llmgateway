@@ -54,6 +54,7 @@ import {
 	useSaveRealtimeHistory,
 	useUpdateRealtimeHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { deriveCallTitle, formatCallDuration } from "@/lib/call-history";
 import {
@@ -389,6 +390,15 @@ export default function RealtimePageClient({
 		: elapsedSeconds;
 	const inCall = activeStatus !== "idle";
 	const controlsLocked = inCall;
+	// A call or transcription that just ended has been billed, saved or not.
+	const refreshCredits = useRefreshCredits();
+	const wasInCall = useRef(false);
+	useEffect(() => {
+		if (wasInCall.current && !inCall) {
+			refreshCredits();
+		}
+		wasInCall.current = inCall;
+	}, [inCall, refreshCredits]);
 
 	const { data: historyData, isLoading: isHistoryLoading } = useRealtimeHistory(
 		isAuthenticated,
