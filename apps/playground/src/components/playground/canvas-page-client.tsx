@@ -244,7 +244,7 @@ function CanvasEmptyState({
 	useEffect(() => setSuggestions(sampleSuggestions(canvasSuggestions, 6)), []);
 
 	return (
-		<div className="flex h-full flex-col items-center justify-center py-20 text-center">
+		<div className="flex h-full flex-col items-center justify-center-safe py-20 text-center">
 			<PenTool className="h-16 w-16 text-muted-foreground/30 mb-6" />
 			<h3 className="text-lg font-medium mb-2">No canvas yet</h3>
 			<p className="text-sm text-muted-foreground mb-8 max-w-md">
@@ -751,10 +751,13 @@ export default function CanvasPageClient({
 									value={selectedTemplateName}
 									onValueChange={handleTemplateSelect}
 								>
-									<SelectTrigger className="h-9 w-auto min-w-[120px] max-w-[220px]">
+									<SelectTrigger
+										aria-label="Templates"
+										className="h-9 w-auto max-w-[220px] sm:min-w-[120px]"
+									>
 										<div className="flex min-w-0 items-center gap-2 overflow-hidden">
 											<LayoutTemplate className="h-4 w-4 shrink-0" />
-											<span className="truncate text-sm">
+											<span className="hidden truncate text-sm sm:inline">
 												{selectedTemplateName || "Templates"}
 											</span>
 										</div>

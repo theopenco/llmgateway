@@ -245,7 +245,7 @@ export default async function ContactSubmissionsPage({
 							</option>
 						))}
 					</select>
-					<div className="relative min-w-0 flex-1 sm:max-w-64">
+					<div className="relative order-first w-full sm:order-none sm:w-auto sm:min-w-0 sm:max-w-64 sm:flex-1">
 						<Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
 						<input
 							type="text"
@@ -314,6 +314,7 @@ export default async function ContactSubmissionsPage({
 							</TableHead>
 							<TableHead>Country</TableHead>
 							<TableHead>Size</TableHead>
+							<TableHead>Seats</TableHead>
 							<TableHead>Deployment</TableHead>
 							<TableHead>Message</TableHead>
 							<TableHead>
@@ -335,7 +336,7 @@ export default async function ContactSubmissionsPage({
 						{data.submissions.length === 0 ? (
 							<TableRow>
 								<TableCell
-									colSpan={10}
+									colSpan={11}
 									className="h-24 text-center text-muted-foreground"
 								>
 									No submissions found
@@ -366,6 +367,9 @@ export default async function ContactSubmissionsPage({
 									</TableCell>
 									<TableCell className="text-muted-foreground">
 										{submission.size}
+									</TableCell>
+									<TableCell className="text-muted-foreground">
+										{submission.seats ?? "—"}
 									</TableCell>
 									<TableCell className="text-muted-foreground">
 										{deploymentLabel(submission.deployment)}

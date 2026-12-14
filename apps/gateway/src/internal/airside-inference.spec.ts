@@ -169,6 +169,67 @@ describe("signed exact Airside inference", () => {
 		expect(calls).toHaveLength(2);
 	});
 
+	test("keeps probe output but not the request when the operator org retains nothing", async () => {
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "none" })
+			.where(eq(tables.organization.id, "org-id"));
+		await clearCache();
+		installUpstream(() =>
+			Response.json({
+				choices: [
+					{
+						message: {
+							content: "The image is red.",
+							reasoning_content: "A solid red square.",
+						},
+					},
+				],
+				usage: { prompt_tokens: 10, completion_tokens: 5 },
+			}),
+		);
+		const response = await request();
+		expect(response.status).toBe(200);
+		const log = await waitForLogByRequestId(
+			response.headers.get("x-request-id")!,
+		);
+		expect(log.content).toBe("The image is red.");
+		expect(log.reasoningContent).toBe("A solid red square.");
+		expect(log.messages).toBeNull();
+		expect(log.rawRequest).toBeNull();
+		expect(Number(log.dataStorageCost)).toBe(0);
+	});
+
+	test("caps streamed probe output", async () => {
+		const chunk = "x".repeat(3_000);
+		installUpstream(
+			() =>
+				new Response(
+					Array.from(
+						{ length: 4 },
+						() =>
+							`data: ${JSON.stringify({ choices: [{ delta: { content: chunk } }] })}\n\n`,
+					).join("") + "data: [DONE]\n\n",
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		const response = await request(
+			sealAirsideInference(
+				{
+					...payload,
+					body: JSON.stringify({ ...JSON.parse(payload.body), stream: true }),
+				},
+				operatorToken,
+			),
+		);
+		expect(response.status).toBe(200);
+		await response.text();
+		const log = await waitForLogByRequestId(
+			response.headers.get("x-request-id")!,
+		);
+		expect(log.content).toBe("x".repeat(8_000));
+	});
+
 	test.each([undefined, "eu-west-1"])(
 		"stores canonical provider/model attribution including region %s",
 		async (region) => {
@@ -402,6 +463,53 @@ describe("signed exact Airside inference", () => {
 		);
 		expect(response.status).toBe(502);
 		expect(response.headers.has("x-airside-inference")).toBe(false);
+		expect(calls).toHaveLength(0);
+	});
+
+	test("EU mode refuses a non-EU endpoint before reserving the nonce", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		const calls = installUpstream(() => Response.json({}));
+		const envelope = sealAirsideInference(
+			{
+				...payload,
+				target: { ...payload.target, providerId: "aws-bedrock", region: "eu" },
+				endpoint:
+					"https://bedrock-runtime.us-east-1.amazonaws.com/model/x/converse",
+			},
+			operatorToken,
+		);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const response = await request(envelope);
+			expect(response.status).toBe(400);
+			const json = (await response.json()) as { error: { code: string } };
+			expect(json.error.code).toBe("model_not_available_in_region");
+		}
+		expect(calls).toHaveLength(0);
+	});
+
+	test("EU mode refuses a non-EU Bedrock model in the signed body", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		const calls = installUpstream(() => Response.json({}));
+		const envelope = sealAirsideInference(
+			{
+				...payload,
+				target: { ...payload.target, providerId: "aws-bedrock", region: "eu" },
+				endpoint:
+					"https://bedrock-mantle.eu-central-1.api.aws/anthropic/v1/messages",
+				body: JSON.stringify({
+					model: "global.anthropic.claude-opus-5-5",
+					max_tokens: 16,
+					messages: [{ role: "user", content: "hi" }],
+				}),
+			},
+			operatorToken,
+		);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const response = await request(envelope);
+			expect(response.status).toBe(400);
+			const json = (await response.json()) as { error: { code: string } };
+			expect(json.error.code).toBe("model_not_available_in_region");
+		}
 		expect(calls).toHaveLength(0);
 	});
 
@@ -801,6 +909,55 @@ describe("signed exact Airside inference", () => {
 			}
 		},
 	);
+
+	test.each([false, true])(
+		"forwards CR-only frames and logs multiline usage (normalization %s)",
+		async (normalize) => {
+			installUpstream(
+				() =>
+					new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								for (const chunk of [
+									'data:{"id":"fixture","choices":[{"delta":{"content":"first token"}}]}\r',
+									'\rdata:{"id":"fixture","choices":[],\r',
+									'\ndata:"usage":{"prompt_tokens":100,"completion_tokens":20}}\r\rdata:[DONE]\r\r',
+								]) {
+									controller.enqueue(new TextEncoder().encode(chunk));
+								}
+								controller.close();
+							},
+						}),
+						{ headers: { "content-type": "text/event-stream" } },
+					),
+			);
+			const response = await createAirsideGatewayFetch({
+				...payload,
+				responseFormat: normalize ? "openai-chat-completions" : undefined,
+			})(payload.endpoint, {
+				method: "POST",
+				headers: payload.headers,
+				body: JSON.stringify({ ...JSON.parse(payload.body), stream: true }),
+			});
+			const body = await response.text();
+			expect(body).toContain("first token");
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			const log = await waitForLogByRequestId(
+				response.headers.get("x-request-id")!,
+			);
+			expect(log.hasError).toBe(false);
+			expect(log.promptTokens).toBe("100");
+			expect(log.completionTokens).toBe("20");
+		},
+	);
+
+	test("accounts for complete CR-delimited and unterminated multiline frames", () => {
+		const wire =
+			'data:{"usage":{"prompt_tokens":100}}\r\rdata:{"usage":\rdata:{"completion_tokens":20}}';
+		expect(
+			airsideInferenceUsage(wire, "openai", "text/event-stream"),
+		).toMatchObject({ input: 100, output: 20 });
+	});
 
 	test("streams beyond 32MiB of framing with bounded frames and numeric output accounting", async () => {
 		const frame = `data: ${JSON.stringify({ choices: [{ delta: { content: "x" } }], metadata: "m".repeat(300_000) })}\n\n`;

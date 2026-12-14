@@ -7,6 +7,7 @@ export const ibmModels = [
 		description:
 			"IBM's dense 8B reasoning model for math, code generation, multilingual dialogue, and agentic workflows.",
 		family: "ibm",
+		openWeights: true,
 		releasedAt: new Date("2026-09-01"),
 		providers: [
 			{
@@ -27,6 +28,10 @@ export const ibmModels = [
 				tools: true,
 				supportedToolChoices: ["auto", "none", "function"],
 				jsonOutput: true,
+				// DeepInfra deprecates this model on 2026-12-03 and then silently
+				// redirects requests to Qwen/Qwen3.5-9B, so stop routing to it on
+				// that date instead of serving a different model under this id.
+				deactivatedAt: new Date("2026-12-03"),
 			},
 		],
 	},

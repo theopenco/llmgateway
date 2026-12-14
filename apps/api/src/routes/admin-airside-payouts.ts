@@ -26,6 +26,7 @@ import {
 import {
 	AIRSIDE_PAYOUT_SETTLE_MS,
 	AIRSIDE_PAYOUT_STATUSES,
+	AIRSIDE_STATEMENT_BILLING_MODES,
 	type AirsidePayoutStatus,
 } from "@llmgateway/shared/airside-billing";
 
@@ -34,7 +35,7 @@ import type { ServerTypes } from "@/vars.js";
 const SETTLE_HOURS = AIRSIDE_PAYOUT_SETTLE_MS / (60 * 60 * 1000);
 
 /**
- * Payout statements of payout-mode Airside carriers. The worker opens and
+ * Monthly statements of postpaid and payout Airside carriers. The worker opens and
  * refreshes drafts; admins adjust and approve them, wire the payout outside
  * the platform, and mark it paid here for tracking.
  */
@@ -147,12 +148,15 @@ const listPayouts = createRoute({
 				"application/json": {
 					schema: z.object({
 						statements: z.array(adminPayoutStatementSchema),
-						// Payout-mode carriers, for the backfill picker.
+						// Postpaid and payout carriers, for the backfill picker.
 						carriers: z.array(
 							z.object({
 								providerId: z.string(),
 								name: z.string(),
 								liveSince: z.string(),
+								// Earliest month a backfill accepts; null for an active
+								// postpaid carrier, whose usage can predate its claim.
+								backfillFrom: z.string().nullable(),
 							}),
 						),
 					}),
@@ -163,11 +167,11 @@ const listPayouts = createRoute({
 	},
 });
 
-/** Payout-mode claims of `providerId` (all when omitted), active first. */
+/** Statement-mode claims of `providerId` (all when omitted), active first. */
 async function payoutClaims(providerId?: string) {
 	const claims = await db.query.providerClaim.findMany({
 		where: {
-			billingMode: { eq: "payout" },
+			billingMode: { in: [...AIRSIDE_STATEMENT_BILLING_MODES] },
 			status: { in: ["active", "revoked"] },
 			...(providerId ? { providerId: { eq: providerId } } : {}),
 		},
@@ -178,6 +182,7 @@ async function payoutClaims(providerId?: string) {
 			createdAt: true,
 			reviewedAt: true,
 			revokedAt: true,
+			billingMode: true,
 		},
 	});
 	return claims.sort(
@@ -196,16 +201,29 @@ adminAirsidePayouts.openapi(listPayouts, async (c) => {
 		payoutClaims(),
 	]);
 	const names = await carrierNames(claims);
-	const carriers = new Map<string, { name: string; liveSince: string }>();
+	const carriers = new Map<
+		string,
+		{
+			name: string;
+			liveSince: string;
+			backfillFrom: string | null;
+		}
+	>();
 	for (const claim of claims) {
 		if (!carriers.has(claim.providerId)) {
-			carriers.set(claim.providerId, {
-				name: names.get(claim.providerId) ?? claim.providerId,
-				// Revocation overwrites reviewedAt, so revoked claims use createdAt.
-				liveSince: (claim.status === "active"
+			// Revocation overwrites reviewedAt, so revoked claims use createdAt.
+			const liveSince = (
+				claim.status === "active"
 					? (claim.reviewedAt ?? claim.createdAt)
 					: claim.createdAt
-				).toISOString(),
+			).toISOString();
+			carriers.set(claim.providerId, {
+				name: names.get(claim.providerId) ?? claim.providerId,
+				liveSince,
+				backfillFrom:
+					claim.status === "active" && claim.billingMode === "postpaid"
+						? null
+						: liveSince,
 			});
 		}
 	}
@@ -257,18 +275,28 @@ adminAirsidePayouts.openapi(backfillPayout, async (c) => {
 			message: "Only a month that has already ended can be backfilled.",
 		});
 	}
-	const claim = (await payoutClaims(providerId)).find((candidate) =>
-		isPayoutClaimLiveDuring(candidate, periodStart, periodEnd),
-	);
+	const claims = await payoutClaims(providerId);
+	// A postpaid carrier bills usage on our own account with it, which can
+	// predate its claim, so its active claim covers earlier months too.
+	const claim =
+		claims.find((candidate) =>
+			isPayoutClaimLiveDuring(candidate, periodStart, periodEnd),
+		) ??
+		(claims[0]?.status === "active" && claims[0].billingMode === "postpaid"
+			? claims[0]
+			: undefined);
 	if (!claim) {
 		throw new HTTPException(400, {
-			message: `${providerId} had no live payout-mode claim in ${month}.`,
+			message: `${providerId} had no live postpaid or payout claim in ${month}.`,
 		});
 	}
 	const totals = await sumAirsideCarrierTraffic(
 		providerId,
 		periodStart,
 		periodEnd,
+		// The carrier's current mode (active claim first), as the worker's
+		// hourly refresh uses.
+		claims[0].billingMode,
 	);
 	const [row] = await db
 		.insert(statement)

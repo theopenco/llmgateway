@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
@@ -77,11 +77,25 @@ describe("enterprise-only models", () => {
 		expect(json.choices[0].message.content).toMatch(/Hello!/);
 	});
 
-	test("canUseModel requires enterprise access for enterprise-only models", () => {
-		expect(canUseModel({ enterpriseOnly: true }, "org-id", "pro")).toBe(false);
-		expect(canUseModel({ enterpriseOnly: true }, "org-id", "enterprise")).toBe(
-			true,
-		);
-		expect(canUseModel({}, "org-id", "free")).toBe(true);
+	test("canUseModel requires the enterprise_models feature", () => {
+		const org = (
+			plan: string,
+			enterpriseFeatures: string[] | null = ["enterprise_models"],
+		) => ({ id: "org-id", plan, enterpriseFeatures });
+		expect(canUseModel({ enterpriseOnly: true }, org("pro"))).toBe(false);
+		expect(canUseModel({ enterpriseOnly: true }, org("enterprise"))).toBe(true);
+		expect(canUseModel({}, org("free"))).toBe(true);
+
+		vi.stubEnv("HOSTED", "true");
+		try {
+			expect(
+				canUseModel({ enterpriseOnly: true }, org("enterprise", ["sso"])),
+			).toBe(false);
+			expect(canUseModel({ enterpriseOnly: true }, org("enterprise"))).toBe(
+				true,
+			);
+		} finally {
+			vi.unstubAllEnvs();
+		}
 	});
 });

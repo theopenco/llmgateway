@@ -1,7 +1,8 @@
 "use client";
 
 import { zodResolver } from "@hookform/resolvers/zod";
-import { ArrowRight, CalendarCheck, Info, Loader2 } from "lucide-react";
+import { ArrowRight, CalendarCheck, Check, Info, Loader2 } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
@@ -12,6 +13,7 @@ import { Button } from "@/lib/components/button";
 import {
 	Form,
 	FormControl,
+	FormDescription,
 	FormField,
 	FormItem,
 	FormLabel,
@@ -28,20 +30,43 @@ import {
 import { Textarea } from "@/lib/components/textarea";
 import { useApi } from "@/lib/fetch-client";
 import { usePostHog } from "@/lib/posthog";
+import { cn } from "@/lib/utils";
 
 import { ENTERPRISE_BOOKING_URL, MARKETING_STATS } from "@llmgateway/shared";
+import {
+	ENTERPRISE_CONTACT_NEED_DETAILS,
+	ENTERPRISE_CONTACT_NEEDS,
+	ENTERPRISE_CONTACT_SEATS,
+	enterpriseContactFreePlanReason,
+} from "@llmgateway/shared/enterprise-contact";
 
 import { CalendlyInline } from "./calendly-inline";
 import { AirsideRedirect, ContactAudiencePicker } from "./contact-audience";
 
 import type { ContactAudience } from "./contact-audience";
+import type {
+	EnterpriseContactNeed,
+	FreePlanReason,
+} from "@llmgateway/shared/enterprise-contact";
 
-// Teams this small don't need enterprise; the form points them to the free plan.
-const NON_ENTERPRISE_SIZE = "1-5";
+const companySizes = [
+	"1-5",
+	"6-10",
+	"11-25",
+	"26-50",
+	"51-200",
+	"201-500",
+	"501-1000",
+	"1000+",
+] as const;
 
 const contactFormSchema = z.object({
 	email: z.string().email("Invalid email address"),
 	size: z.string().min(1, "Please select company size"),
+	seats: z.enum(ENTERPRISE_CONTACT_SEATS, {
+		error: "Please select how many seats you need",
+	}),
+	needs: z.array(z.enum(ENTERPRISE_CONTACT_NEEDS)).min(1, "Pick at least one"),
 	message: z.string().max(5000).optional(),
 	honeypot: z.string().optional(),
 	timestamp: z.number().optional(),
@@ -49,11 +74,77 @@ const contactFormSchema = z.object({
 
 type ContactFormData = z.infer<typeof contactFormSchema>;
 
+const freePlanCopy: Record<FreePlanReason, { title: string; body: string }> = {
+	seats: {
+		title: "Teams of up to 3 seats don't need Enterprise",
+		body: `The free plan already gives you every model, routing, fallbacks, and cost tracking. Enterprise is priced from ${MARKETING_STATS.enterpriseSmallTeamPrice} a year for small teams, so it rarely pays off at 3 seats or fewer.`,
+	},
+	needs: {
+		title: "You don't need Enterprise for that",
+		body: "The gateway API, routing, and cost tracking are free, in the cloud or self-hosted from the open-source repo. Building LLM Gateway into your own product or API needs no sales call. Need SSO, audit logs, or compliance as well? Pick them above to book a call.",
+	},
+};
+
+function FreePlanNotice({
+	reason,
+	needs,
+}: {
+	reason: FreePlanReason;
+	needs: EnterpriseContactNeed[];
+}) {
+	const posthog = usePostHog();
+
+	useEffect(() => {
+		posthog.capture("enterprise_contact_free_plan_shown", { reason });
+	}, [posthog, reason]);
+
+	const copy = freePlanCopy[reason];
+	return (
+		<div className="flex gap-3 rounded-xl border border-border bg-muted/40 p-4">
+			<Info className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
+			<div className="space-y-2 text-sm">
+				<p className="font-medium">{copy.title}</p>
+				<p className="text-muted-foreground">{copy.body}</p>
+				{reason === "needs" && needs.includes("embed") && (
+					<p className="text-muted-foreground">
+						To charge your own users per request, see the{" "}
+						<a
+							href="https://docs.llmgateway.io/features/embeddable-payments"
+							className="whitespace-nowrap font-medium text-foreground underline underline-offset-4"
+						>
+							Payments SDK
+						</a>
+						.
+					</p>
+				)}
+				<div className="flex flex-wrap gap-2 pt-1">
+					<Button asChild size="sm">
+						<AuthLink
+							href="/signup"
+							onClick={() =>
+								posthog.capture("enterprise_contact_free_plan_clicked", {
+									reason,
+								})
+							}
+						>
+							Get started for free
+							<ArrowRight className="ml-2 h-4 w-4" />
+						</AuthLink>
+					</Button>
+					<Button asChild size="sm" variant="outline">
+						<a href="https://docs.llmgateway.io">Read the docs</a>
+					</Button>
+				</div>
+			</div>
+		</div>
+	);
+}
+
 export function ContactFormEnterprise() {
 	const api = useApi();
 	const posthog = usePostHog();
 	const submitContact = api.useMutation("post", "/public/contact/enterprise");
-	const [isSubmitting, setIsSubmitting] = useState(false);
+	const isSubmitting = submitContact.isPending;
 	const [isSuccess, setIsSuccess] = useState(false);
 	const [submittedEmail, setSubmittedEmail] = useState("");
 	const [formLoadTime] = useState(() => Date.now());
@@ -73,18 +164,17 @@ export function ContactFormEnterprise() {
 		defaultValues: {
 			email: "",
 			size: "",
+			needs: [],
 			message: "",
 			honeypot: "",
 			timestamp: formLoadTime,
 		},
 	});
 
-	const isNonEnterpriseSize = form.watch("size") === NON_ENTERPRISE_SIZE;
-
-	// Update timestamp when form loads
-	useEffect(() => {
-		form.setValue("timestamp", formLoadTime);
-	}, [form, formLoadTime]);
+	const freePlanReason = enterpriseContactFreePlanReason({
+		seats: form.watch("seats"),
+		needs: form.watch("needs"),
+	});
 
 	const trackStart = () => {
 		if (startedRef.current) {
@@ -95,13 +185,14 @@ export function ContactFormEnterprise() {
 	};
 
 	const onSubmit = async (data: ContactFormData) => {
-		if (data.size === NON_ENTERPRISE_SIZE) {
+		if (enterpriseContactFreePlanReason(data)) {
 			return;
 		}
 		posthog.capture("enterprise_contact_submitted", {
 			companySize: data.size,
+			seats: data.seats,
+			needs: data.needs,
 		});
-		setIsSubmitting(true);
 		try {
 			const result = await submitContact.mutateAsync({
 				body: { ...data, message: data.message?.trim() || undefined },
@@ -126,8 +217,6 @@ export function ContactFormEnterprise() {
 				(error as { message?: string } | undefined)?.message ??
 				"Please try again later or contact us directly.";
 			toast.error("Failed to send message", { description });
-		} finally {
-			setIsSubmitting(false);
 		}
 	};
 
@@ -140,8 +229,8 @@ export function ContactFormEnterprise() {
 							Book a call with our team
 						</h2>
 						<p className="text-lg text-muted-foreground text-balance leading-relaxed max-w-2xl mx-auto">
-							Two questions, then pick a time. You talk to the engineers who run
-							the gateway, and every plan starts with the 30-Day Production
+							A few questions, then pick a time. You talk to the engineers who
+							run the gateway, and every plan starts with the 30-Day Production
 							Pilot. Inference providers listing their models start on Airside
 							instead.
 						</p>
@@ -222,29 +311,29 @@ export function ContactFormEnterprise() {
 												)}
 											/>
 
-											<div className="grid gap-6 sm:grid-cols-2">
-												<FormField
-													control={form.control}
-													name="email"
-													render={({ field }) => (
-														<FormItem>
-															<FormLabel>
-																Work Email{" "}
-																<span className="text-destructive">*</span>
-															</FormLabel>
-															<FormControl>
-																<Input
-																	type="email"
-																	placeholder="john@company.com"
-																	{...field}
-																	className="bg-background h-11"
-																/>
-															</FormControl>
-															<FormMessage />
-														</FormItem>
-													)}
-												/>
+											<FormField
+												control={form.control}
+												name="email"
+												render={({ field }) => (
+													<FormItem>
+														<FormLabel>
+															Work Email{" "}
+															<span className="text-destructive">*</span>
+														</FormLabel>
+														<FormControl>
+															<Input
+																type="email"
+																placeholder="john@company.com"
+																{...field}
+																className="bg-background h-11"
+															/>
+														</FormControl>
+														<FormMessage />
+													</FormItem>
+												)}
+											/>
 
+											<div className="grid gap-6 sm:grid-cols-2">
 												<FormField
 													control={form.control}
 													name="size"
@@ -256,7 +345,7 @@ export function ContactFormEnterprise() {
 															</FormLabel>
 															<Select
 																onValueChange={field.onChange}
-																defaultValue={field.value}
+																value={field.value}
 															>
 																<FormControl>
 																	<SelectTrigger className="w-full bg-background h-11">
@@ -264,62 +353,148 @@ export function ContactFormEnterprise() {
 																	</SelectTrigger>
 																</FormControl>
 																<SelectContent>
-																	<SelectItem value={NON_ENTERPRISE_SIZE}>
-																		1-5 seats
-																	</SelectItem>
-																	<SelectItem value="6-10">
-																		6-10 employees
-																	</SelectItem>
-																	<SelectItem value="11-25">
-																		11-25 employees
-																	</SelectItem>
-																	<SelectItem value="26-50">
-																		26-50 employees
-																	</SelectItem>
-																	<SelectItem value="51-200">
-																		51-200 employees
-																	</SelectItem>
-																	<SelectItem value="201-500">
-																		201-500 employees
-																	</SelectItem>
-																	<SelectItem value="501-1000">
-																		501-1000 employees
-																	</SelectItem>
-																	<SelectItem value="1000+">
-																		1000+ employees
-																	</SelectItem>
+																	{companySizes.map((size) => (
+																		<SelectItem key={size} value={size}>
+																			{size} employees
+																		</SelectItem>
+																	))}
 																</SelectContent>
 															</Select>
 															<FormMessage />
 														</FormItem>
 													)}
 												/>
+
+												<FormField
+													control={form.control}
+													name="seats"
+													render={({ field }) => (
+														<FormItem>
+															<FormLabel>
+																Seats Needed{" "}
+																<span className="text-destructive">*</span>
+															</FormLabel>
+															<Select
+																onValueChange={field.onChange}
+																value={field.value ?? ""}
+															>
+																<FormControl>
+																	<SelectTrigger className="w-full bg-background h-11">
+																		<SelectValue placeholder="Select seats" />
+																	</SelectTrigger>
+																</FormControl>
+																<SelectContent>
+																	{ENTERPRISE_CONTACT_SEATS.map((seats) => (
+																		<SelectItem key={seats} value={seats}>
+																			{seats} seats
+																		</SelectItem>
+																	))}
+																</SelectContent>
+															</Select>
+															<FormDescription>
+																People on your team who sign in to LLM Gateway,
+																not your end users.
+															</FormDescription>
+															<FormMessage />
+														</FormItem>
+													)}
+												/>
 											</div>
 
-											{isNonEnterpriseSize && (
-												<div className="flex gap-3 rounded-xl border border-border bg-muted/40 p-4">
-													<Info className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
-													<div className="space-y-2 text-sm">
-														<p className="font-medium">
-															Teams of 1-5 don't need Enterprise
-														</p>
-														<p className="text-muted-foreground">
-															You can use LLM Gateway for free — no need to go
-															through Enterprise. Enterprise is usually priced
-															from {MARKETING_STATS.enterpriseSmallTeamPrice} a
-															year for small teams, and from{" "}
-															{MARKETING_STATS.enterpriseTeamPrice} a year for
-															bigger teams.
-														</p>
-														<Button asChild size="sm">
-															<AuthLink href="/signup">
-																Get started for free
-																<ArrowRight className="ml-2 h-4 w-4" />
-															</AuthLink>
-														</Button>
-													</div>
-												</div>
+											<FormField
+												control={form.control}
+												name="needs"
+												render={({ field }) => (
+													<FormItem>
+														<FormLabel>
+															What are you looking for?{" "}
+															<span className="text-destructive">*</span>
+														</FormLabel>
+														<FormControl>
+															<div
+																role="group"
+																className="grid gap-2 sm:grid-cols-2"
+															>
+																{ENTERPRISE_CONTACT_NEEDS.map((need) => {
+																	const selected = field.value.includes(need);
+																	return (
+																		<button
+																			key={need}
+																			type="button"
+																			aria-pressed={selected}
+																			onClick={() =>
+																				field.onChange(
+																					selected
+																						? field.value.filter(
+																								(value) => value !== need,
+																							)
+																						: [...field.value, need],
+																				)
+																			}
+																			className={cn(
+																				"flex min-h-11 items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-sm transition-colors",
+																				selected
+																					? "border-primary bg-primary/5"
+																					: "border-border bg-background hover:border-foreground/30",
+																			)}
+																		>
+																			<span
+																				className={cn(
+																					"flex h-4 w-4 shrink-0 items-center justify-center rounded border",
+																					selected
+																						? "border-primary bg-primary text-primary-foreground"
+																						: "border-muted-foreground/40",
+																				)}
+																			>
+																				{selected && (
+																					<Check className="h-3 w-3" />
+																				)}
+																			</span>
+																			{
+																				ENTERPRISE_CONTACT_NEED_DETAILS[need]
+																					.label
+																			}
+																		</button>
+																	);
+																})}
+															</div>
+														</FormControl>
+														<FormMessage />
+													</FormItem>
+												)}
+											/>
+
+											{freePlanReason && (
+												<FreePlanNotice
+													reason={freePlanReason}
+													needs={form.watch("needs")}
+												/>
 											)}
+
+											{!freePlanReason &&
+												form.watch("needs").includes("resell") && (
+													<div className="flex gap-3 rounded-xl border border-border bg-muted/40 p-4">
+														<Info className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
+														<div className="space-y-1 text-sm">
+															<p className="font-medium">
+																Reselling needs our written permission
+															</p>
+															<p className="text-muted-foreground">
+																Our{" "}
+																<Link
+																	href="/legal/terms"
+																	className="whitespace-nowrap font-medium text-foreground underline underline-offset-4"
+																>
+																	terms of use
+																</Link>{" "}
+																don't allow reselling, sublicensing, or
+																redistributing LLM Gateway without our prior
+																written permission. Book a call and we'll go
+																through your setup.
+															</p>
+														</div>
+													</div>
+												)}
 
 											<FormField
 												control={form.control}
@@ -352,7 +527,7 @@ export function ContactFormEnterprise() {
 												<Button
 													type="submit"
 													size="lg"
-													disabled={isSubmitting || isNonEnterpriseSize}
+													disabled={isSubmitting || freePlanReason !== null}
 													className="w-full sm:w-auto min-w-[180px]"
 												>
 													{isSubmitting ? (

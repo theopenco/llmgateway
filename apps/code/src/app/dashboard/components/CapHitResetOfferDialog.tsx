@@ -161,7 +161,7 @@ export default function CapHitResetOfferDialog({
 		>
 			<DialogContent
 				data-testid="cap-hit-offer-dialog"
-				className="overflow-hidden border-dashed border-stone-400/70 dark:border-stone-600/70"
+				className="overflow-x-hidden border-dashed border-stone-400/70 dark:border-stone-600/70"
 			>
 				{/* Inked border-control stamp, slammed into the corner on open */}
 				<motion.div
@@ -180,7 +180,7 @@ export default function CapHitResetOfferDialog({
 				</motion.div>
 
 				<DialogHeader>
-					<div className="font-mono text-[10px] uppercase tracking-[0.35em] text-stone-500 dark:text-stone-400">
+					<div className="pr-16 font-mono text-[10px] uppercase tracking-[0.35em] text-stone-500 dark:text-stone-400">
 						DevPass Border Control · Premium Allowance
 					</div>
 					<DialogTitle className="pr-16 text-balance">
@@ -196,7 +196,7 @@ export default function CapHitResetOfferDialog({
 							: `A $${price} Reset Pass restores the full allowance instantly — one click on your saved card, no waiting.`}
 					</DialogDescription>
 				</DialogHeader>
-				<DialogFooter className="gap-2 sm:gap-0">
+				<DialogFooter>
 					<Button
 						variant="ghost"
 						onClick={dismiss}

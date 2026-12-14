@@ -393,10 +393,10 @@ export function RecentLogs({
 				shouldUseInitialData && initialData
 					? {
 							pages: [initialData],
-							pageParams: [undefined],
+							pageParams: [""],
 						}
 					: undefined,
-			initialPageParam: undefined,
+			initialPageParam: "",
 			refetchOnWindowFocus: false,
 			staleTime: 5 * 60 * 1000, // 5 minutes to prevent unnecessary refetches
 			getNextPageParam: (lastPage) => {

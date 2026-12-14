@@ -86,6 +86,7 @@ function makeSessionApiKey(models?: string[]): GatewayApiKey {
 		tokenMasked: "euck_token•••••",
 		description: "Embedded end-user: customer-1",
 		status: "active",
+		deactivatedByRole: null,
 		keyType: "end_user_customer",
 		kind: "regular",
 		endCustomerWalletId: "wallet-1",

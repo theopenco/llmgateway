@@ -34,6 +34,7 @@ export async function getEffectiveProviders(): Promise<ProviderDefinition[]> {
 			gdpr: providerClaim.gdpr,
 			soc2: providerClaim.soc2,
 			iso27001: providerClaim.iso27001,
+			hipaa: providerClaim.hipaa,
 		})
 		.from(providerClaim)
 		.where(eq(providerClaim.status, "active"));
@@ -76,6 +77,7 @@ export async function getEffectiveProviders(): Promise<ProviderDefinition[]> {
 					gdpr: claim.gdpr,
 					soc2: claim.soc2 === 1 || claim.soc2 === 2 ? claim.soc2 : null,
 					iso27001: claim.iso27001,
+					hipaa: claim.hipaa,
 				},
 			})),
 	];

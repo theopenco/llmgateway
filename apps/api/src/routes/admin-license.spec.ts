@@ -4,6 +4,7 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, tables } from "@llmgateway/db";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 
 const originalAdminEmails = process.env.ADMIN_FULL_ACCESS_EMAILS;
 const originalNodeEnv = process.env.NODE_ENV;
@@ -64,6 +65,7 @@ describe("admin Enterprise license", () => {
 			maxSeats: null,
 			seatsUsed: 1,
 			seatsRemaining: null,
+			features: [...ENTERPRISE_FEATURES],
 		});
 	});
 
@@ -84,6 +86,7 @@ describe("admin Enterprise license", () => {
 		expect(await statusResponse.json()).toMatchObject({
 			status: "missing",
 			enterpriseEnabled: false,
+			features: [],
 		});
 
 		const adminResponse = await app.request("/admin/organizations", {

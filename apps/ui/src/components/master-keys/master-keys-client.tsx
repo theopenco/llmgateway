@@ -9,6 +9,7 @@ import { MasterKeysList } from "@/components/master-keys/master-keys-list";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
 import { Button } from "@/lib/components/button";
 import { Card, CardContent, CardHeader } from "@/lib/components/card";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 export function MasterKeysClient() {
@@ -17,7 +18,10 @@ export function MasterKeysClient() {
 	const { selectedOrganization } = useDashboardNavigation();
 	const api = useApi();
 
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"master_keys",
+	);
 
 	const { data } = api.useQuery(
 		"get",

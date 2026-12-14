@@ -377,7 +377,7 @@ function CancelFlow({
 								</div>
 							)}
 
-							<DialogFooter className="gap-2 sm:gap-0">
+							<DialogFooter>
 								<Button
 									variant="ghost"
 									onClick={() => onOpenChange(false)}
@@ -573,7 +573,7 @@ function CancelFlow({
 								</div>
 							</div>
 
-							<DialogFooter className="gap-2 sm:gap-0">
+							<DialogFooter>
 								<Button
 									variant="ghost"
 									onClick={declineOffer}
@@ -593,7 +593,7 @@ function CancelFlow({
 									REASON NOTED · {option.label.toUpperCase()}
 								</div>
 							)}
-							<DialogFooter className="gap-2 sm:gap-0">
+							<DialogFooter>
 								<Button
 									variant="outline"
 									onClick={() => onOpenChange(false)}

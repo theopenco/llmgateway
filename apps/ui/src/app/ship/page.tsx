@@ -161,7 +161,7 @@ export default function ShipPage() {
 									<div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground font-bold text-lg">
 										{step.number}
 									</div>
-									<div className="flex-1 space-y-2">
+									<div className="min-w-0 flex-1 space-y-2">
 										<h3 className="text-xl font-semibold">{step.title}</h3>
 										<p className="text-muted-foreground">{step.description}</p>
 										<pre className="mt-2 overflow-x-auto rounded-lg bg-background border p-4 text-sm">
@@ -187,7 +187,7 @@ export default function ShipPage() {
 							built in. Clone and customize.
 						</p>
 					</div>
-					<div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3 max-w-5xl mx-auto">
+					<div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 max-w-5xl mx-auto">
 						{templates.map((template) => (
 							<div
 								key={template.name}

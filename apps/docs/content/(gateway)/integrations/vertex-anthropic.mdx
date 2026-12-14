@@ -96,7 +96,7 @@ Keep the output handy — you'll paste it into LLM Gateway in the next steps.
 
 1. Click **Add** for **Vertex AI (Anthropic)**
 2. Paste the single-line service account JSON as the **API Key**
-3. Leave **Region** empty to use the recommended `global` endpoint, or set a specific region (e.g. `us-east5`) if you need data residency
+3. Leave **Region** on **Any region** so each request picks its deployment, or pin the key to `global`, `eu` or `europe-west1`. A pinned key serves only that region
 4. Click **Add Key**
 
 The project ID is extracted automatically from the service account JSON — no separate project field is needed.
@@ -161,6 +161,8 @@ This means:
 ## Available Regions
 
 LLM Gateway defaults to the **`global`** endpoint, which Anthropic recommends: requests are routed dynamically to whichever region has capacity, and there is no pricing premium.
+
+To run a request in the EU, add the region to the model: `vertex-anthropic/claude-opus-4-7:eu` (the `eu` multi-region) or `vertex-anthropic/claude-sonnet-4-6:europe-west1`. Each model lists the regions it supports and their prices on the [models page](https://llmgateway.io/models?provider=vertex-anthropic). Self-hosted deployments can point default traffic at any region below with `LLM_VERTEX_ANTHROPIC_REGION`.
 
 | Region            | Notes                                         |
 | ----------------- | --------------------------------------------- |

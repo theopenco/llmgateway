@@ -10,6 +10,7 @@ import { IamRulesEditor } from "@/components/iam/iam-rules-editor";
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
 import { useMyIamRules } from "@/hooks/useTeam";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { extractOrgAndProjectFromPath } from "@/lib/navigation-utils";
 
@@ -30,7 +31,10 @@ export function IamRulesClient({ apiKey }: IamRulesClientProps) {
 		[pathname],
 	);
 	const { selectedOrganization } = useDashboardNavigation();
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"access_control",
+	);
 
 	const queryClient = useQueryClient();
 	const api = useApi();

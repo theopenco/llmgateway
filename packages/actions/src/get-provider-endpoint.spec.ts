@@ -139,6 +139,17 @@ describe("getProviderEndpoint", () => {
 		expect(endpoint(false, "hy3")).toBe(`${base}/v1/chat/completions`);
 	});
 
+	it("routes AtlasCloud chat to its OpenAI-compatible endpoint", () => {
+		vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", "");
+		try {
+			expect(getProviderEndpoint("atlascloud", undefined, "xai/grok-4.5")).toBe(
+				"https://api.atlascloud.ai/v1/chat/completions",
+			);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("routes MiniMax image generation to the images endpoint", () => {
 		const endpoint = (imageGenerations: boolean, model: string) =>
 			getProviderEndpoint(
@@ -451,6 +462,34 @@ describe("getProviderEndpoint", () => {
 
 			expect(endpoint).toBe(
 				"https://aiplatform.googleapis.com/v1/projects/project-a/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent?key=AIzaSyExample",
+			);
+		});
+
+		it("uses the multi-region host for an env or credential `eu` region", () => {
+			process.env.LLM_GOOGLE_CLOUD_PROJECT = "project-a";
+			process.env.LLM_GOOGLE_VERTEX_REGION = "eu";
+			process.env.LLM_GOOGLE_VERTEX_TOKEN_TYPE = "oauth";
+
+			expect(
+				getProviderEndpoint("google-vertex", undefined, "gemini-2.5-pro"),
+			).toBe(
+				"https://aiplatform.eu.rep.googleapis.com/v1/projects/project-a/locations/eu/publishers/google/models/gemini-2.5-pro:generateContent",
+			);
+
+			delete process.env.LLM_GOOGLE_VERTEX_REGION;
+			expect(
+				getProviderEndpoint(
+					"google-vertex",
+					undefined,
+					"gemini-2.5-pro",
+					undefined,
+					false,
+					false,
+					false,
+					{ env_config: { project: "project-b", region: "eu" } },
+				),
+			).toBe(
+				"https://aiplatform.eu.rep.googleapis.com/v1/projects/project-b/locations/eu/publishers/google/models/gemini-2.5-pro:generateContent",
 			);
 		});
 

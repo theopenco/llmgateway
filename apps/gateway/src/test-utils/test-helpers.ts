@@ -2,7 +2,7 @@ import { processLogQueue } from "worker";
 
 import { RESPONSES_STORAGE_KEY_PREFIX } from "@/responses/tools/response-state.js";
 
-import { redisClient } from "@llmgateway/cache";
+import { redisClient, resetSwrLocalMirrorClaims } from "@llmgateway/cache";
 import { and, db, inArray, tables, eq, sql } from "@llmgateway/db";
 
 /** The organization's provider-facing safety identifier, as stored. */
@@ -43,6 +43,8 @@ export async function clearCache() {
 			await redisClient.unlink(...deletable);
 		}
 	} while (cursor !== "0");
+	// The mirrors are gone; let the next fetch re-prime them right away.
+	resetSwrLocalMirrorClaims();
 }
 
 /**

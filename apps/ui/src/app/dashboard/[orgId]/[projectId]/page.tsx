@@ -2,7 +2,7 @@ import { HydrationBoundary, dehydrate } from "@tanstack/react-query";
 import { redirect } from "next/navigation";
 
 import { DashboardClient } from "@/components/dashboard/dashboard-client";
-import { getOrganizations } from "@/lib/server-api";
+import { getOrganizations, getUserMe } from "@/lib/server-api";
 import { createServerQuery } from "@/lib/server-query";
 import { getTimeZonePreference } from "@/lib/timezone-server";
 
@@ -19,8 +19,24 @@ export default async function Dashboard({
 		to?: string;
 	}>;
 }) {
-	const { orgId, projectId } = await params;
-	const searchParamsData = searchParams ? await searchParams : {};
+	const [{ orgId, projectId }, orgsData, userData] = await Promise.all([
+		params,
+		getOrganizations(),
+		getUserMe(),
+	]);
+
+	const role = orgsData?.organizations?.find((o) => o.id === orgId)?.role;
+	if (role === "developer") {
+		redirect(`/dashboard/${orgId}/${projectId}/me`);
+	}
+
+	// Layouts can redirect in parallel. On a failed user lookup, leave
+	// activity to the client instead of streaming a potential 401.
+	if (!userData?.user) {
+		return <DashboardClient />;
+	}
+
+	const searchParamsData = await searchParams;
 
 	// Bucket and default the range in the user's display zone, the same key the
 	// client query builds, so it picks up this prefetch instead of refetching.
@@ -28,8 +44,6 @@ export default async function Dashboard({
 	const defaults = thisWeekDayKeyRange(new Date(), timeZone);
 	const fromParam = searchParamsData?.from ?? defaults.from;
 	const toParam = searchParamsData?.to ?? defaults.to;
-
-	const orgsDataPromise = getOrganizations();
 
 	// Not awaited: the page renders its loading state immediately and the
 	// activity data streams in, instead of holding back the first paint.
@@ -46,14 +60,6 @@ export default async function Dashboard({
 			},
 		}),
 	);
-
-	// Project-scoped "developer" members don't get the project-wide dashboard —
-	// send them to their personal usage view.
-	const orgsData = await orgsDataPromise;
-	const role = orgsData?.organizations?.find((o) => o.id === orgId)?.role;
-	if (role === "developer") {
-		redirect(`/dashboard/${orgId}/${projectId}/me`);
-	}
 
 	// A failed server request reaches the browser as an error; retry once there
 	// with the client's own fetch, as the old null fallback did.

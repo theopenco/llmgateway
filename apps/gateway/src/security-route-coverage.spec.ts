@@ -36,7 +36,6 @@ const readRoutes = [
 	"GET /v1/key",
 	"GET /v1/credits",
 	"GET /v1/models",
-	"GET /v1/responses/:response_id",
 	"GET /v1/videos/:video_id",
 	"GET /v1/videos/:video_id/content",
 	"GET /v1/videos/logs/:log_id/content",
@@ -58,6 +57,30 @@ const batchRoutes = [
 	"POST /v1/batches",
 	"GET /v1/batches/:batch_id",
 	"POST /v1/batches/:batch_id/cancel",
+];
+// Stored Responses state: key-authenticated (regular keys, IP rules) and
+// scoped to the key's project.
+const storedResponseRoutes = [
+	"GET /v1/responses/:response_id",
+	"GET /v1/responses/:response_id/input_items",
+	"DELETE /v1/responses/:response_id",
+	"POST /v1/responses/:response_id/cancel",
+];
+// Conversations: stored Responses state with the same boundary.
+const conversationRoutes = [
+	"POST /v1/conversations",
+	"GET /v1/conversations/:conversation_id",
+	"POST /v1/conversations/:conversation_id",
+	"DELETE /v1/conversations/:conversation_id",
+	"GET /v1/conversations/:conversation_id/items",
+	"POST /v1/conversations/:conversation_id/items",
+	"GET /v1/conversations/:conversation_id/items/:item_id",
+	"DELETE /v1/conversations/:conversation_id/items/:item_id",
+];
+const keyScopedRoutes = [
+	...batchRoutes,
+	...storedResponseRoutes,
+	...conversationRoutes,
 ];
 const headers = {
 	Authorization: "Bearer security-coverage-token",
@@ -92,13 +115,13 @@ describe("complete gateway route inventory", () => {
 		const classified = [
 			...publicRoutes,
 			...readRoutes,
-			...batchRoutes,
+			...keyScopedRoutes,
 			...internalInferenceRoutes,
 			...inferencePaths.map((route) => `POST ${route.path}`),
 			"ALL /mcp",
 		].sort();
 		expect(actual).toEqual(classified);
-		expect(actual).toHaveLength(61);
+		expect(actual).toHaveLength(72);
 	});
 
 	test("tracks the separate realtime upgrade and internal-only metrics router", () => {
@@ -265,12 +288,25 @@ describe("all inference path security boundaries", () => {
 		},
 	);
 
-	function batchRequest(route: string, authenticated = true) {
+	function keyScopedRequest(route: string, authenticated = true) {
 		const [method, template] = route.split(" ");
 		const path = template
 			.replace(":file_id", "file-missing")
-			.replace(":batch_id", "batch_missing");
+			.replace(":batch_id", "batch_missing")
+			.replace(":response_id", "resp_missing")
+			.replace(":conversation_id", "conv_missing")
+			.replace(":item_id", "msg_missing");
 		const auth = authenticated ? headers : {};
+		if (method === "POST" && template.startsWith("/v1/conversations")) {
+			return app.request(path, {
+				method,
+				headers: { ...auth, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					metadata: {},
+					items: [{ role: "user", content: "Security fixture" }],
+				}),
+			});
+		}
 		if (route === "POST /v1/files") {
 			const form = new FormData();
 			form.append("purpose", "batch");
@@ -291,23 +327,45 @@ describe("all inference path security boundaries", () => {
 		return app.request(path, { method, headers: auth });
 	}
 
-	test.each(batchRoutes)("%s rejects missing credentials", async (route) => {
-		const response = await batchRequest(route, false);
-		expect(response.status, await response.text()).toBe(401);
+	test.each(keyScopedRoutes)(
+		"%s rejects missing credentials",
+		async (route) => {
+			const response = await keyScopedRequest(route, false);
+			expect(response.status, await response.text()).toBe(401);
+			expect(upstreamCalls).toBe(0);
+		},
+	);
+
+	test("POST /v1/conversations accepts a body-less create for the key's project", async () => {
+		const created = await app.request("/v1/conversations", {
+			method: "POST",
+			headers,
+		});
+		const body = (await created.json()) as { id: string };
+		expect(created.status, JSON.stringify(body)).toBe(200);
+		const read = await app.request(`/v1/conversations/${body.id}`, {
+			headers,
+		});
+		expect(read.status).toBe(200);
+		const deleted = await app.request(`/v1/conversations/${body.id}`, {
+			method: "DELETE",
+			headers,
+		});
+		expect(deleted.status).toBe(200);
 		expect(upstreamCalls).toBe(0);
 	});
 
 	describe.each(["key", "member", "team"] as const)(
-		"%s trusted-IP boundary for batch management",
+		"%s trusted-IP boundary for batch and stored-response management",
 		(scope) => {
-			test.each(batchRoutes)(
+			test.each(keyScopedRoutes)(
 				"%s denies a caller outside the configured CIDRs",
 				async (route) => {
 					await installIamRule(scope, {
 						ruleType: "allow_ip_cidrs",
 						ruleValue: { ipCidrs: ["192.0.2.0/24"] },
 					});
-					const response = await batchRequest(route);
+					const response = await keyScopedRequest(route);
 					expect(response.status, await response.text()).toBe(403);
 					expect(upstreamCalls).toBe(0);
 				},

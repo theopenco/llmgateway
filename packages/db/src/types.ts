@@ -207,6 +207,8 @@ type SerializedOrganizationBase = Omit<
 	| "providerAccessRestriction"
 	// Served by GET /orgs/{id}/compliance-alerts.
 	| "complianceAlertSettings"
+	// Served by GET /sso/auto-join-domain as the effective `trusted` state.
+	| "ssoAutoJoinVerifiedDomain"
 	| "devPlanBillingCycleStart"
 	| "devPlanPremiumWeekStart"
 	| "devPlanDayStart"
@@ -231,6 +233,8 @@ type SerializedOrganizationBase = Omit<
 	// Internal abuse-review state, surfaced in the admin dashboard only. The
 	// enforcement messages on top-up and inference already explain the block.
 	| "riskFlagged"
+	// GET /orgs returns the effective list instead.
+	| "enterpriseFeatures"
 > & {
 	createdAt: string;
 	updatedAt: string;
@@ -288,7 +292,12 @@ export type SerializedOrganization = Omit<
 		Pick<SerializedOrganizationBase, keyof typeof organizationBillingFields>
 	>;
 
-export type SerializedProject = Omit<Project, "createdAt" | "updatedAt"> & {
+// `sharedSessions` is read and written through its own endpoints, so the
+// project responses do not declare it.
+export type SerializedProject = Omit<
+	Project,
+	"createdAt" | "updatedAt" | "sharedSessions"
+> & {
 	createdAt: string;
 	updatedAt: string;
 };

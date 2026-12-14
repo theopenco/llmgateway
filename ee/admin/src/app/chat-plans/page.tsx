@@ -459,7 +459,7 @@ export default async function ChatPlansPage({
 							<Wallet className="h-3.5 w-3.5" />
 							Gross MRR
 						</div>
-						<div className="mt-2 flex items-baseline gap-2">
+						<div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
 							<span className="text-2xl font-semibold tabular-nums">
 								{currencyFormatter.format(kpis.grossMrr)}
 							</span>
@@ -565,7 +565,7 @@ export default async function ChatPlansPage({
 							)}
 							Cycle margin
 						</div>
-						<div className="mt-2 flex items-baseline gap-2">
+						<div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
 							<span
 								className={cn(
 									"text-2xl font-semibold tabular-nums",

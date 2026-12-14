@@ -9,6 +9,8 @@ import * as emailUtils from "@/utils/email.js";
 
 import {
 	encryptProviderKeyForStorage,
+	IMAGE_URL_PROBE,
+	INLINE_IMAGE_PROBE,
 	readProviderKey,
 	openAirsideInference,
 	signAirsideInferenceResponse,
@@ -31,6 +33,8 @@ import {
 	type ToolChoiceMode,
 	type WebSearchFormat,
 } from "@llmgateway/models";
+
+import type { ProviderModelVerificationCheck } from "@llmgateway/db";
 
 // Website verification resolves a real TXT record; the zone under test is
 // this map. An unlisted name behaves like NXDOMAIN, which is what an
@@ -156,6 +160,7 @@ async function passPreflight(
 				label: "Message content compatibility",
 				status: "passed",
 			},
+			{ id: "post_quantum_tls", label: "Post-quantum TLS", status: "passed" },
 		],
 		status: "passed",
 		completedAt: new Date(),
@@ -229,7 +234,7 @@ async function createModel(
 	overrides: Record<string, unknown> = {},
 	verifiedPromptCaching?: boolean,
 ) {
-	const { providerApiKey, ...metadata } = overrides;
+	const { providerApiKey, proofChecks, ...metadata } = overrides;
 	const body: Record<string, unknown> = {
 		providerCompanyId,
 		providerId: "mistral",
@@ -297,6 +302,12 @@ async function createModel(
 				label: "Message content compatibility",
 				status: "passed" as const,
 			},
+			{
+				id: "post_quantum_tls",
+				label: "Post-quantum TLS",
+				status: "passed" as const,
+			},
+			...((proofChecks as ProviderModelVerificationCheck[] | undefined) ?? []),
 		],
 		status: "passed" as const,
 		completedAt: new Date(),
@@ -479,12 +490,15 @@ describe("airside provider portal", () => {
 		};
 		const oss = data.models.find((model) => model.id === "gpt-oss-20b");
 		expect(oss?.family).toBe("openai");
+		const groqOss = catalogueModels
+			.find((model) => model.id === "gpt-oss-20b")
+			?.providers.find((provider) => provider.providerId === "groq");
 		expect(oss?.prices).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
 					providerId: "groq",
-					inputPrice: "0.1e-6",
-					outputPrice: "0.5e-6",
+					inputPrice: groqOss?.inputPrice,
+					outputPrice: groqOss?.outputPrice,
 				}),
 			]),
 		);
@@ -828,7 +842,16 @@ describe("airside provider portal", () => {
 			gdpr: null,
 			soc2: 1,
 			iso27001: false,
+			hipaa: null,
 		});
+		expect((await facts()).dataPolicy.hipaa).toBeUndefined();
+
+		const hipaa = await patch({ hipaa: true });
+		expect(hipaa.status).toBe(200);
+		expect((await hipaa.json()).claim.profile.hipaa).toBe(true);
+		expect((await listed()).airsideProfile.compliance.hipaa).toBe(true);
+		expect((await facts()).dataPolicy.hipaa).toBe(true);
+		expect((await patch({ hipaa: null })).status).toBe(200);
 		expect((await facts()).dataPolicy).toMatchObject({
 			apiTraining: false,
 			gdpr: true,
@@ -872,6 +895,19 @@ describe("airside provider portal", () => {
 		);
 		expect(queued.status).toBe(400);
 		expect((await queued.json()).message).toContain("mistral-large-3");
+	});
+
+	it("rejects listings named after a virtual model alias", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+
+		const listed = await createModel(cookie, company.id, {
+			modelName: "deepseek-v4.1-flash-latest",
+		});
+		expect(listed.status).toBe(400);
+		expect((await listed.json()).message).toContain("deepseek-v4.1-flash-1017");
 	});
 
 	it("requires a verified email for company creation", async () => {
@@ -1165,7 +1201,13 @@ describe("airside provider portal", () => {
 		expect(legacyPassed.status).toBe(409);
 		await db
 			.update(tables.providerModelVerification)
-			.set({ target: { ...stored!.target, gatewayExecutionVersion: 1 } })
+			.set({
+				target: { ...stored!.target, gatewayExecutionVersion: 1 },
+				// Post-quantum TLS only warns for now, so a run without it lists.
+				checks: stored!.checks
+					.filter((check) => check.id !== "post_quantum_tls")
+					.map((check) => ({ ...check, status: "passed" as const })),
+			})
 			.where(eq(tables.providerModelVerification.id, stored!.id));
 		const created = await app.request(
 			"/airside/models",
@@ -1649,6 +1691,46 @@ describe("airside provider portal", () => {
 		});
 	});
 
+	it.each([
+		{ urlProbe: "failed" as const, declared: false, inlines: true },
+		{ urlProbe: "passed" as const, declared: false, inlines: false },
+		{ urlProbe: "passed" as const, declared: true, inlines: true },
+	])(
+		"registers inline images from the preflight (URL probe $urlProbe, declared $declared)",
+		async ({ urlProbe, declared, inlines }) => {
+			await setUserEmail("ops@mistral.ai");
+			const company = await createCompany(cookie);
+			await claimProvider(cookie, company.id);
+			await activateClaim();
+			const created = await createModel(cookie, company.id, {
+				vision: true,
+				requiresBase64Images: declared,
+				proofChecks: [
+					{
+						id: "vision",
+						label: "Vision input",
+						status: "passed",
+						probes: [
+							{ label: INLINE_IMAGE_PROBE, status: "passed" },
+							{ label: IMAGE_URL_PROBE, status: urlProbe },
+						],
+					},
+				],
+			});
+			expect(created.status).toBe(201);
+			const { model } = await created.json();
+			expect(model.requiresBase64Images).toBe(inlines);
+
+			// The carrier can turn it off after a run that proved image URLs.
+			const patched = await app.request(
+				`/airside/models/${model.id}`,
+				json(cookie, { requiresBase64Images: false }, "PATCH"),
+			);
+			expect(patched.status).toBe(200);
+			expect((await patched.json()).model.requiresBase64Images).toBe(false);
+		},
+	);
+
 	it("requires a passing preflight to widen a listing or relist it", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -1755,6 +1837,35 @@ describe("airside provider portal", () => {
 		expect((await blocked.json()).message).toContain(
 			"before you request a relist",
 		);
+	});
+
+	it("persists structured JSON, reasoning budget and web search edits", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const { model } = await (await createModel(cookie, company.id)).json();
+		const flags = {
+			jsonOutputSchema: true,
+			reasoningMaxTokens: true,
+			webSearch: true,
+		};
+		const patch = async () =>
+			await app.request(
+				`/airside/models/${model.id}`,
+				json(cookie, { reasoning: true, ...flags }, "PATCH"),
+			);
+
+		// Raising them is gated like any other capability.
+		expect((await patch()).status).toBe(409);
+		await passPreflight(model.id);
+		const res = await patch();
+		expect(res.status).toBe(200);
+		expect((await res.json()).model).toMatchObject(flags);
+		const row = await db.query.providerDraftModel.findFirst({
+			where: { id: { eq: model.id } },
+		});
+		expect(row).toMatchObject(flags);
 	});
 
 	it("lists a listing's preflight history without naming our reviewers", async () => {
@@ -1953,12 +2064,9 @@ describe("airside provider portal", () => {
 				"PATCH",
 			),
 		);
-		expect(verificationGated.status).toBe(200);
-		expect((await verificationGated.json()).model).toMatchObject({
-			jsonOutputSchema: false,
-			reasoningMaxTokens: false,
-			webSearch: false,
-		});
+		// Raised capabilities need a preflight instead of being dropped.
+		expect(verificationGated.status).toBe(409);
+		expect((await verificationGated.json()).message).toContain("Run preflight");
 
 		// A second filing can't be submitted while one is pending.
 		const doubleFiling = await app.request(
@@ -5061,7 +5169,7 @@ describe("airside provider portal", () => {
 		const { verification } = await queued.json();
 		expect(
 			verification.checks.map((check: { id: string }) => check.id),
-		).toEqual(["basic", "vision"]);
+		).toEqual(["basic", "vision", "post_quantum_tls"]);
 		const stored = await db.query.providerModelVerification.findFirst({
 			where: { id: { eq: verification.id } },
 		});
@@ -6101,6 +6209,7 @@ describe("airside provider portal", () => {
 				gdpr: null,
 				soc2: 0,
 				iso27001: null,
+				hipaa: null,
 			},
 			compliance: null,
 		});
@@ -6422,6 +6531,11 @@ describe("airside provider portal", () => {
 				checks: [
 					{ id: "basic", label: "Basic", status: "passed" },
 					{ id: "message_content", label: "Message content", status: "passed" },
+					{
+						id: "post_quantum_tls",
+						label: "Post-quantum TLS",
+						status: "passed",
+					},
 				],
 				completedAt: new Date(),
 			})
@@ -7226,6 +7340,18 @@ describe("airside provider portal", () => {
 			json(cookie, { email: "one-too-many@mistral.ai" }),
 		);
 		expect(overflow.status).toBe(400);
+
+		// Members see the pending count but not invitee emails.
+		const memberCrew = await app.request(
+			`/airside/companies/${company.id}/members`,
+			{ headers: { Cookie: teammateCookie } },
+		);
+		expect(memberCrew.status).toBe(200);
+		const memberCrewBody = await memberCrew.json();
+		expect(memberCrewBody.viewerRole).toBe("member");
+		expect(memberCrewBody.invites).toEqual([]);
+		expect(memberCrewBody.pendingInviteCount).toBe(7);
+		expect(JSON.stringify(memberCrewBody)).not.toContain("crew0@mistral.ai");
 
 		// Owners can revoke pending invites and remove members — not owners.
 		const crewNow = await app.request(

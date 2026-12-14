@@ -31,7 +31,7 @@ import {
 	userRegexError,
 } from "@llmgateway/guardrails";
 import { isDecisionModelRef } from "@llmgateway/models";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import {
 	canManageProject,
 	isOrganizationAdmin,
@@ -91,14 +91,9 @@ async function checkEnterpriseAccess(
 		});
 	}
 
-	if (
-		!hasOrganizationEnterpriseAccess(
-			userOrg.organization?.id,
-			userOrg.organization?.plan,
-		)
-	) {
+	if (!hasOrganizationEnterpriseFeature(userOrg.organization, "guardrails")) {
 		throw new HTTPException(403, {
-			message: "Guardrails require an enterprise plan",
+			message: "Guardrails are not included in your enterprise plan",
 		});
 	}
 

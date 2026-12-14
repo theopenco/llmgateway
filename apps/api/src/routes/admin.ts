@@ -22,8 +22,10 @@ import {
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import {
 	getContentFilterSettings,
+	getEuContentFilterSettings,
 	listContentFilterProviders,
 	setContentFilterSettings,
+	setEuContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
 import {
 	CREDIT_PURCHASE_BLOCK_SETTING_ID,
@@ -188,6 +190,8 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	contentFilterSettingsSchema,
+	euContentFilterSettingsInputSchema,
+	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
 	getPlanClass,
@@ -209,9 +213,13 @@ import {
 	renderFooterText,
 	signUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
+import {
+	ENTERPRISE_FEATURES,
+	normalizeEnterpriseFeatures,
+} from "@llmgateway/shared/enterprise-features";
 
 import type { ServerTypes } from "@/vars.js";
-import type { SystemBanner } from "@llmgateway/shared";
+import type { ContentFilterSettings, SystemBanner } from "@llmgateway/shared";
 
 function escapeHtml(text: string): string {
 	const htmlEscapeMap: Record<string, string> = {
@@ -275,44 +283,52 @@ admin.use("/*", adminMiddleware);
 
 // Token counts split by billed token type, plus the cost each type accounts for.
 // Spliced into every admin stats payload so the dashboard can explain a cost
-// figure rather than only showing the lump sum. The three costs are slices of
+// figure rather than only showing the lump sum. The four costs are slices of
 // the row's total cost and do not have to add up to it: per-request, image,
-// audio, video and cache-write charges live outside this breakdown.
+// audio and video charges live outside this breakdown.
 const tokenBreakdownShape = {
 	inputTokens: z.number(),
 	cachedTokens: z.number(),
+	cacheWriteTokens: z.number(),
 	outputTokens: z.number(),
 	inputCost: z.number(),
 	cachedInputCost: z.number(),
+	cacheWriteInputCost: z.number(),
 	outputCost: z.number(),
 };
 
 interface TokenBreakdown {
 	inputTokens: number;
 	cachedTokens: number;
+	cacheWriteTokens: number;
 	outputTokens: number;
 	inputCost: number;
 	cachedInputCost: number;
+	cacheWriteInputCost: number;
 	outputCost: number;
 }
 
 const EMPTY_TOKEN_BREAKDOWN: TokenBreakdown = {
 	inputTokens: 0,
 	cachedTokens: 0,
+	cacheWriteTokens: 0,
 	outputTokens: 0,
 	inputCost: 0,
 	cachedInputCost: 0,
+	cacheWriteInputCost: 0,
 	outputCost: 0,
 };
 
-// The history tables all expose the same six breakdown columns, so both the
+// The history tables all expose the same eight breakdown columns, so both the
 // per-row select list and the mapping back onto the API shape are shared.
 function tokenBreakdownSums(table: {
 	totalInputTokens: AnyColumn;
 	totalCachedTokens: AnyColumn;
+	totalCacheWriteTokens: AnyColumn;
 	totalOutputTokens: AnyColumn;
 	totalInputCost: AnyColumn;
 	totalCachedInputCost: AnyColumn;
+	totalCacheWriteInputCost: AnyColumn;
 	totalOutputCost: AnyColumn;
 }) {
 	return {
@@ -323,6 +339,10 @@ function tokenBreakdownSums(table: {
 		cachedTokens:
 			sql<number>`COALESCE(SUM(CAST(${table.totalCachedTokens} AS NUMERIC)), 0)`.as(
 				"cached_tokens",
+			),
+		cacheWriteTokens:
+			sql<number>`COALESCE(SUM(CAST(${table.totalCacheWriteTokens} AS NUMERIC)), 0)`.as(
+				"cache_write_tokens",
 			),
 		outputTokens:
 			sql<number>`COALESCE(SUM(CAST(${table.totalOutputTokens} AS NUMERIC)), 0)`.as(
@@ -335,6 +355,10 @@ function tokenBreakdownSums(table: {
 		cachedInputCost:
 			sql<number>`COALESCE(SUM(cast(${table.totalCachedInputCost} as double precision)), 0)`.as(
 				"cached_input_cost",
+			),
+		cacheWriteInputCost:
+			sql<number>`COALESCE(SUM(cast(${table.totalCacheWriteInputCost} as double precision)), 0)`.as(
+				"cache_write_input_cost",
 			),
 		outputCost:
 			sql<number>`COALESCE(SUM(cast(${table.totalOutputCost} as double precision)), 0)`.as(
@@ -354,6 +378,9 @@ function tokenBreakdownFromSub(sub: Record<keyof TokenBreakdown, SQLWrapper>) {
 		cachedTokens: sql<number>`COALESCE(${sub.cachedTokens}, 0)`.as(
 			"cached_tokens",
 		),
+		cacheWriteTokens: sql<number>`COALESCE(${sub.cacheWriteTokens}, 0)`.as(
+			"cache_write_tokens",
+		),
 		outputTokens: sql<number>`COALESCE(${sub.outputTokens}, 0)`.as(
 			"output_tokens",
 		),
@@ -361,6 +388,10 @@ function tokenBreakdownFromSub(sub: Record<keyof TokenBreakdown, SQLWrapper>) {
 		cachedInputCost: sql<number>`COALESCE(${sub.cachedInputCost}, 0)`.as(
 			"cached_input_cost",
 		),
+		cacheWriteInputCost:
+			sql<number>`COALESCE(${sub.cacheWriteInputCost}, 0)`.as(
+				"cache_write_input_cost",
+			),
 		outputCost: sql<number>`COALESCE(${sub.outputCost}, 0)`.as("output_cost"),
 	};
 }
@@ -378,6 +409,10 @@ function tokenBreakdownSubTotals(
 			sql<number>`COALESCE(SUM(COALESCE(${sub.cachedTokens}, 0)), 0)`.as(
 				"cached_tokens",
 			),
+		cacheWriteTokens:
+			sql<number>`COALESCE(SUM(COALESCE(${sub.cacheWriteTokens}, 0)), 0)`.as(
+				"cache_write_tokens",
+			),
 		outputTokens:
 			sql<number>`COALESCE(SUM(COALESCE(${sub.outputTokens}, 0)), 0)`.as(
 				"output_tokens",
@@ -389,6 +424,10 @@ function tokenBreakdownSubTotals(
 		cachedInputCost:
 			sql<number>`COALESCE(SUM(COALESCE(cast(${sub.cachedInputCost} as double precision), 0)), 0)`.as(
 				"cached_input_cost",
+			),
+		cacheWriteInputCost:
+			sql<number>`COALESCE(SUM(COALESCE(cast(${sub.cacheWriteInputCost} as double precision), 0)), 0)`.as(
+				"cache_write_input_cost",
 			),
 		outputCost:
 			sql<number>`COALESCE(SUM(COALESCE(cast(${sub.outputCost} as double precision), 0)), 0)`.as(
@@ -403,9 +442,11 @@ function toTokenBreakdown(
 	return {
 		inputTokens: Number(row?.inputTokens ?? 0),
 		cachedTokens: Number(row?.cachedTokens ?? 0),
+		cacheWriteTokens: Number(row?.cacheWriteTokens ?? 0),
 		outputTokens: Number(row?.outputTokens ?? 0),
 		inputCost: Number(row?.inputCost ?? 0),
 		cachedInputCost: Number(row?.cachedInputCost ?? 0),
+		cacheWriteInputCost: Number(row?.cacheWriteInputCost ?? 0),
 		outputCost: Number(row?.outputCost ?? 0),
 	};
 }
@@ -417,9 +458,11 @@ function addTokenBreakdown(
 	const value = toTokenBreakdown(row);
 	target.inputTokens += value.inputTokens;
 	target.cachedTokens += value.cachedTokens;
+	target.cacheWriteTokens += value.cacheWriteTokens;
 	target.outputTokens += value.outputTokens;
 	target.inputCost += value.inputCost;
 	target.cachedInputCost += value.cachedInputCost;
+	target.cacheWriteInputCost += value.cacheWriteInputCost;
 	target.outputCost += value.outputCost;
 }
 
@@ -563,6 +606,8 @@ const organizationSchema = z.object({
 	apiKeyLimit: z.number().int().nullable().optional(),
 	// Manual project-limit override; null = use the plan default.
 	projectLimit: z.number().int().nullable().optional(),
+	// Enterprise features granted on the hosted service; null = none.
+	enterpriseFeatures: z.array(z.string()).nullable().optional(),
 	credits: z.string(),
 	totalCreditsAllTime: z.string().optional(),
 	// All-time DevPass + Chat Plan subscription payments, net of refunds.
@@ -3566,6 +3611,7 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -3678,6 +3724,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			seats: org.seats,
 			apiKeyLimit: org.apiKeyLimit,
 			projectLimit: org.projectLimit,
+			enterpriseFeatures: org.enterpriseFeatures,
 			credits: String(org.credits),
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
@@ -6547,6 +6594,79 @@ admin.openapi(updateCreditPurchaseBlock, async (c) => {
 	});
 });
 
+// --- Daily model verification scope ---
+
+const dailyVerificationScopeSchema = z
+	.object({
+		// Off: daily verification covers Airside listings only.
+		includeCatalogue: z.boolean(),
+	})
+	.openapi({});
+
+async function getDailyVerificationIncludesCatalogue(): Promise<boolean> {
+	const setting = await db.query.systemSetting.findFirst({
+		where: { id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID },
+	});
+	return setting?.enabled ?? false;
+}
+
+const getDailyVerificationScope = createRoute({
+	method: "get",
+	path: "/settings/daily-verification-scope",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+			description: "Which mappings the daily model verification covers.",
+		},
+	},
+});
+
+const updateDailyVerificationScope = createRoute({
+	method: "put",
+	path: "/settings/daily-verification-scope",
+	request: {
+		body: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: dailyVerificationScopeSchema },
+			},
+			description: "Updated daily model verification scope.",
+		},
+	},
+});
+
+admin.openapi(getDailyVerificationScope, async (c) => {
+	return c.json({
+		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
+	});
+});
+
+admin.openapi(updateDailyVerificationScope, async (c) => {
+	const { includeCatalogue } = c.req.valid("json");
+	await db
+		.insert(tables.systemSetting)
+		.values({
+			id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
+			enabled: includeCatalogue,
+		})
+		.onConflictDoUpdate({
+			target: tables.systemSetting.id,
+			set: { enabled: includeCatalogue, updatedAt: new Date() },
+		});
+	return c.json({
+		includeCatalogue: await getDailyVerificationIncludesCatalogue(),
+	});
+});
+
 // --- Tiered gateway content filter ---
 
 const contentFilterSettingsResponseSchema = z
@@ -6625,9 +6745,8 @@ const updateContentFilterSettingsRoute = createRoute({
 	},
 });
 
-admin.openapi(getContentFilterSettingsRoute, async (c) => {
-	const settings = await getContentFilterSettings();
-	return c.json({
+function contentFilterSettingsResponse(settings: ContentFilterSettings) {
+	return {
 		enabled: settings.enabled,
 		sampleRatePercent: settings.sampleRatePercent,
 		enforce: settings.enforce,
@@ -6646,7 +6765,13 @@ admin.openapi(getContentFilterSettingsRoute, async (c) => {
 			settings.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups: settings.preserveFlaggedGroups,
 		providers: listContentFilterProviders(settings),
-	});
+	};
+}
+
+admin.openapi(getContentFilterSettingsRoute, async (c) => {
+	return c.json(
+		contentFilterSettingsResponse(await getContentFilterSettings()),
+	);
 });
 
 admin.openapi(updateContentFilterSettingsRoute, async (c) => {
@@ -6663,26 +6788,57 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		preserveFlaggedGroups:
 			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
 	});
-	return c.json({
-		enabled: settings.enabled,
-		sampleRatePercent: settings.sampleRatePercent,
-		enforce: settings.enforce,
-		enforceSampleRatePercent: settings.enforceSampleRatePercent,
-		enforceEnterprise: settings.enforceEnterprise,
-		classifier: settings.classifier,
-		shadowClassifiers: settings.shadowClassifiers,
-		internalScope: settings.internalScope,
-		openaiScope: settings.openaiScope,
-		moderateImages: settings.moderateImages,
-		moderateEmbeddings: settings.moderateEmbeddings,
-		blockGroups: settings.blockGroups,
-		csamScoreThreshold: settings.csamScoreThreshold,
-		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
-		preserveFlaggedPayloadsEnterprise:
-			settings.preserveFlaggedPayloadsEnterprise,
-		preserveFlaggedGroups: settings.preserveFlaggedGroups,
-		providers: listContentFilterProviders(settings),
-	});
+	return c.json(contentFilterSettingsResponse(settings));
+});
+
+// The EU gateway's settings (`content_filter_eu`): internal classifier only,
+// so the classifier, shadows, image moderation and flagged payload copies are
+// fixed and not accepted here.
+const getEuContentFilterSettingsRoute = createRoute({
+	method: "get",
+	path: "/settings/content-filter/eu",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: contentFilterSettingsResponseSchema },
+			},
+			description:
+				"EU gateway content filter settings and every provider's enabled state.",
+		},
+	},
+});
+
+const updateEuContentFilterSettingsRoute = createRoute({
+	method: "put",
+	path: "/settings/content-filter/eu",
+	request: {
+		body: {
+			content: {
+				// Omitted fields keep the stored value.
+				"application/json": { schema: euContentFilterSettingsInputSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: contentFilterSettingsResponseSchema },
+			},
+			description: "Updated EU gateway content filter settings.",
+		},
+	},
+});
+
+admin.openapi(getEuContentFilterSettingsRoute, async (c) => {
+	return c.json(
+		contentFilterSettingsResponse(await getEuContentFilterSettings()),
+	);
+});
+
+admin.openapi(updateEuContentFilterSettingsRoute, async (c) => {
+	const settings = await setEuContentFilterSettings(c.req.valid("json"));
+	return c.json(contentFilterSettingsResponse(settings));
 });
 
 // --- Signup Country Blocking ---
@@ -8674,6 +8830,10 @@ admin.openapi(getModelDetail, async (c) => {
 					sql<number>`SUM(CAST(${projectHourlyModelStats.cachedTokens} AS NUMERIC))`.as(
 						"cached_tokens",
 					),
+				cacheWriteTokens:
+					sql<number>`SUM(CAST(${projectHourlyModelStats.cacheWriteTokens} AS NUMERIC))`.as(
+						"cache_write_tokens",
+					),
 				outputTokens:
 					sql<number>`SUM(CAST(${projectHourlyModelStats.outputTokens} AS NUMERIC))`.as(
 						"output_tokens",
@@ -8685,6 +8845,10 @@ admin.openapi(getModelDetail, async (c) => {
 				cachedInputCost:
 					sql<number>`SUM(cast(${projectHourlyModelStats.cachedInputCost} as double precision))`.as(
 						"cached_input_cost",
+					),
+				cacheWriteInputCost:
+					sql<number>`SUM(cast(${projectHourlyModelStats.cacheWriteInputCost} as double precision))`.as(
+						"cache_write_input_cost",
 					),
 				outputCost:
 					sql<number>`SUM(cast(${projectHourlyModelStats.outputCost} as double precision))`.as(
@@ -9314,6 +9478,12 @@ const enterpriseDealBodySchema = z.object({
 	comment: z.string().trim().max(2000).optional(),
 });
 
+// `card` deals are recorded by the Stripe invoice webhook, never by hand, but
+// editing one (e.g. fixing its comment) must be able to keep that channel.
+const enterpriseDealUpdateBodySchema = enterpriseDealBodySchema.extend({
+	paymentMethod: z.enum([...enterprisePaymentMethods, "card"]),
+});
+
 function parseEnterpriseTransactionDate(transactionDate?: string) {
 	return transactionDate
 		? new Date(`${transactionDate}T00:00:00.000Z`)
@@ -9419,7 +9589,7 @@ const updateEnterpriseDealRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: enterpriseDealBodySchema,
+					schema: enterpriseDealUpdateBodySchema,
 				},
 			},
 		},
@@ -9445,6 +9615,24 @@ admin.openapi(updateEnterpriseDealRoute, async (c) => {
 	const { amount, paymentMethod, transactionDate, externalReference, comment } =
 		c.req.valid("json");
 	const createdAt = parseEnterpriseTransactionDate(transactionDate);
+
+	// Only a deal the Stripe webhook booked as `card` may stay `card`; a manual
+	// deal cannot be relabelled as a Stripe card payment.
+	if (paymentMethod === "card") {
+		const existing = await db.query.transaction.findFirst({
+			where: {
+				id: { eq: transactionId },
+				organizationId: { eq: orgId },
+				type: { eq: "enterprise_license_fee" },
+			},
+			columns: { paymentMethod: true },
+		});
+		if (existing && existing.paymentMethod !== "card") {
+			throw new HTTPException(400, {
+				message: "Only Stripe-paid enterprise deals can use the card method",
+			});
+		}
+	}
 
 	const [updatedDeal] = await db
 		.update(tables.transaction)
@@ -9750,6 +9938,10 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: planTermDateSchema,
 						trialEndDate: planTermDateSchema,
+						// Enterprise features granted on the hosted service. Omitted leaves
+						// them unchanged; promoting to enterprise without a list grants every
+						// current feature.
+						enterpriseFeatures: z.array(z.enum(ENTERPRISE_FEATURES)).optional(),
 					}),
 				},
 			},
@@ -9774,6 +9966,7 @@ const manageOrganizationRoute = createRoute({
 						isTrialActive: z.boolean(),
 						trialStartDate: z.string().nullable(),
 						trialEndDate: z.string().nullable(),
+						enterpriseFeatures: z.array(z.string()).nullable(),
 					}),
 				},
 			},
@@ -9809,6 +10002,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate,
 		trialEndDate,
+		enterpriseFeatures,
 	} = c.req.valid("json");
 
 	const org = await db.query.organization.findFirst({
@@ -9861,10 +10055,26 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		});
 	}
 
+	let nextEnterpriseFeatures: string[] | undefined;
+	// Locks the row and returns it as this save found it, so the audit diff stays
+	// exact when two admins save the same organization at once.
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
-	): Promise<void> => {
-		await executor
+		tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+	): Promise<typeof tables.organization.$inferSelect> => {
+		const [locked] = await tx
+			.select()
+			.from(tables.organization)
+			.where(eq(tables.organization.id, orgId))
+			.for("update");
+		// Promotion without a list grants every current feature; decided on the
+		// locked row so a concurrent promotion's list is kept.
+		nextEnterpriseFeatures =
+			enterpriseFeatures !== undefined
+				? normalizeEnterpriseFeatures(enterpriseFeatures)
+				: plan === "enterprise" && (locked ?? org).plan !== "enterprise"
+					? [...ENTERPRISE_FEATURES]
+					: undefined;
+		await tx
 			.update(tables.organization)
 			.set({
 				name,
@@ -9881,21 +10091,85 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				isTrialActive,
 				trialStartDate: trialStartsAt,
 				trialEndDate: trialEndsAt,
+				enterpriseFeatures: nextEnterpriseFeatures,
 			})
 			.where(eq(tables.organization.id, orgId));
+		return locked ?? org;
 	};
 
+	let previous: typeof tables.organization.$inferSelect;
 	try {
-		if (plan === "enterprise" && org.plan !== "enterprise") {
-			await withEnterpriseSeatsForPromotion(orgId, updateOrganization);
-		} else {
-			await updateOrganization(db);
-		}
+		previous =
+			plan === "enterprise" && org.plan !== "enterprise"
+				? await withEnterpriseSeatsForPromotion(orgId, updateOrganization)
+				: await db.transaction(updateOrganization);
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {
 			throw new HTTPException(409, { message: error.message });
 		}
 		throw error;
+	}
+	// The gateway caches the org row; drop it so plan and feature changes apply.
+	await invalidateOrganizationsCache([orgId]);
+
+	// Only fields that actually changed; omitted (undefined) fields are untouched.
+	const changes: Record<string, { old: unknown; new: unknown }> = {};
+	const recordChange = (field: string, before: unknown, after: unknown) => {
+		if (after !== undefined && before !== after) {
+			changes[field] = { old: before, new: after };
+		}
+	};
+	const toIso = (date: Date | null) => date?.toISOString() ?? null;
+	recordChange("name", previous.name, name);
+	recordChange("plan", previous.plan, plan);
+	recordChange("seats", previous.seats, seats);
+	recordChange("apiKeyLimit", previous.apiKeyLimit, apiKeyLimit);
+	recordChange("projectLimit", previous.projectLimit, projectLimit);
+	recordChange(
+		"trustTierOverride",
+		previous.trustTierOverride,
+		trustTierOverride,
+	);
+	recordChange(
+		"contentFilterTierOverride",
+		previous.contentFilterTierOverride,
+		contentFilterTierOverride,
+	);
+	recordChange(
+		"contentFilterLogOnly",
+		previous.contentFilterLogOnly,
+		contentFilterLogOnly,
+	);
+	recordChange(
+		"planStartedAt",
+		toIso(previous.planStartedAt),
+		toIso(startedAt),
+	);
+	recordChange(
+		"planExpiresAt",
+		toIso(previous.planExpiresAt),
+		toIso(expiresAt),
+	);
+	recordChange("isTrialActive", previous.isTrialActive, isTrialActive);
+	recordChange(
+		"trialStartDate",
+		toIso(previous.trialStartDate),
+		toIso(trialStartsAt),
+	);
+	recordChange(
+		"trialEndDate",
+		toIso(previous.trialEndDate),
+		toIso(trialEndsAt),
+	);
+	if (
+		nextEnterpriseFeatures !== undefined &&
+		JSON.stringify(previous.enterpriseFeatures) !==
+			JSON.stringify(nextEnterpriseFeatures)
+	) {
+		changes.enterpriseFeatures = {
+			old: previous.enterpriseFeatures,
+			new: nextEnterpriseFeatures,
+		};
 	}
 
 	await logAuditEvent({
@@ -9904,38 +10178,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		action: "organization.manage",
 		resourceType: "organization",
 		resourceId: orgId,
-		metadata: {
-			previousName: org.name,
-			newName: name,
-			previousPlan: org.plan,
-			newPlan: plan,
-			previousSeats: org.seats,
-			newSeats: seats,
-			previousApiKeyLimit: org.apiKeyLimit,
-			newApiKeyLimit: apiKeyLimit,
-			previousProjectLimit: org.projectLimit,
-			previousTrustTierOverride: org.trustTierOverride,
-			newTrustTierOverride:
-				trustTierOverride === undefined
-					? org.trustTierOverride
-					: trustTierOverride,
-			previousContentFilterTierOverride: org.contentFilterTierOverride,
-			newContentFilterTierOverride:
-				contentFilterTierOverride === undefined
-					? org.contentFilterTierOverride
-					: contentFilterTierOverride,
-			previousContentFilterLogOnly: org.contentFilterLogOnly,
-			newContentFilterLogOnly: contentFilterLogOnly ?? org.contentFilterLogOnly,
-			newProjectLimit: projectLimit,
-			previousPlanExpiresAt: org.planExpiresAt?.toISOString() ?? null,
-			newPlanExpiresAt: expiresAt?.toISOString() ?? null,
-			previousPlanStartedAt: org.planStartedAt?.toISOString() ?? null,
-			newPlanStartedAt: startedAt?.toISOString() ?? null,
-			previousIsTrialActive: org.isTrialActive,
-			newIsTrialActive: isTrialActive,
-			previousTrialEndDate: org.trialEndDate?.toISOString() ?? null,
-			newTrialEndDate: trialEndsAt?.toISOString() ?? null,
-		},
+		metadata: { resourceName: name, changes },
 	});
 
 	return c.json({
@@ -9959,6 +10202,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		isTrialActive,
 		trialStartDate: trialStartsAt?.toISOString() ?? null,
 		trialEndDate: trialEndsAt?.toISOString() ?? null,
+		enterpriseFeatures: nextEnterpriseFeatures ?? previous.enterpriseFeatures,
 	});
 });
 
@@ -10142,11 +10386,13 @@ const blockOrganizationRoute = createRoute({
 					schema: z.object({
 						message: z.string(),
 						cancelledSubscriptionIds: z.array(z.string()),
+						alsoBlockedOrganizationIds: z.array(z.string()),
+						skippedOrganizationIds: z.array(z.string()),
 					}),
 				},
 			},
 			description:
-				"Organization blocked, subscriptions cancelled, access disabled.",
+				"Organization blocked, subscriptions cancelled, access disabled. Other organizations whose only members were blocked are blocked too, unless they hold credits.",
 		},
 		404: {
 			content: {
@@ -10175,6 +10421,112 @@ interface BlockOrganizationOutcome {
 	cancelledSubscriptionIds: string[];
 	memberCount: number;
 	deactivatedUserCount: number;
+	/** Other organizations blocked because only blocked members belong to them. */
+	alsoBlockedOrganizationIds: string[];
+	/** Such organizations left active because they still hold credits. */
+	skippedOrganizationIds: string[];
+}
+
+/**
+ * Blocks the other organizations that only blocked members belong to. The
+ * gateway gates API keys on organization status, not member status, so without
+ * this a blocked account's other solo organizations keep serving requests.
+ * Organizations with another member survive; ones that still hold credits are
+ * skipped and reported, like a direct block (see assertOrganizationDeletable).
+ */
+async function blockSoleMemberOrganizations(
+	blockedOrgId: string,
+	memberUserIds: string[],
+	adminUserId: string,
+	blockReason: string | null,
+): Promise<{
+	alsoBlockedOrganizationIds: string[];
+	skippedOrganizationIds: string[];
+}> {
+	const alsoBlockedOrganizationIds: string[] = [];
+	const skippedOrganizationIds: string[] = [];
+	if (memberUserIds.length === 0) {
+		return { alsoBlockedOrganizationIds, skippedOrganizationIds };
+	}
+
+	const memberships = await db.query.userOrganization.findMany({
+		where: { userId: { in: memberUserIds } },
+		columns: { organizationId: true },
+	});
+	const candidateOrgIds = [
+		...new Set(memberships.map((m) => m.organizationId)),
+	].filter((id) => id !== blockedOrgId);
+	if (candidateOrgIds.length === 0) {
+		return { alsoBlockedOrganizationIds, skippedOrganizationIds };
+	}
+
+	const blockedMembers = new Set(memberUserIds);
+	const candidateMemberships = await db.query.userOrganization.findMany({
+		where: { organizationId: { in: candidateOrgIds } },
+		columns: { organizationId: true, userId: true },
+	});
+	const sharedOrgIds = new Set(
+		candidateMemberships
+			.filter((m) => !blockedMembers.has(m.userId))
+			.map((m) => m.organizationId),
+	);
+	const soleOrgIds = candidateOrgIds.filter((id) => !sharedOrgIds.has(id));
+	if (soleOrgIds.length === 0) {
+		return { alsoBlockedOrganizationIds, skippedOrganizationIds };
+	}
+
+	const orgs = await db.query.organization.findMany({
+		where: { id: { in: soleOrgIds } },
+	});
+
+	for (const org of orgs) {
+		if (org.status === "deleted") {
+			continue;
+		}
+		if (!(Number(org.credits ?? "0") <= 0)) {
+			skippedOrganizationIds.push(org.id);
+			continue;
+		}
+
+		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
+
+		await db
+			.update(tables.organization)
+			.set({
+				status: "deleted",
+				blockReason,
+				...getCancelledOrganizationPlanState(),
+			})
+			.where(eq(tables.organization.id, org.id));
+
+		await invalidateOrganizationsCache([org.id]);
+
+		await logAuditEvent({
+			organizationId: org.id,
+			userId: adminUserId,
+			action: "organization.block",
+			resourceType: "organization",
+			resourceId: org.id,
+			metadata: {
+				resourceName: org.name,
+				previousStatus: org.status ?? "active",
+				blockReason,
+				cancelledSubscriptionIds,
+				blockedWithOrganizationId: blockedOrgId,
+				source: "admin",
+			},
+		});
+
+		alsoBlockedOrganizationIds.push(org.id);
+	}
+
+	if (skippedOrganizationIds.length > 0) {
+		logger.warn(
+			`Block of organization ${blockedOrgId} left organizations with credits active: ${skippedOrganizationIds.join(", ")}`,
+		);
+	}
+
+	return { alsoBlockedOrganizationIds, skippedOrganizationIds };
 }
 
 /**
@@ -10261,10 +10613,20 @@ async function blockOrganizationById(
 		},
 	});
 
+	const { alsoBlockedOrganizationIds, skippedOrganizationIds } =
+		await blockSoleMemberOrganizations(
+			orgId,
+			memberUserIds,
+			adminUserId,
+			blockReason,
+		);
+
 	return {
 		cancelledSubscriptionIds,
 		memberCount: memberUserIds.length,
 		deactivatedUserCount: memberUserIds.length,
+		alsoBlockedOrganizationIds,
+		skippedOrganizationIds,
 	};
 }
 
@@ -10273,15 +10635,26 @@ admin.openapi(blockOrganizationRoute, async (c) => {
 	const { orgId } = c.req.valid("param");
 	const { reason } = c.req.valid("json");
 
-	const { cancelledSubscriptionIds } = await blockOrganizationById(
-		orgId,
-		user!.id,
-		reason,
-	);
+	const {
+		cancelledSubscriptionIds,
+		alsoBlockedOrganizationIds,
+		skippedOrganizationIds,
+	} = await blockOrganizationById(orgId, user!.id, reason);
+
+	const extra = [
+		alsoBlockedOrganizationIds.length > 0
+			? ` Also blocked ${alsoBlockedOrganizationIds.length} other organization(s) of its members.`
+			: "",
+		skippedOrganizationIds.length > 0
+			? ` Left ${skippedOrganizationIds.length} with credits active: ${skippedOrganizationIds.join(", ")}.`
+			: "",
+	].join("");
 
 	return c.json({
-		message: "Organization blocked and subscriptions cancelled.",
+		message: `Organization blocked and subscriptions cancelled.${extra}`,
 		cancelledSubscriptionIds,
+		alsoBlockedOrganizationIds,
+		skippedOrganizationIds,
 	});
 });
 
@@ -10501,6 +10874,7 @@ const bulkBlockOrganizationsRoute = createRoute({
 								id: z.string(),
 								name: z.string(),
 								cancelledSubscriptionIds: z.array(z.string()),
+								alsoBlockedOrganizationIds: z.array(z.string()),
 							}),
 						),
 						failed: z.array(
@@ -10559,6 +10933,7 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 		id: string;
 		name: string;
 		cancelledSubscriptionIds: string[];
+		alsoBlockedOrganizationIds: string[];
 	}[] = [];
 	const failed: { id: string; name: string; error: string }[] = [];
 
@@ -10571,6 +10946,7 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 				id: candidate.id,
 				name: candidate.name,
 				cancelledSubscriptionIds: outcome.cancelledSubscriptionIds,
+				alsoBlockedOrganizationIds: outcome.alsoBlockedOrganizationIds,
 			});
 		} catch (error) {
 			const message =
@@ -10877,6 +11253,10 @@ admin.openapi(getModelHistory, async (c) => {
 					sql<number>`SUM(CAST(${projectHourlyModelStats.cachedTokens} AS NUMERIC))`.as(
 						"cached_tokens",
 					),
+				cacheWriteTokens:
+					sql<number>`SUM(CAST(${projectHourlyModelStats.cacheWriteTokens} AS NUMERIC))`.as(
+						"cache_write_tokens",
+					),
 				outputTokens:
 					sql<number>`SUM(CAST(${projectHourlyModelStats.outputTokens} AS NUMERIC))`.as(
 						"output_tokens",
@@ -10888,6 +11268,10 @@ admin.openapi(getModelHistory, async (c) => {
 				cachedInputCost:
 					sql<number>`SUM(cast(${projectHourlyModelStats.cachedInputCost} as double precision))`.as(
 						"cached_input_cost",
+					),
+				cacheWriteInputCost:
+					sql<number>`SUM(cast(${projectHourlyModelStats.cacheWriteInputCost} as double precision))`.as(
+						"cache_write_input_cost",
 					),
 				outputCost:
 					sql<number>`SUM(cast(${projectHourlyModelStats.outputCost} as double precision))`.as(
@@ -11063,6 +11447,10 @@ admin.openapi(getMappingHistory, async (c) => {
 					sql<number>`SUM(CAST(${projectHourlyModelStats.cachedTokens} AS NUMERIC))`.as(
 						"cached_tokens",
 					),
+				cacheWriteTokens:
+					sql<number>`SUM(CAST(${projectHourlyModelStats.cacheWriteTokens} AS NUMERIC))`.as(
+						"cache_write_tokens",
+					),
 				outputTokens:
 					sql<number>`SUM(CAST(${projectHourlyModelStats.outputTokens} AS NUMERIC))`.as(
 						"output_tokens",
@@ -11074,6 +11462,10 @@ admin.openapi(getMappingHistory, async (c) => {
 				cachedInputCost:
 					sql<number>`SUM(cast(${projectHourlyModelStats.cachedInputCost} as double precision))`.as(
 						"cached_input_cost",
+					),
+				cacheWriteInputCost:
+					sql<number>`SUM(cast(${projectHourlyModelStats.cacheWriteInputCost} as double precision))`.as(
+						"cache_write_input_cost",
 					),
 				outputCost:
 					sql<number>`SUM(cast(${projectHourlyModelStats.outputCost} as double precision))`.as(
@@ -13243,6 +13635,10 @@ admin.openapi(getProjectModelProviderStats, async (c) => {
 			sql<number>`COALESCE(SUM(CAST(${projectHourlyModelStats.cachedTokens} AS NUMERIC)), 0)`.as(
 				"cached_tokens",
 			),
+		cacheWriteTokens:
+			sql<number>`COALESCE(SUM(CAST(${projectHourlyModelStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
+				"cache_write_tokens",
+			),
 		outputTokens:
 			sql<number>`COALESCE(SUM(CAST(${projectHourlyModelStats.outputTokens} AS NUMERIC)), 0)`.as(
 				"output_tokens",
@@ -13254,6 +13650,10 @@ admin.openapi(getProjectModelProviderStats, async (c) => {
 		cachedInputCost:
 			sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.cachedInputCost} as double precision)), 0)`.as(
 				"cached_input_cost",
+			),
+		cacheWriteInputCost:
+			sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.cacheWriteInputCost} as double precision)), 0)`.as(
+				"cache_write_input_cost",
 			),
 		outputCost:
 			sql<number>`COALESCE(SUM(cast(${projectHourlyModelStats.outputCost} as double precision)), 0)`.as(
@@ -13594,9 +13994,11 @@ admin.openapi(getModelProviderMappings, async (c) => {
 					cost: sql<number>`0`.as("cost"),
 					inputTokens: sql<number>`0`.as("input_tokens"),
 					cachedTokens: sql<number>`0`.as("cached_tokens"),
+					cacheWriteTokens: sql<number>`0`.as("cache_write_tokens"),
 					outputTokens: sql<number>`0`.as("output_tokens"),
 					inputCost: sql<number>`0`.as("input_cost"),
 					cachedInputCost: sql<number>`0`.as("cached_input_cost"),
+					cacheWriteInputCost: sql<number>`0`.as("cache_write_input_cost"),
 					outputCost: sql<number>`0`.as("output_cost"),
 				})
 				.from(tables.modelProviderMapping)
@@ -14512,6 +14914,8 @@ const contactSubmissionSchema = z.object({
 	email: z.string(),
 	country: z.string(),
 	size: z.string(),
+	seats: z.string().nullable(),
+	needs: z.array(z.string()).nullable(),
 	deployment: z.enum(["self_host", "cloud", "not_sure"]).nullable(),
 	message: z.string(),
 	ipAddress: z.string().nullable(),
@@ -14619,6 +15023,8 @@ admin.openapi(getContactSubmissions, async (c) => {
 				email: t.email,
 				country: t.country,
 				size: t.size,
+				seats: t.seats,
+				needs: t.needs,
 				deployment: t.deployment,
 				message: t.message,
 				ipAddress: t.ipAddress,
@@ -14680,6 +15086,8 @@ admin.openapi(getContactSubmission, async (c) => {
 			email: t.email,
 			country: t.country,
 			size: t.size,
+			seats: t.seats,
+			needs: t.needs,
 			deployment: t.deployment,
 			message: t.message,
 			ipAddress: t.ipAddress,

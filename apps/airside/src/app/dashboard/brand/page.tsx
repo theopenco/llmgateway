@@ -350,7 +350,7 @@ function BrandEditor({
 	);
 
 	return (
-		<div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
+		<div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
 			<div className="min-w-0 space-y-5">
 				<div
 					className="border-border bg-card flex flex-wrap items-center gap-2 rounded-xl border px-4 py-3 text-sm"
@@ -587,6 +587,13 @@ function BrandEditor({
 							onChange={(value) => setField("iso27001", value)}
 						/>
 						<Segmented
+							name="profile-hipaa"
+							label="HIPAA compliant"
+							value={profile.hipaa}
+							options={TRI_OPTIONS}
+							onChange={(value) => setField("hipaa", value)}
+						/>
+						<Segmented
 							name="profile-soc2"
 							label="SOC 2"
 							value={profile.soc2}
@@ -648,7 +655,7 @@ function BrandEditor({
 				) : null}
 			</div>
 
-			<div className="min-w-0 lg:sticky lg:top-20 lg:self-start">
+			<div className="min-w-0 xl:sticky xl:top-20 xl:self-start">
 				<BrandPreview
 					providerId={claim.providerId}
 					name={name}

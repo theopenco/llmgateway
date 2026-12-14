@@ -19,6 +19,7 @@ import {
 	getApiKeyFingerprint,
 	hashApiKeyForStorage,
 } from "@llmgateway/shared/api-key-hash";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 import { maskToken } from "@llmgateway/shared/mask-token";
 import { encryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 
@@ -1416,6 +1417,7 @@ function generateSeedModelProviderMappingHistory(
 				totalTokens: logs * randomInt(150, 2500),
 				totalReasoningTokens: 0,
 				totalCachedTokens: randomInt(0, logs * 50),
+				totalCacheWriteTokens: randomInt(0, logs * 20),
 				totalDuration: logs * randomInt(200, 5000),
 				totalTimeToFirstToken: logs * randomInt(50, 500),
 				totalTimeToFirstReasoningToken: 0,
@@ -1451,6 +1453,7 @@ function generateSeedModelHistory() {
 				totalTokens: logCount * randomInt(150, 2500),
 				totalReasoningTokens: 0,
 				totalCachedTokens: randomInt(0, logCount * 50),
+				totalCacheWriteTokens: randomInt(0, logCount * 20),
 				totalDuration: logCount * randomInt(200, 5000),
 				totalTimeToFirstToken: logCount * randomInt(50, 500),
 				totalTimeToFirstReasoningToken: 0,
@@ -1510,6 +1513,7 @@ function generateSeedModelHistoryHourly() {
 				totalTokens,
 				totalReasoningTokens: totalTokens - inputTokens - outputTokens,
 				totalCachedTokens: randomInt(0, Math.floor(inputTokens * 0.3)),
+				totalCacheWriteTokens: randomInt(0, Math.floor(inputTokens * 0.05)),
 				totalDuration: logs * randomInt(500, 5000),
 				totalTimeToFirstToken: logs * randomInt(100, 800),
 				totalTimeToFirstReasoningToken: 0,
@@ -1554,6 +1558,7 @@ function generateSeedModelProviderMappingHistoryHourly(
 				totalTokens,
 				totalReasoningTokens: totalTokens - inputTokens - outputTokens,
 				totalCachedTokens: randomInt(0, Math.floor(inputTokens * 0.3)),
+				totalCacheWriteTokens: randomInt(0, Math.floor(inputTokens * 0.05)),
 				totalDuration: logs * randomInt(500, 5000),
 				totalTimeToFirstToken: logs * randomInt(100, 800),
 				totalTimeToFirstReasoningToken: 0,
@@ -2338,6 +2343,7 @@ async function seed() {
 		credits: 1000,
 		retentionLevel: "retain",
 		plan: "enterprise",
+		enterpriseFeatures: [...ENTERPRISE_FEATURES],
 		planStartedAt: daysAgo(300),
 		planExpiresAt: daysFromNow(65),
 	});
@@ -2730,6 +2736,8 @@ async function seed() {
 							: "none",
 			status: org.status,
 			kind: org.kind,
+			enterpriseFeatures:
+				org.plan === "enterprise" ? [...ENTERPRISE_FEATURES] : null,
 			planStartedAt: org.planTermDays
 				? daysAgo(org.planTermDays.started)
 				: null,

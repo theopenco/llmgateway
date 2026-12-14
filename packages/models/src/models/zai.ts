@@ -2,6 +2,96 @@ import type { ModelDefinition } from "@/models.js";
 
 export const zaiModels = [
 	{
+		id: "glm-5.4",
+		name: "GLM-5.4",
+		description:
+			"Zhipu GLM-5.4 flagship model with native vision and a Loop Transformer architecture for deeper reasoning and generalized coding, with a 1M context window.",
+		family: "zai",
+		releasedAt: new Date("2026-12-02"),
+		output: ["text"],
+		providers: [
+			{
+				providerId: "zai",
+				externalId: "glm-5.4",
+				inputPrice: "1.4e-6",
+				cachedInputPrice: "0.26e-6",
+				// No cache hits below a ~4K token prefix.
+				minCacheableTokens: 4096,
+				outputPrice: "4.4e-6",
+				requestPrice: "0",
+				contextSize: 1000000,
+				maxOutput: 131072,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["low", "high", "max"],
+				// Simple tool-call turns often return no reasoning text.
+				reasoningOutput: "omit",
+				vision: true,
+				// Z.ai fails to fetch some remote image hosts for this model.
+				requiresBase64Images: true,
+				tools: true,
+				// Z.ai ignores `none`, `required` and named functions.
+				supportedToolChoices: ["auto"],
+				webSearch: true,
+				webSearchPrice: "0.01",
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+			{
+				providerId: "baidu",
+				externalId: "glm-5.4",
+				inputPrice: "1.4e-6",
+				cachedInputPrice: "0.26e-6",
+				// Short prefixes rarely hit Qianfan's cache.
+				minCacheableTokens: 4096,
+				outputPrice: "4.4e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 131072,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				// Low efforts and tool-call turns often return no reasoning text.
+				reasoningOutput: "omit",
+				vision: true,
+				requiresBase64Images: true,
+				tools: true,
+				// Qianfan ignores `none`.
+				supportedToolChoices: ["auto", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+			{
+				providerId: "mistral",
+				externalId: "zai-glm-5-4",
+				inputPrice: "1.4e-6",
+				cachedInputPrice: "0.14e-6",
+				outputPrice: "4.4e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 131072,
+				maxTemperature: 1,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["low", "high", "max"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsDeveloperRole: false,
+			},
+		],
+	},
+	{
 		id: "glm-5.3-flashx",
 		name: "GLM-5.3 FlashX",
 		description:
@@ -58,6 +148,7 @@ export const zaiModels = [
 		description:
 			"Lightweight GLM-5.3 variant for efficient coding and long-horizon agent tasks with a 1M context window.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-08-26"),
 		providers: [
 			{
@@ -268,6 +359,29 @@ export const zaiModels = [
 				jsonOutputSchema: true,
 				supportsDeveloperRole: false,
 			},
+			{
+				providerId: "hetzner",
+				externalId: "zai-org/GLM-5.3-Flash",
+				inputPrice: "0.12e-6",
+				cachedInputPrice: "0.03e-6",
+				// Hetzner caches this model in 4,352-token blocks.
+				minCacheableTokens: 4352,
+				outputPrice: "0.47e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 131072,
+				quantization: "fp4",
+				maxTemperature: 1,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+				vision: true,
+				requiresBase64Images: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
 		],
 	},
 	{
@@ -276,6 +390,7 @@ export const zaiModels = [
 		description:
 			"Zhipu GLM-5.3 flagship coding model, post-trained on the GLM-5.2 base with stronger agentic coding and emergent cybersecurity capabilities and a 1M context window.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-08-14"),
 		providers: [
 			{
@@ -553,6 +668,26 @@ export const zaiModels = [
 				// Workers AI silently drops `developer` messages.
 				supportsDeveloperRole: false,
 			},
+			{
+				providerId: "hetzner",
+				externalId: "zai-org/GLM-5.3",
+				inputPrice: "0.74e-6",
+				cachedInputPrice: "0.186e-6",
+				outputPrice: "2.97e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 131072,
+				quantization: "fp4",
+				maxTemperature: 1,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+				vision: false,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
 		],
 	},
 	{
@@ -599,6 +734,7 @@ export const zaiModels = [
 		description:
 			"Zhipu GLM-5.2 flagship model for long-horizon coding and agentic engineering tasks with a 1M context window.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-06-13"),
 		providers: [
 			{
@@ -817,6 +953,7 @@ export const zaiModels = [
 		description:
 			"Zhipu GLM-5.1 flagship model engineered for long-horizon autonomous tasks with enhanced coding and agentic capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-04-07"),
 		providers: [
 			{
@@ -1089,6 +1226,7 @@ export const zaiModels = [
 		name: "GLM-5",
 		description: "Zhipu GLM-5 with advanced reasoning capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-02-15"),
 		providers: [
 			{
@@ -1272,6 +1410,7 @@ export const zaiModels = [
 		name: "GLM-4.5",
 		description: "Zhipu GLM-4.5 with reasoning capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-07-28"),
 		providers: [
 			{
@@ -1302,6 +1441,7 @@ export const zaiModels = [
 		name: "GLM-4.5V",
 		description: "GLM-4.5 with vision support.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-08-11"),
 		providers: [
 			{
@@ -1323,6 +1463,7 @@ export const zaiModels = [
 			{
 				providerId: "novita",
 				externalId: "zai-org/glm-4.5v",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.6e-6",
 				cachedInputPrice: "0.11e-6",
 				outputPrice: "1.8e-6",
@@ -1344,6 +1485,7 @@ export const zaiModels = [
 		name: "GLM-4.5 Air",
 		description: "Lightweight GLM-4.5 variant.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-07-25"),
 		providers: [
 			{
@@ -1446,6 +1588,7 @@ export const zaiModels = [
 		name: "GLM-4.7",
 		description: "Latest GLM with enhanced reasoning capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-12-22"),
 		providers: [
 			{
@@ -1647,6 +1790,7 @@ export const zaiModels = [
 		name: "GLM-4.6",
 		description: "Updated GLM with reasoning capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-09-30"),
 		providers: [
 			{
@@ -1740,6 +1884,7 @@ export const zaiModels = [
 		name: "GLM-4 32B (0414-128k)",
 		description: "GLM-4 32B instruction-tuned model.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-04-14"),
 		providers: [
 			{
@@ -1765,6 +1910,7 @@ export const zaiModels = [
 		description:
 			"Flagship vision-language model (106B) with native function calling support.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-12-08"),
 		providers: [
 			{
@@ -1785,6 +1931,7 @@ export const zaiModels = [
 			{
 				providerId: "novita",
 				externalId: "zai-org/glm-4.6v",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.055e-6",
 				outputPrice: "0.9e-6",
@@ -1830,6 +1977,7 @@ export const zaiModels = [
 		description:
 			"Ultra-fast, lightweight vision-language model (9B) for low-latency workloads.",
 		family: "zai",
+		openWeights: true,
 		free: true,
 		stability: "unstable",
 		releasedAt: new Date("2025-12-08"),
@@ -1876,6 +2024,7 @@ export const zaiModels = [
 		description:
 			"Z.AI's CogView-4 text-to-image generation model with bilingual support and excellent text rendering.",
 		family: "zai",
+		openWeights: true,
 		output: ["text", "image"],
 		releasedAt: new Date("2025-03-04"),
 		providers: [
@@ -1883,6 +2032,20 @@ export const zaiModels = [
 				test: "skip",
 				providerId: "zai",
 				externalId: "cogView-4-250304",
+				supportsTransparentBackground: false,
+				supportedImageSizes: [
+					"1024x1024",
+					"768x1344",
+					"864x1152",
+					"1344x768",
+					"1152x864",
+					"1440x720",
+					"720x1440",
+				],
+				supportsCustomImageSize: true,
+				maxInputImages: 0,
+				maxImagesPerRequest: 1,
+				supportsImageEdit: false,
 				inputPrice: "0",
 				outputPrice: "0",
 				requestPrice: "0.01",
@@ -1902,6 +2065,7 @@ export const zaiModels = [
 		description:
 			"Z.AI's GLM-Image text-to-image generation model with hybrid auto-regressive architecture, excellent for text-rendering and knowledge-intensive generation.",
 		family: "zai",
+		openWeights: true,
 		output: ["text", "image"],
 		releasedAt: new Date("2025-01-14"),
 		providers: [
@@ -1909,6 +2073,20 @@ export const zaiModels = [
 				test: "skip",
 				providerId: "zai",
 				externalId: "glm-image",
+				supportsTransparentBackground: false,
+				supportedImageSizes: [
+					"1280x1280",
+					"1568x1056",
+					"1056x1568",
+					"1472x1088",
+					"1088x1472",
+					"1728x960",
+					"960x1728",
+				],
+				supportsCustomImageSize: true,
+				maxInputImages: 0,
+				maxImagesPerRequest: 1,
+				supportsImageEdit: false,
 				inputPrice: "0",
 				outputPrice: "0",
 				requestPrice: "0.015",

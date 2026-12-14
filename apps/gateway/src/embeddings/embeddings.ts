@@ -40,6 +40,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -48,12 +49,12 @@ import {
 	findProviderKey,
 	getContentFilterSettings,
 } from "@/lib/cached-queries.js";
-import { raceClientAbort } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
 	getActiveCompliancePolicy,
 	getEffectiveRetentionLevel,
 } from "@/lib/compliance.js";
+import { decodeBase64 } from "@/lib/decode-base64.js";
 import {
 	applyEndUserSession,
 	assertTestWalletModelAllowed,
@@ -63,9 +64,10 @@ import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
+import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider } from "@/lib/fetch-provider.js";
+import { fetchBufferedProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import {
 	calculateDataStorageCost,
@@ -81,7 +83,7 @@ import {
 	redactedProviderErrorText,
 	shouldRedactProviderError,
 } from "@/lib/stealth-provider-errors.js";
-import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
+import { isTimeoutError } from "@/lib/timeout-config.js";
 import { usageCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
 import {
@@ -304,6 +306,35 @@ function findEmbeddingMapping(modelId: string): {
 	return null;
 }
 
+function validVector(
+	value: unknown,
+	dimensions?: number,
+	allowBase64 = false,
+): boolean {
+	if (allowBase64 && typeof value === "string") {
+		const bytes = decodeBase64(value);
+		if (
+			!bytes ||
+			bytes.length % 4 !== 0 ||
+			(dimensions !== undefined && bytes.length !== dimensions * 4)
+		) {
+			return false;
+		}
+		for (let i = 0; i < bytes.length; i += 4) {
+			if (!Number.isFinite(bytes.readFloatLE(i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+	return (
+		Array.isArray(value) &&
+		value.length > 0 &&
+		(dimensions === undefined || value.length === dimensions) &&
+		value.every(Number.isFinite)
+	);
+}
+
 async function assertCreditsAvailableForEmbedding(
 	c: Pick<Context, "header">,
 	organization: InferSelectModel<typeof tables.organization>,
@@ -469,6 +500,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	}
 
 	const { mapping, modelDef, modelDefId, explicitProvider } = match;
+	assertEuResidentCandidate(requestedModel, mapping);
 	const upstreamModel = mapping.externalId;
 	const providerId = mapping.providerId;
 	const responseModel = formatUsedModelForDisplay(
@@ -538,6 +570,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	await assertMemberProjectAccess(apiKey, baseProject.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, baseProject.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(baseProject, apiKey);
 
 	const baseOrganization = await findOrganizationById(
 		baseProject.organizationId,
@@ -1223,81 +1256,83 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				baseLogEntry,
 			} = describeAttempt(attempt, upstreamClientRequestId);
 
-			let upstreamResponse: Response;
-			let upstreamText = "";
-			let fetchError: Error | null = null;
-			try {
-				const fetchSignal = createCombinedSignal(controller);
-				upstreamResponse = await fetchProvider(
-					attempt.upstreamUrl,
-					{
-						method: "POST",
-						// SSRF: never follow redirects on an authenticated provider request. A
-						// tenant-supplied baseUrl could 3xx to an internal host at request
-						// time, and a redirect would also leak the upstream token.
-						redirect: "error",
-						headers: {
-							"Content-Type": "application/json",
-							...getProviderHeaders(providerId, attempt.usedToken, {
-								requestId,
-								tokenType: attempt.vertexTokenType,
-								clientRequestId: upstreamClientRequestId,
-							}),
-						},
-						body: JSON.stringify(attempt.requestBody),
-						signal: fetchSignal,
+			const result = await fetchBufferedProvider(
+				attempt.upstreamUrl,
+				{
+					method: "POST",
+					// SSRF: never follow redirects on an authenticated provider request. A
+					// tenant-supplied baseUrl could 3xx to an internal host at request
+					// time, and a redirect would also leak the upstream token.
+					redirect: "error",
+					headers: {
+						"Content-Type": "application/json",
+						...getProviderHeaders(providerId, attempt.usedToken, {
+							requestId,
+							tokenType: attempt.vertexTokenType,
+							clientRequestId: upstreamClientRequestId,
+						}),
 					},
-					attempt.tenantBaseUrl,
-				);
-				// Settle the body read immediately on a client disconnect instead of
-				// relying on the fetch AbortSignal to propagate into undici's
-				// in-flight body machinery, where a late abort can be missed.
-				upstreamText = await raceClientAbort(
-					upstreamResponse.text(),
-					c.req.raw.signal,
-					controller,
-				);
-			} catch (error) {
-				// The abort can also surface as a generic failure (undici
-				// "terminated" TypeError, or a TimeoutError when the abort never
-				// reached the read), so any failure after the client already
-				// disconnected counts as canceled too.
-				const isCanceled =
-					error instanceof Error &&
-					(error.name === "AbortError" || c.req.raw.signal.aborted);
-				const isTimeout = isTimeoutError(error);
-				const isNetworkError = error instanceof TypeError;
-				if (!isCanceled && !isTimeout && !isNetworkError) {
-					throw error;
-				}
-				fetchError = error instanceof Error ? error : new Error(String(error));
-				upstreamResponse = undefined as unknown as Response;
-			}
-
-			if (fetchError !== null) {
-				const isCanceled =
-					fetchError.name === "AbortError" || c.req.raw.signal.aborted;
+					body: JSON.stringify(attempt.requestBody),
+				},
+				attempt.tenantBaseUrl,
+				controller,
+				(body) => {
+					if (isGoogleAiStudio) {
+						const embeddings = Array.isArray(body.embeddings)
+							? body.embeddings
+							: [body.embedding];
+						return (
+							embeddings.length === googleInputs.length &&
+							embeddings.every((item) => validVector(item?.values, dimensions))
+						);
+					}
+					if (isGoogleVertex) {
+						return (
+							Array.isArray(body.predictions) &&
+							body.predictions.length === googleInputs.length &&
+							body.predictions.every((item) =>
+								validVector(item?.embeddings?.values, dimensions),
+							)
+						);
+					}
+					const expected =
+						Array.isArray(input) && typeof input[0] !== "number"
+							? input.length
+							: 1;
+					return (
+						expected > 0 &&
+						Array.isArray(body.data) &&
+						body.data.length === expected &&
+						body.data.every((item) =>
+							validVector(item?.embedding, dimensions, true),
+						)
+					);
+				},
+			);
+			const { duration } = result;
+			if (result.error !== null) {
+				const { error: fetchError, canceled: isCanceled } = result;
 				const isTimeout = isTimeoutError(fetchError);
-
-				const duration = Date.now() - startedAt;
-				if (attempt.envVarName !== undefined) {
-					reportKeyError(
-						attempt.envVarName,
-						attempt.configIndex,
-						0,
-						undefined,
-						upstreamModel,
-					);
-				}
-				const trackedKeyHealthId =
-					attempt.providerKey?.id ?? attempt.managedKey?.id;
-				if (trackedKeyHealthId) {
-					reportTrackedKeyError(
-						trackedKeyHealthId,
-						0,
-						undefined,
-						upstreamModel,
-					);
+				if (!isCanceled) {
+					if (attempt.envVarName !== undefined) {
+						reportKeyError(
+							attempt.envVarName,
+							attempt.configIndex,
+							0,
+							undefined,
+							upstreamModel,
+						);
+					}
+					const trackedKeyHealthId =
+						attempt.providerKey?.id ?? attempt.managedKey?.id;
+					if (trackedKeyHealthId) {
+						reportTrackedKeyError(
+							trackedKeyHealthId,
+							0,
+							undefined,
+							upstreamModel,
+						);
+					}
 				}
 
 				const networkErrorType = isTimeout
@@ -1425,17 +1460,9 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				);
 			}
 
-			const duration = Date.now() - startedAt;
+			const { response: upstreamResponse, json: upstreamJson } = result;
+			const upstreamText = result.text;
 			const responseSize = upstreamText.length;
-
-			let upstreamJson: unknown = null;
-			if (upstreamText) {
-				try {
-					upstreamJson = JSON.parse(upstreamText);
-				} catch {
-					upstreamJson = upstreamText;
-				}
-			}
 
 			const upstreamRequestId = getUpstreamRequestId(
 				providerId,
@@ -1587,118 +1614,6 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 						? upstreamJson
 						: normalizedUpstreamError,
 					status as 400 | 401 | 403 | 404 | 410 | 429 | 500 | 502 | 503 | 504,
-				);
-			}
-
-			if (
-				upstreamJson === null ||
-				typeof upstreamJson !== "object" ||
-				Array.isArray(upstreamJson)
-			) {
-				const invalidStatus = 502;
-				if (attempt.envVarName !== undefined) {
-					reportKeyError(
-						attempt.envVarName,
-						attempt.configIndex,
-						invalidStatus,
-						upstreamText,
-						upstreamModel,
-					);
-				}
-				const invalidKeyHealthId =
-					attempt.providerKey?.id ?? attempt.managedKey?.id;
-				if (invalidKeyHealthId) {
-					reportTrackedKeyError(
-						invalidKeyHealthId,
-						invalidStatus,
-						upstreamText,
-						upstreamModel,
-					);
-				}
-
-				routingAttempts.push(
-					buildRoutingAttempt(
-						providerId,
-						modelDefId,
-						invalidStatus,
-						getErrorType(invalidStatus),
-						false,
-						{
-							apiKeyHash: usedApiKeyHash,
-							credentialSource,
-							providerKeyId,
-							providerKeyLabel: keyLabel,
-							logId: finalLogId,
-						},
-					),
-				);
-
-				await insertLog(
-					{
-						...baseLogEntry,
-						id: finalLogId,
-						upstreamRequestId,
-						routingMetadata: buildEmbeddingRoutingMetadata(
-							usedApiKeyHash,
-							credentialSource,
-							usedProviderKey,
-						),
-						duration,
-						timeToFirstToken: null,
-						timeToFirstReasoningToken: null,
-						responseSize,
-						content: null,
-						reasoningContent: null,
-						finishReason: "upstream_error",
-						promptTokens: null,
-						completionTokens: null,
-						totalTokens: null,
-						reasoningTokens: null,
-						cachedTokens: null,
-						hasError: true,
-						streamed: false,
-						canceled: false,
-						errorDetails: {
-							statusCode: upstreamResponse.status,
-							statusText: "Invalid upstream response",
-							responseText: upstreamText.slice(0, 2000),
-						},
-						inputCost: 0,
-						outputCost: 0,
-						cachedInputCost: 0,
-						requestCost: 0,
-						webSearchCost: 0,
-						imageInputTokens: null,
-						imageOutputTokens: null,
-						imageInputCost: null,
-						imageOutputCost: null,
-						cost: 0,
-						estimatedCost: false,
-						discount: null,
-						pricingTier: null,
-						dataStorageCost: calculateDataStorageCost(
-							null,
-							null,
-							null,
-							null,
-							retentionLevel,
-						),
-						cached: false,
-						toolResults: null,
-					},
-					{ retentionLevel },
-				);
-
-				return c.json(
-					{
-						error: {
-							message: "Invalid response from upstream provider",
-							type: "upstream_error",
-							param: null,
-							code: "upstream_error",
-						},
-					} satisfies z.infer<typeof openAIErrorSchema>,
-					invalidStatus,
 				);
 			}
 

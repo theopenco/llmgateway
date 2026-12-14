@@ -1,5 +1,7 @@
 import { describe, expect, test } from "vitest";
 
+import { models as catalogueModels } from "@llmgateway/models";
+
 import {
 	estimateVideoCostUsd,
 	estimateVideoSelectionCostUsd,
@@ -27,6 +29,7 @@ import type {
 	VideoModelResultSnapshot,
 	VideoSize,
 } from "./video-generation-config.js";
+import type { ModelDefinition, ProviderModelMapping } from "@llmgateway/models";
 
 const mapping: VideoCatalogMapping = {
 	modelId: "veo-3.1-generate-preview",
@@ -228,6 +231,29 @@ describe("Alibaba Wan 3.0", () => {
 			expect(supportsVideoReferenceAudioInput(modelId)).toBe(false);
 		},
 	);
+
+	test.each(["alibaba/happywan", "happywan-prime"])(
+		"offers HappyWan the Wan 3.0 inputs for %s",
+		(modelId) => {
+			expect(supportsVideoFrameInput(modelId)).toBe(true);
+			expect(supportsVideoEndFrameInput(modelId)).toBe(true);
+			expect(supportsVideoReferenceInput(modelId)).toBe(true);
+		},
+	);
+
+	test("offers HappyHorse a first frame and reference images only", () => {
+		const model = wan("happyhorse-1-1");
+		for (const mode of ["none", "frames", "reference"] as const) {
+			expect(
+				getSupportedVideoRequestOptions([model], ["happyhorse-1-1"], mode)
+					.sizes,
+			).toEqual(sizes);
+		}
+		expect(supportsVideoFrameInput("alibaba/happyhorse-1-1")).toBe(true);
+		expect(supportsVideoEndFrameInput("alibaba/happyhorse-1-1")).toBe(false);
+		expect(supportsVideoReferenceInput("happyhorse-1-0")).toBe(true);
+		expect(supportsVideoReferenceVideoInput("happyhorse-1-0")).toBe(false);
+	});
 
 	test("keeps Wan 2.6 text-only", () => {
 		expect(supportsVideoFrameInput("alibaba/wan-2-6-t2v")).toBe(false);
@@ -610,5 +636,31 @@ describe("Seedance reference video estimates", () => {
 				0,
 			),
 		).toBe(1.1556);
+	});
+});
+
+describe("frame input helpers match the catalogue", () => {
+	const now = new Date();
+	const mappings = (catalogueModels as readonly ModelDefinition[]).flatMap(
+		(model) =>
+			(model.providers as ProviderModelMapping[])
+				.filter(
+					(p) =>
+						p.videoGenerations === true &&
+						(!p.deactivatedAt || p.deactivatedAt > now),
+				)
+				.map((mapping) => ({
+					key: `${mapping.providerId}/${model.id}`,
+					mapping,
+				})),
+	);
+
+	test.each(mappings)("$key", ({ key, mapping }) => {
+		expect(supportsVideoFrameInput(key)).toBe(
+			mapping.supportsVideoStartFrame === true,
+		);
+		expect(supportsVideoEndFrameInput(key)).toBe(
+			mapping.supportsVideoEndFrame === true,
+		);
 	});
 });

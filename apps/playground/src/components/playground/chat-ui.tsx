@@ -27,6 +27,7 @@ import {
 	TrendingDown,
 	Undo2,
 	XIcon,
+	Zap,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useRouter } from "next/navigation";
@@ -117,6 +118,7 @@ import {
 import { getFallbackReasoningEffortOptions } from "@/lib/model-utils";
 import { cn } from "@/lib/utils";
 
+import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { ReasoningEffortOption } from "@/lib/fetch-models";
@@ -200,6 +202,7 @@ interface ChatUIProps {
 	status: ChatStatus;
 	stop: () => void;
 	regenerate: () => void;
+	speed?: { fast: boolean; setFast: (enabled: boolean) => void };
 	reasoningEffort: "" | ReasoningEffortOption;
 	setReasoningEffort: (value: "" | ReasoningEffortOption) => void;
 	supportsReasoning: boolean;
@@ -280,7 +283,7 @@ interface ChatUIProps {
 			name?: string;
 		}>,
 	) => Promise<{ id: string } | undefined>;
-	onEditUserMessage?: (message: UIMessage, content: string) => Promise<void>;
+	onEditUserMessage?: (message: UIMessage, content: string) => Promise<boolean>;
 	isOcr?: boolean;
 	onOcrMessage?: (
 		document:
@@ -290,7 +293,9 @@ interface ChatUIProps {
 	) => Promise<void>;
 	ocrPending?: boolean;
 	isLoading?: boolean;
+	turnPending: boolean;
 	error?: string | null;
+	interrupted?: boolean;
 	finishReason?: string | null;
 	floatingInput?: boolean;
 	isTemporaryChat?: boolean;
@@ -387,6 +392,8 @@ function extractMessageParts(parts: any[]): ExtractedParts {
 
 function getFinishReasonLabel(reason: string): string {
 	switch (reason) {
+		case "interrupted":
+			return LOUNGE_STREAM_INTERRUPTED_MESSAGE;
 		case "length":
 			return "Response reached the maximum token limit";
 		case "content-filter":
@@ -600,6 +607,7 @@ const AssistantMessage = memo(
 		isLastMessage,
 		status,
 		regenerate,
+		busy,
 		isOcr,
 		finishReason,
 		forkChat,
@@ -610,6 +618,7 @@ const AssistantMessage = memo(
 		isLastMessage: boolean;
 		status: string;
 		regenerate: () => void;
+		busy?: boolean;
 		isOcr?: boolean;
 		finishReason?: string | null;
 		forkChat?: () => void | Promise<void>;
@@ -662,7 +671,7 @@ const AssistantMessage = memo(
 									<div className="flex gap-2 px-4 pb-4">
 										<Button
 											size="sm"
-											disabled={status !== "ready"}
+											disabled={busy || status !== "ready"}
 											onClick={() =>
 												void onToolApproval(tool.approval.id, true)
 											}
@@ -672,7 +681,7 @@ const AssistantMessage = memo(
 										<Button
 											size="sm"
 											variant="outline"
-											disabled={status !== "ready"}
+											disabled={busy || status !== "ready"}
 											onClick={() =>
 												void onToolApproval(tool.approval.id, false)
 											}
@@ -739,7 +748,10 @@ const AssistantMessage = memo(
 				) : null}
 
 				{isLastMessage && finishReason && (
-					<div className="mt-2 flex items-center gap-2 rounded-md border border-yellow-200 bg-yellow-50 px-3 py-2 text-xs text-yellow-800 dark:border-yellow-800 dark:bg-yellow-950 dark:text-yellow-200">
+					<div
+						role="alert"
+						className="mt-2 flex items-center gap-2 rounded-md border border-yellow-200 bg-yellow-50 px-3 py-2 text-xs text-yellow-800 dark:border-yellow-800 dark:bg-yellow-950 dark:text-yellow-200"
+					>
 						<AlertTriangle className="size-3.5 shrink-0" />
 						<span>{getFinishReasonLabel(finishReason)}</span>
 					</div>
@@ -752,6 +764,7 @@ const AssistantMessage = memo(
 							<>
 								{!isOcr ? (
 									<Action
+										disabled={busy}
 										onClick={() => regenerate()}
 										label="Retry"
 										tooltip="Regenerate response"
@@ -836,7 +849,7 @@ const UserMessage = memo(
 		}, [initialText, isEditing]);
 
 		const handleEditConfirm = async () => {
-			if (!onEditConfirm || isSaving) {
+			if (!canEdit || !onEditConfirm || isSaving) {
 				return;
 			}
 			if (!editText.trim() && imageParts.length === 0) {
@@ -866,6 +879,7 @@ const UserMessage = memo(
 							<div className="flex w-full min-w-0 flex-col gap-3">
 								<Textarea
 									value={editText}
+									disabled={isSaving}
 									onChange={(event) => setEditText(event.currentTarget.value)}
 									className="min-h-24 w-full min-w-0 resize-y bg-background text-foreground"
 									autoFocus
@@ -886,7 +900,9 @@ const UserMessage = memo(
 										size="sm"
 										onClick={() => void handleEditConfirm()}
 										disabled={
-											isSaving || (!editText.trim() && imageParts.length === 0)
+											!canEdit ||
+											isSaving ||
+											(!editText.trim() && imageParts.length === 0)
 										}
 										className="rounded-full"
 									>
@@ -1019,7 +1035,10 @@ const VirtualUserMessageItem = memo(
 		// memoized row whenever any one row enters or leaves edit mode.
 		isEditing: boolean;
 		setEditingMessageId: (id: string | null) => void;
-		onEditUserMessage?: (message: UIMessage, content: string) => Promise<void>;
+		onEditUserMessage?: (
+			message: UIMessage,
+			content: string,
+		) => Promise<boolean>;
 		isOcr?: boolean;
 	}) => {
 		const handleEditStart = useCallback(
@@ -1032,17 +1051,11 @@ const VirtualUserMessageItem = memo(
 		);
 		const handleEditConfirm = useCallback(
 			async (content: string) => {
-				if (!onEditUserMessage) {
-					return;
-				}
-				try {
-					await onEditUserMessage(message, content);
+				if (canEdit && (await onEditUserMessage?.(message, content))) {
 					setEditingMessageId(null);
-				} catch {
-					// keep editor open so the user's draft is not lost
 				}
 			},
-			[onEditUserMessage, setEditingMessageId, message],
+			[canEdit, onEditUserMessage, setEditingMessageId, message],
 		);
 
 		return (
@@ -1138,6 +1151,7 @@ export const ChatUI = ({
 	status,
 	stop,
 	regenerate,
+	speed,
 	reasoningEffort,
 	setReasoningEffort,
 	supportsReasoning,
@@ -1166,7 +1180,9 @@ export const ChatUI = ({
 	onOcrMessage,
 	ocrPending = false,
 	isLoading = false,
+	turnPending,
 	error = null,
+	interrupted = false,
 	finishReason = null,
 	floatingInput = false,
 	isTemporaryChat = false,
@@ -1331,7 +1347,7 @@ export const ChatUI = ({
 	// Centralized busy/active gates: isBusy blocks new submissions; isActive
 	// governs the Stop button which should only show while a request is in flight.
 	const isActive = status === "streaming" || status === "submitted";
-	const isBusy = isLoading || isActive || ocrPending;
+	const isBusy = isLoading || turnPending || isActive || ocrPending;
 	const canEditUserMessages =
 		!isBusy && !isTemporaryChat && !!onEditUserMessage;
 
@@ -1349,11 +1365,6 @@ export const ChatUI = ({
 			filename?: string | null;
 		}>,
 	): Promise<boolean> => {
-		if (isActive) {
-			stop();
-			return false;
-		}
-
 		if (isBusy) {
 			return false;
 		}
@@ -1465,10 +1476,7 @@ export const ChatUI = ({
 						)
 					: undefined;
 
-				// Mirror the normal send path's stop gate: if persistence was
-				// expected (persistent chat) but returned nothing, a limit/credit
-				// stop was hit — don't run OCR.
-				if (onUserMessage && !savedMessage && !isTemporaryChat) {
+				if (onUserMessage && !savedMessage) {
 					return false;
 				}
 
@@ -1505,10 +1513,7 @@ export const ChatUI = ({
 					)) ?? undefined;
 			}
 
-			// If a persistent chat was expected (onUserMessage provided) but persistence
-			// returned nothing, a stop condition was hit (credits, limit, etc.).
-			// Temporary chats intentionally return undefined — streaming must still proceed.
-			if (onUserMessage && !savedMessage && !isTemporaryChat) {
+			if (onUserMessage && !savedMessage) {
 				return false;
 			}
 
@@ -1539,7 +1544,7 @@ export const ChatUI = ({
 	const showErrorBanner =
 		messages.length > 0 &&
 		messages[messages.length - 1]!.role === "user" &&
-		!!error;
+		(interrupted || !!error);
 	const extraScrollHeight = showSubmittedLoader
 		? LOADER_HEIGHT
 		: showErrorBanner
@@ -1726,8 +1731,15 @@ export const ChatUI = ({
 									isLastMessage={isLastMessage}
 									status={isLastMessage ? status : "ready"}
 									regenerate={regenerate}
+									busy={isLastMessage && isBusy}
 									isOcr={isOcr}
-									finishReason={isLastMessage ? finishReason : null}
+									finishReason={
+										isLastMessage
+											? interrupted
+												? "interrupted"
+												: finishReason
+											: null
+									}
 									forkChat={
 										isLastMessage && status === "ready" && !isOcr
 											? forkChat
@@ -1765,23 +1777,34 @@ export const ChatUI = ({
 						<Loader />
 					</div>
 				)}
-				{messages.length > 0 &&
-					messages[messages.length - 1].role === "user" &&
-					error && (
-						<div
-							style={{
-								position: "absolute",
-								top: 0,
-								left: 0,
-								transform: `translateY(${virtualizer.getTotalSize()}px)`,
-								width: "100%",
-							}}
-							className="px-4 mt-2 flex items-center gap-2 rounded-md border border-red-200 bg-red-50 py-2 text-xs text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
-						>
-							<AlertTriangle className="size-3.5 shrink-0" />
-							<span>{error}</span>
-						</div>
-					)}
+				{showErrorBanner && (
+					<div
+						role="alert"
+						style={{
+							position: "absolute",
+							top: 0,
+							left: 0,
+							transform: `translateY(${virtualizer.getTotalSize()}px)`,
+							width: "100%",
+						}}
+						className="px-4 mt-2 flex items-center gap-2 rounded-md border border-red-200 bg-red-50 py-2 text-xs text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+					>
+						<AlertTriangle className="size-3.5 shrink-0" />
+						<span>
+							{interrupted ? LOUNGE_STREAM_INTERRUPTED_MESSAGE : error}
+						</span>
+						{interrupted && (
+							<button
+								type="button"
+								className="ml-auto font-medium underline"
+								disabled={isBusy}
+								onClick={() => regenerate()}
+							>
+								Retry
+							</button>
+						)}
+					</div>
+				)}
 			</>
 		);
 
@@ -1822,7 +1845,7 @@ export const ChatUI = ({
 					}
 					multiple
 					globalDrop={supportsImages || supportsAudio || supportsDocuments}
-					aria-disabled={isBusy}
+					aria-busy={isBusy}
 					onSubmit={async (message) => {
 						if (
 							!(await handlePromptSubmit(message.text ?? "", message.files))
@@ -1889,7 +1912,7 @@ export const ChatUI = ({
 							/>
 						)}
 					</PromptInputBody>
-					<PromptInputToolbar>
+					<PromptInputToolbar className="@container flex-wrap">
 						<PromptInputTools>
 							{(supportsImages || supportsAudio || supportsDocuments) && (
 								<PromptInputActionMenu>
@@ -1941,7 +1964,43 @@ export const ChatUI = ({
 								/>
 							)}
 						</PromptInputTools>
-						<div className="flex items-center gap-2">
+						<div className="ml-auto flex items-center gap-1 @lg:gap-2">
+							{speed && (
+								<Select
+									value={speed.fast ? "priority" : "standard"}
+									onValueChange={(value) => speed.setFast(value === "priority")}
+								>
+									<SelectTrigger
+										size="sm"
+										aria-label="Response speed"
+										className={cn(
+											"gap-1 px-2 @lg:gap-2 @lg:px-3",
+											speed.fast &&
+												"border-amber-500/50 bg-amber-500/10 dark:bg-amber-400/10",
+										)}
+									>
+										<Zap
+											className={cn(
+												"size-4",
+												speed.fast &&
+													"fill-current text-amber-700 dark:text-amber-400",
+											)}
+										/>
+										<span className="hidden @lg:inline">
+											{speed.fast ? "Fast" : "Standard"}
+										</span>
+									</SelectTrigger>
+									<SelectContent align="end">
+										<SelectItem value="standard">Standard</SelectItem>
+										<SelectItem value="priority">
+											Fast{" "}
+											<span className="text-xs text-muted-foreground">
+												Higher cost
+											</span>
+										</SelectItem>
+									</SelectContent>
+								</Select>
+							)}
 							{availableRegions.length > 0 && (
 								<Select
 									value={selectedRegion ?? "__default__"}
@@ -1951,11 +2010,11 @@ export const ChatUI = ({
 								>
 									<SelectTrigger
 										size="sm"
-										className="min-w-0 sm:min-w-[120px]"
+										className="min-w-0 gap-1 px-2 @lg:min-w-[120px] @lg:gap-2 @lg:px-3"
 										aria-label="Region"
 									>
 										<MapPin size={16} className="shrink-0" />
-										<span className="hidden sm:contents">
+										<span className="hidden @lg:contents">
 											<SelectValue placeholder="Default" />
 										</span>
 									</SelectTrigger>
@@ -1982,11 +2041,11 @@ export const ChatUI = ({
 								>
 									<SelectTrigger
 										size="sm"
-										className="min-w-0 sm:min-w-[120px]"
+										className="min-w-0 gap-1 px-2 @lg:min-w-[120px] @lg:gap-2 @lg:px-3"
 										aria-label="Reasoning effort"
 									>
 										<Brain size={16} className="shrink-0" />
-										<span className="hidden sm:contents">
+										<span className="hidden @lg:contents">
 											<SelectValue placeholder="Reasoning" />
 										</span>
 									</SelectTrigger>
@@ -2157,16 +2216,22 @@ export const ChatUI = ({
 									</SelectContent>
 								</Select>
 							)}
-							<PromptInputSubmit
-								status={
-									status === "streaming"
-										? "streaming"
-										: status === "submitted" || ocrPending
-											? "submitted"
-											: "ready"
-								}
-								disabled={isLoading}
-							/>
+							{isActive ? (
+								<PromptInputSubmit
+									type="button"
+									aria-label="Stop"
+									status="streaming"
+									onClick={(event) => {
+										event.preventDefault();
+										stop();
+									}}
+								/>
+							) : (
+								<PromptInputSubmit
+									status={turnPending || ocrPending ? "submitted" : "ready"}
+									disabled={isBusy}
+								/>
+							)}
 						</div>
 					</PromptInputToolbar>
 				</PromptInput>

@@ -9,7 +9,7 @@ import { recomputeUserTeam } from "@/lib/sso-teams.js";
 import { logAuditEvent } from "@llmgateway/audit";
 import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
 
 /**
@@ -58,7 +58,7 @@ export async function acceptPendingInvitesForUser(user: {
 			}
 			if (
 				isProjectScopedRole(invite.role) &&
-				!hasOrganizationEnterpriseAccess(org.id, org.plan)
+				!hasOrganizationEnterpriseFeature(org, "access_control")
 			) {
 				continue;
 			}

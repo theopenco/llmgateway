@@ -217,6 +217,10 @@ Provisioned members join as **developers**, who only see the projects they're gr
 	an existing member's projects from the **Team** page.
 </Callout>
 
+## Verify your email domains
+
+Before the first login, publish the DNS TXT record shown on the connection card for each email domain and click **Verify domains**. SSO stays off for unverified domains. See [Verify your email domains](/features/sso#verify-your-email-domains).
+
 ## Test the login
 
 Log out → login page → **Sign in with SSO** → enter a work email (`someone@acme.com`). LLM Gateway resolves the connection by email domain and redirects to Okta; if the user is already signed in to Okta the round-trip is instant. On return they're signed in as the (SCIM-provisioned) user — if the dashboard opens in the user's own personal organization, the enterprise organization is one click away in the organization switcher.

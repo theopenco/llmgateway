@@ -58,9 +58,10 @@ export function DedicatedOrganizationsField({
 		<div className="flex flex-col gap-2 rounded-md border border-border/60 p-3">
 			<Label htmlFor="dedicated-organizations">Dedicated organizations</Label>
 			<p className="text-xs text-muted-foreground">
-				Each organization listed here uses only this provider&apos;s dedicated
-				credentials for its credits-mode traffic, still billed to its credits.
-				No other organization uses this credential. Leave empty to share it.
+				Each organization listed here is served by this provider&apos;s
+				dedicated credentials for its credits-mode traffic, still billed to its
+				credits. No other organization uses this credential. Leave empty to
+				share it.
 			</p>
 			{value.length > 0 ? (
 				<div className="flex flex-wrap gap-1.5">

@@ -9,6 +9,7 @@ import {
 	getGatewayPublicBaseUrl,
 	type ContentFilterSettings,
 } from "@llmgateway/shared";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 import { verifyVideoContentAccessToken } from "@llmgateway/shared/video-access";
 
 import {
@@ -246,7 +247,11 @@ export function createGatewayApiTestHarness() {
 		async setOrganizationPlan(plan: "free" | "pro" | "enterprise") {
 			await db
 				.update(tables.organization)
-				.set({ plan })
+				.set({
+					plan,
+					enterpriseFeatures:
+						plan === "enterprise" ? [...ENTERPRISE_FEATURES] : null,
+				})
 				.where(eq(tables.organization.id, TEST_ORGANIZATION_ID));
 		},
 		async setTrustTierOverride(trustTierOverride: number | null) {

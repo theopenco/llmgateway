@@ -7,6 +7,7 @@ export const amazonModels = [
 		description:
 			"Amazon's open-weight reasoning MoE model (1.1T total, 55B active) for software engineering and agentic workflows, with a 1M-token context window.",
 		family: "amazon",
+		openWeights: true,
 		output: ["text"],
 		releasedAt: new Date("2026-12-01"),
 		providers: [
@@ -29,16 +30,46 @@ export const amazonModels = [
 				tools: true,
 				jsonOutput: true,
 				jsonOutputSchema: true,
-				regions: [
-					{ id: "global" },
-					{
-						id: "us",
-						inputPrice: "1.1e-6",
-						cachedInputPrice: "0.033e-6",
-						cacheWriteInputPrice: "1.375e-6",
-						outputPrice: "3.3e-6",
-					},
+				// Reasoning is hidden; only reasoning_tokens are reported.
+				reasoningOutput: "omit",
+				// Sampling parameters are fixed upstream (temperature 1, top_p 0.99,
+				// penalties 0) and any other value is a 400, so they are stripped.
+				supportedParameters: [
+					"max_tokens",
+					"response_format",
+					"tools",
+					"tool_choice",
+					"parallel_tool_calls",
+					"reasoning_effort",
 				],
+				// `us` gets the 10% geographic uplift from expandProviderRegions.
+				regions: [{ id: "global" }, { id: "us" }],
+			},
+			{
+				providerId: "inference.net",
+				externalId: "ergo-1.0",
+				inputPrice: "0.9e-6",
+				cachedInputPrice: "0.027e-6",
+				outputPrice: "2.7e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 131072,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: false,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
 			},
 		],
 	},

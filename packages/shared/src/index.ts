@@ -62,6 +62,7 @@ export {
 	DEV_PLAN_RESET_PASS_REDEEM_MAX_CYCLE_USAGE,
 	type DevPlanCycle,
 	type DevPlanTier,
+	getDevPlanCarriedInCredits,
 	getDevPlanCreditsLimit,
 	getDevPlanCycleUsageFraction,
 	getDevPlanDailyLimit,
@@ -271,6 +272,8 @@ export {
 	parseModelErrorRateAlertsSettings,
 } from "./model-error-rate-alerts.js";
 
+export { DAILY_VERIFICATION_CATALOGUE_SETTING_ID } from "./daily-model-verification.js";
+
 export {
 	FAILING_CREDENTIAL_ERROR_RATE,
 	FAILING_CREDENTIAL_MIN_REQUESTS,
@@ -296,20 +299,28 @@ export {
 export {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_CLASSIFIERS,
+	CONTENT_FILTER_CSAM_CATEGORY,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CONTENT_FILTER_SETTING_ID,
 	contentFilterSettingsSchema,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
+	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
+	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
+	EU_CONTENT_FILTER_SETTING_ID,
+	euContentFilterSettingsInputSchema,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
 	INTERNAL_CLASSIFIER_MODEL,
 	isContentFilterErrorText,
 	parseContentFilterSettings,
+	parseEuContentFilterSettings,
+	toEuContentFilterSettings,
 	type ContentFilterBlockGroup,
 	type ContentFilterClassifier,
 	type ContentFilterInternalScope,
 	type ContentFilterSettings,
+	type EuContentFilterSettingsInput,
 } from "./content-filter.js";
 
 export { FAILURE_LABELS, failureLabel } from "./compliance-failure-labels.js";
@@ -444,9 +455,12 @@ export {
 	baseLimitEnvVar,
 	getBaseLimit,
 	getNextSpendTier,
+	getMediaInflightClass,
 	getOrgInflightLimit,
 	getOrgInflightStaleSeconds,
+	getOrgMediaInflightLimit,
 	getOrgSpendTier,
+	getTierMediaInflightLimit,
 	getPlanClass,
 	getRateLimitEnvNumber,
 	INFLIGHT_LIMITED_KEYS,
@@ -457,6 +471,7 @@ export {
 	isTopUpVelocityGatedOrg,
 	limitHitsKey,
 	orgInflightKey,
+	orgMediaInflightKey,
 	PATH_RATE_LIMITS,
 	resolvePathRateLimit,
 	resolveTrustTierOverride,
@@ -475,6 +490,7 @@ export {
 	type ContentFilterLevel,
 	type ContentFilterTierOrg,
 	type ResolvedContentFilterTier,
+	type MediaInflightClass,
 	type NextSpendTierInfo,
 	type OrgLimitType,
 	type PathRateLimitConfig,

@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "d55f3d61-16bd-4d00-bc1c-6ca010e70cc4",
+  "prevIds": [
+    "0486d1a6-ecee-4edf-b8d5-f6c23a035882"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "organization",
+        "enterprise_features"
+      ],
+      "writes": [
+        "s|col|public.organization.enterprise_features",
+        "n|col|public.organization.enterprise_features",
+        "e|col|public.organization.enterprise_features"
+      ],
+      "reads": [
+        "n|tbl|public.organization",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization",
+        "name": "enterprise_features",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 1,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

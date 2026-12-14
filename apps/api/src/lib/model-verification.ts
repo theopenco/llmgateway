@@ -40,6 +40,7 @@ export const modelVerificationSchema = z.object({
 						label: z.string(),
 						status: z.enum(["passed", "failed"]),
 						feedback: z.string().optional(),
+						inconclusive: z.boolean().optional(),
 					}),
 				)
 				.optional(),
@@ -58,6 +59,7 @@ const CAPABILITY_KEYS = [
 	"audio",
 	"tools",
 	"supportedToolChoices",
+	"requiresBase64Images",
 	"jsonOutput",
 	"jsonOutputSchema",
 	"reasoning",
@@ -240,6 +242,10 @@ export function verificationTargetCovers(
 		(proven.decisions ?? false) === (required.decisions ?? false) &&
 		(proven.region ?? null) === (required.region ?? null) &&
 		BOOLEAN_CAPABILITIES.every((key) => proven[key] || !required[key]) &&
+		// A run that sent images inline only never proved image URLs work.
+		(!required.vision ||
+			!proven.requiresBase64Images ||
+			Boolean(required.requiresBase64Images)) &&
 		// Web search proven in one wire format says nothing about another.
 		(!required.webSearch ||
 			(proven.webSearchFormat ?? null) ===
@@ -395,7 +401,9 @@ export async function enqueueModelVerification(
 			modelProviderMappingId: input.modelProviderMappingId ?? null,
 			requestedBy: input.requestedBy,
 			target,
-			checks: createQueuedModelVerificationChecks(input.target),
+			checks: createQueuedModelVerificationChecks(input.target, {
+				postQuantumTls: providerCompanyId !== null,
+			}),
 			credentialSource: credential.credentialSource,
 			credentialCiphertext: null,
 		})

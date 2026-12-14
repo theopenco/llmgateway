@@ -63,6 +63,7 @@ import {
 	collectProviderEnvCredentials,
 	readProviderEnvInventory,
 	hasMessageContentVerification,
+	hasPostQuantumTlsVerification,
 } from "@llmgateway/actions";
 import {
 	AIRSIDE_BASELINE_MARGIN,
@@ -610,7 +611,8 @@ adminAirside.openapi(approveFiling, async (c) => {
 			!proof ||
 			proof.status !== "passed" ||
 			!verificationTargetCovers(proof.target, required) ||
-			!hasMessageContentVerification(required, proof.checks)
+			!hasMessageContentVerification(required, proof.checks) ||
+			!hasPostQuantumTlsVerification(proof.checks)
 		) {
 			throw new HTTPException(409, {
 				message:

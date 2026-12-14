@@ -5,6 +5,8 @@ import {
 import {
 	effectivePlanWithoutEnterpriseAccess,
 	hasOrganizationEnterpriseAccess,
+	hasOrganizationEnterpriseFeature,
+	type EnterpriseFeatureOrganization,
 } from "@llmgateway/shared/enterprise-license";
 
 type OrganizationForVariant =
@@ -13,7 +15,7 @@ type OrganizationForVariant =
 	  })
 	| undefined;
 
-export { hasOrganizationEnterpriseAccess };
+export { hasOrganizationEnterpriseAccess, hasOrganizationEnterpriseFeature };
 
 export function getLicensedOrganizationEnvVariant(
 	organization: OrganizationForVariant,
@@ -40,16 +42,15 @@ export function getLicensedOrganizationPlan(
 
 /**
  * Whether the organization may use a model. `enterpriseOnly` models require
- * enterprise access, which is only granted after KYC.
+ * the `enterprise_models` feature, which is only granted after KYC.
  */
 export function canUseModel(
 	model: Pick<ModelDefinition, "enterpriseOnly">,
-	organizationId: string | null | undefined,
-	plan: string | null | undefined,
+	organization: EnterpriseFeatureOrganization | null | undefined,
 ): boolean {
 	return (
 		!model.enterpriseOnly ||
-		hasOrganizationEnterpriseAccess(organizationId, plan)
+		hasOrganizationEnterpriseFeature(organization, "enterprise_models")
 	);
 }
 

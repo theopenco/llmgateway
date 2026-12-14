@@ -27,6 +27,7 @@ import {
 	newBatchFileId,
 	newBatchRequestId,
 	parseBatchInput,
+	PROJECT_USAGE_LIMIT_ERROR_CODE,
 	toStoredResponseBody,
 	type BatchLineError,
 } from "@llmgateway/shared/batch";
@@ -64,6 +65,7 @@ const THROTTLED_STATUSES = new Set([402, 429, 529]);
 const USAGE_LIMIT_ERROR_CODES = new Set([
 	API_KEY_USAGE_LIMIT_ERROR_CODE,
 	MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
+	PROJECT_USAGE_LIMIT_ERROR_CODE,
 ]);
 const INTERRUPTED_ERROR = {
 	code: "request_interrupted",

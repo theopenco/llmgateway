@@ -10,6 +10,7 @@ import { lookup } from "node:dns/promises";
 
 import { Agent, fetch as undiciFetch } from "undici";
 
+import { postQuantumOnlyTls } from "./post-quantum-tls.js";
 import {
 	assertSafeContentUrl,
 	assertSafeProviderBaseUrl,
@@ -107,7 +108,7 @@ let safeUserUrlAgent: Agent | undefined;
 
 function getSafeUserUrlAgent(): Agent {
 	safeUserUrlAgent ??= new Agent({
-		connect: { lookup: safeOutboundLookup },
+		connect: { lookup: safeOutboundLookup, ...postQuantumOnlyTls() },
 	});
 	return safeUserUrlAgent;
 }

@@ -1,0 +1,82 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "da2155ba-5d8e-4054-9e36-e6e49f596dc8",
+  "prevIds": [
+    "d55f3d61-16bd-4d00-bc1c-6ca010e70cc4",
+    "b174f188-e6db-41f9-8c19-d254859eec72"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "enterprise_contact_submission",
+        "seats"
+      ],
+      "writes": [
+        "s|col|public.enterprise_contact_submission.seats",
+        "n|col|public.enterprise_contact_submission.seats",
+        "e|col|public.enterprise_contact_submission.seats"
+      ],
+      "reads": [
+        "n|tbl|public.enterprise_contact_submission",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "enterprise_contact_submission",
+        "needs"
+      ],
+      "writes": [
+        "s|col|public.enterprise_contact_submission.needs",
+        "n|col|public.enterprise_contact_submission.needs",
+        "e|col|public.enterprise_contact_submission.needs"
+      ],
+      "reads": [
+        "n|tbl|public.enterprise_contact_submission",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "enterprise_contact_submission",
+        "name": "seats",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "enterprise_contact_submission",
+        "name": "needs",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 1,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

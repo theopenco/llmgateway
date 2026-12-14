@@ -50,12 +50,12 @@ export function TopBar({
 				/>
 			)}
 			<div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
-				<div className="w-[120px] sm:w-[200px]">
+				<div className="w-[120px] sm:w-[200px] md:w-[160px] lg:w-[200px]">
 					<ModelSearch />
 				</div>
 				<ChangelogNotifications entries={announcementEntries} />
 				<UsageNotifications />
-				<ThemeToggle size="compact" className="hidden md:inline-flex" />
+				<ThemeToggle size="compact" className="hidden lg:inline-flex" />
 			</div>
 		</header>
 	);

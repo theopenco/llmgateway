@@ -1,3 +1,4 @@
+import { alephAlphaModels } from "./models/aleph-alpha.js";
 import { alibabaModels } from "./models/alibaba.js";
 import { amazonModels } from "./models/amazon.js";
 import { anthropicModels } from "./models/anthropic.js";
@@ -246,6 +247,16 @@ export interface ProviderRegion {
 	 */
 	cacheWriteInputPrice1h?: Price;
 	/**
+	 * Price per audio input token in USD for this region.
+	 * When absent, falls back to the mapping-level inputAudioPrice.
+	 */
+	inputAudioPrice?: Price;
+	/**
+	 * Price per cached audio input token in USD for this region.
+	 * When absent, falls back to the mapping-level cachedInputAudioPrice.
+	 */
+	cachedInputAudioPrice?: Price;
+	/**
 	 * Context-length based pricing tiers for this region.
 	 * When absent, falls back to the mapping-level pricingTiers.
 	 */
@@ -480,6 +491,11 @@ export interface ProviderModelMapping {
 	 * Seedream 5.5). Billed per input image on top of the output price.
 	 */
 	perInputImagePrice?: Price;
+	/**
+	 * Input images per request billed at $0 before `perInputImagePrice`
+	 * applies (Seedream 5.0 Pro: the first reference image is free).
+	 */
+	freeInputImages?: number;
 	/**
 	 * Per-image prices by output pixel area, ascending, for providers that bill
 	 * by area band. Used when a `WIDTHxHEIGHT` size has no `perImagePrice` key.
@@ -864,6 +880,52 @@ export interface ProviderModelMapping {
 	 */
 	svgOutput?: boolean;
 	/**
+	 * Image `size` values in `WIDTHxHEIGHT` form this mapping accepts. The
+	 * list is exhaustive unless `supportsCustomImageSize` is set, in which
+	 * case it lists presets covering common aspect ratios. Omitted when the
+	 * mapping takes no pixel sizes (it sizes by aspect ratio and resolution).
+	 */
+	supportedImageSizes?: string[];
+	/**
+	 * Whether the mapping accepts `WIDTHxHEIGHT` sizes beyond
+	 * `supportedImageSizes`, within limits the provider enforces.
+	 */
+	supportsCustomImageSize?: boolean;
+	/**
+	 * Values the mapping honours as `aspect_ratio`. Omitted when the mapping
+	 * ignores `aspect_ratio` and is shaped by `size` instead.
+	 */
+	supportedAspectRatios?: string[];
+	/**
+	 * Resolution tiers accepted as `size` (e.g. "1K", "2K", "4K").
+	 */
+	supportedImageResolutions?: string[];
+	/**
+	 * Values accepted as image `quality`. Omitted when the provider has no
+	 * quality control.
+	 */
+	supportedImageQualities?: string[];
+	/**
+	 * Maximum input images per request: reference or source images for image
+	 * models, `reference_images` for video models (start/end frames are
+	 * declared separately). 0 when the mapping accepts none.
+	 */
+	maxInputImages?: number;
+	/**
+	 * Maximum images one request can return (`n`). Omitted when the provider
+	 * has no fixed limit.
+	 */
+	maxImagesPerRequest?: number;
+	/**
+	 * Whether `background: "transparent"` returns an image with transparency.
+	 */
+	supportsTransparentBackground?: boolean;
+	/**
+	 * Whether the mapping edits or composes from input images
+	 * (`/v1/images/edits`, or image parts in chat).
+	 */
+	supportsImageEdit?: boolean;
+	/**
 	 * Whether this model uses a dedicated embeddings API.
 	 * When true, requests are routed to a provider-specific /v1/embeddings endpoint
 	 * and pricing is computed against input tokens only (no completion tokens).
@@ -1008,10 +1070,25 @@ export interface ProviderModelMapping {
 	 */
 	supportsVideoWithoutAudio?: boolean;
 	/**
+	 * Whether the mapping accepts a starting frame (`image`) for
+	 * image-to-video generation.
+	 */
+	supportsVideoStartFrame?: boolean;
+	/**
+	 * Whether the mapping accepts an ending frame (`last_frame`) alongside the
+	 * starting frame.
+	 */
+	supportsVideoEndFrame?: boolean;
+	/**
 	 * The output is as long as the input audio rather than the requested
 	 * `seconds`, so per-second billing uses the measured output duration.
 	 */
 	videoDurationFollowsAudio?: boolean;
+	/**
+	 * Draft mode: `draft: true` renders a 480p draft, and `draft_id` later
+	 * renders it again at 1080p or 4K from the same seed and inputs.
+	 */
+	supportsVideoDraft?: boolean;
 }
 
 export type StabilityLevel = "stable" | "beta" | "unstable" | "experimental";
@@ -1040,6 +1117,11 @@ export interface ModelDefinition {
 	 * Mappings to provider models
 	 */
 	providers: ProviderModelMapping[];
+	/**
+	 * Whether the creator publishes the model's weights for download.
+	 * Unset means proprietary.
+	 */
+	openWeights?: boolean;
 	/**
 	 * Whether this model is free to use
 	 */
@@ -1119,6 +1201,7 @@ export const models = [
 	...minimaxModels,
 	...moonshotModels,
 	...alibabaModels,
+	...alephAlphaModels,
 	...atlascloudModels,
 	...atriaModels,
 	...baaiModels,

@@ -49,6 +49,7 @@ export const ROUTING_EXCLUSION_REASON_MESSAGES = {
 	// Credential / configuration reachability.
 	no_provider_key: "no provider key or managed credential available",
 	locked_region: "provider key is locked to a different region",
+	data_region: "deployment runs outside the gateway's data region (EU)",
 	// Catalogue state.
 	deprecated: "mapping is deprecated",
 	// Runtime state. Pre-election exclusions use filteredProviders; fail-open and
@@ -124,6 +125,7 @@ export const ROUTING_EXCLUSION_REASON_LABELS: Record<
 	coding_plan_cache: "Coding plan caching",
 	no_provider_key: "No key",
 	locked_region: "Locked region",
+	data_region: "Data region",
 	deprecated: "Deprecated",
 	rate_limited: "Rate limited",
 	low_uptime: "Low uptime",

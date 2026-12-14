@@ -1014,7 +1014,7 @@ function ProviderKeyErrorTypes({
 							Group similar
 						</Button>
 						<div
-							className="flex items-center gap-1"
+							className="flex flex-wrap items-center gap-1"
 							role="group"
 							aria-label="Error details time range"
 						>

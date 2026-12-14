@@ -7,8 +7,12 @@ import type { Provider } from "@llmgateway/models";
  * Some Google API deployments include thoughtsTokenCount inside candidatesTokenCount,
  * while others report them separately.
  *
- * Detection: if promptTokenCount + candidatesTokenCount == totalTokenCount,
- * thinking tokens are already included in candidatesTokenCount.
+ * Detection: if promptTokenCount + candidatesTokenCount + toolUsePromptTokenCount
+ * == totalTokenCount, thinking tokens are already included in candidatesTokenCount.
+ * toolUsePromptTokenCount (for example Google Search grounding) is part of
+ * totalTokenCount and never part of candidatesTokenCount. Leaving it out of the
+ * check makes a grounded thinking response look like thoughts were reported
+ * separately, so they are added a second time.
  * Reference: https://github.com/simonw/llm-gemini/issues/75
  */
 export function adjustGoogleCandidateTokens(
@@ -16,7 +20,12 @@ export function adjustGoogleCandidateTokens(
 	thoughtsTokenCount: number | null | undefined,
 	promptTokenCount: number | null,
 	totalTokenCount: number | null | undefined,
+	toolUsePromptTokenCount: number | null | undefined = 0,
 ): number {
+	const toolUseTokens =
+		typeof toolUsePromptTokenCount === "number" && toolUsePromptTokenCount > 0
+			? toolUsePromptTokenCount
+			: 0;
 	if (
 		thoughtsTokenCount &&
 		thoughtsTokenCount > 0 &&
@@ -24,7 +33,7 @@ export function adjustGoogleCandidateTokens(
 		promptTokenCount !== null &&
 		typeof totalTokenCount === "number" &&
 		totalTokenCount > 0 &&
-		promptTokenCount + candidatesTokenCount === totalTokenCount
+		promptTokenCount + candidatesTokenCount + toolUseTokens === totalTokenCount
 	) {
 		return Math.max(0, candidatesTokenCount - thoughtsTokenCount);
 	}
@@ -154,6 +163,10 @@ export function extractTokenUsage(
 					}
 				}
 
+				// Tokens the model read from tool results (e.g. Google Search
+				// grounding) sit in totalTokenCount, not in candidatesTokenCount.
+				toolUsePromptTokens = data.usageMetadata.toolUsePromptTokenCount ?? 0;
+
 				// Adjust for inconsistent Google API behavior where
 				// candidatesTokenCount may already include thoughtsTokenCount
 				if (rawCandidates !== null) {
@@ -162,6 +175,7 @@ export function extractTokenUsage(
 						reasoningTokens,
 						promptTokens,
 						data.usageMetadata.totalTokenCount,
+						toolUsePromptTokens,
 					);
 				}
 
@@ -189,9 +203,7 @@ export function extractTokenUsage(
 				// completionTokens includes reasoning for correct totals
 				completionTokens = (rawCandidates ?? 0) + (reasoningTokens ?? 0);
 
-				// Calculate total; tokens the model read from tool results (e.g. Google
-				// Search grounding) are billed on top of the prompt and candidates
-				toolUsePromptTokens = data.usageMetadata.toolUsePromptTokenCount ?? 0;
+				// Tool-use prompt tokens are billed on top of the prompt and candidates
 				totalTokens =
 					(promptTokens ?? 0) + (completionTokens ?? 0) + toolUsePromptTokens;
 			}

@@ -64,3 +64,32 @@ describe("markdown content negotiation", () => {
 		expect(response.headers.get("location")).toBe("https://app.example/md");
 	});
 });
+
+describe("MCP link previews", () => {
+	test.each(["Twitterbot/1.0", "Slackbot-LinkExpanding 1.0", "Discordbot/2.0"])(
+		"serves the page to %s for a wildcard request",
+		(agent) => {
+			const res = proxy(
+				new NextRequest("https://app.example/mcp", {
+					headers: { accept: "*/*", "user-agent": agent },
+				}),
+			);
+			expect(res.headers.get("x-middleware-next")).toBe("1");
+		},
+	);
+	test.each([
+		["POST", "*/*"],
+		["GET", "text/event-stream"],
+	])("keeps %s %s on the protocol endpoint", (method, accept) => {
+		vi.stubEnv("GATEWAY_URL", "https://gateway.example");
+		const res = proxy(
+			new NextRequest("https://app.example/mcp", {
+				method,
+				headers: { accept, "user-agent": "Discordbot/2.0" },
+			}),
+		);
+		expect(res.headers.get("x-middleware-rewrite")).toBe(
+			"https://gateway.example/mcp",
+		);
+	});
+});

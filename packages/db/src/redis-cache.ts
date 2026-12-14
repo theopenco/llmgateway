@@ -1,11 +1,15 @@
 import { Cache, type MutationOption } from "drizzle-orm/cache/core";
 
-import { invalidateSwrByTables } from "@llmgateway/cache";
+import {
+	evictSwrMirrors,
+	fanOutCacheInvalidation,
+	resetSwrLocalMirrorClaims,
+} from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 
 import { SCHEMA_CACHE_VERSION } from "./schema-cache-version.js";
 
-import type { Redis } from "ioredis";
+import type { ChainableCommander, Redis } from "ioredis";
 
 interface CacheConfig {
 	ex?: number;
@@ -56,7 +60,15 @@ export class RedisCache extends Cache {
 	): Promise<any[] | undefined> {
 		try {
 			const cacheKey = this.keyPrefix + key;
-			const cached = await this.redisClient.get(cacheKey);
+			const checkTables = isAutoInvalidate === true && tables.length > 0;
+			// One round trip for the entry and its tables' last-modified stamps:
+			// this runs for every cached query on the gateway hot path.
+			const [cached, ...timestamps] = checkTables
+				? await this.redisClient.mget(
+						cacheKey,
+						...tables.map((table) => this.tablePrefix + table),
+					)
+				: [await this.redisClient.get(cacheKey)];
 
 			if (!cached) {
 				return undefined;
@@ -65,12 +77,9 @@ export class RedisCache extends Cache {
 			const parsed = JSON.parse(cached);
 
 			// If auto-invalidate is enabled, check if any associated tables have been modified
-			if (isAutoInvalidate && tables.length > 0) {
-				const lastModified = await this.getLastModified(tables);
-				if (parsed.timestamp < lastModified) {
-					await this.redisClient.del(cacheKey);
-					return undefined;
-				}
+			if (checkTables && parsed.timestamp < maxTimestamp(timestamps)) {
+				await this.redisClient.del(cacheKey);
+				return undefined;
 			}
 
 			logger.trace(`Cache hit for key: ${key}`, { tables });
@@ -146,36 +155,29 @@ export class RedisCache extends Cache {
 	}
 
 	public async onMutate(params: MutationOption): Promise<void> {
+		const tables = this.normalizeTables(params.tables);
+		const tags = this.normalizeTags(params.tags);
+		if (tables.length === 0 && tags.length === 0) {
+			return;
+		}
 		try {
-			const tables = this.normalizeTables(params.tables);
-			const tags = this.normalizeTags(params.tags);
-
-			// Update last modified timestamp for affected tables
-			if (tables.length > 0) {
-				await this.updateLastModified(tables);
-			}
-
-			// Invalidate by tags if provided
-			if (tags.length > 0) {
-				await this.invalidateByTags(tags);
-			}
-
-			// Invalidate all cache entries related to these tables
-			if (tables.length > 0) {
-				await this.invalidateByTables(tables);
-			}
-
-			// Invalidate SWR fallback mirrors for these tables
-			if (tables.length > 0) {
-				await invalidateSwrByTables(tables);
-			}
-
+			await fanOutCacheInvalidation(
+				"drizzle.onMutate",
+				this.redisClient,
+				async (client) => await this.evictFrom(client, tables, tags),
+			);
 			logger.trace("Cache invalidated on mutation", { tables, tags });
 		} catch (error) {
 			logger.error(
 				"Error invalidating cache on mutation",
 				error instanceof Error ? error : new Error(String(error)),
+				{ tables, tags },
 			);
+		} finally {
+			if (tables.length > 0) {
+				// Re-prime the invalidated SWR mirrors from this process on the next fetch.
+				resetSwrLocalMirrorClaims();
+			}
 		}
 	}
 
@@ -209,132 +211,143 @@ export class RedisCache extends Cache {
 		return Array.isArray(tags) ? tags : [tags];
 	}
 
-	private async getLastModified(tables: string[]): Promise<number> {
-		try {
-			const keys = tables.map((table) => this.tablePrefix + table);
-			const timestamps = await this.redisClient.mget(...keys);
-
-			let maxTimestamp = 0;
-			for (const timestamp of timestamps) {
-				if (timestamp) {
-					maxTimestamp = Math.max(maxTimestamp, parseInt(timestamp, 10));
-				}
-			}
-
-			return maxTimestamp;
-		} catch (error) {
-			logger.error(
-				"Error getting last modified timestamps",
-				error instanceof Error ? error : new Error(String(error)),
-			);
-			return Date.now(); // Return current time to force cache miss
+	private async updateLastModified(
+		client: Redis,
+		tables: string[],
+	): Promise<void> {
+		const timestamp = Date.now().toString();
+		const pipeline = client.pipeline();
+		for (const table of tables) {
+			pipeline.set(this.tablePrefix + table, timestamp);
 		}
+		await execPipeline(pipeline);
 	}
 
-	private async updateLastModified(tables: string[]): Promise<void> {
-		try {
-			const timestamp = Date.now().toString();
-			const pipeline = this.redisClient.pipeline();
+	private async invalidateByTags(client: Redis, tags: string[]): Promise<void> {
+		const allKeysToDelete = new Set<string>();
 
-			for (const table of tables) {
-				pipeline.set(this.tablePrefix + table, timestamp);
-			}
-
-			await pipeline.exec();
-		} catch (error) {
-			logger.error(
-				"Error updating last modified timestamps",
-				error instanceof Error ? error : new Error(String(error)),
-			);
+		// Collect keys from tag sets. Issued together so auto-pipelining sends
+		// them in one round trip: a cross-region host would otherwise pay one
+		// RTT per tag and a large settlement batch would outrun the fan-out
+		// timeout.
+		const tagKeySets = await Promise.all(
+			tags.map(async (tag) => await client.smembers(this.tagPrefix + tag)),
+		);
+		for (const key of tagKeySets.flat()) {
+			allKeysToDelete.add(key);
 		}
-	}
 
-	private async invalidateByTags(tags: string[]): Promise<void> {
-		try {
-			const allKeysToDelete = new Set<string>();
+		if (allKeysToDelete.size > 0) {
+			await this.deleteKeysInBatches(client, Array.from(allKeysToDelete));
 
-			// Collect keys from tag sets
+			// Clean up tag sets
+			const pipeline = client.pipeline();
 			for (const tag of tags) {
-				const tagKeysSet = this.tagPrefix + tag;
-				const tagKeys = await this.redisClient.smembers(tagKeysSet);
-				for (const key of tagKeys) {
-					allKeysToDelete.add(key);
-				}
+				pipeline.del(this.tagPrefix + tag);
 			}
-
-			// Delete keys in batches
-			if (allKeysToDelete.size > 0) {
-				await this.deleteKeysInBatches(Array.from(allKeysToDelete));
-
-				// Clean up tag sets
-				const pipeline = this.redisClient.pipeline();
-				for (const tag of tags) {
-					pipeline.del(this.tagPrefix + tag);
-				}
-				await pipeline.exec();
-			}
-		} catch (error) {
-			logger.error(
-				"Error invalidating cache by tags",
-				error instanceof Error ? error : new Error(String(error)),
-			);
+			await execPipeline(pipeline);
 		}
 	}
 
-	private async invalidateByTables(tables: string[]): Promise<void> {
-		try {
-			const allKeysToDelete = new Set<string>();
+	private async invalidateByTables(
+		client: Redis,
+		tables: string[],
+	): Promise<void> {
+		const allKeysToDelete = new Set<string>();
 
-			// Collect keys from table index sets
+		// Collect keys from table index sets, in one round trip (see above).
+		const tableKeySets = await Promise.all(
+			tables.map(
+				async (table) => await client.smembers(this.tableKeysPrefix + table),
+			),
+		);
+		for (const key of tableKeySets.flat()) {
+			allKeysToDelete.add(key);
+		}
+
+		if (allKeysToDelete.size > 0) {
+			const keysArray = Array.from(allKeysToDelete);
+			await this.deleteKeysInBatches(client, keysArray);
+
+			// Remove the invalidated keys from the table index sets
+			const pipeline = client.pipeline();
 			for (const table of tables) {
 				const tableKeysSet = this.tableKeysPrefix + table;
-				const tableKeys = await this.redisClient.smembers(tableKeysSet);
-				for (const key of tableKeys) {
-					allKeysToDelete.add(key);
+				for (const key of keysArray) {
+					pipeline.srem(tableKeysSet, key);
 				}
 			}
+			await execPipeline(pipeline);
 
-			// Delete keys in batches and clean up table indices
-			if (allKeysToDelete.size > 0) {
-				const keysArray = Array.from(allKeysToDelete);
-				await this.deleteKeysInBatches(keysArray);
-
-				// Remove keys from table index sets
-				const pipeline = this.redisClient.pipeline();
-				for (const table of tables) {
-					const tableKeysSet = this.tableKeysPrefix + table;
-					// Remove invalidated keys from the set
-					for (const key of keysArray) {
-						pipeline.srem(tableKeysSet, key);
-					}
-				}
-				await pipeline.exec();
-
-				logger.trace(`Invalidated ${keysArray.length} cache entries`, {
-					tables,
-				});
-			}
-		} catch (error) {
-			logger.error(
-				"Error invalidating cache by tables",
-				error instanceof Error ? error : new Error(String(error)),
-			);
+			logger.trace(`Invalidated ${keysArray.length} cache entries`, {
+				tables,
+			});
 		}
 	}
 
-	private async deleteKeysInBatches(keys: string[]): Promise<void> {
-		try {
-			for (let i = 0; i < keys.length; i += this.batchSize) {
-				const batch = keys.slice(i, i + this.batchSize);
-				if (batch.length > 0) {
-					await this.redisClient.unlink(...batch);
-				}
+	private async deleteKeysInBatches(
+		client: Redis,
+		keys: string[],
+	): Promise<void> {
+		for (let i = 0; i < keys.length; i += this.batchSize) {
+			const batch = keys.slice(i, i + this.batchSize);
+			if (batch.length > 0) {
+				await client.unlink(...batch);
 			}
-		} catch (error) {
-			logger.error(
-				"Error deleting keys in batches",
-				error instanceof Error ? error : new Error(String(error)),
-			);
 		}
+	}
+
+	// Applies one mutation's evictions to `client`. Every step runs even when an
+	// earlier one fails, so a partial Redis failure still evicts what it can;
+	// the first error is rethrown afterwards. Not named `invalidate`: drizzle()
+	// overwrites that property on the cache instance it is given.
+	private async evictFrom(
+		client: Redis,
+		tables: string[],
+		tags: string[],
+	): Promise<void> {
+		const errors: unknown[] = [];
+		const step = async (run: () => Promise<void>): Promise<void> => {
+			try {
+				await run();
+			} catch (error) {
+				errors.push(error);
+			}
+		};
+
+		if (tables.length > 0) {
+			// Bump the tables' last-modified stamps so auto-invalidating reads miss.
+			await step(async () => await this.updateLastModified(client, tables));
+		}
+		if (tags.length > 0) {
+			await step(async () => await this.invalidateByTags(client, tags));
+		}
+		if (tables.length > 0) {
+			await step(async () => await this.invalidateByTables(client, tables));
+			// SWR fallback mirrors of these tables.
+			await step(async () => await evictSwrMirrors(client, tables));
+		}
+
+		if (errors.length > 0) {
+			throw errors[0];
+		}
+	}
+}
+
+function maxTimestamp(timestamps: (string | null)[]): number {
+	let max = 0;
+	for (const timestamp of timestamps) {
+		if (timestamp) {
+			max = Math.max(max, parseInt(timestamp, 10));
+		}
+	}
+	return max;
+}
+// ioredis resolves a pipeline even when single commands fail; surface those.
+async function execPipeline(pipeline: ChainableCommander): Promise<void> {
+	const results = await pipeline.exec();
+	const failed = results?.find(([error]) => error !== null);
+	if (failed?.[0]) {
+		throw failed[0];
 	}
 }

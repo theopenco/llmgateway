@@ -3,6 +3,7 @@ import {
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
+import { isAutoJoinDomainTrusted } from "@/lib/sso-auto-join-domain.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
 import { isPublicSuffix } from "@/lib/sso-domains.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
@@ -10,7 +11,7 @@ import { recomputeUserTeam } from "@/lib/sso-teams.js";
 import { logAuditEvent } from "@llmgateway/audit";
 import { db, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import { generateAutoJoinEmailHtml, sendTransactionalEmail } from "./email.js";
 
@@ -179,10 +180,18 @@ export async function autoJoinByEmailDomain(
 		},
 	});
 
-	if (
-		!organization ||
-		!hasOrganizationEnterpriseAccess(organization.id, organization.plan)
-	) {
+	if (!organization || !hasOrganizationEnterpriseFeature(organization, "sso")) {
+		return null;
+	}
+
+	// Re-checked on every sign-in: a domain proven only by an SSO connection
+	// stops granting membership once that connection is unverified or removed.
+	if (!(await isAutoJoinDomainTrusted(organization))) {
+		logger.warn("Skipped SSO domain auto-join for an unproven domain", {
+			userId: params.userId,
+			organizationId: organization.id,
+			domain,
+		});
 		return null;
 	}
 
@@ -248,10 +257,7 @@ export async function autoJoinSsoProviderOrganization({
 		},
 	});
 
-	if (
-		!organization ||
-		!hasOrganizationEnterpriseAccess(organization.id, organization.plan)
-	) {
+	if (!organization || !hasOrganizationEnterpriseFeature(organization, "sso")) {
 		return null;
 	}
 

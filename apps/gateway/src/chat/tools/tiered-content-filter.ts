@@ -1,10 +1,14 @@
+import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { getOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
 
 import {
+	CONTENT_FILTER_CSAM_CATEGORY,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
+	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
 	getOrgContentFilterTier,
+	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { randomFloat } from "@llmgateway/shared/random";
 
@@ -74,10 +78,6 @@ export interface TieredContentFilterEvaluation {
 	categoryInputTypes?: Record<string, ContentFilterInputType[]>;
 }
 
-const CSAM_CATEGORY = "sexual/minors";
-
-const DEFAULT_STRICT_SCORE_THRESHOLD = 0.5;
-const DEFAULT_LENIENT_SCORE_THRESHOLD = 0.9;
 /** A request with many images can fail once per image; the stored row stays small. */
 const MAX_STORED_MODERATION_ERRORS = 5;
 
@@ -104,17 +104,14 @@ export function getContentFilterScoreThresholds(): {
 } {
 	const strict = getScoreThreshold(
 		"LLM_CONTENT_FILTER_TIER_STRICT_SCORE_THRESHOLD",
-		DEFAULT_STRICT_SCORE_THRESHOLD,
+		DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS.strict,
 	);
 	const lenient = getScoreThreshold(
 		"LLM_CONTENT_FILTER_TIER_LENIENT_SCORE_THRESHOLD",
-		DEFAULT_LENIENT_SCORE_THRESHOLD,
+		DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS.lenient,
 	);
 	if (strict > lenient) {
-		return {
-			strict: DEFAULT_STRICT_SCORE_THRESHOLD,
-			lenient: DEFAULT_LENIENT_SCORE_THRESHOLD,
-		};
+		return { ...DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS };
 	}
 	return { strict, lenient };
 }
@@ -152,9 +149,14 @@ export function isContentFilterSampled(
 export async function resolveTieredContentFilterPlan(
 	organization: TieredContentFilterOrg,
 	providerId: string,
-	settings: ContentFilterSettings,
+	storedSettings: ContentFilterSettings,
 	random: () => number = randomFloat,
 ): Promise<TieredContentFilterPlan | null> {
+	// EU mode runs only the internal classifier in the EU cluster, whatever
+	// settings the caller passed.
+	const settings = isEuGatewayMode()
+		? toEuContentFilterSettings(storedSettings)
+		: storedSettings;
 	// Optional: settings cached by an older release lack these fields.
 	const providerEnforced =
 		(settings.enforceProviderIds?.includes(providerId) ?? false) ||
@@ -273,7 +275,8 @@ export function evaluateTieredContentFilter(
 			categoryScores[category] = Math.max(categoryScores[category] ?? 0, score);
 			if (
 				score > threshold ||
-				(category === CSAM_CATEGORY && score > csamScoreThreshold)
+				(category === CONTENT_FILTER_CSAM_CATEGORY &&
+					score > csamScoreThreshold)
 			) {
 				matched.add(category);
 				resultMatched.push(category);

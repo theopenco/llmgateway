@@ -18,6 +18,7 @@ import {
 import { Input } from "@/lib/components/input";
 import { Label } from "@/lib/components/label";
 import { Switch } from "@/lib/components/switch";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useFetchClient } from "@/lib/fetch-client";
 
 import { canManageProject } from "@llmgateway/shared/organization-roles";
@@ -324,7 +325,8 @@ export function RoutingConfigClient({
 
 	const role = teamData?.members.find((m) => m.userId === user?.id)?.role;
 	const canManage =
-		selectedOrganization?.enterpriseAccess === true && canManageProject(role);
+		hasEnterpriseFeature(selectedOrganization, "advanced_routing") &&
+		canManageProject(role);
 
 	const [state, setState] = useState<RoutingConfigState>(emptyState());
 	const [defaults, setDefaults] = useState<DefaultsResponse | null>(null);

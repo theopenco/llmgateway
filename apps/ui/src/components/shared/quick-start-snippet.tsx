@@ -107,7 +107,7 @@ const { text } = await generateText({
 						the OpenAI SDK — just change the base URL — or use our dedicated AI
 						SDK provider.
 					</p>
-					<div className="flex gap-2">
+					<div className="flex flex-wrap gap-2">
 						<Button
 							variant={activeTab === "curl" ? "default" : "outline"}
 							size="sm"
@@ -152,7 +152,7 @@ const { text } = await generateText({
 							<Copy className="h-3.5 w-3.5" />
 							<span className="sr-only">Copy code</span>
 						</Button>
-						<pre className="overflow-x-auto p-4 text-xs font-mono leading-relaxed">
+						<pre className="overflow-x-auto p-4 pr-12 text-xs font-mono leading-relaxed">
 							{code}
 						</pre>
 					</div>

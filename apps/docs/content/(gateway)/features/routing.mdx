@@ -158,6 +158,25 @@ so round robin can affect account-local prompt-cache hits. Required credential
 pins, including encrypted-reasoning replays, still take precedence. Organization
 BYOK keys and environment credentials retain their existing selection behavior.
 
+### Dedicated credentials
+
+A platform-managed key can be dedicated to specific organizations. Those
+organizations select from their dedicated keys for that provider, with the
+strategies above; no other organization uses them. By default an organization
+with a dedicated key is locked to its dedicated keys: shared keys and
+environment credentials never serve it, and a request no dedicated key can
+serve fails.
+
+With **Fall back to shared credentials** on, the dedicated keys are a
+preferred tier instead. A healthy dedicated key serves first; when none can
+serve the request (unhealthy, excluded after a failure, at a cap, or not
+covering the model), the shared keys follow with their own variant, region and
+strategy rules. When the provider has no shared managed key, the environment
+credentials are the fallback, and they are tried before an unhealthy dedicated
+key. An unhealthy dedicated key remains the last resort otherwise. If any of an
+organization's dedicated keys for a provider is locked, the provider stays
+locked for that organization.
+
 ## Model Selection
 
 ### Any Model Name
@@ -563,6 +582,10 @@ Such a region still works from an API key alone, via the provider's shared entry
 point, but that endpoint is rate-limited and carries no SLA. Set the workspace
 ID on the provider key (copy it from the API Host shown when you create the key)
 to route through your own endpoint instead.
+
+##### EU endpoint
+
+On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidate list is restricted to deployments in EU regions: automatic routing, `provider/model` region selection, retries, fallback and low-uptime protection only consider EU regions, and providers that default to a global region are pinned to an EU region instead. There is no cross-region fallback. A pin to a non-EU region, or a model with no EU deployment, returns `400` with `code: "model_not_available_in_region"`. [Smart routing](#smart-routing) skips its request classifier there and serves the configured fallback model, or the cheapest eligible model on your list. Regional pins such as `google-vertex/your-model-id:eu` work on both endpoints.
 
 #### Low-Uptime Protection
 

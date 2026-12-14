@@ -24,7 +24,7 @@ export const products: Record<ProductId, Product> = {
 		id: "devpass",
 		name: "DevPass",
 		tagline:
-			"Flat monthly plans for Claude Code, Cursor, and every coding agent.",
+			"Flat monthly plans for Claude Code, Grok Build, and every coding agent.",
 		docsUrl: "/devpass",
 		appUrl: "https://devpass.llmgateway.io/dashboard",
 		appLabel: "Open DevPass",

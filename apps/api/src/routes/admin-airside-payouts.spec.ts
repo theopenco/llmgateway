@@ -119,6 +119,28 @@ describe("Airside payout statements", () => {
 		expect((await carrierStatements(OTHER_COMPANY_ID)).status).toBe(404);
 	});
 
+	test("postpaid statements stay internal to admins", async () => {
+		await db
+			.update(tables.providerClaim)
+			.set({ billingMode: "postpaid" })
+			.where(eq(tables.providerClaim.providerId, CARRIER));
+
+		const response = await carrierStatements();
+		expect(response.status).toBe(200);
+		expect((await response.json()).statements).toEqual([]);
+		const report = await app.request(
+			`/airside/payouts/${STATEMENT_ID}/report?providerCompanyId=${COMPANY_ID}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(report.status).toBe(404);
+
+		const listed = await app.request("/admin/airside/payouts", {
+			headers: { Cookie: cookie },
+		});
+		const { statements } = (await listed.json()) as { statements: Statement[] };
+		expect(statements.map((statement) => statement.id)).toContain(STATEMENT_ID);
+	});
+
 	test("adjust, approve, reopen and mark paid", async () => {
 		const unexplained = await call(
 			`/admin/airside/payouts/${STATEMENT_ID}`,
@@ -353,7 +375,39 @@ describe("Airside payout statements", () => {
 					providerId: CARRIER,
 					name: "Payout Spec Carrier",
 					liveSince: "2026-08-15T00:00:00.000Z",
+					backfillFrom: "2026-08-15T00:00:00.000Z",
 				},
+			]);
+		});
+
+		test("backfills a postpaid carrier before its claim went live", async () => {
+			await db
+				.update(tables.providerClaim)
+				.set({ billingMode: "postpaid" })
+				.where(eq(tables.providerClaim.providerId, CARRIER));
+			await db.insert(tables.globalModelStats).values(
+				statsRow("model-a", "2026-07-20T00:00:00Z", {
+					cost: 30,
+					fee: 6,
+					requests: 3,
+				}),
+			);
+
+			const created = await call("/admin/airside/payouts/backfill", "POST", {
+				providerId: CARRIER,
+				month: "2026-07",
+			});
+			expect(created.status).toBe(201);
+			expect((await created.json()).statement).toMatchObject({
+				grossAmount: "30.00",
+				gatewayFeeAmount: "0.00",
+				payoutAmount: "30.00",
+			});
+			const listed = await app.request("/admin/airside/payouts", {
+				headers: { Cookie: cookie },
+			});
+			expect((await listed.json()).carriers).toEqual([
+				expect.objectContaining({ providerId: CARRIER, backfillFrom: null }),
 			]);
 		});
 

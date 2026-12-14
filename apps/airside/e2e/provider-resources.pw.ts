@@ -33,9 +33,9 @@ test("registration reuses canonical metadata and lets providers copy a tariff", 
 	await expect(page.getByLabel("Family", { exact: true })).toHaveCount(0);
 	await page.getByTestId("cached-input-price").fill("9");
 	await page.getByRole("button", { name: "Use catalog price" }).click();
-	await expect(page.getByTestId("input-price")).toHaveValue("0.1");
-	await expect(page.getByTestId("output-price")).toHaveValue("0.5");
-	await expect(page.getByTestId("cached-input-price")).toHaveValue("");
+	await expect(page.getByTestId("input-price")).toHaveValue("0.17");
+	await expect(page.getByTestId("output-price")).toHaveValue("0.36");
+	await expect(page.getByTestId("cached-input-price")).toHaveValue("0.09");
 	await expect(page.getByTestId("request-price")).toHaveValue("0");
 	await page.getByTestId("model-name-input").fill("new-provider-model");
 	await expect(page.getByLabel("Display name", { exact: true })).toHaveValue(

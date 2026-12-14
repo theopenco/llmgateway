@@ -8,7 +8,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 
 A **session** ties together the requests that belong to the same conversation or workflow. By attaching a stable session identifier to your requests, LLMGateway can treat them as a unit — keeping provider routing consistent across turns and letting you trace and filter the whole conversation in the dashboard.
 
-Sessions are the foundation for several features. Today they power **sticky provider routing** and **session-level observability**; more session-scoped capabilities will build on the same identifier over time.
+Sessions are the foundation for several features. Today they power **sticky provider routing**, **session-level observability** and, on Enterprise, [shared sessions](/features/shared-sessions) that let coding agents continue each other's work.
 
 Provider stickiness never overrides [compliance policies](/features/compliance): each turn must satisfy both the enabled organization policy and any policy on the API key making that request.
 

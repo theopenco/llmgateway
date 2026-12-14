@@ -6,6 +6,8 @@ import { Badge } from "@/components/ui/badge";
 import { requireSession } from "@/lib/require-session";
 import { createServerApiClient } from "@/lib/server-api";
 
+import { enterpriseContactNeedLabels } from "@llmgateway/shared/enterprise-contact";
+
 import { DeleteSubmissionButton } from "./delete-button";
 import { ReplyForm } from "./reply-form";
 
@@ -135,6 +137,24 @@ export default async function ContactSubmissionDetailPage({
 							</dt>
 							<dd className="mt-1">{data.size}</dd>
 						</div>
+						{data.seats && (
+							<div>
+								<dt className="text-sm font-medium text-muted-foreground">
+									Seats
+								</dt>
+								<dd className="mt-1">{data.seats}</dd>
+							</div>
+						)}
+						{data.needs && data.needs.length > 0 && (
+							<div>
+								<dt className="text-sm font-medium text-muted-foreground">
+									Looking For
+								</dt>
+								<dd className="mt-1">
+									{enterpriseContactNeedLabels(data.needs).join(", ")}
+								</dd>
+							</div>
+						)}
 						{deploymentLabel(data.deployment) && (
 							<div>
 								<dt className="text-sm font-medium text-muted-foreground">

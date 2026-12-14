@@ -281,6 +281,7 @@ describe.each(["llmgateway-cli", "llmgateway-lounge-ios"])(
 					name: "Device SSO Test",
 					billingEmail: "billing@example.com",
 					plan: "enterprise",
+					enterpriseFeatures: ["sso"],
 				})
 				.returning();
 			await db.insert(tables.ssoProvider).values({

@@ -58,6 +58,7 @@ export async function deleteAll() {
 			await db.delete(tables.contentFilterHourlyApiKeyStats);
 			await db.delete(tables.contentFilterHourlyErrorStats);
 			await db.delete(tables.contentFilterHourlyModelStats);
+			await db.delete(tables.contentFilterHourlyScoreStats);
 			await db.delete(tables.contentFilterHourlyStats);
 			await db.delete(tables.contentFilterFlaggedPayload);
 			await db.delete(projectHourlyStats);

@@ -49,6 +49,7 @@ import {
 	TableRow,
 } from "@/lib/components/table";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import {
@@ -95,7 +96,10 @@ export function OrgModelsClient({
 	const queryClient = useQueryClient();
 	const searchParams = useSearchParams();
 
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"custom_providers",
+	);
 
 	// Project-scoped developers can browse the directory but not manage the
 	// custom-model catalog — mutations are owner/admin-only (enforced
@@ -134,10 +138,10 @@ export function OrgModelsClient({
 		[customModelsData, selectedOrganization?.id],
 	);
 
-	// Mirrors the gateway's getActiveCompliancePolicy: enterprise orgs with an
-	// explicitly enabled policy only.
+	// Mirrors the gateway's getActiveCompliancePolicy, which enforces any
+	// explicitly enabled policy.
 	const activePolicy: ProviderCompliancePolicy | undefined =
-		isEnterprise && selectedOrganization?.providerCompliancePolicy?.enabled
+		selectedOrganization?.providerCompliancePolicy?.enabled
 			? selectedOrganization.providerCompliancePolicy
 			: undefined;
 

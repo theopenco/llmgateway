@@ -8,7 +8,7 @@ import { toast } from "sonner";
 
 import ApiKeySection from "@/app/dashboard/components/ApiKeySection";
 import UsageSummaryCard from "@/app/dashboard/components/UsageSummaryCard";
-import { usePlans } from "@/app/dashboard/plans";
+import { getCycleCarriedIn, usePlans } from "@/app/dashboard/plans";
 import { useDevPlanStatus } from "@/app/dashboard/useDevPlanStatus";
 import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
@@ -24,6 +24,9 @@ const CodingAgents = dynamic(
 );
 const QuickStart = dynamic(
 	() => import("@/app/dashboard/components/QuickStart"),
+);
+const EuEndpointCard = dynamic(
+	() => import("@/app/dashboard/components/EuEndpointCard"),
 );
 const CapHitResetOfferDialog = dynamic(
 	() => import("@/app/dashboard/components/CapHitResetOfferDialog"),
@@ -130,6 +133,7 @@ export default function OverviewPage() {
 				planPrice={currentPlanData?.price}
 				creditsUsed={creditsUsed}
 				creditsLimit={creditsLimit}
+				carriedIn={getCycleCarriedIn(plans, devPlanStatus)}
 				dailyCreditsUsed={parseFloat(
 					devPlanStatus.devPlanDailyCreditsUsed ?? "0",
 				)}
@@ -178,6 +182,9 @@ export default function OverviewPage() {
 					)}
 				</div>
 			</div>
+
+			{/* Same key on eu.llmgateway.io */}
+			<EuEndpointCard />
 
 			{/* Coding Agents */}
 			{devPlanStatus.organizationId && (

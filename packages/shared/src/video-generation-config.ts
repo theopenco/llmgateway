@@ -509,7 +509,7 @@ export function supportsVideoFrameInput(modelId: string): boolean {
 		return providerId === undefined || providerId === "atlascloud";
 	}
 
-	if (isAlibabaWan3VideoModel(canonicalModelId)) {
+	if (isAlibabaImageInputVideoModel(canonicalModelId)) {
 		return providerId === undefined || providerId === "alibaba";
 	}
 
@@ -527,6 +527,7 @@ function isSeedance2ReferenceModel(canonicalModelId: string): boolean {
 	return (
 		canonicalModelId === "seedance-2-0" ||
 		canonicalModelId === "seedance-2-0-fast" ||
+		canonicalModelId === "seedance-2-0-mini" ||
 		canonicalModelId === "seedance-2-5" ||
 		canonicalModelId === "seedance-2-5-flash"
 	);
@@ -537,6 +538,7 @@ export function supportsVideoEndFrameInput(modelId: string): boolean {
 	return (
 		supportsVideoFrameInput(modelId) &&
 		!isGrokImagineVideoModel(canonicalModelId) &&
+		!isAlibabaHappyHorseVideoModel(canonicalModelId) &&
 		canonicalModelId !== "minimax-hailuo-2-3"
 	);
 }
@@ -550,10 +552,21 @@ function isGrokImagineVideoModel(canonicalModelId: string): boolean {
 	);
 }
 
-function isAlibabaWan3VideoModel(canonicalModelId: string): boolean {
+// Alibaba video models that accept frame and reference image inputs.
+function isAlibabaImageInputVideoModel(canonicalModelId: string): boolean {
 	return (
 		canonicalModelId === "wan-3-0-video" ||
-		canonicalModelId === "wan-3-0-video-prime"
+		canonicalModelId === "wan-3-0-video-prime" ||
+		canonicalModelId === "happywan" ||
+		canonicalModelId === "happywan-prime" ||
+		isAlibabaHappyHorseVideoModel(canonicalModelId)
+	);
+}
+
+function isAlibabaHappyHorseVideoModel(canonicalModelId: string): boolean {
+	return (
+		canonicalModelId === "happyhorse-1-1" ||
+		canonicalModelId === "happyhorse-1-0"
 	);
 }
 
@@ -600,7 +613,7 @@ export function supportsVideoReferenceInput(modelId: string): boolean {
 		return providerId === undefined || providerId === "atlascloud";
 	}
 
-	if (isAlibabaWan3VideoModel(canonicalModelId)) {
+	if (isAlibabaImageInputVideoModel(canonicalModelId)) {
 		return providerId === undefined || providerId === "alibaba";
 	}
 
@@ -715,7 +728,7 @@ function mappingSupportsVideoRequest(
 		}
 
 		if (mapping.providerId === "alibaba") {
-			return isAlibabaWan3VideoModel(mapping.modelId);
+			return isAlibabaImageInputVideoModel(mapping.modelId);
 		}
 
 		if (
@@ -747,7 +760,7 @@ function mappingSupportsVideoRequest(
 		}
 
 		if (mapping.providerId === "alibaba") {
-			return isAlibabaWan3VideoModel(mapping.modelId);
+			return isAlibabaImageInputVideoModel(mapping.modelId);
 		}
 
 		// Veo reference images are only supported on the veo-3.1 family.

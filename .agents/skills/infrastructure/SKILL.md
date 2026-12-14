@@ -20,6 +20,9 @@ production.
 Deploys apply migrations before rolling out new api, gateway, worker, and
 frontend images; new code may rely on new columns and backfills at startup.
 
+Redis is reachable only on the internal network, never the public internet, so
+do not add TLS (or post-quantum TLS) to Redis connections: it protects nothing.
+
 ## Client IP and country
 
 The GCP load balancer is the only edge, so request-origin data comes only from

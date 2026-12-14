@@ -23,6 +23,7 @@ import {
 	getApiKeyFingerprint,
 	hashApiKeyForStorage,
 } from "@llmgateway/shared/api-key-hash";
+import { ENTERPRISE_FEATURES } from "@llmgateway/shared/enterprise-features";
 
 import { closeDatabase, db, tables } from "./index.js";
 import { seedByokSplit } from "./seed-byok-split.js";
@@ -423,6 +424,7 @@ async function seedDemo() {
 		billingEmail: "owner@enterprise.demo",
 		credits: "4218.55",
 		plan: "enterprise",
+		enterpriseFeatures: [...ENTERPRISE_FEATURES],
 		kind: "default",
 		retentionLevel: "retain",
 		status: "active",

@@ -23,6 +23,16 @@ export const AIRSIDE_BILLING_MODE_DESCRIPTIONS: Record<
 };
 
 /**
+ * Billing modes the gateway settles by paying the carrier once a month, so
+ * each gets a monthly statement: payout carriers are paid out, postpaid
+ * carriers invoice us and the statement records what to pay.
+ */
+export const AIRSIDE_STATEMENT_BILLING_MODES = [
+	"postpaid",
+	"payout",
+] as const satisfies readonly AirsideBillingMode[];
+
+/**
  * Monthly payout statement lifecycle: the worker refreshes `draft` statements
  * from traffic rollups; `approved` freezes the amounts; `paid` records the
  * manual wire.
@@ -72,4 +82,55 @@ export function previousUtcMonth(now: Date): { start: Date; end: Date } {
 		Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - 1, 1),
 	);
 	return { start, end };
+}
+
+const DECIMAL_PRICE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseFare(price: string | null | undefined) {
+	if (!price || !DECIMAL_PRICE.test(price) || !Number.isFinite(Number(price))) {
+		return null;
+	}
+	const Fare =
+		price.length > Decimal.precision
+			? Decimal.clone({ precision: price.length })
+			: Decimal;
+	return new Fare(price);
+}
+
+/** Render a per-token price string (e.g. "2e-6") as USD per million tokens. */
+export function formatPerMillion(price: string | null | undefined): string {
+	const value = parseFare(price);
+	if (!value) {
+		return "—";
+	}
+	const perMillion = value.times(1_000_000);
+	if (perMillion.gt(0) && perMillion.lt(0.001)) {
+		return `$${perMillion.toSignificantDigits(3)}/M`;
+	}
+	return `$${perMillion.toNumber().toLocaleString("en-US", {
+		maximumFractionDigits: perMillion.lt(1) ? 3 : 2,
+	})}/M`;
+}
+
+/**
+ * Prices are stored per token, but nobody reasons in `0.3e-6`. The dialogs
+ * take dollars per million tokens and convert on the way in and out.
+ */
+export function perTokenToPerMillion(price: string | null | undefined): string {
+	return parseFare(price)?.times(1_000_000).toString() ?? "";
+}
+
+export function perMillionToPerToken(input: string): string {
+	const price = input.trim();
+	const value = parseFare(price);
+	if (!value) {
+		return price;
+	}
+	if (value.isZero()) {
+		return "0";
+	}
+	const coefficient = value.toString();
+	return coefficient.includes("e")
+		? value.div(1_000_000).toString()
+		: `${coefficient}e-6`;
 }

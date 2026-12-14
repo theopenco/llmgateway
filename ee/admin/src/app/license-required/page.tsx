@@ -25,8 +25,9 @@ export default function LicenseRequiredPage() {
 					</p>
 					<div className="flex gap-3 rounded-lg border bg-background p-4">
 						<KeyRound className="mt-0.5 h-5 w-5 shrink-0 text-foreground" />
-						<p>
-							Install a white-label <code>LLMGATEWAY_ENTERPRISE_LICENSE</code>
+						<p className="min-w-0">
+							Install a white-label{" "}
+							<code className="break-all">LLMGATEWAY_ENTERPRISE_LICENSE</code>{" "}
 							in the API and gateway environments, then restart the deployment.
 							A standard Enterprise license unlocks one organization, but not
 							this multi-organization admin dashboard.

@@ -1,3 +1,5 @@
+import { bufferedSseData } from "./extract-sse-event-data.js";
+
 /**
  * Collapses an OpenAI / Azure image-generation SSE stream into the same
  * non-streaming JSON shape the providers return when stream=false.
@@ -18,6 +20,8 @@
 
 interface CollapseResult {
 	json: Record<string, unknown>;
+	/** Length of the completed event's JSON, the response size to log. */
+	size: number;
 }
 
 interface CollapseError {
@@ -30,17 +34,24 @@ interface CollapseError {
 
 export type CollapseImageGenSseResult = CollapseResult | CollapseError;
 
+// A partial image event names its type as the first key. Its multi-MB payload
+// is discarded anyway, so it is recognized without JSON.parse; one that
+// mentions "error" is still parsed, since an error field makes it an error
+// event. Base64 data cannot contain a quote, so the substring check is exact.
+const PARTIAL_IMAGE_EVENT =
+	/^\{\s*"type"\s*:\s*"image_(?:generation|edit)\.partial_image"\s*,/;
+
+function isPartialImageEvent(payload: string): boolean {
+	return PARTIAL_IMAGE_EVENT.test(payload) && !payload.includes('"error"');
+}
+
 export function collapseImageGenSse(text: string): CollapseImageGenSseResult {
 	let completed: Record<string, unknown> | null = null;
+	let completedSize = 0;
 	let errorEvent: Record<string, unknown> | null = null;
 
-	for (const rawLine of text.split("\n")) {
-		const line = rawLine.trimEnd();
-		if (!line.startsWith("data:")) {
-			continue;
-		}
-		const payload = line.slice(5).trimStart();
-		if (!payload || payload === "[DONE]") {
+	for (const payload of bufferedSseData(text)) {
+		if (isPartialImageEvent(payload)) {
 			continue;
 		}
 		let parsed: unknown;
@@ -60,6 +71,7 @@ export function collapseImageGenSse(text: string): CollapseImageGenSseResult {
 			type === "image_edit.completed"
 		) {
 			completed = obj;
+			completedSize = payload.length;
 			break;
 		}
 		if (type === "error" || obj.error) {
@@ -133,5 +145,5 @@ export function collapseImageGenSse(text: string): CollapseImageGenSseResult {
 		json.background = completed.background;
 	}
 
-	return { json };
+	return { json, size: completedSize };
 }

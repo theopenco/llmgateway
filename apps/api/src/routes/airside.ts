@@ -117,9 +117,11 @@ import { sendTransactionalEmail } from "@/utils/email.js";
 
 import {
 	hasMessageContentVerification,
+	hasPostQuantumTlsVerification,
 	DAILY_MODEL_VERIFICATION_PREFIX,
 	autoApprovedFilingFields,
 	materializeAirsideModel,
+	requiresInlineImages,
 	setAirsideModelServing,
 	staticCatalogueHasActiveMapping,
 	syncAirsideModelMetadata,
@@ -148,8 +150,8 @@ import {
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
+	listingModelIdProblem,
 	models as catalogueModels,
-	modelIdProblem,
 	PROVIDER_API_FORMATS,
 	providers as catalogueProviders,
 } from "@llmgateway/models";
@@ -275,6 +277,7 @@ const verificationMappingSchema = z.object({
 	audio: z.boolean().optional(),
 	tools: z.boolean().optional(),
 	supportedToolChoices: supportedToolChoicesValue.nullish(),
+	requiresBase64Images: z.boolean().optional(),
 	jsonOutput: z.boolean().optional(),
 	jsonOutputSchema: z.boolean().optional(),
 	reasoning: z.boolean().optional(),
@@ -295,6 +298,7 @@ const proposedCapabilitiesSchema = z.object({
 	audio: z.boolean().optional(),
 	tools: z.boolean().optional(),
 	supportedToolChoices: supportedToolChoicesValue.nullish(),
+	requiresBase64Images: z.boolean().optional(),
 	jsonOutput: z.boolean().optional(),
 	jsonOutputSchema: z.boolean().optional(),
 	reasoning: z.boolean().optional(),
@@ -446,6 +450,8 @@ const modelSchema = z.object({
 	tools: z.boolean(),
 	// Accepted tool_choice modes; null = all of them.
 	supportedToolChoices: supportedToolChoicesValue.nullable(),
+	// Images go upstream as data URLs; the gateway inlines image URLs.
+	requiresBase64Images: z.boolean(),
 	jsonOutput: z.boolean(),
 	jsonOutputSchema: z.boolean(),
 	reasoning: z.boolean(),
@@ -680,6 +686,8 @@ function draftVerificationTarget(
 			proposed.supportedToolChoices === undefined
 				? model.supportedToolChoices
 				: proposed.supportedToolChoices,
+		requiresBase64Images:
+			proposed.requiresBase64Images ?? model.requiresBase64Images,
 		jsonOutput: proposed.jsonOutput ?? model.jsonOutput,
 		jsonOutputSchema: proposed.jsonOutputSchema ?? model.jsonOutputSchema,
 		reasoning: proposed.reasoning ?? model.reasoning,
@@ -762,6 +770,7 @@ function serializeModel(
 		audio: row.audio,
 		tools: row.tools,
 		supportedToolChoices: row.supportedToolChoices ?? null,
+		requiresBase64Images: row.requiresBase64Images,
 		jsonOutput: row.jsonOutput,
 		jsonOutputSchema: row.jsonOutputSchema,
 		reasoning: row.reasoning,
@@ -821,9 +830,9 @@ function requireVerifiedUser(user: SessionUserLike | null): SessionUserLike {
 	return resolved;
 }
 
-/** New listings must use a catalogue-style model id (see MODEL_ID_PATTERN). */
+/** New listings need a catalogue-style model id that is not a virtual alias. */
 function assertModelId(modelName: string) {
-	const problem = modelIdProblem(modelName);
+	const problem = listingModelIdProblem(modelName);
 	if (problem) {
 		throw new HTTPException(400, { message: problem });
 	}
@@ -1747,7 +1756,10 @@ const listCrew = createRoute({
 				"application/json": {
 					schema: z.object({
 						members: z.array(crewMemberSchema),
+						// Pending invitee emails; owners only (they manage the crew).
 						invites: z.array(crewInviteSchema),
+						// Pending invites reserve seats; visible to every member.
+						pendingInviteCount: z.number().int(),
 						viewerRole: z.enum(["owner", "member"]),
 						limit: z.number(),
 					}),
@@ -1781,11 +1793,15 @@ airside.openapi(listCrew, async (c) => {
 			name: member.user?.name ?? null,
 			createdAt: member.createdAt.toISOString(),
 		})),
-		invites: invites.map((invite) => ({
-			id: invite.id,
-			email: invite.email,
-			createdAt: invite.createdAt.toISOString(),
-		})),
+		invites:
+			membership.role === "owner"
+				? invites.map((invite) => ({
+						id: invite.id,
+						email: invite.email,
+						createdAt: invite.createdAt.toISOString(),
+					}))
+				: [],
+		pendingInviteCount: invites.length,
 		viewerRole: membership.role,
 		limit: AIRSIDE_CREW_MAX,
 	});
@@ -3118,6 +3134,7 @@ const createModel = createRoute({
 							audio: z.boolean().optional(),
 							tools: z.boolean().optional(),
 							supportedToolChoices: supportedToolChoicesValue.nullish(),
+							requiresBase64Images: z.boolean().optional(),
 							jsonOutput: z.boolean().optional(),
 							jsonOutputSchema: z.boolean().optional(),
 							reasoning: z.boolean().optional(),
@@ -3232,7 +3249,8 @@ airside.openapi(createModel, async (c) => {
 	});
 	if (
 		!verificationTargetsMatch(verification.target, target) ||
-		!hasMessageContentVerification(target, verification.checks)
+		!hasMessageContentVerification(target, verification.checks) ||
+		!hasPostQuantumTlsVerification(verification.checks)
 	) {
 		throw new HTTPException(409, {
 			message:
@@ -3263,6 +3281,13 @@ airside.openapi(createModel, async (c) => {
 					audio: body.audio ?? false,
 					tools: body.tools ?? false,
 					supportedToolChoices: body.supportedToolChoices ?? null,
+					// Also set when the preflight ran inline-only or its vision
+					// check saw an image URL refused: neither proved URLs work.
+					requiresBase64Images:
+						!body.decisions &&
+						(body.requiresBase64Images === true ||
+							verification.target.requiresBase64Images === true ||
+							requiresInlineImages(verification.checks)),
 					jsonOutput: body.jsonOutput ?? false,
 					jsonOutputSchema: body.jsonOutputSchema ?? false,
 					reasoning: body.reasoning ?? false,
@@ -3481,6 +3506,7 @@ airside.openapi(importCatalogueModels, async (c) => {
 					audio: Boolean(mapping.audio),
 					tools: mapping.tools ?? false,
 					supportedToolChoices: mapping.supportedToolChoices ?? null,
+					requiresBase64Images: mapping.requiresBase64Images ?? false,
 					jsonOutput: mapping.jsonOutput ?? false,
 					jsonOutputSchema: mapping.jsonOutputSchema ?? false,
 					reasoning: mapping.reasoning ?? false,
@@ -3837,7 +3863,8 @@ async function requirePassingPreflight(
 	if (
 		latest?.status !== "passed" ||
 		!verificationTargetCovers(latest.target, required) ||
-		!hasMessageContentVerification(required, latest.checks)
+		!hasMessageContentVerification(required, latest.checks) ||
+		!hasPostQuantumTlsVerification(latest.checks)
 	) {
 		throw new HTTPException(409, {
 			message: `Run preflight on this model as you are submitting it, and let it pass, before you ${action}.`,
@@ -4525,11 +4552,28 @@ const listPayouts = createRoute({
 	},
 });
 
+/**
+ * Carriers of the company on the payout mode. Postpaid carriers also get
+ * statements, but those only track the carrier's invoice for our admins.
+ */
+async function payoutCarrierIds(providerCompanyId: string) {
+	const claims = await db.query.providerClaim.findMany({
+		where: {
+			providerCompanyId: { eq: providerCompanyId },
+			billingMode: { eq: "payout" },
+			status: { in: ["active", "revoked"] },
+		},
+		columns: { providerId: true },
+	});
+	return new Set(claims.map((claim) => claim.providerId));
+}
+
 airside.openapi(listPayouts, async (c) => {
 	const user = requireUser(c.get("user"));
 	const { providerCompanyId } = c.req.valid("query");
 	await requireCompanyMembership(user.id, providerCompanyId);
-	const rows = await db
+	const carrierIds = await payoutCarrierIds(providerCompanyId);
+	const allRows = await db
 		.select()
 		.from(tables.airsidePayoutStatement)
 		.where(
@@ -4539,6 +4583,7 @@ airside.openapi(listPayouts, async (c) => {
 			desc(tables.airsidePayoutStatement.periodStart),
 			tables.airsidePayoutStatement.providerId,
 		);
+	const rows = allRows.filter((row) => carrierIds.has(row.providerId));
 	const names = await carrierNames(rows);
 	return c.json({
 		statements: rows.map((row) => serializePayoutStatement(row, names)),
@@ -4584,7 +4629,10 @@ airside.openapi(payoutReport, async (c) => {
 	const row = await db.query.airsidePayoutStatement.findFirst({
 		where: { id: { eq: id }, providerCompanyId: { eq: providerCompanyId } },
 	});
-	if (!row) {
+	if (
+		!row ||
+		!(await payoutCarrierIds(providerCompanyId)).has(row.providerId)
+	) {
 		throw new HTTPException(404, { message: "Statement not found" });
 	}
 	const models = await airsideCarrierTrafficByModel(

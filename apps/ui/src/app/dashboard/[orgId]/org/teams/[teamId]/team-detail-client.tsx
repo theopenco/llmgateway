@@ -69,6 +69,7 @@ import {
 	TableRow,
 } from "@/lib/components/table";
 import { toast } from "@/lib/components/use-toast";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import type { IamRule } from "@/components/iam/iam-rules-editor";
@@ -93,7 +94,10 @@ export function OrganizationTeamDetailClient() {
 	const router = useRouter();
 	const api = useApi();
 	const { buildOrgUrl, selectedOrganization } = useDashboardNavigation();
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(
+		selectedOrganization,
+		"access_control",
+	);
 	const backUrl = `${buildOrgUrl("org/team")}?tab=teams` as Route;
 
 	const { data, isLoading, isError, refetch } = useOrganizationTeam(

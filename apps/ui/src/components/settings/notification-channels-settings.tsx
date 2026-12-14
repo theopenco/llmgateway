@@ -10,6 +10,7 @@ import { Input } from "@/lib/components/input";
 import { Label } from "@/lib/components/label";
 import { toast } from "@/lib/components/use-toast";
 import { useDashboardContext } from "@/lib/dashboard-context";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 export function NotificationChannelsSettings() {
@@ -20,7 +21,7 @@ export function NotificationChannelsSettings() {
 	const { data: teamData } = useTeamMembers(organizationId);
 	const role = teamData?.members.find((m) => m.userId === user?.id)?.role;
 	const isAdmin = role === "owner" || role === "admin";
-	const enterprise = selectedOrganization?.enterpriseAccess === true;
+	const enterprise = hasEnterpriseFeature(selectedOrganization, "compliance");
 	// Saving and testing require enterprise access on the server; removal does not.
 	const canConfigure = isAdmin && enterprise;
 

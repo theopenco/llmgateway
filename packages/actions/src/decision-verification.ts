@@ -297,7 +297,7 @@ function visionDefect(body: unknown): string | null {
 
 const CHECK_TIMEOUT_ATTEMPTS = 3;
 
-function decisionsEndpoint(options: RunDecisionVerificationOptions): {
+export function decisionsEndpoint(options: RunDecisionVerificationOptions): {
 	url: string;
 	provider: ProviderId;
 } {

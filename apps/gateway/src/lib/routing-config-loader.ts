@@ -1,4 +1,4 @@
-import { hasOrganizationEnterpriseAccess } from "@/lib/enterprise.js";
+import { hasOrganizationEnterpriseFeature } from "@/lib/enterprise.js";
 
 import { swrWrap } from "@llmgateway/cache";
 import {
@@ -22,6 +22,8 @@ import {
 	type RoutingOrganizationKind,
 } from "@llmgateway/shared/routing-config";
 
+import type { EnterpriseFeatureOrganization } from "@llmgateway/shared/enterprise-license";
+
 const routingConfigTableName = getTableName(routingConfig);
 const providerPriorityDefaults = buildProviderPriorityDefaults();
 
@@ -39,13 +41,15 @@ interface StoredRoutingOverrides {
 
 export async function getResolvedRoutingConfig(
 	projectId: string | undefined,
-	organizationId: string | undefined,
-	orgPlan: string | undefined,
+	organization: EnterpriseFeatureOrganization | undefined,
 	orgKind?: RoutingOrganizationKind | null,
 	isCodingAgent = false,
 ): Promise<ResolvedRoutingConfig> {
 	const defaultsKind = isCodingAgent ? "devpass" : orgKind;
-	if (!projectId || !hasOrganizationEnterpriseAccess(organizationId, orgPlan)) {
+	if (
+		!projectId ||
+		!hasOrganizationEnterpriseFeature(organization, "advanced_routing")
+	) {
 		return resolveRoutingConfig(null, providerPriorityDefaults, defaultsKind);
 	}
 

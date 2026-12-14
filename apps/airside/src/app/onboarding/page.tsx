@@ -563,7 +563,7 @@ function OnboardingContent() {
 					{/* Step 1 — company */}
 					<section className="border-border bg-card rounded-xl border p-6">
 						<div className="mb-4 flex items-center gap-3">
-							<Building2 className="text-primary size-5" />
+							<Building2 className="text-primary size-5 shrink-0" />
 							<div>
 								<h2 className="font-display font-bold">
 									1 · Register your company
@@ -575,8 +575,8 @@ function OnboardingContent() {
 						</div>
 						{company ? (
 							<>
-								<div className="flex items-center justify-between">
-									<div>
+								<div className="flex items-center justify-between gap-3">
+									<div className="min-w-0 break-words">
 										<div className="font-medium">{company.name}</div>
 										{company.website ? (
 											<div className="text-muted-foreground text-sm">
@@ -689,7 +689,7 @@ function OnboardingContent() {
 					{company && company.paymentRequired ? (
 						<section className="border-border bg-card rounded-xl border p-6">
 							<div className="mb-4 flex items-center gap-3">
-								<CreditCard className="text-primary size-5" />
+								<CreditCard className="text-primary size-5 shrink-0" />
 								<div>
 									<h2 className="font-display font-bold">
 										2 · Pay the listing fee
@@ -778,7 +778,7 @@ function OnboardingContent() {
 					{/* Step 3 — claim */}
 					<section className="border-border bg-card rounded-xl border p-6">
 						<div className="mb-4 flex items-center gap-3">
-							<PlaneTakeoff className="text-primary size-5" />
+							<PlaneTakeoff className="text-primary size-5 shrink-0" />
 							<div>
 								<h2 className="font-display font-bold">
 									{company?.paymentRequired
@@ -843,9 +843,9 @@ function OnboardingContent() {
 									return (
 										<li
 											key={p.providerId}
-											className="border-border flex items-center justify-between rounded-lg border px-4 py-3"
+											className="border-border flex items-center justify-between gap-3 rounded-lg border px-4 py-3"
 										>
-											<div>
+											<div className="min-w-0 break-words">
 												<div className="font-medium">{p.name}</div>
 												<div className="text-muted-foreground font-mono text-xs">
 													{p.providerId} · matched {p.matchedDomain}
@@ -913,11 +913,13 @@ function OnboardingContent() {
 							.map((claim) => (
 								<div
 									key={claim.id}
-									className="border-border mt-3 flex items-center justify-between rounded-lg border px-4 py-3"
+									className="border-border mt-3 flex items-center justify-between gap-3 rounded-lg border px-4 py-3"
 								>
-									<div>
-										<div className="font-medium">{claim.providerName}</div>
-										<div className="text-muted-foreground font-mono text-xs">
+									<div className="min-w-0">
+										<div className="font-medium break-words">
+											{claim.providerName}
+										</div>
+										<div className="text-muted-foreground font-mono text-xs break-all">
 											{claim.providerId} · {claim.customBaseUrl}
 										</div>
 										{claim.customBaseUrl &&
@@ -957,7 +959,7 @@ function OnboardingContent() {
 								</div>
 							))}
 						{claimDomains.length > 0 ? (
-							<div className="mt-4 flex items-center justify-between gap-3">
+							<div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 								<p className="text-muted-foreground text-xs">
 									{registerBlockedReason ??
 										`Not in the catalogue? Register your own carrier — an inference API on ${claimDomains

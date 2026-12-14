@@ -182,7 +182,9 @@ async function verify(
 		gatewayExecutionVersion:
 			status === "passed" || status === "failed" ? (1 as const) : undefined,
 	};
-	const checks = createQueuedModelVerificationChecks(target).map((check) => ({
+	const checks = createQueuedModelVerificationChecks(target, {
+		postQuantumTls: true,
+	}).map((check) => ({
 		...check,
 		status: "passed" as const,
 	}));

@@ -112,7 +112,9 @@ function observation(
 ): AirsideVerificationObservation {
 	const daily = Boolean(job && isDailyModelVerification(job));
 	// A daily run queued without the heavy probes is judged without them.
-	const expected = createQueuedModelVerificationChecks(target).filter(
+	const expected = createQueuedModelVerificationChecks(target, {
+		postQuantumTls: true,
+	}).filter(
 		(check) =>
 			!daily ||
 			!DAILY_SKIPPED_CHECK_IDS.has(check.id) ||

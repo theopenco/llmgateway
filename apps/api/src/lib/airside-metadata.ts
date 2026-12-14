@@ -46,15 +46,18 @@ export const airsideModelMetadataSchema = z.object({
 	vision: z.boolean().optional(),
 	audio: z.boolean().optional(),
 	tools: z.boolean().optional(),
-	// Narrowing what the upstream accepts, unlike jsonOutputSchema/
-	// reasoningMaxTokens/webSearch, which stay out of this schema because a
-	// carrier may not raise them without a verification proving them.
 	supportedToolChoices: supportedToolChoicesValue.nullish(),
+	// Inline image URLs as data URLs; request shaping, not a capability claim.
+	requiresBase64Images: z.boolean().optional(),
 	// Changes what is sent upstream, so a change on a listing with web search
 	// needs a passing preflight in the new format.
 	webSearchFormat: webSearchFormatValue.nullish(),
+	// Raising any capability needs a passing preflight (see the PATCH route).
 	jsonOutput: z.boolean().optional(),
+	jsonOutputSchema: z.boolean().optional(),
 	reasoning: z.boolean().optional(),
+	reasoningMaxTokens: z.boolean().optional(),
+	webSearch: z.boolean().optional(),
 	reasoningEfforts: reasoningEffortsValue.nullish(),
 	maxRpm: z.number().int().positive().nullish(),
 	maxRpd: z.number().int().positive().nullish(),

@@ -2098,6 +2098,7 @@ function makeChargeRefundedEvent(overrides: {
 	paymentIntentId: string;
 	customer: string;
 	refunded?: boolean;
+	amount?: number;
 }): Stripe.ChargeRefundedEvent {
 	return {
 		id: "evt_test_charge_refunded",
@@ -2109,6 +2110,8 @@ function makeChargeRefundedEvent(overrides: {
 				customer: overrides.customer,
 				// true when the charge is fully refunded; false for a partial refund.
 				refunded: overrides.refunded ?? false,
+				amount: overrides.amount,
+				amount_captured: overrides.amount,
 				// Current Stripe API versions omit the invoice link on the charge.
 				invoice: null,
 			},
@@ -2351,6 +2354,67 @@ describe("handleChargeRefunded — dev plan refund tracking", () => {
 		expect(refunds).toHaveLength(1);
 	});
 
+	test("books an earlier partial refund delivered after a later one", async () => {
+		await db.insert(tables.organization).values({
+			id: ORG_ID,
+			name: "Acme Co",
+			billingEmail: "billing@acme.test",
+			stripeCustomerId: "cus_devpass_refund",
+			devPlan: "pro",
+			devPlanCreditsLimit: "237",
+			devPlanStripeSubscriptionId: SUB_ID,
+		});
+		await db.insert(tables.transaction).values({
+			organizationId: ORG_ID,
+			type: "dev_plan_start",
+			amount: "79",
+			currency: "USD",
+			status: "completed",
+			stripeInvoiceId: "in_devpass_refund",
+		});
+		stripeMock.invoicePayments.list.mockResolvedValue({
+			data: [{ invoice: "in_devpass_refund" }],
+		});
+		// Stripe lists newest first; the second refund completes the charge.
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [
+				{ id: "re_second", amount: 5900, reason: null, status: "succeeded" },
+				{ id: "re_failed", amount: 7900, reason: null, status: "failed" },
+				{ id: "re_first", amount: 2000, reason: null, status: "succeeded" },
+			],
+		});
+
+		// The first refund's delayed event still carries its partial snapshot.
+		await handleChargeRefunded(
+			makeChargeRefundedEvent({
+				paymentIntentId: "pi_devpass_refund",
+				customer: "cus_devpass_refund",
+				refunded: false,
+				amount: 7900,
+			}),
+		);
+		await handleChargeRefunded(
+			makeChargeRefundedEvent({
+				paymentIntentId: "pi_devpass_refund",
+				customer: "cus_devpass_refund",
+				refunded: true,
+				amount: 7900,
+			}),
+		);
+
+		const refunds = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID }, type: { eq: "credit_refund" } },
+			orderBy: { createdAt: "asc" },
+		});
+		expect(refunds.map((r) => [r.stripeRefundId, r.amount])).toEqual([
+			["re_first", "20"],
+			["re_second", "59"],
+		]);
+		expect(sendEmailMock).toHaveBeenCalledTimes(2);
+		expect(stripeMock.subscriptions.cancel).toHaveBeenCalledOnce();
+		expect(stripeMock.subscriptions.cancel).toHaveBeenCalledWith(SUB_ID);
+	});
+
 	test("records a refund for a chat_plan_start that stored only the invoice id", async () => {
 		// Chat plan checkout records chat_plan_start with the invoice id but no
 		// payment intent, exactly like DevPass. The handler must resolve the invoice
@@ -2591,5 +2655,123 @@ describe("handleChargeRefunded — credit top-up after a declined attempt", () =
 			where: { id: { eq: ORG_ID } },
 		});
 		expect(Number(org?.credits)).toBe(0);
+	});
+
+	test("deducts credits for every partial refund not yet booked", async () => {
+		await db.insert(tables.organization).values({
+			id: ORG_ID,
+			name: "Acme Co",
+			billingEmail: "billing@acme.test",
+			stripeCustomerId: "cus_topup_partial",
+			credits: "150",
+		});
+		await db.insert(tables.transaction).values({
+			organizationId: ORG_ID,
+			type: "credit_topup",
+			amount: "100",
+			creditAmount: "100",
+			currency: "USD",
+			status: "completed",
+			stripePaymentIntentId: "pi_topup_partial",
+		});
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [
+				{ id: "re_topup_b", amount: 3000, reason: null },
+				{ id: "re_topup_a", amount: 2000, reason: null },
+			],
+		});
+		const event = makeChargeRefundedEvent({
+			paymentIntentId: "pi_topup_partial",
+			customer: "cus_topup_partial",
+			amount: 10000,
+		});
+
+		await handleChargeRefunded(event);
+		await handleChargeRefunded(event);
+
+		const refunds = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID }, type: { eq: "credit_refund" } },
+		});
+		expect(
+			refunds.map((r) => [r.stripeRefundId, r.description]).sort(),
+		).toEqual([
+			["re_topup_a", "Credit refund: $20.00 (20.0% of original purchase)"],
+			["re_topup_b", "Credit refund: $30.00 (30.0% of original purchase)"],
+		]);
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(Number(org?.credits)).toBe(100);
+	});
+
+	test("skips refunds booked before rows carried a Stripe refund id", async () => {
+		await db.insert(tables.organization).values({
+			id: ORG_ID,
+			name: "Acme Co",
+			billingEmail: "billing@acme.test",
+			stripeCustomerId: "cus_topup_legacy",
+			credits: "80",
+		});
+		const [original] = await db
+			.insert(tables.transaction)
+			.values({
+				organizationId: ORG_ID,
+				type: "credit_topup",
+				amount: "100",
+				creditAmount: "100",
+				currency: "USD",
+				status: "completed",
+				stripePaymentIntentId: "pi_topup_legacy",
+			})
+			.returning();
+		const legacyBookedAt = new Date("2026-01-01T00:00:00Z");
+		await db.insert(tables.transaction).values({
+			organizationId: ORG_ID,
+			type: "credit_refund",
+			amount: "20",
+			creditAmount: "-20",
+			currency: "USD",
+			status: "completed",
+			stripePaymentIntentId: "pi_topup_legacy",
+			relatedTransactionId: original.id,
+			createdAt: legacyBookedAt,
+		});
+		const legacySeconds = legacyBookedAt.getTime() / 1000;
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [
+				{
+					id: "re_topup_new",
+					amount: 3000,
+					reason: null,
+					created: legacySeconds + 60,
+				},
+				{
+					id: "re_topup_legacy",
+					amount: 2000,
+					reason: null,
+					created: legacySeconds - 5,
+				},
+			],
+		});
+
+		await handleChargeRefunded(
+			makeChargeRefundedEvent({
+				paymentIntentId: "pi_topup_legacy",
+				customer: "cus_topup_legacy",
+				amount: 10000,
+			}),
+		);
+
+		const booked = await db.query.transaction.findMany({
+			where: {
+				organizationId: { eq: ORG_ID },
+				stripeRefundId: { isNotNull: true },
+			},
+		});
+		expect(booked.map((r) => r.stripeRefundId)).toEqual(["re_topup_new"]);
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(Number(org?.credits)).toBe(50);
 	});
 });

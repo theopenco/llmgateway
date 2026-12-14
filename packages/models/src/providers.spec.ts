@@ -752,7 +752,7 @@ describe("countryName", () => {
 		try {
 			const { countryName } = await import("./providers.js");
 			expect(countryName("US")).toBe("United States");
-			expect(countryName("DE")).toBe("DE");
+			expect(countryName("BR")).toBe("BR");
 		} finally {
 			vi.unstubAllGlobals();
 		}
@@ -761,6 +761,6 @@ describe("countryName", () => {
 	it("names countries with Intl.DisplayNames", async () => {
 		vi.resetModules();
 		const { countryName } = await import("./providers.js");
-		expect(countryName("DE")).toBe("Germany");
+		expect(countryName("BR")).toBe("Brazil");
 	});
 });

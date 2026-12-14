@@ -157,6 +157,68 @@ test("a name derived from the email is not spam-checked", async () => {
 	expect(sendTransactionalEmail).toHaveBeenCalledTimes(1);
 });
 
+async function submitWith(answers: { seats: string; needs: string[] }) {
+	return await app.request("/public/contact/enterprise", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ ...inquiry, ...answers }),
+	});
+}
+
+test.each([
+	{ seats: "1-3", needs: ["sso"] },
+	{ seats: "11-25", needs: ["gateway_api", "embed"] },
+])(
+	"an inquiry the free plan covers never reaches sales (%o)",
+	async (answers) => {
+		const response = await submitWith(answers);
+
+		expect(response.status).toBe(400);
+		expect(sendTransactionalEmail).not.toHaveBeenCalled();
+		expect(await loadSubmission()).toMatchObject({
+			spamFilterStatus: "rejected",
+			rejectionReason: "free_plan_fit",
+		});
+	},
+);
+
+test("legacy seat buckets from forms opened before a deploy still work", async () => {
+	expect((await submitWith({ seats: "1-2", needs: ["sso"] })).status).toBe(400);
+	expect((await submitWith({ seats: "3-10", needs: ["sso"] })).status).toBe(
+		200,
+	);
+	const rows = await db
+		.select({ seats: tables.enterpriseContactSubmission.seats })
+		.from(tables.enterpriseContactSubmission)
+		.where(eq(tables.enterpriseContactSubmission.email, inquiry.email));
+	expect(rows.map((r) => r.seats).sort()).toEqual(["1-3", "4-10"]);
+});
+
+test("reselling alone goes to sales, since it needs written permission", async () => {
+	expect((await submitWith({ seats: "4-10", needs: ["resell"] })).status).toBe(
+		200,
+	);
+});
+
+test("seats and needs are stored and reach sales", async () => {
+	const response = await submitWith({
+		seats: "11-25",
+		needs: ["sso", "resell", "sso"],
+	});
+
+	expect(response.status).toBe(200);
+	const row = await loadSubmission();
+	expect(row).toMatchObject({ seats: "11-25", needs: ["sso", "resell"] });
+
+	await confirm(signEnterpriseContactToken(row!.id));
+	const html: string = send.mock.calls[0][0].html;
+	expect(html).toContain("11-25");
+	expect(html).toContain("SSO (SAML / OIDC) and SCIM, Reselling API access");
+	expect(discord.notifyEnterpriseContact).toHaveBeenCalledWith(
+		expect.objectContaining({ seats: "11-25" }),
+	);
+});
+
 test("a failed sales delivery is retried on the next click", async () => {
 	await submit();
 	const row = await loadSubmission();

@@ -1,4 +1,7 @@
-import { isInternalApiOrigin } from "@/lib/api-origin.js";
+import {
+	isDetachedInternalRequest,
+	isInternalApiOrigin,
+} from "@/lib/api-origin.js";
 import { logGatewayClientError } from "@/lib/client-error-log.js";
 import { requestLogContext } from "@/lib/request-log-context.js";
 import { formSafetyIdentifierFields } from "@/lib/safety-identifier.js";
@@ -35,10 +38,14 @@ export const rejectionLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 ) => {
 	const config = resolvePathRateLimit(c.req.path, c.req.method);
 	const apiOrigin = config && origins[config.key];
+	// A detached hop (a background response) outlives the request that started
+	// it, so it is logged as a request of its own.
 	if (
 		c.req.method !== "POST" ||
 		!apiOrigin ||
-		(isInternalApiOrigin(c) && requestLogContext.getStore())
+		(isInternalApiOrigin(c) &&
+			!isDetachedInternalRequest(c) &&
+			requestLogContext.getStore())
 	) {
 		return await next();
 	}

@@ -6,12 +6,15 @@ import type {
 	SerializedApiKeyIamRule,
 } from "@llmgateway/db";
 import type { ApiKeyLimitConstraints } from "@llmgateway/shared";
+import type { EnterpriseFeature } from "@llmgateway/shared/enterprise-features";
 
 // `role` is the authenticated user's role in the org, populated by GET /orgs so
 // the dashboard can gate org-level UI for project-scoped "developer" members.
 export type Organization = SerializedOrganization & {
 	role?: "owner" | "admin" | "project_admin" | "developer";
 	enterpriseAccess?: boolean;
+	// Effective enterprise features; see `hasEnterpriseFeature`.
+	enterpriseFeatures?: EnterpriseFeature[];
 };
 export type Project = SerializedProject;
 export type User = SerializedUser | null;
@@ -29,4 +32,6 @@ export type ApiKey = Omit<SerializedApiKey, "token"> & {
 	periodRequestCount?: number | null;
 	// Start of the latest hour in which the key served a request.
 	lastUsedAt?: string | null;
+	// Expires later than the organization's maximum key lifetime allows, or never.
+	exceedsMaxLifetime?: boolean;
 };

@@ -11,7 +11,7 @@ import { createRoute } from "@/utils/create-route.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import { cdb, db, eq, tables } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -272,13 +272,13 @@ async function getManageableProviderKey(
 	}
 
 	if (
-		!hasOrganizationEnterpriseAccess(
-			providerKey.organization?.id,
-			providerKey.organization?.plan,
+		!hasOrganizationEnterpriseFeature(
+			providerKey.organization,
+			"custom_providers",
 		)
 	) {
 		throw new HTTPException(403, {
-			message: "Custom models require an enterprise plan",
+			message: "Custom models are not included in your enterprise plan",
 		});
 	}
 

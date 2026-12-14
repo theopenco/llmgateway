@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { redisClient, swrMirrorKey } from "@llmgateway/cache";
 
@@ -68,6 +68,59 @@ describe("RedisCache schema namespacing", () => {
 
 		expect(await redisClient.exists(currentLayoutKey)).toBe(0);
 		expect(await redisClient.exists(otherLayoutIndexedKey)).toBe(0);
+	});
+});
+
+describe("RedisCache auto-invalidating reads", () => {
+	let cache: RedisCache;
+
+	beforeEach(async () => {
+		await redisClient.del(...testKeys);
+		cache = new RedisCache(redisClient);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("reads the entry and table stamps in one command", async () => {
+		await cache.put("query-hash", [{ status: "active" }], ["api_key"], false);
+		const get = vi.spyOn(redisClient, "get");
+		const mget = vi.spyOn(redisClient, "mget");
+
+		expect(await cache.get("query-hash", ["api_key"], false, true)).toEqual([
+			{ status: "active" },
+		]);
+		expect(get).not.toHaveBeenCalled();
+		expect(mget).toHaveBeenCalledTimes(1);
+	});
+
+	it("drops an entry older than its table's last mutation", async () => {
+		await cache.put("query-hash", [{ status: "active" }], ["api_key"], false);
+		await redisClient.set("drizzle:tables:api_key", String(Date.now() + 1000));
+
+		expect(
+			await cache.get("query-hash", ["api_key"], false, true),
+		).toBeUndefined();
+		expect(await redisClient.exists(currentLayoutKey)).toBe(0);
+	});
+
+	it("serves an entry newer than its table's last mutation", async () => {
+		await redisClient.set("drizzle:tables:api_key", String(Date.now() - 1000));
+		await cache.put("query-hash", [{ status: "active" }], ["api_key"], false);
+
+		expect(await cache.get("query-hash", ["api_key"], false, true)).toEqual([
+			{ status: "active" },
+		]);
+	});
+
+	it("misses after a mutation through onMutate", async () => {
+		await cache.put("query-hash", [{ status: "active" }], ["api_key"], false);
+		await cache.onMutate({ tables: ["api_key"] });
+
+		expect(
+			await cache.get("query-hash", ["api_key"], false, true),
+		).toBeUndefined();
 	});
 });
 

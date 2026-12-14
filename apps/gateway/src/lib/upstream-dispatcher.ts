@@ -12,6 +12,10 @@ import {
 } from "@/lib/timeout-config.js";
 
 import { logger } from "@llmgateway/logger";
+import {
+	isPostQuantumOnlyTlsEnabled,
+	postQuantumOnlyTls,
+} from "@llmgateway/shared/post-quantum-tls";
 import { DEFAULT_ROUTING_TIMEOUTS } from "@llmgateway/shared/routing-config";
 import { safeOutboundLookup } from "@llmgateway/shared/url-safety-node";
 
@@ -71,7 +75,7 @@ export function installUpstreamDispatcher(): Dispatcher {
 	agent = new Agent({
 		...responseTimeouts(),
 		keepAliveTimeout: keepAliveTimeoutMs,
-		connect: { timeout: connectTimeoutMs },
+		connect: { timeout: connectTimeoutMs, ...postQuantumOnlyTls() },
 	});
 
 	const dispatcher =
@@ -86,6 +90,7 @@ export function installUpstreamDispatcher(): Dispatcher {
 		keepAliveTimeoutMs,
 		connectTimeoutMs,
 		dnsCacheTtlMs,
+		postQuantumOnlyTls: isPostQuantumOnlyTlsEnabled(),
 	});
 	return dispatcher;
 }
@@ -104,6 +109,7 @@ export function getTenantUpstreamDispatcher(): Dispatcher {
 			connect: {
 				timeout: envInt("UPSTREAM_CONNECT_TIMEOUT_MS", 10_000),
 				lookup: safeOutboundLookup,
+				...postQuantumOnlyTls(),
 			},
 		});
 		// Passed to the built-in fetch, whose bundled undici may predate v8's

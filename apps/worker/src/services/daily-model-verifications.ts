@@ -22,6 +22,7 @@ import {
 	tables,
 	providerKeyAllowsModel,
 } from "@llmgateway/db";
+import { DAILY_VERIFICATION_CATALOGUE_SETTING_ID } from "@llmgateway/shared";
 
 import type { ProviderModelVerificationTarget } from "@llmgateway/db";
 
@@ -166,6 +167,14 @@ export async function currentCredentialSource(
 	return modelVerificationEnvironmentToken(live.target) ? "environment" : null;
 }
 
+/** Admin toggle; catalogue mappings are skipped unless it is on. */
+async function dailyVerificationIncludesCatalogue(): Promise<boolean> {
+	const setting = await db.query.systemSetting.findFirst({
+		where: { id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID },
+	});
+	return setting?.enabled ?? false;
+}
+
 /** A deterministic primary key survives completion, restarts and replica races. */
 export async function scheduleDailyModelVerifications(
 	now = new Date(),
@@ -173,11 +182,16 @@ export async function scheduleDailyModelVerifications(
 	if (process.env.AIRSIDE_DAILY_VERIFICATION_ENABLED !== "true") {
 		return 0;
 	}
+	const includeCatalogue = await dailyVerificationIncludesCatalogue();
 	let queued = 0;
 	let cursor = "";
 	while (true) {
 		const mappings = await db.query.modelProviderMapping.findMany({
-			where: { id: { gt: cursor }, status: { eq: "active" } },
+			where: {
+				id: { gt: cursor },
+				status: { eq: "active" },
+				...(includeCatalogue ? {} : { source: { eq: "airside" as const } }),
+			},
 			columns: { id: true },
 			orderBy: { id: "asc" },
 			limit: 100,
@@ -226,6 +240,7 @@ export async function scheduleDailyModelVerifications(
 						}),
 						checks: createQueuedModelVerificationChecks(
 							dailyVerificationTarget(live.target),
+							{ postQuantumTls: Boolean(live.claim?.providerCompanyId) },
 						),
 						credentialSource,
 					})

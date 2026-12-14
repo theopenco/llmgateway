@@ -63,6 +63,7 @@ import { Switch } from "@/lib/components/switch";
 import { Textarea } from "@/lib/components/textarea";
 import { toast } from "@/lib/components/use-toast";
 import { useAppConfig } from "@/lib/config";
+import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 
 import type React from "react";
@@ -159,6 +160,67 @@ function ReadOnlyField({ label, value }: { label: string; value: string }) {
 	);
 }
 
+interface AutoJoinDomainStatus {
+	verificationRequired: boolean;
+	recordNamePrefix: string;
+	recordValue: string;
+	verifiedConnectionDomains: string[];
+}
+
+// Mirrors the API's suffix rule: a domain verified on an SSO connection also
+// proves its subdomains.
+function isCoveredByVerifiedConnection(
+	domain: string,
+	status: AutoJoinDomainStatus,
+): boolean {
+	const target = domain.trim().toLowerCase().replace(/^@/, "");
+	return status.verifiedConnectionDomains.some(
+		(verified) => target === verified || target.endsWith(`.${verified}`),
+	);
+}
+
+// On the hosted service an auto-join domain must be proven before it can be
+// saved: a DNS TXT record with this organization's token, or the domain is
+// already verified on one of the organization's SSO connections.
+function AutoJoinDomainProof({
+	domain,
+	status,
+}: {
+	domain: string;
+	status: AutoJoinDomainStatus | undefined;
+}) {
+	if (!status?.verificationRequired) {
+		return null;
+	}
+	const target = domain.trim().toLowerCase().replace(/^@/, "");
+	const verifiedList = status.verifiedConnectionDomains.join(", ");
+	if (target && isCoveredByVerifiedConnection(target, status)) {
+		return (
+			<p className="text-sm text-muted-foreground">
+				<strong>{target}</strong> is verified on one of your SSO connections, so
+				no DNS record is needed. Auto-join stops if that connection is removed
+				or loses verification.
+			</p>
+		);
+	}
+	return (
+		<div className="space-y-2 rounded-md border border-dashed p-3">
+			<p className="text-sm text-muted-foreground">
+				Prove you own {target ? <strong>{target}</strong> : "the domain"} before
+				saving: add this DNS TXT record at your DNS provider and wait for it to
+				propagate.
+				{verifiedList &&
+					` Domains verified on your SSO connections (${verifiedList}) and their subdomains need no record.`}
+			</p>
+			<ReadOnlyField
+				label="TXT record name"
+				value={`${status.recordNamePrefix}.${target || "<your-domain>"}`}
+			/>
+			<ReadOnlyField label="TXT record value" value={status.recordValue} />
+		</div>
+	);
+}
+
 export function SsoClient() {
 	const params = useParams();
 	const organizationId = params.orgId as string;
@@ -167,7 +229,7 @@ export function SsoClient() {
 	const queryClient = useQueryClient();
 	const { apiUrl } = useAppConfig();
 
-	const isEnterprise = selectedOrganization?.enterpriseAccess === true;
+	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "sso");
 
 	const [providerType, setProviderType] = useState<
 		"" | "okta" | "entra" | "generic" | "google"
@@ -264,6 +326,13 @@ export function SsoClient() {
 		{ enabled: !!organizationId && isEnterprise },
 	);
 
+	const autoJoinQuery = api.useQuery(
+		"get",
+		"/sso/auto-join-domain",
+		{ params: { query: { organizationId } } },
+		{ enabled: !!organizationId && isEnterprise },
+	);
+
 	const registerMutation = api.useMutation("post", "/sso/providers");
 	const deleteMutation = api.useMutation(
 		"delete",
@@ -272,6 +341,10 @@ export function SsoClient() {
 	const updateProvider = api.useMutation(
 		"patch",
 		"/sso/providers/{providerId}",
+	);
+	const verifyDomain = api.useMutation(
+		"post",
+		"/sso/providers/{providerId}/verify-domain",
 	);
 	const generateScim = api.useMutation("post", "/sso/scim");
 	const revokeScim = api.useMutation("delete", "/sso/scim");
@@ -288,6 +361,17 @@ export function SsoClient() {
 	function invalidateProviders() {
 		void queryClient.invalidateQueries({
 			queryKey: api.queryOptions("get", "/sso/providers", {
+				params: { query: { organizationId } },
+			}).queryKey,
+		});
+		invalidateAutoJoin();
+	}
+
+	// Auto-join can be proven by a verified SSO connection, so connection
+	// changes refresh it too.
+	function invalidateAutoJoin() {
+		void queryClient.invalidateQueries({
+			queryKey: api.queryOptions("get", "/sso/auto-join-domain", {
 				params: { query: { organizationId } },
 			}).queryKey,
 		});
@@ -384,16 +468,38 @@ export function SsoClient() {
 			return;
 		}
 		try {
-			await updateProvider.mutateAsync({
+			const updated = await updateProvider.mutateAsync({
 				params: { path: { providerId: domainEdit.providerId } },
 				body: { organizationId, domain: domainEdit.value.trim() },
 			});
-			toast({ title: "Email domains updated" });
+			toast({
+				title: "Email domains updated",
+				description:
+					updated.provider.verificationRecords.length > 0
+						? "New domains take effect once their DNS TXT records are verified."
+						: undefined,
+			});
 			setDomainEdit(null);
 			invalidateProviders();
 		} catch (error) {
 			toast({
 				title: getApiErrorMessage(error, "Failed to update domains"),
+				variant: "destructive",
+			});
+		}
+	}
+
+	async function handleVerifyDomains(providerId: string) {
+		try {
+			await verifyDomain.mutateAsync({
+				params: { path: { providerId } },
+				body: { organizationId },
+			});
+			toast({ title: "Domains verified" });
+			invalidateProviders();
+		} catch (error) {
+			toast({
+				title: getApiErrorMessage(error, "Failed to verify domains"),
 				variant: "destructive",
 			});
 		}
@@ -476,7 +582,7 @@ export function SsoClient() {
 			return;
 		}
 		try {
-			await registerMutation.mutateAsync({
+			const created = await registerMutation.mutateAsync({
 				body: {
 					organizationId,
 					providerId: effectiveSlug,
@@ -487,7 +593,13 @@ export function SsoClient() {
 					enforced,
 				},
 			});
-			toast({ title: "SSO connection created" });
+			toast({
+				title: "SSO connection created",
+				description:
+					created.provider.verificationRecords.length > 0
+						? "Publish the DNS TXT records shown on the connection, then verify your domains to enable sign-in."
+						: undefined,
+			});
 			setProviderType("");
 			setProviderId("");
 			setProviderIdEdited(false);
@@ -533,6 +645,7 @@ export function SsoClient() {
 			setProviderType("");
 			setDomain("");
 			setGoogleEdit(null);
+			invalidateAutoJoin();
 		} catch (error) {
 			toast({
 				title: getApiErrorMessage(
@@ -610,13 +723,19 @@ export function SsoClient() {
 	const googleDomain = selectedOrganization.ssoAutoJoinDomain ?? null;
 	const enforcedSamlDomains = new Set(
 		providers
-			.filter((provider) => provider.enforced)
+			.filter((provider) => provider.enforced && provider.domainVerified)
 			.flatMap((provider) =>
 				splitDomains(provider.domain).map((d) => d.toLowerCase()),
 			),
 	);
 	const googleDomainBlocked =
 		!!googleDomain && enforcedSamlDomains.has(googleDomain.toLowerCase());
+	// Saved, but no longer proven (e.g. the SSO connection that proved it was
+	// removed), so the API skips auto-join for it.
+	const googleDomainInactive =
+		!!googleDomain &&
+		autoJoinQuery.data?.domain === googleDomain &&
+		!autoJoinQuery.data.trusted;
 	// Google Workspace can't SCIM-provision custom apps, and group mappings ride
 	// on SCIM-pushed groups — with a Google-only setup they are inert, so
 	// their cards render disabled with an explanation instead of dead controls.
@@ -661,10 +780,23 @@ export function SsoClient() {
 													Email domains:
 												</span>
 												{splitDomains(provider.domain).map((d) => (
-													<Badge key={d} variant="secondary">
+													<Badge
+														key={d}
+														variant={
+															provider.domainVerified ? "secondary" : "outline"
+														}
+													>
 														{d}
+														{!provider.domainVerified && " (unverified)"}
 													</Badge>
 												))}
+												{splitDomains(provider.pendingDomains ?? "").map(
+													(d) => (
+														<Badge key={d} variant="outline">
+															{d} (pending verification)
+														</Badge>
+													),
+												)}
 												<Button
 													variant="ghost"
 													size="icon"
@@ -672,7 +804,11 @@ export function SsoClient() {
 													onClick={() =>
 														setDomainEdit({
 															providerId: provider.providerId,
-															value: formatDomains(provider.domain),
+															value: formatDomains(
+																[provider.domain, provider.pendingDomains]
+																	.filter(Boolean)
+																	.join(","),
+															),
 														})
 													}
 												>
@@ -698,6 +834,45 @@ export function SsoClient() {
 											<span className="sr-only">Delete connection</span>
 										</Button>
 									</div>
+									{provider.verificationRecords.length > 0 && (
+										<div className="space-y-3 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+											<div className="space-y-1">
+												<p className="text-sm font-medium">
+													{provider.domainVerified
+														? "Verify new email domains"
+														: "Verify your email domains to enable SSO"}
+												</p>
+												<p className="text-xs text-muted-foreground">
+													{provider.domainVerified
+														? "Sign-in keeps working for your verified domains. Users on the domains below can use SSO once you add these DNS TXT records and verify them."
+														: "SSO sign-in, Require SSO and account linking stay off until you prove you own these domains. Add a DNS TXT record for each domain at your DNS provider, then click Verify."}
+												</p>
+											</div>
+											{provider.verificationRecords.map((record) => (
+												<div key={record.domain} className="space-y-2">
+													<ReadOnlyField
+														label={`TXT record name (${record.domain})`}
+														value={record.name}
+													/>
+													<ReadOnlyField
+														label={`TXT record value (${record.domain})`}
+														value={record.value}
+													/>
+												</div>
+											))}
+											<Button
+												type="button"
+												size="sm"
+												onClick={() => handleVerifyDomains(provider.providerId)}
+												disabled={verifyDomain.isPending}
+											>
+												{verifyDomain.isPending && (
+													<Loader2 className="mr-2 h-4 w-4 animate-spin" />
+												)}
+												Verify domains
+											</Button>
+										</div>
+									)}
 									<ReadOnlyField
 										label={endpointLabels(provider.providerType).entityId}
 										value={provider.metadataUrl}
@@ -737,7 +912,12 @@ export function SsoClient() {
 										<span className="text-sm text-muted-foreground">
 											Auto-join domain:
 										</span>
-										<Badge variant="secondary">{googleDomain}</Badge>
+										<Badge
+											variant={googleDomainInactive ? "outline" : "secondary"}
+										>
+											{googleDomain}
+											{googleDomainInactive && " (not verified)"}
+										</Badge>
 										<Button
 											variant="ghost"
 											size="icon"
@@ -772,6 +952,24 @@ export function SsoClient() {
 								notified by email. No IdP setup needed — it uses the standard
 								“Sign in with Google” button.
 							</p>
+							{googleDomainInactive && (
+								<Alert variant="destructive">
+									<AlertDescription>
+										<p>
+											Auto-join is off: this organization has not proven it owns{" "}
+											<strong>{googleDomain}</strong>. Publish the DNS TXT
+											record below (or verify the domain on an SSO connection),
+											then save the domain again with the pencil icon.
+										</p>
+									</AlertDescription>
+								</Alert>
+							)}
+							{googleDomainInactive && (
+								<AutoJoinDomainProof
+									domain={googleDomain}
+									status={autoJoinQuery.data}
+								/>
+							)}
 							{googleDomainBlocked && (
 								<Alert variant="destructive">
 									<AlertDescription>
@@ -841,6 +1039,10 @@ export function SsoClient() {
 											(gmail.com, outlook.com, …) are not allowed, and a domain
 											can only be claimed by one organization.
 										</p>
+										<AutoJoinDomainProof
+											domain={domain}
+											status={autoJoinQuery.data}
+										/>
 									</div>
 								)}
 								{isSamlType && (
@@ -1380,6 +1582,14 @@ export function SsoClient() {
 								required
 							/>
 						</div>
+						{googleEdit !== null &&
+							(googleEdit.trim().toLowerCase() !== googleDomain ||
+								googleDomainInactive) && (
+								<AutoJoinDomainProof
+									domain={googleEdit}
+									status={autoJoinQuery.data}
+								/>
+							)}
 						<DialogFooter>
 							<Button
 								type="button"

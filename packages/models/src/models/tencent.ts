@@ -7,6 +7,7 @@ export const tencentModels = [
 		description:
 			"Tencent's 295B Mixture-of-Experts model with 21B active parameters, native 256K context support, and three reasoning modes for complex reasoning and agentic tasks.",
 		family: "tencent",
+		openWeights: true,
 		releasedAt: new Date("2026-07-06"),
 		providers: [
 			{
@@ -53,6 +54,11 @@ export const tencentModels = [
 			{
 				providerId: "tencent",
 				externalId: "hy3",
+				// TokenHub decommissions hy3 at Beijing 2026-12-30 00:00 and
+				// auto-switches eligible postpaid accounts to hy4-flash (billed as
+				// the new model). Deactivate at the switch so requests error
+				// instead of silently routing to a different model.
+				deactivatedAt: new Date("2026-12-29T16:00:00Z"),
 				inputPrice: "0.132e-6",
 				cachedInputPrice: "0.033e-6",
 				outputPrice: "0.528e-6",
@@ -106,6 +112,7 @@ export const tencentModels = [
 		description:
 			"Tencent's preview release of Hy4, its next-generation Hunyuan reasoning model, with a 1M context window and preserved thinking.",
 		family: "tencent",
+		openWeights: true,
 		releasedAt: new Date("2026-08-28"),
 		providers: [
 			{
@@ -141,6 +148,9 @@ export const tencentModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "tencent/Hy4-preview",
+				// DeepInfra retires this model on 2026-11-27 and silently
+				// redirects requests to tencent/Hy4 afterwards.
+				deactivatedAt: new Date("2026-11-27"),
 				inputPrice: "0.834e-6",
 				cachedInputPrice: "0.042e-6",
 				outputPrice: "2.501e-6",
@@ -160,6 +170,7 @@ export const tencentModels = [
 			{
 				providerId: "novita",
 				externalId: "tencent/hy4-preview",
+				deactivatedAt: new Date("2026-12-03"),
 				inputPrice: "0.834e-6",
 				cachedInputPrice: "0.042e-6",
 				outputPrice: "2.501e-6",
@@ -194,6 +205,7 @@ export const tencentModels = [
 		description:
 			"Tencent's Hy4 Hunyuan reasoning model, the general release of Hy4 Preview with stronger agentic and long-horizon performance, image understanding, and a 1M context window.",
 		family: "tencent",
+		openWeights: true,
 		releasedAt: new Date("2026-11-02"),
 		providers: [
 			{
@@ -271,6 +283,7 @@ export const tencentModels = [
 		description:
 			"Tencent's fast, low-cost Hy4 tier: a 224B-parameter MoE with 12B active parameters, multimodal input and a 1M context window, built for high-volume coding, agentic and everyday workloads.",
 		family: "tencent",
+		openWeights: true,
 		releasedAt: new Date("2026-11-16"),
 		providers: [
 			{
@@ -324,6 +337,32 @@ export const tencentModels = [
 				jsonOutput: true,
 				jsonOutputSchema: true,
 			},
+			{
+				providerId: "fireworks",
+				externalId: "accounts/fireworks/models/hy4-flash",
+				inputPrice: "0.07e-6",
+				cachedInputPrice: "0.003e-6",
+				outputPrice: "0.281e-6",
+				requestPrice: "0",
+				contextSize: 524288,
+				maxOutput: 131072,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
 		],
 	},
 	{
@@ -339,6 +378,22 @@ export const tencentModels = [
 				test: "skip",
 				providerId: "tencent",
 				externalId: "hy-image-v3.5-preview",
+				supportsTransparentBackground: false,
+				supportedImageSizes: [
+					"1024x1024",
+					"2048x2048",
+					"4096x4096",
+					"2048x1152",
+					"1152x2048",
+					"4096x2304",
+					"2304x4096",
+					"1536x1024",
+					"1024x1536",
+				],
+				supportsCustomImageSize: true,
+				maxInputImages: 20,
+				maxImagesPerRequest: 1,
+				supportsImageEdit: true,
 				inputPrice: "0",
 				outputPrice: "0",
 				imageOutputPrice: "1.6e-6",

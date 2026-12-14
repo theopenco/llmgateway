@@ -4,11 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	encryptProviderKeyForStorage,
+	IMAGE_URL_PROBE,
+	INLINE_IMAGE_PROBE,
 	mappingTarget,
 	modelVerificationEnvironmentToken,
 } from "@llmgateway/actions";
 import { db, eq, like, tables } from "@llmgateway/db";
 import { models as catalogueModels } from "@llmgateway/models";
+import { DAILY_VERIFICATION_CATALOGUE_SETTING_ID } from "@llmgateway/shared";
 
 import {
 	dailyModelVerificationId,
@@ -45,9 +48,25 @@ beforeEach(async () => {
 	);
 	await db.delete(tables.providerModelVerification);
 	await db.delete(tables.aggregationProgress);
+	await includeCatalogue(true);
 });
 
+async function includeCatalogue(enabled: boolean) {
+	await db
+		.insert(tables.systemSetting)
+		.values({ id: DAILY_VERIFICATION_CATALOGUE_SETTING_ID, enabled })
+		.onConflictDoUpdate({
+			target: tables.systemSetting.id,
+			set: { enabled },
+		});
+}
+
 afterEach(async () => {
+	await db
+		.delete(tables.systemSetting)
+		.where(
+			eq(tables.systemSetting.id, DAILY_VERIFICATION_CATALOGUE_SETTING_ID),
+		);
 	await db.delete(tables.providerModelVerification);
 	for (const id of companies.splice(0)) {
 		await db
@@ -199,6 +218,24 @@ async function baseline(current: Verification, draftId?: string) {
 }
 
 describe("daily model verification scheduling", () => {
+	it("verifies only Airside listings unless the catalogue toggle is on", async () => {
+		const catalogue = await seed();
+		const airside = await seed("airside");
+		await db
+			.delete(tables.systemSetting)
+			.where(
+				eq(tables.systemSetting.id, DAILY_VERIFICATION_CATALOGUE_SETTING_ID),
+			);
+		expect(await scheduleDailyModelVerifications(now)).toBe(1);
+		expect(await job(airside.id)).toBeDefined();
+		expect(await job(catalogue.id)).toBeUndefined();
+		await includeCatalogue(false);
+		expect(await scheduleDailyModelVerifications(now)).toBe(0);
+		await includeCatalogue(true);
+		expect(await scheduleDailyModelVerifications(now)).toBe(1);
+		expect(await job(catalogue.id)).toBeDefined();
+	});
+
 	it("is opt-in and once per UTC day across replicas and completed runs", async () => {
 		const fixture = await seed();
 		vi.stubEnv("AIRSIDE_DAILY_VERIFICATION_ENABLED", "false");
@@ -599,6 +636,36 @@ describe("verification regression delivery", () => {
 		expect(regressedVerificationChecks(current, [current, previous])).toEqual(
 			[],
 		);
+	});
+
+	it("does not alert on a refused image URL while vision passes", async () => {
+		const { id } = await seed();
+		await scheduleDailyModelVerifications(now);
+		const base = await job(id);
+		const vision = (imageUrl: "passed" | "failed", status = "passed") => ({
+			...base,
+			target: { ...base.target, vision: true },
+			checks: [
+				{
+					id: "vision",
+					label: "Vision input",
+					status: status as "passed" | "failed",
+					probes: [
+						{ label: INLINE_IMAGE_PROBE, status: "passed" as const },
+						{ label: IMAGE_URL_PROBE, status: imageUrl },
+					],
+				},
+			],
+		});
+		expect(
+			regressedVerificationChecks(vision("failed"), [vision("passed")]),
+		).toEqual([]);
+		// Runs stored before the flag existed compare as inline-images off.
+		const legacy = vision("passed", "passed");
+		delete legacy.target.requiresBase64Images;
+		expect(
+			regressedVerificationChecks(vision("passed", "failed"), [legacy]),
+		).toEqual(["vision"]);
 	});
 
 	async function secondKey(providerId: string) {

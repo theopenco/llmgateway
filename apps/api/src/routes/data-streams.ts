@@ -25,7 +25,7 @@ import {
 	type InferSelectModel,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { ServerTypes } from "@/vars.js";
@@ -148,13 +148,10 @@ async function requireStreamAdmin(
 		});
 	}
 	if (
-		!hasOrganizationEnterpriseAccess(
-			membership.organization.id,
-			membership.organization.plan,
-		)
+		!hasOrganizationEnterpriseFeature(membership.organization, "data_streams")
 	) {
 		throw new HTTPException(403, {
-			message: "Data streams require an enterprise plan",
+			message: "Data streams are not included in your enterprise plan",
 		});
 	}
 	if (!membership.organization.dataStreamsEnabled) {

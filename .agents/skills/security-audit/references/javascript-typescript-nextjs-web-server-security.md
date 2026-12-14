@@ -1,4 +1,4 @@
-# Next.js (TypeScript/JavaScript) Web Security Spec (Next.js 16.1.x, Node.js 20.9+)
+# Next.js (TypeScript/JavaScript) Web Security Spec (Next.js 16.5.x, Node.js 20.9+)
 
 This document is designed as a **security spec** that supports:
 
@@ -7,7 +7,7 @@ This document is designed as a **security spec** that supports:
 
 It is intentionally written as a set of **normative requirements** (“MUST/SHOULD/MAY”) plus **audit rules** (what bad patterns look like, how to detect them, and how to fix/mitigate them).
 
-Target scope: Next.js **16.1.x** (latest line shown in the App Router docs) ([Next.js][1]), running on Node.js **20.9+** (per Next.js system requirements). ([Next.js][2])
+Target scope: Next.js **16.5.x** (latest line shown in the App Router docs) ([Next.js][1]), running on Node.js **20.9+** (per Next.js system requirements). ([Next.js][2])
 
 ---
 

@@ -212,7 +212,7 @@ export default async function ProviderListingRequestsPage({
 							</option>
 						))}
 					</select>
-					<div className="relative min-w-0 flex-1 sm:max-w-64">
+					<div className="relative order-first w-full sm:order-none sm:w-auto sm:min-w-0 sm:max-w-64 sm:flex-1">
 						<Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
 						<input
 							type="text"

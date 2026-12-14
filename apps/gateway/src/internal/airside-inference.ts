@@ -6,6 +6,11 @@ import { z } from "zod";
 import { createLogEntry } from "@/chat/tools/create-log-entry.js";
 import { extractContent } from "@/chat/tools/extract-content.js";
 import { extractReasoning } from "@/chat/tools/extract-reasoning.js";
+import {
+	bufferedSseData,
+	sseFrameData,
+	createSseLineNormalizer,
+} from "@/chat/tools/extract-sse-event-data.js";
 import { extractTokenUsage } from "@/chat/tools/extract-token-usage.js";
 import { extractToolCalls } from "@/chat/tools/extract-tool-calls.js";
 import { parseTrailingUpstreamError } from "@/chat/tools/parse-trailing-upstream-error.js";
@@ -15,6 +20,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -25,7 +31,13 @@ import { raceClientAbort } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
 	getEffectiveRetentionLevel,
+	isZeroDataRetentionEnabled,
 } from "@/lib/compliance.js";
+import {
+	assertEuResidentCandidate,
+	isEuGatewayMode,
+	modelNotAvailableInRegionError,
+} from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
@@ -46,6 +58,7 @@ import {
 	signAirsideInferenceResponse,
 	extractAssistantText,
 	billedServerToolUseCount,
+	isEuResidentUpstreamRequest,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { db, shortid } from "@llmgateway/db";
@@ -170,13 +183,12 @@ export function airsideInferenceUsage(
 	let searchEvents = 0;
 	let billedSearches: number | null = null;
 	let completionCharacters = 0;
+	let contentText = "";
+	let reasoningText = "";
 	const frames = contentType.includes("text/event-stream")
-		? text
-				.split(/\r?\n/)
-				.filter((line) => line.startsWith("data:"))
-				.map((line) => line.slice(5).trim())
-				.filter((line) => line && line !== "[DONE]")
+		? bufferedSseData(text)
 		: [text];
+
 	for (const frame of frames) {
 		let data: unknown;
 		try {
@@ -192,11 +204,14 @@ export function airsideInferenceUsage(
 			object.type === "response.failed" ||
 			parseTrailingUpstreamError(frame) !== null;
 		const usage = extractTokenUsage(object, provider);
-		completionCharacters += completionTextForEstimate(
+		const parts = completionTextParts(
 			object,
 			provider,
 			contentType.includes("text/event-stream"),
-		).length;
+		);
+		contentText += parts.content;
+		reasoningText += parts.reasoning;
+		completionCharacters += parts.content.length + parts.reasoning.length;
 		const nativeUsage = objectRecord(
 			object.usage ?? objectRecord(object.response ?? object.message).usage,
 		);
@@ -246,6 +261,8 @@ export function airsideInferenceUsage(
 		searchEvents,
 		billedSearches,
 		completionCharacters,
+		contentText,
+		reasoningText,
 		providerError,
 	};
 }
@@ -315,6 +332,15 @@ function errorText(error: unknown): string {
 	return `${error.message || error.constructor.name}${cause}`;
 }
 
+const MAX_LOGGED_OUTPUT_CHARS = 8_000;
+
+/** Caps a logged probe output so a high max-output run stays small. */
+function capLoggedOutput(text: string): string {
+	return text.length > MAX_LOGGED_OUTPUT_CHARS
+		? text.slice(0, MAX_LOGGED_OUTPUT_CHARS)
+		: text;
+}
+
 /** Names the provider endpoint as the failing side, not the gateway. */
 function upstreamFailureBody(signal: AbortSignal): string {
 	const timedOut =
@@ -344,6 +370,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	await assertMemberProjectAccess(apiKey, project.organizationId);
 	await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
 	assertApiKeyWithinUsageLimits(apiKey);
+	await assertProjectWithinBudget(project, apiKey);
 	const organization = await findOrganizationById(project.organizationId);
 	if (!organization) {
 		throw new HTTPException(403, { message: "Organization is unavailable" });
@@ -384,6 +411,15 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		region: target.region ?? undefined,
 		streaming: target.streaming,
 	};
+	assertEuResidentCandidate(target.modelName, mapping);
+	// Checked before the nonce is reserved, so a refusal never consumes it. The
+	// body is forwarded as is, so its Bedrock model (profile prefix) counts too.
+	if (
+		isEuGatewayMode() &&
+		!isEuResidentUpstreamRequest(payload.endpoint, payload.body)
+	) {
+		throw modelNotAvailableInRegionError(target.modelName);
+	}
 	const model: ModelDefinition = {
 		id: target.modelName,
 		family: "custom",
@@ -455,6 +491,10 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		});
 	}
 	const retentionLevel = getEffectiveRetentionLevel(organization, apiKey);
+	// These are synthetic operator probes (verifications, benchmarks), so their
+	// output is kept, capped, even when the operator org retains nothing, to
+	// debug failed checks. The request body (images, long prompts) never is.
+	const keepOutput = !isZeroDataRetentionEnabled(organization, apiKey);
 	const requestId = shortid();
 	const base = {
 		...createLogEntry({
@@ -559,8 +599,15 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 					firstTokenAt === null ? null : firstTokenAt - startedAt,
 				timeToFirstReasoningToken: null,
 				responseSize,
-				content: null,
-				reasoningContent: null,
+				messages: null,
+				content:
+					keepOutput && usage.contentText
+						? capLoggedOutput(usage.contentText)
+						: null,
+				reasoningContent:
+					keepOutput && usage.reasoningText
+						? capLoggedOutput(usage.reasoningText)
+						: null,
 				finishReason: ok && !failed ? "stop" : "upstream_error",
 				promptTokens: input.toString(),
 				completionTokens:
@@ -612,7 +659,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				cached: false,
 				toolResults: null,
 			},
-			{ retentionLevel },
+			{ retentionLevel: keepOutput ? "retain" : retentionLevel },
 		);
 	}
 	let response: Response;
@@ -730,6 +777,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	return streamSSE(c, async (stream) => {
 		const reader = response.body!.getReader();
 		const decoder = new TextDecoder();
+		const normalize = createSseLineNormalizer();
 		let buffer = "";
 		const toolIndices = new Set<number>();
 		const toolSearchState: AnthropicToolSearchState = new Map();
@@ -764,6 +812,10 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				billedSearches: next.billedSearches ?? usage.billedSearches,
 				completionCharacters:
 					usage.completionCharacters + next.completionCharacters,
+				contentText: capLoggedOutput(usage.contentText + next.contentText),
+				reasoningText: capLoggedOutput(
+					usage.reasoningText + next.reasoningText,
+				),
 				providerError: usage.providerError || next.providerError,
 			};
 			failed ||= next.providerError;
@@ -789,11 +841,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				});
 				return;
 			}
-			const data = safe
-				.split(/\r?\n/)
-				.filter((line) => line.startsWith("data:"))
-				.map((line) => line.slice(5).trim())
-				.join("\n");
+			const data = sseFrameData(safe);
 			if (!data || data === "[DONE]") {
 				return;
 			}
@@ -843,17 +891,17 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 					break;
 				}
 				responseSize += value.byteLength;
-				buffer += decoder.decode(value, { stream: true });
+				buffer += normalize(decoder.decode(value, { stream: true }));
 
-				let boundary = /\r?\n\r?\n/.exec(buffer);
-				while (boundary) {
-					const frame = buffer.slice(0, boundary.index);
+				let boundary = buffer.indexOf("\n\n");
+				while (boundary !== -1) {
+					const frame = buffer.slice(0, boundary);
 					if (Buffer.byteLength(frame) > 1024 * 1024) {
 						throw new AirsideInferenceInfrastructureFailure();
 					}
-					buffer = buffer.slice(boundary.index + boundary[0].length);
+					buffer = buffer.slice(boundary + 2);
 					await emit(frame);
-					boundary = /\r?\n\r?\n/.exec(buffer);
+					boundary = buffer.indexOf("\n\n");
 				}
 				if (Buffer.byteLength(buffer) > 1024 * 1024) {
 					throw new AirsideInferenceInfrastructureFailure();
@@ -940,59 +988,77 @@ function requestTextForEstimate(body: string): string {
 	}
 	return parts.join("");
 }
-function completionTextForEstimate(
+/** Visible output (text and tool arguments) and reasoning of one response frame. */
+function completionTextParts(
 	data: Record<string, unknown>,
 	provider: Provider,
 	streaming: boolean,
-): string {
+): { content: string; reasoning: string } {
 	if (streaming) {
-		const responseDelta =
-			typeof data.type === "string" &&
-			/^response\.(?:output_text|reasoning_text|reasoning_summary_text|function_call_arguments)\.delta$/.test(
-				data.type,
-			) &&
-			typeof data.delta === "string"
+		const delta =
+			typeof data.type === "string" && typeof data.delta === "string"
 				? data.delta
 				: "";
 		const calls: unknown = extractToolCalls(data, provider);
-		return (
-			extractContent(data, provider) +
-			extractReasoning(data, provider) +
-			responseDelta +
-			toolArguments(calls)
-		);
+		return {
+			content:
+				extractContent(data, provider) +
+				(typeof data.type === "string" &&
+				/^response\.(?:output_text|function_call_arguments)\.delta$/.test(
+					data.type,
+				)
+					? delta
+					: "") +
+				toolArguments(calls),
+			reasoning:
+				extractReasoning(data, provider) +
+				(typeof data.type === "string" &&
+				/^response\.(?:reasoning_text|reasoning_summary_text)\.delta$/.test(
+					data.type,
+				)
+					? delta
+					: ""),
+		};
 	}
 	if (Array.isArray(data.choices)) {
-		return data.choices
-			.map((choice: unknown) => {
-				const message = objectRecord(objectRecord(choice).message);
-				const reasoning = message.reasoning_content ?? message.reasoning;
-				return (
+		const parts = data.choices.map((choice: unknown) => {
+			const message = objectRecord(objectRecord(choice).message);
+			const reasoning = message.reasoning_content ?? message.reasoning;
+			return {
+				content:
 					extractAssistantText({ choices: [choice] }) +
-					(typeof reasoning === "string" ? reasoning : "") +
-					toolArguments(message.tool_calls)
-				);
-			})
-			.join("");
+					toolArguments(message.tool_calls),
+				reasoning: typeof reasoning === "string" ? reasoning : "",
+			};
+		});
+		return {
+			content: parts.map((part) => part.content).join(""),
+			reasoning: parts.map((part) => part.reasoning).join(""),
+		};
 	}
-	const items = Array.isArray(data.output)
-		? data.output
-		: Array.isArray(data.content)
-			? data.content
-			: [];
-	const thoughtsAndTools = items
-		.map((value: unknown) => {
-			const item = objectRecord(value);
-			return (
-				(typeof item.thinking === "string" ? item.thinking : "") +
-				(typeof item.arguments === "string" ? item.arguments : "") +
-				(item.type === "tool_use" && item.input
-					? JSON.stringify(item.input)
-					: "")
-			);
-		})
-		.join("");
-	return extractAssistantText(data) + thoughtsAndTools;
+	const items = (
+		Array.isArray(data.output)
+			? data.output
+			: Array.isArray(data.content)
+				? data.content
+				: []
+	).map((value: unknown) => objectRecord(value));
+	return {
+		content:
+			extractAssistantText(data) +
+			items
+				.map(
+					(item) =>
+						(typeof item.arguments === "string" ? item.arguments : "") +
+						(item.type === "tool_use" && item.input
+							? JSON.stringify(item.input)
+							: ""),
+				)
+				.join(""),
+		reasoning: items
+			.map((item) => (typeof item.thinking === "string" ? item.thinking : ""))
+			.join(""),
+	};
 }
 function nativeSearchUsage(data: Record<string, unknown>) {
 	const response = objectRecord(data.response ?? data.message ?? data);

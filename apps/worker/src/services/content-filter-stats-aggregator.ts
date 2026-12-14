@@ -1,8 +1,10 @@
 import {
+	CONTENT_FILTER_SCORE_BUCKET_EDGES,
 	CONTENT_FILTER_STATS_ALL_CATEGORY,
 	contentFilterHourlyApiKeyStats,
 	contentFilterHourlyLatencyStats,
 	contentFilterHourlyModelStats,
+	contentFilterHourlyScoreStats,
 	contentFilterHourlyStats,
 	db,
 	eq,
@@ -44,6 +46,9 @@ interface ContentFilterStatsRow extends Record<string, unknown> {
 	by_model: boolean;
 	// Set only on the platform-wide latency rows.
 	latency: ContentFilterLatency | null;
+	// Set only on the platform-wide score histogram rows.
+	level: string | null;
+	score_buckets: number[] | null;
 }
 
 interface ContentFilterLatency {
@@ -69,6 +74,26 @@ type ContentFilterApiKeyStatsInsert =
 	typeof contentFilterHourlyApiKeyStats.$inferInsert;
 type ContentFilterLatencyStatsInsert =
 	typeof contentFilterHourlyLatencyStats.$inferInsert;
+type ContentFilterScoreStatsInsert =
+	typeof contentFilterHourlyScoreStats.$inferInsert;
+
+// Bucket of a score as a plain CASE. Postgres inlines a lateral bucket into
+// every SCORE_BUCKET_COUNTS_SQL filter, so the histogram groups by bucket
+// first; evaluating it once per bucket per score was most of the rollup's CPU.
+const SCORE_BUCKET_SQL = sql.raw(
+	`case ${CONTENT_FILTER_SCORE_BUCKET_EDGES.map(
+		(edge, bucket) =>
+			`when entry.value::double precision <= ${edge} then ${bucket}`,
+	).join(" ")} else ${CONTENT_FILTER_SCORE_BUCKET_EDGES.length} end`,
+);
+// One count per bucket, bucket 0 first; see CONTENT_FILTER_SCORE_BUCKET_EDGES.
+const SCORE_BUCKET_COUNTS_SQL = sql.raw(
+	`array[${Array.from(
+		{ length: CONTENT_FILTER_SCORE_BUCKET_EDGES.length + 1 },
+		(_, bucket) =>
+			`coalesce(sum(scores) filter (where bucket = ${bucket}), 0)::int`,
+	).join(", ")}]`,
+);
 
 function hourWindow(targetHour: Date) {
 	const start = new Date(targetHour);
@@ -101,7 +126,9 @@ function hourWindow(targetHour: Date) {
  * The "all" rows also carry classifier durations, failed checks included.
  *
  * The same scan feeds contentFilterHourlyLatencyStats: the classifier's own
- * duration per classifier and internal scope, platform wide, once per request.
+ * duration per classifier and internal scope, platform wide, once per request,
+ * and contentFilterHourlyScoreStats: each verdict's highest score per category,
+ * bucketed, platform wide, once per request.
  */
 export async function calculateContentFilterStatsForHour(targetHour: Date) {
 	const { start, startUtc } = hourWindow(targetHour);
@@ -127,6 +154,8 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 				evaluation.classifier,
 				evaluation.violation,
 				evaluation.action,
+				coalesce(evaluation.level, '') as level,
+				evaluation."categoryScores" as category_scores,
 				evaluation."matchedCategories" as matched_categories,
 				coalesce(evaluation."moderationFailed", false) as moderation_failed,
 				evaluation."durationMs" as duration_ms,
@@ -140,6 +169,8 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 				classifier text,
 				violation boolean,
 				action text,
+				level text,
+				"categoryScores" jsonb,
 				"matchedCategories" jsonb,
 				"moderationFailed" boolean,
 				"durationMs" double precision,
@@ -161,6 +192,7 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 				api_key_id,
 				used_model,
 				used_provider,
+				level,
 				case
 					when verdict.classifier = 'internal' then coalesce(verdict.scope, 'full')
 					else ''
@@ -184,6 +216,7 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 					coalesce(violation, false) as violation,
 					action = 'blocked' as blocked,
 					matched_categories,
+					category_scores,
 					moderation_failed,
 					round(duration_ms)::bigint as duration_ms,
 					internal_scope as scope,
@@ -197,6 +230,7 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 					coalesce((shadow ->> 'violation')::boolean, false),
 					false,
 					shadow -> 'matchedCategories',
+					shadow -> 'categoryScores',
 					coalesce((shadow ->> 'moderationFailed')::boolean, false),
 					round((shadow ->> 'durationMs')::double precision)::bigint,
 					shadow ->> 'internalScope',
@@ -233,7 +267,9 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 			max(duration_ms)::int as duration_max_ms,
 			grouping(api_key_id) = 0 as by_api_key,
 			grouping(used_model) = 0 as by_model,
-			null::jsonb as latency
+			null::jsonb as latency,
+			null::text as level,
+			null::int[] as score_buckets
 		from verdicts
 		group by grouping sets (
 			(organization_id, project_id, classifier, role, internal_scope),
@@ -259,7 +295,9 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 			null::int as duration_max_ms,
 			grouping(api_key_id) = 0 as by_api_key,
 			grouping(used_model) = 0 as by_model,
-			null::jsonb as latency
+			null::jsonb as latency,
+			null::text as level,
+			null::int[] as score_buckets
 		from verdicts
 		cross join lateral jsonb_array_elements_text(
 			coalesce(matched_categories, '[]'::jsonb)
@@ -304,18 +342,71 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 				'imageDurationSumMs', coalesce(round(sum(image_duration_ms)), 0),
 				'imageDurationMaxMs', round(max(image_duration_ms)),
 				'imageDurationP95Ms', round(percentile_cont(0.95) within group (order by image_duration_ms))
-			) as latency
+			) as latency,
+			null::text as level,
+			null::int[] as score_buckets
 		from verdicts
 		where first_for_request and classifier_duration_ms is not null
 		-- Not split by role: a classifier never both decides and shadows a request.
 		group by classifier, internal_scope
+		union all
+		select
+			'' as organization_id,
+			'' as project_id,
+			null::text as api_key_id,
+			null::text as used_model,
+			null::text as used_provider,
+			category,
+			classifier,
+			role,
+			internal_scope,
+			0 as sampled_count,
+			0 as violation_count,
+			0 as blocked_count,
+			0::bigint as duration_sum_ms,
+			0 as duration_count,
+			null::int as duration_max_ms,
+			false as by_api_key,
+			false as by_model,
+			null::jsonb as latency,
+			level,
+			${SCORE_BUCKET_COUNTS_SQL} as score_buckets
+		-- Count per bucket first, so the bucket is computed once per score.
+		from (
+			select score.category, classifier, role, internal_scope, level, score.bucket,
+				count(*) as scores
+			from verdicts
+			cross join lateral (
+				select entry.key as category, ${SCORE_BUCKET_SQL} as bucket
+				from jsonb_each(
+					case when jsonb_typeof(category_scores) = 'object' then category_scores else '{}'::jsonb end
+				) as entry
+				where jsonb_typeof(entry.value) = 'number'
+			) as score
+			where first_for_request
+			group by score.category, classifier, role, internal_scope, level, score.bucket
+		) as score_counts
+		group by category, classifier, role, internal_scope, level
 	`);
 
 	const values: ContentFilterStatsInsert[] = [];
 	const modelValues: ContentFilterModelStatsInsert[] = [];
 	const apiKeyValues: ContentFilterApiKeyStatsInsert[] = [];
 	const latencyValues: ContentFilterLatencyStatsInsert[] = [];
+	const scoreValues: ContentFilterScoreStatsInsert[] = [];
 	for (const row of result.rows) {
+		if (row.score_buckets) {
+			scoreValues.push({
+				hourTimestamp: start,
+				category: row.category,
+				classifier: row.classifier,
+				role: row.role,
+				internalScope: row.internal_scope ?? "",
+				level: row.level ?? "",
+				scoreBuckets: row.score_buckets.map(Number),
+			});
+			continue;
+		}
 		if (row.latency) {
 			latencyValues.push({
 				hourTimestamp: start,
@@ -389,8 +480,16 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 		await tx
 			.delete(contentFilterHourlyLatencyStats)
 			.where(eq(contentFilterHourlyLatencyStats.hourTimestamp, start));
+		await tx
+			.delete(contentFilterHourlyScoreStats)
+			.where(eq(contentFilterHourlyScoreStats.hourTimestamp, start));
 		if (latencyValues.length > 0) {
 			await tx.insert(contentFilterHourlyLatencyStats).values(latencyValues);
+		}
+		for (let i = 0; i < scoreValues.length; i += UPSERT_CHUNK_SIZE) {
+			await tx
+				.insert(contentFilterHourlyScoreStats)
+				.values(scoreValues.slice(i, i + UPSERT_CHUNK_SIZE));
 		}
 
 		for (let i = 0; i < values.length; i += UPSERT_CHUNK_SIZE) {
@@ -475,6 +574,7 @@ export async function calculateContentFilterStatsForHour(targetHour: Date) {
 		rows: values.length,
 		modelRows: modelValues.length,
 		apiKeyRows: apiKeyValues.length,
+		scoreRows: scoreValues.length,
 	});
 
 	return {

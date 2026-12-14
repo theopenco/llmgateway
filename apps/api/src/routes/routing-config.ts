@@ -6,7 +6,7 @@ import { userHasProjectAccess } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import { cdb, db, eq, tables } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { canManageProject } from "@llmgateway/shared/organization-roles";
 import {
 	buildProviderPriorityDefaults,
@@ -78,13 +78,10 @@ export async function checkProjectEnterpriseAccess(
 	}
 
 	if (
-		!hasOrganizationEnterpriseAccess(
-			userOrg.organization?.id,
-			userOrg.organization?.plan,
-		)
+		!hasOrganizationEnterpriseFeature(userOrg.organization, "advanced_routing")
 	) {
 		throw new HTTPException(403, {
-			message: "Routing configuration requires an enterprise plan",
+			message: "Routing configuration is not included in your enterprise plan",
 		});
 	}
 

@@ -123,6 +123,23 @@ describe("admin flagged payloads", () => {
 		expect(JSON.stringify(await platformAudit())).toContain('"group":"cyber"');
 	});
 
+	test("filters by provider and model and returns the billing email", async () => {
+		const all = await (await request(BASE)).json();
+		expect(all.items[0].organizationBillingEmail).toBe("flagged@test.example");
+		const model = await (await request(`${BASE}?model=gpt-4o`)).json();
+		expect(model.total).toBe(1);
+
+		const match = await (
+			await request(`${BASE}?provider=openai&model=gpt-4o`)
+		).json();
+		expect(match.total).toBe(1);
+		const miss = await (await request(`${BASE}?provider=anthropic`)).json();
+		expect(miss.total).toBe(0);
+		expect(JSON.stringify(await platformAudit())).toContain(
+			'"provider":"anthropic"',
+		);
+	});
+
 	test("decrypts on view and records the view first", async () => {
 		const res = await request(`${BASE}/${ROW_ID}`);
 		expect(res.status).toBe(200);

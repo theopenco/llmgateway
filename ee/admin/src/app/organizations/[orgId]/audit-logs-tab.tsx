@@ -12,6 +12,7 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/components/ui/table";
+import { describeAuditLogMetadata } from "@/lib/audit-log-details";
 
 import type { paths } from "@/lib/api/v1";
 
@@ -51,22 +52,30 @@ function actionBadgeVariant(action: string) {
 	return "outline" as const;
 }
 
-function metadataSummary(metadata: unknown): string | null {
-	if (!metadata || typeof metadata !== "object") {
-		return null;
+function AuditLogDetailsCell({ metadata }: { metadata: unknown }) {
+	const { title, lines } = describeAuditLogMetadata(metadata);
+	if (!title && lines.length === 0) {
+		return <span>—</span>;
 	}
-	const meta = metadata as Record<string, unknown>;
-	const parts: string[] = [];
-	if (typeof meta.resourceName === "string") {
-		parts.push(meta.resourceName);
-	}
-	if (typeof meta.targetUserEmail === "string") {
-		parts.push(meta.targetUserEmail);
-	}
-	if (meta.changes && typeof meta.changes === "object") {
-		parts.push(`changed: ${Object.keys(meta.changes).join(", ")}`);
-	}
-	return parts.length > 0 ? parts.join(" · ") : null;
+	return (
+		<div className="space-y-1 text-xs">
+			{title && (
+				<p className="truncate text-sm" title={title}>
+					{title}
+				</p>
+			)}
+			{lines.length > 0 && (
+				<ul className="space-y-0.5">
+					{lines.map((line, index) => (
+						<li key={`${line.label}-${index}`} className="break-words">
+							<span className="font-medium text-foreground">{line.label}:</span>{" "}
+							{line.value}
+						</li>
+					))}
+				</ul>
+			)}
+		</div>
+	);
 }
 
 function buildHref(
@@ -229,8 +238,8 @@ export function AuditLogsTab({
 											<span className="text-muted-foreground">—</span>
 										)}
 									</TableCell>
-									<TableCell className="max-w-[280px] truncate text-muted-foreground">
-										{metadataSummary(log.metadata) ?? "—"}
+									<TableCell className="min-w-[240px] max-w-[420px] whitespace-normal align-top text-muted-foreground">
+										<AuditLogDetailsCell metadata={log.metadata} />
 									</TableCell>
 								</TableRow>
 							))

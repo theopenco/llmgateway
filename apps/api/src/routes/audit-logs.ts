@@ -16,7 +16,7 @@ import {
 	auditLogActions,
 	auditLogResourceTypes,
 } from "@llmgateway/db";
-import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
+import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -161,15 +161,9 @@ auditLogs.openapi(getAuditLogs, async (c) => {
 		});
 	}
 
-	// Check if organization has enterprise plan
-	if (
-		!hasOrganizationEnterpriseAccess(
-			userOrg.organization?.id,
-			userOrg.organization?.plan,
-		)
-	) {
+	if (!hasOrganizationEnterpriseFeature(userOrg.organization, "audit_logs")) {
 		throw new HTTPException(403, {
-			message: "Audit logs require an enterprise plan",
+			message: "Audit logs are not included in your enterprise plan",
 		});
 	}
 
@@ -359,15 +353,9 @@ auditLogs.openapi(getFilterOptions, async (c) => {
 		});
 	}
 
-	// Check if organization has enterprise plan
-	if (
-		!hasOrganizationEnterpriseAccess(
-			userOrg.organization?.id,
-			userOrg.organization?.plan,
-		)
-	) {
+	if (!hasOrganizationEnterpriseFeature(userOrg.organization, "audit_logs")) {
 		throw new HTTPException(403, {
-			message: "Audit logs require an enterprise plan",
+			message: "Audit logs are not included in your enterprise plan",
 		});
 	}
 

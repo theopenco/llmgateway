@@ -1,8 +1,10 @@
-import { imageFormatFromBase64, imageMimeType } from "@/lib/image-format.js";
+import { failedChoiceReason } from "@/lib/upstream-finish-reason.js";
 
 import {
 	billedServerToolUseCount,
 	fromConverseReasoningContent,
+	imageFormatFromBase64,
+	imageMimeType,
 	pairedServerToolBlocks,
 	sealAnthropicThinkingBlock,
 	toAnthropicReasoningDetail,
@@ -126,6 +128,12 @@ export function parseProviderResponse(
 	}> | null = null;
 	let reasoningContext: string | null = null;
 	let finishReason = null;
+	const failedChoice =
+		json.object === "image.chat.completion.chunk"
+			? null
+			: failedChoiceReason(json.choices);
+	const rawFinishReason: unknown =
+		failedChoice ?? json.choices?.[0]?.finish_reason;
 	let promptTokens = null;
 	let completionTokens = null;
 	let totalTokens = null;
@@ -271,7 +279,7 @@ export function parseProviderResponse(
 				// (getUnifiedFinishReason maps it to content_filter for the log).
 				finishReason = "refusal";
 			} else {
-				finishReason = "stop"; // default fallback
+				finishReason = stopReason ? "stop" : null;
 			}
 
 			// Extract usage tokens (including cached tokens for prompt caching)
@@ -687,6 +695,10 @@ export function parseProviderResponse(
 				}
 			}
 
+			// Tokens the model read from tool results (e.g. Google Search
+			// grounding) sit in totalTokenCount, not in candidatesTokenCount.
+			toolUsePromptTokens = json.usageMetadata?.toolUsePromptTokenCount ?? 0;
+
 			// Adjust for inconsistent Google API behavior where
 			// candidatesTokenCount may already include thoughtsTokenCount
 			if (rawCandidates !== null) {
@@ -695,6 +707,7 @@ export function parseProviderResponse(
 					reasoningTokens,
 					promptTokens,
 					json.usageMetadata?.totalTokenCount,
+					toolUsePromptTokens,
 				);
 			}
 
@@ -718,9 +731,7 @@ export function parseProviderResponse(
 			// completionTokens includes reasoning for correct totals
 			completionTokens = rawCandidates + (reasoningTokens ?? 0);
 
-			// Calculate totalTokens
-			// (tool-use prompt tokens, e.g. Google Search grounding, count on top)
-			toolUsePromptTokens = json.usageMetadata?.toolUsePromptTokenCount ?? 0;
+			// Tool-use prompt tokens (e.g. Google Search grounding) count on top
 			if (promptTokens !== null) {
 				totalTokens =
 					promptTokens + (completionTokens ?? 0) + toolUsePromptTokens;
@@ -1270,17 +1281,11 @@ export function parseProviderResponse(
 					}
 				}
 
-				// Extract message content. With multiple phased messages, join
-				// them so nothing is dropped from the chat-completions surface.
-				if (allMessageOutputs.length > 1) {
-					content =
-						allMessageOutputs
-							.map((m: { text: string }) => m.text)
-							.filter(Boolean)
-							.join("\n\n") || content;
-				} else if (messageOutput?.content?.[0]?.text) {
-					content = messageOutput.content[0].text;
-				}
+				content =
+					allMessageOutputs
+						.map((message) => message.text)
+						.filter(Boolean)
+						.join("\n\n") || content;
 
 				// Preserve the per-item structure whenever position matters —
 				// multiple messages, or any message alongside function calls
@@ -1692,7 +1697,10 @@ export function parseProviderResponse(
 		messageBeforeToolCalls,
 		messageItems,
 		reasoningContext,
-		finishReason,
+		finishReason: failedChoice ? "upstream_error" : finishReason,
+		firstChoiceFinishReason: finishReason,
+		rawFinishReason:
+			typeof rawFinishReason === "string" ? rawFinishReason : finishReason,
 		promptTokens,
 		completionTokens,
 		totalTokens,

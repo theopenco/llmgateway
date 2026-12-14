@@ -486,11 +486,23 @@ export async function notifyEnterpriseContact(args: {
 	email: string;
 	country: string;
 	size: string;
+	seats?: string | null;
+	needs?: string | null;
 	deployment?: string | null;
 	message: string;
 	ipAddress?: string | null;
 }): Promise<void> {
-	const { name, email, country, size, deployment, message, ipAddress } = args;
+	const {
+		name,
+		email,
+		country,
+		size,
+		seats,
+		needs,
+		deployment,
+		message,
+		ipAddress,
+	} = args;
 	const truncatedMessage =
 		message.length > 1000 ? `${message.slice(0, 1000)}…` : message;
 
@@ -506,6 +518,10 @@ export async function notifyEnterpriseContact(args: {
 						{ name: "Email", value: email, inline: true },
 						{ name: "Country", value: country, inline: true },
 						{ name: "Company Size", value: size, inline: true },
+						...(seats ? [{ name: "Seats", value: seats, inline: true }] : []),
+						...(needs
+							? [{ name: "Looking For", value: needs, inline: false }]
+							: []),
 						...(deployment
 							? [{ name: "Deployment", value: deployment, inline: true }]
 							: []),
@@ -568,6 +584,69 @@ export async function notifyAirsideCrewInvite(args: {
 		},
 		process.env.DISCORD_ENTERPRISE_NOTIFICATION_URL ??
 			process.env.DISCORD_NOTIFICATION_URL,
+	);
+}
+
+/**
+ * A carrier paid the one-time Airside listing fee. Lands in the enterprise
+ * channel next to crew invite requests so the team can follow up with the
+ * new carrier.
+ */
+export async function notifyAirsideListingPaid(args: {
+	companyName: string;
+	companyId: string;
+	email: string | null;
+	website?: string | null;
+	amount: number;
+	currency: string;
+	checkoutSessionId: string;
+	paymentUrl?: string | null;
+}): Promise<void> {
+	const {
+		companyName,
+		companyId,
+		email,
+		website,
+		amount,
+		currency,
+		checkoutSessionId,
+		paymentUrl,
+	} = args;
+
+	await sendDiscordNotification(
+		{
+			content: "\u{1F4B8} An Airside carrier paid the listing fee.",
+			embeds: [
+				{
+					title: "Airside Listing Fee Paid",
+					url: paymentUrl ?? undefined,
+					color: 0x10b981, // Green
+					fields: [
+						{ name: "Company", value: companyName, inline: true },
+						{
+							name: "Amount",
+							value: formatAmount(amount, currency),
+							inline: true,
+						},
+						{ name: "Payer", value: email ?? "Unknown", inline: true },
+						...(website
+							? [{ name: "Website", value: website, inline: false }]
+							: []),
+						{ name: "Company ID", value: companyId, inline: true },
+						{
+							name: "Checkout session",
+							value: checkoutSessionId,
+							inline: false,
+						},
+					],
+					timestamp: new Date().toISOString(),
+				},
+			],
+		},
+		process.env.DISCORD_ENTERPRISE_NOTIFICATION_URL ??
+			process.env.DISCORD_NOTIFICATION_URL,
+		// Awaited inside the Stripe webhook; a hung Discord call must not stall it.
+		DISCORD_ALERT_TIMEOUT_MS,
 	);
 }
 

@@ -8,6 +8,8 @@ export interface SpeechStreamStats {
 	inputTokens: number | null;
 	outputTokens: number | null;
 	firstAudioAt: number | null;
+	completedAt: number | null;
+	backpressured: boolean;
 	canceled: boolean;
 	error: Error | null;
 }
@@ -65,6 +67,90 @@ export function encodeSpeechEvents(
 
 export class SpeechStreamError extends Error {}
 
+export function isNonAudioSpeechResponse(response: Response): boolean {
+	const type = response.headers
+		.get("content-type")
+		?.split(";", 1)[0]
+		.trim()
+		.toLowerCase();
+	return (
+		type === "text/html" ||
+		type === "application/xhtml+xml" ||
+		type === "application/json" ||
+		type === "text/json" ||
+		type?.endsWith("+json") === true
+	);
+}
+
+const SPEECH_PREFIX_LIMIT = 64;
+export function speechPayloadPrefix(
+	bytes: Uint8Array,
+	complete = false,
+): "audio" | "invalid" | "pending" {
+	const sample = bytes.subarray(0, SPEECH_PREFIX_LIMIT);
+	let prefix: string;
+	let utf8 = true;
+	try {
+		prefix = new TextDecoder("utf-8", { fatal: true })
+			.decode(sample, { stream: !complete || bytes.length > sample.length })
+			.trimStart();
+	} catch {
+		utf8 = false;
+		prefix = Buffer.from(sample).toString("latin1").trimStart();
+	}
+	for (const char of prefix) {
+		if (char < " " && !"\t\r\n".includes(char)) {
+			return "audio";
+		}
+	}
+	if (prefix.startsWith("<")) {
+		if (!complete && bytes.length < SPEECH_PREFIX_LIMIT) {
+			return "pending";
+		}
+		const tag = /^<[a-z][\w:-]*(?:\s+[^<>]*)?(>|$)/i.exec(prefix);
+		const closed = tag?.[1] === ">";
+		const rest = closed ? prefix.slice(tag[0].length).trimStart() : "";
+		const truncatedTag =
+			tag !== null && !closed && bytes.length >= SPEECH_PREFIX_LIMIT && utf8;
+		if (
+			truncatedTag ||
+			/^<(?:!doctype\s|!--|\?xml\b)/i.test(prefix) ||
+			(rest && (utf8 || /<\/?[a-z]/i.test(rest)))
+		) {
+			return "invalid";
+		}
+		return "audio";
+	}
+	if (!utf8) {
+		return "audio";
+	}
+	if (prefix && !prefix.startsWith("{") && !prefix.startsWith("[")) {
+		return "audio";
+	}
+	const next = prefix.slice(1).trimStart()[0];
+	if (
+		next &&
+		((prefix[0] === "{" && !'"}'.includes(next)) ||
+			(prefix[0] === "[" && !'"{}[]-0123456789tfn'.includes(next)))
+	) {
+		return "audio";
+	}
+	if ((complete && !prefix) || bytes.length >= SPEECH_PREFIX_LIMIT) {
+		return "invalid";
+	}
+	if (!complete) {
+		return "pending";
+	}
+	try {
+		JSON.parse(prefix);
+		return "invalid";
+	} catch {
+		return /^(?:\[\s*)?\{\s*"[^"]+"\s*:/.test(prefix) || /^\[\s*"/.test(prefix)
+			? "invalid"
+			: "audio";
+	}
+}
+
 const SPEECH_BUFFER_BYTES = 1024 * 1024;
 const SPEECH_BUFFER_CHUNKS = 1024;
 /** How long a full delivery buffer waits for a connected client to read. */
@@ -119,14 +205,18 @@ class SpeechEventParser {
 		const audio: Uint8Array[] = [];
 		for (;;) {
 			const end = this.pending.indexOf("\n\n");
-			if (end < 0) {
+			// An upstream may close without the blank line after its last event.
+			const unterminated = end < 0 && final && this.pending.trim() !== "";
+			if (end < 0 && !unterminated) {
 				break;
 			}
-			const frame = this.pending.slice(0, end);
+			const frame = unterminated
+				? this.pending.replace(/\n$/, "")
+				: this.pending.slice(0, end);
 			if (Buffer.byteLength(frame) > 1024 * 1024) {
 				throw new SpeechStreamError("Speech event exceeded size limit");
 			}
-			this.pending = this.pending.slice(end + 2);
+			this.pending = unterminated ? "" : this.pending.slice(end + 2);
 			const payload = frame
 				.split("\n")
 				.filter((line) => line.startsWith("data:"))
@@ -140,6 +230,10 @@ class SpeechEventParser {
 			try {
 				event = JSON.parse(payload) as SpeechEvent;
 			} catch {
+				if (unterminated) {
+					// Cut off mid-event: reported as a stream that never completed.
+					break;
+				}
 				throw new SpeechStreamError("Invalid speech event JSON");
 			}
 			if (!event || typeof event !== "object") {
@@ -171,6 +265,7 @@ class SpeechEventParser {
 				}
 			} else if (event.type === "speech.audio.done") {
 				this.completed = true;
+				this.stats.completedAt = Date.now();
 				this.stats.inputTokens = usageTokenCount(event.usage?.input_tokens);
 				this.stats.outputTokens = usageTokenCount(event.usage?.output_tokens);
 				if (this.completedUsage) {
@@ -205,9 +300,16 @@ export async function prepareSpeechStream(options: {
 	response: Response;
 	upstreamSse: boolean;
 	clientSse: boolean;
+	pcm?: boolean;
 	signal: AbortSignal;
 	clientSignal: AbortSignal;
 	abort: () => void;
+	/**
+	 * Drops the client connection. A failure after output started then resets
+	 * the response without erroring the body, which @hono/node-server reports
+	 * through `console.error` although `onSettled` already records it.
+	 */
+	interrupt?: () => void;
 	/** Usage added to the completion event an SSE client receives. */
 	completedUsage?: SpeechCompletedUsage;
 	onSettled: (stats: SpeechStreamStats) => Promise<void>;
@@ -218,6 +320,8 @@ export async function prepareSpeechStream(options: {
 		inputTokens: null,
 		outputTokens: null,
 		firstAudioAt: null,
+		completedAt: null,
+		backpressured: false,
 		canceled: false,
 		error: null,
 	};
@@ -231,6 +335,7 @@ export async function prepareSpeechStream(options: {
 	const buffered: Uint8Array[] = [];
 	let bufferedBytes = 0;
 	let sourceDone = false;
+	let waitingForDelivery = false;
 	let outputClosed = false;
 	let output: ReadableStreamDefaultController<Uint8Array> | undefined;
 	let wake = () => {};
@@ -258,9 +363,15 @@ export async function prepareSpeechStream(options: {
 	let stopError: Error | undefined;
 	let streamCanceled = false;
 	function endOutput(controller: ReadableStreamDefaultController<Uint8Array>) {
-		if (stopError) {
+		if (stopError && options.interrupt) {
+			// The dropped connection aborts the client signal: not a cancellation.
+			options.clientSignal.removeEventListener("abort", cancelDownstream);
+			options.interrupt();
+		} else if (stopError) {
 			controller.error(stopError);
-		} else if (!streamCanceled) {
+			return;
+		}
+		if (!streamCanceled) {
 			controller.close();
 		}
 	}
@@ -313,6 +424,10 @@ export async function prepareSpeechStream(options: {
 	 */
 	async function waitForBufferSpace(size: number): Promise<boolean> {
 		while (!outputClosed && bufferFull(size)) {
+			waitingForDelivery = true;
+			if (stats.completedAt === null) {
+				stats.backpressured = true;
+			}
 			const progressed = await new Promise<boolean>((resolve) => {
 				const timer = setTimeout(
 					() => resolve(false),
@@ -323,6 +438,7 @@ export async function prepareSpeechStream(options: {
 					resolve(true);
 				};
 			});
+			waitingForDelivery = false;
 			wake = () => {};
 			if (!progressed) {
 				return outputClosed || !bufferFull(size);
@@ -335,6 +451,8 @@ export async function prepareSpeechStream(options: {
 		// disconnect still closes the body instead of erroring it.
 		if (options.clientSignal.aborted) {
 			cancelDownstream();
+		} else if (waitingForDelivery) {
+			stats.canceled = true;
 		}
 		stats.error =
 			options.signal.reason instanceof Error
@@ -385,6 +503,13 @@ export async function prepareSpeechStream(options: {
 		}
 	}
 	async function* chunks(): AsyncGenerator<Uint8Array> {
+		let prefix: Uint8Array | undefined;
+		let firstBinaryAt: number | null = null;
+		function binaryAudio(audio: Uint8Array) {
+			stats.firstAudioAt ??= firstBinaryAt;
+			stats.audioBytes += audio.length;
+			return options.clientSse ? speechDeltaFrame(audio) : audio;
+		}
 		checkAbort();
 		if (!reader) {
 			throw new SpeechStreamError("The model did not return any audio.");
@@ -393,6 +518,20 @@ export async function prepareSpeechStream(options: {
 			const chunk = await reader.read();
 			checkAbort();
 			if (chunk.done) {
+				if (!options.upstreamSse) {
+					stats.completedAt = Date.now();
+					if (
+						prefix &&
+						speechPayloadPrefix(prefix, true) === "audio" &&
+						(options.pcm ||
+							options.response.headers
+								.get("content-type")
+								?.toLowerCase()
+								.startsWith("audio/pcm"))
+					) {
+						yield binaryAudio(prefix);
+					}
+				}
 				if (options.upstreamSse) {
 					const audio = parser.parse(new Uint8Array(), true);
 					yield* options.clientSse ? parser.takeFrames() : audio;
@@ -422,11 +561,28 @@ export async function prepareSpeechStream(options: {
 					return;
 				}
 			} else if (chunk.value.length) {
-				stats.firstAudioAt ??= Date.now();
-				stats.audioBytes += chunk.value.length;
-				// Audio from a binary upstream is re-framed as speech events for an
-				// SSE client.
-				yield options.clientSse ? speechDeltaFrame(chunk.value) : chunk.value;
+				firstBinaryAt ??= Date.now();
+				if (stats.audioBytes === 0) {
+					const probe = prefix
+						? Buffer.concat([
+								prefix,
+								chunk.value.subarray(0, SPEECH_PREFIX_LIMIT - prefix.length),
+							])
+						: chunk.value;
+					const kind = speechPayloadPrefix(probe);
+					if (kind === "invalid") {
+						throw new SpeechStreamError("Expected audio from provider");
+					}
+					if (kind === "pending") {
+						prefix = probe;
+						continue;
+					}
+					if (prefix) {
+						yield binaryAudio(prefix);
+						prefix = undefined;
+					}
+				}
+				yield binaryAudio(chunk.value);
 			}
 		}
 	}
@@ -450,11 +606,7 @@ export async function prepareSpeechStream(options: {
 			pull() {
 				return new Promise<void>((resolve) => {
 					delivered = resolve;
-					if (options.upstreamSse) {
-						flush();
-					} else {
-						wake();
-					}
+					flush();
 				});
 			},
 			cancel() {
@@ -468,48 +620,29 @@ export async function prepareSpeechStream(options: {
 		try {
 			let chunk = first;
 			while (!chunk.done) {
-				if (options.upstreamSse) {
-					// A slow client paces the upstream through a bounded buffer. One that
-					// stops reading fails delivery while usage drains for billing.
-					if (!outputClosed) {
-						if (!(await waitForBufferSpace(chunk.value.length))) {
-							stats.canceled = true;
-							stats.error = new SpeechStreamError(
-								"Speech response exceeded the downstream buffer limit",
-							);
-							stopDelivery(stats.error);
-						} else if (!outputClosed) {
-							buffered.push(chunk.value);
-							bufferedBytes += chunk.value.length;
-							flush();
-						}
+				if (!outputClosed) {
+					if (!(await waitForBufferSpace(chunk.value.length))) {
+						stats.canceled = true;
+						stats.error = new SpeechStreamError(
+							"Speech response exceeded the downstream buffer limit",
+						);
+						stopDelivery(stats.error);
+					} else if (!outputClosed) {
+						buffered.push(chunk.value);
+						bufferedBytes += chunk.value.length;
+						flush();
 					}
-				} else {
-					if (!delivered && !stats.canceled && !options.signal.aborted) {
-						await new Promise<void>((resolve) => {
-							wake = resolve;
-						});
-					}
-					checkAbort();
-					if (!stats.canceled) {
-						stats.responseBytes += chunk.value.length;
-						output!.enqueue(chunk.value);
-					}
-					delivered?.();
-					delivered = undefined;
+				}
+				if (stats.canceled && !options.upstreamSse) {
+					break;
 				}
 				chunk = await source.next();
 			}
 			sourceDone = true;
 			cancelReader();
-			if (options.upstreamSse) {
-				flush();
-				await deliveryDone;
-				checkAbort();
-			} else if (!outputClosed) {
-				outputClosed = true;
-				output!.close();
-			}
+			flush();
+			await deliveryDone;
+			checkAbort();
 		} catch (error) {
 			stats.error = toError(error);
 			stopDelivery(stats.error);

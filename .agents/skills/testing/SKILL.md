@@ -1,6 +1,6 @@
 ---
 name: testing
-description: Run, write, and debug LLM Gateway unit and e2e tests — pnpm test:unit, pnpm test:e2e, TEST_MODELS scoping, the gateway test harness, seeded accounts and test tokens, pinning a provider with x-no-fallback, e2e proxies, and test fixtures or cleanup. Use when running or adding *.spec.ts or *.e2e.ts files, reproducing a provider failure locally, triggering CI e2e, or when tests fail only locally or intermittently.
+description: Run, write, and debug LLM Gateway unit and e2e tests — pnpm test:unit, pnpm test:e2e, TEST_MODELS scoping, the gateway test harness, seeded accounts and test tokens, pinning a provider with x-no-fallback, e2e proxies, and test fixtures or cleanup. Use when running or adding *.spec.ts or *.e2e.ts files, reproducing a provider failure locally, or when tests fail only locally or intermittently.
 ---
 
 # Testing
@@ -11,16 +11,12 @@ Run commands from the repository root.
 - `pnpm test:e2e` runs `*.e2e.ts` files sequentially.
 - Run separate suites and e2e files one at a time: they share ports, databases, and process state.
 
-## Isolated database first
+## Before the first run
 
-Use the `local-stack` skill to give the worktree its own stack, then:
-
-```bash
-docker compose up -d && pnpm wait-for-services && pnpm push-test
-TEST_DATABASE_URL=… pnpm test:unit
-```
-
-A run against the shared stack races other worktrees' schema pushes and seeds.
+- Fresh worktree: `pnpm install` with the pinned pnpm (`packageManager` in `package.json`).
+- Isolated database: start the worktree's own stack with the `local-stack` skill, export `TEST_DATABASE_URL`, run `pnpm push-test`. A run against the shared stack races other worktrees' schema pushes and seeds.
+- Run vitest from the repo root, never a package dir (`vitest.config.mts` loads `./vitest/global-setup.ts`): `pnpm test:unit`, or `pnpm exec vitest run <path>` after `pnpm build:core` (which `test:unit` runs itself).
+- Typecheck per package (`pnpm exec tsc --noEmit -p <app-or-package>/tsconfig.json`; no package has a `typecheck` script), never workspace-wide.
 
 ## Local credentials
 
@@ -34,7 +30,7 @@ Pin the provider and disable fallback, or a healthy provider masks the error:
 ```bash
 curl -N http://localhost:4001/v1/chat/completions \
   -H "Authorization: Bearer test-token" -H "x-no-fallback: true" \
-  -d '{"model":"novita/minimax-m2.5","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"<provider>/<model>","stream":true,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
 The gateway caches responses, errors included, keyed on the request body; vary
@@ -50,7 +46,7 @@ concurrently unless `CONCURRENT_TESTS=false`); isolated tests in
 
 Options:
 
-- `TEST_MODELS` — comma-separated `provider/model-id` list; overrides `test: "skip"`, so metadata-driven assertions still apply.
+- `TEST_MODELS` — comma-separated `provider/model-id` list; overrides `test: "skip"`, so metadata-driven assertions still apply. Add `:region` (e.g. `alibaba/deepseek-v3.2:cn-beijing`) to scope to one region; a bare entry covers every region.
 - `FULL_MODE` — include free models and per-effort cases.
 - `LOG_MODE` — log responses.
 - `TEST_WEB_SEARCH` — run `chat-websearch.e2e.ts`; each case bills a real search, so scope it with `TEST_MODELS`.

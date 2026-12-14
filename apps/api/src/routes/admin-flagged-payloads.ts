@@ -55,6 +55,7 @@ const flaggedPayloadSchema = z.object({
 	requestId: z.string(),
 	organizationId: z.string(),
 	organizationName: z.string().nullable(),
+	organizationBillingEmail: z.string().nullable(),
 	projectId: z.string(),
 	apiKeyId: z.string(),
 	endpoint: z.string(),
@@ -118,6 +119,7 @@ const metadataColumns = {
 	requestId: payload.requestId,
 	organizationId: payload.organizationId,
 	organizationName: tables.organization.name,
+	organizationBillingEmail: tables.organization.billingEmail,
 	projectId: payload.projectId,
 	apiKeyId: payload.apiKeyId,
 	endpoint: payload.endpoint,
@@ -176,6 +178,8 @@ const listFlaggedPayloads = createRoute({
 			organizationId: z.string().optional(),
 			reported: z.enum(["true", "false"]).optional(),
 			group: z.enum(CONTENT_FILTER_BLOCK_GROUPS).optional(),
+			provider: z.string().trim().min(1).optional(),
+			model: z.string().trim().min(1).optional(),
 			limit: z.coerce.number().int().min(1).max(100).default(50).optional(),
 			offset: z.coerce.number().int().min(0).default(0).optional(),
 		}),
@@ -217,6 +221,12 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 			sql`${payload.matchedGroups} @> ${JSON.stringify([query.group])}::jsonb`,
 		);
 	}
+	if (query.provider) {
+		conditions.push(eq(payload.provider, query.provider));
+	}
+	if (query.model) {
+		conditions.push(eq(payload.model, query.model));
+	}
 	const where = conditions.length > 0 ? and(...conditions) : undefined;
 
 	await logPlatformAuditEvent({
@@ -231,6 +241,8 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 				offset,
 				...(query.reported ? { reported: query.reported } : {}),
 				...(query.group ? { group: query.group } : {}),
+				...(query.provider ? { provider: query.provider } : {}),
+				...(query.model ? { model: query.model } : {}),
 			},
 		},
 	});
