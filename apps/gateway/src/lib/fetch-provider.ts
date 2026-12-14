@@ -1,5 +1,6 @@
 import { raceClientAbort, readErrorBody } from "@/lib/client-abort.js";
 import { buildOpenAIErrorBody } from "@/lib/error-response.js";
+import { parseBufferedResponse } from "@/lib/parse-buffered-response.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
 import { getTenantUpstreamDispatcher } from "@/lib/upstream-dispatcher.js";
 
@@ -50,47 +51,6 @@ export async function fetchProvider(
 	}
 }
 
-function isResponseObject(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function bufferedErrorStatus(body: Record<string, unknown>): number | null {
-	const error = isResponseObject(body.error) ? body.error : body;
-	for (const value of [
-		error.status,
-		error.status_code,
-		error.statusCode,
-		body.status,
-		body.status_code,
-		body.statusCode,
-		error.code,
-	]) {
-		const status =
-			typeof value === "string" && /^\d{3}$/.test(value)
-				? Number(value)
-				: value;
-		if (
-			typeof status === "number" &&
-			Number.isInteger(status) &&
-			status >= 400 &&
-			status <= 599
-		) {
-			return status;
-		}
-	}
-	for (const value of [error.type, error.code, error.status, body.type]) {
-		if (
-			typeof value === "string" &&
-			["invalid_request_error", "invalid_request", "invalid_argument"].includes(
-				value.toLowerCase(),
-			)
-		) {
-			return 400;
-		}
-	}
-	return body.error || body.type === "error" ? 502 : null;
-}
-
 export async function fetchBufferedProvider(
 	input: string,
 	init: RequestInit,
@@ -110,32 +70,13 @@ export async function fetchBufferedProvider(
 			: await readErrorBody(response, controller.signal, controller);
 		controller.signal.throwIfAborted();
 		const duration = Date.now() - startedAt;
-		let json: unknown = null;
-		if (text) {
-			try {
-				json = JSON.parse(text);
-			} catch {
-				json = text;
-			}
-		}
-		if (response.ok) {
-			const payload = isResponseObject(json) ? json : null;
-			const errorStatus = payload && bufferedErrorStatus(payload);
-			if (!payload || errorStatus || !validResponse(payload)) {
-				const status = errorStatus ?? 502;
-				response = new Response(null, {
-					status,
-					statusText:
-						status === 400 ? "Invalid request" : invalidResponseMessage,
-					headers: response.headers,
-				});
-				json =
-					status === 400
-						? buildOpenAIErrorBody({ status, message: "Invalid request" })
-						: null;
-			}
-		}
-		return { response, text: text ?? "", json, duration, error: null };
+		const parsed = parseBufferedResponse(
+			response,
+			text ?? "",
+			validResponse,
+			invalidResponseMessage,
+		);
+		return { ...parsed, text: text ?? "", duration, error: null };
 	} catch (error) {
 		const canceled = controller.signal.aborted;
 		const failure =

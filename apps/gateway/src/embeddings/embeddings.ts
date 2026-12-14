@@ -54,6 +54,7 @@ import {
 	getActiveCompliancePolicy,
 	getEffectiveRetentionLevel,
 } from "@/lib/compliance.js";
+import { decodeBase64 } from "@/lib/decode-base64.js";
 import {
 	applyEndUserSession,
 	assertTestWalletModelAllowed,
@@ -305,11 +306,35 @@ function findEmbeddingMapping(modelId: string): {
 	return null;
 }
 
-function validVector(value: unknown): boolean {
+function validVector(
+	value: unknown,
+	dimensions?: number,
+	allowBase64 = false,
+): boolean {
+	if (allowBase64 && typeof value === "string") {
+		const bytes = decodeBase64(value);
+		if (
+			!bytes ||
+			bytes.length % 4 !== 0 ||
+			(dimensions !== undefined && bytes.length !== dimensions * 4)
+		) {
+			return false;
+		}
+		for (let i = 0; i < bytes.length; i += 4) {
+			if (!Number.isFinite(bytes.readFloatLE(i))) {
+				return false;
+			}
+		}
+		return true;
+	}
 	return (
-		Array.isArray(value) && value.length > 0 && value.every(Number.isFinite)
+		Array.isArray(value) &&
+		value.length > 0 &&
+		(dimensions === undefined || value.length === dimensions) &&
+		value.every(Number.isFinite)
 	);
 }
+
 async function assertCreditsAvailableForEmbedding(
 	c: Pick<Context, "header">,
 	organization: InferSelectModel<typeof tables.organization>,
@@ -1258,7 +1283,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 							: [body.embedding];
 						return (
 							embeddings.length === googleInputs.length &&
-							embeddings.every((item) => validVector(item?.values))
+							embeddings.every((item) => validVector(item?.values, dimensions))
 						);
 					}
 					if (isGoogleVertex) {
@@ -1266,17 +1291,20 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 							Array.isArray(body.predictions) &&
 							body.predictions.length === googleInputs.length &&
 							body.predictions.every((item) =>
-								validVector(item?.embeddings?.values),
+								validVector(item?.embeddings?.values, dimensions),
 							)
 						);
 					}
+					const expected =
+						Array.isArray(input) && typeof input[0] !== "number"
+							? input.length
+							: 1;
 					return (
+						expected > 0 &&
 						Array.isArray(body.data) &&
-						body.data.length > 0 &&
+						body.data.length === expected &&
 						body.data.every((item) =>
-							typeof item?.embedding === "string"
-								? item.embedding.length > 0
-								: validVector(item?.embedding),
+							validVector(item?.embedding, dimensions, true),
 						)
 					);
 				},

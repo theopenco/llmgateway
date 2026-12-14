@@ -44,7 +44,14 @@ const routes = [
 	},
 ];
 
-function send(route: (typeof routes)[number], signal?: AbortSignal) {
+function send(
+	route: {
+		provider: string;
+		path: string;
+		body: () => FormData | Record<string, unknown>;
+	},
+	signal?: AbortSignal,
+) {
 	const body = route.body();
 	return app.request(route.path, {
 		method: "POST",
@@ -136,6 +143,55 @@ describe("buffered provider attempts", () => {
 			},
 		);
 	}
+
+	test.each(routes)(
+		"$path returns an embedded 422 as a client error",
+		async (route) => {
+			await seed(route.provider);
+			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					error: { status_code: 422, message: "Invalid input" },
+				}),
+			);
+			const res = await send(route);
+			expect(res.status).toBe(422);
+			expect(await res.json()).toMatchObject({
+				error: { type: "invalid_request_error" },
+			});
+			const [entry] = await waitForLogs(1);
+			expect(entry.unifiedFinishReason).toBe("client_error");
+		},
+	);
+
+	test.each([
+		{ input: ["one", "two"], embedding: [0.5] },
+		{ input: ["one"], embedding: "!!!" },
+		{ input: ["one"], embedding: "AA==" },
+	])(
+		"rejects an incomplete or invalid embedding vector: %j",
+		async ({ input, embedding }) => {
+			await seed("openai");
+			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					data: [{ index: 0, embedding }],
+					usage: { prompt_tokens: 2, total_tokens: 2 },
+				}),
+			);
+			const res = await send({
+				provider: "openai",
+				path: "/v1/embeddings",
+				body: () => ({
+					model: "text-embedding-3-small",
+					input,
+					encoding_format: typeof embedding === "string" ? "base64" : "float",
+				}),
+			});
+			expect(res.status).toBe(502);
+			const [entry] = await waitForLogs(1);
+			expect(entry.unifiedFinishReason).toBe("upstream_error");
+			expect(Number(entry.cost)).toBe(0);
+		},
+	);
 
 	test.each(routes)("$path does not bill a 200 error object", async (route) => {
 		await seed(route.provider);

@@ -82,53 +82,91 @@ describe("speech", () => {
 		},
 	);
 
-	test.each(["!!!", "AA!!", "A", "AA=", "   "])(
-		"rejects invalid Google audio before billing: %s",
-		async (data) => {
-			await seedKeys("real-token-speech-wav", "token-id-speech-wav");
+	test.each([
+		["google-ai-studio", "gemini-2.5-flash-preview-tts", "Kore"],
+		["openai", "tts-1", "alloy"],
+	] as const)(
+		"keeps embedded speech request errors out of %s downtime",
+		async (provider, model, voice) => {
+			await seedKeys("real-token-speech-wav", "token-id-speech-wav", provider);
 			const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
 				Response.json({
-					candidates: [
-						{
-							finishReason: "STOP",
-							content: {
-								parts: [{ inlineData: { mimeType: "audio/pcm", data } }],
-							},
-						},
-					],
-					usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 42 },
+					error: { type: "invalid_request_error", message: "Invalid input" },
 				}),
 			);
 			try {
-				const response = await app.request("/v1/audio/speech", {
+				const res = await app.request("/v1/audio/speech", {
 					method: "POST",
 					headers: {
 						"Content-Type": "application/json",
 						Authorization: "Bearer real-token-speech-wav",
 					},
-					body: JSON.stringify({
-						model: "gemini-2.5-flash-preview-tts",
-						voice: "Kore",
-						input: "Hello",
-					}),
+					body: JSON.stringify({ model, voice, input: "Hello" }),
 				});
-				expect(response.status).toBe(500);
-				expect(await response.json()).toMatchObject({
-					error: { code: "no_audio", type: "upstream_error" },
+				expect(res.status).toBe(400);
+				expect(await res.json()).toMatchObject({
+					error: { type: "invalid_request_error" },
 				});
 				const [entry] = await waitForLogs(1);
-				expect(entry).toMatchObject({
-					hasError: true,
-					unifiedFinishReason: "upstream_error",
-					completionTokens: null,
-				});
-				expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+				expect(entry.unifiedFinishReason).toBe("client_error");
 				expect(Number(entry.cost)).toBe(0);
 			} finally {
 				spy.mockRestore();
 			}
 		},
 	);
+
+	test.each([
+		"!!!",
+		"AA!!",
+		"A",
+		"AA=",
+		"   ",
+		Buffer.from("<html>Unavailable</html>").toString("base64"),
+	])("rejects invalid Google audio before billing: %s", async (data) => {
+		await seedKeys("real-token-speech-wav", "token-id-speech-wav");
+		const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			Response.json({
+				candidates: [
+					{
+						finishReason: "STOP",
+						content: {
+							parts: [{ inlineData: { mimeType: "audio/pcm", data } }],
+						},
+					},
+				],
+				usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 42 },
+			}),
+		);
+		try {
+			const response = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-speech-wav",
+				},
+				body: JSON.stringify({
+					model: "gemini-2.5-flash-preview-tts",
+					voice: "Kore",
+					input: "Hello",
+				}),
+			});
+			expect(response.status).toBe(500);
+			expect(await response.json()).toMatchObject({
+				error: { code: "no_audio", type: "upstream_error" },
+			});
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+				completionTokens: null,
+			});
+			expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+			expect(Number(entry.cost)).toBe(0);
+		} finally {
+			spy.mockRestore();
+		}
+	});
 
 	test.each([
 		["TRIGGER_NO_AUDIO", "upstream_error"],
