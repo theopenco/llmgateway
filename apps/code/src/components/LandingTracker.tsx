@@ -1,9 +1,10 @@
 "use client";
 
-import { usePostHog } from "posthog-js/react";
 import { useEffect } from "react";
 
 import { useAppConfig } from "@/lib/config";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 function usePageViewed(event: string) {
 	const posthog = usePostHog();

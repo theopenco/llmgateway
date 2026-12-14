@@ -3,7 +3,6 @@
 import { addMonths, addYears, formatDistanceToNowStrict } from "date-fns";
 import { Activity, Coins, Cpu, TrendingUp } from "lucide-react";
 import dynamic from "next/dynamic";
-import { usePostHog } from "posthog-js/react";
 import { useEffect } from "react";
 
 import { useAppConfig } from "@/lib/config";
@@ -21,6 +20,7 @@ import {
 	formatCompactNumber,
 	formatNumber,
 } from "@llmgateway/shared/number-format";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import AllowanceExhaustedCard from "./AllowanceExhaustedCard";
 import { AllowanceWindows } from "./AllowanceWindows";

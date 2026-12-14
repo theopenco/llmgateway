@@ -1,11 +1,12 @@
 "use client";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useEffect } from "react";
 
 import { useApi } from "@/lib/fetch-client";
 import { clearPendingIdentity, identifyUser } from "@/lib/posthog-identity";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 export interface UserUpdateData {
 	name?: string;
