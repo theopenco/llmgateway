@@ -3,9 +3,10 @@ import { logger } from "@llmgateway/logger";
 const REFERRAL_COOKIE_PATTERN = /(?:^|;\s*)llmgateway_referral=([^;]+)/;
 
 /**
- * Reads the referral organization ID from a Cookie header. A value that is not
- * valid percent-encoding (the API always sets it with encodeURIComponent, so
- * only a forged cookie can be malformed) is ignored instead of failing sign-up.
+ * Reads the referral organization ID from a Cookie header. The API always sets
+ * it with encodeURIComponent, so only a forged cookie holds invalid
+ * percent-encoding or a NUL byte (which Postgres rejects); that value is
+ * ignored instead of failing sign-up.
  */
 export function parseReferralCookie(cookieHeader: string): string | null {
 	const match = cookieHeader.match(REFERRAL_COOKIE_PATTERN);
@@ -13,12 +14,15 @@ export function parseReferralCookie(cookieHeader: string): string | null {
 		return null;
 	}
 	try {
-		return decodeURIComponent(match[1]);
-	} catch (error) {
-		if (error instanceof URIError) {
-			logger.warn("Ignoring malformed referral cookie");
-			return null;
+		const referralOrganizationId = decodeURIComponent(match[1]);
+		if (!referralOrganizationId.includes("\0")) {
+			return referralOrganizationId;
 		}
-		throw error;
+	} catch (error) {
+		if (!(error instanceof URIError)) {
+			throw error;
+		}
 	}
+	logger.warn("Ignoring malformed referral cookie");
+	return null;
 }

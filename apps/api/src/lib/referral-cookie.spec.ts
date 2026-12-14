@@ -19,4 +19,8 @@ describe("parseReferralCookie", () => {
 		expect(parseReferralCookie("llmgateway_referral=%E0%A4%A")).toBeNull();
 		expect(parseReferralCookie("llmgateway_referral=100%")).toBeNull();
 	});
+
+	test("ignores a value that decodes to a NUL byte", () => {
+		expect(parseReferralCookie("llmgateway_referral=org%00123")).toBeNull();
+	});
 });
