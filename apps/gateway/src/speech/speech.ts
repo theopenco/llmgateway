@@ -108,6 +108,8 @@ import {
 import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
+import { isJsonSpeechResponse, speechPayloadPrefix } from "./speech-stream.js";
+
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
 import type { ServerTypes } from "@/vars.js";
 import type { RoutingMetadata } from "@llmgateway/actions";
@@ -244,7 +246,16 @@ async function downloadDashScopeAudio(
 				{ signal: createCombinedSignal(controller) },
 			);
 			if (audioResponse.ok) {
-				out = Buffer.from(await audioResponse.arrayBuffer());
+				const bytes = Buffer.from(await audioResponse.arrayBuffer());
+				if (
+					isJsonSpeechResponse(audioResponse) ||
+					speechPayloadPrefix(bytes) === "json"
+				) {
+					downloadStatusCode = 502;
+					downloadError = "Expected audio, received JSON";
+				} else {
+					out = bytes;
+				}
 			} else {
 				downloadStatusCode = audioResponse.status;
 				downloadError = `Audio download failed with status ${audioResponse.status}`;
@@ -1451,17 +1462,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					},
 					attempt.tenantBaseUrl,
 				);
-				const mediaType = upstreamResponse.headers
-					.get("content-type")
-					?.split(";", 1)[0]
-					.trim()
-					.toLowerCase();
 				if (
 					upstreamResponse.ok &&
 					isEncodedPassthrough &&
-					(mediaType === "application/json" ||
-						mediaType === "text/json" ||
-						mediaType?.endsWith("+json"))
+					isJsonSpeechResponse(upstreamResponse)
 				) {
 					upstreamResponse = new Response(upstreamResponse.body, {
 						status: 502,

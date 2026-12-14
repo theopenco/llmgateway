@@ -67,6 +67,38 @@ export function encodeSpeechEvents(
 
 export class SpeechStreamError extends Error {}
 
+export function isJsonSpeechResponse(response: Response): boolean {
+	const type = response.headers
+		.get("content-type")
+		?.split(";", 1)[0]
+		.trim()
+		.toLowerCase();
+	return (
+		type === "application/json" ||
+		type === "text/json" ||
+		type?.endsWith("+json") === true
+	);
+}
+
+export function speechPayloadPrefix(
+	bytes: Uint8Array,
+): "audio" | "json" | "pending" {
+	const prefix = Buffer.from(
+		bytes.buffer,
+		bytes.byteOffset,
+		Math.min(64, bytes.length),
+	)
+		.toString()
+		.trimStart();
+	if (/^\{\s*"/.test(prefix)) {
+		return "json";
+	}
+	if (bytes.length < 64 && (!prefix || /^\{\s*$/.test(prefix))) {
+		return "pending";
+	}
+	return "audio";
+}
+
 const SPEECH_BUFFER_BYTES = 1024 * 1024;
 const SPEECH_BUFFER_CHUNKS = 1024;
 /** How long a full delivery buffer waits for a connected client to read. */
@@ -418,6 +450,7 @@ export async function prepareSpeechStream(options: {
 		}
 	}
 	async function* chunks(): AsyncGenerator<Uint8Array> {
+		let prefix: Uint8Array | undefined;
 		checkAbort();
 		if (!reader) {
 			throw new SpeechStreamError("The model did not return any audio.");
@@ -458,11 +491,31 @@ export async function prepareSpeechStream(options: {
 					return;
 				}
 			} else if (chunk.value.length) {
+				const audio = prefix
+					? Buffer.concat([prefix, chunk.value])
+					: chunk.value;
+				if (
+					stats.audioBytes === 0 &&
+					!options.response.headers
+						.get("content-type")
+						?.toLowerCase()
+						.startsWith("audio/")
+				) {
+					const kind = speechPayloadPrefix(audio);
+					if (kind === "json") {
+						throw new SpeechStreamError("Expected audio, received JSON");
+					}
+					if (kind === "pending") {
+						prefix = audio;
+						continue;
+					}
+					prefix = undefined;
+				}
 				stats.firstAudioAt ??= Date.now();
-				stats.audioBytes += chunk.value.length;
+				stats.audioBytes += audio.length;
 				// Audio from a binary upstream is re-framed as speech events for an
 				// SSE client.
-				yield options.clientSse ? speechDeltaFrame(chunk.value) : chunk.value;
+				yield options.clientSse ? speechDeltaFrame(audio) : audio;
 			}
 		}
 	}

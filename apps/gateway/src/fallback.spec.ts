@@ -1240,6 +1240,29 @@ describe("fallback and error status code handling", () => {
 			},
 		);
 
+		test("a malformed event after a failed choice still emits one error and DONE", async () => {
+			await setupKeys();
+			const body =
+				chunk({ content: "partial" }) +
+				chunk({}, "abort", 0) +
+				'data: {"broken":}\n\ndata: [DONE]\n\n';
+			const res = await complete(
+				new Response(body, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+				{ stream: true, n: 2 },
+			);
+			const text = await res.text();
+			expect(text.match(/event: error/g)).toHaveLength(1);
+			expect(text.match(/\[DONE\]/g)).toHaveLength(1);
+			expect(text.indexOf("event: error")).toBeLessThan(text.indexOf("[DONE]"));
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+		});
+
 		test("a failed choice preserves later sibling output and terminal usage", async () => {
 			await setupKeys();
 			const frames = [

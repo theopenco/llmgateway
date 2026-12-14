@@ -37,7 +37,9 @@ export function collapseChatSse(text: string) {
 		model ||= chunk.model ?? "";
 		created ||= chunk.created ?? 0;
 		usage = chunk.usage ?? usage;
-		error ??= getStreamError(chunk) ?? chunk.error ?? chunk.response?.error;
+		error ??=
+			getStreamError(chunk) ??
+			(chunk.error || chunk.response?.error || undefined);
 		if (!Array.isArray(chunk.choices)) {
 			continue;
 		}

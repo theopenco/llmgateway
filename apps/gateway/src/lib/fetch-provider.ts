@@ -92,17 +92,19 @@ export async function fetchBufferedProvider(
 		return { response, text: text ?? "", json, duration, error: null };
 	} catch (error) {
 		const canceled = controller.signal.aborted;
+		const failure =
+			!canceled && isTimeoutError(signal.reason) ? signal.reason : error;
 		if (
 			!response &&
 			!canceled &&
-			!(error instanceof TypeError) &&
-			!isTimeoutError(error) &&
-			!(error instanceof Error && error.name === "AbortError")
+			!(failure instanceof TypeError) &&
+			!isTimeoutError(failure) &&
+			!(failure instanceof Error && failure.name === "AbortError")
 		) {
 			throw error;
 		}
 		return {
-			error: error instanceof Error ? error : new Error(String(error)),
+			error: failure instanceof Error ? failure : new Error(String(failure)),
 			canceled,
 			duration: Date.now() - startedAt,
 		};

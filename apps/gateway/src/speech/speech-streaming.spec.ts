@@ -74,6 +74,34 @@ function speechStreamingTests() {
 		});
 	}
 
+	test.each(["text/plain", null])(
+		"unlabeled JSON is not binary audio (%s)",
+		async (contentType) => {
+			await seed();
+			const body = new ReadableStream({
+				start(controller) {
+					controller.enqueue(encode(" {"));
+					controller.enqueue(encode('"error":{"message":"No audio"}}'));
+					controller.close();
+				},
+			});
+			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				new Response(body, {
+					headers: contentType ? { "Content-Type": contentType } : {},
+				}),
+			);
+			const res = await speak("azure/tts-1");
+			expect(res.status).toBe(502);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+				timeToFirstToken: null,
+			});
+			expect(Number(entry.cost)).toBe(0);
+		},
+	);
+
 	test.each(["application/json; charset=utf-8", "application/problem+json"])(
 		"does not serve or bill a binary speech JSON error (%s)",
 		async (contentType) => {

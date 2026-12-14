@@ -12083,7 +12083,7 @@ chat.openapi(completions, async (c) => {
 
 							if (eventData === "[DONE]") {
 								sawUpstreamDoneSentinel = true;
-								if (failedChoice || isEmptyStream()) {
+								if (failedChoice || streamingError || isEmptyStream()) {
 									shouldTerminateStream = true;
 									break;
 								}
@@ -13802,35 +13802,36 @@ chat.openapi(completions, async (c) => {
 							finishReason === "content_filter",
 						);
 
-					if (hasUpstreamErrorFinishReason || hasEmptyResponse) {
+					if (
+						!doneSent &&
+						!canceled &&
+						(hasUpstreamErrorFinishReason || hasEmptyResponse || streamingError)
+					) {
 						const errorMessage = hasUpstreamErrorFinishReason
 							? `Upstream provider terminated the stream with finish_reason "${finishReason}"`
-							: "Response finished successfully but returned no content or tool calls";
-						logger.warn(
-							hasUpstreamErrorFinishReason
-								? "[streaming] Upstream error finish_reason"
-								: "[streaming] Empty response detected",
-							{
-								provider: usedProvider,
-								model: usedInternalModel,
-								finishReason,
-								calculatedCompletionTokens,
-								calculatedReasoningTokens,
-								fullContentLength: fullContent?.length ?? 0,
-								fullContentTrimmed: fullContent?.trim()?.length ?? 0,
-								streamingToolCallsCount: streamingToolCalls?.length ?? 0,
-								promptTokens,
-								completionTokens,
-								totalTokens,
-								reasoningTokens,
-								unifiedFinishReason: getUnifiedFinishReason(
-									"upstream_error",
-									usedProvider,
-								),
-							},
-						);
+							: hasEmptyResponse
+								? "Response finished successfully but returned no content or tool calls"
+								: "Malformed data in provider stream";
+						logger.warn(errorMessage, {
+							provider: usedProvider,
+							model: usedInternalModel,
+							finishReason,
+							calculatedCompletionTokens,
+							calculatedReasoningTokens,
+							fullContentLength: fullContent?.length ?? 0,
+							fullContentTrimmed: fullContent?.trim()?.length ?? 0,
+							streamingToolCallsCount: streamingToolCalls?.length ?? 0,
+							promptTokens,
+							completionTokens,
+							totalTokens,
+							reasoningTokens,
+							unifiedFinishReason: getUnifiedFinishReason(
+								"upstream_error",
+								usedProvider,
+							),
+						});
 
-						streamingError = hasUpstreamErrorFinishReason
+						streamingError ??= hasUpstreamErrorFinishReason
 							? {
 									message: errorMessage,
 									type: "upstream_error",

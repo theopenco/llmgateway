@@ -846,6 +846,44 @@ describe("speech", () => {
 		}
 	});
 
+	test("a DashScope JSON audio download is an unbilled upstream failure", async () => {
+		await seedKeys(
+			"test-token-speech-download",
+			"speech-download-key",
+			"alibaba",
+		);
+		const originalFetch = globalThis.fetch;
+		const spy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation((input, init) =>
+				String(input) === `${harness.mockServerUrl}/mock-dashscope-audio.wav`
+					? Promise.resolve(Response.json({ error: { message: "No audio" } }))
+					: originalFetch(input, init),
+			);
+		try {
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer test-token-speech-download",
+				},
+				body: JSON.stringify({
+					model: "qwen-audio-3.0-tts-flash",
+					input: "Hello",
+				}),
+			});
+			expect(res.status).toBe(502);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	test("a disconnect during a speech download is a cancellation", async () => {
 		await seedKeys(
 			"test-token-speech-download",
