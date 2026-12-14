@@ -75,6 +75,26 @@ function speechStreamingTests() {
 	}
 
 	test.each([
+		{ bytes: [0x7b, 0x22, 0xff, 0x02, 0x04, 0x00] },
+		{ bytes: [0x5b, 0x00, ...new Array<number>(62).fill(0)] },
+		{ bytes: [0x7b, 0x22] },
+	])(
+		"binary audio with a JSON-like first sample remains intact: $bytes",
+		async ({ bytes }) => {
+			await seed();
+			const audio = new Uint8Array(bytes);
+			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				new Response(audio, { headers: { "Content-Type": "audio/pcm" } }),
+			);
+			const res = await speak("azure/tts-1", { response_format: "pcm" });
+			expect(res.status).toBe(200);
+			expect(new Uint8Array(await res.arrayBuffer())).toEqual(audio);
+			const [entry] = await waitForLogs(1);
+			expect(entry.hasError).toBe(false);
+		},
+	);
+
+	test.each([
 		["text/plain", 1],
 		["audio/mpeg", 1],
 		[null, 1],
@@ -108,12 +128,17 @@ function speechStreamingTests() {
 		},
 	);
 
-	test.each(["audio/mpeg", "text/plain"])(
-		"a JSON array labeled %s cannot be billed as audio",
-		async (contentType) => {
+	test.each([
+		{ contentType: "audio/mpeg", payload: [{ error: "unavailable" }] },
+		{ contentType: "text/plain", payload: [{ error: "unavailable" }] },
+		{ contentType: "text/plain", payload: ["No audio"] },
+		{ contentType: "application/octet-stream", payload: [0, false, null] },
+	])(
+		"a JSON array labeled $contentType cannot be billed as audio: $payload",
+		async ({ contentType, payload }) => {
 			await seed();
 			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-				Response.json([{ error: "unavailable" }], {
+				Response.json(payload, {
 					headers: { "Content-Type": contentType },
 				}),
 			);

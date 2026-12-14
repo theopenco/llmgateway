@@ -84,20 +84,31 @@ export function speechPayloadPrefix(
 	bytes: Uint8Array,
 ): "audio" | "invalid" | "pending" {
 	const limit = 64;
-	const prefix = Buffer.from(
-		bytes.buffer,
-		bytes.byteOffset,
-		Math.min(limit, bytes.length),
-	)
-		.toString()
-		.trimStart();
-	if (/^(?:\[\s*)?\{\s*["}]/.test(prefix) || /^\[\s*\]/.test(prefix)) {
+	let prefix: string;
+	try {
+		prefix = new TextDecoder("utf-8", { fatal: true })
+			.decode(bytes.subarray(0, limit), { stream: true })
+			.trimStart();
+	} catch {
+		return "audio";
+	}
+	if (prefix && !prefix.startsWith("{") && !prefix.startsWith("[")) {
+		return "audio";
+	}
+	for (const char of prefix) {
+		if (char < " " && !"\t\r\n".includes(char)) {
+			return "audio";
+		}
+	}
+	if (bytes.length >= limit) {
 		return "invalid";
 	}
-	if (!prefix || /^(?:\[\s*)?\{?\s*$/.test(prefix)) {
-		return bytes.length < limit ? "pending" : "invalid";
+	try {
+		JSON.parse(prefix);
+		return "invalid";
+	} catch {
+		return "pending";
 	}
-	return "audio";
 }
 
 const SPEECH_BUFFER_BYTES = 1024 * 1024;
@@ -452,6 +463,12 @@ export async function prepareSpeechStream(options: {
 	}
 	async function* chunks(): AsyncGenerator<Uint8Array> {
 		let prefix: Uint8Array | undefined;
+		let firstBinaryAt: number | null = null;
+		function binaryAudio(audio: Uint8Array) {
+			stats.firstAudioAt ??= firstBinaryAt;
+			stats.audioBytes += audio.length;
+			return options.clientSse ? speechDeltaFrame(audio) : audio;
+		}
 		checkAbort();
 		if (!reader) {
 			throw new SpeechStreamError("The model did not return any audio.");
@@ -462,6 +479,15 @@ export async function prepareSpeechStream(options: {
 			if (chunk.done) {
 				if (!options.upstreamSse) {
 					stats.completedAt = Date.now();
+					if (
+						prefix &&
+						options.response.headers
+							.get("content-type")
+							?.toLowerCase()
+							.startsWith("audio/pcm")
+					) {
+						yield binaryAudio(prefix);
+					}
 				}
 				if (options.upstreamSse) {
 					const audio = parser.parse(new Uint8Array(), true);
@@ -492,6 +518,7 @@ export async function prepareSpeechStream(options: {
 					return;
 				}
 			} else if (chunk.value.length) {
+				firstBinaryAt ??= Date.now();
 				const audio = prefix
 					? Buffer.concat([prefix, chunk.value])
 					: chunk.value;
@@ -506,11 +533,7 @@ export async function prepareSpeechStream(options: {
 					}
 					prefix = undefined;
 				}
-				stats.firstAudioAt ??= Date.now();
-				stats.audioBytes += audio.length;
-				// Audio from a binary upstream is re-framed as speech events for an
-				// SSE client.
-				yield options.clientSse ? speechDeltaFrame(audio) : audio;
+				yield binaryAudio(audio);
 			}
 		}
 	}
