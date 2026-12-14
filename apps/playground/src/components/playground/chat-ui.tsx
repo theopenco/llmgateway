@@ -31,7 +31,15 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useRouter } from "next/navigation";
-import { useRef, useState, useEffect, useCallback, memo, useMemo } from "react";
+import {
+	useRef,
+	useState,
+	useEffect,
+	useCallback,
+	memo,
+	useMemo,
+	Suspense,
+} from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 
@@ -1079,65 +1087,47 @@ const MESSAGE_ESTIMATE_SIZE = 74;
 const LOADER_HEIGHT = 52;
 const ERROR_BANNER_HEIGHT = 44;
 
-export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
-	const parentRef = useRef<HTMLDivElement>(null);
-	const virtualizer = useVirtualizer({
-		count: messages.length,
-		getScrollElement: () => parentRef.current,
-		estimateSize: () => MESSAGE_ESTIMATE_SIZE,
-		getItemKey: (index) => messages[index]!.id,
-		anchorTo: "end",
-		followOnAppend: false,
-		scrollEndThreshold: 80,
-		overscan: 6,
-		// Without a rect the server renders an empty range and the share page
-		// ships no conversation text in its HTML; with one it renders the whole
-		// list (verified against a seeded 200/500-message share). That matches
-		// the client: the list takes its content height and the page scrolls,
-		// so every row renders after mount. No initialOffset: this list never
-		// scrolls, so a seeded offset would never be replaced.
-		initialRect: {
-			width: 0,
-			height: messages.length * MESSAGE_ESTIMATE_SIZE,
-		},
-	});
-
+// Streamdown wraps a markdown image in block markup even inside a paragraph
+// or a link. The HTML parser repairs that nesting, so hydrating it fails.
+function hasMarkdownImage(message: UIMessage) {
 	return (
-		<div ref={parentRef} className="flex-1 overflow-y-auto" role="log">
-			<div
-				className="mx-auto max-w-4xl relative"
-				style={{ height: virtualizer.getTotalSize() }}
-			>
-				{virtualizer.getVirtualItems().map((item) => {
-					const message = messages[item.index]!;
+		message.role === "assistant" &&
+		message.parts.some(
+			(part) => part.type === "text" && part.text.includes("!["),
+		)
+	);
+}
+
+// In document flow, not virtualized: no caller windows this list, and a
+// virtualizer's estimated offsets overlap every row in the server HTML until
+// hydration measures them. A boundary keeps a failed hydration to its message.
+export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
+	return (
+		<div className="h-full flex-1 overflow-y-auto" role="log">
+			<div className="mx-auto max-w-4xl">
+				{messages.map((message) => {
+					const content =
+						message.role === "assistant" ? (
+							<AssistantMessage
+								message={message}
+								isLastMessage={false}
+								status="ready"
+								regenerate={() => {}}
+								finishReason={null}
+							/>
+						) : (
+							<UserMessage
+								message={message}
+								isLastMessage={false}
+								status="ready"
+							/>
+						);
 					return (
-						<div
-							key={item.key}
-							data-index={item.index}
-							ref={virtualizer.measureElement}
-							className="px-4 py-2"
-							style={{
-								position: "absolute",
-								top: 0,
-								left: 0,
-								transform: `translateY(${item.start}px)`,
-								width: "100%",
-							}}
-						>
-							{message.role === "assistant" ? (
-								<AssistantMessage
-									message={message}
-									isLastMessage={false}
-									status="ready"
-									regenerate={() => {}}
-									finishReason={null}
-								/>
+						<div key={message.id} className="px-4 py-2">
+							{hasMarkdownImage(message) ? (
+								<Suspense fallback={null}>{content}</Suspense>
 							) : (
-								<UserMessage
-									message={message}
-									isLastMessage={false}
-									status="ready"
-								/>
+								content
 							)}
 						</div>
 					);
