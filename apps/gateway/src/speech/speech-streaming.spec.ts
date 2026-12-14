@@ -74,13 +74,18 @@ function speechStreamingTests() {
 		});
 	}
 
-	test.each(["text/plain", null])(
-		"unlabeled JSON is not binary audio (%s)",
-		async (contentType) => {
+	test.each([
+		["text/plain", 1],
+		[null, 1],
+		[null, 64],
+		["text/plain", 100],
+	] as const)(
+		"unlabeled JSON is not binary audio (%s, %i padding bytes)",
+		async (contentType, padding) => {
 			await seed();
 			const body = new ReadableStream({
 				start(controller) {
-					controller.enqueue(encode(" {"));
+					controller.enqueue(encode(" ".repeat(padding) + "{"));
 					controller.enqueue(encode('"error":{"message":"No audio"}}'));
 					controller.close();
 				},

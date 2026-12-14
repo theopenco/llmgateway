@@ -249,10 +249,10 @@ async function downloadDashScopeAudio(
 				const bytes = Buffer.from(await audioResponse.arrayBuffer());
 				if (
 					isJsonSpeechResponse(audioResponse) ||
-					speechPayloadPrefix(bytes) === "json"
+					speechPayloadPrefix(bytes) !== "audio"
 				) {
 					downloadStatusCode = 502;
-					downloadError = "Expected audio, received JSON";
+					downloadError = "Expected audio from provider";
 				} else {
 					out = bytes;
 				}

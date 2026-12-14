@@ -82,19 +82,20 @@ export function isJsonSpeechResponse(response: Response): boolean {
 
 export function speechPayloadPrefix(
 	bytes: Uint8Array,
-): "audio" | "json" | "pending" {
+): "audio" | "invalid" | "pending" {
+	const limit = 64;
 	const prefix = Buffer.from(
 		bytes.buffer,
 		bytes.byteOffset,
-		Math.min(64, bytes.length),
+		Math.min(limit, bytes.length),
 	)
 		.toString()
 		.trimStart();
-	if (/^\{\s*"/.test(prefix)) {
-		return "json";
+	if (/^\{\s*["}]/.test(prefix)) {
+		return "invalid";
 	}
-	if (bytes.length < 64 && (!prefix || /^\{\s*$/.test(prefix))) {
-		return "pending";
+	if (!prefix || /^\{\s*$/.test(prefix)) {
+		return bytes.length < limit ? "pending" : "invalid";
 	}
 	return "audio";
 }
@@ -502,8 +503,8 @@ export async function prepareSpeechStream(options: {
 						.startsWith("audio/")
 				) {
 					const kind = speechPayloadPrefix(audio);
-					if (kind === "json") {
-						throw new SpeechStreamError("Expected audio, received JSON");
+					if (kind === "invalid") {
+						throw new SpeechStreamError("Expected audio from provider");
 					}
 					if (kind === "pending") {
 						prefix = audio;
