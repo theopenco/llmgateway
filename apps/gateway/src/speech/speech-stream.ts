@@ -109,7 +109,12 @@ export function speechPayloadPrefix(
 		}
 		const opening = /^<[a-z][\w:-]*(?:\s+[^<>]*)?>/i.exec(prefix);
 		const rest = opening ? prefix.slice(opening[0].length).trimStart() : "";
+		const truncatedTag =
+			bytes.length >= SPEECH_PREFIX_LIMIT &&
+			utf8 &&
+			/^<[a-z][\w:-]*(?:\s+[^<>]*)?>?\s*$/i.test(prefix);
 		if (
+			truncatedTag ||
 			/^<(?:!doctype\s|!--|\?xml\b)/i.test(prefix) ||
 			(rest && (utf8 || /<\/?[a-z]/i.test(rest)))
 		) {

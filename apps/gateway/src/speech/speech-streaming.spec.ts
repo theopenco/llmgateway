@@ -182,6 +182,34 @@ function speechStreamingTests() {
 		},
 	);
 
+	test.each([16, 64, 80, 5000])(
+		"a mislabeled HTML opening tag is not audio (%i bytes of attributes)",
+		async (length) => {
+			await seed();
+			const body = new ReadableStream({
+				start(controller) {
+					controller.enqueue(encode('<html lang="en" data-error="'));
+					controller.enqueue(encode("x".repeat(length)));
+					controller.enqueue(encode('"><body>Unavailable</body></html>'));
+					controller.close();
+				},
+			});
+			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				new Response(body, { headers: { "Content-Type": "audio/mpeg" } }),
+			);
+			const response = await speak("azure/tts-1");
+			expect(response.status).toBe(502);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+				timeToFirstToken: null,
+				responseSize: 0,
+			});
+			expect(Number(entry.cost)).toBe(0);
+		},
+	);
+
 	test.each([
 		"text/html; charset=UTF-8",
 		"application/xhtml+xml",
