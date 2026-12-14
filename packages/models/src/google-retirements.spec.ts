@@ -70,3 +70,28 @@ describe("Google Vertex TTS retirements", () => {
 		}
 	});
 });
+
+describe("Google Vertex Lyria retirements", () => {
+	const mapping = (modelId: string, providerId: string) =>
+		(googleModels as readonly ModelDefinition[])
+			.find((entry) => entry.id === modelId)
+			?.providers.find((entry) => entry.providerId === providerId);
+
+	it("retires google-vertex/lyria-002 on January 28, 2027", () => {
+		const vertex = mapping("lyria-002", "google-vertex");
+		const deactivatedAt = new Date("2027-01-28");
+
+		expect(vertex?.externalId).toBe("lyria-002");
+		expect(vertex?.deprecatedAt).toEqual(new Date("2026-12-14"));
+		expect(vertex?.deactivatedAt).toEqual(deactivatedAt);
+		expect(isLiveMapping(vertex!, new Date("2026-12-13"))).toBe(true);
+		expect(isLiveMapping(vertex!, deactivatedAt)).toBe(false);
+	});
+
+	it("keeps the Lyria 3 migration target active", () => {
+		const lyria3 = mapping("lyria-3-clip-preview", "google-ai-studio");
+
+		expect(lyria3).toBeDefined();
+		expect(lyria3?.deactivatedAt).toBeUndefined();
+	});
+});
