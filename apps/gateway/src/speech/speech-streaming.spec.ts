@@ -113,16 +113,27 @@ function speechStreamingTests() {
 	});
 
 	test.each([
-		{ bytes: [0x7b, 0x22, 0xff, 0x02, 0x04, 0x00] },
-		{ bytes: [0x5b, 0x00, ...new Array<number>(62).fill(0)] },
-		{ bytes: [0x7b, 0x22] },
+		{ bytes: [0x7b, 0x22, 0xff, 0x02, 0x04, 0x00], contentType: "audio/pcm" },
+		{
+			bytes: [0x5b, 0x00, ...new Array<number>(62).fill(0)],
+			contentType: "audio/pcm",
+		},
+		{
+			bytes: [0x7b, ...new Array<number>(63).fill(0x41), 0, 0],
+			contentType: "audio/pcm",
+		},
+		{ bytes: [0x7b, 0x22], contentType: "audio/pcm" },
+		{ bytes: [0x7b, 0x22], contentType: "application/octet-stream" },
+		{ bytes: [0x5b, 0x31], contentType: null },
 	])(
-		"binary audio with a JSON-like first sample remains intact: $bytes",
-		async ({ bytes }) => {
+		"binary audio with a JSON-like first sample remains intact: $bytes ($contentType)",
+		async ({ bytes, contentType }) => {
 			await seed();
 			const audio = new Uint8Array(bytes);
 			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-				new Response(audio, { headers: { "Content-Type": "audio/pcm" } }),
+				new Response(audio, {
+					headers: contentType ? { "Content-Type": contentType } : {},
+				}),
 			);
 			const res = await speak("azure/tts-1", { response_format: "pcm" });
 			expect(res.status).toBe(200);

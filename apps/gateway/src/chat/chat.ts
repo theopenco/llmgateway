@@ -12458,6 +12458,15 @@ chat.openapi(completions, async (c) => {
 										errorPayload: errorResponseText.substring(0, 5000),
 									});
 
+									if (
+										failedChoice &&
+										(errorType === "content_filter" ||
+											errorCode === "content_filter")
+									) {
+										processedLength = eventEnd;
+										searchStart = eventEnd;
+										continue;
+									}
 									finishReason = errorType;
 
 									if (errorType === "content_filter") {
@@ -13816,9 +13825,10 @@ chat.openapi(completions, async (c) => {
 						);
 
 					if (
-						!doneSent &&
 						!canceled &&
-						(hasUpstreamErrorFinishReason || hasEmptyResponse || streamingError)
+						(hasUpstreamErrorFinishReason ||
+							hasEmptyResponse ||
+							(!doneSent && streamingError))
 					) {
 						const errorMessage = hasUpstreamErrorFinishReason
 							? `Upstream provider terminated the stream with finish_reason "${finishReason}"`
@@ -13868,34 +13878,35 @@ chat.openapi(completions, async (c) => {
 							: errorMessage;
 						finishReason = "upstream_error";
 
-						// Send error event to client using writeSSEAndCache to cache the error
-						try {
-							await writeSSEAndCache({
-								event: "error",
-								data: JSON.stringify({
-									error: {
-										message: errorMessage,
-										type: "upstream_error",
-										code: "upstream_error",
-										param: null,
-										responseText: errorMessage,
-									},
-								}),
-								id: String(eventId++),
-							});
-							await writeSSEAndCache({
-								event: "done",
-								data: "[DONE]",
-								id: String(eventId++),
-							});
-							doneSent = true;
-						} catch (sseError) {
-							logger.error(
-								"Failed to send upstream error SSE",
-								sseError instanceof Error
-									? sseError
-									: new Error(String(sseError)),
-							);
+						if (!doneSent) {
+							try {
+								await writeSSEAndCache({
+									event: "error",
+									data: JSON.stringify({
+										error: {
+											message: errorMessage,
+											type: "upstream_error",
+											code: "upstream_error",
+											param: null,
+											responseText: errorMessage,
+										},
+									}),
+									id: String(eventId++),
+								});
+								await writeSSEAndCache({
+									event: "done",
+									data: "[DONE]",
+									id: String(eventId++),
+								});
+								doneSent = true;
+							} catch (sseError) {
+								logger.error(
+									"Failed to send upstream error SSE",
+									sseError instanceof Error
+										? sseError
+										: new Error(String(sseError)),
+								);
+							}
 						}
 					} else if (!streamingError && !doneSent) {
 						if (

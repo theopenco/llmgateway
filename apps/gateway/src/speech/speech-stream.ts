@@ -101,7 +101,15 @@ export function speechPayloadPrefix(
 			return "audio";
 		}
 	}
-	if (bytes.length >= SPEECH_PREFIX_LIMIT) {
+	const next = prefix.slice(1).trimStart()[0];
+	if (
+		next &&
+		((prefix[0] === "{" && !'"}'.includes(next)) ||
+			(prefix[0] === "[" && !'"{}[]-0123456789tfn'.includes(next)))
+	) {
+		return "audio";
+	}
+	if ((complete && !prefix) || bytes.length >= SPEECH_PREFIX_LIMIT) {
 		return "invalid";
 	}
 	if (!complete) {
@@ -266,6 +274,7 @@ export async function prepareSpeechStream(options: {
 	response: Response;
 	upstreamSse: boolean;
 	clientSse: boolean;
+	pcm?: boolean;
 	signal: AbortSignal;
 	clientSignal: AbortSignal;
 	abort: () => void;
@@ -488,10 +497,11 @@ export async function prepareSpeechStream(options: {
 					if (
 						prefix &&
 						speechPayloadPrefix(prefix, true) === "audio" &&
-						options.response.headers
-							.get("content-type")
-							?.toLowerCase()
-							.startsWith("audio/pcm")
+						(options.pcm ||
+							options.response.headers
+								.get("content-type")
+								?.toLowerCase()
+								.startsWith("audio/pcm"))
 					) {
 						yield binaryAudio(prefix);
 					}

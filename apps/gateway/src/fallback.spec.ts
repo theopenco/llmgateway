@@ -1240,6 +1240,30 @@ describe("fallback and error status code handling", () => {
 			},
 		);
 
+		test("a policy event cannot clear an earlier choice failure", async () => {
+			await setupKeys();
+			const data =
+				chunk({ content: "partial" }) +
+				chunk({}, "abort", 0) +
+				'data: {"error":{"code":"content_filter","message":"failed safety check"}}\n\ndata: [DONE]\n\n';
+			const res = await complete(
+				new Response(data, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+				{ stream: true, n: 2 },
+			);
+			const body = await res.text();
+			expect(body.match(/event: error/g)).toHaveLength(1);
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			expect(body.indexOf("event: error")).toBeLessThan(body.indexOf("[DONE]"));
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		});
+
 		test("a malformed event after a failed choice still emits one error and DONE", async () => {
 			await setupKeys();
 			const body =

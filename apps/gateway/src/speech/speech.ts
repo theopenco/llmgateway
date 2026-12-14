@@ -1874,6 +1874,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					const body = await prepareSpeechStream({
 						response: upstreamResponse,
 						upstreamSse: useSse,
+						pcm: responseFormat === "pcm",
 						clientSse,
 						signal: fetchSignal,
 						clientSignal: c.req.raw.signal,
