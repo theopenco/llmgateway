@@ -5426,7 +5426,9 @@ export async function prepareRequestBody(
 						usedProvider === "google-vertex"
 					) {
 						requestBody.generationConfig.responseJsonSchema =
-							foldSingleMemberAllOf(response_format.json_schema.schema);
+							pinJsonSchemaConst(
+								foldSingleMemberAllOf(response_format.json_schema.schema),
+							);
 					} else {
 						requestBody.generationConfig.responseSchema =
 							convertOpenAISchemaToGoogle(response_format.json_schema.schema);
@@ -5965,6 +5967,54 @@ function foldSingleMemberAllOf(schema: any): any {
 	}
 	return result;
 }
+
+function pinnableConstType(value: unknown): string | undefined {
+	if (typeof value === "string") {
+		return value === "" ? undefined : "string";
+	}
+	if (typeof value !== "number") {
+		return undefined;
+	}
+	if (!Number.isInteger(value)) {
+		return "number";
+	}
+	return Number.isSafeInteger(value) ? "integer" : undefined;
+}
+
+function pinJsonSchemaConst(schema: any): any {
+	if (Array.isArray(schema)) {
+		return schema.map((item) => pinJsonSchemaConst(item));
+	}
+	if (!schema || typeof schema !== "object") {
+		return schema;
+	}
+	const result: any = {};
+	for (const [key, value] of Object.entries(schema)) {
+		result[key] = pinJsonSchemaConst(value);
+	}
+	const constType = pinnableConstType(result.const);
+	const declaredTypes: unknown[] = [result.type ?? constType].flat();
+	if (
+		constType === undefined ||
+		result.enum !== undefined ||
+		result.$ref !== undefined ||
+		result.anyOf !== undefined ||
+		result.oneOf !== undefined ||
+		!(
+			declaredTypes.includes(constType) ||
+			(constType === "integer" && declaredTypes.includes("number"))
+		)
+	) {
+		return result;
+	}
+	const { const: pinned, ...rest } = result;
+	return {
+		...rest,
+		type: typeof rest.type === "string" ? rest.type : constType,
+		enum: [pinned],
+	};
+}
+
 export interface SvgImageOptions {
 	model: string;
 	reasoning?: {

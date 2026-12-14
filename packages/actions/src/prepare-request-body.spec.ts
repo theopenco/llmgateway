@@ -4971,6 +4971,73 @@ describe("prepareRequestBody - Google AI Studio", () => {
 		});
 	});
 
+	test.each(["google-ai-studio", "google-vertex"] as const)(
+		"pins const values in raw JSON Schema sent to %s",
+		async (provider) => {
+			const unpinned = {
+				kind: { $ref: "#/$defs/Kind", const: "invoice" },
+				status: { type: "string", const: "a", enum: ["a", "b"] },
+				id: { anyOf: [{ type: "string" }, { type: "integer" }], const: "a" },
+				flag: { type: "boolean", const: true },
+				note: { type: "string", const: "" },
+				count: { type: "string", const: 7 },
+				serial: { type: "integer", const: 2 ** 53 },
+				const: { type: "string" },
+			};
+			const requestBody = (await prepareRequestBody(
+				provider,
+				"gemini-3.8-flash",
+				null,
+				"gemini-3.8-flash",
+				[{ role: "user", content: "Classify the document" }],
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				{
+					type: "json_schema",
+					json_schema: {
+						name: "document",
+						schema: {
+							type: "object",
+							properties: {
+								...unpinned,
+								tag: { const: "v1" },
+								version: { type: ["integer", "null"], const: 2 },
+								parts: {
+									type: "array",
+									items: { anyOf: [{ const: "a" }, { const: 1.5 }] },
+								},
+							},
+							$defs: { Kind: { type: "string", const: "invoice" } },
+						},
+					},
+				},
+			)) as any;
+
+			expect(requestBody.generationConfig.responseJsonSchema).toEqual({
+				type: "object",
+				properties: {
+					...unpinned,
+					tag: { type: "string", enum: ["v1"] },
+					version: { type: "integer", enum: [2] },
+					parts: {
+						type: "array",
+						items: {
+							anyOf: [
+								{ type: "string", enum: ["a"] },
+								{ type: "number", enum: [1.5] },
+							],
+						},
+					},
+				},
+				$defs: { Kind: { type: "string", enum: ["invoice"] } },
+			});
+		},
+	);
+
 	test("sends Vertex response schemas as raw JSON Schema", async () => {
 		const requestBody = (await prepareRequestBody(
 			"google-vertex",
