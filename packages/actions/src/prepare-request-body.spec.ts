@@ -4934,6 +4934,43 @@ describe("prepareRequestBody - Google AI Studio", () => {
 		});
 	});
 
+	test("does not pin an empty const or a const beside a union in converted Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-3.1-pro-preview",
+			null,
+			"gemini-3.1-pro-preview",
+			[{ role: "user", content: "Classify the document" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "document",
+					schema: {
+						type: "object",
+						properties: {
+							note: { type: "string", const: "" },
+							id: {
+								anyOf: [{ type: "string" }, { type: "integer" }],
+								const: "a",
+							},
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema.properties).toEqual({
+			note: { type: "STRING" },
+			id: { anyOf: [{ type: "STRING" }, { type: "INTEGER" }] },
+		});
+	});
+
 	test("sends Vertex response schemas as raw JSON Schema", async () => {
 		const requestBody = (await prepareRequestBody(
 			"google-vertex",

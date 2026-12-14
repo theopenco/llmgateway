@@ -656,6 +656,8 @@ function convertOpenAISchemaToGoogle(
 	// explicit `enum` wins, and a bare const takes its type from the value.
 	const pinned =
 		schema.enum === undefined &&
+		converted.anyOf === undefined &&
+		schema.const !== "" &&
 		(typeof schema.const === "string" ||
 			typeof schema.const === "number" ||
 			typeof schema.const === "boolean")
