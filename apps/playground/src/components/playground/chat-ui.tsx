@@ -1076,7 +1076,6 @@ const VirtualUserMessageItem = memo(
 VirtualUserMessageItem.displayName = "VirtualUserMessageItem";
 
 const MESSAGE_ESTIMATE_SIZE = 74;
-const READONLY_INITIAL_MESSAGES = 150;
 const LOADER_HEIGHT = 52;
 const ERROR_BANNER_HEIGHT = 44;
 
@@ -1092,16 +1091,14 @@ export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
 		scrollEndThreshold: 80,
 		overscan: 6,
 		// Without a rect the server renders an empty range and the share page
-		// ships no conversation text in its HTML. Bounded so a very long chat
-		// does not materialize entirely in the first render: the window holds
-		// the first messages. No initialOffset: on the share page the list
-		// takes its content height and never scrolls (the page does), so a
-		// seeded offset would never be replaced and would strand the window.
+		// ships no conversation text in its HTML; with one it renders the whole
+		// list (verified against a seeded 200/500-message share). That matches
+		// the client: the list takes its content height and the page scrolls,
+		// so every row renders after mount. No initialOffset: this list never
+		// scrolls, so a seeded offset would never be replaced.
 		initialRect: {
 			width: 0,
-			height:
-				Math.min(messages.length, READONLY_INITIAL_MESSAGES) *
-				MESSAGE_ESTIMATE_SIZE,
+			height: messages.length * MESSAGE_ESTIMATE_SIZE,
 		},
 	});
 
