@@ -66,6 +66,9 @@ async function renderDynamicProviderPage(id: string) {
 		)
 		.map((model) => ({
 			...model,
+			// The grid and cards read providerDetails only; keeping every other
+			// provider's mappings would serialize them all into the page HTML.
+			mappings: [],
 			providerDetails: model.mappings
 				.filter((mapping) => mapping.providerId === id)
 				.map((mapping) => ({ provider: mapping, providerInfo: apiProvider })),
@@ -242,6 +245,9 @@ export default async function ProviderPage({ params }: ProviderPageProps) {
 		)
 		.map((model) => ({
 			...model,
+			// The grid and cards read providerDetails only; keeping every other
+			// provider's mappings would serialize them all into the page HTML.
+			mappings: [],
 			providerDetails: model.mappings
 				.filter(
 					(mapping) =>
@@ -384,6 +390,9 @@ export async function generateMetadata({
 	const { id } = await params;
 
 	const provider = providerDefinitions.find((p) => p.id === id);
+	// Started alongside fetchModels: the DB-only branch below awaits it, and a
+	// sequential await there would chain two independent fetches.
+	const apiProvidersPromise = fetchProviders();
 	const apiModels = await fetchModels();
 	const activeModelCount = (providerId: string) =>
 		apiModels.filter((model) =>
@@ -404,7 +413,7 @@ export async function generateMetadata({
 	}
 
 	if (!provider) {
-		const apiProvider = (await fetchProviders()).find((p) => p.id === id);
+		const apiProvider = (await apiProvidersPromise).find((p) => p.id === id);
 		if (!apiProvider) {
 			return {};
 		}
