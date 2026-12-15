@@ -24,6 +24,7 @@ import {
 	refreshConsumerHeartbeat,
 	replaceClaimed,
 	requeueClaimed,
+	publishCreditChanges,
 } from "@llmgateway/cache";
 import {
 	addApiKeyPeriodDuration,
@@ -2162,6 +2163,7 @@ export async function batchProcessLogs(): Promise<number> {
 		// org read (and thus its credit gate) sees the new balance now rather
 		// than after the cache TTL — the debits above went through the plain
 		// client, which never fires cache invalidation. Best-effort.
+		void publishCreditChanges(settledOrgIds);
 		await invalidateOrganizationsCache(settledOrgIds);
 
 		// Auto-deactivate provider keys that hit their spend limit. Goes through

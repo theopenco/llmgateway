@@ -1,0 +1,559 @@
+import { expect, test } from "@playwright/test";
+
+import type { Page, Request, Response, Route } from "@playwright/test";
+
+const answer = "Rotate the beds every season.";
+
+// Credits the mocked membership reports as left; the tests move it the way
+// billing would.
+let creditsLeft = "60.00";
+
+test.beforeEach(async ({ page, context, baseURL }) => {
+	test.skip(
+		!/^http:\/\/(localhost|127\.0\.0\.1):/.test(baseURL ?? ""),
+		"Requires a seeded local stack",
+	);
+	creditsLeft = "60.00";
+	// The Chat plan context is where the sidebar shows the membership.
+	await context.addCookies([
+		{ name: "llmgateway_chat_context", value: "1", url: baseURL },
+	]);
+	await page.route("**/chat-plans/status", async (route) => {
+		const response = await route.fetch();
+		await route.fulfill({
+			response,
+			json: {
+				...(await response.json()),
+				chatPlan: "pro",
+				chatPlanCreditsLimit: "60",
+				chatPlanCreditsRemaining: creditsLeft,
+			},
+		});
+	});
+	await page.goto("/login");
+	await page.locator('input[type="email"]').fill("admin@example.com");
+	await page.locator('input[type="password"]').fill("admin@example.com");
+	await page.getByRole("button", { name: "Sign in", exact: true }).click();
+	await page.waitForURL(/[?&]model=auto(?:&|$)/);
+});
+
+// Balance refreshes run seconds after a reply, so a mocked one can still be in
+// flight when the test ends; it must not fail the test.
+test.afterEach(async ({ page }) => {
+	await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+function reply(route: Route) {
+	const chunks = [
+		{ type: "start" },
+		{ type: "start-step" },
+		{ type: "text-start", id: "answer" },
+		{ type: "text-delta", id: "answer", delta: answer },
+		{ type: "text-end", id: "answer" },
+		{ type: "finish-step" },
+		{ type: "finish", finishReason: "stop" },
+	];
+	return route.fulfill({
+		status: 200,
+		headers: {
+			"content-type": "text/event-stream",
+			"x-vercel-ai-ui-message-stream": "v1",
+		},
+		body: `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`,
+	});
+}
+
+// Sends a prompt whose reply stays in flight until the returned function runs.
+async function sendHeld(page: Page) {
+	const held = Promise.withResolvers<null>();
+	await page.route("**/api/chat", async (route) => {
+		await held.promise;
+		await reply(route);
+	});
+	// The page can send once the signed-in user has loaded.
+	await expect(
+		page.getByRole("button", { name: /admin@example\.com/ }),
+	).toBeVisible();
+	const prompt = `Plan the tunnels ${Date.now()}`;
+	const box = page.getByPlaceholder("Message").first();
+	await box.fill(prompt);
+	await box.press("Enter");
+	await expect(stopButton(page).first()).toBeVisible();
+	return { prompt, release: () => held.resolve(null) };
+}
+
+function stopButton(page: Page) {
+	return page.getByRole("button", { name: "Stop", exact: true });
+}
+
+function membership(page: Page) {
+	return page.getByRole("link", { name: /membership/ });
+}
+
+function isPromptSave(request: Request) {
+	return (
+		request.method() === "POST" &&
+		/\/chats\/[^/]+\/messages$/.test(new URL(request.url()).pathname) &&
+		request.postDataJSON()?.role === "user"
+	);
+}
+
+function isSavedReply(response: Response) {
+	return (
+		response.request().method() === "POST" &&
+		/\/chats\/[^/]+\/messages$/.test(new URL(response.url()).pathname) &&
+		response.request().postDataJSON().role === "assistant"
+	);
+}
+
+test("a reply keeps streaming through a visit to the membership page", async ({
+	page,
+}) => {
+	let saves = 0;
+	page.on("response", (response) => {
+		saves += isSavedReply(response) ? 1 : 0;
+	});
+	const { prompt, release } = await sendHeld(page);
+	await membership(page).click();
+	await expect(page).toHaveURL(/\/pricing$/);
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(page).toHaveURL(/[?&]id=/);
+	await expect(page.getByRole("log").getByText(prompt)).toBeVisible();
+	await expect(stopButton(page)).toBeVisible();
+
+	creditsLeft = "59.45";
+	release();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	await expect(stopButton(page)).toHaveCount(0);
+	await expect(membership(page)).toContainText("$59.45 of $60.00 left");
+	// Saved once, by whichever page was showing the reply when it ended.
+	expect(saves).toBe(1);
+
+	await page.reload();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	await expect(page.getByRole("log").locator(".message-item")).toHaveCount(2);
+});
+
+test("a reply that finishes while its chat is closed is there on return", async ({
+	page,
+}) => {
+	const { release } = await sendHeld(page);
+	await membership(page).click();
+	await expect(page).toHaveURL(/\/pricing$/);
+	const saved = page.waitForResponse(isSavedReply);
+	release();
+	await saved;
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	await expect(stopButton(page)).toHaveCount(0);
+});
+
+test("a reply still being saved holds its chat on return", async ({ page }) => {
+	const { release } = await sendHeld(page);
+	const saving = Promise.withResolvers<Route>();
+	await page.route("**/chats/*/messages", (route) =>
+		route.request().postDataJSON().role === "assistant"
+			? saving.resolve(route)
+			: route.continue(),
+	);
+	await membership(page).click();
+	await expect(page).toHaveURL(/\/pricing$/);
+	release();
+	const save = await saving.promise;
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+
+	const submit = page.getByRole("button", { name: "Submit", exact: true });
+	await page.getByPlaceholder("Message").fill("And the beds?");
+	await expect(submit).toBeDisabled();
+	await save.continue();
+	await expect(submit).toBeEnabled();
+});
+
+test("reopening a chat from a new one resumes its reply", async ({ page }) => {
+	const { prompt, release } = await sendHeld(page);
+	const studios = page.getByRole("navigation", { name: "Studios" });
+	await studios
+		.getByRole("link", { name: "Image Studio", exact: true })
+		.click();
+	await expect(page).toHaveURL(/\/image/);
+	await studios.getByRole("link", { name: "Chat", exact: true }).click();
+	await expect(page.getByPlaceholder("Message")).toBeVisible();
+	await expect(page).not.toHaveURL(/[?&]id=/);
+
+	const chat = page.getByRole("button", { name: new RegExp(prompt) });
+	await chat.click();
+	await expect(stopButton(page)).toBeVisible();
+	// Selecting the chat that is already open leaves its reply alone.
+	await chat.click();
+	await expect(stopButton(page)).toBeVisible();
+	release();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+});
+
+test("a prompt sent before New Chat has finished navigating stays on screen", async ({
+	page,
+}) => {
+	const earlier = await sendHeld(page);
+	earlier.release();
+	const log = page.getByRole("log");
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(page).toHaveURL(/[?&]id=/);
+
+	// Hold the navigation New Chat starts and the chat the prompt creates, so
+	// the blank URL arrives while that chat is still being created.
+	const navigation = Promise.withResolvers<null>();
+	const creation = Promise.withResolvers<null>();
+	await page.route(
+		(url) => url.searchParams.has("_rsc"),
+		async (route) => {
+			await navigation.promise;
+			await route.continue();
+		},
+	);
+	await page.route("**/chats", async (route) => {
+		if (route.request().method() === "POST") {
+			await creation.promise;
+		}
+		await route.continue();
+	});
+	await page.getByRole("button", { name: /^New Chat/ }).click();
+	const box = page.getByPlaceholder("Message");
+	await box.fill("Which beds come first?");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }),
+	).toBeEnabled();
+	const creating = page.waitForRequest(
+		(request) =>
+			request.method() === "POST" &&
+			new URL(request.url()).pathname.endsWith("/chats"),
+	);
+	await box.press("Enter");
+	// The chat is being created while the earlier chat's URL is still shown.
+	await creating;
+	await expect(page).toHaveURL(/[?&]id=/);
+	navigation.resolve(null);
+	await expect(page).not.toHaveURL(/[?&]id=/);
+	creation.resolve(null);
+
+	await expect(log.getByText("Which beds come first?")).toBeVisible();
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(log.getByText(earlier.prompt)).toHaveCount(0);
+});
+
+// A comparison panel mirrors a prompt: it creates its own chat, then saves
+// its copy of the prompt there.
+const panelSteps = [
+	{
+		step: "its chat is being created",
+		holds: () => (request: Request) =>
+			request.method() === "POST" &&
+			new URL(request.url()).pathname.endsWith("/chats") &&
+			!!request.postDataJSON()?.parentChatId,
+	},
+	{
+		step: "its prompt is being saved",
+		holds: () => {
+			// The second prompt saved is the panel's copy.
+			let prompts = 0;
+			return (request: Request) => isPromptSave(request) && ++prompts === 2;
+		},
+	},
+];
+
+for (const { step, holds } of panelSteps) {
+	test(`starting a new chat cancels a panel prompt while ${step}`, async ({
+		page,
+	}) => {
+		await page.goto("/?orgId=test-org-id&model=auto,auto&compare=1");
+		let replies = 0;
+		page.on("request", (request) => {
+			replies += request.url().endsWith("/api/chat") ? 1 : 0;
+		});
+		const isHeld = holds();
+		const holding = Promise.withResolvers<Route>();
+		await page.route("**/chats**", (route) =>
+			isHeld(route.request()) ? holding.resolve(route) : route.fallback(),
+		);
+		const { prompt } = await sendHeld(page);
+		const held = await holding.promise;
+		await expect(page).toHaveURL(/[?&]id=/);
+
+		await page.getByRole("button", { name: /^New Chat/ }).click();
+		await expect(page).not.toHaveURL(/[?&]id=/);
+		const saved = page.waitForResponse((response) =>
+			isPromptSave(response.request()),
+		);
+		await held.continue();
+		await saved;
+
+		// Both prompts are kept, and only the primary reply was ever requested.
+		await page.getByRole("button", { name: new RegExp(prompt) }).click();
+		await expect(page.getByRole("log").getByText(prompt)).toHaveCount(2);
+		await expect(stopButton(page)).toHaveCount(0);
+		expect(replies).toBe(1);
+	});
+}
+
+test("browser history leaves a reply running in the background", async ({
+	page,
+}) => {
+	const earlier = await sendHeld(page);
+	earlier.release();
+	const log = page.getByRole("log");
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(page).toHaveURL(/[?&]id=/);
+	const earlierChat = page.url();
+	await page.getByRole("button", { name: /^New Chat/ }).click();
+	await expect(page).not.toHaveURL(/[?&]id=/);
+
+	const { prompt, release } = await sendHeld(page);
+	await expect(page).toHaveURL(/[?&]id=/);
+	// A history entry for the earlier chat, reached without a click in the app.
+	await page.evaluate((url) => history.pushState(null, "", url), earlierChat);
+	await expect(log.getByText(earlier.prompt)).toBeVisible();
+	await expect(log.getByText(prompt)).toHaveCount(0);
+	await expect(stopButton(page)).toHaveCount(0);
+
+	await page.goBack();
+	await expect(log.getByText(prompt)).toBeVisible();
+	await expect(stopButton(page)).toBeVisible();
+	release();
+	await expect(log.getByText(answer)).toBeVisible();
+});
+
+test("a delayed membership charge appears while the next reply is thinking", async ({
+	page,
+}) => {
+	await page.route("**/api/chat", reply);
+	const box = page.getByPlaceholder("Message").first();
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	const saved = page.waitForResponse(isSavedReply);
+	await box.fill("What should I plant in spring?");
+	await box.press("Enter");
+	await saved;
+	await expect(page).toHaveURL(/[?&]id=/);
+	const charge = Promise.withResolvers<null>();
+	const changes = "**/orgs/*/credit-changes?*";
+	await page.route(changes, async (route) => {
+		await charge.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.reload();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	const { prompt, release } = await sendHeld(page);
+	const id = new URL(page.url()).searchParams.get("id");
+	await membership(page).click();
+	await expect(page).toHaveURL(/\/pricing$/);
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(stopButton(page)).toBeVisible();
+	expect(new URL(page.url()).searchParams.get("id")).toBe(id);
+	await expect(page.getByRole("log").getByText(prompt)).toBeVisible();
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	creditsLeft = "59.9988";
+	charge.resolve(null);
+	await expect(membership(page)).toContainText("$59.9988 of $60.00 left");
+	await page.unroute(changes);
+	await expect(stopButton(page)).toBeVisible();
+	const finished = page.waitForResponse(isSavedReply);
+	release();
+	await finished;
+	await page.reload();
+	await expect(page.getByRole("log").locator(".message-item")).toHaveCount(4);
+	await expect(page.getByRole("log").getByText(answer)).toHaveCount(2);
+});
+
+test("browser history during a prompt save still gets its reply", async ({
+	page,
+}) => {
+	const earlier = await sendHeld(page);
+	earlier.release();
+	const log = page.getByRole("log");
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(page).toHaveURL(/[?&]id=/);
+	const earlierChat = page.url();
+	await page.getByRole("button", { name: /^New Chat/ }).click();
+	await expect(page).not.toHaveURL(/[?&]id=/);
+	const current = await sendHeld(page);
+	current.release();
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(page).toHaveURL(/[?&]id=/);
+
+	const saving = Promise.withResolvers<Route>();
+	await page.route("**/chats/*/messages", (route) =>
+		isPromptSave(route.request()) ? saving.resolve(route) : route.continue(),
+	);
+	const box = page.getByPlaceholder("Message").first();
+	await box.fill("Which beds come first?");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }),
+	).toBeEnabled();
+	await box.press("Enter");
+	const save = await saving.promise;
+	let replies = 0;
+	page.on("request", (request) => {
+		replies += request.url().endsWith("/api/chat") ? 1 : 0;
+	});
+	await page.evaluate((url) => history.pushState(null, "", url), earlierChat);
+	await expect(log.getByText(earlier.prompt)).toBeVisible();
+	await save.continue();
+	await expect.poll(() => replies).toBe(1);
+
+	await page.goBack();
+	await expect(log.getByText("Which beds come first?")).toBeVisible();
+	await expect(log.getByText(answer)).toHaveCount(2);
+});
+
+test("leaving a chat reached by history spares another chat's panel", async ({
+	page,
+}) => {
+	const other = await sendHeld(page);
+	other.release();
+	const log = page.getByRole("log");
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(page).toHaveURL(/[?&]id=/);
+	const otherChat = page.url();
+
+	await page.goto("/?orgId=test-org-id&model=auto,auto&compare=1");
+	const creating = Promise.withResolvers<Route>();
+	await page.route("**/chats", (route) =>
+		route.request().method() === "POST" &&
+		route.request().postDataJSON()?.parentChatId
+			? creating.resolve(route)
+			: route.fallback(),
+	);
+	let replies = 0;
+	page.on("request", (request) => {
+		replies += request.url().endsWith("/api/chat") ? 1 : 0;
+	});
+	const { prompt, release } = await sendHeld(page);
+	// The panel's chat is created only once the page shows another chat.
+	const creation = await creating.promise;
+	await expect(page).toHaveURL(/[?&]id=/);
+	await page.evaluate((url) => history.pushState(null, "", url), otherChat);
+	await expect(log.getByText(other.prompt)).toBeVisible();
+	await creation.continue();
+	await expect.poll(() => replies).toBe(2);
+
+	// Leaving the other chat leaves the panel's reply running.
+	await page.getByRole("button", { name: new RegExp(prompt) }).click();
+	release();
+	await expect(log.getByText(answer)).toHaveCount(2);
+});
+
+test("starting a new chat still stops every panel's reply", async ({
+	page,
+}) => {
+	await page.goto("/?orgId=test-org-id&model=auto,auto&compare=1");
+	let stopped = 0;
+	page.on("requestfailed", (request) => {
+		stopped += request.url().endsWith("/api/chat") ? 1 : 0;
+	});
+	const { prompt } = await sendHeld(page);
+	await expect(stopButton(page)).toHaveCount(2);
+	await expect(page).toHaveURL(/[?&]id=/);
+	await page.getByRole("button", { name: /^New Chat/ }).click();
+	await expect.poll(() => stopped).toBe(2);
+	await expect(stopButton(page)).toHaveCount(0);
+	await expect(page).not.toHaveURL(/[?&]id=/);
+
+	await page.getByRole("button", { name: new RegExp(prompt) }).click();
+	await expect(page.getByRole("log").getByText(prompt).first()).toBeVisible();
+	await expect(stopButton(page)).toHaveCount(0);
+});
+
+test("comparison panels resume their replies too", async ({ page }) => {
+	await page.goto("/?orgId=test-org-id&model=auto,auto&compare=1");
+	const { release } = await sendHeld(page);
+	await expect(stopButton(page)).toHaveCount(2);
+	await page.getByRole("link", { name: /points · Lv/ }).click();
+	await expect(page).toHaveURL(/\/profile$/);
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(stopButton(page)).toHaveCount(2);
+
+	let saved = 0;
+	page.on("response", (response) => {
+		saved += isSavedReply(response) ? 1 : 0;
+	});
+	release();
+	await expect(page.getByRole("log").getByText(answer)).toHaveCount(2);
+	await expect(stopButton(page)).toHaveCount(0);
+	await expect.poll(() => saved).toBe(2);
+	await page.reload();
+	await expect(page.getByRole("log").getByText(answer)).toHaveCount(2);
+});
+
+// Lets a test move the seeded organization's balance the way billing would.
+async function billOrganization(page: Page) {
+	const billed = { credits: "" };
+	await page.route(
+		(url) => url.pathname === "/orgs",
+		async (route) => {
+			const response = await route.fetch();
+			const body = await response.json();
+			await route.fulfill({
+				response,
+				json: {
+					...body,
+					organizations: body.organizations.map(
+						(organization: { id: string }) =>
+							billed.credits && organization.id === "test-org-id"
+								? { ...organization, credits: billed.credits }
+								: organization,
+					),
+				},
+			});
+		},
+	);
+	return billed;
+}
+
+test("an organization's balance follows usage without a reload", async ({
+	page,
+}) => {
+	const billed = await billOrganization(page);
+	await page.goto("/?orgId=test-org-id");
+	const balance = page.getByRole("button", { name: /^Credits/ });
+	await expect(balance).toBeVisible();
+	await expect(balance).not.toContainText("$7.25");
+
+	const { release } = await sendHeld(page);
+	billed.credits = "7.25";
+	release();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	await expect(balance).toContainText("$7.25");
+});
+
+test("a studio run refreshes the balance in its sidebar", async ({ page }) => {
+	const billed = await billOrganization(page);
+	await page.route("**/api/decisions", (route) => {
+		const { questions } = route.request().postDataJSON() as {
+			questions: { type: string; name: string }[];
+		};
+		return route.fulfill({
+			json: {
+				model: "typesafe/jev-1.13.0",
+				answers: questions.map(({ type, name }) => ({
+					type,
+					name,
+					probability: 0.9,
+					choice: "billing",
+					score: 1,
+					probabilities: [{ value: "billing", label: "Low", probability: 1 }],
+					confidence: 1,
+				})),
+				usage: { input_tokens: 321, output_tokens: 0, total_tokens: 321 },
+			},
+		});
+	});
+	await page.goto("/decisions?orgId=test-org-id&model=jev-1.13.0");
+	await page.getByRole("button", { name: /Triage a support ticket/ }).click();
+	const balance = page.getByRole("button", { name: /^Credits/ });
+	await expect(balance).toBeVisible();
+	await expect(balance).not.toContainText("$3.10");
+
+	billed.credits = "3.10";
+	await page.getByRole("button", { name: "Decide" }).click();
+	await expect(page.getByText("321 input tokens")).toBeVisible();
+	await expect(balance).toContainText("$3.10");
+});

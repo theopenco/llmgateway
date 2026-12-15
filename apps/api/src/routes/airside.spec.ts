@@ -907,7 +907,7 @@ describe("airside provider portal", () => {
 			modelName: "deepseek-v4.1-flash-latest",
 		});
 		expect(listed.status).toBe(400);
-		expect((await listed.json()).message).toContain("deepseek-v4.1-flash-1017");
+		expect((await listed.json()).message).toContain("is a virtual alias");
 	});
 
 	it("requires a verified email for company creation", async () => {
