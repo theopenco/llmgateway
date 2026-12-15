@@ -163,6 +163,26 @@ describe("resolveMaxOutputTokens", () => {
 		expect(resolveMaxOutputTokens({ requestedMaxTokens: 50_000 })).toBe(50_000);
 	});
 
+	it("never exceeds the context window left after the prompt", () => {
+		expect(
+			resolveMaxOutputTokens({
+				mappingMaxOutput: 1_048_576,
+				contextSize: 1_048_576,
+				promptTokens: 1_000_000,
+			}),
+		).toBe(48_576);
+		expect(
+			resolveMaxOutputTokens({
+				requestedMaxTokens: 1_000,
+				contextSize: 128_000,
+				promptTokens: 2_000,
+			}),
+		).toBe(1_000);
+		expect(
+			resolveMaxOutputTokens({ contextSize: 8_192, promptTokens: 10_000 }),
+		).toBe(1);
+	});
+
 	it("multiplies by the number of choices", () => {
 		expect(
 			resolveMaxOutputTokens({

@@ -304,8 +304,10 @@ describe("assertSpendHold on Redis", () => {
 
 	it("rejects past the daily cap headroom left by recorded spend", async () => {
 		vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
-		// Tier 0 caps a day at $25; $24 of it is already spent.
-		await redisClient.set(DAILY_KEY, "24");
+		// Tier 0 caps a day at $25; $24 of it is already spent. Today's key,
+		// not the one computed at import, so a run across midnight still passes.
+		const dailyKey = spendDailyKey(ORG, Date.now());
+		await redisClient.set(dailyKey, "24");
 		const first = scope();
 		const second = scope();
 		await hold(first, 0.6);
@@ -321,6 +323,7 @@ describe("assertSpendHold on Redis", () => {
 		await vi.waitFor(async () => {
 			expect(await redisClient.exists(KEY)).toBe(0);
 		});
+		await redisClient.del(dailyKey);
 	});
 
 	it("shadow mode judges later requests as enforce would", async () => {

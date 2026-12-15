@@ -9670,6 +9670,8 @@ chat.openapi(completions, async (c) => {
 					maxOutputTokens: resolveMaxOutputTokens({
 						requestedMaxTokens,
 						mappingMaxOutput: getUsedProviderMapping()?.maxOutput,
+						contextSize: getUsedProviderMapping()?.contextSize,
+						promptTokens,
 						choices: n,
 					}),
 					customPricing: customPricingMapping,

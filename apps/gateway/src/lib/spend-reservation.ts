@@ -137,21 +137,30 @@ function fromMicros(micros: number): number {
 
 /**
  * Output tokens a request may produce at most: the requested `max_tokens`
- * bounded by the mapping's `maxOutput`, else the mapping's `maxOutput`, times
- * the number of choices.
+ * bounded by the mapping's `maxOutput`, else the mapping's `maxOutput`, never
+ * more than the context window left after the prompt, times the number of
+ * choices.
  */
 export function resolveMaxOutputTokens(options: {
 	requestedMaxTokens?: number | null;
 	mappingMaxOutput?: number | null;
+	contextSize?: number | null;
+	promptTokens?: number;
 	choices?: number | null;
 }): number {
-	const { requestedMaxTokens, mappingMaxOutput, choices } = options;
+	const { requestedMaxTokens, mappingMaxOutput, contextSize, choices } =
+		options;
 	const ceiling =
 		mappingMaxOutput && mappingMaxOutput > 0 ? mappingMaxOutput : undefined;
-	const perChoice =
+	const requested =
 		requestedMaxTokens && requestedMaxTokens > 0
 			? Math.min(requestedMaxTokens, ceiling ?? requestedMaxTokens)
 			: (ceiling ?? UNKNOWN_MAX_OUTPUT_TOKENS);
+	const contextLeft =
+		contextSize && contextSize > 0
+			? Math.max(1, contextSize - Math.max(0, options.promptTokens ?? 0))
+			: undefined;
+	const perChoice = Math.min(requested, contextLeft ?? requested);
 	return perChoice * Math.max(1, Math.floor(choices ?? 1));
 }
 
