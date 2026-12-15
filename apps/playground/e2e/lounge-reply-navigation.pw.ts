@@ -177,6 +177,48 @@ test("reopening a chat from a new one resumes its reply", async ({ page }) => {
 	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
 });
 
+test("a prompt sent before New Chat has finished navigating stays on screen", async ({
+	page,
+}) => {
+	const earlier = await sendHeld(page);
+	earlier.release();
+	const log = page.getByRole("log");
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(page).toHaveURL(/[?&]id=/);
+
+	// Hold the navigation New Chat starts and the chat the prompt creates, so
+	// the blank URL arrives while that chat is still being created.
+	const navigation = Promise.withResolvers<null>();
+	const creation = Promise.withResolvers<null>();
+	await page.route(
+		(url) => url.searchParams.has("_rsc"),
+		async (route) => {
+			await navigation.promise;
+			await route.continue();
+		},
+	);
+	await page.route("**/chats", async (route) => {
+		if (route.request().method() === "POST") {
+			await creation.promise;
+		}
+		await route.continue();
+	});
+	await page.getByRole("button", { name: /^New Chat/ }).click();
+	const box = page.getByPlaceholder("Message");
+	await box.fill("Which beds come first?");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }),
+	).toBeEnabled();
+	await box.press("Enter");
+	navigation.resolve(null);
+	await expect(page).not.toHaveURL(/[?&]id=/);
+	creation.resolve(null);
+
+	await expect(log.getByText("Which beds come first?")).toBeVisible();
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(log.getByText(earlier.prompt)).toHaveCount(0);
+});
+
 test("browser history leaves a reply running in the background", async ({
 	page,
 }) => {

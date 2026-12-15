@@ -573,6 +573,10 @@ function useLoungeChat({
 	// A session serves one chat. Moving the panel on leaves whatever the old
 	// session still owes to be saved, and resumed, from the background.
 	const newSession = useCallback(() => setSession(createLoungeSession()), []);
+	const isBlank = useCallback(
+		() => session.chat.messages.length === 0 && !session.replying(),
+		[session],
+	);
 
 	const streaming = chat.status === "submitted" || chat.status === "streaming";
 	return {
@@ -583,6 +587,7 @@ function useLoungeChat({
 		trackReply,
 		resumeReply,
 		newSession,
+		isBlank,
 		resumed: opened.resumed,
 		turnPending: busy && !streaming,
 		interrupted: interruptedId === chat.messages.at(-1)?.id && !streaming,
@@ -746,6 +751,7 @@ export default function ChatPageClient({
 		trackReply,
 		resumeReply,
 		newSession,
+		isBlank,
 		resumed,
 		turnPending,
 		interrupted,
@@ -947,15 +953,17 @@ export default function ChatPageClient({
 		}
 
 		// Another chat gets the session that owes it a reply, with its messages,
-		// or a new one. Release ownership so the chat loads from the server.
+		// or a new one. A blank chat keeps a session that is still blank: New
+		// Chat switched to it already, and a first prompt may be on its way.
+		// Release ownership so the chat loads from the server.
 		const resumedReply = resumeReply(chatIdFromUrl);
-		if (!resumedReply) {
+		if (!resumedReply && (chatIdFromUrl || !isBlank())) {
 			newSession();
 		}
 		resumedChatIdRef.current = resumedReply ? chatIdFromUrl : null;
 		loadedChatIdRef.current = null;
 		setCurrentChatId(chatIdFromUrl);
-	}, [chatIdFromUrl, currentChatId, resumeReply, newSession]);
+	}, [chatIdFromUrl, currentChatId, resumeReply, newSession, isBlank]);
 
 	// Who is signed in can load after the page does: a reply that could not
 	// be resumed without knowing who is asking is resumed then.
