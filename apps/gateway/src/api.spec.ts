@@ -13218,6 +13218,16 @@ describe("api", () => {
 			novita: "inclusionai/ling-3.0-flash",
 		} as const;
 
+		// The DeepInfra mapping deactivates on 2026-12-15; pin the clock to
+		// when it still served.
+		beforeEach(() => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
 		// Anthropic custom tool + the OpenAI function tool it translates to
 		// (mirrors the mapping in anthropic.ts so the forwarded tools can be
 		// asserted verbatim).
