@@ -27,6 +27,7 @@ import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
 import { ERROR_CLASSIFICATIONS, getProviderIcon } from "@llmgateway/shared";
+import { ErrorResponseText } from "@llmgateway/shared/components";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { ErrorTimeline } from "@/components/error-shape-timeline";
@@ -245,11 +246,7 @@ function ErrorShapeItem({
 					<ErrorShapeTimeline timeline={timeline} buckets={error.buckets} />
 				</div>
 			)}
-			{error.responseText && (
-				<pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-muted/40 p-2 text-xs text-muted-foreground">
-					{error.responseText}
-				</pre>
-			)}
+			{error.responseText && <ErrorResponseText text={error.responseText} />}
 			{error.cause && (
 				<p className="mt-1 text-xs text-muted-foreground">
 					Cause: {error.cause}

@@ -10,6 +10,21 @@ function sseResponse(...events: unknown[]): Response {
 }
 
 describe("inspectImmediateStreamingProviderError", () => {
+	it("recognizes a flat Responses API error before any output", async () => {
+		const result = await inspectImmediateStreamingProviderError(
+			sseResponse(
+				{ type: "response.created" },
+				{ type: "error", code: "server_error", message: "failed" },
+			),
+			"openai",
+		);
+		expect(result.immediateError).toMatchObject({
+			errorCode: "server_error",
+			errorType: "upstream_error",
+			errorMessage: "failed",
+		});
+	});
+
 	it("catches a Responses rate limit error after response.created", async () => {
 		const result = await inspectImmediateStreamingProviderError(
 			sseResponse(
@@ -128,27 +143,44 @@ describe("inspectImmediateStreamingProviderError", () => {
 		);
 	});
 
-	it("classifies stream read failures as upstream errors", async () => {
-		const response = new Response(
-			new ReadableStream<Uint8Array>({
-				pull() {
-					throw new Error("stream read failed");
-				},
-			}),
-		);
+	it.each([
+		new Error("stream read failed"),
+		new DOMException("stream read failed", "AbortError"),
+	])(
+		"classifies upstream reader rejection without a client abort: %s",
+		async (error) => {
+			const response = new Response(
+				new ReadableStream<Uint8Array>({
+					pull() {
+						throw error;
+					},
+				}),
+			);
 
-		const result = await inspectImmediateStreamingProviderError(
-			response,
-			"openai",
-		);
+			const result = await inspectImmediateStreamingProviderError(
+				response,
+				"openai",
+			);
 
-		expect(result.immediateError).toEqual({
-			errorCode: "stream_read_error",
-			errorMessage: "stream read failed",
-			errorResponseText: "",
-			errorType: "upstream_error",
-			inferredStatusCode: 502,
-			statusText: "stream_read_error",
-		});
-	});
+			expect(result.immediateError).toEqual({
+				errorCode: "stream_read_error",
+				errorMessage: "stream read failed",
+				errorResponseText: "",
+				errorType: "upstream_error",
+				inferredStatusCode: 502,
+				statusText: "stream_read_error",
+			});
+		},
+	);
+});
+
+it("detects a rate limit before streaming with CR-only event delimiters", async () => {
+	const result = await inspectImmediateStreamingProviderError(
+		new Response(
+			'data: {"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}\r\r',
+			{ headers: { "content-type": "text/event-stream" } },
+		),
+		"openai",
+	);
+	expect(result.immediateError?.inferredStatusCode).toBe(429);
 });

@@ -14,7 +14,7 @@ import type { Metadata } from "next";
 export const metadata: Metadata = {
 	title: "Apps using LLM Gateway",
 	description:
-		"Browse coding agents and tools on LLM Gateway, ranked by tokens. Claude Code, Cursor, Cline, OpenCode, Aider, and more.",
+		"Browse coding agents and tools on LLM Gateway, ranked by tokens. Claude Code, Grok Build, Cline, OpenCode, Aider, and more.",
 	alternates: { canonical: "/apps" },
 	openGraph: {
 		title: "Apps using LLM Gateway",

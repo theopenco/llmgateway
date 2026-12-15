@@ -7,8 +7,23 @@ import {
 } from "@llmgateway/shared/url-safety-node";
 
 import { fetchNoRedirect } from "./fetch-no-redirect.js";
+import { imageFormatFromBase64, imageMimeType } from "./image-format.js";
 import { parseDataUrl } from "./parse-data-url.js";
 import { RequestError } from "./request-error.js";
+
+// Types file hosts send for any download; the body decides whether it is an image.
+const GENERIC_BINARY_TYPES = new Set([
+	"application/octet-stream",
+	"binary/octet-stream",
+]);
+
+// Raster formats only: an SVG served as a generic binary is not trusted as an image.
+function sniffRasterImageMimeType(bytes: Buffer): string | undefined {
+	const format = imageFormatFromBase64(
+		bytes.subarray(0, 12).toString("base64"),
+	);
+	return format && format !== "svg" ? imageMimeType(format) : undefined;
+}
 
 const DEFAULT_IMAGE_FETCH_TIMEOUT_MS = 15_000;
 const MAX_IMAGE_FETCH_TIMEOUT_MS = 2_147_483_647;
@@ -248,13 +263,16 @@ export async function processImageUrl(
 
 		// Content type first: an oversized non-image would otherwise be reported
 		// as a size problem, sending the user off to shrink a file that was never
-		// going to be accepted.
+		// going to be accepted. File hosts such as Telegram serve images as a
+		// generic binary type; those are read and identified by their bytes.
 		const contentType = response.headers
 			.get("content-type")
 			?.split(";", 1)[0]
 			.trim()
 			.toLowerCase();
-		if (!contentType || !contentType.startsWith("image/")) {
+		const sniffContentType =
+			!contentType || GENERIC_BINARY_TYPES.has(contentType);
+		if (!sniffContentType && !contentType.startsWith("image/")) {
 			logger.warn("Invalid content type for image URL", {
 				contentType,
 				host: urlHostForLog(url),
@@ -287,9 +305,20 @@ export async function processImageUrl(
 			signal,
 		);
 
+		const mimeType = sniffContentType
+			? sniffRasterImageMimeType(imageBytes)
+			: contentType;
+		if (!mimeType) {
+			logger.warn("Invalid content type for image URL", {
+				contentType: contentType ?? null,
+				host: urlHostForLog(url),
+			});
+			throw new RequestError("URL does not point to a valid image");
+		}
+
 		return {
 			data: imageBytes.toString("base64"),
-			mimeType: contentType,
+			mimeType,
 		};
 	} catch (error) {
 		// Preserve preflight DNS errors and their transient/non-transient classification.

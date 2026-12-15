@@ -22,7 +22,7 @@ export type {
 	SystemRuleId,
 } from "./types.js";
 
-export { systemRules, presetTopics } from "./rules/index.js";
+export { systemRules, presetTopics, redactSecrets } from "./rules/index.js";
 export { compileUserRegex } from "./rules/safe-regex.js";
 export { systemRuleCatalog } from "./catalog.js";
 export { userRegexError } from "./rules/safe-regex.js";

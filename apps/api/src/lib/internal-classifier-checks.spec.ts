@@ -107,6 +107,58 @@ describe("internalClassifierChecksFromLog", () => {
 		]);
 	});
 
+	it("reads the review fields and keeps the prompt fingerprint verbatim", () => {
+		const promptFingerprint = {
+			v: 1,
+			salt_id: "test:unsalted-v1",
+			simhash: "c7e4bd0034bd71da",
+		};
+		const rows = internalClassifierChecksFromLog({
+			...baseLog,
+			response: [
+				{
+					model: "internal-classifier",
+					results: [
+						{
+							block: true,
+							decision: "block",
+							rule: "model_harm",
+							model_score: 0.68,
+							minor: false,
+							english: true,
+							stage2: {
+								backend: "encoder",
+								outcome: "bypass",
+								enforced: false,
+							},
+							prompt_fingerprint: promptFingerprint,
+						},
+						{ block: false, decision: "allow" },
+					],
+				},
+			],
+		});
+		expect(rows).toEqual([
+			expect.objectContaining({
+				rule: "model_harm",
+				modelScore: 0.68,
+				minor: false,
+				english: true,
+				stage2Outcome: "bypass",
+				stage2Score: null,
+				stage2Enforced: false,
+				stage2Reason: null,
+				promptFingerprint: JSON.stringify(promptFingerprint),
+			}),
+			expect.objectContaining({
+				modelScore: null,
+				minor: null,
+				stage2Outcome: null,
+				promptFingerprint: null,
+			}),
+		]);
+	});
+
 	it("skips a malformed verdict and keeps the rest", () => {
 		const rows = internalClassifierChecksFromLog({
 			...baseLog,

@@ -58,6 +58,11 @@ describe("createLogEntry", () => {
 		expect(entry({ source }).source).toBe(source);
 	});
 
+	it("keeps Grok Build and legacy Cursor logs in the same source bucket", () => {
+		expect(entry({ source: "grok-build" }).source).toBe("cursor");
+		expect(entry({ source: "cursor" }).source).toBe("cursor");
+	});
+
 	it("normalizes raw sources used by client-error logging", () => {
 		expect(entry({ source: "https://www.lounge.llmgateway.io" }).source).toBe(
 			"lounge.llmgateway.io",

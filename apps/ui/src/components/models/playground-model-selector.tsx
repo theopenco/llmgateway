@@ -562,7 +562,9 @@ export function ModelSelector({
 													);
 													setOpen(false);
 												}}
-												className="p-3 cursor-pointer"
+												// content-visibility keeps the hundreds of off-screen
+												// rows from laying out when the picker opens.
+												className="p-3 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:auto_60px]"
 											>
 												<Check
 													className={cn(

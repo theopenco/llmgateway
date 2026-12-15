@@ -570,6 +570,41 @@ describe("API auth hooks functionality", () => {
 		expect(user).not.toBeNull();
 		expect(user?.name).toBe("Alice Wonder");
 	});
+
+	test.each(["%E0%A4%A", "%00"])(
+		"should create default organization despite referral cookie %s",
+		async (referralCookie) => {
+			const email = `test-referral-cookie-${Date.now()}@example.com`;
+
+			await redisClient.flushdb();
+			const signUpResponse = await apiAuth.handler(
+				new Request("http://localhost:4002/auth/sign-up/email", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Cookie: `llmgateway_referral=${referralCookie}`,
+					},
+					body: JSON.stringify({
+						email,
+						password: "Password123!",
+						name: "Test User",
+					}),
+				}),
+			);
+
+			expect(signUpResponse.status).toBe(200);
+
+			const user = await db.query.user.findFirst({
+				where: { email: { eq: email } },
+			});
+			const userOrganization = await db.query.userOrganization.findFirst({
+				where: { userId: { eq: user!.id } },
+				with: { organization: true },
+			});
+
+			expect(userOrganization?.organization?.name).toBe("Default Organization");
+		},
+	);
 });
 
 describe("Auth rate limiting", () => {

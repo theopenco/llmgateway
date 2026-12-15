@@ -8,8 +8,9 @@ description: Export the self-hosted internal content-filter classifier's verdict
 The classifier keeps no state. Every verdict, passes included, is stored on the
 request's `log.gateway_content_filter_response` (internal classifier entries
 have `model: "internal-classifier"`) and is cleared by log retention after 30
-days. Fingerprints are present only while the classifier runs with its hash-all
-option. See the `gateway` skill for how the gateway calls it.
+days. Salted fingerprints are present only while the classifier runs with its
+hash-all option; the unsalted `prompt_fingerprint` is on every verdict except
+very short prompts. See the `gateway` skill for how the gateway calls it.
 
 ## Admin dashboard export
 
@@ -62,7 +63,8 @@ read-only transaction, through `log_content_filter_created_at_idx`.
    It prints totals for the README.
 
 3. **README.** Write `<out>/send/README.md`: window, classifier image digest and
-   cyber profile (from the running deployment), whether fingerprints were on,
+   settings (model tier, second-opinion review, CSAM gate; from the running
+   deployment), whether fingerprints were on,
    the file list and column notes below, the totals, and the questions for the
    vendor.
 
@@ -84,5 +86,13 @@ Keep `<out>` and the dumps outside the repository or under `.context/`.
   classifier's clock.
 - `rule` is empty on passes; `reasons` can still list signals that fired.
 - `fp_status=too_short` rows have empty hash columns and no `minhash_b64`.
+- `stage2_*` is set only on blocks the second-opinion review saw: `veto`
+  (lifted), `uphold`, `bypass` (not sent; `stage2_reason=non_english` for
+  non-English text), `unavailable`, `budget`.
+- `minor=false` does not clear a block: ages alone fire `signal:minor_age`,
+  not `minor`.
+- The admin export's `prompt_fingerprint` column (JSON, unsalted) is left out of
+  `send/`. It links equal or templated prompts across customers of the
+  vendor; add it only after the user approves sharing it.
 - `chunk_index` is 0 unless the content filter reads the whole conversation and
   splits it into several classify calls.

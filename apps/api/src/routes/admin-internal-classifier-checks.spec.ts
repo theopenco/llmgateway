@@ -25,6 +25,14 @@ const FINGERPRINT = {
 	band_keys: ["-4189572804323252917", "7653213509540500479"],
 };
 
+const PROMPT_FINGERPRINT = {
+	v: 1,
+	salt_id: "test:unsalted-v1",
+	simhash: "c7e4bd0034bd71da",
+	exact_hash: "76bb62862486acf2",
+	band_keys: ["-8296729963150572459"],
+};
+
 // A content-filtered log row whose internal classifier returned one verdict.
 function check(minutes: number, decision: "allow" | "block", id: string) {
 	const offsetMs = minutes * MINUTE_MS;
@@ -78,7 +86,21 @@ function check(minutes: number, decision: "allow" | "block", id: string) {
 							: {}),
 						tags: block ? ["child_exploitation", "sexual_content"] : [],
 						score: block ? 0.9 : 0,
+						model_score: block ? 0.96 : 0.078,
+						minor: false,
+						english: true,
+						...(block
+							? {
+									stage2: {
+										backend: "encoder",
+										outcome: "uphold",
+										score: 0.82,
+										enforced: false,
+									},
+								}
+							: {}),
 						fingerprint: FINGERPRINT,
+						prompt_fingerprint: PROMPT_FINGERPRINT,
 					},
 				],
 			},
@@ -135,7 +157,13 @@ describe("admin internal classifier check export", () => {
 			"req-b",
 			"req-c",
 		]);
-		expect(lines[2]).toBe(
+		// The fingerprint is the last, quoted field; jsonb reorders its keys.
+		const line = lines[2] ?? "";
+		const fingerprintStart = line.indexOf(',"{');
+		expect(
+			JSON.parse(line.slice(fingerprintStart + 2, -1).replace(/""/g, '"')),
+		).toEqual(PROMPT_FINGERPRINT);
+		expect(line.slice(0, fingerprintStart)).toBe(
 			[
 				"2026-10-20T12:02:00.000000Z",
 				"minor_plus_sexual_conjunction",
@@ -164,6 +192,13 @@ describe("admin internal classifier check export", () => {
 				"2",
 				"strict",
 				"logged",
+				"0.9600",
+				"false",
+				"true",
+				"uphold",
+				"0.8200",
+				"false",
+				"",
 			].join(","),
 		);
 	});

@@ -1,12 +1,13 @@
 "use client";
 
 import { Check, Link2 } from "lucide-react";
-import { usePostHog } from "posthog-js/react";
 import { useState } from "react";
 
 import { formatTokens } from "@/app/dashboard/components/coding-agents-shared";
 import { Button } from "@/components/ui/button";
 import { useUser } from "@/hooks/useUser";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { ProfileData } from "@/components/profile/ProfileView";
 

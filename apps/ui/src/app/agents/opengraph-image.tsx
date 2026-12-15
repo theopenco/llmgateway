@@ -1,14 +1,15 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Pre-built AI agents";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Ready-made AI agents";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Agents",
-		title: "Pre-Built AI Agents",
-		subtitle:
-			"Tool-calling agents ready to deploy on any model, through one unified API.",
+	return socialCard({
+		eyebrow: "Agent library",
+		title: "Ready-made",
+		accent: "AI agents",
 	});
 }

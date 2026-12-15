@@ -27,6 +27,7 @@ import {
 import { fetchModelDiscounts, fetchProviders } from "@/lib/fetch-models";
 import { buildFaqSchema } from "@/lib/model-faq";
 import { getCheapestOgMapping } from "@/lib/model-og";
+import { decodeRouteParam } from "@/lib/route-params";
 
 import {
 	models as modelDefinitions,
@@ -50,7 +51,7 @@ interface PageProps {
 
 export default async function ModelUptimePage({ params }: PageProps) {
 	const { name } = await params;
-	const decodedName = decodeURIComponent(name);
+	const decodedName = decodeRouteParam(name);
 
 	// fetchProviders resolves to a fallback, including after an early 404.
 	const providersPromise = fetchProviders();
@@ -145,7 +146,7 @@ export default async function ModelUptimePage({ params }: PageProps) {
 	const faqs = [
 		{
 			question: `How is ${modelLabel} uptime measured?`,
-			answer: `Uptime is the share of valid requests that completed successfully over the last 24 hours. Client errors (4xx from your request) are excluded so the number reflects service reliability, not invalid requests.`,
+			answer: `Uptime is the share of valid requests without a gateway or upstream error. Cache hits, client errors, cancellations and requests using your own keys are excluded.`,
 		},
 		{
 			question: `Which providers serve ${modelLabel}?`,
@@ -154,12 +155,12 @@ export default async function ModelUptimePage({ params }: PageProps) {
 		{
 			question: "What is TTFT and why does it matter?",
 			answer:
-				"TTFT (time to first token) is the latency between the request and the first streamed token. Lower TTFT means the model starts responding faster — critical for chat UIs and agent loops.",
+				"Time to first token (TTFT) measures how long the model takes to start responding. Each successful timed stream contributes once, using whichever arrives first: reasoning or content.",
 		},
 		{
 			question: "How often does this page update?",
 			answer:
-				"Charts refresh every minute and aggregate the most recent 24 hours of traffic across all LLM Gateway projects, bucketed by hour. The current hour fills in as traffic arrives.",
+				"Charts refresh every minute. They show the current hour and the previous 23 hours of traffic using LLM Gateway credentials.",
 		},
 	];
 	const faqSchema = buildFaqSchema(faqs);
@@ -224,7 +225,7 @@ export default async function ModelUptimePage({ params }: PageProps) {
 							icon={Gauge}
 							label="Throughput"
 							value="Tokens / sec"
-							hint="Sustained generation speed across requests"
+							hint="Output tokens per second of end-to-end request time"
 						/>
 						<MetricCard
 							icon={Activity}
@@ -355,7 +356,7 @@ export async function generateMetadata({
 	params,
 }: PageProps): Promise<Metadata> {
 	const { name } = await params;
-	const decodedName = decodeURIComponent(name);
+	const decodedName = decodeRouteParam(name);
 	const [model, discounts] = await Promise.all([
 		findPublicModelDefinition(decodedName),
 		fetchModelDiscounts(decodedName),

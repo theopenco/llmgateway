@@ -184,7 +184,7 @@ if (hasOnlyModels) {
 	);
 }
 
-export const filteredModels = models
+export const filteredModels: (typeof models)[number][] = models
 	// Filter out auto/custom models
 	.filter((model) => !["custom", "auto"].includes(model.id))
 	// Filter out video-only, audio-only and transcription-only models (they use

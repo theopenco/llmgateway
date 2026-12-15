@@ -2394,3 +2394,22 @@ describe("parseProviderResponse", () => {
 		});
 	});
 });
+
+it("joins all text parts of a single Responses message", () => {
+	const result = parseProviderResponse("openai", "gpt-5", {
+		status: "completed",
+		output: [
+			{
+				type: "message",
+				role: "assistant",
+				phase: "final_answer",
+				content: [
+					{ type: "output_text", text: "Hello" },
+					{ type: "output_text", text: " world" },
+				],
+			},
+		],
+	});
+	expect(result.content).toBe("Hello world");
+	expect(result.messagePhase).toBe("final_answer");
+});

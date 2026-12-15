@@ -9,6 +9,7 @@ export * from "./helpers.js";
 export * from "./context-tier.js";
 export * from "./output-limit.js";
 export * from "./region-helpers.js";
+export * from "./inference-location.js";
 export * from "./model-id.js";
 export * from "./provider-access-restriction.js";
 export * from "./model-family.js";

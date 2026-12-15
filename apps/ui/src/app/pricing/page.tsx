@@ -31,7 +31,7 @@ export const metadata: Metadata = {
 
 const pricingSchema = {
 	"@context": "https://schema.org",
-	"@type": "Product",
+	"@type": "Service",
 	name: "LLM Gateway API",
 	description:
 		"Unified API for 200+ LLM models across 40+ providers. Pay per-token at provider rates with a flat 5% platform fee on credits, bring your own keys for free, or self-host under AGPLv3.",
@@ -41,31 +41,24 @@ const pricingSchema = {
 	},
 	url: "https://llmgateway.io/pricing",
 	image: "https://llmgateway.io/pricing/opengraph-image",
-	offers: {
-		"@type": "AggregateOffer",
-		priceCurrency: "USD",
-		lowPrice: "0",
-		offerCount: 2,
-		offers: [
-			{
-				"@type": "Offer",
-				name: "Free",
-				price: "0",
-				priceCurrency: "USD",
-				description:
-					"Access all 200+ models with a flat 5% platform fee on credit purchases, or bring your own provider keys for free.",
-				url: "https://llmgateway.io/pricing",
-			},
-			{
-				"@type": "Offer",
-				name: "Enterprise",
-				priceCurrency: "USD",
-				description:
-					"Volume discounts, custom routing, full request and response retention for as long as you choose, and a 99.9% uptime SLA.",
-				url: "https://llmgateway.io/enterprise",
-			},
-		],
-	},
+	offers: [
+		{
+			"@type": "Offer",
+			name: "Free",
+			price: "0",
+			priceCurrency: "USD",
+			description:
+				"Access all 200+ models with a flat 5% platform fee on credit purchases, or bring your own provider keys for free.",
+			url: "https://llmgateway.io/pricing",
+		},
+		{
+			"@type": "Offer",
+			name: "Enterprise",
+			description:
+				"Volume discounts, custom routing, full request and response retention for as long as you choose, and a 99.9% uptime SLA.",
+			url: "https://llmgateway.io/enterprise",
+		},
+	],
 };
 
 const breadcrumbSchema = {

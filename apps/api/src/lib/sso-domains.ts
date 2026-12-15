@@ -36,20 +36,23 @@ export function isEmailOnSsoDomains(
 	if (at < 0) {
 		return false;
 	}
-	const emailDomain = email
-		.slice(at + 1)
-		.trim()
-		.toLowerCase();
-	if (!emailDomain) {
+	return isDomainOnSsoDomains(email.slice(at + 1), domainList);
+}
+
+/** Whether a domain equals or is a subdomain of a comma-separated list entry. */
+export function isDomainOnSsoDomains(
+	domain: string,
+	domainList: string,
+): boolean {
+	const target = domain.trim().toLowerCase();
+	if (!target) {
 		return false;
 	}
 	return domainList
 		.split(",")
-		.map((domain) => domain.trim().toLowerCase())
+		.map((entry) => entry.trim().toLowerCase())
 		.filter(Boolean)
-		.some(
-			(domain) => emailDomain === domain || emailDomain.endsWith(`.${domain}`),
-		);
+		.some((entry) => target === entry || target.endsWith(`.${entry}`));
 }
 
 /**

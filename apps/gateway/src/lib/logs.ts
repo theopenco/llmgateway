@@ -6,12 +6,18 @@ import {
 	UnifiedFinishReason,
 	type LogInsertData,
 	type QueuedLogData,
+	shortid,
 } from "@llmgateway/db";
 import { recordChatCompletionMetrics } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
 
 import { getAirsideRoutingSnapshot } from "./airside-routing-snapshot.js";
 import { findProviderKeyRateLimits } from "./cached-queries.js";
+import {
+	getLogGatewayRegion,
+	getLogInferenceLocation,
+	isEuGatewayMode,
+} from "./eu-mode.js";
 import { recordHopLog, recordUnpublishedHopLog } from "./hop-log.js";
 import { getLogErrorCategory } from "./log-error-category.js";
 import { recordProviderKeyUsage } from "./provider-key-rate-limit.js";
@@ -22,6 +28,7 @@ import {
 	redactErrorDetails,
 	shouldRedactProviderError,
 } from "./stealth-provider-errors.js";
+import { isUpstreamFailure } from "./upstream-finish-reason.js";
 
 import type { InferInsertModel, log } from "@llmgateway/db";
 
@@ -66,22 +73,12 @@ export function getUnifiedFinishReason(
 	if (finishReason === "canceled") {
 		return UnifiedFinishReason.CANCELED;
 	}
-	// Some OpenAI-compatible providers (e.g. MiniMax) emit "abort" when they
-	// interrupt generation on their side. CANCELED is reserved for requests
-	// canceled by the gateway's own client, so an upstream-initiated abort is
-	// an upstream error. The streaming log path records the provider's raw
-	// finish reason, so classify the raw value here as well.
-	if (finishReason === "abort") {
+
+	if (isUpstreamFailure(finishReason)) {
 		return UnifiedFinishReason.UPSTREAM_ERROR;
 	}
 	if (finishReason === "gateway_error") {
 		return UnifiedFinishReason.GATEWAY_ERROR;
-	}
-	if (finishReason === "upstream_error") {
-		return UnifiedFinishReason.UPSTREAM_ERROR;
-	}
-	if (finishReason === "network_error") {
-		return UnifiedFinishReason.UPSTREAM_ERROR;
 	}
 	if (finishReason === "client_error") {
 		return UnifiedFinishReason.CLIENT_ERROR;
@@ -196,9 +193,6 @@ export function getUnifiedFinishReason(
 			}
 			if (finishReason === "tool_calls") {
 				return UnifiedFinishReason.TOOL_CALLS;
-			}
-			if (finishReason === "error") {
-				return UnifiedFinishReason.UPSTREAM_ERROR;
 			}
 			break;
 		case "zai":
@@ -440,6 +434,29 @@ async function recordRateLimitUsage(logData: LogInsertData): Promise<void> {
 	}
 }
 
+/**
+ * Inference location of the deployment in `usedModel`
+ * (`provider/model[:region]`), or null without a catalogue provider.
+ * `api-keys` requests ran on the organization's own key.
+ */
+export function inferenceLocationOfUsedModel(
+	usedProvider: string | null | undefined,
+	usedModel: string | null | undefined,
+	usedMode: LogInsertData["usedMode"],
+): string | null {
+	const source = usedMode === "api-keys" ? "byok" : "platform";
+	if (!usedProvider || !usedModel?.startsWith(`${usedProvider}/`)) {
+		return getLogInferenceLocation(usedProvider, undefined, source);
+	}
+	const rest = usedModel.slice(usedProvider.length + 1);
+	const colon = rest.indexOf(":");
+	return getLogInferenceLocation(
+		usedProvider,
+		colon === -1 ? undefined : rest.slice(colon + 1),
+		source,
+	);
+}
+
 export async function insertLog(
 	logData: LogInsertData,
 	options?: { retentionLevel?: "retain" | "none" | null },
@@ -450,9 +467,20 @@ export async function insertLog(
 	// tool payloads never travel through Redis. Any omitted, null, or unresolved
 	// retention level is treated as non-retaining, since the worker no longer
 	// performs a fallback strip and this is the last chance to withhold payloads.
-	if (options?.retentionLevel !== "retain") {
+	// EU mode never stores content, whatever the organization's setting.
+	const euMode = isEuGatewayMode();
+	if (euMode || options?.retentionLevel !== "retain") {
 		logData = stripRetentionSensitiveLogFields(logData);
 	}
+	if (euMode) {
+		logData.dataStorageCost = "0";
+	}
+	logData.gatewayRegion ??= getLogGatewayRegion();
+	logData.inferenceLocation ??= inferenceLocationOfUsedModel(
+		logData.usedProvider,
+		logData.usedModel,
+		logData.usedMode,
+	);
 
 	// Stealth providers: the raw upstream error may reveal the underlying
 	// platform, so it survives only in internalErrorDetails — a column excluded
@@ -461,6 +489,18 @@ export async function insertLog(
 	if (logData.errorDetails && shouldRedactProviderError(logData.usedProvider)) {
 		logData.internalErrorDetails = logData.errorDetails;
 		logData.errorDetails = redactErrorDetails(logData.errorDetails);
+	}
+	// EU mode: an upstream error body can echo the prompt, so both error
+	// fields keep only the status code.
+	if (euMode) {
+		if (logData.errorDetails) {
+			logData.errorDetails = redactErrorDetails(logData.errorDetails);
+		}
+		if (logData.internalErrorDetails) {
+			logData.internalErrorDetails = redactErrorDetails(
+				logData.internalErrorDetails,
+			);
+		}
 	}
 
 	if (logData.unifiedFinishReason === undefined) {
@@ -554,7 +594,13 @@ export async function insertLog(
 	await recordSpend(logData.organizationId, organizationBilledCost(logData));
 	await recordRateLimitUsage(logData);
 
-	const queued: QueuedLogData = { ...logData, enqueuedAt: Date.now() };
+	// A stable id makes the worker's insert idempotent: a retried or redelivered
+	// message hits ON CONFLICT (id) DO NOTHING instead of billing twice.
+	const queued: QueuedLogData = {
+		...logData,
+		id: logData.id ?? shortid(),
+		enqueuedAt: Date.now(),
+	};
 	try {
 		await publishToQueue(LOG_QUEUE, queued);
 	} catch (error) {

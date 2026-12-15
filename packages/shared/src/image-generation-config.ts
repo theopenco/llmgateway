@@ -120,6 +120,8 @@ export function getModelImageConfig(model: string) {
 	// Ignores imageSize and always returns 1024px images.
 	const isGemini25FlashImage = lower.includes("gemini-2.5-flash-image");
 
+	const isNanoBanana3 = lower.includes("gemini-nano-banana-3");
+
 	const isGrokImagine20 = lower.includes("grok-imagine-image-2-0");
 
 	const availableSizes = isGptImage
@@ -144,9 +146,9 @@ export function getModelImageConfig(model: string) {
 										"2048x1024",
 										"1024x2048",
 									] as const)
-								: isSeedreamPro || isGrokImagine20
+								: isGrokImagine20
 									? (["1K", "2K"] as const)
-									: isSeedreamFlash || isSeedream55
+									: isSeedreamPro || isSeedreamFlash || isSeedream55
 										? (["1K", "1.5K", "2K"] as const)
 										: isSeedream
 											? (["2K", "4K"] as const)
@@ -154,7 +156,9 @@ export function getModelImageConfig(model: string) {
 												? (["1K"] as const)
 												: isGemini31FlashImage
 													? (["0.5K", "1K", "2K", "4K"] as const)
-													: (["1K", "2K", "4K"] as const);
+													: isNanoBanana3
+														? (["1K", "2K", "4K", "8K"] as const)
+														: (["1K", "2K", "4K"] as const);
 
 	const defaultSize = usesPixelDimensions
 		? "1024x1024"

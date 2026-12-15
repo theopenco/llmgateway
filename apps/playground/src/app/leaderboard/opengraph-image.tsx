@@ -1,15 +1,16 @@
-import { loungeOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "Lounge leaderboard — the most active members";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Lounge: Meet the top members";
 
-export default function LeaderboardOgImage() {
-	return loungeOgImage({
+export default function Image() {
+	return socialCard({
+		brand: "lounge",
 		eyebrow: "Leaderboard",
-		title: "The most active members of the Lounge",
-		subtitle:
-			"Ranked by points earned chatting and creating across every frontier model.",
-		path: "/leaderboard",
+		title: "Meet the top",
+		accent: "members",
 	});
 }

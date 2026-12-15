@@ -89,13 +89,13 @@ const TOOLS: ToolGuide[] = [
 		id: "openai",
 		label: "Anything else",
 		icon: OpenAiGlyph,
-		blurb: "Cursor, Cline, Aider, Continue — any OpenAI-compatible tool.",
+		blurb: "Grok Build, Cline, Aider, Continue — any OpenAI-compatible tool.",
 		steps: [
 			{
 				label: "Set the base URL and key in your tool's settings",
 				code: `Base URL: ${API_BASE}/v1\nAPI key:  <your-devpass-key>`,
 			},
-			{ label: "Pick any model id — Claude, GPT, Gemini, GLM, Qwen…" },
+			{ label: "Pick a model supported by your tool and plan" },
 		],
 	},
 ];
