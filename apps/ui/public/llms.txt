@@ -49,7 +49,7 @@
 
 ## Use cases
 
-- [Coding agents](https://llmgateway.io/use-cases/coding-agents): One key behind Claude Code, Cursor, Cline and custom agents, with fallback and per-agent cost tracking.
+- [Coding agents](https://llmgateway.io/use-cases/coding-agents): One key behind Claude Code, Grok Build, Cline and custom agents, with fallback and per-agent cost tracking.
 - [AI customer support](https://llmgateway.io/use-cases/ai-customer-support): Support assistants on one API with model fallback and cost analytics.
 - [RAG and document Q&A](https://llmgateway.io/use-cases/rag-document-qa): Long-context and embedding models for retrieval pipelines.
 - [Cost optimization](https://llmgateway.io/use-cases/cost-optimization): Route by task, cache prompts, and see spend per key.

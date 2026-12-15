@@ -1,14 +1,15 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "Morph on LLM Gateway — inference built for agents";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Morph on LLM Gateway";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Partners / Morph",
-		title: "Morph Is Now on LLM Gateway",
-		subtitle:
-			"Frontier open-weight models on an inference stack built for coding agents, behind one OpenAI-compatible API.",
+	return socialCard({
+		eyebrow: "Partner spotlight",
+		title: "Morph on",
+		accent: "LLM Gateway",
 	});
 }

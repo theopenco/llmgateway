@@ -9,7 +9,7 @@ export default function robots(): MetadataRoute.Robots {
 		rules: [
 			{
 				userAgent: "*",
-				allow: "/",
+				allow: ["/", "/dashboard$"],
 				// Auth/app pages (/login, /signup, /sso, /onboarding, /connect,
 				// /forgot-password, /reset-password, /ref) are intentionally NOT
 				// disallowed: they serve noindex meta, and crawlers must be able

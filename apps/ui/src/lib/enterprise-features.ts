@@ -1439,9 +1439,9 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 		subtitle: "Your team's standards, in every coding agent",
 		tagline: "Publish a skill once. Every developer's agent can install it.",
 		description:
-			"Publish shared agent skills once and let developers install them into Claude Code, Codex, Cursor, OpenCode, and other agents with one CLI command.",
+			"Publish shared agent skills once and let developers install them into Claude Code, Codex, Grok Build, OpenCode, and other agents with one CLI command.",
 		longDescription:
-			"Every team has conventions an agent should follow, from how to review code to which internal libraries to use, and copying them between repositories drifts fast. Organization Skills give them one home. Owners and admins publish skills under Organization → Skills by importing a SKILL.md, importing a folder with references and scripts, or writing one in the dashboard. Developers discover and install them with the LLM Gateway CLI, which writes each skill where their agent looks: Claude Code, Codex, OpenCode, Cursor, and others. Disabling a skill removes it from discovery, and every publish and management action lands in [[audit-logs]] without storing the skill content. Developers can sign in to the CLI through the browser, including your organization's SSO.",
+			"Every team has conventions an agent should follow, from how to review code to which internal libraries to use, and copying them between repositories drifts fast. Organization Skills give them one home. Owners and admins publish skills under Organization → Skills by importing a SKILL.md, importing a folder with references and scripts, or writing one in the dashboard. Developers discover and install them with the LLM Gateway CLI, which writes each skill where their agent looks: Claude Code, Codex, OpenCode, Grok Build, and others. Disabling a skill removes it from discovery, and every publish and management action lands in [[audit-logs]] without storing the skill content. Developers can sign in to the CLI through the browser, including your organization's SSO.",
 		iconName: "book-open",
 		accent: "indigo",
 		keywords: [
@@ -1455,7 +1455,7 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 			{
 				title: "One library for every agent",
 				description:
-					"The CLI installs skills for Claude Code, Codex, OpenCode, Cursor, Qwen, Pi, or the shared .agents directory.",
+					"The CLI installs skills for Claude Code, Codex, OpenCode, Grok Build, Qwen, Pi, or the shared .agents directory.",
 			},
 			{
 				title: "Folders, not just prompts",

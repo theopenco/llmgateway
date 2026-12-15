@@ -6019,10 +6019,12 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	// Unpinned video routing picks among the model's providers, so drop the ones
 	// the staff-managed restriction denies. Orgs without one are unaffected.
 	const { providerAccessRestriction } = organization;
+	// Widen first: spreading the catalogue's literal union exceeds TS limits.
+	const baseModelInfo: ModelDefinition = modelInfo;
 	const accessModelInfo: ModelDefinition = providerAccessRestriction
 		? {
-				...modelInfo,
-				providers: modelInfo.providers.filter((provider) =>
+				...baseModelInfo,
+				providers: baseModelInfo.providers.filter((provider) =>
 					isProviderMappingAllowedByRestriction(
 						providerAccessRestriction,
 						provider.providerId,
