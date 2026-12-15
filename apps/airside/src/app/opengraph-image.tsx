@@ -1,14 +1,13 @@
-import { airsideOgImage, ogContentType, ogSize } from "@/lib/og";
+import { airsideOgImage, ogSize, ogContentType } from "@/lib/og";
 
-export const alt = "Airside by LLM Gateway — the carrier console";
 export const size = ogSize;
 export const contentType = ogContentType;
+export const alt = "Airside: Your models, cleared for takeoff.";
 
-export default function AirsideOgImage() {
+export default function Image() {
 	return airsideOgImage({
-		eyebrow: "The carrier console",
-		title: "Put your models on the departure board.",
-		subtitle:
-			"Claim your carrier, register your fleet, file your fares — and win routes.",
+		eyebrow: "List your LLM API",
+		title: "Your models,",
+		accent: "cleared for takeoff.",
 	});
 }

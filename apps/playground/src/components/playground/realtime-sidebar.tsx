@@ -3,7 +3,6 @@
 import { ChevronUp, CreditCard, ExternalLink, LogOut } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 
 import { CreditsDisplay } from "@/components/credits/credits-display";
 import { ThemeToggle } from "@/components/landing/theme-toggle";
@@ -32,6 +31,8 @@ import { useOrganization } from "@/hooks/useOrganization";
 import { useUser } from "@/hooks/useUser";
 import { clearLastUsedProjectCookiesAction } from "@/lib/actions/project";
 import { useAuth } from "@/lib/auth-client";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import { CallHistoryList } from "./call-history-list";
 import { OrganizationSwitcher } from "./organization-switcher";

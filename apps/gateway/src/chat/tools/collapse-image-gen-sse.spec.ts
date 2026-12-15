@@ -197,6 +197,64 @@ describe("collapseImageGenSse", () => {
 		);
 	});
 
+	test("joins completed image data fields without including comments", () => {
+		const text =
+			'data:{"type":"image_edit.completed",\r:ping\rdata:"b64_json":"OK"}\r\r';
+		expect(collapseImageGenSse(text)).toMatchObject({
+			json: { data: [{ b64_json: "OK" }] },
+		});
+	});
+
+	test.each(["\n", "\n\n"])(
+		"recovers the completed image after a malformed record with %j",
+		(separator) => {
+			const completed = JSON.stringify({
+				type: "image_generation.completed",
+				b64_json: "OK",
+			});
+			const result = collapseImageGenSse(
+				"data: not-json" + separator + "data: " + completed,
+			);
+			expect(result).toMatchObject({ json: { data: [{ b64_json: "OK" }] } });
+		},
+	);
+
+	test.each([
+		'{"bad":,',
+		'{"bad":',
+		"[",
+		'{"type":"image_generation.partial_image",',
+	])("retains the completed image following %s", (invalid) => {
+		const completed = JSON.stringify({
+			type: "image_generation.completed",
+			b64_json: "OK",
+		});
+		const text = "data: " + invalid + "\ndata: " + completed;
+		expect(collapseImageGenSse(text)).toMatchObject({
+			json: { data: [{ b64_json: "OK" }] },
+		});
+	});
+
+	test("ignores trailing garbage without losing the completed image", () => {
+		const text =
+			'data:{"type":"image_edit.completed","b64_json":"OK"}\ndata: malformed';
+		expect(collapseImageGenSse(text)).toMatchObject({
+			json: { data: [{ b64_json: "OK" }] },
+		});
+	});
+
+	test("keeps nested objects and arrays in one completed event", () => {
+		const text = [
+			'data: {"type":"image_generation.completed","b64_json":"OK","usage":',
+			'data: {"items":[',
+			'data: {"n":1},',
+			'data: {"n":2}]}}',
+		].join("\n");
+		expect(collapseImageGenSse(text)).toMatchObject({
+			json: { usage: { items: [{ n: 1 }, { n: 2 }] } },
+		});
+	});
+
 	test("ignores [DONE] sentinel and unparseable lines", () => {
 		const text = [
 			"data: not-json",
@@ -215,35 +273,60 @@ describe("collapseImageGenSse", () => {
 		expect((result.json.data as any[])[0].b64_json).toBe("OK");
 	});
 
-	test("skips parsing partial images and handles CRLF lines", () => {
+	test.each(["\r\n", "\r"])(
+		"skips parsing partial images with %j lines",
+		(newline) => {
+			const partial = JSON.stringify({
+				type: "image_generation.partial_image",
+				partial_image_index: 0,
+				b64_json: "A".repeat(100_000),
+			});
+			const completed = JSON.stringify({
+				type: "image_generation.completed",
+				b64_json: "DONE",
+				created_at: 7,
+			});
+			const text = [
+				"event: image_generation.partial_image",
+				`data: ${partial}`,
+				"",
+				"event: image_generation.completed",
+				`data: ${completed}`,
+				"",
+				"data: [DONE]",
+				"",
+			].join(newline);
+			const parse = vi.spyOn(JSON, "parse");
+			try {
+				const result = collapseImageGenSse(text);
+				expect(parse).toHaveBeenCalledTimes(1);
+				expect(result).toEqual({
+					json: { created: 7, data: [{ b64_json: "DONE" }] },
+					size: completed.length,
+				});
+			} finally {
+				parse.mockRestore();
+			}
+		},
+	);
+
+	test("does not parse or concatenate a partial image sent without a blank separator", () => {
 		const partial = JSON.stringify({
 			type: "image_generation.partial_image",
-			partial_image_index: 0,
-			b64_json: "A".repeat(100_000),
+			b64_json: "A".repeat(1_000_000),
 		});
-		const completed = JSON.stringify({
+		const final = JSON.stringify({
 			type: "image_generation.completed",
 			b64_json: "DONE",
-			created_at: 7,
 		});
-		const text = [
-			"event: image_generation.partial_image",
-			`data: ${partial}`,
-			"",
-			"event: image_generation.completed",
-			`data: ${completed}`,
-			"",
-			"data: [DONE]",
-			"",
-		].join("\r\n");
 		const parse = vi.spyOn(JSON, "parse");
 		try {
-			const result = collapseImageGenSse(text);
+			const result = collapseImageGenSse(
+				"data: " + partial + "\ndata: " + final,
+			);
+			expect(result).toMatchObject({ json: { data: [{ b64_json: "DONE" }] } });
 			expect(parse).toHaveBeenCalledTimes(1);
-			expect(result).toEqual({
-				json: { created: 7, data: [{ b64_json: "DONE" }] },
-				size: completed.length,
-			});
+			expect(parse).toHaveBeenCalledWith(final);
 		} finally {
 			parse.mockRestore();
 		}

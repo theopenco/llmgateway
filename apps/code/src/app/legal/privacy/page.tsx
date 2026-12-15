@@ -85,7 +85,7 @@ export default function PrivacyPage() {
 				</li>
 				<li>
 					The model and provider used, the routing tier, and the source coding
-					tool (Claude Code, Cursor, Cline, OpenCode, Codex, Autohand, etc.)
+					tool (Claude Code, Grok Build, Cline, OpenCode, Codex, Autohand, etc.)
 				</li>
 				<li>IP address, user agent, and approximate region</li>
 			</ul>

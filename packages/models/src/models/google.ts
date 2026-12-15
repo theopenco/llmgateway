@@ -3944,6 +3944,8 @@ export const googleModels = [
 			{
 				providerId: "google-vertex",
 				externalId: "lyria-002",
+				deprecatedAt: new Date("2026-12-14"),
+				deactivatedAt: new Date("2027-01-28"),
 				inputPrice: "0",
 				outputPrice: "0",
 				requestPrice: "0.06",

@@ -2,12 +2,14 @@ import {
 	enterpriseFeatures,
 	getEnterpriseFeatureBySlug,
 } from "@/lib/enterprise-features";
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
 
-export const size = ogSize;
-export const contentType = ogContentType;
+import { socialCard } from "@llmgateway/shared/social-card";
 
-// Satori cannot run at request time in production; prerender every slug.
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Enterprise";
 export const dynamicParams = false;
 
 export function generateStaticParams() {
@@ -21,11 +23,8 @@ export default async function EnterpriseFeatureOgImage({
 }) {
 	const { slug } = await params;
 	const feature = getEnterpriseFeatureBySlug(slug);
-	return ogImage({
+	return await socialCard({
 		eyebrow: "Enterprise",
 		title: feature?.title ?? "Enterprise",
-		subtitle:
-			feature?.subtitle ??
-			"Enterprise-grade controls for teams running LLMs in production.",
 	});
 }

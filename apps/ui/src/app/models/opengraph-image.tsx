@@ -1,14 +1,18 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { Logo } from "@llmgateway/shared/logo";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — The AI Model Directory";
+export {
+	ogContentType as contentType,
+	ogSize as size,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Find your next model.";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Models",
-		title: "The AI Model Directory",
-		subtitle:
-			"Compare 200+ models from OpenAI, Anthropic, Google, and 40+ providers — by price, speed, and capability.",
+	return socialCard({
+		eyebrow: "Model directory",
+		title: "Find your",
+		accent: "next model.",
+		art: "chip",
+		mark: <Logo style={{ width: 110, height: 117 }} />,
 	});
 }

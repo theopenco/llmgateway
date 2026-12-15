@@ -43,6 +43,7 @@ import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
 
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { SHARED_SESSIONS_RESPONSE_HEADER } from "@llmgateway/shared/shared-sessions";
 
 import {
 	BackgroundResponseError,
@@ -906,7 +907,10 @@ responses.post("/", async (c) => {
 		throw error;
 	}
 
-	for (const name of PROMPT_RESPONSE_HEADERS) {
+	for (const name of [
+		...PROMPT_RESPONSE_HEADERS,
+		SHARED_SESSIONS_RESPONSE_HEADER,
+	]) {
 		const value = response.headers.get(name);
 		if (value) {
 			c.header(name, value);

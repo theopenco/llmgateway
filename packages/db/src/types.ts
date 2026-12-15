@@ -292,7 +292,12 @@ export type SerializedOrganization = Omit<
 		Pick<SerializedOrganizationBase, keyof typeof organizationBillingFields>
 	>;
 
-export type SerializedProject = Omit<Project, "createdAt" | "updatedAt"> & {
+// `sharedSessions` is read and written through its own endpoints, so the
+// project responses do not declare it.
+export type SerializedProject = Omit<
+	Project,
+	"createdAt" | "updatedAt" | "sharedSessions"
+> & {
 	createdAt: string;
 	updatedAt: string;
 };
