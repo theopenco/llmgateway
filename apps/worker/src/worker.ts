@@ -1466,6 +1466,13 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 					markUnreadable(fallbackCost.error);
 					continue;
 				}
+				if (typeof raw.cost === "number" && !Number.isFinite(raw.cost)) {
+					logger.warn("Non-finite log cost; provider key spend not recorded", {
+						kind: "log-non-finite-cost",
+						logId: row.id,
+						providerKeyId: row.provider_key_id,
+					});
+				}
 
 				logProcessEvent({
 					logId: row.id,
@@ -2471,7 +2478,11 @@ export async function batchProcessLogs(): Promise<number> {
 		let batchSize = CREDIT_BATCH_SIZE;
 		let singleLogAttempts = 0;
 		let singleLogId: string | null = null;
-		while (!isStopRequested()) {
+		for (let pass = 0; !isStopRequested(); pass++) {
+			// Narrowing can run many transactions; keep the lease fresh.
+			if (pass > 0) {
+				await assertLeaseHeld(leaseId, "Credit processing");
+			}
 			const result = await runCreditBatch(batchSize);
 			if (!result.failed) {
 				if (result.processed === 0 && result.selectedLogs.length > 0) {

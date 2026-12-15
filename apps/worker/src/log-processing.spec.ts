@@ -2198,11 +2198,8 @@ describe("Log Processing", () => {
 		});
 
 		test("never quarantines healthy rows for a systemic SQL outage", async () => {
-			// A fault that is not row-specific fails every batch down to size 1, so
-			// an uncapped loop would retire the whole queue unbilled. Past the
-			// budget the queue must stall instead, keeping the rows billable.
-			const previousBudget = process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW;
-			process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW = "1";
+			// A fault that is not row-specific fails every batch down to size 1;
+			// the queue must stall with every row still billable.
 
 			const entries = [
 				await insertLog({ createdAt: new Date(Date.now() - 3000) }),
@@ -2234,11 +2231,6 @@ describe("Log Processing", () => {
 					sql`drop trigger if exists global_org_guard on "organization"`,
 				);
 				await db.execute(sql`drop function if exists global_org_guard()`);
-				if (previousBudget === undefined) {
-					delete process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW;
-				} else {
-					process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW = previousBudget;
-				}
 			}
 
 			const states = await Promise.all(
@@ -2248,8 +2240,11 @@ describe("Log Processing", () => {
 				),
 			);
 			const quarantined = states.filter((entry) => entry!.processedAt);
-			// No SQL exception proves row corruption, regardless of the budget.
+			// No SQL exception proves row corruption, and none spends the budget.
 			expect(quarantined).toHaveLength(0);
+			expect(await redisClient.keys("credit-quarantine-budget:*")).toHaveLength(
+				0,
+			);
 			expect(await batchProcessLogs()).toBe(3);
 			expect(await batchProcessLogs()).toBe(0);
 
