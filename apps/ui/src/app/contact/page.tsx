@@ -51,7 +51,7 @@ const channels = [
 		icon: Users,
 		title: "Enterprise sales",
 		description:
-			"Volume pricing, SSO, custom data retention, or self-hosted support — tell us about your team and use case.",
+			"Volume pricing, SSO, payload retention, or self-hosted support — tell us about your team and use case.",
 		linkLabel: "Talk to sales",
 		href: "/enterprise",
 	},

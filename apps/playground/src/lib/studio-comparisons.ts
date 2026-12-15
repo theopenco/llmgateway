@@ -19,6 +19,8 @@ import {
 	studioModelCount,
 } from "@/lib/catalogue-rates";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { Comparison, ModelPriceRow } from "@/lib/comparisons";
 
 const CHECKED_ON = "October 31, 2026";
@@ -105,7 +107,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Unused credits",
-				us: "Plan credits reset monthly; pay-as-you-go top-ups never expire",
+				us: "Membership credits reset monthly",
 				them: "Plan credits reset at renewal; credit packs expire after 90 days",
 				usWins: true,
 			},
@@ -126,7 +128,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond video",
-				us: "Chat with 200+ models, image, audio, voice calls on the same credits",
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, image, audio, voice calls on the same credits`,
 				them: "Image and audio tools; chat through its ChatGPT plugin",
 				usWins: true,
 			},
@@ -148,7 +150,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				heading: "One account for everything else",
-				us: "The credits that pay for video also pay for chat with 200+ models, Image Studio, Audio Studio and Sandbox Escape. The same models are on the LLM Gateway API when you move from testing to shipping.",
+				us: `The credits that pay for video also pay for chat with ${MARKETING_STATS.chatModels} models across plans, Image Studio, Audio Studio and Sandbox Escape. The same models are on the LLM Gateway API when you move from testing to shipping.`,
 				them: "Higgsfield covers image, video and audio generation and offers an API console and MCP access; general-purpose chat happens in ChatGPT through its plugin.",
 				bottomLine: "Lounge if video is one of several things you use AI for.",
 			},
@@ -164,7 +166,7 @@ export const studioComparisons: Comparison[] = [
 			"You compare Veo, Kling and Seedance on the same prompt before committing",
 			"You need first and last frames, reference media and audio toggles per model",
 			"You also use chat, image and audio models and want one balance",
-			"You want top-ups that never expire",
+			"You want the option to pay as you go",
 		],
 		switchHeading: "Looking for a Higgsfield alternative?",
 		whySwitch: [
@@ -182,7 +184,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				q: "Do Lounge credits expire?",
-				a: "Membership credits reset each month. Pay-as-you-go top-ups never expire and are used once the membership allowance runs out.",
+				a: "Unused membership credits expire at renewal. Pay-as-you-go credits are separate.",
 			},
 			{
 				q: "Does Lounge have Higgsfield's presets and effects?",
@@ -285,7 +287,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond media",
-				us: "Chat with 200+ models, voice calls, decisions",
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, voice calls, decisions`,
 				them: "Image, audio, 3D and custom model APIs",
 			},
 		],
@@ -475,7 +477,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond voice",
-				us: "Chat with 200+ models, image, video, voice calls",
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, image, video, voice calls`,
 				them: "Speech to text, agents, image and video",
 			},
 		],
@@ -641,7 +643,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond images",
-				us: "Chat with 200+ models, video, audio, voice calls",
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, video, audio, voice calls`,
 				them: "Video generation; HD from Standard",
 			},
 		],
@@ -803,7 +805,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Extra usage",
-				us: "Top-ups that never expire",
+				us: "Separate pay-as-you-go credits",
 				them: "Compute packs that expire after 90 days",
 				usWins: true,
 			},
@@ -819,14 +821,14 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond images",
-				us: "Chat with 200+ models, voice calls, decisions",
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, voice calls, decisions`,
 				them: "Video, real-time, 3D and lip sync",
 			},
 		],
 		sections: [
 			{
 				heading: "Pricing",
-				us: "Each image costs what the provider charges for it, at the resolution and quality you pick; Flex-tier models cost about half. Memberships turn $9, $19 and $49 into $18, $47.50 and $147 of credits, and top-ups never expire.",
+				us: "Each image costs what the provider charges for it, at the resolution and quality you pick; Flex-tier models cost about half. Memberships turn $9, $19 and $49 into $18, $47.50 and $147 of credits.",
 				them: "Krea's plans are priced in compute units. Annual billing saves 40%, putting Basic at $5.25 and Pro at $21 a month, and each model draws a different number of units (Krea lists around 39 GPT Image 2.5 images or 173 Nano Banana images on Basic). Extra packs expire after 90 days.",
 				bottomLine:
 					"Krea annual for the cheapest entry; Lounge for monthly billing and plain per-image prices.",
@@ -839,7 +841,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				heading: "Everything else",
-				us: "The same credits run chat with 200+ models, Video Studio, Audio Studio and Sandbox Escape, and the models are on the LLM Gateway API.",
+				us: `The same credits run chat with ${MARKETING_STATS.chatModels} models across plans, Video Studio, Audio Studio and Sandbox Escape, and the models are on the LLM Gateway API.`,
 				them: "Krea's suite stays within visual media: image, video, real-time, 3D and lip sync.",
 				bottomLine: "Lounge if images are one of several AI jobs you do.",
 			},
@@ -880,7 +882,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				q: "Do Lounge credits expire?",
-				a: "Membership credits reset monthly. Pay-as-you-go top-ups never expire.",
+				a: "Membership credits reset monthly. Pay-as-you-go credits are separate.",
 			},
 		],
 		modelPricing: {

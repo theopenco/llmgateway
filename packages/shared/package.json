@@ -6,6 +6,11 @@
 	"sideEffects": false,
 	"type": "module",
 	"exports": {
+		"./marketing": {
+			"types": "./dist/marketing.d.ts",
+			"import": "./dist/marketing.js",
+			"default": "./dist/marketing.js"
+		},
 		"./account-block": {
 			"types": "./dist/account-block.d.ts",
 			"import": "./dist/account-block.js",

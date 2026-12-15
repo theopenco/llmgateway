@@ -19,7 +19,7 @@ interface FaqEntry {
 	content?: ReactNode;
 }
 
-const modelsAnswer = `We support ${MARKETING_STATS.models} models across ${MARKETING_STATS.providers} providers—including GPT-4o, Claude, Gemini, Llama, Mistral, and more. We add new releases within 48 hours of launch.`;
+const modelsAnswer = `Our catalog spans ${MARKETING_STATS.models} models across ${MARKETING_STATS.providers} providers. Availability depends on your plan and routing settings.`;
 
 const faqData: FaqEntry[] = [
 	{

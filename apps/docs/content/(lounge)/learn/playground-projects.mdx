@@ -1,0 +1,47 @@
+---
+title: Projects
+description: Give related Lounge chats the same instructions, reference files, and memories.
+icon: FolderOpen
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { ThemedImage } from "@/components/themed-image";
+
+Use [Projects](https://lounge.llmgateway.io/projects) when several chats need the same background. For example, upload a writing guide once and use it in a separate chat for each article.
+
+<ThemedImage
+	alt="A Lounge project with an indexed writing guide, a memory, instructions, and a related chat"
+	basePath="/learn/playground-projects"
+	width={1440}
+	height={900}
+/>
+
+## Start a project chat
+
+1. Select the workspace you want to use, then open **Projects** and choose **New Project**.
+2. Enter a name. Add a description to help you recognize the project and instructions for the assistant, such as “Use the labels from the app and flag missing information.” Choose **Create project**.
+3. Select **Add files** under **Knowledge base**. Wait for **Indexed** before asking about a file.
+4. Choose **New chat** inside the project. Reopen a conversation under **Chats in this project**. A regular [new chat](/learn/playground) outside the project does not use this context.
+
+## Choose what the assistant sees
+
+| Field          | How it works                                                                          | Limit                              |
+| -------------- | ------------------------------------------------------------------------------------- | ---------------------------------- |
+| Name           | Identifies the project in the sidebar.                                                | 100 characters                     |
+| Description    | Summarizes the project for you.                                                       | 2,000 characters                   |
+| Instructions   | Apply to every chat in the project. Change them with **Edit**.                        | 20,000 characters                  |
+| Knowledge base | Lounge retrieves relevant passages rather than attaching every file to every message. | 20 files per project               |
+| Memory         | Short facts shared across chats in the project.                                       | 50 memories, 1,000 characters each |
+
+PDF and Excel (`.xlsx`) files can be up to 10 MB each. Text files, including Markdown, CSV, JSON, and source code, can be up to 500 KB each. Each file must contain readable text and yield at most 500,000 characters. If indexing fails, check the message beside the file and try a smaller or text-based version.
+
+File indexing, retrieval, and automatic memory updates use the supplied workspace gateway key. Without one, they use your personal Lounge workspace.
+
+## Review memories
+
+Under **Memory**, type a fact and select **Add**. Lounge can also save facts from conversations, marked **Auto**. Edit or delete individual memories here. For instructions you want to choose in unrelated chats, create a [skill](/learn/playground-skills) instead.
+
+<Callout type="warning">
+	**Delete project** removes its files and memories. Existing chats stay in your
+	history but lose the project context.
+</Callout>

@@ -8,6 +8,8 @@ import { ProviderLogo } from "@/components/landing/provider-logo";
 import { usePostHog } from "@/lib/posthog";
 import { cn } from "@/lib/utils";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type dimensions from "@/lib/provider-logo-dimensions.json";
 import type { BundledLanguage } from "shiki";
 
@@ -561,7 +563,7 @@ function agentPrompt(
 		: variant.docs;
 	return `${task}
 
-LLM Gateway is an OpenAI-compatible gateway at ${API} that routes to 200+ models with one API key. Create a key at https://llmgateway.io/dashboard. ${key}
+LLM Gateway is an OpenAI-compatible gateway at ${API} that routes to ${MARKETING_STATS.models} models with one API key. Create a key at https://llmgateway.io/dashboard. ${key}
 
 Reference snippet:
 

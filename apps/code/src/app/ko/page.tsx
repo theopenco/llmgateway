@@ -112,7 +112,7 @@ const directItems = [
 const devpassItems = [
 	{
 		label: "모든 모델",
-		value: `모델 100개 이상, 제공사 ${koreanCount(MARKETING_STATS.providers)}곳 이상`,
+		value: `모델 ${koreanCount(MARKETING_STATS.codingModels)}개 이상, 제공사 ${koreanCount(MARKETING_STATS.codingProviders)}곳 이상`,
 	},
 	{ label: "정액 요금", value: `월 $${DEV_PLAN_PRICES.lite}부터` },
 	{ label: "사용량 측정", value: "제공사 공식 요금 그대로" },

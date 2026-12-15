@@ -6,7 +6,10 @@ import {
 	MARKETING_STATS,
 	SELF_REFUND_USAGE_PERCENT,
 	SELF_REFUND_WINDOW_DAYS,
+	CREDIT_TOP_UP_MIN_AMOUNT,
+	CREDIT_TOP_UP_MAX_AMOUNT,
 } from "@llmgateway/shared";
+import { LOG_RETENTION_DAYS } from "@llmgateway/shared/log-retention";
 
 interface PricingFaqItem {
 	question: string;
@@ -18,7 +21,7 @@ interface PricingFaqItem {
 const FAQ_ITEMS: PricingFaqItem[] = [
 	{
 		question: "How much does LLM Gateway cost?",
-		answer: `You pay per-token at each provider's own rates. The only platform fee is a flat ${MARKETING_STATS.platformFee} when you buy credits — no seats, no minimums, no subscription. You can start free without a credit card.`,
+		answer: `No subscription is required. Buy $${CREDIT_TOP_UP_MIN_AMOUNT} to $${CREDIT_TOP_UP_MAX_AMOUNT.toLocaleString("en-US")} in credits per top-up, subject to your account limits. We add a ${MARKETING_STATS.platformFee} platform fee and an additional ${MARKETING_STATS.internationalCardFee} for cards issued outside the US. Usage is metered at provider rates.`,
 	},
 	{
 		question: "Is there a fee when I bring my own API keys?",
@@ -33,7 +36,7 @@ const FAQ_ITEMS: PricingFaqItem[] = [
 	{
 		question: "How much do tokens cost for each model?",
 		answer:
-			"Every model's input and output price per million tokens is listed in the models directory, alongside context size and capabilities. The token cost calculator turns those rates into a monthly estimate for your actual traffic.",
+			"Check the models directory for rates and billing units by provider. For text models, estimate costs with the token cost calculator.",
 		links: [
 			{ href: "/models", label: "Browse model pricing" },
 			{ href: "/token-cost-calculator", label: "Token cost calculator" },
@@ -47,12 +50,12 @@ const FAQ_ITEMS: PricingFaqItem[] = [
 	},
 	{
 		question: "What does the Enterprise plan include?",
-		answer: `Enterprise adds volume discounts, custom routing, full request and response retention for as long as you choose, and a ${MARKETING_STATS.uptimeSla} uptime SLA on top of everything in the free plan.`,
+		answer: `Enterprise Cloud adds volume discounts, custom routing, optional ${LOG_RETENTION_DAYS}-day payload retention, and a ${MARKETING_STATS.uptimeSla} uptime SLA.`,
 		links: [{ href: "/enterprise", label: "Explore Enterprise" }],
 	},
 	{
 		question: "Can I get a refund?",
-		answer: `Yes — refunds are self-serve. If you've used less than ${SELF_REFUND_USAGE_PERCENT}% of a credit purchase, open Billing in your dashboard and hit Refund on the charge within ${SELF_REFUND_WINDOW_DAYS} days of buying: the money goes back to your card, no support ticket needed.`,
+		answer: `Organization owners can refund their most recent credit purchase within ${SELF_REFUND_WINDOW_DAYS} days if less than ${SELF_REFUND_USAGE_PERCENT}% of those credits have been used. Open Transactions and select Refund on the payment.`,
 	},
 	{
 		question: "Can I self-host LLM Gateway?",

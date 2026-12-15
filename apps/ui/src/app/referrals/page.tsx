@@ -20,24 +20,26 @@ import { HeroRSC } from "@/components/landing/hero-rsc";
 import { AuthLink } from "@/components/shared/auth-link";
 import { Button } from "@/lib/components/button";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { Metadata, Route } from "next";
 import type { ReactNode } from "react";
 
 export const metadata: Metadata = {
 	title: "Referral Program — Earn 1% of Referred LLM Spend",
 	description:
-		"Earn credits by referring new users to LLM Gateway. Get 1% of all LLM spending from users you refer, added directly to your account balance.",
+		"Earn 1% in credits on eligible paid usage from referred organizations. Check the minimum net purchases and referral limits.",
 	openGraph: {
 		title: "Referral Program — Earn 1% of Referred LLM Spend",
 		description:
-			"Earn 1% of all LLM spending from users you refer to LLM Gateway.",
+			"Earn 1% in credits on eligible paid usage from referred organizations.",
 		type: "website",
 	},
 	twitter: {
 		card: "summary_large_image",
 		title: "Referral Program — Earn 1% of Referred LLM Spend",
 		description:
-			"Earn 1% of all LLM spending from users you refer to LLM Gateway.",
+			"Earn 1% in credits on eligible paid usage from referred organizations.",
 	},
 };
 
@@ -63,7 +65,7 @@ const steps = [
 	{
 		title: "Unlock your link",
 		description:
-			"Top up $100 in credits once. Your unique referral link appears in the dashboard under Referrals.",
+			"Buy at least $100 in credits after refunds, across one or more purchases. Open Referrals in your dashboard to find your link.",
 	},
 	{
 		title: "Share it anywhere",
@@ -71,25 +73,24 @@ const steps = [
 			"Send it to teams who ship with LLMs. Pair it with any page below to make the case for you.",
 	},
 	{
-		title: "Earn on every request",
+		title: "Earn on paid usage",
 		description:
-			"1% of their LLM spend lands in your balance automatically. No claims, no payout thresholds.",
+			"Earn 1% of eligible paid usage in credits. Refunds can reverse related earnings.",
 	},
 ];
 
 const sellingPoints = [
 	{
 		icon: Network,
-		title: "200+ models, one API",
-		description:
-			"OpenAI, Anthropic, Google, Meta, Mistral and 40+ providers behind one OpenAI-compatible endpoint.",
+		title: `${MARKETING_STATS.models} models, one API`,
+		description: `${MARKETING_STATS.providers} providers behind one OpenAI-compatible endpoint.`,
 		href: "/features/unified-api-interface",
 	},
 	{
 		icon: RefreshCw,
 		title: "Automatic failover",
 		description:
-			"When a provider goes down or rate-limits, traffic reroutes to the next best one. Users never notice.",
+			"When a provider fails or rate-limits a request, fallback can retry it with another eligible provider.",
 		href: "/features/multi-provider-support",
 	},
 	{
@@ -110,7 +111,7 @@ const sellingPoints = [
 		icon: Code2,
 		title: "Dev plans for AI coding",
 		description:
-			"Fixed-price plans from $29/mo for Claude Code, Grok Build, and Windsurf. Get 2× your subscription in monthly usage with all models included.",
+			"Coding plans start at $29/month for $58 in model usage. Daily pacing and weekly premium limits apply.",
 		href: "/code",
 		external: true,
 	},
@@ -171,7 +172,7 @@ const programDetails = [
 	{
 		title: "Post-discount earnings",
 		description:
-			"Commission is calculated on LLM usage after any discounts are applied.",
+			"Earnings apply to paid usage after discounts. Free and unpaid traffic does not count.",
 	},
 	{
 		title: "Direct credit deposits",
@@ -184,8 +185,9 @@ const programDetails = [
 			"Referral credits work with every model and provider. They cannot be withdrawn.",
 	},
 	{
-		title: "No cap",
-		description: "Refer as many teams as you like. Earnings never top out.",
+		title: "Referral limit",
+		description:
+			"Up to 10 referrals per organization in a rolling 24-hour window. Self-referrals do not qualify.",
 	},
 ];
 
@@ -312,14 +314,16 @@ export default function ReferralsPublicPage() {
 							<h1 className="font-display text-balance text-5xl font-bold leading-[1.02] tracking-tight sm:text-6xl lg:text-7xl">
 								Share the gateway.
 								<br />
-								<span className="text-muted-foreground">Earn 1% forever.</span>
+								<span className="text-muted-foreground">
+									Earn 1% in credits.
+								</span>
 							</h1>
 							<p className="max-w-xl text-pretty text-base text-muted-foreground sm:text-lg">
-								Every team you bring to LLM Gateway earns you{" "}
+								For eligible referrals, you earn{" "}
 								<span className="font-medium text-foreground">
-									1% of their LLM spend
+									1% of paid usage
 								</span>{" "}
-								as credits, for as long as they use it.
+								as credits.
 							</p>
 							<div className="flex flex-col gap-3 sm:flex-row">
 								<ReferralCta />
@@ -334,7 +338,7 @@ export default function ReferralsPublicPage() {
 							</div>
 							<dl className="grid max-w-xl grid-cols-3 gap-px overflow-hidden rounded-xl border bg-border">
 								{[
-									{ value: "1%", label: "of referred spend" },
+									{ value: "1%", label: "of eligible paid usage" },
 									{ value: "∞", label: "referrals" },
 									{ value: "0", label: "claims to file" },
 								].map((stat) => (
@@ -370,7 +374,7 @@ export default function ReferralsPublicPage() {
 								</h2>
 							</div>
 							<p className="text-pretty text-muted-foreground md:text-right">
-								Eligibility unlocks after a one-time $100 top-up.
+								Eligibility requires $100 in credit purchases after refunds.
 							</p>
 						</div>
 						<ol className="grid gap-px overflow-hidden rounded-2xl border bg-border md:grid-cols-3">
@@ -656,8 +660,8 @@ export default function ReferralsPublicPage() {
 								The fine print, kept short
 							</h2>
 							<p className="text-pretty text-muted-foreground">
-								Top up $100 in credits to unlock. Your link lives in your
-								organization dashboard under Referrals.
+								Your link is under Referrals in your organization dashboard.
+								Refunds can reverse related earnings.
 							</p>
 						</div>
 						<dl className="grid gap-px overflow-hidden rounded-2xl border bg-border sm:grid-cols-2">
@@ -692,7 +696,7 @@ export default function ReferralsPublicPage() {
 							</h2>
 							<p className="text-pretty opacity-70 md:text-lg">
 								Open your referral settings, copy your link, and start earning
-								on every team that switches.
+								on eligible paid usage.
 							</p>
 							<div className="flex flex-col gap-3 sm:flex-row">
 								<ReferralCta className="bg-background text-foreground hover:bg-background/90" />

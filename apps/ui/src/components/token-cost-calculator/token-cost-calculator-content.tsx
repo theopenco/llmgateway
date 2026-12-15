@@ -8,7 +8,7 @@ const STEPS = [
 		icon: FileText,
 		title: "Paste your prompt or document",
 		description:
-			"Drop in real text, code, or a JSON payload. A BPE tokenizer runs in your browser to count the exact tokens — the same way the model bills you — with nothing uploaded.",
+			"Paste text, code, or a JSON payload. A BPE tokenizer counts tokens in your browser without uploading the text.",
 	},
 	{
 		icon: SlidersHorizontal,
@@ -18,9 +18,9 @@ const STEPS = [
 	},
 	{
 		icon: Route,
-		title: "Compare every model and save",
+		title: "Compare estimated costs",
 		description:
-			"See your prompt ranked across GPT-5, Claude, Gemini, and 200+ models at each provider's cheapest live rate — then route through LLM Gateway to pay it automatically with zero markup.",
+			"Compare the lowest available rates for your token mix. The price you pay depends on the provider that handles the request.",
 	},
 ];
 
@@ -41,9 +41,8 @@ export function TokenCostCalculatorContent() {
 							How the LLM cost calculator works
 						</h2>
 						<p className="mt-4 text-lg text-muted-foreground text-balance leading-relaxed">
-							Count the exact tokens in your prompt and price it across every
-							major model in three steps, then see how much routing through LLM
-							Gateway saves you.
+							Count tokens in your prompt and estimate costs for different
+							models in three steps.
 						</p>
 					</div>
 
@@ -86,16 +85,10 @@ export function TokenCostCalculatorContent() {
 						</h2>
 						<div className="mt-6 space-y-5 text-base leading-relaxed text-muted-foreground">
 							<p>
-								Every large language model bills by the token, the small chunks
-								of text a model reads and writes. Roughly speaking, one token is
-								about four characters of English, so 1,000 tokens is around 750
-								words — but the only accurate way to know is to tokenize the
-								exact text. This calculator does that in your browser with a
-								real BPE tokenizer, so the token counts match how the model
-								actually bills you instead of a rough character estimate.
-								Providers quote prices per million tokens, and they charge
-								separately for the tokens you send (input) and the tokens the
-								model generates (output).
+								Many models bill separately for tokens read (input) and
+								generated (output). The calculator uses o200k_base to count your
+								text in the browser. Providers may use other tokenizers or
+								include additional message formatting.
 							</p>
 							<p>
 								Output tokens are usually two to four times more expensive than
@@ -107,14 +100,10 @@ export function TokenCostCalculatorContent() {
 								reflects how you actually use each model.
 							</p>
 							<p>
-								Prices also vary by provider. A single popular model is often
-								hosted by several providers at different rates, and those rates
-								change as providers compete on price. Instead of locking
-								yourself into one provider, LLM Gateway routes each request to
-								the cheapest available provider for that model through one
-								OpenAI-compatible API, with no platform markup. That is the gap
-								the calculator shows: the official list price versus the lowest
-								live price you would actually pay.
+								A model can have several providers with different rates. The
+								calculator compares a reference rate with the cheapest listed
+								option for your token mix. Routing policy, availability, and
+								request features can change which provider handles a request.
 							</p>
 							<p>
 								Use it to budget a new feature, compare GPT-4o against Claude or

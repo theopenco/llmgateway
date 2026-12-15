@@ -21,11 +21,13 @@ import {
 } from "@/components/products/product-sections";
 import { getConfig } from "@/lib/config-server";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { Metadata } from "next";
 
-const title = "Lounge — Every Frontier Model, One Membership";
+const title = "Lounge — AI Chat and Creative Studios";
 const description =
-	"Lounge is the members' lounge for AI: chat with GPT, Claude, and Gemini, generate images, video, and audio, run decision models, and hold multi-model group chats — one membership from $9/mo.";
+	"Lounge combines multi-model chat, media generation, decision models, and shared project context. Optional memberships start at $9/month.";
 
 export const metadata: Metadata = {
 	title,
@@ -43,38 +45,37 @@ const studios = [
 	{
 		icon: MessageSquare,
 		title: "Chat",
-		description:
-			"Talk to GPT, Claude, Gemini, Grok, and 200+ more models in one conversation view. Fork conversations and share read-only snapshots via public links.",
+		description: `Choose from ${MARKETING_STATS.chatModels} chat models across Lounge plans. Switch mid-conversation, fork a chat, or share a read-only snapshot.`,
 	},
 	{
 		icon: Users,
 		title: "Group Chat",
 		description:
-			"Send the same prompt to any combination of models and watch responses stream side by side — compare latency, token counts, and cost per response.",
+			"Choose two to five models to discuss a topic. They respond in turn over five messages per round. Use comparison mode for independent replies side by side.",
 	},
 	{
 		icon: ImagePlus,
 		title: "Image Studio",
 		description:
-			"Generate images with DALL·E, Flux, Stable Diffusion, Seedream, and more. Create 1, 2, or 4 images per prompt and compare outputs in a grid.",
+			"Generate images from prompts and compare outputs in a grid. Use a reference image with models that support edits.",
 	},
 	{
 		icon: Film,
 		title: "Video Studio",
 		description:
-			"Create AI-generated videos with Sora, Veo, Kling, and more. Set resolution, duration, and audio options, then preview results inline.",
+			"Create clips and preview them inline. Resolution, duration, and audio options depend on the model.",
 	},
 	{
 		icon: AudioLines,
 		title: "Audio Studio",
 		description:
-			"Generate speech with ElevenLabs, OpenAI TTS, and Gemini TTS. Pick from dozens of voices, control format and speed, and download the result.",
+			"Turn text into speech. Choose a voice, adjust supported audio settings, and download the result.",
 	},
 	{
 		icon: Scale,
 		title: "Decision Studio",
 		description:
-			"Run decision models like GPT-6 Luna Decisions and Microsoft-Decision-1 on any text or image. Ask yes/no, pick-one, and rating questions and get probabilities instead of prose.",
+			"Ask a yes/no, pick-one, or rating question and get a typed answer with probabilities.",
 	},
 	{
 		icon: PenTool,
@@ -86,7 +87,7 @@ const studios = [
 		icon: Folder,
 		title: "Projects",
 		description:
-			"Organize chats and generated media into projects so long-running work stays grouped and easy to find.",
+			"Keep related chats together with shared instructions, reference files, and memories.",
 	},
 	{
 		icon: ScrollText,
@@ -119,9 +120,9 @@ export default function LoungeProductPage() {
 				<ProductHero
 					accent="amber"
 					eyebrow="Product · Lounge"
-					title="Every frontier model. One membership."
+					title="One workspace for chat and creation."
 					subtitle="The members' lounge for AI."
-					description="Chat with GPT, Claude, and Gemini, generate images, video, and speech, run decision models, and hold multi-model group chats. Lounge replaces ChatGPT Plus, Claude Pro, and Gemini Advanced with one membership — starting at $9/mo."
+					description="Compare replies, generate images, video, and speech, and run group chats. Memberships start at $9/month. Plus and Pro include frontier chat models."
 					ctas={[
 						{
 							label: "Open Lounge",
@@ -136,8 +137,8 @@ export default function LoungeProductPage() {
 						},
 					]}
 					stats={[
-						{ value: "200+", label: "Models" },
-						{ value: "7", label: "Studios" },
+						{ value: MARKETING_STATS.chatModels, label: "Chat models" },
+						{ value: "3", label: "Membership tiers" },
 						{ value: "$9/mo", label: "Starting price" },
 					]}
 				/>
@@ -186,7 +187,7 @@ export default function LoungeProductPage() {
 				<ProductClosingCta
 					accent="amber"
 					title="Take a seat in the Lounge"
-					description="Memberships start at $9/mo with a self-serve money-back guarantee — refund a barely-used membership from your billing history. Your allowance refills every cycle, metered at provider rates."
+					description="Memberships start at $9/month. Refund the latest active membership payment within 14 days if you have used less than 10% of its credits."
 					ctas={[
 						{
 							label: "Open Lounge",

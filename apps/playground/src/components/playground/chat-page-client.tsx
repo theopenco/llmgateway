@@ -2526,7 +2526,7 @@ export default function ChatPageClient({
 	return (
 		<SidebarProvider>
 			<h2 className="sr-only">
-				Lounge by LLM Gateway — chat with 200+ AI models
+				Lounge by LLM Gateway — AI chat and creative studios
 			</h2>
 			<div className="flex h-svh bg-background w-full overflow-hidden">
 				{isTemporaryChat ? null : (

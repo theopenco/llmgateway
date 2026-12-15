@@ -1,6 +1,6 @@
 # DevPass by LLM Gateway — Pricing
 
-Last updated: 2026-12-13
+Last updated: 2026-12-15
 
 > DevPass is a flat-price monthly subscription for AI coding tools. Use one key for the [DevPass catalogue](https://devpass.llmgateway.io/models) in compatible tools such as Claude Code, OpenCode and Cline. Usage is metered at provider list rates with no token markup.
 
@@ -13,7 +13,7 @@ Last updated: 2026-12-13
 - Daily pacing: up to 8% of the monthly allowance per rolling 24 hours, any model
 - Unused allowance: up to $29 carries into the next cycle at renewal
 - Premium-model fair use: 10% of credits per week on models priced $5+/M input or $15+/M output
-- Reset Passes: buy anytime for $5 each (instant premium-allowance reset)
+- Reset Passes: $5 each
 - Support: email
 
 ## Pro
@@ -23,7 +23,7 @@ Last updated: 2026-12-13
 - Daily pacing: up to 9% of the monthly allowance per rolling 24 hours
 - Unused allowance: up to $79 carries into the next cycle at renewal
 - Premium-model fair use: 12% of credits per week
-- Reset Passes: buy anytime for $15 each
+- Reset Passes: $15 each
 - Support: priority
 
 ## Max
@@ -44,11 +44,12 @@ Last updated: 2026-12-13
 - Real-time dashboard with per-request cost and latency
 - Switch tiers or cancel anytime — no lock-in, no cancellation fee
 - Daily pacing keeps the allowance spread across the whole cycle; each rolling 24-hour window can use the published share of the monthly allowance
-- Optional pay-as-you-go overflow: top up a credits balance to keep going at provider rates past the monthly allowance or a pacing window
+- Optional pay-as-you-go overflow: keep going past plan limits with prepaid credits. Purchases add 5% plus 1.5% for non-US cards.
+- [Reset Passes](https://docs.llmgateway.io/learn/reset-passes) restore the weekly premium allowance only. Purchases pause above 95% monthly usage.
 
 ## Refunds
 
-- Self-serve from the dashboard within 14 days of your first month while less than 10% of the allowance has been used (20% for payments made before October 15, 2026).
+- Refund the latest active plan payment (start, renewal, or upgrade) within 14 days if less than 10% of the allowance has been used. Refunding ends the plan immediately.
 - Reset Passes: within 7 days, while the pass is unused.
 
 ## Notes

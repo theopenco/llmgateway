@@ -279,7 +279,7 @@ After verifying LLM Gateway works for your use case, you can decommission your L
 - **Real-time cost visibility** — See what every request costs, broken down by model
 - **Built-in caching** — Turn on response caching and repeated requests hit cache, reducing your spend
 - **Web-based management** — No more editing YAML files for config changes
-- **New models immediately** — Access new releases within 48 hours, no deployment needed
+- **Model discovery** — Check the [live catalog](/models) for current availability and pricing.
 
 ## Self-Hosting LLM Gateway
 

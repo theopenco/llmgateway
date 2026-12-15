@@ -33,19 +33,18 @@ const STUDIOS = [
 		href: "/image",
 		name: "Image studio",
 		description:
-			"Generate images with DALL·E, Flux, and Stable Diffusion — up to four variants per prompt, side by side.",
+			"Generate images from a prompt or edit a reference image with a compatible model.",
 	},
 	{
 		href: "/video",
 		name: "Video studio",
 		description:
-			"Text-to-video with Google Veo, Alibaba Wan, and more, previewed right in the browser.",
+			"Choose a model, set the duration and resolution it supports, and preview the clip in your browser.",
 	},
 	{
 		href: "/audio",
 		name: "Audio studio",
-		description:
-			"Text to speech with ElevenLabs, OpenAI, and Gemini voices — pick a voice, compare, download.",
+		description: "Choose a voice, generate speech, and download the result.",
 	},
 	{
 		href: "/decisions",
@@ -106,8 +105,7 @@ const PLANS = [
 		name: "Plus",
 		price: CHAT_PLAN_PRICES.plus,
 		allowance: getChatPlanCreditsLimit("plus"),
-		description:
-			"Every frontier flagship — Claude Opus, GPT-5, Gemini Pro, and Grok included.",
+		description: "Adds frontier chat models to the Starter selection.",
 		featured: true,
 	},
 	{
@@ -122,25 +120,26 @@ const PLANS = [
 const FAQ_ITEMS = [
 	{
 		question: "What is Lounge?",
-		answer: `Lounge is the members' AI chat by LLM Gateway. One membership covers chat with ${MARKETING_STATS.models} AI models — including GPT, Claude, Gemini, and Grok — plus image, video, and audio generation, multi-model council debates, and a canvas studio, all from a single credit balance.`,
+		answer:
+			"Lounge is the chat app from LLM Gateway. Compare answers, start group discussions, create media, or build layouts in Canvas using one credit balance.",
 	},
 	{
 		question: "Which AI models can I chat with?",
-		answer: `Lounge routes to ${MARKETING_STATS.models} models across OpenAI, Anthropic, Google, xAI, DeepSeek, Meta, Mistral, and other providers through LLM Gateway. New frontier models arrive as providers release them, and you can switch models mid-conversation without losing context.`,
+		answer: `Lounge offers ${MARKETING_STATS.chatModels} chat models across plans. Check the Lounge Plan filter in the model directory for your tier. You can switch models without starting a new conversation.`,
 	},
 	{
 		question: "How much does a Lounge membership cost?",
-		answer: `Starter is $${CHAT_PLAN_PRICES.starter}/month for the fast models, Plus is $${CHAT_PLAN_PRICES.plus}/month and unlocks every frontier flagship, and Pro is $${CHAT_PLAN_PRICES.pro}/month for heavy daily use. Every tier includes a credit allowance worth more than the price you pay, refreshed each billing cycle.`,
+		answer: `Starter is $${CHAT_PLAN_PRICES.starter}/month for the fast models, Plus is $${CHAT_PLAN_PRICES.plus}/month and adds frontier chat models, and Pro is $${CHAT_PLAN_PRICES.pro}/month for heavy daily use. Every tier includes a credit allowance worth more than the price you pay, refreshed each billing cycle.`,
 	},
 	{
 		question: "Do I still need ChatGPT Plus, Claude Pro, or Gemini Advanced?",
 		answer:
-			"No. One Lounge membership replaces separate ChatGPT Plus, Claude Pro, and Gemini Advanced subscriptions — every frontier flagship lives in the same lounge, and you can invite them into a group chat to challenge each other’s arguments.",
+			"You can use supported models in Lounge without subscribing to individual providers. Their own app subscriptions and app-specific features are separate.",
 	},
 	{
 		question: "Can Lounge generate images, video, and audio?",
 		answer:
-			"Yes. Dedicated studios cover image generation with DALL·E, Flux, and Stable Diffusion, video generation with Veo and Wan, and text to speech with ElevenLabs, OpenAI, and Gemini voices — alongside chat and multi-model group chats.",
+			"Yes. All membership tiers include the image, video, and audio studios. Each generation uses credits from the selected workspace.",
 	},
 	{
 		question: "Are my conversations private?",
@@ -196,7 +195,7 @@ export function LoungeLandingSections() {
 				<header className="max-w-3xl">
 					<Kicker>{`${BRAND.displayName} · Members' AI chat`}</Kicker>
 					<h1 className="font-display text-4xl font-semibold tracking-tight text-balance sm:text-5xl">
-						Lounge — AI chat with {MARKETING_STATS.models} models in one place
+						Lounge — AI chat and creative studios
 					</h1>
 					<p className="mt-6 text-lg leading-relaxed text-muted-foreground">
 						Lounge is the members&apos; AI chat by{" "}
@@ -206,11 +205,8 @@ export function LoungeLandingSections() {
 						>
 							LLM Gateway
 						</a>
-						. One membership covers GPT, Claude, Gemini, Grok, and{" "}
-						{MARKETING_STATS.models} models in total — chat, multi-model council
-						chats, and image, video, audio, and decision studios, drawing on a
-						single credit balance instead of a stack of per-provider
-						subscriptions.
+						. Use one balance for chat, group discussions, and the image, video,
+						audio, and decision studios.
 					</p>
 				</header>
 
@@ -218,14 +214,13 @@ export function LoungeLandingSections() {
 				<section className="mt-20 grid gap-10 lg:grid-cols-2 lg:gap-16">
 					<div>
 						<h2 className="font-display text-2xl font-semibold tracking-tight sm:text-3xl">
-							Every frontier model, one membership
+							Switch models without losing context
 						</h2>
 						<p className="mt-4 leading-relaxed text-muted-foreground">
-							The house catalogue spans {MARKETING_STATS.models} models from{" "}
-							{MARKETING_STATS.providers} providers, routed through LLM Gateway.
-							When a new flagship ships, it appears in the model picker — no new
-							account, no new bill. Switch models mid-conversation and keep your
-							context.
+							Lounge offers {MARKETING_STATS.chatModels} chat models across
+							plans. Starter includes everyday models and media generation. Plus
+							and Pro also include frontier chat models. Check the Lounge Plan
+							filter for the current selection.
 						</p>
 						<p className="mt-4 text-sm text-muted-foreground">
 							<a
@@ -246,7 +241,7 @@ export function LoungeLandingSections() {
 							</li>
 						))}
 						<li className="rounded-full border border-lounge-gold/40 bg-lounge-gold/10 px-4 py-1.5 font-mono text-sm text-lounge-gold">
-							and {MARKETING_STATS.models} more
+							{MARKETING_STATS.chatModels} chat models in total
 						</li>
 					</ul>
 				</section>

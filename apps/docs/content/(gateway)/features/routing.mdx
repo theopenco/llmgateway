@@ -838,7 +838,7 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Free Models Only
 
-When using auto routing, you can restrict the selection to only free models (models with zero input and output pricing) by setting the `free_models_only` parameter to `true`:
+With `"model": "auto"` or `"model": "smart"`, set `free_models_only` to `true` to restrict selection to models marked free. A model with no text token price may still charge per image, second, or request.
 
 ```bash
 # Auto route to free models only
@@ -852,16 +852,11 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-<Callout type="success">
-	Adding even a small amount of credits to your account (e.g., $10) will
-	immediately upgrade your free model rate limits from 5 requests per 10 minutes
-	to 20 requests per minute (free-model use still requires a verified email).
-</Callout>
-
 <Callout type="info">
-	The `free_models_only` parameter only works with auto routing (`"model":
-	"auto"`). If no free models are available that meet your request requirements,
-	the API will return an error.
+	Free model availability changes. If no eligible free model matches, routing
+	returns `400`. For `smart`, the search stays within your configured list.
+	Free-model usage requires a verified email and is subject to [rate
+	limits](/resources/rate-limits#free-models).
 </Callout>
 
 ### Reasoning models only

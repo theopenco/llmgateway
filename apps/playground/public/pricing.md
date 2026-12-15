@@ -1,6 +1,6 @@
 # Lounge by LLM Gateway — Pricing
 
-Last updated: 2026-10-15
+Last updated: 2026-12-15
 
 > Lounge is a monthly AI chat membership: one subscription for models from multiple providers, plus image, video, and audio studios and multi-model group chat. Each tier includes a monthly credit allowance metered at provider list rates.
 
@@ -8,15 +8,14 @@ Last updated: 2026-10-15
 
 - Price: $9/month
 - Included usage: $18 of model usage per month (2× what you pay)
-- Models: standard model access; premium models require Plus or Pro. See the [current catalogue](https://llmgateway.io/models).
+- Models: everyday chat models and all image, video, and audio models. See the [Starter catalog](https://llmgateway.io/models?lounge=starter&filters=1).
 - Chat, image, video, and audio studios; real-time usage and per-message cost
 
 ## Plus
 
 - Price: $19/month
 - Included usage: $47.50 of model usage per month (2.5× what you pay)
-- Models: standard and premium model access. See the [current catalogue](https://llmgateway.io/models).
-- Replaces ChatGPT Plus, Claude Pro, and Gemini Advanced with one bill
+- Models: Starter access plus [frontier chat models](https://llmgateway.io/models?lounge=plus&filters=1).
 
 ## Pro
 
@@ -29,11 +28,11 @@ Last updated: 2026-10-15
 - Switch models mid-conversation; run the same prompt against several models at once
 - Image, video, and audio generation from the same credit balance
 - Projects with knowledge files, shareable read-only chat links
-- Free to start with no credit card; upgrade or cancel anytime — access continues until the end of the cycle
+- Unused membership credits expire at renewal. Cancelling preserves access through the paid period.
 
 ## Refunds
 
-- Self-serve from the billing page within 14 days of your latest monthly payment while less than 10% of that cycle's allowance has been used. Payments made before October 15, 2026, at 00:00 UTC retain the 20% limit for their existing refund window.
+- Refund the latest active membership payment within 14 days while less than 10% of its allowance has been used. Refunding ends the membership immediately.
 
 ## Notes
 

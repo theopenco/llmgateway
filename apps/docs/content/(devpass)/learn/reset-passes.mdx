@@ -7,16 +7,6 @@ icon: Stamp
 import { Callout } from "fumadocs-ui/components/callout";
 import { ThemedImage } from "@/components/themed-image";
 
-<Callout type="info" title="Plan changes from October 15, 2026">
-	DevPass subscription prices stay the same, but included usage decreases. Daily
-	and premium weekly caps and Reset Pass benefits change on October 15; existing
-	monthly allowances change at the first renewal on or after that date. New
-	subscriptions from that date start with the new allowance. Review
-	the&nbsp;[dated plan-change
-	notice](https://devpass.llmgateway.io/legal/terms#october-2026-plan-changes)
-	before subscribing.
-</Callout>
-
 DevPass plans include a [weekly fair-use allowance](/learn/model-categories) for premium frontier models. A **Reset Pass** restores that full allowance the moment you redeem it — no waiting for the rolling 7-day window — and a fresh window starts with your next premium request. The pass card lives on the DevPass dashboard directly under the premium allowance meter, styled as a stamped visa extension: each pass you hold appears as a stamp.
 
 <ThemedImage
@@ -27,14 +17,15 @@ DevPass plans include a [weekly fair-use allowance](/learn/model-categories) for
 />
 
 <Callout type="warn">
-	A Reset Pass removes the weekly limit — it does **not** add credits. Premium
-	usage after a reset draws from your plan's monthly credit allowance exactly as
-	before; the pass just lets you keep using premium models now instead of
-	waiting for the window. With [pay-as-you-go overflow](/learn/payg-overflow)
-	enabled, premium usage past the cap bills your credits balance at provider
-	rates instead — a pass is what brings that spend back inside the plan
-	allowance you already paid for. And once the monthly allowance itself is
-	exhausted, overflow is what keeps requests flowing, not a pass.
+	A Reset Pass restores the weekly allowance — it does **not** add credits.
+	Premium usage after a reset draws from your plan's monthly credit allowance
+	exactly as before; the pass just lets you keep using premium models now
+	instead of waiting for the window. With [pay-as-you-go
+	overflow](/learn/payg-overflow) enabled, premium usage past the cap bills your
+	credits balance at provider rates instead — a pass is what brings that spend
+	back inside the plan allowance you already paid for. And once the monthly
+	allowance itself is exhausted, overflow is what keeps requests flowing, not a
+	pass.
 </Callout>
 
 <Callout type="info">
@@ -88,7 +79,7 @@ If you hit the cap from a coding agent, the gateway's `402` response points here
 
 ## Buying and billing
 
-**Buy a pass** shows a confirmation dialog, then charges the payment method saved on your DevPass — no checkout redirect, no subscription change, no proration. Each purchase emails a PDF invoice and appears in the DevPass billing history alongside plan charges. Purchases are paused once you've used more than 95% of your monthly credit allowance — a pass would give you almost nothing to use at that point — and open up again when your credits renew.
+**Buy a pass** shows a confirmation dialog, then charges the payment method saved on your DevPass without changing your subscription. Your bank may ask you to confirm the payment. Each purchase emails a PDF invoice and appears in the DevPass billing history alongside plan charges. Purchases are paused once you've used more than 95% of your monthly credit allowance — a pass would give you almost nothing to use at that point — and open up again when your credits renew.
 
 An unused pass can be returned: for 7 days after purchase, a purchased pass that hasn't been redeemed can be self-refunded from the billing history. The refund goes back to your payment method, the pass is removed from your passport, and your DevPass plan itself is unaffected.
 

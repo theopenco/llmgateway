@@ -6,6 +6,7 @@ import { getConfig } from "@/lib/config-server";
 import { fetchSystemBanner } from "@/lib/system-banner";
 import { getTimeZonePreference } from "@/lib/timezone-server";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 import { SystemBannerBar } from "@llmgateway/shared/system-banner";
 
 import "./globals.css";
@@ -70,8 +71,7 @@ export const metadata: Metadata = {
 	twitter: {
 		card: "summary_large_image",
 		title: "DevPass by LLM Gateway - All-Access Dev Plans for AI Coding",
-		description:
-			"One subscription, every coding model. Fixed-price dev plans for Claude Code, Grok Build, and 100+ models.",
+		description: `Use one DevPass subscription for ${MARKETING_STATS.codingModels} coding models in compatible coding agents.`,
 		creator: "@llmgateway",
 	},
 };

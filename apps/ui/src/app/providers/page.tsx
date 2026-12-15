@@ -11,17 +11,17 @@ import {
 	uploadedMarksByProvider,
 } from "@/lib/providers-catalog";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
 	title: "LLM Providers",
-	description:
-		"Browse 40+ LLM providers on LLM Gateway — OpenAI, Anthropic, Google, Groq, Mistral, DeepSeek, xAI, and more. One API for all of them.",
+	description: `Browse ${MARKETING_STATS.providers} providers on LLM Gateway. Compare supported models and pricing through one API.`,
 	alternates: { canonical: "/providers" },
 	openGraph: {
 		title: "LLM Providers | LLM Gateway",
-		description:
-			"Browse 40+ LLM providers on LLM Gateway — OpenAI, Anthropic, Google, Groq, Mistral, DeepSeek, xAI, and more.",
+		description: `Browse ${MARKETING_STATS.providers} providers on LLM Gateway. Compare supported models and pricing through one API.`,
 		url: "https://llmgateway.io/providers",
 		type: "website",
 	},
@@ -31,8 +31,7 @@ const collectionSchema = {
 	"@context": "https://schema.org",
 	"@type": "CollectionPage",
 	name: "LLM Providers",
-	description:
-		"Browse the LLM providers available through LLM Gateway — OpenAI, Anthropic, Google, Groq, Mistral, DeepSeek, xAI, and more. One API for all of them.",
+	description: `Compare models and pricing across ${MARKETING_STATS.providers} providers on LLM Gateway.`,
 	url: "https://llmgateway.io/providers",
 	mainEntity: {
 		"@type": "ItemList",

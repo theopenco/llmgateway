@@ -1,3 +1,5 @@
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { DevPlanTier } from "@llmgateway/shared";
 import type { ReactNode } from "react";
 
@@ -42,7 +44,7 @@ const en: PricingCopy = {
 			description: "For evenings-and-weekends coding",
 			support: "Email",
 			features: [
-				"All 100+ models — Claude, GPT-5, Gemini, GLM, Qwen, …",
+				`${MARKETING_STATS.codingModels} coding models`,
 				"DevPass Code, Claude Code, OpenCode, Empryo, SoulForge & any OpenAI-compatible tool",
 				"Real-time dashboard with per-request cost",
 			],
@@ -72,7 +74,7 @@ const en: PricingCopy = {
 	usageBadge: (ratio) => `${ratio} usage`,
 	usageNote: (ratio) =>
 		`Worth ${ratio} what you pay in model usage, metered at provider list rates.`,
-	catalog: ["Model catalog", "100+ models"],
+	catalog: ["Model catalog", `${MARKETING_STATS.codingModels} coding models`],
 	dailyPacing: ["Daily pacing", (percent) => `${percent}% of credits / day`],
 	frontier: ["Frontier fair-use", (percent) => `${percent}% of credits / week`],
 	rollover: ["Unused carries over", (amount) => `up to ${amount}`],
@@ -94,7 +96,7 @@ const en: PricingCopy = {
 	paygoLabel: "No subscription? Pay as you go",
 	paygo: (fee) => (
 		<>
-			The same 100+ models are on{" "}
+			The same {MARKETING_STATS.codingModels} coding models are on{" "}
 			<span className="font-semibold text-foreground">LLM Gateway</span> without
 			a plan — top up credits and pay per token at provider rates with a flat{" "}
 			{fee} platform fee, or bring your own provider keys for free. DevPass

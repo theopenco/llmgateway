@@ -25,7 +25,7 @@ import type { Metadata } from "next";
 
 export const metadata: Metadata = {
 	title: { absolute: "AI Coding Subscription — DevPass by LLM Gateway" },
-	description: `One flat-rate AI coding subscription for every model and every agent. Claude, GPT, Gemini and 100+ more models in the coding agent you already use — from $${DEV_PLAN_PRICES.lite}/month.`,
+	description: `Use ${MARKETING_STATS.codingModels} coding models in your preferred agent with one DevPass subscription, from $${DEV_PLAN_PRICES.lite}/month.`,
 	robots: { index: false, follow: false },
 };
 
@@ -43,9 +43,8 @@ const steps = [
 	},
 	{
 		step: "03",
-		title: "Code with any model",
-		description:
-			"Claude, GPT-5, Gemini, GLM, Qwen and 100+ more — switch models freely with the same key.",
+		title: "Choose your coding model",
+		description: `Switch between ${MARKETING_STATS.codingModels} coding models with the same key.`,
 	},
 ] as const;
 
@@ -58,8 +57,8 @@ const directItems = [
 
 const devpassItems = [
 	{
-		label: "All models",
-		value: `100+ models, ${MARKETING_STATS.providers} providers`,
+		label: "Coding models",
+		value: `${MARKETING_STATS.codingModels} models, ${MARKETING_STATS.codingProviders} providers`,
 	},
 	{ label: "One flat price", value: `from $${DEV_PLAN_PRICES.lite}/mo` },
 	{ label: "Metering", value: "transparent, provider rates" },
@@ -100,12 +99,12 @@ export default function StartPage() {
 								One AI coding subscription.
 								<br />
 								<span className="text-muted-foreground">
-									Every model, every agent.
+									One key for your coding agents.
 								</span>
 							</h1>
 							<p className="mx-auto mb-8 max-w-xl text-lg leading-relaxed text-muted-foreground">
-								Claude, GPT, Gemini and 100+ more models in the coding agent you
-								already use — from ${DEV_PLAN_PRICES.lite}
+								Use {MARKETING_STATS.codingModels} coding models in the agent
+								you already use — from ${DEV_PLAN_PRICES.lite}
 								/month.
 							</p>
 							<div className="flex flex-col items-center gap-4 sm:flex-row sm:justify-center">
@@ -284,12 +283,11 @@ export default function StartPage() {
 								Pricing
 							</p>
 							<h2 className="font-display mb-4 text-3xl font-bold tracking-tight sm:text-5xl">
-								Three flat plans. Every model on all of them.
+								Three plans. The same coding models.
 							</h2>
 							<p className="text-muted-foreground">
-								Every plan includes the full 100+ model catalog. The only things
-								that change are your monthly usage allowance, its daily pacing,
-								and the weekly fair-use cap on premium models.
+								Compare monthly credits, daily pacing, weekly premium limits,
+								and Reset Passes.
 							</p>
 						</div>
 						<PricingPlans credits={credits} />

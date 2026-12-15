@@ -45,8 +45,8 @@ export const metadata: Metadata = {
 	},
 };
 
-const modelCount = parseInt(MARKETING_STATS.models, 10);
-const providerCount = parseInt(MARKETING_STATS.providers, 10);
+const modelCount = parseInt(MARKETING_STATS.codingModels, 10);
+const providerCount = parseInt(MARKETING_STATS.codingProviders, 10);
 
 const featuredTools = [
 	{
@@ -284,9 +284,9 @@ export default function LandingPage() {
 								What you pay vs. what you get
 							</h2>
 							<p className="text-muted-foreground">
-								Every plan includes the full 100+ model catalog. The only things
-								that change are your monthly usage allowance, its daily pacing,
-								and the weekly fair-use cap on premium models.
+								Every plan includes the same {MARKETING_STATS.codingModels}{" "}
+								coding models. Compare monthly credits, daily pacing, weekly
+								premium limits, and Reset Passes.
 							</p>
 						</div>
 						<PricingPlans credits={credits} paygoUrl={config.uiUrl} />

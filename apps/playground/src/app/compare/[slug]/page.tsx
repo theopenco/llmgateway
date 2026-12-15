@@ -368,13 +368,13 @@ export default async function ComparePage({ params }: PageProps) {
 						))}
 					</div>
 					<p className="mt-4 text-xs text-muted-foreground">
-						Credits reset each cycle. Pay-as-you-go top-ups never expire and act
-						as a fallback.{" "}
+						Membership credits reset each cycle. Pay-as-you-go balances are
+						separate.{" "}
 						{comparison.studio === "video" ||
 						comparison.studio === "image" ||
 						comparison.studio === "audio"
 							? "Every plan, Starter included, covers every image, video and audio model."
-							: "Starter excludes frontier models (Opus, GPT-5, Gemini 2.5 Pro, Grok 4); Plus and Pro include everything."}
+							: "Starter includes everyday chat models. Plus and Pro also include frontier chat models."}
 					</p>
 				</section>
 			) : (
