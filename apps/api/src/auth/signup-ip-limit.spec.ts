@@ -179,6 +179,8 @@ describe("per-IP account creation limit", () => {
 			limit: 2,
 			windowSeconds: 1800,
 		});
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "0.5");
+		expect(getSignupAccountsPerIpLimit().limit).toBe(1);
 	});
 
 	test("covers every sign-up route except SSO, SCIM and internal creations", () => {

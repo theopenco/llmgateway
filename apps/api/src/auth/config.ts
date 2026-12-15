@@ -378,7 +378,13 @@ export function getSignupAccountsPerIpLimit(): {
 	const limit = readEnvNumber("SIGNUP_ACCOUNTS_PER_IP_LIMIT");
 	const hours = readEnvNumber("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS");
 	return {
-		limit: limit !== undefined && limit >= 0 ? Math.floor(limit) : 3,
+		// Only an explicit 0 disables; 0.5 must not round down to "off".
+		limit:
+			limit === undefined || limit < 0
+				? 3
+				: limit === 0
+					? 0
+					: Math.max(1, Math.floor(limit)),
 		// Redis EXPIRE takes whole seconds.
 		windowSeconds: Math.max(
 			1,
