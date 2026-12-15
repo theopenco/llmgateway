@@ -892,9 +892,8 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 ```
 
 <Callout type="info">
-	The `no_reasoning` parameter only works with auto routing (`"model": "auto"`).
-	If no non-reasoning models are available that meet your request requirements,
-	the API will return an error.
+	`no_reasoning` filters candidates for `auto` and `smart` routing. If no
+	eligible non-reasoning model matches, routing returns `400`.
 </Callout>
 
 <Callout type="success">
