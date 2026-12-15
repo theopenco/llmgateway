@@ -171,6 +171,7 @@ import {
 	rootModelIdSql,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	type AbuseIpReport,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -887,6 +888,15 @@ const providerKeysListSchema = z.object({
 	counts: keyStatusCountsSchema,
 });
 
+// Service whose IP report raised the flag; null when no report was stored.
+const riskReportProviderSchema = z.enum(["abuseipdb", "ip2location.io"]);
+
+function getRiskReportProvider(
+	details: AbuseIpReport | null,
+): z.infer<typeof riskReportProviderSchema> | null {
+	return details ? (details.provider ?? "abuseipdb") : null;
+}
+
 // High-risk review state of a user (see `user.riskStatus`), returned wherever
 // an admin may need to approve the account.
 const accountRiskSchema = z.object({
@@ -895,6 +905,7 @@ const accountRiskSchema = z.object({
 	source: z.enum(["signup", "email_verification"]).nullable(),
 	ipAddress: z.string().nullable(),
 	abuseConfidenceScore: z.number().nullable(),
+	reportProvider: riskReportProviderSchema.nullable(),
 	countryCode: z.string().nullable(),
 	reviewedAt: z.string().nullable(),
 });
@@ -917,6 +928,7 @@ function toAccountRisk(
 		source: user.riskFlagSource,
 		ipAddress: user.riskFlagIp,
 		abuseConfidenceScore: user.riskFlagDetails?.abuseConfidenceScore ?? null,
+		reportProvider: getRiskReportProvider(user.riskFlagDetails),
 		countryCode: user.riskFlagDetails?.countryCode ?? null,
 		reviewedAt: user.riskReviewedAt?.toISOString() ?? null,
 	};
@@ -7201,6 +7213,7 @@ const flaggedAccountSchema = z
 		source: z.enum(["signup", "email_verification"]).nullable(),
 		ipAddress: z.string().nullable(),
 		abuseConfidenceScore: z.number().nullable(),
+		reportProvider: riskReportProviderSchema.nullable(),
 		totalReports: z.number().nullable(),
 		countryCode: z.string().nullable(),
 		usageType: z.string().nullable(),
@@ -7414,6 +7427,7 @@ admin.openapi(getFlaggedAccounts, async (c) => {
 				source: user.riskFlagSource,
 				ipAddress: user.riskFlagIp,
 				abuseConfidenceScore: details?.abuseConfidenceScore ?? null,
+				reportProvider: getRiskReportProvider(details),
 				totalReports: details?.totalReports ?? null,
 				countryCode: details?.countryCode ?? null,
 				usageType: details?.usageType ?? null,

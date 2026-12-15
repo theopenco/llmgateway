@@ -143,6 +143,23 @@ describe("checkIpProxy", () => {
 	});
 });
 
+describe("checkIpProxy with a stalled Redis", () => {
+	test("bounds the cache read and write and still returns the lookup", async () => {
+		const stalled = () => new Promise<never>(() => {});
+		vi.spyOn(redisClient, "get").mockImplementation(stalled);
+		vi.spyOn(redisClient, "set").mockImplementation(stalled);
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			ip2locationResponse({ ip: publicIp, is_proxy: true }),
+		);
+
+		const started = Date.now();
+		expect(await checkIpProxy(publicIp)).toMatchObject({
+			provider: "ip2location.io",
+		});
+		expect(Date.now() - started).toBeLessThan(2000);
+	});
+});
+
 describe("describeProxyReport", () => {
 	test("summarizes the fields an admin needs", () => {
 		expect(

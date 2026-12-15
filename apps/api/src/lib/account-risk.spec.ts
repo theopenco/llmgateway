@@ -422,11 +422,57 @@ describe("admin flagged accounts routes", () => {
 			source: "signup",
 			ipAddress: abusiveIp,
 			abuseConfidenceScore: 100,
+			reportProvider: "abuseipdb",
 			countryCode: "NL",
 		});
 		expect(body.accounts[0].organizations).toEqual([
 			expect.objectContaining({ id: "flagged-org", riskFlagged: true }),
 		]);
+	});
+
+	test("reports which service flagged the account", async () => {
+		await db.insert(tables.user).values([
+			{
+				id: "proxy-user",
+				name: "Proxy User",
+				email: "proxy@example.com",
+				emailVerified: true,
+				riskStatus: "flagged",
+				riskFlaggedAt: new Date(Date.now() - 60_000),
+				riskFlagSource: "signup",
+				riskFlagIp: abusiveIp,
+				riskFlagDetails: {
+					ipAddress: abusiveIp,
+					provider: "ip2location.io",
+					countryCode: "NL",
+				},
+			},
+			{
+				id: "approved-user",
+				name: "Approved User",
+				email: "approved@example.com",
+				emailVerified: true,
+				riskStatus: "approved",
+				riskReviewedAt: new Date(),
+			},
+		]);
+
+		const res = await app.request("/admin/flagged-accounts?status=all", {
+			headers: { Cookie: cookie },
+		});
+
+		expect(res.status).toBe(200);
+		const accounts: { userId: string; reportProvider: string | null }[] = (
+			await res.json()
+		).accounts;
+		const providers = Object.fromEntries(
+			accounts.map((account) => [account.userId, account.reportProvider]),
+		);
+		expect(providers).toEqual({
+			"flagged-user": "abuseipdb",
+			"proxy-user": "ip2location.io",
+			"approved-user": null,
+		});
 	});
 
 	test("archives accounts without changing their risk status", async () => {
@@ -551,6 +597,7 @@ describe("admin flagged accounts routes", () => {
 				source: "signup",
 				ipAddress: abusiveIp,
 				abuseConfidenceScore: 100,
+				reportProvider: "abuseipdb",
 				countryCode: "NL",
 			},
 			organizations: [

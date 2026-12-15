@@ -297,27 +297,34 @@ export default async function FlaggedAccountsPage({
 										</div>
 									</TableCell>
 									<TableCell className="align-top">
-										<Badge
-											variant={
-												(account.abuseConfidenceScore ?? 100) >= 75
-													? "destructive"
-													: "secondary"
-											}
-										>
-											{account.abuseConfidenceScore === null
-												? "Proxy or Tor"
-												: `${account.abuseConfidenceScore}% confidence`}
-										</Badge>
-										<div className="mt-1 text-xs text-muted-foreground">
-											{account.abuseConfidenceScore === null
-												? account.countryCode
-												: `${account.totalReports ?? 0} reports${
-														account.countryCode
-															? ` · ${account.countryCode}`
-															: ""
-													}`}
-											{account.isTor ? " · Tor" : ""}
-										</div>
+										{account.reportProvider === null ? (
+											<Badge variant="secondary">No report</Badge>
+										) : account.reportProvider === "ip2location.io" ? (
+											<Badge variant="destructive">Proxy or Tor</Badge>
+										) : (
+											<Badge
+												variant={
+													(account.abuseConfidenceScore ?? 0) >= 75
+														? "destructive"
+														: "secondary"
+												}
+											>
+												{account.abuseConfidenceScore ?? "?"}% confidence
+											</Badge>
+										)}
+										{account.reportProvider !== null && (
+											<div className="mt-1 text-xs text-muted-foreground">
+												{[
+													account.reportProvider === "abuseipdb"
+														? `${account.totalReports ?? 0} reports`
+														: null,
+													account.countryCode,
+													account.isTor ? "Tor" : null,
+												]
+													.filter(Boolean)
+													.join(" · ")}
+											</div>
+										)}
 										{(account.isp || account.usageType) && (
 											<div className="max-w-[220px] truncate text-xs text-muted-foreground">
 												{[account.isp, account.usageType]

@@ -2,10 +2,14 @@ import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 import { isPublicIp } from "@llmgateway/shared/client-ip";
 
+import { withTimeout } from "./with-timeout.js";
+
 import type { AbuseIpReport } from "@llmgateway/db";
 
 const IP2LOCATION_IO_URL = "https://api.ip2location.io/";
 const LOOKUP_TIMEOUT_MS = 3000;
+/** The shared Redis client has no command timeout; a stall must not block sign-up. */
+const CACHE_TIMEOUT_MS = 500;
 const REPORT_CACHE_TTL_SECONDS = 60 * 60 * 24;
 /** Cached in place of a report when IP2Location.io does not flag the address. */
 const NO_REPORT = "none";
@@ -84,8 +88,8 @@ async function fetchReport(
  * Whether IP2Location.io flags a client IP as a proxy or Tor address, cached in
  * Redis for a day. Returns null when the address is not flagged or cannot or
  * should not be checked (check not enabled, private address, lookup failure) so
- * every caller fails open: a lookup service being down must never block
- * sign-ups.
+ * every caller fails open: a lookup service or Redis being down or stalled
+ * must never block sign-ups.
  */
 export async function checkIpProxy(
 	ip: string | null | undefined,
@@ -96,7 +100,11 @@ export async function checkIpProxy(
 
 	const cacheKey = getProxyIpCacheKey(ip);
 	try {
-		const cached = await redisClient.get(cacheKey);
+		const cached = await withTimeout(
+			redisClient.get(cacheKey),
+			CACHE_TIMEOUT_MS,
+			() => new Error("Proxy IP cache read timed out"),
+		);
 		if (cached) {
 			return cached === NO_REPORT
 				? null
@@ -115,11 +123,15 @@ export async function checkIpProxy(
 	}
 
 	try {
-		await redisClient.set(
-			cacheKey,
-			report ? JSON.stringify(report) : NO_REPORT,
-			"EX",
-			REPORT_CACHE_TTL_SECONDS,
+		await withTimeout(
+			redisClient.set(
+				cacheKey,
+				report ? JSON.stringify(report) : NO_REPORT,
+				"EX",
+				REPORT_CACHE_TTL_SECONDS,
+			),
+			CACHE_TIMEOUT_MS,
+			() => new Error("Proxy IP cache write timed out"),
 		);
 	} catch (error) {
 		logger.warn("Proxy IP cache write failed", { error });

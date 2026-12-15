@@ -38,7 +38,7 @@ interface AccountRiskAlertProps {
 }
 
 /**
- * Why an account was flagged by the abuse-IP check, with the button that
+ * Why an account was flagged by an IP check, with the button that
  * approves it and unblocks its organizations.
  */
 export function AccountRiskAlert({
@@ -54,9 +54,11 @@ export function AccountRiskAlert({
 }: AccountRiskAlertProps) {
 	const ipDetails = [
 		risk.ipAddress ? `IP ${risk.ipAddress}` : null,
-		risk.abuseConfidenceScore !== null
-			? `abuse score ${risk.abuseConfidenceScore}%`
-			: null,
+		risk.reportProvider === "ip2location.io"
+			? "proxy or Tor"
+			: risk.abuseConfidenceScore !== null
+				? `abuse score ${risk.abuseConfidenceScore}%`
+				: null,
 		risk.countryCode,
 	].filter(Boolean);
 
