@@ -102,6 +102,7 @@ export async function pruneLogSettlements(
 }
 
 const REQUEUE_WINDOW_MS = 5 * 60 * 1000;
+const REQUEUE_PUSH_CHUNK = 1000;
 
 export interface RequeueUnsettledLogsOptions {
 	from: Date;
@@ -157,8 +158,14 @@ export async function requeueUnsettledLogs({
 			);
 		const ids = rows.map((row) => row.id);
 		found += ids.length;
-		if (apply && ids.length > 0) {
-			await storageRedisClient.rpush(BILLING_QUEUE, ...ids);
+		if (apply) {
+			// Chunked: a dense window can hold more ids than one call can spread.
+			for (let i = 0; i < ids.length; i += REQUEUE_PUSH_CHUNK) {
+				await storageRedisClient.rpush(
+					BILLING_QUEUE,
+					...ids.slice(i, i + REQUEUE_PUSH_CHUNK),
+				);
+			}
 			requeued += ids.length;
 		}
 	}
