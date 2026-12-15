@@ -13,6 +13,11 @@
 
 import { formatDurationMs } from "./format-duration";
 
+/** The API rejected the session (expired or not an admin); show sign-in. */
+export function isSessionRejected(response: Response): boolean {
+	return response.status === 401 || response.status === 403;
+}
+
 const MAX_UNWRAP_DEPTH = 4;
 
 /** Long enough for a provider's rejection, short enough to stay one line-ish. */

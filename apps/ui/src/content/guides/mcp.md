@@ -3,11 +3,11 @@ id: mcp
 slug: mcp
 title: MCP Server Integration
 seoTitle: Use the LLM Gateway MCP Server
-description: Use LLM Gateway's built-in MCP server to give Claude Code, Codex, Cursor, or any MCP client access to the model catalogue — chat, image generation, and model discovery as tools.
+description: Use LLM Gateway's built-in MCP server to give Claude Code, Codex, Grok Build, or any MCP client access to the model catalogue — chat, image generation, and model discovery as tools.
 date: 2026-07-03
 ---
 
-LLM Gateway ships a hosted [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server at `https://api.llmgateway.io/mcp`. Connect it to Claude Code, Codex, Cursor, or any MCP-compatible client and your AI assistant gets tools to call **any model in our catalog** — get a second opinion from another model, generate images mid-session, or inspect your usage and costs without leaving your editor.
+LLM Gateway ships a hosted [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server at `https://api.llmgateway.io/mcp`. Connect it to Claude Code, Codex, Grok Build, or any MCP-compatible client and your AI assistant gets tools to call **any model in our catalog** — get a second opinion from another model, generate images mid-session, or inspect your usage and costs without leaving your editor.
 
 > **Using DevPass?** This integration also works with a [DevPass](https://devpass.llmgateway.io) plan key. Use canonical model IDs without a provider prefix (`model-id` instead of `provider/model-id`) — provider-pinned routing is not available on coding plans; the gateway picks the provider for you.
 
@@ -27,11 +27,12 @@ LLM Gateway ships a hosted [Model Context Protocol](https://modelcontextprotocol
 
 ## What you get
 
-The MCP server exposes eight tools:
+The MCP server exposes ten tools:
 
 - **`get-account`** — inspect your connected account, project, access scope, and key spending limits
 - **`get-usage`** — get request/token totals, costs, trends, and your most-used provider, model, and coding app
 - **`get-usage-breakdown`** — rank providers, models, apps, or API keys by requests, cost, or tokens
+- **`list-shared-sessions`** / **`get-shared-session`** — read earlier coding sessions from other agents on the project (Enterprise, with [shared sessions](https://docs.llmgateway.io/features/shared-sessions) on)
 - **`chat`** — send messages to any supported LLM (`model`, `messages`, optional `temperature` / `max_tokens`)
 - **`generate-image`** — text-to-image with supported image models (`prompt`, optional `model`, `size`, `n`)
 - **`generate-nano-banana`** — image generation with the configured image model, with optional save-to-disk
@@ -81,9 +82,11 @@ url = "https://api.llmgateway.io/mcp"
 bearer_token_env_var = "LLM_GATEWAY_API_KEY"
 ```
 
-### Cursor
+<span id="cursor"></span>
 
-Add to `~/.cursor/mcp.json`:
+### Grok Build
+
+The desktop app still reads `~/.cursor/mcp.json`. Add the server there using [Grok Build's MCP configuration](https://docs.grok.com/build/agents-window/mcp):
 
 ```json
 {

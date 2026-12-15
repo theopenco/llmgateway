@@ -6,9 +6,15 @@ import {
 	platformWebhookDelivery,
 	project,
 	webhookEndpoint,
+	eq,
+	tables,
 } from "@llmgateway/db";
 
-import { processWebhookDeliveries } from "./worker.js";
+import {
+	processWebhookDeliveries,
+	acquireLease,
+	LeaseLostError,
+} from "./worker.js";
 
 import type * as UrlSafetyNodeModule from "@llmgateway/shared/url-safety-node";
 
@@ -22,10 +28,15 @@ vi.mock("@llmgateway/shared/url-safety-node", async (importOriginal) => ({
 const ORG_ID = "webhook-delivery-org";
 const PROJECT_ID = "webhook-delivery-project";
 const ENDPOINT_URL = "https://hooks.example.com/llmgateway";
+const MINUTE_MS = 60_000;
+const TWO_MINUTES_MS = 2 * MINUTE_MS;
+// Older than the worker's lock TTL.
+const LOCK_EXPIRED_MS = 15 * MINUTE_MS;
 
 describe("processWebhookDeliveries", () => {
 	beforeEach(async () => {
 		fetchSafeUserUrl.mockReset();
+		await db.delete(tables.lock);
 		await db.delete(platformWebhookDelivery);
 		await db.delete(webhookEndpoint);
 		await db.delete(project);
@@ -78,5 +89,49 @@ describe("processWebhookDeliveries", () => {
 		expect(delivery?.status).toBe("pending");
 		expect(delivery?.attempts).toBe(1);
 		expect(delivery?.lastError).toContain("redirect");
+	});
+
+	it("stops the batch once another worker takes the lease over", async () => {
+		const now = Date.now();
+		await db
+			.update(platformWebhookDelivery)
+			.set({ nextAttemptAt: new Date(now - TWO_MINUTES_MS) })
+			.where(eq(platformWebhookDelivery.id, "webhook-delivery-row"));
+		await db.insert(platformWebhookDelivery).values({
+			id: "webhook-delivery-row-2",
+			webhookEndpointId: "webhook-delivery-endpoint",
+			eventId: "evt_delivery_test_2",
+			eventType: "wallet.credited",
+			payload: { id: "evt_delivery_test_2" },
+			nextAttemptAt: new Date(now - MINUTE_MS),
+		});
+
+		// The first delivery outlasts the lock TTL and another replica takes
+		// the lease over meanwhile.
+		let takeover: string | null = null;
+		fetchSafeUserUrl.mockImplementationOnce(async () => {
+			await db
+				.update(tables.lock)
+				.set({ updatedAt: new Date(now - LOCK_EXPIRED_MS) })
+				.where(eq(tables.lock.key, "platform_webhook_delivery"));
+			takeover = await acquireLease("platform_webhook_delivery");
+			return new Response("ok");
+		});
+
+		await expect(processWebhookDeliveries()).rejects.toBeInstanceOf(
+			LeaseLostError,
+		);
+
+		expect(takeover).toBeTruthy();
+		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(1);
+		const second = await db.query.platformWebhookDelivery.findFirst({
+			where: { id: { eq: "webhook-delivery-row-2" } },
+		});
+		expect(second?.attempts).toBe(0);
+		// The stale pass must not release the new holder's lease.
+		const held = await db.query.lock.findMany({
+			where: { key: { eq: "platform_webhook_delivery" } },
+		});
+		expect(held.map((row) => row.id)).toEqual([takeover]);
 	});
 });

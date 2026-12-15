@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
+import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as email from "@/utils/email.js";
 
@@ -39,6 +40,8 @@ async function assertAccess(headers: Record<string, string>, status: number) {
 }
 
 describe("password session revocation", () => {
+	isolatePasswordResetQuota("admin@example.com");
+
 	let ownerCookie: string;
 	let otherCookie: string;
 	let otherToken: string;

@@ -1,3 +1,5 @@
+import { isEuGatewayMode } from "@/lib/eu-mode.js";
+
 import { getGatewayPublicBaseUrl } from "@llmgateway/shared/gateway-url";
 
 export function assertMcpHttpsUrl(url: string | URL): void {
@@ -20,16 +22,47 @@ function resolveBackendUrl(
 	return url.replace(/\/+$/, "");
 }
 
+/** Public host of the US gateway, which EU mode must never send content to. */
+const US_GATEWAY_HOST = "api.llmgateway.io";
+const EU_GATEWAY_URL = "https://eu.llmgateway.io";
+
+function getPublicGatewayUrl(): string {
+	// The production default is the US gateway, so EU mode calls itself.
+	if (
+		isEuGatewayMode() &&
+		!process.env.GATEWAY_URL?.trim() &&
+		process.env.NODE_ENV === "production"
+	) {
+		return EU_GATEWAY_URL;
+	}
+	return getGatewayPublicBaseUrl();
+}
+
+/**
+ * Gateway the MCP tools send chat and image requests to. In EU mode it must
+ * not be the US gateway: the prompts would leave the EU.
+ */
 export function getMcpGatewayUrl(): string {
 	const override = process.env.MCP_GATEWAY_URL;
+	let url: string;
 	if (override !== undefined) {
 		assertMcpHttpsUrl(override);
-		return override.replace(/\/+$/, "");
+		url = override.replace(/\/+$/, "");
+	} else {
+		url = resolveBackendUrl(
+			process.env.GATEWAY_BACKEND_URL,
+			getPublicGatewayUrl(),
+		);
 	}
-	return resolveBackendUrl(
-		process.env.GATEWAY_BACKEND_URL,
-		getGatewayPublicBaseUrl(),
-	);
+	if (
+		isEuGatewayMode() &&
+		new URL(url).hostname.toLowerCase() === US_GATEWAY_HOST
+	) {
+		throw new Error(
+			"MCP on the EU gateway must not call the US gateway; set GATEWAY_URL or MCP_GATEWAY_URL to the EU gateway",
+		);
+	}
+	return url;
 }
 
 export function getMcpApiUrl(): string {

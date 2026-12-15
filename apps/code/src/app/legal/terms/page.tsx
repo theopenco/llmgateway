@@ -129,8 +129,8 @@ export default function TermsPage() {
 				<li>
 					Route AI requests to providers such as Anthropic, OpenAI, Google,
 					Mistral, DeepSeek, and others through approved coding and agent tools
-					like Claude Code, Codex, Cursor, Cline, OpenCode, OpenClaw, Hermes,
-					and Autohand
+					like Claude Code, Codex, Grok Build, Cline, OpenCode, OpenClaw,
+					Hermes, and Autohand
 				</li>
 				<li>
 					Track usage, costs, and per-agent activity in your DevPass dashboard
@@ -435,8 +435,8 @@ export default function TermsPage() {
 					Use your DevPass API key directly from your own applications,
 					backends, products, services, scripts, batch pipelines, or any other
 					integration outside of an approved coding or agent tool. DevPass is
-					only usable from whitelisted clients such as Claude Code, Codex,
-					Cursor, Cline, OpenCode, OpenClaw, Hermes, and Autohand. The list of
+					only usable from whitelisted clients such as Claude Code, Codex, Grok
+					Build, Cline, OpenCode, OpenClaw, Hermes, and Autohand. The list of
 					approved tools is maintained at our discretion and may change over
 					time
 				</li>

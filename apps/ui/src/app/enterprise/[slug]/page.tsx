@@ -22,7 +22,7 @@ import {
 } from "@/lib/enterprise-features";
 import { pageTitle } from "@/lib/page-title";
 
-import type { Metadata } from "next";
+import type { Metadata, Route } from "next";
 
 interface PageProps {
 	params: Promise<{ slug: string }>;
@@ -213,6 +213,14 @@ export default async function EnterpriseFeaturePage({ params }: PageProps) {
 									<Button asChild size="lg" variant="outline">
 										<Link href="/signup">Try LLM Gateway free</Link>
 									</Button>
+									{feature.landingHref && (
+										<Button asChild size="lg" variant="ghost">
+											<Link href={feature.landingHref as Route}>
+												Learn more
+												<ArrowUpRight className="ml-2 h-4 w-4" />
+											</Link>
+										</Button>
+									)}
 								</div>
 							</div>
 						</div>

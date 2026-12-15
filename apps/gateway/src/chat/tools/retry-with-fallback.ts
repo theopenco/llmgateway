@@ -244,6 +244,7 @@ export function selectNextProvider(
 		providerId: string;
 		externalId: string;
 		region?: string;
+		regions?: readonly { id: string }[];
 	}>,
 	providerOrder?: readonly string[],
 ): { providerId: string; externalId: string; region?: string } | null {
@@ -266,6 +267,20 @@ export function selectNextProvider(
 		);
 		if (mapping) {
 			return mapping;
+		}
+		// Unpinned routing keeps region-less mappings, while a regional score
+		// names one of their `regions`.
+		const regionalRoot = score.region
+			? modelProviders.find(
+					(p) =>
+						p.providerId === score.providerId &&
+						!p.region &&
+						p.regions?.some(({ id }) => id === score.region),
+				)
+			: undefined;
+		if (regionalRoot) {
+			const { regions: _regions, ...root } = regionalRoot;
+			return { ...root, region: score.region };
 		}
 	}
 	return null;

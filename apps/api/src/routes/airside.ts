@@ -150,8 +150,8 @@ import {
 } from "@llmgateway/db";
 import {
 	getReferenceContextSize,
+	listingModelIdProblem,
 	models as catalogueModels,
-	modelIdProblem,
 	PROVIDER_API_FORMATS,
 	providers as catalogueProviders,
 } from "@llmgateway/models";
@@ -830,9 +830,9 @@ function requireVerifiedUser(user: SessionUserLike | null): SessionUserLike {
 	return resolved;
 }
 
-/** New listings must use a catalogue-style model id (see MODEL_ID_PATTERN). */
+/** New listings need a catalogue-style model id that is not a virtual alias. */
 function assertModelId(modelName: string) {
-	const problem = modelIdProblem(modelName);
+	const problem = listingModelIdProblem(modelName);
 	if (problem) {
 		throw new HTTPException(400, { message: problem });
 	}
@@ -1756,7 +1756,10 @@ const listCrew = createRoute({
 				"application/json": {
 					schema: z.object({
 						members: z.array(crewMemberSchema),
+						// Pending invitee emails; owners only (they manage the crew).
 						invites: z.array(crewInviteSchema),
+						// Pending invites reserve seats; visible to every member.
+						pendingInviteCount: z.number().int(),
 						viewerRole: z.enum(["owner", "member"]),
 						limit: z.number(),
 					}),
@@ -1790,11 +1793,15 @@ airside.openapi(listCrew, async (c) => {
 			name: member.user?.name ?? null,
 			createdAt: member.createdAt.toISOString(),
 		})),
-		invites: invites.map((invite) => ({
-			id: invite.id,
-			email: invite.email,
-			createdAt: invite.createdAt.toISOString(),
-		})),
+		invites:
+			membership.role === "owner"
+				? invites.map((invite) => ({
+						id: invite.id,
+						email: invite.email,
+						createdAt: invite.createdAt.toISOString(),
+					}))
+				: [],
+		pendingInviteCount: invites.length,
 		viewerRole: membership.role,
 		limit: AIRSIDE_CREW_MAX,
 	});

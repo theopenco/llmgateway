@@ -55,7 +55,12 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 	const searchParams = useSearchParams();
 	const window = parseTokenWindow(searchParams.get("window"));
 	const $api = useApi();
-	const { data, isLoading: loading } = $api.useQuery(
+	const {
+		data,
+		isPending: loading,
+		isError,
+		refetch,
+	} = $api.useQuery(
 		"get",
 		"/admin/organizations/{orgId}/content-filter",
 		{ params: { path: { orgId }, query: { window } } },
@@ -80,9 +85,9 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 							Requests the gateway content filter sampled for this organization
 							over the selected window, and how many crossed their tier&apos;s
 							thresholds, broken down by category, by the model the request was
-							routed to and by the API key that sent it. Sampled counts every
-							moderated request; blocked is the subset rejected before reaching
-							the model.
+							routed to and by the API key that sent it. Sampled counts checks
+							with a result; blocked is the subset rejected before reaching the
+							model.
 						</CardDescription>
 					</div>
 					<div className="flex flex-col items-end gap-1">
@@ -105,6 +110,20 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 				{loading ? (
 					<div className="flex h-[300px] items-center justify-center text-sm text-muted-foreground">
 						Loading...
+					</div>
+				) : isError && !data ? (
+					<div
+						role="alert"
+						className="flex h-[300px] items-center justify-center gap-2 text-sm text-muted-foreground"
+					>
+						Unable to load content filter activity.
+						<button
+							type="button"
+							className="underline"
+							onClick={() => void refetch()}
+						>
+							Try again
+						</button>
 					</div>
 				) : !data || !hasActivity ? (
 					<div className="flex h-[300px] items-center justify-center text-sm text-muted-foreground">

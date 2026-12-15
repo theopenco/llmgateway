@@ -5,7 +5,6 @@ import { ArrowUpRight, Stamp } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useState } from "react";
 import { useForm, useWatch, type Control } from "react-hook-form";
 import { toast } from "sonner";
@@ -33,6 +32,7 @@ import { useApi } from "@/lib/fetch-client";
 import { cn } from "@/lib/utils";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { paths } from "@/lib/api/v1";
 

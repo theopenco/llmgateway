@@ -63,7 +63,7 @@ Apply these to every change in `packages/models`:
 
 - Write each model and provider mapping in full as a plain object literal in the `models` array. Duplicated fields are preferred here; small shared `const` values are fine, but no helper (e.g. `makeModel(...)`) builds definition objects.
 - A mapping on `origin/main` is never removed: historical usage and analytics reference it. Retire it with `deactivatedAt: new Date("YYYY-MM-DD")`. Mappings added only on the current branch may be removed. Exceptions: a whole provider may be removed once its `deactivatedAt` has passed, or with explicit user authorization when it stopped serving, and an Airside-configured provider per [Providers](#providers). Keep shared canonical models, logs, usage aggregates and history.
-- Set `deactivatedAt` at least 7 days out for a mapping that still serves live requests, or on the provider's announced retirement date. A same-day or retroactive date requires the mapping to be unable to serve any live request today. A rejected parameter, a missing capability, or flaky quality is a metadata fix (`jsonOutput`, `vision`, `reasoningEfforts`, `supportedToolChoices`, `stability: "unstable"`, `test: "skip"`) or a gateway fix; leave the mapping active and say so in the PR.
+- Set `deactivatedAt` at least 7 days out for a mapping that still serves live requests, or on the provider's announced retirement date. A same-day or retroactive date requires the mapping to be unable to serve any live request today, or to now serve a different model: when the upstream retires the model or repoints its `externalId` (an alias moved to a new snapshot), deactivate the old mapping on that date and route traffic to a new model entry. Move any virtual alias (`aliasesAreVirtual`, e.g. `-latest`) to the new entry in the same change. A rejected parameter, a missing capability, or flaky quality is a metadata fix (`jsonOutput`, `vision`, `reasoningEfforts`, `supportedToolChoices`, `stability: "unstable"`, `test: "skip"`) or a gateway fix; leave the mapping active and say so in the PR.
 - Write per-token prices (`inputPrice`, `outputPrice`, `cachedInputPrice`, …) in `e-6` notation so the coefficient reads as USD per million tokens (`"1.4e-6"`). `requestPrice` (flat USD per request) and `perSecondPrice` are exempt.
 - One model definition has at most one mapping per `providerId`; regional variants go in that mapping's `regions` array. Lookups key on `(providerId, region)`, so a second same-provider mapping silently resolves to the first and bills at its prices. A distinct upstream deployment (e.g. a priority router with its own `externalId` and pricing) gets its own model entry and `id`.
 - A mapping with both `peakPricing` and `regions` gives every region with its own rates its own full `peakPricing` block; flat overrides alone inherit the base peak tiers.
@@ -142,6 +142,11 @@ Probe the deployment. The same model differs between providers, and an
   when the model's retention differs (Fable on Bedrock needs `aws_review`).
 - `releasedAt`, plus an `output` entry per capability flag — both enforced by
   `model-metadata.spec.ts`.
+- `openWeights: true` (model level) — only when the creator publishes the
+  weights for download; cite the release in the PR. Leave it unset on hosted
+  speed tiers and routers of an open model, and on any variant whose own
+  weights are not published. It drives the
+  `/rankings` open-weight filter.
 
 Follow the comment rule in [Catalogue rules](#catalogue-rules).
 
@@ -218,6 +223,26 @@ Image and video are the one docs exception to never enumerating models: update
 
 - Azure mapping or deployment limits: read `references/azure.md`.
 - Alibaba mapping, 401s or regional keys: read `references/alibaba.md`.
+
+## Inference locations
+
+Every `regionConfig` region needs an entry in `REGION_INFERENCE_LOCATIONS`
+(`packages/models/src/inference-location.ts`); an `eu` entry cites the
+provider's own docs. A region is `eu` only if inference cannot leave the EU: UK
+and Switzerland are `uk` and `ch`. The one exception is EEA-only residency
+(Norway, Iceland, Liechtenstein apply the GDPR directly), accepted for Mistral;
+say so in the entry's comment and in `eu-endpoint.mdx`. A provider without a `regionConfig` that
+runs every request in one place, whatever the key, goes in
+`PROVIDER_INFERENCE_LOCATIONS`; unlisted providers, and listed providers'
+mappings that carry a region (Airside listings), are `global`. An `eu` entry here also passes the
+provider's default base URL host in `eu-residency.ts`, and only that host.
+
+- Bedrock `eu` profile: destinations differ per model. Before adding an `eu`
+  region, check the model card's "Geo: EU" table: the eu-central-1 source row
+  must list EU regions only. Then add the model to the verified list in
+  `inference-location.spec.ts`.
+- Alibaba `eu-frankfurt` is EU only when the Frankfurt workspace uses the EU
+  service deployment scope; the Global scope can run anywhere.
 
 ## 7. Verify
 

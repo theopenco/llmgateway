@@ -9,6 +9,12 @@ import { lintMigrationSql, type LintFinding } from "./migration-sql.js";
  */
 export const MIGRATION_LINT_SINCE = "20261020000000";
 
+/**
+ * From here on every CREATE INDEX needs IF NOT EXISTS, not only those on
+ * existing tables. Earlier migrations already ran in production.
+ */
+export const INDEX_IF_NOT_EXISTS_SINCE = "20261209120000";
+
 export interface MigrationLintResult {
 	migration: string;
 	findings: LintFinding[];
@@ -26,6 +32,7 @@ export function lintMigrationsFolder(
 			migration: name,
 			findings: lintMigrationSql(
 				readFileSync(join(migrationsFolder, name, "migration.sql"), "utf8"),
+				{ allIndexes: name.slice(0, 14) >= INDEX_IF_NOT_EXISTS_SINCE },
 			),
 		}))
 		.filter((result) => result.findings.length > 0);

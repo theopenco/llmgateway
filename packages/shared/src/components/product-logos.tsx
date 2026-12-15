@@ -50,10 +50,23 @@ export function AirsideLogo(props: SVGProps<SVGSVGElement>) {
 			aria-hidden="true"
 			{...props}
 		>
-			<rect width="32" height="32" rx="7" className="fill-foreground" />
-			<circle cx="16" cy="16" r="3" className="fill-background" />
+			<rect
+				width="32"
+				height="32"
+				rx="7"
+				fill="currentColor"
+				className="fill-foreground"
+			/>
+			<circle
+				cx="16"
+				cy="16"
+				r="3"
+				fill="#161824"
+				className="fill-background"
+			/>
 			<path
 				d="M16 16 L28 10 L28 22 Z"
+				fill="#161824"
 				className="fill-background"
 				opacity="0.55"
 			/>
@@ -61,6 +74,7 @@ export function AirsideLogo(props: SVGProps<SVGSVGElement>) {
 				cx="16"
 				cy="16"
 				r="8.5"
+				stroke="#161824"
 				className="stroke-background"
 				strokeWidth="1.5"
 				strokeDasharray="3 4"

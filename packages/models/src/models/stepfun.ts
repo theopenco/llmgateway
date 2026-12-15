@@ -35,6 +35,7 @@ export const stepfunModels = [
 		description:
 			"StepFun's multimodal reasoning preview model with a 1M-token context window, structured output, and function calling.",
 		family: "stepfun",
+		openWeights: true,
 		releasedAt: new Date("2026-09-23"),
 		providers: [
 			{
@@ -62,8 +63,9 @@ export const stepfunModels = [
 		id: "step-3.7-flash",
 		name: "Step 3.7 Flash",
 		description:
-			"StepFun's high-efficiency multimodal MoE model (196B language backbone, ~11B active) with native image and video understanding.",
+			"StepFun's high-efficiency multimodal MoE model (196B language backbone, ~11B active) with native image understanding.",
 		family: "stepfun",
+		openWeights: true,
 		releasedAt: new Date("2026-05-28"),
 		providers: [
 			{

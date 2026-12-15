@@ -47,3 +47,35 @@ export function isInAlertAudience(
 			return isOrganizationAdmin(role) || isProjectScopedRole(role);
 	}
 }
+
+/** Authority recorded when an API key is deactivated (`api_key.deactivated_by_role`). */
+export type ApiKeyDeactivatorRole = "admin" | "project_admin";
+
+/**
+ * Authority a member's deactivation records: organization owners/admins lock
+ * the key to their level, project admins to theirs. Developers record none, so
+ * any member who can manage the key may undo it.
+ */
+export function apiKeyDeactivatorRole(
+	role: string | undefined,
+): ApiKeyDeactivatorRole | null {
+	if (isOrganizationAdmin(role)) {
+		return "admin";
+	}
+	return role === "project_admin" ? "project_admin" : null;
+}
+
+/** Whether a member with `role` may reactivate a key deactivated at `deactivatedByRole`. */
+export function canReactivateApiKey(
+	role: string | undefined,
+	deactivatedByRole: ApiKeyDeactivatorRole | null,
+): boolean {
+	switch (deactivatedByRole) {
+		case "admin":
+			return isOrganizationAdmin(role);
+		case "project_admin":
+			return canManageProject(role);
+		case null:
+			return true;
+	}
+}

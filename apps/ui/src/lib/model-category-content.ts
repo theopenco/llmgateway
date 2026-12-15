@@ -226,7 +226,7 @@ export const modelCategoryContent = {
 		subheading:
 			"Models that read decompiler output, trace native code, and drive Ghidra, Hopper, and IDA through MCP — compared by price, context window, and tool support",
 		intro: [
-			"Reverse engineering with an AI agent is now a mainstream workflow: tools like REA (Reverse Engineer Anything, 380K+ GitHub stars) give Claude Code, Codex, Cursor, OpenCode, and Qwen Code an MCP server that inspects native binaries, Electron and JavaScript apps, .NET assemblies, firmware, and Unity IL2CPP metadata, with Ghidra, Hopper, or IDA doing the heavy lifting. The model's job is to read pseudocode and strings, name functions, follow cross-references, and turn evidence into an explanation or a working reimplementation. That takes strong code reasoning, a long context window for decompiler output, and reliable tool calling.",
+			"Reverse engineering with an AI agent is now a mainstream workflow: tools like REA (Reverse Engineer Anything, 380K+ GitHub stars) give Claude Code, Codex, Grok Build, OpenCode, and Qwen Code an MCP server that inspects native binaries, Electron and JavaScript apps, .NET assemblies, firmware, and Unity IL2CPP metadata, with Ghidra, Hopper, or IDA doing the heavy lifting. The model's job is to read pseudocode and strings, name functions, follow cross-references, and turn evidence into an explanation or a working reimplementation. That takes strong code reasoning, a long context window for decompiler output, and reliable tool calling.",
 			"It also takes a model that does not stop halfway. Since October 21, 2026, users have reported that Claude Opus 5.5 cuts off reverse-engineering requests mid-answer, and ChatGPT applies a similar refusal layer to decompilation and exploit questions. Models from DeepSeek, Moonshot (Kimi), Z.ai (GLM), Alibaba (Qwen), MiniMax, Xiaomi, and ByteDance have no such classifier, and several of them — DeepSeek V4 Pro, Kimi K3.1 Pro, GLM-5.2 — carry million-token windows that hold an entire Ghidra export. Every model on this page supports tool calling and is available through one OpenAI- and Anthropic-compatible endpoint, so you can point your existing agent at the gateway and keep the same REA setup.",
 		],
 		faqs: [
@@ -243,7 +243,7 @@ export const modelCategoryContent = {
 			{
 				question: "Can I use REA with these models?",
 				answer:
-					"Yes. REA (npx rea-agents setup) registers an MCP server with Claude Code, Codex, Cursor, Gemini CLI, OpenCode, Qwen Code, and other agents. Point that agent at LLM Gateway — https://api.llmgateway.io/v1 for OpenAI-compatible clients, or the Anthropic-compatible endpoint for Claude Code — with your gateway key and a model ID such as deepseek-v4-pro or kimi-k3.1-pro. REA's tools and skill stay the same; only the model behind the agent changes.",
+					"Yes. REA (npx rea-agents setup) registers an MCP server with Claude Code, Codex, Grok Build, Gemini CLI, OpenCode, Qwen Code, and other agents. Point that agent at LLM Gateway — https://api.llmgateway.io/v1 for OpenAI-compatible clients, or the Anthropic-compatible endpoint for Claude Code — with your gateway key and a model ID such as deepseek-v4-pro or kimi-k3.1-pro. REA's tools and skill stay the same; only the model behind the agent changes.",
 			},
 			{
 				question: "Is AI-assisted reverse engineering legal?",
@@ -420,6 +420,40 @@ export const modelCategoryContent = {
 				question: "How do I check whether a specific model is premium?",
 				answer:
 					"If it appears on this page, it's premium; otherwise it's standard. In the full models directory, premium models are marked with a gem icon, and the DevPass models directory offers a pricing-tier filter, since the distinction only affects DevPass fair-use limits. The classification is also documented in the model categories guide in our docs.",
+			},
+		],
+	},
+	eu: {
+		metaTitle: "EU-Hosted LLMs: Models With EU Inference Regions",
+		metaDescription:
+			"Every LLM with a provider deployment in an EU region, computed live from the LLM Gateway catalogue. Compare pricing and pin requests to an EU region through one API.",
+		heading: "EU-hosted LLMs",
+		subheading:
+			"Models with at least one provider deployment that runs inference in an EU region",
+		intro: [
+			"Data-residency requirements often come down to one question: where does the model actually run? This page lists every model that has at least one provider deployment in an EU region. It is computed from the live catalogue, so a model appears as soon as a provider adds an EU region and disappears when that deployment is retired.",
+			"A deployment counts as EU only when the provider places inference in an EU member-state region. UK and Swiss regions are not counted, and a deployment without a declared region is never treated as EU. Each model page shows where every one of its deployments runs.",
+		],
+		faqs: [
+			{
+				question: "What counts as an EU-hosted model?",
+				answer:
+					"A model is listed when at least one of its active provider deployments runs inference in an EU region, such as a cloud provider's Frankfurt, Ireland, Paris or Stockholm region, or an EU-only cross-region profile. UK and Swiss regions are not counted as EU, and deployments without a declared region never are.",
+			},
+			{
+				question: "Does every request to these models run in the EU?",
+				answer:
+					"No. A model listed here has an EU deployment, but default routing chooses among all of its providers and regions. To keep a request on an EU deployment, pin the provider and region in the model ID (provider/model:region) and send X-No-Fallback: true so the gateway never falls back to another region. That holds for managed, region-bound deployments. With your own Alibaba key, the workspace must also use a verified region-bound (not Global) deployment scope: X-No-Fallback stops gateway fallback but cannot limit where the provider runs inference within your workspace.",
+			},
+			{
+				question: "Is an EU-hosted model enough for GDPR?",
+				answer:
+					"Where inference runs is one part of data protection, not all of it. Request handling, logging and billing involve LLM Gateway itself, so review our privacy policy and sub-processors list alongside your own obligations.",
+			},
+			{
+				question: "How is this list kept up to date?",
+				answer:
+					"It is derived from each provider's region configuration in the LLM Gateway catalogue every time the page renders. There is no hand-picked list of models: each provider region is classified once, with the provider's own documentation as evidence.",
 			},
 		],
 	},

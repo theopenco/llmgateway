@@ -14,6 +14,7 @@ describe("isRecognizedCodingAgent", () => {
 		expect(isRecognizedCodingAgent("open-code")).toBe(true);
 		expect(isRecognizedCodingAgent("cline")).toBe(true);
 		expect(isRecognizedCodingAgent("cursor")).toBe(true);
+		expect(isRecognizedCodingAgent("grok-build")).toBe(true);
 		expect(isRecognizedCodingAgent("autohand")).toBe(true);
 		expect(isRecognizedCodingAgent("soulforge")).toBe(true);
 		expect(isRecognizedCodingAgent("empryo")).toBe(true);
@@ -88,6 +89,7 @@ describe("normalizeSourceToAgentId", () => {
 	it("returns the same value for canonical IDs", () => {
 		expect(normalizeSourceToAgentId("opencode")).toBe("opencode");
 		expect(normalizeSourceToAgentId("cursor")).toBe("cursor");
+		expect(normalizeSourceToAgentId("grok-build")).toBe("cursor");
 		expect(normalizeSourceToAgentId("claude.com/claude-code")).toBe(
 			"claude.com/claude-code",
 		);

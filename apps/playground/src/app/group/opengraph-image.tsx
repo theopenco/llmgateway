@@ -1,15 +1,16 @@
-import { loungeOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "Group chat — your AI council";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Lounge: One question. Many voices.";
 
-export default function GroupChatOgImage() {
-	return loungeOgImage({
+export default function Image() {
+	return socialCard({
+		brand: "lounge",
 		eyebrow: "Group chat",
-		title: "One topic. A council of minds.",
-		subtitle:
-			"Choose your models and let them debate: taking turns, challenging arguments, and bringing new perspectives to the table.",
-		path: "/group",
+		title: "One question.",
+		accent: "Many voices.",
 	});
 }

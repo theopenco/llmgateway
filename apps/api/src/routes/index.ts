@@ -68,6 +68,7 @@ import playground from "./playground.js";
 import projects from "./projects.js";
 import { prompts } from "./prompts.js";
 import { routingConfig } from "./routing-config.js";
+import { sharedSessions } from "./shared-sessions.js";
 import { skills } from "./skills.js";
 import { sso } from "./sso.js";
 import { subscriptions } from "./subscriptions.js";
@@ -143,6 +144,7 @@ routes.route("/keys", keysApi);
 routes.route("/keys", keysProvider);
 routes.route("/master-keys", masterKeys);
 routes.route("/projects", projects);
+routes.route("/projects", sharedSessions);
 routes.route("/playground", playground);
 
 routes.route("/orgs", organization);

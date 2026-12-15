@@ -1,11 +1,12 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
 import { allLegals } from "content-collections";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-
-// Satori cannot run at request time in production; prerender every slug.
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Legal";
 export const dynamicParams = false;
 
 export function generateStaticParams() {
@@ -19,10 +20,9 @@ export default async function LegalOgImage({
 }) {
 	const { slug } = await params;
 	const entry = allLegals.find((e) => e.slug === slug);
-	return ogImage({
+	return await socialCard({
 		eyebrow: "Legal",
-		title: entry?.title ?? "Legal & Policies",
-		subtitle:
-			entry?.description ?? "Legal information and policies for LLM Gateway.",
+		title: entry?.title ?? "Legal & policies",
+		art: "guides",
 	});
 }
