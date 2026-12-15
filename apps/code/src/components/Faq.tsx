@@ -276,7 +276,7 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 		{
 			question: "Does the weekly premium allowance reset when my plan renews?",
 			answer:
-				"Yes. Every monthly renewal starts all three fresh at once: your monthly usage, your weekly premium allowance (a fresh 7-day window starts at renewal), and your included Reset Passes. Unused monthly allowance is the one exception: it carries over, up to a cap. Between renewals the window is rolling — after expiry or a Reset Pass, the next premium request billed to the plan starts a fresh seven-day window. There's no reset schedule to manage — neither the weekly window nor unused included passes carry into the next cycle. Purchased Reset Passes are separate: they persist until redeemed.",
+				"Yes. Every monthly renewal starts all three fresh at once: your monthly usage, your weekly premium allowance (a fresh 7-day window starts at renewal), and your included Reset Passes. Unused monthly allowance is the one exception: it carries over, up to a cap. After a window expires, the next plan-funded request can start another seven days, even on a standard model. After a Reset Pass, the window starts with the next premium usage charged to the plan. There's no reset schedule to manage — neither the weekly window nor unused included passes carry into the next cycle. Purchased Reset Passes are separate: they persist until redeemed.",
 			content: (
 				<>
 					<p>
@@ -286,10 +286,10 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 						allowance is the one exception: it carries over, up to a cap.
 					</p>
 					<p className="mt-3">
-						Between renewals, after a window expires or you redeem a Reset Pass,
-						the next premium request billed to the plan starts a fresh seven-day
-						window. There&apos;s no reset schedule to manage — neither the
-						weekly window nor unused included passes carry into the next cycle.
+						After a window expires, the next plan-funded request can start
+						another seven days, even on a standard model. After a Reset Pass,
+						the window starts with the next premium usage charged to the plan.
+						Neither the weekly window nor unused included passes carry over.
 						Purchased Reset Passes are separate: they persist until redeemed.
 						See{" "}
 						<Link

@@ -28,7 +28,7 @@ Open [Voice](https://lounge.llmgateway.io/realtime) to talk to a model or turn l
 1. Open **Voice**, select **Transcribe**, and choose a transcription model.
 2. Under **Turns**, choose how to finish each segment. **Server VAD** detects pauses automatically. **Manual** lets you decide when to send a turn. Some models support only Manual.
 3. Choose **Start transcribing** and allow microphone access. In Manual mode, select **Commit turn** after speaking to finalize the audio since your last commit. Each finished turn is transcribed and billed.
-4. **Mute** pauses microphone input without ending the session. In a live Manual session, **Stop** releases the microphone, submits any unfinished turn, and waits up to five seconds for pending text. Choose **Stop** again to end the wait early. If the connection closes or the wait expires, the last segment may be incomplete.
+4. **Mute** pauses microphone input without ending the session. In a live Manual session, **Stop** releases the microphone, tries to submit pending audio, and waits up to five seconds for text. Select **Stop** again to end the wait early. The last segment may be incomplete, especially if you speak again while a previous commit is still being acknowledged.
 5. After stopping, choose **Copy transcript** before leaving. Live transcriptions are not saved to call history.
 
 <ThemedImage

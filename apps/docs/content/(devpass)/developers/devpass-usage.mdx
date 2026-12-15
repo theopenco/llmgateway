@@ -74,19 +74,21 @@ The pacing window starts with the first request that draws on the plan
 allowance and lasts 24 hours; it covers every model. When it expires, the
 endpoint returns `"0.00"` for `devPlanDailyCreditsUsed` and `null` for
 `devPlanDayResetsAt`; the full daily share is available again, and the next
-request starts a new window.
+request charged to the plan starts a new window.
 
 ## Weekly window behavior
 
-The premium window starts with the first premium-model request and lasts seven
-days. When it expires, the endpoint returns `"0.00"` for
-`devPlanPremiumCreditsUsed` and `null` for `devPlanPremiumWeekResetsAt`; the
-full weekly allowance is already available, and the next premium request starts
-a new window.
+The premium window lasts seven days. Renewal starts a new window. When a
+window expires, the endpoint returns `"0.00"` for `devPlanPremiumCreditsUsed`
+and `null` for `devPlanPremiumWeekResetsAt`. The next request charged to the
+plan can start another window, even on a standard model.
 
-Pay-as-you-go keys return `"none"` for `devPlan` and zero for every DevPass
-field. This lets one integration support both key types without a separate
-account lookup.
+A [Reset Pass](/learn/reset-passes) clears the window. In that case, the next
+premium usage charged to the plan starts the new window. Requests paid entirely
+from pay-as-you-go credits do not start a window.
+
+For keys without a DevPass plan, `devPlan` is `"none"`, the credit and limit
+fields are `"0"`, and both reset timestamps are `null`.
 
 The endpoint remains readable when the key has exceeded its own usage limit,
 so an integration can explain why requests stopped. Invalid or inactive keys

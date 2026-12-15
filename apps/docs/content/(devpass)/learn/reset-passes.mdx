@@ -7,7 +7,7 @@ icon: Stamp
 import { Callout } from "fumadocs-ui/components/callout";
 import { ThemedImage } from "@/components/themed-image";
 
-DevPass plans include a [weekly fair-use allowance](/learn/model-categories) for premium frontier models. A **Reset Pass** restores that full allowance the moment you redeem it — no waiting for the rolling 7-day window — and a fresh window starts the next time premium usage draws from your plan allowance. The pass card lives on the DevPass dashboard directly under the premium allowance meter, styled as a stamped visa extension: each pass you hold appears as a stamp.
+DevPass plans include a [weekly fair-use allowance](/learn/model-categories) for premium frontier models. A **Reset Pass** restores that full allowance the moment you redeem it — no waiting for the 7-day window to end — and a fresh window starts the next time premium usage draws from your plan allowance. The pass card lives on the DevPass dashboard directly under the premium allowance meter, styled as a stamped visa extension: each pass you hold appears as a stamp.
 
 <ThemedImage
 	alt="DevPass usage page with the premium allowance meter and the Reset Pass visa-extension card holding an included and a purchased pass"
@@ -61,9 +61,9 @@ The weekly window does not carry over between billing cycles — every monthly r
 
 An immediate tier upgrade restarts your billing cycle and performs the same full reset.
 
-Between renewals, a new 7-day window starts when premium usage next draws from the plan allowance after expiry or redemption. Requests billed entirely to [pay-as-you-go overflow](/learn/payg-overflow) do not start a window.
+Between renewals, a window that expires normally can restart on the next plan-funded request, even on a standard model. Redeeming a pass clears the window start instead, so the next 7 days begin only when premium usage draws from the plan. Requests paid entirely from [pay-as-you-go overflow](/learn/payg-overflow) do not start a window.
 
-In practice, a 30-day cycle of steady premium usage fits about five weekly windows (starting around days 0, 7, 14, 21, and 28) before any passes. On Max, whose weekly cap is 15% of the monthly allowance, those five windows plus the two included passes already unlock more than the entire monthly credit pool — so even spending exclusively on premium models needs no front-loaded pass redemptions or timing strategy. Redeem when you actually hit the cap. (The [daily pacing allowance](/learn/model-categories#daily-pacing-allowance-devpass-only) still applies; a pass resets the weekly window only.)
+For example, a 30-day cycle with steady usage can have windows starting on days 1, 8, 15, 22, and 29. On Max, each window covers up to 15% of the monthly allowance. The last window ends at renewal, even if seven days haven’t passed. A pass restores the weekly allowance, but neither the [daily cap](/learn/model-categories#daily-pacing-allowance-devpass-only) nor the monthly balance changes.
 
 If you hit the cap from a coding agent, the gateway's `402` response points here:
 

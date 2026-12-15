@@ -1636,7 +1636,8 @@ export function AllModels({
 				}
 				if (
 					(model.source === "custom" || mapping.status === "active") &&
-					isPublicDirectoryProvider(mapping.providerId)
+					(mapping.providerId === "llmgateway" ||
+						isPublicDirectoryProvider(mapping.providerId))
 				) {
 					ids.add(mapping.providerId);
 				}
@@ -1647,13 +1648,20 @@ export function AllModels({
 		}
 		return { totalModelCount, visibleProviderIds: ids };
 	}, [models, filters.status, filters.showDeactivated, filters.eligibleOnly]);
-	const visibleProviders = useMemo(
+	const selectableProviders = useMemo(
 		() =>
 			providers.filter(
 				(provider) =>
 					provider.status === "active" && visibleProviderIds.has(provider.id),
 			),
 		[providers, visibleProviderIds],
+	);
+	const visibleProviders = useMemo(
+		() =>
+			selectableProviders.filter((provider) =>
+				isPublicDirectoryProvider(provider.id),
+			),
+		[selectableProviders],
 	);
 
 	const modelsWithProviders: ModelWithProviders[] = useMemo(() => {
@@ -2781,7 +2789,7 @@ export function AllModels({
 							</SelectTrigger>
 							<SelectContent>
 								<SelectItem value="all">All providers</SelectItem>
-								{visibleProviders.map((provider) => {
+								{selectableProviders.map((provider) => {
 									const ProviderIcon = getProviderIcon(provider.id);
 									return (
 										<SelectItem

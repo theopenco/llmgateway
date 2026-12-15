@@ -140,7 +140,7 @@ const TURN_DETECTION_OPTIONS: {
 		value: "manual",
 		label: "Manual",
 		description:
-			"Use Commit turn to finish a segment while recording. Stop submits the final turn and waits up to five seconds for pending text.",
+			"Use Commit turn to finish a segment while recording. Stop tries to submit pending audio and waits up to five seconds for text.",
 	},
 ];
 
