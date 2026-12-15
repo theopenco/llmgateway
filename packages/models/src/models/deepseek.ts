@@ -1943,8 +1943,6 @@ export const deepseekModels = [
 	},
 	{
 		id: "deepseek-v4.1-flash-1017",
-		aliases: ["deepseek-v4.1-flash-latest"],
-		aliasesAreVirtual: true,
 		name: "DeepSeek V4.1 Flash 1017",
 		description:
 			"DeepSeek's October 2026 update of V4.1 Flash, with native vision, 1M context, and reasoning.",
@@ -2408,6 +2406,8 @@ export const deepseekModels = [
 	},
 	{
 		id: "deepseek-v4.1-flash-1214",
+		aliases: ["deepseek-v4.1-flash-latest"],
+		aliasesAreVirtual: true,
 		name: "DeepSeek V4.1 Flash 1214",
 		description:
 			"DeepSeek's December 2026 update of V4.1 Flash, with stronger long-horizon agent and computer-use capabilities, native vision, 1M context, and reasoning.",
