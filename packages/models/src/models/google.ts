@@ -4187,6 +4187,7 @@ export const googleModels = [
 			{
 				providerId: "google-ai-studio",
 				externalId: "gemini-decision-2",
+				supportedParameters: ["input", "questions"],
 				inputPrice: "0.1e-6",
 				outputPrice: "0",
 				contextSize: 262144,

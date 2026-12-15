@@ -942,10 +942,8 @@ export async function handleDecisionRequest(
 						headers: {
 							"Content-Type": "application/json",
 							...upstreamRequest.headers,
-							...(wireFormat === "gemini"
-								? { "x-goog-api-key": attempt.usedToken }
-								: {}),
 							...getProviderHeaders(providerId, attempt.usedToken, {
+								decisionWireFormat: wireFormat,
 								requestId,
 								clientRequestId: upstreamClientRequestId,
 							}),

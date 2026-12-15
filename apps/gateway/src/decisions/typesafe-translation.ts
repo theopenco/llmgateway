@@ -2,6 +2,10 @@ import { randomUUID } from "node:crypto";
 
 import { HTTPException } from "hono/http-exception";
 
+import { fromKeyedAnswers, toKeyedQuestion } from "@llmgateway/actions";
+
+import type { DecisionQuestion } from "@llmgateway/actions";
+
 /**
  * Translation between the OpenAI-compatible `/v1/decisions` wire format and
  * TypeSafe's `/v1/systemone`, so Jev can be served on `/v1/decisions`.
@@ -27,23 +31,6 @@ export interface DecisionInputMessage {
 }
 
 export type DecisionInput = string | DecisionInputMessage[];
-
-export type DecisionChoiceValue = string | boolean;
-
-export type DecisionQuestion =
-	| { type: "predicate"; name?: string; instructions: string }
-	| {
-			type: "choice";
-			name?: string;
-			instructions: string;
-			choices: { value: DecisionChoiceValue; description?: string }[];
-	  }
-	| {
-			type: "score";
-			name?: string;
-			instructions: string;
-			levels: { label: string; description?: string }[];
-	  };
 
 export interface DecisionRequestBody {
 	model: string;
@@ -403,66 +390,6 @@ function questionKeys(questions: DecisionQuestion[]): string[] {
 /** System One rates a score question across two to ten levels. */
 const MAX_SYSTEM_ONE_SCORE_LEVELS = 10;
 
-/** Reads an own property only, so inherited names never resolve. */
-function ownValue(record: Record<string, unknown>, key: string): unknown {
-	return Object.hasOwn(record, key) ? record[key] : undefined;
-}
-
-function choiceKey(value: DecisionChoiceValue): string {
-	return String(value);
-}
-
-export function toKeyedQuestion(
-	question: DecisionQuestion,
-	format: "system-one" | "gemini",
-) {
-	switch (question.type) {
-		case "predicate":
-			return { type: "noul", instructions: question.instructions };
-		case "choice": {
-			const seen = new Set<string>();
-			const entries: [string, string | null][] = [];
-			for (const choice of question.choices) {
-				const key = choiceKey(choice.value);
-				if (seen.has(key)) {
-					throw badRequest(
-						`Choice values must be unique as text for this model: ${key}`,
-					);
-				}
-				seen.add(key);
-				entries.push([
-					key,
-					choice.description ?? (format === "gemini" ? "" : null),
-				]);
-			}
-			// fromEntries defines own properties, so values such as "__proto__"
-			// or "constructor" survive as ordinary keys.
-			return {
-				type: "choice",
-				instructions: question.instructions,
-				criteria: Object.fromEntries(entries),
-			};
-		}
-		case "score": {
-			const maxLevels = format === "gemini" ? 255 : MAX_SYSTEM_ONE_SCORE_LEVELS;
-			if (question.levels.length > maxLevels) {
-				throw badRequest(
-					`This model accepts at most ${maxLevels} score levels per question`,
-				);
-			}
-			return {
-				type: "score",
-				instructions: question.instructions,
-				criteria: question.levels.map((level) =>
-					level.description
-						? `${level.label}: ${level.description}`
-						: level.label,
-				),
-			};
-		}
-	}
-}
-
 /**
  * Builds the TypeSafe `/v1/systemone` body for an OpenAI-shaped request.
  * `imageRefs` holds the reference of each image part, from
@@ -485,6 +412,16 @@ export function toTypeSafeRequest(
 			`Expected ${imageCount} image references, got ${imageRefs.length}`,
 		);
 	}
+	if (
+		request.questions.some(
+			(q) =>
+				q.type === "score" && q.levels.length > MAX_SYSTEM_ONE_SCORE_LEVELS,
+		)
+	) {
+		throw badRequest(
+			`This model accepts at most ${MAX_SYSTEM_ONE_SCORE_LEVELS} score levels per question`,
+		);
+	}
 	const keys = questionKeys(request.questions);
 	return {
 		model: upstreamModel,
@@ -504,80 +441,6 @@ function asRecord(value: unknown): Record<string, unknown> {
 		: {};
 }
 
-function toDecisionAnswer(
-	question: DecisionQuestion,
-	answer: Record<string, unknown>,
-): Record<string, unknown> {
-	const name = question.name ?? null;
-	const probabilities = asRecord(answer.probabilities);
-	switch (question.type) {
-		case "predicate":
-			if (answer.type !== "noul" || typeof answer.noul !== "number") {
-				break;
-			}
-			return {
-				type: "predicate",
-				name,
-				probability: answer.noul,
-				...(typeof answer.confidence === "number"
-					? { confidence: answer.confidence }
-					: {}),
-			};
-		case "choice": {
-			if (answer.type !== "choice" || typeof answer.choice !== "string") {
-				break;
-			}
-			const chosen = question.choices.find(
-				(choice) => choiceKey(choice.value) === answer.choice,
-			);
-			if (!chosen) {
-				break;
-			}
-			return {
-				type: "choice",
-				name,
-				choice: chosen.value,
-				probabilities: question.choices.map((choice) => ({
-					value: choice.value,
-					probability: Number(
-						ownValue(probabilities, choiceKey(choice.value)) ?? 0,
-					),
-				})),
-				confidence: answer.confidence,
-			};
-		}
-		case "score":
-			if (answer.type !== "score" || typeof answer.score !== "number") {
-				break;
-			}
-			return {
-				type: "score",
-				name,
-				score: answer.score,
-				probabilities: question.levels.map((level, index) => ({
-					value: index,
-					label: level.label,
-					probability: Number(ownValue(probabilities, String(index)) ?? 0),
-				})),
-				confidence: answer.confidence,
-			};
-	}
-	// TypeSafe has no refusal type; a missing or malformed answer is surfaced
-	// the way OpenAI reports a question it declined.
-	return { type: "refusal", name };
-}
-
-export function fromKeyedAnswers(
-	value: unknown,
-	questions: DecisionQuestion[],
-	keys: string[],
-) {
-	const answers = asRecord(value);
-	return questions.map((question, index) =>
-		toDecisionAnswer(question, asRecord(ownValue(answers, keys[index]))),
-	);
-}
-
 /** Converts a TypeSafe response into an OpenAI decision object. */
 export function fromTypeSafeResponse(
 	upstream: Record<string, unknown>,
@@ -593,7 +456,12 @@ export function fromTypeSafeResponse(
 		typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
 	return {
 		model: responseModel,
-		answers: fromKeyedAnswers(upstream.answers, request.questions, keys),
+		answers: fromKeyedAnswers(
+			upstream.answers,
+			request.questions,
+			keys,
+			"system-one",
+		),
 		usage: {
 			input_tokens: inputTokens,
 			input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },

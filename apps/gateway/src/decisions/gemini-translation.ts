@@ -1,24 +1,18 @@
 import { HTTPException } from "hono/http-exception";
 
-import { parseFileDataUrl } from "@llmgateway/actions";
+import { parseFileDataUrl, toGeminiQuestions } from "@llmgateway/actions";
 
 import { loadDecisionImage } from "./load-decision-image.js";
-import { fromKeyedAnswers, toKeyedQuestion } from "./typesafe-translation.js";
 
 import type { DecisionUpstreamRequest } from "./handle-decision-request.js";
 import type {
 	DecisionInputPart,
-	DecisionQuestion,
 	DecisionRequestBody,
 } from "./typesafe-translation.js";
 
 const MAX_IMAGES = 16;
 const MAX_IMAGE_MB = 16;
 const MAX_MEDIA_BYTES = 50_000_000;
-
-function questionId(index: number) {
-	return `q${index}`;
-}
 
 function fileBlock(fileData: string) {
 	const file = parseFileDataUrl(fileData);
@@ -48,12 +42,14 @@ export function toGeminiDecisionRequest(
 			message: "Gemini accepts at most 1,000 questions per request.",
 		});
 	}
-	const questions = Object.fromEntries(
-		request.questions.map((question, index) => [
-			questionId(index),
-			toKeyedQuestion(question, "gemini"),
-		]),
-	);
+	if (
+		request.questions.some((q) => q.type === "score" && q.levels.length > 255)
+	) {
+		throw new HTTPException(400, {
+			message: "Gemini accepts at most 255 score levels per question.",
+		});
+	}
+	const questions = toGeminiQuestions(request.questions);
 	if (typeof request.input === "string") {
 		return { body: { model, input: request.input, questions } };
 	}
@@ -125,15 +121,4 @@ export function toGeminiDecisionRequest(
 			return { input };
 		},
 	};
-}
-
-export function fromGeminiAnswers(
-	answers: unknown,
-	questions: DecisionQuestion[],
-) {
-	return fromKeyedAnswers(
-		answers,
-		questions,
-		questions.map((_, index) => questionId(index)),
-	);
 }

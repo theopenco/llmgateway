@@ -183,6 +183,10 @@ describe("Models API", () => {
 				"video",
 			]);
 			expect(model?.architecture.output_modalities).toEqual(["decision"]);
+			expect(model?.supported_parameters).toEqual(["input", "questions"]);
+			expect(model?.providers[0].supported_parameters).toEqual(
+				model?.supported_parameters,
+			);
 			expect(model?.providers[0]).toMatchObject({
 				document: true,
 				streaming: false,

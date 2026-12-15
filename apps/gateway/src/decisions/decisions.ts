@@ -8,15 +8,14 @@ import {
 import { usageCostSchema } from "@/lib/usage-cost.js";
 
 import {
+	fromGeminiAnswers,
 	getDecisionsUpstreamPath,
 	type DecisionWireFormat,
+	geminiDecisionInputTokens,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 
-import {
-	fromGeminiAnswers,
-	toGeminiDecisionRequest,
-} from "./gemini-translation.js";
+import { toGeminiDecisionRequest } from "./gemini-translation.js";
 import { handleDecisionRequest } from "./handle-decision-request.js";
 import { loadDecisionImage } from "./load-decision-image.js";
 import {
@@ -229,8 +228,7 @@ function readUsage(
 			: {};
 	if (wireFormat === "gemini") {
 		return {
-			inputTokens:
-				tokenCount(usage.total_input_tokens) ?? tokenCount(usage.total_tokens),
+			inputTokens: geminiDecisionInputTokens(usage),
 			outputTokens: 0,
 		};
 	}

@@ -201,6 +201,44 @@ describe("decisions", () => {
 		expect(log?.upstreamRequest).not.toHaveProperty("safety_identifier");
 	});
 
+	test("Gemini Decision keeps boolean and string choices distinct in both directions", async () => {
+		await seedApiKey("mixed-values");
+		await seedProviderKey("mixed-values", "google-ai-studio");
+		const choices = [
+			{ value: true, description: "Boolean" },
+			{ value: "true", description: "String" },
+			{ value: "c0" },
+		];
+		const res = await postDecision("mixed-values", {
+			model: "google-ai-studio/gemini-decision-2",
+			input: "true",
+			questions: [
+				QUESTIONS[1],
+				{ type: "choice", name: "kind", instructions: "Which type?", choices },
+			],
+		});
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.answers[1]).toMatchObject({
+			type: "choice",
+			name: "kind",
+			choice: "true",
+			probabilities: [
+				{ value: true, probability: 0.1 },
+				{ value: "true", probability: 0.7 },
+				{ value: "c0", probability: 0.2 },
+			],
+		});
+		const [log] = await waitForLogs(1);
+		expect(log.upstreamRequest).toMatchObject({
+			questions: {
+				q1: {
+					criteria: { c0: "true: Boolean", c1: '"true": String', c2: '"c0"' },
+				},
+			},
+		});
+	});
+
 	test("/v1/decisions translates Gemini questions and mixed media and bills total input once", async () => {
 		await seedApiKey("gemini");
 		await seedProviderKey("gemini", "google-ai-studio");
