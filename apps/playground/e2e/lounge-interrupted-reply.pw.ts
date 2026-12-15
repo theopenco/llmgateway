@@ -170,6 +170,10 @@ test("a synced draft waits for the slowest comparison panel", async ({
 	page,
 }) => {
 	await page.goto("/?orgId=test-org-id&model=auto,auto&compare=1");
+	// Sending needs the signed-in user, who loads after the page does.
+	await expect(
+		page.getByRole("button", { name: /admin@example\.com/ }),
+	).toBeVisible();
 	const prompts: string[] = [];
 	const held = Promise.withResolvers<string>();
 	await page.route("**/api/chat", async (route) => {
