@@ -114,6 +114,7 @@ vi.mock("@llmgateway/actions", () => ({
 	managedCredentialOptions: vi.fn(),
 	providerKeyLabel: vi.fn(),
 	readProviderKey: vi.fn(() => "byok-test-key"),
+	trimTrailingSlashes: vi.fn((url: string | undefined) => url),
 }));
 vi.mock("@llmgateway/db", () => ({ shortid: vi.fn(() => "log-id") }));
 vi.mock("@llmgateway/logger", () => ({
