@@ -1095,7 +1095,581 @@ describe("fallback and error status code handling", () => {
 		});
 	});
 
+	describe("provider measurements", () => {
+		afterEach(() => vi.restoreAllMocks());
+
+		function complete(
+			upstream: Response,
+			options: Record<string, unknown> = {},
+		) {
+			vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(upstream);
+			return app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"X-No-Fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "openai/gpt-4o-mini",
+					messages: [{ role: "user", content: "Say hello" }],
+					...options,
+				}),
+			});
+		}
+
+		function chunk(
+			delta: Record<string, string>,
+			reason: string | null = null,
+			index = 0,
+		) {
+			return `data: ${JSON.stringify({ id: "chatcmpl-test", object: "chat.completion.chunk", choices: [{ index, delta, finish_reason: reason }] })}\n\n`;
+		}
+
+		test.each(["glm-4.7", "aws-bedrock/kimi-k3"])(
+			"a slow reader does not delay provider content or reasoning timestamps on %s",
+			async (model) => {
+				if (model.startsWith("aws-bedrock/")) {
+					await setupKeys("aws-bedrock");
+				} else {
+					await setupMultiProviderKeys();
+				}
+				const chunks = [
+					chunk({ role: "assistant" }),
+					chunk({ reasoning: "Thinking" }),
+					chunk({ content: "Hi" }) + chunk({}, "stop") + "data: [DONE]\n\n",
+				];
+				let delivered = false;
+				const upstream = new Response(
+					new ReadableStream({
+						pull(controller) {
+							const next = chunks.shift();
+							if (next) {
+								controller.enqueue(new TextEncoder().encode(next));
+							} else {
+								controller.close();
+								delivered = true;
+							}
+						},
+					}),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+				const start = Date.now();
+				const response = await complete(upstream, {
+					model,
+					stream: true,
+				});
+				await vi.waitFor(() => expect(delivered).toBe(true));
+				const upstreamElapsed = Date.now() - start;
+				await new Promise((resolve) => setTimeout(resolve, 300));
+				expect(await response.text()).toContain("Hi");
+				const [entry] = await waitForLogs(1);
+				expect(entry.hasError).toBe(false);
+				expect(entry.timeToFirstReasoningToken).toBeLessThanOrEqual(
+					upstreamElapsed,
+				);
+				expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
+				expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+			},
+		);
+
+		test.each([
+			["abort", chunk({}, "abort", 1)],
+			["upstream_error", chunk({}, "upstream_error", 1)],
+			["normalized error", 'data: {"finish_reason":"error"}\n\n'],
+		])(
+			"a streamed %s is terminal before another choice stops",
+			async (_reason, failure) => {
+				await setupKeys();
+				const upstream = new Response(
+					chunk({ content: "partial" }) +
+						failure +
+						chunk({}, "stop") +
+						"data: [DONE]\n\n",
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+				const response = await complete(upstream, { stream: true, n: 2 });
+				const body = await response.text();
+				expect(body).toContain("partial");
+				expect(body).toContain("event: error");
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					canceled: false,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+			},
+		);
+
+		test.each(["error", "abort", "upstream_error"])(
+			"a buffered %s on a later choice fails the request, not choice zero",
+			async (reason) => {
+				await setupKeys();
+				const response = await complete(
+					Response.json({
+						usage: {
+							prompt_tokens: 10,
+							completion_tokens: 5,
+							total_tokens: 15,
+						},
+						choices: ["stop", reason].map((finish_reason, index) => ({
+							index,
+							message: { role: "assistant", content: "Hi" },
+							finish_reason,
+						})),
+					}),
+					{ n: 2 },
+				);
+				expect(await response.json()).toMatchObject({
+					choices: [{ finish_reason: "stop" }, { index: 1 }],
+					usage: { cost: 0, completion_tokens: 5 },
+				});
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+					errorDetails: { statusText: `finish_reason: ${reason}` },
+					completionTokens: "5",
+				});
+				expect(entry.routingMetadata?.routing?.at(-1)).toMatchObject({
+					succeeded: false,
+					logId: entry.id,
+				});
+			},
+		);
+
+		test("a policy event cannot clear an earlier choice failure", async () => {
+			await setupKeys();
+			const data =
+				chunk({ content: "partial" }) +
+				chunk({}, "abort", 0) +
+				'data: {"error":{"code":"content_filter","message":"failed safety check"}}\n\ndata: [DONE]\n\n';
+			const res = await complete(
+				new Response(data, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+				{ stream: true, n: 2 },
+			);
+			const body = await res.text();
+			expect(body.match(/event: error/g)).toHaveLength(1);
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			expect(body.indexOf("event: error")).toBeLessThan(body.indexOf("[DONE]"));
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		});
+
+		test.each(["error", "abort", "upstream_error"])(
+			"flat %s with usage cannot be hidden by a later stop",
+			async (reason) => {
+				await setupKeys();
+				const failure = {
+					finish_reason: reason,
+					usage: { prompt_tokens: 7, completion_tokens: 12, total_tokens: 19 },
+				};
+				const stream =
+					chunk({ content: "partial" }) +
+					`data: ${JSON.stringify(failure)}\n\n` +
+					chunk({}, "stop") +
+					"data: [DONE]\n\n";
+				const response = await complete(
+					new Response(stream, {
+						headers: { "Content-Type": "text/event-stream" },
+					}),
+					{ stream: true },
+				);
+				const body = await response.text();
+				expect(body).toContain("partial");
+				expect(body.match(/event: error/g)).toHaveLength(1);
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				expect(body.indexOf("event: error")).toBeLessThan(
+					body.indexOf("[DONE]"),
+				);
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+					completionTokens: "12",
+					totalTokens: "19",
+				});
+				expect(Number(entry.cost)).toBe(0);
+			},
+		);
+
+		test("a malformed event after a failed choice still emits one error and DONE", async () => {
+			await setupKeys();
+			const body =
+				chunk({ content: "partial" }) +
+				chunk({}, "abort", 0) +
+				'data: {"broken":}\n\ndata: [DONE]\n\n';
+			const res = await complete(
+				new Response(body, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+				{ stream: true, n: 2 },
+			);
+			const text = await res.text();
+			expect(text.match(/event: error/g)).toHaveLength(1);
+			expect(text.match(/\[DONE\]/g)).toHaveLength(1);
+			expect(text.indexOf("event: error")).toBeLessThan(text.indexOf("[DONE]"));
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+		});
+
+		test.each([
+			{ count: 37, includeId: true },
+			{ count: 37, includeId: false },
+			{ count: 0, includeId: true },
+		])(
+			"a failed choice preserves later sibling output and terminal usage ($count, ID: $includeId)",
+			async ({ count, includeId }) => {
+				await setupKeys();
+				const frames = [
+					chunk({ content: "first" }),
+					chunk({}, "abort", 0),
+					chunk({ content: "discarded" }, null, 0),
+					includeId
+						? chunk({ content: "later" }, null, 1)
+						: 'data: {"choices":[{"index":1,"delta":{"content":"later"}}]}\n\n',
+					chunk({}, "stop", 1),
+					`data: {"id":"usage","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":${count},"total_tokens":${12 + count}}}\n\n`,
+					"data: [DONE]\n\n",
+				];
+				const response = await complete(
+					new Response(
+						new ReadableStream({
+							start(controller) {
+								for (const frame of frames) {
+									controller.enqueue(new TextEncoder().encode(frame));
+								}
+								controller.close();
+							},
+						}),
+						{ headers: { "Content-Type": "text/event-stream" } },
+					),
+					{ stream: true, n: 2 },
+				);
+				const body = await response.text();
+				expect(body).toContain("later");
+				expect(body).toContain(`"completion_tokens":${count}`);
+				expect(body).not.toContain("discarded");
+				expect(body.match(/event: error/g)).toHaveLength(1);
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				expect(body.indexOf("later")).toBeLessThan(
+					body.indexOf("event: error"),
+				);
+				expect(body.indexOf("event: error")).toBeLessThan(
+					body.indexOf("[DONE]"),
+				);
+				const logs = await waitForLogs(1);
+				expect(logs).toHaveLength(1);
+				expect(logs[0]).toMatchObject({
+					content: "firstlater",
+					promptTokens: "12",
+					completionTokens: String(count),
+					totalTokens: String(12 + count),
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(Number(logs[0].cost)).toBe(0);
+			},
+		);
+
+		test("a failed choice preserves sibling deltas in the same frame", async () => {
+			await setupKeys();
+			const frame = {
+				id: "chatcmpl-mixed",
+				object: "chat.completion.chunk",
+				choices: [
+					{ index: 0, delta: { content: "discarded" }, finish_reason: "abort" },
+					{ index: 1, delta: { content: "sibling" }, finish_reason: "stop" },
+				],
+			};
+			const response = await complete(
+				new Response(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+				{ stream: true, n: 2 },
+			);
+			const body = await response.text();
+			expect(body).toContain('"index":1');
+			expect(body).toContain("sibling");
+			expect(body).not.toContain("discarded");
+			expect(body).toContain("event: error");
+			expect(body.indexOf("sibling")).toBeLessThan(
+				body.indexOf("event: error"),
+			);
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				content: "sibling",
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+		});
+
+		test.each([
+			{
+				type: "response.failed",
+				response: {
+					error: { type: "server_error", message: "Capacity exceeded" },
+				},
+			},
+			{ type: "error", code: "server_error", message: "Capacity exceeded" },
+			{ type: "error", code: "server_error", message: "failed safety check" },
+		])("a midstream $type cannot be hidden by DONE", async (failed) => {
+			await setupKeys();
+			const response = await complete(
+				new Response(
+					chunk({ content: "partial" }) +
+						`data: ${JSON.stringify(failed)}\n\ndata: [DONE]\n\n`,
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
+				{ stream: true },
+			);
+			const body = await response.text();
+			expect(body).toContain("event: error");
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		});
+
+		test.each([
+			["openai", "openai/gpt-4o-mini"],
+			["anthropic", "anthropic/claude-opus-4-8"],
+			["google-ai-studio", "google-ai-studio/gemini-3.1-flash-lite"],
+		])(
+			"an HTTP 200 policy block is still content filtering on %s",
+			async (provider, model) => {
+				await setupKeys(provider);
+				const response = await complete(
+					Response.json({
+						error: {
+							code: "content_filter",
+							message: "Your request was rejected by the safety system",
+						},
+						usage: {
+							prompt_tokens: 100,
+							completion_tokens: 0,
+							total_tokens: 100,
+						},
+					}),
+					{ model },
+				);
+				expect(response.status).toBe(200);
+				expect(await response.json()).toMatchObject({
+					choices: [{ finish_reason: "content_filter" }],
+					usage: { prompt_tokens: 100 },
+				});
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: false,
+					unifiedFinishReason: "content_filter",
+					promptTokens: "100",
+				});
+			},
+		);
+
+		test.each([{ content: [] }, { content: [{ text: "" }] }])(
+			"Bedrock usage without a completion or stop reason is not successful: $content",
+			async ({ content }) => {
+				await setupKeys("aws-bedrock");
+				const response = await complete(
+					Response.json({
+						output: { message: { role: "assistant", content } },
+						usage: { inputTokens: 2, outputTokens: 5, totalTokens: 7 },
+					}),
+					{ model: "aws-bedrock/claude-sonnet-4-5" },
+				);
+				await response.text();
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(Number(entry.cost)).toBe(0);
+			},
+		);
+
+		test.each([
+			{ choices: undefined },
+			{
+				choices: [
+					{ index: 0, message: { content: null }, finish_reason: "stop" },
+				],
+			},
+		])(
+			"an HTTP 200 error object is not a completion (choices: $choices)",
+			async ({ choices }) => {
+				await setupKeys();
+				const response = await complete(
+					Response.json({
+						error: { message: "No capacity", type: "server_error" },
+						choices,
+						usage: { prompt_tokens: 2, completion_tokens: 5, total_tokens: 7 },
+					}),
+				);
+				expect(response.status).toBe(502);
+				expect(await response.json()).toMatchObject({
+					error: { type: "upstream_error" },
+				});
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(Number(entry.cost)).toBe(0);
+				expect(entry.routingMetadata?.routing?.at(-1)?.succeeded).toBe(false);
+			},
+		);
+
+		test("an Anthropic message_stop cannot turn usage alone into output", async () => {
+			await setupKeys("anthropic");
+			const events = [
+				{
+					type: "message_start",
+					message: {
+						id: "msg_test",
+						role: "assistant",
+						content: [],
+						usage: { input_tokens: 2, output_tokens: 5 },
+					},
+				},
+				{ type: "message_stop" },
+			];
+			const response = await complete(
+				new Response(
+					events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
+				{ model: "anthropic/claude-opus-4-8", stream: true },
+			);
+			const body = await response.text();
+			expect(body).toContain("event: error");
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		});
+
+		test.each([0, 5])(
+			"a DONE sentinel without output is not success even with %i reported tokens",
+			async (count) => {
+				await setupKeys();
+				const usage = {
+					choices: [],
+					usage: {
+						completion_tokens: count,
+						prompt_tokens: 2,
+						total_tokens: 2 + count,
+					},
+				};
+				const response = await complete(
+					new Response(
+						chunk({ role: "assistant" }) +
+							`data: ${JSON.stringify(usage)}\n\ndata: [DONE]\n\n`,
+						{ headers: { "Content-Type": "text/event-stream" } },
+					),
+					{ stream: true },
+				);
+				const body = await response.text();
+				expect(body).toContain("event: error");
+				expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+				expect(body.indexOf("event: error")).toBeLessThan(
+					body.indexOf("[DONE]"),
+				);
+				const [entry] = await waitForLogs(1);
+				expect(entry).toMatchObject({
+					hasError: true,
+					unifiedFinishReason: "upstream_error",
+				});
+				expect(Number(entry.cost)).toBe(0);
+			},
+		);
+
+		test.each([
+			[null, 0],
+			[null, 5],
+			["Hi", 0],
+		] as const)(
+			"no finish reason with content %s and %i reported tokens",
+			async (content, count) => {
+				await setupKeys();
+				const response = await complete(
+					Response.json({
+						usage: {
+							prompt_tokens: 2,
+							completion_tokens: count,
+							total_tokens: 2 + count,
+						},
+						choices: [
+							{
+								index: 0,
+								message: { role: "assistant", content },
+								finish_reason: null,
+							},
+						],
+					}),
+				);
+				await response.text();
+				const [entry] = await waitForLogs(1);
+				expect(entry.hasError).toBe(content === null);
+				if (content === null) {
+					expect(entry.unifiedFinishReason).toBe("upstream_error");
+					expect(Number(entry.cost)).toBe(0);
+				}
+			},
+		);
+	});
+
 	describe("streaming error handling", () => {
+		test("a second choice stopping cannot hide an explicit upstream error", async () => {
+			await setupSingleProviderWithMultipleKeys("openai");
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "gpt-4o-mini",
+					stream: true,
+					n: 2,
+					messages: [{ role: "user", content: "TRIGGER_CHOICE_ERROR" }],
+				}),
+			});
+			expect(res.status).toBe(200);
+			const body = await res.text();
+			expect(body.match(/\[DONE\]/g)).toHaveLength(1);
+			expect(body).toContain("event: error");
+			expect(body.indexOf("event: error")).toBeLessThan(body.indexOf("[DONE]"));
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(entry.routingMetadata?.routing?.at(-1)).toMatchObject({
+				succeeded: false,
+				error_type: "upstream_error",
+				logId: entry.id,
+			});
+		});
+
 		test("streaming 500 error returns error SSE event and logs upstream_error", async () => {
 			await setupCustomKeys();
 
@@ -2741,6 +3315,47 @@ describe("fallback and error status code handling", () => {
 				retried: false,
 			});
 		});
+
+		test.each([false, true])(
+			"times only the successful fallback attempt (stream: %s)",
+			async (stream) => {
+				await setupMultiProviderKeys();
+				const start = Date.now();
+				const res = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token",
+					},
+					body: JSON.stringify({
+						model: "glm-4.7",
+						stream,
+						messages: [
+							{
+								role: "user",
+								content: "TRIGGER_FAIL_ONCE_SLOW TRIGGER_REASONING",
+							},
+						],
+					}),
+				});
+				expect(res.status).toBe(200);
+				await res.text();
+				const elapsed = Date.now() - start;
+				const logs = await waitForLogs(2);
+				const failed = logs.find((row) => row.retried)!;
+				const success = logs.find((row) => !row.hasError)!;
+				expect(failed.duration).toBeGreaterThanOrEqual(390);
+				expect(success.duration).toBeLessThanOrEqual(elapsed - failed.duration);
+				if (stream) {
+					expect(success.timeToFirstToken).toBeLessThanOrEqual(
+						success.duration,
+					);
+					expect(success.timeToFirstReasoningToken).toBeLessThanOrEqual(
+						success.duration,
+					);
+				}
+			},
+		);
 
 		test("non-streaming: retries on 500 and succeeds on fallback provider with failed_attempts in metadata", async () => {
 			await setupMultiProviderKeys();

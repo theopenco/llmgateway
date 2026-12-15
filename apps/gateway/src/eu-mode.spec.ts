@@ -1,7 +1,12 @@
+import { generateKeyPairSync } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { db, eq, tables } from "@llmgateway/db";
+import {
+	encryptProviderKeyForStorage,
+	GOOGLE_OAUTH_TOKEN_URI,
+} from "@llmgateway/actions";
+import { cdb, db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
@@ -9,6 +14,8 @@ import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harne
 import { waitForLogs } from "./test-utils/test-helpers.js";
 
 const TOKEN = "eu-mode-token";
+// A DevPass coding model served only by US or global deployments.
+const NON_EU_CODING_MODEL = "gpt-5.5";
 
 interface ErrorBody {
 	error: { message: string; type: string; code: string | null };
@@ -31,8 +38,23 @@ describe("EU gateway mode", () => {
 				const url =
 					input instanceof Request ? input.url : new URL(input).toString();
 				const { hostname } = new URL(url);
-				const hetzner = hostname === "inference.hetzner.com";
-				if (!hetzner && !hostname.endsWith(".amazonaws.com")) {
+				if (url === GOOGLE_OAUTH_TOKEN_URI) {
+					return Response.json({
+						access_token: "vertex-access-token",
+						expires_in: 3600,
+					});
+				}
+				// OpenAI-compatible upstreams.
+				const openAiCompatible =
+					hostname === "inference.hetzner.com" ||
+					hostname === "api.mistral.ai" ||
+					hostname === "api.us.mistral.ai";
+				if (
+					!openAiCompatible &&
+					!hostname.endsWith(".amazonaws.com") &&
+					!hostname.endsWith(".googleapis.com") &&
+					!hostname.endsWith(".example.com")
+				) {
 					return await realFetch(input, init);
 				}
 				upstreamUrls.push(url);
@@ -42,7 +64,22 @@ describe("EU gateway mode", () => {
 				upstreamAuthorizations.push(
 					new Headers(init?.headers).get("authorization"),
 				);
-				if (hetzner) {
+				if (url.includes(":generateContent")) {
+					return Response.json({
+						candidates: [
+							{
+								content: { role: "model", parts: [{ text: "Hallo" }] },
+								finishReason: "STOP",
+							},
+						],
+						usageMetadata: {
+							promptTokenCount: 9,
+							candidatesTokenCount: 4,
+							totalTokenCount: 13,
+						},
+					});
+				}
+				if (openAiCompatible) {
 					return new Response(
 						JSON.stringify({
 							id: "chatcmpl-eu-1",
@@ -177,6 +214,13 @@ describe("EU gateway mode", () => {
 		expect(regionsOf("claude-sonnet-4-6", "vertex-anthropic")).toEqual([
 			"europe-west1",
 		]);
+		for (const modelId of ["mistral-small-2603", "mistral-ocr-latest"]) {
+			expect(
+				json.data
+					.find((model) => model.id === modelId)
+					?.providers.map((p) => p.providerId),
+			).toContain("mistral");
+		}
 	});
 
 	test.each([
@@ -337,6 +381,77 @@ describe("EU gateway mode", () => {
 		expect(log.inferenceLocation).toBe("eu");
 	});
 
+	test.each(["mistral/mistral-small-2603", "mistral-small-2603"])(
+		"serves %s with a customer's Mistral key on the EEA host",
+		async (model) => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await harness.setProjectMode("api-keys");
+			await db.insert(tables.providerKey).values({
+				id: "eu-mistral-key-id",
+				...encryptProviderKeyForStorage(
+					"mistral-byok-token",
+					"eu-mistral-key-id",
+					"org-id",
+				),
+				provider: "mistral",
+				organizationId: "org-id",
+			});
+			const res = await chat(model);
+			expect(res.status).toBe(200);
+			expect(upstreamUrls).toEqual([
+				"https://api.mistral.ai/v1/chat/completions",
+			]);
+			expect(upstreamAuthorizations).toEqual(["Bearer mistral-byok-token"]);
+
+			const [log] = await waitForLogs(1);
+			expect(log.usedProvider).toBe("mistral");
+			expect(log.gatewayRegion).toBe("eu");
+			expect(log.inferenceLocation).toBe("eu");
+		},
+	);
+
+	test("rejects a customer's Mistral key with a base URL override", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		await harness.setProjectMode("api-keys");
+		await db.insert(tables.providerKey).values({
+			id: "eu-mistral-us-key-id",
+			...encryptProviderKeyForStorage(
+				"mistral-us-token",
+				"eu-mistral-us-key-id",
+				"org-id",
+			),
+			provider: "mistral",
+			organizationId: "org-id",
+			baseUrl: "https://api.us.mistral.ai",
+		});
+		const res = await chat("mistral/mistral-small-2603");
+		// The key is filtered out, so the project has no usable Mistral key.
+		expect(res.status).toBe(400);
+		expect(upstreamUrls).toEqual([]);
+	});
+
+	test("refuses gateway-run web search on Mistral", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		await harness.setProjectMode("api-keys");
+		await db.insert(tables.providerKey).values({
+			id: "eu-mistral-search-key-id",
+			...encryptProviderKeyForStorage(
+				"mistral-search-token",
+				"eu-mistral-search-key-id",
+				"org-id",
+			),
+			provider: "mistral",
+			organizationId: "org-id",
+		});
+		const res = await chat("mistral/mistral-small-2603", {
+			tools: [{ type: "web_search" }],
+		});
+		expect(res.status).toBe(400);
+		const json = (await res.json()) as ErrorBody;
+		expect(json.error.code).toBe("endpoint_not_available_in_region");
+		expect(upstreamUrls).toEqual([]);
+	});
+
 	test("routes /v1/messages only to the EU deployment", async () => {
 		vi.stubEnv("GATEWAY_REGION", "eu");
 		await addBedrockKey({ aws_bedrock_region: "eu" });
@@ -358,5 +473,212 @@ describe("EU gateway mode", () => {
 		expect(new URL(upstreamUrls[0]).hostname).toMatch(
 			/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
 		);
+	});
+
+	describe("DevPass", () => {
+		beforeEach(async () => {
+			await harness.setProjectMode("credits");
+			await harness.setDevPlan({ devPlan: "pro" });
+		});
+
+		test.each(["hetzner", "mistral"])(
+			"serves glm-5.3 on a DevPass plan from %s in the EU",
+			async (provider) => {
+				vi.stubEnv("GATEWAY_REGION", "eu");
+				vi.stubEnv(
+					provider === "hetzner"
+						? "LLM_HETZNER_API_KEY"
+						: "LLM_MISTRAL_API_KEY",
+					"eu-managed-token",
+				);
+				const res = await chat("glm-5.3");
+				expect(res.status).toBe(200);
+				expect(res.headers.get("x-llmgateway-data-region")).toBe("eu");
+				expect(upstreamUrls).toHaveLength(1);
+				expect(new URL(upstreamUrls[0]).hostname).toBe(
+					provider === "hetzner" ? "inference.hetzner.com" : "api.mistral.ai",
+				);
+
+				const [log] = await waitForLogs(1);
+				expect(log.usedProvider).toBe(provider);
+				expect(log.gatewayRegion).toBe("eu");
+				expect(log.inferenceLocation).toBe("eu");
+				expect(log.messages).toBeNull();
+				expect(log.content).toBeNull();
+			},
+		);
+
+		test("serves Claude Code's /v1/messages from the Bedrock EU profile", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await cdb.insert(tables.providerKey).values({
+				id: "eu-devpass-bedrock",
+				provider: "aws-bedrock",
+				...encryptProviderKeyForStorage(
+					"bedrock-managed-key",
+					"eu-devpass-bedrock",
+					null,
+				),
+				managed: true,
+				organizationId: null,
+				config: {},
+				sortOrder: 1,
+			});
+			const res = await app.request("/v1/messages", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"x-api-key": TOKEN,
+				},
+				body: JSON.stringify({
+					model: "claude-haiku-4-5",
+					max_tokens: 64,
+					messages: [{ role: "user", content: "Sag hallo" }],
+				}),
+			});
+			expect(res.status).toBe(200);
+			expect(res.headers.get("x-llmgateway-data-region")).toBe("eu");
+			expect(upstreamUrls).toHaveLength(1);
+			expect(new URL(upstreamUrls[0]).hostname).toMatch(
+				/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
+			);
+			expect(String(upstreamBodies[0].model)).toMatch(/^eu\.anthropic\./);
+		});
+
+		test("keeps DevPass routing rules on the EU endpoint", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			vi.stubEnv("LLM_HETZNER_API_KEY", "eu-managed-token");
+			const res = await chat("hetzner/glm-5.3");
+			expect(res.status).toBe(403);
+			expect(upstreamUrls).toEqual([]);
+		});
+
+		test("rejects a coding model without an EU deployment", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			const res = await chat(NON_EU_CODING_MODEL);
+			expect(res.status).toBe(400);
+			const body = (await res.json()) as ErrorBody;
+			expect(body.error.code).toBe("model_not_available_in_region");
+			expect(upstreamUrls).toEqual([]);
+		});
+	});
+
+	describe("platform-managed credentials", () => {
+		// A primary credential that calls a non-EU proxy, as the US gateway may
+		// use; EU mode has to skip it for its EU-capable sibling.
+		const PROXY_CONFIG = { baseUrl: "https://llm-proxy.example.com" };
+		function serviceAccountJson(): string {
+			const { privateKey } = generateKeyPairSync("rsa", {
+				modulusLength: 2048,
+				privateKeyEncoding: { type: "pkcs8", format: "pem" },
+				publicKeyEncoding: { type: "spki", format: "pem" },
+			});
+			return JSON.stringify({
+				type: "service_account",
+				project_id: "managed-project",
+				client_email: "managed@managed-project.iam.gserviceaccount.test",
+				private_key: privateKey,
+			});
+		}
+
+		async function addManagedKey(
+			provider: string,
+			token: string,
+			config: Record<string, string>,
+			sortOrder = 1,
+		) {
+			const id = `eu-managed-${provider}-${sortOrder}`;
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values({
+				id,
+				provider,
+				...encryptProviderKeyForStorage(token, id, null),
+				managed: true,
+				organizationId: null,
+				config,
+				sortOrder,
+			});
+		}
+
+		async function addManagedKeys(provider: string, token: string) {
+			await addManagedKey(provider, token, PROXY_CONFIG, 0);
+			await addManagedKey(
+				provider,
+				token,
+				provider === "aws-bedrock" ? {} : { project: "managed-project" },
+			);
+		}
+
+		test.each(["gemini-3.5-flash", "google-vertex/gemini-3.5-flash:eu"])(
+			"serves %s from the Vertex EU multi-region",
+			async (model) => {
+				vi.stubEnv("GATEWAY_REGION", "eu");
+				await addManagedKeys("google-vertex", "vertex-managed-key");
+				const res = await chat(model);
+				expect(res.status).toBe(200);
+				expect(upstreamUrls).toHaveLength(1);
+				const url = new URL(upstreamUrls[0]);
+				expect(url.hostname).toBe("aiplatform.eu.rep.googleapis.com");
+				expect(url.pathname).toContain("/locations/eu/");
+			},
+		);
+
+		test.each(["claude-haiku-4-5", "vertex-anthropic/claude-haiku-4-5"])(
+			"serves %s from Vertex europe-west1",
+			async (model) => {
+				vi.stubEnv("GATEWAY_REGION", "eu");
+				await addManagedKeys("vertex-anthropic", serviceAccountJson());
+				const res = await chat(model);
+				expect(res.status).toBe(200);
+				expect(upstreamUrls).toHaveLength(1);
+				const url = new URL(upstreamUrls[0]);
+				expect(url.hostname).toBe("europe-west1-aiplatform.googleapis.com");
+				expect(url.pathname).toContain("/locations/europe-west1/");
+			},
+		);
+
+		test.each([
+			"aws-bedrock/claude-haiku-4-5:eu",
+			"aws-bedrock/claude-haiku-4-5",
+		])("serves %s from the Bedrock eu profile", async (model) => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await addManagedKeys("aws-bedrock", "bedrock-managed-key");
+			const res = await chat(model);
+			expect(res.status).toBe(200);
+			expect(upstreamUrls).toHaveLength(1);
+			expect(new URL(upstreamUrls[0]).hostname).toMatch(
+				/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
+			);
+			expect(String(upstreamBodies[0].model)).toMatch(/^eu\.anthropic\./);
+		});
+
+		test.each([
+			// Control: outside EU mode the first credential, on the US host, wins.
+			["us", "https://api.us.mistral.ai", "mistral-us-managed"],
+			["eu", "https://api.mistral.ai", "mistral-eu-managed"],
+		])(
+			"picks the managed Mistral credential on %s mode",
+			async (region, host, token) => {
+				vi.stubEnv("GATEWAY_REGION", region);
+				await addManagedKey(
+					"mistral",
+					"mistral-us-managed",
+					{ baseUrl: "https://api.us.mistral.ai" },
+					0,
+				);
+				await addManagedKey("mistral", "mistral-eu-managed", {});
+				const res = await chat("mistral/mistral-small-2603");
+				expect(res.status).toBe(200);
+				expect(upstreamUrls).toEqual([`${host}/v1/chat/completions`]);
+				expect(upstreamAuthorizations).toEqual([`Bearer ${token}`]);
+			},
+		);
+
+		test("never calls a managed credential's non-EU base URL", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await addManagedKey("google-vertex", "vertex-managed-key", PROXY_CONFIG);
+			const res = await chat("google-vertex/gemini-3.5-flash:eu");
+			expect(res.status).toBeGreaterThanOrEqual(400);
+			expect(upstreamUrls).toEqual([]);
+		});
 	});
 });

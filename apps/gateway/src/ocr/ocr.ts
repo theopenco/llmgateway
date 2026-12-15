@@ -69,6 +69,7 @@ import {
 	getProviderHeaders,
 	providerKeyLabel,
 	readProviderKey,
+	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -673,15 +674,16 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 			});
 		}
 
-		const resolvedBaseUrl =
+		const resolvedBaseUrl = trimTrailingSlashes(
 			providerKey?.baseUrl ??
-			getCredentialSetting(
-				providerId,
-				"baseUrl",
-				{ providerKey, managedKey },
-				{ configIndex, variant: envVariant },
-			) ??
-			getProviderDefaultBaseUrl(providerId);
+				getCredentialSetting(
+					providerId,
+					"baseUrl",
+					{ providerKey, managedKey },
+					{ configIndex, variant: envVariant },
+				) ??
+				getProviderDefaultBaseUrl(providerId),
+		);
 		if (!resolvedBaseUrl) {
 			throw new HTTPException(500, {
 				message: `No base URL set for provider: ${providerId}`,

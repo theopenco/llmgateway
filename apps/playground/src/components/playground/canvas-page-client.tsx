@@ -65,6 +65,7 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { registry } from "@/lib/canvas/registry-web";
 import { canvasSuggestions, sampleSuggestions } from "@/lib/hero-suggestions";
@@ -398,6 +399,7 @@ export default function CanvasPageClient({
 	const isMobile = useIsMobile();
 
 	const { user, isLoading: isUserLoading } = useUser();
+	const refreshCredits = useRefreshCredits();
 	const pathname = usePathname();
 	const router = useRouter();
 	const searchParams = useSearchParams();
@@ -608,9 +610,10 @@ export default function CanvasPageClient({
 					setIsGenerating(false);
 					abortRef.current = null;
 				}
+				refreshCredits();
 			}
 		},
-		[applySpec, isGenerating, selectedModel, generationReady],
+		[applySpec, isGenerating, selectedModel, generationReady, refreshCredits],
 	);
 
 	const handleStop = useCallback(() => {

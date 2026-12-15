@@ -1,13 +1,12 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-import { allUseCases } from "content-collections";
+import { allUseCases, type UseCase } from "content-collections";
 
-import type { UseCase } from "content-collections";
-
-export const size = ogSize;
-export const contentType = ogContentType;
-
-// Satori cannot run at request time in production; prerender every slug.
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Use cases";
 export const dynamicParams = false;
 
 export function generateStaticParams() {
@@ -23,9 +22,9 @@ export default async function UseCaseOgImage({
 }) {
 	const { slug } = await params;
 	const entry = allUseCases.find((e: UseCase) => e.slug === slug);
-	return ogImage({
-		eyebrow: "Use Cases",
-		title: entry?.title ?? "Use Cases",
-		subtitle: entry?.description ?? "What you can build with LLM Gateway.",
+	return await socialCard({
+		eyebrow: "Use cases",
+		title: entry?.title ?? "Use cases",
+		art: "create",
 	});
 }

@@ -105,19 +105,6 @@ function generateLogo(outputPath: string): void {
 	writeFileSync(outputPath, lines.join("\n"));
 }
 
-function isOpenWeights(modelId: string, family: string): boolean {
-	const openWeightsFamilies = ["mistral", "deepseek", "alibaba", "minimax"];
-	const openWeightsPatterns = [/llama/i, /gemma/i, /qwen/i, /mixtral/i, /deepseek/i, /nous/i, /minimax/i, /muse-glimmer/i, /muse-spark-open/i];
-
-	if (openWeightsFamilies.includes(family)) {return true;}
-
-	for (const pattern of openWeightsPatterns) {
-		if (pattern.test(modelId)) {return true;}
-	}
-
-	return false;
-}
-
 function getModelFamily(model: ModelDefinition): string {
 	// Handle specific model patterns first
 	const modelId = model.id.toLowerCase();
@@ -239,7 +226,7 @@ function generateModelToml(model: ModelDefinition): string | null {
 		temperature: true,
 		tool_call: hasTools,
 		structured_output: hasStructuredOutput,
-		open_weights: isOpenWeights(model.id, model.family),
+		open_weights: model.openWeights === true,
 		status,
 		cost: {
 			input: Number(inputCost.toFixed(6)),

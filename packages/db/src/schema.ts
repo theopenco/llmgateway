@@ -47,6 +47,7 @@ import type {
 } from "@llmgateway/shared/email-unsubscribe";
 import type { AlertAudience } from "@llmgateway/shared/organization-roles";
 import type { ProviderKeyAlertSettings } from "@llmgateway/shared/provider-key-alerts";
+import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 import type { SmartRoutingConfig } from "@llmgateway/shared/smart-routing";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import type z from "zod";
@@ -359,6 +360,12 @@ export const organization = snakeCase.table(
 		// "developer". Stored lowercase, no leading "@". Unique so a domain can
 		// only be claimed by one organization.
 		ssoAutoJoinDomain: text(),
+		// The auto-join domain the org proved with a DNS TXT record (or set while
+		// SSO domain verification was not required). Proof counts only while it
+		// equals ssoAutoJoinDomain, so a domain changed without proof (e.g. by an
+		// older release) is not trusted. A domain on one of the org's verified SSO
+		// connections counts as proven without this.
+		ssoAutoJoinVerifiedDomain: text(),
 		// Engine the gateway searches with for providers without native web
 		// search (GATEWAY_WEB_SEARCH_ENGINES). Null = the default engine.
 		webSearchEngine: text(),
@@ -1785,6 +1792,9 @@ export const project = snakeCase.table(
 		// Per-project override of the organization's smart-routing configuration.
 		// Null = inherit the organization default.
 		smartRoutingConfig: json().$type<SmartRoutingConfig>(),
+		// Shared coding-agent sessions (enterprise). Null = never configured,
+		// which reads as disabled.
+		sharedSessions: json().$type<SharedSessionsConfig>(),
 		// Hard spend budget for the whole project, shaped like the API key
 		// limits. Spend is read from the per-key aggregates (api_key.usage and
 		// api_key_hourly_stats), so no usage counter lives on this row.
@@ -2001,12 +2011,16 @@ export const walletLedger = snakeCase.table(
 		// Signed amount in wallet currency (post-markup): +topup, -usage_debit.
 		amount: decimal().notNull(),
 		balanceAfter: decimal().notNull(),
-		// Economic split, populated on topup/refund rows (all in USD):
+		// Economic split (all in USD), populated on topup rows. A `reversal` row
+		// with a stripeRefundId holds the positive share that refund returned.
 		grossPaid: decimal(),
 		platformFee: decimal(),
 		developerMargin: decimal(),
 		netCredited: decimal(),
 		stripePaymentIntentId: text(),
+		// The Stripe refund a `reversal` row books. Null on reversals written
+		// before partial refunds were supported, which reversed the whole top-up.
+		stripeRefundId: text(),
 		gatewayLogId: text(),
 		description: text(),
 	},
@@ -2021,12 +2035,21 @@ export const walletLedger = snakeCase.table(
 		uniqueIndex("wallet_ledger_topup_payment_intent_unique")
 			.on(table.stripePaymentIntentId)
 			.where(sql`${table.type} = 'topup'`),
-		// Idempotency guard: at most one reversal row per PaymentIntent, so
+		// Idempotency guard: at most one reversal row per Stripe refund, so
 		// concurrent / re-delivered charge.refunded webhooks can't double-reverse a
-		// wallet (debit twice + claw back margin twice).
-		uniqueIndex("wallet_ledger_reversal_payment_intent_unique")
-			.on(table.stripePaymentIntentId)
+		// wallet (debit twice + claw back margin twice), while each partial refund
+		// of a top-up still books its own reversal.
+		uniqueIndex("wallet_ledger_reversal_refund_unique")
+			.on(table.stripeRefundId)
 			.where(sql`${table.type} = 'reversal'`),
+		// Reversals without a refund id (written by the release before per-refund
+		// booking) stay unique per PaymentIntent, so that release can't
+		// double-reverse while it still serves webhooks during a rollout.
+		uniqueIndex("wallet_ledger_reversal_legacy_payment_intent_unique")
+			.on(table.stripePaymentIntentId)
+			.where(
+				sql`${table.type} = 'reversal' AND ${table.stripeRefundId} IS NULL`,
+			),
 	],
 );
 
@@ -2114,6 +2137,10 @@ export const apiKey = snakeCase.table(
 		status: text({
 			enum: ["active", "inactive", "deleted"],
 		}).default("active"),
+		// Lowest role that may reactivate an inactive key, set when an
+		// organization owner/admin (or master key) or a project admin deactivates
+		// it. Null when the creator, the expiry worker or a legacy write did.
+		deactivatedByRole: text({ enum: ["admin", "project_admin"] }),
 		// Discriminates normal developer keys from embeddable-SDK principals.
 		// `platform_secret` is a long-lived secret on a hidden per-org project.
 		// `platform_publishable` is an intentionally public browser identifier and
@@ -2900,6 +2927,7 @@ export const log = snakeCase.table(
 		customHeaders: json().$type<{ [key: string]: string }>(),
 		routingMetadata: json().$type<
 			RoutingMetadataBase & {
+				providerTimingUnavailable?: boolean;
 				filteredProviders?: Array<{
 					providerId: string;
 					reasons: string[];
@@ -4193,6 +4221,20 @@ export const aggregationProgress = snakeCase.table(
 	],
 );
 
+function mappingPerformanceColumns() {
+	return {
+		performanceRequestCount: integer().notNull().default(0),
+		performanceGatewayErrors: integer().notNull().default(0),
+		performanceUpstreamErrors: integer().notNull().default(0),
+		effectiveTtftMs: bigint({ mode: "number" }).notNull().default(0),
+		effectiveTtftCount: integer().notNull().default(0),
+		responseDurationMs: bigint({ mode: "number" }).notNull().default(0),
+		responseCount: integer().notNull().default(0),
+		throughputDurationMs: bigint({ mode: "number" }).notNull().default(0),
+		throughputOutputTokens: bigint({ mode: "number" }).notNull().default(0),
+	};
+}
+
 export const modelProviderMappingHistory = snakeCase.table(
 	"model_provider_mapping_history",
 	{
@@ -4243,6 +4285,7 @@ export const modelProviderMappingHistory = snakeCase.table(
 		// request count instead would dilute it with every non-streaming request.
 		timeToFirstTokenCount: integer().notNull().default(0),
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
+		...mappingPerformanceColumns(),
 		totalCost: real().notNull().default(0),
 		// Per-token-type slices of totalCost, so the admin dashboard can attribute
 		// spend to input/cached/cache-write/output tokens instead of only showing one
@@ -4461,13 +4504,18 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
+		...mappingPerformanceColumns(),
 		totalCost: real().notNull().default(0),
 		// See model_provider_mapping_history: per-token-type slices of totalCost.
 		totalInputCost: real().notNull().default(0),
@@ -4601,9 +4649,13 @@ export const modelHistoryHourly = snakeCase.table(
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
@@ -5180,6 +5232,9 @@ export const auditLogActions = [
 	"organization_skill.create",
 	"organization_skill.update",
 	"organization_skill.delete",
+	// Shared coding-agent sessions
+	"shared_sessions.update",
+	"shared_sessions.delete",
 	// Prompt management
 	"prompt.create",
 	"prompt.update",
@@ -5295,6 +5350,7 @@ export const auditLogResourceTypes = [
 	"custom_model",
 	"prompt",
 	"organization_skill",
+	"shared_session",
 	"notification_channel",
 	"compliance_alert",
 	"provider_key_alert",

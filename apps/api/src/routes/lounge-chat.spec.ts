@@ -17,6 +17,7 @@ import * as playgroundKey from "@/utils/playground-key.js";
 
 import { db, tables } from "@llmgateway/db";
 import { deferDownloadsToGateway } from "@llmgateway/shared/ai-sdk-download";
+import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
@@ -490,6 +491,42 @@ describe("native Lounge chat proposals", () => {
 		controller.abort();
 		expect(await content).toContain('"type":"abort"');
 		expect(upstream.mock.calls[0][1]?.signal?.aborted).toBe(true);
+	});
+	it("ends a reply whose upstream drops with an error event", async () => {
+		const frame = `data: ${JSON.stringify({
+			id: "chatcmpl-fixture",
+			object: "chat.completion.chunk",
+			created: 1,
+			model,
+			choices: [
+				{ index: 0, delta: { content: "Partial plan" }, finish_reason: null },
+			],
+		})}\n\n`;
+		let pulls = 0;
+		upstream.mockImplementation(
+			async () =>
+				new Response(
+					new ReadableStream({
+						async pull(controller) {
+							if (pulls++ === 0) {
+								controller.enqueue(new TextEncoder().encode(frame));
+								return;
+							}
+							await new Promise((resolve) => setTimeout(resolve, 50));
+							controller.error(new TypeError("terminated"));
+						},
+					}),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
+		);
+		const stream = events(await (await request({ connectors: [] })).text());
+		expect(stream).toContainEqual(
+			expect.objectContaining({ type: "text-delta", delta: "Partial plan" }),
+		);
+		expect(stream.at(-1)).toEqual({
+			type: "error",
+			errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+		});
 	});
 	it.each([402, 503])(
 		"reports upstream %s failures without automatically retrying",

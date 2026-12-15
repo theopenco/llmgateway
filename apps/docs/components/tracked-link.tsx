@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { usePostHog } from "posthog-js/react";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { ComponentProps } from "react";
 

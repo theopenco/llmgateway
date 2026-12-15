@@ -21,13 +21,14 @@ import {
 	featuredComparisonsForModel,
 	formatReleaseDate,
 	formatUsd,
-	isFeaturedComparison,
 	parseComparisonSlug,
 	workloadCost,
 	type ComparisonModel,
+	indexableComparisonSlugs,
 } from "@/lib/model-comparisons";
 import { buildFaqSchema } from "@/lib/model-faq";
 import { pageTitle } from "@/lib/page-title";
+import { safeDecodeURIComponent } from "@/lib/route-params";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
 
@@ -127,7 +128,10 @@ function specRows(
 }
 
 function resolvePair(pairParam: string) {
-	const slug = decodeURIComponent(pairParam);
+	const slug = safeDecodeURIComponent(pairParam);
+	if (slug === null) {
+		return null;
+	}
 	const pair = parseComparisonSlug(slug);
 	if (!pair) {
 		return null;
@@ -460,10 +464,24 @@ export async function generateMetadata({
 		title: pageTitle(title),
 		description,
 		alternates: { canonical },
-		robots: isFeaturedComparison(canonicalSlug)
+		robots: indexableComparisonSlugs.has(canonicalSlug)
 			? undefined
 			: { index: false, follow: true },
-		openGraph: { title, description, type: "website", url: canonical },
+		openGraph: {
+			title,
+			description,
+			type: "website",
+			url: canonical,
+			images: [
+				{
+					url: "/models/compare/opengraph-image",
+					width: 1200,
+					height: 630,
+					type: "image/png",
+					alt: "Compare AI models side by side",
+				},
+			],
+		},
 		twitter: { card: "summary_large_image", title, description },
 	};
 }

@@ -3,8 +3,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
 import { ThemeProvider } from "next-themes";
-import posthog from "posthog-js";
-import { PostHogProvider } from "posthog-js/react";
 import { useEffect, useState } from "react";
 
 import { Toaster } from "@/components/ui/sonner";
@@ -12,6 +10,7 @@ import { AppConfigProvider } from "@/lib/config";
 
 import { TimeZoneProvider } from "@llmgateway/shared";
 import { ProviderMarksProvider } from "@llmgateway/shared/components";
+import { disablePostHog, initPostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { AppConfig } from "@/lib/config-server";
 import type { TimeZonePreference } from "@llmgateway/shared";
@@ -43,6 +42,7 @@ export function Providers({ children, config, timeZone }: ProvidersProps) {
 
 	useEffect(() => {
 		if (!config.posthogKey) {
+			disablePostHog();
 			return;
 		}
 		const key = config.posthogKey;
@@ -51,7 +51,7 @@ export function Providers({ children, config, timeZone }: ProvidersProps) {
 		// React discards would re-run this effect, and its cleanup would cancel
 		// the already-queued init.
 		const init = () => {
-			posthog.init(key, {
+			initPostHog(key, {
 				// Ingest through our own origin (see the /ingest rewrites in
 				// next.config.ts) so ad blockers that block *.posthog.com don't
 				// silently drop client events.
@@ -62,11 +62,13 @@ export function Providers({ children, config, timeZone }: ProvidersProps) {
 				// The project runs no surveys, but posthog-js still downloads
 				// surveys.js unless they are disabled here.
 				disable_surveys: true,
+			}).catch((error) => {
+				console.error("Failed to initialize PostHog", error);
+				disablePostHog();
 			});
 		};
-		// Captures fired before init() are dropped by posthog-js, so the idle
-		// deferral must be bounded — a busy main thread can starve
-		// requestIdleCallback long enough for a user to act.
+		// Calls made before init() wait in a queue, so the idle deferral is
+		// bounded: a busy main thread must not hold analytics back for long.
 		if (typeof requestIdleCallback !== "undefined") {
 			const id = requestIdleCallback(init, { timeout: 800 });
 			return () => cancelIdleCallback(id);
@@ -85,11 +87,9 @@ export function Providers({ children, config, timeZone }: ProvidersProps) {
 					storageKey="theme"
 				>
 					<QueryClientProvider client={queryClient}>
-						<PostHogProvider client={posthog}>
-							<ProviderMarksProvider apiUrl={config.apiUrl}>
-								{children}
-							</ProviderMarksProvider>
-						</PostHogProvider>
+						<ProviderMarksProvider apiUrl={config.apiUrl}>
+							{children}
+						</ProviderMarksProvider>
 						{process.env.NODE_ENV === "development" && (
 							<ReactQueryDevtools buttonPosition="top-right" />
 						)}

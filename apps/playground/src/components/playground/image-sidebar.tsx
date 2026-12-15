@@ -11,8 +11,6 @@ import {
 	Trash2,
 } from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { List, type RowComponentProps } from "react-window";
 
@@ -42,14 +40,13 @@ import {
 	useSidebar,
 } from "@/components/ui/sidebar";
 import { useGalleryImage } from "@/hooks/useGalleryImage";
+import { useLogout } from "@/hooks/useLogout";
 import { useOrganization } from "@/hooks/useOrganization";
 import {
 	useDeleteImageHistory,
 	useRenameImageHistory,
 } from "@/hooks/usePlaygroundHistory";
 import { useUser } from "@/hooks/useUser";
-import { clearLastUsedProjectCookiesAction } from "@/lib/actions/project";
-import { useAuth } from "@/lib/auth-client";
 
 import { HistorySkeleton } from "./history-skeleton";
 import { OrganizationSwitcher } from "./organization-switcher";
@@ -364,32 +361,11 @@ export function ImageSidebar({
 		switcherOrganizations.find((org) => org.id === selectedOrganization?.id) ??
 		null;
 	const listContainerRef = useRef<HTMLDivElement | null>(null);
-	const router = useRouter();
-	const posthog = usePostHog();
 	const { state: sidebarState, isMobile } = useSidebar();
 	const { user, isLoading: isUserLoading } = useUser();
-	const { signOut } = useAuth();
 	const { organization, isLoading: isOrgLoading } = useOrganization();
 
-	const logout = async () => {
-		posthog.reset();
-		try {
-			await clearLastUsedProjectCookiesAction();
-		} catch {
-			// ignore
-		}
-		await signOut({
-			fetchOptions: {
-				onSuccess: () => {
-					router.push(
-						process.env.NODE_ENV === "development"
-							? "http://localhost:3003/login"
-							: "https://lounge.llmgateway.io/login",
-					);
-				},
-			},
-		});
-	};
+	const logout = useLogout();
 
 	const renameItem = useRenameImageHistory();
 	const deleteItem = useDeleteImageHistory();

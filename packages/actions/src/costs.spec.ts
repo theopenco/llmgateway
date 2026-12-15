@@ -2138,6 +2138,26 @@ describe("calculateCosts", () => {
 		expect(result.outputCost).toBeCloseTo(expectedTextCost + expectedImageCost);
 	});
 
+	it("bills Nano Banana 3 8K output at 11,340 image tokens", async () => {
+		const result = await calculateCosts(
+			"gemini-nano-banana-3",
+			"google-ai-studio",
+			null,
+			1000,
+			11440,
+			null,
+			undefined,
+			null,
+			1,
+			"8K",
+			0,
+		);
+
+		expect(result.imageOutputTokens).toBe(11340);
+		expect(result.imageOutputCost).toBeCloseTo(0.3402);
+		expect(result.outputCost).toBeCloseTo(0.00075 + 0.3402);
+	});
+
 	it("should fall back to default resolution when no imageSize is provided", async () => {
 		// gemini-3.1-flash-image-preview default = 1120 tokens/image
 		const result = await calculateCosts(
@@ -2417,6 +2437,44 @@ describe("calculateCosts", () => {
 			0,
 		);
 		expect(large.imageOutputCost).toBeCloseTo(0.035);
+	});
+
+	it("bills Seedream 5.0 Pro per output image tier plus references after the first", async () => {
+		// $0.045 per image up to 2.61MP (1K, 1.5K), $0.09 above (2K);
+		// first reference image free, $0.003 each after.
+		const cost = (size: string | undefined, refs: number) =>
+			calculateCosts(
+				"seedream-5-0-pro",
+				"bytedance",
+				null,
+				0,
+				0,
+				null,
+				undefined,
+				null,
+				1,
+				size,
+				refs,
+			);
+
+		const at1k = await cost("1K", 0);
+		expect(at1k.imageOutputCost).toBeCloseTo(0.045);
+		expect(at1k.imageInputCost).toBeNull();
+		expect(at1k.totalCost).toBeCloseTo(0.045);
+
+		expect((await cost("1.5K", 0)).imageOutputCost).toBeCloseTo(0.045);
+		expect((await cost("2K", 0)).imageOutputCost).toBeCloseTo(0.09);
+		expect((await cost(undefined, 0)).imageOutputCost).toBeCloseTo(0.09);
+		expect((await cost("1024x1024", 0)).imageOutputCost).toBeCloseTo(0.045);
+		expect((await cost("2560x1440", 0)).imageOutputCost).toBeCloseTo(0.09);
+
+		const oneRef = await cost("1K", 1);
+		expect(oneRef.imageInputCost).toBeNull();
+		expect(oneRef.totalCost).toBeCloseTo(0.045);
+
+		const threeRefs = await cost("2K", 3);
+		expect(threeRefs.imageInputCost).toBeCloseTo(0.006);
+		expect(threeRefs.totalCost).toBeCloseTo(0.096);
 	});
 
 	it("falls back to the default perImagePrice tier for unknown or missing sizes", async () => {

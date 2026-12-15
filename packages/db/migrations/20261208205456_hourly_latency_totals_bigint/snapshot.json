@@ -1,0 +1,171 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "38c70eb8-0660-4e8e-87b0-c0e4e2ad7941",
+  "prevIds": [
+    "7cf47897-3b70-4cc7-98e6-3b474908df93",
+    "775dc9ea-e45b-4907-adb9-e1ee74a0f07f",
+    "f87f5f70-be8d-4652-a331-3e1d2a7cdcd4"
+  ],
+  "footprints": [
+    {
+      "statementType": "alter_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_history_hourly",
+        "total_duration"
+      ],
+      "writes": [
+        "s|colprop|public.model_history_hourly.total_duration.type",
+        "s|colprop|public.model_history_hourly.total_duration.default"
+      ],
+      "reads": [
+        "n|tbl|public.model_history_hourly",
+        "n|sch|public",
+        "n|col|public.model_history_hourly.total_duration"
+      ],
+      "sqlHash": "989d6727017b99b4"
+    },
+    {
+      "statementType": "alter_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_history_hourly",
+        "total_time_to_first_token"
+      ],
+      "writes": [
+        "s|colprop|public.model_history_hourly.total_time_to_first_token.type",
+        "s|colprop|public.model_history_hourly.total_time_to_first_token.default"
+      ],
+      "reads": [
+        "n|tbl|public.model_history_hourly",
+        "n|sch|public",
+        "n|col|public.model_history_hourly.total_time_to_first_token"
+      ],
+      "sqlHash": "6333dcb98b5927b0"
+    },
+    {
+      "statementType": "alter_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_history_hourly",
+        "total_time_to_first_reasoning_token"
+      ],
+      "writes": [
+        "s|colprop|public.model_history_hourly.total_time_to_first_reasoning_token.type",
+        "s|colprop|public.model_history_hourly.total_time_to_first_reasoning_token.default"
+      ],
+      "reads": [
+        "n|tbl|public.model_history_hourly",
+        "n|sch|public",
+        "n|col|public.model_history_hourly.total_time_to_first_reasoning_token"
+      ],
+      "sqlHash": "654bcfd7e9608ba2"
+    },
+    {
+      "statementType": "alter_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "total_duration"
+      ],
+      "writes": [
+        "s|colprop|public.model_provider_mapping_history_hourly.total_duration.type",
+        "s|colprop|public.model_provider_mapping_history_hourly.total_duration.default"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public",
+        "n|col|public.model_provider_mapping_history_hourly.total_duration"
+      ],
+      "sqlHash": "aee0483c51e1b298"
+    },
+    {
+      "statementType": "alter_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "total_time_to_first_token"
+      ],
+      "writes": [
+        "s|colprop|public.model_provider_mapping_history_hourly.total_time_to_first_token.type",
+        "s|colprop|public.model_provider_mapping_history_hourly.total_time_to_first_token.default"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public",
+        "n|col|public.model_provider_mapping_history_hourly.total_time_to_first_token"
+      ],
+      "sqlHash": "027d9be7f4666545"
+    },
+    {
+      "statementType": "alter_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "total_time_to_first_reasoning_token"
+      ],
+      "writes": [
+        "s|colprop|public.model_provider_mapping_history_hourly.total_time_to_first_reasoning_token.type",
+        "s|colprop|public.model_provider_mapping_history_hourly.total_time_to_first_reasoning_token.default"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public",
+        "n|col|public.model_provider_mapping_history_hourly.total_time_to_first_reasoning_token"
+      ],
+      "sqlHash": "bc27a6402fdc2cdd"
+    }
+  ],
+  "deltas": [
+    {
+      "op": "alter",
+      "key": "columns\u0000[\"public\",\"model_history_hourly\",\"total_duration\"]",
+      "set": {
+        "type": "bigint"
+      }
+    },
+    {
+      "op": "alter",
+      "key": "columns\u0000[\"public\",\"model_history_hourly\",\"total_time_to_first_token\"]",
+      "set": {
+        "type": "bigint"
+      }
+    },
+    {
+      "op": "alter",
+      "key": "columns\u0000[\"public\",\"model_history_hourly\",\"total_time_to_first_reasoning_token\"]",
+      "set": {
+        "type": "bigint"
+      }
+    },
+    {
+      "op": "alter",
+      "key": "columns\u0000[\"public\",\"model_provider_mapping_history_hourly\",\"total_duration\"]",
+      "set": {
+        "type": "bigint"
+      }
+    },
+    {
+      "op": "alter",
+      "key": "columns\u0000[\"public\",\"model_provider_mapping_history_hourly\",\"total_time_to_first_token\"]",
+      "set": {
+        "type": "bigint"
+      }
+    },
+    {
+      "op": "alter",
+      "key": "columns\u0000[\"public\",\"model_provider_mapping_history_hourly\",\"total_time_to_first_reasoning_token\"]",
+      "set": {
+        "type": "bigint"
+      }
+    }
+  ]
+}

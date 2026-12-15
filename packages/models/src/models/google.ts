@@ -2039,6 +2039,114 @@ export const googleModels = [
 		],
 	},
 	{
+		id: "gemini-nano-banana-3",
+		name: "Gemini Nano Banana 3",
+		description:
+			"Image generation and editing model with native transparent backgrounds, layer decomposition, object isolation, durable multi-turn edits, consistent subjects, search grounding and 1K–8K output.",
+		aliases: ["nano banana 3"],
+		family: "google",
+		output: ["text", "image"],
+		releasedAt: new Date("2026-12-08"),
+		providers: [
+			{
+				test: "skip",
+				providerId: "google-ai-studio",
+				externalId: "gemini-nano-banana-3",
+				supportsTransparentBackground: true,
+				svgOutput: true,
+				supportedAspectRatios: [
+					"1:1",
+					"2:3",
+					"3:2",
+					"3:4",
+					"4:3",
+					"4:5",
+					"5:4",
+					"9:16",
+					"16:9",
+					"21:9",
+					"1:4",
+					"4:1",
+					"1:8",
+					"8:1",
+				],
+				supportedImageResolutions: ["1K", "2K", "4K", "8K"],
+				maxInputImages: 14,
+				supportsImageEdit: true,
+				inputPrice: "1.5e-6",
+				outputPrice: "7.5e-6",
+				imageInputPrice: "1.5e-6",
+				imageInputTokensByResolution: { default: 1120 },
+				imageOutputPrice: "30e-6",
+				imageOutputTokensByResolution: {
+					"1K": 1120,
+					"2K": 1680,
+					"4K": 3780,
+					"8K": 11340,
+					default: 1120,
+				},
+				requestPrice: "0",
+				contextSize: 131072,
+				maxOutput: 65536,
+				streaming: true,
+				vision: true,
+				tools: false,
+				webSearch: true,
+				webSearchPrice: "0.014",
+				jsonOutput: false,
+				jsonOutputSchema: false,
+			},
+			{
+				test: "skip",
+				providerId: "google-vertex",
+				externalId: "gemini-nano-banana-3",
+				supportsTransparentBackground: true,
+				svgOutput: true,
+				supportedAspectRatios: [
+					"1:1",
+					"2:3",
+					"3:2",
+					"3:4",
+					"4:3",
+					"4:5",
+					"5:4",
+					"9:16",
+					"16:9",
+					"21:9",
+					"1:4",
+					"4:1",
+					"1:8",
+					"8:1",
+				],
+				supportedImageResolutions: ["1K", "2K", "4K", "8K"],
+				maxInputImages: 14,
+				supportsImageEdit: true,
+				inputPrice: "1.5e-6",
+				outputPrice: "7.5e-6",
+				imageInputPrice: "1.5e-6",
+				imageInputTokensByResolution: { default: 1120 },
+				imageOutputPrice: "30e-6",
+				imageOutputTokensByResolution: {
+					"1K": 1120,
+					"2K": 1680,
+					"4K": 3780,
+					"8K": 11340,
+					default: 1120,
+				},
+				requestPrice: "0",
+				contextSize: 131072,
+				maxOutput: 65536,
+				streaming: true,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				jsonOutputSchema: false,
+				// Vertex rejects temperature and top_p for this model.
+				supportedParameters: ["max_tokens"],
+			},
+		],
+	},
+	{
 		id: "gemini-nano-banana-2.1",
 		name: "Gemini Nano Banana 2.1",
 		description:
@@ -3191,6 +3299,7 @@ export const googleModels = [
 		name: "Gemma 3n E2B IT",
 		description: "Compact Gemma 3N instruction-tuned model (2B effective).",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-06-26"),
 		providers: [
 			{
@@ -3214,6 +3323,7 @@ export const googleModels = [
 		name: "Gemma 3n E4B IT",
 		description: "Gemma 3N instruction-tuned model (4B effective).",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-06-26"),
 		providers: [
 			{
@@ -3237,6 +3347,7 @@ export const googleModels = [
 		name: "Gemma 3 1B IT",
 		description: "Tiny 1B Gemma 3 model for edge deployment.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-03-12"),
 		providers: [
 			{
@@ -3260,6 +3371,7 @@ export const googleModels = [
 		name: "Gemma 3 4B IT",
 		description: "Small 4B Gemma 3 model for efficient inference.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-03-10"),
 		providers: [
 			{
@@ -3283,6 +3395,7 @@ export const googleModels = [
 		name: "Gemma 3 12B IT",
 		description: "Medium 12B Gemma 3 model balancing size and capability.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-03-10"),
 		providers: [
 			{
@@ -3306,6 +3419,7 @@ export const googleModels = [
 		name: "Gemma2 9B IT",
 		description: "Gemma 2 9B instruction model via Groq inference.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2024-06-27"),
 		providers: [
 			{
@@ -3330,6 +3444,7 @@ export const googleModels = [
 		name: "Gemma 3 27B",
 		description: "Large 27B Gemma 3 model with vision support.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2025-03-12"),
 		providers: [
 			{
@@ -3359,6 +3474,7 @@ export const googleModels = [
 		name: "Gemma 4 31B IT",
 		description: "Large 31B Gemma 4 instruction-tuned model with reasoning.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2026-04-02"),
 		providers: [
 			{
@@ -3444,6 +3560,7 @@ export const googleModels = [
 		description:
 			"Gemma 4 26B mixture-of-experts instruction-tuned model (4B active) with reasoning.",
 		family: "google",
+		openWeights: true,
 		releasedAt: new Date("2026-04-02"),
 		providers: [
 			{
@@ -3667,6 +3784,8 @@ export const googleModels = [
 				providerId: "google-vertex",
 				// GA model id on Vertex AI (the preview id is AI-Studio-only).
 				externalId: "gemini-2.5-pro-tts",
+				deprecatedAt: new Date("2026-12-09"),
+				deactivatedAt: new Date("2027-06-15"),
 				inputPrice: "1.0e-6",
 				outputPrice: "20.0e-6",
 				outputAudioPrice: "20.0e-6",
@@ -3710,6 +3829,8 @@ export const googleModels = [
 			{
 				providerId: "google-vertex",
 				externalId: "gemini-3.1-flash-tts-preview",
+				deprecatedAt: new Date("2026-12-09"),
+				deactivatedAt: new Date("2027-02-28"),
 				inputPrice: "1.0e-6",
 				outputPrice: "20.0e-6",
 				outputAudioPrice: "20.0e-6",
@@ -3823,6 +3944,8 @@ export const googleModels = [
 			{
 				providerId: "google-vertex",
 				externalId: "lyria-002",
+				deprecatedAt: new Date("2026-12-14"),
+				deactivatedAt: new Date("2027-01-28"),
 				inputPrice: "0",
 				outputPrice: "0",
 				requestPrice: "0.06",
@@ -4022,6 +4145,33 @@ export const googleModels = [
 				realtime: true,
 				supportedVoices: GEMINI_TTS_VOICES,
 				test: "skip",
+			},
+		],
+	},
+	{
+		id: "gemini-transcribe-1",
+		name: "Gemini Transcribe 1",
+		description:
+			"Google's speech-to-text model for recorded audio up to 8 hours, with word-level timestamps, speaker diarization, and custom vocabulary across up to 93 languages. Transcribes via the /v1/audio/transcriptions endpoint.",
+		family: "google",
+		output: ["transcription"],
+		releasedAt: new Date("2026-12-10"),
+		providers: [
+			{
+				providerId: "google-ai-studio",
+				externalId: "gemini-transcribe-1",
+				inputPrice: "1.25e-6",
+				inputAudioPrice: "1.25e-6",
+				outputPrice: "7.5e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 262144,
+				streaming: false,
+				vision: false,
+				audio: true,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
 			},
 		],
 	},

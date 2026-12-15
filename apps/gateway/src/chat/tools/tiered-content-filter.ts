@@ -8,6 +8,7 @@ import {
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
 	getOrgContentFilterTier,
+	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { randomFloat } from "@llmgateway/shared/random";
 
@@ -148,14 +149,14 @@ export function isContentFilterSampled(
 export async function resolveTieredContentFilterPlan(
 	organization: TieredContentFilterOrg,
 	providerId: string,
-	settings: ContentFilterSettings,
+	storedSettings: ContentFilterSettings,
 	random: () => number = randomFloat,
 ): Promise<TieredContentFilterPlan | null> {
-	// EU mode: every classifier (OpenAI moderation, jev, the internal one) runs
-	// outside the EU, so prompts never reach them.
-	if (isEuGatewayMode()) {
-		return null;
-	}
+	// EU mode runs only the internal classifier in the EU cluster, whatever
+	// settings the caller passed.
+	const settings = isEuGatewayMode()
+		? toEuContentFilterSettings(storedSettings)
+		: storedSettings;
 	// Optional: settings cached by an older release lack these fields.
 	const providerEnforced =
 		(settings.enforceProviderIds?.includes(providerId) ?? false) ||

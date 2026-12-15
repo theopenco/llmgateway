@@ -2,6 +2,7 @@ import { HTTPException } from "hono/http-exception";
 
 import { materializeAirsideModel } from "@llmgateway/actions";
 import { and, desc, eq, ne, tables } from "@llmgateway/db";
+import { getVirtualModelTarget } from "@llmgateway/models";
 
 import {
 	assertActivationKind,
@@ -64,6 +65,11 @@ export async function lockRelistableListing(
 	if (!locked || locked.status !== "delisted") {
 		throw new HTTPException(409, {
 			message: "Only delisted models can be relisted.",
+		});
+	}
+	if (getVirtualModelTarget(locked.modelName)) {
+		throw new HTTPException(409, {
+			message: "Virtual model aliases cannot be listed.",
 		});
 	}
 	await verify?.(locked);
