@@ -8,7 +8,7 @@ import {
 	vi,
 } from "vitest";
 
-import { db, eq, inArray, tables } from "@llmgateway/db";
+import { db, eq, inArray, tables, sql } from "@llmgateway/db";
 
 import {
 	acquireLease,
@@ -81,6 +81,7 @@ describe("worker", () => {
 		await db.delete(tables.organization);
 		await db.delete(tables.user);
 		await db.delete(tables.lock);
+		await db.delete(tables.dataRetentionState);
 	};
 
 	const cleanupRetentionTestData = async () => {
@@ -881,13 +882,150 @@ describe("worker", () => {
 			expect(cleanedLog?.gatewayContentFilterResponse).toBeNull();
 			// Nulling the whole column is what clears the classifier verdicts too.
 			expect(cleanedLog?.routingMetadata).toBeNull();
-			expect(cleanedLog?.dataRetentionCleanedUp).toBe(true);
+			// The legacy flag is indexed; leaving it untouched keeps updates HOT.
+			expect(cleanedLog?.dataRetentionCleanedUp).toBe(false);
+
+			const state = await db.query.dataRetentionState.findFirst();
+			expect(state?.cursorId).toBe(retentionTestIds.logId);
 
 			const recentLog = await db.query.log.findFirst({
 				where: { id: { eq: "retention-recent-log" } },
 			});
 			expect(recentLog?.routingMetadata).toEqual(expiredLog.routingMetadata);
 			expect(recentLog?.dataRetentionCleanedUp).toBe(false);
+		});
+
+		test("resumes from the stored cursor", async () => {
+			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+
+			const daysAgo = (days: number) =>
+				// eslint-disable-next-line no-mixed-operators
+				new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+			const expiredLog = (id: string, createdAt: Date) => ({
+				id,
+				requestId: id,
+				createdAt,
+				organizationId: "cursor-org",
+				projectId: "cursor-project",
+				apiKeyId: "cursor-key",
+				duration: 100,
+				requestedModel: "gpt-4o-mini",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 10,
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+				content: "payload",
+			});
+			const contentOf = async (id: string) =>
+				(await db.query.log.findFirst({ where: { id: { eq: id } } }))?.content;
+
+			await db.insert(tables.log).values([
+				// Flagged by the legacy cleanup: the first cursor starts after it.
+				{
+					...expiredLog("cursor-legacy", daysAgo(45)),
+					dataRetentionCleanedUp: true,
+				},
+				expiredLog("cursor-a", daysAgo(40)),
+				expiredLog("cursor-b", daysAgo(35)),
+			]);
+
+			await cleanupExpiredLogData();
+
+			expect(await contentOf("cursor-legacy")).toBe("payload");
+			expect(await contentOf("cursor-a")).toBeNull();
+			expect(await contentOf("cursor-b")).toBeNull();
+
+			// Behind the cursor: not revisited. Ahead of it: cleaned next run.
+			await db
+				.insert(tables.log)
+				.values([
+					expiredLog("cursor-c", daysAgo(38)),
+					expiredLog("cursor-d", daysAgo(33)),
+				]);
+
+			await cleanupExpiredLogData();
+
+			expect(await contentOf("cursor-c")).toBe("payload");
+			expect(await contentOf("cursor-d")).toBeNull();
+			const state = await db.query.dataRetentionState.findFirst();
+			expect(state?.cursorId).toBe("cursor-d");
+		});
+
+		test("keeps ties and microseconds across batch boundaries", async () => {
+			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+
+			const rows = [
+				["tie-a", "2000-01-01 00:00:00.000001"],
+				["tie-b", "2000-01-01 00:00:00.000001"],
+				["tie-c", "2000-01-01 00:00:00.000001"],
+				["us-a", "2000-01-01 00:00:00.000002"],
+				["us-b", "2000-01-01 00:00:00.000003"],
+			] as const;
+			for (const [id, createdAt] of rows) {
+				await db.insert(tables.log).values({
+					id,
+					requestId: id,
+					organizationId: "batch-org",
+					projectId: "batch-project",
+					apiKeyId: "batch-key",
+					duration: 100,
+					requestedModel: "gpt-4o-mini",
+					usedModel: "gpt-4o-mini",
+					usedProvider: "openai",
+					responseSize: 10,
+					mode: "credits",
+					usedMode: "credits",
+					content: "payload",
+				});
+				// A JS Date only holds milliseconds.
+				await db.execute(
+					sql`update log set created_at = ${createdAt}::timestamp where id = ${id}`,
+				);
+			}
+
+			await cleanupExpiredLogData(2);
+
+			const cleaned = await db.query.log.findMany({
+				where: { id: { in: rows.map(([id]) => id) } },
+			});
+			expect(cleaned.map((row) => row.content)).toEqual(rows.map(() => null));
+			const state = await db.query.dataRetentionState.findFirst();
+			expect(state).toMatchObject({
+				cursorId: "us-b",
+				cursorCreatedAt: "2000-01-01 00:00:00.000003",
+			});
+		});
+
+		test("skips the run while another worker holds the lease", async () => {
+			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+
+			await db.insert(tables.log).values({
+				id: "lease-log",
+				requestId: "lease-log",
+				// eslint-disable-next-line no-mixed-operators
+				createdAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000),
+				organizationId: "lease-org",
+				projectId: "lease-project",
+				apiKeyId: "lease-key",
+				duration: 100,
+				requestedModel: "gpt-4o-mini",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 10,
+				mode: "credits",
+				usedMode: "credits",
+				content: "payload",
+			});
+			expect(await acquireLease("data_retention_cleanup")).not.toBeNull();
+
+			await cleanupExpiredLogData();
+
+			const row = await db.query.log.findFirst({
+				where: { id: { eq: "lease-log" } },
+			});
+			expect(row?.content).toBe("payload");
+			expect(await db.query.dataRetentionState.findFirst()).toBeUndefined();
 		});
 	});
 
