@@ -1772,7 +1772,9 @@ export default function ChatPageClient({
 				await ensurePlaygroundKey();
 			} catch (error) {
 				const errorMessage = getErrorMessage(error);
-				setError(errorMessage);
+				if (wanted()) {
+					setError(errorMessage);
+				}
 				toast.error(errorMessage);
 				return undefined;
 			}
