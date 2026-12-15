@@ -164,9 +164,13 @@ OpenAI model, `alloy` is used.
 
 ElevenLabs models accept 20 named voices, including `Sarah`, `Aria`, `Roger`,
 `Laura`, `Charlie`, `George`, `Charlotte`, `Jessica`, `Brian`, and `Lily`. When
-`voice` is omitted on an ElevenLabs model, `Sarah` is used. Any raw ElevenLabs
-voice id, including voice library voices, is also accepted directly; voices
-your ElevenLabs plan cannot use fail upstream.
+`voice` is omitted on an ElevenLabs model, `Sarah` is used. ElevenLabs retires
+its original default voices on December 31, 2026, so all names except `Aria`
+and `Charlotte` now use
+ElevenLabs' suggested replacements (`Sarah` uses Talia) and can sound different
+than before. Any raw ElevenLabs voice id, including voice library voices, is
+also accepted directly; voices your ElevenLabs plan cannot use fail upstream.
+ElevenLabs offers voice library voices through its API only on paid plans.
 
 Qwen-Audio-3.0-TTS voices are model-specific and cannot be mixed between
 models: `longanlingxin` and `longanlufeng` on Plus (default `longanlingxin`),
