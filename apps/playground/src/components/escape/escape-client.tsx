@@ -28,6 +28,7 @@ import { useUser } from "@/hooks/useUser";
 import { useApi } from "@/lib/fetch-client";
 import {
 	ESCAPE_MODEL_COOKIE,
+	isRetiredModelPreference,
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { cn } from "@/lib/utils";
@@ -110,7 +111,14 @@ export function EscapeClient({
 	const { user, isLoading: isUserLoading } = useUser();
 
 	const [levelId, setLevelId] = useState(initialLevelId);
-	const [model, setModel] = useState(initialModelPreference ?? DEFAULT_MODEL);
+	// A saved pin to a retired mapping would fail every move; the cookie effect
+	// below then stores the default in its place.
+	const [model, setModel] = useState(() =>
+		initialModelPreference &&
+		!isRetiredModelPreference(initialModelPreference, models)
+			? initialModelPreference
+			: DEFAULT_MODEL,
+	);
 	const [state, setState] = useState<GameState>(() =>
 		createGame(initialLevelId),
 	);
