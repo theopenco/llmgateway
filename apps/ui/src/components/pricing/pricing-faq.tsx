@@ -21,7 +21,7 @@ interface PricingFaqItem {
 const FAQ_ITEMS: PricingFaqItem[] = [
 	{
 		question: "How much does LLM Gateway cost?",
-		answer: `No subscription is required. Buy $${CREDIT_TOP_UP_MIN_AMOUNT} to $${CREDIT_TOP_UP_MAX_AMOUNT.toLocaleString("en-US")} in credits per top-up, subject to your account limits. We add a ${MARKETING_STATS.platformFee} platform fee and an additional ${MARKETING_STATS.internationalCardFee} for cards issued outside the US. Usage is metered at provider rates.`,
+		answer: `No subscription is required. Buy $${CREDIT_TOP_UP_MIN_AMOUNT} to $${CREDIT_TOP_UP_MAX_AMOUNT.toLocaleString("en-US")} in credits per top-up, subject to your account limits. We add a ${MARKETING_STATS.platformFee} platform fee. Direct top-ups with non-US cards add ${MARKETING_STATS.internationalCardFee}. Hosted Stripe Checkout does not add that card fee. Usage is metered at provider rates.`,
 	},
 	{
 		question: "Is there a fee when I bring my own API keys?",

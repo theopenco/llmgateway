@@ -77,18 +77,15 @@ const faqData: FaqEntry[] = [
 	},
 	{
 		question: "How much does it cost?",
-		answer: `Credits: Pay-as-you-go with a flat ${MARKETING_STATS.platformFee} platform fee. Non-US issued cards incur an additional ${MARKETING_STATS.internationalCardFee} international card fee, shown in the top-up breakdown before checkout. BYOK: Use your own provider API keys for free. Enterprise: Custom SLA, dedicated infrastructure, and volume discounts. Self-host: Deploy the core gateway free under AGPLv3; enterprise features need a license. Request logs are metadata only by default; on Enterprise, full data retention is billed at ${MARKETING_STATS.dataStoragePrice} in both credits and BYOK modes.`,
+		answer: `Credits: Pay-as-you-go with a flat ${MARKETING_STATS.platformFee} platform fee. Direct top-ups with non-US cards add ${MARKETING_STATS.internationalCardFee}. Hosted Stripe Checkout does not add that card fee. BYOK: Use your own provider API keys for free. Enterprise: Custom SLA, dedicated infrastructure, and volume discounts. Self-host: Deploy the core gateway free under AGPLv3; enterprise features need a license. Request logs are metadata only by default; on Enterprise, full data retention is billed at ${MARKETING_STATS.dataStoragePrice} in both credits and BYOK modes.`,
 		content: (
 			<>
 				<p>Our pricing is simple and transparent:</p>
 				<ul className="list-disc pl-6 mt-2 space-y-1">
 					<li>
-						<strong>Credits – {MARKETING_STATS.platformFee} fee:</strong>{" "}
-						Pay-as-you-go credits to use any model with a flat{" "}
-						{MARKETING_STATS.platformFee} platform fee on purchases. Non-US
-						issued cards incur an additional{" "}
-						{MARKETING_STATS.internationalCardFee} international card fee, shown
-						clearly in the top-up breakdown before checkout.
+						<strong>Credits – {MARKETING_STATS.platformFee} fee:</strong> Direct
+						top-ups with non-US cards add {MARKETING_STATS.internationalCardFee}
+						. Hosted Stripe Checkout does not add that card fee.
 					</li>
 					<li>
 						<strong>Bring Your Own Keys – free:</strong> Use your own LLM

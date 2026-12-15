@@ -321,7 +321,7 @@ export default function ClaudeCodeAlternativePage() {
 								href="/coding-models"
 								className="underline underline-offset-4 hover:text-foreground"
 							>
-								the full model catalog
+								the DevPass coding catalog
 							</Link>{" "}
 							or{" "}
 							<Link

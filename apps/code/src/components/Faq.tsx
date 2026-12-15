@@ -271,7 +271,7 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 		},
 		{
 			question: "What if I hit the weekly premium allowance mid-week?",
-			answer: `Redeem a Reset Pass: it instantly restores your full weekly premium allowance and starts a fresh 7-day window. A pass removes the weekly limit only — it doesn't add credits, so usage still draws from your monthly allowance. Max includes ${DEV_PLAN_INCLUDED_RESET_PASSES.max} passes per billing cycle; on every tier, extra passes are a one-time purchase from your dashboard ($${DEV_PLAN_RESET_PASS_PRICES.lite} on Lite, $${DEV_PLAN_RESET_PASS_PRICES.pro} on Pro, $${DEV_PLAN_RESET_PASS_PRICES.max} on Max). Standard models keep working the whole time, and if you're resetting every week, upgrading a tier is usually the better deal.`,
+			answer: `A Reset Pass restores the weekly premium allowance. The next billed premium request starts a new seven-day window. Daily and monthly limits still apply. Max includes ${DEV_PLAN_INCLUDED_RESET_PASSES.max} passes per cycle. Extra passes cost $${DEV_PLAN_RESET_PASS_PRICES.lite} on Lite, $${DEV_PLAN_RESET_PASS_PRICES.pro} on Pro, and $${DEV_PLAN_RESET_PASS_PRICES.max} on Max.`,
 		},
 		{
 			question: "Does the weekly premium allowance reset when my plan renews?",
@@ -305,19 +305,18 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 		},
 		{
 			question: "Can I get a refund?",
-			answer: `Yes — DevPass comes with a first-month guarantee, and you don't need to email anyone. If you've used less than ${SELF_REFUND_USAGE_PERCENT}% of your monthly allowance, open Billing in your dashboard and hit Refund on the charge: your first month comes back in full, up to ${SELF_REFUND_WINDOW_DAYS} days after the purchase. The refund ends your plan immediately, and there's no cancellation fee.`,
+			answer: `Open Billing to request a refund for the latest active plan payment within ${SELF_REFUND_WINDOW_DAYS} days if less than ${SELF_REFUND_USAGE_PERCENT}% of the allowance has been used. A full refund triggers a cancellation request. Check Billing to confirm your plan has ended.`,
 			content: (
 				<>
-					Yes — DevPass comes with a <strong>first-month guarantee</strong>, and
-					you don&apos;t need to email anyone. If you&apos;ve used less than{" "}
-					{SELF_REFUND_USAGE_PERCENT}% of your monthly allowance, open{" "}
+					If you&apos;ve used less than {SELF_REFUND_USAGE_PERCENT}% of your
+					allowance, open{" "}
 					<Link href="/dashboard/billing" className="underline">
 						Billing
 					</Link>{" "}
-					in your dashboard and hit <strong>Refund</strong> on the charge: your
-					first month comes back in full, up to {SELF_REFUND_WINDOW_DAYS} days
-					after the purchase. The refund ends your plan immediately, and
-					there&apos;s no cancellation fee.
+					in your dashboard and choose <strong>Refund</strong> on your latest
+					active plan payment within {SELF_REFUND_WINDOW_DAYS} days. A full
+					refund triggers a cancellation request. Check Billing to confirm the
+					plan has ended.
 				</>
 			),
 		},

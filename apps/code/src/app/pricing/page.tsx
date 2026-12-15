@@ -203,7 +203,7 @@ export default function PricingPage() {
 								Pricing &amp; plans
 							</div>
 							<h1 className="mb-5 text-4xl font-bold tracking-tight sm:text-5xl">
-								Flat rate. Every model.
+								Flat rate. One coding catalog.
 								<br />
 								<span className="text-muted-foreground">No token math.</span>
 							</h1>
@@ -242,9 +242,9 @@ export default function PricingPage() {
 								Where the plans differ
 							</h2>
 							<p className="mt-3 text-muted-foreground">
-								Every tier ships with the full model catalog. Four dials change:
-								your monthly usage allowance, its daily pacing, the weekly
-								premium-model fair-use, and support.
+								Every tier includes the DevPass coding catalog. Compare monthly
+								usage, daily pacing, weekly premium limits, Reset Passes, and
+								support.
 							</p>
 						</div>
 

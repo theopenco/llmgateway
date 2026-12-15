@@ -119,7 +119,7 @@ const ko: PricingCopy = {
 			description: "저녁과 주말에 코딩하는 분께",
 			support: "이메일",
 			features: [
-				"Claude, GPT, Gemini를 비롯한 모든 모델",
+				"DevPass에서 지원하는 코딩 모델",
 				"DevPass Code, Claude Code, OpenCode, Empryo, SoulForge 등 OpenAI 호환 코딩 도구",
 				"요청마다 비용을 보여 주는 실시간 대시보드",
 			],
@@ -149,7 +149,10 @@ const ko: PricingCopy = {
 	usageBadge: (ratio) => `사용량 ${toKoreanRatio(ratio)}`,
 	usageNote: (ratio) =>
 		`결제 금액의 ${toKoreanRatio(ratio)}만큼 모델을 쓰고, 사용량은 제공사 공식 요금으로 계산합니다.`,
-	catalog: ["모델 카탈로그", "100개 이상"],
+	catalog: [
+		"지원하는 코딩 모델",
+		`${Number.parseInt(MARKETING_STATS.codingModels, 10)}개 이상`,
+	],
 	dailyPacing: ["일일 사용 한도", (percent) => `하루에 크레딧의 ${percent}%`],
 	frontier: ["프런티어 공정 사용", (percent) => `주당 크레딧의 ${percent}%`],
 	rollover: ["미사용분 이월", (amount) => `최대 ${amount}`],
@@ -159,7 +162,7 @@ const ko: PricingCopy = {
 	currencyNote:
 		"모든 요금은 미국 달러(USD)로 청구됩니다. 원화 청구 금액은 카드사 환율과 해외 결제 수수료에 따라 달라집니다.",
 	pacingNote: (inputPrice, outputPrice) =>
-		`일일 사용 한도는 월 한도가 한꺼번에 소진되지 않도록 결제 주기에 걸쳐 나눠 줍니다. 연속된 24시간 동안 요금제 카드에 표시된 비율만큼의 월 크레딧을 모든 모델에 쓸 수 있습니다. 프런티어 공정 사용은 프리미엄 모델에 추가로 적용되는 주간 한도입니다. 공개 할인을 적용한 뒤 입력 100만 토큰당 $${inputPrice} 이상이거나 출력 100만 토큰당 $${outputPrice} 이상인 모델이 프리미엄 모델입니다. 그 밖의 모델은 월 한도 전체를 쓰고, 갱신할 때 남은 한도는 요금제 카드에 표시된 금액까지 다음 주기로 이월됩니다. 숨은 속도 제한은 없습니다. 한도에 닿더라도 대시보드에서 종량제 초과 사용을 켜면 크레딧 잔액에서 제공사 요금으로 계속 코딩할 수 있습니다.`,
+		`일일 사용 한도는 월 한도가 한꺼번에 소진되지 않도록 결제 주기에 걸쳐 나눠 줍니다. 연속된 24시간 동안 요금제 카드에 표시된 비율만큼의 월 크레딧을 지원하는 코딩 모델에 쓸 수 있습니다. 프런티어 공정 사용은 프리미엄 모델에 추가로 적용되는 주간 한도입니다. 공개 할인을 적용한 뒤 입력 100만 토큰당 $${inputPrice} 이상이거나 출력 100만 토큰당 $${outputPrice} 이상인 모델이 프리미엄 모델입니다. 그 밖의 모델은 월 한도 전체를 쓰고, 갱신할 때 남은 한도는 요금제 카드에 표시된 금액까지 다음 주기로 이월됩니다. 숨은 속도 제한은 없습니다. 한도에 닿더라도 대시보드에서 종량제 초과 사용을 켜면 크레딧 잔액에서 제공사 요금으로 계속 코딩할 수 있습니다.`,
 	guaranteeTitle: "첫 달 환불 보장",
 	guarantee: (billing, days, percent) => (
 		<>

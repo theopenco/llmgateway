@@ -7,7 +7,7 @@ Last updated: 2026-12-15
 ## Managed cloud — pay-as-you-go credits
 
 - Price: $0 subscription. Prepaid credits, $10 minimum / $5,000 maximum per top-up.
-- Platform fee: flat 5% added at credit purchase (plus 1.5% for international cards).
+- Platform fee: 5% on credit purchases. Direct top-ups with non-US cards add 1.5%. Hosted Stripe Checkout does not add that card fee.
 - Token pricing: provider list rates per token — no markup on tokens. Live per-model prices: https://llmgateway.io/models
 - Image pricing: provider rates, per image or per image token depending on the model. Lowest live price of one image per model: https://llmgateway.io/products/image-generation
 - Includes: access to the live model catalogue, automatic failover, response caching, usage analytics, and cost tracking.
@@ -29,7 +29,7 @@ Last updated: 2026-12-15
 
 ## Refunds
 
-- Organization owners can refund their latest eligible purchase in Billing within 14 days if less than 10% of the credits or allowance have been used. Refunding an active plan ends it immediately.
+- Organization owners can refund their latest eligible purchase in Billing within 14 days if less than 10% of the credits or allowance have been used. A full plan refund requests cancellation. Check the subscription status after the refund.
 - Applies to credit top-ups, DevPass plan payments, and Lounge memberships. DevPass Reset Passes: within 7 days, while the pass is unused.
 
 ## Related products

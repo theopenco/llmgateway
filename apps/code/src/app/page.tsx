@@ -53,7 +53,7 @@ const featuredTools = [
 		name: "Claude Code",
 		icon: AnthropicIcon,
 		description:
-			"Two env vars and Claude Code routes through LLM Gateway. Use any model — Claude, GPT-5, Gemini, GLM — and switch mid-session with /model.",
+			"Configure Claude Code with your DevPass key, then choose a supported coding model with /model.",
 		setup: "ANTHROPIC_BASE_URL + AUTH_TOKEN",
 	},
 	{
@@ -96,7 +96,7 @@ const steps = [
 		step: "03",
 		title: "Switch models freely",
 		description:
-			"Claude Opus 4.8 for architecture, GPT-5.5 for review, Gemini 3.1 Pro for fresh eyes — same key, no extra cost.",
+			"Use one key to switch between supported coding models. Each request draws from your allowance at the provider’s rate.",
 	},
 ];
 
@@ -152,7 +152,7 @@ export default function LandingPage() {
 								<h1 className="font-display mb-6 text-5xl font-bold tracking-tight text-balance sm:text-6xl lg:text-7xl">
 									One AI coding subscription.
 									<br />
-									Every model.
+									{MARKETING_STATS.codingModels} coding models.
 									<br />
 									<span className="text-muted-foreground">
 										Three flat prices.
@@ -199,7 +199,7 @@ export default function LandingPage() {
 				{/* Works-with marquee + proof */}
 				<section className="border-y bg-muted/20 py-12">
 					<p className="mb-8 text-center font-mono text-xs uppercase tracking-[0.25em] text-muted-foreground">
-						Works with every agent
+						Compatible coding agents
 					</p>
 					<div className="relative">
 						<div
@@ -440,19 +440,18 @@ export default function LandingPage() {
 					<div className="container mx-auto max-w-6xl">
 						<div className="mb-10 max-w-2xl">
 							<p className="mb-3 font-mono text-xs uppercase tracking-[0.25em] text-muted-foreground">
-								The latest flagships
+								The DevPass catalog
 							</p>
 							<h2 className="font-display mb-3 text-3xl font-bold tracking-tight sm:text-4xl">
-								Every plan ships with the newest models
+								One coding catalog on all three plans
 							</h2>
 							<p className="text-muted-foreground">
-								Claude Opus 4.8, Gemini 3.1 Pro, GPT-5.5, plus the strongest
-								open-weight Chinese coders — included on every tier.
+								Choose a model for your task. Premium models also count toward
+								your weekly allowance.
 							</p>
 							<p className="mt-3 text-sm text-muted-foreground">
-								Every request is smart-routed to the best provider in real time
-								— picking a specific provider isn&apos;t possible on DevPass. If
-								you need provider pinning, use{" "}
+								DevPass selects the provider for you. If you need provider
+								pinning, use{" "}
 								<Link
 									href="https://llmgateway.io"
 									className="underline underline-offset-2 hover:text-foreground"
@@ -497,7 +496,7 @@ export default function LandingPage() {
 							/>
 							<CodeCTATracker cta="browse_models" location="bottom_cta">
 								<Button size="lg" variant="ghost" asChild>
-									<Link href="/coding-models">Browse all models</Link>
+									<Link href="/coding-models">Browse coding models</Link>
 								</Button>
 							</CodeCTATracker>
 						</div>

@@ -13,18 +13,18 @@ import type { Metadata } from "next";
 
 export const metadata: Metadata = {
 	title: "LLM API Pricing — Provider Rates, Free BYOK",
-	description: `Pay provider rates. Credit purchases add a ${MARKETING_STATS.platformFee} platform fee plus ${MARKETING_STATS.internationalCardFee} for non-US cards. No platform fee on your own keys.`,
+	description: `Pay provider rates. A ${MARKETING_STATS.platformFee} platform fee applies on credit purchases. Non-US card fees may apply. No platform fee on your own keys.`,
 	alternates: { canonical: "/pricing" },
 	openGraph: {
 		title: "LLM API Pricing — Provider Rates, Free BYOK",
-		description: `Buy credits with a ${MARKETING_STATS.platformFee} fee plus ${MARKETING_STATS.internationalCardFee} for non-US cards, or bring your own provider keys with no platform fee.`,
+		description: `Pay provider rates. A ${MARKETING_STATS.platformFee} platform fee applies on credit purchases. Non-US card fees may apply. No platform fee on your own keys.`,
 		type: "website",
 		url: "https://llmgateway.io/pricing",
 	},
 	twitter: {
 		card: "summary_large_image",
 		title: "LLM API Pricing — Provider Rates, Free BYOK",
-		description: `Buy credits with a ${MARKETING_STATS.platformFee} fee plus ${MARKETING_STATS.internationalCardFee} for non-US cards, or bring your own provider keys with no platform fee.`,
+		description: `Pay provider rates. A ${MARKETING_STATS.platformFee} platform fee applies on credit purchases. Non-US card fees may apply. No platform fee on your own keys.`,
 	},
 };
 
@@ -45,7 +45,7 @@ const pricingSchema = {
 			name: "Free",
 			price: "0",
 			priceCurrency: "USD",
-			description: `No subscription. Credit purchases add ${MARKETING_STATS.platformFee} plus ${MARKETING_STATS.internationalCardFee} for non-US cards. No platform fee on your own keys.`,
+			description: `No subscription. Credit purchases add a ${MARKETING_STATS.platformFee} platform fee. Direct top-ups with non-US cards add ${MARKETING_STATS.internationalCardFee}. Hosted Stripe Checkout does not add that card fee.`,
 			url: "https://llmgateway.io/pricing",
 		},
 		{

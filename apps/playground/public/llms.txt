@@ -10,7 +10,7 @@ Last updated: 2026-12-15
 - Plus: $19/month for $47.50 in usage. Adds frontier chat models.
 - Pro: $49/month for $147 in usage. Same models as Plus.
 - Membership credits reset monthly. Unused credits do not roll over.
-- Refund the latest active membership payment within 14 days while less than 10% of its allowance has been used. Refunding ends the membership immediately.
+- Refund the latest active membership payment within 14 days while less than 10% of its allowance has been used. A full refund requests cancellation. Check your membership status after the refund.
 
 ## Key pages
 

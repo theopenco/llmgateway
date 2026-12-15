@@ -22,7 +22,7 @@ interface PricingFeature {
 const pricingFeatures: PricingFeature[] = [
 	{
 		name: "Platform Fees",
-		free: `${MARKETING_STATS.platformFee} on credit purchases, plus ${MARKETING_STATS.internationalCardFee} for non-US cards`,
+		free: `${MARKETING_STATS.platformFee} on credit purchases; non-US card fee may apply`,
 		enterprise: "Volume discounts",
 	},
 	{

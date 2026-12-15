@@ -179,7 +179,7 @@ export default function StartPage() {
 								How it works
 							</p>
 							<h2 className="font-display text-3xl font-bold tracking-tight sm:text-4xl">
-								Coding with every model in minutes
+								Connect your coding agent in minutes
 							</h2>
 						</div>
 						<div className="grid gap-10 md:grid-cols-3 md:gap-6">
@@ -321,7 +321,7 @@ export default function StartPage() {
 					/>
 					<div className="container relative mx-auto max-w-2xl text-center">
 						<h2 className="font-display mb-4 text-4xl font-bold tracking-tight sm:text-5xl">
-							One subscription. Every model.
+							One subscription. Your choice of coding model.
 						</h2>
 						<p className="mb-9 text-lg text-muted-foreground">
 							Pick a plan, paste your key, get back to building.

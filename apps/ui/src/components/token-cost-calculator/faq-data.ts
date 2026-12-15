@@ -38,7 +38,7 @@ export const CALCULATOR_FAQ: CalculatorFaqItem[] = [
 	},
 	{
 		question: "Does LLM Gateway add a markup or platform fee?",
-		answer: `Provider token rates have no platform markup. Credit purchases add a ${MARKETING_STATS.platformFee} platform fee, plus ${MARKETING_STATS.internationalCardFee} on non-US cards. There is no platform fee on your own provider keys.`,
+		answer: `Provider token rates have no platform markup. Credit purchases add a ${MARKETING_STATS.platformFee} platform fee. Direct top-ups with non-US cards add ${MARKETING_STATS.internationalCardFee}. Hosted Stripe Checkout does not add that card fee. There is no platform fee on your own provider keys.`,
 	},
 	{
 		question: "How accurate are these cost estimates?",

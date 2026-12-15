@@ -60,9 +60,9 @@ const faqItems: { question: string; answer: ReactNode }[] = [
 				<Link href="/dashboard/billing" className="underline">
 					Billing
 				</Link>{" "}
-				in your dashboard — no email needed. You get your first month back in
-				full, up to {SELF_REFUND_WINDOW_DAYS} days after the purchase; the
-				refund ends the plan right away, and there&apos;s no cancellation fee.
+				in your dashboard within {SELF_REFUND_WINDOW_DAYS} days of payment. A
+				full refund triggers a cancellation request. Check Billing to confirm
+				the plan has ended.
 			</>
 		),
 	},

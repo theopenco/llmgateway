@@ -44,17 +44,17 @@ Last updated: 2026-12-15
 - Real-time dashboard with per-request cost and latency
 - Switch tiers or cancel anytime — no lock-in, no cancellation fee
 - Daily pacing keeps the allowance spread across the whole cycle; each rolling 24-hour window can use the published share of the monthly allowance
-- Optional pay-as-you-go overflow: keep going past plan limits with prepaid credits. Purchases add 5% plus 1.5% for non-US cards.
+- Optional pay-as-you-go overflow: keep going past plan limits with prepaid credits. Saved-card top-ups add 5% plus 1.5% for non-US cards, subject to your account’s rolling 24-hour limit including fees.
 - [Reset Passes](https://docs.llmgateway.io/learn/reset-passes) restore the weekly premium allowance only. Purchases pause above 95% monthly usage.
 
 ## Refunds
 
-- Refund the latest active plan payment (start, renewal, or upgrade) within 14 days if less than 10% of the allowance has been used. Refunding ends the plan immediately.
+- Refund the latest active plan payment (start, renewal, or upgrade) within 14 days if less than 10% of the allowance has been used. A full refund requests cancellation. Check Billing to confirm the plan has ended.
 - Reset Passes: within 7 days, while the pass is unused.
 
 ## Notes
 
-- Billing is monthly only; there is no annual plan.
+- Prices are in USD. Billing is monthly only; there is no annual plan.
 - DevPass always smart-routes each request to the best provider; provider pinning is not available (use LLM Gateway pay-as-you-go for that).
 - Human-readable pricing page: https://devpass.llmgateway.io/pricing
 - Plan comparisons: https://devpass.llmgateway.io/compare

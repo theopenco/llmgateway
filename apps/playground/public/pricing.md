@@ -32,7 +32,7 @@ Last updated: 2026-12-15
 
 ## Refunds
 
-- Refund the latest active membership payment within 14 days while less than 10% of its allowance has been used. Refunding ends the membership immediately.
+- Refund the latest active membership payment within 14 days while less than 10% of its allowance has been used. A full refund requests cancellation. Check your membership status after the refund.
 
 ## Notes
 
