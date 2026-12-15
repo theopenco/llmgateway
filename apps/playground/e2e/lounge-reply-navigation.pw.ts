@@ -209,7 +209,15 @@ test("a prompt sent before New Chat has finished navigating stays on screen", as
 	await expect(
 		page.getByRole("button", { name: "Submit", exact: true }),
 	).toBeEnabled();
+	const creating = page.waitForRequest(
+		(request) =>
+			request.method() === "POST" &&
+			new URL(request.url()).pathname.endsWith("/chats"),
+	);
 	await box.press("Enter");
+	// The chat is being created while the earlier chat's URL is still shown.
+	await creating;
+	await expect(page).toHaveURL(/[?&]id=/);
 	navigation.resolve(null);
 	await expect(page).not.toHaveURL(/[?&]id=/);
 	creation.resolve(null);

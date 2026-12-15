@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	createLoungeSession,
+	discardReplies,
 	discardReply,
 	findLiveReply,
 	type LoungeSession,
@@ -19,7 +20,9 @@ function openStream() {
 			controller = started;
 		},
 	});
+	const requested = vi.fn();
 	vi.stubGlobal("fetch", async (_input: unknown, init?: RequestInit) => {
+		requested();
 		init?.signal?.addEventListener("abort", () =>
 			controller?.error(new DOMException("Aborted", "AbortError")),
 		);
@@ -28,6 +31,7 @@ function openStream() {
 		});
 	});
 	return {
+		requested,
 		finish: (text: string) => {
 			for (const chunk of [
 				{ type: "start" },
@@ -141,6 +145,61 @@ describe("lounge sessions", () => {
 		expect(shown.onIdle).toHaveBeenCalledOnce();
 		expect(findLiveReply("chat-deleted", userId)).toBeUndefined();
 
+		const end = await shown.ended;
+		expect(end.result.isAbort).toBe(true);
+		expect(end.reply).toBeNull();
+	});
+
+	it("cancel a prompt still being saved when stopped", () => {
+		const session = createLoungeSession();
+		const shown = view(session);
+		session.track({ chatId: "chat-left", isNewChat: false }, userId);
+		const wanted = session.sending();
+
+		session.stop();
+		expect(wanted()).toBe(false);
+		expect(shown.onIdle).toHaveBeenCalledOnce();
+		expect(findLiveReply("chat-left", userId)).toBeUndefined();
+		// A send begun after the stop is not affected.
+		expect(session.sending()()).toBe(true);
+	});
+
+	it("become resumable once the user who asked is known", () => {
+		const session = createLoungeSession();
+		session.track({ chatId: "chat-early", isNewChat: false });
+		expect(findLiveReply("chat-early", userId)).toBeUndefined();
+
+		session.own(userId);
+		expect(findLiveReply("chat-early", userId)).toBe(session);
+		session.track(null);
+	});
+
+	it("stop comparison replies with their deleted parent", () => {
+		const parent = createLoungeSession();
+		const child = createLoungeSession();
+		const other = createLoungeSession();
+		parent.track({ chatId: "chat-parent", isNewChat: false }, userId);
+		child.track(
+			{ chatId: "chat-child", isNewChat: false, parentChatId: "chat-parent" },
+			userId,
+		);
+		other.track({ chatId: "chat-other", isNewChat: false }, userId);
+
+		discardReply("chat-parent");
+		expect(findLiveReply("chat-parent", userId)).toBeUndefined();
+		expect(findLiveReply("chat-child", userId)).toBeUndefined();
+		expect(findLiveReply("chat-other", userId)).toBe(other);
+		other.track(null);
+	});
+
+	it("stop a temporary chat's reply on sign-out", async () => {
+		const stream = openStream();
+		const session = createLoungeSession();
+		const shown = view(session);
+		ask(session);
+		await vi.waitFor(() => expect(stream.requested).toHaveBeenCalled());
+
+		discardReplies();
 		const end = await shown.ended;
 		expect(end.result.isAbort).toBe(true);
 		expect(end.reply).toBeNull();

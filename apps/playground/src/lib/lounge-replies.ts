@@ -1,4 +1,5 @@
 import { Chat } from "@ai-sdk/react";
+import { DefaultChatTransport } from "ai";
 
 import type { ChatOnFinishCallback, UIMessage } from "ai";
 
@@ -8,6 +9,8 @@ export type ChatFinish = Parameters<ChatOnFinishCallback<UIMessage>>[0];
 export interface ReplyTarget {
 	chatId: string;
 	isNewChat: boolean;
+	/** A comparison chat's primary chat: deleting it deletes this one too. */
+	parentChatId?: string;
 }
 
 export interface ReplyEnd {
@@ -34,24 +37,59 @@ export interface LoungeSession {
 	 * resume the reply.
 	 */
 	track: (reply: ReplyTarget | null, userId?: string) => void;
+	/** Names the user who asked, if they loaded after a reply was tracked. */
+	own: (userId: string) => void;
 	replying: () => boolean;
+	/**
+	 * Call as a send begins. The returned check turns false once the session
+	 * is stopped, so a prompt saved after that starts no reply.
+	 */
+	sending: () => () => boolean;
+	/**
+	 * Stops the reply and the sends begun before. A streaming reply still
+	 * saves what arrived; a prompt still being saved leaves nothing owed.
+	 */
+	stop: () => void;
 }
 
 // Sessions that owe a reply, by chat id. They live outside React so a reply
 // keeps generating after its page unmounts, and the page that reopens the chat
 // can show it again.
-const replies = new Map<string, { session: LoungeSession; userId: string }>();
+const replies = new Map<
+	string,
+	{ session: LoungeSession; userId: string; parentChatId?: string }
+>();
+// Sessions with a request in flight, a temporary chat's included.
+const requesting = new Set<LoungeSession>();
 
 export function createLoungeSession(): LoungeSession {
 	let reply: ReplyTarget | null = null;
 	let error: Error | null = null;
 	let view: ReplyView | undefined;
+	let owner: string | undefined;
+	let stops = 0;
+	const register = () => {
+		if (reply && owner) {
+			replies.set(reply.chatId, {
+				session,
+				userId: owner,
+				parentChatId: reply.parentChatId,
+			});
+		}
+	};
 	const session: LoungeSession = {
 		chat: new Chat<UIMessage>({
+			transport: new DefaultChatTransport({
+				fetch: (input, init) => {
+					requesting.add(session);
+					return fetch(input, init);
+				},
+			}),
 			onError: (failure) => {
 				error = failure;
 			},
 			onFinish: async (result) => {
+				requesting.delete(session);
 				const end = { result, reply, error };
 				error = null;
 				try {
@@ -72,14 +110,29 @@ export function createLoungeSession(): LoungeSession {
 				replies.delete(owed.chatId);
 			}
 			reply = next;
-			if (next && userId) {
-				replies.set(next.chatId, { session, userId });
-			}
+			owner = userId ?? owner;
+			register();
 			if (owed && !next) {
 				view?.onIdle();
 			}
 		},
+		own: (userId) => {
+			owner = userId;
+			register();
+		},
 		replying: () => reply !== null,
+		sending: () => {
+			const at = stops;
+			return () => stops === at;
+		},
+		stop: () => {
+			stops += 1;
+			const { status } = session.chat;
+			if (status !== "submitted" && status !== "streaming") {
+				session.track(null);
+			}
+			void session.chat.stop();
+		},
 	};
 	return session;
 }
@@ -93,17 +146,26 @@ export function findLiveReply(
 	return live && live.userId === userId ? live.session : undefined;
 }
 
-/** Stops the reply of a chat that is gone, leaving nothing to save. */
+function discard(session: LoungeSession) {
+	session.track(null);
+	session.stop();
+}
+
+/**
+ * Stops the replies of a chat that is gone, its comparison chats' included,
+ * leaving nothing to save.
+ */
 export function discardReply(chatId: string) {
-	const live = replies.get(chatId);
-	if (live) {
-		live.session.track(null);
-		void live.session.chat.stop();
+	for (const [id, live] of Array.from(replies)) {
+		if (id === chatId || live.parentChatId === chatId) {
+			discard(live.session);
+		}
 	}
 }
 
+/** Stops every reply in this tab, saved chat or not. */
 export function discardReplies() {
-	for (const chatId of Array.from(replies.keys())) {
-		discardReply(chatId);
-	}
+	const sessions = new Set(requesting);
+	replies.forEach((live) => sessions.add(live.session));
+	sessions.forEach(discard);
 }

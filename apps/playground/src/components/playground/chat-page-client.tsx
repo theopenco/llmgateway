@@ -555,11 +555,31 @@ function useLoungeChat({
 		return () => end(panel);
 	}, [session, begin, end, panel]);
 
+	// Who is signed in can load after a send began: its reply is resumable
+	// from then on.
+	useEffect(() => {
+		if (userId) {
+			session.own(userId);
+		}
+	}, [session, userId]);
+
 	const trackReply = useCallback(
-		(id: string | null, isNewChat = false) =>
-			session.track(id ? { chatId: id, isNewChat } : null, userId),
+		(id: string | null, isNewChat = false, parentChatId?: string | null) =>
+			session.track(
+				id
+					? { chatId: id, isNewChat, ...(parentChatId ? { parentChatId } : {}) }
+					: null,
+				userId,
+			),
 		[session, userId],
 	);
+	// A send checks this after each wait: false once the panel shows another
+	// session or this one was stopped, so the send starts no reply.
+	const startSend = useCallback(() => {
+		const sending = session.sending();
+		return () => isShown() && sending();
+	}, [session, isShown]);
+	const stopSession = useCallback(() => session.stop(), [session]);
 	const resumeReply = useCallback(
 		(id: string | null) => {
 			const live = findLiveReply(id, userId);
@@ -583,8 +603,9 @@ function useLoungeChat({
 		...chat,
 		beginTurn,
 		endTurn,
-		isShown,
 		trackReply,
+		startSend,
+		stopSession,
 		resumeReply,
 		newSession,
 		isBlank,
@@ -747,8 +768,9 @@ export default function ChatPageClient({
 		addToolApprovalResponse,
 		beginTurn,
 		endTurn,
-		isShown,
 		trackReply,
+		startSend,
+		stopSession,
 		resumeReply,
 		newSession,
 		isBlank,
@@ -1610,7 +1632,10 @@ export default function ChatPageClient({
 		ensurePlaygroundKey,
 	]);
 
-	const ensureCurrentChat = async (userMessage?: string): Promise<string> => {
+	const ensureCurrentChat = async (
+		userMessage: string,
+		wanted: () => boolean,
+	): Promise<string> => {
 		if (chatIdRef.current) {
 			return chatIdRef.current;
 		}
@@ -1631,6 +1656,10 @@ export default function ChatPageClient({
 				},
 			});
 			const newChatId = chatData.chat.id;
+			// Left while it was created: the chat open now stays as it is.
+			if (!wanted()) {
+				return newChatId;
+			}
 
 			setCurrentChatId(newChatId);
 			chatIdRef.current = newChatId; // Manually update the ref
@@ -1648,7 +1677,9 @@ export default function ChatPageClient({
 
 			return newChatId;
 		} catch (error) {
-			setError("Failed to create a new chat. Please try again.");
+			if (wanted()) {
+				setError("Failed to create a new chat. Please try again.");
+			}
 			throw error;
 		}
 	};
@@ -1710,6 +1741,7 @@ export default function ChatPageClient({
 		// Owed from here on: reopening the chat before the prompt is saved
 		// resumes this send instead of opening the chat without it.
 		trackReply(chatIdRef.current);
+		const wanted = startSend();
 		let readyToStream = false;
 		try {
 			if (!ensureBillableContext()) {
@@ -1725,7 +1757,7 @@ export default function ChatPageClient({
 			}
 			// The chat was left while credentials loaded: the prompt stays in the
 			// composer instead of landing in whichever chat is open now.
-			if (!isShown()) {
+			if (!wanted()) {
 				return undefined;
 			}
 
@@ -1761,10 +1793,13 @@ export default function ChatPageClient({
 			}
 
 			const isNewChat = !chatIdRef.current;
+			let chatId: string | undefined;
 
 			try {
-				const chatId = await ensureCurrentChat(content);
-				trackReply(chatId, isNewChat);
+				chatId = await ensureCurrentChat(content, wanted);
+				if (wanted()) {
+					trackReply(chatId, isNewChat);
+				}
 
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
@@ -1788,6 +1823,10 @@ export default function ChatPageClient({
 					error?.status === 404 &&
 					error?.message?.includes("Chat not found")
 				) {
+					// Left meanwhile: the chat open now is not the one that is gone.
+					if (!wanted()) {
+						return undefined;
+					}
 					clearingChatRef.current = true;
 					chatIdRef.current = null;
 					setCurrentChatId(null);
@@ -1795,8 +1834,10 @@ export default function ChatPageClient({
 
 					// Try again with a new chat
 					try {
-						const newChatId = await ensureCurrentChat(content);
-						trackReply(newChatId, true);
+						const newChatId = await ensureCurrentChat(content, wanted);
+						if (wanted()) {
+							trackReply(newChatId, true);
+						}
 						const savedMessage = await addMessage.mutateAsync({
 							params: { path: { id: newChatId } },
 							body: {
@@ -1833,15 +1874,17 @@ export default function ChatPageClient({
 					toast.error(errorMessage);
 
 					// If it was a new chat and we failed to add the first message, delete the chat
-					if (isNewChat && chatIdRef.current) {
+					if (isNewChat && chatId) {
 						try {
 							await deleteChat.mutateAsync({
-								params: { path: { id: chatIdRef.current } },
+								params: { path: { id: chatId } },
 							});
-							setCurrentChatId(null);
-							clearingChatRef.current = true;
-							chatIdRef.current = null;
-							setMessages([]);
+							if (chatIdRef.current === chatId) {
+								setCurrentChatId(null);
+								clearingChatRef.current = true;
+								chatIdRef.current = null;
+								setMessages([]);
+							}
 						} catch (cleanupError) {
 							toast.error(
 								"Failed to cleanup chat: " + getErrorMessage(cleanupError),
@@ -1852,6 +1895,12 @@ export default function ChatPageClient({
 				}
 			} finally {
 				setIsLoading(false);
+			}
+
+			// Left while the prompt was saved: it stays in its chat, but starts no
+			// reply there and is not mirrored to the panels open now.
+			if (!wanted()) {
+				return undefined;
 			}
 
 			// When sync is enabled and comparison windows are open, mirror the
@@ -2060,6 +2109,7 @@ export default function ChatPageClient({
 		setError(null);
 		setFinishReason(null);
 		trackReply(chatId);
+		const wanted = startSend();
 		try {
 			const images = getImagesForStorage(message);
 			const audios = getAudiosForStorage(message);
@@ -2071,7 +2121,7 @@ export default function ChatPageClient({
 					...(audios.length ? { audios: JSON.stringify(audios) } : {}),
 				},
 			});
-			if (chatIdRef.current !== chatId) {
+			if (chatIdRef.current !== chatId || !wanted()) {
 				endTurn();
 				trackReply(null);
 				return false;
@@ -2088,15 +2138,16 @@ export default function ChatPageClient({
 		}
 	};
 
-	// Leaving a conversation stops its replies, comparison panels included.
-	// What already arrived is saved by the sessions left behind.
+	// Leaving a conversation stops its replies, comparison panels included,
+	// and the prompts still being saved for them. What already arrived is
+	// saved by the sessions left behind.
 	const stopReplies = () => {
-		void stop();
+		stopSession();
 		for (const childId of [
 			...comparisonChatIds,
 			...Object.values(extraPanelChatIdsRef.current),
 		]) {
-			void findLiveReply(childId, user?.id)?.chat.stop();
+			findLiveReply(childId, user?.id)?.stop();
 		}
 	};
 
@@ -3045,6 +3096,7 @@ function ExtraChatPanel({
 		beginTurn,
 		endTurn,
 		trackReply,
+		startSend,
 		resumeReply,
 		resumed,
 		turnPending,
@@ -3387,7 +3439,11 @@ function ExtraChatPanel({
 					(p.type === "file" && p.mediaType?.startsWith("image/")) ||
 					p.type === "image_url",
 			);
-			trackReply(comparisonChatIdRef.current);
+			trackReply(
+				comparisonChatIdRef.current,
+				false,
+				primaryChatIdRef.current ?? primaryChatId,
+			);
 			if (comparisonChatIdRef.current) {
 				persistPanelSettings(comparisonChatIdRef.current);
 			}
@@ -3396,6 +3452,8 @@ function ExtraChatPanel({
 		[
 			beginTurn,
 			trackReply,
+			primaryChatIdRef,
+			primaryChatId,
 			regenerate,
 			buildRequestOptions,
 			persistPanelSettings,
@@ -3415,14 +3473,23 @@ function ExtraChatPanel({
 			if (!content || !beginTurn(source)) {
 				return undefined;
 			}
+			const wanted = startSend();
 			try {
 				const chatId = await ensureComparisonChat(content);
-				trackReply(chatId);
+				if (wanted()) {
+					trackReply(chatId, false, primaryChatIdRef.current ?? primaryChatId);
+				}
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
 					body: { role: "user", content },
 				});
 				persistPanelSettings(chatId);
+				// Stopped while saved: the prompt stays, but starts no reply.
+				if (!wanted()) {
+					endTurn();
+					trackReply(null);
+					return undefined;
+				}
 				return savedMessage.message;
 			} catch (error) {
 				endTurn();
@@ -3434,6 +3501,9 @@ function ExtraChatPanel({
 			beginTurn,
 			endTurn,
 			trackReply,
+			startSend,
+			primaryChatIdRef,
+			primaryChatId,
 			ensureComparisonChat,
 			addMessage,
 			persistPanelSettings,

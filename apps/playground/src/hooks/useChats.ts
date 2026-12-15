@@ -63,6 +63,8 @@ export function useDataChat(chatId: string) {
 		},
 		{
 			enabled: !!chatId,
+			// An outdated copy whose refresh failed is fetched again on focus.
+			refetchOnWindowFocus: (query) => query.state.isInvalidated,
 		},
 	);
 	const query = useQuery(options);
@@ -70,9 +72,10 @@ export function useDataChat(chatId: string) {
 	return {
 		...query,
 		// The cached copy was outdated by a save, such as a reply that finished
-		// while its chat was closed, and its replacement is still loading.
+		// while its chat was closed, and has not been replaced yet: its refresh
+		// is loading or failed.
 		isRefreshing:
-			query.isFetching &&
+			(query.isFetching || query.isError) &&
 			!!queryClient.getQueryState(options.queryKey)?.isInvalidated,
 	};
 }

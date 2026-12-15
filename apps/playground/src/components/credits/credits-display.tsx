@@ -14,8 +14,8 @@ import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { Organization } from "@/lib/types";
 
-// Balances also refresh after each generation (useRefreshCredits); this
-// covers usage from another tab or device once the window is focused again.
+// Balances also refresh after each generation (useRefreshCredits) and on
+// every window focus, for usage from another tab or device.
 const BALANCE_STALE_MS = 30_000;
 
 // Every studio sidebar renders this component, so a static import here would
@@ -51,7 +51,7 @@ export function CreditsDisplay({
 		...api.queryOptions("get", "/chat-plans/status"),
 		enabled: Boolean(organization) && isChatPlanOrg,
 		staleTime: BALANCE_STALE_MS,
-		refetchOnWindowFocus: true,
+		refetchOnWindowFocus: "always",
 	});
 	const plan = planQuery.data;
 	const hasActivePlan = isChatPlanOrg && plan && plan.chatPlan !== "none";
@@ -63,7 +63,7 @@ export function CreditsDisplay({
 		}),
 		enabled: Boolean(organization) && showsBalance,
 		staleTime: BALANCE_STALE_MS,
-		refetchOnWindowFocus: true,
+		refetchOnWindowFocus: "always",
 	});
 	const credits =
 		orgsQuery.data?.organizations.find((org) => org.id === organization?.id)

@@ -399,6 +399,15 @@ export default function RealtimePageClient({
 		}
 		wasInCall.current = inCall;
 	}, [inCall, refreshCredits]);
+	// Leaving the page ends a session without it going idle here first.
+	useEffect(
+		() => () => {
+			if (wasInCall.current) {
+				refreshCredits();
+			}
+		},
+		[refreshCredits],
+	);
 
 	const { data: historyData, isLoading: isHistoryLoading } = useRealtimeHistory(
 		isAuthenticated,

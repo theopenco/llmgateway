@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import type { Page } from "@playwright/test";
+import type { Page, Request } from "@playwright/test";
 
 test.beforeEach(async ({ page, baseURL }) => {
 	test.skip(
@@ -93,11 +93,15 @@ test("detects a stream cut off during reasoning and retries at the chosen speed"
 	await expect(
 		page.getByRole("log").getByText("Carrot, cucumber, pepper."),
 	).toHaveCount(2);
+	const isPromptSave = (request: Request) =>
+		request.method() === "POST" && request.postDataJSON()?.role === "user";
 	await page.route("**/chats/*/messages", (route) =>
-		route.fulfill({
-			status: 500,
-			json: { message: "Test message save failed" },
-		}),
+		isPromptSave(route.request())
+			? route.fulfill({
+					status: 500,
+					json: { message: "Test message save failed" },
+				})
+			: route.continue(),
 	);
 	// The composer stays busy until the reply before it has been saved.
 	const box = page.getByPlaceholder("Message");
@@ -105,7 +109,11 @@ test("detects a stream cut off during reasoning and retries at the chosen speed"
 	await expect(
 		page.getByRole("button", { name: "Submit", exact: true }),
 	).toBeEnabled();
+	const failedSave = page.waitForResponse(
+		(response) => response.status() === 500 && isPromptSave(response.request()),
+	);
 	await box.press("Enter");
+	await failedSave;
 	await expect(
 		page.getByText("Test message save failed").first(),
 	).toBeVisible();
