@@ -27,13 +27,13 @@ export const modelCategoryContent = {
 	roleplay: {
 		metaTitle: "Best AI Models for Roleplay, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best LLMs for roleplay and character chat — DeepSeek, Kimi K2, GLM, Claude, and more. See context windows and per-token pricing, and use any of them with one API key.",
+			"Compare language models for character chat by context window and token price. Check the limits of each provider before starting a long conversation.",
 		heading: "Best Models for Roleplay",
 		subheading:
 			"Models with strong character consistency, creative prose, and long context windows — compared by price and context size",
 		intro: [
-			"A good roleplay model needs three things: prose that stays in character over hundreds of messages, a context window large enough to hold character cards and long chat histories, and per-token pricing that doesn't punish long sessions. This page lists the models the roleplay community actually uses — from budget favorites like DeepSeek and GLM to premium options like Claude — with live pricing and context sizes for every provider.",
-			"Every model here is available through the same OpenAI-compatible endpoint, so you can plug LLM Gateway into SillyTavern, RisuAI, or your own frontend with one API key, switch models mid-conversation, and fall back automatically when a provider has an outage.",
+			"A character card, setting and chat history all take up space in the prompt. Choose a context window large enough for those details and the next reply, then compare the cost of resending that history.",
+			"Use the chat completions endpoint from a compatible frontend. If a provider fails, the gateway can retry on another eligible provider when fallback is enabled.",
 		],
 		faqs: [
 			{
@@ -49,7 +49,7 @@ export const modelCategoryContent = {
 			{
 				question: "Which roleplay models have the largest context windows?",
 				answer:
-					"Claude Sonnet 5, GLM-5.2 and DeepSeek V4 Pro each have a provider offering at least a million tokens of context. Check the selected provider’s limit and leave room for the reply.",
+					"Open Filters in the directory above and set a minimum Context Size in tokens. For a long campaign, include the character card, lorebook, conversation history and room for the reply. Check each provider separately.",
 			},
 			{
 				question: "How much does API roleplay cost compared to a subscription?",
@@ -61,7 +61,7 @@ export const modelCategoryContent = {
 	coding: {
 		metaTitle: "Best LLMs for Coding, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best AI models for coding — Claude Sonnet 5, GPT-5.3 Codex, Gemini 3.1 Pro, Qwen3 Coder, Kimi K2.7 Code, and DeepSeek V4 — by price, context window, and capabilities.",
+			"Compare coding models by price, context window and tool support. Check provider capabilities before connecting a model to your agent or editor.",
 		heading: "Best Models for Coding",
 		subheading:
 			"Frontier and open-weight models for code generation, review, and agentic coding — compared by price and context window",
@@ -73,12 +73,12 @@ export const modelCategoryContent = {
 			{
 				question: "What is the best LLM for coding?",
 				answer:
-					"For a starting comparison, try Claude Sonnet 5, GPT-5.3 Codex and Gemini 3.1 Pro Preview on the same repository task. Compare passing tests, review time and total request cost rather than just the first response.",
+					"Choose candidates from the directory above that support the tools your agent uses. Run the same repository task with each and compare passing tests, review time and total request cost.",
 			},
 			{
 				question: "What is the cheapest model that is still good at coding?",
 				answer:
-					"Compare DeepSeek V4.1 Flash and Qwen3 Coder Flash on a few routine edits. Include the cost of retries, tool results and repeated repository context when comparing them to a more expensive model.",
+					"Compare the lower-priced options in the directory above on routine edits. Include retries, tool results and repeated repository context when calculating the cost of a completed task.",
 			},
 			{
 				question:
@@ -96,24 +96,24 @@ export const modelCategoryContent = {
 	"creative-writing": {
 		metaTitle: "Best LLMs for Creative Writing, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best LLMs for creative writing and fiction — Kimi K2, Claude Opus, GPT-5.5, Gemini Pro, and more — by prose quality, context window, and price.",
+			"Compare language models for creative writing by context window and token price. Test voice, pacing and consistency with a sample chapter.",
 		heading: "Best Models for Creative Writing",
 		subheading:
 			"Models with strong long-form prose, style control, and narrative consistency — compared by price and context window",
 		intro: [
-			"Creative writing stresses different muscles than coding or Q&A: voice, pacing, imagery, and the ability to hold a narrative together across an entire draft. Benchmark leaderboards rarely capture this, but a few models are consistently praised by writers — Moonshot's Kimi K2 line for expressive prose, Claude Opus and Sonnet for controlled literary style, and GPT-5.5 and Gemini Pro for versatile long-form drafting.",
-			"Use them side by side through one API to find the voice that fits your project: draft with a budget open-weight model like DeepSeek or GLM, then do a polish pass with a frontier model — without juggling multiple provider accounts.",
+			"A model that writes a strong opening may lose track of details later. Give each candidate the same outline and ask it to revise a scene without changing established facts.",
+			"Compare output prices for drafting and input prices for revision. Asking for feedback on an entire manuscript can cost more in input tokens than generating the edited passage.",
 		],
 		faqs: [
 			{
 				question: "What is the best AI model for creative writing?",
 				answer:
-					"Kimi K2.5 and K2.6 have a strong reputation for vivid, natural prose, while Claude Opus 4.8 is favored for literary control and revision work. GPT-5.5 and Gemini 3.1 Pro are dependable all-rounders, and DeepSeek V4 is the best budget option for high-volume drafting.",
+					"Try a short dialogue and a descriptive passage from the same brief. Check whether each speaker has a distinct voice and whether the model preserves it through a revision.",
 			},
 			{
 				question: "Which model is best for writing a novel?",
 				answer:
-					"Pick one with a context window that holds your whole manuscript: 200K tokens is roughly 150,000 words, and million-token models like Claude Sonnet 5, GLM-5.2, and DeepSeek V4 can keep an entire draft plus outline and notes in context, which keeps characters and plot threads consistent across chapters.",
+					"Compare the context window with the size of your draft, outline and notes. Leave space for the reply. If a chapter is too long for one response, work in scenes and carry a short continuity sheet between calls.",
 			},
 			{
 				question: "How do I make AI writing sound less generic?",
@@ -130,58 +130,58 @@ export const modelCategoryContent = {
 	translation: {
 		metaTitle: "Best LLMs for Translation, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best AI models for translation — Gemini, GPT-5.4, Claude, Qwen, and DeepSeek — with strong multilingual coverage, long-document support, and per-token pricing.",
+			"Compare models for translation by provider, price and context window. Try your own language pairs, glossary and document formats.",
 		heading: "Best Models for Translation",
 		subheading:
 			"Multilingual models with strong translation quality across major and low-resource languages — compared by price and context",
 		intro: [
-			"Modern LLMs now rival dedicated translation engines for most language pairs — and beat them on context awareness, tone, terminology consistency, and formatting. The strongest multilingual models are Google's Gemini line, OpenAI's GPT-5.4, Anthropic's Claude, and Alibaba's Qwen, which is particularly strong on Chinese and other Asian languages.",
-			"Long context windows also change how translation work gets done: instead of translating strings in isolation, you can put an entire document plus a glossary into one prompt and keep terminology consistent throughout. For bulk workloads, budget models like Gemini Flash-Lite and DeepSeek V4 Flash bring the cost per translated word down to fractions of a cent.",
+			"A glossary can help a model preserve technical terms across a document. Include examples of the tone you want and mark placeholders, product names and code that must remain unchanged.",
+			"For bulk work, test representative documents before estimating a budget. The same passage can use different token counts across languages and models.",
 		],
 		faqs: [
 			{
 				question: "What is the best LLM for translation?",
 				answer:
-					"Try the same passage with Gemini 3.1 Pro Preview, GPT-5.4 and Qwen3.7 Max. Ask a native speaker to compare tone and terminology. For bulk translation, include Gemini 3.1 Flash-Lite and DeepSeek V4 Flash in the cost comparison.",
+					"Choose several candidates from the directory above and translate the same passage. Ask a native speaker to compare accuracy, tone and terminology, then compare the cost per translated document.",
 			},
 			{
 				question: "Are LLMs better than Google Translate or DeepL?",
 				answer:
-					"For most content, yes — LLMs follow style guides, preserve formatting and placeholders, keep terminology consistent across a document, and adapt register on request. Dedicated engines still win on raw speed and per-character price for very simple, high-volume strings.",
+					"It depends on the language pair and the task. A language model can follow a style guide and use surrounding context. Compare the result with a dedicated translation engine on your own text, including any formatting and placeholders.",
 			},
 			{
 				question: "How do I translate long documents?",
 				answer:
-					"Use a long-context model and send the whole document in one call: a million-token window fits roughly 750,000 words, and single-call translation keeps names and terminology consistent. If a document exceeds the window, chunk it and include a running glossary in each prompt.",
+					"Check both the context window and the maximum output length. For a long document, translate sections separately and reuse the same glossary. Review names, numbers and cross-references across section boundaries.",
 			},
 			{
 				question: "Which models handle low-resource languages best?",
 				answer:
-					"Coverage drops for languages with little training data. Gemini Pro and GPT-5.4 generally hold up best, but always test with your actual language pair before committing volume — with one API key you can run the same text through several models in minutes and compare.",
+					"Use samples from the dialect and subject area you need. Ask a fluent reviewer to check meaning, names and idioms. A strong score in another language may not predict results for yours.",
 			},
 		],
 	},
 	math: {
 		metaTitle: "Best LLMs for Math, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best AI models for math and quantitative reasoning — GPT-5.5 Pro, Claude Opus, DeepSeek V4, Gemini Pro, and Qwen thinking models — by accuracy, price, and reasoning support.",
+			"Compare models for math and quantitative reasoning by price and reasoning support. Measure accuracy and cost per correct answer on your own problems.",
 		heading: "Best Models for Math",
 		subheading:
 			"Reasoning models for competition math, quantitative analysis, and step-by-step problem solving",
 		intro: [
-			"Math is where reasoning models earn their keep: spending thinking tokens before answering dramatically improves accuracy on competition problems, proofs, and multi-step quantitative work. The strongest options are OpenAI's Pro-tier models, Claude Opus, and Gemini Pro — and, at a much lower price, open-weight reasoners like DeepSeek V4, Qwen's thinking models, and Xiaomi's MiMo.",
-			"All of them are available through the same API here, so you can tune thinking budgets, compare answers across models, and route easy problems to cheap models while sending the hard ones to a Pro tier.",
+			"A model that solves short arithmetic questions may struggle with multi-step word problems. Use a mix of tasks with known solutions and compare accuracy, latency and cost per correct answer.",
+			"Reasoning controls vary by provider. Use the Reasoning Budget filter in the directory above if you need an explicit limit rather than a relative effort level.",
 		],
 		faqs: [
 			{
 				question: "What is the best LLM for math?",
 				answer:
-					"GPT-5.5 Pro and GPT-5.4 Pro top most math evaluations, with Claude Opus 4.8 and Gemini 3.1 Pro close behind. DeepSeek V4 Pro and Qwen's 235B thinking model get remarkably close at a fraction of the cost, which makes them the default choice for high-volume math workloads.",
+					"Test candidates from the directory above on the kind of math you actually do. For a proof, check each inference. For a numerical answer, compare the result with a trusted calculation.",
 			},
 			{
 				question: "Do I need a reasoning model for math?",
 				answer:
-					"For anything beyond arithmetic and simple algebra, yes. Reasoning models work through problems step by step before answering and are far more reliable on competition-style and multi-step problems. Most models here let you cap the thinking budget so you control cost per problem.",
+					"Not always. A calculator is enough for arithmetic. For multi-step problems, compare reasoning settings on the same questions and check whether the extra tokens improve accuracy.",
 			},
 			{
 				question: "Can LLMs be trusted for calculations?",
@@ -313,7 +313,7 @@ export const modelCategoryContent = {
 			{
 				question: "Which LLM has the largest context window?",
 				answer:
-					"Some Grok 4.20 routes support 2 million tokens. GPT-5.4, Claude Sonnet 5 and DeepSeek V4 Pro have routes with at least a million. Check the context size for the specific provider you plan to use.",
+					"Use Filters in the directory above to increase the minimum Context Size until only the largest windows remain. Open a model to check the limit on the provider you will use. Different providers can offer different limits for the same model.",
 			},
 			{
 				question: "How many words fit in a 200K context window?",

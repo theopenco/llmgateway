@@ -1,15 +1,12 @@
 ---
 title: Speech Generation
-description: Generate speech (text-to-speech) using ElevenLabs, Gemini, OpenAI, Qwen, and Orpheus models through the OpenAI-compatible audio API
+description: Generate speech from text, pick a voice and audio format, and stream usage and cost through the OpenAI-compatible audio API.
 icon: Volume2
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-LLMGateway supports text-to-speech (TTS) through the OpenAI-compatible
-**`/v1/audio/speech`** endpoint, powered by ElevenLabs, Google Gemini, OpenAI
-(also served through Azure), Alibaba Qwen, and Canopy Labs Orpheus (served through
-Groq) speech models.
+Generate speech from text with the OpenAI-compatible **`/v1/audio/speech`** endpoint. Choose a model, voice and audio format for your application.
 
 <Callout type="info">
 	Want to hear the voices before writing code? The [Audio
@@ -24,12 +21,9 @@ Browse all speech generation models, with up-to-date pricing, on the
 [models page](https://llmgateway.io/models?filters=1&audioGeneration=true).
 
 <Callout type="info">
-	Billing varies by model family. Some models are billed on token usage reported
-	by the provider (input text tokens and output audio tokens), while others are
-	billed on input character count (those return audio bytes without usage data).
-	See the [models
-	page](https://llmgateway.io/models?filters=1&audioGeneration=true) for each
-	model's exact pricing.
+	Some models bill by input text and output audio tokens. Others bill by input
+	character. Use `stream_format: "sse"` to receive usage and cost with the
+	audio.
 </Callout>
 
 ## Parameters
@@ -41,7 +35,7 @@ Browse all speech generation models, with up-to-date pricing, on the
 | `voice`           | string | model    | A prebuilt voice. Defaults to `Kore` (Gemini), `alloy` (OpenAI), `Sarah` (ElevenLabs), or the model's first voice on Qwen (`longanlingxin` on Plus, `longanhuan_v3.6` on Flash)        |
 | `response_format` | string | model    | Audio format. OpenAI: `mp3` (default), `opus`, `aac`, `flac`, `wav`, `pcm`. ElevenLabs: `mp3` (default), `wav`, `pcm`, `opus`. Gemini: `wav` (default), `pcm`. Qwen and Orpheus: `wav` |
 | `stream_format`   | string | `audio`  | Binary `audio`, or `sse` events ending with usage and cost; see Streaming below                                                                                                        |
-| `instructions`    | string | —        | Optional delivery style, such as `"Say cheerfully"`. Gemini 3.8 uses style metadata. OpenAI’s `gpt-4o-mini-tts` accepts instructions; `tts-1` and `tts-1-hd` do not.                   |
+| `instructions`    | string | —        | Optional delivery style, such as `"Say cheerfully"`. Gemini 3.8 sends this as style metadata. Support varies by model.                                                                 |
 | `speed`           | number | —        | The gateway accepts 0.25–4 and forwards it to OpenAI, Azure and ElevenLabs. Provider limits may be narrower. Gemini, Qwen and Orpheus ignore it.                                       |
 
 <Callout type="info">
@@ -204,13 +198,7 @@ Full-length songs can take a minute or more to generate.
 
 ## ElevenLabs
 
-The four ElevenLabs models are billed per **input character** (see the [models
-page](https://llmgateway.io/models?filters=1&audioGeneration=true) for rates):
-
-- `eleven-multilingual-v2` — most lifelike, rich emotional expression, 29 languages
-- `eleven-v3` — most expressive and human-like, 70+ languages
-- `eleven-flash-v2-5` — ultra-low latency, 32 languages
-- `eleven-turbo-v2-5` — fast and balanced, 32 languages
+ElevenLabs speech is billed per **input character**. Check the [current models and rates](https://llmgateway.io/models?filters=1&audioGeneration=true&provider=elevenlabs) before choosing a voice.
 
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/audio/speech" \

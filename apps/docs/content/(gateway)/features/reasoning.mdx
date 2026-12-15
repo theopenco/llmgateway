@@ -1,23 +1,18 @@
 ---
 title: Reasoning
-description: Learn how to use reasoning-capable models that show their step-by-step thought process.
+description: Configure reasoning effort and token budgets and read reasoning summaries in a response.
 icon: Brain
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-LLMGateway supports reasoning-capable models that can show their step-by-step thought process before providing a final answer. This feature is particularly useful for complex problem-solving tasks, mathematical calculations, and logical reasoning.
+Use reasoning controls to adjust how much work a model spends on a problem. The available controls depend on the model and provider.
 
 ## Reasoning-Enabled Models
 
-You can find all reasoning-enabled models on our [models page with reasoning filter](https://llmgateway.io/models?filters=1&reasoning=true). These models include:
+Use the [Reasoning filter](https://llmgateway.io/models?filters=1&reasoning=true) to compare current models and providers. Open a model to check which reasoning controls a provider supports.
 
-- OpenAI's GPT-5 series (e.g., `gpt-5`, `gpt-5-mini`)
-  - Note: OpenAI reasoning models return a reasoning **summary** — not the raw chain of thought — in the `reasoning` field (`delta.reasoning` when streaming). A few provider mappings return no reasoning content at all; check the mapping on the [models page](https://llmgateway.io/models).
-- Anthropic's Claude thinking models (e.g., Claude Sonnet 4.6, Claude Opus 4.5)
-- Google’s Gemini thinking models (e.g., Gemini 3.1 Pro Preview, Gemini 3.8 Flash)
-- GPT OSS models such as `gpt-oss-120b` and `gpt-oss-20b`
-- Z.AI's reasoning models
+Reasoning output varies by provider. OpenAI models can return a summary in `reasoning` (`delta.reasoning` when streaming), not the raw chain of thought. Some providers return no reasoning text.
 
 <Callout type="info">
 	When neither you nor the router selects an effort, OpenAI's Responses API uses
@@ -179,13 +174,7 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Supported Models
 
-Examples of models with a provider that accepts `reasoning.max_tokens`:
-
-- **Anthropic Claude**: Claude Sonnet 4.6, Claude Haiku 4.5
-- **Google Gemini**: Gemini 3.1 Pro Preview, Gemini 3.8 Flash
-- **Alibaba**: Qwen3.7 Max on the Alibaba provider
-
-When using auto-routing or canonical models with `reasoning.max_tokens`, only providers that support this feature will be considered.
+Use the [Reasoning Budget filter](https://llmgateway.io/models?filters=1&reasoningBudget=true) to find providers that support `reasoning.max_tokens`. A model may support reasoning without accepting an explicit budget. Check the provider you intend to use before pinning the request.
 
 ### Provider-Specific Constraints
 
