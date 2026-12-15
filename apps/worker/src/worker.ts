@@ -36,7 +36,6 @@ import {
 	db,
 	enqueueWebhookDeliveries,
 	eq,
-	gte,
 	inArray,
 	invalidateOrganizationsCache,
 	isNotNull,
@@ -93,6 +92,7 @@ import {
 	isBillingQueueEnabled,
 	oldestSettleableQueuedLog,
 	pruneLogSettlements,
+	returnQueuedLogsToScan,
 } from "./services/billing-queue.js";
 import {
 	scheduleDailyModelVerifications,
@@ -2593,6 +2593,9 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		const preProcessedIds = new Set<string>();
 		const billingQueueIds: string[] = [];
 		const billingQueueEnabled = isBillingQueueEnabled();
+		// With the flag off, rows an earlier flag-on attempt persisted (a crash
+		// before the push, a redelivered batch) may still carry the sentinel.
+		const scanIds: string[] = [];
 		const logData = queued.map((row): LogInsertData => {
 			const { enqueuedAt, ...data } = row;
 			if (typeof enqueuedAt === "number") {
@@ -2616,6 +2619,8 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 				// while unprocessed.
 				data.processedAt = BILLING_QUEUED_AT;
 				billingQueueIds.push(data.id);
+			} else if (data.id && !data.realtimeSessionId) {
+				scanIds.push(data.id);
 			}
 			return data;
 		});
@@ -2687,6 +2692,12 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 				// Rows an earlier attempt already persisted are enqueued again;
 				// settlement skips ids it has billed.
 				await enqueueForBilling(billingQueueIds);
+				if (skipped > 0 && scanIds.length > 0) {
+					const insertedIds = new Set(inserted.map((row) => row.id));
+					await returnQueuedLogsToScan(
+						scanIds.filter((id) => !insertedIds.has(id)),
+					);
+				}
 				await ackLogBatch(consumerId);
 				return logData.length; // Success, exit function
 			} catch (insertError) {
@@ -2885,16 +2896,29 @@ export async function processBillingQueue(now = Date.now()): Promise<number> {
 		// Only rows still marked as queued: a real `processed_at` means the scan
 		// billed the row. Oldest first, since API key period usage replays
 		// events in order.
-		load: async (tx) =>
-			await selectSettlementRows(tx)
+		load: async (tx) => {
+			const rows = await selectSettlementRows(tx)
 				.where(
 					and(
 						sql`${log.id} = ANY(${sql.param(uniqueIds)}::text[])`,
 						eq(log.processedAt, BILLING_QUEUED_AT),
-						gte(log.createdAt, oldestSettleableQueuedLog()),
 					),
 				)
-				.orderBy(sql`${log.createdAt} ASC`),
+				.orderBy(sql`${log.createdAt} ASC`);
+			const oldest = oldestSettleableQueuedLog();
+			const settleable = rows.filter((row) => row.created_at >= oldest);
+			if (settleable.length < rows.length) {
+				// Their settlement rows may be pruned, so billing them could bill
+				// twice; they are dropped unbilled.
+				logger.error("Dropping billing queue logs past the queue age limit", {
+					count: rows.length - settleable.length,
+					logIds: rows
+						.filter((row) => row.created_at < oldest)
+						.map((row) => row.id),
+				});
+			}
+			return settleable;
+		},
 	});
 	if (settled === null) {
 		return 0;

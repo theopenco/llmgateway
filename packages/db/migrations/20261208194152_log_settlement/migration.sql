@@ -3,4 +3,4 @@ CREATE TABLE "log_settlement" (
 	"settled_at" timestamp DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
-CREATE INDEX "log_settlement_settled_at_idx" ON "log_settlement" ("settled_at");
+CREATE INDEX IF NOT EXISTS "log_settlement_settled_at_idx" ON "log_settlement" ("settled_at");

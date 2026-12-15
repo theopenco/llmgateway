@@ -17,6 +17,7 @@ import {
 	db,
 	eq,
 	inArray,
+	isNull,
 	log,
 	organization,
 	project,
@@ -94,6 +95,9 @@ describe("billing queue", () => {
 		logInsertCircuit.consecutiveFailures = 0;
 		logInsertCircuit.nextAttemptAt = 0;
 		await clearQueues();
+		// The scan takes the oldest unprocessed rows; stray ones from other
+		// files in this worker's database could crowd this file's rows out.
+		await db.delete(log).where(isNull(log.processedAt));
 		await db
 			.delete(tables.lock)
 			.where(eq(tables.lock.key, "credit_processing"));
@@ -279,7 +283,10 @@ describe("billing queue", () => {
 		expect(await storageRedisClient.lrange(BILLING_QUEUE, 0, -1)).toEqual([
 			lost,
 		]);
-		expect(settled).not.toBe(lost);
+		const settledRow = await db.query.logSettlement.findFirst({
+			where: { logId: settled },
+		});
+		expect(settledRow).toBeTruthy();
 
 		await expect(
 			requeueUnsettledLogs({
@@ -288,6 +295,24 @@ describe("billing queue", () => {
 				apply: false,
 			}),
 		).rejects.toThrow(/settlement rows older/);
+	});
+
+	it("returns a queued row to the scan when a flag-off worker redelivers it", async () => {
+		// A flag-on attempt persisted the row, then died before the push.
+		const id = randomUUID();
+		logIds.push(id);
+		const message = { ...baseLog(), id, cost: 0.01 };
+		await db.insert(log).values({ ...message, processedAt: BILLING_QUEUED_AT });
+		await publishToQueue(LOG_QUEUE, message);
+		vi.stubEnv("BILLING_QUEUE_ENABLED", "false");
+
+		expect(await processLogQueue()).toBe(1);
+
+		const row = await db.query.log.findFirst({ where: { id } });
+		expect(row?.processedAt).toBeNull();
+		const before = await credits();
+		await batchProcessLogs();
+		expect(before.minus(await credits()).toNumber()).toBeCloseTo(0.01, 6);
 	});
 
 	it("does not bill a queued id the scan already billed", async () => {

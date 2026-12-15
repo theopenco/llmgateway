@@ -51,19 +51,31 @@ export async function enqueueForBilling(ids: string[]): Promise<void> {
 			"Failed to enqueue logs for billing; settling them from the log table",
 			error instanceof Error ? error : new Error(String(error)),
 		);
-		// Only rows still waiting on the queue: a real timestamp or a
-		// settlement row means the log was already billed.
-		await db
-			.update(log)
-			.set({ processedAt: null })
-			.where(
-				and(
-					sql`${log.id} = ANY(${sql.param(ids)}::text[])`,
-					eq(log.processedAt, BILLING_QUEUED_AT),
-					sql`NOT EXISTS (SELECT 1 FROM ${tables.logSettlement} WHERE ${tables.logSettlement.logId} = ${log.id})`,
-				),
-			);
+		await returnQueuedLogsToScan(ids);
 	}
+}
+
+/**
+ * Hands rows still waiting on the billing queue back to the
+ * `processed_at IS NULL` scan. A real timestamp or a settlement row means the
+ * log was already billed, and rows past the queue's age limit may have lost
+ * their settlement row, so all of those are left alone.
+ */
+export async function returnQueuedLogsToScan(ids: string[]): Promise<void> {
+	if (ids.length === 0) {
+		return;
+	}
+	await db
+		.update(log)
+		.set({ processedAt: null })
+		.where(
+			and(
+				sql`${log.id} = ANY(${sql.param(ids)}::text[])`,
+				eq(log.processedAt, BILLING_QUEUED_AT),
+				gte(log.createdAt, oldestSettleableQueuedLog()),
+				sql`NOT EXISTS (SELECT 1 FROM ${tables.logSettlement} WHERE ${tables.logSettlement.logId} = ${log.id})`,
+			),
+		);
 }
 
 /** Deletes settlement rows past retention, in batches. Returns rows deleted. */
