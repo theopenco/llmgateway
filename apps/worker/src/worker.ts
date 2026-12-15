@@ -1028,7 +1028,9 @@ async function loadDataRetentionCursor(): Promise<DataRetentionCursor | null> {
 	return oldest?.createdAt ? { createdAt: oldest.createdAt, id: "" } : null;
 }
 
-export async function cleanupExpiredLogData(): Promise<void> {
+export async function cleanupExpiredLogData(
+	batchSize = DATA_RETENTION_BATCH_SIZE,
+): Promise<void> {
 	// Check if data retention cleanup is enabled
 	if (process.env.ENABLE_DATA_RETENTION_CLEANUP !== "true") {
 		logger.info(
@@ -1069,14 +1071,14 @@ export async function cleanupExpiredLogData(): Promise<void> {
 				.where(
 					and(
 						lt(log.createdAt, cutoffDate),
-						// `created_at >=` gives the row comparison an index lower bound.
+						// Explicit index lower bound for the row comparison.
 						batchCursor
 							? sql`${log.createdAt} >= ${batchCursor.createdAt}::timestamp and (${log.createdAt}, ${log.id}) > (${batchCursor.createdAt}::timestamp, ${batchCursor.id})`
 							: undefined,
 					),
 				)
 				.orderBy(log.createdAt, log.id)
-				.limit(DATA_RETENTION_BATCH_SIZE);
+				.limit(batchSize);
 
 			if (rows.length === 0) {
 				break;
@@ -1110,13 +1112,15 @@ export async function cleanupExpiredLogData(): Promise<void> {
 							cursorId: last.id,
 							updatedAt: new Date(),
 						},
+						// Never move the cursor back if an overlapping run got further.
+						setWhere: sql`(${tables.dataRetentionState.cursorCreatedAt}::timestamp, ${tables.dataRetentionState.cursorId}) < (excluded.cursor_created_at::timestamp, excluded.cursor_id)`,
 					});
 			});
 
 			cursor = { createdAt: last.createdAt, id: last.id };
 			totalCleaned += idsToClean.length;
 
-			if (rows.length < DATA_RETENTION_BATCH_SIZE) {
+			if (rows.length < batchSize) {
 				hasMoreRecords = false;
 			}
 

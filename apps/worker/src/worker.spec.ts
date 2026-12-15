@@ -8,7 +8,7 @@ import {
 	vi,
 } from "vitest";
 
-import { db, eq, inArray, tables } from "@llmgateway/db";
+import { db, eq, inArray, tables, sql } from "@llmgateway/db";
 
 import {
 	acquireLease,
@@ -950,6 +950,51 @@ describe("worker", () => {
 			expect(await contentOf("cursor-d")).toBeNull();
 			const state = await db.query.dataRetentionState.findFirst();
 			expect(state?.cursorId).toBe("cursor-d");
+		});
+
+		test("keeps ties and microseconds across batch boundaries", async () => {
+			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+
+			const rows = [
+				["tie-a", "2000-01-01 00:00:00.000001"],
+				["tie-b", "2000-01-01 00:00:00.000001"],
+				["tie-c", "2000-01-01 00:00:00.000001"],
+				["us-a", "2000-01-01 00:00:00.000002"],
+				["us-b", "2000-01-01 00:00:00.000003"],
+			] as const;
+			for (const [id, createdAt] of rows) {
+				await db.insert(tables.log).values({
+					id,
+					requestId: id,
+					organizationId: "batch-org",
+					projectId: "batch-project",
+					apiKeyId: "batch-key",
+					duration: 100,
+					requestedModel: "gpt-4o-mini",
+					usedModel: "gpt-4o-mini",
+					usedProvider: "openai",
+					responseSize: 10,
+					mode: "credits",
+					usedMode: "credits",
+					content: "payload",
+				});
+				// A JS Date only holds milliseconds.
+				await db.execute(
+					sql`update log set created_at = ${createdAt}::timestamp where id = ${id}`,
+				);
+			}
+
+			await cleanupExpiredLogData(2);
+
+			const cleaned = await db.query.log.findMany({
+				where: { id: { in: rows.map(([id]) => id) } },
+			});
+			expect(cleaned.map((row) => row.content)).toEqual(rows.map(() => null));
+			const state = await db.query.dataRetentionState.findFirst();
+			expect(state).toMatchObject({
+				cursorId: "us-b",
+				cursorCreatedAt: "2000-01-01 00:00:00.000003",
+			});
 		});
 
 		test("skips the run while another worker holds the lease", async () => {
