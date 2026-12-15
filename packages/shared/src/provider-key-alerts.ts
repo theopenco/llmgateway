@@ -19,9 +19,9 @@ export const providerKeyAlertRuleSchema = z.object({
 	// Evaluated on hourly rollups: the window widens to the start of the hour
 	// it begins in, so a 15-minute rule looks at 15 to 75 minutes of traffic.
 	windowMinutes: z.number().int().min(5).max(1440),
-	// Gateway + upstream errors over requests that were not client errors.
+	// Errors over requests, both narrowed by the two switches below.
 	errorRatePercent: z.number().min(1).max(100),
-	// Non-client-error requests the key needs in the window to be judged.
+	// Requests (after those switches) the key needs in the window to be judged.
 	minRequests: z.number().int().min(1).max(100_000),
 	// Minimum time between two alerts for the same rule and provider key.
 	cooldownMinutes: z.number().int().min(5).max(10_080),

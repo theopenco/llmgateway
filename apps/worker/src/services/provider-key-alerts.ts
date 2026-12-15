@@ -332,18 +332,19 @@ async function readEnvCountsByHour(
  * Credit traffic on credentials configured through environment variables, per
  * hour and provider. Those have no `provider_key` row, so their traffic is
  * logged with a null key id and never reaches the hourly rollup; it is read
- * from `log`, bounded by `log_project_id_created_at_idx`. Settled hours come
- * from Redis, so a pass reads `log` only for the last hour or two.
+ * from `log`, bounded by `log_project_id_created_at_idx`, keyed by hour start.
+ * Settled hours come from Redis, so a pass reads `log` only for the last hour
+ * or two.
  */
 async function queryEnvCredentialCounts(
 	organizationId: string,
 	projectIds: string[],
 	since: Date,
 	now: Date,
-): Promise<ProviderErrorCounts[]> {
+): Promise<Map<number, ProviderErrorCounts>> {
 	const settledEnd =
 		Math.floor((now.getTime() - ENV_COUNTS_SETTLE_MS) / HOUR_MS) * HOUR_MS;
-	const hours: ProviderErrorCounts[] = [];
+	const hours = new Map<number, ProviderErrorCounts>();
 	const settled: number[] = [];
 	for (let hour = since.getTime(); hour < settledEnd; hour += HOUR_MS) {
 		settled.push(hour);
@@ -355,10 +356,9 @@ async function queryEnvCredentialCounts(
 			),
 		);
 		const firstMissing = cached.indexOf(null);
-		for (const value of firstMissing === -1
-			? cached
-			: cached.slice(0, firstMissing)) {
-			hours.push(JSON.parse(value!) as ProviderErrorCounts);
+		const hits = firstMissing === -1 ? cached.length : firstMissing;
+		for (let i = 0; i < hits; i++) {
+			hours.set(settled[i], JSON.parse(cached[i]!) as ProviderErrorCounts);
 		}
 		if (firstMissing !== -1) {
 			const read = await readEnvCountsByHour(
@@ -369,7 +369,7 @@ async function queryEnvCredentialCounts(
 			const writes = redisClient.pipeline();
 			for (const hour of settled.slice(firstMissing)) {
 				const counts = read.get(hour) ?? {};
-				hours.push(counts);
+				hours.set(hour, counts);
 				writes.set(
 					envCountsCacheKey(organizationId, new Date(hour)),
 					JSON.stringify(counts),
@@ -382,20 +382,21 @@ async function queryEnvCredentialCounts(
 	}
 	const freshFrom = Math.max(since.getTime(), settledEnd);
 	if (freshFrom < now.getTime()) {
-		hours.push(
-			...(
-				await readEnvCountsByHour(projectIds, new Date(freshFrom), now)
-			).values(),
-		);
+		for (const [hour, counts] of await readEnvCountsByHour(
+			projectIds,
+			new Date(freshFrom),
+			now,
+		)) {
+			hours.set(hour, counts);
+		}
 	}
 	return hours;
 }
 
 async function queryPlatformErrorCounts(
-	organizationId: string,
 	projectIds: string[],
 	since: Date,
-	now: Date,
+	envHours: Map<number, ProviderErrorCounts>,
 ): Promise<(TargetErrorCounts & { providerId: string })[]> {
 	const s = providerKeyHourlyStats;
 	const byProvider = new Map<string, ErrorCounts>();
@@ -424,13 +425,11 @@ async function queryPlatformErrorCounts(
 	for (const row of managedRows) {
 		add(row.providerId, toCounts(row));
 	}
-	for (const hour of await queryEnvCredentialCounts(
-		organizationId,
-		projectIds,
-		since,
-		now,
-	)) {
-		for (const [providerId, counts] of Object.entries(hour)) {
+	for (const [hour, providers] of envHours) {
+		if (hour < since.getTime()) {
+			continue;
+		}
+		for (const [providerId, counts] of Object.entries(providers)) {
 			add(providerId, counts);
 		}
 	}
@@ -542,6 +541,7 @@ async function alertRule(
 	source: ProviderKeyAlertSource,
 	keys: ProviderKey[],
 	projectIds: string[],
+	envHours: () => Promise<Map<number, ProviderErrorCounts>>,
 	now: Date,
 ): Promise<void> {
 	const since = windowBucketStart(rule, now);
@@ -560,10 +560,9 @@ async function alertRule(
 	}
 	if (source !== "byok" && projectIds.length) {
 		for (const row of await queryPlatformErrorCounts(
-			org.id,
 			projectIds,
 			since,
-			now,
+			await envHours(),
 		)) {
 			targets.set(row.targetId, {
 				kind: "platform",
@@ -664,10 +663,21 @@ export async function processProviderKeyAlerts(
 				? settings.channels
 				: [],
 		};
-		for (const rule of settings.rules) {
-			if (!rule.enabled) {
-				continue;
-			}
+		const rules = settings.rules.filter((rule) => rule.enabled);
+		// One `log` read per organization and pass, over its widest rule window.
+		let envHours: Promise<Map<number, ProviderErrorCounts>> | undefined;
+		const loadEnvHours = () =>
+			(envHours ??= queryEnvCredentialCounts(
+				org.id,
+				projectIds,
+				new Date(
+					Math.min(
+						...rules.map((rule) => windowBucketStart(rule, now).getTime()),
+					),
+				),
+				now,
+			));
+		for (const rule of rules) {
 			try {
 				await alertRule(
 					org,
@@ -676,6 +686,7 @@ export async function processProviderKeyAlerts(
 					settings.keySource,
 					keys,
 					projectIds,
+					loadEnvHours,
 					now,
 				);
 			} catch (error) {
