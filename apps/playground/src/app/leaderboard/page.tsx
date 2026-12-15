@@ -1,6 +1,6 @@
-import { ArrowLeft, Trophy } from "lucide-react";
-import Link from "next/link";
+import { Trophy } from "lucide-react";
 
+import { BackToChatLink } from "@/components/back-to-chat-link";
 import { LoungeLeaderboardList } from "@/components/lounge/leaderboard-list";
 import { MyLoungeRank } from "@/components/lounge/my-lounge-rank";
 import { fetchLoungeLeaderboard } from "@/lib/lounge-leaderboard";
@@ -30,13 +30,7 @@ export default async function LoungeLeaderboardPage() {
 
 	return (
 		<main className="mx-auto max-w-3xl px-4 py-16 sm:py-20">
-			<Link
-				href="/"
-				className="mb-8 inline-flex items-center gap-2 text-sm text-muted-foreground transition-colors hover:text-foreground"
-			>
-				<ArrowLeft className="h-4 w-4" />
-				Back to chat
-			</Link>
+			<BackToChatLink />
 
 			<header className="mb-10 text-center">
 				<p className="mb-4 flex items-center justify-center gap-3 text-[11px] font-semibold uppercase tracking-[0.28em] text-lounge-gold">
