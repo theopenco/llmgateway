@@ -322,6 +322,21 @@ test("browser history leaves a reply running in the background", async ({
 	await expect(log.getByText(answer)).toBeVisible();
 });
 
+test("an unavailable change feed still refreshes the membership balance", async ({
+	page,
+}) => {
+	const down = Promise.withResolvers<null>();
+	await page.route("**/orgs/*/credit-changes?*", async (route) => {
+		await down.promise;
+		await route.fulfill({ status: 503, json: { message: "Unavailable" } });
+	});
+	await page.reload();
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	creditsLeft = "55.50";
+	down.resolve(null);
+	await expect(membership(page)).toContainText("$55.50 of $60.00 left");
+});
+
 test("a delayed membership charge appears while the next reply is thinking", async ({
 	page,
 }) => {

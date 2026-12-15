@@ -17,7 +17,7 @@ export function useCreditChanges(
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const enabled = Boolean(organizationId && updatedAt);
-	const { data, dataUpdatedAt } = api.useQuery(
+	const { data, dataUpdatedAt, isError, errorUpdatedAt } = api.useQuery(
 		"get",
 		"/orgs/{id}/credit-changes",
 		{
@@ -30,19 +30,32 @@ export function useCreditChanges(
 			enabled,
 			gcTime: 0,
 			refetchOnWindowFocus: "always",
-			refetchInterval: (query) =>
-				query.state.status === "error" ? 30_000 : 1_000,
+			refetchInterval: (query) => {
+				if (query.state.status === "error") {
+					return 30_000;
+				}
+				return query.state.data?.polling ? 5_000 : 1_000;
+			},
 		},
 	);
 
 	useEffect(() => {
-		if (enabled && data?.changed) {
+		if (enabled && (isError || data?.changed)) {
 			void queryClient.invalidateQueries(
 				{ queryKey: api.queryOptions("get", path).queryKey },
 				{ cancelRefetch: false },
 			);
 		}
-	}, [api, queryClient, path, enabled, data, dataUpdatedAt]);
+	}, [
+		api,
+		queryClient,
+		path,
+		enabled,
+		data,
+		dataUpdatedAt,
+		isError,
+		errorUpdatedAt,
+	]);
 }
 
 const scheduled = new WeakMap<QueryClient, ReturnType<typeof setTimeout>[]>();

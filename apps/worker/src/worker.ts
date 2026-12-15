@@ -1240,10 +1240,7 @@ export async function batchProcessLogs(): Promise<number> {
 
 	let processedCount = 0;
 	const deductedOrgIds: string[] = [];
-	// Every org whose row was debited this batch (plan pools or regular
-	// credits). Their tagged cache entries are evicted after commit so the
-	// gateway's credit gates see the new balance immediately.
-	const settledOrgIds: string[] = [];
+	const changedOrgIds = new Set<string>();
 	// Provider keys (BYOK or managed) whose accumulated usage crossed their
 	// spend limit this batch — deactivated after the transaction commits.
 	let overLimitProviderKeyIds: string[] = [];
@@ -1682,7 +1679,7 @@ export async function batchProcessLogs(): Promise<number> {
 					continue;
 				}
 
-				settledOrgIds.push(orgId);
+				changedOrgIds.add(orgId);
 
 				const org = await tx.query.organization.findFirst({
 					where: { id: { eq: orgId } },
@@ -2002,6 +1999,7 @@ export async function batchProcessLogs(): Promise<number> {
 							referralEarnings: sql`${organization.referralEarnings} + ${earningsStr}`,
 						})
 						.where(eq(organization.id, referrerOrgId));
+					changedOrgIds.add(referrerOrgId);
 
 					logger.info(
 						`Added ${earningsStr} referral credits to organization ${referrerOrgId}`,
@@ -2159,10 +2157,7 @@ export async function batchProcessLogs(): Promise<number> {
 			return unprocessedLogs.rows.length;
 		});
 
-		// Evict the debited orgs' tagged cache entries so the gateway's next
-		// org read (and thus its credit gate) sees the new balance now rather
-		// than after the cache TTL — the debits above went through the plain
-		// client, which never fires cache invalidation. Best-effort.
+		const settledOrgIds = Array.from(changedOrgIds);
 		void publishCreditChanges(settledOrgIds);
 		await invalidateOrganizationsCache(settledOrgIds);
 
