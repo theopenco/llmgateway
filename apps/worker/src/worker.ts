@@ -4078,8 +4078,8 @@ async function runModelErrorRateAlertsLoop() {
 			try {
 				if (await acquireLock(MODEL_ERROR_RATE_ALERTS_LOCK_KEY)) {
 					try {
-						// First and isolated: a failing error-rate check must not
-						// silence a cost spike.
+						// First, with its own error handling: a failing error-rate
+						// check must not silence a cost spike.
 						await checkProviderCostAlerts().catch((error: unknown) => {
 							logger.error(
 								"Provider cost alerts failed",

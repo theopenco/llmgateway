@@ -10,11 +10,12 @@ import type { DiscordWebhookPayload } from "@llmgateway/shared";
 /**
  * Alerts on unusual upstream cost per provider. Credits traffic only: that is
  * what the gateway pays providers for, BYOK spend is the customer's own. It is
- * counted before customer discounts, which do not lower the provider's bill.
+ * counted before discounts, i.e. at list price: organization discounts do not
+ * lower the provider's bill (promotional and carrier discounts can).
  *
  * Each minute a provider's cost over the last 60 minutes is compared with the
  * previous week. `project_hourly_model_stats` is hourly, so the window is this
- * hour so far (the worker refreshes it within seconds) plus the previous
+ * hour so far (the worker refreshes it about every minute) plus the previous
  * hour's cost pro-rated for the minutes of the window it still covers. A burst
  * that straddles an hour boundary therefore counts as one burst instead of
  * hiding as two unremarkable halves, and cost that lands in the closed hour
