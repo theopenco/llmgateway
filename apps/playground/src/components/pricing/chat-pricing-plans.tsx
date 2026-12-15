@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, ShieldCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -8,6 +8,7 @@ import { toast } from "sonner";
 
 import { OrganizationCreditsNotice } from "@/components/pricing/organization-credits-notice";
 import { Button } from "@/components/ui/button";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import { useCreditChanges } from "@/hooks/useRefreshCredits";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
 import { formatCredits } from "@/lib/format-credits";
@@ -113,11 +114,9 @@ export function ChatPricingPlans({
 		posthog.capture("chat_pricing_viewed", { source: viewSource });
 	}, [posthog, viewSource]);
 
-	const statusQuery = useQuery({
-		...api.queryOptions("get", "/chat-plans/status"),
-		enabled: isAuthenticated,
-	});
+	const statusQuery = useChatPlanStatus(isAuthenticated);
 	const status = statusQuery.data;
+	const awaitingStatus = isAuthenticated && !status;
 	useCreditChanges(
 		isAuthenticated ? status?.organizationId : null,
 		status?.organizationUpdatedAt,
@@ -428,14 +427,20 @@ export function ChatPricingPlans({
 									className="w-full"
 									size="lg"
 									variant={plan.popular && !isCurrent ? "default" : "outline"}
-									disabled={isPending || isCurrent}
+									disabled={awaitingStatus || isPending || isCurrent}
 									onClick={() =>
 										isChangeTarget
 											? handleChangeTier(plan.tier)
 											: handleSubscribe(plan.tier)
 									}
 								>
-									{isPending ? (
+									{awaitingStatus ? (
+										statusQuery.isError ? (
+											"Retrying…"
+										) : (
+											"Checking membership…"
+										)
+									) : isPending ? (
 										<>
 											<Loader2 className="mr-2 h-4 w-4 animate-spin" />
 											{isChangeTarget ? "Switching…" : "Redirecting…"}

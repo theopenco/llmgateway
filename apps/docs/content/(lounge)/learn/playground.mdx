@@ -30,6 +30,7 @@ If the selected model and provider offer [Priority processing](/features/service
 - Responses stream in real time. If the connection drops, the partial reply stays on screen. Select **Retry** to start a new request.
 - Select **Stop** to cancel a reply, even before the first word arrives. In a saved chat, choose **Edit and retry** on a prompt, adjust the reasoning effort if needed, then select **Send** in the editor. This replaces the prompt and all later messages. Only one reply can run at a time in each panel.
 - A reply keeps generating while you visit another Lounge page, such as your membership or profile. Return to the chat to watch it finish; **Back to chat** reopens the conversation you left. Starting a new chat or picking another one in the sidebar stops the reply, and so does reloading or closing the tab.
+- If saving a completed reply fails, Lounge keeps it in the current tab and retries once. Keep the tab open and select **Retry save** if the warning remains. This saves the same reply without making another model request.
 - Previous conversations appear in the sidebar
 
 ## Prompt Suggestions
@@ -40,7 +41,9 @@ For a new text chat, choose **Create**, **Explore**, or **Code** to see example 
 
 The sidebar and search results group chats by local date. The groups and timestamps update at midnight, even if you leave the page open. **Yesterday** means the previous calendar day, even when daylight saving time changes. Click **+ New Chat** to start a fresh conversation, or select a previous chat to continue it. A chat reopens with the model and web search setting it last sent with, so switching models mid-conversation carries over.
 
-Use the menu beside a saved conversation to **Pin**, **Rename**, or **Delete** it. Pinned chats stay above the date groups. The sidebar updates your membership allowance or organization balance when usage is billed, even while another reply is in progress.
+Use the menu beside a saved conversation to **Pin**, **Rename**, or **Delete** it. Pinned chats stay above the date groups.
+
+The sidebar updates your membership allowance or organization balance when usage is billed, your plan renews, or you receive credits from a top-up or referral. You can keep chatting while the balance updates.
 
 ## Temporary chats
 
@@ -57,7 +60,7 @@ You can allow viewers to fork a permanent copy. **Delete shared link** revokes t
 
 ## Comparison Mode
 
-Toggle **Comparison mode** in the top-right to send the same prompt to multiple models side by side. For a shared debate where models respond to each other in sequence, open [Group Chat](/learn/playground-group).
+Toggle **Comparison mode** in the top-right to send the same prompt to multiple models side by side. If the first model fails, the other replies can still finish and save. For a shared debate where models respond to each other in sequence, open [Group Chat](/learn/playground-group).
 
 With **Sync prompt input** on, you can draft the next prompt while replies stream. Send it once all panels finish or you stop the remaining replies. Turn sync off to send prompts independently.
 

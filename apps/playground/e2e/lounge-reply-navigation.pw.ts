@@ -90,6 +90,13 @@ function membership(page: Page) {
 	return page.getByRole("link", { name: /membership/ });
 }
 
+function failOrganizationList(page: Page) {
+	return page.route(
+		(url) => url.pathname === "/orgs",
+		(route) => route.fulfill({ status: 503, json: { message: "Unavailable" } }),
+	);
+}
+
 function isPromptSave(request: Request) {
 	return (
 		request.method() === "POST" &&
@@ -146,6 +153,95 @@ test("a reply that finishes while its chat is closed is there on return", async 
 	await page.getByRole("link", { name: "Back to chat" }).click();
 	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
 	await expect(stopButton(page)).toHaveCount(0);
+});
+
+test("an unsaved reply survives pricing and retries the save, not generation", async ({
+	page,
+}) => {
+	let generations = 0;
+	page.on("request", (request) => {
+		if (request.url().endsWith("/api/chat")) {
+			generations++;
+		}
+	});
+	const { release } = await sendHeld(page);
+	const ids: string[] = [];
+	let failing = true;
+	await page.route("**/chats/*/messages", async (route) => {
+		const body = route.request().postDataJSON();
+		if (body.role !== "assistant") {
+			await route.continue();
+			return;
+		}
+		ids.push(body.id);
+		if (failing) {
+			await route.fulfill({
+				status: 503,
+				body: "",
+				headers: { "content-length": "0" },
+			});
+		} else {
+			await route.continue();
+		}
+	});
+	await membership(page).click();
+	await expect(page).toHaveURL(/\/pricing$/);
+	const failed = page.waitForResponse(isSavedReply);
+	release();
+	expect((await failed).status()).toBe(503);
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	const retry = page.getByRole("button", { name: "Retry save" });
+	await expect.poll(() => ids.length).toBe(2);
+	await expect(retry).toBeVisible();
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }),
+	).toBeDisabled();
+	await membership(page).click();
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(retry).toBeVisible();
+	failing = false;
+	const saved = page.waitForResponse(
+		(response) => isSavedReply(response) && response.ok(),
+	);
+	await retry.click();
+	await saved;
+	await expect(retry).toHaveCount(0);
+	await page.reload();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	await expect(page.getByRole("log").locator(".message-item")).toHaveCount(2);
+	expect(generations).toBe(1);
+	expect(ids).toHaveLength(3);
+	expect(ids[0]).toBeTruthy();
+	expect(new Set(ids).size).toBe(1);
+});
+
+test("a lost assistant acknowledgement retries the same message only once", async ({
+	page,
+}) => {
+	const { release } = await sendHeld(page);
+	let saves = 0;
+	await page.route("**/chats/*/messages", async (route) => {
+		if (route.request().postDataJSON().role === "assistant" && ++saves === 1) {
+			const saved = await route.fetch();
+			expect(saved.ok()).toBe(true);
+			await route.fulfill({ status: 503, json: { message: "Unavailable" } });
+			return;
+		}
+		await route.continue();
+	});
+	await membership(page).click();
+	await expect(page).toHaveURL(/\/pricing$/);
+	const confirmed = page.waitForResponse(
+		(response) => isSavedReply(response) && response.ok(),
+		{ timeout: 10_000 },
+	);
+	release();
+	await confirmed;
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(page.getByRole("log").getByText(answer)).toHaveCount(1);
+	await expect(page.getByRole("log").locator(".message-item")).toHaveCount(2);
+	expect(saves).toBe(2);
 });
 
 test("a reply still being saved holds its chat on return", async ({ page }) => {
@@ -320,6 +416,134 @@ test("browser history leaves a reply running in the background", async ({
 	await expect(stopButton(page)).toBeVisible();
 	release();
 	await expect(log.getByText(answer)).toBeVisible();
+});
+
+for (const body of ["JSON", "empty"]) {
+	test(`the change feed backs off and refreshes the balance on a 503 (${body} body)`, async ({
+		page,
+	}) => {
+		await page.clock.install();
+		const down = Promise.withResolvers<null>();
+		let attempts = 0;
+		await page.route("**/orgs/*/credit-changes?*", async (route) => {
+			attempts++;
+			await down.promise;
+			await route.fulfill({
+				status: 503,
+				...(body === "empty"
+					? { body: "", headers: { "content-length": "0" } }
+					: { json: { message: "Unavailable" } }),
+			});
+		});
+		await page.reload();
+		await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+		creditsLeft = "55.50";
+		down.resolve(null);
+		await expect(membership(page)).toContainText("$55.50 of $60.00 left");
+		const count = attempts;
+		await page.clock.fastForward(5_000);
+		expect(attempts).toBe(count);
+		creditsLeft = "54.50";
+		await page.clock.fastForward(30_000);
+		await expect(membership(page)).toContainText("$54.50 of $60.00 left");
+	});
+}
+
+test("membership recovers without interaction after the initial status read fails", async ({
+	page,
+}) => {
+	await page.clock.install();
+	let unavailable = true;
+	let failures = 0;
+	await page.route("**/chat-plans/status", async (route) => {
+		if (unavailable) {
+			failures++;
+			await route.fulfill({ status: 503, json: { message: "Unavailable" } });
+			return;
+		}
+		await route.fallback();
+	});
+	const charge = Promise.withResolvers<null>();
+	await page.route("**/orgs/*/credit-changes?*", async (route) => {
+		await charge.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.reload();
+	await expect(page.getByText("Retrying…", { exact: true })).toBeVisible();
+	await expect(page.getByText(/Become a member/)).toHaveCount(0);
+	const initial = failures;
+	await page.clock.fastForward(5_000);
+	await expect.poll(() => failures).toBeGreaterThan(initial);
+	unavailable = false;
+	await page.clock.fastForward(5_000);
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	creditsLeft = "58.50";
+	charge.resolve(null);
+	await expect(membership(page)).toContainText("$58.50 of $60.00 left");
+});
+
+test("an empty status refresh keeps the last balance and the in-flight reply", async ({
+	page,
+}) => {
+	const errors: Error[] = [];
+	page.on("pageerror", (error) => errors.push(error));
+	const charge = Promise.withResolvers<null>();
+	await page.route("**/orgs/*/credit-changes?*", async (route) => {
+		await charge.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.reload();
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	const { prompt, release } = await sendHeld(page);
+	let unavailable = true;
+	await page.route("**/chat-plans/status", (route) =>
+		unavailable
+			? route.fulfill({
+					status: 503,
+					body: "",
+					headers: { "content-length": "0" },
+				})
+			: route.fallback(),
+	);
+	const failed = page.waitForResponse(
+		(response) =>
+			response.url().endsWith("/chat-plans/status") &&
+			response.status() === 503,
+	);
+	charge.resolve(null);
+	await failed;
+	await membership(page).click();
+	await expect(page).toHaveURL(/\/pricing$/);
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(stopButton(page)).toBeVisible();
+	await expect(page.getByRole("log").getByText(prompt)).toBeVisible();
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	creditsLeft = "59.25";
+	unavailable = false;
+	await expect(membership(page)).toContainText("$59.25 of $60.00 left", {
+		timeout: 12_000,
+	});
+	const saved = page.waitForResponse(isSavedReply);
+	release();
+	await saved;
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	expect(errors).toEqual([]);
+});
+
+test("membership updates even when the organization list is unavailable", async ({
+	page,
+}) => {
+	await failOrganizationList(page);
+	const charge = Promise.withResolvers<null>();
+	await page.route("**/orgs/*/credit-changes?*", async (route) => {
+		await charge.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.reload();
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	creditsLeft = "55.50";
+	charge.resolve(null);
+	await expect(membership(page)).toContainText("$55.50 of $60.00 left");
 });
 
 test("a delayed membership charge appears while the next reply is thinking", async ({
@@ -508,6 +732,24 @@ async function billOrganization(page: Page) {
 	return billed;
 }
 
+test("the server-rendered organization balance stays live after its initial lookup fails", async ({
+	page,
+}) => {
+	await failOrganizationList(page);
+	const change = Promise.withResolvers<null>();
+	await page.route("**/orgs/test-org-id/credit-changes?*", async (route) => {
+		await change.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.goto("/?orgId=test-org-id");
+	const balance = page.getByRole("button", { name: /^Credits/ });
+	await expect(balance).toBeVisible();
+	const billed = await billOrganization(page);
+	billed.credits = "6.25";
+	change.resolve(null);
+	await expect(balance).toContainText("$6.25");
+});
+
 test("an organization's balance follows usage without a reload", async ({
 	page,
 }) => {
@@ -522,6 +764,72 @@ test("an organization's balance follows usage without a reload", async ({
 	release();
 	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
 	await expect(balance).toContainText("$7.25");
+});
+
+test("an empty organization refresh keeps the last live balance", async ({
+	page,
+}) => {
+	const billed = await billOrganization(page);
+	billed.credits = "6.71";
+	await page.goto("/?orgId=test-org-id");
+	const balance = page.getByRole("button", { name: /^Credits/ });
+	await expect(balance).toContainText("$6.71");
+	const { release } = await sendHeld(page);
+	await page.route(
+		(url) => url.pathname === "/orgs",
+		(route) =>
+			route.fulfill({
+				status: 503,
+				body: "",
+				headers: { "content-length": "0" },
+			}),
+	);
+	const failed = page.waitForResponse(
+		(response) =>
+			new URL(response.url()).pathname === "/orgs" && response.status() === 503,
+	);
+	release();
+	await failed;
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	await expect(balance).toContainText("$6.71");
+});
+
+test("sending follows the live organization balance instead of the server copy", async ({
+	page,
+}) => {
+	const billed = await billOrganization(page);
+	billed.credits = "0";
+	const funding = Promise.withResolvers<null>();
+	await page.route("**/orgs/test-org-id/credit-changes?*", async (route) => {
+		await funding.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.goto("/?orgId=test-org-id");
+	const balance = page.getByRole("button", { name: /^Credits/ });
+	await expect(balance).toContainText("$0.00");
+	await page.route("**/api/chat", reply);
+	const box = page.getByPlaceholder("Message").first();
+	await box.fill("Rotate the beds?");
+	await box.press("Enter");
+	await expect(page.getByRole("dialog")).toBeVisible();
+	await page.keyboard.press("Escape");
+	billed.credits = "7.25";
+	funding.resolve(null);
+	await expect(balance).toContainText("$7.25");
+	await box.fill("Rotate the beds?");
+	await box.press("Enter");
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+});
+
+test("Escape follows the membership allowance and keeps organization credits separate", async ({
+	page,
+}) => {
+	await page.goto("/escape");
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	await expect(page.getByRole("button", { name: /^Credits/ })).toHaveCount(0);
+	await page.goto("/escape?orgId=test-org-id");
+	await expect(page.getByRole("button", { name: /^Credits/ })).toBeVisible();
+	await expect(membership(page)).toHaveCount(0);
 });
 
 test("a studio run refreshes the balance in its sidebar", async ({ page }) => {

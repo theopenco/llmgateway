@@ -1,6 +1,10 @@
 "use client";
 
-import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import {
+	useQueryClient,
+	type QueryClient,
+	useQuery,
+} from "@tanstack/react-query";
 import { useCallback, useEffect } from "react";
 
 import { useApi } from "@/lib/fetch-client";
@@ -17,32 +21,49 @@ export function useCreditChanges(
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const enabled = Boolean(organizationId && updatedAt);
-	const { data, dataUpdatedAt } = api.useQuery(
-		"get",
-		"/orgs/{id}/credit-changes",
-		{
-			params: {
-				path: { id: organizationId ?? "" },
-				query: { since: updatedAt ?? "" },
-			},
+	const options = api.queryOptions("get", "/orgs/{id}/credit-changes", {
+		params: {
+			path: { id: organizationId ?? "" },
+			query: { since: updatedAt ?? "" },
 		},
-		{
-			enabled,
-			gcTime: 0,
-			refetchOnWindowFocus: "always",
-			refetchInterval: (query) =>
-				query.state.status === "error" ? 30_000 : 1_000,
+	});
+	const { data, dataUpdatedAt, isError, errorUpdatedAt } = useQuery({
+		...options,
+		enabled,
+		gcTime: 0,
+		queryFn: async (context) => {
+			const update = await options.queryFn(context);
+			if (typeof update?.changed !== "boolean") {
+				throw new Error("Missing credit change status");
+			}
+			return update;
 		},
-	);
+		refetchOnWindowFocus: "always",
+		refetchInterval: (query) => {
+			if (query.state.status === "error") {
+				return 30_000;
+			}
+			return query.state.data?.polling ? 5_000 : 1_000;
+		},
+	});
 
 	useEffect(() => {
-		if (enabled && data?.changed) {
+		if (enabled && (isError || data?.changed)) {
 			void queryClient.invalidateQueries(
 				{ queryKey: api.queryOptions("get", path).queryKey },
 				{ cancelRefetch: false },
 			);
 		}
-	}, [api, queryClient, path, enabled, data, dataUpdatedAt]);
+	}, [
+		api,
+		queryClient,
+		path,
+		enabled,
+		data,
+		dataUpdatedAt,
+		isError,
+		errorUpdatedAt,
+	]);
 }
 
 const scheduled = new WeakMap<QueryClient, ReturnType<typeof setTimeout>[]>();

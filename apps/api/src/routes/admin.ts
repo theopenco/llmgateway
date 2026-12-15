@@ -130,6 +130,7 @@ import { scrubMessagesBase64 } from "@/utils/scrub-messages-base64.js";
 
 import { getOrgTierQualifyingSpendUsd } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
+import { publishCreditChanges } from "@llmgateway/cache";
 import {
 	aliasedTable,
 	and,
@@ -9295,6 +9296,7 @@ admin.openapi(giftCreditsRoute, async (c) => {
 		};
 	});
 
+	void publishCreditChanges([orgId]);
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
@@ -9422,6 +9424,7 @@ admin.openapi(manualCreditsRoute, async (c) => {
 	});
 	const transactionId = txn.id;
 
+	void publishCreditChanges([orgId]);
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
