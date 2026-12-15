@@ -37,6 +37,12 @@ test.beforeEach(async ({ page, context, baseURL }) => {
 	await page.waitForURL(/[?&]model=auto(?:&|$)/);
 });
 
+// Balance refreshes run seconds after a reply, so a mocked one can still be in
+// flight when the test ends; it must not fail the test.
+test.afterEach(async ({ page }) => {
+	await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
 function reply(route: Route) {
 	const chunks = [
 		{ type: "start" },
