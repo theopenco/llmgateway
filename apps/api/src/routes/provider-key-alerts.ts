@@ -95,6 +95,16 @@ providerKeyAlerts.openapi(
 				message: "Enable at least one rule or turn the alerts off",
 			});
 		}
+		if (
+			settings.enabled &&
+			!settings.inApp &&
+			!settings.email &&
+			!channels.length
+		) {
+			throw new HTTPException(400, {
+				message: "Choose at least one delivery channel or turn the alerts off",
+			});
+		}
 		const next = { ...settings, channels };
 		await db
 			.update(tables.organization)

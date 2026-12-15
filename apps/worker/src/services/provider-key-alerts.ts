@@ -7,6 +7,7 @@ import {
 	inArray,
 	log,
 	lt,
+	ne,
 	providerKey,
 	providerKeyHourlyStats,
 	sql,
@@ -20,14 +21,16 @@ import { providerKeyAlertSettingsSchema } from "@llmgateway/shared/provider-key-
 
 import { emitOrgAlert } from "./compliance-alerts.js";
 
-import type {
-	organization,
-	OrganizationNotificationChannelKind,
-} from "@llmgateway/db";
+import type { OrgAlertDelivery } from "./compliance-alerts.js";
+import type { organization } from "@llmgateway/db";
 import type {
 	ProviderKeyAlertRule,
 	ProviderKeyAlertSource,
 } from "@llmgateway/shared/provider-key-alerts";
+
+// Pseudo-provider of requests the gateway rejected before routing them; they
+// never reached a credential.
+const GATEWAY_PROVIDER_ID = "llmgateway";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -71,11 +74,7 @@ interface ModelErrorCounts extends ErrorCounts {
 	usedModel: string;
 }
 
-interface Delivery {
-	inApp: boolean;
-	email: boolean;
-	channels: OrganizationNotificationChannelKind[];
-}
+type Delivery = Omit<OrgAlertDelivery, "recipientAudience">;
 
 export function platformTargetId(providerId: string): string {
 	return `platform:${providerId}`;
@@ -146,7 +145,7 @@ export function findTargetsOverThreshold(
 	const hits: TargetErrorRateHit[] = [];
 	for (const raw of rows) {
 		const row = countsForRule(rule, raw);
-		const { requestCount, errorsCount, errorRate } = metricsForRule(rule, row);
+		const { requestCount, errorsCount, errorRate } = metricsForRule(rule, raw);
 		if (
 			errorRate !== null &&
 			requestCount >= rule.minRequests &&
@@ -310,6 +309,7 @@ async function readEnvCountsByHour(
 				inArray(log.projectId, projectIds),
 				isNull(log.providerKeyId),
 				eq(log.usedMode, "credits"),
+				ne(log.usedProvider, GATEWAY_PROVIDER_ID),
 				gte(log.createdAt, from),
 				lt(log.createdAt, to),
 			),

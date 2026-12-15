@@ -67,7 +67,7 @@ describe("provider key alerts", () => {
 		expect(audit).toBeTruthy();
 	});
 
-	test("rejects unconfigured channels and rule-less enablement", async () => {
+	test("rejects unconfigured channels and enablement without rules or delivery", async () => {
 		const withSlack = await request("PUT", {
 			...DEFAULT_PROVIDER_KEY_ALERT_SETTINGS,
 			channels: ["slack"],
@@ -79,6 +79,14 @@ describe("provider key alerts", () => {
 			rules: [{ ...rule, enabled: false }],
 		});
 		expect(noRules.status).toBe(400);
+		const noDelivery = await request("PUT", {
+			...DEFAULT_PROVIDER_KEY_ALERT_SETTINGS,
+			enabled: true,
+			inApp: false,
+			email: false,
+			rules: [rule],
+		});
+		expect(noDelivery.status).toBe(400);
 		const duplicate = await request("PUT", {
 			...DEFAULT_PROVIDER_KEY_ALERT_SETTINGS,
 			rules: [rule, rule],

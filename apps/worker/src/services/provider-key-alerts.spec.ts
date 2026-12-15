@@ -484,6 +484,95 @@ describe("processProviderKeyAlerts", () => {
 		await redisClient.del(envCountsCacheKey(ORG, settledHour), cooldown);
 	});
 
+	function creditLogs(
+		prefix: string,
+		createdAt: Date,
+		usedProvider: string,
+		finishReason: (i: number) => string,
+	) {
+		return Array.from({ length: 20 }, (_, i) => ({
+			requestId: `${prefix}-${i}`,
+			organizationId: ORG,
+			projectId: "pka-project",
+			apiKeyId: "pka-api-key",
+			providerKeyId: null,
+			createdAt,
+			duration: 100,
+			requestedModel: "gpt-4o",
+			usedModel: "gpt-4o",
+			usedProvider,
+			responseSize: 0,
+			mode: "credits" as const,
+			usedMode: "credits" as const,
+			unifiedFinishReason: finishReason(i),
+		}));
+	}
+
+	it("ignores requests the gateway rejected before reaching a credential", async () => {
+		await db.update(tables.organization).set({
+			providerKeyAlertSettings: { ...settings, keySource: "platform" },
+		});
+		await db.delete(tables.providerKeyHourlyStats);
+		await db
+			.insert(tables.log)
+			.values(
+				creditLogs(
+					"pka-rejected",
+					new Date(Date.now() - 60_000),
+					"llmgateway",
+					() => "client_error",
+				),
+			);
+		await processProviderKeyAlerts();
+		expect(await alertTitles()).toEqual([]);
+	});
+
+	it("reads environment-credential traffic once and judges each rule on its own window", async () => {
+		const short = { ...shortRule, minRequests: 10 };
+		const long = { ...longRule, minRequests: 10 };
+		await db.update(tables.organization).set({
+			providerKeyAlertSettings: {
+				...settings,
+				keySource: "platform",
+				rules: [short, long],
+			},
+		});
+		await db.delete(tables.providerKeyHourlyStats);
+		const now = new Date();
+		const hourMs = 3_600_000;
+		const currentHourMs = Math.floor(now.getTime() / hourMs) * hourMs;
+		const target = platformTargetId("openai");
+		const keys = [
+			...Array.from({ length: 6 }, (_, i) => {
+				const backMs = i * hourMs;
+				return envCountsCacheKey(ORG, new Date(currentHourMs - backMs));
+			}),
+			cooldownKey(ORG, short.id, target),
+			cooldownKey(ORG, long.id, target),
+		];
+		await redisClient.del(...keys);
+		const twoHoursMs = 2 * hourMs;
+		const fiveMinutesMs = 5 * 60_000;
+		// Failures only two hours back: inside the 4h window, outside the 15m one.
+		await db
+			.insert(tables.log)
+			.values(
+				creditLogs(
+					"pka-multi",
+					new Date(currentHourMs - twoHoursMs + fiveMinutesMs),
+					"openai",
+					(i) => (i < 15 ? "upstream_error" : "completed"),
+				),
+			);
+		await processProviderKeyAlerts(now);
+		const alerts = await db.query.organizationAlert.findMany({
+			where: { organizationId: ORG },
+		});
+		expect(alerts).toHaveLength(1);
+		expect(alerts[0].message).toContain(`the "${long.label}" rule`);
+		await redisClient.del(...keys);
+	});
+
 	it("judges both kinds when the source is any", async () => {
 		await db.update(tables.organization).set({
 			providerKeyAlertSettings: { ...settings, keySource: "any" },
