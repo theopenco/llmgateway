@@ -78,12 +78,6 @@ export const zaiModels = [
 				regions: [
 					{ id: "singapore" },
 					{
-						id: "eu-frankfurt",
-						inputPrice: "1.131e-6",
-						outputPrice: "3.957e-6",
-						cachedInputPrice: "0.283e-6",
-					},
-					{
 						id: "us-virginia",
 						inputPrice: "1.131e-6",
 						outputPrice: "3.957e-6",
