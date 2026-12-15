@@ -63,13 +63,11 @@ export function changelogMetadata(page: number, tag?: ChangelogTag): Metadata {
 			description,
 			type: "website",
 			url: canonical,
-			...(tag ? { images: ["/opengraph.png"] } : {}),
 		},
 		twitter: {
 			card: "summary_large_image",
 			title,
 			description,
-			...(tag ? { images: ["/opengraph.png"] } : {}),
 		},
 	};
 }

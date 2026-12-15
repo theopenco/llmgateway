@@ -24,8 +24,10 @@ import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
 import { loungeConnectorIds } from "@llmgateway/shared/lounge-connectors";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
 import {
+	endStreamOnError,
 	extractUrlCitations,
 	inspectGatewayStream,
+	LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 	withSseKeepalive,
 } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
@@ -208,7 +210,7 @@ loungeChat.openapi(
 			]),
 		});
 		const emitted = new Set<string>();
-		const stream = result
+		const uiStream = result
 			.toUIMessageStream({
 				originalMessages: messages,
 				sendReasoning: true,
@@ -238,8 +240,16 @@ loungeChat.openapi(
 						controller.enqueue(chunk);
 					},
 				}),
-			)
-			.pipeThrough(new JsonToSseTransformStream());
+			);
+		const stream = endStreamOnError(uiStream, (error) => {
+			logger.warn("Lounge chat stream interrupted", {
+				errorName: error instanceof Error ? error.name : "UnknownError",
+			});
+			return {
+				type: "error" as const,
+				errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+			};
+		}).pipeThrough(new JsonToSseTransformStream());
 		return new Response(withSseKeepalive(stream, 15_000), {
 			headers: {
 				"content-type": "text/event-stream",

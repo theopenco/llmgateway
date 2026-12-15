@@ -571,6 +571,7 @@ export default async function ModelProviderPage({ params }: PageProps) {
 						</div>
 
 						<DetailProviderCards
+							performanceModelId={canonicalName}
 							model={adaptModel(
 								modelDef,
 								providerMappings.map((p) => ({

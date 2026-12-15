@@ -1,16 +1,18 @@
-import { loungeOgImage, ogContentType, ogSize } from "@/lib/og";
-
 import { CHAT_PLAN_PRICES } from "@llmgateway/shared";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "Lounge membership pricing";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = `Lounge: Fast models from $${CHAT_PLAN_PRICES.starter}/mo`;
 
-export default function PricingOgImage() {
-	return loungeOgImage({
-		eyebrow: "Pricing",
-		title: "Every frontier model. One membership.",
-		subtitle: `Claude Opus, GPT-5, Gemini, and Grok from $${CHAT_PLAN_PRICES.plus}/mo — start on fast models from $${CHAT_PLAN_PRICES.starter}/mo.`,
-		path: "/pricing",
+export default function Image() {
+	return socialCard({
+		brand: "lounge",
+		eyebrow: "Lounge memberships",
+		title: "Fast models",
+		accent: `from $${CHAT_PLAN_PRICES.starter}/mo`,
+		art: "pricing",
 	});
 }

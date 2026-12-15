@@ -19,9 +19,13 @@ import { ModelCtaButton } from "@/components/models/model-cta-button";
 import { Button } from "@/lib/components/button";
 import { TooltipProvider } from "@/lib/components/tooltip";
 import {
-	MIN_SIGNIFICANT_REQUESTS,
-	useModelBenchmarks,
-} from "@/lib/use-model-benchmarks";
+	formatLatency,
+	formatPerformanceRate,
+	formatThroughput,
+	MIN_REQUESTS_FOR_STATS,
+	MIN_TTFT_SAMPLES_FOR_STATS,
+} from "@/lib/provider-stats";
+import { useModelBenchmarks } from "@/lib/use-model-benchmarks";
 import { cn } from "@/lib/utils";
 
 import {
@@ -229,7 +233,7 @@ const COLUMNS: Column[] = [
 		better: "high",
 		performance: true,
 		value: (_, performance) => performance?.tokensPerSecond ?? null,
-		format: (value) => formatNumber(value),
+		format: formatThroughput,
 	},
 	{
 		key: "latency",
@@ -238,7 +242,7 @@ const COLUMNS: Column[] = [
 		better: "low",
 		performance: true,
 		value: (_, performance) => performance?.avgTimeToFirstToken ?? null,
-		format: (value) => `${(value / 1000).toFixed(2)}s`,
+		format: formatLatency,
 	},
 	{
 		key: "uptime",
@@ -247,7 +251,7 @@ const COLUMNS: Column[] = [
 		better: "high",
 		performance: true,
 		value: (_, performance) => performance?.uptime ?? null,
-		format: (value) => `${value.toFixed(1)}%`,
+		format: formatPerformanceRate,
 	},
 ];
 
@@ -276,8 +280,10 @@ const hasProviderStabilityWarning = (
 
 export function ProviderComparisonTable({
 	model,
+	performanceModelId,
 }: {
 	model: ModelWithProviders;
+	performanceModelId: string;
 }) {
 	const router = useRouter();
 	const pathname = usePathname();
@@ -288,9 +294,8 @@ export function ProviderComparisonTable({
 		key: ColumnKey;
 		reversed: boolean;
 	} | null>(null);
-	const { data: benchmarks, isLoading: benchmarksLoading } = useModelBenchmarks(
-		model.id,
-	);
+	const { data: benchmarks, isLoading: benchmarksLoading } =
+		useModelBenchmarks(performanceModelId);
 	const isImageGen = model.output?.includes("image") ?? false;
 
 	const changeSort = useCallback(
@@ -371,17 +376,10 @@ export function ProviderComparisonTable({
 			);
 	}, [model.providerDetails, showDeactivated, deactivatedCount]);
 
-	// Performance is only trustworthy above the significance threshold;
-	// providers below it show no data rather than a noisy number.
-	const performanceByProvider = useMemo(() => {
-		const map = new Map<string, ProviderPerformance>();
-		for (const p of benchmarks?.providers ?? []) {
-			if (p.logsCount >= MIN_SIGNIFICANT_REQUESTS) {
-				map.set(p.providerId, p);
-			}
-		}
-		return map;
-	}, [benchmarks]);
+	const performanceByProvider = useMemo(
+		() => new Map(benchmarks?.providers.map((p) => [p.providerId, p])),
+		[benchmarks],
+	);
 
 	const valueOf = useCallback(
 		(column: Column, group: ProviderGroup) =>
@@ -497,7 +495,7 @@ export function ProviderComparisonTable({
 						<tr className="border-b bg-muted/40 text-xs text-muted-foreground">
 							<th
 								scope="col"
-								className="sticky left-0 z-10 bg-muted px-4 py-2.5 text-left font-medium"
+								className="sticky left-0 z-10 bg-muted px-2 py-2.5 sm:px-4 text-left font-medium"
 							>
 								Provider
 							</th>
@@ -583,11 +581,11 @@ export function ProviderComparisonTable({
 										<th
 											scope="row"
 											className={cn(
-												"sticky left-0 z-10 bg-background px-4 py-3 text-left font-normal transition-colors group-hover:bg-muted",
+												"sticky left-0 z-10 bg-background px-2 py-3 sm:px-4 text-left font-normal transition-colors group-hover:bg-muted",
 												isExpanded && "bg-muted",
 											)}
 										>
-											<div className="flex items-center gap-2.5">
+											<div className="flex items-center gap-2 max-sm:max-w-24 sm:gap-2.5">
 												{brandUrl ? (
 													<CarrierMark
 														src={brandUrl}
@@ -765,10 +763,10 @@ export function ProviderComparisonTable({
 				</table>
 			</div>
 			<p className="mt-2 text-xs text-muted-foreground">
-				Prices are per provider at standard rates; open a row for regions, tiers
-				and cache pricing. Throughput, latency and uptime come from LLM Gateway
-				traffic over the last 24 hours and are hidden under{" "}
-				{formatNumber(MIN_SIGNIFICANT_REQUESTS)} requests.
+				Open a row for regions, tiers and cache pricing. Performance requires
+				more than {formatNumber(MIN_REQUESTS_FOR_STATS)} valid provider requests
+				in 24 hours. Latency also requires more than{" "}
+				{formatNumber(MIN_TTFT_SAMPLES_FOR_STATS)} timed streams.
 			</p>
 		</TooltipProvider>
 	);

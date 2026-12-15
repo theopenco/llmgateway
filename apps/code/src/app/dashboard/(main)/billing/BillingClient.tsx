@@ -5,7 +5,6 @@ import { formatDistanceToNowStrict } from "date-fns";
 import { Info, Loader2 } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { usePostHog } from "posthog-js/react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -28,6 +27,7 @@ import {
 	type DevPlanCancellationReason,
 } from "@llmgateway/shared";
 import { useRerenderAt } from "@llmgateway/shared/components";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { TierChangeTiming } from "@/app/dashboard/components/ActivePlanChangeTier";
 import type { PlanTier } from "@/app/dashboard/types";

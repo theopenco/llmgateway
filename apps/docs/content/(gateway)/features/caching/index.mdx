@@ -12,7 +12,7 @@ LLM Gateway supports **two distinct kinds of caching**, and they solve different
 
 The provider performs the caching. When your request reuses a long prefix from a previous call (a system prompt, conversation history, tool definitions, a long document), the model serves that prefix from its prompt cache and bills it at a reduced rate. New input tokens and **all output tokens are still billed at the normal rate** — only the cached portion is discounted.
 
-This is the type of caching that powers efficient chat-based and assistant-based interactions, including chat apps and coding tools (Cursor, Cline, Claude Code, etc.) where the same context is reused turn after turn.
+This is the type of caching that powers efficient chat-based and assistant-based interactions, including chat apps and coding tools (Grok Build, Cline, Claude Code, etc.) where the same context is reused turn after turn.
 
 You see it in your usage as `prompt_tokens_details.cached_tokens`. For most providers it works automatically; some (notably Anthropic) also let you mark blocks explicitly with `cache_control` and choose a longer TTL.
 

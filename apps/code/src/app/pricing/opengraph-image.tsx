@@ -1,16 +1,18 @@
-import { devpassOgImage, ogContentType, ogSize } from "@/lib/og";
-
 import { DEV_PLAN_PRICES } from "@llmgateway/shared";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "DevPass pricing — flat-rate AI coding plans";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = `DevPass: AI coding from $${DEV_PLAN_PRICES.lite}/mo`;
 
-export default function PricingOgImage() {
-	return devpassOgImage({
-		eyebrow: "Pricing",
-		title: "Flat rate. Every model. No token math.",
-		subtitle: `Lite, Pro, and Max from $${DEV_PLAN_PRICES.lite}/month — 100+ coding models metered at provider rates, in any coding agent.`,
-		path: "/pricing",
+export default function Image() {
+	return socialCard({
+		brand: "devpass",
+		eyebrow: "Monthly plans",
+		title: "AI coding",
+		accent: `from $${DEV_PLAN_PRICES.lite}/mo`,
+		art: "pricing",
 	});
 }

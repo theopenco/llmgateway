@@ -110,7 +110,7 @@ const sellingPoints = [
 		icon: Code2,
 		title: "Dev plans for AI coding",
 		description:
-			"Fixed-price plans from $29/mo for Claude Code, Cursor, and Windsurf. Get 2× your subscription in monthly usage with all models included.",
+			"Fixed-price plans from $29/mo for Claude Code, Grok Build, and Windsurf. Get 2× your subscription in monthly usage with all models included.",
 		href: "/code",
 		external: true,
 	},
@@ -546,8 +546,8 @@ export default function ReferralsPublicPage() {
 									Dev plans for AI coding
 								</p>
 								<p className="mt-4 text-sm leading-relaxed text-muted-foreground">
-									Fixed-price plans for Claude Code, Cursor, Windsurf and any
-									OpenAI-compatible tool.
+									Fixed-price plans for Claude Code, Grok Build, Windsurf and
+									any OpenAI-compatible tool.
 								</p>
 								<ul className="mt-6 divide-y border-y">
 									{devPlans.map((plan) => (

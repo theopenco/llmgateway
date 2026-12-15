@@ -13,6 +13,7 @@ import {
 	getEmailChangeProofRateLimitKeys,
 	getEmailChangeConfirmationRateLimitKey,
 } from "@/lib/email-change.js";
+import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
 import { fakeResendContacts, type FakeContact } from "@/testing-resend.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as abuseIp from "@/utils/abuse-ip.js";
@@ -137,6 +138,12 @@ function resetPassword(token: string, newPassword = "new-test-password1A") {
 }
 
 describe("email change confirmation", () => {
+	isolatePasswordResetQuota(
+		"admin@example.com",
+		newEmail,
+		"unknown@example.com",
+	);
+
 	beforeEach(async () => {
 		sendEmail.mockReset().mockResolvedValue();
 		checkIp.mockReset().mockResolvedValue(null);

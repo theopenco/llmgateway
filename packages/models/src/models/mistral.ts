@@ -101,6 +101,31 @@ export const mistralModels = [
 				tools: true,
 				jsonOutput: true,
 			},
+			{
+				providerId: "aws-bedrock",
+				externalId: "mistral.mistral-large-3-675b-instruct",
+				inputPrice: "0.5e-6",
+				outputPrice: "1.5e-6",
+				requestPrice: "0",
+				contextSize: 262144,
+				// Also the default maxTokens on Converse, so it leaves room for the
+				// prompt in the shared 262K window.
+				maxOutput: 32768,
+				maxTemperature: 1,
+				streaming: true,
+				vision: true,
+				tools: true,
+				// Converse only forwards forced tool choices for Claude.
+				supportedToolChoices: ["auto"],
+				// Converse only forwards structured output for Claude.
+				jsonOutput: false,
+				// In-region only: no cross-region inference profile exists.
+				regions: [
+					{ id: "us-east-1" },
+					{ id: "us-east-2" },
+					{ id: "us-west-2" },
+				],
+			},
 		],
 	},
 	{

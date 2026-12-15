@@ -11,6 +11,7 @@ import {
 	DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useChatClock } from "@/hooks/use-chat-clock";
 import {
 	DATE_GROUP_LABELS,
 	DATE_GROUP_ORDER,
@@ -50,6 +51,7 @@ interface ChatSearchDialogProps {
 
 interface SearchRowProps {
 	rows: SearchRow[];
+	now: Date;
 	onNewChat: () => void;
 	onChatSelect: (chatId: string) => void;
 }
@@ -93,6 +95,7 @@ function SearchRowComponent({
 	index,
 	style,
 	rows,
+	now,
 	onNewChat,
 	onChatSelect,
 }: RowComponentProps<SearchRowProps>) {
@@ -164,7 +167,7 @@ function SearchRowComponent({
 						{row.chat.title}
 					</span>
 					<span className="shrink-0 text-xs text-muted-foreground">
-						{formatRelativeDate(row.chat.updatedAt)}
+						{formatRelativeDate(row.chat.updatedAt, now)}
 					</span>
 				</button>
 			</div>
@@ -184,15 +187,9 @@ export function ChatSearchDialog({
 	const [query, setQuery] = useState("");
 	const debouncedQuery = useDebouncedValue(query, 250);
 
-	// Stable reference point for date grouping, captured when the dialog opens.
-	// Prevents silent mis-grouping if the component renders across midnight.
-	const nowRef = useRef<Date>(new Date());
-
-	// Fix: reset query and refresh the date reference when the dialog opens/closes.
+	const now = useChatClock();
 	useEffect(() => {
-		if (open) {
-			nowRef.current = new Date();
-		} else {
+		if (!open) {
 			setQuery("");
 		}
 	}, [open]);
@@ -242,7 +239,7 @@ export function ChatSearchDialog({
 	);
 
 	const rows = useMemo<SearchRow[]>(() => {
-		const groups = groupByDate(chats, nowRef.current);
+		const groups = groupByDate(chats, now);
 		const nextRows: SearchRow[] = [];
 
 		if (!debouncedQuery.trim()) {
@@ -283,7 +280,7 @@ export function ChatSearchDialog({
 		}
 
 		return nextRows;
-	}, [chats, debouncedQuery, hasNextPage, isLoading]);
+	}, [chats, debouncedQuery, hasNextPage, isLoading, now]);
 
 	// Fix: delay navigation until after the dialog close animation completes,
 	// preventing the dialog from flashing back open during the route transition.
@@ -308,10 +305,11 @@ export function ChatSearchDialog({
 	const rowProps = useMemo<SearchRowProps>(
 		() => ({
 			rows,
+			now,
 			onNewChat: closeAndNewChat,
 			onChatSelect: closeAndSelectChat,
 		}),
-		[closeAndNewChat, closeAndSelectChat, rows],
+		[closeAndNewChat, closeAndSelectChat, rows, now],
 	);
 
 	// Fix: use a ref latch to prevent duplicate fetchNextPage calls that could

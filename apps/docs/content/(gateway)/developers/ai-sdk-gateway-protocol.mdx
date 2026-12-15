@@ -101,6 +101,8 @@ Any field the [chat completions API](/api-reference) accepts works here, except 
 
 ## Web search
 
+Set `toolChoice: "none"` to disable search for a call without removing the tool from your AI SDK configuration.
+
 The provider-native web search tools serialize to provider-defined tools, and the gateway maps them onto its [native web search](/features/web-search):
 
 ```ts
