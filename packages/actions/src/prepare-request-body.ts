@@ -3995,6 +3995,8 @@ export async function prepareRequestBody(
 			applySamplingParams(requestBody, {
 				maxTokensField: isMiniMaxM4 ? "max_completion_tokens" : "max_tokens",
 			});
+			// M4 always returns native `reasoning_content`; `reasoning_split` is a
+			// no-op there.
 			if (supportsReasoning && !isMiniMaxM4) {
 				requestBody.extra_body = {
 					...(requestBody.extra_body ?? {}),
@@ -4002,8 +4004,9 @@ export async function prepareRequestBody(
 				};
 			}
 			// Mappings listing `reasoning_effort` in supportedParameters
-			// (MiniMax-M4 and MiniMax-M3.1-Flash) take a graduated effort and reject disabling
-			// thinking, so none/minimal collapse onto the lowest declared tier.
+			// (MiniMax-M4, MiniMax-M3.1-Flash) take a graduated effort and reject
+			// disabling thinking, so none/minimal collapse onto the lowest declared
+			// tier.
 			// The older thinking models ignore `reasoning_effort` and take a
 			// binary `thinking` parameter (`{ type: "adaptive" | "disabled" }`)
 			// and think by default. Map `none`/`minimal` to an explicit disable and

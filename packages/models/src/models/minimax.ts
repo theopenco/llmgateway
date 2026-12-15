@@ -30,6 +30,7 @@ export const minimaxModels = [
 					"messages",
 					"model",
 					"stream",
+					"stream_options",
 					"max_tokens",
 					"tools",
 					"tool_choice",
