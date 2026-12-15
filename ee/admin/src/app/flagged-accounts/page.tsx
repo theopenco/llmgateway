@@ -99,8 +99,8 @@ export default async function FlaggedAccountsPage({
 					</h1>
 					<p className="text-muted-foreground">
 						Accounts whose sign-up or email verification came from an IP
-						AbuseIPDB reports as abusive. They cannot buy credits or run
-						inference until activated here.
+						AbuseIPDB reports as abusive or IP2Location.io flags as a proxy.
+						They cannot buy credits or run inference until activated here.
 					</p>
 				</div>
 			</div>
@@ -222,7 +222,7 @@ export default async function FlaggedAccountsPage({
 							<TableHead>Account</TableHead>
 							<TableHead>Organizations</TableHead>
 							<TableHead>Detected</TableHead>
-							<TableHead>AbuseIPDB</TableHead>
+							<TableHead>IP reputation</TableHead>
 							<TableHead>Status</TableHead>
 							{isAdmin ? (
 								<TableHead className="sticky right-0 min-w-[120px] border-l bg-background text-right">
@@ -299,16 +299,23 @@ export default async function FlaggedAccountsPage({
 									<TableCell className="align-top">
 										<Badge
 											variant={
-												(account.abuseConfidenceScore ?? 0) >= 75
+												(account.abuseConfidenceScore ?? 100) >= 75
 													? "destructive"
 													: "secondary"
 											}
 										>
-											{account.abuseConfidenceScore ?? "?"}% confidence
+											{account.abuseConfidenceScore === null
+												? "Proxy or Tor"
+												: `${account.abuseConfidenceScore}% confidence`}
 										</Badge>
 										<div className="mt-1 text-xs text-muted-foreground">
-											{account.totalReports ?? 0} reports
-											{account.countryCode ? ` · ${account.countryCode}` : ""}
+											{account.abuseConfidenceScore === null
+												? account.countryCode
+												: `${account.totalReports ?? 0} reports${
+														account.countryCode
+															? ` · ${account.countryCode}`
+															: ""
+													}`}
 											{account.isTor ? " · Tor" : ""}
 										</div>
 										{(account.isp || account.usageType) && (

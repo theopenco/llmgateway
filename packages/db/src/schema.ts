@@ -74,7 +74,10 @@ export const shortid = (size = 20) => generate(size);
 
 export interface AbuseIpReport {
 	ipAddress: string;
-	abuseConfidenceScore: number;
+	/** Absent for AbuseIPDB reports; "ip2location.io" for a proxy or Tor flag. */
+	provider?: "ip2location.io";
+	/** AbuseIPDB only; the IP2Location.io check flags a proxy and has no score. */
+	abuseConfidenceScore?: number;
 	totalReports?: number;
 	countryCode?: string | null;
 	usageType?: string | null;
@@ -106,7 +109,8 @@ export const user = snakeCase.table(
 			.default("active"),
 		blockReason: text(),
 		// High-risk flag raised when the sign-up or email-verification request came
-		// from an IP that AbuseIPDB reports as abusive. A flagged user cannot buy
+		// from an IP that AbuseIPDB reports as abusive or IP2Location.io flags as a
+		// proxy. A flagged user cannot buy
 		// credits or run inference in any of their organizations (mirrored onto
 		// `organization.riskFlagged`) until an admin approves them, which sets the
 		// status to "approved" and never flags them again.

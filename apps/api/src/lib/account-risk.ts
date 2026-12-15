@@ -6,6 +6,7 @@ import {
 	isAbusiveReport,
 } from "@/utils/abuse-ip.js";
 import { notifyHighRiskAccount } from "@/utils/discord.js";
+import { checkIpProxy, describeProxyReport } from "@/utils/ip2location-io.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import { and, cdb, db, eq, inArray, tables } from "@llmgateway/db";
@@ -19,7 +20,8 @@ type RiskFlagSource = "signup" | "email_verification";
 
 /**
  * Raises the high-risk flag when the request came from an IP AbuseIPDB reports
- * as abusive. Called on sign-up and again when the verification link is opened,
+ * as abusive or, when the optional IP2Location.io check is enabled, flags as a
+ * proxy or Tor address. Called on sign-up and again when the verification link is opened,
  * because throwaway accounts are routinely created from a clean address and
  * only then activated from the abusive one.
  *
@@ -46,8 +48,11 @@ export async function flagUserIfAbusiveIp(options: {
 		}
 
 		const ip = getClientIpFromHeaders(headers);
-		const report = await checkIpAbuse(ip);
-		if (!isAbusiveReport(report) || !ip) {
+		const abuseReport = await checkIpAbuse(ip);
+		const report = isAbusiveReport(abuseReport)
+			? abuseReport
+			: await checkIpProxy(ip);
+		if (!report || !ip) {
 			return;
 		}
 
@@ -68,6 +73,7 @@ export async function flagUserIfAbusiveIp(options: {
 			userId,
 			source,
 			ip,
+			provider: report.provider ?? "abuseipdb",
 			abuseConfidenceScore: report.abuseConfidenceScore,
 			organizationIds,
 		});
@@ -76,7 +82,10 @@ export async function flagUserIfAbusiveIp(options: {
 			email: user.email,
 			name: user.name,
 			source,
-			reason: describeAbuseReport(report),
+			reason:
+				report.provider === "ip2location.io"
+					? describeProxyReport(report)
+					: describeAbuseReport(report),
 			countryCode: report.countryCode,
 			organizationIds,
 		});

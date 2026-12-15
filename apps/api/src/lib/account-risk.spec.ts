@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import { getAbuseIpCacheKey } from "@/utils/abuse-ip.js";
+import { getProxyIpCacheKey } from "@/utils/ip2location-io.js";
 
 import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
@@ -16,6 +17,8 @@ import {
 
 const abusiveIp = "5.6.7.8";
 const originalApiKey = process.env.ABUSE_IPDB_API_KEY;
+const originalProxyEnabled = process.env.IP2LOCATION_IO_ENABLED;
+const originalProxyApiKey = process.env.IP2LOCATION_IO_API_KEY;
 
 function abuseHeaders(ip = abusiveIp): Headers {
 	return new Headers({ "x-forwarded-for": ip });
@@ -38,6 +41,29 @@ function mockAbuseResponse(score: number) {
 			{ status: 200 },
 		),
 	);
+}
+
+function mockProxyResponses(options: { score: number; isProxy: boolean }) {
+	return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+		const url = String(input);
+		if (url.startsWith("https://api.ip2location.io/")) {
+			return new Response(
+				JSON.stringify({
+					ip: abusiveIp,
+					country_code: "NL",
+					as: "Example Hosting",
+					is_proxy: options.isProxy,
+				}),
+				{ status: 200 },
+			);
+		}
+		return new Response(
+			JSON.stringify({
+				data: { ipAddress: abusiveIp, abuseConfidenceScore: options.score },
+			}),
+			{ status: 200 },
+		);
+	});
 }
 
 async function createMember(options: {
@@ -80,18 +106,32 @@ async function createMember(options: {
 describe("flagUserIfAbusiveIp", () => {
 	beforeEach(async () => {
 		process.env.ABUSE_IPDB_API_KEY = "test-abuse-key";
+		delete process.env.IP2LOCATION_IO_ENABLED;
+		delete process.env.IP2LOCATION_IO_API_KEY;
 		await deleteAll();
 		await redisClient.del(getAbuseIpCacheKey(abusiveIp));
+		await redisClient.del(getProxyIpCacheKey(abusiveIp));
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		await redisClient.del(getAbuseIpCacheKey(abusiveIp));
+		await redisClient.del(getProxyIpCacheKey(abusiveIp));
 		await deleteAll();
 		if (originalApiKey === undefined) {
 			delete process.env.ABUSE_IPDB_API_KEY;
 		} else {
 			process.env.ABUSE_IPDB_API_KEY = originalApiKey;
+		}
+		if (originalProxyEnabled === undefined) {
+			delete process.env.IP2LOCATION_IO_ENABLED;
+		} else {
+			process.env.IP2LOCATION_IO_ENABLED = originalProxyEnabled;
+		}
+		if (originalProxyApiKey === undefined) {
+			delete process.env.IP2LOCATION_IO_API_KEY;
+		} else {
+			process.env.IP2LOCATION_IO_API_KEY = originalProxyApiKey;
 		}
 	});
 
@@ -123,6 +163,103 @@ describe("flagUserIfAbusiveIp", () => {
 		expect(organization?.riskFlagged).toBe(true);
 		expect(await isUserHighRisk("risk-user")).toBe(true);
 		await expect(assertOrganizationNotHighRisk("risk-org")).rejects.toThrow();
+	});
+
+	test("flags a proxy IP2Location.io reports when the abuse check does not", async () => {
+		process.env.IP2LOCATION_IO_ENABLED = "true";
+		await createMember({
+			userId: "risk-user",
+			organizationId: "risk-org",
+			email: "risk@example.com",
+		});
+		mockProxyResponses({ score: 0, isProxy: true });
+
+		await flagUserIfAbusiveIp({
+			userId: "risk-user",
+			source: "signup",
+			headers: abuseHeaders(),
+		});
+
+		const user = await db.query.user.findFirst({
+			where: { id: { eq: "risk-user" } },
+		});
+		expect(user?.riskStatus).toBe("flagged");
+		expect(user?.riskFlagIp).toBe(abusiveIp);
+		expect(user?.riskFlagDetails).toMatchObject({
+			provider: "ip2location.io",
+			countryCode: "NL",
+		});
+		expect(user?.riskFlagDetails?.abuseConfidenceScore).toBeUndefined();
+
+		const organization = await db.query.organization.findFirst({
+			where: { id: { eq: "risk-org" } },
+		});
+		expect(organization?.riskFlagged).toBe(true);
+	});
+
+	test("does not call IP2Location.io unless it is enabled", async () => {
+		await createMember({
+			userId: "risk-user",
+			organizationId: "risk-org",
+			email: "risk@example.com",
+		});
+		const fetchSpy = mockProxyResponses({ score: 0, isProxy: true });
+
+		await flagUserIfAbusiveIp({
+			userId: "risk-user",
+			source: "signup",
+			headers: abuseHeaders(),
+		});
+
+		const user = await db.query.user.findFirst({
+			where: { id: { eq: "risk-user" } },
+		});
+		expect(user?.riskStatus).toBe("none");
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+	});
+
+	test("leaves the account alone when neither check flags the IP", async () => {
+		process.env.IP2LOCATION_IO_ENABLED = "true";
+		await createMember({
+			userId: "risk-user",
+			organizationId: "risk-org",
+			email: "risk@example.com",
+		});
+		mockProxyResponses({ score: 0, isProxy: false });
+
+		await flagUserIfAbusiveIp({
+			userId: "risk-user",
+			source: "signup",
+			headers: abuseHeaders(),
+		});
+
+		const user = await db.query.user.findFirst({
+			where: { id: { eq: "risk-user" } },
+		});
+		expect(user?.riskStatus).toBe("none");
+	});
+
+	test("keeps the abuse report and skips IP2Location.io when it flags first", async () => {
+		process.env.IP2LOCATION_IO_ENABLED = "true";
+		await createMember({
+			userId: "risk-user",
+			organizationId: "risk-org",
+			email: "risk@example.com",
+		});
+		const fetchSpy = mockProxyResponses({ score: 100, isProxy: true });
+
+		await flagUserIfAbusiveIp({
+			userId: "risk-user",
+			source: "signup",
+			headers: abuseHeaders(),
+		});
+
+		const user = await db.query.user.findFirst({
+			where: { id: { eq: "risk-user" } },
+		});
+		expect(user?.riskFlagDetails?.abuseConfidenceScore).toBe(100);
+		expect(user?.riskFlagDetails?.provider).toBeUndefined();
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
 	});
 
 	test("leaves a shared organization untouched", async () => {

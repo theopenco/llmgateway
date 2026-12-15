@@ -40,7 +40,9 @@ export function isAbusiveReport(
 	report: AbuseIpReport | null | undefined,
 ): report is AbuseIpReport {
 	return Boolean(
-		report && report.abuseConfidenceScore >= getAbuseScoreThreshold(),
+		report &&
+		report.abuseConfidenceScore !== undefined &&
+		report.abuseConfidenceScore >= getAbuseScoreThreshold(),
 	);
 }
 
