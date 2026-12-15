@@ -135,6 +135,9 @@ export function convertToolsToChat(
 
 		if (isProviderToolType(tool.type) && tool.id) {
 			if (WEB_SEARCH_TOOL_IDS.has(tool.id)) {
+				if (toolChoice?.type === "none") {
+					continue;
+				}
 				converted.push(convertWebSearchArgs(tool.args ?? {}));
 				webSearchToolName = tool.name ?? "web_search";
 				continue;

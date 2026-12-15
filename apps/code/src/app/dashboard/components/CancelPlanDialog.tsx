@@ -3,7 +3,6 @@
 import { ArrowRight, Check, DoorOpen, Loader2 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import Link from "next/link";
-import { usePostHog } from "posthog-js/react";
 import { useRef, useState } from "react";
 
 import { usePlans } from "@/app/dashboard/plans";
@@ -31,6 +30,7 @@ import {
 	getDevPlanCycleUsageFraction,
 	type DevPlanCancellationReason,
 } from "@llmgateway/shared";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import {
 	planName,

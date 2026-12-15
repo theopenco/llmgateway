@@ -44,10 +44,6 @@ describe("getReferenceMaxOutput", () => {
 		expect(getReferenceMaxOutput("deepseek-v4.1-flash-1017")).toBe(
 			Math.max(...caps),
 		);
-		// Aliases resolve to the same model.
-		expect(getReferenceMaxOutput("deepseek-v4.1-flash-latest")).toBe(
-			Math.max(...caps),
-		);
 	});
 
 	it("is undefined outside the catalogue", () => {

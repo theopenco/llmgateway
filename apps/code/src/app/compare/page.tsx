@@ -13,12 +13,12 @@ import type { Metadata } from "next";
 export const metadata: Metadata = {
 	title: { absolute: "DevPass vs the Alternatives — Coding Plan Comparisons" },
 	description:
-		"How DevPass compares to Cursor, OpenCode, FirePass, the z.ai GLM Coding Plan, and Alibaba's Qwen plan. Pricing, model catalogs, and limits side by side.",
+		"How DevPass compares to Grok Build, OpenCode, FirePass, the z.ai GLM Coding Plan, and Alibaba's Qwen plan. Pricing, model catalogs, and limits side by side.",
 	alternates: { canonical: "/compare" },
 	openGraph: {
 		title: "DevPass vs the Alternatives — Coding Plan Comparisons",
 		description:
-			"How DevPass compares to Cursor, OpenCode, FirePass, z.ai and Alibaba Qwen. Pricing, models, and limits side by side.",
+			"How DevPass compares to Grok Build, OpenCode, FirePass, z.ai and Alibaba Qwen. Pricing, models, and limits side by side.",
 		type: "website",
 		url: "https://devpass.llmgateway.io/compare",
 	},

@@ -178,7 +178,9 @@ export function transformOpenaiStreaming(
 			: null;
 
 	// If we don't have proper structure, build it
-	if (!data.id || !transformedChoices) {
+	const hasFlatChoice =
+		data.finish_reason || data.delta || data.content || data.tool_calls;
+	if (!transformedChoices || (!transformedChoices.length && hasFlatChoice)) {
 		const delta = data.delta
 			? transformDelta(data.delta)
 			: transformDelta({
@@ -193,7 +195,7 @@ export function transformOpenaiStreaming(
 			model: data.model ?? usedModel,
 			choices: [
 				{
-					index: 0,
+					index: data.index ?? 0,
 					delta,
 					finish_reason: data.finish_reason ?? null,
 				},
@@ -205,6 +207,9 @@ export function transformOpenaiStreaming(
 	// Return with transformed choices and ensure object field is set
 	return {
 		...data,
+		id: data.id ?? `chatcmpl-${Date.now()}`,
+		created: data.created ?? Math.floor(Date.now() / 1000),
+		model: data.model ?? usedModel,
 		object: "chat.completion.chunk",
 		choices: transformedChoices,
 		usage: normalizedUsage,

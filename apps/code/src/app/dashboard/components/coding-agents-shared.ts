@@ -55,11 +55,11 @@ export const AGENTS: AgentDefinition[] = [
 		guideUrl: "/guides/opencode",
 	},
 	{
-		id: "cursor",
-		label: "Cursor",
+		id: "grok-build",
+		label: "Grok Build",
 		icon: CursorIcon,
-		sources: ["cursor"],
-		guideUrl: "/guides/cursor",
+		sources: ["cursor", "grok-build"],
+		guideUrl: "/guides/grok-build",
 	},
 	{
 		id: "autohand",

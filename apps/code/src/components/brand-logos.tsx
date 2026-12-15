@@ -222,8 +222,8 @@ export const BRAND: Record<string, BrandSpec> = {
 		scale: 0.56,
 		Mark: DevPassMark,
 	},
-	cursor: {
-		label: "Cursor",
+	"grok-build": {
+		label: "Grok Build",
 		bg: "#0a0a0b",
 		fg: "#ffffff",
 		scale: 0.52,
