@@ -84,6 +84,7 @@ import type {
 	ApiProvider,
 	ReasoningEffortOption,
 } from "@/lib/fetch-models";
+import type { HeroSuggestions } from "@/lib/hero-suggestions";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
 import type { UIMessage } from "ai";
 
@@ -304,6 +305,11 @@ interface ChatPageClientProps {
 	selectedProject: Project | null;
 	initialPrompt?: string;
 	enableWebSearch?: boolean;
+	heroSuggestions: HeroSuggestions;
+	initialComparisonPanels: {
+		model: string;
+		heroSuggestions: HeroSuggestions;
+	}[];
 }
 
 function parseModelSelectorValue(value: string): {
@@ -624,6 +630,8 @@ export default function ChatPageClient({
 	selectedProject,
 	initialPrompt,
 	enableWebSearch = false,
+	heroSuggestions,
+	initialComparisonPanels,
 }: ChatPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
 	// In the personal context selectedOrganization is null; billing + top-ups run
@@ -1235,21 +1243,12 @@ export default function ChatPageClient({
 	const [comparisonEnabled, setComparisonEnabled] = useState(
 		() => searchParams.get("compare") === "1",
 	);
-	const [extraPanelModels, setExtraPanelModels] = useState<string[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam && searchParams.get("compare") === "1") {
-			return modelParam.split(",").slice(1).filter(Boolean);
-		}
-		return [];
-	});
-	const [extraPanelIds, setExtraPanelIds] = useState<number[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam && searchParams.get("compare") === "1") {
-			const extras = modelParam.split(",").slice(1).filter(Boolean);
-			return extras.map((_, i) => i + 1);
-		}
-		return [];
-	});
+	const [extraPanelModels, setExtraPanelModels] = useState(() =>
+		initialComparisonPanels.map((panel) => panel.model),
+	);
+	const [extraPanelIds, setExtraPanelIds] = useState(() =>
+		initialComparisonPanels.map((_, i) => i + 1),
+	);
 	const [comparisonChatIds, setComparisonChatIds] = useState<string[]>([]);
 	const [syncedText, setSyncedText] = useState(initialPrompt ?? "");
 	const panelSubmits = useRef(new Set<PanelSubmit>());
@@ -2692,6 +2691,7 @@ export default function ChatPageClient({
 									</div>
 									<div className="flex-1 min-h-0">
 										<ChatUI
+											heroSuggestions={heroSuggestions}
 											messages={messages}
 											supportsImages={supportsImages}
 											supportsAudio={supportsAudio}
@@ -2759,6 +2759,7 @@ export default function ChatPageClient({
 							) : (
 								<div className="flex flex-col min-h-0 w-full">
 									<ChatUI
+										heroSuggestions={heroSuggestions}
 										messages={messages}
 										supportsImages={supportsImages}
 										supportsAudio={supportsAudio}
@@ -2830,6 +2831,9 @@ export default function ChatPageClient({
 											className="hidden md:flex flex-col h-full min-h-0"
 										>
 											<ExtraChatPanel
+												heroSuggestions={
+													initialComparisonPanels[index]?.heroSuggestions
+												}
 												turns={turns}
 												userId={user?.id}
 												organizationRole={selectedOrganization?.role}
@@ -2943,6 +2947,7 @@ interface ExtraChatPanelProps {
 	providers: ApiProvider[];
 	availableModels: ComboboxModel[];
 	initialModel: string;
+	heroSuggestions?: HeroSuggestions;
 	turns: ReturnType<typeof useLoungeTurns>;
 	syncInput: boolean;
 	syncedText: string;
@@ -2969,6 +2974,7 @@ function ExtraChatPanel({
 	userId,
 	organizationRole,
 	panelIndex,
+	heroSuggestions,
 	models,
 	providers,
 	availableModels,
@@ -3717,6 +3723,7 @@ function ExtraChatPanel({
 			</div>
 			<div className="flex-1 min-h-0">
 				<ChatUI
+					heroSuggestions={heroSuggestions}
 					messages={messages}
 					supportsImages={supportsImages}
 					supportsAudio={supportsAudio}
