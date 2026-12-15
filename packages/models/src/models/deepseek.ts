@@ -2001,7 +2001,7 @@ export const deepseekModels = [
 			{
 				providerId: "deepseek",
 				externalId: "deepseek-flash",
-				deactivatedAt: new Date("2026-12-21"),
+				deactivatedAt: new Date("2026-12-14"),
 				// DeepSeek fetches remote image URLs itself and fails on hosts it
 				// cannot reach, while the same bytes inline as a data URL work.
 				requiresBase64Images: true,
