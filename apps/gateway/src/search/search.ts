@@ -72,6 +72,7 @@ import {
 	getProviderHeaders,
 	providerKeyLabel,
 	readProviderKey,
+	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { providerKeyAllowsModel, shortid } from "@llmgateway/db";
 import { models as modelDefinitions, type Provider } from "@llmgateway/models";
@@ -724,15 +725,16 @@ search.openapi(createSearch, async (c): Promise<any> => {
 			});
 		}
 
-		const resolvedBaseUrl =
+		const resolvedBaseUrl = trimTrailingSlashes(
 			providerKeyInner?.baseUrl ??
-			getCredentialSetting(
-				providerId as Provider,
-				"baseUrl",
-				{ providerKey: providerKeyInner, managedKey: managedKeyInner },
-				{ configIndex, variant: envVariant },
-			) ??
-			getProviderDefaultBaseUrl(providerId);
+				getCredentialSetting(
+					providerId as Provider,
+					"baseUrl",
+					{ providerKey: providerKeyInner, managedKey: managedKeyInner },
+					{ configIndex, variant: envVariant },
+				) ??
+				getProviderDefaultBaseUrl(providerId),
+		);
 		if (!resolvedBaseUrl) {
 			throw new HTTPException(500, {
 				message: `No base URL set for provider: ${providerId}`,

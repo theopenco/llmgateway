@@ -101,6 +101,7 @@ import {
 	managedCredentialOptions,
 	providerKeyLabel,
 	readProviderKey,
+	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
@@ -1085,18 +1086,19 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		}
 
 		const credential = { providerKey, managedKey };
-		const resolvedBaseUrl =
+		const resolvedBaseUrl = trimTrailingSlashes(
 			providerId === "azure"
 				? getAzureCredentialBaseUrl(credential, {
 						configIndex,
 						variant: envVariant,
 					})
 				: (providerKey?.baseUrl ??
-					getCredentialSetting(providerId, "baseUrl", credential, {
-						configIndex,
-						variant: envVariant,
-					}) ??
-					PROVIDER_BASE_URL_DEFAULTS[providerId]);
+						getCredentialSetting(providerId, "baseUrl", credential, {
+							configIndex,
+							variant: envVariant,
+						}) ??
+						PROVIDER_BASE_URL_DEFAULTS[providerId]),
+		);
 		if (!resolvedBaseUrl) {
 			throw new HTTPException(500, {
 				message: `No base URL set for provider: ${providerId}`,

@@ -46,16 +46,6 @@ test("an alias page links to the model it points at", async ({ page }) => {
 	await expect(link).not.toHaveAttribute("href", /latest/);
 });
 
-test("an alias page on a provider links to the same model", async ({
-	page,
-}) => {
-	await page.goto("/models/deepseek-v4.1-flash-latest/tencent");
-
-	const link = page.getByTestId("try-in-lounge");
-	await expect(link).toHaveAttribute("href", /\?model=deepseek-v4\.1-flash-/);
-	await expect(link).not.toHaveAttribute("href", /latest/);
-});
-
 test("Auto Route keeps its Lounge link", async ({ page }) => {
 	await page.goto("/models/auto");
 

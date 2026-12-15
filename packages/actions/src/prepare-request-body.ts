@@ -673,10 +673,31 @@ function convertOpenAISchemaToGoogle(
 		converted.required = schema.required;
 	}
 
+	// Google's Schema has no `const`: pin a primitive value as a single-member
+	// enum, as stripUnsupportedSchemaProperties does for tool parameters. An
+	// explicit `enum` wins, and a bare const takes its type from the value.
+	const pinned =
+		schema.enum === undefined &&
+		converted.anyOf === undefined &&
+		schema.const !== "" &&
+		(typeof schema.const === "string" ||
+			typeof schema.const === "number" ||
+			typeof schema.const === "boolean")
+			? schema.const
+			: undefined;
+	if (pinned !== undefined && !converted.type) {
+		converted.type =
+			typeof pinned === "number" && Number.isInteger(pinned)
+				? "INTEGER"
+				: (typeof pinned).toUpperCase();
+	}
+
 	// Google's Schema proto represents every enum member as a string, and
 	// Vertex rejects an enum on any non-STRING schema with a 400. Keep a
 	// numeric or boolean enum as a description hint so the type survives.
-	const normalizedEnum = normalizeGoogleSchemaEnum(schema.enum);
+	const normalizedEnum = normalizeGoogleSchemaEnum(
+		pinned === undefined ? schema.enum : [pinned],
+	);
 	if (normalizedEnum !== undefined) {
 		if (!converted.type || converted.type === "STRING") {
 			converted.enum = normalizedEnum;
@@ -5427,7 +5448,9 @@ export async function prepareRequestBody(
 						usedProvider === "google-vertex"
 					) {
 						requestBody.generationConfig.responseJsonSchema =
-							foldSingleMemberAllOf(response_format.json_schema.schema);
+							pinJsonSchemaConst(
+								foldSingleMemberAllOf(response_format.json_schema.schema),
+							);
 					} else {
 						requestBody.generationConfig.responseSchema =
 							convertOpenAISchemaToGoogle(response_format.json_schema.schema);
@@ -5979,6 +6002,82 @@ function foldSingleMemberAllOf(schema: any): any {
 	}
 	return result;
 }
+
+function pinnableConstType(value: unknown): string | undefined {
+	if (typeof value === "string") {
+		return value === "" ? undefined : "string";
+	}
+	if (typeof value !== "number") {
+		return undefined;
+	}
+	if (!Number.isInteger(value)) {
+		return "number";
+	}
+	return Number.isSafeInteger(value) ? "integer" : undefined;
+}
+
+const JSON_SCHEMA_SUBSCHEMA_KEYS = [
+	"items",
+	"prefixItems",
+	"additionalProperties",
+	"anyOf",
+	"oneOf",
+	"allOf",
+] as const;
+
+const JSON_SCHEMA_SUBSCHEMA_MAP_KEYS = [
+	"properties",
+	"$defs",
+	"definitions",
+] as const;
+
+function pinJsonSchemaConst(schema: any): any {
+	if (Array.isArray(schema)) {
+		return schema.map((item) => pinJsonSchemaConst(item));
+	}
+	if (!schema || typeof schema !== "object") {
+		return schema;
+	}
+	const result: any = { ...schema };
+	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
+		if (result[key] !== undefined) {
+			result[key] = pinJsonSchemaConst(result[key]);
+		}
+	}
+	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
+		const members = result[key];
+		if (members && typeof members === "object" && !Array.isArray(members)) {
+			result[key] = Object.fromEntries(
+				Object.entries(members).map(([name, member]) => [
+					name,
+					pinJsonSchemaConst(member),
+				]),
+			);
+		}
+	}
+	const constType = pinnableConstType(result.const);
+	const declaredTypes: unknown[] = [result.type ?? constType].flat();
+	if (
+		constType === undefined ||
+		result.enum !== undefined ||
+		result.$ref !== undefined ||
+		result.anyOf !== undefined ||
+		result.oneOf !== undefined ||
+		!(
+			declaredTypes.includes(constType) ||
+			(constType === "integer" && declaredTypes.includes("number"))
+		)
+	) {
+		return result;
+	}
+	const { const: pinned, ...rest } = result;
+	return {
+		...rest,
+		type: typeof rest.type === "string" ? rest.type : constType,
+		enum: [pinned],
+	};
+}
+
 export interface SvgImageOptions {
 	model: string;
 	reasoning?: {
