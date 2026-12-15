@@ -10587,18 +10587,6 @@ async function blockOrganizationById(
 
 	await invalidateOrganizationsCache([orgId]);
 
-	if (memberUserIds.length > 0) {
-		const members = await db.query.user.findMany({
-			where: { id: { in: memberUserIds } },
-			columns: { email: true, emailVerified: true },
-		});
-
-		// One at a time: Resend rate-limits a team to a few requests per second.
-		for (const member of members) {
-			await deleteResendContact(member);
-		}
-	}
-
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: adminUserId,
@@ -10623,6 +10611,18 @@ async function blockOrganizationById(
 			adminUserId,
 			blockReason,
 		);
+
+	// Last, so a slow mailing list never delays blocking the members' other
+	// organizations. One at a time: Resend rate-limits a team per second.
+	if (memberUserIds.length > 0) {
+		const members = await db.query.user.findMany({
+			where: { id: { in: memberUserIds } },
+			columns: { email: true, emailVerified: true },
+		});
+		for (const member of members) {
+			await deleteResendContact(member);
+		}
+	}
 
 	return {
 		cancelledSubscriptionIds,
