@@ -41,15 +41,13 @@ Browse all speech generation models, with up-to-date pricing, on the
 | `voice`           | string | model    | A prebuilt voice. Defaults to `Kore` (Gemini), `alloy` (OpenAI), `Sarah` (ElevenLabs), or the model's first voice on Qwen (`longanlingxin` on Plus, `longanhuan_v3.6` on Flash)        |
 | `response_format` | string | model    | Audio format. OpenAI: `mp3` (default), `opus`, `aac`, `flac`, `wav`, `pcm`. ElevenLabs: `mp3` (default), `wav`, `pcm`, `opus`. Gemini: `wav` (default), `pcm`. Qwen and Orpheus: `wav` |
 | `stream_format`   | string | `audio`  | Binary `audio`, or `sse` events ending with usage and cost; see Streaming below                                                                                                        |
-| `instructions`    | string | —        | Optional style/delivery directive prepended to the input (e.g. `"Say cheerfully"`)                                                                                                     |
-| `speed`           | number | —        | Accepted for OpenAI compatibility, but not applied by Gemini or Orpheus speech models                                                                                                  |
+| `instructions`    | string | —        | Optional delivery style, such as `"Say cheerfully"`. Gemini 3.8 uses style metadata. OpenAI’s `gpt-4o-mini-tts` accepts instructions; `tts-1` and `tts-1-hd` do not.                   |
+| `speed`           | number | —        | The gateway accepts 0.25–4 and forwards it to OpenAI, Azure and ElevenLabs. Provider limits may be narrower. Gemini, Qwen and Orpheus ignore it.                                       |
 
 <Callout type="info">
-	Gemini speech models return raw PCM audio. LLMGateway wraps it in a WAV
-	container by default (`response_format: "wav"`), or returns the raw 16-bit
-	little-endian PCM at 24&nbsp;kHz when `response_format: "pcm"` is requested.
-	Other formats such as `mp3` are only available on the OpenAI models, which
-	return the audio already encoded in the requested format.
+	Gemini speech defaults to WAV. Request `response_format: "pcm"` for raw audio
+	without a WAV header. For MP3 speech, choose an OpenAI or ElevenLabs model
+	instead.
 </Callout>
 
 ## curl
@@ -59,7 +57,7 @@ curl -X POST "https://api.llmgateway.io/v1/audio/speech" \
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-2.5-flash-preview-tts",
+    "model": "gemini-3.8-flash-tts",
     "input": "Hello, welcome to LLM Gateway!",
     "voice": "Kore"
   }' \
@@ -81,7 +79,7 @@ const openai = new OpenAI({
 });
 
 const response = await openai.audio.speech.create({
-	model: "gemini-2.5-flash-preview-tts",
+	model: "gemini-3.8-flash-tts",
 	voice: "Kore",
 	input: "Hello, welcome to LLM Gateway!",
 });
@@ -103,6 +101,9 @@ what the request was billed. This works on every speech model. Native speech eve
 are forwarded as the provider produces them; audio from other models arrives in
 deltas as it is generated or, for models that return it in one piece, at once.
 
+For example, at $1 per million input tokens and $18 per million audio output
+tokens, 7 input tokens and 42 output tokens cost $0.000763:
+
 ```json
 {
 	"type": "speech.audio.done",
@@ -110,12 +111,12 @@ deltas as it is generated or, for models that return it in one piece, at once.
 		"input_tokens": 7,
 		"output_tokens": 42,
 		"total_tokens": 49,
-		"cost": 0.0005082,
+		"cost": 0.000763,
 		"cost_details": {
-			"input_cost": 0.0000042,
-			"output_cost": 0.000504,
+			"input_cost": 0.000007,
+			"output_cost": 0.000756,
 			"request_cost": 0,
-			"total_cost": 0.0005082
+			"total_cost": 0.000763
 		}
 	}
 }
@@ -130,7 +131,7 @@ curl -N "https://api.llmgateway.io/v1/audio/speech" \
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "<provider>/<speech-model>",
+    "model": "gemini-3.8-flash-tts",
     "input": "Hello, welcome to LLM Gateway!",
     "response_format": "pcm",
     "stream_format": "sse"

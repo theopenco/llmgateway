@@ -15,7 +15,7 @@ You can find all reasoning-enabled models on our [models page with reasoning fil
 - OpenAI's GPT-5 series (e.g., `gpt-5`, `gpt-5-mini`)
   - Note: OpenAI reasoning models return a reasoning **summary** — not the raw chain of thought — in the `reasoning` field (`delta.reasoning` when streaming). A few provider mappings return no reasoning content at all; check the mapping on the [models page](https://llmgateway.io/models).
 - Anthropic's Claude thinking models (e.g., Claude Sonnet 4.6, Claude Opus 4.5)
-- Google's Gemini thinking models (e.g., Gemini 2.5 Pro, Gemini 3.1 Pro Preview)
+- Google’s Gemini thinking models (e.g., Gemini 3.1 Pro Preview, Gemini 3.8 Flash)
 - GPT OSS models such as `gpt-oss-120b` and `gpt-oss-20b`
 - Z.AI's reasoning models
 
@@ -148,7 +148,7 @@ The response will include a `reasoning` field in the message object containing t
 
 ## Specifying Reasoning Token Budget
 
-For models that support it, you can specify an exact token budget for reasoning using the `reasoning` object with `max_tokens`. This gives you precise control over how many tokens the model allocates to its thinking process.
+Use `reasoning.max_tokens` to set an upper bound on reasoning for supported models. The provider may adjust the budget to its limits, and the model may use fewer tokens.
 
 <Callout type="info">
 	When `reasoning.max_tokens` is specified, it overrides `reasoning.effort` and
@@ -179,17 +179,18 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Supported Models
 
-The `reasoning.max_tokens` parameter is supported by:
+Examples of models with a provider that accepts `reasoning.max_tokens`:
 
-- **Anthropic Claude**: Claude Sonnet 4.5, Claude Sonnet 4.6, Claude Haiku 4.5, Claude Opus 4.5
-- **Google Gemini**: Gemini 2.5 Pro, Gemini 2.5 Flash, Gemini 3.1 Pro Preview
+- **Anthropic Claude**: Claude Sonnet 4.6, Claude Haiku 4.5
+- **Google Gemini**: Gemini 3.1 Pro Preview, Gemini 3.8 Flash
+- **Alibaba**: Qwen3.7 Max on the Alibaba provider
 
 When using auto-routing or canonical models with `reasoning.max_tokens`, only providers that support this feature will be considered.
 
 ### Provider-Specific Constraints
 
 - **Anthropic**: Reasoning budget must be between 1,024 and 128,000 tokens. Values outside this range are automatically clamped. The budget is also capped 1,000 tokens below the model's maximum output so a reply still fits, and a `max_tokens` too small for the budget is raised, never past that maximum. Effort tiers follow the same cap.
-- **Google**: No specific constraints on the reasoning budget.
+- **Google**: Budget limits depend on the Gemini model and provider. Use the supported range for the selected model.
 
 ### Error Handling
 
