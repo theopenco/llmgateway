@@ -142,8 +142,13 @@ export function getProviderHeaders(
 		case "inference.net":
 		case "xai":
 		case "groq":
-		case "deepseek":
 		case "perplexity":
+			return {
+				...requestIdHeader,
+				Authorization: `Bearer ${token}`,
+				"X-Pplx-Integration": "llmgateway",
+			};
+		case "deepseek":
 		case "novita":
 		case "moonshot":
 		case "meta":
