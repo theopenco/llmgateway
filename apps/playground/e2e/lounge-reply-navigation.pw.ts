@@ -325,7 +325,6 @@ test("browser history leaves a reply running in the background", async ({
 test("a delayed membership charge appears while the next reply is thinking", async ({
 	page,
 }) => {
-	await page.clock.install();
 	await page.route("**/api/chat", reply);
 	const box = page.getByPlaceholder("Message").first();
 	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
@@ -333,27 +332,28 @@ test("a delayed membership charge appears while the next reply is thinking", asy
 	await box.fill("What should I plant in spring?");
 	await box.press("Enter");
 	await saved;
+	await expect(page).toHaveURL(/[?&]id=/);
+	const charge = Promise.withResolvers<null>();
+	const changes = "**/orgs/*/credit-changes?*";
+	await page.route(changes, async (route) => {
+		await charge.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.reload();
 	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
 	const { prompt, release } = await sendHeld(page);
 	const id = new URL(page.url()).searchParams.get("id");
 	await membership(page).click();
 	await expect(page).toHaveURL(/\/pricing$/);
-	const notified = Promise.withResolvers<Route>();
-	await page.route(
-		"**/orgs/*/credit-changes?*",
-		(route) => notified.resolve(route),
-		{ times: 1 },
-	);
 	await page.getByRole("link", { name: "Back to chat" }).click();
 	await expect(stopButton(page)).toBeVisible();
 	expect(new URL(page.url()).searchParams.get("id")).toBe(id);
 	await expect(page.getByRole("log").getByText(prompt)).toBeVisible();
-	const notice = await notified.promise;
-	await page.clock.fastForward(10_000);
 	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
 	creditsLeft = "59.9988";
-	await notice.fulfill({ json: { changed: true } });
+	charge.resolve(null);
 	await expect(membership(page)).toContainText("$59.9988 of $60.00 left");
+	await page.unroute(changes);
 	await expect(stopButton(page)).toBeVisible();
 	const finished = page.waitForResponse(isSavedReply);
 	release();
@@ -385,6 +385,9 @@ test("browser history during a prompt save still gets its reply", async ({
 	);
 	const box = page.getByPlaceholder("Message").first();
 	await box.fill("Which beds come first?");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }),
+	).toBeEnabled();
 	await box.press("Enter");
 	const save = await saving.promise;
 	let replies = 0;
