@@ -479,6 +479,28 @@ describe("assertSpendHold admission", () => {
 		await expect(hold(scope, 1).promise).resolves.toBeUndefined();
 		expect(redisClient.eval).not.toHaveBeenCalled();
 	});
+
+	it("fails open without a reservation when the estimate is slow", async () => {
+		vi.useFakeTimers();
+		const c = { header: vi.fn() };
+		const scope = makeScope(0);
+		const pending = runInInflightScope(
+			scope,
+			async () =>
+				await assertSpendHold(c, {
+					org,
+					availableCreditsUsd: 20,
+					estimate: async () => await new Promise<number>(() => {}),
+				}),
+		);
+		await vi.advanceTimersByTimeAsync(300);
+		await expect(pending).resolves.toBeUndefined();
+		expect(redisClient.eval).not.toHaveBeenCalled();
+		expect(instrumentation.gatewaySpendHoldsTotal.inc).toHaveBeenCalledWith({
+			result: "fail_open",
+			reason: "",
+		});
+	});
 });
 
 describe("assertSpendHold release", () => {

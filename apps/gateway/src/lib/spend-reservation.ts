@@ -78,7 +78,10 @@ const MICROS_PER_USD = 1_000_000;
 /** Output budget assumed when neither the request nor the catalogue sets one. */
 export const UNKNOWN_MAX_OUTPUT_TOKENS = 32_768;
 
-/** Give up on a reservation round trip after this long and fail open. */
+/**
+ * Give up on the cost estimate, and separately on the reservation round trip,
+ * after this long and fail open.
+ */
 const RESERVE_TIMEOUT_MS = 250;
 
 /** Release retry delays; after the last one the lease cleans up. */
@@ -514,11 +517,22 @@ function microsArg(usd: number | undefined): string {
 	return usd === undefined ? "" : String(toMicros(usd));
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+class SpendHoldTimeoutError extends Error {}
+
+async function withTimeout<T>(
+	promise: Promise<T>,
+	ms: number,
+	step: string,
+): Promise<T> {
 	let timer: NodeJS.Timeout | undefined;
 	const timeout = new Promise<never>((_, reject) => {
 		timer = setTimeout(
-			() => reject(new Error(`spend hold reservation timed out after ${ms}ms`)),
+			() =>
+				reject(
+					new SpendHoldTimeoutError(
+						`spend hold ${step} timed out after ${ms}ms`,
+					),
+				),
 			ms,
 		);
 		timer.unref();
@@ -644,7 +658,12 @@ export async function assertSpendHold(
 		if (tier.tier > getSpendHoldMaxTier()) {
 			return;
 		}
-		estimateUsd = await options.estimate();
+		// A slow price or discount lookup must not hold the request up either.
+		estimateUsd = await withTimeout(
+			options.estimate(),
+			RESERVE_TIMEOUT_MS,
+			"estimate",
+		);
 		if (estimateUsd === null) {
 			gatewaySpendHoldsTotal.inc({ result: "skipped", reason: "" });
 			return;
@@ -658,10 +677,19 @@ export async function assertSpendHold(
 				enforce: mode === "enforce",
 			}),
 			RESERVE_TIMEOUT_MS,
+			"reservation",
 		);
 	} catch (error) {
 		gatewaySpendHoldsTotal.inc({ result: "fail_open", reason: "" });
-		logger.error("Error reserving in-flight spend:", error as Error);
+		// A latency spike would otherwise log an error for every request.
+		if (error instanceof SpendHoldTimeoutError) {
+			logger.warn("In-flight spend hold failed open", {
+				organizationId: org.id,
+				reason: error.message,
+			});
+		} else {
+			logger.error("Error reserving in-flight spend:", error as Error);
+		}
 		return;
 	}
 
