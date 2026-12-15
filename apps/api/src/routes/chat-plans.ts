@@ -1,4 +1,5 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -640,6 +641,7 @@ const getStatus = createRoute({
 						subscriptionPaymentStatus: z.enum(["current", "past_due"]),
 						regularCredits: z.string(),
 						organizationId: z.string().nullable(),
+						organizationUpdatedAt: z.string().nullable(),
 					}),
 				},
 			},
@@ -684,12 +686,16 @@ chatPlans.openapi(getStatus, async (c) => {
 			subscriptionPaymentStatus: "current" as const,
 			regularCredits: "0",
 			organizationId: null,
+			organizationUpdatedAt: null,
 		});
 	}
 
-	const creditsUsed = parseFloat(personalOrg.chatPlanCreditsUsed);
-	const creditsLimit = parseFloat(personalOrg.chatPlanCreditsLimit);
-	const creditsRemaining = Math.max(0, creditsLimit - creditsUsed);
+	const creditsRemaining = Decimal.max(
+		0,
+		new Decimal(personalOrg.chatPlanCreditsLimit).minus(
+			personalOrg.chatPlanCreditsUsed,
+		),
+	);
 
 	return c.json({
 		hasPersonalOrg: true,
@@ -697,7 +703,9 @@ chatPlans.openapi(getStatus, async (c) => {
 		chatPlanCycle: personalOrg.chatPlanCycle,
 		chatPlanCreditsUsed: personalOrg.chatPlanCreditsUsed,
 		chatPlanCreditsLimit: personalOrg.chatPlanCreditsLimit,
-		chatPlanCreditsRemaining: creditsRemaining.toFixed(2),
+		chatPlanCreditsRemaining: creditsRemaining.toFixed(
+			Math.max(2, creditsRemaining.decimalPlaces()),
+		),
 		chatPlanBillingCycleStart:
 			personalOrg.chatPlanBillingCycleStart?.toISOString() ?? null,
 		chatPlanCancelled: personalOrg.chatPlanCancelled,
@@ -705,5 +713,6 @@ chatPlans.openapi(getStatus, async (c) => {
 		subscriptionPaymentStatus: personalOrg.subscriptionPaymentStatus,
 		regularCredits: personalOrg.credits,
 		organizationId: personalOrg.id,
+		organizationUpdatedAt: personalOrg.updatedAt.toISOString(),
 	});
 });
