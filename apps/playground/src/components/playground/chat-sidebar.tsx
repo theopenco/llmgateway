@@ -61,6 +61,7 @@ import {
 	formatRelativeDate,
 	groupByDate,
 } from "@/lib/chat-date-groups";
+import { discardReply } from "@/lib/lounge-replies";
 
 import { ChatSidebarSkeleton } from "./chat-sidebar-skeleton";
 import { OrganizationSwitcher } from "./organization-switcher";
@@ -537,6 +538,9 @@ export const ChatSidebar = function ChatSidebar({
 
 	const handleDeleteChat = useCallback(
 		(chatId: string) => {
+			// Its reply has nowhere left to go. Discarded before the view moves on,
+			// so nothing is saved to a chat on its way out.
+			discardReply(chatId);
 			deleteChat.mutate({
 				params: {
 					path: { id: chatId },
