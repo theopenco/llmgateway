@@ -1,3 +1,4 @@
+import { apiErrorMessage, isSessionRejected } from "./api-error";
 import { createServerApiClient } from "./server-api";
 
 import type { SystemBannerSeverity } from "@llmgateway/shared";
@@ -66,7 +67,27 @@ export interface ContentFilterSettingsInput {
 
 export async function getContentFilterSettings() {
 	const $api = await createServerApiClient();
-	const { data } = await $api.GET("/admin/settings/content-filter");
+	const { data, error, response } = await $api.GET(
+		"/admin/settings/content-filter",
+	);
+	if (isSessionRejected(response)) {
+		return null;
+	}
+	if (!response.ok || !data) {
+		throw new Error(
+			apiErrorMessage(
+				error,
+				"Failed to load content filter settings",
+				response,
+			),
+		);
+	}
+	return data;
+}
+
+export async function getEuContentFilterSettings() {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/settings/content-filter/eu");
 	return data ?? null;
 }
 

@@ -37,8 +37,11 @@ Most review happens before the PR exists. Before `gh pr create`:
 
 ## After opening
 
-- `pr-risk` labels the PR `risk: low|medium|high` and requests a maintainer
-  review on `risk: high`.
+- `pr-risk` labels the PR `risk: low|medium|high`. `risk: high`, and any PR
+  from outside the maintainer list, keeps the `risk-gate` check red until a
+  maintainer approves the latest commit; a push after approval needs a fresh
+  one. If the status does not refresh after an approval, add or remove any
+  label to recompute it.
 - CodeRabbit posts a pre-merge checks table and findings as threads. Wait
   for both (`gh pr checks <n>` shows `CodeRabbit` as completed) and fix every
   failed check (title length, description, rollback).
@@ -111,7 +114,10 @@ gh pr create --base main --title "<type>(<scope>): <summary>" --body-file .conte
 
 ## Pushing
 
-- Use `git push -u origin <branch>`. Do not assume a Conductor workspace's
+- Never push to `main`; every change lands through a PR. Push a new branch with
+  `git push -u origin HEAD:refs/heads/<branch>`: a plain `git push -u origin <branch>`
+  updates `main` when the branch tracks `origin/main` (created without
+  `--no-track`) and `push.default=upstream`. Do not assume a Conductor workspace's
   transport or authentication method; use the configured remote and diagnose an
   actual authentication failure if one occurs.
 - `gh pr create` needs the branch on the remote first, or an explicit `--head <branch>`.

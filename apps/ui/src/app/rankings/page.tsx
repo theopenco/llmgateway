@@ -72,6 +72,7 @@ export default async function RankingsPage() {
 		modelMeta[model.id] = {
 			name: model.name ?? model.id,
 			family: model.family,
+			openWeights: model.openWeights === true,
 			// Icon identity: the model's creator when we have a logo for it,
 			// otherwise the first provider serving it.
 			providerId: knownProviderIds.has(model.family)
@@ -112,6 +113,11 @@ export default async function RankingsPage() {
 			question: "Which time windows can I compare?",
 			answer:
 				"Rankings cover the last 24 hours, 7 days and 30 days. The change column compares each model's token volume with the previous window of the same length.",
+		},
+		{
+			question: "Can I rank only open-weight or proprietary models?",
+			answer:
+				"Yes. The leaderboard filter switches between all models, open-weight models whose creator publishes the weights for download, and proprietary models available only through an API. Each view is re-ranked from first place.",
 		},
 		{
 			question: "Are these rankings the same as benchmark leaderboards?",

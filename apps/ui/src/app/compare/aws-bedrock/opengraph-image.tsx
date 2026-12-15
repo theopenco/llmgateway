@@ -1,17 +1,18 @@
-import { compareOgImage } from "@/app/compare/compare-og";
 import { AwsBedrockOgIcon } from "@/app/compare/og-icons";
 
-export {
-	compareOgSize as size,
-	compareOgContentType as contentType,
-} from "../compare-og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export default async function CompareAwsBedrockOgImage() {
-	return compareOgImage({
-		competitor: "AWS Bedrock",
-		subtitle:
-			"Multiple labs and clouds — Bedrock included — behind one OpenAI-compatible API",
-		Icon: AwsBedrockOgIcon,
-		iconSize: 88,
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway vs AWS Bedrock";
+export default function Image() {
+	return socialCard({
+		eyebrow: "Comparison",
+		title: "LLM Gateway vs",
+		accent: "AWS Bedrock",
+		art: "chip",
+		mark: <AwsBedrockOgIcon size={116} />,
 	});
 }

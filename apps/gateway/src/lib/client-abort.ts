@@ -1,3 +1,5 @@
+import { isTimeoutError } from "@/lib/timeout-config.js";
+
 /**
  * Await an upstream body read (res.text()/res.json()) but settle immediately
  * when the client disconnects, instead of relying on the fetch AbortSignal to
@@ -53,4 +55,25 @@ export function raceClientAbort<T>(
 	// triggered by upstreamController.abort()) never surfaces as an unhandled
 	// rejection.
 	return Promise.race([bodyPromise, clientAborted]).finally(removeListener);
+}
+
+export async function readErrorBody(
+	response: Response,
+	clientSignal: AbortSignal,
+	upstreamController: AbortController | undefined,
+): Promise<string | null> {
+	try {
+		return await raceClientAbort(
+			response.text(),
+			clientSignal,
+			upstreamController,
+		);
+	} catch (error) {
+		if (upstreamController && clientSignal.aborted) {
+			return null;
+		}
+		return isTimeoutError(error)
+			? "Timed out reading the error response body"
+			: "Failed to read the error response body";
+	}
 }

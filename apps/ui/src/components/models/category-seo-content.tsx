@@ -5,6 +5,7 @@ import { formatCompact } from "@/lib/provider-stats";
 
 import type { ModelCategoryFaq } from "@/lib/model-category-content";
 import type { Route } from "next";
+import type { ReactNode } from "react";
 
 export interface CategoryRankingEntry {
 	id: string;
@@ -17,6 +18,7 @@ interface CategorySeoContentProps {
 	intro: string[];
 	faqs: ModelCategoryFaq[];
 	ranking: CategoryRankingEntry[];
+	aside?: ReactNode;
 }
 
 export function CategorySeoContent({
@@ -24,9 +26,11 @@ export function CategorySeoContent({
 	intro,
 	faqs,
 	ranking,
+	aside,
 }: CategorySeoContentProps) {
 	return (
 		<section className="container mx-auto px-4 pb-16">
+			{aside && <div className="mb-12 max-w-3xl">{aside}</div>}
 			{ranking.length > 0 && (
 				<div className="mb-12 max-w-3xl">
 					<h2 className="text-2xl font-bold">

@@ -1,0 +1,7 @@
+# Changes reach main only through a pull request.
+while read -r _ _ remote_ref _; do
+	if [ "$remote_ref" = "refs/heads/main" ]; then
+		echo "pre-push: refusing to push to main; push a feature branch and open a PR (git push -u origin HEAD:refs/heads/<branch>)." >&2
+		exit 1
+	fi
+done

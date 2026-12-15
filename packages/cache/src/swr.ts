@@ -6,7 +6,10 @@ import {
 	recordDbFailure,
 	recordDbSuccess,
 } from "./db-circuit-breaker.js";
+import { fanOutCacheInvalidation } from "./invalidation-fanout.js";
 import { redisClient } from "./redis.js";
+
+import type { Redis } from "ioredis";
 
 export const SWR_PREFIX = "swr:v2:";
 export const SWR_TABLE_INDEX_PREFIX = "swr:v2:tables:";
@@ -102,6 +105,46 @@ function isNoneSentinel(value: unknown): value is SwrNoneSentinel {
 	);
 }
 
+// Mirrors hold database rows, whose timestamp columns are Date objects. Plain
+// JSON turns them into ISO strings, so a row served as the stale fallback
+// would break every caller that does `row.expiresAt.getTime()`. Dates are
+// written as a tagged object and revived on read, so the fallback has the same
+// shape as the fetcher's result.
+const SWR_DATE_TAG = "__swrDate" as const;
+
+// Part of the mirror and throttle keys. Bump it whenever the serialized mirror
+// format changes, so a build never reads a mirror written in another format
+// (e.g. one with dates stored as plain strings).
+export const SWR_MIRROR_FORMAT = "f2";
+
+export function serializeSwrValue(value: unknown): string {
+	return JSON.stringify(value, function (this: unknown, key, replaced) {
+		// `replaced` has already been through Date#toJSON; read the original.
+		const original = (this as Record<string, unknown>)[key];
+		if (original instanceof Date) {
+			const time = original.getTime();
+			return { [SWR_DATE_TAG]: Number.isNaN(time) ? null : time };
+		}
+		return replaced as unknown;
+	});
+}
+
+export function deserializeSwrValue(serialized: string): unknown {
+	return JSON.parse(serialized, (_key, value: unknown) => {
+		if (
+			typeof value === "object" &&
+			value !== null &&
+			!Array.isArray(value) &&
+			SWR_DATE_TAG in value &&
+			Object.keys(value).length === 1
+		) {
+			const time = (value as Record<string, unknown>)[SWR_DATE_TAG];
+			return new Date(typeof time === "number" ? time : Number.NaN);
+		}
+		return value;
+	});
+}
+
 // Mirrors hold serialized database rows, so an entry written before a schema
 // change can be missing (or have renamed) columns the reader expects — served
 // during a Postgres outage, that reads as a row with fields silently gone.
@@ -131,11 +174,11 @@ export function getSwrStaleTtlSeconds(): number {
 }
 
 export function swrMirrorKey(key: string): string {
-	return `${SWR_PREFIX}${schemaVersion}:${key}`;
+	return `${SWR_PREFIX}${SWR_MIRROR_FORMAT}:${schemaVersion}:${key}`;
 }
 
 export function swrThrottleKey(key: string): string {
-	return `${SWR_THROTTLE_PREFIX}${schemaVersion}:${key}`;
+	return `${SWR_THROTTLE_PREFIX}${SWR_MIRROR_FORMAT}:${schemaVersion}:${key}`;
 }
 
 function tableIndexKey(table: string): string {
@@ -154,7 +197,7 @@ async function writeMirror<T>(
 			value === undefined ? ({ [SWR_NONE_SENTINEL]: true } as const) : value;
 
 		const pipeline = redisClient.pipeline();
-		pipeline.set(cacheKey, JSON.stringify(payload), "EX", ttl);
+		pipeline.set(cacheKey, serializeSwrValue(payload), "EX", ttl);
 		for (const table of tables) {
 			const indexKey = tableIndexKey(table);
 			pipeline.sadd(indexKey, cacheKey);
@@ -192,7 +235,7 @@ async function readMirror<T>(
 	if (cached === null) {
 		return { hit: false };
 	}
-	const parsed = JSON.parse(cached);
+	const parsed = deserializeSwrValue(cached);
 	if (isNoneSentinel(parsed)) {
 		return { hit: true, value: undefined as T };
 	}
@@ -293,26 +336,29 @@ export async function waitForSwrMirrorWrites(): Promise<void> {
 	}
 }
 
-export async function invalidateSwrByTables(tables: string[]): Promise<void> {
+/**
+ * Evict the SWR mirrors indexed under `tables` from one Redis. Throws on Redis
+ * errors; callers go through `invalidateSwrByTables` or, when batching it
+ * with other evictions, `fanOutCacheInvalidation`.
+ */
+export async function evictSwrMirrors(
+	client: Redis,
+	tables: string[],
+): Promise<void> {
 	if (tables.length === 0) {
 		return;
 	}
-	try {
-		const allKeysToDelete = new Set<string>();
-		for (const table of tables) {
-			const members = await redisClient.smembers(tableIndexKey(table));
-			for (const member of members) {
-				allKeysToDelete.add(member);
-			}
-		}
+	const allKeysToDelete = new Set<string>();
+	// Issued together so auto-pipelining sends them in one round trip, which
+	// matters for a cross-region fan-out host.
+	const memberSets = await Promise.all(
+		tables.map(async (table) => await client.smembers(tableIndexKey(table))),
+	);
+	for (const member of memberSets.flat()) {
+		allKeysToDelete.add(member);
+	}
 
-		if (allKeysToDelete.size === 0) {
-			for (const table of tables) {
-				await redisClient.del(tableIndexKey(table));
-			}
-			return;
-		}
-
+	if (allKeysToDelete.size > 0) {
 		// Also drop the write-throttle markers for the invalidated keys so the
 		// next fetch repopulates the mirror immediately instead of waiting out
 		// the throttle window.
@@ -326,13 +372,24 @@ export async function invalidateSwrByTables(tables: string[]): Promise<void> {
 		for (let i = 0; i < allUnlinkKeys.length; i += SWR_BATCH_SIZE) {
 			const batch = allUnlinkKeys.slice(i, i + SWR_BATCH_SIZE);
 			if (batch.length > 0) {
-				await redisClient.unlink(...batch);
+				await client.unlink(...batch);
 			}
 		}
+	}
 
-		for (const table of tables) {
-			await redisClient.del(tableIndexKey(table));
-		}
+	await client.del(...tables.map(tableIndexKey));
+}
+
+export async function invalidateSwrByTables(tables: string[]): Promise<void> {
+	if (tables.length === 0) {
+		return;
+	}
+	try {
+		await fanOutCacheInvalidation(
+			"swr.invalidateByTables",
+			redisClient,
+			async (client) => await evictSwrMirrors(client, tables),
+		);
 	} catch (error) {
 		logger.error(
 			"Error invalidating SWR mirrors by tables",

@@ -485,6 +485,18 @@ describe("classifyRequest", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
+	it("never sends the prompt in EU gateway mode", async () => {
+		process.env.LLM_TYPESAFE_API_KEY = "ts-test";
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		try {
+			expect(await classifyRequest(classifierInput(), CONTEXT)).toBeNull();
+			expect(fetchSpy).not.toHaveBeenCalled();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("bills the classification to the calling org, project and key", async () => {
 		process.env.LLM_TYPESAFE_API_KEY = "ts-test";
 		vi.spyOn(globalThis, "fetch").mockResolvedValue(

@@ -5,10 +5,46 @@ import { UnifiedFinishReason } from "@llmgateway/db";
 import {
 	calculateDataStorageCost,
 	getUnifiedFinishReason,
+	inferenceLocationOfUsedModel,
 	isContentFilterFinishReason,
 	isExpectedUnknownFinishReason,
 	isLengthLimitFinishReason,
 } from "./logs.js";
+
+describe("inferenceLocationOfUsedModel", () => {
+	it("reports a customer's Alibaba Frankfurt key as global", () => {
+		expect(
+			inferenceLocationOfUsedModel(
+				"alibaba",
+				"alibaba/qwen3.7-plus:eu-frankfurt",
+				"api-keys",
+			),
+		).toBe("global");
+	});
+
+	it("keeps eu for managed Alibaba Frankfurt credentials", () => {
+		expect(
+			inferenceLocationOfUsedModel(
+				"alibaba",
+				"alibaba/qwen3.7-plus:eu-frankfurt",
+				"credits",
+			),
+		).toBe("eu");
+	});
+
+	it("follows the region for other providers' customer keys", () => {
+		expect(
+			inferenceLocationOfUsedModel(
+				"aws-bedrock",
+				"aws-bedrock/claude-sonnet-4-6:eu",
+				"api-keys",
+			),
+		).toBe("eu");
+		expect(
+			inferenceLocationOfUsedModel("custom", "custom/my-model", "api-keys"),
+		).toBeNull();
+	});
+});
 
 describe("getUnifiedFinishReason", () => {
 	it("maps OpenAI finish reasons correctly", () => {

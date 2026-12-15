@@ -18,7 +18,7 @@ const APP_LOGOS: Array<{
 }> = [
 	{ name: "DevPass Code", Icon: DevPassCodeIcon },
 	{ name: "Claude Code", Icon: AnthropicIcon },
-	{ name: "Cursor", Icon: CursorIcon },
+	{ name: "Grok Build", Icon: CursorIcon },
 	{ name: "Cline", Icon: ClineIcon },
 	{ name: "OpenCode", Icon: OpenCodeIcon },
 ];
@@ -51,8 +51,8 @@ export function DevPassUpsell() {
 							<span className="text-foreground font-medium">
 								one flat price
 							</span>{" "}
-							for Claude Code, Cursor, Cline, OpenCode, Aider, Continue, Zed —
-							every tool above. Same key, every agent, anywhere you code.
+							for Claude Code, Grok Build, Cline, OpenCode, Aider, Continue, Zed
+							— every tool above. Same key, every agent, anywhere you code.
 						</p>
 
 						<div className="flex items-center gap-6 pt-2">

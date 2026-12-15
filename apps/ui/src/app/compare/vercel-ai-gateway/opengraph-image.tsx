@@ -1,16 +1,18 @@
-import { compareOgImage } from "@/app/compare/compare-og";
 import { VercelOgIcon } from "@/app/compare/og-icons";
 
-export {
-	compareOgSize as size,
-	compareOgContentType as contentType,
-} from "../compare-og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export default async function CompareVercelAiGatewayOgImage() {
-	return compareOgImage({
-		competitor: "Vercel AI Gateway",
-		subtitle:
-			"Self-hostable routing with zero token markup, tied to no single platform",
-		Icon: VercelOgIcon,
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway vs Vercel AI Gateway";
+export default function Image() {
+	return socialCard({
+		eyebrow: "Comparison",
+		title: "LLM Gateway vs",
+		accent: "Vercel AI Gateway",
+		art: "chip",
+		mark: <VercelOgIcon size={116} />,
 	});
 }

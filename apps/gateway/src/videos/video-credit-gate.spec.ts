@@ -43,6 +43,9 @@ describe("video credit estimate gate", () => {
 	});
 
 	beforeEach(async () => {
+		// These tests submit several jobs for one fresh (tier-0) org; the video
+		// concurrency budget has its own coverage in the org limiter specs.
+		vi.stubEnv("GATEWAY_SPEND_TIER_0_VIDEO_INFLIGHT_LIMIT", "0");
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
 			...hashApiKeyForStorage("real-token"),
@@ -125,6 +128,32 @@ describe("video credit estimate gate", () => {
 		expect(res.status).toBe(402);
 		expect((await res.json()).error.message).toContain("$0.00 available");
 		expect(await db.query.videoJob.findMany()).toHaveLength(0);
+	});
+
+	test("holds a tier-0 org to one running video job until it finishes", async () => {
+		vi.stubEnv("GATEWAY_SPEND_TIER_0_VIDEO_INFLIGHT_LIMIT", undefined);
+		await harness.setOrganizationCredits("100.00");
+
+		const first = await submit();
+		expect(first.status).toBe(200);
+		const firstJob = await db.query.videoJob.findFirst({
+			where: { id: { eq: (await first.json()).id } },
+		});
+
+		// The submission returned, but its job still runs upstream.
+		const second = await submit({ prompt: "The same lighthouse at dawn" });
+		expect(second.status).toBe(429);
+		expect(second.headers.get("Retry-After")).toBe("15");
+		expect((await second.json()).error.message).toContain(
+			"Too many concurrent video generations for this organization (limit: 1)",
+		);
+		expect(await db.query.videoJob.findMany()).toHaveLength(1);
+
+		setMockVideoStatus(firstJob!.upstreamId, "completed");
+		await processPendingVideoJobs();
+
+		const third = await submit({ prompt: "The lighthouse at noon" });
+		expect(third.status).toBe(200);
 	});
 
 	test("counts reservations of in-flight jobs until the worker finalizes them", async () => {

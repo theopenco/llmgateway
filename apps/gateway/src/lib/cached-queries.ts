@@ -10,8 +10,20 @@
  *
  * See: packages/db/src/cdb-resilience.spec.ts for documentation of this behavior.
  */
+import {
+	isEuGatewayMode,
+	isEuResidentManagedKey,
+	isEuResidentProviderKey,
+} from "@/lib/eu-mode.js";
+
 import { narrowManagedKeysToRegion } from "@llmgateway/actions";
-import { swrWrap } from "@llmgateway/cache";
+import {
+	DbCircuitOpenError,
+	dbCircuitAllowsRequest,
+	recordDbFailure,
+	recordDbSuccess,
+	swrWrap,
+} from "@llmgateway/cache";
 import {
 	and,
 	asc,
@@ -23,6 +35,7 @@ import {
 	or,
 	sql,
 	cdb as db,
+	db as uncachedDb,
 	apiKey as apiKeyTable,
 	apiKeyHourlyStats as apiKeyHourlyStatsTable,
 	apiKeyIamRule as apiKeyIamRuleTable,
@@ -63,8 +76,11 @@ import {
 } from "@llmgateway/models";
 import {
 	CONTENT_FILTER_SETTING_ID,
+	EU_CONTENT_FILTER_SETTING_ID,
 	isProviderBaseUrlOverrideAllowed,
 	parseContentFilterSettings,
+	parseEuContentFilterSettings,
+	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
 
@@ -493,25 +509,32 @@ const CONTENT_FILTER_SETTINGS_TTL_SECONDS = 60;
  * Admin-managed tiered content filter settings. Pinned to a fixed TTL: the
  * admin API writes the row through the uncached client, so table-level
  * auto-invalidation would never fire, and a minute of staleness is fine.
+ * The EU gateway reads its own row, normalized to the internal classifier.
  */
 export async function getContentFilterSettings(): Promise<ContentFilterSettings> {
-	return await swrWrap(
-		`systemSetting:${CONTENT_FILTER_SETTING_ID}`,
+	const eu = isEuGatewayMode();
+	const id = eu ? EU_CONTENT_FILTER_SETTING_ID : CONTENT_FILTER_SETTING_ID;
+	const settings = await swrWrap(
+		`systemSetting:${id}`,
 		[systemSettingTableName],
 		async () => {
 			const rows = await db
 				.select({ value: systemSettingTable.value })
 				.from(systemSettingTable)
-				.where(eq(systemSettingTable.id, CONTENT_FILTER_SETTING_ID))
+				.where(eq(systemSettingTable.id, id))
 				.limit(1)
 				.$withCache({
-					tag: `system-setting:${CONTENT_FILTER_SETTING_ID}`,
+					tag: `system-setting:${id}`,
 					autoInvalidate: false,
 					config: { ex: CONTENT_FILTER_SETTINGS_TTL_SECONDS },
 				});
-			return parseContentFilterSettings(rows[0]?.value);
+			return eu
+				? parseEuContentFilterSettings(rows[0]?.value)
+				: parseContentFilterSettings(rows[0]?.value);
 		},
 	);
+	// Normalized on every read, whatever the cache holds.
+	return eu ? toEuContentFilterSettings(settings) : settings;
 }
 
 /**
@@ -587,6 +610,10 @@ export async function listCustomProviderKeys(
 	organizationId: string,
 	customProviderName: string,
 ): Promise<ProviderKey[]> {
+	// Custom providers are never EU-resident, so EU mode lists none.
+	if (isEuGatewayMode()) {
+		return [];
+	}
 	return await swrWrap(
 		`providerKey:custom:${organizationId}:${customProviderName}`,
 		[providerKeyTableName],
@@ -927,6 +954,11 @@ function providerKeyBaseUrlAllowed(key: ProviderKey): boolean {
 	return false;
 }
 
+/** Base URL policy, plus EU residency of organization keys in EU mode. */
+function providerKeyUsable(key: ProviderKey): boolean {
+	return providerKeyBaseUrlAllowed(key) && isEuResidentProviderKey(key);
+}
+
 /**
  * The organization's own keys for a provider that can serve this request, in
  * selection order (index 0 is the primary). This is exactly the candidate set
@@ -963,7 +995,7 @@ export async function listEligibleProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
-	const usable = results.filter(providerKeyBaseUrlAllowed);
+	const usable = results.filter(providerKeyUsable);
 	return filter ? usable.filter(filter) : usable;
 }
 
@@ -1023,7 +1055,7 @@ export async function findActiveProviderKeys(
 					asc(providerKeyTable.id),
 				),
 	);
-	return results.filter(providerKeyBaseUrlAllowed);
+	return results.filter(providerKeyUsable);
 }
 
 /**
@@ -1061,7 +1093,7 @@ export async function findProviderKeysByProviders(
 					asc(providerKeyTable.id),
 				),
 	);
-	return results.filter(providerKeyBaseUrlAllowed);
+	return results.filter(providerKeyUsable);
 }
 
 /**
@@ -1087,7 +1119,8 @@ export async function findPinnableProviderKey(
 				)
 				.limit(1),
 	);
-	return rows[0];
+	const key = rows[0];
+	return key && isEuResidentProviderKey(key) ? key : undefined;
 }
 
 export interface FindManagedProviderKeyOptions {
@@ -1402,7 +1435,9 @@ export async function listManagedProviderKeyCandidates(
 		options.organizationId,
 	);
 
-	const candidates = options.filter ? results.filter(options.filter) : results;
+	const candidates = (
+		options.filter ? results.filter(options.filter) : results
+	).filter(isEuResidentManagedKey);
 	if (candidates.length === 0) {
 		return [];
 	}
@@ -1497,6 +1532,8 @@ function listManagedProviderScopes() {
 					dedicatedOrganizationIds: providerKeyTable.dedicatedOrganizationIds,
 					dedicatedFallback: providerKeyTable.dedicatedFallback,
 					region: providerKeyTable.region,
+					baseUrl: providerKeyTable.baseUrl,
+					config: providerKeyTable.config,
 					allowedModels: providerKeyTable.allowedModels,
 					maxRpm: providerKeyTable.maxRpm,
 					maxRpd: providerKeyTable.maxRpd,
@@ -1586,6 +1623,10 @@ export async function findManagedProviderAvailability(
 	for (const row of rows) {
 		if (managedKeySupersedesEnvironment(row)) {
 			configured.add(row.provider);
+		}
+		// Still supersedes the env vars, but cannot serve EU traffic.
+		if (!isEuResidentManagedKey(row)) {
+			continue;
 		}
 		const rowRegion = getEffectiveCredentialRegion(row.provider, row.region);
 		if (rowRegion) {
@@ -1821,6 +1862,79 @@ export async function memberHasEffectiveProjectAccess(
 	);
 }
 
+/** A Postgres read under the circuit breaker, with nothing to fall back on. */
+async function readFromPostgres<T>(read: () => Promise<T>): Promise<T> {
+	if (!dbCircuitAllowsRequest()) {
+		throw new DbCircuitOpenError();
+	}
+	try {
+		const value = await read();
+		recordDbSuccess();
+		return value;
+	} catch (error) {
+		recordDbFailure(error);
+		throw error;
+	}
+}
+
+/**
+ * The same authorization answered by Postgres alone, past the query cache
+ * and in one statement, so every grant is read from the same snapshot. Where
+ * {@link memberHasEffectiveProjectAccess} serves its last answer while
+ * Postgres is unavailable, this throws: for reads that must not rest on a
+ * grant that may since have been removed.
+ */
+export async function confirmMemberProjectAccess(
+	userId: string,
+	organizationId: string,
+	projectId: string,
+): Promise<boolean> {
+	const [membership] = await readFromPostgres(
+		async () =>
+			await uncachedDb
+				.select({
+					role: userOrganizationTable.role,
+					teamId: userOrganizationTable.teamId,
+					personalGrant: userProjectTable.id,
+					teamGrant: organizationTeamProjectTable.id,
+				})
+				.from(userOrganizationTable)
+				.leftJoin(
+					userProjectTable,
+					and(
+						eq(userProjectTable.userOrganizationId, userOrganizationTable.id),
+						eq(userProjectTable.projectId, projectId),
+					),
+				)
+				.leftJoin(
+					organizationTeamProjectTable,
+					and(
+						eq(
+							organizationTeamProjectTable.teamId,
+							userOrganizationTable.teamId,
+						),
+						eq(organizationTeamProjectTable.projectId, projectId),
+					),
+				)
+				.where(
+					and(
+						eq(userOrganizationTable.userId, userId),
+						eq(userOrganizationTable.organizationId, organizationId),
+					),
+				)
+				.limit(1),
+	);
+	if (!membership) {
+		return false;
+	}
+	if (!isProjectScopedRole(membership.role)) {
+		return true;
+	}
+	return (
+		membership.personalGrant !== null &&
+		(membership.teamId === null || membership.teamGrant !== null)
+	);
+}
 /**
  * Get the effective rate limits for an org/provider/model combination.
  *

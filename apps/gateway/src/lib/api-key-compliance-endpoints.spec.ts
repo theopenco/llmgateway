@@ -165,7 +165,7 @@ describe("API key compliance endpoint enforcement", () => {
 			.set({
 				providerCompliancePolicy: {
 					enabled: true,
-					allowedProviders: ["together-ai", "cerebras"],
+					allowedProviders: ["groq", "cerebras"],
 				},
 			})
 			.where(eq(tables.organization.id, "org-id"));
@@ -174,11 +174,11 @@ describe("API key compliance endpoint enforcement", () => {
 			.set({
 				providerCompliancePolicy: {
 					enabled: true,
-					allowedProviders: ["together-ai"],
+					allowedProviders: ["groq"],
 				},
 			})
 			.where(eq(tables.apiKey.id, "compliance-key"));
-		for (const provider of ["together-ai", "cerebras"]) {
+		for (const provider of ["groq", "cerebras"]) {
 			const id = `policy-provider-${provider}`;
 			await db.insert(tables.providerKey).values({
 				id,
@@ -221,9 +221,7 @@ describe("API key compliance endpoint enforcement", () => {
 				});
 			const response = await request("gpt-oss-120b");
 			expect([500, 502], await response.text()).toContain(response.status);
-			expect(upstreamUrls.some((url) => url.includes("/together-ai/"))).toBe(
-				true,
-			);
+			expect(upstreamUrls.some((url) => url.includes("/groq/"))).toBe(true);
 			expect(upstreamUrls.some((url) => url.includes("/cerebras/"))).toBe(
 				false,
 			);

@@ -1,15 +1,16 @@
-import { devpassOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "DevPass leaderboard — developers ranked by tokens routed";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "DevPass: Who’s coding the most?";
 
-export default function LeaderboardOgImage() {
-	return devpassOgImage({
+export default function Image() {
+	return socialCard({
+		brand: "devpass",
 		eyebrow: "Leaderboard",
-		title: "The most prolific developers on DevPass",
-		subtitle:
-			"Ranked by tokens routed through one key — make your profile public to claim your spot.",
-		path: "/leaderboard",
+		title: "Who’s coding",
+		accent: "the most?",
 	});
 }

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { db, shortid, tables } from "@llmgateway/db";
@@ -439,6 +440,10 @@ export async function storeFlaggedPayload(
 export function preserveFlaggedContentFilterPayload(
 	options: Omit<StoreFlaggedPayloadOptions, "groups">,
 ): void {
+	// EU mode never stores content, flagged or not.
+	if (isEuGatewayMode()) {
+		return;
+	}
 	const groups = getPreservedFlaggedGroups(
 		options.plan,
 		options.evaluation,

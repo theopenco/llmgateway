@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Blog";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Inside the gateway.";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Blog",
-		title: "News, Tutorials & Deep-Dives",
-		subtitle:
-			"From the LLM Gateway team: AI gateways, model routing, LLM costs, model comparisons, and shipping production AI apps.",
+	return socialCard({
+		eyebrow: "Engineering blog",
+		title: "Inside the",
+		accent: "gateway.",
+		art: "guides",
 	});
 }
