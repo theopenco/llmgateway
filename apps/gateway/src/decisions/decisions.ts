@@ -20,7 +20,7 @@ import {
 import { handleDecisionRequest } from "./handle-decision-request.js";
 import { loadDecisionImage } from "./load-decision-image.js";
 import {
-	decisionInputHasImages,
+	decisionInputHasPart,
 	fromTypeSafeResponse,
 	loadTypeSafeAssets,
 	planTypeSafeImages,
@@ -349,7 +349,7 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 		requestId,
 		rawBody,
 		requestedModel: request.model,
-		hasImageInput: decisionInputHasImages(request.input),
+		hasImageInput: decisionInputHasPart(request.input, "input_image"),
 		logSummary: `input: ${summarizeInput(request.input)}\nquestions: ${request.questions
 			.map(
 				(question, index) =>
@@ -366,14 +366,7 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 			if (wireFormat === "gemini") {
 				return { path, ...toGeminiDecisionRequest(upstreamModel, request) };
 			}
-			if (
-				Array.isArray(request.input) &&
-				request.input.some(
-					({ content }) =>
-						Array.isArray(content) &&
-						content.some((part) => part.type === "input_file"),
-				)
-			) {
+			if (decisionInputHasPart(request.input, "input_file")) {
 				throw new HTTPException(400, {
 					message: "This decision model does not accept input_file parts.",
 				});

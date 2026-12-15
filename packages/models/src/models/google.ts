@@ -4193,6 +4193,7 @@ export const googleModels = [
 				streaming: false,
 				vision: true,
 				audio: true,
+				videoInput: true,
 				document: true,
 				tools: false,
 				jsonOutput: false,

@@ -242,7 +242,12 @@ describe("decisions", () => {
 		expect(res.status, JSON.stringify(json)).toBe(200);
 		expect(json.model).toBe("google-ai-studio/gemini-decision-2");
 		expect(json.answers).toMatchObject([
-			{ type: "predicate", name: "is urgent?", probability: 0.92 },
+			{
+				type: "predicate",
+				name: "is urgent?",
+				probability: 0.92,
+				confidence: 0.92,
+			},
 			{
 				type: "choice",
 				name: null,

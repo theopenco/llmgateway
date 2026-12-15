@@ -56,14 +56,16 @@ function badRequest(message: string): HTTPException {
 	return new HTTPException(400, { message });
 }
 
-/** Whether the input carries any image part. */
-export function decisionInputHasImages(input: DecisionInput): boolean {
+export function decisionInputHasPart(
+	input: DecisionInput,
+	type: DecisionInputPart["type"],
+): boolean {
 	return (
 		Array.isArray(input) &&
 		input.some(
 			(message) =>
 				Array.isArray(message.content) &&
-				message.content.some((part) => part.type === "input_image"),
+				message.content.some((part) => part.type === type),
 		)
 	);
 }
@@ -513,7 +515,14 @@ function toDecisionAnswer(
 			if (answer.type !== "noul" || typeof answer.noul !== "number") {
 				break;
 			}
-			return { type: "predicate", name, probability: answer.noul };
+			return {
+				type: "predicate",
+				name,
+				probability: answer.noul,
+				...(typeof answer.confidence === "number"
+					? { confidence: answer.confidence }
+					: {}),
+			};
 		case "choice": {
 			if (answer.type !== "choice" || typeof answer.choice !== "string") {
 				break;
