@@ -492,7 +492,12 @@ const getCreditChanges = createRoute({
 	responses: {
 		200: {
 			content: {
-				"application/json": { schema: z.object({ changed: z.boolean() }) },
+				"application/json": {
+					schema: z.object({
+						changed: z.boolean(),
+						polling: z.boolean().optional(),
+					}),
+				},
 			},
 			description:
 				"Wait up to 20 seconds for a credit change since the organization's updatedAt.",
@@ -507,7 +512,9 @@ organization.openapi(getCreditChanges, async (c) => {
 	}
 	const { id } = c.req.valid("param");
 	const { since } = c.req.valid("query");
-	const watch = await watchCreditChanges(id, c.req.raw.signal);
+	const watch = await watchCreditChanges(id, c.req.raw.signal).catch(
+		() => null,
+	);
 	try {
 		const membership = await db.query.userOrganization.findFirst({
 			where: { userId: user.id, organizationId: id },
@@ -525,11 +532,13 @@ organization.openapi(getCreditChanges, async (c) => {
 			});
 		}
 		c.header("Cache-Control", "private, no-store");
-		return c.json({
-			changed: org.updatedAt.toISOString() !== since || (await watch.changed),
-		});
+		const changed = org.updatedAt.toISOString() !== since;
+		if (!watch) {
+			return c.json({ changed, polling: true });
+		}
+		return c.json({ changed: changed || (await watch.changed) });
 	} finally {
-		watch.close();
+		watch?.close();
 	}
 });
 

@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useOrganizations } from "@/hooks/useOrganization";
 import { useApi } from "@/lib/fetch-client";
 import { useStripe } from "@/lib/stripe";
 
@@ -45,15 +46,7 @@ interface TopUpCreditsDialogProps {
 }
 
 export function TopUpCreditsDialog(props: TopUpCreditsDialogProps) {
-	const api = useApi();
-	const { data } = api.useQuery(
-		"get",
-		"/orgs",
-		{
-			params: { query: { includeChat: "true" } },
-		},
-		{ enabled: Boolean(props.organizationId) },
-	);
+	const { data } = useOrganizations({ enabled: Boolean(props.organizationId) });
 	const organization = data?.organizations.find(
 		(org) => org.id === props.organizationId,
 	);
