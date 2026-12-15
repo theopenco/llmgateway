@@ -85,7 +85,11 @@ function membership(page: Page) {
 }
 
 function isPromptSave(request: Request) {
-	return request.method() === "POST" && request.postDataJSON()?.role === "user";
+	return (
+		request.method() === "POST" &&
+		/\/chats\/[^/]+\/messages$/.test(new URL(request.url()).pathname) &&
+		request.postDataJSON()?.role === "user"
+	);
 }
 
 function isSavedReply(response: Response) {
@@ -231,40 +235,59 @@ test("a prompt sent before New Chat has finished navigating stays on screen", as
 	await expect(log.getByText(earlier.prompt)).toHaveCount(0);
 });
 
-test("starting a new chat cancels a panel prompt still being saved", async ({
-	page,
-}) => {
-	await page.goto("/?orgId=test-org-id&model=auto,auto&compare=1");
-	let replies = 0;
-	page.on("request", (request) => {
-		replies += request.url().endsWith("/api/chat") ? 1 : 0;
+// A comparison panel mirrors a prompt: it creates its own chat, then saves
+// its copy of the prompt there.
+const panelSteps = [
+	{
+		step: "its chat is being created",
+		holds: () => (request: Request) =>
+			request.method() === "POST" &&
+			new URL(request.url()).pathname.endsWith("/chats") &&
+			!!request.postDataJSON()?.parentChatId,
+	},
+	{
+		step: "its prompt is being saved",
+		holds: () => {
+			// The second prompt saved is the panel's copy.
+			let prompts = 0;
+			return (request: Request) => isPromptSave(request) && ++prompts === 2;
+		},
+	},
+];
+
+for (const { step, holds } of panelSteps) {
+	test(`starting a new chat cancels a panel prompt while ${step}`, async ({
+		page,
+	}) => {
+		await page.goto("/?orgId=test-org-id&model=auto,auto&compare=1");
+		let replies = 0;
+		page.on("request", (request) => {
+			replies += request.url().endsWith("/api/chat") ? 1 : 0;
+		});
+		const isHeld = holds();
+		const holding = Promise.withResolvers<Route>();
+		await page.route("**/chats**", (route) =>
+			isHeld(route.request()) ? holding.resolve(route) : route.fallback(),
+		);
+		const { prompt } = await sendHeld(page);
+		const held = await holding.promise;
+		await expect(page).toHaveURL(/[?&]id=/);
+
+		await page.getByRole("button", { name: /^New Chat/ }).click();
+		await expect(page).not.toHaveURL(/[?&]id=/);
+		const saved = page.waitForResponse((response) =>
+			isPromptSave(response.request()),
+		);
+		await held.continue();
+		await saved;
+
+		// Both prompts are kept, and only the primary reply was ever requested.
+		await page.getByRole("button", { name: new RegExp(prompt) }).click();
+		await expect(page.getByRole("log").getByText(prompt)).toHaveCount(2);
+		await expect(stopButton(page)).toHaveCount(0);
+		expect(replies).toBe(1);
 	});
-	// The second prompt saved is the comparison panel's copy.
-	let prompts = 0;
-	const panelSaving = Promise.withResolvers<Route>();
-	await page.route("**/chats/*/messages", (route) =>
-		isPromptSave(route.request()) && ++prompts === 2
-			? panelSaving.resolve(route)
-			: route.continue(),
-	);
-	const { prompt } = await sendHeld(page);
-	const save = await panelSaving.promise;
-	await expect(page).toHaveURL(/[?&]id=/);
-
-	await page.getByRole("button", { name: /^New Chat/ }).click();
-	await expect(page).not.toHaveURL(/[?&]id=/);
-	const saved = page.waitForResponse((response) =>
-		isPromptSave(response.request()),
-	);
-	await save.continue();
-	await saved;
-
-	// Both prompts are kept, and only the primary reply was ever requested.
-	await page.getByRole("button", { name: new RegExp(prompt) }).click();
-	await expect(page.getByRole("log").getByText(prompt)).toHaveCount(2);
-	await expect(stopButton(page)).toHaveCount(0);
-	expect(replies).toBe(1);
-});
+}
 
 test("browser history leaves a reply running in the background", async ({
 	page,
@@ -291,6 +314,44 @@ test("browser history leaves a reply running in the background", async ({
 	await expect(stopButton(page)).toBeVisible();
 	release();
 	await expect(log.getByText(answer)).toBeVisible();
+});
+
+test("browser history during a prompt save still gets its reply", async ({
+	page,
+}) => {
+	const earlier = await sendHeld(page);
+	earlier.release();
+	const log = page.getByRole("log");
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(page).toHaveURL(/[?&]id=/);
+	const earlierChat = page.url();
+	await page.getByRole("button", { name: /^New Chat/ }).click();
+	await expect(page).not.toHaveURL(/[?&]id=/);
+	const current = await sendHeld(page);
+	current.release();
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(page).toHaveURL(/[?&]id=/);
+
+	const saving = Promise.withResolvers<Route>();
+	await page.route("**/chats/*/messages", (route) =>
+		isPromptSave(route.request()) ? saving.resolve(route) : route.continue(),
+	);
+	const box = page.getByPlaceholder("Message").first();
+	await box.fill("Which beds come first?");
+	await box.press("Enter");
+	const save = await saving.promise;
+	let replies = 0;
+	page.on("request", (request) => {
+		replies += request.url().endsWith("/api/chat") ? 1 : 0;
+	});
+	await page.evaluate((url) => history.pushState(null, "", url), earlierChat);
+	await expect(log.getByText(earlier.prompt)).toBeVisible();
+	await save.continue();
+	await expect.poll(() => replies).toBe(1);
+
+	await page.goBack();
+	await expect(log.getByText("Which beds come first?")).toBeVisible();
+	await expect(log.getByText(answer)).toHaveCount(2);
 });
 
 test("starting a new chat still stops every panel's reply", async ({

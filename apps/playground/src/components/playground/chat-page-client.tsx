@@ -573,12 +573,9 @@ function useLoungeChat({
 			),
 		[session, userId],
 	);
-	// A send checks this after each wait: false once the panel shows another
-	// session or this one was stopped, so the send starts no reply.
-	const startSend = useCallback(() => {
-		const sending = session.sending();
-		return () => isShown() && sending();
-	}, [session, isShown]);
+	// A send checks this after each wait: false once the session was stopped,
+	// so the send starts no reply.
+	const startSend = useCallback(() => session.sending(), [session]);
 	const stopSession = useCallback(() => session.stop(), [session]);
 	const resumeReply = useCallback(
 		(id: string | null) => {
@@ -603,6 +600,7 @@ function useLoungeChat({
 		...chat,
 		beginTurn,
 		endTurn,
+		isShown,
 		trackReply,
 		startSend,
 		stopSession,
@@ -768,6 +766,7 @@ export default function ChatPageClient({
 		addToolApprovalResponse,
 		beginTurn,
 		endTurn,
+		isShown,
 		trackReply,
 		startSend,
 		stopSession,
@@ -1251,6 +1250,18 @@ export default function ChatPageClient({
 		submits.add(submit);
 		return () => {
 			submits.delete(submit);
+		};
+	}, []);
+	// Each comparison panel's stop, by panel id, for prompts still being saved
+	// before their comparison chat exists.
+	const panelStops = useRef(new Map<number, () => void>());
+	const registerPanelStop = useCallback((panelId: number, stop: () => void) => {
+		const stops = panelStops.current;
+		stops.set(panelId, stop);
+		return () => {
+			if (stops.get(panelId) === stop) {
+				stops.delete(panelId);
+			}
 		};
 	}, []);
 	const [comparisonResetToken, setComparisonResetToken] = useState(0);
@@ -1741,7 +1752,9 @@ export default function ChatPageClient({
 		// Owed from here on: reopening the chat before the prompt is saved
 		// resumes this send instead of opening the chat without it.
 		trackReply(chatIdRef.current);
-		const wanted = startSend();
+		const live = startSend();
+		// Still on screen and not stopped: the send may change what is shown.
+		const wanted = () => isShown() && live();
 		let readyToStream = false;
 		try {
 			if (!ensureBillableContext()) {
@@ -1797,7 +1810,7 @@ export default function ChatPageClient({
 
 			try {
 				chatId = await ensureCurrentChat(content, wanted);
-				if (wanted()) {
+				if (live()) {
 					trackReply(chatId, isNewChat);
 				}
 
@@ -1835,7 +1848,7 @@ export default function ChatPageClient({
 					// Try again with a new chat
 					try {
 						const newChatId = await ensureCurrentChat(content, wanted);
-						if (wanted()) {
+						if (live()) {
 							trackReply(newChatId, true);
 						}
 						const savedMessage = await addMessage.mutateAsync({
@@ -1897,9 +1910,9 @@ export default function ChatPageClient({
 				setIsLoading(false);
 			}
 
-			// Left while the prompt was saved: it stays in its chat, but starts no
-			// reply there and is not mirrored to the panels open now.
-			if (!wanted()) {
+			// Stopped while the prompt was saved: it stays in its chat, but starts
+			// no reply there.
+			if (!live()) {
 				return undefined;
 			}
 
@@ -1907,7 +1920,9 @@ export default function ChatPageClient({
 			// submitted prompt into each extra window as a separate user message.
 			// Fire without awaiting so the primary panel can start streaming in
 			// parallel rather than waiting for all extra panels to finish first.
-			if (syncInput && savedUserMessage) {
+			// A chat left meanwhile replies in the background, without mirroring
+			// into the panels open now.
+			if (syncInput && savedUserMessage && isShown()) {
 				const submitFns = Array.from(panelSubmits.current);
 				void Promise.allSettled(
 					submitFns.map((submit) => submit(content)),
@@ -2109,7 +2124,7 @@ export default function ChatPageClient({
 		setError(null);
 		setFinishReason(null);
 		trackReply(chatId);
-		const wanted = startSend();
+		const live = startSend();
 		try {
 			const images = getImagesForStorage(message);
 			const audios = getAudiosForStorage(message);
@@ -2121,7 +2136,7 @@ export default function ChatPageClient({
 					...(audios.length ? { audios: JSON.stringify(audios) } : {}),
 				},
 			});
-			if (chatIdRef.current !== chatId || !wanted()) {
+			if (chatIdRef.current !== chatId || !live()) {
 				endTurn();
 				trackReply(null);
 				return false;
@@ -2143,6 +2158,7 @@ export default function ChatPageClient({
 	// saved by the sessions left behind.
 	const stopReplies = () => {
 		stopSession();
+		panelStops.current.forEach((stopPanel) => stopPanel());
 		for (const childId of [
 			...comparisonChatIds,
 			...Object.values(extraPanelChatIdsRef.current),
@@ -2603,6 +2619,7 @@ export default function ChatPageClient({
 											} = extraPanelChatIdsRef.current;
 											extraPanelChatIdsRef.current = remainingChatIds;
 
+											panelStops.current.get(removedPanelId)?.();
 											setExtraPanelIds((prev) => prev.slice(0, lastIndex));
 											setComparisonChatIds((prev) => prev.slice(0, lastIndex));
 											setExtraPanelModels((prev) => prev.slice(0, -1));
@@ -2810,6 +2827,8 @@ export default function ChatPageClient({
 												syncedText={syncedText}
 												setSyncedText={setSyncedText}
 												onRegisterExternalSubmit={registerPanelSubmit}
+												panelId={panelId}
+												onRegisterStop={registerPanelStop}
 												onSyncedSubmitFromPanel={
 													handleSyncedSubmitFromExtraPanel
 												}
@@ -2910,6 +2929,8 @@ interface ExtraChatPanelProps {
 	syncedText: string;
 	setSyncedText: (value: string) => void;
 	onRegisterExternalSubmit: (submit: PanelSubmit) => () => void;
+	panelId: number;
+	onRegisterStop: (panelId: number, stop: () => void) => () => void;
 	onModelChange?: (model: string) => void;
 	/** Offers the studio for a model the chat cannot serve; true if offered. */
 	offerStudio?: (modelId: string) => boolean;
@@ -2937,6 +2958,8 @@ function ExtraChatPanel({
 	syncedText,
 	setSyncedText,
 	onRegisterExternalSubmit,
+	panelId,
+	onRegisterStop,
 	onModelChange,
 	offerStudio,
 	resetToken,
@@ -3097,6 +3120,7 @@ function ExtraChatPanel({
 		endTurn,
 		trackReply,
 		startSend,
+		stopSession,
 		resumeReply,
 		resumed,
 		turnPending,
@@ -3161,6 +3185,10 @@ function ExtraChatPanel({
 			}
 		},
 	});
+	useEffect(
+		() => onRegisterStop(panelId, stopSession),
+		[onRegisterStop, panelId, stopSession],
+	);
 	const resumedRef = useRef(resumed);
 	// A panel restored from history has nothing to send from until it loads.
 	// It holds a turn until then, so synced prompts wait for it too.
@@ -3473,11 +3501,12 @@ function ExtraChatPanel({
 			if (!content || !beginTurn(source)) {
 				return undefined;
 			}
-			const wanted = startSend();
+			const live = startSend();
+			const parentChatId = primaryChatIdRef.current ?? primaryChatId;
 			try {
 				const chatId = await ensureComparisonChat(content);
-				if (wanted()) {
-					trackReply(chatId, false, primaryChatIdRef.current ?? primaryChatId);
+				if (live()) {
+					trackReply(chatId, false, parentChatId);
 				}
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
@@ -3485,7 +3514,7 @@ function ExtraChatPanel({
 				});
 				persistPanelSettings(chatId);
 				// Stopped while saved: the prompt stays, but starts no reply.
-				if (!wanted()) {
+				if (!live()) {
 					endTurn();
 					trackReply(null);
 					return undefined;

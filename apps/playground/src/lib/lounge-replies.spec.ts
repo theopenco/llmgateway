@@ -164,6 +164,23 @@ describe("lounge sessions", () => {
 		expect(session.sending()()).toBe(true);
 	});
 
+	it("keep a reply being saved when stopped", async () => {
+		const stream = openStream();
+		const session = createLoungeSession();
+		const shown = view(session);
+		session.track({ chatId: "chat-saving", isNewChat: false }, userId);
+		ask(session);
+		stream.finish("Hello");
+		await shown.ended;
+
+		session.stop();
+		expect(findLiveReply("chat-saving", userId)).toBe(session);
+		shown.save();
+		await vi.waitFor(() =>
+			expect(findLiveReply("chat-saving", userId)).toBeUndefined(),
+		);
+	});
+
 	it("become resumable once the user who asked is known", () => {
 		const session = createLoungeSession();
 		session.track({ chatId: "chat-early", isNewChat: false });

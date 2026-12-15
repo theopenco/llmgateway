@@ -46,8 +46,9 @@ export interface LoungeSession {
 	 */
 	sending: () => () => boolean;
 	/**
-	 * Stops the reply and the sends begun before. A streaming reply still
-	 * saves what arrived; a prompt still being saved leaves nothing owed.
+	 * Stops the reply and the sends begun before. A reply streaming or being
+	 * saved still saves what arrived; a prompt still being saved leaves
+	 * nothing owed.
 	 */
 	stop: () => void;
 }
@@ -59,7 +60,8 @@ const replies = new Map<
 	string,
 	{ session: LoungeSession; userId: string; parentChatId?: string }
 >();
-// Sessions with a request in flight, a temporary chat's included.
+// Sessions from a request until its reply is saved, a temporary chat's
+// included.
 const requesting = new Set<LoungeSession>();
 
 export function createLoungeSession(): LoungeSession {
@@ -89,12 +91,12 @@ export function createLoungeSession(): LoungeSession {
 				error = failure;
 			},
 			onFinish: async (result) => {
-				requesting.delete(session);
 				const end = { result, reply, error };
 				error = null;
 				try {
 					await view?.onEnd(end);
 				} finally {
+					requesting.delete(session);
 					if (reply === end.reply) {
 						session.track(null);
 					}
@@ -127,8 +129,9 @@ export function createLoungeSession(): LoungeSession {
 		},
 		stop: () => {
 			stops += 1;
-			const { status } = session.chat;
-			if (status !== "submitted" && status !== "streaming") {
+			// With no reply streaming or being saved, only a prompt on its way is
+			// owed, and the stop cancels it.
+			if (!requesting.has(session)) {
 				session.track(null);
 			}
 			void session.chat.stop();

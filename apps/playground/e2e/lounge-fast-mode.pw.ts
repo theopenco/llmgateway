@@ -94,7 +94,9 @@ test("detects a stream cut off during reasoning and retries at the chosen speed"
 		page.getByRole("log").getByText("Carrot, cucumber, pepper."),
 	).toHaveCount(2);
 	const isPromptSave = (request: Request) =>
-		request.method() === "POST" && request.postDataJSON()?.role === "user";
+		request.method() === "POST" &&
+		/\/chats\/[^/]+\/messages$/.test(new URL(request.url()).pathname) &&
+		request.postDataJSON()?.role === "user";
 	await page.route("**/chats/*/messages", (route) =>
 		isPromptSave(route.request())
 			? route.fulfill({
