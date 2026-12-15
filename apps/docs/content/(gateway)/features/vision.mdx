@@ -156,4 +156,6 @@ When the gateway downloads an image before sending it to a provider, the downloa
 
 The download must return an `image/*` content type. A host that serves images as `application/octet-stream` (Telegram file URLs, for example), or with no content type, is accepted when the bytes are a PNG, JPEG, WebP or GIF. Other bytes return HTTP 400 with `URL does not point to a valid image`, unless the download first exceeds the image size limit, which returns the size-limit error.
 
+A chat or video image data URL declared as `application/octet-stream` or `binary/octet-stream` follows the same rule when the gateway converts it to inline image bytes for the provider: PNG, JPEG, WebP or GIF bytes are sent with their detected type, and other bytes return HTTP 400 with `Data URL must contain an image`. Providers that accept data URLs directly receive them unchanged.
+
 Self-hosted deployments can override the deadline with `IMAGE_FETCH_TIMEOUT_MS`, a positive integer in milliseconds up to `2147483647`. Unset, blank, zero, negative, fractional, or out-of-range values use the 15-second default.
