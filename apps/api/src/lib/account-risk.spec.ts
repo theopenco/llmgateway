@@ -197,6 +197,30 @@ describe("flagUserIfAbusiveIp", () => {
 		expect(organization?.riskFlagged).toBe(true);
 	});
 
+	test("flags a proxy with only IP2Location.io configured", async () => {
+		delete process.env.ABUSE_IPDB_API_KEY;
+		process.env.IP2LOCATION_IO_ENABLED = "true";
+		await createMember({
+			userId: "risk-user",
+			organizationId: "risk-org",
+			email: "risk@example.com",
+		});
+		const fetchSpy = mockProxyResponses({ score: 0, isProxy: true });
+
+		await flagUserIfAbusiveIp({
+			userId: "risk-user",
+			source: "signup",
+			headers: abuseHeaders(),
+		});
+
+		const user = await db.query.user.findFirst({
+			where: { id: { eq: "risk-user" } },
+		});
+		expect(user?.riskStatus).toBe("flagged");
+		expect(user?.riskFlagDetails?.provider).toBe("ip2location.io");
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+	});
+
 	test("does not call IP2Location.io unless it is enabled", async () => {
 		await createMember({
 			userId: "risk-user",
