@@ -920,15 +920,19 @@ describe("worker", () => {
 			const contentOf = async (id: string) =>
 				(await db.query.log.findFirst({ where: { id: { eq: id } } }))?.content;
 
-			await db
-				.insert(tables.log)
-				.values([
-					expiredLog("cursor-a", daysAgo(40)),
-					expiredLog("cursor-b", daysAgo(35)),
-				]);
+			await db.insert(tables.log).values([
+				// Flagged by the legacy cleanup: the first cursor starts after it.
+				{
+					...expiredLog("cursor-legacy", daysAgo(45)),
+					dataRetentionCleanedUp: true,
+				},
+				expiredLog("cursor-a", daysAgo(40)),
+				expiredLog("cursor-b", daysAgo(35)),
+			]);
 
 			await cleanupExpiredLogData();
 
+			expect(await contentOf("cursor-legacy")).toBe("payload");
 			expect(await contentOf("cursor-a")).toBeNull();
 			expect(await contentOf("cursor-b")).toBeNull();
 
@@ -946,6 +950,37 @@ describe("worker", () => {
 			expect(await contentOf("cursor-d")).toBeNull();
 			const state = await db.query.dataRetentionState.findFirst();
 			expect(state?.cursorId).toBe("cursor-d");
+		});
+
+		test("skips the run while another worker holds the lease", async () => {
+			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+
+			await db.insert(tables.log).values({
+				id: "lease-log",
+				requestId: "lease-log",
+				// eslint-disable-next-line no-mixed-operators
+				createdAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000),
+				organizationId: "lease-org",
+				projectId: "lease-project",
+				apiKeyId: "lease-key",
+				duration: 100,
+				requestedModel: "gpt-4o-mini",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 10,
+				mode: "credits",
+				usedMode: "credits",
+				content: "payload",
+			});
+			expect(await acquireLease("data_retention_cleanup")).not.toBeNull();
+
+			await cleanupExpiredLogData();
+
+			const row = await db.query.log.findFirst({
+				where: { id: { eq: "lease-log" } },
+			});
+			expect(row?.content).toBe("payload");
+			expect(await db.query.dataRetentionState.findFirst()).toBeUndefined();
 		});
 	});
 

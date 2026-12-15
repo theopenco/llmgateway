@@ -1037,8 +1037,10 @@ export async function cleanupExpiredLogData(): Promise<void> {
 		return;
 	}
 
-	const lockAcquired = await acquireLock(DATA_RETENTION_LOCK_KEY);
-	if (!lockAcquired) {
+	// A lease, not a plain lock: a backlog can outlast the lock TTL, and a
+	// second replica must not walk the same cursor concurrently.
+	const leaseId = await acquireLease(DATA_RETENTION_LOCK_KEY);
+	if (!leaseId) {
 		return;
 	}
 
@@ -1083,6 +1085,7 @@ export async function cleanupExpiredLogData(): Promise<void> {
 			const last = rows[rows.length - 1];
 			const idsToClean = rows.filter((r) => r.retained).map((r) => r.id);
 
+			await assertLeaseHeld(leaseId, "Data retention cleanup");
 			await db.transaction(async (tx) => {
 				if (idsToClean.length > 0) {
 					await tx
@@ -1130,12 +1133,16 @@ export async function cleanupExpiredLogData(): Promise<void> {
 
 		logger.info("Data retention cleanup completed successfully");
 	} catch (error) {
+		if (error instanceof LeaseLostError) {
+			logger.warn(error.message);
+			return;
+		}
 		logger.error(
 			"Error during data retention cleanup",
 			error instanceof Error ? error : new Error(String(error)),
 		);
 	} finally {
-		await releaseLock(DATA_RETENTION_LOCK_KEY);
+		await releaseLease(leaseId);
 	}
 }
 
