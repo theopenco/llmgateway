@@ -8,6 +8,7 @@ import { LoungeLandingSections } from "@/components/seo/lounge-landing-sections"
 import { PlaygroundSeoSection } from "@/components/seo/playground-seo-section";
 import { CHAT_CONTEXT_COOKIE } from "@/lib/constants";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { getRandomHeroSuggestionGroups } from "@/lib/hero-suggestions";
 import { isChatPickerModel } from "@/lib/model-studio";
 import { findFallbackOrganization } from "@/lib/organization-fallback";
 import { fetchServerData } from "@/lib/server-api";
@@ -286,6 +287,7 @@ export async function renderPlaygroundShell({
 				selectedProject={selectedProject}
 				initialPrompt={q}
 				enableWebSearch={hints === "search"}
+				heroSuggestions={getRandomHeroSuggestionGroups()}
 			/>
 			{isMember ? null : <LoungeLandingSections />}
 		</>

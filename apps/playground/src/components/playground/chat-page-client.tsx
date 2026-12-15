@@ -74,6 +74,7 @@ import type {
 	ApiProvider,
 	ReasoningEffortOption,
 } from "@/lib/fetch-models";
+import type { HeroSuggestions } from "@/lib/hero-suggestions";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
 import type { UIMessage, ChatOnFinishCallback } from "ai";
 
@@ -294,6 +295,7 @@ interface ChatPageClientProps {
 	selectedProject: Project | null;
 	initialPrompt?: string;
 	enableWebSearch?: boolean;
+	heroSuggestions: HeroSuggestions;
 }
 
 function parseModelSelectorValue(value: string): {
@@ -518,6 +520,7 @@ export default function ChatPageClient({
 	selectedProject,
 	initialPrompt,
 	enableWebSearch = false,
+	heroSuggestions,
 }: ChatPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
 	// In the personal context selectedOrganization is null; billing + top-ups run
@@ -2426,6 +2429,7 @@ export default function ChatPageClient({
 									</div>
 									<div className="flex-1 min-h-0">
 										<ChatUI
+											heroSuggestions={heroSuggestions}
 											messages={messages}
 											supportsImages={supportsImages}
 											supportsAudio={supportsAudio}
@@ -2493,6 +2497,7 @@ export default function ChatPageClient({
 							) : (
 								<div className="flex flex-col min-h-0 w-full">
 									<ChatUI
+										heroSuggestions={heroSuggestions}
 										messages={messages}
 										supportsImages={supportsImages}
 										supportsAudio={supportsAudio}

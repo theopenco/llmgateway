@@ -113,9 +113,9 @@ import { useOrganization } from "@/hooks/useOrganization";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useAppConfig } from "@/lib/config";
 import {
-	heroSuggestionGroups,
-	sampleSuggestions,
+	getRandomHeroSuggestionGroups,
 	type HeroSuggestionGroup,
+	type HeroSuggestions,
 } from "@/lib/hero-suggestions";
 import { getModelImageConfig, GPT_IMAGE_SIZES } from "@/lib/image-gen";
 import { parseImagePartToDataUrl } from "@/lib/image-utils";
@@ -312,18 +312,7 @@ interface ChatUIProps {
 	activeSkills?: Skill[];
 	onSelectSkill?: (skill: Skill) => void;
 	onRemoveSkill?: (skillId: string) => void;
-}
-
-function getRandomHeroSuggestionGroups(): Record<
-	HeroSuggestionGroup,
-	readonly string[]
-> {
-	return {
-		Create: sampleSuggestions(heroSuggestionGroups.Create, 5),
-		Explore: sampleSuggestions(heroSuggestionGroups.Explore, 5),
-		Code: sampleSuggestions(heroSuggestionGroups.Code, 5),
-		"Image gen": sampleSuggestions(heroSuggestionGroups["Image gen"], 5),
-	};
+	heroSuggestions?: HeroSuggestions;
 }
 
 // js-combine-iterations: Extract message parts in a single pass instead of multiple filter() calls
@@ -1191,6 +1180,7 @@ export const ChatUI = ({
 	activeSkills = [],
 	onSelectSkill,
 	onRemoveSkill,
+	heroSuggestions,
 }: ChatUIProps) => {
 	// Which size/quality controls a model exposes lives in getModelImageConfig,
 	// shared with the image playground so both surfaces offer the same options.
@@ -1221,11 +1211,12 @@ export const ChatUI = ({
 
 	const [activeGroup, setActiveGroup] = useState<HeroSuggestionGroup>("Create");
 	const [randomizedHeroSuggestionGroups, setRandomizedHeroSuggestionGroups] =
-		useState<Record<HeroSuggestionGroup, readonly string[]> | null>(null);
-	useEffect(
-		() => setRandomizedHeroSuggestionGroups(getRandomHeroSuggestionGroups()),
-		[],
-	);
+		useState<HeroSuggestions | null>(heroSuggestions ?? null);
+	useEffect(() => {
+		if (!heroSuggestions) {
+			setRandomizedHeroSuggestionGroups(getRandomHeroSuggestionGroups());
+		}
+	}, [heroSuggestions]);
 	// Warm the lazily loaded markdown stack after hydration so the first
 	// assistant message renders without waiting for its chunk.
 	useEffect(() => preloadResponse(), []);
@@ -1666,7 +1657,7 @@ export const ChatUI = ({
 										))}
 									</div>
 								) : null}
-								<AnimatePresence mode="wait">
+								<AnimatePresence mode="wait" initial={false}>
 									{randomizedHeroSuggestionGroups ? (
 										<motion.div
 											key={activeSuggestionGroup}
