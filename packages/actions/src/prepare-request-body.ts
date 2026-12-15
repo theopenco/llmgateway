@@ -3510,10 +3510,13 @@ export async function prepareRequestBody(
 					if (functionTools.length > 0) {
 						// Transform tools from chat completions format to responses API format
 						// Chat Completions treats an unset `strict` as false, the
-						// Responses API as true.
+						// Responses API as true. Only OpenAI and Azure get the default:
+						// carriers on the "openai" transport keep the omission.
+						const strictHost =
+							resolvedProviderMapping?.providerId ?? usedProvider;
 						const defaultStrict =
 							!keepUnsetToolStrict &&
-							(usedProvider === "openai" || usedProvider === "azure")
+							(strictHost === "openai" || strictHost === "azure")
 								? false
 								: undefined;
 						responsesBody.tools = functionTools.map((tool) => {

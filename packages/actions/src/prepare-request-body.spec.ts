@@ -11733,6 +11733,7 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			};
 		} = strictTool,
 		keepUnsetToolStrict = false,
+		resolvedProviderMapping?: Parameters<typeof prepareRequestBody>[36],
 	) {
 		return (await prepareRequestBody(
 			provider,
@@ -11771,7 +11772,7 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			undefined,
 			undefined,
 			undefined,
-			undefined,
+			resolvedProviderMapping,
 			undefined,
 			undefined,
 			undefined,
@@ -11830,6 +11831,23 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			false,
 			unsetStrictTool,
 			true,
+		);
+		expect(body.tools[0]).not.toHaveProperty("strict");
+	});
+
+	test("a carrier on the OpenAI Responses transport leaves strict unset", async () => {
+		const body = await prepare(
+			"openai",
+			"gpt-5",
+			true,
+			false,
+			unsetStrictTool,
+			false,
+			{
+				providerId: "deepseek",
+				externalId: "gpt-5",
+				apiFormat: "openai-responses",
+			} as Parameters<typeof prepareRequestBody>[36],
 		);
 		expect(body.tools[0]).not.toHaveProperty("strict");
 	});
