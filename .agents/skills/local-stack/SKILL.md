@@ -1,6 +1,6 @@
 ---
 name: local-stack
-description: Run an isolated per-worktree LLM Gateway stack — own Postgres, Redis, storage Redis, and app ports — and tear it down safely. Use before running unit tests, starting dev servers, reseeding, or running docker compose in a worktree; when choosing STACK_SUFFIX, port slots, or .envrc; when a port is taken, a local server behaves like another worktree's code, or a relocated frontend fails CORS or login.
+description: Run an isolated per-worktree LLM Gateway stack — own Postgres, Redis, storage Redis, and app ports — and tear it down safely. Use before running unit tests, starting dev servers, reseeding, or running docker compose in a worktree; when choosing STACK_SUFFIX, port slots, or .envrc; when a port is taken, a local server behaves like another worktree's code, or a relocated frontend fails CORS or login; when asked to clean up, close everything, or stop ports and docker.
 ---
 
 # Local stack per worktree
@@ -23,7 +23,7 @@ Pick a slot _N_ (1, 2, 3 …) and offset every port:
 | Redis                | `REDIS_PORT`         | 6379    | 6379 + N × 1000 | 7379   |
 | Storage Redis        | `STORAGE_REDIS_PORT` | 6479    | 6479 + N × 1000 | 7479   |
 | Gateway              | `GATEWAY_PORT`       | 4001    | 4001 + N × 100  | 4101   |
-| Gateway metrics      | `METRICS_PORT`       | 9090    | 9090 + N × 100  | 9190   |
+| Gateway metrics      | `METRICS_PORT`       | 9090    | gateway only    | 9190   |
 | API                  | `API_PORT`           | 4002    | 4002 + N × 100  | 4102   |
 | UI                   | `UI_PORT`            | 3002    | 3002 + N × 100  | 3102   |
 | Playground           | `PLAYGROUND_PORT`    | 3003    | 3003 + N × 100  | 3103   |
@@ -43,7 +43,8 @@ and Node, and Node's `--env-file` never overrides an exported var.
 
 ```bash
 # --- isolated stack: worktree "tel-aviv", slot 1 ---
-export STACK_SUFFIX=-tel-aviv      # compose project + container name suffix (include the separator)
+export STACK_SUFFIX=-tel-aviv      # container name suffix (include the separator)
+export COMPOSE_PROJECT_NAME=llmgateway${STACK_SUFFIX}   # required: Compose v2.7 ignores ${STACK_SUFFIX} in name:
 export POSTGRES_PORT=5532
 export REDIS_PORT=7379
 export STORAGE_REDIS_PORT=7479
@@ -52,7 +53,6 @@ export DATABASE_URL=postgres://postgres:pw@localhost:5532/db
 export TEST_DATABASE_URL=postgres://postgres:pw@localhost:5532/test
 
 export GATEWAY_PORT=4101
-export METRICS_PORT=9190
 export API_PORT=4102
 export UI_PORT=3102
 export PLAYGROUND_PORT=3103
@@ -78,16 +78,42 @@ with `set -a && source .envrc && set +a`.
 
 ## Start
 
+In a fresh worktree run `pnpm install` first, with the pinned pnpm
+(`packageManager` in `package.json`).
+
 ```bash
-docker compose up -d          # project llmgateway-tel-aviv, containers postgres-tel-aviv, …
+docker compose -p "llmgateway${STACK_SUFFIX}" ps      # must list only your containers, or none
+docker compose -p "llmgateway${STACK_SUFFIX}" up -d   # containers postgres-tel-aviv, …
 pnpm wait-for-services
-pnpm push-test
-pnpm push-dev
-pnpm seed
+pnpm push-test     # test database, for pnpm test:unit
+pnpm push-dev      # dev database, for dev servers
+pnpm seed          # dev database
 ```
 
-`pnpm setup` does all of this after a `down -v`; run it only with
-`STACK_SUFFIX` set.
+`pnpm setup` (and `pnpm setup:db`) runs a bare `docker compose down -v` first,
+deleting every Postgres and Redis volume in the compose project. Run it only
+with `COMPOSE_PROJECT_NAME` exported for your own stack.
+
+Before any `push-*`, `seed` or test command, confirm your containers own the
+ports. If `docker ps` shows a port held by a container whose name lacks your
+`STACK_SUFFIX`, move to another slot; never stop or reuse that container.
+A `push-dev` or `seed` against another worktree's Postgres silently destroys
+its data.
+
+If `up` fails with `all predefined address pools have been fully subnetted`,
+pin this worktree's subnet instead of pruning networks other worktrees use:
+
+```yaml
+# docker-compose-override-<worktree>.yml (gitignored)
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.99.<slot>.0/24
+```
+
+Pass `-f docker-compose.yml -f docker-compose-override-<worktree>.yml` on every
+compose command for the worktree, including `down`.
 
 Turbo's strict env mode drops the undeclared port and `DATABASE_URL` vars, so
 start dev servers with `pnpm exec turbo run dev --env-mode=loose` and confirm
@@ -105,10 +131,10 @@ the startup logs show your ports. To relocate one service, run it directly:
 
 ## How the wiring works
 
-- **Docker**: `docker-compose.yml` derives the project name (`llmgateway${STACK_SUFFIX}`) and each `container_name` from `STACK_SUFFIX`, so `down -v` and `pnpm setup` touch only your project. Address containers with `docker compose exec postgres …`, not `docker exec postgres …`.
+- **Docker**: each `container_name` interpolates `STACK_SUFFIX`, but the top-level `name: llmgateway${STACK_SUFFIX:-}` does not on Compose v2.7 (`docker compose version`): `docker compose config` prints `name: llmgatewaystack_suffix-`, so every stack started without `-p` lands in that one project and a bare `down -v` wipes them all. Always pass `-p "llmgateway${STACK_SUFFIX}"` or export `COMPOSE_PROJECT_NAME`. The default shared stack is project `llmgateway`. Address containers with `docker compose -p … exec postgres …`, not `docker exec postgres …`.
 - **Databases**: apps read `DATABASE_URL`; tests read `TEST_DATABASE_URL`, falling back to `DATABASE_URL`, then `postgres://postgres:pw@localhost:5432/test`. Set both: `TEST_DATABASE_URL` keeps `pnpm test:unit` off the dev database, and `pnpm push-test` pushes to it.
 - **Redis**: `packages/cache` reads `REDIS_HOST`/`REDIS_PORT` and `STORAGE_REDIS_HOST`/`STORAGE_REDIS_PORT`. Any `STORAGE_REDIS_*` var enables the separate storage instance, so always set `STORAGE_REDIS_PORT`.
-- **Service ports**: gateway and api fall back to `PORT`; use `GATEWAY_PORT` and `API_PORT` instead and leave `PORT` unset. A second gateway needs `METRICS_PORT`. The Next.js `dev` scripts read `UI_PORT`/`PLAYGROUND_PORT`/`CODE_PORT`/`DOCS_PORT`/`ADMIN_PORT`.
+- **Service ports**: gateway and api fall back to `PORT`; use `GATEWAY_PORT` and `API_PORT` instead and leave `PORT` unset. Set `METRICS_PORT` only on the gateway process (it defaults to 9090, so a second gateway needs it); api and worker start their own metrics server whenever it is set. The Next.js `dev` scripts read `UI_PORT`/`PLAYGROUND_PORT`/`CODE_PORT`/`DOCS_PORT`/`ADMIN_PORT`.
 - **Auth + CORS**: the API reads `ORIGIN_URLS` (CORS and better-auth trusted origins) and `UI_URL`. Add every relocated frontend's origin to `ORIGIN_URLS`. The session cookie is host-only for `localhost`, so login works across ports.
 - **Frontends → backends**: frontends read `API_URL` and `GATEWAY_URL` server-side in `apps/*/src/lib/config-server.ts`.
 
@@ -117,11 +143,15 @@ the startup logs show your ports. To relocate one service, run it directly:
 Tear down a stack you started in this session once the work is finished:
 
 ```bash
-set -a && source .envrc && set +a
-echo "llmgateway${STACK_SUFFIX}"   # must print your project, not plain "llmgateway"
-docker compose down -v
+scripts/dev-reset.sh --dry-run    # then without --dry-run
 ```
 
-Leave the default shared stack (no `STACK_SUFFIX`) and any stack you did not
-start running: it is the user's development database, and `-v` destroys its
-volumes.
+It stops only this worktree's dev servers and runs `docker compose -p
+"llmgateway${STACK_SUFFIX}" down`, refusing when that project's containers were
+started from another worktree. `--volumes` adds `-v`, `--worktrees` removes
+clean, idle worktrees with a merged PR, `--main` checks out and pulls main
+(`--help`).
+
+Leave the default shared stack (no `STACK_SUFFIX`, project `llmgateway`) and
+any stack you did not start running: it is the user's development database,
+and `-v` destroys its volumes. The script refuses it without `--default`.

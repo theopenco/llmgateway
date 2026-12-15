@@ -348,6 +348,16 @@ export const responsesRequestSchema = z
 		prompt: promptReferenceSchema,
 		instructions: z.string().optional(),
 		previous_response_id: z.string().optional(),
+		// The conversation this response belongs to, as an id or `{ id }`.
+		conversation: z
+			.union([z.string().min(1), z.object({ id: z.string().min(1) })])
+			.nullable()
+			.optional()
+			.transform((val) =>
+				val === null || val === undefined
+					? undefined
+					: { id: typeof val === "string" ? val : val.id },
+			),
 		stream: z.boolean().optional().default(false),
 		prompt_cache_key: z
 			.string()
@@ -473,6 +483,13 @@ export const responsesRequestSchema = z
 			.transform((val) => (val === null ? undefined : val)),
 		text: z.record(z.string(), z.any()).optional(),
 		store: z.boolean().optional(),
+		// Run the request asynchronously; the reply is a queued response to
+		// poll with GET /v1/responses/:id. Requires store.
+		background: z
+			.boolean()
+			.nullable()
+			.optional()
+			.transform((val) => (val === null ? undefined : val)),
 		// Additional output data to include. Only "reasoning.encrypted_content" has
 		// gateway-level behavior (returns encrypted reasoning payloads on reasoning
 		// output items so they can be replayed statelessly); other values are
@@ -553,3 +570,30 @@ export const compactRequestSchema = z.object({
 });
 
 export type CompactRequest = z.infer<typeof compactRequestSchema>;
+
+// OpenAI's limits on metadata and on the items one request may add.
+const conversationMetadataSchema = z
+	.record(z.string().max(64), z.string().max(512))
+	.refine((metadata) => Object.keys(metadata).length <= 16, {
+		message: "At most 16 metadata keys",
+	});
+const conversationItemsSchema = z.array(inputItemSchema).max(20);
+
+export const conversationCreateSchema = z.object({
+	items: conversationItemsSchema
+		.nullable()
+		.optional()
+		.transform((val) => val ?? []),
+	metadata: conversationMetadataSchema
+		.nullable()
+		.optional()
+		.transform((val) => val ?? {}),
+});
+
+export const conversationUpdateSchema = z.object({
+	metadata: conversationMetadataSchema,
+});
+
+export const conversationItemsCreateSchema = z.object({
+	items: conversationItemsSchema.min(1),
+});

@@ -1,10 +1,13 @@
 import { HTTPException } from "hono/http-exception";
 
+import { isTrackedKeyHealthy } from "@/lib/api-key-health.js";
 import {
 	findManagedProviderKey,
 	hasManagedProviderCredential,
 	listManagedProviderKeyCandidates,
 	listManagedProviderKeys,
+	managedKeySupersedesEnvironment,
+	narrowManagedKeysToVariant,
 } from "@/lib/cached-queries.js";
 import {
 	getRateLimitedProviderKeys,
@@ -68,17 +71,19 @@ export async function hasServiceTierEligiblePlatformCredential(
 	organizationId: string | undefined,
 ): Promise<boolean> {
 	const managedKeys = await listManagedProviderKeys(provider, organizationId);
-	if (managedKeys.length === 0) {
-		return hasServiceTierEligibleEnvCredential(provider, variant);
+	if (
+		narrowManagedKeysToVariant(managedKeys, variant).some(
+			providerKeySupportsServiceTier,
+		)
+	) {
+		return true;
 	}
-	const variantMatches = managedKeys.filter(
-		(key) => key.variant === (variant ?? "default"),
+	// The env vars count only when no managed credential supersedes them, which
+	// includes dedicated credentials that fall back to an env-only shared fleet.
+	return (
+		!managedKeys.some(managedKeySupersedesEnvironment) &&
+		hasServiceTierEligibleEnvCredential(provider, variant)
 	);
-	const byVariant =
-		variantMatches.length > 0
-			? variantMatches
-			: managedKeys.filter((key) => key.variant === "default");
-	return byVariant.some(providerKeySupportsServiceTier);
 }
 
 export interface ResolvePlatformCredentialOptions {
@@ -94,8 +99,9 @@ export interface ResolvePlatformCredentialOptions {
 	variant: EnvVarVariant | undefined;
 	/**
 	 * Organization the request bills. Its dedicated managed credentials, when it
-	 * has any for the provider, are the only ones it may use; undefined (an
-	 * internal call) selects from the shared fleet only.
+	 * has any for the provider, are the only ones it may use unless they all
+	 * have `dedicatedFallback` (then the shared fleet, or the env vars, follows
+	 * them); undefined (an internal call) selects from the shared fleet only.
 	 */
 	organizationId: string | undefined;
 	region: string | undefined;
@@ -161,6 +167,19 @@ export async function resolvePlatformCredential(
 	});
 
 	if (managedKey) {
+		// An unhealthy dedicated key that falls back to an env-only shared fleet
+		// is only the last resort: try the env vars first, and keep the key when
+		// none of them can serve the request.
+		if (
+			!isTrackedKeyHealthy(managedKey.id, options.selectionScope) &&
+			!(await hasManagedProviderCredential(provider, options.organizationId))
+		) {
+			try {
+				return resolveEnvCredential(provider, options);
+			} catch {
+				// No eligible env credential; fall through to the dedicated key.
+			}
+		}
 		return {
 			managedKey,
 			token: readProviderKey(managedKey),
@@ -217,25 +236,7 @@ export async function resolvePlatformCredential(
 		});
 	}
 
-	const excludedIndices = options.requiresServiceTier
-		? new Set([
-				...(options.excludedEnvIndices ?? []),
-				...getServiceTierIneligibleEnvIndices(provider, options.variant),
-			])
-		: options.excludedEnvIndices;
-
-	const envResult = getProviderEnv(provider, {
-		selectionScope: options.selectionScope,
-		excludedIndices,
-		variant: options.variant,
-	});
-
-	return {
-		managedKey: undefined,
-		token: envResult.token,
-		configIndex: envResult.configIndex,
-		envVarName: envResult.envVarName,
-	};
+	return resolveEnvCredential(provider, options);
 }
 
 /**
@@ -337,4 +338,30 @@ export function getAzureUpstreamModel(
 		? credential.providerKey.options
 		: managedCredentialOptions(credential.managedKey);
 	return options?.azure_deployment_name || externalId;
+}
+
+/** The provider's `LLM_*` env credential for the request. Throws when none remains. */
+function resolveEnvCredential(
+	provider: Provider,
+	options: ResolvePlatformCredentialOptions,
+): PlatformCredential {
+	const excludedIndices = options.requiresServiceTier
+		? new Set([
+				...(options.excludedEnvIndices ?? []),
+				...getServiceTierIneligibleEnvIndices(provider, options.variant),
+			])
+		: options.excludedEnvIndices;
+
+	const envResult = getProviderEnv(provider, {
+		selectionScope: options.selectionScope,
+		excludedIndices,
+		variant: options.variant,
+	});
+
+	return {
+		managedKey: undefined,
+		token: envResult.token,
+		configIndex: envResult.configIndex,
+		envVarName: envResult.envVarName,
+	};
 }

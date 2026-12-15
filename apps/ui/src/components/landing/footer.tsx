@@ -3,6 +3,7 @@ import Link from "next/link";
 
 import Newsletter from "@/components/landing/newsletter";
 import { getConfig } from "@/lib/config-server";
+import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
 import { XIcon } from "@/lib/icons/XIcon";
 import { listedProviders } from "@/lib/providers-catalog";
 
@@ -169,6 +170,14 @@ export default function Footer() {
 								</li>
 								<li>
 									<Link
+										href="/state-of-ai/2026"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+									>
+										State of AI 2026
+									</Link>
+								</li>
+								<li>
+									<Link
 										href="/state-of-llm-usage"
 										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
 									>
@@ -238,6 +247,17 @@ export default function Footer() {
 										Enterprise
 									</Link>
 								</li>
+								{isEuEndpointEnabled() && (
+									<li>
+										<Link
+											href="/eu"
+											className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+											prefetch={true}
+										>
+											EU data residency
+										</Link>
+									</li>
+								)}
 							</ul>
 						</div>
 
@@ -861,6 +881,15 @@ export default function Footer() {
 										prefetch={true}
 									>
 										Open Source
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/models/eu"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+										prefetch={true}
+									>
+										EU-hosted
 									</Link>
 								</li>
 							</ul>

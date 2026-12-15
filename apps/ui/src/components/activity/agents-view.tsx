@@ -786,7 +786,7 @@ function AgentDetail({
 		{
 			refetchOnWindowFocus: false,
 			staleTime: 5 * 60 * 1000,
-			initialPageParam: undefined,
+			initialPageParam: "",
 			getNextPageParam: (lastPage) => {
 				return lastPage?.pagination?.hasMore
 					? lastPage.pagination.nextCursor
@@ -1040,7 +1040,7 @@ function EmptyState() {
 			</h3>
 			<p className="text-sm text-muted-foreground max-w-sm text-center mb-6">
 				Activity appears when coding agents like DevPass Code, Claude Code,
-				OpenCode, Cursor, or Cline make API requests through the gateway.
+				OpenCode, Grok Build, or Cline make API requests through the gateway.
 			</p>
 			<div className="flex flex-wrap items-center justify-center gap-4">
 				{AGENTS.slice(0, 5).map((agent) => (

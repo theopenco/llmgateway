@@ -43,7 +43,7 @@ Every requirement is **fail-closed**: a provider passes only if its published da
 
 Some models retain data on a provider that is otherwise zero-retention, for example models that require AWS human review on Bedrock. The data policy is checked per model, so **Zero data retention (ZDR)** routes those models only to providers that meet it for that model, even when the provider passes in the **Provider Impact** preview.
 
-Before enabling **Zero data retention (ZDR)**, set the organization's data retention to **Metadata Only** and disable response caching in every project. While ZDR is active, **Retain All Data** and project response caching are unavailable, gateway response caching is bypassed, provider prompt-cache markers are stripped, Responses API requests must set `store: false`, and asynchronous video generation is unavailable because video jobs require temporary output storage. Disable ZDR before turning payload retention or caching back on. ZDR is a separate Enterprise compliance policy and is unchanged by the Enterprise requirement for **Retain All Data** itself. ZDR does not stop the gateway content filter from keeping an encrypted copy of requests flagged for child safety; see [Flagged Content](/features/data-retention#flagged-content).
+Before enabling **Zero data retention (ZDR)**, set the organization's data retention to **Metadata Only**, disable response caching in every project, and turn off [shared sessions](/features/shared-sessions) in every project. While ZDR is active, **Retain All Data** and project response caching are unavailable, gateway response caching is bypassed, provider prompt-cache markers are stripped, Responses API requests must set `store: false`, shared sessions cannot be turned on, and asynchronous video generation is unavailable because video jobs require temporary output storage. Disable ZDR before turning payload retention or caching back on. ZDR is a separate Enterprise compliance policy and is unchanged by the Enterprise requirement for **Retain All Data** itself. ZDR does not stop the gateway content filter from keeping an encrypted copy of requests flagged for child safety; see [Flagged Content](/features/data-retention#flagged-content).
 
 Existing policies that use the deprecated **No prompt logging** rule continue to enforce their original provider-routing behavior. The legacy rule is no longer available for new configuration and does not enable the gateway-level ZDR controls described above.
 
@@ -58,6 +58,8 @@ Beyond certifications, you can restrict routing by the country a provider is hea
 The selector only offers countries that are referenced by a catalogue provider or active Airside profile — browse the [providers directory](https://llmgateway.io/providers) to see the current set and each provider's headquarters. Selecting no country applies no location restriction. The country filter is also fail-closed: when at least one country is selected, a provider whose headquarters is unknown is treated as non-compliant.
 
 The country filter composes with the certification and data-policy requirements above — a provider must satisfy all active requirements to be allowed.
+
+A provider's headquarters is not where its models run: a provider headquartered in one country can serve a model from data centers in another. To keep inference in EU regions, send requests to the [EU endpoint](/features/eu-endpoint) instead.
 
 ## Provider & model restrictions
 
@@ -242,6 +244,7 @@ Project-scoped **developer** members cannot see the policy itself, but they can 
 - [Notifications](/features/notifications) — per-user in-app and email delivery preferences, including compliance alerts.
 - [Org Models Directory](/features/models-directory) — see per-model eligibility under the active policy in the dashboard.
 - [Data Retention](/features/data-retention) — control whether request and response payloads are stored (Retain All Data is Enterprise only).
+- [EU Endpoint](/features/eu-endpoint) — process prompts and responses in the EU and run models in EU regions.
 - [Guardrails](/features/guardrails) — detect and block harmful or sensitive content.
 
 ## Get Started

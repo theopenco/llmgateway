@@ -16,12 +16,13 @@ export const BATCH_SOURCE = "llmgateway-batch";
 export const BATCH_MAX_STORED_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 /**
- * `error.code` values the gateway returns when an API key or team member
- * reached a spend limit. The batch worker waits for these to reset instead of
- * failing the batch.
+ * `error.code` values the gateway returns when an API key, team member or
+ * project reached a spend limit. The batch worker waits for these to reset
+ * instead of failing the batch.
  */
 export const API_KEY_USAGE_LIMIT_ERROR_CODE = "api_key_usage_limit_exceeded";
 export const MEMBER_BUDGET_EXCEEDED_ERROR_CODE = "member_budget_exceeded";
+export const PROJECT_USAGE_LIMIT_ERROR_CODE = "project_usage_limit_exceeded";
 
 const MAX_REPORTED_ERRORS = 100;
 const MAX_CUSTOM_ID_LENGTH = 512;

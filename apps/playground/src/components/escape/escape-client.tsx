@@ -12,7 +12,6 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -33,6 +32,7 @@ import {
 } from "@/lib/model-preferences";
 import { cn } from "@/lib/utils";
 
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 import {
 	createGame,
 	ESCAPE_LEVELS,

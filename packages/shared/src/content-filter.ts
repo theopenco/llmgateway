@@ -163,22 +163,89 @@ export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;
 export const DEFAULT_CONTENT_FILTER_SETTINGS: ContentFilterSettings =
 	contentFilterSettingsSchema.parse({});
 
-/** Parse the stored JSON value; missing or invalid input yields the defaults. */
-export function parseContentFilterSettings(
+function safeParseContentFilterSettings(
 	value: string | null | undefined,
-): ContentFilterSettings {
+): ContentFilterSettings | null {
 	if (!value) {
-		return DEFAULT_CONTENT_FILTER_SETTINGS;
+		return null;
 	}
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(value);
 	} catch {
-		return DEFAULT_CONTENT_FILTER_SETTINGS;
+		return null;
 	}
 	const result = contentFilterSettingsSchema.safeParse(parsed);
-	return result.success ? result.data : DEFAULT_CONTENT_FILTER_SETTINGS;
+	return result.success ? result.data : null;
 }
+
+/** Parse the stored JSON value; missing or invalid input yields the defaults. */
+export function parseContentFilterSettings(
+	value: string | null | undefined,
+): ContentFilterSettings {
+	return (
+		safeParseContentFilterSettings(value) ?? DEFAULT_CONTENT_FILTER_SETTINGS
+	);
+}
+
+/** `system_setting` row holding the EU gateway's content filter settings. */
+export const EU_CONTENT_FILTER_SETTING_ID = "content_filter_eu";
+
+/**
+ * EU gateway settings: only the self-hosted classifier in the EU cluster runs.
+ * No shadows, no image delegation (images would go to OpenAI) and no flagged
+ * payload copies (stored in the US database).
+ */
+export function toEuContentFilterSettings(
+	settings: ContentFilterSettings,
+): ContentFilterSettings {
+	return {
+		...settings,
+		classifier: "internal",
+		shadowClassifiers: [],
+		moderateImages: false,
+		preserveFlaggedPayloads: false,
+		preserveFlaggedPayloadsEnterprise: false,
+	};
+}
+
+/** EU defaults: off until an admin enables it. */
+export const DEFAULT_EU_CONTENT_FILTER_SETTINGS: ContentFilterSettings =
+	toEuContentFilterSettings({
+		...DEFAULT_CONTENT_FILTER_SETTINGS,
+		enabled: false,
+	});
+
+/** Parse the stored EU value, always normalized; missing or invalid is off. */
+export function parseEuContentFilterSettings(
+	value: string | null | undefined,
+): ContentFilterSettings {
+	const parsed = safeParseContentFilterSettings(value);
+	return parsed
+		? toEuContentFilterSettings(parsed)
+		: DEFAULT_EU_CONTENT_FILTER_SETTINGS;
+}
+
+/** Fields the EU settings expose; the rest are fixed by `toEuContentFilterSettings`. */
+export const euContentFilterSettingsInputSchema = z
+	.object({
+		enabled: z.boolean(),
+		providerIds: z.array(z.string()),
+		sampleRatePercent: z.number().min(0).max(100),
+		enforce: z.boolean(),
+		enforceProviderIds: z.array(z.string()),
+		enforceSampleRatePercent: z.number().min(0).max(100),
+		devPassEnforceProviderIds: z.array(z.string()),
+		enforceEnterprise: z.boolean(),
+		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
+		moderateEmbeddings: z.boolean(),
+		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+	})
+	.partial();
+
+export type EuContentFilterSettingsInput = z.infer<
+	typeof euContentFilterSettingsInputSchema
+>;
 
 export const GATEWAY_CONTENT_FILTER_MESSAGE =
 	"This request was blocked by LLM Gateway's content filter. This is the gateway's own filter, not the model provider's. Please contact LLM Gateway support at contact@llmgateway.io to make sure your requests do not violate the Terms of Use; support can review your use case and help you get unblocked.";

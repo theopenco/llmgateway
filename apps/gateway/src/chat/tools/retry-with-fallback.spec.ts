@@ -523,6 +523,35 @@ describe("selectNextProvider", () => {
 		).toMatchObject({ providerId: "openai", region: "a" });
 	});
 
+	it("resolves a regional score against a region-less root mapping", () => {
+		const candidates = [
+			{ providerId: "anthropic", externalId: "claude" },
+			{
+				providerId: "vertex-anthropic",
+				externalId: "claude-v",
+				regions: [{ id: "global" }, { id: "eu" }],
+			},
+		];
+		const scores = [
+			{ providerId: "anthropic", score: 0 },
+			{ providerId: "vertex-anthropic", region: "global", score: 1 },
+		];
+		expect(
+			selectNextProvider(scores, new Set(["anthropic"]), candidates),
+		).toEqual({
+			providerId: "vertex-anthropic",
+			externalId: "claude-v",
+			region: "global",
+		});
+		expect(
+			selectNextProvider(
+				[{ providerId: "vertex-anthropic", region: "us", score: 1 }],
+				new Set(),
+				candidates,
+			),
+		).toBeNull();
+	});
+
 	it("returns null when all providers have failed", () => {
 		const providerScores = [
 			{ providerId: "openai", score: 0.5 },

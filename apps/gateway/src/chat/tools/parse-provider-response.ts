@@ -1,8 +1,10 @@
-import { imageFormatFromBase64, imageMimeType } from "@/lib/image-format.js";
+import { failedChoiceReason } from "@/lib/upstream-finish-reason.js";
 
 import {
 	billedServerToolUseCount,
 	fromConverseReasoningContent,
+	imageFormatFromBase64,
+	imageMimeType,
 	pairedServerToolBlocks,
 	sealAnthropicThinkingBlock,
 	toAnthropicReasoningDetail,
@@ -126,6 +128,12 @@ export function parseProviderResponse(
 	}> | null = null;
 	let reasoningContext: string | null = null;
 	let finishReason = null;
+	const failedChoice =
+		json.object === "image.chat.completion.chunk"
+			? null
+			: failedChoiceReason(json.choices);
+	const rawFinishReason: unknown =
+		failedChoice ?? json.choices?.[0]?.finish_reason;
 	let promptTokens = null;
 	let completionTokens = null;
 	let totalTokens = null;
@@ -271,7 +279,7 @@ export function parseProviderResponse(
 				// (getUnifiedFinishReason maps it to content_filter for the log).
 				finishReason = "refusal";
 			} else {
-				finishReason = "stop"; // default fallback
+				finishReason = stopReason ? "stop" : null;
 			}
 
 			// Extract usage tokens (including cached tokens for prompt caching)
@@ -1273,17 +1281,11 @@ export function parseProviderResponse(
 					}
 				}
 
-				// Extract message content. With multiple phased messages, join
-				// them so nothing is dropped from the chat-completions surface.
-				if (allMessageOutputs.length > 1) {
-					content =
-						allMessageOutputs
-							.map((m: { text: string }) => m.text)
-							.filter(Boolean)
-							.join("\n\n") || content;
-				} else if (messageOutput?.content?.[0]?.text) {
-					content = messageOutput.content[0].text;
-				}
+				content =
+					allMessageOutputs
+						.map((message) => message.text)
+						.filter(Boolean)
+						.join("\n\n") || content;
 
 				// Preserve the per-item structure whenever position matters —
 				// multiple messages, or any message alongside function calls
@@ -1695,7 +1697,10 @@ export function parseProviderResponse(
 		messageBeforeToolCalls,
 		messageItems,
 		reasoningContext,
-		finishReason,
+		finishReason: failedChoice ? "upstream_error" : finishReason,
+		firstChoiceFinishReason: finishReason,
+		rawFinishReason:
+			typeof rawFinishReason === "string" ? rawFinishReason : finishReason,
 		promptTokens,
 		completionTokens,
 		totalTokens,

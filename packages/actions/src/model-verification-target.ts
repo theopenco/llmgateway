@@ -40,6 +40,7 @@ export interface VerificationTargetInput {
 	audio?: boolean | null;
 	tools?: boolean | null;
 	supportedToolChoices?: ToolChoiceMode[] | null;
+	requiresBase64Images?: boolean | null;
 	jsonOutput?: boolean | null;
 	jsonOutputSchema?: boolean | null;
 	reasoning?: boolean | null;
@@ -66,6 +67,7 @@ export function buildVerificationTarget(
 		audio: input.audio ?? false,
 		tools: input.tools ?? false,
 		supportedToolChoices: input.supportedToolChoices ?? null,
+		requiresBase64Images: input.requiresBase64Images ?? false,
 		jsonOutput: input.jsonOutput ?? false,
 		jsonOutputSchema: input.jsonOutputSchema ?? false,
 		reasoning: input.reasoning ?? false,
@@ -90,6 +92,7 @@ export function buildVerificationTarget(
 		audio: false,
 		tools: false,
 		supportedToolChoices: null,
+		requiresBase64Images: false,
 		jsonOutput: false,
 		jsonOutputSchema: false,
 		reasoning: false,
@@ -146,6 +149,8 @@ export function mappingTarget(
 			catalogueMapping?.supportedToolChoices ??
 			mapping.supportedToolChoices ??
 			null,
+		requiresBase64Images:
+			catalogueMapping?.requiresBase64Images ?? mapping.requiresBase64Images,
 		jsonOutput: mapping.jsonOutput,
 		jsonOutputSchema: mapping.jsonOutputSchema,
 		reasoning: mapping.reasoning,

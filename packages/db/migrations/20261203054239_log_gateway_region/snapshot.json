@@ -1,0 +1,81 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "f87f5f70-be8d-4652-a331-3e1d2a7cdcd4",
+  "prevIds": [
+    "d55f3d61-16bd-4d00-bc1c-6ca010e70cc4"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "log",
+        "gateway_region"
+      ],
+      "writes": [
+        "s|col|public.log.gateway_region",
+        "n|col|public.log.gateway_region",
+        "e|col|public.log.gateway_region"
+      ],
+      "reads": [
+        "n|tbl|public.log",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "log",
+        "inference_location"
+      ],
+      "writes": [
+        "s|col|public.log.inference_location",
+        "n|col|public.log.inference_location",
+        "e|col|public.log.inference_location"
+      ],
+      "reads": [
+        "n|tbl|public.log",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log",
+        "name": "gateway_region",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log",
+        "name": "inference_location",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

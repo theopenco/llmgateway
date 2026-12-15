@@ -2,7 +2,14 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import {
+	assertApiKeyExpiryChangeAllowed,
+	assertApiKeyReactivationAllowed,
+	isApiKeyLifetimeCompliant,
+	resolveNewApiKeyExpiry,
+} from "@/lib/api-key-lifetime.js";
 import { readApiKeyMask } from "@/lib/api-key-mask.js";
+import { generateApiKeyToken, rollApiKey } from "@/lib/api-key-roll.js";
 import {
 	apiKeyUsagePeriods,
 	apiKeyUsagePeriodWindow,
@@ -56,18 +63,110 @@ import {
 	type InferSelectModel,
 	type MemberBudgetOwner,
 	inArray,
+	isNull,
 	ne,
+	sql,
+	type SQL,
 } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
 import { maskToken } from "@llmgateway/shared/mask-token";
 import {
+	apiKeyDeactivatorRole,
 	canManageProject,
+	canReactivateApiKey,
 	isOrganizationAdmin,
+	type ApiKeyDeactivatorRole,
 } from "@llmgateway/shared/organization-roles";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderCompliancePolicy } from "@llmgateway/models";
+
+/**
+ * Error for a status-guarded key write that matched no row: 409 when the key
+ * still exists (another request changed its status), else 404.
+ */
+export async function apiKeyChangedOrMissingError(
+	id: string,
+): Promise<HTTPException> {
+	const current = await db.query.apiKey.findFirst({
+		where: { id: { eq: id }, status: { ne: "deleted" } },
+		columns: { id: true },
+	});
+	return current
+		? new HTTPException(409, {
+				message:
+					"The API key was changed by another request. Reload it and try again.",
+			})
+		: new HTTPException(404, { message: "API key not found" });
+}
+
+/**
+ * Write condition for an activation validated against a key snapshot: the
+ * status, and the expiry when the request keeps it, must still match so a
+ * concurrent change cannot slip past the expiry and lifetime checks.
+ */
+export function apiKeyActivationGuard(
+	snapshot: { status: string | null; expiresAt: Date | null },
+	keepsExpiry: boolean,
+): SQL | undefined {
+	const expiryColumn = tables.apiKey.expiresAt;
+	return and(
+		snapshot.status
+			? sql`${tables.apiKey.status} = ${snapshot.status}`
+			: undefined,
+		keepsExpiry
+			? snapshot.expiresAt
+				? sql`date_trunc('milliseconds', ${expiryColumn}) = ${snapshot.expiresAt.toISOString()}::timestamp`
+				: isNull(expiryColumn)
+			: undefined,
+	);
+}
+
+/**
+ * Write condition for a reactivation by a member with deactivation authority
+ * `actor`: the key's recorded deactivation must not outrank it at write time,
+ * so a concurrent admin deactivation is never overridden.
+ */
+export function apiKeyReactivationRoleGuard(
+	actor: ApiKeyDeactivatorRole | null,
+): SQL | undefined {
+	const column = tables.apiKey.deactivatedByRole;
+	switch (actor) {
+		case "admin":
+			return undefined;
+		case "project_admin":
+			return sql`${column} IS DISTINCT FROM 'admin'`;
+		case null:
+			return isNull(column);
+	}
+}
+
+/**
+ * Recorded deactivation for a write by `actor`, computed at write time so a
+ * concurrent stronger deactivation is never weakened.
+ */
+export function apiKeyDeactivationRoleValue(
+	actor: ApiKeyDeactivatorRole | null,
+): SQL {
+	const column = tables.apiKey.deactivatedByRole;
+	switch (actor) {
+		case "admin":
+			return sql`'admin'`;
+		case "project_admin":
+			return sql`CASE WHEN ${column} = 'admin' THEN 'admin' ELSE 'project_admin' END`;
+		case null:
+			return sql`${column}`;
+	}
+}
+
+function adminDeactivatedMessage(
+	deactivatedByRole: ApiKeyDeactivatorRole | null,
+): string {
+	return deactivatedByRole === "admin"
+		? "An organization admin deactivated this API key. Only an organization owner or admin can reactivate it."
+		: "A project admin deactivated this API key. Only a project admin or organization owner or admin can reactivate it.";
+}
 
 export const keysApi = new OpenAPIHono<ServerTypes>();
 
@@ -364,6 +463,10 @@ const apiKeySchema = z.object({
 	description: z.string(),
 	kind: z.enum(["regular", "playground"]),
 	status: z.enum(["active", "inactive", "deleted"]).nullable(),
+	deactivatedByRole: z.enum(["admin", "project_admin"]).nullable().openapi({
+		description:
+			"Set while an organization owner/admin ('admin') or project admin ('project_admin') holds the key deactivated; only that role or higher can reactivate it.",
+	}),
 	usageLimit: z.string().nullable(),
 	usage: z.string(),
 	periodUsageLimit: z.string().nullable(),
@@ -421,7 +524,7 @@ const createApiKeyFieldsSchema = z.object({
 	usageLimit: createNullableLimitSchema("Usage limit").optional().default(null),
 	expiresAt: z.string().datetime().nullable().optional().default(null).openapi({
 		description:
-			"ISO 8601 timestamp when the key expires (TTL). The worker disables the key once this time passes; the gateway also rejects it immediately. Omit or null for a key that never expires.",
+			"ISO 8601 timestamp when the key expires (TTL). The worker disables the key once this time passes; the gateway also rejects it immediately. Omit or null for a key that never expires; when the organization sets a maximum key lifetime, omitting it defaults to that maximum and a later date is rejected.",
 	}),
 	providerCompliancePolicy: providerCompliancePolicySchema
 		.nullable()
@@ -457,6 +560,10 @@ const listedApiKeySchema = apiKeySchema.omit({ token: true }).extend({
 	}),
 	lastUsedAt: z.date().nullable().openapi({
 		description: "Start of the latest hour in which the key served a request.",
+	}),
+	exceedsMaxLifetime: z.boolean().openapi({
+		description:
+			"True when the organization sets a maximum key lifetime and this key expires later than it allows, or never. Such keys keep working; give them a compliant expiry.",
 	}),
 });
 
@@ -502,7 +609,7 @@ const updateApiKeyStatusSchema = z.object({
 		}),
 	expiresAt: z.string().datetime().nullable().optional().openapi({
 		description:
-			"ISO 8601 timestamp when the key expires (TTL). Required to reactivate a key whose TTL has already passed; pass null to remove the TTL. Omit to leave the existing expiry unchanged.",
+			"ISO 8601 timestamp when the key expires (TTL). Required to reactivate a key whose TTL has already passed; pass null to remove the TTL. Omit to leave the existing expiry unchanged. Under an organization maximum key lifetime, the expiry cannot be removed or set beyond that maximum, and reactivation requires a compliant expiry.",
 	}),
 	description: z.string().trim().min(1).max(255).optional().openapi({
 		description: "New display name for the API key. Omit to leave unchanged.",
@@ -1161,16 +1268,10 @@ export async function createApiKeyForProject(
 		periodUsageDurationUnit,
 	} = input;
 
-	const expiresAt =
+	const requestedExpiresAt =
 		input.expiresAt === undefined || input.expiresAt === null
 			? null
 			: new Date(input.expiresAt);
-
-	if (expiresAt && expiresAt.getTime() <= Date.now()) {
-		throw new HTTPException(400, {
-			message: "Expiration date must be in the future.",
-		});
-	}
 
 	if (!options.skipAccessCheck) {
 		const projectIds = await getUserProjectIds(userId);
@@ -1200,6 +1301,10 @@ export async function createApiKeyForProject(
 	}
 
 	assertOrgAllowsManualApiKeys(project.organization);
+	const expiresAt = resolveNewApiKeyExpiry(
+		project.organization,
+		requestedExpiresAt,
+	);
 	assertEnterpriseForCompliancePolicy(
 		input.providerCompliancePolicy,
 		project.organization,
@@ -1303,9 +1408,7 @@ export async function createApiKeyForProject(
 		}
 	}
 
-	const prefix =
-		process.env.NODE_ENV === "development" ? `llmgdev_` : "llmgtwy_";
-	const token = prefix + shortid(40);
+	const token = generateApiKeyToken();
 
 	const [apiKey] = await cdb
 		.insert(tables.apiKey)
@@ -1620,12 +1723,26 @@ keysApi.openapi(list, async (c) => {
 		planOrganization ? getApiKeyPlanLimits(planOrganization) : undefined,
 	]);
 
+	const organizationByProjectId = new Map(
+		userOrgs.flatMap((userOrg) =>
+			userOrg.organization
+				? userOrg.organization.projects.map(
+						(project) => [project.id, userOrg.organization!] as const,
+					)
+				: [],
+		),
+	);
+
 	return c.json({
 		apiKeys: apiKeys.map((key) => {
 			const stats = usageStats.get(key.id);
 			return {
 				...serializeApiKey(key),
 				maskedToken: readApiKeyMask(key),
+				exceedsMaxLifetime: !isApiKeyLifetimeCompliant(
+					organizationByProjectId.get(key.projectId),
+					key,
+				),
 				ownerBudget: isPlaygroundApiKey(key)
 					? null
 					: (ownerBudgets.get(key.id) ?? null),
@@ -1719,9 +1836,13 @@ const bulkApiKeyFailureMessages = {
 	forbidden: "You don't have permission to modify this API key",
 	expired:
 		"Its TTL has passed. Reactivate it individually with a new expiration date.",
+	lifetime_policy:
+		"It expires later than the organization's maximum key lifetime allows, or never. Reactivate it individually with a compliant expiration date.",
 	devpass:
 		"DevPass includes a single API key. Roll it from the DevPass dashboard instead.",
 	limit_reached: "The organization's active API key limit is reached.",
+	admin_deactivated:
+		"An admin deactivated it. Only a member with at least that role can reactivate it.",
 } as const;
 type BulkApiKeyFailureReason = keyof typeof bulkApiKeyFailureMessages;
 
@@ -1838,6 +1959,19 @@ keysApi.openapi(bulkAction, async (c) => {
 				fail(id, entry.organization ? "devpass" : "not_found");
 				continue;
 			}
+			if (!isApiKeyLifetimeCompliant(entry.organization, entry.apiKey)) {
+				fail(id, "lifetime_policy");
+				continue;
+			}
+			if (
+				!canReactivateApiKey(
+					entry.organizationRole,
+					entry.apiKey.deactivatedByRole,
+				)
+			) {
+				fail(id, "admin_deactivated");
+				continue;
+			}
 		}
 		eligible.push(entry);
 	}
@@ -1882,23 +2016,48 @@ keysApi.openapi(bulkAction, async (c) => {
 	if (eligible.length) {
 		// Write through the cached client so onMutate busts the gateway's cached
 		// token lookups; otherwise the change only applies once the cache expires.
-		const updatedIds = new Set(
-			(
-				await cdb
-					.update(tables.apiKey)
-					.set({ status: targetStatus })
-					.where(
-						and(
-							inArray(
-								tables.apiKey.id,
-								eligible.map((entry) => entry.apiKey.id),
-							),
-							ne(tables.apiKey.status, "deleted"),
+		// The caller's role, and so the recorded deactivation and reactivation
+		// guard, can differ per organization: write one batch per role.
+		const byActorRole = new Map<
+			ApiKeyDeactivatorRole | null,
+			MutableApiKeyAccess[]
+		>();
+		for (const entry of eligible) {
+			const actor = apiKeyDeactivatorRole(entry.organizationRole);
+			byActorRole.set(actor, [...(byActorRole.get(actor) ?? []), entry]);
+		}
+		const updatedIds = new Set<string>();
+		for (const [actor, entries] of byActorRole) {
+			const rows = await cdb
+				.update(tables.apiKey)
+				.set({
+					status: targetStatus,
+					...(targetStatus === "deleted"
+						? {}
+						: {
+								deactivatedByRole:
+									targetStatus === "inactive"
+										? apiKeyDeactivationRoleValue(actor)
+										: null,
+							}),
+				})
+				.where(
+					and(
+						inArray(
+							tables.apiKey.id,
+							entries.map((entry) => entry.apiKey.id),
 						),
-					)
-					.returning({ id: tables.apiKey.id })
-			).map((row) => row.id),
-		);
+						ne(tables.apiKey.status, "deleted"),
+						action === "reactivate"
+							? apiKeyReactivationRoleGuard(actor)
+							: undefined,
+					),
+				)
+				.returning({ id: tables.apiKey.id });
+			for (const row of rows) {
+				updatedIds.add(row.id);
+			}
+		}
 		for (const { apiKey } of eligible) {
 			if (!updatedIds.has(apiKey.id)) {
 				fail(apiKey.id, "not_found");
@@ -2246,6 +2405,18 @@ keysApi.openapi(updateStatus, async (c) => {
 		});
 	}
 
+	// An admin deactivation sticks: only that role or higher can undo it.
+	const actorDeactivatorRole = apiKeyDeactivatorRole(access.organizationRole);
+	const reactivating = status === "active" && apiKey.status !== "active";
+	if (
+		reactivating &&
+		!canReactivateApiKey(access.organizationRole, apiKey.deactivatedByRole)
+	) {
+		throw new HTTPException(403, {
+			message: adminDeactivatedMessage(apiKey.deactivatedByRole),
+		});
+	}
+
 	if (
 		status === "active" &&
 		apiKey.status !== "active" &&
@@ -2283,17 +2454,18 @@ keysApi.openapi(updateStatus, async (c) => {
 			: new Date(expiresAtInput)
 		: (apiKey.expiresAt ?? null);
 
+	if (expiresAtProvided) {
+		assertApiKeyExpiryChangeAllowed(organization, nextExpiresAt);
+	}
+
 	// Reactivating a key requires its TTL (if any) to point to a future date,
-	// so an expired key can only come back online with a fresh expiry.
-	if (
-		status === "active" &&
-		nextExpiresAt &&
-		nextExpiresAt.getTime() <= Date.now()
-	) {
-		throw new HTTPException(400, {
-			message:
-				"Set a future expiration date to reactivate this API key. Its TTL has already passed.",
-		});
+	// so an expired key can only come back online with a fresh expiry, and one
+	// within the organization's maximum key lifetime.
+	if (status === "active") {
+		assertApiKeyReactivationAllowed(
+			apiKey.status === "active" ? null : organization,
+			nextExpiresAt,
+		);
 	}
 
 	// Update the API key status
@@ -2305,6 +2477,13 @@ keysApi.openapi(updateStatus, async (c) => {
 		.update(tables.apiKey)
 		.set({
 			...(status !== undefined ? { status } : {}),
+			...(status === "active" ? { deactivatedByRole: null } : {}),
+			...(status === "inactive"
+				? {
+						deactivatedByRole:
+							apiKeyDeactivationRoleValue(actorDeactivatorRole),
+					}
+				: {}),
 			...(expiresAtProvided ? { expiresAt: nextExpiresAt } : {}),
 			...(descriptionInput !== undefined
 				? { description: descriptionInput }
@@ -2313,12 +2492,21 @@ keysApi.openapi(updateStatus, async (c) => {
 				? { providerCompliancePolicy }
 				: {}),
 		})
-		.where(and(eq(tables.apiKey.id, id), ne(tables.apiKey.status, "deleted")))
+		.where(
+			and(
+				eq(tables.apiKey.id, id),
+				ne(tables.apiKey.status, "deleted"),
+				status === "active"
+					? apiKeyActivationGuard(apiKey, !expiresAtProvided)
+					: undefined,
+				reactivating
+					? apiKeyReactivationRoleGuard(actorDeactivatorRole)
+					: undefined,
+			),
+		)
 		.returning();
 	if (!updatedApiKey) {
-		throw new HTTPException(404, {
-			message: "API key not found",
-		});
+		throw await apiKeyChangedOrMissingError(id);
 	}
 	if (status !== undefined && status !== "active") {
 		await deleteBatchCredentialsForApiKeys([id]);
@@ -2427,6 +2615,17 @@ const roll = createRoute({
 			},
 			description: "Unauthorized.",
 		},
+		403: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						message: z.string(),
+					}),
+				},
+			},
+			description:
+				"Only the key's creator or an organization owner or admin can roll it.",
+		},
 		404: {
 			content: {
 				"application/json": {
@@ -2468,37 +2667,23 @@ keysApi.openapi(roll, async (c) => {
 		});
 	}
 
-	if (!access.canMutate) {
+	// The new secret authenticates as the key's creator, under that member's
+	// IAM rules and budget, so only the creator or an organization owner/admin
+	// may receive it. Project admins manage other keys without holding them.
+	if (
+		apiKey.createdBy !== user.id &&
+		!isOrganizationAdmin(access.organizationRole)
+	) {
 		throw new HTTPException(403, {
-			message: "You don't have permission to modify this API key",
+			message: "Only the key's creator or an organization admin can roll it",
 		});
 	}
 
-	const prefix =
-		process.env.NODE_ENV === "development" ? `llmgdev_` : "llmgtwy_";
-	const token = prefix + shortid(40);
-
-	// Roll through the cached client so its onMutate invalidates the gateway's
-	// cached token lookups (Drizzle cache + SWR mirror) for the api_key table.
-	// Otherwise the old secret would keep authenticating until the cache expired.
-	const [updatedApiKey] = await cdb
-		.update(tables.apiKey)
-		.set(hashApiKeyForStorage(token))
-		.where(eq(tables.apiKey.id, id))
-		.returning();
-	// Batches hold the old secret, which no longer authenticates.
-	await deleteBatchCredentialsForApiKeys([id]);
-
-	await logAuditEvent({
-		organizationId: projectOrgId,
-		userId: user.id,
-		action: "api_key.roll",
-		resourceType: "api_key",
-		resourceId: id,
-		metadata: {
-			resourceName: apiKey.description,
-		},
-	});
+	const { apiKey: updatedApiKey, token } = await rollApiKey(
+		apiKey,
+		projectOrgId,
+		user.id,
+	);
 
 	return c.json({
 		message: "API key secret regenerated successfully.",

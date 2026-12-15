@@ -571,6 +571,30 @@ describe("provider keys route", () => {
 		});
 	});
 
+	describe("POST /keys/provider aws bedrock regions", () => {
+		const bedrockRegions =
+			providers
+				.find((provider) => provider.id === "aws-bedrock")
+				?.regionConfig?.regions.map(({ id }) => id) ?? [];
+
+		test.each(bedrockRegions)("accepts the %s region", async (region) => {
+			const res = await app.request("/keys/provider", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: token,
+				},
+				body: JSON.stringify({
+					provider: "aws-bedrock",
+					token: "ABSK-test-key",
+					organizationId: "test-org-id",
+					options: { aws_bedrock_region: region },
+				}),
+			});
+			expect(res.status).toBe(200);
+		});
+	});
+
 	describe("POST /keys/provider cloudflare account id", () => {
 		const postCloudflareKey = (options?: Record<string, string>) =>
 			app.request("/keys/provider", {
@@ -1065,6 +1089,52 @@ describe("provider keys route", () => {
 			expect(json.providerKey.status).toBe("active");
 			expect(json.providerKey.usageLimit).toBe("50");
 		});
+	});
+
+	test("refuses to re-enable a key whose stored options are invalid", async () => {
+		// A row stored before the Azure resource was validated on create.
+		await db
+			.update(tables.providerKey)
+			.set({
+				provider: "azure",
+				status: "inactive",
+				options: { azure_resource: "my-resource.openai.azure.com" },
+			})
+			.where(eq(tables.providerKey.id, "test-provider-key-id"));
+
+		const patchKey = async (body: Record<string, unknown>) =>
+			await app.request("/keys/provider/test-provider-key-id", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json", Cookie: token },
+				body: JSON.stringify(body),
+			});
+
+		const rejected = await patchKey({ status: "active" });
+		expect(rejected.status).toBe(400);
+		expect(await rejected.text()).toContain("azure_resource");
+
+		// Other edits, including deactivation, stay possible.
+		expect((await patchKey({ status: "inactive" })).status).toBe(200);
+	});
+
+	test("re-enables a key whose stored options predate the create schema", async () => {
+		// Create stores the Vertex project number it detects from the key, which
+		// the user-facing project ID format rejects; the gateway accepts it.
+		await db
+			.update(tables.providerKey)
+			.set({
+				provider: "google-vertex",
+				status: "inactive",
+				options: { google_vertex_project_id: "123456789012" },
+			})
+			.where(eq(tables.providerKey.id, "test-provider-key-id"));
+
+		const res = await app.request("/keys/provider/test-provider-key-id", {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({ status: "active" }),
+		});
+		expect(res.status).toBe(200);
 	});
 
 	describe("rate limits", () => {

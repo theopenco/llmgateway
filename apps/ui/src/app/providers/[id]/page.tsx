@@ -7,6 +7,7 @@ import { Navbar } from "@/components/landing/navbar";
 import { adaptProviderMapping } from "@/components/models/adapt-model";
 import { Hero } from "@/components/providers/hero";
 import { ProviderModelsGrid } from "@/components/providers/provider-models-grid";
+import { ProviderRegions } from "@/components/providers/provider-regions";
 import { ProviderStatsRow } from "@/components/providers/provider-stats-row";
 import { DataAsOf } from "@/components/seo/data-as-of";
 import { JsonLd } from "@/components/seo/json-ld";
@@ -65,6 +66,9 @@ async function renderDynamicProviderPage(id: string) {
 		)
 		.map((model) => ({
 			...model,
+			// The grid and cards read providerDetails only; keeping every other
+			// provider's mappings would serialize them all into the page HTML.
+			mappings: [],
 			providerDetails: model.mappings
 				.filter((mapping) => mapping.providerId === id)
 				.map((mapping) => ({ provider: mapping, providerInfo: apiProvider })),
@@ -241,6 +245,9 @@ export default async function ProviderPage({ params }: ProviderPageProps) {
 		)
 		.map((model) => ({
 			...model,
+			// The grid and cards read providerDetails only; keeping every other
+			// provider's mappings would serialize them all into the page HTML.
+			mappings: [],
 			providerDetails: model.mappings
 				.filter(
 					(mapping) =>
@@ -343,6 +350,7 @@ export default async function ProviderPage({ params }: ProviderPageProps) {
 				/>
 
 				<ProviderStatsRow providerId={provider.id} />
+				<ProviderRegions providerId={provider.id} />
 
 				<section className="py-12 bg-background">
 					<div className="container mx-auto px-4">
@@ -382,7 +390,12 @@ export async function generateMetadata({
 	const { id } = await params;
 
 	const provider = providerDefinitions.find((p) => p.id === id);
-	const apiModels = await fetchModels();
+	// Only the DB-only branch below reads the providers; fetched alongside the
+	// models rather than after them.
+	const [apiModels, apiProviders] = await Promise.all([
+		fetchModels(),
+		provider ? [] : fetchProviders(),
+	]);
 	const activeModelCount = (providerId: string) =>
 		apiModels.filter((model) =>
 			model.mappings.some(
@@ -402,7 +415,7 @@ export async function generateMetadata({
 	}
 
 	if (!provider) {
-		const apiProvider = (await fetchProviders()).find((p) => p.id === id);
+		const apiProvider = apiProviders.find((p) => p.id === id);
 		if (!apiProvider) {
 			return {};
 		}

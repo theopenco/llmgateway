@@ -32,4 +32,6 @@ export type ApiKey = Omit<SerializedApiKey, "token"> & {
 	periodRequestCount?: number | null;
 	// Start of the latest hour in which the key served a request.
 	lastUsedAt?: string | null;
+	// Expires later than the organization's maximum key lifetime allows, or never.
+	exceedsMaxLifetime?: boolean;
 };

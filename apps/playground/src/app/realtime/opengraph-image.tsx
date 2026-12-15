@@ -1,15 +1,16 @@
-import { loungeOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "AI voice calls — realtime speech-to-speech";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Lounge: Talk to AI in real time.";
 
-export default function RealtimeOgImage() {
-	return loungeOgImage({
-		eyebrow: "Voice",
-		title: "Talk to AI in real time",
-		subtitle:
-			"Live speech-to-speech calls — pick a model and voice, interrupt mid-sentence, and read both transcripts.",
-		path: "/realtime",
+export default function Image() {
+	return socialCard({
+		brand: "lounge",
+		eyebrow: "Live voice",
+		title: "Talk to AI",
+		accent: "in real time.",
 	});
 }

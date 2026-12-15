@@ -17,6 +17,7 @@ import {
 	ApiKeyTtlFields,
 	buildApiKeyTtlExpiresAt,
 	createApiKeyTtlFormValue,
+	formatApiKeyExpiry,
 } from "./api-key-ttl-fields";
 
 import type { ApiKey } from "@/lib/types";
@@ -24,6 +25,10 @@ import type { ApiKey } from "@/lib/types";
 interface ReactivateApiKeyDialogProps {
 	apiKey: ApiKey | null;
 	isPending?: boolean;
+	/** Organization maximum key lifetime in days, if any. */
+	maxLifetimeDays?: number | null;
+	/** "expiry" only sets a compliant expiration on an active key. */
+	mode?: "reactivate" | "expiry";
 	onConfirm: (expiresAt: string) => Promise<void> | void;
 	onOpenChange: (open: boolean) => void;
 	open: boolean;
@@ -32,22 +37,36 @@ interface ReactivateApiKeyDialogProps {
 export function ReactivateApiKeyDialog({
 	apiKey,
 	isPending = false,
+	maxLifetimeDays,
+	mode = "reactivate",
 	onConfirm,
 	onOpenChange,
 	open,
 }: ReactivateApiKeyDialogProps) {
 	const [ttlValue, setTtlValue] = useState(() =>
-		createApiKeyTtlFormValue(true),
+		createApiKeyTtlFormValue(true, maxLifetimeDays),
 	);
 
 	useEffect(() => {
 		if (open) {
-			setTtlValue(createApiKeyTtlFormValue(true));
+			setTtlValue(createApiKeyTtlFormValue(true, maxLifetimeDays));
 		}
-	}, [open]);
+	}, [open, maxLifetimeDays]);
+
+	const name = apiKey?.description ? `"${apiKey.description}" ` : "This key ";
+	const description =
+		mode === "expiry"
+			? `${name}expires later than your organization's maximum key lifetime allows, or never. Set a compliant expiration.`
+			: apiKey?.exceedsMaxLifetime &&
+				  !formatApiKeyExpiry(apiKey.expiresAt)?.expired
+				? `${name}needs an expiration within your organization's maximum key lifetime to be reactivated.`
+				: `${name}has expired. Set a new expiration to bring it back online.`;
 
 	const handleConfirm = async () => {
-		const { error, expiresAt } = buildApiKeyTtlExpiresAt(ttlValue);
+		const { error, expiresAt } = buildApiKeyTtlExpiresAt(
+			ttlValue,
+			maxLifetimeDays,
+		);
 		if (error || !expiresAt) {
 			toast({
 				title: error ?? "Set a future expiration date.",
@@ -63,16 +82,16 @@ export function ReactivateApiKeyDialog({
 		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent className="sm:max-w-[500px]">
 				<DialogHeader>
-					<DialogTitle>Reactivate API Key</DialogTitle>
-					<DialogDescription>
-						{apiKey?.description ? `"${apiKey.description}" ` : "This key "}
-						has expired. Set a new expiration to bring it back online.
-					</DialogDescription>
+					<DialogTitle>
+						{mode === "expiry" ? "Set Expiration" : "Reactivate API Key"}
+					</DialogTitle>
+					<DialogDescription>{description}</DialogDescription>
 				</DialogHeader>
 				<div className="py-4">
 					<ApiKeyTtlFields
 						idPrefix="reactivate-api-key"
 						lockEnabled
+						maxLifetimeDays={maxLifetimeDays}
 						value={ttlValue}
 						onChange={setTtlValue}
 					/>
@@ -87,7 +106,13 @@ export function ReactivateApiKeyDialog({
 						Cancel
 					</Button>
 					<Button type="button" onClick={handleConfirm} disabled={isPending}>
-						{isPending ? "Reactivating..." : "Reactivate Key"}
+						{mode === "expiry"
+							? isPending
+								? "Saving..."
+								: "Save Expiration"
+							: isPending
+								? "Reactivating..."
+								: "Reactivate Key"}
 					</Button>
 				</DialogFooter>
 			</DialogContent>

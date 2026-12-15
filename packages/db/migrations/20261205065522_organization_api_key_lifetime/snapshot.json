@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "082e799d-6acc-4436-8ff8-dceb37e48ec1",
+  "prevIds": [
+    "7b133f35-7f02-4c79-a4ab-87e857352c29"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "organization",
+        "max_api_key_lifetime_days"
+      ],
+      "writes": [
+        "s|col|public.organization.max_api_key_lifetime_days",
+        "n|col|public.organization.max_api_key_lifetime_days",
+        "e|col|public.organization.max_api_key_lifetime_days"
+      ],
+      "reads": [
+        "n|tbl|public.organization",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization",
+        "name": "max_api_key_lifetime_days",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

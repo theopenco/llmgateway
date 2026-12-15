@@ -7,6 +7,7 @@ export const inclusionaiModels = [
 		description:
 			"InclusionAI's native hybrid-reasoning MoE model (124B total, 5.1B active) with strong agentic and coding performance.",
 		family: "inclusionai",
+		openWeights: true,
 		releasedAt: new Date("2026-08-02"),
 		providers: [
 			{
@@ -42,6 +43,11 @@ export const inclusionaiModels = [
 				vision: false,
 				tools: true,
 				jsonOutput: true,
+				// DeepInfra deprecates this model on 2026-12-15 and then redirects
+				// requests to inclusionAI/Ling-3.2-flash, so stop routing to it on
+				// that date instead of serving a different model under this id.
+				deprecatedAt: new Date("2026-12-08"),
+				deactivatedAt: new Date("2026-12-15"),
 			},
 			{
 				providerId: "novita",
@@ -83,6 +89,7 @@ export const inclusionaiModels = [
 		description:
 			"InclusionAI's hybrid-reasoning MoE model (560B total, 25B active) with tool calling and a 1M context window.",
 		family: "inclusionai",
+		openWeights: true,
 		releasedAt: new Date("2026-10-02"),
 		providers: [
 			{
@@ -123,11 +130,46 @@ export const inclusionaiModels = [
 		],
 	},
 	{
+		id: "ling-3.2-flash",
+		name: "Ling 3.2 Flash",
+		description:
+			"InclusionAI's native multimodal hybrid-reasoning MoE model (560B total, 25B active) for agentic coding, long documents, and image understanding.",
+		family: "inclusionai",
+		openWeights: true,
+		releasedAt: new Date("2026-11-13"),
+		providers: [
+			{
+				providerId: "deepinfra",
+				externalId: "inclusionAI/Ling-3.2-flash",
+				inputPrice: "0.3e-6",
+				cachedInputPrice: "0.06e-6",
+				outputPrice: "0.9e-6",
+				requestPrice: "0",
+				contextSize: 262144,
+				maxOutput: 262144,
+				// No cache hits below a ~4K token prompt.
+				minCacheableTokens: 4096,
+				quantization: "fp4",
+				streaming: true,
+				reasoning: true,
+				// `none` turns thinking off; the other tiers are accepted but
+				// reason about the same.
+				reasoningEfforts: ["none", "low", "medium", "high"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
 		id: "ling-3.0-flash-vl",
 		name: "Ling 3.0 Flash VL",
 		description:
 			"InclusionAI's Ling 3.0 Flash MoE with native image and video understanding added on top of its language capabilities.",
 		family: "inclusionai",
+		openWeights: true,
 		releasedAt: new Date("2026-09-10"),
 		providers: [
 			{
@@ -148,6 +190,11 @@ export const inclusionaiModels = [
 				tools: true,
 				jsonOutput: true,
 				jsonOutputSchema: true,
+				// DeepInfra deprecates this model on 2026-12-15 and then redirects
+				// requests to inclusionAI/Ling-3.2-flash, so stop routing to it on
+				// that date instead of serving a different model under this id.
+				deprecatedAt: new Date("2026-12-08"),
+				deactivatedAt: new Date("2026-12-15"),
 			},
 		],
 	},
