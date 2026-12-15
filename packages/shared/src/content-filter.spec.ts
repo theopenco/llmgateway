@@ -2,8 +2,11 @@ import { describe, expect, test } from "vitest";
 
 import {
 	DEFAULT_CONTENT_FILTER_SETTINGS,
+	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
 	isContentFilterErrorText,
 	parseContentFilterSettings,
+	parseEuContentFilterSettings,
+	toEuContentFilterSettings,
 } from "./content-filter.js";
 
 describe("parseContentFilterSettings", () => {
@@ -102,6 +105,67 @@ describe("parseContentFilterSettings", () => {
 		expect(
 			parseContentFilterSettings(JSON.stringify({ sampleRatePercent: 250 })),
 		).toEqual(DEFAULT_CONTENT_FILTER_SETTINGS);
+	});
+});
+
+describe("EU content filter settings", () => {
+	const euFixed = {
+		classifier: "internal",
+		shadowClassifiers: [],
+		moderateImages: false,
+		preserveFlaggedPayloads: false,
+		preserveFlaggedPayloadsEnterprise: false,
+	};
+
+	test("defaults to off with the internal classifier only", () => {
+		expect(DEFAULT_EU_CONTENT_FILTER_SETTINGS).toEqual({
+			...DEFAULT_CONTENT_FILTER_SETTINGS,
+			...euFixed,
+			enabled: false,
+		});
+	});
+
+	test.each([null, undefined, "", "not json", '{"sampleRatePercent":250}'])(
+		"missing or invalid %j is off",
+		(value) => {
+			expect(parseEuContentFilterSettings(value)).toEqual(
+				DEFAULT_EU_CONTENT_FILTER_SETTINGS,
+			);
+		},
+	);
+
+	test("forces the internal classifier whatever is stored", () => {
+		const stored = JSON.stringify({
+			enabled: true,
+			providerIds: ["openai"],
+			enforce: true,
+			classifier: "openai",
+			shadowClassifiers: ["jev", "internal"],
+			moderateImages: true,
+			preserveFlaggedPayloads: true,
+			preserveFlaggedPayloadsEnterprise: true,
+			internalScope: "latest_turn",
+		});
+		expect(parseEuContentFilterSettings(stored)).toMatchObject({
+			...euFixed,
+			enabled: true,
+			providerIds: ["openai"],
+			enforce: true,
+			internalScope: "latest_turn",
+		});
+	});
+
+	test("the normalizer keeps the editable fields", () => {
+		const settings = {
+			...DEFAULT_CONTENT_FILTER_SETTINGS,
+			sampleRatePercent: 5,
+			blockGroups: ["csam" as const],
+			moderateEmbeddings: true,
+		};
+		expect(toEuContentFilterSettings(settings)).toEqual({
+			...settings,
+			...euFixed,
+		});
 	});
 });
 

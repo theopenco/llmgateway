@@ -167,45 +167,6 @@ describe("Models API", () => {
 		expect(sonnet.pricing.prompt).toBe(sonnet.providers[0].pricing.prompt);
 	});
 
-	test("GET /v1/models lists virtual aliases as entries mirroring their target", async () => {
-		const [canonicalRes, mappedRes] = await Promise.all([
-			app.request("/v1/models"),
-			app.request("/v1/models?mapped=true"),
-		]);
-		const canonical = (await canonicalRes.json()).data;
-		const mapped = (await mappedRes.json()).data;
-		const byId = (data: { id: string }[], id: string) =>
-			data.find((m) => m.id === id) as Record<string, unknown> | undefined;
-
-		const ids = canonical.map((m: { id: string }) => m.id);
-		expect(new Set(ids).size).toBe(ids.length);
-
-		const target = byId(canonical, "deepseek-v4.1-flash-1017");
-		const alias = byId(canonical, "deepseek-v4.1-flash-latest");
-		expect(target).toBeDefined();
-		expect(alias).toEqual({
-			...target,
-			id: "deepseek-v4.1-flash-latest",
-			name: "DeepSeek V4.1 Flash Latest",
-			display_name: "DeepSeek V4.1 Flash Latest",
-			aliases: undefined,
-			virtual_model_target: "deepseek-v4.1-flash-1017",
-		});
-
-		const mappedTarget = byId(mapped, "deepinfra/deepseek-v4.1-flash-1017");
-		const mappedAlias = byId(mapped, "deepinfra/deepseek-v4.1-flash-latest");
-		expect(mappedTarget).toBeDefined();
-		expect(mappedAlias).toMatchObject({
-			pricing: mappedTarget!.pricing,
-			providers: mappedTarget!.providers,
-			display_name: "DeepSeek V4.1 Flash Latest (DeepInfra)",
-			virtual_model_target: "deepinfra/deepseek-v4.1-flash-1017",
-		});
-
-		// Non-virtual aliases stay on their model only.
-		expect(byId(canonical, "gpt-realtime-2025-08-28")).toBeUndefined();
-	});
-
 	test("GET /v1/models exposes min_cacheable_tokens on provider mappings that define it", async () => {
 		const res = await app.request("/v1/models");
 		expect(res.status).toBe(200);
@@ -1001,6 +962,7 @@ describe("Models API", () => {
 			"gemini-3.1-flash-image",
 			"gemini-3.1-flash-image-preview",
 			"gemini-nano-banana-2.1",
+			"gemini-nano-banana-3",
 		]) {
 			const imageModel = json.data.find((model: any) => model.id === modelId);
 

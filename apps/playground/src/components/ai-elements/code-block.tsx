@@ -11,6 +11,7 @@ import {
 	useMemo,
 	useRef,
 	useState,
+	useSyncExternalStore,
 } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -420,6 +421,8 @@ export const CodeBlockActions = ({
 	</div>
 );
 
+const subscribeNever = () => () => {};
+
 export const CodeBlockContent = ({
 	code,
 	language,
@@ -432,9 +435,17 @@ export const CodeBlockContent = ({
 	// Memoized raw tokens for immediate display
 	const rawTokens = useMemo(() => createRawTokens(code), [code]);
 
+	// Server HTML always holds the raw tokens, so hydration starts from them
+	// too: tokens cached by an earlier render would not match it.
+	const isServerMarkup = useSyncExternalStore(
+		subscribeNever,
+		() => false,
+		() => true,
+	);
+
 	// Try to get cached result synchronously, otherwise use raw tokens
 	const [tokenized, setTokenized] = useState<TokenizedCode>(
-		() => highlightCode(code, language) ?? rawTokens,
+		() => (isServerMarkup ? null : highlightCode(code, language)) ?? rawTokens,
 	);
 
 	useEffect(() => {

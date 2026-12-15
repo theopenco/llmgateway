@@ -11,7 +11,12 @@ export function imageDataUrl(maxBytes: number) {
 	return z
 		.string()
 		.regex(DATA_URL_PATTERN, "Must be a base64 SVG data URL")
-		.refine((v) => v.length <= Math.ceil(maxBytes * 1.4), {
-			message: `Image must be smaller than ${Math.round(maxBytes / 1024)}KB`,
-		});
+		.refine(
+			(value) =>
+				Buffer.byteLength(value.slice(value.indexOf(",") + 1), "base64") <=
+				maxBytes,
+			{
+				message: `Image must be at most ${Math.round(maxBytes / 1024)}KB`,
+			},
+		);
 }

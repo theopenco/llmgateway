@@ -39,10 +39,25 @@ import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { paths } from "@/lib/api/v1";
 
+type WeightsFilter = "all" | "open" | "proprietary";
+
+const WEIGHTS_OPTIONS: Array<{ value: WeightsFilter; label: string }> = [
+	{ value: "all", label: "All" },
+	{ value: "open", label: "Open weight" },
+	{ value: "proprietary", label: "Proprietary" },
+];
+
+const WEIGHTS_EMPTY_LABEL: Record<WeightsFilter, string> = {
+	all: "Not enough traffic in this window yet.",
+	open: "No open-weight models ranked in this window yet.",
+	proprietary: "No proprietary models ranked in this window yet.",
+};
+
 export interface RankingsModelMeta {
 	name: string;
 	family: string;
 	providerId: string;
+	openWeights: boolean;
 }
 
 export interface RankingsAppStat {
@@ -209,6 +224,7 @@ export function RankingsContent({
 	const api = useApi();
 	const [statsWindow, setStatsWindow] = useState<StatsWindow>("7d");
 	const [showAllModels, setShowAllModels] = useState(false);
+	const [weightsFilter, setWeightsFilter] = useState<WeightsFilter>("all");
 	const [hoveredModelId, setHoveredModelId] = useState<string | null>(null);
 	const [focusedModelId, setFocusedModelId] = useState<string | null>(null);
 
@@ -326,10 +342,19 @@ export function RankingsContent({
 		return ticks;
 	}, [chartData, statsWindow]);
 
+	const rankedModels = useMemo(() => {
+		if (weightsFilter === "all") {
+			return models;
+		}
+		const wantsOpen = weightsFilter === "open";
+		return models.filter(
+			(model) => (modelMeta[model.modelId]?.openWeights === true) === wantsOpen,
+		);
+	}, [models, modelMeta, weightsFilter]);
 	const visibleModels = showAllModels
-		? models
-		: models.slice(0, LEADERBOARD_PREVIEW_COUNT);
-	const leaderTokens = models[0]?.totalTokens ?? 0;
+		? rankedModels
+		: rankedModels.slice(0, LEADERBOARD_PREVIEW_COUNT);
+	const leaderTokens = rankedModels[0]?.totalTokens ?? 0;
 	const providerTotalTokens = providers.reduce(
 		(sum, p) => sum + p.totalTokens,
 		0,
@@ -610,12 +635,38 @@ export function RankingsContent({
 			<div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
 				{/* Leaderboard */}
 				<Card className="lg:col-span-2">
-					<CardHeader>
-						<CardTitle>Model leaderboard</CardTitle>
-						<CardDescription>
-							Every public model ranked by real token volume, with change vs the
-							previous window.
-						</CardDescription>
+					<CardHeader className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+						<div className="space-y-1.5">
+							<CardTitle>Model leaderboard</CardTitle>
+							<CardDescription>
+								Every public model ranked by real token volume, with change vs
+								the previous window.
+							</CardDescription>
+						</div>
+						<div className="shrink-0">
+							<div
+								className="inline-flex items-center rounded-lg border border-border p-1"
+								role="group"
+								aria-label="Filter leaderboard by model weights"
+							>
+								{WEIGHTS_OPTIONS.map((option) => (
+									<button
+										key={option.value}
+										type="button"
+										aria-pressed={weightsFilter === option.value}
+										onClick={() => setWeightsFilter(option.value)}
+										className={cn(
+											"rounded-md px-3 py-1.5 text-sm whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50",
+											weightsFilter === option.value
+												? "bg-foreground text-background font-medium"
+												: "text-muted-foreground hover:text-foreground",
+										)}
+									>
+										{option.label}
+									</button>
+								))}
+							</div>
+						</div>
 					</CardHeader>
 					<CardContent>
 						{isLoading ? (
@@ -627,9 +678,9 @@ export function RankingsContent({
 									/>
 								))}
 							</div>
-						) : models.length === 0 ? (
+						) : rankedModels.length === 0 ? (
 							<p className="py-8 text-center text-sm text-muted-foreground">
-								Not enough traffic in this window yet.
+								{WEIGHTS_EMPTY_LABEL[weightsFilter]}
 							</p>
 						) : (
 							<>
@@ -669,6 +720,14 @@ export function RankingsContent({
 															<span className="truncate font-medium group-hover:underline group-hover:underline-offset-4">
 																{meta?.name ?? model.modelId}
 															</span>
+															{meta?.openWeights && (
+																<Badge
+																	variant="outline"
+																	className="hidden shrink-0 text-[10px] font-normal text-muted-foreground sm:inline-flex"
+																>
+																	Open weight
+																</Badge>
+															)}
 														</span>
 														<span className="mt-1.5 block h-1 max-w-64 overflow-hidden rounded-full bg-muted">
 															<span
@@ -697,7 +756,7 @@ export function RankingsContent({
 										);
 									})}
 								</ol>
-								{models.length > LEADERBOARD_PREVIEW_COUNT && (
+								{rankedModels.length > LEADERBOARD_PREVIEW_COUNT && (
 									<div className="mt-4 flex justify-center">
 										<Button
 											variant="outline"
@@ -707,7 +766,7 @@ export function RankingsContent({
 										>
 											{showAllModels
 												? "Show fewer"
-												: `Show all ${models.length} models`}
+												: `Show all ${rankedModels.length} models`}
 											<ChevronDown
 												className={cn(
 													"h-3.5 w-3.5 transition-transform",

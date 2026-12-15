@@ -772,10 +772,14 @@ export async function calculateCosts(
 			.times(imageInputPricePerToken)
 			.times(tokenDiscountMultiplier);
 	}
-	if (providerInfo.perInputImagePrice && inputImageCount > 0) {
+	const billableInputImages = Math.max(
+		0,
+		inputImageCount - (providerInfo.freeInputImages ?? 0),
+	);
+	if (providerInfo.perInputImagePrice && billableInputImages > 0) {
 		imageInputCost = (imageInputCost ?? new Decimal(0)).plus(
 			new Decimal(providerInfo.perInputImagePrice)
-				.times(inputImageCount)
+				.times(billableInputImages)
 				.times(discountMultiplier),
 		);
 	}

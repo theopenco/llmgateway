@@ -103,7 +103,7 @@ describe("DeepSeek V4 reasoning replay", () => {
 				{ ...toolTurn, reasoning: "" },
 				{ ...toolTurn, reasoning: "ignored", reasoning_content: "original" },
 				{ ...toolTurn, reasoning_content: "" },
-				{ ...toolTurn, tool_calls: [] },
+				{ ...toolTurn, content: "Checked", tool_calls: [] },
 				{ role: "assistant", content: "Done" },
 			];
 			const original = structuredClone(history);
@@ -131,7 +131,12 @@ describe("DeepSeek V4 reasoning replay", () => {
 				const history: BaseMessage[] = [
 					{ ...toolTurn, reasoning: "call the weather tool" },
 					{ role: "assistant", content: "Done", reasoning: "ordinary turn" },
-					{ ...toolTurn, tool_calls: [], reasoning: "no tool calls" },
+					{
+						...toolTurn,
+						content: "Checked",
+						tool_calls: [],
+						reasoning: "no tool calls",
+					},
 					{ ...toolTurn, reasoning_content: "provider reasoning" },
 				];
 				const original = structuredClone(history);
@@ -186,6 +191,7 @@ describe("DeepSeek V4 reasoning replay", () => {
 					},
 					{
 						...toolTurn,
+						content: "Checked",
 						tool_calls: [],
 						reasoning: "alias",
 						reasoning_content: "empty tool list",
@@ -221,6 +227,7 @@ describe("DeepSeek V4 reasoning replay", () => {
 						{ role: "assistant", content: "Done", reasoning_content: "" },
 						{
 							...toolTurn,
+							content: "Checked",
 							tool_calls: [],
 							reasoning_content: "empty tool list",
 						},

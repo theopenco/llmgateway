@@ -51,7 +51,7 @@ Here's what you get with zero configuration:
 
 ## For teams already using LLM Gateway
 
-If your team uses LLM Gateway for other tools (Claude Code, Cursor, Cline), OpenCode now works the same way. One API key, one dashboard, consistent cost tracking across every coding tool your team uses.
+If your team uses LLM Gateway for other tools (Claude Code, Grok Build, Cline), OpenCode now works the same way. One API key, one dashboard, consistent cost tracking across every coding tool your team uses.
 
 No more per-tool configuration. No more wondering which developer is using which provider key. Every request flows through the same gateway with the same observability.
 

@@ -51,9 +51,14 @@ describe("detectCodingAgentFromUserAgent", () => {
 		);
 	});
 
-	it("detects Cursor", () => {
-		expect(detectCodingAgentFromUserAgent("Cursor/0.45.0")).toBe("cursor");
-		expect(detectCodingAgentFromUserAgent("cursor-llm/1.0")).toBe("cursor");
+	it.each([
+		"Cursor/0.45.0",
+		"cursor-llm/1.0",
+		"GrokBuild/3.34",
+		"grok-build/3.34",
+		"Grok Build/3.34",
+	])("keeps Grok Build traffic under the existing source for %s", (ua) => {
+		expect(detectCodingAgentFromUserAgent(ua)).toBe("cursor");
 	});
 
 	it("detects Autohand", () => {

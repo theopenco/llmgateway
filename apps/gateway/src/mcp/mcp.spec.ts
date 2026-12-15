@@ -49,10 +49,12 @@ describe("MCP endpoint", () => {
 					"generate-image",
 					"generate-nano-banana",
 					"get-account",
+					"get-shared-session",
 					"get-usage",
 					"get-usage-breakdown",
 					"list-image-models",
 					"list-models",
+					"list-shared-sessions",
 				].sort(),
 			);
 			const result = await client.callTool({
@@ -309,10 +311,16 @@ describe("MCP endpoint", () => {
 		expect(fetchSpy).toHaveBeenCalledTimes(4);
 	});
 
-	test("advertises analytics with read-only annotations and output schemas", async () => {
+	test("advertises private reads with read-only annotations and output schemas", async () => {
 		await seedActiveKey();
 		const body = await (await rpc("tools/list")).json();
-		for (const name of ["get-account", "get-usage", "get-usage-breakdown"]) {
+		for (const name of [
+			"get-account",
+			"get-usage",
+			"get-usage-breakdown",
+			"list-shared-sessions",
+			"get-shared-session",
+		]) {
 			expect(body.result.tools).toContainEqual(
 				expect.objectContaining({
 					name,
@@ -324,7 +332,7 @@ describe("MCP endpoint", () => {
 				}),
 			);
 		}
-		expect(body.result.tools).toHaveLength(8);
+		expect(body.result.tools).toHaveLength(10);
 	});
 
 	test("allows account inspection at the key spending limit and returns structured data", async () => {

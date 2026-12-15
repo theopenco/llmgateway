@@ -139,6 +139,10 @@ describe("isEuCompliantProviderKey", () => {
 			},
 			false,
 		],
+		// Customer Mistral keys call the default EEA host, api.mistral.ai.
+		[{ provider: "mistral" }, true],
+		[{ provider: "mistral", baseUrl: "https://api.us.mistral.ai" }, false],
+		[{ provider: "mistral", baseUrl: "https://api.mistral.ai" }, false],
 	] as [EuProviderKeyLike, boolean][])("%o → %s", (key, expected) => {
 		expect(isEuCompliantProviderKey(key)).toBe(expected);
 	});
@@ -164,6 +168,34 @@ describe("isEuResidentProviderKey", () => {
 		).toBe(true);
 		expect(isEuResidentProviderKey({ provider: "hetzner" })).toBe(true);
 	});
+
+	it.each([
+		[{ baseUrl: "https://llm-proxy.example.com" }, null, false],
+		[null, "https://llm-proxy.example.com", false],
+		[{ baseUrl: "https://aiplatform.googleapis.com" }, null, false],
+		[
+			{ baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com" },
+			null,
+			false,
+		],
+		[
+			{ baseUrl: "https://bedrock-runtime.eu-central-1.amazonaws.com" },
+			null,
+			true,
+		],
+		[{ baseUrl: "https://aiplatform.eu.rep.googleapis.com" }, null, true],
+		[{ project: "managed-project" }, null, true],
+		[{ baseUrl: "https://api.mistral.ai" }, null, true],
+		[{ baseUrl: "https://api.us.mistral.ai" }, null, false],
+	])(
+		"managed key config %o, base URL %s → %s in EU mode",
+		(config, baseUrl, expected) => {
+			const key = { provider: "google-vertex", managed: true, config, baseUrl };
+			expect(isEuResidentProviderKey(key)).toBe(true);
+			euMode();
+			expect(isEuResidentProviderKey(key)).toBe(expected);
+		},
+	);
 });
 
 describe("isEuResidentCandidate", () => {
@@ -188,6 +220,7 @@ describe("isEuResidentCandidate", () => {
 		[{ providerId: "vertex-anthropic", region: "global" }, false],
 		[{ providerId: "openai" }, false],
 		[{ providerId: "hetzner" }, true],
+		[{ providerId: "mistral" }, true],
 		[{ providerId: "custom", customProviderName: "mine" }, false],
 	])("%o → %s in EU mode", (mapping, expected) => {
 		euMode();
@@ -300,6 +333,8 @@ describe("assertEuGatewayInfraConfig", () => {
 		NODE_ENV: "production",
 		REDIS_HOST: "redis.eu.internal",
 		STORAGE_REDIS_HOST: "storage-redis.eu.internal",
+		LLM_CONTENT_FILTER_INTERNAL_URL:
+			"http://safety-classifier.default.svc.cluster.local:80",
 	};
 
 	it("ignores the US gateway", () => {
@@ -308,23 +343,101 @@ describe("assertEuGatewayInfraConfig", () => {
 		).not.toThrow();
 	});
 
-	it.each([undefined, "", "off", "disabled"])(
-		"accepts LLM_CONTENT_FILTER_MODE=%s",
-		(mode) => {
+	it.each([
+		[undefined, undefined],
+		["", undefined],
+		["off", undefined],
+		["disabled", "internal"],
+		["monitor", "internal"],
+		["enabled", "internal"],
+	])("accepts LLM_CONTENT_FILTER_MODE=%s METHOD=%s", (mode, method) => {
+		expect(() =>
+			assertEuGatewayInfraConfig({
+				...base,
+				LLM_CONTENT_FILTER_MODE: mode,
+				LLM_CONTENT_FILTER_METHOD: method,
+			}),
+		).not.toThrow();
+	});
+
+	it.each([
+		["monitor", undefined],
+		["enabled", undefined],
+		["openai", undefined],
+		["openai", "internal"],
+		["unknown", "internal"],
+		// The runtime reads both verbatim; this would run as disabled.
+		["ENABLED", "internal"],
+	])("rejects LLM_CONTENT_FILTER_MODE=%s METHOD=%s", (mode, method) => {
+		expect(() =>
+			assertEuGatewayInfraConfig({
+				...base,
+				LLM_CONTENT_FILTER_MODE: mode,
+				LLM_CONTENT_FILTER_METHOD: method,
+			}),
+		).toThrow(/LLM_CONTENT_FILTER_MODE/);
+	});
+
+	it.each(["openai", "jev", "keywords", " internal ", "Internal"])(
+		"rejects LLM_CONTENT_FILTER_METHOD=%s even with the filter off",
+		(method) => {
 			expect(() =>
-				assertEuGatewayInfraConfig({ ...base, LLM_CONTENT_FILTER_MODE: mode }),
-			).not.toThrow();
+				assertEuGatewayInfraConfig({
+					...base,
+					LLM_CONTENT_FILTER_METHOD: method,
+				}),
+			).toThrow(/LLM_CONTENT_FILTER_METHOD/);
 		},
 	);
 
-	it.each(["monitor", "enabled", "openai", "unknown"])(
-		"rejects LLM_CONTENT_FILTER_MODE=%s",
-		(mode) => {
-			expect(() =>
-				assertEuGatewayInfraConfig({ ...base, LLM_CONTENT_FILTER_MODE: mode }),
-			).toThrow(/LLM_CONTENT_FILTER_MODE/);
-		},
-	);
+	it("requires the internal classifier URL outside test and development", () => {
+		expect(() =>
+			assertEuGatewayInfraConfig({
+				...base,
+				LLM_CONTENT_FILTER_INTERNAL_URL: undefined,
+			}),
+		).toThrow("LLM_CONTENT_FILTER_INTERNAL_URL must be set");
+		expect(() =>
+			assertEuGatewayInfraConfig({
+				...base,
+				NODE_ENV: "test",
+				LLM_CONTENT_FILTER_INTERNAL_URL: undefined,
+			}),
+		).not.toThrow();
+	});
+
+	it.each([
+		"http://safety-classifier",
+		"http://safety-classifier:8080",
+		"http://safety-classifier.default.svc",
+		"https://safety-classifier.default.svc.cluster.local/",
+		"http://safety-classifier.default.svc.cluster.local./",
+	])("accepts the in-cluster classifier URL %s", (url) => {
+		expect(() =>
+			assertEuGatewayInfraConfig({
+				...base,
+				LLM_CONTENT_FILTER_INTERNAL_URL: url,
+			}),
+		).not.toThrow();
+	});
+
+	it.each([
+		"https://classifier.example.com",
+		"http://classifier.default.svc.cluster.local.example.com",
+		"http://ws./",
+		"http://safety-classifier.default.svc./",
+		"http://10.0.0.5",
+		"http://localhost:8080",
+		"ftp://safety-classifier",
+		"not a url",
+	])("rejects the classifier URL %s", (url) => {
+		expect(() =>
+			assertEuGatewayInfraConfig({
+				...base,
+				LLM_CONTENT_FILTER_INTERNAL_URL: url,
+			}),
+		).toThrow(/LLM_CONTENT_FILTER_INTERNAL_URL/);
+	});
 
 	it.each(["REDIS_HOST", "STORAGE_REDIS_HOST"])("requires %s", (name) => {
 		expect(() =>

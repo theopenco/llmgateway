@@ -2466,7 +2466,7 @@ describe("api", () => {
 					Authorization: "Bearer real-token-devpass-no-training",
 				},
 				body: JSON.stringify({
-					model: "deepseek-v4.1-flash-1017",
+					model: "deepseek-v4.1-flash-1214",
 					messages: [{ role: "user", content: "Hello compliance!" }],
 				}),
 			});
@@ -3878,6 +3878,49 @@ describe("api", () => {
 		expect(logs.length).toBe(1);
 		expect(logs[0].requestedServiceTier).toBe("priority");
 		expect(logs[0].usedServiceTier).toBeNull();
+	});
+
+	test("/v1/chat/completions bills an OpenAI fast echo at the priority tier", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id-openai-fast-echo",
+			...hashApiKeyForStorage("real-token-openai-fast-echo"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-id-openai-fast-echo",
+			...encryptProviderKeyForStorage(
+				"sk-test-key",
+				"provider-key-id-openai-fast-echo",
+				"org-id",
+			),
+			provider: "openai",
+			organizationId: "org-id",
+			baseUrl: mockServerUrl,
+		});
+
+		const res = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-openai-fast-echo",
+			},
+			body: JSON.stringify({
+				model: "openai/gpt-6.3-astra",
+				service_tier: "priority",
+				messages: [{ role: "user", content: "TRIGGER_SERVICE_TIER_FAST" }],
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.metadata?.used_service_tier).toBe("priority");
+
+		const logs = await waitForLogs(1);
+		expect(logs.length).toBe(1);
+		expect(logs[0].usedServiceTier).toBe("priority");
 	});
 
 	test("/v1/chat/completions omits service tier metadata without a tier request", async () => {
@@ -13174,6 +13217,16 @@ describe("api", () => {
 			deepinfra: "inclusionAI/Ling-3.0-flash",
 			novita: "inclusionai/ling-3.0-flash",
 		} as const;
+
+		// The DeepInfra mapping deactivates on 2026-12-15; pin the clock to
+		// when it still served.
+		beforeEach(() => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
 
 		// Anthropic custom tool + the OpenAI function tool it translates to
 		// (mirrors the mapping in anthropic.ts so the forwarded tools can be

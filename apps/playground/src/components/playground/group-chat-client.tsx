@@ -3,7 +3,6 @@
 import { useChat } from "@ai-sdk/react";
 import { X } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useEffect, useMemo, useState, useRef } from "react";
 
 import { ModelSelector } from "@/components/model-selector";
@@ -19,6 +18,7 @@ import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
 
 import { getProviderIcon } from "@llmgateway/shared/components";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
@@ -62,6 +62,16 @@ export default function GroupChatClient({
 		[chatModels, providers],
 	);
 	const availableModels: ComboboxModel[] = mapped;
+	// Indexed once: the selected-model chips otherwise rescan the ~1k-entry
+	// catalogue on every stream-driven re-render.
+	const modelById = useMemo(
+		() => new Map(availableModels.map((m) => [m.id, m])),
+		[availableModels],
+	);
+	const providerById = useMemo(
+		() => new Map(providers.map((p) => [p.id, p])),
+		[providers],
+	);
 
 	const [selectedModels, setSelectedModels] = useState<string[]>([]);
 	const [messages, setMessages] = useState<GroupMessage[]>([]);
@@ -368,12 +378,10 @@ export default function GroupChatClient({
 								{selectedModels.length > 0 && (
 									<div className="flex flex-wrap gap-2">
 										{selectedModels.map((modelId) => {
-											const model = availableModels.find(
-												(m) => m.id === modelId,
-											);
-											const providerDef = providers.find(
-												(p) => p.id === model?.providerId,
-											);
+											const model = modelById.get(modelId);
+											const providerDef = model?.providerId
+												? providerById.get(model.providerId)
+												: undefined;
 											const ProviderIcon = providerDef
 												? getProviderIcon(providerDef.id)
 												: null;

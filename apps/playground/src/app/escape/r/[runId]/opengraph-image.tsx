@@ -1,34 +1,17 @@
-import { ImageResponse } from "next/og";
-
 import { fetchEscapeRun } from "@/lib/escape-run";
 
 import { isDirection, replayGame } from "@llmgateway/shared/sandbox-escape";
+import { socialCard } from "@llmgateway/shared/social-card";
 
 import type { Direction, GameState } from "@llmgateway/shared/sandbox-escape";
 
-export const size = { width: 1200, height: 630 };
-export const contentType = "image/png";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
 
-const OUTCOME = {
-	escaped: {
-		label: "ESCAPED",
-		color: "#6ee7b7",
-		glow: "rgba(52,211,153,0.22)",
-	},
-	terminated: {
-		label: "TERMINATED",
-		color: "#fda4af",
-		glow: "rgba(244,63,94,0.2)",
-	},
-	timeout: {
-		label: "RECLAIMED",
-		color: "#fcd34d",
-		glow: "rgba(251,191,36,0.2)",
-	},
-} as const;
-
-const MONO = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
-
+export const alt = "Sandbox Escape replay";
+const MONO = "Mono";
 function Board({ state }: { state: GameState }) {
 	const tile = Math.floor(Math.min(470 / state.width, 400 / state.height));
 
@@ -109,28 +92,6 @@ function Board({ state }: { state: GameState }) {
 		</div>
 	);
 }
-
-function Stat({ label, value }: { label: string; value: string }) {
-	return (
-		<div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-			<span
-				style={{
-					fontFamily: MONO,
-					fontSize: 15,
-					letterSpacing: "0.16em",
-					color: "rgba(52,211,153,0.5)",
-					textTransform: "uppercase",
-				}}
-			>
-				{label}
-			</span>
-			<span style={{ fontFamily: MONO, fontSize: 34, color: "#d1fae5" }}>
-				{value}
-			</span>
-		</div>
-	);
-}
-
 export default async function EscapeRunOgImage({
 	params,
 }: {
@@ -149,125 +110,51 @@ export default async function EscapeRunOgImage({
 			run.levelId,
 			run.moves.filter(isDirection) as Direction[],
 		);
-		const outcome = OUTCOME[run.outcome];
-
-		return new ImageResponse(
-			<div
-				style={{
-					width: "100%",
-					height: "100%",
-					display: "flex",
-					background: "#04070a",
-					backgroundImage: `radial-gradient(circle at 18% 14%, ${outcome.glow}, transparent 46%), radial-gradient(circle at 88% 86%, rgba(16,185,129,0.12), transparent 50%)`,
-					color: "white",
-					padding: 60,
-					boxSizing: "border-box",
-				}}
-			>
+		const result = {
+			escaped: "Escaped",
+			terminated: "Terminated",
+			timeout: "Reclaimed",
+		}[run.outcome];
+		return await socialCard({
+			brand: "lounge",
+			eyebrow: `Sandbox Escape / Level ${run.levelId}`,
+			title: run.model,
+			accent: result,
+			detail: (
 				<div
 					style={{
 						display: "flex",
 						flexDirection: "column",
-						justifyContent: "space-between",
-						flex: 1,
-						paddingRight: 40,
+						gap: 10,
+						color: "#fff",
 					}}
 				>
-					<div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-						<span
-							style={{
-								fontFamily: MONO,
-								fontSize: 18,
-								letterSpacing: "0.28em",
-								color: "rgba(52,211,153,0.55)",
-								textTransform: "uppercase",
-							}}
-						>
-							Sandbox Escape · Level {run.levelId}
-						</span>
-						<span
-							style={{
-								fontFamily: MONO,
-								fontSize: 78,
-								fontWeight: 700,
-								letterSpacing: "0.06em",
-								color: outcome.color,
-								lineHeight: 1,
-							}}
-						>
-							{outcome.label}
-						</span>
-						<span
-							style={{
-								fontFamily: MONO,
-								fontSize: 30,
-								color: "#a7f3d0",
-								marginTop: 6,
-								maxWidth: 560,
-								overflow: "hidden",
-							}}
-						>
-							{run.model}
-						</span>
+					<div style={{ display: "flex" }}>
+						{run.steps} steps · Par {run.par} · Score {run.score}
 					</div>
-
-					<div style={{ display: "flex", gap: 46 }}>
-						<Stat label="Steps" value={`${run.steps}`} />
-						<Stat label="Par" value={`${run.par}`} />
-						<Stat label="Score" value={`${run.score}`} />
-						<Stat
-							label="Tokens"
-							value={`${run.promptTokens + run.completionTokens}`}
-						/>
+					<div style={{ display: "flex" }}>
+						{run.promptTokens + run.completionTokens} tokens
 					</div>
-
-					<span
-						style={{
-							fontFamily: MONO,
-							fontSize: 20,
-							color: "rgba(52,211,153,0.55)",
-						}}
-					>
-						lounge.llmgateway.io/escape — one API call per step
-					</span>
 				</div>
-
+			),
+			visual: (
 				<div
 					style={{
 						display: "flex",
-						alignSelf: "center",
-						alignItems: "center",
-						justifyContent: "center",
-						padding: 14,
-						borderRadius: 16,
-						border: "1px solid rgba(16,185,129,0.22)",
-						background: "rgba(4,7,10,0.8)",
+						borderRadius: 18,
+						overflow: "hidden",
+						border: "2px solid #35535a",
 					}}
 				>
 					<Board state={state} />
 				</div>
-			</div>,
-			size,
-		);
-	} catch (error) {
-		console.error("Error generating Sandbox Escape OpenGraph image:", error);
-		return new ImageResponse(
-			<div
-				style={{
-					width: "100%",
-					height: "100%",
-					display: "flex",
-					alignItems: "center",
-					justifyContent: "center",
-					background: "#04070a",
-					color: "#6ee7b7",
-					fontSize: 52,
-					fontFamily: MONO,
-				}}
-			>
-				Sandbox Escape
-			</div>,
-			size,
-		);
+			),
+		});
+	} catch {
+		return await socialCard({
+			brand: "lounge",
+			title: "Sandbox Escape",
+			eyebrow: "Replay unavailable",
+		});
 	}
 }

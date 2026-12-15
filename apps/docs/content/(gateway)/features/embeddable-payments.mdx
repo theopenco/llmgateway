@@ -98,6 +98,13 @@ gets a plain receipt instead.
 
 Refunds send a credit note the same way.
 
+A refunded top-up takes back the same share of what it granted: a refund of a
+quarter of the payment removes a quarter of the wallet credit, the bonus, and
+your margin. The wallet debit stops at the balance left, so credit the end-user
+already spent is not clawed back, and the margin claw-back stops at your unpaid
+margin balance, which never goes below zero. Each partial refund is booked on
+its own.
+
 <Callout type="warn">
 	We can only send a receipt to an address we have. Mint sessions with
 	`customer: { externalId: "user_123", email: "user@example.com" }` — a bare

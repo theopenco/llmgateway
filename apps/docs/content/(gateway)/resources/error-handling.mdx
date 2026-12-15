@@ -102,6 +102,8 @@ Re-enabling the organization does not reactivate its members or restore subscrip
 Rejected inference requests with a recognized API key are recorded in request logs,
 including account review or disabled-account errors, billing restrictions, and
 rate or concurrency limits. These rejections have no inference or storage charge.
+Rate and concurrency limit rejections (HTTP `429`) are sampled: at most 10 per API key
+per minute are recorded, so a client retrying in a tight loop does not flood your logs.
 Requests rejected before body parsing may have an unknown model and no request payload.
 Unrecognized or missing keys cannot be attributed to an organization and are not recorded.
 

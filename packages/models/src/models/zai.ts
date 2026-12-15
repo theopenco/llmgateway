@@ -132,6 +132,26 @@ export const zaiModels = [
 					"reasoning_effort",
 				],
 			},
+			{
+				providerId: "mistral",
+				externalId: "zai-glm-5-4",
+				inputPrice: "1.4e-6",
+				cachedInputPrice: "0.14e-6",
+				outputPrice: "4.4e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 131072,
+				maxTemperature: 1,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["low", "high", "max"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsDeveloperRole: false,
+			},
 		],
 	},
 	{
@@ -191,6 +211,7 @@ export const zaiModels = [
 		description:
 			"Lightweight GLM-5.3 variant for efficient coding and long-horizon agent tasks with a 1M context window.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-08-26"),
 		providers: [
 			{
@@ -432,6 +453,7 @@ export const zaiModels = [
 		description:
 			"Zhipu GLM-5.3 flagship coding model, post-trained on the GLM-5.2 base with stronger agentic coding and emergent cybersecurity capabilities and a 1M context window.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-08-14"),
 		providers: [
 			{
@@ -775,6 +797,7 @@ export const zaiModels = [
 		description:
 			"Zhipu GLM-5.2 flagship model for long-horizon coding and agentic engineering tasks with a 1M context window.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-06-13"),
 		providers: [
 			{
@@ -993,6 +1016,7 @@ export const zaiModels = [
 		description:
 			"Zhipu GLM-5.1 flagship model engineered for long-horizon autonomous tasks with enhanced coding and agentic capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-04-07"),
 		providers: [
 			{
@@ -1265,6 +1289,7 @@ export const zaiModels = [
 		name: "GLM-5",
 		description: "Zhipu GLM-5 with advanced reasoning capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2026-02-15"),
 		providers: [
 			{
@@ -1448,6 +1473,7 @@ export const zaiModels = [
 		name: "GLM-4.5",
 		description: "Zhipu GLM-4.5 with reasoning capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-07-28"),
 		providers: [
 			{
@@ -1478,6 +1504,7 @@ export const zaiModels = [
 		name: "GLM-4.5V",
 		description: "GLM-4.5 with vision support.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-08-11"),
 		providers: [
 			{
@@ -1521,6 +1548,7 @@ export const zaiModels = [
 		name: "GLM-4.5 Air",
 		description: "Lightweight GLM-4.5 variant.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-07-25"),
 		providers: [
 			{
@@ -1623,6 +1651,7 @@ export const zaiModels = [
 		name: "GLM-4.7",
 		description: "Latest GLM with enhanced reasoning capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-12-22"),
 		providers: [
 			{
@@ -1824,6 +1853,7 @@ export const zaiModels = [
 		name: "GLM-4.6",
 		description: "Updated GLM with reasoning capabilities.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-09-30"),
 		providers: [
 			{
@@ -1917,6 +1947,7 @@ export const zaiModels = [
 		name: "GLM-4 32B (0414-128k)",
 		description: "GLM-4 32B instruction-tuned model.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-04-14"),
 		providers: [
 			{
@@ -1942,6 +1973,7 @@ export const zaiModels = [
 		description:
 			"Flagship vision-language model (106B) with native function calling support.",
 		family: "zai",
+		openWeights: true,
 		releasedAt: new Date("2025-12-08"),
 		providers: [
 			{
@@ -2008,6 +2040,7 @@ export const zaiModels = [
 		description:
 			"Ultra-fast, lightweight vision-language model (9B) for low-latency workloads.",
 		family: "zai",
+		openWeights: true,
 		free: true,
 		stability: "unstable",
 		releasedAt: new Date("2025-12-08"),
@@ -2054,6 +2087,7 @@ export const zaiModels = [
 		description:
 			"Z.AI's CogView-4 text-to-image generation model with bilingual support and excellent text rendering.",
 		family: "zai",
+		openWeights: true,
 		output: ["text", "image"],
 		releasedAt: new Date("2025-03-04"),
 		providers: [
@@ -2094,6 +2128,7 @@ export const zaiModels = [
 		description:
 			"Z.AI's GLM-Image text-to-image generation model with hybrid auto-regressive architecture, excellent for text-rendering and knowledge-intensive generation.",
 		family: "zai",
+		openWeights: true,
 		output: ["text", "image"],
 		releasedAt: new Date("2025-01-14"),
 		providers: [

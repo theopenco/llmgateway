@@ -1,3 +1,5 @@
+import { formatNumber } from "@llmgateway/shared/number-format";
+
 export { formatCompactNumber as formatCompact } from "@llmgateway/shared/number-format";
 
 // Derived provider metrics (uptime %, latency averages, throughput) are only
@@ -5,6 +7,26 @@ export { formatCompactNumber as formatCompact } from "@llmgateway/shared/number-
 // requests in the window. Below this threshold surfaces hide the numbers
 // instead of showing misleading small-sample averages.
 export const MIN_REQUESTS_FOR_STATS = 1000;
+
+export function formatPerformanceRate(value: number) {
+	if (value > 0 && value < 0.01) {
+		return "<0.01%";
+	}
+	if (value < 100 && value > 99.99) {
+		return ">99.99%";
+	}
+	return `${value.toFixed(2)}%`;
+}
+
+export function formatThroughput(value: number) {
+	return value > 0 && value < 0.01
+		? "<0.01"
+		: formatNumber(Number(value.toFixed(2)));
+}
+
+export function formatLatency(value: number) {
+	return `${formatNumber(Math.round(value))}ms`;
+}
 
 // TTFT is averaged over streamed requests only — non-streaming requests never
 // record a first-token time — so it needs its own, additional sample gate. A

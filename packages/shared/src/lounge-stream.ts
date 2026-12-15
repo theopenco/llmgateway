@@ -139,3 +139,40 @@ export function withSseKeepalive(
 		},
 	});
 }
+
+export const LOUNGE_STREAM_INTERRUPTED_MESSAGE =
+	"The response was interrupted before it finished. Please try again.";
+
+export function endStreamOnError<T>(
+	stream: ReadableStream<T>,
+	toErrorChunk: (error: unknown) => T,
+): ReadableStream<T> {
+	const reader = stream.getReader();
+	let cancelled = false;
+	return new ReadableStream<T>({
+		async pull(controller) {
+			let result: ReadableStreamReadResult<T>;
+			try {
+				result = await reader.read();
+			} catch (error) {
+				if (!cancelled) {
+					controller.enqueue(toErrorChunk(error));
+					controller.close();
+				}
+				return;
+			}
+			if (cancelled) {
+				return;
+			}
+			if (result.done) {
+				controller.close();
+			} else {
+				controller.enqueue(result.value);
+			}
+		},
+		cancel(reason) {
+			cancelled = true;
+			return reader.cancel(reason);
+		},
+	});
+}
