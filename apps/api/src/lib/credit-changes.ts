@@ -1,14 +1,15 @@
 import { CREDIT_CHANGES_CHANNEL, redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 
-const watchers = new Map<string, Set<() => void>>();
-let subscription: Promise<void> | undefined;
+const watchers = new Map<string, Set<(changed: boolean) => void>>();
+let subscription: Promise<unknown> | undefined;
 
-async function subscribe() {
+function subscribe() {
 	const client = redisClient.duplicate({
 		enableAutoPipelining: false,
 		commandTimeout: 3000,
-		maxRetriesPerRequest: 1,
+		autoResubscribe: false,
+		retryStrategy: () => null,
 	});
 	client.on("error", (error) =>
 		logger.warn("Credit subscription failed", { error }),
@@ -22,19 +23,26 @@ async function subscribe() {
 		}
 		if (Array.isArray(ids)) {
 			for (const id of ids) {
-				watchers.get(id)?.forEach((notify) => notify());
+				watchers.get(id)?.forEach((notify) => notify(true));
 			}
 		}
 	});
-	client.once("end", () => {
+	const ready = client.subscribe(CREDIT_CHANGES_CHANNEL);
+	const reset = () => {
+		if (subscription !== ready) {
+			return;
+		}
 		subscription = undefined;
-	});
-	try {
-		await client.subscribe(CREDIT_CHANGES_CHANNEL);
-	} catch (error) {
+		for (const listeners of watchers.values()) {
+			listeners.forEach((notify) => notify(false));
+		}
+	};
+	client.once("end", reset);
+	void ready.catch(() => {
+		reset();
 		client.disconnect();
-		throw error;
-	}
+	});
+	return ready;
 }
 
 export async function watchCreditChanges(id: string, signal: AbortSignal) {
@@ -51,14 +59,13 @@ export async function watchCreditChanges(id: string, signal: AbortSignal) {
 			resolve(false);
 			return;
 		}
-		const listeners = watchers.get(id) ?? new Set<() => void>();
-		const notify = () => resolve(true);
-		listeners.add(notify);
+		const listeners = watchers.get(id) ?? new Set<(changed: boolean) => void>();
+		listeners.add(resolve);
 		watchers.set(id, listeners);
 		stop.addEventListener(
 			"abort",
 			() => {
-				listeners.delete(notify);
+				listeners.delete(resolve);
 				if (listeners.size === 0) {
 					watchers.delete(id);
 				}
