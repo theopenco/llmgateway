@@ -13,6 +13,7 @@ import { HTTPException } from "hono/http-exception";
 
 export type DecisionInputPart =
 	| { type: "input_text"; text: string }
+	| { type: "input_file"; file_data: string }
 	| {
 			type: "input_image";
 			image_url: string;
@@ -409,7 +410,10 @@ function choiceKey(value: DecisionChoiceValue): string {
 	return String(value);
 }
 
-function toTypeSafeQuestion(question: DecisionQuestion) {
+export function toKeyedQuestion(
+	question: DecisionQuestion,
+	format: "system-one" | "gemini",
+) {
 	switch (question.type) {
 		case "predicate":
 			return { type: "noul", instructions: question.instructions };
@@ -424,7 +428,10 @@ function toTypeSafeQuestion(question: DecisionQuestion) {
 					);
 				}
 				seen.add(key);
-				entries.push([key, choice.description ?? null]);
+				entries.push([
+					key,
+					choice.description ?? (format === "gemini" ? "" : null),
+				]);
 			}
 			// fromEntries defines own properties, so values such as "__proto__"
 			// or "constructor" survive as ordinary keys.
@@ -434,10 +441,11 @@ function toTypeSafeQuestion(question: DecisionQuestion) {
 				criteria: Object.fromEntries(entries),
 			};
 		}
-		case "score":
-			if (question.levels.length > MAX_SYSTEM_ONE_SCORE_LEVELS) {
+		case "score": {
+			const maxLevels = format === "gemini" ? 255 : MAX_SYSTEM_ONE_SCORE_LEVELS;
+			if (question.levels.length > maxLevels) {
 				throw badRequest(
-					`This model accepts at most ${MAX_SYSTEM_ONE_SCORE_LEVELS} score levels per question`,
+					`This model accepts at most ${maxLevels} score levels per question`,
 				);
 			}
 			return {
@@ -449,6 +457,7 @@ function toTypeSafeQuestion(question: DecisionQuestion) {
 						: level.label,
 				),
 			};
+		}
 	}
 }
 
@@ -481,7 +490,7 @@ export function toTypeSafeRequest(
 		questions: Object.fromEntries(
 			request.questions.map((question, index) => [
 				keys[index],
-				toTypeSafeQuestion(question),
+				toKeyedQuestion(question, "system-one"),
 			]),
 		),
 	};
@@ -549,6 +558,17 @@ function toDecisionAnswer(
 	return { type: "refusal", name };
 }
 
+export function fromKeyedAnswers(
+	value: unknown,
+	questions: DecisionQuestion[],
+	keys: string[],
+) {
+	const answers = asRecord(value);
+	return questions.map((question, index) =>
+		toDecisionAnswer(question, asRecord(ownValue(answers, keys[index]))),
+	);
+}
+
 /** Converts a TypeSafe response into an OpenAI decision object. */
 export function fromTypeSafeResponse(
 	upstream: Record<string, unknown>,
@@ -556,7 +576,7 @@ export function fromTypeSafeResponse(
 	responseModel: string,
 ): Record<string, unknown> {
 	const keys = questionKeys(request.questions);
-	const answers = asRecord(upstream.answers);
+
 	const usage = asRecord(upstream.usage);
 	const inputTokens =
 		typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
@@ -564,9 +584,7 @@ export function fromTypeSafeResponse(
 		typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
 	return {
 		model: responseModel,
-		answers: request.questions.map((question, index) =>
-			toDecisionAnswer(question, asRecord(ownValue(answers, keys[index]))),
-		),
+		answers: fromKeyedAnswers(upstream.answers, request.questions, keys),
 		usage: {
 			input_tokens: inputTokens,
 			input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },

@@ -1586,6 +1586,34 @@ mockOpenAIServer.post("/v1/moderations", async (c) => {
 	});
 });
 
+mockOpenAIServer.post("/v1beta/decisions", (c) => {
+	if (!c.req.header("x-goog-api-key") || c.req.query("key")) {
+		return c.json({ error: { message: "Expected API key header" } }, 401);
+	}
+	return c.json({
+		answers: {
+			q2: {
+				type: "score",
+				score: 9.5,
+				confidence: 0.95,
+				probabilities: { "9": 0.5, "10": 0.5 },
+			},
+			q1: {
+				type: "choice",
+				choice: "false",
+				confidence: 0.8,
+				probabilities: { false: 0.8, true: 0.2 },
+			},
+			q0: { type: "noul", noul: 0.92, confidence: 0.92 },
+		},
+		usage: {
+			total_input_tokens: 1234,
+			total_output_tokens: 0,
+			total_tokens: 1234,
+		},
+	});
+});
+
 mockOpenAIServer.post("/v1/systemone", async (c) => {
 	const body = await c.req.json();
 	const hasBox = Object.values(

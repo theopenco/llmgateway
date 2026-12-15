@@ -60,7 +60,7 @@ describe("decisions", () => {
 
 	async function seedProviderKey(
 		suffix: string,
-		provider: "openai" | "typesafe" | "azure",
+		provider: "openai" | "typesafe" | "azure" | "google-ai-studio",
 	) {
 		await db.insert(tables.providerKey).values({
 			id: `provider-key-${suffix}`,
@@ -199,6 +199,116 @@ describe("decisions", () => {
 		const log = logs.find((l) => l.usedModel === "openai/gpt-6-luna-decisions");
 		expect(log?.upstreamRequest).toBeDefined();
 		expect(log?.upstreamRequest).not.toHaveProperty("safety_identifier");
+	});
+
+	test("/v1/decisions translates Gemini questions and mixed media and bills total input once", async () => {
+		await seedApiKey("gemini");
+		await seedProviderKey("gemini", "google-ai-studio");
+		const levels = Array.from({ length: 11 }, (_, i) => ({ label: String(i) }));
+		const res = await postDecision("gemini", {
+			model: "gemini-decision-2",
+			input: [
+				{ role: "user", content: "Check the order." },
+				{
+					role: "user",
+					content: [
+						{
+							type: "input_image",
+							image_url: "data:image/png;base64,iVBORw0KGgo=",
+							detail: "low",
+						},
+						{ type: "input_text", text: "Compare these." },
+						{
+							type: "input_file",
+							file_data: "data:application/pdf;base64,JVBERg==",
+						},
+						{ type: "input_file", file_data: "data:audio/wav;base64,UklGRg==" },
+						{ type: "input_file", file_data: "data:video/mp4;base64,AAAAAA==" },
+					],
+				},
+			],
+			questions: [
+				{ type: "predicate", name: "is urgent?", instructions: "Urgent?" },
+				{
+					type: "choice",
+					instructions: "Refund?",
+					choices: [{ value: true }, { value: false }],
+				},
+				{ type: "score", name: "impact", instructions: "Rate it", levels },
+			],
+			safety_identifier: "client-controlled",
+		});
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.model).toBe("google-ai-studio/gemini-decision-2");
+		expect(json.answers).toMatchObject([
+			{ type: "predicate", name: "is urgent?", probability: 0.92 },
+			{
+				type: "choice",
+				name: null,
+				choice: false,
+				probabilities: [
+					{ value: true, probability: 0.2 },
+					{ value: false, probability: 0.8 },
+				],
+			},
+			{ type: "score", name: "impact", score: 9.5, confidence: 0.95 },
+		]);
+		expect(json.answers[2].probabilities[10]).toEqual({
+			value: 10,
+			label: "10",
+			probability: 0.5,
+		});
+		expect(json.usage).toMatchObject({
+			input_tokens: 1234,
+			output_tokens: 0,
+			total_tokens: 1234,
+			cost: 0.0001234,
+		});
+		const [log] = await waitForLogs(1);
+		expect(log.promptTokens).toBe("1234");
+		expect(log.completionTokens).toBe("0");
+		expect(log.estimatedCost).toBe(false);
+		expect(Number(log.cost)).toBe(json.usage.cost);
+		expect(JSON.stringify(log.messages)).not.toContain("base64");
+		expect(log.upstreamRequest).not.toHaveProperty("safety_identifier");
+		expect(log.upstreamRequest).toMatchObject({
+			model: "gemini-decision-2",
+			input: [
+				{ type: "text", text: "Check the order." },
+				{
+					type: "image",
+					mime_type: "image/png",
+					data: "iVBORw0KGgo=",
+					resolution: "low",
+				},
+				{ type: "text", text: "Compare these." },
+				{ type: "document", mime_type: "application/pdf", data: "JVBERg==" },
+				{ type: "audio", mime_type: "audio/wav", data: "UklGRg==" },
+				{ type: "video", mime_type: "video/mp4", data: "AAAAAA==" },
+			],
+			questions: {
+				q0: { type: "noul", instructions: "Urgent?" },
+				q1: { type: "choice", criteria: { true: "", false: "" } },
+				q2: { type: "score", criteria: levels.map((level) => level.label) },
+			},
+		});
+	});
+
+	test.each([
+		["gemini-decision-2", "https://example.com/doc.pdf"],
+		["gemini-decision-2", "data:text/html;base64,SGk="],
+		["gpt-6-luna-decisions", "data:application/pdf;base64,JVBERg=="],
+		["jev", "data:video/mp4;base64,AAAAAA=="],
+	])("rejects unsupported input_file for %s: %s", async (model, file_data) => {
+		await seedApiKey("file");
+		const res = await postDecision("file", {
+			model,
+			input: [{ role: "user", content: [{ type: "input_file", file_data }] }],
+			questions: [QUESTIONS[1]],
+		});
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.message).toContain("input_file");
 	});
 
 	test("/v1/decisions serves Jev by translating to TypeSafe System One", async () => {

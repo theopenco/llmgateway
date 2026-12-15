@@ -1,4 +1,5 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { HTTPException } from "hono/http-exception";
 
 import {
 	rateLimitHeaders,
@@ -6,9 +7,16 @@ import {
 } from "@/lib/error-schemas.js";
 import { usageCostSchema } from "@/lib/usage-cost.js";
 
-import { getDecisionsUpstreamPath } from "@llmgateway/actions";
+import {
+	getDecisionsUpstreamPath,
+	type DecisionWireFormat,
+} from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 
+import {
+	fromGeminiAnswers,
+	toGeminiDecisionRequest,
+} from "./gemini-translation.js";
 import { handleDecisionRequest } from "./handle-decision-request.js";
 import { loadDecisionImage } from "./load-decision-image.js";
 import {
@@ -40,12 +48,25 @@ const inputImageSchema = z.object({
 	detail: z.enum(["low", "high", "auto", "original"]).nullable().optional(),
 });
 
+const inputFileSchema = z.object({
+	type: z.literal("input_file"),
+	file_data: z.string().openapi({
+		description: "A base64 audio, video or PDF data URL for Gemini decisions.",
+	}),
+});
+
 const inputMessageSchema = z.object({
 	type: z.literal("message").optional(),
 	role: z.literal("user"),
 	content: z.union([
 		z.string(),
-		z.array(z.discriminatedUnion("type", [inputTextSchema, inputImageSchema])),
+		z.array(
+			z.discriminatedUnion("type", [
+				inputTextSchema,
+				inputImageSchema,
+				inputFileSchema,
+			]),
+		),
 	]),
 });
 
@@ -108,7 +129,7 @@ const decisionRequestSchema = z.object({
 	}),
 	input: z.union([z.string(), z.array(inputMessageSchema)]).openapi({
 		description:
-			"The text or images to evaluate for every question: a string, or user messages with `input_text` and `input_image` parts. Image input depends on the model.",
+			"Shared input: a string or user messages with `input_text`, `input_image` or `input_file` parts. Media support depends on the model.",
 		example: "I was charged twice for my order.",
 	}),
 	questions: z.array(questionSchema).min(1).openapi({
@@ -179,7 +200,11 @@ function summarizeInput(input: DecisionInput): string {
 							? message.content
 							: message.content
 									.map((part) =>
-										part.type === "input_text" ? part.text : "[image]",
+										part.type === "input_text"
+											? part.text
+											: part.type === "input_file"
+												? "[file]"
+												: "[image]",
 									)
 									.join("\n"),
 					)
@@ -194,11 +219,21 @@ function tokenCount(value: unknown): number | null {
 		: null;
 }
 
-function readUsage(upstream: Record<string, unknown>) {
+function readUsage(
+	upstream: Record<string, unknown>,
+	wireFormat: DecisionWireFormat,
+) {
 	const usage =
 		upstream.usage && typeof upstream.usage === "object"
 			? (upstream.usage as Record<string, unknown>)
 			: {};
+	if (wireFormat === "gemini") {
+		return {
+			inputTokens:
+				tokenCount(usage.total_input_tokens) ?? tokenCount(usage.total_tokens),
+			outputTokens: 0,
+		};
+	}
 	const details =
 		usage.input_tokens_details && typeof usage.input_tokens_details === "object"
 			? (usage.input_tokens_details as Record<string, unknown>)
@@ -237,7 +272,7 @@ const createDecision = createRoute({
 	operationId: "v1_decisions",
 	summary: "Decisions",
 	description:
-		"Evaluate text or images against typed questions and get calibrated predicate, choice and score answers back. OpenAI-compatible API.",
+		"Evaluate shared text or media against typed questions and get calibrated predicate, choice and score answers back. OpenAI-compatible API.",
 	method: "post",
 	path: "/",
 	security: [
@@ -321,17 +356,31 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 					`${question.name ?? `#${index + 1}`} (${question.type})`,
 			)
 			.join(", ")}`,
-		// System One providers get a translated request; OpenAI and Airside
-		// carriers take the OpenAI-compatible body as-is.
 		buildUpstreamRequest: (
 			providerId,
 			upstreamModel,
 			safetyIdentifier,
 			wireFormat,
 		) => {
+			const path = getDecisionsUpstreamPath(providerId, wireFormat);
+			if (wireFormat === "gemini") {
+				return { path, ...toGeminiDecisionRequest(upstreamModel, request) };
+			}
+			if (
+				Array.isArray(request.input) &&
+				request.input.some(
+					({ content }) =>
+						Array.isArray(content) &&
+						content.some((part) => part.type === "input_file"),
+				)
+			) {
+				throw new HTTPException(400, {
+					message: "This decision model does not accept input_file parts.",
+				});
+			}
 			if (wireFormat === "openai") {
 				return {
-					path: getDecisionsUpstreamPath(providerId, wireFormat),
+					path,
 					body: {
 						model: upstreamModel,
 						input: request.input,
@@ -347,7 +396,7 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 			const images = planTypeSafeImages(request.input);
 			const body = toTypeSafeRequest(upstreamModel, request, images.refs);
 			return {
-				path: getDecisionsUpstreamPath(providerId, wireFormat),
+				path,
 				body,
 				// Azure's System One route takes neither images nor TypeSafe's
 				// opt-ins.
@@ -371,13 +420,24 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 			};
 		},
 		normalizeResponse: (_providerId, upstream, responseModel, wireFormat) => {
-			const body =
-				wireFormat === "openai"
-					? { ...upstream, model: responseModel }
-					: fromTypeSafeResponse(upstream, request, responseModel);
+			let body: Record<string, unknown>;
+			switch (wireFormat) {
+				case "openai":
+					body = { ...upstream, model: responseModel };
+					break;
+				case "system-one":
+					body = fromTypeSafeResponse(upstream, request, responseModel);
+					break;
+				case "gemini":
+					body = {
+						model: responseModel,
+						answers: fromGeminiAnswers(upstream.answers, request.questions),
+					};
+					break;
+			}
 			return {
 				body,
-				...readUsage(upstream),
+				...readUsage(upstream, wireFormat),
 				logContent: body.answers,
 			};
 		},

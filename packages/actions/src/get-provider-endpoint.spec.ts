@@ -1918,6 +1918,9 @@ it(
 describe("getDecisionsUpstreamPath", () => {
 	it("routes each decision wire format to its provider path", () => {
 		expect(getDecisionsUpstreamPath("openai")).toBe("/v1/decisions");
+		expect(getDecisionsUpstreamPath("google-ai-studio")).toBe(
+			"/v1beta/decisions",
+		);
 		expect(getDecisionsUpstreamPath("azure", "openai")).toBe(
 			"/openai/v1/decisions",
 		);
