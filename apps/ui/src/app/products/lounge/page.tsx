@@ -148,8 +148,8 @@ export default function LoungeProductPage() {
 						<ProductScreenshot
 							slug="playground"
 							alt="Lounge chat with multiple frontier AI models"
-							title="One chat for every model"
-							description="Claude Opus, GPT-5, Gemini Pro, and Grok in a single conversation view — with real-time usage and per-message cost."
+							title="Switch models in one chat"
+							description="Keep your conversation when you switch between supported models. See usage and cost per message."
 						/>
 						<ProductScreenshot
 							slug="image-studio"
@@ -161,13 +161,13 @@ export default function LoungeProductPage() {
 							slug="video-studio"
 							alt="Lounge Video Studio generating AI videos"
 							title="Video Studio"
-							description="Create AI-generated videos with Sora, Veo, Kling, and more — resolution, duration, and audio options in one interface."
+							description="Create videos from prompts or reference images. Choose the resolution, duration, and audio settings your model supports."
 						/>
 						<ProductScreenshot
 							slug="audio-studio"
 							alt="Lounge Audio Studio generating speech from text"
 							title="Audio Studio"
-							description="Text to speech with ElevenLabs, OpenAI, and Gemini voices — pick a voice, generate, and download."
+							description="Choose a voice, generate speech from text, and download the result."
 						/>
 						<ProductScreenshot
 							slug="decision-studio"

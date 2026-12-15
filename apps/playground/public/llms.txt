@@ -22,7 +22,7 @@ Last updated: 2026-12-15
 - [Video studio](https://lounge.llmgateway.io/video): Generate short videos from text prompts.
 - [Audio studio](https://lounge.llmgateway.io/audio): Turn text into speech with supported voices and models.
 - [Decision studio](https://lounge.llmgateway.io/decisions): Run decision models on text or images and get typed yes/no, pick-one, and rating answers with probabilities.
-- [Voice calls](https://lounge.llmgateway.io/realtime): Realtime speech-to-speech conversations.
+- [Voice and live transcription](https://lounge.llmgateway.io/realtime): Realtime sessions require a regular pay-as-you-go workspace, not membership credits.
 - [Group chat](https://lounge.llmgateway.io/group): A council of 2–5 models taking turns debating a topic in one shared conversation.
 - [Canvas](https://lounge.llmgateway.io/canvas): Build UIs from JSON specs with live preview.
 - [Projects](https://docs.llmgateway.io/learn/playground-projects): Share files, instructions, and memories across related chats.

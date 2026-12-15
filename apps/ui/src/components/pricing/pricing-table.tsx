@@ -151,7 +151,8 @@ const pricingFeatures: PricingFeature[] = [
 	},
 	{
 		name: "Zero Data Retention",
-		description: "No payload storage, caching, or retaining providers",
+		description:
+			"No payloads in request logs or response cache. A separate child safety exception can apply.",
 		learnMoreLink: "/enterprise/zero-data-retention",
 		learnMoreText: "Learn more →",
 		free: false,
@@ -301,7 +302,7 @@ export function PricingTable() {
 										Contact us
 									</div>
 									<div className="mt-1 text-xs font-medium text-blue-600 dark:text-blue-400">
-										30-day trial
+										30-day production pilot
 									</div>
 								</th>
 							</tr>

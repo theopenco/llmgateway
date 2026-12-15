@@ -52,7 +52,7 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 
 | Field              | Type             | Required | Description                                                                                                                                                      |
 | ------------------ | ---------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`            | string           | yes      | Any video-capable model from the filtered models page                                                                                                            |
+| `model`            | string           | no       | Defaults to `veo-3.1-generate-preview`. Set a different [video model](https://llmgateway.io/models/video) to override it.                                        |
 | `prompt`           | string           | yes      | Text prompt for the video. Not needed with `draft_id`                                                                                                            |
 | `seconds`          | number           | yes      | Duration in seconds. Supported values depend on the model (see below). Not needed with `draft_id`                                                                |
 | `size`             | string           | no       | `widthxheight`, limited to the sizes supported by the selected model. Defaults to `1280x720`, or to the model's closest landscape size when it has no `1280x720` |

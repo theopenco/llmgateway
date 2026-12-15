@@ -128,7 +128,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond video",
-				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, image, audio, voice calls on the same credits`,
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, plus image and audio generation. Voice calls require pay-as-you-go.`,
 				them: "Image and audio tools; chat through its ChatGPT plugin",
 				usWins: true,
 			},
@@ -287,7 +287,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond media",
-				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, voice calls, decisions`,
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, pay-as-you-go voice calls, decisions`,
 				them: "Image, audio, 3D and custom model APIs",
 			},
 		],
@@ -323,7 +323,7 @@ export const studioComparisons: Comparison[] = [
 			"You want a studio to iterate on shots, not an API form",
 			"You compare Veo, Kling and Seedance side by side before choosing",
 			"You want a membership that stretches the same per-second rates 2–3×",
-			"You also chat, generate images and speech, or take voice calls",
+			"You also chat, generate images and speech, or use pay-as-you-go voice calls",
 		],
 		switchHeading: "Looking for a fal alternative for video?",
 		whySwitch: [
@@ -477,7 +477,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond voice",
-				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, image, video, voice calls`,
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, image, video, pay-as-you-go voice calls`,
 				them: "Speech to text, agents, image and video",
 			},
 		],
@@ -643,7 +643,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond images",
-				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, video, audio, voice calls`,
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, video, audio, pay-as-you-go voice calls`,
 				them: "Video generation; HD from Standard",
 			},
 		],
@@ -821,7 +821,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Beyond images",
-				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, voice calls, decisions`,
+				us: `Chat with ${MARKETING_STATS.chatModels} models across plans, pay-as-you-go voice calls, decisions`,
 				them: "Video, real-time, 3D and lip sync",
 			},
 		],
@@ -933,7 +933,7 @@ export const studioComparisons: Comparison[] = [
 			"ChatGPT Voice runs one OpenAI model with daily hour limits. Lounge Voice Calls let you pick OpenAI, Google or xAI realtime models and pay per token.",
 		eyebrow: "One voice model vs your choice of realtime model",
 		verdict:
-			"ChatGPT Voice is the easiest voice assistant to start: it's part of ChatGPT, Free gets limited access, and Go and Plus get 3 hours a day of GPT-Live-1.1. Lounge Voice Calls is a phone line to the realtime model you choose, from OpenAI, Google or xAI, with its own voice list, a saved transcript for every call and token totals as you talk. Calls run on the same Realtime API you can build on, and bill per token with no daily cap.",
+			"ChatGPT Voice is the easiest voice assistant to start: it's part of ChatGPT, Free gets limited access, and Go and Plus get 3 hours a day of GPT-Live-1.1. Lounge Voice Calls is a phone line to the realtime model you choose, from OpenAI, Google or xAI, with its own voice list, a saved transcript for every call and token totals as you talk. Calls run on the same Realtime API you can build on, and bill a pay-as-you-go organization at provider rates.",
 		usPrice: "Pay per token",
 		themPrice: "Included in ChatGPT plans",
 		table: [
@@ -945,7 +945,7 @@ export const studioComparisons: Comparison[] = [
 			},
 			{
 				label: "Usage limits",
-				us: "No daily cap; billed per token",
+				us: "Pay-as-you-go billing, subject to session and account limits",
 				them: "Free: limited. Go and Plus: 3 hours. Pro: 15 hours or unlimited, per rolling 24 hours",
 			},
 			{

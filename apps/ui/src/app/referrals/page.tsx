@@ -159,7 +159,11 @@ const devPlans = [
 
 const comparisonRows = [
 	{ feature: "Platform fee", us: "5%", them: "5.5%" },
-	{ feature: "BYOK fee", us: "Free", them: "1M free reqs/mo, then 5%" },
+	{
+		feature: "BYOK fee",
+		us: "Free",
+		them: "Pay-as-you-go: $25,000 of list-price inference per month included, then 5%. Enterprise: custom allowance.",
+	},
 	{ feature: "Auto failover", us: "Built-in", them: "Yes" },
 	{ feature: "Analytics", us: "Request-level insights", them: "Logs + export" },
 	{ feature: "Self-hosting", us: "Free (AGPLv3)", them: null },

@@ -47,7 +47,7 @@ const comparisonData = [
 				description: "Use your own provider API keys",
 				llmgateway: "Free — pay providers directly",
 				openrouter:
-					"Standard/Business: $25k allowance; Enterprise: $200k; then 5%",
+					"Pay-as-you-go: $25,000 of list-price inference per month included, then 5%. Enterprise: custom allowance.",
 			},
 			{
 				title: "Self-hosting option",

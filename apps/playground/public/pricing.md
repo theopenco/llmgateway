@@ -26,7 +26,7 @@ Last updated: 2026-12-15
 ## Every membership includes
 
 - Switch models mid-conversation; run the same prompt against several models at once
-- Image, video, and audio generation from the same credit balance
+- Image, video, and generated speech use the same credit balance as chat. Live voice calls and transcription require a separate pay-as-you-go organization.
 - Projects with knowledge files, shareable read-only chat links
 - Unused membership credits expire at renewal. Cancelling preserves access through the paid period.
 

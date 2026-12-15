@@ -47,7 +47,7 @@ export const STUDIOS: Record<Studio, StudioProfile> = {
 		product: "Lounge",
 		href: "/",
 		cta: "Start chatting free",
-		finalHeading: "Every model. One subscription.",
+		finalHeading: "Compare chat models in one place.",
 		finalBody: `Compare replies from ${MARKETING_STATS.chatModels} chat models across plans. Switch models mid-conversation.`,
 		membership: true,
 	},
@@ -76,7 +76,7 @@ export const STUDIOS: Record<Studio, StudioProfile> = {
 		product: "Lounge Audio Studio",
 		href: "/audio",
 		cta: "Open Audio Studio",
-		finalHeading: "Every voice model. One place to compare.",
+		finalHeading: "Compare generated speech in one place.",
 		finalBody:
 			"ElevenLabs, Qwen and more text-to-speech models side by side, with the same credits you use for chat, images and video.",
 		membership: true,
@@ -255,10 +255,10 @@ const baseChatComparisons: Comparison[] = [
 		competitorFull: "ChatGPT (OpenAI)",
 		competitorTagline: "The mainstream default — OpenAI models only",
 		category: "single-vendor",
-		metaTitle: "Lounge vs ChatGPT — every model, one subscription",
+		metaTitle: "Lounge vs ChatGPT — compare chat models and pricing",
 		metaDescription:
 			"ChatGPT only runs OpenAI models. Lounge gives you GPT, Claude, Gemini and Grok on one $19/mo subscription — switch models mid-chat.",
-		eyebrow: "Single vendor vs every frontier model",
+		eyebrow: "Single vendor vs multi-model chat",
 		verdict:
 			"ChatGPT is the most polished single-vendor assistant, and at $20/mo Plus you get GPT plus native image and voice. But you only ever get OpenAI models. Lounge runs GPT, Claude, Gemini, and Grok side by side for $19/mo — so you stop paying separate subscriptions to reach the model that's actually best for the task.",
 		usPrice: "$19/mo",
@@ -278,7 +278,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Entry paid plan",
-				us: "$9 Starter, $19 Plus (all frontier models)",
+				us: "$9 Starter, $19 Plus with frontier chat models",
 				them: "$8 Go (with ads), $20 Plus",
 			},
 			{
@@ -293,8 +293,8 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Video generation",
-				us: "Yes — Veo, Wan and others",
-				them: "Sora, on higher tiers",
+				us: "Yes, in Video Studio",
+				them: "Check current plan and regional availability",
 			},
 			{
 				label: "Multi-model council debates",
@@ -327,7 +327,7 @@ const baseChatComparisons: Comparison[] = [
 			{
 				heading: "Features beyond chat",
 				us: "Image, video, and audio generation plus multi-model council debates all sit in the same subscription and the same credit balance.",
-				them: "ChatGPT has excellent native image generation, Advanced Voice, and Sora video on higher tiers — a genuinely strong, well-integrated suite.",
+				them: "ChatGPT combines native image generation and voice conversations in its own interface.",
 				bottomLine:
 					"ChatGPT's native media is more polished; Lounge covers more providers under one balance.",
 			},
@@ -335,7 +335,7 @@ const baseChatComparisons: Comparison[] = [
 		chooseThem: [
 			"You're happy living inside OpenAI's ecosystem and Custom GPTs",
 			"You want the most polished native image and voice experience",
-			"You rely on Sora video or Agent Mode specifically",
+			"You rely on ChatGPT Agent Mode",
 		],
 		chooseUs: [
 			"You want GPT, Claude, Gemini, and Grok without three subscriptions",
@@ -359,11 +359,11 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				q: "Can I still use GPT-5 on Lounge?",
-				a: "Yes. GPT-5 and the rest of the OpenAI lineup are available on the Plus and Pro plans. Starter covers most models but excludes frontier tiers like GPT-5.",
+				a: "Plus and Pro include frontier chat models. Check the Lounge Plan filter in the model directory for current access by tier.",
 			},
 			{
 				q: "How is the pricing different from ChatGPT Plus?",
-				a: "Both are about $20/mo, but ChatGPT Plus only buys OpenAI models. On Lounge your $19 becomes $47.50 of credits at provider rates that you can spend across every model, with pay-as-you-go top-ups as a fallback.",
+				a: "Both are about $20/mo, but ChatGPT Plus only buys OpenAI models. On Lounge your $19 becomes $47.50 of credits at provider rates that you can spend on supported chat and media models, with pay-as-you-go top-ups as a fallback.",
 			},
 			{
 				q: "Does it have image generation like ChatGPT?",
@@ -377,7 +377,7 @@ const baseChatComparisons: Comparison[] = [
 		competitorFull: "Claude (Anthropic)",
 		competitorTagline: "Best-in-class writing and code — Anthropic models only",
 		category: "single-vendor",
-		metaTitle: "Lounge vs Claude — keep Claude, add every other model",
+		metaTitle: "Lounge vs Claude — compare chat models and pricing",
 		metaDescription:
 			"Claude Pro is $20/mo for Anthropic models only. Lounge keeps Claude and adds GPT, Gemini and Grok on one $19/mo balance — no opaque limits.",
 		eyebrow: "One great model vs all of them",
@@ -412,7 +412,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Entry paid plan",
-				us: "$19 Plus (all frontier models)",
+				us: "$19 Plus with frontier chat models",
 				them: "$20 Pro, then $100 / $200 Max",
 			},
 			{
@@ -609,7 +609,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				q: "How is this different from Google AI Pro?",
-				a: "Google AI Pro is $19.99/mo for Google's models plus storage and YouTube perks, with value tied to your Google account. Lounge is $19/mo for every frontier model on a standalone, transparent credit balance.",
+				a: "Google AI Pro is $19.99/mo for Google's models plus storage and YouTube perks, with value tied to your Google account. Lounge is $19/mo for Plus with frontier chat models on a standalone, transparent credit balance.",
 			},
 			{
 				q: "Does it generate video like Gemini?",

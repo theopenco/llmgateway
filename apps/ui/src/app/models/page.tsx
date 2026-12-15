@@ -8,6 +8,7 @@ import { JsonLd } from "@/components/seo/json-ld";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import { pageTitle } from "@/lib/page-title";
 
+import { isVisibleMapping } from "@llmgateway/shared/components";
 import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 
 const CATEGORY_LINKS: ReadonlyArray<{ href: string; label: string }> = [
@@ -67,6 +68,18 @@ export default async function ModelsPage() {
 		fetchProviders(),
 	]);
 
+	const now = new Date();
+	const listedModels = models.filter((model) =>
+		model.mappings.some(
+			(mapping) =>
+				mapping.providerId !== "llmgateway" &&
+				isVisibleMapping(
+					mapping,
+					{ status: null, showDeactivated: false },
+					now,
+				),
+		),
+	);
 	// Standalone top-level ItemList (referenced by the CollectionPage via @id)
 	// so parsers that only inspect top-level @type values still see the list.
 	const itemListSchema = {
@@ -74,8 +87,8 @@ export default async function ModelsPage() {
 		"@type": "ItemList",
 		"@id": "https://llmgateway.io/models#model-list",
 		name: "LLM Models List",
-		numberOfItems: models.length,
-		itemListElement: models.map((model, index) => ({
+		numberOfItems: listedModels.length,
+		itemListElement: listedModels.map((model, index) => ({
 			"@type": "ListItem",
 			position: index + 1,
 			url: `https://llmgateway.io/models/${encodeURIComponent(model.id)}`,

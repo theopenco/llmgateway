@@ -324,11 +324,15 @@ export default async function ComparePage({ params }: PageProps) {
 					<div className="grid gap-4 sm:grid-cols-3">
 						{(
 							[
-								{ name: "Starter", ...US.plans.starter, note: "Most models" },
+								{
+									name: "Starter",
+									...US.plans.starter,
+									note: "Everyday chat models",
+								},
 								{
 									name: "Plus",
 									...US.plans.plus,
-									note: "Every frontier model",
+									note: "Adds frontier chat models",
 									popular: true,
 								},
 								{ name: "Pro", ...US.plans.pro, note: "Best value at volume" },
@@ -373,7 +377,7 @@ export default async function ComparePage({ params }: PageProps) {
 						{comparison.studio === "video" ||
 						comparison.studio === "image" ||
 						comparison.studio === "audio"
-							? "Every plan, Starter included, covers every image, video and audio model."
+							? "All tiers cover media generation. Live voice calls and transcription require pay-as-you-go credits."
 							: "Starter includes everyday chat models. Plus and Pro also include frontier chat models."}
 					</p>
 				</section>

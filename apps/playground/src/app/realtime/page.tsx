@@ -21,14 +21,14 @@ import type { Project, Organization } from "@/lib/types";
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-	title: pageTitle("AI Voice Calls — Realtime Speech to Speech"),
+	title: pageTitle("AI Voice Calls and Live Transcription"),
 	description:
-		"Have live voice conversations with realtime speech-to-speech models. Pick a model and voice, talk naturally, interrupt mid-sentence, and read both transcripts.",
+		"Talk to a model or transcribe live speech in Lounge. Both modes use a regular pay-as-you-go workspace, not a Lounge membership.",
 	alternates: { canonical: "/realtime" },
 	openGraph: {
-		title: "AI Voice Calls — Realtime Speech to Speech | Lounge",
+		title: "AI Voice Calls and Live Transcription | Lounge",
 		description:
-			"Live voice conversations with realtime speech-to-speech models. Pick a model and voice, interrupt mid-sentence, and read both transcripts.",
+			"Talk to a model or transcribe live speech in Lounge. Both modes use a regular pay-as-you-go workspace, not a Lounge membership.",
 		type: "website",
 		url: "https://lounge.llmgateway.io/realtime",
 	},

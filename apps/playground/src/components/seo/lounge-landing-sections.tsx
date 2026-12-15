@@ -10,16 +10,15 @@ import {
 	SELF_REFUND_WINDOW_DAYS,
 } from "@llmgateway/shared";
 
-const MODEL_FAMILIES = [
-	"GPT-5",
-	"Claude Opus",
-	"Claude Sonnet",
-	"Gemini Pro",
-	"Gemini Flash",
-	"Grok",
-	"DeepSeek",
-	"Llama",
-	"Mistral",
+const CHAT_FEATURES = [
+	"Model comparison",
+	"Group discussions",
+	"Projects",
+	"Skills",
+	"Web search",
+	"File uploads",
+	"Connectors",
+	"Canvas",
 ];
 
 const STUDIOS = [
@@ -99,7 +98,7 @@ const PLANS = [
 		price: CHAT_PLAN_PRICES.starter,
 		allowance: getChatPlanCreditsLimit("starter"),
 		description:
-			"The fast models — Claude Sonnet and Haiku, Gemini Flash, and hundreds more.",
+			"Everyday chat models plus image, video, and audio generation.",
 	},
 	{
 		name: "Plus",
@@ -112,8 +111,7 @@ const PLANS = [
 		name: "Pro",
 		price: CHAT_PLAN_PRICES.pro,
 		allowance: getChatPlanCreditsLimit("pro"),
-		description:
-			"The same full catalogue with the largest allowance, for heavy daily use.",
+		description: "The same models as Plus, with the largest monthly allowance.",
 	},
 ];
 
@@ -129,7 +127,7 @@ const FAQ_ITEMS = [
 	},
 	{
 		question: "How much does a Lounge membership cost?",
-		answer: `Starter is $${CHAT_PLAN_PRICES.starter}/month for the fast models, Plus is $${CHAT_PLAN_PRICES.plus}/month and adds frontier chat models, and Pro is $${CHAT_PLAN_PRICES.pro}/month for heavy daily use. Every tier includes a credit allowance worth more than the price you pay, refreshed each billing cycle.`,
+		answer: `Starter is $${CHAT_PLAN_PRICES.starter}/month for everyday chat and media generation, Plus is $${CHAT_PLAN_PRICES.plus}/month and adds frontier chat models, and Pro is $${CHAT_PLAN_PRICES.pro}/month for heavy daily use. Every tier includes a credit allowance worth more than the price you pay, refreshed each billing cycle.`,
 	},
 	{
 		question: "Do I still need ChatGPT Plus, Claude Pro, or Gemini Advanced?",
@@ -139,7 +137,7 @@ const FAQ_ITEMS = [
 	{
 		question: "Can Lounge generate images, video, and audio?",
 		answer:
-			"Yes. All membership tiers include the image, video, and audio studios. Each generation uses credits from the selected workspace.",
+			"Yes. All membership tiers cover image, video, and audio generation. Realtime voice calls and live transcription require a separate pay-as-you-go workspace.",
 	},
 	{
 		question: "Are my conversations private?",
@@ -232,12 +230,12 @@ export function LoungeLandingSections() {
 						</p>
 					</div>
 					<ul className="flex flex-wrap content-start items-start gap-2.5">
-						{MODEL_FAMILIES.map((family) => (
+						{CHAT_FEATURES.map((feature) => (
 							<li
-								key={family}
+								key={feature}
 								className="rounded-full border border-border/70 bg-muted/40 px-4 py-1.5 font-mono text-sm text-foreground"
 							>
-								{family}
+								{feature}
 							</li>
 						))}
 						<li className="rounded-full border border-lounge-gold/40 bg-lounge-gold/10 px-4 py-1.5 font-mono text-sm text-lounge-gold">
