@@ -145,7 +145,7 @@ const speechRequestSchema = z.object({
 	...clientSafetyIdentifierFields,
 	model: z.string().openapi({
 		description: "ID of the speech generation (text-to-speech) model to use.",
-		example: "gemini-2.5-flash-preview-tts",
+		example: "gemini-3.8-flash-tts",
 	}),
 	input: z.string().min(1).openapi({
 		description: "The text to synthesize into speech.",
@@ -165,17 +165,17 @@ const speechRequestSchema = z.object({
 		.optional()
 		.openapi({
 			description:
-				"The audio format of the returned audio. OpenAI models support mp3 (default), opus, aac, flac, wav and pcm. Gemini models emit PCM, so only wav (default) and pcm are supported.",
+				"OpenAI speech supports mp3 (default), opus, aac, flac, wav and pcm. ElevenLabs supports mp3 (default), wav, pcm and opus. Gemini speech supports wav (default) and pcm. Qwen and Orpheus support wav only. Music returns mp3 on AI Studio and wav on Vertex.",
 			example: "wav",
 		}),
 	speed: z.number().min(0.25).max(4).optional().openapi({
 		description:
-			"Playback speed hint. Forwarded to OpenAI models; not applied by Gemini speech models.",
+			"Playback speed hint forwarded to OpenAI, Azure and ElevenLabs. Gemini, Qwen and Orpheus speech ignore it.",
 		example: 1,
 	}),
 	instructions: z.string().optional().openapi({
 		description:
-			"Optional style/delivery instructions prepended to the input as a natural-language directive (e.g. 'Say cheerfully').",
+			"Optional delivery style on supported models. Gemini 3.8 uses style metadata so the instruction is not spoken.",
 		example: "Say in a warm, friendly tone",
 	}),
 });

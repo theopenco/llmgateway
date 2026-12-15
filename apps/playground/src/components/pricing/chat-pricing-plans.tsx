@@ -40,10 +40,10 @@ const plans: PlanContent[] = [
 		name: "Starter",
 		tier: "starter",
 		description: "Everyday chat on fast, capable models",
-		tagline: "All the fast models, one bill",
+		tagline: "For everyday conversations",
 		frontierIncluded: false,
 		features: [
-			"Claude Sonnet plus fast models like Haiku & Gemini Flash",
+			"Access to the Starter chat catalog",
 			"Chat, image, video & audio studios",
 			"Real-time usage and per-message cost",
 			"Upgrade to frontier models anytime — takes effect instantly",
@@ -52,12 +52,12 @@ const plans: PlanContent[] = [
 	{
 		name: "Plus",
 		tier: "plus",
-		description: "Every frontier model in one place",
-		tagline: "Replaces ChatGPT Plus + Claude Pro + Gemini",
+		description: "Everyday and frontier chat models",
+		tagline: "More models and monthly credits",
 		popular: true,
 		frontierIncluded: true,
 		features: [
-			"Claude Opus, GPT-5, Gemini Pro & Grok 4 — every frontier model",
+			"Everything in Starter, plus frontier chat models",
 			"Chat, image, video & audio studios",
 			"Headroom for long daily sessions",
 			"Email support",
@@ -71,7 +71,7 @@ const plans: PlanContent[] = [
 		frontierIncluded: true,
 		features: [
 			"Everything in Plus, with the most headroom",
-			"Best 3× credit rate — lowest cost per message",
+			"Largest monthly credit allowance",
 			"Priority support",
 		],
 	},
@@ -399,7 +399,7 @@ export function ChatPricingPlans({
 											<span className="font-semibold text-foreground tabular-nums">
 												{formatCount(estimate.frontier)}
 											</span>{" "}
-											on Claude Sonnet
+											at the higher example rate
 										</>
 									)}
 								</div>

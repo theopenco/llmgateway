@@ -23,14 +23,10 @@ LLM Gateway supports two retention levels that can be configured per organizatio
 </Callout>
 
 <Callout type="warning">
-	**Retain All Data** is an [Enterprise](https://llmgateway.io/enterprise)
-	feature. New organizations default to Metadata Only and cannot enable Retain
-	All Data unless they are on Enterprise. Existing non-Enterprise organizations
-	that currently have Retain All Data enabled keep it until **November 8,
-	2026**, when the hosted platform (llmgateway.io) switches them to Metadata
-	Only automatically; they can switch to Metadata Only earlier themselves.
-	Self-hosted deployments are not switched automatically. Once off, Retain All
-	Data cannot be turned back on without Enterprise.
+	**Retain All Data** requires [Enterprise](https://llmgateway.io/enterprise).
+	The hosted transition for non-Enterprise organizations ended on November 8,
+	2026. Self-hosted deployments were not switched automatically. Once disabled,
+	full retention cannot be re-enabled without Enterprise.
 </Callout>
 
 <Callout type="warning">
@@ -85,7 +81,7 @@ Only organization **owners** can change the retention level — admins and proje
 
 ## Retention Periods
 
-Data is retained for 30 days for all users, regardless of plan. After the retention period expires, the stored payloads (prompts, completions, tool payloads, raw request and response bodies) are automatically cleared; request metadata used for analytics is kept. Payloads already stored by a non-Enterprise organization during the transition window follow the same 30-day period after it switches to Metadata Only.
+Full request and response payloads in activity logs are cleared after **30 days**. This includes prompts, completions, tool payloads, and raw request and response bodies. Request metadata used for analytics is kept. The same period applies to payloads stored before switching to Metadata Only.
 
 <Callout type="info">
 	The Responses API does not require data retention. Stored responses (used for

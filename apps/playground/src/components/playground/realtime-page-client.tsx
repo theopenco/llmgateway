@@ -140,7 +140,7 @@ const TURN_DETECTION_OPTIONS: {
 		value: "manual",
 		label: "Manual",
 		description:
-			"Audio streams uncommitted; press Commit turn to finalize. Anything not committed before you stop is never transcribed.",
+			"Use Commit turn to finish a segment while recording. Stop tries to submit pending audio and waits up to five seconds for text.",
 	},
 ];
 

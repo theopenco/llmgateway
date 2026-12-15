@@ -9,7 +9,7 @@ import { Callout } from "fumadocs-ui/components/callout";
 LLMGateway applies rate limits to ensure fair usage and protect platform stability. Limits are evaluated in a few independent layers:
 
 - **Per-organization endpoint limits** — a requests-per-minute cap on every API endpoint, scoped to your organization.
-- **Free model limits** — additional limits specifically for zero-cost models.
+- **Free model limits** — extra limits for models explicitly marked free.
 - **Provider/model caps** — limits configured and enforced by LLMGateway for a provider/model.
 
 ## Per-Organization Endpoint Limits
@@ -68,7 +68,7 @@ Spend alone never promotes a brand-new account: each spend-qualified tier also r
 
 The trust tier also selects how strict the [gateway content filter](/resources/error-handling#gateway-content-filter) is for your organization: tiers 0–2 are screened with strict thresholds, tiers 3–4 with lenient ones.
 
-For example, an org past 30 days old (or with $100+ of usage) is Tier 2: chat completions rises from 600 to 2,400 RPM, with a $500/day and $5,000/month spend ceiling.
+For example, a 30-day-old organization qualifies for Tier 2 on age alone. A 3-day-old organization also qualifies with $100 in eligible usage. At Tier 2, chat completions rise from 600 to 2,400 RPM, with caps of $500/day and $5,000/month.
 
 Qualifying spend counts **usage billed to your credit balance only** — usage served through your own provider keys (BYOK) does not count — and is **net of refunds**: every refunded payment is deducted, so refunded or clawed-back money never raises limits. Refunded top-ups still count against the top-up allowance below — refunding does not free up top-up headroom.
 
@@ -177,29 +177,17 @@ Because slots free up continuously as in-flight requests complete, retrying afte
 
 ## Free Models
 
-Free models (models with zero input and output pricing) have additional rate limits that depend on your account's credit status. The limit is counted **per organization per model id**, so each free model has its own independent budget. Using free models also requires a **verified email address** — unverified accounts receive a `403`.
+Only models marked `free: true` in the [model catalog](/features/models-directory) use these limits. Zero input and output token prices alone do not mean a model is free: a provider may charge per request, image, page, or second. Availability changes, and there may be no free models.
+
+Limits apply **per organization per model ID** in sliding windows. Free-model requests require a **verified email address**. Unverified accounts receive a `403`.
 
 ### Base Rate Limits
 
-For organizations with **zero credits**:
-
-- **5 requests per 10 minutes** per free model
-- Resets every 10 minutes
+With no positive credit balance, the default is **5 requests per 10 minutes** per free model. Models configured for higher limits allow **50 requests per 10 minutes**.
 
 ### Elevated Rate Limits
 
-For organizations with a **positive credit balance**:
-
-- **20 requests per minute** per free model
-- Resets every minute
-
-The check is on the current balance, not purchase history: an organization that spends its balance down to $0 drops back to the base limits until it tops up again.
-
-<Callout type="info">
-	When using free models with elevated limits, your credits will **not** be
-	deducted. The elevated rate limits are simply a benefit for users who have
-	added credits to their account.
-</Callout>
+With a positive credit balance, the default is **20 requests per minute** per free model. Models configured for higher limits allow **100 requests per minute**. Free requests do not consume credits. When the balance reaches zero, the base limits apply again.
 
 ## Provider Limits
 
@@ -304,10 +292,3 @@ How `529` differs from `429`:
 - **Watch the headers.** Monitor `RateLimit` or `RateLimit-Remaining` to back off before you hit the limit.
 - **Spread traffic across endpoints.** Limits are per endpoint, so unrelated workloads don't compete for the same budget.
 - **Scale with usage.** Regular organizations unlock higher limits automatically as lifetime spend grows; [contact us](mailto:contact@llmgateway.io) about an [Enterprise plan](https://llmgateway.io/enterprise) to remove the per-minute limits and get an elevated concurrency ceiling.
-
-<Callout type="success">
-	Adding even a small amount of credits to your account (e.g., $10) will
-	immediately upgrade your free model rate limits from 5 requests per 10 minutes
-	to 20 requests per minute, for as long as your credit balance stays above zero
-	(free-model use still requires a verified email).
-</Callout>
