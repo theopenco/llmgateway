@@ -1,4 +1,5 @@
 import {
+	ArrowRightLeft,
 	BadgeCheck,
 	BarChart3,
 	Bell,
@@ -38,4 +39,5 @@ export const enterpriseFeatureIcons: Record<
 	radio: Radio,
 	"key-round": KeyRound,
 	"book-open": BookOpen,
+	"arrow-right-left": ArrowRightLeft,
 };

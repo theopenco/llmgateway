@@ -82,6 +82,48 @@ describe("swrWrap", () => {
 		expect(value).toEqual({ cached: true });
 	});
 
+	it("serves Date columns from the stale fallback as Date objects", async () => {
+		const expiresAt = new Date("2026-12-01T00:00:00.000Z");
+		const releasedAt = new Date("2025-06-15T12:30:00.000Z");
+		const row = {
+			id: "key_1",
+			expiresAt,
+			lastUsedAt: null,
+			label: "2026-12-01T00:00:00.000Z",
+			session: { expiresAt },
+			models: [{ id: "m", releasedAt }],
+		};
+		await swrWrapFlushed("test:key:dates", ["table_a"], () =>
+			Promise.resolve(row),
+		);
+
+		const value = await swrWrap<typeof row>("test:key:dates", ["table_a"], () =>
+			Promise.reject(new Error("postgres unavailable")),
+		);
+
+		expect(value.expiresAt).toBeInstanceOf(Date);
+		expect(value.expiresAt.getTime()).toBe(expiresAt.getTime());
+		expect(value.session.expiresAt).toBeInstanceOf(Date);
+		expect(value.models[0].releasedAt).toBeInstanceOf(Date);
+		expect(value.models[0].releasedAt.getTime()).toBe(releasedAt.getTime());
+		expect(value.lastUsedAt).toBeNull();
+		// A string that looks like a date stays a string.
+		expect(value.label).toBe("2026-12-01T00:00:00.000Z");
+		expect(value).toEqual(row);
+	});
+
+	it("serves a top-level Date from the stale fallback as a Date", async () => {
+		const at = new Date("2026-01-02T03:04:05.006Z");
+		await swrWrapFlushed("test:key:date", ["table_a"], () =>
+			Promise.resolve(at),
+		);
+		const value = await swrWrap<Date>("test:key:date", ["table_a"], () =>
+			Promise.reject(new Error("postgres unavailable")),
+		);
+		expect(value).toBeInstanceOf(Date);
+		expect(value.getTime()).toBe(at.getTime());
+	});
+
 	it("ignores a mirror written under a different schema layout", async () => {
 		setSwrSchemaVersion("layout-before-migration");
 		await swrWrapFlushed("test:key:layout", ["table_a"], () =>

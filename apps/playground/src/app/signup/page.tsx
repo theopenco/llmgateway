@@ -6,7 +6,6 @@ import { ArrowRight, Loader2 } from "lucide-react";
 import { motion } from "motion/react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useState, useEffect } from "react";
 import { Suspense } from "react";
 import { useForm } from "react-hook-form";
@@ -33,6 +32,7 @@ import { useAuth } from "@/lib/auth-client";
 import { useAuthErrorToast } from "@/lib/auth-errors";
 
 import { getSafeAuthRedirect } from "@llmgateway/shared/auth-redirect";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 const formSchema = z.object({
 	name: z.string().optional(),

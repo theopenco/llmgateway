@@ -365,10 +365,10 @@ export default function ClaudeCodeAlternativePage() {
 							<p>
 								Comparing editors instead of subscriptions? See{" "}
 								<Link
-									href="/compare/cursor"
+									href="/compare/grok-build"
 									className="underline underline-offset-4 hover:text-foreground"
 								>
-									DevPass vs Cursor
+									DevPass vs Grok Build
 								</Link>{" "}
 								or{" "}
 								<Link

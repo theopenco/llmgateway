@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { extractSseEventData } from "./extract-sse-event-data.js";
+import {
+	extractSseEventData,
+	createSseLineNormalizer,
+} from "./extract-sse-event-data.js";
 
 describe("extractSseEventData", () => {
 	it("returns the first payload event", () => {
@@ -40,4 +43,10 @@ describe("extractSseEventData", () => {
 	it("returns nothing for incomplete payload events", () => {
 		expect(extractSseEventData('data: {"error":"boom"}\n')).toEqual([]);
 	});
+});
+
+it("counts a CRLF split across reads as one newline", () => {
+	const normalize = createSseLineNormalizer();
+	const chunks = ["data: a\r", "", "\nid: 1\r", "\rdata:b\r\n\r\n"];
+	expect(chunks.map(normalize).join("")).toBe("data: a\nid: 1\n\ndata:b\n\n");
 });

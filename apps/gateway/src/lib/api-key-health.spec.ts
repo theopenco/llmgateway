@@ -142,6 +142,50 @@ describe("api-key-health", () => {
 			expect(isTrackedKeyHealthy("provider-key-2", "gpt-4")).toBe(true);
 		});
 
+		// Vertex answers 403 PERMISSION_DENIED for one model (no access, or a
+		// prompt rejected under its terms of use) while the key serves the rest.
+		it("should keep a 403 blacklist scoped to its model mapping", () => {
+			const rejection =
+				'{"error":{"code":403,"message":"Request rejected in accordance with our terms of use and policies.","status":"PERMISSION_DENIED"}}';
+			reportTrackedKeyError("provider-key-1", 403, rejection, "gemini-4-argon");
+			reportKeyError(
+				"LLM_GOOGLE_VERTEX_API_KEY",
+				0,
+				403,
+				rejection,
+				"gemini-4-argon",
+			);
+
+			expect(isTrackedKeyHealthy("provider-key-1", "gemini-4-argon")).toBe(
+				false,
+			);
+			expect(isTrackedKeyHealthy("provider-key-1", "gemini-3.7-flash")).toBe(
+				true,
+			);
+			expect(isTrackedKeyHealthy("provider-key-1")).toBe(true);
+			expect(
+				getTrackedKeyMetrics("provider-key-1", "gemini-3.7-flash"),
+			).toMatchObject({ permanentlyBlacklisted: false, uptime: 100 });
+			expect(
+				isKeyHealthy("LLM_GOOGLE_VERTEX_API_KEY", 0, "gemini-4-argon"),
+			).toBe(false);
+			expect(
+				isKeyHealthy("LLM_GOOGLE_VERTEX_API_KEY", 0, "gemini-3.7-flash"),
+			).toBe(true);
+		});
+
+		it("should still blacklist the whole key on a 403 with invalid-key text", () => {
+			reportTrackedKeyError(
+				"provider-key-1",
+				403,
+				"API key not valid. Please pass a valid API key.",
+				"gemini-4-argon",
+			);
+			expect(isTrackedKeyHealthy("provider-key-1", "gemini-3.7-flash")).toBe(
+				false,
+			);
+		});
+
 		it("should surface unscoped blacklist in metrics for new scopes", () => {
 			reportTrackedKeyError("provider-key-1", 401, undefined, "gpt-4");
 			const metrics = getTrackedKeyMetrics(

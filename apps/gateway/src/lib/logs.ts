@@ -28,6 +28,7 @@ import {
 	redactErrorDetails,
 	shouldRedactProviderError,
 } from "./stealth-provider-errors.js";
+import { isUpstreamFailure } from "./upstream-finish-reason.js";
 
 import type { InferInsertModel, log } from "@llmgateway/db";
 
@@ -72,22 +73,12 @@ export function getUnifiedFinishReason(
 	if (finishReason === "canceled") {
 		return UnifiedFinishReason.CANCELED;
 	}
-	// Some OpenAI-compatible providers (e.g. MiniMax) emit "abort" when they
-	// interrupt generation on their side. CANCELED is reserved for requests
-	// canceled by the gateway's own client, so an upstream-initiated abort is
-	// an upstream error. The streaming log path records the provider's raw
-	// finish reason, so classify the raw value here as well.
-	if (finishReason === "abort") {
+
+	if (isUpstreamFailure(finishReason)) {
 		return UnifiedFinishReason.UPSTREAM_ERROR;
 	}
 	if (finishReason === "gateway_error") {
 		return UnifiedFinishReason.GATEWAY_ERROR;
-	}
-	if (finishReason === "upstream_error") {
-		return UnifiedFinishReason.UPSTREAM_ERROR;
-	}
-	if (finishReason === "network_error") {
-		return UnifiedFinishReason.UPSTREAM_ERROR;
 	}
 	if (finishReason === "client_error") {
 		return UnifiedFinishReason.CLIENT_ERROR;
@@ -202,9 +193,6 @@ export function getUnifiedFinishReason(
 			}
 			if (finishReason === "tool_calls") {
 				return UnifiedFinishReason.TOOL_CALLS;
-			}
-			if (finishReason === "error") {
-				return UnifiedFinishReason.UPSTREAM_ERROR;
 			}
 			break;
 		case "zai":

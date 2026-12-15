@@ -210,6 +210,14 @@ const pricingFeatures: PricingFeature[] = [
 		enterprise: true,
 	},
 	{
+		name: "Shared Sessions",
+		description: "Coding agents continue each other's sessions",
+		learnMoreLink: "/enterprise/shared-sessions",
+		learnMoreText: "Learn more →",
+		free: false,
+		enterprise: true,
+	},
+	{
 		name: "Contractual SLAs",
 		free: false,
 		enterprise: true,

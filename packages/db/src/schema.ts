@@ -46,6 +46,7 @@ import type {
 	NotificationCategory,
 } from "@llmgateway/shared/email-unsubscribe";
 import type { AlertAudience } from "@llmgateway/shared/organization-roles";
+import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 import type { SmartRoutingConfig } from "@llmgateway/shared/smart-routing";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import type z from "zod";
@@ -1786,6 +1787,9 @@ export const project = snakeCase.table(
 		// Per-project override of the organization's smart-routing configuration.
 		// Null = inherit the organization default.
 		smartRoutingConfig: json().$type<SmartRoutingConfig>(),
+		// Shared coding-agent sessions (enterprise). Null = never configured,
+		// which reads as disabled.
+		sharedSessions: json().$type<SharedSessionsConfig>(),
 		// Hard spend budget for the whole project, shaped like the API key
 		// limits. Spend is read from the per-key aggregates (api_key.usage and
 		// api_key_hourly_stats), so no usage counter lives on this row.
@@ -2918,6 +2922,7 @@ export const log = snakeCase.table(
 		customHeaders: json().$type<{ [key: string]: string }>(),
 		routingMetadata: json().$type<
 			RoutingMetadataBase & {
+				providerTimingUnavailable?: boolean;
 				filteredProviders?: Array<{
 					providerId: string;
 					reasons: string[];
@@ -4211,6 +4216,20 @@ export const aggregationProgress = snakeCase.table(
 	],
 );
 
+function mappingPerformanceColumns() {
+	return {
+		performanceRequestCount: integer().notNull().default(0),
+		performanceGatewayErrors: integer().notNull().default(0),
+		performanceUpstreamErrors: integer().notNull().default(0),
+		effectiveTtftMs: bigint({ mode: "number" }).notNull().default(0),
+		effectiveTtftCount: integer().notNull().default(0),
+		responseDurationMs: bigint({ mode: "number" }).notNull().default(0),
+		responseCount: integer().notNull().default(0),
+		throughputDurationMs: bigint({ mode: "number" }).notNull().default(0),
+		throughputOutputTokens: bigint({ mode: "number" }).notNull().default(0),
+	};
+}
+
 export const modelProviderMappingHistory = snakeCase.table(
 	"model_provider_mapping_history",
 	{
@@ -4261,6 +4280,7 @@ export const modelProviderMappingHistory = snakeCase.table(
 		// request count instead would dilute it with every non-streaming request.
 		timeToFirstTokenCount: integer().notNull().default(0),
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
+		...mappingPerformanceColumns(),
 		totalCost: real().notNull().default(0),
 		// Per-token-type slices of totalCost, so the admin dashboard can attribute
 		// spend to input/cached/cache-write/output tokens instead of only showing one
@@ -4490,6 +4510,7 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
+		...mappingPerformanceColumns(),
 		totalCost: real().notNull().default(0),
 		// See model_provider_mapping_history: per-token-type slices of totalCost.
 		totalInputCost: real().notNull().default(0),
@@ -5206,6 +5227,9 @@ export const auditLogActions = [
 	"organization_skill.create",
 	"organization_skill.update",
 	"organization_skill.delete",
+	// Shared coding-agent sessions
+	"shared_sessions.update",
+	"shared_sessions.delete",
 	// Prompt management
 	"prompt.create",
 	"prompt.update",
@@ -5320,6 +5344,7 @@ export const auditLogResourceTypes = [
 	"custom_model",
 	"prompt",
 	"organization_skill",
+	"shared_session",
 	"notification_channel",
 	"compliance_alert",
 	"data_stream",

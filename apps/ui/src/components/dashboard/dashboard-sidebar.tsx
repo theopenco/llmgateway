@@ -199,6 +199,11 @@ export const PROJECT_SETTINGS = [
 		label: "Guardrails",
 		enterpriseFeature: "guardrails",
 	},
+	{
+		href: "settings/shared-sessions",
+		label: "Shared Sessions",
+		enterpriseFeature: "shared_sessions",
+	},
 ] as const;
 
 // Org-level nav items. Items with an `enterpriseFeature` show the enterprise

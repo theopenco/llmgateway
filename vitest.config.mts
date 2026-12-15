@@ -11,6 +11,9 @@ const fromRoot = (path: string) =>
 
 export default defineConfig({
 	plugins: [tsconfigPaths()],
+	// Specs that import .tsx (e.g. Next.js pages) need the React 17+ JSX
+	// runtime; Next's tsconfig sets "jsx": "preserve", which leaves no import.
+	esbuild: { jsx: "automatic" },
 	test: {
 		include: ["**/*.spec.ts"],
 		exclude: [

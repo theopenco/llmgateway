@@ -75,6 +75,11 @@
 			"import": "./dist/deactivation.js",
 			"default": "./dist/deactivation.js"
 		},
+		"./social-card": {
+			"types": "./dist/social-card.d.ts",
+			"import": "./dist/social-card.js",
+			"default": "./dist/social-card.js"
+		},
 		"./logo": {
 			"types": "./dist/components/ui/logo.d.ts",
 			"import": "./dist/components/ui/logo.js",
@@ -203,6 +208,11 @@
 			"types": "./dist/smart-routing.d.ts",
 			"import": "./dist/smart-routing.js",
 			"default": "./dist/smart-routing.js"
+		},
+		"./shared-sessions": {
+			"types": "./dist/shared-sessions.d.ts",
+			"import": "./dist/shared-sessions.js",
+			"default": "./dist/shared-sessions.js"
 		},
 		"./smart-routing-policy": {
 			"types": "./dist/smart-routing-policy.d.ts",
@@ -358,6 +368,11 @@
 			"types": "./dist/provider-cache-settings.d.ts",
 			"import": "./dist/provider-cache-settings.js",
 			"default": "./dist/provider-cache-settings.js"
+		},
+		"./posthog-lazy": {
+			"types": "./dist/posthog-lazy.d.ts",
+			"import": "./dist/posthog-lazy.js",
+			"default": "./dist/posthog-lazy.js"
 		}
 	},
 	"module": "./dist/index.js",
@@ -404,8 +419,9 @@
 		"ipaddr.js": "2.2.0",
 		"lucide-react": "0.561.0",
 		"motion": "12.23.24",
-		"next": "16.5.0",
+		"next": "16.5.1",
 		"next-themes": "^0.4.6",
+		"posthog-js": "1.372.1",
 		"pretty-bytes": "7.1.0",
 		"prism-react-renderer": "2.4.1",
 		"react": "19.3.1",

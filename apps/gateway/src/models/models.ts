@@ -17,6 +17,7 @@ import {
 	getModelsAccess,
 } from "@/models/model-access.js";
 
+import { DbCircuitOpenError } from "@llmgateway/cache";
 import { getEffectiveProviders, loadDiscountResolver } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
@@ -108,6 +109,10 @@ const pricingSchema = z.object({
 	per_second: z.record(z.string(), z.string()).optional(),
 	per_image: z.record(z.string(), z.string()).optional(),
 	per_input_image: z.string().optional(),
+	free_input_images: z.number().int().optional().openapi({
+		description:
+			"Input images per request billed at $0 before per_input_image applies.",
+	}),
 	request: z.string().optional(),
 	input_cache_read: z.string().optional(),
 	input_cache_read_explicit: z.string().optional().openapi({
@@ -801,7 +806,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 
 		return c.json({ data: modelData });
 	} catch (error) {
-		if (error instanceof HTTPException) {
+		if (error instanceof HTTPException || error instanceof DbCircuitOpenError) {
 			throw error;
 		}
 		logger.error("Error in models endpoint", toError(error));
@@ -1027,6 +1032,7 @@ function buildPricingFields(
 		per_second: stringifyPrices(p?.perSecondPrice),
 		per_image: stringifyPrices(p?.perImagePrice),
 		per_input_image: p?.perInputImagePrice?.toString(),
+		free_input_images: p?.freeInputImages,
 		request: p?.requestPrice?.toString() ?? "0",
 		input_cache_read: p?.cachedInputPrice?.toString() ?? "0",
 		input_cache_read_explicit: p?.cacheReadInputPrice?.toString(),

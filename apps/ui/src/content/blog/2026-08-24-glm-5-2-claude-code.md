@@ -2,8 +2,9 @@
 id: "blog-glm-5-2-claude-code"
 slug: "glm-5-2-claude-code"
 date: "2026-08-24"
-title: "How to Use GLM-5.2 with Claude Code, Cursor, and Cline"
-summary: "GLM-5.2 in Claude Code takes three environment variables. This guide walks through the exact setup for Claude Code, Cursor, and Cline via LLM Gateway — plus why GLM-5.2 is the rare open coder that's uncapped on a flat-rate DevPass plan."
+updatedAt: "2026-12-13"
+title: "How to Use GLM-5.2 with Claude Code, Grok Build, and Cline"
+summary: "GLM-5.2 in Claude Code takes three environment variables. This guide walks through the exact setup for Claude Code, Grok Build, and Cline via LLM Gateway — plus why GLM-5.2 is the rare open coder that's uncapped on a flat-rate DevPass plan."
 categories: ["Guides", "Integrations"]
 model: glm-5.2
 faqs:
@@ -17,7 +18,7 @@ faqs:
     answer: "Z.ai's own plan is the cheapest way to run GLM models exclusively — one vendor, one model family. Running GLM-5.2 through LLM Gateway costs more but puts the same model next to 200+ others under one key, with automatic failover across a dozen upstream providers when one has a bad day."
 image:
   src: "/blog/glm-5-2-claude-code.png"
-  alt: "Circuit board with cables plugging coding tool icons into a central glowing chip, representing GLM-5.2 connected to Claude Code, Cursor, and Cline"
+  alt: "Circuit board with cables plugging coding tool icons into a central glowing chip, representing GLM-5.2 connected to Claude Code, Grok Build, and Cline"
   width: 1536
   height: 1024
 ---
@@ -48,16 +49,13 @@ export ANTHROPIC_DEFAULT_HAIKU_MODEL=mimo-v2.5
 
 That puts GLM-5.2 on the real work and a model priced from $0.14/M input and $0.28/M output on the housekeeping.
 
-## GLM-5.2 in Cursor
+<span id="glm-52-in-cursor" class="block scroll-mt-20"></span>
 
-Cursor routes its **AI panel** (Cmd/Ctrl + L) — both plan mode and agent mode — through a custom OpenAI-compatible endpoint. Setup:
+## GLM-5.2 in Grok Build
 
-1. Open **Cursor Settings → Models**
-2. Add your LLM Gateway key under **OpenAI API Key**
-3. Enable **Override OpenAI Base URL** and set it to `https://api.llmgateway.io/v1`
-4. Add `glm-5.2` as a custom model and select it
+Follow the [Grok Build desktop guide](/guides/grok-build) to enable **Override OpenAI Base URL** and set it to `https://api.llmgateway.io/v1`. Use your LLM Gateway key in **OpenAI API Key**. On The X Subscription, this requires Premium or higher.
 
-Be aware of the boundary: Cursor's inline edit (Cmd/Ctrl + K) and tab autocomplete are locked to Cursor's own backend and will not route through any external endpoint. Plan, chat, and run agent tasks on GLM-5.2's full 1M context in Cursor; for a complete agent loop on it, use Claude Code or Cline instead.
+If your version accepts custom model IDs, try `glm-5.2` and check the request in project Activity or DevPass Coding Agents. Grok Build documents the OpenAI key for standard, non-reasoning chat models. Don't assume GLM-5.2 or every agent feature will work through this override. Tab completion stays on Grok Build. If the editor rejects the model, use the Claude Code or Cline setup in this guide instead.
 
 <BlogCta variant="devpass" location="mid_article" />
 

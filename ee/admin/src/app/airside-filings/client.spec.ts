@@ -83,6 +83,7 @@ describe("filing price comparisons", () => {
 		["changed", "0.0000001", "0.0000002", "cached: $0.1/M → $0.2/M", 1],
 		["added", null, "0.0000001", "cached: none → $0.1/M", 1],
 		["removed", "0.0000001", null, "cached: $0.1/M → none", 1],
+		["tiny", "0", "1e-19", "cached: $0/M → $1e-13/M", 1],
 		["zero unchanged", "0", "0", "cached: $0/M", 0],
 		["zero added", null, "0", "cached: none → $0/M", 1],
 		["zero removed", "0", null, "cached: $0/M → none", 1],

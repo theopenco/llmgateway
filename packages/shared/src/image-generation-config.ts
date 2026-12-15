@@ -146,9 +146,9 @@ export function getModelImageConfig(model: string) {
 										"2048x1024",
 										"1024x2048",
 									] as const)
-								: isSeedreamPro || isGrokImagine20
+								: isGrokImagine20
 									? (["1K", "2K"] as const)
-									: isSeedreamFlash || isSeedream55
+									: isSeedreamPro || isSeedreamFlash || isSeedream55
 										? (["1K", "1.5K", "2K"] as const)
 										: isSeedream
 											? (["2K", "4K"] as const)

@@ -45,6 +45,7 @@ describe("fetchModelsFromApi", () => {
 						{
 							id: "spec-mapping",
 							providerId: "openai",
+							source: "catalogue",
 							inputPrice: "0.000001",
 							discount: null,
 							status: "active",
@@ -66,6 +67,7 @@ describe("fetchModelsFromApi", () => {
 			{
 				id: "spec-mapping",
 				providerId: "openai",
+				source: "catalogue",
 				inputPrice: "0.000001",
 				discount: null,
 				status: "active",

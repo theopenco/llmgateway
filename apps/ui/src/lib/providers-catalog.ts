@@ -125,20 +125,6 @@ export function declaredComplianceByProvider(
 	);
 }
 
-/** Distinct models routable through at least one of the given providers. */
-export function countModelsForProviders(providerIds: Set<string>) {
-	return (modelDefinitions as readonly ModelDefinition[]).filter((model) =>
-		model.providers.some(
-			(mapping) =>
-				!isMappingDeactivated(mapping) && providerIds.has(mapping.providerId),
-		),
-	).length;
-}
-
-export const listedModelCount = countModelsForProviders(
-	new Set(listedProviders.map((provider) => provider.id)),
-);
-
 /** Carrier-uploaded marks per provider: square icon first, wordmark as fallback. */
 export function uploadedMarksByProvider(
 	apiProviders: ApiProvider[],

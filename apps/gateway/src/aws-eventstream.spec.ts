@@ -21,13 +21,16 @@ function combine(...frames: Uint8Array[]): Uint8Array {
 	return buffer;
 }
 
-function mockUpstream(chunks: Uint8Array[]) {
+function mockUpstream(chunks: (Uint8Array | Error)[]) {
 	let reads = 0;
 	const cancel = vi.fn();
 	const body = new ReadableStream<Uint8Array>(
 		{
 			pull(controller) {
 				const chunk = chunks[reads++];
+				if (chunk instanceof Error) {
+					throw chunk;
+				}
 				if (chunk) {
 					controller.enqueue(chunk);
 				} else {
@@ -46,7 +49,7 @@ function mockUpstream(chunks: Uint8Array[]) {
 	return { cancel, reads: () => reads };
 }
 
-async function requestStream(): Promise<string> {
+async function startStream(): Promise<Response> {
 	const res = await app.request("/v1/chat/completions", {
 		method: "POST",
 		headers: {
@@ -62,7 +65,11 @@ async function requestStream(): Promise<string> {
 		}),
 	});
 	expect(res.status).toBe(200);
-	return await res.text();
+	return res;
+}
+
+async function requestStream(): Promise<string> {
+	return await (await startStream()).text();
 }
 
 function expectSingleErrorBeforeDone(text: string) {
@@ -155,6 +162,60 @@ describe("AWS EventStream framing", () => {
 		},
 	);
 
+	it.each([5, 15])(
+		"rejects %i pending metadata bytes at EOF after messageStop",
+		async (size) => {
+			const metadata = buildAwsEventStreamMessage("metadata", {
+				usage: { inputTokens: 3, outputTokens: 4 },
+			});
+			mockUpstream([
+				buildAwsEventStreamMessage("contentBlockDelta", {
+					contentBlockIndex: 0,
+					delta: { text: "valid prefix" },
+				}),
+				buildAwsEventStreamMessage("messageStop", { stopReason: "end_turn" }),
+				metadata.slice(0, size),
+			]);
+			const body = await requestStream();
+			expect(body).toContain("valid prefix");
+			expectSingleErrorBeforeDone(body);
+			expect(body).toContain("malformed_event_stream");
+			const [entry] = await waitForLogs(1);
+			expect(entry).toMatchObject({
+				hasError: true,
+				unifiedFinishReason: "upstream_error",
+			});
+			expect(Number(entry.cost)).toBe(0);
+		},
+	);
+
+	it("a malformed JSON payload fails after a valid prefix even before messageStop", async () => {
+		const broken = buildAwsEventStreamMessage("contentBlockDelta", {
+			delta: { text: "lost" },
+		});
+		broken[broken.length - 5] = 123;
+		mockUpstream([
+			combine(
+				buildAwsEventStreamMessage("contentBlockDelta", {
+					contentBlockIndex: 0,
+					delta: { text: "valid prefix" },
+				}),
+				broken,
+				buildAwsEventStreamMessage("messageStop", { stopReason: "end_turn" }),
+			),
+		]);
+		const text = await requestStream();
+		expectSingleErrorBeforeDone(text);
+		expect(text).toContain("valid prefix");
+		expect(text).not.toContain('"finish_reason":"stop"');
+		const [entry] = await waitForLogs(1);
+		expect(entry).toMatchObject({
+			hasError: true,
+			unifiedFinishReason: "upstream_error",
+		});
+		expect(Number(entry.cost)).toBe(0);
+	});
+
 	it("preserves a provider exception without emitting errors after DONE", async () => {
 		mockUpstream([
 			combine(
@@ -188,6 +249,88 @@ describe("AWS EventStream framing", () => {
 			vi.unstubAllEnvs();
 		}
 	});
+
+	it("a failed Bedrock read preserves frames queued behind the first write", async () => {
+		const first = buildAwsEventStreamMessage("contentBlockDelta", {
+			contentBlockIndex: 0,
+			delta: { text: "first" },
+		});
+		const second = buildAwsEventStreamMessage("contentBlockDelta", {
+			contentBlockIndex: 0,
+			delta: { text: "queued" },
+		});
+		const upstream = mockUpstream([first, second, new TypeError("terminated")]);
+		const response = await startStream();
+		await vi.waitFor(() => expect(upstream.reads()).toBe(3));
+		const body = await response.text();
+		expect(body).toContain("queued");
+		expectSingleErrorBeforeDone(body);
+	});
+
+	it("rejects Bedrock usage and messageStop without output or a stop reason", async () => {
+		mockUpstream([
+			buildAwsEventStreamMessage("messageStart", { role: "assistant" }),
+			buildAwsEventStreamMessage("messageStop", {}),
+			buildAwsEventStreamMessage("metadata", {
+				usage: { inputTokens: 2, outputTokens: 5, totalTokens: 7 },
+			}),
+		]);
+		expectSingleErrorBeforeDone(await requestStream());
+		const [log] = await waitForLogs(1);
+		expect(log.unifiedFinishReason).toBe("upstream_error");
+	});
+
+	it.each([1, 0.1])(
+		"excludes stalled delivery from Bedrock timings with a %s MB queue",
+		async (bufferMb) => {
+			vi.stubEnv("MAX_STREAMING_BUFFER_MB", String(bufferMb));
+			const upstream = mockUpstream([
+				buildAwsEventStreamMessage("messageStart", { role: "assistant" }),
+				buildAwsEventStreamMessage("contentBlockStart", {
+					contentBlockIndex: 1,
+					start: { toolUse: { toolUseId: "tool-1", name: "search" } },
+				}),
+				...Array.from({ length: 2 }, () =>
+					buildAwsEventStreamMessage("contentBlockDelta", {
+						contentBlockIndex: 1,
+						delta: { toolUse: { input: "x".repeat(70 * 1024) } },
+					}),
+				),
+				buildAwsEventStreamMessage("contentBlockDelta", {
+					contentBlockIndex: 0,
+					delta: { text: "hello" },
+				}),
+				buildAwsEventStreamMessage("messageStop", { stopReason: "end_turn" }),
+			]);
+			const start = Date.now();
+			const res = await startStream();
+			await vi.waitFor(() =>
+				expect(upstream.reads()).toBeGreaterThanOrEqual(4),
+			);
+			if (bufferMb === 1) {
+				await vi.waitFor(() => expect(upstream.reads()).toBe(7));
+			} else {
+				expect(upstream.reads()).toBeLessThan(7);
+			}
+			const pausedAt = Date.now();
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			const resumedAt = Date.now();
+			expect(await res.text()).toContain("hello");
+			const upstreamElapsed = Date.now() - start - (resumedAt - pausedAt);
+			const [entry] = await waitForLogs(1);
+			expect(entry.hasError).toBe(false);
+			if (bufferMb === 1) {
+				expect(entry.timeToFirstToken).toBeLessThanOrEqual(upstreamElapsed);
+				expect(entry.duration).toBeLessThanOrEqual(upstreamElapsed);
+			} else {
+				expect(entry.timeToFirstToken).toBeNull();
+				expect(entry.duration).toBeGreaterThanOrEqual(290);
+				expect(entry.routingMetadata).toMatchObject({
+					providerTimingUnavailable: true,
+				});
+			}
+		},
+	);
 
 	it("waits for incomplete frames and closes a valid stream normally", async () => {
 		const delta = buildAwsEventStreamMessage("contentBlockDelta", {

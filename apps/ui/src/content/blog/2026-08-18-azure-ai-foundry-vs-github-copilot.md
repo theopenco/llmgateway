@@ -56,7 +56,7 @@ Three products, two vendors' worth of dashboards, and three separate places a co
 **LLM Gateway** sells both use cases as one platform with one model catalogue and one balance:
 
 - **The API use case** — an OpenAI-compatible gateway in front of 200+ models from 40+ providers. Tokens at provider list price with a flat 5% fee on credits, or 0% with your own provider keys. Configurable budgets with hard caps per organization member and API key, prompt caching, and per-request cost attribution are built in — the things the APIM AI Gateway tier packages separately.
-- **The coding use case** — [DevPass](https://devpass.llmgateway.io) flat plans for agents like Claude Code, Cursor, Cline, and OpenCode, drawing on the same catalogue.
+- **The coding use case** — [DevPass](https://devpass.llmgateway.io) flat plans for agents like Claude Code, Grok Build, Cline, and OpenCode, drawing on the same catalogue.
 
 The plan math is where the difference stops being philosophical. Compare what a dollar of subscription buys in metered usage:
 
