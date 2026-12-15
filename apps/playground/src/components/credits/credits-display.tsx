@@ -7,6 +7,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useState } from "react";
 
+import { useCreditChanges } from "@/hooks/useRefreshCredits";
 import { useApi } from "@/lib/fetch-client";
 import { formatCredits } from "@/lib/format-credits";
 
@@ -65,9 +66,19 @@ export function CreditsDisplay({
 		staleTime: BALANCE_STALE_MS,
 		refetchOnWindowFocus: "always",
 	});
-	const credits =
-		orgsQuery.data?.organizations.find((org) => org.id === organization?.id)
-			?.credits ?? organization?.credits;
+	const currentOrg = orgsQuery.data?.organizations.find(
+		(org) => org.id === organization?.id,
+	);
+	const credits = currentOrg?.credits ?? organization?.credits;
+	useCreditChanges(
+		showsBalance && organization
+			? isChatPlanOrg
+				? plan?.organizationId
+				: currentOrg?.id
+			: null,
+		isChatPlanOrg ? plan?.organizationUpdatedAt : currentOrg?.updatedAt,
+		isChatPlanOrg ? "/chat-plans/status" : "/orgs",
+	);
 
 	if (!showsBalance) {
 		return null;
