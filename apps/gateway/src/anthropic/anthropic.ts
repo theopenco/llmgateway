@@ -355,7 +355,7 @@ const anthropicRequestSchema = z.object({
 			format: z
 				.object({
 					type: z.string(),
-					schema: z.record(z.string(), z.any()).optional(),
+					schema: z.record(z.string(), z.unknown()).optional(),
 				})
 				.passthrough()
 				.nullish(),

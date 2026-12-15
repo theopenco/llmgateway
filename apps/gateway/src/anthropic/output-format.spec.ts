@@ -48,6 +48,12 @@ describe("/v1/messages output_config.format", () => {
 		});
 	});
 
+	it("ignores format types other than json_schema", async () => {
+		const body = await forwardedBody({ format: { type: "text" } });
+
+		expect(body).not.toHaveProperty("response_format");
+	});
+
 	it("omits response_format when no format is requested", async () => {
 		const body = await forwardedBody({ effort: "low", format: null });
 
