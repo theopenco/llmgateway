@@ -35,6 +35,7 @@ import {
 import { SidebarProvider } from "@/components/ui/sidebar";
 // No local api key. We'll call backend to ensure key cookie exists after login.
 import { useConnectors } from "@/hooks/use-connectors";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import {
 	useAddMessage,
 	useCreateChat,
@@ -50,7 +51,6 @@ import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useUser } from "@/hooks/useUser";
 import { createChatSettingsPersister } from "@/lib/chat-settings";
 import { organizationCreditErrorMessage } from "@/lib/credit-error";
-import { useApi } from "@/lib/fetch-client";
 import { getModelImageConfig } from "@/lib/image-gen";
 import { parseImageFile } from "@/lib/image-utils";
 import { rememberChat } from "@/lib/last-chat";
@@ -1279,17 +1279,9 @@ export default function ChatPageClient({
 	// Chat API hooks
 	const createChat = useCreateChat({ silent: true });
 	const addMessage = useAddMessage();
-	const api = useApi();
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: !!user, staleTime: 30_000 },
-	);
-	const isChatPlanStatusLoaded = chatPlanStatus !== undefined;
-	const hasChatPlanCredits =
-		isChatPlanStatusLoaded &&
-		Number(chatPlanStatus.chatPlanCreditsRemaining) > 0;
+
+	const { data: chatPlanStatus } = useChatPlanStatus(!!user);
+
 	const updateMessage = useUpdateMessage();
 	const updateChat = useUpdateChat({ silent: true });
 	const deleteChat = useDeleteChat();
@@ -1723,8 +1715,8 @@ export default function ChatPageClient({
 		if (
 			chatOrg &&
 			Number(chatOrg.credits) <= 0 &&
-			isChatPlanStatusLoaded &&
-			!hasChatPlanCredits
+			chatPlanStatus &&
+			Number(chatPlanStatus.chatPlanCreditsRemaining) <= 0
 		) {
 			// Chat plan context has no top-ups — promote the subscription plans.
 			router.push("/pricing");

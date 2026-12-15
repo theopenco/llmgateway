@@ -7,6 +7,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useState } from "react";
 
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import { useCreditChanges } from "@/hooks/useRefreshCredits";
 import { useApi } from "@/lib/fetch-client";
 import { formatCredits } from "@/lib/format-credits";
@@ -48,12 +49,7 @@ export function CreditsDisplay({
 	// Radix's exit animation and the dialog's state.
 	const [topUpMounted, setTopUpMounted] = useState(false);
 	const showsBalance = isChatPlanOrg || isOrganizationAdmin(organization?.role);
-	const planQuery = useQuery({
-		...api.queryOptions("get", "/chat-plans/status"),
-		enabled: isChatPlanOrg,
-		staleTime: BALANCE_STALE_MS,
-		refetchOnWindowFocus: "always",
-	});
+	const planQuery = useChatPlanStatus(isChatPlanOrg);
 	const plan = planQuery.data;
 	const hasActivePlan = isChatPlanOrg && plan && plan.chatPlan !== "none";
 	// The organization prop can come from the server render, which never
@@ -82,7 +78,7 @@ export function CreditsDisplay({
 		return null;
 	}
 
-	if (isLoading) {
+	if (isLoading || (isChatPlanOrg && !plan)) {
 		return (
 			<div className="px-2 py-1.5">
 				<div className="w-full flex items-center justify-between p-2 rounded-md">
@@ -90,7 +86,11 @@ export function CreditsDisplay({
 						<CreditCard className="h-4 w-4 text-muted-foreground" />
 						<div className="flex flex-col">
 							<span className="text-sm font-medium">Credits</span>
-							<span className="text-xs text-muted-foreground">Loading...</span>
+							<span className="text-xs text-muted-foreground">
+								{isChatPlanOrg && planQuery.isError
+									? "Retrying…"
+									: "Loading..."}
+							</span>
 						</div>
 					</div>
 				</div>
@@ -171,7 +171,7 @@ export function CreditsDisplay({
 					)}
 				</>
 			)}
-			{isChatPlanOrg && !hasActivePlan && (
+			{isChatPlanOrg && plan?.chatPlan === "none" && (
 				<Link
 					href="/pricing"
 					className="group mt-1 flex items-center gap-2.5 rounded-md border border-lounge-gold/25 bg-lounge-gold/[0.06] px-2 py-2 transition-colors hover:bg-lounge-gold/10"

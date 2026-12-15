@@ -360,6 +360,87 @@ for (const body of ["JSON", "empty"]) {
 	});
 }
 
+test("membership recovers without interaction after the initial status read fails", async ({
+	page,
+}) => {
+	await page.clock.install();
+	let unavailable = true;
+	let failures = 0;
+	await page.route("**/chat-plans/status", async (route) => {
+		if (unavailable) {
+			failures++;
+			await route.fulfill({ status: 503, json: { message: "Unavailable" } });
+			return;
+		}
+		await route.fallback();
+	});
+	const charge = Promise.withResolvers<null>();
+	await page.route("**/orgs/*/credit-changes?*", async (route) => {
+		await charge.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.reload();
+	await expect(page.getByText("Retrying…", { exact: true })).toBeVisible();
+	await expect(page.getByText(/Become a member/)).toHaveCount(0);
+	const initial = failures;
+	await page.clock.fastForward(5_000);
+	await expect.poll(() => failures).toBeGreaterThan(initial);
+	unavailable = false;
+	await page.clock.fastForward(5_000);
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	creditsLeft = "58.50";
+	charge.resolve(null);
+	await expect(membership(page)).toContainText("$58.50 of $60.00 left");
+});
+
+test("an empty status refresh keeps the last balance and the in-flight reply", async ({
+	page,
+}) => {
+	const errors: Error[] = [];
+	page.on("pageerror", (error) => errors.push(error));
+	const charge = Promise.withResolvers<null>();
+	await page.route("**/orgs/*/credit-changes?*", async (route) => {
+		await charge.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.reload();
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	const { prompt, release } = await sendHeld(page);
+	let unavailable = true;
+	await page.route("**/chat-plans/status", (route) =>
+		unavailable
+			? route.fulfill({
+					status: 503,
+					body: "",
+					headers: { "content-length": "0" },
+				})
+			: route.fallback(),
+	);
+	const failed = page.waitForResponse(
+		(response) =>
+			response.url().endsWith("/chat-plans/status") &&
+			response.status() === 503,
+	);
+	charge.resolve(null);
+	await failed;
+	await membership(page).click();
+	await expect(page).toHaveURL(/\/pricing$/);
+	await page.getByRole("link", { name: "Back to chat" }).click();
+	await expect(stopButton(page)).toBeVisible();
+	await expect(page.getByRole("log").getByText(prompt)).toBeVisible();
+	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+	creditsLeft = "59.25";
+	unavailable = false;
+	await expect(membership(page)).toContainText("$59.25 of $60.00 left", {
+		timeout: 12_000,
+	});
+	const saved = page.waitForResponse(isSavedReply);
+	release();
+	await saved;
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	expect(errors).toEqual([]);
+});
+
 test("membership updates even when the organization list is unavailable", async ({
 	page,
 }) => {

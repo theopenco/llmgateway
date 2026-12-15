@@ -13,6 +13,7 @@ import { VideoSidebar } from "@/components/playground/video-sidebar";
 import { ChatPlanUpsell } from "@/components/pricing/chat-plan-upsell";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import {
 	useSaveVideoHistory,
 	useUpdateVideoHistory,
@@ -25,7 +26,7 @@ import {
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
-import { useApi, useFetchClient } from "@/lib/fetch-client";
+import { useFetchClient } from "@/lib/fetch-client";
 import { mapModels } from "@/lib/mapmodels";
 import {
 	getModelPreferenceCookie,
@@ -141,7 +142,7 @@ export default function VideoPageClient({
 	const posthog = usePostHog();
 	const config = useAppConfig();
 	const fetchClient = useFetchClient();
-	const api = useApi();
+
 	const pathname = usePathname();
 	const router = useRouter();
 	const searchParams = useSearchParams();
@@ -819,11 +820,8 @@ export default function VideoPageClient({
 	// In the Chat plan context the plan status endpoint is the source of truth
 	// for remaining credits; the org row passed from the server can be stale.
 	const isChatPlanContext = Boolean(selectedOrganization?.kind === "chat");
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: isChatPlanContext && !!user, staleTime: 30_000 },
+	const { data: chatPlanStatus } = useChatPlanStatus(
+		isChatPlanContext && !!user,
 	);
 	const chatPlanSubscribed = Boolean(
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
@@ -1307,7 +1305,7 @@ export default function VideoPageClient({
 			: 0;
 	const isLowCredits = selectedOrganization
 		? isChatPlanContext
-			? chatPlanStatus !== undefined &&
+			? !!chatPlanStatus &&
 				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
 			: Number(selectedOrganization.credits) < 1
 		: false;

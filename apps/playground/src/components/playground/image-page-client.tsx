@@ -17,6 +17,7 @@ import { ImageSidebar } from "@/components/playground/image-sidebar";
 import { ChatPlanUpsell } from "@/components/pricing/chat-plan-upsell";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import {
 	useImageHistory,
 	useSaveImageHistory,
@@ -28,7 +29,6 @@ import {
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
-import { useApi } from "@/lib/fetch-client";
 import { toGeneratedImage } from "@/lib/image-download";
 import {
 	getModelImageConfig,
@@ -93,7 +93,7 @@ export default function ImagePageClient({
 	initialServiceTierPreference,
 }: ImagePageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
-	const api = useApi();
+
 	const posthog = usePostHog();
 	const config = useAppConfig();
 	const pathname = usePathname();
@@ -598,11 +598,8 @@ export default function ImagePageClient({
 	// In the Chat plan context the plan status endpoint is the source of truth
 	// for remaining credits; the org row passed from the server can be stale.
 	const isChatPlanContext = Boolean(selectedOrganization?.kind === "chat");
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: isChatPlanContext && !!user, staleTime: 30_000 },
+	const { data: chatPlanStatus } = useChatPlanStatus(
+		isChatPlanContext && !!user,
 	);
 	const chatPlanSubscribed = Boolean(
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
@@ -977,7 +974,7 @@ export default function ImagePageClient({
 			: 0;
 	const isLowCredits = selectedOrganization
 		? isChatPlanContext
-			? chatPlanStatus !== undefined &&
+			? !!chatPlanStatus &&
 				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
 			: Number(selectedOrganization.credits) < 1
 		: false;
