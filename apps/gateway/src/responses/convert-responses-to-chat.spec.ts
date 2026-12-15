@@ -171,6 +171,22 @@ describe("convertResponsesInputToMessages tool output images", () => {
 		]);
 	});
 
+	it("keeps parts a tool message cannot carry as stringified text", () => {
+		const fileImage = { type: "input_image", file_id: "file_1" };
+		const file = {
+			type: "input_file",
+			filename: "a.pdf",
+			file_data: "data:application/pdf;base64,JVBERi0=",
+		};
+		expect(
+			toolContent([{ type: "input_image", image_url: url }, fileImage, file]),
+		).toEqual([
+			{ type: "image_url", image_url: { url } },
+			{ type: "text", text: JSON.stringify(fileImage) },
+			{ type: "text", text: JSON.stringify(file) },
+		]);
+	});
+
 	it("keeps the stringified form for outputs without an image URL", () => {
 		for (const output of [
 			[{ type: "input_text", text: "done" }],
