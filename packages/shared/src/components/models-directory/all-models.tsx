@@ -1635,7 +1635,7 @@ export function AllModels({
 					visible = true;
 				}
 				if (
-					mapping.status === "active" &&
+					(model.source === "custom" || mapping.status === "active") &&
 					isPublicDirectoryProvider(mapping.providerId)
 				) {
 					ids.add(mapping.providerId);

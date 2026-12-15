@@ -35,7 +35,7 @@ The classification is computed automatically from catalogue prices — there is 
 	DevPass weekly cap.
 </Callout>
 
-Premium models are the most expensive to run, so DevPass plans apply a **weekly fair-use cap** on premium usage. The cap works on a fixed 7-day window: the window opens with your first premium-model request, all premium usage during those 7 days counts against the cap, and the full allowance resets at once when the window ends. It sits on top of the plan's normal monthly credit allowance. The cap scales with each plan: it's a share of your current cycle's credit allowance (including any credits carried over at renewal or rolled over from an upgrade), so higher tiers get a larger weekly premium allowance.
+Premium models are the most expensive to run, so DevPass plans apply a **weekly fair-use cap** on premium usage. The cap works on a fixed 7-day window: renewal starts a fresh window, and after expiry or a Reset Pass, the next premium usage charged to your plan starts the next window. Only premium usage charged to the plan counts toward the cap. It sits on top of the plan's normal monthly credit allowance. The cap scales with each plan: it's a share of your current cycle's credit allowance (including any credits carried over at renewal or rolled over from an upgrade), so higher tiers get a larger weekly premium allowance.
 
 | DevPass plan | Premium fair-use cap (per week) |
 | ------------ | ------------------------------- |
@@ -67,7 +67,7 @@ When a window fills, requests are paused until it rolls over; the gateway's `402
 
 ## Reset Passes
 
-You don't have to wait out the window: redeeming a [**Reset Pass**](/learn/reset-passes) restores the full weekly premium allowance immediately. The next billed premium request starts a new 7-day window. A pass resets the weekly allowance only — it grants no extra credits and does not affect daily pacing, so premium usage after a reset still draws from the plan's monthly allowance. Max includes 2 passes per billing cycle; on every tier, extra passes are a one-time purchase from the DevPass dashboard. See the [Reset Passes page](/learn/reset-passes) for how redemption, included passes, and billing work.
+You don't have to wait out the window: redeeming a [**Reset Pass**](/learn/reset-passes) restores the full weekly premium allowance immediately. The next premium request that draws from your plan allowance starts a new 7-day window. A request paid entirely from [pay-as-you-go overflow](/learn/payg-overflow) does not start it. A pass resets the weekly allowance only — it grants no extra credits and does not affect daily pacing, so premium usage after a reset still draws from the plan's monthly allowance. Max includes 2 passes per billing cycle; on every tier, extra passes are a one-time purchase from the DevPass dashboard. See the [Reset Passes page](/learn/reset-passes) for how redemption, included passes, and billing work.
 
 ## Provider routing on DevPass
 

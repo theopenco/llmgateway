@@ -50,27 +50,27 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 
 ### Supported fields
 
-| Field              | Type             | Required | Description                                                                                                                                                      |
-| ------------------ | ---------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`            | string           | no       | Defaults to `veo-3.1-generate-preview`. Set a different [video model](https://llmgateway.io/models/video) to override it.                                        |
-| `prompt`           | string           | yes      | Text prompt for the video. Not needed with `draft_id`                                                                                                            |
-| `seconds`          | number           | yes      | Duration in seconds. Supported values depend on the model (see below). Not needed with `draft_id`                                                                |
-| `size`             | string           | no       | `widthxheight`, limited to the sizes supported by the selected model. Defaults to `1280x720`, or to the model's closest landscape size when it has no `1280x720` |
-| `audio`            | boolean          | no       | Whether to include audio in the output. Defaults to `true`, or `false` on models that only generate silent video                                                 |
-| `reasoning_effort` | string           | no       | FLUX 3 Max only: prompt reasoning effort, `low` or `high` (default `high`); not a visual-quality or resolution setting                                           |
-| `seed`             | integer          | no       | Seedance 2.x only: `-1` (random) to `2147483647`, for reproducible output                                                                                        |
-| `image`            | object           | no       | Optional first frame for image-to-video generation (see first/last frame inputs below)                                                                           |
-| `last_frame`       | object           | no       | Optional ending frame when `image` is provided (see first/last frame inputs below)                                                                               |
-| `reference_images` | array            | no       | Provider-specific image inputs; the limit depends on the model (see below)                                                                                       |
-| `input_reference`  | object           | no       | Alias for one or more `reference_images`                                                                                                                         |
-| `reference_videos` | array            | no       | Reference video HTTPS URLs (Seedance 2.x, Gemini Omni and KLING 3.0 Omni, see below)                                                                             |
-| `reference_audios` | array            | no       | Reference audio HTTPS URLs (Seedance 2.x and VEED Fabric, see below)                                                                                             |
-| `video`            | string or object | no       | LLMGateway extension: source video HTTPS URL to edit or extend (Gemini Omni only, see below)                                                                     |
-| `video_task`       | string           | no       | LLMGateway extension: `edit` (default) or `extend` for `video`                                                                                                   |
-| `draft`            | boolean          | no       | LLMGateway extension: render a 480p draft (Seedance 2.5, see draft mode below)                                                                                   |
-| `draft_id`         | string           | no       | LLMGateway extension: render a completed draft again at 1080p or 4K (see draft mode below)                                                                       |
-| `callback_url`     | string           | no       | LLMGateway extension for completion webhooks                                                                                                                     |
-| `callback_secret`  | string           | no       | LLMGateway extension used to sign webhook deliveries                                                                                                             |
+| Field              | Type             | Required                | Description                                                                                                                                                      |
+| ------------------ | ---------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`            | string           | Only with `draft_id`    | Defaults to `veo-3.1-generate-preview` for a new video. To render a draft, send the same [video model](https://llmgateway.io/models/video) that created it.      |
+| `prompt`           | string           | Unless using `draft_id` | Text prompt for a new video. Ignored for a draft render.                                                                                                         |
+| `seconds`          | number           | Unless using `draft_id` | Duration in seconds. Supported values depend on the model. Ignored for a draft render.                                                                           |
+| `size`             | string           | no                      | `widthxheight`, limited to the sizes supported by the selected model. Defaults to `1280x720`, or to the model's closest landscape size when it has no `1280x720` |
+| `audio`            | boolean          | no                      | Whether to include audio in the output. Defaults to `true`, or `false` on models that only generate silent video                                                 |
+| `reasoning_effort` | string           | no                      | FLUX 3 Max only: prompt reasoning effort, `low` or `high` (default `high`); not a visual-quality or resolution setting                                           |
+| `seed`             | integer          | no                      | Seedance 2.x only: `-1` (random) to `2147483647`, for reproducible output                                                                                        |
+| `image`            | object           | no                      | Optional first frame for image-to-video generation (see first/last frame inputs below)                                                                           |
+| `last_frame`       | object           | no                      | Optional ending frame when `image` is provided (see first/last frame inputs below)                                                                               |
+| `reference_images` | array            | no                      | Provider-specific image inputs; the limit depends on the model (see below)                                                                                       |
+| `input_reference`  | object           | no                      | Alias for one or more `reference_images`                                                                                                                         |
+| `reference_videos` | array            | no                      | Reference video HTTPS URLs (Seedance 2.x, Gemini Omni and KLING 3.0 Omni, see below)                                                                             |
+| `reference_audios` | array            | no                      | Reference audio HTTPS URLs (Seedance 2.x and VEED Fabric, see below)                                                                                             |
+| `video`            | string or object | no                      | LLMGateway extension: source video HTTPS URL to edit or extend (Gemini Omni only, see below)                                                                     |
+| `video_task`       | string           | no                      | LLMGateway extension: `edit` (default) or `extend` for `video`                                                                                                   |
+| `draft`            | boolean          | no                      | LLMGateway extension: render a 480p draft (Seedance 2.5, see draft mode below)                                                                                   |
+| `draft_id`         | string           | no                      | LLMGateway extension: render a completed draft again at 1080p or 4K (see draft mode below)                                                                       |
+| `callback_url`     | string           | no                      | LLMGateway extension for completion webhooks                                                                                                                     |
+| `callback_secret`  | string           | no                      | LLMGateway extension used to sign webhook deliveries                                                                                                             |
 
 ### Sizes and durations by model
 

@@ -558,7 +558,7 @@ const createVideoRequestSchema = z
 	.object({
 		model: z.string().default("veo-3.1-generate-preview").openapi({
 			description:
-				"Video model ID, optionally prefixed with its provider. Defaults to veo-3.1-generate-preview. See the video models directory for current availability.",
+				"Video model ID, optionally prefixed with its provider. New videos default to veo-3.1-generate-preview. With draft_id, specify the model that created the draft.",
 			example: "veo-3.1-generate-preview",
 		}),
 		prompt: z.string().min(1).optional().openapi({

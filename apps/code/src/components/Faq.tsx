@@ -271,12 +271,12 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 		},
 		{
 			question: "What if I hit the weekly premium allowance mid-week?",
-			answer: `A Reset Pass restores the weekly premium allowance. The next billed premium request starts a new seven-day window. Daily and monthly limits still apply. Max includes ${DEV_PLAN_INCLUDED_RESET_PASSES.max} passes per cycle. Extra passes cost $${DEV_PLAN_RESET_PASS_PRICES.lite} on Lite, $${DEV_PLAN_RESET_PASS_PRICES.pro} on Pro, and $${DEV_PLAN_RESET_PASS_PRICES.max} on Max.`,
+			answer: `A Reset Pass restores the weekly premium allowance. The next premium request billed to your plan starts a new seven-day window. Pay-as-you-go usage alone does not start it. Daily and monthly limits still apply. Max includes ${DEV_PLAN_INCLUDED_RESET_PASSES.max} passes per cycle. Extra passes cost $${DEV_PLAN_RESET_PASS_PRICES.lite} on Lite, $${DEV_PLAN_RESET_PASS_PRICES.pro} on Pro, and $${DEV_PLAN_RESET_PASS_PRICES.max} on Max.`,
 		},
 		{
 			question: "Does the weekly premium allowance reset when my plan renews?",
 			answer:
-				"Yes. Every monthly renewal starts all three fresh at once: your monthly usage, your weekly premium allowance (a fresh 7-day window starts at renewal), and your included Reset Passes. Unused monthly allowance is the one exception: it carries over, up to a cap. Between renewals the window is rolling — when 7 days end, the next window starts with your next premium request, and redeeming a Reset Pass clears the window so the next request starts a fresh one. There's no reset schedule to manage — neither the weekly window nor unused included passes carry into the next cycle. Purchased Reset Passes are separate: they persist until redeemed.",
+				"Yes. Every monthly renewal starts all three fresh at once: your monthly usage, your weekly premium allowance (a fresh 7-day window starts at renewal), and your included Reset Passes. Unused monthly allowance is the one exception: it carries over, up to a cap. Between renewals the window is rolling — after expiry or a Reset Pass, the next premium request billed to the plan starts a fresh seven-day window. There's no reset schedule to manage — neither the weekly window nor unused included passes carry into the next cycle. Purchased Reset Passes are separate: they persist until redeemed.",
 			content: (
 				<>
 					<p>
@@ -286,12 +286,12 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 						allowance is the one exception: it carries over, up to a cap.
 					</p>
 					<p className="mt-3">
-						Between renewals the window is rolling — when 7 days end, the next
-						window starts with your next premium request, and redeeming a Reset
-						Pass clears the window so the next request starts a fresh one.
-						There&apos;s no reset schedule to manage — neither the weekly window
-						nor unused included passes carry into the next cycle. Purchased
-						Reset Passes are separate: they persist until redeemed. See{" "}
+						Between renewals, after a window expires or you redeem a Reset Pass,
+						the next premium request billed to the plan starts a fresh seven-day
+						window. There&apos;s no reset schedule to manage — neither the
+						weekly window nor unused included passes carry into the next cycle.
+						Purchased Reset Passes are separate: they persist until redeemed.
+						See{" "}
 						<Link
 							href="https://docs.llmgateway.io/learn/reset-passes"
 							className="underline"
