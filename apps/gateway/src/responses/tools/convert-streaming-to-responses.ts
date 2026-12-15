@@ -486,7 +486,22 @@ export function processStreamChunk(
 						}),
 					}),
 				);
+				// Opening argument text rides on the first chunk; freeform tool input
+				// is emitted whole when the call closes.
+				if (call.arguments && !state.toolRegistry?.customNames.has(name)) {
+					events.push(
+						emitEvent(state, "response.function_call_arguments.delta", {
+							type: "response.function_call_arguments.delta",
+							item_id: fcId,
+							output_index: tcOutputIndex,
+							delta: call.arguments,
+						}),
+					);
+				}
 			} else {
+				if (tc.id && !existing.upstreamId) {
+					existing.upstreamId = tc.id;
+				}
 				if (tc.extra_content) {
 					existing.extraContent = tc.extra_content;
 				}

@@ -2797,4 +2797,71 @@ describe("streaming tool calls with a reused index", () => {
 			{ call_id: "call_second", arguments: '{"city":"Oslo"}' },
 		]);
 	});
+
+	it("keeps a repeated id, or a changed id without a name, on the current call", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const send = (toolCall: object) =>
+			processStreamChunk(
+				{ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] },
+				state,
+			);
+
+		send({
+			id: "call_first",
+			function: { name: "get_weather", arguments: '{"city":' },
+		});
+		send({
+			id: "call_first",
+			function: { name: "get_weather", arguments: '"Rome"' },
+		});
+		send({ id: "call_other", function: { arguments: "}" } });
+
+		expect(buildFinalOutputItems(state)).toMatchObject([
+			{ call_id: "call_first", arguments: '{"city":"Rome"}' },
+		]);
+		expect(buildFinalOutputItems(state)).toHaveLength(1);
+	});
+});
+
+describe("streaming tool call argument deltas", () => {
+	it("emits the opening argument text of a new call as a delta", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			{
+				id: "call_first",
+				function: { name: "get_weather", arguments: '{"city":' },
+			},
+			{ function: { arguments: '"Rome"}' } },
+			{
+				id: "call_second",
+				function: { name: "get_weather", arguments: '{"city":' },
+			},
+			{ function: { arguments: '"Oslo"}' } },
+		].flatMap((toolCall) =>
+			processStreamChunk(
+				{ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] },
+				state,
+			),
+		);
+
+		const argsByItem = new Map<string, string>();
+		for (const event of events) {
+			if (event.event !== "response.function_call_arguments.delta") {
+				continue;
+			}
+			const payload = JSON.parse(event.data) as {
+				item_id: string;
+				delta: string;
+			};
+			argsByItem.set(
+				payload.item_id,
+				(argsByItem.get(payload.item_id) ?? "") + payload.delta,
+			);
+		}
+
+		expect([...argsByItem.values()]).toEqual([
+			'{"city":"Rome"}',
+			'{"city":"Oslo"}',
+		]);
+	});
 });

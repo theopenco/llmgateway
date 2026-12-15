@@ -262,7 +262,7 @@ export function processChatChunk(
 		}
 		if (toolCall.id) {
 			existing.id = toolCall.id;
-			existing.upstreamId = toolCall.id;
+			existing.upstreamId ??= toolCall.id;
 		}
 		if (toolCall.function?.name) {
 			existing.name = toolCall.function.name;
