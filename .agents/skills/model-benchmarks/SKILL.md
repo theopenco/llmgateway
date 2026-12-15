@@ -5,8 +5,12 @@ description: Run and report repository model or provider-mapping benchmarks. Use
 
 # Model benchmarks
 
-Run paid benchmarks only when the user explicitly asks. Use the wrapper so raw
-results survive and failed evaluations still retain their timing data:
+Run paid benchmarks only when the user explicitly asks. Before a multi-mapping
+run, state the mapping count and a duration estimate from measured timings when
+available. Otherwise give budget x mappings as an upper planning limit that
+requests in flight can exceed, or no limit with `--no-budget`; runs end when
+their trials finish. Use the wrapper so raw results survive and failed
+evaluations still retain their timing data:
 
 ```bash
 node .agents/skills/model-benchmarks/scripts/run-benchmark.mjs <model-id> [benchmark options]
@@ -62,7 +66,7 @@ node .agents/skills/model-benchmarks/scripts/run-benchmark.mjs <model-id> \
 ```
 
 A budget is a maximum per target, not total run time; targets run one after
-another, so a run can take up to the budget times the number of mappings. A
+another, so a run takes about the budget times the number of mappings. A
 request already in flight may finish after its target reaches the budget. Keep
 cache and fallback disabled unless the user explicitly asks otherwise, so
 results stay pinned to the selected mapping.

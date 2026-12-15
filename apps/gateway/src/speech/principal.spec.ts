@@ -53,6 +53,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertMemberProjectAccess: vi.fn(),
 	assertMemberWithinBudget: vi.fn(),
 	assertApiKeyWithinUsageLimits: vi.fn(),
+	assertProjectWithinBudget: vi.fn(),
 }));
 vi.mock("@/lib/api-key-health.js", () => ({
 	reportKeyError: vi.fn(),
@@ -109,9 +110,11 @@ vi.mock("@llmgateway/actions", () => ({
 	getOpenAiV1Prefix: vi.fn(() => "/v1"),
 	getProviderHeaders: vi.fn(() => ({})),
 	getUpstreamRequestId: vi.fn(() => null),
+	isEuGatewayMode: vi.fn(() => false),
 	managedCredentialOptions: vi.fn(),
 	providerKeyLabel: vi.fn(),
 	readProviderKey: vi.fn(() => "byok-test-key"),
+	trimTrailingSlashes: vi.fn((url: string | undefined) => url),
 }));
 vi.mock("@llmgateway/db", () => ({ shortid: vi.fn(() => "log-id") }));
 vi.mock("@llmgateway/logger", () => ({

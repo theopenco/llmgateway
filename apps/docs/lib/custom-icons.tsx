@@ -56,7 +56,7 @@ export const customIcons: Record<string, IconComponent> = {
 			/>
 		</svg>
 	),
-	Cursor: (props) => (
+	GrokBuild: (props) => (
 		<svg
 			style={{ flex: "none", lineHeight: "1" }}
 			xmlns="http://www.w3.org/2000/svg"

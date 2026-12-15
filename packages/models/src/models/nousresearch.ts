@@ -7,6 +7,7 @@ export const nousresearchModels = [
 		description:
 			"Nous Research Hermes 4 flagship hybrid reasoning model based on Llama 3.1 405B.",
 		family: "nousresearch",
+		openWeights: true,
 		releasedAt: new Date("2025-08-26"),
 		providers: [
 			{
@@ -40,6 +41,7 @@ export const nousresearchModels = [
 		description:
 			"Nous Research Hermes 4 hybrid reasoning model based on Llama 3.1 70B.",
 		family: "nousresearch",
+		openWeights: true,
 		releasedAt: new Date("2025-08-26"),
 		providers: [
 			{
@@ -72,6 +74,7 @@ export const nousresearchModels = [
 		name: "Hermes 3 Llama 405B",
 		description: "Nous Research Hermes 3 based on Llama 405B.",
 		family: "nousresearch",
+		openWeights: true,
 		releasedAt: new Date("2024-08-16"),
 		providers: [
 			{
@@ -95,6 +98,7 @@ export const nousresearchModels = [
 		name: "Hermes 2 Pro Llama 3 8B",
 		description: "Nous Research Hermes 2 Pro based on Llama 3 8B.",
 		family: "nousresearch",
+		openWeights: true,
 		releasedAt: new Date("2024-05-27"),
 		providers: [
 			{

@@ -17,6 +17,7 @@ import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
 	assertMemberWithinBudget,
+	assertProjectWithinBudget,
 } from "@/lib/api-key-usage-limits.js";
 import {
 	findApiKeyByToken,
@@ -34,6 +35,7 @@ import {
 	resolveRequestBaseUrl,
 } from "@/mcp/oauth.js";
 import { getMcpGatewayUrl } from "@/mcp/request-url.js";
+import { registerSharedSessionTools } from "@/mcp/shared-session-tools.js";
 import { registerUsageTools } from "@/mcp/usage-tools.js";
 import { isAllowedOrigin, parseAllowedOrigins } from "@/middleware/cors.js";
 
@@ -176,6 +178,7 @@ function createMcpServer(
 		version: "1.0.0",
 	});
 	registerUsageTools(server, apiKey, clientHeaders);
+	registerSharedSessionTools(server, apiKeyRecord);
 	const generationHeaders = {
 		...clientHeaders,
 		"Content-Type": "application/json",
@@ -191,6 +194,9 @@ function createMcpServer(
 			);
 		}
 		assertApiKeyWithinUsageLimits(apiKeyRecord);
+		if (project) {
+			await assertProjectWithinBudget(project, apiKeyRecord);
+		}
 	}
 
 	async function callChatCompletions(body: unknown) {

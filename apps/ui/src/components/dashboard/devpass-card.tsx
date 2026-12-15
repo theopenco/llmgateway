@@ -80,12 +80,8 @@ export function DevPassCard({ defaultCollapsed = false }: DevPassCardProps) {
 								</span>
 							</div>
 							<p className="text-sm leading-relaxed text-muted-foreground">
-								Fixed-price monthly plans for Claude Code, OpenCode, Cursor &
-								every coding tool.{" "}
-								<span className="font-medium text-foreground">
-									$1 turns into $3
-								</span>{" "}
-								of model usage at provider rates.
+								One monthly model allowance for Claude Code, OpenCode, supported
+								Grok Build chat and other compatible coding tools.
 							</p>
 							<div className="flex flex-wrap items-center gap-1.5 pt-1">
 								{plans.map((plan, i) => (

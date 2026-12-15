@@ -112,12 +112,13 @@ Share them only in private channels. `SECURITY.md` governs external disclosure.
 
 ## Routine
 
-The weekly Claude Code routine runs this mode. Its prompt only points here, so
-change the procedure in this file, not in the routine.
+A weekly scheduled Claude Code routine runs this mode. Its prompt only points
+here, so change the procedure in this file, not in the routine.
 
 1. Run a full audit per `AUDIT-WORKFLOW.md` with the `quick` profile over the
-   whole repo. Put units touched since the last run
-   (`git log --since="8 days ago"`) first, without dropping the rest.
+   whole repo. Put units touched since the last run first (date from the last
+   audit report; fall back to `git log --since="8 days ago"` if none exists),
+   without dropping the rest.
 2. Every hunter assignment carries the `ATTACK-CLASSES.md` blocks and
    `AI-AND-LLM.md` (core discipline and every class), seeded from
    [High-value surfaces](#high-value-surfaces-in-this-repo): library-made fetches

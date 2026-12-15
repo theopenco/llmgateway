@@ -6,6 +6,7 @@ import {
 	KeyRound,
 	Layers,
 	LineChart,
+	MapPin,
 	Plug,
 	PieChart,
 	ScrollText,
@@ -13,6 +14,12 @@ import {
 	type LucideIcon,
 } from "lucide-react";
 
+import {
+	EU_ENDPOINT_BASE_URL,
+	EU_ENDPOINT_CLAIM,
+	EU_ENDPOINT_HOST,
+	isEuEndpointEnabled,
+} from "./eu-endpoint";
 import { docFeatures } from "./feature-catalog";
 
 import type { FeatureVisual } from "./feature-visuals";
@@ -97,6 +104,65 @@ export interface FeatureDefinition {
 		| "audit-logs"
 		| "guardrails";
 }
+
+const euDataResidencyFeature: FeatureDefinition = {
+	id: "eu-data-residency",
+	slug: "eu-data-residency",
+	title: "EU Data Residency",
+	subtitle: "EU-hosted LLMs behind one API",
+	description:
+		"Send requests to eu.llmgateway.io to keep prompts and responses in the EU and run models only in EU regions.",
+	longDescription: `${EU_ENDPOINT_CLAIM} Requests on the EU endpoint route only to deployments in EU regions and never fall back to another region; a model without an EU deployment returns an error instead. Prompts and responses are never written to request logs there.`,
+	icon: MapPin,
+	category: "security",
+	cta: { label: "See the EU endpoint", href: "/eu" },
+	visual: {
+		kind: "flow",
+		source: "Your app",
+		hub: EU_ENDPOINT_HOST,
+		targets: [
+			{ label: "Frankfurt region", status: "active", note: "EU" },
+			{ label: "Paris region", status: "active", note: "EU" },
+			{ label: "US region", status: "blocked", note: "never used" },
+		],
+		caption: "Only EU deployments are eligible",
+	},
+	benefits: [
+		{
+			title: "Two-line switch",
+			description: `Point your OpenAI-compatible SDK at ${EU_ENDPOINT_BASE_URL}; keys and model ids stay the same.`,
+		},
+		{
+			title: "EU regions only",
+			description:
+				"Requests are routed only to provider deployments in EU regions, with no fallback outside them.",
+		},
+		{
+			title: "No content in request logs",
+			description:
+				"Prompts and responses are never written to request logs on the EU endpoint, whatever the organization's retention setting.",
+		},
+		{
+			title: "Honest data flow",
+			description:
+				"Billing metadata such as token counts and cost is stored in the US; the EU page lists exactly what goes where.",
+		},
+	],
+	useCases: [
+		{
+			title: "EU customer data",
+			description: "Keep prompts with personal data in EU regions",
+		},
+		{
+			title: "Procurement reviews",
+			description: "Answer data-residency questions with a documented flow",
+		},
+		{
+			title: "Regulated workloads",
+			description: "Combine EU inference with content-free request logs",
+		},
+	],
+};
 
 export const features: FeatureDefinition[] = [
 	{
@@ -756,6 +822,7 @@ export const features: FeatureDefinition[] = [
 		],
 	},
 	...docFeatures,
+	...(isEuEndpointEnabled() ? [euDataResidencyFeature] : []),
 ];
 
 export function getFeatureBySlug(slug: string): FeatureDefinition | undefined {

@@ -7,6 +7,7 @@ export const openbmbModels = [
 		description:
 			"OpenBMB's compact multimodal model with strong image and video understanding at an efficient 8B scale.",
 		family: "openbmb",
+		openWeights: true,
 		releasedAt: new Date("2025-08-26"),
 		providers: [
 			{

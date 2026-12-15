@@ -10,6 +10,8 @@ import {
 	vi,
 } from "vitest";
 
+import { EuResidencyError } from "@llmgateway/actions";
+
 import { fetchProvider, fetchProviderIssuedUrl } from "./fetch-provider.js";
 import { closeUpstreamDispatcher } from "./upstream-dispatcher.js";
 
@@ -93,6 +95,23 @@ describe("fetchProvider tenant base URLs", () => {
 			await expect(fetchProviderIssuedUrl(target)).rejects.toThrow();
 		}
 		expect(hits).toBe(0);
+	});
+
+	it("refuses a non-EU Bedrock body model in EU mode before fetching", async () => {
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+		await expect(
+			fetchProvider(
+				"https://bedrock-mantle.eu-central-1.api.aws/anthropic/v1/messages",
+				{
+					method: "POST",
+					body: JSON.stringify({ model: "global.anthropic.claude-opus-5-5" }),
+				},
+			),
+		).rejects.toThrow(EuResidencyError);
+		expect(fetchSpy).not.toHaveBeenCalled();
+		fetchSpy.mockRestore();
 	});
 
 	it("fetches provider-issued URLs when the guard is disabled", async () => {

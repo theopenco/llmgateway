@@ -59,9 +59,11 @@ writeFileSync(
 );
 
 // Vendor copy: the vendor audit CSV's columns, request_id dropped, account_id
-// pseudonymized (acct-001 = most checks), plus a per-request pseudonym and
-// chunk_index. Written directly, not through the admin export's formula guard,
-// which rewrites minhash values starting with "+".
+// pseudonymized (acct-001 = most checks), plus a per-request pseudonym,
+// chunk_index and the review fields. The unsalted prompt fingerprint is left
+// out: sharing it is a separate data-sharing decision. Written directly, not
+// through the admin export's formula guard, which rewrites minhash values
+// starting with "+".
 const perAccount = new Map<string, number>();
 for (const c of checks) {
 	perAccount.set(c.organizationId, (perAccount.get(c.organizationId) ?? 0) + 1);
@@ -78,13 +80,20 @@ const VENDOR_HEADERS = [
 	"decision",
 	"request_key",
 	"chunk_index",
+	"model_score",
+	"minor",
+	"english",
+	"stage2_outcome",
+	"stage2_score",
+	"stage2_enforced",
+	"stage2_reason",
 ];
 // RFC 4180 quoting; values are otherwise written verbatim.
 const plain = (v: unknown) => {
 	const s = v === null || v === undefined ? "" : String(v);
 	return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
-// Free-text fields (rule, reasons, tags) get a spreadsheet formula guard;
+// Free-text fields (rule, reasons, tags, stage 2) get a spreadsheet formula guard;
 // hashes and base64 stay raw, since a guard would change their value.
 const text = (v: string) => (/^[=+@\t\r-]/.test(v) ? `'${v}` : v);
 const vendorRows = checks.map((c) => {
@@ -111,6 +120,13 @@ const vendorRows = checks.map((c) => {
 		c.decision,
 		requests.get(c.requestId),
 		c.chunkIndex,
+		c.modelScore === null ? null : c.modelScore.toFixed(4),
+		c.minor,
+		c.english,
+		c.stage2Outcome === null ? null : text(c.stage2Outcome),
+		c.stage2Score === null ? null : c.stage2Score.toFixed(4),
+		c.stage2Enforced,
+		c.stage2Reason === null ? null : text(c.stage2Reason),
 	]
 		.map(plain)
 		.join(",");
@@ -198,5 +214,13 @@ console.log(
 		).length,
 		withFingerprint: checks.filter((c) => c.saltId !== null).length,
 		tooShort: checks.filter((c) => c.fpStatus === "too_short").length,
+		withPromptFingerprint: checks.filter((c) => c.promptFingerprint !== null)
+			.length,
+		stage2: checks.reduce<Record<string, number>>((counts, c) => {
+			if (c.stage2Outcome !== null) {
+				counts[c.stage2Outcome] = (counts[c.stage2Outcome] ?? 0) + 1;
+			}
+			return counts;
+		}, {}),
 	}),
 );

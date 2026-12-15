@@ -89,7 +89,7 @@ function providerHosts() {
 	const source = readFileSync(
 		fileURLToPath(
 			new URL(
-				"../packages/actions/src/get-provider-endpoint.ts",
+				"../packages/actions/src/provider-default-base-urls.ts",
 				import.meta.url,
 			),
 		),

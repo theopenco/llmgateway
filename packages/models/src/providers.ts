@@ -561,6 +561,20 @@ export const providers: ProviderDefinition[] = [
 		website: "https://cloud.google.com/vertex-ai",
 		statusPageUrl: "https://status.cloud.google.com",
 		announcement: null,
+		regionConfig: {
+			optionsKey: "google_vertex_region",
+			defaultRegion: "global",
+			pinDefaultRegion: true,
+			sharedCredentialAcrossRegions: true,
+			regions: [
+				{ id: "global", label: "Global (default)" },
+				{ id: "eu", label: "EU (multi-region)" },
+			],
+			endpointMap: {
+				global: "https://aiplatform.googleapis.com",
+				eu: "https://aiplatform.eu.rep.googleapis.com",
+			},
+		},
 		serviceTiers: [
 			{
 				id: "flex",
@@ -679,6 +693,24 @@ export const providers: ProviderDefinition[] = [
 		website: "https://cloud.google.com/vertex-ai",
 		statusPageUrl: "https://status.cloud.google.com",
 		announcement: null,
+		// Claude 4.7+ runs in the `eu` multi-region; older Claude models only in
+		// europe-west1. No Claude model is served from europe-west4.
+		regionConfig: {
+			optionsKey: "vertex_anthropic_region",
+			defaultRegion: "global",
+			pinDefaultRegion: true,
+			sharedCredentialAcrossRegions: true,
+			regions: [
+				{ id: "global", label: "Global (default)" },
+				{ id: "eu", label: "EU (multi-region)" },
+				{ id: "europe-west1", label: "EU (Belgium)" },
+			],
+			endpointMap: {
+				global: "https://aiplatform.googleapis.com",
+				eu: "https://aiplatform.eu.rep.googleapis.com",
+				"europe-west1": "https://europe-west1-aiplatform.googleapis.com",
+			},
+		},
 		termsUrl: "https://cloud.google.com/terms/service-terms",
 		privacyPolicyUrl: "https://cloud.google.com/terms/cloud-privacy-notice",
 		usagePolicyUrl:
@@ -2041,6 +2073,38 @@ export const providers: ProviderDefinition[] = [
 			gdpr: true,
 		},
 	},
+	{
+		id: "hetzner",
+		name: "Hetzner",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Hetzner Inference API serves open-weight models from Hetzner's own EU data centers through an OpenAI-compatible API, with zero data retention.",
+		env: {
+			required: {
+				apiKey: "LLM_HETZNER_API_KEY",
+			},
+		},
+		cancellation: true,
+		color: "#D50C2D",
+		website: "https://www.hetzner.com/ai/inference-api/",
+		statusPageUrl: "https://status.hetzner.com",
+		announcement: null,
+		apiKeyInstructions: "Create an Inference Token in the Hetzner Console.",
+		learnMore: "https://docs.hetzner.com/ai/inference-api/overview/",
+		termsUrl: "https://www.hetzner.com/legal/terms-and-conditions/",
+		privacyPolicyUrl: "https://www.hetzner.com/legal/privacy-policy/",
+		usagePolicyUrl: "https://www.hetzner.com/legal/system-policies/",
+		legalEntity: "Hetzner Online GmbH",
+		headquarters: "DE",
+		dataPolicy: {
+			apiTraining: false,
+			promptLogging: false,
+			retentionPeriod: "0 days",
+			soc2: null,
+			iso27001: true,
+			gdpr: true,
+		},
+	},
 ] as const satisfies ProviderDefinition[];
 
 export type ProviderId = (typeof providers)[number]["id"];
@@ -2602,6 +2666,7 @@ export const PROVIDER_COUNTRY_NAMES: Record<string, string> = {
 	CN: "China",
 	NL: "Netherlands",
 	FR: "France",
+	DE: "Germany",
 	JP: "Japan",
 };
 

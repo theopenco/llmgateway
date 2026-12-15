@@ -61,11 +61,12 @@ const termsCards: SummaryCard[] = [
 		title: "For approved coding tools only",
 		body: (
 			<>
-				Your key works from whitelisted tools like Claude Code, Codex, Cursor
-				and Cline — not from your own apps, backends or scripts. Embeddings,
-				image and video generation aren&rsquo;t included. For billing periods
-				starting on or after October 15, 2026, non-coding use such as role play,
-				companion chat or content generation is out of scope too.
+				Your key works from whitelisted tools like Claude Code, Codex, Grok
+				Build and Cline — not from your own apps, backends or scripts.
+				Embeddings, image and video generation aren&rsquo;t included. For
+				billing periods starting on or after October 15, 2026, non-coding use
+				such as role play, companion chat or content generation is out of scope
+				too.
 			</>
 		),
 	},

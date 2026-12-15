@@ -57,6 +57,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertApiKeyWithinUsageLimits: vi.fn(),
 	assertMemberProjectAccess: vi.fn(),
 	assertMemberWithinBudget: vi.fn(),
+	assertProjectWithinBudget: vi.fn(),
 }));
 vi.mock("@/lib/compliance.js", () => ({
 	assertProviderCompliant: vi.fn(),
@@ -95,6 +96,7 @@ vi.mock("@llmgateway/actions", () => ({
 	getProviderDefaultBaseUrl: vi.fn(),
 	getProviderHeaders: vi.fn(),
 	getUpstreamRequestId: vi.fn(() => null),
+	isEuGatewayMode: vi.fn(() => false),
 	readProviderKey: vi.fn(),
 }));
 vi.mock("@llmgateway/db", () => ({ shortid: () => "request-id" }));

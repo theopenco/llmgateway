@@ -8,6 +8,7 @@ import {
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
+import { isEmailOnSsoDomains } from "@/lib/sso-domains.js";
 import { recomputeUserRole as applyUserRole } from "@/lib/sso-roles.js";
 import { recomputeUserTeam as applyUserTeam } from "@/lib/sso-teams.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
@@ -503,6 +504,25 @@ function resolveName(payload: ScimUserPayload): string | null {
 	return parts.length ? parts.join(" ") : null;
 }
 
+// Whether the email is on one of the org's verified SSO connection domains. A
+// SCIM token belongs to the org's IdP, which can assert any address; only
+// on-domain addresses are the org's to vouch for. The Google auto-join domain
+// doesn't count: it has no ownership proof of its own and is only safe because
+// Google verifies the mailbox at sign-in.
+async function isEmailOnOrganizationDomains(
+	email: string,
+	organizationId: string,
+): Promise<boolean> {
+	const providers = await db.query.ssoProvider.findMany({
+		where: {
+			organizationId: { eq: organizationId },
+			domainVerified: { eq: true },
+		},
+		columns: { domain: true },
+	});
+	return providers.some((p) => isEmailOnSsoDomains(email, p.domain));
+}
+
 scim.post("/Users", async (c) => {
 	const orgId = c.get("scimOrgId");
 	const payload = await c.req.json<ScimUserPayload>().catch(() => null);
@@ -525,6 +545,10 @@ scim.post("/Users", async (c) => {
 		return await rejectProvisioning(c, user, "create", null);
 	}
 
+	// Existing accounts are still adopted as before (membership in this org
+	// grants nothing over the account itself); only new accounts depend on it.
+	const onDomain = await isEmailOnOrganizationDomains(email, orgId);
+
 	const isNewUser = !user;
 
 	if (!user) {
@@ -533,7 +557,10 @@ scim.post("/Users", async (c) => {
 			.values({
 				email,
 				name: resolveName(payload),
-				emailVerified: true,
+				// Only on-domain emails are vouched for by the org; an off-domain
+				// address stays unverified so it can't later be implicitly linked to
+				// the real owner's social sign-in.
+				emailVerified: onDomain,
 			})
 			.returning({
 				id: tables.user.id,
@@ -596,9 +623,11 @@ scim.post("/Users", async (c) => {
 
 	// A SCIM-created user may never go through a signup flow, so honor any
 	// pending team invites (typically to other organizations) right away. The
-	// email is IdP-asserted, so it's trustworthy. Independent of `active`, since
-	// invites are to other orgs and don't depend on this org's membership state.
-	if (isNewUser) {
+	// email is IdP-asserted, so it's only trustworthy on the org's verified
+	// domains — otherwise the IdP could claim invites (including owner invites)
+	// sent to any address. Independent of `active`, since invites are to other
+	// orgs and don't depend on this org's membership state.
+	if (isNewUser && onDomain) {
 		await acceptPendingInvitesForUser(user);
 	}
 

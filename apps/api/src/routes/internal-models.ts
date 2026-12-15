@@ -12,36 +12,30 @@ import {
 } from "@/lib/airside-profile.js";
 import { findArenaMatch, getArenaBenchmarks } from "@/lib/arena-benchmarks.js";
 import { getDynamicRouteProviderOptions } from "@/lib/dynamic-route-providers.js";
+import {
+	loadModelPerformance,
+	MODEL_WINDOW_HOURS,
+} from "@/lib/model-performance.js";
 import { loadPublicDiscounts } from "@/lib/public-discounts.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
-	getEffectiveProviders,
-	DISCOUNT_EXCLUDABLE_COST_TYPES,
-	and,
-	avgEffectiveTtftSql,
 	db,
-	effectiveTtftTotals,
-	eq,
-	gt,
-	excludeRegionalMappingRows,
-	gte,
-	isNull,
-	modelProviderMappingHistoryHourly,
-	or,
-	sql,
-	tables,
+	DISCOUNT_EXCLUDABLE_COST_TYPES,
+	getEffectiveProviders,
 } from "@llmgateway/db";
 import {
 	BATCH_ENDPOINTS,
 	getBatchEndpoints,
+	getInferenceLocation,
+	getRegionLabel,
+	INFERENCE_LOCATIONS,
 	models as modelDefinitions,
 	providers as providerDefinitions,
 	type PeakPricing,
 	type ProviderModelMapping,
 } from "@llmgateway/models";
 import {
-	deriveStabilityMetrics,
 	formatMonthLabel,
 	MODEL_SEARCH_MAX_PAGE_SIZE,
 	MODEL_SEARCH_MAX_QUERY_LENGTH,
@@ -137,6 +131,9 @@ const modelProviderMappingSchema = z.object({
 	providerId: z.string(),
 	externalId: z.string(),
 	region: z.string().nullable(),
+	// Derived from the region via packages/models; "global" when region-less.
+	inferenceLocation: z.enum(INFERENCE_LOCATIONS),
+	regionLabel: z.string().nullable(),
 	inputPrice: z.string().nullable(),
 	outputPrice: z.string().nullable(),
 	cachedInputPrice: z.string().nullable(),
@@ -307,6 +304,11 @@ internalModels.openapi(getModelsRoute, async (c) => {
 					: getPublicDiscount(mapping.providerId, model.id);
 			return {
 				...mapping,
+				inferenceLocation: getInferenceLocation(
+					mapping.providerId,
+					mapping.region,
+				),
+				regionLabel: getRegionLabel(mapping.providerId, mapping.region) ?? null,
 				discount: publicDiscount?.discountPercent ?? null,
 				discountExcludedCostTypes: publicDiscount?.excludedCostTypes ?? [],
 				quantization:
@@ -868,11 +870,22 @@ internalModels.openapi(getProviderMarksRoute, async (c) => {
 const providerBenchmarkSchema = z.object({
 	providerId: z.string(),
 	providerName: z.string(),
-	logsCount: z.number(),
+	logsCount: z
+		.number()
+		.describe(
+			"Measured attempts used for performance, also the display threshold for older clients",
+		),
+	totalRequests: z
+		.number()
+		.describe(
+			"All requests in the window, including cache hits, cancellations and unmeasured traffic",
+		),
 	errorsCount: z.number(),
 	cachedCount: z.number(),
 	avgTimeToFirstToken: z.number().nullable(),
 	tokensPerSecond: z.number().nullable(),
+	requestCount: z.number(),
+	ttftCount: z.number(),
 	errorRate: z.number(),
 	uptime: z.number().nullable(),
 	windowHours: z.number(),
@@ -923,147 +936,27 @@ const modelBenchmarksRoute = createRoute({
 internalModels.openapi(modelBenchmarksRoute, async (c) => {
 	const { modelId } = c.req.valid("param");
 
-	// Same 24 hour-aligned buckets as the uptime route: the hourly rollup is
-	// refreshed every minute (current hour included), and reading it instead of
-	// the minute table scans sixty times fewer rows per provider.
-	const WINDOW_HOURS = 24;
-	const HOUR_MS = 60 * 60_000;
-	const currentHour = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
-	const precedingHoursMs = (WINDOW_HOURS - 1) * HOUR_MS;
-	const since = new Date(currentHour - precedingHoursMs);
-	const history = modelProviderMappingHistoryHourly;
-
-	const windowedQuery = db
-		.select({
-			providerId: history.providerId,
-			providerName: tables.provider.name,
-			logsCount: sql<number>`COALESCE(SUM(${history.logsCount}), 0)`.as(
-				"logsCount",
-			),
-			clientErrorsCount:
-				sql<number>`COALESCE(SUM(${history.clientErrorsCount}), 0)`.as(
-					"clientErrorsCount",
-				),
-			gatewayErrorsCount:
-				sql<number>`COALESCE(SUM(${history.gatewayErrorsCount}), 0)`.as(
-					"gatewayErrorsCount",
-				),
-			upstreamErrorsCount:
-				sql<number>`COALESCE(SUM(${history.upstreamErrorsCount}), 0)`.as(
-					"upstreamErrorsCount",
-				),
-			cachedCount: sql<number>`COALESCE(SUM(${history.cachedCount}), 0)`.as(
-				"cachedCount",
-			),
-			// Only streamed requests record a time-to-first-token, so the average
-			// divides by the sample count rather than by the non-cached request
-			// count — otherwise non-streaming traffic drags it towards zero.
-			// Reasoning-token samples are preferred so thinking mappings aren't
-			// measured on their (much later) first content token.
-			avgTimeToFirstToken: avgEffectiveTtftSql(history).as(
-				"avgTimeToFirstToken",
-			),
-			totalDuration: sql<number>`COALESCE(SUM(${history.totalDuration}), 0)`.as(
-				"totalDuration",
-			),
-			totalOutputTokens:
-				sql<number>`COALESCE(SUM(${history.totalOutputTokens}), 0)`.as(
-					"totalOutputTokens",
-				),
-		})
-		.from(history)
-		.innerJoin(tables.provider, eq(history.providerId, tables.provider.id))
-		.where(
-			and(
-				eq(history.modelId, modelId),
-				gte(history.hourTimestamp, since),
-				// Platform-credential traffic only; BYOK failures reflect the
-				// customer's key, not the provider.
-				eq(history.usedMode, "credits"),
-				// Per-provider totals: the region-less root row already includes the
-				// provider's regional traffic.
-				excludeRegionalMappingRows(history),
-			),
-		)
-		.groupBy(history.providerId, tables.provider.name);
-
-	const idleProvidersQuery = db
-		.select({
-			providerId: tables.modelProviderMapping.providerId,
-			providerName: tables.provider.name,
-		})
-		.from(tables.modelProviderMapping)
-		.innerJoin(
-			tables.provider,
-			eq(tables.modelProviderMapping.providerId, tables.provider.id),
-		)
-		.where(
-			and(
-				eq(tables.modelProviderMapping.modelId, modelId),
-				eq(tables.modelProviderMapping.status, "active"),
-				eq(tables.provider.status, "active"),
-				or(
-					isNull(tables.modelProviderMapping.deactivatedAt),
-					gt(tables.modelProviderMapping.deactivatedAt, new Date()),
-				),
-			),
-		);
-	const [windowed, idleProviders, arenaBenchmarks] = await Promise.all([
-		windowedQuery,
-		idleProvidersQuery,
+	const [windowed, arenaBenchmarks] = await Promise.all([
+		loadModelPerformance(modelId),
 		getArenaBenchmarks(),
 	]);
-	const seenProviders = new Set(windowed.map((row) => row.providerId));
-	for (const idle of idleProviders) {
-		if (seenProviders.has(idle.providerId)) {
-			continue;
-		}
-		seenProviders.add(idle.providerId);
-		windowed.push({
-			...idle,
-			logsCount: 0,
-			clientErrorsCount: 0,
-			gatewayErrorsCount: 0,
-			upstreamErrorsCount: 0,
-			cachedCount: 0,
-			avgTimeToFirstToken: null,
-			totalDuration: 0,
-			totalOutputTokens: 0,
-		});
-	}
-
-	const providers = windowed.map((m) => {
-		const logsCount = Number(m.logsCount);
-		const { errorsCount, errorRate, uptime } = deriveStabilityMetrics({
-			logsCount,
-			clientErrorsCount: Number(m.clientErrorsCount),
-			gatewayErrorsCount: Number(m.gatewayErrorsCount),
-			upstreamErrorsCount: Number(m.upstreamErrorsCount),
-		});
-		const cachedCount = Number(m.cachedCount);
-		const totalDuration = Number(m.totalDuration);
-		const totalOutputTokens = Number(m.totalOutputTokens);
-		// Throughput = generated (output) tokens per second of request time.
-		// Prompt tokens must not be counted — they inflate the number by the
-		// prompt/output ratio, which is 30-60x for coding-agent traffic.
-		const tokensPerSecond =
-			totalDuration > 0 && totalOutputTokens > 0
-				? Math.round(totalOutputTokens / (totalDuration / 1000))
-				: null;
-		return {
-			providerId: m.providerId,
-			providerName: m.providerName ?? m.providerId,
-			logsCount,
-			errorsCount,
-			cachedCount,
-			avgTimeToFirstToken:
-				m.avgTimeToFirstToken !== null ? Number(m.avgTimeToFirstToken) : null,
-			tokensPerSecond,
-			errorRate: errorRate !== null ? Math.round(errorRate * 10) / 10 : 0,
-			uptime: uptime !== null ? Math.round(uptime * 10) / 10 : null,
-			windowHours: WINDOW_HOURS,
-		};
-	});
+	const providers = windowed.map(
+		({ providerId, providerName, totals, metrics }) => ({
+			providerId,
+			providerName,
+			logsCount: metrics.requestCount,
+			totalRequests: totals.logsCount,
+			requestCount: metrics.requestCount,
+			errorsCount: metrics.errorsCount,
+			cachedCount: totals.cachedCount,
+			avgTimeToFirstToken: metrics.avgTtft,
+			ttftCount: metrics.ttftCount,
+			tokensPerSecond: metrics.tokensPerSecond,
+			errorRate: metrics.errorRate ?? 0,
+			uptime: metrics.uptime,
+			windowHours: MODEL_WINDOW_HOURS,
+		}),
+	);
 
 	const textMatch = arenaBenchmarks
 		? findArenaMatch(modelId, arenaBenchmarks.text)
@@ -1112,11 +1005,27 @@ const uptimePointSchema = z.object({
 const uptimeProviderSchema = z.object({
 	providerId: z.string(),
 	providerName: z.string(),
-	logsCount: z.number(),
+	logsCount: z
+		.number()
+		.describe(
+			"Measured attempts used for performance, also the display threshold for older clients",
+		),
+	totalRequests: z
+		.number()
+		.describe(
+			"All requests in the window, including cache hits, cancellations and unmeasured traffic",
+		),
 	errorsCount: z.number(),
-	clientErrorsCount: z.number(),
+	clientErrorsCount: z
+		.number()
+		.describe(
+			"Always zero in the measured sample; older clients subtract this field",
+		),
+	totalClientErrors: z.number(),
 	gatewayErrorsCount: z.number(),
 	upstreamErrorsCount: z.number(),
+	requestCount: z.number(),
+	errorRate: z.number().nullable(),
 	uptime: z.number().nullable(),
 	avgTtft: z.number().nullable(),
 	// Streamed-request count behind avgTtft, so callers can gate its display on
@@ -1163,279 +1072,26 @@ const modelUptimeRoute = createRoute({
 internalModels.openapi(modelUptimeRoute, async (c) => {
 	const { modelId } = c.req.valid("param");
 
-	const WINDOW_HOURS = 24;
-	const HOUR_MS = 60 * 60_000;
-	// Hour-aligned buckets ending with the in-progress hour. The hourly rollup
-	// is refreshed every minute (current hour included) and stores UTC in a
-	// zone-less timestamp, so epoch-aligned hours match its rows exactly.
-	const currentHour = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
-	const precedingHoursMs = (WINDOW_HOURS - 1) * HOUR_MS;
-	const since = new Date(currentHour - precedingHoursMs);
-	const bucketTimestamps = Array.from({ length: WINDOW_HOURS }, (_, i) => {
-		const offsetMs = i * HOUR_MS;
-		return new Date(since.getTime() + offsetMs).toISOString();
-	});
-	const history = modelProviderMappingHistoryHourly;
-
-	// Active providers serving this model — included even if they have no
-	// recent traffic so the page can render an idle state for them.
-	const [activeProviders, rows] = await Promise.all([
-		db
-			.select({
-				providerId: tables.modelProviderMapping.providerId,
-				providerName: tables.provider.name,
-			})
-			.from(tables.modelProviderMapping)
-			.innerJoin(
-				tables.provider,
-				eq(tables.modelProviderMapping.providerId, tables.provider.id),
-			)
-			.where(
-				and(
-					eq(tables.modelProviderMapping.modelId, modelId),
-					eq(tables.modelProviderMapping.status, "active"),
-				),
-			),
-		db
-			.select({
-				hourTimestamp: history.hourTimestamp,
-				providerId: history.providerId,
-				providerName: tables.provider.name,
-				logsCount: sql<number>`COALESCE(SUM(${history.logsCount}), 0)`.as(
-					"logs_count",
-				),
-				clientErrorsCount:
-					sql<number>`COALESCE(SUM(${history.clientErrorsCount}), 0)`.as(
-						"client_errors_count",
-					),
-				gatewayErrorsCount:
-					sql<number>`COALESCE(SUM(${history.gatewayErrorsCount}), 0)`.as(
-						"gateway_errors_count",
-					),
-				upstreamErrorsCount:
-					sql<number>`COALESCE(SUM(${history.upstreamErrorsCount}), 0)`.as(
-						"upstream_errors_count",
-					),
-				cachedCount: sql<number>`COALESCE(SUM(${history.cachedCount}), 0)`.as(
-					"cached_count",
-				),
-				totalDuration:
-					sql<number>`COALESCE(SUM(${history.totalDuration}), 0)`.as(
-						"total_duration",
-					),
-				totalTimeToFirstToken:
-					sql<number>`COALESCE(SUM(${history.totalTimeToFirstToken}), 0)`.as(
-						"total_ttft",
-					),
-				timeToFirstTokenCount:
-					sql<number>`COALESCE(SUM(${history.timeToFirstTokenCount}), 0)`.as(
-						"ttft_count",
-					),
-				totalTimeToFirstReasoningToken:
-					sql<number>`COALESCE(SUM(${history.totalTimeToFirstReasoningToken}), 0)`.as(
-						"total_ttfrt",
-					),
-				timeToFirstReasoningTokenCount:
-					sql<number>`COALESCE(SUM(${history.timeToFirstReasoningTokenCount}), 0)`.as(
-						"ttfrt_count",
-					),
-				totalTokens: sql<number>`COALESCE(SUM(${history.totalTokens}), 0)`.as(
-					"total_tokens",
-				),
-				totalOutputTokens:
-					sql<number>`COALESCE(SUM(${history.totalOutputTokens}), 0)`.as(
-						"total_output_tokens",
-					),
-			})
-			.from(history)
-			.innerJoin(tables.provider, eq(history.providerId, tables.provider.id))
-			.where(
-				and(
-					eq(history.modelId, modelId),
-					gte(history.hourTimestamp, since),
-					eq(history.usedMode, "credits"),
-					excludeRegionalMappingRows(history),
-				),
-			)
-			.groupBy(history.hourTimestamp, history.providerId, tables.provider.name),
-	]);
-
-	interface HourTotals {
-		logsCount: number;
-		clientErrorsCount: number;
-		gatewayErrorsCount: number;
-		upstreamErrorsCount: number;
-		cachedCount: number;
-		totalDuration: number;
-		totalTimeToFirstToken: number;
-		timeToFirstTokenCount: number;
-		totalTimeToFirstReasoningToken: number;
-		timeToFirstReasoningTokenCount: number;
-		totalTokens: number;
-		totalOutputTokens: number;
-	}
-	const idleHour: HourTotals = {
-		logsCount: 0,
-		clientErrorsCount: 0,
-		gatewayErrorsCount: 0,
-		upstreamErrorsCount: 0,
-		cachedCount: 0,
-		totalDuration: 0,
-		totalTimeToFirstToken: 0,
-		timeToFirstTokenCount: 0,
-		totalTimeToFirstReasoningToken: 0,
-		timeToFirstReasoningTokenCount: 0,
-		totalTokens: 0,
-		totalOutputTokens: 0,
-	};
-
-	const byProvider = new Map<
-		string,
-		{
-			providerId: string;
-			providerName: string;
-			hours: Map<string, HourTotals>;
-		}
-	>();
-
-	// Seed with active providers so idle ones still render
-	for (const p of activeProviders) {
-		if (!byProvider.has(p.providerId)) {
-			byProvider.set(p.providerId, {
-				providerId: p.providerId,
-				providerName: p.providerName ?? p.providerId,
-				hours: new Map(),
-			});
-		}
-	}
-
-	for (const r of rows) {
-		const entry = byProvider.get(r.providerId) ?? {
-			providerId: r.providerId,
-			providerName: r.providerName ?? r.providerId,
-			hours: new Map<string, HourTotals>(),
-		};
-		entry.hours.set(r.hourTimestamp.toISOString(), {
-			logsCount: Number(r.logsCount),
-			clientErrorsCount: Number(r.clientErrorsCount),
-			gatewayErrorsCount: Number(r.gatewayErrorsCount),
-			upstreamErrorsCount: Number(r.upstreamErrorsCount),
-			cachedCount: Number(r.cachedCount),
-			totalDuration: Number(r.totalDuration),
-			totalTimeToFirstToken: Number(r.totalTimeToFirstToken),
-			timeToFirstTokenCount: Number(r.timeToFirstTokenCount),
-			totalTimeToFirstReasoningToken: Number(r.totalTimeToFirstReasoningToken),
-			timeToFirstReasoningTokenCount: Number(r.timeToFirstReasoningTokenCount),
-			totalTokens: Number(r.totalTokens),
-			totalOutputTokens: Number(r.totalOutputTokens),
-		});
-		byProvider.set(r.providerId, entry);
-	}
-
-	const providers = Array.from(byProvider.values()).map((p) => {
-		let totalLogs = 0;
-		let totalClientErrors = 0;
-		let totalGatewayErrors = 0;
-		let totalUpstreamErrors = 0;
-		let totalDuration = 0;
-		let totalTtft = 0;
-		let totalTtftCount = 0;
-		let totalTtfrt = 0;
-		let totalTtfrtCount = 0;
-		let totalTokens = 0;
-		let totalOutputTokens = 0;
-
-		// Every hour of the window is emitted, zero-filled when idle, so the
-		// chart axis always spans the full 24h.
-		const points = bucketTimestamps.map((timestamp) => {
-			const pt = p.hours.get(timestamp) ?? idleHour;
-			totalLogs += pt.logsCount;
-			totalClientErrors += pt.clientErrorsCount;
-			totalGatewayErrors += pt.gatewayErrorsCount;
-			totalUpstreamErrors += pt.upstreamErrorsCount;
-			totalDuration += pt.totalDuration;
-			totalTtft += pt.totalTimeToFirstToken;
-			totalTtftCount += pt.timeToFirstTokenCount;
-			totalTtfrt += pt.totalTimeToFirstReasoningToken;
-			totalTtfrtCount += pt.timeToFirstReasoningTokenCount;
-			totalTokens += pt.totalTokens;
-			totalOutputTokens += pt.totalOutputTokens;
-			// Only streamed requests contribute a TTFT sample, so divide by the
-			// sample count instead of the request count. Reasoning-token samples
-			// take precedence so thinking mappings aren't measured on their
-			// (much later) first content token.
-			const { total: pointTtft, count: pointTtftCount } =
-				effectiveTtftTotals(pt);
-			const pointMetrics = deriveStabilityMetrics({
-				logsCount: pt.logsCount,
-				clientErrorsCount: pt.clientErrorsCount,
-				gatewayErrorsCount: pt.gatewayErrorsCount,
-				upstreamErrorsCount: pt.upstreamErrorsCount,
-			});
-			return {
-				timestamp,
-				logsCount: pt.logsCount,
-				errorsCount: pointMetrics.errorsCount,
-				clientErrorsCount: pt.clientErrorsCount,
-				gatewayErrorsCount: pt.gatewayErrorsCount,
-				upstreamErrorsCount: pt.upstreamErrorsCount,
-				cachedCount: pt.cachedCount,
-				avgTtft:
-					pointTtftCount > 0 ? Math.round(pointTtft / pointTtftCount) : null,
-				avgDuration:
-					pt.logsCount > 0 ? Math.round(pt.totalDuration / pt.logsCount) : null,
-				totalTokens: pt.totalTokens,
-			};
-		});
-
-		const stability = deriveStabilityMetrics({
-			logsCount: totalLogs,
-			clientErrorsCount: totalClientErrors,
-			gatewayErrorsCount: totalGatewayErrors,
-			upstreamErrorsCount: totalUpstreamErrors,
-		});
-		const uptime =
-			stability.uptime !== null ? Math.round(stability.uptime * 10) / 10 : null;
-		// Output tokens only — including prompt tokens would inflate throughput
-		// by the prompt/output ratio (see the benchmarks endpoint above).
-		const tokensPerSecond =
-			totalDuration > 0
-				? Math.round(totalOutputTokens / (totalDuration / 1000))
-				: null;
-		const { total: providerTtft, count: providerTtftCount } =
-			effectiveTtftTotals({
-				totalTimeToFirstToken: totalTtft,
-				timeToFirstTokenCount: totalTtftCount,
-				totalTimeToFirstReasoningToken: totalTtfrt,
-				timeToFirstReasoningTokenCount: totalTtfrtCount,
-			});
-
-		return {
-			providerId: p.providerId,
-			providerName: p.providerName,
-			logsCount: totalLogs,
-			errorsCount: stability.errorsCount,
-			clientErrorsCount: totalClientErrors,
-			gatewayErrorsCount: totalGatewayErrors,
-			upstreamErrorsCount: totalUpstreamErrors,
-			uptime,
-			avgTtft:
-				providerTtftCount > 0
-					? Math.round(providerTtft / providerTtftCount)
-					: null,
-			ttftCount: providerTtftCount,
-			avgDuration: totalLogs > 0 ? Math.round(totalDuration / totalLogs) : null,
-			tokensPerSecond,
-			totalTokens,
-			points,
-		};
-	});
-
+	const windowed = await loadModelPerformance(modelId);
+	const providers = windowed.map(
+		({ providerId, providerName, totals, metrics, points }) => ({
+			providerId,
+			providerName,
+			...metrics,
+			logsCount: metrics.requestCount,
+			totalRequests: totals.logsCount,
+			clientErrorsCount: 0,
+			totalClientErrors: totals.clientErrorsCount,
+			gatewayErrorsCount: totals.gatewayErrorsCount,
+			upstreamErrorsCount: totals.upstreamErrorsCount,
+			totalTokens: totals.totalTokens,
+			points: points(),
+		}),
+	);
 	providers.sort((a, b) => b.totalTokens - a.totalTokens);
-
 	return c.json({
 		modelId,
-		windowMinutes: WINDOW_HOURS * 60,
+		windowMinutes: MODEL_WINDOW_HOURS * 60,
 		bucketMinutes: 60,
 		providers,
 	});

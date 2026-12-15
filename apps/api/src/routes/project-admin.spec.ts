@@ -209,6 +209,36 @@ describe("project admin access", () => {
 		);
 	});
 
+	test("cannot roll another member's key to obtain its secret", async () => {
+		const response = await request(`/keys/api/${projectId}-key/roll`, "POST");
+		expect(response.status).toBe(403);
+		const key = await db.query.apiKey.findFirst({
+			where: { id: { eq: `${projectId}-key` } },
+		});
+		const unchanged =
+			key?.tokenHash === hashApiKeyForStorage(`${projectId}-token`).tokenHash;
+		expect(unchanged).toBe(true);
+	});
+
+	test("rolls keys it created itself", async () => {
+		await db
+			.update(tables.apiKey)
+			.set({ createdBy: "test-user-id" })
+			.where(eq(tables.apiKey.id, `${projectId}-key`));
+		const response = await request(`/keys/api/${projectId}-key/roll`, "POST");
+		expect(response.status).toBe(200);
+		expect(typeof (await response.json()).apiKey.token).toBe("string");
+	});
+
+	test("organization admins roll other members' keys", async () => {
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "admin" })
+			.where(eq(tables.userOrganization.id, membershipId));
+		const response = await request(`/keys/api/${projectId}-key/roll`, "POST");
+		expect(response.status).toBe(200);
+	});
+
 	test.each([
 		["GET", `/projects/${otherProjectId}`, undefined],
 		["PATCH", `/projects/${otherProjectId}`, { name: "Blocked" }],

@@ -10,6 +10,7 @@ import { logger, toError } from "@llmgateway/logger";
 import {
 	API_KEY_USAGE_LIMIT_ERROR_CODE,
 	MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
+	PROJECT_USAGE_LIMIT_ERROR_CODE,
 } from "@llmgateway/shared/batch";
 
 import {
@@ -17,9 +18,22 @@ import {
 	findUserOrganizationBudget,
 	getMemberKeyUsage,
 	getMemberPeriodSpend,
+	getProjectLifetimeSpend,
+	getProjectPeriodSpend,
 	memberHasEffectiveProjectAccess,
 } from "./cached-queries.js";
 import { CodedHTTPException } from "./error-response.js";
+
+import type { InferSelectModel, project as projectTable } from "@llmgateway/db";
+
+export type ProjectBudget = Pick<
+	InferSelectModel<typeof projectTable>,
+	| "id"
+	| "usageLimit"
+	| "periodUsageLimit"
+	| "periodUsageDurationValue"
+	| "periodUsageDurationUnit"
+>;
 
 export interface UsageLimitExemption {
 	/**
@@ -88,6 +102,69 @@ export function assertApiKeyWithinUsageLimits(
 				"Unauthorized: LLMGateway API key reached its current period usage limit.",
 			code: API_KEY_USAGE_LIMIT_ERROR_CODE,
 		});
+	}
+}
+
+/**
+ * Enforce the project's hard spend budget (all-time and recurring). Spend is
+ * read from the per-key aggregates through the SWR cache, so like the member
+ * budget it can lag by about a minute and fails OPEN when the read fails; only
+ * a confirmed over-budget read rejects. Uses the same 401 as the per-key
+ * limits. End-user session traffic is wallet-funded and capped per session, so
+ * it neither counts toward nor is blocked by the project budget.
+ */
+export async function assertProjectWithinBudget(
+	project: ProjectBudget,
+	apiKey: Pick<ApiKey, "keyType">,
+	optionsOrNow: UsageLimitExemption | Date = {},
+	now: Date = new Date(),
+): Promise<void> {
+	const options = optionsOrNow instanceof Date ? {} : optionsOrNow;
+	const at = optionsOrNow instanceof Date ? optionsOrNow : now;
+	if (options.free || apiKey.keyType === "end_user_customer") {
+		return;
+	}
+
+	const hasPeriodLimit = isApiKeyPeriodLimitConfigured(project);
+	if (!project.usageLimit && !hasPeriodLimit) {
+		return;
+	}
+
+	try {
+		if (project.usageLimit) {
+			const lifetime = await getProjectLifetimeSpend(project.id);
+			if (lifetime >= Number(project.usageLimit)) {
+				throw new CodedHTTPException(401, {
+					message: "Unauthorized: LLMGateway project reached its usage limit.",
+					code: PROJECT_USAGE_LIMIT_ERROR_CODE,
+				});
+			}
+		}
+
+		if (isApiKeyPeriodLimitConfigured(project)) {
+			const spend = await getProjectPeriodSpend(
+				project.id,
+				project.periodUsageDurationUnit,
+				project.periodUsageDurationValue,
+				at,
+			);
+			if (spend >= Number(project.periodUsageLimit)) {
+				throw new CodedHTTPException(401, {
+					message:
+						"Unauthorized: LLMGateway project reached its current period usage limit.",
+					code: PROJECT_USAGE_LIMIT_ERROR_CODE,
+				});
+			}
+		}
+	} catch (e) {
+		if (e instanceof HTTPException) {
+			throw e;
+		}
+		logger.error(
+			"project budget check unavailable, allowing request",
+			toError(e),
+			{ projectId: project.id },
+		);
 	}
 }
 

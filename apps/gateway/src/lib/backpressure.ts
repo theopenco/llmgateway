@@ -7,7 +7,10 @@ import {
 	resolvePathRateLimit,
 } from "@llmgateway/shared";
 
-import { isInternalApiOrigin } from "./api-origin.js";
+import {
+	isDetachedInternalRequest,
+	isInternalApiOrigin,
+} from "./api-origin.js";
 import { renderGatewayError } from "./error-response.js";
 import { trackPendingWork } from "./pending-work.js";
 import { runWithResponseCleanup } from "./response-cleanup.js";
@@ -52,8 +55,8 @@ export const backpressureMiddleware: MiddlewareHandler<ServerTypes> = async (
 	// forwarding to /v1/chat/completions) run this middleware again in the same
 	// process. The outer request already holds a slot; counting the hop would
 	// double-count it — and shedding it would 529 a request that was already
-	// admitted.
-	if (isInternalApiOrigin(c)) {
+	// admitted. A detached hop (a background response) holds no such slot.
+	if (isInternalApiOrigin(c) && !isDetachedInternalRequest(c)) {
 		return await next();
 	}
 

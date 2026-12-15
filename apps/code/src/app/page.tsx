@@ -308,11 +308,11 @@ export default function LandingPage() {
 								</div>
 								<div className="border-t border-dashed" />
 								<div className="flex items-baseline justify-between gap-4">
-									<dt className="text-muted-foreground">Cursor Pro</dt>
+									<dt className="text-muted-foreground">Grok Build Premium</dt>
 									<dd className="text-right tabular-nums">
-										$20/mo{" "}
+										$30/mo{" "}
 										<span className="text-muted-foreground">
-											→ about $20 of usage
+											+ third-party usage
 										</span>
 									</dd>
 								</div>
@@ -328,8 +328,8 @@ export default function LandingPage() {
 								</div>
 							</dl>
 							<p className="mt-5 text-sm leading-relaxed text-muted-foreground">
-								Same dollars, {usageRatio}× the metered usage — in whatever
-								editor or agent you already use.
+								DevPass includes {usageRatio}× its price in model usage. Grok
+								Build Premium includes the editor and a shared weekly pool.
 							</p>
 							<CodeCTATracker cta="compare_cursor" location="pricing">
 								<Button
@@ -338,8 +338,8 @@ export default function LandingPage() {
 									asChild
 									className="mt-3 -ml-3"
 								>
-									<Link href="/compare/cursor">
-										See the full DevPass vs Cursor comparison
+									<Link href="/compare/grok-build">
+										See the full DevPass vs Grok Build comparison
 										<ArrowRight className="h-3.5 w-3.5" />
 									</Link>
 								</Button>
@@ -397,7 +397,8 @@ export default function LandingPage() {
 						<div className="mt-8 flex items-center justify-center gap-2 font-mono text-xs text-muted-foreground">
 							<span className="h-px w-12 bg-border" />
 							<span>
-								+ Cline, Cursor, Aider, Continue & any OpenAI-compatible tool
+								+ Cline, Grok Build, Aider, Continue & any OpenAI-compatible
+								tool
 							</span>
 							<span className="h-px w-12 bg-border" />
 						</div>

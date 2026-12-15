@@ -1,15 +1,17 @@
-import { loungeOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "AI video generator — Veo, Wan, and more in one place";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Lounge: Make videos with AI.";
 
-export default function VideoStudioOgImage() {
-	return loungeOgImage({
+export default function Image() {
+	return socialCard({
+		brand: "lounge",
 		eyebrow: "Video studio",
-		title: "AI video generation in one place",
-		subtitle:
-			"Generate short videos with Google Veo, Alibaba Wan, and other text-to-video models — preview and compare inline.",
-		path: "/video",
+		title: "Make videos",
+		accent: "with AI.",
+		art: "create",
 	});
 }

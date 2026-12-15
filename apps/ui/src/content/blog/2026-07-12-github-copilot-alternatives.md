@@ -2,6 +2,7 @@
 id: blog-github-copilot-alternatives
 slug: github-copilot-alternatives
 date: 2026-07-12
+updatedAt: 2026-12-13
 title: "8 Best GitHub Copilot Alternatives in 2026 (Compared)"
 summary: "GitHub Copilot switched chat and agents to usage-based AI Credits on June 1, 2026, and bills jumped 10–50x for agentic teams. The best GitHub Copilot alternatives in 2026, compared honestly — flat-fee IDEs, open-source agents, and gateway-backed setups with hard spend caps."
 categories: ["Guides"]
@@ -49,14 +50,14 @@ Four questions separate the options fast:
 
 ## Comparison Table
 
-| Feature                | LLM Gateway                    | Cursor             | Windsurf   | Claude Code                 | Cline         | Continue      | Aider          | Codex CLI                |
-| ---------------------- | ------------------------------ | ------------------ | ---------- | --------------------------- | ------------- | ------------- | -------------- | ------------------------ |
-| **Type**               | Gateway + any agent            | IDE                | IDE        | Terminal agent              | IDE agent     | IDE + CLI     | Terminal agent | Terminal agent           |
-| **Pricing model**      | Pass-through or flat (DevPass) | Flat + credit pool | Flat       | Flat plans                  | Free + tokens | Free + tokens | Free + tokens  | Free + tokens            |
-| **Model choice**       | 200+ models, 40+ providers     | Curated            | Curated    | Anthropic (any via gateway) | Any           | Any           | Any            | OpenAI (any via gateway) |
-| **Hard spend caps**    | Yes, per org/project/key       | Pool limit         | Plan limit | Plan limit                  | Via provider  | Via provider  | Via provider   | Via provider             |
-| **Open source**        | Yes (AGPLv3)                   | No                 | No         | No                          | Yes           | Yes           | Yes            | Yes                      |
-| **Inline completions** | Via Continue/Cline             | Yes                | Yes        | No                          | Yes           | Yes           | No             | No                       |
+| Feature                | LLM Gateway                    | Grok Build                                                        | Windsurf   | Claude Code                 | Cline         | Continue      | Aider          | Codex CLI                |
+| ---------------------- | ------------------------------ | ----------------------------------------------------------------- | ---------- | --------------------------- | ------------- | ------------- | -------------- | ------------------------ |
+| **Type**               | Gateway + any agent            | IDE + TUI                                                         | IDE        | Terminal agent              | IDE agent     | IDE + CLI     | Terminal agent | Terminal agent           |
+| **Pricing model**      | Pass-through or flat (DevPass) | Plan + usage                                                      | Flat       | Flat plans                  | Free + tokens | Free + tokens | Free + tokens  | Free + tokens            |
+| **Model choice**       | 200+ models, 40+ providers     | Curated                                                           | Curated    | Anthropic (any via gateway) | Any           | Any           | Any            | OpenAI (any via gateway) |
+| **Hard spend caps**    | Yes, per org/project/key       | Configurable monthly cap on additional usage; enforcement can lag | Plan limit | Plan limit                  | Via provider  | Via provider  | Via provider   | Via provider             |
+| **Open source**        | Yes (AGPLv3)                   | No                                                                | No         | No                          | Yes           | Yes           | Yes            | Yes                      |
+| **Inline completions** | Via Continue/Cline             | Yes                                                               | Yes        | No                          | Yes           | Yes           | No             | No                       |
 
 ## 1. LLM Gateway (+ the coding agent of your choice)
 
@@ -81,27 +82,19 @@ Four questions separate the options fast:
 
 <BlogCta variant="devpass" location="mid_article" />
 
-## 2. Cursor
+<span id="2-cursor" class="block scroll-mt-20"></span>
 
-**The most popular IDE-first alternative.**
+## 2. Grok Build (formerly Cursor)
 
-Cursor is a VS Code-fork editor with AI built into every surface — tab completions, chat, and its Composer agent. Pro is $20/month with a usage-credit pool; Ultra is $200/month with roughly 20x the pool.
+**For developers who want the editor and agents together.**
 
-**Strengths:**
+[Cursor became Grok Build](https://grok.com/news/cursor-is-now-grok-build) on November 30. The desktop app combines Tab completion, chat and agents. The Grok Build TUI brings the agent harness to your terminal.
 
-- Polished end-to-end experience; completions, chat, and agent in one product
-- Flat entry price with a generous built-in allotment
-- Fast iteration and strong community
+**Pricing:** New customers can try Free or pay $8 per month for Plus. Neither supports third-party models or custom keys. Premium ($30), Super ($100) and Ultra ($200) include a weekly pool for first-party usage, with third-party usage billed separately. [Compare the current plans](https://docs.grok.com/build/agents-window/models-and-pricing) before moving off a legacy subscription.
 
-**Weaknesses:**
+**Spending controls:** On The X Subscription, set a [monthly additional usage limit](https://docs.grok.com/build/agents-window/help/account-and-billing/overages) to cap paid usage, including third-party models. Extra usage pauses at the limit even if prepaid credit remains. Enforcement can lag, so a small overrun is possible.
 
-- Credit pools are still metered underneath — heavy agent use hits limits
-- Curated model list; you can't bring arbitrary providers or self-host
-- Per-editor licensing adds up across large teams
-
-**Pricing:** Pro $20/month; Ultra $200/month (as of July 2026).
-
-**Best for:** Individual developers and small teams who want the best packaged IDE experience and are happy to switch editors.
+**Trade-off:** You switch editors to use its integrated completions. [Bring your own key](/guides/grok-build) for eligible desktop chat if you want to change the model connection without replacing the editor.
 
 ---
 
@@ -119,7 +112,7 @@ Windsurf is an AI-native editor whose pitch in 2026 is predictability: Pro at $2
 
 **Weaknesses:**
 
-- Another editor switch, like Cursor
+- Another editor switch, like Grok Build
 - Model catalog is curated by the vendor
 - Fewer governance controls than gateway- or enterprise-focused options
 
@@ -253,7 +246,7 @@ Codex CLI is OpenAI's answer to Claude Code: an open-source terminal agent that 
 
 **You want Copilot's convenience with a real budget cap:** [LLM Gateway](https://llmgateway.io) plus the agent your team already likes — flat DevPass plans per developer or pass-through billing with hard limits.
 
-**You want the best packaged product and will switch editors:** Cursor, or Windsurf if flat pricing is the priority.
+**You want an integrated editor:** Compare Grok Build and Windsurf on the same task. See [nine Grok Build alternatives](/blog/grok-build-alternatives) for other workflows.
 
 **You want the strongest single agent at a fixed price:** Claude Code — and point it at a gateway if you need non-Anthropic models.
 

@@ -548,20 +548,27 @@ function ManagedCredentialCells({
 			</TableCell>
 			<TableCell className="text-sm">
 				{credential.dedicatedOrganizations.length > 0 ? (
-					<Badge
-						variant="outline"
-						className="max-w-full text-[11px]"
-						title={`Dedicated to: ${credential.dedicatedOrganizations
-							.map((org) => org.name ?? org.id)
-							.join(", ")}`}
-					>
-						<span className="truncate">
-							{credential.dedicatedOrganizations.length === 1
-								? (credential.dedicatedOrganizations[0].name ??
-									credential.dedicatedOrganizations[0].id)
-								: `${credential.dedicatedOrganizations.length} organizations`}
-						</span>
-					</Badge>
+					<>
+						<Badge
+							variant="outline"
+							className="max-w-full text-[11px]"
+							title={`Dedicated to: ${credential.dedicatedOrganizations
+								.map((org) => org.name ?? org.id)
+								.join(", ")}`}
+						>
+							<span className="truncate">
+								{credential.dedicatedOrganizations.length === 1
+									? (credential.dedicatedOrganizations[0].name ??
+										credential.dedicatedOrganizations[0].id)
+									: `${credential.dedicatedOrganizations.length} organizations`}
+							</span>
+						</Badge>
+						<div className="mt-1 text-[11px] text-muted-foreground">
+							{credential.dedicatedFallback
+								? "Falls back to shared"
+								: "Locked to dedicated"}
+						</div>
+					</>
 				) : (
 					(VARIANT_LABELS[credential.variant as Variant] ?? credential.variant)
 				)}
@@ -1462,6 +1469,7 @@ export function ProviderCredentialsManager({
 								dedicatedOrganizationIds: values.dedicatedOrganizations.map(
 									(org) => org.id,
 								),
+								dedicatedFallback: values.dedicatedFallback,
 							},
 						})
 					}
@@ -1510,6 +1518,7 @@ export function ProviderCredentialsManager({
 								dedicatedOrganizationIds: values.dedicatedOrganizations.map(
 									(org) => org.id,
 								),
+								dedicatedFallback: values.dedicatedFallback,
 							},
 						})
 					}
@@ -1585,6 +1594,8 @@ interface CredentialFormValues {
 	carrierKey: boolean;
 	/** Organizations the credential is dedicated to; empty means shared. */
 	dedicatedOrganizations: DedicatedOrganization[];
+	/** Dedicated only: fall back to the shared fleet instead of locking to it. */
+	dedicatedFallback: boolean;
 }
 
 const nonNegativeDecimalPattern = /^\d+(?:\.\d+)?$/;
@@ -1832,6 +1843,9 @@ function CredentialDialog({
 		DedicatedOrganization[]
 	>(credential?.dedicatedOrganizations ?? []);
 	const isDedicated = dedicatedOrganizations.length > 0;
+	const [dedicatedFallback, setDedicatedFallback] = useState(
+		credential?.dedicatedFallback ?? false,
+	);
 	const [error, setError] = useState<string | null>(null);
 
 	// Self-test / verify-models probes run against the CURRENT form values (not
@@ -2148,6 +2162,7 @@ function CredentialDialog({
 			skipValidation,
 			carrierKey,
 			dedicatedOrganizations,
+			dedicatedFallback,
 		});
 	}
 
@@ -2472,6 +2487,27 @@ function CredentialDialog({
 							}
 						}}
 					/>
+					{isDedicated ? (
+						<div className="flex items-start gap-2">
+							<Switch
+								id="dedicated-fallback"
+								checked={dedicatedFallback}
+								onCheckedChange={setDedicatedFallback}
+							/>
+							<div className="flex flex-col gap-1">
+								<Label htmlFor="dedicated-fallback" className="font-normal">
+									Fall back to shared credentials
+								</Label>
+								<p className="text-xs text-muted-foreground">
+									{dedicatedFallback
+										? "The organizations try their dedicated credentials first, then the shared credentials (or env vars) when none can serve a request: down, at a cap, or a model they do not cover."
+										: "The organizations use only their dedicated credentials for this provider, never the shared ones. A request they cannot serve fails."}{" "}
+									Any dedicated credential that is locked locks the provider for
+									its organizations.
+								</p>
+							</div>
+						</div>
+					) : null}
 
 					<div className="flex flex-col gap-3 rounded-md border border-border/60 p-3">
 						<div className="flex flex-wrap items-center justify-between gap-2">

@@ -5,6 +5,7 @@ import {
 	corsMiddleware,
 	isAllowedOrigin,
 	parseAllowedOrigins,
+	requestedMetadataHeaders,
 } from "./cors.js";
 
 describe("parseAllowedOrigins", () => {
@@ -191,5 +192,111 @@ describe("corsMiddleware", () => {
 			.split(",")
 			.map((header) => header.trim().toLowerCase());
 		expect(exposeHeaders).toContain("x-llmgateway-cache");
+	});
+
+	it("allows documented request headers and X-LLMGateway-* metadata", async () => {
+		process.env.GATEWAY_CORS_ORIGINS = "https://www.typingmind.com";
+
+		const res = await app.request("/v1/chat/completions", {
+			method: "OPTIONS",
+			headers: {
+				Origin: "https://www.typingmind.com",
+				"Access-Control-Request-Method": "POST",
+				"Access-Control-Request-Headers":
+					"authorization, X-LLMGateway-User-ID, x-llmgateway-tenant-id, x-request-id, x-source",
+			},
+		});
+
+		expect(res.status).toBe(204);
+		const allowHeaders = (res.headers.get("Access-Control-Allow-Headers") ?? "")
+			.split(",")
+			.map((header) => header.trim().toLowerCase());
+		for (const header of [
+			"authorization",
+			"x-llmgateway-user-id",
+			"x-llmgateway-tenant-id",
+			"x-request-id",
+			"x-source",
+			"http-referer",
+			"x-title",
+			"content-encoding",
+		]) {
+			expect(allowHeaders).toContain(header);
+		}
+		expect(res.headers.get("Vary")).toContain("Access-Control-Request-Headers");
+	});
+
+	it("does not reflect arbitrary requested headers", async () => {
+		process.env.GATEWAY_CORS_ORIGINS = "https://www.typingmind.com";
+
+		const res = await app.request("/v1/chat/completions", {
+			method: "OPTIONS",
+			headers: {
+				Origin: "https://www.typingmind.com",
+				"Access-Control-Request-Method": "POST",
+				"Access-Control-Request-Headers":
+					"x-evil, x-llmgateway-, x-llmgateway-a b, cookie, x-llmgatewayfoo",
+			},
+		});
+
+		const allowHeaders = (res.headers.get("Access-Control-Allow-Headers") ?? "")
+			.split(",")
+			.map((header) => header.trim().toLowerCase());
+		for (const header of [
+			"x-evil",
+			"x-llmgateway-",
+			"x-llmgateway-a b",
+			"cookie",
+			"x-llmgatewayfoo",
+		]) {
+			expect(allowHeaders).not.toContain(header);
+		}
+	});
+
+	it("exposes the request id and documented response headers", async () => {
+		process.env.GATEWAY_CORS_ORIGINS = "https://www.typingmind.com";
+
+		const res = await app.request("/v1/models", {
+			headers: { Origin: "https://www.typingmind.com" },
+		});
+
+		expect(res.status).toBe(200);
+		const exposeHeaders = (
+			res.headers.get("Access-Control-Expose-Headers") ?? ""
+		)
+			.split(",")
+			.map((header) => header.trim().toLowerCase());
+		for (const header of [
+			"x-request-id",
+			"x-llmgateway-prompt-id",
+			"x-llmgateway-prompt-version",
+			"x-llmgateway-prompt-label",
+			"x-llmgateway-smart-model",
+			"x-llmgateway-smart-effort",
+			"x-llmgateway-smart-change",
+			"ratelimit-remaining",
+			"retry-after",
+		]) {
+			expect(exposeHeaders).toContain(header);
+		}
+	});
+});
+
+describe("requestedMetadataHeaders", () => {
+	it("keeps only well-formed X-LLMGateway-* names, lowercased and deduped", () => {
+		expect(
+			requestedMetadataHeaders(
+				"X-LLMGateway-User-ID, x-llmgateway-user-id, x-other, x-llmgateway-",
+			),
+		).toEqual(["x-llmgateway-user-id"]);
+		expect(requestedMetadataHeaders(undefined)).toEqual([]);
+	});
+
+	it("caps how many names it reflects", () => {
+		const names = Array.from(
+			{ length: 100 },
+			(_, index) => `x-llmgateway-h${index}`,
+		).join(",");
+		expect(requestedMetadataHeaders(names)).toHaveLength(32);
 	});
 });
