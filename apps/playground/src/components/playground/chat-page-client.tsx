@@ -10,6 +10,7 @@ import {
 	useRef,
 	useCallback,
 	useId,
+	useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
 
@@ -45,7 +46,7 @@ import {
 	useUpdateChat,
 	useUpdateMessage,
 } from "@/hooks/useChats";
-import { useOrganization } from "@/hooks/useOrganization";
+import { useOrganization, useLiveOrganization } from "@/hooks/useOrganization";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useUser } from "@/hooks/useUser";
@@ -61,6 +62,7 @@ import {
 	findLiveReply,
 	type ChatFinish,
 	type ReplyTarget,
+	type ReplyEnd,
 } from "@/lib/lounge-replies";
 import { mapModels } from "@/lib/mapmodels";
 import { parsePlaygroundMessageMetadata } from "@/lib/message-metadata";
@@ -443,6 +445,7 @@ type PanelSubmit = (content: string) => Promise<void>;
 
 interface ReplyFinish {
 	result: ChatFinish;
+	save: ReplyEnd["save"];
 	interrupted: boolean;
 	// The saved chat the reply belongs to; a temporary chat has none.
 	reply: ReplyTarget | null;
@@ -502,6 +505,11 @@ function useLoungeChat({
 	});
 	const [session, setSession] = useState(opened.session);
 	const shownSession = useRef(session);
+	const retrySave = useSyncExternalStore(
+		session.subscribeSave,
+		session.getRetrySave,
+		session.getRetrySave,
+	);
 	const beginTurn = useCallback(
 		(source: "local" | "mirror" = "local") =>
 			begin(panel, syncInput && source !== "mirror"),
@@ -526,7 +534,7 @@ function useLoungeChat({
 	useEffect(() => {
 		shownSession.current = session;
 		session.bind({
-			onEnd: async ({ result, reply, error }) => {
+			onEnd: async ({ result, reply, error, save }) => {
 				const shown = isShown();
 				const interrupted =
 					!result.isAbort &&
@@ -544,9 +552,11 @@ function useLoungeChat({
 					onError(error, shown);
 				}
 				try {
-					await onFinish({ result, interrupted, reply, shown });
+					await onFinish({ result, interrupted, reply, shown, save });
 				} finally {
-					endTurn();
+					if (!reply) {
+						endTurn();
+					}
 					refreshCredits();
 				}
 			},
@@ -615,6 +625,7 @@ function useLoungeChat({
 		newSession,
 		isBlank,
 		resumed: opened.resumed,
+		retrySave,
 		turnPending: busy && !streaming,
 		interrupted: interruptedId === chat.messages.at(-1)?.id && !streaming,
 	};
@@ -637,6 +648,7 @@ export default function ChatPageClient({
 	// In the personal context selectedOrganization is null; billing + top-ups run
 	// under the dedicated Chat org resolved here.
 	const { organization: chatOrg } = useOrganization();
+	const billingOrganization = useLiveOrganization(selectedOrganization);
 	const refreshCredits = useRefreshCredits();
 	const posthog = usePostHog();
 	const router = useRouter();
@@ -783,6 +795,7 @@ export default function ChatPageClient({
 		newSession,
 		isBlank,
 		resumed,
+		retrySave,
 		turnPending,
 		interrupted,
 	} = useLoungeChat({
@@ -802,7 +815,7 @@ export default function ChatPageClient({
 			}
 			toast.error(msg);
 		},
-		onFinish: async ({ result, interrupted, reply, shown }) => {
+		onFinish: async ({ result, interrupted, reply, shown, save }) => {
 			const { message, finishReason: reason, isError } = result;
 			const chatId = reply?.chatId ?? null;
 			const newChatId = reply?.isNewChat ? chatId : null;
@@ -932,17 +945,21 @@ export default function ChatPageClient({
 				...(metadata ? { metadata } : {}),
 			};
 
-			try {
-				await addMessage.mutateAsync({
-					params: { path: { id: chatId } },
-					body: bodyToSave,
-				});
-			} catch (error: any) {
-				// If chat not found, clear the stale chat ID
-				if (
-					error?.status === 404 &&
-					error?.message?.includes("Chat not found")
-				) {
+			await save(async () => {
+				try {
+					await addMessage.mutateAsync({
+						params: { path: { id: chatId } },
+						body: bodyToSave,
+					});
+				} catch (error) {
+					if (!(
+						error instanceof Error &&
+						"status" in error &&
+						error.status === 404 &&
+						error.message.includes("Chat not found")
+					)) {
+						throw error;
+					}
 					if (chatIdRef.current === chatId) {
 						clearingChatRef.current = true;
 						chatIdRef.current = null;
@@ -950,11 +967,8 @@ export default function ChatPageClient({
 						setMessages([]);
 					}
 					toast.error("Chat was deleted. Please start a new conversation.");
-				} else {
-					toast.error(`Failed to save AI response: ${getErrorMessage(error)}`);
 				}
-			}
-			// Note: useAddMessage already invalidates /chats query on success
+			});
 		},
 	});
 	// A chat resumed mid-reply already shows its messages; only its stored
@@ -1704,8 +1718,8 @@ export default function ChatPageClient({
 			// Chat plan credits live on the Chat org and never fund dashboard-org
 			// requests, so only the org's own credits count here.
 			if (
-				isOrganizationAdmin(selectedOrganization.role) &&
-				Number(selectedOrganization.credits) <= 0
+				isOrganizationAdmin(billingOrganization?.role) &&
+				Number(billingOrganization?.credits) <= 0
 			) {
 				setShowTopUp(true);
 				return false;
@@ -1713,9 +1727,8 @@ export default function ChatPageClient({
 			return true;
 		}
 		if (
-			chatOrg &&
-			Number(chatOrg.credits) <= 0 &&
 			chatPlanStatus &&
+			Number(chatPlanStatus.regularCredits) <= 0 &&
 			Number(chatPlanStatus.chatPlanCreditsRemaining) <= 0
 		) {
 			// Chat plan context has no top-ups — promote the subscription plans.
@@ -2723,6 +2736,7 @@ export default function ChatPageClient({
 											ocrPending={ocrPending}
 											isLoading={isLoading || isChatOpening}
 											turnPending={turnPending}
+											retrySave={retrySave}
 											interrupted={interrupted}
 											error={error}
 											finishReason={finishReason}
@@ -2795,6 +2809,7 @@ export default function ChatPageClient({
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatOpening}
 										turnPending={turnPending}
+										retrySave={retrySave}
 										interrupted={interrupted}
 										error={error}
 										finishReason={finishReason}
@@ -3140,6 +3155,7 @@ function ExtraChatPanel({
 		stopSession,
 		resumeReply,
 		resumed,
+		retrySave,
 		turnPending,
 		interrupted,
 	} = useLoungeChat({
@@ -3153,7 +3169,7 @@ function ExtraChatPanel({
 				: getErrorMessage(e);
 			toast.error(msg);
 		},
-		onFinish: async ({ result, interrupted, reply }) => {
+		onFinish: async ({ result, interrupted, reply, save }) => {
 			const { message } = result;
 			if (
 				interrupted ||
@@ -3190,16 +3206,12 @@ function ExtraChatPanel({
 				...(metadata ? { metadata } : {}),
 			};
 
-			try {
-				await addMessage.mutateAsync({
+			await save(() =>
+				addMessage.mutateAsync({
 					params: { path: { id: chatId } },
 					body: bodyToSave,
-				});
-			} catch (error) {
-				toast.error(
-					`Failed to save comparison response: ${getErrorMessage(error)}`,
-				);
-			}
+				}),
+			);
 		},
 	});
 	useEffect(
@@ -3763,6 +3775,7 @@ function ExtraChatPanel({
 						isComparisonChatOpening
 					}
 					turnPending={turnPending}
+					retrySave={retrySave}
 					interrupted={interrupted}
 					activeSkills={
 						syncInput && syncedActiveSkills ? syncedActiveSkills : activeSkills

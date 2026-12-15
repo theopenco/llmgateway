@@ -302,6 +302,7 @@ interface ChatUIProps {
 	ocrPending?: boolean;
 	isLoading?: boolean;
 	turnPending: boolean;
+	retrySave?: (() => void) | null;
 	error?: string | null;
 	interrupted?: boolean;
 	finishReason?: string | null;
@@ -1170,6 +1171,7 @@ export const ChatUI = ({
 	ocrPending = false,
 	isLoading = false,
 	turnPending,
+	retrySave,
 	error = null,
 	interrupted = false,
 	finishReason = null,
@@ -1334,7 +1336,8 @@ export const ChatUI = ({
 	// Centralized busy/active gates: isBusy blocks new submissions; isActive
 	// governs the Stop button which should only show while a request is in flight.
 	const isActive = status === "streaming" || status === "submitted";
-	const isBusy = isLoading || turnPending || isActive || ocrPending;
+	const isBusy =
+		isLoading || turnPending || isActive || ocrPending || !!retrySave;
 	const canEditUserMessages =
 		!isBusy && !isTemporaryChat && !!onEditUserMessage;
 
@@ -1731,7 +1734,7 @@ export const ChatUI = ({
 											: undefined
 									}
 									isForkingChat={isForkingChat}
-									onToolApproval={onToolApproval}
+									onToolApproval={retrySave ? undefined : onToolApproval}
 								/>
 							) : (
 								<VirtualUserMessageItem
@@ -1811,6 +1814,22 @@ export const ChatUI = ({
 				}
 				transition={{ duration: 0.18, ease: "easeOut" }}
 			>
+				{retrySave && (
+					<div
+						role="alert"
+						className="mb-2 flex items-center gap-2 rounded-md border bg-muted px-3 py-2 text-sm"
+					>
+						<AlertTriangle className="size-4 shrink-0" />
+						<span>Reply not saved. Keep this tab open.</span>
+						<button
+							type="button"
+							className="ml-auto shrink-0 font-medium underline"
+							onClick={retrySave}
+						>
+							Retry save
+						</button>
+					</div>
+				)}
 				<PromptInput
 					key={`prompt-input-${supportsImages ? "img" : ""}${supportsAudio ? "aud" : ""}${supportsDocuments ? "doc" : ""}`}
 					className={
@@ -2213,7 +2232,11 @@ export const ChatUI = ({
 								/>
 							) : (
 								<PromptInputSubmit
-									status={turnPending || ocrPending ? "submitted" : "ready"}
+									status={
+										!retrySave && (turnPending || ocrPending)
+											? "submitted"
+											: "ready"
+									}
 									disabled={isBusy}
 								/>
 							)}

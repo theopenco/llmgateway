@@ -18,6 +18,7 @@ import { ChatPlanUpsell } from "@/components/pricing/chat-plan-upsell";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
+import { useLiveOrganization } from "@/hooks/useOrganization";
 import {
 	useImageHistory,
 	useSaveImageHistory,
@@ -972,11 +973,12 @@ export default function ImagePageClient({
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none"
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
-	const isLowCredits = selectedOrganization
+	const billingOrganization = useLiveOrganization(selectedOrganization);
+	const isLowCredits = billingOrganization
 		? isChatPlanContext
 			? !!chatPlanStatus &&
 				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(selectedOrganization.credits) < 1
+			: Number(billingOrganization.credits) < 1
 		: false;
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
