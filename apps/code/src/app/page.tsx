@@ -1,9 +1,11 @@
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, Plane, ShieldCheck } from "lucide-react";
 import Link from "next/link";
 import { Suspense } from "react";
 
 import { CodingModelsShowcase } from "@/components/CodingModelsShowcase";
 import { Faq } from "@/components/Faq";
+import styles from "@/components/flight/flight.module.css";
+import { PassportFlight } from "@/components/flight/PassportFlight";
 import { Footer } from "@/components/Footer";
 import { GetDevPassButton } from "@/components/GetDevPassButton";
 import { Header } from "@/components/Header";
@@ -133,66 +135,47 @@ export default function LandingPage() {
 
 			<main>
 				{/* Hero */}
-				<section className="relative overflow-hidden">
-					<div
-						aria-hidden
-						className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_right,var(--border)_1px,transparent_1px),linear-gradient(to_bottom,var(--border)_1px,transparent_1px)] bg-[size:56px_56px] opacity-30 [mask-image:radial-gradient(ellipse_75%_60%_at_50%_0%,black,transparent_70%)]"
-					/>
-					<div
-						aria-hidden
-						className="pointer-events-none absolute inset-0 bg-[radial-gradient(55%_45%_at_75%_15%,rgba(16,185,129,0.09),transparent_60%)]"
-					/>
-					<div className="container relative mx-auto px-4 pt-16 pb-20 sm:pt-24 sm:pb-24">
-						<div className="grid items-center gap-12 lg:grid-cols-2 lg:gap-16">
-							<div>
-								<div className="mb-6 inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-1.5 font-mono text-xs text-emerald-700 dark:text-emerald-400">
-									<span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-									$1 in → ${usageRatio} of model usage, at provider rates
-								</div>
-								<h1 className="font-display mb-6 text-5xl font-bold tracking-tight text-balance sm:text-6xl lg:text-7xl">
-									One AI coding subscription.
-									<br />
-									{MARKETING_STATS.codingModels} coding models.
-									<br />
-									<span className="text-muted-foreground">
-										Three flat prices.
-									</span>
-								</h1>
-								<p className="mb-8 max-w-lg text-lg leading-relaxed text-muted-foreground">
-									DevPass turns every dollar into{" "}
-									<span className="font-mono font-semibold text-foreground">
-										${usageRatio}
-									</span>{" "}
-									of model usage at provider rates — metered transparently, with
-									no token math and no lock-in. Best in{" "}
-									<span className="font-semibold text-foreground">
-										DevPass Code
-									</span>
-									, our first-party agent, and drop-in for every
-									OpenAI-compatible tool.
-								</p>
-								<div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
-									<GetDevPassButton
-										cta="start_coding"
-										location="hero"
-										showArrow
-										className="gap-2 bg-emerald-600 px-8 text-white shadow-lg shadow-emerald-600/25 hover:bg-emerald-500 dark:bg-emerald-500 dark:text-emerald-950 dark:hover:bg-emerald-400"
-									/>
-									<CodeCTATracker cta="view_plans" location="hero">
-										<Button size="lg" variant="outline" asChild>
-											<Link href="/pricing">See pricing</Link>
-										</Button>
-									</CodeCTATracker>
-								</div>
-								<p className="mt-5 font-mono text-xs text-muted-foreground">
-									First-month guarantee — barely used it? Refund yourself in one
-									click from your billing dashboard, up to{" "}
-									{SELF_REFUND_WINDOW_DAYS} days after your first purchase.
-								</p>
+				<section className={styles.hero} aria-labelledby="devpass-title">
+					<div className={styles.layout}>
+						<div className={styles.copy}>
+							<p className={styles.kicker}>
+								<span className={styles.trail}>
+									<Plane aria-hidden size={17} />
+								</span>
+								DevPass · AI coding subscription
+							</p>
+							<h1 className={styles.headline} id="devpass-title">
+								Your passport
+								<br />
+								to <em>AI coding.</em>
+							</h1>
+							<p className={styles.pitch}>
+								Use{" "}
+								<strong>{MARKETING_STATS.codingModels} coding models</strong>{" "}
+								with one key in your favorite agents. Lite includes{" "}
+								<strong>${credits.lite} in usage</strong> for $
+								{DEV_PLAN_PRICES.lite} a month.
+							</p>
+							<div className={styles.actions}>
+								<GetDevPassButton
+									cta="start_coding"
+									location="hero"
+									showArrow
+									className={styles.primary}
+								/>
+								<CodeCTATracker cta="view_plans" location="hero">
+									<Button size="lg" variant="outline" asChild>
+										<Link href="/pricing">See pricing</Link>
+									</Button>
+								</CodeCTATracker>
 							</div>
-
-							<TerminalPreview />
+							<p className={styles.note}>
+								<ShieldCheck aria-hidden size={16} />
+								Cancel anytime · {SELF_REFUND_WINDOW_DAYS}-day refunds if
+								eligible
+							</p>
 						</div>
+						<PassportFlight />
 					</div>
 				</section>
 
@@ -431,6 +414,9 @@ export default function LandingPage() {
 									</p>
 								</div>
 							))}
+						</div>
+						<div className="mx-auto mt-12 max-w-3xl">
+							<TerminalPreview />
 						</div>
 					</div>
 				</section>
