@@ -325,10 +325,9 @@ function buildApiKeyUsageUpdate(
 	};
 }
 
-// Postgres `real` columns can legitimately hold NaN and ±Infinity, which a
-// plain z.number() rejects. Such a row is unusable for money math either way,
-// so read it as "no cost recorded" rather than letting it fail to parse — an
-// unparseable row is quarantined and never billed at all.
+// Postgres `real` columns can hold NaN and ±Infinity, which z.number()
+// rejects. Telemetry costs read them as "not recorded"; `cost` is checked
+// again by `fallbackCostSchema` when billing falls back to it.
 const finiteCost = z.preprocess(
 	(value) =>
 		typeof value === "number" && !Number.isFinite(value) ? null : value,
@@ -342,6 +341,9 @@ const finiteDecimalCost = z
 		(value) => value === null || new Decimal(value).isFinite(),
 		"Cost must be finite",
 	);
+// A non-finite `cost` that billing would fall back to is unbillable: the row
+// goes through budget-capped quarantine instead of silently billing zero.
+const fallbackCostSchema = z.object({ cost: z.number().nullable() });
 const schema = z.object({
 	id: z.string(),
 	created_at: z.date(),
@@ -370,7 +372,8 @@ const schema = z.object({
 	response_size: z.number(),
 	hasError: z.boolean().nullable(),
 	data_storage_cost: finiteDecimalCost,
-	web_search_cost: finiteCost,
+	// Billed for BYOK gateway searches, so never read a non-finite value as zero.
+	web_search_cost: z.number().nullable(),
 	web_search_type: z.string().nullable(),
 	prompt_tokens: z.string().nullable(),
 	completion_tokens: z.string().nullable(),
@@ -1443,16 +1446,26 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 			);
 
 			for (const raw of unprocessedLogs.rows) {
-				const parsed = schema.safeParse(raw);
-				if (!parsed.success) {
+				const markUnreadable = (error: z.ZodError) =>
 					unreadableLogs.push({
 						id: raw.id,
 						organizationId: raw.organization_id,
-						error: parsed.error,
+						error,
 					});
+				const parsed = schema.safeParse(raw);
+				if (!parsed.success) {
+					markUnreadable(parsed.error);
 					continue;
 				}
 				const row = parsed.data;
+				const fallbackCost =
+					row.billing_cost === null
+						? fallbackCostSchema.safeParse(raw)
+						: undefined;
+				if (fallbackCost?.success === false) {
+					markUnreadable(fallbackCost.error);
+					continue;
+				}
 
 				logProcessEvent({
 					logId: row.id,

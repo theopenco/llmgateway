@@ -1843,25 +1843,47 @@ describe("Log Processing", () => {
 			expect(Number(org!.credits)).toBeCloseTo(99.99, 8);
 		});
 
-		test("processes logs carrying a non-finite cost", async () => {
-			const entry = await insertLog({});
+		test.each(["cost", "web_search_cost"])(
+			"quarantines a non-finite billed %s within the budget",
+			async (column) => {
+				const entry = await insertLog({});
+				await db.execute(
+					sql`update "log" set ${sql.identifier(column)} = 'NaN'::real where id = ${entry.id}`,
+				);
+
+				expect(await batchProcessLogs()).toBe(1);
+
+				const processed = await db.query.log.findFirst({
+					where: { id: { eq: entry.id } },
+				});
+				expect(processed!.processedAt).toBeTruthy();
+				// Retired through quarantine, so it spends a budget slot rather
+				// than being silently read as a zero charge.
+				expect(
+					await redisClient.keys("credit-quarantine-budget:*"),
+				).toHaveLength(1);
+				const org = await db.query.organization.findFirst({
+					where: { id: { eq: testOrg.id } },
+				});
+				expect(Number(org!.credits)).toBeCloseTo(100, 8);
+			},
+		);
+
+		test("bills billingCost when the float cost is non-finite", async () => {
+			const entry = await insertLog({ billingCost: "0.03" });
 			await db.execute(
 				sql`update "log" set cost = 'NaN'::real where id = ${entry.id}`,
 			);
 
-			await batchProcessLogs();
+			expect(await batchProcessLogs()).toBe(1);
 
-			const processed = await db.query.log.findFirst({
-				where: { id: { eq: entry.id } },
-			});
-			expect(processed!.processedAt).toBeTruthy();
-
-			// NaN is read as "no cost recorded", so the balance stays intact
-			// instead of being poisoned.
 			const org = await db.query.organization.findFirst({
 				where: { id: { eq: testOrg.id } },
 			});
-			expect(Number(org!.credits)).toBeCloseTo(100, 8);
+			expect(Number(org!.credits)).toBeCloseTo(99.97, 8);
+			expect(await redisClient.keys("credit-quarantine-budget:*")).toHaveLength(
+				0,
+			);
 		});
 
 		test("tolerates nullable cache flags and malformed error telemetry", async () => {
