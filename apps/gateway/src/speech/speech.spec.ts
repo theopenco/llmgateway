@@ -796,12 +796,12 @@ describe("speech", () => {
 			body: JSON.stringify({
 				model: "eleven-multilingual-v2",
 				input: "Hello from a library voice",
-				voice: "8dEUmyPMdDdK91vboYih",
+				voice: "21m00Tcm4TlvDq8ikWAM",
 			}),
 		});
 
 		expect(res.status).toBe(200);
-		expect(getLastElevenLabsVoiceId()).toBe("8dEUmyPMdDdK91vboYih");
+		expect(getLastElevenLabsVoiceId()).toBe("21m00Tcm4TlvDq8ikWAM");
 	});
 
 	test("/v1/audio/speech keeps the key healthy after an inaccessible voice", async () => {
