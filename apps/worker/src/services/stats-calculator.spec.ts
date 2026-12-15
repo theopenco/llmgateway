@@ -666,6 +666,109 @@ describe("stats-calculator", () => {
 			expect(modelRecord?.timeToFirstTokenCount).toBe(1);
 		});
 
+		it("pairs timing and token samples before rolling up regions and hours", async () => {
+			await db.insert(modelProviderMapping).values({
+				id: "regional",
+				modelId: "gpt-4",
+				providerId: "openai",
+				externalId: "gpt-4:west",
+				region: "west",
+			});
+			const base = {
+				organizationId: "org-1",
+				projectId: "proj-1",
+				apiKeyId: "key-1",
+				requestedModel: "gpt-4",
+				usedModel: "openai/gpt-4",
+				usedProvider: "openai",
+				mode: "credits",
+				usedMode: "credits",
+				createdAt: new Date("2024-01-01T12:29:30Z"),
+				responseSize: 10,
+				duration: 1000,
+				completionTokens: "12",
+				streamed: true,
+				unifiedFinishReason: "completed",
+				timeToFirstToken: 300,
+			} as const;
+			const samples = [
+				{},
+				{ usedModel: "openai/gpt-4:west", timeToFirstReasoningToken: 50 },
+				{ timeToFirstReasoningToken: 400 },
+				{ timeToFirstReasoningToken: 100, timeToFirstToken: null },
+				{ streamed: false, duration: 2000, completionTokens: "24" },
+				{ streamed: false, completionTokens: null },
+				{ cached: true },
+				{ cached: true, unifiedFinishReason: "upstream_error" },
+				{ cached: true, unifiedFinishReason: "client_error" },
+				{ hasError: true, unifiedFinishReason: "gateway_error" },
+				{ unifiedFinishReason: "upstream_error" },
+				{ unifiedFinishReason: "client_error" },
+				{ canceled: true },
+				{ duration: 0 },
+				{
+					duration: 2500,
+					timeToFirstToken: null,
+					routingMetadata: { providerTimingUnavailable: true },
+				},
+			];
+			await db.insert(log).values(
+				samples.map((sample, i) => ({
+					...base,
+					...sample,
+					requestId: `request-${i}`,
+				})),
+			);
+			const refresh = async () => {
+				await calculateMinutelyHistory();
+				await calculateHourlyHistory();
+			};
+			await refresh();
+			for (const table of [
+				modelProviderMappingHistory,
+				modelProviderMappingHistoryHourly,
+			]) {
+				const rows = await db.select().from(table);
+				expect(
+					rows.find((row) => row.modelProviderMappingId === "mapping-1"),
+				).toMatchObject({
+					logsCount: 15,
+					totalDuration: 16500,
+					performanceRequestCount: 10,
+					performanceGatewayErrors: 1,
+					performanceUpstreamErrors: 1,
+					effectiveTtftMs: 750,
+					effectiveTtftCount: 4,
+					responseDurationMs: 7000,
+					responseCount: 6,
+					throughputDurationMs: 6000,
+					throughputOutputTokens: 72,
+				});
+				expect(
+					rows.find((row) => row.modelProviderMappingId === "regional"),
+				).toMatchObject({ effectiveTtftMs: 50, effectiveTtftCount: 1 });
+			}
+			await db
+				.update(log)
+				.set({ streamed: false })
+				.where(eq(log.requestId, "request-1"));
+			await refresh();
+			const [root] = await db
+				.select()
+				.from(modelProviderMappingHistoryHourly)
+				.where(
+					eq(
+						modelProviderMappingHistoryHourly.modelProviderMappingId,
+						"mapping-1",
+					),
+				);
+			expect(root).toMatchObject({
+				hourTimestamp: new Date("2024-01-01T12:00:00Z"),
+				effectiveTtftMs: 700,
+				effectiveTtftCount: 3,
+			});
+		});
+
 		it("should attribute region-suffixed logs to the matching regional mappings", async () => {
 			const previousMinuteStart = new Date("2024-01-01T12:29:00.000Z");
 
@@ -2107,6 +2210,50 @@ describe("stats-calculator", () => {
 				.from(model)
 				.where(eq(model.id, "claude-3-5-sonnet"));
 			expect(archivedModel.logsCount).toBe(17);
+		});
+
+		it("rolls up an hour whose latency totals exceed the int range", async () => {
+			const minuteTotals = {
+				logsCount: 1000,
+				totalDuration: 1_500_000_000,
+				totalTimeToFirstToken: 1_500_000_000,
+				totalTimeToFirstReasoningToken: 1_500_000_000,
+			};
+			const minutes = [300_000, 600_000].map(
+				(offsetMs) => new Date(currentHour.getTime() + offsetMs),
+			);
+			await db.insert(modelProviderMappingHistory).values(
+				minutes.map((minuteTimestamp) => ({
+					modelProviderMappingId: "mapping-1",
+					modelId: "gpt-4",
+					providerId: "openai",
+					usedMode: "credits" as const,
+					minuteTimestamp,
+					...minuteTotals,
+				})),
+			);
+			await db.insert(modelHistory).values(
+				minutes.map((minuteTimestamp) => ({
+					modelId: "gpt-4",
+					usedMode: "credits" as const,
+					minuteTimestamp,
+					...minuteTotals,
+				})),
+			);
+
+			await calculateHourlyHistory();
+
+			const expected = {
+				totalDuration: 3_000_000_000,
+				totalTimeToFirstToken: 3_000_000_000,
+				totalTimeToFirstReasoningToken: 3_000_000_000,
+			};
+			const [mappingRow] = await db
+				.select()
+				.from(modelProviderMappingHistoryHourly);
+			expect(mappingRow).toMatchObject(expected);
+			const [modelRow] = await db.select().from(modelHistoryHourly);
+			expect(modelRow).toMatchObject(expected);
 		});
 
 		it("should roll up minute history into hourly summaries", async () => {

@@ -119,6 +119,8 @@ if (rawQualityOverride && !qualityOverride) {
 const IMAGE_SIZE = (process.env.TEST_IMAGE_SIZE?.trim() || "1024x1024") as
 	"1024x1024" | "1024x1536" | "1536x1024";
 
+const svgAuthorProviders = new Set(["openai", "azure"]);
+
 if (testImageMode) {
 	console.log(
 		`Testing ${imageTestCases.length} image model(s): ${imageTestCases
@@ -272,7 +274,7 @@ describe("e2e image generation", getConcurrentTestOptions(), () => {
 		test.each(imageTestCases.filter(({ provider }) => provider.svgOutput))(
 			"/v1/images/generations returns SVG for $model",
 			{ ...getTestOptions(), timeout: 300_000 },
-			async ({ model }) => {
+			async ({ model, provider }) => {
 				const requestId = randomUUID();
 				const res = await app.request("/v1/images/generations", {
 					method: "POST",
@@ -309,6 +311,11 @@ describe("e2e image generation", getConcurrentTestOptions(), () => {
 				expect(svg.trimEnd()).toMatch(/<\/svg>$/);
 				expect(json.usage.cost).toBeGreaterThan(0);
 				const log = await waitForLogByRequestId(requestId);
+				// Only OpenAI draws the SVG with a separately billed author model.
+				if (!svgAuthorProviders.has(provider.providerId)) {
+					expect(json.usage.cost).toBeCloseTo(Number(log.cost), 6);
+					return;
+				}
 				const upstream = log.upstreamResponse as {
 					usage: { input_tokens: number; output_tokens: number };
 					svg_usage: {
@@ -402,7 +409,7 @@ describe("e2e image generation", getConcurrentTestOptions(), () => {
 		)(
 			"/v1/images/edits returns SVG for $model",
 			{ ...getTestOptions(), timeout: 300_000 },
-			async ({ model }) => {
+			async ({ model, provider }) => {
 				const requestId = randomUUID();
 				const res = await app.request("/v1/images/edits", {
 					method: "POST",
@@ -432,12 +439,14 @@ describe("e2e image generation", getConcurrentTestOptions(), () => {
 				);
 				expect(svg).toContain("<svg");
 				const log = await waitForLogByRequestId(requestId);
-				const upstream = log.upstreamResponse as {
-					svg_usage: { model: string };
-				};
-				expect(upstream.svg_usage.model).toMatch(
-					/^gpt-5\.4-mini(?:-\d{4}-\d{2}-\d{2})?$/,
-				);
+				if (svgAuthorProviders.has(provider.providerId)) {
+					const upstream = log.upstreamResponse as {
+						svg_usage: { model: string };
+					};
+					expect(upstream.svg_usage.model).toMatch(
+						/^gpt-5\.4-mini(?:-\d{4}-\d{2}-\d{2})?$/,
+					);
+				}
 				expect(json.usage.cost).toBeCloseTo(Number(log.cost), 6);
 			},
 		);

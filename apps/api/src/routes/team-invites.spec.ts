@@ -221,6 +221,52 @@ describe("team invites", () => {
 		expect(await db.query.organizationInvite.findMany()).toHaveLength(0);
 	});
 
+	test("only owners and admins see pending invitee emails", async () => {
+		await createAccountFor("admin-member-id", "admin-member@example.com");
+		await createAccountFor("dev-member-id", "dev-member@example.com");
+		await createAccountFor("pa-member-id", "pa-member@example.com");
+		await db.insert(tables.userOrganization).values([
+			{ userId: "admin-member-id", organizationId: ORG_ID, role: "admin" },
+			{ userId: "dev-member-id", organizationId: ORG_ID, role: "developer" },
+			{
+				userId: "pa-member-id",
+				organizationId: ORG_ID,
+				role: "project_admin",
+			},
+		]);
+		expect(
+			(await addMember({ email: INVITED_EMAIL, role: "admin" })).status,
+		).toBe(200);
+
+		async function listAs(cookie: string) {
+			const response = await app.request(`/team/${ORG_ID}/members`, {
+				headers: { Cookie: cookie },
+			});
+			expect(response.status).toBe(200);
+			return await response.json();
+		}
+		async function cookieFor(email: string) {
+			const signIn = await signInAs(email);
+			expect(signIn.status).toBe(200);
+			return signIn.headers.get("set-cookie")!;
+		}
+
+		for (const cookie of [token, await cookieFor("admin-member@example.com")]) {
+			const body = await listAs(cookie);
+			expect(body.invites).toHaveLength(1);
+			expect(body.invites[0].email).toBe(INVITED_EMAIL);
+			expect(body.pendingInviteCount).toBe(1);
+		}
+
+		for (const email of ["dev-member@example.com", "pa-member@example.com"]) {
+			const body = await listAs(await cookieFor(email));
+			expect(body.members).toHaveLength(4);
+			expect(body.invites).toEqual([]);
+			expect(body.pendingInviteCount).toBe(1);
+			expect(JSON.stringify(body)).not.toContain(INVITED_EMAIL);
+		}
+	});
+
 	test("pending invites are listed and count toward the seat limit", async () => {
 		await addMember({ email: INVITED_EMAIL, role: "admin" });
 

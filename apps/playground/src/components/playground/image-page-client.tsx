@@ -2,7 +2,6 @@
 
 import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -53,6 +52,7 @@ import {
 import { shouldDisableFallback } from "@/lib/no-fallback";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { AspectRatio, GalleryImage, GalleryItem } from "@/lib/image-gen";

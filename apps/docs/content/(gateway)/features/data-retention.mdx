@@ -40,6 +40,13 @@ LLM Gateway supports two retention levels that can be configured per organizatio
 	payload storage on. The Responses API exception below still applies to them.
 </Callout>
 
+<Callout type="info">
+	On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), retention is
+	always **Metadata Only**, even if your organization has enabled **Retain All
+	Data**, and [flagged content](#flagged-content) is not kept. Stored Responses
+	API items stay in the EU.
+</Callout>
+
 ## Storage Pricing
 
 When full data retention is enabled, storage is billed at **$0.01 per 1 million tokens**. This rate applies to:
@@ -149,6 +156,15 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	runs are logged under your retention level like any other request. While zero
 	data retention is active, the Batch API rejects uploads and new batches with
 	`zdr_storage_conflict`.
+</Callout>
+
+<Callout type="info">
+	[Shared sessions](/features/shared-sessions) (Enterprise, off by default) keep
+	what a developer asked a coding agent and the agent's final answers in the
+	same dedicated storage, for 1 to 30 days after a session's last request,
+	regardless of your organization's data retention policy, and are not billed as
+	data storage. While zero data retention is active nothing is stored, and the
+	EU endpoint never stores sessions.
 </Callout>
 
 ## Flagged Content

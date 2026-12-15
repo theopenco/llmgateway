@@ -1,6 +1,7 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
+import Decimal from "decimal.js";
 import { ChevronRight, CreditCard, Sparkles, TrendingUp } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
@@ -12,6 +13,10 @@ import { formatCredits } from "@/lib/format-credits";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { Organization } from "@/lib/types";
+
+// Balances also refresh after each generation (useRefreshCredits) and on
+// every window focus, for usage from another tab or device.
+const BALANCE_STALE_MS = 30_000;
 
 // Every studio sidebar renders this component, so a static import here would
 // put the Stripe top-up dialog and @stripe/react-stripe-js back into each
@@ -41,15 +46,30 @@ export function CreditsDisplay({
 	// fetched for sidebars whose dialog is never opened, while closing keeps
 	// Radix's exit animation and the dialog's state.
 	const [topUpMounted, setTopUpMounted] = useState(false);
+	const showsBalance = isChatPlanOrg || isOrganizationAdmin(organization?.role);
 	const planQuery = useQuery({
 		...api.queryOptions("get", "/chat-plans/status"),
 		enabled: Boolean(organization) && isChatPlanOrg,
-		staleTime: 30_000,
+		staleTime: BALANCE_STALE_MS,
+		refetchOnWindowFocus: "always",
 	});
 	const plan = planQuery.data;
 	const hasActivePlan = isChatPlanOrg && plan && plan.chatPlan !== "none";
+	// The organization prop can come from the server render, which never
+	// updates, so the balance is read from the client's copy when it has one.
+	const orgsQuery = useQuery({
+		...api.queryOptions("get", "/orgs", {
+			params: { query: { includeChat: "true" } },
+		}),
+		enabled: Boolean(organization) && showsBalance,
+		staleTime: BALANCE_STALE_MS,
+		refetchOnWindowFocus: "always",
+	});
+	const credits =
+		orgsQuery.data?.organizations.find((org) => org.id === organization?.id)
+			?.credits ?? organization?.credits;
 
-	if (!isChatPlanOrg && !isOrganizationAdmin(organization?.role)) {
+	if (!showsBalance) {
 		return null;
 	}
 
@@ -69,17 +89,13 @@ export function CreditsDisplay({
 		);
 	}
 
-	const creditsBalance = organization
-		? Number(organization.credits).toFixed(2)
-		: "0.00";
+	const creditsBalance = new Decimal(credits ?? 0);
 
 	const planRemaining = hasActivePlan
 		? Number(plan!.chatPlanCreditsRemaining)
 		: 0;
-	const totalAvailable = Number(creditsBalance) + planRemaining;
-
-	const isLowCredits = organization && totalAvailable < 1;
-	const hasNoCredits = organization && totalAvailable <= 0;
+	const isLowCredits = creditsBalance.lt(1);
+	const hasNoCredits = creditsBalance.lte(0);
 
 	return (
 		<div className="px-2 py-1.5">
@@ -131,7 +147,7 @@ export function CreditsDisplay({
 								<span
 									className={`text-xs ${hasNoCredits ? "text-destructive" : isLowCredits ? "text-yellow-600" : "text-muted-foreground"}`}
 								>
-									${creditsBalance}
+									${formatCredits(creditsBalance.toNumber())}
 								</span>
 							</div>
 						</div>

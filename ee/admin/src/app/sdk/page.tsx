@@ -178,8 +178,9 @@ export default async function SdkPage({
 	const windowLabel =
 		WINDOW_OPTIONS.find((option) => option.days === days)?.label ?? "All time";
 
-	// Refunded top-ups are reported alongside the gross figure rather than
-	// subtracted from it, so headline numbers net them out here.
+	// Refunds (the refunded share of each top-up, partial or full) are reported
+	// alongside the gross figure rather than subtracted from it, so headline
+	// numbers net them out here.
 	const netPlatformFee = totals.platformFee - totals.platformFeeRefunded;
 	const netGrossPaid = totals.grossPaid - totals.grossPaidRefunded;
 	const netMargin = totals.developerMargin - totals.developerMarginRefunded;
@@ -237,7 +238,7 @@ export default async function SdkPage({
 					<Kpi
 						label="Gross paid by end-users"
 						value={usd.format(netGrossPaid)}
-						hint={`${count.format(totals.topUps)} top-ups, ${count.format(totals.refunds)} refunded`}
+						hint={`${count.format(totals.topUps)} top-ups, ${count.format(totals.refunds)} with refunds`}
 					/>
 					<Kpi
 						label="Net credited to wallets"
@@ -497,66 +498,73 @@ export default async function SdkPage({
 									</TableCell>
 								</TableRow>
 							) : (
-								recentTopUps.map((topUp) => (
-									<TableRow
-										key={topUp.id}
-										className={cn(topUp.refunded && "opacity-60")}
-									>
-										<TableCell className="whitespace-nowrap text-sm">
-											{new Date(topUp.createdAt).toLocaleString()}
-										</TableCell>
-										<TableCell className="text-sm">
-											<Link
-												href={`/organizations/${topUp.organizationId}`}
-												className="hover:underline"
-											>
-												{topUp.organizationName}
-											</Link>
-										</TableCell>
-										<TableCell className="max-w-[180px] truncate font-mono text-xs">
-											{topUp.endCustomerExternalId}
-										</TableCell>
-										<TableCell>
-											<Badge
-												variant={
-													topUp.mode === "test" ? "secondary" : "outline"
-												}
-											>
-												{topUp.mode}
-											</Badge>
-											{topUp.refunded && (
-												<Badge variant="destructive" className="ml-1">
-													refunded
-												</Badge>
-											)}
-										</TableCell>
-										<TableCell className="text-right tabular-nums">
-											{usd.format(topUp.grossPaid)}
-										</TableCell>
-										<TableCell className="text-right tabular-nums">
-											{usd.format(topUp.platformFee)}
-										</TableCell>
-										<TableCell className="text-right tabular-nums">
-											{usd.format(topUp.developerMargin)}
-										</TableCell>
-										<TableCell className="text-right tabular-nums">
-											{usd.format(topUp.netCredited)}
-										</TableCell>
-										<TableCell>
-											{topUp.stripePaymentIntentId && (
-												<a
-													href={`https://dashboard.stripe.com/payments/${topUp.stripePaymentIntentId}`}
-													target="_blank"
-													rel="noopener noreferrer"
-													className="inline-flex items-center gap-1 text-blue-600 hover:underline"
+								recentTopUps.map((topUp) => {
+									const fullyRefunded =
+										topUp.refunded &&
+										topUp.grossPaidRefunded >= topUp.grossPaid;
+									return (
+										<TableRow
+											key={topUp.id}
+											className={cn(fullyRefunded && "opacity-60")}
+										>
+											<TableCell className="whitespace-nowrap text-sm">
+												{new Date(topUp.createdAt).toLocaleString()}
+											</TableCell>
+											<TableCell className="text-sm">
+												<Link
+													href={`/organizations/${topUp.organizationId}`}
+													className="hover:underline"
 												>
-													<ExternalLink className="h-3 w-3" />
-													View
-												</a>
-											)}
-										</TableCell>
-									</TableRow>
-								))
+													{topUp.organizationName}
+												</Link>
+											</TableCell>
+											<TableCell className="max-w-[180px] truncate font-mono text-xs">
+												{topUp.endCustomerExternalId}
+											</TableCell>
+											<TableCell>
+												<Badge
+													variant={
+														topUp.mode === "test" ? "secondary" : "outline"
+													}
+												>
+													{topUp.mode}
+												</Badge>
+												{topUp.refunded && (
+													<Badge variant="destructive" className="ml-1">
+														{fullyRefunded
+															? "refunded"
+															: `${usd.format(topUp.grossPaidRefunded)} refunded`}
+													</Badge>
+												)}
+											</TableCell>
+											<TableCell className="text-right tabular-nums">
+												{usd.format(topUp.grossPaid)}
+											</TableCell>
+											<TableCell className="text-right tabular-nums">
+												{usd.format(topUp.platformFee)}
+											</TableCell>
+											<TableCell className="text-right tabular-nums">
+												{usd.format(topUp.developerMargin)}
+											</TableCell>
+											<TableCell className="text-right tabular-nums">
+												{usd.format(topUp.netCredited)}
+											</TableCell>
+											<TableCell>
+												{topUp.stripePaymentIntentId && (
+													<a
+														href={`https://dashboard.stripe.com/payments/${topUp.stripePaymentIntentId}`}
+														target="_blank"
+														rel="noopener noreferrer"
+														className="inline-flex items-center gap-1 text-blue-600 hover:underline"
+													>
+														<ExternalLink className="h-3 w-3" />
+														View
+													</a>
+												)}
+											</TableCell>
+										</TableRow>
+									);
+								})
 							)}
 						</TableBody>
 					</Table>

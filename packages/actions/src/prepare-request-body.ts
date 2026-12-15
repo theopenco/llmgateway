@@ -54,6 +54,11 @@ import {
 	toAnthropicWebFetchTool,
 	usesAnthropicMessagesApi,
 } from "./anthropic-tool-search.js";
+import {
+	dropEmptyAssistantTurns,
+	isBlankContent,
+} from "./drop-empty-assistant-turns.js";
+import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
 import { parseDataUrl } from "./parse-data-url.js";
@@ -151,8 +156,9 @@ export function hashPromptCacheKey(key: string): string {
  * prefixes sent without a key land on different backends and report
  * `cached_tokens: 0` every time (verified live), while the same requests with
  * a stable key hit the cache once warm. Callers rarely send the key, so
- * derive a stable per-conversation one from the conversation prefix — the
- * first messages of an agent session are identical across its turns.
+ * derive a stable per-conversation one from the conversation prefix: the
+ * leading system messages plus the first other message, which stay
+ * identical across an agent session's turns.
  */
 export function deriveConversationCacheKey(
 	messages: BaseMessage[],
@@ -160,13 +166,34 @@ export function deriveConversationCacheKey(
 	if (!messages.length) {
 		return undefined;
 	}
+	const firstTurn = messages.findIndex((m) => m.role !== "system");
 	const prefix = messages
-		.slice(0, 2)
+		.slice(0, firstTurn === -1 ? messages.length : firstTurn + 1)
 		.map((m) => ({ role: m.role, content: m.content }));
 	return createHash("sha256")
 		.update(JSON.stringify(prefix))
 		.digest("hex")
 		.slice(0, 32);
+}
+
+/**
+ * The upstream `prompt_cache_key`: the caller's key, then the caller's session
+ * id (both hashed), then — only when `conversation` is given, for providers
+ * that route cache lookups by the key — one derived from the conversation
+ * prefix.
+ */
+function resolveUpstreamPromptCacheKey(
+	promptCacheKey: string | undefined,
+	sessionId: string | undefined,
+	conversation?: BaseMessage[],
+): string | undefined {
+	if (promptCacheKey !== undefined) {
+		return hashPromptCacheKey(promptCacheKey);
+	}
+	if (sessionId !== undefined) {
+		return hashSessionCacheKey(sessionId);
+	}
+	return conversation ? deriveConversationCacheKey(conversation) : undefined;
 }
 
 /**
@@ -646,10 +673,31 @@ function convertOpenAISchemaToGoogle(
 		converted.required = schema.required;
 	}
 
+	// Google's Schema has no `const`: pin a primitive value as a single-member
+	// enum, as stripUnsupportedSchemaProperties does for tool parameters. An
+	// explicit `enum` wins, and a bare const takes its type from the value.
+	const pinned =
+		schema.enum === undefined &&
+		converted.anyOf === undefined &&
+		schema.const !== "" &&
+		(typeof schema.const === "string" ||
+			typeof schema.const === "number" ||
+			typeof schema.const === "boolean")
+			? schema.const
+			: undefined;
+	if (pinned !== undefined && !converted.type) {
+		converted.type =
+			typeof pinned === "number" && Number.isInteger(pinned)
+				? "INTEGER"
+				: (typeof pinned).toUpperCase();
+	}
+
 	// Google's Schema proto represents every enum member as a string, and
 	// Vertex rejects an enum on any non-STRING schema with a 400. Keep a
 	// numeric or boolean enum as a description hint so the type survives.
-	const normalizedEnum = normalizeGoogleSchemaEnum(schema.enum);
+	const normalizedEnum = normalizeGoogleSchemaEnum(
+		pinned === undefined ? schema.enum : [pinned],
+	);
 	if (normalizedEnum !== undefined) {
 		if (!converted.type || converted.type === "STRING") {
 			converted.enum = normalizedEnum;
@@ -1885,30 +1933,65 @@ function extractLastUserPromptAndImages(messages: BaseMessage[]): {
 	return { prompt, imageUrls };
 }
 
+const CLAUDE_MIN_THINKING_BUDGET = 1024;
+const CLAUDE_MAX_THINKING_BUDGET = 128000;
+// Reply allowance kept above the thinking budget in max_tokens.
+const CLAUDE_MIN_RESPONSE_TOKENS = 1000;
+
+/**
+ * Claude thinking budget for an effort or explicit `reasoning.max_tokens`,
+ * capped so budget plus a reply allowance fits the mapping's `maxOutput`:
+ * Anthropic needs max_tokens > budget_tokens, and the gateway rejects an
+ * effective max_tokens above `maxOutput` (e.g. effort "max" on a 32K model).
+ */
 function claudeThinkingBudget(
 	effort: string | undefined,
 	reasoningMaxTokens: number | undefined,
 	noEffortBudget: number,
+	maxOutput: number | undefined,
 ): number {
+	let budget: number;
 	if (reasoningMaxTokens !== undefined) {
-		// Claude thinking budgets range from 1024 to 128000 tokens
-		return Math.max(Math.min(reasoningMaxTokens, 128000), 1024);
+		budget = Math.max(
+			Math.min(reasoningMaxTokens, CLAUDE_MAX_THINKING_BUDGET),
+			CLAUDE_MIN_THINKING_BUDGET,
+		);
+	} else if (!effort) {
+		budget = noEffortBudget;
+	} else {
+		switch (effort) {
+			case "low":
+				budget = 1024;
+				break;
+			case "high":
+				budget = 4000;
+				break;
+			case "xhigh":
+				budget = 16000;
+				break;
+			case "max":
+				budget = 32000;
+				break;
+			default:
+				budget = 2000;
+		}
 	}
-	if (!effort) {
-		return noEffortBudget;
+	if (maxOutput === undefined) {
+		return budget;
 	}
-	switch (effort) {
-		case "low":
-			return 1024;
-		case "high":
-			return 4000;
-		case "xhigh":
-			return 16000;
-		case "max":
-			return 32000;
-		default:
-			return 2000;
-	}
+	return Math.max(
+		Math.min(budget, maxOutput - CLAUDE_MIN_RESPONSE_TOKENS),
+		Math.min(budget, CLAUDE_MIN_THINKING_BUDGET),
+	);
+}
+
+/** Smallest max_tokens leaving a reply allowance above the budget, capped at `maxOutput`. */
+function claudeThinkingMaxTokensFloor(
+	budget: number,
+	maxOutput: number | undefined,
+): number {
+	const floor = budget + CLAUDE_MIN_RESPONSE_TOKENS;
+	return maxOutput === undefined ? floor : Math.min(floor, maxOutput);
 }
 
 export async function prepareRequestBody(
@@ -1986,7 +2069,26 @@ export async function prepareRequestBody(
 	stop?: string | string[],
 	seed?: number,
 ): Promise<ProviderRequestBody | FormData> {
-	// Check before provider transforms can strip a caller's markers.
+	const unnamedToolCalls = dropUnnamedToolCalls(messages);
+	if (unnamedToolCalls.droppedToolCalls > 0) {
+		logger.warn("Dropping unnamed tool calls from conversation history", {
+			usedProvider,
+			usedInternalModel,
+			droppedToolCalls: unnamedToolCalls.droppedToolCalls,
+		});
+		messages = unnamedToolCalls.messages;
+	}
+	const emptyAssistantTurns = dropEmptyAssistantTurns(messages);
+	if (emptyAssistantTurns.droppedTurns > 0) {
+		logger.debug("Dropping empty assistant turns from conversation history", {
+			usedProvider,
+			usedInternalModel,
+			droppedTurns: emptyAssistantTurns.droppedTurns,
+		});
+		messages = emptyAssistantTurns.messages;
+	}
+	// Check after dropping unnamed calls, so a marker on a dropped result does
+	// not count, and before provider transforms can strip a caller's markers.
 	const hasCacheMarker = (part: object) =>
 		"cache_control" in part && part.cache_control !== undefined;
 	const hasCallerCacheMarkers =
@@ -3014,8 +3116,8 @@ export async function prepareRequestBody(
 	// above and Claude's Messages/Converse transforms below, which rebuild each
 	// message and replay the provider's own thinking blocks from it. An
 	// assistant message that carried only reasoning (no content/tool_calls — an
-	// incomplete prior turn replayed for the Responses API) becomes empty here,
-	// so drop it.
+	// incomplete prior turn replayed for the Responses API, or a signed turn
+	// with blank content) becomes empty here, so drop it.
 	const replaysAnthropicThinking =
 		(modelDef?.family === "anthropic" ||
 			resolvedProviderMapping?.reasoning === true) &&
@@ -3043,7 +3145,7 @@ export async function prepareRequestBody(
 		if (
 			reasoningDetails !== undefined &&
 			m.role === "assistant" &&
-			(m.content === null || m.content === undefined) &&
+			isBlankContent(m.content) &&
 			(!m.tool_calls || m.tool_calls.length === 0)
 		) {
 			return [];
@@ -3269,6 +3371,10 @@ export async function prepareRequestBody(
 							: "high"
 						: (reasoning_effort ?? defaultEffort);
 
+				const useModelDefaultEffort =
+					reasoning_effort === undefined &&
+					optionsProvider === "openai" &&
+					providerMappingForOptions?.reasoningEfforts?.includes("none");
 				const reasoningSummary =
 					providerMappingForOptions?.reasoningSummary ?? "detailed";
 				const reasoningSummaryField =
@@ -3288,7 +3394,9 @@ export async function prepareRequestBody(
 									...reasoningSummaryField,
 								}
 							: {
-									effort: responsesReasoningEffort,
+									...(!useModelDefaultEffort && {
+										effort: responsesReasoningEffort,
+									}),
 									...reasoningSummaryField,
 									// reasoning.context is only documented on OpenAI's
 									// Responses API surface; other providers reject
@@ -3359,16 +3467,13 @@ export async function prepareRequestBody(
 						usedProvider === "meta" ||
 						usedProvider === "meta-contributor")
 				) {
-					const upstreamCacheKey =
-						(prompt_cache_key !== undefined
-							? hashPromptCacheKey(prompt_cache_key)
-							: undefined) ??
-						(session_id !== undefined
-							? hashSessionCacheKey(session_id)
-							: undefined) ??
-						(usedProvider === "meta" || usedProvider === "meta-contributor"
-							? deriveConversationCacheKey(processedMessages)
-							: undefined);
+					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+						prompt_cache_key,
+						session_id,
+						usedProvider === "meta" || usedProvider === "meta-contributor"
+							? processedMessages
+							: undefined,
+					);
 					if (upstreamCacheKey !== undefined) {
 						responsesBody.prompt_cache_key = upstreamCacheKey;
 					}
@@ -3573,13 +3678,10 @@ export async function prepareRequestBody(
 				}
 
 				if (usedProvider === "openai" && allowProviderCacheWrites) {
-					const upstreamCacheKey =
-						(prompt_cache_key !== undefined
-							? hashPromptCacheKey(prompt_cache_key)
-							: undefined) ??
-						(session_id !== undefined
-							? hashSessionCacheKey(session_id)
-							: undefined);
+					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+						prompt_cache_key,
+						session_id,
+					);
 					if (upstreamCacheKey !== undefined) {
 						requestBody.prompt_cache_key = upstreamCacheKey;
 					}
@@ -3954,20 +4056,25 @@ export async function prepareRequestBody(
 			const thinkingEffort =
 				reasoning_effort === "none" ? undefined : reasoning_effort;
 
-			// Set max_tokens, ensuring it's higher than thinking budget when reasoning is enabled
-			// Use reasoning_max_tokens if provided, otherwise fall back to reasoning_effort mapping
-			const thinkingBudget = supportsReasoning
-				? claudeThinkingBudget(thinkingEffort, reasoning_max_tokens, 0)
-				: 0;
 			// Anthropic's Messages API requires max_tokens to be set. When the
 			// caller didn't specify one, fall back to the model's full advertised
 			// maxOutput (e.g. 128000 for Opus 4.7) rather than Anthropic's
 			// historical 1024 default — that default silently truncates large
 			// responses and mid-emission tool calls, breaking agent loops.
 			const modelMaxOutput = providerMappingForOptions?.maxOutput;
+			// Set max_tokens, ensuring it's higher than thinking budget when reasoning is enabled
+			// Use reasoning_max_tokens if provided, otherwise fall back to reasoning_effort mapping
+			const thinkingBudget = supportsReasoning
+				? claudeThinkingBudget(
+						thinkingEffort,
+						reasoning_max_tokens,
+						0,
+						modelMaxOutput,
+					)
+				: 0;
 			const fallbackMaxTokens = Math.max(
 				modelMaxOutput ?? 4096,
-				thinkingBudget + 1000,
+				claudeThinkingMaxTokensFloor(thinkingBudget, modelMaxOutput),
 			);
 			requestBody.max_tokens = max_tokens ?? fallbackMaxTokens;
 
@@ -4364,12 +4471,15 @@ export async function prepareRequestBody(
 						budget_tokens: thinkingBudget,
 					};
 					// Anthropic rejects the request outright when `max_tokens` is not
-					// strictly greater than `thinking.budget_tokens`. The budget cannot
-					// be lowered to fit (1024 is Anthropic's minimum), so a caller-
-					// supplied max_tokens that leaves no room for a reply is raised to
-					// the budget plus a minimum response allowance — mirroring the
-					// aws-bedrock branch.
-					const reasoningFloor = thinkingBudget + 1000;
+					// strictly greater than `thinking.budget_tokens`. The budget is only
+					// lowered to fit `maxOutput` (1024 is Anthropic's minimum), so a
+					// caller-supplied max_tokens that leaves no room for a reply is
+					// raised to the budget plus a minimum response allowance, capped at
+					// `maxOutput` — mirroring the aws-bedrock branch.
+					const reasoningFloor = claudeThinkingMaxTokensFloor(
+						thinkingBudget,
+						modelMaxOutput,
+					);
 					if (requestBody.max_tokens < reasoningFloor) {
 						requestBody.max_tokens = reasoningFloor;
 					}
@@ -5086,10 +5196,12 @@ export async function prepareRequestBody(
 			) {
 				// Claude models on Converse all use budget thinking; adaptive ones are
 				// on the Messages API.
+				const bedrockMaxOutput = providerMappingForOptions?.maxOutput;
 				const thinkingBudget = claudeThinkingBudget(
 					bedrockThinkingEffort,
 					reasoning_max_tokens,
 					2000,
+					bedrockMaxOutput,
 				);
 				requestBody.additionalModelRequestFields ??= {};
 				requestBody.additionalModelRequestFields.thinking = {
@@ -5098,7 +5210,10 @@ export async function prepareRequestBody(
 				};
 				// Ensure maxTokens leaves room for the thinking budget plus a
 				// minimum response.
-				const reasoningFloor = thinkingBudget + 1000;
+				const reasoningFloor = claudeThinkingMaxTokensFloor(
+					thinkingBudget,
+					bedrockMaxOutput,
+				);
 				inferenceConfig.maxTokens ??= reasoningFloor;
 				if (inferenceConfig.maxTokens < reasoningFloor) {
 					inferenceConfig.maxTokens = reasoningFloor;
@@ -5333,7 +5448,9 @@ export async function prepareRequestBody(
 						usedProvider === "google-vertex"
 					) {
 						requestBody.generationConfig.responseJsonSchema =
-							foldSingleMemberAllOf(response_format.json_schema.schema);
+							pinJsonSchemaConst(
+								foldSingleMemberAllOf(response_format.json_schema.schema),
+							);
 					} else {
 						requestBody.generationConfig.responseSchema =
 							convertOpenAISchemaToGoogle(response_format.json_schema.schema);
@@ -5397,20 +5514,42 @@ export async function prepareRequestBody(
 			}
 
 			// Add image generation config if provided
+			// Only mappings with native alpha output take imageConfig.background;
+			// the others 400 on the field.
+			const googleBackground =
+				providerMappingForOptions?.supportsTransparentBackground === true &&
+				(image_config?.background === "auto" ||
+					image_config?.background === "opaque" ||
+					image_config?.background === "transparent")
+					? image_config.background.toUpperCase()
+					: undefined;
+			// Layered SVG: an editable image/svg+xml document plus a PNG preview.
+			const googleSvgLayering =
+				providerMappingForOptions?.svgOutput === true &&
+				image_config?.output_format === "svg";
 			if (
 				image_config?.aspect_ratio !== undefined ||
-				image_config?.image_size !== undefined
+				image_config?.image_size !== undefined ||
+				googleBackground !== undefined ||
+				googleSvgLayering
 			) {
 				// Set responseModalities to enable image output
 				requestBody.generationConfig.responseModalities = ["TEXT", "IMAGE"];
 				requestBody.generationConfig.imageConfig = {};
-				if (image_config.aspect_ratio !== undefined) {
+				if (image_config?.aspect_ratio !== undefined) {
 					requestBody.generationConfig.imageConfig.aspectRatio =
 						image_config.aspect_ratio;
 				}
-				if (image_config.image_size !== undefined) {
+				if (image_config?.image_size !== undefined) {
 					requestBody.generationConfig.imageConfig.imageSize =
 						mapGoogleImageSize(image_config.image_size);
+				}
+				if (googleBackground !== undefined) {
+					requestBody.generationConfig.imageConfig.background =
+						googleBackground;
+				}
+				if (googleSvgLayering) {
+					requestBody.generationConfig.imageConfig.task = "SVG_LAYERING";
 				}
 			}
 
@@ -5442,6 +5581,19 @@ export async function prepareRequestBody(
 
 			if (usedExternalId.startsWith(`${usedProvider}/`)) {
 				requestBody.model = usedExternalId.substring(usedProvider.length + 1);
+			}
+
+			// Together routes requests sharing a `prompt_cache_key` to the same
+			// cluster, so later turns of a conversation reuse its prompt cache.
+			if (usedProvider === "together-ai" && allowProviderCacheWrites) {
+				const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+					prompt_cache_key,
+					session_id,
+					processedMessages,
+				);
+				if (upstreamCacheKey !== undefined) {
+					requestBody.prompt_cache_key = upstreamCacheKey;
+				}
 			}
 
 			// Together rejects assistant tool_call messages whose content is null
@@ -5850,6 +6002,82 @@ function foldSingleMemberAllOf(schema: any): any {
 	}
 	return result;
 }
+
+function pinnableConstType(value: unknown): string | undefined {
+	if (typeof value === "string") {
+		return value === "" ? undefined : "string";
+	}
+	if (typeof value !== "number") {
+		return undefined;
+	}
+	if (!Number.isInteger(value)) {
+		return "number";
+	}
+	return Number.isSafeInteger(value) ? "integer" : undefined;
+}
+
+const JSON_SCHEMA_SUBSCHEMA_KEYS = [
+	"items",
+	"prefixItems",
+	"additionalProperties",
+	"anyOf",
+	"oneOf",
+	"allOf",
+] as const;
+
+const JSON_SCHEMA_SUBSCHEMA_MAP_KEYS = [
+	"properties",
+	"$defs",
+	"definitions",
+] as const;
+
+function pinJsonSchemaConst(schema: any): any {
+	if (Array.isArray(schema)) {
+		return schema.map((item) => pinJsonSchemaConst(item));
+	}
+	if (!schema || typeof schema !== "object") {
+		return schema;
+	}
+	const result: any = { ...schema };
+	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
+		if (result[key] !== undefined) {
+			result[key] = pinJsonSchemaConst(result[key]);
+		}
+	}
+	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
+		const members = result[key];
+		if (members && typeof members === "object" && !Array.isArray(members)) {
+			result[key] = Object.fromEntries(
+				Object.entries(members).map(([name, member]) => [
+					name,
+					pinJsonSchemaConst(member),
+				]),
+			);
+		}
+	}
+	const constType = pinnableConstType(result.const);
+	const declaredTypes: unknown[] = [result.type ?? constType].flat();
+	if (
+		constType === undefined ||
+		result.enum !== undefined ||
+		result.$ref !== undefined ||
+		result.anyOf !== undefined ||
+		result.oneOf !== undefined ||
+		!(
+			declaredTypes.includes(constType) ||
+			(constType === "integer" && declaredTypes.includes("number"))
+		)
+	) {
+		return result;
+	}
+	const { const: pinned, ...rest } = result;
+	return {
+		...rest,
+		type: typeof rest.type === "string" ? rest.type : constType,
+		enum: [pinned],
+	};
+}
+
 export interface SvgImageOptions {
 	model: string;
 	reasoning?: {

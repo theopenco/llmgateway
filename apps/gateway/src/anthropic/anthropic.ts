@@ -26,6 +26,8 @@ import {
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { streamSSE } from "@/lib/pending-work.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { resolveRequestId } from "@/lib/request-id.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { extractAnthropicSessionId } from "@/lib/session-id.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
@@ -41,6 +43,7 @@ import {
 	TOOL_SEARCH_TOOL_TYPE_PREFIX,
 } from "@llmgateway/actions";
 import { logger, toError } from "@llmgateway/logger";
+import { SHARED_SESSIONS_RESPONSE_HEADER } from "@llmgateway/shared/shared-sessions";
 
 import {
 	anthropicContentBlockInputSchema,
@@ -1364,7 +1367,7 @@ anthropic.openapi(messages, async (c) => {
 			Authorization: c.req.header("Authorization") ?? "",
 			"x-api-key": c.req.header("x-api-key") ?? "",
 			"User-Agent": userAgent,
-			"x-request-id": c.req.header("x-request-id") ?? "",
+			"x-request-id": resolveRequestId(c),
 			"x-source": c.req.header("x-source") ?? "",
 			"x-debug": c.req.header("x-debug") ?? "",
 			"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
@@ -1396,6 +1399,7 @@ anthropic.openapi(messages, async (c) => {
 		},
 		body: JSON.stringify(openaiRequest),
 	});
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		logger.warn("Anthropic -> OpenAI request failed", {
@@ -1466,6 +1470,10 @@ anthropic.openapi(messages, async (c) => {
 	const innerCacheStatus = response.headers.get("x-llmgateway-cache");
 	if (innerCacheStatus) {
 		c.header("x-llmgateway-cache", innerCacheStatus);
+	}
+	const sharedSessions = response.headers.get(SHARED_SESSIONS_RESPONSE_HEADER);
+	if (sharedSessions) {
+		c.header(SHARED_SESSIONS_RESPONSE_HEADER, sharedSessions);
 	}
 
 	// Handle streaming response

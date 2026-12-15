@@ -1,3 +1,4 @@
+import { modelIdProblem } from "./model-id.js";
 import { models, type ModelDefinition } from "./models.js";
 
 /** Every catalogue alias of `modelId`, virtual or not. */
@@ -74,6 +75,18 @@ export function getVirtualModelTarget(id: string): ModelDefinition | undefined {
 	return (models as ModelDefinition[]).find(
 		(model) => model.aliasesAreVirtual && model.aliases?.includes(id),
 	);
+}
+
+/**
+ * Why `id` cannot name an Airside listing: not a catalogue-style id, or a
+ * virtual alias, which only the catalogue may point at a model.
+ */
+export function listingModelIdProblem(id: string): string | null {
+	const target = getVirtualModelTarget(id);
+	if (target) {
+		return `"${id}" is a virtual alias and cannot be listed. Did you mean "${target.id}"?`;
+	}
+	return modelIdProblem(id);
 }
 
 /** Presentation rows inherit the current cut; routing and billing keep its ID. */

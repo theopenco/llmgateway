@@ -8,6 +8,7 @@ export const alephAlphaModels = [
 		description:
 			"Aleph Alpha's 78B mixture-of-experts reasoning model focused on German and English, with tool calling and a 262K context window.",
 		family: "aleph-alpha",
+		openWeights: true,
 		releasedAt: new Date("2026-10-03"),
 		providers: [
 			{

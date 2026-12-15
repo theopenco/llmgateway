@@ -1,16 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
-
 import { MARKETING_STATS } from "@llmgateway/shared";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Reliability";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = `LLM Gateway: ${MARKETING_STATS.effectiveUptime} effective uptime`;
 
 export default function Image() {
-	return ogImage({
+	return socialCard({
 		eyebrow: "Reliability",
-		title: `${MARKETING_STATS.effectiveUptime} Effective Uptime`,
-		subtitle:
-			"Automatic failover across providers, real-time health monitoring, and intelligent routing. Never go down, even when your providers do.",
+		title: `${MARKETING_STATS.effectiveUptime}`,
+		accent: "effective uptime",
 	});
 }

@@ -1,15 +1,15 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-import { MARKETING_STATS } from "@llmgateway/shared";
-
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — SI Gateway";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: One API for SI models";
 
 export default function Image() {
-	return ogImage({
+	return socialCard({
 		eyebrow: "SI Gateway",
-		title: "One API for Every Super Intelligence Model",
-		subtitle: `${MARKETING_STATS.models} models from ${MARKETING_STATS.providers} providers, with routing, failover and cost tracking built in.`,
+		title: "One API for",
+		accent: "SI models",
 	});
 }

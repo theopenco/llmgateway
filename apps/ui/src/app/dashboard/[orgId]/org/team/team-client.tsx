@@ -669,9 +669,11 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 	const [defaultLimitsOpen, setDefaultLimitsOpen] = useState(false);
 	const [selectedSort, setSelectedSort] = useState<MemberSort | null>(null);
 	const defaultDeveloperBudget = data?.defaultDeveloperBudget ?? null;
+	// Invitee details are owner/admin only; every member gets the count.
 	const pendingInvites = data?.invites ?? [];
+	const pendingInviteCount = data?.pendingInviteCount ?? pendingInvites.length;
 	const seatLimit = data?.seatLimit ?? 5;
-	const seatsUsed = (data?.members.length ?? 0) + pendingInvites.length;
+	const seatsUsed = (data?.members.length ?? 0) + pendingInviteCount;
 
 	const { data: orgProjectsData } = api.useQuery(
 		"get",
@@ -1065,9 +1067,9 @@ export function TeamClient({ initialData }: { initialData?: TeamMembersData }) {
 							<CardDescription>
 								Manage your organization's team members and their roles (
 								{seatsUsed}/{seatLimit} seats used
-								{pendingInvites.length > 0
-									? `, including ${pendingInvites.length} pending ${
-											pendingInvites.length === 1 ? "invitation" : "invitations"
+								{pendingInviteCount > 0
+									? `, including ${pendingInviteCount} pending ${
+											pendingInviteCount === 1 ? "invitation" : "invitations"
 										}`
 									: ""}
 								)

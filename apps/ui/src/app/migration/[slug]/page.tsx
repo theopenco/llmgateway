@@ -134,9 +134,9 @@ export default async function MigrationPage({ params }: MigrationPageProps) {
 											Let your AI agent do the migration
 										</p>
 										<p className="mt-1 text-sm text-muted-foreground">
-											Copy this prompt into Claude Code, Cursor, or any coding
-											agent — it reads our docs and handles the migration from{" "}
-											{migration.fromProvider} for you.
+											Copy this prompt into Claude Code, Grok Build, or any
+											coding agent — it reads our docs and handles the migration
+											from {migration.fromProvider} for you.
 										</p>
 									</div>
 									<CopyPromptButton

@@ -20,8 +20,10 @@ You can find all reasoning-enabled models on our [models page with reasoning fil
 - Z.AI's reasoning models
 
 <Callout type="info">
-	Some models may reason internally even if the `reasoning_effort` parameter is
-	not specified.
+	When neither you nor the router selects an effort, OpenAI's Responses API uses
+	the model's default on mappings that support `none`. For example, GPT-5.4 mini
+	defaults to `none` and GPT-5.5 to `medium`. Set `reasoning.effort` to
+	`"medium"` to request that level on both.
 </Callout>
 
 ## Using the Reasoning Parameter
@@ -186,7 +188,7 @@ When using auto-routing or canonical models with `reasoning.max_tokens`, only pr
 
 ### Provider-Specific Constraints
 
-- **Anthropic**: Reasoning budget must be between 1,024 and 128,000 tokens. Values outside this range are automatically clamped.
+- **Anthropic**: Reasoning budget must be between 1,024 and 128,000 tokens. Values outside this range are automatically clamped. The budget is also capped 1,000 tokens below the model's maximum output so a reply still fits, and a `max_tokens` too small for the budget is raised, never past that maximum. Effort tiers follow the same cap.
 - **Google**: No specific constraints on the reasoning budget.
 
 ### Error Handling

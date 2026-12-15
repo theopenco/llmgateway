@@ -2,11 +2,43 @@ import type { ModelDefinition } from "@/models.js";
 
 export const baiduModels = [
 	{
+		id: "ernie-5.5-flash-preview",
+		name: "ERNIE 5.5 Flash Preview",
+		description:
+			"Baidu's 280B-parameter Mixture-of-Experts model (14B active) with a 1M-token context window, tuned for coding, agentic work, knowledge work and deep research.",
+		family: "baidu",
+		openWeights: true,
+		releasedAt: new Date("2026-11-11"),
+		output: ["text"],
+		providers: [
+			{
+				providerId: "baidu",
+				externalId: "ernie-5.5-flash-preview",
+				inputPrice: "0.28e-6",
+				cachedInputPrice: "0.028e-6",
+				outputPrice: "1.13e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 1024000,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["none", "low", "medium", "high"],
+				// Qianfan ignores reasoning_effort="none"; its thinking switch works.
+				requiresDisableThinkingParam: true,
+				vision: false,
+				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
 		id: "ernie-4.5-vl-424b-a47b",
 		name: "ERNIE 4.5 VL 424B A47B",
 		description:
 			"Baidu's multimodal Mixture-of-Experts model (424B total, 47B active) jointly trained on text and images, with an optional thinking mode.",
 		family: "baidu",
+		openWeights: true,
 		releasedAt: new Date("2025-06-30"),
 		providers: [
 			{

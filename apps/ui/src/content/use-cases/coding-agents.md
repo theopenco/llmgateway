@@ -5,7 +5,7 @@ date: 2026-06-02
 title: Coding agents & AI assistants
 metaTitle: "LLM Gateway for Coding Agents & AI Assistants"
 description: "Power coding agents and AI assistants with one OpenAI-compatible API. Route across Claude, GPT-5.5, Gemini and 200+ models with automatic fallback, prompt caching, and per-request cost analytics."
-headline: "One API key behind Claude Code, Cursor, Cline and your own agents — with model fallback and a real cost ledger."
+headline: "One API key behind Claude Code, Grok Build, Cline and your own agents — with model fallback and a real cost ledger."
 summary: "Give your coding agent every model through one OpenAI-compatible endpoint, with automatic failover and per-request cost tracking."
 benefits:
   - title: Every model, one key
@@ -17,8 +17,8 @@ benefits:
   - title: Prompt caching
     description: "Cache the system prompt and repository context that agents resend on every step, and stop paying full price for the same tokens."
 faqs:
-  - question: Does LLM Gateway work with Claude Code, Cursor and Cline?
-    answer: "Yes. LLM Gateway exposes an OpenAI- and Anthropic-compatible API, so any tool that speaks those formats — Claude Code, Cursor, Cline, Aider, Continue, or your own agent — works by pointing it at the gateway base URL and an API key. No SDK changes required."
+  - question: Does LLM Gateway work with Claude Code, Grok Build and Cline?
+    answer: "Yes. Configure the gateway URL and key in your client. In Grok Build desktop, you need a plan that supports your own key. The override covers compatible chat models, not Tab completion."
   - question: How does model fallback work?
     answer: "Use a model ID without a provider prefix and the gateway routes across every provider that serves it. If the selected provider returns an error or rate-limits, the gateway automatically retries the request on another provider for the same model, so your agent keeps running instead of failing the task."
   - question: Can I track cost per agent or per project?
@@ -29,7 +29,7 @@ faqs:
 
 ## Coding agents are only as good as the models behind them
 
-Modern coding agents — Claude Code, Cursor, Cline, or the bespoke one you're building — call a model dozens of times to finish a single task: plan, read files, edit, run, repeat. That puts three demands on whatever sits behind the agent: **access to the right model for each step, reliability across long runs, and visibility into what it all costs.**
+Modern coding agents — Claude Code, Grok Build, Cline, or the bespoke one you're building — call a model dozens of times to finish a single task: plan, read files, edit, run, repeat. That puts three demands on whatever sits behind the agent: **access to the right model for each step, reliability across long runs, and visibility into what it all costs.**
 
 LLM Gateway is that layer. One OpenAI-compatible endpoint, 200+ models, automatic fallback, caching, and a cost ledger for every request.
 

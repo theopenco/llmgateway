@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+
 import { expect, test } from "@playwright/test";
 
 import type { Page } from "@playwright/test";
@@ -30,7 +32,9 @@ test("titles that name the brand do not repeat it and stay in the snippet budget
 		"/enterprise",
 		"/open-source",
 		"/about",
-		"/guides/cursor",
+		"/guides/grok-build",
+		"/integrations",
+		`${code}/compare/grok-build`,
 		"/guides/claude-code",
 		"/guides/pi",
 		`${code}/compare/opencode-zen`,
@@ -43,6 +47,96 @@ test("titles that name the brand do not repeat it and stay in the snippet budget
 		expect(title.match(/LLM Gateway/g)?.length ?? 0, url).toBeLessThanOrEqual(
 			1,
 		);
+	}
+});
+
+test("Cursor links redirect permanently to Grok Build without losing the query", async ({
+	request,
+}) => {
+	for (const [from, to] of [
+		["/guides/cursor", "/guides/grok-build"],
+		["/guides/cursor/opengraph-image", "/guides/grok-build/opengraph-image"],
+		["/integrations/cursor", "/guides/grok-build"],
+		["/blog/cursor-alternatives", "/blog/grok-build-alternatives"],
+		["/blog/cursor-alternatives.png", "/blog/grok-build-alternatives.png"],
+		[`${docs}/guides/cursor`, "/guides/grok-build"],
+		[
+			`${docs}/docs-og/guides/cursor/image.png`,
+			"/docs-og/guides/grok-build/image.png",
+		],
+		[`${docs}/guides/cursor.mdx`, "/guides/grok-build.mdx"],
+		[`${docs}/llms.mdx/guides/cursor`, "/llms.mdx/guides/grok-build"],
+		[`${code}/compare/cursor`, "/compare/grok-build"],
+		[
+			`${code}/compare/cursor/opengraph-image`,
+			"/compare/grok-build/opengraph-image",
+		],
+		[`${code}/dashboard/agents/cursor`, "/dashboard/agents/grok-build"],
+	] as const) {
+		const response = await request.get(`${from}?ref=legacy`, {
+			maxRedirects: 0,
+		});
+		expect(response.status(), from).toBe(308);
+		const target = new URL(response.headers().location, response.url());
+		expect(target.href).toBe(new URL(`${to}?ref=legacy`, response.url()).href);
+	}
+});
+
+const cursorComparison = `${code}/compare/cursor`;
+const cursorAlternatives = "/blog/cursor-alternatives";
+
+test("published section bookmarks still reach their Grok Build headings", async ({
+	page,
+}) => {
+	for (const [path, legacy, current] of [
+		[`${docs}/guides/agent-skills`, "with-cursor", "with-grok-build"],
+		["/blog/best-ai-coding-plans", "3-cursor", "3-grok-build-formerly-cursor"],
+		[
+			"/blog/github-copilot-alternatives",
+			"2-cursor",
+			"2-grok-build-formerly-cursor",
+		],
+		["/blog/kimi-k3-claude-code", "kimi-k3-in-cursor", "kimi-k3-in-grok-build"],
+		["/blog/glm-5-2-claude-code", "glm-52-in-cursor", "glm-52-in-grok-build"],
+		[
+			cursorComparison,
+			"cursor-pricing-has-more-than-one-usage-pool",
+			"what-changed-for-cursor-users",
+		],
+		[
+			cursorComparison,
+			"what-a-custom-key-replaces",
+			"what-does-a-custom-key-cover",
+		],
+		[
+			cursorComparison,
+			"devpass-pricing-and-limits",
+			"compare-the-same-workload",
+		],
+		[
+			cursorAlternatives,
+			"what-to-look-for-in-a-cursor-alternative",
+			"what-to-look-for-in-a-grok-build-alternative",
+		],
+		[
+			cursorAlternatives,
+			"comparison-table",
+			"compare-nine-grok-build-alternatives",
+		],
+		[
+			cursorAlternatives,
+			"1-llm-gateway--the-agent-of-your-choice",
+			"1-llm-gateway",
+		],
+		[cursorAlternatives, "2-windsurf", "2-devin-desktop-formerly-windsurf"],
+		[cursorAlternatives, "4-vs-code--github-copilot", "4-github-copilot"],
+		[cursorAlternatives, "how-to-choose", "try-one-task-before-switching"],
+		[cursorAlternatives, "try-the-top-pick", "get-started-with-llm-gateway"],
+	] as const) {
+		await page.goto(`${path}#${legacy}`, { waitUntil: "domcontentloaded" });
+		expect(new URL(page.url()).hash).toBe(`#${legacy}`);
+		await expect(page.locator(`[id="${legacy}"]`)).toHaveCount(1);
+		await expect(page.locator(`[id="${current}"]`)).toBeInViewport();
 	}
 });
 
@@ -96,4 +190,145 @@ test("airside llms.txt is dated and links every provider resource", async ({
 	expect(text).toMatch(/Last updated: \d{4}-\d{2}-\d{2}/);
 	expect(text).toContain("/airworthy");
 	expect(text).toContain("/resources");
+});
+
+test.describe("Search indexing", () => {
+	async function structuredData(page: Page) {
+		const scripts = await page
+			.locator('script[type="application/ld+json"]')
+			.allTextContents();
+		return scripts.flatMap<Record<string, unknown>>((text) => JSON.parse(text));
+	}
+
+	test("the usage dataset identifies its license", async ({ page }) => {
+		await page.goto("/state-of-ai/2026");
+		expect(await structuredData(page)).toContainEqual(
+			expect.objectContaining({
+				"@type": "Dataset",
+				license: "https://llmgateway.io/legal/terms",
+			}),
+		);
+	});
+
+	test("pricing distinguishes a free service plan from a custom quote", async ({
+		page,
+	}) => {
+		await page.goto("/pricing");
+		const service = (await structuredData(page)).find(
+			(node) => node["@type"] === "Service",
+		);
+		expect(service?.offers).toMatchObject([
+			{ name: "Free", price: "0" },
+			{ name: "Enterprise" },
+		]);
+		expect(service?.offers).not.toContainEqual(
+			expect.objectContaining({ name: "Enterprise", price: expect.anything() }),
+		);
+	});
+
+	test("previously featured comparisons stay indexable at one canonical URL", async ({
+		page,
+		request,
+	}) => {
+		const pair =
+			"/models/compare/deepseek-v4.1-flash-cyber-vs-deepseek-v4.1-flash-1017";
+		const response = await page.goto(pair);
+		expect(response?.status()).toBe(200);
+		const canonical =
+			"https://llmgateway.io/models/compare/deepseek-v4.1-flash-1017-vs-deepseek-v4.1-flash-cyber";
+		expect(new URL(page.url()).pathname).toBe(new URL(canonical).pathname);
+		await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
+			"href",
+			canonical,
+		);
+		await expect(
+			page.locator('meta[name="robots"][content*="noindex"]'),
+		).toHaveCount(0);
+		const schemas = await structuredData(page);
+		const comparison = schemas.find((node) => node["@type"] === "WebPage");
+		expect(comparison?.about).toMatchObject([
+			{ "@type": "Thing" },
+			{ "@type": "Thing" },
+		]);
+		expect(schemas.map((node) => node["@type"])).not.toContain("Product");
+		const sitemap = await request.get("/sitemap.xml");
+		const xml = await sitemap.text();
+		expect(xml).toContain(`<loc>${canonical}</loc>`);
+		expect(xml).not.toContain(`<loc>https://llmgateway.io${pair}</loc>`);
+	});
+
+	test("the directory records featured URLs but not arbitrary combinations", async ({
+		page,
+		request,
+	}) => {
+		await page.goto("/models/compare");
+		const featured = await page
+			.locator('a[href^="/models/compare/"]')
+			.evaluateAll((anchors: HTMLAnchorElement[]) =>
+				anchors.map((a) =>
+					decodeURIComponent(a.pathname.slice("/models/compare/".length)),
+				),
+			);
+		expect(featured.length).toBeGreaterThan(0);
+		const publishedSlugs = JSON.parse(
+			execFileSync(
+				"git",
+				["show", "HEAD:apps/ui/src/lib/published-model-comparisons.json"],
+				{ encoding: "utf8" },
+			),
+		) as string[];
+		expect(publishedSlugs).toEqual(expect.arrayContaining(featured));
+		const [first, ...others] = Array.from(
+			new Set(featured.flatMap((slug) => slug.split("-vs-"))),
+		);
+		const other = others.find(
+			(id) =>
+				!publishedSlugs.includes(first + "-vs-" + id) &&
+				!publishedSlugs.includes(id + "-vs-" + first),
+		);
+		expect(other).toBeDefined();
+		const unlisted =
+			"/models/compare/" +
+			encodeURIComponent(first) +
+			"-vs-" +
+			encodeURIComponent(other!);
+		const control = await request.get(unlisted);
+		expect(control.status()).toBe(200);
+		expect(await control.text()).toContain(
+			'name="robots" content="noindex, follow"',
+		);
+	});
+
+	test("crawlers can follow public dashboard entry URLs to a noindex login", async ({
+		request,
+	}) => {
+		for (const [site, paths] of [
+			["", ["/dashboard"]],
+			[code, ["/dashboard", "/dashboard/billing"]],
+		] as const) {
+			const robots = await request.get(`${site}/robots.txt`);
+			const [general, assistants] = (await robots.text()).split("\n\n");
+			const generalRules = general.split("\n");
+			const assistantRules = assistants.split("\n");
+			expect(generalRules).toContain("User-Agent: *");
+			expect(generalRules).toContain("Disallow: /dashboard");
+			expect(generalRules).toContain("Disallow: /api/");
+			expect(generalRules.filter((line) => line.startsWith("Allow:"))).toEqual([
+				"Allow: /",
+				...paths.map((path) => `Allow: ${path}$`),
+			]);
+			expect(assistantRules).toContain("User-Agent: OAI-SearchBot");
+			expect(assistantRules).toContain("Disallow: /dashboard");
+			expect(
+				assistantRules.filter((line) => line.startsWith("Allow:")),
+			).toEqual(["Allow: /"]);
+			for (const path of paths) {
+				const destination = await request.get(site + path);
+				expect(new URL(destination.url()).pathname).toBe("/login");
+				expect(await destination.text()).toContain(
+					'name="robots" content="noindex, nofollow"',
+				);
+			}
+		}
+	});
 });

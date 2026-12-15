@@ -1,15 +1,17 @@
-import { ImageResponse } from "next/og";
-
 import {
 	AGENTS,
 	formatTokens,
 } from "@/app/dashboard/components/coding-agents-shared";
 import { fetchPublicProfile } from "@/lib/public-profile";
 
-export const alt = "DevPass profile";
-export const size = { width: 1200, height: 630 };
-export const contentType = "image/png";
+import { socialCard } from "@llmgateway/shared/social-card";
 
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+
+export const alt = "DevPass profile";
 const AGENT_LABEL_BY_SOURCE = new Map<string, string>();
 for (const agent of AGENTS) {
 	for (const source of agent.sources) {
@@ -90,157 +92,64 @@ export default async function OgImage({
 				profile.agents[0].source)
 			: null;
 
-	return new ImageResponse(
-		<div
-			style={{
-				width: "100%",
-				height: "100%",
-				display: "flex",
-				flexDirection: "column",
-				background: "#0a0a0b",
-				padding: "64px",
-				fontFamily: "sans-serif",
-				position: "relative",
-			}}
-		>
-			{/* Top: brand + top coding agent */}
-			<div
-				style={{
-					display: "flex",
-					alignItems: "center",
-					justifyContent: "space-between",
-				}}
-			>
-				<div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
-					<div
-						style={{
-							display: "flex",
-							alignItems: "center",
-							justifyContent: "center",
-							width: "44px",
-							height: "44px",
-							borderRadius: "12px",
-							background: "#fafafa",
-							color: "#0a0a0b",
-							fontSize: "24px",
-							fontWeight: 700,
-						}}
-					>
-						{"</>"}
-					</div>
-					<div style={{ display: "flex", alignItems: "baseline", gap: "10px" }}>
-						<span
-							style={{ color: "#fafafa", fontSize: "30px", fontWeight: 700 }}
-						>
-							DevPass
-						</span>
-						<span style={{ color: "#71717a", fontSize: "20px" }}>
-							by LLM Gateway
-						</span>
-					</div>
-				</div>
-
-				{topAgentLabel && (
-					<div
-						style={{
-							display: "flex",
-							alignItems: "center",
-							gap: "10px",
-							padding: "10px 18px",
-							borderRadius: "9999px",
-							background: "rgba(16,185,129,0.12)",
-							border: "1px solid rgba(16,185,129,0.35)",
-						}}
-					>
-						<div
-							style={{
-								width: "10px",
-								height: "10px",
-								borderRadius: "9999px",
-								background: "#10b981",
-							}}
-						/>
-						<span
-							style={{ color: "#fafafa", fontSize: "22px", fontWeight: 600 }}
-						>
-							{topAgentLabel}
-						</span>
-					</div>
-				)}
-			</div>
-
-			{/* Name */}
+	return await socialCard({
+		brand: "devpass",
+		title: displayName,
+		eyebrow: handle || "Developer profile",
+		detail: profile
+			? `${formatTokens(profile.stats.totalTokens)} tokens · ${profile.stats.currentStreak} day streak`
+			: undefined,
+		visual: profile ? (
 			<div
 				style={{
 					display: "flex",
 					flexDirection: "column",
-					marginTop: "44px",
+					width: 480,
+					padding: 28,
+					borderRadius: 28,
+					background: "#0b150f",
+					border: "1px solid #486937",
+					gap: 26,
+					transform: "rotate(-6deg)",
 				}}
 			>
-				<span style={{ color: "#fafafa", fontSize: "64px", fontWeight: 700 }}>
-					{displayName}
-				</span>
-				{handle && (
-					<span
-						style={{ color: "#a1a1aa", fontSize: "28px", marginTop: "4px" }}
-					>
-						{handle}
-					</span>
+				<div
+					style={{
+						display: "flex",
+						color: "#c1ff48",
+						fontSize: 46,
+						letterSpacing: "-0.045em",
+					}}
+				>
+					{`${profile.stats.activeDays} active days`}
+				</div>
+				<div style={{ display: "flex", gap: 2 }}>
+					{weeks.map((week, i) => (
+						<div
+							key={i}
+							style={{ display: "flex", flexDirection: "column", gap: 2 }}
+						>
+							{week.map((count, j) => (
+								<div
+									key={j}
+									style={{
+										width: 6,
+										height: 14,
+										borderRadius: 2,
+										background:
+											count < 0 ? "transparent" : cellColor(count, max),
+									}}
+								/>
+							))}
+						</div>
+					))}
+				</div>
+				{topAgentLabel && (
+					<div style={{ display: "block", fontSize: 25, lineClamp: 1 }}>
+						{`Top agent: ${topAgentLabel}`}
+					</div>
 				)}
 			</div>
-
-			{/* Stats */}
-			<div style={{ display: "flex", gap: "48px", marginTop: "32px" }}>
-				<div style={{ display: "flex", flexDirection: "column" }}>
-					<span style={{ color: "#fafafa", fontSize: "38px", fontWeight: 600 }}>
-						{formatTokens(profile?.stats.totalTokens ?? 0)}
-					</span>
-					<span style={{ color: "#71717a", fontSize: "18px" }}>tokens</span>
-				</div>
-				<div style={{ display: "flex", flexDirection: "column" }}>
-					<span style={{ color: "#fafafa", fontSize: "38px", fontWeight: 600 }}>
-						{profile?.stats.currentStreak ?? 0}d
-					</span>
-					<span style={{ color: "#71717a", fontSize: "18px" }}>streak</span>
-				</div>
-				<div style={{ display: "flex", flexDirection: "column" }}>
-					<span style={{ color: "#fafafa", fontSize: "38px", fontWeight: 600 }}>
-						{profile?.stats.activeDays ?? 0}
-					</span>
-					<span style={{ color: "#71717a", fontSize: "18px" }}>
-						active days
-					</span>
-				</div>
-			</div>
-
-			{/* Heatmap */}
-			<div
-				style={{
-					display: "flex",
-					gap: "4px",
-					marginTop: "auto",
-				}}
-			>
-				{weeks.map((week, wi) => (
-					<div
-						key={wi}
-						style={{ display: "flex", flexDirection: "column", gap: "4px" }}
-					>
-						{week.map((count, di) => (
-							<div
-								key={di}
-								style={{
-									width: "14px",
-									height: "14px",
-									borderRadius: "3px",
-									background: count < 0 ? "transparent" : cellColor(count, max),
-								}}
-							/>
-						))}
-					</div>
-				))}
-			</div>
-		</div>,
-		size,
-	);
+		) : undefined,
+	});
 }

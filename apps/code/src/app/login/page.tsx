@@ -13,7 +13,6 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { Suspense, useEffect, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
@@ -36,6 +35,7 @@ import { useAuthErrorToast } from "@/lib/auth-errors";
 import { useAppConfig } from "@/lib/config";
 
 import { getSafeAuthRedirect } from "@llmgateway/shared/auth-redirect";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 const formSchema = z.object({
 	email: z.string().email({ message: "Please enter a valid email address" }),

@@ -1,16 +1,16 @@
-import { loungeOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt =
-	"Decision Studio — typed answers with probabilities from decision models";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Lounge: Decisions with probabilities";
 
-export default function DecisionStudioOgImage() {
-	return loungeOgImage({
+export default function Image() {
+	return socialCard({
+		brand: "lounge",
 		eyebrow: "Decision studio",
-		title: "Typed answers with probabilities, not prose",
-		subtitle:
-			"Ask yes/no, pick-one, and rating questions about any text or image. Compare GPT-6 Luna, Microsoft-Decision-1, and Jev side by side.",
-		path: "/decisions",
+		title: "Decisions with",
+		accent: "probabilities",
 	});
 }

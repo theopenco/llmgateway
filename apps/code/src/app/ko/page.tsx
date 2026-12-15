@@ -44,7 +44,15 @@ export const metadata: Metadata = {
 		locale: "ko_KR",
 		type: "website",
 		siteName: "DevPass by LLM Gateway",
-		images: ["/opengraph.png?v=2"],
+		images: [
+			{
+				url: "/opengraph.png?v=3",
+				width: 1200,
+				height: 630,
+				type: "image/png",
+				alt: "DevPass: AI 코딩 구독",
+			},
+		],
 	},
 	twitter: {
 		card: "summary_large_image",
@@ -117,7 +125,7 @@ const faqItems: { question: string; answer: string }[] = [
 	{
 		question: "DevPass는 어떤 코딩 에이전트에서 쓸 수 있나요?",
 		answer:
-			"OpenAI 또는 Anthropic API를 지원하는 코딩 에이전트에서 쓸 수 있습니다. DevPass Code, Claude Code, OpenCode, GitHub Copilot, Empryo, SoulForge, Cursor, Cline, Continue, Aider 등이 있습니다. 환경 변수 두 개만 설정하면 됩니다.",
+			"OpenAI 또는 Anthropic API를 지원하는 코딩 에이전트에서 쓸 수 있습니다. DevPass Code, Claude Code, OpenCode, GitHub Copilot, Empryo, SoulForge, Grok Build, Cline, Continue, Aider 등이 있습니다. Grok Build에서는 사용자 API 키를 지원하는 요금제와 채팅 모델이 필요합니다.",
 	},
 	{
 		question: "어떤 모델이 포함되나요?",
