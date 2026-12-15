@@ -2846,8 +2846,12 @@ export default function ChatPageClient({
 												primaryChatId={currentChatId}
 												primaryChatIdRef={chatIdRef}
 												initialChatId={comparisonChatIds[index] ?? null}
-												onComparisonChatCreated={(id) => {
-													extraPanelChatIdsRef.current[panelId] = id;
+												onComparisonChatCreated={(id, parentId) => {
+													// Created for a chat left meanwhile: the panels on
+													// screen now are another chat's.
+													if (chatIdRef.current === parentId) {
+														extraPanelChatIdsRef.current[panelId] = id;
+													}
 												}}
 												isParentLoading={isChatLoading}
 											/>
@@ -2942,7 +2946,7 @@ interface ExtraChatPanelProps {
 	onSyncedSubmitFromPanel?: (content: string) => Promise<void>;
 	syncedActiveSkills?: Skill[];
 	setSyncedActiveSkills?: (skills: Skill[]) => void;
-	onComparisonChatCreated?: (chatId: string) => void;
+	onComparisonChatCreated?: (chatId: string, parentChatId: string) => void;
 }
 
 function ExtraChatPanel({
@@ -3096,7 +3100,7 @@ function ExtraChatPanel({
 			const id = data.chat.id;
 			setComparisonChatId(id);
 			comparisonChatIdRef.current = id;
-			onComparisonChatCreated?.(id);
+			onComparisonChatCreated?.(id, parentId);
 			return id;
 		},
 		[

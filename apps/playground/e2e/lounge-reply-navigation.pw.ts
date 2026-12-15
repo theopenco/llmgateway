@@ -354,6 +354,43 @@ test("browser history during a prompt save still gets its reply", async ({
 	await expect(log.getByText(answer)).toHaveCount(2);
 });
 
+test("leaving a chat reached by history spares another chat's panel", async ({
+	page,
+}) => {
+	const other = await sendHeld(page);
+	other.release();
+	const log = page.getByRole("log");
+	await expect(log.getByText(answer)).toBeVisible();
+	await expect(page).toHaveURL(/[?&]id=/);
+	const otherChat = page.url();
+
+	await page.goto("/?orgId=test-org-id&model=auto,auto&compare=1");
+	const creating = Promise.withResolvers<Route>();
+	await page.route("**/chats", (route) =>
+		route.request().method() === "POST" &&
+		route.request().postDataJSON()?.parentChatId
+			? creating.resolve(route)
+			: route.fallback(),
+	);
+	let replies = 0;
+	page.on("request", (request) => {
+		replies += request.url().endsWith("/api/chat") ? 1 : 0;
+	});
+	const { prompt, release } = await sendHeld(page);
+	// The panel's chat is created only once the page shows another chat.
+	const creation = await creating.promise;
+	await expect(page).toHaveURL(/[?&]id=/);
+	await page.evaluate((url) => history.pushState(null, "", url), otherChat);
+	await expect(log.getByText(other.prompt)).toBeVisible();
+	await creation.continue();
+	await expect.poll(() => replies).toBe(2);
+
+	// Leaving the other chat leaves the panel's reply running.
+	await page.getByRole("button", { name: new RegExp(prompt) }).click();
+	release();
+	await expect(log.getByText(answer)).toHaveCount(2);
+});
+
 test("starting a new chat still stops every panel's reply", async ({
 	page,
 }) => {
