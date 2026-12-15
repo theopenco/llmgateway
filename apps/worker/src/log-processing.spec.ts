@@ -1843,10 +1843,13 @@ describe("Log Processing", () => {
 			expect(Number(org!.credits)).toBeCloseTo(99.99, 8);
 		});
 
-		test.each(["cost", "web_search_cost"])(
+		test.each([
+			["cost", {}],
+			["web_search_cost", { webSearchType: "gateway", usedMode: "api-keys" }],
+		] as const)(
 			"quarantines a non-finite billed %s within the budget",
-			async (column) => {
-				const entry = await insertLog({});
+			async (column, overrides) => {
+				const entry = await insertLog(overrides);
 				await db.execute(
 					sql`update "log" set ${sql.identifier(column)} = 'NaN'::real where id = ${entry.id}`,
 				);
@@ -1869,8 +1872,37 @@ describe("Log Processing", () => {
 			},
 		);
 
-		test("bills billingCost when the float cost is non-finite", async () => {
-			const entry = await insertLog({ billingCost: "0.03" });
+		test.each([
+			["cost with a billingCost", { billingCost: "0.03" }],
+			[
+				"native web_search_cost",
+				{ billingCost: "0.03", webSearchType: "native" },
+			],
+		] as const)(
+			"bills a row whose unread %s is non-finite",
+			async (_case, overrides) => {
+				const entry = await insertLog(overrides);
+				await db.execute(
+					sql`update "log" set cost = 'NaN'::real, web_search_cost = 'NaN'::real where id = ${entry.id}`,
+				);
+
+				expect(await batchProcessLogs()).toBe(1);
+
+				const org = await db.query.organization.findFirst({
+					where: { id: { eq: testOrg.id } },
+				});
+				expect(Number(org!.credits)).toBeCloseTo(99.97, 8);
+				expect(
+					await redisClient.keys("credit-quarantine-budget:*"),
+				).toHaveLength(0);
+			},
+		);
+
+		test("bills storage on a cached row with a non-finite cost", async () => {
+			const entry = await insertLog({
+				cached: true,
+				dataStorageCost: "0.01",
+			});
 			await db.execute(
 				sql`update "log" set cost = 'NaN'::real where id = ${entry.id}`,
 			);
@@ -1880,7 +1912,7 @@ describe("Log Processing", () => {
 			const org = await db.query.organization.findFirst({
 				where: { id: { eq: testOrg.id } },
 			});
-			expect(Number(org!.credits)).toBeCloseTo(99.97, 8);
+			expect(Number(org!.credits)).toBeCloseTo(99.99, 8);
 			expect(await redisClient.keys("credit-quarantine-budget:*")).toHaveLength(
 				0,
 			);
@@ -2126,9 +2158,16 @@ describe("Log Processing", () => {
 					return 0;
 				});
 			let lease: string | null = null;
+			const previous = process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW;
+			process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW = "5";
 			const running = batchProcessLogs();
 			try {
-				await entered;
+				await Promise.race([
+					entered,
+					running.then(() => {
+						throw new Error("batch settled before the budget claim");
+					}),
+				]);
 				expect(await batchProcessLogs()).toBe(0);
 				await db
 					.update(tables.lock)
@@ -2145,8 +2184,13 @@ describe("Log Processing", () => {
 				).toBe(lease);
 			} finally {
 				resume();
-				await running;
 				pause.mockRestore();
+				if (previous === undefined) {
+					delete process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW;
+				} else {
+					process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW = previous;
+				}
+				await running.catch(() => undefined);
 				if (lease) {
 					await releaseLease(lease);
 				}
@@ -2156,6 +2200,8 @@ describe("Log Processing", () => {
 		test("bounds unreadable quarantines and counts committed rows", async () => {
 			const previous = process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW;
 			process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW = "1";
+			// Both passes must share one hourly budget window.
+			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
 			try {
 				const bad = await Promise.all([
 					insertLog({}),
@@ -2189,6 +2235,7 @@ describe("Log Processing", () => {
 					),
 				).toBeCloseTo(99.98, 8);
 			} finally {
+				now.mockRestore();
 				if (previous === undefined) {
 					delete process.env.CREDIT_QUARANTINE_MAX_PER_WINDOW;
 				} else {

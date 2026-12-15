@@ -238,6 +238,9 @@ const DEFAULT_QUARANTINE_BUDGET = 5;
 // Pause after the budget is spent, so a pass that can only fail does not keep
 // narrowing against an unhealthy database once per caller interval.
 const QUARANTINE_STALL_BACKOFF_MS = 5000;
+// The budget claim runs inside the batch transaction; never let a silent
+// Redis hold the healthy rows' debits uncommitted.
+const QUARANTINE_BUDGET_TIMEOUT_MS = 2000;
 // 1s: this interval is the floor of the spend-to-balance settlement gap the
 // credit gates operate on, so it directly bounds how far a burst can
 // overshoot a balance. Idle cost is one lock round-trip per tick.
@@ -326,8 +329,8 @@ function buildApiKeyUsageUpdate(
 }
 
 // Postgres `real` columns can hold NaN and ±Infinity, which z.number()
-// rejects. Telemetry costs read them as "not recorded"; `cost` is checked
-// again by `fallbackCostSchema` when billing falls back to it.
+// rejects. Read them as "not recorded"; `billedFloatCostSchemas` re-checks
+// the ones a row's billing actually reads.
 const finiteCost = z.preprocess(
 	(value) =>
 		typeof value === "number" && !Number.isFinite(value) ? null : value,
@@ -341,9 +344,12 @@ const finiteDecimalCost = z
 		(value) => value === null || new Decimal(value).isFinite(),
 		"Cost must be finite",
 	);
-// A non-finite `cost` that billing would fall back to is unbillable: the row
-// goes through budget-capped quarantine instead of silently billing zero.
-const fallbackCostSchema = z.object({ cost: z.number().nullable() });
+// A non-finite float cost that billing reads is unbillable: the row goes
+// through budget-capped quarantine instead of silently billing zero.
+const billedFloatCostSchemas = {
+	cost: z.object({ cost: z.number().nullable() }),
+	webSearchCost: z.object({ web_search_cost: z.number().nullable() }),
+};
 const schema = z.object({
 	id: z.string(),
 	created_at: z.date(),
@@ -372,8 +378,7 @@ const schema = z.object({
 	response_size: z.number(),
 	hasError: z.boolean().nullable(),
 	data_storage_cost: finiteDecimalCost,
-	// Billed for BYOK gateway searches, so never read a non-finite value as zero.
-	web_search_cost: z.number().nullable(),
+	web_search_cost: finiteCost,
 	web_search_type: z.string().nullable(),
 	prompt_tokens: z.string().nullable(),
 	completion_tokens: z.string().nullable(),
@@ -1458,15 +1463,26 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 					continue;
 				}
 				const row = parsed.data;
-				const fallbackCost =
-					row.billing_cost === null
-						? fallbackCostSchema.safeParse(raw)
-						: undefined;
-				if (fallbackCost?.success === false) {
-					markUnreadable(fallbackCost.error);
+				// Cached rows never bill or spend float costs; uncached rows bill
+				// `cost` without a billingCost and read `web_search_cost` for
+				// gateway searches.
+				const billedFloatCostError = row.cached
+					? undefined
+					: ((row.billing_cost === null
+							? billedFloatCostSchemas.cost.safeParse(raw).error
+							: undefined) ??
+						(isGatewayWebSearch(row.web_search_type)
+							? billedFloatCostSchemas.webSearchCost.safeParse(raw).error
+							: undefined));
+				if (billedFloatCostError) {
+					markUnreadable(billedFloatCostError);
 					continue;
 				}
-				if (typeof raw.cost === "number" && !Number.isFinite(raw.cost)) {
+				if (
+					!row.cached &&
+					typeof raw.cost === "number" &&
+					!Number.isFinite(raw.cost)
+				) {
 					logger.warn("Non-finite log cost; provider key spend not recorded", {
 						kind: "log-non-finite-cost",
 						logId: row.id,
@@ -2427,8 +2443,9 @@ function describeError(error: Error): string {
  * Claims one slot from the quarantine budget. The counter lives in Redis so it
  * survives a worker restart — a crash loop must not hand itself a fresh
  * allowance — and is shared by every replica. The slot is taken before the row
- * is retired, so a quarantine that then fails still costs its slot; erring
- * towards fewer dropped rows is the point.
+ * is retired, so a quarantine that then fails or times out still costs its
+ * slot; erring towards fewer dropped rows is the point. The claim runs inside
+ * the batch transaction, so it is bounded by `QUARANTINE_BUDGET_TIMEOUT_MS`.
  *
  * Returns false once the budget for the current window is spent, or when the
  * counter cannot be read: the caller then leaves the row queued, because a
@@ -2443,28 +2460,41 @@ async function claimQuarantineBudget(): Promise<boolean> {
 	}
 	const windowMs = QUARANTINE_BUDGET_WINDOW_SECONDS * 1000;
 	const key = `credit-quarantine-budget:${Math.floor(Date.now() / windowMs)}`;
+	let timer: NodeJS.Timeout | undefined;
+	const deadline = new Promise<never>((_, reject) => {
+		timer = setTimeout(
+			() =>
+				reject(
+					new Error(
+						`Quarantine budget claim timed out after ${QUARANTINE_BUDGET_TIMEOUT_MS}ms`,
+					),
+				),
+			QUARANTINE_BUDGET_TIMEOUT_MS,
+		);
+	});
 	try {
-		return (
-			(await redisClient.eval(
-				`
+		const claim = redisClient.eval(
+			`
 			local used = tonumber(redis.call('GET', KEYS[1]) or '0')
 			if used >= tonumber(ARGV[1]) then return 0 end
 			redis.call('INCR', KEYS[1])
 			redis.call('EXPIRE', KEYS[1], ARGV[2])
 			return 1
 		`,
-				1,
-				key,
-				budget,
-				QUARANTINE_BUDGET_WINDOW_SECONDS,
-			)) === 1
+			1,
+			key,
+			budget,
+			QUARANTINE_BUDGET_WINDOW_SECONDS,
 		);
+		return (await Promise.race([claim, deadline])) === 1;
 	} catch (error) {
 		logger.error(
 			"Failed to claim a credit quarantine budget slot; leaving the log queued",
 			error instanceof Error ? error : new Error(String(error)),
 		);
 		return false;
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
