@@ -17,6 +17,7 @@ review loads this file; keep it short and keep it true.
 ## How to review
 
 - Judge the change against its stated intent: does it solve the problem, fit the system, and leave everything it touched consistent (docs, tests, callers)? On a bug fix, look for the root cause, not the symptom.
+- For provider metrics, check a slow reader, retries on another key, and mixed outcomes across choices. A later `stop` must not hide an earlier failure, and a failed choice must not discard sibling output or final usage.
 - Evidence is a file and line in this repository, not a guess from a name. Read the implementation before claiming it is wrong.
 - Rank findings: **Important** (would ship a bug, a security hole, or a lie), **Nit** (style, naming, small simplification), **Pre-existing** (true, but not introduced by this PR). Cap nits at three per review; drop findings that are only diagnostics, formatting, or cleanup — `pnpm format` and CI own those.
 - Start the summary with a count ("2 important, 1 nit") and say plainly when there is nothing to fix.

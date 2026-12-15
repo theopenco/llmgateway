@@ -10,6 +10,7 @@ import type {
 	ProviderModelMapping,
 	ToolChoiceType,
 	WebSearchTool,
+	ReasoningEffort,
 } from "@llmgateway/models";
 
 interface ResponsesBody {
@@ -37,6 +38,7 @@ const WEATHER_TOOL = {
 async function buildOpenAIResponsesBody(
 	messages: BaseMessage[],
 	opts: {
+		reasoning_effort?: ReasoningEffort;
 		reasoning_context?: "auto" | "current_turn" | "all_turns";
 		reasoning_mode?: "standard" | "pro";
 		tool_choice?: ToolChoiceType;
@@ -65,7 +67,7 @@ async function buildOpenAIResponsesBody(
 		undefined, // response_format
 		opts.tool_choice ? [WEATHER_TOOL] : undefined, // tools
 		opts.tool_choice, // tool_choice
-		undefined, // reasoning_effort
+		opts.reasoning_effort,
 		true, // supportsReasoning
 		false, // isProd
 		20, // maxImageSizeMB
@@ -91,6 +93,45 @@ async function buildOpenAIResponsesBody(
 		opts.reasoning_mode, // reasoning_mode
 	)) as unknown as ResponsesBody;
 }
+
+describe("Responses reasoning defaults", () => {
+	const messages: BaseMessage[] = [{ role: "user", content: "hi" }];
+
+	test.each(["gpt-5.4-mini", "gpt-5.5"])(
+		"leaves the effort up to OpenAI for %s",
+		async (model) => {
+			const body = await buildOpenAIResponsesBody(messages, {
+				provider: { id: "openai", model, region: null },
+			});
+			expect(body.reasoning).not.toHaveProperty("effort");
+			expect(body.reasoning).toMatchObject({ summary: "detailed" });
+		},
+	);
+
+	test.each(["none", "medium", "high"] as const)(
+		"preserves explicit %s effort",
+		async (effort) => {
+			const body = await buildOpenAIResponsesBody(messages, {
+				provider: { id: "openai", model: "gpt-5.4-mini", region: null },
+				reasoning_effort: effort,
+			});
+			expect(body.reasoning?.effort).toBe(effort);
+		},
+	);
+
+	test.each([
+		{ id: "azure", model: "gpt-5.4-mini", expected: "medium" },
+		{ id: "openai", model: "gpt-5-pro", expected: "high" },
+	] as const)(
+		"keeps the existing default for $id/$model",
+		async ({ id, model, expected }) => {
+			const body = await buildOpenAIResponsesBody(messages, {
+				provider: { id, model, region: null },
+			});
+			expect(body.reasoning?.effort).toBe(expected);
+		},
+	);
+});
 
 describe("transform to OpenAI Responses API", () => {
 	test("replays only encrypted reasoning tagged openai-responses-v1 (untagged blobs are dropped)", async () => {
@@ -342,7 +383,7 @@ describe("transform to OpenAI Responses API", () => {
 			{ reasoning_mode: "pro", provider: gpt56 },
 		);
 		expect(pro.reasoning?.mode).toBe("pro");
-		expect(pro.reasoning?.effort).toBe("medium");
+		expect(pro.reasoning).not.toHaveProperty("effort");
 
 		const unset = await buildOpenAIResponsesBody(
 			[{ role: "user", content: "hi" }],

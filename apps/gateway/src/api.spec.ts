@@ -2466,7 +2466,7 @@ describe("api", () => {
 					Authorization: "Bearer real-token-devpass-no-training",
 				},
 				body: JSON.stringify({
-					model: "deepseek-v4.1-flash-1017",
+					model: "deepseek-v4.1-flash-1214",
 					messages: [{ role: "user", content: "Hello compliance!" }],
 				}),
 			});
@@ -13217,6 +13217,16 @@ describe("api", () => {
 			deepinfra: "inclusionAI/Ling-3.0-flash",
 			novita: "inclusionai/ling-3.0-flash",
 		} as const;
+
+		// The DeepInfra mapping deactivates on 2026-12-15; pin the clock to
+		// when it still served.
+		beforeEach(() => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
 
 		// Anthropic custom tool + the OpenAI function tool it translates to
 		// (mirrors the mapping in anthropic.ts so the forwarded tools can be

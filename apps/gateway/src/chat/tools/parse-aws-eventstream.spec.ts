@@ -60,6 +60,7 @@ describe("convertAwsEventStreamToSSE", () => {
 
 		const result = convertAwsEventStreamToSSE(buffer);
 
+		expect(result.sse).toContain("malformed_event_stream");
 		expect(result.sse).toContain('"completion":"ok"');
 		expect(result.bytesConsumed).toBe(buffer.length);
 	});

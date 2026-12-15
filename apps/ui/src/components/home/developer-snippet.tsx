@@ -506,7 +506,7 @@ empryo --headless --model llmgateway/${m} \\
 				],
 			},
 			{
-				label: "Cursor & others",
+				label: "Grok Build & others",
 				file: "mcp.json",
 				docs: `${DOCS}/developers/mcp`,
 				snippets: [
@@ -539,7 +539,7 @@ function agentPrompt(
 	const names: Record<string, string> = {
 		CLI: "the LLM Gateway CLI (@llmgateway/cli)",
 		"Any language": snippet.label,
-		"Cursor & others": "Cursor or another MCP client",
+		"Grok Build & others": "Grok Build or another MCP client",
 	};
 	const target =
 		names[variant.label] ??

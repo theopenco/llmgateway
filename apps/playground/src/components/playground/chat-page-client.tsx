@@ -3,8 +3,14 @@
 import { useChat } from "@ai-sdk/react";
 import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
-import { useEffect, useMemo, useState, useRef, useCallback } from "react";
+import {
+	useEffect,
+	useMemo,
+	useState,
+	useRef,
+	useCallback,
+	useId,
+} from "react";
 import { toast } from "sonner";
 
 // Removed API key manager for playground; we rely on server-set cookie
@@ -60,6 +66,7 @@ import { getErrorMessage } from "@/lib/utils";
 import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type {
 	ApiModel,
@@ -416,22 +423,60 @@ function useResponseSpeed(
 		: undefined;
 }
 
+type PanelSubmit = (content: string) => Promise<void>;
 type ChatFinish = Parameters<ChatOnFinishCallback<UIMessage>>[0];
 
+function useLoungeTurns() {
+	const [active, setActive] = useState<ReadonlySet<string>>(() => new Set());
+	const activeRef = useRef(active);
+	const begin = useCallback((panel: string, synced: boolean) => {
+		if (
+			activeRef.current.has(panel) ||
+			(synced && activeRef.current.size > 0)
+		) {
+			return false;
+		}
+		activeRef.current = new Set(activeRef.current).add(panel);
+		setActive(activeRef.current);
+		return true;
+	}, []);
+	const end = useCallback((panel: string) => {
+		const next = new Set(activeRef.current);
+		if (next.delete(panel)) {
+			activeRef.current = next;
+			setActive(next);
+		}
+	}, []);
+	return { active, begin, end };
+}
+
 function useLoungeChat({
+	turns: { active, begin, end },
+	syncInput,
 	onError,
 	onFinish,
 }: {
+	turns: ReturnType<typeof useLoungeTurns>;
+	syncInput: boolean;
 	onError: (error: Error) => void;
-	onFinish: (result: ChatFinish, interrupted: boolean) => void;
+	onFinish: (result: ChatFinish, interrupted: boolean) => Promise<void>;
 }) {
 	const failure = useRef<Error | null>(null);
 	const [interruptedId, setInterruptedId] = useState<string | null>(null);
+	const panel = useId();
+	const beginTurn = useCallback(
+		(source: "local" | "mirror" = "local") =>
+			begin(panel, syncInput && source !== "mirror"),
+		[begin, panel, syncInput],
+	);
+	const endTurn = useCallback(() => end(panel), [end, panel]);
+	useEffect(() => endTurn, [endTurn]);
+	const busy = syncInput ? active.size > 0 : active.has(panel);
 	const chat = useChat({
 		onError: (error) => {
 			failure.current = error;
 		},
-		onFinish: (result) => {
+		onFinish: async (result) => {
 			const error = failure.current;
 			failure.current = null;
 			const interrupted =
@@ -446,15 +491,20 @@ function useLoungeChat({
 			if (error && !interrupted) {
 				onError(error);
 			}
-			onFinish(result, interrupted);
+			try {
+				await onFinish(result, interrupted);
+			} finally {
+				endTurn();
+			}
 		},
 	});
+	const streaming = chat.status === "submitted" || chat.status === "streaming";
 	return {
 		...chat,
-		interrupted:
-			interruptedId === chat.messages.at(-1)?.id &&
-			chat.status !== "submitted" &&
-			chat.status !== "streaming",
+		beginTurn,
+		endTurn,
+		turnPending: busy && !streaming,
+		interrupted: interruptedId === chat.messages.at(-1)?.id && !streaming,
 	};
 }
 
@@ -593,7 +643,6 @@ export default function ChatPageClient({
 	// delete, 404 recovery). Lets the model-sync effect distinguish "we just
 	// cleared a chat" from "we are navigating to a chat from blank state".
 	const clearingChatRef = useRef(false);
-	const isSendingRef = useRef(false);
 	const panelIdCounterRef = useRef(1);
 	// Flag to indicate we should clear messages on next URL change (set by handleChatSelect)
 	const shouldClearMessagesRef = useRef(false);
@@ -604,6 +653,8 @@ export default function ChatPageClient({
 	// Used by the URL sync effect to avoid correcting currentChatId back to the
 	// stale URL value while router navigation is catching up.
 	const pendingNewChatRef = useRef<string | null>(null);
+	const [syncInput, setSyncInput] = useState(true);
+	const turns = useLoungeTurns();
 
 	const {
 		messages,
@@ -613,8 +664,13 @@ export default function ChatPageClient({
 		stop,
 		regenerate,
 		addToolApprovalResponse,
+		beginTurn,
+		endTurn,
+		turnPending,
 		interrupted,
 	} = useLoungeChat({
+		turns,
+		syncInput,
 		onError: (e) => {
 			const msg = selectedOrganization
 				? organizationCreditErrorMessage(
@@ -629,11 +685,10 @@ export default function ChatPageClient({
 			const { message, finishReason: reason, isError } = result;
 			const chatId = streamingChatIdRef.current;
 			streamingChatIdRef.current = null;
-			isSendingRef.current = false;
 			const newChatId = isNewChatRef.current ? chatId : null;
 			isNewChatRef.current = false;
 
-			if (interrupted) {
+			if (interrupted || (result.isAbort && !hasAssistantOutput(message))) {
 				setFinishReason(null);
 				return;
 			}
@@ -1016,6 +1071,9 @@ export default function ChatPageClient({
 			) {
 				return;
 			}
+			if (!beginTurn()) {
+				return;
+			}
 			// Claim continuation before yielding so simultaneous answers send only once.
 			for (const pendingId of [...pendingIds, id]) {
 				continuedApprovals.current.add(pendingId);
@@ -1023,7 +1081,7 @@ export default function ChatPageClient({
 			streamingChatIdRef.current = chatIdRef.current;
 			await sendMessage(undefined, buildRequestOptions(false));
 		},
-		[addToolApprovalResponse, sendMessage, buildRequestOptions],
+		[addToolApprovalResponse, beginTurn, sendMessage, buildRequestOptions],
 	);
 
 	// Additional comparison chat windows (primary + up to two comparison panels)
@@ -1046,11 +1104,15 @@ export default function ChatPageClient({
 		return [];
 	});
 	const [comparisonChatIds, setComparisonChatIds] = useState<string[]>([]);
-	const [syncInput, setSyncInput] = useState(true);
 	const [syncedText, setSyncedText] = useState(initialPrompt ?? "");
-	const extraSubmitRefs = useRef<
-		Record<number, (content: string) => Promise<void> | void>
-	>({});
+	const panelSubmits = useRef(new Set<PanelSubmit>());
+	const registerPanelSubmit = useCallback((submit: PanelSubmit) => {
+		const submits = panelSubmits.current;
+		submits.add(submit);
+		return () => {
+			submits.delete(submit);
+		};
+	}, []);
 	const [comparisonResetToken, setComparisonResetToken] = useState(0);
 	const extraPanelChatIdsRef = useRef<Record<number, string>>({});
 
@@ -1103,6 +1165,9 @@ export default function ChatPageClient({
 
 	const regenerateWithHeaders = useCallback(
 		(options?: any) => {
+			if (!beginTurn()) {
+				return;
+			}
 			const lastUserMessage = [...messagesRef.current]
 				.reverse()
 				.find((m) => m.role === "user");
@@ -1119,7 +1184,7 @@ export default function ChatPageClient({
 			setFinishReason(null);
 			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
 		},
-		[regenerate, buildRequestOptions, persistChatSettings],
+		[beginTurn, regenerate, buildRequestOptions, persistChatSettings],
 	);
 
 	// Keep the project context in sync: an existing chat's own projectId wins;
@@ -1140,7 +1205,7 @@ export default function ChatPageClient({
 	}, [currentChatId, currentChatData?.chat, projectIdFromUrl]);
 
 	useEffect(() => {
-		// Use `status` from useChat (reactive) instead of the isSendingRef ref so
+		// Use `status` from useChat (reactive) so
 		// the effect re-runs when a stream finishes and can pick up a chat the
 		// user navigated to mid-stream.
 		if (status === "submitted" || status === "streaming" || isTemporaryChat) {
@@ -1479,10 +1544,9 @@ export default function ChatPageClient({
 			name?: string;
 		}>,
 	) => {
-		if (isSendingRef.current) {
-			throw new Error("A message is already being sent.");
+		if (!beginTurn()) {
+			return undefined;
 		}
-		isSendingRef.current = true;
 		let readyToStream = false;
 		try {
 			if (!ensureBillableContext()) {
@@ -1512,7 +1576,7 @@ export default function ChatPageClient({
 				isNewChatRef.current = false;
 				setIsLoading(false);
 				if (syncInput) {
-					const submitFns = Object.values(extraSubmitRefs.current);
+					const submitFns = Array.from(panelSubmits.current);
 					const results = await Promise.allSettled(
 						submitFns.map((submit) => submit(content)),
 					);
@@ -1524,7 +1588,8 @@ export default function ChatPageClient({
 						}
 					}
 				}
-				return undefined;
+				readyToStream = true;
+				return { id: crypto.randomUUID() };
 			}
 
 			const isNewChat = !chatIdRef.current;
@@ -1631,7 +1696,7 @@ export default function ChatPageClient({
 			// Fire without awaiting so the primary panel can start streaming in
 			// parallel rather than waiting for all extra panels to finish first.
 			if (syncInput && savedUserMessage) {
-				const submitFns = Object.values(extraSubmitRefs.current);
+				const submitFns = Array.from(panelSubmits.current);
 				void Promise.allSettled(
 					submitFns.map((submit) => submit(content)),
 				).then((results) => {
@@ -1650,7 +1715,7 @@ export default function ChatPageClient({
 			return savedUserMessage;
 		} finally {
 			if (!readyToStream) {
-				isSendingRef.current = false;
+				endTurn();
 			}
 		}
 	};
@@ -1786,7 +1851,7 @@ export default function ChatPageClient({
 			}
 			toast.error(message);
 		} finally {
-			isSendingRef.current = false;
+			endTurn();
 			setOcrPending(false);
 		}
 	};
@@ -1807,27 +1872,29 @@ export default function ChatPageClient({
 		const chatId = chatIdRef.current;
 		if (!chatId) {
 			toast.error("No chat selected.");
-			return;
-		}
-
-		if (!ensureBillableContext()) {
-			return;
+			return false;
 		}
 
 		const editedMessage = buildEditedUserMessage(message, content);
-		if (editedMessage.parts.length === 0) {
-			return;
+		if (
+			!editedMessage.parts.length ||
+			!ensureBillableContext() ||
+			!beginTurn()
+		) {
+			return false;
 		}
 
-		const images = getImagesForStorage(message);
-		const audios = getAudiosForStorage(message);
+		const fail = (error: unknown) => {
+			endTurn();
+			const errorMessage = getErrorMessage(error);
+			setError(errorMessage);
+			toast.error(errorMessage);
+		};
 		setError(null);
 		setFinishReason(null);
-		isSendingRef.current = true;
-		loadedChatIdRef.current = chatId;
-		streamingChatIdRef.current = chatId;
-
 		try {
+			const images = getImagesForStorage(message);
+			const audios = getAudiosForStorage(message);
 			await updateMessage.mutateAsync({
 				params: { path: { id: chatId, messageId: message.id } },
 				body: {
@@ -1836,28 +1903,20 @@ export default function ChatPageClient({
 					...(audios.length ? { audios: JSON.stringify(audios) } : {}),
 				},
 			});
-
+			if (chatIdRef.current !== chatId) {
+				endTurn();
+				return false;
+			}
 			persistChatSettings(chatId);
-
-			const current = messagesRef.current;
-			const messageIndex = current.findIndex((m) => m.id === message.id);
-			const previousMessages =
-				messageIndex === -1 ? current : current.slice(0, messageIndex);
-			setMessages(previousMessages);
-			await new Promise<void>((resolve) => {
-				setTimeout(resolve, 0);
-			});
-
-			await sendMessageWithHeaders(editedMessage, {
-				body: {
-					model: selectedModel,
-				},
-			});
+			streamingChatIdRef.current = chatId;
+			void sendMessageWithHeaders({
+				...editedMessage,
+				messageId: message.id,
+			}).catch(fail);
+			return true;
 		} catch (error) {
-			isSendingRef.current = false;
-			const errorMessage = getErrorMessage(error);
-			setError(errorMessage);
-			toast.error(errorMessage);
+			fail(error);
+			return false;
 		}
 	};
 
@@ -1896,7 +1955,6 @@ export default function ChatPageClient({
 		setExtraPanelIds([]);
 		setExtraPanelModels([]);
 		setComparisonResetToken((token) => token + 1);
-		extraSubmitRefs.current = {};
 		extraPanelChatIdsRef.current = {};
 		clearMessages();
 		setIsTemporaryChat(true);
@@ -1934,7 +1992,6 @@ export default function ChatPageClient({
 			setExtraPanelIds([]);
 			setExtraPanelModels([]);
 			setComparisonResetToken((token) => token + 1);
-			extraSubmitRefs.current = {};
 			extraPanelChatIdsRef.current = {};
 			setComparisonChatIds([]);
 		} catch {
@@ -2241,7 +2298,6 @@ export default function ChatPageClient({
 									setExtraPanelIds([]);
 									setExtraPanelModels([]);
 									setComparisonResetToken((token) => token + 1);
-									extraSubmitRefs.current = {};
 									extraPanelChatIdsRef.current = {};
 								}
 							}}
@@ -2314,9 +2370,7 @@ export default function ChatPageClient({
 												...remainingChatIds
 											} = extraPanelChatIdsRef.current;
 											extraPanelChatIdsRef.current = remainingChatIds;
-											const { [removedPanelId]: _removed, ...rest } =
-												extraSubmitRefs.current;
-											extraSubmitRefs.current = rest;
+
 											setExtraPanelIds((prev) => prev.slice(0, lastIndex));
 											setComparisonChatIds((prev) => prev.slice(0, lastIndex));
 											setExtraPanelModels((prev) => prev.slice(0, -1));
@@ -2410,6 +2464,7 @@ export default function ChatPageClient({
 											onOcrMessage={handleOcrMessage}
 											ocrPending={ocrPending}
 											isLoading={isLoading || isChatLoading}
+											turnPending={turnPending}
 											interrupted={interrupted}
 											error={error}
 											finishReason={finishReason}
@@ -2480,6 +2535,7 @@ export default function ChatPageClient({
 										onOcrMessage={handleOcrMessage}
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatLoading}
+										turnPending={turnPending}
 										interrupted={interrupted}
 										error={error}
 										finishReason={finishReason}
@@ -2508,6 +2564,7 @@ export default function ChatPageClient({
 											className="hidden md:flex flex-col h-full min-h-0"
 										>
 											<ExtraChatPanel
+												turns={turns}
 												organizationRole={selectedOrganization?.role}
 												panelIndex={index + 2}
 												models={models}
@@ -2517,9 +2574,7 @@ export default function ChatPageClient({
 												syncInput={syncInput}
 												syncedText={syncedText}
 												setSyncedText={setSyncedText}
-												onRegisterExternalSubmit={(fn) => {
-													extraSubmitRefs.current[panelId] = fn;
-												}}
+												onRegisterExternalSubmit={registerPanelSubmit}
 												onSyncedSubmitFromPanel={
 													handleSyncedSubmitFromExtraPanel
 												}
@@ -2614,12 +2669,11 @@ interface ExtraChatPanelProps {
 	providers: ApiProvider[];
 	availableModels: ComboboxModel[];
 	initialModel: string;
+	turns: ReturnType<typeof useLoungeTurns>;
 	syncInput: boolean;
 	syncedText: string;
 	setSyncedText: (value: string) => void;
-	onRegisterExternalSubmit: (
-		submit: (content: string) => Promise<void> | void,
-	) => void;
+	onRegisterExternalSubmit: (submit: PanelSubmit) => () => void;
 	onModelChange?: (model: string) => void;
 	/** Offers the studio for a model the chat cannot serve; true if offered. */
 	offerStudio?: (modelId: string) => boolean;
@@ -2635,6 +2689,7 @@ interface ExtraChatPanelProps {
 }
 
 function ExtraChatPanel({
+	turns,
 	organizationRole,
 	panelIndex,
 	models,
@@ -2797,8 +2852,13 @@ function ExtraChatPanel({
 		status,
 		stop,
 		regenerate,
+		beginTurn,
+		endTurn,
+		turnPending,
 		interrupted,
 	} = useLoungeChat({
+		turns,
+		syncInput,
 		onError: (e) => {
 			const msg = organizationRole
 				? organizationCreditErrorMessage(getErrorMessage(e), organizationRole)
@@ -2807,7 +2867,11 @@ function ExtraChatPanel({
 		},
 		onFinish: async (result, interrupted) => {
 			const { message } = result;
-			if (interrupted || result.isError) {
+			if (
+				interrupted ||
+				result.isError ||
+				(result.isAbort && !hasAssistantOutput(message))
+			) {
 				return;
 			}
 			const chatId = comparisonChatIdRef.current;
@@ -3093,6 +3157,9 @@ function ExtraChatPanel({
 
 	const regenerateWithHeaders = useCallback(
 		(options?: any) => {
+			if (!beginTurn()) {
+				return;
+			}
 			const lastUserMessage = [...messagesRef.current]
 				.reverse()
 				.find((m) => m.role === "user");
@@ -3106,7 +3173,7 @@ function ExtraChatPanel({
 			}
 			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
 		},
-		[regenerate, buildRequestOptions, persistPanelSettings],
+		[beginTurn, regenerate, buildRequestOptions, persistPanelSettings],
 	);
 
 	const effectiveText = syncInput ? syncedText : text;
@@ -3117,35 +3184,42 @@ function ExtraChatPanel({
 		setText(value);
 	};
 
-	const handlePanelUserMessage = useCallback(
-		async (content: string): Promise<{ id: string } | undefined> => {
-			if (syncInput && onSyncedSubmitFromPanel) {
-				await onSyncedSubmitFromPanel(content);
-				return undefined;
-			}
-			const trimmed = content.trim();
-			if (!trimmed) {
+	const savePanelMessage = useCallback(
+		async (content: string, source: "local" | "mirror") => {
+			if (!content || !beginTurn(source)) {
 				return undefined;
 			}
 			try {
-				const chatId = await ensureComparisonChat(trimmed);
+				const chatId = await ensureComparisonChat(content);
 				const savedMessage = await addMessage.mutateAsync({
 					params: { path: { id: chatId } },
-					body: { role: "user", content: trimmed },
+					body: { role: "user", content },
 				});
 				persistPanelSettings(chatId);
 				return savedMessage.message;
-			} catch {
-				return undefined;
+			} catch (error) {
+				endTurn();
+				throw error;
 			}
 		},
 		[
-			syncInput,
-			onSyncedSubmitFromPanel,
+			beginTurn,
+			endTurn,
 			ensureComparisonChat,
 			addMessage,
 			persistPanelSettings,
 		],
+	);
+
+	const handlePanelUserMessage = useCallback(
+		async (content: string) => {
+			if (syncInput && onSyncedSubmitFromPanel) {
+				await onSyncedSubmitFromPanel(content);
+				return undefined;
+			}
+			return await savePanelMessage(content.trim(), "local");
+		},
+		[syncInput, onSyncedSubmitFromPanel, savePanelMessage],
 	);
 
 	// When the primary chat is reset (New Chat), clear this panel's messages,
@@ -3239,30 +3313,17 @@ function ExtraChatPanel({
 	// Allow the parent to trigger a user message in this panel when
 	// syncInput is enabled and the primary window is submitted.
 	useEffect(() => {
-		if (!onRegisterExternalSubmit) {
-			return;
-		}
-
 		const submitFromPrimary = async (content: string) => {
 			const trimmed = content.trim();
-			if (!trimmed) {
+			const savedMessage = await savePanelMessage(trimmed, "mirror");
+			if (!savedMessage) {
 				return;
 			}
-
-			const chatId = await ensureComparisonChat(trimmed);
-
-			const savedMessage = await addMessage.mutateAsync({
-				params: { path: { id: chatId } },
-				body: { role: "user", content: trimmed },
-			});
-
-			persistPanelSettings(chatId);
-
-			const parts: any[] = [{ type: "text", text: trimmed }];
+			const parts: UIMessage["parts"] = [{ type: "text", text: trimmed }];
 
 			await sendMessageWithHeaders(
 				{
-					id: savedMessage.message.id,
+					id: savedMessage.id,
 					role: "user",
 					parts,
 				},
@@ -3274,14 +3335,12 @@ function ExtraChatPanel({
 			);
 		};
 
-		onRegisterExternalSubmit(submitFromPrimary);
+		return onRegisterExternalSubmit(submitFromPrimary);
 	}, [
 		onRegisterExternalSubmit,
 		sendMessageWithHeaders,
 		selectedModel,
-		ensureComparisonChat,
-		addMessage,
-		persistPanelSettings,
+		savePanelMessage,
 	]);
 
 	return (
@@ -3345,6 +3404,7 @@ function ExtraChatPanel({
 					}
 					isForkingChat={forkChatMutation.isPending}
 					isLoading={isParentLoading && messages.length === 0}
+					turnPending={turnPending}
 					interrupted={interrupted}
 					activeSkills={
 						syncInput && syncedActiveSkills ? syncedActiveSkills : activeSkills

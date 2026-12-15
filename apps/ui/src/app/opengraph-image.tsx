@@ -1,10 +1,16 @@
-import { homeOgImage } from "@/lib/home-og";
-import { ogContentType, ogSize } from "@/lib/og";
+import { MARKETING_STATS } from "@llmgateway/shared";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = `LLM Gateway: One API. ${MARKETING_STATS.models} models.`;
 
 export default function Image() {
-	return homeOgImage();
+	return socialCard({
+		eyebrow: "Open-source AI gateway",
+		title: "One API.",
+		accent: `${MARKETING_STATS.models} models.`,
+	});
 }

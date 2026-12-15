@@ -2,11 +2,12 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback } from "react";
 
 import { clearLastUsedProjectCookiesAction } from "@/lib/actions/project";
 import { useAuth } from "@/lib/auth-client";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 const LOGIN_URL =
 	process.env.NODE_ENV === "development"

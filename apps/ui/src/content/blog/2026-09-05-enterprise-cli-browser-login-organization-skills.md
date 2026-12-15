@@ -3,7 +3,7 @@ id: "blog-enterprise-cli-browser-login-organization-skills"
 slug: "enterprise-cli-browser-login-organization-skills"
 date: "2026-09-05"
 title: "Enterprise CLI: SSO Login, Organization Skills, 15 Coding Agents"
-summary: "The LLM Gateway CLI now signs in through your browser or enterprise SSO, installs your organization's shared skills into Claude Code, Codex, OpenCode, Cursor, and more, and launches 15 coding agents pre-wired to the gateway. Organization skills are an Enterprise feature; browser login works on every plan."
+summary: "The LLM Gateway CLI now signs in through your browser or enterprise SSO, installs your organization's shared skills into Claude Code, Codex, OpenCode, Grok Build, and more, and launches 15 coding agents pre-wired to the gateway. Organization skills are an Enterprise feature; browser login works on every plan."
 categories: ["Product"]
 faqs:
   - question: "Can I use the LLM Gateway CLI with SSO?"

@@ -31,7 +31,15 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useRouter } from "next/navigation";
-import { useRef, useState, useEffect, useCallback, memo, useMemo } from "react";
+import {
+	useRef,
+	useState,
+	useEffect,
+	useCallback,
+	memo,
+	useMemo,
+	Suspense,
+} from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 
@@ -283,7 +291,7 @@ interface ChatUIProps {
 			name?: string;
 		}>,
 	) => Promise<{ id: string } | undefined>;
-	onEditUserMessage?: (message: UIMessage, content: string) => Promise<void>;
+	onEditUserMessage?: (message: UIMessage, content: string) => Promise<boolean>;
 	isOcr?: boolean;
 	onOcrMessage?: (
 		document:
@@ -293,6 +301,7 @@ interface ChatUIProps {
 	) => Promise<void>;
 	ocrPending?: boolean;
 	isLoading?: boolean;
+	turnPending: boolean;
 	error?: string | null;
 	interrupted?: boolean;
 	finishReason?: string | null;
@@ -606,6 +615,7 @@ const AssistantMessage = memo(
 		isLastMessage,
 		status,
 		regenerate,
+		busy,
 		isOcr,
 		finishReason,
 		forkChat,
@@ -616,6 +626,7 @@ const AssistantMessage = memo(
 		isLastMessage: boolean;
 		status: string;
 		regenerate: () => void;
+		busy?: boolean;
 		isOcr?: boolean;
 		finishReason?: string | null;
 		forkChat?: () => void | Promise<void>;
@@ -668,7 +679,7 @@ const AssistantMessage = memo(
 									<div className="flex gap-2 px-4 pb-4">
 										<Button
 											size="sm"
-											disabled={status !== "ready"}
+											disabled={busy || status !== "ready"}
 											onClick={() =>
 												void onToolApproval(tool.approval.id, true)
 											}
@@ -678,7 +689,7 @@ const AssistantMessage = memo(
 										<Button
 											size="sm"
 											variant="outline"
-											disabled={status !== "ready"}
+											disabled={busy || status !== "ready"}
 											onClick={() =>
 												void onToolApproval(tool.approval.id, false)
 											}
@@ -761,6 +772,7 @@ const AssistantMessage = memo(
 							<>
 								{!isOcr ? (
 									<Action
+										disabled={busy}
 										onClick={() => regenerate()}
 										label="Retry"
 										tooltip="Regenerate response"
@@ -845,7 +857,7 @@ const UserMessage = memo(
 		}, [initialText, isEditing]);
 
 		const handleEditConfirm = async () => {
-			if (!onEditConfirm || isSaving) {
+			if (!canEdit || !onEditConfirm || isSaving) {
 				return;
 			}
 			if (!editText.trim() && imageParts.length === 0) {
@@ -875,6 +887,7 @@ const UserMessage = memo(
 							<div className="flex w-full min-w-0 flex-col gap-3">
 								<Textarea
 									value={editText}
+									disabled={isSaving}
 									onChange={(event) => setEditText(event.currentTarget.value)}
 									className="min-h-24 w-full min-w-0 resize-y bg-background text-foreground"
 									autoFocus
@@ -895,7 +908,9 @@ const UserMessage = memo(
 										size="sm"
 										onClick={() => void handleEditConfirm()}
 										disabled={
-											isSaving || (!editText.trim() && imageParts.length === 0)
+											!canEdit ||
+											isSaving ||
+											(!editText.trim() && imageParts.length === 0)
 										}
 										className="rounded-full"
 									>
@@ -1028,7 +1043,10 @@ const VirtualUserMessageItem = memo(
 		// memoized row whenever any one row enters or leaves edit mode.
 		isEditing: boolean;
 		setEditingMessageId: (id: string | null) => void;
-		onEditUserMessage?: (message: UIMessage, content: string) => Promise<void>;
+		onEditUserMessage?: (
+			message: UIMessage,
+			content: string,
+		) => Promise<boolean>;
 		isOcr?: boolean;
 	}) => {
 		const handleEditStart = useCallback(
@@ -1041,17 +1059,11 @@ const VirtualUserMessageItem = memo(
 		);
 		const handleEditConfirm = useCallback(
 			async (content: string) => {
-				if (!onEditUserMessage) {
-					return;
-				}
-				try {
-					await onEditUserMessage(message, content);
+				if (canEdit && (await onEditUserMessage?.(message, content))) {
 					setEditingMessageId(null);
-				} catch {
-					// keep editor open so the user's draft is not lost
 				}
 			},
-			[onEditUserMessage, setEditingMessageId, message],
+			[canEdit, onEditUserMessage, setEditingMessageId, message],
 		);
 
 		return (
@@ -1075,55 +1087,47 @@ const MESSAGE_ESTIMATE_SIZE = 74;
 const LOADER_HEIGHT = 52;
 const ERROR_BANNER_HEIGHT = 44;
 
-export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
-	const parentRef = useRef<HTMLDivElement>(null);
-	const virtualizer = useVirtualizer({
-		count: messages.length,
-		getScrollElement: () => parentRef.current,
-		estimateSize: () => MESSAGE_ESTIMATE_SIZE,
-		getItemKey: (index) => messages[index]!.id,
-		anchorTo: "end",
-		followOnAppend: false,
-		scrollEndThreshold: 80,
-		overscan: 6,
-	});
-
+// Streamdown wraps a markdown image in block markup even inside a paragraph
+// or a link. The HTML parser repairs that nesting, so hydrating it fails.
+function hasMarkdownImage(message: UIMessage) {
 	return (
-		<div ref={parentRef} className="flex-1 overflow-y-auto" role="log">
-			<div
-				className="mx-auto max-w-4xl relative"
-				style={{ height: virtualizer.getTotalSize() }}
-			>
-				{virtualizer.getVirtualItems().map((item) => {
-					const message = messages[item.index]!;
+		message.role === "assistant" &&
+		message.parts.some(
+			(part) => part.type === "text" && part.text.includes("!["),
+		)
+	);
+}
+
+// In document flow, not virtualized: no caller windows this list, and a
+// virtualizer's estimated offsets overlap every row in the server HTML until
+// hydration measures them. A boundary keeps a failed hydration to its message.
+export function ReadOnlyChatMessages({ messages }: { messages: UIMessage[] }) {
+	return (
+		<div className="h-full flex-1 overflow-y-auto" role="log">
+			<div className="mx-auto max-w-4xl">
+				{messages.map((message) => {
+					const content =
+						message.role === "assistant" ? (
+							<AssistantMessage
+								message={message}
+								isLastMessage={false}
+								status="ready"
+								regenerate={() => {}}
+								finishReason={null}
+							/>
+						) : (
+							<UserMessage
+								message={message}
+								isLastMessage={false}
+								status="ready"
+							/>
+						);
 					return (
-						<div
-							key={item.key}
-							data-index={item.index}
-							ref={virtualizer.measureElement}
-							className="px-4 py-2"
-							style={{
-								position: "absolute",
-								top: 0,
-								left: 0,
-								transform: `translateY(${item.start}px)`,
-								width: "100%",
-							}}
-						>
-							{message.role === "assistant" ? (
-								<AssistantMessage
-									message={message}
-									isLastMessage={false}
-									status="ready"
-									regenerate={() => {}}
-									finishReason={null}
-								/>
+						<div key={message.id} className="px-4 py-2">
+							{hasMarkdownImage(message) ? (
+								<Suspense fallback={null}>{content}</Suspense>
 							) : (
-								<UserMessage
-									message={message}
-									isLastMessage={false}
-									status="ready"
-								/>
+								content
 							)}
 						</div>
 					);
@@ -1176,6 +1180,7 @@ export const ChatUI = ({
 	onOcrMessage,
 	ocrPending = false,
 	isLoading = false,
+	turnPending,
 	error = null,
 	interrupted = false,
 	finishReason = null,
@@ -1342,7 +1347,7 @@ export const ChatUI = ({
 	// Centralized busy/active gates: isBusy blocks new submissions; isActive
 	// governs the Stop button which should only show while a request is in flight.
 	const isActive = status === "streaming" || status === "submitted";
-	const isBusy = isLoading || isActive || ocrPending;
+	const isBusy = isLoading || turnPending || isActive || ocrPending;
 	const canEditUserMessages =
 		!isBusy && !isTemporaryChat && !!onEditUserMessage;
 
@@ -1360,11 +1365,6 @@ export const ChatUI = ({
 			filename?: string | null;
 		}>,
 	): Promise<boolean> => {
-		if (isActive) {
-			stop();
-			return false;
-		}
-
 		if (isBusy) {
 			return false;
 		}
@@ -1476,10 +1476,7 @@ export const ChatUI = ({
 						)
 					: undefined;
 
-				// Mirror the normal send path's stop gate: if persistence was
-				// expected (persistent chat) but returned nothing, a limit/credit
-				// stop was hit — don't run OCR.
-				if (onUserMessage && !savedMessage && !isTemporaryChat) {
+				if (onUserMessage && !savedMessage) {
 					return false;
 				}
 
@@ -1516,10 +1513,7 @@ export const ChatUI = ({
 					)) ?? undefined;
 			}
 
-			// If a persistent chat was expected (onUserMessage provided) but persistence
-			// returned nothing, a stop condition was hit (credits, limit, etc.).
-			// Temporary chats intentionally return undefined — streaming must still proceed.
-			if (onUserMessage && !savedMessage && !isTemporaryChat) {
+			if (onUserMessage && !savedMessage) {
 				return false;
 			}
 
@@ -1737,6 +1731,7 @@ export const ChatUI = ({
 									isLastMessage={isLastMessage}
 									status={isLastMessage ? status : "ready"}
 									regenerate={regenerate}
+									busy={isLastMessage && isBusy}
 									isOcr={isOcr}
 									finishReason={
 										isLastMessage
@@ -1802,6 +1797,7 @@ export const ChatUI = ({
 							<button
 								type="button"
 								className="ml-auto font-medium underline"
+								disabled={isBusy}
 								onClick={() => regenerate()}
 							>
 								Retry
@@ -1849,7 +1845,7 @@ export const ChatUI = ({
 					}
 					multiple
 					globalDrop={supportsImages || supportsAudio || supportsDocuments}
-					aria-disabled={isBusy}
+					aria-busy={isBusy}
 					onSubmit={async (message) => {
 						if (
 							!(await handlePromptSubmit(message.text ?? "", message.files))
@@ -2220,16 +2216,22 @@ export const ChatUI = ({
 									</SelectContent>
 								</Select>
 							)}
-							<PromptInputSubmit
-								status={
-									status === "streaming"
-										? "streaming"
-										: status === "submitted" || ocrPending
-											? "submitted"
-											: "ready"
-								}
-								disabled={isLoading}
-							/>
+							{isActive ? (
+								<PromptInputSubmit
+									type="button"
+									aria-label="Stop"
+									status="streaming"
+									onClick={(event) => {
+										event.preventDefault();
+										stop();
+									}}
+								/>
+							) : (
+								<PromptInputSubmit
+									status={turnPending || ocrPending ? "submitted" : "ready"}
+									disabled={isBusy}
+								/>
+							)}
 						</div>
 					</PromptInputToolbar>
 				</PromptInput>
