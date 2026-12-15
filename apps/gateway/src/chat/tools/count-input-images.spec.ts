@@ -21,4 +21,19 @@ describe("countInputImages", () => {
 			]),
 		).toBe(1);
 	});
+
+	it("skips image parts without a URL", () => {
+		expect(
+			countInputImages([
+				{
+					content: [
+						{ type: "image_url", image_url: { url: "https://a.test/1.png" } },
+						{ type: "image_url", image_url: "https://a.test/2.png" },
+						{ type: "image_url", image_url: { url: "" } },
+						{ type: "image_url", image_url: "" },
+					],
+				},
+			]),
+		).toBe(2);
+	});
 });

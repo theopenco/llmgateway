@@ -52,6 +52,7 @@ import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 
 import { CONTEXT_TIER_TOLERANCE } from "@llmgateway/models";
+import { formatPerMillion } from "@llmgateway/shared/airside-billing";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { ModelVerification } from "@/components/model-verification-dialog";
@@ -140,17 +141,6 @@ function formatMetadataValue(value: unknown): string {
 		return "—";
 	}
 	return Array.isArray(value) ? value.join(", ") : String(value);
-}
-
-function formatPerMillion(price: string | null | undefined): string {
-	if (!price) {
-		return "—";
-	}
-	const value = Number(price) * 1_000_000;
-	if (!Number.isFinite(value)) {
-		return "—";
-	}
-	return `$${value.toLocaleString("en-US", { maximumFractionDigits: value < 1 ? 3 : 2 })}/M`;
 }
 
 const STATUS_BADGE: Record<

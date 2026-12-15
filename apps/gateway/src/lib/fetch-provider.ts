@@ -1,4 +1,7 @@
+import { raceClientAbort, readErrorBody } from "@/lib/client-abort.js";
 import { buildOpenAIErrorBody } from "@/lib/error-response.js";
+import { parseBufferedResponse } from "@/lib/parse-buffered-response.js";
+import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
 import { getTenantUpstreamDispatcher } from "@/lib/upstream-dispatcher.js";
 
 import {
@@ -45,6 +48,53 @@ export async function fetchProvider(
 			}),
 			{ status: 400, statusText: "Bad Request" },
 		);
+	}
+}
+
+export async function fetchBufferedProvider(
+	input: string,
+	init: RequestInit,
+	tenantBaseUrl: string | null | undefined,
+	controller: AbortController,
+	validResponse: (payload: Record<string, unknown>) => boolean,
+	invalidResponseMessage = "Invalid response from upstream provider",
+) {
+	const signal = createCombinedSignal(controller);
+	const startedAt = Date.now();
+	let response: Response | undefined;
+	try {
+		controller.signal.throwIfAborted();
+		response = await fetchProvider(input, { ...init, signal }, tenantBaseUrl);
+		const text = response.ok
+			? await raceClientAbort(response.text(), controller.signal, controller)
+			: await readErrorBody(response, controller.signal, controller);
+		controller.signal.throwIfAborted();
+		const duration = Date.now() - startedAt;
+		const parsed = parseBufferedResponse(
+			response,
+			text ?? "",
+			validResponse,
+			invalidResponseMessage,
+		);
+		return { ...parsed, text: text ?? "", duration, error: null };
+	} catch (error) {
+		const canceled = controller.signal.aborted;
+		const failure =
+			!canceled && isTimeoutError(signal.reason) ? signal.reason : error;
+		if (
+			!response &&
+			!canceled &&
+			!(failure instanceof TypeError) &&
+			!isTimeoutError(failure) &&
+			!(failure instanceof Error && failure.name === "AbortError")
+		) {
+			throw error;
+		}
+		return {
+			error: failure instanceof Error ? failure : new Error(String(failure)),
+			canceled,
+			duration: Date.now() - startedAt,
+		};
 	}
 }
 

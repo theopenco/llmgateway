@@ -1,16 +1,18 @@
-import { compareOgImage } from "@/app/compare/compare-og";
 import { OpenRouterOgIcon } from "@/app/compare/og-icons";
 
-export {
-	compareOgSize as size,
-	compareOgContentType as contentType,
-} from "../compare-og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export default async function CompareOpenRouterOgImage() {
-	return compareOgImage({
-		competitor: "OpenRouter",
-		subtitle:
-			"Open-source routing you can self-host, with transparent per-token pricing",
-		Icon: OpenRouterOgIcon,
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway vs OpenRouter";
+export default function Image() {
+	return socialCard({
+		eyebrow: "Comparison",
+		title: "LLM Gateway vs",
+		accent: "OpenRouter",
+		art: "chip",
+		mark: <OpenRouterOgIcon size={116} />,
 	});
 }
