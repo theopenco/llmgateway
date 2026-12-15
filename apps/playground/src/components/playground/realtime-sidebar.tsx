@@ -2,7 +2,6 @@
 
 import { ChevronUp, CreditCard, ExternalLink, LogOut } from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 
 import { CreditsDisplay } from "@/components/credits/credits-display";
 import { ThemeToggle } from "@/components/landing/theme-toggle";
@@ -27,12 +26,9 @@ import {
 	SidebarMenuItem,
 	useSidebar,
 } from "@/components/ui/sidebar";
+import { useLogout } from "@/hooks/useLogout";
 import { useOrganization } from "@/hooks/useOrganization";
 import { useUser } from "@/hooks/useUser";
-import { clearLastUsedProjectCookiesAction } from "@/lib/actions/project";
-import { useAuth } from "@/lib/auth-client";
-
-import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import { CallHistoryList } from "./call-history-list";
 import { OrganizationSwitcher } from "./organization-switcher";
@@ -73,32 +69,11 @@ export function RealtimeSidebar({
 	const switcherSelectedOrganization =
 		switcherOrganizations.find((org) => org.id === selectedOrganization?.id) ??
 		null;
-	const router = useRouter();
-	const posthog = usePostHog();
 	const { state: sidebarState, isMobile } = useSidebar();
 	const { user, isLoading: isUserLoading } = useUser();
-	const { signOut } = useAuth();
 	const { organization, isLoading: isOrgLoading } = useOrganization();
 
-	const logout = async () => {
-		posthog.reset();
-		try {
-			await clearLastUsedProjectCookiesAction();
-		} catch {
-			// ignore
-		}
-		await signOut({
-			fetchOptions: {
-				onSuccess: () => {
-					router.push(
-						process.env.NODE_ENV === "development"
-							? "http://localhost:3003/login"
-							: "https://lounge.llmgateway.io/login",
-					);
-				},
-			},
-		});
-	};
+	const logout = useLogout();
 
 	if (isUserLoading) {
 		return (
