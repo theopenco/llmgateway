@@ -683,6 +683,30 @@ describe("streaming conversion", () => {
 		]);
 	});
 
+	test("keeps a started call's id when a nameless delta changes it", () => {
+		const delta = (toolCall: object) => ({
+			choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }],
+		});
+		const parts = run([
+			delta({ id: "call_a", function: { name: "weather", arguments: "{}" } }),
+			delta({ id: "call_b" }),
+			delta({ id: "call_b", function: { name: "weather", arguments: "{}" } }),
+		]);
+
+		expect(
+			parts.filter(
+				(part) =>
+					"type" in part &&
+					(part.type === "tool-input-start" || part.type === "tool-call"),
+			),
+		).toMatchObject([
+			{ type: "tool-input-start", id: "call_a" },
+			{ type: "tool-input-start", id: "call_b" },
+			{ type: "tool-call", toolCallId: "call_a" },
+			{ type: "tool-call", toolCallId: "call_b" },
+		]);
+	});
+
 	test("brackets text with start/end and emits a terminal finish part", () => {
 		const parts = run([
 			{ id: "cmpl-1", model: "claude-sonnet-5", created: 1, choices: [{}] },

@@ -261,7 +261,10 @@ export function processChatChunk(
 			state.toolCallsByIndex.set(index, existing);
 		}
 		if (toolCall.id) {
-			existing.id = toolCall.id;
+			// The client already saw `tool-input-start` with the current id.
+			if (!existing.started) {
+				existing.id = toolCall.id;
+			}
 			existing.upstreamId ??= toolCall.id;
 		}
 		if (toolCall.function?.name) {
