@@ -2,7 +2,10 @@ import { Redis } from "ioredis";
 
 import { logger } from "@llmgateway/logger";
 
-import { closeCacheInvalidationClients } from "./invalidation-fanout.js";
+import {
+	closeCacheInvalidationClients,
+	fanOutCacheInvalidation,
+} from "./invalidation-fanout.js";
 import { baseRedisOptions } from "./redis-options.js";
 
 export const redisClient = new Redis({
@@ -15,6 +18,26 @@ export const redisClient = new Redis({
 redisClient.on("error", (err) => logger.error("Redis Client Error", err));
 
 export const LOG_QUEUE = "log_queue_" + process.env.NODE_ENV;
+
+export const CREDIT_CHANGES_CHANNEL = `credit-changes:${redisClient.options.db}`;
+
+export async function publishCreditChanges(organizationIds: string[]) {
+	if (!organizationIds.length) {
+		return;
+	}
+	const payload = JSON.stringify(organizationIds);
+	try {
+		await fanOutCacheInvalidation(
+			"credit-changes",
+			redisClient,
+			async (client) => {
+				await client.publish(CREDIT_CHANGES_CHANNEL, payload);
+			},
+		);
+	} catch (error) {
+		logger.warn("Failed to notify credit watchers", { error });
+	}
+}
 
 export async function publishToQueue(
 	queue: string,

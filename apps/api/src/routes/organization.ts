@@ -12,6 +12,7 @@ import {
 	MAX_API_KEY_LIFETIME_DAYS,
 	MIN_API_KEY_LIFETIME_DAYS,
 } from "@/lib/api-key-lifetime.js";
+import { watchCreditChanges } from "@/lib/credit-changes.js";
 import {
 	getOrganizationDeletionBlockers,
 	ORGANIZATION_DELETE_IDLE_DAYS,
@@ -479,6 +480,57 @@ organization.openapi(getOrganizations, async (c) => {
 	return c.json({
 		organizations,
 	});
+});
+
+const getCreditChanges = createRoute({
+	method: "get",
+	path: "/{id}/credit-changes",
+	request: {
+		params: z.object({ id: z.string().min(1) }),
+		query: z.object({ since: z.iso.datetime() }),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: z.object({ changed: z.boolean() }) },
+			},
+			description:
+				"Wait up to 20 seconds for a credit change since the organization's updatedAt.",
+		},
+	},
+});
+
+organization.openapi(getCreditChanges, async (c) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+	const { id } = c.req.valid("param");
+	const { since } = c.req.valid("query");
+	const watch = await watchCreditChanges(id, c.req.raw.signal);
+	try {
+		const membership = await db.query.userOrganization.findFirst({
+			where: { userId: user.id, organizationId: id },
+			columns: { role: true },
+			with: { organization: { columns: { updatedAt: true, status: true } } },
+		});
+		const org = membership?.organization;
+		if (
+			!org ||
+			org.status === "deleted" ||
+			!isOrganizationAdmin(membership.role)
+		) {
+			throw new HTTPException(403, {
+				message: "Organization admin access required",
+			});
+		}
+		c.header("Cache-Control", "private, no-store");
+		return c.json({
+			changed: org.updatedAt.toISOString() !== since || (await watch.changed),
+		});
+	} finally {
+		watch.close();
+	}
 });
 
 const getProjects = createRoute({
