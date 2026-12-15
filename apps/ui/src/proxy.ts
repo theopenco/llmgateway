@@ -73,9 +73,14 @@ export function proxy(request: NextRequest) {
 	// marketing page.
 	if (pathname === "/mcp") {
 		const accept = request.headers.get("accept") ?? "";
+		const isPreview =
+			(accept === "" || accept === "*/*") &&
+			/\b(?:Twitterbot|Discordbot|Slackbot-LinkExpanding)\b/i.test(
+				request.headers.get("user-agent") ?? "",
+			);
 		const isProtocolRequest =
 			(request.method !== "GET" && request.method !== "HEAD") ||
-			!accept.includes("text/html");
+			(!isPreview && !accept.includes("text/html"));
 		if (isProtocolRequest) {
 			const gatewayUrl =
 				process.env.GATEWAY_BACKEND_URL?.trim() || process.env.GATEWAY_URL;

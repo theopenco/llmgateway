@@ -61,7 +61,7 @@ curl https://api.llmgateway.io/v1/chat/completions \
 
 ## Run the agents you already have
 
-Security agents are MCP-driven: REA for binaries and apps, a Ghidra or Hopper bridge for native code, a sandbox wrapper for dynamic analysis, Semgrep or CodeQL for static scans. None of them care which model the agent talks to. Claude Code reads `ANTHROPIC_BASE_URL=https://api.llmgateway.io`; Codex, OpenCode, Cursor and Qwen Code read an OpenAI-compatible base URL. Every model on the cyber security list supports tool calling, so the agent's tools work unchanged. See the [reverse engineering use case](/use-cases/reverse-engineering) for the exact Claude Code and Codex config.
+Security agents are MCP-driven: REA for binaries and apps, a Ghidra or Hopper bridge for native code, a sandbox wrapper for dynamic analysis, Semgrep or CodeQL for static scans. None of them care which model the agent talks to. Claude Code reads `ANTHROPIC_BASE_URL=https://api.llmgateway.io`; Codex, OpenCode, Grok Build and Qwen Code read an OpenAI-compatible base URL. Every model on the cyber security list supports tool calling, so the agent's tools work unchanged. See the [reverse engineering use case](/use-cases/reverse-engineering) for the exact Claude Code and Codex config.
 
 ## Keep long scans alive and know what they cost
 

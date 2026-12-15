@@ -1,14 +1,13 @@
-import { airsideOgImage, ogContentType, ogSize } from "@/lib/og";
+import { airsideOgImage, ogSize, ogContentType } from "@/lib/og";
 
-export const alt = "Airside provider guides and free tools";
 export const size = ogSize;
 export const contentType = ogContentType;
+export const alt = "Airside: Guides & tools for providers";
 
-export default function ResourcesOgImage() {
+export default function Image() {
 	return airsideOgImage({
 		eyebrow: "Provider resources",
-		title: "LLM provider guides and free tools",
-		subtitle:
-			"Prepare your API for listing, plan inference pricing and check request capacity.",
+		title: "Guides & tools",
+		accent: "for providers",
 	});
 }

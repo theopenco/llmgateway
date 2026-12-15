@@ -160,7 +160,7 @@ const PRODUCTS: Product[] = [
 			{
 				slug: "agents",
 				label: "Agents",
-				alt: "Coding and automation agents such as Claude Code, Cursor, Codex CLI and n8n with their 7-day spend, requests and tokens",
+				alt: "Coding and automation agents such as Claude Code, Grok Build, Codex CLI and n8n with their 7-day spend, requests and tokens",
 			},
 			{
 				slug: "usage",

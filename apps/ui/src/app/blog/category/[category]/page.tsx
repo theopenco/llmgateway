@@ -6,6 +6,7 @@ import {
 	findBlogCategoryLabel,
 	getBlogCategories,
 } from "@/lib/blog-categories";
+import { socialCardImages } from "@/lib/og";
 import { decodeRouteParam } from "@/lib/route-params";
 import { slugify } from "@/lib/slugify";
 
@@ -75,19 +76,23 @@ export async function generateMetadata({
 	}
 
 	const title = `Blog: ${label}`;
+	const canonical = `/blog/category/${slug}`;
+	const images = socialCardImages(canonical, title);
 	const description = `Articles in the ${label} category at LLM Gateway — news, tutorials, and product updates.`;
 
 	return {
 		title,
 		description,
 		alternates: {
-			canonical: `/blog/category/${slug}`,
+			canonical,
 		},
 		openGraph: {
 			title: `${title} | LLM Gateway`,
 			description,
-			url: `https://llmgateway.io/blog/category/${slug}`,
+			url: `https://llmgateway.io${canonical}`,
+			images,
 			type: "website",
 		},
+		twitter: { card: "summary_large_image", title, description, images },
 	};
 }

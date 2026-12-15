@@ -13,7 +13,11 @@ import {
 	UnsupportedAudioFormatError,
 	UnsupportedDocumentFormatError,
 } from "@llmgateway/actions";
-import { redisClient, storageRedisClient } from "@llmgateway/cache";
+import {
+	DbCircuitOpenError,
+	redisClient,
+	storageRedisClient,
+} from "@llmgateway/cache";
 import { db } from "@llmgateway/db";
 import {
 	createHonoRequestLogger,
@@ -301,6 +305,17 @@ app.onError((error, c) => {
 			method: c.req.method,
 		});
 		return renderGatewayError(c, 502, "Upstream connection terminated");
+	}
+
+	// Postgres is unavailable and the SWR mirror had no stale value for this
+	// lookup: a dependency outage, not a gateway bug, so 503 with Retry-After.
+	if (error instanceof DbCircuitOpenError) {
+		logger.warn("Database unavailable (circuit open)", {
+			path: c.req.path,
+			method: c.req.method,
+		});
+		c.header("Retry-After", error.retryAfterSeconds.toString());
+		return renderGatewayError(c, 503, "Service temporarily unavailable");
 	}
 
 	// For any other errors (non-HTTPException), return 500 Internal Server Error
