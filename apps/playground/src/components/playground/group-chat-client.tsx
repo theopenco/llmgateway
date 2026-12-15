@@ -11,6 +11,7 @@ import { ChatSidebar } from "@/components/playground/chat-sidebar";
 import { GroupChatUI } from "@/components/playground/group-chat-ui";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { useFetchClient } from "@/lib/fetch-client";
 import { mapModels } from "@/lib/mapmodels";
@@ -49,6 +50,7 @@ export default function GroupChatClient({
 	selectedProject,
 }: GroupChatClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refreshCredits = useRefreshCredits();
 	const posthog = usePostHog();
 	const fetchClient = useFetchClient();
 	const router = useRouter();
@@ -128,6 +130,7 @@ export default function GroupChatClient({
 						: entry,
 				),
 			);
+			refreshCredits();
 		},
 	});
 
