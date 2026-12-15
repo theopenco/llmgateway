@@ -24,6 +24,7 @@ import { AuthDialog } from "@/components/playground/auth-dialog";
 import { EscapeSidebar } from "@/components/playground/escape-sidebar";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { useApi } from "@/lib/fetch-client";
 import {
@@ -108,6 +109,7 @@ export function EscapeClient({
 	const posthog = usePostHog();
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const refreshCredits = useRefreshCredits();
 	const { user, isLoading: isUserLoading } = useUser();
 
 	const [levelId, setLevelId] = useState(initialLevelId);
@@ -361,8 +363,9 @@ export function EscapeClient({
 				inFlight.current = false;
 				setThinking(false);
 			}
+			refreshCredits();
 		}
-	}, [levelId, model, recordFinishedRun, startedAt]);
+	}, [levelId, model, recordFinishedRun, refreshCredits, startedAt]);
 
 	// Auto-run drives itself off state changes rather than a timer loop, so a
 	// pause, a reset, or a finished run stops it immediately.
