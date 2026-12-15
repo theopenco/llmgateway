@@ -1,6 +1,73 @@
 import { cors } from "hono/cors";
 
 import type { MiddlewareHandler } from "hono";
+/** Request headers the gateway reads, as documented in features/metadata. */
+const ALLOWED_REQUEST_HEADERS = [
+	"Content-Type",
+	"Content-Encoding",
+	"Authorization",
+	"Cache-Control",
+	"x-api-key",
+	"mcp-session-id",
+	"MCP-Protocol-Version",
+	"x-no-cache",
+	"x-no-fallback",
+	"x-session-id",
+	"x-session-affinity",
+	"session_id",
+	"session-id",
+	"x-request-id",
+	"x-source",
+	"HTTP-Referer",
+	"X-Title",
+];
+
+/** Response headers browser scripts may read. */
+const EXPOSED_RESPONSE_HEADERS = [
+	"Content-Length",
+	"mcp-session-id",
+	"WWW-Authenticate",
+	"Retry-After",
+	"RateLimit",
+	"RateLimit-Policy",
+	"RateLimit-Limit",
+	"RateLimit-Remaining",
+	"RateLimit-Reset",
+	"X-RateLimit-Limit",
+	"X-RateLimit-Remaining",
+	"X-RateLimit-Reset",
+	"x-request-id",
+	"x-llmgateway-cache",
+	"x-llmgateway-prompt-id",
+	"x-llmgateway-prompt-version",
+	"x-llmgateway-prompt-label",
+	"x-llmgateway-smart-model",
+	"x-llmgateway-smart-effort",
+	"x-llmgateway-smart-change",
+];
+
+// Custom metadata headers are open-ended (`X-LLMGateway-<anything>`), so a
+// static allowlist cannot name them. Only well-formed names with the prefix are
+// reflected from the preflight; anything else stays blocked.
+const METADATA_HEADER = /^x-llmgateway-[a-z0-9][a-z0-9-]*$/i;
+const MAX_REFLECTED_HEADERS = 32;
+
+/** The `X-LLMGateway-*` names a preflight asks for, lowercased and deduped. */
+export function requestedMetadataHeaders(
+	requestHeaders: string | undefined,
+): string[] {
+	const names = new Set<string>();
+	for (const raw of (requestHeaders ?? "").split(",")) {
+		const name = raw.trim().toLowerCase();
+		if (METADATA_HEADER.test(name)) {
+			names.add(name);
+		}
+		if (names.size >= MAX_REFLECTED_HEADERS) {
+			break;
+		}
+	}
+	return [...names];
+}
 
 /**
  * Parses the comma-separated `GATEWAY_CORS_ORIGINS` allowlist. Entries are full
@@ -58,35 +125,13 @@ export const corsMiddleware: MiddlewareHandler = async (c, next) => {
 		origin: (origin) =>
 			isAllowedOrigin(allowedOrigins, origin) ? origin : null,
 		allowHeaders: [
-			"Content-Type",
-			"Authorization",
-			"Cache-Control",
-			"x-api-key",
-			"mcp-session-id",
-			"MCP-Protocol-Version",
-			"x-no-cache",
-			"x-no-fallback",
-			"x-session-id",
-			"x-session-affinity",
-			"session_id",
-			"session-id",
+			...ALLOWED_REQUEST_HEADERS,
+			...requestedMetadataHeaders(
+				c.req.header("Access-Control-Request-Headers"),
+			),
 		],
 		allowMethods: ["POST", "GET", "OPTIONS", "PUT", "PATCH", "DELETE"],
-		exposeHeaders: [
-			"Content-Length",
-			"mcp-session-id",
-			"WWW-Authenticate",
-			"Retry-After",
-			"RateLimit",
-			"RateLimit-Policy",
-			"RateLimit-Limit",
-			"RateLimit-Remaining",
-			"RateLimit-Reset",
-			"X-RateLimit-Limit",
-			"X-RateLimit-Remaining",
-			"X-RateLimit-Reset",
-			"x-llmgateway-cache",
-		],
+		exposeHeaders: EXPOSED_RESPONSE_HEADERS,
 		maxAge: 600,
 	})(c, next);
 };

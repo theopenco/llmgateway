@@ -1,16 +1,18 @@
-import { compareOgImage } from "@/app/compare/compare-og";
 import { PortkeyOgIcon } from "@/app/compare/og-icons";
 
-export {
-	compareOgSize as size,
-	compareOgContentType as contentType,
-} from "../compare-og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export default async function ComparePortkeyOgImage() {
-	return compareOgImage({
-		competitor: "Portkey",
-		subtitle:
-			"Compare open-source cores, hosted pricing, and prompt operations",
-		Icon: PortkeyOgIcon,
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway vs Portkey";
+export default function Image() {
+	return socialCard({
+		eyebrow: "Comparison",
+		title: "LLM Gateway vs",
+		accent: "Portkey",
+		art: "chip",
+		mark: <PortkeyOgIcon size={116} />,
 	});
 }

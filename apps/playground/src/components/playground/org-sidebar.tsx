@@ -1,6 +1,5 @@
 "use client";
 
-import { useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
 	MessageSquare,
@@ -13,7 +12,6 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { List, type RowComponentProps } from "react-window";
 
@@ -39,10 +37,9 @@ import {
 	useSidebar,
 } from "@/components/ui/sidebar";
 import { useOrgShares } from "@/hooks/useChats";
+import { useLogout } from "@/hooks/useLogout";
 import { useOrganization } from "@/hooks/useOrganization";
 import { useUser } from "@/hooks/useUser";
-import { clearLastUsedProjectCookiesAction } from "@/lib/actions/project";
-import { useAuth } from "@/lib/auth-client";
 import { cn } from "@/lib/utils";
 
 import { ChatSidebarSkeleton } from "./chat-sidebar-skeleton";
@@ -209,12 +206,9 @@ export function OrgSidebar({
 	className,
 }: OrgSidebarProps) {
 	const listContainerRef = useRef<HTMLDivElement | null>(null);
-	const queryClient = useQueryClient();
 	const router = useRouter();
-	const posthog = usePostHog();
 	const { state: sidebarState, isMobile } = useSidebar();
 	const { user, isLoading: isUserLoading } = useUser();
-	const { signOut } = useAuth();
 	const { isLoading: isOrgLoading } = useOrganization();
 
 	const { data: orgSharesData, isLoading: isSharesLoading } =
@@ -251,28 +245,7 @@ export function OrgSidebar({
 		return () => window.removeEventListener("keydown", handleKeyDown);
 	}, [isMac]);
 
-	const logout = async () => {
-		posthog.reset();
-
-		try {
-			await clearLastUsedProjectCookiesAction();
-		} catch {
-			// ignore
-		}
-
-		await signOut({
-			fetchOptions: {
-				onSuccess: () => {
-					queryClient.clear();
-					router.push(
-						process.env.NODE_ENV === "development"
-							? "http://localhost:3003/login"
-							: "https://lounge.llmgateway.io/login",
-					);
-				},
-			},
-		});
-	};
+	const logout = useLogout();
 
 	const handleShareSelect = useCallback(
 		(shareId: string) => {

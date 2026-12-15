@@ -1,0 +1,87 @@
+---
+title: EU Endpoint
+description: Use your DevPass key on eu.llmgateway.io to process prompts and responses in the EU and run models in EU regions.
+icon: MapPin
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { Tabs, Tab } from "fumadocs-ui/components/tabs";
+
+Your DevPass key also works on `eu.llmgateway.io`, the [EU endpoint](/features/eu-endpoint). On it, prompts and responses are processed in the EU and models run in EU regions; billing metadata (timestamps, token counts, cost, model, provider, ids, status) is stored in the US.
+
+Nothing else changes: the same key, the same plan, and the same allowance. Only the base URL of your coding tool changes. The **EU endpoint** card on the [DevPass dashboard](https://devpass.llmgateway.io/dashboard) has both base URLs ready to copy.
+
+## Point your tool at the EU endpoint
+
+<Tabs items={["Claude Code", "OpenAI-compatible tools", "cURL"]}>
+<Tab value="Claude Code">
+
+```bash
+export ANTHROPIC_BASE_URL=https://eu.llmgateway.io
+export ANTHROPIC_AUTH_TOKEN=your_devpass_key
+claude
+```
+
+Claude Code adds `/v1/messages` itself, so leave `/v1` off the base URL.
+
+</Tab>
+<Tab value="OpenAI-compatible tools">
+
+```bash
+export OPENAI_BASE_URL=https://eu.llmgateway.io/v1
+export OPENAI_API_KEY=your_devpass_key
+```
+
+In tools that take a base URL in their settings instead of an environment variable, such as OpenCode, Cline or Kilo Code, replace `https://api.llmgateway.io/v1` with `https://eu.llmgateway.io/v1`. The [setup guides](/guides) show where each tool keeps it.
+
+</Tab>
+<Tab value="cURL">
+
+```bash
+curl -i https://eu.llmgateway.io/v1/chat/completions \
+  -H "Authorization: Bearer $DEVPASS_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "glm-5.3",
+    "messages": [{ "role": "user", "content": "Hello!" }]
+  }'
+```
+
+</Tab>
+</Tabs>
+
+Every response from the EU endpoint carries this header, so you can check that your tool reaches it:
+
+```http
+x-llmgateway-data-region: eu
+```
+
+## Models
+
+The EU endpoint routes only to deployments in EU regions, so it serves only the DevPass models that have one. Browse them on the [models page](https://llmgateway.io/models?region=eu). Mistral deployments run in the European Economic Area (EEA), which may include Norway.
+
+A model without an EU deployment is never sent outside the EU. The request fails with HTTP `400` and `code: "model_not_available_in_region"`; switch to a model from the models page or send that request to `api.llmgateway.io`.
+
+## What stays the same
+
+- **One allowance.** Requests to both endpoints count against the same monthly allowance, daily cap and [weekly premium allowance](/learn/model-categories), and appear together in [Coding Agents](/learn/coding-agents) and on the Usage page.
+- **DevPass routing.** Use plain model ids such as `claude-sonnet-5`; provider-prefixed ids are not available on DevPass on either endpoint. Routing and [provider fallback](/devpass#provider-fallback) pick only among EU deployments.
+- **[Pay-as-you-go overflow](/learn/payg-overflow)** works the same way when you have enabled it.
+
+## What is different
+
+- **Request logs hold metadata only.** Prompts and responses are not kept in request logs, even if your organization retains data on `api.llmgateway.io`.
+- **Responses API storage stays in the EU.** Requests to `/v1/responses` store their input, output and response record in the EU for 30 days so that `previous_response_id` works. Send `"store": false` to opt out.
+- **Gateway-run web search is not available.** A web search tool on a model that cannot search natively is rejected with `endpoint_not_available_in_region`.
+- **Rate limits are counted per endpoint.**
+
+<Callout type="info">
+	The EU endpoint is not a promise that no data leaves the EU: billing metadata
+	and account data are stored in the US. See [what stays in the
+	EU](/features/eu-endpoint#what-stays-in-the-eu) for the full breakdown.
+</Callout>
+
+## Related
+
+- [EU Endpoint](/features/eu-endpoint): the full reference for `eu.llmgateway.io`, including unsupported endpoints.
+- [Coding agent guides](/guides): set the base URL in your tool.

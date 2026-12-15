@@ -5,7 +5,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, Terminal, Code2, Cpu } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { Suspense, useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
@@ -29,6 +28,7 @@ import { useAppConfig } from "@/lib/config";
 import { trackSignupConversion } from "@/lib/google-tag";
 
 import { getSafeAuthRedirect } from "@llmgateway/shared/auth-redirect";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 const formSchema = z.object({
 	name: z.string().optional(),

@@ -11,7 +11,6 @@ export function resourceOgImage(path: string) {
 			? "Free provider tool"
 			: "Provider guide",
 		title: page.title,
-		subtitle: page.description,
 	});
 }
 

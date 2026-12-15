@@ -61,12 +61,17 @@ describe("Seedance pricing", () => {
 			"1080p_audio": "0.56862",
 			"4k_audio": "0.91368",
 		});
-		expect(mapping("seedance-2-0").perSecondPrice?.["1080p_audio"]).toBe(
-			"0.37422",
-		);
+		// Tokens per second: 864x496 (2.0 series 480p) and 3840x2160 at 24 fps.
+		expect(mapping("seedance-2-0").perSecondPrice).toMatchObject({
+			"480p_audio": "0.070308",
+			"1080p_audio": "0.37422",
+			"4k_audio": "0.7776",
+		});
 		expect(mapping("seedance-2-0-fast").perSecondPrice).toEqual({
 			default_audio: "0.12096",
 			default_video: "0.12096",
+			"480p_audio": "0.0562464",
+			"480p_video": "0.0562464",
 		});
 		expect(mapping("seedance-2-0-mini").perSecondPrice?.["480p_audio"]).toBe(
 			"0.035154",
@@ -80,6 +85,40 @@ describe("Seedance pricing", () => {
 		expect(mapping("seedance-1-5-pro").deactivatedAt).toEqual(
 			new Date("2026-11-11T09:00:00Z"),
 		);
+	});
+});
+
+// BytePlus Seedance 2.x limits: resolutions per model, six ratios each.
+describe("Seedance 2.x capabilities", () => {
+	test.each([
+		["seedance-2-5", 30, ["480p", "720p", "1080p", "4k"]],
+		["seedance-2-5-flash", 10, ["480p", "720p"]],
+		["seedance-2-0", 9, ["480p", "720p", "1080p", "4k"]],
+		["seedance-2-0-fast", 9, ["480p", "720p"]],
+		["seedance-2-0-mini", 9, ["480p", "720p"]],
+	] as const)("%s", (id, maxInputImages, resolutions) => {
+		const provider = mapping(id);
+		expect(provider.maxInputImages).toBe(maxInputImages);
+		const sizes = provider.supportedVideoSizes ?? [];
+		const firstSizes = {
+			"480p": [
+				"854x480",
+				"480x854",
+				"752x560",
+				"640x640",
+				"560x752",
+				"992x432",
+			],
+			"720p": ["1280x720", "720x1280", "1112x834", "960x960", "834x1112"],
+			"1080p": ["1920x1080", "1080x1920", "1664x1248", "1440x1440"],
+			"4k": ["3840x2160", "2160x3840", "3326x2494", "2880x2880", "4398x1886"],
+		};
+		for (const [resolution, expected] of Object.entries(firstSizes)) {
+			const offered = (resolutions as readonly string[]).includes(resolution);
+			for (const size of expected) {
+				expect(sizes.includes(size), `${id} ${size}`).toBe(offered);
+			}
+		}
 	});
 });
 

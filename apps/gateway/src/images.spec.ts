@@ -58,6 +58,7 @@ describe("image generation upstream streaming", () => {
 		safetyIdentifier?: unknown;
 	}> = [];
 	let failOpenai = false;
+	let streamSeparator = "\n\n";
 	let imageBase64Prefix = "";
 	let rejectWith: string | undefined;
 	let upstreamPrompt: unknown;
@@ -66,6 +67,7 @@ describe("image generation upstream streaming", () => {
 		upstreamRequests.length = 0;
 		upstreamPrompt = undefined;
 		failOpenai = false;
+		streamSeparator = "\n\n";
 		imageBase64Prefix = "";
 		rejectWith = undefined;
 		await db.insert(tables.apiKey).values({
@@ -184,8 +186,8 @@ describe("image generation upstream streaming", () => {
 			if (stream) {
 				const event = endpoint === "edits" ? "image_edit" : "image_generation";
 				return new Response(
-					`data: ${JSON.stringify({ type: `${event}.partial_image`, b64_json: "cGFydGlhbA==" })}\n\n` +
-						`data: ${JSON.stringify({ type: `${event}.completed`, ...data[0], created_at: 1, usage })}\n\n`,
+					`data: ${JSON.stringify({ type: `${event}.partial_image`, b64_json: "cGFydGlhbA==" })}${streamSeparator}` +
+						`data: ${JSON.stringify({ type: `${event}.completed`, ...data[0], created_at: 1, usage })}${streamSeparator}`,
 					{ headers: { "Content-Type": "text/event-stream" } },
 				);
 			}
@@ -1034,6 +1036,12 @@ describe("image generation upstream streaming", () => {
 			);
 		});
 
+		test("returns the final image from a forced CR-only stream", async () => {
+			streamSeparator = "\r\r";
+			await requestImages(endpoint, "openai", 1);
+			expect(upstreamRequests[0].partialImages).toBeDefined();
+		});
+
 		test.each([1, 4])("preserves n=%s after provider fallback", async (n) => {
 			failOpenai = true;
 			await harness.setRoutingMetrics("gpt-image-2", "openai", {
@@ -1433,6 +1441,7 @@ describe("image service tiers", () => {
 			);
 			const json = await res.json();
 			expect(res.status, JSON.stringify(json)).toBe(200);
+			expect(res.headers.get("x-request-id")).toBe(requestId);
 			expect(json.data).toHaveLength(1);
 			expect(upstreamBodies).toHaveLength(1);
 			expect(upstreamBodies[0].service_tier).toBe("flex");

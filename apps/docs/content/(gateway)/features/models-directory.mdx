@@ -85,6 +85,17 @@ top tier has `up_to_tokens: null`), and `peak` time-of-day rates. Mappings also 
 multipliers. `discount` is the active discount as a fraction of the listed,
 pre-discount prices; with an API key it includes your organization's own discounts.
 
+Each entry in `regions` has an `inference_location` (`eu`, `uk`, `ch`, `us`,
+`apac`, `cn` or `global`), and each provider mapping lists its distinct
+`inference_locations`. On the [EU endpoint](/features/eu-endpoint),
+`GET https://eu.llmgateway.io/v1/models` lists only EU deployments.
+
+## Filter by region
+
+The **Region** filter (EU, US, APAC, Global) narrows the directory to models with
+a deployment in that location. The public [models page](https://llmgateway.io/models?region=eu)
+accepts the same filter as `?region=eu`, `us`, `apac` or `global`.
+
 ## Provider deployments and pricing
 
 Capabilities and prices belong to individual provider mappings, not just model

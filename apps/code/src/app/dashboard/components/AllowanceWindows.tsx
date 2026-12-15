@@ -24,6 +24,8 @@ export interface AllowanceWindowsProps {
 		exhaustedMessage: string;
 		// What a renewal would carry into the next cycle at current usage.
 		carryOver?: number;
+		// Carry-over or upgrade rollover already included in `limit`.
+		carriedIn?: number;
 	};
 	paygEnabled: boolean;
 	overflowCovering: boolean;
@@ -165,7 +167,7 @@ function AllowanceTile({ tile }: { tile: WindowTile }) {
 				) : (
 					<p className="truncate">{tile.idleHint}</p>
 				)}
-				<p className="truncate">{tile.scope}</p>
+				<p>{tile.scope}</p>
 			</div>
 		</div>
 	);
@@ -237,7 +239,9 @@ export function AllowanceWindows({
 			key: "monthly",
 			label: "Monthly allowance",
 			span: "Cycle",
-			scope: "All models",
+			scope: monthly.carriedIn
+				? `All models · includes ${formatUsd(monthly.carriedIn)} carried over`
+				: "All models",
 			icon: CalendarDays,
 			used: monthly.used,
 			limit: monthly.limit,

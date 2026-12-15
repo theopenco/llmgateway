@@ -19,11 +19,17 @@ Lounge is a standalone chat app for talking to any LLM through a conversational 
 
 Use the dropdown at the top to pick a model and provider. The **Auto Route** option automatically selects the best provider based on availability and cost.
 
+### Response speed
+
+If the selected model and provider offer [Priority processing](/features/service-tiers), the speed menu next to Send lets you switch from **Standard** to **Fast**. Fast requests priority processing at a higher price. It does not change reasoning effort. In comparison mode, choose a speed for each panel separately.
+
 ## Chat Interface
 
 - Type your message in the input field at the bottom
 - Click the send button or press Enter to submit
-- Responses stream in real time
+- Responses stream in real time. If the connection drops, the partial reply stays on screen. Select **Retry** to start a new request.
+- Select **Stop** to cancel a reply, even before the first word arrives. In a saved chat, choose **Edit and retry** on a prompt, adjust the reasoning effort if needed, then select **Send** in the editor. This replaces the prompt and all later messages. Only one reply can run at a time in each panel.
+- A reply keeps generating while you visit another Lounge page, such as your membership or profile. Return to the chat to watch it finish; **Back to chat** reopens the conversation you left. Starting a new chat or picking another one in the sidebar stops the reply, and so does reloading or closing the tab.
 - Previous conversations appear in the sidebar
 
 ## Prompt Suggestions
@@ -37,11 +43,13 @@ When starting a new chat, category tabs help you pick a prompt:
 
 ## Sidebar
 
-The left sidebar shows your chat history. Click **+ New Chat** to start a fresh conversation, or select a previous chat to continue it.
+The sidebar and search results group chats by local date. The groups and timestamps update at midnight, even if you leave the page open. **Yesterday** means the previous calendar day, even when daylight saving time changes. Click **+ New Chat** to start a fresh conversation, or select a previous chat to continue it. A chat reopens with the model and web search setting it last sent with, so switching models mid-conversation carries over.
 
 ## Comparison Mode
 
 Toggle **Comparison mode** in the top-right to send the same prompt to multiple models side by side. For a shared debate where models respond to each other in sequence, open [Group Chat](/learn/playground-group).
+
+With **Sync prompt input** on, you can draft the next prompt while replies stream. Send it once all panels finish or you stop the remaining replies. Turn sync off to send prompts independently.
 
 ## Image Studio
 

@@ -1,15 +1,17 @@
-import { devpassOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "DevPass supplemental Terms of Use";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "DevPass: Terms of use";
 
-export default function TermsOgImage() {
-	return devpassOgImage({
-		eyebrow: "Legal",
-		title: "DevPass Terms of Use",
-		subtitle:
-			"Supplemental terms for the flat-rate subscription: fair use, one account per developer, and approved coding tools.",
-		path: "/legal/terms",
+export default function Image() {
+	return socialCard({
+		brand: "devpass",
+		eyebrow: "DevPass · Legal",
+		title: "Terms",
+		accent: "of use",
+		art: "guides",
 	});
 }

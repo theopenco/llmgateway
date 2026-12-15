@@ -1,3 +1,5 @@
+import { bufferedSseData } from "./extract-sse-event-data.js";
+
 /**
  * Collapses an OpenAI / Azure image-generation SSE stream into the same
  * non-streaming JSON shape the providers return when stream=false.
@@ -48,19 +50,8 @@ export function collapseImageGenSse(text: string): CollapseImageGenSseResult {
 	let completedSize = 0;
 	let errorEvent: Record<string, unknown> | null = null;
 
-	for (let start = 0; start < text.length;) {
-		let end = text.indexOf("\n", start);
-		if (end === -1) {
-			end = text.length;
-		}
-		const isData = text.startsWith("data:", start);
-		const rawLine = isData ? text.slice(start, end) : "";
-		start = end + 1;
-		if (!isData) {
-			continue;
-		}
-		const payload = rawLine.trimEnd().slice(5).trimStart();
-		if (!payload || payload === "[DONE]" || isPartialImageEvent(payload)) {
+	for (const payload of bufferedSseData(text)) {
+		if (isPartialImageEvent(payload)) {
 			continue;
 		}
 		let parsed: unknown;
