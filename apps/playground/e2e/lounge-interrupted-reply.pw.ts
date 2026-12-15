@@ -105,6 +105,67 @@ test("removes a new chat whose reply failed before any output", async ({
 	await expect(page.getByRole("main").getByText(prompt)).toHaveCount(0);
 });
 
+test("a failed first reply keeps the comparison and allows the next synced prompt", async ({
+	page,
+}) => {
+	await page.goto(
+		"/?orgId=test-org-id&model=auto,openai/gpt-5.4-nano&compare=1",
+	);
+	await expect(
+		page.getByRole("button", { name: /admin@example\.com/ }),
+	).toBeVisible();
+	const primary = Promise.withResolvers<Route>();
+	const comparison = Promise.withResolvers<Route>();
+	let requests = 0;
+	await page.route("**/api/chat", async (route) => {
+		requests++;
+		if (requests > 2) {
+			await route.abort();
+			return;
+		}
+		const target =
+			route.request().postDataJSON().model === "auto" ? primary : comparison;
+		target.resolve(route);
+	});
+	const input = page.getByPlaceholder("Message").first();
+	await input.fill("First question");
+	await input.press("Enter");
+	await expect.poll(() => requests).toBe(2);
+	await streamChunks(await primary.promise, [
+		{ type: "start" },
+		{ type: "error", errorText: "Primary unavailable" },
+	]);
+	await expect(page.getByRole("log").getByRole("alert")).toContainText(
+		"Primary unavailable",
+	);
+	const saved = page.waitForResponse(
+		(response) =>
+			response.url().endsWith("/messages") &&
+			response.request().method() === "POST" &&
+			response.request().postDataJSON().role === "assistant",
+		{ timeout: 10_000 },
+	);
+	await streamChunks(await comparison.promise, [
+		{ type: "start" },
+		{ type: "start-step" },
+		{ type: "text-start", id: "reply" },
+		{ type: "text-delta", id: "reply", delta: "Plant beans first." },
+		{ type: "text-end", id: "reply" },
+		{ type: "finish-step" },
+		{ type: "finish", finishReason: "stop" },
+	]);
+	expect((await saved).status()).toBe(201);
+	await expect(
+		page.getByRole("log").getByText("Plant beans first."),
+	).toBeVisible();
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }).first(),
+	).toBeEnabled();
+	await input.fill("Second question");
+	await input.press("Enter");
+	await expect.poll(() => requests).toBe(4);
+});
+
 test("an open edit cannot start a second reply and survives Stop", async ({
 	page,
 }) => {

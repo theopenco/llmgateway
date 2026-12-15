@@ -838,7 +838,7 @@ export default function ChatPageClient({
 
 			// If an error already occurred during streaming, skip saving the response
 			if (isError) {
-				if (newChatId && !hasAssistantOutput(message)) {
+				if (newChatId && !comparisonEnabled && !hasAssistantOutput(message)) {
 					try {
 						await deleteChat.mutateAsync({
 							params: { path: { id: newChatId } },
