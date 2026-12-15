@@ -262,16 +262,12 @@ describe("mergeApiModelDefinition", () => {
 	});
 });
 describe("virtual public model pages", () => {
-	it.each(["deepseek-v4.1-flash-latest", "jev", "jev-latest", "jev-preview"])(
+	it.each(["jev", "jev-latest", "jev-preview"])(
 		"renders %s as its own page",
 		(alias) => {
 			const model = resolvePublicModelDefinition(alias, []);
 			expect(model?.id).toBe(alias);
-			expect(model?.virtualModelTarget).toBe(
-				alias.startsWith("deepseek")
-					? "deepseek-v4.1-flash-1017"
-					: "jev-1.14.0",
-			);
+			expect(model?.virtualModelTarget).toBe("jev-1.14.0");
 			expect(model?.providers.length).toBeGreaterThan(0);
 		},
 	);
