@@ -5,6 +5,7 @@ import { db, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { extractSseEventData } from "./chat/tools/extract-sse-event-data.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { buildAwsEventStreamMessage } from "./test-utils/mock-openai-server.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
@@ -121,6 +122,167 @@ describe("streaming tool-call accumulation", () => {
 			organizationId: "org-id",
 		});
 	}
+
+	it.each([
+		["compact data fields", "data:", "\n"],
+		["CR-only lines", "data: ", "\r"],
+		["CRLF lines", "data: ", "\r\n"],
+	])("delivers provider deltas with %s", async (_, prefix, newline) => {
+		await addProviderKey("openai");
+		const payloads = [
+			openAiChunk({ content: "first-token" }),
+			openAiChunk({ content: "second-token" }, "stop"),
+			OPENAI_USAGE_CHUNK,
+		].map((chunk) => JSON.stringify(chunk));
+		mockUpstream("text/event-stream", () =>
+			[...payloads, "[DONE]"]
+				.map((data) => prefix + data + newline + newline)
+				.join(""),
+		);
+		const sse = await streamChat("openai/gpt-4o-mini");
+		const data = extractSseEventData(sse);
+		expect(data.pop()).toBe("[DONE]");
+		const tokens = data.map(
+			(event) => JSON.parse(event).choices?.[0]?.delta?.content,
+		);
+		expect(tokens.filter(Boolean)).toEqual(["first-token", "second-token"]);
+	});
+
+	it.each(["multiline JSON", "comments after DONE"])(
+		"keeps content and cost for %s",
+		async (kind) => {
+			await addProviderKey("openai");
+			const chunk = openAiChunk({ content: "nested-token" }, "stop");
+			const body = openAiSse([chunk, OPENAI_USAGE_CHUNK]);
+			mockUpstream("text/event-stream", () =>
+				kind === "multiline JSON"
+					? body
+							.replaceAll('"choices":', '"choices":\n: ping\ndata:')
+							.replace('"usage":', '"usage":\ndata: ')
+					: body.replace(
+							"data: [DONE]\n\n",
+							"data:[DONE]\n\n:ping\n\ndata:\n\n",
+						),
+			);
+			const events = extractSseEventData(
+				await streamChat("openai/gpt-4o-mini"),
+			);
+			expect(
+				events.filter((event) => event.includes("nested-token")),
+			).toHaveLength(1);
+			expect(events.filter((event) => event === "[DONE]")).toHaveLength(1);
+			const [log] = await waitForLogs(1);
+			expect(log.hasError).toBe(false);
+			expect(Number(log.completionTokens)).toBe(8);
+			expect(Number(log.cost)).toBeGreaterThan(0);
+		},
+	);
+
+	it("preserves content and usage when a read ends on a JSON-shaped comment", async () => {
+		await addProviderKey("openai");
+		const encoder = new TextEncoder();
+		const body = openAiSse([
+			openAiChunk({ content: "kept" }, "stop"),
+			OPENAI_USAGE_CHUNK,
+		]);
+		const split = body.indexOf('"choices":') + '"choices"'.length;
+		mockUpstream(
+			"text/event-stream",
+			() =>
+				new ReadableStream({
+					start(controller) {
+						controller.enqueue(
+							encoder.encode(body.slice(0, split) + "\n: []}\n"),
+						);
+						controller.enqueue(encoder.encode("data:" + body.slice(split)));
+						controller.close();
+					},
+				}),
+		);
+		const events = extractSseEventData(await streamChat("openai/gpt-4o-mini"));
+		expect(events.filter((event) => event.includes("kept"))).toHaveLength(1);
+		expect(events.at(-1)).toBe("[DONE]");
+		const [log] = await waitForLogs(1);
+		expect(log.hasError).toBe(false);
+		expect(Number(log.completionTokens)).toBe(8);
+		expect(Number(log.cost)).toBeGreaterThan(0);
+	});
+
+	it("delivers a complete raw multiline chunk at EOF without a blank separator", async () => {
+		await addProviderKey("openai");
+		const chunk = openAiChunk({ content: "last token" }, "stop");
+		mockUpstream(
+			"text/event-stream",
+			() =>
+				"data: " +
+				JSON.stringify({ ...chunk, usage: OPENAI_USAGE_CHUNK.usage }, null, 2),
+		);
+		const events = extractSseEventData(await streamChat("openai/gpt-4o-mini"));
+		expect(events.some((event) => event.includes("last token"))).toBe(true);
+		expect(
+			events.some((event) => event.includes('"finish_reason":"stop"')),
+		).toBe(true);
+		const [log] = await waitForLogs(1);
+		expect(log.hasError).toBe(false);
+		expect(Number(log.completionTokens)).toBe(8);
+		expect(Number(log.cost)).toBeGreaterThan(0);
+	});
+
+	it("keeps usage billable when the provider sends an empty data keepalive", async () => {
+		await addProviderKey("openai");
+		mockUpstream(
+			"text/event-stream",
+			() =>
+				"data:\n\n" +
+				openAiSse([
+					openAiChunk({ content: "hello" }, "stop"),
+					OPENAI_USAGE_CHUNK,
+				]),
+		);
+		const events = extractSseEventData(await streamChat("openai/gpt-4o-mini"));
+		expect(events.at(-1)).toBe("[DONE]");
+		const [log] = await waitForLogs(1);
+		expect(log.hasError).toBe(false);
+		expect(Number(log.cost)).toBeGreaterThan(0);
+	});
+
+	it("discards complete keepalive chunks before checking the next buffer size", async () => {
+		await addProviderKey("openai");
+		vi.stubEnv("MAX_STREAMING_BUFFER_MB", "0.001");
+		try {
+			const encoder = new TextEncoder();
+			mockUpstream(
+				"text/event-stream",
+				() =>
+					new ReadableStream({
+						start(controller) {
+							const keepalive = encoder.encode("data:\n\n".repeat(80));
+							for (let i = 0; i < 4; i++) {
+								controller.enqueue(keepalive);
+							}
+							controller.enqueue(
+								encoder.encode(
+									openAiSse([
+										openAiChunk({ content: "still here" }, "stop"),
+										OPENAI_USAGE_CHUNK,
+									]),
+								),
+							);
+							controller.close();
+						},
+					}),
+			);
+			const events = extractSseEventData(
+				await streamChat("openai/gpt-4o-mini"),
+			);
+			expect(events.some((event) => event.includes("still here"))).toBe(true);
+			const [log] = await waitForLogs(1);
+			expect(log.hasError).toBe(false);
+			expect(Number(log.cost)).toBeGreaterThan(0);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
 
 	it("logs one OpenAI tool call with arguments joined across deltas", async () => {
 		await addProviderKey("openai");

@@ -221,7 +221,7 @@ Use the tool for current model IDs, capabilities, and pricing, or browse the [li
 
 ## Setup
 
-<Tabs items={["Claude Code", "Codex", "Cursor", "Other MCP Clients"]}>
+<Tabs items={["Claude Code", "Codex", "Grok Build", "Other MCP Clients"]}>
   <Tab value="Claude Code">
     <Steps>
     <Step>
@@ -332,7 +332,7 @@ Use the tool for current model IDs, capabilities, and pricing, or browse the [li
 
   </Tab>
 
-  <Tab value="Cursor">
+  <Tab value="Grok Build">
     <Steps>
     <Step>
     ### Get Your API Key
@@ -344,9 +344,11 @@ Use the tool for current model IDs, capabilities, and pricing, or browse the [li
     </Step>
 
     <Step>
-    ### Configure Cursor
+    <span id="configure-cursor" />
 
-    Add the following to your Cursor MCP configuration file (`~/.cursor/mcp.json`):
+    ### Configure Grok Build
+
+    The desktop app still uses `~/.cursor/mcp.json` for global MCP settings. Add this server to `mcpServers`:
 
     ```json
     {
@@ -361,11 +363,7 @@ Use the tool for current model IDs, capabilities, and pricing, or browse the [li
     }
     ```
 
-    Or open the Command Palette (`Cmd/Ctrl + Shift + P`), search for **"Cursor Settings"**, then go to **Tools & Integrations** > **Add Custom MCP** and paste the configuration above.
-
-    <Callout type="info">
-      Cursor v0.48.0+ is required for Streamable HTTP MCP support.
-    </Callout>
+    Restart the desktop app and check that the server appears in your MCP settings. For project-only configuration, use `.cursor/mcp.json` and keep secrets out of version control. See [Grok Build MCP configuration](https://docs.grok.com/build/agents-window/mcp).
 
     </Step>
 

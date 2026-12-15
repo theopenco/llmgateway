@@ -2081,7 +2081,7 @@ description: Review code changes against the team's standards.
 			targets: [
 				{ label: "Codex", status: "active", note: "continues" },
 				{ label: "OpenCode", status: "active", note: "continues" },
-				{ label: "Cursor", status: "active", note: "continues" },
+				{ label: "Grok Build", status: "active", note: "continues" },
 			],
 			caption: "Switch agents, keep the context",
 		},

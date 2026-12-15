@@ -720,7 +720,7 @@ export function SharedSessions({ projectId }: { projectId: string }) {
 					<EnterpriseFeatureCard
 						description="Shared sessions are available on the Enterprise plan"
 						features={[
-							"Sessions from Claude Code, Codex, OpenCode, Cursor and other coding agents in one place",
+							"Sessions from Claude Code, Codex, OpenCode, Grok Build and other coding agents in one place",
 							"A new session starts with the developer's earlier ones, whatever agent ran them",
 							"Share per developer or across the whole project",
 							"MCP tools for agents to look sessions up on demand",

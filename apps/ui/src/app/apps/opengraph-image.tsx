@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Apps";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Built with LLM Gateway";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Apps",
-		title: "Apps Using LLM Gateway",
-		subtitle:
-			"Coding agents and tools ranked by real token volume — Claude Code, Cursor, Cline, OpenCode, Aider, and more.",
+	return socialCard({
+		eyebrow: "App showcase",
+		title: "Built with",
+		accent: "LLM Gateway",
+		art: "create",
 	});
 }

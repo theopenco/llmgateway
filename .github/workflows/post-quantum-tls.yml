@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - scripts/check-post-quantum-tls.mjs
+      - packages/actions/src/provider-default-base-urls.ts
       - .github/workflows/post-quantum-tls.yml
       - .tool-versions
 

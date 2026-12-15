@@ -41,9 +41,8 @@ export const metadata: Metadata = {
 		type: "article",
 		publishedTime: published,
 		url,
-		images: [{ url: image, width: 1536, height: 1024 }],
 	},
-	twitter: { card: "summary_large_image", title, description, images: [image] },
+	twitter: { card: "summary_large_image", title, description },
 };
 
 const SKY = { light: "#0284c7", dark: "#38bdf8" };
@@ -509,6 +508,7 @@ export default function StateOfAi2026Page() {
 			name: title,
 			description,
 			url,
+			license: "https://llmgateway.io/legal/terms",
 			temporalCoverage: "2025-12-01/2026-11-30",
 			datePublished: published,
 			isAccessibleForFree: true,

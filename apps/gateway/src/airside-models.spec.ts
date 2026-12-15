@@ -1,6 +1,14 @@
 import { createServer, type Server } from "node:http";
 
-import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
+import {
+	afterAll,
+	beforeAll,
+	describe,
+	expect,
+	test,
+	vi,
+	onTestFinished,
+} from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import {
@@ -1346,6 +1354,13 @@ describe("airside-listed models", () => {
 		// A provider-pinned request only settles Airside ownership for the
 		// pinned pair. When routing moves it to a sibling provider whose pair
 		// is Airside-owned, the served request is billed at the filed prices.
+		// The DeepInfra mapping deactivates on 2026-12-15; pin the clock to
+		// when it still served.
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
 		const token = "airside-fallback-token";
 		captured = [];
 		await clearCache();

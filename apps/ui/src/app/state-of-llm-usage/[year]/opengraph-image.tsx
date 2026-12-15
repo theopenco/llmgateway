@@ -1,11 +1,12 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
 import { usageReportYears } from "@/lib/usage-report";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "State of LLM Usage — LLM Gateway";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-// Satori cannot run at request time in production; prerender every year.
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Annual report";
 export const dynamicParams = false;
 
 export function generateStaticParams() {
@@ -18,10 +19,10 @@ export default async function StateOfLlmUsageOgImage({
 	params: Promise<{ year: string }>;
 }) {
 	const { year } = await params;
-	return ogImage({
+	return await socialCard({
 		eyebrow: "Annual report",
-		title: `State of LLM Usage ${year}`,
-		subtitle:
-			"Which models, labs and providers carried production traffic, measured from real token volume on LLM Gateway.",
+		title: "State of LLM usage",
+		accent: year,
+		art: "release",
 	});
 }

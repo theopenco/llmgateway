@@ -5,6 +5,7 @@ import { HeroRSC } from "@/components/landing/hero-rsc";
 import { ProvidersGrid } from "@/components/providers/providers-grid";
 import { JsonLd } from "@/components/seo/json-ld";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { socialCardImages } from "@/lib/og";
 import {
 	activeModelCounts,
 	countApiModelsByProvider,
@@ -158,6 +159,7 @@ export async function generateMetadata({
 	const { countryProviders } = await loadCountryProviders(country.code);
 	const description = `Browse ${countryProviders.length} AI providers headquartered in ${country.name} — access their models through LLM Gateway's OpenAI-compatible API with automatic fallback, caching, and cost analytics.`;
 	const canonical = `/providers/country/${country.code.toLowerCase()}`;
+	const images = socialCardImages(canonical, `AI providers in ${country.name}`);
 
 	return {
 		title: `AI Providers in ${country.name}`,
@@ -168,9 +170,11 @@ export async function generateMetadata({
 			description,
 			type: "website",
 			url: `https://llmgateway.io${canonical}`,
+			images,
 		},
 		twitter: {
 			card: "summary_large_image",
+			images,
 			title: `AI Providers in ${country.name} | LLM Gateway`,
 			description,
 		},

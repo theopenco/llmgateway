@@ -17,7 +17,6 @@ import {
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -46,6 +45,8 @@ import {
 } from "@/lib/google-tag";
 import { useStripe } from "@/lib/stripe";
 import { cn } from "@/lib/utils";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import { usePlans } from "./plans";
 import {
