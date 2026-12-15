@@ -90,6 +90,13 @@ function membership(page: Page) {
 	return page.getByRole("link", { name: /membership/ });
 }
 
+function failOrganizationList(page: Page) {
+	return page.route(
+		(url) => url.pathname === "/orgs",
+		(route) => route.fulfill({ status: 503, json: { message: "Unavailable" } }),
+	);
+}
+
 function isPromptSave(request: Request) {
 	return (
 		request.method() === "POST" &&
@@ -322,18 +329,50 @@ test("browser history leaves a reply running in the background", async ({
 	await expect(log.getByText(answer)).toBeVisible();
 });
 
-test("an unavailable change feed still refreshes the membership balance", async ({
+for (const body of ["JSON", "empty"]) {
+	test(`the change feed backs off and refreshes the balance on a 503 (${body} body)`, async ({
+		page,
+	}) => {
+		await page.clock.install();
+		const down = Promise.withResolvers<null>();
+		let attempts = 0;
+		await page.route("**/orgs/*/credit-changes?*", async (route) => {
+			attempts++;
+			await down.promise;
+			await route.fulfill({
+				status: 503,
+				...(body === "empty"
+					? { body: "", headers: { "content-length": "0" } }
+					: { json: { message: "Unavailable" } }),
+			});
+		});
+		await page.reload();
+		await expect(membership(page)).toContainText("$60.00 of $60.00 left");
+		creditsLeft = "55.50";
+		down.resolve(null);
+		await expect(membership(page)).toContainText("$55.50 of $60.00 left");
+		const count = attempts;
+		await page.clock.fastForward(5_000);
+		expect(attempts).toBe(count);
+		creditsLeft = "54.50";
+		await page.clock.fastForward(30_000);
+		await expect(membership(page)).toContainText("$54.50 of $60.00 left");
+	});
+}
+
+test("membership updates even when the organization list is unavailable", async ({
 	page,
 }) => {
-	const down = Promise.withResolvers<null>();
+	await failOrganizationList(page);
+	const charge = Promise.withResolvers<null>();
 	await page.route("**/orgs/*/credit-changes?*", async (route) => {
-		await down.promise;
-		await route.fulfill({ status: 503, json: { message: "Unavailable" } });
+		await charge.promise;
+		await route.fulfill({ json: { changed: true } });
 	});
 	await page.reload();
 	await expect(membership(page)).toContainText("$60.00 of $60.00 left");
 	creditsLeft = "55.50";
-	down.resolve(null);
+	charge.resolve(null);
 	await expect(membership(page)).toContainText("$55.50 of $60.00 left");
 });
 
@@ -522,6 +561,24 @@ async function billOrganization(page: Page) {
 	);
 	return billed;
 }
+
+test("the server-rendered organization balance stays live after its initial lookup fails", async ({
+	page,
+}) => {
+	await failOrganizationList(page);
+	const change = Promise.withResolvers<null>();
+	await page.route("**/orgs/test-org-id/credit-changes?*", async (route) => {
+		await change.promise;
+		await route.fulfill({ json: { changed: true } });
+	});
+	await page.goto("/?orgId=test-org-id");
+	const balance = page.getByRole("button", { name: /^Credits/ });
+	await expect(balance).toBeVisible();
+	const billed = await billOrganization(page);
+	billed.credits = "6.25";
+	change.resolve(null);
+	await expect(balance).toContainText("$6.25");
+});
 
 test("an organization's balance follows usage without a reload", async ({
 	page,

@@ -50,7 +50,7 @@ export function CreditsDisplay({
 	const showsBalance = isChatPlanOrg || isOrganizationAdmin(organization?.role);
 	const planQuery = useQuery({
 		...api.queryOptions("get", "/chat-plans/status"),
-		enabled: Boolean(organization) && isChatPlanOrg,
+		enabled: isChatPlanOrg,
 		staleTime: BALANCE_STALE_MS,
 		refetchOnWindowFocus: "always",
 	});
@@ -63,19 +63,17 @@ export function CreditsDisplay({
 			params: { query: { includeChat: "true" } },
 		}),
 		enabled: Boolean(organization) && showsBalance,
+		retryOnMount: false,
 		staleTime: BALANCE_STALE_MS,
 		refetchOnWindowFocus: "always",
 	});
-	const currentOrg = orgsQuery.data?.organizations.find(
-		(org) => org.id === organization?.id,
-	);
+	const currentOrg = orgsQuery.data
+		? orgsQuery.data.organizations.find((org) => org.id === organization?.id)
+		: organization;
 	const credits = currentOrg?.credits ?? organization?.credits;
+	const balanceOrgId = isChatPlanOrg ? plan?.organizationId : currentOrg?.id;
 	useCreditChanges(
-		showsBalance && organization
-			? isChatPlanOrg
-				? plan?.organizationId
-				: currentOrg?.id
-			: null,
+		showsBalance ? balanceOrgId : null,
 		isChatPlanOrg ? plan?.organizationUpdatedAt : currentOrg?.updatedAt,
 		isChatPlanOrg ? "/chat-plans/status" : "/orgs",
 	);
