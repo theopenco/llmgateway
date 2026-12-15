@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+	claimReplies,
 	createLoungeSession,
 	discardReplies,
 	discardReply,
@@ -182,13 +183,18 @@ describe("lounge sessions", () => {
 	});
 
 	it("become resumable once the user who asked is known", () => {
-		const session = createLoungeSession();
-		session.track({ chatId: "chat-early", isNewChat: false });
+		const early = createLoungeSession();
+		const other = createLoungeSession();
+		early.track({ chatId: "chat-early", isNewChat: false });
+		other.track({ chatId: "chat-other", isNewChat: false }, "user-b");
 		expect(findLiveReply("chat-early", userId)).toBeUndefined();
+		expect(findLiveReply("chat-early", undefined)).toBeUndefined();
 
-		session.own(userId);
-		expect(findLiveReply("chat-early", userId)).toBe(session);
-		session.track(null);
+		claimReplies(userId);
+		expect(findLiveReply("chat-early", userId)).toBe(early);
+		expect(findLiveReply("chat-other", userId)).toBeUndefined();
+		early.track(null);
+		other.track(null);
 	});
 
 	it("stop comparison replies with their deleted parent", () => {

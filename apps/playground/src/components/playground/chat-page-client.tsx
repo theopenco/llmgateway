@@ -55,6 +55,7 @@ import { getModelImageConfig } from "@/lib/image-gen";
 import { parseImageFile } from "@/lib/image-utils";
 import { rememberChat } from "@/lib/last-chat";
 import {
+	claimReplies,
 	createLoungeSession,
 	discardReply,
 	findLiveReply,
@@ -555,13 +556,13 @@ function useLoungeChat({
 		return () => end(panel);
 	}, [session, begin, end, panel]);
 
-	// Who is signed in can load after a send began: its reply is resumable
-	// from then on.
+	// Who is signed in can load after a send began, even one whose view is
+	// gone: its reply is resumable from then on.
 	useEffect(() => {
 		if (userId) {
-			session.own(userId);
+			claimReplies(userId);
 		}
-	}, [session, userId]);
+	}, [userId]);
 
 	const trackReply = useCallback(
 		(id: string | null, isNewChat = false, parentChatId?: string | null) =>
@@ -1193,8 +1194,14 @@ export default function ChatPageClient({
 							? [part.approval.id]
 							: [],
 					) ?? [];
+			const chatId = chatIdRef.current;
+			const live = startSend();
 			await addToolApprovalResponse({ id, approved });
 			answeredApprovals.current.add(id);
+			// Left while the answer was recorded: no continuation is owed here.
+			if (!live() || chatIdRef.current !== chatId) {
+				return;
+			}
 			if (
 				pendingIds.some(
 					(pendingId) =>
@@ -1211,11 +1218,12 @@ export default function ChatPageClient({
 			for (const pendingId of [...pendingIds, id]) {
 				continuedApprovals.current.add(pendingId);
 			}
-			trackReply(chatIdRef.current);
+			trackReply(chatId);
 			await sendMessage(undefined, buildRequestOptions(false));
 		},
 		[
 			addToolApprovalResponse,
+			startSend,
 			beginTurn,
 			trackReply,
 			sendMessage,
@@ -1867,7 +1875,9 @@ export default function ChatPageClient({
 						savedUserMessage = savedMessage.message;
 					} catch (retryError) {
 						const retryErrorMessage = getErrorMessage(retryError);
-						setError(retryErrorMessage);
+						if (wanted()) {
+							setError(retryErrorMessage);
+						}
 						toast.error(retryErrorMessage);
 						setIsLoading(false);
 						return undefined;
@@ -1883,7 +1893,10 @@ export default function ChatPageClient({
 					return undefined;
 				} else {
 					const errorMessage = getErrorMessage(error);
-					setError(errorMessage);
+					// The chat open now did not fail: the toast alone reports it.
+					if (wanted()) {
+						setError(errorMessage);
+					}
 					toast.error(errorMessage);
 
 					// If it was a new chat and we failed to add the first message, delete the chat

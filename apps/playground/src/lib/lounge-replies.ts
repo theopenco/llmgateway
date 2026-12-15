@@ -55,10 +55,11 @@ export interface LoungeSession {
 
 // Sessions that owe a reply, by chat id. They live outside React so a reply
 // keeps generating after its page unmounts, and the page that reopens the chat
-// can show it again.
+// can show it again. A reply sent before the signed-in user loaded has no
+// owner until claimReplies names one.
 const replies = new Map<
 	string,
-	{ session: LoungeSession; userId: string; parentChatId?: string }
+	{ session: LoungeSession; userId?: string; parentChatId?: string }
 >();
 // Sessions from a request until its reply is saved, a temporary chat's
 // included.
@@ -71,7 +72,7 @@ export function createLoungeSession(): LoungeSession {
 	let owner: string | undefined;
 	let stops = 0;
 	const register = () => {
-		if (reply && owner) {
+		if (reply) {
 			replies.set(reply.chatId, {
 				session,
 				userId: owner,
@@ -146,7 +147,19 @@ export function findLiveReply(
 	userId: string | null | undefined,
 ): LoungeSession | undefined {
 	const live = chatId ? replies.get(chatId) : undefined;
-	return live && live.userId === userId ? live.session : undefined;
+	return live && userId && live.userId === userId ? live.session : undefined;
+}
+
+/**
+ * Names the signed-in user as the owner of the replies sent in this tab before
+ * they loaded, whichever view sent them.
+ */
+export function claimReplies(userId: string) {
+	replies.forEach((live) => {
+		if (!live.userId) {
+			live.session.own(userId);
+		}
+	});
 }
 
 function discard(session: LoungeSession) {
