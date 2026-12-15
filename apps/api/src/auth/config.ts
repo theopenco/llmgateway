@@ -432,7 +432,9 @@ export async function recordAccountCreationForIp(
 		)) as [number, number];
 		return {
 			allowed: count <= limit,
-			retryAfterSeconds: ttl > 0 ? ttl : windowSeconds,
+			// TTL rounds to 0 in a window's last half second; the script
+			// always leaves an expiry, so that means "almost over".
+			retryAfterSeconds: Math.max(ttl, 1),
 		};
 	} catch (error) {
 		logger.error(
