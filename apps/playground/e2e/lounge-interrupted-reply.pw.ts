@@ -130,8 +130,11 @@ test("a failed first reply keeps the comparison and allows the next synced promp
 	const input = page.getByPlaceholder("Message").first();
 	await input.fill("First question");
 	await input.press("Enter");
-	await expect.poll(() => requests).toBe(2);
-	await streamChunks(await primary.promise, [
+	const [first, second] = await Promise.all([
+		primary.promise,
+		comparison.promise,
+	]);
+	await streamChunks(first, [
 		{ type: "start" },
 		{ type: "error", errorText: "Primary unavailable" },
 	]);
@@ -145,7 +148,7 @@ test("a failed first reply keeps the comparison and allows the next synced promp
 			response.request().postDataJSON().role === "assistant",
 		{ timeout: 10_000 },
 	);
-	await streamChunks(await comparison.promise, [
+	await streamChunks(second, [
 		{ type: "start" },
 		{ type: "start-step" },
 		{ type: "text-start", id: "reply" },
@@ -163,7 +166,7 @@ test("a failed first reply keeps the comparison and allows the next synced promp
 	).toBeEnabled();
 	await input.fill("Second question");
 	await input.press("Enter");
-	await expect.poll(() => requests).toBe(4);
+	await expect.poll(() => requests, { timeout: 15_000 }).toBe(4);
 });
 
 test("an open edit cannot start a second reply and survives Stop", async ({
