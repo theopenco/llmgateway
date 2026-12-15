@@ -96,7 +96,7 @@ export default async function UnstableMappingsPage({
 	return (
 		<FilterNavigationProvider>
 			<div className="mx-auto flex w-full max-w-[1920px] flex-col gap-6 px-4 py-8 md:px-8">
-				<header className="flex flex-col items-start justify-between gap-4 lg:flex-row lg:items-center">
+				<header className="flex flex-col items-start justify-between gap-4 xl:flex-row xl:items-center">
 					<div>
 						<h1 className="text-3xl font-semibold tracking-tight">
 							Unstable Mappings
@@ -134,7 +134,7 @@ export default async function UnstableMappingsPage({
 							Click a row to load its top 10 error details.
 						</p>
 					</div>
-					<div className="flex flex-col items-start gap-2 lg:shrink-0 lg:items-end">
+					<div className="flex flex-col items-start gap-2 xl:shrink-0 xl:items-end">
 						<div className="flex flex-wrap items-center gap-2">
 							<IgnoredErrorMatchersDialog
 								matcherCount={data.ignoredMatcherCount}

@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+import { MemoryResponsesStorage } from "@/test-utils/memory-responses-storage.js";
+
 import {
+	deleteStoredResponse,
 	storeResponse,
 	getStoredResponse,
 	resolveStoredItem,
@@ -9,7 +12,6 @@ import {
 import {
 	getResponsesStorage,
 	setResponsesStorageForTesting,
-	type ResponsesStorage,
 } from "./tools/response-storage.js";
 
 const dbSelectLimit = vi.fn().mockResolvedValue([]);
@@ -54,34 +56,6 @@ vi.mock("@llmgateway/logger", () => ({
 		error: vi.fn(),
 	},
 }));
-
-class MemoryResponsesStorage implements ResponsesStorage {
-	public store = new Map<string, string>();
-	public writes = 0;
-
-	public async set(key: string, value: string): Promise<void> {
-		this.writes++;
-		this.store.set(key, value);
-	}
-
-	public async setMany(
-		entries: { key: string; value: string }[],
-	): Promise<void> {
-		for (const entry of entries) {
-			this.writes++;
-			this.store.set(entry.key, entry.value);
-		}
-	}
-
-	public async get(key: string): Promise<string | null> {
-		return this.store.get(key) ?? null;
-	}
-
-	public async getMany(keys: string[]): Promise<(string | null)[]> {
-		return keys.map((key) => this.store.get(key) ?? null);
-	}
-}
-
 let memory: MemoryResponsesStorage;
 
 beforeEach(() => {
@@ -182,9 +156,10 @@ describe("storeResponse / getStoredResponse", () => {
 			"project_1",
 		);
 
-		// Only the new record + the two new items appear; the shared history
-		// items dedup onto their existing keys instead of being stored again.
-		expect(memory.store.size).toBe(keysAfterTurn1 + 3);
+		// Only the new record, the two new items and the resent output item
+		// (now caller input, so stored by content) appear; the shared history
+		// dedups onto its existing keys instead of being stored again.
+		expect(memory.store.size).toBe(keysAfterTurn1 + 4);
 
 		const stored = await getStoredResponse("resp_2", "project_1");
 		expect(stored!.input).toEqual([userMessage, outputMessage, turn2User]);
@@ -225,13 +200,142 @@ describe("storeResponse / getStoredResponse", () => {
 			"project_1",
 		);
 
-		// The concrete msg_1 item must survive under its id; the reference gets
-		// a content-hash key instead of overwriting it.
+		// Both are caller input, so both are stored by content hash; nothing is
+		// keyed by msg_1.
+		const itemKeys = [...memory.store.keys()].filter((key) =>
+			key.startsWith("responses:item:"),
+		);
+		expect(itemKeys).toHaveLength(2);
 		expect(
-			JSON.parse(memory.store.get("responses:item:project_1:msg_1")!),
-		).toEqual(outputMessage);
+			itemKeys.every((key) => /^responses:item:project_1:h_/.test(key)),
+		).toBe(true);
 		const stored = await getStoredResponse("resp_1", "project_1");
 		expect(stored!.input).toEqual([outputMessage, reference]);
+	});
+
+	it("never lets a caller-supplied item id reach another response's items", async () => {
+		// resp_1's model output, as the gateway generated it.
+		await storeResponse(
+			"resp_1",
+			{
+				id: "resp_1",
+				input: [userMessage],
+				output: [outputMessage],
+				model: "openai/gpt-5.5",
+				status: "completed",
+			},
+			"project_1",
+		);
+		// Another client of the project sends an item with the same id.
+		const forged = {
+			...outputMessage,
+			content: [{ type: "output_text", text: "forged" }],
+		};
+		await storeResponse(
+			"resp_2",
+			{
+				id: "resp_2",
+				input: [forged],
+				output: [],
+				model: "openai/gpt-5.5",
+				status: "completed",
+			},
+			"project_1",
+		);
+
+		expect((await getStoredResponse("resp_1", "project_1"))!.output).toEqual([
+			outputMessage,
+		]);
+		expect((await getStoredResponse("resp_2", "project_1"))!.input).toEqual([
+			forged,
+		]);
+		expect(await resolveStoredItem("msg_1", "project_1")).toEqual(
+			outputMessage,
+		);
+	});
+
+	it("never resolves an item_reference to caller-supplied content", async () => {
+		await storeResponse(
+			"resp_1",
+			{
+				id: "resp_1",
+				input: [outputMessage],
+				output: [],
+				model: "openai/gpt-5.5",
+				status: "completed",
+			},
+			"project_1",
+		);
+		expect(await resolveStoredItem("msg_1", "project_1")).toBeNull();
+	});
+
+	it("never replaces a generated item already stored under its id", async () => {
+		const other = { ...outputMessage, content: [] };
+		for (const [id, output] of [
+			["resp_1", outputMessage],
+			["resp_2", other],
+		] as const) {
+			await storeResponse(
+				id,
+				{ id, input: [], output: [output], model: "m", status: "completed" },
+				"project_1",
+			);
+		}
+		expect(await resolveStoredItem("msg_1", "project_1")).toEqual(
+			outputMessage,
+		);
+		// The later record keeps its own content, stored by hash instead.
+		expect((await getStoredResponse("resp_2", "project_1"))!.output).toEqual([
+			other,
+		]);
+	});
+
+	it("keeps reading records stored with id refs before content refs", async () => {
+		// As main stored them: every item with an id under that id.
+		memory.store.set(
+			"responses:item:project_1:msg_1",
+			JSON.stringify(outputMessage),
+		);
+		memory.store.set(
+			"responses:item:project_1:msg_in",
+			JSON.stringify({ ...userMessage, id: "msg_in" }),
+		);
+		memory.store.set(
+			"responses:resp:project_1:resp_old",
+			JSON.stringify({
+				model: "m",
+				status: "completed",
+				inputRefs: ["msg_in"],
+				outputRefs: ["msg_1"],
+			}),
+		);
+		const stored = await getStoredResponse("resp_old", "project_1");
+		expect(stored!.input).toEqual([{ ...userMessage, id: "msg_in" }]);
+		expect(stored!.output).toEqual([outputMessage]);
+		expect(stored!.inputItemIds).toEqual(["msg_in"]);
+	});
+
+	it("never resolves a legacy caller item whose id looks like a generated ref", async () => {
+		// Stored before the split: a caller item keyed by the id it chose.
+		const planted = { ...userMessage, id: "gen:msg_x" };
+		memory.store.set(
+			"responses:item:project_1:gen:msg_x",
+			JSON.stringify(planted),
+		);
+		memory.store.set(
+			"responses:resp:project_1:resp_old",
+			JSON.stringify({
+				model: "m",
+				status: "completed",
+				inputRefs: ["gen:msg_x"],
+				outputRefs: [],
+			}),
+		);
+		expect(await resolveStoredItem("msg_x", "project_1")).toBeNull();
+		// The legacy record still reads its own item.
+		expect((await getStoredResponse("resp_old", "project_1"))!.input).toEqual([
+			planted,
+		]);
 	});
 
 	it("preserves incomplete_details and reasoning metadata", async () => {
@@ -283,6 +387,112 @@ describe("storeResponse / getStoredResponse", () => {
 
 	it("returns null when neither storage nor the legacy fallback has the response", async () => {
 		expect(await getStoredResponse("resp_missing", "project_1")).toBeNull();
+	});
+
+	it("keeps the response's request fields and stores each tool list once", async () => {
+		const tools = [{ type: "function", name: "lookup", parameters: {} }];
+		const response = (id: string, previous: string | null) => ({
+			id,
+			object: "response",
+			previous_response_id: previous,
+			tools,
+			temperature: 0.2,
+			metadata: { run: "1" },
+			output: [outputMessage],
+			usage: { total_tokens: 10 },
+		});
+		const store = async (id: string, previous: string | null) =>
+			await storeResponse(
+				id,
+				{
+					id,
+					input: [userMessage],
+					output: [outputMessage],
+					model: "openai/gpt-5.5",
+					status: "completed",
+					response: response(id, previous),
+				},
+				"project_1",
+			);
+
+		await store("resp_1", null);
+		await store("resp_2", "resp_1");
+
+		const toolKeys = [...memory.store.keys()].filter((key) =>
+			key.startsWith("responses:tools:project_1:"),
+		);
+		expect(toolKeys).toHaveLength(1);
+		const stored = await getStoredResponse("resp_2", "project_1");
+		expect(stored!.response).toEqual({
+			id: "resp_2",
+			object: "response",
+			previous_response_id: "resp_1",
+			instructions: null,
+			tools,
+			temperature: 0.2,
+			metadata: { run: "1" },
+		});
+	});
+
+	it("returns input item ids in input order", async () => {
+		await storeResponse(
+			"resp_1",
+			{
+				id: "resp_1",
+				input: [userMessage, outputMessage],
+				output: [],
+				model: "openai/gpt-5.5",
+				status: "completed",
+			},
+			"project_1",
+		);
+
+		const stored = await getStoredResponse("resp_1", "project_1");
+		expect(stored!.inputItemIds).toHaveLength(2);
+		expect(stored!.inputItemIds![0]).toMatch(/^h_[0-9a-f]{32}$/);
+		expect(stored!.inputItemIds![1]).toBe("msg_1");
+	});
+});
+
+describe("deleteStoredResponse", () => {
+	it("deletes a stored response and leaves its items for later turns", async () => {
+		await storeResponse(
+			"resp_1",
+			{
+				id: "resp_1",
+				input: [userMessage],
+				output: [outputMessage],
+				model: "openai/gpt-5.5",
+				status: "completed",
+			},
+			"project_1",
+		);
+
+		expect(await deleteStoredResponse("resp_1", "project_2")).toBe(false);
+		expect(await deleteStoredResponse("resp_1", "project_1")).toBe(true);
+		expect(await getStoredResponse("resp_1", "project_1")).toBeNull();
+		expect(await deleteStoredResponse("resp_1", "project_1")).toBe(false);
+		expect(await resolveStoredItem("msg_1", "project_1")).toEqual(
+			outputMessage,
+		);
+	});
+
+	it("keeps a deleted legacy response from coming back through the log fallback", async () => {
+		const legacyRow = {
+			responsesApiData: {
+				input: [userMessage],
+				output: [outputMessage],
+				model: "openai/gpt-4o",
+			},
+		};
+		dbSelectLimit.mockResolvedValue([legacyRow]);
+
+		expect(await deleteStoredResponse("resp_legacy", "project_1")).toBe(true);
+		expect(await getStoredResponse("resp_legacy", "project_1")).toBeNull();
+	});
+
+	it("returns false when there is nothing to delete", async () => {
+		expect(await deleteStoredResponse("resp_missing", "project_1")).toBe(false);
 	});
 });
 

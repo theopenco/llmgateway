@@ -84,6 +84,7 @@ export function getPolicyChips(
 		policy?.retentionPeriod === "0 days" ? "Zero data retention" : null,
 		policy?.soc2 ? `SOC 2 Type ${policy.soc2 === 2 ? "II" : "I"}` : null,
 		policy?.iso27001 ? "ISO 27001" : null,
+		policy?.hipaa ? "HIPAA" : null,
 		policy?.gdpr ? "GDPR" : null,
 	];
 	return labels

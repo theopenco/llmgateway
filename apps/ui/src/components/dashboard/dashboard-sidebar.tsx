@@ -199,6 +199,11 @@ export const PROJECT_SETTINGS = [
 		label: "Guardrails",
 		enterpriseFeature: "guardrails",
 	},
+	{
+		href: "settings/shared-sessions",
+		label: "Shared Sessions",
+		enterpriseFeature: "shared_sessions",
+	},
 ] as const;
 
 // Org-level nav items. Items with an `enterpriseFeature` show the enterprise
@@ -1099,7 +1104,7 @@ function UpgradeCTA({
 	}
 
 	return (
-		<div className="px-4 py-2 group-data-[collapsible=icon]:hidden">
+		<div className="px-4 py-2 group-data-[collapsible=icon]:hidden max-xl:[@media(max-height:800px)]:hidden">
 			<div className="rounded-lg bg-linear-to-r from-blue-500 to-purple-600 p-4 text-white">
 				<div className="flex items-start justify-between">
 					<div className="flex-1">

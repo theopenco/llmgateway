@@ -1,6 +1,6 @@
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
-import { getProviderHeaders } from "@llmgateway/actions";
+import { getProviderHeaders, isEuGatewayMode } from "@llmgateway/actions";
 import { logger } from "@llmgateway/logger";
 import {
 	SMART_ROUTING_EFFORTS,
@@ -384,6 +384,10 @@ export async function classifyRequest(
 	context: ClassifierRequestContext,
 	requestSignal?: AbortSignal,
 ): Promise<RequestClassification | null> {
+	// EU mode: prompts never leave the EU, and the classifier runs outside it.
+	if (isEuGatewayMode()) {
+		return null;
+	}
 	const startTime = Date.now();
 
 	const { system, conversation } = buildClassifierState(input.messages, {

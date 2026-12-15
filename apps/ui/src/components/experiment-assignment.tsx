@@ -16,6 +16,7 @@ export function ExperimentAssignment({
 }) {
 	return (
 		<script
+			data-key={experiment.key}
 			data-cookie={experiment.cookie}
 			data-attribute={experiment.attribute}
 			data-control={experiment.variants[0]}

@@ -8,10 +8,16 @@ import {
 } from "@/lib/account-deletion.js";
 import { isUserHighRisk } from "@/lib/account-risk.js";
 import {
+	countNonCompliantApiKeys,
+	MAX_API_KEY_LIFETIME_DAYS,
+	MIN_API_KEY_LIFETIME_DAYS,
+} from "@/lib/api-key-lifetime.js";
+import {
 	getOrganizationDeletionBlockers,
 	ORGANIZATION_DELETE_IDLE_DAYS,
 	ORGANIZATION_DELETE_MAX_CREDITS,
 } from "@/lib/organization-deletion.js";
+import { projectBudgetResponseFields } from "@/lib/project-budget.js";
 import { providerCompliancePolicySchema } from "@/lib/provider-compliance-policy.js";
 import {
 	getNetPaidTopUps,
@@ -23,6 +29,7 @@ import {
 	hasRefundAction,
 	refundFeedbackBodySchema,
 } from "@/lib/self-refund.js";
+import { proveAutoJoinDomain } from "@/lib/sso-auto-join-domain.js";
 import { assertSsoDomainsUnclaimed } from "@/lib/sso-domains.js";
 import {
 	getUserProjectIds,
@@ -51,6 +58,7 @@ import { isConfigurableDomain, normalizeDomain } from "@/utils/sso-domain.js";
 import {
 	isZeroDataRetentionEnabled,
 	zdrCachingConflictMessage,
+	zdrSharedSessionsConflictMessage,
 } from "@/utils/zdr-settings.js";
 
 import {
@@ -86,6 +94,8 @@ import {
 	CREDIT_TOP_UP_MAX_AMOUNT,
 	getBaseLimit,
 	getNextSpendTier,
+	getOrgInflightLimit,
+	getOrgMediaInflightLimit,
 	getOrgSpendTier,
 	getPlanClass,
 	isCappedOrg,
@@ -195,6 +205,8 @@ const organizationSchema = z
 		defaultDeveloperPeriodUsageDurationUnit: z
 			.enum(["hour", "day", "week", "month"])
 			.nullable(),
+		// Maximum API key lifetime in days; null = no limit.
+		maxApiKeyLifetimeDays: z.number().int().nullable(),
 		// The authenticated user's role in this org. Populated by GET /orgs so the
 		// dashboard can gate org-level UI (e.g. hide org nav from project-scoped
 		// "developer" members). Omitted by single-org endpoints.
@@ -227,6 +239,11 @@ const projectSchema = z.object({
 	endUserSupportEmail: z.string().nullable(),
 	endUserStatementDescriptorSuffix: z.string().nullable(),
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable(),
+	usageLimit: projectBudgetResponseFields.usageLimit,
+	periodUsageLimit: projectBudgetResponseFields.periodUsageLimit,
+	periodUsageDurationValue:
+		projectBudgetResponseFields.periodUsageDurationValue,
+	periodUsageDurationUnit: projectBudgetResponseFields.periodUsageDurationUnit,
 });
 
 // Names land in email subjects and headers, so control characters are refused.
@@ -270,6 +287,17 @@ const updateOrganizationSchema = z.object({
 	smartRoutingConfig: smartRoutingConfigInputSchema.nullable().optional(),
 	ssoAutoJoinDomain: z.string().max(253).nullable().optional(),
 	webSearchEngine: z.enum(GATEWAY_WEB_SEARCH_ENGINE_IDS).nullable().optional(),
+	maxApiKeyLifetimeDays: z
+		.number()
+		.int()
+		.min(MIN_API_KEY_LIFETIME_DAYS)
+		.max(MAX_API_KEY_LIFETIME_DAYS)
+		.nullable()
+		.optional()
+		.openapi({
+			description:
+				"Maximum API key lifetime in days. New keys default to and must expire within it; existing keys are left unchanged. Null removes the limit. Setting a value requires the access control enterprise feature.",
+		}),
 	autoTopUpEnabled: z.boolean().optional(),
 	autoTopUpThreshold: z.number().min(5).optional(),
 	autoTopUpAmount: z
@@ -688,6 +716,7 @@ organization.openapi(updateOrganization, async (c) => {
 		smartRoutingConfig,
 		ssoAutoJoinDomain,
 		webSearchEngine,
+		maxApiKeyLifetimeDays,
 		autoTopUpEnabled,
 		autoTopUpThreshold,
 		autoTopUpAmount,
@@ -893,11 +922,30 @@ organization.openapi(updateOrganization, async (c) => {
 				message: zdrCachingConflictMessage,
 			});
 		}
+		// Shared sessions store prompts and answers, like the response cache.
+		const [sharingProject] = await db
+			.select({ id: tables.project.id })
+			.from(tables.project)
+			.where(
+				and(
+					eq(tables.project.organizationId, id),
+					sql`${tables.project.status} is distinct from 'deleted'`,
+					sql`coalesce((${tables.project.sharedSessions}::jsonb ->> 'enabled')::boolean, false)`,
+				),
+			)
+			.limit(1);
+		if (sharingProject) {
+			throw new HTTPException(400, {
+				message: zdrSharedSessionsConflictMessage,
+			});
+		}
 	}
 
 	// Google SSO domain auto-join is an enterprise feature managed by owners and
-	// admins. The value is normalized and validated before storage.
+	// admins. The value is normalized and validated before storage, and must be
+	// a domain the org has proven it controls (proveAutoJoinDomain).
 	let normalizedSsoDomain: string | null | undefined;
+	let ssoAutoJoinVerifiedDomain: string | null = null;
 	if (ssoAutoJoinDomain !== undefined) {
 		if (
 			!hasOrganizationEnterpriseFeature(userOrganization.organization, "sso")
@@ -925,8 +973,34 @@ organization.openapi(updateOrganization, async (c) => {
 				});
 			}
 			await assertSsoDomainsUnclaimed([normalized], id);
+			ssoAutoJoinVerifiedDomain = await proveAutoJoinDomain(
+				{
+					id,
+					ssoAutoJoinDomain:
+						userOrganization.organization?.ssoAutoJoinDomain ?? null,
+					ssoAutoJoinVerifiedDomain:
+						userOrganization.organization?.ssoAutoJoinVerifiedDomain ?? null,
+				},
+				normalized,
+			);
 			normalizedSsoDomain = normalized;
 		}
+	}
+
+	// Key lifetime limits are an access control feature. Clearing stays allowed
+	// so a downgraded organization can drop a leftover limit.
+	if (
+		maxApiKeyLifetimeDays !== undefined &&
+		maxApiKeyLifetimeDays !== null &&
+		!hasOrganizationEnterpriseFeature(
+			userOrganization.organization,
+			"access_control",
+		)
+	) {
+		throw new HTTPException(403, {
+			message:
+				"A maximum API key lifetime is not included in your enterprise plan",
+		});
 	}
 
 	const updateData: any = {};
@@ -962,9 +1036,13 @@ organization.openapi(updateOrganization, async (c) => {
 	}
 	if (normalizedSsoDomain !== undefined) {
 		updateData.ssoAutoJoinDomain = normalizedSsoDomain;
+		updateData.ssoAutoJoinVerifiedDomain = ssoAutoJoinVerifiedDomain;
 	}
 	if (webSearchEngine !== undefined) {
 		updateData.webSearchEngine = webSearchEngine;
+	}
+	if (maxApiKeyLifetimeDays !== undefined) {
+		updateData.maxApiKeyLifetimeDays = maxApiKeyLifetimeDays;
 	}
 	if (autoTopUpEnabled !== undefined) {
 		updateData.autoTopUpEnabled = autoTopUpEnabled;
@@ -1179,6 +1257,27 @@ organization.openapi(updateOrganization, async (c) => {
 	}
 
 	if (
+		maxApiKeyLifetimeDays !== undefined &&
+		maxApiKeyLifetimeDays !== oldOrg.maxApiKeyLifetimeDays
+	) {
+		await logAuditEvent({
+			organizationId: id,
+			userId: user.id,
+			action: "organization.api_key_lifetime.update",
+			resourceType: "organization",
+			resourceId: id,
+			metadata: {
+				changes: {
+					maxApiKeyLifetimeDays: {
+						old: oldOrg.maxApiKeyLifetimeDays,
+						new: maxApiKeyLifetimeDays,
+					},
+				},
+			},
+		});
+	}
+
+	if (
 		normalizedSsoDomain !== undefined &&
 		normalizedSsoDomain !== oldOrg.ssoAutoJoinDomain
 	) {
@@ -1193,6 +1292,10 @@ organization.openapi(updateOrganization, async (c) => {
 					ssoAutoJoinDomain: {
 						old: oldOrg.ssoAutoJoinDomain,
 						new: normalizedSsoDomain,
+					},
+					ssoAutoJoinVerifiedDomain: {
+						old: oldOrg.ssoAutoJoinVerifiedDomain,
+						new: ssoAutoJoinVerifiedDomain,
 					},
 				},
 			},
@@ -2045,7 +2148,82 @@ organization.openapi(getCreditsRunway, async (c) => {
 	});
 });
 
+const getApiKeyLifetimeCompliance = createRoute({
+	method: "get",
+	path: "/{id}/api-key-lifetime",
+	request: {
+		params: z.object({ id: z.string() }),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						maxApiKeyLifetimeDays: z.number().int().nullable(),
+						nonCompliantKeyCount: z.number().int().openapi({
+							description:
+								"Active API keys that expire later than the maximum lifetime allows, or never. They keep working until changed.",
+						}),
+					}),
+				},
+			},
+			description: "API key lifetime policy and its compliance.",
+		},
+	},
+});
+
+organization.openapi(getApiKeyLifetimeCompliance, async (c) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+
+	const { id } = c.req.param();
+	const membership = await db.query.userOrganization.findFirst({
+		where: { userId: { eq: user.id }, organizationId: { eq: id } },
+		with: { organization: true },
+	});
+	if (
+		!membership?.organization ||
+		membership.organization.status === "deleted"
+	) {
+		throw new HTTPException(404, { message: "Organization not found" });
+	}
+	if (!isOrganizationAdmin(membership.role)) {
+		throw new HTTPException(403, {
+			message:
+				"Only organization owners and admins can view API key lifetime compliance",
+		});
+	}
+
+	return c.json({
+		maxApiKeyLifetimeDays: membership.organization.maxApiKeyLifetimeDays,
+		nonCompliantKeyCount: await countNonCompliantApiKeys(
+			id,
+			membership.organization,
+		),
+	});
+});
+
 const round2 = (n: number) => Math.round(n * 100) / 100;
+
+const concurrencySchema = z.object({
+	requests: z.number(),
+	images: z.number(),
+	videos: z.number(),
+});
+
+function concurrencyOf(tier: {
+	inflightLimit: number;
+	imageInflightLimit: number;
+	videoInflightLimit: number;
+}): z.infer<typeof concurrencySchema> {
+	return {
+		requests: tier.inflightLimit,
+		images: tier.imageInflightLimit,
+		videos: tier.videoInflightLimit,
+	};
+}
 
 const getOrganizationLimits = createRoute({
 	method: "get",
@@ -2071,6 +2249,9 @@ const getOrganizationLimits = createRoute({
 						plan: z.string(),
 						accountAgeDays: z.number(),
 						lifetimeSpendUsd: z.number(),
+						// Concurrent in-flight requests: all inference, and the
+						// image/video sub-budgets. 0 means unlimited.
+						concurrency: concurrencySchema,
 						tier: z.object({
 							tier: z.number(),
 							rpmMultiplier: z.number(),
@@ -2098,6 +2279,7 @@ const getOrganizationLimits = createRoute({
 								dailyCapUsd: z.number(),
 								monthlyCapUsd: z.number(),
 								topUpDailyCapUsd: z.number(),
+								concurrency: concurrencySchema,
 								ageDaysRequired: z.number(),
 								spendUsdRequired: z.number(),
 								daysUntilQualify: z.number(),
@@ -2175,6 +2357,16 @@ organization.openapi(getOrganizationLimits, async (c) => {
 		(now - new Date(org.createdAt).getTime()) / 86_400_000,
 	);
 
+	// Only regular orgs follow the tier ladder; dev, chat and enterprise are flat.
+	const tieredConcurrency = planClass === "regular" && !enterprise;
+	const concurrency = tieredConcurrency
+		? concurrencyOf(tier)
+		: {
+				requests: getOrgInflightLimit(planClass, enterprise),
+				images: getOrgMediaInflightLimit("images", planClass, enterprise),
+				videos: getOrgMediaInflightLimit("videos", planClass, enterprise),
+			};
+
 	// Entries sharing a key (the AI SDK spec-version prefixes) share one bucket
 	// — show them once.
 	const uniquePathConfigs = PATH_RATE_LIMITS.filter(
@@ -2225,6 +2417,7 @@ organization.openapi(getOrganizationLimits, async (c) => {
 		plan: org.plan,
 		accountAgeDays,
 		lifetimeSpendUsd: round2(lifetimeSpendUsd),
+		concurrency,
 		tier: {
 			tier: tier.tier,
 			rpmMultiplier: tier.rpmMultiplier,
@@ -2244,6 +2437,7 @@ organization.openapi(getOrganizationLimits, async (c) => {
 					dailyCapUsd: nextTier.dailyCapUsd,
 					monthlyCapUsd: nextTier.monthlyCapUsd,
 					topUpDailyCapUsd: nextTier.topUpDailyCapUsd,
+					concurrency: concurrencyOf(nextTier),
 					ageDaysRequired: nextTier.ageDaysRequired,
 					spendUsdRequired: nextTier.spendUsdRequired,
 					daysUntilQualify: nextTier.daysUntilQualify,

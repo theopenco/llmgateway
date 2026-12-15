@@ -200,7 +200,9 @@ test("cached logo sprites remain valid and visible in both themes", async ({
 					await icons.evaluateAll(
 						(elements) =>
 							elements.filter(
-								(element) => (element as SVGUseElement).getBBox().width === 0,
+								(element) =>
+									element.checkVisibility() &&
+									(element as SVGUseElement).getBBox().width === 0,
 							).length,
 					),
 			)

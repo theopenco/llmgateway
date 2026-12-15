@@ -62,7 +62,7 @@ const SOURCE_OPTIONS = [
 	{ value: "all", label: "All sources" },
 	{ value: "claude.com/claude-code", label: "Claude Code" },
 	{ value: "open-code", label: "Open Code" },
-	{ value: "cursor", label: "Cursor" },
+	{ value: "cursor", label: "Grok Build" },
 	{ value: "chatbox", label: "Chatbox" },
 	{ value: "llmgateway.io/playground", label: "Lounge" },
 ] as const;

@@ -10,6 +10,14 @@ const SyntaxHighlightedPre = dynamic(() =>
 	import("./markdown-code-block").then((mod) => mod.SyntaxHighlightedPre),
 );
 
+function MarkdownTable(props: React.ComponentPropsWithoutRef<"table">) {
+	return (
+		<div className="relative mb-4 w-full overflow-x-auto">
+			<table {...props} className="w-full border-collapse text-sm" />
+		</div>
+	);
+}
+
 export interface ChangelogFrontmatter {
 	id: string;
 	slug: string;
@@ -87,7 +95,7 @@ export function getMarkdownOptions() {
 			code: {
 				props: {
 					className:
-						"bg-muted text-foreground px-1.5 py-0.5 rounded text-sm font-mono border border-border",
+						"bg-muted text-foreground px-1.5 py-0.5 rounded text-sm font-mono border border-border break-words",
 				},
 			},
 			pre: {
@@ -111,9 +119,7 @@ export function getMarkdownOptions() {
 				},
 			},
 			table: {
-				props: {
-					className: "w-full border-collapse mb-4 text-sm",
-				},
+				component: MarkdownTable,
 			},
 			thead: {
 				props: {

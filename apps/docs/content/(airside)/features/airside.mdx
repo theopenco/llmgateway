@@ -24,7 +24,7 @@ Self-hosted operators can set `DISCORD_AIRSIDE_NOTIFICATION_URL` on the API to s
 
 ## Crew
 
-A listing covers your whole team. Under **Crew**, company owners invite teammates by email — up to **10 members** per company, pending invites included. Invites are limited to your team's domains (the ones that prove your claims); a teammate with an existing account joins instantly, anyone else joins the first time they sign in with the invited address.
+A listing covers your whole team. Under **Crew**, company owners invite teammates by email — up to **10 members** per company, pending invites included. Only owners see pending invitee emails. Invites are limited to your team's domains (the ones that prove your claims); a teammate with an existing account joins instantly, anyone else joins the first time they sign in with the invited address.
 
 ## Registering a new carrier
 
@@ -32,7 +32,7 @@ Not in the [provider catalogue](https://llmgateway.io/providers) yet? Register y
 
 ## Listing your fleet
 
-Once your claim is active, register models under **Fleet**: model name, display name, description, family, context size, max output, capability flags (streaming, vision, audio input, tools, JSON output, reasoning), the supported `reasoning_effort` tiers, the `tool_choice` modes your endpoint accepts, and optionally the weight **quantization** you serve (`int4`, `int8`, `fp4`, `fp6`, `fp8`, `fp16`, `bf16`, or `fp32`). Approved quantization shows on the Fleet card and the public model card. If your API expects a different id than the one developers use, set the **upstream model ID**; like the upstream API, it is fixed once the model is listed.
+Once your claim is active, register models under **Fleet**: model name, display name, description, family, context size, max output, capability flags (streaming, vision, audio input, tools, JSON output, reasoning), the supported `reasoning_effort` tiers, the `tool_choice` modes your endpoint accepts, and optionally the weight **quantization** you serve (`int4`, `int8`, `fp4`, `fp6`, `fp8`, `fp16`, `bf16`, or `fp32`). Approved quantization shows on the Fleet card and the public model card. If your API expects a different id than the one developers use, set the **upstream model ID**; like the upstream API, it is fixed once the model is listed. Virtual aliases such as `*-latest` cannot be listed: list the dated model they point to instead.
 
 A listing can also carry optional **rate limits** in requests per minute and per day. Choose whether the cap is shared **across all organizations** (the total traffic sent to your deployment stays under it) or applies **per organization** (each organization gets its own counter, so total load grows with the number of customers). Platform-set limits always take precedence. A new listing is created as a draft together with an **initial price filing**; when the LLM Gateway team approves that filing, the model goes active.
 
@@ -104,6 +104,8 @@ A capability you have edited on a live listing lives in a filing until we approv
 Each check lists the upstream requests it actually sent. A check can be more than one request: the tool check walks the `tool_choice` modes and the reasoning check sweeps the effort tiers, so every attempt appears nested under its check with its own pass or fail and the upstream message on failure. The breakdown fills in while the run is still going. A check fails only when every one of its requests failed.
 
 Where a check can tell the difference between a capability and a dialect, it narrows the listing itself. A `tool_choice` mode your endpoint mishandles is dropped while tool calls stay on, and a `reasoning_effort` tier your endpoint rejects outright is retried at another tier — reasoning stays on and only the rejected tiers come off your declared set. If one tier is rejected the check goes on to try the others, since a tier left declared is one the gateway will forward verbatim. So a deployment implementing only a subset of the tiers verifies without losing reasoning, and you do not have to know which subset in advance.
+
+The vision check sends the test image inline as a data URL first, then as an `https://` image URL. If your endpoint refuses the URL or answers it wrongly, vision still passes and the listing switches on **Inline images only**: the gateway downloads every remote image URL and sends it as a data URL, so developers can keep sending image URLs. Scheduled checks switch it on too; a timeout or 5xx on the URL request never does. You can also set it yourself under the Vision capability, like any other listing edit. While it is on, preflight sends only the inline image, so switching it off again needs a preflight that proves your endpoint fetches image URLs.
 
 ### Daily verification and regression alerts
 
@@ -235,7 +237,7 @@ Expand a row to see the top error shapes behind it: HTTP status, status text, a 
 
 Switch to **By error type** to group the same errors across mappings instead: each error shows its total, its streaming and non-streaming counts, and every model it hit with per-model counts. Use it to spot failures such as timeouts that are not specific to one model. The same per-mapping limit applies.
 
-Both views group errors that differ only by request-specific values: ids, hashes, UUIDs, and numbers of four or more digits show as `<id>`, `<uuid>`, and `<n>` in the excerpt. Numbers after a hyphen, such as dated model names, are kept. Turn off **Group similar errors** to see each exact response instead.
+Both views group errors that differ only by request-specific values: ids, hashes, UUIDs, dates (including HTTP dates), times of day, and numbers of four or more digits show as `<id>`, `<uuid>`, `<timestamp>`, `<time>`, and `<n>` in the excerpt. Numbers after a hyphen, such as dated model names, are kept. Turn off **Group similar errors** to see each exact response instead.
 
 To focus on one mapping, pick it from the mapping filter or open `/dashboard/incidents?mapping=<provider>/<model>[:<region>]`. The **Errors** column on Traffic and the **Incidents** link on each active Fleet listing open the page pre-filtered.
 

@@ -6,8 +6,9 @@ import {
 } from "fumadocs-ui/components/ui/collapsible";
 import { ThumbsDown, ThumbsUp } from "lucide-react";
 import { usePathname } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { type SyntheticEvent, useEffect, useReducer, useState } from "react";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import { cn } from "../lib/cn";
 import { buttonVariants } from "./ui/button";

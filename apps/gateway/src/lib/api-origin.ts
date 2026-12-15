@@ -10,6 +10,7 @@ import type { Context } from "hono";
  */
 export const API_ORIGIN_HEADER = "x-internal-api-origin";
 const CLIENT_CACHE_MARKERS_HEADER = "x-internal-client-cache-markers";
+const DETACHED_HEADER = "x-internal-detached";
 
 /**
  * Proves the header was set by this process on an internal re-dispatch rather
@@ -33,13 +34,21 @@ const PROXIED_API_ORIGINS: readonly ApiOrigin[] = [
  */
 export function internalApiOriginHeaders(
 	origin: ApiOrigin,
-	options?: { hasClientCacheMarkers: boolean },
+	options?: {
+		hasClientCacheMarkers?: boolean;
+		/**
+		 * The hop outlives the caller's request (a background response), so it
+		 * takes its own concurrency slot instead of riding on the caller's.
+		 */
+		detached?: boolean;
+	},
 ): Record<string, string> {
 	return {
 		[API_ORIGIN_HEADER]: `${INTERNAL_ORIGIN_TOKEN}:${origin}`,
 		...(options?.hasClientCacheMarkers && {
 			[CLIENT_CACHE_MARKERS_HEADER]: "true",
 		}),
+		...(options?.detached && { [DETACHED_HEADER]: "true" }),
 	};
 }
 
@@ -84,6 +93,14 @@ export function resolveChatApiOrigin(c: Context): ApiOrigin {
 	const origin = header.slice(separator + 1) as ApiOrigin;
 
 	return PROXIED_API_ORIGINS.includes(origin) ? origin : "chat-completions";
+}
+
+/**
+ * Whether a trusted internal hop holds no concurrency slot of its caller, so
+ * the in-flight limits apply to it. Its request rate was counted by the caller.
+ */
+export function isDetachedInternalRequest(c: Pick<Context, "req">): boolean {
+	return isInternalApiOrigin(c) && c.req.header(DETACHED_HEADER) === "true";
 }
 
 /** Keeps marker presence across native request lowering without trusting client headers. */

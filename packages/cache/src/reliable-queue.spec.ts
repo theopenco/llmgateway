@@ -1,0 +1,134 @@
+import { randomUUID } from "node:crypto";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { redisClient } from "./redis.js";
+import {
+	ackClaimed,
+	claimFromQueue,
+	queueConsumersKey,
+	queueHeartbeatKey,
+	queueProcessingKey,
+	recoverAbandonedClaims,
+	replaceClaimed,
+	requeueClaimed,
+} from "./reliable-queue.js";
+
+describe("reliable queue", () => {
+	let queue: string;
+
+	beforeEach(() => {
+		queue = `reliable-queue-test-${randomUUID()}`;
+	});
+
+	afterEach(async () => {
+		const keys = await redisClient.keys(`${queue}*`);
+		if (keys.length > 0) {
+			await redisClient.del(...keys);
+		}
+	});
+
+	it("moves a claimed batch into the consumer's processing list until it is acked", async () => {
+		await redisClient.lpush(queue, "a", "b", "c");
+
+		const claimed = await claimFromQueue(queue, "c1", 2);
+
+		expect(claimed).toEqual(["c", "b"]);
+		expect(await redisClient.lrange(queue, 0, -1)).toEqual(["a"]);
+		expect(
+			await redisClient.lrange(queueProcessingKey(queue, "c1"), 0, -1),
+		).toEqual(["c", "b"]);
+		expect(await redisClient.exists(queueHeartbeatKey(queue, "c1"))).toBe(1);
+		expect(await redisClient.smembers(queueConsumersKey(queue))).toEqual([
+			"c1",
+		]);
+
+		await ackClaimed(queue, "c1");
+
+		expect(await redisClient.exists(queueProcessingKey(queue, "c1"))).toBe(0);
+		expect(await claimFromQueue(queue, "c1", 2)).toEqual(["a"]);
+	});
+
+	it("returns an empty batch when the queue is empty", async () => {
+		expect(await claimFromQueue(queue, "c1", 10)).toEqual([]);
+		expect(await redisClient.exists(queueProcessingKey(queue, "c1"))).toBe(0);
+	});
+
+	it("redelivers an unacknowledged batch before taking new items", async () => {
+		await redisClient.lpush(queue, "a", "b");
+		expect(await claimFromQueue(queue, "c1", 1)).toEqual(["b"]);
+
+		expect(await claimFromQueue(queue, "c1", 1)).toEqual(["b"]);
+		expect(await redisClient.lrange(queue, 0, -1)).toEqual(["a"]);
+	});
+
+	it("replaces a claimed batch in place", async () => {
+		await redisClient.lpush(queue, "a", "b");
+		await claimFromQueue(queue, "c1", 2);
+
+		expect(await replaceClaimed(queue, "c1", ["b2", "a2"])).toBe(true);
+		expect(await claimFromQueue(queue, "c1", 2)).toEqual(["b2", "a2"]);
+		// The batch may shrink, e.g. when unparseable items are dropped.
+		expect(await replaceClaimed(queue, "c1", ["b3"])).toBe(true);
+		expect(await claimFromQueue(queue, "c1", 2)).toEqual(["b3"]);
+		// A batch already recovered by the sweeper is left alone.
+		await ackClaimed(queue, "c1");
+		expect(await replaceClaimed(queue, "c1", ["x"])).toBe(false);
+		expect(await redisClient.exists(queueProcessingKey(queue, "c1"))).toBe(0);
+	});
+
+	it("requeues the given items and acks the batch in one step", async () => {
+		await redisClient.lpush(queue, "a");
+		await claimFromQueue(queue, "c1", 1);
+
+		await requeueClaimed(queue, "c1", ["a-with-id"]);
+
+		expect(await redisClient.lrange(queue, 0, -1)).toEqual(["a-with-id"]);
+		expect(await redisClient.exists(queueProcessingKey(queue, "c1"))).toBe(0);
+	});
+
+	it("recovers the batch of a consumer whose heartbeat expired", async () => {
+		await redisClient.lpush(queue, "a", "b", "c");
+		await claimFromQueue(queue, "crashed", 2);
+		await claimFromQueue(queue, "alive", 1);
+		// Simulates a SIGKILL: the heartbeat lapses with the batch unacked.
+		await redisClient.del(queueHeartbeatKey(queue, "crashed"));
+
+		expect(await recoverAbandonedClaims(queue)).toBe(2);
+
+		expect((await redisClient.lrange(queue, 0, -1)).sort()).toEqual(["b", "c"]);
+		expect(await redisClient.exists(queueProcessingKey(queue, "crashed"))).toBe(
+			0,
+		);
+		expect(await redisClient.smembers(queueConsumersKey(queue))).toEqual([
+			"alive",
+		]);
+		// A live consumer keeps its batch.
+		expect(
+			await redisClient.lrange(queueProcessingKey(queue, "alive"), 0, -1),
+		).toEqual(["a"]);
+		expect(await recoverAbandonedClaims(queue)).toBe(0);
+	});
+
+	it("recovers once the heartbeat TTL passes", async () => {
+		await redisClient.lpush(queue, "a");
+		await claimFromQueue(queue, "c1", 1, 50);
+
+		await new Promise((resolve) => {
+			setTimeout(resolve, 100);
+		});
+
+		expect(await recoverAbandonedClaims(queue)).toBe(1);
+		expect(await redisClient.lrange(queue, 0, -1)).toEqual(["a"]);
+	});
+
+	it("handles batches larger than one Lua chunk", async () => {
+		const items = Array.from({ length: 2500 }, (_, i) => `item-${i}`);
+		await redisClient.rpush(queue, ...items);
+
+		expect(await claimFromQueue(queue, "c1", 2500)).toHaveLength(2500);
+		await redisClient.del(queueHeartbeatKey(queue, "c1"));
+		expect(await recoverAbandonedClaims(queue)).toBe(2500);
+		expect(await redisClient.llen(queue)).toBe(2500);
+	});
+});

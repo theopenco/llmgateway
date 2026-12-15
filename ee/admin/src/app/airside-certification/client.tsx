@@ -63,6 +63,7 @@ const CLAIM_LABELS: Record<AttestedKey, string> = {
 	gdpr: "GDPR",
 	soc2: "SOC 2",
 	iso27001: "ISO 27001",
+	hipaa: "HIPAA",
 };
 
 /** What a reviewer must have seen before the claim can be attested. */
@@ -76,6 +77,7 @@ const CLAIM_EVIDENCE: Record<AttestedKey, string> = {
 	gdpr: "Published DPA with SCCs, or EU establishment",
 	soc2: "Current report reviewed (period end within 12 months)",
 	iso27001: "Valid certificate checked with the issuing body",
+	hipaa: "Published BAA or HIPAA statement, backed by a third-party assessment",
 };
 
 const CLAIM_ORDER: AttestedKey[] = [
@@ -87,6 +89,7 @@ const CLAIM_ORDER: AttestedKey[] = [
 	"gdpr",
 	"soc2",
 	"iso27001",
+	"hipaa",
 ];
 
 /** The exact values the reviewer saw, so the API can reject a stale review. */
@@ -100,6 +103,7 @@ function reviewedClaims(profile: Carrier["profile"]) {
 		gdpr: profile.gdpr,
 		soc2: profile.soc2,
 		iso27001: profile.iso27001,
+		hipaa: profile.hipaa,
 	};
 }
 
@@ -118,6 +122,7 @@ function formatClaim(
 		case "promptLogging":
 			return value ? "Yes" : "No";
 		case "gdpr":
+		case "hipaa":
 			return value ? "Compliant" : "No";
 		case "iso27001":
 			return value ? "Certified" : "No";

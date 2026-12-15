@@ -338,16 +338,6 @@ export async function generateMetadata({
 			publishedTime: entry.date,
 			modifiedTime: entry.updatedAt ?? entry.date,
 			authors: entry.author?.url ? [entry.author.url] : undefined,
-			images: entry.image
-				? [
-						{
-							url: entry.image.src,
-							width: entry.image.width ?? 800,
-							height: entry.image.height ?? 400,
-							alt: entry.image.alt ?? entry.title,
-						},
-					]
-				: ["/opengraph.png"],
 		},
 		twitter: {
 			card: "summary_large_image",

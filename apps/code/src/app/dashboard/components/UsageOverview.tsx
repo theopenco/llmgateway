@@ -3,11 +3,11 @@
 import { addMonths, addYears, formatDistanceToNowStrict } from "date-fns";
 import { Activity, Coins, Cpu, TrendingUp } from "lucide-react";
 import dynamic from "next/dynamic";
-import { usePostHog } from "posthog-js/react";
 import { useEffect } from "react";
 
 import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
+import { formatUsd } from "@/lib/utils";
 
 import {
 	formatBucketLabel,
@@ -20,6 +20,7 @@ import {
 	formatCompactNumber,
 	formatNumber,
 } from "@llmgateway/shared/number-format";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import AllowanceExhaustedCard from "./AllowanceExhaustedCard";
 import { AllowanceWindows } from "./AllowanceWindows";
@@ -47,6 +48,8 @@ interface UsageOverviewProps {
 	creditsUsed: number;
 	creditsLimit: number;
 	renewalRollover: number;
+	// Carry-over or upgrade rollover already included in creditsLimit.
+	carriedIn: number;
 	premiumCreditsUsed: number;
 	premiumWeeklyLimit: number;
 	premiumWeekResetsAt: string | null;
@@ -104,6 +107,7 @@ export default function UsageOverview({
 	creditsUsed,
 	creditsLimit,
 	renewalRollover,
+	carriedIn,
 	premiumCreditsUsed,
 	premiumWeeklyLimit,
 	premiumWeekResetsAt,
@@ -314,6 +318,7 @@ export default function UsageOverview({
 					limit: creditsLimit,
 					resetsAt: cancelledAtPeriodEnd ? null : renewAt,
 					carryOver: cancelledAtPeriodEnd ? undefined : renewalRollover,
+					carriedIn,
 					exhaustedMessage: paygAvailable
 						? "Allowance reached — pay-as-you-go overflow is active, so requests keep flowing from your credits balance below."
 						: paygEnabled
@@ -359,13 +364,13 @@ export default function UsageOverview({
 
 			{/* Metrics strip — scoped to the current billing cycle so they
 			    reconcile with the usage bar above. */}
-			<div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+			<div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
 				<MetricCard
 					label={`Spend ${cycleLengthLabel}`}
 					value={`$${creditsUsed.toFixed(2)}`}
 					hint={
 						creditsLimit > 0
-							? `of $${creditsLimit.toFixed(0)} allowance`
+							? `of ${formatUsd(creditsLimit)} allowance`
 							: undefined
 					}
 					icon={Coins}

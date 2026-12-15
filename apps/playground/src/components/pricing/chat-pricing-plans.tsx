@@ -3,7 +3,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, ShieldCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -21,6 +20,7 @@ import {
 	type ChatPlanTier,
 } from "@llmgateway/shared";
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 interface PlanContent {
 	name: string;
@@ -237,7 +237,7 @@ export function ChatPricingPlans({
 	}
 
 	return (
-		<div>
+		<div className="@container">
 			{isAuthenticated && <OrganizationCreditsNotice />}
 			{activeTier && status && (
 				<div className="mx-auto mb-8 max-w-2xl rounded-xl border bg-card p-5 shadow-sm">
@@ -292,7 +292,7 @@ export function ChatPricingPlans({
 				</div>
 			)}
 
-			<div className="grid gap-6 md:grid-cols-3">
+			<div className="mx-auto grid max-w-lg gap-6 @4xl:max-w-none @4xl:grid-cols-3">
 				{plans.map((plan) => {
 					const monthlyPrice = CHAT_PLAN_PRICES[plan.tier];
 					const creditsMultiplier = creditsMultipliers[plan.tier];
@@ -326,7 +326,7 @@ export function ChatPricingPlans({
 								</div>
 							)}
 
-							<div className="flex items-center justify-between border-b border-dashed border-foreground/15 px-7 pb-3 pt-5 text-[10px] font-semibold uppercase tracking-[0.24em]">
+							<div className="flex items-center justify-between gap-3 border-b border-dashed border-foreground/15 px-7 pb-3 pt-5 text-[10px] font-semibold uppercase tracking-[0.24em]">
 								<span
 									className={
 										plan.frontierIncluded
@@ -451,9 +451,9 @@ export function ChatPricingPlans({
 												"repeating-linear-gradient(90deg, currentColor 0 2px, transparent 2px 4px, currentColor 4px 7px, transparent 7px 9px, currentColor 9px 10px, transparent 10px 14px, currentColor 14px 15px, transparent 15px 18px)",
 										}}
 									/>
-									<div className="mt-1.5 flex items-center justify-between font-mono text-[9px] uppercase tracking-[0.28em] text-muted-foreground">
+									<div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono text-[9px] uppercase tracking-[0.28em] text-muted-foreground">
 										<span>lounge.llmgateway.io</span>
-										<span>{plan.tier} · monthly</span>
+										<span className="ml-auto">{plan.tier} · monthly</span>
 									</div>
 								</div>
 							</div>

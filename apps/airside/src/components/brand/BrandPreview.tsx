@@ -250,6 +250,17 @@ function ProviderPagePreview({
 							labelTrue="Certified"
 						/>
 					</div>
+					{policy.hipaa !== null ? (
+						<div className="flex items-center gap-1.5">
+							<ShieldCheck className={cn("size-3", palette.muted)} />
+							<span className={palette.muted}>HIPAA:</span>
+							<PolicyBadge
+								value={policy.hipaa}
+								palette={palette}
+								labelTrue="Compliant"
+							/>
+						</div>
+					) : null}
 				</div>
 			</div>
 			<div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs">

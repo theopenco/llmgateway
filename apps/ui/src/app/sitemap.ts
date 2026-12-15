@@ -1,9 +1,13 @@
 import { getBlogAuthors } from "@/lib/blog-authors";
 import { changelogPath, changelogTags } from "@/lib/changelog";
 import { enterpriseFeatures } from "@/lib/enterprise-features";
+import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
 import { features } from "@/lib/features";
 import { GLOSSARY_UPDATED_AT, glossaryTerms } from "@/lib/glossary";
-import { comparisonPath, featuredComparisons } from "@/lib/model-comparisons";
+import {
+	comparisonPath,
+	indexableComparisonSlugs,
+} from "@/lib/model-comparisons";
 import { isRedirectedModelId } from "@/lib/model-redirects";
 import { listedProviders } from "@/lib/providers-catalog";
 import { slugify } from "@/lib/slugify";
@@ -123,6 +127,11 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 			url: `${baseUrl}/rankings`,
 			changeFrequency: "daily",
 			priority: 0.8,
+		},
+		{
+			url: `${baseUrl}/state-of-ai/2026`,
+			changeFrequency: "yearly",
+			priority: 0.7,
 		},
 		{
 			url: `${baseUrl}/partners`,
@@ -368,6 +377,11 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 			priority: 0.8,
 		},
 		{
+			url: `${baseUrl}/models/healthcare`,
+			changeFrequency: "weekly",
+			priority: 0.8,
+		},
+		{
 			url: `${baseUrl}/models/long-context`,
 			changeFrequency: "weekly",
 			priority: 0.8,
@@ -387,6 +401,20 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 			changeFrequency: "weekly",
 			priority: 0.8,
 		},
+		{
+			url: `${baseUrl}/models/eu`,
+			changeFrequency: "weekly",
+			priority: 0.8,
+		},
+		...(isEuEndpointEnabled()
+			? [
+					{
+						url: `${baseUrl}/eu`,
+						changeFrequency: "monthly" as const,
+						priority: 0.8,
+					},
+				]
+			: []),
 		{
 			url: `${baseUrl}/mcp`,
 			changeFrequency: "monthly",
@@ -549,9 +577,10 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 		});
 	}
 
-	const modelComparisonPages: MetadataRoute.Sitemap = featuredComparisons.map(
-		(pair) => ({
-			url: `${baseUrl}${comparisonPath(pair.slug)}`,
+	const modelComparisonPages: MetadataRoute.Sitemap = Array.from(
+		indexableComparisonSlugs,
+		(slug) => ({
+			url: `${baseUrl}${comparisonPath(slug)}`,
 			changeFrequency: "weekly",
 			priority: 0.7,
 		}),

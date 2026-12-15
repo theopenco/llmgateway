@@ -45,7 +45,7 @@ export function PriceChangeScope({
 				Notify me about
 				<select
 					aria-label="Models covered by price change alerts"
-					className="bg-background rounded-md border px-2 py-1"
+					className="bg-background max-w-full min-w-0 rounded-md border px-2 py-1"
 					value={scope}
 					disabled={disabled}
 					onChange={(e) =>

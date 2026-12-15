@@ -221,6 +221,48 @@ describe("processImageUrl size limits", () => {
 		).rejects.toThrow("URL does not point to a valid image");
 	});
 
+	it.each([
+		[
+			"application/octet-stream",
+			Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+			"image/jpeg",
+		],
+		[
+			"binary/octet-stream",
+			Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+			"image/png",
+		],
+		[null, Buffer.from("RIFF\x00\x00\x00\x00WEBPVP8 ", "latin1"), "image/webp"],
+	])(
+		"identifies a %s image by its bytes",
+		async (contentType, bytes, mimeType) => {
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response(new Uint8Array(bytes), {
+					headers: contentType ? { "content-type": contentType } : {},
+				}),
+			);
+
+			await expect(
+				processImageUrl(REMOTE_URL, false, MAX_SIZE_MB, "free"),
+			).resolves.toEqual({ data: bytes.toString("base64"), mimeType });
+		},
+	);
+
+	it.each([
+		["a non-image", Buffer.from("%PDF-1.7")],
+		["an SVG", Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')],
+	])("rejects %s served as application/octet-stream", async (_, bytes) => {
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(new Uint8Array(bytes), {
+				headers: { "content-type": "application/octet-stream" },
+			}),
+		);
+
+		await expect(
+			processImageUrl(REMOTE_URL, false, MAX_SIZE_MB, "free"),
+		).rejects.toThrow("URL does not point to a valid image");
+	});
+
 	it("still sanitizes non-size failures", async () => {
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(
 			new Error("connect ECONNREFUSED 10.0.0.1:443"),

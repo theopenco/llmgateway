@@ -223,7 +223,7 @@ export function CrmCalls() {
 						, matched to CRM accounts. Open one to get the briefing.
 					</p>
 				</div>
-				<div className="flex items-center gap-1 rounded-lg border border-border/70 p-0.5">
+				<div className="flex shrink-0 items-center gap-1 rounded-lg border border-border/70 p-0.5">
 					{[7, 14, 30].map((d) => (
 						<button
 							key={d}

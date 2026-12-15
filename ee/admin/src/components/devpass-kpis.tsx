@@ -205,7 +205,7 @@ export function DevpassKpis({ from, to }: { from?: string; to?: string }) {
 							icon={<Wallet className="h-3.5 w-3.5" />}
 							label="Gross MRR"
 						>
-							<div className="mt-2 flex items-baseline gap-2">
+							<div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
 								<span className="text-2xl font-semibold tabular-nums">
 									{currencyFormatter.format(kpis.grossMrr)}
 								</span>
@@ -289,7 +289,7 @@ export function DevpassKpis({ from, to }: { from?: string; to?: string }) {
 							}
 							label="Cycle margin"
 						>
-							<div className="mt-2 flex items-baseline gap-2">
+							<div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
 								<span
 									className={cn(
 										"text-2xl font-semibold tabular-nums",
@@ -431,7 +431,7 @@ export function DevpassKpis({ from, to }: { from?: string; to?: string }) {
 							icon={<Wallet className="h-3.5 w-3.5" />}
 							label="PAYG overflow"
 						>
-							<div className="mt-2 flex items-baseline gap-2">
+							<div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
 								<span className="text-2xl font-semibold tabular-nums">
 									{kpis.paygOptedIn}
 								</span>
@@ -453,7 +453,7 @@ export function DevpassKpis({ from, to }: { from?: string; to?: string }) {
 						icon={<TrendingUp className="h-3.5 w-3.5" />}
 						label="DevPass top-up revenue"
 					>
-						<div className="mt-2 flex items-baseline gap-2">
+						<div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
 							<span className="text-2xl font-semibold tabular-nums">
 								{currencyFormatter.format(paygStats.topups.allTime.net)}
 							</span>

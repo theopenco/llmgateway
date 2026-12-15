@@ -44,6 +44,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertApiKeyWithinUsageLimits: vi.fn(),
 	assertMemberProjectAccess: vi.fn(async () => {}),
 	assertMemberWithinBudget: vi.fn(async () => {}),
+	assertProjectWithinBudget: vi.fn(async () => {}),
 }));
 
 vi.mock("@/lib/cached-queries.js", () => ({

@@ -1,3 +1,4 @@
+import { alephAlphaModels } from "./models/aleph-alpha.js";
 import { alibabaModels } from "./models/alibaba.js";
 import { amazonModels } from "./models/amazon.js";
 import { anthropicModels } from "./models/anthropic.js";
@@ -246,6 +247,16 @@ export interface ProviderRegion {
 	 */
 	cacheWriteInputPrice1h?: Price;
 	/**
+	 * Price per audio input token in USD for this region.
+	 * When absent, falls back to the mapping-level inputAudioPrice.
+	 */
+	inputAudioPrice?: Price;
+	/**
+	 * Price per cached audio input token in USD for this region.
+	 * When absent, falls back to the mapping-level cachedInputAudioPrice.
+	 */
+	cachedInputAudioPrice?: Price;
+	/**
 	 * Context-length based pricing tiers for this region.
 	 * When absent, falls back to the mapping-level pricingTiers.
 	 */
@@ -480,6 +491,11 @@ export interface ProviderModelMapping {
 	 * Seedream 5.5). Billed per input image on top of the output price.
 	 */
 	perInputImagePrice?: Price;
+	/**
+	 * Input images per request billed at $0 before `perInputImagePrice`
+	 * applies (Seedream 5.0 Pro: the first reference image is free).
+	 */
+	freeInputImages?: number;
 	/**
 	 * Per-image prices by output pixel area, ascending, for providers that bill
 	 * by area band. Used when a `WIDTHxHEIGHT` size has no `perImagePrice` key.
@@ -1068,6 +1084,11 @@ export interface ProviderModelMapping {
 	 * `seconds`, so per-second billing uses the measured output duration.
 	 */
 	videoDurationFollowsAudio?: boolean;
+	/**
+	 * Draft mode: `draft: true` renders a 480p draft, and `draft_id` later
+	 * renders it again at 1080p or 4K from the same seed and inputs.
+	 */
+	supportsVideoDraft?: boolean;
 }
 
 export type StabilityLevel = "stable" | "beta" | "unstable" | "experimental";
@@ -1096,6 +1117,11 @@ export interface ModelDefinition {
 	 * Mappings to provider models
 	 */
 	providers: ProviderModelMapping[];
+	/**
+	 * Whether the creator publishes the model's weights for download.
+	 * Unset means proprietary.
+	 */
+	openWeights?: boolean;
 	/**
 	 * Whether this model is free to use
 	 */
@@ -1175,6 +1201,7 @@ export const models = [
 	...minimaxModels,
 	...moonshotModels,
 	...alibabaModels,
+	...alephAlphaModels,
 	...atlascloudModels,
 	...atriaModels,
 	...baaiModels,

@@ -113,12 +113,18 @@ export const GroupChatUI = ({
 		}
 	}, [isStreaming]);
 
+	// Indexed once: a .find() over the ~1k-entry catalogue per rendered row
+	// would rescan it on every stream chunk.
+	const modelNameById = useMemo(
+		() => new Map(availableModels.map((m) => [m.id, m.name])),
+		[availableModels],
+	);
+
 	const getModelLabel = (modelId?: string) => {
 		if (!modelId) {
 			return "Unknown";
 		}
-		const model = availableModels.find((m) => m.id === modelId);
-		return model?.name ?? modelId;
+		return modelNameById.get(modelId) ?? modelId;
 	};
 
 	const getModelColor = (modelId?: string) => {

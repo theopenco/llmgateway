@@ -6,14 +6,13 @@ icon: FileText
 
 import { ThemedImage } from "@/components/themed-image";
 
-The Policies page lets you configure organization-wide policies that govern how your data is handled.
+The Policies page lets you configure organization-wide policies that govern how your data is handled and how long API keys may stay valid.
 
 <ThemedImage
 	alt="Policies"
 	basePath="/learn/policies"
 	width={1440}
-	height={905}
-	darkHeight={900}
+	height={1171}
 />
 
 ## Data Retention
@@ -30,3 +29,7 @@ After the retention period expires, request logs and associated data are automat
 Storing full request and response payloads (**Retain All Data**) is an Enterprise feature. New organizations default to **Metadata Only** (timestamps, models, token counts, costs, latency) and cannot enable Retain All Data unless they are on Enterprise. Existing non-Enterprise organizations that currently have Retain All Data enabled keep it until **November 8, 2026**, when the hosted platform (llmgateway.io) switches them to Metadata Only automatically (self-hosted deployments are not switched); they can switch earlier themselves, and once off, Retain All Data cannot be re-enabled without Enterprise. The retention level itself is configurable on standard pay-as-you-go organizations only. DevPass and chat subscriptions are always metadata only — their request and response payloads are not retained, aside from Responses API stored responses, which are kept for 30 days independently of the retention level (send `store: false` to opt out).
 
 Learn more about data retention in the [Data Retention feature docs](/features/data-retention).
+
+## Maximum API Key Lifetime
+
+Enterprise organizations can require every API key to expire within a set number of days (1–3650). Keys cannot be created, extended, or reactivated beyond it. Existing keys keep working; the card shows how many active keys expire later than the limit allows, or never. See [Maximum key lifetime](/features/api-keys#maximum-key-lifetime).

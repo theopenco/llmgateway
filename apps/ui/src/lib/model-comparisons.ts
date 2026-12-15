@@ -11,6 +11,8 @@ import {
 import { isMappingDeactivated } from "@llmgateway/shared/components";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
+import publishedSlugs from "./published-model-comparisons.json";
+
 const SEPARATOR = "-vs-";
 const FLAGSHIP_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 const BLEND_INPUT_SHARE = 3;
@@ -173,6 +175,17 @@ function comparisonSlug(leftId: string, rightId: string): string {
 	return `${leftId}${SEPARATOR}${rightId}`;
 }
 
+function featuredPair(
+	left: ComparisonModel,
+	right: ComparisonModel,
+): FeaturedComparison {
+	const reverse = comparisonSlug(right.id, left.id);
+	if (publishedSlugs.includes(reverse)) {
+		return { slug: reverse, left: right, right: left };
+	}
+	return { slug: comparisonSlug(left.id, right.id), left, right };
+}
+
 export const featuredComparisons: FeaturedComparison[] = (() => {
 	const leaders = COMPARISON_FAMILIES.map(familyLeaders).filter(
 		(family) => family.length > 0,
@@ -180,37 +193,29 @@ export const featuredComparisons: FeaturedComparison[] = (() => {
 	const pairs: FeaturedComparison[] = [];
 	for (let i = 0; i < leaders.length; i++) {
 		for (let j = i + 1; j < leaders.length; j++) {
-			const left = leaders[i][0];
-			const right = leaders[j][0];
-			pairs.push({ slug: comparisonSlug(left.id, right.id), left, right });
+			pairs.push(featuredPair(leaders[i][0], leaders[j][0]));
 		}
 	}
 	for (const [flagship, runnerUp] of leaders) {
 		if (runnerUp) {
-			pairs.push({
-				slug: comparisonSlug(flagship.id, runnerUp.id),
-				left: flagship,
-				right: runnerUp,
-			});
+			pairs.push(featuredPair(flagship, runnerUp));
 		}
 	}
 	return pairs;
 })();
 
-const featuredSlugs = new Set(featuredComparisons.map((pair) => pair.slug));
+export const indexableComparisonSlugs: ReadonlySet<string> = new Set([
+	...publishedSlugs.filter((slug) => parseComparisonSlug(slug)),
+	...featuredComparisons.map((pair) => pair.slug),
+]);
 
-export function isFeaturedComparison(slug: string): boolean {
-	return featuredSlugs.has(slug);
-}
-
-/** One URL per pair: the featured order when featured, otherwise sorted ids. */
 export function canonicalComparisonSlug(idA: string, idB: string): string {
 	const forward = comparisonSlug(idA, idB);
-	if (featuredSlugs.has(forward)) {
+	if (indexableComparisonSlugs.has(forward)) {
 		return forward;
 	}
 	const reverse = comparisonSlug(idB, idA);
-	if (featuredSlugs.has(reverse)) {
+	if (indexableComparisonSlugs.has(reverse)) {
 		return reverse;
 	}
 	return idA.localeCompare(idB) <= 0 ? forward : reverse;

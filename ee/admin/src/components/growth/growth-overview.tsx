@@ -415,7 +415,7 @@ POSTHOG_API_HOST=https://us.posthog.com   # or https://eu.posthog.com`}
 	const weekBefore = data.weeklyVisitors.at(-3) ?? 0;
 	const targetWeekly = goal ? (data.baselineWeekly ?? 0) * goal.multiplier : 0;
 	return (
-		<div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
+		<div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
 			<div className="rounded-lg border border-border/60 bg-card p-4">
 				<div className="mb-3 flex items-baseline justify-between gap-2">
 					<span className="text-sm font-medium">
@@ -671,7 +671,7 @@ export function GrowthOverviewView() {
 							goal={data.goal}
 						/>
 					</section>
-					<section className="grid gap-4 lg:grid-cols-[2fr_1fr]">
+					<section className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
 						<div className="rounded-lg border border-border/60 bg-card">
 							<div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
 								<p className="text-sm font-medium">Outreach by channel</p>

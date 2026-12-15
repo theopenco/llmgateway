@@ -1,9 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { CodedHTTPException } from "@/lib/error-response.js";
+
+import { PROJECT_USAGE_LIMIT_ERROR_CODE } from "@llmgateway/shared/batch";
+
 import { responses } from "./responses.js";
 
 const mocks = vi.hoisted(() => ({
 	appRequest: vi.fn(),
+	assertProjectWithinBudget: vi.fn(),
 	findOrganizationById: vi.fn(),
 	storeResponse: vi.fn(),
 }));
@@ -16,6 +21,7 @@ vi.mock("@/lib/api-key-usage-limits.js", () => ({
 	assertApiKeyWithinUsageLimits: vi.fn(),
 	assertMemberProjectAccess: vi.fn(),
 	assertMemberWithinBudget: vi.fn(),
+	assertProjectWithinBudget: mocks.assertProjectWithinBudget,
 }));
 
 vi.mock("@/lib/cached-queries.js", () => ({
@@ -97,6 +103,33 @@ describe("responses streaming lifecycle", () => {
 				mocks.appRequest.mock.calls[0]![1].headers,
 			);
 			expect(forwardedHeaders.get("x-no-fallback")).toBe(noFallback ?? null);
+		},
+	);
+
+	it.each(["/", "/compact"])(
+		"returns the project budget code on %s",
+		async (path) => {
+			mocks.assertProjectWithinBudget.mockRejectedValueOnce(
+				new CodedHTTPException(401, {
+					message: "Unauthorized: LLMGateway project reached its usage limit.",
+					code: PROJECT_USAGE_LIMIT_ERROR_CODE,
+				}),
+			);
+
+			const response = await responses.request(path, {
+				method: "POST",
+				headers: {
+					authorization: "Bearer test-token",
+					"content-type": "application/json",
+				},
+				body: JSON.stringify({ model: "gpt-4o-mini", input: "hello" }),
+			});
+
+			expect(response.status).toBe(401);
+			expect((await response.json()).error.code).toBe(
+				PROJECT_USAGE_LIMIT_ERROR_CODE,
+			);
+			expect(mocks.appRequest).not.toHaveBeenCalled();
 		},
 	);
 

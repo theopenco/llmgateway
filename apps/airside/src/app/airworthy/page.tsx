@@ -40,7 +40,11 @@ export const metadata: Metadata = {
 	description: DESCRIPTION,
 	alternates: { canonical: "/airworthy" },
 	openGraph: { title: TITLE, url: "/airworthy", description: DESCRIPTION },
-	twitter: { title: TITLE, description: DESCRIPTION },
+	twitter: {
+		card: "summary_large_image",
+		title: TITLE,
+		description: DESCRIPTION,
+	},
 };
 
 const DOMAINS = [
@@ -111,6 +115,12 @@ const DOMAINS = [
 				evidence:
 					"A published DPA with standard contractual clauses, or an EU establishment.",
 			},
+			{
+				id: "AW-1.A4",
+				claim: "HIPAA support, if claimed.",
+				evidence:
+					"A published BAA or HIPAA statement, backed by a third-party assessment.",
+			},
 		],
 	},
 ];
@@ -179,7 +189,7 @@ const COMPARISON = {
 const FAQ = [
 	{
 		q: "What does Airworthy certify?",
-		a: "That the provider's public claims about AI training on API data, prompt logging, data retention, legal entity, headquarters, GDPR, SOC 2 and ISO 27001 match the evidence LLM Gateway reviewed. Each certificate lists exactly which claims it attests.",
+		a: "That the provider's public claims about AI training on API data, prompt logging, data retention, legal entity, headquarters, GDPR, SOC 2, ISO 27001 and HIPAA match the evidence LLM Gateway reviewed. Each certificate lists exactly which claims it attests.",
 	},
 	{
 		q: "Does the stamp mean zero retention and no training?",

@@ -46,6 +46,7 @@ import type {
 	NotificationCategory,
 } from "@llmgateway/shared/email-unsubscribe";
 import type { AlertAudience } from "@llmgateway/shared/organization-roles";
+import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 import type { SmartRoutingConfig } from "@llmgateway/shared/smart-routing";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import type z from "zod";
@@ -355,6 +356,12 @@ export const organization = snakeCase.table(
 		// "developer". Stored lowercase, no leading "@". Unique so a domain can
 		// only be claimed by one organization.
 		ssoAutoJoinDomain: text(),
+		// The auto-join domain the org proved with a DNS TXT record (or set while
+		// SSO domain verification was not required). Proof counts only while it
+		// equals ssoAutoJoinDomain, so a domain changed without proof (e.g. by an
+		// older release) is not trusted. A domain on one of the org's verified SSO
+		// connections counts as proven without this.
+		ssoAutoJoinVerifiedDomain: text(),
 		// Engine the gateway searches with for providers without native web
 		// search (GATEWAY_WEB_SEARCH_ENGINES). Null = the default engine.
 		webSearchEngine: text(),
@@ -518,6 +525,9 @@ export const organization = snakeCase.table(
 		defaultDeveloperPeriodUsageDurationUnit: text({
 			enum: ["hour", "day", "week", "month"],
 		}),
+		// Maximum API key lifetime in days (enterprise access control). New and
+		// reactivated keys must expire within this window; null = no limit.
+		maxApiKeyLifetimeDays: integer(),
 	},
 	(table) => [
 		index("organization_created_at_idx").on(table.createdAt),
@@ -1777,6 +1787,18 @@ export const project = snakeCase.table(
 		// Per-project override of the organization's smart-routing configuration.
 		// Null = inherit the organization default.
 		smartRoutingConfig: json().$type<SmartRoutingConfig>(),
+		// Shared coding-agent sessions (enterprise). Null = never configured,
+		// which reads as disabled.
+		sharedSessions: json().$type<SharedSessionsConfig>(),
+		// Hard spend budget for the whole project, shaped like the API key
+		// limits. Spend is read from the per-key aggregates (api_key.usage and
+		// api_key_hourly_stats), so no usage counter lives on this row.
+		usageLimit: decimal(),
+		periodUsageLimit: decimal(),
+		periodUsageDurationValue: integer(),
+		periodUsageDurationUnit: text({
+			enum: ["hour", "day", "week", "month"],
+		}),
 	},
 	(table) => [index("project_organization_id_idx").on(table.organizationId)],
 );
@@ -1984,12 +2006,16 @@ export const walletLedger = snakeCase.table(
 		// Signed amount in wallet currency (post-markup): +topup, -usage_debit.
 		amount: decimal().notNull(),
 		balanceAfter: decimal().notNull(),
-		// Economic split, populated on topup/refund rows (all in USD):
+		// Economic split (all in USD), populated on topup rows. A `reversal` row
+		// with a stripeRefundId holds the positive share that refund returned.
 		grossPaid: decimal(),
 		platformFee: decimal(),
 		developerMargin: decimal(),
 		netCredited: decimal(),
 		stripePaymentIntentId: text(),
+		// The Stripe refund a `reversal` row books. Null on reversals written
+		// before partial refunds were supported, which reversed the whole top-up.
+		stripeRefundId: text(),
 		gatewayLogId: text(),
 		description: text(),
 	},
@@ -2004,12 +2030,21 @@ export const walletLedger = snakeCase.table(
 		uniqueIndex("wallet_ledger_topup_payment_intent_unique")
 			.on(table.stripePaymentIntentId)
 			.where(sql`${table.type} = 'topup'`),
-		// Idempotency guard: at most one reversal row per PaymentIntent, so
+		// Idempotency guard: at most one reversal row per Stripe refund, so
 		// concurrent / re-delivered charge.refunded webhooks can't double-reverse a
-		// wallet (debit twice + claw back margin twice).
-		uniqueIndex("wallet_ledger_reversal_payment_intent_unique")
-			.on(table.stripePaymentIntentId)
+		// wallet (debit twice + claw back margin twice), while each partial refund
+		// of a top-up still books its own reversal.
+		uniqueIndex("wallet_ledger_reversal_refund_unique")
+			.on(table.stripeRefundId)
 			.where(sql`${table.type} = 'reversal'`),
+		// Reversals without a refund id (written by the release before per-refund
+		// booking) stay unique per PaymentIntent, so that release can't
+		// double-reverse while it still serves webhooks during a rollout.
+		uniqueIndex("wallet_ledger_reversal_legacy_payment_intent_unique")
+			.on(table.stripePaymentIntentId)
+			.where(
+				sql`${table.type} = 'reversal' AND ${table.stripeRefundId} IS NULL`,
+			),
 	],
 );
 
@@ -2097,6 +2132,10 @@ export const apiKey = snakeCase.table(
 		status: text({
 			enum: ["active", "inactive", "deleted"],
 		}).default("active"),
+		// Lowest role that may reactivate an inactive key, set when an
+		// organization owner/admin (or master key) or a project admin deactivates
+		// it. Null when the creator, the expiry worker or a legacy write did.
+		deactivatedByRole: text({ enum: ["admin", "project_admin"] }),
 		// Discriminates normal developer keys from embeddable-SDK principals.
 		// `platform_secret` is a long-lived secret on a hidden per-org project.
 		// `platform_publishable` is an intentionally public browser identifier and
@@ -2318,12 +2357,18 @@ export interface ProviderKeyOptions {
 		| "us"
 		| "eu"
 		| "apac"
+		| "au"
+		| "jp"
 		| "us-east-1"
 		| "us-east-2"
 		| "us-west-2"
 		| "eu-central-1"
+		| "eu-north-1"
 		| "eu-west-1"
+		| "eu-west-2"
+		| "eu-west-3"
 		| "ap-northeast-1"
+		| "ap-northeast-2"
 		| "ap-southeast-1"
 		| "ap-southeast-2";
 	azure_resource?: string;
@@ -2357,6 +2402,7 @@ export interface ProviderKeyOptions {
 		| "ap-northeast-1";
 	google_vertex_project_id?: string;
 	google_vertex_token_type?: "api-key" | "oauth";
+	google_vertex_region?: string;
 	vertex_openai_project_id?: string;
 	vertex_openai_region?: "global";
 	vertex_anthropic_region?: string;
@@ -2468,6 +2514,13 @@ export const providerKey = snakeCase.table(
 		// only those for its credits-mode traffic, and a dedicated credential
 		// never serves any other organization. NULL = shared fleet.
 		dedicatedOrganizationIds: text().array(),
+		// Dedicated only: when true, its organizations still fall back to the
+		// shared fleet (shared managed credentials, else the `LLM_*` env vars)
+		// for requests no dedicated credential can serve — down, capped, or a
+		// model it does not cover. Dedicated credentials are always tried first.
+		// False locks the organizations to their dedicated credentials, and any
+		// one locked dedicated credential locks the provider for them.
+		dedicatedFallback: boolean().notNull().default(false),
 		// Region a managed credential is scoped to, mirroring the
 		// `{ENV_VAR}__{REGION}` overrides. NULL means it serves every region the
 		// provider's credential covers.
@@ -2869,6 +2922,7 @@ export const log = snakeCase.table(
 		customHeaders: json().$type<{ [key: string]: string }>(),
 		routingMetadata: json().$type<
 			RoutingMetadataBase & {
+				providerTimingUnavailable?: boolean;
 				filteredProviders?: Array<{
 					providerId: string;
 					reasons: string[];
@@ -2974,6 +3028,13 @@ export const log = snakeCase.table(
 		upstreamRequestId: text(),
 		dataRetentionCleanedUp: boolean().default(false),
 		dataStorageCost: decimal().notNull().default("0"),
+		// Gateway deployment that served the request: "eu" on the EU endpoint,
+		// NULL on the default gateway.
+		gatewayRegion: text(),
+		// Where the serving deployment runs inference ("eu", "us", "global", …),
+		// from the packages/models classification. NULL when no catalogue
+		// provider served the request.
+		inferenceLocation: text(),
 		params: json().$type<{
 			safety_identifier?: string;
 			image_config?: {
@@ -3391,13 +3452,21 @@ export const ssoProvider = snakeCase.table(
 		// When true, users whose email domain matches this connection may only
 		// sign in via SSO; password/social/passkey sessions are rejected.
 		enforced: boolean().notNull().default(false),
-		// Better Auth's SSO domain-verification flag. The SAML callback only
-		// implicitly links an SSO login to an existing user (e.g. one
-		// pre-provisioned via SCIM) when the provider's domain is verified and
-		// the asserted email is on that domain; otherwise such logins fail with
-		// `account_not_linked`. We stamp it true at registration instead of
-		// running the plugin's DNS-TXT verification flow.
+		// Better Auth's SSO domain-verification flag. The plugin refuses SAML
+		// sign-in through an unverified provider, and only implicitly links an
+		// SSO login to an existing user (e.g. one pre-provisioned via SCIM) when
+		// the provider's domain is verified and the asserted email is on it. On
+		// the hosted service it is set only after DNS TXT proof of every domain
+		// in `domain` (see lib/sso-domain-verification.ts); self-hosted installs
+		// trust their org admins and set it at registration.
 		domainVerified: boolean().notNull().default(false),
+		// Domains an already-verified connection added that still await DNS
+		// proof (comma-separated). They are kept out of `domain` so they grant
+		// no trust and existing logins keep working until they are verified.
+		pendingDomains: text(),
+		// Random value the org publishes as a DNS TXT record to prove it owns
+		// the connection's domains.
+		domainVerificationToken: text(),
 	},
 	(table) => [
 		index("sso_provider_organization_id_idx").on(table.organizationId),
@@ -4078,6 +4147,9 @@ export const modelProviderMapping = snakeCase.table(
 		// of them. Populated for Airside-materialized mappings only — static
 		// rows keep their catalogue definition.
 		supportedToolChoices: json().$type<ToolChoiceMode[]>(),
+		// Inline remote image URLs as data URLs before the upstream call. Like
+		// supportedToolChoices, populated for Airside-materialized mappings only.
+		requiresBase64Images: boolean(),
 		jsonOutput: boolean().default(false).notNull(),
 		jsonOutputSchema: boolean().default(false).notNull(),
 		webSearch: boolean().default(false).notNull(),
@@ -4144,6 +4216,20 @@ export const aggregationProgress = snakeCase.table(
 	],
 );
 
+function mappingPerformanceColumns() {
+	return {
+		performanceRequestCount: integer().notNull().default(0),
+		performanceGatewayErrors: integer().notNull().default(0),
+		performanceUpstreamErrors: integer().notNull().default(0),
+		effectiveTtftMs: bigint({ mode: "number" }).notNull().default(0),
+		effectiveTtftCount: integer().notNull().default(0),
+		responseDurationMs: bigint({ mode: "number" }).notNull().default(0),
+		responseCount: integer().notNull().default(0),
+		throughputDurationMs: bigint({ mode: "number" }).notNull().default(0),
+		throughputOutputTokens: bigint({ mode: "number" }).notNull().default(0),
+	};
+}
+
 export const modelProviderMappingHistory = snakeCase.table(
 	"model_provider_mapping_history",
 	{
@@ -4184,6 +4270,7 @@ export const modelProviderMappingHistory = snakeCase.table(
 		totalTokens: integer().notNull().default(0),
 		totalReasoningTokens: integer().notNull().default(0),
 		totalCachedTokens: integer().notNull().default(0),
+		totalCacheWriteTokens: integer().notNull().default(0),
 		totalDuration: integer().notNull().default(0),
 		totalTimeToFirstToken: integer().notNull().default(0),
 		totalTimeToFirstReasoningToken: integer().notNull().default(0),
@@ -4193,14 +4280,16 @@ export const modelProviderMappingHistory = snakeCase.table(
 		// request count instead would dilute it with every non-streaming request.
 		timeToFirstTokenCount: integer().notNull().default(0),
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
+		...mappingPerformanceColumns(),
 		totalCost: real().notNull().default(0),
 		// Per-token-type slices of totalCost, so the admin dashboard can attribute
-		// spend to input/cached/output tokens instead of only showing one lump sum.
-		// They do not necessarily add up to totalCost, which also covers per-request,
-		// image, audio, video and cache-write charges.
+		// spend to input/cached/cache-write/output tokens instead of only showing one
+		// lump sum. They do not necessarily add up to totalCost, which also covers
+		// per-request, image, audio and video charges.
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// Service-tier coverage. `explicit` counts requests that asked for a
 		// premium tier themselves; `implicit` counts the dev-plan default the
 		// gateway applies on the org's behalf, which still narrows routing to
@@ -4331,6 +4420,7 @@ export const modelHistory = snakeCase.table(
 		totalTokens: integer().notNull().default(0),
 		totalReasoningTokens: integer().notNull().default(0),
 		totalCachedTokens: integer().notNull().default(0),
+		totalCacheWriteTokens: integer().notNull().default(0),
 		totalDuration: integer().notNull().default(0),
 		totalTimeToFirstToken: integer().notNull().default(0),
 		totalTimeToFirstReasoningToken: integer().notNull().default(0),
@@ -4343,6 +4433,7 @@ export const modelHistory = snakeCase.table(
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// See model_provider_mapping_history: service-tier coverage counters. These
 		// are the model-level totals, i.e. the denominator for "what share of this
 		// model's traffic carries a service tier".
@@ -4407,18 +4498,25 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		totalTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
+		...mappingPerformanceColumns(),
 		totalCost: real().notNull().default(0),
 		// See model_provider_mapping_history: per-token-type slices of totalCost.
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// See model_provider_mapping_history: service-tier coverage counters.
 		serviceTierExplicitCount: integer().notNull().default(0),
 		serviceTierImplicitCount: integer().notNull().default(0),
@@ -4545,9 +4643,14 @@ export const modelHistoryHourly = snakeCase.table(
 		totalTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalReasoningTokens: bigint({ mode: "number" }).notNull().default(0),
 		totalCachedTokens: bigint({ mode: "number" }).notNull().default(0),
-		totalDuration: integer().notNull().default(0),
-		totalTimeToFirstToken: integer().notNull().default(0),
-		totalTimeToFirstReasoningToken: integer().notNull().default(0),
+		totalCacheWriteTokens: bigint({ mode: "number" }).notNull().default(0),
+		// Same for the latency totals, in milliseconds: about 600 requests in
+		// flight for the whole hour pass the 32-bit range.
+		totalDuration: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstToken: bigint({ mode: "number" }).notNull().default(0),
+		totalTimeToFirstReasoningToken: bigint({ mode: "number" })
+			.notNull()
+			.default(0),
 		// See model_provider_mapping_history: the denominator for the TTFT
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
@@ -4557,6 +4660,7 @@ export const modelHistoryHourly = snakeCase.table(
 		totalInputCost: real().notNull().default(0),
 		totalOutputCost: real().notNull().default(0),
 		totalCachedInputCost: real().notNull().default(0),
+		totalCacheWriteInputCost: real().notNull().default(0),
 		// See model_provider_mapping_history: service-tier coverage counters.
 		serviceTierExplicitCount: integer().notNull().default(0),
 		serviceTierImplicitCount: integer().notNull().default(0),
@@ -5069,10 +5173,12 @@ export const auditLogActions = [
 	"organization.manage",
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
+	"organization.api_key_lifetime.update",
 	// Project
 	"project.create",
 	"project.update",
 	"project.delete",
+	"project.budget_update",
 	// Team
 	"team_member.add",
 	"team_member.update",
@@ -5121,6 +5227,9 @@ export const auditLogActions = [
 	"organization_skill.create",
 	"organization_skill.update",
 	"organization_skill.delete",
+	// Shared coding-agent sessions
+	"shared_sessions.update",
+	"shared_sessions.delete",
 	// Prompt management
 	"prompt.create",
 	"prompt.update",
@@ -5197,6 +5306,7 @@ export const auditLogActions = [
 	"sso_provider.create",
 	"sso_provider.update",
 	"sso_provider.delete",
+	"sso_provider.verify_domain",
 	"sso_role_mapping.create",
 	"sso_role_mapping.delete",
 	"sso_team_mapping.create",
@@ -5234,6 +5344,7 @@ export const auditLogResourceTypes = [
 	"custom_model",
 	"prompt",
 	"organization_skill",
+	"shared_session",
 	"notification_channel",
 	"compliance_alert",
 	"data_stream",
@@ -6243,6 +6354,7 @@ export const providerClaim = snakeCase.table(
 		// 0 = none, 1 = Type I, 2 = Type II, null = not stated.
 		soc2: integer(),
 		iso27001: boolean(),
+		hipaa: boolean(),
 		profileUpdatedAt: timestamp(),
 		claimedBy: text().references(() => user.id, { onDelete: "set null" }),
 		status: text({ enum: ["pending", "active", "rejected", "revoked"] })
@@ -6276,6 +6388,8 @@ export interface AirworthyAttestedProfile {
 	gdpr: boolean | null;
 	soc2: 0 | 1 | 2 | null;
 	iso27001: boolean | null;
+	// Absent on certificates issued before carriers could declare HIPAA.
+	hipaa?: boolean | null;
 }
 
 // Airworthy: LLM Gateway's certificate that an Airside carrier's declared
@@ -6337,6 +6451,7 @@ export interface AirsideModelMetadataChanges {
 	audio?: boolean;
 	tools?: boolean;
 	supportedToolChoices?: ToolChoiceMode[] | null;
+	requiresBase64Images?: boolean;
 	jsonOutput?: boolean;
 	jsonOutputSchema?: boolean;
 	reasoning?: boolean;
@@ -6403,6 +6518,9 @@ export const providerDraftModel = snakeCase.table(
 		// serving stack mishandles a mode, e.g. answering "required" with the
 		// raw tool markup as assistant content.
 		supportedToolChoices: jsonb().$type<ToolChoiceMode[]>(),
+		// The endpoint takes images only as data URLs, so the gateway fetches
+		// remote image URLs and inlines them before the request goes upstream.
+		requiresBase64Images: boolean().notNull().default(false),
 		jsonOutput: boolean().notNull().default(false),
 		jsonOutputSchema: boolean().notNull().default(false),
 		reasoning: boolean().notNull().default(false),
@@ -6485,6 +6603,8 @@ export interface ProviderModelVerificationProbe {
 	label: string;
 	status: "passed" | "failed";
 	feedback?: string;
+	/** A failure that proves nothing (timeout, 5xx), so it narrows nothing. */
+	inconclusive?: boolean;
 }
 
 export interface ProviderModelVerificationCheck {
@@ -6523,6 +6643,8 @@ export interface ProviderModelVerificationTarget {
 	tools: boolean;
 	/** Declared `tool_choice` modes; null/empty means all of them. */
 	supportedToolChoices?: ToolChoiceMode[] | null;
+	/** Images go upstream inlined only, so preflight skips the image URL probe. */
+	requiresBase64Images?: boolean;
 	jsonOutput: boolean;
 	jsonOutputSchema: boolean;
 	reasoning: boolean;

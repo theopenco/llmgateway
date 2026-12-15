@@ -1,14 +1,16 @@
-import { devpassOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "Coding models on DevPass — full directory";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "DevPass: Coding models. One key.";
 
-export default function ModelsOgImage() {
-	return devpassOgImage({
-		eyebrow: "Models",
-		title: "Every coding model, one key",
-		subtitle: `Browse 100+ models — filter by tier, capabilities, provider, price, and context size.`,
-		path: "/models",
+export default function Image() {
+	return socialCard({
+		brand: "devpass",
+		eyebrow: "Model directory",
+		title: "Coding models.",
+		accent: "One key.",
 	});
 }

@@ -119,6 +119,10 @@ export const AnimatedBeam: React.FC<AnimatedBeamProps> = ({
 		endYOffset,
 	]);
 
+	if (!pathD) {
+		return null;
+	}
+
 	return (
 		<svg
 			fill="none"
@@ -157,20 +161,19 @@ export const AnimatedBeam: React.FC<AnimatedBeamProps> = ({
 				>
 					{/* SMIL runs the sweep natively, so the page keeps no JS
 					    animation loop running for beams that are off screen. */}
-					{pathD &&
-						(["x1", "x2"] as const).map((attribute) => (
-							<animate
-								key={attribute}
-								attributeName={attribute}
-								values={gradientCoordinates[attribute]}
-								keyTimes="0;1"
-								calcMode="spline"
-								keySplines="0.16 1 0.3 1"
-								begin={`${delay}s`}
-								dur={`${sweepDuration}s`}
-								repeatCount="indefinite"
-							/>
-						))}
+					{(["x1", "x2"] as const).map((attribute) => (
+						<animate
+							key={attribute}
+							attributeName={attribute}
+							values={gradientCoordinates[attribute]}
+							keyTimes="0;1"
+							calcMode="spline"
+							keySplines="0.16 1 0.3 1"
+							begin={`${delay}s`}
+							dur={`${sweepDuration}s`}
+							repeatCount="indefinite"
+						/>
+					))}
 					<stop stopColor={gradientStartColor} stopOpacity="0" />
 					<stop stopColor={gradientStartColor} />
 					<stop offset="32.5%" stopColor={gradientStopColor} />

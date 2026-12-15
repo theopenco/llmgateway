@@ -654,7 +654,7 @@ export function CrmCallBrief({
 			) : null}
 
 			{call.account ? (
-				<div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_420px]">
+				<div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_420px]">
 					<div className="flex min-w-0 flex-col gap-5">
 						{detail ? (
 							<CompanyCard detail={detail} />

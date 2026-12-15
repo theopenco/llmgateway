@@ -3,7 +3,6 @@
 import { Stamp } from "lucide-react";
 import { motion } from "motion/react";
 import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -20,6 +19,7 @@ import { getCookie, setCookie } from "@/lib/cookies";
 import { useApi } from "@/lib/fetch-client";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 // "Maybe later" keeps the census quiet for two weeks within the current
 // quarterly wave; a submission silences it for the rest of the quarter
@@ -109,7 +109,7 @@ export default function SurveyReminderDialog() {
 		>
 			<DialogContent
 				data-testid="census-dialog"
-				className="overflow-hidden border-dashed border-stone-400/70 dark:border-stone-600/70"
+				className="overflow-x-hidden border-dashed border-stone-400/70 dark:border-stone-600/70"
 			>
 				{/* Inked census stamp, slammed into the corner on open */}
 				<motion.div
@@ -128,7 +128,7 @@ export default function SurveyReminderDialog() {
 				</motion.div>
 
 				<DialogHeader>
-					<div className="font-mono text-[10px] uppercase tracking-[0.35em] text-stone-500 dark:text-stone-400">
+					<div className="pr-16 font-mono text-[10px] uppercase tracking-[0.35em] text-stone-500 dark:text-stone-400">
 						DevPass Model Census · Q{data.quarter} {data.year}
 					</div>
 					<DialogTitle className="pr-16 text-balance">
@@ -141,7 +141,7 @@ export default function SurveyReminderDialog() {
 						passport the moment you do — every quarter you take part.
 					</DialogDescription>
 				</DialogHeader>
-				<DialogFooter className="gap-2 sm:gap-0">
+				<DialogFooter>
 					<Button
 						variant="ghost"
 						onClick={dismiss}

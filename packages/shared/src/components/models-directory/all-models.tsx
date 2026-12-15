@@ -112,6 +112,14 @@ import {
 	formatPerSecondPriceLabel,
 	formatPerUnitPrice,
 } from "./format";
+import {
+	InferenceLocationBadge,
+	isEuMapping,
+	mappingInferenceLocation,
+	parseRegionFilter,
+	REGION_FILTER_LABELS,
+	REGION_FILTERS,
+} from "./inference-location";
 import { hasBatchSupport } from "./mapping-capabilities";
 import { ModelCard } from "./model-card";
 import { applyCategoryFilter } from "./model-category-filters";
@@ -130,6 +138,7 @@ import {
 	parseStrictPrice,
 	PRICE_UNIT_FIELDS,
 } from "./pricing-schedule";
+import { normalizeSearchText } from "./search-normalize";
 import { isVisibleMapping } from "./status-filters";
 import {
 	applyUseCaseFilter,
@@ -501,8 +510,8 @@ function formatPrice(
 	if (discountNum > 0) {
 		const discountedPrice = (priceNum * 1e6 * (1 - discountNum)).toFixed(2);
 		return (
-			<div className="flex flex-col items-end">
-				<div className="flex items-center gap-1">
+			<div className="flex max-w-full flex-col items-end">
+				<div className="flex flex-wrap items-center justify-end gap-x-1">
 					<span className="line-through text-muted-foreground text-xs">
 						${originalPrice}
 					</span>
@@ -646,6 +655,9 @@ const ModelTableRow = React.memo(
 										</span>
 									)}
 								</Link>
+							)}
+							{isEuMapping(row.provider) && (
+								<InferenceLocationBadge location="eu" />
 							)}
 							{isCustom && (
 								<Badge
@@ -1399,8 +1411,8 @@ export function AllModels({
 	const urlCategory = searchParams.get("category");
 
 	// The status chips are single-select: `?status=` holds at most one value.
-	// Legacy `?deactivated=true` links map onto the Deactivated chip so old
-	// URLs keep working. No param means the default view (no status filter).
+	// A legacy `?deactivated=true` link keeps its inclusive "show deactivated
+	// too" view unless an explicit status chip is also set.
 	function getStatusFilterFromUrl(
 		searchParams: URLSearchParams,
 	): ModelMappingStatus | null {
@@ -1408,7 +1420,7 @@ export function AllModels({
 		if (status && isModelMappingStatus(status) && status !== "active") {
 			return status;
 		}
-		return searchParams.get("deactivated") === "true" ? "deactivated" : null;
+		return null;
 	}
 
 	const [filters, setFilters] = useState(() => {
@@ -1446,7 +1458,11 @@ export function AllModels({
 			capabilities,
 			selectedProvider: searchParams.get("provider") ?? "all",
 			status: getStatusFilterFromUrl(searchParams),
+			showDeactivated:
+				searchParams.get("deactivated") === "true" &&
+				getStatusFilterFromUrl(searchParams) === null,
 			source: searchParams.get("source") ?? "all",
+			region: parseRegionFilter(searchParams.get("region")),
 			eligibleOnly: searchParams.get("eligibility") === "eligible",
 			inputPrice: {
 				min: searchParams.get("inputPriceMin") ?? "",
@@ -1468,7 +1484,8 @@ export function AllModels({
 	});
 
 	// Same-page links (e.g. the Lounge plan lists on /models) change the query
-	// without remounting, so follow the URL for the Lounge plan and panel.
+	// without remounting, so follow the URL for the Lounge plan, region and
+	// panel.
 	const urlLoungePlan = showLoungePlanFilter
 		? (searchParams.get("lounge") ?? "all")
 		: "all";
@@ -1480,6 +1497,12 @@ export function AllModels({
 				: { ...prev, loungePlan: urlLoungePlan },
 		);
 	}, [urlLoungePlan]);
+	const urlRegion = parseRegionFilter(searchParams.get("region"));
+	useEffect(() => {
+		setFilters((prev) =>
+			prev.region === urlRegion ? prev : { ...prev, region: urlRegion },
+		);
+	}, [urlRegion]);
 	useEffect(() => {
 		if (urlShowFilters) {
 			setShowFilters(true);
@@ -1578,7 +1601,7 @@ export function AllModels({
 
 	const setStatusFilter = useCallback(
 		(status: ModelMappingStatus | null) => {
-			setFilters((prev) => ({ ...prev, status }));
+			setFilters((prev) => ({ ...prev, status, showDeactivated: false }));
 			updateUrlWithFilters({
 				status: status ?? undefined,
 				deactivated: undefined,
@@ -1599,7 +1622,7 @@ export function AllModels({
 					mapping,
 					{
 						status: filters.status,
-						showDeactivated: false,
+						showDeactivated: filters.showDeactivated,
 						eligibleOnly: filters.eligibleOnly,
 					},
 					now,
@@ -1611,7 +1634,13 @@ export function AllModels({
 			totalModelCount: visibleModelCount,
 			totalProviderCount: providers.length,
 		};
-	}, [models, providers, filters.status, filters.eligibleOnly]);
+	}, [
+		models,
+		providers,
+		filters.status,
+		filters.showDeactivated,
+		filters.eligibleOnly,
+	]);
 
 	const modelsWithProviders: ModelWithProviders[] = useMemo(() => {
 		const now = new Date();
@@ -1630,17 +1659,49 @@ export function AllModels({
 			.map((model) => {
 				// Filter out deprecated provider mappings, plus deactivated ones
 				// unless the visitor opted into seeing them; with a status chip
-				// active only mappings of exactly that status remain
-				const visibleMappings = model.mappings.filter((mapping) =>
-					isVisibleMapping(
-						mapping,
-						{
-							status: filters.status,
-							showDeactivated: false,
-							eligibleOnly: filters.eligibleOnly,
-						},
-						now,
-					),
+				// active only mappings of exactly that status remain.
+				// The region filter and the EU category keep only deployments in
+				// that location, so a model stays listed, and a provider counted,
+				// only through a mapping that runs there.
+				const visibleMappings = model.mappings.filter(
+					(mapping) =>
+						providerRowPassesFilters(model, mapping, {
+							providerFilter:
+								filters.selectedProvider === "all"
+									? null
+									: filters.selectedProvider,
+							capabilities: filters.capabilities,
+							categoryFilter,
+							category: filters.category,
+						}) &&
+						withinBounds(
+							inputPriceInUnit(mapping, priceUnit),
+							filters.inputPrice.min,
+							filters.inputPrice.max,
+						) &&
+						withinBounds(
+							outputPriceInUnit(mapping, priceUnit),
+							filters.outputPrice.min,
+							filters.outputPrice.max,
+						) &&
+						withinBounds(
+							mapping.contextSize ?? null,
+							filters.contextSize.min,
+							filters.contextSize.max,
+						) &&
+						(!priceUnit || minUnitPrice(mapping, priceUnit) !== null) &&
+						isVisibleMapping(
+							mapping,
+							{
+								status: filters.status,
+								showDeactivated: filters.showDeactivated,
+								eligibleOnly: filters.eligibleOnly,
+							},
+							now,
+						) &&
+						(filters.region === "all" ||
+							mappingInferenceLocation(mapping) === filters.region) &&
+						(categoryFilter !== "eu" || isEuMapping(mapping)),
 				);
 
 				return {
@@ -1665,19 +1726,15 @@ export function AllModels({
 				)
 			: baseModels;
 
-		// Fuzzy search: token-based, accent-insensitive, ignores punctuation.
+		// Fuzzy search: token-based, accent-insensitive for Latin letters, and
+		// ignores punctuation (see normalizeSearchText).
 		// The query only needs tokenizing once, not once per model.
-		const normalize = (str: string) =>
-			str
-				.toLowerCase()
-				.normalize("NFD")
-				.replace(/[\u0300-\u036f]/g, "") // strip accents
-				.replace(/[^a-z0-9]/g, "");
+		const normalize = normalizeSearchText;
 		const queryTokens = deferredSearchQuery
 			.trim()
 			.toLowerCase()
 			.split(/\s+/)
-			.map((t: string) => t.replace(/[^a-z0-9]/g, ""))
+			.map(normalize)
 			.filter(Boolean);
 		const normalizedQuery = normalize(deferredSearchQuery);
 
@@ -1701,9 +1758,11 @@ export function AllModels({
 				);
 				const containsPhrase = normalizedQuery
 					? haystack.includes(normalizedQuery)
-					: true;
+					: false;
 
-				if (!(containsAllTokens || containsPhrase)) {
+				// A query with nothing searchable in it (only spaces or punctuation)
+				// filters nothing.
+				if (normalizedQuery && !(containsAllTokens || containsPhrase)) {
 					return false;
 				}
 			}
@@ -2040,7 +2099,9 @@ export function AllModels({
 		Object.values(filters.capabilities).some(Boolean) ||
 		(filters.selectedProvider && filters.selectedProvider !== "all") ||
 		filters.status !== null ||
+		filters.showDeactivated ||
 		(filters.source && filters.source !== "all") ||
+		filters.region !== "all" ||
 		filters.eligibleOnly ||
 		filters.inputPrice.min ||
 		filters.inputPrice.max ||
@@ -2220,7 +2281,9 @@ export function AllModels({
 			) as CapabilityToggles,
 			selectedProvider: "all",
 			status: null,
+			showDeactivated: false,
 			source: "all",
+			region: "all",
 			eligibleOnly: false,
 			inputPrice: { min: "", max: "" },
 			outputPrice: { min: "", max: "" },
@@ -2243,6 +2306,7 @@ export function AllModels({
 			status: undefined,
 			deactivated: undefined,
 			source: undefined,
+			region: undefined,
 			eligibility: undefined,
 			inputPriceMin: undefined,
 			inputPriceMax: undefined,
@@ -2703,6 +2767,36 @@ export function AllModels({
 										</SelectItem>
 									);
 								})}
+							</SelectContent>
+						</Select>
+
+						<div className="font-medium text-sm">Region</div>
+						<Select
+							value={filters.region}
+							onValueChange={(value) => {
+								const region = parseRegionFilter(value);
+								setFilters((prev) => ({ ...prev, region }));
+								updateUrlWithFilters({
+									region: region === "all" ? undefined : region,
+									page: undefined,
+								});
+							}}
+						>
+							<SelectTrigger className="w-full" aria-label="Region">
+								<SelectValue placeholder="All regions" />
+							</SelectTrigger>
+							<SelectContent>
+								<SelectItem value="all">
+									<div className="flex items-center gap-2">
+										<Globe className="h-4 w-4 text-muted-foreground" />
+										All regions
+									</div>
+								</SelectItem>
+								{REGION_FILTERS.map((region) => (
+									<SelectItem key={region} value={region}>
+										{REGION_FILTER_LABELS[region]}
+									</SelectItem>
+								))}
 							</SelectContent>
 						</Select>
 
@@ -3167,10 +3261,15 @@ export function AllModels({
 				<div
 					className={cn("container mx-auto px-4 pb-8 space-y-6", {
 						"pt-40": children,
+						"px-0 sm:px-4": hideHeader,
 					})}
 				>
 					<TooltipProvider delayDuration={300} skipDelayDuration={100}>
-						<div className="container mx-auto py-8 space-y-6">
+						<div
+							className={cn("container mx-auto py-8 space-y-6", {
+								"py-4 sm:py-8": hideHeader,
+							})}
+						>
 							{!hideHeader && (
 								<div className="flex items-start md:items-center justify-between flex-col md:flex-row gap-4">
 									<div>
@@ -3253,7 +3352,9 @@ export function AllModels({
 													Object.values(filters.capabilities).filter(Boolean)
 														.length,
 													filters.status ? 1 : 0,
+													filters.showDeactivated ? 1 : 0,
 													filters.source && filters.source !== "all" ? 1 : 0,
+													filters.region !== "all" ? 1 : 0,
 													filters.eligibleOnly ? 1 : 0,
 													[
 														filters.inputPrice.min,

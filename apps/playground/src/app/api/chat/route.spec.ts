@@ -3,6 +3,8 @@ import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
+import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
+
 import { POST } from "./route";
 
 const fixture = vi.hoisted(() => ({
@@ -79,10 +81,11 @@ beforeEach(() => {
 	});
 });
 
-function request(extra: Record<string, unknown> = {}) {
+function request(extra: Record<string, unknown> = {}, signal?: AbortSignal) {
 	return new Request("http://localhost/api/chat", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
+		signal,
 		body: JSON.stringify({
 			apiKey: "test-token",
 			model: "auto",
@@ -289,4 +292,103 @@ describe("Lounge connector chat", () => {
 		expect(await response.json()).toEqual({ error: "Invalid JSON body" });
 		expect(fixture.api).not.toHaveBeenCalled();
 	});
+});
+
+describe("Lounge chat stream failures", () => {
+	it("ends a reply whose upstream drops with an error event, not a broken response", async () => {
+		const parts = [
+			{ type: "text-start" as const, id: "answer" },
+			{ type: "text-delta" as const, id: "answer", delta: "Partial plan" },
+		];
+		fixture.model = new MockLanguageModelV4({
+			doStream: async () => ({
+				stream: new ReadableStream({
+					pull(controller) {
+						const part = parts.shift();
+						if (part) {
+							controller.enqueue(part);
+						} else {
+							controller.error(new TypeError("terminated"));
+						}
+					},
+				}),
+			}),
+		});
+		const response = await POST(request({ connector_ids: [] }));
+		const content = await response.text();
+		expect(content).toContain("Partial plan");
+		expect(content).toContain(
+			JSON.stringify({
+				type: "error",
+				errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+			}),
+		);
+		expect(content.trimEnd().endsWith("data: [DONE]")).toBe(true);
+	});
+
+	it("aborts the gateway request when the browser disconnects", async () => {
+		let upstreamSignal: AbortSignal | undefined;
+		fixture.model = new MockLanguageModelV4({
+			doStream: async ({ abortSignal }) => {
+				upstreamSignal = abortSignal;
+				return {
+					stream: new ReadableStream({
+						start(controller) {
+							controller.enqueue({ type: "text-start", id: "answer" });
+							controller.enqueue({
+								type: "text-delta",
+								id: "answer",
+								delta: "Thinking",
+							});
+						},
+					}),
+				};
+			},
+		});
+		const consoleError = vi.spyOn(console, "error");
+		const browser = new AbortController();
+		const response = await POST(request({ connector_ids: [] }, browser.signal));
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		let received = "";
+		while (!received.includes("Thinking")) {
+			const { value } = await reader.read();
+			received += decoder.decode(value, { stream: true });
+		}
+		browser.abort();
+		await reader.cancel();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(upstreamSignal?.aborted).toBe(true);
+		expect(consoleError).not.toHaveBeenCalled();
+	});
+});
+
+describe("Lounge response speed", () => {
+	it.each([undefined, "priority"])(
+		"passes only an explicit priority tier to the gateway: %s",
+		async (tier) => {
+			const response = await POST(
+				request({
+					model: "openai/gpt-6.3-astra",
+					service_tier: tier,
+					reasoning_effort: "max",
+				}),
+			);
+			await response.text();
+			const { extraBody } = fixture.provider.mock.calls[0][0];
+			expect(extraBody.reasoning_effort).toBe("max");
+			if (tier) {
+				expect(extraBody.service_tier).toBe(tier);
+			} else {
+				expect(extraBody).not.toHaveProperty("service_tier");
+			}
+		},
+	);
+	it.each(["fast", "flex", null, 1])(
+		"rejects unsupported chat tiers before starting a request: %j",
+		async (service_tier) => {
+			expect((await POST(request({ service_tier }))).status).toBe(400);
+			expect(fixture.provider).not.toHaveBeenCalled();
+		},
+	);
 });

@@ -1,15 +1,17 @@
-import { devpassOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "DevPass setup guides for coding agents";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "DevPass: Connect your coding agent";
 
-export default function GuidesOgImage() {
-	return devpassOgImage({
-		eyebrow: "Guides",
-		title: "Plug DevPass into your coding agent",
-		subtitle:
-			"Step-by-step setup for Claude Code, OpenCode, Cursor, Cline, and every OpenAI-compatible tool.",
-		path: "/guides",
+export default function Image() {
+	return socialCard({
+		brand: "devpass",
+		eyebrow: "Setup guides",
+		title: "Connect your",
+		accent: "coding agent",
+		art: "guides",
 	});
 }
