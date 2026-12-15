@@ -131,7 +131,9 @@ export default function CrewPage() {
 	const invites = data?.invites ?? [];
 	const limit = data?.limit ?? 10;
 	const isOwner = data?.viewerRole === "owner";
-	const seatsUsed = members.length + invites.length;
+	// Invitee emails are owner-only; every member gets the count.
+	const seatsUsed =
+		members.length + (data?.pendingInviteCount ?? invites.length);
 
 	return (
 		<div className="space-y-6" data-testid="crew-page">

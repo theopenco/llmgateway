@@ -1,15 +1,15 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-import { MARKETING_STATS } from "@llmgateway/shared";
-
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Open Source";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Host your own gateway.";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Open Source",
-		title: "Self-Host Your AI Gateway",
-		subtitle: `Open source under AGPLv3. Route ${MARKETING_STATS.models} models across ${MARKETING_STATS.providers} providers through one OpenAI-compatible endpoint.`,
+	return socialCard({
+		eyebrow: "Open source · AGPLv3",
+		title: "Host your",
+		accent: "own gateway.",
 	});
 }

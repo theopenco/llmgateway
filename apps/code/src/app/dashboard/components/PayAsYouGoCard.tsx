@@ -2,7 +2,6 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { CreditCard, Loader2, RefreshCw, Wallet } from "lucide-react";
-import { usePostHog } from "posthog-js/react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -20,6 +19,7 @@ import {
 	CREDIT_TOP_UP_MAX_AMOUNT,
 	CREDIT_TOP_UP_MIN_AMOUNT,
 } from "@llmgateway/shared";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 interface PayAsYouGoCardProps {
 	organizationId: string | null;

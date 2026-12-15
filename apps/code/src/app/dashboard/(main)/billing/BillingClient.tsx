@@ -5,11 +5,10 @@ import { formatDistanceToNowStrict } from "date-fns";
 import { Info, Loader2 } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { usePostHog } from "posthog-js/react";
 import { useState } from "react";
 import { toast } from "sonner";
 
-import { usePlans } from "@/app/dashboard/plans";
+import { getCycleCarriedIn, usePlans } from "@/app/dashboard/plans";
 import { CHANGE_PLAN_SECTION_ID } from "@/app/dashboard/types";
 import {
 	invalidateDevPlanStatus,
@@ -20,7 +19,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
 import { loadStripeInstance } from "@/lib/stripe";
-import { cn } from "@/lib/utils";
+import { cn, formatUsd } from "@/lib/utils";
 
 import {
 	formatDateTime,
@@ -28,6 +27,7 @@ import {
 	type DevPlanCancellationReason,
 } from "@llmgateway/shared";
 import { useRerenderAt } from "@llmgateway/shared/components";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { TierChangeTiming } from "@/app/dashboard/components/ActivePlanChangeTier";
 import type { PlanTier } from "@/app/dashboard/types";
@@ -413,6 +413,7 @@ export default function BillingClient({
 	const pendingIsUpgrade =
 		(pendingPlanData?.price ?? 0) > (currentPlanData?.price ?? 0);
 	const paymentPastDue = devPlanStatus.subscriptionPaymentStatus === "past_due";
+	const carriedIn = getCycleCarriedIn(plans, devPlanStatus);
 
 	// Plan lifecycle moments are rendered to the minute with the zone name:
 	// "when exactly does my plan stop working" is a support question a bare
@@ -489,6 +490,9 @@ export default function BillingClient({
 						<p className="mt-1 text-sm text-muted-foreground">
 							${currentPlanData?.price ?? 0}/mo · ${currentPlanData?.usage ?? 0}{" "}
 							in monthly usage
+							{carriedIn > 0
+								? ` · +${formatUsd(carriedIn)} carried over this cycle`
+								: null}
 						</p>
 						<p className="mt-0.5 text-xs text-muted-foreground">
 							{renewalHint}

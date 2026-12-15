@@ -509,6 +509,50 @@ describe("admin unstable mappings", () => {
 		);
 	});
 
+	test("drilldown groups error pages that differ only by timestamps", async () => {
+		const page = (at: string, date: string) =>
+			`<title>mistral.ai | 502: Bad gateway</title><div class="mt-3">${at} UTC</div><p>Date: ${date}</p><p>model mistral-large-2411</p>`;
+		await seedLog({
+			hasError: true,
+			statusCode: 502,
+			responseText: page(
+				"2025-12-10 05:00:27",
+				"Wed, 10 Dec 2025 05:00:27 GMT",
+			),
+		});
+		await seedLog({
+			hasError: true,
+			statusCode: 502,
+			responseText: page(
+				"2025-12-10T23:59:59.123Z",
+				"Wed, 10 Dec 2025 23:59:59 GMT",
+			),
+		});
+		await seedLog({
+			hasError: true,
+			statusCode: 502,
+			responseText: page(
+				"2025-12-11 00:00:01",
+				"Thu, 11 Dec 2025 00:00:01 GMT",
+			),
+		});
+
+		const res = await app.request(
+			"/admin/unstable-mappings/errors?model=openai/gpt-4o-mini&provider=openai",
+			{ headers: { Cookie: cookie } },
+		);
+		expect(res.status).toBe(200);
+		const body = (await res.json()) as {
+			errors: { responseText: string | null; count: number }[];
+		};
+		expect(body.errors).toEqual([
+			expect.objectContaining({
+				responseText: page("<timestamp>", "<timestamp>"),
+				count: 3,
+			}),
+		]);
+	});
+
 	test("drilldown buckets each error shape across the window", async () => {
 		const bucketMs = 60_000;
 		const tenBucketsMs = 10 * bucketMs;

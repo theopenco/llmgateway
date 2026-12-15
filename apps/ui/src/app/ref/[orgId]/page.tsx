@@ -53,7 +53,15 @@ export async function generateMetadata({
 			title,
 			description,
 			type: "website",
-			images: ["/opengraph.png?v=3"],
+			images: [
+				{
+					url: "/opengraph.png?v=4",
+					width: 1200,
+					height: 630,
+					type: "image/png",
+					alt: "LLM Gateway: one API for AI models",
+				},
+			],
 		},
 		twitter: { card: "summary_large_image", title, description },
 	};

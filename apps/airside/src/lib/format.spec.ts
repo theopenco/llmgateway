@@ -1,6 +1,24 @@
 import { describe, expect, it } from "vitest";
 
-import { perMillionToPerToken, perTokenToPerMillion } from "./format";
+import {
+	perMillionToPerToken,
+	perTokenToPerMillion,
+	formatPerMillion,
+} from "./format";
+
+describe("formatPerMillion", () => {
+	it.each([
+		["0", "$0/M"],
+		["4e-7", "$0.4/M"],
+		["0.00123456", "$1,234.56/M"],
+		["4e-10", "$0.0004/M"],
+		["1e-19", "$1e-13/M"],
+		[null, "—"],
+		["abc", "—"],
+	] as const)("shows %s per token as %s", (price, display) => {
+		expect(formatPerMillion(price)).toBe(display);
+	});
+});
 
 describe("price notation", () => {
 	it("shows stored per-token prices as dollars per million", () => {
@@ -32,3 +50,31 @@ describe("price notation", () => {
 		expect(perMillionToPerToken("abc")).toBe("abc");
 	});
 });
+
+describe("fare input", () => {
+	it.each(["1e-13", "0.0000000000001"])(
+		"converts %s without emitting two exponents",
+		(price) => {
+			const stored = perMillionToPerToken(price);
+			expect(stored).toBe("1e-19");
+			expect(perTokenToPerMillion(stored)).toBe("1e-13");
+		},
+	);
+	it.each(["0x1F", "0b11", "   "])(
+		"does not turn %s into a valid fare",
+		(price) => {
+			expect(perMillionToPerToken(price)).toBe(price.trim());
+		},
+	);
+	it("preserves precision when editing a filed price", () => {
+		const price = "1.23456789012345";
+		expect(perTokenToPerMillion(perMillionToPerToken(price))).toBe(price);
+	});
+});
+
+it.each(["1.234567890123456789012345", "1.234567890123456789012345e-13"])(
+	"keeps every digit of %s through a fare edit",
+	(price) => {
+		expect(perTokenToPerMillion(perMillionToPerToken(price))).toBe(price);
+	},
+);

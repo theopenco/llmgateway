@@ -2,6 +2,7 @@ export * from "../deactivation";
 export * from "./airworthy-stamp";
 export * from "./carrier-mark";
 export * from "./credential-source-badge";
+export * from "./error-response-text";
 export * from "./integration-guides-grid";
 export * from "./integration-icons";
 export * from "./log-card";

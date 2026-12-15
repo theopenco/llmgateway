@@ -61,7 +61,9 @@ function appendPath(url: string, path: string): string {
 	return `${url.slice(0, urlEnd)}/${path.slice(pathStart)}`;
 }
 
-function trimTrailingSlashes(url: string | undefined): string | undefined {
+export function trimTrailingSlashes(
+	url: string | undefined,
+): string | undefined {
 	if (!url) {
 		return undefined;
 	}
@@ -842,6 +844,10 @@ function resolveProviderEndpoint(
 	) {
 		return url;
 	}
+
+	// Every endpoint below appends a path, so a base URL saved with a trailing
+	// slash would otherwise produce `//v1/...`.
+	url = trimTrailingSlashes(url) ?? url;
 
 	if (apiFormat === "openai-chat-completions") {
 		return appendPath(url, "/v1/chat/completions");

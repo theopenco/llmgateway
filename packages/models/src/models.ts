@@ -492,6 +492,11 @@ export interface ProviderModelMapping {
 	 */
 	perInputImagePrice?: Price;
 	/**
+	 * Input images per request billed at $0 before `perInputImagePrice`
+	 * applies (Seedream 5.0 Pro: the first reference image is free).
+	 */
+	freeInputImages?: number;
+	/**
 	 * Per-image prices by output pixel area, ascending, for providers that bill
 	 * by area band. Used when a `WIDTHxHEIGHT` size has no `perImagePrice` key.
 	 */
@@ -1112,6 +1117,11 @@ export interface ModelDefinition {
 	 * Mappings to provider models
 	 */
 	providers: ProviderModelMapping[];
+	/**
+	 * Whether the creator publishes the model's weights for download.
+	 * Unset means proprietary.
+	 */
+	openWeights?: boolean;
 	/**
 	 * Whether this model is free to use
 	 */

@@ -14,7 +14,6 @@ import {
 	Square,
 } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -55,6 +54,7 @@ import {
 	useSaveRealtimeHistory,
 	useUpdateRealtimeHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { deriveCallTitle, formatCallDuration } from "@/lib/call-history";
 import {
@@ -77,6 +77,7 @@ import {
 import { cn } from "@/lib/utils";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type {
 	ApiModel,
@@ -389,6 +390,24 @@ export default function RealtimePageClient({
 		: elapsedSeconds;
 	const inCall = activeStatus !== "idle";
 	const controlsLocked = inCall;
+	// A call or transcription that just ended has been billed, saved or not.
+	const refreshCredits = useRefreshCredits();
+	const wasInCall = useRef(false);
+	useEffect(() => {
+		if (wasInCall.current && !inCall) {
+			refreshCredits();
+		}
+		wasInCall.current = inCall;
+	}, [inCall, refreshCredits]);
+	// Leaving the page ends a session without it going idle here first.
+	useEffect(
+		() => () => {
+			if (wasInCall.current) {
+				refreshCredits();
+			}
+		},
+		[refreshCredits],
+	);
 
 	const { data: historyData, isLoading: isHistoryLoading } = useRealtimeHistory(
 		isAuthenticated,

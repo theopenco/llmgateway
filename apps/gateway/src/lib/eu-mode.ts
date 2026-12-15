@@ -3,6 +3,7 @@ import {
 	isEuGcpRegion,
 	getLogGatewayRegion,
 	isEuBedrockModelPrefix,
+	isEuResidentUpstreamUrl,
 } from "@llmgateway/actions";
 import {
 	getCredentialInferenceLocation,
@@ -41,6 +42,8 @@ export interface EuProviderKeyLike {
 	provider: string;
 	managed?: boolean | null;
 	baseUrl?: string | null;
+	/** A managed credential's settings; `baseUrl` overrides the upstream host. */
+	config?: Record<string, string> | null;
 	options?: ProviderKeyOptions | null;
 }
 
@@ -54,7 +57,8 @@ const VERTEX_REGION_OPTION: Record<string, keyof ProviderKeyOptions> = {
  * Whether an organization's own (BYOK) key keeps inference in the EU. Its
  * region option must name an EU region; Bedrock's prefix override must be
  * `eu.` or empty. A region-less provider passes only when its provider-level
- * location is EU (`PROVIDER_INFERENCE_LOCATIONS`, e.g. Hetzner). Custom
+ * location is EU (`PROVIDER_INFERENCE_LOCATIONS`, e.g. Hetzner, Mistral):
+ * without a base URL override it calls the default, EU host. Custom
  * providers, base URL overrides, Azure (no EU attestation yet), keys whose
  * location depends on an unrecorded workspace scope (Alibaba, see
  * `getCredentialInferenceLocation`) and unclassified providers are denied.
@@ -97,14 +101,34 @@ export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 
 /**
  * Key filter for every provider-key lookup: in EU mode, organization keys
- * that could run inference outside the EU are dropped. Platform-managed
- * credentials pass; the endpoint gate checks where they point.
+ * that could run inference outside the EU are dropped, and so are managed
+ * credentials whose base URL is not an EU host.
  */
 export function isEuResidentProviderKey(key: EuProviderKeyLike): boolean {
-	if (!isEuGatewayMode() || key.managed) {
+	if (!isEuGatewayMode()) {
 		return true;
 	}
+	if (key.managed) {
+		return isEuResidentManagedKey(key);
+	}
 	return isEuCompliantProviderKey(key);
+}
+
+/**
+ * Whether a platform-managed credential may serve EU mode. A base URL override
+ * (`config.baseUrl` or the key's own) replaces the region's host, so it must
+ * be an EU host; otherwise the endpoint follows the mapping region and the
+ * endpoint gate checks it. Selecting a non-EU one would fail the request at
+ * that gate instead of falling through to a sibling credential.
+ */
+export function isEuResidentManagedKey(
+	key: Pick<EuProviderKeyLike, "baseUrl" | "config">,
+): boolean {
+	if (!isEuGatewayMode()) {
+		return true;
+	}
+	const baseUrl = key.config?.baseUrl || key.baseUrl;
+	return !baseUrl || isEuResidentUpstreamUrl(baseUrl);
 }
 
 export interface EuCandidateMapping {

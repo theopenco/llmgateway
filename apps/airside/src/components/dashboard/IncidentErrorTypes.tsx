@@ -23,6 +23,8 @@ import { useApi } from "@/lib/fetch-client";
 import { formatCompact } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
+import { ErrorResponseText } from "@llmgateway/shared/components";
+
 import type { paths } from "@/lib/api/v1";
 
 type ErrorType =
@@ -76,9 +78,7 @@ function ErrorTypeItem({
 				</span>
 			</div>
 			{error.responseText ? (
-				<pre className="bg-muted/40 text-muted-foreground mt-2 max-h-40 overflow-auto rounded p-2 text-xs break-words whitespace-pre-wrap">
-					{error.responseText}
-				</pre>
+				<ErrorResponseText text={error.responseText} />
 			) : null}
 			{error.cause ? (
 				<p className="text-muted-foreground mt-1 text-xs">

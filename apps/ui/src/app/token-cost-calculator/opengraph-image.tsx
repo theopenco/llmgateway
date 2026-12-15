@@ -1,15 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-import { MARKETING_STATS } from "@llmgateway/shared";
-
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Token Cost Calculator";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: What will tokens cost?";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Free Tool",
-		title: "LLM Token Cost Calculator",
-		subtitle: `Count tokens with a real tokenizer, then compare the same workload on GPT-5, Claude, Gemini, and ${MARKETING_STATS.models} models.`,
+	return socialCard({
+		eyebrow: "Cost calculator",
+		title: "What will",
+		accent: "tokens cost?",
+		art: "pricing",
 	});
 }

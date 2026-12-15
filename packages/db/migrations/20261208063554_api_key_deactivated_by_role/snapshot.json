@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "de1152df-f8cd-46ff-99b2-2ed9e3483fa4",
+  "prevIds": [
+    "7cf47897-3b70-4cc7-98e6-3b474908df93"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "api_key",
+        "deactivated_by_role"
+      ],
+      "writes": [
+        "s|col|public.api_key.deactivated_by_role",
+        "n|col|public.api_key.deactivated_by_role",
+        "e|col|public.api_key.deactivated_by_role"
+      ],
+      "reads": [
+        "n|tbl|public.api_key",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "api_key",
+        "name": "deactivated_by_role",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}
