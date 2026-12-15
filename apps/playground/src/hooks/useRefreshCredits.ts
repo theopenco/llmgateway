@@ -59,9 +59,10 @@ export function useRefreshCredits() {
 			CREDITS_SETTLE_DELAYS_MS.map((delay) =>
 				setTimeout(() => {
 					for (const path of ["/orgs", "/chat-plans/status"] as const) {
-						void queryClient.invalidateQueries({
-							queryKey: api.queryOptions("get", path).queryKey,
-						});
+						void queryClient.invalidateQueries(
+							{ queryKey: api.queryOptions("get", path).queryKey },
+							{ cancelRefetch: false },
+						);
 					}
 				}, delay),
 			),
