@@ -1,13 +1,49 @@
 "use client";
 
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 
 import { useApi } from "@/lib/fetch-client";
 
 // Usage is debited about a second after its request ends, and later under
 // load, so the balances are read again until the debit has landed.
 export const CREDITS_SETTLE_DELAYS_MS = [1_000, 3_000, 8_000];
+
+export function useCreditChanges(
+	organizationId: string | null | undefined,
+	updatedAt: string | null | undefined,
+	path: "/chat-plans/status" | "/orgs",
+) {
+	const api = useApi();
+	const queryClient = useQueryClient();
+	const enabled = Boolean(organizationId && updatedAt);
+	const { data, dataUpdatedAt } = api.useQuery(
+		"get",
+		"/orgs/{id}/credit-changes",
+		{
+			params: {
+				path: { id: organizationId ?? "" },
+				query: { since: updatedAt ?? "" },
+			},
+		},
+		{
+			enabled,
+			gcTime: 0,
+			refetchOnWindowFocus: "always",
+			refetchInterval: (query) =>
+				query.state.status === "error" ? 30_000 : 1_000,
+		},
+	);
+
+	useEffect(() => {
+		if (enabled && data?.changed) {
+			void queryClient.invalidateQueries(
+				{ queryKey: api.queryOptions("get", path).queryKey },
+				{ cancelRefetch: false },
+			);
+		}
+	}, [api, queryClient, path, enabled, data, dataUpdatedAt]);
+}
 
 const scheduled = new WeakMap<QueryClient, ReturnType<typeof setTimeout>[]>();
 
@@ -23,9 +59,10 @@ export function useRefreshCredits() {
 			CREDITS_SETTLE_DELAYS_MS.map((delay) =>
 				setTimeout(() => {
 					for (const path of ["/orgs", "/chat-plans/status"] as const) {
-						void queryClient.invalidateQueries({
-							queryKey: api.queryOptions("get", path).queryKey,
-						});
+						void queryClient.invalidateQueries(
+							{ queryKey: api.queryOptions("get", path).queryKey },
+							{ cancelRefetch: false },
+						);
 					}
 				}, delay),
 			),

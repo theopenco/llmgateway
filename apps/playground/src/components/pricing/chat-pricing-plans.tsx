@@ -8,6 +8,7 @@ import { toast } from "sonner";
 
 import { OrganizationCreditsNotice } from "@/components/pricing/organization-credits-notice";
 import { Button } from "@/components/ui/button";
+import { useCreditChanges } from "@/hooks/useRefreshCredits";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
 import { formatCredits } from "@/lib/format-credits";
 
@@ -117,6 +118,11 @@ export function ChatPricingPlans({
 		enabled: isAuthenticated,
 	});
 	const status = statusQuery.data;
+	useCreditChanges(
+		isAuthenticated ? status?.organizationId : null,
+		status?.organizationUpdatedAt,
+		"/chat-plans/status",
+	);
 	const activeTier =
 		status && status.chatPlan !== "none" ? status.chatPlan : null;
 
