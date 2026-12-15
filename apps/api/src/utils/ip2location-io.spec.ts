@@ -140,6 +140,17 @@ describe("checkIpProxy", () => {
 
 		fetchSpy.mockResolvedValueOnce(new Response("not json", { status: 200 }));
 		expect(await checkIpProxy(publicIp)).toBe(null);
+
+		fetchSpy.mockResolvedValueOnce(ip2locationResponse({ ip: publicIp }));
+		expect(await checkIpProxy(publicIp)).toBe(null);
+
+		fetchSpy.mockResolvedValueOnce(
+			ip2locationResponse({ ip: publicIp, is_proxy: true }),
+		);
+		expect(await checkIpProxy(publicIp)).toMatchObject({
+			provider: "ip2location.io",
+		});
+		expect(fetchSpy).toHaveBeenCalledTimes(5);
 	});
 });
 

@@ -38,12 +38,16 @@ export function describeProxyReport(report: AbuseIpReport): string {
 	return `IP2Location.io: ${parts.join(", ")}`;
 }
 
+/** Throws on a payload without a boolean `is_proxy`, so it is never cached as "not flagged". */
 function parseReport(payload: unknown, ip: string): AbuseIpReport | null {
-	if (!payload || typeof payload !== "object") {
-		return null;
+	const record =
+		payload && typeof payload === "object"
+			? (payload as Record<string, unknown>)
+			: {};
+	if (typeof record.is_proxy !== "boolean") {
+		throw new Error("IP2Location.io response has no boolean is_proxy");
 	}
-	const record = payload as Record<string, unknown>;
-	if (record.is_proxy !== true) {
+	if (!record.is_proxy) {
 		return null;
 	}
 
