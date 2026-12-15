@@ -2368,7 +2368,9 @@ export const alibabaModels = [
 				tools: true,
 				supportedToolChoices: ["auto", "none", "required", "function"],
 				jsonOutput: true,
-				jsonOutputSchema: true,
+				// Thinks by default without seeing the schema, so schema-valid
+				// json_schema output carries wrong values (e.g. "name": "bash").
+				jsonOutputSchema: false,
 			},
 		],
 	},
