@@ -1,16 +1,17 @@
-import { loungeOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt =
-	"AI image generator — DALL·E, Flux, Stable Diffusion side by side";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Lounge: One prompt. Many images.";
 
-export default function ImageStudioOgImage() {
-	return loungeOgImage({
+export default function Image() {
+	return socialCard({
+		brand: "lounge",
 		eyebrow: "Image studio",
-		title: "AI image generation, side by side",
-		subtitle:
-			"DALL·E, Flux, Stable Diffusion, and Seedream — one prompt, up to four variants, one membership.",
-		path: "/image",
+		title: "One prompt.",
+		accent: "Many images.",
+		art: "create",
 	});
 }

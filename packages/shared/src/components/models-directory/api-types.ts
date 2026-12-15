@@ -93,6 +93,7 @@ export interface ApiModelProviderMapping {
 	modelId: string;
 	providerId: string;
 	externalId: string;
+	source?: "catalogue" | "airside";
 	region?: string | null;
 	/**
 	 * Where the catalogue deployment runs inference; absent on surfaces built
@@ -255,6 +256,7 @@ const API_MAPPING_KEYS = {
 	modelId: true,
 	providerId: true,
 	externalId: true,
+	source: true,
 	region: true,
 	inferenceLocation: true,
 	regionLabel: true,

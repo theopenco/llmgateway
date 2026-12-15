@@ -14,7 +14,6 @@ import {
 	Square,
 } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -77,6 +76,7 @@ import {
 import { cn } from "@/lib/utils";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type {
 	ApiModel,

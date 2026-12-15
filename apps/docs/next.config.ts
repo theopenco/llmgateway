@@ -62,6 +62,26 @@ const nextConfig: NextConfig = {
 		};
 		return [
 			{
+				source: "/docs-og/guides/cursor/image.png",
+				destination: "/docs-og/guides/grok-build/image.png",
+				permanent: true,
+			},
+			{
+				source: "/guides/cursor",
+				destination: "/guides/grok-build",
+				permanent: true,
+			},
+			{
+				source: "/guides/cursor.mdx",
+				destination: "/guides/grok-build.mdx",
+				permanent: true,
+			},
+			{
+				source: "/llms.mdx/guides/cursor",
+				destination: "/llms.mdx/guides/grok-build",
+				permanent: true,
+			},
+			{
 				source: "/guides/anvil",
 				destination: "/guides/mezair",
 				permanent: true,

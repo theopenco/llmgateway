@@ -1,0 +1,625 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "d9a5f20c-bf8f-4787-8432-1628df8591e4",
+  "prevIds": [
+    "93c623f6-4cb9-4f5e-807c-103842696eae"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "performance_request_count"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.performance_request_count",
+        "n|col|public.model_provider_mapping_history.performance_request_count",
+        "e|col|public.model_provider_mapping_history.performance_request_count"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "performance_gateway_errors"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.performance_gateway_errors",
+        "n|col|public.model_provider_mapping_history.performance_gateway_errors",
+        "e|col|public.model_provider_mapping_history.performance_gateway_errors"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "performance_upstream_errors"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.performance_upstream_errors",
+        "n|col|public.model_provider_mapping_history.performance_upstream_errors",
+        "e|col|public.model_provider_mapping_history.performance_upstream_errors"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "effective_ttft_ms"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.effective_ttft_ms",
+        "n|col|public.model_provider_mapping_history.effective_ttft_ms",
+        "e|col|public.model_provider_mapping_history.effective_ttft_ms"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "effective_ttft_count"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.effective_ttft_count",
+        "n|col|public.model_provider_mapping_history.effective_ttft_count",
+        "e|col|public.model_provider_mapping_history.effective_ttft_count"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "response_duration_ms"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.response_duration_ms",
+        "n|col|public.model_provider_mapping_history.response_duration_ms",
+        "e|col|public.model_provider_mapping_history.response_duration_ms"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "response_count"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.response_count",
+        "n|col|public.model_provider_mapping_history.response_count",
+        "e|col|public.model_provider_mapping_history.response_count"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "throughput_duration_ms"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.throughput_duration_ms",
+        "n|col|public.model_provider_mapping_history.throughput_duration_ms",
+        "e|col|public.model_provider_mapping_history.throughput_duration_ms"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history",
+        "throughput_output_tokens"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history.throughput_output_tokens",
+        "n|col|public.model_provider_mapping_history.throughput_output_tokens",
+        "e|col|public.model_provider_mapping_history.throughput_output_tokens"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "performance_request_count"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.performance_request_count",
+        "n|col|public.model_provider_mapping_history_hourly.performance_request_count",
+        "e|col|public.model_provider_mapping_history_hourly.performance_request_count"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "performance_gateway_errors"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.performance_gateway_errors",
+        "n|col|public.model_provider_mapping_history_hourly.performance_gateway_errors",
+        "e|col|public.model_provider_mapping_history_hourly.performance_gateway_errors"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "performance_upstream_errors"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.performance_upstream_errors",
+        "n|col|public.model_provider_mapping_history_hourly.performance_upstream_errors",
+        "e|col|public.model_provider_mapping_history_hourly.performance_upstream_errors"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "effective_ttft_ms"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.effective_ttft_ms",
+        "n|col|public.model_provider_mapping_history_hourly.effective_ttft_ms",
+        "e|col|public.model_provider_mapping_history_hourly.effective_ttft_ms"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "effective_ttft_count"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.effective_ttft_count",
+        "n|col|public.model_provider_mapping_history_hourly.effective_ttft_count",
+        "e|col|public.model_provider_mapping_history_hourly.effective_ttft_count"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "response_duration_ms"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.response_duration_ms",
+        "n|col|public.model_provider_mapping_history_hourly.response_duration_ms",
+        "e|col|public.model_provider_mapping_history_hourly.response_duration_ms"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "response_count"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.response_count",
+        "n|col|public.model_provider_mapping_history_hourly.response_count",
+        "e|col|public.model_provider_mapping_history_hourly.response_count"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "throughput_duration_ms"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.throughput_duration_ms",
+        "n|col|public.model_provider_mapping_history_hourly.throughput_duration_ms",
+        "e|col|public.model_provider_mapping_history_hourly.throughput_duration_ms"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "model_provider_mapping_history_hourly",
+        "throughput_output_tokens"
+      ],
+      "writes": [
+        "s|col|public.model_provider_mapping_history_hourly.throughput_output_tokens",
+        "n|col|public.model_provider_mapping_history_hourly.throughput_output_tokens",
+        "e|col|public.model_provider_mapping_history_hourly.throughput_output_tokens"
+      ],
+      "reads": [
+        "n|tbl|public.model_provider_mapping_history_hourly",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "performance_request_count",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "performance_gateway_errors",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "performance_upstream_errors",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "effective_ttft_ms",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "effective_ttft_count",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "response_duration_ms",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "response_count",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "throughput_duration_ms",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history",
+        "name": "throughput_output_tokens",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "performance_request_count",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "performance_gateway_errors",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "performance_upstream_errors",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "effective_ttft_ms",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "effective_ttft_count",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "response_duration_ms",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "response_count",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "throughput_duration_ms",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "model_provider_mapping_history_hourly",
+        "name": "throughput_output_tokens",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

@@ -1,15 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-import { MARKETING_STATS } from "@llmgateway/shared";
-
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Use Cases";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: What will you build?";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Use Cases",
-		title: "What You Can Build",
-		subtitle: `Coding agents, AI support, RAG, and cost optimization — one API for ${MARKETING_STATS.models} models with fallback, caching, and analytics.`,
+	return socialCard({
+		eyebrow: "Use cases",
+		title: "What will",
+		accent: "you build?",
+		art: "create",
 	});
 }

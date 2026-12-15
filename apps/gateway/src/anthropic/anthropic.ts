@@ -43,6 +43,7 @@ import {
 	TOOL_SEARCH_TOOL_TYPE_PREFIX,
 } from "@llmgateway/actions";
 import { logger, toError } from "@llmgateway/logger";
+import { SHARED_SESSIONS_RESPONSE_HEADER } from "@llmgateway/shared/shared-sessions";
 
 import {
 	anthropicContentBlockInputSchema,
@@ -1469,6 +1470,10 @@ anthropic.openapi(messages, async (c) => {
 	const innerCacheStatus = response.headers.get("x-llmgateway-cache");
 	if (innerCacheStatus) {
 		c.header("x-llmgateway-cache", innerCacheStatus);
+	}
+	const sharedSessions = response.headers.get(SHARED_SESSIONS_RESPONSE_HEADER);
+	if (sharedSessions) {
+		c.header(SHARED_SESSIONS_RESPONSE_HEADER, sharedSessions);
 	}
 
 	// Handle streaming response

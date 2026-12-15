@@ -2,6 +2,73 @@ import type { ModelDefinition } from "@/models.js";
 
 export const nvidiaModels = [
 	{
+		id: "nemotron-3.5-super-vl",
+		name: "Nemotron 3.5 Super VL",
+		description:
+			"NVIDIA's open multimodal MoE model (120B total, 12B active) for agents that reason over text, images, documents and GUI screenshots.",
+		family: "nvidia",
+		openWeights: true,
+		releasedAt: new Date("2026-10-15"),
+		providers: [
+			{
+				providerId: "together-ai",
+				externalId: "nvidia/NVIDIA-Nemotron-3.5-Super-VL",
+				inputPrice: "0.15e-6",
+				cachedInputPrice: "0.02e-6",
+				// Together caches this model in 4,336-token blocks and only hits
+				// once a prefix spans two of them.
+				minCacheableTokens: 8672,
+				outputPrice: "0.5e-6",
+				requestPrice: "0",
+				contextSize: 262144,
+				maxOutput: 262144,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+			{
+				providerId: "deepinfra",
+				externalId: "nvidia/NVIDIA-Nemotron-3.5-Super-VL",
+				inputPrice: "0.15e-6",
+				cachedInputPrice: "0.02e-6",
+				// DeepInfra caches this model in 4,416-token blocks.
+				minCacheableTokens: 4416,
+				outputPrice: "0.5e-6",
+				requestPrice: "0",
+				contextSize: 262144,
+				maxOutput: 262144,
+				quantization: "fp4",
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
 		id: "nemotron-3.5-lightning",
 		name: "Nemotron 3.5 Lightning",
 		description:
