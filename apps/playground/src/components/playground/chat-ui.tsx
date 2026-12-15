@@ -113,9 +113,9 @@ import { useOrganization } from "@/hooks/useOrganization";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useAppConfig } from "@/lib/config";
 import {
-	heroSuggestionGroups,
-	sampleSuggestions,
+	getRandomHeroSuggestionGroups,
 	type HeroSuggestionGroup,
+	type HeroSuggestions,
 } from "@/lib/hero-suggestions";
 import { getModelImageConfig, GPT_IMAGE_SIZES } from "@/lib/image-gen";
 import { parseImagePartToDataUrl } from "@/lib/image-utils";
@@ -312,18 +312,7 @@ interface ChatUIProps {
 	activeSkills?: Skill[];
 	onSelectSkill?: (skill: Skill) => void;
 	onRemoveSkill?: (skillId: string) => void;
-}
-
-function getRandomHeroSuggestionGroups(): Record<
-	HeroSuggestionGroup,
-	readonly string[]
-> {
-	return {
-		Create: sampleSuggestions(heroSuggestionGroups.Create, 5),
-		Explore: sampleSuggestions(heroSuggestionGroups.Explore, 5),
-		Code: sampleSuggestions(heroSuggestionGroups.Code, 5),
-		"Image gen": sampleSuggestions(heroSuggestionGroups["Image gen"], 5),
-	};
+	heroSuggestions?: HeroSuggestions;
 }
 
 // js-combine-iterations: Extract message parts in a single pass instead of multiple filter() calls
@@ -1191,6 +1180,7 @@ export const ChatUI = ({
 	activeSkills = [],
 	onSelectSkill,
 	onRemoveSkill,
+	heroSuggestions: initialHeroSuggestions,
 }: ChatUIProps) => {
 	// Which size/quality controls a model exposes lives in getModelImageConfig,
 	// shared with the image playground so both surfaces offer the same options.
@@ -1220,11 +1210,8 @@ export const ChatUI = ({
 	) : null;
 
 	const [activeGroup, setActiveGroup] = useState<HeroSuggestionGroup>("Create");
-	const [randomizedHeroSuggestionGroups, setRandomizedHeroSuggestionGroups] =
-		useState<Record<HeroSuggestionGroup, readonly string[]> | null>(null);
-	useEffect(
-		() => setRandomizedHeroSuggestionGroups(getRandomHeroSuggestionGroups()),
-		[],
+	const [heroSuggestions] = useState(
+		() => initialHeroSuggestions ?? getRandomHeroSuggestionGroups(),
 	);
 	// Warm the lazily loaded markdown stack after hydration so the first
 	// assistant message renders without waiting for its chunk.
@@ -1666,39 +1653,37 @@ export const ChatUI = ({
 										))}
 									</div>
 								) : null}
-								<AnimatePresence mode="wait">
-									{randomizedHeroSuggestionGroups ? (
-										<motion.div
-											key={activeSuggestionGroup}
-											initial={{ opacity: 0 }}
-											animate={{ opacity: 1 }}
-											exit={{ opacity: 0 }}
-											transition={{ duration: 0.07, ease: "easeOut" }}
-											className="space-y-2"
-										>
-											{randomizedHeroSuggestionGroups[
-												activeSuggestionGroup
-											].map((s, index) => (
-												<motion.button
-													key={s}
-													type="button"
-													initial={{ opacity: 0, y: -6 }}
-													animate={{ opacity: 1, y: 0 }}
-													transition={{
-														duration: 0.12,
-														delay: index * 0.025,
-														ease: "easeOut",
-													}}
-													onClick={() => {
-														void handlePromptSubmit(s);
-													}}
-													className="w-full rounded-md border px-4 py-3 text-left text-sm hover:bg-muted/60"
-												>
-													{s}
-												</motion.button>
-											))}
-										</motion.div>
-									) : null}
+								<AnimatePresence mode="wait" initial={false}>
+									<motion.div
+										key={activeSuggestionGroup}
+										role="group"
+										aria-label="Prompt suggestions"
+										initial={{ opacity: 0 }}
+										animate={{ opacity: 1 }}
+										exit={{ opacity: 0 }}
+										transition={{ duration: 0.07, ease: "easeOut" }}
+										className="space-y-2"
+									>
+										{heroSuggestions[activeSuggestionGroup].map((s, index) => (
+											<motion.button
+												key={s}
+												type="button"
+												initial={{ opacity: 0, y: -6 }}
+												animate={{ opacity: 1, y: 0 }}
+												transition={{
+													duration: 0.12,
+													delay: index * 0.025,
+													ease: "easeOut",
+												}}
+												onClick={() => {
+													void handlePromptSubmit(s);
+												}}
+												className="w-full rounded-md border px-4 py-3 text-left text-sm hover:bg-muted/60"
+											>
+												{s}
+											</motion.button>
+										))}
+									</motion.div>
 								</AnimatePresence>
 							</motion.div>
 						)}
