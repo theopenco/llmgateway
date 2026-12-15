@@ -206,16 +206,6 @@ export async function generateMetadata({
 			description: entry.summary ?? "LLM Gateway changelog entry",
 			type: "article",
 			url: `https://llmgateway.io/changelog/${entry.slug}`,
-			images: entry.image
-				? [
-						{
-							url: entry.image.src,
-							width: entry.image.width ?? 800,
-							height: entry.image.height ?? 400,
-							alt: entry.image.alt ?? entry.title,
-						},
-					]
-				: ["/opengraph.png"],
 		},
 		twitter: {
 			card: "summary_large_image",

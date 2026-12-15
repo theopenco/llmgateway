@@ -40,7 +40,8 @@ async function seedMinute(usedMode: "credits" | "api-keys", stats: SeedStats) {
 async function seedHour(
 	usedMode: "credits" | "api-keys",
 	hourTimestamp: Date,
-	stats: SeedStats,
+	stats: SeedStats &
+		Partial<typeof tables.modelProviderMappingHistoryHourly.$inferInsert>,
 ) {
 	await db.insert(tables.modelProviderMappingHistoryHourly).values({
 		modelId: MODEL_ID,
@@ -69,7 +70,11 @@ describe("public model stats", () => {
 		await seedMinute("credits", credits);
 		await seedMinute("api-keys", byok);
 		const currentHour = new Date(Math.floor(Date.now() / HOUR_MS) * HOUR_MS);
-		await seedHour("credits", currentHour, credits);
+		await seedHour("credits", currentHour, {
+			...credits,
+			performanceRequestCount: 10,
+			performanceGatewayErrors: 1,
+		});
 		await seedHour("api-keys", currentHour, byok);
 		// Just outside the 24h window: must not be counted.
 		const dayMs = 24 * HOUR_MS;
@@ -127,6 +132,152 @@ describe("public model stats", () => {
 		const busy = points.filter((p) => p.logsCount > 0);
 		expect(busy).toHaveLength(1);
 		expect(busy[0].totalTokens).toBe(4000);
+	});
+
+	test("benchmarks and uptime use the same weighted samples and valid attempts", async () => {
+		const now = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+		await db.delete(tables.modelProviderMappingHistoryHourly);
+		await seedHour("credits", new Date(now - HOUR_MS), {
+			logsCount: 2000,
+			gatewayErrorsCount: 1,
+			totalTokens: 150_000,
+			clientErrorsCount: 100,
+			cachedCount: 800,
+			canceledCount: 100,
+			performanceRequestCount: 1000,
+			performanceGatewayErrors: 1,
+			effectiveTtftMs: 400,
+			effectiveTtftCount: 1,
+			responseDurationMs: 6000,
+			responseCount: 3,
+			throughputOutputTokens: 1,
+			throughputDurationMs: 3000,
+		});
+		await seedHour("credits", new Date(now), {
+			logsCount: 1500,
+			gatewayErrorsCount: 0,
+			totalTokens: 75_000,
+			upstreamErrorsCount: 1,
+			performanceRequestCount: 1500,
+			performanceUpstreamErrors: 1,
+			effectiveTtftMs: 300,
+			effectiveTtftCount: 3,
+			responseDurationMs: 4000,
+			responseCount: 5,
+			throughputOutputTokens: 2,
+			throughputDurationMs: 3000,
+		});
+		await seedHour("credits", new Date(now + HOUR_MS), {
+			logsCount: 800,
+			gatewayErrorsCount: 800,
+			totalTokens: 1000,
+		});
+		for (const endpoint of ["benchmarks", "uptime"]) {
+			const res = await app.request(`/internal/models/${MODEL_ID}/${endpoint}`);
+			expect(res.status).toBe(200);
+			const [provider] = (await res.json()).providers;
+			expect(provider).toMatchObject({
+				logsCount: 2500,
+				totalRequests: 3500,
+				requestCount: 2500,
+				errorsCount: 2,
+				uptime: 99.92,
+				errorRate: 0.08,
+				ttftCount: 4,
+				tokensPerSecond: 0.5,
+			});
+			if (endpoint === "benchmarks") {
+				expect(provider.avgTimeToFirstToken).toBe(175);
+			} else {
+				expect(provider).toMatchObject({
+					clientErrorsCount: 0,
+					totalClientErrors: 100,
+					avgTtft: 175,
+					avgDuration: 1250,
+					totalTokens: 225_000,
+				});
+				expect(provider.points.at(-2)).toMatchObject({
+					clientErrorsCount: 100,
+					avgTtft: 400,
+					avgDuration: 2000,
+					cachedCount: 800,
+				});
+				expect(provider.points.at(-1)).toMatchObject({
+					avgTtft: 100,
+					avgDuration: 800,
+				});
+			}
+		}
+	});
+
+	test("legacy hours do not inflate the performance sample size", async () => {
+		const now = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+		await seedHour("credits", new Date(now - HOUR_MS), {
+			logsCount: 2000,
+			gatewayErrorsCount: 150,
+			clientErrorsCount: 1500,
+			totalTokens: 10_000,
+			totalDuration: 30_000,
+			totalOutputTokens: 1200,
+		});
+		for (const endpoint of ["benchmarks", "uptime"]) {
+			const res = await app.request(`/internal/models/${MODEL_ID}/${endpoint}`);
+			const [provider] = (await res.json()).providers;
+			expect(provider).toMatchObject({
+				logsCount: 10,
+				totalRequests: 2010,
+				requestCount: 10,
+				errorsCount: 1,
+				uptime: 90,
+				tokensPerSecond: null,
+			});
+		}
+	});
+
+	test("keeps offset history in the same UTC bucket as its totals", async () => {
+		const now = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+		const halfHour = HOUR_MS / 2;
+		await seedHour("credits", new Date(now - halfHour), {
+			logsCount: 4,
+			gatewayErrorsCount: 0,
+			totalTokens: 300,
+		});
+		const res = await app.request(`/internal/models/${MODEL_ID}/uptime`);
+		const [provider] = (await res.json()).providers;
+		expect(provider.totalRequests).toBe(14);
+		expect(provider.points.at(-2)).toMatchObject({
+			logsCount: 4,
+			totalTokens: 300,
+		});
+	});
+
+	test("marks unmeasured uptime, latency and speed unavailable", async () => {
+		await db.update(tables.modelProviderMappingHistoryHourly).set({
+			clientErrorsCount: 10,
+			performanceRequestCount: 0,
+			performanceGatewayErrors: 0,
+			gatewayErrorsCount: 0,
+			totalDuration: 100,
+			totalOutputTokens: 100,
+			totalTimeToFirstToken: 500,
+			timeToFirstTokenCount: 1,
+		});
+		for (const endpoint of ["benchmarks", "uptime"]) {
+			const res = await app.request(`/internal/models/${MODEL_ID}/${endpoint}`);
+			const [provider] = (await res.json()).providers;
+			expect(provider).toMatchObject({
+				requestCount: 0,
+				uptime: null,
+				errorRate: endpoint === "benchmarks" ? 0 : null,
+				tokensPerSecond: null,
+				ttftCount: 0,
+			});
+			expect(
+				endpoint === "benchmarks"
+					? provider.avgTimeToFirstToken
+					: provider.avgTtft,
+			).toBeNull();
+		}
 	});
 
 	test("benchmarks exclude bring-your-own-key traffic", async () => {
@@ -206,7 +357,12 @@ describe("public model stats", () => {
 				await seedHour(
 					"credits",
 					new Date(Math.floor(Date.now() / HOUR_MS) * HOUR_MS),
-					{ logsCount: 1, gatewayErrorsCount: 0, totalTokens: 10 },
+					{
+						logsCount: 1,
+						performanceRequestCount: 1,
+						gatewayErrorsCount: 0,
+						totalTokens: 10,
+					},
 				);
 				const historical = await app.request(
 					`/internal/models/${MODEL_ID}/benchmarks`,

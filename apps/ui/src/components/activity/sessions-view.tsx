@@ -52,6 +52,7 @@ const KNOWN_SOURCES = [
 	"open-code",
 	"opencode",
 	"cursor",
+	"grok-build",
 	"autohand",
 	"mezair",
 	"anvil",
@@ -63,7 +64,7 @@ const SOURCE_OPTIONS = [
 	{ value: "all", label: "All integrations" },
 	{ value: "claude.com/claude-code", label: "Claude Code" },
 	{ value: "opencode", label: "OpenCode" },
-	{ value: "cursor", label: "Cursor" },
+	{ value: "cursor", label: "Grok Build" },
 	{ value: "autohand", label: "Autohand Code" },
 	{ value: "mezair", label: "Mezair" },
 	{ value: "empryo", label: "Empryo" },
@@ -152,7 +153,8 @@ function formatSourceLabel(source: string): string {
 		case "opencode":
 			return "OpenCode";
 		case "cursor":
-			return "Cursor";
+		case "grok-build":
+			return "Grok Build";
 		case "autohand":
 			return "Autohand Code";
 		case "mezair":
@@ -360,8 +362,8 @@ export function SessionsView({
 							</h3>
 							<p className="text-sm text-muted-foreground max-w-sm text-center mb-6">
 								Sessions appear when coding tools like Claude Code, Autohand
-								Code, OpenCode, SoulForge, or Cursor make API requests through
-								the gateway.
+								Code, OpenCode, SoulForge, or Grok Build make API requests
+								through the gateway.
 							</p>
 							<div className="flex flex-wrap items-center justify-center gap-6 text-xs text-muted-foreground/60">
 								<div className="flex items-center gap-1.5">
@@ -386,7 +388,7 @@ export function SessionsView({
 								</div>
 								<div className="flex items-center gap-1.5">
 									<div className="h-1.5 w-1.5 rounded-full bg-muted-foreground/40" />
-									Cursor
+									Grok Build
 								</div>
 							</div>
 						</div>

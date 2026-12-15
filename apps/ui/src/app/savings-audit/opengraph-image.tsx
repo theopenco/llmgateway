@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — LLM Savings Audit";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Paying too much for AI?";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Free Tool",
-		title: "LLM Savings Audit",
-		subtitle:
-			"Drop in a usage export and see what the same tokens cost at the cheapest provider for each model.",
+	return socialCard({
+		eyebrow: "LLM savings audit",
+		title: "Paying too",
+		accent: "much for AI?",
+		art: "pricing",
 	});
 }

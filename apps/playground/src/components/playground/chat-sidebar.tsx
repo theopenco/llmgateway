@@ -46,6 +46,7 @@ import {
 	SidebarMenuItem,
 	useSidebar,
 } from "@/components/ui/sidebar";
+import { useChatClock } from "@/hooks/use-chat-clock";
 import {
 	useChats,
 	useDeleteChat,
@@ -60,6 +61,7 @@ import {
 	formatRelativeDate,
 	groupByDate,
 } from "@/lib/chat-date-groups";
+import { discardReply } from "@/lib/lounge-replies";
 
 import { ChatSidebarSkeleton } from "./chat-sidebar-skeleton";
 import { OrganizationSwitcher } from "./organization-switcher";
@@ -108,6 +110,7 @@ const HISTORY_COLLAPSED_STORAGE_KEY = "playground-chat-history-collapsed";
 
 interface ChatHistoryRowProps {
 	rows: ChatHistoryRow[];
+	now: Date;
 	currentChatId?: string;
 	editingId: string | null;
 	editTitle: string;
@@ -198,6 +201,7 @@ function EditChatTitleInput({
 
 type ChatHistoryItemProps = Pick<
 	ChatHistoryRowProps,
+	| "now"
 	| "currentChatId"
 	| "editingId"
 	| "editTitle"
@@ -216,6 +220,7 @@ type ChatHistoryItemProps = Pick<
 
 function ChatHistoryItem({
 	chat,
+	now,
 	currentChatId,
 	editingId,
 	editTitle,
@@ -267,7 +272,7 @@ function ChatHistoryItem({
 							</div>
 							<div className="text-xs text-muted-foreground">
 								{chat.messageCount} messages •{" "}
-								{formatRelativeDate(chat.updatedAt)}
+								{formatRelativeDate(chat.updatedAt, now)}
 							</div>
 						</div>
 					</SidebarMenuButton>
@@ -362,6 +367,7 @@ function ChatHistoryRowComponent({
 	index,
 	style,
 	rows,
+	now,
 	currentChatId,
 	editingId,
 	editTitle,
@@ -401,6 +407,7 @@ function ChatHistoryRowComponent({
 		<div {...ariaAttributes} style={style}>
 			<ChatHistoryItem
 				chat={row.chat}
+				now={now}
 				currentChatId={currentChatId}
 				editingId={editingId}
 				editTitle={editTitle}
@@ -531,6 +538,9 @@ export const ChatSidebar = function ChatSidebar({
 
 	const handleDeleteChat = useCallback(
 		(chatId: string) => {
+			// Its reply has nowhere left to go. Discarded before the view moves on,
+			// so nothing is saved to a chat on its way out.
+			discardReply(chatId);
 			deleteChat.mutate({
 				params: {
 					path: { id: chatId },
@@ -584,9 +594,14 @@ export const ChatSidebar = function ChatSidebar({
 		[sortedChats],
 	);
 
+	const now = useChatClock();
 	const chatGroups = useMemo(
-		() => groupByDate(sortedChats.filter((chat) => !chat.pinned)),
-		[sortedChats],
+		() =>
+			groupByDate(
+				sortedChats.filter((chat) => !chat.pinned),
+				now,
+			),
+		[sortedChats, now],
 	);
 
 	const historyRows = useMemo<ChatHistoryRow[]>(() => {
@@ -625,6 +640,7 @@ export const ChatSidebar = function ChatSidebar({
 	const rowProps = useMemo<ChatHistoryRowProps>(
 		() => ({
 			rows: historyRows,
+			now,
 			currentChatId,
 			editingId,
 			editTitle,
@@ -642,6 +658,7 @@ export const ChatSidebar = function ChatSidebar({
 		}),
 		[
 			historyRows,
+			now,
 			currentChatId,
 			editingId,
 			editTitle,
@@ -817,6 +834,7 @@ export const ChatSidebar = function ChatSidebar({
 												<div key={chat.id} style={{ height: ROW_HEIGHT_CHAT }}>
 													<ChatHistoryItem
 														chat={chat}
+														now={now}
 														currentChatId={currentChatId}
 														editingId={editingId}
 														editTitle={editTitle}

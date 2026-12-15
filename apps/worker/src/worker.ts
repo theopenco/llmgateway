@@ -105,6 +105,10 @@ import {
 	runSourceModelStatsBackfillStep,
 	runTenantStatsByokSplitBackfillStep,
 } from "./services/hourly-stats-backfill.js";
+import {
+	isNonBillableLog,
+	logProcessEvent,
+} from "./services/log-process-event.js";
 import { checkModelErrorRateAlerts } from "./services/model-error-rate-alerts.js";
 import { deliverModelVerificationRegressions } from "./services/model-verification-regressions.js";
 import { processNextModelVerification } from "./services/model-verifications.js";
@@ -166,6 +170,8 @@ function getStripe(): Stripe {
 }
 
 const AUTO_TOPUP_LOCK_KEY = "auto_topup_check";
+// A pending auto top-up younger than this blocks another one for the org.
+const PENDING_TOP_UP_WINDOW_MS = 60 * 60 * 1000;
 const CREDIT_PROCESSING_LOCK_KEY = "credit_processing";
 // Provider-key statuses that can still spend, so the spend fuse covers them.
 const SPEND_FUSE_STATUSES = ["active", "pending_deletion"] as const;
@@ -402,6 +408,16 @@ async function releaseLock(key: string): Promise<void> {
 	await db.delete(tables.lock).where(eq(tables.lock.key, key));
 }
 
+/** A pass outlived the lock TTL and another worker took its lease over. */
+export class LeaseLostError extends Error {}
+
+/** Refreshes the lease; throws `LeaseLostError` once another worker holds it. */
+async function assertLeaseHeld(id: string, job: string): Promise<void> {
+	if (!(await touchLease(id))) {
+		throw new LeaseLostError(`${job} lease lost to another worker`);
+	}
+}
+
 async function recordAutoTopUpFailure(org: {
 	id: string;
 	paymentFailureCount: number | null;
@@ -494,8 +510,11 @@ export function isAutoTopUpEffective(org: {
 }
 
 export async function processAutoTopUp(): Promise<void> {
-	const lockAcquired = await acquireLock(AUTO_TOPUP_LOCK_KEY);
-	if (!lockAcquired) {
+	// A lease, not a plain lock: a pass makes several Stripe calls per org and
+	// can outlast the lock TTL, and a second replica taking over must never
+	// charge an org this pass is still charging.
+	const leaseId = await acquireLease(AUTO_TOPUP_LOCK_KEY);
+	if (!leaseId) {
 		return;
 	}
 
@@ -524,6 +543,7 @@ export async function processAutoTopUp(): Promise<void> {
 			if (isStopRequested()) {
 				break;
 			}
+			await assertLeaseHeld(leaseId, "Auto top-up");
 			try {
 				// Check if there's a recent pending transaction
 				const recentTransaction = await db.query.transaction.findFirst({
@@ -766,6 +786,10 @@ export async function processAutoTopUp(): Promise<void> {
 					continue;
 				}
 
+				// The Stripe lookups above can be slow; confirm no other replica
+				// took the pass over before this one creates a charge.
+				await assertLeaseHeld(leaseId, "Auto top-up");
+
 				// Tier-based top-up velocity cap. Reserving covers the gap between
 				// this check and the pending insert below: a concurrent manual
 				// top-up in that window would otherwise see neither a reservation
@@ -789,27 +813,62 @@ export async function processAutoTopUp(): Promise<void> {
 					continue;
 				}
 
-				// Insert pending transaction before creating payment intent
+				// Claim the top-up by inserting its pending transaction before
+				// creating the payment intent. The claim is serialized per org and
+				// re-checks the pending row and balance, so a pass that stalled past
+				// the lease TTL loses to the replica that took over instead of
+				// charging the org a second time.
 				let pendingTransaction;
 				try {
-					pendingTransaction = await db
-						.insert(tables.transaction)
-						.values({
-							organizationId: org.id,
-							type: "credit_topup",
-							creditAmount: feeBreakdown.baseAmount.toString(),
-							amount: feeBreakdown.totalAmount.toString(),
-							currency: "USD",
-							status: "pending",
-							description: `Auto top-up for ${topUpAmount} USD (total: ${feeBreakdown.totalAmount} including fees)`,
-						})
-						.returning()
-						.then((rows) => rows[0]);
+					pendingTransaction = await db.transaction(async (tx) => {
+						await tx.execute(
+							sql`SELECT pg_advisory_xact_lock(hashtext(${`auto-topup-claim:${org.id}`}))`,
+						);
+						const latestTopUp = await tx.query.transaction.findFirst({
+							where: {
+								organizationId: { eq: org.id },
+								type: { eq: "credit_topup" },
+							},
+							orderBy: { createdAt: "desc" },
+						});
+						const current = await tx.query.organization.findFirst({
+							where: { id: { eq: org.id } },
+						});
+						if (
+							(latestTopUp?.status === "pending" &&
+								latestTopUp.createdAt.getTime() >
+									Date.now() - PENDING_TOP_UP_WINDOW_MS) ||
+							!current ||
+							Number(current.credits || 0) >=
+								Number(current.autoTopUpThreshold ?? 10)
+						) {
+							return undefined;
+						}
+						const [inserted] = await tx
+							.insert(tables.transaction)
+							.values({
+								organizationId: org.id,
+								type: "credit_topup",
+								creditAmount: feeBreakdown.baseAmount.toString(),
+								amount: feeBreakdown.totalAmount.toString(),
+								currency: "USD",
+								status: "pending",
+								description: `Auto top-up for ${topUpAmount} USD (total: ${feeBreakdown.totalAmount} including fees)`,
+							})
+							.returning();
+						return inserted;
+					});
 				} finally {
 					// The pending row now counts in the gate's DB window sum, so the
 					// bridging reservation must go either way (kept on success it
 					// would double-count; kept on failure it would leak headroom).
 					await releaseTopUpReservation(org.id, feeBreakdown.totalAmount);
+				}
+				if (!pendingTransaction) {
+					logger.info(
+						`Skipping auto top-up for organization ${org.id}: another pass already topped it up`,
+					);
+					continue;
 				}
 
 				logger.info(
@@ -904,6 +963,9 @@ export async function processAutoTopUp(): Promise<void> {
 						.where(eq(tables.transaction.id, pendingTransaction.id));
 				}
 			} catch (error) {
+				if (error instanceof LeaseLostError) {
+					throw error;
+				}
 				logger.error(
 					`Error processing auto top-up for organization ${org.id}`,
 					error instanceof Error ? error : new Error(String(error)),
@@ -911,7 +973,7 @@ export async function processAutoTopUp(): Promise<void> {
 			}
 		}
 	} finally {
-		await releaseLock(AUTO_TOPUP_LOCK_KEY);
+		await releaseLease(leaseId);
 	}
 }
 
@@ -1353,10 +1415,7 @@ export async function batchProcessLogs(): Promise<number> {
 			for (const raw of unprocessedLogs.rows) {
 				const row = schema.parse(raw);
 
-				// Log each processed log with JSON format
-				logger.info("processing log", {
-					kind: "log-process",
-					status: row.hasError ? "error" : row.cached ? "cached" : "success",
+				logProcessEvent({
 					logId: row.id,
 					createdAt: row.created_at,
 					requestId: row.request_id,
@@ -1368,7 +1427,7 @@ export async function batchProcessLogs(): Promise<number> {
 					cachedInputCost: row.cached_input_cost,
 					cacheWriteInputCost: row.cache_write_input_cost,
 					estimatedCost: row.estimated_cost,
-					error: !!row.hasError,
+					hasError: row.hasError,
 					cached: row.cached,
 					apiKeyId: row.api_key_id,
 					endUserSessionId: row.end_user_session_id,
@@ -2524,6 +2583,7 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// fields before publishing for orgs that don't retain data, so the worker
 		// inserts the queued rows with no per-batch org retention lookup.
 		const enqueuedAts: number[] = [];
+		const preProcessedIds = new Set<string>();
 		const logData = queued.map((row): LogInsertData => {
 			const { enqueuedAt, ...data } = row;
 			if (typeof enqueuedAt === "number") {
@@ -2535,6 +2595,12 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			}
 			if (typeof data.reasoningMaxTokens === "number") {
 				data.reasoningMaxTokens = Math.ceil(data.reasoningMaxTokens);
+			}
+			// Nothing to bill: skip the billing pass, whose processed_at update
+			// is the most expensive write on `log`.
+			if (data.id && isNonBillableLog(data)) {
+				data.processedAt = new Date();
+				preProcessedIds.add(data.id);
 			}
 			return data;
 		});
@@ -2548,7 +2614,7 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 					.insert(log)
 					.values(logData)
 					.onConflictDoNothing({ target: log.id })
-					.returning({ id: log.id });
+					.returning({ id: log.id, createdAt: log.createdAt });
 				const persistedAt = Date.now();
 				const insertMs = persistedAt - insertStart;
 				recordLogInsertSuccess();
@@ -2556,6 +2622,53 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 				logger.info(
 					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
 				);
+				// The billing pass never sees pre-processed rows, so they emit
+				// their log-process line here.
+				// Duplicate ids in one batch persist once, so emit per inserted row.
+				const dataById = new Map(
+					logData.flatMap((data) =>
+						data.id ? [[data.id, data] as const] : [],
+					),
+				);
+				for (const row of inserted) {
+					const data = dataById.get(row.id);
+					if (data && preProcessedIds.has(row.id)) {
+						logProcessEvent({
+							logId: row.id,
+							createdAt: row.createdAt,
+							requestId: data.requestId,
+							organizationId: data.organizationId,
+							projectId: data.projectId,
+							cost: data.cost,
+							inputCost: data.inputCost,
+							outputCost: data.outputCost,
+							cachedInputCost: data.cachedInputCost,
+							cacheWriteInputCost: data.cacheWriteInputCost,
+							estimatedCost: data.estimatedCost,
+							hasError: data.hasError,
+							cached: data.cached,
+							apiKeyId: data.apiKeyId,
+							endUserSessionId: data.endUserSessionId,
+							usedMode: data.usedMode,
+							duration: data.duration,
+							requestedModel: data.requestedModel,
+							requestedProvider: data.requestedProvider,
+							usedModel: data.usedModel,
+							usedModelMapping: data.usedModelMapping,
+							usedProvider: data.usedProvider,
+							responseSize: data.responseSize,
+							promptTokens: data.promptTokens,
+							completionTokens: data.completionTokens,
+							totalTokens: data.totalTokens,
+							reasoningTokens: data.reasoningTokens,
+							cachedTokens: data.cachedTokens,
+							cacheWriteTokens: data.cacheWriteTokens,
+							errorDetails: data.errorDetails,
+							traceId: data.traceId,
+							unifiedFinishReason: data.unifiedFinishReason,
+						});
+					}
+				}
 				await ackLogBatch(consumerId);
 				return logData.length; // Success, exit function
 			} catch (insertError) {
@@ -3573,8 +3686,10 @@ const WEBHOOK_DELIVERY_BATCH_SIZE = 50;
  * `@llmgateway/server`'s `webhooks.constructEvent` verifies.
  */
 export async function processWebhookDeliveries(): Promise<void> {
-	const lockAcquired = await acquireLock(WEBHOOK_DELIVERY_LOCK_KEY);
-	if (!lockAcquired) {
+	// A lease, not a plain lock: a batch against slow endpoints can outlast
+	// the lock TTL, and a replica taking over must not re-send its deliveries.
+	const leaseId = await acquireLease(WEBHOOK_DELIVERY_LOCK_KEY);
+	if (!leaseId) {
 		return;
 	}
 
@@ -3590,6 +3705,10 @@ export async function processWebhookDeliveries(): Promise<void> {
 		});
 
 		for (const delivery of pending) {
+			if (isStopRequested()) {
+				break;
+			}
+			await assertLeaseHeld(leaseId, "Webhook delivery");
 			if (!delivery.endpoint || delivery.endpoint.status !== "active") {
 				await db
 					.update(tables.platformWebhookDelivery)
@@ -3651,7 +3770,7 @@ export async function processWebhookDeliveries(): Promise<void> {
 			}
 		}
 	} finally {
-		await releaseLock(WEBHOOK_DELIVERY_LOCK_KEY);
+		await releaseLease(leaseId);
 	}
 }
 
@@ -4087,8 +4206,6 @@ async function runAirsidePayoutsLoop() {
 
 const DATA_STREAMS_LOCK_KEY = "data_streams";
 
-class DataStreamLeaseLost extends Error {}
-
 /** Keeps the lease fresh; false once it expired and another worker took it. */
 export async function touchLease(id: string): Promise<boolean> {
 	const touched = await db
@@ -4112,13 +4229,7 @@ export async function releaseLease(id: string): Promise<void> {
  * lost.
  */
 export async function processDataStreams(leaseId: string): Promise<void> {
-	const onProgress = async () => {
-		if (!(await touchLease(leaseId))) {
-			throw new DataStreamLeaseLost(
-				"Data streams lease lost to another worker",
-			);
-		}
-	};
+	const onProgress = () => assertLeaseHeld(leaseId, "Data streams");
 	const streams = await listActiveDataStreams();
 	for (const listed of streams) {
 		if (isStopRequested()) {
@@ -4147,7 +4258,7 @@ export async function processDataStreams(leaseId: string): Promise<void> {
 				});
 			}
 		} catch (error) {
-			if (error instanceof DataStreamLeaseLost) {
+			if (error instanceof LeaseLostError) {
 				throw error;
 			}
 			logger.error("Data stream run crashed", {

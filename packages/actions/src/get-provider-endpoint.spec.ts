@@ -218,6 +218,37 @@ describe("getProviderEndpoint", () => {
 		).toBe(`${fullEndpoint}?region=eu`);
 	});
 
+	it("drops trailing slashes from a base URL before adding the path", () => {
+		expect(
+			getProviderEndpoint("custom", "https://api.example.com/", "custom"),
+		).toBe("https://api.example.com/v1/chat/completions");
+		expect(
+			getProviderEndpoint("custom", "https://api.example.com/llm//", "custom"),
+		).toBe("https://api.example.com/llm/v1/chat/completions");
+	});
+
+	it("drops trailing slashes from env and catalogue provider base URLs", () => {
+		process.env.LLM_OPENAI_BASE_URL = "https://proxy.example.com/openai/";
+
+		expect(getProviderEndpoint("openai", undefined, "gpt-4o")).toBe(
+			"https://proxy.example.com/openai/v1/chat/completions",
+		);
+		expect(
+			getProviderEndpoint("anthropic", "https://proxy.example.com//"),
+		).toBe("https://proxy.example.com/v1/messages");
+		expect(
+			getProviderEndpoint(
+				"google-ai-studio",
+				"https://proxy.example.com/",
+				"gemini-2.5-flash",
+				"provider-key",
+				true,
+			),
+		).toBe(
+			"https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=provider-key&alt=sse",
+		);
+	});
+
 	it("honors an explicit OpenAI Chat Completions format", () => {
 		expect(getCustomEndpoint("openai-chat-completions")).toBe(
 			"https://carrier.example/api/v1/chat/completions",
