@@ -72,8 +72,11 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { hasOrganizationEnterpriseAccess } from "@llmgateway/shared/enterprise-license";
 import { maskToken } from "@llmgateway/shared/mask-token";
 import {
+	apiKeyDeactivatorRole,
 	canManageProject,
+	canReactivateApiKey,
 	isOrganizationAdmin,
+	type ApiKeyDeactivatorRole,
 } from "@llmgateway/shared/organization-roles";
 
 import type { ServerTypes } from "@/vars.js";
@@ -118,6 +121,51 @@ export function apiKeyActivationGuard(
 				: isNull(expiryColumn)
 			: undefined,
 	);
+}
+
+/**
+ * Write condition for a reactivation by a member with deactivation authority
+ * `actor`: the key's recorded deactivation must not outrank it at write time,
+ * so a concurrent admin deactivation is never overridden.
+ */
+export function apiKeyReactivationRoleGuard(
+	actor: ApiKeyDeactivatorRole | null,
+): SQL | undefined {
+	const column = tables.apiKey.deactivatedByRole;
+	switch (actor) {
+		case "admin":
+			return undefined;
+		case "project_admin":
+			return sql`${column} IS DISTINCT FROM 'admin'`;
+		case null:
+			return isNull(column);
+	}
+}
+
+/**
+ * Recorded deactivation for a write by `actor`, computed at write time so a
+ * concurrent stronger deactivation is never weakened.
+ */
+export function apiKeyDeactivationRoleValue(
+	actor: ApiKeyDeactivatorRole | null,
+): SQL {
+	const column = tables.apiKey.deactivatedByRole;
+	switch (actor) {
+		case "admin":
+			return sql`'admin'`;
+		case "project_admin":
+			return sql`CASE WHEN ${column} = 'admin' THEN 'admin' ELSE 'project_admin' END`;
+		case null:
+			return sql`${column}`;
+	}
+}
+
+function adminDeactivatedMessage(
+	deactivatedByRole: ApiKeyDeactivatorRole | null,
+): string {
+	return deactivatedByRole === "admin"
+		? "An organization admin deactivated this API key. Only an organization owner or admin can reactivate it."
+		: "A project admin deactivated this API key. Only a project admin or organization owner or admin can reactivate it.";
 }
 
 export const keysApi = new OpenAPIHono<ServerTypes>();
@@ -415,6 +463,10 @@ const apiKeySchema = z.object({
 	description: z.string(),
 	kind: z.enum(["regular", "playground"]),
 	status: z.enum(["active", "inactive", "deleted"]).nullable(),
+	deactivatedByRole: z.enum(["admin", "project_admin"]).nullable().openapi({
+		description:
+			"Set while an organization owner/admin ('admin') or project admin ('project_admin') holds the key deactivated; only that role or higher can reactivate it.",
+	}),
 	usageLimit: z.string().nullable(),
 	usage: z.string(),
 	periodUsageLimit: z.string().nullable(),
@@ -1789,6 +1841,8 @@ const bulkApiKeyFailureMessages = {
 	devpass:
 		"DevPass includes a single API key. Roll it from the DevPass dashboard instead.",
 	limit_reached: "The organization's active API key limit is reached.",
+	admin_deactivated:
+		"An admin deactivated it. Only a member with at least that role can reactivate it.",
 } as const;
 type BulkApiKeyFailureReason = keyof typeof bulkApiKeyFailureMessages;
 
@@ -1909,6 +1963,15 @@ keysApi.openapi(bulkAction, async (c) => {
 				fail(id, "lifetime_policy");
 				continue;
 			}
+			if (
+				!canReactivateApiKey(
+					entry.organizationRole,
+					entry.apiKey.deactivatedByRole,
+				)
+			) {
+				fail(id, "admin_deactivated");
+				continue;
+			}
 		}
 		eligible.push(entry);
 	}
@@ -1953,23 +2016,48 @@ keysApi.openapi(bulkAction, async (c) => {
 	if (eligible.length) {
 		// Write through the cached client so onMutate busts the gateway's cached
 		// token lookups; otherwise the change only applies once the cache expires.
-		const updatedIds = new Set(
-			(
-				await cdb
-					.update(tables.apiKey)
-					.set({ status: targetStatus })
-					.where(
-						and(
-							inArray(
-								tables.apiKey.id,
-								eligible.map((entry) => entry.apiKey.id),
-							),
-							ne(tables.apiKey.status, "deleted"),
+		// The caller's role, and so the recorded deactivation and reactivation
+		// guard, can differ per organization: write one batch per role.
+		const byActorRole = new Map<
+			ApiKeyDeactivatorRole | null,
+			MutableApiKeyAccess[]
+		>();
+		for (const entry of eligible) {
+			const actor = apiKeyDeactivatorRole(entry.organizationRole);
+			byActorRole.set(actor, [...(byActorRole.get(actor) ?? []), entry]);
+		}
+		const updatedIds = new Set<string>();
+		for (const [actor, entries] of byActorRole) {
+			const rows = await cdb
+				.update(tables.apiKey)
+				.set({
+					status: targetStatus,
+					...(targetStatus === "deleted"
+						? {}
+						: {
+								deactivatedByRole:
+									targetStatus === "inactive"
+										? apiKeyDeactivationRoleValue(actor)
+										: null,
+							}),
+				})
+				.where(
+					and(
+						inArray(
+							tables.apiKey.id,
+							entries.map((entry) => entry.apiKey.id),
 						),
-					)
-					.returning({ id: tables.apiKey.id })
-			).map((row) => row.id),
-		);
+						ne(tables.apiKey.status, "deleted"),
+						action === "reactivate"
+							? apiKeyReactivationRoleGuard(actor)
+							: undefined,
+					),
+				)
+				.returning({ id: tables.apiKey.id });
+			for (const row of rows) {
+				updatedIds.add(row.id);
+			}
+		}
 		for (const { apiKey } of eligible) {
 			if (!updatedIds.has(apiKey.id)) {
 				fail(apiKey.id, "not_found");
@@ -2317,6 +2405,18 @@ keysApi.openapi(updateStatus, async (c) => {
 		});
 	}
 
+	// An admin deactivation sticks: only that role or higher can undo it.
+	const actorDeactivatorRole = apiKeyDeactivatorRole(access.organizationRole);
+	const reactivating = status === "active" && apiKey.status !== "active";
+	if (
+		reactivating &&
+		!canReactivateApiKey(access.organizationRole, apiKey.deactivatedByRole)
+	) {
+		throw new HTTPException(403, {
+			message: adminDeactivatedMessage(apiKey.deactivatedByRole),
+		});
+	}
+
 	if (
 		status === "active" &&
 		apiKey.status !== "active" &&
@@ -2377,6 +2477,13 @@ keysApi.openapi(updateStatus, async (c) => {
 		.update(tables.apiKey)
 		.set({
 			...(status !== undefined ? { status } : {}),
+			...(status === "active" ? { deactivatedByRole: null } : {}),
+			...(status === "inactive"
+				? {
+						deactivatedByRole:
+							apiKeyDeactivationRoleValue(actorDeactivatorRole),
+					}
+				: {}),
 			...(expiresAtProvided ? { expiresAt: nextExpiresAt } : {}),
 			...(descriptionInput !== undefined
 				? { description: descriptionInput }
@@ -2391,6 +2498,9 @@ keysApi.openapi(updateStatus, async (c) => {
 				ne(tables.apiKey.status, "deleted"),
 				status === "active"
 					? apiKeyActivationGuard(apiKey, !expiresAtProvided)
+					: undefined,
+				reactivating
+					? apiKeyReactivationRoleGuard(actorDeactivatorRole)
 					: undefined,
 			),
 		)
@@ -2505,6 +2615,17 @@ const roll = createRoute({
 			},
 			description: "Unauthorized.",
 		},
+		403: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						message: z.string(),
+					}),
+				},
+			},
+			description:
+				"Only the key's creator or an organization owner or admin can roll it.",
+		},
 		404: {
 			content: {
 				"application/json": {
@@ -2546,9 +2667,15 @@ keysApi.openapi(roll, async (c) => {
 		});
 	}
 
-	if (!access.canMutate) {
+	// The new secret authenticates as the key's creator, under that member's
+	// IAM rules and budget, so only the creator or an organization owner/admin
+	// may receive it. Project admins manage other keys without holding them.
+	if (
+		apiKey.createdBy !== user.id &&
+		!isOrganizationAdmin(access.organizationRole)
+	) {
 		throw new HTTPException(403, {
-			message: "You don't have permission to modify this API key",
+			message: "Only the key's creator or an organization admin can roll it",
 		});
 	}
 

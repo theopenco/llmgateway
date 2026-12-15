@@ -897,6 +897,19 @@ describe("airside provider portal", () => {
 		expect((await queued.json()).message).toContain("mistral-large-3");
 	});
 
+	it("rejects listings named after a virtual model alias", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+
+		const listed = await createModel(cookie, company.id, {
+			modelName: "deepseek-v4.1-flash-latest",
+		});
+		expect(listed.status).toBe(400);
+		expect((await listed.json()).message).toContain("is a virtual alias");
+	});
+
 	it("requires a verified email for company creation", async () => {
 		await db
 			.update(tables.user)
@@ -7327,6 +7340,18 @@ describe("airside provider portal", () => {
 			json(cookie, { email: "one-too-many@mistral.ai" }),
 		);
 		expect(overflow.status).toBe(400);
+
+		// Members see the pending count but not invitee emails.
+		const memberCrew = await app.request(
+			`/airside/companies/${company.id}/members`,
+			{ headers: { Cookie: teammateCookie } },
+		);
+		expect(memberCrew.status).toBe(200);
+		const memberCrewBody = await memberCrew.json();
+		expect(memberCrewBody.viewerRole).toBe("member");
+		expect(memberCrewBody.invites).toEqual([]);
+		expect(memberCrewBody.pendingInviteCount).toBe(7);
+		expect(JSON.stringify(memberCrewBody)).not.toContain("crew0@mistral.ai");
 
 		// Owners can revoke pending invites and remove members — not owners.
 		const crewNow = await app.request(

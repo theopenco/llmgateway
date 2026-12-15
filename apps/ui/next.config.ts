@@ -97,6 +97,11 @@ const nextConfig: NextConfig = {
 		// Pages whose slug changed after they were indexed or linked.
 		const renamedContentRedirects: Record<string, string> = {
 			"/guides/anvil": "/guides/mezair",
+			"/guides/cursor": "/guides/grok-build",
+			"/guides/cursor/opengraph-image": "/guides/grok-build/opengraph-image",
+			"/integrations/cursor": "/guides/grok-build",
+			"/blog/cursor-alternatives": "/blog/grok-build-alternatives",
+			"/blog/cursor-alternatives.png": "/blog/grok-build-alternatives.png",
 			"/blog/perplexity-sonar-retirement":
 				"/blog/perplexity-sonar-api-retirement",
 			"/blog/self-host-llm-gateway": "/blog/how-to-self-host-llm-gateway",

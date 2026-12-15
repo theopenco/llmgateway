@@ -926,6 +926,9 @@ v1Master.openapi(updateApiKey, async (c) => {
 	}
 	if (updates.status !== undefined) {
 		setPayload.status = updates.status;
+		// A master key acts with organization admin authority.
+		setPayload.deactivatedByRole =
+			updates.status === "inactive" ? "admin" : null;
 	}
 	if (nextLimitConfig) {
 		setPayload.usageLimit = nextLimitConfig.usageLimit;

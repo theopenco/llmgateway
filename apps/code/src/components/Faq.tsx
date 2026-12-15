@@ -190,7 +190,7 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 		{
 			question: "Which tools and SDKs work with DevPass?",
 			answer:
-				"Anything that speaks the OpenAI or Anthropic API — Claude Code, GitHub Copilot, Empryo, SoulForge, Cursor, Cline, Continue, Aider, the OpenAI and Anthropic SDKs, and more. Set two environment variables and you're in.",
+				"Anything that speaks the OpenAI or Anthropic API — Claude Code, GitHub Copilot, Empryo, SoulForge, Grok Build, Cline, Continue, Aider, the OpenAI and Anthropic SDKs, and more. Grok Build requires a plan and chat model that support your own key.",
 		},
 		{
 			question: "Are all 100+ models included on every plan?",

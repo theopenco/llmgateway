@@ -1,0 +1,1 @@
+ALTER TABLE "api_key" ADD COLUMN "deactivated_by_role" text;

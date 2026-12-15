@@ -52,7 +52,7 @@ describe("cache-only web search (external_web_access: false)", () => {
 										object: "response",
 										created_at: 0,
 										status: "completed",
-										model: "gpt-5",
+										model: "gpt-5.4",
 										output: [
 											{
 												type: "message",
@@ -201,7 +201,7 @@ describe("cache-only web search (external_web_access: false)", () => {
 		await setup("openai");
 
 		const res = await send("/v1/responses", {
-			model: "openai/gpt-5",
+			model: "openai/gpt-5.4",
 			input: "say hi",
 			tools: [functionTool, CACHED_SEARCH],
 		});

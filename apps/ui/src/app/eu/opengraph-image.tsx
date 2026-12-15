@@ -1,20 +1,21 @@
 import { notFound } from "next/navigation";
 
 import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway: EU-hosted LLMs, one API";
+import { socialCard } from "@llmgateway/shared/social-card";
 
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "EU data residency";
 export default function Image() {
 	if (!isEuEndpointEnabled()) {
 		notFound();
 	}
-	return ogImage({
+	return socialCard({
 		eyebrow: "EU data residency",
-		title: "EU-hosted LLMs, one API",
-		subtitle:
-			"On eu.llmgateway.io, prompts and responses are processed in the EU and models run in EU regions.",
+		title: "EU-hosted LLMs,",
+		accent: "one API.",
 	});
 }

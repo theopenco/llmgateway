@@ -1,14 +1,15 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Compare AI Models";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Models, side by side.";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Models",
-		title: "Compare Models Side by Side",
-		subtitle:
-			"Pick any two AI models to compare pricing, context window, and capabilities.",
+	return socialCard({
+		eyebrow: "Compare models",
+		title: "Models,",
+		accent: "side by side.",
 	});
 }
