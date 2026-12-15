@@ -4896,6 +4896,150 @@ describe("prepareRequestBody - Google AI Studio", () => {
 		});
 	});
 
+	test("pins const values in converted Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-3.1-pro-preview",
+			null,
+			"gemini-3.1-pro-preview",
+			[{ role: "user", content: "Classify the document" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "document",
+					schema: {
+						type: "object",
+						properties: {
+							kind: { type: "string", const: "invoice" },
+							tag: { const: "v1" },
+							version: { type: "integer", const: 2 },
+							status: { type: "string", const: "a", enum: ["a", "b"] },
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema.properties).toEqual({
+			kind: { type: "STRING", enum: ["invoice"] },
+			tag: { type: "STRING", enum: ["v1"] },
+			version: { type: "INTEGER", description: "Allowed values: 2" },
+			status: { type: "STRING", enum: ["a", "b"] },
+		});
+	});
+
+	test("does not pin an empty const or a const beside a union in converted Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-3.1-pro-preview",
+			null,
+			"gemini-3.1-pro-preview",
+			[{ role: "user", content: "Classify the document" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "document",
+					schema: {
+						type: "object",
+						properties: {
+							note: { type: "string", const: "" },
+							id: {
+								anyOf: [{ type: "string" }, { type: "integer" }],
+								const: "a",
+							},
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema.properties).toEqual({
+			note: { type: "STRING" },
+			id: { anyOf: [{ type: "STRING" }, { type: "INTEGER" }] },
+		});
+	});
+
+	test.each(["google-ai-studio", "google-vertex"] as const)(
+		"pins const values in raw JSON Schema sent to %s",
+		async (provider) => {
+			const unpinned = {
+				kind: { $ref: "#/$defs/Kind", const: "invoice" },
+				status: { type: "string", const: "a", enum: ["a", "b"] },
+				id: { anyOf: [{ type: "string" }, { type: "integer" }], const: "a" },
+				flag: { type: "boolean", const: true },
+				note: { type: "string", const: "" },
+				count: { type: "string", const: 7 },
+				serial: { type: "integer", const: 2 ** 53 },
+				payload: { type: "object", enum: [{ const: "invoice" }] },
+				preset: { type: "object", default: { const: "v1" } },
+				const: { type: "string" },
+			};
+			const requestBody = (await prepareRequestBody(
+				provider,
+				"gemini-3.8-flash",
+				null,
+				"gemini-3.8-flash",
+				[{ role: "user", content: "Classify the document" }],
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				{
+					type: "json_schema",
+					json_schema: {
+						name: "document",
+						schema: {
+							type: "object",
+							properties: {
+								...unpinned,
+								tag: { const: "v1" },
+								version: { type: ["integer", "null"], const: 2 },
+								parts: {
+									type: "array",
+									items: { anyOf: [{ const: "a" }, { const: 1.5 }] },
+								},
+							},
+							$defs: { Kind: { type: "string", const: "invoice" } },
+						},
+					},
+				},
+			)) as any;
+
+			expect(requestBody.generationConfig.responseJsonSchema).toEqual({
+				type: "object",
+				properties: {
+					...unpinned,
+					tag: { type: "string", enum: ["v1"] },
+					version: { type: "integer", enum: [2] },
+					parts: {
+						type: "array",
+						items: {
+							anyOf: [
+								{ type: "string", enum: ["a"] },
+								{ type: "number", enum: [1.5] },
+							],
+						},
+					},
+				},
+				$defs: { Kind: { type: "string", enum: ["invoice"] } },
+			});
+		},
+	);
+
 	test("sends Vertex response schemas as raw JSON Schema", async () => {
 		const requestBody = (await prepareRequestBody(
 			"google-vertex",
