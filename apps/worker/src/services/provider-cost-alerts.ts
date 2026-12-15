@@ -399,6 +399,9 @@ function cooldownUnavailable(error: unknown): void {
 }
 
 const REDIS_TIMEOUT_MS = 2_000;
+// Keeps a pass well inside the alerts loop's 5-minute lock even when Redis
+// and Discord both stall; deferred anomalies are reported on the next pass.
+const PASS_BUDGET_MS = 60_000;
 
 /**
  * Rejects when Redis has not answered in time: the shared client has no
@@ -485,7 +488,14 @@ export async function checkProviderCostAlerts(now = new Date()): Promise<void> {
 		}
 	}
 
-	for (const anomaly of anomalies) {
+	const deadline = Date.now() + PASS_BUDGET_MS;
+	for (const [index, anomaly] of anomalies.entries()) {
+		if (Date.now() >= deadline) {
+			logger.warn("Provider cost alerts deferred to the next pass", {
+				deferred: anomalies.length - index,
+			});
+			break;
+		}
 		const key = providerCostCooldownKey(anomaly.providerId, hourStart);
 		if (await wasAlerted(key)) {
 			continue;

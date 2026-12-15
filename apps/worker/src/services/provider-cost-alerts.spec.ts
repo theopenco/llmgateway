@@ -453,6 +453,48 @@ describe("checkProviderCostAlerts", () => {
 		}
 	});
 
+	it("defers anomalies past the pass budget to the next pass", async () => {
+		vi.useFakeTimers();
+		try {
+			const never = new Promise<never>(() => undefined);
+			vi.mocked(redisClient.exists).mockReturnValue(never);
+			vi.mocked(redisClient.set).mockReturnValue(never);
+			const providers = Array.from({ length: 20 }, (_, i) => ({
+				provider: `p${i}`,
+				cost: "1000",
+				previous_cost: "0",
+			}));
+			vi.mocked(db.execute)
+				.mockResolvedValueOnce(rows(providers))
+				.mockResolvedValueOnce(rows([]))
+				.mockResolvedValue(rows([]));
+			const pages = () =>
+				vi
+					.mocked(logger.warn)
+					.mock.calls.filter(
+						([message]) => message === PROVIDER_COST_ANOMALY_LOG,
+					).length;
+
+			// Two hung 2s Redis calls per anomaly: 15 fit in the 60s budget.
+			const first = checkProviderCostAlerts(NOW);
+			await vi.advanceTimersByTimeAsync(120_000);
+			await first;
+			expect(pages()).toBe(15);
+			expect(logger.warn).toHaveBeenCalledWith(
+				"Provider cost alerts deferred to the next pass",
+				{ deferred: 5 },
+			);
+
+			vi.mocked(db.execute).mockResolvedValueOnce(rows(providers));
+			const second = checkProviderCostAlerts(new Date("2026-03-10T17:13:00Z"));
+			await vi.advanceTimersByTimeAsync(120_000);
+			await second;
+			expect(pages()).toBe(20);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("does nothing when disabled", async () => {
 		vi.stubEnv("PROVIDER_COST_ALERTS_ENABLED", "false");
 		await checkProviderCostAlerts(NOW);
