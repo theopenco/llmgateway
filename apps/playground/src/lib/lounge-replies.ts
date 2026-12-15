@@ -61,6 +61,9 @@ const replies = new Map<
 	string,
 	{ session: LoungeSession; userId?: string; parentChatId?: string }
 >();
+// Who is signed in to this tab, once a view has loaded them: the owner of a
+// reply its view could not name.
+let signedIn: string | undefined;
 // Sessions from a request until its reply is saved, a temporary chat's
 // included.
 const requesting = new Set<LoungeSession>();
@@ -75,7 +78,7 @@ export function createLoungeSession(): LoungeSession {
 		if (reply) {
 			replies.set(reply.chatId, {
 				session,
-				userId: owner,
+				userId: owner ?? signedIn,
 				parentChatId: reply.parentChatId,
 			});
 		}
@@ -152,9 +155,11 @@ export function findLiveReply(
 
 /**
  * Names the signed-in user as the owner of the replies sent in this tab before
- * they loaded, whichever view sent them.
+ * they loaded, whichever view sent them, and of those tracked later without
+ * one.
  */
 export function claimReplies(userId: string) {
+	signedIn = userId;
 	replies.forEach((live) => {
 		if (!live.userId) {
 			live.session.own(userId);
@@ -181,6 +186,7 @@ export function discardReply(chatId: string) {
 
 /** Stops every reply in this tab, saved chat or not. */
 export function discardReplies() {
+	signedIn = undefined;
 	const sessions = new Set(requesting);
 	replies.forEach((live) => sessions.add(live.session));
 	sessions.forEach(discard);

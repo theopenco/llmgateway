@@ -74,6 +74,7 @@ function view(session: LoungeSession) {
 }
 
 afterEach(() => {
+	discardReplies();
 	vi.unstubAllGlobals();
 });
 
@@ -193,8 +194,17 @@ describe("lounge sessions", () => {
 		claimReplies(userId);
 		expect(findLiveReply("chat-early", userId)).toBe(early);
 		expect(findLiveReply("chat-other", userId)).toBeUndefined();
-		early.track(null);
-		other.track(null);
+
+		// A reply its view tracks without a user after they loaded is theirs.
+		const late = createLoungeSession();
+		late.track({ chatId: "chat-late", isNewChat: false });
+		expect(findLiveReply("chat-late", userId)).toBe(late);
+
+		// Signing out forgets them.
+		discardReplies();
+		const next = createLoungeSession();
+		next.track({ chatId: "chat-next", isNewChat: false });
+		expect(findLiveReply("chat-next", userId)).toBeUndefined();
 	});
 
 	it("stop comparison replies with their deleted parent", () => {
