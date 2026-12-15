@@ -2466,7 +2466,7 @@ describe("api", () => {
 					Authorization: "Bearer real-token-devpass-no-training",
 				},
 				body: JSON.stringify({
-					model: "deepseek-v4.1-flash-1017",
+					model: "deepseek-v4.1-flash-1214",
 					messages: [{ role: "user", content: "Hello compliance!" }],
 				}),
 			});
