@@ -26,6 +26,7 @@ describe("getModelImageConfig", () => {
 			"fal-ai/flux-3-klein",
 			"z-image-turbo",
 			"fal-ai/recraft-v4.1-flash",
+			"fal-ai/recraft-v4.1-flash-v2",
 		]) {
 			expect(isFalImageModel(model)).toBe(true);
 			const config = getModelImageConfig(model);
@@ -47,6 +48,7 @@ describe("getModelImageConfig", () => {
 			"flux-2-klein-4b",
 			"flux-3-klein",
 			"recraft-v4.1-flash",
+			"recraft-v4.1-flash-v2",
 			"z-image-turbo",
 		]);
 		// Either one flat price, or a price for every preset plus a "default"

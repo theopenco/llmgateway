@@ -2674,7 +2674,7 @@ export async function prepareRequestBody(
 		}
 		const [width, height] = imageSize.split("x").map(Number);
 		// Recraft accepts neither num_images nor output_format.
-		const isRecraft = usedInternalModel === "recraft-v4.1-flash";
+		const isRecraft = usedInternalModel.startsWith("recraft-");
 		const outputFormat = image_config?.output_format;
 		return {
 			prompt,

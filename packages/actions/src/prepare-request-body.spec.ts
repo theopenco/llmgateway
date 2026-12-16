@@ -11474,13 +11474,17 @@ describe("prepareRequestBody - fal image generation", () => {
 		});
 	});
 
-	test("omits parameters Recraft does not accept", async () => {
+	test.each([
+		["recraft-v4.1-flash", "recraft/v4.1/flash/text-to-image"],
+		["recraft-v4.1-flash-v2", "recraft/v4.1/flash/v2/text-to-image"],
+	])("omits parameters Recraft does not accept for %s", async (model, id) => {
 		expect(
-			await prepareFalImageRequest(
-				"recraft-v4.1-flash",
-				"recraft/v4.1/flash/text-to-image",
-				{ image_size: "1024x1536", n: 2, seed: 7, output_format: "png" },
-			),
+			await prepareFalImageRequest(model, id, {
+				image_size: "1024x1536",
+				n: 2,
+				seed: 7,
+				output_format: "png",
+			}),
 		).toEqual({
 			prompt: "A lighthouse at dusk",
 			image_size: { width: 1024, height: 1536 },
