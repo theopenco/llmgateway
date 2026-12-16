@@ -2510,8 +2510,8 @@ export const providerKey = snakeCase.table(
 		// When true (custom providers only), caller-supplied Anthropic-style
 		// `cache_control` markers are forwarded upstream instead of stripped.
 		forwardCacheControl: boolean().notNull().default(false),
-		// Managed only: when false, the API key's safety identifier is not sent
-		// upstream on requests this credential serves. Ignored for BYOK keys.
+		// Managed only: when false, the organization's safety identifier is not
+		// sent upstream on requests this credential serves. Ignored for BYOK keys.
 		forwardSafetyIdentifier: boolean().notNull().default(true),
 		// Custom providers only. See ProviderKeyComplianceAttestation.
 		complianceAttestation: jsonb().$type<ProviderKeyComplianceAttestation>(),
