@@ -86,9 +86,19 @@ export async function resolveLowTrustImageGate(
 function categoryScore(
 	result: { category_scores?: Record<string, number> },
 	category: string,
-): number {
+): number | null {
 	const score = result.category_scores?.[category];
-	return typeof score === "number" && Number.isFinite(score) ? score : 0;
+	return typeof score === "number" && Number.isFinite(score) ? score : null;
+}
+
+/** The higher of two scores; null only when neither was observed. */
+function maxScore(a: number | null, b: number | null): number | null {
+	return a === null ? b : b === null ? a : Math.max(a, b);
+}
+
+/** An observed score at or above the threshold; a missing one never blocks. */
+function meets(score: number | null, threshold: number): score is number {
+	return score !== null && score >= threshold;
 }
 
 /**
@@ -101,41 +111,42 @@ export function detectLowTrustImageBlock(
 	checks: ContentFilterCheckResult[],
 	gate: LowTrustImageGate,
 ): LowTrustImageBlock | null {
-	let image = 0;
-	let promptSexual = 0;
-	let promptMinors = 0;
+	// Null until a score is observed: failed moderation never blocks.
+	let image: number | null = null;
+	let promptSexual: number | null = null;
+	let promptMinors: number | null = null;
 	for (const check of checks) {
 		for (const result of check.results) {
 			if (result.input_type === "image") {
 				// Text-only classifiers delegate images to OpenAI moderation.
-				image = Math.max(image, categoryScore(result, "sexual"));
+				image = maxScore(image, categoryScore(result, "sexual"));
 				continue;
 			}
 			if (!gate.checkPrompt || check.classifier !== "openai") {
 				continue;
 			}
-			promptSexual = Math.max(promptSexual, categoryScore(result, "sexual"));
-			promptMinors = Math.max(
+			promptSexual = maxScore(promptSexual, categoryScore(result, "sexual"));
+			promptMinors = maxScore(
 				promptMinors,
 				categoryScore(result, CONTENT_FILTER_CSAM_CATEGORY),
 			);
 		}
 	}
-	if (gate.checkPrompt && promptMinors >= gate.minorsThreshold) {
+	if (gate.checkPrompt && meets(promptMinors, gate.minorsThreshold)) {
 		return {
 			trigger: "image_prompt_minors",
 			score: promptMinors,
 			threshold: gate.minorsThreshold,
 		};
 	}
-	if (image >= gate.sexualThreshold) {
+	if (meets(image, gate.sexualThreshold)) {
 		return {
 			trigger: "image_input",
 			score: image,
 			threshold: gate.sexualThreshold,
 		};
 	}
-	if (gate.checkPrompt && promptSexual >= gate.sexualThreshold) {
+	if (gate.checkPrompt && meets(promptSexual, gate.sexualThreshold)) {
 		return {
 			trigger: "image_prompt",
 			score: promptSexual,

@@ -106,6 +106,23 @@ describe("detectLowTrustImageBlock", () => {
 		).toBeNull();
 	});
 
+	it("never blocks on a score moderation did not return", () => {
+		expect(
+			detectLowTrustImageBlock([check("openai", [text({}), image({})])], {
+				sexualThreshold: 0.1,
+				minorsThreshold: 0,
+				checkPrompt: true,
+			}),
+		).toBeNull();
+		expect(
+			detectLowTrustImageBlock([check("openai", [])], {
+				sexualThreshold: 0.1,
+				minorsThreshold: 0,
+				checkPrompt: true,
+			}),
+		).toBeNull();
+	});
+
 	it("never reads another classifier's text scores as OpenAI's", () => {
 		expect(
 			detectLowTrustImageBlock(

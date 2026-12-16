@@ -32,6 +32,7 @@ const policy = {
 describe("low-trust sexual image policy", () => {
 	const harness = createGatewayApiTestHarness();
 	let previousOpenAIKey: string | undefined;
+	let previousOpenAIBaseUrl: string | undefined;
 	let previousContentFilterMode: string | undefined;
 	let textScores: Record<string, number> = {};
 	let imageScores: Record<string, number> = {};
@@ -39,8 +40,10 @@ describe("low-trust sexual image policy", () => {
 
 	beforeEach(async () => {
 		previousOpenAIKey = process.env.LLM_OPENAI_API_KEY;
+		previousOpenAIBaseUrl = process.env.LLM_OPENAI_BASE_URL;
 		previousContentFilterMode = process.env.LLM_CONTENT_FILTER_MODE;
 		process.env.LLM_OPENAI_API_KEY = "sk-openai-test";
+		delete process.env.LLM_OPENAI_BASE_URL;
 		delete process.env.LLM_CONTENT_FILTER_MODE;
 		textScores = {};
 		imageScores = {};
@@ -116,6 +119,11 @@ describe("low-trust sexual image policy", () => {
 			delete process.env.LLM_OPENAI_API_KEY;
 		} else {
 			process.env.LLM_OPENAI_API_KEY = previousOpenAIKey;
+		}
+		if (previousOpenAIBaseUrl === undefined) {
+			delete process.env.LLM_OPENAI_BASE_URL;
+		} else {
+			process.env.LLM_OPENAI_BASE_URL = previousOpenAIBaseUrl;
 		}
 		if (previousContentFilterMode === undefined) {
 			delete process.env.LLM_CONTENT_FILTER_MODE;

@@ -174,7 +174,7 @@ const LOW_TRUST_FIELDS: {
 		label: "or lifetime spend below ($)",
 		min: 0,
 		max: Number.MAX_SAFE_INTEGER,
-		step: "1",
+		step: "0.01",
 	},
 	{
 		key: "sexualThreshold",
@@ -413,6 +413,11 @@ export function ContentFilterSettingsForm({
 		}
 		const lowTrustNumbers = {} as Record<LowTrustNumberField, number>;
 		for (const field of LOW_TRUST_FIELDS) {
+			// Disabled fields keep their stored values.
+			if (!lowTrustEnabled) {
+				lowTrustNumbers[field.key] = settings.lowTrustSexualImages[field.key];
+				continue;
+			}
 			const raw = lowTrustValues[field.key];
 			const value = Number(raw);
 			if (
