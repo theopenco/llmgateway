@@ -190,6 +190,8 @@ import {
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	euContentFilterSettingsInputSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
@@ -6688,6 +6690,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveFlaggedPayloads: z.boolean(),
 		preserveFlaggedPayloadsEnterprise: z.boolean(),
 		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
+		childSafetyReview: childSafetyReviewSettingsSchema,
 		providers: z.array(
 			z.object({
 				id: z.string(),
@@ -6731,6 +6734,7 @@ const updateContentFilterSettingsRoute = createRoute({
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 							.optional(),
+						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
 					}),
 				},
 			},
@@ -6765,6 +6769,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveFlaggedPayloadsEnterprise:
 			settings.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups: settings.preserveFlaggedGroups,
+		childSafetyReview: settings.childSafetyReview,
 		providers: listContentFilterProviders(settings),
 	};
 }
@@ -6788,6 +6793,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			stored.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups:
 			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
+		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 	});
 	return c.json(contentFilterSettingsResponse(settings));
 });
@@ -10307,6 +10313,16 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
+	}
+	// Lifted only through the review queue, which audits the decision.
+	if (
+		status === "active" &&
+		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+	) {
+		throw new HTTPException(409, {
+			message:
+				"Organization is suspended pending child-safety review; restore it from the review queue",
+		});
 	}
 
 	const cancelledSubscriptionIds =

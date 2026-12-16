@@ -22,6 +22,7 @@ import type {
 	ContentFilterInputType,
 } from "@llmgateway/db";
 import type {
+	ChildSafetyReviewSettings,
 	ContentFilterBlockGroup,
 	ContentFilterClassifier,
 	ContentFilterInternalScope,
@@ -66,6 +67,8 @@ export interface TieredContentFilterPlan {
 	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
+	/** When a hit opens a child-safety review case; absent means the defaults. */
+	childSafetyReview?: ChildSafetyReviewSettings;
 }
 
 export interface TieredContentFilterEvaluation {
@@ -231,6 +234,10 @@ export async function resolveTieredContentFilterPlan(
 		preserveFlaggedGroups: settings.preserveFlaggedGroups ?? [
 			...DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedGroups,
 		],
+		// Optional: settings cached by the previous release lack this field.
+		childSafetyReview:
+			settings.childSafetyReview ??
+			DEFAULT_CONTENT_FILTER_SETTINGS.childSafetyReview,
 	};
 }
 

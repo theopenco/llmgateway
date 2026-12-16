@@ -1,0 +1,370 @@
+import { and, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
+
+import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
+
+import { invalidateOrganizationsCache } from "./cache-helpers.js";
+import { db } from "./db.js";
+import {
+	childSafetyReviewCase,
+	childSafetyReviewHit,
+	organization,
+	platformAuditLog,
+} from "./schema.js";
+
+import type {
+	ChildSafetyReviewAuditMetadata,
+	ChildSafetyReviewCaseStatus,
+	PlatformAuditLogAction,
+} from "./schema.js";
+
+const RESOURCE_TYPE = "child_safety_review_case";
+
+// A reviewer's dismissal stands this long: later hits queue, never suspend.
+const DISMISSAL_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+
+type Executor = Pick<typeof db, "insert" | "update" | "select">;
+
+export interface ChildSafetyReviewEvidence {
+	organizationId: string;
+	/** Detector: "content_filter", or e.g. "provider_safety_identifier". */
+	source: string;
+	/** What fired, e.g. "image_minors" or "minors_and_csam". */
+	trigger: string;
+	requestId: string;
+	projectId?: string | null;
+	apiKeyId?: string | null;
+	endpoint?: string | null;
+	provider?: string | null;
+	model?: string | null;
+	/** Highest score behind the hit; null for a binary signal. */
+	score?: number | null;
+	/** Small, content-free JSON: scores, input types. */
+	details?: Record<string, unknown>;
+}
+
+export interface OpenChildSafetyReviewCaseResult {
+	caseId: string;
+	/** A new case was opened rather than an open one extended. */
+	created: boolean;
+	/** This hit suspended the organization. */
+	suspended: boolean;
+}
+
+export class ChildSafetyReviewCaseError extends Error {
+	public constructor(
+		public readonly code: "not_found" | "invalid_state",
+		message: string,
+	) {
+		super(message);
+	}
+}
+
+async function audit(
+	executor: Executor,
+	action: PlatformAuditLogAction,
+	caseId: string,
+	metadata: ChildSafetyReviewAuditMetadata,
+	userId: string | null = null,
+): Promise<void> {
+	await executor.insert(platformAuditLog).values({
+		userId,
+		action,
+		resourceType: RESOURCE_TYPE,
+		resourceId: caseId,
+		metadata,
+	});
+}
+
+/**
+ * Suspend an organization for review. A deleted organization stays deleted;
+ * false when nothing changed hands to this block.
+ */
+async function suspendOrganization(
+	executor: Executor,
+	organizationId: string,
+	from: ("active" | "inactive")[] = ["active"],
+): Promise<boolean> {
+	const rows = await executor
+		.update(organization)
+		.set({ status: "inactive", blockReason: CHILD_SAFETY_REVIEW_BLOCK_REASON })
+		.where(
+			and(
+				eq(organization.id, organizationId),
+				inArray(organization.status, from),
+			),
+		)
+		.returning({ id: organization.id });
+	return rows.length > 0;
+}
+
+/** Whether another case of the organization holds a suspension. */
+async function isHeldByAnotherCase(
+	executor: Executor,
+	organizationId: string,
+	caseId: string,
+): Promise<boolean> {
+	const c = childSafetyReviewCase;
+	const rows = await executor
+		.select({ id: c.id })
+		.from(c)
+		.where(
+			and(
+				eq(c.organizationId, organizationId),
+				ne(c.id, caseId),
+				or(
+					eq(c.status, "suspended"),
+					and(eq(c.status, "open"), sql`${c.suspendedAt} is not null`),
+				),
+			),
+		)
+		.limit(1);
+	return rows.length > 0;
+}
+
+async function wasRecentlyDismissed(
+	executor: Executor,
+	organizationId: string,
+	now: Date,
+): Promise<boolean> {
+	const c = childSafetyReviewCase;
+	const rows = await executor
+		.select({ id: c.id })
+		.from(c)
+		.where(
+			and(
+				eq(c.organizationId, organizationId),
+				eq(c.status, "dismissed"),
+				gt(c.resolvedAt, new Date(now.getTime() - DISMISSAL_GRACE_MS)),
+			),
+		)
+		.limit(1);
+	return rows.length > 0;
+}
+
+/** Lift a child-safety suspension; never touches another kind of block. */
+async function restoreOrganization(
+	executor: Executor,
+	organizationId: string,
+): Promise<boolean> {
+	const rows = await executor
+		.update(organization)
+		.set({ status: "active", blockReason: null })
+		.where(
+			and(
+				eq(organization.id, organizationId),
+				eq(organization.status, "inactive"),
+				eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+			),
+		)
+		.returning({ id: organization.id });
+	return rows.length > 0;
+}
+
+/**
+ * Record a high-confidence child-safety hit: opens the organization's review
+ * case, or adds the hit to its open one, and writes a platform audit entry for
+ * a new case. With `autoSuspend` the organization is also suspended pending
+ * review. The worker alerts reviewers and, after a suspension, the owners.
+ * Durable (one transaction) and throws on failure: call it detached from the
+ * request and log the error.
+ */
+export async function openChildSafetyReviewCase(
+	evidence: ChildSafetyReviewEvidence,
+	options: { autoSuspend?: boolean; now?: Date } = {},
+): Promise<OpenChildSafetyReviewCaseResult> {
+	const now = options.now ?? new Date();
+	const score = evidence.score ?? null;
+	const result = await db.transaction(async (tx) => {
+		const c = childSafetyReviewCase;
+		// SET expressions read the row as it was, so the request only replaces
+		// the top one when its score beats the old maximum.
+		const [row] = await tx
+			.insert(c)
+			.values({
+				organizationId: evidence.organizationId,
+				hitCount: 1,
+				firstSeenAt: now,
+				lastSeenAt: now,
+				maxScore: score,
+				topRequestId: evidence.requestId,
+			})
+			.onConflictDoUpdate({
+				target: c.organizationId,
+				targetWhere: sql`status = 'open'`,
+				set: {
+					hitCount: sql`${c.hitCount} + 1`,
+					lastSeenAt: sql`greatest(${c.lastSeenAt}, excluded.last_seen_at)`,
+					maxScore: sql`greatest(${c.maxScore}, excluded.max_score)`,
+					topRequestId: sql`case when ${c.maxScore} is null or excluded.max_score > ${c.maxScore} then excluded.top_request_id else ${c.topRequestId} end`,
+					updatedAt: now,
+				},
+			})
+			.returning({ id: c.id, created: sql<boolean>`xmax = 0` });
+		if (!row) {
+			throw new Error("Child-safety review case upsert returned no row");
+		}
+
+		await tx.insert(childSafetyReviewHit).values({
+			createdAt: now,
+			caseId: row.id,
+			organizationId: evidence.organizationId,
+			source: evidence.source,
+			trigger: evidence.trigger,
+			requestId: evidence.requestId,
+			projectId: evidence.projectId ?? null,
+			apiKeyId: evidence.apiKeyId ?? null,
+			endpoint: evidence.endpoint ?? null,
+			provider: evidence.provider ?? null,
+			model: evidence.model ?? null,
+			score,
+			details: evidence.details ?? null,
+		});
+
+		const metadata: ChildSafetyReviewAuditMetadata = {
+			organizationId: evidence.organizationId,
+			trigger: evidence.trigger,
+			requestId: evidence.requestId,
+			score,
+		};
+		if (row.created) {
+			await audit(tx, "child_safety_review.case_opened", row.id, metadata);
+		}
+
+		let suspended = false;
+		if (
+			options.autoSuspend &&
+			!(await wasRecentlyDismissed(tx, evidence.organizationId, now))
+		) {
+			suspended = await suspendOrganization(tx, evidence.organizationId);
+			if (suspended) {
+				await tx
+					.update(c)
+					.set({ autoSuspended: true, suspendedAt: now })
+					.where(eq(c.id, row.id));
+				await audit(tx, "child_safety_review.auto_suspended", row.id, metadata);
+			}
+		}
+		return { caseId: row.id, created: row.created, suspended };
+	});
+	if (result.suspended) {
+		// The gateway caches organization rows; evict so every key stops now.
+		await invalidateOrganizationsCache([evidence.organizationId]);
+	}
+	return result;
+}
+
+export interface ChildSafetyReviewer {
+	userId: string;
+	email: string;
+}
+
+type ReviewDecision = "suspend" | "dismiss" | "restore";
+
+const DECISIONS: Record<
+	ReviewDecision,
+	{
+		from: ChildSafetyReviewCaseStatus;
+		to: ChildSafetyReviewCaseStatus;
+		action: PlatformAuditLogAction;
+	}
+> = {
+	suspend: {
+		from: "open",
+		to: "suspended",
+		action: "child_safety_review.suspended",
+	},
+	dismiss: {
+		from: "open",
+		to: "dismissed",
+		action: "child_safety_review.dismissed",
+	},
+	restore: {
+		from: "suspended",
+		to: "restored",
+		action: "child_safety_review.restored",
+	},
+};
+
+/**
+ * Apply a reviewer's decision: `suspend` confirms an open case and suspends
+ * the organization (a deleted one stays deleted); `dismiss` closes an open
+ * case and lifts its automatic suspension; `restore` lifts a confirmed
+ * suspension. Audited.
+ */
+export async function decideChildSafetyReviewCase(
+	caseId: string,
+	decision: ReviewDecision,
+	reviewer: ChildSafetyReviewer,
+	note: string | null,
+	now: Date = new Date(),
+): Promise<{ organizationId: string; organizationChanged: boolean }> {
+	const rule = DECISIONS[decision];
+	const result = await db.transaction(async (tx) => {
+		const c = childSafetyReviewCase;
+		const [existing] = await tx
+			.select({
+				organizationId: c.organizationId,
+				status: c.status,
+				suspendedAt: c.suspendedAt,
+			})
+			.from(c)
+			.where(eq(c.id, caseId))
+			.for("update");
+		if (!existing) {
+			throw new ChildSafetyReviewCaseError("not_found", "Case not found");
+		}
+		if (existing.status !== rule.from) {
+			throw new ChildSafetyReviewCaseError(
+				"invalid_state",
+				`Case is ${existing.status}, expected ${rule.from}`,
+			);
+		}
+		// Lift only a suspension this case set, and only when no other case
+		// holds one.
+		let organizationChanged = false;
+		if (decision === "suspend") {
+			organizationChanged = await suspendOrganization(
+				tx,
+				existing.organizationId,
+				["active", "inactive"],
+			);
+		} else if (
+			existing.suspendedAt &&
+			!(await isHeldByAnotherCase(tx, existing.organizationId, caseId))
+		) {
+			organizationChanged = await restoreOrganization(
+				tx,
+				existing.organizationId,
+			);
+		}
+		await tx
+			.update(c)
+			.set({
+				status: rule.to,
+				resolvedAt: now,
+				resolvedByUserId: reviewer.userId,
+				resolutionNote: note,
+				...(decision === "suspend" && organizationChanged
+					? { suspendedAt: existing.suspendedAt ?? now }
+					: {}),
+				updatedAt: now,
+			})
+			.where(eq(c.id, caseId));
+		await audit(
+			tx,
+			rule.action,
+			caseId,
+			{
+				organizationId: existing.organizationId,
+				actorEmail: reviewer.email,
+				...(note ? { note } : {}),
+			},
+			reviewer.userId,
+		);
+		return { organizationId: existing.organizationId, organizationChanged };
+	});
+	if (result.organizationChanged) {
+		await invalidateOrganizationsCache([result.organizationId]);
+	}
+	return result;
+}

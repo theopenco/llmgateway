@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+import {
+	childSafetyReviewSettingsSchema,
+	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+} from "./child-safety-review.js";
+
 /** `system_setting` row holding the tiered gateway content filter settings. */
 export const CONTENT_FILTER_SETTING_ID = "content_filter";
 
@@ -156,6 +161,10 @@ export const contentFilterSettingsSchema = z.object({
 	preserveFlaggedGroups: z
 		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 		.default(["csam", "sexual"]),
+	// High-confidence child-safety hits that open a review case.
+	childSafetyReview: childSafetyReviewSettingsSchema.default(() => ({
+		...DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	})),
 });
 
 export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;

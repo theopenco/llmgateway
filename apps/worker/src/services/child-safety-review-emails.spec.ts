@@ -1,0 +1,107 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { db, eq, openChildSafetyReviewCase, tables } from "@llmgateway/db";
+
+import { processChildSafetyReviewEmails } from "./child-safety-review-emails.js";
+
+import type { ChildSafetyEmail } from "./child-safety-review-emails.js";
+
+const ORG_ID = "cs-email-org";
+
+async function cleanup() {
+	await db.delete(tables.childSafetyReviewHit);
+	await db.delete(tables.childSafetyReviewCase);
+	await db
+		.delete(tables.platformAuditLog)
+		.where(
+			eq(tables.platformAuditLog.resourceType, "child_safety_review_case"),
+		);
+	await db
+		.delete(tables.userOrganization)
+		.where(eq(tables.userOrganization.organizationId, ORG_ID));
+	await db.delete(tables.user).where(eq(tables.user.id, "cs-owner"));
+	await db
+		.delete(tables.organization)
+		.where(eq(tables.organization.id, ORG_ID));
+}
+
+describe("processChildSafetyReviewEmails", () => {
+	let sent: ChildSafetyEmail[];
+	const send = async (email: ChildSafetyEmail) => {
+		sent.push(email);
+	};
+
+	beforeEach(async () => {
+		await cleanup();
+		sent = [];
+		vi.stubEnv("CHILD_SAFETY_REVIEW_ALERT_EMAILS", "tns@example.com");
+		await db.insert(tables.organization).values({
+			id: ORG_ID,
+			name: "Email Org",
+			billingEmail: "billing@example.com",
+		});
+		await db.insert(tables.user).values({
+			id: "cs-owner",
+			name: "Owner",
+			email: "owner@example.com",
+			emailVerified: true,
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "cs-owner",
+			organizationId: ORG_ID,
+			role: "owner",
+		});
+	});
+
+	afterEach(async () => {
+		vi.unstubAllEnvs();
+		await cleanup();
+	});
+
+	const evidence = {
+		organizationId: ORG_ID,
+		source: "content_filter",
+		trigger: "image_minors",
+		requestId: "req-email",
+		score: 0.95,
+	};
+
+	test("alerts reviewers once per case, without owners when not suspended", async () => {
+		const { caseId } = await openChildSafetyReviewCase(evidence);
+		await processChildSafetyReviewEmails(send);
+		await processChildSafetyReviewEmails(send);
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0].to).toEqual(["tns@example.com"]);
+		expect(sent[0].text).toContain(caseId);
+		expect(sent[0].text).toContain(ORG_ID);
+	});
+
+	test("notifies owners of a suspension with a neutral notice", async () => {
+		await openChildSafetyReviewCase(evidence, { autoSuspend: true });
+		await processChildSafetyReviewEmails(send);
+		await processChildSafetyReviewEmails(send);
+
+		const owner = sent.filter((email) =>
+			email.to.includes("owner@example.com"),
+		);
+		expect(owner).toHaveLength(1);
+		expect(owner[0].text).toContain("Email Org");
+		expect(/child|minor|csam/i.test(owner[0].text + owner[0].subject)).toBe(
+			false,
+		);
+	});
+
+	test("keeps a case pending when no reviewer address is configured", async () => {
+		vi.stubEnv("CHILD_SAFETY_REVIEW_ALERT_EMAILS", "");
+		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "");
+		const { caseId } = await openChildSafetyReviewCase(evidence);
+		await processChildSafetyReviewEmails(send);
+		expect(sent).toHaveLength(0);
+		const [row] = await db
+			.select()
+			.from(tables.childSafetyReviewCase)
+			.where(eq(tables.childSafetyReviewCase.id, caseId));
+		expect(row.reviewersAlertedAt).toBeNull();
+	});
+});
