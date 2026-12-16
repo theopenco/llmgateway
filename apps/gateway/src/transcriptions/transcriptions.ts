@@ -75,7 +75,8 @@ import {
 	getUpstreamRequestId,
 	createUpstreamClientRequestId,
 	providerKeyLabel,
-	readProviderKey,
+	isVaultProviderKey,
+	resolveProviderKey,
 	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
@@ -686,7 +687,11 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 					message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 				});
 			}
-			usedToken = readProviderKey(providerKey);
+			usedToken = await resolveProviderKey(
+				providerKey,
+				retryProject.organizationId,
+				providerId,
+			);
 		} else if (retryProject.mode === "credits") {
 			await assertCreditsAvailableForTranscription(
 				c,
@@ -720,7 +725,11 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				buildByokKeyFilter(modelDefId),
 			);
 			if (providerKey) {
-				usedToken = readProviderKey(providerKey);
+				usedToken = await resolveProviderKey(
+					providerKey,
+					retryProject.organizationId,
+					providerId,
+				);
 			} else {
 				await assertCreditsAvailableForTranscription(
 					c,
@@ -798,6 +807,9 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 	async function resolveNextAttempt(
 		failedAttempt: TranscriptionAttempt,
 	): Promise<TranscriptionAttempt | null> {
+		if (isVaultProviderKey(failedAttempt.providerKey)) {
+			return null;
+		}
 		failedKeys.remember(providerId, undefined, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
@@ -892,7 +904,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 					},
 					body: upstreamBody,
 				},
-				attempt.tenantBaseUrl,
+				attempt,
 				controller,
 				(body) => hasTranscriptOutput(providerId, body),
 			);

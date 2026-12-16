@@ -8,6 +8,9 @@ import {
 	assertEuResidentUpstreamUrl,
 	fetchNoRedirect,
 	RedirectError,
+	isVaultProviderKey,
+	protectVaultResponse,
+	ProviderVaultError,
 } from "@llmgateway/actions";
 import {
 	assertSafeUserUrl,
@@ -23,9 +26,25 @@ export async function fetchProvider(
 	input: string | URL | Request,
 	init?: RequestInit,
 	tenantBaseUrl?: string | null,
+	vaultToken?: string,
 ): Promise<Response> {
 	// EU mode: never reach a non-EU deployment, whichever route built the URL
 	// or the Bedrock model in the body.
+	if (vaultToken) {
+		const url =
+			typeof input === "string"
+				? input
+				: input instanceof URL
+					? input.href
+					: input.url;
+		if (
+			!url.startsWith("https://") ||
+			url.includes(vaultToken) ||
+			url.includes(encodeURIComponent(vaultToken))
+		) {
+			throw new ProviderVaultError();
+		}
+	}
 	assertEuResidentUpstreamUrl(input, init?.body);
 	const requestInit =
 		tenantBaseUrl && isProviderUrlGuardEnabled()
@@ -35,9 +54,13 @@ export async function fetchProvider(
 				} as RequestInit)
 			: init;
 	try {
-		return await fetchNoRedirect(input, requestInit);
+		const response = await fetchNoRedirect(input, requestInit);
+		return vaultToken ? protectVaultResponse(response, vaultToken) : response;
 	} catch (error) {
 		if (!(error instanceof RedirectError)) {
+			if (vaultToken && !init?.signal?.aborted) {
+				throw new TypeError("Provider connection failed");
+			}
 			throw error;
 		}
 		return Response.json(
@@ -54,7 +77,11 @@ export async function fetchProvider(
 export async function fetchBufferedProvider(
 	input: string,
 	init: RequestInit,
-	tenantBaseUrl: string | null | undefined,
+	attempt: {
+		tenantBaseUrl: string | null;
+		providerKey?: { tokenCiphertext: string };
+		usedToken: string;
+	},
 	controller: AbortController,
 	validResponse: (payload: Record<string, unknown>) => boolean,
 	invalidResponseMessage = "Invalid response from upstream provider",
@@ -64,7 +91,12 @@ export async function fetchBufferedProvider(
 	let response: Response | undefined;
 	try {
 		controller.signal.throwIfAborted();
-		response = await fetchProvider(input, { ...init, signal }, tenantBaseUrl);
+		response = await fetchProvider(
+			input,
+			{ ...init, signal },
+			attempt.tenantBaseUrl,
+			isVaultProviderKey(attempt.providerKey) ? attempt.usedToken : undefined,
+		);
 		const text = response.ok
 			? await raceClientAbort(response.text(), controller.signal, controller)
 			: await readErrorBody(response, controller.signal, controller);

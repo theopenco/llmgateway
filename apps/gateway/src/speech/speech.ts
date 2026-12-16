@@ -103,7 +103,8 @@ import {
 	getUpstreamRequestId,
 	managedCredentialOptions,
 	providerKeyLabel,
-	readProviderKey,
+	isVaultProviderKey,
+	resolveProviderKey,
 	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
@@ -1005,7 +1006,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 				});
 			}
-			usedToken = readProviderKey(providerKey);
+			usedToken = await resolveProviderKey(
+				providerKey,
+				retryProject.organizationId,
+				providerId,
+			);
 		} else if (retryProject.mode === "credits") {
 			await assertCreditsAvailable(
 				c,
@@ -1040,7 +1045,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				buildByokKeyFilter(modelDefId),
 			);
 			if (providerKey) {
-				usedToken = readProviderKey(providerKey);
+				usedToken = await resolveProviderKey(
+					providerKey,
+					retryProject.organizationId,
+					providerId,
+				);
 			} else {
 				await assertCreditsAvailable(
 					c,
@@ -1183,6 +1192,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	async function resolveNextAttempt(
 		failedAttempt: SpeechAttempt,
 	): Promise<SpeechAttempt | null> {
+		if (isVaultProviderKey(failedAttempt.providerKey)) {
+			return null;
+		}
 		failedKeys.remember(providerId, undefined, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
@@ -1464,6 +1476,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						signal: fetchSignal,
 					},
 					attempt.tenantBaseUrl,
+					isVaultProviderKey(attempt.providerKey)
+						? attempt.usedToken
+						: undefined,
 				);
 				const unexpectedAudioType =
 					isEncodedPassthrough && isNonAudioSpeechResponse(upstreamResponse);

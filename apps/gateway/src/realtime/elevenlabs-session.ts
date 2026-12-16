@@ -4,6 +4,7 @@ import { WebSocket } from "ws";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 
+import { isVaultProviderKey, redactToken } from "@llmgateway/actions";
 import { getEffectiveDiscount } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
@@ -882,7 +883,13 @@ export class ElevenLabsRealtimeProxySession {
 		});
 		upstream.on("close", (code, reason) => {
 			this.upstreamQueue = this.upstreamQueue.then(() =>
-				this.handleUpstreamClose(upstream, code, reason.toString()),
+				this.handleUpstreamClose(
+					upstream,
+					code,
+					isVaultProviderKey(this.preflight.providerKey)
+						? redactToken(reason.toString(), this.preflight.upstreamToken)
+						: reason.toString(),
+				),
 			);
 		});
 		upstream.on("error", (error) => {
@@ -999,7 +1006,9 @@ export class ElevenLabsRealtimeProxySession {
 		if (this.upstream !== upstream || this.finalized) {
 			return;
 		}
-		const text = data.toString();
+		const text = isVaultProviderKey(this.preflight.providerKey)
+			? redactToken(data.toString(), this.preflight.upstreamToken)
+			: data.toString();
 		this.bytesOut += text.length;
 
 		let message: Record<string, unknown>;

@@ -39,3 +39,11 @@ export type {
 	EnvCredentialVariant,
 	ProviderEnvInventory,
 } from "./env-inventory.js";
+export {
+	encryptVaultReferenceForStorage,
+	isVaultProviderKey,
+	protectVaultResponse,
+	resolveVaultReference,
+	resolveProviderKey,
+	VAULT_REFERENCE_PATTERN,
+} from "./vault.js";

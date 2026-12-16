@@ -415,6 +415,7 @@ export async function validateProviderKey(
 	providerKeyOptions?: ProviderKeyOptions,
 	pinnedModelId?: string,
 	abortSignal?: AbortSignal,
+	suppressProviderDiagnostics = false,
 ): Promise<ProviderValidationResult> {
 	// Skip validation if requested (e.g. in test environment)
 	if (skipValidation) {
@@ -732,6 +733,15 @@ export async function validateProviderKey(
 		});
 
 		if (!response.ok) {
+			if (suppressProviderDiagnostics) {
+				await response.body?.cancel();
+				return {
+					valid: false,
+					error: "Provider rejected the credential",
+					statusCode: response.status,
+					model: validationModel.modelId,
+				};
+			}
 			const errorText = await response.text();
 			let errorMessage = `${response.status} ${response.statusText}`;
 
@@ -774,7 +784,11 @@ export async function validateProviderKey(
 			logger.warn("Could not cancel provider key validation response body", {
 				provider,
 				model: validationModel.modelId,
-				error: error instanceof Error ? error.message : String(error),
+				error: suppressProviderDiagnostics
+					? undefined
+					: error instanceof Error
+						? error.message
+						: String(error),
 			});
 		}
 
@@ -796,6 +810,9 @@ export async function validateProviderKey(
 		});
 		return { valid: true, model: validationModel.modelId };
 	} catch (error) {
+		if (suppressProviderDiagnostics) {
+			return { valid: false, error: "Provider validation failed" };
+		}
 		const rawMessage =
 			error instanceof Error ? error.message : "Unknown error occurred";
 		// `fetch` collapses every connectivity failure into "fetch failed", which

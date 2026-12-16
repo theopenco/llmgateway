@@ -8,6 +8,9 @@ import {
 	adjustOrgSpend,
 	managedCredentialOptions,
 	readProviderKey,
+	isVaultProviderKey,
+	resolveProviderKey,
+	protectVaultResponse,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import {
@@ -188,6 +191,7 @@ interface ResolvedVideoProviderContext {
 	/** The base URL came from the customer's own provider key. */
 	tenantControlled: boolean;
 	token: string;
+	vault?: boolean;
 	vertexTokenType?: VertexTokenType;
 }
 
@@ -396,7 +400,12 @@ async function resolveVideoProviderContext(
 		return {
 			baseUrl,
 			tenantControlled: Boolean(providerKey.baseUrl),
-			token: readProviderKey(providerKey),
+			token: await resolveProviderKey(
+				providerKey,
+				job.organizationId,
+				providerId,
+			),
+			vault: isVaultProviderKey(providerKey),
 			vertexTokenType: isGoogleVertexVideoProvider(providerId)
 				? resolveVertexTokenType(
 						"google-vertex",
@@ -1131,17 +1140,21 @@ async function fetchJsonResponse(
 	url: string,
 	init: RequestInit,
 	tenantControlled: boolean,
+	vaultToken?: string,
 ): Promise<{
 	body: Record<string, unknown>;
 	response: Response;
 	responseText: string;
 }> {
-	const response = await fetchWithSignals(
+	const upstream = await fetchWithSignals(
 		url,
 		init,
 		UPSTREAM_FETCH_TIMEOUT_MS,
 		tenantControlled,
 	);
+	const response = vaultToken
+		? protectVaultResponse(upstream, vaultToken)
+		: upstream;
 	const responseText = await response.text();
 
 	let body: Record<string, unknown> = {};
@@ -2477,6 +2490,7 @@ async function fetchGenericVideoStatus(
 			headers: getVideoProviderHeaders(job, providerContext),
 		},
 		providerContext.tenantControlled,
+		providerContext.vault ? providerContext.token : undefined,
 	);
 
 	if (!response.ok) {
@@ -2529,7 +2543,7 @@ async function fetchUpstreamContentMetadata(
 		providerContext.baseUrl,
 		`/v1/videos/${job.upstreamId}/content`,
 	);
-	const response = await fetchWithSignals(
+	const upstream = await fetchWithSignals(
 		url,
 		{
 			method: "GET",
@@ -2542,6 +2556,9 @@ async function fetchUpstreamContentMetadata(
 		UPSTREAM_FETCH_TIMEOUT_MS,
 		providerContext.tenantControlled,
 	);
+	const response = providerContext.vault
+		? protectVaultResponse(upstream, providerContext.token)
+		: upstream;
 	const contentType = response.headers.get("Content-Type") ?? "";
 	if (!contentType.toLowerCase().includes("application/json")) {
 		return null;

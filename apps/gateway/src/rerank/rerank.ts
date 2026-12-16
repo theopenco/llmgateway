@@ -74,7 +74,8 @@ import {
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
 	providerKeyLabel,
-	readProviderKey,
+	isVaultProviderKey,
+	resolveProviderKey,
 	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
@@ -556,7 +557,11 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 				});
 			}
-			usedToken = readProviderKey(providerKeyInner);
+			usedToken = await resolveProviderKey(
+				providerKeyInner,
+				project.organizationId,
+				providerId,
+			);
 		} else if (project.mode === "credits") {
 			await assertCreditsAvailableForRerank(
 				c,
@@ -577,7 +582,11 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 				buildByokKeyFilter(modelDefId),
 			);
 			if (providerKeyInner) {
-				usedToken = readProviderKey(providerKeyInner);
+				usedToken = await resolveProviderKey(
+					providerKeyInner,
+					project.organizationId,
+					providerId,
+				);
 			} else {
 				await assertCreditsAvailableForRerank(
 					c,
@@ -669,6 +678,9 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 	async function resolveNextAttempt(
 		failedAttempt: RerankAttempt,
 	): Promise<RerankAttempt | null> {
+		if (isVaultProviderKey(failedAttempt.providerKey)) {
+			return null;
+		}
 		failedKeys.remember(providerId, undefined, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
@@ -763,7 +775,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					},
 					body: JSON.stringify(attempt.requestBody),
 				},
-				attempt.tenantBaseUrl,
+				attempt,
 				controller,
 				(body) =>
 					isDeepInfra

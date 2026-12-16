@@ -28,7 +28,13 @@ import {
 import { createRoute } from "@/utils/create-route.js";
 
 import {
-	encryptProviderKey,
+	encryptProviderKeyForStorage,
+	encryptVaultReferenceForStorage,
+	isVaultProviderKey,
+	ProviderVaultError,
+	resolveProviderKey,
+	resolveVaultReference,
+	VAULT_REFERENCE_PATTERN,
 	readProviderKeyMask,
 	redactToken,
 	resolveVertexApiKeyProject,
@@ -67,12 +73,10 @@ import {
 	CLOUDFLARE_ACCOUNT_ID_MESSAGE,
 	CLOUDFLARE_ACCOUNT_ID_REGEX,
 } from "@llmgateway/shared";
-import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 import {
 	hasOrganizationEnterpriseFeature,
 	type EnterpriseFeatureOrganization,
 } from "@llmgateway/shared/enterprise-license";
-import { maskToken } from "@llmgateway/shared/mask-token";
 import {
 	assertSafeProviderUrl,
 	isTransientHostResolutionError,
@@ -229,6 +233,7 @@ export const providerKeyPublicSchema = z.object({
 	/** Cumulative upstream spend (USD) attributed by the billing worker. */
 	usage: z.string(),
 	maskedToken: z.string(),
+	credentialSource: z.enum(["inline", "vault"]),
 	/**
 	 * Canonical model ids this key may serve; routing skips it for any other
 	 * model and (in hybrid mode) falls back to credits instead. Null means the
@@ -271,6 +276,9 @@ export function toPublicProviderKey(row: ProviderKeyRow) {
 		usageLimit: row.usageLimit,
 		usage: row.usage,
 		maskedToken: readProviderKeyMask(row),
+		credentialSource: isVaultProviderKey(row)
+			? ("vault" as const)
+			: ("inline" as const),
 		allowedModels: row.allowedModels,
 		...pickProviderKeyRateLimits(row),
 	};
@@ -518,59 +526,78 @@ function validateWorkspaceScopedRegion(
 	}
 }
 
-const createProviderKeySchema = z.object({
-	provider: z.string().min(1).max(100),
-	token: z.string().min(1, "API key is required").refine(isValidProviderToken, {
-		message:
-			"API key contains invalid characters. Make sure you copied the actual key, not a masked version.",
-	}),
-	name: customProviderNameSchema.optional(),
-	description: z.string().trim().max(200).optional(),
-	baseUrl: z.string().url().optional(),
-	options: z
-		.object({
-			aws_bedrock_region_prefix: z
-				.enum(["us.", "global.", "eu.", "apac."])
-				.optional(),
-			aws_bedrock_region: awsBedrockRegionSchema.optional(),
-			azure_resource: azureResourceSchema.optional(),
-			azure_api_version: azurePathSegmentSchema.optional(),
-			azure_deployment_type: z.enum(["openai", "ai-foundry"]).optional(),
-			azure_validation_model: azurePathSegmentSchema.optional(),
-			azure_deployment_name: azurePathSegmentSchema.optional(),
-			azure_anthropic_resource: azureResourceSchema.optional(),
-			alibaba_region: z
-				.enum([
-					"singapore",
-					"eu-frankfurt",
-					"us-virginia",
-					"cn-beijing",
-					"cn-hongkong",
-					"ap-tokyo",
-				])
-				.optional(),
-			alibaba_workspace_id: workspaceIdSchema.optional(),
-			aws_mantle_region: awsMantleRegionSchema.optional(),
-			google_vertex_project_id: gcpProjectIdSchema.optional(),
-			google_vertex_region: providerRegionSchema("google-vertex").optional(),
-			vertex_anthropic_region:
-				providerRegionSchema("vertex-anthropic").optional(),
-			vertex_openai_project_id: gcpProjectIdSchema.optional(),
-			cloudflare_account_id: cloudflareAccountIdSchema.optional(),
-		})
-		.superRefine(validateWorkspaceScopedRegion)
-		.optional(),
-	organizationId: z.string().min(1, "Organization ID is required"),
-	// Optional USD spend cap; the key auto-deactivates when its cumulative
-	// attributed spend reaches it.
-	usageLimit: createNullableLimitSchema("Usage limit").optional(),
-	// Optional allowlist of canonical model ids this key may serve. Empty/null
-	// means the provider's full catalogue.
-	allowedModels: allowedModelsSchema,
-	// Custom providers only: forward caller `cache_control` markers upstream.
-	forwardCacheControl: z.boolean().optional(),
-	...providerKeyRateLimitsInputShape,
-});
+function rejectUnavailableVault(error: unknown): never {
+	if (error instanceof ProviderVaultError) {
+		throw new HTTPException(400, { message: error.message });
+	}
+	throw error;
+}
+
+const createProviderKeySchema = z
+	.object({
+		provider: z.string().min(1).max(100),
+		token: z
+			.string()
+			.min(1, "API key is required")
+			.refine(isValidProviderToken, {
+				message:
+					"API key contains invalid characters. Make sure you copied the actual key, not a masked version.",
+			})
+			.optional(),
+		vaultRef: z.string().regex(VAULT_REFERENCE_PATTERN).optional(),
+		name: customProviderNameSchema.optional(),
+		description: z.string().trim().max(200).optional(),
+		baseUrl: z.string().url().optional(),
+		options: z
+			.object({
+				aws_bedrock_region_prefix: z
+					.enum(["us.", "global.", "eu.", "apac."])
+					.optional(),
+				aws_bedrock_region: awsBedrockRegionSchema.optional(),
+				azure_resource: azureResourceSchema.optional(),
+				azure_api_version: azurePathSegmentSchema.optional(),
+				azure_deployment_type: z.enum(["openai", "ai-foundry"]).optional(),
+				azure_validation_model: azurePathSegmentSchema.optional(),
+				azure_deployment_name: azurePathSegmentSchema.optional(),
+				azure_anthropic_resource: azureResourceSchema.optional(),
+				alibaba_region: z
+					.enum([
+						"singapore",
+						"eu-frankfurt",
+						"us-virginia",
+						"cn-beijing",
+						"cn-hongkong",
+						"ap-tokyo",
+					])
+					.optional(),
+				alibaba_workspace_id: workspaceIdSchema.optional(),
+				aws_mantle_region: awsMantleRegionSchema.optional(),
+				google_vertex_project_id: gcpProjectIdSchema.optional(),
+				google_vertex_region: providerRegionSchema("google-vertex").optional(),
+				vertex_anthropic_region:
+					providerRegionSchema("vertex-anthropic").optional(),
+				vertex_openai_project_id: gcpProjectIdSchema.optional(),
+				cloudflare_account_id: cloudflareAccountIdSchema.optional(),
+			})
+			.superRefine(validateWorkspaceScopedRegion)
+			.optional(),
+		organizationId: z.string().min(1, "Organization ID is required"),
+		// Optional USD spend cap; the key auto-deactivates when its cumulative
+		// attributed spend reaches it.
+		usageLimit: createNullableLimitSchema("Usage limit").optional(),
+		// Optional allowlist of canonical model ids this key may serve. Empty/null
+		// means the provider's full catalogue.
+		allowedModels: allowedModelsSchema,
+		// Custom providers only: forward caller `cache_control` markers upstream.
+		forwardCacheControl: z.boolean().optional(),
+		...providerKeyRateLimitsInputShape,
+	})
+	.refine(
+		({ token, vaultRef }) => (token === undefined) !== (vaultRef === undefined),
+		{
+			message: "Provide exactly one of token or vaultRef.",
+		},
+	);
 
 // Schema for updating a provider key status / settings
 const updateProviderKeyStatusSchema = z
@@ -649,7 +676,8 @@ keysProvider.openapi(create, async (c) => {
 
 	const {
 		provider,
-		token: userToken,
+		token,
+		vaultRef,
 		name,
 		description,
 		baseUrl,
@@ -699,6 +727,18 @@ keysProvider.openapi(create, async (c) => {
 	if (creatorRole !== "owner" && creatorRole !== "admin") {
 		throw new HTTPException(403, {
 			message: "Only organization owners and admins can manage provider keys",
+		});
+	}
+
+	if (vaultRef && userOrgs[0]?.organization?.status !== "active") {
+		throw new HTTPException(403, {
+			message: "This organization is not active.",
+		});
+	}
+	if (vaultRef && (provider === "custom" || baseUrl || options)) {
+		throw new HTTPException(400, {
+			message:
+				"Vault keys require a built-in provider with its default endpoint.",
 		});
 	}
 
@@ -789,6 +829,25 @@ keysProvider.openapi(create, async (c) => {
 	);
 	const skipLiveValidation = !!allowedModels && !pinnedValidationModel;
 
+	const providerKeyId = shortid();
+	const userToken = vaultRef
+		? await resolveVaultReference(vaultRef, organizationId, provider).catch(
+				rejectUnavailableVault,
+			)
+		: token;
+	if (!userToken) {
+		throw new HTTPException(400, { message: "API key is required" });
+	}
+	const vault = vaultRef
+		? encryptVaultReferenceForStorage(
+				vaultRef,
+				providerKeyId,
+				organizationId,
+				provider,
+			)
+		: undefined;
+	const validationSignal = vault ? AbortSignal.timeout(10_000) : undefined;
+
 	let validationResult;
 	try {
 		const isTestEnv =
@@ -797,7 +856,15 @@ keysProvider.openapi(create, async (c) => {
 		const airsideValidation =
 			provider === "custom"
 				? undefined
-				: await validateAirsideKey(provider, userToken, baseUrl, allowedModels);
+				: await validateAirsideKey(
+						provider,
+						userToken,
+						baseUrl,
+						allowedModels,
+						vault
+							? { abortSignal: validationSignal, skipEnvVars: true }
+							: undefined,
+					);
 		if (airsideValidation) {
 			validationResult = airsideValidation;
 		} else if (provider === "custom" || skipLiveValidation) {
@@ -810,9 +877,16 @@ keysProvider.openapi(create, async (c) => {
 				isTestEnv,
 				options,
 				pinnedValidationModel,
+				validationSignal,
+				!!vault,
 			);
 		}
 	} catch (error) {
+		if (vault) {
+			throw new HTTPException(400, {
+				message: "Could not validate the vault credential.",
+			});
+		}
 		throw new HTTPException(500, {
 			message: redactToken(
 				error instanceof Error ? error.message : "Failed to validate API key",
@@ -822,6 +896,11 @@ keysProvider.openapi(create, async (c) => {
 	}
 
 	if (validationResult.error) {
+		if (vault) {
+			throw new HTTPException(400, {
+				message: "Could not validate the vault credential.",
+			});
+		}
 		// validateProviderKey already redacts but belt-and-suspenders: any
 		// future code path that populates validationResult.error must not be
 		// allowed to leak the plaintext token via logs or the 400 response body.
@@ -886,24 +965,12 @@ keysProvider.openapi(create, async (c) => {
 		? { ...options, google_vertex_project_id: vertexApiKeyProject }
 		: options;
 
-	// Encrypt the user-provided token at rest. Generate the id in application
-	// code so the AAD (which binds ciphertext to the row id + organization id)
-	// can be computed before the INSERT, keeping the write a single statement.
-	const providerKeyId = shortid();
-	const tokenCiphertext = encryptProviderKey(
-		userToken,
-		providerKeyId,
-		organizationId,
-	);
-	const tokenMasked = maskToken(userToken);
-
 	const [providerKey] = await cdb
 		.insert(tables.providerKey)
 		.values({
 			id: providerKeyId,
-			tokenCiphertext,
-			tokenMasked,
-			tokenHash: getApiKeyFingerprint(userToken),
+			...(vault ??
+				encryptProviderKeyForStorage(userToken, providerKeyId, organizationId)),
 			organizationId,
 			provider,
 			name,
@@ -929,6 +996,7 @@ keysProvider.openapi(create, async (c) => {
 		metadata: {
 			provider,
 			hasCustomBaseUrl: !!baseUrl,
+			...(vault && { credentialSource: "vault" }),
 			allowedModels,
 			...(providerKey.modelRateLimits && {
 				modelRateLimits: providerKey.modelRateLimits,
@@ -1361,6 +1429,19 @@ keysProvider.openapi(updateStatus, async (c) => {
 				message:
 					"This provider key has reached its spend limit. Raise or clear the limit to re-enable it.",
 			});
+		}
+
+		if (isVaultProviderKey(providerKey)) {
+			if (providerKey.organization?.status !== "active") {
+				throw new HTTPException(403, {
+					message: "This organization is not active.",
+				});
+			}
+			await resolveProviderKey(
+				providerKey,
+				providerKey.organizationId,
+				providerKey.provider,
+			).catch(rejectUnavailableVault);
 		}
 
 		// Keys stored before their options were validated can carry a value the

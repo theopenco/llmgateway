@@ -24,7 +24,7 @@ import {
 	managedCredentialOptions,
 	prepareRequestBody,
 	providerKeyLabel,
-	readProviderKey,
+	resolveProviderKey,
 	routeProjectlessVertexEndpoint,
 	selectProviderMapping,
 } from "@llmgateway/actions";
@@ -773,7 +773,11 @@ export async function resolveProviderContext(
 			});
 		}
 
-		usedToken = readProviderKey(providerKey);
+		usedToken = await resolveProviderKey(
+			providerKey,
+			project.organizationId,
+			usedProvider,
+		);
 	} else if (project.mode === "credits") {
 		await assertOrganizationHasCreditsForEnvFallback(
 			organization,
@@ -790,7 +794,11 @@ export async function resolveProviderContext(
 		providerKey = await findByokKey();
 
 		if (providerKey) {
-			usedToken = readProviderKey(providerKey);
+			usedToken = await resolveProviderKey(
+				providerKey,
+				project.organizationId,
+				usedProvider,
+			);
 		} else {
 			// Custom providers have no platform credential to fall back to.
 			if (usedProvider === "custom") {

@@ -71,7 +71,8 @@ import {
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
 	providerKeyLabel,
-	readProviderKey,
+	isVaultProviderKey,
+	resolveProviderKey,
 	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { providerKeyAllowsModel, shortid } from "@llmgateway/db";
@@ -679,7 +680,11 @@ search.openapi(createSearch, async (c): Promise<any> => {
 					message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 				});
 			}
-			usedToken = readProviderKey(providerKeyInner);
+			usedToken = await resolveProviderKey(
+				providerKeyInner,
+				project.organizationId,
+				providerId,
+			);
 		} else if (project.mode === "credits") {
 			await assertCreditsAvailableForSearch(
 				c,
@@ -700,7 +705,11 @@ search.openapi(createSearch, async (c): Promise<any> => {
 				allowsModel,
 			);
 			if (providerKeyInner) {
-				usedToken = readProviderKey(providerKeyInner);
+				usedToken = await resolveProviderKey(
+					providerKeyInner,
+					project.organizationId,
+					providerId,
+				);
 			} else {
 				await assertCreditsAvailableForSearch(
 					c,
@@ -765,6 +774,9 @@ search.openapi(createSearch, async (c): Promise<any> => {
 	async function resolveNextAttempt(
 		failedAttempt: SearchAttempt,
 	): Promise<SearchAttempt | null> {
+		if (isVaultProviderKey(failedAttempt.providerKey)) {
+			return null;
+		}
 		failedKeys.remember(providerId, undefined, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
@@ -859,7 +871,7 @@ search.openapi(createSearch, async (c): Promise<any> => {
 					},
 					body: JSON.stringify(attempt.requestBody),
 				},
-				attempt.tenantBaseUrl,
+				attempt,
 				controller,
 				(body) =>
 					Array.isArray(body.results) &&

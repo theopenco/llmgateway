@@ -104,6 +104,9 @@ import {
 	processImageUrl,
 	providerKeyLabel,
 	readProviderKey,
+	isVaultProviderKey,
+	ProviderVaultError,
+	resolveProviderKey,
 	type RoutingMetadata,
 	type VideoPricingContext,
 } from "@llmgateway/actions";
@@ -1018,6 +1021,7 @@ interface ProviderContext {
 	baseUrl: string;
 	/** BYOK base URL; set means the upstream connection gets the SSRF guard. */
 	tenantBaseUrl: string | null;
+	vault?: boolean;
 	token: string;
 	requestId: string;
 	usedMode: "api-keys" | "credits";
@@ -2328,11 +2332,12 @@ function getVertexInlineVideoRetentionMessage(
 		: "Google Vertex video generation requires either GCS output storage or data retention to be enabled.";
 }
 
-function resolveByokVideoProviderContext(
+async function resolveByokVideoProviderContext(
 	providerId: Provider,
 	providerKey: InferSelectModel<typeof tables.providerKey>,
 	requestId: string,
-): ProviderContext {
+	organizationId: string,
+): Promise<ProviderContext> {
 	const settings = resolveByokVideoProviderSettings(providerId, providerKey);
 	if (!settings.baseUrl) {
 		throw new HTTPException(500, {
@@ -2348,7 +2353,8 @@ function resolveByokVideoProviderContext(
 		providerId,
 		baseUrl: settings.baseUrl,
 		tenantBaseUrl: providerKey.baseUrl ?? null,
-		token: readProviderKey(providerKey),
+		token: await resolveProviderKey(providerKey, organizationId, providerId),
+		vault: isVaultProviderKey(providerKey),
 		requestId,
 		usedMode: "api-keys",
 		configIndex: null,
@@ -2397,7 +2403,12 @@ async function resolveProviderContext(
 			});
 		}
 
-		return resolveByokVideoProviderContext(providerId, providerKey, requestId);
+		return await resolveByokVideoProviderContext(
+			providerId,
+			providerKey,
+			requestId,
+			organizationId,
+		);
 	}
 
 	if (project.mode === "credits") {
@@ -2420,7 +2431,12 @@ async function resolveProviderContext(
 		buildByokKeyFilter(selectionScope, getVideoProviderKeyFilter(providerId)),
 	);
 	if (providerKey) {
-		return resolveByokVideoProviderContext(providerId, providerKey, requestId);
+		return await resolveByokVideoProviderContext(
+			providerId,
+			providerKey,
+			requestId,
+			organizationId,
+		);
 	}
 
 	// A provider with any managed credential is served only by those: its
@@ -2572,6 +2588,9 @@ async function resolveAlternateVideoKey(
 		// Two credential rows can carry the same token.
 		return next.token === failed.token ? null : next;
 	} catch (error) {
+		if (error instanceof ProviderVaultError) {
+			throw error;
+		}
 		// An HTTPException here means no eligible credential is left.
 		if (!(error instanceof HTTPException)) {
 			logger.warn("Failed to resolve an alternate video credential", {
@@ -3469,6 +3488,7 @@ async function resolveVideoJobProviderContext(job: VideoJobRecord): Promise<{
 	requestId: string;
 	/** Set when the base URL may be tenant-supplied (BYOK). */
 	tenantBaseUrl: string | null;
+	vault?: boolean;
 }> {
 	const providerId = job.usedProvider as Provider;
 	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
@@ -3514,7 +3534,12 @@ async function resolveVideoJobProviderContext(job: VideoJobRecord): Promise<{
 		return {
 			providerId,
 			baseUrl,
-			token: readProviderKey(providerKey),
+			token: await resolveProviderKey(
+				providerKey,
+				job.organizationId,
+				providerId,
+			),
+			vault: isVaultProviderKey(providerKey),
 			requestId: job.requestId,
 			tenantBaseUrl: baseUrl,
 		};
@@ -3744,7 +3769,12 @@ async function streamDirectUpstreamVideoContent(
 		`/v1/videos/${job.upstreamId}/content`,
 	);
 	const upstreamResponse = await fetchVideoContent(() =>
-		fetchProvider(contentUrl, { headers }, providerContext.tenantBaseUrl),
+		fetchProvider(
+			contentUrl,
+			{ headers },
+			providerContext.tenantBaseUrl,
+			providerContext.vault ? providerContext.token : undefined,
+		),
 	);
 	return videoProxyResponse(upstreamResponse, job.contentType);
 }
@@ -3793,13 +3823,17 @@ function isDebugMode(c: Context): boolean {
 async function fetchUpstreamJson(
 	url: string,
 	init: RequestInit,
-	providerContext: Pick<ProviderContext, "providerId" | "tenantBaseUrl">,
+	providerContext: Pick<
+		ProviderContext,
+		"providerId" | "tenantBaseUrl" | "vault" | "token"
+	>,
 ): Promise<Record<string, unknown>> {
 	const { providerId } = providerContext;
 	const response = await fetchProvider(
 		url,
 		init,
 		providerContext.tenantBaseUrl,
+		providerContext.vault ? providerContext.token : undefined,
 	);
 	const text = await response.text();
 	let body: Record<string, unknown> = {};
@@ -6608,7 +6642,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					succeeded: false,
 				});
 				// Only the draft's own credential can render it again.
-				if (videoDraft) {
+				if (videoDraft || selectedProviderContext.vault) {
 					throw error;
 				}
 				// Another key of the same provider first: a revoked or misconfigured

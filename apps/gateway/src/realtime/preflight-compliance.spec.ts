@@ -64,7 +64,8 @@ vi.mock("@/lib/iam.js", () => ({
 }));
 vi.mock("@llmgateway/actions", () => ({
 	createUpstreamClientRequestId: vi.fn(() => null),
-	readProviderKey: vi.fn(),
+	ProviderVaultError: class extends Error {},
+	resolveProviderKey: vi.fn(),
 }));
 vi.mock("@llmgateway/db", async () => ({
 	getEffectiveProviders: async () =>

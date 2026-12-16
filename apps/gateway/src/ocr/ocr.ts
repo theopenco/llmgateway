@@ -68,7 +68,8 @@ import {
 	getProviderDefaultBaseUrl,
 	getProviderHeaders,
 	providerKeyLabel,
-	readProviderKey,
+	isVaultProviderKey,
+	resolveProviderKey,
 	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
@@ -592,7 +593,11 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 					message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 				});
 			}
-			usedToken = readProviderKey(providerKey);
+			usedToken = await resolveProviderKey(
+				providerKey,
+				retryProject.organizationId,
+				providerId,
+			);
 		} else if (retryProject.mode === "credits") {
 			await assertCreditsAvailableForOcr(
 				c,
@@ -626,7 +631,11 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 				buildByokKeyFilter(modelDefId),
 			);
 			if (providerKey) {
-				usedToken = readProviderKey(providerKey);
+				usedToken = await resolveProviderKey(
+					providerKey,
+					retryProject.organizationId,
+					providerId,
+				);
 			} else {
 				await assertCreditsAvailableForOcr(
 					c,
@@ -704,6 +713,9 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 	async function resolveNextAttempt(
 		failedAttempt: OcrAttempt,
 	): Promise<OcrAttempt | null> {
+		if (isVaultProviderKey(failedAttempt.providerKey)) {
+			return null;
+		}
 		failedKeys.remember(providerId, undefined, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
@@ -793,6 +805,9 @@ ocr.openapi(createOcr, async (c): Promise<any> => {
 						signal: fetchSignal,
 					},
 					attempt.tenantBaseUrl,
+					isVaultProviderKey(attempt.providerKey)
+						? attempt.usedToken
+						: undefined,
 				);
 			} catch (error) {
 				const isCanceled =

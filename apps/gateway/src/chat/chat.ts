@@ -235,7 +235,9 @@ import {
 	prepareRequestBody,
 	providerKeyLabel,
 	providerSupportsCaching,
-	readProviderKey,
+	isVaultProviderKey,
+	ProviderVaultError,
+	resolveProviderKey,
 	RequestError,
 	selectProviderMapping,
 	UnsupportedAudioFormatError,
@@ -3624,8 +3626,9 @@ chat.openapi(completions, async (c) => {
 	// cannot be dropped — Gemini signatures — still blocks fallback.
 	// Session affinity preserves caches, but must not prevent error fallback.
 	const isProviderPinned = () =>
-		hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
-		usedProviderEncryptsReasoning();
+		isVaultProviderKey(providerKey) ||
+		(hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
+			usedProviderEncryptsReasoning());
 
 	const retryProjectContext = {
 		mode: project.mode,
@@ -7460,6 +7463,27 @@ chat.openapi(completions, async (c) => {
 			? pinnedCredential.credential
 			: undefined;
 
+	const initialProvider = usedProvider;
+	const readByok = async (key: InferSelectModel<typeof tables.providerKey>) => {
+		try {
+			return await resolveProviderKey(
+				key,
+				retryProjectContext.organizationId,
+				initialProvider,
+			);
+		} catch (error) {
+			if (error instanceof ProviderVaultError) {
+				await logGatewayRejection({
+					message: error.message,
+					statusCode: error.statusCode,
+					statusText: "Service Unavailable",
+					cause: "provider_vault_unavailable",
+				});
+			}
+			throw error;
+		}
+	};
+
 	if (project.mode === "api-keys") {
 		// Get the provider key from the database using cached helper function
 		if (usedProvider === "custom" && customProviderName) {
@@ -7504,7 +7528,7 @@ chat.openapi(completions, async (c) => {
 			});
 		}
 
-		usedToken = readProviderKey(providerKey);
+		usedToken = await readByok(providerKey);
 		trackedKeyHealthId = providerKey.id;
 		if (
 			modelHasRegionalMappingsForProvider(
@@ -7666,7 +7690,7 @@ chat.openapi(completions, async (c) => {
 		}
 
 		if (providerKey) {
-			usedToken = readProviderKey(providerKey);
+			usedToken = await readByok(providerKey);
 			trackedKeyHealthId = providerKey.id;
 			if (
 				modelHasRegionalMappingsForProvider(
@@ -9912,7 +9936,11 @@ chat.openapi(completions, async (c) => {
 	async function tryResolveAlternateKeyForCurrentProvider(
 		streamValue: boolean,
 	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
-		if (!usedProvider || !usedInternalModel) {
+		if (
+			isVaultProviderKey(providerKey) ||
+			!usedProvider ||
+			!usedInternalModel
+		) {
 			return null;
 		}
 
@@ -9948,7 +9976,10 @@ chat.openapi(completions, async (c) => {
 				return null;
 			}
 			return nextContext;
-		} catch {
+		} catch (error) {
+			if (error instanceof ProviderVaultError) {
+				throw error;
+			}
 			return null;
 		}
 	}
@@ -9962,6 +9993,7 @@ chat.openapi(completions, async (c) => {
 		errorText: string | undefined,
 	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
 		if (
+			isVaultProviderKey(providerKey) ||
 			retriedWithoutEncryptedReasoning ||
 			!usedProvider ||
 			!isInvalidEncryptedContentError(errorText) ||
@@ -9989,7 +10021,10 @@ chat.openapi(completions, async (c) => {
 				return null;
 			}
 			return nextContext;
-		} catch {
+		} catch (error) {
+			if (error instanceof ProviderVaultError) {
+				throw error;
+			}
 			return null;
 		}
 	}
@@ -10002,6 +10037,7 @@ chat.openapi(completions, async (c) => {
 		errorText: string | undefined,
 	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
 		if (
+			isVaultProviderKey(providerKey) ||
 			retriedWithoutAnthropicThinking ||
 			!usedProvider ||
 			!isInvalidThinkingSignatureError(errorText) ||
@@ -10027,7 +10063,10 @@ chat.openapi(completions, async (c) => {
 				return null;
 			}
 			return nextContext;
-		} catch {
+		} catch (error) {
+			if (error instanceof ProviderVaultError) {
+				throw error;
+			}
 			return null;
 		}
 	}
@@ -10040,6 +10079,7 @@ chat.openapi(completions, async (c) => {
 		streamValue: boolean,
 	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
 		if (
+			isVaultProviderKey(providerKey) ||
 			serviceTierSource !== "coding-plan-default" ||
 			service_tier !== "flex" ||
 			!usedProvider ||
@@ -10062,6 +10102,9 @@ chat.openapi(completions, async (c) => {
 				return nextContext;
 			}
 		} catch (error) {
+			if (error instanceof ProviderVaultError) {
+				throw error;
+			}
 			logger.warn(
 				"Failed to resolve standard-tier retry after flex_unavailable",
 				{
@@ -10581,7 +10624,10 @@ chat.openapi(completions, async (c) => {
 								true,
 							);
 							await applyResolvedProviderContext(ctx);
-						} catch {
+						} catch (error) {
+							if (error instanceof ProviderVaultError) {
+								throw error;
+							}
 							failedProviderIds.add(
 								providerRetryKey(nextProvider.providerId, nextProvider.region),
 							);
@@ -10695,6 +10741,7 @@ chat.openapi(completions, async (c) => {
 								signal: fetchSignal,
 							},
 							providerKey?.baseUrl ?? airsideCustomBaseUrl,
+							isVaultProviderKey(providerKey) ? usedToken : undefined,
 						);
 						upstreamRequestId = getUpstreamRequestId(
 							transportProvider,
@@ -14999,7 +15046,10 @@ chat.openapi(completions, async (c) => {
 			try {
 				const ctx = await resolveProviderContextForRetry(nextProvider, stream);
 				await applyResolvedProviderContext(ctx);
-			} catch {
+			} catch (error) {
+				if (error instanceof ProviderVaultError) {
+					throw error;
+				}
 				failedProviderIds.add(
 					providerRetryKey(nextProvider.providerId, nextProvider.region),
 				);
@@ -15122,6 +15172,7 @@ chat.openapi(completions, async (c) => {
 					signal: fetchSignal,
 				},
 				providerKey?.baseUrl ?? airsideCustomBaseUrl,
+				isVaultProviderKey(providerKey) ? usedToken : undefined,
 			);
 			upstreamRequestId = getUpstreamRequestId(transportProvider, res?.headers);
 

@@ -30,7 +30,8 @@ import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 
 import {
 	createUpstreamClientRequestId,
-	readProviderKey,
+	ProviderVaultError,
+	resolveProviderKey,
 } from "@llmgateway/actions";
 import { providerKeyAllowsModel } from "@llmgateway/db";
 import { getRequestedModelAlias } from "@llmgateway/models";
@@ -150,6 +151,13 @@ function toConnectError(error: unknown): RealtimeConnectError {
 		return new RealtimeConnectError(
 			error.status,
 			error instanceof CodedHTTPException ? error.code : "request_rejected",
+			error.message,
+		);
+	}
+	if (error instanceof ProviderVaultError) {
+		return new RealtimeConnectError(
+			error.statusCode,
+			"provider_vault_unavailable",
 			error.message,
 		);
 	}
@@ -443,7 +451,11 @@ async function runRealtimePreflightInner(
 				`No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 			);
 		}
-		upstreamToken = readProviderKey(providerKey);
+		upstreamToken = await resolveProviderKey(
+			providerKey,
+			project.organizationId,
+			providerId,
+		);
 	} else if (project.mode === "credits") {
 		assertCredits();
 		await resolveCredits();
@@ -456,7 +468,11 @@ async function runRealtimePreflightInner(
 			buildByokKeyFilter(match.modelId),
 		);
 		if (providerKey) {
-			upstreamToken = readProviderKey(providerKey);
+			upstreamToken = await resolveProviderKey(
+				providerKey,
+				project.organizationId,
+				providerId,
+			);
 		} else {
 			assertCredits();
 			await resolveCredits();

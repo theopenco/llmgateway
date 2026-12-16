@@ -113,7 +113,8 @@ vi.mock("@llmgateway/actions", () => ({
 	isEuGatewayMode: vi.fn(() => false),
 	managedCredentialOptions: vi.fn(),
 	providerKeyLabel: vi.fn(),
-	readProviderKey: vi.fn(() => "byok-test-key"),
+	isVaultProviderKey: vi.fn(() => false),
+	resolveProviderKey: vi.fn(async () => "byok-test-key"),
 	trimTrailingSlashes: vi.fn((url: string | undefined) => url),
 }));
 vi.mock("@llmgateway/db", () => ({ shortid: vi.fn(() => "log-id") }));

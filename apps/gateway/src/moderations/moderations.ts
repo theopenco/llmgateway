@@ -64,7 +64,8 @@ import {
 	getProviderHeaders,
 	getUpstreamRequestId,
 	createUpstreamClientRequestId,
-	readProviderKey,
+	isVaultProviderKey,
+	resolveProviderKey,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import { models } from "@llmgateway/models";
@@ -513,7 +514,11 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 					"No API key set for provider: openai. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.",
 			});
 		}
-		usedToken = readProviderKey(providerKey);
+		usedToken = await resolveProviderKey(
+			providerKey,
+			project.organizationId,
+			"openai",
+		);
 	} else if (project.mode === "credits") {
 		await assertCreditsAvailableForModeration(
 			c,
@@ -542,7 +547,11 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			moderationKeyFilter,
 		);
 		if (providerKey) {
-			usedToken = readProviderKey(providerKey);
+			usedToken = await resolveProviderKey(
+				providerKey,
+				project.organizationId,
+				"openai",
+			);
 		} else {
 			await assertCreditsAvailableForModeration(
 				c,
@@ -713,6 +722,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 						signal: fetchSignal,
 					},
 					providerKey?.baseUrl,
+					isVaultProviderKey(providerKey) ? usedToken : undefined,
 				);
 
 				upstreamText = await upstreamResponse.text();

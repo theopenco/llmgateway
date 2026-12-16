@@ -14,3 +14,10 @@ export class RequestError extends Error {
 		this.statusCode = statusCode;
 	}
 }
+
+export class ProviderVaultError extends RequestError {
+	public constructor() {
+		super("The configured provider vault credential is unavailable.", 503);
+		this.name = "ProviderVaultError";
+	}
+}

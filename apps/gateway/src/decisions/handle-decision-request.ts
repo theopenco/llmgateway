@@ -88,7 +88,8 @@ import {
 	getUpstreamRequestId,
 	createUpstreamClientRequestId,
 	providerKeyLabel,
-	readProviderKey,
+	isVaultProviderKey,
+	resolveProviderKey,
 	getDecisionWireFormat,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
@@ -751,7 +752,11 @@ export async function handleDecisionRequest(
 					message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 				});
 			}
-			usedToken = readProviderKey(providerKeyInner);
+			usedToken = await resolveProviderKey(
+				providerKeyInner,
+				project.organizationId,
+				providerId,
+			);
 		} else if (project.mode === "credits") {
 			await assertCreditsAvailable(
 				c,
@@ -770,7 +775,11 @@ export async function handleDecisionRequest(
 				buildByokKeyFilter(modelDefId),
 			);
 			if (providerKeyInner) {
-				usedToken = readProviderKey(providerKeyInner);
+				usedToken = await resolveProviderKey(
+					providerKeyInner,
+					project.organizationId,
+					providerId,
+				);
 			} else {
 				await assertCreditsAvailable(
 					c,
@@ -840,6 +849,9 @@ export async function handleDecisionRequest(
 	async function resolveNextAttempt(
 		failedAttempt: DecisionAttempt,
 	): Promise<DecisionAttempt | null> {
+		if (isVaultProviderKey(failedAttempt.providerKey)) {
+			return null;
+		}
 		failedKeys.remember(providerId, decisionRegion, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
@@ -954,6 +966,9 @@ export async function handleDecisionRequest(
 						signal: fetchSignal,
 					},
 					attempt.tenantBaseUrl,
+					isVaultProviderKey(attempt.providerKey)
+						? attempt.usedToken
+						: undefined,
 				);
 				upstreamText = await raceClientAbort(
 					upstreamResponse.text(),

@@ -100,7 +100,8 @@ import {
 	createUpstreamClientRequestId,
 	managedCredentialOptions,
 	providerKeyLabel,
-	readProviderKey,
+	isVaultProviderKey,
+	resolveProviderKey,
 	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
@@ -746,7 +747,11 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 				});
 			}
-			usedToken = readProviderKey(providerKey);
+			usedToken = await resolveProviderKey(
+				providerKey,
+				retryProject.organizationId,
+				providerId,
+			);
 		} else if (retryProject.mode === "credits") {
 			await assertCreditsAvailableForEmbedding(
 				c,
@@ -781,7 +786,11 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				buildByokKeyFilter(modelDefId),
 			);
 			if (providerKey) {
-				usedToken = readProviderKey(providerKey);
+				usedToken = await resolveProviderKey(
+					providerKey,
+					retryProject.organizationId,
+					providerId,
+				);
 			} else {
 				await assertCreditsAvailableForEmbedding(
 					c,
@@ -1014,6 +1023,9 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	async function resolveNextAttempt(
 		failedAttempt: EmbeddingAttempt,
 	): Promise<EmbeddingAttempt | null> {
+		if (isVaultProviderKey(failedAttempt.providerKey)) {
+			return null;
+		}
 		failedKeys.remember(providerId, undefined, {
 			envVarName: failedAttempt.envVarName,
 			configIndex: failedAttempt.configIndex,
@@ -1284,7 +1296,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					},
 					body: JSON.stringify(attempt.requestBody),
 				},
-				attempt.tenantBaseUrl,
+				attempt,
 				controller,
 				(body) => {
 					if (isGoogleAiStudio) {

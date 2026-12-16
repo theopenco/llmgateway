@@ -40,23 +40,54 @@ Click **Add Provider Key** to configure a new key:
 	keep working and can be deactivated or deleted, but not added or edited.
 </Callout>
 
+## Runtime Vault references
+
+Self-hosted operators can opt in to HashiCorp Vault KV v2. An organization owner or admin can then register an approved alias instead of submitting a provider token. This is available through the authenticated management API, not the dashboard form. It does not change platform credentials.
+
+1. At the `secret` KV v2 mount, write a string field named `token` at `llmgateway/byok/<organizationId>/<provider>/<alias>`. Use the exact organization ID and [provider ID](https://llmgateway.io/providers). An alias is 1–64 letters, digits, hyphens or underscores. The token must be 8–1024 ASCII letters, digits or `_-+./=` characters.
+2. Give the deployment a dedicated read-only Vault token. Grant `read` only on each exact `secret/data/llmgateway/byok/<organizationId>/<provider>/<alias>` path, never the operator's other secrets. Give each tenant permission to rotate only its own values.
+3. After upgrading the API, gateway and worker (including realtime), set these variables on each service. Keep the Vault token in a deployment secret. Missing settings disable Vault access.
+
+| Variable                    | Value                                                                                                                      |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `PROVIDER_KEY_VAULT_ADDR`   | Canonical public HTTPS origin of Vault, without a path, credentials or query. Private addresses and redirects are refused. |
+| `PROVIDER_KEY_VAULT_TOKEN`  | Dedicated read-only Vault token.                                                                                           |
+| `PROVIDER_KEY_VAULT_SCOPES` | Comma-separated exact `organizationId/provider/alias` entries, without spaces or wildcards.                                |
+
+4. Send `POST /keys/provider` to the management API with your session cookie and a JSON body like this:
+
+```json
+{
+	"organizationId": "<organizationId>",
+	"provider": "<provider>",
+	"vaultRef": "production",
+	"description": "Production"
+}
+```
+
+Supply either `vaultRef` or `token`, never both. Only supported built-in providers with fixed endpoints and header credentials qualify. Custom providers, `baseUrl`, `options`, service-account files and query-string credentials are not supported. The API checks the scope, reads the value and applies normal provider validation before saving. It returns `credentialSource: "vault"` and `maskedToken: "Vault"`, not the reference or token.
+
+The gateway stores an encrypted reference and a keyed reference fingerprint. It reads the latest Vault version for each selected credential, including retries onto that key and video polling. Rotate the value in Vault without editing the key. Existing realtime connections keep the credential used at connection time. A new alias needs a new provider key.
+
+A missing scope, denied read, invalid value, response over 16 KiB or lookup taking more than three seconds fails closed. There is no cached secret or fallback to another key or credits on that failure. To revoke access immediately for new lookups, revoke the Vault grant. Disable or replace Vault keys before rolling back to a release without Vault support.
+
 ## Provider Keys List
 
 Each configured key shows:
 
-| Field           | Description                                               |
-| --------------- | --------------------------------------------------------- |
-| **Provider**    | The LLM provider (e.g., OpenAI, Anthropic)                |
-| **Custom name** | Your label for the key                                    |
-| **Status**      | Active, inactive, or deleted                              |
-| **Base URL**    | Custom endpoint if configured                             |
-| **Token**       | Masked key: up to 12 leading characters, then 4–5 bullets |
+| Field           | Description                                   |
+| --------------- | --------------------------------------------- |
+| **Provider**    | The LLM provider (e.g., OpenAI, Anthropic)    |
+| **Custom name** | Your label for the key                        |
+| **Status**      | Active, inactive, or deleted                  |
+| **Base URL**    | Custom endpoint if configured                 |
+| **Token**       | Masked key or `Vault` for a runtime reference |
 
 <Callout type="info">
-	Provider credentials are encrypted at rest because LLM Gateway must decrypt
-	them to call the upstream provider. Gateway API keys work differently: new and
-	rolled secrets are retained only as keyed HMAC-SHA-256 fingerprints, and
-	authentication compares fingerprints instead of recovering the secret.
+	Inline provider credentials are encrypted at rest because LLM Gateway must
+	decrypt them to call the upstream provider. Gateway API keys work differently:
+	new and rolled secrets are retained only as keyed HMAC-SHA-256 fingerprints,
+	and authentication compares fingerprints instead of recovering the secret.
 </Callout>
 
 ## Actions
