@@ -10,6 +10,33 @@ LLMGateway provides flexible and intelligent routing options to help you get the
 
 LLMGateway also includes **automatic retry and fallback** — if a provider fails, your request is seamlessly retried on the next best provider, all within the same API call.
 
+## Shadow traffic
+
+Compare a second model on a sample of successful `POST /v1/chat/completions` requests without changing the answer or stream your client receives. Unlike a percentage split, **a shadow sends the conversation to an additional provider and bills a second request**. Both requests use the same project and API key.
+
+Mirroring is off by default. The gateway operator must set `CHAT_SHADOW_DAILY_BUDGET_USD` to a positive decimal USD limit per project per UTC day. Then add `shadow` to each request you want to sample. Use a pinned `provider/model` from the [models directory](https://llmgateway.io/models), not an alias, URL, custom model, regional suffix or dynamic route.
+
+```json
+{
+	"model": "primary-model",
+	"messages": [{ "role": "user", "content": "Which direction is north?" }],
+	"shadow": {
+		"enabled": true,
+		"model": "provider/comparison-model",
+		"sample_rate": 0.05,
+		"max_cost_usd": 0.1,
+		"timeout_ms": 10000
+	}
+}
+```
+
+- `sample_rate` is a probability from `0` (never) to `1` (every eligible request). Omit `shadow` or set `enabled` to `false` to stop. Invalid or nested options skip the copy.
+- `max_cost_usd` is a positive per-copy ceiling of at most `1`. Before dispatch the gateway reserves the target's **full context window** at the highest applicable input rate, plus bounded output, fees and storage. Even a short prompt can exceed this ceiling. The shared daily counter includes outstanding reservations. It settles to the logged charge; an unknown result keeps its reservation. Missing budget or unavailable capacity skips the copy.
+- Only direct, uncached credit-mode chat in regular organizations qualifies. Use up to 32 plain string messages totaling 16 KiB. Wallets, sponsored calls, ZDR, shared sessions, prompt templates, tools, plugins and media are excluded. Targets must support non-streaming text with a bounded output, fixed token rates, no reasoning or native search. Unsupported targets are skipped.
+- A copy runs once, without fallback, after the primary is logged. It rechecks access, IP, residency, retention, spend and rate limits. It carries no user or session key and bypasses response caching. Output is capped at the smaller of `max_tokens` and 512, defaulting to 512. `timeout_ms` is optional (1,000–15,000; default 15,000). A disconnected or failed primary does not start a copy.
+
+Look for request ID `shadow_<primary log ID>` in project logs using `metadata.log_id` from the primary. The second row has its own measured usage, cost and outcome. Its answer is available only when retention permits. The client's `usage` covers the primary alone.
+
 ## Dated model snapshots
 
 Use the canonical snapshot ID shown in the [models directory](https://llmgateway.io/models)

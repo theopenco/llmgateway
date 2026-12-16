@@ -525,6 +525,11 @@ import {
 	providerKeySupportsServiceTier,
 } from "./tools/service-tier.js";
 import {
+	currentChatShadow,
+	isBoundedShadowBody,
+	queueChatShadow,
+} from "./tools/shadow-traffic.js";
+import {
 	describeSmartRoutingSwitch,
 	selectSmartRoutingModel,
 } from "./tools/smart-routing-selection.js";
@@ -2604,7 +2609,8 @@ chat.openapi(completions, async (c) => {
 	const responsesContext = responsesContextKey
 		? getResponsesContext(responsesContextKey)
 		: undefined;
-	const logIdOverride = responsesContext?.logId;
+	const chatShadow = currentChatShadow();
+	const logIdOverride = chatShadow?.logId ?? responsesContext?.logId;
 	const finalLogId = logIdOverride ?? shortid();
 
 	// Priciest models the router could have picked for an auto / smart /
@@ -3228,6 +3234,29 @@ chat.openapi(completions, async (c) => {
 	// Which env-var variant (`__ENTERPRISE` / `__PLANS` overrides) applies to
 	// this org's env-credential reads. Undefined = base vars only.
 	const envVariant = getLicensedOrganizationEnvVariant(organization);
+	const shadowEligible =
+		project.mode === "credits" &&
+		organization.kind === "default" &&
+		!sponsoredOnboarding &&
+		!endUserWallet &&
+		!zeroDataRetentionEnabled;
+	if (
+		chatShadow &&
+		(!shadowEligible ||
+			chatShadow.organizationId !== project.organizationId ||
+			chatShadow.projectId !== project.id ||
+			chatShadow.apiKeyId !== apiKey.id ||
+			airsideResolution)
+	) {
+		const message = "Shadow request is no longer eligible";
+		await logGatewayRejection({
+			message,
+			statusCode: 403,
+			statusText: "Forbidden",
+			cause: "shadow_ineligible",
+		});
+		throw new HTTPException(403, { message });
+	}
 
 	// Apply the dev-plan flex default only when a mapping and credential support it.
 	if (
@@ -8037,13 +8066,13 @@ chat.openapi(completions, async (c) => {
 			evaluation,
 		};
 	};
-	const publishLog = (
+	const publishLog = async (
 		tiered: TieredContentFilterOutcome,
 		logData: Parameters<typeof _insertLog>[0],
 		options?: Parameters<typeof _insertLog>[1],
 	) => {
 		const contentFilter = contentFilterLogFields(tiered);
-		return _insertLog(
+		await _insertLog(
 			{
 				...logData,
 				sessionId: logData.sessionId ?? sessionId ?? null,
@@ -8064,6 +8093,23 @@ chat.openapi(completions, async (c) => {
 			// non-retaining orgs. A caller-supplied value still wins.
 			{ retentionLevel, ...options },
 		);
+		if (
+			validationResult.data.shadow?.enabled &&
+			logData.id === finalLogId &&
+			!logIdOverride &&
+			!isInternalApiOrigin(c) &&
+			!c.req.raw.signal.aborted &&
+			shadowEligible &&
+			!sharedSession.prepared &&
+			!guardrailResult?.classifier &&
+			!promptExpansion.applied &&
+			!internalWebSearch &&
+			!contentFilter.tagged &&
+			!isImageGeneration &&
+			!modelEmitsImages
+		) {
+			queueChatShadow(validationResult.data, logData, token, c.req.raw.headers);
+		}
 	};
 	const insertLog = async (
 		logData: Parameters<typeof _insertLog>[0],
@@ -8435,9 +8481,10 @@ chat.openapi(completions, async (c) => {
 	const providerCacheAutoTtl = hasInternalClientCacheMarkers(c)
 		? "5m"
 		: configuredProviderCacheAutoTtl;
-	const providerCacheControlMode = zeroDataRetentionEnabled
-		? "off"
-		: configuredProviderCacheControlMode;
+	const providerCacheControlMode =
+		chatShadow || zeroDataRetentionEnabled
+			? "off"
+			: configuredProviderCacheControlMode;
 	// Per-request opt-out, mirroring X-No-Fallback. Agent workloads that retry a
 	// byte-identical request expect a fresh sample rather than a replay, so let
 	// a caller bypass the response cache (both read and write) without turning
@@ -9224,6 +9271,7 @@ chat.openapi(completions, async (c) => {
 
 	// Check if the request can be canceled
 	let requestCanBeCanceled =
+		!!chatShadow ||
 		providers.find((p) => p.id === usedProvider)?.cancellation === true;
 
 	const clientDisconnected = () =>
@@ -9682,6 +9730,25 @@ chat.openapi(completions, async (c) => {
 	// prepareRequestBody returns a FormData (multipart/form-data) only for the
 	// OpenAI/Azure edits flow.
 	url = resolveImageEditUrl(url, usedProvider, requestBody, isImageGeneration);
+
+	if (
+		chatShadow &&
+		(chatShadow.target !== usedModelFormatted ||
+			customPricingMapping ||
+			airsideCustomBaseUrl ||
+			providerKey ||
+			effectiveStream ||
+			!isBoundedShadowBody(requestBody, chatShadow.maxTokens))
+	) {
+		const message = "Shadow target is not eligible for this request";
+		await logGatewayRejection({
+			message,
+			statusCode: 403,
+			statusText: "Forbidden",
+			cause: "shadow_target_ineligible",
+		});
+		throw new HTTPException(403, { message });
+	}
 
 	let perAttemptStartTime = 0;
 	const failedKeys = createFailedKeyTracker();
@@ -15184,7 +15251,7 @@ chat.openapi(completions, async (c) => {
 			let sameProviderRetryContext: Awaited<
 				ReturnType<typeof resolveProviderContext>
 			> | null = null;
-			if (isRetryableErrorType("network_error")) {
+			if (!chatShadow && isRetryableErrorType("network_error")) {
 				rememberFailedKey(usedProvider, usedRegion, {
 					envVarName,
 					configIndex,
@@ -15210,6 +15277,7 @@ chat.openapi(completions, async (c) => {
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
 				!willRetrySameProvider &&
+				!chatShadow &&
 				!willRetryFetchNonStreaming &&
 				shouldRetrySameKey({
 					usedProvider,
@@ -15455,32 +15523,35 @@ chat.openapi(completions, async (c) => {
 
 			let sameProviderRetryContext: Awaited<
 				ReturnType<typeof resolveProviderContext>
-			> | null = await tryResolveStandardTierRetryContext(
-				errorResponseText,
-				stream,
-			);
-			if (
-				!sameProviderRetryContext &&
-				shouldRetryAlternateKey(finishReason, res.status, errorResponseText)
-			) {
-				rememberFailedKey(usedProvider, usedRegion, {
-					envVarName,
-					configIndex,
-					providerKeyId: providerKey?.id ?? managedKey?.id,
-				});
-				sameProviderRetryContext =
-					await tryResolveAlternateKeyForCurrentProvider(stream);
+			> | null = null;
+			if (!chatShadow) {
+				sameProviderRetryContext = await tryResolveStandardTierRetryContext(
+					errorResponseText,
+					stream,
+				);
+				if (
+					!sameProviderRetryContext &&
+					shouldRetryAlternateKey(finishReason, res.status, errorResponseText)
+				) {
+					rememberFailedKey(usedProvider, usedRegion, {
+						envVarName,
+						configIndex,
+						providerKeyId: providerKey?.id ?? managedKey?.id,
+					});
+					sameProviderRetryContext =
+						await tryResolveAlternateKeyForCurrentProvider(stream);
+				}
+				sameProviderRetryContext ??=
+					await tryResolveRetryWithoutEncryptedReasoning(
+						stream,
+						errorResponseText,
+					);
+				sameProviderRetryContext ??=
+					await tryResolveRetryWithoutAnthropicThinking(
+						stream,
+						errorResponseText,
+					);
 			}
-			sameProviderRetryContext ??=
-				await tryResolveRetryWithoutEncryptedReasoning(
-					stream,
-					errorResponseText,
-				);
-			sameProviderRetryContext ??=
-				await tryResolveRetryWithoutAnthropicThinking(
-					stream,
-					errorResponseText,
-				);
 
 			// Check if we should retry before logging so we can mark the log as retried
 			const willRetryHttpNonStreaming = shouldRetryRequest({
@@ -15499,6 +15570,7 @@ chat.openapi(completions, async (c) => {
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
 				!willRetrySameProvider &&
+				!chatShadow &&
 				!willRetryHttpNonStreaming &&
 				shouldRetrySameKey({
 					usedProvider,

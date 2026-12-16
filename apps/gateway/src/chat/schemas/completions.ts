@@ -27,7 +27,28 @@ export const imageAnimationFields = {
 	frame_duration_ms: z.number().int().min(20).max(2000).optional(),
 };
 export const imageMarkupSchema = z.object({ image_url: z.string().min(1) });
+const shadowOptions = z.strictObject({
+	enabled: z.boolean(),
+	model: z
+		.string()
+		.max(160)
+		.regex(/^[\w.-]+(?:\/[\w.-]+)+$/),
+	sample_rate: z.number().min(0).max(1),
+	max_cost_usd: z.number().positive().max(1),
+	timeout_ms: z.number().int().min(1000).max(15_000).optional(),
+});
+
 export const completionsRequestSchema = z.object({
+	shadow: z
+		.preprocess(
+			(value) => shadowOptions.safeParse(value).data,
+			shadowOptions.optional(),
+		)
+		.optional()
+		.openapi({
+			description:
+				"Opt in to one separately billed, sampled text-only copy to a pinned provider/model. Invalid options disable the copy without rejecting the primary. Requires a gateway shadow budget.",
+		}),
 	model: z.string().openapi({
 		example: "gpt-5",
 	}),
