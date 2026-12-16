@@ -9,13 +9,13 @@ import {
 } from "@llmgateway/models";
 
 import {
-	filterEuResidentCandidates,
+	filterResidentCandidates,
 	isEuCompliantProviderKey,
-	isEuResidentCandidate,
-	isEuResidentProviderKey,
+	isResidentCandidate,
+	isResidentProviderKey,
 	isEuUnavailableRoute,
-	type EuProviderKeyLike,
-	assertEuGatewayInfraConfig,
+	type RegionalProviderKey,
+	assertRegionalGatewayInfraConfig,
 } from "./eu-mode.js";
 
 afterEach(() => {
@@ -143,30 +143,30 @@ describe("isEuCompliantProviderKey", () => {
 		[{ provider: "mistral" }, true],
 		[{ provider: "mistral", baseUrl: "https://api.us.mistral.ai" }, false],
 		[{ provider: "mistral", baseUrl: "https://api.mistral.ai" }, false],
-	] as [EuProviderKeyLike, boolean][])("%o → %s", (key, expected) => {
+	] as [RegionalProviderKey, boolean][])("%o → %s", (key, expected) => {
 		expect(isEuCompliantProviderKey(key)).toBe(expected);
 	});
 });
 
-describe("isEuResidentProviderKey", () => {
+describe("isResidentProviderKey", () => {
 	it("passes every key outside EU mode", () => {
-		expect(isEuResidentProviderKey({ provider: "openai" })).toBe(true);
+		expect(isResidentProviderKey({ provider: "openai" })).toBe(true);
 	});
 
 	it("passes managed keys and checks organization keys in EU mode", () => {
 		euMode();
-		expect(isEuResidentProviderKey({ provider: "openai", managed: true })).toBe(
+		expect(isResidentProviderKey({ provider: "openai", managed: true })).toBe(
 			true,
 		);
-		expect(isEuResidentProviderKey({ provider: "openai" })).toBe(false);
+		expect(isResidentProviderKey({ provider: "openai" })).toBe(false);
 	});
 
 	it("passes managed and customer Hetzner keys in EU mode", () => {
 		euMode();
-		expect(
-			isEuResidentProviderKey({ provider: "hetzner", managed: true }),
-		).toBe(true);
-		expect(isEuResidentProviderKey({ provider: "hetzner" })).toBe(true);
+		expect(isResidentProviderKey({ provider: "hetzner", managed: true })).toBe(
+			true,
+		);
+		expect(isResidentProviderKey({ provider: "hetzner" })).toBe(true);
 	});
 
 	it.each([
@@ -191,16 +191,16 @@ describe("isEuResidentProviderKey", () => {
 		"managed key config %o, base URL %s → %s in EU mode",
 		(config, baseUrl, expected) => {
 			const key = { provider: "google-vertex", managed: true, config, baseUrl };
-			expect(isEuResidentProviderKey(key)).toBe(true);
+			expect(isResidentProviderKey(key)).toBe(true);
 			euMode();
-			expect(isEuResidentProviderKey(key)).toBe(expected);
+			expect(isResidentProviderKey(key)).toBe(expected);
 		},
 	);
 });
 
-describe("isEuResidentCandidate", () => {
+describe("isResidentCandidate", () => {
 	it("is identity outside EU mode", () => {
-		expect(isEuResidentCandidate({ providerId: "openai" })).toBe(true);
+		expect(isResidentCandidate({ providerId: "openai" })).toBe(true);
 	});
 
 	it.each([
@@ -224,18 +224,18 @@ describe("isEuResidentCandidate", () => {
 		[{ providerId: "custom", customProviderName: "mine" }, false],
 	])("%o → %s in EU mode", (mapping, expected) => {
 		euMode();
-		expect(isEuResidentCandidate(mapping)).toBe(expected);
+		expect(isResidentCandidate(mapping)).toBe(expected);
 	});
 
 	it("accepts Hetzner with a managed or customer key in EU mode", () => {
 		euMode();
 		const hetzner = { providerId: "hetzner" };
 		expect(
-			isEuResidentCandidate(hetzner, { provider: "hetzner", managed: true }),
+			isResidentCandidate(hetzner, { provider: "hetzner", managed: true }),
 		).toBe(true);
-		expect(isEuResidentCandidate(hetzner, { provider: "hetzner" })).toBe(true);
+		expect(isResidentCandidate(hetzner, { provider: "hetzner" })).toBe(true);
 		expect(
-			isEuResidentCandidate(hetzner, {
+			isResidentCandidate(hetzner, {
 				provider: "hetzner",
 				baseUrl: "https://proxy.example.com",
 			}),
@@ -260,7 +260,7 @@ describe("candidate lists in EU mode", () => {
 		const expanded = expandAllProviderRegions(
 			bedrockModel!.providers as ProviderModelMapping[],
 		);
-		const filtered = filterEuResidentCandidates(expanded);
+		const filtered = filterResidentCandidates(expanded);
 		expect(filtered.length).toBeGreaterThan(0);
 		expect(filtered.every((m) => m.region && m.region !== "global")).toBe(true);
 		const pinned = applyPinnedDefaultRegions(expanded);
@@ -273,7 +273,7 @@ describe("candidate lists in EU mode", () => {
 		const expanded = expandAllProviderRegions(
 			bedrockModel!.providers as ProviderModelMapping[],
 		);
-		expect(filterEuResidentCandidates(expanded)).toBe(expanded);
+		expect(filterResidentCandidates(expanded)).toBe(expanded);
 		expect(
 			applyPinnedDefaultRegions(expanded).some(
 				(m) => m.providerId === "aws-bedrock" && m.region === "global",
@@ -327,7 +327,7 @@ describe("isEuUnavailableRoute", () => {
 	});
 });
 
-describe("assertEuGatewayInfraConfig", () => {
+describe("assertRegionalGatewayInfraConfig", () => {
 	const base = {
 		GATEWAY_REGION: "eu",
 		NODE_ENV: "production",
@@ -339,7 +339,7 @@ describe("assertEuGatewayInfraConfig", () => {
 
 	it("ignores the US gateway", () => {
 		expect(() =>
-			assertEuGatewayInfraConfig({ NODE_ENV: "production" }),
+			assertRegionalGatewayInfraConfig({ NODE_ENV: "production" }),
 		).not.toThrow();
 	});
 
@@ -352,7 +352,7 @@ describe("assertEuGatewayInfraConfig", () => {
 		["enabled", "internal"],
 	])("accepts LLM_CONTENT_FILTER_MODE=%s METHOD=%s", (mode, method) => {
 		expect(() =>
-			assertEuGatewayInfraConfig({
+			assertRegionalGatewayInfraConfig({
 				...base,
 				LLM_CONTENT_FILTER_MODE: mode,
 				LLM_CONTENT_FILTER_METHOD: method,
@@ -370,7 +370,7 @@ describe("assertEuGatewayInfraConfig", () => {
 		["ENABLED", "internal"],
 	])("rejects LLM_CONTENT_FILTER_MODE=%s METHOD=%s", (mode, method) => {
 		expect(() =>
-			assertEuGatewayInfraConfig({
+			assertRegionalGatewayInfraConfig({
 				...base,
 				LLM_CONTENT_FILTER_MODE: mode,
 				LLM_CONTENT_FILTER_METHOD: method,
@@ -382,7 +382,7 @@ describe("assertEuGatewayInfraConfig", () => {
 		"rejects LLM_CONTENT_FILTER_METHOD=%s even with the filter off",
 		(method) => {
 			expect(() =>
-				assertEuGatewayInfraConfig({
+				assertRegionalGatewayInfraConfig({
 					...base,
 					LLM_CONTENT_FILTER_METHOD: method,
 				}),
@@ -392,13 +392,13 @@ describe("assertEuGatewayInfraConfig", () => {
 
 	it("requires the internal classifier URL outside test and development", () => {
 		expect(() =>
-			assertEuGatewayInfraConfig({
+			assertRegionalGatewayInfraConfig({
 				...base,
 				LLM_CONTENT_FILTER_INTERNAL_URL: undefined,
 			}),
 		).toThrow("LLM_CONTENT_FILTER_INTERNAL_URL must be set");
 		expect(() =>
-			assertEuGatewayInfraConfig({
+			assertRegionalGatewayInfraConfig({
 				...base,
 				NODE_ENV: "test",
 				LLM_CONTENT_FILTER_INTERNAL_URL: undefined,
@@ -414,7 +414,7 @@ describe("assertEuGatewayInfraConfig", () => {
 		"http://safety-classifier.default.svc.cluster.local./",
 	])("accepts the in-cluster classifier URL %s", (url) => {
 		expect(() =>
-			assertEuGatewayInfraConfig({
+			assertRegionalGatewayInfraConfig({
 				...base,
 				LLM_CONTENT_FILTER_INTERNAL_URL: url,
 			}),
@@ -432,7 +432,7 @@ describe("assertEuGatewayInfraConfig", () => {
 		"not a url",
 	])("rejects the classifier URL %s", (url) => {
 		expect(() =>
-			assertEuGatewayInfraConfig({
+			assertRegionalGatewayInfraConfig({
 				...base,
 				LLM_CONTENT_FILTER_INTERNAL_URL: url,
 			}),
@@ -441,10 +441,14 @@ describe("assertEuGatewayInfraConfig", () => {
 
 	it.each(["REDIS_HOST", "STORAGE_REDIS_HOST"])("requires %s", (name) => {
 		expect(() =>
-			assertEuGatewayInfraConfig({ ...base, [name]: undefined }),
+			assertRegionalGatewayInfraConfig({ ...base, [name]: undefined }),
 		).toThrow(`${name} must be set`);
 		expect(() =>
-			assertEuGatewayInfraConfig({ ...base, NODE_ENV: "test", [name]: " " }),
+			assertRegionalGatewayInfraConfig({
+				...base,
+				NODE_ENV: "test",
+				[name]: " ",
+			}),
 		).toThrow(`${name} must be set`);
 	});
 
@@ -452,7 +456,7 @@ describe("assertEuGatewayInfraConfig", () => {
 		"rejects a %s Redis host in production",
 		(host) => {
 			expect(() =>
-				assertEuGatewayInfraConfig({ ...base, STORAGE_REDIS_HOST: host }),
+				assertRegionalGatewayInfraConfig({ ...base, STORAGE_REDIS_HOST: host }),
 			).toThrow("STORAGE_REDIS_HOST must not point at localhost");
 		},
 	);
@@ -461,7 +465,7 @@ describe("assertEuGatewayInfraConfig", () => {
 		"allows localhost when NODE_ENV=%s",
 		(env) => {
 			expect(() =>
-				assertEuGatewayInfraConfig({
+				assertRegionalGatewayInfraConfig({
 					...base,
 					NODE_ENV: env,
 					REDIS_HOST: "localhost",

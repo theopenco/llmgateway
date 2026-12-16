@@ -1,4 +1,7 @@
-import { isEuGatewayMode, isEuResidentCandidate } from "@/lib/eu-mode.js";
+import {
+	isRegionalGatewayMode,
+	filterResidentCandidates,
+} from "@/lib/eu-mode.js";
 
 import {
 	type ProviderDefinition,
@@ -29,11 +32,9 @@ export function applyPinnedDefaultRegions(
 		requestedRegion?: string;
 	} = {},
 ): ProviderModelMapping[] {
-	// EU mode never pins to the default (`global`) region: only EU regional
-	// variants remain, and the region-less root of a regional provider is
-	// dropped because it resolves to the default region.
-	if (isEuGatewayMode()) {
-		return mappings.filter((m) => isEuResidentCandidate(m));
+	// Regional gateways must not reintroduce a synthetic global default.
+	if (isRegionalGatewayMode()) {
+		return filterResidentCandidates(mappings);
 	}
 	if (options.requestedRegion) {
 		return mappings;

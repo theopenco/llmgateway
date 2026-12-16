@@ -55,9 +55,9 @@ import {
 } from "@/lib/end-user-session.js";
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
 import {
-	assertEuResidentCandidate,
-	isEuGatewayMode,
-	isEuResidentCandidate,
+	assertResidentCandidate,
+	isRegionalGatewayMode,
+	isResidentCandidate,
 } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
@@ -255,20 +255,17 @@ export async function resolveDecisionMapping(
 		...staticDecisionCandidates(modelKey, airsideOwnedPairs),
 		...airsideCandidates,
 	];
-	// EU mode: an EU-resident deployment wins over an earlier non-EU one. Each
-	// regional deployment is judged by its own region, so a listing whose only
-	// EU deployment is a regional row still resolves. With none, the caller's
-	// residency assertion rejects the match.
-	if (isEuGatewayMode()) {
-		const euPick = pickDecisionMatch(
+	// Evaluate individual regions before the caller checks the selected mapping.
+	if (isRegionalGatewayMode()) {
+		const regionalPick = pickDecisionMatch(
 			candidates
 				.flatMap(expandDecisionCandidateRegions)
-				.filter((candidate) => isEuResidentCandidate(candidate.mapping)),
+				.filter((candidate) => isResidentCandidate(candidate.mapping)),
 			requestedProvider,
 			supportsProvider,
 		);
-		if (euPick.match) {
-			return euPick;
+		if (regionalPick.match) {
+			return regionalPick;
 		}
 	}
 	return pickDecisionMatch(candidates, requestedProvider, supportsProvider);
@@ -520,7 +517,7 @@ export async function handleDecisionRequest(
 		wireFormat,
 		airside,
 	} = match;
-	assertEuResidentCandidate(requestedModel, decisionMapping);
+	assertResidentCandidate(requestedModel, decisionMapping);
 	const providerId = decisionMapping.providerId;
 	const upstreamModel = decisionMapping.externalId;
 	// A regional deployment: its credential scope and endpoint follow it.

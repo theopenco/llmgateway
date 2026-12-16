@@ -181,6 +181,44 @@ describe("all inference path security boundaries", () => {
 		vi.unstubAllEnvs();
 	});
 
+	test("US-only mode denies unverified inference across native, multipart and adapter paths", async () => {
+		vi.stubEnv("GATEWAY_REGION", "us-only");
+		for (const endpoint of inferencePaths) {
+			const response = await request(endpoint);
+			const chatAdapter =
+				["/v1/chat/completions", "/v1/messages", "/v1/responses"].includes(
+					endpoint.path,
+				) || endpoint.path.endsWith("/ai/language-model");
+			expect(response.status, endpoint.path).toBe(chatAdapter ? 400 : 404);
+			expect(
+				response.headers.get("x-llmgateway-data-region"),
+				endpoint.path,
+			).toBe("us");
+		}
+		expect(upstreamCalls).toBe(0);
+		expect(internalResponses).toEqual([]);
+	});
+
+	test("US-only mode refuses all stored jobs, downloads, Airside and MCP before dispatch", async () => {
+		vi.stubEnv("GATEWAY_REGION", "us-only");
+		for (const route of [
+			...keyScopedRoutes,
+			...internalInferenceRoutes,
+			...readRoutes.filter((path) => path.includes("/video")),
+			"POST /mcp",
+			"GET /mcp",
+			"DELETE /mcp",
+		]) {
+			const response = await keyScopedRequest(route);
+			expect(response.status, route).toBe(404);
+			expect(await response.json(), route).toMatchObject({
+				error: { code: "endpoint_not_available_in_region" },
+			});
+		}
+		expect(upstreamCalls).toBe(0);
+		expect(internalResponses).toEqual([]);
+	});
+
 	test.each(inferencePaths)(
 		"$path rejects missing credentials before dispatch",
 		async (endpoint) => {

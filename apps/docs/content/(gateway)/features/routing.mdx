@@ -587,6 +587,20 @@ to route through your own endpoint instead.
 
 On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidate list is restricted to deployments in EU regions: automatic routing, `provider/model` region selection, retries, fallback and low-uptime protection only consider EU regions, and providers that default to a global region are pinned to an EU region instead. There is no cross-region fallback. A pin to a non-EU region, or a model with no EU deployment, returns `400` with `code: "model_not_available_in_region"`. [Smart routing](#smart-routing) skips its request classifier there and serves the configured fallback model, or the cheapest eligible model on your list. Regional pins such as `google-vertex/your-model-id:eu` work on both endpoints.
 
+##### US-only inference
+
+Set `GATEWAY_REGION=us-only` on a dedicated self-hosted gateway and restart it. **Leaving the variable unset or setting it to `us` keeps unrestricted routing**, including global deployments. `eu` keeps the [EU endpoint](#eu-endpoint) behavior. A client header or region suffix cannot enable or relax the boundary.
+
+1. Run the gateway and its internal classifier in the US. Set `REDIS_HOST` and `STORAGE_REDIS_HOST` explicitly to regional instances. In production set `LLM_CONTENT_FILTER_INTERNAL_URL` to the in-cluster classifier. Leave `LLM_CONTENT_FILTER_METHOD` unset or use `internal` for an enabled environment filter. Remove provider base URL overrides.
+2. Configure a platform credential or a provider key with an explicit US region. Check `GET /v1/models` on this instance for eligible models and regions. A US headquarters, a US hostname alone, or a workspace with an unverified processing scope is not enough.
+3. Send text and function tools to `/v1/chat/completions`, `/v1/messages`, `/v1/responses` (set `store: false`), or the AI SDK language-model route. Check `x-llmgateway-data-region: us` on the response.
+
+Automatic routing, session pins and retries can use only eligible US deployments. The gateway checks the final endpoint and model profile on every attempt. A model or pin without an eligible deployment returns `400 model_not_available_in_region`; it never falls back to global inference. Organization and key restrictions still apply. The external smart-routing classifier is skipped. The platform content filter uses only the internal classifier, without external moderation or shadow calls.
+
+Custom providers, remote media, web search, shared sessions, response caching, stored history and background work are unavailable. Other inference APIs, files, batches, video jobs and downloads, realtime and MCP are disabled (`404 endpoint_not_available_in_region`). Guardrail pattern rules still apply; classifier rules cannot run through the disabled decision API.
+
+This restricts **model inference**, not the location of every service or account record. Gateway logs keep usage and billing metadata, not prompts or responses. Operators must verify where their own infrastructure runs and review the provider's retention terms separately.
+
 #### Low-Uptime Protection
 
 When you specify a provider explicitly, LLMGateway checks the provider's recent uptime (from the time-decayed metrics window described above). If the uptime falls below %routing.retry.lowUptimeFallbackThreshold%%, the system automatically routes your request to the best available alternative provider to ensure reliability. This protects your application from providers experiencing temporary issues. The fallback threshold (default `90%`) is configurable. Models with [provider-bound reasoning](#smart-routing-algorithm) skip this reroute, since the alternative provider would reject the conversation's reasoning payloads.

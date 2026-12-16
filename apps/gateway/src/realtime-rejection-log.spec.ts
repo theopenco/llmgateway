@@ -118,6 +118,15 @@ describe("realtime rejection logs", () => {
 
 	afterEach(() => vi.unstubAllEnvs());
 
+	test.each(["us-only", "eu"])(
+		"refuses an upgrade on a %s gateway even if attached",
+		async (region) => {
+			vi.stubEnv("GATEWAY_REGION", region);
+			vi.stubEnv("REALTIME_ENABLED", "true");
+			expect((await upgrade()).status).toBe(404);
+		},
+	);
+
 	test("logs an upgrade denied by the organization's provider access", async () => {
 		await restrictOpenAI();
 		const response = await upgrade();

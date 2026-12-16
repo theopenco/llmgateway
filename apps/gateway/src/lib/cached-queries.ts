@@ -12,8 +12,9 @@
  */
 import {
 	isEuGatewayMode,
-	isEuResidentManagedKey,
-	isEuResidentProviderKey,
+	isRegionalGatewayMode,
+	isResidentManagedKey,
+	isResidentProviderKey,
 } from "@/lib/eu-mode.js";
 
 import { narrowManagedKeysToRegion } from "@llmgateway/actions";
@@ -534,7 +535,9 @@ export async function getContentFilterSettings(): Promise<ContentFilterSettings>
 		},
 	);
 	// Normalized on every read, whatever the cache holds.
-	return eu ? toEuContentFilterSettings(settings) : settings;
+	return isRegionalGatewayMode()
+		? toEuContentFilterSettings(settings)
+		: settings;
 }
 
 /**
@@ -610,8 +613,7 @@ export async function listCustomProviderKeys(
 	organizationId: string,
 	customProviderName: string,
 ): Promise<ProviderKey[]> {
-	// Custom providers are never EU-resident, so EU mode lists none.
-	if (isEuGatewayMode()) {
+	if (isRegionalGatewayMode()) {
 		return [];
 	}
 	return await swrWrap(
@@ -954,9 +956,9 @@ function providerKeyBaseUrlAllowed(key: ProviderKey): boolean {
 	return false;
 }
 
-/** Base URL policy, plus EU residency of organization keys in EU mode. */
+/** Apply both the URL and residency policies to each credential. */
 function providerKeyUsable(key: ProviderKey): boolean {
-	return providerKeyBaseUrlAllowed(key) && isEuResidentProviderKey(key);
+	return providerKeyBaseUrlAllowed(key) && isResidentProviderKey(key);
 }
 
 /**
@@ -1120,7 +1122,7 @@ export async function findPinnableProviderKey(
 				.limit(1),
 	);
 	const key = rows[0];
-	return key && isEuResidentProviderKey(key) ? key : undefined;
+	return key && isResidentProviderKey(key) ? key : undefined;
 }
 
 export interface FindManagedProviderKeyOptions {
@@ -1437,7 +1439,7 @@ export async function listManagedProviderKeyCandidates(
 
 	const candidates = (
 		options.filter ? results.filter(options.filter) : results
-	).filter(isEuResidentManagedKey);
+	).filter(isResidentManagedKey);
 	if (candidates.length === 0) {
 		return [];
 	}
@@ -1624,8 +1626,8 @@ export async function findManagedProviderAvailability(
 		if (managedKeySupersedesEnvironment(row)) {
 			configured.add(row.provider);
 		}
-		// Still supersedes the env vars, but cannot serve EU traffic.
-		if (!isEuResidentManagedKey(row)) {
+		// Still supersedes the env vars, but cannot serve regional traffic.
+		if (!isResidentManagedKey(row)) {
 			continue;
 		}
 		const rowRegion = getEffectiveCredentialRegion(row.provider, row.region);

@@ -5,7 +5,7 @@ import { openChildSafetyReviewCase } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import { getProviderDefinition } from "@llmgateway/models";
 
-import { isEuGatewayMode } from "./eu-mode.js";
+import { isRegionalGatewayMode } from "./eu-mode.js";
 import { trackPendingWork } from "./pending-work.js";
 import { SAFETY_IDENTIFIER_BLOCKED_CODE } from "./safety-identifier-errors.js";
 
@@ -153,8 +153,7 @@ export function reportBlockedSafetyIdentifier(
 	logger.warn("Upstream provider blocked the organization safety identifier", {
 		...context,
 	});
-	// The EU gateway writes no review case data.
-	if (isEuGatewayMode()) {
+	if (isRegionalGatewayMode()) {
 		return;
 	}
 	if (

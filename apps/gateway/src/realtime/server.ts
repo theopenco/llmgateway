@@ -11,6 +11,7 @@ import {
 import { logRealtimeClientError } from "@/lib/client-error-log.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 
+import { isRegionalGatewayMode } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getClientIpFromNodeHeaders } from "@llmgateway/shared/client-ip";
@@ -267,7 +268,7 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 		let upgraded = false;
 		void (async () => {
 			const url = new URL(req.url ?? "/", "http://localhost");
-			if (url.pathname !== "/v1/realtime") {
+			if (isRegionalGatewayMode() || url.pathname !== "/v1/realtime") {
 				writeHttpError(socket, 404, "not_found", "Unknown WebSocket path");
 				return;
 			}

@@ -1,4 +1,4 @@
-import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { isRegionalGatewayMode } from "@/lib/eu-mode.js";
 
 import {
 	CONTENT_FILTER_CSAM_CATEGORY,
@@ -58,7 +58,7 @@ export async function resolveLowTrustImageGate(
 	now: Date = new Date(),
 ): Promise<LowTrustImageGate | null> {
 	if (
-		isEuGatewayMode() ||
+		isRegionalGatewayMode() ||
 		(!request.hasImageInput && !request.generatesImages)
 	) {
 		return null;

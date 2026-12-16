@@ -1,4 +1,4 @@
-import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { isRegionalGatewayMode } from "@/lib/eu-mode.js";
 import { loadOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
@@ -235,8 +235,7 @@ export interface ReviewChildSafetyOptions {
  * graceful shutdown; a failure is logged and never affects the response.
  */
 export function reviewChildSafetyHit(options: ReviewChildSafetyOptions): void {
-	// The EU gateway runs no OpenAI moderation and writes no case data.
-	if (isEuGatewayMode()) {
+	if (isRegionalGatewayMode()) {
 		return;
 	}
 	const settings = normalizeChildSafetyReviewSettings(

@@ -6,6 +6,7 @@ import {
 	fetchSafeUserUrl,
 } from "@llmgateway/shared/url-safety-node";
 
+import { isUsOnlyGatewayMode } from "./eu-residency.js";
 import { fetchNoRedirect } from "./fetch-no-redirect.js";
 import { imageFormatFromBase64, imageMimeType } from "./image-format.js";
 import { parseDataUrl } from "./parse-data-url.js";
@@ -220,6 +221,11 @@ export async function processImageUrl(
 			data: base64Data,
 			mimeType,
 		};
+	}
+	if (isUsOnlyGatewayMode()) {
+		throw new RequestError(
+			"Remote image downloads are unavailable in US-only mode",
+		);
 	}
 
 	// Validate HTTPS URLs only in production environment

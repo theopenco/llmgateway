@@ -6,9 +6,10 @@ import {
 } from "@llmgateway/models";
 
 import { getProviderDefaultBaseUrl } from "./provider-default-base-urls.js";
+import { assertUsGatewayConfig } from "./us-residency.js";
 
 /** Values `GATEWAY_REGION` accepts; unset means "us". */
-export const GATEWAY_REGIONS = ["us", "eu"] as const;
+export const GATEWAY_REGIONS = ["us", "eu", "us-only"] as const;
 
 export type GatewayRegion = (typeof GATEWAY_REGIONS)[number];
 
@@ -17,9 +18,17 @@ export function isEuGatewayMode(): boolean {
 	return process.env.GATEWAY_REGION === "eu";
 }
 
-/** Value for `log.gateway_region`: "eu" in EU mode, null otherwise. */
-export function getLogGatewayRegion(): GatewayRegion | null {
-	return isEuGatewayMode() ? "eu" : null;
+export function isUsOnlyGatewayMode(): boolean {
+	return process.env.GATEWAY_REGION === "us-only";
+}
+
+export function isRegionalGatewayMode(): boolean {
+	return isEuGatewayMode() || isUsOnlyGatewayMode();
+}
+
+/** An explicit inference boundary, never the legacy unrestricted `us` mode. */
+export function getLogGatewayRegion(): "eu" | "us" | null {
+	return isEuGatewayMode() ? "eu" : isUsOnlyGatewayMode() ? "us" : null;
 }
 
 /** An upstream target outside the EU was about to be called in EU mode. */
@@ -267,8 +276,7 @@ export function assertEuResidentUpstreamUrl(
 }
 
 /**
- * Startup check: `GATEWAY_REGION` must be a known value, and in EU mode the
- * Vertex region and Bedrock base URL / profile env vars, when set, must be EU.
+ * Reject unknown regions and incompatible provider overrides at startup.
  */
 export function assertGatewayRegionConfig(
 	env: NodeJS.ProcessEnv = process.env,
@@ -282,6 +290,10 @@ export function assertGatewayRegionConfig(
 		throw new Error(
 			`GATEWAY_REGION must be one of ${GATEWAY_REGIONS.join(", ")} (got "${region}")`,
 		);
+	}
+	if (region === "us-only") {
+		assertUsGatewayConfig(env);
+		return;
 	}
 	if (region !== "eu") {
 		return;

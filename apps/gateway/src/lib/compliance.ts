@@ -1,6 +1,6 @@
 import { HTTPException } from "hono/http-exception";
 
-import { isEuGatewayMode } from "@llmgateway/actions";
+import { isRegionalGatewayMode } from "@llmgateway/actions";
 import { getEffectiveProviders } from "@llmgateway/db";
 import { logViolation } from "@llmgateway/guardrails";
 import { logger, toError } from "@llmgateway/logger";
@@ -59,8 +59,7 @@ export function getEffectiveRetentionLevel(
 	organization: OrganizationLike | null | undefined,
 	apiKey?: CompliancePolicySource | null,
 ): "retain" | "none" {
-	// EU mode never stores content.
-	if (isEuGatewayMode()) {
+	if (isRegionalGatewayMode()) {
 		return "none";
 	}
 	return isZeroDataRetentionEnabled(organization, apiKey)

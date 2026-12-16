@@ -8,9 +8,10 @@ import {
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
 import {
-	filterEuResidentCandidates,
-	isEuGatewayMode,
-	isEuResidentCandidate,
+	filterResidentCandidates,
+	isRegionalGatewayMode,
+	isUsOnlyGatewayMode,
+	isResidentCandidate,
 } from "@/lib/eu-mode.js";
 import {
 	filterAccessibleModels,
@@ -473,6 +474,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 		// materialized row is authoritative for its provider/model pair, so a
 		// pair taken out of service drops its static mapping too.
 		const airsidePairs = await listAirsidePairs();
+		const usOnly = isUsOnlyGatewayMode();
 		const airsideDefinitions = airsidePairs.listings.map(
 			(listed) => airsideListingToModelDefinition(listed).modelInfo,
 		);
@@ -502,6 +504,9 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 		for (const airsideModel of airsideDefinitions) {
 			const existingIndex = modelIndexById.get(airsideModel.id);
 			if (existingIndex === undefined) {
+				if (usOnly) {
+					continue;
+				}
 				modelIndexById.set(airsideModel.id, allCatalogueModels.length);
 				allCatalogueModels.push(airsideModel);
 				continue;
@@ -514,7 +519,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 					...existing.providers.filter(
 						(provider) => provider.providerId !== airsideMapping.providerId,
 					),
-					airsideMapping,
+					...(usOnly ? [] : [airsideMapping]),
 				],
 			} as ModelDefinition;
 		}
@@ -530,14 +535,13 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 				}))
 			: allCatalogueModels;
 
-		// EU mode lists only mappings with an EU-resident deployment (their
-		// non-EU regions are dropped in serializeProviderMapping).
-		const regionFilteredModels = isEuGatewayMode()
+		// Drop ineligible deployments from the directory as well as routing.
+		const regionFilteredModels = isRegionalGatewayMode()
 			? trainingFilteredModels.map((model: ModelDefinition) => ({
 					...model,
 					providers: model.providers.filter((provider) =>
 						expandProviderRegions(provider).some((mapping) =>
-							isEuResidentCandidate(mapping),
+							isResidentCandidate(mapping),
 						),
 					),
 				}))
@@ -869,9 +873,8 @@ function serializeProviderMapping(
 			description: tier.description,
 		}));
 	const allExpanded = expandProviderRegions(provider);
-	const regions = filterEuResidentCandidates(allExpanded.slice(1));
-	// EU mode: only EU-resident deployments (the region-less root never is).
-	const expanded = filterEuResidentCandidates(allExpanded);
+	const regions = filterResidentCandidates(allExpanded.slice(1));
+	const expanded = filterResidentCandidates(allExpanded);
 
 	return {
 		providerId: provider.providerId,

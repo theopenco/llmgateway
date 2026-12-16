@@ -1,4 +1,8 @@
-import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import {
+	isClusterLocalHost,
+	isRegionalGatewayMode,
+	isUsOnlyGatewayMode,
+} from "@/lib/eu-mode.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { logger } from "@llmgateway/logger";
@@ -52,6 +56,17 @@ interface InternalClassifyResponse {
 
 export function getInternalContentFilterUrl(): string | null {
 	const baseUrl = process.env.LLM_CONTENT_FILTER_INTERNAL_URL?.trim();
+	if (baseUrl && isUsOnlyGatewayMode()) {
+		const url = new URL(baseUrl);
+		if (
+			(url.protocol !== "http:" && url.protocol !== "https:") ||
+			!isClusterLocalHost(url.hostname)
+		) {
+			throw new Error(
+				"US-only content filtering requires an in-cluster service",
+			);
+		}
+	}
 	return baseUrl ? baseUrl.replace(/\/+$/, "") : null;
 }
 
@@ -311,9 +326,9 @@ export async function checkInternalContentFilter(
 	const flagged = results.some((result) => result.flagged === true);
 	// The raw verdicts (tags, score, reasons, fingerprint) ride along on the
 	// stored response so reviewers see what fired, not just the block
-	// decision; the admin classifier export reads them from there. EU mode
+	// decision; the admin classifier export reads them from there. Regional mode
 	// keeps the verdict only: no prompt fingerprint or minhash leaves the EU.
-	const euMode = isEuGatewayMode();
+	const regional = isRegionalGatewayMode();
 	const responses: ModerationApiPayload[] = [
 		{
 			model: INTERNAL_CLASSIFIER_MODEL,
@@ -321,7 +336,7 @@ export async function checkInternalContentFilter(
 				const { tags, block, score, reasons } = succeeded[index];
 				return {
 					...result,
-					...(euMode ? { tags, block, score, reasons } : succeeded[index]),
+					...(regional ? { tags, block, score, reasons } : succeeded[index]),
 				};
 			}),
 		},

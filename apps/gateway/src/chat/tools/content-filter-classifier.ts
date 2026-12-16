@@ -1,5 +1,5 @@
 import { isProviderIdCompliant } from "@/lib/compliance.js";
-import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { isRegionalGatewayMode } from "@/lib/eu-mode.js";
 
 import { logger, toError } from "@llmgateway/logger";
 
@@ -51,15 +51,13 @@ const CONTENT_FILTER_CLASSIFIER_PROVIDERS: Record<
 };
 
 /**
- * Whether the organization's compliance policy lets this classifier run. EU
- * mode allows only the internal classifier, which also stops image
- * delegation to OpenAI.
+ * Regional gateways permit only their local classifier, never delegation.
  */
 export function isContentFilterClassifierCompliant(
 	classifier: ContentFilterClassifier,
 	compliancePolicy: ProviderCompliancePolicy | undefined,
 ): boolean {
-	if (isEuGatewayMode()) {
+	if (isRegionalGatewayMode()) {
 		return classifier === "internal";
 	}
 	const provider = CONTENT_FILTER_CLASSIFIER_PROVIDERS[classifier];

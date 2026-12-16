@@ -1,5 +1,6 @@
 import { raceClientAbort } from "@/lib/client-abort.js";
 
+import { isUsOnlyGatewayMode } from "@llmgateway/actions";
 import { logger } from "@llmgateway/logger";
 import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
 import {
@@ -32,6 +33,9 @@ const RETRY_DELAY_MS = 1000;
 async function fetchImageWithRetry(
 	url: string,
 ): Promise<{ contentType: string; base64: string } | null> {
+	if (isUsOnlyGatewayMode()) {
+		return null;
+	}
 	let urlValidated = false;
 	for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
 		const controller = new AbortController();

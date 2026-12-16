@@ -1,5 +1,5 @@
 import { confirmMemberProjectAccess } from "@/lib/cached-queries.js";
-import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { isRegionalGatewayMode } from "@/lib/eu-mode.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { UnifiedFinishReason } from "@llmgateway/db";
@@ -28,7 +28,7 @@ export interface PreparedSharedSession {
 
 /**
  * The project's shared-session settings when they apply to this key. Zero
- * data retention and the EU gateway never store content, so both switch the
+ * data retention and regional gateways never store content, so both switch the
  * feature off.
  */
 export function resolveSharedSessionsAccess(
@@ -39,7 +39,7 @@ export function resolveSharedSessionsAccess(
 	return getSharedSessionsAccess({
 		...input,
 		contentStorageForbidden:
-			input.zeroDataRetentionEnabled || isEuGatewayMode(),
+			input.zeroDataRetentionEnabled || isRegionalGatewayMode(),
 	});
 }
 

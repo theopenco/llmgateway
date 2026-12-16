@@ -24,7 +24,7 @@ vi.mock("@/lib/eu-mode.js", async (importOriginal) => {
 	const actual = await importOriginal<typeof EuMode>();
 	return {
 		...actual,
-		isEuResidentCandidate: (mapping: {
+		isResidentCandidate: (mapping: {
 			providerId: string;
 			region?: string | null;
 		}) =>

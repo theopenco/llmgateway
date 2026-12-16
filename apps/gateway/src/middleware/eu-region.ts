@@ -1,45 +1,68 @@
 import {
-	EU_DATA_REGION_HEADER,
+	DATA_REGION_HEADER,
 	endpointNotAvailableInRegionError,
-	isEuGatewayMode,
+	getLogGatewayRegion,
 	isEuUnavailableRoute,
 } from "@/lib/eu-mode.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type { MiddlewareHandler } from "hono";
 
-/** Sets the header in place, or returns a copy when the headers are immutable. */
-function withDataRegionHeader(res: Response): Response | undefined {
-	if (res.headers.get(EU_DATA_REGION_HEADER) === "eu") {
+// Only stateless adapters that re-enter chat and non-inference reads. New
+// routes, uploads, stored state, RPC and asynchronous work fail closed.
+const usOnlyRoutes = new Set([
+	"GET /",
+	"GET /livez",
+	"GET /health/deep",
+	"GET /json",
+	"GET /openapi.json",
+	"GET /docs",
+	"GET /robots.txt",
+	"GET /.well-known/security.txt",
+	"GET /v1/key",
+	"GET /v1/credits",
+	"GET /v1/models",
+	"POST /v1/chat/completions",
+	"POST /v1/messages",
+	"POST /v1/responses",
+	...[1, 2, 3, 4].map((version) => `POST /v${version}/ai/language-model`),
+]);
+
+function withDataRegionHeader(
+	res: Response,
+	region: string,
+): Response | undefined {
+	if (res.headers.get(DATA_REGION_HEADER) === region) {
 		return undefined;
 	}
 	try {
-		res.headers.set(EU_DATA_REGION_HEADER, "eu");
+		res.headers.set(DATA_REGION_HEADER, region);
 		return undefined;
 	} catch {
 		const copy = new Response(res.body, res);
-		copy.headers.set(EU_DATA_REGION_HEADER, "eu");
+		copy.headers.set(DATA_REGION_HEADER, region);
 		return copy;
 	}
 }
 
-/**
- * EU mode: tag every response with `x-llmgateway-data-region: eu` and answer
- * routes that store content in the US with 404. No-op outside EU mode.
- */
-export const euRegionMiddleware: MiddlewareHandler<ServerTypes> = async (
+export const regionMiddleware: MiddlewareHandler<ServerTypes> = async (
 	c,
 	next,
 ) => {
-	if (!isEuGatewayMode()) {
+	const region = getLogGatewayRegion();
+	if (!region) {
 		return await next();
 	}
-	c.header(EU_DATA_REGION_HEADER, "eu");
-	if (isEuUnavailableRoute(c.req.path)) {
+	c.header(DATA_REGION_HEADER, region);
+	const unavailable =
+		region === "eu"
+			? isEuUnavailableRoute(c.req.path)
+			: !usOnlyRoutes.has(`${c.req.method} ${c.req.path}`);
+	if (unavailable) {
 		throw endpointNotAvailableInRegionError();
 	}
 	await next();
-	const copy = withDataRegionHeader(c.res);
+	const copy = withDataRegionHeader(c.res, region);
 	if (copy) {
 		c.res = copy;
 	}

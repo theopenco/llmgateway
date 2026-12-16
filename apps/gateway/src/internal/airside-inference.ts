@@ -34,7 +34,7 @@ import {
 	isZeroDataRetentionEnabled,
 } from "@/lib/compliance.js";
 import {
-	assertEuResidentCandidate,
+	assertResidentCandidate,
 	isEuGatewayMode,
 	modelNotAvailableInRegionError,
 } from "@/lib/eu-mode.js";
@@ -411,7 +411,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		region: target.region ?? undefined,
 		streaming: target.streaming,
 	};
-	assertEuResidentCandidate(target.modelName, mapping);
+	assertResidentCandidate(target.modelName, mapping);
 	// Checked before the nonce is reserved, so a refusal never consumes it. The
 	// body is forwarded as is, so its Bedrock model (profile prefix) counts too.
 	if (

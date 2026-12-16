@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { isRegionalGatewayMode } from "@/lib/eu-mode.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { getProviderHeaders } from "@llmgateway/actions";
@@ -560,8 +560,7 @@ function createFailedOpenAIContentFilterResult(
  * OpenAI credential skip the tiered filter instead of failing open per request.
  */
 export async function hasOpenAIContentFilterCredential(): Promise<boolean> {
-	// EU mode: OpenAI moderation runs outside the EU.
-	if (isEuGatewayMode()) {
+	if (isRegionalGatewayMode()) {
 		return false;
 	}
 	return await hasContentFilterCredential("openai");
@@ -937,9 +936,8 @@ export async function checkOpenAIContentFilter(
 		scope?: ContentFilterInternalScope;
 	},
 ): Promise<OpenAIContentFilterCheckResult> {
-	// Last line of defence: request content never leaves the EU.
-	if (isEuGatewayMode()) {
-		logger.error("OpenAI content filter refused in EU mode", {
+	if (isRegionalGatewayMode()) {
+		logger.error("OpenAI content filter refused in regional mode", {
 			requestId: context.requestId,
 		});
 		return createFailedOpenAIContentFilterResult();

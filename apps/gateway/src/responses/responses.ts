@@ -22,6 +22,7 @@ import {
 	loadEndUserWallet,
 } from "@/lib/end-user-session.js";
 import { CodedHTTPException } from "@/lib/error-response.js";
+import { isUsOnlyGatewayMode } from "@/lib/eu-mode.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
@@ -448,6 +449,15 @@ responses.post("/", async (c) => {
 	// SDK state is wallet-scoped; Responses storage is project-scoped.
 	const shouldStore = req.store !== false && !authResult.apiKey.endUserSession;
 	req.store = shouldStore;
+	if (
+		isUsOnlyGatewayMode() &&
+		(shouldStore || req.background || req.conversation)
+	) {
+		return invalidQuery(
+			c,
+			"US-only mode requires stateless Responses. Set store to false and omit background and conversation.",
+		);
+	}
 	if (zeroDataRetentionEnabled && shouldStore) {
 		return c.json(
 			{
@@ -505,6 +515,12 @@ responses.post("/", async (c) => {
 				item.type === "item_reference",
 		)
 	) {
+		if (isUsOnlyGatewayMode()) {
+			return invalidQuery(
+				c,
+				"Stored response history is unavailable in US-only mode.",
+			);
+		}
 		assertResponsesHistoryAccess(authResult.apiKey);
 		await getAuthenticatedReadAccess(c);
 	}

@@ -59,7 +59,7 @@ The selector only offers countries that are referenced by a catalogue provider o
 
 The country filter composes with the certification and data-policy requirements above — a provider must satisfy all active requirements to be allowed.
 
-A provider's headquarters is not where its models run: a provider headquartered in one country can serve a model from data centers in another. To keep inference in EU regions, send requests to the [EU endpoint](/features/eu-endpoint) instead.
+A provider's headquarters is not where its models run: a provider headquartered in one country can serve a model from data centers in another. For an inference boundary, use the [EU endpoint](/features/eu-endpoint) or configure [US-only inference](/features/routing#us-only-inference) on a dedicated self-hosted gateway. The default gateway is not US-only.
 
 ## Provider & model restrictions
 

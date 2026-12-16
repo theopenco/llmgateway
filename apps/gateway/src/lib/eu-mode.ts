@@ -1,5 +1,8 @@
 import {
 	isEuGatewayMode,
+	isRegionalGatewayMode,
+	isUsOnlyGatewayMode,
+	isUsInferenceDeployment,
 	isEuGcpRegion,
 	getLogGatewayRegion,
 	isEuBedrockModelPrefix,
@@ -17,9 +20,14 @@ import { CodedHTTPException } from "./error-response.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 
-export { isEuGatewayMode, getLogGatewayRegion };
+export {
+	isEuGatewayMode,
+	isRegionalGatewayMode,
+	isUsOnlyGatewayMode,
+	getLogGatewayRegion,
+};
 
-export const EU_DATA_REGION_HEADER = "x-llmgateway-data-region";
+export const DATA_REGION_HEADER = "x-llmgateway-data-region";
 
 /** Routes that store content or job state in the US and are off in EU mode. */
 const EU_UNAVAILABLE_ROUTE_PREFIXES = [
@@ -38,8 +46,9 @@ export function isEuUnavailableRoute(path: string): boolean {
 	);
 }
 
-export interface EuProviderKeyLike {
+export interface RegionalProviderKey {
 	provider: string;
+	region?: string | null;
 	managed?: boolean | null;
 	baseUrl?: string | null;
 	/** A managed credential's settings; `baseUrl` overrides the upstream host. */
@@ -63,7 +72,7 @@ const VERTEX_REGION_OPTION: Record<string, keyof ProviderKeyOptions> = {
  * location depends on an unrecorded workspace scope (Alibaba, see
  * `getCredentialInferenceLocation`) and unclassified providers are denied.
  */
-export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
+export function isEuCompliantProviderKey(key: RegionalProviderKey): boolean {
 	if (key.provider === "custom" || key.baseUrl) {
 		return false;
 	}
@@ -99,31 +108,45 @@ export function isEuCompliantProviderKey(key: EuProviderKeyLike): boolean {
 	return true;
 }
 
-/**
- * Key filter for every provider-key lookup: in EU mode, organization keys
- * that could run inference outside the EU are dropped, and so are managed
- * credentials whose base URL is not an EU host.
- */
-export function isEuResidentProviderKey(key: EuProviderKeyLike): boolean {
-	if (!isEuGatewayMode()) {
-		return true;
-	}
+export function isResidentProviderKey(key: RegionalProviderKey): boolean {
 	if (key.managed) {
-		return isEuResidentManagedKey(key);
+		return isResidentManagedKey(key);
 	}
-	return isEuCompliantProviderKey(key);
+	if (isUsOnlyGatewayMode()) {
+		const options = key.options;
+		const region =
+			key.provider === "aws-bedrock"
+				? options?.aws_bedrock_region
+				: options?.aws_mantle_region;
+		const prefix = options?.aws_bedrock_region_prefix;
+		return (
+			!key.baseUrl &&
+			!key.config?.baseUrl &&
+			!options?.env_config &&
+			isUsInferenceDeployment(key.provider, region) &&
+			(prefix === undefined || prefix === (region === "us" ? "us." : ""))
+		);
+	}
+	return !isEuGatewayMode() || isEuCompliantProviderKey(key);
 }
 
-/**
- * Whether a platform-managed credential may serve EU mode. A base URL override
- * (`config.baseUrl` or the key's own) replaces the region's host, so it must
- * be an EU host; otherwise the endpoint follows the mapping region and the
- * endpoint gate checks it. Selecting a non-EU one would fail the request at
- * that gate instead of falling through to a sibling credential.
- */
-export function isEuResidentManagedKey(
-	key: Pick<EuProviderKeyLike, "baseUrl" | "config">,
-): boolean {
+/** Unscoped platform credentials follow the elected deployment. */
+export function isResidentManagedKey(key: RegionalProviderKey): boolean {
+	if (isUsOnlyGatewayMode()) {
+		const configured = key.config?.region;
+		return (
+			!key.config?.baseUrl &&
+			!key.baseUrl &&
+			(key.provider === "aws-bedrock" || key.provider === "aws-mantle") &&
+			(key.region === null ||
+				key.region === undefined ||
+				isUsInferenceDeployment(key.provider, key.region)) &&
+			(!configured ||
+				(key.provider === "aws-bedrock"
+					? configured === "us."
+					: isUsInferenceDeployment(key.provider, configured)))
+		);
+	}
 	if (!isEuGatewayMode()) {
 		return true;
 	}
@@ -131,74 +154,77 @@ export function isEuResidentManagedKey(
 	return !baseUrl || isEuResidentUpstreamUrl(baseUrl);
 }
 
-export interface EuCandidateMapping {
+export interface RegionalCandidateMapping {
 	providerId: string;
 	region?: string | null;
 	customProviderName?: string;
 }
 
-/**
- * Whether a routing candidate runs in the EU (always true outside EU mode).
- * Custom providers are denied; with a key, the key must be EU-compliant too.
- */
-export function isEuResidentCandidate(
-	mapping: EuCandidateMapping,
-	providerKey?: EuProviderKeyLike,
+export function isResidentCandidate(
+	mapping: RegionalCandidateMapping,
+	providerKey?: RegionalProviderKey,
 ): boolean {
-	if (!isEuGatewayMode()) {
+	if (!isRegionalGatewayMode()) {
 		return true;
 	}
 	if (mapping.providerId === "custom" || mapping.customProviderName) {
 		return false;
 	}
-	if (!isEuEligibleMapping(mapping)) {
-		return false;
-	}
-	return providerKey ? isEuResidentProviderKey(providerKey) : true;
+	const eligible = isUsOnlyGatewayMode()
+		? isUsInferenceDeployment(mapping.providerId, mapping.region)
+		: isEuEligibleMapping(mapping);
+	return (
+		eligible &&
+		(!providerKey ||
+			(providerKey.provider === mapping.providerId &&
+				isResidentProviderKey(providerKey)))
+	);
 }
 
-/** Keeps only EU-resident candidates in EU mode; identity otherwise. */
-export function filterEuResidentCandidates<T extends EuCandidateMapping>(
+export function filterResidentCandidates<T extends RegionalCandidateMapping>(
 	mappings: T[],
 ): T[] {
-	if (!isEuGatewayMode()) {
+	if (!isRegionalGatewayMode()) {
 		return mappings;
 	}
-	return mappings.filter((mapping) => isEuResidentCandidate(mapping));
+	return mappings.filter((mapping) => isResidentCandidate(mapping));
 }
 
 export function modelNotAvailableInRegionError(
 	model: string,
 ): CodedHTTPException {
 	return new CodedHTTPException(400, {
-		message: `Model "${model}" has no EU-hosted deployment available on eu.llmgateway.io`,
+		message: isUsOnlyGatewayMode()
+			? `Model "${model}" has no eligible US deployment on this gateway`
+			: `Model "${model}" has no EU-hosted deployment available on eu.llmgateway.io`,
 		code: "model_not_available_in_region",
 	});
 }
 
-/** Throws `model_not_available_in_region` unless the candidate is EU-resident. */
-export function assertEuResidentCandidate(
+export function assertResidentCandidate(
 	model: string,
-	mapping: EuCandidateMapping,
-	providerKey?: EuProviderKeyLike,
+	mapping: RegionalCandidateMapping,
+	providerKey?: RegionalProviderKey,
 ): void {
-	if (!isEuResidentCandidate(mapping, providerKey)) {
+	if (!isResidentCandidate(mapping, providerKey)) {
 		throw modelNotAvailableInRegionError(model);
 	}
 }
 
 export function endpointNotAvailableInRegionError(): CodedHTTPException {
 	return new CodedHTTPException(404, {
-		message: "This endpoint is not available on eu.llmgateway.io",
+		message: isUsOnlyGatewayMode()
+			? "This endpoint is not available in US-only mode"
+			: "This endpoint is not available on eu.llmgateway.io",
 		code: "endpoint_not_available_in_region",
 	});
 }
 
-/** The gateway-run web search tool calls search engines outside the EU. */
 export function webSearchNotAvailableInRegionError(): CodedHTTPException {
 	return new CodedHTTPException(400, {
-		message:
-			"Gateway-run web search is not available on eu.llmgateway.io. Remove the web_search tool or choose a model with native web search.",
+		message: isUsOnlyGatewayMode()
+			? "Web search is unavailable in US-only mode."
+			: "Gateway-run web search is not available on eu.llmgateway.io. Remove the web_search tool or choose a model with native web search.",
 		code: "endpoint_not_available_in_region",
 	});
 }
@@ -228,10 +254,6 @@ const CONTENT_FILTER_ON_VALUES = new Set(["monitor", "enabled"]);
 /**
  * Whether a host names an in-cluster Kubernetes service: a bare service name
  * or a `*.svc` / `*.svc.cluster.local` name. Public hosts and IPs are not.
- */
-/**
- * Whether a host names an in-cluster Kubernetes service: a bare service name
- * or a `*.svc` / `*.svc.cluster.local` name. Public hosts and IPs are not.
  * An absolute name (trailing dot) skips the pod's DNS search domains, so it
  * must be fully cluster-qualified: `ws.` would resolve on the public internet.
  */
@@ -251,28 +273,22 @@ export function isClusterLocalHost(host: string): boolean {
 	return name.endsWith(".svc") || name.endsWith(".svc.cluster.local");
 }
 
-/**
- * EU startup check: both Redis instances must be configured explicitly (and
- * not on localhost outside test and development, where a default would hide a
- * missing EU instance). The content filter may only use the self-hosted
- * classifier: the env filter is off or `internal`, and the classifier the
- * admin `content_filter_eu` setting relies on must be an in-cluster service.
- * Throws so startup logs the error and exits.
- */
-export function assertEuGatewayInfraConfig(
+/** Require explicit regional Redis instances and a cluster-local classifier. */
+export function assertRegionalGatewayInfraConfig(
 	env: NodeJS.ProcessEnv = process.env,
 ): void {
-	if (env.GATEWAY_REGION !== "eu") {
+	if (env.GATEWAY_REGION !== "eu" && env.GATEWAY_REGION !== "us-only") {
 		return;
 	}
+	const region = env.GATEWAY_REGION === "eu" ? "EU" : "US-only";
 	const allowLocal = env.NODE_ENV === "test" || env.NODE_ENV === "development";
 	for (const name of ["REDIS_HOST", "STORAGE_REDIS_HOST"] as const) {
 		const host = env[name]?.trim();
 		if (!host) {
-			throw new Error(`${name} must be set in EU mode`);
+			throw new Error(`${name} must be set in ${region} mode`);
 		}
 		if (!allowLocal && LOCAL_REDIS_HOSTS.has(host.toLowerCase())) {
-			throw new Error(`${name} must not point at localhost in EU mode`);
+			throw new Error(`${name} must not point at localhost in ${region} mode`);
 		}
 	}
 	// Compared verbatim, as `getContentFilterMode`/`getContentFilterMethod` read
@@ -281,7 +297,7 @@ export function assertEuGatewayInfraConfig(
 	const method = env.LLM_CONTENT_FILTER_METHOD ?? "";
 	if (method !== "" && method !== "internal") {
 		throw new Error(
-			`LLM_CONTENT_FILTER_METHOD must be unset or "internal" in EU mode (got "${method}")`,
+			`LLM_CONTENT_FILTER_METHOD must be unset or "internal" in ${region} mode (got "${method}")`,
 		);
 	}
 	if (
@@ -289,7 +305,7 @@ export function assertEuGatewayInfraConfig(
 		!(CONTENT_FILTER_ON_VALUES.has(mode) && method === "internal")
 	) {
 		throw new Error(
-			`LLM_CONTENT_FILTER_MODE must be unset or "off" in EU mode, or "monitor"/"enabled" with LLM_CONTENT_FILTER_METHOD=internal (got "${mode}")`,
+			`LLM_CONTENT_FILTER_MODE must be unset or "off" in ${region} mode, or "monitor"/"enabled" with LLM_CONTENT_FILTER_METHOD=internal (got "${mode}")`,
 		);
 	}
 	if (allowLocal) {
@@ -297,7 +313,9 @@ export function assertEuGatewayInfraConfig(
 	}
 	const internalUrl = env.LLM_CONTENT_FILTER_INTERNAL_URL?.trim();
 	if (!internalUrl) {
-		throw new Error("LLM_CONTENT_FILTER_INTERNAL_URL must be set in EU mode");
+		throw new Error(
+			`LLM_CONTENT_FILTER_INTERNAL_URL must be set in ${region} mode`,
+		);
 	}
 	let parsed: URL;
 	try {
@@ -310,7 +328,7 @@ export function assertEuGatewayInfraConfig(
 		!isClusterLocalHost(parsed.hostname)
 	) {
 		throw new Error(
-			`LLM_CONTENT_FILTER_INTERNAL_URL must point at an in-cluster service in EU mode (got host "${parsed.hostname}")`,
+			`LLM_CONTENT_FILTER_INTERNAL_URL must point at an in-cluster service in ${region} mode (got host "${parsed.hostname}")`,
 		);
 	}
 }

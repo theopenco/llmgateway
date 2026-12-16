@@ -6,6 +6,9 @@ import { getTenantUpstreamDispatcher } from "@/lib/upstream-dispatcher.js";
 
 import {
 	assertEuResidentUpstreamUrl,
+	assertUsUpstreamRequest,
+	isUsOnlyGatewayMode,
+	UsResidencyError,
 	fetchNoRedirect,
 	RedirectError,
 } from "@llmgateway/actions";
@@ -24,9 +27,14 @@ export async function fetchProvider(
 	init?: RequestInit,
 	tenantBaseUrl?: string | null,
 ): Promise<Response> {
-	// EU mode: never reach a non-EU deployment, whichever route built the URL
-	// or the Bedrock model in the body.
-	assertEuResidentUpstreamUrl(input, init?.body);
+	if (isUsOnlyGatewayMode()) {
+		if (tenantBaseUrl || init?.method !== "POST") {
+			throw new UsResidencyError();
+		}
+		assertUsUpstreamRequest(input, init.body);
+	} else {
+		assertEuResidentUpstreamUrl(input, init?.body);
+	}
 	const requestInit =
 		tenantBaseUrl && isProviderUrlGuardEnabled()
 			? ({
@@ -108,6 +116,9 @@ export async function fetchProviderIssuedUrl(
 	url: string,
 	init?: RequestInit,
 ): Promise<Response> {
+	if (isUsOnlyGatewayMode()) {
+		throw new UsResidencyError();
+	}
 	if (!isProviderUrlGuardEnabled()) {
 		return await fetchNoRedirect(url, init);
 	}

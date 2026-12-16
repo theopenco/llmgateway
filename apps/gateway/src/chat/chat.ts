@@ -89,10 +89,11 @@ import {
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
 import {
-	assertEuResidentCandidate,
-	filterEuResidentCandidates,
-	isEuGatewayMode,
-	isEuResidentCandidate,
+	assertResidentCandidate,
+	filterResidentCandidates,
+	isRegionalGatewayMode,
+	isUsOnlyGatewayMode,
+	isResidentCandidate,
 	modelNotAvailableInRegionError,
 	webSearchNotAvailableInRegionError,
 } from "@/lib/eu-mode.js";
@@ -251,6 +252,7 @@ import {
 	billedServerToolUseCount,
 	mappingSupportsToolChoice,
 	EuResidencyError,
+	UsResidencyError,
 } from "@llmgateway/actions";
 import {
 	generateCacheKey,
@@ -904,14 +906,12 @@ function resolveExplicitRegionFromProviderKey(
 
 /**
  * Every routing candidate list starts here: expands regional variants and, in
- * EU mode, keeps only EU-resident ones (identity outside EU mode).
+ * regional mode, keeps only deployments inside the inference boundary.
  */
 function expandAllProviderRegions(
 	mappings: ProviderModelMapping[],
 ): ProviderModelMapping[] {
-	return filterEuResidentCandidates(
-		expandAllCatalogueProviderRegions(mappings),
-	);
+	return filterResidentCandidates(expandAllCatalogueProviderRegions(mappings));
 }
 
 /**
@@ -993,7 +993,7 @@ function filterEligibleModelProviders(
 	effortDemoted?: ProviderModelMapping[],
 ): ProviderModelMapping[] {
 	const eligible = availableModelProviders.filter((provider) => {
-		if (!isEuResidentCandidate(provider)) {
+		if (!isResidentCandidate(provider)) {
 			if (filteredOut) {
 				recordFilteredProvider(filteredOut, provider.providerId, [
 					exclusionReason("data_region"),
@@ -2829,7 +2829,7 @@ chat.openapi(completions, async (c) => {
 			(p) => p.region === requestedRegion,
 		);
 		if (regionProviders.length === 0) {
-			if (isEuGatewayMode()) {
+			if (isRegionalGatewayMode()) {
 				throw modelNotAvailableInRegionError(requestedModel);
 			}
 			throw new HTTPException(400, {
@@ -2838,12 +2838,9 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	// EU mode: a model without any EU-resident deployment (or a custom
-	// provider), or an explicit provider without one, is rejected up front,
-	// never routed elsewhere. Auto and smart routing pick among EU-resident
-	// candidates further down.
+	// A non-resident pin must fail, not silently turn into a different route.
 	if (
-		isEuGatewayMode() &&
+		isRegionalGatewayMode() &&
 		modelInfoResult.modelInfo.id !== "auto" &&
 		modelInfoResult.modelInfo.id !== "smart" &&
 		(requestedProvider === "custom" ||
@@ -3652,6 +3649,33 @@ chat.openapi(completions, async (c) => {
 		chatPlanExpiresAt: organization.chatPlanExpiresAt,
 	};
 
+	if (isUsOnlyGatewayMode()) {
+		const unsupported =
+			anthropicSafeguards !== undefined ||
+			tools?.some((tool) => tool.type !== "function") ||
+			(messages as BaseMessage[]).some(
+				(message) =>
+					message.anthropic_native_blocks?.length ||
+					(Array.isArray(message.content) &&
+						message.content.some((part) => part.type !== "text")),
+			);
+		if (webSearchTool || cachedOnlyWebSearchTool || unsupported) {
+			const error =
+				webSearchTool || cachedOnlyWebSearchTool
+					? webSearchNotAvailableInRegionError()
+					: new HTTPException(400, {
+							message: "US-only mode supports text and function tools only.",
+						});
+			await logGatewayRejection({
+				message: error.message,
+				statusCode: 400,
+				statusText: "Bad Request",
+				cause: "endpoint_not_available_in_region",
+			});
+			throw error;
+		}
+	}
+
 	// Run guardrails check for enterprise organizations
 	let guardrailResult: Awaited<ReturnType<typeof checkGuardrails>> | undefined;
 	if (hasOrganizationEnterpriseFeature(organization, "guardrails")) {
@@ -4065,7 +4089,7 @@ chat.openapi(completions, async (c) => {
 
 		const customTarget = parseCustomDynamicRouteModelRef(evaluation.model);
 		if (customTarget) {
-			if (isEuGatewayMode()) {
+			if (isRegionalGatewayMode()) {
 				throw modelNotAvailableInRegionError(evaluation.model);
 			}
 			if (effectiveFreeModelsOnly) {
@@ -4560,6 +4584,9 @@ chat.openapi(completions, async (c) => {
 	const applyAirsidePricingMapping = (
 		mapping: ProviderModelMapping | undefined,
 	) => {
+		if (isUsOnlyGatewayMode() && mapping) {
+			throw modelNotAvailableInRegionError(requestedModel);
+		}
 		customPricingMapping = mapping;
 		if (!mapping) {
 			return;
@@ -5388,9 +5415,9 @@ chat.openapi(completions, async (c) => {
 			// compliance policy disallows that provider must not have its prompts
 			// sent there — same fail-closed rule as the model-backed content
 			// filter below. Routing then falls back to the cheapest candidate.
-			// EU mode never sends prompts to it (it runs outside the EU).
+			// The classifier has no regional guarantee.
 			classifierAllowed:
-				!isEuGatewayMode() &&
+				!isRegionalGatewayMode() &&
 				(!compliancePolicy ||
 					isProviderIdCompliant("typesafe", compliancePolicy)),
 			// The classifier is billed as credits before the credit check below
@@ -6458,9 +6485,8 @@ chat.openapi(completions, async (c) => {
 			iamFilteredModelProviders.length === 1 &&
 			expandedIamFilteredModelProviders.length === 1
 		) {
-			// In EU mode the raw entry may be a synthetic root whose only EU
-			// region survived expansion, so take the expanded candidate.
-			const singleCandidate = isEuGatewayMode()
+			// A synthetic root may have only one eligible regional deployment.
+			const singleCandidate = isRegionalGatewayMode()
 				? expandedIamFilteredModelProviders[0]
 				: iamFilteredModelProviders[0];
 			usedProvider = singleCandidate.providerId;
@@ -7191,6 +7217,7 @@ chat.openapi(completions, async (c) => {
 		findFinalProviderMapping(usedProvider, usedRegion);
 	if (usedProvider !== "custom") {
 		const airsideMapping = await resolveAirsidePricingMapping();
+
 		if (airsideResolution || airsideMapping) {
 			applyAirsidePricingMapping(airsideMapping);
 		}
@@ -8304,11 +8331,9 @@ chat.openapi(completions, async (c) => {
 		);
 	}
 
-	// EU mode: last check on the elected deployment and credential before the
-	// endpoint is resolved. Candidate lists are already EU-only; this keeps any
-	// path that bypassed them from reaching a non-EU deployment.
-	if (usedProvider && isEuGatewayMode()) {
-		assertEuResidentCandidate(
+	// Recheck the elected deployment and credential after all overrides.
+	if (usedProvider && isRegionalGatewayMode()) {
+		assertResidentCandidate(
 			requestedModel,
 			{ providerId: usedProvider, region: usedRegion, customProviderName },
 			providerKey,
@@ -8387,7 +8412,10 @@ chat.openapi(completions, async (c) => {
 			);
 		}
 	} catch (error) {
-		if (error instanceof EuResidencyError) {
+		if (
+			error instanceof EuResidencyError ||
+			error instanceof UsResidencyError
+		) {
 			throw modelNotAvailableInRegionError(requestedModel);
 		}
 		if (usedProvider === "llmgateway" && usedInternalModel !== "custom") {
@@ -8455,13 +8483,13 @@ chat.openapi(completions, async (c) => {
 		hasFunctionTools: tools?.some((tool) => tool.type === "function") === true,
 		zeroDataRetentionEnabled: zeroDataRetentionEnabled || sponsoredOnboarding,
 	});
-	// EU mode stores no content, so it never caches responses.
+	// Regional gateways never cache responses.
 	const cachingEnabled =
 		organization.devPlan !== "none" ||
 		noCache ||
 		zeroDataRetentionEnabled ||
 		sharedSessionsConfig !== null ||
-		isEuGatewayMode()
+		isRegionalGatewayMode()
 			? false
 			: projectCachingEnabled;
 
@@ -9302,7 +9330,7 @@ chat.openapi(completions, async (c) => {
 		usedMappingForSearch &&
 		usesGatewayWebSearch(usedMappingForSearch)
 	) {
-		if (isEuGatewayMode()) {
+		if (isRegionalGatewayMode()) {
 			throw webSearchNotAvailableInRegionError();
 		}
 		const engine = resolveGatewayWebSearchEngine(organization?.webSearchEngine);
@@ -9709,8 +9737,7 @@ chat.openapi(completions, async (c) => {
 		},
 		streamValue: boolean,
 	) {
-		// EU mode: a retry or fallback never leaves the EU.
-		assertEuResidentCandidate(requestedModel, providerMapping);
+		assertResidentCandidate(requestedModel, providerMapping);
 		// A retry moves to another credential or provider, which cannot verify
 		// the encrypted reasoning another account produced, so it goes without.
 		const replay = stripAccountBoundReasoning(

@@ -16,7 +16,7 @@ import { findProviderKeyRateLimits } from "./cached-queries.js";
 import {
 	getLogGatewayRegion,
 	getLogInferenceLocation,
-	isEuGatewayMode,
+	isRegionalGatewayMode,
 } from "./eu-mode.js";
 import { recordHopLog, recordUnpublishedHopLog } from "./hop-log.js";
 import { getLogErrorCategory } from "./log-error-category.js";
@@ -467,12 +467,11 @@ export async function insertLog(
 	// tool payloads never travel through Redis. Any omitted, null, or unresolved
 	// retention level is treated as non-retaining, since the worker no longer
 	// performs a fallback strip and this is the last chance to withhold payloads.
-	// EU mode never stores content, whatever the organization's setting.
-	const euMode = isEuGatewayMode();
-	if (euMode || options?.retentionLevel !== "retain") {
+	const regional = isRegionalGatewayMode();
+	if (regional || options?.retentionLevel !== "retain") {
 		logData = stripRetentionSensitiveLogFields(logData);
 	}
-	if (euMode) {
+	if (regional) {
 		logData.dataStorageCost = "0";
 	}
 	logData.gatewayRegion ??= getLogGatewayRegion();
@@ -490,9 +489,8 @@ export async function insertLog(
 		logData.internalErrorDetails = logData.errorDetails;
 		logData.errorDetails = redactErrorDetails(logData.errorDetails);
 	}
-	// EU mode: an upstream error body can echo the prompt, so both error
-	// fields keep only the status code.
-	if (euMode) {
+	// Upstream errors can echo the prompt. Keep only the status code.
+	if (regional) {
 		if (logData.errorDetails) {
 			logData.errorDetails = redactErrorDetails(logData.errorDetails);
 		}

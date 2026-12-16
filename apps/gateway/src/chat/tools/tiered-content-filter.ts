@@ -1,4 +1,4 @@
-import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { isRegionalGatewayMode } from "@/lib/eu-mode.js";
 import { getOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
 
 import {
@@ -169,9 +169,8 @@ export async function resolveTieredContentFilterPlan(
 	random: () => number = randomFloat,
 	imageRequest: ImageRequestKind = NO_IMAGE_REQUEST,
 ): Promise<TieredContentFilterPlan | null> {
-	// EU mode runs only the internal classifier in the EU cluster, whatever
-	// settings the caller passed.
-	const settings = isEuGatewayMode()
+	// Both regional boundaries require internal-only moderation.
+	const settings = isRegionalGatewayMode()
 		? toEuContentFilterSettings(storedSettings)
 		: storedSettings;
 	if (!settings.enabled) {

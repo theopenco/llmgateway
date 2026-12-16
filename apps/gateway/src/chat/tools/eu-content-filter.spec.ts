@@ -22,7 +22,7 @@ import { resolveTieredContentFilterPlan } from "./tiered-content-filter.js";
 
 import type { BaseMessage } from "@llmgateway/models";
 
-const INTERNAL_URL = "https://classifier.test";
+const INTERNAL_URL = "https://classifier.test.svc.cluster.local";
 const INTERNAL_ORIGIN = new URL(INTERNAL_URL).origin;
 const isInternal = (url: string): boolean =>
 	new URL(url).origin === INTERNAL_ORIGIN;
@@ -150,84 +150,98 @@ describe("EU content filter", () => {
 		});
 	});
 
-	test("EU mode only calls the internal classifier, even with OpenAI settings", async () => {
-		vi.stubEnv("GATEWAY_REGION", "eu");
-		const plan = await resolveTieredContentFilterPlan(
-			{
-				id: "org-id",
-				plan: "pro",
-				kind: "default",
-				createdAt: new Date(),
-				trustTierOverride: null,
-				contentFilterTierOverride: 0,
-				contentFilterLogOnly: false,
-			},
-			"mistral",
-			leakySettings,
-		);
-		expect(plan).not.toBeNull();
+	test.each(["eu", "us-only"])(
+		"%s mode only calls the internal classifier, even with OpenAI settings",
+		async (region) => {
+			vi.stubEnv("GATEWAY_REGION", region);
+			const plan = await resolveTieredContentFilterPlan(
+				{
+					id: "org-id",
+					plan: "pro",
+					kind: "default",
+					createdAt: new Date(),
+					trustTierOverride: null,
+					contentFilterTierOverride: 0,
+					contentFilterLogOnly: false,
+				},
+				"mistral",
+				leakySettings,
+			);
+			expect(plan).not.toBeNull();
 
-		const classifierAllowed = (
-			classifier: Parameters<typeof isContentFilterClassifierCompliant>[0],
-		) => isContentFilterClassifierCompliant(classifier, undefined);
-		const started = await startTieredContentFilter({
-			plan: plan!,
-			messages,
-			context,
-			signal: new AbortController().signal,
-			imagesAllowed: classifierAllowed("openai"),
-			classifierAllowed,
-			existing: null,
-			origin: {
-				endpoint: "chat",
-				model: "mistral/test",
-				zeroDataRetention: false,
-			},
-		});
-		await waitForPendingWork(5_000);
+			const classifierAllowed = (
+				classifier: Parameters<typeof isContentFilterClassifierCompliant>[0],
+			) => isContentFilterClassifierCompliant(classifier, undefined);
+			const started = await startTieredContentFilter({
+				plan: plan!,
+				messages,
+				context,
+				signal: new AbortController().signal,
+				imagesAllowed: classifierAllowed("openai"),
+				classifierAllowed,
+				existing: null,
+				origin: {
+					endpoint: "chat",
+					model: "mistral/test",
+					zeroDataRetention: false,
+				},
+			});
+			await waitForPendingWork(5_000);
 
-		expect(started.outcome?.evaluation).toMatchObject({
-			classifier: "internal",
-			action: "blocked",
-		});
-		expect(started.outcome?.evaluation.shadows).toBeUndefined();
-		expect(fetched.length).toBeGreaterThan(0);
-		expect(fetched.every(isInternal)).toBe(true);
-		// The stored verdict carries no prompt fingerprint or minhash.
-		const stored = JSON.stringify(started.outcome?.results[0].responses);
-		expect(stored).toContain("sexual_content");
-		expect(stored).not.toContain("fingerprint");
-		expect(stored).not.toContain("minhash_b64");
-	});
+			expect(started.outcome?.evaluation).toMatchObject({
+				classifier: "internal",
+				action: "blocked",
+			});
+			expect(started.outcome?.evaluation.shadows).toBeUndefined();
+			expect(fetched.length).toBeGreaterThan(0);
+			expect(fetched.every(isInternal)).toBe(true);
+			// The stored verdict carries no prompt fingerprint or minhash.
+			const stored = JSON.stringify(started.outcome?.results[0].responses);
+			expect(stored).toContain("sexual_content");
+			expect(stored).not.toContain("fingerprint");
+			expect(stored).not.toContain("minhash_b64");
+		},
+	);
 
-	test("EU mode refuses OpenAI and Jev at the call sites", async () => {
-		vi.stubEnv("GATEWAY_REGION", "eu");
+	test.each(["eu", "us-only"])(
+		"%s mode refuses OpenAI and Jev at the call sites",
+		async (region) => {
+			vi.stubEnv("GATEWAY_REGION", region);
 
-		expect((await checkOpenAIContentFilter(messages, context)).results).toEqual(
-			[],
-		);
-		expect((await checkJevContentFilter(messages, context)).results).toEqual(
-			[],
-		);
-		for (const classifier of ["openai", "jev"] as const) {
-			const result = await runContentFilterClassifier(
-				classifier,
+			expect(
+				(await checkOpenAIContentFilter(messages, context)).results,
+			).toEqual([]);
+			expect((await checkJevContentFilter(messages, context)).results).toEqual(
+				[],
+			);
+			for (const classifier of ["openai", "jev"] as const) {
+				const result = await runContentFilterClassifier(
+					classifier,
+					messages,
+					context,
+					undefined,
+					{ imagesAllowed: true },
+				);
+				expect(result.results).toEqual([]);
+			}
+			// Image delegation is refused too.
+			await runContentFilterClassifier(
+				"internal",
 				messages,
 				context,
 				undefined,
-				{ imagesAllowed: true },
+				{
+					imagesAllowed: true,
+				},
 			);
-			expect(result.results).toEqual([]);
-		}
-		// Image delegation is refused too.
-		await runContentFilterClassifier("internal", messages, context, undefined, {
-			imagesAllowed: true,
-		});
-		expect(fetched.every(isInternal)).toBe(true);
-		expect(isContentFilterClassifierCompliant("openai", undefined)).toBe(false);
-		expect(isContentFilterClassifierCompliant("jev", undefined)).toBe(false);
-		expect(isContentFilterClassifierCompliant("internal", undefined)).toBe(
-			true,
-		);
-	});
+			expect(fetched.every(isInternal)).toBe(true);
+			expect(isContentFilterClassifierCompliant("openai", undefined)).toBe(
+				false,
+			);
+			expect(isContentFilterClassifierCompliant("jev", undefined)).toBe(false);
+			expect(isContentFilterClassifierCompliant("internal", undefined)).toBe(
+				true,
+			);
+		},
+	);
 });

@@ -27,12 +27,18 @@ import {
 	EuResidencyError,
 	isEuBedrockModelPrefix,
 	isEuGatewayMode,
+	isUsOnlyGatewayMode,
 } from "./eu-residency.js";
 import {
 	getAwsBedrockModelPrefix,
 	getBedrockProfilePrefix,
 } from "./provider-api-format.js";
 import { getProviderDefaultBaseUrl } from "./provider-default-base-urls.js";
+import {
+	assertUsEndpoint,
+	isUsInferenceDeployment,
+	UsResidencyError,
+} from "./us-residency.js";
 
 import type { ProviderKeyOptions } from "@llmgateway/db";
 
@@ -434,9 +440,7 @@ function assertEuBedrockBodyPrefix(prefix: string | undefined): void {
 }
 
 /**
- * Get the endpoint URL for a provider API call. In EU mode the resolved URL
- * must be an EU deployment, or this throws `EuResidencyError` before any
- * request is made. See resolveProviderEndpoint for the parameters.
+ * Resolve the provider endpoint within the configured inference boundary.
  */
 export function getProviderEndpoint(
 	provider: ProviderId,
@@ -456,6 +460,17 @@ export function getProviderEndpoint(
 	variant?: EnvVarVariant,
 	apiFormat?: RequestApiFormat,
 ): string {
+	if (isUsOnlyGatewayMode()) {
+		const prefix = providerKeyOptions?.aws_bedrock_region_prefix;
+		if (
+			!isUsInferenceDeployment(provider, region) ||
+			baseUrl ||
+			providerKeyOptions?.env_config?.baseUrl ||
+			(prefix !== undefined && prefix !== (region === "us" ? "us." : ""))
+		) {
+			throw new UsResidencyError();
+		}
+	}
 	const url = resolveProviderEndpoint(
 		provider,
 		baseUrl,
@@ -474,7 +489,11 @@ export function getProviderEndpoint(
 		variant,
 		apiFormat,
 	);
-	assertEuResidentUpstreamUrl(url);
+	if (isUsOnlyGatewayMode()) {
+		assertUsEndpoint(provider, region, url);
+	} else {
+		assertEuResidentUpstreamUrl(url);
+	}
 	return url;
 }
 
