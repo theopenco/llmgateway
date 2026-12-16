@@ -34,12 +34,17 @@ export const childSafetyReviewSettingsSchema = z.object({
 	// scores that open a case together, on the same request.
 	openaiMinorsThreshold: score.default(0.9),
 	internalCsamThreshold: score.default(0.9),
-	// Suspend young, low-spend organizations at once, before review. Older or
-	// higher-spend organizations are only queued, so one request cannot take
-	// down an established account.
+	// Suspend young, low-spend organizations before review, and only on a
+	// pattern of hits. Everything else is only queued, so one request cannot
+	// take down an account.
 	autoSuspend: z.boolean().default(isHostedService),
 	autoSuspendMaxOrgAgeDays: z.number().int().min(0).max(3650).default(30),
-	autoSuspendMaxLifetimeSpend: z.number().min(0).default(1000),
+	autoSuspendMaxLifetimeSpend: z.number().min(0).default(100),
+	// A pattern: at least this many hits in the open case...
+	autoSuspendMinHits: z.number().int().min(2).max(1000).default(3),
+	// ...or hits at least this share of the organization's requests since the
+	// case opened. Never a single hit.
+	autoSuspendMinHitRatePercent: z.number().min(0.01).max(100).default(1),
 });
 
 export type ChildSafetyReviewSettings = z.infer<
@@ -53,7 +58,7 @@ export function defaultChildSafetyReviewSettings(): ChildSafetyReviewSettings {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Whether a hit suspends the organization before review. */
+/** Whether an organization may be suspended before review: young and low-spend. */
 export function isChildSafetyAutoSuspendEligible(
 	settings: ChildSafetyReviewSettings,
 	organization: { createdAt: Date },
@@ -68,4 +73,26 @@ export function isChildSafetyAutoSuspendEligible(
 		now.getTime() - organization.createdAt.getTime() < maxAgeMs &&
 		lifetimeSpend < settings.autoSuspendMaxLifetimeSpend
 	);
+}
+
+/**
+ * Whether the open case's hits are a pattern rather than a one-off: at least
+ * `autoSuspendMinHits`, or (from two hits) at least
+ * `autoSuspendMinHitRatePercent` of the requests since the case opened.
+ * Request counts lag behind live traffic, so they never go below the hits.
+ */
+export function isChildSafetyHitPattern(
+	settings: ChildSafetyReviewSettings,
+	hitCount: number,
+	requestCount: number,
+): boolean {
+	if (hitCount < 2) {
+		return false;
+	}
+	if (hitCount >= settings.autoSuspendMinHits) {
+		return true;
+	}
+	const share = hitCount / Math.max(requestCount, hitCount);
+	const ratePercent = share * 100;
+	return ratePercent >= settings.autoSuspendMinHitRatePercent;
 }

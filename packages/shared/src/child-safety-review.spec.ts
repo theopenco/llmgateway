@@ -7,6 +7,7 @@ import {
 	childSafetyReviewSettingsSchema,
 	defaultChildSafetyReviewSettings,
 	isChildSafetyAutoSuspendEligible,
+	isChildSafetyHitPattern,
 } from "./child-safety-review.js";
 import { parseContentFilterSettings } from "./content-filter.js";
 
@@ -31,7 +32,9 @@ describe("child-safety review settings", () => {
 			internalCsamThreshold: 0.9,
 			autoSuspend: true,
 			autoSuspendMaxOrgAgeDays: 30,
-			autoSuspendMaxLifetimeSpend: 1000,
+			autoSuspendMaxLifetimeSpend: 100,
+			autoSuspendMinHits: 3,
+			autoSuspendMinHitRatePercent: 1,
 		});
 		expect(
 			parseContentFilterSettings(JSON.stringify({ enabled: true }))
@@ -60,9 +63,9 @@ describe("child-safety review settings", () => {
 
 	test("auto-suspends only young, low-spend organizations", () => {
 		const s = { ...defaultChildSafetyReviewSettings(), autoSuspend: true };
-		expect(isChildSafetyAutoSuspendEligible(s, ago(2), 100, now)).toBe(true);
+		expect(isChildSafetyAutoSuspendEligible(s, ago(2), 50, now)).toBe(true);
 		expect(isChildSafetyAutoSuspendEligible(s, ago(45), 0, now)).toBe(false);
-		expect(isChildSafetyAutoSuspendEligible(s, ago(2), 1000, now)).toBe(false);
+		expect(isChildSafetyAutoSuspendEligible(s, ago(2), 100, now)).toBe(false);
 		expect(
 			isChildSafetyAutoSuspendEligible(
 				{ ...s, autoSuspend: false },
@@ -71,6 +74,21 @@ describe("child-safety review settings", () => {
 				now,
 			),
 		).toBe(false);
+	});
+
+	test("auto-suspends only on a pattern of hits, never on one", () => {
+		const s = defaultChildSafetyReviewSettings();
+		// One hit: never, even at 100% of requests.
+		expect(isChildSafetyHitPattern(s, 1, 0)).toBe(false);
+		expect(isChildSafetyHitPattern(s, 1, 1)).toBe(false);
+		// One strong hit in a large volume: review only.
+		expect(isChildSafetyHitPattern(s, 2, 40_000)).toBe(false);
+		// Enough hits, or a high share of requests.
+		expect(isChildSafetyHitPattern(s, 3, 150_000)).toBe(true);
+		expect(isChildSafetyHitPattern(s, 2, 100)).toBe(true);
+		expect(isChildSafetyHitPattern(s, 2, 201)).toBe(false);
+		// Lagging request counts never push the rate above 100%.
+		expect(isChildSafetyHitPattern(s, 2, 0)).toBe(true);
 	});
 
 	test("never shows the internal reason code to customers", () => {

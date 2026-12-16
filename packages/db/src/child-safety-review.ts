@@ -44,6 +44,12 @@ export interface ChildSafetyReviewEvidence {
 	details?: Record<string, unknown>;
 }
 
+/** The organization's open case, this hit included. */
+export interface OpenChildSafetyReviewCase {
+	hitCount: number;
+	firstSeenAt: Date;
+}
+
 export interface OpenChildSafetyReviewCaseResult {
 	caseId: string;
 	/** A new case was opened rather than an open one extended. */
@@ -180,14 +186,18 @@ async function restoreOrganization(
 /**
  * Record a high-confidence child-safety hit: opens the organization's review
  * case, or adds the hit to its open one, and writes a platform audit entry for
- * a new case. With `autoSuspend` the organization is also suspended pending
- * review. The worker alerts reviewers and, after a suspension, the owners.
+ * a new case. With `autoSuspend` (true, or a check of the open case after
+ * this hit) the organization is also suspended pending review. The worker alerts reviewers and, after a suspension, the owners.
  * Durable (one transaction) and throws on failure: call it detached from the
  * request and log the error.
  */
 export async function openChildSafetyReviewCase(
 	evidence: ChildSafetyReviewEvidence,
-	options: { autoSuspend?: boolean; now?: Date } = {},
+	options: {
+		autoSuspend?:
+			boolean | ((openCase: OpenChildSafetyReviewCase) => Promise<boolean>);
+		now?: Date;
+	} = {},
 ): Promise<OpenChildSafetyReviewCaseResult> {
 	const now = options.now ?? new Date();
 	const score = evidence.score ?? null;
@@ -216,7 +226,12 @@ export async function openChildSafetyReviewCase(
 					updatedAt: now,
 				},
 			})
-			.returning({ id: c.id, created: sql<boolean>`xmax = 0` });
+			.returning({
+				id: c.id,
+				created: sql<boolean>`xmax = 0`,
+				hitCount: c.hitCount,
+				firstSeenAt: c.firstSeenAt,
+			});
 		if (!row) {
 			throw new Error("Child-safety review case upsert returned no row");
 		}
@@ -254,7 +269,12 @@ export async function openChildSafetyReviewCase(
 		}
 		if (
 			options.autoSuspend &&
-			!(await wasRecentlyCleared(tx, evidence.organizationId, now))
+			!(await wasRecentlyCleared(tx, evidence.organizationId, now)) &&
+			(options.autoSuspend === true ||
+				(await options.autoSuspend({
+					hitCount: row.hitCount,
+					firstSeenAt: row.firstSeenAt,
+				})))
 		) {
 			suspended = await suspendOrganization(tx, evidence.organizationId);
 			if (suspended) {

@@ -14,6 +14,8 @@ import {
 } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
+import type { ChildSafetyReviewSettings } from "@llmgateway/shared";
+
 const MODERATION_URL = "https://api.openai.com/v1/moderations";
 const INTERNAL_CLASSIFIER_URL = "https://classifier.test";
 const SIXTY_DAYS_MS = 60 * 86_400_000;
@@ -86,7 +88,8 @@ describe("child-safety review cases", () => {
 			});
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		await clearRequests();
 		fetchSpy?.mockRestore();
 		fetchSpy = null;
 		vi.unstubAllEnvs();
@@ -117,7 +120,10 @@ describe("child-safety review cases", () => {
 	const organization = async () =>
 		await db.query.organization.findFirst({ where: { id: { eq: "org-id" } } });
 
-	async function useBothClassifiers(autoSuspend: boolean) {
+	async function useBothClassifiers(
+		autoSuspend: boolean,
+		overrides: Partial<ChildSafetyReviewSettings> = {},
+	) {
 		await harness.setContentFilterSettings({
 			providerIds: ["llmgateway"],
 			classifier: "openai",
@@ -126,8 +132,32 @@ describe("child-safety review cases", () => {
 				...defaultChildSafetyReviewSettings(),
 				enabled: true,
 				autoSuspend,
+				...overrides,
 			},
 		});
+	}
+
+	async function clearRequests() {
+		await db
+			.delete(tables.projectHourlyStats)
+			.where(eq(tables.projectHourlyStats.projectId, "project-id"));
+	}
+
+	/** The organization's request volume this hour, as the hourly stats see it. */
+	async function seedRequests(requestCount: number) {
+		const hour = new Date();
+		hour.setUTCMinutes(0, 0, 0);
+		await clearRequests();
+		await db.insert(tables.projectHourlyStats).values({
+			projectId: "project-id",
+			hourTimestamp: hour,
+			requestCount,
+		});
+	}
+
+	async function hit(requestId: string) {
+		await chat(requestId);
+		await settle(requestId);
 	}
 
 	const csamVerdict = {
@@ -191,16 +221,49 @@ describe("child-safety review cases", () => {
 		]);
 	});
 
-	test("suspends a new, low-spend org and rejects its next request", async () => {
+	test("one hit at a low rate only queues a new, low-spend org", async () => {
 		await useBothClassifiers(true);
+		await seedRequests(40_000);
 		minorsScore = 0.95;
 		internalVerdict = csamVerdict;
 
-		await chat("cs-auto");
-		await settle("cs-auto");
+		await hit("cs-single");
 
 		expect(await cases()).toMatchObject([
-			{ status: "open", autoSuspended: true, hitCount: 1 },
+			{ status: "open", autoSuspended: false, hitCount: 1 },
+		]);
+		expect((await organization())?.status).toBe("active");
+	});
+
+	test("suspends a new, low-spend org after enough hits", async () => {
+		await useBothClassifiers(true);
+		await seedRequests(40_000);
+		minorsScore = 0.95;
+		internalVerdict = csamVerdict;
+
+		await hit("cs-count-1");
+		await hit("cs-count-2");
+		expect((await organization())?.status).toBe("active");
+		await hit("cs-count-3");
+
+		expect(await cases()).toMatchObject([
+			{ status: "open", autoSuspended: true, hitCount: 3 },
+		]);
+		expect((await organization())?.status).toBe("inactive");
+	});
+
+	test("suspends on a high hit rate and rejects the next request", async () => {
+		await useBothClassifiers(true);
+		await seedRequests(20);
+		minorsScore = 0.95;
+		internalVerdict = csamVerdict;
+
+		await hit("cs-rate-1");
+		expect((await organization())?.status).toBe("active");
+		await hit("cs-rate-2");
+
+		expect(await cases()).toMatchObject([
+			{ status: "open", autoSuspended: true, hitCount: 2 },
 		]);
 		expect(await organization()).toMatchObject({
 			status: "inactive",
@@ -223,8 +286,9 @@ describe("child-safety review cases", () => {
 		minorsScore = 0.95;
 		internalVerdict = csamVerdict;
 
-		await chat("cs-old-org");
-		await settle("cs-old-org");
+		await hit("cs-old-org-1");
+		await hit("cs-old-org-2");
+		await hit("cs-old-org-3");
 
 		expect(await cases()).toMatchObject([
 			{ status: "open", autoSuspended: false },
@@ -241,8 +305,9 @@ describe("child-safety review cases", () => {
 		minorsScore = 0.95;
 		internalVerdict = csamVerdict;
 
-		await chat("cs-enterprise");
-		await settle("cs-enterprise");
+		await hit("cs-enterprise-1");
+		await hit("cs-enterprise-2");
+		await hit("cs-enterprise-3");
 
 		expect(await cases()).toMatchObject([{ autoSuspended: false }]);
 		expect((await organization())?.status).toBe("active");
