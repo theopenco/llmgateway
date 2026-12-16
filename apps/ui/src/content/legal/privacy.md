@@ -226,6 +226,8 @@ We may update this Privacy Policy periodically. The latest version will always b
 
 ## 14. Contact Us
 
+To report abuse of the Service, use our [Report Abuse page](https://llmgateway.io/report-abuse). We store what you submit, any email address you choose to give, and your IP address and browser user agent, to investigate the report and prevent spam.
+
 If you have any questions about this Privacy Policy or your data, or wish to exercise your rights, contact us at:  
 📧 **[contact@llmgateway.io](mailto:contact@llmgateway.io)**  
 🌐 **[llmgateway.io](https://llmgateway.io)**

@@ -1,4 +1,11 @@
-import { Building2, Github, Mail, MessageCircle, Users } from "lucide-react";
+import {
+	Building2,
+	Flag,
+	Github,
+	Mail,
+	MessageCircle,
+	Users,
+} from "lucide-react";
 import Link from "next/link";
 
 import Footer from "@/components/landing/footer";
@@ -55,7 +62,17 @@ const channels = [
 		linkLabel: "Talk to sales",
 		href: "/enterprise",
 	},
+	{
+		icon: Flag,
+		title: "Report abuse",
+		description:
+			"Child safety concerns, illegal content, fraud, or cyber abuse involving LLM Gateway — reviewed by our trust & safety team.",
+		linkLabel: "Report abuse",
+		href: "/report-abuse",
+	},
 ];
+
+const internalHrefs = new Set(["/enterprise", "/report-abuse"]);
 
 const contactPageSchema = {
 	"@context": "https://schema.org",
@@ -114,9 +131,9 @@ export default function ContactPage() {
 									<p className="mt-2 text-sm text-muted-foreground">
 										{description}
 									</p>
-									{link.href === "/enterprise" ? (
+									{internalHrefs.has(link.href) ? (
 										<Link
-											href="/enterprise"
+											href={link.href}
 											className="mt-4 inline-block text-sm font-medium text-primary underline underline-offset-4 hover:text-primary/80"
 										>
 											{link.linkLabel}
