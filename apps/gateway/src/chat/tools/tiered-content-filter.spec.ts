@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import {
-	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	defaultChildSafetyReviewSettings,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
@@ -154,7 +154,7 @@ describe("resolveTieredContentFilterPlan", () => {
 			preserveFlaggedGroups: ["csam", "sexual"],
 			preserveFlaggedImages: true,
 			preserveImagesMinorsThreshold: 0.9,
-			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+			childSafetyReview: defaultChildSafetyReviewSettings(),
 		});
 	});
 

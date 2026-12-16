@@ -9,6 +9,7 @@ import {
 	getContentFilterRuleGroup,
 	getGatewayContentFilterMessage,
 	getOrgContentFilterTier,
+	normalizeChildSafetyReviewSettings,
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { randomFloat } from "@llmgateway/shared/random";
@@ -246,9 +247,9 @@ export async function resolveTieredContentFilterPlan(
 			settings.preserveImagesMinorsThreshold ??
 			DEFAULT_CONTENT_FILTER_SETTINGS.preserveImagesMinorsThreshold,
 		// Optional: settings cached by the previous release lack this field.
-		childSafetyReview:
-			settings.childSafetyReview ??
-			DEFAULT_CONTENT_FILTER_SETTINGS.childSafetyReview,
+		childSafetyReview: normalizeChildSafetyReviewSettings(
+			settings.childSafetyReview,
+		),
 	};
 }
 

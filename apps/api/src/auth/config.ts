@@ -19,6 +19,7 @@ import { resolveSignupMethod } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
@@ -1551,10 +1552,12 @@ The LLM Gateway Team`.trim();
 						isCodeAppOrigin(ctx.context.responseHeaders?.get("location"));
 
 					if (isCodeAppSignup) {
-						await getOrCreatePersonalOrg({
-							id: userId,
-							email: newSession.user.email,
-						});
+						await skipIfChildSafetyRestricted(
+							getOrCreatePersonalOrg({
+								id: userId,
+								email: newSession.user.email,
+							}),
+						);
 						if (
 							hasActivePersonalOrganization ||
 							hadActiveDashboardOrganization
@@ -1569,17 +1572,19 @@ The LLM Gateway Team`.trim();
 						if (!autoJoinedOrgId) {
 							const cookieHeader = ctx.request?.headers.get("cookie") ?? "";
 
-							await getOrCreateDefaultOrganization(
-								{
-									id: userId,
-									email: newSession.user.email,
-								},
-								{
-									referralOrganizationId: parseReferralCookie(cookieHeader),
-									referralIpAddress:
-										newSession.session.ipAddress ||
-										getClientIpFromHeaders(ctx.headers),
-								},
+							await skipIfChildSafetyRestricted(
+								getOrCreateDefaultOrganization(
+									{
+										id: userId,
+										email: newSession.user.email,
+									},
+									{
+										referralOrganizationId: parseReferralCookie(cookieHeader),
+										referralIpAddress:
+											newSession.session.ipAddress ||
+											getClientIpFromHeaders(ctx.headers),
+									},
+								),
 							);
 						}
 

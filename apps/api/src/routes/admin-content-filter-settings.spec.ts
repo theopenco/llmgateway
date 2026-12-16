@@ -10,8 +10,8 @@ import { createTestUser, deleteAll } from "@/testing.js";
 import { db } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
 import {
-	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 	DEFAULT_IMAGE_SAFETY_SETTINGS,
+	defaultChildSafetyReviewSettings,
 	EU_CONTENT_FILTER_SETTING_ID,
 } from "@llmgateway/shared";
 
@@ -121,7 +121,7 @@ describe("admin content filter settings", () => {
 			preserveFlaggedGroups: ["csam", "sexual"],
 			preserveFlaggedImages: true,
 			preserveImagesMinorsThreshold: 0.9,
-			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 		});
 	});

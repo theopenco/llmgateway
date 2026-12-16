@@ -531,13 +531,16 @@ async function openImageSafetyCase(
 	review: ChildSafetyReviewSettings,
 ): Promise<void> {
 	const { context, origin } = options;
-	// Like the existing image rule: only a known match, or a classifier score
-	// at the image threshold, can suspend before review.
+	// Only a known match, or a classifier score at the image threshold, counts
+	// toward suspension before review, and then only on the existing pattern
+	// rules (young, low-spend organization, repeated hits).
 	const strong =
 		findingTrigger(result) === "image_csam_match" ||
-		findingScore(result) >= review.imageMinorsThreshold;
+		findingScore(result) >= review.imageSexualThreshold;
 	const autoSuspend =
-		strong && (await isAutoSuspendEligible(context.organizationId, review));
+		strong && (await isAutoSuspendEligible(context.organizationId, review))
+			? review
+			: false;
 	const result_ = await openChildSafetyReviewCase(
 		{
 			organizationId: context.organizationId,

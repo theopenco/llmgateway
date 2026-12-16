@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
 	CHILD_SAFETY_MIN_THRESHOLD,
 	childSafetyReviewSettingsSchema,
-	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	defaultChildSafetyReviewSettings,
 } from "./child-safety-review.js";
 
 /** `system_setting` row holding the tiered gateway content filter settings. */
@@ -212,9 +212,9 @@ export const contentFilterSettingsSchema = z.object({
 		.max(1)
 		.default(0.9),
 	// High-confidence child-safety hits that open a review case.
-	childSafetyReview: childSafetyReviewSettingsSchema.default(() => ({
-		...DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
-	})),
+	childSafetyReview: childSafetyReviewSettingsSchema.default(
+		defaultChildSafetyReviewSettings,
+	),
 	imageSafety: imageSafetySettingsSchema.default(() => ({
 		...DEFAULT_IMAGE_SAFETY_SETTINGS,
 	})),

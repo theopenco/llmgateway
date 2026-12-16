@@ -62,12 +62,15 @@ type Scope = ContentFilterSettingsInput["internalScope"];
 
 interface ChildSafetyReviewSettings {
 	enabled: boolean;
-	imageMinorsThreshold: number;
+	imageSexualThreshold: number;
+	imageTextMinorsThreshold: number;
 	openaiMinorsThreshold: number;
 	internalCsamThreshold: number;
 	autoSuspend: boolean;
 	autoSuspendMaxOrgAgeDays: number;
 	autoSuspendMaxLifetimeSpend: number;
+	autoSuspendMinHits: number;
+	autoSuspendMinHitRatePercent: number;
 }
 
 type ChildSafetyNumberField = Exclude<
@@ -84,8 +87,15 @@ const CHILD_SAFETY_FIELDS: {
 	autoSuspend?: true;
 }[] = [
 	{
-		key: "imageMinorsThreshold",
-		label: "Image: OpenAI sexual/minors ≥",
+		key: "imageSexualThreshold",
+		label: "Image: OpenAI sexual ≥",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "imageTextMinorsThreshold",
+		label: "and text: OpenAI sexual/minors ≥",
 		min: 0.5,
 		max: 1,
 		step: "0.01",
@@ -118,6 +128,22 @@ const CHILD_SAFETY_FIELDS: {
 		min: 0,
 		max: Number.MAX_SAFE_INTEGER,
 		step: "1",
+		autoSuspend: true,
+	},
+	{
+		key: "autoSuspendMinHits",
+		label: "and at least this many hits",
+		min: 2,
+		max: 1000,
+		step: "1",
+		autoSuspend: true,
+	},
+	{
+		key: "autoSuspendMinHitRatePercent",
+		label: "or hits at least this % of requests (2+ hits)",
+		min: 0.01,
+		max: 100,
+		step: "0.01",
 		autoSuspend: true,
 	},
 ];
@@ -237,11 +263,14 @@ export function ContentFilterSettingsForm({
 	>(() => {
 		const review = settings.childSafetyReview;
 		return {
-			imageMinorsThreshold: String(review.imageMinorsThreshold),
+			imageSexualThreshold: String(review.imageSexualThreshold),
+			imageTextMinorsThreshold: String(review.imageTextMinorsThreshold),
 			openaiMinorsThreshold: String(review.openaiMinorsThreshold),
 			internalCsamThreshold: String(review.internalCsamThreshold),
 			autoSuspendMaxOrgAgeDays: String(review.autoSuspendMaxOrgAgeDays),
 			autoSuspendMaxLifetimeSpend: String(review.autoSuspendMaxLifetimeSpend),
+			autoSuspendMinHits: String(review.autoSuspendMinHits),
+			autoSuspendMinHitRatePercent: String(review.autoSuspendMinHitRatePercent),
 		};
 	});
 	const [providerIds, setProviderIds] = useState<string[]>(() =>
@@ -760,10 +789,10 @@ export function ContentFilterSettingsForm({
 								Suspend new organizations pending review
 							</Label>
 							<p className="text-xs text-muted-foreground">
-								Suspends young, low-spend organizations at once (below both
-								limits). Older or higher-spend and enterprise organizations are
-								only queued, so one request cannot take down an established
-								account.
+								Suspends young, low-spend organizations (below both limits) once
+								their open case shows a pattern: enough hits, or 2+ hits at a
+								high share of their requests. A single hit never suspends.
+								Everything else, and enterprise organizations, is only queued.
 							</p>
 						</div>
 					</div>

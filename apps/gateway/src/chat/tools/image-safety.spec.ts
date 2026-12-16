@@ -54,6 +54,11 @@ function settings(
 ): ContentFilterSettings {
 	return {
 		...DEFAULT_CONTENT_FILTER_SETTINGS,
+		// Review cases default to off outside the hosted service.
+		childSafetyReview: {
+			...DEFAULT_CONTENT_FILTER_SETTINGS.childSafetyReview,
+			enabled: true,
+		},
 		imageSafety: {
 			...DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety,
 			enabled: true,
