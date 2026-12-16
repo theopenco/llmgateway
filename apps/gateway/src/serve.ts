@@ -17,6 +17,7 @@ import { assertClientIpHeaderConfigured } from "@llmgateway/shared/client-ip";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
 import { app, healthChecker } from "./app.js";
+import { InferenceSocketServer } from "./inference/server.js";
 import { assertEuGatewayInfraConfig } from "./lib/eu-mode.js";
 import { drainPendingWork, pendingWorkCount } from "./lib/pending-work.js";
 import {
@@ -26,7 +27,7 @@ import {
 import { getMcpGatewayUrl } from "./mcp/request-url.js";
 import { metricsApp } from "./metrics-app.js";
 import { posthog } from "./posthog.js";
-import { attachRealtimeServer } from "./realtime/server.js";
+import { attachGatewayWebSockets } from "./realtime/server.js";
 import {
 	abortBackgroundRuns,
 	backgroundRunCount,
@@ -37,6 +38,11 @@ import type { RealtimeServer } from "./realtime/server.js";
 import type { ServerType } from "@hono/node-server";
 import type { NodeSDK } from "@opentelemetry/sdk-node";
 import type { Server } from "node:http";
+
+const inference =
+	process.env.INFERENCE_WEBSOCKET === "true" && !isEuGatewayMode()
+		? new InferenceSocketServer()
+		: undefined;
 
 // GATEWAY_PORT wins over PORT so a local worktree can pin gateway and api to
 // different ports from one shared shell env (both services read PORT).
@@ -153,9 +159,19 @@ async function startServer() {
 
 	logger.info("Server listening", { port, backlog: listenBacklog });
 
-	if (realtimeInline) {
-		realtime = attachRealtimeServer(server as Server);
-		logger.info("Realtime WebSocket proxy attached inline", { port });
+	if (realtimeInline || inference) {
+		const proxy = attachGatewayWebSockets(server as Server, {
+			realtime: realtimeInline,
+			inference,
+		});
+		if (realtimeInline) {
+			realtime = proxy;
+		}
+		logger.info("WebSocket endpoints attached", {
+			port,
+			realtime: realtimeInline,
+			inference: Boolean(inference),
+		});
 	}
 
 	// Publish which LLM_* API keys this process holds (masked and fingerprinted,
@@ -253,6 +269,7 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 	stopEnvInventoryPublisher?.();
 	stopEnvInventoryPublisher = null;
 	stopReadinessGate?.();
+	inference?.drain(remainingDrainMs());
 
 	try {
 		// Stop accepting new realtime sessions, then let the live calls hang up

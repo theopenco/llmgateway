@@ -124,7 +124,7 @@ describe("complete gateway route inventory", () => {
 		expect(actual).toHaveLength(72);
 	});
 
-	test("tracks the separate realtime upgrade and internal-only metrics router", () => {
+	test("tracks both authenticated upgrades and the internal-only metrics router", () => {
 		const server = readFileSync(
 			new URL("./realtime/server.ts", import.meta.url),
 			"utf8",
@@ -134,8 +134,8 @@ describe("complete gateway route inventory", () => {
 				[...server.matchAll(/["'](\/[^"'\s]*)["']/g)].map((match) => match[1]),
 			),
 		];
-		// Root is the URL parsing base; realtime is the only accepted upgrade.
-		expect(upgrades).toEqual(["/", "/v1/realtime"]);
+		// Root is the URL parsing base. Both upgrades require credentials.
+		expect(upgrades.sort()).toEqual(["/", "/v1/inference", "/v1/realtime"]);
 		expect(
 			metricsApp.routes.map((route) => `${route.method} ${route.path}`),
 		).toEqual(["GET /metrics"]);

@@ -12,6 +12,8 @@ and audio input/output, server-side voice activity detection (VAD), input
 audio transcription, and function calling — using the same event protocol as
 the OpenAI Realtime API. The same endpoint also serves
 [transcription-only sessions](#transcription-sessions) for live speech-to-text.
+For ordinary chat completions, embeddings or reranking on a persistent connection,
+see [Inference over WebSocket](/features/inference-websocket).
 
 The API is a drop-in replacement: point any OpenAI realtime client at
 `wss://api.llmgateway.io/v1/realtime`, authenticate with your LLMGateway API

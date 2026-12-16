@@ -1,5 +1,6 @@
 import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
+import type { EventEmitter } from "node:events";
 import type { ServerResponse } from "node:http";
 
 /**
@@ -27,8 +28,9 @@ export async function runWithResponseCleanup(
 		cleanup();
 	};
 
-	const outgoing = (c.env as { outgoing?: ServerResponse } | undefined)
-		?.outgoing;
+	const bindings = c.env as
+		{ outgoing?: ServerResponse; inferenceResponse?: EventEmitter } | undefined;
+	const outgoing = bindings?.outgoing ?? bindings?.inferenceResponse;
 
 	if (outgoing) {
 		outgoing.once("close", runCleanup);

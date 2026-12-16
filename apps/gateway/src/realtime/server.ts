@@ -42,6 +42,7 @@ import type {
 	RealtimePreflightResult,
 	RealtimeSessionType,
 } from "./preflight.js";
+import type { InferenceSocketServer } from "@/inference/server.js";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket } from "ws";
@@ -241,6 +242,13 @@ export interface RealtimeServer {
  * handshake failure.
  */
 export function attachRealtimeServer(server: Server): RealtimeServer {
+	return attachGatewayWebSockets(server, { realtime: true });
+}
+
+export function attachGatewayWebSockets(
+	server: Server,
+	options: { realtime: boolean; inference?: InferenceSocketServer },
+): RealtimeServer {
 	const wss = new WebSocketServer({
 		noServer: true,
 		maxPayload: maxMessageBytes(),
@@ -259,15 +267,19 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 		// 'error' event, i.e. an uncaughtException that drains the whole process
 		// and kills every live session.
 		socket.on("error", (error: Error) => {
-			logger.warn("Realtime upgrade socket error", { error: error.message });
+			logger.warn("WebSocket upgrade socket error", { error: error.message });
 		});
 		// Tracked out here so the terminal catch can tell a pre-handshake failure
 		// (answerable with an HTTP error) from a post-101 one (where the socket
 		// already carries WebSocket frames).
 		let upgraded = false;
 		void (async () => {
+			if (req.url === "/v1/inference" && options.inference) {
+				await options.inference.upgrade(req, socket, head, writeHttpError);
+				return;
+			}
 			const url = new URL(req.url ?? "/", "http://localhost");
-			if (url.pathname !== "/v1/realtime") {
+			if (!options.realtime || url.pathname !== "/v1/realtime") {
 				writeHttpError(socket, 404, "not_found", "Unknown WebSocket path");
 				return;
 			}
@@ -735,7 +747,7 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 				await abortSession("upgrade_aborted");
 			}
 		})().catch((error: unknown) => {
-			logger.error("Realtime upgrade handling failed", error as Error);
+			logger.error("WebSocket upgrade handling failed", error as Error);
 			if (upgraded) {
 				// ws already wrote the 101 response; an HTTP body here would be
 				// framed as WebSocket data.

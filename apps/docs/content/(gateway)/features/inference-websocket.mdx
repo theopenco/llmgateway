@@ -1,0 +1,104 @@
+---
+title: Inference over WebSocket
+description: Reuse a connection for ordinary chat, embeddings and reranking, including streamed chat completions.
+icon: Cable
+---
+
+Use **`/v1/inference`** to send independent requests over one WebSocket. The
+socket holds no conversation history. Send the messages needed for every turn.
+For live voice or transcription, use the [Realtime API](/features/realtime).
+
+## Enable and connect
+
+On a self-hosted gateway, set `INFERENCE_WEBSOCKET=true`, restart the gateway
+and allow WebSocket upgrades to `/v1/inference` at your proxy. This transport is
+off by default, unavailable in EU mode and independent of `REALTIME_INLINE`.
+The proxy must overwrite the configured `CLIENT_IP_HEADER` on upgrades just as
+it does for HTTP.
+
+Use a server-side client with `Authorization: Bearer <key>` or `x-api-key` on
+the upgrade. Use `wss://` outside local development. No cookies, URL parameters
+or subprotocols are used for authentication. If present, `Origin` must match
+`GATEWAY_CORS_ORIGINS` and is preserved for project checks. Don't put a key in
+browser code.
+
+```js
+import WebSocket from "ws";
+
+const socket = new WebSocket("ws://localhost:4001/v1/inference", {
+	headers: { Authorization: `Bearer ${process.env.LLM_GATEWAY_API_KEY}` },
+});
+
+function ask(id, content, stream) {
+	socket.send(
+		JSON.stringify({
+			type: "request",
+			id,
+			path: "/v1/chat/completions",
+			body: {
+				model: process.env.CHAT_MODEL,
+				messages: [{ role: "user", content }],
+				stream,
+			},
+		}),
+	);
+}
+
+socket.on("open", () => ask("one", "Name a constellation.", false));
+socket.on("message", (raw) => {
+	const frame = JSON.parse(raw.toString());
+	if (frame.type === "response") {
+		console.log(frame.status, frame.body);
+		if (frame.status === 200) ask("two", "Describe the night sky.", true);
+		else socket.close();
+	} else if (frame.type === "event" && frame.data !== "[DONE]") {
+		console.log(JSON.parse(frame.data));
+	} else if (frame.type === "end" || frame.type === "error") {
+		if (frame.type === "error") console.error(frame.code);
+		socket.close();
+	}
+});
+socket.on("error", (error) => console.error(error.message));
+```
+
+Set `CHAT_MODEL` to a [chat model ID](https://llmgateway.io/models).
+
+## Protocol
+
+Send one text message per request. `path` must be `/v1/chat/completions`,
+`/v1/embeddings` or `/v1/rerank`; `body` is the normal JSON POST body.
+`id` is a unique string for this connection (1–64 ASCII letters, digits,
+`_`, `.`, `:` or `-`). No per-message headers, credentials or arbitrary URLs
+are accepted. Each request goes through the same authorization, IAM, rate
+limits, routing, usage accounting and logging as HTTP. To change credentials,
+open another socket.
+
+Replies can interleave. Group them by `id`:
+
+- `response`: a complete non-streaming reply with `status`, `headers` and
+  `body`, including ordinary HTTP errors. Check `status` before using `body`.
+- `start`: streaming HTTP status and headers. Each `event` contains one whole
+  SSE `data` string, including usage, errors and the literal `[DONE]` marker.
+  `end` finishes the stream. An HTTP 200 alone doesn't mean generation succeeded.
+- `error`: protocol or transport failure with `code`, such as `busy`, `timeout`
+  or `incomplete_stream`. Malformed or duplicate requests get `id: null` and
+  don't change any active request. Use a fresh ID when retrying.
+
+Only content type, request ID, retry delay, rate limit, rate limit policy and
+cache status are returned in `headers` when present. Send
+`{"type":"cancel","id":"two"}` to stop one active request (`error` with code
+`canceled`); closing the socket cancels all active requests. As with HTTP,
+providers that cannot cancel may still finish and bill for usage. A lost
+connection doesn't imply a request is safe to repeat.
+
+## Limits
+
+Each socket accepts four concurrent requests and 128 client messages, including
+cancellations. Idle sockets close after 60 seconds; the socket lifetime is 10
+minutes and each request has a 2-minute deadline. Each gateway process accepts
+up to 128 connections including pending upgrades, with eight open per project.
+
+Messages, ordinary replies and individual SSE events are limited to 1 MiB each;
+streams are limited to 16 MiB. Read replies promptly: a write stalled for 10
+seconds or more than 2 MiB of queued data disconnects the socket. Use HTTP for
+larger payloads, uploads or longer jobs.
