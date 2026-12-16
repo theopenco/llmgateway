@@ -238,14 +238,19 @@ export async function resolveTieredContentFilterPlan(
 		...(exemptReason ? { exemptReason } : {}),
 		classifier: settings.classifier,
 		// Optional: settings cached by the previous release lack this field.
-		shadowClassifiers: [...new Set(settings.shadowClassifiers ?? [])].filter(
-			(classifier) => classifier !== settings.classifier,
-		),
+		// A plan that exists only for the low-trust gate runs no shadows: they
+		// would skew the per-classifier rates of sampled traffic.
+		shadowClassifiers: sampled
+			? [...new Set(settings.shadowClassifiers ?? [])].filter(
+					(classifier) => classifier !== settings.classifier,
+				)
+			: [],
 		internalScope: settings.internalScope,
 		// Optional: settings cached by the previous release lack this field.
 		openaiScope:
 			settings.openaiScope ?? DEFAULT_CONTENT_FILTER_SETTINGS.openaiScope,
-		moderateImages: settings.moderateImages,
+		// The gate needs image scores even where image moderation is off.
+		moderateImages: settings.moderateImages || lowTrustImageGate !== null,
 		// Optional: settings cached by the previous release lack these fields.
 		blockGroups: settings.blockGroups ?? null,
 		csamScoreThreshold:
@@ -467,12 +472,17 @@ export function buildGatewayContentFilterEvaluation(
  * the child-safety policy only when its minors signal fired.
  */
 export function getContentFilterBlockMessage(
-	plan: Pick<TieredContentFilterPlan, "blockGroups"> | null,
+	plan:
+		| (Pick<TieredContentFilterPlan, "blockGroups"> &
+				Partial<Pick<TieredContentFilterPlan, "enforce">>)
+		| null,
 	matchedGroups: readonly string[] | undefined,
 	lowTrustImageBlock?: GatewayContentFilterEvaluation["lowTrustImageBlock"],
 ): string {
 	const blockGroups: readonly string[] | null = plan?.blockGroups ?? null;
-	const groups = matchedGroups ?? [];
+	// Under a log-only plan only the gate authorized the block.
+	const groups =
+		lowTrustImageBlock && plan?.enforce === false ? [] : (matchedGroups ?? []);
 	const authorized =
 		blockGroups === null
 			? groups

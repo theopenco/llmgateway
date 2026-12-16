@@ -42,6 +42,13 @@ describe("isLowTrustOrganization", () => {
 		).toBe(false);
 	});
 
+	it("reads createdAt from a JSON-mirrored row", async () => {
+		const mirrored = { ...org(1), createdAt: org(1).createdAt.toISOString() };
+		expect(await isLowTrustOrganization(policy, mirrored, () => 500, NOW)).toBe(
+			true,
+		);
+	});
+
 	it("never treats enterprise, overridden or log-only organizations as low-trust", async () => {
 		const spend = () => 0;
 		for (const overrides of [

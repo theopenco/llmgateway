@@ -246,6 +246,7 @@ describe("low-trust sexual image policy", () => {
 	test.each([
 		["enterprise", () => harness.setOrganizationPlan("enterprise")],
 		["trust tier override", () => harness.setTrustTierOverride(0)],
+		["content filter log-only", () => harness.setContentFilterLogOnly(true)],
 		[
 			"disabled policy",
 			() =>
@@ -256,6 +257,36 @@ describe("low-trust sexual image policy", () => {
 		imageScores = { sexual: 0.99 };
 		const json = await chatWithImage(randomUUID());
 		expect(json.choices[0].finish_reason).toBe("stop");
+	});
+
+	test("keeps the general filter log-only on a plan made for the gate", async () => {
+		imageScores = { sexual: 0.1 };
+		textScores = { violence: 0.95, sexual: 0.9 };
+		const requestId = randomUUID();
+		const json = await chatWithImage(requestId);
+		expect(json.choices[0].finish_reason).toBe("stop");
+		expect(await evaluation(requestId)).toMatchObject({
+			action: "logged",
+			violation: true,
+			exemptReason: "global_log_only",
+		});
+	});
+
+	test("blocks a streaming chat request to an image model", async () => {
+		textScores = { sexual: 0.8 };
+		const requestId = randomUUID();
+		const res = await post("/v1/chat/completions", requestId, {
+			model: "openai/gpt-image-2",
+			messages: [{ role: "user", content: "A blue circle" }],
+			stream: true,
+		});
+		expect(res.status).toBe(200);
+		const body = await res.text();
+		expect(body).toContain('"finish_reason":"content_filter"');
+		expect(body).toContain("data: [DONE]");
+		expect(await evaluation(requestId)).toMatchObject({
+			lowTrustImageBlock: { trigger: "image_prompt", score: 0.8 },
+		});
 	});
 
 	test("leaves text-only chat to the general filter", async () => {

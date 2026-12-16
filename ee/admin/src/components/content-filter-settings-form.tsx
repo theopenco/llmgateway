@@ -815,7 +815,8 @@ export function ContentFilterSettingsForm({
 								limit cannot send images OpenAI scores sexual at the threshold,
 								or generate or edit images from such a prompt (or one scored
 								sexual/minors at the CSAM threshold). Their image requests are
-								moderated and awaited on every provider. Enterprise
+								moderated and awaited on every provider while moderation is on;
+								the prompt check needs OpenAI as the classifier. Enterprise
 								organizations, ones with a trust tier override and log-only ones
 								are exempt.
 							</p>

@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import {
+	DEFAULT_CONTENT_FILTER_SETTINGS,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	GATEWAY_CONTENT_FILTER_MESSAGE,
+} from "@llmgateway/shared";
 
 import {
 	applyLowTrustImageGate,
 	detectLowTrustImageBlock,
 	resolveLowTrustImageGate,
 } from "./low-trust-sexual-images.js";
+import { getContentFilterBlockMessage } from "./tiered-content-filter.js";
 
 import type { ContentFilterCheckResult } from "./content-filter-classifier.js";
 import type { LowTrustImageGate } from "./low-trust-sexual-images.js";
@@ -167,6 +172,42 @@ describe("applyLowTrustImageGate", () => {
 			results: [check("openai", [image({ sexual: 0.1 })])],
 		};
 		expect(applyLowTrustImageGate(outcome, gate)).toBe(outcome);
+	});
+});
+
+describe("getContentFilterBlockMessage with a low-trust block", () => {
+	const image = { trigger: "image_input", score: 0.6, threshold: 0.5 } as const;
+	const minors = {
+		trigger: "image_prompt_minors",
+		score: 0.3,
+		threshold: 0.2,
+	} as const;
+
+	it("ignores the log-only general filter's groups", () => {
+		expect(
+			getContentFilterBlockMessage(
+				{ blockGroups: null, enforce: false },
+				["sexual", "csam"],
+				image,
+			),
+		).toBe(GATEWAY_CONTENT_FILTER_MESSAGE);
+	});
+
+	it("names child safety for the minors trigger, or an enforced csam match", () => {
+		expect(
+			getContentFilterBlockMessage(
+				{ blockGroups: ["sexual"], enforce: false },
+				["csam"],
+				minors,
+			),
+		).toBe(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE);
+		expect(
+			getContentFilterBlockMessage(
+				{ blockGroups: null, enforce: true },
+				["sexual", "csam"],
+				image,
+			),
+		).toBe(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE);
 	});
 });
 

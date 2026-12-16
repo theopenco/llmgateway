@@ -43,7 +43,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface LowTrustOrganization {
 	plan: string;
-	createdAt: Date;
+	// A string when the row comes from the JSON outage mirror.
+	createdAt: Date | string;
 	trustTierOverride: number | null;
 	/** Admin opt-out: the content filter never blocks this organization. */
 	contentFilterLogOnly: boolean;
@@ -72,7 +73,7 @@ export async function isLowTrustOrganization(
 	) {
 		return false;
 	}
-	const ageMs = now.getTime() - organization.createdAt.getTime();
+	const ageMs = now.getTime() - new Date(organization.createdAt).getTime();
 	if (ageMs < settings.maxOrgAgeDays * DAY_MS) {
 		return true;
 	}
