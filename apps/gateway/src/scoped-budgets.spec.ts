@@ -2,13 +2,16 @@ import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
-import { settleScopedBudget } from "@/lib/scoped-budgets.js";
+import * as classifier from "@/chat/tools/run-tiered-content-filter.js";
+import * as filters from "@/chat/tools/tiered-content-filter.js";
+import * as logs from "@/lib/logs.js";
+import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { storageRedisClient } from "@llmgateway/cache";
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, settleScopedBudget, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 const primary = "gpt-4o";
@@ -49,6 +52,7 @@ async function key(
 		withBackup?: boolean;
 		plain?: boolean;
 		tagOnly?: boolean;
+		projectId?: string;
 	} = {},
 ) {
 	const names = options.tagOnly ? [] : [primary, backup];
@@ -56,7 +60,7 @@ async function key(
 		id,
 		...hashApiKeyForStorage(`test-${id}`),
 		description: "Budget key",
-		projectId: "project-id",
+		projectId: options.projectId ?? "project-id",
 		createdBy: "user-id",
 		usageLimit: options.usageLimit,
 		budgetScopes: options.plain ? null : { tag, models: names },
@@ -131,6 +135,121 @@ describe("scoped API key budgets", () => {
 		vi.restoreAllMocks();
 	});
 
+	test("exhausts one tag across projects without client metadata or a second provider call", async () => {
+		await db.insert(tables.project).values({
+			id: "second",
+			organizationId,
+			name: "Second",
+			mode: "credits",
+		});
+		await key("one");
+		await key("two", { projectId: "second" });
+		await db
+			.update(tables.scopedBudget)
+			.set({ usageLimit: tinyLimit })
+			.where(eq(tables.scopedBudget.id, "team"));
+		expect((await chat("one")).status).toBe(200);
+		const spent = await budget("team");
+		expect(new Decimal(spent.usage).gte(tinyLimit)).toBe(true);
+		await denied(await chat("two"), 401, "tag_budget_exceeded");
+		expect(await budget("team")).toEqual(spent);
+		expect(await budget("two-primary")).toMatchObject({
+			usage: "0",
+			reservationId: null,
+		});
+		expect(upstream).toEqual([primary]);
+	});
+
+	test.each([false, true])(
+		"settles only after deferred log publication (failure: %s)",
+		async (fail) => {
+			await key("one");
+			await key("two");
+			let finishFilter!: (value: null) => void;
+			const pending = new Promise<null>((resolve) => {
+				finishFilter = resolve;
+			});
+			vi.spyOn(filters, "resolveTieredContentFilterPlan").mockResolvedValueOnce(
+				{
+					provider: "openai",
+					tier: 1,
+					overridden: false,
+					level: "strict",
+					enforce: false,
+					classifier: "jev",
+					shadowClassifiers: [],
+					internalScope: "full",
+					openaiScope: "latest_turn",
+					moderateImages: false,
+					blockGroups: null,
+					csamScoreThreshold: 0.01,
+					preserveFlaggedPayloads: false,
+					preserveFlaggedGroups: [],
+				},
+			);
+			vi.spyOn(classifier, "startTieredContentFilter").mockResolvedValueOnce({
+				outcome: null,
+				pending,
+			});
+			const publish = vi.spyOn(logs, "insertLog");
+			if (fail) {
+				publish.mockRejectedValueOnce(new Error("Queue unavailable"));
+			}
+			const response = await chat("one");
+			const held = await budget("team");
+			finishFilter(null);
+			expect(await waitForPendingWork(5000)).toBe(0);
+			expect(response.status).toBe(200);
+			expect(held.reservationId).toBeTruthy();
+			expect(held.usage).toBe("0");
+			const settlement = publish.mock.calls[0]?.[1]?.scopedBudget;
+			expect(settlement?.ids.sort()).toEqual(["one-primary", "team"]);
+			expect(new Decimal(settlement?.amount ?? 0).gt(0)).toBe(true);
+			for (const id of ["one-primary", "team"]) {
+				expect(await budget(id)).toMatchObject({
+					usage: fail ? "0" : settlement?.amount,
+					reservationId: fail ? held.reservationId : null,
+				});
+			}
+			if (fail) {
+				await denied(await chat("two"), 429, "scoped_budget_busy");
+				expect(upstream).toHaveLength(1);
+			}
+		},
+	);
+
+	test("reclaims only expired windows and fences the old log against new spend", async () => {
+		await key("one");
+		await key("two");
+		const lost = {
+			reservationId: "lost",
+			reservedAt: new Date(0),
+			periodStartedAt: new Date(0),
+		};
+		await db
+			.update(tables.scopedBudget)
+			.set({ ...lost, period: "day" })
+			.where(eq(tables.scopedBudget.id, "team"));
+		await db
+			.update(tables.scopedBudget)
+			.set({ ...lost, periodStartedAt: new Date(), reservedAt: new Date() })
+			.where(eq(tables.scopedBudget.id, "one-primary"));
+		await denied(await chat("one"), 429, "scoped_budget_busy");
+		expect((await chat("two")).status).toBe(200);
+		const team = await budget("team");
+		expect(team.reservationId).toBeNull();
+		expect(new Decimal(team.usage).gt(0)).toBe(true);
+		await settleScopedBudget(organizationId, "lost", {
+			ids: ["one-primary", "team"],
+			amount: "0.2",
+		});
+		expect(await budget("team")).toEqual(team);
+		expect(await budget("one-primary")).toMatchObject({
+			usage: "0.2",
+			reservationId: null,
+		});
+	});
+
 	test("shares the tag across keys without metadata, ignores spoofed tags and settles only once", async () => {
 		await key("one");
 		await key("two");
@@ -153,12 +272,10 @@ describe("scoped API key budgets", () => {
 		expect((await budget("two-primary")).usage).toBe("0");
 		const [log] = await waitForLogs();
 		expect(cost.toNumber()).toBeCloseTo(Number(log.cost), 9);
-		await settleScopedBudget(
-			organizationId,
-			["one-primary", "team"],
-			log.id,
-			cost,
-		);
+		await settleScopedBudget(organizationId, log.id, {
+			ids: ["one-primary", "team"],
+			amount: cost.toFixed(),
+		});
 		expect(cost.eq((await budget("team")).usage)).toBe(true);
 		expect(
 			(
@@ -290,6 +407,9 @@ describe("scoped API key budgets", () => {
 		expect((await budget("one-backup")).usage).toBe(usage);
 		expect((await budget("team")).usage).toBe(usage);
 		expect(upstream).toHaveLength(1);
+		const direct = await chat("one", backup, headers);
+		expect((await direct.json()).metadata.requested_model).toBe(backup);
+		expect(upstream).toHaveLength(2);
 	});
 
 	test("releases both reservations for an unbilled provider rejection", async () => {

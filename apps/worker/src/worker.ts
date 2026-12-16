@@ -49,6 +49,7 @@ import {
 	organization,
 	organizationNotOnLegalHold,
 	resolveVerifiedOrgRecipient,
+	settleScopedBudget,
 	sql,
 	tables,
 	shortid,
@@ -2607,7 +2608,7 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		const enqueuedAts: number[] = [];
 		const preProcessedIds = new Set<string>();
 		const logData = queued.map((row): LogInsertData => {
-			const { enqueuedAt, ...data } = row;
+			const { enqueuedAt, scopedBudget: _scopedBudget, ...data } = row;
 			if (typeof enqueuedAt === "number") {
 				enqueuedAts.push(enqueuedAt);
 			}
@@ -2689,6 +2690,17 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 							traceId: data.traceId,
 							unifiedFinishReason: data.unifiedFinishReason,
 						});
+					}
+				}
+				// Replay even on duplicate inserts: a gateway or consumer may have
+				// stopped after publishing or persisting the log but before settlement.
+				for (const row of queued) {
+					if (row.id && row.scopedBudget) {
+						await settleScopedBudget(
+							row.organizationId,
+							row.id,
+							row.scopedBudget,
+						);
 					}
 				}
 				await ackLogBatch(consumerId);

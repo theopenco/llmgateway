@@ -274,6 +274,7 @@ import {
 	type LogInsertData,
 	providerKeyAllowsModel,
 	shortid,
+	type ScopedBudgetSettlement,
 	type tables,
 	type ProviderMetrics,
 } from "@llmgateway/db";
@@ -1880,6 +1881,12 @@ const completions = createRoute({
 		},
 	],
 	request: {
+		headers: z.object({
+			"x-budget-backup": z.string().optional().openapi({
+				description:
+					"Opt into the key's configured backup by canonical model ID when the bare primary model's allowance is exhausted. Direct chat requests only.",
+			}),
+		}),
 		body: {
 			content: {
 				"application/json": {
@@ -2666,7 +2673,8 @@ chat.openapi(completions, async (c) => {
 	// Filled once the request is known to belong to a shared coding-agent
 	// session, so its final log entry also records the session's turn.
 	const sharedSession: { prepared?: PreparedSharedSession } = {};
-	let recordBudgetCost: ((entry: LogInsertData) => Promise<void>) | undefined;
+	let recordBudgetCost:
+		((entry: LogInsertData) => ScopedBudgetSettlement | undefined) | undefined;
 	const insertLogEntry = async (logData: LogInsertData) => {
 		if (sharedSession.prepared && !logData.retried) {
 			captureSharedSession(sharedSession.prepared, logData);
@@ -2711,9 +2719,6 @@ chat.openapi(completions, async (c) => {
 			}),
 			...(logIdOverride && !logData.retried ? { id: logIdOverride } : {}),
 		});
-		if (recordBudgetCost) {
-			await recordBudgetCost(logData);
-		}
 	};
 
 	// Check for X-No-Fallback header to disable provider fallback on low uptime
@@ -8131,13 +8136,29 @@ chat.openapi(completions, async (c) => {
 			// Default the retention level from the resolved organization so payload
 			// fields are stripped before publishing to the log queue for
 			// non-retaining orgs. A caller-supplied value still wins.
-			{ retentionLevel, ...options },
+			{
+				retentionLevel,
+				...options,
+				scopedBudget: logData.retried ? undefined : recordBudgetCost?.(logData),
+			},
 		);
 	};
 	const insertLog = async (
 		logData: Parameters<typeof _insertLog>[0],
 		options?: Parameters<typeof _insertLog>[1],
 	): Promise<void> => {
+		// Confirm each retry before including its cost in the final settlement.
+		if (recordBudgetCost && logData.retried) {
+			await publishLog(
+				pendingTieredContentFilter
+					? await pendingTieredContentFilter
+					: tieredContentFilter,
+				logData,
+				options,
+			);
+			recordBudgetCost(logData);
+			return;
+		}
 		if (!pendingTieredContentFilter) {
 			await publishLog(tieredContentFilter, logData, options);
 			return;
@@ -8541,6 +8562,9 @@ chat.openapi(completions, async (c) => {
 		const cachePayload = {
 			provider: usedProvider,
 			model: usedInternalModel,
+			budgetPrimary: scopedBudget?.backupModel
+				? initialRequestedModel
+				: undefined,
 			messages,
 			temperature,
 			max_tokens,

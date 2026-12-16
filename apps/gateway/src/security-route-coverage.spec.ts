@@ -201,7 +201,12 @@ describe("all inference path security boundaries", () => {
 				.insert(tables.scopedBudget)
 				.values({ organizationId: "org-id", name: "support", usageLimit: "0" });
 			const response = await request(endpoint);
-			expect([401, 403], await response.text()).toContain(response.status);
+			const body = await response.text();
+			expect([401, 403], body).toContain(response.status);
+			// Protocol adapters may map the status code and strip the original code.
+			expect([body, ...internalResponses].join("\n")).toMatch(
+				/tag_budget_exceeded|scoped_budget_unsupported|The shared tag budget is exhausted|This key requires a fixed chat model without gateway tools/,
+			);
 			expect(upstreamCalls).toBe(0);
 		},
 	);

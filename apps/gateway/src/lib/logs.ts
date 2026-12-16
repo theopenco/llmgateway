@@ -2,6 +2,7 @@ import { Decimal } from "decimal.js";
 
 import { publishToQueue, LOG_QUEUE } from "@llmgateway/cache";
 import {
+	settleScopedBudget,
 	stripRetentionSensitiveLogFields,
 	UnifiedFinishReason,
 	type LogInsertData,
@@ -459,7 +460,10 @@ export function inferenceLocationOfUsedModel(
 
 export async function insertLog(
 	logData: LogInsertData,
-	options?: { retentionLevel?: "retain" | "none" | null },
+	options?: {
+		retentionLevel?: "retain" | "none" | null;
+		scopedBudget?: QueuedLogData["scopedBudget"];
+	},
 ): Promise<unknown> {
 	// Fail closed on retention: unless the organization is explicitly known to
 	// retain data, strip the request/response payload fields here — before the
@@ -600,6 +604,7 @@ export async function insertLog(
 		...logData,
 		id: logData.id ?? shortid(),
 		enqueuedAt: Date.now(),
+		...(options?.scopedBudget && { scopedBudget: options.scopedBudget }),
 	};
 	try {
 		await publishToQueue(LOG_QUEUE, queued);
@@ -613,5 +618,17 @@ export async function insertLog(
 	// Published, so the worker bills it: a background response records its
 	// hop's billed usage from this row (see hop-log.ts).
 	recordHopLog(queued);
+	if (queued.scopedBudget && queued.id) {
+		await settleScopedBudget(
+			queued.organizationId,
+			queued.id,
+			queued.scopedBudget,
+		).catch((error: unknown) => {
+			logger.error("Scoped budget settlement deferred to log worker", {
+				logId: queued.id,
+				error: error instanceof Error ? error : new Error(String(error)),
+			});
+		});
+	}
 	return 1; // Return 1 to match test expectations
 }

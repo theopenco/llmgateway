@@ -1,9 +1,8 @@
-import { sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 
 import { getApiKeyCurrentPeriodState } from "./api-key-period-limit.js";
 import { db } from "./db.js";
-
-import type { apiKey, scopedBudget } from "./schema.js";
+import { type apiKey, scopedBudget } from "./schema.js";
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export type BudgetKey = Pick<typeof apiKey.$inferSelect, "id" | "budgetScopes">;
@@ -57,7 +56,12 @@ export async function readScopedBudgets(
 
 export function scopedBudgetWindow(row: ScopedBudget, now: Date) {
 	if (!row.period) {
-		return { usage: row.usage, startedAt: null, resetAt: null };
+		return {
+			usage: row.usage,
+			startedAt: null,
+			resetAt: null,
+			isExpired: false,
+		};
 	}
 	return getApiKeyCurrentPeriodState(
 		{
@@ -69,4 +73,32 @@ export function scopedBudgetWindow(row: ScopedBudget, now: Date) {
 		},
 		now,
 	);
+}
+
+export interface ScopedBudgetSettlement {
+	ids: string[];
+	amount: string;
+}
+
+export async function settleScopedBudget(
+	organizationId: string,
+	logId: string,
+	{ ids, amount }: ScopedBudgetSettlement,
+) {
+	// Gateway and queue consumer can both finish the same reservation. Only
+	// rows still held by this log in the original window can be charged.
+	await db
+		.update(scopedBudget)
+		.set({
+			usage: sql`${scopedBudget.usage} + ${amount}`,
+			reservationId: null,
+			reservedAt: null,
+		})
+		.where(
+			and(
+				eq(scopedBudget.organizationId, organizationId),
+				inArray(scopedBudget.id, ids),
+				eq(scopedBudget.reservationId, logId),
+			),
+		);
 }

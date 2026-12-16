@@ -2,13 +2,11 @@ import { Decimal } from "decimal.js";
 
 import {
 	and,
-	db,
 	eq,
-	inArray,
 	isNull,
 	readScopedBudgets,
 	scopedBudgetWindow,
-	sql,
+	type ScopedBudgetSettlement,
 	tables,
 	withScopedBudgetLock,
 	type BudgetKey,
@@ -97,7 +95,12 @@ export async function prepareScopedBudget(
 		const selected = [tag, allowance].filter(
 			(row): row is ScopedBudget => !!row,
 		);
-		if (selected.some((row) => row.reservationId !== null)) {
+		if (
+			selected.some(
+				(row) =>
+					row.reservationId !== null && !scopedBudgetWindow(row, now).isExpired,
+			)
+		) {
 			throw new CodedHTTPException(429, {
 				code: "scoped_budget_busy",
 				message:
@@ -133,7 +136,9 @@ export async function prepareScopedBudget(
 							and(
 								eq(tables.scopedBudget.organizationId, organizationId),
 								eq(tables.scopedBudget.id, row.id),
-								isNull(tables.scopedBudget.reservationId),
+								row.reservationId === null
+									? isNull(tables.scopedBudget.reservationId)
+									: eq(tables.scopedBudget.reservationId, row.reservationId),
 							),
 						)
 						.returning({ id: tables.scopedBudget.id });
@@ -149,41 +154,23 @@ export async function prepareScopedBudget(
 				return unavailable(error);
 			});
 			let total = new Decimal(0);
-			return async (entry: LogInsertData) => {
+			let finalized = false;
+			return (entry: LogInsertData): ScopedBudgetSettlement | undefined => {
+				if (finalized || (!entry.retried && entry.id !== logId)) {
+					return undefined;
+				}
 				const cost = new Decimal(entry.billingCost ?? entry.cost ?? 0);
 				if (!entry.cached && cost.gt(0)) {
 					total = total.plus(cost);
 				}
-				if (!entry.retried) {
-					await settleScopedBudget(organizationId, ids, logId, total);
+				if (entry.retried) {
+					return undefined;
 				}
+				finalized = true;
+				return { ids, amount: total.toFixed() };
 			};
 		},
 	};
-}
-
-export async function settleScopedBudget(
-	organizationId: string,
-	ids: string[],
-	logId: string,
-	amount: Decimal,
-) {
-	// Clearing the server-owned log ID and charging both counters in one
-	// statement makes a repeated finalization a no-op, even after a new hold.
-	await db
-		.update(tables.scopedBudget)
-		.set({
-			usage: sql`${tables.scopedBudget.usage} + ${amount.toFixed()}`,
-			reservationId: null,
-			reservedAt: null,
-		})
-		.where(
-			and(
-				eq(tables.scopedBudget.organizationId, organizationId),
-				inArray(tables.scopedBudget.id, ids),
-				eq(tables.scopedBudget.reservationId, logId),
-			),
-		);
 }
 
 export async function checkScopedBudget<T>(

@@ -33,6 +33,19 @@ async function fetchSpec(path: string): Promise<Spec> {
 }
 
 describe("openapi document", () => {
+	it("exposes the optional direct-chat budget backup header", async () => {
+		const spec = await fetchSpec("/openapi.json");
+		expect(spec.paths["/v1/chat/completions"].post).toMatchObject({
+			parameters: expect.arrayContaining([
+				expect.objectContaining({
+					name: "x-budget-backup",
+					in: "header",
+					required: false,
+				}),
+			]),
+		});
+	});
+
 	it("publishes reusable error schemas matching runtime errors", async () => {
 		const spec = await fetchSpec("/openapi.json");
 		expect(spec.components?.schemas?.OpenAIError).toMatchObject({

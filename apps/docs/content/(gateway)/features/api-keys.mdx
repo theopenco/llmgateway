@@ -285,7 +285,9 @@ For example, add this object to the creation body. Replace the model names with 
 
 These keys support fixed-model chat, including streaming and adapters that run through chat. Automatic, smart and dynamic routing, custom model requests, web search, batch submission and non-chat inference are rejected. The optional [budget backup](/features/routing#model-budget-backup) applies only to direct chat completions.
 
-Each applicable budget admits **one in-flight request**. A concurrent request gets `429 scoped_budget_busy`. The gateway charges the actual uncached inference cost, including BYOK, not an estimate of the maximum. The final request can cross the limit. The next request gets `401 tag_budget_exceeded` or `401 model_budget_exceeded`. A missing counter fails closed. If a request ends without a billing record, the reservation stays closed pending reconciliation; contact the operator rather than retrying indefinitely.
+Each applicable budget admits **one in-flight request per window**. A concurrent request gets `429 scoped_budget_busy`. The gateway counts the logged uncached inference cost, including BYOK, against the window in which it admitted the request. The final request can cross the limit. The next request gets `401 tag_budget_exceeded` or `401 model_budget_exceeded`. A missing counter fails closed.
+
+A reservation lasts through billing log publication, which can finish after the response. The log worker can finish settlement if the gateway stops after publication. If no final record arrives, the affected budget stays blocked until its own window resets or an operator reconciles the reservation. Lifetime limits have no automatic reset. A late record cannot charge or release a newer reservation.
 
 ## IAM Rules
 

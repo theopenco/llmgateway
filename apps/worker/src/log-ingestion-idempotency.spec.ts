@@ -155,6 +155,52 @@ describe("log ingestion idempotency", () => {
 		});
 	}
 
+	it("recovers a published scoped charge after a lost commit acknowledgement and fences late deliveries", async () => {
+		const logId = randomUUID();
+		const budgetIds = [randomUUID(), randomUUID()];
+		await db.insert(tables.scopedBudget).values(
+			budgetIds.map((id, i) => ({
+				id,
+				organizationId: ids.orgId,
+				apiKeyId: i === 0 ? null : ids.apiKeyId,
+				name: i === 0 ? "ops" : "gpt-4o-mini",
+				usageLimit: "1",
+				reservationId: logId,
+				reservedAt: new Date(),
+			})),
+		);
+		const message = queuedLog({
+			id: logId,
+			scopedBudget: { ids: budgetIds, amount: "0.01" },
+		});
+		await publishToQueue(LOG_QUEUE, message);
+		failOnceAfterCommit();
+		expect(await processLogQueue()).toBe(1);
+		const budgets = () =>
+			db.query.scopedBudget.findMany({
+				where: { organizationId: { eq: ids.orgId } },
+			});
+		const settled = await budgets();
+		expect(settled).toHaveLength(2);
+		for (const row of settled) {
+			expect(row).toMatchObject({
+				usage: "0.01",
+				reservationId: null,
+				reservedAt: null,
+			});
+		}
+		const newer = randomUUID();
+		await db
+			.update(tables.scopedBudget)
+			.set({ reservationId: newer, reservedAt: new Date() })
+			.where(eq(tables.scopedBudget.organizationId, ids.orgId));
+		await publishToQueue(LOG_QUEUE, message);
+		expect(await processLogQueue()).toBe(1);
+		for (const row of await budgets()) {
+			expect(row).toMatchObject({ usage: "0.01", reservationId: newer });
+		}
+	});
+
 	it("inserts a duplicated message once and debits it once", async () => {
 		const message = queuedLog({ id: `idem-log-${randomUUID()}` });
 		await publishToQueue(LOG_QUEUE, message);

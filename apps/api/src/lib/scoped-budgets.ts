@@ -201,7 +201,7 @@ async function currentBudgets({ key, organizationId }: Access) {
 	const now = new Date();
 	return {
 		budgets: rows.map((row) => {
-			const { usage, resetAt } = scopedBudgetWindow(row, now);
+			const { usage, resetAt, isExpired } = scopedBudgetWindow(row, now);
 			return {
 				scope: row.apiKeyId === null ? ("tag" as const) : ("model" as const),
 				name: row.name,
@@ -210,7 +210,7 @@ async function currentBudgets({ key, organizationId }: Access) {
 				period: row.period,
 				resetAt,
 				backupModel: row.backupModel,
-				reservedAt: row.reservedAt,
+				reservedAt: isExpired ? null : row.reservedAt,
 			};
 		}),
 	};

@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import type { tables } from "./index.js";
 import type { IamRuleType } from "./schema.js";
+import type { ScopedBudgetSettlement } from "./scoped-budget.js";
 import type { InferSelectModel, InferInsertModel } from "drizzle-orm";
 
 export const errorDetails = z.object({
@@ -180,6 +181,7 @@ export type LogInsertData = Omit<
 export type QueuedLogData = LogInsertData & {
 	/** Epoch ms when the gateway published the row; absent on older publishers. */
 	enqueuedAt?: number;
+	scopedBudget?: ScopedBudgetSettlement;
 };
 
 type SerializedOrganizationBase = Omit<
