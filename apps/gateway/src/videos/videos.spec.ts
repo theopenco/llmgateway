@@ -531,6 +531,110 @@ describe("videos", () => {
 			};
 		}
 
+		const canonicalModel = "kling-v4-5-preview";
+		const byokId = "provider-key-atlascloud";
+
+		async function limitAtlasKey(
+			mode: "api-keys" | "credits",
+			rateLimitMode: "strict" | "soft" | "lax",
+		) {
+			await harness.setProjectMode(mode);
+			const limits = {
+				rateLimitMode,
+				modelRateLimits: { [canonicalModel]: { maxRpm: 1 } },
+			};
+			if (mode === "credits") {
+				await cdb
+					.insert(tables.providerKey)
+					.values({ ...managedAtlasKey("atlas-limited", 0), ...limits });
+			} else {
+				await cdb
+					.update(tables.providerKey)
+					.set(limits)
+					.where(eq(tables.providerKey.id, byokId));
+			}
+		}
+
+		function expectMinuteLimit(response: Response) {
+			expect(response.status).toBe(429);
+			const seconds = Number(response.headers.get("Retry-After"));
+			expect(seconds).toBeGreaterThan(0);
+			expect(seconds).toBeLessThanOrEqual(60);
+		}
+
+		describe.each(["api-keys", "credits"] as const)(
+			"%s video key limits",
+			(mode) => {
+				test("returns a retryable 429 when the only eligible key reaches its model cap", async () => {
+					await limitAtlasKey(mode, "strict");
+					await submit({ prompt });
+					expectMinuteLimit(await request({ prompt }));
+					expectMinuteLimit(await request({ model: canonicalModel, prompt }));
+					expect(getMockVideos()).toHaveLength(1);
+				});
+
+				test("returns a retryable 429 for a capped draft even with a free alternate key", async () => {
+					await limitAtlasKey(mode, "soft");
+					if (mode === "api-keys") {
+						await harness.setProjectMode("hybrid");
+					}
+					const draft = await submit({ prompt, draft: true });
+					setMockVideoStatus(draft.upstreamId, "completed");
+					await processPendingVideoJobs();
+					await cdb
+						.insert(tables.providerKey)
+						.values(managedAtlasKey("atlas-spare", 1));
+					expectMinuteLimit(await request({ draft_id: draft.id }));
+					const keyId = draft.providerKeyId ?? draft.managedProviderKeyId!;
+					await cdb
+						.update(tables.providerKey)
+						.set({ status: "inactive" })
+						.where(eq(tables.providerKey.id, keyId));
+					expect((await request({ draft_id: draft.id })).status).toBe(400);
+					expect(getMockVideos()).toHaveLength(1);
+				});
+
+				test("exempts only explicit video requests from lax caps, including draft completion", async () => {
+					await limitAtlasKey(mode, "lax");
+					const draft = await submit({ prompt, draft: true });
+					setMockVideoStatus(draft.upstreamId, "completed");
+					await processPendingVideoJobs();
+					expectMinuteLimit(await request({ model: canonicalModel, prompt }));
+					expectMinuteLimit(
+						await request({ model: canonicalModel, draft_id: draft.id }),
+					);
+					const next = await submit({ prompt });
+					const final = await submit({ draft_id: draft.id });
+					for (const job of [next, final]) {
+						expect(job.usedMode).toBe(mode);
+						expect(job.providerKeyId).toBe(draft.providerKeyId);
+						expect(job.managedProviderKeyId).toBe(draft.managedProviderKeyId);
+					}
+					const id = draft.providerKeyId ?? draft.managedProviderKeyId;
+					expect(
+						await redisClient.zcard(
+							"rate_limit:provider_key_model:rpm:" + id + ":" + canonicalModel,
+						),
+					).toBe(3);
+				});
+			},
+		);
+
+		test("hybrid video key limits keep explicit lax BYOK requests off credits and return the earliest retry", async () => {
+			await limitAtlasKey("api-keys", "lax");
+			await harness.setProjectMode("hybrid");
+			await cdb
+				.insert(tables.providerKey)
+				.values({ ...managedAtlasKey("atlas-platform", 0), maxRpd: 1 });
+			expect((await submit({ prompt })).providerKeyId).toBe(byokId);
+			expect((await submit({ prompt })).providerKeyId).toBe(byokId);
+			expect(
+				(await submit({ model: canonicalModel, prompt })).managedProviderKeyId,
+			).toBe("atlas-platform");
+			expectMinuteLimit(await request({ model: canonicalModel, prompt }));
+			expect(getMockVideos()).toHaveLength(3);
+		});
+
 		test("checks model restrictions again when retrying a rejected managed key", async () => {
 			const revoked = createServer((req, res) => {
 				req.resume();
@@ -550,8 +654,17 @@ describe("videos", () => {
 						...managedAtlasKey("atlas-excluded", 1),
 						allowedModels: ["kling-v3-0"],
 					},
-					managedAtlasKey("atlas-fallback", 2),
+					{
+						...managedAtlasKey("atlas-fallback", 2),
+						maxRpd: 1,
+						rateLimitMode: "lax",
+					},
 				]);
+				await redisClient.zadd(
+					"rate_limit:provider_key:rpd:atlas-fallback",
+					Date.now(),
+					"seed",
+				);
 				const job = await submit({ prompt, draft: true });
 				expect(job.managedProviderKeyId).toBe("atlas-fallback");
 				expect(
@@ -3109,6 +3222,52 @@ describe("videos", () => {
 			}),
 		});
 	}
+
+	test("Gemini Omni downloads use the creating BYOK key after its daily cap is reached", async () => {
+		const upstream = await startGeminiInteractionsMock(
+			completedOmniInteraction(5793),
+		);
+		try {
+			await cdb
+				.update(tables.providerKey)
+				.set({ maxRpd: 1 })
+				.where(eq(tables.providerKey.id, "provider-key-ai-studio"));
+			const response = await createOmniVideo({ size: "360x640", seconds: 3 });
+			expect(response.status).toBe(200);
+			const { id } = await response.json();
+			await processPendingVideoJobs();
+			const download = async () => {
+				const result = await app.request(`/v1/videos/${id}/content`, {
+					headers: { Authorization: "Bearer real-token" },
+				});
+				expect(result.status).toBe(200);
+				expect(await result.text()).toBe("omni-video-bytes");
+				expect(
+					upstream.requests.at(-1)?.apiKey === upstream.requests[0]?.apiKey,
+				).toBe(true);
+			};
+			const blocked = await createOmniVideo({ size: "360x640", seconds: 3 });
+			expect(blocked.status).toBe(429);
+			expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(60);
+			await download();
+			const spare = "omni-spare";
+			await cdb.insert(tables.providerKey).values({
+				id: spare,
+				provider: "google-ai-studio",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				...encryptProviderKeyForStorage("other-fixture", spare, "org-id"),
+			});
+			await download();
+			expect(
+				await redisClient.zcard(
+					"rate_limit:provider_key:rpd:provider-key-ai-studio",
+				),
+			).toBe(1);
+		} finally {
+			await upstream.close();
+		}
+	});
 
 	test("/v1/videos runs Gemini Omni through the AI Studio Interactions API", async () => {
 		const upstream = await startGeminiInteractionsMock(

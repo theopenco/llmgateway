@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import { isContentFilterClassifierCompliant } from "@/chat/tools/content-filter-classifier.js";
 import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-error.js";
 import { getProviderEnv } from "@/chat/tools/get-provider-env.js";
+import { assertProviderKeysNotRateLimited } from "@/chat/tools/provider-key-rate-limit-error.js";
 import {
 	getCredentialSetting,
 	resolvePlatformCredential,
@@ -35,13 +36,14 @@ import {
 	findApiKeyByToken,
 	findEffectiveDiscount,
 	findRoutingScoreAdjustment,
-	findManagedProviderKey,
 	findOrganizationById,
 	findProjectById,
 	findProviderKey,
 	getContentFilterSettings,
 	hasManagedProviderCredential,
 	type GatewayApiKey,
+	listEligibleProviderKeys,
+	listManagedProviderKeyCandidates,
 } from "@/lib/cached-queries.js";
 import {
 	complianceBlockMessage,
@@ -67,6 +69,10 @@ import { validateRequestModelAccess } from "@/lib/iam.js";
 import { recordProviderKeyUsageById } from "@/lib/logs.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import {
+	getRateLimitedProviderKeys,
+	ProviderKeyRateLimitError,
+} from "@/lib/provider-key-rate-limit.js";
 import { getProviderMetricsForRouting } from "@/lib/provider-metrics-for-routing.js";
 import { markRequestLogged } from "@/lib/request-log-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
@@ -176,6 +182,7 @@ import {
 	KLING_DRAFT_TTL_MS,
 } from "@llmgateway/shared/video-generation-config";
 
+import type { ProviderKeyRateLimitExemption } from "@/lib/provider-key-rate-limit.js";
 import type { ServerTypes } from "@/vars.js";
 import type { ResolvedRoutingConfig } from "@llmgateway/shared/routing-config";
 import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
@@ -1076,6 +1083,13 @@ interface ProviderContext {
 interface VideoKeyExclusions {
 	providerKeyIds?: ReadonlySet<string>;
 	envIndices?: ReadonlySet<number>;
+}
+
+interface VideoKeySelection {
+	organizationId: string;
+	model: string;
+	variant: EnvVarVariant | undefined;
+	rateLimitExemption: ProviderKeyRateLimitExemption;
 }
 
 /**
@@ -2216,56 +2230,22 @@ function getManagedVideoCredentialFilter(
 	};
 }
 
-async function findManagedVideoKey(
+async function listManagedVideoKeys(
 	providerId: Provider,
-	organizationId: string,
-	model: string,
-	variant?: EnvVarVariant,
+	selection: VideoKeySelection,
 	pinnedKeyId?: string,
 ) {
 	const videoFilter = getManagedVideoCredentialFilter(providerId);
-	return await findManagedProviderKey(providerId, {
-		model,
-		selectionScope: model,
-		organizationId,
-		variant,
+	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
+	return await listManagedProviderKeyCandidates(providerId, {
+		organizationId: selection.organizationId,
+		variant: selection.variant,
 		pinnedKeyId,
 		filter: (key) =>
-			providerKeyAllowsModel(key.allowedModels, model) &&
+			providerKeyAllowsModel(key.allowedModels, selection.model) &&
+			Boolean(key.config?.baseUrl ?? defaultBaseUrl) &&
 			(videoFilter?.(key) ?? true),
-		advanceRoundRobin: false,
 	});
-}
-
-/**
- * Whether a managed credential exists that can serve video generation for the
- * provider, i.e. one that is video-eligible and carries every setting video
- * generation needs. Used for routing availability, where a provider with a
- * usable managed credential must be offered even with no env var set.
- */
-async function hasManagedVideoCredential(
-	providerId: Provider,
-	defaultBaseUrl: string | null,
-	organizationId: string,
-	model: string,
-	variant?: EnvVarVariant,
-): Promise<boolean> {
-	const managedKey = await findManagedVideoKey(
-		providerId,
-		organizationId,
-		model,
-		variant,
-	);
-	if (!managedKey) {
-		return false;
-	}
-	if (!(managedKey.config?.baseUrl ?? defaultBaseUrl)) {
-		return false;
-	}
-	if (isGoogleVertexVideoProvider(providerId) && !managedKey.config?.project) {
-		return false;
-	}
-	return true;
 }
 
 function getVideoExcludedConfigIndices(
@@ -2419,100 +2399,62 @@ function resolveByokVideoProviderContext(
 	};
 }
 
-function hasByokVideoConfiguration(
-	providerId: Provider,
-	providerKey: InferSelectModel<typeof tables.providerKey>,
-): boolean {
-	const settings = resolveByokVideoProviderSettings(providerId, providerKey);
-	return Boolean(settings.baseUrl) && settings.hasVertexProject;
+function getByokVideoKeyFilter(providerId: Provider, model: string) {
+	const filter = buildByokKeyFilter(
+		model,
+		getVideoProviderKeyFilter(providerId),
+	);
+	return (key: InferSelectModel<typeof tables.providerKey>) => {
+		const settings = resolveByokVideoProviderSettings(providerId, key);
+		return (
+			filter(key) && Boolean(settings.baseUrl) && settings.hasVertexProject
+		);
+	};
 }
 
 async function resolveProviderContext(
 	providerId: Provider,
 	project: InferSelectModel<typeof tables.project>,
-	organizationId: string,
+	selection: VideoKeySelection,
 	requestId: string,
-	selectionScope: string,
 	exclusions: VideoKeyExclusions = {},
 ): Promise<ProviderContext> {
-	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
-
-	// Which env-var variant (`__ENTERPRISE` / `__PLANS` overrides) applies to
-	// this org's env-credential reads. Undefined = base vars only.
-	const organization = await findOrganizationById(organizationId);
-	const envVariant = getLicensedOrganizationEnvVariant(organization);
-
-	if (project.mode === "api-keys") {
+	if (project.mode !== "credits") {
+		const { organizationId, model, rateLimitExemption } = selection;
+		const filter = getByokVideoKeyFilter(providerId, model);
 		const providerKey = await findProviderKey(
 			organizationId,
 			providerId,
-			selectionScope,
+			model,
 			exclusions.providerKeyIds,
-			buildByokKeyFilter(selectionScope, getVideoProviderKeyFilter(providerId)),
-			undefined,
-			selectionScope,
+			filter,
+			rateLimitExemption,
+			model,
 		);
-		if (!providerKey) {
+		if (providerKey) {
+			return resolveByokVideoProviderContext(
+				providerId,
+				providerKey,
+				requestId,
+			);
+		}
+		if (project.mode === "api-keys") {
+			await assertProviderKeysNotRateLimited(organizationId, providerId, {
+				model,
+				filter,
+				rateLimitExemption,
+				excludedKeyIds: exclusions.providerKeyIds,
+			});
 			throw new HTTPException(400, {
 				message: `No API key set for provider: ${providerId}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
 			});
 		}
-
-		return resolveByokVideoProviderContext(providerId, providerKey, requestId);
-	}
-
-	if (project.mode === "credits") {
-		return await resolvePlatformVideoProviderContext(
-			providerId,
-			organizationId,
-			requestId,
-			selectionScope,
-			envVariant,
-			defaultBaseUrl,
-			exclusions,
-		);
-	}
-
-	const providerKey = await findProviderKey(
-		organizationId,
-		providerId,
-		selectionScope,
-		exclusions.providerKeyIds,
-		buildByokKeyFilter(selectionScope, getVideoProviderKeyFilter(providerId)),
-		undefined,
-		selectionScope,
-	);
-	if (providerKey) {
-		return resolveByokVideoProviderContext(providerId, providerKey, requestId);
-	}
-
-	// A provider with any managed credential is served only by those: its
-	// `LLM_*` vars are superseded and no longer count, even when no managed
-	// credential is video-eligible — unless the organization's only ones are
-	// dedicated credentials that fall back to an env-only shared fleet.
-	const platformCanServe =
-		(await hasManagedVideoCredential(
-			providerId,
-			defaultBaseUrl,
-			organizationId,
-			selectionScope,
-			envVariant,
-		)) ||
-		(!(await hasManagedProviderCredential(providerId, organizationId)) &&
-			hasProviderEnvironmentToken(providerId));
-	if (!platformCanServe) {
-		throw new HTTPException(400, {
-			message: `No provider key or environment token set for provider: ${providerId}. Please add the provider key in the settings or switch the project mode to credits or hybrid.`,
-		});
 	}
 
 	return await resolvePlatformVideoProviderContext(
 		providerId,
-		organizationId,
+		selection,
 		requestId,
-		selectionScope,
-		envVariant,
-		defaultBaseUrl,
 		exclusions,
 	);
 }
@@ -2525,19 +2467,16 @@ async function resolveProviderContext(
  */
 async function resolvePlatformVideoProviderContext(
 	providerId: Provider,
-	organizationId: string,
+	selection: VideoKeySelection,
 	requestId: string,
-	selectionScope: string,
-	envVariant: EnvVarVariant | undefined,
-	defaultBaseUrl: string | null,
 	exclusions: VideoKeyExclusions = {},
 ): Promise<ProviderContext> {
+	const envVariant = selection.variant;
+	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
 	const videoExcludedEnvIndices = getVideoExcludedConfigIndices(providerId);
 	const platformCredential = await resolvePlatformCredential(providerId, {
-		selectionScope,
-		model: selectionScope,
-		organizationId,
-		variant: envVariant,
+		...selection,
+		selectionScope: selection.model,
 		region: undefined,
 		requiresServiceTier: false,
 		excludedEnvIndices: exclusions.envIndices?.size
@@ -2615,9 +2554,8 @@ async function resolveAlternateVideoKey(
 	failed: ProviderContext,
 	tried: TriedVideoKeys,
 	project: InferSelectModel<typeof tables.project>,
-	organizationId: string,
+	selection: VideoKeySelection,
 	requestId: string,
-	selectionScope: string,
 ): Promise<ProviderContext | null> {
 	const failedKeyId = failed.providerKeyId ?? failed.managedProviderKeyId;
 	if (failedKeyId) {
@@ -2629,9 +2567,8 @@ async function resolveAlternateVideoKey(
 		const next = await resolveProviderContext(
 			failed.providerId,
 			project,
-			organizationId,
+			selection,
 			requestId,
-			selectionScope,
 			tried,
 		);
 		// Two credential rows can carry the same token.
@@ -2648,89 +2585,48 @@ async function resolveAlternateVideoKey(
 	}
 }
 
-async function hasVideoProviderConfiguration(
+async function getVideoProviderAvailability(
 	providerId: Provider,
-	project: InferSelectModel<typeof tables.project>,
-	organizationId: string,
-	modelId: string,
-): Promise<boolean> {
-	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
+	mode: RequestContext["project"]["mode"],
+	selection: VideoKeySelection,
+) {
+	const { organizationId, model, rateLimitExemption } = selection;
+	const limited: [string, number][] = [];
+	const hasCapacity = async (
+		keys: InferSelectModel<typeof tables.providerKey>[],
+	) => {
+		const capped = await getRateLimitedProviderKeys(
+			keys,
+			rateLimitExemption,
+			model,
+		);
+		if (capped.size < keys.length) {
+			return true;
+		}
+		limited.push(...capped);
+		return false;
+	};
 
-	if (project.mode === "api-keys") {
-		const providerKey = await findProviderKey(
+	let available = false;
+	if (mode !== "credits") {
+		const keys = await listEligibleProviderKeys(
 			organizationId,
 			providerId,
-			modelId,
-			undefined,
-			buildByokKeyFilter(modelId, getVideoProviderKeyFilter(providerId)),
-			undefined,
-			modelId,
+			getByokVideoKeyFilter(providerId, model),
 		);
-		return Boolean(
-			providerKey && hasByokVideoConfiguration(providerId, providerKey),
-		);
+		available = await hasCapacity(keys);
 	}
-
-	if (project.mode === "credits") {
-		return await hasPlatformVideoConfiguration(
-			providerId,
-			defaultBaseUrl,
-			organizationId,
-			modelId,
-		);
+	if (!available && mode !== "api-keys") {
+		const keys = await listManagedVideoKeys(providerId, selection);
+		available =
+			(await hasCapacity(keys)) ||
+			(!(await hasManagedProviderCredential(providerId, organizationId)) &&
+				hasVideoEnvConfiguration(
+					providerId,
+					getDefaultVideoProviderBaseUrl(providerId),
+				));
 	}
-
-	const providerKey = await findProviderKey(
-		organizationId,
-		providerId,
-		modelId,
-		undefined,
-		buildByokKeyFilter(modelId, getVideoProviderKeyFilter(providerId)),
-		undefined,
-		modelId,
-	);
-	if (providerKey) {
-		return hasByokVideoConfiguration(providerId, providerKey);
-	}
-
-	return await hasPlatformVideoConfiguration(
-		providerId,
-		defaultBaseUrl,
-		organizationId,
-		modelId,
-	);
-}
-
-/**
- * Whether LLM Gateway holds a credential of its own that can serve video
- * generation for the provider — a managed credential, or the provider's env
- * vars when no managed credential has superseded them.
- */
-async function hasPlatformVideoConfiguration(
-	providerId: Provider,
-	defaultBaseUrl: string | null,
-	organizationId: string,
-	modelId: string,
-): Promise<boolean> {
-	const organization = await findOrganizationById(organizationId);
-	const variant = getLicensedOrganizationEnvVariant(organization);
-	if (
-		await hasManagedVideoCredential(
-			providerId,
-			defaultBaseUrl,
-			organizationId,
-			modelId,
-			variant,
-		)
-	) {
-		return true;
-	}
-	// The env vars count only when no managed credential supersedes them, which
-	// includes dedicated credentials that fall back to an env-only shared fleet.
-	return (
-		!(await hasManagedProviderCredential(providerId, organizationId)) &&
-		hasVideoEnvConfiguration(providerId, defaultBaseUrl)
-	);
+	return { providerId, available, limited };
 }
 
 function hasVideoEnvConfiguration(
@@ -2775,13 +2671,14 @@ async function resolveVideoExecution(
 	referenceAudioCount: number,
 	includeAudio: boolean,
 	project: InferSelectModel<typeof tables.project>,
-	organizationId: string,
+	selection: VideoKeySelection,
 	requestId: string,
 	noFallback: boolean,
 	xNoFallbackHeaderSet: boolean,
 	routingCfg: ResolvedRoutingConfig,
 	draftJob?: VideoJobRecord,
 ): Promise<ResolvedVideoExecution> {
+	const { organizationId } = selection;
 	const providerDiscountResolver =
 		createProviderDiscountResolver(organizationId);
 	const providerRoutingScoreMultiplierResolver =
@@ -2826,51 +2723,51 @@ async function resolveVideoExecution(
 			: modelInfo.providers.filter((provider) => provider.videoGenerations)
 		).map((provider) => provider.providerId as Provider),
 	);
-	const configuredProviders = new Set(
-		(
-			await Promise.all(
-				[...candidateProviderIds].map(async (providerId) =>
-					(await hasVideoProviderConfiguration(
-						providerId,
-						project,
-						organizationId,
-						modelInfo.id,
-					))
-						? providerId
-						: null,
+	const availability = draftJob
+		? []
+		: await Promise.all(
+				[...candidateProviderIds].map((providerId) =>
+					getVideoProviderAvailability(providerId, project.mode, selection),
 				),
-			)
-		).filter((providerId): providerId is Provider => providerId !== null),
+			);
+	const configuredProviders = new Set(
+		draftJob
+			? [draftJob.usedProvider as Provider]
+			: availability
+					.filter((probe) => probe.available)
+					.map((probe) => probe.providerId),
 	);
 	const configuredEligibleMappings = eligibleMappings.filter((provider) =>
 		configuredProviders.has(provider.providerId as Provider),
 	);
-
-	if (
-		!requestedProvider &&
-		configuredProviders.size > 0 &&
-		configuredEligibleMappings.length === 0
-	) {
-		throw new HTTPException(400, {
-			message: formatVideoProviderConstraintSummary(
-				modelInfo.id,
-				modelInfo.providers.filter(
-					(provider) =>
-						provider.videoGenerations &&
-						configuredProviders.has(provider.providerId as Provider),
-				),
-				videoSize,
-				videoDurationSeconds,
-				inputMode,
-				inputImageCount,
-				referenceVideoCount,
-				referenceAudioCount,
-				includeAudio,
-			),
-		});
-	}
-
 	if (configuredEligibleMappings.length === 0) {
+		const limited = availability
+			.filter((probe) =>
+				eligibleMappings.some(
+					(mapping) => mapping.providerId === probe.providerId,
+				),
+			)
+			.flatMap((probe) => probe.limited);
+		assertVideoKeysNotRateLimited(new Map(limited));
+		if (!requestedProvider && configuredProviders.size > 0) {
+			throw new HTTPException(400, {
+				message: formatVideoProviderConstraintSummary(
+					modelInfo.id,
+					modelInfo.providers.filter(
+						(provider) =>
+							provider.videoGenerations &&
+							configuredProviders.has(provider.providerId as Provider),
+					),
+					videoSize,
+					videoDurationSeconds,
+					inputMode,
+					inputImageCount,
+					referenceVideoCount,
+					referenceAudioCount,
+					includeAudio,
+				),
+			});
+		}
 		throw new HTTPException(400, {
 			message: `No configured provider is available for model ${modelInfo.id} and size ${videoSize.size}.`,
 		});
@@ -2964,13 +2861,12 @@ async function resolveVideoExecution(
 
 	const providerMapping = orderedMappings[0];
 	const providerContext = draftJob
-		? await resolveVideoDraftProviderContext(draftJob, requestId)
+		? await resolveVideoDraftProviderContext(draftJob, requestId, selection)
 		: await resolveProviderContext(
 				providerMapping.providerId as Provider,
 				project,
-				organizationId,
+				selection,
 				requestId,
-				modelInfo.id,
 			);
 	return {
 		providerMapping,
@@ -3538,19 +3434,33 @@ function shouldProxyDirectUpstreamVideoContent(job: VideoJobRecord): boolean {
 	);
 }
 
+function assertVideoKeysNotRateLimited(limited: ReadonlyMap<string, number>) {
+	if (limited.size > 0) {
+		throw new ProviderKeyRateLimitError(
+			"All eligible video credentials are at their configured rate limit. Please try again later.",
+			limited,
+		);
+	}
+}
+
+async function assertVideoDraftKeyCapacity(
+	key: InferSelectModel<typeof tables.providerKey>,
+	selection: VideoKeySelection,
+) {
+	const limited = await getRateLimitedProviderKeys(
+		[key],
+		selection.rateLimitExemption,
+		selection.model,
+	);
+	assertVideoKeysNotRateLimited(limited);
+}
+
 async function findManagedDraftKey(
-	job: VideoJobRecord,
 	provider: Provider,
 	pinnedKeyId: string,
+	selection: VideoKeySelection,
 ) {
-	const organization = await findOrganizationById(job.organizationId);
-	const key = await findManagedVideoKey(
-		provider,
-		job.organizationId,
-		job.model,
-		getLicensedOrganizationEnvVariant(organization),
-		pinnedKeyId,
-	);
+	const [key] = await listManagedVideoKeys(provider, selection, pinnedKeyId);
 	if (!key) {
 		throw new HTTPException(400, {
 			message: "The credential that created this draft is unavailable",
@@ -3561,7 +3471,7 @@ async function findManagedDraftKey(
 
 async function resolveVideoJobProviderContext(
 	job: VideoJobRecord,
-	requireCreatingKey = false,
+	draftSelection?: VideoKeySelection,
 ): Promise<{
 	providerId: Provider;
 	baseUrl: string;
@@ -3576,37 +3486,20 @@ async function resolveVideoJobProviderContext(
 	const binding = videoCredentialBinding(job);
 
 	if (job.usedMode === "api-keys") {
-		// Prefer the key that created the job: some providers (Gemini Files API
-		// outputs) scope job content to the creating key.
-		const providerFilter = getVideoProviderKeyFilter(providerId);
-		const keyFilter = requireCreatingKey
-			? buildByokKeyFilter(job.model, providerFilter)
-			: providerFilter;
-		const creatingKey = job.providerKeyId
-			? await findProviderKey(
-					job.organizationId,
-					providerId,
-					job.usedModel,
-					undefined,
-					(key) => key.id === job.providerKeyId && (keyFilter?.(key) ?? true),
-					undefined,
-					requireCreatingKey ? job.model : undefined,
-				)
-			: undefined;
-		if ((requireCreatingKey || binding) && !creatingKey) {
+		const keys = await listEligibleProviderKeys(
+			job.organizationId,
+			providerId,
+			draftSelection
+				? getByokVideoKeyFilter(providerId, job.model)
+				: getVideoProviderKeyFilter(providerId),
+		);
+		const creatingKey = keys.find((key) => key.id === job.providerKeyId);
+		if ((draftSelection || binding) && !creatingKey) {
 			throw new HTTPException(400, {
 				message: "The API key that created this draft is unavailable",
 			});
 		}
-		const providerKey =
-			creatingKey ??
-			(await findProviderKey(
-				job.organizationId,
-				providerId,
-				job.usedModel,
-				undefined,
-				keyFilter,
-			));
+		const providerKey = creatingKey ?? keys[0];
 		if (!providerKey) {
 			throw new HTTPException(400, {
 				message: `No API key set for provider: ${providerId}`,
@@ -3638,6 +3531,9 @@ async function resolveVideoJobProviderContext(
 				message: "The credential that created this draft is unavailable",
 			});
 		}
+		if (draftSelection) {
+			await assertVideoDraftKeyCapacity(providerKey, draftSelection);
+		}
 		return {
 			providerId,
 			baseUrl,
@@ -3653,8 +3549,12 @@ async function resolveVideoJobProviderContext(
 	// with the same variant so an enterprise/plan org's job created with a
 	// variant override is also polled with it.
 	if (job.managedProviderKeyId) {
-		const managedKey = requireCreatingKey
-			? await findManagedDraftKey(job, providerId, job.managedProviderKeyId)
+		const managedKey = draftSelection
+			? await findManagedDraftKey(
+					providerId,
+					job.managedProviderKeyId,
+					draftSelection,
+				)
 			: await findManagedProviderKeyById(job.managedProviderKeyId);
 		if (!managedKey) {
 			throw new HTTPException(500, {
@@ -3683,6 +3583,9 @@ async function resolveVideoJobProviderContext(
 				message: "The credential that created this draft is unavailable",
 			});
 		}
+		if (draftSelection) {
+			await assertVideoDraftKeyCapacity(managedKey, draftSelection);
+		}
 		return {
 			providerId,
 			baseUrl,
@@ -3693,7 +3596,7 @@ async function resolveVideoJobProviderContext(
 	}
 
 	if (
-		requireCreatingKey &&
+		draftSelection &&
 		(job.providerConfigIndex === null ||
 			(await hasManagedProviderCredential(providerId, job.organizationId)))
 	) {
@@ -3835,8 +3738,9 @@ async function requireVideoDraft(
 async function resolveVideoDraftProviderContext(
 	job: VideoJobRecord,
 	requestId: string,
+	selection: VideoKeySelection,
 ): Promise<ProviderContext> {
-	const context = await resolveVideoJobProviderContext(job, true);
+	const context = await resolveVideoJobProviderContext(job, selection);
 	return {
 		...context,
 		requestId,
@@ -6193,6 +6097,14 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			};
 
 	const { normalizedModel, requestedProvider } = getVideoModel(request.model);
+	const keySelection: VideoKeySelection = {
+		organizationId: organization.id,
+		model: normalizedModel,
+		variant: getLicensedOrganizationEnvVariant(organization),
+		rateLimitExemption: (provider) => ({
+			explicitProvider: provider === requestedProvider,
+		}),
+	};
 	const firstFrameInput = getVideoFirstFrameInput(request);
 	const lastFrameInput = getVideoLastFrameInput(request);
 	const referenceImageInputs = getVideoReferenceImageInputs(request);
@@ -6464,7 +6376,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		referenceAudioInputs.length,
 		includeAudio,
 		project,
-		organization.id,
+		keySelection,
 		requestId,
 		noFallback,
 		xNoFallbackHeaderSet,
@@ -6745,9 +6657,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				selectedProviderContext = await resolveProviderContext(
 					nextMapping.providerId as Provider,
 					project,
-					organization.id,
+					keySelection,
 					requestId,
-					modelInfo.id,
 				);
 				// A hybrid project can fall back from a BYOK provider to a
 				// credits-billed one mid-loop; re-apply the spend-cap gate the
@@ -6814,9 +6725,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				selectedProviderContext = await resolveProviderContext(
 					nextMapping.providerId as Provider,
 					project,
-					organization.id,
+					keySelection,
 					requestId,
-					modelInfo.id,
 				);
 				// A hybrid project can fall back from a BYOK provider to a
 				// credits-billed one mid-loop; re-apply the spend-cap gate the
@@ -6946,9 +6856,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						selectedProviderContext,
 						triedKeys,
 						project,
-						organization.id,
+						keySelection,
 						requestId,
-						modelInfo.id,
 					);
 					if (alternateKeyContext) {
 						selectedProviderContext = alternateKeyContext;
@@ -7007,9 +6916,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				selectedProviderContext = await resolveProviderContext(
 					nextMapping.providerId as Provider,
 					project,
-					organization.id,
+					keySelection,
 					requestId,
-					modelInfo.id,
 				);
 				// A hybrid project can fall back from a BYOK provider to a
 				// credits-billed one mid-loop; re-apply the spend-cap gate the
