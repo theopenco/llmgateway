@@ -71,7 +71,7 @@ export function decryptDataStreamSecret(
 	organizationId: string,
 ): DataStreamSecret {
 	if (!ciphertext) {
-		return {};
+		throw new Error("Missing encrypted stream credentials");
 	}
 	const encrypted = ciphertext.startsWith(SCOPED_STREAM_PREFIX)
 		? ciphertext.slice(SCOPED_STREAM_PREFIX.length)

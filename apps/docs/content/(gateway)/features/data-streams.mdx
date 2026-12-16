@@ -29,11 +29,11 @@ Events only ever carry metadata. Prompts, completions, tool calls, and tool resu
 
 ## Request filters and sampling
 
-By default, a request stream includes all projects, all keys and 100% of requests. Choose a project to narrow it to one API key. The filter uses the key ID, never the secret. A sample rate of 10% selects roughly one in ten matching log entries by a stable hash of the log ID. Retries and replays select the same entries, even after a token rotation. To change scope or sample rate, create another stream.
+By default, a request stream includes all projects, all keys and 100% of requests. Choose a project to narrow it to one API key. The filter matches the key ID recorded on each log, never the secret. Revoking an inference key does not remove its historical logs from replay. A sample rate of 10% selects roughly one in ten matching log entries by a stable hash of the log ID. Retries and replays select the same entries, even after a token rotation. To change scope or sample rate, create another stream.
 
 ## OpenTelemetry traces
 
-Choose **OpenTelemetry (OTLP)** and enter the full public HTTPS traces endpoint, usually `https://collector.example.com/v1/traces`. Enable the collector's [OTLP/HTTP JSON receiver](https://opentelemetry.io/docs/specs/otlp/#otlphttp). Use the optional bearer token field for authentication. Do not put credentials, query strings or fragments in the URL. The gateway does not follow redirects.
+Choose **OpenTelemetry (OTLP)** and enter the full public HTTPS traces endpoint, usually `https://collector.example.com/v1/traces`. Enable the collector's [OTLP/HTTP JSON receiver](https://opentelemetry.io/docs/specs/otlp/#otlphttp). Use the optional bearer token field for authentication. Do not put credentials, query strings or fragments in the URL. The gateway does not follow redirects. When changing the endpoint through the API, replace any existing bearer token or explicitly remove it with `secret.token: null`. Missing or unreadable encrypted settings stop delivery rather than sending anonymously.
 
 Each `POST` is an OTLP `ExportTraceServiceRequest` with `resourceSpans`, service name `llmgateway`, and one independent `llmgateway.request` span per selected log. Span end time is the log timestamp; start time subtracts the recorded duration. Attributes include the log, request, project and API key IDs, `gen_ai.*` model, provider and token usage, recorded cost, latency and outcome. Trace and span IDs stay the same on retry and replay. OTLP requests do not carry webhook signatures.
 
@@ -55,7 +55,7 @@ Respond with any `2xx` status to accept a webhook batch.
 - A stream advances past sampled-out entries without sending or counting them. Selected entries advance only after acceptance. Delivery is at least once; deduplicate on the webhook event `id` or the OTLP trace and span IDs.
 - Events are usually sent within 30 seconds. Delivery waits for database writes still in progress, so late writes are never skipped; while a long write runs, events can arrive a few minutes later.
 - New streams start with events created after they were added. Use replay to backfill.
-- Failed deliveries are retried with backoff, from 1 minute up to 1 hour. A stream pauses itself after 20 failed deliveries in a row, or after 3 deliveries your endpoint rejected with a `4xx` status since the last one it accepted. Owners and admins are notified; resume the stream once the endpoint is fixed and delivery continues from where it stopped.
+- Failed deliveries are retried with backoff, from 1 minute up to 1 hour. A stream pauses itself after 20 failed deliveries in a row, or after 3 permanent rejections (`400`, `401`, `403`, `404`, `405`, `410`, `413` or `422`) since the last accepted delivery. Rate limits (`429`) count as transient failures. Owners and admins are notified; resume the stream once the endpoint is fixed and delivery continues from where it stopped.
 - Delivery stops while the organization is not on the Enterprise plan or data streams are switched off for it.
 
 ## Replay

@@ -233,18 +233,32 @@ describe("data streams", () => {
 			{ id: "other-project", organizationId: "other-org", name: "Other" },
 		]);
 		await db.insert(tables.apiKey).values(
-			[apiKeyId, "other-key", "deleted-key"].map((id) => ({
+			[
+				[apiKeyId, projectId],
+				["sibling-key", "another-project"],
+				["other-key", "other-project"],
+				["deleted-key", projectId],
+			].map(([id, keyProjectId]) => ({
 				id,
 				...hashApiKeyForStorage(`stream-spec-${id}`),
-				projectId: id === "other-key" ? "other-project" : projectId,
+				projectId: keyProjectId,
 				description: "Streams",
 				createdBy: "test-user-id",
 				status:
 					id === "deleted-key" ? ("deleted" as const) : ("active" as const),
 			})),
 		);
+		await setOrg({ plan: "pro" });
+		expect((await create()).status).toBe(403);
+		expect(
+			await db.query.dataStream.findFirst({
+				where: { organizationId: ORG_ID },
+			}),
+		).toBeUndefined();
+		await setOrg({ plan: "enterprise" });
 		for (const change of [
 			{ projectId: "other-project" },
+			{ config: { ...config, apiKeyId: "sibling-key" } },
 			{ projectId: "another-project" },
 			{ config: { ...config, apiKeyId: "other-key" } },
 			{ config: { ...config, apiKeyId: "deleted-key" } },

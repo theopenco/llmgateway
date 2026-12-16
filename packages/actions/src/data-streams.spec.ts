@@ -358,6 +358,44 @@ describe("data streams", () => {
 		});
 	}
 
+	test("never replays OTLP with stale or missing encrypted credentials", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedRequests(["success"], old);
+		expect(await runDataStream(await seedCollector(old))).toEqual({
+			delivered: 1,
+		});
+		const replay = { replayFrom: old, replayTo: new Date(old.getTime() + 1) };
+		await db
+			.update(tables.dataStream)
+			.set(replay)
+			.where(eq(tables.dataStream.id, STREAM_ID));
+		const stale = await reload();
+		await db
+			.update(tables.dataStream)
+			.set({ secret: null })
+			.where(eq(tables.dataStream.id, STREAM_ID));
+		expect(await runDataStream(stale)).toEqual({ delivered: 0 });
+		expect(await runDataStream(await reload())).toMatchObject({
+			delivered: 0,
+			error: "Missing encrypted stream credentials",
+		});
+		expect(await reload()).toMatchObject({
+			...replay,
+			deliveredCount: 1,
+			replayCursorId: null,
+		});
+		expect(received).toHaveLength(1);
+
+		const secret = encryptDataStreamSecret({}, STREAM_ID, ORG_ID, stale);
+		await db
+			.update(tables.dataStream)
+			.set({ secret })
+			.where(eq(tables.dataStream.id, STREAM_ID));
+		expect(await runDataStream(await reload())).toEqual({ delivered: 1 });
+		expect(received[1].authorization).toBeUndefined();
+		expect(received[1].raw).toBe(received[0].raw);
+	});
+
 	test("cancels a stalled OTLP acknowledgement at the delivery deadline", async () => {
 		const stream = await seedCollector(new Date());
 		const deadline = new AbortController();
@@ -496,7 +534,30 @@ describe("data streams", () => {
 			});
 			const deliveredIds = () =>
 				received.flatMap((post) => post.body.events.map((event) => event.id));
-			const first = await runDataStream(stream);
+			if (sampleRate > 0) {
+				status = 503;
+				expect(await runDataStream(stream)).toMatchObject({
+					delivered: 0,
+					error: "Destination responded 503",
+				});
+				expect(await reload()).toMatchObject({
+					deliveredCount: 0,
+					cursorId: "",
+				});
+				status = 200;
+			}
+			const first = await runDataStream(await reload());
+			if (sampleRate > 0) {
+				const failed = received.shift()!;
+				expect(received[0].raw).toBe(failed.raw);
+				for (const post of [failed, received[0]]) {
+					const [timestamp, signature] = post.signature.split(",");
+					const digest = createHmac("sha256", SIGNING_SECRET)
+						.update(`${timestamp.slice(2)}.${post.raw}`)
+						.digest("hex");
+					expect(signature).toBe(`v1=${digest}`);
+				}
+			}
 			const selected = deliveredIds();
 			expect(first).toEqual({ delivered: selected.length });
 			expect(selected.length).toBeLessThan(logs.length);
