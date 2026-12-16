@@ -1174,6 +1174,12 @@ export async function handleDecisionRequest(
 						requestId,
 						usedProvider: providerId,
 						usedModel: upstreamModel,
+						sentSafetyIdentifier:
+							!attempt.providerKey &&
+							forwardedSafetyIdentifier(
+								attempt.managedKey,
+								organizationSafetyIdentifier,
+							) !== undefined,
 					});
 				}
 				const nextAttempt = shouldRetryAlternateKey(
