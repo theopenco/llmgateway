@@ -389,7 +389,7 @@ adminFlaggedPayloads.openapi(reportFlaggedPayload, async (c) => {
 	});
 
 	await db.transaction(async (tx) => {
-		await tx
+		const reported = await tx
 			.update(payload)
 			.set({
 				reportedAt,
@@ -400,7 +400,13 @@ adminFlaggedPayloads.openapi(reportFlaggedPayload, async (c) => {
 					existing.expiresAt,
 				),
 			})
-			.where(eq(payload.id, id));
+			.where(eq(payload.id, id))
+			.returning({ id: payload.id });
+		// Expiry can delete the payload after the read above; place no hold for
+		// a report that was not recorded.
+		if (reported.length === 0) {
+			throw new HTTPException(404, { message: "Flagged payload not found" });
+		}
 		await tx
 			.update(tables.organization)
 			.set({ legalHoldUntil })
