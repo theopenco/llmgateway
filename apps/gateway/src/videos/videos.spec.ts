@@ -641,6 +641,126 @@ describe("videos", () => {
 			}
 		});
 
+		test.each(["managed", "byok"] as const)(
+			"blocks a replaced %s account on the same credential row",
+			async (source) => {
+				const managed = source === "managed";
+				const id = managed ? "managed-atlas-pinned" : "provider-key-atlascloud";
+				if (managed) {
+					await harness.setProjectMode("credits");
+					await cdb.insert(tables.providerKey).values(managedAtlasKey(id, 0));
+				}
+				const draft = await submit({ prompt, draft: true });
+				await db
+					.update(tables.videoJob)
+					.set({ status: "completed" })
+					.where(eq(tables.videoJob.id, draft.id));
+				const polling = await submit({ prompt });
+				setMockVideoStatus(polling.upstreamId, "completed");
+				const replacement = mockServerUrl + "/replacement";
+				await cdb
+					.update(tables.providerKey)
+					.set(
+						managed
+							? { config: { baseUrl: replacement } }
+							: { baseUrl: replacement },
+					)
+					.where(eq(tables.providerKey.id, id));
+				await clearCache();
+				const changedEndpoint = await request({ draft_id: draft.id });
+				expect(changedEndpoint.status).toBe(400);
+				expect(await changedEndpoint.text()).toContain(
+					"credential that created this draft is unavailable",
+				);
+				await cdb
+					.update(tables.providerKey)
+					.set({
+						...(managed
+							? { config: { baseUrl: mockServerUrl } }
+							: { baseUrl: mockServerUrl }),
+						...encryptProviderKeyForStorage(
+							"replacement-fixture",
+							id,
+							managed ? null : "org-id",
+						),
+					})
+					.where(eq(tables.providerKey.id, id));
+				await clearCache();
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				expect(getMockVideos()).toHaveLength(2);
+				const fetchSpy = vi.spyOn(globalThis, "fetch");
+				try {
+					await processPendingVideoJobs();
+					expect(
+						fetchSpy.mock.calls.some(([input]) =>
+							String(input).includes(polling.upstreamId),
+						),
+					).toBe(false);
+				} finally {
+					fetchSpy.mockRestore();
+				}
+				const pending = await db.query.videoJob.findFirst({
+					where: { id: { eq: polling.id } },
+				});
+				expect(pending?.upstreamStatusResponse).toMatchObject({
+					llmgateway_poll_error_count: 1,
+				});
+			},
+		);
+
+		test("never polls another BYOK account when the creating key is unavailable", async () => {
+			const job = await submit({ prompt });
+			setMockVideoStatus(job.upstreamId, "completed");
+			const id = "atlas-poll-other";
+			await cdb.insert(tables.providerKey).values({
+				id,
+				provider: "atlascloud",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				...encryptProviderKeyForStorage("other-fixture", id, "org-id"),
+			});
+			await cdb
+				.update(tables.providerKey)
+				.set({ status: "inactive" })
+				.where(eq(tables.providerKey.id, job.providerKeyId!));
+			await processPendingVideoJobs();
+			const pending = await db.query.videoJob.findFirst({
+				where: { id: { eq: job.id } },
+			});
+			expect(pending?.upstreamStatusResponse).toMatchObject({
+				llmgateway_poll_error_count: 1,
+			});
+			expect(pending?.resultLoggedAt).toBeNull();
+		});
+
+		test("polls an unlicensed enterprise organization's base credential", async () => {
+			await harness.setProjectMode("credits");
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "atlas-base-fixture");
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+			vi.stubEnv(
+				"LLM_ATLASCLOUD_API_KEY__ENTERPRISE",
+				"atlas-enterprise-fixture",
+			);
+			vi.stubEnv(
+				"LLM_ATLASCLOUD_BASE_URL__ENTERPRISE",
+				mockServerUrl + "/enterprise",
+			);
+			try {
+				const job = await submit({ prompt, draft: true });
+				setMockVideoStatus(job.upstreamId, "completed");
+				await harness.setOrganizationPlan("enterprise");
+				vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", getApiKeyHashSecret());
+				vi.stubEnv("NODE_ENV", "production");
+				await processPendingVideoJobs();
+				const polled = await db.query.videoJob.findFirst({
+					where: { id: { eq: job.id } },
+				});
+				expect(polled?.status).toBe("completed");
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
 		test("checks the pinned managed key again before spending on a draft", async () => {
 			await harness.setProjectMode("credits");
 			const id = "managed-atlas-draft";
@@ -1856,6 +1976,53 @@ describe("videos", () => {
 				where: { id: { eq: draft.id } },
 			}))!;
 		}
+
+		test("completes a legacy Seedance environment draft without a credential fingerprint", async () => {
+			await harness.setProjectMode("credits");
+			vi.stubEnv("LLM_BYTEDANCE_API_KEY", "seedance-env-fixture");
+			const localFetch = globalThis.fetch;
+			const upstream = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation((_url, init) =>
+					localFetch(mockServerUrl + "/contents/generations/tasks", init),
+				);
+			try {
+				const job = await createCompletedDraft();
+				expect(job.providerConfigIndex).toBe(0);
+				await db
+					.update(tables.videoJob)
+					.set({
+						upstreamCreateResponse: {
+							llmgateway_video_draft: true,
+							llmgateway_requested_duration_seconds: 5,
+							llmgateway_requested_resolution: "480p",
+							llmgateway_video_token_pricing: {
+								includeAudio: false,
+								hasVideoInput: false,
+							},
+						},
+					})
+					.where(eq(tables.videoJob.id, job.id));
+				const response = await request({
+					model: "seedance-2-5",
+					draft_id: job.id,
+					size: "1920x1080",
+				});
+				expect(response.status).toBe(200);
+				const final = await response.json();
+				const rendered = await db.query.videoJob.findFirst({
+					where: { id: { eq: final.id } },
+				});
+				expect(getMockVideo(rendered!.upstreamId)?.requestBody).toEqual({
+					model: "dreamina-seedance-2-5-260628",
+					content: [{ type: "draft_task", draft_task: { id: job.upstreamId } }],
+					resolution: "1080p",
+				});
+			} finally {
+				upstream.mockRestore();
+				vi.unstubAllEnvs();
+			}
+		});
 
 		test("renders a 480p draft, then renders it again at 4K on the same credential", async () => {
 			const draftJob = await createCompletedDraft();

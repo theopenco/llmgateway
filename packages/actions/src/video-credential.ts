@@ -9,23 +9,71 @@ import {
 	getApiKeyFingerprint,
 	getApiKeyFingerprints,
 } from "@llmgateway/shared/api-key-hash";
+import { isKling45Preview } from "@llmgateway/shared/video-generation-config";
 
 function videoCredentialIdentity(
 	provider: Provider,
 	baseUrl: string,
 	token: string,
+	keyId?: string,
 ): string {
-	return JSON.stringify(["video-env:v1", provider, baseUrl, token]);
+	return JSON.stringify(
+		keyId === undefined
+			? ["video-env:v1", provider, baseUrl, token]
+			: ["video-key:v1", provider, keyId, baseUrl, token],
+	);
 }
 
-export function videoEnvCredentialPin(
+export function videoCredentialPin(context: {
+	providerId: Provider;
+	baseUrl: string;
+	token: string;
+	providerKeyId?: string;
+	managedProviderKeyId?: string;
+}): string {
+	return getApiKeyFingerprint(
+		videoCredentialIdentity(
+			context.providerId,
+			context.baseUrl,
+			context.token,
+			context.providerKeyId ?? context.managedProviderKeyId,
+		),
+	);
+}
+
+export function matchesVideoCredential(
+	pin: unknown,
 	provider: Provider,
 	baseUrl: string,
 	token: string,
-): string {
-	return getApiKeyFingerprint(
-		videoCredentialIdentity(provider, baseUrl, token),
+	keyId?: string,
+): boolean {
+	return (
+		typeof pin === "string" &&
+		getApiKeyFingerprints(
+			videoCredentialIdentity(provider, baseUrl, token, keyId),
+		).includes(pin)
 	);
+}
+
+export function videoCredentialBinding(job: {
+	model: string;
+	usedProvider: string;
+	upstreamCreateResponse: unknown;
+}) {
+	const metadata = job.upstreamCreateResponse as Record<string, unknown> | null;
+	const pin =
+		metadata?.llmgateway_video_credential_pin ??
+		metadata?.llmgateway_video_env_pin;
+	// Legacy Seedance drafts only stored their row ID or environment index.
+	if (
+		pin === undefined &&
+		!(job.usedProvider === "atlascloud" && isKling45Preview(job.model)) &&
+		metadata?.llmgateway_draft_managed_key === undefined
+	) {
+		return undefined;
+	}
+	return { pin };
 }
 
 // An env index can change owners. Match the key and endpoint in the current
@@ -55,12 +103,7 @@ export function resolvePinnedVideoEnvCredential(
 				undefined,
 				variant,
 			) ?? defaultBaseUrl;
-		if (
-			baseUrl &&
-			getApiKeyFingerprints(
-				videoCredentialIdentity(provider, baseUrl, token),
-			).includes(pin)
-		) {
+		if (baseUrl && matchesVideoCredential(pin, provider, baseUrl, token)) {
 			return { token, baseUrl, configIndex };
 		}
 	}

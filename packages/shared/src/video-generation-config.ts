@@ -628,6 +628,8 @@ export function isKling45Preview(modelId: string): boolean {
 	);
 }
 
+export const KLING_DRAFT_TTL_MS = 14 * 86_400_000;
+
 function isKlingOmniVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "kling-v3-0-omni";
 }

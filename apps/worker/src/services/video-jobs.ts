@@ -9,6 +9,8 @@ import {
 	managedCredentialOptions,
 	readProviderKey,
 	resolvePinnedVideoEnvCredential,
+	videoCredentialBinding,
+	matchesVideoCredential,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import {
@@ -35,7 +37,6 @@ import {
 import { logger } from "@llmgateway/logger";
 import {
 	type EnvVarVariant,
-	getOrganizationEnvVariant,
 	getProviderEnvConfig,
 	getProviderEnvValue,
 	getProviderEnvVar,
@@ -57,6 +58,7 @@ import {
 	isProviderUrlGuardEnabled,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
+import { getLicensedOrganizationEnvVariant } from "@llmgateway/shared/enterprise-license";
 import {
 	createSignedGcsReadUrl,
 	getVideoStorageExpiryDate,
@@ -347,16 +349,20 @@ async function resolveVideoProviderContext(
 ): Promise<ResolvedVideoProviderContext> {
 	const providerId = job.usedProvider as Provider;
 	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
+	const binding = videoCredentialBinding(job);
 
 	if (job.usedMode === "api-keys") {
 		let providerKey: InferSelectModel<typeof tables.providerKey> | undefined;
-		if (providerId === "fal-ai") {
+		if (providerId === "fal-ai" || binding) {
 			if (!job.providerKeyId) {
-				throw new Error("The creating fal credential is missing from this job");
+				throw new Error(
+					`The creating ${providerId} credential is missing from this job`,
+				);
 			}
 			providerKey = await db.query.providerKey.findFirst({
 				where: {
 					id: { eq: job.providerKeyId },
+					managed: { eq: false },
 					organizationId: { eq: job.organizationId },
 					provider: { eq: job.usedProvider },
 					status: { in: ["active", "pending_deletion"] },
@@ -394,10 +400,23 @@ async function resolveVideoProviderContext(
 			throw new Error(`No base URL set for provider: ${job.usedProvider}`);
 		}
 
+		const token = readProviderKey(providerKey);
+		if (
+			binding &&
+			!matchesVideoCredential(
+				binding.pin,
+				providerId,
+				baseUrl,
+				token,
+				providerKey.id,
+			)
+		) {
+			throw new Error("The credential that created this video is unavailable");
+		}
 		return {
 			baseUrl,
 			tenantControlled: Boolean(providerKey.baseUrl),
-			token: readProviderKey(providerKey),
+			token,
 			vertexTokenType: isGoogleVertexVideoProvider(providerId)
 				? resolveVertexTokenType(
 						"google-vertex",
@@ -425,10 +444,24 @@ async function resolveVideoProviderContext(
 		if (!baseUrl) {
 			throw new Error(`No base URL set for provider: ${job.usedProvider}`);
 		}
+		const token = readProviderKey(managedKey);
+		if (
+			binding &&
+			(managedKey.provider !== providerId ||
+				!matchesVideoCredential(
+					binding.pin,
+					providerId,
+					baseUrl,
+					token,
+					managedKey.id,
+				))
+		) {
+			throw new Error("The credential that created this video is unavailable");
+		}
 		return {
 			baseUrl,
 			tenantControlled: false,
-			token: readProviderKey(managedKey),
+			token,
 			vertexTokenType: isGoogleVertexVideoProvider(providerId)
 				? resolveVertexTokenType(
 						"google-vertex",
@@ -447,16 +480,14 @@ async function resolveVideoProviderContext(
 			id: { eq: job.organizationId },
 		},
 	});
-	const envVariant = getOrganizationEnvVariant(organization);
+	const envVariant = getLicensedOrganizationEnvVariant(organization);
 
-	const pin = (job.upstreamCreateResponse as Record<string, unknown> | null)
-		?.llmgateway_video_env_pin;
-	if (pin !== undefined) {
+	if (binding) {
 		const pinned = resolvePinnedVideoEnvCredential(
 			providerId,
 			envVariant,
 			defaultBaseUrl,
-			pin,
+			binding.pin,
 		);
 		if (!pinned) {
 			throw new Error("The credential that created this video is unavailable");

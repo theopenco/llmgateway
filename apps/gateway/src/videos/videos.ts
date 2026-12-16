@@ -108,7 +108,9 @@ import {
 	type RoutingMetadata,
 	type VideoPricingContext,
 	resolvePinnedVideoEnvCredential,
-	videoEnvCredentialPin,
+	videoCredentialPin,
+	videoCredentialBinding,
+	matchesVideoCredential,
 } from "@llmgateway/actions";
 import { redisClient, swrWrap } from "@llmgateway/cache";
 import {
@@ -171,6 +173,7 @@ import {
 	getGoogleAiStudioVideoFileName,
 	estimateVideoInputDurationSeconds,
 	isKling45Preview,
+	KLING_DRAFT_TTL_MS,
 } from "@llmgateway/shared/video-generation-config";
 
 import type { ServerTypes } from "@/vars.js";
@@ -3570,6 +3573,7 @@ async function resolveVideoJobProviderContext(
 }> {
 	const providerId = job.usedProvider as Provider;
 	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
+	const binding = videoCredentialBinding(job);
 
 	if (job.usedMode === "api-keys") {
 		// Prefer the key that created the job: some providers (Gemini Files API
@@ -3589,7 +3593,7 @@ async function resolveVideoJobProviderContext(
 					requireCreatingKey ? job.model : undefined,
 				)
 			: undefined;
-		if (requireCreatingKey && !creatingKey) {
+		if ((requireCreatingKey || binding) && !creatingKey) {
 			throw new HTTPException(400, {
 				message: "The API key that created this draft is unavailable",
 			});
@@ -3619,10 +3623,25 @@ async function resolveVideoJobProviderContext(
 			});
 		}
 
+		const token = readProviderKey(providerKey);
+		if (
+			binding &&
+			!matchesVideoCredential(
+				binding.pin,
+				providerId,
+				baseUrl,
+				token,
+				providerKey.id,
+			)
+		) {
+			throw new HTTPException(400, {
+				message: "The credential that created this draft is unavailable",
+			});
+		}
 		return {
 			providerId,
 			baseUrl,
-			token: readProviderKey(providerKey),
+			token,
 			requestId: job.requestId,
 			tenantBaseUrl: baseUrl,
 		};
@@ -3648,10 +3667,26 @@ async function resolveVideoJobProviderContext(
 				message: `No base URL set for provider: ${providerId}`,
 			});
 		}
+		const token = readProviderKey(managedKey);
+		if (
+			binding &&
+			(managedKey.provider !== providerId ||
+				!matchesVideoCredential(
+					binding.pin,
+					providerId,
+					baseUrl,
+					token,
+					managedKey.id,
+				))
+		) {
+			throw new HTTPException(400, {
+				message: "The credential that created this draft is unavailable",
+			});
+		}
 		return {
 			providerId,
 			baseUrl,
-			token: readProviderKey(managedKey),
+			token,
 			requestId: job.requestId,
 			tenantBaseUrl: null,
 		};
@@ -3668,14 +3703,12 @@ async function resolveVideoJobProviderContext(
 	}
 	const organization = await findOrganizationById(job.organizationId);
 	const envVariant = getLicensedOrganizationEnvVariant(organization);
-	if (requireCreatingKey) {
-		const pin = (job.upstreamCreateResponse as Record<string, unknown> | null)
-			?.llmgateway_video_env_pin;
+	if (binding) {
 		const pinned = resolvePinnedVideoEnvCredential(
 			providerId,
 			envVariant,
 			defaultBaseUrl,
-			pin,
+			binding.pin,
 		);
 		if (!pinned) {
 			throw new HTTPException(400, {
@@ -3755,7 +3788,10 @@ async function requireVideoDraft(
 	}
 	const klingPreview =
 		isKling45Preview(job.model) && job.usedProvider === "atlascloud";
-	if (klingPreview && Date.now() - job.createdAt.getTime() >= 14 * 86_400_000) {
+	if (
+		klingPreview &&
+		Date.now() - job.createdAt.getTime() >= KLING_DRAFT_TTL_MS
+	) {
 		throw new HTTPException(400, {
 			message: "Kling 4.5 Preview drafts expire after 14 days",
 		});
@@ -7103,14 +7139,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				upstreamCreateResponse: {
 					...upstreamResponse,
 					llmgateway_requested_size: outputVideoSize.size,
-					...((draftOptions || klingPreview) &&
-					selectedProviderContext.usedMode === "credits" &&
-					!selectedProviderContext.managedProviderKeyId
+					...(draftOptions || klingPreview
 						? {
-								llmgateway_video_env_pin: videoEnvCredentialPin(
-									selectedProviderContext.providerId,
-									selectedProviderContext.baseUrl,
-									selectedProviderContext.token,
+								llmgateway_video_credential_pin: videoCredentialPin(
+									selectedProviderContext,
 								),
 							}
 						: {}),
