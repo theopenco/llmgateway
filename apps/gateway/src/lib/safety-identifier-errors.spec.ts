@@ -28,6 +28,8 @@ const blockedBodies = [
 	'{"error":{"message":"Identifier blocked","type":"invalid_request_error","param":null,"code":"identifier_blocked"}}',
 	'{"error":{"message":"This request was rejected.","type":"invalid_request_error","param":"safety_identifier","code":"safety_identifier_blocked"}}',
 	'{"error":{"message":"The safety identifier on this request has been blocked due to usage policy violations."}}',
+	'{"type":"error","code":"identifier_blocked","message":"Request rejected","sequence_number":1}',
+	'{"type":"response.failed","response":{"error":{"code":"identifier_blocked","message":"Request rejected"}}}',
 	"identifier blocked",
 ];
 
@@ -43,6 +45,14 @@ describe("hasBlockedSafetyIdentifierError", () => {
 		'{"error":{"message":"Your request was blocked by our safety system.","code":"content_policy_violation"}}',
 		'{"error":{"message":"Invalid tool call identifier","code":"invalid_request_error"}}',
 		"Request blocked by guardrail policy",
+		// A long message that echoes request content is not a block.
+		JSON.stringify({
+			error: {
+				message: `Invalid message content: ${"x".repeat(200)} my identifier blocked`,
+				code: "invalid_value",
+			},
+		}),
+		`${"x".repeat(300)} identifier blocked`,
 	])("ignores %s", (body) => {
 		expect(hasBlockedSafetyIdentifierError(body)).toBe(false);
 	});

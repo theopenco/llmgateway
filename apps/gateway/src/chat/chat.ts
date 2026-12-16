@@ -12468,12 +12468,26 @@ chat.openapi(completions, async (c) => {
 										inferredStatusCode,
 										errorResponseText,
 									);
-									const errorMessage =
-										typeof openAiCompatibleStreamError.message === "string"
+									const blockedSafetyIdentifier =
+										hasBlockedSafetyIdentifierError(errorResponseText);
+									if (blockedSafetyIdentifier) {
+										reportBlockedSafetyIdentifier({
+											organizationId: project.organizationId,
+											projectId: apiKey.projectId,
+											apiKeyId: apiKey.id,
+											requestId,
+											usedProvider,
+											usedModel: usedInternalModel,
+										});
+									}
+									const errorMessage = blockedSafetyIdentifier
+										? SAFETY_IDENTIFIER_BLOCKED_MESSAGE
+										: typeof openAiCompatibleStreamError.message === "string"
 											? openAiCompatibleStreamError.message
 											: "Upstream provider returned a streaming error";
-									const errorCode =
-										typeof openAiCompatibleStreamError.code === "string"
+									const errorCode = blockedSafetyIdentifier
+										? SAFETY_IDENTIFIER_BLOCKED_CODE
+										: typeof openAiCompatibleStreamError.code === "string"
 											? openAiCompatibleStreamError.code
 											: typeof openAiCompatibleStreamError.type === "string"
 												? openAiCompatibleStreamError.type

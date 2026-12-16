@@ -6560,7 +6560,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				const retryErrorType =
 					statusCode === 0
 						? "network_error"
-						: getFinishReasonFromError(statusCode);
+						: getFinishReasonFromError(
+								statusCode,
+								error instanceof HTTPException ? error.message : undefined,
+							);
 				routingAttempts.push({
 					provider: selectedProviderContext.providerId,
 					model: modelInfo.id,

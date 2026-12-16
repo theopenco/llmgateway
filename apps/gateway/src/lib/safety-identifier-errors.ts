@@ -5,24 +5,71 @@ import { logger } from "@llmgateway/logger";
 // error. LLM Gateway sends one identifier per organization, so the block
 // covers the whole organization and is deterministic: no key, region or
 // provider can serve the request, and trying another would evade the block.
-const BLOCKED_SAFETY_IDENTIFIER_PATTERNS = [
-	// Message text and the `identifier_blocked` / `safety_identifier_blocked` codes.
+const BLOCKED_CODES = new Set([
+	"identifier_blocked",
+	"safety_identifier_blocked",
+]);
+const BLOCKED_MESSAGE_PATTERNS = [
 	/(?:^|[^a-z])identifier[\s_]+blocked(?![a-z])/i,
 	/\bsafety[\s_]+identifier\b[^.\n]{0,80}?\b(?:is|was|has been)\s+blocked\b/i,
 ];
+// Only short messages are matched, so a 4xx that echoes request content (a
+// prompt saying "identifier blocked") is not mistaken for a block.
+const MAX_MESSAGE_LENGTH = 200;
 
 export const SAFETY_IDENTIFIER_BLOCKED_CODE = "safety_identifier_blocked";
 
 export const SAFETY_IDENTIFIER_BLOCKED_MESSAGE =
 	"The upstream provider has blocked this organization's safety identifier after a usage policy violation. LLM Gateway does not retry these requests with other keys or providers. Email contact@llmgateway.io if you believe this is a mistake.";
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+/**
+ * The error objects of a provider error body: the root (bare shapes and
+ * Responses stream events), `error`, and a failed response's `error`.
+ */
+function errorObjects(errorText: string): Record<string, unknown>[] | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(errorText);
+	} catch {
+		return null;
+	}
+	const root = asRecord(parsed);
+	return [
+		root,
+		asRecord(root?.error),
+		asRecord(asRecord(root?.response)?.error),
+	].filter((value) => value !== undefined);
+}
+
+function isBlockedMessage(message: unknown): boolean {
+	return (
+		typeof message === "string" &&
+		message.length <= MAX_MESSAGE_LENGTH &&
+		BLOCKED_MESSAGE_PATTERNS.some((pattern) => pattern.test(message))
+	);
+}
+
 export function hasBlockedSafetyIdentifierError(errorText?: string): boolean {
 	if (!errorText) {
 		return false;
 	}
 
-	return BLOCKED_SAFETY_IDENTIFIER_PATTERNS.some((pattern) =>
-		pattern.test(errorText),
+	const objects = errorObjects(errorText);
+	if (!objects) {
+		return isBlockedMessage(errorText.trim());
+	}
+	return objects.some(
+		(error) =>
+			[error.code, error.type].some(
+				(value) =>
+					typeof value === "string" && BLOCKED_CODES.has(value.toLowerCase()),
+			) || isBlockedMessage(error.message),
 	);
 }
 

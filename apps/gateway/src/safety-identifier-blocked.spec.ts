@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
@@ -145,6 +146,7 @@ describe("blocked safety identifier", () => {
 		async (shape, status, stream) => {
 			await setup();
 			const attempts = mockUpstreams(shape, status);
+			const warn = vi.spyOn(logger, "warn");
 
 			const res = await request(stream);
 			const text = await res.text();
@@ -170,6 +172,31 @@ describe("blocked safety identifier", () => {
 				unifiedFinishReason: "client_error",
 				retried: false,
 			});
+			expect(warn).toHaveBeenCalledWith(
+				"Upstream provider blocked the organization safety identifier",
+				expect.objectContaining({
+					organizationId: "org-id",
+					usedProvider: "openai",
+				}),
+			);
 		},
 	);
+
+	test("the Responses API returns the same error without fallback", async () => {
+		await setup();
+		const attempts = mockUpstreams("http", 403);
+
+		const res = await app.request("/v1/responses", {
+			method: "POST",
+			headers: {
+				Authorization: "Bearer test-token",
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({ model, input: "Hello responses" }),
+		});
+
+		expect(attempts).toEqual(["openai-0.example.com"]);
+		expect(res.status).toBe(403);
+		expect(await res.text()).toContain(SAFETY_IDENTIFIER_BLOCKED_CODE);
+	});
 });
