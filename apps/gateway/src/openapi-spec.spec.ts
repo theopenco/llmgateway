@@ -125,6 +125,7 @@ describe("openapi document", () => {
 		const spec = await fetchSpec("/json");
 		const endpoints = [
 			["/v1/chat/completions", "post"],
+			["/v1/panels", "post"],
 			["/v1/images/generations", "post"],
 			["/v1/messages", "post"],
 			["/v1/key", "get"],

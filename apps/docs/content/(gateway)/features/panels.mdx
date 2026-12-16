@@ -1,0 +1,45 @@
+---
+title: Model panels
+description: Ask two to four models in parallel and have one analyst synthesize their answers.
+icon: Users
+---
+
+`POST /v1/panels` sends one text question to each panel member. After every member returns a complete answer, a separate analyst call produces one final `answer`. Ordinary chat requests never start a panel.
+
+**Each call is billed separately.** Two members plus an analyst use three chat requests. The analyst's input includes the question and all drafts, so choose providers allowed to receive that data. Members cannot see one another's drafts. The gateway passes drafts to the analyst as untrusted JSON data, not system instructions. As with any model output, check the synthesis before acting on it.
+
+## Request
+
+Set `MEMBER_A`, `MEMBER_B` and `ANALYST` to `provider/model` IDs from the [models directory](https://llmgateway.io/models). Use distinct member IDs. The analyst can reuse a member ID.
+
+```js
+const response = await fetch("https://api.llmgateway.io/v1/panels", {
+	method: "POST",
+	headers: {
+		Authorization: `Bearer ${process.env.LLM_GATEWAY_API_KEY}`,
+		"Content-Type": "application/json",
+	},
+	body: JSON.stringify({
+		input: "How should a shared job queue balance fairness and throughput?",
+		models: [process.env.MEMBER_A, process.env.MEMBER_B],
+		analyst: process.env.ANALYST,
+		max_tokens: 512,
+		timeout_ms: 60000,
+	}),
+});
+const result = await response.json();
+console.log(result.calls, result.usage);
+if (!response.ok) throw new Error(result.error.message);
+console.log(result.answer);
+```
+
+- `input`: nonempty text up to 8,192 characters. The JSON body must fit in 64 KiB.
+- `models`: 2 to 4 fixed catalog IDs. `analyst`: one fixed ID. Use cancellable text chat providers with system instruction support. No routing aliases, custom endpoints, tools, nested panels, media or streaming.
+- `max_tokens`: 1 to 2,048 output tokens **per call**, default 512.
+- `timeout_ms`: 1,000 to 75,000 milliseconds, default 60,000. Authorization, parallel calls and synthesis share this deadline, capped by the gateway timeout.
+
+## Usage and failures
+
+Each call goes through chat authentication, policy, rate limits, retention and billing with the original credential. Panels disable response caching and provider fallback. `calls` lists members in request order, then the analyst if attempted. Each entry has `role`, `model`, `request_id`, `status` and `usage` with `prompt_tokens`, `completion_tokens`, `total_tokens` and `cost` in USD. Top-level `usage` sums the calls; the panel adds no separate charge. Drafts are not returned as separate answers. They may appear in chat logs according to your retention policy.
+
+Access checks can reject a request before any generation. If a member fails, is interrupted or produces an incomplete or tool response, the analyst is skipped. An analyst failure never falls back to a draft. Errors after dispatch include `calls`; a missing `usage` or `cost` is reported as `null`, including in the aggregate, not zero. A deadline returns HTTP 504. Work already done can still be billed, including canceled requests under normal chat billing rules. Retrying starts a new panel.

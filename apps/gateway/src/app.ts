@@ -64,6 +64,7 @@ import { tracingMiddleware } from "./middleware/tracing.js";
 import { models } from "./models/route.js";
 import { moderationsRoute } from "./moderations/route.js";
 import { ocrRoute } from "./ocr/route.js";
+import { panels } from "./panels/panels.js";
 import { realtimeClientSecretsRoute } from "./realtime/client-secrets-route.js";
 import { rerankRoute } from "./rerank/route.js";
 import { conversations } from "./responses/conversations.js";
@@ -414,6 +415,8 @@ app.openapi(root, (c) => {
 });
 
 const v1 = new OpenAPIHono<ServerTypes>();
+
+v1.route("/panels", panels);
 
 v1.route("/video-assets", videoAssets);
 

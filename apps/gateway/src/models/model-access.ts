@@ -96,6 +96,7 @@ export async function filterAccessibleModels(
 		mapped: boolean;
 		noTraining: boolean;
 		includeDeactivated: boolean;
+		includeCustom?: boolean;
 		excludeDeprecated: boolean;
 		currentDate: Date;
 	},
@@ -112,7 +113,12 @@ export async function filterAccessibleModels(
 		context?: ComplianceCheckContext;
 	}[] = models.map((model) => ({ model }));
 
-	if (!isDevPlan && !wallet && project.mode !== "credits") {
+	if (
+		options.includeCustom !== false &&
+		!isDevPlan &&
+		!wallet &&
+		project.mode !== "credits"
+	) {
 		const keysById = new Map(providerKeys.map((key) => [key.id, key]));
 		for (const custom of await findActiveCustomModels(organization.id)) {
 			const key = keysById.get(custom.providerKeyId);

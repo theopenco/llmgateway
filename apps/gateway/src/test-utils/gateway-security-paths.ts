@@ -53,6 +53,14 @@ export const inferencePaths: InferencePath[] = [
 		},
 	},
 	{
+		path: "/v1/panels",
+		body: {
+			models: ["openai/gpt-4o-mini", "openai/gpt-4.1-mini"],
+			analyst: "openai/gpt-4o-mini",
+			input: "Security fixture",
+		},
+	},
+	{
 		path: "/v1/responses",
 		body: { model: "gpt-4o-mini", input: "Security fixture", store: false },
 	},

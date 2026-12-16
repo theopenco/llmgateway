@@ -121,7 +121,7 @@ describe("complete gateway route inventory", () => {
 			"ALL /mcp",
 		].sort();
 		expect(actual).toEqual(classified);
-		expect(actual).toHaveLength(72);
+		expect(actual).toHaveLength(73);
 	});
 
 	test("tracks the separate realtime upgrade and internal-only metrics router", () => {

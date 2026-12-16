@@ -22,6 +22,7 @@ const adapters = [
 	...inferencePaths.filter(
 		({ path }) =>
 			path === "/v1/chat/completions" ||
+			path === "/v1/panels" ||
 			path.includes("/messages") ||
 			path.includes("/responses") ||
 			path.includes("/images/") ||
