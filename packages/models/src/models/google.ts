@@ -4034,7 +4034,7 @@ export const googleModels = [
 		id: "lyria-4",
 		name: "Lyria 4",
 		description:
-			"Google's Lyria 4 music generation and editing model. Generates a full-length 48 kHz stereo song (MP3, up to 5 minutes) with vocals and lyrics from a text prompt via the /v1/audio/speech endpoint.",
+			"Google's Lyria 4 music generation model. Generates a full-length 48 kHz stereo song (MP3, up to 5 minutes) with vocals and lyrics from a text prompt via the /v1/audio/speech endpoint.",
 		family: "google",
 		output: ["audio"],
 		releasedAt: new Date("2026-12-15"),
