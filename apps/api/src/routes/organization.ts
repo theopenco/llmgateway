@@ -15,6 +15,7 @@ import {
 import { watchCreditChanges } from "@/lib/credit-changes.js";
 import {
 	getOrganizationDeletionBlockers,
+	LEGAL_HOLD_ORGANIZATION_DELETE_MESSAGE,
 	ORGANIZATION_DELETE_IDLE_DAYS,
 	ORGANIZATION_DELETE_MAX_CREDITS,
 } from "@/lib/organization-deletion.js";
@@ -1372,12 +1373,22 @@ organization.openapi(updateOrganization, async (c) => {
 	});
 });
 
-/** Refuses (409) when credits are positive or the org served requests recently. */
+/**
+ * Refuses (409) on a legal hold, when credits are positive, or when the org
+ * served requests recently.
+ */
 async function assertOrganizationDeletionAllowed(org: {
 	id: string;
 	credits: string | null;
+	legalHoldUntil: Date | null;
 }): Promise<void> {
 	const blockers = await getOrganizationDeletionBlockers(org);
+
+	if (blockers.legalHold) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ORGANIZATION_DELETE_MESSAGE,
+		});
+	}
 
 	if (blockers.blockingCredits) {
 		throw new HTTPException(409, {
@@ -1450,7 +1461,7 @@ const deleteOrganization = createRoute({
 				},
 			},
 			description:
-				"Organization still holds credits or served requests recently.",
+				"Organization is on legal hold, still holds credits, or served requests recently.",
 		},
 	},
 });
@@ -1551,6 +1562,7 @@ organization.openapi(deleteOrganization, async (c) => {
 					eq(tables.organization.id, id),
 					sql`${tables.organization.status} IS DISTINCT FROM 'deleted'`,
 					sql`CAST(${tables.organization.credits} AS NUMERIC) < ${ORGANIZATION_DELETE_MAX_CREDITS}`,
+					sql`(${tables.organization.legalHoldUntil} IS NULL OR ${tables.organization.legalHoldUntil} <= now())`,
 				),
 			)
 			.returning({ id: tables.organization.id });
@@ -1598,6 +1610,7 @@ const getDeletionEligibility = createRoute({
 						canDelete: z.boolean(),
 						blockingCredits: z.boolean(),
 						recentActivity: z.boolean(),
+						legalHold: z.boolean(),
 						idleDays: z.number(),
 						maxCredits: z.number(),
 					}),
@@ -1681,7 +1694,8 @@ organization.openapi(getDeletionEligibility, async (c) => {
 			canDelete:
 				org.kind === "default" &&
 				!blockers.blockingCredits &&
-				!blockers.recentActivity,
+				!blockers.recentActivity &&
+				!blockers.legalHold,
 			...blockers,
 			idleDays: ORGANIZATION_DELETE_IDLE_DAYS,
 			maxCredits: ORGANIZATION_DELETE_MAX_CREDITS,

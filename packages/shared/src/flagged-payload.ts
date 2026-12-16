@@ -31,6 +31,25 @@ export function getReportedFlaggedPayloadExpiry(
 	return reported > currentExpiresAt ? reported : currentExpiresAt;
 }
 
+/**
+ * End of the legal hold a report places on the reporting organization; never
+ * earlier than the current hold.
+ */
+export function getReportedLegalHoldUntil(
+	reportedAt: Date,
+	currentHoldUntil: Date | null,
+): Date {
+	const hold = new Date(reportedAt.getTime() + REPORTED_RETENTION_MS);
+	return currentHoldUntil && currentHoldUntil > hold ? currentHoldUntil : hold;
+}
+
+export function isOnLegalHold(
+	legalHoldUntil: Date | null | undefined,
+	now = new Date(),
+): boolean {
+	return !!legalHoldUntil && legalHoldUntil > now;
+}
+
 export interface FlaggedPayloadImage {
 	type: "image";
 	/** Remote URL without credentials, query or fragment; unset for inline images. */

@@ -233,6 +233,8 @@ type SerializedOrganizationBase = Omit<
 	// Internal abuse-review state, surfaced in the admin dashboard only. The
 	// enforcement messages on top-up and inference already explain the block.
 	| "riskFlagged"
+	// Trust & safety state, admin dashboard only.
+	| "legalHoldUntil"
 	// GET /orgs returns the effective list instead.
 	| "enterpriseFeatures"
 > & {

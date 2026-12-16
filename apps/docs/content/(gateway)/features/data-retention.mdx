@@ -174,6 +174,16 @@ The [gateway content filter](/resources/error-handling#gateway-content-filter) k
 
 Self-hosted deployments choose the preserved categories in the admin content filter settings, delete expired copies in the worker's retention loop whether or not `ENABLE_DATA_RETENTION_CLEANUP` is set, and can turn preservation off in the admin content filter settings.
 
+## Legal Holds
+
+When flagged content from an organization is reported to NCMEC, the organization is placed on a legal hold for one year from the report. LLM Gateway staff can extend a hold, but never shorten it. While a hold is in effect:
+
+- Retention cleanup skips the organization's request logs, flagged content, and Batch API files, so they are kept past their usual retention period.
+- The organization cannot be deleted, no member can delete their account, and Batch API files cannot be deleted. These requests are refused with a message to contact support.
+- Billing and transaction records are kept, as they always are.
+
+Once the hold ends, normal retention resumes and the held data is cleaned up on the next run.
+
 ## Accessing Stored Data
 
 When **Retain All Data** is enabled (Enterprise), you can access your stored requests through the dashboard:

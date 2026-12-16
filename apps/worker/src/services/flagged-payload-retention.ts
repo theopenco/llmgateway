@@ -1,5 +1,10 @@
-import { db, lt, sql, tables } from "@llmgateway/db";
+import { and, db, lt, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+
+import {
+	excludeLegalHoldOrganizations,
+	getLegalHoldOrganizationIds,
+} from "./legal-hold.js";
 
 const BATCH_SIZE = 1000;
 const MAX_BATCHES_PER_RUN = 50;
@@ -8,13 +13,15 @@ const MAX_BATCHES_PER_RUN = 50;
  * Deletes preserved content filter payloads past `expires_at`: 90 days after
  * they were flagged, or one year after an NCMEC report. Runs whatever
  * `ENABLE_DATA_RETENTION_CLEANUP` says, since the cap is part of the privacy
- * policy. Returns the number of rows deleted.
+ * policy. Skips organizations on legal hold. Returns the number of rows
+ * deleted.
  */
 export async function cleanupExpiredFlaggedPayloads(
 	now = new Date(),
 	isStopRequested: () => boolean = () => false,
 ): Promise<number> {
 	const table = tables.contentFilterFlaggedPayload;
+	const heldOrganizationIds = await getLegalHoldOrganizationIds(now);
 	let deleted = 0;
 	for (let batch = 0; batch < MAX_BATCHES_PER_RUN; batch++) {
 		if (isStopRequested()) {
@@ -24,7 +31,15 @@ export async function cleanupExpiredFlaggedPayloads(
 			const expired = await tx
 				.select({ id: table.id })
 				.from(table)
-				.where(lt(table.expiresAt, now))
+				.where(
+					and(
+						lt(table.expiresAt, now),
+						excludeLegalHoldOrganizations(
+							table.organizationId,
+							heldOrganizationIds,
+						),
+					),
+				)
 				.orderBy(table.expiresAt)
 				.limit(BATCH_SIZE)
 				.for("update", { skipLocked: true });

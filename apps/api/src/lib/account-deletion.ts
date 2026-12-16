@@ -5,6 +5,7 @@ import { getStripe } from "@/routes/payments.js";
 
 import { db, eq, invalidateOrganizationsCache, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { isOnLegalHold } from "@llmgateway/shared/flagged-payload";
 
 /**
  * Credit balances at or above this are worth warning about before the account
@@ -110,6 +111,28 @@ export function getCancelledOrganizationPlanState(now = new Date()) {
 		chatPlanCancelled: true,
 		chatPlanExpiresAt: now,
 	};
+}
+
+export const LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE =
+	"Your account cannot be deleted at this time. Please contact support.";
+
+/**
+ * Whether any organization the user belongs to is on legal hold. Deleting the
+ * account would cascade away the user's memberships and API keys, so it is
+ * refused until every hold lapses.
+ */
+export async function hasLegalHoldMembership(
+	userId: string,
+	now = new Date(),
+): Promise<boolean> {
+	const memberships = await db.query.userOrganization.findMany({
+		where: { userId: { eq: userId } },
+		columns: { organizationId: true },
+		with: { organization: { columns: { legalHoldUntil: true } } },
+	});
+	return memberships.some((membership) =>
+		isOnLegalHold(membership.organization?.legalHoldUntil, now),
+	);
 }
 
 export interface SoleMemberOrganization {

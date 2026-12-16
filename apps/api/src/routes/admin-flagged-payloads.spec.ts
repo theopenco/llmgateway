@@ -11,6 +11,7 @@ const ORG_ID = "flagged-payload-org";
 const ROW_ID = "flagged-payload-row";
 const BASE = "/admin/content-filter/flagged-payloads";
 const YEAR_MS = 365 * 86_400_000;
+const TWO_YEARS_MS = 2 * YEAR_MS;
 const PROMPT = "the prompt the classifier flagged";
 
 async function seedPayload(createdAt = new Date()) {
@@ -189,6 +190,100 @@ describe("admin flagged payloads", () => {
 			"content_filter_flagged_payload.report",
 			"content_filter_flagged_payload.report",
 		]);
+	});
+
+	test("reporting places the organization on a one-year legal hold", async () => {
+		const res = await request(`${BASE}/${ROW_ID}/report`, "POST", {
+			reportReference: "CT-1",
+		});
+		const { item } = await res.json();
+		const holdUntil = new Date(item.reportedAt).getTime() + YEAR_MS;
+		expect(new Date(item.organizationLegalHoldUntil).getTime()).toBe(holdUntil);
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(org?.legalHoldUntil?.getTime()).toBe(holdUntil);
+		expect((await platformAudit())[0]?.metadata).toMatchObject({
+			legalHoldUntil: new Date(holdUntil).toISOString(),
+		});
+	});
+
+	test("reporting never shortens a longer legal hold", async () => {
+		const longer = new Date("2040-01-01T00:00:00Z");
+		await db
+			.update(tables.organization)
+			.set({ legalHoldUntil: longer })
+			.where(eq(tables.organization.id, ORG_ID));
+		const res = await request(`${BASE}/${ROW_ID}/report`, "POST", {
+			reportReference: "CT-1",
+		});
+		expect((await res.json()).item.organizationLegalHoldUntil).toBe(
+			longer.toISOString(),
+		);
+	});
+
+	describe("legal hold extension", () => {
+		const HOLD = `/admin/organizations/${ORG_ID}/legal-hold`;
+		const holdAudit = async () =>
+			await db
+				.select()
+				.from(tables.platformAuditLog)
+				.where(eq(tables.platformAuditLog.resourceType, "organization"));
+
+		test("extends the hold and audit-logs it", async () => {
+			const current = new Date(Date.now() + YEAR_MS);
+			await db
+				.update(tables.organization)
+				.set({ legalHoldUntil: current })
+				.where(eq(tables.organization.id, ORG_ID));
+			const until = new Date(Date.now() + TWO_YEARS_MS).toISOString();
+
+			const res = await request(HOLD, "POST", { until, reason: "LE request" });
+			expect(res.status).toBe(200);
+			expect((await res.json()).legalHoldUntil).toBe(until);
+
+			const audit = await holdAudit();
+			expect(audit).toHaveLength(1);
+			expect(audit[0]).toMatchObject({
+				action: "organization.legal_hold.extend",
+				resourceId: ORG_ID,
+				metadata: {
+					actorEmail: "admin@example.com",
+					previousLegalHoldUntil: current.toISOString(),
+					legalHoldUntil: until,
+					reason: "LE request",
+				},
+			});
+		});
+
+		test("refuses a date that would shorten the hold", async () => {
+			await db
+				.update(tables.organization)
+				.set({ legalHoldUntil: new Date(Date.now() + TWO_YEARS_MS) })
+				.where(eq(tables.organization.id, ORG_ID));
+			const until = new Date(Date.now() + YEAR_MS).toISOString();
+			const res = await request(HOLD, "POST", { until, reason: "typo" });
+			expect(res.status).toBe(400);
+			expect(await holdAudit()).toHaveLength(0);
+		});
+
+		test("refuses the support role", async () => {
+			vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "");
+			vi.stubEnv("ADMIN_SUPPORT_EMAILS", "admin@example.com");
+			const until = new Date(Date.now() + YEAR_MS).toISOString();
+			const res = await request(HOLD, "POST", { until, reason: "x" });
+			expect(res.status).toBe(403);
+		});
+
+		test("returns 404 for an unknown organization", async () => {
+			const until = new Date(Date.now() + YEAR_MS).toISOString();
+			const res = await request(
+				"/admin/organizations/missing/legal-hold",
+				"POST",
+				{ until, reason: "x" },
+			);
+			expect(res.status).toBe(404);
+		});
 	});
 
 	test("rejects an empty report reference", async () => {

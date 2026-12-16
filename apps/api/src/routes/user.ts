@@ -11,6 +11,8 @@ import {
 } from "@/auth/password-policy.js";
 import {
 	findSoleMemberOrganizations,
+	hasLegalHoldMembership,
+	LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
 	tearDownSoleMemberOrganizations,
 } from "@/lib/account-deletion.js";
 import { requestEmailChange } from "@/lib/email-change.js";
@@ -703,6 +705,16 @@ const deleteUser = createRoute({
 			},
 			description: "User not found.",
 		},
+		409: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						message: z.string(),
+					}),
+				},
+			},
+			description: "An organization of the user is on legal hold.",
+		},
 	},
 });
 
@@ -727,6 +739,12 @@ user.openapi(deleteUser, async (c) => {
 		});
 	}
 
+	if (await hasLegalHoldMembership(authUser.id)) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
+		});
+	}
+
 	// Cancel billing before touching anything else. Deleting the user only
 	// cascades away their membership rows, so an organization they were the last
 	// member of would otherwise survive with a live Stripe subscription and no
@@ -747,6 +765,13 @@ user.openapi(deleteUser, async (c) => {
 			new Decimal(0),
 		)
 		.toString();
+
+	// Re-check after the Stripe calls: a report can place a hold meanwhile.
+	if (await hasLegalHoldMembership(authUser.id)) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
+		});
+	}
 
 	// Sign out before deleting the user: the delete cascades the session rows
 	// away, after which better-auth can no longer resolve the session to revoke

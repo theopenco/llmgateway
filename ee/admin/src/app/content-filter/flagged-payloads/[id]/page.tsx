@@ -225,6 +225,18 @@ export default async function FlaggedPayloadPage({
 						id={item.id}
 						reportReference={item.reportReference}
 					/>
+					{item.organizationLegalHoldUntil ? (
+						<p className="mt-3 text-sm">
+							Organization on legal hold until{" "}
+							{formatDate(item.organizationLegalHoldUntil)}.{" "}
+							<Link
+								href={`/organizations/${item.organizationId}`}
+								className="underline underline-offset-2"
+							>
+								Manage
+							</Link>
+						</p>
+					) : null}
 				</CardContent>
 			</Card>
 

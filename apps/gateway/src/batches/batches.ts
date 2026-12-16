@@ -32,6 +32,7 @@ import {
 	newBatchFileId,
 	newBatchId,
 } from "@llmgateway/shared/batch";
+import { isOnLegalHold } from "@llmgateway/shared/flagged-payload";
 import { encryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 
 import {
@@ -429,9 +430,16 @@ const deleteFile = createRoute({
 });
 
 files.openapi(deleteFile, async (c): Promise<any> => {
-	const { project } = await requireBatchAccess(c);
+	const { project, organization } = await requireBatchAccess(c);
 	const { file_id: fileId } = c.req.valid("param");
 	const file = await findFile(project.id, fileId);
+	// Batch files are preserved with the organization's other data while it is
+	// on legal hold.
+	if (isOnLegalHold(organization.legalHoldUntil)) {
+		throw new HTTPException(409, {
+			message: "This file cannot be deleted at this time. Contact support.",
+		});
+	}
 	await db.delete(tables.batchFile).where(eq(tables.batchFile.id, file.id));
 	// Output and error files are rendered from the request rows, which hold the
 	// prompts and completions, so deleting a file deletes its rows.

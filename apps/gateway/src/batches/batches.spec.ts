@@ -195,6 +195,25 @@ describe("Batch API", () => {
 		expect(gone.status).toBe(404);
 	});
 
+	test("refuses to delete a file while the organization is on legal hold", async () => {
+		const file = await (await uploadFile(`${chatLine("a")}\n`)).json();
+		await db
+			.update(tables.organization)
+			.set({ legalHoldUntil: new Date(Date.now() + 86_400_000) })
+			.where(eq(tables.organization.id, "org-id"));
+		await clearCache();
+
+		const res = await app.request(`/v1/files/${file.id}`, {
+			method: "DELETE",
+			headers: auth(),
+		});
+		expect(res.status).toBe(409);
+		const kept = await app.request(`/v1/files/${file.id}`, {
+			headers: auth(),
+		});
+		expect(kept.status).toBe(200);
+	});
+
 	test("rejects files containing NUL bytes", async () => {
 		const res = await uploadFile(`${chatLine("a")}\u0000\n`);
 		expect(res.status).toBe(400);

@@ -35,6 +35,11 @@ import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
 import { decryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 import { randomFloat } from "@llmgateway/shared/random";
 
+import {
+	excludeLegalHoldOrganizations,
+	getLegalHoldOrganizationIds,
+} from "./legal-hold.js";
+
 const INSERT_CHUNK_SIZE = 1000;
 const OUTPUT_PAGE_SIZE = 1000;
 const VALIDATION_LEASE_MS = 10 * 60 * 1000;
@@ -1231,7 +1236,8 @@ export async function finalizeBatches(now = new Date()): Promise<number> {
 
 /**
  * Deletes expired files and batches finished more than 30 days ago, in chunks
- * until none are left or the time budget runs out.
+ * until none are left or the time budget runs out. Skips organizations on
+ * legal hold.
  */
 export async function cleanupExpiredBatchData(
 	now = new Date(),
@@ -1242,6 +1248,7 @@ export async function cleanupExpiredBatchData(
 	let batches = 0;
 	let drained = false;
 	const cutoff = new Date(now.getTime() - BATCH_FILE_TTL_MS);
+	const heldOrganizationIds = await getLegalHoldOrganizationIds(now);
 	while (Date.now() < deadline && !isStopRequested()) {
 		const deletedFiles = await db
 			.delete(tables.batchFile)
@@ -1251,7 +1258,15 @@ export async function cleanupExpiredBatchData(
 					db
 						.select({ id: tables.batchFile.id })
 						.from(tables.batchFile)
-						.where(lt(tables.batchFile.expiresAt, now))
+						.where(
+							and(
+								lt(tables.batchFile.expiresAt, now),
+								excludeLegalHoldOrganizations(
+									tables.batchFile.organizationId,
+									heldOrganizationIds,
+								),
+							),
+						)
 						.limit(CLEANUP_LIMIT),
 				),
 			)
@@ -1269,6 +1284,10 @@ export async function cleanupExpiredBatchData(
 						"cancelled",
 					]),
 					lt(tables.batch.updatedAt, cutoff),
+					excludeLegalHoldOrganizations(
+						tables.batch.organizationId,
+						heldOrganizationIds,
+					),
 				),
 			)
 			.limit(CLEANUP_BATCH_LIMIT);

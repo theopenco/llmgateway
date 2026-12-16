@@ -107,6 +107,10 @@ import {
 	runTenantStatsByokSplitBackfillStep,
 } from "./services/hourly-stats-backfill.js";
 import {
+	excludeLegalHoldOrganizations,
+	getLegalHoldOrganizationIds,
+} from "./services/legal-hold.js";
+import {
 	isNonBillableLog,
 	logProcessEvent,
 } from "./services/log-process-event.js";
@@ -978,6 +982,21 @@ export async function processAutoTopUp(): Promise<void> {
 	}
 }
 
+// Held organizations' expired rows stay pending at the old end of
+// log_data_retention_pending_idx. Every pending row older than this cursor
+// belongs to one of `held`, so batches start from it instead of rescanning
+// them. Reset whenever the held set changes and once a day.
+let logRetentionCursor: {
+	held: string;
+	createdAt: string;
+	since: number;
+} | null = null;
+const LOG_RETENTION_CURSOR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function resetLogRetentionCursor(): void {
+	logRetentionCursor = null;
+}
+
 export async function cleanupExpiredLogData(): Promise<void> {
 	// Check if data retention cleanup is enabled
 	if (process.env.ENABLE_DATA_RETENTION_CLEANUP !== "true") {
@@ -997,13 +1016,25 @@ export async function cleanupExpiredLogData(): Promise<void> {
 
 		const CLEANUP_BATCH_SIZE = 10000;
 		const cutoffDate = getLogRetentionCutoff();
+		const heldOrganizationIds = await getLegalHoldOrganizationIds();
+		const held = [...heldOrganizationIds].sort().join(",");
+		const cursorAgeMs = logRetentionCursor
+			? Date.now() - logRetentionCursor.since
+			: 0;
+		if (
+			!held ||
+			logRetentionCursor?.held !== held ||
+			cursorAgeMs > LOG_RETENTION_CURSOR_MAX_AGE_MS
+		) {
+			logRetentionCursor = null;
+		}
 
 		let totalCleaned = 0;
 
 		// Process all organizations in batches (no plan distinction)
 		let hasMoreRecords = true;
 		while (hasMoreRecords && !isStopRequested()) {
-			const batchResult = await db.transaction(async (tx) => {
+			const batch = await db.transaction(async (tx) => {
 				// Hint the planner to prefer index scans for this transaction.
 				// Without this, PostgreSQL's default random_page_cost=4 causes it to
 				// choose a sequential scan over the partial index, even though the index
@@ -1016,15 +1047,28 @@ export async function cleanupExpiredLogData(): Promise<void> {
 				// (parameterized values like $20 prevent PostgreSQL from using partial indexes)
 				// ORDER BY created_at forces the partial index. Without it the planner
 				// assumes the two predicates are independent, expects many matches, and
-				// picks a seq scan that "stops early" — but pending rows are all recent,
-				// so it reads the whole heap and finds almost nothing.
+				// picks a seq scan that "stops early" — but pending rows are all recent
+				// (apart from held ones, which the cursor skips), so it reads the whole
+				// heap and finds almost nothing.
+				const cursor = logRetentionCursor?.createdAt;
 				const recordsToClean = await tx
-					.select({ id: log.id })
+					.select({
+						id: log.id,
+						// Text keeps microseconds; a JS Date would truncate them.
+						createdAt: sql<string>`${log.createdAt}::text`,
+					})
 					.from(log)
 					.where(
 						and(
 							lt(log.createdAt, cutoffDate),
+							cursor
+								? sql`${log.createdAt} >= ${cursor}::timestamp`
+								: undefined,
 							sql`${log.dataRetentionCleanedUp} = false`,
+							excludeLegalHoldOrganizations(
+								log.organizationId,
+								heldOrganizationIds,
+							),
 						),
 					)
 					.orderBy(log.createdAt)
@@ -1032,7 +1076,7 @@ export async function cleanupExpiredLogData(): Promise<void> {
 					.for("update", { skipLocked: true });
 
 				if (recordsToClean.length === 0) {
-					return 0;
+					return { count: 0, last: undefined };
 				}
 
 				const idsToClean = recordsToClean.map((r) => r.id);
@@ -1067,8 +1111,19 @@ export async function cleanupExpiredLogData(): Promise<void> {
 					// query text constant.
 					.where(sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`);
 
-				return recordsToClean.length;
+				return {
+					count: recordsToClean.length,
+					last: recordsToClean[recordsToClean.length - 1].createdAt,
+				};
 			});
+			const batchResult = batch.count;
+			if (held && batch.last) {
+				logRetentionCursor = {
+					held,
+					createdAt: batch.last,
+					since: logRetentionCursor?.since ?? Date.now(),
+				};
+			}
 
 			totalCleaned += batchResult;
 
