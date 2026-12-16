@@ -1,5 +1,28 @@
 import { z } from "@hono/zod-openapi";
 
+const positiveTarget = z.number().finite().positive();
+export const performanceTargetSchema = z.union([
+	positiveTarget,
+	z
+		.strictObject({
+			p10: positiveTarget.optional(),
+			p25: positiveTarget.optional(),
+			p50: positiveTarget.optional(),
+			p75: positiveTarget.optional(),
+			p90: positiveTarget.optional(),
+			p95: positiveTarget.optional(),
+			p99: positiveTarget.optional(),
+		})
+		.refine((target) => Object.keys(target).length > 0),
+]);
+
+export const maxPriceSchema = z
+	.strictObject({
+		input: z.number().finite().nonnegative().optional(),
+		output: z.number().finite().nonnegative().optional(),
+	})
+	.refine((price) => price.input !== undefined || price.output !== undefined);
+
 export const googleExtraContentSchema = z.object({
 	google: z.object({ thought_signature: z.string().optional() }).optional(),
 });
@@ -565,6 +588,21 @@ export const completionsRequestSchema = z.object({
 			description:
 				"Anthropic server-side safeguard review (Claude Code auto mode): the Messages API `safeguards` field and its paired beta values. Valid pairs restrict routing and fallback to compatible providers; unsupported provider pins return 400. Verdicts are returned as `anthropic_safeguard_results` on the assistant message.",
 		}),
+	max_price: maxPriceSchema.optional().openapi({
+		description:
+			"Hard ceilings in USD per input or output token, before discounts. Unknown or variable rates are ineligible, including on pinned routes and retries.",
+		example: { input: 0.000001, output: 0.000005 },
+	}),
+	preferred_max_latency: performanceTargetSchema.optional().openapi({
+		description:
+			"Prefer providers whose observed time to first token is at most this many seconds. A number targets the median. A p90 limit of 2 means at least 90% of observed first tokens arrived within two seconds. Not a timeout.",
+		example: { p90: 2 },
+	}),
+	preferred_min_throughput: performanceTargetSchema.optional().openapi({
+		description:
+			"Prefer providers generating at least this many output tokens per second. A number targets the median. A p90 threshold compares the 90th percentile in ascending speed order (fast end); use p10 for the slow end. Slower providers remain eligible.",
+		example: { p50: 40 },
+	}),
 	routing: z
 		.enum(["auto", "price", "throughput", "latency"])
 		.optional()

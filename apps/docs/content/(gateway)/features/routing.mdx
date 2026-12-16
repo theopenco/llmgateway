@@ -406,6 +406,37 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 	prompt-cache–aware routing those plans depend on.
 </Callout>
 
+### Price ceilings and performance targets
+
+On `POST /v1/chat/completions`, set any of these optional fields alongside `model`:
+
+```json
+{
+	"model": "auto",
+	"messages": [{ "role": "user", "content": "Hello!" }],
+	"max_price": { "input": 0.000001, "output": 0.000005 },
+	"preferred_max_latency": { "p90": 2 },
+	"preferred_min_throughput": { "p50": 40 }
+}
+```
+
+`max_price` is a **hard ceiling in USD per token**, not per million tokens or per request. The example allows up to $1 per million input tokens and $5 per million output tokens. Set `input`, `output`, or both. Zero requires a known zero rate for that side. Equality is allowed.
+
+The gateway checks published or configured rates before discounts, including regional overrides, cache and modality token rates, and the higher of standard and requested service-tier pricing. Both base token rates must be known, even if only one is capped. The gateway excludes context tiers, peak schedules, and non-token media pricing rather than estimating. The ceiling does not cover separate fees such as web searches or storage, or guarantee what a provider bills directly on your own key.
+
+Price limits can only narrow the routes allowed by IAM, compliance, and your plan. They apply to `auto`, `smart`, dynamic routes, provider and region pins, session reuse, and every retry. An over-budget explicit pin or no eligible route returns `400` before inference. Capped requests bypass the gateway response cache.
+
+Performance targets are **preferences**, not deadlines or guarantees:
+
+- `preferred_max_latency` measures seconds to the first content or reasoning token, whichever arrives first, using streamed attempts.
+- `preferred_min_throughput` measures provider-reported output tokens per second over the successful attempt, including initial latency.
+
+A positive number targets the median. An object can set one or more of `p10`, `p25`, `p50`, `p75`, `p90`, `p95`, and `p99`. Each is the nearest rank in ascending order. For example, latency `p90: 2` means at least 90% of measurements took at most two seconds. Throughput `p90` measures the fast end, not a minimum met 90% of the time; use `p10` to target the slow end.
+
+For the chosen model, the gateway prefers routes meeting **all** targets, then uses normal scoring within each group. Explicit provider order and eligible session pins take precedence. Providers below the configured low-uptime fallback threshold get no preference. Missing or slower routes remain available for fallback. If none match, normal ranking applies. Coding plans accept `max_price` but reject performance targets with `400`.
+
+Measurements use the latest 128 successful platform attempts from the last five minutes per model, provider, region, and requested service tier. Each target needs at least ten measurements. To bound lookup work, elections with more than 64 provider-region candidates skip performance targeting. Failed, canceled, cached, and backpressured attempts and customer-managed credentials do not contribute.
+
 ### Anthropic safeguards
 
 A nonempty `safeguards` body with its paired dated beta makes server-side review

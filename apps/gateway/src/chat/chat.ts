@@ -312,6 +312,7 @@ import {
 	usesGatewayWebSearch,
 	usesEncryptedReasoning,
 	type ToolCall,
+	getProviderMappingForModel,
 } from "@llmgateway/models";
 import {
 	complianceExclusionReason,
@@ -421,6 +422,7 @@ import {
 	isZeroCostModel,
 } from "./tools/is-model-truly-free.js";
 import { mapFinishReasonToOpenai } from "./tools/map-finish-reason-to-openai.js";
+import { priceWithinCeiling } from "./tools/max-price.js";
 import {
 	getAudioFormatsFromMessages,
 	messagesContainAudio,
@@ -440,6 +442,10 @@ import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
 import { parseTrailingUpstreamError } from "./tools/parse-trailing-upstream-error.js";
+import {
+	preferredPerformanceRoutes,
+	recordRoutePerformance,
+} from "./tools/performance-targets.js";
 import {
 	type AutoReasoningEffortPick,
 	pickAutoReasoningEffort,
@@ -831,6 +837,7 @@ async function collapseProvidersToBestRegionPerProvider(
 	},
 	options: {
 		metricsMap: Map<string, ProviderMetrics>;
+		preferredRoutes?: ReadonlySet<string>;
 		providerOrder?: readonly string[];
 		isStreaming: boolean;
 		promptTokens?: number;
@@ -2169,6 +2176,9 @@ chat.openapi(completions, async (c) => {
 		prompt_cache_retention,
 		prompt_cache_options,
 		routing,
+		max_price,
+		preferred_max_latency,
+		preferred_min_throughput,
 		free_models_only,
 		no_reasoning,
 		sensitive_word_check,
@@ -3387,6 +3397,24 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
+	const hasPerformanceTargets =
+		preferred_max_latency !== undefined ||
+		preferred_min_throughput !== undefined;
+	if (isDevPlan && hasPerformanceTargets) {
+		const message =
+			"Latency and throughput preferences are not available on coding plans.";
+		await logGatewayRejection({
+			message,
+			statusCode: 400,
+			statusText: "Bad Request",
+			cause: "unsupported_performance_targets",
+		});
+		throw new HTTPException(400, {
+			message,
+			cause: "unsupported_performance_targets",
+		});
+	}
+
 	let routingCfg = await getResolvedRoutingConfig(
 		project.id,
 		organization,
@@ -4513,48 +4541,43 @@ chat.openapi(completions, async (c) => {
 	// custom model catalog entry. Threaded into every calculateCosts call below
 	// so the request is billed at the catalog rates; undefined otherwise (those
 	// requests stay unbilled, as before).
-	const findAirsidePricingMapping = () =>
+	const findAirsidePricingMapping = (
+		provider: string | undefined,
+		region: string | undefined,
+	) =>
 		airsideResolution?.pricingMappings.find(
-			(mapping) =>
-				mapping.providerId === usedProvider &&
-				(mapping.region ?? null) === (usedRegion ?? null),
+			(mapping) => mapping.providerId === provider && mapping.region === region,
 		);
-	// auto, dynamic routes and cross-model fallbacks pick their target from
-	// the static catalogue, so the served pair may be Airside-owned without
-	// resolveAirsideModel having seen it.
-	const resolveAirsidePricingMapping = async (): Promise<
-		ProviderModelMapping | undefined
-	> => {
-		const fromResolution = findAirsidePricingMapping();
+	const resolveAirsidePricingMapping = async (
+		provider: string | undefined,
+		region: string | undefined,
+	): Promise<ProviderModelMapping | undefined> => {
+		const fromResolution = findAirsidePricingMapping(provider, region);
 		if (
 			fromResolution ||
 			(usedInternalModel === airsideCheckedModel &&
 				(airsideCheckedProvider === undefined ||
-					usedProvider === airsideCheckedProvider)) ||
-			!usedProvider ||
-			usedProvider === "custom" ||
-			usedProvider === "llmgateway"
+					provider === airsideCheckedProvider)) ||
+			!provider ||
+			provider === "custom" ||
+			provider === "llmgateway"
 		) {
 			return fromResolution;
 		}
-		const listed = await findAirsideModel(usedProvider, usedInternalModel);
+		const listed = await findAirsideModel(provider, usedInternalModel);
 		if (!listed) {
 			return undefined;
 		}
-		// The owner's filed prices govern the whole pair: bill a served region
-		// at its filed regional price, and anything else at the canonical
-		// default-region price.
 		const expanded = expandProviderRegions(
 			airsideListingToModelDefinition(listed).mapping,
 		);
 		return (
-			expanded.find(
-				(mapping) => (mapping.region ?? null) === (usedRegion ?? null),
-			) ?? expanded.find((mapping) => mapping.region === undefined)
+			expanded.find((mapping) => mapping.region === region) ??
+			expanded.find((mapping) => mapping.region === undefined)
 		);
 	};
 	let customPricingMapping: ProviderModelMapping | undefined =
-		findAirsidePricingMapping();
+		findAirsidePricingMapping(usedProvider, usedRegion);
 	// The canonical Airside row governs request validation as well as
 	// billing, so it replaces the static mapping in finalModelInfo.
 	const applyAirsidePricingMapping = (
@@ -4721,11 +4744,41 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	// Apply routing logic after apiKey and project are available.
-	// "auto" and "smart" share this candidate loop. They differ only in where
-	// the candidate list comes from: "auto" is the fixed built-in set and is
-	// frozen so existing callers keep their behaviour, while "smart" uses the
-	// organization's configured list and classifier.
+	const getSelectionMetrics = async (
+		candidates: Parameters<typeof getProviderMetricsForRouting>[0],
+	) => {
+		const [metricsMap, preferredRoutes] = await Promise.all([
+			getProviderMetricsForRouting(
+				candidates,
+				routingCfg,
+				{
+					projectId: project.id,
+					promptTokens: routingPromptTokens,
+					session: sessionStickyEnabled,
+				},
+				service_tier,
+			),
+			preferredPerformanceRoutes(
+				candidates,
+				requestedServiceTier,
+				preferred_max_latency,
+				preferred_min_throughput,
+			),
+		]);
+		return { metricsMap, preferredRoutes };
+	};
+	const rejectMaxPrice = async (): Promise<never> => {
+		const message =
+			"No eligible provider has known, fixed token rates within max_price.";
+		await logGatewayRejection({
+			message,
+			statusCode: 400,
+			statusText: "Bad Request",
+			cause: "max_price_exceeded",
+		});
+		throw new HTTPException(400, { message, cause: "max_price_exceeded" });
+	};
+	// Auto and smart share the candidate loop; smart uses the organization's model list.
 	const isSmartRoutingModel = usedInternalModel === "smart";
 	if (
 		(usedProvider === "llmgateway" &&
@@ -5205,6 +5258,20 @@ chat.openapi(completions, async (c) => {
 			}
 			const suitableProviders = complianceFilteredProviders.filter(
 				(provider) => {
+					if (
+						max_price &&
+						!priceWithinCeiling(
+							provider,
+							modelDef.id,
+							max_price,
+							requestedServiceTier,
+						)
+					) {
+						recordFilteredProvider(filteredOutForModel, provider.providerId, [
+							exclusionReason("max_price"),
+						]);
+						return false;
+					}
 					// Skip deprecated provider mappings
 					if (provider.deprecatedAt && now > provider.deprecatedAt!) {
 						recordFilteredProvider(filteredOutForModel, provider.providerId, [
@@ -5443,18 +5510,9 @@ chat.openapi(completions, async (c) => {
 				providerId: p.providerId,
 				region: p.region,
 			}));
-			const metricsMap = await getProviderMetricsForRouting(
-				metricsCombinations,
-				routingCfg,
-				{
-					projectId: project.id,
-					promptTokens: routingPromptTokens,
-					session: sessionStickyEnabled,
-				},
-				service_tier,
-			);
+			const selectionMetrics = await getSelectionMetrics(metricsCombinations);
 			applyCustomProviderUptime(
-				metricsMap,
+				selectionMetrics.metricsMap,
 				selectedModel.id,
 				selectedProviders,
 			);
@@ -5463,7 +5521,7 @@ chat.openapi(completions, async (c) => {
 					selectedProviders,
 					selectedModel,
 					{
-						metricsMap,
+						...selectionMetrics,
 						providerOrder: dynamicRouteSelection?.providers,
 						isStreaming: stream,
 						promptTokens: routingPromptTokens,
@@ -5477,7 +5535,7 @@ chat.openapi(completions, async (c) => {
 				providerAgnosticSelectedProviders,
 				selectedModel,
 				{
-					metricsMap,
+					...selectionMetrics,
 					isStreaming: stream,
 					promptTokens: routingPromptTokens,
 					sessionProviderStore: createSessionStore(selectedModel.id),
@@ -5553,6 +5611,9 @@ chat.openapi(completions, async (c) => {
 			}
 			if (anthropicSafeguards) {
 				await rejectUnsupportedSafeguards();
+			}
+			if (max_price) {
+				await rejectMaxPrice();
 			}
 			// A dynamic route must never silently fall back to the hardcoded
 			// default model — fail with the route's resolved target instead.
@@ -5696,9 +5757,52 @@ chat.openapi(completions, async (c) => {
 		await createSessionStore(modelInfo.id)?.get()
 	)?.providerId;
 
-	// Peek the requested provider's caps before region selection below, which
-	// pins the session: read afterwards, a brand-new session would look already
-	// pinned and slip past a soft limit.
+	const pricedRegionalMappings = (mappings: ProviderModelMapping[]) => {
+		const concrete = preferConcreteRegionalMappings(mappings);
+		return max_price
+			? concrete.filter((mapping) =>
+					priceWithinCeiling(
+						mapping,
+						modelInfo.id,
+						max_price,
+						requestedServiceTier,
+					),
+				)
+			: concrete;
+	};
+	if (max_price) {
+		const candidates =
+			requestedProvider === "custom"
+				? customPricingMapping
+					? [customPricingMapping]
+					: []
+				: expandedIamFilteredModelProviders.filter(
+						(p) => !requestedRegion || p.region === requestedRegion,
+					);
+		const affordable = pricedRegionalMappings(candidates);
+		if (
+			!affordable.length ||
+			(usedProvider &&
+				!affordable.some(
+					(p) =>
+						p.providerId === usedProvider &&
+						(!usedRegion || p.region === usedRegion),
+				))
+		) {
+			await rejectMaxPrice();
+		}
+		recordPreRoutingDrops(
+			candidates,
+			affordable,
+			"token price unknown, variable or above max_price",
+			"max_price",
+		);
+		// Keep concrete mappings for retries: a region-less root would re-expand excluded regions.
+		iamFilteredModelProviders = affordable;
+		allModelProviders = affordable;
+	}
+
+	// Peek before region selection pins the session, or a new session could bypass a soft limit.
 	const requestedProviderRateLimitPeek =
 		usedProvider &&
 		requestedProvider &&
@@ -5719,9 +5823,9 @@ chat.openapi(completions, async (c) => {
 		usedProvider !== "llmgateway" &&
 		usedProvider !== "custom"
 	) {
-		const allSameProviderMappings = modelInfo.providers.filter(
-			(p) => p.providerId === usedProvider,
-		);
+		const allSameProviderMappings = (
+			max_price ? iamFilteredModelProviders : modelInfo.providers
+		).filter((p) => p.providerId === usedProvider);
 		let sameProviderMappings = isDevPlan
 			? allSameProviderMappings.filter(providerSupportsCachedInput)
 			: allSameProviderMappings;
@@ -5764,7 +5868,10 @@ chat.openapi(completions, async (c) => {
 			? sameProviderMappings.filter((p) => p.region || p.routableRoot === true)
 			: sameProviderMappings;
 
-		if (sameProviderMappings.length > 1) {
+		if (
+			sameProviderMappings.length > 1 ||
+			(max_price && sameProviderMappings.some((p) => p.region))
+		) {
 			let lockedRegion = usedRegion;
 
 			if (
@@ -5818,6 +5925,9 @@ chat.openapi(completions, async (c) => {
 				},
 			);
 
+			if (max_price && !eligibleMappings.length) {
+				await rejectMaxPrice();
+			}
 			if (eligibleMappings.length > 0) {
 				let selectedMapping = eligibleMappings[0];
 
@@ -5827,16 +5937,8 @@ chat.openapi(completions, async (c) => {
 						providerId: provider.providerId,
 						region: provider.region,
 					}));
-					const metricsMap = await getProviderMetricsForRouting(
-						metricsCombinations,
-						routingCfg,
-						{
-							projectId: project.id,
-							promptTokens: routingPromptTokens,
-							session: sessionStickyEnabled,
-						},
-						service_tier,
-					);
+					const selectionMetrics =
+						await getSelectionMetrics(metricsCombinations);
 					const bestRegionResult = await getCheapestFromAvailableProviders(
 						eligibleMappings,
 						modelInfo as ModelDefinition & {
@@ -5844,7 +5946,7 @@ chat.openapi(completions, async (c) => {
 							output?: string[];
 						},
 						{
-							metricsMap,
+							...selectionMetrics,
 							isStreaming: stream,
 							promptTokens: routingPromptTokens,
 							sessionProviderStore: createSessionStore(modelInfo.id),
@@ -5992,11 +6094,16 @@ chat.openapi(completions, async (c) => {
 					baseModelId,
 					modelInfo.providers,
 				);
-				const availableModelProviders = preferConcreteRegionalMappings(
-					applyPinnedDefaultRegions(iamFilteredModelProviders, {
-						explicitLocks: buildProviderLockedRegions(providerKeys),
-						requestedRegion,
-					}),
+				const availableModelProviders = pricedRegionalMappings(
+					applyPinnedDefaultRegions(
+						max_price
+							? expandedIamFilteredModelProviders
+							: iamFilteredModelProviders,
+						{
+							explicitLocks: buildProviderLockedRegions(providerKeys),
+							requestedRegion,
+						},
+					),
 				).filter((provider) => {
 					if (!availableProviders.includes(provider.providerId)) {
 						return false;
@@ -6082,29 +6189,18 @@ chat.openapi(completions, async (c) => {
 						: undefined;
 
 					if (modelWithPricing) {
-						const metricsCombinations = preferredCandidatesForRouting.map(
-							(p) => ({
+						const selectionMetrics = await getSelectionMetrics(
+							preferredCandidatesForRouting.map((p) => ({
 								modelId: modelWithPricing.id,
 								providerId: p.providerId,
 								region: p.region,
-							}),
+							})),
 						);
-						const allMetricsMap = await getProviderMetricsForRouting(
-							metricsCombinations,
-							routingCfg,
-							{
-								projectId: project.id,
-								promptTokens: routingPromptTokens,
-								session: sessionStickyEnabled,
-							},
-							service_tier,
-						);
-
 						const cheapestResult = await getCheapestFromAvailableProviders(
 							preferredCandidatesForRouting,
 							modelWithPricing,
 							{
-								metricsMap: allMetricsMap,
+								...selectionMetrics,
 								isStreaming: stream,
 								promptTokens: routingPromptTokens,
 								sessionProviderStore: createSessionStore(modelWithPricing.id),
@@ -6239,7 +6335,7 @@ chat.openapi(completions, async (c) => {
 					reasons: string[];
 				}> = [];
 				const availableModelProviders = filterEligibleModelProviders(
-					preferConcreteRegionalMappings(
+					pricedRegionalMappings(
 						applyPinnedDefaultRegions(expandedIamFilteredModelProviders, {
 							explicitLocks: buildProviderLockedRegions(providerKeys),
 							requestedRegion,
@@ -6298,22 +6394,14 @@ chat.openapi(completions, async (c) => {
 							providerId: p.providerId,
 							region: p.region,
 						}));
-						const allMetricsMap = await getProviderMetricsForRouting(
-							metricsCombinations,
-							routingCfg,
-							{
-								projectId: project.id,
-								promptTokens: routingPromptTokens,
-								session: sessionStickyEnabled,
-							},
-							service_tier,
-						);
+						const selectionMetrics =
+							await getSelectionMetrics(metricsCombinations);
 						const providerAgnosticCandidates =
 							await collapseProvidersToBestRegionPerProvider(
 								uptimeFallbackCandidates,
 								modelWithPricing,
 								{
-									metricsMap: allMetricsMap,
+									...selectionMetrics,
 									isStreaming: stream,
 									promptTokens: routingPromptTokens,
 									session: sessionStickyEnabled,
@@ -6326,7 +6414,7 @@ chat.openapi(completions, async (c) => {
 						// to avoid falling back to worse providers
 						const betterUptimeProviders = providerAgnosticCandidates.filter(
 							(p) => {
-								const providerMetrics = allMetricsMap.get(
+								const providerMetrics = selectionMetrics.metricsMap.get(
 									metricsKey(modelWithPricing.id, p.providerId, p.region),
 								);
 								// If no metrics, assume the provider is healthy (100% uptime)
@@ -6354,7 +6442,7 @@ chat.openapi(completions, async (c) => {
 								preferredBetterUptimeProviders,
 								modelWithPricing,
 								{
-									metricsMap: allMetricsMap,
+									...selectionMetrics,
 									isStreaming: stream,
 									promptTokens: routingPromptTokens,
 									sessionProviderStore: createSessionStore(modelWithPricing.id),
@@ -6455,6 +6543,7 @@ chat.openapi(completions, async (c) => {
 		// region (AWS Bedrock) are collapsed straight back to it there by
 		// `applyPinnedDefaultRegions`, so their routing is unchanged.
 		if (
+			!max_price &&
 			iamFilteredModelProviders.length === 1 &&
 			expandedIamFilteredModelProviders.length === 1
 		) {
@@ -6514,7 +6603,7 @@ chat.openapi(completions, async (c) => {
 			const providerLockedRegions = buildProviderLockedRegions(providerKeys);
 
 			// Filter model providers to only those eligible for this request
-			const preparedModelProviders = preferConcreteRegionalMappings(
+			const preparedModelProviders = pricedRegionalMappings(
 				applyPinnedDefaultRegions(expandedIamFilteredModelProviders, {
 					explicitLocks: providerLockedRegions,
 					requestedRegion,
@@ -6561,6 +6650,9 @@ chat.openapi(completions, async (c) => {
 			);
 
 			if (availableModelProviders.length === 0) {
+				if (max_price) {
+					await rejectMaxPrice();
+				}
 				const audience =
 					project.mode === "api-keys" ? "configured" : "available";
 				// When an n-specific constraint (the upstream cap or streaming)
@@ -6725,18 +6817,9 @@ chat.openapi(completions, async (c) => {
 					providerId: provider.providerId,
 					region: provider.region,
 				}));
-				const metricsMap = await getProviderMetricsForRouting(
-					metricsCombinations,
-					routingCfg,
-					{
-						projectId: project.id,
-						promptTokens: routingPromptTokens,
-						session: sessionStickyEnabled,
-					},
-					service_tier,
-				);
+				const selectionMetrics = await getSelectionMetrics(metricsCombinations);
 				applyCustomProviderUptime(
-					metricsMap,
+					selectionMetrics.metricsMap,
 					modelWithPricing.id,
 					routingCandidates,
 				);
@@ -6745,7 +6828,7 @@ chat.openapi(completions, async (c) => {
 						routingCandidates,
 						modelWithPricing,
 						{
-							metricsMap,
+							...selectionMetrics,
 							isStreaming: stream,
 							promptTokens: routingPromptTokens,
 							session: sessionStickyEnabled,
@@ -6758,7 +6841,7 @@ chat.openapi(completions, async (c) => {
 					providerAgnosticCandidates,
 					modelWithPricing,
 					{
-						metricsMap,
+						...selectionMetrics,
 						isStreaming: stream,
 						promptTokens: routingPromptTokens,
 						sessionProviderStore: createSessionStore(modelWithPricing.id),
@@ -6785,6 +6868,8 @@ chat.openapi(completions, async (c) => {
 					if (
 						hysteresisSelectionReason !== "random-exploration" &&
 						routingCfg.sticky.enabled &&
+						!max_price &&
+						!selectionMetrics.preferredRoutes?.size &&
 						!sessionStickyEnabled &&
 						!reasoningPinApplied
 					) {
@@ -7018,7 +7103,10 @@ chat.openapi(completions, async (c) => {
 
 		// Fetch metrics for all eligible providers to include in routing metadata
 		const baseModelId = (modelInfo as ModelDefinition).id;
-		let metricsMap: Map<string, ProviderMetrics> = new Map();
+		let selectionMetrics: Awaited<ReturnType<typeof getSelectionMetrics>> = {
+			metricsMap: new Map(),
+			preferredRoutes: undefined,
+		};
 
 		if (baseModelId && usedProvider !== "custom") {
 			const metricsCombinations = routingMetadataProviders.map((provider) => ({
@@ -7026,16 +7114,7 @@ chat.openapi(completions, async (c) => {
 				providerId: provider.providerId,
 				region: provider.region,
 			}));
-			metricsMap = await getProviderMetricsForRouting(
-				metricsCombinations,
-				routingCfg,
-				{
-					projectId: project.id,
-					promptTokens: routingPromptTokens,
-					session: sessionStickyEnabled,
-				},
-				service_tier,
-			);
+			selectionMetrics = await getSelectionMetrics(metricsCombinations);
 		}
 
 		const weightedScores =
@@ -7051,7 +7130,7 @@ chat.openapi(completions, async (c) => {
 						{
 							// No session store here: this call only computes scores for
 							// routing metadata and must not re-pin the session.
-							metricsMap,
+							...selectionMetrics,
 							isStreaming: stream,
 							promptTokens: routingPromptTokens,
 							session: sessionStickyEnabled,
@@ -7066,7 +7145,7 @@ chat.openapi(completions, async (c) => {
 			weightedScores?.metadata.providerScores ??
 			(await Promise.all(
 				routingMetadataProviders.map(async (p) => {
-					const metrics = metricsMap.get(
+					const metrics = selectionMetrics.metricsMap.get(
 						metricsKey(baseModelId, p.providerId, p.region),
 					);
 					const { price, discount } = await getDiscountedProviderSelectionPrice(
@@ -7190,10 +7269,66 @@ chat.openapi(completions, async (c) => {
 	const getUsedProviderMapping = () =>
 		findFinalProviderMapping(usedProvider, usedRegion);
 	if (usedProvider !== "custom") {
-		const airsideMapping = await resolveAirsidePricingMapping();
+		const airsideMapping = await resolveAirsidePricingMapping(
+			usedProvider,
+			usedRegion,
+		);
 		if (airsideResolution || airsideMapping) {
 			applyAirsidePricingMapping(airsideMapping);
 		}
+	}
+
+	const initialPriceRegion = usedRegion;
+	const checkRoutePrice = async (
+		provider: string,
+		region: string | undefined,
+		override: ProviderModelMapping | undefined,
+	) => {
+		if (!max_price) {
+			return;
+		}
+		const matches = iamFilteredModelProviders.filter(
+			(mapping) => mapping.providerId === provider,
+		);
+		const admitted =
+			matches.find((mapping) => mapping.region === region) ??
+			(matches.every((mapping) => !mapping.region) ? matches[0] : undefined);
+		const billable =
+			override ?? getProviderMappingForModel(modelInfo.id, provider, region);
+		const priced =
+			billable &&
+			priceWithinCeiling(
+				billable,
+				modelInfo.id,
+				max_price,
+				requestedServiceTier,
+			);
+		if (!admitted || !priced || priced.providerId !== provider) {
+			return await rejectMaxPrice();
+		}
+		const access = await validateRequestModelAccess({
+			apiKey,
+			organizationId: project.organizationId,
+			providerAccessRestriction: organization.providerAccessRestriction,
+			requestedModel: modelInfo.id,
+			requestedProvider: provider,
+			requestedModelAlias,
+			customProviderName:
+				provider === "custom" ? customProviderName : undefined,
+			activeModelInfo: { ...modelInfo, providers: [priced] },
+			clientIp,
+			iamRules,
+			smartRouting:
+				requestedModel === "auto" ||
+				isSmartRoutingModel ||
+				!!dynamicRouteSelection,
+		});
+		if (!access.allowed) {
+			throwIamException(access.reason ?? "Model access denied");
+		}
+	};
+	if (max_price) {
+		await checkRoutePrice(usedProvider, usedRegion, customPricingMapping);
 	}
 
 	// Deferred spend limits (see `spendLimitsDeferred`): a route that can never
@@ -8423,6 +8558,10 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
+	if (max_price && usedRegion !== initialPriceRegion) {
+		await checkRoutePrice(usedProvider, usedRegion, customPricingMapping);
+	}
+
 	// Check if caching is enabled for this project. Dev plan orgs never get
 	// gateway-level response caching — the feature is offered only on regular
 	// (non-devpass) organizations.
@@ -8457,6 +8596,7 @@ chat.openapi(completions, async (c) => {
 	});
 	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
+		max_price !== undefined ||
 		organization.devPlan !== "none" ||
 		noCache ||
 		zeroDataRetentionEnabled ||
@@ -9825,6 +9965,15 @@ chat.openapi(completions, async (c) => {
 	async function applyResolvedProviderContext(
 		ctx: Awaited<ReturnType<typeof resolveProviderContext>>,
 	): Promise<void> {
+		const retryPrice =
+			ctx.usedProvider === "custom"
+				? customProviderKey && ctx.providerKey?.id === customProviderKey.id
+					? customPricingMapping
+					: undefined
+				: await resolveAirsidePricingMapping(ctx.usedProvider, ctx.usedRegion);
+		if (max_price) {
+			await checkRoutePrice(ctx.usedProvider, ctx.usedRegion, retryPrice);
+		}
 		if (contextsWithoutEncryptedReasoning.has(ctx) && routingMetadata) {
 			routingMetadata.encryptedReasoningDropped = true;
 		}
@@ -9838,7 +9987,7 @@ chat.openapi(completions, async (c) => {
 			customProviderKey = undefined;
 			// Airside-owned canonical pricing follows the selected provider;
 			// everything else resets to static catalogue pricing.
-			applyAirsidePricingMapping(await resolveAirsidePricingMapping());
+			applyAirsidePricingMapping(retryPrice);
 		}
 		usedExternalId = ctx.usedExternalId;
 		usedModelFormatted = ctx.usedModelFormatted;
@@ -14557,6 +14706,32 @@ chat.openapi(completions, async (c) => {
 					const streamingErrorResponseTextDetail =
 						getStreamingErrorDetail("responseText");
 
+					if (
+						!providerKey &&
+						!streamTiming.backpressured &&
+						!streamingError &&
+						!failedChoice &&
+						!canceled &&
+						usedProvider &&
+						(unifiedFinishReason === "completed" ||
+							unifiedFinishReason === "length_limit" ||
+							unifiedFinishReason === "tool_calls")
+					) {
+						void trackPendingWork(
+							recordRoutePerformance(
+								{
+									modelId: usedInternalModel,
+									providerId: usedProvider,
+									region: usedRegion,
+								},
+								requestedServiceTier,
+								duration,
+								completionTokens,
+								timeToFirstToken,
+								timeToFirstReasoningToken,
+							),
+						);
+					}
 					await pinSuccessfulFallback({
 						failedProviders: failedProviderIds,
 						finishReason,
@@ -16810,6 +16985,27 @@ chat.openapi(completions, async (c) => {
 			? base64Images.map((img) => img.image_url.url).join("\n")
 			: content;
 
+	if (
+		!providerKey &&
+		!failedResponse &&
+		usedProvider &&
+		(unifiedFinishReason === "completed" ||
+			unifiedFinishReason === "length_limit" ||
+			unifiedFinishReason === "tool_calls")
+	) {
+		void trackPendingWork(
+			recordRoutePerformance(
+				{
+					modelId: usedInternalModel,
+					providerId: usedProvider,
+					region: usedRegion,
+				},
+				requestedServiceTier,
+				duration,
+				completionTokens,
+			),
+		);
+	}
 	await pinSuccessfulFallback({
 		failedProviders: failedProviderIds,
 		finishReason: loggedFinishReason,

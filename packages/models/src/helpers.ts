@@ -50,7 +50,7 @@ export function getModelStreamingSupport(
 	return providerMapping?.streaming ?? false;
 }
 
-function getProviderMappingForModel(
+export function getProviderMappingForModel(
 	modelName: string,
 	providerId: string,
 	region?: string | null,
