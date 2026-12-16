@@ -6,8 +6,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
-import { mcpCredentialScope } from "@llmgateway/shared";
+import { MAX_MCP_SERVERS, mcpCredentialScope } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { encryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
@@ -253,6 +254,99 @@ describe("shared MCP tools", () => {
 			}
 		},
 	);
+
+	test("shares concurrent exchange slots across servers, keys and transports", async () => {
+		const grants = [
+			{ projectId: grant.projectId, teamId: grant.teamId, tools: grant.tools },
+		];
+		await db.update(tables.mcpServer).set({ grants });
+		await db.insert(tables.mcpServer).values(
+			Array.from({ length: MAX_MCP_SERVERS - 1 }, (_, index) => ({
+				...server,
+				alias: `other-${index}`,
+				grants,
+			})),
+		);
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		remote.mockImplementation(async (target, init) => {
+			if (JSON.parse(String(init?.body)).method === "tools/list") {
+				await held;
+			}
+			return await upstream(target, init);
+		});
+		const listing = names();
+		try {
+			await vi.waitFor(() =>
+				expect(remote).toHaveBeenCalledTimes(MAX_MCP_SERVERS * 3),
+			);
+			await denied(tool, false, "other-token");
+			expect(remote).toHaveBeenCalledTimes(MAX_MCP_SERVERS * 3);
+		} finally {
+			release();
+			await listing;
+		}
+		expect(
+			(await (await rpc(tool, false, "other-token")).json()).result.content[0]
+				.text,
+		).toBe("found");
+	});
+
+	test("counts each discovery against the organization window and fails closed on limiter errors", async () => {
+		const key = `mcp:registry:rpm:${server.organizationId}`;
+		await db.insert(tables.mcpServer).values({ ...server, alias: "other" });
+		const now = Date.now();
+		const seed = redisClient.pipeline().del(key);
+		for (let i = 0; i < 59; i++) {
+			seed.zadd(key, now, `request-${i}`);
+		}
+		await seed.exec();
+		try {
+			const list = await names(false);
+			expect(list.filter((name) => name.startsWith("mcp_"))).toHaveLength(1);
+			expect(list).toContain("chat");
+			expect(remote).toHaveBeenCalledTimes(3);
+			remote.mockClear();
+			await denied();
+			expect(await names()).toContain("chat");
+			await redisClient.set(key, "invalid");
+			await denied();
+			expect(remote).not.toHaveBeenCalled();
+		} finally {
+			await redisClient.del(key);
+		}
+	});
+
+	test("checks each legacy batch call and only dispatches the granted name", async () => {
+		const response = await app.request("/mcp", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+				Authorization: "Bearer test-token",
+			},
+			body: JSON.stringify(
+				[tool, "mcp_docs__secret"].map((name, id) => ({
+					jsonrpc: "2.0",
+					id: id + 1,
+					method: "tools/call",
+					params: { name, arguments: { term: "hello" } },
+				})),
+			),
+		});
+		expect(await response.json()).toMatchObject([
+			{ id: 1, result: { content: [{ text: "found" }] } },
+			{ id: 2, result: { isError: true } },
+		]);
+		expect(calls.map(({ method }) => method)).toEqual([
+			"initialize",
+			"notifications/initialized",
+			"tools/list",
+			"tools/call",
+		]);
+	});
 
 	test.each([true, false])(
 		"rejects guessed names, wrong principals and stale grants without egress (streamable=%s)",

@@ -1,11 +1,20 @@
+import { randomUUID } from "node:crypto";
+
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 
 import { raceClientAbort } from "@/lib/client-abort.js";
+import { checkAndAddSlidingWindow } from "@/lib/rate-limit-windows.js";
 import { gatewayToolName } from "@/mcp/registry-access.js";
 
-import { mcpCredentialScope, mcpServerUrl } from "@llmgateway/shared";
+import { redisClient } from "@llmgateway/cache";
+import { logger } from "@llmgateway/logger";
+import {
+	mcpCredentialScope,
+	mcpServerUrl,
+	MAX_MCP_SERVERS,
+} from "@llmgateway/shared";
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 import { decryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
@@ -15,6 +24,8 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 
 const MAX_PAGES = 3;
 const MAX_RESPONSE_BYTES = 512 * 1024;
+const MAX_EXCHANGES_PER_MINUTE = 60;
+const SLOT_LEASE_SECONDS = 16;
 
 async function discover(
 	client: Client,
@@ -155,9 +166,59 @@ export async function withRemoteTools<T>(
 		return result;
 	}
 	try {
-		return await raceClientAbort(execute(), deadline, controller);
+		return await raceClientAbort(
+			withExchangeLimit(server.organizationId, signal, execute),
+			deadline,
+			controller,
+		);
 	} finally {
 		controller.abort();
 		await client.close();
+	}
+}
+async function withExchangeLimit<T>(
+	organizationId: string,
+	signal: AbortSignal,
+	run: () => Promise<T>,
+) {
+	const id = randomUUID();
+	const inflight = `mcp:registry:inflight:${organizationId}`;
+	const slot = await checkAndAddSlidingWindow(
+		inflight,
+		SLOT_LEASE_SECONDS,
+		MAX_MCP_SERVERS,
+		Date.now(),
+		id,
+	);
+	if (!slot.allowed) {
+		throw new Error("MCP concurrency limit reached");
+	}
+	try {
+		signal.throwIfAborted();
+		const window = await checkAndAddSlidingWindow(
+			`mcp:registry:rpm:${organizationId}`,
+			60,
+			MAX_EXCHANGES_PER_MINUTE,
+			Date.now(),
+			id,
+		);
+		if (!window.allowed) {
+			throw new Error("MCP rate limit reached");
+		}
+		signal.throwIfAborted();
+		return await run();
+	} finally {
+		void redisClient
+			.pipeline()
+			.zrem(inflight, id)
+			.exec()
+			.then(
+				(results) => {
+					if (!results || results[0][0]) {
+						logger.warn("MCP concurrency slot release failed");
+					}
+				},
+				() => logger.warn("MCP concurrency slot release failed"),
+			);
 	}
 }

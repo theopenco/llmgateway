@@ -104,7 +104,45 @@ describe("MCP server registry", () => {
 		expect(await (await request("GET", path)).json()).toEqual({ servers: [] });
 	});
 
-	test("denies cross-org and project-admin management before DNS", async () => {
+	test("an organization admin cannot read or change another registry", async () => {
+		const foreign = "/mcp-servers/foreign";
+		const grants = [
+			{
+				projectId: "foreign-project",
+				apiKeyId: "foreign-key",
+				tools: ["search"],
+			},
+		];
+		const [original] = await db
+			.insert(tables.mcpServer)
+			.values({
+				organizationId: "foreign",
+				alias: "docs",
+				url: body.url,
+				grants,
+			})
+			.returning();
+		expect(await (await request("GET", path)).json()).toEqual({ servers: [] });
+		expect((await request("GET", foreign)).status).toBe(403);
+		expect(
+			(
+				await request("PUT", `${foreign}/docs`, {
+					...body,
+					grants,
+					enabled: true,
+				})
+			).status,
+		).toBe(403);
+		expect((await request("DELETE", `${foreign}/docs`)).status).toBe(403);
+		expect(assertSafeResolvedUserUrl).not.toHaveBeenCalled();
+		expect(
+			await db.query.mcpServer.findMany({
+				where: { organizationId: "foreign" },
+			}),
+		).toEqual([original]);
+	});
+
+	test("denies project-admin management before DNS", async () => {
 		await db
 			.update(tables.userOrganization)
 			.set({ role: "project_admin" })
