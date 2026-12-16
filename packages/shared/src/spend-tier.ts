@@ -235,6 +235,22 @@ export const PATH_RATE_LIMITS: readonly PathRateLimitConfig[] = [
 		devDefaultRpm: 120,
 		chatDefaultRpm: 60,
 	},
+	{
+		key: "fine_tuning_create",
+		prefix: "/v1/fine_tuning/jobs",
+		method: "POST",
+		exact: true,
+		defaultRpm: 5,
+		devDefaultRpm: 5,
+		chatDefaultRpm: 5,
+	},
+	{
+		key: "fine_tuning",
+		prefix: "/v1/fine_tuning/jobs",
+		defaultRpm: 60,
+		devDefaultRpm: 60,
+		chatDefaultRpm: 60,
+	},
 	// AI SDK Gateway protocol surface. All four spec-version prefixes forward
 	// to /v1/chat/completions internally (that hop is origin-stamped and
 	// skipped by the limiter), so the four entries share ONE key and therefore
@@ -778,6 +794,8 @@ export const INFLIGHT_LIMITED_KEYS: ReadonlySet<string> = new Set([
 	"ai_sdk",
 	// Multipart uploads hold up to 50 MB in memory until they are stored.
 	"files_upload",
+	"fine_tuning_create",
+	"fine_tuning",
 ]);
 
 /** Redis sorted set holding an org's in-flight inference request slots. */

@@ -79,6 +79,10 @@ const conversationRoutes = [
 ];
 const keyScopedRoutes = [
 	...batchRoutes,
+	"POST /v1/fine_tuning/jobs",
+	"GET /v1/fine_tuning/jobs",
+	"GET /v1/fine_tuning/jobs/:fine_tuning_job_id",
+	"POST /v1/fine_tuning/jobs/:fine_tuning_job_id/cancel",
 	...storedResponseRoutes,
 	...conversationRoutes,
 ];
@@ -121,7 +125,7 @@ describe("complete gateway route inventory", () => {
 			"ALL /mcp",
 		].sort();
 		expect(actual).toEqual(classified);
-		expect(actual).toHaveLength(72);
+		expect(actual).toHaveLength(76);
 	});
 
 	test("tracks the separate realtime upgrade and internal-only metrics router", () => {
@@ -293,6 +297,7 @@ describe("all inference path security boundaries", () => {
 		const path = template
 			.replace(":file_id", "file-missing")
 			.replace(":batch_id", "batch_missing")
+			.replace(":fine_tuning_job_id", "ftjob-missing")
 			.replace(":response_id", "resp_missing")
 			.replace(":conversation_id", "conv_missing")
 			.replace(":item_id", "msg_missing");
@@ -312,6 +317,16 @@ describe("all inference path security boundaries", () => {
 			form.append("purpose", "batch");
 			form.append("file", new File(["{}"], "batch.jsonl"));
 			return app.request(path, { method, headers: auth, body: form });
+		}
+		if (route === "POST /v1/fine_tuning/jobs") {
+			return app.request(path, {
+				method,
+				headers: { ...auth, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					model: "gpt-4.1-mini-2025-04-14",
+					training_file: "file-ft-missing",
+				}),
+			});
 		}
 		if (route === "POST /v1/batches") {
 			return app.request(path, {
@@ -356,7 +371,7 @@ describe("all inference path security boundaries", () => {
 	});
 
 	describe.each(["key", "member", "team"] as const)(
-		"%s trusted-IP boundary for batch and stored-response management",
+		"%s trusted-IP boundary for key-scoped management",
 		(scope) => {
 			test.each(keyScopedRoutes)(
 				"%s denies a caller outside the configured CIDRs",

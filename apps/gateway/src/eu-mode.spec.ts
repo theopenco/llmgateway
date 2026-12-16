@@ -227,6 +227,7 @@ describe("EU gateway mode", () => {
 		"/v1/videos",
 		"/v1/batches",
 		"/v1/files",
+		"/v1/fine_tuning/jobs",
 		"/v1/realtime/client_secrets",
 		"/v1/search",
 	])("answers %s with 404 endpoint_not_available_in_region", async (path) => {

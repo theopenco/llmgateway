@@ -41,6 +41,7 @@ import { isUpstreamTermination } from "./chat/tools/normalize-streaming-error.js
 import { setWebSearchRoundTarget } from "./chat/tools/web-search-loop.js";
 import { decisionsRoute } from "./decisions/route.js";
 import { embeddingsRoute } from "./embeddings/route.js";
+import { fineTuning } from "./fine-tuning/routes.js";
 import { imagesRoute } from "./images/route.js";
 import { airsideInference } from "./internal/airside-inference.js";
 import { keyRoute } from "./key/route.js";
@@ -165,7 +166,7 @@ app.use("*", requestDecompressionMiddleware);
 // Excludes /oauth endpoints which accept form-urlencoded or JSON
 // Excludes /v1/images endpoints which accept multipart/form-data for file uploads
 // Excludes /v1/audio/transcriptions which accepts multipart/form-data audio uploads
-// Excludes /v1/files (multipart uploads), batch and response cancellation
+// Excludes /v1/files (multipart uploads), job and response cancellation
 // (no body) and conversation creation (optional body)
 app.use("*", async (c, next) => {
 	if (
@@ -176,7 +177,9 @@ app.use("*", async (c, next) => {
 		!c.req.path.startsWith("/v1/audio/transcriptions") &&
 		c.req.path !== "/v1/files" &&
 		c.req.path !== "/v1/conversations" &&
-		!/^\/v1\/(batches|responses)\/[^/]+\/cancel$/.test(c.req.path)
+		!/^\/v1\/(batches|responses|fine_tuning\/jobs)\/[^/]+\/cancel$/.test(
+			c.req.path,
+		)
 	) {
 		const contentType = c.req.header("Content-Type");
 		if (!contentType || !contentType.includes("application/json")) {
@@ -439,6 +442,7 @@ v1.route("/audio/transcriptions", transcriptionsRoute);
 v1.route("/realtime", realtimeClientSecretsRoute);
 v1.route("/videos", videosRoute);
 v1.route("/files", files);
+v1.route("/fine_tuning/jobs", fineTuning);
 v1.route("/batches", batches);
 v1.route("/credits", creditsRoute);
 

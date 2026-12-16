@@ -28,6 +28,7 @@ const EU_UNAVAILABLE_ROUTE_PREFIXES = [
 	"/v1/video-assets",
 	"/v1/batches",
 	"/v1/files",
+	"/v1/fine_tuning",
 	// Gateway-run web search calls search engines outside the EU.
 	"/v1/search",
 ];

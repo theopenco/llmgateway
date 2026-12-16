@@ -125,6 +125,16 @@ describe("resolvePathRateLimit", () => {
 		);
 	});
 
+	it("limits fine-tuning creation separately from polling and cancellation", () => {
+		const path = "/v1/fine_tuning/jobs";
+		expect(resolvePathRateLimit(path, "POST")?.key).toBe("fine_tuning_create");
+		expect(resolvePathRateLimit(path, "GET")?.key).toBe("fine_tuning");
+		expect(resolvePathRateLimit(`${path}/ftjob-test/cancel`, "POST")?.key).toBe(
+			"fine_tuning",
+		);
+		expect(INFLIGHT_LIMITED_KEYS.has("fine_tuning_create")).toBe(true);
+	});
+
 	it("gives Batch API uploads and creation their own tighter buckets", () => {
 		expect(resolvePathRateLimit("/v1/files", "POST")?.key).toBe("files_upload");
 		expect(resolvePathRateLimit("/v1/files", "GET")?.key).toBe("files");

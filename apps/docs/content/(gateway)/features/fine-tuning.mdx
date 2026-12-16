@@ -1,0 +1,79 @@
+---
+title: Fine-tuning
+description: Upload supervised training examples and manage jobs with your own OpenAI credential.
+icon: SlidersHorizontal
+---
+
+Fine-tuning is **off by default**. When enabled, the gateway sends text examples to the configured OpenAI account. That account must have fine-tuning access and pays for training directly. Set provider-side limits before enabling it. There is no fallback to gateway credits or other credentials.
+
+## Enable a key
+
+On the gateway, set `OPENAI_FINE_TUNING_BINDINGS` to a JSON array. Each entry binds one regular gateway API key in one project to a provider key and an exact training snapshot. Use database IDs, **not tokens**. Use the same configuration on every replica.
+
+```json
+[
+	{
+		"projectId": "<project-id>",
+		"apiKeyId": "<gateway-key-id>",
+		"providerKeyId": "<organization-owned-openai-key-id>",
+		"model": "gpt-4.1-mini-2025-04-14"
+	}
+]
+```
+
+Choose a supported OpenAI snapshot for a live [model](https://llmgateway.io/models). The example shows the exact value to send in `model`. Avoid duplicate bindings for a key: ambiguous bindings deny access.
+
+- Use an active **API keys** project in a regular organization. Hybrid, credits, managed credentials, custom base URLs and wallet sessions are not supported.
+- Training requires retention. The [EU endpoint](/features/eu-endpoint), zero retention and policies blocking training or prompt logging are incompatible. Project access, IP rules, provider and model restrictions apply to every operation.
+- New submissions are blocked for accounts with inference spend limits on the key, project, member, team or provider credential, IAM pricing rules or provider-key rate caps. Training is not metered as gateway inference. A binding allows up to 20 uploads and 5 job submissions per UTC day, including failed upstream attempts.
+
+## Upload the examples
+
+Prepare a UTF-8 `.jsonl` file with one JSON object per line. Include at least ten training examples. Use only `messages` with text `content` and `system`, `user` or `assistant` roles. Each example needs a user message and must end with an assistant message. No tools, structured content or attachments.
+
+```jsonl
+{"messages":[{"role":"user","content":"Package arrived late"},{"role":"assistant","content":"shipping"}]}
+{"messages":[{"role":"user","content":"Need a copy of my receipt"},{"role":"assistant","content":"billing"}]}
+```
+
+The limit is 5 MiB and 5,000 examples per file, 64 KiB and 128 messages per line. The gateway validates and re-encodes the examples, replacing the filename with `training.jsonl`.
+
+```bash
+BASE=https://api.llmgateway.io/v1
+AUTH="Authorization: Bearer $LLM_GATEWAY_API_KEY"
+FILE_ID=$(curl -fsS "$BASE/files" -H "$AUTH" \
+  -F purpose=fine-tune -F file=@training.jsonl | jq -r .id)
+```
+
+## Start and monitor a job
+
+```bash
+JOB_ID=$(curl -fsS "$BASE/fine_tuning/jobs" -H "$AUTH" \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"gpt-4.1-mini-2025-04-14\",\"training_file\":\"$FILE_ID\"}" | jq -r .id)
+
+curl -fsS "$BASE/fine_tuning/jobs/$JOB_ID" -H "$AUTH"
+curl -fsS "$BASE/fine_tuning/jobs?limit=10" -H "$AUTH"
+```
+
+For a validation set, upload another file with the same purpose and pass its ID as `validation_file`. An optional `suffix` may contain up to 40 letters, digits, hyphens or underscores. Training defaults to one epoch. To request two or three, include `"method":{"type":"supervised","supervised":{"hyperparameters":{"n_epochs":2}}}`.
+
+`status` comes from the provider. `trained_tokens` and `fine_tuned_model` stay null until reported. Pages are newest first. Use `last_id` as `after` when `has_more` is true (`limit` is 1–20). Gateway access is restricted to the creating key, project, configured model and original provider credential, even when other projects use the same provider account.
+
+Each training file can be submitted **once**. The gateway does not retry job creation. If the request times out or fails ambiguously, check the provider account before uploading again: training may have started.
+
+## Cancel and delete
+
+```bash
+curl -fsS -X POST "$BASE/fine_tuning/jobs/$JOB_ID/cancel" -H "$AUTH"
+curl -fsS "$BASE/files/$FILE_ID" -H "$AUTH"
+curl -fsS -X DELETE "$BASE/files/$FILE_ID" -H "$AUTH"
+```
+
+Cancel only unfinished jobs. A finished job returns `409`. Deleting a file does not cancel training or remove a trained model. Check job status before deleting its inputs. A legal hold prevents new submissions and file deletion.
+
+## Retention
+
+The gateway keeps ownership records in storage Redis, not the examples. File handles expire within 24 hours, and the gateway requests the same expiry on OpenAI. Job handles last 30 days. Fine-tuning files cannot be downloaded or listed through the [Batch API](/features/batch).
+
+Revoking a binding, rotating a credential or losing Redis state can end gateway access earlier. It does **not** cancel a job or delete provider-side artifacts. Use the original provider account to manage remaining jobs, result files and trained models under its retention policy.

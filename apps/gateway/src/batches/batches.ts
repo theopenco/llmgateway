@@ -3,6 +3,11 @@ import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 
 import { getAvailableCredits } from "@/chat/tools/resolve-provider-context.js";
+import {
+	manageTrainingFile,
+	trainingFileSchema,
+	uploadTrainingFile,
+} from "@/fine-tuning/files.js";
 import { isZeroDataRetentionEnabled } from "@/lib/compliance.js";
 import { CodedHTTPException } from "@/lib/error-response.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
@@ -220,7 +225,7 @@ const uploadFile = createRoute({
 	operationId: "v1_files_create",
 	summary: "Upload file",
 	description:
-		"Uploads a JSONL file of requests for the Batch API. Use `purpose=batch`. Files are limited to 50 MB and expire after 30 days.",
+		"Upload JSONL with `purpose=batch` (50 MiB, 30 days) or, on enabled BYOK keys, `purpose=fine-tune` (5 MiB, provider expiry after one day).",
 	method: "post",
 	path: "/",
 	middleware: [
@@ -249,7 +254,11 @@ const uploadFile = createRoute({
 	},
 	responses: {
 		200: {
-			content: { "application/json": { schema: fileObjectSchema } },
+			content: {
+				"application/json": {
+					schema: z.union([fileObjectSchema, trainingFileSchema]),
+				},
+			},
 			description: "The uploaded file.",
 		},
 		...errorResponses,
@@ -259,17 +268,23 @@ const uploadFile = createRoute({
 files.openapi(uploadFile, async (c): Promise<any> => {
 	const access = await requireBatchAccess(c);
 	const { apiKey, project } = access;
-	assertCanQueueBatchWork(access);
-	let form: Record<string, string | File>;
+	let form: FormData;
 	try {
-		form = await c.req.parseBody();
+		form = await c.req.formData();
 	} catch {
 		invalidRequest("Invalid multipart form data");
 	}
-	if (form.purpose !== "batch") {
-		invalidRequest("Only purpose=batch is supported");
+	if (form.getAll("purpose").length !== 1) {
+		invalidRequest("Provide exactly one file purpose");
 	}
-	const upload = form.file;
+	if (form.get("purpose") === "fine-tune") {
+		return c.json(await uploadTrainingFile(access, c.req.raw, form));
+	}
+	if (form.get("purpose") !== "batch") {
+		invalidRequest("Use purpose=batch or purpose=fine-tune");
+	}
+	assertCanQueueBatchWork(access);
+	const upload = form.get("file");
 	if (!(upload instanceof File)) {
 		invalidRequest("Missing file");
 	}
@@ -392,7 +407,11 @@ const retrieveFile = createRoute({
 	request: { params: fileIdParams },
 	responses: {
 		200: {
-			content: { "application/json": { schema: fileObjectSchema } },
+			content: {
+				"application/json": {
+					schema: z.union([fileObjectSchema, trainingFileSchema]),
+				},
+			},
 			description: "The file.",
 		},
 		...errorResponses,
@@ -400,9 +419,12 @@ const retrieveFile = createRoute({
 });
 
 files.openapi(retrieveFile, async (c): Promise<any> => {
-	const { project } = await requireBatchAccess(c);
+	const access = await requireBatchAccess(c);
 	const { file_id: fileId } = c.req.valid("param");
-	return c.json(toFileObject(await findFile(project.id, fileId)));
+	if (fileId.startsWith("file-ft-")) {
+		return c.json(await manageTrainingFile(access, c.req.raw, fileId));
+	}
+	return c.json(toFileObject(await findFile(access.project.id, fileId)));
 });
 
 const deleteFile = createRoute({
@@ -430,9 +452,12 @@ const deleteFile = createRoute({
 });
 
 files.openapi(deleteFile, async (c): Promise<any> => {
-	const { project } = await requireBatchAccess(c);
+	const access = await requireBatchAccess(c);
 	const { file_id: fileId } = c.req.valid("param");
-	const file = await findFile(project.id, fileId);
+	if (fileId.startsWith("file-ft-")) {
+		return c.json(await manageTrainingFile(access, c.req.raw, fileId));
+	}
+	const file = await findFile(access.project.id, fileId);
 	// Batch files are preserved with the organization's other data while it is
 	// on legal hold. The guard runs in the delete itself, against the database
 	// rather than the cached organization, so a hold placed moments ago applies.
@@ -467,7 +492,7 @@ const fileContent = createRoute({
 	operationId: "v1_files_content",
 	summary: "Retrieve file content",
 	description:
-		"Returns the JSONL content of an uploaded file, or the output or error file of a finished batch.",
+		"Returns JSONL from a batch input, output or error file. Fine-tuning files cannot be downloaded.",
 	method: "get",
 	path: "/{file_id}/content",
 	security: [{ bearerAuth: [] }],

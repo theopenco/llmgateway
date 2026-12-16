@@ -18,33 +18,35 @@ Every API endpoint is rate limited per organization using a rolling 60-second wi
 
 The default limits (requests per minute, per organization) are:
 
-| Endpoint                                             | Path                       | Requests / min |
-| ---------------------------------------------------- | -------------------------- | -------------- |
-| Chat completions                                     | `/v1/chat/completions`     | 600            |
-| Messages (Anthropic)                                 | `/v1/messages`             | 600            |
-| Responses (create, compact)                          | `POST /v1/responses`       | 600            |
-| Stored responses (read, input items, delete, cancel) | `/v1/responses/{id}`       | 1200           |
-| Conversations                                        | `/v1/conversations`        | 600            |
-| Embeddings                                           | `/v1/embeddings`           | 1200           |
-| Moderations                                          | `/v1/moderations`          | 1200           |
-| Rerank                                               | `/v1/rerank`               | 1200           |
-| Decisions                                            | `/v1/decisions`            | 600            |
-| System One                                           | `/v1/systemone`            | 600            |
-| Search                                               | `/v1/search`               | 600            |
-| Models                                               | `/v1/models`               | 1200           |
-| OCR                                                  | `/v1/ocr`                  | 300            |
-| Images                                               | `/v1/images`               | 300            |
-| Speech                                               | `/v1/audio/speech`         | 300            |
-| Transcriptions                                       | `/v1/audio/transcriptions` | 300            |
-| Videos                                               | `/v1/videos`               | 120            |
-| Realtime (mint)                                      | `/v1/realtime`             | 120            |
-| [Key and DevPass usage](/developers/devpass-usage)   | `/v1/key`                  | 1200           |
-| Credits                                              | `/v1/credits`              | 300            |
-| AI SDK protocol                                      | `/v*/ai`                   | 600            |
-| [Batch](/features/batch) file uploads                | `POST /v1/files`           | 30             |
-| Batch files (list, read, download, delete)           | `/v1/files`                | 300            |
-| Batch creation and cancellation                      | `POST /v1/batches`         | 60             |
-| Batches (list, read)                                 | `/v1/batches`              | 600            |
+| Endpoint                                                                       | Path                        | Requests / min |
+| ------------------------------------------------------------------------------ | --------------------------- | -------------- |
+| Chat completions                                                               | `/v1/chat/completions`      | 600            |
+| Messages (Anthropic)                                                           | `/v1/messages`              | 600            |
+| Responses (create, compact)                                                    | `POST /v1/responses`        | 600            |
+| Stored responses (read, input items, delete, cancel)                           | `/v1/responses/{id}`        | 1200           |
+| Conversations                                                                  | `/v1/conversations`         | 600            |
+| Embeddings                                                                     | `/v1/embeddings`            | 1200           |
+| Moderations                                                                    | `/v1/moderations`           | 1200           |
+| Rerank                                                                         | `/v1/rerank`                | 1200           |
+| Decisions                                                                      | `/v1/decisions`             | 600            |
+| System One                                                                     | `/v1/systemone`             | 600            |
+| Search                                                                         | `/v1/search`                | 600            |
+| Models                                                                         | `/v1/models`                | 1200           |
+| OCR                                                                            | `/v1/ocr`                   | 300            |
+| Images                                                                         | `/v1/images`                | 300            |
+| Speech                                                                         | `/v1/audio/speech`          | 300            |
+| Transcriptions                                                                 | `/v1/audio/transcriptions`  | 300            |
+| Videos                                                                         | `/v1/videos`                | 120            |
+| Realtime (mint)                                                                | `/v1/realtime`              | 120            |
+| [Key and DevPass usage](/developers/devpass-usage)                             | `/v1/key`                   | 1200           |
+| Credits                                                                        | `/v1/credits`               | 300            |
+| AI SDK protocol                                                                | `/v*/ai`                    | 600            |
+| [Batch](/features/batch) and [fine-tuning](/features/fine-tuning) file uploads | `POST /v1/files`            | 30             |
+| Files (list, read, download, delete)                                           | `/v1/files`                 | 300            |
+| Fine-tuning job creation                                                       | `POST /v1/fine_tuning/jobs` | 5              |
+| Fine-tuning jobs (list, read, cancel)                                          | `/v1/fine_tuning/jobs`      | 60             |
+| Batch creation and cancellation                                                | `POST /v1/batches`          | 60             |
+| Batches (list, read)                                                           | `/v1/batches`               | 600            |
 
 <Callout type="info">
 	**[Enterprise](https://llmgateway.io/enterprise) organizations are exempt**

@@ -146,6 +146,7 @@ These endpoints store content or job state outside the EU, or send content to se
 | Realtime (`/v1/realtime`)                       | [Realtime](/features/realtime)                 |
 | Videos (`/v1/videos`, `/v1/video-assets`)       | [Video Generation](/features/video-generation) |
 | Batches (`/v1/batches`) and files (`/v1/files`) | [Batch API](/features/batch)                   |
+| Fine-tuning (`/v1/fine_tuning/jobs`)            | [Fine-tuning](/features/fine-tuning)           |
 | Search (`/v1/search`)                           | [Search API](/features/search)                 |
 
 [Gateway-run web search](/features/web-search#gateway-run-search) is not available either: it sends search queries to an external search engine. A request with a web search tool that the serving deployment cannot run natively is rejected with HTTP `400` and `code: "endpoint_not_available_in_region"` instead of being searched by the gateway.

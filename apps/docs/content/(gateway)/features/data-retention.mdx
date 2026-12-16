@@ -155,6 +155,14 @@ Full request and response payloads in activity logs are cleared after **30 days*
 </Callout>
 
 <Callout type="info">
+	[Fine-tuning](/features/fine-tuning) requires retention and an explicit BYOK
+	binding. The gateway keeps file ownership for up to 24 hours and job ownership
+	for 30 days in storage Redis. OpenAI receives the examples with a 24-hour file
+	expiry. Training jobs, results and trained models follow the provider's
+	retention policy.
+</Callout>
+
+<Callout type="info">
 	[Shared sessions](/features/shared-sessions) (Enterprise, off by default) keep
 	what a developer asked a coding agent and the agent's final answers in the
 	same dedicated storage, for 1 to 30 days after a session's last request,

@@ -234,7 +234,7 @@ describe("Batch API", () => {
 
 	test("rejects unsupported purposes and missing files", async () => {
 		expect(
-			(await uploadFile(chatLine("a"), { purpose: "fine-tune" })).status,
+			(await uploadFile(chatLine("a"), { purpose: "assistants" })).status,
 		).toBe(400);
 		const form = new FormData();
 		form.append("purpose", "batch");
