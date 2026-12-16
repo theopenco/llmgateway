@@ -70,7 +70,8 @@ const submitAbuseReport = createRoute({
 	responses: {
 		200: {
 			content: { "application/json": { schema: responseSchema } },
-			description: "Report stored and sent to the trust & safety team.",
+			description:
+				"Report stored for trust & safety review. The abuse inbox email is best-effort.",
 		},
 		400: {
 			content: { "application/json": { schema: responseSchema } },
