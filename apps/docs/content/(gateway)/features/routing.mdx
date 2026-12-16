@@ -658,6 +658,7 @@ Retries are **not** triggered by:
 
 - **4xx client errors** — a request that is genuinely invalid (validation errors, unsupported parameters) fails the same way everywhere, so it is passed through with its original status instead of retried
 - **Content filter responses** (Azure ResponsibleAI, etc.)
+- **A blocked safety identifier**, whatever its status code: it covers the whole organization, so no other key, region or provider is tried (see [Error Handling](/resources/error-handling#upstream-provider-errors))
 
 ### When Retry Is Disabled
 

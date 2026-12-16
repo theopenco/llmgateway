@@ -162,6 +162,13 @@ import {
 	withRoutingAttempts,
 } from "@/lib/routing-metadata.js";
 import {
+	blockedSafetyIdentifierErrorBody,
+	hasBlockedSafetyIdentifierError,
+	reportBlockedSafetyIdentifier,
+	SAFETY_IDENTIFIER_BLOCKED_CODE,
+	SAFETY_IDENTIFIER_BLOCKED_MESSAGE,
+} from "@/lib/safety-identifier-errors.js";
+import {
 	forwardedSafetyIdentifier,
 	getClientSafetyIdentifierParams,
 } from "@/lib/safety-identifier.js";
@@ -1694,12 +1701,16 @@ export async function inspectImmediateStreamingProviderError(
 				inferredStatusCode,
 				errorResponseText,
 			);
-			const errorMessage =
-				typeof openAiCompatibleStreamError.message === "string"
+			const blockedSafetyIdentifier =
+				hasBlockedSafetyIdentifierError(errorResponseText);
+			const errorMessage = blockedSafetyIdentifier
+				? SAFETY_IDENTIFIER_BLOCKED_MESSAGE
+				: typeof openAiCompatibleStreamError.message === "string"
 					? openAiCompatibleStreamError.message
 					: "Upstream provider returned a streaming error";
-			const errorCode =
-				typeof openAiCompatibleStreamError.code === "string"
+			const errorCode = blockedSafetyIdentifier
+				? SAFETY_IDENTIFIER_BLOCKED_CODE
+				: typeof openAiCompatibleStreamError.code === "string"
 					? openAiCompatibleStreamError.code
 					: typeof openAiCompatibleStreamError.type === "string"
 						? openAiCompatibleStreamError.type
@@ -11135,6 +11146,17 @@ chat.openapi(completions, async (c) => {
 							errorResponseText,
 						);
 
+						if (hasBlockedSafetyIdentifierError(errorResponseText)) {
+							reportBlockedSafetyIdentifier({
+								organizationId: project.organizationId,
+								projectId: apiKey.projectId,
+								apiKeyId: apiKey.id,
+								requestId,
+								usedProvider,
+								usedModel: usedInternalModel,
+							});
+						}
+
 						if (
 							finishReason !== "client_error" &&
 							finishReason !== "content_filter"
@@ -11495,6 +11517,17 @@ chat.openapi(completions, async (c) => {
 							statusText,
 						} = immediateError;
 
+						if (hasBlockedSafetyIdentifierError(errorResponseText)) {
+							reportBlockedSafetyIdentifier({
+								organizationId: project.organizationId,
+								projectId: apiKey.projectId,
+								apiKeyId: apiKey.id,
+								requestId,
+								usedProvider,
+								usedModel: usedInternalModel,
+							});
+						}
+
 						logger.warn("Immediate streaming provider error", {
 							status: inferredStatusCode,
 							...(retentionLevel === "retain" && {
@@ -11714,20 +11747,29 @@ chat.openapi(completions, async (c) => {
 							await writeSSEAndCache({
 								event: "error",
 								data: JSON.stringify({
-									error: {
-										message: redactStreamError
-											? redactedProviderErrorText(inferredStatusCode)
-											: errorMessage,
-										type: errorType,
-										// The provider-supplied error code can carry arbitrary
-										// vendor strings, so replace it with the gateway-derived
-										// error type for stealth providers.
-										code: redactStreamError ? errorType : errorCode,
-										param: null,
-										responseText: redactStreamError
-											? redactedProviderErrorText(inferredStatusCode)
-											: errorResponseText,
-									},
+									// Gateway-authored, so stealth redaction does not apply.
+									error:
+										errorCode === SAFETY_IDENTIFIER_BLOCKED_CODE
+											? blockedSafetyIdentifierErrorBody({
+													requestedProvider,
+													usedProvider,
+													requestedModel: initialRequestedModel,
+													usedInternalModel,
+												}).error
+											: {
+													message: redactStreamError
+														? redactedProviderErrorText(inferredStatusCode)
+														: errorMessage,
+													type: errorType,
+													// The provider-supplied error code can carry arbitrary
+													// vendor strings, so replace it with the gateway-derived
+													// error type for stealth providers.
+													code: redactStreamError ? errorType : errorCode,
+													param: null,
+													responseText: redactStreamError
+														? redactedProviderErrorText(inferredStatusCode)
+														: errorResponseText,
+												},
 								}),
 								id: String(eventId++),
 							});
@@ -12447,12 +12489,26 @@ chat.openapi(completions, async (c) => {
 										inferredStatusCode,
 										errorResponseText,
 									);
-									const errorMessage =
-										typeof openAiCompatibleStreamError.message === "string"
+									const blockedSafetyIdentifier =
+										hasBlockedSafetyIdentifierError(errorResponseText);
+									if (blockedSafetyIdentifier) {
+										reportBlockedSafetyIdentifier({
+											organizationId: project.organizationId,
+											projectId: apiKey.projectId,
+											apiKeyId: apiKey.id,
+											requestId,
+											usedProvider,
+											usedModel: usedInternalModel,
+										});
+									}
+									const errorMessage = blockedSafetyIdentifier
+										? SAFETY_IDENTIFIER_BLOCKED_MESSAGE
+										: typeof openAiCompatibleStreamError.message === "string"
 											? openAiCompatibleStreamError.message
 											: "Upstream provider returned a streaming error";
-									const errorCode =
-										typeof openAiCompatibleStreamError.code === "string"
+									const errorCode = blockedSafetyIdentifier
+										? SAFETY_IDENTIFIER_BLOCKED_CODE
+										: typeof openAiCompatibleStreamError.code === "string"
 											? openAiCompatibleStreamError.code
 											: typeof openAiCompatibleStreamError.type === "string"
 												? openAiCompatibleStreamError.type
@@ -12508,24 +12564,31 @@ chat.openapi(completions, async (c) => {
 										await writeSSEAndCache({
 											event: "error",
 											data: JSON.stringify({
-												error: {
-													message: redactStreamError
-														? redactedProviderErrorText(inferredStatusCode)
-														: errorMessage,
-													type: errorType,
-													// The provider-supplied error code can carry arbitrary
-													// vendor strings, so replace it with the gateway-derived
-													// error type for stealth providers.
-													code: redactStreamError ? errorType : errorCode,
-													param:
-														!redactStreamError &&
-														"param" in openAiCompatibleStreamError
-															? (openAiCompatibleStreamError.param ?? null)
-															: null,
-													responseText: redactStreamError
-														? redactedProviderErrorText(inferredStatusCode)
-														: errorResponseText,
-												},
+												error: blockedSafetyIdentifier
+													? blockedSafetyIdentifierErrorBody({
+															requestedProvider,
+															usedProvider,
+															requestedModel: initialRequestedModel,
+															usedInternalModel,
+														}).error
+													: {
+															message: redactStreamError
+																? redactedProviderErrorText(inferredStatusCode)
+																: errorMessage,
+															type: errorType,
+															// The provider-supplied error code can carry arbitrary
+															// vendor strings, so replace it with the gateway-derived
+															// error type for stealth providers.
+															code: redactStreamError ? errorType : errorCode,
+															param:
+																!redactStreamError &&
+																"param" in openAiCompatibleStreamError
+																	? (openAiCompatibleStreamError.param ?? null)
+																	: null,
+															responseText: redactStreamError
+																? redactedProviderErrorText(inferredStatusCode)
+																: errorResponseText,
+														},
 											}),
 											id: String(eventId++),
 										});
@@ -15310,6 +15373,17 @@ chat.openapi(completions, async (c) => {
 				res.status,
 				errorResponseText,
 			);
+
+			if (hasBlockedSafetyIdentifierError(errorResponseText)) {
+				reportBlockedSafetyIdentifier({
+					organizationId: project.organizationId,
+					projectId: apiKey.projectId,
+					apiKeyId: apiKey.id,
+					requestId,
+					usedProvider,
+					usedModel: usedInternalModel,
+				});
+			}
 
 			if (
 				finishReason !== "client_error" &&

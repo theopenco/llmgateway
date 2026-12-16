@@ -53,6 +53,7 @@ export async function deleteAll() {
 			await db.delete(tables.crmAccount);
 			await db.delete(tables.crmIntegration);
 			await db.delete(tables.enterpriseContactSubmission);
+			await db.delete(tables.abuseReport);
 			await db.delete(tables.auditLog);
 			await db.delete(tables.platformAuditLog);
 			await db.delete(tables.contentFilterHourlyApiKeyStats);

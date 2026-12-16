@@ -71,6 +71,11 @@ import { markRequestLogged } from "@/lib/request-log-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
 import { getNoFallbackRoutingMetadata } from "@/lib/routing-metadata.js";
 import {
+	hasBlockedSafetyIdentifierError,
+	SAFETY_IDENTIFIER_BLOCKED_CODE,
+	SAFETY_IDENTIFIER_BLOCKED_MESSAGE,
+} from "@/lib/safety-identifier-errors.js";
+import {
 	clientSafetyIdentifierFields,
 	getClientSafetyIdentifierParams,
 } from "@/lib/safety-identifier.js";
@@ -3853,6 +3858,10 @@ async function fetchUpstreamJson(
 			typeof body.error.message === "string"
 				? body.error.message
 				: `Upstream provider error (${response.status})`;
+		// The message alone can lose the block's code, so tag the exception.
+		const blockedSafetyIdentifier = hasBlockedSafetyIdentifierError(
+			JSON.stringify(body),
+		);
 		logger.warn("Upstream video request failed", {
 			url: upstreamUrlForLog(url),
 			status: response.status,
@@ -3861,13 +3870,18 @@ async function fetchUpstreamJson(
 		throw new HTTPException(
 			response.status as
 				400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 502 | 503 | 504,
-			{
-				message: clientFacingUpstreamErrorMessage(
-					providerId,
-					response.status,
-					rawMessage,
-				),
-			},
+			blockedSafetyIdentifier
+				? {
+						message: SAFETY_IDENTIFIER_BLOCKED_MESSAGE,
+						cause: SAFETY_IDENTIFIER_BLOCKED_CODE,
+					}
+				: {
+						message: clientFacingUpstreamErrorMessage(
+							providerId,
+							response.status,
+							rawMessage,
+						),
+					},
 		);
 	}
 
@@ -6566,7 +6580,14 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				const retryErrorType =
 					statusCode === 0
 						? "network_error"
-						: getFinishReasonFromError(statusCode);
+						: getFinishReasonFromError(
+								statusCode,
+								error instanceof HTTPException
+									? error.cause === SAFETY_IDENTIFIER_BLOCKED_CODE
+										? SAFETY_IDENTIFIER_BLOCKED_CODE
+										: error.message
+									: undefined,
+							);
 				routingAttempts.push({
 					provider: selectedProviderContext.providerId,
 					model: modelInfo.id,
