@@ -165,7 +165,7 @@ Full request and response payloads in activity logs are cleared after **30 days*
 
 ## Request Feedback
 
-[Feedback](/features/metadata#request-feedback) is available only while the organization has **Retain All Data** enabled. Neither EU requests nor requests subject to an active organization or API key zero-data-retention policy are eligible. Feedback closes 30 days after the original request, even if you update your vote. The retention worker deletes votes and tags when it clears the log's payloads, subject to [legal holds](#legal-holds). Self-hosted deployments must enable `ENABLE_DATA_RETENTION_CLEANUP=true` for physical deletion.
+[Feedback](/features/metadata#request-feedback) requires a log with retained request or response data and **Retain All Data** enabled now. Turning retention on does not make earlier metadata-only logs eligible. EU requests and requests subject to an active organization or API key zero-data-retention policy are excluded. Feedback closes 30 days after the original request, even if you update your vote. The retention worker deletes votes and tags when it clears the log's payloads, subject to [legal holds](#legal-holds). Self-hosted deployments must enable `ENABLE_DATA_RETENTION_CLEANUP=true` for physical deletion.
 
 ## Flagged Content
 

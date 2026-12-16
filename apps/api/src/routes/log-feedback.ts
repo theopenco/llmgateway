@@ -10,7 +10,20 @@ import {
 import { createRoute } from "@/utils/create-route.js";
 import { isZeroDataRetentionEnabled } from "@/utils/zdr-settings.js";
 
-import { and, db, eq, gt, gte, isNull, lte, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	gt,
+	gte,
+	isNotNull,
+	isNull,
+	lte,
+	or,
+	RETENTION_SENSITIVE_LOG_FIELDS,
+	sql,
+	tables,
+} from "@llmgateway/db";
 import { getLogRetentionCutoff } from "@llmgateway/shared/log-retention";
 import {
 	isOrganizationAdmin,
@@ -198,7 +211,6 @@ async function withFeedbackLog<T>(
 							cost: log.cost,
 							estimatedCost: log.estimatedCost,
 						},
-						providerCompliancePolicy: apiKey.providerCompliancePolicy,
 					})
 					.from(log)
 					.innerJoin(
@@ -217,6 +229,12 @@ async function withFeedbackLog<T>(
 							lte(log.createdAt, now),
 							eq(log.dataRetentionCleanedUp, false),
 							isNull(log.gatewayRegion),
+							or(
+								...RETENTION_SENSITIVE_LOG_FIELDS.map((field) =>
+									isNotNull(log[field]),
+								),
+							),
+							sql`(${apiKey.providerCompliancePolicy}::jsonb @> '{"enabled":true,"zeroDataRetention":true}') is not true`,
 						),
 					)
 					.limit(2);
@@ -224,7 +242,7 @@ async function withFeedbackLog<T>(
 				if (duplicate) {
 					throw new HTTPException(409, { message: errors[409].description });
 				}
-				if (!match || isZeroDataRetentionEnabled(match)) {
+				if (!match) {
 					throw notFound();
 				}
 				return { log: match.log, ...(await run(tx, match.log.id, user.id)) };

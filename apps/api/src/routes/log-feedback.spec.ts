@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+
+import { hashPassword } from "better-auth/crypto";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
@@ -39,11 +42,11 @@ function get(url: string) {
 	return app.request(url, { headers: { Cookie: cookie } });
 }
 
-function put(url: string, body: unknown = { value: 1 }) {
+function put(url: string, body: unknown = { value: 1 }, session = cookie) {
 	return app.request(url, {
 		method: "PUT",
-		headers: { Cookie: cookie, "Content-Type": "application/json" },
-		body: JSON.stringify(body),
+		headers: { Cookie: session, "Content-Type": "application/json" },
+		body: typeof body === "string" ? body : JSON.stringify(body),
 	});
 }
 
@@ -86,6 +89,59 @@ describe("project log feedback", () => {
 	});
 
 	afterEach(deleteAll);
+
+	test("retries and replaces one author's vote without changing another's", async () => {
+		const reviewer = "second-reviewer";
+		const email = "reviewer@example.com";
+		const password = randomUUID();
+		await db
+			.insert(tables.user)
+			.values({ id: reviewer, name: "Reviewer", email, emailVerified: true });
+		await db.insert(tables.account).values({
+			id: "reviewer-account",
+			providerId: "credential",
+			accountId: reviewer,
+			userId: reviewer,
+			password: await hashPassword(password),
+		});
+		await db
+			.insert(tables.userOrganization)
+			.values({ userId: reviewer, organizationId, role: "admin" });
+		const auth = await app.request("/auth/sign-in/email", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ email, password }),
+		});
+		expect(auth.status).toBe(200);
+		const first = await (await put(byRequest)).json();
+		const second = await (
+			await put(
+				byTrace,
+				{ value: -1, weight: 0.375 },
+				auth.headers.get("set-cookie")!,
+			)
+		).json();
+		expect(second.feedback).toMatchObject({
+			userId: reviewer,
+			value: -1,
+			weight: 0.375,
+		});
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const result = await (await put(byLog, { value: 0.5 })).json();
+			expect(result.feedback).toMatchObject({
+				id: first.feedback.id,
+				userId,
+				value: 0.5,
+			});
+		}
+		expect(await (await get(byTrace)).json()).toMatchObject({
+			log: { id: log.id, latencyMs: log.duration, cost: log.cost },
+			feedback: [
+				second.feedback,
+				{ id: first.feedback.id, userId, value: 0.5 },
+			],
+		});
+	});
 
 	test("keeps one row per author and paginates only this log's votes", async () => {
 		const authors = Array.from({ length: 50 }, (_, index) => ({
@@ -266,6 +322,10 @@ describe("project log feedback", () => {
 
 	test("will not attach to expired, cleaned, future or EU requests or bypass retention settings", async () => {
 		const cutoff = getLogRetentionCutoff();
+		await db
+			.insert(tables.log)
+			.values({ ...log, id: "metadata-only", messages: null, content: null });
+		await expectDenied(`${path}?logId=metadata-only`);
 		for (const [id, overrides] of Object.entries({
 			expired: { createdAt: new Date(cutoff.getTime() - 1000) },
 			cleaned: { dataRetentionCleanedUp: true },
@@ -276,9 +336,27 @@ describe("project log feedback", () => {
 			await expectDenied(`${path}?logId=${id}`);
 		}
 		const providerCompliancePolicy = { enabled: true, zeroDataRetention: true };
+		await db.insert(tables.apiKey).values({
+			id: "restricted-key",
+			...hashApiKeyForStorage("restricted-key"),
+			projectId,
+			description: "Restricted",
+			createdBy: userId,
+			providerCompliancePolicy,
+		});
+		await db
+			.insert(tables.log)
+			.values({ ...log, id: "restricted", apiKeyId: "restricted-key" });
+		await expectDenied(`${path}?logId=restricted`);
+		expect(await (await get(byTrace)).json()).toMatchObject({
+			log: { id: log.id },
+		});
 		await db.update(tables.apiKey).set({ providerCompliancePolicy });
 		await expectDenied(byTrace);
-		await db.update(tables.apiKey).set({ providerCompliancePolicy: null });
+		await db
+			.update(tables.apiKey)
+			.set({ providerCompliancePolicy: null })
+			.where(eq(tables.apiKey.id, log.apiKeyId));
 		await db.update(tables.organization).set({ providerCompliancePolicy });
 		await expectDenied(byRequest);
 		await db
@@ -294,6 +372,11 @@ describe("project log feedback", () => {
 				Array.from({ length: n }, (_, i) => [`tag${i}`, "a".repeat(length)]),
 			);
 		for (const input of [
+			'{"value":1e999}',
+			'{"value":-1e999}',
+			'{"value":1,"weight":1e999}',
+			'{"value":1,"weight":-1e999}',
+			'{"value":1,"metadata":{"tag":1e999}}',
 			{},
 			{ value: 2 },
 			{ value: -2 },
