@@ -54,6 +54,12 @@ console.log(response.data[0].embedding);
 	since embeddings are fixed-size vectors.
 </Callout>
 
+## Semantic cache tokens
+
+Set `semantic_cache: true` on a single string input to request a `semantic_cache_token` for [semantic chat caching](/features/caching/gateway-caching#semantic-caching). This does not change the embedding charge or send an extra provider request. Use the token only with the identical user text and API key. It carries the signed, unencrypted vector and expires after the project cache TTL or five minutes, whichever comes first.
+
+The field is omitted unless project response caching and payload retention are enabled, the provider reports actual prompt usage, and the vector has 128–4,096 finite dimensions and nonzero norm. Inputs over 2,048 characters, end-user wallets, zero data retention, EU mode and `x-no-cache: true` are ineligible.
+
 ## Improving retrieval quality
 
 Vector similarity is fast but approximate. For RAG, pair embeddings with

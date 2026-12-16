@@ -28,6 +28,34 @@ export const imageAnimationFields = {
 };
 export const imageMarkupSchema = z.object({ image_url: z.string().min(1) });
 export const completionsRequestSchema = z.object({
+	semantic_cache: z
+		.strictObject({
+			embedding_token: z.string().min(1).max(22000).openapi({
+				description:
+					"Short-lived token returned by an explicit /v1/embeddings request for the exact user message.",
+			}),
+			namespace: z
+				.string()
+				.min(1)
+				.max(64)
+				.regex(/^[a-zA-Z0-9._-]+$/)
+				.openapi({
+					description:
+						"Partition by audience, language and FAQ version. Never share private answers.",
+				}),
+			threshold: z.number().min(0.95).max(1).optional().openapi({
+				description: "Minimum cosine similarity for replay. Defaults to 0.99.",
+			}),
+			mode: z.enum(["observe", "reuse"]).optional().openapi({
+				description:
+					"Observe reports potential matches without replaying (default). Only reuse can return a cached answer.",
+			}),
+		})
+		.optional()
+		.openapi({
+			description:
+				"Opt into isolated semantic caching instead of exact caching for single-turn text questions at temperature 0.",
+		}),
 	model: z.string().openapi({
 		example: "gpt-5",
 	}),

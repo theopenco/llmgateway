@@ -71,7 +71,11 @@ import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
 import { fetchBufferedProvider } from "@/lib/fetch-provider.js";
-import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
+import {
+	throwIamException,
+	validateRequestModelAccess,
+	findRequestIamRules,
+} from "@/lib/iam.js";
 import {
 	calculateDataStorageCost,
 	insertLog as _insertLog,
@@ -82,6 +86,10 @@ import { trackPendingWork } from "@/lib/pending-work.js";
 import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
 import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
+import {
+	issueSemanticCacheToken,
+	semanticCacheScope,
+} from "@/lib/semantic-cache.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
 	clientFacingUpstreamFailureMessage,
@@ -137,6 +145,10 @@ const embeddingInputSchema = z
 
 const embeddingRequestSchema = z.object({
 	input: embeddingInputSchema,
+	semantic_cache: z.boolean().optional().openapi({
+		description:
+			"Request a signed semantic_cache_token for this single text input. The embeddings request is billed normally.",
+	}),
 	model: z.string().openapi({
 		description: "ID of the embedding model to use.",
 		example: "text-embedding-3-small",
@@ -179,6 +191,10 @@ const embeddingResponseSchema = z
 		data: z.array(embeddingObjectSchema).optional(),
 		model: z.string().optional(),
 		usage: embeddingUsageSchema.optional(),
+		semantic_cache_token: z.string().optional().openapi({
+			description:
+				"Signed, expiring vector for the same API key and exact input. Omitted when ineligible.",
+		}),
 	})
 	.passthrough()
 	.openapi({
@@ -610,9 +626,19 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	}
 
 	const retentionLevel = getEffectiveRetentionLevel(organization, apiKey);
+	const semanticIamRules =
+		validationResult.data.semantic_cache &&
+		typeof input === "string" &&
+		!wallet &&
+		retentionLevel === "retain" &&
+		project.cachingEnabled &&
+		c.req.header("x-no-cache") !== "true"
+			? await findRequestIamRules(apiKey, project.organizationId)
+			: undefined;
 
 	const iamValidation = await validateRequestModelAccess({
 		apiKey,
+		iamRules: semanticIamRules,
 		organizationId: project.organizationId,
 		providerAccessRestriction: organization.providerAccessRestriction,
 		requestedModel: modelDefId,
@@ -1872,6 +1898,52 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				},
 				{ retentionLevel },
 			);
+
+			delete normalizedResponse.semantic_cache_token;
+			if (
+				semanticIamRules &&
+				typeof input === "string" &&
+				promptTokens !== null &&
+				Number.isSafeInteger(promptTokens) &&
+				promptTokens > 0 &&
+				!estimatedUsage &&
+				!c.req.raw.signal.aborted &&
+				!tieredContentFilter?.evaluation.violation &&
+				!pendingTieredContentFilter
+			) {
+				const embedding = Array.isArray(normalizedResponse.data)
+					? normalizedResponse.data[0]?.embedding
+					: undefined;
+				const packed =
+					typeof embedding === "string"
+						? embedding
+						: Array.isArray(embedding) && embedding.length <= 4096
+							? packFloat32Base64(embedding)
+							: undefined;
+				if (packed) {
+					normalizedResponse.semantic_cache_token = issueSemanticCacheToken(
+						semanticCacheScope({
+							organization,
+							project,
+							apiKey,
+							iamRules: semanticIamRules,
+							contentFilterSettings,
+						}),
+						input,
+						{
+							providerId,
+							modelDefId,
+							upstreamModel,
+							region: mapping.region,
+							credentialSource,
+							providerKeyId,
+							baseUrl: attempt.providerKey?.baseUrl,
+							usedApiKeyHash,
+						},
+						packed,
+					);
+				}
+			}
 
 			return c.json(
 				withUsageCost(normalizedResponse, cost, {

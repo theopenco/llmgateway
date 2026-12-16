@@ -6,7 +6,7 @@ icon: Zap
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-Gateway caching serves a previously-seen request entirely from LLM Gateway without forwarding it to the upstream provider. Requests are matched on the parsed [cache-key fields](#cache-key-generation) — JSON formatting outside string values, and parameters outside the cache key, do not create a separate entry; the text of your messages and the key order of message and tool objects do. Repeated identical calls cost **$0** — there is no inference and no provider charge. It is intended for repeated standalone API requests, such as classification, batch jobs, FAQ lookups, and retries. It is generally not useful for agents, coding tools, or conversational chat interfaces, where prompts change each turn; use provider prompt caching for their shared context.
+Gateway caching serves a previously-seen request entirely from LLM Gateway without forwarding it to the upstream provider. By default, requests are matched on the parsed [cache-key fields](#cache-key-generation) — JSON formatting outside string values, and parameters outside the cache key, do not create a separate entry; the text of your messages and the key order of message and tool objects do. Repeated identical calls cost **$0** — there is no inference and no provider charge. It is intended for repeated standalone API requests, such as classification, batch jobs, FAQ lookups, and retries. It is generally not useful for agents, coding tools, or conversational chat interfaces, where prompts change each turn; use provider prompt caching for their shared context.
 
 <Callout type="info">
 	If you want to reduce the cost of long, partially-shared prompts in chat apps
@@ -46,7 +46,7 @@ Caching can dramatically reduce costs for applications with repetitive requests:
 ## Requirements
 
 <Callout type="info">
-	Caching is **free** and **independent** of [Data
+	Exact caching is **free** and **independent** of [Data
 	Retention](/features/data-retention). Cached responses live in a short-lived
 	cache bounded by your configured TTL (60 seconds by default) and are not
 	stored as long-term request data — you do not need to enable data retention to
@@ -63,6 +63,63 @@ To use caching:
 	Gateway caching is not available on DevPass coding-plan organizations or while
 	a [zero data retention](/features/compliance) policy is active — the project
 	setting is ignored there and every request goes upstream.
+</Callout>
+
+## Semantic caching
+
+For a public FAQ where several phrasings have the same answer, opt into cosine similarity instead of exact matching. This is **off by default**. Enable gateway response caching and [data retention](/features/data-retention), then use the same API key for both requests. Each explicit [embedding](/features/embeddings) call is billed normally, even on a subsequent chat hit. Chat never requests an embedding for you.
+
+```ts
+async function post(path: string, body: unknown) {
+	const result = await fetch(`https://api.llmgateway.io${path}`, {
+		method: "POST",
+		headers: {
+			Authorization: `Bearer ${process.env.LLM_GATEWAY_API_KEY}`,
+			"Content-Type": "application/json",
+		},
+		body: JSON.stringify(body),
+	});
+	if (!result.ok) throw new Error(`Request failed: ${result.status}`);
+	return result;
+}
+
+const question = "Where can I find the installation guide?";
+const vectors = await post("/v1/embeddings", {
+	model: process.env.EMBEDDING_MODEL,
+	input: question,
+	semantic_cache: true,
+});
+const { semantic_cache_token } = await vectors.json();
+if (!semantic_cache_token) throw new Error("No eligible embedding");
+
+const response = await post("/v1/chat/completions", {
+	model: process.env.CHAT_MODEL,
+	temperature: 0,
+	messages: [{ role: "user", content: question }],
+	semantic_cache: {
+		embedding_token: semantic_cache_token,
+		namespace: "install-en-v1",
+		mode: "observe",
+		threshold: 0.99,
+	},
+});
+console.log(response.headers.get("x-llmgateway-semantic-cache"));
+const completion = await response.json();
+```
+
+Set `EMBEDDING_MODEL` and `CHAT_MODEL` to [models](https://llmgateway.io/models) you have access to. The signed token contains the embedding, **not encrypted**. Treat it as sensitive. It binds the exact user text, API key and policy. If no token is issued, omit `semantic_cache` to use ordinary exact caching, or send `x-no-cache: true` to skip both caches.
+
+- **Measure first.** `mode: "observe"` (default) always generates a fresh answer. A `MISS` can prime the cache. For `WOULD_HIT`, compare the fresh answer against the previous answer identified by `x-llmgateway-semantic-match` (its `metadata.log_id`). Record the fraction of reviewed matches that would have been wrong. `x-llmgateway-semantic-score` reports the highest eligible cosine similarity, including below-threshold misses.
+- **Enable reuse** with `mode: "reuse"` only after reviewing paraphrases and difficult counterexamples. `threshold` is inclusive, from `0.95` to `1` (default `0.99`). `x-llmgateway-semantic-cache` reports `MISS`, `WOULD_HIT`, `HIT` or `BYPASS`. Only `HIT` replays a prior answer with the usual [zero chat cost and cache markers](#identifying-cached-responses). The embedding charge is separate.
+- **Partition by audience, language and content version** using a required `namespace` (1–64 letters, numbers, dots, underscores or hyphens). Organization, project, API key, policy, embedding model and dimensions, chat model, provider, region, request options and system instructions must match. Opted-in requests neither read nor populate the ordinary exact cache. Up to 16 entries per API key are checked; entries and tokens expire independently after the project TTL or five minutes, whichever is shorter. Hits do not extend the TTL.
+- **Keep requests simple.** Use a fixed text model, `temperature: 0`, one plain user question (8–2,048 characters) and optionally one preceding, identical system message (up to 4,096 characters). Only `stream: false` and `max_tokens` up to 1,024 are additional supported options. Streaming, tools, sessions, managed prompt references, guardrails, metadata-only retention, ZDR and EU mode bypass semantic caching. Only complete, nonempty plain text answers from the first provider attempt can be stored.
+
+<Callout type="warning">
+	Similar wording does not guarantee the same answer. The gateway skips
+	questions containing digits, many special characters and common English
+	negations, but cannot detect every change of intent. Never reuse personalized,
+	sensitive, time-dependent or high-stakes answers, or let an untrusted caller
+	choose the namespace or mode.
 </Callout>
 
 ## Cache Key Generation

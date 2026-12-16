@@ -173,6 +173,11 @@ import {
 	getClientSafetyIdentifierParams,
 } from "@/lib/safety-identifier.js";
 import {
+	lookupSemanticCache,
+	semanticCacheScope,
+	storeSemanticResponse,
+} from "@/lib/semantic-cache.js";
+import {
 	captureSharedSession,
 	prepareSharedSession,
 	resolveSharedSessionParticipation,
@@ -568,6 +573,7 @@ import type {
 	ProviderFilterReason,
 } from "./tools/provider-filter-reasons.js";
 import type { OriginalRequestParams } from "./tools/resolve-provider-context.js";
+import type { SemanticLookup } from "@/lib/semantic-cache.js";
 import type { ServerTypes } from "@/vars.js";
 import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
 
@@ -2135,6 +2141,13 @@ chat.openapi(completions, async (c) => {
 
 	// Validate against schema
 	const validationResult = completionsRequestSchema.safeParse(rawBody);
+	const semanticOptions = validationResult.data?.semantic_cache;
+	if (rawBody && typeof rawBody === "object" && "semantic_cache" in rawBody) {
+		delete rawBody.semantic_cache;
+	}
+	if (semanticOptions) {
+		c.header("x-llmgateway-semantic-cache", "BYPASS");
+	}
 	if (!validationResult.success) {
 		const message = "Invalid request parameters";
 		logger.warn("Invalid chat completions request", {
@@ -8459,12 +8472,14 @@ chat.openapi(completions, async (c) => {
 	const cachingEnabled =
 		organization.devPlan !== "none" ||
 		noCache ||
+		(semanticOptions && stream) ||
 		zeroDataRetentionEnabled ||
 		sharedSessionsConfig !== null ||
 		isEuGatewayMode()
 			? false
 			: projectCachingEnabled;
 
+	let semanticLookup: SemanticLookup | null = null;
 	let cacheKey: string | null = null;
 	let streamingCacheKey: string | null = null;
 
@@ -8866,8 +8881,79 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 		} else {
-			cacheKey = generateCacheKey(project.id, cachePayload);
-			const cachedResponse = cacheKey ? await getCache(cacheKey) : null;
+			// The project-wide exact cache cannot enforce the semantic key and policy boundaries.
+			cacheKey = semanticOptions
+				? null
+				: generateCacheKey(project.id, cachePayload);
+			if (semanticOptions) {
+				if (
+					retentionLevel === "retain" &&
+					!isInternalApiOrigin(c) &&
+					!sessionId &&
+					!endUserWallet &&
+					!promptExpansion.applied &&
+					!guardrailResult &&
+					!contentFilterMatched &&
+					!tieredContentFilter?.evaluation.violation &&
+					!pendingTieredContentFilter &&
+					!isRoutedRequestedModel(initialRequestedModel) &&
+					usedProvider !== "custom" &&
+					!airsideResolution &&
+					!isImageGeneration &&
+					!tools?.length &&
+					!webSearchTool &&
+					!cachedOnlyWebSearchTool &&
+					!internalWebSearch &&
+					!c.req.raw.signal.aborted &&
+					cacheDuration === project.cacheDurationSeconds
+				) {
+					semanticLookup = await lookupSemanticCache(
+						semanticCacheScope({
+							organization,
+							project,
+							apiKey,
+							iamRules,
+							contentFilterSettings,
+						}),
+						semanticOptions,
+						rawBody,
+						{
+							...cachePayload,
+							messages: undefined,
+							usedExternalId,
+							usedRegion,
+							noFallback,
+							source,
+							providerKeyId: providerKey?.id,
+							baseUrl: providerKey?.baseUrl,
+							usedApiKeyHash,
+							providerCacheControlMode,
+							providerCacheAutoTtl,
+							contentFilterMode,
+							contentFilterMethod,
+							tieredContentFilterPlan,
+						},
+					);
+					if (semanticLookup) {
+						c.header("x-llmgateway-semantic-cache", semanticLookup.status);
+						if (semanticLookup.score !== undefined) {
+							c.header(
+								"x-llmgateway-semantic-score",
+								String(semanticLookup.score),
+							);
+						}
+						if (semanticLookup.matchedLogId) {
+							c.header(
+								"x-llmgateway-semantic-match",
+								semanticLookup.matchedLogId,
+							);
+						}
+					}
+				}
+			}
+			const cachedResponse = cacheKey
+				? await getCache(cacheKey)
+				: semanticLookup?.response;
 			if (cachedResponse) {
 				// Log the cached request
 				const duration = 0; // No processing time needed
@@ -16896,6 +16982,25 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
+	if (
+		semanticLookup?.write &&
+		!failedResponse &&
+		!c.req.raw.signal.aborted &&
+		failedProviderIds.size === 0 &&
+		routingAttempts.length === 1 &&
+		unifiedFinishReason === "completed" &&
+		!reasoningContent &&
+		!toolResults?.length &&
+		!convertedImages?.length &&
+		!internalWebSearch &&
+		!nativeWebSearchCount
+	) {
+		await storeSemanticResponse(
+			semanticLookup.write,
+			finalLogId,
+			transformedResponse,
+		);
+	}
 	if (cachingEnabled && cacheKey && !stream && !failedResponse) {
 		await setCache(
 			cacheKey,
