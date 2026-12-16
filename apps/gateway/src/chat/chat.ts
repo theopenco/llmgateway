@@ -8102,6 +8102,7 @@ chat.openapi(completions, async (c) => {
 			shadowEligible &&
 			!sharedSession.prepared &&
 			!guardrailResult?.classifier &&
+			!guardrailResult?.redactions.length &&
 			!promptExpansion.applied &&
 			!internalWebSearch &&
 			!contentFilter.tagged &&

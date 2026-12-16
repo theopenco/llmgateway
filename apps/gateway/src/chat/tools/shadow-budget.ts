@@ -1,6 +1,7 @@
 import { Decimal } from "decimal.js";
 
 import { findEffectiveDiscount } from "@/lib/cached-queries.js";
+import { raceClientAbort } from "@/lib/client-abort.js";
 import { calculateDataStorageCost } from "@/lib/logs.js";
 
 import { redisClient } from "@llmgateway/cache";
@@ -57,6 +58,7 @@ export async function reserveShadowBudget(options: {
 	target: string;
 	maxTokens: number;
 	maxCostUsd: number;
+	signal: AbortSignal;
 }) {
 	const daily = process.env.CHAT_SHADOW_DAILY_BUDGET_USD;
 	if (
@@ -114,11 +116,12 @@ export async function reserveShadowBudget(options: {
 		mapping.cacheWriteInputPrice ?? 0,
 		mapping.cacheWriteInputPrice1h ?? 0,
 	);
-	const { discount } = await findEffectiveDiscount(
-		options.organizationId,
-		provider,
-		modelId,
+	const { discount } = await raceClientAbort(
+		findEffectiveDiscount(options.organizationId, provider, modelId),
+		options.signal,
+		new AbortController(),
 	);
+	options.signal.throwIfAborted();
 	const upper = input
 		.times(mapping.contextSize)
 		.plus(new Decimal(mapping.outputPrice).times(options.maxTokens))

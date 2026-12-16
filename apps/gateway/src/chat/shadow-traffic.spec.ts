@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { batchProcessLogs } from "worker";
 
 import { app } from "@/app.js";
+import * as cachedQueries from "@/lib/cached-queries.js";
 import {
 	drainPendingWork,
 	pendingWorkCount,
@@ -12,7 +13,7 @@ import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harne
 import { waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { redisClient } from "@llmgateway/cache";
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, tables, withDefaultSystemRules } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 const target = "openai/gpt-4o-mini";
@@ -277,6 +278,41 @@ describe("opt-in chat shadows", () => {
 		expect(upstream).toHaveLength(5);
 	});
 
+	test("drains a stalled discount lookup without reserving or dispatching after the deadline", async () => {
+		let release!: () => void;
+		const hold = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const original = cachedQueries.findEffectiveDiscount;
+		const stalled = vi.fn();
+		vi.spyOn(cachedQueries, "findEffectiveDiscount").mockImplementation(
+			async (...args) => {
+				const result = await original(...args);
+				if (args[2] === "gpt-4o-mini") {
+					stalled();
+					await hold;
+				}
+				return result;
+			},
+		);
+		try {
+			const response = await chat({ shadow: { ...shadow, timeout_ms: 1000 } });
+			expect(response.status).toBe(200);
+			expect((await response.json()).choices[0].message.content).toBe(
+				"primary answer",
+			);
+			await vi.waitFor(() => expect(stalled).toHaveBeenCalledOnce());
+			expect(pendingWorkCount()).toBeGreaterThan(0);
+			expect(await waitForPendingWork(3000)).toBe(0);
+		} finally {
+			release();
+		}
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const key = `chat-shadow:project-id:${new Date().toISOString().slice(0, 10)}`;
+		expect(await redisClient.exists(key)).toBe(0);
+		expect(upstream).toHaveLength(1);
+	});
+
 	test("silently aborts a slow secondary with its own deadline and no retry", async () => {
 		let aborted = false;
 		respond = async (copy, init) => {
@@ -361,6 +397,28 @@ describe("opt-in chat shadows", () => {
 		const logs = await waitForLogs(1);
 		expect(logs).toHaveLength(1);
 		expect(logs[0].content).toBeNull();
+	});
+
+	test("sends only the redacted primary and never mirrors the original prompt", async () => {
+		await harness.setOrganizationPlan("enterprise");
+		await db.insert(tables.guardrailConfig).values({
+			organizationId: "org-id",
+			systemRules: withDefaultSystemRules({
+				pii_detection: { enabled: true, action: "redact" },
+			}),
+		});
+		const email = "reader@example.com";
+		const response = await chat({
+			messages: [{ role: "user", content: `Write to ${email}` }],
+		});
+		expect(response.status).toBe(200);
+		expect(await waitForPendingWork(5000)).toBe(0);
+		expect(JSON.stringify(upstream)).not.toContain(email);
+		expect(upstream).toHaveLength(1);
+		expect(upstream[0].messages).toEqual([
+			{ role: "user", content: expect.stringMatching(/^Write to .+/) },
+		]);
+		expect(await waitForLogs(1)).toHaveLength(1);
 	});
 
 	test("never replays tools or shares a coding-agent session", async () => {

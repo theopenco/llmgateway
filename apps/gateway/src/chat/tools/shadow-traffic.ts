@@ -63,6 +63,7 @@ async function mirror(
 	const settle = await reserveShadowBudget({
 		...context,
 		maxCostUsd: options.max_cost_usd,
+		signal,
 	});
 	if (!settle) {
 		return;
