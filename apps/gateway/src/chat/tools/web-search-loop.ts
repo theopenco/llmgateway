@@ -172,6 +172,8 @@ const PASSED_HEADERS = [
 	"User-Agent",
 	"x-source",
 	"HTTP-Referer",
+	"X-Title",
+	"X-OpenRouter-Title",
 	"x-debug",
 	"x-session-id",
 	"x-session-affinity",
@@ -193,26 +195,10 @@ export function gatewayRoundDispatcher(
 ): WebSearchLoopOptions["dispatch"] {
 	let round = 0;
 	return async (body, extraHeaders) => {
-		const headers: Record<string, string> = {
-			"Content-Type": "application/json",
-			"x-request-id": `${requestId}-ws${round++}`,
-			...internalApiOriginHeaders(apiOrigin, {
-				hasClientCacheMarkers: hasInternalClientCacheMarkers(c),
-			}),
-			...internalPrincipalHeaders(c.req.raw.headers),
-			...forwardedCustomHeaders(c.req.raw.headers),
+		const headers = {
+			...chatHopHeaders(c, apiOrigin, `${requestId}-ws${round++}`),
 			...extraHeaders,
 		};
-		for (const name of PASSED_HEADERS) {
-			const value = c.req.header(name);
-			if (value !== undefined) {
-				headers[name] = value;
-			}
-		}
-		const thinkingType = c.req.header("x-llmgateway-thinking-type");
-		if (thinkingType && isInternalApiOrigin(c)) {
-			headers["x-llmgateway-thinking-type"] = thinkingType;
-		}
 		if (!roundTarget) {
 			throw new Error("Gateway web search round target is not registered");
 		}
@@ -890,4 +876,30 @@ export async function runWebSearchLoop(
 	return options.stream
 		? await runStreaming(options, state, first)
 		: await runNonStreaming(options, state, first);
+}
+export function chatHopHeaders(
+	c: Context,
+	apiOrigin: ApiOrigin,
+	requestId: string,
+): Record<string, string> {
+	const headers: Record<string, string> = {
+		"Content-Type": "application/json",
+		"x-request-id": requestId,
+		...internalApiOriginHeaders(apiOrigin, {
+			hasClientCacheMarkers: hasInternalClientCacheMarkers(c),
+		}),
+		...internalPrincipalHeaders(c.req.raw.headers),
+		...forwardedCustomHeaders(c.req.raw.headers),
+	};
+	for (const name of PASSED_HEADERS) {
+		const value = c.req.header(name);
+		if (value !== undefined) {
+			headers[name] = value;
+		}
+	}
+	const thinkingType = c.req.header("x-llmgateway-thinking-type");
+	if (thinkingType && isInternalApiOrigin(c)) {
+		headers["x-llmgateway-thinking-type"] = thinkingType;
+	}
+	return headers;
 }

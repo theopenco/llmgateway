@@ -16,8 +16,8 @@ Use the canonical snapshot ID shown in the [models directory](https://llmgateway
 when you need a specific release. A provider's upstream deployment name is not a
 canonical ID. The original ID keeps naming the original release: when a provider's
 deployment moves to a newer snapshot, its mapping moves to the dated ID and the
-original ID keeps only providers still serving the original weights. Requests are
-never redirected from one canonical ID to another.
+original ID keeps only providers still serving the original weights. A request for
+one canonical ID never redirects to another unless you supply an explicit [model chain](#ordered-model-fallback).
 
 Update provider-pinned requests, dynamic routes, model allowlists, and session
 configuration before retiring mappings stop serving. Sessions do not alias one
@@ -626,6 +626,42 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 </Callout>
 
 When the `X-No-Fallback` header is used, the routing metadata in logs will include `noFallback: true` to indicate that fallback was disabled for that request.
+
+## Ordered model fallback
+
+Send `models` to `POST /v1/chat/completions` to choose your own fallback order.
+Use up to three distinct [model IDs](https://llmgateway.io/models) in total.
+If you also supply `model`, it comes first. Omit `models` for the normal
+single-model retry behavior below.
+
+```bash
+curl https://api.llmgateway.io/v1/chat/completions \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "models": ["gpt-4o-mini", "gpt-4o"],
+    "messages": [{"role": "user", "content": "Summarize this conversation."}]
+  }'
+```
+
+The gateway tries eligible providers of the current model before moving on.
+Only transient connection failures, timeouts and upstream outages before output
+qualify. An invalid request, access denial, content block, rate limit (including
+`429`), exhausted budget or client disconnect stops the chain. `X-No-Fallback:
+true` disables switching. Once streaming output starts, a failure ends that
+stream. The gateway never restarts it on another model.
+
+Each model runs through normal access, residency, capability and spending checks.
+The session ID stays the same, but provider pins are scoped to each model. A
+backup cannot claim a pinned-provider rate-limit exemption. Replayed
+provider-bound reasoning prevents model changes. The serving model's pricing
+applies. Check `metadata.used_model`, `metadata.used_provider` and `usage` in the
+response or the final stream usage chunk.
+
+Chains skip the response cache and same-key retries. Instead of the normal
+provider retry count, they stop at 24 upstream attempts across all models or
+the gateway deadline, whichever comes first. Use direct chat messages, not
+prompt references or gateway web search.
 
 ## Automatic Retry & Fallback
 
