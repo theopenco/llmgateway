@@ -4043,8 +4043,14 @@ async function runNotificationsLoop() {
 			try {
 				if (await acquireLock("notifications")) {
 					try {
+						// Priority alerts must not wait on a failing notifications pass.
+						await processChildSafetyReviewEmails().catch((error: unknown) => {
+							logger.error(
+								"Error sending child-safety review emails",
+								error instanceof Error ? error : new Error(String(error)),
+							);
+						});
 						await processNotifications();
-						await processChildSafetyReviewEmails();
 					} finally {
 						await releaseLock("notifications");
 					}

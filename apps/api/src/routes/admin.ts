@@ -190,6 +190,7 @@ import {
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	euContentFilterSettingsInputSchema,
@@ -10312,6 +10313,16 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
+	}
+	// Lifted only through the review queue, which audits the decision.
+	if (
+		status === "active" &&
+		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+	) {
+		throw new HTTPException(409, {
+			message:
+				"Organization is suspended pending child-safety review; restore it from the review queue",
+		});
 	}
 
 	const cancelledSubscriptionIds =

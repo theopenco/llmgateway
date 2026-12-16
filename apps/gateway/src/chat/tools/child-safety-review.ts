@@ -1,5 +1,5 @@
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
-import { getOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
+import { loadOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { db, openChildSafetyReviewCase } from "@llmgateway/db";
@@ -23,7 +23,7 @@ export interface ChildSafetyHit {
 	/** The score that decided: the image score, or the lower of the pair. */
 	score: number;
 	openaiMinorsScore: number;
-	openaiImageMinorsScore: number;
+	openaiImageMinorsScore: number | null;
 	internalCsamScore: number | null;
 }
 
@@ -65,7 +65,7 @@ export function detectChildSafetyHit(
 	settings: ChildSafetyReviewSettings,
 ): ChildSafetyHit | null {
 	let openai = 0;
-	let openaiImage = 0;
+	let openaiImage: number | null = null;
 	let internal: number | null = null;
 	for (const check of checks) {
 		for (const result of check.results) {
@@ -78,7 +78,7 @@ export function detectChildSafetyHit(
 			const score = minorsScore(result);
 			openai = Math.max(openai, score);
 			if (result.input_type === "image") {
-				openaiImage = Math.max(openaiImage, score);
+				openaiImage = Math.max(openaiImage ?? 0, score);
 			}
 		}
 		if (check.classifier !== "internal") {
@@ -98,7 +98,8 @@ export function detectChildSafetyHit(
 		openaiImageMinorsScore: openaiImage,
 		internalCsamScore: internal,
 	};
-	if (openaiImage >= settings.imageMinorsThreshold) {
+	// Only an image that was actually scored can be an image hit.
+	if (openaiImage !== null && openaiImage >= settings.imageMinorsThreshold) {
 		return { trigger: "image_minors", score: openaiImage, ...scores };
 	}
 	if (
@@ -129,10 +130,21 @@ async function isAutoSuspendEligible(
 	if (!organization || organization.plan === "enterprise") {
 		return false;
 	}
+	let lifetimeSpend: number;
+	try {
+		lifetimeSpend = await loadOrganizationLifetimeSpend(organizationId);
+	} catch (error) {
+		// Unknown spend: queue for review only, never suspend on a guess.
+		logger.warn("Child-safety auto-suspend skipped: spend lookup failed", {
+			organizationId,
+			error: toError(error),
+		});
+		return false;
+	}
 	return isChildSafetyAutoSuspendEligible(
 		settings,
 		organization,
-		await getOrganizationLifetimeSpend(organizationId),
+		lifetimeSpend,
 	);
 }
 

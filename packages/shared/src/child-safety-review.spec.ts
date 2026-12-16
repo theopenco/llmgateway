@@ -4,6 +4,7 @@ import { accountBlockMessage } from "./account-block.js";
 import {
 	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+	childSafetyReviewSettingsSchema,
 	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 	isChildSafetyAutoSuspendEligible,
 } from "./child-safety-review.js";
@@ -31,6 +32,13 @@ describe("child-safety review settings", () => {
 			parseContentFilterSettings(JSON.stringify({ enabled: true }))
 				.childSafetyReview,
 		).toEqual(DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS);
+	});
+
+	test("refuses thresholds below the floor", () => {
+		expect(
+			childSafetyReviewSettingsSchema.safeParse({ imageMinorsThreshold: 0.4 })
+				.success,
+		).toBe(false);
 	});
 
 	test("auto-suspends only young, low-spend organizations", () => {

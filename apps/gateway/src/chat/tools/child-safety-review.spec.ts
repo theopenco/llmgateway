@@ -62,6 +62,15 @@ describe("detectChildSafetyHit", () => {
 		).toMatchObject({ trigger: "image_minors" });
 	});
 
+	test("no scored image is never an image hit", () => {
+		expect(
+			detectChildSafetyHit([check("openai", [minors(0.2)])], {
+				...settings,
+				imageMinorsThreshold: 0.5,
+			}),
+		).toBeNull();
+	});
+
 	test("a text score from one classifier is never a hit", () => {
 		expect(
 			detectChildSafetyHit([check("openai", [minors(0.99)])], settings),

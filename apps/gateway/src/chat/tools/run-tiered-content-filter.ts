@@ -122,17 +122,22 @@ export async function startTieredContentFilter(
 		: { outcome: null, pending: track(run(undefined)) };
 
 	// Shadow verdicts count too: a hit can need two classifiers to agree.
-	// `pending` never rejects.
-	void (started.pending ?? Promise.resolve(started.outcome)).then((outcome) => {
-		if (outcome) {
-			reviewChildSafetyHit({
-				plan,
-				checks: outcome.results,
-				context,
-				origin: options.origin,
+	void (started.pending ?? Promise.resolve(started.outcome))
+		.then((outcome) => {
+			if (outcome) {
+				reviewChildSafetyHit({
+					plan,
+					checks: outcome.results,
+					context,
+					origin: options.origin,
+				});
+			}
+		})
+		.catch((error: unknown) => {
+			logger.error("Child-safety review check failed", toError(error), {
+				requestId: context.requestId,
 			});
-		}
-	});
+		});
 	return started;
 }
 

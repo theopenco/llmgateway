@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 
 import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 
@@ -18,6 +18,9 @@ import type {
 } from "./schema.js";
 
 const RESOURCE_TYPE = "child_safety_review_case";
+
+// A reviewer's dismissal stands this long: later hits queue, never suspend.
+const DISMISSAL_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
 
 type Executor = Pick<typeof db, "insert" | "update" | "select">;
 
@@ -72,10 +75,14 @@ async function audit(
 	});
 }
 
-/** Suspend an active organization; false when it was not active. */
+/**
+ * Suspend an organization for review. A deleted organization stays deleted;
+ * false when nothing changed hands to this block.
+ */
 async function suspendOrganization(
 	executor: Executor,
 	organizationId: string,
+	from: ("active" | "inactive")[] = ["active"],
 ): Promise<boolean> {
 	const rows = await executor
 		.update(organization)
@@ -83,10 +90,54 @@ async function suspendOrganization(
 		.where(
 			and(
 				eq(organization.id, organizationId),
-				eq(organization.status, "active"),
+				inArray(organization.status, from),
 			),
 		)
 		.returning({ id: organization.id });
+	return rows.length > 0;
+}
+
+/** Whether another case of the organization holds a suspension. */
+async function isHeldByAnotherCase(
+	executor: Executor,
+	organizationId: string,
+	caseId: string,
+): Promise<boolean> {
+	const c = childSafetyReviewCase;
+	const rows = await executor
+		.select({ id: c.id })
+		.from(c)
+		.where(
+			and(
+				eq(c.organizationId, organizationId),
+				ne(c.id, caseId),
+				or(
+					eq(c.status, "suspended"),
+					and(eq(c.status, "open"), sql`${c.suspendedAt} is not null`),
+				),
+			),
+		)
+		.limit(1);
+	return rows.length > 0;
+}
+
+async function wasRecentlyDismissed(
+	executor: Executor,
+	organizationId: string,
+	now: Date,
+): Promise<boolean> {
+	const c = childSafetyReviewCase;
+	const rows = await executor
+		.select({ id: c.id })
+		.from(c)
+		.where(
+			and(
+				eq(c.organizationId, organizationId),
+				eq(c.status, "dismissed"),
+				gt(c.resolvedAt, new Date(now.getTime() - DISMISSAL_GRACE_MS)),
+			),
+		)
+		.limit(1);
 	return rows.length > 0;
 }
 
@@ -180,7 +231,10 @@ export async function openChildSafetyReviewCase(
 		}
 
 		let suspended = false;
-		if (options.autoSuspend) {
+		if (
+			options.autoSuspend &&
+			!(await wasRecentlyDismissed(tx, evidence.organizationId, now))
+		) {
 			suspended = await suspendOrganization(tx, evidence.organizationId);
 			if (suspended) {
 				await tx
@@ -233,8 +287,9 @@ const DECISIONS: Record<
 
 /**
  * Apply a reviewer's decision: `suspend` confirms an open case and suspends
- * the organization; `dismiss` closes an open case and lifts an automatic
- * suspension; `restore` lifts a confirmed suspension. Audited.
+ * the organization (a deleted one stays deleted); `dismiss` closes an open
+ * case and lifts its automatic suspension; `restore` lifts a confirmed
+ * suspension. Audited.
  */
 export async function decideChildSafetyReviewCase(
 	caseId: string,
@@ -264,10 +319,24 @@ export async function decideChildSafetyReviewCase(
 				`Case is ${existing.status}, expected ${rule.from}`,
 			);
 		}
-		const organizationChanged =
-			decision === "suspend"
-				? await suspendOrganization(tx, existing.organizationId)
-				: await restoreOrganization(tx, existing.organizationId);
+		// Lift only a suspension this case set, and only when no other case
+		// holds one.
+		let organizationChanged = false;
+		if (decision === "suspend") {
+			organizationChanged = await suspendOrganization(
+				tx,
+				existing.organizationId,
+				["active", "inactive"],
+			);
+		} else if (
+			existing.suspendedAt &&
+			!(await isHeldByAnotherCase(tx, existing.organizationId, caseId))
+		) {
+			organizationChanged = await restoreOrganization(
+				tx,
+				existing.organizationId,
+			);
+		}
 		await tx
 			.update(c)
 			.set({
@@ -276,7 +345,7 @@ export async function decideChildSafetyReviewCase(
 				resolvedByUserId: reviewer.userId,
 				resolutionNote: note,
 				...(decision === "suspend" && organizationChanged
-					? { suspendedAt: now }
+					? { suspendedAt: existing.suspendedAt ?? now }
 					: {}),
 				updatedAt: now,
 			})

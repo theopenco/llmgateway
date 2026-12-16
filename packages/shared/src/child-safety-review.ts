@@ -7,7 +7,11 @@ export const CHILD_SAFETY_REVIEW_BLOCK_REASON = "child_safety_review";
 export const CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE =
 	"This organization is suspended pending a review under our Terms of Use. Please contact contact@llmgateway.io.";
 
-const score = z.number().min(0).max(1);
+// Floored: a low threshold would turn ordinary traffic into hits and, with
+// auto-suspend, suspend every young organization.
+export const CHILD_SAFETY_MIN_THRESHOLD = 0.5;
+
+const score = z.number().min(CHILD_SAFETY_MIN_THRESHOLD).max(1);
 
 /**
  * When a content filter verdict opens a child-safety review case. Text-only

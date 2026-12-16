@@ -172,6 +172,80 @@ describe("admin child-safety review", () => {
 		expect(next.caseId).not.toBe(caseId);
 	});
 
+	test("dismissing a later case keeps an earlier confirmed suspension", async () => {
+		const first = await openChildSafetyReviewCase(evidence("req-1", 0.95));
+		await request(`${BASE}/${first.caseId}/suspend`, "POST", {});
+		// A request already in flight lands after the confirmation.
+		const late = await openChildSafetyReviewCase(evidence("req-2", 0.95));
+		expect(late.caseId).not.toBe(first.caseId);
+		await request(`${BASE}/${late.caseId}/dismiss`, "POST", {
+			note: "Duplicate",
+		});
+		expect(await organization()).toMatchObject({
+			status: "inactive",
+			blockReason: CHILD_SAFETY_REVIEW_BLOCK_REASON,
+		});
+	});
+
+	test("a recent dismissal stops later hits from auto-suspending", async () => {
+		const { caseId } = await openChildSafetyReviewCase(
+			evidence("req-1", 0.95),
+			{ autoSuspend: true },
+		);
+		await request(`${BASE}/${caseId}/dismiss`, "POST", { note: "Benign" });
+		const next = await openChildSafetyReviewCase(evidence("req-2", 0.95), {
+			autoSuspend: true,
+		});
+		expect(next.suspended).toBe(false);
+		expect((await organization())?.status).toBe("active");
+	});
+
+	test("links only the case organization's preserved payloads", async () => {
+		const { caseId } = await openChildSafetyReviewCase(
+			evidence("req-shared", 0.95),
+		);
+		const payload = (id: string, organizationId: string) => ({
+			id,
+			requestId: "req-shared",
+			organizationId,
+			projectId: "p",
+			apiKeyId: "k",
+			endpoint: "chat",
+			provider: "openai",
+			classifier: "openai",
+			tier: 0,
+			level: "strict",
+			action: "logged",
+			matchedGroups: ["csam"],
+			matchedCategories: ["sexual/minors"],
+			categoryScores: {},
+			payloadCiphertext: "x",
+			payloadBytes: 1,
+			expiresAt: new Date(Date.now() + 86_400_000),
+		});
+		await db
+			.insert(tables.contentFilterFlaggedPayload)
+			.values([
+				payload("payload-own", ORG_ID),
+				payload("payload-other", "another-org"),
+			]);
+		const detail = await (await request(`${BASE}/${caseId}`)).json();
+		expect(detail.hits[0].flaggedPayloadIds).toEqual(["payload-own"]);
+	});
+
+	test("the generic status endpoint cannot lift a review suspension", async () => {
+		await openChildSafetyReviewCase(evidence("req-1", 0.95), {
+			autoSuspend: true,
+		});
+		const res = await request(
+			`/admin/organizations/${ORG_ID}/status`,
+			"PATCH",
+			{ status: "active" },
+		);
+		expect(res.status).toBe(409);
+		expect((await organization())?.status).toBe("inactive");
+	});
+
 	test("never lifts a block it did not set", async () => {
 		const { caseId } = await openChildSafetyReviewCase(evidence("req-1", 0.95));
 		await db

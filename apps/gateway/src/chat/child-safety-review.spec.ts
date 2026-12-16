@@ -231,6 +231,22 @@ describe("child-safety review cases", () => {
 		expect((await organization())?.status).toBe("active");
 	});
 
+	test("never auto-suspends an enterprise organization", async () => {
+		await useBothClassifiers(true);
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise" })
+			.where(eq(tables.organization.id, "org-id"));
+		minorsScore = 0.95;
+		internalVerdict = csamVerdict;
+
+		await chat("cs-enterprise");
+		await settle("cs-enterprise");
+
+		expect(await cases()).toMatchObject([{ autoSuspended: false }]);
+		expect((await organization())?.status).toBe("active");
+	});
+
 	test("does nothing when disabled", async () => {
 		await harness.setContentFilterSettings({
 			providerIds: ["llmgateway"],

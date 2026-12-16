@@ -6,6 +6,7 @@ import { adminMiddleware, getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
+	and,
 	ChildSafetyReviewCaseError,
 	childSafetyReviewCaseStatuses,
 	count,
@@ -238,7 +239,14 @@ adminChildSafetyReview.openapi(getCase, async (c) => {
 					})
 					.from(tables.contentFilterFlaggedPayload)
 					.where(
-						inArray(tables.contentFilterFlaggedPayload.requestId, requestIds),
+						and(
+							// Request ids are client-supplied: bind them to the case's org.
+							eq(
+								tables.contentFilterFlaggedPayload.organizationId,
+								item.organizationId,
+							),
+							inArray(tables.contentFilterFlaggedPayload.requestId, requestIds),
+						),
 					)
 			: [];
 	const payloadIds = new Map<string, string[]>();
